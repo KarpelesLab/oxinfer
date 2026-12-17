@@ -232,6 +232,7 @@ impl ChatConfig {
             ResponseFormat::JsonObject => Some(&OBJECT),
             _ => None,
         };
+        conv.json_object = matches!(self.response_format, ResponseFormat::JsonObject);
         conv
     }
 }

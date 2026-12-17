@@ -1934,6 +1934,18 @@ pub(crate) fn byte_chars() -> [char; 256] {
 /// one forming the lowest-ranked token, the leftmost on ties. `added`: the special tokens
 /// (content, id, special).
 pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) -> serde_json::Value {
+    bpe_json_with(normal, added, PRETOKENIZER, false)
+}
+
+/// [`bpe_json`] with the pre-tokenizer pattern given, and with `whole_words` a piece that is a
+/// token as a whole taken as that token before any merge (what tiktoken itself does; Mistral's
+/// tekken).
+pub(crate) fn bpe_json_with(
+    normal: &[(String, u32)],
+    added: &[(String, u32, bool)],
+    pattern: &str,
+    whole_words: bool,
+) -> serde_json::Value {
     use serde_json::json;
     let ids: std::collections::HashSet<&str> = normal.iter().map(|t| t.0.as_str()).collect();
     let mut merges = Vec::new();
@@ -1966,14 +1978,14 @@ pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) 
         "added_tokens": added,
         "normalizer": null,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": PRETOKENIZER}, "behavior": "Isolated", "invert": false},
+            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false},
             byte_level.clone(),
         ]},
         "post_processor": byte_level,
         "decoder": byte_level,
         "model": {
             "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "",
-            "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+            "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false, "ignore_merges": whole_words,
             "rank_by_id": true, "vocab": vocab, "merges": merges,
         },
     })

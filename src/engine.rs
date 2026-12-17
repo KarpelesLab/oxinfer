@@ -61,6 +61,7 @@ use crate::inkling::{Inkling2Model, Inkling2Session};
 use crate::kimi::{KimiModel, KimiSession};
 use crate::longcat::{LongcatModel, LongcatSession};
 use crate::mistral4::{Mistral4Model, Mistral4Session};
+use crate::mistral5::{Mistral5Model, Mistral5Session};
 use crate::model::{Model, Quant, Session};
 use crate::nemotron::{NemotronModel, NemotronSession};
 use crate::platform::DevicePref;
@@ -1457,6 +1458,8 @@ pub enum Family {
     Longcat,
     /// Kimi K3 / K3.1 (`kimi_k3`, `kimi_k31`).
     Kimi,
+    /// Mistral 5 Nano and Flash (`mistral_large5`: NemoChonk).
+    Mistral5,
     /// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM (`nemo_speechlm`).
     Nemotron,
     /// Inkling-2 (`inkling2`).
@@ -1662,6 +1665,10 @@ enum Lm {
         model: &'static KimiModel<'static>,
         sess: KimiSession,
     },
+    Mistral5 {
+        model: &'static Mistral5Model<'static>,
+        sess: Mistral5Session,
+    },
     Ergo {
         model: &'static crate::ergo::ErgoModel<'static>,
         sess: crate::ergo::ErgoSession,
@@ -1790,6 +1797,7 @@ impl Lm {
             Lm::QwenDspark { dec } => dec.model().cuts_prompts(&dec.sess),
             Lm::Glm5 { model, sess } => model.cuts_prompts(sess),
             Lm::Kimi { model, sess } => model.cuts_prompts(sess),
+            Lm::Mistral5 { model, sess } => model.cuts_prompts(sess),
             Lm::Raon { model, sess } => model.cuts_prompts(sess),
             Lm::Nemotron { model, sess } => model.cuts_prompts(sess),
             _ => false,
@@ -1807,6 +1815,7 @@ impl Lm {
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.checkpoint(max),
             Lm::Glm5 { sess, .. } => sess.checkpoint(max),
             Lm::Kimi { sess, .. } => sess.checkpoint(max),
+            Lm::Mistral5 { sess, .. } => sess.checkpoint(max),
             Lm::Raon { sess, .. } => sess.checkpoint(max),
             Lm::Nemotron { sess, .. } => sess.checkpoint(max),
             _ => {}
@@ -1824,6 +1833,7 @@ impl Lm {
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.has_checkpoint(pos),
             Lm::Glm5 { sess, .. } => sess.has_checkpoint(pos),
             Lm::Kimi { sess, .. } => sess.has_checkpoint(pos),
+            Lm::Mistral5 { sess, .. } => sess.has_checkpoint(pos),
             Lm::Raon { sess, .. } => sess.has_checkpoint(pos),
             Lm::Nemotron { sess, .. } => sess.has_checkpoint(pos),
             _ => false,
@@ -1842,6 +1852,7 @@ impl Lm {
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.reachable(len),
             Lm::Glm5 { sess, .. } if sess.checkpointable() => sess.reachable(len),
             Lm::Kimi { sess, .. } => sess.reachable(len),
+            Lm::Mistral5 { sess, .. } => sess.reachable(len),
             Lm::Raon { sess, .. } => sess.reachable(len),
             Lm::Nemotron { sess, .. } => sess.reachable(len),
             _ if self.truncatable() => len,
@@ -1861,6 +1872,7 @@ impl Lm {
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => Some(dec.cut_to(len)),
             Lm::Glm5 { sess, .. } if sess.checkpointable() => Some(sess.cut_to(len)),
             Lm::Kimi { model, sess } => Some(model.cut_to(sess, len)),
+            Lm::Mistral5 { sess, .. } => Some(sess.cut_to(len)),
             Lm::Raon { model, sess } => Some(model.cut_to(sess, len)),
             Lm::Nemotron { sess, .. } => Some(sess.cut_to(len)),
             _ => None,
@@ -1930,6 +1942,7 @@ impl Lm {
                 | Lm::Ripple { .. }
                 | Lm::Ergo { .. }
                 | Lm::Kimi { .. }
+                | Lm::Mistral5 { .. }
                 | Lm::Raon { .. }
                 | Lm::Nemotron { .. }
         )
@@ -1956,6 +1969,7 @@ impl Lm {
             Lm::Ripple { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Ergo { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Kimi { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Mistral5 { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Raon { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Nemotron { model, .. } => TextLm::prefill_chunk(*model, chunk),
             _ => chunk,
@@ -1977,6 +1991,7 @@ impl Lm {
             Lm::Ripple { model, .. } => model.mm_runs_whole(),
             Lm::Ergo { model, .. } => model.mm_runs_whole(),
             Lm::Kimi { model, .. } => model.mm_runs_whole(),
+            Lm::Mistral5 { model, .. } => model.mm_runs_whole(),
             Lm::Raon { model, .. } => model.mm_runs_whole(),
             Lm::Nemotron { model, .. } => model.mm_runs_whole(),
             _ => false,
@@ -2002,6 +2017,7 @@ impl Lm {
             Lm::Ripple { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Ergo { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Kimi { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Mistral5 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Raon { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Nemotron { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             _ => bail!("not supported for this model family"),
@@ -2039,6 +2055,7 @@ impl Lm {
             Lm::Glm5 { sess, .. } => sess.pos,
             Lm::Longcat { sess, .. } => sess.pos,
             Lm::Kimi { sess, .. } => sess.pos,
+            Lm::Mistral5 { sess, .. } => sess.pos,
             Lm::Ergo { sess, .. } => sess.pos,
             Lm::Nemotron { sess, .. } => sess.pos,
             Lm::Inkling2 { sess, .. } => sess.pos,
@@ -2211,6 +2228,7 @@ impl Lm {
             Lm::Glm5 { model, sess } => *sess = model.new_session(),
             Lm::Longcat { model, sess } => *sess = model.new_session(),
             Lm::Kimi { model, sess } => *sess = model.new_session(),
+            Lm::Mistral5 { model, sess } => *sess = model.new_session(),
             Lm::Ergo { model, sess } => *sess = model.new_session(),
             Lm::Nemotron { model, sess } => *sess = model.new_session(),
             Lm::Inkling2 { model, sess } => {
@@ -2296,6 +2314,10 @@ impl Lm {
                 sess: model.new_session(),
             },
             Lm::Kimi { model, .. } => Lm::Kimi {
+                model,
+                sess: model.new_session(),
+            },
+            Lm::Mistral5 { model, .. } => Lm::Mistral5 {
                 model,
                 sess: model.new_session(),
             },
@@ -2833,6 +2855,7 @@ impl Engine {
             m if crate::glm5::is_model_type(m) => Family::Glm5,
             m if crate::longcat::is_model_type(m) => Family::Longcat,
             "kimi_k3" | "kimi_k31" => Family::Kimi,
+            m if crate::mistral5::is_model_type(m) => Family::Mistral5,
             "ergo" => Family::Ergo,
             m if crate::nemotron::is_model_type(m) => Family::Nemotron,
             m if crate::inkling::is_model_type(m) => Family::Inkling2,
@@ -2964,7 +2987,7 @@ impl Engine {
         };
         let moe_big = matches!(
             family,
-            Family::Mistral4 | Family::DeepSeek4 | Family::Glm5 | Family::Kimi | Family::Inkling2 | Family::Ripple
+            Family::Mistral4 | Family::DeepSeek4 | Family::Glm5 | Family::Kimi | Family::Mistral5 | Family::Inkling2 | Family::Ripple
         );
         let app_moe = !exp && moe_big && device_mem.limits_app();
         let too_big = if exp {
@@ -3375,6 +3398,24 @@ impl Engine {
                     c.vocab_size,
                     model.streamed_bytes(),
                 )
+            }
+            Family::Mistral5 => {
+                if decision_dir.is_some() {
+                    bail!("decisions (decision_from) are not supported for Mistral 5");
+                }
+                decision = None;
+                let mut model = Mistral5Model::load(crate::mistral5::Mistral5Config::load(&dir)?, files, opts.quant)?;
+                if let Some(so) = stream.clone() {
+                    streamer = Some(crate::stream::attach_mistral5(&mut model, files, so)?);
+                }
+                let model = arena.keep(model);
+                let c = &model.cfg;
+                let fmt: &'static (dyn ChatFormat + Sync) = &chat::Mistral5Chat;
+                let lm = Lm::Mistral5 {
+                    model,
+                    sess: model.new_session(),
+                };
+                (lm, fmt, model.quant, c.n_blocks(), c.dim, c.vocab_size, model.streamed_bytes())
             }
             Family::Ergo => {
                 if decision_dir.is_some() {
@@ -4628,6 +4669,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
             Lm::Longcat { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
             Lm::Kimi { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
+            Lm::Mistral5 { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
             Lm::Ergo { .. } => bail!("activation capture is not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
             Lm::Inkling2 { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
@@ -4694,6 +4736,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Longcat { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Kimi { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
+            Lm::Mistral5 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Ergo { .. } => bail!("reading logits is not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Inkling2 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
@@ -4739,6 +4782,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => compare(*model, ids, chunk, how),
             Lm::Longcat { model, .. } => compare(*model, ids, chunk, how),
             Lm::Kimi { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Mistral5 { model, .. } => compare(*model, ids, chunk, how),
             Lm::Nemotron { model, .. } => compare(*model, ids, chunk, how),
             Lm::Inkling2 { model, .. } => compare(*model, ids, chunk, how),
             Lm::Ripple { model, .. } => compare(*model, ids, chunk, how),
@@ -4832,6 +4876,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Longcat { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Kimi { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
+            Lm::Mistral5 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Ergo { .. } => bail!("interventions are not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Inkling2 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
@@ -4882,6 +4927,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => *model,
             Lm::Longcat { model, .. } => *model,
             Lm::Kimi { model, .. } => *model,
+            Lm::Mistral5 { model, .. } => *model,
             Lm::Ergo { .. } => bail!("interventions are not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => *model,
             Lm::Inkling2 { model, .. } => *model,
@@ -4909,6 +4955,7 @@ impl Engine {
             Lm::Glm5 { sess, .. } => &mut sess.iv,
             Lm::Longcat { sess, .. } => &mut sess.iv,
             Lm::Kimi { sess, .. } => &mut sess.iv,
+            Lm::Mistral5 { sess, .. } => &mut sess.iv,
             Lm::Ergo { .. } => return,
             Lm::Nemotron { sess, .. } => &mut sess.iv,
             Lm::Inkling2 { sess, .. } => &mut sess.iv,
@@ -5396,6 +5443,7 @@ impl Engine {
                 Lm::Glm5 { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Longcat { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Kimi { .. } => bail!("decisions are not supported for Kimi K3"),
+                Lm::Mistral5 { .. } => bail!("decisions are not supported for Mistral 5"),
                 Lm::Ergo { .. } => bail!("decisions are not supported for Amazon Ergo"),
                 Lm::Nemotron { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Inkling2 { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
@@ -6174,6 +6222,18 @@ impl PendingTurn {
                     plain!(*model, sess, base, logits, max)
                 }
             }
+            Lm::Mistral5 { model, sess } => {
+                let base = sess.pos;
+                let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
+                let logits = model.logits(&hs[hs.len() - model.cfg.dim..], 1);
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(sess.pos);
+                if max == 0 {
+                    empty(0.0)
+                } else {
+                    plain!(*model, sess, base, logits, max)
+                }
+            }
             Lm::Ergo { model, sess } => {
                 let base = sess.pos;
                 let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
@@ -6667,6 +6727,10 @@ pub fn load_tokenizer(model: &Path) -> Result<Tokenizer> {
     // Kimi K3: a tiktoken vocabulary and no tokenizer.json.
     if !crate::fsx::exists(&path) && crate::fsx::exists(&model.join("tiktoken.model")) {
         return crate::kimi::tiktoken_tokenizer(model);
+    }
+    // Mistral 5: `tekken.json` only.
+    if !crate::fsx::exists(&path) && crate::fsx::exists(&model.join("tekken.json")) {
+        return crate::mistral5::tekken_tokenizer(model);
     }
     // A diffusers pipeline's language model (`mllm/`, `text_encoder/`): the tokenizer sits in a
     // sibling `processor/` or `tokenizer/` folder.

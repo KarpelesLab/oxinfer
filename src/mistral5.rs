@@ -65,7 +65,7 @@ use crate::model::{
 use crate::prof::{self, Cat};
 use crate::quant::PageVec;
 use crate::safetensors::ModelFiles;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 use std::path::Path;
 
@@ -237,6 +237,9 @@ pub struct Mistral5Config {
     pub mtp: Option<MtpConfig>,
     /// A llama.cpp GGUF file's layout (see the module docs).
     pub gguf: bool,
+    /// A recurrent block's keys, values and update strengths are stored update first
+    /// (`[update, head]`: llama.cpp's `nemochonk` files) instead of head first.
+    pub update_major: bool,
 }
 
 fn indexer_of(d: &Value) -> Result<IndexerConfig> {
@@ -427,6 +430,7 @@ impl Mistral5Config {
             moe,
             mtp,
             gguf,
+            update_major: p["update_major"].as_bool().unwrap_or(false),
         };
         if c.streams == 0 || c.n_kv_heads == 0 || !c.n_heads.is_multiple_of(c.n_kv_heads) || !c.head_dim.is_multiple_of(4) {
             bail!("mistral_large5: bad stream or attention head counts");
@@ -660,6 +664,13 @@ pub struct Mistral5Model<'a> {
     final_read: Vec<f32>,
     final_norm: Vec<f32>,
     layers: Vec<Layer<'a>>,
+    /// Weight streaming: unit `l` is block `l`, the last one the LM head.
+    stream: Option<crate::stream::StreamHook>,
+}
+
+/// Weight streaming for a checkpoint that does not fit in memory (as Mistral Large 4).
+pub fn default_stream() -> crate::stream::StreamOptions {
+    crate::mistral4::default_stream()
 }
 
 struct Loader<'a, 'c> {
@@ -947,7 +958,79 @@ impl<'a> Mistral5Model<'a> {
             final_read,
             final_norm,
             layers,
+            stream: None,
         })
+    }
+
+    /// A block's weights apart from its routed experts.
+    fn dense_lins<'s>(&'s self, l: &'s Layer<'a>) -> Vec<&'s Lin<'a>> {
+        let mut v: Vec<&Lin> = match &l.mixer {
+            Mixer::Gdp(g) => vec![&g.q, &g.k, &g.v, &g.gate, &g.decay, &g.beta, &g.out],
+            Mixer::Attn(a) => {
+                let i = &a.indexer;
+                vec![&a.q, &a.k, &a.v, &a.o, &i.q, &i.k, &i.w]
+            }
+        };
+        match &l.ffn {
+            Ffn::None => {}
+            Ffn::Dense(m) => v.extend([&m.w1, &m.w2]),
+            Ffn::Moe(m, ..) => v.extend([&m.shared.w1, &m.shared.w2, &m.down, &m.up]),
+        }
+        v
+    }
+
+    /// The streaming units in execution order (see `crate::stream`): the blocks (routed experts
+    /// read on demand), then the LM head.
+    pub fn stream_units(&self) -> Vec<crate::stream::UnitSpec> {
+        let mut v: Vec<crate::stream::UnitSpec> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(l, layer)| crate::stream::UnitSpec {
+                name: format!("block.{l}"),
+                ranges: self.dense_lins(layer).iter().flat_map(|w| w.mem_ranges()).collect(),
+                uses: 1.0,
+                parts: match &layer.ffn {
+                    Ffn::Moe(m, ..) => {
+                        m.w1.iter()
+                            .zip(&m.w2)
+                            .map(|(a, b)| a.mem_ranges().into_iter().chain(b.mem_ranges()).collect())
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                },
+            })
+            .collect();
+        v.push(crate::stream::UnitSpec {
+            name: "lm_head".into(),
+            ranges: self.lm_head.mem_ranges(),
+            uses: 1.0,
+            parts: Vec::new(),
+        });
+        v
+    }
+
+    /// Marks the weights of the units with `streamed[i]` set as streamed (no accelerator state
+    /// kept between calls), and every routed expert.
+    pub fn mark_streamed(&self, streamed: &[bool]) {
+        for (l, layer) in self.layers.iter().enumerate() {
+            let s = streamed.get(l).copied().unwrap_or(false);
+            for w in self.dense_lins(layer) {
+                w.set_transient_device(s);
+            }
+            if let Ffn::Moe(m, ..) = &layer.ffn {
+                for e in m.w1.iter().chain(&m.w2) {
+                    e.set_transient_device(true);
+                }
+            }
+        }
+        self.lm_head
+            .set_transient_device(streamed.get(self.layers.len()).copied().unwrap_or(false));
+    }
+
+    /// Brackets every block and the LM head with `hook`'s units (None stops streaming).
+    pub fn set_stream(&mut self, hook: Option<crate::stream::StreamHook>) {
+        self.stream = hook;
     }
 
     pub fn new_session(&self) -> Mistral5Session {
@@ -1002,6 +1085,7 @@ impl<'a> Mistral5Model<'a> {
     /// LM-head logits `[t, vocab]` for final-normed hidden states `[t, dim]`.
     pub fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let c = &self.cfg;
+        let _unit = crate::stream::enter(&self.stream, self.layers.len());
         let _timer = prof::start(Cat::Head);
         let mut logits = vec![0f32; t * c.vocab_size];
         linear(&self.lm_head, c.vocab_size, c.dim, hidden, t, &mut logits);
@@ -1010,6 +1094,9 @@ impl<'a> Mistral5Model<'a> {
 
     /// The input embedding of `token` (`[dim]`).
     pub fn embed_row(&self, token: u32, out: &mut [f32]) {
+        if let Some(s) = &self.stream {
+            s.need_ranges(&self.embed.row_ranges(token as usize, self.cfg.dim));
+        }
         self.embed.row(token as usize, out);
     }
 
@@ -1076,6 +1163,14 @@ impl<'a> Mistral5Model<'a> {
         let (h, ns) = (c.dim, c.streams);
         let start = sess.pos;
         let timer = prof::start(Cat::Embed);
+        if let Some(s) = &self.stream {
+            let rows: Vec<(usize, usize)> = tokens
+                .iter()
+                .filter(|&&tk| (tk as usize) < c.vocab_size)
+                .flat_map(|&tk| self.embed.row_ranges(tk as usize, h))
+                .collect();
+            s.need_ranges(&rows);
+        }
         let mut x = vec![0f32; t * ns * h];
         // A token past the vocabulary (a placeholder replaced below) reads row 0.
         for_chunks(&mut x, ns * h, t > 1, |ti, row| {
@@ -1114,6 +1209,7 @@ impl<'a> Mistral5Model<'a> {
         let mut sc = vec![0f32; t * h];
         let mut o = vec![0f32; t * h];
         for (l, layer) in self.layers.iter().enumerate() {
+            let _unit = crate::stream::enter(&self.stream, l);
             capture(l, &x);
             self.read(&x, t, &layer.conn.read, &layer.norm, &mut xa);
             if let Ffn::Moe(_, w, norm) = &layer.ffn {
@@ -1130,7 +1226,7 @@ impl<'a> Mistral5Model<'a> {
                 let hook = iv.as_ref().and_then(|s| s.hook(l, start));
                 match &layer.ffn {
                     Ffn::Dense(m) => self.mlp_forward(m, &xa, t, &mut o, hook.as_ref().filter(|k| k.edits(Target::Mlp)), Target::Mlp),
-                    Ffn::Moe(m, ..) => self.moe_forward(m, &xa, &sc, t, &mut o, hook.as_ref()),
+                    Ffn::Moe(m, ..) => self.moe_forward(l, m, &xa, &sc, t, &mut o, hook.as_ref()),
                     Ffn::None => unreachable!(),
                 }
                 self.write(&mut x, t, fc, &o);
@@ -1160,10 +1256,11 @@ impl<'a> Mistral5Model<'a> {
     /// The shared expert on the feed-forward's input `x`, plus the routed experts on the
     /// shortcut `sc`: its latent projection through each token's chosen experts, their weighted
     /// sum RMS-normed and projected back.
-    fn moe_forward(&self, m: &Moe, x: &[f32], sc: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
+    #[allow(clippy::too_many_arguments)]
+    fn moe_forward(&self, block: usize, m: &Moe, x: &[f32], sc: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
         self.mlp_forward(&m.shared, x, t, y, hook.filter(|k| k.edits(Target::Shared)), Target::Shared);
         let hook = hook.filter(|k| k.experts());
-        let lat = self.routed(m, sc, t, hook);
+        let lat = self.routed(block, m, sc, t, hook);
         let (h, l) = (self.cfg.dim, self.cfg.moe.latent);
         let mut r = vec![0f32; t * h];
         linear(&m.up, h, l, &lat, t, &mut r);
@@ -1172,7 +1269,7 @@ impl<'a> Mistral5Model<'a> {
 
     /// The routed experts' output in the latent space, RMS-normed (`[t, latent]`), for the
     /// routed input `sc` (`[t, dim]`).
-    fn routed(&self, m: &Moe, sc: &[f32], t: usize, hook: Option<&NeuronHook>) -> Vec<f32> {
+    fn routed(&self, block: usize, m: &Moe, sc: &[f32], t: usize, hook: Option<&NeuronHook>) -> Vec<f32> {
         let c = &self.cfg;
         let (h, mc) = (c.dim, &c.moe);
         let (ne, f, l) = (mc.experts, mc.hidden, mc.latent);
@@ -1182,6 +1279,14 @@ impl<'a> Mistral5Model<'a> {
             .chunks(ne)
             .map(|lg| route(lg, &m.bias, mc.top_k, mc.scale, mc.bias_on_logits))
             .collect();
+        if let Some(s) = &self.stream {
+            // (Weight streaming reads the experts a pass routes to before they run.)
+            let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
+            used.sort_unstable();
+            used.dedup();
+            let _p = prof::phase(9, "expert reads");
+            s.need_parts(block, &used);
+        }
         let mut lat = vec![0f32; t * l];
         linear(&m.down, l, h, sc, t, &mut lat);
         let mut y = vec![0f32; t * l];
@@ -1418,7 +1523,7 @@ impl<'a> Mistral5Model<'a> {
         conv.copy_from_slice(&seq[t * ch..]);
         // Where update `j` of head `hh` sits among a token's keys, values or strengths: head
         // first as stored by Mistral, update first in a GGUF file.
-        let update_major = c.gguf;
+        let update_major = c.update_major;
         let at = move |hh: usize, j: usize| if update_major { j * nh + hh } else { hh * r + j };
         // The recurrence, head by head over the tokens.
         let qs = (dk as f32).powf(-0.5);
@@ -1618,6 +1723,8 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
             format!("{mixer}{ffn}")
         })
         .collect();
+    // The fork's `mistral5` files name some keys otherwise, and keep Mistral's row order.
+    let fork = arch == "mistral5";
     let heads = need("ssm.time_step_rank")?;
     let inner = need("ssm.inner_size")?;
     if heads == 0 || inner % heads != 0 || opt("ssm.group_count") != Some(heads) {
@@ -1638,7 +1745,8 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
         "norm_eps": optf("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
         "max_position_embeddings": opt("context_length").unwrap_or(1 << 20),
         "hybrid_layer_pattern": pattern,
-        "squared_relu_tanh_clamp_scale": 16.0,
+        "update_major": !fork,
+        "squared_relu_tanh_clamp_scale": optf("activation.relu_sqr_clamp").unwrap_or(16.0),
         "dsa": {
             "topk": need("attention.indexer.top_k")?,
             "n_heads": need("attention.indexer.head_count")?,
@@ -1651,8 +1759,11 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
             "num_shared_experts": opt("expert_shared_count").unwrap_or(1),
             "routed_scale": optf("expert_weights_scale").unwrap_or(1.0),
             "expert_hidden_dim": first(&ffe),
-            "expert_latent_dim": need("moe_latent_size")?,
-            "router_bias_space": get("router_bias_space").and_then(G::as_str).unwrap_or("logit"),
+            "expert_latent_dim": need(if fork { "expert_latent_length" } else { "moe_latent_size" })?,
+            "router_bias_space": match get("expert_bias_in_logits") {
+                Some(G::Bool(b)) => if *b { "logit" } else { "score" },
+                _ => get("router_bias_space").and_then(G::as_str).unwrap_or("logit"),
+            },
             "renorm_strategy": if !matches!(get("expert_weights_norm"), Some(G::Bool(false))) { "NORMALIZED_SIGMOID" } else { "SIGMOID" },
         },
         "gdp": {
@@ -1661,10 +1772,13 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
             "qk_head_dim": need("ssm.state_size")?,
             "v_head_dim": inner / heads,
             "conv_kernel_size": need("ssm.conv_kernel")?,
-            "num_householder": 3,
-            "decay": {"lower_bound": optf("ssm.decay_min")},
+            "num_householder": opt("gdp.householder_count").unwrap_or(3),
+            "decay": {"lower_bound": optf("ssm.decay_min").or_else(|| optf("gdp.decay_lower_bound"))},
         },
-        "residual": {"wide_residual": {"num_residuals": opt("hyper_connection.count").unwrap_or(3)}},
+        "residual": {"wide_residual": {
+            "num_residuals": opt("hyper_connection.count").or_else(|| opt("wide_residual.stream_count")).unwrap_or(3),
+            "retention": {"max_forget": optf("wide_residual.max_forget").unwrap_or(0.1)},
+        }},
     }))
 }
 
@@ -1734,6 +1848,90 @@ pub(crate) fn gguf_name(name: &str, ne: &[usize], n_layers: usize) -> Option<(St
         _ => return None,
     };
     Some((format!("layers.{l}.{n}"), shape))
+}
+
+/// [`gguf_name`] for the `mistral5` files of the `nemochonk` branch of fakerybakery/llama.cpp
+/// (its `conversion/mistral5.py`): the stream logits as Mistral stores them, the rows of a
+/// recurrent block in Mistral's order, `-exp(A_log)` and one convolution kernel as in
+/// `nemochonk` files.
+pub(crate) fn gguf_name_fork(name: &str, ne: &[usize], n_layers: usize) -> Option<(String, Vec<usize>)> {
+    let shape: Vec<usize> = ne.iter().rev().copied().collect();
+    if name == "wide_res_readout.weight" {
+        return Some(("wide_residual_readout.read_logit".to_string(), shape));
+    }
+    let own = |rest: &str| {
+        Some(match rest {
+            "attn_wide_res_read.weight" => "attention_connection.reader.read_logit",
+            "attn_wide_res_write.weight" => "attention_connection.writer.write_logit",
+            "attn_wide_res_retention.weight" => "attention_connection.writer.discount.retention_logit",
+            "ffn_wide_res_read.weight" => "ffn_connection.reader.read_logit",
+            "ffn_wide_res_write.weight" => "ffn_connection.writer.write_logit",
+            "ffn_wide_res_retention.weight" => "ffn_connection.writer.discount.retention_logit",
+            "ffn_shortcut_wide_res_read.weight" => "shortcut_moe_reader.read_logit",
+            "ffn_shortcut_norm.weight" => "shortcut_moe_pre_norm.weight",
+            "ffn_routed_down.weight" => "routed_expert_down_proj.weight",
+            "ffn_routed_up.weight" => "routed_expert_up_proj.weight",
+            "ssm_out.weight" => "attention.wo.weight",
+            _ => return None,
+        })
+    };
+    if let Some((l, rest)) = name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
+        && let Ok(l) = l.parse::<usize>()
+        && l < n_layers
+        && let Some(n) = own(rest)
+    {
+        return Some((format!("layers.{l}.{n}"), shape));
+    }
+    gguf_name(name, ne, n_layers)
+}
+
+/// The tokenizer of a Mistral folder that has `tekken.json` and no `tokenizer.json`
+/// (mistral-common's `Tekkenizer`): a tiktoken vocabulary (`vocab`: base64 bytes in rank order,
+/// cut to `default_vocab_size` less the special tokens) behind the special tokens (ids
+/// `0..default_num_special_tokens`, those the file does not name `<SPECIAL_n>`), split by the
+/// file's `pattern`. A special token that is not a control token (`[THINK]`, `[/THINK]`) is
+/// kept in decoded text.
+pub fn tekken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
+    let v: Value = serde_json::from_slice(&crate::fsx::read(&dir.join("tekken.json"))?).context("tekken.json")?;
+    crate::tokenizer::from_value(&tekken_json(&v)?).map_err(|e| anyhow!("tekken.json: {e}"))
+}
+
+/// The `tokenizer.json` equivalent of a `tekken.json` (see [`tekken_tokenizer`]).
+pub fn tekken_json(v: &Value) -> Result<Value> {
+    let cfg = &v["config"];
+    let pattern = cfg["pattern"].as_str().context("tekken.json: no config.pattern")?;
+    let n_special = cfg["default_num_special_tokens"]
+        .as_u64()
+        .context("tekken.json: no default_num_special_tokens")? as usize;
+    let size = cfg["default_vocab_size"].as_u64().context("tekken.json: no default_vocab_size")? as usize;
+    let vocab = v["vocab"].as_array().context("tekken.json: no vocab")?;
+    ensure!(
+        size > n_special && size - n_special <= vocab.len(),
+        "tekken.json: {size} tokens asked of {}",
+        vocab.len()
+    );
+    let chars = crate::kimi::byte_chars();
+    let mut normal = Vec::with_capacity(size - n_special);
+    for (rank, t) in vocab[..size - n_special].iter().enumerate() {
+        ensure!(
+            t["rank"].as_u64() == Some(rank as u64),
+            "tekken.json: the vocabulary is not in rank order at {rank}"
+        );
+        let b64 = t["token_bytes"].as_str().context("tekken.json: a token has no bytes")?;
+        let bytes = crate::b64::decode(b64).with_context(|| format!("tekken.json: bad base64 {b64:?}"))?;
+        normal.push((
+            bytes.iter().map(|&b| chars[b as usize]).collect::<String>(),
+            (rank + n_special) as u32,
+        ));
+    }
+    let mut added: Vec<(String, u32, bool)> = (0..n_special).map(|i| (format!("<SPECIAL_{i}>"), i as u32, true)).collect();
+    for t in v["special_tokens"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        let rank = t["rank"].as_u64().context("tekken.json: a special token has no rank")? as usize;
+        ensure!(rank < n_special, "tekken.json: special token {rank} of {n_special}");
+        let name = t["token_str"].as_str().context("tekken.json: a special token has no name")?;
+        added[rank] = (name.to_string(), rank as u32, t["is_control"].as_bool().unwrap_or(true));
+    }
+    Ok(crate::kimi::bpe_json_with(&normal, &added, pattern, true))
 }
 
 #[path = "mistral5_tiny.rs"]
@@ -1840,6 +2038,90 @@ pub(crate) mod tests {
                 assert_eq!(logits.len(), cfg.vocab_size);
                 assert!(logits.iter().all(|x| x.is_finite()));
             }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The tokenizer of a `tekken.json`: ids after the special tokens, a piece that is a token
+    /// taken whole, the lowest-ranked pair merged first, digits in right-aligned groups of
+    /// three, special tokens spelled in text left as text, and `[THINK]` kept when decoding.
+    #[test]
+    fn tekken() {
+        let tok = crate::tokenizer::from_value(&tekken_json(&tiny::tiny_tekken()).unwrap()).unwrap();
+        let ids = |t: &str| crate::prompt::Prompt::literal(t).encode(&tok).unwrap();
+        let b = |c: char| c as u32 + 40;
+        // "th" 296, "he" 297, " t" 298, "the" 299, " the" 300, "in" 301, "ing" 302, ": " 303.
+        assert_eq!(ids("the"), [299]);
+        assert_eq!(ids(" the"), [300]);
+        // (Not a token as a whole: "th" first, then "the", then " the".)
+        assert_eq!(ids(" then"), [300, b('n')]);
+        // ("th" outranks "he": not `t` and "he".)
+        assert_eq!(ids("xthe"), [b('x'), 299]);
+        assert_eq!(ids("she"), [b('s'), 297]);
+        assert_eq!(ids("thing"), [296, 302]);
+        assert_eq!(ids("1234567"), [b('1'), b('2'), b('3'), b('4'), b('5'), b('6'), b('7')]);
+        assert_eq!(ids("[INST]"), "[INST]".chars().map(b).collect::<Vec<_>>());
+        let mut p = crate::prompt::Prompt::new();
+        p.push_control("[INST]");
+        p.push_literal("the</s>");
+        p.push_control("[THINK]");
+        let got = p.encode(&tok).unwrap();
+        assert_eq!(got[0], 3);
+        assert_eq!(got[1], 299);
+        assert_eq!(*got.last().unwrap(), 34);
+        assert_eq!(got.len(), 7);
+        assert_eq!(tok.decode(&got, true).unwrap(), "the</s>[THINK]");
+        assert_eq!(tok.decode(&ids("héllo ✓"), true).unwrap(), "héllo ✓");
+        // A vocabulary cut short of what the file asks for is refused.
+        let mut v = tiny::tiny_tekken();
+        v["config"]["default_vocab_size"] = 400.into();
+        assert!(tekken_json(&v).is_err());
+    }
+
+    /// The GGUF conversions of a checkpoint, in both dialects (llama.cpp's `nemochonk`: stream
+    /// weights after their sigmoids, rows update first; the fork's `mistral5`: logits and
+    /// Mistral's row order), give its hidden states, and their headers its tokenizer.
+    #[test]
+    fn gguf_dialects() {
+        let tokens: Vec<u32> = (0..19u32).map(|i| (i * 37 + 41) % tiny::TINY_VOCAB as u32).collect();
+        for (case, logit) in [("score", false), ("logit", true)] {
+            let mut p = tiny::tiny_params(tiny::TINY_VOCAB, serde_json::json!({}));
+            p["moe"]["experts_fake_quant"] = Value::Null;
+            if logit {
+                p["moe"]["router_bias_space"] = "logit".into();
+                p["gdp"]["decay"]["lower_bound"] = (-0.05).into();
+            }
+            let dir = crate::testdir::path(&format!("mistral5-gguf-{case}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = tiny::write_tiny(&dir, &p).unwrap();
+            let files = ModelFiles::open(&dir, false).unwrap();
+            let m = Mistral5Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+            let want = m.forward_hidden(&mut m.new_session(), &tokens);
+            let tok = tekken_tokenizer(&dir).unwrap();
+            let text = "the thing: 1234567 [INST] héllo";
+            let ids = crate::prompt::Prompt::literal(text).encode(&tok).unwrap();
+            for fork in [false, true] {
+                let path = dir.join(if fork { "fork.gguf" } else { "pr.gguf" });
+                tiny::write_tiny_gguf(&dir, &path, fork).unwrap();
+                assert_eq!(crate::config::model_type(&path).unwrap(), MODEL_TYPE);
+                let gc = Mistral5Config::load(&path).unwrap();
+                assert_eq!(gc.update_major, !fork);
+                assert_eq!((gc.moe.bias_on_logits, gc.gdp.decay_min), (logit, cfg.gdp.decay_min));
+                assert_eq!(gc.blocks.len(), cfg.blocks.len());
+                let gf = ModelFiles::open(&path, false).unwrap();
+                let gm = Mistral5Model::load(gc, &gf, Quant::Bf16).unwrap();
+                let got = gm.forward_hidden(&mut gm.new_session(), &tokens);
+                let d = max_diff(&want, &got);
+                assert!(d < 1e-4, "{case} fork {fork}: {d}");
+                let gt = crate::engine::load_tokenizer(&path).unwrap();
+                assert_eq!(crate::prompt::Prompt::literal(text).encode(&gt).unwrap(), ids);
+                assert_eq!(
+                    gt.decode(&[1, 34, 339, 2], true).unwrap(),
+                    tok.decode(&[1, 34, 339, 2], true).unwrap()
+                );
+                assert_eq!(crate::config::load_eos_ids(&path), [2]);
+            }
+            assert_eq!(crate::config::load_eos_ids(&dir), [2]);
             std::fs::remove_dir_all(&dir).ok();
         }
     }

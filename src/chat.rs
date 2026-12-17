@@ -235,6 +235,10 @@ pub struct Conversation<'a> {
     /// the tools still decide what reasoning is kept), and a system message among the turns
     /// is one among the others. The reply the context ends on is not closed here.
     pub continues: bool,
+    /// [`Conversation::response_format`] is "any JSON" (OpenAI's `json_object`) rather than a
+    /// schema that was given (Mistral 5 then writes mistral-common's schema for it, an object
+    /// or an array).
+    pub json_object: bool,
 }
 
 impl<'a> Conversation<'a> {
@@ -1240,6 +1244,260 @@ impl ChatFormat for MistralChat {
         let mut s = content.to_string();
         s.extend(calls.iter().map(crate::tools::mistral::call));
         s
+    }
+}
+
+/// Mistral 5 (NemoChonk Nano and Flash; mistral-common's `InstructTokenizerV15` and
+/// `InstructRequestNormalizerV15`, tokenizer version `v15` of the checkpoint's `tekken.json`):
+/// `<s>`, each system message as `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` where it stands, before
+/// the first user message `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]` (when tools are declared)
+/// and `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]`, user messages as
+/// `[INST]...[/INST]`, a reply as its `[THINK]reasoning[/THINK]`, its text and its calls
+/// (`[TOOL_CALLS]name[ARGS]{...}`, the arguments as Python's `json.dumps` writes them) closed
+/// by `</s>`, and each tool result as `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+///
+/// The settings are a JSON object with its keys in order: `json_schema` (the schema a reply
+/// must follow, when one is asked for; for "any JSON" `{"anyOf": [{"type": "object"}, {"type":
+/// "array"}]}`), then `reasoning_effort`, one of `low`, `high` (the default) and `max`.
+/// Thinking off asks for `low`; a budget is `low` up to 50, `max` from 100, else `high`.
+///
+/// Only the template's own tokens are control tokens: everything a message says (system and
+/// user text, schemas, settings, a past reply's reasoning, text, call names and arguments, tool
+/// results) is literal text, as mistral-common encodes it. Consecutive messages of a role are
+/// one message, their texts joined by a blank line (the normalizer's aggregation); a reply that
+/// is the last message is left open (a prefix: no `</s>`, and a text-only one loses its
+/// trailing spaces).
+pub struct Mistral5Chat;
+
+impl Mistral5Chat {
+    /// The effort written in the settings.
+    fn effort(think: bool, effort: Option<ReasoningEffort>) -> &'static str {
+        match (think, effort) {
+            (false, _) => "low",
+            (true, None) => "high",
+            (true, Some(e)) => match e.budget() {
+                ..=50 => "low",
+                100.. => "max",
+                _ => "high",
+            },
+        }
+    }
+
+    /// `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` (with tools) and `[MODEL_SETTINGS]...`: what
+    /// stands before the first user message.
+    fn push_head(p: &mut Prompt, tools: &[ToolSpec], effort: &str, schema: Option<&serde_json::Value>) {
+        if !tools.is_empty() {
+            p.push_control("[AVAILABLE_TOOLS]");
+            p.push_literal(&crate::tools::mistral::tools_json(tools));
+            p.push_control("[/AVAILABLE_TOOLS]");
+        }
+        let mut settings = serde_json::Map::new();
+        if let Some(schema) = schema {
+            settings.insert("json_schema".into(), schema.clone());
+        }
+        settings.insert("reasoning_effort".into(), effort.into());
+        p.push_control("[MODEL_SETTINGS]");
+        p.push_literal(&crate::tools::qwen::py_json(&serde_json::Value::Object(settings)));
+        p.push_control("[/MODEL_SETTINGS]");
+    }
+
+    fn push_system(p: &mut Prompt, text: &str) {
+        p.push_control("[SYSTEM_PROMPT]");
+        p.push_literal(text);
+        p.push_control("[/SYSTEM_PROMPT]");
+    }
+
+    fn push_user(p: &mut Prompt, content: &Prompt) {
+        p.push_control("[INST]");
+        p.append(content);
+        p.push_control("[/INST]");
+    }
+
+    fn push_calls(p: &mut Prompt, calls: &[ToolCall]) {
+        for c in calls {
+            p.push_control("[TOOL_CALLS]");
+            p.push_literal(&c.name);
+            p.push_control("[ARGS]");
+            p.push_literal(&crate::tools::mistral::arguments(c));
+        }
+    }
+
+    fn push_result(p: &mut Prompt, content: &Prompt) {
+        p.push_control("[TOOL_RESULTS]");
+        p.append(content);
+        p.push_control("[/TOOL_RESULTS]");
+    }
+
+    /// A whole conversation (see [`Mistral5Chat`]).
+    fn conversation(c: &Conversation) -> Prompt {
+        /// What mistral-common's `ResponseFormat.get_schema` gives for `json_object`.
+        static ANY_JSON: std::sync::LazyLock<serde_json::Value> =
+            std::sync::LazyLock::new(|| serde_json::json!({"anyOf": [{"type": "object"}, {"type": "array"}]}));
+        let mut p = Prompt::new();
+        if !c.continues {
+            p.push_control("<s>");
+            if let Some(system) = c.system {
+                Self::push_system(&mut p, system);
+            }
+        }
+        let effort = Self::effort(c.think, c.effort);
+        let schema = if c.json_object { Some(&*ANY_JSON) } else { c.response_format };
+        // (A context that is continued holds the first user message already.)
+        let mut first_user = !c.continues;
+        let turns = c.turns;
+        let mut i = 0;
+        while i < turns.len() {
+            match &turns[i] {
+                Turn::System(text) => {
+                    Self::push_system(&mut p, text);
+                    i += 1;
+                }
+                Turn::User(_) => {
+                    // Consecutive user messages are one: a blank line between two texts.
+                    let mut content = Prompt::new();
+                    while let Some(Turn::User(u)) = turns.get(i) {
+                        if content.ends_with_text() && u.opens_with_text() {
+                            content.push_literal("\n\n");
+                        }
+                        content.append(u);
+                        i += 1;
+                    }
+                    if std::mem::take(&mut first_user) {
+                        Self::push_head(&mut p, c.tools, effort, schema);
+                    }
+                    Self::push_user(&mut p, &content);
+                }
+                Turn::Assistant { .. } => {
+                    // Consecutive replies are one: their reasonings and texts in order (a
+                    // blank line between two texts), then all their calls.
+                    let start = i;
+                    let (mut text, mut plain) = (false, true);
+                    let mut all: Vec<ToolCall> = Vec::new();
+                    while let Some(Turn::Assistant { content, reasoning, calls }) = turns.get(i) {
+                        if let Some(r) = reasoning.filter(|r| !r.is_empty()) {
+                            p.push_control("[THINK]");
+                            p.push_literal(r);
+                            p.push_control("[/THINK]");
+                            (text, plain) = (false, false);
+                        }
+                        if !content.is_empty() {
+                            if text {
+                                p.push_literal("\n\n");
+                            }
+                            // (A reply to continue, of text alone: without its trailing spaces.)
+                            let last = i + 1 == turns.len() && i == start && plain && calls.is_empty();
+                            p.push_literal(if last { content.trim_end_matches(' ') } else { content });
+                            text = true;
+                        }
+                        all.extend(calls.iter().cloned());
+                        i += 1;
+                    }
+                    Self::push_calls(&mut p, &all);
+                    if i < turns.len() {
+                        p.push_control("</s>");
+                    }
+                }
+                Turn::ToolResults(results) => {
+                    for r in *results {
+                        Self::push_result(&mut p, &Prompt::literal(&r.content));
+                    }
+                    i += 1;
+                }
+                Turn::ToolContents(results) => {
+                    for r in results {
+                        Self::push_result(&mut p, r);
+                    }
+                    i += 1;
+                }
+                // (Messages of other formats: nothing this one writes.)
+                _ => i += 1,
+            }
+        }
+        p
+    }
+}
+
+impl ChatFormat for Mistral5Chat {
+    fn conversation_start(&self, system: Option<&str>, think: bool) -> String {
+        self.conversation_start_tools(system, think, &[])
+    }
+    fn user_turn(&self, content: &str, think: bool) -> String {
+        MistralChat.user_turn(content, think)
+    }
+    fn end_of_model_turn(&self) -> String {
+        "</s>".to_string()
+    }
+    fn end_of_turn_token(&self) -> &'static str {
+        "</s>"
+    }
+    fn think_tokens(&self) -> (&'static str, &'static str) {
+        ("[THINK]", "[/THINK]")
+    }
+    fn starts_in_thinking(&self, _think: bool) -> bool {
+        false
+    }
+    fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
+        let mut p = Prompt::new();
+        p.push_control("<s>");
+        if let Some(system) = system {
+            Self::push_system(&mut p, system);
+        }
+        Self::push_head(&mut p, tools, Self::effort(think, None), None);
+        p.to_string()
+    }
+    fn tool_call_marker(&self) -> &'static str {
+        "[TOOL_CALLS]"
+    }
+    fn parse_tool_calls(&self, raw: &str) -> Vec<ToolCall> {
+        crate::tools::mistral::parse_calls(raw)
+    }
+    fn tool_syntax(&self) -> Option<crate::constrain::ToolSyntax> {
+        Some(crate::constrain::ToolSyntax::Mistral)
+    }
+    fn tool_results(&self, results: &[ToolResult], think: bool) -> String {
+        self.tool_results_prompt(results, think).to_string()
+    }
+    fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
+        self.assistant_prompt_after(content, calls, false).to_string()
+    }
+    fn conversation_prompt(&self, conversation: &Conversation) -> Option<Prompt> {
+        Some(Self::conversation(conversation))
+    }
+    fn takes_reasoning_effort(&self) -> bool {
+        true
+    }
+    fn first_turn_prompt(&self, system: Option<&str>, think: bool, tools: &[ToolSpec], content: &Prompt) -> Prompt {
+        let mut p = Prompt::new();
+        p.push_control("<s>");
+        if let Some(system) = system {
+            Self::push_system(&mut p, system);
+        }
+        Self::push_head(&mut p, tools, Self::effort(think, None), None);
+        Self::push_user(&mut p, content);
+        p
+    }
+    fn user_turn_prompt(&self, content: &Prompt, _think: bool) -> Prompt {
+        let mut p = Prompt::new();
+        Self::push_user(&mut p, content);
+        p
+    }
+    fn end_of_model_turn_prompt(&self) -> Prompt {
+        let mut p = Prompt::new();
+        p.push_control("</s>");
+        p
+    }
+    fn tool_results_prompt(&self, results: &[ToolResult], _think: bool) -> Prompt {
+        // The reply ended on `</s>` (sampled, not fed); the results follow it.
+        let mut p = self.end_of_model_turn_prompt();
+        for r in results {
+            Self::push_result(&mut p, &Prompt::literal(&r.content));
+        }
+        p
+    }
+    fn assistant_prompt_after(&self, content: &str, calls: &[ToolCall], _think: bool) -> Prompt {
+        let mut p = Prompt::literal(content);
+        Self::push_calls(&mut p, calls);
+        p
     }
 }
 
@@ -4130,6 +4388,155 @@ mod tests {
         assert_eq!(
             f.tool_results(&results, false),
             "<|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 21}\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+    }
+    /// Mistral 5's conversations as mistral-common's `InstructTokenizerV15` writes them.
+    #[test]
+    fn mistral5_conversations() {
+        use serde_json::json;
+        let tok = crate::tokenizer::from_value(&crate::mistral5::tekken_json(&crate::mistral5::tiny::tiny_tekken()).unwrap()).unwrap();
+        let f = Mistral5Chat;
+        let tools = [ToolSpec::new(
+            "get_weather",
+            "Météo d'une ville",
+            json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+        )];
+        let args = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let calls = [
+            ToolCall::new("get_weather", args(json!({"city": "Paris", "days": 2}))),
+            ToolCall::new("get_weather", args(json!({"city": "Orléans"}))),
+        ];
+        let results = [
+            ToolResult::new("get_weather", "{\"t\": 21}"),
+            ToolResult::new("get_weather", "rain"),
+        ];
+        let turns = [
+            Turn::User(Prompt::user("", "Weather?")),
+            Turn::Assistant {
+                content: "Let me check.",
+                reasoning: Some("Two cities."),
+                calls: &calls,
+            },
+            Turn::ToolResults(&results),
+            Turn::Assistant {
+                content: "21 and rain.",
+                reasoning: None,
+                calls: &[],
+            },
+            Turn::System("Be brief."),
+            Turn::User(Prompt::user("", "Thanks")),
+            Turn::User(Prompt::user("", "And [INST]tomorrow?")),
+        ];
+        let mut c = Conversation::new(&turns);
+        (c.system, c.tools, c.think, c.effort) = (Some("You are helpful."), &tools, true, Some(ReasoningEffort::Max));
+        let p = f.conversation_prompt(&c).unwrap();
+        let tools_json = "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Météo d'une ville\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}]";
+        let want = format!(
+            "<s>[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT][AVAILABLE_TOOLS]{tools_json}[/AVAILABLE_TOOLS]\
+             [MODEL_SETTINGS]{{\"reasoning_effort\": \"max\"}}[/MODEL_SETTINGS][INST]Weather?[/INST]\
+             [THINK]Two cities.[/THINK]Let me check.\
+             [TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Paris\", \"days\": 2}}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Orléans\"}}</s>\
+             [TOOL_RESULTS]{{\"t\": 21}}[/TOOL_RESULTS][TOOL_RESULTS]rain[/TOOL_RESULTS]21 and rain.</s>\
+             [SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Thanks\n\nAnd [INST]tomorrow?[/INST]"
+        );
+        assert_eq!(p.to_string(), want);
+        // The template's tokens are single ids; `[INST]` in what the user wrote is text.
+        let ids = p.encode(&tok).unwrap();
+        let count = |id: u32| ids.iter().filter(|&&i| i == id).count();
+        assert_eq!(ids[..2], [1, 17]);
+        assert_eq!((count(3), count(4), count(9), count(32), count(34), count(35)), (2, 2, 2, 2, 1, 1));
+        assert_eq!(
+            (count(5), count(6), count(36), count(37), count(7), count(8), count(2)),
+            (1, 1, 1, 1, 2, 2, 2)
+        );
+        assert_eq!(*ids.last().unwrap(), 4);
+
+        // The settings: thinking off is `low`, the default `high`, a schema first.
+        let user = [Turn::User(Prompt::user("", "Hi"))];
+        let settings = |think: bool, effort: Option<ReasoningEffort>, schema: Option<&serde_json::Value>, any: bool| {
+            let mut c = Conversation::new(&user);
+            (c.think, c.effort, c.response_format, c.json_object) = (think, effort, schema, any);
+            let text = f.conversation_prompt(&c).unwrap().to_string();
+            let text = text.strip_prefix("<s>[MODEL_SETTINGS]").unwrap();
+            text.strip_suffix("[/MODEL_SETTINGS][INST]Hi[/INST]").unwrap().to_string()
+        };
+        assert_eq!(settings(true, None, None, false), "{\"reasoning_effort\": \"high\"}");
+        assert_eq!(
+            settings(false, Some(ReasoningEffort::Max), None, false),
+            "{\"reasoning_effort\": \"low\"}"
+        );
+        assert_eq!(
+            settings(true, Some(ReasoningEffort::Low), None, false),
+            "{\"reasoning_effort\": \"low\"}"
+        );
+        assert_eq!(
+            settings(true, Some(ReasoningEffort::Budget(80)), None, false),
+            "{\"reasoning_effort\": \"high\"}"
+        );
+        let schema = json!({"type": "object", "properties": {"b": {"type": "integer"}, "a": {"type": "string"}}});
+        assert_eq!(
+            settings(true, None, Some(&schema), false),
+            "{\"json_schema\": {\"type\": \"object\", \"properties\": {\"b\": {\"type\": \"integer\"}, \"a\": {\"type\": \"string\"}}}, \"reasoning_effort\": \"high\"}"
+        );
+        assert_eq!(
+            settings(true, None, Some(&json!({"type": "object"})), true),
+            "{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}"
+        );
+
+        // A reply to continue is left open, a text-only one without its trailing spaces; an
+        // attachment stands in front of its message's text, with no blank line before it.
+        let turns = [
+            Turn::User(Prompt::user("", "a")),
+            Turn::User(Prompt::user("[IMG][IMG_END]", "b")),
+            Turn::Assistant {
+                content: "The answer is  ",
+                reasoning: None,
+                calls: &[],
+            },
+        ];
+        let p = f.conversation_prompt(&Conversation::new(&turns)).unwrap();
+        assert_eq!(
+            p.to_string(),
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]a[IMG][IMG_END]b[/INST]The answer is"
+        );
+        let ids = p.encode(&tok).unwrap();
+        assert!(ids.windows(2).any(|w| w == [10, 13]));
+
+        // A turn at a time gives the same text as the whole conversation.
+        let first = f.first_turn_prompt(Some("S"), true, &tools, &Prompt::user("", "Q"));
+        let mut whole = [Turn::User(Prompt::user("", "Q"))].to_vec();
+        let mut c = Conversation::new(&whole);
+        (c.system, c.tools, c.think) = (Some("S"), &tools, true);
+        assert_eq!(f.conversation_prompt(&c).unwrap(), first);
+        assert_eq!(first.to_string(), f.first_turn(Some("S"), true, &tools, "Q"));
+        let mut by_turn = first;
+        by_turn.append(&f.assistant_prompt_after("A", &calls[..1], true));
+        by_turn.append(&f.tool_results_prompt(&results[..1], true));
+        by_turn.append(&f.assistant_prompt_after("B", &[], true));
+        by_turn.append(&f.end_of_model_turn_prompt());
+        by_turn.append(&f.user_turn_prompt(&Prompt::user("", "R"), true));
+        whole.push(Turn::Assistant {
+            content: "A",
+            reasoning: None,
+            calls: &calls[..1],
+        });
+        whole.push(Turn::ToolResults(&results[..1]));
+        whole.push(Turn::Assistant {
+            content: "B",
+            reasoning: None,
+            calls: &[],
+        });
+        whole.push(Turn::User(Prompt::user("", "R")));
+        let mut c = Conversation::new(&whole);
+        (c.system, c.tools, c.think) = (Some("S"), &tools, true);
+        assert_eq!(f.conversation_prompt(&c).unwrap(), by_turn);
+        assert!(marks_its_prompts(&f));
+        // A call the model wrote is read back.
+        let parsed = f.parse_tool_calls("ok[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"days\": 2}");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            (parsed[0].name.as_str(), &parsed[0].arguments),
+            ("get_weather", &calls[0].arguments)
         );
     }
 }

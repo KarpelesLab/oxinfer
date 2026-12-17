@@ -149,6 +149,16 @@ impl Prompt {
         self.push_literal(rest);
     }
 
+    /// Whether the prompt opens with literal text (what a user wrote, not an attachment).
+    pub fn opens_with_text(&self) -> bool {
+        matches!(self.parts.first(), Some((Kind::Literal, _)))
+    }
+
+    /// Whether the prompt ends with literal text.
+    pub fn ends_with_text(&self) -> bool {
+        matches!(self.parts.last(), Some((Kind::Literal, _)))
+    }
+
     /// Appends the parts of `other`.
     pub fn append(&mut self, other: &Prompt) {
         for (kind, text) in &other.parts {

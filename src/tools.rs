@@ -348,6 +348,18 @@ pub mod mistral {
         format!("[TOOL_CALLS]{}[ARGS]{}", c.name, Value::Object(c.arguments.clone()))
     }
 
+    /// The arguments of a call as mistral-common writes them from tokenizer v11 on
+    /// (`json.dumps(arguments, ensure_ascii=False)`).
+    pub fn arguments(c: &ToolCall) -> String {
+        qwen::py_json(&Value::Object(c.arguments.clone()))
+    }
+
+    /// The function schemas between `[AVAILABLE_TOOLS]` and `[/AVAILABLE_TOOLS]`.
+    pub fn tools_json(tools: &[ToolSpec]) -> String {
+        let text = available_tools(tools);
+        text["[AVAILABLE_TOOLS]".len()..text.len() - "[/AVAILABLE_TOOLS]".len()].to_string()
+    }
+
     /// A tool message: `[TOOL_RESULTS]content[/TOOL_RESULTS]`.
     pub fn response(r: &ToolResult) -> String {
         format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", r.content)

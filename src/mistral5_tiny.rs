@@ -1,4 +1,4 @@
-//! A tiny random Mistral 5 checkpoint in Mistral's layout (`params.json`,
+//! A tiny random Mistral 5 checkpoint in Mistral's layout (`params.json`, `tekken.json`,
 //! `consolidated.safetensors`: noise from a fixed-seed generator, deterministic, meaningless),
 //! for tests that run the model and the engine without a real one and without Python
 //! ([`write_tiny`]). It only needs to run: nothing here is checked against Mistral's code
@@ -25,6 +25,76 @@ impl Rng {
     fn next(&mut self) -> f32 {
         (self.bits() as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
     }
+}
+
+/// The pre-tokenizer pattern of the released `tekken.json` files (tokenizer version `v15`).
+pub const TEKKEN_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The size of [`tiny_tekken`]'s vocabulary: 40 special tokens, the 256 bytes and 8 longer
+/// tokens.
+pub const TINY_VOCAB: usize = 304;
+
+/// A small `tekken.json` in the released files' layout: the special tokens of version `v15`
+/// with their ids (`[THINK]` and `[/THINK]` are no control tokens), the bytes and a few longer
+/// tokens, the released pattern.
+pub fn tiny_tekken() -> Value {
+    const NAMED: [(usize, &str); 26] = [
+        (0, "<unk>"),
+        (1, "<s>"),
+        (2, "</s>"),
+        (3, "[INST]"),
+        (4, "[/INST]"),
+        (5, "[AVAILABLE_TOOLS]"),
+        (6, "[/AVAILABLE_TOOLS]"),
+        (7, "[TOOL_RESULTS]"),
+        (8, "[/TOOL_RESULTS]"),
+        (9, "[TOOL_CALLS]"),
+        (10, "[IMG]"),
+        (11, "<pad>"),
+        (12, "[IMG_BREAK]"),
+        (13, "[IMG_END]"),
+        (14, "[PREFIX]"),
+        (15, "[MIDDLE]"),
+        (16, "[SUFFIX]"),
+        (17, "[SYSTEM_PROMPT]"),
+        (18, "[/SYSTEM_PROMPT]"),
+        (19, "[TOOL_CONTENT]"),
+        (32, "[ARGS]"),
+        (33, "[CALL_ID]"),
+        (34, "[THINK]"),
+        (35, "[/THINK]"),
+        (36, "[MODEL_SETTINGS]"),
+        (37, "[/MODEL_SETTINGS]"),
+    ];
+    let special: Vec<Value> = NAMED
+        .iter()
+        .map(|&(rank, name)| json!({"rank": rank, "token_str": name, "is_control": !matches!(rank, 34 | 35)}))
+        .collect();
+    let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    tokens.extend(
+        ["th", "he", " t", "the", " the", "in", "ing", ": "]
+            .iter()
+            .map(|t| t.as_bytes().to_vec()),
+    );
+    assert_eq!(tokens.len() + 40, TINY_VOCAB);
+    let vocab: Vec<Value> = tokens
+        .iter()
+        .enumerate()
+        .map(|(rank, t)| json!({"rank": rank, "token_bytes": crate::b64::encode(t), "token_str": String::from_utf8_lossy(t)}))
+        .collect();
+    json!({
+        "config": {
+            "pattern": TEKKEN_PATTERN, "num_vocab_tokens": TINY_VOCAB, "default_vocab_size": TINY_VOCAB,
+            "default_num_special_tokens": 40, "version": "v15",
+        },
+        "vocab": vocab,
+        "special_tokens": special,
+        "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2},
+        "model_settings_builder": {
+            "reasoning_effort": {"type": "enum", "accepts_none": true, "default": "high", "values": ["low", "high", "max"]},
+            "json_schema": {"type": "json_schema", "accepts_none": false, "default": null},
+        },
+    })
 }
 
 /// `params.json` of the tiny model with a vocabulary of `vocab` tokens; `over`: keys replaced.
@@ -236,5 +306,278 @@ pub fn write_tiny(dir: &Path, params: &Value) -> Result<Mistral5Config> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("consolidated.safetensors"), file)?;
     std::fs::write(dir.join("params.json"), params.to_string())?;
+    // (The tokenizer, when the vocabulary is its size.)
+    if c.vocab_size == TINY_VOCAB {
+        std::fs::write(dir.join("tekken.json"), tiny_tekken().to_string())?;
+    }
     Ok(c)
+}
+
+/// Writes the checkpoint of `dir` ([`write_tiny`] with bf16 experts) as the GGUF file `path`,
+/// in float32, as llama.cpp converts the release: its `nemochonk` files (the stream weights
+/// after their sigmoids, a recurrent block's keys, values and strengths update first), or with
+/// `fork` the `mistral5` files of the `nemochonk` branch of fakerybakery/llama.cpp (the stream
+/// logits as stored, Mistral's row order, other names). Both fold `-exp(A_log)`, join the three
+/// convolution kernels and stack a block's experts. The tokenizer of [`tiny_tekken`] goes into
+/// the header when the vocabulary is its size.
+pub fn write_tiny_gguf(dir: &Path, path: &Path, fork: bool) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    let c = Mistral5Config::load(dir)?;
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let (h, v, ns) = (c.dim, c.vocab_size, c.streams);
+    let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut put = |to: String, from: &str, shape: Vec<usize>| -> Result<()> {
+        let x = files.f32(from).with_context(|| from.to_string())?;
+        anyhow::ensure!(
+            x.len() == shape.iter().product::<usize>(),
+            "{from}: {} values for {shape:?}",
+            x.len()
+        );
+        tensors.push((to, shape, x));
+        Ok(())
+    };
+    put("token_embd.weight".into(), "tok_embeddings.weight", vec![v, h])?;
+    put("output.weight".into(), "output.weight", vec![v, h])?;
+    put("output_norm.weight".into(), "norm.weight", vec![h])?;
+    let mut extra: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    // A reader's weights, and a writer's.
+    let read = |extra: &mut Vec<(String, Vec<usize>, Vec<f32>)>, to: String, from: &str| -> Result<()> {
+        let x = files.f32(from)?;
+        extra.push((to, vec![ns], if fork { x } else { x.into_iter().map(sig).collect() }));
+        Ok(())
+    };
+    let conn = |extra: &mut Vec<(String, Vec<usize>, Vec<f32>)>, blk: &str, kind: &str, from: &str| -> Result<()> {
+        let w = files.f32(&format!("{from}writer.write_logit"))?;
+        let r = files.f32(&format!("{from}writer.discount.retention_logit"))?;
+        if fork {
+            read(
+                extra,
+                format!("{blk}{kind}_wide_res_read.weight"),
+                &format!("{from}reader.read_logit"),
+            )?;
+            extra.push((format!("{blk}{kind}_wide_res_write.weight"), vec![ns], w));
+            extra.push((format!("{blk}{kind}_wide_res_retention.weight"), vec![ns], r));
+        } else {
+            read(extra, format!("{blk}hc_{kind}_read.weight"), &format!("{from}reader.read_logit"))?;
+            extra.push((
+                format!("{blk}hc_{kind}_write.weight"),
+                vec![ns],
+                w.into_iter().map(|x| 2.0 * sig(x)).collect(),
+            ));
+            let mut mix = vec![0f32; ns * ns];
+            for (s, x) in r.into_iter().enumerate() {
+                mix[s * ns + s] = 1.0 - c.max_forget * sig(-x);
+            }
+            extra.push((format!("{blk}hc_{kind}_mix.weight"), vec![ns, ns], mix));
+        }
+        Ok(())
+    };
+    read(
+        &mut extra,
+        if fork { "wide_res_readout.weight" } else { "hc_head_read.weight" }.into(),
+        "wide_residual_readout.read_logit",
+    )?;
+    let g = &c.gdp;
+    let (nh, r, dk, dv, kn) = (g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
+    // Rows `[head][update][d]` of `[.., h]` as `[update][head][d]`.
+    let update_first = |x: Vec<f32>, d: usize, cols: usize| -> Vec<f32> {
+        if fork {
+            return x;
+        }
+        let mut out = vec![0f32; x.len()];
+        for hh in 0..nh {
+            for j in 0..r {
+                let (from, to) = ((hh * r + j) * d * cols, (j * nh + hh) * d * cols);
+                out[to..to + d * cols].copy_from_slice(&x[from..from + d * cols]);
+            }
+        }
+        out
+    };
+    for (i, b) in c.blocks.iter().enumerate() {
+        let (blk, lp) = (format!("blk.{i}."), format!("layers.{}.", b.layer));
+        let p = format!("{lp}attention.");
+        put(format!("{blk}attn_norm.weight"), &format!("{lp}attention_norm.weight"), vec![h])?;
+        conn(&mut extra, &blk, "attn", &format!("{lp}attention_connection."))?;
+        match b.mixer {
+            MixerKind::Gdp => {
+                put(format!("{blk}attn_q.weight"), &format!("{p}wq.weight"), vec![nh * dk, h])?;
+                put(format!("{blk}attn_gate.weight"), &format!("{p}wo_gate.weight"), vec![nh * dv, h])?;
+                put(format!("{blk}ssm_alpha.weight"), &format!("{p}w_decay.weight"), vec![nh, h])?;
+                put(format!("{blk}ssm_dt.bias"), &format!("{p}decay.dt_bias"), vec![nh])?;
+                put(format!("{blk}ssm_norm.weight"), &format!("{p}o_norm.weight"), vec![nh * dv])?;
+                let out = if fork { "ssm_out.weight" } else { "attn_output.weight" };
+                put(format!("{blk}{out}"), &format!("{p}wo.weight"), vec![h, nh * dv])?;
+                let k = update_first(files.f32(&format!("{p}wk.weight"))?, dk, h);
+                let vv = update_first(files.f32(&format!("{p}wv.weight"))?, dv, h);
+                let beta = update_first(files.f32(&format!("{p}w_beta.weight"))?, 1, h);
+                let a: Vec<f32> = files.f32(&format!("{p}decay.A_log"))?.iter().map(|a| -a.exp()).collect();
+                let mut conv = files.f32(&format!("{p}q_conv1d.weight"))?;
+                conv.extend(update_first(files.f32(&format!("{p}k_conv1d.weight"))?, dk, kn));
+                conv.extend(update_first(files.f32(&format!("{p}v_conv1d.weight"))?, dv, kn));
+                extra.push((format!("{blk}attn_k.weight"), vec![nh * r * dk, h], k));
+                extra.push((format!("{blk}attn_v.weight"), vec![nh * r * dv, h], vv));
+                extra.push((format!("{blk}ssm_beta.weight"), vec![nh * r, h], beta));
+                extra.push((format!("{blk}{}", if fork { "ssm_a" } else { "ssm_a.weight" }), vec![nh], a));
+                extra.push((format!("{blk}ssm_conv1d.weight"), vec![g.channels(), kn], conv));
+            }
+            MixerKind::Attention => {
+                let (q, kv, ic) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim, &c.indexer);
+                for (to, from, shape) in [
+                    ("attn_q.weight", "wq.weight", vec![q, h]),
+                    ("attn_k.weight", "wk.weight", vec![kv, h]),
+                    ("attn_v.weight", "wv.weight", vec![kv, h]),
+                    ("attn_output.weight", "wo.weight", vec![h, q]),
+                    ("indexer.q_norm.weight", "indexer.q_input_norm.weight", vec![h]),
+                    ("indexer.q_norm.bias", "indexer.q_input_norm.bias", vec![h]),
+                    ("indexer.attn_q_b.weight", "indexer.wq_b.weight", vec![ic.heads * ic.dim, h]),
+                    ("indexer.attn_k.weight", "indexer.wk.weight", vec![ic.dim, h]),
+                    ("indexer.k_norm.weight", "indexer.k_norm.weight", vec![ic.dim]),
+                    ("indexer.k_norm.bias", "indexer.k_norm.bias", vec![ic.dim]),
+                    ("indexer.proj.weight", "indexer.weights_proj.weight", vec![ic.heads, h]),
+                ] {
+                    put(format!("{blk}{to}"), &format!("{p}{from}"), shape)?;
+                }
+            }
+        }
+        let fp = format!("layers.{}.", b.ffn_layer);
+        if b.ffn != FfnKind::None {
+            put(format!("{blk}ffn_norm.weight"), &format!("{fp}ffn_norm.weight"), vec![h])?;
+            conn(&mut extra, &blk, "ffn", &format!("{fp}ffn_connection."))?;
+        }
+        match b.ffn {
+            FfnKind::None => {}
+            FfnKind::Dense => {
+                put(
+                    format!("{blk}ffn_up.weight"),
+                    &format!("{fp}ffn.ffn.w1.weight"),
+                    vec![c.hidden_dim, h],
+                )?;
+                put(
+                    format!("{blk}ffn_down.weight"),
+                    &format!("{fp}ffn.ffn.w2.weight"),
+                    vec![h, c.hidden_dim],
+                )?;
+            }
+            FfnKind::Moe => {
+                let (ne, f, l) = (c.moe.experts, c.moe.hidden, c.moe.latent);
+                let names = if fork {
+                    [
+                        "ffn_shortcut_wide_res_read",
+                        "ffn_shortcut_norm",
+                        "ffn_routed_down",
+                        "ffn_routed_up",
+                    ]
+                } else {
+                    ["hc_moe_read", "ffn_pre_exp_norm", "ffn_latent_down", "ffn_latent_up"]
+                };
+                read(
+                    &mut extra,
+                    format!("{blk}{}.weight", names[0]),
+                    &format!("{fp}shortcut_moe_reader.read_logit"),
+                )?;
+                for (to, from, shape) in [
+                    (names[1], "shortcut_moe_pre_norm.weight", vec![h]),
+                    (names[2], "routed_expert_down_proj.weight", vec![l, h]),
+                    (names[3], "routed_expert_up_proj.weight", vec![h, l]),
+                    ("ffn_routed_norm", "routed_expert_norm.weight", vec![l]),
+                    ("ffn_gate_inp", "gate.weight", vec![ne, h]),
+                    ("ffn_up_shexp", "shared_experts.w1.weight", vec![f, h]),
+                    ("ffn_down_shexp", "shared_experts.w2.weight", vec![h, f]),
+                ] {
+                    put(format!("{blk}{to}.weight"), &format!("{fp}{from}"), shape)?;
+                }
+                put(format!("{blk}exp_probs_b.bias"), &format!("{fp}router_biases"), vec![ne])?;
+                for (to, w, shape) in [("ffn_up_exps", "w1", vec![ne, f, l]), ("ffn_down_exps", "w2", vec![ne, l, f])] {
+                    let mut all = Vec::new();
+                    for e in 0..ne {
+                        all.extend(files.f32(&format!("{fp}experts.{e}.{w}.weight"))?);
+                    }
+                    extra.push((format!("{blk}{to}.weight"), shape, all));
+                }
+            }
+        }
+    }
+    tensors.extend(extra);
+    let per_block = |f: &dyn Fn(&Block) -> usize| Meta::U32s(c.blocks.iter().map(|b| f(b) as u32).collect());
+    let arch: &'static str = if fork { "mistral5" } else { "nemochonk" };
+    let key = |k: &str| -> &'static str { Box::leak(format!("{arch}.{k}").into_boxed_str()) };
+    let mut meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str(arch)),
+        (key("block_count"), Meta::U32(c.blocks.len() as u32)),
+        (key("context_length"), Meta::U32(c.context as u32)),
+        (key("embedding_length"), Meta::U32(h as u32)),
+        (key("vocab_size"), Meta::U32(v as u32)),
+        (key("attention.head_count"), Meta::U32(c.n_heads as u32)),
+        (
+            key("attention.head_count_kv"),
+            per_block(&|b| if b.mixer == MixerKind::Attention { c.n_kv_heads } else { 0 }),
+        ),
+        (key("attention.key_length"), Meta::U32(c.head_dim as u32)),
+        (
+            key("feed_forward_length"),
+            per_block(&|b| if b.ffn == FfnKind::Dense { c.hidden_dim } else { 0 }),
+        ),
+        (
+            key("expert_feed_forward_length"),
+            per_block(&|b| if b.ffn == FfnKind::Moe { c.moe.hidden } else { 0 }),
+        ),
+        (key("attention.layer_norm_rms_epsilon"), Meta::F32(c.norm_eps)),
+        (key("attention.layer_norm_epsilon"), Meta::F32(c.indexer.eps)),
+        (key("attention.indexer.head_count"), Meta::U32(c.indexer.heads as u32)),
+        (key("attention.indexer.key_length"), Meta::U32(c.indexer.dim as u32)),
+        (key("attention.indexer.top_k"), Meta::U32(c.indexer.topk as u32)),
+        (key("expert_count"), Meta::U32(c.moe.experts as u32)),
+        (key("expert_used_count"), Meta::U32(c.moe.top_k as u32)),
+        (key("expert_shared_count"), Meta::U32(1)),
+        (key("expert_weights_scale"), Meta::F32(c.moe.scale)),
+        (key("expert_weights_norm"), Meta::Bool(true)),
+        (key("ssm.conv_kernel"), Meta::U32(kn as u32)),
+        (key("ssm.group_count"), Meta::U32(nh as u32)),
+        (key("ssm.time_step_rank"), Meta::U32(nh as u32)),
+        (key("ssm.state_size"), Meta::U32(dk as u32)),
+        (key("ssm.inner_size"), Meta::U32((nh * dv) as u32)),
+    ];
+    if fork {
+        meta.push((key("expert_latent_length"), Meta::U32(c.moe.latent as u32)));
+        meta.push((key("expert_bias_in_logits"), Meta::Bool(c.moe.bias_on_logits)));
+        meta.push((key("gdp.householder_count"), Meta::U32(r as u32)));
+        meta.push((key("wide_residual.stream_count"), Meta::U32(ns as u32)));
+        meta.push((key("wide_residual.max_forget"), Meta::F32(c.max_forget)));
+        meta.push((key("activation.relu_sqr_clamp"), Meta::F32(c.clamp)));
+        if let Some(lb) = g.decay_min {
+            meta.push((key("gdp.decay_lower_bound"), Meta::F32(lb)));
+        }
+    } else {
+        meta.push((key("moe_latent_size"), Meta::U32(c.moe.latent as u32)));
+        meta.push((
+            key("router_bias_space"),
+            Meta::Str(if c.moe.bias_on_logits { "logit" } else { "score" }),
+        ));
+        meta.push((key("hyper_connection.count"), Meta::U32(ns as u32)));
+        if let Some(lb) = g.decay_min {
+            meta.push((key("ssm.decay_min"), Meta::F32(lb)));
+        }
+    }
+    if v == TINY_VOCAB {
+        let t = tiny_tekken();
+        let chars = crate::kimi::byte_chars();
+        let mut tokens: Vec<String> = (0..40).map(|i| format!("<SPECIAL_{i}>")).collect();
+        for s in t["special_tokens"].as_array().into_iter().flatten() {
+            tokens[s["rank"].as_u64().unwrap_or(0) as usize] = s["token_str"].as_str().unwrap_or_default().to_string();
+        }
+        for e in t["vocab"].as_array().into_iter().flatten() {
+            let bytes = crate::b64::decode(e["token_bytes"].as_str().unwrap_or_default()).context("token bytes")?;
+            tokens.push(bytes.iter().map(|&b| chars[b as usize]).collect());
+        }
+        let types: Vec<i32> = (0..tokens.len()).map(|i| if i < 40 { 3 } else { 1 }).collect();
+        meta.push(("tokenizer.ggml.model", Meta::Str("gpt2")));
+        meta.push(("tokenizer.ggml.pre", Meta::Str("tekken-num3")));
+        meta.push(("tokenizer.ggml.tokens", Meta::Strs(tokens)));
+        meta.push(("tokenizer.ggml.token_type", Meta::I32s(types)));
+        meta.push(("tokenizer.ggml.bos_token_id", Meta::U32(1)));
+        meta.push(("tokenizer.ggml.eos_token_id", Meta::U32(2)));
+        meta.push(("tokenizer.ggml.add_bos_token", Meta::Bool(false)));
+    }
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }

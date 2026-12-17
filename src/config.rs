@@ -413,6 +413,10 @@ pub fn load_eos_ids(dir: &Path) -> Vec<u32> {
     {
         return found;
     }
+    // Mistral 5 (`params.json`, `tekken.json`): `</s>`.
+    if crate::mistral5::is_native_dir(dir) {
+        return vec![2];
+    }
     vec![1, 106]
 }
 

@@ -365,11 +365,11 @@ impl Header {
             "kimi-k3" => "kimi_k3",
             "kimi-k31" => "kimi_k31",
             "nemotron_h" | "nemotron_h_moe" => "nemotron_h",
-            "nemochonk" => crate::mistral5::MODEL_TYPE,
+            "nemochonk" | "mistral5" => crate::mistral5::MODEL_TYPE,
             "inkling2" => "inkling2",
             "inkling2_loop" => "inkling2_loop",
             a => bail!(
-                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, inkling2, inkling2_loop, minicpm5_moe and qwen2 are)"
+                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, minicpm5_moe and qwen2 are)"
             ),
         })
     }
@@ -940,6 +940,10 @@ impl Header {
         if pre == "kimi-k2" {
             return self.kimi_tokenizer_json();
         }
+        // Mistral 5's tekken vocabulary is a tiktoken one too: its ids are the ranks.
+        if matches!(self.arch(), "nemochonk" | "mistral5") {
+            return self.tekken_rank_tokenizer_json();
+        }
         // Llama 3 and Mistral's tekken (as their tokenizer.json): no normalizer, and a word found
         // whole in the vocabulary is one token whatever the merges say (`ignore_merges`).
         // (Inkling-2: the GPT-4o split of MiniMax's, `ignore_merges`, no normalizer. Qwen4: Qwen3.5's
@@ -1050,6 +1054,37 @@ impl Header {
                 "vocab": vocab, "merges": merges,
             },
         }))
+    }
+
+    /// Mistral 5 (`tekken-num3` of a `nemochonk` or `mistral5` file): the tekken vocabulary as
+    /// byte-level BPE whose merges follow tiktoken's ranks, which are the ids, as
+    /// [`crate::mistral5::tekken_json`] builds it from `tekken.json` (the file's own merge list
+    /// is an approximation of them and is not used). A control token is special; a user-defined
+    /// one (`[THINK]`, `[/THINK]`) is kept in decoded text.
+    fn tekken_rank_tokenizer_json(&self) -> Result<Json> {
+        let tokens = self
+            .get("tokenizer.ggml.tokens")
+            .and_then(Value::as_array)
+            .context("GGUF has no tokenizer.ggml.tokens")?;
+        let types = self.get("tokenizer.ggml.token_type").and_then(Value::as_array);
+        let (mut normal, mut added) = (Vec::new(), Vec::new());
+        for (id, t) in tokens.iter().enumerate() {
+            let s = t.as_str().context("non-string token")?;
+            // 1 normal, 3 control, 4 user-defined, 5 unused.
+            match types.and_then(|ty| ty.get(id)).and_then(Value::as_u64).unwrap_or(1) {
+                // (mistral-common: `[THINK]` and `[/THINK]` are no control tokens. Conversions
+                // mark every special token as one.)
+                ty @ (3 | 4) => added.push((s.to_string(), id as u32, ty == 3 && !matches!(s, "[THINK]" | "[/THINK]"))),
+                5 => {}
+                _ => normal.push((s.to_string(), id as u32)),
+            }
+        }
+        Ok(crate::kimi::bpe_json_with(
+            &normal,
+            &added,
+            crate::mistral5::tiny::TEKKEN_PATTERN,
+            true,
+        ))
     }
 
     /// Kimi K2 / K3 (`kimi-k2`): the tiktoken vocabulary as byte-level BPE whose merges follow
@@ -1177,6 +1212,9 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
     // Mistral 5 (NemoChonk): Mistral's naming, by block.
     if arch == "nemochonk" {
         return crate::mistral5::gguf_name(&t.name, &t.ne, n_layers);
+    }
+    if arch == "mistral5" {
+        return crate::mistral5::gguf_name_fork(&t.name, &t.ne, n_layers);
     }
     let mut shape: Vec<usize> = t.ne.iter().rev().copied().collect();
     let name = match t.name.as_str() {

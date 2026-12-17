@@ -2868,6 +2868,7 @@ fn run(mut args: Args) -> Result<()> {
         m if oxinfer::glm5::is_model_type(m) => run_glm5(args),
         m if oxinfer::longcat::is_model_type(m) => run_longcat(args),
         "kimi_k3" | "kimi_k31" => run_kimi(args),
+        m if oxinfer::mistral5::is_model_type(m) => run_mistral5(args),
         "ergo" => run_ergo(args),
         m if oxinfer::nemotron::is_model_type(m) => run_nemotron(args),
         m if oxinfer::inkling::is_model_type(m) => generate(args, run_inkling),
@@ -4093,6 +4094,89 @@ fn run_kimi(mut args: Args) -> Result<()> {
     *STREAM.lock().unwrap() = streamer.clone();
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
     let r = run_text(&args, &model, &tok, &eos, fmt, Default::default());
+    if let Some(s) = &streamer
+        && let Some(c) = s.cached_bytes()
+    {
+        eprintln!("[stream: {:.2} GB of the model files in the page cache at exit]", c as f64 / 1e9);
+    }
+    *STREAM.lock().unwrap() = None;
+    model.set_stream(None);
+    drop(streamer);
+    r
+}
+
+/// Mistral 5 Nano and Flash (see `oxinfer::mistral5`).
+fn run_mistral5(mut args: Args) -> Result<()> {
+    let t0 = Instant::now();
+    if args.mtp || args.draft.is_some() {
+        bail!("Mistral 5 has no speculative decoding here (its MTP head is not read, and it has no DSpark draft)");
+    }
+    if let oxinfer::pixtral::Mmproj::File(p) = &args.mmproj {
+        args.mmproj = oxinfer::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref())?);
+    }
+    let cfg = oxinfer::mistral5::Mistral5Config::load(&args.model)?;
+    let eos = config::load_eos_ids(&args.model);
+    // A checkpoint larger than most of RAM is streamed with a page-cache budget of 70% of RAM,
+    // unless `--no-stream` (or `--mmap`) asks for plain demand paging.
+    let size: u64 = oxinfer::safetensors::checkpoint_bytes(&args.model);
+    if oxinfer::mistral4::too_big(size) && args.no_stream {
+        args.mmap = true;
+    }
+    if oxinfer::mistral4::too_big(size) && !args.stream && !args.mmap {
+        let budget = oxinfer::mistral5::default_stream().cache_budget.unwrap_or(0) as f64 / 1e9;
+        args.cache_budget_gb = Some(args.cache_budget_gb.unwrap_or(budget));
+        eprintln!(
+            "[the {:.0} GB checkpoint does not fit in memory: streaming it (--stream --cache-budget-gb {:.0})]",
+            size as f64 / 1e9,
+            args.cache_budget_gb.unwrap()
+        );
+        args.stream = true;
+    }
+    args.mmap |= args.stream;
+    let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
+    let mut model = oxinfer::mistral5::Mistral5Model::load(cfg, &files, args.quant)?;
+    let tok = load_tokenizer(&args.model)?;
+    let fmt: &dyn ChatFormat = &chat::Mistral5Chat;
+    let eos = chat::with_turn_end(fmt, &tok, eos);
+    let c = &model.cfg;
+    let attention = c
+        .blocks
+        .iter()
+        .filter(|b| b.mixer == oxinfer::mistral5::MixerKind::Attention)
+        .count();
+    eprintln!(
+        "[loaded Mistral 5: {} blocks ({} recurrent, {} attention), width {}, {:.1} GB checkpoint ({}), {} weights reading {:.2} GB/token, {} threads, {:.2}s]",
+        c.n_blocks(),
+        c.n_blocks() - attention,
+        attention,
+        c.dim,
+        files.total_bytes() as f64 / 1e9,
+        if args.mmap || gpu_maps_weights() { "mmap" } else { "in RAM" },
+        if files.metadata("format") == Some("gguf") {
+            "GGUF".to_string()
+        } else {
+            format!("{:?}", model.quant)
+        },
+        model.streamed_bytes() as f64 / 1e9,
+        pool::threads(),
+        t0.elapsed().as_secs_f64()
+    );
+    if let Some(out) = &args.save_quantized {
+        return save_quantized(&args.model, out, &files, model.quant);
+    }
+    let mm = if mm_request(&args).is_empty() {
+        Default::default()
+    } else {
+        oxinfer::mm::prepare(&mm_request(&args), &files, model.cfg.dim)?
+    };
+    let streamer = if args.stream {
+        Some(start_stream(&args, |o| oxinfer::stream::attach_mistral5(&mut model, &files, o))?)
+    } else {
+        None
+    };
+    *STREAM.lock().unwrap() = streamer.clone();
+    TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
+    let r = run_text(&args, &model, &tok, &eos, fmt, mm);
     if let Some(s) = &streamer
         && let Some(c) = s.cached_bytes()
     {

@@ -6,6 +6,8 @@
 //! ```text
 //! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]
 //! mistral5_check --write-tiny DIR [--bf16-experts] [--logit-bias] [--decay-min X]
+//! mistral5_check --tokenize MODEL FILE
+//! mistral5_check --chat MODEL FILE
 //! ```
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
@@ -13,6 +15,8 @@
 //! of the top token. `--dump` writes the logits (prefill rows, then decode rows; f32).
 //! `--write-tiny` writes the tiny random checkpoint of `oxinfer::mistral5::tiny` (Mistral's
 //! layout: `params.json`, `consolidated.safetensors`), which the reference script reads too.
+//! `--tokenize` prints the ids of each line of FILE (a JSON string each), as literal text;
+//! `--chat` those of the prompt of each line's conversation (see `chat_prompt`).
 
 use anyhow::{Context, Result};
 use oxinfer::mistral5::{Mistral5Config, Mistral5Model};
@@ -86,12 +90,90 @@ fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+/// The prompt of a conversation given as JSON: `system`, `tools` (`name`, `description`,
+/// `parameters`), `think`, `effort`, `schema`, `json_object` and `messages` (`role` `system` /
+/// `user` / `assistant` / `tool`, `content`, and for a reply `reasoning` and `calls` of `name`
+/// and `arguments`; `media`: the placeholders of a user message's attachments).
+fn chat_prompt(c: &serde_json::Value) -> Result<oxinfer::prompt::Prompt> {
+    use oxinfer::chat::{ChatFormat, Conversation, Mistral5Chat, Turn};
+    use oxinfer::prompt::Prompt;
+    use oxinfer::tools::{ToolCall, ToolResult, ToolSpec};
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let tools: Vec<ToolSpec> = list(&c["tools"])
+        .iter()
+        .map(|t| ToolSpec::new(text(&t["name"]), text(&t["description"]), t["parameters"].clone()))
+        .collect();
+    let messages = list(&c["messages"]);
+    let calls: Vec<Vec<ToolCall>> = messages
+        .iter()
+        .map(|m| {
+            list(&m["calls"])
+                .iter()
+                .map(|k| ToolCall::new(text(&k["name"]), k["arguments"].as_object().cloned().unwrap_or_default()))
+                .collect()
+        })
+        .collect();
+    let results: Vec<Vec<ToolResult>> = messages.iter().map(|m| vec![ToolResult::new("", text(&m["content"]))]).collect();
+    let mut turns = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        let content = m["content"].as_str().unwrap_or_default();
+        turns.push(match m["role"].as_str().context("role")? {
+            "system" => Turn::System(content),
+            "user" => Turn::User(Prompt::user(m["media"].as_str().unwrap_or_default(), content)),
+            "assistant" => Turn::Assistant {
+                content,
+                reasoning: m["reasoning"].as_str(),
+                calls: &calls[i],
+            },
+            "tool" => Turn::ToolResults(&results[i]),
+            r => anyhow::bail!("role {r}"),
+        });
+    }
+    let mut conv = Conversation::new(&turns);
+    conv.system = c["system"].as_str();
+    conv.tools = &tools;
+    conv.think = c["think"].as_bool().unwrap_or(true);
+    conv.effort = c["effort"]
+        .as_str()
+        .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
+        .transpose()?;
+    conv.response_format = Some(&c["schema"]).filter(|s| !s.is_null());
+    conv.json_object = c["json_object"].as_bool().unwrap_or(false);
+    Mistral5Chat.conversation_prompt(&conv).context("no conversation prompt")
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]";
     let model = args.next().context(usage)?;
     if model == "--write-tiny" {
         return write_tiny(args);
+    }
+    if model == "--tokenize" {
+        // Each line of FILE is a JSON string; prints its ids, and checks that they decode back.
+        let dir = args.next().context("--tokenize MODEL FILE")?;
+        let file = args.next().context("--tokenize MODEL FILE")?;
+        let tok = oxinfer::engine::load_tokenizer(Path::new(&dir))?;
+        for line in std::fs::read_to_string(&file)?.lines() {
+            let text: String = serde_json::from_str(line)?;
+            let ids = oxinfer::prompt::Prompt::literal(&text).encode(&tok)?;
+            let back = tok.decode(&ids, false).map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(back == text, "{text:?} decodes to {back:?}");
+            println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+        }
+        return Ok(());
+    }
+    if model == "--chat" {
+        // Each line of FILE is a conversation; prints the ids of its prompt.
+        let dir = args.next().context("--chat MODEL FILE")?;
+        let file = args.next().context("--chat MODEL FILE")?;
+        let tok = oxinfer::engine::load_tokenizer(Path::new(&dir))?;
+        for line in std::fs::read_to_string(&file)?.lines() {
+            let ids = chat_prompt(&serde_json::from_str(line)?)?.encode(&tok)?;
+            println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+        }
+        return Ok(());
     }
     let refp = args.next().context(usage)?;
     let (mut chunk, mut cpu, mut mmap) = (None, false, false);
