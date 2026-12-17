@@ -187,13 +187,27 @@ fn plugin_json(cfg: &Config) -> Value {
     })
 }
 
+/// The entry of each chat model as it goes under `provider.oxinfer.models` of an opencode
+/// configuration (`{ID: entry}`): what a configuration written by hand needs, on any machine.
+/// opencode sends a model images only when its entry's `modalities.input` has `image`.
+fn model_entries(api: &Api) -> Value {
+    let map: serde_json::Map<String, Value> = api
+        .models
+        .status()
+        .iter()
+        .filter(|s| is_chat(s))
+        .map(|s| (s.spec.id.clone(), entry(api, s, None).0.to_json()))
+        .collect();
+    Value::Object(map)
+}
+
 /// `GET /api/web/opencode`.
 pub(super) fn status(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
     if !local(w, req) {
-        return json!({"available": false, "detected": false, "reason": NOT_LOCAL});
+        return json!({"available": false, "detected": false, "reason": NOT_LOCAL, "entries": model_entries(api)});
     }
     let Some(dir) = crate::opencode::config_dir().filter(|d| d.is_dir()) else {
-        return json!({"available": true, "detected": false, "dir": crate::opencode::config_dir()});
+        return json!({"available": true, "detected": false, "dir": crate::opencode::config_dir(), "entries": model_entries(api)});
     };
     let cfg = Config::at(&dir);
     let path = cfg.path();
@@ -266,6 +280,7 @@ pub(super) fn status(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
         "plugin": plugin_json(&cfg),
         "models": models,
         "other": other,
+        "entries": model_entries(api),
     })
 }
 

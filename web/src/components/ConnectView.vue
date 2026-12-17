@@ -1,8 +1,8 @@
 <script setup>
 // Connecting other programs to this server: coding agents (opencode, Claude Code) and any
 // OpenAI-compatible client, with the server's address, API key and model ids filled in.
-import { computed, ref } from 'vue';
-import { store } from '../lib/native.js';
+import { computed, onMounted, ref, watch } from 'vue';
+import { store, opencode as oc, refreshOpencode } from '../lib/native.js';
 
 const emit = defineEmits(['manage']);
 
@@ -23,9 +23,18 @@ const model = computed(() => chosen.value || models.value.find((m) => m.loaded)?
 const loopback = computed(() => !!store.status?.loopback);
 const localHost = /^(localhost|127\.|\[::1\])/.test(location.hostname);
 
+// Each model's entry as the server writes it (GET /api/web/opencode: images, thinking, tools,
+// context): opencode sends a model images only when its entry says it takes them.
+onMounted(() => refreshOpencode(true));
+watch(
+  () => models.value.map((m) => `${m.id}:${m.loaded}`).join(),
+  () => refreshOpencode(true),
+);
+
 const opencode = computed(() => {
   const ms = {};
-  for (const m of models.value.length ? models.value : [{ id: model.value }]) ms[m.id] = { name: `${m.id} (oxinfer)` };
+  const entries = oc.status?.entries || {};
+  for (const m of models.value.length ? models.value : [{ id: model.value }]) ms[m.id] = entries[m.id] || { name: `${m.id} (oxinfer)` };
   const options = { baseURL: base };
   if (needsKey.value) options.apiKey = keyIn.value;
   return JSON.stringify(
@@ -109,7 +118,7 @@ const snippets = computed(() => [
     title: 'opencode',
     lang: 'opencode.json',
     text: opencode.value,
-    note: 'Save as opencode.json at the root of a project, or merge into ~/.config/opencode/opencode.json for every project. Then pick the model with /models, or run: opencode run -m "oxinfer/' + model.value + '" "…". The models block lists the server’s chat models.',
+    note: 'Save as opencode.json at the root of a project, or merge into ~/.config/opencode/opencode.json for every project. Then pick the model with /models, or run: opencode run -m "oxinfer/' + model.value + '" "…". The models block lists the server’s chat models with what each takes: opencode sends pasted images only to a model whose entry has "image" in modalities.input (and answers “this model does not support image input” itself otherwise), so copy the block again after loading a vision model, or use Add to opencode / Update in Models.',
   },
   {
     id: 'claude',

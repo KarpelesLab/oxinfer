@@ -75,6 +75,14 @@ fn opencode_endpoints() {
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["available"], true);
     assert_eq!(v["detected"], false);
+    // The entries for a configuration written by hand (the Connect page's snippet) are there
+    // all the same: opencode sends images only to a model declared with image input.
+    let e = &v["entries"]["c"];
+    assert_eq!(e["modalities"], json!({"input": ["text", "image"], "output": ["text"]}), "{v}");
+    assert_eq!(
+        (&e["attachment"], &e["tool_call"], &e["name"]),
+        (&json!(true), &json!(true), &json!("c (oxinfer)"))
+    );
     let (st, v) = request(a, "POST", "/api/web/opencode/add", &local, r#"{"model": "c"}"#);
     assert_eq!((st, v["error"]["code"].as_str()), (404, Some("opencode_not_found")), "{v}");
 
@@ -165,6 +173,7 @@ fn opencode_endpoints() {
     let r = api.handle(&ApiRequest::new("GET", "/api/web/opencode", None, vec![])).collect();
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!((v["available"].clone(), v["detected"].clone()), (json!(false), json!(false)));
+    assert_eq!(v["entries"]["c"]["modalities"]["input"], json!(["text", "image"]), "{v}");
     // With a key: only a client on this machine.
     let o = ServerOptions::from_pairs(&format!(
         "web=1; log=0; prompt_cache=none; api_key=k; local_admin=0; listen=0.0.0.0:0; model=c={}",
