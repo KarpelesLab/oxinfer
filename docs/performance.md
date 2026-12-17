@@ -7411,7 +7411,11 @@ one such conversation, and three questions after a system prompt of 4,283 to 4,7
 
 (Llama's eight alone at 0 were 22.2 to 25.9 in a second run, its 8 at once 812 tok/s: the
 rates of a row differ by that much from run to run. The second run of each model at 0 is
-the build with the option, `prompt_cut_min=0`: the times of the build before.) Every reply
+the build with the option, `prompt_cut_min=0`: the times of the build before. The build
+with the default at 0, run again at both settings on Llama and Qwen4: a new conversation
+24.8 to 28.0 and 13.8 to 15.1 ms on Llama, 218 to 242 and 128 to 149 on Qwen4; another
+question after its system prompt 13.0 to 13.8 and 13.8 to 15.1, 82 to 87 and 128 to 147.)
+Every reply
 that was compared is the reply alone under both settings, as the rule has it: 8 of 8 at
 once, 8 of 8 again and 2 of 2 next turns on each of the three models.
 
