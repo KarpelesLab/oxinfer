@@ -546,6 +546,62 @@ impl SendPtr {
     }
 }
 
+/// One tensor of a directional-edit file ([`LoraAdapter::load_edit`]) before it is attached:
+/// `W' = W - s B B^T W`, a low-rank update whose `A` (`-s B^T W`) is computed from the weight it
+/// goes on ([`Edit::pair`]).
+#[derive(Clone)]
+struct Edit {
+    /// `[n_out, k]`: the directions, one per column.
+    b: Vec<f32>,
+    k: usize,
+    n_out: usize,
+    s: f32,
+}
+
+impl Edit {
+    /// The low-rank pair of the edit on `lin` (`n_out x n_in`, as the model holds it: a quantized
+    /// weight as its dequantized values): `B` as in the file, `A = -s B^T W` in the stored column
+    /// order. `rows[p]`, when given, is the file's row that the model stores at `p`.
+    fn pair(&self, lin: &crate::model::Lin, name: &str, n_out: usize, n_in: usize, rows: Option<&[usize]>) -> Result<Pair> {
+        if self.n_out != n_out {
+            bail!(
+                "edit of {name} has directions of {} values but the model's layer is [{n_out} x {n_in}]: the file is for another base model",
+                self.n_out
+            );
+        }
+        let k = self.k;
+        let mut a = vec![0f32; k * n_in];
+        const CHUNK: usize = 32;
+        let mut buf = vec![0f32; CHUNK * n_in];
+        let mut ids = Vec::with_capacity(CHUNK);
+        for p0 in (0..n_out).step_by(CHUNK) {
+            let p1 = (p0 + CHUNK).min(n_out);
+            ids.clear();
+            ids.extend((p0 as u32)..(p1 as u32));
+            let w = &mut buf[..(p1 - p0) * n_in];
+            if !lin.rows(&ids, n_in, w) {
+                bail!("edit of {name}: a Hadamard-folded weight cannot be read row by row (load the model without folding)");
+            }
+            for (p, row) in (p0..p1).zip(w.chunks_exact(n_in)) {
+                let src = rows.map_or(p, |r| r[p]);
+                for (j, ak) in a.chunks_exact_mut(n_in).enumerate() {
+                    let c = -self.s * self.b[src * k + j];
+                    if c != 0.0 {
+                        ak.iter_mut().zip(row).for_each(|(a, w)| *a += c * *w);
+                    }
+                }
+            }
+        }
+        Ok(Pair {
+            a,
+            b: self.b.clone(),
+            r: k,
+            n_in,
+            n_out,
+        })
+    }
+}
+
 /// One module of the adapter file, before it is attached.
 #[derive(Clone)]
 struct Pair {
@@ -662,11 +718,14 @@ pub struct LoraAdapter {
     /// different ranks has each one's `alpha / r` folded into its `B` at load and 1 here.
     pub scale: f32,
     pub target_modules: Vec<String>,
-    /// `peft` or `gguf`.
+    /// `peft`, `gguf` or `edit` (a directional-edit file, [`LoraAdapter::load_edit`]).
     pub format: &'static str,
     /// GGUF adapters: the tensors that were skipped (norm vectors, which llama.cpp ignores too).
     pub skipped: Vec<String>,
     modules: BTreeMap<String, Pair>,
+    /// A directional-edit file's tensors, by module (`layers.N.self_attn.o_proj`; a stack of
+    /// routed experts as `layers.N.mlp.experts.down_proj`).
+    edits: BTreeMap<String, Edit>,
     /// The token embedding's update.
     embed: Option<EmbedPair>,
     /// The tensors are in the layout of the base model's GGUF file (a llama.cpp adapter): rows
@@ -690,6 +749,31 @@ struct EmbedPair {
     r: usize,
     vocab: usize,
     hidden: usize,
+}
+
+/// The name of the directional-edit file in the releases that carry one
+/// ([`LoraAdapter::load_edit`]).
+pub const EDIT_FILE: &str = "edit.safetensors";
+
+/// The directional-edit file `path` names: a `.safetensors` file whose tensors are all
+/// `<weight>.B` / `<weight>.s`, or a folder without a PEFT adapter that holds one as
+/// [`EDIT_FILE`] (the folder of an edited release).
+fn edit_file(path: &Path) -> Option<PathBuf> {
+    let file = if path.is_dir() {
+        if is_adapter_dir(path) {
+            return None;
+        }
+        path.join(EDIT_FILE)
+    } else {
+        path.to_path_buf()
+    };
+    if !file.is_file() || file.extension().is_none_or(|e| e != "safetensors") {
+        return None;
+    }
+    let st = SafeTensors::open(&file, true).ok()?;
+    let mut names = st.names().peekable();
+    names.peek()?;
+    names.all(|n| n.ends_with(".B") || n.ends_with(".s")).then_some(file)
 }
 
 /// Whether `dir` holds a PEFT adapter.
@@ -774,6 +858,9 @@ impl LoraAdapter {
         }
         if let Some(p) = &self.embed {
             pair("", p.r, &p.a, &p.b);
+        }
+        for (name, e) in &self.edits {
+            pair(name, e.k, &[e.s], &e.b);
         }
         hash_fast(&bytes)
     }
@@ -929,6 +1016,69 @@ impl LoraAdapter {
         Ok(ad)
     }
 
+    /// Loads a directional-edit file: per edited weight `<tensor name>.B` (`[n_out, k]`, the
+    /// directions as columns) and `<tensor name>.s` (one value), meaning `W' = W - s B B^T W`
+    /// (the component of the weight's output along the directions is scaled by `1 - s`; `B`'s
+    /// columns are orthonormal in the files seen). This is the `edit.safetensors` of
+    /// OpenUncensored's abliterated releases (OpenUncensored/Qwen4-35B-A3B-Uncensored), which
+    /// records the edit their weights were made with. Tensor names are the checkpoint's
+    /// (`model.language_model.layers.N.self_attn.o_proj.weight`, a stack of routed experts as
+    /// `...layers.N.mlp.experts.down_proj`). The update is low-rank (`B` times `-s B^T W`), so
+    /// it is attached like an adapter's; its `A` depends on the weight and is computed when the
+    /// edit is attached, from the weight as the model holds it (so on a quantized base the
+    /// edit removes the directions from what that base writes).
+    pub fn load_edit(path: &Path) -> Result<Self> {
+        let st = SafeTensors::open(path, true)?;
+        let mut edits = BTreeMap::new();
+        let (mut rank, mut bytes) = (0, 0);
+        for name in st.names() {
+            if name.ends_with(".s") {
+                continue;
+            }
+            let stem = name
+                .strip_suffix(".B")
+                .with_context(|| format!("{}: unsupported tensor {name} (expected <weight>.B and <weight>.s)", path.display()))?;
+            let (b, bsh) = tensor_f32(&st, name)?;
+            let (sv, ssh) =
+                tensor_f32(&st, &format!("{stem}.s")).with_context(|| format!("{}: {stem} lacks its strength", path.display()))?;
+            if bsh.len() != 2 || bsh[1] == 0 || ssh.iter().product::<usize>() != 1 {
+                bail!(
+                    "{}: {stem}: directions {bsh:?} and strength {ssh:?} are not [n_out, k] and one value",
+                    path.display()
+                );
+            }
+            if !sv[0].is_finite() || b.iter().any(|v| !v.is_finite()) {
+                bail!("{}: {stem}: values that are not finite", path.display());
+            }
+            let module = stem.strip_suffix(".weight").unwrap_or(stem);
+            let key = canonical(module).with_context(|| format!("{}: {stem} is not a weight of a decoder layer", path.display()))?;
+            (rank, bytes) = (rank.max(bsh[1]), bytes + b.len() * 4);
+            let e = Edit {
+                b,
+                k: bsh[1],
+                n_out: bsh[0],
+                s: sv[0],
+            };
+            if edits.insert(key.clone(), e).is_some() {
+                bail!("{}: weight {key} appears twice", path.display());
+            }
+        }
+        if edits.is_empty() {
+            bail!("{}: no edited weights", path.display());
+        }
+        for name in st.names() {
+            if let Some(stem) = name.strip_suffix(".s")
+                && st.info(&format!("{stem}.B")).is_none()
+            {
+                bail!("{}: {stem} lacks its directions", path.display());
+            }
+        }
+        let mut ad = Self::empty(path, "edit", rank, rank as f32, 1.0);
+        ad.edits = edits;
+        ad.bytes = bytes;
+        Ok(ad)
+    }
+
     /// An adapter without modules, switched off.
     fn empty(dir: &Path, format: &'static str, rank: usize, alpha: f32, scale: f32) -> Self {
         Self {
@@ -940,6 +1090,7 @@ impl LoraAdapter {
             format,
             skipped: Vec::new(),
             modules: BTreeMap::new(),
+            edits: BTreeMap::new(),
             embed: None,
             stored_order: false,
             active: Arc::new(AtomicBool::new(false)),
@@ -979,10 +1130,13 @@ impl LoraAdapter {
         } else {
             path
         };
+        if let Some(edit) = edit_file(dir) {
+            return Self::load_edit(&edit);
+        }
         if !is_adapter_dir(dir) {
             bail!(
                 "{}: not a language-model LoRA adapter (a PEFT folder with adapter_config.json and adapter_model.safetensors, \
-                 or a llama.cpp GGUF adapter)",
+                 a llama.cpp GGUF adapter, or a directional-edit file such as an abliterated release's {EDIT_FILE})",
                 path.display()
             );
         }
@@ -1083,6 +1237,7 @@ impl LoraAdapter {
     pub fn layer_count(&self) -> usize {
         self.modules
             .keys()
+            .chain(self.edits.keys())
             .filter_map(|k| k.strip_prefix("layers.")?.split('.').next()?.parse::<usize>().ok())
             .max()
             .map_or(0, |l| l + 1)
@@ -1090,7 +1245,7 @@ impl LoraAdapter {
 
     /// Whether the adapter has a module `name` (`layers.N.mlp.down_proj`, `lm_head`).
     pub fn has(&self, name: &str) -> bool {
-        self.modules.contains_key(name)
+        self.modules.contains_key(name) || self.edits.contains_key(name)
     }
 
     /// Takes the update of module `name` for a layer of `n_out x n_in`, or None when the adapter
@@ -1124,6 +1279,12 @@ impl LoraAdapter {
         if let Some(d) = self.take(name, n_out, n_in, rows, cols)? {
             self.put(lin, d)?;
         }
+        // A directional edit of this weight: its `A` comes from the weight, in stored order.
+        if let Some(e) = self.edits.remove(name) {
+            let p = e.pair(lin, name, n_out, n_in, rows)?;
+            let d = self.delta_stored(p, rows);
+            self.put(lin, d)?;
+        }
         Ok(())
     }
 
@@ -1140,6 +1301,15 @@ impl LoraAdapter {
             );
         }
         Ok(Some(p))
+    }
+
+    /// [`LoraAdapter::delta`] of a pair whose `A` is already in the stored column order
+    /// ([`Edit::pair`]).
+    fn delta_stored(&mut self, p: Pair, rows: Option<&[usize]>) -> Box<LoraDelta> {
+        let stored = std::mem::replace(&mut self.stored_order, false);
+        let d = self.delta(p, rows, None);
+        self.stored_order = stored;
+        d
     }
 
     /// The update of `p`, counted as attached (`rows` / `cols` as in [`LoraAdapter::take`]).
@@ -1227,6 +1397,36 @@ impl LoraAdapter {
             }
             key.push_str(".base_layer");
         }
+        // A directional edit of the stacked down projections: each expert's own pair, its `A`
+        // from that expert's weight (the experts in parallel: reading 256 weights takes a while).
+        if let Some(ed) = self.edits.remove(&format!("{name}.down_proj")) {
+            let key = format!("{name}.down_proj");
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(ne.max(1));
+            let per = ne.div_ceil(threads).max(1);
+            let made: Vec<Result<Vec<Pair>>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = ex
+                    .down
+                    .chunks(per)
+                    .map(|lins| {
+                        let (ed, key) = (&ed, &key);
+                        sc.spawn(move || lins.iter().map(|l| ed.pair(l, key, h, mi, None)).collect::<Result<Vec<Pair>>>())
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("{key}: a worker panicked"))))
+                    .collect()
+            });
+            let mut e = 0;
+            for chunk in made {
+                for p in chunk? {
+                    if pairs[e][2].is_some() {
+                        bail!("{key}: the file edits this expert's down projection twice");
+                    }
+                    pairs[e][2] = Some(p);
+                    e += 1;
+                }
+            }
+        }
         // One module per expert.
         for (e, (pe, fe)) in pairs.iter_mut().zip(fused.iter_mut()).enumerate() {
             for (i, (m, n_out, n_in)) in [("gate_proj", mi, h), ("up_proj", mi, h), ("down_proj", h, mi)]
@@ -1302,6 +1502,13 @@ impl LoraAdapter {
                 self.modules.len()
             );
         }
+        if let Some(k) = self.edits.keys().next() {
+            bail!(
+                "edit file {}: {} weight(s) match no layer of the model (first: {k})",
+                self.dir.display(),
+                self.edits.len()
+            );
+        }
         if self.embed.is_some() {
             bail!(
                 "LoRA adapter {}: it updates the token embedding, which this model does not take an update on",
@@ -1349,7 +1556,7 @@ impl Adaptable for crate::inkling::Inkling2Model<'_> {
 pub struct Attached {
     /// The adapter folder (PEFT) or file (GGUF).
     pub path: PathBuf,
-    /// `peft` or `gguf`.
+    /// `peft`, `gguf` or `edit` (a directional-edit file, [`LoraAdapter::load_edit`]).
     pub format: &'static str,
     pub rank: usize,
     pub alpha: f32,
@@ -1531,7 +1738,8 @@ pub fn attach_switched<M: Adaptable + ?Sized>(model: &mut M, path: &Path, base: 
 
 /// Resolves the path of a language-model LoRA spec: a local file or folder as it is; with the
 /// `hf` feature, `org/name/path/in/repo` (a file, e.g. a GGUF adapter) or a repo id (`org/name`,
-/// `org/name/subfolder`) holding a PEFT adapter, fetched into the cache. Other repos fall back to
+/// `org/name/subfolder`) holding a PEFT adapter, or an edited release's [`EDIT_FILE`], fetched
+/// into the cache. Other repos fall back to
 /// [`crate::engine::resolve_file`] (a repo holding a single safetensors file).
 pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let p = Path::new(spec);
@@ -1555,6 +1763,13 @@ pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
                 if is_adapter_dir(&dir) {
                     return Ok(dir);
                 }
+            }
+            // An edited release that records its edit (`edit.safetensors`): that file alone.
+            if sub.is_empty()
+                && let Ok(dir) = crate::hf::resolve_files(&repo, &[EDIT_FILE], cache_dir)
+                && dir.join(EDIT_FILE).is_file()
+            {
+                return Ok(dir.join(EDIT_FILE));
             }
         }
     }
@@ -1738,6 +1953,247 @@ mod tests {
         );
         assert_eq!(canonical("mtp.fc").as_deref(), Some("mtp.fc"));
         assert_eq!(canonical("base_model.model.model.visual.blocks.0.attn.qkv"), None);
+    }
+
+    /// Writes a directional-edit file: `(tensor name, B [n_out, k], k, s)` each.
+    fn write_edit(path: &Path, tensors: &[(String, Vec<f32>, usize, f32)]) {
+        let mut header = serde_json::Map::new();
+        header.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
+        let mut data: Vec<u8> = Vec::new();
+        for (name, b, k, s) in tensors {
+            for (suffix, shape, vals) in [("B", vec![b.len() / k, *k], b.as_slice()), ("s", vec![1], std::slice::from_ref(s))] {
+                let start = data.len();
+                vals.iter().for_each(|x| data.extend_from_slice(&x.to_le_bytes()));
+                header.insert(
+                    format!("{name}.{suffix}"),
+                    serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+                );
+            }
+        }
+        let mut h = serde_json::to_string(&serde_json::Value::Object(header)).unwrap().into_bytes();
+        while !h.len().is_multiple_of(8) {
+            h.push(b' ');
+        }
+        let mut out = (h.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&h);
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// `k` orthonormal directions of `n` values (`[n, k]`), from noise.
+    fn directions(n: usize, k: usize, seed: &mut u32) -> Vec<f32> {
+        let mut rnd = || {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*seed >> 8) as f64 / (1u32 << 24) as f64 - 0.5
+        };
+        let mut cols: Vec<Vec<f64>> = Vec::new();
+        for _ in 0..k {
+            let mut v: Vec<f64> = (0..n).map(|_| rnd()).collect();
+            for c in &cols {
+                let d: f64 = v.iter().zip(c).map(|(a, b)| a * b).sum();
+                v.iter_mut().zip(c).for_each(|(a, b)| *a -= d * b);
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            cols.push(v);
+        }
+        (0..n).flat_map(|o| cols.iter().map(move |c| c[o] as f32)).collect()
+    }
+
+    /// A directional-edit file on one weight (bf16 and Q8, rows as stored and permuted, at full
+    /// and half strength): the layer computes `(W - s B B^T W) x` with `W` the weight as the model
+    /// holds it, and what the layer writes along the directions is `1 - s` of what it wrote.
+    #[test]
+    fn edit_file_on_a_weight() {
+        let (n_out, n_in, k, t, s) = (96usize, 64usize, 2usize, 5usize, 1.5f32);
+        let mut seed = 7u32;
+        let b = directions(n_out, k, &mut seed);
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let w: Vec<f32> = (0..n_out * n_in).map(|_| rnd()).collect();
+        let x: Vec<f32> = (0..t * n_in).map(|_| rnd()).collect();
+        let dir = std::env::temp_dir().join(format!("oxinfer-lora-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(EDIT_FILE);
+        let name = "model.language_model.layers.3.self_attn.o_proj.weight";
+        write_edit(&path, &[(name.to_string(), b.clone(), k, s)]);
+        // The file, or the folder of the release it is in.
+        assert_eq!(edit_file(&dir), Some(path.clone()));
+        let bits: Vec<u16> = w.iter().map(|v| half::bf16::from_f32(*v).to_bits()).collect();
+        // Row `p` of the stored weight is the checkpoint's row `perm[p]`.
+        let perm: Vec<usize> = (0..n_out).map(|p| (p * 5 + 3) % n_out).collect();
+        for q8 in [false, true] {
+            for rows in [None, Some(perm.as_slice())] {
+                for strength in [1.0f32, 0.5] {
+                    let mut lin = if q8 {
+                        crate::model::Lin::q8(crate::quant::quantize_f32(&w, n_out, n_in))
+                    } else {
+                        crate::model::Lin::bf16(&bits)
+                    };
+                    // The weight as the model holds it.
+                    let mut held = vec![0f32; n_out * n_in];
+                    assert!(lin.rows(&(0..n_out as u32).collect::<Vec<_>>(), n_in, &mut held));
+                    // What the weight writes before the edit (a Q8 weight: on int8 activations).
+                    let mut y0 = vec![0f32; t * n_out];
+                    crate::model::linear_multi(&mut [(&lin, n_out, &mut y0)], n_in, &x, t);
+                    let mut ad = LoraAdapter::open(&path, &dir).unwrap();
+                    assert_eq!((ad.format, ad.rank, ad.layer_count()), ("edit", k, 4));
+                    assert!(ad.has("layers.3.self_attn.o_proj"));
+                    ad.set_strength(strength);
+                    ad.attach(&mut lin, "layers.3.self_attn.o_proj", n_out, n_in, rows, None).unwrap();
+                    assert_eq!(ad.finish().unwrap(), 1);
+                    let mut y = vec![0f32; t * n_out];
+                    crate::model::linear_multi(&mut [(&lin, n_out, &mut y)], n_in, &x, t);
+                    let ck = |p: usize| rows.map_or(p, |r| r[p]);
+                    let what = format!("q8 {q8} permuted {} strength {strength}", rows.is_some());
+                    for i in 0..t {
+                        let wx: Vec<f64> = (0..n_out)
+                            .map(|p| (0..n_in).map(|c| held[p * n_in + c] as f64 * x[i * n_in + c] as f64).sum())
+                            .collect();
+                        let proj: Vec<f64> = (0..k).map(|j| (0..n_out).map(|p| b[ck(p) * k + j] as f64 * wx[p]).sum()).collect();
+                        let mut after = vec![0f64; k];
+                        for p in 0..n_out {
+                            let along: f64 = (0..k).map(|j| b[ck(p) * k + j] as f64 * proj[j]).sum();
+                            let want = y0[i * n_out + p] as f64 - (strength * s) as f64 * along;
+                            let got = y[i * n_out + p] as f64;
+                            assert!((got - want).abs() < 1e-4, "{what} [{i}, {p}]: {got} vs {want}");
+                            // (bf16: the float matmul is the weight times the input.)
+                            assert!(q8 || (y0[i * n_out + p] as f64 - wx[p]).abs() < 1e-3, "{what} [{i}, {p}]");
+                            (0..k).for_each(|j| after[j] += b[ck(p) * k + j] as f64 * got);
+                        }
+                        for j in 0..k {
+                            let want = (1.0 - (strength * s) as f64) * proj[j];
+                            let tol = if q8 { 0.05 } else { 2e-3 };
+                            assert!((after[j] - want).abs() < tol, "{what} component {j}: {} vs {want}", after[j]);
+                        }
+                    }
+                }
+            }
+        }
+        // Another base model, a weight the model does not have, a file that is not an edit.
+        let mut lin = crate::model::Lin::bf16(&bits);
+        let mut ad = LoraAdapter::open(&path, &dir).unwrap();
+        let e = ad
+            .attach(&mut lin, "layers.3.self_attn.o_proj", n_out / 2, 2 * n_in, None, None)
+            .unwrap_err();
+        assert!(e.to_string().contains("another base model"), "{e}");
+        let ad = LoraAdapter::open(&path, &dir).unwrap();
+        let e = ad.finish().unwrap_err().to_string();
+        assert!(e.contains("match no layer") && e.contains("layers.3.self_attn.o_proj"), "{e}");
+        write_edit(
+            &dir.join("x.safetensors"),
+            &[("visual.blocks.0.attn.proj.weight".to_string(), b.clone(), k, s)],
+        );
+        let e = format!("{:#}", LoraAdapter::open(&dir.join("x.safetensors"), &dir).err().unwrap());
+        assert!(e.contains("not a weight of a decoder layer"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An edited Qwen4 release's `edit.safetensors` over the unedited checkpoint (the tiny one in
+    /// the release's layout): the residual writers of two layers (Gated DeltaNet output, attention
+    /// output, shared expert and the stack of routed experts' down projections) edited at run
+    /// time give the logits of a checkpoint with `W' = W - s B B^T W` written into its weights,
+    /// to the bf16 rounding of those; the file beside the weights does not disturb the load, and
+    /// the folder names it.
+    #[test]
+    fn edit_file_over_qwen4_matches_the_edited_weights() {
+        use crate::safetensors::ModelFiles;
+        let dir = std::env::temp_dir().join(format!("oxinfer-lora-edit-q4-{}", std::process::id()));
+        let edited = dir.join("edited");
+        let base = dir.join("base");
+        for d in [&base, &edited] {
+            crate::qwen::tiny::write_qwen4(d, false).unwrap();
+        }
+        let (h, k, s, ne) = (128usize, 6usize, 1.5f32, 4usize);
+        let mut seed = 11u32;
+        let lm = "model.language_model.";
+        let mut tensors = Vec::new();
+        for (l, ty) in crate::qwen::tiny::QWEN4_LAYERS.iter().enumerate().skip(2) {
+            let mixer = if *ty == "full_attention" {
+                "self_attn.o_proj.weight"
+            } else {
+                "linear_attn.out_proj.weight"
+            };
+            for m in [mixer, "mlp.shared_expert.down_proj.weight", "mlp.experts.down_proj"] {
+                tensors.push((format!("{lm}layers.{l}.{m}"), directions(h, k, &mut seed), k, s));
+            }
+        }
+        // The release: the edit written into the weights (f32, rounded once to bf16), and the
+        // file that records it.
+        write_edit(&edited.join(EDIT_FILE), &tensors);
+        let file = edited.join("model.safetensors");
+        let mut raw = std::fs::read(&file).unwrap();
+        let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+        for (name, b, _, _) in &tensors {
+            let info = &header[name.as_str()];
+            let shape: Vec<usize> = info["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            let start = 8 + n + info["data_offsets"][0].as_u64().unwrap() as usize;
+            let (stack, n_in) = if shape.len() == 3 { (shape[0], shape[2]) } else { (1, shape[1]) };
+            assert_eq!(
+                (shape[shape.len() - 2], stack),
+                (h, if shape.len() == 3 { ne } else { 1 }),
+                "{name}"
+            );
+            for e in 0..stack {
+                let at = start + e * h * n_in * 2;
+                let bytes = &mut raw[at..at + h * n_in * 2];
+                let w: Vec<f32> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| crate::kernels::bf16_to_f32(u16::from_le_bytes(*c)))
+                    .collect();
+                let mut out = w.clone();
+                for j in 0..k {
+                    for c in 0..n_in {
+                        let d: f32 = (0..h).map(|o| b[o * k + j] * w[o * n_in + c]).sum();
+                        (0..h).for_each(|o| out[o * n_in + c] -= s * b[o * k + j] * d);
+                    }
+                }
+                for (c, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&out) {
+                    *c = half::bf16::from_f32(*v).to_bits().to_le_bytes();
+                }
+            }
+        }
+        std::fs::write(&file, raw).unwrap();
+
+        let logits = |d: &Path, edit: Option<&Path>, merge: bool| -> Vec<f32> {
+            let files = ModelFiles::open(d, true).unwrap();
+            let cfg = crate::config::QwenConfig::load(d).unwrap();
+            let mut m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+            if let Some(e) = edit {
+                let at = attach_specs(&mut m, &[LoraSpec::new(e, 1.0)], d, merge).unwrap();
+                // Per layer: the mixer's output, the shared expert, each routed expert.
+                assert_eq!((at[0].format, at[0].rank, at[0].modules), ("edit", k, 2 * (2 + ne)));
+                assert_eq!(at[0].merged, if merge { 2 * (2 + ne) } else { 0 });
+            }
+            let mut sess = m.new_session();
+            m.forward(&mut sess, &[5, 9, 250, 31, 77, 2, 140, 66, 201, 18, 93, 7])
+        };
+        let rel = |a: &[f32], b: &[f32]| {
+            let scale = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+            a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs())) / scale
+        };
+        let want = logits(&edited, None, false);
+        let plain = logits(&base, None, false);
+        // The release's folder (which holds the file) or the file itself.
+        let got = logits(&base, Some(&edited), false);
+        let merged = logits(&base, Some(&edited.join(EDIT_FILE)), true);
+        let (moved, off, off_merged) = (rel(&want, &plain), rel(&want, &got), rel(&want, &merged));
+        assert!(
+            moved > 20.0 * off && moved > 5e-3,
+            "the edit moves the logits by {moved}, the run-time edit is {off} from it"
+        );
+        assert!(off < 5e-3 && off_merged < 5e-3, "run-time {off}, merged {off_merged}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
