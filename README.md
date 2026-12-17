@@ -114,7 +114,7 @@ optional.
 | [CellGemma](docs/cellgemma.md) | predicted gene expression responses to drugs, knockdowns and cytokines (`google/cellgemma-e4b` and its dataset decoders) |
 | [Runtime interventions](docs/interventions.md) | neuron edits, steering, abliteration, SAE features, GLP vectors ([weightless](https://weightle.ss/)) |
 | [Heretic](docs/heretic.md) | `oxinfer heretic`: an ablation with a weight per layer, found by search and kept as hooks or as a LoRA adapter (the method of Philipp Emanuel Weidmann's Heretic) |
-| [LoRA adapters](docs/lora.md) | PEFT and llama.cpp GGUF adapters on language models, at run time or merged |
+| [LoRA adapters](docs/lora.md) | PEFT and llama.cpp GGUF adapters and directional-edit files on language models, at run time or merged |
 | [Learning from outcomes](docs/learning.md) | `MODEL@PROFILE`: logged episodes, reported outcomes, a per-profile adapter on the loaded model |
 
 **Text models**
@@ -137,7 +137,7 @@ optional.
 | [Ripple-65B Preview](docs/ripple.md) | dense 65B with sliding and full attention layers, gated attention, value residuals; run as NVFP4 |
 | [Liquid LFM3 and LFM3-Omni](docs/lfm3.md) | conv and attention hybrid for small devices; Omni reads images and audio and answers in text or speech |
 | [Qwen3.8-Flash-Next](docs/qwen-flash-next.md) | 125B MoE with an n-gram embedding table |
-| [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B: the release of Qwen3.8-Flash-Next's architecture, GGUF with images and MTP |
+| [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B: the release of Qwen3.8-Flash-Next's architecture, GGUF with images and MTP; OpenUncensored's edit of it |
 | [Looped Qwen4](docs/looped-qwen4.md) | a loop adapter running Qwen4-35B-A3B's middle 16 layers 2 or 3 times per token (recurrent depth) |
 | [LookAtMyQuant](docs/lookatmyquant.md) | LookAtMyQuant's packed Qwen4-35B-A3B, its 3.5 GB split (cold experts and the n-gram table read from storage), router modes, iOS |
 | [Unlimited-OCR-2](docs/ocr.md) | document OCR: page images to text with layout, block-sparse attention |

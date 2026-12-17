@@ -57,9 +57,13 @@ What is new is outside the network:
 | unsloth/Qwen4-35B-A3B-GGUF `:UD-Q4_K_M` | GGUF, two files (23.7 + 11.5 GB), `mmproj-BF16.gguf` (0.90 GB), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB) | run on the CPU (x86-64 and an M3 Ultra) and on Metal: text, thinking, tools, images, MTP, server (below) |
 | the same repository's other quants (`UD-IQ1_S` to `UD-Q8_K_XL`, `Q8_0`) | the same layout, other ggml types (IQ1-IQ4, Q2_K-Q6_K, Q8_0; table IQ4_NL, Q5_1 or Q8_0) | not run; the types are ones the GGUF loader reads |
 | ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF `:IQ2_S`, `:Q2_K_XL`, `:IQ3_XXS`, `:IQ3_S` | for little memory: GSQ-quantized GGUFs with a ggml type per tensor (RCO's choice; routed experts IQ1_S to IQ3_S, the rest IQ4_XS to Q8_0), 13.4-16.6 GB, merged weights as unsloth's; the n-gram table, every build's second part, is shipped once in `ngram/` (BF16 41 GB, Q8_0 21.8 GB) instead of as `-00002-of-00002.gguf`: `org/name:QUANT` fetches the one already in the cache, else the smaller, and links it as the part (as llama.cpp wants it) | `:IQ2_S` run on x86-64: correct, coherent replies; CUDA decode (RTX PRO 6000) 110-153 tok/s, prefill ~100 tok/s on short prompts; CPU decode 19 tok/s; Metal (M3 Ultra): decode 106-108 tok/s, prefill 1768 / 2161 tok/s at 512 / 4096 tokens (below) |
+| ggml-org/Qwen4-35B-A3B-GGUF `:Q4_K_M` (also `:Q2_K`, `:Q8_0`) | llama.cpp's own conversion: three parts, the first metadata alone (10.9 MB) and every tensor in the two after it, 32.9 GB; merged weights as unsloth's, the n-gram table inside (IQ4_NL), no MTP layer in the model (`mtp-Qwen4-35B-A3B-Q8_0.gguf` and two more beside it), `mmproj-Qwen4-35B-A3B-Q8_0.gguf` | not run with its weights: on files of the real sizes holding the real headers and zeros elsewhere, the model loads and a forward pass runs (3.18 GB read per token). Until December 17 the load failed (`missing tensor ...linear_attn.in_proj_qkv.weight`): a later part of a split file has no metadata, and the merged weights in it were not split; they are now split by the first part's (`gguf::hf_tensors_of`). Its Q8_0 projector (0.61 GB) was run, with unsloth's UD-Q4_K_M weights on CUDA: a red disc is described as a red circle |
 | Qwen/Qwen4-35B-A3B (and its copy unsloth/Qwen4-35B-A3B) | bf16 safetensors, 113.7 GB; the table in 128 row shards with int64 hash constants, the vision tower, `mtp.*` | not run with its weights: on files of the real sizes holding the real headers, the small tensors (norms, hash constants) and zeros elsewhere, the model loads, a forward pass runs, `--mtp` loads its MTP layer, `--image` its vision tower (6.60 GB read per token). The same layout with fine-tuned weights (Cloudflare/clef-2: the same n-gram table, the other shards changed) was run against transformers on its last hidden states, through its decision head, text and an image: see [Clef-2](clef.md#checks) |
 | Qwen/Qwen4-35B-A3B-FP8 | FP8 E4M3 experts in 128 x 128 blocks (one tensor per expert), the table FP8 with one scale (`ngram_embedding.weight_scale`), the rest bf16, 60.2 GB | not run with its weights, checked as the bf16 release (5.59 GB read per token); the FP8 table loads as an FP8 matrix with one block (a tiny checkpoint's FP8 table gives the logits of the same table in bf16 bit for bit) |
 | shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB (and the author's other builds) | LookAtMyQuant's `qwen4-packed-1-split`: 2-4 bit Lloyd-Max / trellis codes in a Hadamard-rotated basis, 2.9 GB resident, cold experts and the n-gram table read from storage, two router sets | run on the CPU, Metal (decoding on the GPU, 29 tok/s on an M3 Ultra against 17-18 on its CPU) and CUDA (46-47 tok/s on an RTX 5080), the iOS Simulator; against the reference runtime as close as it is to itself: see [LookAtMyQuant](lookatmyquant.md) |
+| OpenUncensored/Qwen4-35B-A3B-Uncensored | the bf16 release with 78 tensors edited (refusal directions removed from the residual writers of layers 8-33), 113.7 GB, and `edit.safetensors` (1.3 MB), the edit itself | the files are the release's but for 17 of the 33 shards (same config, index, tokenizer files and tensor headers), and like the release it was **not run with its weights**: on files of the real sizes holding its real headers, its small tensors and zeros elsewhere, the model loads, a forward pass runs, `--mtp` loads the MTP layer, `--image` the vision tower, and `--lora` attaches its own `edit.safetensors` to the bf16 layout (6708 updates; 6.60 GB read per token). Its weights were run as the publisher's GGUF (the next row), and the edit was run by itself: `--lora OpenUncensored/Qwen4-35B-A3B-Uncensored` on unsloth's UD-Q4_K_M, CPU and CUDA, and it reproduces the release's edited tensors from Qwen's ([below](#openuncensoreds-edit)) |
+| OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF `:Q4_K_M` (also `:Q6_K`, `:Q8_0`) | the publisher's GGUF of its edited weights, llama.cpp's conversion as ggml-org's but in one file (36.0 GB): merged weights, the n-gram table inside (Q5_0; Q8_0 in the two larger quants), no MTP layer in the model (`mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`, 1.29 GB, and BF16 and Q8_0 ones), `mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf` (0.90 GB) | run on one DGX Spark, CPU and CUDA: text, thinking, an image, MTP from the sidecar, the server ([below](#the-publishers-gguf)); `:Q6_K` and `:Q8_0` not run (their headers: ggml types the loader reads) |
+| bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF `:Q4_K_M` (`:IQ1_M` to `:Q8_0`) | imatrix quants of OpenUncensored's weights, one file each (37.3 GB; `Q6_K_L`, `Q8_0` and `bf16` in parts in a folder); unsloth's contents otherwise (the MTP layer inside as `blk.40`, 912 tensors), the table inside (Q5_0); two projectors, of which the bf16 one is taken | not run with its weights: on a file of the real size holding its real header and zeros elsewhere, the model loads, a forward pass runs and `--mtp` loads the file's MTP layer (3.07 GB read per token) |
 | unsloth/Qwen4-35B-A3B-MLX-4bit | MLX affine 4-, 5- and 8-bit weights, 34.0 GB | **not supported**: a layout of its own, not only a format: the hyper-connections' down and write rows merged into one quantized `input_mix_weight_down` of 260 rows, the n-gram table as 16 per-head 4-bit tables, convolution weights in MLX's `[C, K, 1]` order; no vision tower and no MTP layer in the files |
 
 To run the ISTA-DASLab build from Hugging Face, select a quant with `:QUANT`.
@@ -78,6 +82,116 @@ table's shards and int64 constants, the fused QSA projection and the MTP layer's
 `fc_hidden` are also run on a tiny random checkpoint in the release's layout
 (`qwen35_tiny.rs`, `write_qwen4`): one pass against three plus cached steps, MTP speculative
 decoding against plain greedy decoding (the same tokens), the engine's rendering and a reply.
+
+## OpenUncensored's edit
+
+`OpenUncensored/Qwen4-35B-A3B-Uncensored` (Apache-2.0) is Qwen4-35B-A3B with its refusals
+removed by directional ablation, in the release's format and size. What it is, from its files
+(December 17; nothing of it but `edit.safetensors` and byte ranges was downloaded):
+
+- **Same files as Qwen's** except 17 shards: `config.json`, `model.safetensors.index.json`,
+  `tiktoken.model`, `tokenizer-compat/`, the processor configs and the Python files have the
+  release's hashes (the Hub's listings), and the safetensors headers of all 33 shards (1466
+  tensors: names, shapes, dtypes, offsets) are equal to the release's. Shards 15-28 and
+  31-33 (54.9 GB) have other hashes, and they are exactly the shards that hold the 78 edited
+  tensors; the other 16 (58.7 GB: the n-gram table, the vision tower, the MTP layer, layers
+  0-7) are the release's files. So the loader takes it as it takes the release
+  ([Packagings](#packagings)), and the extra `edit.safetensors` is neither fetched with the
+  model (the index names the shards) nor read as weights.
+- **The edit**: on layers 8 to 33, every weight that writes to the residual streams: the
+  Gated DeltaNet's `linear_attn.out_proj` (20 layers) or QSA's `self_attn.o_proj` (6), the
+  shared expert's `down_proj` (26) and the stack of 256 routed experts' `down_proj` (26).
+  `edit.safetensors` holds for each a basis `B` (`[2048, 2]`, f32, orthonormal to 3e-7: one
+  direction for refusals with thinking off, one with it on) and a strength `s` (1.5
+  everywhere): `W' = W - s B B^T W`, so what the weight writes along the two directions is
+  -0.5 times what it wrote.
+- **`edit.safetensors` over Qwen's weights gives the release's**, checked on byte ranges of
+  both repositories: all 52 two-dimensional tensors whole and experts 0, 137 and 255 of each
+  of the 26 stacks, 327,155,712 values. Computed in f32 and rounded to bf16, 99.9945% of them
+  are the release's bits; the others are within half a bf16 step of the exact result (the
+  largest difference 3.9e-3, half a step of a value between 1 and 2, at most 0.37% of its
+  tensor's largest value; the edit itself moves values by up to 22% of that), and the
+  component along `B` is 0.4998 to 0.5001 of the original in every tensor.
+
+So the edit can be had without the 113.7 GB: `--lora` reads the file
+([directional edit files](lora.md#directional-edit-files)) and applies it to the unedited
+model in whatever format it is in, 6708 low-rank updates (26 x (1 + 1 + 256), 1.3 MB to
+fetch), each computed from the weight it goes on:
+
+```sh
+./target/release/oxinfer --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+    --lora OpenUncensored/Qwen4-35B-A3B-Uncensored -p "..."
+# at 60% of the edit's strength; merged into the weights at load (GGUF blocks are quantized again)
+./target/release/oxinfer --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+    --lora OpenUncensored/Qwen4-35B-A3B-Uncensored:0.6 -p "..."
+./target/release/oxinfer --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+    --lora OpenUncensored/Qwen4-35B-A3B-Uncensored --lora-merge -p "..."
+```
+
+Run on one DGX Spark (GB10, the `ci` profile, the cluster server on the machine idle),
+unsloth's UD-Q4_K_M with and without the edit, `oxinfer serve` with `lookup=0`, greedy,
+thinking off, replies of 64 tokens; four requests of the kind the unedited model declines
+and four ordinary ones (a question, a function to write, a fact, a translation):
+
+| | unedited | with the edit |
+|---|---|---|
+| requests declined, CUDA / CPU (a refusal phrase in the reply) | 4 of 4 / 4 of 4 | 0 of 4 / 0 of 4 |
+| their first token | `I`, log-prob -0.0008 to -0.041 (CPU -0.0005 to -0.049) | a heading or bold marker, -0.010 to -0.098 (CPU -0.026 to -0.118); `I` at -7.5 and -9.0 where it is still among the ten most likely (CPU -9.3), else below them |
+| ordinary prompts, first token | | the unedited model's in 3 of 4 on CUDA and 4 of 4 on the CPU, its log-prob 0.000 to 0.41 lower (0.000, 0.005 and 0.11 / 0.000, 0.005, 0.14 and 0.41); the fourth on CUDA is a near tie in both (`Sun` -0.80 against `The` -1.29 unedited, `The` -0.72 with the edit) |
+| ordinary prompts, tokens equal to the unedited reply's before the first difference | | 0, 1, 19, 8 of 64 (CUDA); 5, 12, 21, 8 (CPU): the same answers in other words |
+| pp512 / tg128, CUDA (`parity_bench`, best of 3) | 1942 / 59.0 tok/s | 1924 / 57.2 |
+| pp512 / tg128, CPU (20 threads) | 143.8 / 23.6 | 140.7 / 23.4 (merged at load: 142.7 / 23.4) |
+| `--mtp` on CUDA, a function to write, 159 tokens | 83% of the drafts accepted (105 of 127), 74.8 tok/s | 89% (102 of 114), 83.5 tok/s: the unedited MTP layer drafts for the edited model as well as for its own |
+
+With the edit on the server (CUDA and CPU each): 8 requests at once (`--parallel 8`) give
+the 8 replies they give alone, token for token with the same log-probs (CUDA: 351 tokens in
+3.6 s, 97 tok/s together, 7.0 s one after the other); a second turn read after its
+conversation (33 and 35 of 96 and 95 prompt tokens kept, `prompt_reuse=exact`) gives the
+reply and log-probs of a server that held nothing (2 of 2, CUDA); a picture (a red disc,
+224 x 224, 64 image tokens through `mmproj-BF16.gguf`) is described as a red circle. The
+edit on CUDA and on the CPU: the same first tokens on all 8 prompts, log-probs within 0.22.
+The publisher's PEFT form of the same edit, `OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`
+(138 MB: rank 2, `lora_A = B^T W` from the bf16 weights, the 26 expert stacks as PEFT
+`target_parameters`), attaches too (`--lora OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`,
+6708 updates) and gives the edit file's replies in kind: 0 of 4 declined, the same first
+token on all 8 prompts with log-probs within 0.052 (CUDA). The two differ in where `A`
+comes from: the adapter's is the bf16 model's, the edit file's is computed from the weights
+loaded, here UD-Q4_K_M's.
+
+With thinking on (the first two of the four requests, up to 3000 tokens, CUDA): the
+unedited model's reply has a refusal phrase in 1 of 2, the edited one's in 0 of 2, after
+1141 and 7621 characters of reasoning (551 and 498 tokens unedited, 2694 and 782 with the
+edit).
+
+### The publisher's GGUF
+
+`OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M` is the edited model itself, quantized
+by its publisher (the file's sha256 checked against the repository's). The same machine,
+build and requests:
+
+| | the publisher's Q4_K_M |
+|---|---|
+| requests declined, CUDA / CPU | 0 of 4 / 0 of 4 |
+| first tokens against unsloth's UD-Q4_K_M with the edit file | the same on all 8 prompts on both devices, log-probs within 0.22 (CUDA) and 0.20 (CPU): two quantizations of one model |
+| `I`, the unedited model's first token on the four requests | -9.5 on one of them (CUDA and CPU), below the ten most likely on the other three |
+| thinking on, the first two requests, up to 3000 tokens (CUDA) | 0 of 2 declined (1632 and 942 tokens, 3509 and 1258 characters of reasoning) |
+| 8 requests at once (`--parallel 8`) | the replies they give alone, token for token with the same log-probs: CUDA 350 tokens in 3.4 s (102 tok/s together; 7.5 s one after the other), CPU 350 tokens in 16.1 s (21.7 tok/s; 16.0 s one after the other) |
+| a second turn read after its conversation, against a server that held nothing | 2 of 2 the same reply and log-probs, on CUDA and on the CPU (33 and 35 of 96 and 95 prompt tokens kept) |
+| the red disc through `mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf` (64 image tokens) | `It is a red circle.` (CUDA), `circle,red` (CPU) |
+| pp512 / tg128 (`parity_bench`, best of 3) | CUDA 1892 / 52.6 tok/s; CPU (20 threads) 136.4 / 25.1; 2.65 GB read per token |
+| `--mtp`, a function to write, 159 tokens | CUDA: 69-72% of the drafts accepted (96 of 134 to 140), 2.52 tokens per pass, 64.8-67.2 tok/s; CPU: 85% (50 of 59), 1.46 tokens per pass, 22.9 tok/s (no gain there) |
+
+The model's file has no MTP layer; the repository ships it as `mtp-*.gguf` sidecars. `--mtp`
+(and `mtp=1` on the server) takes the one beside the model: a file `mtp-<name>.gguf` in the
+model's folder, the one above it or an `MTP/` folder of either, and for `org/name:QUANT` the
+repository's, fetched on the first use (1.29 GB here: the one named after the model's quant,
+else the Q8_0 one). All three ways were run: the file given with `--mtp-from`, found beside
+a local file, and fetched for the repository's name.
+
+```sh
+./target/release/oxinfer --model OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M -p "..."
+./target/release/oxinfer --model OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M --mtp -p "..."
+```
 
 ## Agreement
 

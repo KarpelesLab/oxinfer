@@ -493,10 +493,33 @@ pub const CATALOG: &[Model] = &[
         .speed(3.10, 40)
         .moe()
         .note("11.5 GB of it an n-gram table read a few rows a token; also :UD-Q4_K_XL, :UD-Q3_K_XL, :Q8_0 and the other quants"),
+    Model::new("ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M", Kind::Chat, 35.0, 32.9, QWEN4)
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(3.18, 40)
+        .moe()
+        .note("llama.cpp's own conversion, in three parts with the n-gram table inside; not run with its weights (loaded from its headers over zeros; its Q8_0 projector run with unsloth's weights); --mtp fetches its MTP sidecar; also :Q2_K, :Q8_0"),
     Model::new("Qwen/Qwen4-35B-A3B", Kind::Chat, 35.0, 113.7, QWEN4)
         .speed(6.60, 40)
         .moe()
         .note("41 GB of it an n-gram table read a few rows a token; not run with its weights (its GGUF was)"),
+    // OpenUncensored's Qwen4: its own GGUF ran (the loader's bytes per token); the safetensors
+    // release is Qwen's files with 17 shards changed (the same headers, so its bytes per token),
+    // and its edit ran over unsloth's UD-Q4_K_M (--lora). bartowski's quants of it were checked
+    // from a header (zero weights).
+    Model::new("OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M", Kind::Chat, 35.0, 36.0, QWEN4)
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(2.65, 40)
+        .moe()
+        .note("uncensored (abliterated): the publisher's GGUF of its edited weights, one file with the n-gram table inside; --mtp fetches its MTP sidecar (1.3 GB); also :Q6_K, :Q8_0 (not run)"),
+    Model::new("bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M", Kind::Chat, 35.0, 37.3, QWEN4)
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(3.07, 40)
+        .moe()
+        .note("uncensored (abliterated): imatrix quants of OpenUncensored's weights, the MTP layer inside; not run with its weights (loaded from its header over zeros); also :IQ1_M to :Q8_0"),
+    Model::new("OpenUncensored/Qwen4-35B-A3B-Uncensored", Kind::Chat, 35.0, 113.7, QWEN4)
+        .speed(6.60, 40)
+        .moe()
+        .note("uncensored (abliterated: the residual writers of layers 8-33 edited, 78 tensors; n-gram table, vision tower and MTP layer unchanged); same files as the release, not run with its weights (its GGUF was); the edit alone over any Qwen4-35B-A3B (run): --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --lora OpenUncensored/Qwen4-35B-A3B-Uncensored (its edit.safetensors, 1.3 MB) or its PEFT form, --lora OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA (138 MB)"),
     Model::new("Qwen/Qwen4-35B-A3B-FP8", Kind::Chat, 35.0, 60.2, QWEN4)
         .fixed(Format::Q8, "FP8")
         .speed(5.59, 40)

@@ -12,6 +12,10 @@ model's code path. Two formats are read, for the same families:
 - **llama.cpp GGUF adapters**: `general.type = adapter` and `adapter.type = lora` files, as
   `convert_lora_to_gguf.py` writes them and `llama-cli --lora` / `--lora-scaled` reads them.
 
+A third kind of file is taken by the same option: a **directional edit**, the
+`edit.safetensors` an abliterated release keeps beside its weights
+([below](#directional-edit-files)).
+
 ```sh
 # A GGUF adapter on a GGUF base of the same architecture (strength 1, as llama.cpp's --lora)
 oxinfer --model AtomicChat/Inkling-2-Mini-GGUF:AD-IQ2_M \
@@ -20,6 +24,10 @@ oxinfer --model AtomicChat/Inkling-2-Mini-GGUF:AD-IQ2_M \
 # value projection, ple.value_proj)
 oxinfer --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
   --lora AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/Qwen4-35B-A3B-Uncensored-LoRA.gguf -p "Hello"
+# An abliterated release's edit alone, on the unedited model in any format (1.3 MB instead of
+# the release's 113.7 GB; the repo id, its edit.safetensors, or a local file or folder)
+oxinfer --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --lora OpenUncensored/Qwen4-35B-A3B-Uncensored -p "Hello"
 # A PEFT folder at strength 0.5 (llama.cpp's --lora-scaled FILE 0.5), and a second adapter
 oxinfer --model Qwen/Qwen3-8B --lora ./my-adapter:0.5 --lora org/other-adapter
 ```
@@ -255,6 +263,46 @@ the PEFT form there.
 AtomicChat's Inkling-2 adapter writes its alpha as `adapter.lora_alpha`, a key llama.cpp does not
 read. Both engines then run it without an alpha, at strength 1. With rank 1 and alpha 1 that is
 the same scale anyway.
+
+## Directional edit files
+
+OpenUncensored's abliterated releases record the edit their weights were made with in
+`edit.safetensors`: for each edited weight `<tensor name>.B` (`[n_out, k]`, f32, `k`
+orthonormal directions as columns) and `<tensor name>.s` (one value), meaning
+`W' = W - s B B^T W`: what the weight writes along the directions is scaled by `1 - s`. The
+update is low-rank, `B` times `-s B^T W`, but unlike an adapter's its `A` depends on the
+weight. `--lora` (`LoraAdapter::load_edit`, format `edit` in `Engine::loras()`) reads the
+file and computes each `A` when the edit is attached, **from the weight as the model holds
+it** (`Lin::rows`: a quantized weight as its dequantized values). So:
+
+- it goes on any storage of the unedited model (bf16, Q8 / Q4, GGUF blocks)
+  and removes the directions from what that base writes, exactly, whatever its
+  quantization: nothing of the edit is lost to a re-quantization of the edited weights
+  (a caveat the release's card gives for 4-bit quants of its edited experts);
+- from there on it is an adapter: a strength (`:SCALE` scales `s`; 0 is the unedited model),
+  `set_lora_strength`, the GPU plans' side paths, `--lora-merge` (which on a bf16 base writes
+  the release's weights, to their bf16 rounding), other adapters beside it;
+- tensor names are the checkpoint's (`model.language_model.layers.N.self_attn.o_proj.weight`);
+  a stack of routed experts (`...layers.N.mlp.experts.down_proj`, `[experts, hidden, inter]`)
+  gets one pair per expert, each from that expert's weight (256 of them a layer on Qwen4,
+  read in parallel at load);
+- `FILE` is the file, a folder holding `edit.safetensors` and no PEFT adapter (the
+  release's own folder), or the release's repo id, of which only that file is fetched;
+- a weight the model does not have, directions of another width, a tensor that is not of a
+  decoder layer and a Hadamard-folded weight (its rows are in another basis) are errors at
+  load.
+
+The publisher also gives the edit as a PEFT adapter (`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`,
+rank 2, 138 MB: `lora_A` is `B^T W` of the bf16 weights, fixed), which loads as any PEFT
+folder. On unsloth's UD-Q4_K_M the two give the same first tokens with log-probs within 0.052.
+
+Tests (`lora.rs`): one weight in bf16 and Q8, rows as stored and permuted, at strength 1 and
+0.5 (the layer's output is the unedited one minus `s B B^T W x`, and its component along
+each direction `1 - s` of what it was); and the tiny Qwen4 checkpoint with the edit written
+into six of its weights (Gated DeltaNet and attention outputs, shared expert, the stack of
+routed experts; f32, rounded once to bf16) against the unedited checkpoint plus the file,
+at run time and merged: logits 2.8e-5 apart where the edit moves them by 8.7e-3. On the
+real weights: [Qwen4, OpenUncensored's edit](qwen4.md#openuncensoreds-edit).
 
 ## Merging (`lora_merge`)
 
