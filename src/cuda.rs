@@ -1023,14 +1023,18 @@ fn mv_rows(kind: crate::ggml::GgmlType, unified: bool) -> u32 {
 }
 
 /// Whether the routed experts of ggml kind `id` take the int8 matvecs (`mvxq_K` / `mvxsq_K`:
-/// `MQ` in `inkling_cuda.cu` reads the format as int8): Q8_0, the K-quants but Q2_K / Q3_K,
-/// IQ4_XS, and the i-quants of grid values (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S,
-/// IQ1_M), which llama.cpp's MMVQ reads the same way. `OXINFER_CUDA_MVXQ=0` keeps every format
-/// on the f32 expert matvecs (as `gpu::exact` does, with the other int8 matvecs).
+/// `MQ` in `inkling_cuda.cu` reads the format as int8): Q8_0, Q4_0, the K-quants (Q2_K to
+/// Q6_K), IQ4_NL, IQ4_XS, and the i-quants of grid values (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+/// IQ3_S, IQ1_S, IQ1_M), which llama.cpp's MMVQ reads the same way: every format the dense
+/// int8 matvecs take ([`mvq_rest`]'s among them: Q4_0, Q2_K, Q3_K and IQ4_NL kept the f32
+/// expert matvecs until `MQ` read them). `OXINFER_CUDA_MVXQ=0` keeps every format on the f32
+/// expert matvecs (as `gpu::exact` does, with the other int8 matvecs); `OXINFER_CUDA_MVXQ_REST=0`
+/// those four alone.
 pub(crate) fn mvxq_kind(id: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVXQ").map_or(true, |v| v != "0"))
-        && matches!(id, 8 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29)
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let on = |name: &str| std::env::var(name).map_or(true, |v| v != "0");
+    let (all, rest) = *ON.get_or_init(|| (on("OXINFER_CUDA_MVXQ"), on("OXINFER_CUDA_MVXQ_REST")));
+    all && (matches!(id, 8 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29) || (rest && matches!(id, 2 | 10 | 11 | 20)))
 }
 
 /// Whether Q5_K and IQ4_XS get the int8 matvecs (`mvq_K` and the rest, as Q4_K, Q6_K and Q8_0
@@ -6253,6 +6257,12 @@ mod tests {
             (true, IQ2_XXS, Q4_K, true),
             (false, Q6_K, IQ4_XS, true),
             (false, Q8_0, Q5_K, true),
+            // (The formats of `mvq_rest` the experts took in floats before: Q2_K with its
+            // minima, Q3_K's scales per 16, the blocks of 18 bytes.)
+            (false, Q3_K, Q2_K, true),
+            (true, Q2_K, Q3_K, true),
+            (false, IQ4_NL, Q4_0, true),
+            (true, Q4_0, IQ4_NL, true),
         ] {
             let gate: Vec<GgufMatrix> = (0..ne)
                 .map(|_| mat(kg, if fused { 2 * inter } else { inter }, h, &mut seed))
