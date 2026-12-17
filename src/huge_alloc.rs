@@ -22,13 +22,16 @@ use std::alloc::{GlobalAlloc, Layout, System};
 pub const MIN_BYTES: usize = 4 << 20;
 
 /// The system allocator, with [`advise`] on every allocation of [`MIN_BYTES`] or more that is
-/// not a decode step's ([`hinted`]). Results are the system allocator's; elsewhere than Linux
-/// it is the system allocator. `OXINFER_HUGE_PAGES=0` in the environment turns the hint off.
+/// not a decode step's ([`hinted`]), while the system gives huge pages without a wait
+/// ([`advise`]). Results are the system allocator's; elsewhere than Linux it is the system
+/// allocator. `OXINFER_HUGE_PAGES=0` in the environment turns the hint off, `always` gives it
+/// whatever a fault costs.
 pub struct HugeAlloc;
 
 /// Whether [`HugeAlloc`] hints an allocation of `bytes` made on this thread now: one of
 /// [`MIN_BYTES`] or more, outside the steps of a decoding loop
-/// ([`crate::pool::decode_scope`]).
+/// ([`crate::pool::decode_scope`]) and the rounds of a speculative one
+/// ([`crate::pool::round_scope`]).
 ///
 /// A decode step's buffers are made anew every few milliseconds (the logits of a batched
 /// step: 8 rows over a vocabulary of 248k are 7.9 MB), and where the system finds no free
@@ -39,45 +42,122 @@ pub struct HugeAlloc;
 /// 2,772; without the hint none took 20 ms and the count did not move
 /// (docs/performance.md). A prompt pass's buffers are larger, live for the pass and are
 /// written once each, which is what the hint is for.
+///
+/// A speculative round's are a step's too (the logits of a verification pass of 9 tokens
+/// over Qwen3's vocabulary of 152k are 5.5 MB, every 21 ms): Qwen3-8B Q4_K_M with its DSpark
+/// draft on that card, 2000 tokens in 452 rounds, 5 rounds of a hinted run took 20 ms more
+/// than the median of 21.2 (the slowest 202 ms, `compact_stall` +161 over the run); without
+/// the hint none of 1,356 did (the slowest 24.1 ms; docs/performance.md).
 pub fn hinted(bytes: usize) -> bool {
-    bytes >= MIN_BYTES && !crate::pool::in_decode_scope()
+    bytes >= MIN_BYTES && !crate::pool::in_decode_scope() && !crate::pool::in_round_scope()
 }
+
+/// A first write to a hinted buffer that takes this long waited for the system to find a huge
+/// page ([`advise`]): one that is free is zeroed in a tenth of a millisecond, and a failed
+/// search for one took 1.5 to 26 ms where this was measured.
+const SLOW_FAULT: std::time::Duration = std::time::Duration::from_micros(500);
+
+/// How long the hint is left out after such a write, doubled each time the next one waits
+/// again, up to [`BACKOFF_MAX`] steps.
+const BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const BACKOFF_MAX: u32 = 6;
+
+/// How many hinted buffers waited for a huge page at their first write, in this process
+/// ([`advise`]: each such wait turns the hint off for a while).
+pub fn slow_faults() -> u64 {
+    SLOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Asks for `[p, p + bytes)` on transparent huge pages: `madvise(MADV_HUGEPAGE)` on the whole
 /// 2 MB pages inside the range. A hint: nothing where the system has no such pages, for a
 /// range that holds none, elsewhere than Linux, or with `OXINFER_HUGE_PAGES=0`. It allocates
 /// nothing (the allocator calls it) and does not change the memory's contents.
+///
+/// Where the system has no huge page free, a write to hinted memory waits for memory to be
+/// compacted, at every page when that fails (`/sys/kernel/mm/transparent_hugepage/defrag` at
+/// `madvise`): on a machine with 125 GB, 22 of them free in pieces and 140 MB in blocks of
+/// 2 MB or more, restoring a conversation of 0.67 GB from the prompt cache took 9.6 to 165.8 s
+/// for 0.27 to 0.30 s, `compact_stall` of `/proc/vmstat` rising by 5,240 to 6,372
+/// (docs/performance.md).
+/// So the hint measures itself: the first huge page of the range is written here (the byte it
+/// holds, written back), and when that takes [`SLOW_FAULT`] the range's hint is taken back and
+/// none is given for [`BACKOFF`], twice as long each time the next try waits too (64 s at
+/// most). `OXINFER_HUGE_PAGES=always`: the hint whatever it costs, as before. The caller owns
+/// the range (a block the allocator just made): no other thread reads it meanwhile.
 pub fn advise(p: *mut u8, bytes: usize) {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::{c_char, c_void};
-        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
         const HUGE: usize = 2 << 20;
         const MADV_HUGEPAGE: i32 = 14;
+        const MADV_NOHUGEPAGE: i32 = 15;
         unsafe extern "C" {
             fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
             fn getenv(name: *const c_char) -> *const c_char;
         }
-        // 0: not read yet, 1: on, 2: off. (`std::env` allocates; this is called while allocating.)
+        // 0: not read yet, 1: on, 2: off, 3: on whatever a fault costs. (`std::env`
+        // allocates; this is called while allocating.)
         static STATE: AtomicU8 = AtomicU8::new(0);
-        let on = match STATE.load(Ordering::Relaxed) {
+        let state = match STATE.load(Ordering::Relaxed) {
             0 => {
                 // SAFETY: a NUL-terminated name; the value is read at once, before any call
                 // that could change the environment.
-                let off = unsafe {
+                let s = unsafe {
                     let v = getenv(c"OXINFER_HUGE_PAGES".as_ptr());
-                    !v.is_null() && *v == b'0' as c_char && *v.add(1) == 0
+                    if v.is_null() {
+                        1
+                    } else if *v == b'0' as c_char && *v.add(1) == 0 {
+                        2
+                    } else if std::ffi::CStr::from_ptr(v).to_bytes() == b"always" {
+                        3
+                    } else {
+                        1
+                    }
                 };
-                STATE.store(if off { 2 } else { 1 }, Ordering::Relaxed);
-                !off
+                STATE.store(s, Ordering::Relaxed);
+                s
             }
-            s => s == 1,
+            s => s,
         };
         let base = p as usize;
         let (a, z) = (base.next_multiple_of(HUGE), (base + bytes) / HUGE * HUGE);
-        if on && z > a {
-            // SAFETY: advice on whole pages inside the caller's range; contents are unchanged.
-            unsafe { madvise(a as *mut c_void, z - a, MADV_HUGEPAGE) };
+        if state == 2 || z <= a {
+            return;
+        }
+        // Milliseconds since the first call until which no hint is given, and how many
+        // times in a row a hinted buffer's first write waited.
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
+        static WAITED: AtomicU32 = AtomicU32::new(0);
+        // (`Instant::now` and a `OnceLock` of one allocate nothing.)
+        let t0 = std::time::Instant::now();
+        let now = t0.duration_since(*START.get_or_init(|| t0)).as_millis() as u64;
+        if state == 1 && now < QUIET_UNTIL.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: advice on whole pages inside the caller's range; contents are unchanged.
+        unsafe { madvise(a as *mut c_void, z - a, MADV_HUGEPAGE) };
+        if state == 3 {
+            return;
+        }
+        // SAFETY: `a` is inside the caller's block, which no one else reads or writes yet;
+        // the byte it holds is written back.
+        // (Read as bytes that may not be set yet: a block as the allocator gives it.)
+        unsafe {
+            let q = a as *mut std::mem::MaybeUninit<u8>;
+            q.write_volatile(q.read_volatile());
+        }
+        if t0.elapsed() >= SLOW_FAULT {
+            SLOW.fetch_add(1, Ordering::Relaxed);
+            let n = WAITED.fetch_add(1, Ordering::Relaxed).min(BACKOFF_MAX);
+            QUIET_UNTIL.store(now + ((BACKOFF.as_millis() as u64) << n), Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { madvise(a as *mut c_void, z - a, MADV_NOHUGEPAGE) };
+        } else {
+            WAITED.store(0, Ordering::Relaxed);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -147,6 +227,13 @@ mod tests {
                 HugeAlloc.dealloc(p, layout);
             }
         }
+        // Nor are a speculative round's.
+        {
+            assert!(hinted(MIN_BYTES));
+            let _round = crate::pool::round_scope();
+            assert!(!hinted(3 * MIN_BYTES));
+        }
+        assert!(hinted(MIN_BYTES));
         // A decode step's buffers are not hinted, whatever their size; the allocator still
         // gives them.
         assert!(hinted(MIN_BYTES) && !hinted(MIN_BYTES - 1));

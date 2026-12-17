@@ -748,6 +748,8 @@ pub fn decode_rounds_until<D: RoundDecoder + ?Sized>(
     let mut out = vec![first];
     dec.push(first);
     let mut cancelled = !stop.contains(&first) && on_token(&out) == Flow::Stop;
+    // (A round's buffers are a decode step's to the allocator: [`crate::pool::round_scope`].)
+    let _rounds = crate::pool::round_scope();
     while !cancelled && !stop.contains(out.last().unwrap()) && out.len() < max_tokens {
         if yield_if() {
             yielded = true;
@@ -844,6 +846,8 @@ pub fn decode_speculative(
     // The draft length policy: the verification passes run the exact kernels.
     let k_max = k.max(1);
     let mut policy = crate::spec_cost::ChainPolicy::new(crate::spec_cost::CostPrior::detect(false));
+    // (A round's buffers are a decode step's to the allocator: [`crate::pool::round_scope`].)
+    let _rounds = crate::pool::round_scope();
     'outer: while !cancelled && !eos.contains(&last) && out.len() < max_tokens {
         // Draft k tokens from the drafter, chaining its projected hidden state.
         let pos = sess.pos; // index of `last` (not yet in the cache)

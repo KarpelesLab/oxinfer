@@ -467,6 +467,35 @@ pub fn in_decode_scope() -> bool {
     DECODE.try_with(|d| d.get() != 0).unwrap_or(false)
 }
 
+thread_local! {
+    /// Inside a [`round_scope`] on this thread.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static ROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the guard lives, this thread is in the rounds of a speculative reply (a draft, the
+/// pass that verifies it, what is accepted): their buffers are a decode step's to the
+/// allocator ([`in_round_scope`]), made anew every few milliseconds, while their regions keep
+/// every thread (a verification pass is several tokens: [`decode_scope`] is for one).
+pub fn round_scope() -> RoundScope {
+    RoundScope(ROUND.with(|r| r.replace(true)))
+}
+
+/// Whether this thread is inside a [`round_scope`]. (Read by the allocator,
+/// `crate::huge_alloc`: it allocates nothing.)
+pub fn in_round_scope() -> bool {
+    ROUND.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
+/// See [`round_scope`].
+pub struct RoundScope(bool);
+
+impl Drop for RoundScope {
+    fn drop(&mut self) {
+        ROUND.with(|r| r.set(self.0));
+    }
+}
+
 /// See [`decode_scope`].
 pub struct DecodeScope(usize);
 
