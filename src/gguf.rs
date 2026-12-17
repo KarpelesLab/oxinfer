@@ -312,6 +312,13 @@ impl Header {
     pub fn arch(&self) -> &str {
         self.get("general.architecture").and_then(Value::as_str).unwrap_or("")
     }
+    /// Whether this is a Qwen model's file without an MTP layer of its own
+    /// (`<arch>.nextn_predict_layers`, the layers past the main ones): one whose release may
+    /// ship the layer as a sidecar ([`mtp_sidecar_name`]).
+    pub fn lacks_qwen_mtp(&self) -> bool {
+        self.arch().starts_with("qwen") && self.arch_u64("nextn_predict_layers").unwrap_or(0) == 0
+    }
+
     fn arch_u64(&self, k: &str) -> Option<usize> {
         self.get(&format!("{}.{k}", self.arch()))
             .and_then(Value::as_u64)
@@ -1640,6 +1647,47 @@ fn unnamed_part(dir: &Path, no: usize, count: usize) -> Option<std::path::PathBu
                 .min()
                 .map(|(_, p)| p)
         })
+}
+
+/// The MTP sidecar among `names` (paths in a repository or a folder) for the GGUF model
+/// `model`: a file named `mtp-*.gguf` in the model's folder, the one above it, or an `MTP/`
+/// folder of either (unsloth's layout). Of several, the one named after the model
+/// (`mtp-<model file>`, the same quantization), else the first that says `Q8_0`, else the first
+/// by name. Releases whose main files leave the MTP layer out ship it this way
+/// (OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF: `mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`).
+pub fn mtp_sidecar_name<'a>(names: impl IntoIterator<Item = &'a str>, model: &str) -> Option<String> {
+    let folder_of = |n: &'a str| n.rsplit_once('/').map_or("", |(d, _)| d);
+    let at = model.rsplit_once('/').map_or("", |(d, _)| d);
+    let up = at.rsplit_once('/').map_or("", |(d, _)| d);
+    let base_of = |n: &'a str| n.rsplit('/').next().unwrap_or(n);
+    // (A split model: its name without `-00001-of-0000N`.)
+    let model_base = model.rsplit('/').next().unwrap_or(model);
+    let model_base = match split_name(model_base) {
+        Some((pre, ..)) => format!("{pre}.gguf"),
+        None => model_base.to_string(),
+    }
+    .to_ascii_lowercase();
+    let mut cands: Vec<&str> = names
+        .into_iter()
+        .filter(|n| {
+            let b = base_of(n).to_ascii_lowercase();
+            let of = folder_of(n);
+            let near = |d: &str| of == d || of.strip_suffix("MTP").is_some_and(|r| r.trim_end_matches('/') == d);
+            b.starts_with("mtp-") && b.ends_with(".gguf") && (near(at) || (!at.is_empty() && near(up)))
+        })
+        .collect();
+    cands.sort_by_key(|n| {
+        let b = base_of(n).to_ascii_lowercase();
+        let rank = if b.strip_prefix("mtp-") == Some(model_base.as_str()) {
+            0
+        } else if b.contains("q8_0") {
+            1
+        } else {
+            2
+        };
+        (rank, n.to_string())
+    });
+    cands.first().map(|n| n.to_string())
 }
 
 /// A separately named Qwen4 n-gram shard, such as `Qwen4-35B-A3B-ngram-Q8_0.gguf`.

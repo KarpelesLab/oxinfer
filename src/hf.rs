@@ -299,6 +299,29 @@ pub fn resolve_gguf_for(
     with_listing(repo, &dir, &|list| fetch_gguf(repo, quant, &dir, list, mmproj, draft))
 }
 
+/// Fetches the MTP sidecar of GGUF repository `repo` for its `quant` model
+/// ([`crate::gguf::mtp_sidecar_name`]) into the cache beside the model; None when the repository has none.
+/// For `--mtp` on a model whose file has no MTP layer of its own.
+pub fn resolve_gguf_mtp(repo: &str, quant: &str, cache_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    let dir = repo_dir(repo, cache_dir);
+    with_listing(repo, &dir, &|list| {
+        let (name, _) = gguf_parts(repo, quant, list, Some(&dir))?;
+        let Some(side) = crate::gguf::mtp_sidecar_name(list.keys().map(String::as_str), &name) else {
+            return Ok(None);
+        };
+        let (size, src) = &list[&side];
+        let have = std::fs::metadata(dir.join(&side)).map_or(0, |m| m.len());
+        if have == 0 || size.is_some_and(|s| s != have) {
+            eprintln!(
+                "note: also fetching {side}{}, the repository's MTP layer (the model's file has none)",
+                size.map_or(String::new(), |s| format!(" ({})", human_gb(s)))
+            );
+        }
+        fetch_file(repo, &dir, &side, *size, src, 1, 1)?;
+        Ok(Some(dir.join(&side)))
+    })
+}
+
 /// The fetch of [`resolve_gguf_for`] from one listing. The model's parts are needed; the vision
 /// projector and the draft are extras, and a failure to fetch one is a note, not an error (the
 /// model then loads without image input or decodes without the draft, and a later load tries
@@ -2658,6 +2681,118 @@ mod tests {
                 "base_model_int8/quantized_model.safetensors.index.json",
             ]
         );
+    }
+
+    /// OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF: models, projector and MTP sidecars at the
+    /// top level, the sidecars with the models' quant suffixes.
+    #[test]
+    fn gguf_with_mtp_sidecars() {
+        use crate::gguf::mtp_sidecar_name;
+        use crate::pixtral::Mmproj;
+        let names = [
+            ".gitattributes",
+            "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+            "Qwen4-35B-A3B-Uncensored-Q6_K.gguf",
+            "Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+            "README.md",
+            "mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf",
+            "mtp-Qwen4-35B-A3B-Uncensored-BF16.gguf",
+            "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+            "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+        ];
+        let list = listing_of(&names);
+        for (q, model, mtp) in [
+            (
+                "Q4_K_M",
+                "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+                "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+            ),
+            // No sidecar of its quant: the Q8_0 one.
+            (
+                "Q6_K",
+                "Qwen4-35B-A3B-Uncensored-Q6_K.gguf",
+                "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+            ),
+            (
+                "Q8_0",
+                "Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+                "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+            ),
+        ] {
+            let (name, parts) = gguf_parts("r/x", q, &list, None).unwrap();
+            assert_eq!((name.as_str(), parts.len()), (model, 1), "{q}");
+            assert_eq!(
+                gguf_mmproj(&list, &name, &[], &Mmproj::Auto).as_deref(),
+                Some("mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf")
+            );
+            assert_eq!(mtp_sidecar_name(names, &name).as_deref(), Some(mtp), "{q}");
+        }
+        // unsloth's layout: the model in a folder per quant, the sidecars in `MTP/` at the top;
+        // none elsewhere, and other sidecars (`dflash-`) are not MTP layers.
+        let names = [
+            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+            "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+            "other/mtp-x-Q8_0.gguf",
+        ];
+        assert_eq!(
+            mtp_sidecar_name(names, names[0]).as_deref(),
+            Some("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        );
+        assert_eq!(
+            mtp_sidecar_name(["a/b/m-Q4.gguf", "mtp-m-Q4.gguf", "dflash-m.gguf"], "a/b/m-Q4.gguf"),
+            None
+        );
+        assert_eq!(mtp_sidecar_name(["m-Q4.gguf", "mmproj-m.gguf"], "m-Q4.gguf"), None);
+        // ggml-org/Qwen4-35B-A3B-GGUF: models in three parts at the top level, sidecars beside.
+        let names = [
+            "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+            "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+            "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+            "mtp-Qwen4-35B-A3B-BF16.gguf",
+            "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+            "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        ];
+        let list = listing_of(&names);
+        for q in ["Q4_K", "Q4_K_M", "Q8_0"] {
+            let (name, parts) = gguf_parts("r/x", q, &list, None).unwrap();
+            assert_eq!(name, format!("Qwen4-35B-A3B-{q}-00001-of-00003.gguf"));
+            assert_eq!(parts.len(), 3);
+            assert_eq!(
+                gguf_mmproj(&list, &name, &[], &Mmproj::Auto).as_deref(),
+                Some("mmproj-Qwen4-35B-A3B-Q8_0.gguf")
+            );
+            assert_eq!(mtp_sidecar_name(names, &name).as_deref(), Some("mtp-Qwen4-35B-A3B-Q8_0.gguf"));
+        }
+        // bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF: single files with the MTP
+        // layer inside (no sidecar), the larger quants in two parts in a folder, two projectors.
+        let names = [
+            "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_L.gguf",
+            "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+            "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q8_0/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf",
+            "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q8_0/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q8_0-00002-of-00002.gguf",
+            "OpenUncensored_Qwen4-35B-A3B-Uncensored-imatrix.gguf",
+            "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-bf16.gguf",
+            "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+        ];
+        let list = listing_of(&names);
+        for (q, model, n) in [("Q4_K_M", names[1], 1), ("Q8_0", names[2], 2)] {
+            let (name, parts) = gguf_parts("r/x", q, &list, None).unwrap();
+            assert_eq!((name.as_str(), parts.len()), (model, n), "{q}");
+            assert_eq!(gguf_mmproj(&list, &name, &[], &Mmproj::Auto).as_deref(), Some(names[5]));
+            assert_eq!(mtp_sidecar_name(names, &name), None);
+        }
+        // A split model's own quant.
+        let names = ["m-Q4_0-00001-of-00002.gguf", "mtp-m-Q8_0.gguf", "mtp-m-Q4_0.gguf"];
+        assert_eq!(mtp_sidecar_name(names, names[0]).as_deref(), Some("mtp-m-Q4_0.gguf"));
     }
 
     #[test]

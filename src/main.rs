@@ -443,7 +443,8 @@ fn usage() -> ! {
          \x20 --save-session FILE  save the session (KV caches, recurrent states, tokens) after the reply\n\
          \x20 --mtp                Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token\n\
          \x20                      prediction layer (greedy and sampled; same output distribution); the\n\
-         \x20                      default for Qwen3.5-4B / 9B (--no-draft: plain decoding)\n\
+         \x20                      default for Qwen3.5-4B / 9B (--no-draft: plain decoding); a GGUF file\n\
+         \x20                      without the layer takes its release's mtp-*.gguf sidecar\n\
          \x20 --mtp-fixed         with --mtp, always draft --draft-tokens (default: see --mtp-cost)\n\
          \x20 --mtp-from DIR       implies --mtp, with the MTP weights from another checkpoint (e.g. the\n\
          \x20                      original one when the model is a converted copy without them)\n\
@@ -496,7 +497,9 @@ fn usage() -> ! {
          \x20 --lora FILE[:SCALE]  Qwen, Llama, Gemma, Inkling-2: a LoRA adapter applied at run time\n\
          \x20                      (repeatable; scale 1): a PEFT folder (adapter_config.json +\n\
          \x20                      adapter_model.safetensors, or org/repo holding one) or a llama.cpp\n\
-         \x20                      GGUF adapter (for a GGUF base of its architecture; org/repo/file.gguf)\n\
+         \x20                      GGUF adapter (for a GGUF base of its architecture; org/repo/file.gguf),\n\
+         \x20                      or an abliterated release's edit.safetensors (its file, folder or\n\
+         \x20                      org/repo: the edit alone on the unedited model, any format)\n\
          \x20 --lora-merge         merge the LoRA updates into the weights at load (float weights: exact;\n\
          \x20                      quantized ones are re-quantized, GGUF blocks as Q8)\n\
          \x20 --loop DIR|REPO|none Qwen4: a loop adapter (recurrent depth over the middle layers; its\n\
@@ -2108,6 +2111,10 @@ fn cli() -> Result<()> {
             &oxinfer::pixtral::Mmproj::None,
             oxinfer::dspark::Fetch::None,
         )?);
+    }
+    // --mtp on a GGUF file without an MTP layer: the release's `mtp-*.gguf` sidecar.
+    if args.mtp && args.mtp_from.is_none() && !preset {
+        args.mtp_from = oxinfer::engine::mtp_sidecar(&spec, &args.model, args.cache_dir.as_deref())?;
     }
     // A file, or a PEFT adapter folder (language models) fetched as one.
     for l in &mut args.loras {

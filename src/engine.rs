@@ -2692,6 +2692,11 @@ impl Engine {
             .as_deref()
             .map(|s| resolve_model_for(s, opts.cache_dir.as_deref(), &no_mmproj, no_draft))
             .transpose()?;
+        // MTP asked of a GGUF file without an MTP layer: the release's `mtp-*.gguf` sidecar.
+        let side_dir = match side_dir {
+            None if opts.mtp => mtp_sidecar(model, &dir, opts.cache_dir.as_deref())?,
+            s => s,
+        };
         // A draft repository holding several GGUF quantizations: its Q8_0 draft.
         let draft_dir = opts
             .draft
@@ -6239,6 +6244,52 @@ pub fn resolve_model_for(
             bail!("{spec}: not a directory or GGUF file (built without the `hf` feature, so repo ids cannot be fetched)")
         }
     }
+}
+
+/// The MTP sidecar (`mtp-*.gguf`, [`crate::gguf::mtp_sidecar_name`]) of the GGUF model at `path`
+/// (resolved from `spec`) when it is a Qwen model's file with no MTP layer of its own: one beside it on disk (its
+/// folder, the one above, an `MTP/` folder of either), else, for `org/name:QUANT`, the
+/// repository's, fetched. None for other checkpoints and when there is none (the load then
+/// says the checkpoint has no MTP weights).
+pub fn mtp_sidecar(spec: &str, path: &Path, cache_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    if !crate::gguf::is_gguf(path) || !crate::gguf::header(path)?.lacks_qwen_mtp() {
+        return Ok(None);
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let ggufs = |d: &Path| -> Vec<String> {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+            .collect()
+    };
+    // As paths from the folder above the model's: `q/model`, `q/mtp-*`, `mtp-*`, `MTP/mtp-*`.
+    let mut names: Vec<String> = ggufs(folder).into_iter().map(|n| format!("q/{n}")).collect();
+    names.extend(ggufs(&folder.join("MTP")).into_iter().map(|n| format!("q/MTP/{n}")));
+    if let Some(up) = folder.parent() {
+        names.extend(ggufs(up));
+        names.extend(ggufs(&up.join("MTP")).into_iter().map(|n| format!("MTP/{n}")));
+    }
+    if let Some(side) = crate::gguf::mtp_sidecar_name(names.iter().map(String::as_str), &format!("q/{name}")) {
+        let side = match side.strip_prefix("q/") {
+            Some(rest) => folder.join(rest),
+            None => folder.parent().unwrap_or(folder).join(side),
+        };
+        eprintln!("[MTP layer from {} (the model's file has none)]", side.display());
+        return Ok(Some(side));
+    }
+    #[cfg(feature = "hf")]
+    if let Some((repo, quant)) = spec.split_once(':')
+        && repo.split('/').count() == 2
+        && !Path::new(spec).exists()
+    {
+        return crate::hf::resolve_gguf_mtp(repo, quant, cache_dir);
+    }
+    let _ = (spec, cache_dir);
+    Ok(None)
 }
 
 /// Resolves a decision bundle: a local directory, or (with the `hf` feature) a repo id of which

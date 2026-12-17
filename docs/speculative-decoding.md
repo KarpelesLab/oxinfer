@@ -55,7 +55,12 @@ gains ~20-25% on code and loses a little on prose; a trimmed draft head (`DraftH
 `[V_draft, H]` matrix plus a draft-to-target id map, FastMTP style) can replace it through the
 library. The MoE models (Qwen3.6-35B-A3B) work the same way, with an MoE MTP layer. A converted
 checkpoint (`--save-quantized`) keeps the MTP weights; older converted copies can take them from
-the original checkpoint with `--mtp-from DIR`.
+the original checkpoint with `--mtp-from DIR`. GGUF releases whose model files leave the MTP
+layer out ship it as a sidecar (`mtp-<name>-<quant>.gguf`: ggml-org's Qwen4-35B-A3B files and
+those made with its recipe, such as OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF): `--mtp` on
+such a file takes the sidecar beside it (its folder, the one above, or an `MTP/` folder of
+either), else, for `org/name:QUANT`, fetches the repository's: the one of the model's quant,
+else the `Q8_0` one, else the first by name.
 
 From the library: `QwenModel::load_mtp(&files)` (or `QwenMtp::load(cfg, sidecar_files, quant)`),
 then `MtpDecoder::new(&model, &mtp, MtpOptions { .. })`: `prefill` the prompt, `push` the first
