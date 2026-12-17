@@ -180,7 +180,7 @@ pub struct EngineOptions {
     /// Left at its default, it holds for the drafters whose rounds it pays for
     /// ([`crate::spec_cost::fast_verify_for`]): where a fast round rounds by its length (Metal),
     /// an MTP layer's rounds and prompt lookup's own are verified exactly, which costs them
-    /// nothing to 3%, so that their replies are those of plain decoding whatever the session
+    /// nothing to 3%, so that their replies have the same bits whatever the session
     /// held; a DSpark draft's rounds, which lose 14% to 44% without them, keep the fast
     /// kernels. [`EngineOptions::fast_verify_all`] (the key `fast_verify=1`) asks for every
     /// drafter's.
