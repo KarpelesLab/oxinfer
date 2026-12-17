@@ -766,6 +766,11 @@ impl<M: Target> crate::generate::RoundDecoder for LookupRounds<'_, M> {
         let v = model.vocab_size();
         let stop = std::mem::take(&mut self.lookup.opts.stop);
         let (out, accepted) = if k == 0 {
+            // A round without a draft is a one-token step, on the threads of one
+            // (`pool::decode_scope`, as plain decoding's steps: on an M3 Ultra the efficiency
+            // cores' shares of a short region finish last, and such a round of Qwen4-35B-A3B
+            // UD-Q4_K_M took 31 ms on the CPU where plain decoding's step took 25).
+            let _decode = crate::pool::decode_scope();
             let logits = model.forward(self.sess, &[next]);
             let t = sampler.sample(&logits);
             (vec![t], 0)

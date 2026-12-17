@@ -4311,7 +4311,11 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
         let check = std::env::var_os("OXINFER_CHECK_SPEC").is_some().then(|| self.sess.clone());
         let mut feats = Vec::new();
         let fast = self.opts.fast_verify;
+        // (A round without a draft is a one-token step, on the threads of one:
+        // `pool::decode_scope`, as in `lookup::LookupRounds`.)
+        let one = (kd == 0).then(crate::pool::decode_scope);
         let logits = self.beside_draft(|d| model.forward_verify(&mut d.sess, &seq, &draft.cfg.target_layers, &mut feats, fast));
+        drop(one);
         let verify_secs = t_round.elapsed().as_secs_f64() - draft_secs;
         if let Some(mut s1) = check {
             // Debug: the batched verification must match one-token forwards exactly.

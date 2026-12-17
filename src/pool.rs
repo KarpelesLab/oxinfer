@@ -193,6 +193,35 @@ pub(crate) fn raise_qos() {
     });
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+thread_local! {
+    /// The pool QoS this thread took when it last started a region (`POOL_QOS`'s value + 1;
+    /// 0: none yet), see [`join_qos`].
+    static QOS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Gives the thread that starts a region the compute threads' QoS, once per thread (and again
+/// when a new pool has another): the caller runs a share of every region, and a region ends
+/// when its slowest share does. The thread that made the pool had it already
+/// ([`Pool::with`]); a thread made later did not: a server's request thread, at the default
+/// class, was scheduled behind the workers' class. On an M3 Ultra a lone request to the
+/// server decoded Qwen4-35B-A3B UD-Q4_K_M on the CPU in 39 ms a token where the command line
+/// took 31.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[inline]
+fn join_qos() {
+    let q = POOL_QOS.load(Relaxed) + 1;
+    QOS_HERE.with(|c| {
+        if c.get() != q {
+            c.set(q);
+            raise_qos();
+        }
+    });
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[inline(always)]
+fn join_qos() {}
+
 thread_local! {
     /// Set while this thread runs a pool job: a nested `Pool::run` would wait on itself.
     // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
@@ -348,6 +377,7 @@ impl Pool {
             return;
         }
         REGIONS.fetch_add(1, Relaxed);
+        join_qos();
         // The caller's per-thread settings (`kernels::lm_prefill`, `kernels::decode_max_scope`)
         // hold in the workers too.
         let settings = crate::kernels::ThreadSettings::current();
@@ -573,5 +603,31 @@ mod tests {
         let d = super::default_threads();
         assert!((1..=all).contains(&d), "{d} threads for {all} logical CPUs");
         eprintln!("default threads: {d} of {all} logical CPUs");
+    }
+
+    /// A thread made after the pool (a server's request thread) has the compute threads' QoS
+    /// once it has started a region: it runs a share of each.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn a_thread_that_starts_a_region_has_the_pools_qos() {
+        unsafe extern "C" {
+            fn qos_class_self() -> u32;
+        }
+        let pool = super::Pool::new(2);
+        let want = match super::POOL_QOS.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => 0x19,
+            2 => 0x11,
+            3 => 0x09,
+            _ => 0x21,
+        };
+        let (before, after) = std::thread::spawn(move || {
+            let before = unsafe { qos_class_self() };
+            pool.run(4, &|_| {});
+            (before, unsafe { qos_class_self() })
+        })
+        .join()
+        .unwrap();
+        assert_ne!(before, want, "a new thread already has the pool's class");
+        assert_eq!(after, want);
     }
 }

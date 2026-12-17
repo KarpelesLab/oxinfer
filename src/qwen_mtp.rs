@@ -1647,6 +1647,9 @@ impl<'m> MtpDecoder<'m> {
         // On the GPU when plain decoding runs there (the same arithmetic: greedy output is plain
         // GPU decoding's), else on the CPU.
         let fast = self.opts.fast_verify;
+        // (A round without a draft is a one-token step, on the threads of one:
+        // `pool::decode_scope`, as in `lookup::LookupRounds`.)
+        let one = (k == 0).then(crate::pool::decode_scope);
         let (hs, logits) = match self.beside_draft(|d| model.gpu_verify_hidden(&mut d.sess, &seq, fast)) {
             Some(r) => r,
             None => {
@@ -1659,6 +1662,7 @@ impl<'m> MtpDecoder<'m> {
                 (hs, logits)
             }
         };
+        drop(one);
         let verify_secs = t_round.elapsed().as_secs_f64() - draft_secs;
         if let Some(mut s1) = check {
             // Debug: the batched verification must match one-token forwards exactly.
