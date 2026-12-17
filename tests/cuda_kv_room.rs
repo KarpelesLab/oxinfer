@@ -95,9 +95,9 @@ fn sessions_share_the_memory_a_card_has_for_kv_copies() {
     };
     // Two conversations, one after the other: their sessions are idle and hold their copies,
     // which is all the card has.
-    for i in 0..2 {
+    for (i, a) in alone.iter().enumerate().take(2) {
         let mut g = pool.acquire(&first(i), every, &mut patient()).unwrap();
-        assert!(g.chat(&first(i), &mut quiet).unwrap().tokens == alone[i].1, "reply {i}");
+        assert!(g.chat(&first(i), &mut quiet).unwrap().tokens == a.1, "reply {i}");
         g.remember(&first(i));
     }
     let two = kv_copies_bytes();
@@ -120,7 +120,10 @@ fn sessions_share_the_memory_a_card_has_for_kv_copies() {
     {
         let m = second(0, &alone[0].0);
         let mut g = pool.acquire(&m, every, &mut patient()).unwrap();
-        assert!(g.chat(&m, &mut quiet).unwrap().tokens == alone[0].2, "the first conversation's second turn");
+        assert!(
+            g.chat(&m, &mut quiet).unwrap().tokens == alone[0].2,
+            "the first conversation's second turn"
+        );
         g.remember(&m);
     }
     assert_eq!(kv_room_counts().0, 2);

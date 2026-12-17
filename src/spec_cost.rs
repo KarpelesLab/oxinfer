@@ -81,9 +81,12 @@ const METAL_FAST: [f64; 16] = [
 /// A model of routed experts pays each token's own experts and costs more: the table before
 /// was Qwen4-35B-A3B UD-Q4_K_M with its MTP layer on an RTX PRO 6000 (`--mtp-fixed
 /// --draft-tokens 1..7`: 6.56, 7.32, 8.14, 8.75, 9.59, 10.38 and 11.19 ms against 4.71 for a
-/// one-token round, 1.39 to 2.38), which a dense model's passes were 24% to 30% under. A
-/// prior that is too low is put right by the first round of each length; one that is too
-/// high keeps a policy from trying the length at all.
+/// one-token round, 1.39 to 2.38), which a dense model's passes were 24% to 30% under, and
+/// Inkling-2 Mini UD-IQ2_XXS with its DSpark draft on the RTX 5080 measures 12.5, 15.5, 19.6,
+/// 22.5, 25.2, 27.8 and 30.2 ms against 9.0 (1.39 to 3.36; the policy then drafts in 14 of
+/// 370 rounds, 106.5 tok/s for 110.3 plain). A prior that is too low is put right by the
+/// first round of each length; one that is too high keeps a policy from trying the length
+/// at all.
 const CUDA: [f64; 16] = [
     1.0, 1.06, 1.15, 1.22, 1.31, 1.45, 1.59, 1.76, 1.91, 2.06, 2.21, 2.36, 2.51, 2.66, 2.81, 2.96,
 ];

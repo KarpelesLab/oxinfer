@@ -4449,32 +4449,35 @@ impl DevEngine for Engine {
                 d.0.as_any().downcast_mut::<DevSess>().unwrap().promise(0);
             }
             sess.dev_room = 0;
-            // When no request runs any more (every one that was promised room waits here
-            // too), nothing frees room by itself: the youngest waiter that holds buffers moves
-            // its session to the host for the older ones, the room it holds being what they
-            // wait for, and comes back when its turn comes. The oldest, with no one left to
-            // make room, goes on as it is: its pass then finds what the device has, or runs
-            // on the CPU as before, and the request asks no more.
+            // The buffers of the requests that wait are room the older of them wait for: the
+            // youngest waiter that holds some moves its session to the host while an older one
+            // waits, and comes back when its turn comes. So the oldest requests run to their
+            // end with the card's room and the youngest wait, rather than all of them holding
+            // a part of it and few running (16 replies of 4096 tokens: two ran while seven
+            // waited with 0.8 GB each). When no request runs any more and no waiter holds
+            // anything, nothing frees room by itself, and the oldest goes on as it is: its
+            // pass then finds what the device has, or runs on the CPU as before, and the
+            // request asks no more.
             let now = state();
             let running = now.0;
-            // (What it may do when no request runs, after a wait: see above.)
+            // (What it may do after a wait: see above.)
             let leaves = older && youngest_holder;
             let goes_on = !older && !others_hold;
+            if waiting.is_some() && looked && leaves {
+                debug("a waiting request's session leaves the device for an older one");
+                self.to_host(m, sess);
+                crate::inkling::ROOM_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                if let Some(w) = &waiting {
+                    w.set_holds(false);
+                }
+                looked = false;
+                continue;
+            }
             if running == 0 && waiting.is_some() && looked {
                 if goes_on {
                     debug("nothing to wait for: the request goes on without the room");
                     sess.dev_step = 0;
                     break true;
-                }
-                if leaves {
-                    debug("a waiting request's session leaves the device for an older one");
-                    self.to_host(m, sess);
-                    crate::inkling::ROOM_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                    if let Some(w) = &waiting {
-                        w.set_holds(false);
-                    }
-                    looked = false;
-                    continue;
                 }
             } else if running == 0 && waiting.is_none() && !older {
                 // (Alone on the device: nothing to wait for.)
@@ -4510,7 +4513,7 @@ impl DevEngine for Engine {
                         return true;
                     }
                     let then = state();
-                    if then != now || (then.0 == 0 && (leaves || goes_on)) {
+                    if then != now || leaves || (then.0 == 0 && goes_on) {
                         return false;
                     }
                     let (free, owed) = self.promised_free(id);

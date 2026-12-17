@@ -463,11 +463,7 @@ fn release_idle(slots: &[Slot], keep: Option<usize>) -> bool {
 /// is used for it but its memory, so a step of any model may ask
 /// ([`crate::gpu::decode::add_room_hook`]).
 fn release_idle_kv(slots: &[Slot]) -> bool {
-    let mut order: Vec<(u64, usize)> = slots
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
-        .collect();
+    let mut order: Vec<(u64, usize)> = slots.iter().enumerate().map(|(i, s)| (s.used.load(Ordering::Relaxed), i)).collect();
     order.sort_unstable();
     order.into_iter().any(|(_, i)| {
         let s = &slots[i];

@@ -45,9 +45,10 @@ pub struct HugeAlloc;
 ///
 /// A speculative round's are a step's too (the logits of a verification pass of 9 tokens
 /// over Qwen3's vocabulary of 152k are 5.5 MB, every 21 ms): Qwen3-8B Q4_K_M with its DSpark
-/// draft on that card, 2000 tokens in 452 rounds, 5 rounds of a hinted run took 20 ms more
-/// than the median of 21.2 (the slowest 202 ms, `compact_stall` +161 over the run); without
-/// the hint none of 1,356 did (the slowest 24.1 ms; docs/performance.md).
+/// draft on that card, 2000 tokens in 452 rounds, 2 rounds of a hinted first run took 79 and
+/// 202 ms for a median of 21.2 beside the three that are slow in any first run
+/// (`compact_stall` +161 over the run); without the hint none of 1,356 did (the slowest
+/// 24.1 ms; docs/server.md, the fourth round).
 pub fn hinted(bytes: usize) -> bool {
     bytes >= MIN_BYTES && !crate::pool::in_decode_scope() && !crate::pool::in_round_scope()
 }

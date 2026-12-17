@@ -6326,12 +6326,19 @@ impl CudaPlan<'_> {
             .as_mut()
             .and_then(|b| b.downcast_mut::<CudaSlot>())
             .filter(|m| m.layout == self.layout);
-        if ms.as_ref().is_some_and(|m| m.kv_arena != 0 && m.kv.iter().all(|k| k.cap >= pos + t)) {
+        if ms
+            .as_ref()
+            .is_some_and(|m| m.kv_arena != 0 && m.kv.iter().all(|k| k.cap >= pos + t))
+        {
             return;
         }
         let mut ms = ms;
         let least = (pos + t).next_power_of_two().max(256);
-        let bytes = 2 * self.kv.iter().map(|&(n, hd)| (least * n * hd * 4).next_multiple_of(256)).sum::<usize>();
+        let bytes = 2 * self
+            .kv
+            .iter()
+            .map(|&(n, hd)| (least * n * hd * 4).next_multiple_of(256))
+            .sum::<usize>();
         let cu = &self.be.cu;
         // (The old copy is held until the new one has its rows: both at once.)
         let fits = || {

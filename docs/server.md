@@ -407,7 +407,9 @@ The requests of a model share its device in turns (`src/batch.rs`):
   still take the chunks in turn, the shortest left first. A request waiting for its turn says so: its entry
   in `GET /api/web/requests` and `/api/web/activity` has `turn`,
   `{"waiting_for": "decoding", "requests": N}` behind the N requests generating or
-  `{"waiting_for": "job"}` behind another request's job (a prompt's chunk, a round), the
+  `{"waiting_for": "job"}` behind another request's job (a prompt's chunk, a round), or
+  `{"waiting_for": "room"}` while it waits for memory on a discrete card
+  ([the fourth round](#a-fourth-round-what-the-third-left)), the
   Status view's "Doing" column
   reads "Waiting: N requests generating (prompt: X of Y tokens)", and it is not taken as
   stuck while it waits (the requests it is behind are the ones watched).
@@ -935,7 +937,7 @@ free.
   `pool::decode_scope`, which the steps of a decoding loop run in, a batched step on the
   thread of one of its rows). A prompt's buffers keep it. Not covered: the rounds of a
   speculative reply, which are not in that scope (a verification of 8 tokens over that
-  vocabulary is as large). `rows_bench` now says how many of its steps took four times the
+  vocabulary is as large; since covered, [the fourth round](#a-fourth-round-what-the-third-left)). `rows_bench` now says how many of its steps took four times the
   median or more, and the slowest; it never had these (an example does not install the
   allocator: 2 of 3,000 steps of Qwen3.5-0.8B, the slowest 63 ms).
 - **The lone step's states**: with the slow steps explained, nothing measured says the
@@ -971,7 +973,8 @@ free.
   24, each at the 1548 to 1550 positions of a finished turn) were idle ones making room. What this gives up: a client that names no `max_tokens`
   is counted for 4096 tokens (1.0 GB here), so fewer of those run at once than before
   (about four on this card, which had some 5 GB for sessions) even when their replies turn out
-  short; `OXINFER_INKLING_ROOM=0` is the rule of before.
+  short (since changed: a place is promised a step at a time,
+  [the fourth round](#a-fourth-round-what-the-third-left)); `OXINFER_INKLING_ROOM=0` is the rule of before.
   `tests/cuda_inkling_room.rs` holds it on a card of eight fresh sessions
   (`OXINFER_INKLING_SESS_BUDGET=8x`): a second long reply waits for the first, a short one
   runs beside it, a session already on the card waits too, each reply is the one alone;
@@ -980,6 +983,136 @@ free.
 Not run in this round: the MoE prior again on this card (Qwen4 does not fit beside the
 other jobs), the release of Inkling-2 (18.3 GB), more than 16 conversations, and a prompt
 far longer than 256 tokens arriving beside a full set of promises.
+
+##### A fourth round: what the third left
+
+December 17, the same card (an RTX 5080, 16 GB, 1.9 GB of it another process's), the
+machine at load averages of 8 to 30.
+
+- **Speculative rounds leave the huge-page hint out too, and the hint now measures
+  itself.** Qwen3-8B Q4_K_M with its DSpark draft (`--spec-draft-fixed --draft-tokens 8
+  --no-lookup`, 2000 tokens of a reply in 452 rounds of 21 to 22 ms, 193 to 207 tok/s; the
+  conversation's snapshot of 0.67 GB restored from the prompt cache from the second run
+  on), `compact_stall` of `/proc/vmstat` over each run:
+
+  | free memory | the hint | rounds 20 ms over the median (the slowest) | `compact_stall` a run | restoring the snapshot |
+  |---|---|---|---|---|
+  | 22 of 125 GB, 140 MB of it in blocks of 2 MB or more | as before, the first run | 5 of 452 (202 ms; its verification 194), 3 of them a first run's own | +161 | (none to restore) |
+  | | as before, three more | 0 of 1,356 (26.3 ms) | +5,240 to +6,372 | 165.8, 48.8 and 9.6 s |
+  | | `OXINFER_HUGE_PAGES=0`, three | 0 of 1,356 (24.1 ms) | +0 | 0.27 to 0.30 s |
+  | 45 GB | as before, three | 0 of 1,356 (27.5 ms) | +951 to +1,181 | 1.04 to 1.73 s |
+  | | rounds without it, a slow first write of 2 ms or more takes it back; three | 0 of 1,356 (28.2 ms) | +417 to +638 | 0.39 to 1.54 s |
+  | 49 GB, 1.5 GB of it in blocks of 2 MB or more | as before: a first run, then three | 3 of 452 (100 ms), then 0 of 1,356 (26.1 ms) | +0 | 0.29 to 0.30 s |
+  | | now (0.5 ms), three, in turn with those | 0 of 1,356 (25.3 ms) | +0 | 0.27 to 0.29 s |
+
+  Three rounds of a first run are slow whatever the hint (rounds 98, 216 and 438: 41 to
+  43, 61 to 63 and 100 to 103 ms in both first runs, none in a later run). The other two of the hinted
+  first run on fragmented memory, 79 and 202 ms, are what a batched step showed: the
+  logits of a verification of 9 tokens over Qwen3's 152k entries are 5.5 MB, made every
+  round and hinted. That is two rounds in one hinted run of five, and none in the four
+  runs whose stalls went to the restore, so the evidence in rounds is thin; a round now
+  runs in a `pool::round_scope`, which `huge_alloc::hinted` leaves out as it does a decode
+  step, since nothing is gained by hinting a buffer that lives 21 ms. The larger cost was
+  elsewhere: with no huge page free, every 2 MB of
+  a hinted buffer waited for a compaction that failed, and restoring a conversation took
+  up to 166 s for 0.3. The allocator now writes the first huge page of a hinted range
+  itself and times it (one that is free is zeroed in 0.1 ms; a failed search took 1.5 to
+  26 ms): at 0.5 ms or more the hint is taken back for that range and not given for 1 s,
+  doubled up to 64 s while the tries still wait. `OXINFER_HUGE_PAGES=always` is the hint
+  of before, `0` none.
+- **A long prompt beside a full set of promises, and requests that name no
+  `max_tokens`** (Inkling-2 Mini UD-IQ2_XXS, 8.2 GB of weights, some 5 GB of the card left
+  for sessions; a session is 0.29 GB fresh, 0.5 GB at 1024 positions, 0.82 GB at 1800 and
+  0.96 GB at 3300). With the rule of the third round, four requests without `max_tokens`
+  (4096 tokens each, all the card's room promised) and, 6 s later, four prompts of 1,645,
+  3,220, 4,795 and 6,371 tokens with replies of 300: no crash, but the prompts, counted
+  for 256 tokens, were given places they outgrew, three of them found `no room left` and
+  were read on the CPU, and the four running replies stood still behind those passes
+  (17.7 to 17.9 tok/s each for the 40 of four such replies alone, one gap of 32.9 s). And only four requests without
+  `max_tokens` ran at a time, whatever the length their replies turned out to have.
+
+  A place is now promised **a step at a time**: 256 prompt tokens and 512 of the reply
+  when the request comes (`OXINFER_INKLING_ROOM_STEP=N`; fewer with a smaller
+  `max_tokens`), the whole prompt once it is tokens and before any of it is read
+  (`Inkling2Model::expect_device`), and 512 more whenever a reply reaches what it was
+  promised. A request that finds no room for its next step **waits between two passes**,
+  out of its model's turn and of the batched steps, and is shown as waiting
+  (`"turn": {"waiting_for": "room"}` in `GET /api/web/requests`); it never goes on on
+  the CPU while another request runs. The waiters go on in the order they came, before
+  any new request is given a place, and while an older one waits the youngest waiter that
+  holds buffers moves its session to the host (0.2 to 0.3 s) and returns in its turn, so
+  the card's room is with the requests that run. (Holding the buffers while waiting was
+  measured first and is wrong: 16 replies of 4096 tokens had two running and seven
+  waiting with 0.8 GB each, the first nine done after 564 s.)
+
+  | | tok/s in all | all done after | first token, median / longest | longest pause in a reply | tok/s each | on the CPU |
+  |---|---|---|---|---|---|---|
+  | 4 without `max_tokens` + 4 long prompts, before | 68.5 | 256.6 s | 226.4 to 247.6 s (the long ones) | 32.9 s | 17.7 to 17.9, 95.3 to 98.0 | 3 prompts |
+  | now | 138.2 | 127.2 s | 20.6 to 76.8 s (the long ones) | 21.2 s | 32.5 to 35.4, 39.8 to 95.6 | none |
+  | 8 without `max_tokens`, essays that reach 4096 tokens, before | 158.8 | 206.3 s | 102.6 / 105.2 s | 1.2 s | 39.5 to 40.5 (four at a time) | none |
+  | now | 166.3 | 197.0 s | 1.6 / 2.5 s | 28.2 s | 21.0 to 24.6 (eight started, 5.0 running on average) | none |
+  | 16 of those, before | 148.5 | 441.3 s | 208.0 / 398.3 s | 1.5 s | 38.4 to 95.4 (four at a time) | none |
+  | now | 167.6 | 391.0 s | 2.8 / 225.7 s | 39.8 s | 18.0 to 27.4 (nine, then seven; 5.2 running) | none |
+  | 8 without `max_tokens`, replies of 338 to 1859 tokens ("in about 150 words"), before | 147.2 | 54.3 s | 23.0 / 32.0 s | 0.3 s | 38.8 to 64.7 | none |
+  | now | 168.4 | 37.8 s | 1.4 / 2.3 s | 0.3 s | 25.9 to 47.8 (all eight at once) | none |
+  | 16 of those, before | 152.9 | 118.1 s | 40.0 / 95.7 s | 0.9 s | 37.6 to 61.3 | none |
+  | now | 179.2 | 85.8 s | 2.7 / 52.0 s | 3.1 s | 20.6 to 53.8 | none |
+
+  (The short replies are sampled, so the two runs of a pair do not write the same
+  tokens: 6,359 to 18,066 in all.) What this gives up: replies that all grow past what
+  the card holds together pause in turn (31 waits of 16 s on average in the run of 8
+  essays, 67 in the run of 16, the longest 39.6 s) where they waited once before their
+  first token; the totals are 5% to 13% better and the last reply ends 4% to 11% sooner.
+  `OXINFER_INKLING_ROOM_STEP=1000000` promises the whole reply as the third round did.
+  `tests/cuda_inkling_wait.rs`: four replies of more than 520 tokens on a card of seven
+  fresh sessions (they wait, a session leaves the card and comes back, each reply is the
+  one the conversation gets alone and none ran on the CPU), and a prompt of 1000 tokens
+  beside three held places (it waits before its first pass).
+- **The other families: a full card sent steps to the CPU.** Qwen3.5-4B Q4_K_M,
+  `--parallel 8`. Long replies alone do not fill the card: 8 essays of up to 6000 tokens,
+  41,294 tokens at 479.5 tok/s in all (65.8 to 72.9 each), 10.2 GB used; one reply of
+  20,000 tokens at 126.6 tok/s, 12.3 GB. Long prompts do, since each idle session keeps
+  the device's copy of its KV caches (2 GB at 16k positions): 8 prompts of 14,970 tokens
+  with replies of 1500 after those runs, no crash and no refusal, but three of the eight
+  found no memory for their copy and ran on the CPU from then on:
+
+  | | on the CPU | prompts read at | replies, tok/s each | first token | all done after |
+  |---|---|---|---|---|---|
+  | before | 3 of 8 | 64 tok/s (those three) | 14.5 to 15.4 (those three), 69 to 116 | 8 to 116 s, and 250, 464 and 708 s | 810.7 s |
+  | now | 0 | on the device | 119.3 to 130.1 | 3.8 to 100.9 s | 112.4 s |
+  | now, replies of up to 4000 tokens (up to five generating at once) | 0 | on the device | 59.1 to 108.2 | 4.9 to 108.8 s | 161.9 s |
+
+  A session that finds no memory for its copy now has the idle sessions of every pool
+  free theirs first, the least recently used first (the host holds the caches, and a
+  later turn copies them up again: 4 copies of 2 GB freed in the first run of now, 11 of
+  0.1 to 2 GB in the second), and
+  with none to free while other requests run, its request lets go of its own copy and
+  waits for memory between two steps, out of the model's turn, shown as waiting for room
+  (8 waits in the last run, one reply paused for 8.1 s); alone it goes on as before. The
+  8 essays again afterwards: 492.6 tok/s in all (67.4 to 74.0 each).
+  `tests/cuda_kv_room.rs` holds it on a card of two copies (`OXINFER_CUDA_KV_BUDGET=2x`,
+  a test's stand-in for the card's memory).
+- **The verification prior on a model of routed experts that fits this card**: Inkling-2
+  Mini UD-IQ2_XXS with its DSpark draft (`dspark-Inkling-2-Mini-Q8_0.gguf`), measured as
+  in the third round (`--spec-draft-fixed --draft-tokens k --no-lookup`, 120 tokens, the
+  median verification, two runs each): 12.4 to 12.6, 15.4 to 15.5, 19.3 to 19.8, 22.3 to
+  22.6, 24.8 to 25.5, 27.8 and 29.8 to 30.5 ms at k = 1 to 7 against 9.0 for a plain step
+  (111.1 to 111.5 tok/s plain; 82.9 to 84.2, 81.0, 72.4 to 74.7, 65.3 to 65.5, 59.7 to
+  60.8, 53.6 to 54.4 and 48.8 to 50.0 with k drafts, 41% of them accepted at k = 3:
+  drafting loses at every length here). That is 1.39, 1.72, 2.18, 2.50, 2.80, 3.10 and
+  3.36 plain steps at 2 to 8 tokens, where the table (`spec_cost::CUDA`, a dense model's)
+  says 1.06 to 1.76 and Qwen4-35B-A3B on an RTX PRO 6000 measured 1.39 to 2.38. The table
+  stays: the policy measures each length in its first rounds and then drafts in 14 of 370
+  rounds, 106.5 to 106.6 tok/s for 110.2 to 110.4 plain over 400 tokens (two runs each),
+  which is what trying costs, whatever the prior. No Qwen model of routed experts with a
+  draft fits beside the card's other process (the smallest files of Qwen3.5 / 3.6-35B-A3B
+  are 10.1 to 10.7 GB).
+
+Not run in this round: the release of Inkling-2 (18.3 GB) and UD-IQ3_XXS, more than 16
+requests, Gemma on a full card (the same code path as Qwen: `Slot::release_kv`), a full
+card with DSpark or MTP rounds running (a round's passes do not wait for a copy's memory:
+they go on as before), the self-measuring hint on aarch64 and under the fragmentation of
+the first rows of the table above.
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token

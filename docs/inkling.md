@@ -1133,6 +1133,25 @@ rule of before; `OXINFER_INKLING_SESS_BUDGET=BYTES` (or `Nx`, N fresh sessions) 
 the card's free memory in tests (`tests/cuda_inkling_room.rs`). The table and what this
 gives up: [server.md](server.md#a-third-round-what-the-second-left).
 
+Since December 17 the room is promised a step at a time rather than for the whole reply
+(`Inkling2Model::claim_device_for`: 256 prompt tokens and 512 of the reply, fewer with a
+smaller `max_tokens`; `OXINFER_INKLING_ROOM_STEP=N`, 1000000 for the whole reply as
+before). Once the prompt is tokens the room for all of it is asked before any of it is
+read (`expect_device`), and a reply that reaches what it was promised is promised 512
+tokens more or waits between two passes (`DevEngine::await_room`), out of the model's turn
+and of the batched steps, shown as `"turn": {"waiting_for": "room"}`. Waiters go on in
+the order they came, before new requests; while an older one waits, the youngest waiter
+that holds buffers moves its session to the host (0.2 to 0.3 s) and comes back in its
+turn. A request goes on without the room only when no other request runs or waits with
+buffers (then as before: what the device has, or the CPU). UD-IQ2_XXS on the RTX 5080: 8
+requests without `max_tokens`, replies that reach 4096 tokens, all start at once (first
+token after 1.6 s for 102.6, median) and make 166.3 tok/s in all for 158.8, with pauses
+of up to 28.2 s in a reply; 16 of them 167.6 for 148.5; replies of a few hundred tokens
+168.4 for 147.2 at 8 and 179.2 for 152.9 at 16; four prompts of 1,645 to 6,371 tokens
+beside four replies of 4096: 138.2 tok/s in all for 68.5 and none of them read on the
+CPU, where three were (`tests/cuda_inkling_wait.rs`; the table:
+[server.md](server.md#a-fourth-round-what-the-third-left)).
+
 Not run: more than 16 requests through the server, LoRA updates beside rows; on the discrete
 card the release (18.3 GB) and UD-IQ3_XXS.
 

@@ -372,7 +372,12 @@ on free prose there is rarely a match and the round is a plain one-token step.
   (`spec_cost::CostPrior`); a match that is not worth it is still tried now and then (as rarely
   as keeps the expected loss of such probes within 2% of the plain steps' time) so that a poor
   early estimate does not stick. In DSpark and MTP decoding every round's verification time
-  feeds the same measurements.
+  feeds the same measurements. The CUDA table of a discrete card is a dense model's (1.06 to
+  1.76 plain steps for 2 to 8 tokens); a model of routed experts costs more per token of a pass
+  (Inkling-2 Mini UD-IQ2_XXS with its DSpark draft on an RTX 5080: 1.39 to 3.36, drafting
+  losing at every fixed length), which the policy finds in the first round of each length: it
+  then drafts in 14 of 370 rounds and runs at 106.5 tok/s for 110.3 plain
+  ([server.md](server.md#a-fourth-round-what-the-third-left)).
 - Exact like the other drafts: greedy output is the plain greedy output (bit for bit with
   `--exact-verify`; with fast verification the logits may differ in rounding, as for DSpark and
   MTP), and sampled output is plain sampling's for the same seed

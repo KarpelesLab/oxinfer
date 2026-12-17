@@ -718,6 +718,24 @@ replies of 1500 tokens, two turns, are done in 300 s (157.5 tok/s in all, 32.2 t
 each) where they took 975 s (22 replies finished on the CPU, the first turn at 1.9 tok/s
 each).
 
+A fourth round, December 17 ([server.md](server.md#a-fourth-round-what-the-third-left)).
+The rounds of a speculative reply can stall as the batched steps did (Qwen3-8B Q4_K_M
+with its DSpark draft: 2 of 452 rounds at 79 and 202 ms for a median of 21 in one hinted
+run of five; 0 of 1,356 without the hint) and leave the hint out now; the hint
+itself is taken back where its first write waits (restoring a conversation of 0.67 GB
+took 9.6 to 165.8 s with it on fragmented memory, 0.3 s without). Inkling-2 Mini promises
+the card's room a step of 512 tokens at a time and has a request wait between two passes
+for the rest: 8 requests without `max_tokens` whose replies reach 4096 tokens, 166.3 tok/s
+in all for 158.8 and a first token after 1.6 s for 103 (median), with pauses of up to 28 s
+in a reply; 16 of them 167.6 for 148.5 (391 s for 441); with replies of a few hundred
+tokens 168.4 for 147.2 at 8 and 179.2 for 152.9 at 16; four prompts of 1.6k to 6.4k tokens
+beside four such replies 138.2 for 68.5, none read on the CPU (three before). Qwen3.5-4B
+with 8 prompts of 15k tokens on a card filled by idle sessions' KV copies: all on the
+device in 112 s, where three ran on the CPU at 14.5 to 15.4 tok/s and the run took 811 s.
+Verification on a model of routed experts that fits the card (Inkling-2 Mini with its
+DSpark draft): 1.39 to 3.36 plain steps for 2 to 8 tokens against the dense table's 1.06
+to 1.76.
+
 One reply of 1400 tokens, then a long prompt a second later
 ([above](#a-long-prompt-beside-replies-december-2026)), on this card:
 
@@ -8117,7 +8135,14 @@ write faults one 4 kB page at a time. The CLI's allocator (`huge_alloc::HugeAllo
 transparent huge pages on allocations of 4 MB or more, which a system with
 `/sys/kernel/mm/transparent_hugepage/enabled` at `madvise` or `always` then gives 2 MB at a
 fault; `OXINFER_HUGE_PAGES=0` turns the hint off. A library user installs it with
-`#[global_allocator]` (the measuring examples do).
+`#[global_allocator]` (the measuring examples do). The buffers of a decode step and of a
+speculative round do not take the hint (`huge_alloc::hinted`), and the allocator times the
+first write to each hinted range: where it waited for the system to find a huge page (0.5
+ms or more; a free one is zeroed in 0.1) the hint is taken back and left out for 1 s,
+doubled up to 64 s while tries still wait (`OXINFER_HUGE_PAGES=always` keeps it whatever
+it costs). On a machine with 22 of 125 GB free in pieces the hint cost a restored
+conversation of 0.67 GB 9.6 to 165.8 s for 0.3
+([the runs](server.md#a-fourth-round-what-the-third-left)).
 
 What it changes depends on how much a pass allocates. A streamed routed model whose prompt
 passes run mostly on the host path gains a quarter to a third of the prompt's time
@@ -8127,8 +8152,9 @@ A resident model on device plans, whose buffers live for the session, does not c
 (Qwen4-35B-A3B UD-Q4_K_M on a DGX Spark, CUDA: pp512 1968 to 1991 -> 1976 to 1994 tok/s,
 pp4096 2341 to 2357 -> 2344 to 2365, tg128 59.3 to 59.5 -> 59.4; the CPU: pp512 139.5 to
 144.0 -> 144.5 to 144.9, tg128 23.0 to 23.3 -> 22.7 to 23.6). Results are the same bits
-(the logits of 48 greedy steps of three Qwen models, CPU and CUDA). Not measured: x86-64,
-a discrete card, macOS (the allocator is the system's there).
+(the logits of 48 greedy steps of three Qwen models, CPU and CUDA). Not measured: the gain
+on x86-64 or a discrete card (only what the hint costs there when memory is fragmented),
+macOS (the allocator is the system's there).
 
 ## Image generation against stable-diffusion.cpp and mflux
 
