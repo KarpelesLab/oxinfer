@@ -115,6 +115,7 @@ struct Args {
     dump_logits: Option<PathBuf>,
     show_tokens: bool,
     prefill_chunk: Option<usize>,
+    prompt_cut_min: Option<usize>,
     draft: Option<PathBuf>,
     no_draft: bool,
     draft_tokens: Option<usize>,
@@ -370,6 +371,7 @@ fn usage() -> ! {
          \x20 --preload            with --mmap, touch all weight pages before starting\n\
          \x20 --profile            print per-operation timing breakdown\n\
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\
+         \x20 --prompt-cut-min N   tokens a prompt has before its first cut (default 0 on CPU, 128 with a GPU backend)\n\
          \x20 --draft DIR          speculative decoding with a DSpark draft (Qwen, Gemma 4, Mistral Large 4,\n\
          \x20                      DeepSeek V4: a Hugging Face draft folder / repo id or a dflash GGUF; greedy\n\
          \x20                      and sampled, same output distribution; `auto`: the one beside the model or\n\
@@ -888,6 +890,7 @@ fn parse_args() -> Result<Args> {
         dump_logits: None,
         show_tokens: false,
         prefill_chunk: None,
+        prompt_cut_min: None,
         draft: None,
         no_draft: false,
         draft_tokens: None,
@@ -1117,6 +1120,7 @@ fn parse_args() -> Result<Args> {
             "--kv-cache" => a.kv_cache = oxinfer::inkling::KvCache::parse_opt(&val()?)?,
             "--profile" => a.profile = true,
             "--prefill-chunk" => a.prefill_chunk = Some(val()?.parse()?),
+            "--prompt-cut-min" => a.prompt_cut_min = Some(val()?.parse()?),
             "--draft" => a.draft = Some(PathBuf::from(val()?)),
             "--draft-tokens" | "--spec-draft-n-max" => a.draft_tokens = Some(val()?.parse()?),
             "--no-draft" => a.no_draft = true,
@@ -2236,6 +2240,7 @@ fn run_session(args: &Args) -> Result<()> {
     opts.preload = args.preload;
     opts.device = args.device;
     opts.prefill_chunk = args.prefill_chunk;
+    opts.prompt_cut_min = args.prompt_cut_min;
     opts.cache_dir = args.cache_dir.clone();
     opts.draft = if args.no_draft {
         Some("none".into())
@@ -2460,6 +2465,7 @@ fn run_decide(args: &Args) -> Result<()> {
     opts.preload = args.preload;
     opts.device = args.device;
     opts.prefill_chunk = args.prefill_chunk;
+    opts.prompt_cut_min = args.prompt_cut_min;
     opts.cache_dir = args.cache_dir.clone();
     opts.decision_from = args.decision_from.clone();
     opts.loras = args.loras.clone();
@@ -2630,6 +2636,11 @@ fn run(mut args: Args) -> Result<()> {
     args.prefill_chunk = Some(
         args.prefill_chunk
             .unwrap_or_else(|| oxinfer::generate::default_prefill_chunk(inkling, gpu.is_some(), device_memory(&args).limits_app())),
+    );
+    // (And one rule for where a prompt is cut, `generate::prompt_cuts_min`.)
+    args.prompt_cut_min = Some(
+        args.prompt_cut_min
+            .unwrap_or_else(|| oxinfer::generate::default_prompt_cut_min(gpu.is_some())),
     );
     if oxinfer::omnigen2::is_omnigen2(&args.model) {
         if !omnigen2_cli::is_understanding(&args) {
@@ -4700,7 +4711,8 @@ struct PromptPart {
 /// MTP head's; `TextLm::reads_in_parts`: Gemma, a model on the Qwen path without recurrent
 /// layers), is cut at `generate::prompt_cuts`: after the `shared` tokens
 /// every conversation with this system prompt starts with ([`shared_head`]; 0 past the first
-/// turn) and before the last token. Another session, and any with interventions (which the
+/// turn) and before the last token, where the session then holds `--prompt-cut-min` tokens or
+/// more. Another session, and any with interventions (which the
 /// engine also feeds a whole prompt), takes one part. `overrides` are the soft tokens at
 /// positions in `ids`, of the attachments `feats`.
 fn prompt_parts<M: generate::TextLm + ?Sized>(
@@ -4717,7 +4729,14 @@ fn prompt_parts<M: generate::TextLm + ?Sized>(
         // (Images with position tables of the session's, Qwen's: no cut past the first.)
         let spans = !feats.is_empty() && !oxinfer::mm::vision_spans(ids, feats)?.is_empty();
         let limit = overrides.first().map(|o| o.0).filter(|_| spans);
-        generate::prompt_cuts(shared, skip, ids.len(), limit).collect()
+        // (No cut with fewer than `min` tokens of the session's before it: the engine's rule,
+        // `generate::prompt_cuts_min`. `ids` come after the session's tokens but `skip`.)
+        let chunk = model.prefill_chunk(args.prefill_chunk.unwrap_or(256));
+        let min = args.prompt_cut_min.unwrap_or(0).min(chunk);
+        let base = model.session_len(sess).saturating_sub(skip);
+        let mut cuts = generate::prompt_cuts_min(shared, &[], skip, ids.len(), limit, 0);
+        cuts.retain(|&b| base + b >= min);
+        cuts
     } else {
         Vec::new()
     };

@@ -16,7 +16,9 @@
 //! With the default `prompt_reuse=exact` a raw prompt keeps a session's cache up to the last
 //! prefill chunk the two prompts share from their start (all but its last token when it is the
 //! same prompt; nothing under a chunk: `prefill_chunk=N` sets one), and every line has the
-//! fresh session's bits;
+//! fresh session's bits. A prompt shorter than `prompt_cut_min` (128 tokens with a GPU backend,
+//! 0 on the CPU, a chunk at most) is read whole in one pass, its last token with it, and
+//! nothing of it is kept: `prompt_cut_min=0` cuts every prompt before its last token.
 //! `prompt_reuse=any` keeps the longest shared prefix, as the engine did before, and shows
 //! what the kernels of a device make of a pass of another length (docs/performance.md, "What
 //! a prompt keeps of its session").

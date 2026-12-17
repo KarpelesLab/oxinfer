@@ -545,8 +545,8 @@ impl Engine {
             }
             // (The latest end of a prompt pass the session goes back to.)
             let back = self.passes.iter().rev().copied().find(|&p| p < base && self.lm.reachable(p) == p);
-            if let Some(back) = back.filter(|&b| self.history_media.iter().all(|m| m.0 < b)) {
-                debug_assert!(back > 0);
+            // (0: the session's first prompt was read whole, without a cut; so is this one.)
+            if back.is_some_and(|b| self.history_media.iter().all(|m| m.0 < b)) {
                 let mut ids = self.history.clone();
                 ids.extend(self.unfed);
                 let at = ids.len();
@@ -647,11 +647,14 @@ impl Engine {
         };
         soft.sort_unstable();
         let chunk = self.pass_chunk();
+        // (No cut with fewer tokens before it: `generate::prompt_cuts_min`.)
+        let min = self.cut_min.min(chunk);
         let limit = spans.then_some(first_soft);
         let mut cuts = match session {
             Some(_) => PromptCuts::session(&self.passes, ids.len(), limit, chunk, soft.clone()),
             None => PromptCuts::new(shared, ids.len(), limit, messages.filter(|_| exact), chunk, soft.clone()),
         };
+        cuts.min = min;
         let mut skip = match self.chat_ids.take() {
             Some(c) if self.context_len() == c.len() => {
                 let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
@@ -785,7 +788,7 @@ impl Engine {
         if (self.pcache.is_some() && !truncatable) || in_parts {
             let parts = match exact {
                 true => cuts_of.take().unwrap_or_default(),
-                false => generate::prompt_cuts(shared, skip, ids.len(), spans.then_some(first_soft)).collect(),
+                false => generate::prompt_cuts_min(shared, &[], skip, ids.len(), spans.then_some(first_soft), min),
             };
             // A session with checkpoints takes one more between the last two cuts, where the
             // last pass before the last cut ends when the part is read in several: a prompt
@@ -859,6 +862,12 @@ impl Engine {
                 }
             }
         }
+        // A prompt without a cut is read whole below, its last token in the pass: nothing of it
+        // is a prompt pass's to keep, and the session's conversation going on starts over as it
+        // did (`Engine::append_turn`).
+        if exact && skip == 0 {
+            self.passes = vec![0];
+        }
         #[cfg(test)]
         {
             self.cut_renders = cuts.rendered;
@@ -881,7 +890,8 @@ impl Engine {
         // snapshots are cut back to any prefix. Others could only use it when the next prompt
         // has the reply as the model wrote it (its thinking: not with most clients), and the
         // whole prompt but its last token is stored already.
-        if self.pcache.is_some() && truncatable {
+        // (Not a prompt read whole, without a cut: nothing of its snapshot would be kept.)
+        if self.pcache.is_some() && truncatable && self.passes != [0] {
             self.pcache_pending = true;
         }
         // The cache holds the prompt and the reply up to the tokens the model has not run (the
@@ -1248,6 +1258,8 @@ struct PromptCuts<'a> {
     messages: &'a [Message],
     /// The tokens of a pass ([`Engine::pass_chunk`]).
     chunk: usize,
+    /// No cut with fewer tokens before it ([`generate::prompt_cuts_min`]).
+    min: usize,
     /// The soft tokens whose runs a pass holds whole, ascending ([`generate::pass_end`]).
     soft: Vec<usize>,
     /// The earlier turns: how many messages each one's prompt had, ascending.
@@ -1280,6 +1292,7 @@ impl<'a> PromptCuts<'a> {
             limit,
             messages,
             chunk,
+            min: 0,
             soft,
             at: vec![None; turns.len()],
             lo: 0,
@@ -1402,7 +1415,7 @@ impl<'a> PromptCuts<'a> {
             self.render(e, ids, self.lo, known, common);
             self.lo += 1;
         }
-        let cuts = generate::prompt_cuts_at(self.shared, &self.turn_cuts(), 0, self.len, self.limit);
+        let cuts = generate::prompt_cuts_min(self.shared, &self.turn_cuts(), 0, self.len, self.limit, self.min);
         let (mut ends, mut from) = (Vec::new(), 0);
         for c in cuts {
             ends.extend(generate::pass_ends(from, c, self.chunk, &self.soft));
@@ -1431,7 +1444,8 @@ impl<'a> PromptCuts<'a> {
         (limit, common): (usize, usize),
         ok: &dyn Fn(usize) -> bool,
     ) -> usize {
-        if passes.first().is_none_or(|&p| p > limit) {
+        // (0: a prompt read whole, without a cut.)
+        if passes.first().is_none_or(|&p| p == 0 || p > limit) {
             return 0;
         }
         let ends = self.ends_to(e, ids, limit, known, common);
@@ -1455,7 +1469,7 @@ impl<'a> PromptCuts<'a> {
             self.hi -= 1;
             self.render(e, ids, self.hi, &[], 0);
         }
-        generate::prompt_cuts_at(self.shared, &self.turn_cuts(), skip, self.len, self.limit)
+        generate::prompt_cuts_min(self.shared, &self.turn_cuts(), skip, self.len, self.limit, self.min)
     }
 }
 

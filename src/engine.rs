@@ -450,6 +450,22 @@ pub struct EngineOptions {
     /// `fast_verify=0` for the bits of a session that held nothing.)
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
+    /// Tokens a prompt has before its first cut: a place a prompt is cut at
+    /// ([`EngineOptions::prompt_reuse_exact`]: after the head its conversations share, after an
+    /// earlier turn's prompt but its last token, before its own last token) is one only when
+    /// the prompt up to it is at least this long, and at most a prefill chunk counts
+    /// ([`crate::generate::prompt_cuts_min`]). A system prompt shorter than this is read with
+    /// the first message in one pass, and a whole prompt shorter than this in one pass with
+    /// its last token, where each cut costs a pass: on a GPU a pass has a floor of time (40 ms
+    /// on Qwen4-35B-A3B on a DGX Spark, the time of 100 more tokens in a longer pass). What is
+    /// not cut is not kept: another conversation with the same short system prompt, the same
+    /// short prompt sent again and the turn after a short conversation read those tokens
+    /// again, fewer than this many. The passes still follow from the prompt and the options
+    /// alone, so a reply does not depend on what its session held either way.
+    ///
+    /// Default [`crate::generate::default_prompt_cut_min`]: 128 with a GPU backend, 0 on the
+    /// CPU (every cut is made, as before the option). Key `prompt_cut_min`.
+    pub prompt_cut_min: Option<usize>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
     /// checkpoint (`ckpt_best.safetensors` with `ckpt_best.json` beside it), a folder holding it
     /// or a repo id (`sliderforthewin/Looped-Qwen4-35B-A3B`). The model reference of that
@@ -659,6 +675,7 @@ impl Default for EngineOptions {
             prompt_cache_min_tokens: None,
             prompt_checkpoints: None,
             prompt_reuse_exact: None,
+            prompt_cut_min: None,
             loop_adapter: None,
             loop_depth: None,
             loop_cd: None,
@@ -796,6 +813,7 @@ impl EngineOptions {
         "prompt_cache_min_tokens",
         "prompt_checkpoints",
         "prompt_reuse",
+        "prompt_cut_min",
         "split",
         "split_key",
         "loop",
@@ -1027,6 +1045,15 @@ impl EngineOptions {
                     "any" | "0" => Some(false),
                     "1" => Some(true),
                     v => bail!("{key}: expected exact or any, got {v:?}"),
+                }
+            }
+            "prompt_cut_min" => {
+                self.prompt_cut_min = match value.trim() {
+                    "" | "auto" => None,
+                    v => Some(
+                        v.parse()
+                            .with_context(|| format!("{key}: expected a number of tokens, got {v:?}"))?,
+                    ),
                 }
             }
             "prompt_checkpoints" => {
@@ -2567,6 +2594,8 @@ pub struct Engine {
     checkpoints: usize,
     /// [`EngineOptions::prompt_reuse_exact`].
     exact_reuse: bool,
+    /// [`EngineOptions::prompt_cut_min`].
+    cut_min: usize,
     /// The placeholder texts of the attachments of the conversation being read, by the address
     /// of each message's attachments, and whether they are given back instead of prepared
     /// again: while the conversation's earlier turns are rendered for their cuts
@@ -2576,7 +2605,8 @@ pub struct Engine {
     /// Where the prompt passes behind the cache's first entries ended, ascending: the entries
     /// before the last of them are what a session that held nothing computes for a prompt cut
     /// at these places; those after it (a reply's, a prompt's last token's) are the decoding
-    /// kernels'. Kept with `history`.
+    /// kernels'. Kept with `history`. `[0]`: the cache holds a prompt read whole, without a
+    /// cut ([`EngineOptions::prompt_cut_min`]), and nothing of it is a prompt pass's.
     passes: Vec<usize>,
     /// What names the renderings that cut the prompt at some of those ends (`(end, key)`,
     /// ascending; `conversation::PromptCuts::keys`): a prompt whose earlier turn has such a
@@ -3693,6 +3723,9 @@ impl Engine {
             pcache_pending: false,
             checkpoints: opts.prompt_checkpoints.unwrap_or(DEFAULT_PROMPT_CHECKPOINTS),
             exact_reuse: opts.prompt_reuse_exact.unwrap_or(true),
+            cut_min: opts
+                .prompt_cut_min
+                .unwrap_or_else(|| crate::generate::default_prompt_cut_min(gpu.is_some())),
             media_texts: Default::default(),
             passes: Vec::new(),
             pass_keys: Vec::new(),
@@ -3786,6 +3819,7 @@ impl Engine {
             pcache_pending: false,
             checkpoints: 0,
             exact_reuse: false,
+            cut_min: 0,
             media_texts: Default::default(),
             passes: Vec::new(),
             pass_keys: Vec::new(),
@@ -8924,6 +8958,156 @@ mod tests {
                 let r = e.send(asks[1], &mut quiet).unwrap();
                 assert_eq!(r.stats.cached_tokens, 0, "{name}");
                 assert!(r.stats.prompt_tokens < held, "{name}: {}", r.stats.prompt_tokens);
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A prompt is cut only where it has `prompt_cut_min` tokens or more before the cut
+    /// (`generate::prompt_cuts_min`; at most a prefill chunk counts). A head shorter than that
+    /// is read with the first message in one pass and is not kept by another question after
+    /// it; a head that long has its own pass and is kept. A prompt shorter than that is read
+    /// whole in one pass, its last token with it, and nothing of it is kept: sent again, and
+    /// at its next turn, it is read from its start. Whatever the session held (the same
+    /// request, another question after the same head, the conversation's earlier turns), the
+    /// reply's steps have the bits of the steps of a session that held nothing, under each
+    /// minimum. On sessions that go back to any position (a tiny Qwen3, Llama and Mistral)
+    /// and to checkpoints (a tiny Qwen3.5, Kimi and Qwen4).
+    #[test]
+    fn a_prompt_is_not_cut_below_the_minimum() {
+        for name in ["qwen3", "llama", "mistral", "qwen35", "kimi", "qwen4"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-cutmin-{name}-{}", std::process::id()));
+            write_reuse_model(name, &dir);
+            let load = |min: usize| {
+                let mut o = cpu_options();
+                o.set("prefill_chunk", "512").unwrap();
+                o.set("prompt_cut_min", &min.to_string()).unwrap();
+                o.set("lookup", "0").unwrap();
+                o.set("mtp", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 10;
+                e.config_mut().logprobs = Some(64);
+                e
+            };
+            let system = "You answer briefly. ".repeat(3);
+            let ask = |q: &str| vec![Message::system(system.clone()), Message::user(q)];
+            let request = ask("Name a famous library, and say in a few words why it is famous, please.");
+            let other = ask("What is the weather like in the north today?");
+            let (len, shared) = {
+                let e = load(0);
+                let ids = ids_of(&e, &request);
+                (ids.len(), e.shared_prefix_len(&request, &ids))
+            };
+            assert!(shared > 8 && shared + 16 < len && len < 400, "{name}: {shared} of {len}");
+            // (The minimum, where the request's passes end, what the request sent again keeps
+            // and what it keeps after another question. `[0]`: read whole, without a cut.)
+            let cases = [
+                (0, vec![shared, len - 1], len - 1, shared),
+                (shared, vec![shared, len - 1], len - 1, shared),
+                (shared + 1, vec![len - 1], len - 1, 0),
+                (len - 1, vec![len - 1], len - 1, 0),
+                (len, vec![0], 0, 0),
+                (600, vec![0], 0, 0),
+            ];
+            for (min, passes, again, after) in cases {
+                let cut = |at: usize| if at >= min.min(512) { at } else { 0 };
+                let mut e = load(min);
+                let r1 = e.chat(&request, &mut quiet).unwrap();
+                assert_eq!((r1.stats.cached_tokens, r1.stats.prompt_tokens), (0, len), "{name}, {min}");
+                assert_eq!(e.passes, passes, "{name}, {min}");
+                let alone = steps(&r1);
+                let mut o = load(min);
+                o.chat(&other, &mut quiet).unwrap();
+                let r = o.chat(&request, &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, after, "{name}, {min}: after another question");
+                assert!(steps(&r) == alone, "{name}, {min}: the reply after another question");
+                assert_eq!(o.passes, passes, "{name}, {min}: after another question");
+                let r = o.chat(&request, &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, again, "{name}, {min}: sent again");
+                assert!(steps(&r) == alone, "{name}, {min}: the reply of the request sent again");
+                // The next turns, on the conversation's session and alone.
+                let mut convo = request.clone();
+                convo.push(Message::assistant(format!("{}!", r1.text)));
+                convo.push(Message::user("And another one, further south?"));
+                let fresh = steps(&load(min).chat(&convo, &mut quiet).unwrap());
+                let r2 = e.chat(&convo, &mut quiet).unwrap();
+                assert_eq!(r2.stats.cached_tokens, cut(len - 1), "{name}, {min}: the next turn");
+                assert!(steps(&r2) == fresh, "{name}, {min}: the next turn is not the one alone");
+                let len2 = r2.stats.cached_tokens + r2.stats.prompt_tokens;
+                let mut third = convo.clone();
+                third.push(Message::assistant(format!("{}?", r2.text)));
+                third.push(Message::user("Thanks."));
+                let fresh3 = steps(&load(min).chat(&third, &mut quiet).unwrap());
+                let r3 = e.chat(&third, &mut quiet).unwrap();
+                assert_eq!(r3.stats.cached_tokens, cut(len2 - 1), "{name}, {min}: the third turn");
+                assert!(steps(&r3) == fresh3, "{name}, {min}: the third turn is not the one alone");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// [`Engine::send`] under a `prompt_cut_min` (see
+    /// `sessions_that_go_on_match_the_conversation_alone`): a session whose first prompt was
+    /// read whole, without a cut, reads its conversation from the start at the next turn, in
+    /// the passes of the conversation given whole, and from the turn whose prompt is long
+    /// enough on keeps the cache up to the previous prompt's last cut. Every reply has the
+    /// bits of the reply of an engine that held nothing and is given the conversation.
+    #[test]
+    fn sessions_that_go_on_match_alone_under_a_cut_minimum() {
+        let schema = crate::constrain::ResponseFormat::JsonSchema(
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
+        );
+        for name in ["qwen3", "llama", "qwen35", "mistral"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-cutmin-send-{name}-{}", std::process::id()));
+            write_reuse_model(name, &dir);
+            let load = |min: usize| {
+                let mut o = cpu_options();
+                o.set("prefill_chunk", "4096").unwrap();
+                o.set("prompt_cut_min", &min.to_string()).unwrap();
+                o.set("lookup", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 14;
+                e.config_mut().think = false;
+                e.config_mut().system = SystemPrompt::Text("You answer briefly. ".repeat(2));
+                e.config_mut().logprobs = Some(64);
+                if e.fmt.tag_tokens().is_none() && e.fmt.text_marks().is_none() {
+                    e.config_mut().response_format = schema.clone();
+                } else {
+                    e.set_token_hook(Some(Box::new(Forced(b"{\"a\": 2718281}".iter().map(|&b| b as u32).collect()))));
+                }
+                e
+            };
+            let asks = ["Name a famous library, please.", "And another one, further south?", "Thanks."];
+            let first = {
+                let mut e = load(0);
+                let r = e.send(asks[0], &mut quiet).unwrap();
+                r.stats.prompt_tokens
+            };
+            // (The first prompt whole and the later ones cut; nothing cut at all.)
+            for min in [first, 4000] {
+                let mut e = load(min);
+                let mut sent: Vec<Message> = Vec::new();
+                let mut last = 0;
+                for (turn, ask) in asks.iter().enumerate() {
+                    let r = e.send(ask, &mut quiet).unwrap();
+                    sent.push(Message::user(*ask));
+                    assert_eq!(r.stats.cached_tokens, last, "{name}, {min}, turn {turn}");
+                    let len = r.stats.cached_tokens + r.stats.prompt_tokens;
+                    assert!(len < 4000, "{name}: {len}");
+                    last = if len > min { len - 1 } else { 0 };
+                    let ids = e.history[..len].to_vec();
+                    let mut f = load(min);
+                    let alone = f.chat(&sent, &mut quiet).unwrap();
+                    assert_eq!(alone.stats.cached_tokens, 0);
+                    assert_eq!(ids_of(&f, &sent), ids, "{name}, {min}, turn {turn}");
+                    assert!(
+                        steps(&r) == steps(&alone),
+                        "{name}, {min}: reply {turn} of the session is not the conversation's alone"
+                    );
+                    assert_eq!(e.passes, f.passes, "{name}, {min}, turn {turn}");
+                    sent.push(Message::assistant(r.text.clone()));
+                }
+                assert!(min == 4000 || last > 0, "{name}: no turn was cut");
             }
             std::fs::remove_dir_all(&dir).ok();
         }

@@ -68,6 +68,7 @@ impl Engine {
             pcache_pending: false,
             checkpoints: self.checkpoints,
             exact_reuse: self.exact_reuse,
+            cut_min: self.cut_min,
             media_texts: Default::default(),
             passes: Vec::new(),
             pass_keys: Vec::new(),

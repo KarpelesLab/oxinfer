@@ -136,10 +136,13 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
         (" with MTP verified exactly", exact, "20"),
     ] {
         let name = &format!("Qwen4{with}, chunks of {chunk}");
-        let load = || {
+        // (`min`: `prompt_cut_min`. With 0 every cut is made, and the checkpoints at them are
+        // what the counts below are about; None is the device's default.)
+        let load_with = |min: Option<&str>| {
             let mut o = EngineOptions::default();
             o.set("device", device).unwrap();
             o.set("prefill_chunk", chunk).unwrap();
+            o.set("prompt_cut_min", min.unwrap_or("")).unwrap();
             o.set("lookup", "0").unwrap();
             for (key, value) in keys {
                 o.set(key, value).unwrap();
@@ -150,6 +153,7 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
             e.config_mut().logprobs = Some(64);
             e
         };
+        let load = || load_with(Some("0"));
         let system = "You answer briefly. ".repeat(3);
         let ask = |q: &str| vec![Message::system(system.clone()), Message::user(q)];
         let question = "Name a famous library, and say in a few words why it is famous, please.";
@@ -173,6 +177,44 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
         assert!(cpu != alone, "{name}: the reply has the CPU steps' bits");
         let other = ask("What is the weather like in the north today?");
         let nearly = ask(&question.replace("please", "today"));
+        // Under the default `prompt_cut_min` (128 tokens with a GPU backend, a chunk at most)
+        // and under one past the prompt (a chunk at most too): a short head is read with the
+        // question, a short prompt whole, and what a session held does not change a reply,
+        // nor a next turn's.
+        for min in [None, Some("4096")] {
+            let load = || load_with(min);
+            let mut e = load();
+            let r1 = e.chat(&request, &mut quiet).unwrap();
+            assert_eq!(r1.stats.cached_tokens, 0);
+            let alone = steps(&r1);
+            let mut o = load();
+            o.chat(&other, &mut quiet).unwrap();
+            let r = o.chat(&request, &mut quiet).unwrap();
+            assert!(
+                steps(&r) == alone,
+                "{name}, cut minimum {min:?}: the reply after another question is not the one alone"
+            );
+            let r = o.chat(&request, &mut quiet).unwrap();
+            assert!(
+                steps(&r) == alone,
+                "{name}, cut minimum {min:?}: the reply of the request sent again is not the one alone"
+            );
+            if chunk == "1024" && min.is_some() {
+                assert_eq!(r.stats.cached_tokens, 0, "{name}, cut minimum {min:?}: a prompt read whole");
+            }
+            let mut convo = request.clone();
+            for (mark, next) in [("!", "And another one, further south?"), ("?", "Thanks.")] {
+                let last = e.chat(&convo, &mut quiet).unwrap();
+                convo.push(Message::assistant(format!("{}{mark}", last.text)));
+                convo.push(Message::user(next));
+                let fresh = steps(&load().chat(&convo, &mut quiet).unwrap());
+                let r = e.chat(&convo, &mut quiet).unwrap();
+                assert!(
+                    steps(&r) == fresh,
+                    "{name}, cut minimum {min:?}: a next turn is not the one of a session that held nothing"
+                );
+            }
+        }
         // The head the conversations share, as a request after another question keeps it.
         let shared = {
             let mut e = load();

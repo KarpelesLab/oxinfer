@@ -124,8 +124,11 @@ pub type MediaMarks = Vec<(usize, u64)>;
 pub fn passes_from_meta(meta: &Value, n: usize) -> Vec<usize> {
     let Some(a) = meta["passes"].as_array() else { return Vec::new() };
     let v: Vec<usize> = a.iter().filter_map(|p| p.as_u64().map(|p| p as usize)).collect();
-    let ok =
-        v.len() == a.len() && v.windows(2).all(|w| w[0] < w[1]) && v.first().is_none_or(|&p| p > 0) && v.last().is_none_or(|&p| p <= n);
+    // (`[0]` alone: a prompt read whole, without a cut.)
+    let ok = v.len() == a.len()
+        && v.windows(2).all(|w| w[0] < w[1])
+        && v.first().is_none_or(|&p| p > 0 || v.len() == 1)
+        && v.last().is_none_or(|&p| p <= n);
     if ok { v } else { Vec::new() }
 }
 
