@@ -553,7 +553,13 @@ fast kernels too.
 `fast_verify=1` none, and rounds of one length (`mtp_fixed=1`) do not show either. On CUDA a
 model's multi-token steps are its one-token steps bit for bit by default
 (`OXINFER_CUDA_MULTI_FAST=1` asks for the prompt's GEMMs instead), so a drafter's rounds do
-not show there with either setting.
+not show there with either setting (`tests/gpu_qwen4_reuse.rs` with `fast_verify=1` on a DGX
+Spark and on an RTX 5080). What does show on a discrete card is another process filling it:
+a session whose decode plan the card has no room for decodes on the host
+(`[no gpu decode plan]` under `OXINFER_DEBUG=1`), in other bits than one whose plan was
+built, with or without a drafter (the same test beside a job holding 12 to 15 of the card's
+16 GB: 2 of 6 runs fail on the build before this change, in plain decoding too, 8 of 8 pass
+with the card free).
 `prompt_reuse=any` (per-model key)
 keeps the longest prefix as before. A raw completion (`/v1/completions`) has no message to cut
 it: its passes end every prefill chunk and before its last token, so a text sent again with

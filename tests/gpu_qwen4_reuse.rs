@@ -31,6 +31,11 @@
 //! its own with the kernels of the later ones (`OXINFER_METAL_TUNE=m5`), so that both classes'
 //! kernel choices are held to it where the machine can run both.
 //!
+//! A discrete card that another process fills fails this test at any of its cases, plain
+//! decoding's included: an engine whose decode plan the card has no room for decodes on the
+//! host (`[no gpu decode plan]` under `OXINFER_DEBUG=1`), and its reply is compared with one
+//! whose plan was built. Run it with the card free.
+//!
 //! Its own test binary: it installs the process-wide GPU backend.
 
 #![cfg(all(feature = "gpu", not(any(target_os = "ios", target_arch = "wasm32"))))]
