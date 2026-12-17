@@ -26,7 +26,8 @@
 //! then the same position as one prompt pass of each (float32 kernels on both sides, where the
 //! CPU's steps round activations to int8): which path's steps left its own prompt pass.
 //! `-b N,..`: batched decode steps (the server's concurrent requests: `forward_rows`) of N
-//! sessions after prompts of 64 random tokens each, ms per step.
+//! sessions after prompts of 64 random tokens each, ms per step (with `--cpu`: the rows of CPU
+//! passes, `forward_each_or_rows`).
 
 use anyhow::{Context, Result};
 use oxinfer::inkling::{Inkling2Config, Inkling2Model, KvCache};
@@ -233,7 +234,15 @@ fn main() -> Result<()> {
             };
             let mut refs: Vec<&mut _> = sess.iter_mut().collect();
             let t0 = std::time::Instant::now();
-            let got = m.forward_rows(&mut refs, &toks).context("-b: no batched passes on this device")?;
+            // (`--cpu`: the rows of CPU passes, 7 at most a pass.)
+            let got = if cpu {
+                let before = Inkling2Model::host_row_passes();
+                let got = m.forward_each_or_rows(&mut refs, &toks);
+                anyhow::ensure!(Inkling2Model::host_row_passes() > before, "-b: no batched passes on the CPU");
+                got
+            } else {
+                m.forward_rows(&mut refs, &toks).context("-b: no batched passes on this device")?
+            };
             if rep > 0 {
                 times.push(t0.elapsed().as_secs_f64());
             }

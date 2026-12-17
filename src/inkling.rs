@@ -1390,6 +1390,8 @@ pub(crate) static DEV_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 /// Passes that ran several sessions' tokens as rows on the device ([`Inkling2Model::row_passes`]).
 static ROW_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`Inkling2Model::host_row_passes`].
+static HOST_ROW_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`DevSession`]: authoritative while set (the host caches are then stale).
 pub(crate) struct DevBox(pub(crate) Box<dyn DevSession>);
@@ -2150,6 +2152,21 @@ fn short_conv(taps: &[f32], dynamic: Option<(&[f32], usize)>, hist: &mut ConvRin
             .copy_from_slice(&seq[back + ti * ch..back + (ti + 1) * ch]);
     }
 }
+
+/// [`short_conv`] without dynamic taps over the layer state `slot`'s history `hist` of the one
+/// session of the tokens `x`, or of each row's session (one token each), at its position.
+fn short_conv_each(taps: &[f32], sess: &mut [&mut Inkling2Session], slot: usize, hist: usize, x: &mut [f32], ch: usize, norm: f32) {
+    let per = x.len() / sess.len();
+    for (s, rows) in sess.iter_mut().zip(x.chunks_mut(per)) {
+        let start = s.pos;
+        short_conv(taps, None, &mut s.layers[slot].hist[hist], rows, ch, norm, start);
+    }
+}
+
+/// Most sessions of one pass of rows on the CPU (`Inkling2Model::forward_host_rows`): passes of
+/// up to 7 tokens have the one-token steps' bits on the decode kernels of every weight kind
+/// (`long_passes_match_one_token_steps_cpu`).
+const HOST_ROWS: usize = 7;
 
 /// The attention residual: for each of the `nq` queries (`[nq, h]`) and each token, the softmax
 /// mix (`query . state * h^-0.5`) of the block states (`[t, h]` each, already RMS-normed) and of
@@ -3105,12 +3122,67 @@ impl<'a> Inkling2Model<'a> {
                 }
             }
         }
+        self.host_rows(sess, tokens, &mut out);
         for ((s, &t), o) in sess.iter_mut().zip(tokens).zip(out.iter_mut()) {
             if o.is_empty() {
                 *o = self.forward(s, &[t]);
             }
         }
         out
+    }
+
+    /// For [`Self::forward_each_or_rows`]: the sessions without logits in `out` yet whose step
+    /// runs on the CPU (no device, or kept on the host for want of device memory), two or more
+    /// of them, as rows of CPU passes ([`Self::forward_host_rows`]; more than [`HOST_ROWS`] in
+    /// passes of even sizes). The others are left. On an M3 Ultra's 32 threads, Inkling-2 Mini
+    /// AD-Q4_K: 4 requests' steps took 98 ms as one pass of 4 tokens against 140 ms one after
+    /// the other. `OXINFER_INKLING_HOST_ROWS=0`: every session its own pass. Not with streamed
+    /// weights (their passes were not measured as rows).
+    fn host_rows(&self, sess: &mut [&mut Inkling2Session], tokens: &[u32], out: &mut [Vec<f32>]) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.stream.is_some() || !*ON.get_or_init(|| std::env::var("OXINFER_INKLING_HOST_ROWS").map_or(true, |v| v != "0")) {
+            return;
+        }
+        let dev = self.device();
+        let mut idx: Vec<usize> = Vec::new();
+        let mut refs: Vec<&mut Inkling2Session> = Vec::new();
+        for (i, s) in sess.iter_mut().enumerate() {
+            if out[i].is_empty() && !s.iv.active() && (dev.is_none() || s.dev_off) {
+                idx.push(i);
+                refs.push(&mut **s);
+            }
+        }
+        if idx.len() < 2 {
+            return;
+        }
+        let (h, n) = (self.cfg.hidden_size, idx.len());
+        let per = n.div_ceil(n.div_ceil(HOST_ROWS));
+        for (ix, ss) in idx.chunks(per).zip(refs.chunks_mut(per)) {
+            if ix.len() < 2 {
+                continue;
+            }
+            let ts: Vec<u32> = ix.iter().map(|&i| tokens[i]).collect();
+            let hs = self.forward_host_rows(ss, &ts);
+            HOST_ROW_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The head over the rows on the CPU; a device's head takes each row as its
+            // one-token pass gives it.
+            if dev.is_none() {
+                let u = self.cfg.unpadded_vocab_size;
+                for (&i, l) in ix.iter().zip(self.logits(&hs, ix.len()).chunks_exact(u)) {
+                    out[i] = l.to_vec();
+                }
+            } else {
+                for (&i, row) in ix.iter().zip(hs.chunks_exact(h)) {
+                    out[i] = self.logits(row, 1);
+                }
+            }
+        }
+    }
+
+    /// How many passes of this process ran several sessions' tokens as rows on the CPU
+    /// ([`Self::forward_each_or_rows`]; tests and benchmarks).
+    pub fn host_row_passes() -> u64 {
+        HOST_ROW_PASSES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs `tokens` and returns the logits after the last one.
@@ -3195,12 +3267,42 @@ impl<'a> Inkling2Model<'a> {
         layers: &[usize],
         feats: &mut Vec<f32>,
     ) -> Vec<f32> {
+        self.forward_host_of(&mut [sess], tokens, mm, layers, feats)
+    }
+
+    /// One token for each of several sessions in one pass on the CPU: the final-normed hidden
+    /// states `[sess.len(), hidden]`, each row that of [`Self::forward_host`] of its session's
+    /// token alone, bit for bit. The rows are the columns of the layers' matmuls (the
+    /// projections, the routers and the experts of the rows that chose them), so the weights
+    /// are read once for all of them; what reads a session's state runs for its row as its
+    /// one-token pass runs it: the convolutions over its own histories, the attention over its
+    /// own caches at its own position. At most [`HOST_ROWS`] sessions (what the decode kernels
+    /// keep a one-token pass's bits for), none with interventions.
+    fn forward_host_rows(&self, sess: &mut [&mut Inkling2Session], tokens: &[u32]) -> Vec<f32> {
+        assert!(sess.len() == tokens.len() && (2..=HOST_ROWS).contains(&sess.len()));
+        assert!(sess.iter().all(|s| !s.iv.active()), "no interventions in rows");
+        self.forward_host_of(sess, tokens, &[], &[], &mut Vec::new())
+    }
+
+    /// [`Self::forward_host`] of one session's `tokens`, or with several sessions one token of
+    /// each ([`Self::forward_host_rows`]).
+    fn forward_host_of(
+        &self,
+        sess: &mut [&mut Inkling2Session],
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+    ) -> Vec<f32> {
         let t = tokens.len();
-        self.to_host(sess);
+        for s in sess.iter_mut() {
+            self.to_host(s);
+        }
         let c = &self.cfg;
         let h = c.hidden_size;
         let eps = c.rms_norm_eps as f32;
-        let start = sess.pos;
+        // (Of the one session: rows have no interventions, all that reads it here.)
+        let start = sess[0].pos;
         // A prompt chunk's temporaries (megabytes each, about forty per layer application) are
         // taken from and given back to the buffers of the pass: fresh ones are mapped page by
         // page by the threads that write them first, which on 32 cores cost more than the
@@ -3209,7 +3311,7 @@ impl<'a> Inkling2Model<'a> {
         let _planes = crate::quant::act_planes_scope(self.act_planes.0);
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         let mut x = self.embed_rows(tokens, mm);
-        let iv = sess.iv.active().then(|| sess.iv.clone());
+        let iv = sess[0].iv.active().then(|| sess[0].iv.clone());
         let point = |p: usize, x: &mut [f32]| {
             if let Some(iv) = &iv {
                 iv.point(p, x, h, start);
@@ -3255,7 +3357,6 @@ impl<'a> Inkling2Model<'a> {
             }
             capture(si, &x);
             let _unit = crate::stream::enter(&self.stream, l);
-            let st = &mut sess.layers[step.slot];
             // The messages of this layer (query, key, value, MLP), in the passes after the first.
             let msgs = match (&bank, &layer.looped) {
                 (Some((bs, bx)), Some(li)) if step.pass > 0 => Some((li, mix(bs, bx, &li.query, h))),
@@ -3282,12 +3383,12 @@ impl<'a> Inkling2Model<'a> {
             match (&layer.ln_in, msgs.is_some()) {
                 (InNorm::One(w), false) => {
                     let xn = normed(w, input(0));
-                    self.attention(&layer.attn, [&xn, &xn, &xn], t, start, st, &mut a);
+                    self.attention(&layer.attn, [&xn, &xn, &xn], t, sess, step.slot, &mut a);
                 }
                 // The messages make the query, key and value inputs of a sliding layer differ.
                 (InNorm::One(w), true) => {
                     let [xq, xk, xv] = [0, 1, 2].map(|i| normed(w, &gated(i, input(0)).unwrap()));
-                    self.attention(&layer.attn, [&xq, &xk, &xv], t, start, st, &mut a);
+                    self.attention(&layer.attn, [&xq, &xk, &xv], t, sess, step.slot, &mut a);
                 }
                 (InNorm::Qkv(wq, wk, wv), m) => {
                     let src = |i: usize, w: &[f32]| match m {
@@ -3295,11 +3396,11 @@ impl<'a> Inkling2Model<'a> {
                         false => normed(w, input(i)),
                     };
                     let (xq, xk, xv) = (src(0, wq), src(1, wk), src(2, wv));
-                    self.attention(&layer.attn, [&xq, &xk, &xv], t, start, st, &mut a);
+                    self.attention(&layer.attn, [&xq, &xk, &xv], t, sess, step.slot, &mut a);
                 }
             }
             mixed.into_iter().flatten().for_each(recycle);
-            short_conv(&layer.attn_conv, None, &mut st.hist[2], &mut a, h, conv_norm, start);
+            short_conv_each(&layer.attn_conv, sess, step.slot, 2, &mut a, h, conv_norm);
             // The stream inside the block: a block's first layer starts it from its attention.
             if layer.boundary {
                 for_chunks(&mut x, h, t > 4, |_, r| rms_unit(r, MIX_EPS));
@@ -3326,7 +3427,7 @@ impl<'a> Inkling2Model<'a> {
                 let need: NeedExperts = self.stream.as_ref().map(|_| &need as &dyn Fn(&[usize]));
                 self.moe(layer, &hn, t, &mut o, need, hook.as_ref());
             }
-            short_conv(&layer.mlp_conv, None, &mut st.hist[3], &mut o, h, conv_norm, start);
+            short_conv_each(&layer.mlp_conv, sess, step.slot, 3, &mut o, h, conv_norm);
             add_inplace(&mut x, &o);
             point(2 * si + 2, &mut x);
             drop((hn, o));
@@ -3339,7 +3440,10 @@ impl<'a> Inkling2Model<'a> {
         rmsnorm_f32w_rows_inplace(&mut out, h, &self.final_norm, eps);
         // (One more index: the final-normed output, what Inkling-2's drafter reads last.)
         capture(steps.len() + 1, &out);
-        sess.pos += t;
+        let per = t / sess.len();
+        for s in sess.iter_mut() {
+            s.pos += per;
+        }
         states.into_iter().for_each(recycle);
         if let Some((bs, bx)) = bank {
             bs.into_iter().for_each(recycle);
@@ -3408,7 +3512,11 @@ impl<'a> Inkling2Model<'a> {
 
     /// Attention over the normed inputs `xs` (`[t, H]` each: what the queries, the keys and the
     /// values are projected from) into `out`, appending to the layer's cache.
-    fn attention(&self, a: &Attn, xs: [&[f32]; 3], t: usize, start: usize, st: &mut LayerState, out: &mut [f32]) {
+    ///
+    /// `sess`: the one session of the `t` tokens, or `t` sessions of one token each (the rows of
+    /// [`Self::forward_host_rows`]): the projections are then over all the rows, and each
+    /// row's convolutions, cache and attention its own session's, at its position.
+    fn attention(&self, a: &Attn, xs: [&[f32]; 3], t: usize, sess: &mut [&mut Inkling2Session], slot: usize, out: &mut [f32]) {
         let c = &self.cfg;
         let (h, dr, kn) = (c.hidden_size, c.d_rel, c.conv_kernel_size);
         let Heads {
@@ -3455,84 +3563,103 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         let _timer = prof::start(Cat::Attention);
-        for (conv, x, dy, hist) in [(&a.k_conv, &mut k, &kd, 0), (&a.v_conv, &mut v, &vd, 1)] {
-            match conv {
-                KvConv::Static(taps) => short_conv(taps, None, &mut st.hist[hist], x, kw, 1.0 / ((kn + 1) as f32).sqrt(), start),
-                KvConv::Dynamic { taps, .. } => short_conv(
-                    taps,
-                    Some((dy, nkv)),
-                    &mut st.hist[hist],
-                    x,
-                    kw,
-                    1.0 / ((2 * kn + 1) as f32).sqrt(),
-                    start,
-                ),
+        let mut att_all = Scratch::zeroed(t * w);
+        // The tokens of each session: all of them, or its row.
+        let per = t / sess.len();
+        let (q_all, r_all, k_all, v_all) = (&mut q[..], &mut r[..], &mut k[..], &mut v[..]);
+        let dk = kd.len() / t;
+        for (((((((s, q), r), k), v), sink), att), (kd, vd)) in sess
+            .iter_mut()
+            .zip(q_all.chunks_mut(per * w))
+            .zip(r_all.chunks_mut(per * nh * dr))
+            .zip(k_all.chunks_mut(per * kw))
+            .zip(v_all.chunks_mut(per * kw))
+            .zip(sink.chunks(per * nh))
+            .zip(att_all.chunks_mut(per * w))
+            .zip((0..t / per).map(|i| (&kd[i * per * dk..(i + 1) * per * dk], &vd[i * per * dk..(i + 1) * per * dk])))
+        {
+            let t = per;
+            let start = s.pos;
+            let st = &mut s.layers[slot];
+            for (conv, x, dy, hist) in [(&a.k_conv, &mut *k, kd, 0), (&a.v_conv, &mut *v, vd, 1)] {
+                match conv {
+                    KvConv::Static(taps) => short_conv(taps, None, &mut st.hist[hist], x, kw, 1.0 / ((kn + 1) as f32).sqrt(), start),
+                    KvConv::Dynamic { taps, .. } => short_conv(
+                        taps,
+                        Some((dy, nkv)),
+                        &mut st.hist[hist],
+                        x,
+                        kw,
+                        1.0 / ((2 * kn + 1) as f32).sqrt(),
+                        start,
+                    ),
+                }
             }
-        }
-        // The full layers scale queries and relative vectors up with the position.
-        let tau = |ti: usize| -> f32 {
-            if a.window.is_some() {
-                return 1.0;
-            }
-            let n = ((start + ti + 1) as f64 / c.log_scaling_n_floor).max(1.0);
-            (1.0 + c.log_scaling_alpha * n.ln()) as f32
-        };
-        let (qk_clip, rel_clip) = (c.qk_l2_clip_threshold as f32, c.rel_l2_clip_threshold as f32);
-        for_chunks(&mut q, d, t > 1, |i, qh| {
-            let hh = i % nh;
-            for (x, &s) in qh.iter_mut().zip(&a.q_scale[hh * d..(hh + 1) * d]) {
-                *x *= s;
-            }
-            l2_clip(qh, qk_clip);
-            let f = tau(i / nh);
-            if f != 1.0 {
-                scale_inplace(qh, f);
-            }
-        });
-        for_chunks(&mut r, dr, t > 1, |i, rh| {
-            let hh = i % nh;
-            for (x, &s) in rh.iter_mut().zip(&a.r_scale[hh * dr..(hh + 1) * dr]) {
-                *x *= s;
-            }
-            l2_clip(rh, rel_clip);
-            let f = tau(i / nh);
-            if f != 1.0 {
-                scale_inplace(rh, f);
-            }
-        });
-        for_chunks(&mut k, d, t > 1, |_, kh| l2_clip(kh, qk_clip));
-        let eps = c.rms_norm_eps as f32;
-        for_chunks(&mut v, d, t > 1, |_, vh| rms_unit(vh, eps));
-        st.k.push(&k);
-        st.v.push(&v);
+            // The full layers scale queries and relative vectors up with the position.
+            let tau = |ti: usize| -> f32 {
+                if a.window.is_some() {
+                    return 1.0;
+                }
+                let n = ((start + ti + 1) as f64 / c.log_scaling_n_floor).max(1.0);
+                (1.0 + c.log_scaling_alpha * n.ln()) as f32
+            };
+            let (qk_clip, rel_clip) = (c.qk_l2_clip_threshold as f32, c.rel_l2_clip_threshold as f32);
+            for_chunks(q, d, t > 1, |i, qh| {
+                let hh = i % nh;
+                for (x, &s) in qh.iter_mut().zip(&a.q_scale[hh * d..(hh + 1) * d]) {
+                    *x *= s;
+                }
+                l2_clip(qh, qk_clip);
+                let f = tau(i / nh);
+                if f != 1.0 {
+                    scale_inplace(qh, f);
+                }
+            });
+            for_chunks(r, dr, t > 1, |i, rh| {
+                let hh = i % nh;
+                for (x, &s) in rh.iter_mut().zip(&a.r_scale[hh * dr..(hh + 1) * dr]) {
+                    *x *= s;
+                }
+                l2_clip(rh, rel_clip);
+                let f = tau(i / nh);
+                if f != 1.0 {
+                    scale_inplace(rh, f);
+                }
+            });
+            for_chunks(k, d, t > 1, |_, kh| l2_clip(kh, qk_clip));
+            let eps = c.rms_norm_eps as f32;
+            for_chunks(v, d, t > 1, |_, vh| rms_unit(vh, eps));
+            st.k.push(k);
+            st.v.push(v);
 
-        let first = st.first;
-        let (ck, cv) = (&st.k, &st.v);
-        let mut att = Scratch::zeroed(t * w);
-        // Prefill chunks: key blocks through the GEMM micro-kernel (`OXINFER_INKLING_ATTN=loop`
-        // keeps the per-query loop below).
-        #[cfg(has_simd)]
-        let blocked = t >= ATT_QB && !loop_attention();
-        #[cfg(not(has_simd))]
-        let blocked = false;
-        #[cfg(has_simd)]
-        if blocked {
-            attend_blocked(a, dr, &q, &r, &sink, ck, cv, first, start, t, &mut att);
-        }
-        if !blocked {
-            attend_grouped(a, dr, &q, &r, &sink, ck, cv, first, start, t, &mut att);
-        }
-        // A sliding layer never reads further back than its window: what is older goes, a window's
-        // worth at a time, keeping `ROLLBACK` positions more for a session that goes back.
-        if let Some(win) = a.window {
-            let keep = (start + t + 1).saturating_sub(win + ROLLBACK);
-            if keep >= st.first + win {
-                let cut = (keep - st.first) * kw;
-                st.k.drop_front(cut);
-                st.v.drop_front(cut);
-                st.first = keep;
+            let first = st.first;
+            let (ck, cv) = (&st.k, &st.v);
+            // Prefill chunks: key blocks through the GEMM micro-kernel (`OXINFER_INKLING_ATTN=loop`
+            // keeps the per-query loop below).
+            #[cfg(has_simd)]
+            let blocked = t >= ATT_QB && !loop_attention();
+            #[cfg(not(has_simd))]
+            let blocked = false;
+            #[cfg(has_simd)]
+            if blocked {
+                attend_blocked(a, dr, q, r, sink, ck, cv, first, start, t, att);
+            }
+            if !blocked {
+                attend_grouped(a, dr, q, r, sink, ck, cv, first, start, t, att);
+            }
+            // A sliding layer never reads further back than its window: what is older goes, a window's
+            // worth at a time, keeping `ROLLBACK` positions more for a session that goes back.
+            if let Some(win) = a.window {
+                let keep = (start + t + 1).saturating_sub(win + ROLLBACK);
+                if keep >= st.first + win {
+                    let cut = (keep - st.first) * kw;
+                    st.k.drop_front(cut);
+                    st.v.drop_front(cut);
+                    st.first = keep;
+                }
             }
         }
+        let mut att = att_all;
         for (x, &g) in att.iter_mut().zip(gate.iter()) {
             *x *= sigmoid(g);
         }
@@ -4628,6 +4755,61 @@ mod tests {
         eprintln!(
             "[Inkling-2 on the CPU: passes of 16 to 72 tokens within {worst:.1e} of the one-token steps' logits on their experts; of {routed} routes the passes' own differ at near ties (prompt, pass, position, application, gap): {moved:?}]"
         );
+    }
+
+    /// Concurrent requests on the CPU ([`Inkling2Model::forward_each_or_rows`] without a
+    /// device): one token of each of several sessions as rows of one pass against each
+    /// session's own one-token steps, bit for bit. Sessions at different positions (short of
+    /// and past the sliding layers' window, where the caches drop their oldest rows), a set
+    /// that changes from step to step, nine at once (two passes), and steps some take alone in
+    /// between.
+    #[test]
+    fn host_rows_match_one_token_steps_cpu() {
+        for kv in [KvCache::F32, KvCache::F16] {
+            let m = tiny_model(&format!("host-rows-{kv:?}"), kv, false);
+            let lens = [3usize, 9, 20, 41, 66, 97, 5, 33, 58];
+            let mut alone = Vec::new();
+            let mut toks = Vec::new();
+            for (i, &n) in lens.iter().enumerate() {
+                let mut s = m.new_session();
+                toks.push(crate::sampler::argmax(&m.forward(&mut s, &tokens(n, i))));
+                alone.push(s);
+            }
+            let mut rows = alone.clone();
+            let before = Inkling2Model::host_row_passes();
+            let mut passes = 0;
+            for step in 0..40usize {
+                let live: Vec<usize> = match step {
+                    5 => (0..lens.len()).collect(),
+                    9 => vec![2, 6],
+                    _ => (0..7).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
+                };
+                let want: Vec<Vec<f32>> = live.iter().map(|&j| m.forward(&mut alone[j], &[toks[j]])).collect();
+                let got: Vec<Vec<f32>> = if step % 6 == 4 {
+                    live.iter().map(|&j| m.forward(&mut rows[j], &[toks[j]])).collect()
+                } else {
+                    passes += if live.len() > HOST_ROWS { 2 } else { usize::from(live.len() > 1) };
+                    let ts: Vec<u32> = live.iter().map(|&j| toks[j]).collect();
+                    let mut refs: Vec<_> = rows
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(j, _)| live.contains(j))
+                        .map(|(_, s)| s)
+                        .collect();
+                    m.forward_each_or_rows(&mut refs, &ts)
+                };
+                for (k, &j) in live.iter().enumerate() {
+                    assert_eq!(bits(&got[k]), bits(&want[k]), "{kv:?}, step {step}, session {j}");
+                    assert_eq!(rows[j].pos, alone[j].pos);
+                    toks[j] = crate::sampler::argmax(&want[k]);
+                }
+            }
+            // (Other tests of the process may add theirs.)
+            assert!(
+                Inkling2Model::host_row_passes() - before >= passes as u64 && passes > 20,
+                "{passes} passes of rows"
+            );
+        }
     }
 
     /// The CPU's decode kernels over int8 matrices with their activations in one, two and three
