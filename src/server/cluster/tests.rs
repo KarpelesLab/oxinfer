@@ -129,6 +129,39 @@ fn node(tag: &str, opts: &str) -> Node {
     node_in(state_dir(tag), opts, |_| {})
 }
 
+/// How long a test waits for the whole answer to one request: far longer than any answer of
+/// these tests takes on a busy machine (the longest waits on purpose for some seconds), and an
+/// end to a test whose server never answers.
+const ANSWER_DEADLINE: Duration = Duration::from_secs(300);
+
+/// The answer to a request sent on `s`, to its end (`Connection: close`): a server that does
+/// not end it within [`ANSWER_DEADLINE`] fails the test, with what was asked and what came.
+fn read_reply(s: &mut std::net::TcpStream, method: &str, path: &str) -> Vec<u8> {
+    let t0 = Instant::now();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 << 10];
+    loop {
+        let left = ANSWER_DEADLINE.saturating_sub(t0.elapsed());
+        assert!(
+            !left.is_zero(),
+            "{method} {path}: no end of the answer after {ANSWER_DEADLINE:?} ({} bytes came: {:?})",
+            raw.len(),
+            String::from_utf8_lossy(&raw[..raw.len().min(400)])
+        );
+        s.set_read_timeout(Some(left.min(Duration::from_secs(1)))).unwrap();
+        match s.read(&mut buf) {
+            Ok(0) => return raw,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => panic!("{method} {path}: {e} after {} bytes", raw.len()),
+        }
+    }
+}
+
 fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     write!(
@@ -137,8 +170,7 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Stri
         body.len()
     )
     .unwrap();
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).unwrap();
+    let raw = read_reply(&mut s, method, path);
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, rest) = text.split_once("\r\n\r\n").unwrap();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
@@ -1763,8 +1795,7 @@ fn request_with(addr: SocketAddr, method: &str, path: &str, body: &str, headers:
         body.len()
     )
     .unwrap();
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).unwrap();
+    let raw = read_reply(&mut s, method, path);
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, rest) = text.split_once("\r\n\r\n").unwrap();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();

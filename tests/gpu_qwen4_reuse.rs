@@ -85,7 +85,10 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) {
         assert!(diff <= 2e-3 * scale, "a pass of {n} tokens after {head}: {diff} of {scale}");
         let scale = host_next.iter().fold(0f32, |a, x| a.max(x.abs()));
         let diff = dev_next.iter().zip(&host_next).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-        assert!(diff <= 2e-3 * scale, "the step after a pass of {n} tokens after {head}: {diff} of {scale}");
+        assert!(
+            diff <= 2e-3 * scale,
+            "the step after a pass of {n} tokens after {head}: {diff} of {scale}"
+        );
         // The same pass on a session that read other tokens after the head and went back.
         if head > 0 {
             let mut s = m.new_session();

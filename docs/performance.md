@@ -7317,8 +7317,9 @@ best of 5, the pass alone (the last token's step, 17 ms with its logits, comes a
 
 (38, 83 and 231 tokens: 92, 109 and 170 ms on the build before, the same passes.) A pass
 is 40 ms and more whatever it reads, and 0.4 to 0.5 ms a token past 32: a head of 52 tokens
-and a rest of 35 as two passes cost about 90 + 87 ms where one pass over the 87 costs 105,
-which is the 214 to 218 ms above against about 130. The cuts were not changed.
+and a rest of 35 as two passes cost about 94 + 78 ms where one pass over the 87 costs 105,
+which is the 214 to 218 ms above (with the last token's step and two checkpoints) against
+about 135 for one pass. The cuts were not changed.
 
 **Tests.** `tests/gpu_qwen4_reuse.rs` (the tiny Qwen4 on CUDA): passes of 2 to 31 tokens at
 a session's start, after a pass and after going back to a checkpoint do not have the host's
