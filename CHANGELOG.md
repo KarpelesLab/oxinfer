@@ -7,6 +7,290 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.40](https://github.com/KarpelesLab/oxinfer/compare/v0.0.39...v0.0.40) - 2026-12-17
+
+### Added
+
+- *(metal)* MTP and lookup rounds are verified exactly by default
+- *(engine)* a prompt is not cut below prompt_cut_min tokens
+- *(inkling)* room on the card a step at a time, waits for the rest
+- *(testdir)* one parent directory for temporary files
+- *(rows_bench)* the steps far from the median are counted
+- *(batch)* say why a Qwen model's rows ran one after the other
+- *(cuda)* Qwen4's concurrent decode steps as rows of one device step
+- *(cuda)* GGUF experts of a streamed DeepSeek prompt on the device
+- *(cuda)* the generic graph carries its model's planes
+- *(examples)* qwen_greedy_dump compares two runs' logits
+- *(deepseek)* two-plane prompt passes on x86-64 as on aarch64
+- *(kernels)* two and three int8 planes in the prompt GEMM, x86-64 too
+- *(deepseek)* V4.1 on Metal batches concurrent sessions' decode steps
+- *(examples)* planes_check, decode planes against the float pass
+- *(inkling)* three planes on every CPU, exact prompt kernels
+- *(qwen)* three planes and exact prompts for routed Qwen4 on the CPU
+- *(kernels)* plane row runs, a model's own prompt GEMM
+- *(deepseek)* deepseek4_check --split runs a prompt's tail as steps
+- *(cli)* --verify and --refetch for the cached files of a model
+- *(hf)* cached files verified, recorded and checked against the hub
+- *(inkling)* CPU decode activations in int8 planes
+- *(quant)* int8 activation planes in the CPU decode kernels
+- *(deepseek)* unsloth/DeepSeek-V4.1-Flash-1214-GGUF in the catalog
+- *(inkling)* inkling2_bench --part tells which side rounds
+- *(inkling)* inkling2_bench --exact tells KL, --part the parting
+- *(server)* return_token_ids gives the fed prompt's tokens
+- *(deepseek)* appended turns carry the reminder and the task
+- *(cli)* --latest-reminder, --task and --keep-reasoning for DeepSeek
+- *(deepseek)* reminders, tasks, response format and kept reasoning
+- *(metal)* MXFP4 routed experts in the DeepSeek V4.1 GPU decode
+- *(cli)* several -p place the --image files among the texts
+- *(deepseek)* keep a message's text and images in order for V4.1
+- *(hub)* tell a repository's default draft by its GGUF header
+- *(cli)* --reasoning-effort; text runners refuse marked formats
+- *(server)* reasoning sent back, effort and tool namespaces for DeepSeek
+- *(chat)* DeepSeek conversations as the encoders render them
+- *(hub)* fetch a GGUF repository's DSpark draft with the model
+- *(deepseek)* image input for DeepSeek V4.1 in the CLI, engine and server
+- *(deepseek)* vision tower and image processor of DeepSeek V4.1
+- *(deepseek)* V4.1 DSpark draft on the Metal decode path, docs
+- *(deepseek)* DSpark draft stages of DeepSeek V4.1
+- *(engine)* tokenize chat prompts by their parts on every path
+- *(chat)* prompts in parts, DeepSeek V4.1 marks its control tokens
+- *(tokenizer)* encode text with no added token matched
+- *(deepseek)* DeepSeek-V4.1-Flash-1214 in the catalog, resolver test and docs
+
+### Fixed
+
+- *(engine)* prompt_cut_min is off by default
+- *(huge_alloc)* the back-off constants are Linux's only
+- *(inkling)* a waiting session leaves the card for an older request
+- *(cuda)* a full card no longer sends Qwen and Gemma steps to the CPU
+- *(cluster)* tests that raced a busy machine, and three server races
+- *(metal)* a Qwen4 pass that ends before the first indexer block
+- *(engine)* Kimi, Raon, Nemotron and send follow the pass rule
+- *(qwen4)* sessions go back to checkpoints of their prompts
+- *(inkling)* a request takes a place it can finish its reply in
+- a decode step's buffers do not ask for huge pages
+- *(engine)* Mistral, LongCat, Ripple and Ergo sessions follow the cuts
+- *(engine)* a prompt's passes follow from the prompt and its chunk
+- *(engine)* a session that goes back nowhere is read as before
+- *(engine)* a prompt keeps only what a fresh session computes
+- *(inkling)* the room hook's caller is the CUDA engine's only
+- *(inkling)* a long prompt makes room on a CUDA card instead of leaving it
+- *(inkling)* requests share the places a CUDA card has for sessions
+- *(cluster)* one member per state directory
+- *(qwen4)* MTP drafts again after a reply decoded beside other requests
+- *(server)* replies decoded in rounds take turns and share with prompts
+- *(cuda)* Inkling-2 prompt checkpoints stay on the device
+- *(qwen)* MTP rounds hand over to batched steps beside other requests
+- *(server)* replies keep their speed beside a long prompt
+- *(dspark)* a checkpoint with the draft's rows in GPU caches
+- *(deepseek4)* exact CPU kernels in a CUDA prompt of long passes
+- *(cuda)* GELU as g sigmoid(2t), not 0.5 g (1 + tanhf t)
+- *(hf)* a logged download writes a line per tenth and 30 s, not per 5%
+- *(deepseek)* V4.1 keeps its default draft where plain decoding is preferred
+- *(cuda)* the precise prompt follows prefill_gemm, fast by default
+- *(cuda)* routed Qwen4 in the CPU's three int8 planes
+- *(dspark)* CPU-step families keep and fetch their default draft
+- *(cli)* own loops feed a prompt in the engine's passes
+- *(deepseek)* V4 keeps its default draft on a device preferring plain
+- *(gemma)* three int8 planes and near-float prompts for 26B-A4B
+- *(examples)* qwen_greedy_dump reads the prompt as the engine does
+- *(deepseek)* V4.1's short prompt passes are exact on Metal
+- *(server)* a load by hand that names a listed model loads that model
+- *(web)* the page's system prompt ends with the date, without the time
+- *(server)* a streamed GGUF in parts counts what it keeps in memory
+- *(server)* a borrow clippy does not want
+- *(server)* the load line of a split or streamed model says its sizes
+- *(deepseek)* CPU steps and prompt passes on two int8 planes
+- *(deepseek)* a V4.1 model with a DSpark draft sees its pictures
+- *(snapshot)* two threads writing one snapshot each write a whole file
+- *(hf)* one download of a cache file at a time, sha256 checked
+- *(ci)* two lints in macOS-only DeepSeek V4.1 code
+- *(deepseek)* the --draft chat loop renders the conversation each turn
+- *(spec)* a seed gives plain decoding's tokens with any drafter
+- *(deepseek)* the default draft stays with --device cpu
+- *(deepseek)* no default draft where GPU decode is bound by storage
+- *(inkling)* Metal prefill router of other expert counts
+- *(inkling)* Metal logits of passes past 16 rows
+- *(cli)* plain DeepSeek chat loop feeds what the encoder writes
+- *(engine)* a pool session held by upkeep is not a busy one
+- *(lookup)* sampled lookup rounds draw as plain decoding does
+- *(ci)* tool-result image test compares longer replies
+- *(inkling)* no drafter by default on M1-M3 class Metal
+- *(inkling)* Metal passes of several tokens are one-token passes
+- *(gguf)* DeepSeek V4.1's chat tokens decode as with tokenizer.json
+- *(server)* a model's draft follows the device its options ask for
+- *(cli)* --chat keeps reasoning where DeepSeek's encoder keeps it
+- *(tools)* the calculator keeps integers exact
+- *(hf)* fetch a default draft only where the load uses it
+- *(ci)* V4.1 DSpark Metal test skips where the GPU decode declines
+- *(web)* chat page sends a reply's reasoning back with it
+- *(ci)* draft test without prompt lookup, doc links to private items
+- *(deepseek)* exact GPU products for the V4.1 vision tower
+- *(server)* match a conversation with attachments to its session
+- *(image)* decode JPEG files as libjpeg does, the pixels Pillow gives
+- *(inkling)* read the merged llama.cpp conversion of the drafter
+- *(dspark)* a default draft that does not load leaves plain decoding
+- *(server)* count_tokens for DeepSeek without taking a session
+- *(prompt)* a control token the tokenizer lacks is an error
+- *(tools)* DeepSeek call arguments as the encoder's to_json
+
+### Other
+
+- a discrete card another process fills changes a reply's bits
+- *(engine)* exact rounds give the same bits, not plain decoding's
+- what exact verification costs on Metal, and the defaults since
+- an example that compares a drafter's replies across settings
+- *(metal)* a fast verification row has the same bits in any pass
+- the cut minimum's times on the build with the default at 0
+- *(gpu)* the tiny Qwen4's prompt under a cut minimum of 128
+- a minimum before a prompt's first cut, measured
+- *(alloc)* what a huge page's wait measured, without private links
+- *(alloc)* the huge-page hint measures itself, rounds leave it out
+- temporary files under testdir, removed with their test
+- *(kernels)* exact prompt kernels for routed models on Apple CPUs
+- Qwen4 short prompt passes on Metal, measured
+- *(cluster)* the stall tests and the suite's end on a busy Spark
+- *(cluster)* a request of the cluster tests has a deadline
+- Qwen4 prompt passes under 32 tokens, measured
+- *(qwen4)* prompt passes under 32 tokens run on the device
+- *(e2e)* the image frame of a JPEG is decoded as its file is
+- a drafter's rounds are not part of what prompt_reuse covers
+- *(qwen4)* the reuse test pins the rounds of its MTP cases
+- *(qwen4)* a session may keep more than the shared head
+- *(qwen4)* the reuse test keeps its caches out of the user's
+- the third round of what a prompt keeps of its session
+- lint and doc links of the send and checkpoint changes
+- integration tests keep their caches out of the user's
+- *(mistral)* a tiny random Mistral Large 4 checkpoint
+- *(server)* Qwen4 with mtp=1 beside other requests, as measured now
+- Qwen4 sessions go back to checkpoints, measured
+- *(qwen)* a checkpoint is one allocation, copied in parallel
+- *(qwen4)* reuse on Metal, a looped model, the server's next turns
+- a discrete card's third round, measured
+- *(spec)* the verification prior of a discrete CUDA card, measured again
+- the second round of what a prompt keeps of its session
+- lint fixes in the reuse tests and the test cache helpers
+- tests keep their prompt cache out of the user's
+- a discrete card's second round, measured
+- *(inkling)* CUDA sessions start small and grow
+- *(inkling)* a session on the host keeps the others' rows batched
+- *(cuda)* recurrent states stay on the device between batched steps
+- *(cuda)* int8 matvecs and their sweeps on a discrete card too
+- *(cluster)* the lock file is not read on Windows
+- what a prompt keeps of its session, measured
+- *(engine)* drop the trace of a prompt's turn cuts
+- *(server)* requests on used sessions get the replies alone
+- *(examples)* prefix_check, a prompt on sessions that held a part of it
+- *(server)* two tests that failed on CI's Windows runner
+- exact rows on a DGX Spark, measured before and after
+- *(cuda)* Q2_K on the int8 matvec and its sweep on unified memory
+- *(spec)* the verification prior of unified-memory CUDA, measured again
+- *(cuda)* exact multi-token steps read each weight once
+- the concurrent-request runs on a discrete card (RTX 5080)
+- *(inkling)* expert groups from 4 tokens on a discrete CUDA card
+- *(cuda)* a batched step's states go down under its later layers
+- *(batch)* a wider bound on the prompt's time beside a decoder
+- *(server)* only what was run for Qwen3.8-27B's exact replies
+- CUDA rows per family on a Spark, Inkling-2 and Qwen4 rows profiled
+- *(cuda)* clippy in the Inkling-2 row code
+- *(cuda)* a batched step's graph serves its rows in any order
+- *(cuda)* Inkling-2 rows with two sessions on the same prompt
+- *(cuda)* batched decode steps as CUDA graphs, GDN rows in one launch
+- *(cuda)* Inkling-2 passes read a routed expert once for its tokens
+- *(cuda)* Inkling-2 rows' state ops in one launch for all rows
+- *(cuda)* Inkling-2 matvecs read a matrix once for a pass's tokens
+- *(server)* drafts beside other requests, measured on a Spark
+- *(qwen)* DSpark rounds hand over to batched steps beside other requests
+- *(server)* rounds and MTP beside other requests, measured on a Spark
+- *(cuda)* Inkling-2 decode steps of concurrent requests in one pass
+- *(qwen4)* concurrent requests on CUDA, measured on a DGX Spark
+- *(cuda)* batched rows read back their captured values
+- *(cuda)* Qwen4's batched rows are its one-token steps bit for bit
+- *(deepseek)* CUDA on the 1214 weights, the prompt's faults and ties
+- *(examples)* a device's steps against the CPU's float pass
+- large buffers ask for transparent huge pages
+- *(registry)* the draft-by-device test no longer reads the backend
+- unsloth's DeepSeek V4.1 1214 UD-IQ1_S on its weights, a DGX Spark
+- *(stream)* up to 16 readers for the parts a pass waits for
+- *(cli)* --prefill-gemm also selects the CUDA prompt of routed models
+- the CUDA prompt of routed models, fast by default, by the numbers
+- the IQ2_S experts have int8 matvecs, no int8 GEMM
+- Qwen4 on CUDA in the CPU's planes, what was measured
+- *(cuda)* the device's Qwen4 GGUF logits stay near the CPU's
+- *(cli)* Inkling-2 and Qwen3.5 own loops feed the engine's passes
+- prompt passes of the two CLI loops, default drafts by family
+- *(mistral)* Large 4 and its default draft on a DGX Spark
+- *(deepseek)* V4 DSpark draft on real weights, a DGX Spark
+- *(deepseek)* V4.1 tower on CUDA, exact setting and the Q8_0 projector
+- planes on x86-64, a third prompt plane, the routed families
+- *(inkling,qwen)* routed prompts on three int8 planes on aarch64
+- *(server)* stall limits on the tests' clock, not the machine's
+- *(deepseek)* 1214 with batched steps, the photographs, the page's prompt
+- *(server)* cluster and update tests that hold on a busy machine
+- planes on real weights (x86-64, Qwen4), the prompt, passes
+- *(deepseek)* 1214 on its weights: the parting's cause, server, web page
+- *(deepseek)* the planes test says what each setting took
+- *(weights)* what is verified from which source, and --verify
+- *(inkling)* CPU decode activations in int8 planes, measured
+- *(x86)* four rows at a time for 2 and 3 token row kernels
+- *(deepseek)* 1214 photographs, the server, the draft rule, a parting
+- *(deepseek)* V4.1 Metal steps read missed experts while they run
+- *(deepseek)* a prompt's last tokens keep their experts cached
+- *(weights)* what concurrent downloads and a finished file guarantee
+- *(cli)* two processes download one hub file once
+- *(inkling)* CUDA passes, drafter and reference on a DGX Spark
+- *(inkling)* reference tool writes the prompt it rendered
+- *(inkling)* drafter not a default on CUDA
+- *(inkling)* CUDA passes against one-token passes, drafter beside
+- *(inkling)* long CPU passes on the one-token steps' experts
+- rustfmt and a type alias for the draft gate's test hook
+- *(deepseek)* why the tool round's seed search holds on any CPU
+- *(deepseek)* the engine's default-draft gate on a tiny V4.1 model
+- *(models)* the V4.1 row with both the projector and the 1214 results
+- *(deepseek)* which slow prefill runs had company on the machine
+- *(deepseek)* V4.1-Flash-1214 draft, images, prefill, perplexity on the weights
+- *(deepseek)* V4.1 Metal prefill lets go of the wired expert wraps
+- *(deepseek)* deepseek4_check --ppl with prefill kernels, --bos, --skip
+- *(deepseek)* deepseek4_check dumps layers, one pass per streamed ppl chunk
+- *(inkling)* passes of more than 16 tokens, measured
+- *(inkling)* prompts in long passes against one-token steps
+- *(engine)* first-step helper only where the picture tests are
+- *(server)* a request sent again gives the same tokens
+- picture tests compare first-step log-probabilities
+- *(inkling)* the M3 Ultra after the exact passes, the default by GPU
+- *(server)* a whole tool round on DeepSeek V4.1 with reasoning sent back
+- *(tools)* calculator doc links that rustdoc resolves
+- *(deepseek)* reminders, tasks, response format, sessions, exact counts
+- *(deepseek)* requests, sessions and tool images against the encoder
+- *(inkling)* drafter Metal test skips without a device engine
+- *(inkling)* the engine's sessions part from plain on AD-Q4_K too
+- Mistral Large 4 and DeepSeek V4 drafts stay checked on the loader
+- *(inkling)* the drafter on Metal, tiny checkpoints and an M3 Ultra
+- *(coreml)* the runner's prompts in parts, run on a Qwen3 package
+- *(deepseek)* V4.1 1017 tokenizers, projector files, CUDA, web page
+- *(deepseek)* V4.1-Flash-1214 AD-MXFP4 as measured on the weights
+- *(deepseek)* V4.1 GPU decode predicts experts only into a part cache with room
+- *(metal)* MXFP4 expert dots on two sums
+- *(metal)* decode_experts_bench takes MXFP4
+- *(deepseek)* V4.1 GPU decode on a tiny model with MXFP4 routed experts
+- *(deepseek)* ordered blocks on the command line, 22 fixture requests
+- *(deepseek)* V4.1 image blocks through the whole-conversation path
+- *(deepseek)* V4.1 image input as measured after the fixes
+- *(deepseek)* clippy findings in the V4.1 image tests
+- *(server)* V4.1 images as the web UI's chat view sends them
+- *(deepseek)* a tiny V4.1 GGUF with its tokenizer, images in engine and CLI
+- unusable default drafts, header-told drafts, Inkling's new file
+- *(dspark)* dspark_check --load for every family, on headers alone
+- *(deepseek)* pin the tiny tower's reference check to its vocabulary
+- DeepSeek conversations follow the encoders
+- *(chat)* DeepSeek V4.1 ids with a GGUF file's tokenizer
+- a repository's DSpark draft comes with org/repo:QUANT
+- *(deepseek)* image input of DeepSeek V4.1 in the catalog and docs
+- *(deepseek)* end-to-end image check of V4.1 on the tiny checkpoint
+- *(deepseek)* V4.1 DSpark draft through the engine, found beside the model
+- DeepSeek V4.1's tokenize_prompt rule is applied
+- *(deepseek)* V4.1 chat prompts through the server and the CLI
+
 ## [0.0.39](https://github.com/KarpelesLab/oxinfer/compare/v0.0.38...v0.0.39) - 2026-12-14
 
 ### Added
