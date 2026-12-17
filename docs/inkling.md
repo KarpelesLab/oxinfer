@@ -1876,6 +1876,28 @@ the tree of three days before, the same logits; master's `2b05da1` does it per e
 dropped at the rebase). Not tried: the prompt GEMMs (`gemmi_*`, 59% of a prompt) and the tiled
 attention on this device, and one copy of the release's NVFP4 experts.
 
+**What the exact prompt costs, and what it gives (December 17).** The engine's prompt GEMMs
+take exact operands by default and half-precision ones with `gpu_exact=0`
+(`OXINFER_GPU_EXACT=0`); `--prefill-gemm` does not reach this engine (measured: the same
+speeds with `prefill_gemm=exact`). Mini AD-Q4_K on a DGX Spark, `parity_bench MODEL
+pp=100,1000,8000 tg=0 reps=3 device=cuda lookup=0 draft=none mtp=0`, best of 3, two rounds in
+turn:
+
+| prompt tokens | 100 | 1,000 | 8,000 |
+|---|---:|---:|---:|
+| the default (exact operands), tok/s | 333 and 330 | 962 and 957 | 850 and 847 |
+| `gpu_exact=0` | 403 and 399 | 1209 and 1200 | 1047 and 1042 |
+| what the exact prompt costs | 17% | 20% | 19% |
+
+And the texts: 200 greedy tokens after sixteen raw prompts of 45 to 1,755 tokens (a question,
+code, a story, French, SQL, a proof, ten cuts of this repository's documents) and after 3,000
+tokens of a document, CUDA against the CPU (`pf_check`, `n=200 top=0 lookup=0 draft=none
+mtp=0`): the default gives the CPU's text on **17 of 17**, `gpu_exact=0` on 3 (the others part
+at token 4 to 199, eight of them before token 50). So the exact prompt costs more than the 10
+to 15% a default is otherwise allowed, and it stays the default: it was chosen for what the
+half-precision operands do to this model's routes (above), and the texts say the same on this
+machine. `gpu_exact=0` is the switch for a prompt read 20 to 25% faster.
+
 ## Speculative decoding
 
 A session goes back up to 64 positions (`Inkling2Session::truncate`: the convolutions read
