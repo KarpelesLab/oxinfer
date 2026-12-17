@@ -4748,10 +4748,9 @@ impl Engine {
         self.check_format_options()?;
         let (mm_text, feats) = self.prepare_media(media)?;
         let prompt = self.user_prompt(&self.fmt.user_content(&mm_text, user));
-        // (The answer to a task is not reasoning: the prompt ends on the task's token.)
-        let first = Message::user(user).with_media(media.clone());
-        let first = Some(&first).filter(|_| self.turns == 0);
-        let reply = self.append_turn(&prompt, &feats, first, self.turns + 1, on_delta)?;
+        // (A conversation's first turn is cut after the head its conversations share.)
+        let first = (self.turns == 0).then(|| Message::user(user).with_media(media.clone()));
+        let reply = self.append_turn(&prompt, &feats, first.as_ref(), self.turns + 1, on_delta)?;
         self.reminded |= self.config.latest_reminder.is_some();
         Ok(reply)
     }

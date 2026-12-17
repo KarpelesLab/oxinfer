@@ -1541,7 +1541,7 @@ impl KimiSession {
         self.checkpoints.iter().map(|c| c.pos).collect()
     }
 
-    /// The latest position up to `len` that the session can go back to ([`Self::cut_to`]):
+    /// The latest position up to `len` that the session can go back to ([`KimiModel::cut_to`]):
     /// the current one when `len` is not below it, else the latest checkpoint up to `len` (0
     /// when none).
     pub fn reachable(&self, len: usize) -> usize {
@@ -1630,7 +1630,7 @@ impl KimiModel<'_> {
         sess.rec = Some(rec);
     }
 
-    /// [`KimiSession::cut_to_with`] of this model's cache widths: back to a checkpoint.
+    /// `KimiSession::cut_to_with` of this model's cache widths: back to a checkpoint.
     pub fn cut_to(&self, sess: &mut KimiSession, len: usize) -> Result<()> {
         let c = &self.cfg;
         let di = c.dsa_config.as_ref().map_or(0, |dc| dc.index_head_dim);
