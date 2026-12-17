@@ -3701,6 +3701,10 @@ impl CudaPlan<'_> {
             let Some(arena) = arena else {
                 KV_FAILED.fetch_add(1, Ordering::Relaxed);
                 debug(&format!("no VRAM for the KV caches ({} MB)", bytes >> 20));
+                crate::batch::on_host(&format!(
+                    "no memory for the copy of the session's KV caches ({} MB for {cap} positions)",
+                    bytes >> 20
+                ));
                 return false;
             };
             let mut at = arena;

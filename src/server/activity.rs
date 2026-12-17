@@ -83,6 +83,8 @@ struct TaskState {
     note: &'static str,
     /// Waiting for its model's turn behind other requests ([`turn_wait`]).
     turn: Option<crate::batch::TurnWait>,
+    /// Why part of it ran on the host for want of room on its model's device ([`on_host`]).
+    host: Option<String>,
     /// Since when it is taken as stuck (None: it is not).
     stalled: Option<Instant>,
     /// The tests' clock ([`hook_clock`]): only the time the request waits in a hook of theirs
@@ -229,6 +231,7 @@ impl Task {
             seq: s.seq,
             note: s.note,
             turn: s.turn,
+            host: s.host.clone(),
             stalled: s.stalled.map(|t| t.elapsed().as_secs_f64()),
             room_holders: 0,
             client: self.client.clone(),
@@ -285,6 +288,9 @@ pub struct RequestInfo {
     /// many other requests of its model run here now, whose sessions hold that room (0 when
     /// what holds it is another model's, or nothing a request names).
     pub room_holders: usize,
+    /// Why a pass or a step of it ran on the host where its model's device would have run it
+    /// had it had the memory (None: none did): [`crate::batch::on_host`].
+    pub host: Option<String>,
     /// Taken as stuck (it made no progress for longer than the server's limits), for how many
     /// seconds.
     pub stalled: Option<f64>,
@@ -317,6 +323,7 @@ impl RequestInfo {
                 crate::batch::TurnWait::Room => json!({"waiting_for": "room", "requests": self.room_holders}),
                 _ => json!({"waiting_for": "job"}),
             }),
+            "host": self.host,
             "stalled": self.stalled.map(|s| s.round()),
         })
     }
@@ -471,6 +478,7 @@ impl Activity {
                 seq: 0,
                 note: "",
                 turn: None,
+                host: None,
                 stalled: None,
                 #[cfg(test)]
                 hook_clock: false,
@@ -700,6 +708,24 @@ pub(crate) fn turn_wait(w: Option<crate::batch::TurnWait>) {
         }
         s.turn = w;
     });
+}
+
+/// This thread's request runs a pass or a step on the host for want of room on its model's
+/// device, `why`: [`crate::batch::set_host_hook`].
+pub(crate) fn on_host(why: &str) {
+    with_current(|t| t.state().host = Some(why.to_string()));
+}
+
+/// What `GET /health` and `GET /api/web/activity` tell of the requests that ran on the host
+/// for want of room on the device since the server started ([`crate::batch::host_fallbacks`]):
+/// how many, and the last one's reason and age in seconds (null: none).
+pub(crate) fn host_fallbacks_json() -> Value {
+    let (count, last) = crate::batch::host_fallbacks();
+    json!({
+        "count": count,
+        "last": last.as_ref().map(|l| l.0.as_str()),
+        "seconds_ago": last.as_ref().map(|l| l.1.as_secs()),
+    })
 }
 
 pub(crate) fn set_model(model: &str) {

@@ -319,6 +319,7 @@ pub(crate) fn status_json(api: &Api) -> Value {
         "gpu": activity::gpu_json(),
         "degraded": crate::gpu::degraded(),
         "warnings": crate::gpu::warnings(),
+        "host_fallbacks": activity::host_fallbacks_json(),
         "prompt_cache": prompt_cache_json(api, &models),
         "peers": api.peers.status_json(),
     })

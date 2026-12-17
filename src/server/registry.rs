@@ -1227,6 +1227,29 @@ impl Registry {
         self.make_room_for(except, need, false);
     }
 
+    /// Unloads the least recently used idle model that runs on the device, for a request of
+    /// another model that found no memory there ([`crate::gpu::decode::add_model_hook`]): a
+    /// decode plan, the weights it reads or a session's KV copies. False when no such model
+    /// is idle. The model comes back at its next request (a load).
+    pub(crate) fn free_device_model(&self) -> bool {
+        let entries = self.all();
+        let mut victims: Vec<&Entry> = entries
+            .iter()
+            .copied()
+            .filter(|e| e.bytes.load(Ordering::Relaxed) > 0)
+            .filter(|e| {
+                e.vram.load(Ordering::Relaxed) > 0
+                    || lock(&e.details)
+                        .as_ref()
+                        .is_some_and(|d| d.device.as_deref().is_some_and(|d| d != "cpu"))
+            })
+            .collect();
+        victims.sort_by_key(|e| e.last_used.load(Ordering::Relaxed));
+        victims
+            .into_iter()
+            .any(|v| self.drop_model(v, "to make room on the device for a request of another model"))
+    }
+
     /// Unloads `e` unless a request uses it (true when it did).
     fn drop_model(&self, e: &Entry, why: &str) -> bool {
         let Some(mut g) = e.try_idle() else { return false };
@@ -1493,6 +1516,7 @@ impl Registry {
                 let mut b = crate::batch::BatchOptions::default();
                 // A request waiting for its turn on the model says so (`GET /v1/requests`...).
                 crate::batch::set_wait_hook(activity::turn_wait);
+                crate::batch::set_host_hook(activity::on_host);
                 if let Some(v) = spec.option("batch_fast") {
                     b.fast = matches!(v, "1" | "true" | "yes" | "on");
                     if !b.fast {

@@ -918,6 +918,9 @@ struct Choice {
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    /// Why part of the request ran on the host for want of room on the model's device
+    /// ([`crate::batch::on_host`]): `usage.host_fallback`.
+    host: Option<String>,
     /// Characters of `text` that were generated (completions: the rest is the echoed prompt).
     generated_chars: usize,
     /// With `return_token_ids`: the tokens of the prompt that was fed (what the cache held of
@@ -1222,6 +1225,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
             tool_calls: if filter.hit { Vec::new() } else { reply.tool_calls.clone() },
             prompt_tokens: reply.stats.prompt_tokens + reply.stats.cached_tokens,
             cached_tokens: reply.stats.cached_tokens,
+            host: reply.stats.host.clone(),
             completion_tokens: reply.stats.generated_tokens,
             generated_chars: 0,
             token_ids: req.return_token_ids.then(|| {
@@ -1283,12 +1287,18 @@ fn usage(choices: &[Choice]) -> Value {
     let prompt = choices.first().map_or(0, |c| c.prompt_tokens);
     let cached = choices.first().map_or(0, |c| c.cached_tokens);
     let completion: usize = choices.iter().map(|c| c.completion_tokens).sum();
-    json!({
+    let mut u = json!({
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
         "prompt_tokens_details": { "cached_tokens": cached },
-    })
+    });
+    // (Only when it happened: part of the request ran on the host for want of room on the
+    // model's device, several times slower than the device would have.)
+    if let Some(why) = choices.iter().find_map(|c| c.host.as_deref()) {
+        u["host_fallback"] = json!(why);
+    }
+    u
 }
 
 /// What a spoken reply reads of a chat request ([`super::speech`]): the model, the system
@@ -2314,6 +2324,7 @@ impl Completion {
                     tool_calls: Vec::new(),
                     prompt_tokens: reply.stats.prompt_tokens + reply.stats.cached_tokens,
                     cached_tokens: reply.stats.cached_tokens,
+                    host: reply.stats.host.clone(),
                     completion_tokens: reply.stats.generated_tokens,
                     token_ids: None,
                 });
@@ -3055,6 +3066,7 @@ mod tests {
             stop_sequence: stop.map(str::to_string),
             prompt_tokens: 0,
             cached_tokens: 0,
+            host: None,
             completion_tokens: 0,
             generated_chars: 0,
             token_ids: None,

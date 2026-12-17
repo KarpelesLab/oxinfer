@@ -1218,6 +1218,11 @@ impl Api {
             cache_maintenance: Default::default(),
             loopback,
         });
+        // A request that finds no memory on the device for its plan, the weights it reads or
+        // its session's KV copies has an idle model of this server unloaded, once no idle
+        // session has a copy left to give (`gpu::decode::make_room`).
+        let weak = Arc::downgrade(&api);
+        crate::gpu::decode::add_model_hook(Box::new(move || weak.upgrade().map(|api| api.models.free_device_model())));
         // The upkeep: idle models out, and models out while the system is short of memory.
         let weak = Arc::downgrade(&api);
         let _ = std::thread::Builder::new().name("oxinfer-upkeep".into()).spawn(move || {
@@ -1479,7 +1484,13 @@ impl Api {
             warnings.extend(self.peers.warnings());
             return Ok(Output::Full(ApiResponse::json(
                 200,
-                &json!({ "status": "ok", "degraded": !warnings.is_empty(), "warnings": warnings }),
+                &json!({
+                    "status": "ok",
+                    "degraded": !warnings.is_empty(),
+                    "warnings": warnings,
+                    // (Requests that ran on the host for want of room on the device.)
+                    "host_fallbacks": activity::host_fallbacks_json(),
+                }),
             )));
         }
         // What a node that joins asks the address it was given: the cluster port, without a key.

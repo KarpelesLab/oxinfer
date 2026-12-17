@@ -1189,9 +1189,62 @@ pub fn add_idle_hook(hook: IdleHook) {
     IDLE_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).push(std::sync::Arc::new(hook));
 }
 
+/// What frees an idle model's memory on the device ([`add_model_hook`]).
+pub type ModelHook = Box<dyn Fn() -> Option<bool> + Send + Sync>;
+
+static MODEL_HOOKS: std::sync::Mutex<Vec<std::sync::Arc<ModelHook>>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds what is asked last for room on the device ([`make_room`]), after every idle session
+/// gave its copy: `hook` unloads an idle model whose weights are on the device and returns
+/// `Some(true)`, `Some(false)` when it has none, None when what it stood for is gone. A
+/// server's ([`crate::server`]): its idle models held a full card while a request of
+/// another one waited 15 s for a plan's room and then decoded on the host.
+pub fn add_model_hook(hook: ModelHook) {
+    MODEL_HOOKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(std::sync::Arc::new(hook));
+}
+
+/// Asks the hooks of [`add_model_hook`] to unload an idle model: true when one did. Not
+/// inside a batched step, which runs other requests' rows and holds the compute lock a
+/// model's unload may ask for.
+fn free_idle_model() -> bool {
+    if crate::batch::in_batch() {
+        return false;
+    }
+    // (Called without the list's lock: an unload frees sessions, whose hooks are lists too.)
+    let hooks: Vec<std::sync::Arc<ModelHook>> = MODEL_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut gone = Vec::new();
+    let mut freed = false;
+    for h in &hooks {
+        match h() {
+            Some(true) => {
+                freed = true;
+                break;
+            }
+            Some(false) => {}
+            None => gone.push(std::sync::Arc::as_ptr(h)),
+        }
+    }
+    if !gone.is_empty() {
+        MODEL_HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|h| !gone.contains(&std::sync::Arc::as_ptr(h)));
+    }
+    freed
+}
+
 /// Asks the hooks ([`add_idle_hook`], then [`add_room_hook`]) to free an idle session's
-/// device copy, the least recently used first: true when one did.
+/// device copy, the least recently used first, and when no session has one left, a server
+/// to unload an idle model ([`add_model_hook`]): true when one did.
 pub fn make_room() -> bool {
+    make_session_room() || free_idle_model()
+}
+
+/// [`make_room`]'s first part: an idle session's device copy.
+fn make_session_room() -> bool {
     // (The hooks are called without the list's lock: one may lock a session whose request is
     // asking for room itself.)
     let hooks: Vec<std::sync::Arc<IdleHook>> = IDLE_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1480,6 +1533,7 @@ fn told_room() {
 fn told_no_room(free: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     NO_ROOM_COUNT.fetch_add(1, Relaxed);
+    crate::batch::on_host(&format!("no room for the decode plan ({free} MB free)"));
     if NO_ROOM.swap(free, Relaxed) == usize::MAX {
         eprintln!(
             "[device: no room for the decode plan ({free} MB free): decoding on the host until there is (tried again every {} s)]",
@@ -1684,7 +1738,11 @@ impl<T> RoomCell<T> {
                 return Some(());
             }
             let m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
-            m.is_some_and(|t| t.elapsed() < PlanCache::RETRY).then_some(())
+            let missed = m.is_some_and(|t| t.elapsed() < PlanCache::RETRY);
+            if missed && let Some(free) = self.room.no_room() {
+                crate::batch::on_host(&format!("no room for what the model builds on the device ({free} MB free)"));
+            }
+            missed.then_some(())
         };
         build_waiting(&self.lock, &self.room, have, build, |b| {
             let mut m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
@@ -1747,6 +1805,14 @@ impl PlanCache {
             Some(p)
         };
         if let Some(p) = built() {
+            // (Not built for want of room a moment ago: this request's steps are the host's
+            // too, which is said with it.)
+            if p.is_none()
+                && let Some(free) = self.3.no_room()
+                && self.2.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(k, _)| *k == key)
+            {
+                crate::batch::on_host(&format!("no room for the decode plan ({free} MB free)"));
+            }
             return p;
         }
         let lock = {

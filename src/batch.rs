@@ -161,6 +161,83 @@ pub fn set_wait_hook(hook: fn(Option<TurnWait>)) {
     let _ = WAIT_HOOK.set(hook);
 }
 
+static HOST_HOOKS: Mutex<Vec<fn(&str)>> = Mutex::new(Vec::new());
+/// Requests that ran something on the host for want of room on the device ([`on_host`]).
+static HOST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last of them: why, and when.
+static HOST_LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+
+thread_local! {
+    /// Why this thread's request ran something on the host ([`on_host`]).
+    static HOST_NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Sets what is told, on the request's thread, when a request first runs a pass or a step on
+/// the host that its model's device would have run had it had the memory ([`on_host`]): a
+/// server shows it with the request. Every hook set is told (one function once).
+pub fn set_host_hook(hook: fn(&str)) {
+    let mut hooks = HOST_HOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    if !hooks.iter().any(|h| std::ptr::fn_addr_eq(*h, hook)) {
+        hooks.push(hook);
+    }
+}
+
+/// This thread's request runs a pass or a step on the host because the device had no memory
+/// for it (`why`: what was short, in a few words), after what could make room was tried
+/// (idle sessions' copies, idle models, a wait while other requests held it). Said once a
+/// request: a line on stderr, the hook ([`set_host_hook`]), the process's count
+/// ([`host_fallbacks`]) and the request's own note ([`take_on_host`], which the engine puts in
+/// the reply's [`crate::engine::Stats::host`]). It was silent: a prompt of 8,000 tokens whose
+/// KV copies did not fit a 16 GB card was read at 106 to 152 tok/s where the card reads
+/// thousands, and nothing said why.
+pub fn on_host(why: &str) {
+    // A batched step runs the rows of several requests on one of their threads: whose row it
+    // was is not this thread's to say, so it is counted and said for the process only.
+    if in_batch() {
+        let mut last = HOST_LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if last.as_ref().is_none_or(|l| l.1.elapsed() >= Duration::from_secs(1)) {
+            HOST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[device: {why}: a row of a batched step runs on the host where the device had no room]");
+        }
+        *last = Some((why.to_string(), std::time::Instant::now()));
+        return;
+    }
+    let first = HOST_NOTE.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.is_some() {
+            return false;
+        }
+        *n = Some(why.to_string());
+        true
+    });
+    if !first {
+        return;
+    }
+    HOST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *HOST_LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((why.to_string(), std::time::Instant::now()));
+    eprintln!("[device: {why}: this request runs on the host where the device had no room]");
+    let hooks = HOST_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for hook in hooks {
+        hook(why);
+    }
+}
+
+/// Why this thread's request ran on the host for want of room on the device, if it did
+/// ([`on_host`]); the note is taken: the thread's next request starts without one.
+pub fn take_on_host() -> Option<String> {
+    HOST_NOTE.with(|n| n.borrow_mut().take())
+}
+
+/// How many requests of this process ran a pass or a step on the host for want of room on
+/// the device ([`on_host`]), and the last of them: why, and how long ago.
+pub fn host_fallbacks() -> (u64, Option<(String, Duration)>) {
+    let last = HOST_LAST.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    (
+        HOST_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        last.map(|(w, t)| (w, t.elapsed())),
+    )
+}
+
 /// Runs the batched step of the sessions `sess` (type-erased `&M`, `&mut M::Sess`), one token
 /// each: the logits of each row.
 type RunFn = unsafe fn(model: usize, sess: &[usize], tokens: &[u32]) -> Vec<Vec<f32>>;

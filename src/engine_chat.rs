@@ -587,6 +587,16 @@ impl Engine {
                 .chat_ids
                 .as_ref()
                 .map_or(0, |c| c.iter().zip(&ids).take_while(|(a, b)| a == b).count());
+        // (Whatever way the request ends, its note of a pass left to the host is not the
+        // thread's next request's: `crate::batch::on_host`. One left by the model's load on
+        // this thread is this request's: it is the reason its passes are the host's.)
+        struct HostNote;
+        impl Drop for HostNote {
+            fn drop(&mut self) {
+                crate::batch::take_on_host();
+            }
+        }
+        let _host = HostNote;
         let group = self.group.clone();
         let _member = group.as_ref().map(|g| crate::batch::join(g, fresh));
         // The requests that wait with this one read what their prompts start with once
@@ -944,6 +954,7 @@ impl Engine {
         reply.stats.prefill_secs += pre.1;
         reply.stats.restored_tokens = restored;
         reply.stats.restore_secs = restore_secs;
+        reply.stats.host = crate::batch::take_on_host();
         self.stats = reply.stats.clone();
         // The conversation with the reply, to store before the cache moves on: for models whose
         // snapshots are cut back to any prefix. Others could only use it when the next prompt

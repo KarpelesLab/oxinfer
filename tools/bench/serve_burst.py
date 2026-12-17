@@ -28,31 +28,41 @@ WORDS = ["Amber", "Birch", "Cedar", "Delta", "Ember", "Fjord", "Grove", "Heron",
          "Marsh", "North", "Ochre", "Pearl", "Quartz", "Ridge", "Slate", "Thorn", "Umber", "Vale", "Wharf", "Yarrow"]
 
 
-def corpus():
+def words():
+    """Plain words of the corpus, the first 400 different ones."""
     here = os.path.dirname(os.path.abspath(__file__))
+    seen = []
     with open(os.path.join(here, "corpus.txt")) as f:
-        return f.read() * 4
+        for w in f.read().split():
+            if w.isalpha() and w.islower() and 3 <= len(w) <= 9 and w not in seen:
+                seen.append(w)
+                if len(seen) == 400:
+                    break
+    return seen
+
+
+def notes(tokens, seed):
+    """About `tokens` tokens of words, the same for a seed (a word is about 1.2 tokens)."""
+    ws, x, out = words(), 12345 + 7919 * seed, []
+    for i in range(int(tokens / 1.2)):
+        x = (x * 1103515245 + 12345) % (1 << 31)
+        out.append(ws[(x >> 8) % len(ws)] + ("." if i % 11 == 10 else ""))
+    return " ".join(out)
 
 
 def conversations(kind, tokens, n, tag):
-    """N lists of messages. About 4.5 characters a token of the corpus."""
-    text = corpus()
-    chars = int(tokens * 4.5)
+    """N lists of messages."""
     out = []
     for i in range(n):
         q = f"In three sentences, what matters most about {TOPICS[i % len(TOPICS)]}?"
         if kind == "identical":
-            doc = text[:chars]
-            out.append([{"role": "system", "content": f"Run {tag}. You answer briefly. Notes:\n{doc}"},
+            out.append([{"role": "system", "content": f"Run {tag}. You answer briefly. Notes:\n{notes(tokens, 0)}"},
                         {"role": "user", "content": f"In three sentences, what matters most about {TOPICS[0]}?"}])
         elif kind == "shared":
-            doc = text[:chars]
-            out.append([{"role": "system", "content": f"Run {tag}. You answer briefly. Notes:\n{doc}"},
+            out.append([{"role": "system", "content": f"Run {tag}. You answer briefly. Notes:\n{notes(tokens, 0)}"},
                         {"role": "user", "content": q}])
         else:
-            off = 1000 + i * 1777
-            doc = text[off:off + chars]
-            out.append([{"role": "user", "content": f"{WORDS[i % len(WORDS)]} {tag}-{i}. Notes:\n{doc}\n\n{q}"}])
+            out.append([{"role": "user", "content": f"{WORDS[i % len(WORDS)]} {tag}-{i}. Notes:\n{notes(tokens, i + 1)}\n\n{q}"}])
     return out
 
 

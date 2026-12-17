@@ -1379,6 +1379,9 @@ pub struct Stats {
     /// rather than kept in memory, and the time the restore took.
     pub restored_tokens: usize,
     pub restore_secs: f64,
+    /// Why a pass or a step of the turn ran on the host where the model's device would have
+    /// run it had it had the memory ([`crate::batch::on_host`]); None when none did.
+    pub host: Option<String>,
 }
 
 impl Stats {
