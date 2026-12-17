@@ -790,7 +790,10 @@ resident on the device:
   the same tokens with `OXINFER_GPU_CHAIN=0` (`tests/gpu_chain.rs`, with every cut draw also
   left to the host; `metal::inkling::samp_tests` compares the kernel with the host on 200k-token
   vocabularies).
-- **KV caches** in f32, f16 or q8 rows (`--kv-cache`; f16 by default on Metal, `auto`), the
+- **KV caches** in f32, f16 or q8 rows (`--kv-cache`; f16 by default on Metal, `auto`, and
+  f32 for the sessions made once a device was taken out of use, so that the model then
+  computes what a load on the CPU computes, bit for bit:
+  [platforms.md](platforms.md#every-family-on-metal-december-18)), the
   full-attention caches grown by a quarter at a time (not to the next power of two), the
   decoding passes' attention a threadgroup per key head (its three query heads together) from
   16k positions, the sliding windows as rings of

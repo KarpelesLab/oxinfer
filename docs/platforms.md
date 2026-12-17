@@ -705,6 +705,7 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
 | `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers the host waits for are reported as failed though they ran: every family's passes, the chains, the batched rows, the drafters' and the backend's own products |
+| `OXINFER_METAL_STATES_ASIDE=0` | Qwen3.5 / 3.8 and Nemotron-H update their recurrent states in place and a prompt pass does not copy them first, as before December 18: a decode step that fails is then the named error ([Metal failures](#metal-failures)) |
 | `OXINFER_METAL_WRONG=1` | every pass on the device hands back wrong values (hidden states and logits reversed and four times too large, a chain's tokens changed) |
 | `OXINFER_METAL_PIPES=1` | prints each kernel's thread limits as its pipeline is made |
 | `OXINFER_GPU_PLAN_DEBUG=1` | prints why a pass was not taken by the device, and a failed buffer's error |
