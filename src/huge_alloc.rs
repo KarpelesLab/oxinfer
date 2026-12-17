@@ -57,11 +57,14 @@ pub fn hinted(bytes: usize) -> bool {
 /// page ([`advise`]): zeroing a free one's 2 MB takes about a tenth of a millisecond, and the
 /// restores above waited 29 to 495 ms a huge page (9.6 to 165.8 s over 335 of them). Not
 /// measured: how many waits fall between the two.
+#[cfg(target_os = "linux")]
 const SLOW_FAULT: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// How long the hint is left out after such a write, doubled each time the next one waits
 /// again, up to [`BACKOFF_MAX`] steps.
+#[cfg(target_os = "linux")]
 const BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(target_os = "linux")]
 const BACKOFF_MAX: u32 = 6;
 
 /// How many hinted buffers waited for a huge page at their first write, in this process
