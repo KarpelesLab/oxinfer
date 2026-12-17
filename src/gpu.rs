@@ -971,6 +971,13 @@ pub fn active() -> Option<&'static dyn Backend> {
     ACTIVE.get().and_then(|b| b.as_deref())
 }
 
+/// Whether this thread's passes are the CPU's whatever is installed: inside [`on_cpu`], or
+/// after the device failed its check ([`distrust`]). For a model that holds its own device
+/// engine and does not ask [`active`] at every pass (Inkling-2).
+pub(crate) fn withheld() -> bool {
+    CPU_ONLY.with(|c| c.get()) || DISTRUSTED.load(Ordering::Relaxed)
+}
+
 /// The installed backend whether or not it is still trusted ([`distrust`]): what the machine
 /// has, for reports. [`active`] is what computes.
 pub fn installed() -> Option<&'static dyn Backend> {
@@ -985,11 +992,26 @@ pub fn inject_failures(_at: &[usize]) {
     crate::metal::decode::inject_failures(_at);
 }
 
-/// Tests: the device's decode passes return wrong hidden states (Metal; nothing elsewhere).
+/// Tests: the device's decode passes return wrong hidden states (Metal and CUDA; nothing
+/// elsewhere).
 #[doc(hidden)]
 pub fn inject_wrong(_on: bool) {
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     crate::metal::decode::inject_wrong(_on);
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    crate::cuda::inject_wrong(_on);
+}
+
+/// How many passes of language models' decode plans the device ran in this process, where
+/// the backend counts them (CUDA; None elsewhere): a model's pass over which it did not move
+/// was computed on the host (no room on the card for the session's copies, a graph the
+/// backend has no plan for), which [`crate::devcheck`] then has nothing to compare with.
+pub fn device_passes() -> Option<u64> {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if active().is_some_and(|b| b.name().starts_with("cuda")) {
+        return Some(crate::cuda::decode_passes());
+    }
+    None
 }
 
 /// Tests: puts a device taken out of use ([`distrust`]) back in use.

@@ -2629,7 +2629,11 @@ impl<'a> Inkling2Model<'a> {
     /// again later ([`crate::gpu::decode::RoomCell`]; it was None for the model's life, and
     /// every pass the host's).
     pub(crate) fn device(&self) -> Option<&dyn DevEngine> {
-        if self.stream.is_some() || !crate::gpu::decode_enabled() {
+        // (No backend computes here: this thread's passes are the CPU's
+        // ([`crate::gpu::on_cpu`], the device check's reference), or the device failed its
+        // check ([`crate::gpu::distrust`]). A session on the device then comes back to the
+        // host as for any pass the device does not take.)
+        if self.stream.is_some() || !crate::gpu::decode_enabled() || crate::gpu::withheld() {
             return None;
         }
         self.device

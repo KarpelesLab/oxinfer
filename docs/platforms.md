@@ -200,22 +200,105 @@ Without the check the same run printed nine empty lines.
 
 Cost: 0.58 s on Qwen4-35B-A3B on the M3 Ultra, of which about 0.2 s is the first pass's kernel
 start-up that the first prompt would have paid anyway (that prompt's 96 tokens then take 0.15 s
-in place of 0.35 s). It runs by default on Metal. On other backends it runs when asked for:
-a session on a discrete card takes room there, which the server's admission counts, and the
-check has not been measured on one.
+in place of 0.35 s). It runs by default on Metal and on CUDA (below); on Vulkan it runs when
+asked for.
 
 | `OXINFER_GPU_CHECK` | |
 |---|---|
-| unset | on for Metal, off elsewhere |
+| unset | on for Metal and CUDA, off elsewhere |
 | `1` | on, any backend |
 | `warn` | on; a disagreement is recorded as a warning and the device stays in use |
 | `0` | off |
 
-`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found. Limits: the check
-is three positions of one short prompt. It does not run the prefill kernels of long prompts
-(256 tokens and more: `oxinfer doctor` does), it does not run when the model has no logits to
-read (Amazon Ergo, Unlimited-OCR, Core ML), and a fault that only shows under memory pressure or
-after minutes of use passes it.
+`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found, or why the check
+was left out. Limits: the check is three positions of one short prompt. It does not run the
+prefill kernels of long prompts (256 tokens and more: `oxinfer doctor` does), it does not run
+when the model has no logits to read (Amazon Ergo, Unlimited-OCR, Core ML), and a fault that
+only shows under memory pressure or after minutes of use passes it.
+
+#### On CUDA
+
+On CUDA the check is decode steps only: the sentence's first three tokens, one step each, the
+device's step and then the CPU's at every position (`OXINFER_GPU_CHECK_STEPS=N` for N steps; `0`
+for the prompt pass and two steps, as on Metal). The prompt pass is left out because CUDA's
+prompt kernels are the fast ones by default and their rounding is a documented, wider thing
+(each family's page gives it; `oxinfer doctor` prints it); the decode kernels are what every
+token of a reply goes through. The check stops at the first position that is wrong, and after
+the first position once the CPU has taken more than 0.15 s (a dense 27B model's CPU step alone
+is 1 s: one position is compared there, three on the others).
+
+Measured December 17 on a DGX Spark (unified memory) and an RTX 5080 (16 GB of its own), whole
+`oxinfer -p "Name three colors." --max-tokens 24 --temp 0` runs with the check off and on, twice
+each; the check's own time is mostly the device's first step (kernels, plans, a model's first
+read of its weights), which the first request pays when the check does not:
+
+| Model | machine | positions | check's own time | whole run, off -> on | largest divergence, nats | wrong device (`OXINFER_CUDA_WRONG=1`) |
+|---|---|---|---|---|---|---|
+| Qwen3.8-27B UD-Q4_K_M | Spark | 1 | 1.50-1.57 s | 3.57-3.81 -> 3.87-3.99 s | 0.00016 (0.00039 over 3 steps) | 31.1 |
+| Qwen3.8-27B UD-Q3_K_XL | Spark | 1 | 1.28-1.39 s | 3.26-3.27 -> 3.51-3.71 s | 0.00017 (0.00032 over 3) | 30.8 |
+| Qwen4-35B-A3B UD-Q4_K_M | Spark | 3 | 2.08-2.09 s | 4.72-4.78 -> 4.65-4.76 s | 0.00000 | 50.5 |
+| Qwen4-35B-A3B IQ2_S (ISTA-DASLab) | Spark | 3 | 1.24-1.31 s | 3.44-3.46 -> 3.56-3.62 s | 0.00000 | 51.1 |
+| Gemma 4 26B-A4B Q4_0 (ggml-org) | Spark | 3 | 1.07-1.08 s | 3.41 -> 3.51-3.57 s | 0.00000 | 32.9 |
+| MiniCPM5-15B-A2.5B Q4_K_M | Spark | 3 | 0.82-0.85 s | 2.16-2.26 -> 2.22-2.29 s | 0.00589 | 23.5 |
+| MiniCPM5-15B-A2.5B safetensors | Spark | 3 | 3.68-3.77 s | 5.70-6.35 -> 6.18-6.21 s | 0.00000 | 22.3 |
+| Inkling-2-Mini AD-Q4_K | Spark | 3 | 0.30 s | 3.33-3.48 -> 3.51-3.66 s | 0.00000 | 28.3 |
+| Inkling-2-Mini UD-IQ3_XXS | Spark | 3 | 0.28 s | 2.86-2.87 -> 3.13-3.23 s | 0.00000 | 28.2 |
+| Orpheus 3B Q4_K_M | Spark | 3 | 0.27 s | 1.46-1.52 -> 1.61-1.62 s | 0.00080 | 12.1 |
+| Llama-3.2-1B Q4_K_M | Spark | 3 | 0.20 s | 1.23-1.25 -> 1.28-1.30 s | 0.00073 | 16.0 |
+| Llama-3.2-1B Q8_0 | Spark | 3 | 0.16-0.17 s | 1.19-1.21 -> 1.27-1.31 s | 0.00039 | 16.9 |
+| Qwen3.5-0.8B safetensors | Spark | 3 | 0.21-0.22 s | 1.25 -> 1.33-1.35 s | 0.00000 | 30.5 |
+| Llama-3.2-1B Q4_K_M | RTX 5080 | 3 | 0.10 s | 0.91-1.00 -> 0.94-1.01 s | 0.00075 | 16.0 |
+| Llama-3.2-1B Q8_0 | RTX 5080 | 3 | 0.15 s | 1.10-1.21 -> 1.13-1.15 s | 0.00049 | 16.9 |
+| Qwen3.5-0.8B safetensors | RTX 5080 | 3 | 0.21 s | 1.18-1.29 -> 1.33-1.34 s | 0.00000 | 30.5 |
+| Orpheus 3B Q4_K_M | RTX 5080 | 3 | 0.23 s | 1.44-1.51 -> 1.55-1.69 s | 0.00036 | 12.1 |
+| MiniCPM5-15B-A2.5B Q4_K_M (9.1 GB on the 16 GB card) | RTX 5080 | 3 | 0.59-0.61 s | 3.14-3.18 -> 3.20-3.37 s | 0.00552 | 23.4 |
+
+A healthy device is at most 0.006 nats from the CPU and the injected fault at least 12: the
+0.25 tolerance is 40 times the first and a fiftieth of the second. A run costs 0 to 0.45 s more
+with the check than without. With the fault injected and the check off, Llama-3.2-1B prints
+text that is not language; with the check on, the reply is the CPU's (Qwen3.8-27B: 5.3 s for
+the run in place of 3.9 s).
+
+Where the check is left out on CUDA, so that it cannot take or wait for memory that requests
+are entitled to, and cannot blame a device for something else:
+
+- the device has no room for the model just now: less free than the weights and an eighth more
+  and 1 GiB on a card with its own memory, less than 2 GiB on unified memory. The check's steps
+  would free idle sessions' copies, wait for running requests' (`--plan-room-wait`) or use up
+  the model's one wait before any request came. The model's requests then take the room as
+  they did before, unchecked;
+- the weights are streamed from storage (`--stream`): the largest checkpoints, not measured;
+- the device ran none of the check's steps (no decode plan for this model, a layer kind
+  without a kernel, `--gpu-decode off`): nothing is compared and the CPU is not run a second
+  time for nothing.
+
+A session's copies on a discrete card are freed when the check ends (the card's memory in use
+was 1,930 MiB before and after a checked load on the RTX 5080). `OXINFER_CUDA_WRONG=1` is the
+CUDA counterpart of `OXINFER_METAL_WRONG=1` (decode plans' hidden states and logits reversed and
+four times too large; tests use `gpu::inject_wrong`).
+
+Two families' checks used to compare the device with itself, on Metal as on CUDA: Inkling-2's
+engine and the Gemma family's decode plans, once built, did not look at whether the thread's
+passes were the CPU's (`gpu::on_cpu`), so the reference ran on the device too, and a device
+that failed another model's check kept computing them. Both now go to the CPU there (the
+injected fault was 0.00000 nats on Inkling-2 before, 28.3 now; `oxinfer doctor` printed
+0.00000 at every position of Gemma 4 26B-A4B with the fault's 26 to 49 nats to find). The
+0.0000 of Inkling-2-Mini and CellGemma in the Metal table above are such comparisons: those
+two rows have not been measured again on a Mac, and neither has the Metal check on a Gemma
+model now that it compares something.
+
+With the comparison real, Gemma needed its `<bos>`: the check's sentence was fed without it,
+and Gemma 4 26B-A4B is then far outside its training from the first token, with flat
+distributions on which two sound computations part (CUDA against the CPU's three int8
+planes, Q4_0: 1.38 nats after the 9-token prompt, 0.26 to 0.33 at a step, the likeliest
+token another). The check and the doctor now put `<bos>` first where the tokenizer has one
+(`Engine::check_ids`): the same file is 0.074 nats after the prompt and 0.0002 to 0.0036 at
+the steps, CellGemma E4B 0.00002. The load's three steps on CUDA are 0.00000 either way.
+The doctor's long prompt is the nearest a sound device comes to the tolerance: 0.145 nats at
+a step after Gemma 26B-A4B's 602 tokens on the fast prompt kernels (0.022 after the prompt
+itself), a rounding the model's page describes; the load check does not run those kernels.
+The Gemma family's command-line runs (`oxinfer --model ... -p`) had no check at load and
+have the engine's now.
 
 ### `oxinfer doctor`
 
@@ -224,7 +307,10 @@ device apply) loads the model and prints a report to send when a model's text is
 GPU: the machine (`--devices`), the system version, the GPU backend's own account of the device
 (name, the class of kernels chosen, working set, largest buffer, whether matrix units and
 residency sets are in use, the thread limits of the decode kernels that reduce over SIMD groups
-of 32), the model, then the device against the CPU position by position: a short prompt with
+of 32; on CUDA: the card's name, compute capability, multiprocessors, the driver's CUDA
+version, total and free memory, whether it is the machine's or the card's own, and which decode
+paths are on), the tensors of a GGUF file the loader does not read, the model, then the device
+against the CPU position by position: a short prompt with
 four decode steps, and a 611-token prompt (the prefill kernels) with two. It exits with an error
 when a position differs by more than the tolerance. Nothing of the user's is in the report but
 the model's path. 3.7 s after the load for Qwen4-35B-A3B on the M3 Ultra (0.7 s and 3.0 s).
@@ -240,6 +326,27 @@ short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.67 s
   step   position    9: likeliest token     314 (device)     314 (CPU), 0.00000 nats apart, largest logit difference 0.060: ok
 verdict: the device agrees with the CPU within rounding on every pass
 ```
+
+On CUDA (RTX 5080, Llama-3.2-1B Q4_K_M: 0.16 s and 0.26 s after the load, though the first
+report on the machine took 17 s in all and the next ones 1 s, which was not looked into; DGX
+Spark, Qwen3.8-27B UD-Q4_K_M: 2.8 s and 9.3 s, at most 0.0032 nats; Gemma 4 26B-A4B Q4_0: 2.2
+s and 4.5 s, at most 0.145):
+
+```
+GPU backend: cuda (sm_120)
+  device: NVIDIA GeForce RTX 5080; compute capability 12.0, 84 multiprocessors; driver's CUDA version 13.2
+  memory: 15.5 GiB, 13.3 GiB free now (the card's own: weights, caches and states are copied to it); host memory by copies
+  decode: graphs on; int8 matvecs on (experts on), swept over a step's tokens on
+short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.16 s
+  prompt position    8: likeliest token    6864 (device)    6864 (CPU), 0.00063 nats apart, largest logit difference 0.231: ok
+  step   position   10: likeliest token   10057 (device)   10057 (CPU), 0.00450 nats apart, largest logit difference 0.327: ok
+long prompt: 611 tokens, the last 2 as decode steps, device then CPU in 0.26 s
+  prompt position  608: likeliest token   15704 (device)   15704 (CPU), 0.00002 nats apart, largest logit difference 0.177: ok
+verdict: the device agrees with the CPU within rounding on every pass
+```
+
+A model whose passes the device does not run (no room, no kernel) gets "the device ran none of
+this model's passes" in place of a comparison of the CPU with itself.
 
 ### Metal failures
 

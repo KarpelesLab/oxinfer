@@ -2980,6 +2980,8 @@ impl Engine {
             None
         };
         let stream = opts.effective_stream(auto);
+        // (For the load's device check, which leaves a streamed checkpoint out.)
+        let from_storage = stream.is_some();
         let mmproj = match &opts.mmproj {
             crate::pixtral::Mmproj::File(p) => crate::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), opts.cache_dir.as_deref())?),
             m => m.clone(),
@@ -3821,7 +3823,7 @@ impl Engine {
         })
         .map(|mut e| {
             // (Before the fingerprint, which names the device that computes.)
-            e.self_check();
+            e.self_check(from_storage);
             e.fingerprint_source = fingerprint_source(&e.info, opts, &e._arena);
             e.fingerprint = fingerprint(&e.fingerprint_source, &e.loras, &e.adapter_tag);
             e
@@ -4651,6 +4653,11 @@ impl Engine {
     /// next-token logits compared position by position. Empty when the model computes on the
     /// CPU already; an error for families whose logits cannot be read.
     pub fn device_check(&self, ids: &[u32], steps: usize) -> Result<Vec<crate::devcheck::Diff>> {
+        self.device_check_as(ids, crate::devcheck::How::Passes(steps))
+    }
+
+    /// [`Self::device_check`], or `ids` as decode steps only ([`crate::devcheck::How`]).
+    fn device_check_as(&self, ids: &[u32], how: crate::devcheck::How) -> Result<Vec<crate::devcheck::Diff>> {
         if crate::gpu::active().is_none() {
             return Ok(Vec::new());
         }
@@ -4660,25 +4667,25 @@ impl Engine {
         }
         let _run = run_lock();
         let chunk = self.prefill_chunk;
-        use crate::devcheck::compare;
+        use crate::devcheck::compare_as as compare;
         Ok(match &self.lm {
-            Lm::Gemma { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Qwen { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::QwenMtp { dec } => compare(dec.model(), ids, chunk, steps),
-            Lm::Mistral4 { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Mistral4Dspark { dec } => compare(dec.model(), ids, chunk, steps),
-            Lm::QwenDspark { dec } => compare(dec.model(), ids, chunk, steps),
-            Lm::GemmaDspark { dec } => compare(dec.model(), ids, chunk, steps),
-            Lm::DeepSeek4 { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Glm5 { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Longcat { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Kimi { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Nemotron { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Inkling2 { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Ripple { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::Raon { model, .. } => compare(*model, ids, chunk, steps),
-            Lm::DeepSeek4Dspark { dec } => compare(dec.model(), ids, chunk, steps),
-            Lm::Inkling2Dspark { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::Gemma { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Qwen { model, .. } => compare(*model, ids, chunk, how),
+            Lm::QwenMtp { dec } => compare(dec.model(), ids, chunk, how),
+            Lm::Mistral4 { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Mistral4Dspark { dec } => compare(dec.model(), ids, chunk, how),
+            Lm::QwenDspark { dec } => compare(dec.model(), ids, chunk, how),
+            Lm::GemmaDspark { dec } => compare(dec.model(), ids, chunk, how),
+            Lm::DeepSeek4 { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Glm5 { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Longcat { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Kimi { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Nemotron { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Inkling2 { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Ripple { model, .. } => compare(*model, ids, chunk, how),
+            Lm::Raon { model, .. } => compare(*model, ids, chunk, how),
+            Lm::DeepSeek4Dspark { dec } => compare(dec.model(), ids, chunk, how),
+            Lm::Inkling2Dspark { dec } => compare(dec.model(), ids, chunk, how),
             Lm::Ergo { .. } | Lm::UnlimitedOcr { .. } => bail!("the device check is not supported for this model family"),
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             Lm::CoreMl(_) => bail!("the device check is not supported for Core ML models"),
@@ -4690,17 +4697,42 @@ impl Engine {
         Ok(self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec())
     }
 
+    /// The ids the device check feeds for `text` ([`crate::devcheck`]): [`Self::plain_ids`]
+    /// after the tokenizer's `<bos>` where it has one (Gemma). Without it such a model is
+    /// outside what it was trained on from its first token, its distributions are flat, and
+    /// two sound computations of them part by more than the check's tolerance (Gemma 4
+    /// 26B-A4B on CUDA: 1.4 nats after 9 tokens without `<bos>`).
+    pub fn check_ids(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = self.plain_ids(text)?;
+        if let Some(bos) = self.tok.token_to_id("<bos>") {
+            ids.insert(0, bos);
+        }
+        Ok(ids)
+    }
+
     /// The load's device self-check ([`crate::devcheck`]): [`crate::devcheck::PROMPT`] with two
     /// decode steps, on the device and on the CPU. When they disagree beyond rounding the
     /// device goes out of use for the process ([`crate::gpu::distrust`]; under
     /// `OXINFER_GPU_CHECK=warn` it is only said: [`crate::devcheck::at_load`]) and
-    /// `info.device` says so.
-    fn self_check(&mut self) {
+    /// `info.device` says so. `from_storage`: the weights are streamed from storage.
+    fn self_check(&mut self, from_storage: bool) {
         let Some(b) = crate::gpu::active() else { return };
         let what = self.info.path.display().to_string();
         let kept = crate::devcheck::at_load(&what, || {
-            let ids = self.plain_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;
-            self.device_check(&ids, 2).ok()
+            // (Not where the check's steps would have to wait for the device's memory, or
+            // take it from other sessions: [`crate::devcheck::room_at_load`].)
+            if !crate::devcheck::room_at_load(b, self.info.checkpoint_bytes, from_storage) {
+                return None;
+            }
+            let mut ids = self.check_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;
+            match crate::devcheck::load_steps(b.name()) {
+                // (Decode steps only: [`crate::devcheck::load_steps`].)
+                Some(n) => {
+                    ids.truncate(n.max(1));
+                    self.device_check_as(&ids, crate::devcheck::How::Steps).ok()
+                }
+                None => self.device_check(&ids, 2).ok(),
+            }
         });
         if !kept {
             self.info.device = format!("cpu ({} failed its self-check)", b.name());

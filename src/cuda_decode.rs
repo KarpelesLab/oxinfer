@@ -1717,6 +1717,57 @@ fn trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("OXINFER_CUDA_DECODE_TRACE").is_some())
 }
 
+/// Passes the decode plans of this process ran on the device ([`passes`]).
+pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// How many passes (one-token steps, multi-token and prefill passes, steps of rows) decode
+/// plans ran on the device in this process: what did not move over a model's pass ran on the
+/// host (no room on the card, a graph without a plan).
+pub(crate) fn passes() -> u64 {
+    PASSES.load(Ordering::Relaxed)
+}
+
+/// Whether a step's hidden rows are read back wrong ([`inject_wrong`]): 0 unset, 1 on, 2 off.
+static WRONG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests, and `OXINFER_CUDA_WRONG=1`: every pass of a decode plan gives its hidden states (and
+/// logits) back reversed and four times too large, as a device that computes something else
+/// than the CPU gives them (what the load's self-check, [`crate::devcheck`], is there to
+/// catch; `OXINFER_METAL_WRONG` on Metal).
+pub(crate) fn inject_wrong(on: bool) {
+    WRONG.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+fn wrong_injected() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match WRONG.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ENV.get_or_init(|| std::env::var("OXINFER_CUDA_WRONG").is_ok_and(|v| v == "1")),
+    }
+}
+
+/// A pass of a model that runs its own kernels on the device (Inkling-2's engine) gave
+/// `hidden`: counted among the device's passes ([`passes`]), and made wrong when asked
+/// ([`inject_wrong`]).
+pub(crate) fn pass_ran(hidden: &mut [f32]) {
+    PASSES.fetch_add(1, Ordering::Relaxed);
+    if wrong_injected() {
+        make_wrong(hidden, None);
+    }
+}
+
+/// [`inject_wrong`]'s result on what a pass gave back.
+fn make_wrong(hidden: &mut [f32], logits: Option<&mut [f32]>) {
+    // (Reversed and four times too large: far from the right rows on any model.)
+    hidden.reverse();
+    hidden.iter_mut().for_each(|v| *v *= 4.0);
+    if let Some(l) = logits {
+        l.reverse();
+        l.iter_mut().for_each(|v| *v *= 4.0);
+    }
+}
+
 static PLAN_ID: AtomicU64 = AtomicU64::new(1);
 static SLOT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -7104,6 +7155,11 @@ impl CudaPlan<'_> {
                 ms.host_touched = false;
             }
         }
+        PASSES.fetch_add(ok as u64, Ordering::Relaxed);
+        if ok && wrong_injected() {
+            let n = (b * self.hidden.1).min(hidden.len());
+            make_wrong(&mut hidden[..n], None);
+        }
         ok
     }
 }
@@ -7164,6 +7220,10 @@ impl DecodePlan for CudaPlan<'_> {
             assert!(ok || !ms.host_touched, "CUDA: a decode step on the host's recurrent states failed");
             ms.host_at.clear();
             ms.host_touched = false;
+        }
+        PASSES.fetch_add(ok as u64, Ordering::Relaxed);
+        if ok && wrong_injected() {
+            make_wrong(s.hidden, s.logits.as_deref_mut());
         }
         ok
     }

@@ -4300,13 +4300,14 @@ impl DevEngine for Engine {
         if self.lora_set(m).is_blocked() {
             return false;
         }
-        let Some(hs) = self.run_pass(m, sess, x, t, capture, feats) else {
+        let Some(mut hs) = self.run_pass(m, sess, x, t, capture, feats) else {
             // The device cannot hold this session: it stays on the host until a session
             // leaves the device ([`crate::inkling::DEV_FREED`]).
             sess.dev_off = true;
             sess.dev_off_at = crate::inkling::DEV_FREED.load(std::sync::atomic::Ordering::Relaxed);
             return false;
         };
+        crate::cuda::pass_ran(&mut hs);
         if let Some((l, rows)) = want.logits {
             let r = rows.min(t);
             *l = self.logits(m, &hs[(t - r) * self.h..], r, true);
@@ -4320,12 +4321,16 @@ impl DevEngine for Engine {
     /// pass's ([`Engine::logits`], whose rows are each as alone).
     fn run_rows(&self, m: &Inkling2Model, sess: &mut [&mut Inkling2Session], x: &[f32]) -> Option<Vec<f32>> {
         let b = sess.len();
-        let hs = Engine::run_rows(self, m, sess, x)?;
+        let mut hs = Engine::run_rows(self, m, sess, x)?;
+        crate::cuda::pass_ran(&mut hs);
         Some(self.logits(m, &hs, b, true))
     }
     fn forward(&self, m: &Inkling2Model, sess: &mut Inkling2Session, x: &[f32], t: usize) -> Vec<f32> {
-        self.run_pass(m, sess, x, t, &[], None)
-            .expect("inkling cuda: no device memory for the session")
+        let mut hs = self
+            .run_pass(m, sess, x, t, &[], None)
+            .expect("inkling cuda: no device memory for the session");
+        crate::cuda::pass_ran(&mut hs);
+        hs
     }
     fn head(&self, m: &Inkling2Model, hidden: &[f32], t: usize, cap: bool) -> Option<Vec<f32>> {
         // (With an update without a kernel on, the pass was the CPU's and so is its head.)

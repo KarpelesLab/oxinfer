@@ -368,6 +368,23 @@ pub fn states_on_device() -> usize {
     decode::states_kept_count()
 }
 
+/// How many passes decode plans ran on the device in this process
+/// ([`crate::gpu::device_passes`]).
+pub(crate) fn decode_passes() -> u64 {
+    decode::passes()
+}
+
+/// A pass of a model's own device engine gave `hidden` ([`decode::pass_ran`]).
+pub(crate) fn pass_ran(hidden: &mut [f32]) {
+    decode::pass_ran(hidden);
+}
+
+/// Tests, and `OXINFER_CUDA_WRONG=1`: the decode plans' passes return wrong hidden states
+/// ([`crate::gpu::inject_wrong`]).
+pub(crate) fn inject_wrong(on: bool) {
+    decode::inject_wrong(on);
+}
+
 /// Whether batched decode steps leave their sessions' recurrent states on the device: a device
 /// with memory of its own (on unified memory the kernels work on the host's in place), unless
 /// `OXINFER_CUDA_STATES_KEPT=0`.
@@ -511,6 +528,10 @@ dlsym::library! {
             pub fn cuInit(flags: u32) -> c_int;
             pub fn cuDeviceGet(dev: *mut c_int, ordinal: c_int) -> c_int;
             pub fn cuDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_int;
+            #[optional]
+            pub fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: c_int) -> c_int;
+            #[optional]
+            pub fn cuDriverGetVersion(version: *mut c_int) -> c_int;
             pub fn cuDevicePrimaryCtxRetain(ctx: *mut *mut c_void, dev: c_int) -> c_int;
             pub fn cuCtxSetCurrent(ctx: *mut c_void) -> c_int;
             pub fn cuModuleLoadData(module: *mut *mut c_void, image: *const c_void) -> c_int;
@@ -1584,6 +1605,9 @@ pub struct CudaBackend {
     name: String,
     /// Compute capability (major, minor).
     sm: (c_int, c_int),
+    /// The device as the driver names it, and the driver's CUDA version (`oxinfer doctor`).
+    device_name: String,
+    driver: c_int,
 }
 unsafe impl Send for CudaBackend {}
 unsafe impl Sync for CudaBackend {}
@@ -1688,6 +1712,19 @@ impl CudaBackend {
                 "cuModuleGetFunction",
             )?;
         }
+        let mut name_buf = [0 as c_char; 128];
+        // SAFETY: the driver writes at most the length given, NUL-terminated.
+        let device_name = if unsafe { cu.cuDeviceGetName(name_buf.as_mut_ptr(), name_buf.len() as c_int - 1, dev) } == Some(0) {
+            // SAFETY: NUL-terminated by the driver, and the buffer's last byte is 0.
+            unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let mut driver: c_int = 0;
+        // SAFETY: one int written.
+        let _ = unsafe { cu.cuDriverGetVersion(&mut driver) };
         let cu = std::sync::Arc::new(cu);
         if integrated == 0 {
             let _ = PINNED_CU.set((cu.clone(), ctx as usize));
@@ -1713,6 +1750,8 @@ impl CudaBackend {
             stats: Stats::default(),
             name: format!("cuda (sm_{major}{minor})"),
             sm: (major, minor),
+            device_name,
+            driver,
         })
     }
 
@@ -3153,6 +3192,53 @@ impl Backend for CudaBackend {
         }
         let (mut free, mut total) = (0usize, 0usize);
         (unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) } == 0).then(|| (usable_free(free, total) as u64, total as u64))
+    }
+
+    fn diagnostics(&self) -> Vec<String> {
+        let gb = |b: usize| b as f64 / (1u64 << 30) as f64;
+        let (mut free, mut total) = (0usize, 0usize);
+        let mem = self.bind() && unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) } == 0;
+        let on = |name: &str| std::env::var(name).map_or(true, |v| v != "0");
+        vec![
+            format!(
+                "device: {}; compute capability {}.{}, {} multiprocessors; driver's CUDA version {}.{}",
+                if self.device_name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &self.device_name
+                },
+                self.sm.0,
+                self.sm.1,
+                SMS.load(Ordering::Relaxed),
+                self.driver / 1000,
+                self.driver % 1000 / 10
+            ),
+            format!(
+                "memory: {}{}; {}",
+                if mem {
+                    format!("{:.1} GiB, {:.1} GiB free now", gb(total), gb(free))
+                } else {
+                    "not read".to_string()
+                },
+                if integrated() {
+                    " (shared with the host: the kernels read the host's weights and states in place)"
+                } else {
+                    " (the card's own: weights, caches and states are copied to it)"
+                },
+                if HOST_PAGES.load(Ordering::Relaxed) {
+                    "pageable host memory through the host's page tables"
+                } else {
+                    "host memory by copies"
+                }
+            ),
+            format!(
+                "decode: graphs {}; int8 matvecs {} (experts {}), swept over a step's tokens {}",
+                if on("OXINFER_CUDA_GRAPH") { "on" } else { "off" },
+                if on("OXINFER_CUDA_MVQ") { "on" } else { "off" },
+                if on("OXINFER_CUDA_MVXQ") { "on" } else { "off" },
+                if on("OXINFER_CUDA_MVQT") { "on" } else { "off" },
+            ),
+        ]
     }
 
     fn measure_bandwidth(&self) -> Option<f64> {

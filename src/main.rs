@@ -2505,6 +2505,8 @@ fn run_doctor(args: &Args) -> Result<()> {
         (_, true) => oxinfer::engine::StreamMode::Off,
         _ => oxinfer::engine::StreamMode::Auto,
     };
+    // (A report reads and writes nothing of the user's sessions.)
+    opts.prompt_cache = None;
     // (Its own comparison, with the device left in use whatever it finds.)
     oxinfer::devcheck::set_mode(oxinfer::devcheck::Mode::Off);
     let e = match Engine::load(&args.model.to_string_lossy(), &opts) {
@@ -3112,8 +3114,12 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
     // computes something else goes out of use before the first token (`oxinfer::devcheck`).
     if !iv_requested(&args.iv)
         && !oxinfer::devcheck::at_load(&args.model.display().to_string(), || {
-            let ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
-            (ids.len() >= 4).then(|| oxinfer::devcheck::compare(model, &ids, chunk, 2))
+            let mut ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
+            // (After `<bos>` where the tokenizer has one: `Engine::check_ids`.)
+            if let Some(bos) = tok.token_to_id("<bos>") {
+                ids.insert(0, bos);
+            }
+            oxinfer::devcheck::load_rows(model, &ids, chunk)
         })
     {
         eprintln!("[device: cpu (the GPU failed its self-check)]");
@@ -5698,6 +5704,19 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
         chunk,
     )? {
         return Ok(());
+    }
+    // (The device against the CPU on a few tokens, as `run_text` and an engine's load do.)
+    if !iv_requested(&args.iv)
+        && !oxinfer::devcheck::at_load(&args.model.display().to_string(), || {
+            let mut ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
+            // (After `<bos>` where the tokenizer has one: `Engine::check_ids`.)
+            if let Some(bos) = tok.token_to_id("<bos>") {
+                ids.insert(0, bos);
+            }
+            oxinfer::devcheck::load_rows(model, &ids, chunk)
+        })
+    {
+        eprintln!("[device: cpu (the GPU failed its self-check)]");
     }
 
     if args.chat {

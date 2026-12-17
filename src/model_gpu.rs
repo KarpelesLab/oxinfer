@@ -572,7 +572,9 @@ impl<'a> Model<'a> {
     /// Whether decode steps may run on the device: GPU decoding is on, and streamed weights (if
     /// any) may be decoded there ([`crate::gpu::stream_decode_enabled`]).
     fn gpu_decode_on(&self) -> bool {
-        crate::gpu::decode_enabled() && (self.stream.is_none() || crate::gpu::stream_decode_enabled())
+        // (Not under `gpu::on_cpu` nor on a device that failed its check: a plan built before
+        // would run there all the same, and the device check's CPU reference was the device.)
+        crate::gpu::decode_enabled() && !crate::gpu::withheld() && (self.stream.is_none() || crate::gpu::stream_decode_enabled())
     }
 
     /// Streamed with on-demand experts (26B-A4B) and GPU decoding left to decide: plain decode

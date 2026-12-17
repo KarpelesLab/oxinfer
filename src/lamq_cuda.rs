@@ -2008,6 +2008,7 @@ impl DecodePlan for LamqPlan {
             c.kept = c.len;
             m.3 = c.len;
         }
+        super::decode::PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 }

@@ -10,12 +10,14 @@
 //! device's next-token distribution from the CPU's).
 //!
 //! Rounding alone (half-precision matrix units, another summation order, the quantized formats'
-//! own kernels) stayed below 0.01 nats on the eight models measured on an M3 Ultra
-//! (docs/platforms.md, "The device self-check"); a device that computes something else is off
-//! by nats. [`TOLERANCE_NATS`] sits between the two.
+//! own kernels) stayed below 0.01 nats on the eight models measured on an M3 Ultra and on the
+//! decode steps of the models measured on CUDA (docs/platforms.md, "The device self-check"); a
+//! device that computes something else is off by nats. [`TOLERANCE_NATS`] sits between the
+//! two.
 //!
-//! Two users: a model's load ([`crate::engine::Engine::load`] on Metal: a short prompt and two
-//! decode steps, a fraction of a second), which takes the device out of use for the process
+//! Two users: a model's load ([`crate::engine::Engine::load`]; on Metal a short prompt and two
+//! decode steps, on CUDA one to three decode steps, [`load_steps`]: a fraction of a second),
+//! which takes the device out of use for the process
 //! when they disagree ([`crate::gpu::distrust`]), and `oxinfer doctor`, which runs every kind of
 //! pass (a short pass, one-token steps, a prefill chunk) and prints where they first differ.
 
@@ -93,19 +95,19 @@ pub fn diff(pass: &'static str, pos: usize, dev: &[f32], cpu: &[f32]) -> Diff {
 
 /// The next-token logits of a fresh session after the first `ids.len() - steps` tokens, fed as
 /// a prompt in chunks of `chunk`, then after each of the last `steps` tokens fed alone, as
-/// generation feeds them: `steps + 1` rows. Where it runs is the caller's (the device a model
-/// was loaded for; the CPU inside [`crate::gpu::on_cpu`]).
+/// generation feeds them: `steps + 1` rows. With `steps` = `ids.len()` there is no prompt
+/// pass: every token is a decode step, `steps` rows. Where it runs is the caller's (the device
+/// a model was loaded for; the CPU inside [`crate::gpu::on_cpu`]).
 pub fn trace<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize) -> Vec<Vec<f32>> {
     let h = model.hidden_size();
-    let steps = steps.min(ids.len().saturating_sub(1));
+    let steps = steps.min(ids.len());
     let (prompt, rest) = ids.split_at(ids.len() - steps);
     let mut sess = model.new_session();
     let mut out = Vec::with_capacity(steps + 1);
-    if prompt.is_empty() {
-        return out;
+    if !prompt.is_empty() {
+        let hs = crate::generate::prefill(model, &mut sess, prompt, chunk, &[]);
+        out.push(model.logits(&hs[hs.len() - h..], 1));
     }
-    let hs = crate::generate::prefill(model, &mut sess, prompt, chunk, &[]);
-    out.push(model.logits(&hs[hs.len() - h..], 1));
     for &t in rest {
         let hs = model.forward_hidden_mm(&mut sess, &[t], &[]);
         out.push(model.logits(&hs[hs.len() - h..], 1));
@@ -113,15 +115,82 @@ pub fn trace<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: us
     out
 }
 
-/// [`trace`] on the device and on the CPU, compared row by row.
+/// What a comparison of the device with the CPU feeds a model ([`compare_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// [`compare`]: the tokens but the last `steps` as a prompt pass, those as decode steps.
+    Passes(usize),
+    /// [`compare_steps`]: every token a decode step, the device and the CPU in turn.
+    Steps,
+}
+
+/// [`compare`] or [`compare_steps`], as `how` says.
+pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how: How) -> Vec<Diff> {
+    match how {
+        How::Passes(steps) => compare(model, ids, chunk, steps),
+        How::Steps => compare_steps(model, ids, STEPS_BUDGET),
+    }
+}
+
+/// How long [`compare_steps`] goes on to another token after its first: a load's check is at
+/// least one decode step on each side, and more of them (up to the tokens it was given) only
+/// while they are cheap. A 27B dense model's step on a DGX Spark's CPU takes 0.15 s, a 1B
+/// model's a few milliseconds.
+pub const STEPS_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// `ids` fed to a fresh session one token at a time, as generation feeds them, on the device
+/// and on the CPU in turn, and each token's next-token logits compared: decode steps only, no
+/// prompt pass. It stops at the first token that differs beyond rounding, and after the first
+/// token once `budget` has passed since the device's first step returned (what that step
+/// took is mostly the first use of the model on the device, which the first request would
+/// have paid). Empty, with nothing run on the CPU, when the device did not run the first
+/// step, where the backend can tell ([`crate::gpu::device_passes`]).
+pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::time::Duration) -> Vec<Diff> {
+    let h = model.hidden_size();
+    let ran = crate::gpu::device_passes();
+    let mut dev = model.new_session();
+    let mut cpu = None;
+    let mut out = Vec::with_capacity(ids.len());
+    let mut since = None;
+    for (i, &t) in ids.iter().enumerate() {
+        let hs = model.forward_hidden_mm(&mut dev, &[t], &[]);
+        let d = model.logits(&hs[hs.len() - h..], 1);
+        if i == 0 && ran.is_some() && crate::gpu::device_passes() == ran {
+            // The host computed it (no room on the device now, no plan for this model).
+            return out;
+        }
+        let since = *since.get_or_insert_with(std::time::Instant::now);
+        let c = crate::gpu::on_cpu(|| {
+            let sess = cpu.get_or_insert_with(|| model.new_session());
+            let hs = model.forward_hidden_mm(sess, &[t], &[]);
+            model.logits(&hs[hs.len() - h..], 1)
+        });
+        out.push(diff("step", i, &d, &c));
+        if !out[i].ok() || since.elapsed() > budget {
+            break;
+        }
+    }
+    out
+}
+
+/// [`trace`] on the device and on the CPU, compared row by row. Empty when the device ran
+/// none of it, where the backend can tell ([`crate::gpu::device_passes`]).
 pub fn compare<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize) -> Vec<Diff> {
+    let ran = crate::gpu::device_passes();
     let dev = trace(model, ids, chunk, steps);
+    if ran.is_some() && crate::gpu::device_passes() == ran {
+        // Nothing of it ran on the device (no room there now, no plan for this model): the
+        // host computed these rows, and a second pass of it would say nothing.
+        return Vec::new();
+    }
     let cpu = crate::gpu::on_cpu(|| trace(model, ids, chunk, steps));
     let first = ids.len() - (dev.len().max(1) - 1) - 1;
+    // (Without a prompt pass every row is a step's.)
+    let prompt = ids.len() > steps;
     dev.iter()
         .zip(&cpu)
         .enumerate()
-        .map(|(i, (d, c))| diff(if i == 0 { "prompt" } else { "step" }, first + i, d, c))
+        .map(|(i, (d, c))| diff(if i == 0 && prompt { "prompt" } else { "step" }, first + i, d, c))
         .collect()
 }
 
@@ -137,9 +206,10 @@ pub enum Mode {
 }
 
 /// The mode a load on `backend` (a [`crate::gpu::Backend::name`]) runs the check in:
-/// `OXINFER_GPU_CHECK` = `0` (off), `warn`, `1` (enforce) when set. Unset: enforce on Metal,
-/// off elsewhere (a discrete card's sessions take room on the card, which the server's
-/// admission counts: there the check is asked for, see docs/platforms.md).
+/// `OXINFER_GPU_CHECK` = `0` (off), `warn`, `1` (enforce) when set. Unset: enforce on Metal
+/// and on CUDA (measured there on a DGX Spark and an RTX 5080, docs/platforms.md: its decode
+/// steps, [`load_steps`]; its session is gone from the card when the load returns), off
+/// elsewhere.
 pub fn mode(backend: &str) -> Mode {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     match SET.load(std::sync::atomic::Ordering::Relaxed) {
@@ -152,7 +222,7 @@ pub fn mode(backend: &str) -> Mode {
         Some("0" | "off" | "false") => Mode::Off,
         Some("warn") => Mode::Warn,
         Some(_) => Mode::Enforce,
-        None if backend.starts_with("metal") => Mode::Enforce,
+        None if backend.starts_with("metal") || backend.starts_with("cuda") => Mode::Enforce,
         None => Mode::Off,
     }
 }
@@ -265,7 +335,7 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         i.quant.as_str(),
         i.checkpoint_bytes as f64 / 1e9,
         if i.streamed_bytes > 0 {
-            format!(" ({:.2} GB streamed from storage)", i.streamed_bytes as f64 / 1e9)
+            format!(" ({:.2} GB read per decoded token)", i.streamed_bytes as f64 / 1e9)
         } else {
             String::new()
         },
@@ -276,7 +346,8 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         let _ = writeln!(s, "{l}");
     }
     let mut all = true;
-    let short = e.plain_ids(PROMPT)?;
+    let mut compared = 0usize;
+    let short = e.check_ids(PROMPT)?;
     // Past every backend's threshold for its prefill kernels (Metal: a chunk of 256 tokens).
     let mut long = Vec::new();
     while long.len() < 600 {
@@ -288,6 +359,7 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         if diffs.is_empty() {
             continue;
         }
+        compared += diffs.len();
         let _ = writeln!(
             s,
             "{what}: {} tokens, the last {steps} as decode steps, device then CPU in {:.2} s",
@@ -317,6 +389,9 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         "verdict: {}",
         if crate::gpu::active().is_none() {
             "the model computes on the CPU"
+        } else if compared == 0 {
+            "the device ran none of this model's passes (no room on it now, or no device plan for this model): the model \
+             computes on the CPU, nothing to compare"
         } else if all {
             "the device agrees with the CPU within rounding on every pass"
         } else {
@@ -361,6 +436,86 @@ pub fn unread_tensors(path: &std::path::Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// How many of [`PROMPT`]'s first tokens a load on `backend` feeds as decode steps and nothing
+/// else, at most ([`compare_steps`]; None: the prompt as one pass and its last two tokens as
+/// steps, Metal's check). CUDA: 3 (`OXINFER_GPU_CHECK_STEPS=N`, 0 for the prompt pass with two
+/// steps). There the passes of a prompt run on kernels that round otherwise than the CPU's
+/// prompt on purpose (f16 and int8 GEMMs, which move a routed model's choice of experts:
+/// docs/platforms.md), so a prompt pass would compare two roundings; the decode steps are the
+/// kernels that agree with the CPU's within their own rounding. It is also what keeps the
+/// CPU's half of the check short: a pass of the whole sentence and two steps took a 27B dense
+/// model 2.4 s on a DGX Spark, 1.0 s more than its load and first prompt without the check.
+pub fn load_steps(backend: &str) -> Option<usize> {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("OXINFER_GPU_CHECK_STEPS").ok().and_then(|v| v.parse().ok()));
+    match env {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => backend.starts_with("cuda").then_some(3),
+    }
+}
+
+/// Whether a load's check may run its steps on `b` now, for a model of `weights` bytes
+/// (`streamed`: read from storage as they are used, not held in memory). Always, on a backend that is not
+/// CUDA. On CUDA the device's memory is every model's and every process's, and a model's first
+/// step there takes what it needs of it: its weights' copy on a card with memory of its own,
+/// its plans' buffers, the session's copies. Where that is not plainly free the step would
+/// free idle sessions' copies, wait for running requests' as a server's requests do
+/// ([`crate::gpu::decode::set_plan_room_wait`]) or spend the model's one wait before any
+/// request came: the check is left out instead (the model's requests then take the room as
+/// they always did, unchecked). Plainly free: the weights and an eighth more and 1 GiB on a
+/// card with its own memory, 2 GiB on unified memory. A streamed checkpoint is left out too:
+/// its steps read their experts from storage, on a model too large to have been measured
+/// here. `OXINFER_GPU_CHECK_TRACE` says when a check is left out.
+pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -> bool {
+    if !b.name().starts_with("cuda") {
+        return true;
+    }
+    let trace = |why: String| {
+        if std::env::var_os("OXINFER_GPU_CHECK_TRACE").is_some() {
+            eprintln!("[device self-check: left out, {why}]");
+        }
+    };
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if crate::cuda::plan_room_denied() {
+        trace("the device has no room (set_plan_room)".into());
+        return false;
+    }
+    if streamed {
+        trace("the checkpoint is streamed from storage".into());
+        return false;
+    }
+    let Some((free, _)) = b.device_memory() else { return true };
+    let need = if b.prefers_mapped_weights() {
+        2 << 30
+    } else {
+        weights + weights / 8 + (1 << 30)
+    };
+    if free < need {
+        trace(format!(
+            "{:.1} GiB free on the device where its steps may take {:.1}",
+            free as f64 / (1u64 << 30) as f64,
+            need as f64 / (1u64 << 30) as f64
+        ));
+        return false;
+    }
+    true
+}
+
+/// A load's rows for [`at_load`] on a model held directly (the CLI's): `ids` are [`PROMPT`]'s
+/// (None under four tokens), compared as the active backend's loads compare them
+/// ([`load_steps`]).
+pub fn load_rows<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize) -> Option<Vec<Diff>> {
+    if ids.len() < 4 {
+        return None;
+    }
+    let b = crate::gpu::active()?;
+    Some(match load_steps(b.name()) {
+        Some(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
+        None => compare(model, ids, chunk, 2),
+    })
 }
 
 /// A sentence every tokenizer splits into a few tokens: the load check's prompt (its last two
