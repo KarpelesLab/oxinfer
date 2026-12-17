@@ -6935,6 +6935,58 @@ the machine.
   Gemma 4 26B-A4B and Qwen3-8B (not on the machine), sessions of
   thousands of tokens, more than 8 requests.
 
+#### Which configurations put Qwen3.8-27B's rows at 15 to 22 tok/s (December 17)
+
+Qwen3.8-27B had been seen at 15 to 22 tok/s for all its concurrent requests together on a DGX
+Spark, against 86 for the figures above. Every switch that could account for it was run on
+the same machine and build (`rows_bench`, 6 steps, `--profile ci`; ms a step turned into tok/s
+of the rows together, at 1 / 2 / 4 / 8 rows):
+
+| configuration | UD-Q4_K_M | UD-Q3_K_XL |
+|---|---|---|
+| default | 14.1 / 26.9 / 50.7 / **86.0** | 15.4 / 30.5 / 51.1 / **81.5** |
+| `OXINFER_CUDA_GRAPH=0` (no graphs) | 14.0 / 26.4 / 49.0 / 85.4 | |
+| `batch_fast=1` / `OXINFER_CUDA_MULTI_FAST=1` | 14.4 / 27.2 / 50.8 / 87.8 | |
+| sessions of 2,000 tokens (`OXINFER_ROWS_CTX=2000`) | 14.1 / 25.7 / 46.8 / 76.5 | |
+| `OXINFER_CUDA_MVQ_REST=0` (Q3_K, IQ3, IQ2, Q2_K on f32 matvecs) | 14.3 / 26.1 / 46.0 / 73.4 | 16.2 / 23.1 / 29.4 / 34.1 |
+| `OXINFER_CUDA_MVQT_MORE=0` (no sweep for Q5_K, IQ4_XS and the rest) | 14.4 / 18.1 / 20.6 / **22.0** | 16.2 / 24.6 / 31.0 / 35.2 |
+| `OXINFER_CUDA_MVQ_MORE=0` (Q5_K, IQ4_XS on f32 matvecs) | 13.2 / 16.7 / 19.4 / **20.9** | 16.1 / 23.2 / 29.0 / 32.7 |
+| `OXINFER_CUDA_MVQT=0` (no sweeps at all) | 14.4 / 15.8 / 16.5 / **16.9** | |
+| `OXINFER_CUDA_MVQ=0` (no int8 matvecs) | 13.2 / 14.4 / 15.4 / **15.8** | 15.7 / 17.5 / 18.6 / **19.2** |
+| `gpu_exact=1` (`OXINFER_METAL_MMA=0`: every matvec in floats) | 13.2 / 14.5 / 15.4 / **15.8** | 15.7 / 17.1 / 18.3 / **19.1** |
+
+So the band is a step whose matrices are read once per token, and nothing else gives it: not
+the quantization (both files are at 81 to 86 by default, every format of theirs has a sweep),
+not graphs, not the fast rows, not long sessions, not a tensor off the swept path (the trace of
+a default 8-row step has no `matvec-ggml` launch left). Three ways to be there:
+
+- a build from before this round's sweeps of Q5_K and IQ4_XS (67% of UD-Q4_K_M) with
+  `batch_fast=0`: the 14.0 / 16.9 / 18.9 / 19.7 measured on December 16, which is where the
+  figure came from;
+- exact mode (`gpu_exact=1`, `--gpu-exact`): the int8 matvecs are off, so are their sweeps.
+  An 8-row step is then 509 ms of which 495 ms are 378 f32 matvec launches
+  (`OXINFER_CUDA_DECODE_TRACE=2`). The f32 sweep does not help (`OXINFER_CUDA_MVFT=1`: 13.1 /
+  13.9 / 15.0 / 15.4, the formats with a lane per block of 32 are read once per token in it
+  too). That is the documented price of exact mode, not a fault: the same mode decodes one
+  request at 13.2 tok/s against 14.1;
+- one of the switches above set in the environment of the server.
+
+**More than 8 rows ran one by one.** One thing in the same band was a fault: a batched step of
+more than 8 sessions (`max_batch` above 8, or a caller's own `forward_batch`) found no plan for
+its rows and ran every session alone, so 16 rows cost 16 one-token steps: 1,157.8 ms a step,
+13.8 tok/s in all, "0 of 18 steps as rows". Such a step is now split evenly into steps of at
+most 8 rows (`qwen_batch.rs`, and `model_gpu.rs` for the Gemma family):
+
+| rows | 8 | 9 | 12 | 16 |
+|---|---|---|---|---|
+| before, ms a step (tok/s) | 93.0 (86.0) | | | 1,157.8 (13.8) |
+| after | 93.4 (85.7) | 160.6 (56.0) | 169.4 (70.8) | 184.6 (86.7) |
+
+`ROWS_CHECK=1`, 6 steps: 0 of 96 tokens at 12 rows and 0 of 128 at 16 differ from their
+one-token steps, largest logit difference 0. A ninth row is a second read of the weights, so 9
+requests are slower in all than 8 (56 against 86): `max_batch=8` stays the default. Not run:
+the same through the server, and with the DSpark draft.
+
 #### Routed experts in Q2_K, Q3_K, IQ4_NL and Q4_0 (December 17)
 
 The four formats whose dense matrices moved to the int8 matvec in the round above still ran
