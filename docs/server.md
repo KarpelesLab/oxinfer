@@ -413,6 +413,12 @@ The requests of a model share its device in turns (`src/batch.rs`):
 - **Prompts are read in chunks** (the prefill chunk, 1024 tokens on the GPU) and between two
   chunks the other requests run, so a long prompt does not stall the replies being decoded; when
   several prompts wait they take chunks in turn, first come first served.
+- **Requests that come together share what they can**: the prompts' last tokens are rows
+  of one step, and what several waiting requests start with (a system prompt, a whole
+  prompt) is read once and restored by the others, each reply still the one its request
+  gets alone: [requests that come together](#requests-that-come-together) (24 requests
+  with one system prompt of 1,940 tokens on a DGX Spark: the last first token after 12 s
+  for 170, 49.7 tok/s in all for 8.8).
 - **Plain decode steps are batched**: the next tokens of every request decoding at that moment run
   as one pass (`TextLm::forward_batch`; on Metal and CUDA one multi-token plan step whose rows
   are the sessions' tokens, each attending over its own caches at its own position; on the CPU
@@ -1523,6 +1529,118 @@ nor `/health` tells of a fallback, and with a card that stays full all of them d
 Not done: the copy of a session's caches is still sized for the whole context at once
 (powers of two), so a prompt whose copy does not fit runs on the host as a whole rather
 than up to where the card ends.
+
+##### Requests that come together
+
+December 18, a DGX Spark (GB10), Qwen3.8-27B UD-Q4_K_M, `serve --parallel 24 --prompt-cache
+none --model m=FILE,device=cuda,draft=none,lookup=0,mtp=0`: 8, 16 and 24 streamed greedy
+requests of 64 tokens sent at once to a server just started (`tools/bench/serve_burst.py`),
+with prompts of about 130 and about 1,940 tokens that are all different, that share
+everything but the user's last line (a system prompt), or that are one prompt.
+
+Their prompts were read one after the other, and a pass of this model costs a read of its
+weights whatever it holds: 113 ms for the 3 tokens every conversation starts with, 225 ms
+for 125 tokens, 72 ms for the last token (a pass of its own by the rule of the cuts), and
+72 to 110 ms for a decode step of up to 8 rows. A new prompt of 130 tokens is those three
+passes, 0.41 s, a batched step of the running replies went between two prompts, and the
+last of 24 requests had its first token after 12.3 s, whether the 24 prompts were
+different or the same one. What a server does about it now:
+
+- **A prompt's last token is a row.** It is read as a decode step
+  (`generate::prompt_row`): a row of the next batched step of the requests that decode,
+  so 8 requests' last tokens cost one read of the weights and not 8, and the reply goes
+  on in the same steps without taking the turn again. Among the rows that wait, those of
+  first tokens go before the rows of replies that have theirs (`batch::first_step`: with
+  more than 8 requests decoding a first token stood behind every older row, 0.57 s for
+  0.1). The row gives the logits of the head a prompt's own pass ends with, over the
+  step's hidden state (`batch::prompt_head`): the head inside a step is another kernel on a
+  device, and its last bits differ (1 of 24 requests began "Tacking" as a row where it
+  began "The" alone). A request alone on the server reads the token the same way. Not
+  Inkling-2 on a device, whose rows give no hidden states: its prompts keep the pass.
+- **What several waiting requests start with is read once** (`prompt_share=GiB`, default 4
+  and an eighth of the free memory at most; `src/prompt_share.rs`). The request that has
+  the model looks at the prompts of the requests waiting for it; where others start as it
+  does (16 tokens or more, at one of its own cuts: the system prompt, the whole prompt
+  but its last token) it keeps the session's state there in memory, and each of the others
+  restores it in place of reading: 166 MB at 134 tokens, kept in 0.10 to 0.12 s and
+  restored in 0.07 s where the pass took 0.23 to 0.34; 389 MB at 1,920 tokens, kept in 0.24
+  s and restored in 0.10 s where the pass took 2.5 s. A state is freed when the last
+  request waiting for it has taken it. A restored state is the bytes the reader's session
+  held, as a session restored from the prompt cache is, so the reply is the one the
+  request gets alone. Models whose sessions have no snapshot on their device (Qwen4,
+  Inkling-2 on a device) read each prompt themselves.
+- **Short prompts go before a step that waits** (`prompt_burst=MS`, default 250): a batched
+  step that is ready lets the short jobs that wait (256 prompt tokens or fewer left, a
+  restore) go first while its rows have waited less than twice what the last step took,
+  250 ms at most, so that the requests that come together join the steps together. One
+  step went between two prompts before (`prompt_burst=0`).
+
+First token after (min / median / max, seconds) and tokens a second in all, before (master
+of December 17) and after; every reply of every run is the text its request gets alone on
+the build before (288 replies against 96 references made by master's binary):
+
+| prompts | requests | before: first token | tok/s | after: first token | tok/s |
+|---|---|---|---|---|---|
+| all different, 125 to 140 tokens | 8 | 0.43 / 2.37 / 3.89 | 49.7 | 0.44 / 2.32 / 3.73 | 51.2 |
+| | 16 | 0.43 / 4.15 / 7.93 | 52.1 | 0.43 / 4.16 / 7.46 | 53.8 |
+| | 24 | 0.43 / 6.52 / 12.31 | 52.0 | 0.46 / 6.10 / 11.11 | 54.5 |
+| one system prompt, 133 to 135 tokens | 8 | 0.44 / 2.57 / 4.09 | 49.5 | 0.57 / 2.03 / 2.57 | 57.0 |
+| | 16 | 0.45 / 4.37 / 8.18 | 51.1 | 0.56 / 2.99 / 4.52 | 61.1 |
+| | 24 | 0.45 / 6.39 / 12.47 | 51.6 | 0.58 / 4.14 / 6.78 | 61.5 |
+| one prompt, 135 tokens | 8 | 0.43 / 2.56 / 4.03 | 50.7 | 0.60 / 1.61 / 1.61 | 64.6 |
+| | 16 | 0.44 / 4.68 / 8.57 | 51.2 | 0.57 / 2.09 / 2.60 | 68.7 |
+| | 24 | 0.45 / 6.49 / 12.57 | 51.8 | 0.59 / 2.60 / 3.60 | 69.5 |
+| all different, 1,915 to 1,943 tokens | 8 | 2.54 / 31.61 / 53.46 | 8.8 | 2.56 / 31.68 / 53.54 | 8.8 |
+| | 16 | 2.56 / 60.08 / 111.41 | 8.6 | 2.59 / 59.40 / 110.62 | 8.7 |
+| | 24 | 2.54 / 88.03 / 167.80 | 8.8 | 2.55 / 88.05 / 168.26 | 8.7 |
+| one system prompt, 1,941 to 1,943 tokens | 8 | 2.56 / 31.34 / 53.16 | 8.8 | 2.88 / 4.53 / 5.77 | 40.2 |
+| | 16 | 2.56 / 60.72 / 111.35 | 8.8 | 2.90 / 6.14 / 8.97 | 46.9 |
+| | 24 | 2.58 / 89.65 / 169.79 | 8.8 | 2.95 / 7.71 / 12.11 | 49.7 |
+| one prompt, 1,943 tokens | 8 | 2.54 / 31.61 / 53.41 | 8.8 | 2.84 / 4.08 / 4.58 | 45.0 |
+| | 16 | 2.56 / 60.61 / 111.45 | 8.8 | 2.83 / 4.61 / 6.13 | 52.6 |
+| | 24 | 2.55 / 89.74 / 169.67 | 8.8 | 2.87 / 6.15 / 8.20 | 54.1 |
+
+- A request alone: 0.31 to 0.45 s to the first token with the short prompts and 2.5 to 2.6
+  s with the long ones, 12.5 and 8.7 tok/s with the prompt's time, before and after.
+- The request that reads for the others pays for keeping the state: its first token comes
+  0.12 to 0.15 s later with the short prompts and 0.3 to 0.4 s later with the long ones
+  (the min column). No total is lower than before.
+- Without the share (`prompt_share=0`) the shared and identical short prompts are the
+  different ones again (24 requests: 0.44 / 6.13 / 11.30 s, 54.3 tok/s) and the long shared
+  ones the table's left side (8 requests: 2.59 / 31.58 / 53.55 s, 8.7 tok/s).
+- With `prompt_burst=0`, 24 requests: 0.44 / 6.05 / 11.12 s different (the same: a step
+  takes 0.1 s, so the wait ends before a prompt of 0.34 s does), 0.55 / 4.26 / 7.62 s with
+  one system prompt and 0.60 / 3.07 / 5.32 s with one prompt (the last first token 0.8 and
+  1.7 s later than with the default).
+- **Long prompts that are all different gain nothing**, and are the case left. A prompt
+  with more than 256 tokens to read waits while a reply decodes (`decode_share`, above), so
+  24 such requests run one after the other: each reply is written at its lone speed (13.3
+  to 13.5 tok/s each) while the others wait, 8.7 tok/s in all, the last first token after
+  168 s. `decode_share=0` on the same requests: 2.56 / 33.61 / 62.28 s to the first token
+  and 18.7 tok/s in all at 24 (2.57 / 12.99 / 20.78 s and 18.6 at 8), with replies that
+  crawl beside the prompts being read (0.8 to 3.4 tok/s each at 24, 2.6 to 9.5 at 8). The
+  default was left at 90, the rule that a reply waits rather than crawls; a server whose
+  requests come in bursts of long prompts and whose clients want the whole sooner sets
+  `decode_share=0` on the model.
+
+`tests/cuda_prompt_burst.rs` (the tiny Qwen3.5, Gemma and Inkling-2 on a CUDA device: 8
+requests held until all wait, then let go together; each reply's tokens and the bits of
+its log-probabilities are its request's alone on a server and on an engine of its own;
+with the share on, the system prompt is kept once and 6 requests restore; nothing kept
+outlives its waiters; steps have several rows), `prompt_share::tests` and
+`batch::tests::a_first_token_goes_before_older_rows` and
+`a_row_given_with_the_turn_runs_before_the_next_prompt` (the scheduler on a toy model),
+`engine_pool::tests::a_burst_shares_its_prompts_and_matches_alone_qwen` and `_inkling` (the
+same burst on the CPU). `OXINFER_PROMPT_ROW=0` reads every last token as a pass again.
+
+Not done: prompts of different sessions as rows of one pass (a batched prefill). It is what
+would help prompts that share nothing: 24 different prompts of 130 tokens are still 48
+passes one after the other (the 3 tokens every conversation starts with, 0.11 s each time,
+and the rest, 0.23 s), which is the 11 s of the table's third row. The decoders with a
+drafter (`mtp=1`, a DSpark draft) read their prompt's last token as a pass of their own (they
+take the shared states as the others do; not measured with shared prompts). The state kept for the others is a copy in memory, taken
+and restored through the host (0.1 to 0.24 s to keep, 0.07 to 0.1 s to restore): a copy on
+the device was not tried.
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token

@@ -964,6 +964,19 @@ conversation 2 to 5 s on this card, as much as on the Spark and more, and the de
 checkpoints take it away as they do there. The one session moved with the default is an idle
 one that made room for another ([server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)).
 
+**One transfer a checkpoint (December 18).** Reading a checkpoint from the device was 656
+transfers for Mini (the last rows of each of 48 slots' caches, three rows of each of their
+four convolution rings), each issued as the vector it fills was allocated: on a DGX Spark
+0.53 s for a checkpoint of 8 to 15 MB at the start of a conversation, twice in a new
+request's prompt, so a lone request's first token came after 1.57 s where its passes take
+0.35 s. The pieces now go through one buffer on the device and one transfer
+(`DevSess::copy_pieces`; a restore the same way): 0.009 to 0.014 s a checkpoint.
+`OXINFER_INKLING_CKPT_STAGE=0` issues the 656 transfers after every vector is there (0.016
+to 0.060 s), and `OXINFER_GPU_PLAN_DEBUG=1` says what each checkpoint, restore, recorded
+pass and session's buffers took. Through the server, 24 requests at once: first tokens
+after 0.54 / 7.67 / 13.27 s (min / median / max) for 1.63 / 21.75 / 36.60 s, and 69.7 tok/s
+in all for 45.6 ([the table](performance.md#which-configurations-put-qwen38-27bs-rows-at-15-to-22-toks-december-17)).
+
 #### Several conversations in one pass on CUDA
 
 The decode steps of the server's concurrent requests run as one pass of up to 16 rows

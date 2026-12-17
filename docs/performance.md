@@ -7079,7 +7079,11 @@ request in 8 steps of 9 or of 24; nothing runs one request at a time:
   token after 9.5 to 12 s (0.44 s alone). On sessions that already held the same prompts
   (one token to read) the same runs give 78.6 / 75.5 / 79.6 / 80.1 tok/s in all and a last
   first token after 1.1 to 3.6 s. Reading the prompts of requests that arrive together as
-  rows of one pass is not done.
+  rows of one pass is not done; since later that day their last tokens are rows of one
+  step and what they share is read once
+  ([requests that come together](server.md#requests-that-come-together): 24 requests with
+  one system prompt, the last first token after 6.8 s for 12.5, 61.5 tok/s in all for
+  51.6).
 - `max_batch=24` (one batched step for all, split into steps of 8 inside): 171 ms a step at
   9 requests, 179 ms at 12, 293 ms at 24; whole runs 46.0 / 61.1 / 71.5 tok/s in all (the
   first on fresh sessions, the other two on sessions that held their prompts), every reply
@@ -7091,8 +7095,93 @@ request in 8 steps of 9 or of 24; nothing runs one request at a time:
 On the RTX 5080 (Qwen3.5-4B Q4_K_M, `--parallel 24`, sessions that held the prompts): 229
 tok/s alone; 662 / 686 / 732 / 756 tok/s in all at 9 / 12 / 16 / 24 requests (74 to 83, 58 to
 67, 47 to 50 and 33 to 35 each), first tokens after 0.01 to 0.43 s, 954 of 975 steps with 8
-rows, every reply the lone request's; with no model option 673 / 701 / 677 / 631. Not run:
-Qwen4 and Inkling-2 (neither is in the Spark's cache now).
+rows, every reply the lone request's; with no model option 673 / 701 / 677 / 631. Qwen4 and
+Inkling-2 were not in the Spark's cache then: they follow.
+
+**Qwen4 and Inkling-2 through the server, and the drafters past 8 rows on the RTX 5080
+(December 18, later).** The same run with the files copied from the other Spark's cache:
+24 different essay prompts, 128 tokens each, streamed and greedy, each count on a server
+just started (`--parallel 24 --prompt-cache none`), with the prompts' last tokens as
+rows ([requests that come together](server.md#requests-that-come-together)).
+"Each" is a request's tokens a second from its first token to its last; "alone" is one
+request on the same server, with and without its prompt's time. First tokens are min /
+median / max.
+
+DGX Spark, Qwen4-35B-A3B UD-Q4_K_M (unsloth GGUF, 35.2 GB of weights; prompts of 59 to 61
+tokens: 16 tokens every conversation starts with, 67 ms, and the rest, 92 ms):
+
+| drafter (model options) | 9 at once: tok/s in all (each) | 12 | 16 | 24 | first token at 24 | alone |
+|---|---|---|---|---|---|---|
+| none (`draft=none,lookup=0,mtp=0`) | 113.5 (13.3 to 15.7) | 109.6 (9.8 to 11.4) | 116.8 (7.7 to 9.2) | 114.3 (5.1 to 6.0) | 0.20 / 2.99 / 5.52 s | 51.5 (56.0) |
+| MTP (`mtp=1`, the file's own layer) | 109.0 (12.5 to 15.8) | 105.8 (9.0 to 11.4) | 112.0 (7.4 to 9.2) | 108.9 (4.8 to 6.0) | 0.21 / 3.56 / 6.99 s | 55.2 (60.2) |
+
+- 383 of 391 batched steps at 24 requests have 8 rows (379 of 388 with `mtp=1`), 56 to 58
+  ms a step: 8 rows cost 3.2 lone steps.
+- Every reply (62 in each configuration) is the text its prompt gets alone on the server
+  without a drafter. With `mtp=1` the requests decode plainly as rows while another
+  decodes, as Qwen3.8-27B's do; the MTP layer serves the request that is alone (60.2 tok/s
+  for 56.0 on these essays).
+- First tokens at 9 / 12 / 16: 0.19 / 1.11 / 2.04 s, 0.19 / 1.55 / 2.73 s, 0.19 / 2.03 /
+  3.67 s without a drafter; 0.21 / 1.28 / 2.42 s, 0.21 / 1.83 / 3.27 s and 0.22 / 2.41 /
+  4.44 s with `mtp=1`, whose prompts' last tokens are passes of their own.
+
+DGX Spark, Inkling-2 Mini as released (thinkingmachines/Inkling-2-Mini, 20.2 GB, 18.3 GB of
+weights on the device; prompts of 47 to 50 tokens: 12 tokens every conversation starts
+with, 0.12 s, the rest, 0.20 s, and the last token, 0.03 s):
+
+| drafter (model options) | 9 at once: tok/s in all (each) | 12 | 16 | 24 | first token at 24 | alone |
+|---|---|---|---|---|---|---|
+| none (`draft=none,lookup=0,mtp=0`) | 69.0 (8.1 to 10.8) | 69.3 (6.1 to 8.2) | 69.5 (4.8 to 6.2) | 69.7 (3.3 to 4.1) | 0.54 / 7.67 / 13.27 s | 29.8 (33.7) |
+| MTP (`mtp=1`, the release's `mtp.safetensors`) | 68.1 (8.1 to 11.0) | 67.9 (6.2 to 8.3) | 67.9 (4.6 to 6.1) | 68.5 (3.1 to 4.1) | 0.57 / 8.59 / 13.81 s | 28.1 (31.7) |
+| none, before the checkpoints' fix below | 44.8 (5.7 to 10.9) | 44.7 (4.0 to 8.2) | 45.1 (3.1 to 6.2) | 45.6 (2.1 to 4.1) | 1.63 / 21.75 / 36.60 s | 24.0 (34.0) |
+| MTP, before | 39.0 (5.1 to 11.1) | 39.4 (3.6 to 8.4) | 39.6 (2.8 to 6.2) | 39.8 (1.8 to 4.1) | 2.00 / 27.22 / 46.13 s | 23.5 (31.8) |
+
+- 376 of 392 batched steps at 24 requests have 8 rows (378 of 391 with `mtp=1`), 88 ms a
+  step. Every reply, 62 of 62 in each configuration and build, is the text its prompt gets
+  alone without a drafter, and the 24 lone replies of the two builds are the same files.
+- **The first run found a second of each request spent on its checkpoints.** A lone request
+  had its first token after 1.57 s where its three passes take 0.35 s. With
+  `OXINFER_GPU_PLAN_DEBUG=1` (which now says what a session's buffers, a recorded pass and
+  a checkpoint took): "a checkpoint at 12: 7.8 MB read from the device in 0.526 s", and
+  0.532 s for the one at 33, the two a new prompt takes. A checkpoint of a session on the
+  device was 656 transfers (the last rows of 48 slots' caches, three rows of each of their
+  four convolution rings), each issued as the vector it fills was allocated. They now go
+  through one buffer on the device and one transfer (`DevSess::copy_pieces`, a restore the
+  same way): 0.009 to 0.014 s a checkpoint, a request of 30 prompt tokens and 4 of reply
+  0.51 s for 1.57 on a new session and 0.34 s for 0.90 on a session that held its start.
+  The same 656 transfers issued after every vector is there
+  (`OXINFER_INKLING_CKPT_STAGE=0`) take 0.016 to 0.060 s.
+- The first tokens that remain are the prompts read one after the other, 0.35 s each: on a
+  device Inkling-2 keeps a pass of its own for a prompt's last token (its rows give no
+  hidden states for the prompt's head) and its sessions have no snapshot to share.
+- Alone, the MTP head gave these essays nothing (31.7 tok/s for 33.7).
+
+RTX 5080 (16 GB, 1.9 GB of it another process's), the same 24 essays (prompts of 47 to 50
+tokens), `--profile ci`:
+
+| model, drafter (model options) | 9 at once: tok/s in all (each) | 12 | 16 | 24 | first token at 24 | alone |
+|---|---|---|---|---|---|---|
+| Qwen/Qwen3.5-4B (`quant=q4`), none (`draft=none,lookup=0,mtp=0`) | 420.3 (51.5 to 57.4) | 422.6 (36.6 to 47.8) | 430.5 (28.8 to 33.7) | 433.3 (19.5 to 22.7) | 0.05 / 0.77 / 1.44 s | 176.4 (190.2) |
+| Qwen/Qwen3.5-4B, MTP (`mtp=1`, the release's `mtp.*`) | 403.0 (49.1 to 60.4) | 402.8 (36.1 to 45.4) | 411.1 (27.5 to 33.4) | 416.6 (18.8 to 22.8) | 0.06 / 0.95 / 1.78 s | 177.1 (192.2) |
+| Inkling-2-Mini UD-IQ2_XXS (unsloth GGUF, 8.5 GB), none | 174.9 (21.5 to 28.4) | 173.6 (16.3 to 21.4) | 165.4 (14.0 to 49.0) | 167.7 (11.2 to 22.8) | 0.43 / 8.55 / 12.55 s | 93.7 (112.7) |
+| Inkling-2-Mini, DSpark (`draft=dspark-Inkling-2-Mini-Q8_0.gguf`) | 169.8 (21.4 to 29.7) | 170.2 (15.4 to 22.0) | 162.2 (13.8 to 46.8) | 164.9 (11.4 to 22.6) | 0.46 / 8.65 / 13.01 s | 82.2 (95.5) |
+
+- Past 8 requests the steps are steps of 8 rows with either drafter: 382 of 391 at 24
+  requests for Qwen3.5-4B without a drafter and 379 of 389 with `mtp=1`; 367 of 394 for
+  Inkling-2 Mini and 374 of 396 with its DSpark draft. No request ran on the host
+  (`host_fallbacks` 0).
+- Every reply, 62 of 62 in each of the four configurations, is the text its prompt gets
+  alone on the server without a drafter.
+- With a drafter the totals are 2 to 5% under the plain server's and the first tokens a
+  little later (Qwen3.5-4B at 24: 0.95 s in the middle for 0.77): the requests decode
+  plainly as rows either way, and a decoder with a drafter reads its prompt's last token as
+  a pass of its own where the plain one's is a row. Alone, the MTP layer gave these essays
+  nothing on this card (192.2 tok/s for 190.2) and the DSpark draft cost Inkling-2 Mini 15%
+  (95.5 for 112.7).
+- Inkling-2 Mini's sessions live on the card, which holds 12 of them beside the weights
+  (the run of 16 ends with 109 steps of 4 rows): from the 13th on a request waits for a
+  place, so the first tokens at 16 and 24 requests are those of a second round (0.43 /
+  2.51 / 9.78 s at 16; 0.42 / 1.78 / 2.80 s at 12, 0.43 / 1.32 / 2.07 s at 9).
 
 #### Routed experts in Q2_K, Q3_K, IQ4_NL and Q4_0 (December 17)
 
