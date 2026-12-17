@@ -4892,7 +4892,35 @@ impl DevEngine for InkMetal {
             .map(|r| (r.0, r.1))
     }
 
-    fn run(&self, m: &Inkling2Model, sess: &mut Inkling2Session, x: &[f32], t: usize, mut want: DevWant) -> bool {
+    fn run(&self, m: &Inkling2Model, sess: &mut Inkling2Session, x: &[f32], t: usize, want: DevWant) -> bool {
+        self.run_once(m, sess, x, t, want, true)
+    }
+}
+
+impl InkMetal {
+    /// [`DevEngine::run`]. A pass the device fails ends in one of two ways, never with a
+    /// state or a reply the failure shows in (`tests/metal_families.rs`: every command buffer
+    /// of a request failed in turn and in sets, each run the clean run bit for bit or the
+    /// named error):
+    ///
+    /// - it runs again on the device, once, and is then the pass that did not fail, bit for
+    ///   bit: what a pass writes is read by position and the session's position has not
+    ///   moved, so a second run finds the rows of the positions before it where the first
+    ///   did, as long as the pass did not write over them (a pass of up to [`ROLLBACK`]
+    ///   tokens: the rings keep that many rows beyond what a token reads). A longer prompt
+    ///   pass of a session that held nothing has only overwritten the rows of zeros before
+    ///   its first token: the device's copy is made anew and the whole pass runs again
+    ///   (`again`);
+    /// - failing a second time, or a long prompt pass in a conversation the session holds
+    ///   (the ring rows it wrote over are lost), the request ends with the named error
+    ///   ([`crate::gpu::pass_lost`]).
+    ///
+    /// The pass does not go to the CPU: its rounding is not the device's, the tokens after it
+    /// would be read from keys and values of two kinds, and at a near tie the reply would be
+    /// another (measured on the tiny model with three conversations decoded together: 5 of
+    /// 26 sets of failed buffers gave other tokens, each within 0.09 of the CPU's
+    /// log-probabilities of its own tokens).
+    fn run_once(&self, m: &Inkling2Model, sess: &mut Inkling2Session, x: &[f32], t: usize, mut want: DevWant, again: bool) -> bool {
         let h = self.h;
         if t == 0 || x.len() != t * h || (t > MAX_T && self.pfa.is_none()) {
             return false;
@@ -4902,7 +4930,7 @@ impl DevEngine for InkMetal {
         if capture.len() > arena.b.nf {
             return false;
         }
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         if sess.dev.is_none() && !self.upload(m, sess) {
             sess.dev = None;
             return false;
@@ -4983,24 +5011,26 @@ impl DevEngine for InkMetal {
                     .0
                 }
             };
-            // A piece of the decode kernels (up to `MAX_T` tokens) that the device failed
-            // runs again there, once: what it wrote is read by position and the rows before
-            // it are still in the rings, so the second run is the pass that did not fail, bit
-            // for bit (`tests/metal_families.rs`). Failing again, or a piece of the prompt
-            // kernels (run a second time it does not give the first run's states: measured,
-            // a reply 3.4 from the CPU's log-probabilities of its own tokens): the caller's
-            // (the host's pass, or the request ends).
-            let ok = piece() || (n <= MAX_T && piece());
+            // (A second time where the rows before the pass are still in the rings.)
+            let ok = piece() || ((n <= MAX_T || t0 + n <= ROLLBACK) && piece());
             if !ok {
-                self.pass_failed(pos0, t0 + n);
                 for o in [hidden.as_deref_mut(), feats.as_deref_mut(), want.logits.as_mut().map(|l| &mut *l.0)] {
                     o.into_iter().for_each(Vec::clear);
                 }
                 if pos0 == 0 {
-                    // (Nothing of it is the session's: see `pass_failed`.)
+                    // (Nothing of it is the session's: the host's copy is as new.)
                     sess.dev = None;
                 }
-                return false;
+                if pos0 == 0 && t0 + n > ROLLBACK && again {
+                    drop(guard);
+                    let want = DevWant {
+                        hidden,
+                        logits: want.logits,
+                        capture: feats.map(|f| (capture, f)),
+                    };
+                    return self.run_once(m, sess, x, t, want, false);
+                }
+                self.pass_failed(pos0, t0 + n);
             }
             unsafe {
                 if let Some(hs) = hidden.as_deref_mut() {
@@ -5029,14 +5059,10 @@ impl DevEngine for InkMetal {
                     };
                     // (It reads the arena's hidden states alone: again, once.)
                     if !(head() || head()) {
-                        self.pass_failed(pos0, t0 + n);
-                        for o in [hidden.as_deref_mut(), feats.as_deref_mut(), Some(&mut **l)] {
-                            o.into_iter().for_each(Vec::clear);
-                        }
                         if pos0 == 0 {
                             sess.dev = None;
                         }
-                        return false;
+                        self.pass_failed(pos0, t0 + n);
                     }
                     // SAFETY: the head's pass has completed; the arena holds `MAX_T` capped rows.
                     l.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(c.b.capped), nr * self.unpadded) });
@@ -5064,25 +5090,21 @@ impl DevEngine for InkMetal {
 }
 
 impl InkMetal {
-    /// After a command buffer of a pass came back in error, and again when run a second time
-    /// where it is (`written`: the tokens the pass had started on, from the session's
-    /// position `pos0`). The device's caches and rings are read by position and the
-    /// session's own position has not moved, so everything the pass wrote is forgotten as
-    /// [`DevSession::truncate`] forgets it, as long as the rows of the positions before it
-    /// are still in the rings: up to [`ROLLBACK`] tokens. The caller then returns as for a
-    /// pass the device does not take, and the pass runs again from the session as it was. A
-    /// longer pass (a prompt's) has overwritten ring rows the session would go back to: at
-    /// the start of a session those are the rows of zeros before its first token, and the
-    /// caller drops the device's copy, which holds nothing of the session yet (the host's is
-    /// as new); after a conversation the session holds they are lost, and the request ends
-    /// ([`crate::gpu::pass_lost`]).
-    fn pass_failed(&self, pos0: usize, written: usize) {
+    /// After a pass failed where it cannot run again as the pass that did not fail
+    /// ([`Self::run_once`]: a second time on the device, or a prompt pass of `written` tokens,
+    /// more than [`ROLLBACK`], from position `pos0` of a conversation the session holds): the
+    /// request ends ([`crate::gpu::pass_lost`]).
+    fn pass_failed(&self, pos0: usize, written: usize) -> ! {
         if written > ROLLBACK && pos0 > 0 {
             crate::gpu::pass_lost(&format!(
                 "the {written} tokens of the prompt pass it was in are more than the {ROLLBACK} positions an Inkling-2 \
                  session goes back on the device"
             ));
         }
+        crate::gpu::pass_lost(&format!(
+            "the pass of an Inkling-2 session at position {pos0} failed a second time when run again (a pass on the CPU \
+             would not round as the device's do)"
+        ));
     }
 
     /// [`DevEngine::run_rows`]: a pass of one token for each session (`x`: `[rows, hidden]`), its
@@ -5157,8 +5179,9 @@ impl InkMetal {
         let ok = pass() || pass();
         drop(rows);
         if !ok {
-            // (Each session is where it was: a row wrote its own position and nothing before.)
-            self.pass_failed(1, 1);
+            // (Each session is where it was: a row wrote its own position and nothing before.
+            // The caller runs each session's token as a pass of its own, which is its row of
+            // this pass bit for bit.)
             return None;
         }
         let mut logits = unsafe { std::slice::from_raw_parts(base.add(c.b.capped), n * self.unpadded) }.to_vec();
