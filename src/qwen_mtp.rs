@@ -969,6 +969,9 @@ pub struct DraftCosts {
     pub prior: crate::spec_cost::CostPrior,
     /// Plain rounds (no draft) in a row.
     pub plain_run: usize,
+    /// The plain step's cost, `round_secs[0]`: a median, and measured again now and then
+    /// while every round drafts.
+    plain: crate::spec_cost::PlainCost,
     /// `round_secs[k]`: moving average of a round's wall time (drafting, verification, rewind)
     /// with `k` drafts, and how many rounds it saw.
     pub round_secs: Vec<(f64, usize)>,
@@ -1009,11 +1012,15 @@ impl DraftCosts {
             self.round_secs.resize(k + 1, (0.0, 0));
         }
         let (t, n) = self.round_secs[k];
-        self.round_secs[k] = (ema(t, n, secs), n + 1);
         if k == 0 {
+            // (A median: one step that something held up does not price plain decoding out,
+            // see [`crate::spec_cost::PlainCost`].)
+            self.round_secs[0] = (self.plain.push(secs), n + 1);
             self.plain_run += 1;
             return;
         }
+        self.round_secs[k] = (ema(t, n, secs), n + 1);
+        self.plain.drafted();
         self.plain_run = 0;
         if let Some(s) = step_secs {
             self.step_secs = if self.step_secs > 0.0 { 0.7 * self.step_secs + 0.3 * s } else { s };
@@ -1074,6 +1081,11 @@ impl DraftCosts {
                 best
             });
         };
+        // The plain step measured again: every so many rounds with drafts in a row, and at
+        // once when such a step was not near what the policy holds.
+        if self.plain.due() || self.plain.recheck() {
+            return Some(0);
+        }
         let rate = |k: usize| self.round_time(k).map_or(0.0, |t| self.expected_tokens(k) / t);
         if rate(best) * plain >= 1.0 {
             // One round in 8 drafts one more, so that the next length stays measured; one in 32
@@ -1213,12 +1225,12 @@ impl<'m> MtpDecoder<'m> {
             mtp,
             sess: model.new_session(),
             msess: mtp.new_session(&model.cfg),
+            k_cur: Self::first_k(&opts),
+            stats: Self::first_stats(&opts),
             opts,
             pend_h: Vec::new(),
             pend_t: Vec::new(),
             next: None,
-            k_cur: Self::first_k(&opts),
-            stats: Self::first_stats(&opts),
             lookup: None,
             marks: Vec::new(),
             stale: None,
@@ -1226,18 +1238,6 @@ impl<'m> MtpDecoder<'m> {
         }
     }
 
-    /// Whether the decoder still drafts: false after a [plain turn](Self::plain_turn) it could
-    /// not go back over, when the replies of this cache are decoded with plain steps.
-    pub fn drafting(&self) -> bool {
-        !self.off
-    }
-
-    /// Starts a reply decoded without the layer, right after a prefill or between two rounds
-    /// (plain steps on [`Self::sess`] by the caller: what the server's concurrent requests run,
-    /// batched, see [`crate::batch`]); [`Self::end_plain_turn`] gives the tokens it ran. The
-    /// position it starts at.
-    ///
-    /// The layer needs the main model's hidden state of every position, which plain steps do
     /// Starts over as [`Self::new`] with the decoder's own options does, the main session
     /// renewed in its buffers ([`QwenModel::renew_session`]) instead of made anew: a new
     /// conversation of the same engine. The lookup drafter is left to the caller.
@@ -1291,6 +1291,18 @@ impl<'m> MtpDecoder<'m> {
         }
     }
 
+    /// Whether the decoder still drafts: false after a [plain turn](Self::plain_turn) it could
+    /// not go back over, when the replies of this cache are decoded with plain steps.
+    pub fn drafting(&self) -> bool {
+        !self.off
+    }
+
+    /// Starts a reply decoded without the layer, right after a prefill or between two rounds
+    /// (plain steps on [`Self::sess`] by the caller: what the server's concurrent requests run,
+    /// batched, see [`crate::batch`]); [`Self::end_plain_turn`] gives the tokens it ran. The
+    /// position it starts at.
+    ///
+    /// The layer needs the main model's hidden state of every position, which plain steps do
     /// not give: the next prefill goes back to this position and runs the reply's tokens
     /// again (a session that can be cut back; one with recurrent layers or Qwen4-Exp's state
     /// through a checkpoint taken here, at most `max_cps` kept). A session that can do neither

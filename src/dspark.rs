@@ -3740,6 +3740,9 @@ pub struct Adaptive {
     pub hint: bool,
     /// The last draft round's tokens and seconds (its draft pass and verification).
     last: (f64, f64),
+    /// The plain step's cost, `verify[0]`: a median, and measured again now and then while
+    /// every round drafts ([`crate::spec_cost::PlainCost`]).
+    plain: crate::spec_cost::PlainCost,
 }
 
 impl Default for Adaptive {
@@ -3756,6 +3759,7 @@ impl Default for Adaptive {
             prior: crate::spec_cost::CostPrior::default(),
             hint: false,
             last: (0.0, 0.0),
+            plain: crate::spec_cost::PlainCost::default(),
         }
     }
 }
@@ -3812,11 +3816,13 @@ impl Adaptive {
             0 => self.verify_time(verified).map_or(verify, |e| e.min(verify)),
             _ => verify,
         };
-        Self::ema(&mut self.verify[verified], priced);
         if probs.is_empty() {
-            self.plain_run += 1;
+            // A plain step (no draft pass, so nothing verified).
+            self.record_plain(verify);
             return;
         }
+        Self::ema(&mut self.verify[verified], priced);
+        self.plain.drafted();
         Self::ema(&mut self.draft, draft);
         self.hint = false;
         if self.draft_k.len() <= probs.len() {
@@ -3873,7 +3879,8 @@ impl Adaptive {
         if self.verify.is_empty() {
             self.verify.push((0.0, 0));
         }
-        Self::ema(&mut self.verify[0], secs);
+        // (A median: one step that something held up does not price plain decoding out.)
+        self.verify[0] = (self.plain.push(secs), self.verify[0].1 + 1);
         self.plain_run += 1;
     }
 
@@ -3900,6 +3907,12 @@ impl Adaptive {
         };
         if self.draft.1 < 2 {
             return k_max.min(Self::PROBE_K);
+        }
+        // The plain step measured again: every so many draft rounds in a row (none is run
+        // while every round drafts, and a cost from before the machine's load changed would
+        // stay), and at once when such a step was not near what the policy holds.
+        if self.plain.due() || self.plain.recheck() {
+            return 0;
         }
         // The time a draft round takes beyond the plain time of the tokens it gives (less the
         // margin).

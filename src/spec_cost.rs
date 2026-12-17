@@ -222,6 +222,88 @@ impl CostPrior {
     }
 }
 
+/// The recent cost of a plain one-token step, which a policy holds its draft rounds against:
+/// the median of the last [`PlainCost::WINDOW`] samples (the lower of the two middle ones of
+/// an even number, so that of the first two, of which one may have built a plan, the faster
+/// counts).
+///
+/// A moving average is the wrong estimate here. A step that another process held up once (an
+/// M3 Ultra beside its cluster server: one step of 97 ms among steps of 10) moved an average
+/// of weight 0.2 from 10 to 28 ms, draft rounds at 14 ms a token then won against it, and
+/// since a policy that drafts every round runs no plain step, nothing measured it again: 650
+/// rounds to the end of the session at 84 tok/s, where plain decoding gave 106. One sample
+/// does not move a median; three in a row do, which a machine that has become slower gives.
+/// A policy that drafts round after round also takes a plain step every
+/// [`PlainCost::EVERY`] rounds ([`PlainCost::due`]), and two more at once when that one is
+/// not near the estimate ([`PlainCost::recheck`]), so that an estimate from before the
+/// machine's load changed does not stay.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct PlainCost {
+    last: [f64; Self::WINDOW],
+    n: usize,
+    /// Rounds with drafts since the last sample.
+    draft_run: usize,
+    /// Plain steps still to take at once ([`PlainCost::recheck`]).
+    again: usize,
+}
+
+impl PlainCost {
+    pub const WINDOW: usize = 5;
+    /// Rounds with drafts in a row before a plain step is taken to measure it again: at a
+    /// third faster than plain steps, such a step costs a drafter 0.4% of its rate.
+    pub const EVERY: usize = 64;
+    /// How far from the estimate a sample taken after rounds with drafts may be before more
+    /// are taken at once.
+    const NEAR: f64 = 1.25;
+
+    /// Records a plain step of `secs`; the estimate after it.
+    pub fn push(&mut self, secs: f64) -> f64 {
+        // A sample after rounds with drafts that is not near the estimate: two more at once,
+        // which with it decide a median of five.
+        let far = self.get().is_some_and(|e| secs > e * Self::NEAR || secs * Self::NEAR < e);
+        self.again = if self.draft_run > 0 && self.n >= 2 && far {
+            Self::WINDOW / 2
+        } else {
+            self.again.saturating_sub(1)
+        };
+        self.draft_run = 0;
+        self.last[self.n % Self::WINDOW] = secs;
+        self.n += 1;
+        self.get().unwrap_or(secs)
+    }
+
+    /// Records a round with drafts.
+    pub fn drafted(&mut self) {
+        self.draft_run += 1;
+    }
+
+    /// The estimate; None before the first sample.
+    pub fn get(&self) -> Option<f64> {
+        let m = self.n.min(Self::WINDOW);
+        let mut v = self.last;
+        v[..m].sort_by(f64::total_cmp);
+        (m > 0).then(|| v[(m - 1) / 2])
+    }
+
+    /// Samples so far.
+    pub fn samples(&self) -> usize {
+        self.n
+    }
+
+    /// Whether a policy that would draft takes a plain step instead: every
+    /// [`PlainCost::EVERY`] rounds with drafts in a row.
+    pub fn due(&self) -> bool {
+        self.draft_run >= Self::EVERY
+    }
+
+    /// Whether the next round is a plain step whatever the rates say: the sample taken after
+    /// rounds with drafts was not near the estimate.
+    pub fn recheck(&self) -> bool {
+        self.again > 0
+    }
+}
+
 /// A decayed acceptance count per draft position: `(accepted, verified)` of the drafts at each
 /// position that were verified after the ones before them were accepted.
 #[derive(Clone, Debug, Default)]
@@ -418,6 +500,43 @@ mod tests {
         assert_eq!(p.verify_time(&m, 7), Some(40.0));
         let v9 = p.verify_time(&m[..8], 9).unwrap();
         assert!((v9 - 40.0 * p.ratio(10) / p.ratio(8)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_plain_step_held_up_once_does_not_move_its_cost() {
+        let mut p = PlainCost::default();
+        assert_eq!(p.get(), None);
+        // The first of two built a plan: the faster one counts.
+        assert_eq!(p.push(0.030), 0.030);
+        assert_eq!(p.push(0.010), 0.010);
+        for _ in 0..6 {
+            p.push(0.010);
+        }
+        // One step held up, then two: the estimate stays; a third moves it.
+        assert_eq!(p.push(0.097), 0.010);
+        assert_eq!(p.push(0.010), 0.010);
+        assert_eq!(p.push(0.050), 0.010);
+        assert_eq!(p.push(0.050), 0.050);
+        // After rounds with drafts a plain step is due, and one that is not near the estimate
+        // asks for two more at once.
+        for _ in 0..5 {
+            p.push(0.010);
+        }
+        assert!(!p.due() && !p.recheck());
+        for _ in 0..PlainCost::EVERY {
+            assert!(!p.due());
+            p.drafted();
+        }
+        assert!(p.due());
+        assert_eq!(p.push(0.0105), 0.010);
+        assert!(!p.due() && !p.recheck());
+        p.drafted();
+        assert_eq!(p.push(0.020), 0.010);
+        assert!(p.recheck());
+        assert_eq!(p.push(0.020), 0.0105);
+        assert!(p.recheck());
+        assert_eq!(p.push(0.020), 0.020);
+        assert!(!p.recheck());
     }
 
     #[test]
