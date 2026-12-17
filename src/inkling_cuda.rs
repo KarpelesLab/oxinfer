@@ -152,9 +152,22 @@ const RESERVE: usize = 1 << 30;
 const SESS_RESERVE: usize = 256 << 20;
 
 fn debug(why: &str) {
-    if std::env::var("OXINFER_GPU_PLAN_DEBUG").is_ok_and(|v| v != "0") {
+    if debugging() {
         eprintln!("[inkling cuda: {why}]");
     }
+}
+
+/// `OXINFER_GPU_PLAN_DEBUG=1`.
+fn debugging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_GPU_PLAN_DEBUG").is_ok_and(|v| v != "0"))
+}
+
+/// Seconds since the first call, for the debug lines that say when (what a request's time
+/// went to between its passes: a session's buffers, its checkpoints).
+fn stamp() -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 /// A weight matrix as the kernels take it (`W`).
@@ -683,6 +696,83 @@ impl DevSess {
         let mut d = 0u64;
         (unsafe { x.cuMemAlloc_v2(&mut d, bytes.max(256)) } == 0).then_some(d)
     }
+    /// Copies `pieces` (host address, device address, bytes) from the device to the host
+    /// (`down`) or from the host to the device, and waits for them; 0 when every call
+    /// succeeded. The pieces go through one buffer on the device and one transfer. A
+    /// checkpoint is 656 pieces for Inkling-2 Mini (the last rows of 48 slots' caches, three
+    /// rows of each of their four convolution rings), 8 to 15 MB at the start of a
+    /// conversation. On a DGX Spark, read with a transfer for each piece as its vector was
+    /// allocated, a checkpoint took 0.53 s, twice in a new request's prompt; the same
+    /// transfers after every vector is there take 0.02 to 0.06 s (what happens here when
+    /// the device has no room for the buffer, and with `OXINFER_INKLING_CKPT_STAGE=0`), and
+    /// through the buffer 0.01 s.
+    ///
+    /// The caller holds every piece's host memory for the call, exclusively when `down`.
+    fn copy_pieces(&self, pieces: &[(usize, u64, usize)], down: bool) -> c_int {
+        let null = std::ptr::null_mut();
+        let total: usize = pieces.iter().map(|p| p.2).sum();
+        if total == 0 {
+            return 0;
+        }
+        let mut rc = 0;
+        let stage = if pieces.len() > 8 && staged_copies() {
+            DevSess::alloc(&self.x, total)
+        } else {
+            None
+        };
+        let Some(stage) = stage else {
+            for &(host, dev, n) in pieces {
+                // SAFETY: `n` bytes at `host` are the caller's, and `n` bytes at `dev` inside a
+                // buffer of the session.
+                rc |= unsafe {
+                    if down {
+                        self.x.cuMemcpyDtoHAsync_v2(host as *mut c_void, dev, n, null)
+                    } else {
+                        self.x.cuMemcpyHtoDAsync_v2(dev, host as *const c_void, n, null)
+                    }
+                };
+            }
+            // (The copies went to the default stream, which the engine's own does not wait for.)
+            return rc | unsafe { self.x.cuStreamSynchronize(null) };
+        };
+        let mut buf = vec![0u8; total];
+        crate::cuda::touch_before_download(&mut buf);
+        let mut at = 0;
+        if down {
+            for &(_, dev, n) in pieces {
+                rc |= unsafe { self.x.cuMemcpyDtoDAsync_v2(stage + at as u64, dev, n, null) };
+                at += n;
+            }
+            // SAFETY: `total` bytes of `buf`, from the `total` bytes of `stage`.
+            rc |= unsafe { self.x.cuMemcpyDtoHAsync_v2(buf.as_mut_ptr() as *mut c_void, stage, total, null) };
+            rc |= unsafe { self.x.cuStreamSynchronize(null) };
+            if rc == 0 {
+                at = 0;
+                for &(host, _, n) in pieces {
+                    // SAFETY: `n` bytes at `host` are the caller's own, apart from `buf`.
+                    unsafe { std::ptr::copy_nonoverlapping(buf[at..].as_ptr(), host as *mut u8, n) };
+                    at += n;
+                }
+            }
+        } else {
+            for &(host, _, n) in pieces {
+                // SAFETY: `n` bytes at `host` are the caller's, apart from `buf`.
+                unsafe { std::ptr::copy_nonoverlapping(host as *const u8, buf[at..].as_mut_ptr(), n) };
+                at += n;
+            }
+            // SAFETY: `total` bytes of `buf` into the `total` bytes of `stage`.
+            rc |= unsafe { self.x.cuMemcpyHtoDAsync_v2(stage, buf.as_ptr() as *const c_void, total, null) };
+            at = 0;
+            for &(_, dev, n) in pieces {
+                rc |= unsafe { self.x.cuMemcpyDtoDAsync_v2(dev, stage + at as u64, n, null) };
+                at += n;
+            }
+            rc |= unsafe { self.x.cuStreamSynchronize(null) };
+        }
+        unsafe { self.x.cuMemFree_v2(stage) };
+        rc
+    }
+
     fn bytes_of(&self, s: &Slot) -> usize {
         let per = match self.fmt {
             0 => 4.0,
@@ -745,6 +835,7 @@ static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 
 impl Drop for DevSess {
     fn drop(&mut self) {
+        let t_drop = std::time::Instant::now();
         // (Sessions kept on the host for want of device memory may try the device again.)
         crate::inkling::DEV_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -760,6 +851,13 @@ impl Drop for DevSess {
                     unsafe { self.x.cuMemFree_v2(p) };
                 }
             }
+        }
+        if debugging() {
+            debug(&format!(
+                "a session's buffers freed in {:.3} s (at {:.3} s)",
+                t_drop.elapsed().as_secs_f64(),
+                stamp()
+            ));
         }
     }
 }
@@ -857,11 +955,13 @@ impl DevSession for DevSess {
         if !device_checkpoints() || shape.len() != self.slots.len() || keep.len() != self.slots.len() || !self.bind() {
             return None;
         }
+        let t_ckpt = std::time::Instant::now();
         let mode = [KvCache::F32, KvCache::F16, KvCache::Q8][self.fmt as usize];
         let el = [4usize, 2, 1][self.fmt as usize];
-        let null = std::ptr::null_mut();
         let mut rc = 0;
         let mut out = Vec::with_capacity(self.slots.len());
+        // What to read, (host address, device address, bytes): read together below.
+        let mut pieces: Vec<(usize, u64, usize)> = Vec::new();
         for ((s, st), &k) in self.slots.iter().zip(shape).zip(keep) {
             let lo = if k > 0 { pos.saturating_sub(k) } else { pos };
             let (kw, n) = (s.kw, pos - lo);
@@ -890,24 +990,14 @@ impl DevSession for DevSess {
                 };
                 for (p0, p1) in runs(lo, pos, s.cap) {
                     let (r, at, c) = (p0 - lo, p0 % s.cap, p1 - p0);
-                    // SAFETY: `c` rows from row `r` of the `n` rows just allocated, read from
-                    // rows `at..at + c` of the slot's `cap` rows.
-                    unsafe {
-                        rc |= self.x.cuMemcpyDtoHAsync_v2(
-                            dst.add(r * kw * el) as *mut c_void,
-                            dev + (at * kw * el) as u64,
-                            c * kw * el,
-                            null,
-                        );
-                        if mode == KvCache::Q8 {
-                            let g = kw / 32;
-                            rc |= self.x.cuMemcpyDtoHAsync_v2(
-                                kr.s[r * g..].as_mut_ptr() as *mut c_void,
-                                devs + (at * g * 4) as u64,
-                                c * g * 4,
-                                null,
-                            );
-                        }
+                    // `c` rows from row `r` of the `n` rows just allocated, read from rows
+                    // `at..at + c` of the slot's `cap` rows.
+                    // SAFETY: an address inside the `n * kw * el` bytes of `dst`.
+                    let to = unsafe { dst.add(r * kw * el) } as usize;
+                    pieces.push((to, dev + (at * kw * el) as u64, c * kw * el));
+                    if mode == KvCache::Q8 {
+                        let g = kw / 32;
+                        pieces.push((kr.s[r * g..].as_mut_ptr() as usize, devs + (at * g * 4) as u64, c * g * 4));
                     }
                 }
                 kr
@@ -919,12 +1009,8 @@ impl DevSession for DevSess {
                 c.resize(back * ch, 0.0);
                 for j in 0..back {
                     let slot = hr.slot(pos as isize - (back - j) as isize);
-                    // SAFETY: row `j` of the `back` rows of `c`, from row `slot` of the ring.
-                    unsafe {
-                        rc |=
-                            self.x
-                                .cuMemcpyDtoHAsync_v2(c[j * ch..].as_mut_ptr() as *mut c_void, hp + (slot * ch * 4) as u64, ch * 4, null);
-                    }
+                    // Row `j` of the `back` rows of `c`, from row `slot` of the ring.
+                    pieces.push((c[j * ch..].as_mut_ptr() as usize, hp + (slot * ch * 4) as u64, ch * 4));
                 }
             }
             out.push(SlotCheckpoint {
@@ -934,7 +1020,27 @@ impl DevSession for DevSess {
                 conv,
             });
         }
-        rc |= unsafe { self.x.cuStreamSynchronize(null) };
+        // (The vectors the pieces point into are in `out` now: moved, their memory where it
+        // was.)
+        let t_sync = std::time::Instant::now();
+        rc |= self.copy_pieces(&pieces, true);
+        if debugging() {
+            let bytes: usize = out
+                .iter()
+                .map(|c| {
+                    let kv = |r: &KvRows| r.f.len() * 4 + r.h.len() * 2 + r.q.len() + r.s.len() * 4;
+                    kv(&c.k) + kv(&c.v) + c.conv.iter().map(|v| v.len() * 4).sum::<usize>()
+                })
+                .sum();
+            debug(&format!(
+                "a checkpoint at {pos}: {:.1} MB in {} pieces read from the device in {:.3} s ({:.3} s of it the copies; at {:.3} s)",
+                bytes as f64 / 1e6,
+                pieces.len(),
+                t_ckpt.elapsed().as_secs_f64(),
+                t_sync.elapsed().as_secs_f64(),
+                stamp()
+            ));
+        }
         (rc == 0).then_some(out)
     }
     /// Written into the device buffers in place: the sliding slots' rows of the checkpoint and
@@ -972,8 +1078,9 @@ impl DevSession for DevSess {
                 return false;
             }
         }
-        let null = std::ptr::null_mut();
-        let mut rc = 0;
+        let t_restore = std::time::Instant::now();
+        // What to write, (host address, device address, bytes): written together below.
+        let mut pieces: Vec<(usize, u64, usize)> = Vec::new();
         for ((s, c), st) in self.slots.iter().zip(&cp.slots).zip(shape) {
             let kw = s.kw;
             for (rows, dev, devs) in [(&c.k, s.k, s.ks), (&c.v, s.v, s.vs)] {
@@ -984,19 +1091,12 @@ impl DevSession for DevSess {
                         KvCache::F16 => rows.h[r * kw..].as_ptr() as *const c_void,
                         KvCache::Q8 => rows.q[r * kw..].as_ptr() as *const c_void,
                     };
-                    // SAFETY: `n` rows from row `r` of the checkpoint's (their count checked
-                    // above), into rows `at..at + n` of the slot's `cap` rows.
-                    unsafe {
-                        rc |= self.x.cuMemcpyHtoDAsync_v2(dev + (at * kw * el) as u64, src, n * kw * el, null);
-                        if mode == KvCache::Q8 {
-                            let g = kw / 32;
-                            rc |= self.x.cuMemcpyHtoDAsync_v2(
-                                devs + (at * g * 4) as u64,
-                                rows.s[r * g..].as_ptr() as *const c_void,
-                                n * g * 4,
-                                null,
-                            );
-                        }
+                    // `n` rows from row `r` of the checkpoint's (their count checked above),
+                    // into rows `at..at + n` of the slot's `cap` rows.
+                    pieces.push((src as usize, dev + (at * kw * el) as u64, n * kw * el));
+                    if mode == KvCache::Q8 {
+                        let g = kw / 32;
+                        pieces.push((rows.s[r * g..].as_ptr() as usize, devs + (at * g * 4) as u64, n * g * 4));
                     }
                 }
             }
@@ -1004,20 +1104,31 @@ impl DevSession for DevSess {
                 let (back, ch) = (hr.back, hr.ch);
                 for j in 0..back {
                     let slot = hr.slot(pos as isize - (back - j) as isize);
-                    // SAFETY: row `j` of the checkpoint's `back` rows into row `slot` of the ring.
-                    unsafe {
-                        rc |= self
-                            .x
-                            .cuMemcpyHtoDAsync_v2(hp + (slot * ch * 4) as u64, v[j * ch..].as_ptr() as *const c_void, ch * 4, null);
-                    }
+                    // Row `j` of the checkpoint's `back` rows into row `slot` of the ring.
+                    pieces.push((v[j * ch..].as_ptr() as usize, hp + (slot * ch * 4) as u64, ch * 4));
                 }
             }
         }
-        // (The copies went to the default stream, which the engine's own does not wait for.)
-        rc |= unsafe { self.x.cuStreamSynchronize(null) };
+        let rc = self.copy_pieces(&pieces, false);
         assert!(rc == 0, "inkling cuda: restoring a checkpoint failed ({rc})");
+        if debugging() {
+            debug(&format!(
+                "a checkpoint at {pos}: {:.1} MB in {} pieces written to the device in {:.3} s (at {:.3} s)",
+                pieces.iter().map(|p| p.2).sum::<usize>() as f64 / 1e6,
+                pieces.len(),
+                t_restore.elapsed().as_secs_f64(),
+                stamp()
+            ));
+        }
         true
     }
+}
+
+/// `OXINFER_INKLING_CKPT_STAGE=0`: a checkpoint's pieces each as a transfer of its own
+/// ([`DevSess::copy_pieces`]).
+fn staged_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_CKPT_STAGE").map_or(true, |v| v != "0"))
 }
 
 /// Checkpoints taken from and restored into the device session (`OXINFER_INKLING_DEV_CKPT=0`:
@@ -3531,6 +3642,7 @@ impl Engine {
 
     /// A fresh device session for `m` able to hold `pos` positions.
     fn new_sess(&self, m: &Inkling2Model, pos: usize) -> Option<DevSess> {
+        let t_new = std::time::Instant::now();
         let c = &m.cfg;
         let fmt = match m.kv {
             KvCache::F32 => 0,
@@ -3631,7 +3743,7 @@ impl Engine {
             let (full, sliding): (Vec<&Slot>, Vec<&Slot>) = sess.slots.iter().partition(|s| s.ring == usize::MAX);
             let mb = |v: &[&Slot]| v.iter().map(|s| sess.bytes_of(s)).sum::<usize>() as f64 / 1e6;
             debug(&format!(
-                "a session for {pos} positions: {:.0} MB of caches in {} full slots ({} rows), {:.0} MB in {} sliding ones ({} rows of {}), {:.0} MB of convolution rings",
+                "a session for {pos} positions: {:.0} MB of caches in {} full slots ({} rows), {:.0} MB in {} sliding ones ({} rows of {}), {:.0} MB of convolution rings, in {:.3} s (at {:.3} s)",
                 mb(&full),
                 full.len(),
                 full.first().map_or(0, |s| s.cap),
@@ -3639,7 +3751,9 @@ impl Engine {
                 sliding.len(),
                 sliding.first().map_or(0, |s| s.cap),
                 self.ring(),
-                rings as f64 / 1e6
+                rings as f64 / 1e6,
+                t_new.elapsed().as_secs_f64(),
+                stamp()
             ));
         }
         sess.note_held();
@@ -4163,6 +4277,7 @@ impl Engine {
         ls: &LoraSet,
         lo: &LoraPass,
     ) -> Option<(F, F)> {
+        let t_graph = std::time::Instant::now();
         let mut g = std::ptr::null_mut();
         if unsafe { self.x.cuGraphCreate(&mut g, 0) } != 0 || g.is_null() {
             return None;
@@ -4180,6 +4295,14 @@ impl Engine {
             unsafe { self.x.cuGraphDestroy(g) };
             debug("graph instantiation failed");
             return None;
+        }
+        if debugging() {
+            debug(&format!(
+                "a pass of {t} tokens ({} sessions) recorded as a graph in {:.3} s (at {:.3} s)",
+                ss.len(),
+                t_graph.elapsed().as_secs_f64(),
+                stamp()
+            ));
         }
         Some((exec, g))
     }
