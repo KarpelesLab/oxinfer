@@ -102,7 +102,10 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
                 e.chat(b, &mut quiet).unwrap();
             }
             let r = e.chat(&request, &mut quiet).unwrap();
-            assert_eq!(r.stats.cached_tokens, *kept, "{name}, after {what}");
+            // (At least that: a session also holds a checkpoint of the last pass end before a
+            // prompt's last cut, and keeps up to it when the two prompts share it.)
+            let got = r.stats.cached_tokens;
+            assert!(got >= *kept && got < len, "{name}, after {what}: {got} for {kept}");
             assert!(steps(&r) == alone, "{name}: the reply after {what} is not the one alone");
         }
         // A next turn: on its conversation's session, on a session that held nothing, and on
