@@ -655,8 +655,9 @@ impl Engine {
             None => PromptCuts::new(shared, ids.len(), limit, messages.filter(|_| exact), chunk, soft.clone()),
         };
         cuts.min = min;
+        // (Nothing of a session a device computed before it was taken out of use.)
         let mut skip = match self.chat_ids.take() {
-            Some(c) if self.context_len() == c.len() => {
+            Some(c) if self.context_len() == c.len() && !self.device_left() => {
                 let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
                 if exact {
                     let (passes, keys) = (std::mem::take(&mut self.passes), std::mem::take(&mut self.pass_keys));

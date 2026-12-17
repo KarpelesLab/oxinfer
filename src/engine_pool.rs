@@ -66,6 +66,7 @@ impl Engine {
             pcache,
             pcache_min: self.pcache_min,
             pcache_pending: false,
+            device_on: !crate::gpu::distrusted(),
             checkpoints: self.checkpoints,
             exact_reuse: self.exact_reuse,
             cut_min: self.cut_min,

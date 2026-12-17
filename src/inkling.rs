@@ -1697,6 +1697,10 @@ pub struct Inkling2Model<'a> {
     /// How new sessions store their keys and values (Q8 falls back to F16 for heads that are
     /// not whole blocks of 32).
     pub kv: KvCache,
+    /// Whether [`Self::kv`] is what the load chose for its device ([`KvCache::auto`]) rather
+    /// than what was asked for: once the device is out of use ([`crate::gpu::distrust`]) new
+    /// sessions then take what a load without it chooses ([`Self::kv_now`]).
+    pub kv_auto: bool,
     pub(crate) embed: Table<'a>,
     pub(crate) embed_norm: Vec<f32>,
     pub(crate) lm_head: Lin<'a>,
@@ -2290,6 +2294,7 @@ impl<'a> Inkling2Model<'a> {
             cfg,
             quant,
             kv: KvCache::F32,
+            kv_auto: false,
             stream: None,
             device: Default::default(),
             retired: Vec::new(),
@@ -2375,6 +2380,19 @@ impl<'a> Inkling2Model<'a> {
         ad.finish()
     }
 
+    /// How a session created now stores its keys and values: [`Self::kv`], or float32 where
+    /// that was the load's own choice for a device since taken out of use
+    /// ([`Self::kv_auto`]): the model then computes what a load on the CPU computes, bit for
+    /// bit (half-precision caches under the CPU's passes are 0.05 nats from it on the tiny
+    /// model, `tests/metal_families.rs`).
+    pub fn kv_now(&self) -> KvCache {
+        if self.kv_auto && crate::gpu::distrusted() {
+            KvCache::F32
+        } else {
+            self.kv
+        }
+    }
+
     pub fn new_session(&self) -> Inkling2Session {
         let c = &self.cfg;
         let back = c.conv_kernel_size - 1;
@@ -2385,7 +2403,7 @@ impl<'a> Inkling2Model<'a> {
                 .map(|l| {
                     let hd = c.heads(l);
                     let kw = hd.kv_heads * hd.head_dim;
-                    let mode = match self.kv {
+                    let mode = match self.kv_now() {
                         KvCache::Q8 if !hd.head_dim.is_multiple_of(32) => KvCache::F16,
                         m => m,
                     };

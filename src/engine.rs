@@ -1628,6 +1628,9 @@ impl Drop for Arena {
     }
 }
 
+// (A Qwen session is 400 bytes beside the others' 176 at most: one a conversation, not worth
+// a box and an indirection at every step.)
+#[allow(clippy::large_enum_variant)]
 enum Lm {
     Gemma {
         model: &'static Model<'static>,
@@ -2654,6 +2657,8 @@ pub struct Engine {
     pcache: Option<crate::snapshot::PromptCache>,
     pcache_min: usize,
     pcache_pending: bool,
+    /// Whether the device was in use when the session started ([`Engine::device_left`]).
+    device_on: bool,
     /// Prompt checkpoints kept ([`EngineOptions::prompt_checkpoints`]).
     checkpoints: usize,
     /// [`EngineOptions::prompt_reuse_exact`].
@@ -3544,6 +3549,7 @@ impl Engine {
                 decision = None;
                 let mut model = Inkling2Model::load(crate::inkling::Inkling2Config::load(&dir)?, files, opts.quant)?;
                 model.kv = opts.kv_cache.unwrap_or_else(crate::inkling::KvCache::auto);
+                model.kv_auto = opts.kv_cache.is_none();
                 // (Weights that do not fit the GPU's share keep the passes on the CPU.)
                 model.gpu_budget = device_mem.gpu_weight_budget().map(|b| b.saturating_sub(runtime));
                 loras = crate::lora::attach_specs(&mut model, &lora_specs, &dir, opts.lora_merge)?;
@@ -3805,6 +3811,7 @@ impl Engine {
             pcache,
             pcache_min: opts.prompt_cache_min_tokens.unwrap_or(64),
             pcache_pending: false,
+            device_on: !crate::gpu::distrusted(),
             checkpoints: opts.prompt_checkpoints.unwrap_or(DEFAULT_PROMPT_CHECKPOINTS),
             exact_reuse: opts.prompt_reuse_exact.unwrap_or(true),
             cut_min: opts.prompt_cut_min.unwrap_or(0),
@@ -3901,6 +3908,7 @@ impl Engine {
             pcache: None,
             pcache_min: 0,
             pcache_pending: false,
+            device_on: !crate::gpu::distrusted(),
             checkpoints: 0,
             exact_reuse: false,
             cut_min: 0,
@@ -4265,8 +4273,19 @@ impl Engine {
         self.chat_ids = None;
         self.session = Default::default();
         self.pcache_pending = false;
+        self.device_on = !crate::gpu::distrusted();
         self.iv.edited = false;
         self.install_iv();
+    }
+
+    /// Whether the session started while the device was in use and the device has been taken
+    /// out of use since ([`crate::gpu::distrust`]: this model's load or another's found that
+    /// it does not compute the model). What the session holds was then computed by that
+    /// device, or for it (Inkling-2's caches in half precision): a conversation sent again
+    /// starts over rather than go on from it, and its replies are those of a load on the CPU,
+    /// bit for bit.
+    pub(crate) fn device_left(&self) -> bool {
+        self.device_on && crate::gpu::distrusted()
     }
 
     /// The LoRA adapters attached at load ([`EngineOptions::loras`]), in order.
@@ -5714,6 +5733,12 @@ impl PendingTurn {
             marks,
             think,
         } = self;
+        if e.device_left() && e.lm.context_len() == 0 {
+            // (A session made for a device since taken out of use, and that holds nothing
+            // yet: one as a load on the CPU makes it.)
+            e.lm.reset(false);
+            e.device_on = false;
+        }
         // The tokens in the cache: known when the history is as long as the cache. The prompt
         // lookup drafters follow them.
         let base = e.lm.context_len();
