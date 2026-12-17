@@ -1723,7 +1723,28 @@ fn generate_reply<M: oxinfer::dspark::Target>(
     let (mut s_last, mut t_last) = (s_start, Instant::now());
     let mut lookup = LOOKUP.lock().unwrap();
     let lookup_on = lookup.is_some();
+    // A drafting head of the model's own (Mistral 5's MTP head) decodes the reply.
+    let own = match model.own_rounds(sess, eos) {
+        Some(mut dec) => Some(generate::decode_rounds(&mut *dec, &logits, sampler, eos, max_tokens, &mut |out| {
+            printer.print(tok, out)
+        })),
+        None => None,
+    };
     let d = match lookup.as_mut() {
+        _ if own.is_some() => {
+            let d = own.unwrap();
+            // As plain decoding does, run the last token unless it is a stop token.
+            if let Some(t) = d.unfed {
+                model.forward(sess, &[t]);
+            }
+            eprintln!(
+                "[mtp: {} forwards for {} tokens = {:.2} tok/forward]",
+                d.forwards,
+                d.tokens.len(),
+                d.tokens.len() as f64 / d.forwards.max(1) as f64
+            );
+            d
+        }
         Some(lk) => {
             lk.extend(fed);
             lk.opts.stop = eos.to_vec();
@@ -4108,8 +4129,8 @@ fn run_kimi(mut args: Args) -> Result<()> {
 /// Mistral 5 Nano and Flash (see `oxinfer::mistral5`).
 fn run_mistral5(mut args: Args) -> Result<()> {
     let t0 = Instant::now();
-    if args.mtp || args.draft.is_some() {
-        bail!("Mistral 5 has no speculative decoding here (its MTP head is not read, and it has no DSpark draft)");
+    if args.draft.as_deref().is_some_and(|d| d != "none") {
+        bail!("Mistral 5 has no DSpark draft (its speculative decoding is the checkpoint's MTP head, --mtp)");
     }
     if let oxinfer::pixtral::Mmproj::File(p) = &args.mmproj {
         args.mmproj = oxinfer::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref())?);
@@ -4135,6 +4156,20 @@ fn run_mistral5(mut args: Args) -> Result<()> {
     args.mmap |= args.stream;
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     let mut model = oxinfer::mistral5::Mistral5Model::load(cfg, &files, args.quant)?;
+    // --mtp: the checkpoint's multi-token prediction head, or the `mtp-*.gguf` beside a
+    // conversion (--mtp-from).
+    let side = match &args.mtp_from {
+        Some(p) => Some(safetensors::ModelFiles::open(p, !args.mmap)?),
+        None => None,
+    };
+    if args.mtp || side.is_some() {
+        let from = side.as_ref().unwrap_or(&files);
+        if !oxinfer::mistral5::Mistral5Model::has_mtp_weights(from) {
+            bail!("no MTP head in the checkpoint (for a GGUF model: no mtp-*.gguf file beside it; see --mtp-from)");
+        }
+        model.load_mtp(from)?;
+        eprintln!("[MTP head: drafts up to {} tokens a round]", model.mtp_depth());
+    }
     let tok = load_tokenizer(&args.model)?;
     let fmt: &dyn ChatFormat = &chat::Mistral5Chat;
     let eos = chat::with_turn_end(fmt, &tok, eos);

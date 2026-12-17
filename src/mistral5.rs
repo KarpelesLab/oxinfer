@@ -522,6 +522,35 @@ enum Ffn<'a> {
     Moe(Moe<'a>, Vec<f32>, Vec<f32>),
 }
 
+/// The multi-token prediction head (`mtp_*`): one attention + mixture block on a single
+/// residual stream. Its input at position `p` is `mtp_linear([norm_e(embedding of token p +
+/// 1), norm_h(hidden state of p)])`, the hidden state being the model's final-normed one (or,
+/// past the first drafted token, the head's own output); its output, after `mtp_norm`,
+/// goes through the model's output matrix and predicts token `p + 2`.
+struct MtpHead<'a> {
+    proj: Lin<'a>, // [H, 2 H]
+    norm_e: Vec<f32>,
+    norm_h: Vec<f32>,
+    norm: Vec<f32>,
+    attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    /// The routed experts read this norm of the block's input (`shortcut_moe`), else the
+    /// feed-forward's input.
+    shortcut_norm: Option<Vec<f32>>,
+    attn: Attn<'a>,
+    moe: Moe<'a>,
+    depth: usize,
+}
+
+/// The head's state in a session at position `pos`: its attention's cache of the inputs of
+/// positions `0..pos - 1` (each needs the next token), and the model's hidden state of the last
+/// position, the input of the next.
+#[derive(Clone)]
+struct MtpState {
+    cache: LayerCache,
+    last: Vec<f32>,
+}
+
 struct Layer<'a> {
     norm: Vec<f32>,
     conn: Conn,
@@ -553,6 +582,8 @@ pub struct Mistral5Session {
     /// The last pass, when it was a recorded one ([`Mistral5Model::truncate`] goes back
     /// inside it).
     rec: Option<Record>,
+    /// The multi-token prediction head's state, when the model has the head.
+    mtp: Option<MtpState>,
 }
 
 /// What a recorded pass keeps of one recurrent block so that the session can go back inside
@@ -579,6 +610,10 @@ struct GdpRecord {
 struct Record {
     pos: usize,
     gdp: Vec<GdpRecord>,
+    /// With a multi-token prediction head: the hidden state its next input took before the
+    /// pass, and the pass's hidden states (`[t, dim]`).
+    mtp_last: Vec<f32>,
+    hidden: Vec<f32>,
 }
 
 /// What a session cannot rebuild of an earlier position once it has gone further: every
@@ -588,6 +623,9 @@ struct Checkpoint {
     pos: usize,
     /// The recurrent blocks' `(conv, state)`, in block order.
     gdp: Vec<(Vec<f32>, Vec<f32>)>,
+    /// The hidden state of the position before, for the multi-token prediction head (empty
+    /// without one).
+    mtp_last: Vec<f32>,
 }
 
 impl Mistral5Session {
@@ -614,7 +652,8 @@ impl Mistral5Session {
             eprintln!("[Mistral 5: checkpoint of position {pos}, {:.1} MB]", floats as f64 * 4e-6);
         }
         let at = self.checkpoints.partition_point(|c| c.pos < pos);
-        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, gdp }));
+        let mtp_last = self.mtp.as_ref().map_or(Vec::new(), |m| m.last.clone());
+        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, gdp, mtp_last }));
         while self.checkpoints.len() > max {
             self.checkpoints.remove(if max > 1 { 1 } else { 0 });
         }
@@ -665,6 +704,10 @@ impl Mistral5Session {
                 BlockState::Attn(cache) => cache.truncate(len),
             }
         }
+        if let Some(ms) = &mut self.mtp {
+            ms.cache.truncate(len.saturating_sub(1));
+            ms.last = cp.mtp_last.clone();
+        }
         self.pos = len;
         self.checkpoints.retain(|c| c.pos <= len);
         self.rec = None;
@@ -681,11 +724,12 @@ impl Mistral5Session {
                 BlockState::Attn(c) => c.heap_bytes(),
             })
             .sum();
-        own + self
-            .checkpoints
-            .iter()
-            .map(|c| c.gdp.iter().map(|g| (g.0.len() + g.1.len()) * 4).sum::<usize>())
-            .sum::<usize>()
+        own + self.mtp.as_ref().map_or(0, |m| m.cache.heap_bytes() + m.last.len() * 4)
+            + self
+                .checkpoints
+                .iter()
+                .map(|c| c.gdp.iter().map(|g| (g.0.len() + g.1.len()) * 4).sum::<usize>())
+                .sum::<usize>()
     }
 }
 
@@ -706,6 +750,12 @@ impl crate::snapshot::SessionState for Mistral5Session {
                     crate::snapshot::write_kv(w, &format!("mi5.{i}"), c)?;
                 }
             }
+        }
+        // (The multi-token prediction head's cache and next input, when the session has it.)
+        if let Some(ms) = &self.mtp {
+            w.u64s("mi5.mtp", &[ms.cache.len as u64, ms.last.len() as u64])?;
+            crate::snapshot::write_kv(w, "mi5.mtp.kv", &ms.cache)?;
+            w.f32s("mi5.mtp.last", &ms.last)?;
         }
         Ok(())
     }
@@ -730,6 +780,31 @@ impl crate::snapshot::SessionState for Mistral5Session {
                 }
             }
         }
+        // A snapshot written with the head's state, read with or without the head; one
+        // written without it cannot serve a session that drafts.
+        if r.next_is("mi5.mtp") {
+            let m = r.u64s_exact("mi5.mtp", 2)?;
+            let (len, last) = (usize::try_from(m[0])?, usize::try_from(m[1])?);
+            let (n_kv, hd) = self
+                .blocks
+                .iter()
+                .find_map(|b| match b {
+                    BlockState::Attn(c) => Some((c.n_kv, c.hd)),
+                    _ => None,
+                })
+                .context("snapshot: no attention block")?;
+            let mut cache = LayerCache::new(n_kv, hd);
+            if len + 1 != pos.max(1) {
+                bail!("snapshot: the MTP head's cache holds {len} of {pos} positions");
+            }
+            crate::snapshot::read_kv(r, "mi5.mtp.kv", &mut cache, len)?;
+            let last = r.f32s("mi5.mtp.last", last)?;
+            if let Some(ms) = &mut self.mtp {
+                *ms = MtpState { cache, last };
+            }
+        } else if self.mtp.is_some() {
+            bail!("snapshot: written without the MTP head's state");
+        }
         self.pos = pos;
         self.checkpoints.clear();
         self.rec = None;
@@ -742,6 +817,7 @@ impl crate::snapshot::SessionState for Mistral5Session {
 }
 
 pub struct Mistral5Model<'a> {
+    mtp: Option<MtpHead<'a>>,
     pub cfg: Mistral5Config,
     pub quant: Quant,
     embed: Table<'a>,
@@ -927,6 +1003,30 @@ impl<'a> Loader<'a, '_> {
         })
     }
 
+    /// The multi-token prediction head (`mtp_*`).
+    fn mtp(&self) -> Result<MtpHead<'a>> {
+        let h = self.cfg.dim;
+        let p = "mtp_layers.0.";
+        let mc = self.cfg.mtp.as_ref();
+        let ic = mc.map_or(&self.cfg.indexer, |m| &m.indexer);
+        if !self.files.has(&format!("{p}gate.weight")) {
+            bail!("an MTP head without a mixture of experts is not supported");
+        }
+        let sn = format!("{p}shortcut_moe_pre_norm.weight");
+        Ok(MtpHead {
+            proj: self.lin("mtp_linear.weight", h, 2 * h)?,
+            norm_e: self.getf("mtp_norm_e.weight", h)?,
+            norm_h: self.getf("mtp_norm_h.weight", h)?,
+            norm: self.getf("mtp_norm.weight", h)?,
+            attn_norm: self.getf(&format!("{p}attention_norm.weight"), h)?,
+            ffn_norm: self.getf(&format!("{p}ffn_norm.weight"), h)?,
+            shortcut_norm: if self.files.has(&sn) { Some(self.getf(&sn, h)?) } else { None },
+            attn: self.attn(&format!("{p}attention."), ic)?,
+            moe: self.moe(p)?,
+            depth: mc.map_or(3, |m| m.depth).max(1),
+        })
+    }
+
     fn layer(&self, b: &Block) -> Result<Layer<'a>> {
         let h = self.cfg.dim;
         let lp = format!("layers.{}.", b.layer);
@@ -1044,7 +1144,32 @@ impl<'a> Mistral5Model<'a> {
             final_norm,
             layers,
             stream: None,
+            mtp: None,
         })
+    }
+
+    /// Whether `files` holds a multi-token prediction head (the release's `mtp_*` tensors, the
+    /// block after the last of a GGUF file).
+    pub fn has_mtp_weights(files: &ModelFiles) -> bool {
+        files.has("mtp_linear.weight")
+    }
+
+    /// Loads the multi-token prediction head from `files` (the checkpoint, or the `mtp-*.gguf`
+    /// file of a conversion): sessions made from here on keep its state, and
+    /// [`MtpRounds`] drafts with it.
+    pub fn load_mtp(&mut self, files: &'a ModelFiles) -> Result<()> {
+        let ld = Loader {
+            files,
+            cfg: &self.cfg,
+            quant: Quant::stored(files).unwrap_or(self.quant),
+        };
+        self.mtp = Some(ld.mtp().context("the MTP head")?);
+        Ok(())
+    }
+
+    /// Tokens the multi-token prediction head drafts a round (0 without the head).
+    pub fn mtp_depth(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.depth)
     }
 
     /// A block's weights apart from its routed experts.
@@ -1136,6 +1261,10 @@ impl<'a> Mistral5Model<'a> {
             iv: Default::default(),
             checkpoints: Vec::new(),
             rec: None,
+            mtp: self.mtp.as_ref().map(|_| MtpState {
+                cache: LayerCache::new(c.n_kv_heads, c.head_dim),
+                last: Vec::new(),
+            }),
         }
     }
 
@@ -1267,6 +1396,8 @@ impl<'a> Mistral5Model<'a> {
         let mut rec = record.then(|| Record {
             pos: start,
             gdp: Vec::new(),
+            mtp_last: Vec::new(),
+            hidden: Vec::new(),
         });
         let timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
@@ -1291,6 +1422,9 @@ impl<'a> Mistral5Model<'a> {
             }
         });
         drop(timer);
+        // (The multi-token prediction head's inputs: each token's embedding.)
+        let emb: Option<Vec<f32>> =
+            (self.mtp.is_some() && sess.mtp.is_some()).then(|| x.chunks(ns * h).flat_map(|row| row[..h].iter().copied()).collect());
         let iv = sess.iv.active().then(|| sess.iv.clone());
         let point = |p: usize, x: &mut [f32]| {
             if let Some(iv) = &iv {
@@ -1349,7 +1483,99 @@ impl<'a> Mistral5Model<'a> {
         let mut out = vec![0f32; t * h];
         self.read(&x, t, &self.final_read, &self.final_norm, &mut out);
         sess.pos += t;
+        // The head's cache: the input of each position whose next token this pass read.
+        if let (Some(hd), Some(ms), Some(emb)) = (&self.mtp, sess.mtp.as_mut(), emb) {
+            if let Some(r) = rec.as_mut() {
+                r.mtp_last = ms.last.clone();
+                r.hidden = out.clone();
+            }
+            let skip = usize::from(ms.last.is_empty());
+            let hid: Vec<f32> = ms.last.iter().chain(&out[..(t - 1) * h]).copied().collect();
+            if t > skip {
+                self.mtp_layer(hd, &emb[skip * h..], &hid, t - skip, &mut ms.cache, false);
+            }
+            ms.last = out[(t - 1) * h..].to_vec();
+        }
         sess.rec = rec;
+        out
+    }
+
+    /// The head's block over `n` inputs (`emb`: the next tokens' embeddings, `hid`: the hidden
+    /// states, `[n, dim]` each), whose keys and values go to `cache`. With `full`, its output
+    /// after `mtp_norm` (`[n, dim]`); else only the cache is fed.
+    fn mtp_layer(&self, hd: &MtpHead, emb: &[f32], hid: &[f32], n: usize, cache: &mut LayerCache, full: bool) -> Vec<f32> {
+        let c = &self.cfg;
+        let (h, eps) = (c.dim, c.norm_eps);
+        let mut cat = vec![0f32; n * 2 * h];
+        for (i, row) in cat.chunks_mut(2 * h).enumerate() {
+            let (e, hh) = row.split_at_mut(h);
+            rmsnorm_f32w(&emb[i * h..(i + 1) * h], &hd.norm_e, eps, e);
+            rmsnorm_f32w(&hid[i * h..(i + 1) * h], &hd.norm_h, eps, hh);
+        }
+        let mut x = vec![0f32; n * h];
+        linear(&hd.proj, h, 2 * h, &cat, n, &mut x);
+        let mut xa = vec![0f32; n * h];
+        rmsnorm_f32w_rows(&x, h, &hd.attn_norm, eps, &mut xa);
+        let start = cache.len;
+        if !full {
+            let kv = c.n_kv_heads * c.head_dim;
+            let (mut k, mut v) = (vec![0f32; n * kv], vec![0f32; n * kv]);
+            linear_multi(&mut [(&hd.attn.k, kv, &mut k[..]), (&hd.attn.v, kv, &mut v[..])], h, &xa, n);
+            let ix = &hd.attn.indexer;
+            let d = ix.cfg.dim;
+            let mut ik = vec![0f32; n * d];
+            linear(&ix.k, d, h, &xa, n, &mut ik);
+            crate::mistral4::layer_norm_rows(&mut ik, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
+            cache.aux_push(&ik, d);
+            cache.push(&k, &v, n);
+            return Vec::new();
+        }
+        let mut o = vec![0f32; n * h];
+        self.attn_forward(&hd.attn, &xa, n, start, cache, &mut o);
+        let mut res = x.clone();
+        add_inplace(&mut res, &o);
+        let mut xf = vec![0f32; n * h];
+        rmsnorm_f32w_rows(&res, h, &hd.ffn_norm, eps, &mut xf);
+        let sc = match &hd.shortcut_norm {
+            Some(w) => {
+                let mut sc = vec![0f32; n * h];
+                rmsnorm_f32w_rows(&x, h, w, eps, &mut sc);
+                sc
+            }
+            None => xf.clone(),
+        };
+        let mut y = vec![0f32; n * h];
+        self.moe_forward(usize::MAX, &hd.moe, &xf, &sc, n, &mut y, None);
+        add_inplace(&mut res, &y);
+        rmsnorm_f32w_rows_inplace(&mut res, h, &hd.norm, eps);
+        res
+    }
+
+    /// Drafts up to `k` tokens after `next` (the token after the session's last position,
+    /// not run yet) with the multi-token prediction head: greedy, each from the head's output
+    /// for the one before. Empty without the head or at position 0. The session is as before.
+    pub fn mtp_draft(&self, sess: &mut Mistral5Session, next: u32, k: usize, stop: &[u32]) -> Vec<u32> {
+        let (Some(hd), Some(ms)) = (&self.mtp, sess.mtp.as_mut()) else {
+            return Vec::new();
+        };
+        if ms.last.is_empty() {
+            return Vec::new();
+        }
+        let h = self.cfg.dim;
+        let keep = ms.cache.len;
+        let (mut tok, mut hid) = (next, ms.last.clone());
+        let mut e = vec![0f32; h];
+        let mut out = Vec::new();
+        for _ in 0..k.min(hd.depth) {
+            self.embed_row(tok, &mut e);
+            hid = self.mtp_layer(hd, &e, &hid, 1, &mut ms.cache, true);
+            tok = crate::sampler::argmax(&self.logits(&hid, 1));
+            out.push(tok);
+            if stop.contains(&tok) {
+                break;
+            }
+        }
+        ms.cache.truncate(keep);
         out
     }
 
@@ -1392,6 +1618,15 @@ impl<'a> Mistral5Model<'a> {
                 (_, BlockState::Attn(cache)) => cache.truncate(len),
                 _ => unreachable!("session of another model"),
             }
+        }
+        if let Some(ms) = &mut sess.mtp {
+            let h = self.cfg.dim;
+            ms.cache.truncate(len.saturating_sub(1));
+            ms.last = match n {
+                0 => rec.mtp_last.clone(),
+                _ => rec.hidden[(n - 1) * h..n * h].to_vec(),
+            };
+            rec.hidden.truncate(n * h);
         }
         sess.pos = len;
         sess.checkpoints.retain(|c| c.pos <= len);
@@ -1444,7 +1679,10 @@ impl<'a> Mistral5Model<'a> {
             used.sort_unstable();
             used.dedup();
             let _p = prof::phase(9, "expert reads");
-            s.need_parts(block, &used);
+            // (The multi-token prediction head is no streaming unit: its experts page in.)
+            if block != usize::MAX {
+                s.need_parts(block, &used);
+            }
         }
         let mut lat = vec![0f32; t * l];
         linear(&m.down, l, h, sc, t, &mut lat);
@@ -1887,6 +2125,10 @@ impl crate::dspark::Target for Mistral5Model<'_> {
     fn truncate(&self, sess: &mut Mistral5Session, len: usize) {
         Mistral5Model::truncate(self, sess, len)
     }
+    fn own_rounds<'s>(&'s self, sess: &'s mut Mistral5Session, stop: &[u32]) -> Option<Box<dyn crate::generate::RoundDecoder + 's>> {
+        (self.mtp.is_some() && sess.mtp.is_some())
+            .then(|| Box::new(MtpRounds::new(self, sess, stop)) as Box<dyn crate::generate::RoundDecoder + 's>)
+    }
 }
 
 /// `params.json` (the keys [`Mistral5Config::from_json`] reads) of a llama.cpp `nemochonk`
@@ -2000,8 +2242,24 @@ pub(crate) fn gguf_name(name: &str, ne: &[usize], n_layers: usize) -> Option<(St
     let rest = name.strip_prefix("blk.")?;
     let (l, rest) = rest.split_once('.')?;
     let l: usize = l.parse().ok()?;
-    if l >= n_layers {
+    // The block after the last: the multi-token prediction head (in the model's file, or in
+    // an `mtp-*.gguf` beside it).
+    if l > n_layers {
         return None;
+    }
+    let mut prefix = format!("layers.{l}.");
+    if l == n_layers {
+        let top = match rest {
+            "nextn.eh_proj.weight" => "mtp_linear.weight",
+            "nextn.enorm.weight" => "mtp_norm_e.weight",
+            "nextn.hnorm.weight" => "mtp_norm_h.weight",
+            "nextn.shared_head_norm.weight" => "mtp_norm.weight",
+            _ => "",
+        };
+        if !top.is_empty() {
+            return Some((top.to_string(), shape));
+        }
+        prefix = "mtp_layers.0.".to_string();
     }
     let n = match rest {
         "attn_norm.weight" => "attention_norm.weight",
@@ -2045,7 +2303,80 @@ pub(crate) fn gguf_name(name: &str, ne: &[usize], n_layers: usize) -> Option<(St
         "ffn_down_shexp.weight" => "shared_experts.w2.weight",
         _ => return None,
     };
-    Some((format!("layers.{l}.{n}"), shape))
+    Some((format!("{prefix}{n}"), shape))
+}
+
+/// Speculative decoding with the multi-token prediction head over a session
+/// ([`crate::generate::RoundDecoder`]): each round the head drafts up to its depth of tokens
+/// after the last committed one, the model verifies them in one pass (recorded, so the
+/// session goes back to the last accepted one), and the sampler draws the committed tokens
+/// from the model's own logits ([`crate::lookup::accept`]): the tokens of plain decoding from
+/// the same seed, to the rounding of a pass of several tokens.
+pub struct MtpRounds<'a, 'm> {
+    model: &'a Mistral5Model<'m>,
+    pub sess: &'a mut Mistral5Session,
+    next: Option<u32>,
+    stop: Vec<u32>,
+    pub stats: crate::qwen_mtp::MtpStats,
+}
+
+impl<'a, 'm> MtpRounds<'a, 'm> {
+    pub fn new(model: &'a Mistral5Model<'m>, sess: &'a mut Mistral5Session, stop: &[u32]) -> Self {
+        Self {
+            model,
+            sess,
+            next: None,
+            stop: stop.to_vec(),
+            stats: Default::default(),
+        }
+    }
+}
+
+impl crate::generate::RoundDecoder for MtpRounds<'_, '_> {
+    fn push(&mut self, token: u32) {
+        assert!(self.next.is_none(), "push follows prefill; step commits its own tokens");
+        self.next = Some(token);
+    }
+
+    fn step(&mut self, sampler: &mut crate::sampler::Sampler, max_new: usize) -> Vec<u32> {
+        use crate::dspark::Target as _;
+        let next = self.next.expect("push a first token before step");
+        let model = self.model;
+        let n = self.sess.pos;
+        let t0 = crate::clock::Instant::now();
+        let d = model.mtp_draft(self.sess, next, max_new.max(1) - 1, &self.stop);
+        let draft_secs = t0.elapsed().as_secs_f64();
+        let (out, accepted) = if d.is_empty() {
+            let _decode = crate::pool::decode_scope();
+            let logits = crate::generate::TextLm::forward(model, self.sess, &[next]);
+            (vec![sampler.sample(&logits)], 0)
+        } else {
+            let mut seq = Vec::with_capacity(d.len() + 1);
+            seq.push(next);
+            seq.extend_from_slice(&d);
+            let logits = model.forward_verify(self.sess, &seq, &[], &mut Vec::new(), false);
+            let (out, a) = crate::lookup::accept(sampler, &logits, model.cfg.vocab_size, &d, &self.stop);
+            model.truncate(self.sess, n + out.len());
+            (out, a)
+        };
+        self.next = out.last().copied();
+        let st = &mut self.stats;
+        st.rounds += 1;
+        st.drafted += d.len();
+        st.accepted += accepted;
+        st.emitted += out.len();
+        if st.per_round.len() <= accepted {
+            st.per_round.resize(accepted + 1, 0);
+        }
+        st.per_round[accepted] += 1;
+        st.draft_secs += draft_secs;
+        st.verify_secs += t0.elapsed().as_secs_f64() - draft_secs;
+        out
+    }
+
+    fn rounds(&self) -> usize {
+        self.stats.rounds
+    }
 }
 
 /// [`gguf_name`] for the `mistral5` files of the `nemochonk` branch of fakerybakery/llama.cpp
@@ -2422,6 +2753,122 @@ pub(crate) mod tests {
         let mut sampler = crate::sampler::Sampler::new(0.0, 0, 1.0, 0);
         let got = crate::generate::decode_rounds(&mut dec, &lg, &mut sampler, &stop, 40, &mut |_| crate::generate::Flow::Continue).tokens;
         assert_eq!(got, plain);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The multi-token prediction head: a session keeps its cache whatever the passes (a
+    /// prompt in chunks, a verification pass gone back into, a checkpoint, a snapshot), so the
+    /// drafts after a position are those of a session that read the tokens in one pass; its
+    /// rounds commit plain decoding's tokens; the head of an `mtp-*.gguf` file drafts as the
+    /// checkpoint's.
+    #[test]
+    fn mtp_head() {
+        use crate::dspark::Target as _;
+        use crate::snapshot::SessionState as _;
+        let mut p = tiny::tiny_params(tiny::TINY_VOCAB, serde_json::json!({}));
+        p["moe"]["experts_fake_quant"] = Value::Null;
+        let dir = crate::testdir::path("mistral5-mtp");
+        let cfg = tiny::write_tiny(&dir, &p).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        assert!(Mistral5Model::has_mtp_weights(&files));
+        let mut m = Mistral5Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        assert!(m.new_session().mtp.is_none() && m.mtp_depth() == 0);
+        m.load_mtp(&files).unwrap();
+        assert_eq!(m.mtp_depth(), 3);
+        let toks: Vec<u32> = (0..23u32).map(|i| 40 + (i * 37 + 5) % 200).collect();
+        let next = 77u32;
+        // The head's state after `toks`: what it drafts, and its last input.
+        let state = |s: &mut Mistral5Session| {
+            let ms = s.mtp.as_ref().unwrap();
+            assert_eq!(ms.cache.len + 1, s.pos);
+            (m.mtp_draft(s, next, 3, &[]), s.mtp.as_ref().unwrap().last.clone())
+        };
+        let mut whole = m.new_session();
+        m.forward_hidden(&mut whole, &toks);
+        let (want, last) = state(&mut whole);
+        assert_eq!(want.len(), 3);
+        assert_eq!(state(&mut whole).0, want, "drafting leaves the session as it was");
+        let close = |got: &(Vec<u32>, Vec<f32>), what: &str| {
+            assert_eq!(got.0, want, "{what}");
+            let d = max_diff(&got.1, &last);
+            assert!(d < 2e-4, "{what}: {d}");
+        };
+        // In chunks.
+        let mut s = m.new_session();
+        for c in toks.chunks(5) {
+            m.forward_hidden(&mut s, c);
+        }
+        close(&state(&mut s), "chunks of 5");
+        // A verification pass that went on with other tokens, gone back into.
+        let mut s = m.new_session();
+        m.forward_hidden(&mut s, &toks[..16]);
+        let mut seq = toks[16..20].to_vec();
+        seq.extend([3u32, 9, 11]);
+        m.forward_feats(&mut s, &seq, &[], &[], &mut Vec::new());
+        m.truncate(&mut s, 20);
+        m.forward_hidden(&mut s, &toks[20..]);
+        close(&state(&mut s), "after going back inside a pass");
+        // To the pass's start.
+        let mut s = m.new_session();
+        m.forward_hidden(&mut s, &toks);
+        m.forward_feats(&mut s, &[3, 9, 11], &[], &[], &mut Vec::new());
+        m.truncate(&mut s, toks.len());
+        close(&state(&mut s), "back to a pass's start");
+        // A checkpoint.
+        let mut s = m.new_session();
+        m.forward_hidden(&mut s, &toks);
+        s.checkpoint(2);
+        m.forward_hidden(&mut s, &[3, 9, 11]);
+        s.cut_to(toks.len()).unwrap();
+        assert_eq!(state(&mut s), (want.clone(), last.clone()));
+        // A snapshot, read with the head and without it; one written without it is refused
+        // by a session that drafts.
+        let snap = dir.join("snap");
+        let write = |s: &Mistral5Session| {
+            let mut w = crate::snapshot::SnapWriter::new(std::fs::File::create(&snap).unwrap()).unwrap();
+            s.write_state(&mut w).unwrap();
+            w.finish(serde_json::json!({})).unwrap();
+        };
+        write(&whole);
+        let mut back = m.new_session();
+        back.read_state(&mut crate::snapshot::SnapReader::open(&snap).unwrap()).unwrap();
+        assert_eq!(state(&mut back), (want.clone(), last.clone()));
+        let plain = Mistral5Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        let mut without = plain.new_session();
+        without.read_state(&mut crate::snapshot::SnapReader::open(&snap).unwrap()).unwrap();
+        assert_eq!(without.pos, toks.len());
+        write(&without);
+        assert!(
+            m.new_session()
+                .read_state(&mut crate::snapshot::SnapReader::open(&snap).unwrap())
+                .is_err()
+        );
+        // The rounds commit plain decoding's tokens.
+        let stop = [2u32];
+        let greedy = || crate::sampler::Sampler::new(0.0, 0, 1.0, 0);
+        let go = &mut |_: &[u32]| crate::generate::Flow::Continue;
+        let mut s = plain.new_session();
+        let hs = crate::generate::prefill(&plain, &mut s, &toks, 8, &[]);
+        let lg = plain.logits(&hs[hs.len() - cfg.dim..], 1);
+        let want_reply = crate::generate::decode(&plain, &mut s, lg.clone(), &mut greedy(), &stop, 24, go).tokens;
+        let mut s = m.new_session();
+        crate::generate::prefill(&m, &mut s, &toks, 8, &[]);
+        let mut dec = m.own_rounds(&mut s, &stop).unwrap();
+        let got = crate::generate::decode_rounds(&mut *dec, &lg, &mut greedy(), &stop, 24, go);
+        assert!(got.forwards <= got.tokens.len());
+        assert_eq!(got.tokens, want_reply);
+        drop(dec);
+        // The head in a file of its own, as llama.cpp's conversions keep it.
+        let side = dir.join("mtp-tiny.gguf");
+        tiny::write_tiny_mtp_gguf(&dir, &side).unwrap();
+        assert!(crate::gguf::is_mtp_name("mtp-tiny.gguf"));
+        let sf = ModelFiles::open(&side, false).unwrap();
+        assert!(Mistral5Model::has_mtp_weights(&sf));
+        let mut g = Mistral5Model::load(cfg, &files, Quant::Bf16).unwrap();
+        g.load_mtp(&sf).unwrap();
+        let mut s = g.new_session();
+        g.forward_hidden(&mut s, &toks);
+        assert_eq!(g.mtp_draft(&mut s, next, 3, &[]), want);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

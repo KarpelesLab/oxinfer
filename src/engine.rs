@@ -2917,8 +2917,8 @@ impl Engine {
         }
         let mut loop_depth = None;
         let mtp = opts.mtp || side_dir.is_some();
-        if mtp && !(family == Family::Qwen || (family == Family::Inkling2 && side_dir.is_none())) {
-            bail!("MTP speculative decoding is for Qwen3.5/3.8 and Inkling-2 models");
+        if mtp && !(matches!(family, Family::Qwen | Family::Mistral5) || (family == Family::Inkling2 && side_dir.is_none())) {
+            bail!("MTP speculative decoding is for Qwen3.5/3.8, Inkling-2 and Mistral 5 models");
         }
         let dspark_given = draft_dir.as_deref().is_some_and(crate::dspark::is_draft);
         if draft_dir.is_some() && !dspark_given && family != Family::Gemma4 {
@@ -3408,6 +3408,21 @@ impl Engine {
                 }
                 decision = None;
                 let mut model = Mistral5Model::load(crate::mistral5::Mistral5Config::load(&dir)?, files, opts.quant)?;
+                // The multi-token prediction head: the checkpoint's own (`mtp_*`, the block
+                // after the last of a GGUF file), else the `mtp-*.gguf` beside a conversion.
+                if mtp && opts.draft.as_deref() != Some("none") {
+                    let from = match &side_dir {
+                        Some(d) => arena.keep_files(d, ModelFiles::open(d, false)?)?,
+                        None => files,
+                    };
+                    if !Mistral5Model::has_mtp_weights(from) {
+                        bail!(
+                            "{}: no MTP head (for a GGUF model: no mtp-*.gguf file beside it; see mtp_from)",
+                            dir.display()
+                        );
+                    }
+                    model.load_mtp(from)?;
+                }
                 if let Some(so) = stream.clone() {
                     streamer = Some(crate::stream::attach_mistral5(&mut model, files, so)?);
                 }
@@ -6238,6 +6253,31 @@ impl PendingTurn {
                 let max = limit(sess.pos);
                 if max == 0 {
                     empty(0.0)
+                } else if model.mtp_depth() > 0 && !crate::batch::contended() {
+                    // The multi-token prediction head's rounds, until another request decodes
+                    // on the model: then plain steps, which join theirs in batched ones.
+                    let mut dec = crate::mistral5::MtpRounds::new(model, sess, stop);
+                    let (d, yielded) =
+                        generate::decode_rounds_until(&mut dec, &logits, sampler, stop, max, &mut cb, &crate::batch::contended);
+                    st.drafted = dec.stats.drafted;
+                    st.accepted = dec.stats.accepted;
+                    drop(dec);
+                    match (yielded, d.tokens.last()) {
+                        (true, Some(&last)) => {
+                            let toks = d.tokens.clone();
+                            d.then(generate::decode_from(
+                                *model,
+                                sess,
+                                toks,
+                                generate::Start::Run(last),
+                                sampler,
+                                stop,
+                                max,
+                                &mut cb,
+                            ))
+                        }
+                        _ => d,
+                    }
                 } else {
                     plain!(*model, sess, base, logits, max)
                 }
@@ -9204,6 +9244,7 @@ mod tests {
             "raon",
             "nemotron",
             "mistral5",
+            "mistral5-mtp",
             "qwen4",
             "qwen4-mtp",
             "qwen4-loop",
@@ -9212,13 +9253,14 @@ mod tests {
             let dir = crate::testdir::path(&format!("reuse-{name}"));
             let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
             write_reuse_model(name, &dir);
-            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron" | "mistral5") || name.starts_with("qwen4");
+            let checkpointed =
+                matches!(name, "qwen35" | "kimi" | "raon" | "nemotron") || name.starts_with("qwen4") || name.starts_with("mistral5");
             let load = |reuse: &str| {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
                 o.set("prompt_reuse", reuse).unwrap();
                 o.set("lookup", "0").unwrap();
-                o.set("mtp", if name == "qwen4-mtp" { "1" } else { "0" }).unwrap();
+                o.set("mtp", if name.ends_with("-mtp") { "1" } else { "0" }).unwrap();
                 if name == "qwen4-loop" {
                     o.set("loop", adapter.to_str().unwrap()).unwrap();
                 }
@@ -9402,7 +9444,7 @@ mod tests {
             "kimi" => crate::kimi::tests::write_engine_model(dir),
             "raon" => crate::raon::tests::write_engine_model(dir),
             "nemotron" => crate::nemotron::tests::write_engine_model(dir),
-            "mistral5" => drop(crate::mistral5::tiny::write_engine_model(dir).unwrap()),
+            "mistral5" | "mistral5-mtp" => drop(crate::mistral5::tiny::write_engine_model(dir).unwrap()),
             "mistral" => drop(crate::mistral4::tiny::write_tiny(dir, serde_json::json!({})).unwrap()),
             "qwen35" => crate::qwen::tiny::write(dir, false, false).unwrap(),
             "qwen3" | "llama" => crate::qwen::tiny::write_dense(dir, name == "llama").unwrap(),

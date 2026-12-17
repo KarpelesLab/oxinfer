@@ -316,7 +316,8 @@ impl Header {
     /// (`<arch>.nextn_predict_layers`, the layers past the main ones): one whose release may
     /// ship the layer as a sidecar ([`mtp_sidecar_name`]).
     pub fn lacks_qwen_mtp(&self) -> bool {
-        self.arch().starts_with("qwen") && self.arch_u64("nextn_predict_layers").unwrap_or(0) == 0
+        // (And llama.cpp's Mistral 5 files, whose conversions ship the head as `mtp-*.gguf`.)
+        (self.arch().starts_with("qwen") || self.arch() == "nemochonk") && self.arch_u64("nextn_predict_layers").unwrap_or(0) == 0
     }
 
     fn arch_u64(&self, k: &str) -> Option<usize> {
@@ -1764,7 +1765,7 @@ fn unnamed_part(dir: &Path, no: usize, count: usize) -> Option<std::path::PathBu
         .flat_map(|rd| rd.flatten().map(|e| e.path()))
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.ends_with(".gguf") && split_name(n).is_none() && !is_mmproj_name(n) && !n.starts_with("dspark")
+            n.ends_with(".gguf") && split_name(n).is_none() && !is_mmproj_name(n) && !is_mtp_name(n) && !n.starts_with("dspark")
         })
         .find(|p| header(p).is_ok_and(|h| matches_part(&h)))
         .or_else(|| {
@@ -1838,6 +1839,13 @@ pub fn is_mmproj_name(name: &str) -> bool {
     n.ends_with(".gguf") && (n.starts_with("mmproj") || ["-mmproj", "_mmproj", ".mmproj"].iter().any(|p| n.contains(p)))
 }
 
+/// Whether a file name is a separate multi-token prediction head's, as the conversions of
+/// Mistral 5 name it: `mtp-*.gguf` (Serveurperso's `mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`).
+pub fn is_mtp_name(name: &str) -> bool {
+    let n = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    n.ends_with(".gguf") && n.starts_with("mtp-")
+}
+
 /// Whether a file name is a DSpark draft's as releases name it: `dspark*.gguf` (unsloth's
 /// `dspark-Mistral-Large-4-1T-A52B-Q8_0.gguf`) or `*-DSpark.gguf` (AtomicChat's
 /// `DeepSeek-V4.1-Flash-1214-DSpark.gguf`), case-insensitive. The names
@@ -1860,7 +1868,12 @@ pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.ends_with(".gguf") && !is_mmproj_name(n) && !is_ngram_name(n) && !is_dspark_name(n) && split_name(n).is_none_or(|s| s.1 == 1)
+            n.ends_with(".gguf")
+                && !is_mmproj_name(n)
+                && !is_mtp_name(n)
+                && !is_ngram_name(n)
+                && !is_dspark_name(n)
+                && split_name(n).is_none_or(|s| s.1 == 1)
         })
         .collect();
     ggufs.sort();

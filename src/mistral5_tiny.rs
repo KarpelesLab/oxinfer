@@ -226,6 +226,76 @@ pub fn write_tiny_mmproj(dir: &Path, path: &Path) -> Result<()> {
     std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }
 
+/// The multi-token prediction head of the checkpoint in `dir` (bf16 experts) as a GGUF file of
+/// its own, as llama.cpp's conversions keep it (`mtp-*.gguf`): the block after the model's
+/// last, with the `nextn.*` tensors, in float32.
+pub fn write_tiny_mtp_gguf(dir: &Path, path: &Path) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    let c = Mistral5Config::load(dir)?;
+    let m = c.mtp.as_ref().context("no MTP head")?;
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let (h, n) = (c.dim, c.blocks.len());
+    let (ne, f, l) = (c.moe.experts, c.moe.hidden, c.moe.latent);
+    let (q, kv, ic) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim, &m.indexer);
+    let blk = format!("blk.{n}.");
+    let p = "mtp_layers.0.";
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut names: Vec<(&str, String, Vec<usize>)> = vec![
+        ("nextn.eh_proj.weight", "mtp_linear.weight".into(), vec![h, 2 * h]),
+        ("nextn.enorm.weight", "mtp_norm_e.weight".into(), vec![h]),
+        ("nextn.hnorm.weight", "mtp_norm_h.weight".into(), vec![h]),
+        ("nextn.shared_head_norm.weight", "mtp_norm.weight".into(), vec![h]),
+    ];
+    for (to, from, shape) in [
+        ("attn_norm.weight", "attention_norm.weight", vec![h]),
+        ("ffn_norm.weight", "ffn_norm.weight", vec![h]),
+        ("attn_q.weight", "attention.wq.weight", vec![q, h]),
+        ("attn_k.weight", "attention.wk.weight", vec![kv, h]),
+        ("attn_v.weight", "attention.wv.weight", vec![kv, h]),
+        ("attn_output.weight", "attention.wo.weight", vec![h, q]),
+        ("indexer.q_norm.weight", "attention.indexer.q_input_norm.weight", vec![h]),
+        ("indexer.q_norm.bias", "attention.indexer.q_input_norm.bias", vec![h]),
+        (
+            "indexer.attn_q_b.weight",
+            "attention.indexer.wq_b.weight",
+            vec![ic.heads * ic.dim, h],
+        ),
+        ("indexer.attn_k.weight", "attention.indexer.wk.weight", vec![ic.dim, h]),
+        ("indexer.k_norm.weight", "attention.indexer.k_norm.weight", vec![ic.dim]),
+        ("indexer.k_norm.bias", "attention.indexer.k_norm.bias", vec![ic.dim]),
+        ("indexer.proj.weight", "attention.indexer.weights_proj.weight", vec![ic.heads, h]),
+        ("ffn_latent_down.weight", "routed_expert_down_proj.weight", vec![l, h]),
+        ("ffn_latent_up.weight", "routed_expert_up_proj.weight", vec![h, l]),
+        ("ffn_routed_norm.weight", "routed_expert_norm.weight", vec![l]),
+        ("ffn_gate_inp.weight", "gate.weight", vec![ne, h]),
+        ("ffn_up_shexp.weight", "shared_experts.w1.weight", vec![f, h]),
+        ("ffn_down_shexp.weight", "shared_experts.w2.weight", vec![h, f]),
+        ("exp_probs_b.bias", "router_biases", vec![ne]),
+    ] {
+        names.push((to, format!("{p}{from}"), shape));
+    }
+    if m.shortcut {
+        names.push(("ffn_pre_exp_norm.weight", format!("{p}shortcut_moe_pre_norm.weight"), vec![h]));
+    }
+    for (to, from, shape) in names {
+        tensors.push((format!("{blk}{to}"), shape, files.f32(&from).with_context(|| from.clone())?));
+    }
+    for (to, w, shape) in [("ffn_up_exps", "w1", vec![ne, f, l]), ("ffn_down_exps", "w2", vec![ne, l, f])] {
+        let mut all = Vec::new();
+        for e in 0..ne {
+            all.extend(files.f32(&format!("{p}experts.{e}.{w}.weight"))?);
+        }
+        tensors.push((format!("{blk}{to}.weight"), shape, all));
+    }
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("nemochonk")),
+        ("nemochonk.block_count", Meta::U32(n as u32 + 1)),
+        ("nemochonk.nextn_predict_layers", Meta::U32(1)),
+        ("nemochonk.embedding_length", Meta::U32(h as u32)),
+    ];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}
+
 /// The tiny model with the tokenizer of [`tiny_tekken`], as the engine loads it.
 pub fn write_engine_model(dir: &Path) -> Result<Mistral5Config> {
     write_tiny(dir, &tiny_params(TINY_VOCAB, json!({})))

@@ -129,6 +129,13 @@ pub trait Target: TextLm {
     fn vocab_size(&self) -> usize;
     /// Drops cached positions at or beyond `len`.
     fn truncate(&self, sess: &mut Self::Sess, len: usize);
+    /// Speculative decoding with a drafting head the model itself holds, over `sess` (Mistral
+    /// 5's multi-token prediction head, [`crate::mistral5::MtpRounds`]): the rounds a reply
+    /// decodes with instead of plain steps, committing tokens up to one of `stop`. None (the
+    /// default) when the model has no such head loaded.
+    fn own_rounds<'s>(&'s self, _sess: &'s mut Self::Sess, _stop: &[u32]) -> Option<Box<dyn crate::generate::RoundDecoder + 's>> {
+        None
+    }
     /// Goes back to `len`, further than [`Target::truncate`] goes where the target keeps a
     /// checkpoint there ([`DsparkDecoder::plain_turn_checkpointed`]); by default `truncate`.
     fn cut_back(&self, sess: &mut Self::Sess, len: usize) {
