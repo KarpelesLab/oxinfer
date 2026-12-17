@@ -272,17 +272,31 @@ fn axpy_rows(l: &Lin, r0: usize, r1: usize, n_in: usize, g: &[f32], gs: usize, n
     }
 }
 
+/// Row ranges [`lin_t`] sums into accumulators of their own at most (few tokens): a constant,
+/// not the pool's thread count, so that a gradient does not depend on how many threads ran it.
+const LIN_T_PARTS: usize = 32;
+/// Tokens from which [`lin_t`] gives each task a range of tokens instead (a constant for the
+/// same reason: the two ways add a token's rows up in different orders).
+const LIN_T_BY_TOKEN: usize = 64;
+
 /// The transposed product of a frozen weight: `out += g W` for `g` `[n, rows]` (the gradient of
 /// the first `rows` outputs) and `out` `[n, n_in]`, on rows of `W` dequantized to f32 a block at
 /// a time. Many tokens: each task takes a range of tokens; few: a range of rows into an
 /// accumulator of its own, added in task order.
+///
+/// The sums' order is a function of the shapes alone. It used to follow the pool's thread
+/// count (one accumulator per thread, and by tokens from 8 tokens a thread), so the same pass
+/// gave gradients 1e-7 apart on pools of different sizes: what `tests::gradient_window` met
+/// once in eight runs of the lib tests, whose other tests install pools of 1 to 4 threads in
+/// the same process while it runs.
 fn lin_t(l: &Lin, rows: usize, n_in: usize, g: &[f32], n: usize, out: &mut [f32]) {
     if n == 0 || rows == 0 {
         return;
     }
     debug_assert!(g.len() == n * rows && out.len() == n * n_in);
     let th = crate::pool::threads();
-    if n >= 8 * th || rows <= RB {
+    if n >= LIN_T_BY_TOKEN || rows <= RB {
+        // (Each token's sums run over the rows in order whatever the tasks' ranges.)
         let tasks = (n / 8).clamp(1, th * 2);
         let op = P(out.as_mut_ptr());
         crate::pool::run(tasks, &|k| {
@@ -294,7 +308,7 @@ fn lin_t(l: &Lin, rows: usize, n_in: usize, g: &[f32], n: usize, out: &mut [f32]
         });
         return;
     }
-    let tasks = rows.div_ceil(RB).min(th);
+    let tasks = rows.div_ceil(RB).min(LIN_T_PARTS);
     let per = rows.div_ceil(tasks).next_multiple_of(RB);
     let mut local = vec![0f32; tasks * n * n_in];
     let lp = P(local.as_mut_ptr());
@@ -2181,6 +2195,32 @@ mod tests {
         assert_eq!(cut.loss, full.loss);
         assert!(gc.iter().flat_map(|g| g.0.iter().chain(&g.1)).all(|x| x.is_finite()));
         assert!(gc != gf);
+    }
+
+    /// A pass's loss and gradients are those of the same pass on a pool of any size: bit for
+    /// bit, since the lib tests' other tests install pools of their own in this process (what
+    /// `gradient_window` compares would differ otherwise).
+    #[test]
+    fn gradients_do_not_depend_on_the_thread_count() {
+        let (_dir, m) = tiny("threads");
+        let t = 40;
+        let toks = tokens(t);
+        let ad = adapter(&m, &TARGETS);
+        let run = |threads: usize, window: Option<usize>| {
+            crate::pool::init(threads);
+            let tr = Trainer::new(&m, window).unwrap();
+            let mut g = ad.zero_grads();
+            let p = tr.pass(Some(&ad), &toks, t - 14, true, OBJ, Some((&mut g, 1.0))).unwrap();
+            (p.loss, g)
+        };
+        for window in [None, Some(4)] {
+            let want = run(1, window);
+            for threads in [2, 3, 5, 8, 24] {
+                let got = run(threads, window);
+                assert_eq!(got.0.to_bits(), want.0.to_bits(), "{threads} threads, window {window:?}: loss");
+                assert!(got.1 == want.1, "{threads} threads, window {window:?}: gradients");
+            }
+        }
     }
 
     /// The adapter saved as a PEFT folder and attached to the model as `--lora` does gives the
