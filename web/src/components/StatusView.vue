@@ -56,6 +56,16 @@ const pressure = computed(() => {
   return null;
 });
 
+// A model whose decode plan found no room on its device (`decode`; a discrete card that other
+// sessions, another model or another process fills): its steps run on the host, slower,
+// until the card has room, or its requests wait for that room.
+function decodeLine(d) {
+  const free = /\((\d+) MB free\)/.exec(d);
+  if (d.startsWith('host:')) return `Decoding on the host: no room on the device${free ? ` (${free[1]} MB free)` : ''}`;
+  if (d.startsWith('waiting:')) return 'Requests wait for room on the device';
+  return d;
+}
+
 // A request waiting for its model's turn behind others (`turn`): it is not stuck.
 function turnLine(r) {
   const at = r.prompt ? ` (prompt: ${r.prompt.done} of ${r.prompt.total} tokens)` : '';
@@ -410,7 +420,10 @@ onUnmounted(() => {
                     <div v-if="m.requests" class="hint">{{ m.requests }} request{{ m.requests === 1 ? '' : 's' }}</div>
                     <div v-else-if="m.idle_secs != null" class="hint">idle {{ fmtSecs(m.idle_secs) }}</div>
                   </td>
-                  <td>{{ m.device || '—' }}</td>
+                  <td>
+                    {{ m.device || '—' }}
+                    <div v-if="m.decode" class="hint warn-text">{{ decodeLine(m.decode) }}</div>
+                  </td>
                   <td class="num-col">
                     {{ m.memory ? fmtBytes(m.memory) : '—' }}
                     <div v-if="m.vram" class="hint">{{ fmtBytes(m.vram) }} on the GPU</div>
