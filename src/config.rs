@@ -421,6 +421,10 @@ pub fn model_type(dir: &Path) -> Result<String> {
     if crate::gguf::is_gguf(dir) {
         return Ok(crate::gguf::header(dir)?.model_type()?.to_string());
     }
+    // Mistral 5 in Mistral's own layout: `params.json` only.
+    if crate::mistral5::is_native_dir(dir) {
+        return Ok(crate::mistral5::MODEL_TYPE.to_string());
+    }
     let raw: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
     // Unlimited-SVG's `model_type` is DeepSeek-VL2's: by architecture.
     if let Some(mt) = crate::unlimited_svg::arch_model_type(&raw) {

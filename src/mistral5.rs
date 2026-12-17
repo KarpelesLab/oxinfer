@@ -1,0 +1,1877 @@
+//! Mistral 5 Nano and Flash ("NemoChonk": mistralai/NemoChonk-Nano-95B-A7B-Preview and
+//! mistralai/NemoChonk-Flash-422B-A24B-Preview; Mistral's `params.json` / `consolidated*`
+//! layout, called `mistral_large5` here as in Mistral's serving code; llama.cpp `nemochonk`).
+//!
+//! `hybrid_layer_pattern` spells the stack one sublayer a character: a mixer (`M`: a Gated
+//! DeltaProduct recurrence, `*`: attention) followed by at most one feed-forward (`-`: dense,
+//! `E`: a mixture of experts). A block is a mixer with its feed-forward.
+//!
+//! - Wide residual: three residual streams, all starting as the token's embedding. A sublayer
+//!   reads `rms_norm(sum_s sigmoid(read_logit[s]) x_s)` and writes its output `y` back as
+//!   `x_s <- x_s (1 - max_forget sigmoid(-retention_logit[s])) + 2 sigmoid(write_logit[s]) y`.
+//!   A block's mixer input and the routed experts' input (the "shortcut") are both read before
+//!   the mixer writes; the final hidden state is one more read.
+//! - Gated DeltaProduct (`M`): projections give a query (`heads x 128`), three keys and three
+//!   values per head (`heads x 3 x 128`, `heads x 3 x 64`), an output gate, a decay logit per
+//!   head and three update strengths per head. Query, keys and values go through a causal
+//!   depthwise convolution (kernel 4, no bias) and SiLU. Per head, with a state `S` of
+//!   `[64, 128]`: `S <- exp(g) S` with `g = -exp(A_log) softplus(decay + dt_bias)` (clamped
+//!   from below by `decay.lower_bound` when set), then for each of the three updates
+//!   `S <- S + beta_j (v_j - S k_j) k_j^T` with `k_j` L2-normalized and `beta_j` a sigmoid, then
+//!   the read `S q / sqrt(128)` with `q` L2-normalized. The read times `silu(gate)`, RMS-normed
+//!   per head, projected out.
+//! - Attention (`*`): multi-query attention (one key / value head) without any position
+//!   encoding. Past `dsa.topk` (2048) cached positions a token attends only to the `topk`
+//!   positions its block's indexer scores highest: `sum_h w_h relu(q_h . k)`, with `q` from the
+//!   layer-normed input (`heads x 128`), `k` a layer-normed projection of each position's input
+//!   (128, kept beside the KV cache) and `w` a projection of the input times
+//!   `(heads * 128)^-0.5`.
+//! - Feed-forwards use `w2(act(w1 x))` with `act(x) = (16 tanh(relu(x) / 16))^2`. A mixture
+//!   routes on the shortcut: sigmoid scores, the top 10 of `score + bias` (`router_bias_space`
+//!   "score") or `logit + bias` ("logit"), their scores renormalized to sum 1 and times
+//!   `routed_scale`. The experts work in a latent space (`routed_expert_down_proj` of the
+//!   shortcut, 768 or 1536 wide); their weighted sum is RMS-normed and projected back
+//!   (`routed_expert_up_proj`), and added to a shared expert that reads the feed-forward's own
+//!   input.
+//!
+//! Everything runs in float32 on the stored weights. The reference serves the trunk with FP8
+//! weights and FP8 activations rounded at run time, FP8 KV and indexer caches and bf16 residual
+//! streams: its outputs differ from these in the low bits (see docs/mistral-5.md). The trunk's
+//! bf16 tensors already hold the FP8 values (the `qscale_weight` companions are not needed);
+//! the routed experts are MXFP4 and stay so (repacked into ggml's MXFP4 blocks, the same
+//! values).
+//!
+//! Checkpoints: Mistral's layout (tensor names by sublayer index: a mixture's tensors sit under
+//! its mixer's index, a dense feed-forward's under its own) and llama.cpp GGUF files, whose
+//! tensors are named by block and store the stream weights after their sigmoids, `-exp(A_log)`,
+//! one convolution kernel for query, keys and values, and the keys, values and update strengths
+//! ordered update first (`[update, head]` instead of `[head, update]`): see [`gguf_name`].
+//!
+//! The session keeps, per recurrent block, the convolution's last three inputs and the heads'
+//! states. Those cannot be rebuilt for an earlier position, so going back takes a checkpoint
+//! ([`Mistral5Session::checkpoint`]), as for Nemotron-H's Mamba states.
+//!
+//! Runtime interventions ([`crate::intervene`]): the residual of a token is the mean of its
+//! three streams ([`crate::intervene::State::point_copies`]), after the embeddings (point 0)
+//! and after block `l` (point `2 l + 2`); neurons are the inputs of `w2` of a dense
+//! feed-forward, of the shared expert and of the routed experts.
+
+use crate::intervene::{NeuronHook, Target};
+use crate::kernels::*;
+use crate::model::{
+    LayerCache, Lin, Quant, Table, attention, attention_prefill, linear, linear_grouped, linear_multi, load_lin, load_lin_experts,
+    table_quant,
+};
+use crate::prof::{self, Cat};
+use crate::quant::PageVec;
+use crate::safetensors::ModelFiles;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::path::Path;
+
+/// The model type of a Mistral 5 checkpoint in Mistral's layout (it has no `config.json`).
+pub const MODEL_TYPE: &str = "mistral_large5";
+
+/// Whether `model_type` (or a GGUF architecture) is this family.
+pub fn is_model_type(mt: &str) -> bool {
+    matches!(mt, MODEL_TYPE | "nemochonk" | "mistral5")
+}
+
+/// Whether `dir` holds a checkpoint in Mistral's layout of this family: a `params.json` with a
+/// `hybrid_layer_pattern` and no `config.json`.
+pub fn is_native_dir(dir: &Path) -> bool {
+    !crate::fsx::exists(&dir.join("config.json")) && params(dir).is_some_and(|p| p.get("hybrid_layer_pattern").is_some())
+}
+
+/// `params.json` of `dir`.
+pub fn params(dir: &Path) -> Option<Value> {
+    serde_json::from_slice(&crate::fsx::read(&dir.join("params.json")).ok()?).ok()
+}
+
+/// Whether `files` is a checkpoint of this family in Mistral's naming.
+pub(crate) fn is_native(files: &ModelFiles) -> bool {
+    files.has("wide_residual_readout.read_logit") && files.has("tok_embeddings.weight")
+}
+
+/// The MXFP4 tensors of a checkpoint in Mistral's naming: the routed experts' `weight` (U8,
+/// two E2M1 codes a byte) beside a `weight_scale`.
+pub(crate) fn packed_names(files: &ModelFiles) -> std::collections::HashSet<String> {
+    files
+        .names()
+        .filter(|n| n.ends_with(".weight") && files.info(n).is_some_and(|i| i.dtype == "U8") && files.has(&format!("{n}_scale")))
+        .cloned()
+        .collect()
+}
+
+/// The name a tensor of Mistral's layout is read under: the vision tower and projector as
+/// transformers names them (what [`crate::pixtral`] reads, see
+/// [`crate::mistral4::native_name`]), the MXFP4 experts as compressed-tensors names them
+/// (`weight_packed`, what [`crate::model::load_lin`] repacks); the rest keeps its name.
+pub(crate) fn native_name(n: &str, packed: &std::collections::HashSet<String>) -> Option<String> {
+    if packed.contains(n) {
+        return Some(format!("{n}_packed"));
+    }
+    let vision = [
+        "vision_encoder.",
+        "pre_mm_projector_norm.",
+        "patch_merger.",
+        "vision_language_adapter.",
+    ];
+    if vision.iter().any(|p| n.starts_with(p)) {
+        return crate::mistral4::native_name(n);
+    }
+    None
+}
+
+/// The mixer of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MixerKind {
+    /// Gated DeltaProduct (`M`).
+    Gdp,
+    /// Sparse multi-query attention (`*`).
+    Attention,
+}
+
+/// The feed-forward of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FfnKind {
+    None,
+    /// `-`
+    Dense,
+    /// `E`
+    Moe,
+}
+
+/// A mixer with its feed-forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub mixer: MixerKind,
+    pub ffn: FfnKind,
+    /// The index the mixer's tensors are named by (`layers.{layer}.`).
+    pub layer: usize,
+    /// The index the feed-forward's tensors are named by.
+    pub ffn_layer: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdpConfig {
+    pub heads: usize,
+    pub qk_dim: usize,
+    pub v_dim: usize,
+    pub kernel: usize,
+    /// Updates per token.
+    pub householder: usize,
+    /// The lowest log decay, when clamped.
+    pub decay_min: Option<f32>,
+}
+
+impl GdpConfig {
+    /// Channels of the convolution: the query, the keys and the values of all heads.
+    pub fn channels(&self) -> usize {
+        self.heads * (self.qk_dim + self.householder * (self.qk_dim + self.v_dim))
+    }
+    /// Width of the mixer's output before `wo`.
+    pub fn inner(&self) -> usize {
+        self.heads * self.v_dim
+    }
+    /// Floats of the heads' states.
+    pub fn state(&self) -> usize {
+        self.heads * self.v_dim * self.qk_dim
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexerConfig {
+    pub topk: usize,
+    pub heads: usize,
+    pub dim: usize,
+    pub eps: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeConfig {
+    pub experts: usize,
+    pub top_k: usize,
+    pub scale: f32,
+    /// Width of an expert's hidden layer (and of the shared expert's).
+    pub hidden: usize,
+    /// Width of the latent space the routed experts work in.
+    pub latent: usize,
+    /// The selection bias is added to the logits rather than to the sigmoid scores.
+    pub bias_on_logits: bool,
+}
+
+/// The multi-token prediction head: one attention + mixture layer applied `depth` times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MtpConfig {
+    pub depth: usize,
+    /// The routed experts read `shortcut_moe_pre_norm` of the layer's input rather than the
+    /// feed-forward's input.
+    pub shortcut: bool,
+    pub indexer: IndexerConfig,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mistral5Config {
+    pub dim: usize,
+    pub vocab_size: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    /// Width of a dense feed-forward's hidden layer.
+    pub hidden_dim: usize,
+    pub norm_eps: f32,
+    /// `max_position_embeddings`: the context the model was trained for.
+    pub context: usize,
+    pub blocks: Vec<Block>,
+    /// Residual streams.
+    pub streams: usize,
+    pub max_forget: f32,
+    /// `squared_relu_tanh_clamp_scale`.
+    pub clamp: f32,
+    pub gdp: GdpConfig,
+    pub indexer: IndexerConfig,
+    pub moe: MoeConfig,
+    pub mtp: Option<MtpConfig>,
+    /// A llama.cpp GGUF file's layout (see the module docs).
+    pub gguf: bool,
+}
+
+fn indexer_of(d: &Value) -> Result<IndexerConfig> {
+    let u = |k: &str| d[k].as_u64().map(|x| x as usize).with_context(|| format!("dsa.{k}"));
+    if d["rope_head_dim"].as_u64().unwrap_or(0) != 0 {
+        bail!("mistral_large5: an indexer with rotary dimensions is not supported");
+    }
+    Ok(IndexerConfig {
+        topk: u("topk")?,
+        heads: u("n_heads")?,
+        dim: u("head_dim")?,
+        eps: d["norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+    })
+}
+
+/// The blocks of a layer pattern, the tensors named by sublayer (Mistral's layout) or by block.
+pub fn blocks_of(pattern: &str, by_block: bool) -> Result<Vec<Block>> {
+    let ch: Vec<char> = pattern.chars().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < ch.len() {
+        let mixer = match ch[i] {
+            'M' => MixerKind::Gdp,
+            '*' => MixerKind::Attention,
+            c => bail!("mistral_large5: layer pattern {pattern:?}: {c:?} at {i} where a mixer (M or *) was expected"),
+        };
+        let ffn = match ch.get(i + 1) {
+            Some('-') => FfnKind::Dense,
+            Some('E') => FfnKind::Moe,
+            _ => FfnKind::None,
+        };
+        let b = blocks.len();
+        blocks.push(Block {
+            mixer,
+            ffn,
+            layer: if by_block { b } else { i },
+            // (A mixture's tensors are named by its mixer's sublayer.)
+            ffn_layer: match ffn {
+                _ if by_block => b,
+                FfnKind::Dense => i + 1,
+                _ => i,
+            },
+        });
+        i += if ffn == FfnKind::None { 1 } else { 2 };
+    }
+    if blocks.is_empty() {
+        bail!("mistral_large5: empty layer pattern");
+    }
+    Ok(blocks)
+}
+
+impl Mistral5Config {
+    /// The config of a checkpoint folder (`params.json`) or of a GGUF file.
+    pub fn load(dir: &Path) -> Result<Self> {
+        if crate::gguf::is_gguf(dir) {
+            return Self::from_json(&crate::gguf::header(dir)?.config_json()?);
+        }
+        let p = params(dir).with_context(|| format!("no params.json in {}", dir.display()))?;
+        Self::from_json(&p)
+    }
+
+    /// From `params.json` (with `"gguf": true`: tensors named and laid out as in a GGUF file).
+    pub fn from_json(p: &Value) -> Result<Self> {
+        let u = |v: &Value, k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("mistral_large5: no {k}"));
+        let gguf = p["gguf"].as_bool().unwrap_or(false);
+        let pattern = p["hybrid_layer_pattern"]
+            .as_str()
+            .context("mistral_large5: no hybrid_layer_pattern")?;
+        let blocks = blocks_of(pattern, gguf)?;
+        if let Some(n) = p["n_layers"].as_u64()
+            && n as usize != pattern.chars().count()
+        {
+            bail!(
+                "mistral_large5: a layer pattern of {} sublayers for n_layers {n}",
+                pattern.chars().count()
+            );
+        }
+        let unsupported = |what: &str| -> Result<()> { bail!("mistral_large5: {what} is not supported") };
+        if p["nope"].as_str().is_some_and(|s| s != "nope") {
+            unsupported("attention with positions (nope)")?;
+        }
+        if p["ffn_type"].as_str().is_some_and(|s| s != "squared_relu") {
+            unsupported("this ffn_type")?;
+        }
+        for k in [
+            "ragged_attention",
+            "softmax_tanh_gating",
+            "llama_4_scaling",
+            "kv_lora_rank",
+            "yarn",
+            "kv_sharing",
+        ] {
+            if !p[k].is_null() {
+                unsupported(k)?;
+            }
+        }
+        if p["tied_embeddings"].as_bool() == Some(true) || p["ssmax_scaling"].as_bool() == Some(true) || p["lerope"].as_bool() == Some(true)
+        {
+            unsupported("tied embeddings, ssmax scaling or lerope")?;
+        }
+        let g = &p["gdp"];
+        if g["output_gate"].as_str().is_some_and(|s| s != "mamba2") || g["decay"]["activation"].as_str().is_some_and(|s| s != "softplus") {
+            unsupported("this GDP output gate or decay activation")?;
+        }
+        let gdp = GdpConfig {
+            heads: u(g, "n_qk_heads")?,
+            qk_dim: u(g, "qk_head_dim")?,
+            v_dim: u(g, "v_head_dim")?,
+            kernel: u(g, "conv_kernel_size")?,
+            householder: u(g, "num_householder")?,
+            decay_min: g["decay"]["lower_bound"].as_f64().map(|x| x as f32),
+        };
+        if g["n_v_heads"].as_u64().is_some_and(|n| n as usize != gdp.heads) || gdp.kernel < 2 || gdp.householder == 0 {
+            unsupported("a GDP mixer with other value heads than key heads, or without convolution")?;
+        }
+        let m = &p["moe"];
+        if m["renorm_strategy"].as_str().is_some_and(|s| s != "NORMALIZED_SIGMOID")
+            || m["num_expert_groups"].as_u64().unwrap_or(1) != 1
+            || m["num_shared_experts"].as_u64().unwrap_or(1) != 1
+            || m["route_every_n"].as_u64().unwrap_or(1) != 1
+            || m["expert_latent_rms_norm"].as_bool() == Some(false)
+            || m["shortcut_moe_pos1"].as_bool() == Some(false)
+        {
+            unsupported("this mixture of experts (routing, groups, shared experts, latent norm or shortcut)")?;
+        }
+        let moe = MoeConfig {
+            experts: u(m, "num_experts")?,
+            top_k: u(m, "num_experts_per_tok")?,
+            scale: m["routed_scale"].as_f64().unwrap_or(1.0) as f32,
+            hidden: u(m, "expert_hidden_dim")?,
+            latent: u(m, "expert_latent_dim")?,
+            bias_on_logits: match m["router_bias_space"].as_str().unwrap_or("logit") {
+                "logit" => true,
+                "score" => false,
+                s => bail!("mistral_large5: router bias space {s:?}"),
+            },
+        };
+        if moe.top_k == 0 || moe.top_k > moe.experts {
+            bail!("mistral_large5: {} experts per token of {}", moe.top_k, moe.experts);
+        }
+        let w = &p["residual"]["wide_residual"];
+        if w["wide_embedding"].as_bool() == Some(true) || !p["residual"]["residual_discount"].is_null() {
+            unsupported("a wide embedding or residual discount")?;
+        }
+        let indexer = indexer_of(&p["dsa"])?;
+        // Every attention block runs its own indexer.
+        if let Some(sh) = p["dsa"]["sharing"].as_str() {
+            let sh: Vec<&str> = sh.split(',').collect();
+            for (i, c) in pattern.chars().enumerate() {
+                if c == '*' && sh.get(i).is_some_and(|s| *s != "full") {
+                    unsupported("an attention block that shares another's indexer")?;
+                }
+            }
+        }
+        let mtp = match &p["mtp"] {
+            Value::Null => None,
+            t => {
+                if t["n_layers"].as_u64() != Some(1)
+                    || t["is_moe"].as_bool() != Some(true)
+                    || t["norm_strategy"].as_str() != Some("megatron")
+                    || !t["dspark"].is_null()
+                {
+                    None
+                } else {
+                    Some(MtpConfig {
+                        depth: u(t, "depth")?,
+                        shortcut: t["shortcut_moe"].as_bool().unwrap_or(false),
+                        indexer: indexer_of(&t["dsa"])?,
+                    })
+                }
+            }
+        };
+        let c = Self {
+            dim: u(p, "dim")?,
+            vocab_size: u(p, "vocab_size")?,
+            n_heads: u(p, "n_heads")?,
+            n_kv_heads: p["n_kv_heads"].as_u64().unwrap_or(1) as usize,
+            head_dim: u(p, "head_dim")?,
+            hidden_dim: u(p, "hidden_dim")?,
+            norm_eps: p["norm_eps"].as_f64().unwrap_or(1e-5) as f32,
+            context: p["max_position_embeddings"].as_u64().unwrap_or(1 << 20) as usize,
+            blocks,
+            streams: w["num_residuals"].as_u64().unwrap_or(3) as usize,
+            max_forget: w["retention"]["max_forget"].as_f64().unwrap_or(0.1) as f32,
+            clamp: p["squared_relu_tanh_clamp_scale"].as_f64().unwrap_or(16.0) as f32,
+            gdp,
+            indexer,
+            moe,
+            mtp,
+            gguf,
+        };
+        if c.streams == 0 || c.n_kv_heads == 0 || !c.n_heads.is_multiple_of(c.n_kv_heads) || !c.head_dim.is_multiple_of(4) {
+            bail!("mistral_large5: bad stream or attention head counts");
+        }
+        Ok(c)
+    }
+
+    pub fn n_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
+/// How a block's sublayer reads the streams and writes its output back (the weights after
+/// their sigmoids): `read[s]`, and `x_s <- keep[s] x_s + write[s] y`.
+struct Conn {
+    read: Vec<f32>,
+    keep: Vec<f32>,
+    write: Vec<f32>,
+}
+
+struct Gdp<'a> {
+    q: Lin<'a>,     // [heads * dk, H]
+    k: Lin<'a>,     // [heads * r * dk, H]
+    v: Lin<'a>,     // [heads * r * dv, H]
+    gate: Lin<'a>,  // [heads * dv, H]
+    decay: Lin<'a>, // [heads, H]
+    beta: Lin<'a>,  // [heads * r, H]
+    /// The depthwise kernels over `[q | k | v]`, `[kernel][channels]` (the last multiplies the
+    /// current token).
+    conv_w: Vec<f32>,
+    /// `-exp(A_log)` per head.
+    a: Vec<f32>,
+    dt_bias: Vec<f32>,
+    norm: Vec<f32>,
+    out: Lin<'a>, // [H, heads * dv]
+}
+
+struct Indexer<'a> {
+    q_norm_w: Vec<f32>,
+    q_norm_b: Vec<f32>,
+    q: Lin<'a>, // [heads * dim, H]
+    k: Lin<'a>, // [dim, H]
+    k_norm_w: Vec<f32>,
+    k_norm_b: Vec<f32>,
+    w: Lin<'a>, // [heads, H]
+    cfg: IndexerConfig,
+}
+
+struct Attn<'a> {
+    q: Lin<'a>,
+    k: Lin<'a>,
+    v: Lin<'a>,
+    o: Lin<'a>,
+    indexer: Indexer<'a>,
+}
+
+/// `w2(act(w1 x))`.
+struct Mlp<'a> {
+    w1: Lin<'a>,
+    w2: Lin<'a>,
+    inter: usize,
+}
+
+struct Moe<'a> {
+    router: Vec<f32>, // [experts, H]
+    bias: Vec<f32>,
+    down: Lin<'a>,    // [latent, H]
+    up: Lin<'a>,      // [H, latent]
+    norm: Vec<f32>,   // [latent]
+    w1: Vec<Lin<'a>>, // per expert [hidden, latent]
+    w2: Vec<Lin<'a>>, // per expert [latent, hidden]
+    shared: Mlp<'a>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Mixer<'a> {
+    Gdp(Gdp<'a>),
+    Attn(Attn<'a>),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Ffn<'a> {
+    None,
+    Dense(Mlp<'a>),
+    /// The mixture, how the routed experts' input is read (the read weights and its norm).
+    Moe(Moe<'a>, Vec<f32>, Vec<f32>),
+}
+
+struct Layer<'a> {
+    norm: Vec<f32>,
+    conn: Conn,
+    mixer: Mixer<'a>,
+    ffn_norm: Vec<f32>,
+    ffn_conn: Option<Conn>,
+    ffn: Ffn<'a>,
+}
+
+/// The decoding state of one block.
+#[derive(Clone)]
+enum BlockState {
+    /// The last `kernel - 1` inputs of the convolution (`[kernel - 1, channels]`, oldest
+    /// first) and each head's `[v_dim, qk_dim]` state.
+    Gdp { conv: PageVec<f32>, state: PageVec<f32> },
+    /// Keys and values, and beside them the indexer's key of every position.
+    Attn(LayerCache),
+}
+
+#[derive(Clone)]
+pub struct Mistral5Session {
+    blocks: Vec<BlockState>,
+    pub pos: usize,
+    /// Runtime interventions ([`crate::intervene`]).
+    pub iv: crate::intervene::State,
+    /// Checkpoints of earlier positions, lowest first ([`Mistral5Session::checkpoint`]; shared
+    /// by the session's copies).
+    checkpoints: Vec<std::sync::Arc<Checkpoint>>,
+}
+
+/// What a session cannot rebuild of an earlier position once it has gone further: every
+/// recurrent block's convolution inputs and states as they were there. The attention blocks'
+/// caches keep every position and are cut back.
+struct Checkpoint {
+    pos: usize,
+    /// The recurrent blocks' `(conv, state)`, in block order.
+    gdp: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl Mistral5Session {
+    /// Takes a checkpoint of the current position (none when there is one already or `max` is
+    /// 0), keeping at most `max`: past that the lowest one (a shared prefix, say) and the
+    /// newest stay, the second lowest goes. Each holds the recurrent blocks' states:
+    /// `(kernel - 1) * channels + heads * v_dim * qk_dim` floats per block (32 MB in all for
+    /// Mistral 5 Nano, 67 MB for Flash).
+    pub fn checkpoint(&mut self, max: usize) {
+        let pos = self.pos;
+        if max == 0 || pos == 0 || self.has_checkpoint(pos) {
+            return;
+        }
+        let gdp: Vec<(Vec<f32>, Vec<f32>)> = self
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                BlockState::Gdp { conv, state } => Some((conv.to_vec(), state.to_vec())),
+                _ => None,
+            })
+            .collect();
+        if std::env::var_os("OXINFER_DEBUG").is_some() {
+            let floats: usize = gdp.iter().map(|m| m.0.len() + m.1.len()).sum();
+            eprintln!("[Mistral 5: checkpoint of position {pos}, {:.1} MB]", floats as f64 * 4e-6);
+        }
+        let at = self.checkpoints.partition_point(|c| c.pos < pos);
+        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, gdp }));
+        while self.checkpoints.len() > max {
+            self.checkpoints.remove(if max > 1 { 1 } else { 0 });
+        }
+    }
+
+    /// Whether there is a checkpoint of position `pos`.
+    pub fn has_checkpoint(&self, pos: usize) -> bool {
+        self.checkpoints.iter().any(|c| c.pos == pos)
+    }
+
+    /// The positions of the checkpoints, lowest first.
+    pub fn checkpoint_positions(&self) -> Vec<usize> {
+        self.checkpoints.iter().map(|c| c.pos).collect()
+    }
+
+    /// The latest position up to `len` that the session can go back to ([`Self::cut_to`]):
+    /// the current one when `len` is not below it, else the latest checkpoint up to `len` (0
+    /// when none).
+    pub fn reachable(&self, len: usize) -> usize {
+        if len >= self.pos {
+            return self.pos;
+        }
+        self.checkpoints.iter().map(|c| c.pos).filter(|&p| p <= len).max().unwrap_or(0)
+    }
+
+    /// Goes back to position `len`, a checkpoint's: the recurrent states are copied back and
+    /// the attention caches (with their indexer keys) cut. The logits from there are those of a
+    /// session that ran the same tokens up to `len` in the same passes and nothing after, bit
+    /// for bit.
+    pub fn cut_to(&mut self, len: usize) -> Result<()> {
+        if len >= self.pos {
+            return Ok(());
+        }
+        let Some(cp) = self.checkpoints.iter().find(|c| c.pos == len).cloned() else {
+            bail!("Mistral 5: no checkpoint of position {len} to go back to (at {})", self.pos);
+        };
+        let mut from = cp.gdp.iter();
+        for st in &mut self.blocks {
+            match st {
+                BlockState::Gdp { conv, state } => {
+                    let (c, s) = from.next().context("Mistral 5: the checkpoint holds other states")?;
+                    if c.len() != conv.len() || s.len() != state.len() {
+                        bail!("Mistral 5: the checkpoint of position {len} holds other states");
+                    }
+                    conv.copy_from_slice(c);
+                    state.copy_from_slice(s);
+                }
+                BlockState::Attn(cache) => cache.truncate(len),
+            }
+        }
+        self.pos = len;
+        self.checkpoints.retain(|c| c.pos <= len);
+        Ok(())
+    }
+
+    /// Bytes the session's caches, states and checkpoints hold.
+    pub fn heap_bytes(&self) -> usize {
+        let own: usize = self
+            .blocks
+            .iter()
+            .map(|b| match b {
+                BlockState::Gdp { conv, state } => (conv.len() + state.len()) * 4,
+                BlockState::Attn(c) => c.heap_bytes(),
+            })
+            .sum();
+        own + self
+            .checkpoints
+            .iter()
+            .map(|c| c.gdp.iter().map(|g| (g.0.len() + g.1.len()) * 4).sum::<usize>())
+            .sum::<usize>()
+    }
+}
+
+pub struct Mistral5Model<'a> {
+    pub cfg: Mistral5Config,
+    pub quant: Quant,
+    embed: Table<'a>,
+    lm_head: Lin<'a>,
+    final_read: Vec<f32>,
+    final_norm: Vec<f32>,
+    layers: Vec<Layer<'a>>,
+}
+
+struct Loader<'a, 'c> {
+    files: &'a ModelFiles,
+    cfg: &'c Mistral5Config,
+    quant: Quant,
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+impl<'a> Loader<'a, '_> {
+    fn getf(&self, full: &str, n: usize) -> Result<Vec<f32>> {
+        let info = self.files.info(full).with_context(|| format!("missing tensor {full}"))?;
+        if info.shape.iter().product::<usize>() != n {
+            bail!("tensor {full} has shape {:?}, expected {n} values", info.shape);
+        }
+        self.files.f32(full)
+    }
+
+    fn lin(&self, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
+        load_lin(self.files, full, n_out, n_in, self.quant)
+    }
+
+    /// A small matrix whose outputs are gates (decay and update strengths, the indexer's head
+    /// weights): kept at the stored precision whatever the model's.
+    fn lin_exact(&self, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
+        load_lin(self.files, full, n_out, n_in, Quant::Bf16)
+    }
+
+    /// Stream weights: Mistral's logits through `f`, or a GGUF file's values (`alt`) as stored.
+    fn stream(&self, logit: &str, alt: &str, f: impl Fn(f32) -> f32) -> Result<Vec<f32>> {
+        let ns = self.cfg.streams;
+        if self.files.has(logit) {
+            return Ok(self.getf(logit, ns)?.into_iter().map(f).collect());
+        }
+        self.getf(alt, ns)
+    }
+
+    fn read_weights(&self, p: &str) -> Result<Vec<f32>> {
+        self.stream(&format!("{p}read_logit"), &format!("{p}read"), sigmoid)
+    }
+
+    fn conn(&self, p: &str) -> Result<Conn> {
+        let ns = self.cfg.streams;
+        let mf = self.cfg.max_forget;
+        let keep = if self.files.has(&format!("{p}writer.mix")) {
+            // The GGUF mixing matrix: each stream keeps its own residual.
+            let m = self.getf(&format!("{p}writer.mix"), ns * ns)?;
+            if (0..ns * ns).any(|i| i / ns != i % ns && m[i] != 0.0) {
+                bail!("{p}writer.mix: streams that mix into one another are not supported");
+            }
+            (0..ns).map(|s| m[s * ns + s]).collect()
+        } else {
+            self.getf(&format!("{p}writer.discount.retention_logit"), ns)?
+                .into_iter()
+                .map(|x| 1.0 - mf * sigmoid(-x))
+                .collect()
+        };
+        Ok(Conn {
+            read: self.read_weights(&format!("{p}reader."))?,
+            keep,
+            write: self.stream(&format!("{p}writer.write_logit"), &format!("{p}writer.write"), |x| 2.0 * sigmoid(x))?,
+        })
+    }
+
+    fn mlp(&self, p: &str, inter: usize) -> Result<Mlp<'a>> {
+        let h = self.cfg.dim;
+        Ok(Mlp {
+            w1: self.lin(&format!("{p}w1.weight"), inter, h)?,
+            w2: self.lin(&format!("{p}w2.weight"), h, inter)?,
+            inter,
+        })
+    }
+
+    fn gdp(&self, p: &str) -> Result<Gdp<'a>> {
+        let (h, g) = (self.cfg.dim, &self.cfg.gdp);
+        let (nh, r, dk, dv, kn) = (g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
+        let ch = g.channels();
+        // `[channels, kernel]` as `[kernel][channels]`.
+        let rows = if self.files.has(&format!("{p}conv1d.weight")) {
+            self.getf(&format!("{p}conv1d.weight"), ch * kn)?
+        } else {
+            let mut rows = self.getf(&format!("{p}q_conv1d.weight"), nh * dk * kn)?;
+            rows.extend(self.getf(&format!("{p}k_conv1d.weight"), nh * r * dk * kn)?);
+            rows.extend(self.getf(&format!("{p}v_conv1d.weight"), nh * r * dv * kn)?);
+            rows
+        };
+        let mut conv_w = vec![0f32; ch * kn];
+        for (c, row) in rows.chunks(kn).enumerate() {
+            for (j, &x) in row.iter().enumerate() {
+                conv_w[j * ch + c] = x;
+            }
+        }
+        let a = if self.files.has(&format!("{p}decay.a")) {
+            self.getf(&format!("{p}decay.a"), nh)?
+        } else {
+            self.getf(&format!("{p}decay.A_log"), nh)?.iter().map(|a| -a.exp()).collect()
+        };
+        Ok(Gdp {
+            q: self.lin(&format!("{p}wq.weight"), nh * dk, h)?,
+            k: self.lin(&format!("{p}wk.weight"), nh * r * dk, h)?,
+            v: self.lin(&format!("{p}wv.weight"), nh * r * dv, h)?,
+            gate: self.lin(&format!("{p}wo_gate.weight"), nh * dv, h)?,
+            decay: self.lin_exact(&format!("{p}w_decay.weight"), nh, h)?,
+            beta: self.lin_exact(&format!("{p}w_beta.weight"), nh * r, h)?,
+            conv_w,
+            a,
+            dt_bias: self.getf(&format!("{p}decay.dt_bias"), nh)?,
+            norm: self.getf(&format!("{p}o_norm.weight"), nh * dv)?,
+            out: self.lin(&format!("{p}wo.weight"), h, nh * dv)?,
+        })
+    }
+
+    fn indexer(&self, p: &str, ic: &IndexerConfig) -> Result<Indexer<'a>> {
+        let h = self.cfg.dim;
+        Ok(Indexer {
+            q_norm_w: self.getf(&format!("{p}q_input_norm.weight"), h)?,
+            q_norm_b: self.getf(&format!("{p}q_input_norm.bias"), h)?,
+            q: self.lin(&format!("{p}wq_b.weight"), ic.heads * ic.dim, h)?,
+            k: self.lin(&format!("{p}wk.weight"), ic.dim, h)?,
+            k_norm_w: self.getf(&format!("{p}k_norm.weight"), ic.dim)?,
+            k_norm_b: self.getf(&format!("{p}k_norm.bias"), ic.dim)?,
+            w: self.lin_exact(&format!("{p}weights_proj.weight"), ic.heads, h)?,
+            cfg: ic.clone(),
+        })
+    }
+
+    fn attn(&self, p: &str, ic: &IndexerConfig) -> Result<Attn<'a>> {
+        let c = self.cfg;
+        let (h, q, kv) = (c.dim, c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
+        Ok(Attn {
+            q: self.lin(&format!("{p}wq.weight"), q, h)?,
+            k: self.lin(&format!("{p}wk.weight"), kv, h)?,
+            v: self.lin(&format!("{p}wv.weight"), kv, h)?,
+            o: self.lin(&format!("{p}wo.weight"), h, q)?,
+            indexer: self.indexer(&format!("{p}indexer."), ic)?,
+        })
+    }
+
+    fn moe(&self, p: &str) -> Result<Moe<'a>> {
+        let (h, m) = (self.cfg.dim, &self.cfg.moe);
+        let (ne, f, l) = (m.experts, m.hidden, m.latent);
+        let experts = |w: &str, n_out: usize, n_in: usize| -> Result<Vec<Lin<'a>>> {
+            let stacked = format!("{p}experts.{w}");
+            if ["", ".q8", ".q4"].iter().any(|s| self.files.has(&format!("{stacked}{s}"))) {
+                return load_lin_experts(self.files, &stacked, ne, n_out, n_in, self.quant);
+            }
+            (0..ne)
+                .map(|e| self.lin(&format!("{p}experts.{e}.{w}.weight"), n_out, n_in))
+                .collect()
+        };
+        let bn = format!("{p}router_biases");
+        Ok(Moe {
+            router: self.getf(&format!("{p}gate.weight"), ne * h)?,
+            bias: if self.files.has(&bn) { self.getf(&bn, ne)? } else { vec![0.0; ne] },
+            down: self.lin(&format!("{p}routed_expert_down_proj.weight"), l, h)?,
+            up: self.lin(&format!("{p}routed_expert_up_proj.weight"), h, l)?,
+            norm: self.getf(&format!("{p}routed_expert_norm.weight"), l)?,
+            w1: experts("w1", f, l)?,
+            w2: experts("w2", l, f)?,
+            shared: self.mlp(&format!("{p}shared_experts."), f)?,
+        })
+    }
+
+    fn layer(&self, b: &Block) -> Result<Layer<'a>> {
+        let h = self.cfg.dim;
+        let lp = format!("layers.{}.", b.layer);
+        let mixer = match b.mixer {
+            MixerKind::Gdp => Mixer::Gdp(self.gdp(&format!("{lp}attention."))?),
+            MixerKind::Attention => Mixer::Attn(self.attn(&format!("{lp}attention."), &self.cfg.indexer)?),
+        };
+        let fp = format!("layers.{}.", b.ffn_layer);
+        let ffn = match b.ffn {
+            FfnKind::None => Ffn::None,
+            FfnKind::Dense => Ffn::Dense(self.mlp(&format!("{fp}ffn.ffn."), self.cfg.hidden_dim)?),
+            FfnKind::Moe => Ffn::Moe(
+                self.moe(&fp)?,
+                self.read_weights(&format!("{fp}shortcut_moe_reader."))?,
+                self.getf(&format!("{fp}shortcut_moe_pre_norm.weight"), h)?,
+            ),
+        };
+        let has_ffn = b.ffn != FfnKind::None;
+        Ok(Layer {
+            norm: self.getf(&format!("{lp}attention_norm.weight"), h)?,
+            conn: self.conn(&format!("{lp}attention_connection."))?,
+            mixer,
+            ffn_norm: if has_ffn {
+                self.getf(&format!("{fp}ffn_norm.weight"), h)?
+            } else {
+                Vec::new()
+            },
+            ffn_conn: if has_ffn {
+                Some(self.conn(&format!("{fp}ffn_connection."))?)
+            } else {
+                None
+            },
+            ffn,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f32);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+impl SendPtr {
+    #[inline(always)]
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendSel(*mut Option<Vec<u32>>);
+unsafe impl Send for SendSel {}
+unsafe impl Sync for SendSel {}
+impl SendSel {
+    #[inline(always)]
+    fn get(self) -> *mut Option<Vec<u32>> {
+        self.0
+    }
+}
+
+/// `(clamp tanh(relu(x) / clamp))^2` in place: the squared ReLU of a pre-activation clamped
+/// smoothly at `clamp`.
+fn act(x: &mut [f32], clamp: f32) {
+    let inv = 1.0 / clamp;
+    for v in x.iter_mut() {
+        let r = clamp * (v.max(0.0) * inv).tanh();
+        *v = r * r;
+    }
+}
+
+/// `log(1 + exp(x))`, linear above 20 (as PyTorch's `softplus`).
+#[inline]
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+/// One token's routes: the `k` experts with the largest `sigmoid(logit) + bias` (or `logit +
+/// bias` with `on_logits`), ties to the lower index, weighted by their sigmoid scores
+/// renormalized over the `k`, times `scale`.
+fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) -> Vec<(usize, f32)> {
+    if !on_logits {
+        return crate::moe::route_sigmoid(logits, bias, k, scale);
+    }
+    let key: Vec<f32> = logits.iter().zip(bias).map(|(l, b)| l + b).collect();
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    let ord = |a: &usize, b: &usize| key[*b].total_cmp(&key[*a]).then(a.cmp(b));
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, ord);
+        idx.truncate(k);
+    }
+    idx.sort_by(ord);
+    let s: Vec<f32> = idx.iter().map(|&i| sigmoid(logits[i])).collect();
+    let sum: f32 = s.iter().sum();
+    idx.into_iter().zip(s).map(|(i, s)| (i, s / sum * scale)).collect()
+}
+
+impl<'a> Mistral5Model<'a> {
+    pub fn load(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
+        let quant = Quant::stored(files).unwrap_or(quant);
+        let ld = Loader { files, cfg: &cfg, quant };
+        let (h, v) = (cfg.dim, cfg.vocab_size);
+        let embed = Table::load(files, "tok_embeddings.weight", v, h, table_quant(quant))?;
+        let lm_head = ld.lin("output.weight", v, h)?;
+        let final_norm = ld.getf("norm.weight", h)?;
+        let final_read = ld.read_weights("wide_residual_readout.")?;
+        let mut layers = Vec::with_capacity(cfg.blocks.len());
+        for (i, b) in cfg.blocks.iter().enumerate() {
+            layers.push(ld.layer(b).with_context(|| format!("block {i}"))?);
+        }
+        Ok(Self {
+            cfg,
+            quant,
+            embed,
+            lm_head,
+            final_read,
+            final_norm,
+            layers,
+        })
+    }
+
+    pub fn new_session(&self) -> Mistral5Session {
+        let c = &self.cfg;
+        Mistral5Session {
+            blocks: self
+                .layers
+                .iter()
+                .map(|l| match &l.mixer {
+                    Mixer::Gdp(_) => BlockState::Gdp {
+                        conv: PageVec::zeroed((c.gdp.kernel - 1) * c.gdp.channels()),
+                        state: PageVec::zeroed(c.gdp.state()),
+                    },
+                    Mixer::Attn(_) => BlockState::Attn(LayerCache::new(c.n_kv_heads, c.head_dim)),
+                })
+                .collect(),
+            pos: 0,
+            iv: Default::default(),
+            checkpoints: Vec::new(),
+        }
+    }
+
+    /// Weight bytes read per decoded token (the routed experts at top-k).
+    pub fn streamed_bytes(&self) -> usize {
+        let mlp = |m: &Mlp| m.w1.bytes() + m.w2.bytes();
+        let mut n = self.lm_head.bytes();
+        for l in &self.layers {
+            n += match &l.mixer {
+                Mixer::Gdp(g) => {
+                    g.q.bytes() + g.k.bytes() + g.v.bytes() + g.gate.bytes() + g.decay.bytes() + g.beta.bytes() + g.out.bytes()
+                }
+                Mixer::Attn(a) => {
+                    let i = &a.indexer;
+                    a.q.bytes() + a.k.bytes() + a.v.bytes() + a.o.bytes() + i.q.bytes() + i.k.bytes() + i.w.bytes()
+                }
+            };
+            n += match &l.ffn {
+                Ffn::None => 0,
+                Ffn::Dense(m) => mlp(m),
+                Ffn::Moe(m, ..) => {
+                    mlp(&m.shared)
+                        + m.router.len() * 4
+                        + m.down.bytes()
+                        + m.up.bytes()
+                        + self.cfg.moe.top_k * (m.w1[0].bytes() + m.w2[0].bytes())
+                }
+            };
+        }
+        n
+    }
+
+    /// LM-head logits `[t, vocab]` for final-normed hidden states `[t, dim]`.
+    pub fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
+        let c = &self.cfg;
+        let _timer = prof::start(Cat::Head);
+        let mut logits = vec![0f32; t * c.vocab_size];
+        linear(&self.lm_head, c.vocab_size, c.dim, hidden, t, &mut logits);
+        logits
+    }
+
+    /// The input embedding of `token` (`[dim]`).
+    pub fn embed_row(&self, token: u32, out: &mut [f32]) {
+        self.embed.row(token as usize, out);
+    }
+
+    /// Runs `tokens` and returns the logits after the last one.
+    pub fn forward(&self, sess: &mut Mistral5Session, tokens: &[u32]) -> Vec<f32> {
+        let h = self.cfg.dim;
+        let hs = self.forward_hidden(sess, tokens);
+        self.logits(&hs[hs.len() - h..], 1)
+    }
+
+    /// Runs `tokens` from `sess.pos`, appending to the state; returns the final-normed hidden
+    /// states `[t, dim]`.
+    pub fn forward_hidden(&self, sess: &mut Mistral5Session, tokens: &[u32]) -> Vec<f32> {
+        self.forward_capture(sess, tokens, &[], &[], &mut Vec::new())
+    }
+
+    /// [`Self::forward_hidden`] with the embeddings of some positions replaced (`(position in
+    /// tokens, embedding)`: an image's patches).
+    pub fn forward_hidden_mm(&self, sess: &mut Mistral5Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        self.forward_capture(sess, tokens, mm, &[], &mut Vec::new())
+    }
+
+    /// `out[t] = rms_norm(sum_s w[s] x[t][s]) * norm`.
+    fn read(&self, x: &[f32], t: usize, w: &[f32], norm: &[f32], out: &mut [f32]) {
+        let (h, ns, eps) = (self.cfg.dim, self.cfg.streams, self.cfg.norm_eps);
+        let _timer = prof::start(Cat::Norm);
+        for_chunks(out, h, t > 4, |ti, o| {
+            let row = &x[ti * ns * h..(ti + 1) * ns * h];
+            o.fill(0.0);
+            for (s, &ws) in w.iter().enumerate() {
+                axpy(o, ws, &row[s * h..(s + 1) * h]);
+            }
+            rmsnorm_f32w_inplace(o, norm, eps);
+        });
+    }
+
+    /// `x[t][s] = keep[s] x[t][s] + write[s] y[t]`.
+    fn write(&self, x: &mut [f32], t: usize, c: &Conn, y: &[f32]) {
+        let (h, ns) = (self.cfg.dim, self.cfg.streams);
+        let _timer = prof::start(Cat::Elementwise);
+        for_chunks(x, ns * h, t > 4, |ti, row| {
+            let u = &y[ti * h..(ti + 1) * h];
+            for (s, xs) in row.chunks_mut(h).enumerate() {
+                scale_inplace(xs, c.keep[s]);
+                axpy(xs, c.write[s], u);
+            }
+        });
+    }
+
+    /// [`Self::forward_hidden_mm`] that also writes to `feats` (`[t, layers.len() * dim]`) the
+    /// residual (the mean of the streams) entering each of `layers`, the block count standing
+    /// for the last block's output before the final read.
+    pub fn forward_capture(
+        &self,
+        sess: &mut Mistral5Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+    ) -> Vec<f32> {
+        let t = tokens.len();
+        assert!(t > 0);
+        let c = &self.cfg;
+        let (h, ns) = (c.dim, c.streams);
+        let start = sess.pos;
+        let timer = prof::start(Cat::Embed);
+        let mut x = vec![0f32; t * ns * h];
+        // A token past the vocabulary (a placeholder replaced below) reads row 0.
+        for_chunks(&mut x, ns * h, t > 1, |ti, row| {
+            let tk = tokens[ti] as usize;
+            let (first, rest) = row.split_at_mut(h);
+            match mm.iter().find(|m| m.0 == ti) {
+                Some((_, e)) => first.copy_from_slice(e),
+                None => self.embed.row(if tk < c.vocab_size { tk } else { 0 }, first),
+            }
+            for r in rest.chunks_mut(h) {
+                r.copy_from_slice(first);
+            }
+        });
+        drop(timer);
+        let iv = sess.iv.active().then(|| sess.iv.clone());
+        let point = |p: usize, x: &mut [f32]| {
+            if let Some(iv) = &iv {
+                iv.point_copies(p, x, h, ns, start);
+            }
+        };
+        point(0, &mut x);
+        let nf = layers.len();
+        feats.clear();
+        feats.resize(t * nf * h, 0.0);
+        let mut capture = |l: usize, x: &[f32]| {
+            for (k, _) in layers.iter().enumerate().filter(|e| *e.1 == l) {
+                for ti in 0..t {
+                    let f = &mut feats[(ti * nf + k) * h..(ti * nf + k + 1) * h];
+                    for s in x[ti * ns * h..(ti + 1) * ns * h].chunks(h) {
+                        axpy(f, 1.0 / ns as f32, s);
+                    }
+                }
+            }
+        };
+        let mut xa = vec![0f32; t * h];
+        let mut sc = vec![0f32; t * h];
+        let mut o = vec![0f32; t * h];
+        for (l, layer) in self.layers.iter().enumerate() {
+            capture(l, &x);
+            self.read(&x, t, &layer.conn.read, &layer.norm, &mut xa);
+            if let Ffn::Moe(_, w, norm) = &layer.ffn {
+                self.read(&x, t, w, norm, &mut sc);
+            }
+            match (&layer.mixer, &mut sess.blocks[l]) {
+                (Mixer::Gdp(g), BlockState::Gdp { conv, state }) => self.gdp_forward(g, &xa, t, conv, state, &mut o),
+                (Mixer::Attn(a), BlockState::Attn(cache)) => self.attn_forward(a, &xa, t, start, cache, &mut o),
+                _ => unreachable!("session of another model"),
+            }
+            self.write(&mut x, t, &layer.conn, &o);
+            if let Some(fc) = &layer.ffn_conn {
+                self.read(&x, t, &fc.read, &layer.ffn_norm, &mut xa);
+                let hook = iv.as_ref().and_then(|s| s.hook(l, start));
+                match &layer.ffn {
+                    Ffn::Dense(m) => self.mlp_forward(m, &xa, t, &mut o, hook.as_ref().filter(|k| k.edits(Target::Mlp)), Target::Mlp),
+                    Ffn::Moe(m, ..) => self.moe_forward(m, &xa, &sc, t, &mut o, hook.as_ref()),
+                    Ffn::None => unreachable!(),
+                }
+                self.write(&mut x, t, fc, &o);
+            }
+            point(2 * l + 2, &mut x);
+        }
+        capture(self.layers.len(), &x);
+        let mut out = vec![0f32; t * h];
+        self.read(&x, t, &self.final_read, &self.final_norm, &mut out);
+        sess.pos += t;
+        out
+    }
+
+    /// `w2(act(w1 x))` over `t` rows into `y`.
+    fn mlp_forward(&self, m: &Mlp, x: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>, target: Target) {
+        let (h, mi) = (self.cfg.dim, m.inter);
+        let mut a = vec![0f32; t * mi];
+        linear(&m.w1, mi, h, x, t, &mut a);
+        let clamp = self.cfg.clamp;
+        for_chunks(&mut a, mi, t > 1, |_, r| act(r, clamp));
+        if let Some(k) = hook {
+            k.apply(target, &mut a, mi);
+        }
+        linear(&m.w2, h, mi, &a, t, y);
+    }
+
+    /// The shared expert on the feed-forward's input `x`, plus the routed experts on the
+    /// shortcut `sc`: its latent projection through each token's chosen experts, their weighted
+    /// sum RMS-normed and projected back.
+    fn moe_forward(&self, m: &Moe, x: &[f32], sc: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
+        self.mlp_forward(&m.shared, x, t, y, hook.filter(|k| k.edits(Target::Shared)), Target::Shared);
+        let hook = hook.filter(|k| k.experts());
+        let lat = self.routed(m, sc, t, hook);
+        let (h, l) = (self.cfg.dim, self.cfg.moe.latent);
+        let mut r = vec![0f32; t * h];
+        linear(&m.up, h, l, &lat, t, &mut r);
+        add_inplace(y, &r);
+    }
+
+    /// The routed experts' output in the latent space, RMS-normed (`[t, latent]`), for the
+    /// routed input `sc` (`[t, dim]`).
+    fn routed(&self, m: &Moe, sc: &[f32], t: usize, hook: Option<&NeuronHook>) -> Vec<f32> {
+        let c = &self.cfg;
+        let (h, mc) = (c.dim, &c.moe);
+        let (ne, f, l) = (mc.experts, mc.hidden, mc.latent);
+        let mut logits = vec![0f32; t * ne];
+        crate::moe::router_logits(&m.router, sc, h, t, &mut logits);
+        let routes: Vec<Vec<(usize, f32)>> = logits
+            .chunks(ne)
+            .map(|lg| route(lg, &m.bias, mc.top_k, mc.scale, mc.bias_on_logits))
+            .collect();
+        let mut lat = vec![0f32; t * l];
+        linear(&m.down, l, h, sc, t, &mut lat);
+        let mut y = vec![0f32; t * l];
+        if t == 1 {
+            // Decode: every chosen expert sees the same row, so the first matmuls run as one batch.
+            let r = &routes[0];
+            let mut a = vec![vec![0f32; f]; r.len()];
+            let mut jobs: Vec<(&Lin, usize, &mut [f32])> =
+                r.iter().zip(a.iter_mut()).map(|(&(e, _), o)| (&m.w1[e], f, &mut o[..])).collect();
+            linear_multi(&mut jobs, l, &lat, 1);
+            let mut o = vec![0f32; l];
+            for (&(e, w), a) in r.iter().zip(a.iter_mut()) {
+                act(a, c.clamp);
+                if let Some(k) = hook {
+                    k.apply(Target::Expert(e), a, f);
+                }
+                linear(&m.w2[e], l, f, a, 1, &mut o);
+                axpy(&mut y, w, &o);
+            }
+        } else {
+            // Each expert's tokens gathered into one segment (padded to whole GEMM tiles), all
+            // experts as one grouped matmul per projection.
+            let mut count = vec![0usize; ne];
+            for r in &routes {
+                for &(e, _) in r {
+                    count[e] += 1;
+                }
+            }
+            let mut segs = Vec::with_capacity(ne);
+            let mut rows = 0;
+            for &n in &count {
+                let len = n.next_multiple_of(TN);
+                segs.push((rows, len));
+                rows += len;
+            }
+            let mut fill: Vec<usize> = segs.iter().map(|s| s.0).collect();
+            let mut src = vec![usize::MAX; rows];
+            let slot: Vec<Vec<(usize, f32)>> = routes
+                .iter()
+                .enumerate()
+                .map(|(ti, r)| {
+                    r.iter()
+                        .map(|&(e, w)| {
+                            let i = fill[e];
+                            fill[e] += 1;
+                            src[i] = ti;
+                            (i, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut xs = vec![0f32; rows * l];
+            for_chunks(&mut xs, l, true, |i, row| {
+                if src[i] != usize::MAX {
+                    row.copy_from_slice(&lat[src[i] * l..(src[i] + 1) * l]);
+                }
+            });
+            let w1: Vec<&Lin> = m.w1.iter().collect();
+            let mut a = vec![0f32; rows * f];
+            linear_grouped(&w1, &segs, f, l, &xs, &mut a);
+            let clamp = c.clamp;
+            for_chunks(&mut a, f, true, |_, r| act(r, clamp));
+            if let Some(k) = hook {
+                for (e, &(s0, len)) in segs.iter().enumerate() {
+                    if k.edits(Target::Expert(e)) {
+                        k.apply_rows(Target::Expert(e), &mut a[s0 * f..(s0 + len) * f], f, &src[s0..s0 + len]);
+                    }
+                }
+            }
+            let w2: Vec<&Lin> = m.w2.iter().collect();
+            let mut o = vec![0f32; rows * l];
+            linear_grouped(&w2, &segs, l, f, &a, &mut o);
+            for_chunks(&mut y, l, true, |ti, yr| {
+                for &(i, w) in &slot[ti] {
+                    axpy(yr, w, &o[i * l..(i + 1) * l]);
+                }
+            });
+        }
+        rmsnorm_f32w_rows_inplace(&mut y, l, &m.norm, c.norm_eps);
+        y
+    }
+
+    /// The positions each of the `t` tokens attends to: None while a token sees at most `topk`
+    /// positions (all of them), else the `topk` its indexer scores highest, in order. Appends
+    /// the tokens' indexer keys to the cache first (so `cache.aux()` holds one per position).
+    fn select(&self, ix: &Indexer, xa: &[f32], t: usize, start: usize, cache: &mut LayerCache) -> Vec<Option<Vec<u32>>> {
+        let h = self.cfg.dim;
+        let (ni, d, topk) = (ix.cfg.heads, ix.cfg.dim, ix.cfg.topk);
+        let mut k = vec![0f32; t * d];
+        linear(&ix.k, d, h, xa, t, &mut k);
+        crate::mistral4::layer_norm_rows(&mut k, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
+        cache.aux_push(&k, d);
+        let mut sel: Vec<Option<Vec<u32>>> = vec![None; t];
+        let rows: Vec<usize> = (0..t).filter(|&i| start + i + 1 > topk).collect();
+        if rows.is_empty() {
+            return sel;
+        }
+        // The queries and head weights of the rows that select.
+        let n = rows.len();
+        let mut xr = vec![0f32; n * h];
+        for (r, &i) in rows.iter().enumerate() {
+            xr[r * h..(r + 1) * h].copy_from_slice(&xa[i * h..(i + 1) * h]);
+        }
+        let mut w = vec![0f32; n * ni];
+        linear(&ix.w, ni, h, &xr, n, &mut w);
+        scale_inplace(&mut w, ((ni * d) as f32).powf(-0.5));
+        crate::mistral4::layer_norm_rows(&mut xr, h, &ix.q_norm_w, &ix.q_norm_b, ix.cfg.eps);
+        let mut q = vec![0f32; n * ni * d];
+        linear(&ix.q, ni * d, h, &xr, n, &mut q);
+        let _timer = prof::start(Cat::Attention);
+        let keys = cache.aux();
+        let sp = SendSel(sel.as_mut_ptr());
+        let rows = &rows;
+        crate::pool::run(n, &|r| {
+            let i = rows[r];
+            let p = start + i;
+            let mut s = vec![0f32; p + 1];
+            let mut dots = vec![0f32; p + 1];
+            for hh in 0..ni {
+                let qh = &q[(r * ni + hh) * d..(r * ni + hh + 1) * d];
+                let wh = w[r * ni + hh];
+                for (o, key) in dots.iter_mut().zip(keys.chunks(d)) {
+                    *o = dot(qh, key);
+                }
+                for (o, &v) in s.iter_mut().zip(&dots) {
+                    *o += wh * v.max(0.0);
+                }
+            }
+            // SAFETY: each task writes its own slot.
+            unsafe { *sp.get().add(i) = Some(crate::mistral4::top_positions(&s, topk)) };
+        });
+        sel
+    }
+
+    /// Causal multi-query attention without positions over `xa` (`[t, H]`) into `out`, over the
+    /// indexer's choice of positions past `topk`.
+    fn attn_forward(&self, a: &Attn, xa: &[f32], t: usize, start: usize, cache: &mut LayerCache, out: &mut [f32]) {
+        let c = &self.cfg;
+        let (h, nh, nkv, hd) = (c.dim, c.n_heads, c.n_kv_heads, c.head_dim);
+        let mut q = vec![0f32; t * nh * hd];
+        let mut k = vec![0f32; t * nkv * hd];
+        let mut v = vec![0f32; t * nkv * hd];
+        linear_multi(
+            &mut [
+                (&a.q, nh * hd, &mut q[..]),
+                (&a.k, nkv * hd, &mut k[..]),
+                (&a.v, nkv * hd, &mut v[..]),
+            ],
+            h,
+            xa,
+            t,
+        );
+        // The shared attention kernels score with scale 1.
+        scale_inplace(&mut q, (hd as f32).powf(-0.5));
+        let sel = self.select(&a.indexer, xa, t, start, cache);
+        // The tokens that see every position, then those that select: each part with the
+        // kernels a pass of only such tokens takes.
+        let dense = sel.iter().take_while(|s| s.is_none()).count();
+        let mut att = vec![0f32; t * nh * hd];
+        if dense > 0 {
+            cache.push(&k[..dense * nkv * hd], &v[..dense * nkv * hd], dense);
+            let (qd, od) = (&q[..dense * nh * hd], &mut att[..dense * nh * hd]);
+            if dense >= 32 {
+                attention_prefill(qd, cache, nh, dense, start, None, None, od);
+            } else {
+                attention(qd, cache, nh, dense, start, None, od);
+            }
+        }
+        if dense < t {
+            let n = t - dense;
+            cache.push(&k[dense * nkv * hd..], &v[dense * nkv * hd..], n);
+            crate::qwen4exp::attention_sel(
+                &q[dense * nh * hd..],
+                cache,
+                nh,
+                n,
+                start + dense,
+                &sel[dense..],
+                &mut att[dense * nh * hd..],
+            );
+        }
+        linear(&a.o, h, nh * hd, &att, t, out);
+    }
+
+    /// The Gated DeltaProduct mixer over `xa` (`[t, H]`) into `out`, updating the convolution
+    /// inputs `conv` and the heads' states `state`.
+    fn gdp_forward(&self, m: &Gdp, xa: &[f32], t: usize, conv: &mut [f32], state: &mut [f32], out: &mut [f32]) {
+        let c = &self.cfg;
+        let g = &c.gdp;
+        let (h, nh, r, dk, dv, kn) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
+        let (ch, inner) = (g.channels(), g.inner());
+        let (nq, nk, nv) = (nh * dk, nh * r * dk, nh * r * dv);
+        let mut q = vec![0f32; t * nq];
+        let mut k = vec![0f32; t * nk];
+        let mut v = vec![0f32; t * nv];
+        let mut gate = vec![0f32; t * inner];
+        let mut decay = vec![0f32; t * nh];
+        let mut beta = vec![0f32; t * nh * r];
+        linear_multi(
+            &mut [
+                (&m.q, nq, &mut q[..]),
+                (&m.k, nk, &mut k[..]),
+                (&m.v, nv, &mut v[..]),
+                (&m.gate, inner, &mut gate[..]),
+                (&m.decay, nh, &mut decay[..]),
+                (&m.beta, nh * r, &mut beta[..]),
+            ],
+            h,
+            xa,
+            t,
+        );
+        let _timer = prof::start(Cat::Attention);
+        // The causal depthwise convolution over `q | k | v` (history first), then SiLU.
+        let mut seq = vec![0f32; conv.len() + t * ch];
+        seq[..conv.len()].copy_from_slice(conv);
+        for_chunks(&mut seq[conv.len()..], ch, t > 1, |ti, row| {
+            row[..nq].copy_from_slice(&q[ti * nq..(ti + 1) * nq]);
+            row[nq..nq + nk].copy_from_slice(&k[ti * nk..(ti + 1) * nk]);
+            row[nq + nk..].copy_from_slice(&v[ti * nv..(ti + 1) * nv]);
+        });
+        let mut mixed = vec![0f32; t * ch];
+        for_chunks(&mut mixed, ch, t > 1, |ti, row| {
+            for j in 0..kn {
+                let src = &seq[(ti + j) * ch..(ti + j + 1) * ch];
+                let wj = &m.conv_w[j * ch..(j + 1) * ch];
+                for ((o, &x), &w) in row.iter_mut().zip(src).zip(wj) {
+                    *o += w * x;
+                }
+            }
+            for o in row.iter_mut() {
+                *o = silu(*o);
+            }
+        });
+        conv.copy_from_slice(&seq[t * ch..]);
+        // Where update `j` of head `hh` sits among a token's keys, values or strengths: head
+        // first as stored by Mistral, update first in a GGUF file.
+        let update_major = c.gguf;
+        let at = move |hh: usize, j: usize| if update_major { j * nh + hh } else { hh * r + j };
+        // The recurrence, head by head over the tokens.
+        let qs = (dk as f32).powf(-0.5);
+        let mut y = vec![0f32; nh * t * dv];
+        let sp = SendPtr(state.as_mut_ptr());
+        let mixed = &mixed;
+        let (decay, beta) = (&decay, &beta);
+        for_chunks(&mut y, t * dv, true, |hh, yh| {
+            // SAFETY: each head has its own state block.
+            let st = unsafe { std::slice::from_raw_parts_mut(sp.get().add(hh * dv * dk), dv * dk) };
+            let mut kn_ = vec![0f32; dk];
+            for ti in 0..t {
+                let row = &mixed[ti * ch..(ti + 1) * ch];
+                let mut lg = m.a[hh] * softplus(decay[ti * nh + hh] + m.dt_bias[hh]);
+                if let Some(lo) = g.decay_min {
+                    lg = lg.max(lo);
+                }
+                let eg = lg.exp();
+                for j in 0..r {
+                    let u = at(hh, j);
+                    let kj = &row[nq + u * dk..nq + (u + 1) * dk];
+                    let vj = &row[nq + nk + u * dv..nq + nk + (u + 1) * dv];
+                    let inv = 1.0 / (dot(kj, kj) + 1e-6).sqrt();
+                    for (o, &x) in kn_.iter_mut().zip(kj) {
+                        *o = x * inv;
+                    }
+                    let b = sigmoid(beta[ti * nh * r + u]);
+                    for (p, s) in st.chunks_mut(dk).enumerate() {
+                        if j == 0 {
+                            scale_inplace(s, eg);
+                        }
+                        let d = (vj[p] - dot(s, &kn_)) * b;
+                        axpy(s, d, &kn_);
+                    }
+                }
+                let qh = &row[hh * dk..(hh + 1) * dk];
+                let inv = qs / (dot(qh, qh) + 1e-6).sqrt();
+                for (o, &x) in kn_.iter_mut().zip(qh) {
+                    *o = x * inv;
+                }
+                for (p, s) in st.chunks(dk).enumerate() {
+                    yh[ti * dv + p] = dot(s, &kn_);
+                }
+            }
+        });
+        // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
+        let eps = c.norm_eps;
+        let mut z = vec![0f32; t * inner];
+        for_chunks(&mut z, inner, t > 1, |ti, row| {
+            let gt = &gate[ti * inner..(ti + 1) * inner];
+            for hh in 0..nh {
+                for p in 0..dv {
+                    row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
+                }
+            }
+            for (grp, w) in row.chunks_mut(dv).zip(m.norm.chunks(dv)) {
+                let rs = 1.0 / (dot(grp, grp) / dv as f32 + eps).sqrt();
+                for (x, &wn) in grp.iter_mut().zip(w) {
+                    *x = *x * rs * wn;
+                }
+            }
+        });
+        drop(_timer);
+        linear(&m.out, h, inner, &z, t, out);
+    }
+}
+
+impl crate::generate::TextLm for Mistral5Model<'_> {
+    type Sess = Mistral5Session;
+    fn new_session(&self) -> Mistral5Session {
+        Mistral5Model::new_session(self)
+    }
+    fn hidden_size(&self) -> usize {
+        self.cfg.dim
+    }
+    fn n_layers(&self) -> usize {
+        self.cfg.blocks.len()
+    }
+    fn iv_state<'s>(&self, sess: &'s mut Mistral5Session) -> Option<&'s mut crate::intervene::State> {
+        Some(&mut sess.iv)
+    }
+    fn session_len(&self, sess: &Mistral5Session) -> usize {
+        sess.pos
+    }
+    fn forward_hidden_mm(&self, sess: &mut Mistral5Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        Mistral5Model::forward_hidden_mm(self, sess, tokens, mm)
+    }
+    fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
+        Mistral5Model::logits(self, hidden, t)
+    }
+    fn cuts_prompts(&self, _sess: &Mistral5Session) -> bool {
+        true
+    }
+}
+
+/// Runtime interventions (`crate::intervene`): see the module docs.
+impl crate::intervene::Host for Mistral5Model<'_> {
+    fn n_layers(&self) -> usize {
+        self.cfg.blocks.len()
+    }
+    fn hidden(&self) -> usize {
+        self.cfg.dim
+    }
+    fn mlp_inter(&self, layer: usize, target: Target) -> Option<usize> {
+        match (&self.layers.get(layer)?.ffn, target) {
+            (Ffn::Dense(m), Target::Mlp) => Some(m.inter),
+            (Ffn::Moe(m, ..), Target::Shared) => Some(m.shared.inter),
+            (Ffn::Moe(m, ..), Target::Expert(e)) if e < m.w1.len() => Some(self.cfg.moe.hidden),
+            _ => None,
+        }
+    }
+    /// The direction a neuron writes to the streams (before the write weights): a routed
+    /// expert's goes through the latent norm's weights and `routed_expert_up_proj` (the norm's
+    /// division, which depends on the token, is left out).
+    fn down_column(&self, layer: usize, target: Target, n: usize) -> Vec<f32> {
+        let h = self.cfg.dim;
+        let mut y = vec![0f32; h];
+        match (&self.layers[layer].ffn, target) {
+            (Ffn::Moe(m, ..), Target::Expert(e)) => {
+                let (f, l) = (self.cfg.moe.hidden, self.cfg.moe.latent);
+                let mut one = vec![0f32; f];
+                one[n] = 1.0;
+                let mut lat = vec![0f32; l];
+                linear(&m.w2[e], l, f, &one, 1, &mut lat);
+                lat.iter_mut().zip(&m.norm).for_each(|(x, w)| *x *= w);
+                linear(&m.up, h, l, &lat, 1, &mut y);
+            }
+            (Ffn::Dense(m), _) | (Ffn::Moe(Moe { shared: m, .. }, ..), _) => {
+                let mut one = vec![0f32; m.inter];
+                one[n] = 1.0;
+                linear(&m.w2, h, m.inter, &one, 1, &mut y);
+            }
+            _ => panic!("block {layer} has no feed-forward"),
+        }
+        y
+    }
+}
+
+/// What the command line's text loop needs of a model. The recurrent states go back only to a
+/// checkpoint, which the callers that rewind take ([`Mistral5Session::cut_to`]).
+impl crate::dspark::Target for Mistral5Model<'_> {
+    fn forward_feats(
+        &self,
+        sess: &mut Mistral5Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+    ) -> Vec<f32> {
+        self.forward_capture(sess, tokens, mm, layers, feats)
+    }
+    fn embed_row(&self, token: u32, out: &mut [f32]) {
+        Mistral5Model::embed_row(self, token, out)
+    }
+    fn head_raw(&self, hidden: &[f32], t: usize) -> Vec<f32> {
+        self.logits(hidden, t)
+    }
+    fn vocab_size(&self) -> usize {
+        self.cfg.vocab_size
+    }
+    fn truncate(&self, sess: &mut Mistral5Session, len: usize) {
+        if len < sess.pos {
+            sess.cut_to(len).expect("Mistral 5: going back takes a checkpoint");
+        }
+    }
+}
+
+/// `params.json` (the keys [`Mistral5Config::from_json`] reads) of a llama.cpp `nemochonk`
+/// header: a block without key-value heads is a recurrent one, its feed-forward a mixture when
+/// it has an expert width, dense when it has a feed-forward width.
+pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
+    use crate::gguf::Value as G;
+    let arch = h.arch();
+    let get = |k: &str| h.get(&format!("{arch}.{k}"));
+    let opt = |k: &str| get(k).and_then(G::as_u64);
+    let need = |k: &str| opt(k).with_context(|| format!("GGUF metadata has no {arch}.{k}"));
+    let optf = |k: &str| get(k).and_then(G::as_f64);
+    let n = h.n_layers();
+    let per_layer = |k: &str| -> Result<Vec<u64>> {
+        match get(k) {
+            Some(G::Array(a)) if a.len() >= n => Ok(a[..n].iter().map(|v| v.as_u64().unwrap_or(0)).collect()),
+            Some(v) if v.as_u64().is_some() => Ok(vec![v.as_u64().unwrap(); n]),
+            _ => bail!("GGUF {arch} has no per-layer {arch}.{k}"),
+        }
+    };
+    let kv = per_layer("attention.head_count_kv")?;
+    let ff = per_layer("feed_forward_length")?;
+    let ffe = per_layer("expert_feed_forward_length")?;
+    let pattern: String = (0..n)
+        .map(|l| {
+            let mixer = if kv[l] == 0 { "M" } else { "*" };
+            let ffn = match (ffe[l] > 0, ff[l] > 0) {
+                (true, _) => "E",
+                (false, true) => "-",
+                _ => "",
+            };
+            format!("{mixer}{ffn}")
+        })
+        .collect();
+    let heads = need("ssm.time_step_rank")?;
+    let inner = need("ssm.inner_size")?;
+    if heads == 0 || inner % heads != 0 || opt("ssm.group_count") != Some(heads) {
+        bail!("GGUF {arch}: ssm.inner_size {inner} over ssm.time_step_rank {heads}");
+    }
+    let first = |v: &[u64]| v.iter().copied().find(|x| *x > 0).unwrap_or(0);
+    Ok(serde_json::json!({
+        "model_type": MODEL_TYPE,
+        "gguf": true,
+        "dim": need("embedding_length")?,
+        "vocab_size": opt("vocab_size")
+            .or_else(|| h.get("tokenizer.ggml.tokens").and_then(G::as_array).map(|a| a.len() as u64))
+            .context("GGUF has no vocabulary size")?,
+        "n_heads": need("attention.head_count")?,
+        "n_kv_heads": first(&kv).max(1),
+        "head_dim": need("attention.key_length")?,
+        "hidden_dim": first(&ff),
+        "norm_eps": optf("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
+        "max_position_embeddings": opt("context_length").unwrap_or(1 << 20),
+        "hybrid_layer_pattern": pattern,
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "dsa": {
+            "topk": need("attention.indexer.top_k")?,
+            "n_heads": need("attention.indexer.head_count")?,
+            "head_dim": need("attention.indexer.key_length")?,
+            "norm_eps": optf("attention.layer_norm_epsilon").unwrap_or(1e-6),
+        },
+        "moe": {
+            "num_experts": need("expert_count")?,
+            "num_experts_per_tok": need("expert_used_count")?,
+            "num_shared_experts": opt("expert_shared_count").unwrap_or(1),
+            "routed_scale": optf("expert_weights_scale").unwrap_or(1.0),
+            "expert_hidden_dim": first(&ffe),
+            "expert_latent_dim": need("moe_latent_size")?,
+            "router_bias_space": get("router_bias_space").and_then(G::as_str).unwrap_or("logit"),
+            "renorm_strategy": if !matches!(get("expert_weights_norm"), Some(G::Bool(false))) { "NORMALIZED_SIGMOID" } else { "SIGMOID" },
+        },
+        "gdp": {
+            "n_qk_heads": heads,
+            "n_v_heads": heads,
+            "qk_head_dim": need("ssm.state_size")?,
+            "v_head_dim": inner / heads,
+            "conv_kernel_size": need("ssm.conv_kernel")?,
+            "num_householder": 3,
+            "decay": {"lower_bound": optf("ssm.decay_min")},
+        },
+        "residual": {"wide_residual": {"num_residuals": opt("hyper_connection.count").unwrap_or(3)}},
+    }))
+}
+
+/// The name (Mistral's, by block) and PyTorch-order shape of a llama.cpp `nemochonk` tensor
+/// (`ne`: ggml's shape); None for tensors not read (the MTP block of a draft file among them).
+/// Tensors whose values the conversion changed get names of their own: the stream weights after
+/// their sigmoids (`read`, `write`, the diagonal `mix`), `decay.a` (`-exp(A_log)`) and the one
+/// convolution kernel.
+pub(crate) fn gguf_name(name: &str, ne: &[usize], n_layers: usize) -> Option<(String, Vec<usize>)> {
+    let shape: Vec<usize> = ne.iter().rev().copied().collect();
+    let top = match name {
+        "token_embd.weight" => Some("tok_embeddings.weight"),
+        "output.weight" => Some("output.weight"),
+        "output_norm.weight" => Some("norm.weight"),
+        "hc_head_read.weight" => Some("wide_residual_readout.read"),
+        _ => None,
+    };
+    if let Some(t) = top {
+        return Some((t.to_string(), shape));
+    }
+    let rest = name.strip_prefix("blk.")?;
+    let (l, rest) = rest.split_once('.')?;
+    let l: usize = l.parse().ok()?;
+    if l >= n_layers {
+        return None;
+    }
+    let n = match rest {
+        "attn_norm.weight" => "attention_norm.weight",
+        "hc_attn_read.weight" => "attention_connection.reader.read",
+        "hc_attn_write.weight" => "attention_connection.writer.write",
+        "hc_attn_mix.weight" => "attention_connection.writer.mix",
+        "hc_ffn_read.weight" => "ffn_connection.reader.read",
+        "hc_ffn_write.weight" => "ffn_connection.writer.write",
+        "hc_ffn_mix.weight" => "ffn_connection.writer.mix",
+        "hc_moe_read.weight" => "shortcut_moe_reader.read",
+        "attn_q.weight" => "attention.wq.weight",
+        "attn_k.weight" => "attention.wk.weight",
+        "attn_v.weight" => "attention.wv.weight",
+        "attn_output.weight" => "attention.wo.weight",
+        "attn_gate.weight" => "attention.wo_gate.weight",
+        "ssm_alpha.weight" => "attention.w_decay.weight",
+        "ssm_beta.weight" => "attention.w_beta.weight",
+        "ssm_conv1d.weight" => "attention.conv1d.weight",
+        "ssm_a" | "ssm_a.weight" => "attention.decay.a",
+        "ssm_dt.bias" => "attention.decay.dt_bias",
+        "ssm_norm.weight" => "attention.o_norm.weight",
+        "indexer.attn_k.weight" => "attention.indexer.wk.weight",
+        "indexer.attn_q_b.weight" => "attention.indexer.wq_b.weight",
+        "indexer.proj.weight" => "attention.indexer.weights_proj.weight",
+        "indexer.k_norm.weight" => "attention.indexer.k_norm.weight",
+        "indexer.k_norm.bias" => "attention.indexer.k_norm.bias",
+        "indexer.q_norm.weight" => "attention.indexer.q_input_norm.weight",
+        "indexer.q_norm.bias" => "attention.indexer.q_input_norm.bias",
+        "ffn_norm.weight" => "ffn_norm.weight",
+        "ffn_up.weight" => "ffn.ffn.w1.weight",
+        "ffn_down.weight" => "ffn.ffn.w2.weight",
+        "ffn_gate_inp.weight" => "gate.weight",
+        "exp_probs_b.bias" => "router_biases",
+        "ffn_latent_down.weight" => "routed_expert_down_proj.weight",
+        "ffn_latent_up.weight" => "routed_expert_up_proj.weight",
+        "ffn_routed_norm.weight" => "routed_expert_norm.weight",
+        "ffn_pre_exp_norm.weight" => "shortcut_moe_pre_norm.weight",
+        "ffn_up_exps.weight" => "experts.w1",
+        "ffn_down_exps.weight" => "experts.w2",
+        "ffn_up_shexp.weight" => "shared_experts.w1.weight",
+        "ffn_down_shexp.weight" => "shared_experts.w2.weight",
+        _ => return None,
+    };
+    Some((format!("layers.{l}.{n}"), shape))
+}
+
+#[path = "mistral5_tiny.rs"]
+pub mod tiny;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The released models' `params.json` (the keys read), and their block counts.
+    #[test]
+    fn released_patterns() {
+        let nano = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+        let flash = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+        for (pattern, n, counts) in [(nano, 72, (40, 32, 8, 4, 28)), (flash, 92, (52, 40, 12, 4, 36))] {
+            assert_eq!(pattern.len(), n);
+            let b = blocks_of(pattern, false).unwrap();
+            let count = |f: &dyn Fn(&Block) -> bool| b.iter().filter(|x| f(x)).count();
+            assert_eq!(
+                (
+                    b.len(),
+                    count(&|x| x.mixer == MixerKind::Gdp),
+                    count(&|x| x.mixer == MixerKind::Attention),
+                    count(&|x| x.ffn == FfnKind::Dense),
+                    count(&|x| x.ffn == FfnKind::Moe),
+                ),
+                counts
+            );
+            // Mistral's names: a dense feed-forward under its own sublayer, a mixture under its
+            // mixer's; a GGUF file's by block.
+            assert_eq!((b[0].layer, b[0].ffn_layer), (0, 1));
+            assert_eq!((b[2].layer, b[2].ffn, b[2].ffn_layer), (4, FfnKind::None, 4));
+            assert_eq!((b[3].mixer, b[3].layer, b[3].ffn_layer), (MixerKind::Attention, 5, 5));
+            assert_eq!(b[4].layer, 7);
+            let g = blocks_of(pattern, true).unwrap();
+            assert!(g.iter().enumerate().all(|(i, x)| x.layer == i && x.ffn_layer == i));
+        }
+        assert!(blocks_of("-M", false).is_err());
+        assert!(blocks_of("ME-", false).is_err());
+    }
+
+    fn tiny_model(name: &str, over: Value) -> (std::path::PathBuf, Mistral5Config) {
+        let dir = crate::testdir::path(name);
+        let c = tiny::write_tiny(&dir, &tiny::tiny_params(40, over)).unwrap();
+        (dir, c)
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    /// One pass over a prompt, the same in chunks and token by token (past the indexer's
+    /// `topk`, so that later tokens attend to a selection), at every precision; and the two
+    /// router bias spaces and a decay floor load and run. With the experts in bf16 the passes
+    /// agree to float32 rounding; MXFP4 experts (and q8 / q4 matrices) go through the kernels
+    /// that round a short pass's activations to int8, which a long pass's do not.
+    #[test]
+    fn passes_agree() {
+        let tokens: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 40).collect();
+        let variant = |f: &dyn Fn(&mut Value)| {
+            let mut p = tiny::tiny_params(40, serde_json::json!({}));
+            f(&mut p);
+            serde_json::json!({"moe": p["moe"], "gdp": p["gdp"]})
+        };
+        for (case, over) in [
+            ("score", variant(&|p| p["moe"]["experts_fake_quant"] = Value::Null)),
+            ("mxfp4", serde_json::json!({})),
+            (
+                "logit",
+                variant(&|p| {
+                    p["moe"]["experts_fake_quant"] = Value::Null;
+                    p["moe"]["router_bias_space"] = "logit".into();
+                    p["gdp"]["decay"]["lower_bound"] = (-0.05).into();
+                }),
+            ),
+        ] {
+            let (dir, cfg) = tiny_model(&format!("mistral5-passes-{case}"), over);
+            assert_eq!(crate::config::model_type(&dir).unwrap(), MODEL_TYPE);
+            let files = ModelFiles::open(&dir, false).unwrap();
+            for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+                let m = Mistral5Model::load(cfg.clone(), &files, quant).unwrap();
+                let h = cfg.dim;
+                let mut s = m.new_session();
+                let whole = m.forward_hidden(&mut s, &tokens);
+                assert!(whole.iter().all(|x| x.is_finite()));
+                assert_eq!(s.pos, tokens.len());
+                // Later tokens differ from earlier ones (the state and the caches matter).
+                assert!(max_diff(&whole[..h], &whole[(tokens.len() - 1) * h..]) > 1e-3);
+                let exact = quant == Quant::Bf16 && case != "mxfp4";
+                for chunk in [1usize, 5, 9] {
+                    let mut s = m.new_session();
+                    let mut got = Vec::new();
+                    for c in tokens.chunks(chunk) {
+                        got.extend(m.forward_hidden(&mut s, c));
+                    }
+                    // (Rounded activations move a tiny random model's routes and selections:
+                    // only that it runs is checked there.)
+                    assert!(got.iter().all(|x| x.is_finite()));
+                    let d = max_diff(&whole, &got);
+                    assert!(!exact || d < 2e-4, "{case} {quant:?} chunks of {chunk}: {d}");
+                }
+                let logits = m.forward(&mut m.new_session(), &tokens);
+                assert_eq!(logits.len(), cfg.vocab_size);
+                assert!(logits.iter().all(|x| x.is_finite()));
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A session cut back to a checkpoint continues as one that never went further, bit for
+    /// bit; without a checkpoint of the position it refuses.
+    #[test]
+    fn checkpoint_cut_back_matches_fresh() {
+        let (dir, cfg) = tiny_model("mistral5-checkpoint", serde_json::json!({}));
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let m = Mistral5Model::load(cfg, &files, Quant::Bf16).unwrap();
+        let a: Vec<u32> = (0..9u32).map(|i| (i * 5 + 1) % 40).collect();
+        let b: Vec<u32> = (0..6u32).map(|i| (i * 11 + 2) % 40).collect();
+        let c: Vec<u32> = (0..7u32).map(|i| (i * 3 + 9) % 40).collect();
+        let mut fresh = m.new_session();
+        m.forward_hidden(&mut fresh, &a);
+        let want = m.forward_hidden(&mut fresh, &c);
+        let mut s = m.new_session();
+        m.forward_hidden(&mut s, &a);
+        s.checkpoint(4);
+        assert!(s.has_checkpoint(a.len()));
+        m.forward_hidden(&mut s, &b);
+        assert_eq!(s.reachable(a.len() + 2), a.len());
+        assert!(s.cut_to(a.len() + 2).is_err());
+        s.cut_to(a.len()).unwrap();
+        assert_eq!(s.pos, a.len());
+        let got = m.forward_hidden(&mut s, &c);
+        assert_eq!(want, got);
+        // A copy of the session shares the checkpoints.
+        let mut copy = s.clone();
+        copy.cut_to(a.len()).unwrap();
+        assert_eq!(m.forward_hidden(&mut copy, &c), want);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

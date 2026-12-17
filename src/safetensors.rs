@@ -1058,8 +1058,17 @@ impl ModelFiles {
                 .unwrap_or_default();
             files.annotate_mlx(&cfg)?;
         }
+        // Mistral 5 in Mistral's own layout: its names, but for the vision tower's and the
+        // MXFP4 experts' (see `crate::mistral5::native_name`).
+        if crate::mistral5::is_native(&files) {
+            let packed = crate::mistral5::packed_names(&files);
+            files.rename(|n| crate::mistral5::native_name(n, &packed));
+            if let Some(s) = files.shards.first_mut() {
+                s.metadata.insert("naming".into(), "mistral".into());
+            }
+        }
         // Mistral's own layout (`consolidated*.safetensors`): read under transformers' names.
-        if crate::mistral4::is_native(&files) {
+        else if crate::mistral4::is_native(&files) {
             files.rename(crate::mistral4::native_name);
             // (Query / key rows of the vision tower stay in its interleaved RoPE order.)
             if let Some(s) = files.shards.first_mut() {

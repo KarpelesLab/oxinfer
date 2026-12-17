@@ -127,6 +127,7 @@ pub mod minimax_h3;
 pub mod minimax_vision;
 pub mod minimax_vl01;
 pub mod mistral4;
+pub mod mistral5;
 pub mod mm;
 pub mod mm_config;
 pub mod model;
