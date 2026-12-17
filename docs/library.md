@@ -222,7 +222,11 @@ follows the colour signal of the frame or the stream (BT.601 limited range when 
 BT.709, BT.2020, FCC, SMPTE 240M, identity, full range), in oxideav-pixfmt's fixed-point
 arithmetic: the RGB is byte-identical to `oxideav_image::Image::to_rgb8` for every format both
 convert, so frames and files give the same soft tokens, replies and transcripts
-(`tests/oxideav_e2e.rs`). A missing `width`, `height` or `pixel_format` is inferred from the
+(`tests/oxideav_e2e.rs`). The exception is a JPEG image: its file is decoded as libjpeg does
+(`oxideav_mjpeg::DecodeOptions::libjpeg_compatible`, the pixels Pillow gives the models'
+reference preprocessing), where oxideav-image's default reconstruction differs by up to 32 of
+255 on a 4:2:0 photograph, so a frame matches the file only when it was decoded with those
+options. A missing `width`, `height` or `pixel_format` is inferred from the
 plane layout, as for decoded files; audio of every `SampleFormat`, interleaved or planar, is
 averaged to mono and resampled to the model's rate.
 

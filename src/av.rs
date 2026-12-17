@@ -13,7 +13,9 @@
 //! means BT.601, limited range (full for the `YuvJ*` formats). The arithmetic (Q15 fixed point,
 //! nearest-neighbour chroma, deep samples narrowed to their top 8 bits) is the one of
 //! oxideav-pixfmt, so every format both convert gives the same RGB bytes as
-//! `oxideav_image::Image::to_rgb8`, which the path-based inputs use.
+//! `oxideav_image::Image::to_rgb8`, which the path-based inputs use (but for a JPEG file, which
+//! they decode as libjpeg does, see `crate::media`: a frame of oxideav's own JPEG decoding has
+//! other pixels than the file).
 
 use crate::video::{Clip, DEFAULT_FPS, RgbImage, Sampler};
 use anyhow::{Context, Result, anyhow, bail};

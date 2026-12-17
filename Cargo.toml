@@ -226,6 +226,7 @@ libc = { version = "0.2.191", optional = true }
 oxideav-core = "0.1.41"
 oxideav-pipeline = "0.1.13"
 oxideav-image = "0.0.5"
+oxideav-mjpeg = "0.1.13"
 
 [profile.release]
 opt-level = 3

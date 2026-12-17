@@ -107,7 +107,11 @@ fn reply(engine: &mut Engine, prompt: &str, media: &Attachments) -> String {
 }
 
 /// An image decoded by oxideav-image and handed over as a VideoFrame: the same soft tokens and
-/// the same greedy reply as the file.
+/// the same greedy reply as the file. A JPEG is decoded as the file input decodes it, as
+/// libjpeg does (`DecodeOptions::libjpeg_compatible`: the pixels Pillow gives the reference
+/// preprocessing), and handed over as RGB: oxideav-image's default reconstruction of a JPEG
+/// (float inverse DCT, luma-guided chroma) gives other pixels, by up to 32 of 255 on a 4:2:0
+/// photograph, and so other soft tokens.
 #[test]
 #[ignore]
 fn qwen_image_frame_matches_file() {
@@ -119,7 +123,14 @@ fn qwen_image_frame_matches_file() {
     let files = ModelFiles::open(&dir, false).unwrap();
 
     let ctx = context();
-    let (frame, params) = oxideav_image::open(&ctx, &image).unwrap().into_primary().into_video_frame();
+    let bytes = std::fs::read(&image).unwrap();
+    let (frame, params) = if oxideav_mjpeg::probe(&bytes) {
+        let rgb = oxideav_mjpeg::decode_rgb8_with(&bytes, &oxideav_mjpeg::DecodeOptions::libjpeg_compatible()).unwrap();
+        let (w, h) = (rgb.width as usize, rgb.height as usize);
+        oxinfer::av::rgb_frame(w, h, rgb.into_raw())
+    } else {
+        oxideav_image::open(&ctx, &image).unwrap().into_primary().into_video_frame()
+    };
     eprintln!(
         "[{}: {:?} {}x{}]",
         image.display(),
