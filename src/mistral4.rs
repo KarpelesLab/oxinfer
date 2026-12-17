@@ -27,6 +27,10 @@
 //! (renamed on open, `native_name`), FP8 block-quantized weights, and llama.cpp GGUF files
 //! (`mistral-large4`, which split `kv_b` per head into `attn_k_b` / `attn_v_b`).
 
+#[doc(hidden)]
+#[path = "mistral4_tiny.rs"]
+pub mod tiny;
+
 use crate::config::Mistral4Config;
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
@@ -1464,5 +1468,63 @@ mod tests {
         // One group of four kept: the best expert of the other group is out.
         let c = route(&lg, 2, 2, 1, 1.0);
         assert!(c.iter().all(|r| r.0 >= 4) || c.iter().all(|r| r.0 < 4));
+    }
+
+    /// The tiny model ([`tiny::write_tiny`]) runs: finite logits that do not depend much on how
+    /// the prompt is split into passes (a pass of 32 tokens and more expands the latent cache,
+    /// shorter ones score against it; the indexer chooses past six keys), and a session cut
+    /// back to an earlier position goes on as one that never held the rest, bit for bit.
+    #[test]
+    fn tiny_model() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-mistral4-test-{}", std::process::id()));
+        let cfg = tiny::write_tiny(&dir, serde_json::json!({})).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let m = Mistral4Model::load(cfg, &files, Quant::Bf16).unwrap();
+        let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size as u32);
+        let ids: Vec<u32> = (0..70).map(|i| (i * 7 + 3) % v).collect();
+        let more = [5u32, 17, 2, 9];
+        // The logits after the prompt (in passes of `chunk`) and after each of `more`.
+        let run = |chunk: usize| -> Vec<f32> {
+            let mut sess = m.new_session();
+            let hs = crate::generate::prefill(&m, &mut sess, &ids, chunk, &[]);
+            let mut out = m.logits(&hs[hs.len() - h..], 1);
+            for &t in &more {
+                out.extend(m.forward(&mut sess, &[t]));
+            }
+            out
+        };
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let base = run(70);
+        assert!(base.iter().all(|x| x.is_finite()));
+        let scale = base.iter().fold(0f32, |a, b| a.max(b.abs()));
+        assert!(scale > 0.1, "logits of {scale} at most");
+        for chunk in [40, 17, 1] {
+            let d = diff(&run(chunk), &base);
+            assert!(
+                d <= 5e-3 * scale,
+                "passes of {chunk} differ from one pass by {d} (logits up to {scale})"
+            );
+        }
+        // Cut back to a pass end: what follows has the bits of a session that stopped there.
+        let bits = |x: Vec<f32>| -> Vec<u32> { x.iter().map(|f| f.to_bits()).collect() };
+        let tail = |sess: &mut Mistral4Session| -> Vec<u32> {
+            assert_eq!(sess.pos, 40);
+            let hs = crate::generate::prefill(&m, sess, &ids[40..], 16, &[]);
+            let mut out = m.logits(&hs[hs.len() - h..], 1);
+            for &t in &more {
+                out.extend(m.forward(sess, &[t]));
+            }
+            bits(out)
+        };
+        let mut fresh = m.new_session();
+        crate::generate::prefill(&m, &mut fresh, &ids[..40], 40, &[]);
+        let want = tail(&mut fresh);
+        let mut s = m.new_session();
+        crate::generate::prefill(&m, &mut s, &ids[..40], 40, &[]);
+        crate::generate::prefill(&m, &mut s, &ids[3..36], 33, &[]);
+        m.forward(&mut s, &[3]);
+        s.truncate(40);
+        assert!(tail(&mut s) == want, "a session cut back is not one that never held the rest");
     }
 }
