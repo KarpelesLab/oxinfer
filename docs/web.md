@@ -151,7 +151,10 @@ list must be loaded once from the GUI, or given with `--model`).
         "npm": "@ai-sdk/openai-compatible",
         "name": "oxinfer (local)",
         "options": { "baseURL": "http://127.0.0.1:8080/v1" },
-        "models": { "Qwen/Qwen3.5-0.8B": { "name": "Qwen/Qwen3.5-0.8B (oxinfer)" } }
+        "models": { "Qwen/Qwen3.5-0.8B": { "name": "Qwen/Qwen3.5-0.8B (oxinfer)",
+          "reasoning": true, "tool_call": true, "attachment": true, "temperature": true,
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 262144, "output": 32768 } } }
       }
     },
     "model": "oxinfer/Qwen/Qwen3.5-0.8B"
@@ -160,6 +163,14 @@ list must be loaded once from the GUI, or given with `--model`).
 
   (`"apiKey"` in `options` with `--api-key`.) With opencode 1.19.6,
   `opencode run -m oxinfer/Qwen/Qwen3.5-0.8B "Reply with just the word: pong"` answered `pong`.
+  Each model's entry is the one **Add to opencode** writes (what the model takes, its
+  context). It matters for pictures: opencode sends a pasted or attached image only to a model
+  whose entry has `"image"` in `modalities.input`; to an entry with a name only (what this
+  snippet was before) it sends the text `ERROR: Cannot read "x.png" (this model does not
+  support image input)` and the model says it cannot see images. A configuration copied from
+  the older snippet needs the `attachment` and `modalities` lines added (or the block copied
+  again), and opencode restarted. A model that has not been loaded yet and is not in the
+  catalog shows as text only until its first load: copy the block after loading it.
   opencode's newer schema also has a `providers` key (with `package` and `settings`); `provider`
   is still read. The **Models** and **Status** views write this for you when the server finds
   opencode's configuration: **Add to opencode** on each chat model (see

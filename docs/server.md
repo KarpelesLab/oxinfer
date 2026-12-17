@@ -45,7 +45,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 |---|---|---|
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
-| `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (DeepSeek V4 / V4.1 write it for the turns their encoder keeps the reasoning of: after the last user message, and all of them with tools; other models leave it out); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
+| `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints; [other clients' image parts and what a text model answers](#images-from-clients)), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (DeepSeek V4 / V4.1 write it for the turns their encoder keeps the reasoning of: after the last user message, and all of them with tools; other models leave it out); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
@@ -217,7 +217,8 @@ The request is the chat request it means (`anthropic_to_openai` in `src/server/o
 `system` (a string or text blocks) as the system prompt; `text`, `image` (base64 or URL sources)
 and plain-text `document` blocks; `tool_use` blocks of assistant turns as tool calls and
 `tool_result` blocks (`is_error` prefixes the text with `Error:`) as tool results, with their
-`image` blocks for DeepSeek V4.1 (the blocks in their order; other models refuse them); `tools`
+`image` blocks (DeepSeek V4.1: the blocks in their order; other vision models: in a user
+message after the results, see [Images from clients](#images-from-clients)); `tools`
 (`name`, `description`, `input_schema`; Anthropic's server tools such as web search are left
 out) and `tool_choice` (`auto`, `any`, `tool`, `none`); `thinking` (`enabled` or `adaptive`:
 thinking on, `disabled`: off, absent: the model's default); `max_tokens` (required, as with
@@ -245,6 +246,48 @@ conversation as the model read it (the part the cache held included, so as many 
 request became: `tests/server.rs` (`deepseek41_tool_results_with_images`) reads there that a
 tool result's text and image stand in the order they were sent, through both APIs.
 
+### Images from clients
+
+What coding agents and SDKs send for a pasted or attached picture, on both chat APIs
+(`tests/server.rs`, `client_image_shapes`: each of these gives the same prompt and reply as
+`image_url` on a tiny vision model):
+
+| Part | From |
+|------|------|
+| `{"type": "image_url", "image_url": {"url": ..., "detail": ...}}`, or `"image_url": "URL"` | OpenAI's Chat Completions; opencode and every `@ai-sdk/openai-compatible` client (`detail` is read and ignored) |
+| `{"type": "input_image", "image_url": "URL"}` | OpenAI's Responses API parts |
+| `{"type": "image", "source": {"type": "base64" \| "url", ...}}` | Anthropic's block, also inside a chat completions message |
+| `{"type": "image", "image": "URL"}` | the AI SDK's own part |
+| `{"type": "file", "file": {"filename", "file_data": "data:image/png;base64,..."}}`, `{"type": "input_file", "file_data" \| "file_url", "filename"}`, `{"type": "file", "mediaType", "data" \| "url"}` | file parts: an image, audio or video file is that attachment, a `text/*` file is its text; a PDF or another document is refused with its name and type (400), and so is a `file_id` (there is no Files API) |
+
+- **An image in a tool result** (an agent's file reader on a picture: Claude Code's
+  `tool_result` block with an `image`, an OpenAI `tool` message whose content has an image
+  part): DeepSeek V4.1 reads it inside the result. For every other vision model the server moves it into a user
+  message after the round's results (`Attached media from the result of tool NAME:` and the
+  picture; the result keeps its text, or says `(the result is attached below)` when the
+  picture was all of it), which is what opencode does on its side for OpenAI-compatible
+  servers. Before, this request was refused (`attachments go in user messages`): Claude Code
+  reading an image file failed.
+- **A model without image input** answers a request that holds an image with 400,
+  `image_input_unsupported`, naming the model and the reason: `model "llama" takes no image
+  input: this model is text only (its family has no image, audio or video input here). Send
+  the request without images, or to a vision model`; for a GGUF model without its projector:
+  `... no Qwen mmproj file beside it; set the mmproj option`. A streamed request gets the 400
+  too once the model has been loaded; when the request itself loads the model, the stream has
+  started and the error is its `error` event.
+- **Size.** Clients send a conversation's images again with every request (opencode scales a
+  picture down to 2000 x 2000 pixels and 5 MB of base64 first; a 1500 x 1400 screenshot of
+  noise came as a 3.9 MB JPEG, 2068 tokens for Qwen4). A body over `--max-body-mb` (default
+  64, it was 16: three or four large screenshots) is answered 413, `request_too_large`, with
+  both sizes; before, the connection was closed while the client was still sending, which
+  clients report as a network error. The listener still closes the connection for a body more
+  than 32 MB over the limit.
+- **opencode sends images only to a model declared with them**: `"image"` in the entry's
+  `modalities.input` (`attachment` alone is not enough, opencode 1.19.6). To any other model
+  it sends, in place of the picture, the text `ERROR: Cannot read "shot.png" (this model does
+  not support image input). Inform the user.`, and the model answers that it cannot see
+  images: nothing of this reaches the server as an error. See [opencode](#opencode).
+
 Thinking blocks carry a `signature`: an HMAC-SHA256 of the thinking text under the server's key
 (`--thinking-key KEY`, key `thinking_key`; by default a random key per start). Clients such as
 Claude Code send the blocks back in later turns, interleaved with `tool_use` and `tool_result`
@@ -267,8 +310,7 @@ tower's geometry, so the images are decoded for their size and the tower is not 
 (`deepseek41_tool_results_with_images`: equal to the fed prompt's count for images of four
 sizes, in a user message and in a tool result). Requests with audio or video, and images for
 the other models, are counted by the estimate. Not supported: the server tools, PDF
-documents, images in tool results for other models than DeepSeek V4.1, the Batches and
-Files APIs. In the library it is `Api::handle`
+documents, the Batches and Files APIs. In the library it is `Api::handle`
 on that path, in C `oxi_server_handle`.
 
 ### Progress before the first token
@@ -1563,7 +1605,13 @@ Adding writes the model under an `oxinfer` provider, created when missing:
     "limit": { "context": 40960, "output": 10240 } } } } }
 ```
 
-- `attachment` and `image` in `modalities.input`: the model takes images. Once the model has been
+- `attachment` and `image` in `modalities.input`: the model takes images. opencode reads
+  `modalities.input`: a pasted or attached picture goes to the server only when `image` is
+  there, and an entry without `modalities` (a configuration written by hand with a name only,
+  as the Connect page's snippet was until this was found) gets opencode's own `this model
+  does not support image input` text instead. Fix for such a configuration: **Add to
+  opencode** / **Update** in the GUI, or add `"attachment": true, "modalities": {"input":
+  ["text", "image"], "output": ["text"]}` to the model's entry, then restart opencode. Once the model has been
   loaded this is what the engine says (`Engine::accepts_images`: its vision tower, or for a GGUF
   model the mmproj file beside it, is there); before that, its files say it (an mmproj beside it,
   a `vision_config`), or the catalog does for a vision model whose GGUF projector its load fetches.
@@ -1610,7 +1658,7 @@ opencode's `model` (or `small_model`) names the removed model, the answer's `def
 
 | Endpoint | |
 |---|---|
-| `GET /api/web/opencode` | `{available, detected, writable, dir, path, exists, error, provider, base_url, default_model, context_cap, profiles, plugin, models, other}`: `models` the server's chat models with `state` (`absent`, `current`, `outdated`), `present`, `up_to_date`, `capabilities` (`vision`, `thinking`, `tools`, `context`: the model's, before the cap), `source` (`loaded`: the engine's; `files`: not loaded yet), the `entry` it would write, and `profiles`: its entries under a profile (`id`, `profile`, `state`, `up_to_date`, `entry`); `other` the provider's models the server does not list; `context_cap` the cap (null: none); `profiles` whether the server serves profiles; `plugin` the outcome plugin's `path`, `state`, `installed`, `up_to_date`. `available` is false (and nothing else is said) for a request from another machine |
+| `GET /api/web/opencode` | `{available, detected, writable, dir, path, exists, error, provider, base_url, default_model, context_cap, profiles, plugin, models, other, entries}`: `entries` each chat model's entry by id, for a configuration written by hand (the Connect page's snippet; also in the answer to another machine and when opencode is not set up); `models` the server's chat models with `state` (`absent`, `current`, `outdated`), `present`, `up_to_date`, `capabilities` (`vision`, `thinking`, `tools`, `context`: the model's, before the cap), `source` (`loaded`: the engine's; `files`: not loaded yet), the `entry` it would write, and `profiles`: its entries under a profile (`id`, `profile`, `state`, `up_to_date`, `entry`); `other` the provider's models the server does not list; `context_cap` the cap (null: none); `profiles` whether the server serves profiles; `plugin` the outcome plugin's `path`, `state`, `installed`, `up_to_date`. `available` is false (and only `entries` is given besides) for a request from another machine |
 | `POST /api/web/opencode/add` | `{"model"}`, optionally `"profile"` and `"plugin": false`: writes or updates the entry; answers `{model, changed, created, path, backup, comments_removed, message, entry, source}` (nothing is written when the file already says it), with a profile also `profile` and `plugin` (`path`, `changed`) |
 | `POST /api/web/opencode/remove` | `{"model"}`, optionally `"profile"`: answers `{model, changed, path, backup, provider_removed, default_model, comments_removed, message}` |
 | `POST /api/web/opencode/plugin` | `{"install": true \| false}`: writes or deletes the outcome plugin; answers `{path, changed, installed, message}` |
@@ -2430,7 +2478,7 @@ of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orph
 Server options: `--listen ADDR` (port 0 picks one), `--api-key KEY` (or `$OXINFER_API_KEY`;
 requests need `Authorization: Bearer KEY`), `--keys-dir DIR|none` (where the [API keys](#api-keys)
 made with `oxinfer keys` are stored; a server that uses the library's or the C API's defaults
-reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `--max-body-mb N` (default 16),
+reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `--max-body-mb N` (default 64; see [Images from clients](#images-from-clients)),
 `--preload`, `--download`, `--memory-gb F`, `--idle-unload MIN`, `--idle-shutdown MIN`, `--no-auto-models`,
 `--cache-dir DIR`, `--threads N`,
 `--stall-accept S`, `--stall-first S`, `--stall-token S`, `--stall-load S`, `--failover N`, `--suspect S`
