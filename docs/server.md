@@ -1272,6 +1272,129 @@ that case), two models' requests sharing a card (a request alone on its model do
 wait for another model's), `decode` of `GET /api/web/activity` on a live server, the web
 page's own smoke tests (they exercise the WebAssembly build, which this did not change).
 
+##### A sixth round: what the fifth left
+
+December 17, the same card (an RTX 5080, 16 GB, 1.9 GB of it another process's), load
+averages of 5 to 9; the binaries built with `--profile ci`.
+
+- **A request waits for its plan's room.** A decode plan, or a weight it reads, that found
+  no memory on the card left its request decoding on the host until a later request built
+  the plan. A server now has the request wait (`gpu::decode::build_waiting`): out of its
+  model's turn, shown as `"turn": {"waiting_for": "room", ...}` with the request and as
+  `decode: "waiting: no room on the device for the decode plan"` with its model, the plan
+  tried again every half second and whenever an idle session gave its copy. The wait is
+  bounded by `plan_room_wait` (`--plan-room-wait SECONDS`, 120 by default; 0: no wait, as
+  the library and `oxinfer run` do):
+  - while other requests of the server run, of any model, the room is theirs as a rule and
+    comes back when they end: up to the whole bound;
+  - with no other request running the room is another process's, and nothing here gives it
+    back: **15 s at most** (a job that is ending), then the steps run on the host with the
+    stderr line and `decode: "host: ..."`. That is the choice made between waiting and
+    refusing: a request is not refused for what another program does, it waits a short
+    while and then runs slowly, and it is said. The model's next requests do not wait again
+    (the plans are tried every 2 s as before) until one of its plans was built.
+
+  Measured with a second server holding the card (Inkling-2 Mini and five sessions: 14.6
+  GB used, 0.5 GB free) beside a test server with Llama-3.2-1B and Qwen3.5-4B Q4_K_M
+  (`--plan-room-wait 30`): the first request of Qwen3.5-4B waited 15 s (`turn` and `decode`
+  as above, read every 2.5 s) and wrote its 60 tokens on the host, 19.7 s in all; the next
+  one did not wait (2.7 s, 22.3 tok/s, the host's speed); the one after the other server
+  was stopped decoded on the device (0.5 s, 125.5 tok/s; `decode: null`, `[device: room
+  for the decode plan again: decoding on the device]`). `tests/cuda_plan_room_wait.rs`.
+- **What a model builds once for itself** is under the same rule (`gpu::decode::RoomCell`):
+  a DSpark draft's block, context and prompt plans, and Inkling-2's device engine (its
+  weights on the card). Beside a full card they were none for the model's life. Inkling-2
+  goes to the device at its next request once there is room; a DSpark draft's plans are
+  built by the next conversation's decoder (a draft session is shaped for the device or
+  for the host when it is made, so a conversation that started on the host ends there).
+  A model that does not fit the card at all (Inkling-2's weights against the card's whole
+  memory) is not tried again.
+- **`decode` is each model's.** `GET /api/web/activity` told the process's last plan
+  without room with every loaded model. Each model now tells its own (the plan it asked
+  for last: `gpu::decode::room_note`), and the Status view shows it under the model's
+  device: "Decoding on the host: no room on the device (N MB free)" or "Requests wait for
+  room on the device". On the test server above, read while it ran: Llama-3.2-1B
+  `host: ... (511 MB free)` with Qwen3.5-4B not loaded, then Qwen3.5-4B `waiting: ...` and
+  `host: ... (476 MB free)`; both `null` once the other server was gone; and, the card
+  filled again while Llama wrote a reply of 4,000 tokens on the device (`null`), Llama
+  `host: ... (438 MB free)` beside Qwen3.5-4B `host: ... (476 MB free)`. (The page itself
+  was served from the rebuilt bundle; its line was not looked at in a browser.)
+- **The card is every model's.** The idle session that gives its copy is the least
+  recently used of all the models' (`gpu::decode::add_idle_hook`; each pool gave its own
+  in the order the pools were made, so the model loaded first lost copies it had just
+  used), a request alone on its model waits while another model's requests hold the card
+  (`batch::others_running_anywhere`; it went on on the CPU at once), and Inkling-2 asks the
+  other models' idle sessions too. Qwen3.5-4B Q4_K_M (`--parallel 8`) and Llama-3.2-1B
+  Q4_K_M on one server, three waves of 8 requests of Qwen and 1 of Llama at once, each
+  with a prompt of 900 numbered notes (a copy of 2 GB for Qwen's session, 1.0 GB for
+  Llama's at 16,384 positions) and a reply of 19 to 300 tokens:
+
+  | | steps on the CPU | wave 3 done after | Llama: first token, tok/s | Qwen: first tokens, tok/s each | copies freed, waits |
+  |---|---|---|---|---|---|
+  | before | 57 (Llama's, in wave 3) | 115.4 s | 79.9 s, 27.3 | 84.4 to 114.7 s, 112.6 to 121.8 | 22, 2 |
+  | now | 0 | 35.2 s | 22.8 s, 263.7 | 8.4 to 34.1 s, 116.6 to 122.2 | 32, 9 |
+
+  (Waves 1 and 2 fit in both: done after 65.5 and 38.3 s before, 59.3 and 37.5 s now,
+  Llama's reply at 262 to 275 tok/s.) In wave 3 before, Llama's request found no memory
+  for its copy with all of Qwen's held, read its prompt on the CPU for 78 s, and the
+  eight requests of Qwen stood behind that pass: all nine were late.
+  `tests/cuda_kv_room_models.rs`, two pools of the tiny Qwen3.5.
+- **Drafted sessions of a real model with every request waiting.** Qwen3-8B Q4_K_M with
+  its DSpark draft (9.6 GB of the card with a first session), `--parallel 16`, to see
+  whether requests that each hold one copy and wait for another's still end on the CPU
+  (the tiny models' test holds that case):
+
+  | | on the CPU | all done after | tok/s in all | first token, median / longest | waits for room | copies freed | longest pause in a reply |
+  |---|---|---|---|---|---|---|---|
+  | 8 prompts of 420 notes, greedy replies of 1400 tokens (past 8192 positions: a copy of 4.6 GB, one session at a time) | none | 218.5 s | 51.3 | 106.4 / 197.9 s | 6 | 43 | 1.4 s |
+  | 16 prompts of 200 notes, sampled replies of 1320 to 1500 tokens | none | 292.7 s | 81.1 | 135.0 / 275.0 s | 17 | 61 | 2.0 s |
+
+  No step on the CPU, no request stuck, no reply paused for more than 2 s once it had
+  begun (66.5 to 75.4 and 58.7 to 90.1 tok/s each): the case did not show, and nothing was
+  changed for it. What shows is the card's size: its 5 GB serve one or two such sessions
+  at a time, so the requests are answered one after the other (a first token every 15 to
+  30 s) and the last waits 198 and 275 s for its first token, shown as waiting.
+- **Places taken in turns** (`place_rotate=N`, `--place-rotate N`; Inkling-2, whose
+  sessions live on the card). A place is held to the end of its reply, so with more
+  requests than places the first token of a request past them comes when a reply ends.
+  With turns, a reply that has had its place for N tokens while a request waits for one
+  gives it up between two passes (its session goes to the host, 0.2 to 0.3 s, and comes
+  back the same way) and waits in the line for its next turn; the requests waiting for a
+  session stand in that line with the ticket of their first refusal, and ask again at once
+  when a place is free. Inkling-2 Mini UD-IQ2_XXS, `--parallel 32`, 32 requests at once
+  without `max_tokens`, the same seeds in every run (so the same tokens):
+
+  | 32 requests | turns | tokens | all done after | tok/s in all | first token, median / longest | longest pause in a reply | tok/s each | places given up |
+  |---|---|---|---|---|---|---|---|---|
+  | "in about 150 words", sampled (replies of 403 to 2,813 tokens) | none | 35,751 | 189.1 s | 189.0 | 50.9 / 155.9 s | 7.6 s | 22.6 to 45.0 | 0 |
+  | | of 1024 tokens | | 191.9 s | 186.3 | 44.3 / 117.6 s | 85.1 s | 8.8 to 29.4 | 0 |
+  | | of 512 tokens | | 206.3 s | 173.3 | 41.0 / 80.9 s | 81.0 s | 6.3 to 38.6 | 43 |
+  | essays that reach 4,090 tokens | none | 130,910 | 783.4 s | 167.1 | 225.5 / 659.3 s | 45.0 s | 18.1 to 34.9 | 0 |
+  | | of 1024 tokens | | 1,105.9 s | 118.4 | 220.9 / 953.5 s | 261.3 s | 4.3 to 26.8 | 57 |
+
+  With replies that end within a turn or two, turns of 512 tokens halve the longest wait
+  for a first token (155.9 to 80.9 s) and take a fifth off the median, for 8% of the
+  total (each place given up stops the model for about 0.4 s, the session's way down and
+  up), and every reply that gives its place stands still for a whole round of the others
+  (81 s where the longest pause was 7.6 s). Turns of 1024 gave no place up in that run: on
+  a full card a reply already stops every 512 tokens for the room of its next step, and
+  its turn is counted from where it went on. What they changed is the line: the new
+  requests stand in it ahead of the replies that came to wait after them, where a new
+  request was given a place only when no reply waited (the longest first token 117.6 s
+  for 155.9, pauses of up to 85 s). With replies that all grow past what the card holds
+  together, that does harm: more sessions are alive at once than the card holds grown,
+  the first tokens come no sooner in the middle (220.9 s for 225.5; six requests start,
+  the seventh after 72 s for 212 s without turns, the last after 953 s for 659 s), each
+  reply stands still for up to 261 s, and the whole takes 41% longer (29% fewer tokens a
+  second; 57 places given up, 83 sessions moved to the host for an older request, 121
+  without turns). So **the default stays 0**: a place is held to the end of its reply,
+  and a new request is given one when no reply waits. `place_rotate=512` is for a server
+  whose requests are many and short, where a first token matters more than a steady
+  stream. Turns of 512 tokens were not measured on the essays.
+  `tests/cuda_inkling_rotate.rs` (the tiny Inkling-2 on a card of two places: the third
+  request's first token comes when a reply has ended without turns, and while both are
+  still being written with turns of 48 tokens; every reply is its conversation's alone).
+
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token
 kernels, everything that touches a session's state (its window, its compressed entries, its

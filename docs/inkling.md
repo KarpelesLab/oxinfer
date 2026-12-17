@@ -1152,6 +1152,19 @@ beside four replies of 4096: 138.2 tok/s in all for 68.5 and none of them read o
 CPU, where three were (`tests/cuda_inkling_wait.rs`; the table:
 [server.md](server.md#a-fourth-round-what-the-third-left)).
 
+A place is held to the end of its reply. With `place_rotate=N` (a server option, 0 by
+default; `OXINFER_INKLING_ROTATE=N`) a reply that has had its place for N tokens while a
+request waits for one gives it up between two passes and waits in the line for its next
+turn, and the new requests stand in that line with the replies that wait. 32 requests at
+once on the RTX 5080: with replies of 403 to 2,813 tokens and turns of 512 the first
+tokens come after 41.0 s (median) and 80.9 s (the last) for 50.9 and 155.9 s, at 173.3
+tok/s in all for 189.0, each reply that gives its place standing still for up to 81 s;
+with essays of 4,090 tokens and turns of 1024, 118.4 tok/s in all for 167.1 and no first
+token sooner, which is why it is off (`tests/cuda_inkling_rotate.rs`; the table:
+[server.md](server.md#a-sixth-round-what-the-fifth-left)). The engine itself, built at
+the first pass, is built again later when the card had no room for the weights then, and
+a server's request waits for that room (`gpu::decode::RoomCell`, `plan_room_wait`).
+
 Not run: more than 16 requests through the server, LoRA updates beside rows; on the discrete
 card the release (18.3 GB) and UD-IQ3_XXS.
 
