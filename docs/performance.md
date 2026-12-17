@@ -7308,7 +7308,16 @@ with `prefill_chunk=16` and `=24`, every pass under 32 tokens: 78 tokens 64 of 6
 the fresh session's bits on each line, 600 tokens the same, and with `mtp=1`; such chunks
 cost what the passes cost (78 tokens in passes of 16: 326 ms, in one pass 126 ms).
 
-**One pass or two.** What a pass costs on this machine now, a session that holds nothing,
+**Metal.** The same requests on an M3 Ultra (`device=metal`, the same file), where the
+prompt plan takes the short passes too (a pass of 2 or 3 tokens at a session's start divided
+by zero in the plan's indexer scores, a row of no blocks: fixed): a next turn of 16 to 27
+tokens read 145 to 214 ms before, 62 to 86 after; a question after the system prompt the
+session holds, 9 to 30 read, 127 to 230 ms before, 57 to 68 after; a new conversation with
+a short question, 86 to 95 tokens, 217 to 233 ms before, 144 to 165 after (115 to 118
+tokens: 231 to 235, 155 to 157); passes of 32 tokens and more as before (35 to 82 read: 75
+to 94 ms). Every reply with the fresh session's bits, before and after.
+
+**One pass or two.** What a pass costs on the Spark now, a session that holds nothing,
 best of 5, the pass alone (the last token's step, 17 ms with its logits, comes after it):
 
 | tokens | 2 | 5 | 15 | 29 | 31 | 32 | 38 | 40 | 83 | 231 |
@@ -7325,7 +7334,7 @@ about 135 for one pass. The cuts were not changed.
 a session's start, after a pass and after going back to a checkpoint do not have the host's
 bits (the test fails with `OXINFER_PREFILL_GPU_SMALL=0`), are within 2e-3 of them, and a
 session that went back computes the bits of one that did not; the requests of the round
-before also with chunks of 20, plain and with MTP.
+before also with chunks of 20, plain and with MTP. The same test on Metal (an M3 Ultra).
 
 #### DGX Spark CPU (November 2026)
 
