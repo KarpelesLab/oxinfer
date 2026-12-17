@@ -557,11 +557,11 @@ model's multi-token steps are its one-token steps bit for bit by default
 (`OXINFER_CUDA_MULTI_FAST=1` asks for the prompt's GEMMs instead), so a drafter's rounds do
 not show there with either setting (`tests/gpu_qwen4_reuse.rs` with `fast_verify=1` on a DGX
 Spark and on an RTX 5080). What does show on a discrete card is another process filling it:
-a session whose decode plan the card has no room for decodes on the host
-(`[no gpu decode plan]` under `OXINFER_DEBUG=1`), in other bits than one whose plan was
-built, with or without a drafter (the same test beside a job holding 12 to 15 of the card's
-16 GB: 2 of 6 runs fail on the build before this change, in plain decoding too, 8 of 8 pass
-with the card free).
+a session whose decode plan the card has no room for decodes on the host, in other bits
+than one whose plan was built, with or without a drafter (the same test beside a job
+holding 12 to 15 of the card's 16 GB: 2 of 6 runs fail on the build before this change, in
+plain decoding too, 8 of 8 pass with the card free). That is now told, and ends when the
+card has room ([the fifth round](#a-fifth-round-what-the-fourth-left)).
 `prompt_reuse=any` (per-model key)
 keeps the longest prefix as before. A raw completion (`/v1/completions`) has no message to cut
 it: its passes end every prefill chunk and before its last token, so a text sent again with
@@ -1146,11 +1146,122 @@ machine at load averages of 6 to 16.
   draft fits beside the card's other process (the smallest files of Qwen3.5 / 3.6-35B-A3B
   are 10.1 to 10.7 GB).
 
-Not run in this round: the release of Inkling-2 (18.3 GB) and UD-IQ3_XXS, more than 16
-requests, Gemma on a full card (the same code path as Qwen: `Slot::release_kv`), a full
-card with DSpark or MTP rounds running (a round's passes do not wait for a copy's memory:
-they go on as before), the self-measuring hint on aarch64 and under the fragmentation of
-the first rows of the table above.
+Not run in this round: the release of Inkling-2 (18.3 GB) and UD-IQ3_XXS, the
+self-measuring hint on aarch64 and under the fragmentation of the first rows of the table
+above. More than 16 requests, Gemma and drafted sessions on a full card are the
+[fifth round](#a-fifth-round-what-the-fourth-left)'s.
+
+##### A fifth round: what the fourth left
+
+December 17, the same card (an RTX 5080, 16 GB, 1.9 GB of it another process's), load
+averages of 9 to 13.
+
+- **Sessions that decode with a draft.** A session with a DSpark draft holds three device
+  copies of KV caches, the target's and one for each of the draft's two plans (context and
+  block), one with an MTP layer two; only the target's took part in the room rule. An idle
+  session now gives all of them at once (`DsparkDecoder::release_kv_copies`), and a request
+  that waits for one copy's memory holds none of the others (`gpu::decode::beside`) and
+  waits for the room of all it let go. `tests/cuda_kv_room_draft.rs`, the tiny Qwen3.5 with
+  a DSpark draft and with its MTP layer: on a card of two sessions' copies a third
+  conversation took the target's copy of both idle sessions (2 copies freed, and the session
+  used last had to make its own again) where one session's 3 are the room it needs; and a
+  third request with room for its target copy alone waited for its draft's with that copy
+  held (1,048,576 bytes on the card for the 786,432 of the two that ran), so that requests
+  which each held one copy and waited for the other went on on the CPU once they all waited.
+- **A copy that grows with no other request running** is made beside the old one, and the
+  step did not let go of the old one first: nothing but a wait behind other requests did.
+  Qwen3-8B Q4_K_M with its DSpark draft (`deepseek-ai/dspark_qwen3_8b_block7`; 9.4 GB of
+  weights, 5 GB of the card left; a target copy is 1.2 GB at 4096 positions, 2.3 at 8192
+  and 4.6 at 16384, the draft's two 0.16 each at 4096), `--parallel 8`, 8 requests at
+  once, as many steps left to the CPU as `[cuda decode: no VRAM for the KV caches]` of
+  `OXINFER_GPU_PLAN_DEBUG` counts:
+
+  | | | on the CPU | all done after | tok/s in all | waits for room | longest pause |
+  |---|---|---|---|---|---|---|
+  | prompts of 3.4k tokens, replies of 400, three runs | before | none | 45.1, 34.6 and 34.8 s | 70.9 to 92.5 | 0, 2 and 2 | 1.3 s |
+  | | now | none | 46.6, 35.3 and 35.2 s | 68.7 to 90.8 | 0, 1 and 1 | 0.7 s |
+  | the same prompts, sampled replies of up to 1500 | before | none | 109.1 s | 93.6 | 20 | 60.8 s |
+  | | now | none | 103.0 s | 106.5 | 17 | 74.2 s |
+  | prompts of 7k tokens, greedy replies of up to 1400, a server just started | before | 5 of 8 replies, 741 steps | 286.7 s | 34.5 | 8 | 206.8 s |
+  | | now | none | 230.3 s | 43.0 | 8 | 201.4 s |
+
+  In the last run the five replies that passed 8192 positions each ended alone on the
+  model, found no memory for 4.6 GB beside their 2.3, and decoded their last 25 to 210
+  tokens on the CPU (those replies at 5.5 to 34.6 tok/s from their first token on, pauses
+  included; the three others at 70.9 to 83.2). A
+  request now lets go of its own copies before it asks whether another request runs
+  (`CudaPlan::await_kv_room`): the larger copy alone fits and the host's caches are copied
+  up again (`grows_alone` of the test: 50 failed copies before, none now). What stays: a
+  card that holds two such sessions serves eight in turn, so a reply pauses for as long as
+  the replies before it take (up to 201 s here), on the device.
+- **Gemma on a full card** behaves as Qwen (the same `Slot::release_kv`): Gemma 4 E2B
+  Q4_K_M (`unsloth/gemma-4-E2B-it-GGUF`, 2 GB of the card; a session of 14,656 tokens is
+  0.58 GB there, so 8 prompts of 15k tokens do not fill it), `--parallel 8`, 8 prompts of
+  49,860 tokens (2.3 GB a copy) with greedy replies of 534 to 689 tokens: no step on the
+  CPU, no wait, 3 idle sessions' copies freed, the card at 15.4 GB, all done after 554.7 s
+  (the prompts read one after the other, 69 s each at 720 tok/s; the replies at 89.1 to
+  93.1 tok/s, first tokens after 62.0 to 548.0 s).
+- **More than 16 requests** (Inkling-2 Mini UD-IQ2_XXS, 9.2 GB of the card with its
+  first session, `--parallel 32`, 32 requests at once without `max_tokens`): no crash, no
+  refusal, no pass on the CPU, and every request finishes. Nine start within 2.1 s, the
+  card's room; the others are given a place in the order they came as replies end.
+
+  | 32 requests | tokens | all done after | tok/s in all | first token, median / longest | longest pause in a reply | tok/s each | waits for room |
+  |---|---|---|---|---|---|---|---|
+  | "in about 150 words", sampled (replies of 787 to 2,760 tokens) | 47,543 | 253.9 s | 187.3 | 105.5 / 211.7 s | 6.7 s | 20.3 to 37.1 | 25 |
+  | essays that reach 4096 tokens, lints compiling beside them | 108,951 | 819.9 s | 132.9 | 358.1 / 749.5 s | 36.9 s | 14.3 to 58.2 (six started at once, the seventh after 201.2 s) | 56 |
+
+  What it costs is the first token of the requests past the card's nine places: they wait
+  for a reply to end (33.6 s for the tenth of the short replies, 211.7 s for the last),
+  shown as `queued`, then as waiting for room.
+- **A card another process fills** sent a model to the host for good, silently: a weight
+  is sent to the device only while the card keeps 512 MB free beside it, a weight that was
+  not sent was remembered as one the device cannot take, the decode plan built over the
+  weights was then None, and that was remembered too. The engine decoded on the host for
+  its life (the host's speed and the host's bits), and only `OXINFER_GPU_PLAN_DEBUG` said
+  so. A plan itself is small beside that reserve: 2 MB for a one-token step and 17 MB for
+  8 tokens of Qwen3-8B, 348 MB for its prompt plan of 512 tokens (123 MB for its draft's),
+  2 and 194 MB for Gemma 4 E2B, under 1 MB and 27 MB for the tiny Qwen3.5 of the tests.
+  Now (`gpu::decode::with_room`):
+  - a weight or a plan that finds no memory is not kept as impossible. The idle sessions'
+    device copies are freed first and the build tried again at once; with no room still
+    the plan is None for 2 s (`PlanCache::RETRY`; the weights are not sent again meanwhile,
+    since sending one prepares it on the host first), and a session that decoded on the
+    host goes to the device at its next request once there is room;
+  - it is said: `[device: no room for the decode plan (N MB free): decoding on the host
+    until there is]` on stderr when it begins and a line when a plan is built again, and
+    `decode` beside `device` in a model's entry of `GET /api/web/activity`
+    (`"host: no room on the device for the decode plan (N MB free)"`, the process's last
+    such plan);
+  - `OXINFER_REQUIRE_PLAN_ROOM=SECONDS` has a plan without room wait that long and then
+    panic with that message. The integration tests set it to 30 (`tests/isolate`), so that
+    one comparing a device's replies fails for the card and not for a reply's bits.
+
+  `tests/gpu_qwen4_reuse.rs` beside the server above while it ran the 32 requests (the
+  card at 14.9 to 15.3 GB, 508 to 512 MB free): 8 of 8 runs found no room for the tiny
+  model's weights (`OXINFER_REQUIRE_PLAN_ROOM=0`: each fails at once with the message),
+  which is 8 runs decoding on the host before, 2 of 6 of them failing on a reply's bits as
+  measured beside another job; with the 30 s it sets itself, one run beside the essays
+  waited for the room the server left now and then and passed in 76.0 s for 7.3 with the
+  card free. `tests/cuda_plan_room.rs` holds it with `cuda::set_plan_room(false)` standing for
+  the full card: the host decodes and it is told, a second request at once builds nothing,
+  the request after 2.2 s with room decodes on the device, and a room hook that gives room
+  has the plan built at the first request. Not covered: the plans a DSpark draft and
+  Inkling-2 keep for themselves (built once, not through `PlanCache`), a request waiting
+  for the plan's room instead of decoding on the host meanwhile (nothing of this process
+  frees a card another process holds, so the wait would have no end to count on), and
+  `decode` is the process's state, not each model's.
+- **The Status view** showed a request waiting for memory as "Waiting for another
+  request's turn". Its `turn` is now `{"waiting_for": "room", "requests": N}`, N the other
+  requests of its model that run and do not wait for room themselves, and the view reads
+  "Waiting for room on the device: N other requests of this model hold it" (without the
+  count when none runs: the room is another model's).
+
+Not run in this round: the release of Inkling-2 (18.3 GB) and UD-IQ3_XXS, DSpark and MTP
+sessions of a real model with every request waiting at once (the tiny models' test holds
+that case), two models' requests sharing a card (a request alone on its model does not
+wait for another model's), `decode` of `GET /api/web/activity` on a live server, the web
+page's own smoke tests (they exercise the WebAssembly build, which this did not change).
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token

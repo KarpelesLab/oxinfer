@@ -1265,7 +1265,7 @@ impl PlanCache {
     pub const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// The plan for `key`, built by `make` the first time (a failure is remembered too; one
-    /// for want of room on the device, [`with_room`], for [`Self::RETRY`]).
+    /// for want of room on the device, `with_room`, for [`Self::RETRY`]).
     pub fn get(&self, key: u64, make: impl Fn() -> Option<Box<dyn DecodePlan>>) -> Option<std::sync::Arc<dyn DecodePlan>> {
         let built = || -> Option<SharedPlan> {
             let v = self.0.lock().unwrap_or_else(|p| p.into_inner());

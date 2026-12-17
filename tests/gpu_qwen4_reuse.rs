@@ -31,10 +31,12 @@
 //! its own with the kernels of the later ones (`OXINFER_METAL_TUNE=m5`), so that both classes'
 //! kernel choices are held to it where the machine can run both.
 //!
-//! A discrete card that another process fills fails this test at any of its cases, plain
+//! A discrete card that another process fills failed this test at any of its cases, plain
 //! decoding's included: an engine whose decode plan the card has no room for decodes on the
-//! host (`[no gpu decode plan]` under `OXINFER_DEBUG=1`), and its reply is compared with one
-//! whose plan was built. Run it with the card free.
+//! host, and its reply was compared with one whose plan was built. Such a plan now waits up
+//! to 30 s for room (`OXINFER_REQUIRE_PLAN_ROOM`, which `mod isolate` sets) and then fails
+//! the test with "no room on the device for the decode plan (N MB free)": run it with the
+//! card free.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
