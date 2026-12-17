@@ -7672,7 +7672,9 @@ impl MetalPlan<'_> {
                 // time as the region holds.
                 let j0 = ((*top + 1) * r).saturating_sub(pos + 1).min(t);
                 let ss = ((pos + t) / r).next_multiple_of(64) * 4;
-                let group = (region / ss).max(1);
+                // (No block yet in a pass that ends before the first one is whole: no rows, and
+                // every token is under the budget.)
+                let group = region.checked_div(ss).unwrap_or(1).max(1);
                 let mut g0 = j0;
                 while g0 < t {
                     let g1 = (g0 + group).min(t);
