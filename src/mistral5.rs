@@ -45,7 +45,7 @@
 //! its mixer's index, a dense feed-forward's under its own) and llama.cpp GGUF files, whose
 //! tensors are named by block and store the stream weights after their sigmoids, `-exp(A_log)`,
 //! one convolution kernel for query, keys and values, and the keys, values and update strengths
-//! ordered update first (`[update, head]` instead of `[head, update]`): see [`gguf_name`].
+//! ordered update first (`[update, head]` instead of `[head, update]`): see `gguf_name`.
 //!
 //! The session keeps, per recurrent block, the convolution's last three inputs and the heads'
 //! states. Those cannot be rebuilt for an earlier position, so going back takes a checkpoint

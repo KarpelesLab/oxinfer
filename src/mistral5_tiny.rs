@@ -16,6 +16,9 @@
 use super::*;
 use serde_json::json;
 
+/// Adds a random tensor: its name, shape, mean and spread.
+type Add<'a> = dyn FnMut(String, &[usize], f32, f32) + 'a;
+
 struct Rng(u64);
 impl Rng {
     fn bits(&mut self) -> u64 {
@@ -327,12 +330,12 @@ pub fn write_tiny(dir: &Path, params: &Value) -> Result<Mistral5Config> {
         add("output.weight".into(), &[v, h], mat(h, 4.0), 0.0);
         add("norm.weight".into(), &[h], 0.2, 1.0);
         add("wide_residual_readout.read_logit".into(), &[c.streams], 1.5, 0.0);
-        let conn = |add: &mut dyn FnMut(String, &[usize], f32, f32), p: String| {
+        let conn = |add: &mut Add<'_>, p: String| {
             add(format!("{p}reader.read_logit"), &[c.streams], 1.5, 0.0);
             add(format!("{p}writer.write_logit"), &[c.streams], 1.5, -1.0);
             add(format!("{p}writer.discount.retention_logit"), &[c.streams], 2.0, 2.0);
         };
-        let attention = |add: &mut dyn FnMut(String, &[usize], f32, f32), p: String, ic: &IndexerConfig| {
+        let attention = |add: &mut Add<'_>, p: String, ic: &IndexerConfig| {
             let (q, kv) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
             add(format!("{p}wq.weight"), &[q, h], mat(h, 3.0), 0.0);
             add(format!("{p}wk.weight"), &[kv, h], mat(h, 3.0), 0.0);
@@ -346,7 +349,7 @@ pub fn write_tiny(dir: &Path, params: &Value) -> Result<Mistral5Config> {
             add(format!("{p}indexer.k_norm.bias"), &[ic.dim], 0.2, 0.0);
             add(format!("{p}indexer.weights_proj.weight"), &[ic.heads, h], mat(h, 2.0), 0.0);
         };
-        let moe = |add: &mut dyn FnMut(String, &[usize], f32, f32), p: String| {
+        let moe = |add: &mut Add<'_>, p: String| {
             let (f, l) = (c.moe.hidden, c.moe.latent);
             add(format!("{p}gate.weight"), &[c.moe.experts, h], mat(h, 3.0), 0.0);
             add(format!("{p}routed_expert_down_proj.weight"), &[l, h], mat(h, 2.0), 0.0);

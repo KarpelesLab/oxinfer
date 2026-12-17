@@ -443,10 +443,11 @@ fn usage() -> ! {
          \x20 --prompt-cache-gb F  size cap of the prompt cache (default 20; least recently used go first)\n\
          \x20 --load-session FILE  start from a session saved with --save-session (same model and options)\n\
          \x20 --save-session FILE  save the session (KV caches, recurrent states, tokens) after the reply\n\
-         \x20 --mtp                Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token\n\
-         \x20                      prediction layer (greedy and sampled; same output distribution); the\n\
-         \x20                      default for Qwen3.5-4B / 9B (--no-draft: plain decoding); a GGUF file\n\
-         \x20                      without the layer takes its release's mtp-*.gguf sidecar\n\
+         \x20 --mtp                Qwen3.5/3.8, Mistral 5: speculative decoding with the checkpoint's\n\
+         \x20                      multi-token prediction layer (greedy and sampled; same output\n\
+         \x20                      distribution); the default for Qwen3.5-4B / 9B (--no-draft: plain\n\
+         \x20                      decoding); a GGUF file without the layer takes its release's\n\
+         \x20                      mtp-*.gguf sidecar\n\
          \x20 --mtp-fixed         with --mtp, always draft --draft-tokens (default: see --mtp-cost)\n\
          \x20 --mtp-from DIR       implies --mtp, with the MTP weights from another checkpoint (e.g. the\n\
          \x20                      original one when the model is a converted copy without them)\n\
@@ -479,8 +480,9 @@ fn usage() -> ! {
          \x20 --expert-predict     with --stream, read the next MoE layer's guessed experts ahead (Qwen)\n\
          \x20 --cold-start         with --stream, drop the model's pages from the page cache first (default:\n\
          \x20                      use what an earlier run left cached, within the budget)\n\
-         \x20 --no-stream          never stream, not even a Mistral Large 4 checkpoint larger than 60% of\n\
-         \x20                      RAM (streamed by default): it is then memory-mapped and demand-paged\n\
+         \x20 --no-stream          never stream, not even a Mistral Large 4 or Mistral 5 checkpoint larger\n\
+         \x20                      than 60% of RAM (streamed by default): it is then memory-mapped and\n\
+         \x20                      demand-paged\n\
          \x20 --image FILE         attach an image (repeatable; PNG/JPEG/WebP/GIF/BMP via oxideav)\n\
          \x20 --audio FILE         attach an audio clip (repeatable; WAV/MP3/FLAC/AAC/OGG via oxideav)\n\
          \x20 --video FILE|DIR     attach a video (repeatable; MP4/MOV/MKV/WebM/AVI with H.264, H.265,\n\
@@ -492,7 +494,7 @@ fn usage() -> ! {
          \x20                      Qwen: merged tokens of 32x32 pixels (default 16384)\n\
          \x20                      DeepSeek V4.1: positions of an image's span (default 1024)\n\
          \x20 --dump-mm PREFIX     write multimodal soft tokens / patches as f32 files (for reference checks)\n\
-         \x20 --mmproj FILE|none   Mistral Large 4, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1: the vision tower\n\
+         \x20 --mmproj FILE|none   Mistral Large 4, Mistral 5, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1: the vision tower\n\
          \x20                      (llama.cpp mmproj GGUF, path or org/repo/file; default: the checkpoint's,\n\
          \x20                      or the mmproj*.gguf beside a GGUF model, which org/repo:QUANT\n\
          \x20                      fetches with it), or none (nothing fetched)\n\
@@ -1724,12 +1726,9 @@ fn generate_reply<M: oxinfer::dspark::Target>(
     let mut lookup = LOOKUP.lock().unwrap();
     let lookup_on = lookup.is_some();
     // A drafting head of the model's own (Mistral 5's MTP head) decodes the reply.
-    let own = match model.own_rounds(sess, eos) {
-        Some(mut dec) => Some(generate::decode_rounds(&mut *dec, &logits, sampler, eos, max_tokens, &mut |out| {
-            printer.print(tok, out)
-        })),
-        None => None,
-    };
+    let own = model
+        .own_rounds(sess, eos)
+        .map(|mut dec| generate::decode_rounds(&mut *dec, &logits, sampler, eos, max_tokens, &mut |out| printer.print(tok, out)));
     let d = match lookup.as_mut() {
         _ if own.is_some() => {
             let d = own.unwrap();
