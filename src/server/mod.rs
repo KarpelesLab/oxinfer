@@ -1108,6 +1108,9 @@ pub struct Api {
     /// For the tests: where this server's requests stop ([`watch::Hang`]).
     #[cfg(test)]
     pub(crate) hang: std::sync::Mutex<Option<watch::Hang>>,
+    /// For the tests: how many requests wait there now.
+    #[cfg(test)]
+    pub(crate) hung: std::sync::atomic::AtomicUsize,
 }
 
 impl Api {
@@ -1156,6 +1159,8 @@ impl Api {
             tls: Default::default(),
             #[cfg(test)]
             hang: Default::default(),
+            #[cfg(test)]
+            hung: Default::default(),
             peers,
             cluster,
             models,

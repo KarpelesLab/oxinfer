@@ -51,19 +51,23 @@ fn reverse_links_are_replaced_and_closed() {
     drop((a, b));
 }
 
-/// One request on a thread of its own: None when no answer came within 60 s (a request that
-/// waits for a lock that is never given back must fail the test, not hang it; one that a busy
-/// machine answers late is answered).
+/// One request on a thread of its own: None when no answer came within ten minutes (a request
+/// that waits for a lock that is never given back must fail the test, not hang it; one that a
+/// busy machine answers late is answered). Ten minutes, not one: what is told apart here is
+/// "never" from "late", and late was seen to be more than 60 s for one request of a tiny model
+/// through a member that takes no connection, on four cores beside a hundred spinning jobs
+/// (3 tokens a second). A lock taken twice says so itself after 60 s (`watch::lock`), and the
+/// request then ends with that error, well within this.
 fn answer_of(addr: SocketAddr, path: &'static str) -> Option<(u16, String)> {
     within(move || request(addr, "GET", path, ""))
 }
 
-fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(60)).ok()
+    rx.recv_timeout(Duration::from_secs(600)).ok()
 }
 
 /// `GET /health` names the members that do not answer. It answers while one is down, and the
@@ -135,12 +139,25 @@ fn a_member_that_takes_no_connection_does_not_stop_the_server() {
     assert_eq!(status, 200, "{out}");
     let addr = a.addr();
     let mut failed = 0;
+    let ab = peer_of(&a, &b).unwrap();
     for round in 0..6 {
         b.api.cluster.deaf.store(false, Ordering::Relaxed);
+        ab.hold(false);
         wait_for("a reaches b", || reaches(&a, &b));
+        // Between two polls, and no poll by the clock until the request is answered: one
+        // under way when b stops taking connections keeps its connection, and the request
+        // goes out on it (on a busy machine, all six did).
+        wait_for("no poll of b is under way", || {
+            ab.hold(true);
+            let quiet = ab.at_rest() && ab.due_in().is_some_and(|d| !d.is_zero());
+            if !quiet {
+                ab.hold(false);
+            }
+            quiet
+        });
         // b takes no connection from now, and a has none kept from before.
         b.api.cluster.deaf.store(true, Ordering::Relaxed);
-        peer_of(&a, &b).unwrap().close_idle();
+        ab.close_idle();
         let Some((status, out)) = within(move || chat(addr, "only-b", "hello again")) else {
             std::mem::forget((a, b));
             panic!("round {round}: no answer to a request for a model of a member that takes no connection");

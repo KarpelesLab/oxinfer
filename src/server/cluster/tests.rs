@@ -105,18 +105,34 @@ fn state_dir(tag: &str) -> PathBuf {
 fn options(dir: &std::path::Path, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> ServerOptions {
     let mut o = ServerOptions::from_pairs(opts).unwrap();
     o.set("listen", "127.0.0.1:0").unwrap();
-    o.set("log", "0").unwrap();
+    // (`OXINFER_TEST_LOG=1`: the nodes say what they do, and a test that fails shows it.)
+    let log = std::env::var_os("OXINFER_TEST_LOG").is_some_and(|v| v == "1");
+    o.set("log", if log { "1" } else { "0" }).unwrap();
     o.set("learn_dir", "none").unwrap();
     o.set("update_check", "0").unwrap();
     o.cluster.enabled = true;
     o.cluster.fast = true;
     o.cluster.dir = Some(dir.to_path_buf());
+    // Every node counts a request's time without progress on the tests' clock: the time it
+    // waits where a test makes it wait, and none of what the machine takes to compute. (On
+    // four cores shared with a hundred busy threads a tiny split model was seen to say
+    // nothing for 121 s and 181 s, the limits of a server as it comes, and its requests were
+    // cancelled: no test here is about that.)
+    o.watch.hook_clock = true;
     tune(&mut o);
     o
 }
 
 fn node_in(dir: PathBuf, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
     let api = Api::new(options(&dir, opts, tune)).unwrap();
+    // Every node of these tests runs any model as fast as its hardware says, to the others
+    // and to itself: the same figure for all of them, which are one machine. (Not what a tiny
+    // model was seen to reach on each, which is what the machine had to spare at that moment:
+    // the placement would then send a request away from the member that has the model loaded.)
+    super::place::TEST_SPEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((api.cluster.node_id(), 1.0));
     let http = http::start(api.clone()).unwrap();
     Node {
         api,
@@ -193,10 +209,13 @@ fn json_of(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
 }
 
+/// Waits for `ok`. (The limit is what ends a test that would never end, not a time anything
+/// is expected to take: ten minutes, since two were passed on a machine busy enough, by a
+/// model that was being unloaded.)
 fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !ok() {
-        assert!(t0.elapsed() < Duration::from_secs(120), "{what}: not after 120 s");
+        assert!(t0.elapsed() < Duration::from_secs(600), "{what}: not after 600 s");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -649,9 +668,18 @@ fn automatic_split() {
     // The other half dies: a request gets an error (not a hang), and the model is unloaded.
     let (b_dir, b_id) = (b.dir.clone(), b.id());
     b.stop();
-    let t0 = Instant::now();
     let body = json!({"model": "q", "messages": [{"role": "user", "content": "are you there"}], "max_tokens": 8, "temperature": 0});
-    let (status, out) = request(a.addr(), "POST", "/v1/chat/completions", &body.to_string());
+    // (An answer, of whatever kind, is what says it did not hang: nothing here ends a request
+    // that computes, since these nodes count no time for that. How long the answer takes is
+    // the machine's affair: 95 s were seen beside a hundred spinning jobs, where the limit
+    // was 60 s. Ten minutes is for a request that would never end.)
+    let addr = a.addr();
+    let answer = fd::within(move || request(addr, "POST", "/v1/chat/completions", &body.to_string()));
+    let Some((status, out)) = answer else {
+        // (Not stopped: a server that is stuck does not stop either.)
+        std::mem::forget((a, b));
+        panic!("no answer to a request for a split model whose other half is gone");
+    };
     if status == 200 {
         // A busy machine: a saw that b was gone before the request was sent (stopping b took
         // longer than a poll), the split had ended, and a, the one member left that lists the
@@ -666,7 +694,6 @@ fn automatic_split() {
     } else {
         assert!(status >= 400, "{status} {out}");
     }
-    assert!(t0.elapsed() < Duration::from_secs(60), "the error took {:?}", t0.elapsed());
     wait_for("the split is torn down", || {
         a.api.models().iter().all(|x| !x.2) && a.api.cluster.auto.front_of("q").is_none()
     });
@@ -1148,6 +1175,7 @@ fn a_request_goes_to_the_front_of_a_split_that_loads() {
         after: 0,
         wait: None,
         deaf: true,
+        busy: false,
     });
     let addr = a.addr();
     let first = std::thread::spawn(move || chat(addr, "q", "hello there"));
@@ -2081,14 +2109,19 @@ fn keys_written_to_a_members_store() {
 }
 
 /// A member with the web management API, whose release check reads `feed`, as `oxinfer serve`
-/// makes it: it may replace and restart itself (nothing is, in a test).
+/// makes it: it may replace and restart itself (nothing is, in a test). `first` runs before it
+/// may: what a test puts in place of the installer, or the work it gives the member, is
+/// there before the member can find the release and act on it. (Put there after, a member
+/// alone was seen to have run the real installer already, on a machine busy enough: the
+/// test's own was then not called for an hour.)
 #[cfg(feature = "update")]
-fn updating_node(tag: &str, feed: &str, check: bool) -> Node {
+fn updating_node(tag: &str, feed: &str, check: bool, first: impl FnOnce(&Node)) -> Node {
     let n = node_in(state_dir(tag), "", |o| {
         o.web = true;
         o.update_check = check;
         o.update_feed = Some(feed.to_string());
     });
+    first(&n);
     assert!(crate::server::web::allow_self_update(&n.api, Some(Box::new(|_| Ok(())))));
     n
 }
@@ -2117,18 +2150,15 @@ fn a_published_release_updates_the_members_one_at_a_time() {
     let Some(feed) = crate::server::web::test_feed(&feeds, "v9999.0.0") else {
         return;
     };
-    let a = updating_node("pub-a", &feed, true);
-    let b = updating_node("pub-b", &feed, true);
-    // Both have work when the release is found.
-    crate::server::web::test_busy(&a.api, true);
-    crate::server::web::test_busy(&b.api, true);
     let (calls, running, most) = (
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
     );
     let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    for n in [&a, &b] {
+    let first = |n: &Node| {
+        // Both have work when the release is found.
+        crate::server::web::test_busy(&n.api, true);
         let (calls, running, most, order, id) = (calls.clone(), running.clone(), most.clone(), order.clone(), n.id());
         n.api.cluster.auto.set_updater(
             Ok(()),
@@ -2143,7 +2173,9 @@ fn a_published_release_updates_the_members_one_at_a_time() {
                 json!({"state": "error", "error": "no release is installed in a test"})
             }),
         );
-    }
+    };
+    let a = updating_node("pub-a", &feed, true, first);
+    let b = updating_node("pub-b", &feed, true, first);
     a.join(&b);
     wait_for("the two members see each other", || up(&a, &b) && up(&b, &a));
     wait_for("both wait for their work to end", || {
@@ -2189,22 +2221,26 @@ fn a_published_release_and_its_switches() {
         return;
     };
     let same = crate::server::web::test_feed(&feeds, &format!("v{}", env!("CARGO_PKG_VERSION"))).unwrap();
-    let counted = |n: &Node| {
-        let calls = Arc::new(AtomicUsize::new(0));
+    let counted = |calls: &Arc<AtomicUsize>| {
         let c = calls.clone();
-        n.api.cluster.auto.set_updater(
-            Ok(()),
-            Arc::new(move |_| {
-                c.fetch_add(1, Ordering::SeqCst);
-                json!({"state": "up_to_date", "version": env!("CARGO_PKG_VERSION")})
-            }),
-        );
-        calls
+        move |n: &Node| {
+            n.api.cluster.auto.set_updater(
+                Ok(()),
+                Arc::new(move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    json!({"state": "up_to_date", "version": env!("CARGO_PKG_VERSION")})
+                }),
+            )
+        }
     };
-    let alone = updating_node("pub-alone", &newer, true);
-    let off = updating_node("pub-off", &newer, false);
-    let equal = updating_node("pub-equal", &same, true);
-    let (n_alone, n_off, n_equal) = (counted(&alone), counted(&off), counted(&equal));
+    let (n_alone, n_off, n_equal) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let alone = updating_node("pub-alone", &newer, true, counted(&n_alone));
+    let off = updating_node("pub-off", &newer, false, counted(&n_off));
+    let equal = updating_node("pub-equal", &same, true, counted(&n_equal));
     wait_for("the lone member ran the updater", || n_alone.load(Ordering::SeqCst) == 1);
     wait_for("and says what happened", || upgrade_of(&alone)["state"] == "no_release");
     let u = upgrade_of(&alone);
@@ -2282,12 +2318,42 @@ fn next_poll_after(n: &Node, other: &Node, d: Duration) -> bool {
     peer_of(n, other).and_then(|p| p.due_in()).is_some_and(|left| left > d)
 }
 
+/// Holds back the polls by the clock between `a` and `b` ([`super::super::peer::Peer::hold`]),
+/// from a moment when neither has one under way: each side's peer of the other.
+fn hold_polls(a: &Node, b: &Node) -> (Arc<super::super::peer::Peer>, Arc<super::super::peer::Peer>) {
+    let (ab, ba) = (peer_of(a, b).unwrap(), peer_of(b, a).unwrap());
+    wait_for("no poll is under way", || {
+        ab.hold(true);
+        ba.hold(true);
+        // (Held, with the next one still to come: none began, and none will by the clock.)
+        let quiet = [&ab, &ba].iter().all(|p| p.due_in().is_some_and(|d| !d.is_zero()));
+        if !quiet {
+            ab.hold(false);
+            ba.hold(false);
+        }
+        quiet
+    });
+    (ab, ba)
+}
+
 /// Whether `n` holds that `other` has model `id` loaded.
 fn knows_loaded(n: &Node, other: &Node, id: &str) -> bool {
     peer_of(n, other).and_then(|p| p.raw()).is_some_and(|r| {
         r["models"]
             .as_array()
             .is_some_and(|m| m.iter().any(|x| x["id"] == id && x["loaded"] == true))
+    })
+}
+
+/// Whether `n` holds that `other` runs no request of model `id` (what it last heard of it:
+/// a request that ended there a moment ago still counts until `other` says so, and a model
+/// that runs one request at a time is then taken for busy, and the next request goes
+/// elsewhere).
+fn knows_idle(n: &Node, other: &Node, id: &str) -> bool {
+    peer_of(n, other).and_then(|p| p.raw()).is_some_and(|r| {
+        r["models"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["id"] == id && x["requests"] == 0))
     })
 }
 
@@ -2324,10 +2390,13 @@ fn a_poll_starts_no_thread() {
     let (_, polls1, thread1) = peer.beat();
     assert_eq!(thread1, thread0, "the same thread polled {} times", polls1 - polls0);
     assert_eq!(count(&a.api.peers.tally.workers), 1, "one poll thread for the one member");
-    // (Two jobs that had not run at once before may: at most a thread or two, not one a job.)
+    // (Jobs that had not run at once before may, and how many do is the machine's affair:
+    // "a thread or two more, eight at most" failed on four cores beside a hundred spinning
+    // jobs, where jobs wait for the processor and overlap. Not a thread a job: fewer than
+    // one for two.)
     let (threads1, jobs1) = pool.counts();
     assert!(
-        threads1 <= threads0 + 2 && threads1 <= 8,
+        (threads1 - threads0.min(threads1)) * 2 <= jobs1 - jobs0,
         "{} jobs on {threads1} threads ({threads0} before)",
         jobs1 - jobs0
     );
@@ -2350,7 +2419,10 @@ fn a_poll_starts_no_thread() {
         "one poll thread for each stay of the member: {:?}",
         a.sees(&b.id())
     );
-    assert!(peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)) && peer.beat().1 > left);
+    assert!(peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)));
+    // (Its new thread polls: once it has, which on a busy machine is after b, which joined
+    // and told a so itself, is seen up.)
+    wait_for("the member that is back is polled again", || peer.beat().1 > left);
 }
 
 /// A node that joins is taken in by the member once it holds the cluster's secret, not at the
@@ -2488,39 +2560,52 @@ fn a_change_is_told_at_once() {
     wait_for("the next polls are far away", || {
         next_poll_after(&a, &b, far) && next_poll_after(&b, &a, far)
     });
+    // From here each polls the other when its server asks for a poll, and not because the time
+    // has come: what is counted below is what the servers did. (By the clock, "far away" was
+    // three seconds, and the request below takes longer than that on a busy machine: a's own
+    // poll came in the middle of it, and a "knew by a poll" what b was about to tell it.)
+    let (ab, ba) = hold_polls(&a, &b);
     assert!(!knows_loaded(&a, &b, "m"));
     // b is asked for the model, directly: it loads it.
     let asked = polls(&a, &b);
     let (status, out) = chat(b.addr(), "m", "hello");
     assert_eq!(status, 200, "{out}");
-    let t0 = Instant::now();
     wait_for("a knows that b has it loaded", || knows_loaded(&a, &b, "m"));
-    // (Within the second; or, on a machine too busy for that, told all the same: a knows
-    // without having polled b since, and sooner than its next poll was away.)
-    let (took, polled) = (t0.elapsed(), polls(&a, &b) - asked);
-    assert!(
-        took < Duration::from_secs(1) || (polled == 0 && took < far),
-        "{took:?}, {polled} polls"
-    );
+    // a did not ask: b told it, with a poll of its own.
+    assert_eq!(polls(&a, &b), asked, "a knows without having polled b");
     assert!(count(&b.api.peers.tally.pushes) > 0, "b told a");
     assert!(a.api.models().iter().all(|x| !x.2), "nothing is loaded on a");
-    // Quiet again, and what a holds of b is older than a fast poll would leave it. (The next
-    // polls far away again: one that came between here and a's request would leave it fresh.)
-    wait_for("quiet again", || next_poll_after(&a, &b, far) && next_poll_after(&b, &a, far));
-    std::thread::sleep(FAST * 3);
-    let peer = peer_of(&a, &b).unwrap();
-    let (asked0, sent0, polls0) = (count(&a.api.peers.tally.on_demand), peer.counters().0, peer.beat().1);
+    // Quiet again, and what a holds of b is older than a fast poll would leave it: b's request
+    // is over, b has told all it had to tell (what it said last is what it is, and no poll of
+    // either is on its way), and nothing was heard of b for three fast intervals. Nothing
+    // makes that fresh again before a's request does: the clock's polls are held.
+    // (And a holds that b's request is over: while it held that b ran one, it took b for busy
+    // and loaded the model itself, as it did when its poll of b for this decision took longer
+    // than it waits for one, on a machine busy enough.)
+    wait_for("quiet again", || {
+        // (What b said last, read before what it is: both take the same lock.)
+        let said = super::lock(&b.api.cluster.motion).said;
+        !b.api.cluster.in_motion(&b.api)
+            && said == b.api.cluster.digest(&b.api)
+            && ab.at_rest()
+            && ba.at_rest()
+            && knows_idle(&a, &b, "m")
+            && ab.heard_ago().is_some_and(|t| t > FAST * 3)
+    });
+    let (asked0, sent0, polls0) = (count(&a.api.peers.tally.on_demand), ab.counters().0, ab.beat().1);
     // a is asked: both list the model, b has it loaded, so b runs it. a asked b first.
     let (status, out) = chat(a.addr(), "m", "hello again");
     assert_eq!(status, 200, "{out}");
-    assert_eq!(peer.counters().0, sent0 + 1, "the request went to b");
+    assert_eq!(ab.counters().0, sent0 + 1, "the request went to b");
     assert!(a.api.models().iter().all(|x| !x.2), "and was not loaded on a");
     assert_eq!(
         count(&a.api.peers.tally.on_demand),
         asked0 + 1,
         "a asked b for its state before deciding"
     );
-    assert!(peer.beat().1 > polls0);
+    assert!(ab.beat().1 > polls0);
+    ab.hold(false);
+    ba.hold(false);
 }
 
 /// A member that dies while the cluster is idle is found out at the next slow poll: within the

@@ -100,6 +100,12 @@ pub struct WatchOptions {
     /// limit is passed where a test makes a request wait and nowhere else, at any speed.
     #[cfg(test)]
     pub(crate) hook_clock: bool,
+    /// For the tests of a waiting request that moves ([`super::peer::Peers::offload`]): the
+    /// tokens per second this server takes every answer of every machine to run at, instead
+    /// of what was measured. A tiny model measures thousands on an idle machine and three on
+    /// a busy one, and "it would start here soon" is then true or false by the machine.
+    #[cfg(test)]
+    pub(crate) offload_speed: Option<f64>,
 }
 
 impl Default for WatchOptions {
@@ -114,6 +120,8 @@ impl Default for WatchOptions {
             suspect: Duration::from_secs(60),
             #[cfg(test)]
             hook_clock: false,
+            #[cfg(test)]
+            offload_speed: None,
         }
     }
 }
@@ -525,6 +533,10 @@ pub(crate) struct Hang {
     pub wait: Option<Duration>,
     /// It does not end when the request is cancelled.
     pub deaf: bool,
+    /// The wait is work: the request moves all along (one that holds a session and is not
+    /// stuck, for as long as a test needs it to). It says so every few milliseconds, and on
+    /// the tests' clock ([`WatchOptions::hook_clock`]) the wait counts for no time at all.
+    pub busy: bool,
 }
 
 #[cfg(test)]
@@ -541,12 +553,17 @@ pub(crate) fn hook(api: &Api, at: Point, tokens: u64) {
     if at == Point::Load {
         activity::set_stage(activity::Stage::Loading);
     }
-    activity::hooked(true);
+    activity::hooked(!h.busy);
+    api.hung.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
     loop {
         if h.wait.is_some_and(|w| t0.elapsed() >= w) || lock(&api.hang).is_none() || (!h.deaf && activity::cancelled()) {
+            api.hung.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             activity::hooked(false);
             return;
+        }
+        if h.busy {
+            activity::moved();
         }
         std::thread::sleep(Duration::from_millis(5));
     }

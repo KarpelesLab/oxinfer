@@ -318,6 +318,23 @@ struct Pace {
     polls: u64,
     /// The thread that made the last poll.
     thread: Option<std::thread::ThreadId>,
+    /// For the tests ([`Peer::hold`]): no poll by the clock, only those asked for.
+    #[cfg(test)]
+    held: bool,
+}
+
+impl Pace {
+    /// Whether the polls by the clock are held back (never outside the tests).
+    fn held(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.held
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
 }
 
 struct Beat {
@@ -560,6 +577,34 @@ pub(crate) fn offload_decision(
     })
 }
 
+/// The speed a test gives every answer ([`WatchOptions::offload_speed`]); none outside the
+/// tests.
+fn fixed_speed(o: &WatchOptions) -> Option<f64> {
+    #[cfg(test)]
+    {
+        o.offload_speed
+    }
+    #[cfg(not(test))]
+    {
+        let _ = o;
+        None
+    }
+}
+
+/// The seconds a request that runs here has left, for [`offload_decision`]: what is left of an
+/// answer of `typical` tokens (a tenth of one at least, once it is longer than that) at its own
+/// tokens per second (`speed` before it has any), and no less than the `idle` seconds it has
+/// gone without progress. Without the last, a request that produced nothing was taken to end
+/// in `typical / speed` seconds for as long as it produced nothing: with a model seen at
+/// thousands of tokens a second, the requests behind it "would start soon" for good, beside a
+/// copy with a session free (they left after the watch's minutes, not after seconds). A
+/// request that has said nothing for some time is not about to end: it is given that time
+/// again.
+pub(crate) fn time_left(typical: f64, tokens: u64, rate: Option<f64>, speed: f64, idle: f64) -> f64 {
+    let by_rate = (typical - tokens as f64).max(typical * 0.1) / rate.filter(|x| *x > 0.0).unwrap_or(speed);
+    by_rate.max(idle)
+}
+
 /// One answer's tokens per second here, for [`offload_decision`]: the mean of the answers that
 /// run here (`running`), else the best this machine saw of the model (`peak`), else the mean of
 /// what the machines that have it loaded saw there (`there`: a copy that has answered nothing
@@ -748,6 +793,8 @@ pub(crate) struct Flown {
     ended: Mutex<Option<String>>,
     /// Its kind reports progress ([`watch::reports`]).
     reports: bool,
+    /// The request here that was sent on (None: not a request of the activity's).
+    task: Option<String>,
 }
 
 impl Flown {
@@ -1128,6 +1175,8 @@ impl Peer {
                     due: None,
                     polls: 0,
                     thread: None,
+                    #[cfg(test)]
+                    held: false,
                 }),
                 cv: Condvar::new(),
             }),
@@ -1174,10 +1223,12 @@ impl Peer {
                         return;
                     }
                     let now = Instant::now();
-                    if p.want > p.begun || now >= due {
+                    if p.want > p.begun || (now >= due && !p.held()) {
                         break;
                     }
-                    p = beat.cv.wait_timeout(p, due - now).unwrap_or_else(|e| e.into_inner()).0;
+                    // (Held by a test past the time: until it is let go, or asked.)
+                    let pause = due.checked_duration_since(now).filter(|d| !d.is_zero()).unwrap_or(POLL);
+                    p = beat.cv.wait_timeout(p, pause).unwrap_or_else(|e| e.into_inner()).0;
                 }
                 p.begun = p.want;
                 p.want
@@ -1279,6 +1330,23 @@ impl Peer {
     #[cfg(test)]
     pub(crate) fn heard_ago(&self) -> Option<Duration> {
         lock(&self.st).seen.map(|t| t.elapsed())
+    }
+
+    /// For the tests: while `on`, the peer is polled when a poll is asked for ([`Peer::kick`]:
+    /// a change to tell, a decision that needs its state) and never because the time has come.
+    /// What a test then counts or reads is what the server did, not what the clock did
+    /// meanwhile on a machine that took its time.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, on: bool) {
+        lock(&self.beat.st).held = on;
+        self.beat.cv.notify_all();
+    }
+
+    /// Whether no poll that was asked for is waiting or under way.
+    #[cfg(test)]
+    pub(crate) fn at_rest(&self) -> bool {
+        let p = lock(&self.beat.st);
+        p.want <= p.done
     }
 
     /// How long until the next poll by the clock (None before the first one is done).
@@ -1812,6 +1880,30 @@ impl Peer {
         out
     }
 
+    /// What the peer says of request `task` of this server, which was sent on to it: its
+    /// stage there, its tokens, and the seconds without progress that count there (for one
+    /// that waits for its model, those of the requests ahead of it), with the time since the
+    /// peer said so. None when it was not sent to this peer, or the peer has not listed it.
+    fn relayed(&self, task: &str) -> Option<(String, u64, f64)> {
+        let name = lock(&self.flown)
+            .values()
+            .find(|f| f.task.as_deref() == Some(task) && f.ended().is_none())
+            .map(|f| f.name.clone())?;
+        let st = lock(&self.st);
+        let (info, seen) = (st.info.as_ref().filter(|_| st.up)?, st.seen?);
+        let w = info
+            .raw
+            .get("work")?
+            .as_array()?
+            .iter()
+            .find(|w| w.get("origin").and_then(Value::as_str) == Some(name.as_str()))?;
+        Some((
+            w.get("stage").and_then(Value::as_str)?.to_string(),
+            w.get("tokens").and_then(Value::as_u64).unwrap_or(0),
+            w.get("idle_ms").and_then(Value::as_f64).unwrap_or(0.0) / 1e3 + seen.elapsed().as_secs_f64(),
+        ))
+    }
+
     /// Closes the connections kept for the next request.
     pub(crate) fn close_idle(&self) {
         lock(&self.idle).clear();
@@ -2123,6 +2215,13 @@ impl Peers {
         }
     }
 
+    /// How many times in a row requests for `model` were handed over from this machine for
+    /// making no progress here (it stays after the time the machine is avoided for).
+    #[cfg(test)]
+    pub(crate) fn strikes_here(&self, model: &str) -> u32 {
+        lock(&self.here).get(model).map_or(0, |s| s.strikes)
+    }
+
     fn suspect_here(&self, model: &str) -> bool {
         lock(&self.here).get(model).is_some_and(Suspect::on)
     }
@@ -2196,6 +2295,13 @@ impl Peers {
             0 => f(&mut lock(&self.local)),
             i => f(&mut lock(&self.peers()[i - 1].inflight)),
         }
+    }
+
+    /// The requests of `model` counted on this machine: those that run here and those chosen
+    /// for it that have not reached it yet.
+    #[cfg(test)]
+    pub(crate) fn counted_here(&self, model: &str) -> usize {
+        lock(&self.local).get(model).copied().unwrap_or(0)
     }
 
     /// Whether a machine that answers lists model `id` and has it loaded or on its disk (what a
@@ -2794,11 +2900,14 @@ impl Peers {
             .filter_map(|p| p.raw().as_ref().and_then(peak))
             .collect();
         let speed = speed_here(&rates, peak(&api.cluster.auto.load_json(api)), &seen_there, &OFFLOAD);
+        // (The tests' speed, for every answer here and there: `WatchOptions::offload_speed`.)
+        let fixed = fixed_speed(&api.opts.watch);
+        let speed = fixed.unwrap_or(speed);
         // The requests that run: what each has left; those that wait ahead of this one.
         let running: Vec<f64> = here
             .iter()
             .filter(|r| !matches!(r.stage, activity::Stage::Queued | activity::Stage::Starting))
-            .map(|r| (typical - r.tokens as f64).max(typical * 0.1) / r.tokens_per_sec.filter(|x| *x > 0.0).unwrap_or(speed))
+            .map(|r| time_left(typical, r.tokens, r.tokens_per_sec.filter(|_| fixed.is_none()), speed, r.idle))
             .collect();
         let ahead = here
             .iter()
@@ -2810,7 +2919,7 @@ impl Peers {
             let Some(s) = p.standing(api).filter(|s| !s.draining && !s.suspect) else {
                 continue;
             };
-            let speed_there = p.raw().as_ref().and_then(peak).unwrap_or(speed);
+            let speed_there = fixed.or_else(|| p.raw().as_ref().and_then(peak)).unwrap_or(speed);
             there.push(Runner {
                 at: i + 1,
                 requests: m.others(&self.me) + p.inflight(model),
@@ -2821,6 +2930,11 @@ impl Peers {
         }
         let d = offload_decision(&running, parallel, ahead, typical, speed, &there, &OFFLOAD)?;
         Some((d.0, format!("{} ({})", self.label_of(d.0), d.1)))
+    }
+
+    /// [`Peer::relayed`] of the peer request `task` was sent on to.
+    fn relayed(&self, task: &str) -> Option<(String, u64, f64)> {
+        self.peers().iter().find_map(|p| p.relayed(task))
     }
 
     /// Counts the plan's request on machine `at` and remembers that its conversation runs there,
@@ -2916,6 +3030,7 @@ impl Peers {
             answer: Mutex::new(Instant::now()),
             ended: Mutex::new(None),
             reports: watch::reports(kind),
+            task: task.as_ref().map(|t| t.id.clone()),
         });
         lock(&peer.flown).insert(conn, flown.clone());
         let mut ours = None;
@@ -3208,11 +3323,22 @@ pub(crate) fn node_json(api: &Api) -> Value {
         "models": entries,
         // The requests other servers sent here, by the names they gave them: where each is,
         // and how long it has made no progress (what the sender's watch reads: [`Peer::watch`]).
+        // One that this server sent on in turn is where the machine that has it says it is: it
+        // may wait there for its model, behind requests that move, and is not stuck for it.
+        // (It was "generating, no token" here from the moment it was sent on, for as long as
+        // it waited there: after `stall_first` the server that sent it here took this one for
+        // stuck and cancelled a request that was only waiting its turn on a third machine.)
         "work": api.activity.watched().iter().filter_map(|(_, r, idle)| {
+            let origin = r.origin.as_deref()?;
+            let there = r.peer.as_ref().and_then(|_| api.peers.relayed(&r.id));
+            let (stage, tokens, idle) = match &there {
+                Some((stage, tokens, idle)) => (stage.as_str(), *tokens, *idle),
+                None => (r.stage.as_str(), r.tokens, *idle),
+            };
             Some(json!({
-                "origin": r.origin.as_deref()?,
-                "stage": r.stage.as_str(),
-                "tokens": r.tokens,
+                "origin": origin,
+                "stage": stage,
+                "tokens": tokens,
                 "idle_ms": (idle * 1e3) as u64,
             }))
         }).collect::<Vec<_>>(),
@@ -3299,6 +3425,18 @@ mod tests {
         assert_eq!(d.0, 2);
         // Free sessions here: nothing waits.
         assert!(offload_decision(&[30.0], 2, 0, 256.0, 20.0, &[free(1, 50.0)], o).is_none());
+        // What a request that runs has left: the rest of a typical answer at its speed (the
+        // model's before its first token), a tenth of one when it is longer than that, and
+        // never less than the time it has said nothing for.
+        assert_eq!(time_left(256.0, 56, Some(20.0), 100.0, 0.1), 10.0);
+        assert_eq!(time_left(256.0, 0, None, 100.0, 0.0), 2.56);
+        assert_eq!(time_left(256.0, 900, Some(25.6), 100.0, 0.0), 1.0);
+        assert_eq!(time_left(12.0, 0, None, 4000.0, 7.5), 7.5);
+        // (So the request behind one that stopped before its first token leaves for a free
+        // copy once that has lasted, however fast the model was seen to be.)
+        let left = |idle| [time_left(12.0, 0, None, 4000.0, idle)];
+        assert!(offload_decision(&left(0.5), 1, 0, 12.0, 4000.0, &[free(1, 4000.0)], o).is_none());
+        assert!(offload_decision(&left(2.5), 1, 0, 12.0, 4000.0, &[free(1, 4000.0)], o).is_some());
         // When a request sent now would end on a machine that has it loaded.
         assert_eq!(loaded_finish(0, 1, 10.0), 10.0);
         assert_eq!(loaded_finish(1, 1, 10.0), 20.0);

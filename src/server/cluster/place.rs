@@ -624,7 +624,14 @@ pub(crate) struct Opt {
 fn speed_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Basis) {
     #[cfg(test)]
     if let Some(x) = test_speed(&n.id) {
-        let s = estimate_on(m, n, mem, p);
+        // (From its hardware alone: what the node measured of itself while the tests ran says
+        // how busy the machine was then, and two nodes of one machine would differ by it.)
+        let plain = Node {
+            cpu_rates: None,
+            gpu_measured: None,
+            ..n.clone()
+        };
+        let s = estimate_on(m, &plain, mem, p);
         return (s.0 * x, s.1, s.2);
     }
     estimate_on(m, n, mem, p)
@@ -833,7 +840,11 @@ fn single(m: &Model, nodes: &[Node], i: usize, horizon: f64, p: &Policy) -> Opt 
     let need = n.need.unwrap_or(m.need);
     let (est, device, est_basis) = speed_on(m, n, need, p);
     // What was seen of this very model there is better than any estimate.
-    let (speed, basis) = match n.observed.filter(|_| !m.compute && n.split_with.is_none()) {
+    let observed = n.observed;
+    // (Not for a node of the tests that is given its speed: [`TEST_SPEEDS`].)
+    #[cfg(test)]
+    let observed = observed.filter(|_| test_speed(&n.id).is_none());
+    let (speed, basis) = match observed.filter(|_| !m.compute && n.split_with.is_none()) {
         Some(o) => (o, Basis::Observed),
         None => (est, est_basis),
     };
@@ -1694,7 +1705,12 @@ impl DownloadMeter {
 pub(crate) static TEST_LINKS: Mutex<Vec<(String, String, Link)>> = Mutex::new(Vec::new());
 
 /// For the cluster's tests, whose members are all the same machine: how many times as fast
-/// as its hardware says a node is taken to run any model.
+/// as its hardware says a node is taken to run any model (the last figure given for a node),
+/// whatever it measured of itself and whatever speed the model was seen to reach there. The
+/// nodes of `tests.rs` all have one (1.0 unless a test says otherwise): a tiny model that
+/// reaches thousands of tokens a second on an idle machine was seen at 3 on a busy one, and
+/// a member that had it loaded then lost the next request to one that would load it and was
+/// "expected" to be faster.
 #[cfg(test)]
 pub(crate) static TEST_SPEEDS: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
 
@@ -1704,6 +1720,7 @@ fn test_speed(id: &str) -> Option<f64> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
+        .rev()
         .find(|(x, _)| x == id)
         .map(|s| s.1)
 }

@@ -644,6 +644,12 @@ pub(crate) fn hook_clock() {
     with_current(|t| t.state().hook_clock = true);
 }
 
+/// This thread's request made progress just now (a hook of the tests whose wait is work).
+#[cfg(test)]
+pub(crate) fn moved() {
+    with_current(|t| t.state().moved());
+}
+
 /// This thread's request waits in a hook of the tests from now on (`on`), or no longer.
 #[cfg(test)]
 pub(crate) fn hooked(on: bool) {

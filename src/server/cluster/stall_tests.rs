@@ -39,6 +39,15 @@ fn stall_node(dir: PathBuf, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -
     })
 }
 
+/// For a node whose request a test holds for as long as the test takes (another member
+/// loads a model meanwhile, which is the machine's time): no limit on a first token or
+/// between two. (With the limits of a server as it comes, 180 s, the request held was
+/// cancelled on a machine busy enough, and the test with it.)
+fn no_limits(o: &mut ServerOptions) {
+    o.watch.first = None;
+    o.watch.token = None;
+}
+
 /// One of these tests at a time: each makes a generation wait on purpose, and what one
 /// measures is not to be another's wait.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -57,6 +66,7 @@ fn stop_at(at: Point, after: u64, deaf: bool) -> Option<Hang> {
         after,
         wait: None,
         deaf,
+        busy: false,
     })
 }
 
@@ -134,12 +144,32 @@ fn three(tag: &str, tidy: &mut Tidy) -> (Node, Node, Node) {
 }
 
 /// `m` loaded on `b` and not on `c`, and `a` knowing it: the next request asked of `a` is
-/// `b`'s.
+/// `b`'s. (And `a` knowing that `b` runs nothing: a request asked of `b` itself a moment ago,
+/// which `a` still holds to run there until `b` says otherwise, makes `b`'s one session busy
+/// to `a`, and the next request `c`'s, which would load the model. Seen on a busy machine,
+/// where the member's word takes its time: the request these tests stop on `b` went to `c`.)
 fn only_on_b(a: &Node, b: &Node, c: &Node) {
     let _ = c.api.unload("m");
     // (Loaded by hand: a request asked of b for a model loaded nowhere may go to c.)
     b.api.models.load_now("m", &mut |_| true).unwrap();
-    wait_for("a knows where m is loaded", || knows_loaded(a, b, "m") && !knows_loaded(a, c, "m"));
+    wait_for("a knows where m is loaded, and idle", || {
+        knows_loaded(a, b, "m") && !knows_loaded(a, c, "m") && knows_idle(a, b, "m")
+    });
+}
+
+/// A request asked of `b` itself, which `b` runs: it generates again, and `a` trusts it again.
+/// (Once nothing of the request before is left on `b`: while `b` still counts it, a moment
+/// after it ended, its one session is taken and the request goes to `c`.)
+fn direct(a: &Node, b: &Node, c: &Node) {
+    hang(b, None);
+    wait_for("b's requests ended", || {
+        b.api.requests().is_empty() && b.api.peers.counted_here("m") == 0
+    });
+    let before = forwarded_to(b, c);
+    let (status, out) = chat(b.addr(), "m", "direct");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(b, c), before, "b ran it: {}", seen_by(&[a, b, c], b));
+    wait_for("b is no longer suspect", || suspect_of(a, b).is_null());
 }
 
 /// A member takes a request and produces nothing: before any of the answer went out, the
@@ -174,10 +204,7 @@ fn a_member_that_makes_no_progress_is_passed_over() {
     assert_eq!(status, 200, "{out}");
     assert_eq!(forwarded_to(&a, &b), before, "b was avoided");
     // b generates again (a request of its own): a trusts it again before the time is over.
-    hang(&b, None);
-    let (status, out) = chat(b.addr(), "m", "direct");
-    assert_eq!(status, 200, "{out}");
-    wait_for("b is no longer suspect", || suspect_of(&a, &b).is_null());
+    direct(&a, &b, &c);
     // Streamed: the same, in one stream with one opening and no error.
     only_on_b(&a, &b, &c);
     hang(&b, stop_at(Point::Generate, 0, false));
@@ -189,10 +216,7 @@ fn a_member_that_makes_no_progress_is_passed_over() {
     assert!(loaded(&c, "m"), "c answered");
     assert!(!suspect_of(&a, &b).is_null());
     // Anthropic's stream: one message_start.
-    hang(&b, None);
-    let (status, _) = chat(b.addr(), "m", "direct");
-    assert_eq!(status, 200);
-    wait_for("b is no longer suspect", || suspect_of(&a, &b).is_null());
+    direct(&a, &b, &c);
     only_on_b(&a, &b, &c);
     hang(&b, stop_at(Point::Generate, 0, false));
     let (status, out) = stream(a.addr(), "/v1/messages", "m");
@@ -245,10 +269,8 @@ fn an_answer_that_stops_ends_with_an_error() {
     assert!(!loaded(&c, "m"), "the answer was not started again on c");
     wait_for("b's request was cancelled", || b.api.requests().is_empty());
     // Anthropic's shape.
-    hang(&b, None);
-    let (status, _) = chat(b.addr(), "m", "direct");
-    assert_eq!(status, 200);
-    wait_for("b is no longer suspect", || suspect_of(&a, &b).is_null());
+    direct(&a, &b, &c);
+    only_on_b(&a, &b, &c);
     hang(&b, stop_at(Point::Token, 2, false));
     let (status, out) = stream(a.addr(), "/v1/messages", "m");
     assert_eq!(status, 200, "{out}");
@@ -281,6 +303,7 @@ fn a_slow_answer_and_a_long_load_are_not_cut() {
             after: 0,
             wait: Some(Duration::from_millis(500)),
             deaf: false,
+            busy: false,
         }),
     );
     let t0 = Instant::now();
@@ -303,6 +326,7 @@ fn a_slow_answer_and_a_long_load_are_not_cut() {
             after: 0,
             wait: Some(Duration::from_secs(5)),
             deaf: false,
+            busy: false,
         }),
     );
     let t0 = Instant::now();
@@ -366,9 +390,12 @@ fn a_request_that_is_stuck_here() {
     let (status, out) = chat(a.addr(), "m", "hello");
     assert_eq!(status, 200, "{out}");
     assert!(loaded(&b, "m"), "b answered");
-    let me = &a.cluster()["cluster"]["members"][0];
-    assert!(me["suspect"]["models"]["m"]["why"].is_string(), "{me}");
-    // (While a's own model is suspect: the next one goes to b at once.)
+    // (It was handed over, not sent to b at first: a counts one time that it made no progress
+    // with m. Counted, not read as "a's model is suspect now": it is for fifteen seconds, and
+    // b's answer was seen to take longer, at three tokens a second on a busy machine.)
+    assert_eq!(a.api.peers.strikes_here("m"), 1, "{}", a.cluster()["cluster"]["members"][0]);
+    // (While a's own model is suspect: the next one goes to b at once. After that time: it
+    // stops on a again, and is handed over again.)
     let before = forwarded_to(&a, &b);
     let (status, out) = stream(a.addr(), "/v1/chat/completions", "m");
     assert_eq!(status, 200, "{out}");
@@ -452,9 +479,72 @@ fn a_split_tail_counts_against_the_budget() {
     let (status, out) = chat(a.addr(), "q", "and again");
     assert_eq!(status, 200, "{out}");
     // The front lets go of q: b's layers go after their grace, and b loads the model.
-    assert!(a.api.unload("q").unwrap());
+    // (Once nothing holds q on a: its last answer is the client's a moment before the
+    // model is let go, and an unload in that moment is told to try again.)
+    wait_for("a unloads q", || a.api.unload("q").is_ok_and(|was_loaded| was_loaded));
     wait_for("b let go of the last layers", || tails() == 0);
     assert!(b.api.models.load_now("other", &mut |_| true).is_ok());
+}
+
+/// A split whose other half is gone is ended, and its model unloaded, also when the request
+/// that runs then takes longer to end than the ten seconds that are waited for it: the split
+/// stays the model's until the model is unloaded, and the next request sets it up again or
+/// says why not. (The split was forgotten after those ten seconds: the model stayed loaded
+/// with first layers whose last ones were gone, and nothing unloaded it. Seen on four cores
+/// beside a hundred spinning jobs, where a cancelled request takes that long by itself.)
+#[test]
+fn a_split_that_ended_is_unloaded_when_its_request_ends() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let base = state_dir("ended-models");
+    tidy.0.push(base.clone());
+    std::fs::create_dir_all(&base).unwrap();
+    let q = base.join("q");
+    crate::qwen::tiny::write(&q, false, false).unwrap();
+    let split = format!("model=q={},device=cpu,memory_gb=1,prompt_cache=none", q.display());
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("ended-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    let a = make("a", format!("memory_gb=0.3; {split}"));
+    let mut b = make("b", format!("memory_gb=0.9; {split}"));
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    let (status, out) = chat(a.addr(), "q", "hello there");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(a.api.cluster.auto.front_of("q"), Some(b.id()));
+    // A request that does not end when it is cancelled, for as long as the test holds it.
+    hang(
+        &a,
+        Some(Hang {
+            at: Point::Token,
+            after: 1,
+            wait: None,
+            deaf: true,
+            busy: true,
+        }),
+    );
+    let addr = a.addr();
+    let held = std::thread::spawn(move || chat(addr, "q", "and again"));
+    // (Where the test holds it, and not on its way there: a request that is computing when
+    // the other half stops ends by itself.)
+    wait_for("the request is held on a", || {
+        a.api.hung.load(std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    b.stop();
+    // The second time the model is to be unloaded: the wait of the first has passed.
+    wait_for("the split is ended, and its model still in use", || {
+        a.api.cluster.auto.front_ending("q") >= 2
+    });
+    assert!(loaded(&a, "q"), "the request holds the model");
+    assert!(a.api.cluster.auto.front_of("q").is_some(), "and the split is still the model's");
+    hang(&a, None);
+    let (status, out) = held.join().unwrap();
+    assert_ne!(status, 200, "the request whose split ended: {out}");
+    wait_for("the model is unloaded, and the split forgotten", || {
+        !loaded(&a, "q") && a.api.cluster.auto.front_of("q").is_none()
+    });
 }
 
 /// Requests that wait on a member for a session of their model go to another member as soon
@@ -468,17 +558,18 @@ fn waiting_requests_go_to_a_new_copy() {
     let dir = tiny_chat("offload");
     tidy.0.push(dir.clone());
     let m = dir.display().to_string();
-    let mut make = |name: &str, opts: String| {
-        let d = state_dir(&format!("offload-{name}"));
-        tidy.0.push(d.clone());
-        node_in(d, &opts, |_| {})
-    };
+    let (da, db) = (state_dir("offload-a"), state_dir("offload-b"));
+    tidy.0.extend([da.clone(), db.clone()]);
     // a runs one request of m (and of m2, the same files) at a time; b lists nothing.
-    let a = make(
-        "a",
-        format!("model=m={m},device=cpu,parallel=1; model=m2={m},device=cpu,parallel=1"),
+    // (a weighs what waits by the tests' figures, not the machine's: an answer runs at 1000
+    // tokens a second wherever it runs, and a request has gone without progress for the time
+    // it waited in a hook that stops it, and for none in a hook that only holds it.)
+    let a = stall_node(
+        da,
+        &format!("model=m={m},device=cpu,parallel=1; model=m2={m},device=cpu,parallel=1"),
+        |o| o.watch.offload_speed = Some(1000.0),
     );
-    let b = make("b", "auto_models=1".to_string());
+    let b = node_in(db, "auto_models=1", |_| {});
     b.join(&a);
     wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
     // A request holds a's only session (before its first token); two more wait behind it.
@@ -504,12 +595,12 @@ fn waiting_requests_go_to_a_new_copy() {
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(forwarded_to(&a, &b), 0);
     // b loads a copy of m (two sessions): both go there, and are answered.
-    // (b's answers wait until both are there: a weighs each request that waits against what
-    // the copy was seen to do, and once the copy has answered the first one, a tiny model's
-    // thousands of tokens a second there say that the request `first` holds the session for
-    // ends in a moment, so that the second one stays behind it. On a busy machine the two
-    // were seen to be weighed that far apart, and the second waited for good.)
-    hang(&b, stop_at(Point::Generate, 0, false));
+    // (Whenever a weighs them: the request that holds a's session has said nothing for longer
+    // than a request may wait to "start soon", and is given that time again
+    // (`peer::time_left`). Before, once the copy had answered the first of the two, a tiny
+    // model's thousands of tokens a second there said that the request `first` holds the
+    // session for ends in a moment, and on a busy machine, which weighed the two that far
+    // apart, the second one waited behind it for good.)
     let (status, out) = post(
         b.addr(),
         "/v1/cluster/models/load",
@@ -517,10 +608,6 @@ fn waiting_requests_go_to_a_new_copy() {
     );
     assert_eq!(status, 200, "{out}");
     wait_loaded(&b, "m");
-    wait_for("both went to b", || {
-        a.api.requests().iter().filter(|r| r.peer.is_some()).count() == 2
-    });
-    hang(&b, None);
     for w in waiting {
         let (status, out) = w.join().unwrap();
         assert_eq!(status, 200, "{out}");
@@ -540,12 +627,23 @@ fn waiting_requests_go_to_a_new_copy() {
     // A request that would start soon (a's answers of m2 are short and quick, as a saw) stays,
     // though a copy with a session free appears. (m2, which b does not list while the
     // requests are sent: one sent while a copy has a session free goes to it at once.)
+    // (The request ahead of it is one that moves, held where it is for the test: one that
+    // says nothing for seconds is no longer about to end.)
     for _ in 0..2 {
         let (status, _) = chat(a.addr(), "m2", "warm");
         assert_eq!(status, 200);
     }
     let before = forwarded_to(&a, &b);
-    hang(&a, stop_at(Point::Generate, 0, false));
+    hang(
+        &a,
+        Some(Hang {
+            at: Point::Generate,
+            after: 0,
+            wait: None,
+            deaf: false,
+            busy: true,
+        }),
+    );
     let addr = a.addr();
     let first = std::thread::spawn(move || chat(addr, "m2", "first"));
     wait_for("the first request has the session", || {
@@ -588,7 +686,7 @@ fn a_forwarded_request_moves_on() {
     let mut make = |name: &str, opts: String| {
         let d = state_dir(&format!("onward-{name}"));
         tidy.0.push(d.clone());
-        node_in(d, &opts, |_| {})
+        node_in(d, &opts, no_limits)
     };
     // a lists nothing: what it is asked goes to b, which runs one request of m at a time.
     let a = make("a", String::new());
@@ -648,7 +746,7 @@ fn a_model_in_demand_gets_another_copy() {
     let mut make = |name: &str, opts: String| {
         let d = state_dir(&format!("copies-{name}"));
         tidy.0.push(d.clone());
-        node_in(d, &opts, |_| {})
+        node_in(d, &opts, no_limits)
     };
     let a = make("a", format!("model=m={m},device=cpu,parallel=1"));
     let b = make("b", "auto_models=1".to_string());
@@ -694,7 +792,7 @@ fn a_loaded_model_moves_to_a_much_faster_member() {
     let mut make = |name: &str, opts: String| {
         let d = state_dir(&format!("migrate-{name}"));
         tidy.0.push(d.clone());
-        node_in(d, &opts, |_| {})
+        node_in(d, &opts, no_limits)
     };
     let speed = |n: &Node, x: f64| super::super::place::TEST_SPEEDS.lock().unwrap().push((n.id(), x));
     // Only a little faster (under the factor): nothing moves.
@@ -785,6 +883,7 @@ fn reverse_links_do_not_flap() {
             after: 0,
             wait: Some(Duration::from_millis(200)),
             deaf: false,
+            busy: false,
         }),
     );
     let addr = b.addr();

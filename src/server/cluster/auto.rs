@@ -11,7 +11,7 @@ use crate::split::TailModel;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,8 @@ struct Front {
     name: String,
     hello: Value,
     dead: AtomicBool,
+    /// How many times its model was to be unloaded since its end was said ([`tick`]).
+    ending: AtomicU32,
     why: Mutex<Option<String>>,
     created: Instant,
     conns: Mutex<Vec<TcpStream>>,
@@ -257,6 +259,17 @@ impl Auto {
     /// The models loaded here as copies, for the advertisement.
     pub fn copies_json(&self) -> Value {
         json!(lock(&self.st).copies.keys().collect::<Vec<_>>())
+    }
+
+    /// For the tests: how many times the model of the split of `id`, which ended, was to be
+    /// unloaded (0: the split has not ended, or there is none).
+    #[cfg(test)]
+    pub(crate) fn front_ending(&self, id: &str) -> u32 {
+        let st = lock(&self.st);
+        st.fronts
+            .iter()
+            .find(|f| f.model == id)
+            .map_or(0, |f| f.ending.load(Ordering::Relaxed))
     }
 
     /// The split of model `id` whose first layers are here: the member that runs the rest.
@@ -516,6 +529,14 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     let Some(pick) = opts.iter().find(|o| o.feasible && !o.manual && (!here || o.at == 0)) else {
         return Ok(());
     };
+    // No split with this member in front (no pair has the files: the other half of the split
+    // of before is gone, say): the request goes on as on a server without a cluster. A model
+    // this member lists is then loaded here whole, though it is larger than the budget: the
+    // budget says what is unloaded for a model, not whether a listed one is tried, and with
+    // nothing else held that is the operator's to judge, here as on a single server
+    // (`Registry::can_hold`). Intended, and not undone when the other member is back: the
+    // split is set up again by the first request after this copy is unloaded
+    // (docs/cluster.md, "A model too large for one member"; `tests::automatic_split`).
     let (0, Some(with)) = (pick.at, pick.with) else { return Ok(()) };
     let worker = nodes[with].id.clone();
     // Where it is cut: where a worker would cut it by itself (by weight, else half the layers)
@@ -556,6 +577,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
         name: name.clone(),
         hello: json!({"model": spec.source, "id": model, "options": options, "from": plan.from}),
         dead: AtomicBool::new(false),
+        ending: AtomicU32::new(0),
         why: Mutex::new(None),
         created: Instant::now(),
         conns: Mutex::new(Vec::new()),
@@ -667,6 +689,7 @@ pub(crate) fn external_split(
         name: name.clone(),
         hello: json!({"model": spec.source, "id": hello_id, "options": opts}),
         dead: AtomicBool::new(false),
+        ending: AtomicU32::new(0),
         why: Mutex::new(None),
         created: Instant::now(),
         conns: Mutex::new(Vec::new()),
@@ -829,18 +852,29 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
             continue;
         }
         if dead {
-            let why = lock(&f.why).clone().unwrap_or_else(|| "the member does not answer".into());
-            eprintln!(
-                "[WARNING: cluster: the split of {} with member {} ended: {why}]",
-                f.model,
-                &f.worker[..8]
-            );
+            let again = f.ending.fetch_add(1, Ordering::Relaxed) > 0;
+            if !again {
+                let why = lock(&f.why).clone().unwrap_or_else(|| "the member does not answer".into());
+                eprintln!(
+                    "[WARNING: cluster: the split of {} with member {} ended: {why}]",
+                    f.model,
+                    &f.worker[..8]
+                );
+            }
             // Requests blocked on the member's answers end with an error now.
             for t in lock(&f.conns).drain(..) {
                 let _ = t.shutdown(Shutdown::Both);
             }
             api.activity.cancel_model(&f.model);
-            let _ = api.models.unload_waiting(&f.model, Duration::from_secs(10));
+            // The split is this one's until its model is unloaded: a request that takes longer
+            // to end than is waited for here (ten seconds, once) keeps the model, and the next
+            // tick tries again. (The split was forgotten at once before, whatever the unload
+            // said: the model then stayed loaded with first layers whose last ones were gone,
+            // nothing unloaded it any more, and each of its requests failed.)
+            let wait = Duration::from_secs(if again { 0 } else { 10 });
+            if api.models.unload_waiting(&f.model, wait).is_err_and(|e| e.status == 409) {
+                continue;
+            }
         }
         lock(&a.st).fronts.retain(|x| !Arc::ptr_eq(x, &f));
         // (Unless a later request set a new split up meanwhile.)

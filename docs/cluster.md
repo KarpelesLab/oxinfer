@@ -641,7 +641,11 @@ and would end it clearly sooner, it is sent there, as the request it was (its id
 and the watch of the member it goes to, [below](#a-member-that-takes-a-request-and-produces-nothing)).
 The member estimates when the request would start here (the answers that run have the
 median length of this model's last answers here left, less what they already wrote, at
-their own rate; the requests that wait ahead of it take the sessions in turn), and when it
+their own rate, and no less than the time they have gone without a sign of progress: an
+answer that has said nothing for 5 s is not taken to end in the next 0.1 s, however fast the
+model was seen to be, so that what waits behind a request that stopped leaves for a free copy
+after seconds and not when the watch gives the request up; the requests that wait ahead of
+it take the sessions in turn), and when it
 would end on each member that has the model loaded (the requests there, in rounds of its
 `parallel`, at the speed seen there for the model, plus 0.5 s to move it and 0.5 s more for
 each step of distance: a link of 1 ms, 10 ms, 100 ms or beyond, reverse links being the far
@@ -1218,6 +1222,16 @@ The rows cross the cluster's best address between the two, encrypted.
 - What a split model does not do is as below (plain decoding, no prompt cache, no drafts…):
   the front turns those off.
 - Only two members: a chain across three or more is not built.
+- When no pair can run it (the other member is gone, and nobody else has the files), the
+  request goes on as on a server without a cluster. A model the member **lists** is then
+  loaded there whole, though it is larger than the member's budget: `--memory-gb` says what is
+  unloaded to make room, not whether a listed model is tried, and with nothing else held that
+  load is the operator's to judge, as on a single server (a model that reads its weights from
+  the disk at each pass runs so; one that does not ends as it would there). A model a request
+  only names (`auto_models`) is refused with 507 `insufficient_memory`. So the request that
+  follows the death of a split's other half is answered by the front alone when the front
+  lists the model, slowly or not at all on real sizes: the split comes back with the first
+  request after the other member does, once the front's own copy is unloaded.
 
 An engine outside the server's model list can use the same thing from the library:
 `Api::cluster_split(source, options, member)` sets up the link and returns the value for the
@@ -1696,7 +1710,11 @@ each of its addresses.
   (`split_unavailable`; before, the connection just closed), the front unloads the model, and
   the next request sets a split up again with whoever can take it then. A member that only
   stops answering (no connection breaks) is taken for gone after 20 s of silence, not at the
-  first poll it misses: a loaded model is not torn down for a busy moment.
+  first poll it misses: a loaded model is not torn down for a busy moment. The front waits
+  ten seconds for the model's requests to end, and tries the unload again at every tick
+  until it is done: the split stays the model's until then. (It was forgotten after the ten
+  seconds whatever the unload said, and a request slower to end than that left the model
+  loaded with first layers whose last ones were gone, for good.)
 - The front of a split dies: the member holding the last layers ends its connections (at once
   when they break, after those 20 s when the front just falls silent) and unloads the layers
   20 s later.
