@@ -12142,6 +12142,115 @@ mod tests {
         }
     }
 
+    /// A token's row of the fast verification matmuls has the same bits whatever pass it is in:
+    /// alone, first or last of a pass of any length, in either token tile and on the kernels
+    /// of 8 and of 16 tokens. (What a decoder that runs every round on them relies on for a
+    /// reply that does not follow the lengths of its rounds.)
+    #[test]
+    fn decode_fv_rows_do_not_depend_on_the_pass() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let f = Fns::new(&be);
+        const ALL: usize = 16;
+        let mut seed = 23u64;
+        for (n_out, n_in) in [(37usize, 512usize), (70, 256)] {
+            for fmt in FV_FORMATS {
+                let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
+                let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
+                let dl = d1.len().next_multiple_of(4096);
+                let sl = s1.len().next_multiple_of(4096);
+                let mut data = PageVec::<u8>::zeroed(2 * dl);
+                let mut sc = PageVec::<u8>::zeroed(2 * sl);
+                data[..d1.len()].copy_from_slice(&d1);
+                data[dl..dl + d2.len()].copy_from_slice(&d2);
+                sc[..s1.len()].copy_from_slice(&s1);
+                sc[sl..sl + s2.len()].copy_from_slice(&s2);
+                let db = be.wrap(data.as_ptr(), data.len()).unwrap();
+                let sb = be.wrap(sc.as_ptr(), sc.len()).unwrap();
+                let wt = |i: usize| MvWeight {
+                    fmt,
+                    n_out,
+                    n_in,
+                    data: db.id,
+                    data_off: (db.offset_bytes + i * dl) as u64,
+                    scales: sb.id,
+                    scales_off: (sb.offset_bytes + i * sl) as u64,
+                    offs: db.id,
+                    offs_off: 0,
+                    gpr: match fmt {
+                        MvFmt::Gguf(k) => k.row_bytes(n_in) as u32,
+                        MvFmt::Bf16 => (n_in * 2) as u32,
+                        _ => 0,
+                    },
+                    gk: 0,
+                };
+                let (sx, sy) = (n_in + 16, n_out + 3);
+                let x: Vec<f32> = (0..ALL * sx).map(|_| lcg(&mut seed)).collect();
+                let y0: Vec<f32> = (0..ALL * sy).map(|_| lcg(&mut seed)).collect();
+                let mut st = be.staging.lock().unwrap();
+                let st = &mut *st;
+                assert!(be.ensure_staging(st, x.len() * 4, y0.len() * 4));
+                for mode in [MvMode::Store, MvMode::Add, MvMode::SiluPair, MvMode::GeluPair, MvMode::AddGated] {
+                    let up = wt(1);
+                    let pair = matches!(mode, MvMode::SiluPair | MvMode::GeluPair).then_some(&up);
+                    // Tokens `from..from + ntok` as one pass.
+                    let pass = |from: usize, ntok: usize| -> Vec<u32> {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(x.as_ptr(), f.contents(st.x) as *mut f32, x.len());
+                            std::ptr::copy_nonoverlapping(y0.as_ptr(), f.contents(st.y) as *mut f32, y0.len());
+                        }
+                        let fpipe = be.fv_pipe(&wt(0), if ntok <= 8 { 8 } else { 16 }).unwrap();
+                        let (xo, yo) = (from * sx * 4, from * sy * 4);
+                        let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
+                            encode_fv(
+                                e,
+                                fpipe,
+                                &wt(0),
+                                pair,
+                                mode,
+                                ntok,
+                                (st.x, xo),
+                                (st.y, yo),
+                                (st.y, yo + n_out * 4),
+                                sx,
+                                sy,
+                            );
+                        });
+                        assert!(ok);
+                        let y = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, y0.len()) };
+                        y[from * sy..(from + ntok) * sy].iter().map(|v| v.to_bits()).collect()
+                    };
+                    let whole = pass(0, ALL);
+                    for (from, ntok) in [
+                        (0usize, 1usize),
+                        (0, 2),
+                        (0, 8),
+                        (0, 9),
+                        (3, 4),
+                        (5, 3),
+                        (1, 8),
+                        (7, 1),
+                        (8, 8),
+                        (2, 13),
+                        (15, 1),
+                        (6, 2),
+                    ] {
+                        let got = pass(from, ntok);
+                        for j in 0..ntok {
+                            assert!(
+                                got[j * sy..(j + 1) * sy] == whole[(from + j) * sy..(from + j + 1) * sy],
+                                "{fmt:?} {mode:?} {n_out} x {n_in}: token {} in a pass of {ntok} from {from}",
+                                from + j
+                            );
+                        }
+                    }
+                }
+                for b in [db.id, sb.id] {
+                    unsafe { (f.void)(b, f.s_release) };
+                }
+            }
+        }
+    }
+
     /// Fast verification matmul times against the single-token kernel
     /// (`cargo test --release --lib decode_fv_bench -- --ignored --nocapture`).
     #[test]
@@ -12235,7 +12344,7 @@ mod tests {
                     )
                 });
                 let mut line = format!("{:>5} {n_out}x{n_in}: t1 {one:.0}us (pair {pair:.0})", fmt.name());
-                for ntok in [4, 8, 12, 16] {
+                for ntok in [1, 2, 4, 8, 12, 16] {
                     let tt = if ntok <= 8 { 8 } else { 16 };
                     let fp = be.fv_pipe(&wt(0), tt).unwrap();
                     let t = best(&|e, c| {
