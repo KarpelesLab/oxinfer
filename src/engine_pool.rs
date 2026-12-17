@@ -921,6 +921,8 @@ impl EnginePool {
                         .any(|s| s.running.load(Ordering::Acquire) && !s.claiming.load(Ordering::Acquire))
             };
             if wait {
+                // (Not its request's session after all.)
+                engine.settle_device();
                 slot.running.store(false, Ordering::Release);
             }
             slot.claiming.store(false, Ordering::Release);

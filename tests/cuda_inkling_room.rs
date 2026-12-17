@@ -47,6 +47,10 @@ fn a_request_takes_a_place_it_can_finish_its_reply_in() {
     unsafe {
         std::env::set_var("OXINFER_INKLING_SESS_BUDGET", BUDGET);
         std::env::set_var("OXINFER_INKLING_SESS_MIN", "256");
+        // (The whole reply promised when the request comes: with the default step a request
+        // is promised 512 tokens at a time and waits between two tokens,
+        // `tests/cuda_inkling_wait.rs`.)
+        std::env::set_var("OXINFER_INKLING_ROOM_STEP", "1000000");
     }
     let dir = oxinfer::testdir::path("cuda-ink-room");
     let _ = std::fs::remove_dir_all(&dir);

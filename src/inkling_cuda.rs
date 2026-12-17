@@ -541,6 +541,59 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
     HELD.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// A request stopped between two passes for want of room on the device
+/// ([`Engine::await_room`]): it goes on when the room it needs is free.
+struct Waiter {
+    /// The order they came in: the oldest goes first.
+    ticket: u64,
+    engine: usize,
+    /// Its session still has buffers on the device.
+    holds: bool,
+}
+
+/// The requests waiting for room, oldest first. (Locked after [`HELD`] where both are.)
+static WAITERS: std::sync::Mutex<Vec<Waiter>> = std::sync::Mutex::new(Vec::new());
+/// Told when room may be free again: a promise ended, a session left the device, a waiter
+/// came or went. (With [`WAITERS`]' lock.)
+static ROOM_CV: std::sync::Condvar = std::sync::Condvar::new();
+static TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn waiters() -> std::sync::MutexGuard<'static, Vec<Waiter>> {
+    WAITERS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Wakes the requests waiting for room ([`ROOM_CV`]).
+fn room_changed() {
+    let _w = waiters();
+    ROOM_CV.notify_all();
+}
+
+/// A waiter's entry of [`WAITERS`], removed when its wait ends (however it ends).
+struct Waiting(u64);
+
+impl Waiting {
+    fn new(engine: usize, holds: bool) -> Waiting {
+        let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+        waiters().push(Waiter { ticket, engine, holds });
+        Waiting(ticket)
+    }
+    fn set_holds(&self, holds: bool) {
+        let mut w = waiters();
+        if let Some(e) = w.iter_mut().find(|e| e.ticket == self.0) {
+            e.holds = holds;
+        }
+        ROOM_CV.notify_all();
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut w = waiters();
+        w.retain(|e| e.ticket != self.0);
+        ROOM_CV.notify_all();
+    }
+}
+
 /// A captured pass of rows ([`Engine::run_rows`]): the device buffers and capacities of its
 /// sessions' slots in row order (what the graph's launches hold), and the graph.
 struct RowGraph {
@@ -612,6 +665,13 @@ impl DevSess {
         if let Some(e) = held().iter_mut().find(|e| e.id == self.id) {
             e.target = target;
         }
+        if target == 0 {
+            room_changed();
+        }
+    }
+    /// Whether every slot holds `pos` positions already (nothing to grow for them).
+    fn holds(&self, pos: usize) -> bool {
+        self.slots.iter().all(|s| s.cap >= pos.min(s.ring))
     }
 }
 
@@ -637,6 +697,7 @@ impl Drop for DevSess {
         crate::inkling::DEV_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         held().retain(|e| e.id != self.id);
+        room_changed();
         if !self.bind() {
             return;
         }
@@ -4237,10 +4298,14 @@ impl DevEngine for Engine {
             return Some(true);
         }
         let target = self.grown_bytes(m, reach);
+        // The requests stopped in the middle for want of room go first ([`Self::await_room`]):
+        // what a finished request leaves is theirs before it is a new request's.
+        let me = self as *const Engine as usize;
+        let behind = waiters().iter().any(|w| w.engine == me);
         if let Some(d) = sess.dev.as_mut() {
             let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
             let (free, owed) = self.promised_free(Some(ds.id));
-            if free.saturating_sub(owed) < target.saturating_sub(ds.held_bytes()) {
+            if behind || free.saturating_sub(owed) < target.saturating_sub(ds.held_bytes()) {
                 debug(&format!(
                     "no place for {reach} positions ({:.0} MB, {:.0} held): {:.0} MB free, {:.0} promised",
                     target as f64 / 1e6,
@@ -4259,7 +4324,7 @@ impl DevEngine for Engine {
             return Some(true);
         }
         let (free, owed) = self.promised_free(None);
-        if free.saturating_sub(owed) < target {
+        if behind || free.saturating_sub(owed) < target {
             debug(&format!(
                 "no place for {reach} positions ({:.0} MB): {:.0} MB free, {:.0} promised",
                 target as f64 / 1e6,
@@ -4286,6 +4351,186 @@ impl DevEngine for Engine {
         if let Some(d) = sess.dev.as_mut() {
             d.0.as_any().downcast_mut::<DevSess>().unwrap().promise(0);
         }
+    }
+    fn await_room(&self, m: &Inkling2Model, sess: &mut Inkling2Session, need: usize) -> bool {
+        if !promises_on() || sess.dev_step == 0 {
+            return true;
+        }
+        // (While the prompt is read: the whole of it, so that a request waits before its
+        // prompt rather than in the middle of it.)
+        let must = need.max(sess.dev_prompt);
+        let need_bytes = self.grown_bytes(m, must);
+        // A session without buffers on the device has them made by its pass, with what it was
+        // promised (`run_pass`); one that holds the positions, or was promised them, goes on.
+        let Some(d) = sess.dev.as_mut() else { return true };
+        let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
+        if ds.holds(must) || held().iter().any(|e| e.id == ds.id && need_bytes <= e.target) {
+            return true;
+        }
+        // (A batched step runs other requests' rows: each row asked on its own thread.)
+        if crate::batch::in_batch() {
+            return true;
+        }
+        // What follows is the device's work and the places' accounts: in the model's turn, as
+        // a place is taken ([`DevEngine::claim`]), so one request at a time.
+        crate::batch::ensure_turn();
+        if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
+            return true;
+        }
+        let me = self as *const Engine as usize;
+        let want_bytes = self.grown_bytes(m, must + sess.dev_step);
+        let mut waiting: Option<Waiting> = None;
+        // (It has waited since it last found no request running: see below.)
+        let mut looked = false;
+        let t0 = std::time::Instant::now();
+        // (The requests running with room promised, those waiting and those of them that
+        // hold buffers: a wait ends when any of it changes.)
+        let state = || {
+            let running = held().iter().filter(|e| e.engine == me && e.target > 0).count();
+            let ws = waiters();
+            let mine = ws.iter().filter(|x| x.engine == me);
+            (running, mine.clone().count(), mine.filter(|x| x.holds).count())
+        };
+        let ok = loop {
+            let (id, cur) = match sess.dev.as_mut() {
+                Some(d) => {
+                    let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
+                    (Some(ds.id), ds.held_bytes())
+                }
+                None => (None, 0),
+            };
+            // The requests that wait go on in the order they came: what is free is the oldest
+            // one's first, so that a request with a long prompt is not passed for ever by
+            // those that need less.
+            let (older, youngest_holder, others_hold) = match &waiting {
+                Some(w) => {
+                    let ws = waiters();
+                    let mine = ws.iter().filter(|x| x.engine == me);
+                    (
+                        mine.clone().any(|x| x.ticket < w.0),
+                        mine.clone().filter(|x| x.holds).map(|x| x.ticket).max() == Some(w.0),
+                        mine.clone().any(|x| x.ticket != w.0 && x.holds),
+                    )
+                }
+                None => (waiters().iter().any(|x| x.engine == me), false, false),
+            };
+            let (free, owed) = self.promised_free(id);
+            let avail = free.saturating_sub(owed);
+            // The room: all of the next step of the reply, or what this pass needs at least.
+            let grant = [want_bytes, need_bytes]
+                .into_iter()
+                .find(|b| !older && avail >= b.saturating_sub(cur));
+            if let Some(bytes) = grant {
+                match sess.dev.as_mut() {
+                    Some(d) => {
+                        d.0.as_any().downcast_mut::<DevSess>().unwrap().promise(bytes);
+                        sess.dev_room = bytes;
+                        break true;
+                    }
+                    // (A session that left the device to let an older request go on: on the
+                    // device again now, so that what it is promised is counted.)
+                    None => {
+                        if let Some(ds) = self.upload_sess(m, sess, 1) {
+                            ds.promise(bytes);
+                            sess.dev_room = bytes;
+                            sess.dev = Some(DevBox(Box::new(ds)));
+                            sess.dev_off = false;
+                            break true;
+                        }
+                    }
+                }
+            }
+            // No room: the idle sessions' buffers first.
+            if !older && m.make_room() {
+                continue;
+            }
+            // Then it waits, holding what it has and promised nothing meanwhile.
+            if let Some(d) = sess.dev.as_mut() {
+                d.0.as_any().downcast_mut::<DevSess>().unwrap().promise(0);
+            }
+            sess.dev_room = 0;
+            // When no request runs any more (every one that was promised room waits here
+            // too), nothing frees room by itself: the youngest waiter that holds buffers moves
+            // its session to the host for the older ones, the room it holds being what they
+            // wait for, and comes back when its turn comes. The oldest, with no one left to
+            // make room, goes on as it is: its pass then finds what the device has, or runs
+            // on the CPU as before, and the request asks no more.
+            let now = state();
+            let running = now.0;
+            // (What it may do when no request runs, after a wait: see above.)
+            let leaves = older && youngest_holder;
+            let goes_on = !older && !others_hold;
+            if running == 0 && waiting.is_some() && looked {
+                if goes_on {
+                    debug("nothing to wait for: the request goes on without the room");
+                    sess.dev_step = 0;
+                    break true;
+                }
+                if leaves {
+                    debug("a waiting request's session leaves the device for an older one");
+                    self.to_host(m, sess);
+                    crate::inkling::ROOM_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                    if let Some(w) = &waiting {
+                        w.set_holds(false);
+                    }
+                    looked = false;
+                    continue;
+                }
+            } else if running == 0 && waiting.is_none() && !older {
+                // (Alone on the device: nothing to wait for.)
+                sess.dev_step = 0;
+                break true;
+            }
+            if crate::batch::cancelled() {
+                break false;
+            }
+            if waiting.is_none() {
+                debug(&format!(
+                    "a request waits for room: {must} positions ({:.0} MB, {:.0} held), {:.0} MB free, {:.0} promised",
+                    need_bytes as f64 / 1e6,
+                    cur as f64 / 1e6,
+                    free as f64 / 1e6,
+                    owed as f64 / 1e6
+                ));
+                crate::inkling::ROOM_WAITS[0].fetch_add(1, Ordering::Relaxed);
+                waiting = Some(Waiting::new(me, id.is_some()));
+                continue;
+            }
+            // The wait, without the model's turn and as a request that is not running, until
+            // something changed: a request ended or was given room, a waiter came, went or
+            // left the device, the device has the room (another process freed it).
+            let short = need_bytes.saturating_sub(cur);
+            let cancelled = crate::batch::parked(|| {
+                loop {
+                    {
+                        let ws = waiters();
+                        let _ = ROOM_CV.wait_timeout(ws, std::time::Duration::from_millis(50));
+                    }
+                    if crate::batch::cancelled() {
+                        return true;
+                    }
+                    let then = state();
+                    if then != now || (then.0 == 0 && (leaves || goes_on)) {
+                        return false;
+                    }
+                    let (free, owed) = self.promised_free(id);
+                    if !older && free.saturating_sub(owed) >= short {
+                        return false;
+                    }
+                }
+            });
+            if cancelled {
+                break false;
+            }
+            looked = true;
+            if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
+                break true;
+            }
+        };
+        if waiting.is_some() {
+            debug(&format!("the request waited {:.2} s for room", t0.elapsed().as_secs_f64()));
+        }
+        ok
     }
 }
 

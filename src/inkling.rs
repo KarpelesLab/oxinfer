@@ -1145,6 +1145,15 @@ pub(crate) trait DevEngine: Send + Sync {
     }
     /// The request of `sess` ended: the room [`Self::claim`] promised it is free again.
     fn settle(&self, _sess: &mut Inkling2Session) {}
+    /// Before a pass that brings `sess` to `need` positions, for a request that took a place
+    /// ([`Self::claim`]; nothing otherwise): promises it the room of the next
+    /// [`Inkling2Session::dev_step`] tokens when it is past what it was promised, and where
+    /// the device has no such room waits for it, without the model's turn
+    /// ([`crate::batch::parked`]), instead of letting the pass find the device full. False
+    /// when the request was cancelled meanwhile.
+    fn await_room(&self, _m: &Inkling2Model, _sess: &mut Inkling2Session, _need: usize) -> bool {
+        true
+    }
     /// The set of adapters attached to the model's weights changed (attached, replaced or
     /// retired; no pass is running): true when the engine reads them again from the model at its
     /// next pass and stays the model's, false when it has to be built again for them.
@@ -1334,8 +1343,42 @@ pub const CLAIM_ROOM: usize = 4096;
 
 /// The prompt tokens a place on the device is given for beyond what the session holds
 /// ([`Inkling2Model::claim_device_for`]: the request's messages are not tokens yet when its
-/// session takes its place).
+/// session takes its place; [`Inkling2Model::expect_device`] then tells the prompt's length).
 pub const CLAIM_PROMPT: usize = 256;
+
+/// The tokens of reply a request is promised room for at a time ([`claim_step`]).
+pub const CLAIM_STEP: usize = 512;
+
+/// The tokens of reply a request is promised room for at a time
+/// (`OXINFER_INKLING_ROOM_STEP=N`; [`CLAIM_STEP`] unless set): a request takes a place where
+/// the device holds its prompt and that many tokens of its reply (fewer when its `max_tokens`
+/// is less), and each time its session outgrows what it was promised it is promised as much
+/// again or waits between two tokens until the room is free. A step as large as any
+/// `max_tokens` (1000000) is the rule of before: the whole reply promised when the request
+/// comes, 4096 tokens when it names none.
+pub fn claim_step() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_INKLING_ROOM_STEP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(CLAIM_STEP)
+    })
+}
+
+/// Requests that stopped between two passes to wait for room on their device, and sessions
+/// that left the device for an older waiting request ([`room_waits`]).
+pub(crate) static ROOM_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How many times a request that had its place on a device waited for room there before
+/// going on (its prompt longer than its place was given for, or its reply past what it was
+/// promised: [`claim_step`]), and how many times a waiting request's session left the device
+/// so that an older one could go on, in this process.
+pub fn room_waits() -> (u64, u64) {
+    let get = |i: usize| ROOM_WAITS[i].load(std::sync::atomic::Ordering::Relaxed);
+    (get(0), get(1))
+}
 
 /// [`Inkling2Model::set_room_hook`].
 pub type RoomHook = Box<dyn Fn() -> bool + Send + Sync>;
@@ -1421,6 +1464,14 @@ pub struct Inkling2Session {
     /// [`Inkling2Model::claim_device_for`] promised (0: nothing; a device session made for it
     /// meanwhile takes the promise over).
     pub(crate) dev_room: usize,
+    /// A request that took a place on the device runs on it
+    /// ([`Inkling2Model::claim_device_for`] to [`Inkling2Model::settle_device`]): the tokens
+    /// of reply it is promised room for at a time (0: no such request; its passes then find
+    /// the room there is, as a session outside a pool does).
+    pub(crate) dev_step: usize,
+    /// The length of that request's prompt once known ([`Inkling2Model::expect_device`]; 0:
+    /// not yet): the room is asked for the whole of it before its first pass.
+    pub(crate) dev_prompt: usize,
     /// Checkpoints of earlier positions, lowest first ([`Inkling2Model::checkpoint`]; shared by
     /// the session's copies).
     pub(crate) checkpoints: Vec<std::sync::Arc<Checkpoint>>,
@@ -2284,6 +2335,8 @@ impl<'a> Inkling2Model<'a> {
             dev_off: false,
             dev_off_at: 0,
             dev_room: 0,
+            dev_step: 0,
+            dev_prompt: 0,
             checkpoints: Vec::new(),
             floor: 0,
         }
@@ -2459,6 +2512,10 @@ impl<'a> Inkling2Model<'a> {
             self.to_host(sess);
             return false;
         };
+        // (A request that took a place: the room for these tokens, or it waits for it.)
+        if sess.dev_step != 0 {
+            d.await_room(self, sess, sess.pos + t);
+        }
         let x = self.embed_rows(tokens, mm);
         if d.run(self, sess, &x, t, want) {
             return true;
@@ -2576,13 +2633,53 @@ impl<'a> Inkling2Model<'a> {
             return None;
         }
         let from = if keeps { sess.pos } else { 0 };
-        self.device()?.claim(self, sess, from + CLAIM_PROMPT + room)
+        let step = room.clamp(1, claim_step());
+        let got = self.device()?.claim(self, sess, from + CLAIM_PROMPT + step);
+        if got.is_some() {
+            (sess.dev_step, sess.dev_prompt) = (step, 0);
+        }
+        got
+    }
+
+    /// The prompt of the request `sess` took a place for ([`Self::claim_device_for`]) is
+    /// `prompt` tokens in all, what the session holds of it included: the place was given for
+    /// [`CLAIM_PROMPT`] tokens of it, and the room for all of it and the first step of the
+    /// reply is asked now, before any of it is read. A request whose prompt does not fit
+    /// beside what the running ones were promised waits here, without the model's turn, as
+    /// one waits for a place; before, its passes found the device full and it read its prompt
+    /// and wrote its reply on the CPU, the steps batched with it at its pace. False when the
+    /// request was cancelled while it waited. Nothing for a session that took no place.
+    pub fn expect_device(&self, sess: &mut Inkling2Session, prompt: usize) -> bool {
+        if sess.dev_step == 0 || sess.iv.active() {
+            return true;
+        }
+        sess.dev_prompt = prompt;
+        self.await_room(sess, prompt)
+    }
+
+    /// `DevEngine::await_room` before a pass that brings `sess` to `need` positions.
+    pub(crate) fn await_room(&self, sess: &mut Inkling2Session, need: usize) -> bool {
+        if sess.dev_step == 0 || sess.dev_off || sess.iv.active() {
+            return true;
+        }
+        match self.device.get().and_then(|d| d.as_deref()) {
+            Some(d) => d.await_room(self, sess, need),
+            None => true,
+        }
+    }
+
+    /// A session made anew for the conversation `old` held ([`crate::engine::Engine::reset`])
+    /// is still its request's: what [`Self::claim_device_for`] and [`Self::expect_device`]
+    /// said of it carries over.
+    pub(crate) fn carry_place(old: &Inkling2Session, new: &mut Inkling2Session) {
+        (new.dev_step, new.dev_prompt) = (old.dev_step, old.dev_prompt);
     }
 
     /// The request [`Self::claim_device_for`] gave a place to ended: the room it was promised
     /// and did not take is other requests' again (its session keeps what it holds).
     pub fn settle_device(&self, sess: &mut Inkling2Session) {
         sess.dev_room = 0;
+        (sess.dev_step, sess.dev_prompt) = (0, 0);
         if sess.dev.is_some()
             && let Some(d) = self.device.get().and_then(|d| d.as_deref())
         {
@@ -3814,6 +3911,10 @@ impl crate::generate::TextLm for Inkling2Model<'_> {
     }
     fn cuts_prompts(&self, _sess: &Inkling2Session) -> bool {
         true
+    }
+    fn await_room(&self, sess: &mut Inkling2Session, tokens: usize) -> bool {
+        Inkling2Model::await_room(self, sess, sess.pos + tokens);
+        false
     }
     fn forward_hidden_mm(&self, sess: &mut Inkling2Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         self.forward_capture(sess, tokens, mm, &[], &mut Vec::new())

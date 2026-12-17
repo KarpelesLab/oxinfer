@@ -588,6 +588,14 @@ impl Engine {
                 .as_ref()
                 .map_or(0, |c| c.iter().zip(&ids).take_while(|(a, b)| a == b).count());
         let _member = self.group.as_ref().map(|g| crate::batch::enter_with(g, fresh));
+        // Where a session takes room in a device's memory as it grows (Inkling-2 on CUDA), the
+        // place was given before the prompt was tokens: the room for all of it is asked now,
+        // and a request whose prompt does not fit beside the running ones waits here, before
+        // reading it, rather than reading it and replying on the CPU.
+        crate::batch::watch(&self.cancel);
+        if !self.lm.expect_device(ids.len()) {
+            bail!("the request was cancelled while it waited for room on the device");
+        }
         let turns = session.unwrap_or_else(|| messages.map_or(0, |ms| ms.iter().filter(|m| m.role == Role::User).count().max(1)));
         // (DeepSeek's encoders close the thinking of a reply given to continue.)
         let whole = messages.is_some() && self.whole_conversations();

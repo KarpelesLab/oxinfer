@@ -2051,6 +2051,18 @@ impl Lm {
             _ => None,
         }
     }
+    /// [`crate::inkling::Inkling2Model::expect_device`]: the prompt of the request this
+    /// session took a place for is `prompt` tokens (true for the families without places).
+    pub(crate) fn expect_device(&mut self, prompt: usize) -> bool {
+        match self {
+            Lm::Inkling2 { model, sess } => model.expect_device(sess, prompt),
+            Lm::Inkling2Dspark { dec } => {
+                let m = dec.model();
+                m.expect_device(&mut dec.sess, prompt)
+            }
+            _ => true,
+        }
+    }
     /// [`Engine::settle_device`].
     fn settle_device(&mut self) {
         match self {
@@ -2100,7 +2112,9 @@ impl Lm {
             Lm::Inkling2 { model, sess } => {
                 // (Its place on the device stays its own: `EnginePool::take`.)
                 let dev = sess.fresh_device();
-                *sess = model.new_session();
+                let mut new = model.new_session();
+                crate::inkling::Inkling2Model::carry_place(sess, &mut new);
+                *sess = new;
                 sess.dev = dev;
             }
             Lm::UnlimitedOcr { sess, .. } => sess.clear(),
@@ -2116,9 +2130,12 @@ impl Lm {
                 let opts = dec.opts.clone();
                 let lk = reset_lookup(dec.lookup.take());
                 let dev = dec.sess.fresh_device();
+                let (step, prompt) = (dec.sess.dev_step, dec.sess.dev_prompt);
                 **dec = DsparkDecoder::new(dec.model(), dec.draft(), opts);
                 dec.lookup = lk;
                 dec.sess.dev = dev;
+                // (Still its request's session: `Inkling2Model::carry_place`.)
+                (dec.sess.dev_step, dec.sess.dev_prompt) = (step, prompt);
             }
             Lm::QwenDspark { dec } => {
                 let opts = dec.opts.clone();

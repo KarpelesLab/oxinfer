@@ -129,6 +129,9 @@ pub enum TurnWait {
     Decoding(usize),
     /// Another request's job (a chunk of its prompt, a round of its reply).
     Job,
+    /// Room in the device's memory for its session to grow, which other requests' sessions
+    /// hold or were promised ([`parked`]): it goes on, where it stopped, when they end.
+    Room,
 }
 
 static WAIT_HOOK: std::sync::OnceLock<fn(Option<TurnWait>)> = std::sync::OnceLock::new();
@@ -174,6 +177,8 @@ struct St {
     members: usize,
     /// Members inside a plain decoding loop ([`decoding`]).
     decoding: usize,
+    /// Members waiting for something other requests hold ([`parked`]).
+    parked: usize,
     pending: Vec<Pending>,
     /// Logits of finished batched rows by member (None: the batch failed).
     done: Vec<(u64, Option<Vec<f32>>)>,
@@ -470,6 +475,7 @@ impl Group {
         let mut fail = Fail(self, rows.iter().map(|r| r.id).collect());
         let out = {
             let _run = crate::engine::run_lock();
+            let _rows = InBatch::new();
             let sess: Vec<usize> = rows.iter().map(|r| r.sess).collect();
             let toks: Vec<u32> = rows.iter().map(|r| r.token).collect();
             // SAFETY: every row's thread waits in `decode_step` until its result is in `done`, so
@@ -515,6 +521,10 @@ struct Current {
     decoding: bool,
     /// Prompt tokens left to read ([`set_remaining`]).
     remaining: usize,
+    /// The request's cancellation flag ([`watch`]).
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Inside [`parked`].
+    parked: bool,
 }
 
 thread_local! {
@@ -573,6 +583,8 @@ pub fn enter_with(group: &Arc<Group>, remaining: usize) -> Member {
             run: None,
             decoding: false,
             remaining,
+            cancel: None,
+            parked: false,
         })
     });
     ensure_turn();
@@ -666,6 +678,123 @@ pub fn yield_now() {
     });
 }
 
+/// Gives this thread's membership the flag that says its request is cancelled: a wait of the
+/// request for something other requests hold ([`parked`]) ends when it is set ([`cancelled`]).
+pub fn watch(cancel: &Arc<std::sync::atomic::AtomicBool>) {
+    CURRENT.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            c.cancel = Some(cancel.clone());
+        }
+    });
+}
+
+/// Whether this thread's request was cancelled ([`watch`]; false without a membership).
+pub fn cancelled() -> bool {
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|c| c.cancel.as_ref())
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+thread_local! {
+    /// This thread runs a batched step now ([`in_batch`]).
+    static IN_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`in_batch`] while it lives.
+struct InBatch;
+
+impl InBatch {
+    fn new() -> Self {
+        IN_BATCH.with(|b| b.set(true));
+        InBatch
+    }
+}
+
+impl Drop for InBatch {
+    fn drop(&mut self) {
+        IN_BATCH.with(|b| b.set(false));
+    }
+}
+
+/// Whether this thread is running a batched step of several requests' rows: nothing in it may
+/// wait for the model's turn or for another request ([`parked`]), since it runs their rows.
+pub fn in_batch() -> bool {
+    IN_BATCH.with(std::cell::Cell::get)
+}
+
+/// Whether other requests of this thread's group are running now: members that are not
+/// waiting in [`parked`] (false without a membership). What a request that waits for
+/// something they hold asks: with none, nothing would end its wait.
+pub fn others_running() -> bool {
+    CURRENT.with(|c| {
+        c.borrow().as_ref().is_some_and(|c| {
+            let st = c.group.lock();
+            st.members > st.parked + usize::from(!c.parked)
+        })
+    })
+}
+
+/// Runs `wait`, which blocks until something other requests hold is free (room in a device's
+/// memory: [`TurnWait::Room`]), as a request that is not running: without the turn if this
+/// thread holds it (taken back after), not counted among the decoding requests, whose batched
+/// steps would otherwise wait for its row, and told to the wait hook ([`set_wait_hook`]).
+pub fn parked<R>(wait: impl FnOnce() -> R) -> R {
+    let cur = CURRENT.with(|c| {
+        let mut b = c.borrow_mut();
+        let c = b.as_mut().filter(|c| !c.parked)?;
+        c.parked = true;
+        Some((c.group.clone(), c.holding, c.decoding))
+    });
+    let Some((g, held, decoding)) = cur else {
+        return wait();
+    };
+    if held {
+        give_up();
+    }
+    {
+        let mut st = g.lock();
+        st.parked += 1;
+        if decoding {
+            st.decoding -= 1;
+        }
+    }
+    g.cv.notify_all();
+    if let Some(hook) = WAIT_HOOK.get() {
+        hook(Some(TurnWait::Room));
+    }
+    // (However the wait ends: the request counts as running again.)
+    struct Back(Arc<Group>, bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if let Some(hook) = WAIT_HOOK.get() {
+                hook(None);
+            }
+            {
+                let mut st = self.0.lock();
+                st.parked -= 1;
+                if self.1 {
+                    st.decoding += 1;
+                }
+            }
+            CURRENT.with(|c| {
+                if let Some(c) = c.borrow_mut().as_mut() {
+                    c.parked = false;
+                }
+            });
+        }
+    }
+    let back = Back(g, decoding);
+    let r = wait();
+    drop(back);
+    if held {
+        ensure_turn();
+    }
+    r
+}
+
 /// Whether other requests share this thread's group now (greedy chains on the device stop
 /// queuing passes, so that the others' steps can join).
 pub fn contended() -> bool {
@@ -731,6 +860,13 @@ pub fn decode_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, to
         ensure_turn();
         return model.forward(sess, &[token]);
     };
+    // (A session that needs room on its device to take the token waits for it here, on its
+    // own thread and out of the steps: a batched step cannot wait for one of its rows. Or the
+    // step runs alone, in this request's turn, and its pass waits.)
+    if model.await_room(sess, 1) {
+        ensure_turn();
+        return model.forward(sess, &[token]);
+    }
     give_up();
     let mut st = g.lock();
     st.pending.push(Pending {

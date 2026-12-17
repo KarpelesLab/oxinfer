@@ -309,6 +309,7 @@ impl RequestInfo {
             "waiting_on": (!self.note.is_empty()).then_some(self.note),
             "turn": self.turn.map(|t| match t {
                 crate::batch::TurnWait::Decoding(n) => json!({"waiting_for": "decoding", "requests": n}),
+                crate::batch::TurnWait::Room => json!({"waiting_for": "room"}),
                 _ => json!({"waiting_for": "job"}),
             }),
             "stalled": self.stalled.map(|s| s.round()),
