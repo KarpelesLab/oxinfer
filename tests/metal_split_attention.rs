@@ -9,6 +9,8 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod isolate;
+
 use oxinfer::inkling::{Inkling2Config, Inkling2Model};
 use oxinfer::model::Quant;
 use oxinfer::safetensors::ModelFiles;

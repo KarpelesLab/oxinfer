@@ -11,6 +11,8 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod isolate;
+
 use oxinfer::generate::{Chain, TextLm};
 use oxinfer::model::Quant;
 use oxinfer::safetensors::ModelFiles;

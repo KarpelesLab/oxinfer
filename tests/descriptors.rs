@@ -7,6 +7,8 @@
 
 #![cfg(feature = "server")]
 
+mod isolate;
+
 use oxinfer::server::{Api, ServerOptions, fdlimit, http};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};

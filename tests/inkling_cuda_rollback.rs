@@ -18,6 +18,8 @@
     not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))
 ))]
 
+mod isolate;
+
 use oxinfer::engine::{Engine, EngineOptions, Flow};
 use oxinfer::inkling::{Inkling2Config, Inkling2Model};
 use oxinfer::platform::{DevicePref, GpuKind};

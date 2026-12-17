@@ -565,8 +565,9 @@ pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::Laye
 
 /// The default prompt-cache directory: `prompt-cache` beside the download cache
 /// (`~/.cache/oxinfer/prompt-cache`, or the `$OXINFER_CACHE` directory's parent; on iOS in the
-/// app's Library/Caches). In the library's own tests a directory of the test process
-/// (`test_dir`): they never write to the user's.
+/// app's Library/Caches), or `$OXINFER_PROMPT_CACHE`. In the library's own tests a directory
+/// of the test process (`test_dir`), and in the integration tests one they name in
+/// `$OXINFER_PROMPT_CACHE` before `main` (`tests/isolate`): neither writes to the user's.
 pub fn default_dir() -> PathBuf {
     user_dir()
 }

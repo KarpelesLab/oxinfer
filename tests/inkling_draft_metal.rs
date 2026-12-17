@@ -10,6 +10,8 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod isolate;
+
 use oxinfer::dspark::{Dspark, DsparkDecoder, DsparkOptions};
 use oxinfer::generate::{self, Flow};
 use oxinfer::inkling::{Inkling2Config, Inkling2Model, check_draft, tiny};

@@ -14,6 +14,8 @@
 
 #![cfg(all(feature = "media", feature = "hf"))]
 
+mod isolate;
+
 use oxideav_core::{AudioFrame, CodecParameters, Frame, MediaType, RuntimeContext, TimeBase, VideoFrame};
 use oxinfer::av::{AudioClip, Picture, VideoClip};
 use oxinfer::engine::{Attachments, Engine, EngineOptions, Flow};

@@ -7,6 +7,8 @@
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
+mod isolate;
+
 use oxinfer::minicpm::tiny;
 use oxinfer::model::Quant;
 use oxinfer::qwen::QwenModel;

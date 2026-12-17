@@ -10,6 +10,8 @@
 
 #![cfg(feature = "server")]
 
+mod isolate;
+
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::SocketAddr;

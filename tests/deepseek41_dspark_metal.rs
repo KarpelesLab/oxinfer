@@ -10,6 +10,8 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod isolate;
+
 use oxinfer::deepseek4::DeepSeek4Model;
 use oxinfer::dspark::{Dspark, DsparkDecoder, DsparkOptions, Target};
 use oxinfer::generate::{self, Flow};

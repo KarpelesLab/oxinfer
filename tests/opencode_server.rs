@@ -4,6 +4,8 @@
 
 #![cfg(feature = "server")]
 
+mod isolate;
+
 use oxinfer::server::{Api, ApiRequest, ServerOptions, http};
 use serde_json::{Value, json};
 use std::io::{Read, Write};

@@ -12,6 +12,8 @@
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
+mod isolate;
+
 use oxinfer::generate::TextLm;
 use oxinfer::inkling::{Inkling2Config, Inkling2Model, Inkling2Session, tiny};
 use oxinfer::model::Quant;

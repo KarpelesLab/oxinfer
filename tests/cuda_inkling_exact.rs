@@ -14,6 +14,8 @@
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
+mod isolate;
+
 use oxinfer::dspark::Target;
 use oxinfer::inkling::{Inkling2Config, Inkling2Model, tiny};
 use oxinfer::model::Quant;

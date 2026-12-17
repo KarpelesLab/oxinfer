@@ -1,4 +1,6 @@
 //! End-to-end CLI option combinations, on temporary local models and offline caches.
+mod isolate;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
