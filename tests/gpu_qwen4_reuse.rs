@@ -9,18 +9,27 @@
 //! first replies were decoded together (batched steps, which keep the states on a discrete
 //! card). Skipped without a GPU unless OXINFER_REQUIRE_CUDA=1.
 //!
-//! With the MTP layer the rounds are pinned. A decoder keeps its draft policy from one reply to
-//! the next (the length it drafts, the times and acceptances it measured), and the default
-//! verification (`fast_verify`) runs a round's tokens on the device's batched kernels, which on
-//! some devices round by the pass's length: Metal on any GPU but those of M1 to M3 and A14 to
-//! A17 takes the fast matvec at every length (`metal_decode::fv_m3_from`), the paravirtual GPU
-//! of CI's macOS virtual machines among them (`OXINFER_METAL_TUNE=m5` gives the same kernels on
-//! an M3). There a session that drafted 3 tokens in its first round and one that drafts 1 (the
-//! policy of the reply before) differ in rounding, with every state restored. So the layer
-//! runs once with `mtp_fixed` (every round drafts the same, fast verification) and once with
-//! `fast_verify=0` (the policy's lengths, on the kernels that give a row the same bits at any
-//! length). Conversations decoded together run plain steps, which the fast verification of a
-//! conversation alone does not round as: that part runs with `fast_verify=0` only.
+//! With the MTP layer, as the engine runs it by default on Metal: its rounds verified on the
+//! kernels that give a row the same bits at any length, whatever lengths the policy chooses.
+//! A decoder keeps its draft policy from one reply to the next (the length it drafts, the times
+//! and acceptances it measured), and fast verification (`fast_verify=1`) runs a round's tokens
+//! on the device's batched kernels, which on Metal are not the one-token kernels in rounding: a
+//! round without drafts is a one-token step, and on the GPUs of M1 to M3 and A14 to A17 a
+//! matrix takes the fast matvec from some number of tokens on only
+//! (`metal_decode::fv_m3_from`; the later GPUs, the paravirtual GPU of CI's macOS virtual
+//! machines among them, take it from two tokens on, and `OXINFER_METAL_TUNE=m5` gives the same
+//! kernels on an M3). There a session that drafted 3 tokens in its first round and one that
+//! drafts 1 (the policy of the reply before) differ in rounding, with every state restored,
+//! which is why an MTP layer's rounds are verified exactly unless asked otherwise on that
+//! device (`spec_cost::fast_verify_for`). So the layer runs with the defaults (Metal), with
+//! `fast_verify=0` (the same there, and CUDA's exact plans named), and on the fast kernels
+//! with `mtp_fixed` (every round drafts the same). Conversations decoded together run plain
+//! steps, which the fast verification of a conversation alone does not round as: that part
+//! does not run on the fast kernels.
+//!
+//! On a Mac whose GPU is of the first generations the test runs a second time in a process of
+//! its own with the kernels of the later ones (`OXINFER_METAL_TUNE=m5`), so that both classes'
+//! kernel choices are held to it where the machine can run both.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -115,6 +124,22 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
         eprintln!("no {device} device: skipped");
         return;
     };
+    // The later GPUs' kernels too, where this one is of the first generations.
+    let early = oxinfer::platform::detect()
+        .gpus
+        .iter()
+        .any(|g| g.kind == oxinfer::platform::GpuKind::Metal && oxinfer::gpu::metal_early_gpu(&g.name));
+    if cfg!(target_os = "macos") && early && std::env::var_os("OXINFER_METAL_TUNE").is_none() {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_qwen4_reply_does_not_depend_on_what_its_session_held", "--nocapture"])
+            .env("OXINFER_METAL_TUNE", "m5")
+            .status()
+            .unwrap();
+        assert!(
+            again.success(),
+            "with the kernels of the later GPUs (OXINFER_METAL_TUNE=m5): {again}"
+        );
+    }
     let dir = oxinfer::testdir::path("gpu-qwen4-reuse");
     let _ = std::fs::remove_dir_all(&dir);
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
@@ -122,19 +147,33 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
     // (The tiny model's tokens are bytes: chunks of 48 end passes inside a message too, and
     // with chunks of 20 every pass is under the 32 tokens the host used to read itself.)
     let plain: &[(&str, &str)] = &[("mtp", "0")];
-    let fixed: &[(&str, &str)] = &[("mtp", "1"), ("mtp_fixed", "1")];
+    let fixed: &[(&str, &str)] = &[("mtp", "1"), ("mtp_fixed", "1"), ("fast_verify", "1")];
     let exact: &[(&str, &str)] = &[("mtp", "1"), ("fast_verify", "0")];
-    for (with, keys, chunk) in [
+    // (The defaults: on Metal the layer's rounds are verified exactly. Not run on CUDA, whose
+    // multi-token steps are one-token steps in every case here.)
+    let default: &[(&str, &str)] = &[("mtp", "1")];
+    let lookup: &[(&str, &str)] = &[("mtp", "0"), ("lookup", "1")];
+    let mut cases = vec![
         ("", plain, "48"),
         ("", plain, "1024"),
-        (" with MTP in fixed rounds", fixed, "48"),
-        (" with MTP in fixed rounds", fixed, "1024"),
+        (" with MTP in fixed rounds on the fast kernels", fixed, "48"),
+        (" with MTP in fixed rounds on the fast kernels", fixed, "1024"),
         (" with MTP verified exactly", exact, "48"),
         (" with MTP verified exactly", exact, "1024"),
         ("", plain, "20"),
-        (" with MTP in fixed rounds", fixed, "20"),
+        (" with MTP in fixed rounds on the fast kernels", fixed, "20"),
         (" with MTP verified exactly", exact, "20"),
-    ] {
+    ];
+    if cfg!(target_os = "macos") {
+        cases.extend([
+            (" with MTP", default, "48"),
+            (" with MTP", default, "1024"),
+            (" with MTP", default, "20"),
+        ]);
+        // (Prompt lookup's own rounds, exact by default there too.)
+        cases.push((" with prompt lookup", lookup, "48"));
+    }
+    for (with, keys, chunk) in cases {
         let name = &format!("Qwen4{with}, chunks of {chunk}");
         // (`min`: `prompt_cut_min`; None is the default, every cut.)
         let load_with = |min: Option<&str>| {

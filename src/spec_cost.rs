@@ -58,6 +58,46 @@ impl VerifyBackend {
     }
 }
 
+/// A drafter, for [`fast_verify_for`].
+///
+/// A new drafter goes at the end: the value of a variant does not change between releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DraftSource {
+    /// A DSpark / DFlash draft model ([`crate::dspark`]).
+    Dspark,
+    /// The checkpoint's multi-token prediction layer ([`crate::qwen_mtp`]).
+    Mtp,
+    /// Prompt lookup on its own ([`crate::lookup::LookupRounds`]).
+    Lookup,
+}
+
+/// Whether the device's fast verification kernels are not its one-token kernels in rounding,
+/// so that a reply verified on them follows the lengths of its rounds: Metal's decode plans
+/// (`metal_fastv.metal`, and the one-token plan a round without drafts runs on). CUDA's
+/// multi-token steps are its one-token steps bit for bit unless `OXINFER_CUDA_MULTI_FAST=1`
+/// asks for the GEMMs, and the CPU's are within the decode kernels' token limit.
+pub fn fast_verify_rounds_by_length() -> bool {
+    crate::gpu::decode_enabled() && crate::gpu::active().is_some_and(|b| b.decodes() && b.name() == "metal")
+}
+
+/// Whether the rounds of `drafter` verify on the device's fast batched kernels
+/// ([`crate::dspark::DsparkOptions::fast_verify`]): with fast verification asked for or left
+/// at its default (`fast`), and either asked for every drafter (`all`) or a drafter whose
+/// rounds it pays for.
+///
+/// Where a fast round rounds by its length ([`fast_verify_rounds_by_length`]) a reply follows
+/// its rounds, and so what its session measured and decided for the replies before: fast
+/// verification is then the default only where exact verification costs much. Measured on an
+/// M3 Ultra (docs/performance.md, "What exact verification costs on Metal"): an MTP layer's
+/// rounds (at most 4 tokens by default) and prompt lookup's own cost nothing to 3% more on
+/// the exact kernels, and are verified on them unless `all`; a DSpark draft's blocks of 8
+/// tokens decode 14% to 17% slower there (22% to 44% on an M5 Max), below plain decoding,
+/// and keep the fast kernels.
+pub fn fast_verify_for(drafter: DraftSource, fast: bool, all: bool) -> bool {
+    fast && (all || drafter == DraftSource::Dspark || !fast_verify_rounds_by_length())
+}
+
 /// Prior cost of a verification pass of `t` tokens (`TABLE[t - 1]`, t = 1 to 16) as a multiple
 /// of a one-token step (see the module docs). Measured up to 8 tokens (the mean of Qwen3-8B
 /// Q4_K_M and Q8_0, whose own ratios differ by up to 1.6 times: Q4_K's exact multi-token rows

@@ -111,9 +111,12 @@ int64_t oxi_cache_remove(const char *cache_dir, const char *name);
  *                        estimate of being accepted is below C (default 0: off)
  *   draft_fixed=0|1      DSpark: always draft draft_tokens (default 0: the length, no draft
  *                        included, that measures fastest; fixed when the model streams)
- *   fast_verify=0|1      DSpark / MTP on the GPU: verify drafts with batched matrix kernels
- *                        (default 1: faster; logits then differ from plain decoding in rounding,
- *                        so greedy output can drift from plain greedy at near-ties; 0: exact,
+ *   fast_verify=auto|0|1 drafters on the GPU: verify drafts with batched matrix kernels (faster;
+ *                        logits then differ from plain decoding in rounding, so greedy output
+ *                        can drift from plain greedy at near-ties, and on Metal a reply follows
+ *                        the lengths of its rounds). Default auto: a DSpark draft's rounds; on
+ *                        Metal an MTP layer's rounds and prompt lookup's own are exact, which
+ *                        costs them nothing to 3%. 1: every drafter's rounds; 0: none (exact,
  *                        the plain greedy output token for token)
  *   fast_draft=0|1       DSpark on the GPU: run the draft's passes on the fast batched kernels
  *                        also with fast_verify=0 (default 1: drafts change in rounding only,

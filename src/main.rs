@@ -17,6 +17,7 @@ fn save_quantized(
 use oxinfer::generate::{self, Flow, SpecStats, TextStream};
 use oxinfer::model::{Model, Quant, Session};
 use oxinfer::sampler::Sampler;
+use oxinfer::spec_cost::DraftSource;
 use oxinfer::tokenizer::Tokenizer;
 use oxinfer::{config, drafter, platform, pool, prof, qwen, safetensors};
 use std::io::{BufRead, Read, Write};
@@ -123,6 +124,9 @@ struct Args {
     draft_device: Option<bool>,
     draft_conf_min: Option<f32>,
     fast_verify: bool,
+    /// `--fast-verify`: for every drafter, also those verified exactly by default
+    /// (`oxinfer::spec_cost::fast_verify_for`).
+    fast_verify_all: bool,
     fast_draft: bool,
     /// Prompt lookup: on/off (None: the default, `oxinfer::lookup::BY_DEFAULT`).
     lookup: Option<bool>,
@@ -395,10 +399,12 @@ fn usage() -> ! {
          \x20                      included, with the most expected tokens per second)\n\
          \x20 --spec-draft-conf-min C  DSpark: cut a block before the first draft whose confidence-head\n\
          \x20                      estimate of being accepted is below C (default 0: off)\n\
-         \x20 --exact-verify       DSpark / MTP: verify drafts with the one-token kernels, so greedy\n\
-         \x20                      output is the plain greedy output token for token (default: fast\n\
-         \x20                      batched matrix kernels on the GPU, whose logits differ from plain\n\
-         \x20                      decoding in rounding; --fast-verify asks for them explicitly)\n\
+         \x20 --exact-verify       DSpark / MTP / lookup: verify drafts with the one-token kernels, so\n\
+         \x20                      greedy output is the plain greedy output token for token (default:\n\
+         \x20                      a DSpark draft's rounds on the GPU's fast batched matrix kernels,\n\
+         \x20                      whose logits differ from plain decoding in rounding; on Metal an\n\
+         \x20                      MTP layer's rounds and prompt lookup's own are exact by default;\n\
+         \x20                      --fast-verify asks for the fast kernels for every drafter)\n\
          \x20 --exact-draft        DSpark: run the draft on the exact kernels too (default: its GPU\n\
          \x20                      passes on the fast batched kernels, also with --exact-verify; the\n\
          \x20                      output is the same, the drafts differ in rounding only)\n\
@@ -898,6 +904,7 @@ fn parse_args() -> Result<Args> {
         draft_device: None,
         draft_conf_min: None,
         fast_verify: true,
+        fast_verify_all: false,
         fast_draft: true,
         lookup: None,
         lookup_tokens: None,
@@ -1127,8 +1134,8 @@ fn parse_args() -> Result<Args> {
             "--spec-draft-p-min" | "--draft-p-min" => a.draft_p_min = Some(val()?.parse()?),
             "--spec-draft-conf-min" | "--draft-conf-min" => a.draft_conf_min = Some(val()?.parse()?),
             "--spec-draft-fixed" => a.mtp_fixed = true,
-            "--fast-verify" => a.fast_verify = true,
-            "--exact-verify" => a.fast_verify = false,
+            "--fast-verify" => (a.fast_verify, a.fast_verify_all) = (true, true),
+            "--exact-verify" => (a.fast_verify, a.fast_verify_all) = (false, false),
             "--exact-draft" => a.fast_draft = false,
             "--fast-draft" => a.fast_draft = true,
             "--prefill-gemm" => oxinfer::kernels::set_prefill_gemm(val()?.parse()?),
@@ -2252,6 +2259,7 @@ fn run_session(args: &Args) -> Result<()> {
     opts.draft_device = args.draft_device;
     opts.draft_conf_min = args.draft_conf_min;
     opts.fast_verify = args.fast_verify;
+    opts.fast_verify_all = args.fast_verify_all;
     opts.fast_draft = args.fast_draft;
     opts.mtp = args.mtp;
     opts.mtp_fixed = args.mtp_fixed;
@@ -2572,7 +2580,7 @@ fn run_decide(args: &Args) -> Result<()> {
 }
 
 fn run(mut args: Args) -> Result<()> {
-    *LOOKUP.lock().unwrap() = make_lookup(&args, &[]);
+    *LOOKUP.lock().unwrap() = make_lookup(&args, &[], DraftSource::Lookup);
     *NGRAM.lock().unwrap() = (args.no_repeat_ngram, Vec::new());
     // ANEMLL models (meta.yaml + compiled Core ML parts) run on Core ML, not on our kernels.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
@@ -2608,6 +2616,9 @@ fn run(mut args: Args) -> Result<()> {
         args.device = platform::DevicePref::Cpu;
     }
     let gpu = oxinfer::gpu::init(plat, args.device)?;
+    // (Again now that the device is known: how lookup's rounds are verified and what they are
+    // expected to cost follow from where they run.)
+    *LOOKUP.lock().unwrap() = make_lookup(&args, &[], DraftSource::Lookup);
     match gpu {
         Some(b) if b.decodes() && oxinfer::gpu::decode_enabled() => eprintln!(
             "[device: {} (prefill matmuls and, where supported, whole decode steps on the GPU)]",
@@ -4581,8 +4592,15 @@ fn ngram_end(sampler: &mut Sampler, tokens: &[u32]) {
     }
 }
 
-/// The prompt-lookup drafter the options ask for.
-fn make_lookup(args: &Args, stop: &[u32]) -> Option<oxinfer::lookup::Lookup> {
+/// Whether the rounds of `drafter` verify on the fast kernels (`--exact-verify`,
+/// `--fast-verify`, or the drafter's default where the run decodes).
+fn fast_verify_of(args: &Args, drafter: DraftSource) -> bool {
+    oxinfer::spec_cost::fast_verify_for(drafter, args.fast_verify, args.fast_verify_all)
+}
+
+/// The prompt-lookup drafter the options ask for, for rounds of its own (`DraftSource::Lookup`)
+/// or inside the rounds of another drafter's decoder, which are verified as that drafter's.
+fn make_lookup(args: &Args, stop: &[u32], rounds: DraftSource) -> Option<oxinfer::lookup::Lookup> {
     args.lookup.unwrap_or(oxinfer::lookup::BY_DEFAULT).then(|| {
         oxinfer::lookup::Lookup::new({
             let mut v = oxinfer::lookup::LookupOptions::default();
@@ -4590,7 +4608,7 @@ fn make_lookup(args: &Args, stop: &[u32]) -> Option<oxinfer::lookup::Lookup> {
             v.min_match = args.lookup_min_match.unwrap_or(2);
             v.memory = args.lookup_memory;
             v.cost_aware = !args.lookup_fixed;
-            v.fast_verify = args.fast_verify;
+            v.fast_verify = fast_verify_of(args, rounds);
             v.stop = stop.to_vec();
             v
         })
@@ -4892,7 +4910,7 @@ fn run_qwen_mtp(
         v.cost_aware = !args.mtp_fixed && args.mtp_cost.unwrap_or(true);
         // Long drafts stay exact (the decode kernels are also faster than the GEMM at 8-15 tokens).
         v.exact = true;
-        v.fast_verify = args.fast_verify;
+        v.fast_verify = fast_verify_of(args, DraftSource::Mtp);
         v
     };
     eprintln!(
@@ -4916,7 +4934,7 @@ fn run_qwen_mtp(
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
         .with_min_p(args.min_p);
     let mut dec = MtpDecoder::new(model, mtp, opts);
-    dec.lookup = make_lookup(args, eos);
+    dec.lookup = make_lookup(args, eos, DraftSource::Mtp);
     if dec.opts.draft_tokens > oxinfer::qwen_mtp::max_exact_draft() {
         eprintln!(
             "[note: verifying more than {} drafts runs the prefill GEMM kernels, whose rounding differs from decoding: \
@@ -5113,7 +5131,7 @@ fn dspark_decoder<'m, M: oxinfer::dspark::Target<Sess: Clone>>(
     let mut opts = opts;
     opts.draft_tokens = opts.draft_tokens.min(draft.verify_cap().unwrap_or(usize::MAX));
     let mut dec = DsparkDecoder::new(model, draft, opts);
-    dec.lookup = make_lookup(args, eos);
+    dec.lookup = make_lookup(args, eos, DraftSource::Dspark);
     if let (Some(lk), Some(cap)) = (dec.lookup.as_mut(), draft.verify_cap()) {
         lk.opts.max_draft = lk.opts.max_draft.min(cap);
     }

@@ -70,6 +70,7 @@ use crate::raon::{RaonModel, RaonSession};
 use crate::ripple::{RippleModel, RippleSession};
 use crate::safetensors::ModelFiles;
 use crate::sampler::Sampler;
+use crate::spec_cost::DraftSource;
 use crate::tokenizer::Tokenizer;
 use crate::tools::{ToolCall, ToolResult, ToolSpec};
 use crate::{config, mm, pool};
@@ -175,7 +176,20 @@ pub struct EngineOptions {
     /// decoding's in rounding and greedy output may drift from plain greedy output at near-ties
     /// ([`crate::dspark::DsparkOptions::fast_verify`], [`crate::qwen_mtp::MtpOptions::fast_verify`]).
     /// Default true; false: verification reproduces plain decoding bit for bit. Key `fast_verify`.
+    ///
+    /// Left at its default, it holds for the drafters whose rounds it pays for
+    /// ([`crate::spec_cost::fast_verify_for`]): where a fast round rounds by its length (Metal),
+    /// an MTP layer's rounds and prompt lookup's own are verified exactly, which costs them
+    /// nothing to 3%, so that their replies are those of plain decoding whatever the session
+    /// held; a DSpark draft's rounds, which lose 14% to 44% without them, keep the fast
+    /// kernels. [`EngineOptions::fast_verify_all`] (the key `fast_verify=1`) asks for every
+    /// drafter's.
     pub fast_verify: bool,
+    /// With `fast_verify`: fast verification for every drafter, also those verified exactly
+    /// by default (see `fast_verify`). Default false. The key `fast_verify` sets both:
+    /// `fast_verify=1` every drafter's rounds on the fast kernels, `fast_verify=0` none,
+    /// `fast_verify=auto` the default.
+    pub fast_verify_all: bool,
     /// DSpark: run the draft's GPU passes on the fast batched kernels also when verification
     /// is exact ([`crate::dspark::DsparkOptions::fast_draft`]; the output is the same either
     /// way). Default true. Key `fast_draft`.
@@ -444,10 +458,11 @@ pub struct EngineOptions {
     /// others (an MTP head's on a model without recurrent layers) keep what they kept before:
     /// nothing of another prompt, all of their own conversation going on. [`Engine::send`]
     /// follows it too: the engine's own conversation going on is a prompt as any other.
-    /// (With a drafter under [`EngineOptions::fast_verify`] a reply also follows the lengths
-    /// of its rounds in rounding, on a device whose batched kernels round by a pass's length,
-    /// and a decoder keeps its draft policy from one reply to the next: `mtp_fixed` or
-    /// `fast_verify=0` for the bits of a session that held nothing.)
+    /// (A drafter's rounds verified on fast kernels, [`EngineOptions::fast_verify`], make a
+    /// reply follow the lengths of its rounds in rounding on a device whose batched kernels
+    /// round by a pass's length, and a decoder keeps its draft policy from one reply to the
+    /// next. By default that is a DSpark draft's rounds on Metal only: `fast_verify=0`, or
+    /// rounds of one length, for the bits of a session that held nothing there too.)
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
     /// Tokens a prompt has before its first cut: a place a prompt is cut at
@@ -641,6 +656,7 @@ impl Default for EngineOptions {
             draft_device: None,
             draft_conf_min: None,
             fast_verify: true,
+            fast_verify_all: false,
             fast_draft: true,
             cache_dir: None,
             stream: None,
@@ -864,7 +880,15 @@ impl EngineOptions {
             }
             "mtp_fixed" | "draft_fixed" => self.mtp_fixed = parse_bool(key, value)?,
             "mtp_cost" => self.mtp_cost = parse_bool(key, value)?,
-            "fast_verify" => self.fast_verify = parse_bool(key, value)?,
+            "fast_verify" => {
+                (self.fast_verify, self.fast_verify_all) = match value {
+                    "auto" => (true, false),
+                    _ => {
+                        let on = parse_bool(key, value)?;
+                        (on, on)
+                    }
+                }
+            }
             "fast_draft" => self.fast_draft = parse_bool(key, value)?,
             "draft" => self.draft = opt_str(value),
             "draft_tokens" => self.draft_tokens = parse_opt_usize(key, value)?,
@@ -2420,6 +2444,8 @@ fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions, arena: &Arena) -> 
         info.speculative,
         &opts.draft,
         &opts.mtp_from,
+        // (Not `fast_verify_all`: what a snapshot keeps under `prompt_reuse=exact` is prompt
+        // passes, which no round computed.)
         opts.fast_verify,
         opts.fast_draft,
         opts.draft_device,
@@ -3092,7 +3118,7 @@ impl Engine {
                             // passes are IO-bound: long drafts pay off there; keep them exact).
                             cost_aware: !opts.mtp_fixed && (opts.mtp_cost || stream.is_some()),
                             exact: stream.is_some(),
-                            fast_verify: opts.fast_verify,
+                            fast_verify: fast_verify_of(opts, DraftSource::Mtp),
                         };
                         Lm::QwenMtp {
                             dec: Box::new(MtpDecoder::new(model, m, mopts)),
@@ -3570,13 +3596,26 @@ impl Engine {
             stop
         };
         let mut lm = lm;
+        // (Lookup's drafts inside a decoder's rounds are verified as the decoder's own.)
+        let lookup_fast = fast_verify_of(
+            opts,
+            match &lm {
+                Lm::QwenMtp { .. } => DraftSource::Mtp,
+                Lm::Mistral4Dspark { .. }
+                | Lm::DeepSeek4Dspark { .. }
+                | Lm::Inkling2Dspark { .. }
+                | Lm::QwenDspark { .. }
+                | Lm::GemmaDspark { .. } => DraftSource::Dspark,
+                _ => DraftSource::Lookup,
+            },
+        );
         let mut lookup = opts.lookup.unwrap_or(crate::lookup::BY_DEFAULT).then(|| {
             crate::lookup::Lookup::new(crate::lookup::LookupOptions {
                 max_draft: opts.lookup_tokens.unwrap_or(crate::lookup::DEFAULT_MAX_DRAFT),
                 min_match: opts.lookup_min_match.unwrap_or(2),
                 memory: opts.lookup_memory,
                 cost_aware: !opts.lookup_fixed,
-                fast_verify: opts.fast_verify,
+                fast_verify: lookup_fast,
                 stop: stop.clone(),
             })
         });
@@ -6131,6 +6170,12 @@ pub fn resolve_model_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::
     resolve_model_for(spec, cache_dir, mmproj, crate::dspark::Fetch::Default)
 }
 
+/// Whether the rounds of `drafter` verify on the fast kernels under `opts`
+/// ([`crate::spec_cost::fast_verify_for`]; the backend has started).
+fn fast_verify_of(opts: &EngineOptions, drafter: DraftSource) -> bool {
+    crate::spec_cost::fast_verify_for(drafter, opts.fast_verify, opts.fast_verify_all)
+}
+
 /// Once the backend has started, for a load that fetched `model` with `fetched`: when the run
 /// does not decode where the fetch expected (the expected device failed to start and the run
 /// fell back to another), fetches again for where it does
@@ -6429,6 +6474,34 @@ mod tests {
     fn engine_is_send() {
         assert_send::<Engine>();
         assert_send::<CancelHandle>();
+    }
+
+    /// `fast_verify` left alone is the drafters' own default; `1` asks for every drafter's
+    /// rounds on the fast kernels, `0` for none, `auto` for the default again.
+    #[test]
+    fn fast_verify_key_has_three_states() {
+        use crate::spec_cost::{DraftSource, fast_verify_for};
+        let mut o = EngineOptions::default();
+        assert_eq!((o.fast_verify, o.fast_verify_all), (true, false));
+        o.set("fast_verify", "1").unwrap();
+        assert_eq!((o.fast_verify, o.fast_verify_all), (true, true));
+        for d in [DraftSource::Dspark, DraftSource::Mtp, DraftSource::Lookup] {
+            assert!(fast_verify_for(d, o.fast_verify, o.fast_verify_all));
+        }
+        o.set("fast_verify", "0").unwrap();
+        assert_eq!((o.fast_verify, o.fast_verify_all), (false, false));
+        for d in [DraftSource::Dspark, DraftSource::Mtp, DraftSource::Lookup] {
+            assert!(!fast_verify_for(d, o.fast_verify, o.fast_verify_all));
+        }
+        o.set("fast_verify", "auto").unwrap();
+        assert_eq!((o.fast_verify, o.fast_verify_all), (true, false));
+        // (A DSpark draft's rounds on every device; the others' where a fast round is a
+        // one-token step in rounding, which a device that is not Metal's is.)
+        assert!(fast_verify_for(DraftSource::Dspark, true, false));
+        let by_length = crate::spec_cost::fast_verify_rounds_by_length();
+        assert_eq!(fast_verify_for(DraftSource::Mtp, true, false), !by_length);
+        assert_eq!(fast_verify_for(DraftSource::Lookup, true, false), !by_length);
+        assert!(o.set("fast_verify", "sometimes").is_err());
     }
 
     #[test]

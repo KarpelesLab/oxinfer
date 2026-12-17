@@ -38,7 +38,7 @@ Useful flags:
 | `--spec-draft-fixed` | DSpark (Qwen, Gemma 4): always draft `--draft-tokens` instead of choosing each round's length by measured cost |
 | `--spec-draft-conf-min C` | DSpark: cut a block before the first draft whose confidence-head estimate is below C (default 0: off) |
 | `--spec-draft-p-min P` | DSpark: cut a block before the first draft the draft model gives less than probability P (default 0.85 when the model streams, else 0) |
-| `--exact-verify` | DSpark / MTP: verify with the one-token kernels, so greedy output is the plain greedy output token for token (default: fast batched matrix kernels on the GPU, whose logits differ from plain decoding in rounding; `--fast-verify` asks for them explicitly), see [fast verification](qwen.md#fast-verification) |
+| `--exact-verify` | DSpark / MTP / prompt lookup: verify with the one-token kernels, so greedy output is the plain greedy output token for token (default: a DSpark draft's rounds on the GPU's fast batched matrix kernels, whose logits differ from plain decoding in rounding; on Metal an MTP layer's rounds and prompt lookup's own are exact by default; `--fast-verify` asks for the fast kernels for every drafter), see [fast verification](qwen.md#fast-verification) |
 | `--mtp` | Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token-prediction layer (greedy and sampled) |
 | `--mtp-fixed` | with `--mtp`, always draft `--draft-tokens` instead of adapting between 1 and N |
 | `--mtp-from DIR` | `--mtp` with the MTP weights taken from another checkpoint (e.g. the original of a converted copy) |
