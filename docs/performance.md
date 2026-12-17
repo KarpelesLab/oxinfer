@@ -9268,7 +9268,8 @@ V4 and V4.1, GLM-5, Mistral Large 4, Kimi, Raon, Nemotron and Longcat read it wi
 host's loop, which hands single matrix products to the backend from 32 rows on CUDA and 16
 on Metal. Left as it is.
 
-**A session that starts over.** `Engine::reset` made a new session. Traced on the Spark
+**A session that starts over.** A prompt that shared nothing with its session's began
+with `Engine::reset`, a new session. Traced on the Spark
 (Qwen4-35B-A3B UD-Q4_K_M, `prefix_check tokens=78`, `OXINFER_CUDA_DECODE_TRACE=1`): 12.7
 to 23.5 ms, of which the device's part was 2.4 ms to free its state and, at the next
 prompt's first pass, 3.3 to 3.8 ms for its 61 state buffers (66.2 MB) and 0.5 ms for the KV
@@ -9278,7 +9279,10 @@ unmapped there and mapped again, page by page, when the next prompt took its own
 the states alone left 7 to 10 ms. `QwenModel::renew_session` zeroes the states in place (in
 parallel, 0.3 to 1.0 ms), cuts the caches to nothing, keeps the device state and at most 3
 of the checkpoints' allocations for the next conversation's; an MTP decoder starts over
-around the same session. Starting over now takes 0.36 to 1.05 ms with and without the MTP
+around the same session. A prompt that shares nothing with its session's starts over this
+way (`Engine::start_over`); `Engine::reset`, which a pool also calls to let go of an idle
+session's caches, still makes a new session, so that the memory goes back. Starting over
+now takes 0.36 to 1.05 ms with and without the MTP
 layer, and a prompt of 78 tokens read from its start 120 to 121 ms for 128 to 130. What
 is cleared is what a conversation wrote: the states are written whole by any prompt, the
 caches are cut and not zeroed. A session whose caches hold room for more than 4096

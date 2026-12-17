@@ -101,14 +101,14 @@ fn main() -> Result<()> {
             let (mut lo, mut hi, mut fresh_lo, mut fresh_hi) = (f64::MAX, 0f64, f64::MAX, 0f64);
             let (mut line, mut bits, mut steps) = ((0, 0), usize::MAX, 0);
             for _ in 0..runs.max(1) {
-                e.reset();
+                e.start_over();
                 set(&mut e, reply, None);
                 let (r1, _) = timed(&mut e, &turn1)?;
                 let mut turn2 = turn1.to_vec();
                 turn2.extend([Message::assistant(r1.text), Message::user(next)]);
                 set(&mut e, 12, Some(20));
                 let (r2, t2) = timed(&mut e, &turn2)?;
-                e.reset();
+                e.start_over();
                 let (r3, t3) = timed(&mut e, &turn2)?;
                 (lo, hi) = (lo.min(t2), hi.max(t2));
                 (fresh_lo, fresh_hi) = (fresh_lo.min(t3), fresh_hi.max(t3));

@@ -119,11 +119,11 @@ fn main() -> Result<()> {
     // The session holds the prompt and its reply: the prompt's last token is read again.
     let again = run(&mut e, ids)?;
     line("all", &again);
-    // What starting over costs (`Engine::reset`), ms: the smallest and the largest.
+    // What starting over costs (`Engine::start_over`), ms: the smallest and the largest.
     let mut resets = (f64::MAX, 0f64);
     let mut reset = |e: &mut Engine| {
         let t = std::time::Instant::now();
-        e.reset();
+        e.start_over();
         let ms = t.elapsed().as_secs_f64() * 1e3;
         resets = (resets.0.min(ms), resets.1.max(ms));
     };

@@ -614,7 +614,7 @@ impl Engine {
         if self.iv.spec.is_some() {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
-            self.reset();
+            self.start_over();
             let reply = self.turn_prepared(ids, media, think)?.finish(self, on_delta)?;
             self.turns = turns;
             self.reminded = reminded;
@@ -754,7 +754,8 @@ impl Engine {
         }
         if skip == 0 {
             self.flush_prompt_cache_logged();
-            self.reset();
+            // (In the session's buffers: the prompt follows.)
+            self.start_over();
         }
         // (The cuts from where the cache ends: its last pass ended there, or it is empty.)
         // (A session's conversation going on after its replies: its passes from here on are not
