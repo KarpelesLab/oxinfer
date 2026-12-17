@@ -9768,7 +9768,12 @@ impl MetalPlan<'_> {
                     (pipe, grp) = attn_narrow(r.pipe, grp, &r.narrow, n);
                     let mut rp = r.p;
                     rp.pos = pos as u32;
-                    e.bytes_slice(&cs[r.cs..r.cs + 2 * rp.half_rot as usize], 7);
+                    // (Without rotated dimensions the table is empty and the kernel reads
+                    // none of it: a word of zeros then, a declared buffer must be bound.)
+                    match &cs[r.cs..r.cs + 2 * rp.half_rot as usize] {
+                        [] => e.bytes(&0u32, 7),
+                        table => e.bytes_slice(table, 7),
+                    }
                     e.bytes(&rp, 8);
                     e.buf(consts, r.qn.unwrap_or(0), 9);
                     e.buf(consts, r.kn.unwrap_or(0), 10);
@@ -10201,6 +10206,10 @@ impl MetalPlan<'_> {
                 e.bytes(&p, 6);
                 e.buf(arena, cs + j * 2 * p.half_rot as usize * 4, 7);
                 e.bytes(&[sq, so, 2 * p.half_rot, 0u32], 8);
+                // (No half rows from a row's step, `_p[0]` 0; the two buffers the kernel
+                // declares for them are bound all the same, as in the multi-token pass.)
+                e.buf(arena, 0, 9);
+                e.buf(arena, 0, 10);
                 e.dispatch(((p.nh + 2 * p.nkv) as usize, 1), p.hd as usize);
             }
             MOp::Attn {

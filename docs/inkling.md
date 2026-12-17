@@ -1205,6 +1205,17 @@ window, f32 and f16 caches, changing sets), and on AD-Q4_K `INKLING2_BENCH_CHECK
 inkling2_bench --cpu -b 2,4,7,8`: 0 of 42 / 84 / 147 / 168 rows differ.
 `OXINFER_INKLING_HOST_ROWS=0` runs every session's pass alone as before; streamed weights do.
 
+The 7 was not raised to 15 when Qwen4's was (December 18): Qwen4's 8 to 15 rows keep their
+one-token steps' bits once the decode kernels' limit is raised for the pass
+(`kernels::decode_max_scope`) because all its large matrices are int8 there. Tried the same
+way on the tiny Inkling-2 (the scope, and the message gates' rows following it), every row
+of a pass of 8, 9, 12 and 15 has other bits than its one-token step, up to 5.5e-5 in the
+logits, with Q8, Q4 and bf16 weights alike, and 5 and 7 rows none: the matrices this model
+keeps in floats in every quantization take the prompt's GEMM from 8 tokens whatever that
+limit is, as bf16 rows do in the Qwen families (which stay at 7 too). A reply that depended
+on how many requests ran beside it is not worth one pass in place of two, so 8 sessions stay
+two passes of 4.
+
 The numbers (M3 Ultra, 32 threads): a pass of 4 tokens of one session, the stand-in measured
 first, took 97.8 ms for 34.9 ms a token (55.4 at 2, 202.8 at 8). The rows built: 2 / 4 / 8
 rows 57.3 to 57.8 / 103.6 to 105.3 / 206.3 to 209.4 ms a step (34.6 to 34.9 / 38.0 to 38.6 /

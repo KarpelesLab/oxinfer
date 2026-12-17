@@ -136,6 +136,17 @@ fn families(base: &Path) -> Vec<Family> {
     );
     deepseek4::tiny::write_chat_vision(&dir("deepseek41-vision"), over).unwrap();
     add("deepseek41-vision", &[("draft", "none".into())], &[], true);
+    // (Nemotron-H at the sizes the device's kernels take, in bf16 as the release.)
+    oxinfer::nemotron::tiny::write_engine_model(
+        &dir("nemotron"),
+        serde_json::json!({
+            "torch_dtype": "bfloat16",
+            "hidden_size": 128, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+            "mamba_num_heads": 4, "mamba_head_dim": 64, "n_groups": 2, "ssm_state_size": 64,
+            "intermediate_size": 128, "moe_intermediate_size": 64, "moe_shared_expert_intermediate_size": 64,
+        }),
+    );
+    add("nemotron", &[], &["rows"], false);
     mistral4::tiny::write_tiny(&dir("mistral"), serde_json::json!({})).unwrap();
     add("mistral", &[], &[], false);
     out
@@ -327,5 +338,82 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
         probe::failed_passes(&format!("{name}, {ROWS} conversations together"), &mut rows, 24, Some(&valid));
     }
     assert!(!oxinfer::gpu::distrusted());
+    if only.is_none() {
+        generic_attention();
+    }
     std::fs::remove_dir_all(&base).ok();
+}
+
+/// What the picture, audio and video models (and a prompt's attention of the families without
+/// a decode plan) run on Metal: the backend's own products, no plan and no session. Sound,
+/// the device's attention is the definition's; with a command buffer failed it says that it
+/// computed nothing (the caller then computes on the CPU: nothing is kept on the device
+/// between two such calls, so there is no state to be left half written); and the injected
+/// wrong device reaches it. Nothing compares these models' outputs at load: they have no
+/// logits, and what a wrong device gives is a picture or a sound to look at or listen to.
+fn generic_attention() {
+    let be = oxinfer::gpu::active().expect("Metal");
+    let (tq, tk, heads, dh) = (96usize, 96usize, 2usize, 64usize);
+    let d = heads * dh;
+    let gen_ = |n: usize, salt: u32| -> Vec<f32> {
+        (0..n as u32)
+            .map(|i| ((i.wrapping_mul(2654435761).wrapping_add(salt * 977) >> 8) % 2001) as f32 / 1000.0 - 1.0)
+            .collect()
+    };
+    let (q, k, v) = (gen_(tq * d, 1), gen_(tk * d, 2), gen_(tk * d, 3));
+    let mut want = vec![0f32; tq * d];
+    for h in 0..heads {
+        for i in 0..tq {
+            let qi = &q[i * d + h * dh..][..dh];
+            let s: Vec<f64> = (0..tk)
+                .map(|j| {
+                    qi.iter()
+                        .zip(&k[j * d + h * dh..][..dh])
+                        .map(|(a, b)| *a as f64 * *b as f64)
+                        .sum::<f64>()
+                        / (dh as f64).sqrt()
+                })
+                .collect();
+            let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let z: f64 = s.iter().map(|x| (x - m).exp()).sum();
+            for c in 0..dh {
+                want[i * d + h * dh + c] = (0..tk).map(|j| (s[j] - m).exp() / z * v[j * d + h * dh + c] as f64).sum::<f64>() as f32;
+            }
+        }
+    }
+    let far = |a: &[f32]| a.iter().zip(&want).fold(0f32, |w, (x, y)| w.max((x - y).abs()));
+    let mut out = vec![0f32; tq * d];
+    oxinfer::gpu::inject_failures(&[usize::MAX]);
+    assert!(
+        be.attention(&q, &k, &v, tq, tk, heads, dh, false, &mut out),
+        "the device's attention"
+    );
+    let buffers = oxinfer::gpu::metal_waits();
+    let sound = far(&out);
+    assert!(
+        sound < 2e-3 && buffers > 0,
+        "sound: {sound:.1e} from the definition, {buffers} command buffers"
+    );
+    // A failed command buffer: nothing computed, said so.
+    for n in 1..=buffers {
+        oxinfer::gpu::inject_failures(&[n]);
+        let mut o = vec![0f32; tq * d];
+        let ok = be.attention(&q, &k, &v, tq, tk, heads, dh, false, &mut o);
+        oxinfer::gpu::inject_failures(&[]);
+        assert!(!ok, "command buffer {n} of {buffers} failed and the attention says it computed");
+    }
+    // A device that computes something else.
+    oxinfer::gpu::inject_wrong(true);
+    let mut o = vec![0f32; tq * d];
+    let ok = be.attention(&q, &k, &v, tq, tk, heads, dh, false, &mut o);
+    oxinfer::gpu::inject_wrong(false);
+    assert!(
+        ok && far(&o) > 0.5,
+        "the injected wrong device does not reach the attention: {:.1e}",
+        far(&o)
+    );
+    eprintln!(
+        "[the backend's attention ({tq} x {tk}, {heads} heads of {dh}): {sound:.1e} from the definition in {buffers} command buffers; each failed: nothing computed; wrong device: {:.1e}]",
+        far(&o)
+    );
 }

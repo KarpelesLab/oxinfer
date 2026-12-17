@@ -2212,6 +2212,15 @@ fn short_conv_each(taps: &[f32], sess: &mut [&mut Inkling2Session], slot: usize,
 /// Most sessions of one pass of rows on the CPU (`Inkling2Model::forward_host_rows`): passes of
 /// up to 7 tokens have the one-token steps' bits on the decode kernels of every weight kind
 /// (`long_passes_match_one_token_steps_cpu`).
+///
+/// Not raised to 15 as Qwen4's rows were (`kernels::decode_max_scope`, which keeps the int8
+/// matrices of 8 to 15 columns on the decode kernels): tried in December 2026 on the tiny model
+/// with the scope and with the message gates' rows following it, every row of a pass of 8, 9,
+/// 12 and 15 was other bits than its one-token step, by up to 5.5e-5 in the logits, with Q8, Q4
+/// and bf16 weights alike. The matrices the model keeps in floats in every quantization take
+/// the prompt's GEMM from 8 tokens whatever the limit (`kernels::matmul_multi_post`), as the
+/// bf16 rows of the Qwen families do, which stay at 7 too. More than 7 sessions are passes of
+/// even sizes (8 as 4 and 4).
 const HOST_ROWS: usize = 7;
 
 /// The attention residual: for each of the `nq` queries (`[nq, h]`) and each token, the softmax

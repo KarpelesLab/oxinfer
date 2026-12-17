@@ -177,7 +177,23 @@ CPU's, in nats). Above 0.25 nats, or with a value that is not a number, the devi
 of use for the whole process: every model computes on the CPU from then on, the reason is
 printed as a `WARNING` line and kept (`GET /health` answers `"degraded": true` with it under
 `"warnings"`, the Status view shows it, `oxi_warnings` returns it), and the model's device reads
-`cpu (metal failed its self-check)`. Slow and right rather than fast and wrong.
+`cpu (metal failed its self-check)` in `/v1/models`, `/api/web/status` and what a cluster's
+peers are told (it read `metal` until December 18, whatever had happened since the load).
+Slow and right rather than fast and wrong.
+
+On Metal the check then runs the two other ways a reply's tokens are computed, where the
+model has them, as long as 0.5 s of the load has not gone into it:
+
+- **a chain**: a few greedy steps queued ahead in one submission (`gpu_chain`: the argmax on
+  the device), compared with the device's own one-token steps from the same state. The same
+  tokens and the same distributions within the tolerance; the CPU is not the reference here,
+  because two sound computations may part at a near tie and the chain goes on from its own
+  token;
+- **rows**: one step of two conversations decoded together, as the server's batched requests
+  are, each row against the CPU's step of that conversation.
+
+`OXINFER_GPU_CHECK_EXTRAS=0` leaves both out, `1` runs them whatever the time taken. The load
+stops at the first pass that differs; `oxinfer doctor` goes on and prints all of them.
 
 What rounding alone gives, device against CPU, on the M3 Ultra (`oxinfer doctor`, below; the
 largest of 8 positions, a 13-token and a 611-token prompt):
@@ -203,6 +219,76 @@ start-up that the first prompt would have paid anyway (that prompt's 96 tokens t
 in place of 0.35 s). It runs by default on Metal and on CUDA (below); on Vulkan it runs when
 asked for.
 
+#### Every family on Metal (December 18)
+
+The injected wrong device reached the Qwen graph's decode plans and nothing else: Inkling-2's
+engine, its drafter's, DeepSeek V4.1's plans, the LookAtMyQuant packs' expert sums, the
+chains, the batched rows, the prompt attention of the generic plan and the drafters' small
+products all computed as a sound device under `OXINFER_METAL_WRONG=1`. `OXINFER_METAL_WRONG=1
+oxinfer doctor` on Inkling-2 Mini therefore said that the device agreed: the switch did
+nothing there, the comparison itself was real. One switch now reaches every Metal pass that
+hands hidden states, logits or tokens back to the host, and `OXINFER_METAL_FAIL_AT` every
+command buffer the host waits for.
+
+With that, per family, on tiny random models at the sizes the device's kernels take
+(`tests/metal_families.rs`, one test on a Mac; `lamq::tests::metal_family_lamq` for the
+packs): which passes of the load's check run on the device, whether a fault in that kind of
+pass alone is caught, and what the model does then.
+
+| Family (tiny model) | passes of the check on the device | each kind wrong alone, nats | then |
+|---|---|---|---|
+| Qwen3.5 / 3.8 (Gated DeltaNet), also with its MTP layer and with a DSpark draft | prompt, steps, chain, rows | 0.43 to 0.84, caught | the CPU's logits bit for bit |
+| Qwen3.5 with experts | prompt, steps, rows | caught | the same |
+| Qwen4 | prompt, steps, rows (no chain on Qwen4) | 0.65 to 0.79, caught | the same |
+| Qwen3, Llama (the generic plan) | prompt, steps, chain, rows | 17 to 95, caught | the same |
+| Gemma (CellGemma's graph) | prompt, steps, chain, rows | caught | the same |
+| Inkling-2, also with its MTP layer | prompt, steps, chain, rows | 3.8 to 7.2, caught | the CPU's logits within rounding: the caches a Metal load chose in half precision stay so |
+| DeepSeek V4.1, also with a DSpark draft and with the vision tower | prompt, steps, rows | 6.8 to 42, caught | the CPU's logits bit for bit |
+| Nemotron-H | prompt, steps, rows | 51.9 to 52.5, caught | the same |
+| LookAtMyQuant pack (Qwen4) | prompt (the experts' sums), steps, rows | steps 1.09, rows 0.95, caught; the prompt's sums alone 0.05 on the tiny pack, 9.9 on the real one | the same |
+| Mistral Large 4 | none: no decode plan on Metal, and a short prompt's attention stays on the CPU | nothing to compare | |
+| Inkling-2 with a picture, tiny | none at these sizes | | |
+
+The tiny models' distributions are flat, hence figures under 1 nat for a whole pass reversed;
+the real ones (M3 Ultra, files from the machine's cache, `oxinfer doctor` sound and with
+`OXINFER_METAL_WRONG=1`, the largest and the smallest of the positions of each kind):
+
+| Model | sound: prompt / step / chain / rows | injected: prompt / step / chain / rows |
+|---|---|---|
+| Inkling-2-Mini AD-Q4_K | 0.00037 / 0.00178 / 0.00000 / 0.00000 | 25.7-55.1 / 80.4-106.7 / 41.2-109.9 / 69.8-83.0 |
+| CellGemma E4B (safetensors), with `<bos>` | 0.00001 / 0.00001 / 0.00000 / 0.00000 | 37.6-45.7 / 130.6-202.1 / 172.9-210.4 / 111.7-215.2 |
+| Qwen3-8B Q4_K_M | 0.00022 / 0.00063 / 0.00000 / 0.00638 | 36.6-41.3 / 86.7-114.2 / 52.5-130.2 / 36.4-68.3 |
+| Qwen4-35B-A3B UD-Q4_K_M (unsloth) | 0.00014 / 0.00052 / none / 0.00000 | 50.3-62.2 / 78.2-110.6 / none / 52.3-67.1 |
+| Qwen4-35B-A3B IQ2_S (ISTA-DASLab) | at most 0.00171 | 50 to 104 |
+| Qwen4-35B-A3B LookAtMyQuant 3.5 | 0.00000 at every position | 9.9-11.6 / 14.4-75.5 / none / 49.0-68.3 |
+
+These are the first comparisons of Inkling-2 and of a Gemma model on Metal that compare the
+device with the CPU (see below), and CellGemma's first with its `<bos>`. With the fault
+injected each of these loads says `device: cpu (the GPU failed its self-check)` and answers
+in language (Inkling-2 Mini 35 tok/s in place of 88, Qwen4 34 in place of 88, CellGemma 25
+in place of 58 to 69); with the check off the same runs print text that is not language.
+There is no Qwen3.5 or 3.8 file on that machine: the tiny model stands for the family on
+Metal.
+
+What the check costs at load, whole `oxinfer -p "Name three colors." --max-tokens 24 --temp 0`
+runs, twice each (the check's own time in brackets):
+
+| Model | check off | three positions | with the chain and the rows (the default) | and a 64-token prompt pass |
+|---|---|---|---|---|
+| Inkling-2-Mini AD-Q4_K | 1.96-1.97 s | 2.42-2.44 (0.48) | 2.71-2.74 (0.78-0.80) | 3.70-3.72 (1.77) |
+| CellGemma E4B | 1.67 | 1.97-1.98 (0.42-0.43) | 2.31-2.32 (0.72-0.73) | 2.70-2.71 (1.12) |
+| Qwen3-8B Q4_K_M | 0.71 | 0.92-0.93 (0.26) | 1.13 (0.46-0.47) | 1.46 (0.79) |
+| Qwen4-35B-A3B UD-Q4_K_M | 0.91-0.93 | 1.31-1.32 (0.58-0.59) | 1.41-1.42 (0.70) | 1.94-1.96 (1.21-1.23) |
+| Qwen4-35B-A3B LookAtMyQuant 3.5 | 2.43-2.63 | 3.32-3.35 (0.96) | 3.62-3.63 (1.24-1.25) | 5.18-5.21 (2.78-2.79) |
+
+The chain and the rows add 0.10 to 0.34 s to a load. **A prompt pass of 64 tokens is not in
+the load's check**: it adds 0.33 to 1.55 s more (32 tokens 0.21 to 0.66 s, 128 tokens 0.57 to
+1.39 s, measured per model), nearly all of it the CPU's half of the comparison (Qwen4: 0.07 s
+on the device, 0.46 s on the CPU), which is over the 0.3 s a load can give to it. The check
+for the prompt kernels of long prompts is `oxinfer doctor` (a 611-token prompt; sound
+devices 0.00000 to 0.00007 nats on that pass on these five models), and
+`OXINFER_GPU_CHECK_PREFILL=N` adds a pass of N tokens to a load for whoever wants it there.
+
 | `OXINFER_GPU_CHECK` | |
 |---|---|
 | unset | on for Metal and CUDA, off elsewhere |
@@ -210,12 +296,27 @@ asked for.
 | `warn` | on; a disagreement is recorded as a warning and the device stays in use |
 | `0` | off |
 
-`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found. A check that is
-left out on CUDA, or that compared nothing, says so and why in one line on stderr without it
-(below). Limits: the check is three positions of one short prompt. It does not run the
-prefill kernels of long prompts (256 tokens and more: `oxinfer doctor` does), it does not run
-when the model has no logits to read (Amazon Ergo, Unlimited-OCR, Core ML), and a fault that
-only shows under memory pressure or after minutes of use passes it.
+`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found, with the time and
+the number of device passes of each kind. A check that is left out on CUDA, or that compared
+nothing, says so and why in one line on stderr without it (below). Limits: the check
+is a few positions of one short prompt. It does not run the prefill kernels of long prompts
+(`oxinfer doctor` does; see the costs above), it does not run when the model has no logits to
+read (Amazon Ergo, Unlimited-OCR, Core ML), it compares nothing for a model whose passes the
+device does not run at that length (Mistral Large 4 on Metal), and a fault that only shows
+under memory pressure or after minutes of use passes it.
+
+**Pictures, sound and video.** The image, audio and video models (SD, FLUX, the DiTs, Whisper
+and the other encoders, the vision towers of the chat models) run on Metal through the
+backend's own products (matmul, attention, convolutions, norms), not through a decode plan.
+They have no check at load and none is planned: there are no logits to compare, a reference
+on the CPU costs a denoising step or an encoder pass (seconds to minutes), and each model's
+page gives the device's distance from the CPU measured once (`OXINFER_GPU_CHECK=1` on those
+models recomputes every device op on the CPU and prints the worst). A device taken out of
+use by a language model's check is out of use for them too. A failed command buffer there
+loses nothing: those products keep no state on the device between two calls, they say that
+they computed nothing and the caller computes on the CPU (`tests/metal_families.rs`: the
+attention with each of its command buffers failed, and with the wrong device, which the
+switch reaches too).
 
 #### On CUDA
 
@@ -328,9 +429,9 @@ passes were the CPU's (`gpu::on_cpu`), so the reference ran on the device too, a
 that failed another model's check kept computing them. Both now go to the CPU there (the
 injected fault was 0.00000 nats on Inkling-2 before, 28.3 now; `oxinfer doctor` printed
 0.00000 at every position of Gemma 4 26B-A4B with the fault's 26 to 49 nats to find). The
-0.0000 of Inkling-2-Mini and CellGemma in the Metal table above are such comparisons: those
-two rows have not been measured again on a Mac, and neither has the Metal check on a Gemma
-model now that it compares something.
+0.0000 of Inkling-2-Mini and CellGemma in the first Metal table above were such comparisons;
+measured again on the Mac on December 18 with the comparison real, they are 0.00178 and
+0.00001 ([every family on Metal](#every-family-on-metal-december-18)).
 
 With the comparison real, Gemma needed its `<bos>`: the check's sentence was fed without it,
 and Gemma 4 26B-A4B is then far outside its training from the first token, with flat
@@ -435,9 +536,69 @@ Max with 64 GB (v0.0.40) was not reproduced here on any of v0.0.40, v0.0.41 and 
 produced such text, and a machine with less memory and a slower GPU is where a command buffer
 is likelier to fail. The warning now carries the system's reason when it does.
 
-Not covered: a chain of greedy steps queued ahead (`gpu_chain`) that fails keeps the behaviour
-it had; families outside the Qwen graph (Gemma, DeepSeek, GLM...) have no state the device
-updates in place, so their cut-back caches are all there is to restore.
+#### Every family: the clean reply or a named error (December 18)
+
+The rule: after a failed command buffer a turn ends with the reply a clean run gives, or with
+an error that says what happened. Never with text computed from a state that is part of one
+pass and part of another. `tests/metal_families.rs` fails every command buffer of a request in
+turn, then sets of several (three in a row, five spread, the last ones), on each family's tiny
+model: a 70-token prompt and 12 tokens of reply, a 40-token prompt, a picture where the model
+takes one, and three conversations decoded together as the server batches them. Each run must
+give the clean run's tokens with log-probabilities within 0.02 of it, or fail with the named
+error; a clean run after each must be the first clean run bit for bit. (A reply of other
+tokens passes only if a CPU that is given those tokens finds their log-probabilities as near
+its own as the clean reply's are: what a half-written state gives is 2.4 to 3.4 away on the
+model where this was tried.)
+
+| Family | what a failed buffer costs | of the sets failed (alone; three together) |
+|---|---|---|
+| Qwen4 | the pass again on the CPU from the session's tokens, then the device again | all recovered |
+| Qwen3, Llama, Gemma (no state updated in place) | the rows cut back, the pass on the CPU | all recovered (log-probabilities within 4e-6 to 3e-3) |
+| DeepSeek V4.1, with a DSpark draft, with a picture | the same; a failed draft pass is a round without a draft | all recovered (within 4e-5) |
+| LookAtMyQuant pack | the experts' sums on the CPU | all 36 recovered (within 5e-7) |
+| Inkling-2, with its MTP layer | a pass of up to 16 tokens runs again on the device, then on the CPU; a failed prompt pass of a session that held nothing starts over on the CPU | 41 of 41 and 15 of 15 recovered; three together 21 of 26, and 5 with other tokens at a near tie, each within 0.09 of the CPU's log-probabilities of its own tokens (a pass run again on the CPU rounds otherwise than the device); with MTP 35 of 35 and 16 of 16 |
+| Qwen3.5 / 3.8 | a prompt pass puts back the recurrent states it copied; a decode step needs a checkpoint of that position or the start of the conversation, else the request fails | 11 of 38 recovered, 27 the named error; three together 14 and 10 of 24; with the MTP layer 27 and 12 of 39; with a DSpark draft 37 and 6 of 43 (a failed draft or verification pass is a round without a draft) |
+| Nemotron-H | the same with its Mamba-2 states: put back for a prompt pass, the request fails for a decode step | 10 of 31 recovered, 21 the named error; three together 9 and 19 of 28 |
+
+The named error is a 500 with code `gpu_pass_failed` from the server (an error event on a
+stream) and the text `gpu: a pass failed on the device part of the way ...`; the library's
+call panics with that text, the pool resets the session, and the next request of the
+conversation starts from its prompt. Decoded together, the other conversations of the step
+fail with it too: the step's rows share its command buffers. Before, the Qwen3.5 case went on
+with a warning ("this conversation's replies may be wrong"), Inkling-2 and Nemotron-H went
+on without one, a failed chain panicked without a name, and a failed batched step said `a
+batched decode step failed` and no more.
+
+Why the recurrent families cannot always recover: the Gated DeltaNet and Mamba-2 states are
+updated in place on the device by the buffer that failed, a step keeps no copy of them (a
+copy a token would cost every token), and neither family keeps its tokens to run again as
+Qwen4 does. Inkling-2's device caches are rings indexed by position, so a short pass is
+simply written again; a long prompt pass overwrites ring rows of the positions before it,
+which is why only a fresh session can start over (a failed prompt pass of more than 64
+tokens in a conversation the session already holds is the named error).
+
+Two things seen while testing this, both on tiny random models only and neither a fault of
+the failure path: Inkling-2's tiny model routes some prompts to other experts on the device's
+prompt kernels than on the CPU (a reply then 0.3 to 2.6 from the CPU's log-probabilities for
+prompts of 64 tokens and more, 0.000 to 0.004 for shorter ones; the real model is within
+0.00178 nats at every position `oxinfer doctor` compares, its 611-token prompt included), so
+the test chooses prompts whose clean reply is the CPU's; and its CPU with half-precision
+caches parts from its CPU with f32 caches at the third token, where Inkling-2 Mini gives the
+same 80 tokens with both, so the test's failure part runs with `kv_cache=f32`.
+
+**The validation layer.** With `MTL_DEBUG_LAYER=1` (Metal's API validation) the Metal tests
+gave two errors, both a buffer a kernel declares and does not read in that case, left
+unbound: the multi-token RoPE kernel (`dec_qk_rope_t`: the two buffers for the half rows a
+prefill plan writes beside the f32 cache, when the plan writes none and in a batched row's
+step; 1865 messages in the part of the run looked at) and the one-token attention with the
+rotation folded in (`dec_attnr_*`: its table of cosines and sines when no dimension is
+rotated, 289 messages). Both are bound now, to the arena and to a word of zeros (this is
+what an older note called "dummy buffers for the `dec_qk_rope_t` validation messages").
+Twelve test binaries (`metal_families`, `qwen4_metal*`, `gpu_chain`, `gpu_qwen4_reuse`,
+`gpu_draft_plain_bits`, `gpu_nemotron_short`, `inkling_exact_metal`, `inkling_draft_metal`,
+`deepseek41_dspark_metal`, `metal_split_attention`) then pass under the layer without a
+message. Its warnings (redundant bindings, an encoder ended without work: 748 of those) are
+not errors and were left.
 
 ### Switches for reproducing another machine
 
@@ -450,8 +611,8 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_MAX_BUFFER_GB=N` | a buffer above N GiB is refused, as a device refuses one above its `maxBufferLength` (58.3 GiB on the 96 GB M3 Ultra, about 0.6 of the memory). `OXINFER_METAL_WRAPS=1` prints the wrapped buffers of 256 MB and more: Qwen4-35B-A3B's largest is 0.39 GiB (weights are wrapped tensor by tensor) |
 | `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
-| `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers of decode passes are reported as failed though they ran |
-| `OXINFER_METAL_WRONG=1` | every decode pass returns wrong hidden states |
+| `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers the host waits for are reported as failed though they ran: every family's passes, the chains, the batched rows, the drafters' and the backend's own products |
+| `OXINFER_METAL_WRONG=1` | every pass on the device hands back wrong values (hidden states and logits reversed and four times too large, a chain's tokens changed) |
 | `OXINFER_METAL_PIPES=1` | prints each kernel's thread limits as its pipeline is made |
 | `OXINFER_GPU_PLAN_DEBUG=1` | prints why a pass was not taken by the device, and a failed buffer's error |
 

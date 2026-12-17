@@ -578,7 +578,7 @@ pub const PASS_LOST: &str = "gpu: a pass failed on the device part of the way";
 /// (recurrent states updated in place with no copy of them from before, a prompt pass longer
 /// than the positions the device's rings keep). The reply must not go on from a state that is
 /// part of one pass and part of another: an error the client can send again (the session
-/// starts over, [`crate::engine_pool`]) rather than text computed from it. Recorded as a
+/// starts over, [`crate::engine::PoolGuard`]) rather than text computed from it. Recorded as a
 /// degraded-mode warning too ([`warn`]).
 pub fn pass_lost(what: &str) -> ! {
     let msg = format!(

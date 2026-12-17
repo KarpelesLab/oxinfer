@@ -2484,8 +2484,11 @@ the model option `split=HOST:PORT` and an `oxinfer split-worker` on the other on
 described on the same page.
 
 A request whose model code panics (the other half of a split model gone, say) is answered with
-an error (a 502 `split_unavailable`, else a 500 `internal_error` with the panic's message; an
-error event on a stream) instead of a connection that closes.
+an error (a 502 `split_unavailable`, a 500 `gpu_pass_failed` when a pass failed on the GPU
+part of the way and the conversation's state on the device could not be put back
+([Metal failures](platforms.md#metal-failures): the next request starts the conversation
+from its prompt), else a 500 `internal_error` with the panic's message; an error event on a
+stream) instead of a connection that closes.
 
 ### Models on request
 
