@@ -1604,6 +1604,19 @@ unsafe impl Sync for CudaSlot {}
 
 impl Drop for CudaSlot {
     fn drop(&mut self) {
+        // (`OXINFER_CUDA_DECODE_TRACE`: what freeing it took.)
+        struct Timed(crate::clock::Instant);
+        impl Drop for Timed {
+            fn drop(&mut self) {
+                if trace() {
+                    eprintln!(
+                        "[cuda decode: a session's device state freed in {:.2} ms]",
+                        self.0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
+        }
+        let _timed = Timed(crate::clock::Instant::now());
         if !self.pend.is_empty() {
             settle_host();
         }
@@ -3601,7 +3614,15 @@ impl CudaPlan<'_> {
             };
             let mut cap = room;
             let (mut sizes, mut bytes) = size_of(cap);
+            let t0 = crate::clock::Instant::now();
             let mut arena = alloc(bytes);
+            if trace() {
+                eprintln!(
+                    "[cuda decode: KV copies for {cap} positions ({:.1} MB) made in {:.2} ms]",
+                    bytes as f64 / 1e6,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
             if arena.is_none() && cap > least {
                 cap = least;
                 (sizes, bytes) = size_of(cap);
@@ -3710,7 +3731,16 @@ impl CudaPlan<'_> {
         }
         let ms = slot.0.as_mut()?.downcast_mut::<CudaSlot>()?;
         if ms.states.len() != self.states.len() {
+            let t0 = crate::clock::Instant::now();
             ms.states = self.states.iter().map(|&n| (be.alloc_zeroed(n * 4).unwrap_or(0), n)).collect();
+            if trace() {
+                eprintln!(
+                    "[cuda decode: a session's {} state buffers ({:.1} MB) made in {:.2} ms]",
+                    self.states.len(),
+                    self.states.iter().sum::<usize>() as f64 * 4.0 / 1e6,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
         }
         if ms.states.iter().any(|&(p, _)| p == 0) {
             debug("no VRAM for the recurrent states");

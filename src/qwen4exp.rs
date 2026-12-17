@@ -400,7 +400,35 @@ pub struct ExpSession {
 }
 
 impl ExpSession {
-    /// Rewinds to `pos` tokens; `rec`: the span the last forward recorded.
+    /// Whether this session is one of `exp`'s (its layers' indexers and its n-gram block):
+    /// [`Self::start_over`] then gives [`Exp::new_session`]'s state.
+    pub(crate) fn renews(&self, exp: &Exp) -> bool {
+        let slots = exp.slot_layers();
+        self.idx.len() == slots.len()
+            && self
+                .idx
+                .iter()
+                .zip(&slots)
+                .all(|(c, &l)| c.is_some() == exp.layers[l].indexer.is_some())
+            && self.ple_layer == exp.ple.as_ref().map(|p| p.layer)
+            && self.ple_conv.len() == exp.ple.as_ref().map_or(0, |p| p.hist() * self.w)
+            && self.idx.iter().flatten().all(|c| c.kv.room() <= crate::qwen::QwenModel::RENEW_ROOM)
+    }
+
+    /// Back to a new session's state in this one's buffers, but for the n-gram conv state,
+    /// which the caller zeroes with the other recurrent states
+    /// ([`crate::qwen::QwenModel::renew_session`]).
+    pub(crate) fn start_over(&mut self) {
+        self.toks.clear();
+        self.ple_conv0.clear();
+        self.ple_rec.clear();
+        for c in self.idx.iter_mut().flatten() {
+            c.truncate(0, self.ratio);
+        }
+        self.last_wide.clear();
+        self.want_wide = false;
+    }
+
     /// Drops the n-gram contexts and indexer keys of positions from `pos` on.
     pub(crate) fn rewind_keys(&mut self, pos: usize) {
         self.toks.truncate(pos);

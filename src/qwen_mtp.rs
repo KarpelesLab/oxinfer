@@ -1208,12 +1208,6 @@ impl<'m> MtpDecoder<'m> {
         if opts.exact && opts.draft_tokens + 1 > crate::kernels::decode_max_tokens() {
             crate::kernels::set_decode_max_tokens(opts.draft_tokens + 1);
         }
-        let k_cur = if opts.adaptive || opts.cost_aware {
-            opts.draft_tokens.clamp(1, 3)
-        } else {
-            opts.draft_tokens
-        };
-        let prior = crate::spec_cost::CostPrior::detect(opts.fast_verify);
         Self {
             model,
             mtp,
@@ -1223,14 +1217,8 @@ impl<'m> MtpDecoder<'m> {
             pend_h: Vec::new(),
             pend_t: Vec::new(),
             next: None,
-            k_cur,
-            stats: MtpStats {
-                costs: DraftCosts {
-                    prior,
-                    ..DraftCosts::default()
-                },
-                ..MtpStats::default()
-            },
+            k_cur: Self::first_k(&opts),
+            stats: Self::first_stats(&opts),
             lookup: None,
             marks: Vec::new(),
             stale: None,
@@ -1250,6 +1238,59 @@ impl<'m> MtpDecoder<'m> {
     /// position it starts at.
     ///
     /// The layer needs the main model's hidden state of every position, which plain steps do
+    /// Starts over as [`Self::new`] with the decoder's own options does, the main session
+    /// renewed in its buffers ([`QwenModel::renew_session`]) instead of made anew: a new
+    /// conversation of the same engine. The lookup drafter is left to the caller.
+    pub fn start_over(&mut self) {
+        // (Every field named: one added later has to be given its new decoder's value here.)
+        let Self {
+            model,
+            mtp,
+            sess,
+            msess,
+            opts,
+            pend_h,
+            pend_t,
+            next,
+            k_cur,
+            stats,
+            lookup: _,
+            marks,
+            stale,
+            off,
+        } = self;
+        model.renew_session(sess);
+        *msess = mtp.new_session(&model.cfg);
+        pend_h.clear();
+        pend_t.clear();
+        *next = None;
+        *k_cur = Self::first_k(opts);
+        *stats = Self::first_stats(opts);
+        marks.clear();
+        *stale = None;
+        *off = false;
+    }
+
+    /// The draft length a decoder starts with.
+    fn first_k(opts: &MtpOptions) -> usize {
+        if opts.adaptive || opts.cost_aware {
+            opts.draft_tokens.clamp(1, 3)
+        } else {
+            opts.draft_tokens
+        }
+    }
+
+    /// The statistics a decoder starts with: nothing measured, the device's prior.
+    fn first_stats(opts: &MtpOptions) -> MtpStats {
+        MtpStats {
+            costs: DraftCosts {
+                prior: crate::spec_cost::CostPrior::detect(opts.fast_verify),
+                ..DraftCosts::default()
+            },
+            ..MtpStats::default()
+        }
+    }
+
     /// not give: the next prefill goes back to this position and runs the reply's tokens
     /// again (a session that can be cut back; one with recurrent layers or Qwen4-Exp's state
     /// through a checkpoint taken here, at most `max_cps` kept). A session that can do neither

@@ -116,6 +116,17 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) {
             let hs = m.prefill_hidden(&mut s, &pass, &[]);
             assert!(bits(&hs) == bits(&dev), "a pass of {n} tokens after going back to {head}");
             assert!(bits(&m.forward(&mut s, &[7])) == bits(&dev_next), "the step after it");
+            // And on that session started over in its own buffers and device state
+            // (`QwenModel::renew_session`, what `Engine::reset` does).
+            m.forward(&mut s, &[9]);
+            m.renew_session(&mut s);
+            m.prefill_hidden(&mut s, &toks(head, 1), &[]);
+            let hs = m.prefill_hidden(&mut s, &pass, &[]);
+            assert!(
+                bits(&hs) == bits(&dev),
+                "a pass of {n} tokens after {head} on a session started over"
+            );
+            assert!(bits(&m.forward(&mut s, &[7])) == bits(&dev_next), "the step after it");
         }
     }
 }

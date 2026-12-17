@@ -713,6 +713,9 @@ pub struct QwenSession {
     /// Checkpoints of earlier positions, lowest first ([`QwenSession::checkpoint`]; shared by
     /// the session's copies).
     pub(crate) checkpoints: Vec<std::sync::Arc<Checkpoint>>,
+    /// The allocations of the checkpoints a session that started over had
+    /// ([`QwenModel::renew_session`]), empty, for its next ones: at most [`Self::SPARE`].
+    spare: Vec<Vec<f32>>,
     /// The session's other half on a worker, when the model is the front of a split one
     /// ([`crate::split`]).
     pub(crate) split: Option<Box<crate::split::Sess>>,
@@ -743,6 +746,11 @@ pub struct Attend(pub Vec<Option<Vec<u32>>>);
 pub struct DeepStack(pub Vec<(usize, usize, Vec<f32>)>);
 
 impl QwenSession {
+    /// The checkpoints' allocations a session that starts over keeps for its next ones: as
+    /// many as a conversation's prompt takes ([`crate::engine::EngineOptions::prompt_checkpoints`]'
+    /// default and one).
+    const SPARE: usize = 3;
+
     /// Bytes of memory its caches hold: the KV caches (host and device copies), the recurrent
     /// states and what the last recording forward or multi-token GPU pass kept to rewind them.
     pub fn cache_bytes(&self) -> usize {
@@ -760,7 +768,8 @@ impl QwenSession {
             .chain(&self.gpu_snap.0)
             .map(|s| s.capacity() * 4)
             .sum();
-        kv + gdn + rec + snap + self.gpu.bytes()
+        let spare: usize = self.spare.iter().map(|s| s.capacity() * 4).sum();
+        kv + gdn + rec + snap + spare + self.gpu.bytes()
     }
 }
 
@@ -908,10 +917,16 @@ impl QwenSession {
         // (Copied in parallel, a state a job: the copy is new memory, whose pages the threads
         // then fault in together. One after the other, two checkpoints of 66 MB took 17 to
         // 46 ms of a Qwen4-35B-A3B prompt on a DGX Spark; so, under 10.)
+        let mut spare = std::mem::take(&mut self.spare);
         let srcs = self.recurrent_states();
         let lens: Vec<usize> = srcs.iter().map(|s| s.len()).collect();
         let total: usize = lens.iter().sum();
-        let mut states: Vec<f32> = Vec::with_capacity(total);
+        // (A session that started over kept its checkpoints' allocations: 66 MB each for
+        // Qwen4-35B-A3B, which the system otherwise takes back and hands out again, zeroed.)
+        let mut states: Vec<f32> = match spare.iter().position(|s| s.capacity() >= total) {
+            Some(i) => spare.swap_remove(i),
+            None => Vec::with_capacity(total),
+        };
         let base = states.as_mut_ptr() as usize;
         let jobs: Vec<(usize, usize, usize)> = srcs
             .iter()
@@ -927,6 +942,7 @@ impl QwenSession {
             unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
         });
         drop(srcs);
+        self.spare = spare;
         // SAFETY: the jobs wrote the `total` floats of the allocation.
         unsafe { states.set_len(total) };
         if std::env::var_os("OXINFER_DEBUG").is_some() {
@@ -1792,10 +1808,110 @@ impl<'a> QwenModel<'a> {
             deepstack: None,
             exp: self.exp.as_ref().map(|e| Box::new(e.new_session(cfg))),
             checkpoints: Vec::new(),
+            spare: Vec::new(),
             split: match &self.part {
                 Part::Front { client, recurrent } => Some(Box::new(crate::split::Sess::new(client, *recurrent))),
                 _ => None,
             },
+        }
+    }
+
+    /// The positions a session's caches may hold room for and still be kept by
+    /// [`Self::renew_session`]: beyond, the session is made anew and its memory goes back.
+    pub(crate) const RENEW_ROOM: usize = 4096;
+
+    /// Starts `sess` over: the state [`Self::new_session`] gives, in the session's own
+    /// buffers where it can be. A new session's recurrent states are page-aligned buffers
+    /// filled with zeros (66 MB for Qwen4-35B-A3B's 30 layers, 13 to 24 ms to make and to
+    /// free on a DGX Spark, and their device buffers and KV copies again at the first pass);
+    /// here the states are zeroed in place, the caches cut to nothing and the device state
+    /// kept, as [`QwenSession::cut_to`] goes back to a checkpoint: the device is told the
+    /// states changed, and its copies of the caches sync from the start at the next pass.
+    /// The logits after it are a new session's, bit for bit.
+    ///
+    /// A session whose caches hold room for more than `RENEW_ROOM` (4096) positions, the
+    /// front of a split model's and one of another model are made anew.
+    pub fn renew_session(&self, sess: &mut QwenSession) {
+        let big = |c: &LayerCache| c.room() > Self::RENEW_ROOM;
+        let shapes = sess.kv.len() == sess.gdn.len()
+            && sess.kv.len() == sess.rec.len()
+            && sess.exp.is_some() == self.exp.is_some()
+            && sess.exp.as_ref().is_none_or(|e| self.exp.as_ref().is_some_and(|x| e.renews(x)));
+        if !shapes || sess.split.is_some() || !matches!(self.part, Part::Whole) || sess.kv.iter().flatten().any(big) {
+            *sess = self.new_session();
+            return;
+        }
+        // (Every field named: one added later has to be given its new session's value here.)
+        let QwenSession {
+            kv,
+            gdn,
+            rec,
+            rec_span,
+            gpu_rec,
+            gpu_snap: _,
+            spans,
+            pos,
+            gpu: _,
+            gpu_states_kept,
+            iv,
+            capture,
+            captured,
+            positions,
+            attend,
+            deepstack,
+            exp,
+            checkpoints,
+            spare,
+            split: _,
+        } = sess;
+        let trace = std::env::var_os("OXINFER_DEBUG").map(|_| std::time::Instant::now());
+        {
+            let mut states = crate::qwen4exp::recurrent_states_of(gdn, exp.as_deref_mut());
+            let jobs: Vec<(usize, usize)> = states.iter_mut().map(|d| (d.as_mut_ptr() as usize, d.len())).collect();
+            crate::pool::run(jobs.len(), &|i| {
+                let (d, n) = jobs[i];
+                // SAFETY: each job zeroes one state, borrowed mutably above.
+                unsafe { std::ptr::write_bytes(d as *mut f32, 0, n) };
+            });
+        }
+        for c in kv.iter_mut().flatten() {
+            c.truncate(0);
+        }
+        if let Some(e) = exp {
+            e.start_over();
+        }
+        for r in rec.iter_mut() {
+            *r = GdnRecord::default();
+        }
+        *rec_span = None;
+        *gpu_rec = None;
+        spans.clear();
+        *pos = 0;
+        *gpu_states_kept = false;
+        *iv = Default::default();
+        capture.clear();
+        captured.clear();
+        *positions = None;
+        *attend = None;
+        *deepstack = None;
+        let zeroed = trace.map(|t| t.elapsed());
+        // The checkpoints' allocations stay for the next conversation's (those no copy of the
+        // session shares): given back, each is 66 MB of Qwen4-35B-A3B's that the system unmaps
+        // here and maps again, page by page, when the next prompt takes its checkpoints.
+        for c in checkpoints.drain(..) {
+            if spare.len() < QwenSession::SPARE
+                && let Ok(mut c) = std::sync::Arc::try_unwrap(c)
+            {
+                c.states.clear();
+                spare.push(std::mem::take(&mut c.states));
+            }
+        }
+        if let (Some(t), Some(z)) = (trace, zeroed) {
+            eprintln!(
+                "[Qwen: a session started over in {:.2} ms, {:.2} of them zeroing its states]",
+                t.elapsed().as_secs_f64() * 1e3,
+                z.as_secs_f64() * 1e3
+            );
         }
     }
 
@@ -3836,6 +3952,17 @@ impl QwenModel<'_> {
         self.prefill_hidden_local(sess, tokens, mm)
     }
 
+    /// [`Self::prefill_hidden`] with every row's hidden state, for a decoder that reads them
+    /// all (the MTP layer): a prompt chunk on the kernels plain decoding reads it with, so
+    /// that the cache it leaves has plain decoding's bits ([`Self::forward_hidden_mm`] runs a
+    /// chunk of 2 to 31 tokens on the host).
+    pub fn prefill_hidden_rows(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        if self.is_front() {
+            return self.forward_hidden_mm(sess, tokens, mm);
+        }
+        self.prefill_hidden_local(sess, tokens, mm)
+    }
+
     /// [`Self::prefill_hidden`] of this model's own layers.
     pub(crate) fn prefill_hidden_local(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         let t = tokens.len();
@@ -3854,6 +3981,9 @@ impl QwenModel<'_> {
 impl crate::dspark::Target for QwenModel<'_> {
     fn device_kv_slot<'s>(&self, sess: &'s mut QwenSession) -> Option<&'s mut crate::gpu::decode::Slot> {
         Some(&mut sess.gpu)
+    }
+    fn first_logits(&self, hidden: &[f32]) -> Vec<f32> {
+        self.logits_device(hidden, 1)
     }
     fn prefill_feats(
         &self,
@@ -3915,17 +4045,6 @@ impl crate::dspark::Target for QwenModel<'_> {
                     x[i * h..(i + 1) * h].copy_from_slice(emb);
                 }
                 x
-    /// [`Self::prefill_hidden`] with every row's hidden state, for a decoder that reads them
-    /// all (the MTP layer): a prompt chunk on the kernels plain decoding reads it with, so
-    /// that the cache it leaves has plain decoding's bits ([`Self::forward_hidden_mm`] runs a
-    /// chunk of 2 to 31 tokens on the host).
-    pub fn prefill_hidden_rows(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
-        if self.is_front() {
-            return self.forward_hidden_mm(sess, tokens, mm);
-        }
-        self.prefill_hidden_local(sess, tokens, mm)
-    }
-
             } else {
                 captured
                     .iter()
@@ -3945,9 +4064,6 @@ impl crate::dspark::Target for QwenModel<'_> {
         }
         let hs = crate::dspark::Target::forward_feats(self, sess, tokens, &[], layers, feats);
         self.logits(&hs, tokens.len())
-    fn first_logits(&self, hidden: &[f32]) -> Vec<f32> {
-        self.logits_device(hidden, 1)
-    }
     }
     fn embed_row(&self, token: u32, out: &mut [f32]) {
         if let Some(s) = &self.stream {

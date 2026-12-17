@@ -2176,11 +2176,11 @@ impl Lm {
     fn reset(&mut self) {
         match self {
             Lm::Gemma { model, sess, .. } => *sess = model.new_session(),
-            Lm::Qwen { model, sess } => *sess = model.new_session(),
+            // (In the session's own buffers: `QwenModel::renew_session`.)
+            Lm::Qwen { model, sess } => model.renew_session(sess),
             Lm::QwenMtp { dec } => {
-                let opts = dec.opts.clone();
                 let lk = reset_lookup(dec.lookup.take());
-                **dec = MtpDecoder::new(dec.model(), dec.mtp(), opts);
+                dec.start_over();
                 dec.lookup = lk;
             }
             Lm::Mistral4 { model, sess } => *sess = model.new_session(),

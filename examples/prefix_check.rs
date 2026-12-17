@@ -11,7 +11,8 @@
 //! `draft=none lookup=0 mtp=0`). Each line gives the tokens the session held, how many of the
 //! `n` greedy tokens are the fresh session's, how many steps have the bits of its top
 //! log-probabilities, the largest difference of a log-probability at the first step, and the
-//! prompt's time. Exits with an error when a reply is not the fresh one.
+//! prompt's time; a last line, what starting a session over took (`Engine::reset`). Exits with
+//! an error when a reply is not the fresh one.
 //!
 //! With the default `prompt_reuse=exact` a raw prompt keeps a session's cache up to the last
 //! prefill chunk the two prompts share from their start (all but its last token when it is the
@@ -118,12 +119,20 @@ fn main() -> Result<()> {
     // The session holds the prompt and its reply: the prompt's last token is read again.
     let again = run(&mut e, ids)?;
     line("all", &again);
-    e.reset();
+    // What starting over costs (`Engine::reset`), ms: the smallest and the largest.
+    let mut resets = (f64::MAX, 0f64);
+    let mut reset = |e: &mut Engine| {
+        let t = std::time::Instant::now();
+        e.reset();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        resets = (resets.0.min(ms), resets.1.max(ms));
+    };
+    reset(&mut e);
     let r = run(&mut e, ids)?;
     line("fresh", &r);
     for &k in &cuts {
         // A session that read the first k tokens and then others.
-        e.reset();
+        reset(&mut e);
         let mut other = ids[..k].to_vec();
         other.extend(ids[k..].iter().rev().skip_while(|&&t| t == ids[k]));
         if other.len() == k {
@@ -135,6 +144,7 @@ fn main() -> Result<()> {
         let r = run(&mut e, ids)?;
         line(&k.to_string(), &r);
     }
+    println!("starting over: {:.2} to {:.2} ms", resets.0, resets.1);
     ensure!(bad == 0, "{bad} replies are not the fresh session's");
     Ok(())
 }

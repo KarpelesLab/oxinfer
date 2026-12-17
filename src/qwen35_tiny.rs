@@ -776,6 +776,89 @@ mod tests {
         }
     }
 
+    /// A session started over in its own buffers ([`QwenModel::renew_session`]) and a decoder
+    /// started over ([`MtpDecoder::start_over`]) give a new one's logits, bit for bit, after
+    /// passes, steps, a checkpoint, a way back to it and a rewind: the dense and the MoE
+    /// Qwen3.5 (Gated DeltaNet states) and Qwen4 (the n-gram conv state, the indexer's keys).
+    #[test]
+    fn a_session_started_over_is_a_new_one() {
+        let q4 = {
+            let dir = crate::testdir::path("q35-tiny-renew-q4");
+            super::write_qwen4(&dir, false).unwrap();
+            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+            let cfg = QwenConfig::load(&dir).unwrap();
+            &*Box::leak(Box::new(QwenModel::load(cfg, files, Quant::Bf16).unwrap()))
+        };
+        for (name, m) in [
+            ("dense", load("renew-d", false, false).0),
+            ("moe", load("renew-m", true, false).0),
+            ("qwen4", q4),
+        ] {
+            let (a, b) = (toks(40, 1), toks(23, 2));
+            let want = {
+                let mut f = m.new_session();
+                m.forward(&mut f, &b[..9]);
+                let l = m.forward(&mut f, &b[9..]);
+                let mut all = vec![l.clone()];
+                all.extend(steps(m, &mut f, argmax(&l), 5));
+                all
+            };
+            let mut s = m.new_session();
+            for round in 0..3 {
+                m.forward(&mut s, &a[..20]);
+                s.checkpoint(2);
+                let l = m.forward(&mut s, &a[20..]);
+                steps(m, &mut s, argmax(&l), 7 + round);
+                if round == 1 {
+                    s.cut_to(20).unwrap();
+                    m.forward(&mut s, &b);
+                }
+                m.renew_session(&mut s);
+                assert_eq!(s.pos, 0, "{name}");
+                assert!(s.checkpoint_positions().is_empty(), "{name}");
+                m.forward(&mut s, &b[..9]);
+                let l = m.forward(&mut s, &b[9..]);
+                let mut got = vec![l.clone()];
+                got.extend(steps(m, &mut s, argmax(&l), 5));
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(bits(g), bits(w), "{name}, round {round}: step {i} after starting over");
+                }
+                m.renew_session(&mut s);
+            }
+        }
+        // The decoder: its reply after starting over is a new decoder's.
+        let (m, files) = load("renew-mtp", false, true);
+        let mtp = Box::leak(Box::new(m.load_mtp(files).unwrap()));
+        let opts = MtpOptions {
+            draft_tokens: 3,
+            stop: Vec::new(),
+            ..MtpOptions::default()
+        };
+        let reply = |d: &mut MtpDecoder, l: &[f32], n: usize| {
+            let mut g = Sampler::new(0.0, 0, 1.0, 1);
+            let mut out = vec![argmax(l)];
+            d.push(out[0]);
+            while out.len() < n {
+                out.extend(d.step(&mut g, n - out.len()));
+            }
+            out
+        };
+        let (a, b) = (toks(40, 4), toks(17, 5));
+        let mut f = MtpDecoder::new(m, mtp, opts.clone());
+        let want = f.prefill(&b, 512);
+        let want_reply = reply(&mut f, &want, 16);
+        let mut d = MtpDecoder::new(m, mtp, opts);
+        d.prefill(&a[..20], 512);
+        d.checkpoint(2);
+        let l = d.prefill(&a[20..], 512);
+        reply(&mut d, &l, 30);
+        d.start_over();
+        assert!(!d.has_checkpoint(20));
+        let got = d.prefill(&b, 512);
+        assert_eq!(bits(&got), bits(&want), "the decoder started over");
+        assert_eq!(reply(&mut d, &got, 16), want_reply, "the decoder started over");
+    }
+
     /// The MTP decoder goes back to a checkpoint with its layer's cache and pending rows: the
     /// logits and the greedy speculative reply are those of a fresh decoder's same passes.
     #[test]
