@@ -197,8 +197,11 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
                 steps(&r) == alone,
                 "{name}, cut minimum {min:?}: the reply of the request sent again is not the one alone"
             );
+            // (The tiny model's tokens are bytes: the prompt has more than 128 and is cut
+            // before its last one; under a chunk's minimum it is read whole.)
             if chunk == "1024" {
-                assert_eq!(r.stats.cached_tokens, 0, "{name}, cut minimum {min:?}: a prompt read whole");
+                let kept = if min == "128" { len - 1 } else { 0 };
+                assert_eq!(r.stats.cached_tokens, kept, "{name}, cut minimum {min}");
             }
             let mut convo = request.clone();
             for (mark, next) in [("!", "And another one, further south?"), ("?", "Thanks.")] {

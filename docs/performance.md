@@ -6932,7 +6932,9 @@ on the prompt's side. A new conversation on a used session reads from the head i
 tokens: the template's start and the system prompt, two fewer than the tokens the two prompts
 happened to share) and ends on a one-token step: 3.5 ms more on Llama-3.2-1B (a step is 4 ms;
 `prefix_check`, raw prompts on a fresh session: 78 tokens in 14.7 ms against 11.5, 600 in 40.9
-against 37.5, so 28% of a short prompt's time and 9% at 600 tokens). A next turn reads the
+against 37.5, so 28% of a short prompt's time and 9% at 600 tokens; `prompt_cut_min=128`
+reads a prompt under 128 tokens whole, 11.7 ms, and keeps nothing of it:
+[below](#a-minimum-before-a-prompts-first-cut-december-17)). A next turn reads the
 last reply again, 300 tokens here: 17 ms more on Llama-3.2-1B and on Qwen3.5-0.8B, where the
 reply took 1.2 s and 2.2 s to write. Qwen3.5's sessions read their prompts in these passes
 before; what changed for them is the next turn, which kept the whole cache when the reply
