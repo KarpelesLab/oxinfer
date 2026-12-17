@@ -408,10 +408,12 @@ The requests of a model share its device in turns (`src/batch.rs`):
   in `GET /api/web/requests` and `/api/web/activity` has `turn`,
   `{"waiting_for": "decoding", "requests": N}` behind the N requests generating or
   `{"waiting_for": "job"}` behind another request's job (a prompt's chunk, a round), or
-  `{"waiting_for": "room"}` while it waits for memory on a discrete card
-  ([the fourth round](#a-fourth-round-what-the-third-left)), the
+  `{"waiting_for": "room", "requests": N}` while it waits for memory on a discrete card
+  that the sessions of N other running requests of its model hold (0: another model's;
+  [the fourth round](#a-fourth-round-what-the-third-left)), the
   Status view's "Doing" column
-  reads "Waiting: N requests generating (prompt: X of Y tokens)", and it is not taken as
+  reads "Waiting: N requests generating (prompt: X of Y tokens)" or "Waiting for room on
+  the device: N other requests of this model hold it", and it is not taken as
   stuck while it waits (the requests it is behind are the ones watched).
 - **Alone on its model a request runs as before**: speculative decoding (DSpark, MTP, prompt
   lookup), greedy passes chained on the device. A chain stops queuing passes when another

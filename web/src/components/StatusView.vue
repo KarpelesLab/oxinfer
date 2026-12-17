@@ -63,6 +63,13 @@ function turnLine(r) {
     const n = r.turn.requests || 0;
     return `Waiting: ${n} ${n === 1 ? 'request' : 'requests'} generating${at}`;
   }
+  // Memory on the device (a discrete card) that the sessions of other requests hold: of this
+  // model (`requests` of them running), or with none, of another model.
+  if (r.turn.waiting_for === 'room') {
+    const n = r.turn.requests || 0;
+    if (!n) return `Waiting for room on the device${at}`;
+    return `Waiting for room on the device: ${n} other ${n === 1 ? 'request of this model holds' : 'requests of this model hold'} it${at}`;
+  }
   return `Waiting for another request's turn${at}`;
 }
 

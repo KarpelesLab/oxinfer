@@ -230,6 +230,7 @@ impl Task {
             note: s.note,
             turn: s.turn,
             stalled: s.stalled.map(|t| t.elapsed().as_secs_f64()),
+            room_holders: 0,
             client: self.client.clone(),
             user_agent: self.user_agent.clone(),
             cancelling: self.cancelled(),
@@ -280,6 +281,10 @@ pub struct RequestInfo {
     /// Waiting for its model's turn behind other requests of the model (None: it has the
     /// model, or its steps run with theirs).
     pub turn: Option<crate::batch::TurnWait>,
+    /// While it waits for room in the device's memory ([`crate::batch::TurnWait::Room`]): how
+    /// many other requests of its model run here now, whose sessions hold that room (0 when
+    /// what holds it is another model's, or nothing a request names).
+    pub room_holders: usize,
     /// Taken as stuck (it made no progress for longer than the server's limits), for how many
     /// seconds.
     pub stalled: Option<f64>,
@@ -309,11 +314,28 @@ impl RequestInfo {
             "waiting_on": (!self.note.is_empty()).then_some(self.note),
             "turn": self.turn.map(|t| match t {
                 crate::batch::TurnWait::Decoding(n) => json!({"waiting_for": "decoding", "requests": n}),
-                crate::batch::TurnWait::Room => json!({"waiting_for": "room"}),
+                crate::batch::TurnWait::Room => json!({"waiting_for": "room", "requests": self.room_holders}),
                 _ => json!({"waiting_for": "job"}),
             }),
             "stalled": self.stalled.map(|s| s.round()),
         })
+    }
+}
+
+/// Sets [`RequestInfo::room_holders`] of the requests that wait for room in a device's memory:
+/// the other requests of the same model that run here and do not wait for room themselves.
+fn room_holders(infos: &mut [RequestInfo]) {
+    use crate::batch::TurnWait::Room;
+    for i in 0..infos.len() {
+        if infos[i].turn != Some(Room) {
+            continue;
+        }
+        let n = infos
+            .iter()
+            .enumerate()
+            .filter(|&(j, o)| j != i && o.peer.is_none() && o.stage != Stage::Queued && o.turn != Some(Room) && o.model == infos[i].model)
+            .count();
+        infos[i].room_holders = n;
     }
 }
 
@@ -470,7 +492,9 @@ impl Activity {
 
     /// The requests in flight, oldest first.
     pub fn requests(&self) -> Vec<RequestInfo> {
-        lock(&self.tasks).iter().map(|t| t.info()).collect()
+        let mut infos: Vec<RequestInfo> = lock(&self.tasks).iter().map(|t| t.info()).collect();
+        room_holders(&mut infos);
+        infos
     }
 
     /// The requests in flight with their tasks, and for each the seconds without progress that
@@ -478,7 +502,8 @@ impl Activity {
     /// model that run here (it waits for them; alone, its own).
     pub fn watched(&self) -> Vec<(Arc<Task>, RequestInfo, f64)> {
         let tasks: Vec<Arc<Task>> = lock(&self.tasks).clone();
-        let infos: Vec<RequestInfo> = tasks.iter().map(|t| t.info()).collect();
+        let mut infos: Vec<RequestInfo> = tasks.iter().map(|t| t.info()).collect();
+        room_holders(&mut infos);
         let base = |r: &RequestInfo| r.model.as_deref().map(|m| super::learn::base_model(m).to_string());
         let idle: Vec<f64> = infos
             .iter()
@@ -975,6 +1000,28 @@ mod tests {
         assert_eq!(a.requests()[0].to_json()["turn"], json!({"waiting_for": "job"}));
         turn_wait(None);
         assert_eq!(a.requests()[0].turn, None);
+    }
+
+    /// A request waiting for room in the device's memory says how many requests of its model
+    /// run and hold it: not the ones that wait as it does, nor another model's.
+    #[test]
+    fn a_wait_for_room_counts_the_requests_that_hold_it() {
+        use crate::batch::TurnWait;
+        let a = Arc::new(Activity::new());
+        let start = |m: &str| a.start("chat", "/v1/chat/completions", Some(m.into()), None, None, None);
+        let (r0, r1, r2, r3) = (start("m"), start("m"), start("m"), start("other"));
+        for (r, w) in [(&r0, None), (&r1, Some(TurnWait::Room)), (&r2, Some(TurnWait::Room)), (&r3, None)] {
+            let _s = enter(&r.task);
+            prompt(8, 16);
+            turn_wait(w);
+        }
+        let turns: Vec<Value> = a.requests().iter().map(|r| r.to_json()["turn"].clone()).collect();
+        let room = json!({"waiting_for": "room", "requests": 1});
+        assert_eq!(turns, [Value::Null, room.clone(), room, Value::Null]);
+        // (The watchdog's view carries it too.)
+        assert_eq!(a.watched()[2].1.room_holders, 1);
+        drop(r0);
+        assert_eq!(a.requests()[0].to_json()["turn"], json!({"waiting_for": "room", "requests": 0}));
     }
 
     #[test]
