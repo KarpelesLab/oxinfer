@@ -1600,8 +1600,10 @@ the build before (288 replies against 96 references made by master's binary):
 | | 16 | 2.56 / 60.61 / 111.45 | 8.8 | 2.83 / 4.61 / 6.13 | 52.6 |
 | | 24 | 2.55 / 89.74 / 169.67 | 8.8 | 2.87 / 6.15 / 8.20 | 54.1 |
 
-- A request alone: 0.31 to 0.45 s to the first token with the short prompts and 2.5 to 2.6
-  s with the long ones, 12.5 and 8.7 tok/s with the prompt's time, before and after.
+- A request alone, before and after: 0.33 to 0.45 s and 0.32 to 0.46 s to the first token
+  with the short prompts (12.5 and 12.6 tok/s with the prompt's time), 2.5 to 2.6 s with
+  the long ones (8.7 and 8.6 tok/s). The 72 lone replies of the build after are the files
+  of the build before.
 - The request that reads for the others pays for keeping the state: its first token comes
   0.12 to 0.15 s later with the short prompts and 0.3 to 0.4 s later with the long ones
   (the min column). No total is lower than before.
