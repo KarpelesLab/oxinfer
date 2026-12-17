@@ -99,36 +99,78 @@ pub fn diff(pass: &'static str, pos: usize, dev: &[f32], cpu: &[f32]) -> Diff {
 /// pass: every token is a decode step, `steps` rows. Where it runs is the caller's (the device
 /// a model was loaded for; the CPU inside [`crate::gpu::on_cpu`]).
 pub fn trace<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize) -> Vec<Vec<f32>> {
+    trace_on(model, ids, chunk, steps, false).0
+}
+
+/// [`trace`], and its session. `head`: a step's logits are the pass's own
+/// ([`TextLm::forward`], what a reply's one-token steps call: where the device has the output
+/// projection in its pass, its kernel is the one compared) rather than the host's projection
+/// of the hidden state the pass gave back.
+fn trace_on<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize, head: bool) -> (Vec<Vec<f32>>, M::Sess) {
     let h = model.hidden_size();
     let steps = steps.min(ids.len());
     let (prompt, rest) = ids.split_at(ids.len() - steps);
     let mut sess = model.new_session();
     let mut out = Vec::with_capacity(steps + 1);
     if !prompt.is_empty() {
-        let hs = crate::generate::prefill(model, &mut sess, prompt, chunk, &[]);
+        let hs = kind("prompt", || crate::generate::prefill(model, &mut sess, prompt, chunk, &[]));
         out.push(model.logits(&hs[hs.len() - h..], 1));
     }
     for &t in rest {
-        let hs = model.forward_hidden_mm(&mut sess, &[t], &[]);
-        out.push(model.logits(&hs[hs.len() - h..], 1));
+        if head {
+            out.push(kind("step", || model.forward(&mut sess, &[t])));
+        } else {
+            let hs = kind("step", || model.forward_hidden_mm(&mut sess, &[t], &[]));
+            out.push(model.logits(&hs[hs.len() - h..], 1));
+        }
     }
-    out
+    (out, sess)
+}
+
+thread_local! {
+    /// [`wrong_in`].
+    static WRONG_IN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: from now on this thread's comparisons run on a device whose passes of one kind
+/// alone (`prompt`, `step`, `chain`, `rows`, `prefill`) return other values
+/// ([`crate::gpu::inject_wrong`] while they run, and not otherwise), so that a test can tell
+/// that the check catches a fault of that kind by its own rows. None: as the device is.
+#[doc(hidden)]
+pub fn wrong_in(kind: Option<&'static str>) {
+    WRONG_IN.with(|w| w.set(kind));
+}
+
+/// `f`, the passes of `kind` of a comparison ([`wrong_in`]).
+fn kind<R>(kind: &'static str, f: impl FnOnce() -> R) -> R {
+    if WRONG_IN.with(|w| w.get()) != Some(kind) {
+        return f();
+    }
+    crate::gpu::inject_wrong(true);
+    let r = f();
+    crate::gpu::inject_wrong(false);
+    r
 }
 
 /// What a comparison of the device with the CPU feeds a model ([`compare_as`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
-    /// [`compare`]: the tokens but the last `steps` as a prompt pass, those as decode steps.
+    /// [`compare`]: the tokens but the last `steps` as a prompt pass, those as decode steps;
+    /// on Metal the other passes of a reply after them ([`Extras::all`]).
     Passes(usize),
     /// [`compare_steps`]: every token a decode step, the device and the CPU in turn.
     Steps,
+    /// Metal's check at a load: [`How::Passes`] with two steps, the other passes only while
+    /// the CPU's half of them is cheap ([`Extras::load`]).
+    Load,
 }
 
-/// [`compare`] or [`compare_steps`], as `how` says.
+/// [`compare`], [`compare_steps`] or a load's comparison, as `how` says.
 pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how: How) -> Vec<Diff> {
     match how {
         How::Passes(steps) => compare(model, ids, chunk, steps),
         How::Steps => compare_steps(model, ids, STEPS_BUDGET),
+        How::Load => compare_with(model, ids, chunk, 2, Extras::load()),
     }
 }
 
@@ -173,25 +215,247 @@ pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::ti
     out
 }
 
-/// [`trace`] on the device and on the CPU, compared row by row. Empty when the device ran
-/// none of it, where the backend can tell ([`crate::gpu::device_passes`]).
+/// The passes of a reply that [`compare`] adds, on Metal, to a prompt pass and one-token
+/// steps: the other ways a request's tokens are computed there, each on kernels of its own.
+///
+/// - `chain`: two decode passes chained on the device, which chooses their tokens itself
+///   ([`TextLm::decode_greedy`]: how a reply decodes when its request is alone on the
+///   model). Each token is compared with the CPU's logits of that position ([`diff_token`]).
+/// - `rows`: one step of two sessions at once ([`TextLm::forward_batch`]: how requests that
+///   decode together step), at two positions, each row against the CPU's one-token step.
+/// - `prefill`: a prompt pass of this many tokens (0: none), long enough for the kernels of
+///   long prompts, which a short prompt and decode steps do not run.
+///
+/// `budget`: they are left out when the CPU's half of the prompt pass and its steps took
+/// longer than this (its half of them costs about as much again; None: always run).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extras {
+    pub chain: bool,
+    pub rows: bool,
+    pub prefill: usize,
+    pub budget: Option<std::time::Duration>,
+}
+
+impl Extras {
+    /// None of them.
+    pub fn none() -> Self {
+        Extras {
+            chain: false,
+            rows: false,
+            prefill: 0,
+            budget: None,
+        }
+    }
+
+    /// `oxinfer doctor`'s: the chain and the rows, whatever they cost (its long prompt is the
+    /// prefill pass).
+    pub fn all() -> Self {
+        Extras {
+            chain: true,
+            rows: true,
+            prefill: 0,
+            budget: None,
+        }
+    }
+
+    /// A load's: the chain and the rows, within [`EXTRAS_BUDGET`], and no prefill pass (what
+    /// one costs is under [`PREFILL_TOKENS`]). `OXINFER_GPU_CHECK_EXTRAS=0` leaves them out,
+    /// `1` runs them whatever they cost; `OXINFER_GPU_CHECK_PREFILL=N` adds a prefill pass of
+    /// N tokens.
+    pub fn load() -> Self {
+        static ENV: std::sync::OnceLock<(Option<bool>, Option<usize>)> = std::sync::OnceLock::new();
+        let (on, prefill) = *ENV.get_or_init(|| {
+            (
+                std::env::var("OXINFER_GPU_CHECK_EXTRAS").ok().map(|v| v != "0"),
+                std::env::var("OXINFER_GPU_CHECK_PREFILL").ok().and_then(|v| v.parse().ok()),
+            )
+        });
+        if on == Some(false) {
+            return Extras::none();
+        }
+        Extras {
+            chain: true,
+            rows: true,
+            prefill: prefill.unwrap_or(0),
+            budget: if on == Some(true) { None } else { Some(EXTRAS_BUDGET) },
+        }
+    }
+}
+
+/// Tokens of the prompt pass `OXINFER_GPU_CHECK_PREFILL=N` is worth asking for
+/// ([`Extras::prefill`]): past the length from which every family's prompt passes run on its
+/// prompt kernels on Metal (Inkling-2: more than 16 tokens; Qwen4: 32; the decode plans of
+/// the others run a prompt of any length on their prefill plan). A load does not run one by
+/// default: measured on an M3 Ultra, a pass of 64 tokens on the device and on the CPU adds
+/// 0.33 s to the load of Qwen3-8B Q4_K_M, 0.40 s to CellGemma E4B's and 0.97 s to
+/// Inkling-2-Mini AD-Q4_K's (32 tokens: 0.21, 0.25 and 0.66 s; 128: 0.57, 0.69 and 1.39 s),
+/// nearly all of it the CPU's half, against 0.26 to 0.48 s for the whole check without it.
+/// `oxinfer doctor` runs a prompt of 600 tokens.
+pub const PREFILL_TOKENS: usize = 64;
+
+/// See [`Extras::budget`]: the chain's and the rows' CPU half is four decode steps.
+pub const EXTRAS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How a token the device chose (a chained pass's) compares with the logits `cpu` of its
+/// position (a one-token step's from the same state): the divergence is how much lower the
+/// step has the chain's token than its own likeliest, in nats (0 when they are the same;
+/// two tokens within rounding of each other are a fraction of the tolerance apart, a token
+/// from other logits many nats).
+pub fn diff_token(pass: &'static str, pos: usize, tok: u32, cpu: &[f32]) -> Diff {
+    let best = cpu
+        .iter()
+        .enumerate()
+        .fold((0u32, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i as u32, v) } else { b });
+    let finite = (tok as usize) < cpu.len() && cpu.iter().all(|v| v.is_finite());
+    let gap = if finite {
+        (best.1 - cpu[tok as usize]).max(0.0)
+    } else {
+        f32::INFINITY
+    };
+    Diff {
+        pass,
+        pos,
+        top: (tok, best.0),
+        kl: gap as f64,
+        max_abs: gap,
+        finite,
+    }
+}
+
+/// [`trace`] on the device and on the CPU, compared row by row; on Metal a step's logits are
+/// the pass's own and the rows of [`Extras::all`] follow. Empty when the device ran none of
+/// it, where the backend can tell ([`crate::gpu::device_passes`]).
 pub fn compare<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize) -> Vec<Diff> {
+    compare_with(model, ids, chunk, steps, Extras::all())
+}
+
+thread_local! {
+    /// What each kind of pass of this thread's last [`compare_with`] took on the device and
+    /// on the CPU, seconds (`OXINFER_GPU_CHECK_TRACE` prints them).
+    static TOOK: std::cell::RefCell<Vec<(&'static str, f64, f64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: the kinds of passes this thread's last comparison ran (`prompt and steps`, `chain`,
+/// `rows`, `prefill`), each with the passes the device ran for it where the backend counts
+/// them (Metal: [`crate::gpu::metal_passes`]; 0 elsewhere).
+#[doc(hidden)]
+pub fn last_passes() -> Vec<(&'static str, u64)> {
+    TOOK.with(|t| t.borrow().iter().map(|&(what, _, _, n)| (what, n)).collect())
+}
+
+/// `f`'s result and the seconds it took.
+fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
+    let t = std::time::Instant::now();
+    let r = f();
+    (r, t.elapsed().as_secs_f64())
+}
+
+/// [`compare`] with the extra passes `extras` (Metal only: CUDA's check is its decode
+/// steps, [`load_steps`]).
+pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize, extras: Extras) -> Vec<Diff> {
+    let metal = crate::gpu::active().is_some_and(|b| b.name().starts_with("metal"));
     let ran = crate::gpu::device_passes();
-    let dev = trace(model, ids, chunk, steps);
+    TOOK.with(|t| t.borrow_mut().clear());
+    let counted = std::cell::Cell::new(crate::gpu::metal_passes());
+    let took = |what, dev, cpu| {
+        // (The CPU's half runs none on the device: what moved is the device's half.)
+        let n = crate::gpu::metal_passes();
+        TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, n - counted.replace(n))));
+    };
+    let ((dev, mut dsess), td) = timed(|| trace_on(model, ids, chunk, steps, metal));
     if ran.is_some() && crate::gpu::device_passes() == ran {
         // Nothing of it ran on the device (no room there now, no plan for this model): the
         // host computed these rows, and a second pass of it would say nothing.
         return Vec::new();
     }
-    let cpu = crate::gpu::on_cpu(|| trace(model, ids, chunk, steps));
+    let ((cpu, csess), tc) = timed(|| crate::gpu::on_cpu(|| trace_on(model, ids, chunk, steps, metal)));
+    took("prompt and steps", td, tc);
+    let cpu_took = std::time::Duration::from_secs_f64(tc);
     let first = ids.len() - (dev.len().max(1) - 1) - 1;
     // (Without a prompt pass every row is a step's.)
     let prompt = ids.len() > steps;
-    dev.iter()
+    let mut out: Vec<Diff> = dev
+        .iter()
         .zip(&cpu)
         .enumerate()
         .map(|(i, (d, c))| diff(if i == 0 && prompt { "prompt" } else { "step" }, first + i, d, c))
-        .collect()
+        .collect();
+    // A load stops at the first pass that differs (the device goes out of use either way);
+    // the doctor's report goes on, and says of every kind of pass whether it differs.
+    let stops = extras.budget.is_some();
+    let go = |out: &[Diff]| !stops || out.iter().all(Diff::ok);
+    if !metal || !go(&out) || extras.budget.is_some_and(|b| cpu_took > b) || ids.len() < 2 {
+        return out;
+    }
+    if extras.chain
+        && let Some(last) = cpu.last()
+    {
+        // Two chained passes from the CPU's likeliest next token, against one-token steps of
+        // the device from the same state (a second session through the same passes): the
+        // chain chooses its tokens on the device and gives no logits to hold against the
+        // CPU's, and the token the CPU finds likeliest may be another within the device's
+        // rounding (Inkling-2's logits are up to 3 from the CPU's on tokens of no weight, at
+        // a divergence of 0.0004 nats). The steps' kernels are the ones the rows above
+        // compared with the CPU.
+        let next = diff_token("chain", 0, 0, last).top.1; // (the CPU's argmax)
+        let mut toks = Vec::new();
+        let (kept, td) = timed(|| {
+            kind("chain", || {
+                model.decode_greedy(&mut dsess, next, 2, &mut |t| {
+                    toks.push(t);
+                    if toks.len() < 2 {
+                        crate::generate::Chain::Go
+                    } else {
+                        crate::generate::Chain::Stop
+                    }
+                })
+            })
+        });
+        if kept.is_some() {
+            let t0 = std::time::Instant::now();
+            let (_, mut steps_sess) = trace_on(model, ids, chunk, steps, metal);
+            let mut run = next;
+            for (i, &t) in toks.iter().enumerate() {
+                let l = model.forward(&mut steps_sess, &[run]);
+                out.push(diff_token("chain", ids.len() + i, t, &l));
+                run = t;
+            }
+            took("chain", td + t0.elapsed().as_secs_f64(), 0.0);
+        }
+    }
+    drop((dsess, csess));
+    if extras.rows && go(&out) {
+        // One step of two sessions, one at the start and one a token in.
+        let (rows, td) = timed(|| {
+            let (mut a, mut b) = (model.new_session(), model.new_session());
+            model.forward(&mut b, &[ids[0]]);
+            kind("rows", || model.forward_batch(&mut [&mut a, &mut b], &[ids[0], ids[1]]))
+        });
+        let (want, tc) = timed(|| {
+            crate::gpu::on_cpu(|| {
+                let mut s = model.new_session();
+                [model.forward(&mut s, &[ids[0]]), model.forward(&mut s, &[ids[1]])]
+            })
+        });
+        took("rows", td, tc);
+        out.extend(rows.iter().zip(&want).enumerate().map(|(i, (d, c))| diff("rows", i, d, c)));
+    }
+    if extras.prefill > 0 && go(&out) {
+        // The sentence again and again, as one prompt.
+        // (The first token once: a tokenizer's `<bos>`, where the check's ids start with it.)
+        let long: Vec<u32> = ids.iter().chain(ids[1..].iter().cycle()).copied().take(extras.prefill).collect();
+        let h = model.hidden_size();
+        let pass = || {
+            let mut s = model.new_session();
+            let hs = crate::generate::prefill(model, &mut s, &long, chunk.max(long.len()), &[]);
+            model.logits(&hs[hs.len() - h..], 1)
+        };
+        let (d, td) = timed(|| kind("prefill", pass));
+        let (c, tc) = timed(|| crate::gpu::on_cpu(pass));
+        took("prefill", td, tc);
+        out.push(diff("prefill", long.len() - 1, &d, &c));
+    }
+    out
 }
 
 /// What a model's load does with the check.
@@ -255,12 +519,27 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
         return true;
     }
     if std::env::var_os("OXINFER_GPU_CHECK_TRACE").is_some() {
+        // (By kind of pass, in the order they ran.)
+        let mut kinds: Vec<(&str, usize, f64)> = Vec::new();
+        for d in &diffs {
+            match kinds.iter_mut().find(|k| k.0 == d.pass) {
+                Some(k) => (k.1, k.2) = (k.1 + 1, k.2.max(d.kl)),
+                None => kinds.push((d.pass, 1, d.kl)),
+            }
+        }
+        let by: Vec<String> = kinds.iter().map(|(p, n, kl)| format!("{p} x{n} {kl:.5}")).collect();
         eprintln!(
-            "[device self-check: {} positions in {:.3} s, at most {:.5} nats from the CPU]",
+            "[device self-check: {} positions in {:.3} s, at most {:.5} nats from the CPU ({})]",
             diffs.len(),
             t.elapsed().as_secs_f64(),
-            diffs.iter().map(|d| d.kl).fold(0.0, f64::max)
+            diffs.iter().map(|d| d.kl).fold(0.0, f64::max),
+            by.join(", ")
         );
+        TOOK.with(|t| {
+            for (what, dev, cpu, n) in t.borrow().iter() {
+                eprintln!("[device self-check: {what}: {dev:.3} s on the device ({n} passes), {cpu:.3} s on the CPU]");
+            }
+        });
     }
     let Some(bad) = diffs.iter().find(|d| !d.ok()) else { return true };
     let said = format!(
@@ -383,7 +662,7 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
             all &= d.ok();
             let _ = writeln!(
                 s,
-                "  {:<6} position {:>4}: likeliest token {:>7} (device) {:>7} (CPU), {:.5} nats apart, largest logit difference {:.3}: {}",
+                "  {:<7} position {:>4}: likeliest token {:>7} (device) {:>7} (CPU), {:.5} nats apart, largest logit difference {:.3}: {}",
                 d.pass,
                 d.pos,
                 d.top.0,
@@ -555,7 +834,7 @@ pub fn load_rows<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, path:
     }
     Some(match load_steps(b.name()) {
         Some(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
-        None => compare(model, ids, chunk, 2),
+        None => compare_as(model, ids, chunk, How::Load),
     })
 }
 
@@ -589,5 +868,332 @@ mod tests {
         nan[5] = f32::NAN;
         let d = diff("step", 4, &nan, &cpu);
         assert!(!d.ok() && !d.finite && d.kl.is_infinite());
+    }
+}
+
+/// Tests: what a model does on a device that computes something else and on one that fails
+/// its command buffers, for the tests of each family (`tests/metal_families.rs`, and the
+/// library's own for the families whose tiny checkpoints are its tests').
+#[doc(hidden)]
+pub mod probe {
+    use crate::engine::{Delta, Engine, Reply};
+    use crate::generate::Flow;
+
+    pub fn quiet(_: &Delta) -> Flow {
+        Flow::Continue
+    }
+
+    /// A reply's steps: each token with its most likely tokens and their log-probabilities.
+    pub type Steps = Vec<(u32, Vec<(u32, f32)>)>;
+
+    pub fn steps(r: &Reply) -> Steps {
+        r.tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (t, r.logprobs.get(i).map(|l| l.top.clone()).unwrap_or_default()))
+            .collect()
+    }
+
+    /// What [`wrong_device`] found.
+    #[derive(Debug)]
+    pub struct Wrong {
+        /// The kinds of passes the load's check ran, with the device's passes for each.
+        pub load: Vec<(&'static str, u64)>,
+        /// Per kind of pass (`prompt`, `step`, `chain`, `rows`): whether the comparison has
+        /// rows of it for this model, and whether a fault in that kind alone showed in them
+        /// (the largest distance of its rows from the CPU's then, nats).
+        pub kinds: Vec<(&'static str, bool, bool, f64)>,
+        /// Whether the models' logits once the device was out of use are those of a load on
+        /// the CPU bit for bit (else within rounding).
+        pub exact: bool,
+    }
+
+    /// The model `load` loads (device `auto`, no prompt cache), on a sound device and on one
+    /// whose passes return other values. Asserts: the load's check ran passes on the device
+    /// and kept it; the doctor's report agrees; a fault in one kind of pass alone shows in
+    /// that kind's rows (returned, for the caller to hold the family to the kinds it has);
+    /// with every pass wrong the report says so, a load takes the device out of use and
+    /// says so, and that engine and the one loaded before give the CPU's logits bit for bit.
+    /// None (said) where the device runs none of this model's passes.
+    pub fn wrong_device(name: &str, load: &dyn Fn() -> Engine, ids: &[u32]) -> Option<Wrong> {
+        let before = crate::gpu::metal_passes();
+        let mut sound = load();
+        let kinds_at_load = super::last_passes();
+        if crate::gpu::metal_passes() == before {
+            eprintln!("[{name}: the device ran none of the load's passes: skipped]");
+            return None;
+        }
+        assert!(!crate::gpu::distrusted(), "{name}: a sound device failed the load's check");
+        assert!(sound.info().device.starts_with("metal"), "{name}: {}", sound.info().device);
+        assert!(
+            !kinds_at_load.is_empty() && kinds_at_load.iter().all(|k| k.1 > 0),
+            "{name}: a kind of pass of the load's check ran none on the device: {kinds_at_load:?}"
+        );
+        let on_device = sound.next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap();
+        let report = super::report(&sound).unwrap();
+        assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
+        let want = crate::gpu::on_cpu(|| load().next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap());
+        assert!(
+            on_device != want,
+            "{name}: the device's logits are the CPU's bit for bit: did it run?"
+        );
+
+        // One kind of pass wrong at a time.
+        let check = sound.check_ids(super::PROMPT).unwrap();
+        let mut kinds = Vec::new();
+        for k in ["prompt", "step", "chain", "rows"] {
+            super::wrong_in(Some(k));
+            let diffs = sound.device_check(&check, 2).unwrap();
+            super::wrong_in(None);
+            let of: Vec<_> = diffs.iter().filter(|d| d.pass == k).collect();
+            let far = of.iter().fold(0f64, |m, d| m.max(d.kl));
+            kinds.push((k, !of.is_empty(), of.iter().any(|d| !d.ok()), (far * 100.0).round() / 100.0));
+        }
+        let diffs = sound.device_check(&check, 2).unwrap();
+        assert!(diffs.iter().all(super::Diff::ok), "{name}: {diffs:?}");
+
+        // Every pass wrong.
+        let warned = crate::gpu::warnings().len();
+        crate::gpu::inject_wrong(true);
+        let report = super::report(&sound).unwrap();
+        assert!(
+            !report.1 && report.0.contains("DIFFERENT") && report.0.contains("does NOT compute"),
+            "{name}: {}",
+            report.0
+        );
+        let mut e = load();
+        assert!(crate::gpu::distrusted(), "{name}: the load's check did not catch the device");
+        assert!(e.info().device.starts_with("cpu (metal failed"), "{name}: {}", e.info().device);
+        assert!(crate::gpu::device_now("metal").starts_with("cpu (metal failed"));
+        let w = crate::gpu::warnings();
+        assert!(
+            w[warned.min(w.len())..]
+                .iter()
+                .any(|w| w.contains("does not compute") && w.contains("self-check"))
+                || warned > 0,
+            "{name}: {w:?}"
+        );
+        // The CPU's logits from now on: those of a load that never saw the device, bit for
+        // bit, or within the check's tolerance of them where the load chose something for the
+        // device that its CPU passes keep (Inkling-2's KV caches in half precision: 0.05 nats
+        // on its tiny model, whose sound device is 0.07 from the CPU). The device's are wrong
+        // still, and many nats away.
+        let mut exact = true;
+        let mut on_cpu = |what: &str, got: Vec<Vec<f32>>| {
+            for (g, w) in got.iter().zip(&want) {
+                let d = super::diff("cpu", 0, g, w);
+                exact &= g == w;
+                assert!(
+                    d.kl < super::TOLERANCE_NATS,
+                    "{name}: {what} is not on the CPU after the device went out of use: {d:?}"
+                );
+            }
+        };
+        on_cpu(
+            "the model loaded on it",
+            e.next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap(),
+        );
+        // (So is a model loaded before it was found out.)
+        on_cpu(
+            "the model loaded before",
+            sound.next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap(),
+        );
+        crate::gpu::inject_wrong(false);
+        crate::gpu::trust_again();
+        eprintln!(
+            "[{name}: out of use, its logits are those of a load on the CPU {}]",
+            if exact { "bit for bit" } else { "within rounding" }
+        );
+        eprintln!("[{name}: the load's check ran {kinds_at_load:?}; one kind wrong at a time (kind, has rows, caught, nats): {kinds:?}]");
+        Some(Wrong {
+            load: kinds_at_load,
+            kinds,
+            exact,
+        })
+    }
+
+    /// The library's own tests of this module's kind run one at a time (they install the
+    /// process-wide backend and switch its faults on).
+    pub static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// [`wrong_device`] for a model the engine does not load from its tiny checkpoint: the
+    /// load's comparison ([`super::How::Load`]) on `model` itself, a fault in one kind of
+    /// pass at a time, then every pass wrong: the load's verdict ([`super::at_load`]) takes
+    /// the device out of use, and the model's logits are the CPU's bit for bit from then on.
+    pub fn wrong_model<M: crate::generate::TextLm + ?Sized>(name: &str, model: &M, ids: &[u32]) -> Option<Wrong> {
+        let before = crate::gpu::metal_passes();
+        let diffs = super::compare_as(model, ids, 1024, super::How::Load);
+        let kinds_at_load = super::last_passes();
+        if crate::gpu::metal_passes() == before {
+            eprintln!("[{name}: the device ran none of the load's passes: skipped]");
+            return None;
+        }
+        assert!(diffs.iter().all(super::Diff::ok), "{name}: a sound device differs: {diffs:?}");
+        assert!(
+            !kinds_at_load.is_empty() && kinds_at_load.iter().all(|k| k.1 > 0),
+            "{name}: a kind of pass of the load's check ran none on the device: {kinds_at_load:?}"
+        );
+        let mut kinds = Vec::new();
+        for k in ["prompt", "step", "chain", "rows"] {
+            super::wrong_in(Some(k));
+            let diffs = super::compare_with(model, ids, 1024, 2, super::Extras::all());
+            super::wrong_in(None);
+            let of: Vec<_> = diffs.iter().filter(|d| d.pass == k).collect();
+            let far = of.iter().fold(0f64, |m, d| m.max(d.kl));
+            kinds.push((k, !of.is_empty(), of.iter().any(|d| !d.ok()), (far * 100.0).round() / 100.0));
+        }
+        let logits = || model.forward(&mut model.new_session(), ids);
+        let want = crate::gpu::on_cpu(logits);
+        assert!(
+            logits() != want,
+            "{name}: the device's logits are the CPU's bit for bit: did it run?"
+        );
+        crate::gpu::inject_wrong(true);
+        let kept = super::at_load(name, || Some(super::compare_as(model, ids, 1024, super::How::Load)));
+        assert!(
+            !kept && crate::gpu::distrusted(),
+            "{name}: the load's check did not catch the device"
+        );
+        assert!(logits() == want, "{name}: not the CPU's logits after the device went out of use");
+        crate::gpu::inject_wrong(false);
+        crate::gpu::trust_again();
+        eprintln!("[{name}: the load's check ran {kinds_at_load:?}; one kind wrong at a time (kind, has rows, caught, nats): {kinds:?}]");
+        Some(Wrong {
+            load: kinds_at_load,
+            kinds,
+            exact: true,
+        })
+    }
+
+    /// What [`failed_passes`] found.
+    #[derive(Debug, Default)]
+    pub struct Failed {
+        /// Command buffers the clean run waited for.
+        pub buffers: usize,
+        /// Sets of failed buffers tried; of them, how many ended with the clean run's reply
+        /// bit for bit (`same`), with its tokens and other rounding (`recovered`), with
+        /// another reply that the CPU finds as right as the clean one (`other`), and with the
+        /// named error (`refused`).
+        pub cases: usize,
+        pub same: usize,
+        pub recovered: usize,
+        pub other: usize,
+        pub refused: usize,
+        /// Largest difference of a log-probability from the clean run's, over the recovered.
+        pub worst: f32,
+    }
+
+    /// `run` (one request from a state that holds nothing: it resets what it must first) with
+    /// each of its command buffers reported as failed in turn (at most `most` of them, spread
+    /// over the run, and a few together, in a row and apart). Asserts that every such run
+    /// ends in one of three ways, and that a clean run after each is the first one's, bit for
+    /// bit:
+    ///
+    /// - with the clean run's reply: the same tokens, their log-probabilities within 0.02
+    ///   (what ran again ran on other kernels of the device, or on the CPU's);
+    /// - with a reply `valid` finds as right as the clean one. `valid` gives how far a
+    ///   reply's log-probabilities are from the CPU's of the same tokens fed one by one
+    ///   (infinite when a token is not the likeliest of its own step): at most twice the
+    ///   clean reply's distance (itself under 0.1), plus 0.05. For the models where a pass
+    ///   run again on the CPU changes which of two close tokens is chosen (Inkling-2's tiny
+    ///   one). What a half-written state gives is far from the CPU's of any tokens (2.4 and
+    ///   3.4 measured on that model);
+    /// - with the error of [`crate::gpu::PASS_LOST`], as an error or a panic.
+    pub fn failed_passes(
+        name: &str,
+        run: &mut dyn FnMut() -> anyhow::Result<Steps>,
+        most: usize,
+        valid: Option<&dyn Fn(&Steps) -> f32>,
+    ) -> Failed {
+        crate::gpu::inject_failures(&[usize::MAX]);
+        let clean = run().unwrap_or_else(|e| panic!("{name}: the clean run failed: {e:#}"));
+        let n = crate::gpu::metal_waits();
+        crate::gpu::inject_failures(&[]);
+        let mut out = Failed {
+            buffers: n,
+            ..Default::default()
+        };
+        if n == 0 {
+            eprintln!("[{name}: the device ran none of the request's passes: skipped]");
+            return out;
+        }
+        let base = valid.map(|v| v(&clean));
+        // (A prompt the device routes as the CPU does: the caller chooses them so.)
+        assert!(base.is_none_or(|b| b < 0.1), "{name}: the clean reply is {base:?} from the CPU's");
+        let stride = n.div_ceil(most.max(1));
+        let mut cases: Vec<Vec<usize>> = (1..=n).step_by(stride).map(|k| vec![k]).collect();
+        cases.push(vec![n]);
+        cases.push(vec![1, 2, 3]);
+        cases.push(vec![2, 5, 9, n / 2, n - 1]);
+        cases.push(vec![n / 2, n / 2 + 1, n]);
+        let toks = |s: &Steps| s.iter().map(|x| x.0).collect::<Vec<_>>();
+        for case in &cases {
+            crate::gpu::inject_failures(case);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut *run));
+            crate::gpu::inject_failures(&[]);
+            out.cases += 1;
+            let lost = |msg: &str| {
+                assert!(
+                    msg.contains(crate::gpu::PASS_LOST),
+                    "{name}: buffers {case:?} failed: an error that does not name the failed pass: {msg}"
+                );
+            };
+            match got {
+                Ok(Ok(got)) if got == clean => out.same += 1,
+                Ok(Ok(got)) => {
+                    // (Two tokens within rounding of each other may change places in a step's
+                    // list: by rank.)
+                    let far = got
+                        .iter()
+                        .zip(&clean)
+                        .flat_map(|(g, c)| g.1.iter().zip(&c.1).map(|(a, b)| (a.1 - b.1).abs()))
+                        .fold(0f32, f32::max);
+                    if toks(&got) == toks(&clean) && far < 0.02 {
+                        out.worst = out.worst.max(far);
+                        out.recovered += 1;
+                    } else {
+                        let (Some(valid), Some(base)) = (valid, base) else {
+                            panic!(
+                                "{name}: buffers {case:?} failed: another reply ({far} from the clean one's log-probabilities): {:?} against {:?}",
+                                toks(&got),
+                                toks(&clean)
+                            );
+                        };
+                        let d = valid(&got);
+                        assert!(
+                            d <= 2.0 * base + 0.05,
+                            "{name}: buffers {case:?} failed: another reply, {d} from the CPU's of its tokens (the clean one: {base}): {:?} against {:?}",
+                            toks(&got),
+                            toks(&clean)
+                        );
+                        out.other += 1;
+                    }
+                }
+                Ok(Err(e)) => {
+                    lost(&format!("{e:#}"));
+                    out.refused += 1;
+                }
+                Err(p) => {
+                    let msg = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    lost(&msg);
+                    out.refused += 1;
+                }
+            }
+            let again = run().unwrap_or_else(|e| panic!("{name}: the run after buffers {case:?} failed: {e:#}"));
+            assert!(
+                again == clean,
+                "{name}: the clean run after buffers {case:?} failed is not the first one"
+            );
+        }
+        assert_eq!(out.cases, out.same + out.recovered + out.other + out.refused);
+        eprintln!(
+            "[{name}: {} command buffers a request (its reply {base:.2?} from the CPU's); {} sets failed: {} ended with the clean reply bit for bit, {} with its tokens (log-probabilities within {:.1e}), {} with another the CPU finds as right, {} with the named error]",
+            out.buffers, out.cases, out.same, out.recovered, out.worst, out.other, out.refused
+        );
+        out
     }
 }

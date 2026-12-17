@@ -3198,6 +3198,11 @@ impl Dspark<'_> {
 
     /// The GPU plans a session runs on (the fast ones when it asks for them and they exist).
     fn gpu_plans(&self, fast: bool) -> Option<&GpuDraft> {
+        // (Not where this thread's passes are the CPU's, nor on a device that failed its
+        // check: the plans were built before either was known.)
+        if crate::gpu::withheld() {
+            return None;
+        }
         if fast && let Some(Some(g)) = self.gpu_fast.peek() {
             return Some(g);
         }

@@ -3911,7 +3911,8 @@ impl MetalBackend {
             void(enc, self.sels.end_encoding);
             void(cb, self.sels.commit);
             void(cb, self.sels.wait);
-            let ok = status(cb, self.sels.status) == 4; // MTLCommandBufferStatusCompleted
+            // (MTLCommandBufferStatusCompleted, unless a test fails it: `decode::waited`.)
+            let ok = decode::waited(self, cb, status(cb, self.sels.status));
             let t2 = Instant::now();
             if std::env::var_os("OXINFER_METAL_TRACE").is_some() {
                 let time: unsafe extern "C" fn(Id, Sel) -> f64 = self.o.msg_send();
@@ -4871,175 +4872,184 @@ impl Backend for MetalBackend {
         causal: bool,
         out: &mut [f32],
     ) -> bool {
-        let d = heads * dh;
-        if q.len() < tq * d || k.len() < tk * d || v.len() < tk * d || out.len() < tq * d || tq == 0 || tk == 0 {
-            return false;
-        }
-        if dh == 128 && !causal && self.mma().is_some_and(|m| m.units) {
-            return self.flash_attention_mma(q, k, v, tq, tk, heads, !crate::gpu::exact_attention(), out);
-        }
-        if (dh == 64 || dh == 128) && !causal {
-            return self.flash_attention(q, k, v, tq, tk, heads, dh, out);
-        }
-        // GEMM tiling: out rows (keys, value dims) in multiples of 64, K in multiples of 32.
-        let (dhp, dho, tkp, tqp) = (
-            dh.next_multiple_of(32),
-            dh.next_multiple_of(64),
-            tk.next_multiple_of(64),
-            tq.next_multiple_of(64),
-        );
-        let mut st = self.staging.lock().unwrap();
-        let st = &mut *st;
-        let ok = self.grow(&mut st.aq, heads * tqp * dhp * 4)
-            && self.grow(&mut st.ak, heads * tkp * dhp * 4)
-            && self.grow(&mut st.av, heads * dho * tkp * 4)
-            && self.grow(&mut st.asc, tqp * tkp * 4)
-            && self.grow(&mut st.ao, heads * tqp * dho * 4);
-        if !ok {
-            return false;
-        }
-        let contents: MsgPtr = self.o.msg_send();
-        let t0 = Instant::now();
-        unsafe {
-            // Per-head operands, zero padded (padding contributes nothing to any product).
-            let qp = contents(st.aq.id, self.sels.contents) as *mut f32;
-            let kp = contents(st.ak.id, self.sels.contents) as *mut f32;
-            let vp = contents(st.av.id, self.sels.contents) as *mut f32;
-            std::ptr::write_bytes(qp, 0, heads * tqp * dhp);
-            std::ptr::write_bytes(kp, 0, heads * tkp * dhp);
-            std::ptr::write_bytes(vp, 0, heads * dho * tkp);
-            for h in 0..heads {
-                for i in 0..tq {
-                    std::ptr::copy_nonoverlapping(q.as_ptr().add(i * d + h * dh), qp.add((h * tqp + i) * dhp), dh);
-                }
-                for j in 0..tk {
-                    std::ptr::copy_nonoverlapping(k.as_ptr().add(j * d + h * dh), kp.add((h * tkp + j) * dhp), dh);
-                    for c in 0..dh {
-                        *vp.add((h * dho + c) * tkp + j) = v[j * d + h * dh + c];
-                    }
-                }
+        // (The body as a closure: what it gives back then gets what every pass read back
+        // from the device gets, `decode::pass_ran`.)
+        let mut run = || -> bool {
+            let d = heads * dh;
+            if q.len() < tq * d || k.len() < tk * d || v.len() < tk * d || out.len() < tq * d || tq == 0 || tk == 0 {
+                return false;
             }
-        }
-        let msg0: Msg0 = self.o.msg_send();
-        let set_pipe: MsgSetPipe = self.o.msg_send();
-        let set_buf: MsgSetBuffer = self.o.msg_send();
-        let set_bytes: MsgSetBytes = self.o.msg_send();
-        let dispatch: MsgDispatch = self.o.msg_send();
-        let void: MsgVoid = self.o.msg_send();
-        let status: MsgU = self.o.msg_send();
-        unsafe {
-            let t1 = Instant::now();
-            let pool = (self.sels.pool_push)();
-            let cb = msg0(self.queue, self.sels.command_buffer);
-            let enc = msg0(cb, self.sels.compute_encoder);
-            #[repr(C)]
-            struct Sm {
-                cols: u32,
-                ld: u32,
-                scale: f32,
-                causal: u32,
+            if dh == 128 && !causal && self.mma().is_some_and(|m| m.units) {
+                return self.flash_attention_mma(q, k, v, tq, tk, heads, !crate::gpu::exact_attention(), out);
             }
-            let sm = Sm {
-                cols: tk as u32,
-                ld: tkp as u32,
-                scale: 1.0 / (dh as f32).sqrt(),
-                causal: causal as u32,
-            };
-            for h in 0..heads {
-                // Scores: keys as the "weights" ([tkp, dhp]), queries as the input.
-                let p = Params {
-                    n_out: tkp as u32,
-                    n_in: dhp as u32,
-                    w_off: 0,
-                    s_off: 0,
-                };
-                set_pipe(enc, self.sels.set_pipeline, self.gemm_f32);
-                set_buf(enc, self.sels.set_buffer, st.ak.id, h * tkp * dhp * 4, 0);
-                set_buf(enc, self.sels.set_buffer, st.ak.id, 0, 1);
-                set_buf(enc, self.sels.set_buffer, st.aq.id, h * tqp * dhp * 4, 2);
-                set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 3);
-                set_bytes(
-                    enc,
-                    self.sels.set_bytes,
-                    &p as *const Params as *const c_void,
-                    std::mem::size_of::<Params>(),
-                    4,
-                );
-                dispatch(
-                    enc,
-                    self.sels.dispatch,
-                    &MtlSize {
-                        w: tkp / TILE,
-                        h: tqp / TILE,
-                        d: 1,
-                    },
-                    &MtlSize { w: 128, h: 1, d: 1 },
-                );
-                set_pipe(enc, self.sels.set_pipeline, self.softmax);
-                set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 0);
-                set_bytes(
-                    enc,
-                    self.sels.set_bytes,
-                    &sm as *const Sm as *const c_void,
-                    std::mem::size_of::<Sm>(),
-                    1,
-                );
-                dispatch(
-                    enc,
-                    self.sels.dispatch,
-                    &MtlSize { w: tqp, h: 1, d: 1 },
-                    &MtlSize { w: 32, h: 1, d: 1 },
-                );
-                // Output: transposed values as the "weights" ([dho, tkp]), probabilities as the input.
-                let p = Params {
-                    n_out: dho as u32,
-                    n_in: tkp as u32,
-                    w_off: 0,
-                    s_off: 0,
-                };
-                set_pipe(enc, self.sels.set_pipeline, self.gemm_f32);
-                set_buf(enc, self.sels.set_buffer, st.av.id, h * dho * tkp * 4, 0);
-                set_buf(enc, self.sels.set_buffer, st.av.id, 0, 1);
-                set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 2);
-                set_buf(enc, self.sels.set_buffer, st.ao.id, h * tqp * dho * 4, 3);
-                set_bytes(
-                    enc,
-                    self.sels.set_bytes,
-                    &p as *const Params as *const c_void,
-                    std::mem::size_of::<Params>(),
-                    4,
-                );
-                dispatch(
-                    enc,
-                    self.sels.dispatch,
-                    &MtlSize {
-                        w: dho / TILE,
-                        h: tqp / TILE,
-                        d: 1,
-                    },
-                    &MtlSize { w: 128, h: 1, d: 1 },
-                );
+            if (dh == 64 || dh == 128) && !causal {
+                return self.flash_attention(q, k, v, tq, tk, heads, dh, out);
             }
-            void(enc, self.sels.end_encoding);
-            void(cb, self.sels.commit);
-            void(cb, self.sels.wait);
-            let ok = status(cb, self.sels.status) == 4;
-            let t2 = Instant::now();
-            if ok {
-                let op = contents(st.ao.id, self.sels.contents) as *const f32;
+            // GEMM tiling: out rows (keys, value dims) in multiples of 64, K in multiples of 32.
+            let (dhp, dho, tkp, tqp) = (
+                dh.next_multiple_of(32),
+                dh.next_multiple_of(64),
+                tk.next_multiple_of(64),
+                tq.next_multiple_of(64),
+            );
+            let mut st = self.staging.lock().unwrap();
+            let st = &mut *st;
+            let ok = self.grow(&mut st.aq, heads * tqp * dhp * 4)
+                && self.grow(&mut st.ak, heads * tkp * dhp * 4)
+                && self.grow(&mut st.av, heads * dho * tkp * 4)
+                && self.grow(&mut st.asc, tqp * tkp * 4)
+                && self.grow(&mut st.ao, heads * tqp * dho * 4);
+            if !ok {
+                return false;
+            }
+            let contents: MsgPtr = self.o.msg_send();
+            let t0 = Instant::now();
+            unsafe {
+                // Per-head operands, zero padded (padding contributes nothing to any product).
+                let qp = contents(st.aq.id, self.sels.contents) as *mut f32;
+                let kp = contents(st.ak.id, self.sels.contents) as *mut f32;
+                let vp = contents(st.av.id, self.sels.contents) as *mut f32;
+                std::ptr::write_bytes(qp, 0, heads * tqp * dhp);
+                std::ptr::write_bytes(kp, 0, heads * tkp * dhp);
+                std::ptr::write_bytes(vp, 0, heads * dho * tkp);
                 for h in 0..heads {
                     for i in 0..tq {
-                        std::ptr::copy_nonoverlapping(op.add((h * tqp + i) * dho), out.as_mut_ptr().add(i * d + h * dh), dh);
+                        std::ptr::copy_nonoverlapping(q.as_ptr().add(i * d + h * dh), qp.add((h * tqp + i) * dhp), dh);
+                    }
+                    for j in 0..tk {
+                        std::ptr::copy_nonoverlapping(k.as_ptr().add(j * d + h * dh), kp.add((h * tkp + j) * dhp), dh);
+                        for c in 0..dh {
+                            *vp.add((h * dho + c) * tkp + j) = v[j * d + h * dh + c];
+                        }
                     }
                 }
             }
-            (self.sels.pool_pop)(pool);
-            self.stats.calls.fetch_add(1, Ordering::Relaxed);
-            self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
-            self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
-            self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            ok
+            let msg0: Msg0 = self.o.msg_send();
+            let set_pipe: MsgSetPipe = self.o.msg_send();
+            let set_buf: MsgSetBuffer = self.o.msg_send();
+            let set_bytes: MsgSetBytes = self.o.msg_send();
+            let dispatch: MsgDispatch = self.o.msg_send();
+            let void: MsgVoid = self.o.msg_send();
+            let status: MsgU = self.o.msg_send();
+            unsafe {
+                let t1 = Instant::now();
+                let pool = (self.sels.pool_push)();
+                let cb = msg0(self.queue, self.sels.command_buffer);
+                let enc = msg0(cb, self.sels.compute_encoder);
+                #[repr(C)]
+                struct Sm {
+                    cols: u32,
+                    ld: u32,
+                    scale: f32,
+                    causal: u32,
+                }
+                let sm = Sm {
+                    cols: tk as u32,
+                    ld: tkp as u32,
+                    scale: 1.0 / (dh as f32).sqrt(),
+                    causal: causal as u32,
+                };
+                for h in 0..heads {
+                    // Scores: keys as the "weights" ([tkp, dhp]), queries as the input.
+                    let p = Params {
+                        n_out: tkp as u32,
+                        n_in: dhp as u32,
+                        w_off: 0,
+                        s_off: 0,
+                    };
+                    set_pipe(enc, self.sels.set_pipeline, self.gemm_f32);
+                    set_buf(enc, self.sels.set_buffer, st.ak.id, h * tkp * dhp * 4, 0);
+                    set_buf(enc, self.sels.set_buffer, st.ak.id, 0, 1);
+                    set_buf(enc, self.sels.set_buffer, st.aq.id, h * tqp * dhp * 4, 2);
+                    set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 3);
+                    set_bytes(
+                        enc,
+                        self.sels.set_bytes,
+                        &p as *const Params as *const c_void,
+                        std::mem::size_of::<Params>(),
+                        4,
+                    );
+                    dispatch(
+                        enc,
+                        self.sels.dispatch,
+                        &MtlSize {
+                            w: tkp / TILE,
+                            h: tqp / TILE,
+                            d: 1,
+                        },
+                        &MtlSize { w: 128, h: 1, d: 1 },
+                    );
+                    set_pipe(enc, self.sels.set_pipeline, self.softmax);
+                    set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 0);
+                    set_bytes(
+                        enc,
+                        self.sels.set_bytes,
+                        &sm as *const Sm as *const c_void,
+                        std::mem::size_of::<Sm>(),
+                        1,
+                    );
+                    dispatch(
+                        enc,
+                        self.sels.dispatch,
+                        &MtlSize { w: tqp, h: 1, d: 1 },
+                        &MtlSize { w: 32, h: 1, d: 1 },
+                    );
+                    // Output: transposed values as the "weights" ([dho, tkp]), probabilities as the input.
+                    let p = Params {
+                        n_out: dho as u32,
+                        n_in: tkp as u32,
+                        w_off: 0,
+                        s_off: 0,
+                    };
+                    set_pipe(enc, self.sels.set_pipeline, self.gemm_f32);
+                    set_buf(enc, self.sels.set_buffer, st.av.id, h * dho * tkp * 4, 0);
+                    set_buf(enc, self.sels.set_buffer, st.av.id, 0, 1);
+                    set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 2);
+                    set_buf(enc, self.sels.set_buffer, st.ao.id, h * tqp * dho * 4, 3);
+                    set_bytes(
+                        enc,
+                        self.sels.set_bytes,
+                        &p as *const Params as *const c_void,
+                        std::mem::size_of::<Params>(),
+                        4,
+                    );
+                    dispatch(
+                        enc,
+                        self.sels.dispatch,
+                        &MtlSize {
+                            w: dho / TILE,
+                            h: tqp / TILE,
+                            d: 1,
+                        },
+                        &MtlSize { w: 128, h: 1, d: 1 },
+                    );
+                }
+                void(enc, self.sels.end_encoding);
+                void(cb, self.sels.commit);
+                void(cb, self.sels.wait);
+                let ok = decode::waited(self, cb, status(cb, self.sels.status));
+                let t2 = Instant::now();
+                if ok {
+                    let op = contents(st.ao.id, self.sels.contents) as *const f32;
+                    for h in 0..heads {
+                        for i in 0..tq {
+                            std::ptr::copy_nonoverlapping(op.add((h * tqp + i) * dho), out.as_mut_ptr().add(i * d + h * dh), dh);
+                        }
+                    }
+                }
+                (self.sels.pool_pop)(pool);
+                self.stats.calls.fetch_add(1, Ordering::Relaxed);
+                self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+                self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+                self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                ok
+            }
+        };
+        let ok = run();
+        if ok {
+            decode::pass_ran(&mut out[..tq * heads * dh]);
         }
+        ok
     }
 
     fn decodes(&self) -> bool {
@@ -5347,311 +5357,332 @@ impl Backend for MetalBackend {
     }
 
     fn moe(&self, x: &[f32], t: usize, h: usize, mi: usize, routes: &[Vec<(usize, f32)>], dev: &DeviceWeight, y: &mut [f32]) -> bool {
-        if !crate::gpu::moe_offload() {
-            return false;
-        }
-        let (Some(m), Some(md)) = (self.mma(), dev.downcast_ref::<MoeDev>()) else {
-            return false;
-        };
-        let k = routes.first().map_or(0, |r| r.len());
-        if t == 0 || k == 0 || routes.len() != t || routes.iter().any(|r| r.len() != k) || x.len() < t * h || y.len() < t * h {
-            return false;
-        }
-        // Rows per expert, in expert order: the gathered input is one segment per expert, padded
-        // to whole tiles (partial tiles take a slower path in the tensor ops; padding rows come
-        // from a zero row after the input and are never read back).
-        let mut count: Vec<usize> = Vec::new();
-        for &(e, _) in routes.iter().flatten() {
-            if e >= md.n_exp {
+        // (The body as a closure: what it gives back then gets what every pass read back
+        // from the device gets, `decode::pass_ran`.)
+        let mut run = || -> bool {
+            if !crate::gpu::moe_offload() {
                 return false;
             }
-            if e >= count.len() {
-                count.resize(e + 1, 0);
-            }
-            count[e] += 1;
-        }
-        let (tiles, ntiles, mut start, rows) = group_tiles(&count);
-        // Gathered row sources, and each token's (row, weight) slots for the combination.
-        let mut src = vec![t as u32; rows];
-        let mut slots = vec![[0u32; 2]; t * k];
-        for (ti, r) in routes.iter().enumerate() {
-            for (j, &(e, w)) in r.iter().enumerate() {
-                let i = start[e];
-                start[e] += 1;
-                src[i] = ti as u32;
-                slots[ti * k + j] = [i as u32, w.to_bits()];
-            }
-        }
-        let mut st = self.staging.lock().unwrap();
-        let st = &mut *st;
-        let pad = rows + 128;
-        let ok = self.ensure_staging(st, (t + 1) * h * 4, t * h * 4)
-            && self.grow(&mut st.xh, rows * h * 2)
-            && self.grow(&mut st.rs, pad * 4)
-            && self.grow(&mut st.m_gu, rows * 2 * mi * 4)
-            && self.grow(&mut st.m_ah, rows * mi * 2)
-            && self.grow(&mut st.m_rs2, pad * 4)
-            && self.grow(&mut st.m_o, rows * h * 4)
-            && self.grow(&mut st.m_src, rows * 4)
-            && self.grow(&mut st.m_tiles, tiles.len() * 16)
-            && self.grow(&mut st.m_slots, slots.len() * 8);
-        if !ok {
-            return false;
-        }
-        let t0 = Instant::now();
-        // SAFETY: every buffer was just sized for what is copied into it.
-        unsafe {
-            let cp = |dst: Id, src: *const u8, n: usize| std::ptr::copy_nonoverlapping(src, self.contents(dst), n);
-            par_copy(self.contents(st.x) as *mut f32, x.as_ptr(), t * h);
-            std::ptr::write_bytes((self.contents(st.x) as *mut f32).add(t * h), 0, h);
-            cp(st.m_src.id, src.as_ptr() as *const u8, rows * 4);
-            cp(st.m_tiles.id, tiles.as_ptr() as *const u8, tiles.len() * 16);
-            cp(st.m_slots.id, slots.as_ptr() as *const u8, slots.len() * 8);
-        }
-        let params = |n_out: usize, n_in: usize, s_off: u32| MmaParams {
-            n_out: n_out as u32,
-            n_in: n_in as u32,
-            w_off: 0,
-            s_off,
-            rows: rows as u32,
-            _p: [0; 3],
-        };
-        let resident: Vec<Id> = match md.residency {
-            Some(_) => Vec::new(),
-            None => md.bufs.iter().map(|b| b.id).collect(),
-        };
-        let encode = |e: &Enc, _: &()| {
-            e.use_resources(&resident);
-            self.encode_x_half(e, st.x, st.xh.id, st.rs.id, h, rows, Some(st.m_src.id));
-            // One grid per tile size (disjoint rows: no barrier between them).
-            let grouped = |pipes: [Id; 3], ep: Id, xh: Id, out: (Id, usize), rs: Id, p: &MmaParams| {
-                let mut first = 0;
-                for (pipe, n) in [pipes[1], pipes[0], pipes[2]].into_iter().zip(ntiles) {
-                    if n > 0 {
-                        e.pipe(pipe);
-                        e.buf(ep, 0, 0);
-                        e.buf(st.m_tiles.id, first * 16, 1);
-                        e.buf(xh, 0, 2);
-                        e.buf(out.0, out.1, 3);
-                        e.bytes(p, 4);
-                        e.buf(rs, 0, 5);
-                        e.dispatch((p.n_out as usize / 64, n), 128);
-                    }
-                    first += n;
-                }
+            let (Some(m), Some(md)) = (self.mma(), dev.downcast_ref::<MoeDev>()) else {
+                return false;
             };
-            match md.up {
-                // Gate rows [rows, mi], then up rows [rows, mi].
-                Some((pu, rb, ep)) => {
-                    grouped(
+            let k = routes.first().map_or(0, |r| r.len());
+            if t == 0 || k == 0 || routes.len() != t || routes.iter().any(|r| r.len() != k) || x.len() < t * h || y.len() < t * h {
+                return false;
+            }
+            // Rows per expert, in expert order: the gathered input is one segment per expert, padded
+            // to whole tiles (partial tiles take a slower path in the tensor ops; padding rows come
+            // from a zero row after the input and are never read back).
+            let mut count: Vec<usize> = Vec::new();
+            for &(e, _) in routes.iter().flatten() {
+                if e >= md.n_exp {
+                    return false;
+                }
+                if e >= count.len() {
+                    count.resize(e + 1, 0);
+                }
+                count[e] += 1;
+            }
+            let (tiles, ntiles, mut start, rows) = group_tiles(&count);
+            // Gathered row sources, and each token's (row, weight) slots for the combination.
+            let mut src = vec![t as u32; rows];
+            let mut slots = vec![[0u32; 2]; t * k];
+            for (ti, r) in routes.iter().enumerate() {
+                for (j, &(e, w)) in r.iter().enumerate() {
+                    let i = start[e];
+                    start[e] += 1;
+                    src[i] = ti as u32;
+                    slots[ti * k + j] = [i as u32, w.to_bits()];
+                }
+            }
+            let mut st = self.staging.lock().unwrap();
+            let st = &mut *st;
+            let pad = rows + 128;
+            let ok = self.ensure_staging(st, (t + 1) * h * 4, t * h * 4)
+                && self.grow(&mut st.xh, rows * h * 2)
+                && self.grow(&mut st.rs, pad * 4)
+                && self.grow(&mut st.m_gu, rows * 2 * mi * 4)
+                && self.grow(&mut st.m_ah, rows * mi * 2)
+                && self.grow(&mut st.m_rs2, pad * 4)
+                && self.grow(&mut st.m_o, rows * h * 4)
+                && self.grow(&mut st.m_src, rows * 4)
+                && self.grow(&mut st.m_tiles, tiles.len() * 16)
+                && self.grow(&mut st.m_slots, slots.len() * 8);
+            if !ok {
+                return false;
+            }
+            let t0 = Instant::now();
+            // SAFETY: every buffer was just sized for what is copied into it.
+            unsafe {
+                let cp = |dst: Id, src: *const u8, n: usize| std::ptr::copy_nonoverlapping(src, self.contents(dst), n);
+                par_copy(self.contents(st.x) as *mut f32, x.as_ptr(), t * h);
+                std::ptr::write_bytes((self.contents(st.x) as *mut f32).add(t * h), 0, h);
+                cp(st.m_src.id, src.as_ptr() as *const u8, rows * 4);
+                cp(st.m_tiles.id, tiles.as_ptr() as *const u8, tiles.len() * 16);
+                cp(st.m_slots.id, slots.as_ptr() as *const u8, slots.len() * 8);
+            }
+            let params = |n_out: usize, n_in: usize, s_off: u32| MmaParams {
+                n_out: n_out as u32,
+                n_in: n_in as u32,
+                w_off: 0,
+                s_off,
+                rows: rows as u32,
+                _p: [0; 3],
+            };
+            let resident: Vec<Id> = match md.residency {
+                Some(_) => Vec::new(),
+                None => md.bufs.iter().map(|b| b.id).collect(),
+            };
+            let encode = |e: &Enc, _: &()| {
+                e.use_resources(&resident);
+                self.encode_x_half(e, st.x, st.xh.id, st.rs.id, h, rows, Some(st.m_src.id));
+                // One grid per tile size (disjoint rows: no barrier between them).
+                let grouped = |pipes: [Id; 3], ep: Id, xh: Id, out: (Id, usize), rs: Id, p: &MmaParams| {
+                    let mut first = 0;
+                    for (pipe, n) in [pipes[1], pipes[0], pipes[2]].into_iter().zip(ntiles) {
+                        if n > 0 {
+                            e.pipe(pipe);
+                            e.buf(ep, 0, 0);
+                            e.buf(st.m_tiles.id, first * 16, 1);
+                            e.buf(xh, 0, 2);
+                            e.buf(out.0, out.1, 3);
+                            e.bytes(p, 4);
+                            e.buf(rs, 0, 5);
+                            e.dispatch((p.n_out as usize / 64, n), 128);
+                        }
+                        first += n;
+                    }
+                };
+                match md.up {
+                    // Gate rows [rows, mi], then up rows [rows, mi].
+                    Some((pu, rb, ep)) => {
+                        grouped(
+                            md.pipes.0,
+                            md.ep.0,
+                            st.xh.id,
+                            (st.m_gu.id, 0),
+                            st.rs.id,
+                            &params(mi, h, md.row_bytes.0),
+                        );
+                        grouped(pu, ep, st.xh.id, (st.m_gu.id, rows * mi * 4), st.rs.id, &params(mi, h, rb));
+                    }
+                    None => grouped(
                         md.pipes.0,
                         md.ep.0,
                         st.xh.id,
                         (st.m_gu.id, 0),
                         st.rs.id,
-                        &params(mi, h, md.row_bytes.0),
-                    );
-                    grouped(pu, ep, st.xh.id, (st.m_gu.id, rows * mi * 4), st.rs.id, &params(mi, h, rb));
+                        &params(2 * mi, h, md.row_bytes.0),
+                    ),
                 }
-                None => grouped(
-                    md.pipes.0,
-                    md.ep.0,
-                    st.xh.id,
-                    (st.m_gu.id, 0),
-                    st.rs.id,
-                    &params(2 * mi, h, md.row_bytes.0),
-                ),
-            }
-            #[repr(C)]
-            struct Sh {
-                n: u32,
-                gelu: u32,
-                split: u32,
-                limit: f32,
-            }
-            e.pipe(m.silu_half);
-            e.buf(st.m_gu.id, 0, 0);
-            e.buf(st.m_ah.id, 0, 1);
-            e.buf(st.m_rs2.id, 0, 2);
-            e.bytes(
-                &Sh {
-                    n: mi as u32,
-                    gelu: (md.act == crate::gpu::MoeAct::GeluTanh) as u32,
-                    split: if md.up.is_some() { rows as u32 } else { 0 },
-                    limit: match md.act {
-                        crate::gpu::MoeAct::SiluClamp(l) => l,
-                        _ => 0.0,
+                #[repr(C)]
+                struct Sh {
+                    n: u32,
+                    gelu: u32,
+                    split: u32,
+                    limit: f32,
+                }
+                e.pipe(m.silu_half);
+                e.buf(st.m_gu.id, 0, 0);
+                e.buf(st.m_ah.id, 0, 1);
+                e.buf(st.m_rs2.id, 0, 2);
+                e.bytes(
+                    &Sh {
+                        n: mi as u32,
+                        gelu: (md.act == crate::gpu::MoeAct::GeluTanh) as u32,
+                        split: if md.up.is_some() { rows as u32 } else { 0 },
+                        limit: match md.act {
+                            crate::gpu::MoeAct::SiluClamp(l) => l,
+                            _ => 0.0,
+                        },
                     },
-                },
-                3,
-            );
-            e.dispatch((rows, 1), 256);
-            grouped(
-                md.pipes.1,
-                md.ep.1,
-                st.m_ah.id,
-                (st.m_o.id, 0),
-                st.m_rs2.id,
-                &params(h, mi, md.row_bytes.1),
-            );
-            #[repr(C)]
-            struct Cb {
-                n: u32,
-                k: u32,
-                ldo: u32,
-                _p: u32,
-            }
-            e.pipe(m.combine);
-            e.buf(st.m_o.id, 0, 0);
-            e.buf(st.m_slots.id, 0, 1);
-            e.buf(st.y, 0, 2);
-            e.bytes(
-                &Cb {
-                    n: h as u32,
-                    k: k as u32,
-                    ldo: h as u32,
-                    _p: 0,
-                },
-                3,
-            );
-            e.dispatch(((h / 4).div_ceil(64), t), 64);
-        };
-        let out = self.contents(st.y) as *const f32;
-        let read_back = |_: &mut ()| {
-            // SAFETY: the output buffer holds t * h floats.
-            let out = unsafe { std::slice::from_raw_parts(out, t * h) };
-            crate::kernels::for_chunks(&mut y[..t * h], h, t > 1, |ti, row| {
-                for (a, b) in row.iter_mut().zip(&out[ti * h..(ti + 1) * h]) {
-                    *a += b;
+                    3,
+                );
+                e.dispatch((rows, 1), 256);
+                grouped(
+                    md.pipes.1,
+                    md.ep.1,
+                    st.m_ah.id,
+                    (st.m_o.id, 0),
+                    st.m_rs2.id,
+                    &params(h, mi, md.row_bytes.1),
+                );
+                #[repr(C)]
+                struct Cb {
+                    n: u32,
+                    k: u32,
+                    ldo: u32,
+                    _p: u32,
                 }
-            });
+                e.pipe(m.combine);
+                e.buf(st.m_o.id, 0, 0);
+                e.buf(st.m_slots.id, 0, 1);
+                e.buf(st.y, 0, 2);
+                e.bytes(
+                    &Cb {
+                        n: h as u32,
+                        k: k as u32,
+                        ldo: h as u32,
+                        _p: 0,
+                    },
+                    3,
+                );
+                e.dispatch(((h / 4).div_ceil(64), t), 64);
+            };
+            let out = self.contents(st.y) as *const f32;
+            let read_back = |_: &mut ()| {
+                // SAFETY: the output buffer holds t * h floats.
+                let out = unsafe { std::slice::from_raw_parts(out, t * h) };
+                crate::kernels::for_chunks(&mut y[..t * h], h, t > 1, |ti, row| {
+                    for (a, b) in row.iter_mut().zip(&out[ti * h..(ti + 1) * h]) {
+                        *a += b;
+                    }
+                });
+            };
+            self.submit(t0, &mut (), encode, read_back)
         };
-        self.submit(t0, &mut (), encode, read_back)
+        let ok = run();
+        if ok {
+            decode::pass_ran(&mut y[..t * h]);
+        }
+        ok
     }
 
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool {
-        if jobs.is_empty() || !n_in.is_multiple_of(32) || x.len() < t * n_in {
-            return false;
-        }
-        if self.mma().is_some()
-            && let Some(ok) = self.matmul_mma(x, t, n_in, jobs)
-        {
-            return ok;
-        }
-        let t_pad = t.div_ceil(TILE) * TILE;
-        let mut y_total = 0;
-        for j in jobs.iter() {
-            if j.n_out % TILE != 0 || j.y.len() < t * j.n_out || j.dev.downcast_ref::<MetalWeight>().is_none() {
+        // (The body as a closure: what it gives back then gets what every pass read back
+        // from the device gets, `decode::pass_ran`.)
+        let mut run = || -> bool {
+            if jobs.is_empty() || !n_in.is_multiple_of(32) || x.len() < t * n_in {
                 return false;
             }
-            y_total += t_pad * j.n_out;
-        }
-        let mut st = self.staging.lock().unwrap();
-        if !self.ensure_staging(&mut st, t_pad * n_in * 4, y_total * 4) {
-            return false;
-        }
-        let contents: MsgPtr = self.o.msg_send();
-        let t0 = Instant::now();
-        unsafe {
-            let xp = contents(st.x, self.sels.contents) as *mut f32;
-            std::ptr::copy_nonoverlapping(x.as_ptr(), xp, t * n_in);
-            if t_pad > t {
-                std::ptr::write_bytes(xp.add(t * n_in), 0, (t_pad - t) * n_in);
+            if self.mma().is_some()
+                && let Some(ok) = self.matmul_mma(x, t, n_in, jobs)
+            {
+                return ok;
             }
-        }
-        let msg0: Msg0 = self.o.msg_send();
-        let set_pipe: MsgSetPipe = self.o.msg_send();
-        let set_buf: MsgSetBuffer = self.o.msg_send();
-        let set_bytes: MsgSetBytes = self.o.msg_send();
-        let dispatch: MsgDispatch = self.o.msg_send();
-        let void: MsgVoid = self.o.msg_send();
-        let status: MsgU = self.o.msg_send();
-        unsafe {
-            let t1 = Instant::now();
-            let pool = (self.sels.pool_push)();
-            let cb = msg0(self.queue, self.sels.command_buffer);
-            let enc = msg0(cb, self.sels.compute_encoder);
-            set_buf(enc, self.sels.set_buffer, st.x, 0, 2);
-            let mut y_off = 0usize;
+            let t_pad = t.div_ceil(TILE) * TILE;
+            let mut y_total = 0;
             for j in jobs.iter() {
-                let mw = j.dev.downcast_ref::<MetalWeight>().unwrap();
-                let (fi, elem_bytes, scale_bytes) = format_index(&j.w);
-                // GGUF: byte offset of the data, and the row length in bytes in place of s_off.
-                let (s_off, pipe) = match &j.w {
-                    WeightRef::Gguf(m) => (gguf_s_off(m, mw), self.gguf_pipe(m.kind).unwrap()),
-                    _ => (
-                        mw.scales.as_ref().map(|s| s.offset_bytes / scale_bytes).unwrap_or(0),
-                        if mw.offsets.is_some() { self.pipe_q4a } else { self.pipes[fi] },
-                    ),
-                };
-                let params = Params {
-                    n_out: j.n_out as u32,
-                    n_in: n_in as u32,
-                    w_off: (mw.data.offset_bytes / elem_bytes) as u32,
-                    s_off: s_off as u32,
-                };
-                set_pipe(enc, self.sels.set_pipeline, pipe);
-                if let Some((ob, gpr, gk)) = &mw.offsets {
-                    let op = OffsetParams {
-                        o_off: (ob.offset_bytes / 2) as u32,
-                        gpr: *gpr,
-                        gk: *gk,
-                        _p: 0,
+                if j.n_out % TILE != 0 || j.y.len() < t * j.n_out || j.dev.downcast_ref::<MetalWeight>().is_none() {
+                    return false;
+                }
+                y_total += t_pad * j.n_out;
+            }
+            let mut st = self.staging.lock().unwrap();
+            if !self.ensure_staging(&mut st, t_pad * n_in * 4, y_total * 4) {
+                return false;
+            }
+            let contents: MsgPtr = self.o.msg_send();
+            let t0 = Instant::now();
+            unsafe {
+                let xp = contents(st.x, self.sels.contents) as *mut f32;
+                std::ptr::copy_nonoverlapping(x.as_ptr(), xp, t * n_in);
+                if t_pad > t {
+                    std::ptr::write_bytes(xp.add(t * n_in), 0, (t_pad - t) * n_in);
+                }
+            }
+            let msg0: Msg0 = self.o.msg_send();
+            let set_pipe: MsgSetPipe = self.o.msg_send();
+            let set_buf: MsgSetBuffer = self.o.msg_send();
+            let set_bytes: MsgSetBytes = self.o.msg_send();
+            let dispatch: MsgDispatch = self.o.msg_send();
+            let void: MsgVoid = self.o.msg_send();
+            let status: MsgU = self.o.msg_send();
+            unsafe {
+                let t1 = Instant::now();
+                let pool = (self.sels.pool_push)();
+                let cb = msg0(self.queue, self.sels.command_buffer);
+                let enc = msg0(cb, self.sels.compute_encoder);
+                set_buf(enc, self.sels.set_buffer, st.x, 0, 2);
+                let mut y_off = 0usize;
+                for j in jobs.iter() {
+                    let mw = j.dev.downcast_ref::<MetalWeight>().unwrap();
+                    let (fi, elem_bytes, scale_bytes) = format_index(&j.w);
+                    // GGUF: byte offset of the data, and the row length in bytes in place of s_off.
+                    let (s_off, pipe) = match &j.w {
+                        WeightRef::Gguf(m) => (gguf_s_off(m, mw), self.gguf_pipe(m.kind).unwrap()),
+                        _ => (
+                            mw.scales.as_ref().map(|s| s.offset_bytes / scale_bytes).unwrap_or(0),
+                            if mw.offsets.is_some() { self.pipe_q4a } else { self.pipes[fi] },
+                        ),
                     };
-                    set_buf(enc, self.sels.set_buffer, ob.id, 0, 5);
+                    let params = Params {
+                        n_out: j.n_out as u32,
+                        n_in: n_in as u32,
+                        w_off: (mw.data.offset_bytes / elem_bytes) as u32,
+                        s_off: s_off as u32,
+                    };
+                    set_pipe(enc, self.sels.set_pipeline, pipe);
+                    if let Some((ob, gpr, gk)) = &mw.offsets {
+                        let op = OffsetParams {
+                            o_off: (ob.offset_bytes / 2) as u32,
+                            gpr: *gpr,
+                            gk: *gk,
+                            _p: 0,
+                        };
+                        set_buf(enc, self.sels.set_buffer, ob.id, 0, 5);
+                        set_bytes(
+                            enc,
+                            self.sels.set_bytes,
+                            &op as *const OffsetParams as *const c_void,
+                            std::mem::size_of::<OffsetParams>(),
+                            6,
+                        );
+                    }
+                    set_buf(enc, self.sels.set_buffer, mw.data.id, 0, 0);
+                    set_buf(
+                        enc,
+                        self.sels.set_buffer,
+                        mw.scales.as_ref().map(|s| s.id).unwrap_or(mw.data.id),
+                        0,
+                        1,
+                    );
+                    set_buf(enc, self.sels.set_buffer, st.y, y_off * 4, 3);
                     set_bytes(
                         enc,
                         self.sels.set_bytes,
-                        &op as *const OffsetParams as *const c_void,
-                        std::mem::size_of::<OffsetParams>(),
-                        6,
+                        &params as *const Params as *const c_void,
+                        std::mem::size_of::<Params>(),
+                        4,
                     );
-                }
-                set_buf(enc, self.sels.set_buffer, mw.data.id, 0, 0);
-                set_buf(
-                    enc,
-                    self.sels.set_buffer,
-                    mw.scales.as_ref().map(|s| s.id).unwrap_or(mw.data.id),
-                    0,
-                    1,
-                );
-                set_buf(enc, self.sels.set_buffer, st.y, y_off * 4, 3);
-                set_bytes(
-                    enc,
-                    self.sels.set_bytes,
-                    &params as *const Params as *const c_void,
-                    std::mem::size_of::<Params>(),
-                    4,
-                );
-                let groups = MtlSize {
-                    w: j.n_out / TILE,
-                    h: t_pad / TILE,
-                    d: 1,
-                };
-                let threads = MtlSize { w: 128, h: 1, d: 1 };
-                dispatch(enc, self.sels.dispatch, &groups, &threads);
-                y_off += t_pad * j.n_out;
-            }
-            void(enc, self.sels.end_encoding);
-            void(cb, self.sels.commit);
-            void(cb, self.sels.wait);
-            let ok = status(cb, self.sels.status) == 4; // MTLCommandBufferStatusCompleted
-            let t2 = Instant::now();
-            if ok {
-                let yp = contents(st.y, self.sels.contents) as *const f32;
-                let mut y_off = 0usize;
-                for j in jobs.iter_mut() {
-                    std::ptr::copy_nonoverlapping(yp.add(y_off), j.y.as_mut_ptr(), t * j.n_out);
+                    let groups = MtlSize {
+                        w: j.n_out / TILE,
+                        h: t_pad / TILE,
+                        d: 1,
+                    };
+                    let threads = MtlSize { w: 128, h: 1, d: 1 };
+                    dispatch(enc, self.sels.dispatch, &groups, &threads);
                     y_off += t_pad * j.n_out;
                 }
+                void(enc, self.sels.end_encoding);
+                void(cb, self.sels.commit);
+                void(cb, self.sels.wait);
+                let ok = decode::waited(self, cb, status(cb, self.sels.status));
+                let t2 = Instant::now();
+                if ok {
+                    let yp = contents(st.y, self.sels.contents) as *const f32;
+                    let mut y_off = 0usize;
+                    for j in jobs.iter_mut() {
+                        std::ptr::copy_nonoverlapping(yp.add(y_off), j.y.as_mut_ptr(), t * j.n_out);
+                        y_off += t_pad * j.n_out;
+                    }
+                }
+                (self.sels.pool_pop)(pool);
+                self.stats.calls.fetch_add(1, Ordering::Relaxed);
+                self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+                self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+                self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                ok
             }
-            (self.sels.pool_pop)(pool);
-            self.stats.calls.fetch_add(1, Ordering::Relaxed);
-            self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
-            self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
-            self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            ok
+        };
+        let ok = run();
+        if ok {
+            decode::pass_ran(&mut []);
+            for j in jobs.iter_mut() {
+                decode::make_wrong(&mut j.y[..t * j.n_out]);
+            }
         }
+        ok
     }
 }
 

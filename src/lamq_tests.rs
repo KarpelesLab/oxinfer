@@ -845,6 +845,60 @@ fn tiny_pack_decodes_on_metal() {
     tiny_pack_gpu_check("metal");
 }
 
+/// The tiny split pack on a Metal device that computes something else, and on one that fails
+/// its command buffers ([`crate::devcheck::probe`], as `tests/metal_families.rs` has the
+/// other families): the load's comparison runs the pack's passes on the device and catches
+/// each kind of them wrong; a prompt and twelve steps with any one buffer failed give the
+/// clean run's tokens, or the named error. Runs with `OXINFER_METAL_FAMILY_TEST=1` only
+/// (`cargo test --lib metal_family`): it installs the Metal backend for the whole test
+/// process.
+#[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn metal_family_lamq() {
+    use crate::devcheck::probe;
+    if std::env::var_os("OXINFER_METAL_FAMILY_TEST").is_none() {
+        return;
+    }
+    let _one = probe::ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::gpu::initialized() {
+        crate::gpu::install(
+            crate::metal::MetalBackend::new()
+                .ok()
+                .map(|b| Box::new(b) as Box<dyn crate::gpu::Backend>),
+        );
+    }
+    let base = crate::testdir::path("lamq-metal-family");
+    let (split, twin) = (base.join("split"), base.join("twin"));
+    write_tiny_pack(&split, &twin, true);
+    let mut files = ModelFiles::open(&split, true).unwrap();
+    configure(&mut files, None, Some(1)).unwrap();
+    let cfg = crate::config::QwenConfig::load(&split).unwrap();
+    let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+    let ids: Vec<u32> = b"The lighthouse keeper climbs the stairs at dusk, as every evening."
+        .iter()
+        .map(|&b| b as u32)
+        .collect();
+    let w = probe::wrong_model("LookAtMyQuant tiny pack", &m, &ids).expect("no Metal decode plan for the tiny pack");
+    for (k, has, caught, _) in &w.kinds {
+        assert!(!has || *caught, "a fault in the {k} passes alone is not caught: {w:?}");
+    }
+    assert!(w.kinds[0].1 && w.kinds[1].1, "{w:?}");
+    let mut run = || -> anyhow::Result<probe::Steps> {
+        let mut s = m.new_session();
+        let mut l = m.forward(&mut s, &ids[..40]);
+        let mut out = Vec::new();
+        for _ in 0..12 {
+            let t = crate::sampler::argmax(&l);
+            out.push((t, vec![(t, l[t as usize])]));
+            l = m.forward(&mut s, &[t]);
+        }
+        Ok(out)
+    };
+    let got = probe::failed_passes("LookAtMyQuant tiny pack", &mut run, 40, None);
+    assert!(got.buffers > 0, "{got:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// [`tiny_pack_decodes_on_metal`] on CUDA: runs with `OXINFER_LAMQ_CUDA_TEST=1` only (it
 /// installs the CUDA backend for the whole test process).
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]

@@ -126,6 +126,18 @@ pub fn sample_expression(cell: usize) -> Vec<f32> {
 
 /// Writes the whole checkpoint into `dir`.
 pub fn write_tiny(dir: &Path, seed: u64) -> Result<()> {
+    write_tiny_with(dir, seed, 0.02)
+}
+
+/// [`write_tiny`] with token embeddings (the output projection too) 25 times larger: its
+/// next-token distributions have a likeliest token well apart from the others, where
+/// [`write_tiny`]'s are close to uniform whatever the hidden state (two computations of
+/// those cannot be told apart by their distributions: `crate::devcheck`).
+pub fn write_tiny_sharp(dir: &Path, seed: u64) -> Result<()> {
+    write_tiny_with(dir, seed, 0.5)
+}
+
+fn write_tiny_with(dir: &Path, seed: u64, embed: f32) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let (heads, kv, hd, ghd, inter, p) = (2usize, 1usize, 256usize, 512usize, 512usize, 64usize);
     let types = ["sliding_attention", "sliding_attention", "full_attention"];
@@ -148,7 +160,7 @@ pub fn write_tiny(dir: &Path, seed: u64) -> Result<()> {
     )?;
     let mut s = seed.wrapping_mul(31).wrapping_add(5);
     let si = 2.0 / (H as f32).sqrt();
-    let mut t: Tensors = vec![("model.embed_tokens.weight".into(), vec![VOCAB, H], rnd(&mut s, VOCAB * H, 0.02))];
+    let mut t: Tensors = vec![("model.embed_tokens.weight".into(), vec![VOCAB, H], rnd(&mut s, VOCAB * H, embed))];
     t.push((
         "model.embed_tokens_per_layer.weight".into(),
         vec![VOCAB, nl * p],

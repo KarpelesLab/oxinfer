@@ -472,6 +472,46 @@ struct Checkpoint {
 }
 
 impl NemotronSession {
+    /// A copy of the Mamba-2 states (each layer's convolution window, then its state), for
+    /// [`Self::put_mamba_states`].
+    fn mamba_states(&self) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let LayerState::Mamba { conv, ssm } = l {
+                out.push(conv.to_vec());
+                out.push(ssm.to_vec());
+            }
+        }
+        out
+    }
+
+    /// Puts back the states [`Self::mamba_states`] copied.
+    fn put_mamba_states(&mut self, from: &[Vec<f32>]) {
+        let mut from = from.iter();
+        for l in self.layers.iter_mut() {
+            if let LayerState::Mamba { conv, ssm } = l {
+                for d in [&mut conv[..], &mut ssm[..]] {
+                    if let Some(s) = from.next().filter(|s| s.len() == d.len()) {
+                        d.copy_from_slice(s);
+                    }
+                }
+            }
+        }
+        self.gpu_kept = false;
+    }
+
+    /// After a one-token step on the device that returned false: when the device had started
+    /// on it ([`crate::gpu::decode::Slot::take_failed`]: a command buffer in error) the
+    /// Mamba-2 states, which it updates in place and of which a step keeps no copy (they are
+    /// the larger part of a step's memory), may hold a part of the step. The request ends
+    /// rather than go on from them ([`crate::gpu::pass_lost`]). A model without Mamba-2
+    /// layers has nothing to lose: its caches get a step's row once it has completed.
+    fn gpu_step_failed(&mut self) {
+        if self.gpu.take_failed() && self.layers.iter().any(|l| matches!(l, LayerState::Mamba { .. })) {
+            crate::gpu::pass_lost("left the Mamba-2 states of a conversation between two positions (a decode step)");
+        }
+    }
+
     /// Takes a checkpoint of the current position (none when there is one already or `max` is
     /// 0), keeping at most `max`: past that the lowest one (a shared prefix, say) and the
     /// newest stay, the second lowest goes. Each holds the Mamba blocks' states, read from the
@@ -1633,6 +1673,9 @@ impl NemotronModel<'_> {
         let mut done = 0;
         while done < t {
             let m = n.min(t - done);
+            // (The states from before the chunk: the device updates them in place, and a
+            // chunk it fails part of the way must leave them as they were.)
+            let before = sess.mamba_states();
             let ok = {
                 let _timer = prof::start(Cat::Matmul);
                 let mut kv: Vec<&mut LayerCache> = Vec::new();
@@ -1669,6 +1712,9 @@ impl NemotronModel<'_> {
             if !ok {
                 if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                     eprintln!("[nemotron gpu prefill step failed at {}]", sess.pos);
+                }
+                if sess.gpu.take_failed() {
+                    sess.put_mamba_states(&before);
                 }
                 break;
             }
@@ -1780,6 +1826,9 @@ impl NemotronModel<'_> {
             s.gpu_kept = false;
         }
         if !ok {
+            for s in sessions.iter_mut() {
+                s.gpu_step_failed();
+            }
             return None;
         }
         if let (Some(cl), Some(l)) = (check, &logits) {
@@ -1882,6 +1931,7 @@ impl NemotronModel<'_> {
         drop(_timer);
         sess.gpu_kept = ok;
         if !ok {
+            sess.gpu_step_failed();
             return None;
         }
         if let (Some(mut cpu), Some(l)) = (check, &logits) {
@@ -2209,5 +2259,58 @@ pub(crate) mod tests {
         assert_eq!(s.checkpoint_positions(), [8, 40]);
         s.checkpoint(0);
         assert_eq!(s.checkpoint_positions(), [8, 40]);
+    }
+
+    /// The tiny model through the engine on a Metal device that computes something else, and
+    /// on one that fails its command buffers ([`crate::devcheck::probe`], as
+    /// `tests/metal_families.rs` has the other families): the load's check runs the model's
+    /// passes on the device and catches each kind of them wrong; a request with any one
+    /// buffer failed ends with the clean run's reply, or with the named error where the
+    /// Mamba states of the session were left part of the way. Runs with
+    /// `OXINFER_METAL_FAMILY_TEST=1` only (`cargo test --lib metal_family`): it installs the
+    /// Metal backend for the whole test process.
+    #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn metal_family_nemotron() {
+        use crate::devcheck::probe;
+        use crate::engine::{Engine, EngineOptions, Message};
+        if std::env::var_os("OXINFER_METAL_FAMILY_TEST").is_none() {
+            return;
+        }
+        let _one = probe::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::gpu::initialized() {
+            crate::gpu::install(
+                crate::metal::MetalBackend::new()
+                    .ok()
+                    .map(|b| Box::new(b) as Box<dyn crate::gpu::Backend>),
+            );
+        }
+        let dir = crate::testdir::path("nemotron-metal-family");
+        write_engine_model(&dir);
+        let load = || {
+            let mut o = EngineOptions::default();
+            o.set("device", "auto").unwrap();
+            o.set("lookup", "0").unwrap();
+            o.prompt_cache = None;
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            e.config_mut().max_tokens = 12;
+            e.config_mut().logprobs = Some(4);
+            e
+        };
+        let ids: Vec<u32> = (0..48u32).map(|i| (i * 37 + 104) % 200).collect();
+        let w = probe::wrong_device("Nemotron-H tiny", &load, &ids).expect("no Metal decode plan for the tiny model");
+        for (k, has, caught, _) in &w.kinds {
+            assert!(!has || *caught, "a fault in the {k} passes alone is not caught: {w:?}");
+        }
+        assert!(w.kinds[0].1 && w.kinds[1].1, "{w:?}");
+        let mut e = load();
+        let ask = [Message::user("Name a famous library, and say in a few words why it is famous.")];
+        let mut run = || -> anyhow::Result<probe::Steps> {
+            e.reset();
+            Ok(probe::steps(&e.chat(&ask, &mut probe::quiet)?))
+        };
+        let got = probe::failed_passes("Nemotron-H tiny", &mut run, 40, None);
+        assert!(got.buffers > 0, "{got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

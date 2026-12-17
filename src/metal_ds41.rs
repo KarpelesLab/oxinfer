@@ -1778,6 +1778,8 @@ impl Plan {
                 out[i * v..(i + 1) * v].copy_from_slice(self.arena_f32(self.off.logits.t(s0 + i), v));
             }
         }
+        // (Counted, and made wrong when a test asks: `OXINFER_METAL_WRONG`.)
+        super::decode::pass_ran(&mut out[..nt * if hidden_only { h } else { self.vocab }]);
         // The mean of the residual copies entering each captured layer (a DSpark draft's target
         // features), from the pass's own buffers.
         if let Some((layers, feats)) = capture {
@@ -2169,7 +2171,7 @@ impl Plan {
         unsafe {
             for &(cb, _) in cbs {
                 (f.void)(cb, f.s_wait);
-                all &= (f.status)(cb, f.s_status) == 4;
+                all &= super::decode::waited(be, cb, (f.status)(cb, f.s_status));
             }
             let time: unsafe extern "C" fn(Id, Sel) -> f64 = be.o.msg_send();
             if !cbs.is_empty() {
@@ -3237,8 +3239,8 @@ impl Chain<'_> {
     /// wrote rows of the position after the session's, see [`State::dev_pos`]).
     pub(crate) fn discard(&self, q: Queued, st: &mut State) {
         assert!(!q.released);
-        let (ok, _) = self.p.wait(&q.early, None);
-        debug_assert!(ok);
+        // (A failed buffer here wrote rows the session does not keep either way.)
+        let _ = self.p.wait(&q.early, None);
         for &(cb, _) in &q.rest {
             unsafe { (self.p.f.void)(cb, self.p.f.s_release) };
         }
@@ -3251,8 +3253,7 @@ impl Chain<'_> {
         assert!(q.released);
         let mut cbs = q.early;
         cbs.extend(q.rest);
-        let (ok, _) = self.p.wait(&cbs, None);
-        debug_assert!(ok);
+        let _ = self.p.wait(&cbs, None);
         st.dev_pos = st.dev_pos.max(q.pos + 1);
     }
 

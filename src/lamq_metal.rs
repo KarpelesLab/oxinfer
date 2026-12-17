@@ -454,6 +454,14 @@ struct LamqSlot {
     kv: Vec<KvMirror>,
     states: Vec<StateBuf>,
     release: (MsgVoid, super::Sel),
+    /// A step of the session failed once the device had started on it
+    /// ([`slot_take_failed`]): the recurrent states it updates in place may hold a part of it.
+    failed: bool,
+}
+
+/// [`crate::gpu::decode::Slot::take_failed`] for a pack's slot (false for another's).
+pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> bool {
+    s.downcast_mut::<LamqSlot>().is_some_and(|m| std::mem::take(&mut m.failed))
 }
 unsafe impl Send for LamqSlot {}
 unsafe impl Sync for LamqSlot {}
@@ -2719,6 +2727,7 @@ impl LamqPlan {
                     .collect(),
                 states: Vec::new(),
                 release: (self.f.void, self.f.s_release),
+                failed: false,
             }));
         }
         slot.0.as_mut().unwrap().downcast_mut::<LamqSlot>().unwrap()
@@ -3323,7 +3332,7 @@ impl DecodePlan for LamqPlan {
             let tf = std::time::Instant::now();
             for &c in &cbs {
                 (f.void)(c, f.s_wait);
-                ok &= (f.status)(c, f.s_status) == 4;
+                ok &= super::decode::waited(be, c, (f.status)(c, f.s_status));
             }
             if trace {
                 let time: unsafe extern "C" fn(Id, super::Sel) -> f64 = be.o.msg_send();
@@ -3363,6 +3372,11 @@ impl DecodePlan for LamqPlan {
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!("[LookAtMyQuant metal step failed at {}]", s.pos);
             }
+            // The device had started: the host caches get a step's row only once it has
+            // completed, the device copies' row of this position is written again by the
+            // step that follows, and the caller is told that the recurrent states, updated
+            // in place, may hold a part of the step.
+            st.failed = true;
             return false;
         }
         // Outputs.
@@ -3374,10 +3388,12 @@ impl DecodePlan for LamqPlan {
                 let n = n.min(c.len());
                 std::ptr::copy_nonoverlapping(base.add(o) as *const f32, c.as_mut_ptr(), n);
             }
+            super::decode::pass_ran(&mut s.hidden[..n]);
             if let Some(l) = s.logits {
                 let (o, n) = self.logits;
                 let n = n.min(l.len());
                 std::ptr::copy_nonoverlapping(base.add(o) as *const f32, l.as_mut_ptr(), n);
+                super::decode::make_wrong(&mut l[..n]);
             }
         }
         // The states copied back (where they are copies), the new keys and values appended.
@@ -3679,7 +3695,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             (f.void)(enc, f.s_end);
             (f.void)(cb, f.s_commit);
             (f.void)(cb, f.s_wait);
-            ok &= (f.status)(cb, f.s_status) == 4;
+            ok &= super::decode::waited(be, cb, (f.status)(cb, f.s_status));
             (be.sels.pool_pop)(pool);
         }
         if !ok {
@@ -3691,6 +3707,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
     for (o, v) in y[..t * h].iter_mut().zip(ys) {
         *o += *v;
     }
+    super::decode::pass_ran(&mut y[..t * h]);
     true
 }
 

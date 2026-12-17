@@ -4617,6 +4617,19 @@ impl Engine {
         for p in ids {
             self.tok.validate_ids(p, self.info.vocab_size)?;
         }
+        self.next_logits_any_ids(ids)
+    }
+
+    /// Tests: [`Engine::next_logits_ids`] for any ids of the model's vocabulary, those the
+    /// tokenizer has no text for among them (a tiny random model's replies have them).
+    #[doc(hidden)]
+    pub fn next_logits_any_ids(&mut self, ids: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        if ids
+            .iter()
+            .any(|p| p.is_empty() || p.iter().any(|&t| t as usize >= self.info.vocab_size))
+        {
+            bail!("a token id outside the model's vocabulary");
+        }
         if self.iv.spec.is_some() && self.iv.compiled.is_none() {
             bail!("the interventions wait for a calibration pass");
         }
@@ -4731,7 +4744,7 @@ impl Engine {
                     ids.truncate(n.max(1));
                     self.device_check_as(&ids, crate::devcheck::How::Steps).ok()
                 }
-                None => self.device_check(&ids, 2).ok(),
+                None => self.device_check_as(&ids, crate::devcheck::How::Load).ok(),
             }
         });
         if !kept {

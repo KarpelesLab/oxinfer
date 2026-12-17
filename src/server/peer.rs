@@ -3267,7 +3267,7 @@ pub(crate) fn node_json(api: &Api) -> Value {
                     .map(|(k, v)| (k.clone(), json!(v)))
                     .collect::<serde_json::Map<_, _>>()
             );
-            m["device"] = json!(s.details.as_ref().and_then(|d| d.device.clone()));
+            m["device"] = json!(s.details.as_ref().and_then(|d| d.device.as_deref()).map(crate::gpu::device_now));
             // (Its architecture, for the placement: which GPU backends decode it.)
             m["arch"] = json!(s.details.as_ref().and_then(|d| d.model_type.clone()));
             // For the other members' model lists: where a load by hand stands.

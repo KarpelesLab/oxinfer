@@ -743,7 +743,9 @@ impl<'a> InkDraft<'a> {
 
     /// The drafter on the accelerator, once a draft pass made it (injections then run there too).
     pub(crate) fn device_ready(&self) -> Option<&dyn InkDraftDevice> {
-        if !self.device.load(std::sync::atomic::Ordering::Relaxed) {
+        // (Not where this thread's passes are the CPU's, nor on a device that failed its
+        // check: `crate::gpu::withheld`.)
+        if !self.device.load(std::sync::atomic::Ordering::Relaxed) || crate::gpu::withheld() {
             return None;
         }
         self.gpu.get().and_then(|g| g.as_deref())
@@ -752,7 +754,10 @@ impl<'a> InkDraft<'a> {
     /// The drafter on the accelerator for target `target` (made on first use), when the draft
     /// runs there and the backend has the kernels (`OXINFER_INK_DRAFT_CPU=1` keeps it on the CPU).
     pub(crate) fn device_for<M: Target + ?Sized>(&self, target: &M) -> Option<&dyn InkDraftDevice> {
-        if !self.device.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("OXINFER_INK_DRAFT_CPU").is_some() {
+        if !self.device.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var_os("OXINFER_INK_DRAFT_CPU").is_some()
+            || crate::gpu::withheld()
+        {
             return None;
         }
         self.gpu

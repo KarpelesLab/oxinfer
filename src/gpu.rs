@@ -568,6 +568,27 @@ pub fn warn(msg: impl Into<String>) {
     }
 }
 
+/// The first words of [`pass_lost`]'s panic: what a server reads to name the error
+/// (`gpu_pass_failed`) and to start the session over.
+pub const PASS_LOST: &str = "gpu: a pass failed on the device part of the way";
+
+/// Ends the request (a panic the server turns into the request's error, `gpu_pass_failed`;
+/// the command line ends with it) whose pass the device failed part of the way where the
+/// session cannot be put back as it was before the pass: `what` says which state was lost
+/// (recurrent states updated in place with no copy of them from before, a prompt pass longer
+/// than the positions the device's rings keep). The reply must not go on from a state that is
+/// part of one pass and part of another: an error the client can send again (the session
+/// starts over, [`crate::engine_pool`]) rather than text computed from it. Recorded as a
+/// degraded-mode warning too ([`warn`]).
+pub fn pass_lost(what: &str) -> ! {
+    let msg = format!(
+        "{PASS_LOST} and {what}: the request ends here rather than go on from a state that is part of one pass and part \
+         of another; the conversation starts over at the next request (docs/platforms.md, Metal failures)"
+    );
+    warn(msg.clone());
+    panic!("{msg}");
+}
+
 /// The degraded-mode warnings recorded so far ([`warn`]), oldest first.
 pub fn warnings() -> Vec<String> {
     WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -1014,6 +1035,31 @@ pub fn device_passes() -> Option<u64> {
     None
 }
 
+/// Tests: how many passes and device products of language models Metal ran in this process,
+/// by any path (a decode plan's steps, prompt passes, rows and chained passes; Inkling-2's
+/// engine; DeepSeek V4.1's plan; a LookAtMyQuant pack's; the drafters'; the products a host
+/// pass sends to the device). 0 elsewhere. What tells a check that compared the device from
+/// one that compared the CPU with itself; the load's check does not read it (on Metal it
+/// compares whatever ran, so that a path nobody counted is still checked).
+#[doc(hidden)]
+pub fn metal_passes() -> u64 {
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    return crate::metal::decode::passes();
+    #[allow(unreachable_code)]
+    0
+}
+
+/// Tests: how many command buffers of language models' passes Metal has waited for since
+/// [`inject_failures`] was last given a list that is not empty (the numbers it takes, so
+/// `inject_failures(&[usize::MAX])` before a clean run counts that run's). 0 elsewhere.
+#[doc(hidden)]
+pub fn metal_waits() -> usize {
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    return crate::metal::decode::waits();
+    #[allow(unreachable_code)]
+    0
+}
+
 /// Tests: puts a device taken out of use ([`distrust`]) back in use.
 #[doc(hidden)]
 pub fn trust_again() {
@@ -1031,6 +1077,17 @@ static DISTRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn distrust(why: impl Into<String>) {
     DISTRUSTED.store(true, Ordering::Relaxed);
     warn(why);
+}
+
+/// The device a model computes on now, given the one it was loaded for (`loaded`: a
+/// [`crate::engine::ModelInfo`]'s): a model loaded for the GPU before the GPU was taken out
+/// of use ([`distrust`]: another model's load found it out) computes on the CPU since, and
+/// what a server says of it (`/v1/models`, the Status view) must say so.
+pub fn device_now(loaded: &str) -> String {
+    match installed() {
+        Some(b) if distrusted() && loaded.starts_with(b.name()) => format!("cpu ({} failed its self-check)", b.name()),
+        _ => loaded.to_string(),
+    }
 }
 
 /// Whether the device was taken out of use ([`distrust`]).

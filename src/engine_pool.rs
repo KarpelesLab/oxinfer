@@ -384,6 +384,13 @@ impl PoolGuard<'_> {
 
 impl Drop for PoolGuard<'_> {
     fn drop(&mut self) {
+        // A request that ends in a panic (a pass the device failed part of the way with no
+        // state to go back to, [`crate::gpu::pass_lost`]; any other) leaves a session nobody
+        // can vouch for: the conversation starts over, and the next request reads its prompt
+        // again rather than go on from it.
+        if std::thread::panicking() {
+            self.engine.reset();
+        }
         let s = &self.admission.pool.slots[self.index];
         s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         s.bytes.store(self.engine.cache_bytes().unwrap_or(0), Ordering::Relaxed);

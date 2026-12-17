@@ -152,6 +152,7 @@ fn attend_on(
     if ok {
         // SAFETY: the output region holds t * nh * 512 floats.
         unsafe { super::par_copy(out.as_mut_ptr(), base.add(offs[5]) as *const f32, t * nh * HD) };
+        super::decode::pass_ran(&mut out[..t * nh * HD]);
     }
     unsafe { void(buf, be.sels.release) };
     ok

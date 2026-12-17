@@ -316,8 +316,19 @@ fn write_draft_of(dir: &Path, seed: u64, hd: usize) -> Result<()> {
 /// tied embeddings, [`write()`]'s tokenizer. The models the LoRA trainer's tests run
 /// (`crate::lora_train`).
 pub fn write_dense(dir: &Path, llama: bool) -> Result<()> {
+    write_dense_sized(dir, llama, 64, 16, 128)
+}
+
+/// [`write_dense`] at sizes a GPU backend has decode kernels for: width 256, heads of 64,
+/// MLPs of 512.
+pub fn write_dense_device(dir: &Path, llama: bool) -> Result<()> {
+    write_dense_sized(dir, llama, 256, 64, 512)
+}
+
+/// [`write_dense`] of width `h` with heads of `hd` and MLPs of `inter`.
+fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    let (h, heads, kv, hd, inter, layers) = (64usize, 4usize, 2usize, 16usize, 128usize, 3usize);
+    let (heads, kv, layers) = (4usize, 2usize, 3usize);
     let config = json!({
         "architectures": [if llama { "LlamaForCausalLM" } else { "Qwen3ForCausalLM" }],
         "model_type": if llama { "llama" } else { "qwen3" },

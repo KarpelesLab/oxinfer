@@ -4945,10 +4945,11 @@ impl DevEngine for InkMetal {
             // passes of the head alone, after.
             let rows = (t0 + n).saturating_sub(t0.max(t - head));
             let head_rows = if rows > MAX_T { 0 } else { rows };
-            unsafe { std::ptr::copy_nonoverlapping(x[t0 * h..].as_ptr(), base.add(c.b.x), n * h) };
-            let ok = if n > MAX_T {
-                self.run_prefill(&c, n, pos, dev, capture, head_rows)
-            } else {
+            let piece = || {
+                unsafe { std::ptr::copy_nonoverlapping(x[t0 * h..].as_ptr(), base.add(c.b.x), n * h) };
+                if n > MAX_T {
+                    return self.run_prefill(&c, n, pos, dev, capture, head_rows);
+                }
                 let steps = self.plan.len() + 1;
                 // Command buffers of a few steps each: the GPU starts on the first while the rest is
                 // encoded (the first of two steps only, so that it starts sooner: 0.07 ms a token).
@@ -4982,8 +4983,24 @@ impl DevEngine for InkMetal {
                     .0
                 }
             };
+            // A piece of the decode kernels (up to `MAX_T` tokens) that the device failed
+            // runs again there, once: what it wrote is read by position and the rows before
+            // it are still in the rings, so the second run is the pass that did not fail, bit
+            // for bit (`tests/metal_families.rs`). Failing again, or a piece of the prompt
+            // kernels (run a second time it does not give the first run's states: measured,
+            // a reply 3.4 from the CPU's log-probabilities of its own tokens): the caller's
+            // (the host's pass, or the request ends).
+            let ok = piece() || (n <= MAX_T && piece());
             if !ok {
-                panic!("Metal: an Inkling-2 pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
+                self.pass_failed(pos0, t0 + n);
+                for o in [hidden.as_deref_mut(), feats.as_deref_mut(), want.logits.as_mut().map(|l| &mut *l.0)] {
+                    o.into_iter().for_each(Vec::clear);
+                }
+                if pos0 == 0 {
+                    // (Nothing of it is the session's: see `pass_failed`.)
+                    sess.dev = None;
+                }
+                return false;
             }
             unsafe {
                 if let Some(hs) = hidden.as_deref_mut() {
@@ -5002,19 +5019,41 @@ impl DevEngine for InkMetal {
             {
                 for r0 in (n - rows..n).step_by(MAX_T) {
                     let nr = (n - r0).min(MAX_T);
-                    let (ok, _) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(0..1)), |e, _| {
-                        let e = &Pe::new(e, None);
-                        e.use_resources(indirect);
-                        self.enc_head(e, &c, c.b.hidden + r0 * h, nr, None);
-                    });
-                    if !ok {
-                        panic!("Metal: an Inkling-2 pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
+                    let head = || {
+                        run_concurrent(self.be, &self.f, std::slice::from_ref(&(0..1)), |e, _| {
+                            let e = &Pe::new(e, None);
+                            e.use_resources(indirect);
+                            self.enc_head(e, &c, c.b.hidden + r0 * h, nr, None);
+                        })
+                        .0
+                    };
+                    // (It reads the arena's hidden states alone: again, once.)
+                    if !(head() || head()) {
+                        self.pass_failed(pos0, t0 + n);
+                        for o in [hidden.as_deref_mut(), feats.as_deref_mut(), Some(&mut **l)] {
+                            o.into_iter().for_each(Vec::clear);
+                        }
+                        if pos0 == 0 {
+                            sess.dev = None;
+                        }
+                        return false;
                     }
                     // SAFETY: the head's pass has completed; the arena holds `MAX_T` capped rows.
                     l.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(c.b.capped), nr * self.unpadded) });
                 }
             }
             t0 += n;
+        }
+        // (Counted, and made wrong when a test asks: `OXINFER_METAL_WRONG`.)
+        match hidden {
+            Some(h) => super::decode::pass_ran(h),
+            None => super::decode::pass_ran(&mut []),
+        }
+        if let Some(f) = feats {
+            super::decode::make_wrong(f);
+        }
+        if let Some((l, _)) = &mut want.logits {
+            super::decode::make_wrong(l);
         }
         sess.pos += t;
         if let Some(d) = sess.dev.as_mut().and_then(|d| d.0.as_any().downcast_mut::<InkDev>()) {
@@ -5025,6 +5064,27 @@ impl DevEngine for InkMetal {
 }
 
 impl InkMetal {
+    /// After a command buffer of a pass came back in error, and again when run a second time
+    /// where it is (`written`: the tokens the pass had started on, from the session's
+    /// position `pos0`). The device's caches and rings are read by position and the
+    /// session's own position has not moved, so everything the pass wrote is forgotten as
+    /// [`DevSession::truncate`] forgets it, as long as the rows of the positions before it
+    /// are still in the rings: up to [`ROLLBACK`] tokens. The caller then returns as for a
+    /// pass the device does not take, and the pass runs again from the session as it was. A
+    /// longer pass (a prompt's) has overwritten ring rows the session would go back to: at
+    /// the start of a session those are the rows of zeros before its first token, and the
+    /// caller drops the device's copy, which holds nothing of the session yet (the host's is
+    /// as new); after a conversation the session holds they are lost, and the request ends
+    /// ([`crate::gpu::pass_lost`]).
+    fn pass_failed(&self, pos0: usize, written: usize) {
+        if written > ROLLBACK && pos0 > 0 {
+            crate::gpu::pass_lost(&format!(
+                "the {written} tokens of the prompt pass it was in are more than the {ROLLBACK} positions an Inkling-2 \
+                 session goes back on the device"
+            ));
+        }
+    }
+
     /// [`DevEngine::run_rows`]: a pass of one token for each session (`x`: `[rows, hidden]`), its
     /// rows the tokens of one pass for every op but those on a session's caches and rings, which
     /// each row runs on its own at its own position as its one-token pass would
@@ -5063,7 +5123,6 @@ impl InkMetal {
         let arena = &self.dec;
         let c = Cx { a: arena.id, b: &arena.b };
         let base = self.f.contents(c.a) as *mut f32;
-        unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), base.add(c.b.x), n * h) };
         let steps = self.plan.len() + 1;
         let parts: Vec<std::ops::Range<usize>> = std::iter::once(0..2.min(steps))
             .chain((2..steps).step_by(8).map(|s| s..(s + 8).min(steps)))
@@ -5080,22 +5139,30 @@ impl InkMetal {
                 }
             }
         };
-        let ok = if profile_every() > 0 {
-            // (`OXINFER_INKLING_PROFILE`: stage by stage, as a pass of one session.)
-            self.run_profiled(n, true, indirect, &|e| steps_of(e, 0..steps))
-        } else {
-            run_concurrent(self.be, &self.f, &parts, |e, r| {
-                let e = &Pe::new(e, None);
-                e.use_resources(indirect);
-                steps_of(e, r);
-            })
-            .0
+        let pass = || {
+            unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), base.add(c.b.x), n * h) };
+            if profile_every() > 0 {
+                // (`OXINFER_INKLING_PROFILE`: stage by stage, as a pass of one session.)
+                self.run_profiled(n, true, indirect, &|e| steps_of(e, 0..steps))
+            } else {
+                run_concurrent(self.be, &self.f, &parts, |e, r| {
+                    let e = &Pe::new(e, None);
+                    e.use_resources(indirect);
+                    steps_of(e, r);
+                })
+                .0
+            }
         };
+        // (A pass the device failed runs again there, once, as a session's own: `Self::run`.)
+        let ok = pass() || pass();
         drop(rows);
         if !ok {
-            panic!("Metal: a batched Inkling-2 pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
+            // (Each session is where it was: a row wrote its own position and nothing before.)
+            self.pass_failed(1, 1);
+            return None;
         }
-        let logits = unsafe { std::slice::from_raw_parts(base.add(c.b.capped), n * self.unpadded) }.to_vec();
+        let mut logits = unsafe { std::slice::from_raw_parts(base.add(c.b.capped), n * self.unpadded) }.to_vec();
+        super::decode::pass_ran(&mut logits);
         for s in sess.iter_mut() {
             s.pos += 1;
             if let Some(d) = s.dev.as_mut().and_then(|d| d.0.as_any().downcast_mut::<InkDev>()) {
@@ -5184,7 +5251,7 @@ impl InkMetal {
             for &cb in cbs {
                 unsafe {
                     wait(cb, be.sels.wait);
-                    ok &= status(cb, be.sels.status) == 4;
+                    ok &= super::decode::waited(be, cb, status(cb, be.sels.status));
                 }
             }
             ok
@@ -5287,7 +5354,7 @@ impl InkMetal {
                 let src = unsafe { std::slice::from_raw_parts((self.f.contents(c.a) as *const f32).add(slot_bufs(k).cap), nf * h) };
                 f.extend_from_slice(src);
             }
-            let mut t = unsafe { *slot(k % 2) };
+            let mut t = super::decode::pass_chose(unsafe { *slot(k % 2) }, self.unpadded);
             let mut guessed = false;
             if let Some(ds) = ds
                 && sp.is_some_and(|s| s.cut.is_some() && s.inv_t > 0.0)
@@ -5329,7 +5396,16 @@ impl InkMetal {
             }
         }
         if !ok {
-            panic!("Metal: an Inkling-2 pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
+            // A pass of the chain failed: the passes before it are kept (their tokens went to
+            // `on`), and what it and the pass queued after it wrote, at their own positions
+            // and after, is forgotten with the positions (the caller cuts the session back to
+            // the kept ones, at most two before). The caller's loop goes on from the last
+            // token given; with none given the chain did not happen.
+            if kept == 0 {
+                dev.pos = pos0;
+                return None;
+            }
+            resume = None;
         }
         dev.pos = pos0 + sub;
         sess.pos = pos0 + sub;

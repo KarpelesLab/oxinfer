@@ -2049,7 +2049,7 @@ pub(crate) fn inject_wrong(on: bool) {
     WRONG.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn wrong_injected() -> bool {
+pub(crate) fn wrong_injected() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match WRONG.load(std::sync::atomic::Ordering::Relaxed) {
         1 => true,
@@ -2058,7 +2058,92 @@ fn wrong_injected() -> bool {
     }
 }
 
-fn fail_injected() -> bool {
+/// How many passes of language models the device ran in this process, by any of their paths
+/// (a decode plan's steps, prompt passes, rows and chained passes; Inkling-2's engine; DeepSeek
+/// V4.1's plan; a LookAtMyQuant pack's; the drafters'): [`crate::gpu::device_passes`]. A pass
+/// over which it did not move was the host's.
+static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`PASSES`].
+pub(crate) fn passes() -> u64 {
+    PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many command buffers of language models' passes were waited for since
+/// [`inject_failures`] was last given a list that is not empty (the numbers it takes).
+pub(crate) fn waits() -> usize {
+    FAIL_N.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A pass of a language model ran on the device and gave `rows` (hidden states, logits,
+/// features: whatever the host reads back of it): counted ([`passes`]), and made wrong when
+/// asked ([`inject_wrong`]: reversed and four times too large, far from the right rows on any
+/// model). Every path that reads a pass back calls it, so that one switch reaches them all.
+pub(crate) fn pass_ran(rows: &mut [f32]) {
+    PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    make_wrong(rows);
+}
+
+/// [`pass_ran`]'s second part alone, for what a pass gives back beside its first rows.
+pub(crate) fn make_wrong(rows: &mut [f32]) {
+    if wrong_injected() {
+        rows.reverse();
+        rows.iter_mut().for_each(|v| *v *= 4.0);
+    }
+}
+
+/// [`pass_ran`] for a pass that chose its token on the device (a chained pass) among `vocab`:
+/// the token as the host reads it.
+pub(crate) fn pass_chose(tok: u32, vocab: usize) -> u32 {
+    PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if wrong_injected() && vocab > 1 {
+        // (Another token, whatever it was.)
+        return ((tok as usize + vocab / 2 + 1) % vocab) as u32;
+    }
+    tok
+}
+
+/// Whether a command buffer the caller has waited for, of status `st`, completed: its status,
+/// unless a failure is injected for it ([`fail_injected`]). A failure is said as
+/// [`run_concurrent_then`] says it (for the loops that wait for their own buffers: the chained
+/// passes).
+pub(crate) fn waited(b: &MetalBackend, cb: Id, st: u64) -> bool {
+    let st = if fail_injected() { 5 } else { st };
+    if st != 4 {
+        said_failed(b, cb, st);
+    }
+    st == 4
+}
+
+/// The degraded-mode warning of a command buffer `cb` that ended with status `st`, not
+/// completed (4): never silent, with the system's reason.
+fn said_failed(b: &MetalBackend, cb: Id, st: u64) {
+    // SAFETY: `cb` is a command buffer the caller has waited for and still holds.
+    let s = unsafe {
+        let msg0: unsafe extern "C" fn(Id, Sel) -> Id = b.o.msg_send();
+        let err = msg0(cb, b.o.sel(c"error"));
+        if err.is_null() {
+            "no error given".to_string()
+        } else {
+            b.o.nsstring_to_string(msg0(err, b.o.sel(c"localizedDescription")))
+        }
+    };
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!("[metal decode: command buffer status {st}: {s}]");
+    }
+    // Recorded once per reason (`GET /health`, the Status view): a device that fails its
+    // command buffers (memory it could not wire, a timeout) keeps doing so.
+    crate::gpu::warn(format!(
+        "metal: the GPU failed a pass ({s}); such passes run again from the state before them, on the CPU where the \
+         device's is lost, much slower (see docs/platforms.md, Metal failures)"
+    ));
+}
+
+/// Whether the command buffer the caller has just waited for is to be reported as failed
+/// though it ran ([`inject_failures`]): every wait of a language model's pass asks, in
+/// [`run_concurrent_then`] or in its own loop (the chained passes'), so that the buffers are
+/// counted in the order they are waited for.
+pub(crate) fn fail_injected() -> bool {
     let mut at = FAIL_AT.lock().unwrap_or_else(|e| e.into_inner());
     let at = at.get_or_insert_with(|| {
         std::env::var("OXINFER_METAL_FAIL_AT")
@@ -2106,23 +2191,7 @@ pub(crate) fn run_concurrent_then(
                 t_after += ta.elapsed();
             }
             if st != 4 {
-                let msg0: unsafe extern "C" fn(Id, Sel) -> Id = b.o.msg_send();
-                let err = msg0(cb, b.o.sel(c"error"));
-                let s = if err.is_null() {
-                    "no error given".to_string()
-                } else {
-                    b.o.nsstring_to_string(msg0(err, b.o.sel(c"localizedDescription")))
-                };
-                if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
-                    eprintln!("[metal decode: command buffer status {st}: {s}]");
-                }
-                // Never silent: the pass runs again on the CPU, many times slower, and a device
-                // that fails its command buffers (memory it could not wire, a timeout) keeps
-                // doing so. Recorded once per reason (`GET /health`, the Status view).
-                crate::gpu::warn(format!(
-                    "metal: the GPU failed a pass ({s}); such passes run again on the CPU, much slower, \
-                     after the session went back to states it knows (see docs/platforms.md, Metal failures)"
-                ));
+                said_failed(b, cb, st);
             }
             ok &= st == 4;
         }
@@ -2356,7 +2425,9 @@ impl MetalBackend {
             for (j, (_, _, _, y_off)) in jobs.iter_mut().zip(&ws) {
                 // SAFETY: the job's rows were written at its offset of the staging output.
                 unsafe { std::ptr::copy_nonoverlapping(yp.add(*y_off), j.y.as_mut_ptr(), t * j.n_out) };
+                make_wrong(&mut j.y[..t * j.n_out]);
             }
+            pass_ran(&mut []);
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -2459,6 +2530,7 @@ impl MetalBackend {
                 std::ptr::copy_nonoverlapping(f.contents(st.y) as *const f32, j.logits.as_mut_ptr(), k * v);
                 std::ptr::copy_nonoverlapping((f.contents(st.x).add(tok_off) as *const u32).add(1), j.tokens.as_mut_ptr(), k);
             }
+            pass_ran(&mut j.logits[..k * v]);
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         ok
@@ -3750,7 +3822,7 @@ impl Drop for MetalSlot {
 /// caller goes back to states it knows ([`crate::qwen::QwenSession::recover`]). The KV caches
 /// are as before the pass (the rows a completed part appended are cut back).
 pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> bool {
-    s.downcast_mut::<MetalSlot>().is_some_and(|m| std::mem::take(&mut m.failed))
+    s.downcast_mut::<MetalSlot>().is_some_and(|m| std::mem::take(&mut m.failed)) || super::lamq::slot_take_failed(s)
 }
 
 /// A step of rows failed once the device had started on it: every row's slot is told (their
@@ -8953,7 +9025,7 @@ impl StreamRun<'_, '_> {
                 std::hint::spin_loop();
             }
             (f.void)(fl.cb, f.s_wait);
-            self.ok &= (f.status)(fl.cb, f.s_status) == 4;
+            self.ok &= waited(self.plan.be, fl.cb, (f.status)(fl.cb, f.s_status));
             if trace() {
                 let b = self.plan.be;
                 let time: unsafe extern "C" fn(Id, Sel) -> f64 = b.o.msg_send();
@@ -9904,12 +9976,14 @@ impl MetalPlan<'_> {
                     h,
                 );
             }
+            pass_ran(&mut hidden[..b * h]);
             if let (Some(l), Some((off, n))) = (logits, self.logits)
                 && want_logits
             {
                 for j in 0..b {
                     super::par_copy(l[j * n..].as_mut_ptr(), base.add(off + j * self.strides[2]) as *const f32, n);
                 }
+                make_wrong(&mut l[..b * n]);
             }
             if let (Some(c), Some((off, n))) = (capture, self.capture) {
                 for j in 0..b {
@@ -10584,14 +10658,9 @@ impl DecodePlan for MetalPlan<'_> {
             }
         }
         sync_kv(usize::MAX);
-        if wrong_injected() {
-            // (Reversed and four times too large: far from the right rows on any model.)
-            s.hidden[..t * h].reverse();
-            s.hidden[..t * h].iter_mut().for_each(|v| *v *= 4.0);
-            if let Some(l) = s.logits.as_deref_mut() {
-                l.reverse();
-                l.iter_mut().for_each(|v| *v *= 4.0);
-            }
+        pass_ran(&mut s.hidden[..t * h]);
+        if let Some(l) = s.logits.as_deref_mut() {
+            make_wrong(l);
         }
         if trace() {
             eprintln!(
@@ -10737,7 +10806,7 @@ impl MetalPlan<'_> {
             for &cb in cbs {
                 unsafe {
                     (f.void)(cb, f.s_wait);
-                    ok &= (f.status)(cb, f.s_status) == 4;
+                    ok &= waited(be, cb, (f.status)(cb, f.s_status));
                 }
             }
             ok
@@ -10796,7 +10865,7 @@ impl MetalPlan<'_> {
                 c.kept = c.len;
             }
             // SAFETY: pass k has completed; pass k + 1 writes the other slot.
-            match on(unsafe { *slot_ptr(k) }) {
+            match on(pass_chose(unsafe { *slot_ptr(k) }, self.logits.map_or(0, |l| l.1))) {
                 Chain::Go if !last && sub < max => {
                     push(&mut q, sub, ms, &mut kvb, &mut ok);
                     sub += 1;
@@ -10820,7 +10889,23 @@ impl MetalPlan<'_> {
             .0;
         }
         if !ok {
-            panic!("Metal: a chained decode pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
+            // A pass of the chain failed. The passes before it are kept: their tokens went to
+            // `on` and their rows to the host caches, which hold nothing of the failed pass
+            // nor of the one queued after it; the device copies count as written from there.
+            // The recurrent states are another matter: the passes alternate between two
+            // copies of them, the failed pass wrote a part of one and the pass after it read
+            // that and wrote over the other, so neither is the kept passes' any more.
+            for m in ms.kv.iter_mut() {
+                m.synced = m.synced.min(pos0 + kept);
+            }
+            if !alt_st.is_empty() {
+                crate::gpu::pass_lost("left the recurrent states of a conversation between two positions (a chain of decode passes)");
+            }
+            // The caller's loop goes on from the last token given, in one-token steps; with
+            // none given the chain did not happen.
+            if kept == 0 {
+                return None;
+            }
         }
         if !gpu_us.is_empty() {
             gpu_us.sort_by(f64::total_cmp);

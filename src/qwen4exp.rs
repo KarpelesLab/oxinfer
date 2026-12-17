@@ -2590,7 +2590,7 @@ impl<'a> QwenModel<'a> {
     /// `pos` (the start without one: [`crate::qwen::QwenSession::recover`]) and the tokens since,
     /// which it keeps for its n-gram contexts, run again on the CPU. A session with image
     /// positions since that checkpoint, or explicit positions, cannot be replayed (their
-    /// embeddings are not kept): its states stay as the device left them, which is said.
+    /// embeddings are not kept): the request ends there ([`crate::gpu::pass_lost`]).
     pub(crate) fn exp_failed(&self, ex: &Exp<'a>, sess: &mut QwenSession, pos: usize) {
         let Some(es) = sess.exp.as_mut() else { return };
         es.toks.truncate(pos);
@@ -2600,11 +2600,10 @@ impl<'a> QwenModel<'a> {
         let from = sess.recoverable();
         if sess.positions.is_some() || sess.spans.iter().any(|s| s.start + s.gh * s.gw > from) {
             sess.gpu_states_kept = false;
-            crate::gpu::warn(
-                "a pass the GPU failed part of the way left a conversation with images between two positions: \
-                 its replies may be wrong until the conversation starts again",
+            crate::gpu::pass_lost(
+                "left a conversation with images since its last checkpoint between two positions (their embeddings are not \
+                 kept to run again)",
             );
-            return;
         }
         let toks: Vec<u32> = sess.exp.as_ref().map_or(Vec::new(), |e| e.toks[from.min(e.toks.len())..].to_vec());
         let from = sess.recover();

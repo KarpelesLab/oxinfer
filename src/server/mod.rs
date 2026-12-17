@@ -2526,13 +2526,18 @@ impl Api {
 }
 
 /// The error of a request whose model code panicked: a split model whose other half is gone
-/// (a 502, `split_unavailable`), else a 500 with the panic's message.
+/// (a 502, `split_unavailable`), a pass the GPU failed part of the way with no state to go
+/// back to (a 500, `gpu_pass_failed`: [`crate::gpu::pass_lost`]), else a 500 with the panic's
+/// message.
 fn panic_error(p: Box<dyn std::any::Any + Send>) -> ApiError {
     let msg = p
         .downcast_ref::<String>()
         .cloned()
         .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_else(|| "the request's thread panicked".into());
+    if msg.starts_with(crate::gpu::PASS_LOST) {
+        return ApiError::new(500, format!("{msg}; send the request again")).code("gpu_pass_failed");
+    }
     if msg.starts_with("split:") {
         ApiError::new(502, format!("{msg}; the model is unloaded and set up again by the next request")).code("split_unavailable")
     } else {

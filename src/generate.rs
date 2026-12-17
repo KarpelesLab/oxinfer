@@ -665,7 +665,10 @@ pub fn decode_from<M: TextLm>(
                     (reason, unfed) = (r, u);
                     break;
                 }
-                if !yielded {
+                // (A chain that ends before the reply does, without a stop: another request
+                // came, or the device failed one of its passes and kept those before it. The
+                // reply goes on from the last token given, in one-token steps.)
+                if !yielded && out.len() >= max_tokens {
                     break;
                 }
                 run = *out.last().unwrap();

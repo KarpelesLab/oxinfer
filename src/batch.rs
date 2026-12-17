@@ -182,6 +182,9 @@ struct St {
     pending: Vec<Pending>,
     /// Logits of finished batched rows by member (None: the batch failed).
     done: Vec<(u64, Option<Vec<f32>>)>,
+    /// What the last batched step that failed panicked with: every row of it ends with that
+    /// message (a pass the device failed part of the way names itself to each of them).
+    failed_why: Option<String>,
     /// The last job was a batched step.
     last_batch: bool,
     /// When the turn held now was taken, and whether by a long prompt's job (more than
@@ -481,7 +484,19 @@ impl Group {
             // SAFETY: every row's thread waits in `decode_step` until its result is in `done`, so
             // its session is not used elsewhere, and the model outlives the step; the rows of a
             // group are sessions of one model (one `RunFn`).
-            unsafe { (rows[0].run)(rows[0].model, &sess, &toks) }
+            let run = std::panic::AssertUnwindSafe(|| unsafe { (rows[0].run)(rows[0].model, &sess, &toks) });
+            match std::panic::catch_unwind(run) {
+                Ok(out) => out,
+                Err(p) => {
+                    // (Said to the rows before `fail` wakes them.)
+                    let why = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                    self.lock().failed_why = why;
+                    std::panic::resume_unwind(p)
+                }
+            }
         };
         fail.1.clear();
         if trace() {
@@ -900,8 +915,14 @@ pub fn decode_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, to
     loop {
         if let Some(i) = st.done.iter().position(|d| d.0 == id) {
             let (_, r) = st.done.swap_remove(i);
+            let why = st.failed_why.clone();
             drop(st);
-            return r.expect("a batched decode step failed");
+            return r.unwrap_or_else(|| match why {
+                // (A pass the device failed part of the way: the error a request alone ends with.)
+                Some(w) if w.starts_with(crate::gpu::PASS_LOST) => panic!("{w}"),
+                Some(w) => panic!("a batched decode step failed: {w}"),
+                None => panic!("a batched decode step failed"),
+            });
         }
         match g.grant(&st) {
             Grant::Batch => st = g.run_batch(st),

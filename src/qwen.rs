@@ -834,7 +834,11 @@ impl QwenSession {
                 unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
             });
             if !r.plan.replay_recurrent(gpu, &mut states, pos - r.start) {
-                bail!("cannot rewind the recurrent state to {pos}: the GPU replay failed");
+                // (The states are the pass's first, with a part of the kept tokens' rule
+                // applied or none: no position's. Not an error a caller may go on from.)
+                crate::gpu::pass_lost(
+                    "left the recurrent states of a conversation between two positions (the replay of a verification pass's kept tokens)",
+                );
             }
             drop(states);
             // (The buffers stay for the next pass.)
@@ -1043,9 +1047,10 @@ impl QwenSession {
     /// does not keep (no Qwen4-Exp state: see `QwenModel::exp_recover` for those): when the
     /// device had started on the pass ([`crate::gpu::decode::Slot::take_failed`]) and the
     /// session has recurrent layers, their states go back to a checkpoint of this very
-    /// position if there is one; without one they may hold a part of the failed pass, which
-    /// is said (a degraded-mode warning: the replies of that conversation may be off until it
-    /// starts again). Attention-only sessions need nothing: their caches were cut back.
+    /// position if there is one; without one they may hold a part of the failed pass, and the
+    /// request ends there rather than go on from them ([`crate::gpu::pass_lost`]: the client
+    /// gets an error it can send again, and the conversation starts over). Attention-only
+    /// sessions need nothing: their caches were cut back.
     pub(crate) fn gpu_pass_failed(&mut self) {
         if !self.gpu.take_failed() || (self.gdn.iter().all(Option::is_none) && self.exp.is_none()) {
             return;
@@ -1058,10 +1063,14 @@ impl QwenSession {
         {
             return;
         }
-        crate::gpu::warn(
-            "a pass the GPU failed part of the way left a conversation's recurrent states (Gated DeltaNet) \
-             between two positions: its replies may be wrong until the conversation starts again",
-        );
+        if pos == 0 && self.exp.is_none() {
+            // (The start of a conversation: states of zeros, as a new session's.)
+            for s in self.recurrent_states() {
+                s.fill(0.0);
+            }
+            return;
+        }
+        crate::gpu::pass_lost("left the recurrent states of a conversation (Gated DeltaNet) between two positions");
     }
 
     /// Goes back to position `len`, a checkpoint's (any position without recurrent layers): the

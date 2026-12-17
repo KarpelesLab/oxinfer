@@ -141,6 +141,7 @@ impl MetalBackend {
         if ok {
             // SAFETY: the output region holds t * nh * hd floats.
             unsafe { super::par_copy(j.out.as_mut_ptr(), f.contents(buf.id).add(offs[5]) as *const f32, t * nh * hd) };
+            super::decode::pass_ran(&mut j.out[..t * nh * hd]);
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         ok
@@ -214,6 +215,7 @@ impl MetalBackend {
                 std::ptr::copy_nonoverlapping(base.add(offs[2]) as *const f32, j.state.as_mut_ptr(), j.state.len());
                 super::par_copy(j.out.as_mut_ptr(), base.add(offs[4]) as *const f32, t * vd);
             }
+            super::decode::pass_ran(&mut j.out[..t * vd]);
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         ok

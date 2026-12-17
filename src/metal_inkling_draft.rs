@@ -697,6 +697,7 @@ impl InkDraftDevice for InkDraftMetal {
             }
             rnn.extend_from_slice(unsafe { std::slice::from_raw_parts(self.base.add(b.rnn), n * h) });
         }
+        super::decode::pass_ran(&mut rnn);
         let kv =
             st.k.iter()
                 .zip(&st.v)
@@ -874,7 +875,8 @@ impl InkDraftDevice for InkDraftMetal {
             return None;
         }
         let _ = (kw, qw, self.inter);
-        let logits = unsafe { std::slice::from_raw_parts(self.base.add(b.logits), k * u).to_vec() };
+        let mut logits = unsafe { std::slice::from_raw_parts(self.base.add(b.logits), k * u).to_vec() };
+        super::decode::pass_ran(&mut logits);
         let toks = unsafe { std::slice::from_raw_parts(self.base.add(b.tok) as *const u32, k).to_vec() };
         Some((logits, toks))
     }

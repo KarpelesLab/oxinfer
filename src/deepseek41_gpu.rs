@@ -456,6 +456,10 @@ pub(crate) fn pass_on(
         if m.hash.is_some() {
             sess.eng.truncate(pos);
         }
+        // (A pass the device failed part of the way wrote rows of these positions, over
+        // those of earlier ones in the rings: the next pass on it writes them again from
+        // the host's, which hold nothing of this one. See `sync`.)
+        st.dev_pos = st.dev_pos.max(pos + nt);
         sess.gpu.0 = Some(Box::new(st));
         return None;
     }
@@ -556,6 +560,10 @@ pub(crate) fn batch_on(
                 s.eng.truncate(at);
             }
         }
+        // (As a failed pass of one session: `pass_on`.)
+        for (st, &at) in sts.iter_mut().zip(&pos) {
+            st.dev_pos = st.dev_pos.max(at + 1);
+        }
         put_back(sess, sts);
         return None;
     }
@@ -650,10 +658,26 @@ fn decode_greedy_on(
             None => ch.run_now(&mut st, pos, j, Vec::new(), hook),
         };
         if !ok {
-            chain_failed();
+            // The pass at `pos` failed on the device. The passes before it are kept: their
+            // tokens went to `on` and their keys to the host session, which holds nothing of
+            // this pass. What it and the pass queued after it wrote on the device, rows of
+            // positions past the session's, is written again from the host's by the next
+            // pass (`sync`). The caller's loop goes on from the last token given, in
+            // one-token steps; with none given the chain did not happen.
+            if let Some(nq) = next.take() {
+                ch.discard(nq, &mut st);
+            }
+            st.dev_pos = st.dev_pos.max(pos + 2);
+            if m.hash.is_some() {
+                sess.eng.truncate(sess.pos);
+            }
+            drop(ch);
+            sess.trim();
+            sess.gpu.0 = Some(Box::new(st));
+            return (k > 0).then_some(k);
         }
         let ti = std::time::Instant::now();
-        let tok = ch.token(j);
+        let tok = crate::metal::decode::pass_chose(ch.token(j), m.cfg.vocab_size);
         k += 1;
         // The next pass (its input `tok`) goes on before the host's bookkeeping and the caller's
         // callback: its engram rows, then its later layers released, then the first layers of
