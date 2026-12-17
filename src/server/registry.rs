@@ -1649,6 +1649,12 @@ impl Registry {
                 t0.elapsed().as_secs_f64(),
                 streamer.map_or(String::new(), |s| streamed_text(s.plan()))
             );
+            // The adapters a `lora=` option attached (the CLI's line).
+            if let Loaded::Chat(pool) = &loaded {
+                for l in pool.slot(0).loras() {
+                    eprintln!("[{}: LoRA {}]", spec.id, l.summary());
+                }
+            }
         }
         Ok(loaded)
     }
