@@ -644,6 +644,12 @@ error. What it took:
   one (the row after the prompt, computed on the CPU after the failure). Failing twice it is
   the named error for every family, a drafter's head included.
 
+On the real file (Qwen3.8-27B IQ2_XS, `oxinfer --max-tokens 80`, `OXINFER_METAL_FAIL_AT`):
+with buffer 12 failed, and with buffers 30, 55 and 120, the greedy reply is the clean run's
+byte for byte, at 36.4 and 35.7 tok/s against 36.5; sampled (`--temp 0.7 --seed 5`), the same
+with buffer 25 and with 40, 90 and 150 (36.3 and 34.3 against 36.4); with buffers 100 and
+101, a step and its second run, the request ends with the named error.
+
 Left as it was: Qwen4, Qwen3, Llama, Gemma, DeepSeek V4.1 and the LookAtMyQuant packs run a
 failed pass again on the CPU and give the clean reply's tokens with log-probabilities within
 4e-6 to 3e-3 of it, not its bits (their rows of the table).
