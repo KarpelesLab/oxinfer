@@ -2871,4 +2871,62 @@ pub(crate) mod tests {
         assert_eq!(g.mtp_draft(&mut s, next, 3, &[]), want);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// `--save-quantized`: the copy (the tensors read, quantized as loaded, with the MTP head
+    /// and the vision tower once they were read; `params.json` and `tekken.json`) loads as
+    /// the same family, at the source's quantization; in bf16 it gives the source's hidden
+    /// states bit for bit, and its drafts. The vision tower of the copy encodes as the source's.
+    #[test]
+    fn saved_quantized_copy() {
+        let toks: Vec<u32> = (0..21u32).map(|i| 40 + (i * 37 + 5) % 200).collect();
+        for (case, mxfp4) in [("mxfp4", true), ("bf16", false)] {
+            for quant in [Quant::Q8, Quant::Q4, Quant::Bf16] {
+                let mut p = tiny::tiny_params(tiny::TINY_VOCAB, serde_json::json!({"vision_encoder": tiny::tiny_vision()}));
+                if !mxfp4 {
+                    p["moe"]["experts_fake_quant"] = Value::Null;
+                }
+                let dir = crate::testdir::path(&format!("mistral5-save-{case}-{}", quant.as_str()));
+                let out = dir.join("saved");
+                let cfg = tiny::write_tiny(&dir, &p).unwrap();
+                let files = ModelFiles::open(&dir, false).unwrap();
+                let mut m = Mistral5Model::load(cfg.clone(), &files, quant).unwrap();
+                m.load_mtp(&files).unwrap();
+                let pc = crate::pixtral::PixtralConfig::load(&dir).unwrap().unwrap();
+                let tower = crate::pixtral::PixtralTower::load(pc.clone(), &files, cfg.dim).unwrap();
+                let run = |m: &Mistral5Model| {
+                    let mut s = m.new_session();
+                    let hs = m.forward_hidden(&mut s, &toks);
+                    (hs, m.mtp_draft(&mut s, 77, 3, &[]))
+                };
+                let want = run(&m);
+                crate::engine::save_quantized(&dir, &out, &files, m.quant).unwrap();
+                assert!(out.join("params.json").is_file() && out.join("tekken.json").is_file());
+                assert_eq!(crate::config::model_type(&out).unwrap(), MODEL_TYPE);
+                let sf = ModelFiles::open(&out, false).unwrap();
+                let scfg = Mistral5Config::load(&out).unwrap();
+                assert_eq!(scfg, cfg);
+                // (Whatever quantization the load asks for: the copy's own.)
+                let mut sm = Mistral5Model::load(scfg, &sf, Quant::Bf16).unwrap();
+                assert_eq!(sm.quant, quant);
+                sm.load_mtp(&sf).unwrap();
+                let got = run(&sm);
+                // (A copy's q8 / q4 matrices are read in place where the source's were made at
+                // the load: other kernels, whose rounding this random model amplifies.)
+                if quant == Quant::Bf16 {
+                    assert!(got == want, "{case}: the copy differs by {}", max_diff(&got.0, &want.0));
+                } else {
+                    assert!(sf.has(&format!("layers.0.attention.wq.weight.{}", quant.as_str())));
+                    assert!(got.0.iter().all(|x| x.is_finite()) && got.1.len() == 3);
+                }
+                let st = crate::pixtral::PixtralTower::load(pc, &sf, cfg.dim).unwrap();
+                let img: Vec<u8> = (0..12 * 8 * 3).map(|i| (i * 7 % 251) as u8).collect();
+                assert_eq!(st.encode(&st.preprocess(&img, 12, 8)), tower.encode(&tower.preprocess(&img, 12, 8)));
+                assert_eq!(
+                    crate::engine::load_tokenizer(&out).unwrap().get_vocab_size(true),
+                    crate::engine::load_tokenizer(&dir).unwrap().get_vocab_size(true)
+                );
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
+    }
 }

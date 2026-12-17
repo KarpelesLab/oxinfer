@@ -4197,6 +4197,13 @@ fn run_mistral5(mut args: Args) -> Result<()> {
         t0.elapsed().as_secs_f64()
     );
     if let Some(out) = &args.save_quantized {
+        // The whole release: its MTP head and its vision tower too.
+        if oxinfer::mistral5::Mistral5Model::has_mtp_weights(&files) {
+            model.load_mtp(&files)?;
+        }
+        if let Some(pc) = oxinfer::pixtral::PixtralConfig::load(&args.model)? {
+            oxinfer::pixtral::PixtralTower::load(pc, &files, model.cfg.dim)?;
+        }
         return save_quantized(&args.model, out, &files, model.quant);
     }
     let mm = if mm_request(&args).is_empty() {

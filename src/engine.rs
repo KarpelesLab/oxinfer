@@ -6816,20 +6816,25 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     let t0 = Instant::now();
     let table = crate::model::table_quant(quant);
     let source = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let written = files.write_quantized(
-        out,
-        &[
-            ("format", "pt"),
-            ("oxinfer_quant", quant.as_str()),
-            ("oxinfer_table_quant", table.as_str()),
-            ("oxinfer_source", &source),
-        ],
-    )?;
+    let mut meta = vec![
+        ("format", "pt"),
+        ("oxinfer_quant", quant.as_str()),
+        ("oxinfer_table_quant", table.as_str()),
+        ("oxinfer_source", source.as_str()),
+    ];
+    // (A checkpoint in Mistral's layout keeps its vision tower's query / key rows in their
+    // interleaved RoPE order: the copy says so too, see `crate::pixtral`.)
+    if let Some(naming) = files.metadata("naming") {
+        meta.push(("naming", naming));
+    }
+    let written = files.write_quantized(out, &meta)?;
     let mut copied = Vec::new();
     for e in std::fs::read_dir(src)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().to_string();
-        let keep = (name.ends_with(".json") && name != "model.safetensors.index.json") || name.ends_with(".jinja");
+        // (Not the source's shard indexes: the copy is one file.)
+        let index = name == "model.safetensors.index.json" || name == "consolidated.safetensors.index.json";
+        let keep = (name.ends_with(".json") && !index) || name.ends_with(".jinja");
         if keep && e.file_type()?.is_file() {
             std::fs::copy(e.path(), out.join(&name))?;
             copied.push(name);
