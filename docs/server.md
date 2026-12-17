@@ -1190,6 +1190,34 @@ machine at load averages of 6 to 16.
   8 essays again afterwards: 492.6 tok/s in all (67.4 to 74.0 each).
   `tests/cuda_kv_room.rs` holds it on a card of two copies (`OXINFER_CUDA_KV_BUDGET=2x`,
   a test's stand-in for the card's memory).
+
+  **Unified memory has the same rule (December 18).** On a DGX Spark the copy is an
+  allocation of its own too: `cuMemAlloc` takes system memory there, so a conversation is
+  held twice, once in the host's caches and once in the copy its steps read. The rule
+  above left such devices out on the belief that the copies were the host's pages
+  (`cuda::slot_release_kv` returned 0, `slot_kv_grows` false, `CudaPlan::await_kv_room`
+  returned at once): a step whose copy found no memory had no idle session's freed, and it
+  and every later step of the reply ran on the CPU. The three tests of the rule
+  (`tests/cuda_kv_room.rs`, `cuda_kv_room_draft.rs`, `cuda_kv_room_models.rs`) said so on
+  the Spark and nowhere else: "one idle session's copy made room: left 0, right 1". The
+  three gates are gone; what is short on such a device is the system's memory (what it
+  can give without swapping, less the reserve every load leaves: `cuda::usable_free`),
+  and the rule is otherwise the card's: idle sessions' copies first, the least recently
+  used of every pool, then the request lets go of its own and waits while other requests
+  run. The three tests pass on the Spark (0.7 to 1.1 s each) and on the RTX 5080, and no
+  longer skip on a CUDA device whose sessions hold no copy: that is a failure now.
+  Not run: a Spark really out of memory (the tests' budget stands for it; filling 121 GB
+  beside the cluster's server was not tried), so whether `cuMemAlloc` fails or the system
+  swaps first there is not known. The wait asks the system's figure before the allocation,
+  so a request waits rather than allocate into the reserve while others run.
+
+  `tests/cuda_kv_room_models.rs` was checked against the code before its fix (it had only
+  been run after): at c4fe1116's parent it fails on the RTX 5080 at its first claim ("a
+  session used last lost its copy while another model's older one kept its own": 2 copies
+  freed where 1 was right), and on today's code with the card-wide wait taken out
+  (`others_hold_room` asking its own model's requests only) at its second ("a request
+  alone on its model did not wait for the copies another model's requests held"). Both
+  claims are guarded.
 - **The verification prior on a model of routed experts that fits this card**: Inkling-2
   Mini UD-IQ2_XXS with its DSpark draft (`dspark-Inkling-2-Mini-Q8_0.gguf`), measured as
   in the third round (`--spec-draft-fixed --draft-tokens k --no-lookup`, 120 tokens, the

@@ -6984,8 +6984,51 @@ most 8 rows (`qwen_batch.rs`, and `model_gpu.rs` for the Gemma family):
 
 `ROWS_CHECK=1`, 6 steps: 0 of 96 tokens at 12 rows and 0 of 128 at 16 differ from their
 one-token steps, largest logit difference 0. A ninth row is a second read of the weights, so 9
-requests are slower in all than 8 (56 against 86): `max_batch=8` stays the default. Not run:
-the same through the server, and with the DSpark draft.
+requests are slower in all than 8 (56 against 86): `max_batch=8` stays the default.
+
+**The same through the server (December 18).** `oxinfer serve --parallel 24` with
+Qwen3.8-27B UD-Q4_K_M on the same Spark, 9, 12, 16 and 24 streamed greedy requests at once (24
+different essay prompts of about 32 tokens, 128 tokens each), each count on a server just
+started so that every session holds nothing. With the default `max_batch` a step takes the 8
+requests that have waited longest, so 9 or 24 requests run as steps of 8 in turn, each
+request in 8 steps of 9 or of 24; nothing runs one request at a time:
+
+| drafter (model options) | 9 at once: tok/s in all (each) | 12 | 16 | 24 | first token at 24 | alone |
+|---|---|---|---|---|---|---|
+| none (`draft=none,lookup=0,mtp=0`) | 65.4 (7.7 to 9.2) | 64.4 (5.6 to 6.7) | 67.7 (4.4 to 5.4) | 68.6 (3.0 to 3.6) | 0.44 to 9.78 s | 13.7 tok/s |
+| prompt lookup (`lookup=1`) | 66.8 (7.8 to 9.2) | 65.5 (5.7 to 7.1) | 68.4 (4.5 to 5.4) | 68.6 (3.0 to 3.6) | 0.44 to 9.61 s | 13.6 to 13.7 |
+| MTP (`mtp=1`, unsloth's `mtp-Qwen3.8-27B-Q4_0.gguf`) | 65.2 (7.6 to 9.5) | 65.5 (5.5 to 6.9) | 66.9 (4.3 to 5.4) | 67.4 (2.9 to 3.6) | 0.55 to 10.44 s | 23.4 to 25.8 |
+| DSpark (`draft=RadixArk/Qwen3.8-27B-DSpark`) | 63.7 (7.5 to 9.3) | 62.9 (5.5 to 7.0) | 64.9 (4.3 to 5.4) | 64.0 (2.8 to 3.5) | 0.64 to 12.13 s | 17.4 to 19.4 |
+| the defaults (no model option) | 66.2 (7.8 to 9.3) | 66.0 (5.8 to 6.9) | 68.5 (4.4 to 5.4) | 68.8 (3.0 to 3.6) | 0.44 to 9.54 s | |
+
+- Of the batched steps of each run, 138 of 148 to 382 of 387 had 8 rows (the others are the
+  first and last tokens' steps), at 98 to 100 ms a step. With a drafter the requests decode
+  plainly as rows while another request decodes, as designed: a drafter serves the request
+  that is alone.
+- Every reply, 61 of 61 in each of the five configurations (and the lone requests of the
+  MTP, DSpark and lookup servers), is the text the same prompt gets alone on the server
+  without a drafter: the rows are the exact ones, the drafters' rounds too.
+- The totals are 64 to 69 tok/s where `rows_bench` gives 86 because the runs include the 24
+  prompts: a prompt of 32 tokens is one pass of 0.3 s on this model whatever its length
+  (the weights are read once), prompts are read one after the other with a batched step of
+  the running replies between two of them, and so the last of 24 requests has its first
+  token after 9.5 to 12 s (0.44 s alone). On sessions that already held the same prompts
+  (one token to read) the same runs give 78.6 / 75.5 / 79.6 / 80.1 tok/s in all and a last
+  first token after 1.1 to 3.6 s. Reading the prompts of requests that arrive together as
+  rows of one pass is not done.
+- `max_batch=24` (one batched step for all, split into steps of 8 inside): 171 ms a step at
+  9 requests, 179 ms at 12, 293 ms at 24; whole runs 46.0 / 61.1 / 71.5 tok/s in all (the
+  first on fresh sessions, the other two on sessions that held their prompts), every reply
+  the lone request's. No better than the default at any count: the default stays 8.
+- Two requests on the MTP server are 25.2 tok/s in all (12.7 to 12.8 each), what one request
+  alone gets from its MTP layer (23.4 to 25.8): two plain rows cost one pass of the weights
+  as two drafted tokens do.
+
+On the RTX 5080 (Qwen3.5-4B Q4_K_M, `--parallel 24`, sessions that held the prompts): 229
+tok/s alone; 662 / 686 / 732 / 756 tok/s in all at 9 / 12 / 16 / 24 requests (74 to 83, 58 to
+67, 47 to 50 and 33 to 35 each), first tokens after 0.01 to 0.43 s, 954 of 975 steps with 8
+rows, every reply the lone request's; with no model option 673 / 701 / 677 / 631. Not run:
+Qwen4 and Inkling-2 (neither is in the Spark's cache now).
 
 #### Routed experts in Q2_K, Q3_K, IQ4_NL and Q4_0 (December 17)
 
@@ -9455,7 +9498,49 @@ measured (the Spark's hub cache holds none of them): Gemma, Qwen, Llama and Inkl
 it on the device (Inkling-2 on Metal up to 16 tokens without the prompt arena); DeepSeek
 V4 and V4.1, GLM-5, Mistral Large 4, Kimi, Raon, Nemotron and Longcat read it with the
 host's loop, which hands single matrix products to the backend from 32 rows on CUDA and 16
-on Metal. Left as it is.
+on Metal.
+
+**Measured on CUDA for the one of them that fits these machines (December 18).** Of those
+families only Raon-1 nano (7.1 GB of bf16 safetensors) is small enough to fetch; the others'
+smallest files are 97 GB and more (DeepSeek V4.1's 233 GB is on the Spark but is read from
+storage there, where a pass is the storage's time), and tiny fixtures scaled up would say
+nothing. On Raon the 32-row rule is not what keeps a short pass on the host: CUDA also asks a
+product for 1e9 of work (2 x rows x outputs x inputs), and Raon's largest matrices (6144 x
+1536) reach that from 53 rows. So both floors were moved (`OXINFER_CUDA_MIN_T`,
+`OXINFER_CUDA_MIN_FLOPS`, read once, for measuring), `turn_time`, 3 runs, the first token of a
+next turn that reads 21 / 25 / 38 tokens, ms:
+
+| rows from, work from | DGX Spark (unified) | RTX 5080 (16 GB of its own) |
+|---|---|---|
+| 32, 1e9 (the default) | 110 to 115 / 116 to 122 / 153 to 159 | 133 to 140 / 137 to 140 / 162 to 174 |
+| 16, 8 or 2 with 1e9 | 112 to 117 / 113 to 124 / 153 to 158 (nothing moves: the work rule holds) | |
+| 32, any work | 112 to 113 / 118 to 120 / 114 (270 the first time) | |
+| 16, any work | 97 to 98 / 101 to 105 / 114 to 115 | 125 to 127 / 130 to 136 / 149 to 153 |
+| 8, any work | 98 / 102 to 105 / 114 to 119 | |
+| 2, any work | 93 to 96 / 98 to 99 / 110 to 112 | 125 to 127 / 132 to 133 / 150 to 151 |
+
+The figures are the first of three conversations (the other two were within the same ranges
+where they were looked at). Every reply has the bits of a session that held nothing: all nine
+rows at the default and with the floor Raon has now (12 of 12 steps, or all 8 and 11 of the
+two replies that end sooner), the measured row at the other settings; and the greedy text of
+a 72-token prompt is the CPU's with either floor. The next turns of the chat format read 21 tokens at least, so
+16, 8 and 2 rows are one measurement: nothing here says anything about passes of 2 to 15
+tokens.
+
+What it costs: the products need the matrices on the device. The Spark reads them where the
+host has them, so nothing more is held, and the first prompt of a run (72 tokens) takes 0.33 s
+in place of 0.27. The RTX 5080 holds copies: 2.1 GB more of the card (4,317 MiB at a run's
+peak against 2,199) and a first prompt of 0.37 to 0.39 s in place of 0.27 to 0.28, for next
+turns 3% to 10% sooner.
+
+So Raon's passes of 16 tokens and more hand every product to the device on a unified-memory
+CUDA device (`raon::CUDA_FLOOR`, `gpu::with_matmul_floor`), and nowhere else: with the
+default now, the Spark's next turns are at 93 to 100 / 98 to 106 / 109 to 118 ms (13% to 30%
+sooner) and a prompt read by a session that held nothing at 212 to 244 ms in place of 254 to
+311. A card of its own keeps its floor for Raon, and DeepSeek V4 / V4.1, GLM-5, Mistral Large
+4, Kimi and Longcat keep theirs everywhere: none of them was measured, and their weights
+come from storage on any machine here, where a product on the device is a copy per pass.
+Metal is as it was (16 rows; not touched).
 
 **A session that starts over.** A prompt that shared nothing with its session's began
 with `Engine::reset`, a new session. Traced on the Spark
