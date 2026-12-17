@@ -3236,6 +3236,33 @@ impl MetalBackend {
         })
     }
 
+    /// The threads a threadgroup of `pipe` may have on this device
+    /// (`maxTotalThreadsPerThreadgroup`: it goes by the kernel's registers and threadgroup
+    /// memory and by the GPU). `OXINFER_METAL_MAX_THREADS=N` caps what is reported here, to
+    /// run on one GPU the kernels a plan chooses on a device that takes fewer.
+    pub(crate) fn max_threads(&self, pipe: Id) -> usize {
+        static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| std::env::var("OXINFER_METAL_MAX_THREADS").ok().and_then(|v| v.parse().ok()));
+        let u: MsgU = self.o.msg_send();
+        // SAFETY: a property read of a live pipeline state.
+        let max = unsafe { u(pipe, self.o.sel(c"maxTotalThreadsPerThreadgroup")) } as usize;
+        cap.map_or(max, |c| max.min(c))
+    }
+
+    /// The Gated DeltaNet rule's kernels for heads of `hdk` by `hdv` (`multi`: the
+    /// multi-token one too), with the threads a threadgroup they are dispatched with: the
+    /// kernels that keep a column's state in registers on `hdk / 32 * hdv` threads (512 for
+    /// Qwen3.5's heads of 128 by 128) where the device takes that many, else the ones on
+    /// `max(hdk, hdv)` threads (`dec_gdn_rule_s`). None where it takes neither.
+    pub(crate) fn gdn_rule_kernels(&self, hdk: usize, hdv: usize, multi: bool) -> Option<(Id, Option<Id>, usize)> {
+        let pick = |one: &str, many: &str, threads: usize| -> Option<(Id, Option<Id>, usize)> {
+            let p = self.named_pipeline(one)?;
+            let pt = if multi { Some(self.named_pipeline(many)?) } else { None };
+            (self.max_threads(p) >= threads && pt.is_none_or(|pt| self.max_threads(pt) >= threads)).then_some((p, pt, threads))
+        };
+        pick("dec_gdn_rule", "dec_gdn_rule_t", hdk / 32 * hdv).or_else(|| pick("dec_gdn_rule_s", "dec_gdn_rule_ts", hdk.max(hdv)))
+    }
+
     /// The pipeline of kernel `name` in the library (made once, then cached).
     pub(crate) fn named_pipeline(&self, name: &str) -> Option<Id> {
         let mut m = self.named.lock().unwrap();
@@ -5121,7 +5148,7 @@ impl Backend for MetalBackend {
         ];
         // The decode kernels reduce over SIMD groups of 32 threads in threadgroups of up to
         // 1024: what the device gives the ones that lean on it.
-        for k in ["dec_gdn_rule", "pf_gdn_rule", "dec_qk_rope_t"] {
+        for k in ["dec_gdn_rule", "dec_gdn_rule_s", "pf_gdn_rule", "dec_qk_rope_t"] {
             let Some(p) = self.named_pipeline(k) else {
                 out.push(format!("kernel {k}: no pipeline"));
                 continue;

@@ -1024,7 +1024,9 @@ pub mod probe {
             "[{name}: out of use, its logits are those of a load on the CPU {}]",
             if exact { "bit for bit" } else { "within rounding" }
         );
-        eprintln!("[{name}: the load's check ran {kinds_at_load:?}; one kind wrong at a time (kind, has rows, caught, nats): {kinds:?}]");
+        eprintln!(
+            "[{name}: the load's check ran {kinds_at_load:?}; one kind wrong at a time (kind, has rows, caught, nats): {kinds:?}; sound, the largest of the divergence and of a logit's difference: {sound_rows:.5?}]"
+        );
         Some(Wrong {
             load: kinds_at_load,
             kinds,

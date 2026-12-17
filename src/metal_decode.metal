@@ -2378,6 +2378,87 @@ kernel void dec_gdn_rule_t(device const float* c [[buffer(0)]], device const flo
     }
 }
 
+// The same rule on threadgroups of max(hdk, hdv) threads, for a device whose pipeline of the kernel
+// above takes fewer than hdk / 32 * hdv threads a threadgroup (448 on the paravirtual GPU of macOS
+// virtual machines, where 512 threads computed something else): thread j runs column j of the
+// head's state through its hdk / 32 parts in turn, reading the state twice instead of keeping it
+// in registers. The sums in the kernel above's order (within a part, then the parts in order):
+// its values within rounding.
+inline void gdn_rule_body_s(device const float* c, device const float* z, device const float* b, device const float* a, device float* out,
+                            device const float* si, device float* state, device const float* cst, constant GR& p, uint hv, uint tid, uint sg, uint lane,
+                            threadgroup float* qs, threadgroup float* ks, threadgroup float* red2) {
+    uint hdk = p.hdk, hdv = p.hdv, np = hdk / 32;
+    uint hk = (p.tiled & 1u) != 0 ? hv % p.nk : hv / (p.nv / p.nk);
+    bool col = tid < hdv;
+    uint j = col ? tid : 0;
+    ulong so = (ulong)hv * hdk * hdv + j;
+    device const float* Si = si + so;
+    device float* S = state + so;
+    float vj = c[2 * p.key_dim + hv * hdv + j];
+    float zz = z[hv * hdv + j];
+    float q = 0.f, k = 0.f;
+    if (tid < hdk) {
+        q = c[hk * hdk + tid];
+        k = c[p.key_dim + hk * hdk + tid];
+        qs[tid] = q;
+        ks[tid] = k;
+    }
+    float qinv = 1.0f / sqrt(tg_sum(q * q, hdk, tid, sg, lane, red2) + 1e-6f) * p.qscale;
+    float kinv = 1.0f / sqrt(tg_sum(k * k, hdk, tid, sg, lane, red2) + 1e-6f);
+    float beta = 1.0f / (1.0f + exp(-b[hv]));
+    float ga = a[hv] + cst[p.nv + hv];
+    float sp = ga > 20.f ? ga : log(1.0f + exp(ga));
+    float decay = exp(cst[hv] * sp);
+    float ov = 0.f;
+    if (col) {
+        float kvm = 0.f;
+        for (uint part = 0; part < np; part++) {
+            float kv = 0.f;
+            for (uint d = 0; d < 32; d++) {
+                uint r = part * 32 + d;
+                kv += (Si[(ulong)r * hdv] * decay) * (ks[r] * kinv);
+            }
+            kvm += kv;
+        }
+        float delta = (vj - kvm) * beta;
+        for (uint part = 0; part < np; part++) {
+            float o = 0.f;
+            for (uint d = 0; d < 32; d++) {
+                uint r = part * 32 + d;
+                float sd = Si[(ulong)r * hdv] * decay;
+                sd += (ks[r] * kinv) * delta;
+                o += sd * (qs[r] * qinv);
+                S[(ulong)r * hdv] = sd;
+            }
+            ov += o;
+        }
+    }
+    float r = rsqrt(tg_sum(ov * ov, hdv, tid, sg, lane, red2) / float(hdv) + p.eps);
+    if (col) {
+        out[hv * hdv + j] = ov * r * cst[2 * p.nv + j] * ((p.tiled & 2u) != 0 ? 1.0f / (1.0f + precise::exp(-zz)) : zz / (1.0f + exp(-zz)));
+    }
+}
+kernel void dec_gdn_rule_s(device const float* c [[buffer(0)]], device const float* z [[buffer(1)]], device const float* b [[buffer(2)]],
+                           device const float* a [[buffer(3)]], device float* out [[buffer(4)]], device float* state [[buffer(5)]],
+                           device const float* cst [[buffer(6)]], constant GR& p [[buffer(7)]], device const float* si [[buffer(8)]],
+                           uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[256], ks[256], red2[32];
+    gdn_rule_body_s(c, z, b, a, out, si, state, cst, p, hv, tid, sg, lane, qs, ks, red2);
+}
+kernel void dec_gdn_rule_ts(device const float* c [[buffer(0)]], device const float* z [[buffer(1)]], device const float* b [[buffer(2)]],
+                            device const float* a [[buffer(3)]], device float* out [[buffer(4)]], device float* state [[buffer(5)]],
+                            device const float* cst [[buffer(6)]], constant GR& p [[buffer(7)]], constant uint4& ts [[buffer(8)]],
+                            uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[256], ks[256], red2[32];
+    for (uint t = 0; t < ts.x; t++) {
+        ulong pp = (ulong)t * ts.z;
+        gdn_rule_body_s(c + (ulong)t * ts.y, z + pp, b + pp, a + pp, out + (ulong)t * ts.w, state, state, cst, p, hv, tid, sg, lane, qs, ks, red2);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+
 // ---- out = act(g) * u (SiLU, or GELU with the tanh approximation).
 kernel void dec_glu(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]], device float* out [[buffer(2)]],
                     constant uint2& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {

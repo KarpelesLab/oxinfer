@@ -1206,7 +1206,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         };
         let mut ml = None;
         if let Some((down, u, r, bt, scale)) = lora {
-            lower(bd, ops, down, &byte, &named, pipes, g, &rope_cs).ok_or("a LoRA update")?;
+            lower(bd, ops, down, &byte, &named, &|p| be.max_threads(p), pipes, g, &rope_cs).ok_or("a LoRA update")?;
             acc.resize(ops.len(), access(down, &byte));
             let btb = match bt {
                 std::borrow::Cow::Borrowed(v) => bd.floats(v).ok_or("a LoRA update")?,
@@ -1315,7 +1315,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             skip = used - 1;
             continue;
         }
-        lower(&mut bd, &mut ops, op, &byte, &named, pipes, g, &rope_cs)
+        lower(&mut bd, &mut ops, op, &byte, &named, &|p| be.max_threads(p), pipes, g, &rope_cs)
             .ok_or_else(|| format!("op {i} ({}) is not supported", op_name(op)))?;
         let a = access(op, &byte);
         acc.resize(ops.len(), a);
@@ -2184,6 +2184,7 @@ fn lower(
     op: &Op,
     byte: &dyn Fn(View) -> usize,
     named: &dyn Fn(&str) -> Result<Id, String>,
+    max_threads: &dyn Fn(Id) -> usize,
     pipes: &Pipes,
     g: &Graph,
     rope_cs: &[usize],
@@ -2340,8 +2341,20 @@ fn lower(
                 hdk: u32,
                 hdv: u32,
             }
+            // (The kernel on `hdk / 32 * hdv` threads a threadgroup where the device takes
+            // them, else the one on `max(hdk, hdv)`: `MetalBackend::gdn_rule_kernels`.)
+            let wide = (p("dec_gdn_rule")?, r.hdk / 32 * r.hdv);
+            let (pipe, threads) = if max_threads(wide.0) >= wide.1 {
+                wide
+            } else {
+                let narrow = (p("dec_gdn_rule_s")?, r.hdk.max(r.hdv));
+                if max_threads(narrow.0) < narrow.1 {
+                    return None;
+                }
+                narrow
+            };
             ops.push(LOp::D {
-                pipe: p("dec_gdn_rule")?,
+                pipe,
                 bufs: vec![
                     (a(r.c), 0),
                     (a(r.z), 1),
@@ -2366,7 +2379,7 @@ fn lower(
                     7,
                 )],
                 grid: (r.nv, 1),
-                threads: r.hdk / 32 * r.hdv,
+                threads,
             });
         }
         Op::QkRope {
@@ -3252,7 +3265,7 @@ impl DecodePlan for LamqPlan {
                         }
                         enc_ev(cb, s_wait_ev, self.ev_ready, ev0 + routed);
                         enc = new_enc(cb);
-                        let e = FastEnc { enc, f };
+                        let e = FastEnc::new(enc, f);
                         e.use_resources(&res);
                         self.encode_experts(&e, &self.layers[*i], *x, *y, *add);
                         if profile {
@@ -3304,14 +3317,14 @@ impl DecodePlan for LamqPlan {
                                 _ => "?".into(),
                             });
                         }
-                        self.encode(&FastEnc { enc, f }, op, st, s.pos, s.rope_cs)
+                        self.encode(&FastEnc::new(enc, f), op, st, s.pos, s.rope_cs)
                     }
                 }
             }
             if s.logits.is_some() {
-                FastEnc { enc, f }.barrier();
+                FastEnc::new(enc, f).barrier();
                 for op in &self.head {
-                    self.encode(&FastEnc { enc, f }, op, st, s.pos, s.rope_cs);
+                    self.encode(&FastEnc::new(enc, f), op, st, s.pos, s.rope_cs);
                 }
             }
             (f.void)(enc, f.s_end);
@@ -3641,7 +3654,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let pool = (be.sels.pool_push)();
             let cb = (f.msg0)(be.queue, f.s_cb);
             let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-            let e = FastEnc { enc, f: &f };
+            let e = FastEnc::new(enc, &f);
             e.use_resources(&core.res);
             if bi == 0 {
                 // The gate/up input transform of every token.
@@ -3741,7 +3754,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(bd.consts.as_ptr(), f.contents(cst), bd.consts.len());
             let cb = (f.msg0)(be.queue, f.s_cb);
             let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-            let e = FastEnc { enc, f };
+            let e = FastEnc::new(enc, f);
             for op in ops {
                 match op {
                     LOp::D {
@@ -4185,7 +4198,7 @@ mod tests {
         unsafe {
             let cb = (f.msg0)(be.queue, f.s_cb);
             let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-            let e = FastEnc { enc, f: &f };
+            let e = FastEnc::new(enc, &f);
             e.use_resources(&[wb]);
             encode_experts(&e, pipes, &xb, (h, mi, k), Some(0), true, xtab, xo, yo, false);
             (f.void)(enc, f.s_end);
@@ -4229,7 +4242,7 @@ mod tests {
                 let t = unsafe {
                     let cb = (f.msg0)(be.queue, f.s_cb);
                     let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-                    let e = FastEnc { enc, f: &f };
+                    let e = FastEnc::new(enc, &f);
                     for i in 0..reps {
                         e.pipe(pipes.fold);
                         e.buf(ab, (i % 2) * 8192 * 64, 0);
@@ -4325,7 +4338,7 @@ mod tests {
                 let t = unsafe {
                     let cb = (f.msg0)(be.queue, f.s_cb);
                     let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-                    let e = FastEnc { enc, f: &f };
+                    let e = FastEnc::new(enc, &f);
                     for _ in 0..reps {
                         e.pipe(pipe);
                         for &(b, i) in bufs {

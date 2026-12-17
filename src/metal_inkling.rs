@@ -121,10 +121,7 @@ impl<'f> Pe<'f> {
         self.raw()
     }
     fn raw(&self) -> FastEnc<'f> {
-        FastEnc {
-            enc: self.enc.get(),
-            f: self.f,
-        }
+        FastEnc::new(self.enc.get(), self.f)
     }
     /// Notes a pipeline set by another encoding function (for the profile).
     fn note(&self, p: Id) {
@@ -4695,7 +4692,7 @@ impl InkMetal {
             times: Default::default(),
             pending: Default::default(),
         };
-        let fe = FastEnc { enc, f: &self.f };
+        let fe = FastEnc::new(enc, &self.f);
         let e = Pe::new(&fe, Some(&pr));
         e.use_resources(res);
         let (d0, b0) = (
@@ -5312,7 +5309,7 @@ impl InkMetal {
                 let mut cbs = Vec::with_capacity(parts.len());
                 for r in &parts {
                     let (cb, enc) = begin_enc(be, &self.f);
-                    let fe = FastEnc { enc, f: &self.f };
+                    let fe = FastEnc::new(enc, &self.f);
                     let e = &Pe::new(&fe, None);
                     e.use_resources(indirect);
                     for si in r.clone() {

@@ -3355,10 +3355,7 @@ impl<'p> Rec<'p> {
     }
     fn e(&mut self) -> FastEnc<'p> {
         self.used = true;
-        FastEnc {
-            enc: self.cur.1,
-            f: &self.p.f,
-        }
+        FastEnc::new(self.cur.1, &self.p.f)
     }
     /// The next stage depends on the ones before.
     fn barrier(&mut self, next: &'static str) {

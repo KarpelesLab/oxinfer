@@ -1706,6 +1706,7 @@ pub(crate) struct Fns {
     s_buf: Sel,
     s_bytes: Sel,
     s_dispatch: Sel,
+    s_max_threads: Sel,
     s_dispatch_ind: Sel,
     s_barrier: Sel,
     s_use_res: Sel,
@@ -1739,6 +1740,7 @@ impl Fns {
             s_buf: b.sels.set_buffer,
             s_bytes: b.sels.set_bytes,
             s_dispatch: b.sels.dispatch,
+            s_max_threads: o.sel(c"maxTotalThreadsPerThreadgroup"),
             s_dispatch_ind: o.sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
             s_barrier: o.sel(c"memoryBarrierWithScope:"),
             s_use_res: b.sels.use_resources,
@@ -1761,11 +1763,55 @@ impl Fns {
 pub(crate) struct FastEnc<'f> {
     pub enc: Id,
     pub f: &'f Fns,
+    /// The threads a threadgroup of the pipeline set last may have on this device (0: none
+    /// set yet): [`Self::dispatch`] holds every dispatch to it ([`threads_exceeded`]).
+    max_threads: std::sync::atomic::AtomicUsize,
+}
+
+/// A kernel was about to be dispatched with more threads a threadgroup than its pipeline takes
+/// on this device (`maxTotalThreadsPerThreadgroup`, which goes by the kernel's registers and
+/// threadgroup memory and by the GPU: 448 for `dec_gdn_rule` on the paravirtual GPU of macOS
+/// virtual machines, 1024 on an M3 Ultra). Metal does not refuse such a dispatch without its
+/// validation layer: it computes something else (that kernel's steps there: logits 1 away from
+/// the CPU's, another likeliest token). The plans ask for kernels the device takes
+/// ([`MetalBackend::max_threads`]); a dispatch that still exceeds it takes the device out of
+/// use for the process, said once: slow and right rather than fast and wrong.
+#[cold]
+fn threads_exceeded(threads: usize, max: usize) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::gpu::distrust(format!(
+            "metal: a kernel was dispatched with {threads} threads a threadgroup where this GPU takes {max} of it,              which computes something else: every model of this process computes on the CPU from now on, slower;              `oxinfer doctor --model ...` prints a report to send (docs/platforms.md, Threads a threadgroup)"
+        ));
+    }
+}
+
+impl<'f> FastEnc<'f> {
+    pub(crate) fn new(enc: Id, f: &'f Fns) -> Self {
+        FastEnc {
+            enc,
+            f,
+            max_threads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
 }
 
 impl FastEnc<'_> {
     pub(crate) fn pipe(&self, p: Id) {
         unsafe { (self.f.set_pipe)(self.enc, self.f.s_pipe, p) };
+        // SAFETY: a property read of a live pipeline state.
+        let max = unsafe { (self.f.status)(p, self.f.s_max_threads) } as usize;
+        self.max_threads.store(max, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether the pipeline set last takes threadgroups of `threads` (said, and the device out
+    /// of use, when not: the dispatch is then left out, its results being undefined anyway).
+    fn takes(&self, threads: usize) -> bool {
+        let max = self.max_threads.load(std::sync::atomic::Ordering::Relaxed);
+        if max != 0 && threads > max {
+            threads_exceeded(threads, max);
+            return false;
+        }
+        true
     }
     pub(crate) fn buf(&self, b: Id, offset: usize, index: usize) {
         unsafe { (self.f.set_buf)(self.enc, self.f.s_buf, b, offset, index) };
@@ -1799,6 +1845,9 @@ impl FastEnc<'_> {
             d: 1,
         };
         let t = MtlSize { w: threads, h: 1, d: 1 };
+        if !self.takes(threads) {
+            return;
+        }
         unsafe { (self.f.dispatch)(self.enc, self.f.s_dispatch, &g, &t) };
     }
     /// [`Self::dispatch`] over a 3-D grid of threadgroups.
@@ -1809,12 +1858,18 @@ impl FastEnc<'_> {
             d: groups.2,
         };
         let t = MtlSize { w: threads, h: 1, d: 1 };
+        if !self.takes(threads) {
+            return;
+        }
         unsafe { (self.f.dispatch)(self.enc, self.f.s_dispatch, &g, &t) };
     }
     /// [`Self::dispatch`] with the threadgroup counts read by the GPU from `buf` at `offset`
     /// (three u32s, written by an earlier dispatch).
     pub(crate) fn dispatch_indirect(&self, buf: Id, offset: usize, threads: usize) {
         let t = MtlSize { w: threads, h: 1, d: 1 };
+        if !self.takes(threads) {
+            return;
+        }
         unsafe { (self.f.dispatch_ind)(self.enc, self.f.s_dispatch_ind, buf, offset, &t) };
     }
     /// Makes buffers reached only through addresses resident for this encoder.
@@ -2169,7 +2224,7 @@ pub(crate) fn run_concurrent_then(
         for r in parts {
             let cb = (f.msg0)(b.queue, f.s_cb);
             let enc = (f.enc_type)(cb, f.s_enc_type, 1); // MTLDispatchTypeConcurrent
-            encode(&FastEnc { enc, f }, r.clone());
+            encode(&FastEnc::new(enc, f), r.clone());
             (f.void)(enc, f.s_end);
             (f.void)(cb, f.s_commit);
             cbs.push(cb);
@@ -3141,6 +3196,8 @@ enum MOp {
         state: usize,
         cst: usize,
         p: GdnRuleParams,
+        /// Threads a threadgroup of the kernels chosen ([`MetalBackend::gdn_rule_kernels`]).
+        threads: u32,
         /// Multi-token plans: the pipeline and the c, projection (z / b / a), out strides.
         t: Option<(Id, u32, u32, u32)>,
     },
@@ -5812,8 +5869,10 @@ impl MetalBackend {
                     v.extend_from_slice(r.dt_bias);
                     v.extend_from_slice(r.norm_w);
                     let key_dim = r.nk * r.hdk;
+                    let (pipe, pipe_t, threads) = self.gdn_rule_kernels(r.hdk, r.hdv, mt)?;
                     emit.push(MOp::GdnRule {
-                        pipe: self.named_pipeline("dec_gdn_rule")?,
+                        pipe,
+                        threads: threads as u32,
                         c: byte(r.c),
                         z: byte(r.z),
                         b: byte(r.b),
@@ -5832,12 +5891,7 @@ impl MetalBackend {
                             hdv: r.hdv as u32,
                         },
                         t: if mt {
-                            Some((
-                                self.named_pipeline("dec_gdn_rule_t")?,
-                                ts(r.c) as u32,
-                                ts(r.b) as u32,
-                                ts(r.out) as u32,
-                            ))
+                            Some((pipe_t?, ts(r.c) as u32, ts(r.b) as u32, ts(r.out) as u32))
                         } else {
                             None
                         },
@@ -7692,6 +7746,7 @@ impl MetalPlan<'_> {
                 state,
                 cst,
                 p,
+                threads,
                 t: tk,
                 ..
             } => {
@@ -7706,7 +7761,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *cst, 6);
                 e.bytes(p, 7);
                 e.bytes(&[t as u32, sc, sp, so], 8);
-                e.dispatch((p.nv as usize, 1), (p.hdk / 32 * p.hdv) as usize);
+                e.dispatch((p.nv as usize, 1), *threads as usize);
             }
             MOp::Attn {
                 grp,
@@ -9178,7 +9233,7 @@ impl MetalPlan<'_> {
             }
             if p > r.pos {
                 let enc = r.enc();
-                encode(&FastEnc { enc, f: &self.f }, r.pos..p, &bound);
+                encode(&FastEnc::new(enc, &self.f), r.pos..p, &bound);
                 r.pos = p;
             }
             match ev {
@@ -9243,7 +9298,7 @@ impl MetalPlan<'_> {
                     tm[2] += t2.elapsed().as_secs_f64();
                     let enc = r.enc();
                     match res {
-                        Some(res) => FastEnc { enc, f: &self.f }.use_resources(&res),
+                        Some(res) => FastEnc::new(enc, &self.f).use_resources(&res),
                         None => r.ok = false,
                     }
                     // The rest of a streamed unit (its wraps stay with it until it is left).
@@ -9706,6 +9761,7 @@ impl MetalPlan<'_> {
                 state,
                 cst,
                 p,
+                threads,
                 ..
             } => {
                 e.pipe(*pipe);
@@ -9718,7 +9774,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *cst, 6);
                 e.bytes(p, 7);
                 e.buf(sti[*state].0, sti[*state].1, 8);
-                e.dispatch((p.nv as usize, 1), (p.hdk / 32 * p.hdv) as usize);
+                e.dispatch((p.nv as usize, 1), *threads as usize);
             }
             MOp::QsaKey {
                 pipe, k, kv, w, p, cs: c0, ..
@@ -10158,6 +10214,7 @@ impl MetalPlan<'_> {
                 state,
                 cst,
                 p,
+                threads,
                 t: tk,
             } => {
                 let (_, sc, sp, so) = tk.expect("multi-token delta rule");
@@ -10172,7 +10229,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *cst, 6);
                 e.bytes(p, 7);
                 e.buf(sti[*state].0, sti[*state].1, 8);
-                e.dispatch((p.nv as usize, 1), (p.hdk / 32 * p.hdv) as usize);
+                e.dispatch((p.nv as usize, 1), *threads as usize);
             }
             _ => unreachable!("not a recurrent op"),
         }
@@ -10906,7 +10963,7 @@ impl MetalPlan<'_> {
                 for (pi, r) in parts.iter().enumerate() {
                     let cb = (f.msg0)(be.queue, f.s_cb);
                     let enc = (f.enc_type)(cb, f.s_enc_type, 1); // MTLDispatchTypeConcurrent
-                    let e = FastEnc { enc, f };
+                    let e = FastEnc::new(enc, f);
                     e.use_resources(indirect);
                     if pi == 0 {
                         for p in &ch.emb {
@@ -11207,7 +11264,7 @@ impl MetalBackend {
             let pool = (self.sels.pool_push)();
             let cb = (f.msg0)(self.queue, f.s_cb);
             let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-            let e = FastEnc { enc, f: &f };
+            let e = FastEnc::new(enc, &f);
             e.use_resources(&res);
             let am = if gelu { MvMode::GeluPair } else { MvMode::SiluPair };
             e.pipe(pair);
@@ -11275,7 +11332,7 @@ mod tests {
             } else {
                 (f.msg0)(cb, be.sels.compute_encoder)
             };
-            encode(&FastEnc { enc, f: &f });
+            encode(&FastEnc::new(enc, &f));
             (f.void)(enc, f.s_end);
             (f.void)(cb, f.s_commit);
             (f.void)(cb, f.s_wait);
@@ -12187,6 +12244,149 @@ mod tests {
         let rs = rel(o_s1, o_s2, nh * hd * ns);
         assert!(ry < 1e-5 && rs < 1e-5, "chunked scan: outputs {ry:e}, states {rs:e}");
         unsafe { (f.void)(arena, f.s_release) };
+    }
+
+    /// The Gated DeltaNet rule on threadgroups of `max(hdk, hdv)` threads (`dec_gdn_rule_s`,
+    /// `dec_gdn_rule_ts`: what a plan takes where the device's pipeline of `dec_gdn_rule`
+    /// takes fewer than `hdk / 32 * hdv` threads a threadgroup, as the paravirtual GPU of
+    /// macOS virtual machines does: 448 against Qwen3.5's 512) against the kernel that keeps
+    /// the state in registers, where this device takes both: the same outputs and states
+    /// within rounding (1e-5 of their scale; the compiler contracts the two kernels'
+    /// products otherwise, so not the same bits), one token and three. And the kernels a
+    /// plan is given are ones the device takes.
+    #[test]
+    fn gdn_rule_on_fewer_threads_matches() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let f = Fns::new(&be);
+        let new_len: MsgNewBufLen = be.o.msg_send();
+        let max: MsgU = be.o.msg_send();
+        let real = |p: Id| unsafe { max(p, be.o.sel(c"maxTotalThreadsPerThreadgroup")) } as usize;
+        let (mut compared, mut worst) = (0, 0f32);
+        for (nk, nv, hdk, hdv) in [
+            (2usize, 4usize, 128usize, 128usize),
+            (2, 2, 64, 128),
+            (1, 2, 256, 64),
+            (2, 2, 32, 96),
+            (1, 1, 128, 32),
+        ] {
+            // What a plan is given: within what the pipelines take.
+            let Some((p1, pt, threads)) = be.gdn_rule_kernels(hdk, hdv, true) else {
+                eprintln!("[no Gated DeltaNet rule kernel for heads of {hdk} by {hdv} on this device]");
+                continue;
+            };
+            let pt = pt.unwrap();
+            assert!(
+                real(p1) >= threads && real(pt) >= threads,
+                "heads of {hdk} by {hdv}: {threads} threads a threadgroup, the pipelines take {} and {}",
+                real(p1),
+                real(pt)
+            );
+            let (wide, wide_t) = (
+                be.named_pipeline("dec_gdn_rule").unwrap(),
+                be.named_pipeline("dec_gdn_rule_t").unwrap(),
+            );
+            let (narrow, narrow_t) = (
+                be.named_pipeline("dec_gdn_rule_s").unwrap(),
+                be.named_pipeline("dec_gdn_rule_ts").unwrap(),
+            );
+            let (tw, tn) = (hdk / 32 * hdv, hdk.max(hdv));
+            assert!(
+                real(narrow) >= tn && real(narrow_t) >= tn,
+                "the kernel on {tn} threads: {}",
+                real(narrow)
+            );
+            if real(wide) < tw || real(wide_t) < tw {
+                // (Only the narrow kernels run here: nothing to hold them against but the
+                // models' own comparisons with the CPU.)
+                eprintln!(
+                    "[heads of {hdk} by {hdv}: this device takes {} threads of dec_gdn_rule, not {tw}]",
+                    real(wide)
+                );
+                continue;
+            }
+            let (key_dim, vd, t) = (nk * hdk, nv * hdv, 3usize);
+            // Per token: c [2 key_dim + vd], then z [vd], b [nv], a [nv] in one row.
+            let (sc, sp) = (2 * key_dim + vd + 32, vd + 2 * nv + 32);
+            let ns = nv * hdk * hdv;
+            let o_c = 0;
+            let o_p = o_c + t * sc;
+            let o_cst = o_p + t * sp;
+            // (The outputs and the states of the two runs.)
+            let o_out = [o_cst + 2 * nv + hdv, o_cst + 2 * nv + hdv + t * vd];
+            let o_st = [o_out[1] + t * vd, o_out[1] + t * vd + ns];
+            let n_all = o_st[1] + ns;
+            let arena = unsafe { new_len(be.device, be.sels.new_buffer_len, n_all * 4, 0) };
+            assert!(!arena.is_null());
+            let a = unsafe { std::slice::from_raw_parts_mut(f.contents(arena) as *mut f32, n_all) };
+            let p = GdnRuleParams {
+                nk: nk as u32,
+                nv: nv as u32,
+                key_dim: key_dim as u32,
+                tiled: 0,
+                eps: 1e-6,
+                qscale: (hdk as f32).powf(-0.5),
+                hdk: hdk as u32,
+                hdv: hdv as u32,
+            };
+            for multi in [false, true] {
+                let mut seed = 11u64 + hdk as u64;
+                for v in a[..o_out[0]].iter_mut() {
+                    *v = lcg(&mut seed);
+                }
+                for i in 0..ns {
+                    let v = lcg(&mut seed);
+                    a[o_st[0] + i] = v;
+                    a[o_st[1] + i] = v;
+                }
+                let (ok, _) = run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| {
+                    for (run, (one, many, threads)) in [(wide, wide_t, tw), (narrow, narrow_t, tn)].into_iter().enumerate() {
+                        let bind = |pipe: Id, tok: usize| {
+                            e.pipe(pipe);
+                            e.buf(arena, (o_c + tok * sc) * 4, 0);
+                            e.buf(arena, (o_p + tok * sp) * 4, 1);
+                            e.buf(arena, (o_p + tok * sp + vd) * 4, 2);
+                            e.buf(arena, (o_p + tok * sp + vd + nv) * 4, 3);
+                            e.buf(arena, (o_out[run] + tok * vd) * 4, 4);
+                            e.buf(arena, o_st[run] * 4, 5);
+                            e.buf(arena, o_cst * 4, 6);
+                            e.bytes(&p, 7);
+                        };
+                        if multi {
+                            bind(many, 0);
+                            e.bytes(&[t as u32, sc as u32, sp as u32, vd as u32], 8);
+                            e.dispatch((nv, 1), threads);
+                        } else {
+                            for tok in 0..t {
+                                bind(one, tok);
+                                e.buf(arena, o_st[run] * 4, 8);
+                                e.dispatch((nv, 1), threads);
+                                e.barrier();
+                            }
+                        }
+                        e.barrier();
+                    }
+                });
+                assert!(ok);
+                let far = |o1: usize, o2: usize, n: usize| {
+                    let scale = a[o1..o1 + n].iter().fold(0f32, |m, v| m.max(v.abs()));
+                    assert!(scale.is_finite() && scale > 0.0);
+                    a[o1..o1 + n]
+                        .iter()
+                        .zip(&a[o2..o2 + n])
+                        .fold(0f32, |m, (x, y)| m.max((x - y).abs()))
+                        / scale
+                };
+                let (fo, fs) = (far(o_out[0], o_out[1], t * vd), far(o_st[0], o_st[1], ns));
+                assert!(
+                    fo < 1e-5 && fs < 1e-5,
+                    "heads of {hdk} by {hdv}, multi {multi}: outputs {fo:e}, states {fs:e} of their scale apart"
+                );
+                compared += 1;
+                worst = worst.max(fo).max(fs);
+            }
+            unsafe { (f.void)(arena, f.s_release) };
+        }
+        eprintln!("[the Gated DeltaNet rule on fewer threads: {compared} runs compared, at most {worst:.1e} of their scale apart]");
     }
 
     /// Nemotron-H's multi-token kernels give each token the bits of its one-token step:
@@ -13408,7 +13608,7 @@ mod tests {
             let pool = (be.sels.pool_push)();
             let cb = (f.msg0)(be.queue, f.s_cb);
             let enc = (f.enc_type)(cb, f.s_enc_type, 1);
-            encode(&FastEnc { enc, f: &f });
+            encode(&FastEnc::new(enc, &f));
             (f.void)(enc, f.s_end);
             (f.void)(cb, f.s_commit);
             (f.void)(cb, f.s_wait);

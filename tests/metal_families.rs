@@ -288,6 +288,19 @@ fn wrong(f: &Family, below: u32) -> bool {
             assert!(!has || *caught, "{name}: a fault in the {k} passes alone is not caught: {w:?}");
         }
     }
+    // The sound device's rows of the check, logit by logit: within rounding of the CPU's
+    // (at most 0.007 on an M3 Ultra over these families), which the check's own tolerance
+    // (0.25 nats) does not say on a tiny model's nearly flat distributions: Qwen3.5's delta
+    // rule on more threads a threadgroup than a device takes gave logits 0.85 to 1.3 from
+    // the CPU's at 0.04 to 0.07 nats. (Not Inkling-2, whose logits are up to 3 from the
+    // CPU's on tokens of no weight.)
+    if !name.starts_with("inkling") {
+        let far = w.sound.iter().fold(0f64, |m, x| m.max(x.1));
+        assert!(
+            far < 0.05,
+            "{name}: the sound device's logits are {far} from the CPU's in the load's check: {w:?}"
+        );
+    }
     if !f.host.is_empty() {
         eprintln!(
             "[{name}: no decode plan on this device: its prompt pass sends products to it, its {:?} passes are the host's]",
@@ -408,7 +421,17 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
             s.push((u32::MAX, Vec::new()));
             Ok(s)
         };
-        let check: Option<&dyn Fn(&Steps) -> f32> = if f.picture || exact { None } else { Some(&valid) };
+        // The clean reply is held to the CPU's of its tokens (under 0.1) for every family
+        // but Inkling-2 (see above) and the pictures': the load's check alone does not tell
+        // a device that computes something else on a tiny model, whose distributions are
+        // nearly flat (the paravirtual GPU of CI's macOS virtual machines ran Qwen3.5's
+        // delta rule on more threads a threadgroup than it takes: logits 1 from the CPU's,
+        // another likeliest token at every step, and 0.05 nats, under the check's 0.25).
+        let check: Option<&dyn Fn(&Steps) -> f32> = if f.picture || name.starts_with("inkling") {
+            None
+        } else {
+            Some(&valid)
+        };
         if recurrent {
             bits.push(format!("[bits {name} one {:016x}]", hash(&one().unwrap())));
         }
