@@ -9,6 +9,19 @@
 //! first replies were decoded together (batched steps, which keep the states on a discrete
 //! card). Skipped without a GPU unless OXINFER_REQUIRE_CUDA=1.
 //!
+//! With the MTP layer the rounds are pinned. A decoder keeps its draft policy from one reply to
+//! the next (the length it drafts, the times and acceptances it measured), and the default
+//! verification (`fast_verify`) runs a round's tokens on the device's batched kernels, which on
+//! some devices round by the pass's length: Metal on any GPU but those of M1 to M3 and A14 to
+//! A17 takes the fast matvec at every length (`metal_decode::fv_m3_from`), the paravirtual GPU
+//! of CI's macOS virtual machines among them (`OXINFER_METAL_TUNE=m5` gives the same kernels on
+//! an M3). There a session that drafted 3 tokens in its first round and one that drafts 1 (the
+//! policy of the reply before) differ in rounding, with every state restored. So the layer
+//! runs once with `mtp_fixed` (every round drafts the same, fast verification) and once with
+//! `fast_verify=0` (the policy's lengths, on the kernels that give a row the same bits at any
+//! length). Conversations decoded together run plain steps, which the fast verification of a
+//! conversation alone does not round as: that part runs with `fast_verify=0` only.
+//!
 //! Its own test binary: it installs the process-wide GPU backend.
 
 #![cfg(all(feature = "gpu", not(any(target_os = "ios", target_arch = "wasm32"))))]
@@ -50,14 +63,26 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     // (The tiny model's tokens are bytes: the prompts' passes are long enough for the device's
     // prompt plan, 32 tokens; chunks of 48 end passes inside a message too.)
-    for (mtp, chunk) in [(false, "48"), (false, "1024"), (true, "48"), (true, "1024")] {
-        let name = &format!("Qwen4{}, chunks of {chunk}", if mtp { " with MTP" } else { "" });
+    let plain: &[(&str, &str)] = &[("mtp", "0")];
+    let fixed: &[(&str, &str)] = &[("mtp", "1"), ("mtp_fixed", "1")];
+    let exact: &[(&str, &str)] = &[("mtp", "1"), ("fast_verify", "0")];
+    for (with, keys, chunk) in [
+        ("", plain, "48"),
+        ("", plain, "1024"),
+        (" with MTP in fixed rounds", fixed, "48"),
+        (" with MTP in fixed rounds", fixed, "1024"),
+        (" with MTP verified exactly", exact, "48"),
+        (" with MTP verified exactly", exact, "1024"),
+    ] {
+        let name = &format!("Qwen4{with}, chunks of {chunk}");
         let load = || {
             let mut o = EngineOptions::default();
             o.set("device", device).unwrap();
             o.set("prefill_chunk", chunk).unwrap();
             o.set("lookup", "0").unwrap();
-            o.set("mtp", if mtp { "1" } else { "0" }).unwrap();
+            for (key, value) in keys {
+                o.set(key, value).unwrap();
+            }
             o.prompt_cache = None;
             let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
             e.config_mut().max_tokens = 12;
@@ -74,6 +99,12 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
             assert_eq!(r.stats.cached_tokens, 0);
             (steps(&r), r.stats.prompt_tokens)
         };
+        // Two sessions that held nothing agree: a difference below is then what a session
+        // kept, not the device's own or the lengths of the rounds.
+        assert!(
+            steps(&load().chat(&request, &mut quiet).unwrap()) == alone,
+            "{name}: two sessions that held nothing give other replies"
+        );
         // (The device's kernels round otherwise than the CPU's: the engine ran on it.)
         oxinfer::gpu::set_decode(Some(false));
         let cpu = steps(&load().chat(&request, &mut quiet).unwrap());
@@ -154,6 +185,10 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
 
         // Conversations decoded together, then their next turns one by one on the sessions
         // that hold them: each reply is the one its conversation gets on an engine alone.
+        // (Not against rounds verified on the fast kernels: together they are plain steps.)
+        if std::ptr::eq(keys, fixed) {
+            continue;
+        }
         let first = |i: usize| {
             vec![
                 Message::system(format!("Be brief, as in case {i}.")),
