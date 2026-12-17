@@ -1555,6 +1555,18 @@ impl<'a> Mistral5Model<'a> {
     /// not run yet) with the multi-token prediction head: greedy, each from the head's output
     /// for the one before. Empty without the head or at position 0. The session is as before.
     pub fn mtp_draft(&self, sess: &mut Mistral5Session, next: u32, k: usize, stop: &[u32]) -> Vec<u32> {
+        self.mtp_draft_with(sess, next, k, stop, None)
+    }
+
+    /// [`Self::mtp_draft`]'s logits: a row per drafted token (the head's distribution the
+    /// draft is the best token of), for a comparison with the reference.
+    pub fn mtp_draft_logits(&self, sess: &mut Mistral5Session, next: u32, k: usize) -> Vec<f32> {
+        let mut rows = Vec::new();
+        self.mtp_draft_with(sess, next, k, &[], Some(&mut rows));
+        rows
+    }
+
+    fn mtp_draft_with(&self, sess: &mut Mistral5Session, next: u32, k: usize, stop: &[u32], mut rows: Option<&mut Vec<f32>>) -> Vec<u32> {
         let (Some(hd), Some(ms)) = (&self.mtp, sess.mtp.as_mut()) else {
             return Vec::new();
         };
@@ -1569,7 +1581,11 @@ impl<'a> Mistral5Model<'a> {
         for _ in 0..k.min(hd.depth) {
             self.embed_row(tok, &mut e);
             hid = self.mtp_layer(hd, &e, &hid, 1, &mut ms.cache, true);
-            tok = crate::sampler::argmax(&self.logits(&hid, 1));
+            let logits = self.logits(&hid, 1);
+            tok = crate::sampler::argmax(&logits);
+            if let Some(r) = rows.as_mut() {
+                r.extend(logits);
+            }
             out.push(tok);
             if stop.contains(&tok) {
                 break;

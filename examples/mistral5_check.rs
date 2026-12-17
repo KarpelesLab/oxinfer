@@ -199,7 +199,10 @@ fn main() -> Result<()> {
     let cfg = Mistral5Config::load(dir)?;
     let files = ModelFiles::open(dir, !mmap)?;
     let t0 = std::time::Instant::now();
-    let m = Mistral5Model::load(cfg, &files, quant)?;
+    let mut m = Mistral5Model::load(cfg, &files, quant)?;
+    if Mistral5Model::has_mtp_weights(&files) {
+        m.load_mtp(&files)?;
+    }
     eprintln!("[{} blocks, loaded in {:.2}s]", m.cfg.n_blocks(), t0.elapsed().as_secs_f64());
     let st = SafeTensors::open(Path::new(&refp), true)?;
     let ids = i64s(&st, "ids")?;
@@ -227,6 +230,13 @@ fn main() -> Result<()> {
         let got = &hidden[hidden.len() - want.len()..];
         let max = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         println!("hidden states: {} positions, max diff {max:.3e}", want.len() / h);
+    }
+    if st.info("mtp_logits").is_some() && m.mtp_depth() > 0 {
+        // The head's drafts after the prompt (its cache fed by the prompt's passes).
+        let want = f32s(&st, "mtp_logits")?;
+        let next = oxinfer::sampler::argmax(&ours[ours.len() - vocab..]);
+        let got = m.mtp_draft_logits(&mut sess, next, want.len() / vocab);
+        report("MTP drafts", &got, &want, vocab);
     }
     if st.info("gen").is_some() {
         let gen_ids = i64s(&st, "gen")?;

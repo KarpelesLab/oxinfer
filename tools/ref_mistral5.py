@@ -253,7 +253,9 @@ class Model:
     # One step of the multi-token prediction head: from the hidden state `hidden` of the
     # previous step (the trunk's final normed state first) and the token `tok` that followed
     # it, the hidden state whose logits predict the token after `tok`. The layer has its own
-    # attention cache (one entry per call here: a draft from an empty cache).
+    # attention cache with an entry per call: the head runs over every position the trunk read
+    # (that position's state and the token that really followed), as Mistral's vLLM model keeps
+    # it, and the draft steps add theirs after those.
     def mtp(self, tok, hidden):
         f = self.f
         t = self.p["mtp"]
@@ -309,7 +311,10 @@ def main():
         if rows:
             res[f"topk.{b}"] = np.stack(rows)
     if "--mtp" in flags and m.p.get("mtp"):
-        # Drafts after the prompt: the head applied `depth` times, each on its own greedy token.
+        # The head's cache over the prompt, then the drafts after it: the head applied `depth`
+        # times, each on its own greedy token.
+        for i in range(len(ids) - 1):
+            m.mtp(ids[i + 1], hidden[i])
         h, tok, rows = hidden[-1], int(np.argmax(logits[-1])), []
         for _ in range(m.p["mtp"]["depth"]):
             h = m.mtp(tok, h)
