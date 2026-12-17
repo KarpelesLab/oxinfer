@@ -299,6 +299,21 @@ pub fn resolve_gguf_for(
     with_listing(repo, &dir, &|list| fetch_gguf(repo, quant, &dir, list, mmproj, draft))
 }
 
+/// The first file of GGUF repository `repo`'s `quant` model when every part of it is in the
+/// cache already: the file a load of `org/name:QUANT` would open ([`resolve_gguf_for`] on the
+/// cache's own listing), found without asking a hub or fetching anything. The parts may be in a
+/// folder of the repository (`UD-Q4_K_M/name-00001-of-00002.gguf`). None when a part is missing
+/// or the name matches no file or several.
+pub fn cached_gguf(repo: &str, quant: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = repo_dir(repo, cache_dir);
+    let list = cached_listing(&dir);
+    if list.is_empty() {
+        return None;
+    }
+    let (name, parts) = gguf_parts(repo, quant, &list, Some(&dir)).ok()?;
+    parts.iter().all(|p| list.contains_key(p)).then(|| dir.join(name))
+}
+
 /// Fetches the MTP sidecar of GGUF repository `repo` for its `quant` model
 /// ([`crate::gguf::mtp_sidecar_name`]) into the cache beside the model; None when the repository has none.
 /// For `--mtp` on a model whose file has no MTP layer of its own.

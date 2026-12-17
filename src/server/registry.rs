@@ -2115,6 +2115,11 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     }
     let dir = cache_dir.map(Path::to_path_buf).or_else(cache_root)?.join(repo.replace('/', "--"));
     match quant {
+        // The file a load opens, as the fetch names it: one file, or the first part of a model
+        // in several, at the top of the repository's folder or in a folder of it.
+        #[cfg(feature = "hf")]
+        Some(q) => crate::hf::cached_gguf(repo, q, cache_dir),
+        #[cfg(not(feature = "hf"))]
         Some(q) => {
             let want = format!("{}.gguf", q.to_ascii_lowercase());
             std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|f| {
@@ -2280,6 +2285,38 @@ mod tests {
         assert_eq!(detect_path(&h3, "h3"), (Kind::Video, None));
         let haru = sub("haru", "config.json", r#"{"model_type": "haru"}"#);
         assert_eq!(detect_path(&haru, "haru").0, Kind::Speech);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `org/name:QUANT` is on disk when the file a load opens is: one file at the top of the
+    /// repository's folder, or the first part of a model in several, in a folder per
+    /// quantization as unsloth and AtomicChat keep them (until December 2026 only the first
+    /// was found, so a model in parts was "not downloaded", had no size, and a client was told
+    /// the default context before its first load).
+    #[test]
+    #[cfg(feature = "hf")]
+    fn a_gguf_in_parts_is_on_disk() {
+        let dir = crate::testdir::path("registry-gguf-parts");
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("org--name-GGUF");
+        let sub = repo.join("UD-Q4_K_M");
+        std::fs::create_dir_all(&sub).unwrap();
+        let id = "org/name-GGUF:UD-Q4_K_M";
+        assert_eq!(local_path(id, Some(&dir)), None);
+        std::fs::write(repo.join("mmproj-BF16.gguf"), b"x").unwrap();
+        let first = sub.join("name-UD-Q4_K_M-00001-of-00002.gguf");
+        std::fs::write(&first, b"x").unwrap();
+        // (A part is missing: a load would fetch.)
+        assert_eq!(local_path(id, Some(&dir)), None);
+        std::fs::write(sub.join("name-UD-Q4_K_M-00002-of-00002.gguf"), b"x").unwrap();
+        assert_eq!(local_path(id, Some(&dir)), Some(first));
+        assert_eq!(local_path("org/name-GGUF:ud-q4_k_m", Some(&dir)), local_path(id, Some(&dir)));
+        assert_eq!(local_path("org/name-GGUF:Q5_K_M", Some(&dir)), None);
+        let one = repo.join("name-Q8_0.gguf");
+        std::fs::write(&one, b"x").unwrap();
+        assert_eq!(local_path("org/name-GGUF:Q8_0", Some(&dir)), Some(one));
+        let r = Registry::new(&[ModelSpec::new(id).unwrap()], None, Some(dir.clone()), false);
+        assert!(r.downloaded(&ModelSpec::new(id).unwrap()));
         std::fs::remove_dir_all(&dir).ok();
     }
 

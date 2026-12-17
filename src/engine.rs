@@ -9125,6 +9125,61 @@ mod tests {
         }
     }
 
+    /// What a client is told a model's context is before its first load (its files:
+    /// [`trained_context`]) is what the loaded engine says ([`Engine::capabilities`]), for
+    /// every family with a tiny model: as written (most do not say their context: None both
+    /// times, and a client is given a default), and with the `max_position_embeddings` a
+    /// release's `config.json` has (its `text_config` for the models that nest it).
+    #[test]
+    fn the_context_is_the_same_before_and_after_a_load() {
+        let names = [
+            "qwen3",
+            "llama",
+            "qwen35",
+            "ripple",
+            "mistral",
+            "kimi",
+            "raon",
+            "nemotron",
+            "qwen4",
+            "deepseek4",
+            "deepseek41",
+            "inkling",
+        ];
+        for name in names {
+            let dir = crate::testdir::path(&format!("context-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            match name {
+                "deepseek4" | "deepseek41" => {
+                    crate::deepseek4::tiny::write_chat(&dir, name == "deepseek41", serde_json::json!({})).unwrap();
+                }
+                "inkling" => crate::inkling::tiny::write_tiny(&dir, 3).unwrap(),
+                _ => write_reuse_model(name, &dir),
+            }
+            let after = |dir: &Path| Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap().capabilities().context;
+            let written = trained_context(&dir);
+            assert_eq!(written, after(&dir), "{name}: as written");
+            // With the context a release states.
+            let file = dir.join("config.json");
+            let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let said = 123_456usize;
+            match config.get_mut("text_config").filter(|t| t.is_object()) {
+                Some(t) => t["max_position_embeddings"] = said.into(),
+                None => config["max_position_embeddings"] = said.into(),
+            }
+            std::fs::write(&file, config.to_string()).unwrap();
+            assert_eq!(trained_context(&dir), Some(said), "{name}: before the load");
+            assert_eq!(after(&dir), Some(said), "{name}: after the load");
+            // The `max_context` option bounds it.
+            let mut o = cpu_options();
+            o.set("max_context", "4096").unwrap();
+            let e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            assert_eq!(e.capabilities().context, Some(4096), "{name}: max_context");
+            drop(e);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// [`Engine::send`] with a format that appends a turn to the context
     /// (`prompt_reuse=exact`): the session's conversation going on is a prompt as any other.
     /// It keeps the cache up to the previous prompt's last cut and reads that prompt's last

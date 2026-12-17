@@ -41,6 +41,41 @@ const CONFIG: &str = r#"{
 }
 "#;
 
+/// A GGUF file's header and nothing else: its architecture and trained context.
+fn gguf_header(arch: &str, context: u32) -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    let text = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    text(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    text(&mut b, arch);
+    text(&mut b, &format!("{arch}.context_length"));
+    b.extend(4u32.to_le_bytes());
+    b.extend(context.to_le_bytes());
+    b
+}
+
+/// The GGUF architectures of the chat families, each with a context of its own for the test.
+const GGUF_FAMILIES: [(&str, u32); 12] = [
+    ("qwen4exp", 1048576),
+    ("qwen35moe", 262144),
+    ("qwen3", 40960),
+    ("llama", 131072),
+    ("gemma4", 196608),
+    ("mistral-large4", 393216),
+    ("deepseek41", 524288),
+    ("glm5-next", 202752),
+    ("kimi-k31", 327680),
+    ("nemotron_h_moe", 65536),
+    ("inkling2", 2097152),
+    ("minicpm5_moe", 8192),
+];
+
 #[test]
 fn opencode_endpoints() {
     let base = oxinfer::testdir::path("opencode-server");
@@ -69,6 +104,72 @@ fn opencode_endpoints() {
     let a = s.addr();
     let host = format!("Host: localhost:{}", a.port());
     let local = [host.as_str(), "Content-Type: application/json"];
+
+    // Before a model's first load its entry carries the context its file was trained for,
+    // read from the GGUF header: a model named `org/name:QUANT` in the cache, one file or
+    // several, in a folder per quantization as some repositories keep them. (A model in parts
+    // was not found there, and its entry said 32768.)
+    #[cfg(feature = "hf")]
+    {
+        let cache = base.join("cache");
+        let mut models = String::new();
+        for (i, (arch, context)) in GGUF_FAMILIES.iter().enumerate() {
+            let repo = cache.join(format!("org--{arch}-GGUF"));
+            let head = gguf_header(arch, *context);
+            match i % 3 {
+                0 => {
+                    let sub = repo.join("UD-Q4_K_M");
+                    std::fs::create_dir_all(&sub).unwrap();
+                    std::fs::write(sub.join("m-UD-Q4_K_M-00001-of-00002.gguf"), &head).unwrap();
+                    std::fs::write(sub.join("m-UD-Q4_K_M-00002-of-00002.gguf"), b"GGUF").unwrap();
+                    std::fs::write(repo.join("mmproj-BF16.gguf"), gguf_header("clip", 77)).unwrap();
+                }
+                1 => {
+                    std::fs::create_dir_all(&repo).unwrap();
+                    std::fs::write(repo.join("m-UD-Q4_K_M-00001-of-00002.gguf"), &head).unwrap();
+                    std::fs::write(repo.join("m-UD-Q4_K_M-00002-of-00002.gguf"), b"GGUF").unwrap();
+                }
+                _ => {
+                    std::fs::create_dir_all(&repo).unwrap();
+                    std::fs::write(repo.join("m-UD-Q4_K_M.gguf"), &head).unwrap();
+                }
+            }
+            models.push_str(&format!("; model={arch}=org/{arch}-GGUF:UD-Q4_K_M,mmproj=none"));
+        }
+        let pairs = format!("web=1; log=0; prompt_cache=none; cache_dir={}{models}", cache.display());
+        let mut o = ServerOptions::from_pairs(&pairs).unwrap();
+        o.set("listen", "127.0.0.1:0").unwrap();
+        let s = http::start(Api::new(o).unwrap()).unwrap();
+        let a = s.addr();
+        let host = format!("Host: localhost:{}", a.port());
+        let (st, v) = request(a, "GET", "/api/web/opencode", &[host.as_str()], "");
+        assert_eq!(st, 200, "{v}");
+        for (arch, context) in GGUF_FAMILIES {
+            let output = (context / 4).clamp(1024, 32768);
+            assert_eq!(
+                v["entries"][arch]["limit"],
+                json!({"context": context, "output": output}),
+                "{arch}: {}",
+                v["entries"][arch]
+            );
+        }
+        // The user's `max_context` stands, and the server's cap holds for the others.
+        s.stop().unwrap();
+        let pairs = format!(
+            "web=1; log=0; prompt_cache=none; opencode_context=100000; cache_dir={}; \
+             model=a=org/qwen4exp-GGUF:UD-Q4_K_M,mmproj=none; model=b=org/qwen4exp-GGUF:UD-Q4_K_M,mmproj=none,max_context=200000",
+            cache.display()
+        );
+        let mut o = ServerOptions::from_pairs(&pairs).unwrap();
+        o.set("listen", "127.0.0.1:0").unwrap();
+        let s = http::start(Api::new(o).unwrap()).unwrap();
+        let a = s.addr();
+        let host = format!("Host: localhost:{}", a.port());
+        let (_, v) = request(a, "GET", "/api/web/opencode", &[host.as_str()], "");
+        assert_eq!(v["entries"]["a"]["limit"], json!({"context": 100000, "output": 25000}), "{v}");
+        assert_eq!(v["entries"]["b"]["limit"], json!({"context": 200000, "output": 32768}), "{v}");
+        s.stop().unwrap();
+    }
 
     // No opencode directory yet.
     let (st, v) = request(a, "GET", "/api/web/opencode", &local, "");
