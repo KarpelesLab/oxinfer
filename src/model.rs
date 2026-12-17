@@ -1971,6 +1971,10 @@ impl LayerCache {
         not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
         allow(dead_code)
     )]
+    /// Whether it is a cache [`LayerCache::new`] of these would be but for what it holds.
+    pub(crate) fn same_shape(&self, n_kv: usize, hd: usize) -> bool {
+        self.n_kv == n_kv && self.hd == hd && !self.half && self.aux_dim == 0
+    }
     pub(crate) fn room(&self) -> usize {
         let cap = if self.half {
             self.kh.capacity().min(self.vh.capacity())
@@ -2513,6 +2517,50 @@ impl<'a> Model<'a> {
             capture: Vec::new(),
             captured: Vec::new(),
         }
+    }
+
+    /// Positions of room a session's caches may hold for [`Self::renew_session`] to keep them
+    /// (Gemma 4 26B-A4B: 3.7 GB of keys and values at 8,192).
+    pub(crate) const RENEW_ROOM: usize = 8192;
+
+    /// Starts `sess` over: the state [`Self::new_session`] gives, in the session's own caches
+    /// where it can be (the caches cut to nothing, their memory and the device's copies kept;
+    /// the device syncs from the start at the next pass). The logits after it are a new
+    /// session's, bit for bit.
+    ///
+    /// A new session's caches are memory nothing wrote yet, and the first write to each of its
+    /// pages is a page fault: the 0.9 GB of keys and values a pass of 2,048 tokens of Gemma 4
+    /// 26B-A4B brings down from an RTX 5080 took 1.1 to 2.0 s to write there, 0.05 s into
+    /// memory written before, beside 0.25 s of kernels (docs/gemma-4-26b.md).
+    ///
+    /// A session whose caches hold room for more than [`Self::RENEW_ROOM`] positions and one of
+    /// another model are made anew.
+    pub fn renew_session(&self, sess: &mut Session) {
+        let fits = sess.caches.len() == self.layers.len()
+            && sess.caches.iter().zip(&self.layers).all(|(c, l)| match c {
+                Some(c) => l.own_kv && c.same_shape(l.n_kv, l.hd) && c.room() <= Self::RENEW_ROOM,
+                None => !l.own_kv,
+            });
+        if !fits {
+            *sess = self.new_session();
+            return;
+        }
+        // (Every field named: one added later has to be given its new session's value here.)
+        let Session {
+            caches,
+            gpu: _,
+            pos,
+            iv,
+            capture,
+            captured,
+        } = sess;
+        for c in caches.iter_mut().flatten() {
+            c.truncate(0);
+        }
+        *pos = 0;
+        *iv = Default::default();
+        capture.clear();
+        captured.clear();
     }
 
     /// The main model's input embedding of `tok`, scaled by sqrt(hidden) (as fed to the drafter).

@@ -4,6 +4,8 @@
 //! a short prompt, best and median of R repetitions:
 //! `cargo run --release --example parity_bench -- MODEL [pp=512,2048] [tg=128] [reps=3] [key=value ...]`
 //! (other options are `EngineOptions` keys, e.g. `device=cpu`, `lookup=0`, `draft=none`;
+//! `start_over=1` starts each run as a server's request that shares nothing with its session's
+//! does (`Engine::start_over`: the session's buffers kept), not in a new session;
 //! `chain_ab=1` measures decoding with the greedy chain off and on, run by run alternated;
 //! `depth=8192,32768` measures decoding of G tokens after a prompt of each length instead;
 //! `pp_depth=16384,65536` measures prompt processing of each N tokens appended after a prompt of
@@ -40,6 +42,7 @@ fn main() -> anyhow::Result<()> {
     let mut depths: Vec<usize> = Vec::new();
     let mut pp_depths: Vec<usize> = Vec::new();
     let mut chain_ab = false;
+    let mut start_over = false;
     let mut text: Option<String> = None;
     for kv in args {
         let (k, v) = kv.split_once('=').context("options are key=value")?;
@@ -68,6 +71,7 @@ fn main() -> anyhow::Result<()> {
             }
             "reps" => reps = v.parse()?,
             "chain_ab" => chain_ab = v == "1",
+            "start_over" => start_over = v == "1",
             "text" => text = Some(v.to_string()),
             _ => opts.set(k, v)?,
         }
@@ -98,7 +102,11 @@ fn main() -> anyhow::Result<()> {
     }
     ids.extend(body.iter().copied().cycle().take(longest - ids.len()));
     let run = |e: &mut Engine, prompt: &[u32], max: usize| -> anyhow::Result<(usize, f64, usize, f64)> {
-        e.reset();
+        if start_over {
+            e.start_over();
+        } else {
+            e.reset();
+        }
         e.config_mut().max_tokens = max;
         e.complete_ids(prompt, &mut |_| Flow::Continue)?;
         let s = e.stats();

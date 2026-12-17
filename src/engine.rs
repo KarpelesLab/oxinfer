@@ -2185,6 +2185,7 @@ impl Lm {
     /// session, which gives the old one's memory back.
     fn reset(&mut self, keep: bool) {
         match self {
+            Lm::Gemma { model, sess, .. } if keep => model.renew_session(sess),
             Lm::Gemma { model, sess, .. } => *sess = model.new_session(),
             Lm::Qwen { model, sess } if keep => model.renew_session(sess),
             Lm::Qwen { model, sess } => *sess = model.new_session(),

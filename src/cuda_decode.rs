@@ -840,9 +840,12 @@ impl KvStager {
                 return false;
             }
             let mut ok = true;
+            let (mut waited, mut copied, mut floats) = (0f64, 0f64, 0usize);
             for c in rx {
                 let (ev, sk, sv, dk, dv, n) = jobs[c];
+                let t0 = std::time::Instant::now();
                 ok &= unsafe { cu.cuEventSynchronize(ev as *mut c_void) } == 0;
+                let t1 = std::time::Instant::now();
                 if ok {
                     // SAFETY: pinned rows landed (the event), staged room of n floats each.
                     unsafe {
@@ -850,6 +853,18 @@ impl KvStager {
                         std::ptr::copy_nonoverlapping(sv as *const f32, dv as *mut f32, n);
                     }
                 }
+                waited += (t1 - t0).as_secs_f64();
+                copied += t1.elapsed().as_secs_f64();
+                floats += 2 * n;
+            }
+            if trace() {
+                // (A prompt's time on the host past its kernels: `docs/gemma-4-26b.md`.)
+                eprintln!(
+                    "[cuda decode: {:.1} MB of new keys and values staged: {:.0} us waiting for them to land, {:.0} us copying them into the session's caches]",
+                    floats as f64 * 4.0 / 1e6,
+                    waited * 1e6,
+                    copied * 1e6
+                );
             }
             ok
         });
@@ -7041,8 +7056,15 @@ impl CudaPlan<'_> {
             return true;
         }
         if let Some(mut sg) = stager.take() {
+            let t4 = std::time::Instant::now();
             if !sg.finish() {
                 return false;
+            }
+            if tr {
+                eprintln!(
+                    "[cuda decode step t={t}: {:.0} us more for the new keys and values to be in the session's caches]",
+                    t4.elapsed().as_secs_f64() * 1e6
+                );
             }
             for (m, c) in ms.kv.iter_mut().zip(s.kv.iter_mut()) {
                 // SAFETY: the stager wrote every staged key and value.
@@ -7061,9 +7083,11 @@ impl CudaPlan<'_> {
             // SAFETY: `kvout.1` floats of pinned memory owned by the plan; steps hold its lock.
             unsafe { std::slice::from_raw_parts_mut(self.kv_pinned, self.kvout.1) }
         };
+        let t4 = std::time::Instant::now();
         if !kvo.is_empty() && !dtoh(kvo, self.kvout.0) {
             return false;
         }
+        let t5 = std::time::Instant::now();
         let mut o = 0;
         let mut items = Vec::with_capacity(ms.kv.len());
         for (i, (m, c)) in ms.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
@@ -7084,6 +7108,15 @@ impl CudaPlan<'_> {
         for (c, ..) in items {
             c.kept = c.len;
             c.kept_k = c.len;
+        }
+        if tr && t > 1 {
+            // (What the host does of a pass after the kernels: a prompt's time past them.)
+            eprintln!(
+                "[cuda decode step t={t}: the new keys and values ({:.1} MB) down in {:.0} us, into the session's caches in {:.0} us]",
+                kvo.len() as f64 * 4.0 / 1e6,
+                (t5 - t4).as_secs_f64() * 1e6,
+                t5.elapsed().as_secs_f64() * 1e6
+            );
         }
         true
     }

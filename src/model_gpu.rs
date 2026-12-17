@@ -679,6 +679,8 @@ impl<'a> Model<'a> {
         let h = cfg.hidden_size;
         let pw = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
         let nc = cap.len();
+        let trace = t > 1 && std::env::var_os("OXINFER_CUDA_DECODE_TRACE").is_some();
+        let t0 = std::time::Instant::now();
         let mut hidden = vec![0f32; t * h];
         // The prompt's keys and values come down chunk by chunk: room for all of them at once.
         let ahead = crate::generate::prompt_ahead();
@@ -687,10 +689,17 @@ impl<'a> Model<'a> {
         }
         captured.clear();
         captured.resize(t * nc * h, 0.0);
+        if trace {
+            eprintln!(
+                "[gpu prefill of {t} tokens: room in the session's caches made in {:.0} us]",
+                t0.elapsed().as_secs_f64() * 1e6
+            );
+        }
         let mut c = 0;
         while c < t {
             let m = n.min(t - c);
             let toks = &tokens[c..c + m];
+            let t0 = std::time::Instant::now();
             let mut x = Vec::with_capacity(m * h);
             let mut x2 = Vec::new();
             for &tok in toks {
@@ -710,6 +719,12 @@ impl<'a> Model<'a> {
                     cs.extend_from_slice(&co[j * half..(j + 1) * half]);
                     cs.extend_from_slice(&si[j * half..(j + 1) * half]);
                 }
+            }
+            if trace {
+                eprintln!(
+                    "[gpu prefill: the inputs of {m} tokens (embeddings, positions) made in {:.0} us]",
+                    t0.elapsed().as_secs_f64() * 1e6
+                );
             }
             let ok = {
                 let _timer = crate::prof::start(crate::prof::Cat::Matmul);
