@@ -195,7 +195,7 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
     api.set_tls(&tls);
     let (handler_api, handler_tls) = (api.clone(), tls.clone());
     let mut cfg = SessionConfig::new(Arc::new(move |req: &Request| handle(&handler_api, &handler_tls, req)));
-    cfg.limits.max_body_bytes = o.max_body;
+    cfg.limits.max_body_bytes = o.listener_body();
     cfg.server_name = Some(format!("oxinfer/{}", env!("CARGO_PKG_VERSION")));
     let shared = Arc::new(Shared::new(tls.clone(), cfg));
     let shutdown = Arc::new(AtomicBool::new(false));

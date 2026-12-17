@@ -1712,7 +1712,7 @@ mod coreml_lm;
 mod conversation;
 #[cfg(all(test, feature = "server"))]
 pub(crate) use conversation::render_conversation;
-pub use conversation::{Message, Part, Role, conversation_ids, conversation_ids_with, shared_prefix_len};
+pub use conversation::{Message, Part, Role, conversation_ids, conversation_ids_with, hoist_tool_media, shared_prefix_len};
 
 #[path = "engine_pool.rs"]
 mod pool_slots;
@@ -5009,6 +5009,18 @@ impl Engine {
         }
     }
 
+    /// Why the model takes no images, in a sentence for an error message (None: it takes them,
+    /// [`Engine::accepts_images`]).
+    pub fn image_input_error(&self) -> Option<String> {
+        match self.info.family {
+            Family::Gemma4 if self.info.coreml.is_some() => Some("attachments are not supported for Core ML models".into()),
+            Family::Gemma4 if crate::gguf::is_gguf(&self.info.path) => {
+                Some("Gemma 4's vision tower comes with its safetensors checkpoint, not with a GGUF file".into())
+            }
+            _ => self.check_media().err().map(|e| format!("{e:#}")),
+        }
+    }
+
     /// Errors when the model cannot take attachments.
     fn check_media(&self) -> Result<()> {
         if self.info.coreml.is_some() {
@@ -5043,7 +5055,7 @@ impl Engine {
                 bail!("this checkpoint has no vision tower (for a GGUF model: no deepseek41v mmproj file beside it; set the mmproj option)")
             }
             Family::DeepSeek4 => bail!("this checkpoint has no vision tower (text only)"),
-            _ => bail!("attachments are supported for Gemma 4 and Qwen3.5-family vision models only"),
+            _ => bail!("this model is text only (its family has no image, audio or video input here)"),
         }
         Ok(())
     }

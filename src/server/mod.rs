@@ -285,7 +285,9 @@ pub struct ServerOptions {
     /// `Access-Control-Allow-Origin` value (`*` or an origin) for browser clients; None: no CORS
     /// headers (key `cors`).
     pub cors: Option<String>,
-    /// Largest request body in bytes (key `max_body_mb`, default 16).
+    /// Largest request body in bytes (key `max_body_mb`, default 64: a conversation's images
+    /// are sent again with each request). A larger one is answered 413; the listener reads up
+    /// to [`ServerOptions::listener_body`] to say so, and closes the connection beyond that.
     pub max_body: usize,
     /// Load every model at start instead of on first use (key `preload`).
     pub preload: bool,
@@ -491,7 +493,7 @@ impl Default for ServerOptions {
             // (The library's own tests keep to themselves: no store but the one a test names.)
             keys_dir: (!cfg!(test)).then(keys::default_dir),
             cors: None,
-            max_body: 16 << 20,
+            max_body: 64 << 20,
             preload: false,
             download: false,
             memory_budget: None,
@@ -558,6 +560,13 @@ fn parse_bool(key: &str, v: &str) -> Result<bool> {
 }
 
 impl ServerOptions {
+    /// The most the listener reads of a request body: [`ServerOptions::max_body`] and up to
+    /// 32 MB more, so that a body somewhat over the limit is answered (413, with the limit)
+    /// instead of the connection being closed while the client still sends.
+    pub fn listener_body(&self) -> usize {
+        self.max_body.saturating_add(self.max_body.min(32 << 20))
+    }
+
     /// The keys [`ServerOptions::set`] accepts.
     pub const KEYS: &'static [&'static str] = &[
         "model",
@@ -1471,7 +1480,15 @@ impl Api {
         }
         let access = self.access(req)?;
         if req.body.len() > self.opts.max_body {
-            return Err(ApiError::new(413, format!("request body over {} bytes", self.opts.max_body)));
+            return Err(ApiError::new(
+                413,
+                format!(
+                    "request body of {:.1} MB is over this server's limit of {:.0} MB (--max-body-mb; a conversation's images are sent again with each request)",
+                    req.body.len() as f64 / (1u64 << 20) as f64,
+                    self.opts.max_body as f64 / (1u64 << 20) as f64,
+                ),
+            )
+            .code("request_too_large"));
         }
         if access == keys::Access::User {
             return self.route_user(req, &path);

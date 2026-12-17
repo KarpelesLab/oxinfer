@@ -1563,6 +1563,42 @@ pub fn conversation_ids_with(
     prompt.encode(tok).map(Some)
 }
 
+/// What a tool result that held only attachments says once `hoist_tool_media` moved them.
+pub(crate) const TOOL_MEDIA_BELOW: &str = "(the result is attached below)";
+
+/// For a chat format that takes attachments in user messages only (every format without
+/// content blocks: all but DeepSeek V4.1's): moves the attachments of each tool result into a
+/// user message placed after the round's results (`Attached media from the result of tool
+/// NAME:`, one per result, in order), so that a tool that returns a picture (an agent's file
+/// reader on an image) is read instead of refused. The result keeps its text (`(the result is
+/// attached below)` when it had none). Returns whether anything moved.
+pub fn hoist_tool_media(messages: &mut Vec<Message>) -> bool {
+    if !messages.iter().any(|m| m.role == Role::Tool && !m.media.is_empty()) {
+        return false;
+    }
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    let mut held: Vec<Message> = Vec::new();
+    for mut m in std::mem::take(messages) {
+        if m.role != Role::Tool {
+            out.append(&mut held);
+        } else if !m.media.is_empty() {
+            let text = match m.name.as_deref() {
+                Some(n) => format!("Attached media from the result of tool {n}:"),
+                None => "Attached media from tool result:".to_string(),
+            };
+            held.push(Message::new(Role::User, text).with_media(std::mem::take(&mut m.media)));
+            m.parts.clear();
+            if m.content.trim().is_empty() {
+                m.content = TOOL_MEDIA_BELOW.to_string();
+            }
+        }
+        out.push(m);
+    }
+    out.append(&mut held);
+    *messages = out;
+    true
+}
+
 /// The content of user message `m` as a prompt, `media` being the placeholders of its
 /// attachments as [`crate::mm`] writes them: [`ChatFormat::user_content`] (the attachments,
 /// then the text), or for a format that keeps a message's blocks in order
@@ -1610,5 +1646,65 @@ mod tests {
         let t = chat::DeepSeekChat.assistant_text("", std::slice::from_ref(&call));
         assert_eq!(chat::DeepSeekChat.parse_tool_calls(&t), vec![call]);
         assert_eq!(chat::QWEN.assistant_text("plain", &[]), "plain");
+    }
+}
+
+#[cfg(test)]
+mod hoist_tests {
+    use super::*;
+
+    /// A round's tool results keep together; each result's attachments follow in a user
+    /// message, in order; conversations without them are left as they are.
+    #[test]
+    fn tool_media_moves_after_the_round() {
+        let media = |name: &str| {
+            let mut a = Attachments::default();
+            a.images.push(name.into());
+            a
+        };
+        let mut plain = vec![Message::user("a"), Message::tool("read", "text")];
+        assert!(!hoist_tool_media(&mut plain));
+        assert_eq!(plain.len(), 2);
+
+        let mut first = Message::tool("read", "").with_media(media("a.png"));
+        first.parts = vec![Part::Image];
+        let mut unnamed = Message::tool("x", "seen").with_media(media("b.png"));
+        unnamed.name = None;
+        let mut m = vec![
+            Message::user("look").with_media(media("u.png")),
+            Message::assistant(""),
+            first,
+            Message::tool("grep", "lines"),
+            unnamed,
+            Message::assistant("done"),
+        ];
+        assert!(hoist_tool_media(&mut m));
+        let shape: Vec<(Role, &str, usize)> = m.iter().map(|x| (x.role, x.content.as_str(), x.media.images.len())).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Role::User, "look", 1),
+                (Role::Assistant, "", 0),
+                (Role::Tool, TOOL_MEDIA_BELOW, 0),
+                (Role::Tool, "lines", 0),
+                (Role::Tool, "seen", 0),
+                (Role::User, "Attached media from the result of tool read:", 1),
+                (Role::User, "Attached media from tool result:", 1),
+                (Role::Assistant, "done", 0),
+            ]
+        );
+        assert!(m[2].parts.is_empty());
+        assert_eq!(m[5].media.images[0].to_str(), Some("a.png"));
+        // A conversation that ends on the results: the pictures after them.
+        let mut m = vec![
+            Message::user("look"),
+            Message::assistant(""),
+            Message::tool("read", "ok").with_media(media("a.png")),
+        ];
+        assert!(hoist_tool_media(&mut m));
+        assert_eq!(
+            m.iter().map(|x| x.role).collect::<Vec<_>>(),
+            [Role::User, Role::Assistant, Role::Tool, Role::User]
+        );
     }
 }

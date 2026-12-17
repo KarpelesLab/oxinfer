@@ -257,6 +257,8 @@ pub(crate) struct Entry {
     fingerprint: Mutex<Option<String>>,
     /// Whether the chat model takes images, once it has been loaded (kept after an unload).
     vision: Mutex<Option<bool>>,
+    /// Why it takes no images ([`crate::engine::Engine::image_input_error`]), once loaded.
+    no_images: Mutex<Option<String>>,
     /// What the chat model can do, from its last load (kept after an unload).
     caps: Mutex<Option<crate::engine::Capabilities>>,
     /// Set by the cluster for a model that does not fit this machine: the name of the link to
@@ -296,6 +298,7 @@ impl Entry {
             details: Mutex::new(None),
             fingerprint: Mutex::new(None),
             vision: Mutex::new(None),
+            no_images: Mutex::new(None),
             caps: Mutex::new(None),
             split: Mutex::new(None),
         }
@@ -458,6 +461,11 @@ pub(crate) struct ChatLease<'a> {
 impl ChatLease<'_> {
     pub fn spec(&self) -> &ModelSpec {
         &self.entry.spec
+    }
+
+    /// Why the model takes no images (None: it takes them).
+    pub fn no_images(&self) -> Option<String> {
+        lock(&self.entry.no_images).clone()
     }
 
     /// The idle session best for `messages` ([`EnginePool::acquire`]), waiting for one while
@@ -1128,6 +1136,13 @@ impl Registry {
             .collect()
     }
 
+    /// Why chat model `id` takes no images, as its engine said when it was loaded (None: it
+    /// takes them, or it has not been loaded yet).
+    pub fn no_images(&self, id: &str) -> Option<String> {
+        let e = self.find(id).ok()?;
+        lock(&e.no_images).clone()
+    }
+
     /// Fetches every model (and detects its kind).
     pub fn download(&self) -> Result<()> {
         for e in self.active() {
@@ -1639,6 +1654,7 @@ impl Registry {
             let engine = pool.slot(0);
             *lock(&e.fingerprint) = Some(engine.prompt_cache_fingerprint().to_string());
             *lock(&e.vision) = Some(engine.accepts_images());
+            *lock(&e.no_images) = engine.image_input_error();
             *lock(&e.caps) = Some(engine.capabilities());
         }
         crate::model_cache::touch(src, self.cache_dir.as_deref());

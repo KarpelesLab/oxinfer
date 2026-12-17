@@ -45,7 +45,8 @@ options:\n\
 \x20                       ~/.cache/oxinfer/keys, none: in memory only). From the first stored\n\
 \x20                       key on, a non-loopback address takes no request without a key\n\
 \x20 --cors ORIGIN         send CORS headers allowing ORIGIN (* for any)\n\
-\x20 --max-body-mb N       largest request body (default 16, also the most the listener reads)\n\
+\x20 --max-body-mb N       largest request body (default 64; a larger one is answered 413, and\n\
+\x20                       the connection is closed unread beyond 32 MB more)\n\
 \x20 --preload             load every listed model at start (default: on first use)\n\
 \x20 --download            fetch every listed model at start\n\
 \x20 --memory-gb N         memory for loaded models together; least recently used ones are\n\

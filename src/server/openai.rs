@@ -285,6 +285,73 @@ impl Gen {
     }
 }
 
+/// What a `file` content part holds.
+enum FilePart {
+    Media(MediaPart),
+    Text(String),
+}
+
+/// A `file` / `input_file` content part: OpenAI's `{"file": {"file_data": "data:...", "filename"}}`
+/// (Chat Completions), `{"file_data" | "file_url": ..., "filename"}` (Responses), or the AI SDK's
+/// `{"mediaType", "data" | "url"}`. The media type is the data URL's, else `mediaType`, else
+/// the file name's extension. Errors with a message for the client.
+fn file_part(p: &Value) -> Result<FilePart, String> {
+    let f = p.get("file").filter(|f| f.is_object()).unwrap_or(p);
+    let s = |k: &str| f.get(k).and_then(Value::as_str);
+    let name = s("filename").or_else(|| s("name")).unwrap_or_default();
+    let Some(data) = s("file_data").or_else(|| s("file_url")).or_else(|| s("url")).or_else(|| s("data")) else {
+        return Err(match s("file_id") {
+            Some(id) => format!("file part {id:?}: uploaded files (file_id) are not supported, send the file's data (file_data)"),
+            None => "file part without file_data".to_string(),
+        });
+    };
+    let declared = s("mediaType").or_else(|| s("media_type")).or_else(|| s("mime_type"));
+    let in_url = data
+        .strip_prefix("data:")
+        .and_then(|d| d.split([';', ',']).next())
+        .filter(|m| m.contains('/'));
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let by_ext = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "pdf" => Some("application/pdf"),
+        "txt" | "md" => Some("text/plain"),
+        _ => None,
+    };
+    let mime = in_url
+        .or(declared)
+        .or(by_ext)
+        .unwrap_or("application/octet-stream")
+        .to_ascii_lowercase();
+    // (Bare base64 with a declared type: the data URL it means.)
+    let as_url = || {
+        if data.starts_with("data:") || data.contains("://") {
+            data.to_string()
+        } else {
+            format!("data:{mime};base64,{data}")
+        }
+    };
+    let shown = if name.is_empty() { String::new() } else { format!(" {name:?}") };
+    match mime.split('/').next().unwrap_or_default() {
+        "image" => Ok(FilePart::Media(MediaPart::Image(as_url()))),
+        "video" => Ok(FilePart::Media(MediaPart::Video(as_url()))),
+        "audio" => Ok(FilePart::Media(MediaPart::Audio(as_url(), None))),
+        "text" => {
+            let b64 = data.split_once(";base64,").map(|(_, d)| d).unwrap_or(data);
+            let bytes = crate::b64::decode(b64).ok_or_else(|| format!("file part{shown}: bad base64"))?;
+            String::from_utf8(bytes)
+                .map(FilePart::Text)
+                .map_err(|_| format!("file part{shown}: its text is not UTF-8"))
+        }
+        _ => Err(format!(
+            "file part{shown} of type {mime}: only image, audio, video and plain text files are read (no PDF or other documents); send the document's text"
+        )),
+    }
+}
+
 /// The text of a message's `content` (a string or text parts), its media parts, and the order
 /// of the text and image parts ([`InMessage::parts`]).
 fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>, Vec<Part>)> {
@@ -318,6 +385,33 @@ fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>, Vec<Part
                         media.push(MediaPart::Image(url("image_url").or_else(|_| url("image"))?));
                         order.push(Part::Image);
                     }
+                    // Other clients' image parts: Anthropic's ({"source": {...}}), the AI SDK's
+                    // ({"image": "data:..."}).
+                    "image" => {
+                        let u = if p.get("source").is_some() {
+                            anthropic_image(p)?
+                        } else {
+                            url("image").or_else(|_| url("image_url")).or_else(|_| url("url"))?
+                        };
+                        media.push(MediaPart::Image(u));
+                        order.push(Part::Image);
+                    }
+                    // A file part: an image, audio or video file is that attachment; plain
+                    // text is its text; other documents (PDF) are refused by name.
+                    "file" | "input_file" => match file_part(p).map_err(|m| bad(&m))? {
+                        FilePart::Media(MediaPart::Image(u)) => {
+                            media.push(MediaPart::Image(u));
+                            order.push(Part::Image);
+                        }
+                        FilePart::Media(m) => media.push(m),
+                        FilePart::Text(t) => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&t);
+                            order.push(Part::Text(t));
+                        }
+                    },
                     "video_url" | "input_video" => media.push(MediaPart::Video(url("video_url").or_else(|_| url("video"))?)),
                     "input_audio" => {
                         let a = &p["input_audio"];
@@ -602,6 +696,22 @@ impl ChatRequest {
         }
     }
 
+    /// Whether a message holds an image.
+    fn has_images(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.media.iter().any(|p| matches!(p, MediaPart::Image(_))))
+    }
+
+    /// Refuses a request with images for a model known to take none (it has been loaded
+    /// without a vision tower): before anything is streamed, so that the client gets a 400.
+    fn check_images(&self, api: &Api) -> ApiResult<()> {
+        match api.models.no_images(&self.model).filter(|_| self.has_images()) {
+            Some(why) => Err(no_image_input(&self.name, &why)),
+            None => Ok(()),
+        }
+    }
+
     fn messages(&self, api: &Api, temp: &mut TempFiles) -> ApiResult<Vec<Message>> {
         self.messages
             .iter()
@@ -639,6 +749,15 @@ impl ChatRequest {
             })
             .collect()
     }
+}
+
+/// The error of a request with images for a model that takes none: it names the model and says why.
+fn no_image_input(model: &str, why: &str) -> ApiError {
+    ApiError::bad(format!(
+        "model {model:?} takes no image input: {why}. Send the request without images, or to a vision model"
+    ))
+    .param("messages")
+    .code("image_input_unsupported")
 }
 
 impl InMessage {
@@ -969,11 +1088,21 @@ impl<'a> Stages<'a> {
 /// the others of `n`.
 fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnStage<'_, '_>>) -> ApiResult<Vec<Choice>> {
     let mut temp = TempFiles::default();
-    let messages = req.messages(api, &mut temp)?;
+    req.check_images(api)?;
+    let mut messages = req.messages(api, &mut temp)?;
     let mut on = on;
     #[cfg(test)]
     super::watch::hook(api, super::watch::Point::Load, 0);
     let lease = api.models.acquire_chat(&req.model, on.as_deref_mut())?;
+    // (Known now, if the request loaded the model.)
+    if let Some(why) = lease.no_images().filter(|_| req.has_images()) {
+        return Err(no_image_input(&req.name, &why));
+    }
+    // A tool result's images, for a chat format that takes them in user messages only: in a
+    // user message after the results.
+    if lease.pool.chat_format().content_blocks().is_none() {
+        crate::engine::hoist_tool_media(&mut messages);
+    }
     let adapter = req
         .profile
         .as_deref()
@@ -1215,6 +1344,7 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
     }
     let req = ChatRequest::parse(body)?.resolved(api, session)?;
     api.models.check(&req.model, Kind::Chat)?;
+    req.check_images(api)?;
     let id = api.new_id("chatcmpl-");
     let created = now();
     if req.params.stream {
@@ -1663,6 +1793,7 @@ fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRes
     }
     let req = ChatRequest::parse(&anthropic_to_openai(body, Some(&api.signer))?)?.resolved(api, session)?;
     api.models.check(&req.model, Kind::Chat)?;
+    req.check_images(api)?;
     if api.opts.log {
         let (ok, dropped) = thinking_blocks(api, body);
         if ok + dropped > 0 {

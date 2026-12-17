@@ -1510,6 +1510,180 @@ fn inkling_agent_conversation_with_images_reuses_the_cache() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The image shapes clients send, on a tiny random Inkling-2-Mini with a vision tower: OpenAI's
+/// `image_url` (an object or the URL itself, with `detail`), the Responses API's `input_image`,
+/// Anthropic's `image` block and the AI SDK's `image` part in a chat request, a `file` part
+/// that holds an image: all the same prompt and reply. A text file part is its text, a PDF is
+/// refused by name. An image in a tool result (an agent's file reader on a picture: Claude
+/// Code's `tool_result` block, an OpenAI `tool` message with parts) is read as a user message
+/// after the result, the same prompt as a client that moves it there itself (opencode).
+#[test]
+fn client_image_shapes() {
+    let dir = oxinfer::testdir::path("server-image-shapes");
+    oxinfer::inkling::tiny::write_tiny_vision(&dir, 5).unwrap();
+    let s = serve(&format!("model=ink={},device=cpu", dir.display()));
+    let b64 = b64_encode(&bmp(16, 16, 40));
+    let url = format!("data:image/bmp;base64,{b64}");
+    let chat = |messages: Value| {
+        let req = json!({"model": "ink", "messages": messages, "temperature": 0, "max_tokens": 4, "return_token_ids": true});
+        let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+        (st, serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body)))
+    };
+    let user = |part: Value| json!([{"role": "user", "content": [{"type": "text", "text": "What is this?"}, part]}]);
+    let (st, want) = chat(user(json!({"type": "image_url", "image_url": {"url": url}})));
+    assert_eq!(st, 200, "{want}");
+    let text_only = chat(json!([{"role": "user", "content": "What is this?"}])).1;
+    assert!(
+        want["usage"]["prompt_tokens"].as_u64() > text_only["usage"]["prompt_tokens"].as_u64(),
+        "the image is in the prompt: {want} {text_only}"
+    );
+    for part in [
+        json!({"type": "image_url", "image_url": url}),
+        json!({"type": "image_url", "image_url": {"url": url, "detail": "high"}}),
+        json!({"type": "input_image", "image_url": url, "detail": "auto"}),
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": b64}}),
+        json!({"type": "image", "image": url}),
+        json!({"type": "file", "file": {"filename": "shot.bmp", "file_data": url}}),
+        json!({"type": "file", "mediaType": "image/bmp", "data": b64, "filename": "shot.bmp"}),
+        json!({"type": "input_file", "filename": "shot.bmp", "file_data": url}),
+    ] {
+        let (st, v) = chat(user(part.clone()));
+        assert_eq!(st, 200, "{part}: {v}");
+        assert_eq!(v["choices"][0], want["choices"][0], "{part}");
+    }
+    // A text file is its text; a PDF is not read, and the error says so.
+    let file = |name: &str, mime: &str, bytes: &[u8]| {
+        user(json!({"type": "file", "file": {"filename": name, "file_data": format!("data:{mime};base64,{}", b64_encode(bytes))}}))
+    };
+    let (st, v) = chat(file("notes.txt", "text/plain", b"the notes"));
+    assert_eq!(st, 200, "{v}");
+    let same =
+        chat(json!([{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "text", "text": "the notes"}]}])).1;
+    assert_eq!(v["choices"][0], same["choices"][0]);
+    let (st, v) = chat(file("paper.pdf", "application/pdf", b"%PDF-1.4"));
+    let msg = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        st == 400 && msg.contains("paper.pdf") && msg.contains("application/pdf"),
+        "{st} {v}"
+    );
+    let (st, v) = chat(user(json!({"type": "file", "file": {"file_id": "file-1"}})));
+    assert!(
+        st == 400 && v["error"]["message"].as_str().unwrap_or_default().contains("file_id"),
+        "{st} {v}"
+    );
+
+    // A picture in a tool result: read as a user message after the round's results.
+    let call = json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"fig.png\"}"}}]});
+    let ask = json!({"role": "user", "content": "Read fig.png."});
+    let image = json!({"type": "image_url", "image_url": {"url": url}});
+    let (st, moved) = chat(json!([ask, call,
+        {"role": "tool", "tool_call_id": "c1", "content": "Image read successfully"},
+        {"role": "user", "content": [{"type": "text", "text": "Attached media from the result of tool read:"}, image]}]));
+    assert_eq!(st, 200, "{moved}");
+    let (st, v) = chat(json!([ask, call,
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "Image read successfully"}, image]}]));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["choices"][0], moved["choices"][0]);
+    // Anthropic's shape, the result holding nothing but the picture (Claude Code's Read).
+    let anthropic = |stream: bool| {
+        let req = json!({"model": "ink", "max_tokens": 4, "temperature": 0, "stream": stream, "messages": [
+            {"role": "user", "content": "Read fig.png."},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "read", "input": {"path": "fig.png"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": b64}}]}]}]});
+        request(s.addr(), "POST", "/v1/messages", &req.to_string())
+    };
+    let (st, body) = anthropic(false);
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let (st, same) = chat(json!([ask, call,
+        {"role": "tool", "tool_call_id": "c1", "content": "(the result is attached below)"},
+        {"role": "user", "content": [{"type": "text", "text": "Attached media from the result of tool read:"}, image]}]));
+    assert_eq!(st, 200, "{same}");
+    // (The same prompt: what was fed and what the cache held of it.)
+    let fed = v["usage"]["input_tokens"].as_u64().unwrap() + v["usage"]["cache_read_input_tokens"].as_u64().unwrap();
+    assert_eq!(Some(fed), same["usage"]["prompt_tokens"].as_u64(), "{v} {same}");
+    assert_eq!(v["content"][0]["text"], same["choices"][0]["message"]["content"]);
+    let (st, body) = anthropic(true);
+    assert!(
+        st == 200 && body.contains("message_stop") && !body.contains("\"error\""),
+        "{st} {body}"
+    );
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A model without image input says so by name: a tiny text-only Qwen3 answers a request with
+/// an image 400 `image_input_unsupported`, on both APIs, and a streamed request too once the
+/// model has been loaded (before that the stream has started: the error is its event).
+#[test]
+fn images_for_a_text_model_are_refused_by_name() {
+    let tiny = TinyChat::new("no-images");
+    let s = serve(&format!("model=plain={},device=cpu", tiny.0.display()));
+    let url = format!("data:image/bmp;base64,{}", b64_encode(&bmp(8, 8, 1)));
+    let chat = |stream: bool| {
+        let req = json!({"model": "plain", "temperature": 0, "max_tokens": 2, "stream": stream, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}]}]});
+        request(s.addr(), "POST", "/v1/chat/completions", &req.to_string())
+    };
+    // Not loaded yet: the stream starts, then says why it ends.
+    let (st, body) = chat(true);
+    assert!(st == 200 && body.contains("\"plain\\\" takes no image input"), "{st} {body}");
+    for stream in [false, true] {
+        let (st, body) = chat(stream);
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::String(body));
+        assert_eq!(st, 400, "{v}");
+        assert_eq!(v["error"]["code"], "image_input_unsupported", "{v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("model \"plain\" takes no image input") && msg.contains("vision"),
+            "{msg}"
+        );
+    }
+    let req = json!({"model": "plain", "max_tokens": 2, "stream": true, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": b64_encode(&bmp(8, 8, 1))}}]}]});
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert!(
+        st == 400 && body.contains("takes no image input") && body.contains("invalid_request_error"),
+        "{st} {body}"
+    );
+    // Text alone still runs.
+    let req = json!({"model": "plain", "max_tokens": 2, "messages": [{"role": "user", "content": "Hi"}]});
+    let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    s.stop().unwrap();
+}
+
+/// A body over `max_body_mb` is answered 413 with the limit (64 MB by default: a conversation's
+/// pasted images come again with each request), not a closed connection: the listener reads
+/// somewhat more than the limit to say so.
+#[test]
+fn body_limit_is_answered() {
+    assert_eq!(ServerOptions::default().max_body, 64 << 20);
+    assert_eq!(ServerOptions::default().listener_body(), 96 << 20);
+    let s = serve("max_body_mb=1");
+    let pad = "A".repeat(1_400_000);
+    let req = json!({"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{pad}")}}]}]});
+    let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+    let v: Value = serde_json::from_str(&body).unwrap_or(Value::String(body));
+    assert_eq!(st, 413, "{v}");
+    assert_eq!(v["error"]["code"], "request_too_large", "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("1.3 MB") && msg.contains("limit of 1 MB") && msg.contains("max-body-mb"),
+        "{msg}"
+    );
+    // Anthropic's clients read it in their shape.
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert!(
+        st == 413 && body.contains("\"type\":\"error\"") && body.contains("limit of 1 MB"),
+        "{st} {body}"
+    );
+    s.stop().unwrap();
+}
+
 /// DeepSeek V4.1 through the chat endpoints: a special token spelled in a user message or in a
 /// tool result is text (here one token per byte: 12 for `<｜User｜>`), not the token of the
 /// template. V4 tokenizes the rendered prompt as one string, where it is one token.
@@ -1873,8 +2047,10 @@ fn deepseek_requests_follow_the_encoder() {
     }
 }
 
-/// A model of another chat format (a tiny Qwen3) has none of this: a `latest_reminder` message,
-/// a task and an image in a tool result are errors, not text of some other kind.
+/// A model of another chat format (a tiny Qwen3) has none of this: a `latest_reminder` message
+/// and a task are errors, not text of some other kind, and so is an image in a tool result for
+/// this model without a vision tower (with one it is read after the result:
+/// `client_image_shapes`).
 #[test]
 fn other_formats_refuse_deepseek_fields() {
     let tiny = TinyChat::new("no-reminders");
