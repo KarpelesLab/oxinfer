@@ -9665,8 +9665,18 @@ impl MetalPlan<'_> {
     /// [`DecodePlan::step_rows`]: the ops of a multi-token step over `rows.len()` tokens, but for
     /// those that touch a KV cache (the attention inputs and the attention), encoded per row on
     /// the row's own caches at its own position, as a one-token step of it at that position
-    /// would split them.
-    fn step_rows_impl(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
+    /// would split them. QSA's ops (Qwen4) are a session's too: each row's indexer key into its
+    /// own indexer cache, its block scores and their selection, and its attention over the
+    /// positions selected, with the kernels and the dispatches of a one-token step at its
+    /// position. `capture`: the rows' captured values too (`[rows, n]`,
+    /// [`DecodePlan::step_rows_capture`]).
+    fn step_rows_impl(
+        &self,
+        rows: &mut [crate::gpu::decode::Row],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+        capture: Option<&mut [f32]>,
+    ) -> bool {
         let b = rows.len();
         let halves: usize = self.rope_halves.iter().sum();
         if b == 0
@@ -9677,6 +9687,7 @@ impl MetalPlan<'_> {
             || self.params.is_some()
             || hidden.len() < b * self.hidden.1
             || logits.as_ref().is_some_and(|l| self.logits.is_none_or(|(_, n)| l.len() < b * n))
+            || capture.as_ref().is_some_and(|c| self.capture.is_none_or(|(_, n)| c.len() < b * n))
             || rows.iter().any(|r| {
                 r.kv.len() != self.kv.len()
                     || r.rope_cs.len() != 2 * halves
@@ -9696,11 +9707,11 @@ impl MetalPlan<'_> {
                 MOp::GdnConv { t: None, .. }
                     | MOp::GdnRule { t: None, .. }
                     | MOp::Mamba2 { t: None, .. }
-                    | MOp::QsaKey { .. }
-                    | MOp::QsaScore { .. }
+                    | MOp::QsaKey { t: None, .. }
+                    | MOp::QsaScore { t: None, .. }
+                    | MOp::QsaScore { sel: None, .. }
                     | MOp::QsaTopk { .. }
                     | MOp::Attn { block: Some(_), .. }
-                    | MOp::Attn { sel: Some(_), .. }
                     | MOp::QkRope { half: Some(_), .. }
             )
         }) {
@@ -9778,6 +9789,7 @@ impl MetalPlan<'_> {
                             self.encode_row_rec(e, op, arena, consts, stb, j);
                         }
                     }
+                    MOp::QsaKey { .. } | MOp::QsaScore { .. } => self.encode_rows_qsa(e, op, arena, consts, &kvbs, &poss),
                     _ => self.encode_multi(e, op, arena, consts, &[], &[], 0, b),
                 }
             }
@@ -9821,6 +9833,11 @@ impl MetalPlan<'_> {
             {
                 for j in 0..b {
                     super::par_copy(l[j * n..].as_mut_ptr(), base.add(off + j * self.strides[2]) as *const f32, n);
+                }
+            }
+            if let (Some(c), Some((off, n))) = (capture, self.capture) {
+                for j in 0..b {
+                    std::ptr::copy_nonoverlapping(base.add(off + j * self.strides[4]) as *const f32, c[j * n..].as_mut_ptr(), n);
                 }
             }
         }
@@ -9927,6 +9944,81 @@ impl MetalPlan<'_> {
         }
     }
 
+    /// A QSA op of [`Self::step_rows_impl`] over the rows (`kvbs`: each row's caches, `poss`: its
+    /// position): the kernels of a one-token step of each row. The indexer key of a row goes
+    /// into its own indexer cache at its position (pooled when it ends a block, with the RoPE
+    /// row of the block's first position); the rows past the budget score their blocks into
+    /// rows of the score region (as many at a time as it holds, each as long as the longest)
+    /// and select from them after a barrier.
+    fn encode_rows_qsa(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvbs: &[Vec<(Id, Id)>], poss: &[usize]) {
+        match op {
+            MOp::QsaKey {
+                pipe, k, kv, w, p, t: tk, ..
+            } => {
+                let cs = tk.expect("multi-token indexer keys");
+                for (j, (kvb, &pos)) in kvbs.iter().zip(poss).enumerate() {
+                    let mut p = *p;
+                    p.pos = pos as u32;
+                    p.t = 1;
+                    e.pipe(*pipe);
+                    e.buf(arena, *k + j * p.k_stride as usize * 4, 0);
+                    e.buf(kvb[*kv].0, 0, 1);
+                    e.buf(kvb[*kv].1, 0, 2);
+                    e.buf(consts, *w, 3);
+                    e.bytes(&p, 4);
+                    e.buf(arena, cs + j * p.cs_stride as usize * 4, 5);
+                    e.dispatch((1, 1), p.d as usize);
+                }
+            }
+            MOp::QsaScore {
+                pipe,
+                q,
+                kv,
+                w,
+                p,
+                top,
+                scores,
+                t: tk,
+                sel,
+                ..
+            } => {
+                let (sq, region, cs) = tk.expect("multi-token indexer scores");
+                let (topk, sel, sl) = sel.expect("multi-token indexer selection");
+                let r = p.r as usize;
+                let nb = |j: usize| (poss[j] + 1) / r;
+                let past: Vec<usize> = (0..poss.len()).filter(|&j| nb(j) > *top).collect();
+                let ss = past.iter().map(|&j| nb(j)).max().unwrap_or(0).next_multiple_of(64) * 4;
+                let group = region.checked_div(ss).unwrap_or(1).max(1);
+                for (gi, rows) in past.chunks(group).enumerate() {
+                    if gi > 0 {
+                        e.barrier();
+                    }
+                    for (s, &j) in rows.iter().enumerate() {
+                        let mut p = *p;
+                        p.nb = nb(j) as u32;
+                        e.pipe(*pipe);
+                        e.buf(arena, *q + j * sq, 0);
+                        e.buf(kvbs[j][*kv].1, 0, 1);
+                        e.buf(consts, *w, 2);
+                        e.buf(arena, *scores + s * ss, 3);
+                        e.bytes(&p, 4);
+                        e.buf(arena, cs + j * 2 * p.half_rot as usize * 4, 5);
+                        e.dispatch((nb(j).div_ceil(256), 1), 256);
+                    }
+                    e.barrier();
+                    for (s, &j) in rows.iter().enumerate() {
+                        e.pipe(topk);
+                        e.buf(arena, *scores + s * ss, 0);
+                        e.buf(arena, sel + j * sl, 1);
+                        e.bytes(&[nb(j) as u32, *top as u32, r as u32, poss[j] as u32], 2);
+                        e.dispatch((1, 1), 1024);
+                    }
+                }
+            }
+            _ => unreachable!("not a QSA op"),
+        }
+    }
+
     /// An op of [`Self::step_rows_impl`] that touches a KV cache, for row `j` alone: its caches
     /// `kvb`, its position `pos`.
     #[allow(clippy::too_many_arguments)]
@@ -9972,24 +10064,35 @@ impl MetalPlan<'_> {
                 threads,
                 hd,
                 t: tk,
+                sel,
                 v,
                 ..
             } => {
                 let (sq, so, sg) = tk.expect("multi-token attention");
-                // As a one-token step at `pos` splits it.
+                // As a one-token step at `pos` splits it; under QSA past the budget, over the
+                // positions the row's selection lists.
+                let list = qsa_list(sel, pos);
                 let len = pos + 1;
                 let lo = window.map_or(0, |w| len.saturating_sub(w));
                 let mut p = *p;
                 p.len = len as u32;
                 p.lo = lo as u32;
-                let n = len - lo;
+                let mut pipe = *pipe;
+                if let (Some(sl), Some(s)) = (list, sel) {
+                    (pipe, p.len, p.lo) = (sl.0, sl.2 as u32, 0);
+                    e.buf(arena, sl.1 + j * s.4, 7);
+                }
+                let n = (p.len - p.lo) as usize;
                 let chunk = n.div_ceil(ATTN_MAX_SPLIT).next_multiple_of(256).max(256);
                 p.nsplit = n.div_ceil(chunk) as u32;
                 p.chunk = chunk as u32;
                 let part = self.part + j * self.part_stride;
                 let gt = gate.map_or(0, |g| g + j * sg);
                 let av = v.as_deref().and_then(|v| v.choose(*grp, n, false, p.nh as usize));
-                let (mut pipe, mut grp) = attn_narrow(*pipe, *grp, narrow, n);
+                let mut grp = *grp;
+                if sel.is_none() {
+                    (pipe, grp) = attn_narrow(pipe, grp, narrow, n);
+                }
                 if let Some((vp, vg, chunk, ns)) = av {
                     (pipe, grp) = (vp, vg);
                     p.chunk = chunk as u32;
@@ -10027,7 +10130,17 @@ impl DecodePlan for MetalPlan<'_> {
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
-        self.step_rows_impl(rows, hidden, logits)
+        self.step_rows_impl(rows, hidden, logits, None)
+    }
+
+    fn step_rows_capture(
+        &self,
+        rows: &mut [crate::gpu::decode::Row],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+        capture: &mut [f32],
+    ) -> bool {
+        self.step_rows_impl(rows, hidden, logits, Some(capture))
     }
 
     fn tokens(&self) -> usize {
