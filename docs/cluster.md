@@ -1885,7 +1885,19 @@ of 5 s, are not cut; a request stuck on the member that was asked is marked and 
 member that lists the model is handed over, whole and streamed. The tests of that file run
 one at a time: with limits of 1.5 s and all seven at once, two of them failed in two runs out
 of two, a tiny model's first token having taken longer than the limit beside the others (why
-it did was not looked into). Not checked: real machines, a real engine that stops (the hook
+it did was not looked into). On a busy machine (a DGX Spark, 20 cores, December 17): beside
+120 spinning processes (load 85 to 130) the eleven tests passed in three runs of the file
+alone (117 to 119 s) and in two runs of the whole library suite with a 35 GB model decoding
+on the device as well (1135 of 1135 tests, 284 and 294 s), as in five runs of the suite
+beside builds, 40 spinning processes or nothing; no run failed or stopped. What such a run
+looks like at its end: 1087 tests report in the first 75 s, then these eleven one after the
+other for 115 s (each holds one of the harness's threads while it waits its turn, which
+with the slow CUDA tests leaves few for the tests that sort last: `vulkan::`, `whisper::`),
+then, when the driver's kernel cache is cold (a first run on a machine, a `HOME` of its own),
+`cuda::tests::ggml_matvec_and_gemm_match_definition` alone for 150 s more without a line:
+337 to 348 s in all against 134 s. A request of these tests that gets no end of an answer
+fails after 300 s with what came (it waited for good, and the ten other tests behind it).
+Not checked: real machines, a real engine that stops (the hook
 stands for it), static peers (`--peer`: the same code, no test), images, a split whose worker
 answers polls and no rows, more than one machine given up for one request, and Windows.
 
