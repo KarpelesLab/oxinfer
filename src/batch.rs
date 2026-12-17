@@ -544,6 +544,7 @@ impl Drop for Member {
         let Some(c) = CURRENT.with(|c| c.borrow_mut().take()) else { return };
         let mut st = c.group.lock();
         st.members -= 1;
+        ALL_MEMBERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if c.decoding {
             st.decoding -= 1;
         }
@@ -573,6 +574,7 @@ pub fn enter_with(group: &Arc<Group>, remaining: usize) -> Member {
         let mut st = group.lock();
         st.next_id += 1;
         st.members += 1;
+        ALL_MEMBERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         st.next_id
     };
     CURRENT.with(|c| {
@@ -737,6 +739,21 @@ pub fn others_running() -> bool {
     })
 }
 
+/// The requests in a turn of any group of this process, and those of them that wait in
+/// [`parked`] ([`others_running_anywhere`]).
+static ALL_MEMBERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ALL_PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`others_running`] over every group of the process: whether a request of any model runs
+/// now beside this thread's, not waiting in [`parked`]. A device's memory is every model's:
+/// what a request waits for there may be held by another model's requests, and comes back
+/// when they end.
+pub fn others_running_anywhere() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let me = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|c| !c.parked));
+    ALL_MEMBERS.load(SeqCst) > ALL_PARKED.load(SeqCst) + usize::from(me)
+}
+
 /// Runs `wait`, which blocks until something other requests hold is free (room in a device's
 /// memory: [`TurnWait::Room`]), as a request that is not running: without the turn if this
 /// thread holds it (taken back after), not counted among the decoding requests, whose batched
@@ -757,6 +774,7 @@ pub fn parked<R>(wait: impl FnOnce() -> R) -> R {
     {
         let mut st = g.lock();
         st.parked += 1;
+        ALL_PARKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if decoding {
             st.decoding -= 1;
         }
@@ -775,6 +793,7 @@ pub fn parked<R>(wait: impl FnOnce() -> R) -> R {
             {
                 let mut st = self.0.lock();
                 st.parked -= 1;
+                ALL_PARKED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 if self.1 {
                     st.decoding += 1;
                 }

@@ -1767,7 +1767,7 @@ impl CudaBackend {
     }
 
     /// An allocation found no memory: told to the plan being built
-    /// ([`crate::gpu::decode::with_room`]).
+    /// ([`crate::gpu::decode::PlanCache::get`]).
     fn alloc_failed(&self) {
         let (mut free, mut all) = (0usize, 0usize);
         unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
@@ -6339,6 +6339,18 @@ impl CudaPlan<'_> {
     }
 }
 
+/// Whether the room a request waits for on the card may come back: other requests of its
+/// model run, or requests of other models do ([`crate::batch::others_running_anywhere`])
+/// while sessions hold memory of the card (the waiting request has let go of its own: KV
+/// copies of the sessions requests run on, since the idle ones' were freed, or the buffers
+/// of a model whose sessions live on the device). The card is every model's: a request
+/// alone on its model went on on the CPU while another model's requests held the card for
+/// the length of their replies.
+fn others_hold_room() -> bool {
+    crate::batch::others_running()
+        || (crate::batch::others_running_anywhere() && (KV_HELD.load(Ordering::Relaxed) > 0 || crate::inkling::device_sessions_bytes() > 0))
+}
+
 impl CudaPlan<'_> {
     /// Before a step of the request's own (not a row of a batched one) takes the plan: when
     /// the session's KV copy must be made anew to hold `pos + t` positions and a discrete
@@ -6346,9 +6358,10 @@ impl CudaPlan<'_> {
     /// ([`crate::gpu::decode::make_room`]); and when that is not enough while other requests
     /// run on the model, this one lets go of its own copy and waits for memory, out of the
     /// model's turn ([`crate::batch::parked`]), instead of running the step, and every step
-    /// after it, on the CPU (8 requests with prompts of 15k tokens on Qwen3.5-4B on a 16 GB
+    /// after it, on the CPU; so too while requests of other models run and hold the card
+    /// ([`others_hold_room`]) (8 requests with prompts of 15k tokens on Qwen3.5-4B on a 16 GB
     /// card: the prompts read at 64 tok/s and answered at 16 tok/s; docs/server.md). With no
-    /// other request running nothing would end the wait: the step goes on once the request
+    /// other request running, of any model, nothing would end the wait: the step goes on once the request
     /// has let go of its own copies, on the CPU when the memory is still not there.
     fn await_kv_room(&self, slot: &mut Slot, pos: usize, t: usize) {
         if super::integrated() || crate::batch::in_batch() {
@@ -6389,6 +6402,7 @@ impl CudaPlan<'_> {
             };
             free >= bytes + beside.get() + KV_MARGIN
         };
+        let mut waited = false;
         while !fits() {
             if crate::gpu::decode::make_room() {
                 continue;
@@ -6413,17 +6427,22 @@ impl CudaPlan<'_> {
                 beside.set(beside.get() + more);
                 continue;
             }
-            if !crate::batch::others_running() {
+            if !others_hold_room() {
                 return;
             }
-            KV_WAITS.fetch_add(1, Ordering::Relaxed);
-            debug(&format!("a step waits for {} kB for its KV copies", bytes >> 10));
+            if !std::mem::replace(&mut waited, true) {
+                KV_WAITS.fetch_add(1, Ordering::Relaxed);
+                debug(&format!("a step waits for {} kB for its KV copies", bytes >> 10));
+            }
             // Without the model's turn and as a request that is not running, until the
-            // memory is there, an idle session can give it, or no other request runs.
+            // memory is there, an idle session can give it, or no other request runs. (And
+            // every second in the model's turn again: an idle session whose state the device
+            // has to move is asked there.)
+            let t0 = std::time::Instant::now();
             crate::batch::parked(|| {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    if fits() || !crate::batch::others_running() || crate::batch::cancelled() {
+                    if fits() || !others_hold_room() || crate::batch::cancelled() || t0.elapsed().as_secs() >= 1 {
                         return;
                     }
                     if crate::gpu::decode::make_room() {

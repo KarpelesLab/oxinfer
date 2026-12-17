@@ -452,6 +452,11 @@ impl<'a> QwenMtp<'a> {
         Some(g)
     }
 
+    /// Whether the model's decode plans have room on the device ([`crate::gpu::decode::PlanRoom`]).
+    pub(crate) fn plan_room(&self) -> std::sync::Arc<crate::gpu::decode::PlanRoom> {
+        self.gpu_plans.room()
+    }
+
     /// The device plan of [`Self::gpu_graph`] where drafts run on the device
     /// ([`crate::gpu::mtp_on_device`]; None: the layer runs on the host path).
     fn gpu_plan(&self, model: &QwenModel) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {

@@ -71,6 +71,9 @@ options:\n\
 \x20 --session-cache-gb F  memory the sessions' caches may hold together (default auto: a quarter\n\
 \x20                       of RAM; none: no limit); beyond it the least recently used idle\n\
 \x20                       sessions let go of theirs (stored in the prompt cache first, if set)\n\
+\x20 --plan-room-wait S    seconds a request waits for room on a GPU for its model's decode plan\n\
+\x20                       before decoding on the host (default 120; 15 at most while no other\n\
+\x20                       request runs, the room being another process's; 0: no wait)\n\
 \x20 --no-remote-media     do not fetch http(s) image / audio / video URLs (data: URLs only)\n\
 \x20 --local-media         also accept local paths and file:// URLs as media (trusted clients only)\n\
 \x20 --tls-cert FILE --tls-key FILE  HTTPS with this certificate chain and key (PEM).\n\

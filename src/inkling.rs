@@ -1367,6 +1367,13 @@ pub fn claim_step() -> usize {
     })
 }
 
+/// The bytes the sessions of every Inkling-2 model hold in a CUDA card's own memory now (0
+/// elsewhere): room that requests of other models wait for.
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+pub(crate) fn device_sessions_bytes() -> usize {
+    cuda::sessions_bytes()
+}
+
 /// Requests that stopped between two passes to wait for room on their device, and sessions
 /// that left the device for an older waiting request ([`room_waits`]).
 pub(crate) static ROOM_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1662,7 +1669,7 @@ pub struct Inkling2Model<'a> {
     /// Weight streaming: unit `l` is layer `l`, unit `num_hidden_layers` the LM head.
     stream: Option<crate::stream::StreamHook>,
     /// Whole passes on the GPU, decided at the first pass ([`DevEngine`]).
-    device: std::sync::OnceLock<Option<Box<dyn DevEngine>>>,
+    device: crate::gpu::decode::RoomCell<Box<dyn DevEngine>>,
     /// Engines replaced since ([`Self::reset_device`]).
     retired: Vec<Box<dyn DevEngine>>,
     /// [`Self::set_room_hook`].
@@ -2236,7 +2243,7 @@ impl<'a> Inkling2Model<'a> {
             quant,
             kv: KvCache::F32,
             stream: None,
-            device: std::sync::OnceLock::new(),
+            device: Default::default(),
             retired: Vec::new(),
             room: std::sync::OnceLock::new(),
             gpu_budget: None,
@@ -2262,10 +2269,10 @@ impl<'a> Inkling2Model<'a> {
     /// weights' adapters (Metal) is forgotten and decided again at the next pass, and stays
     /// to bring the sessions that ran on it back to the host caches.
     pub(crate) fn reset_device(&mut self) {
-        if self.device.get().and_then(|d| d.as_deref()).is_some_and(|e| e.adapters_changed()) {
+        if self.built_device().is_some_and(|e| e.adapters_changed()) {
             return;
         }
-        if let Some(Some(e)) = std::mem::take(&mut self.device).into_inner() {
+        if let Some(e) = self.device.take() {
             self.retired.push(e);
         }
     }
@@ -2563,14 +2570,29 @@ impl<'a> Inkling2Model<'a> {
         x
     }
 
+    /// The device engine, if one was built ([`Self::device`]; nothing is built here).
+    fn built_device(&self) -> Option<&dyn DevEngine> {
+        self.device.peek().flatten().map(|d| &**d)
+    }
+
+    /// Whether the model's passes run on the host because its device had no room for the
+    /// weights when it was last asked ([`crate::gpu::decode::PlanRoom`]).
+    pub(crate) fn plan_room(&self) -> std::sync::Arc<crate::gpu::decode::PlanRoom> {
+        self.device.room()
+    }
+
     /// The device that runs whole passes, if any (decided once, at the first pass: the active
-    /// backend, `--gpu-decode`, the weights' kinds and size).
+    /// backend, `--gpu-decode`, the weights' kinds and size). A device whose memory other
+    /// sessions or another process hold just now is not kept as none: the idle sessions'
+    /// copies are freed, a server's request waits for the room, and the engine is built
+    /// again later ([`crate::gpu::decode::RoomCell`]; it was None for the model's life, and
+    /// every pass the host's).
     pub(crate) fn device(&self) -> Option<&dyn DevEngine> {
         if self.stream.is_some() || !crate::gpu::decode_enabled() {
             return None;
         }
         self.device
-            .get_or_init(|| {
+            .get(|| {
                 if let Some(b) = self.gpu_budget.filter(|&b| self.weight_bytes > b) {
                     eprintln!(
                         "[inkling: the {:.1} GB of weights exceed the GPU budget ({:.1} GB): passes on the CPU]",
@@ -2589,7 +2611,7 @@ impl<'a> Inkling2Model<'a> {
                 }
                 None
             })
-            .as_deref()
+            .map(|d| &**d)
     }
 
     /// Brings the state of `sess` back to the host caches when it is on the device.
@@ -2609,7 +2631,9 @@ impl<'a> Inkling2Model<'a> {
         allow(dead_code)
     )]
     pub(crate) fn make_room(&self) -> bool {
-        self.room.get().is_some_and(|f| f())
+        // (Its own idle sessions first, then the other models': the copies their idle
+        // sessions keep on the card, which is every model's.)
+        self.room.get().is_some_and(|f| f()) || crate::gpu::decode::make_room()
     }
 
     /// Whether [`Self::claim_device`] may have anything to do for `sess`: it has no state on a
@@ -2618,8 +2642,8 @@ impl<'a> Inkling2Model<'a> {
     pub fn claims_device(&self, sess: &Inkling2Session) -> bool {
         sess.dev.is_none()
             && !sess.iv.active()
-            && match self.device.get() {
-                Some(d) => d.as_deref().is_some_and(|d| d.places()),
+            && match self.device.peek() {
+                Some(d) => d.is_some_and(|d| d.places()),
                 None => self.stream.is_none() && crate::gpu::decode_enabled(),
             }
     }
@@ -2628,8 +2652,7 @@ impl<'a> Inkling2Model<'a> {
     /// ([`Self::claim_device_for`]): [`Self::claims_device`], or its state is in such a
     /// device's own memory already (the room for its reply is still to be promised).
     pub fn places_device(&self, sess: &Inkling2Session) -> bool {
-        self.claims_device(sess)
-            || (sess.dev.is_some() && !sess.iv.active() && self.device.get().is_some_and(|d| d.as_deref().is_some_and(|d| d.places())))
+        self.claims_device(sess) || (sess.dev.is_some() && !sess.iv.active() && self.built_device().is_some_and(|d| d.places()))
     }
 
     /// `DevEngine::claim` on the model's device, built now when no pass has yet (in a turn of
@@ -2679,7 +2702,7 @@ impl<'a> Inkling2Model<'a> {
         if sess.dev_step == 0 || sess.dev_off || sess.iv.active() {
             return true;
         }
-        match self.device.get().and_then(|d| d.as_deref()) {
+        match self.built_device() {
             Some(d) => d.await_room(self, sess, need),
             None => true,
         }
@@ -2698,7 +2721,7 @@ impl<'a> Inkling2Model<'a> {
         sess.dev_room = 0;
         (sess.dev_step, sess.dev_prompt) = (0, 0);
         if sess.dev.is_some()
-            && let Some(d) = self.device.get().and_then(|d| d.as_deref())
+            && let Some(d) = self.built_device()
         {
             d.settle(sess);
         }
@@ -2715,7 +2738,7 @@ impl<'a> Inkling2Model<'a> {
     pub(crate) fn to_host(&self, sess: &mut Inkling2Session) {
         if sess.dev.is_some() {
             // (The engine now, else the one an adapter's attach replaced: see `attach_lora`.)
-            match self.device.get().and_then(|d| d.as_deref()).or(self.retired.last().map(|e| &**e)) {
+            match self.built_device().or(self.retired.last().map(|e| &**e)) {
                 Some(d) => d.to_host(self, sess),
                 None => sess.dev = None,
             }
@@ -4550,7 +4573,7 @@ mod tests {
             let _ = device;
             None
         };
-        let _ = m.device.set(dev);
+        m.device.set(dev);
         Box::leak(Box::new(m))
     }
 
@@ -4825,7 +4848,7 @@ mod tests {
         let files = ModelFiles::open(&dir, true).unwrap();
         let load = |planes: usize| {
             let mut m = Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), &files, Quant::Q8).unwrap();
-            let _ = m.device.set(None);
+            m.device.set(None);
             m.act_planes = (crate::quant::ActPlanes::all(planes), planes);
             m
         };

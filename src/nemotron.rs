@@ -1553,6 +1553,11 @@ impl NemotronModel<'_> {
             && sess.dt_max == self.cfg.time_step_limit.1 as f32
     }
 
+    /// Whether the model's decode plans have room on the device ([`crate::gpu::decode::PlanRoom`]).
+    pub(crate) fn plan_room(&self) -> std::sync::Arc<crate::gpu::decode::PlanRoom> {
+        self.gpu_plans.room()
+    }
+
     /// The GPU decode plan, compiled on first use; None when unavailable.
     fn gpu_plan(&self, rows: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         self.gpu_plans.get(rows as u64, || {

@@ -2068,7 +2068,7 @@ mod tests {
         let cfg = Inkling2Config::load(&dir).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let m = Inkling2Model::load(cfg, files, Quant::Bf16).unwrap();
-        let _ = m.device.set(None);
+        m.device.set(None);
         (dir, m)
     }
 
@@ -2251,7 +2251,7 @@ mod tests {
         let (_d2, mut m2) = tiny("save");
         let at = crate::lora::attach_specs(&mut m2, &[LoraSpec { path: out, scale: 1.0 }], &dir, false).unwrap();
         assert_eq!(at[0].modules, ad.mods.len());
-        let _ = m2.device.set(None);
+        m2.device.set(None);
         let adapted = run(&m2);
         let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         eprintln!(

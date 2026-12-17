@@ -2295,6 +2295,11 @@ impl<'a> QwenModel<'a> {
         crate::gpu::decode_enabled() && !self.cfg.bidirectional && (self.stream.is_none() || crate::gpu::stream_decode_enabled())
     }
 
+    /// Whether the model's decode plans have room on the device ([`crate::gpu::decode::PlanRoom`]).
+    pub(crate) fn plan_room(&self) -> std::sync::Arc<crate::gpu::decode::PlanRoom> {
+        self.gpu_plans.room()
+    }
+
     /// The GPU decode plan, compiled on first use (pipelines, buffers: ~0.1-0.2 s, so multi-token
     /// passes build it ahead of the first decode step); None when unavailable.
     pub(crate) fn gpu_plan(&self) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {

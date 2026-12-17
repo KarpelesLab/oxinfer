@@ -851,13 +851,15 @@ pub struct Dspark<'a> {
     /// Run the matmuls of the draft's few rows on the accelerator (see [`Dspark::set_device`]).
     device: std::sync::atomic::AtomicBool,
     /// The GPU plans, once [`Dspark::init_gpu`] ran (None inside: the draft runs on the CPU).
-    gpu: std::sync::OnceLock<Option<GpuDraft>>,
+    /// Plans that found no room on the device are built again later
+    /// ([`crate::gpu::decode::RoomCell`]): the sessions made from then on run on them.
+    gpu: crate::gpu::decode::RoomCell<GpuDraft>,
     /// The same on the fast (batched, not batch-invariant) kernels, for sessions with
     /// [`DsparkOptions::fast_verify`].
-    gpu_fast: std::sync::OnceLock<Option<GpuDraft>>,
+    gpu_fast: crate::gpu::decode::RoomCell<GpuDraft>,
     /// The context pass as a GPU prefill plan (`Backend::decode_plan_prefill`), for the
     /// features of a prompt; built on first use.
-    gpu_ctx_pf: std::sync::OnceLock<Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>>>,
+    gpu_ctx_pf: crate::gpu::decode::RoomCell<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>>,
 }
 
 /// The dense backbones: MLA (llama.cpp `graph_mistral_large4`) or grouped-query attention
@@ -2151,7 +2153,7 @@ impl<'a> Dspark<'a> {
     }
 
     pub fn new_session(&self) -> DsparkSession {
-        let gpu = matches!(self.gpu.get(), Some(Some(_)));
+        let gpu = self.gpu_built();
         let (n, wa, wb, keep) = match (&self.cfg.backbone, &self.ds4) {
             // DeepSeek V4: per stage its window keys, `head_dim` per position, indexed from
             // position 0 (no trimming).
@@ -3130,13 +3132,16 @@ impl Dspark<'_> {
                 block: std::sync::Arc::from(block),
             })
         };
-        self.gpu.get_or_init(|| build(false));
-        if fast && matches!(self.gpu.get(), Some(Some(_))) {
-            self.gpu_fast.get_or_init(|| build(true));
+        // (A build that found the device full is tried again by the next decoder made, a
+        // while later: a session is shaped for the plans or for the host when it is made, so
+        // the sessions of before stay on the host.)
+        self.gpu.get(|| build(false));
+        if fast && self.gpu_built() {
+            self.gpu_fast.get(|| build(true));
         }
         // The Markov chain's device table, and a first pass of the plans the sessions use, now
         // rather than in the first round.
-        if matches!(self.gpu.get(), Some(Some(_))) {
+        if self.gpu_built() {
             drop(self.markov_table(vocab));
             self.warm_gpu(vocab, fast);
         }
@@ -3186,10 +3191,21 @@ impl Dspark<'_> {
 
     /// The GPU plans a session runs on (the fast ones when it asks for them and they exist).
     fn gpu_plans(&self, fast: bool) -> Option<&GpuDraft> {
-        if fast && let Some(Some(g)) = self.gpu_fast.get() {
+        if fast && let Some(Some(g)) = self.gpu_fast.peek() {
             return Some(g);
         }
-        self.gpu.get().and_then(|g| g.as_ref())
+        self.gpu.peek().flatten()
+    }
+
+    /// Whether the GPU plans are built ([`Self::init_gpu`]).
+    fn gpu_built(&self) -> bool {
+        self.gpu.peek().flatten().is_some()
+    }
+
+    /// Whether the draft's plans have room on the device
+    /// ([`crate::gpu::decode::PlanRoom`]): the block and context plans, and the prompt's.
+    pub(crate) fn plan_rooms(&self) -> [std::sync::Arc<crate::gpu::decode::PlanRoom>; 3] {
+        [self.gpu.room(), self.gpu_fast.room(), self.gpu_ctx_pf.room()]
     }
 
     /// The device weight of a matrix (None: the plan cannot use it).
@@ -3477,13 +3493,13 @@ impl Dspark<'_> {
     /// The prefill version of the context plan ([`Self::gpu_inject`]), built on first use.
     fn gpu_ctx_pf(&self) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         self.gpu_ctx_pf
-            .get_or_init(|| {
+            .get(|| {
                 let Backbone::Gqa(g) = &self.cfg.backbone else { return None };
                 let be = crate::gpu::active()?;
                 let plan = be.decode_plan_prefill(&self.ctx_graph(g)?, crate::qwen::prefill_plan_tokens())?;
                 Some(std::sync::Arc::from(plan))
             })
-            .clone()
+            .cloned()
     }
 
     /// The block pass on the GPU: the final-normed rows and their (soft-capped) logits, all
@@ -3495,6 +3511,10 @@ impl Dspark<'_> {
             return None;
         }
         let gp = self.gpu_plans(sess.fast)?;
+        // (A session made while the plans had no room on the device is the host's.)
+        if sess.kv.len() != self.dense().layers.len() {
+            return None;
+        }
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);
         let nb = self.cfg.block_rows();
         let h = self.cfg.hidden;

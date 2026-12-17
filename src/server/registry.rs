@@ -171,6 +171,7 @@ impl Loaded {
             load_secs,
             streamer: None,
             prompt_cache: None,
+            plan_rooms: Vec::new(),
         };
         if let Loaded::Chat(pool) = self {
             let e = pool.slot(0);
@@ -181,6 +182,7 @@ impl Loaded {
             d.format = Some(i.format);
             d.streamer = e.streamer().map(std::sync::Arc::downgrade);
             d.prompt_cache = e.prompt_cache_info().map(|(dir, _, _)| dir);
+            d.plan_rooms = e.plan_rooms();
         }
         d
     }
@@ -215,6 +217,16 @@ pub(crate) struct Details {
     pub streamer: Option<std::sync::Weak<crate::stream::Streamer>>,
     /// The prompt cache's directory.
     pub prompt_cache: Option<PathBuf>,
+    /// Whether the model's decode plans have room on its device (chat models on a GPU).
+    pub plan_rooms: Vec<std::sync::Arc<crate::gpu::decode::PlanRoom>>,
+}
+
+impl Details {
+    /// Why the model's steps run on the host, or its requests wait, for want of room on its
+    /// device just now (None: they do not).
+    pub(crate) fn decode_note(&self) -> Option<String> {
+        crate::gpu::decode::room_note(&self.plan_rooms)
+    }
 }
 
 /// One model of the whitelist.

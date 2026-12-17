@@ -1067,16 +1067,61 @@ pub type RoomHook = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 
 static ROOM_HOOKS: std::sync::Mutex<Vec<RoomHook>> = std::sync::Mutex::new(Vec::new());
 
+/// [`add_idle_hook`]: the sessions of one owner that no request runs on.
+pub struct IdleHook {
+    /// The sessions no request runs on now, each as the clock of its last use (lower is
+    /// older; one clock for every owner) and the owner's name for it. None: the owner is
+    /// gone (the hook is then forgotten).
+    pub idle: Box<dyn Fn() -> Option<Vec<(u64, usize)>> + Send + Sync>,
+    /// Frees what the session named holds in the device's own memory ([`Slot::release_kv`];
+    /// the host keeps the conversation): true when it held any and no request took it
+    /// meanwhile.
+    pub free: Box<dyn Fn(usize) -> bool + Send + Sync>,
+}
+
+static IDLE_HOOKS: std::sync::Mutex<Vec<std::sync::Arc<IdleHook>>> = std::sync::Mutex::new(Vec::new());
+
 /// Adds what a step short of device memory for a session's KV copy asks for room
 /// ([`make_room`]): `hook` frees the device copy of an idle session ([`Slot::release_kv`]) and
 /// returns `Some(true)`, `Some(false)` when it has none to free, None when what it stood for
-/// is gone (it is then forgotten). An [`crate::engine::EnginePool`] adds one for its sessions.
+/// is gone (it is then forgotten). Asked after the sessions of [`add_idle_hook`].
 pub fn add_room_hook(hook: RoomHook) {
     ROOM_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).push(hook);
 }
 
-/// Asks the hooks ([`add_room_hook`]) to free an idle session's device copy: true when one did.
+/// Adds the sessions of one owner (an [`crate::engine::EnginePool`]: one model's) to those
+/// asked for room on the device ([`make_room`]). The card is every model's: the session
+/// that gives its copy is the least recently used idle one of all the owners, whatever
+/// model the step that asks belongs to (each pool gave its own in the order the pools were
+/// made: a model loaded first lost its sessions' copies first, however lately used).
+pub fn add_idle_hook(hook: IdleHook) {
+    IDLE_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).push(std::sync::Arc::new(hook));
+}
+
+/// Asks the hooks ([`add_idle_hook`], then [`add_room_hook`]) to free an idle session's
+/// device copy, the least recently used first: true when one did.
 pub fn make_room() -> bool {
+    // (The hooks are called without the list's lock: one may lock a session whose request is
+    // asking for room itself.)
+    let hooks: Vec<std::sync::Arc<IdleHook>> = IDLE_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut idle: Vec<(u64, usize, usize)> = Vec::new();
+    let mut gone = Vec::new();
+    for (h, hook) in hooks.iter().enumerate() {
+        match (hook.idle)() {
+            Some(v) => idle.extend(v.into_iter().map(|(used, i)| (used, h, i))),
+            None => gone.push(std::sync::Arc::as_ptr(hook)),
+        }
+    }
+    if !gone.is_empty() {
+        IDLE_HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|h| !gone.contains(&std::sync::Arc::as_ptr(h)));
+    }
+    idle.sort_unstable();
+    if idle.into_iter().any(|(_, h, i)| (hooks[h].free)(i)) {
+        return true;
+    }
     let mut hooks = ROOM_HOOKS.lock().unwrap_or_else(|p| p.into_inner());
     let mut freed = false;
     hooks.retain(|h| {
@@ -1107,16 +1152,76 @@ impl Clone for Slot {
 pub struct PlanCache(
     std::sync::Mutex<Vec<(u64, SharedPlan)>>,
     std::sync::Mutex<Vec<(u64, std::sync::Arc<std::sync::Mutex<()>>)>>,
-    /// The keys whose plan found no room on the device ([`with_room`]), and when.
+    /// The keys whose plan found no room on the device ([`PlanCache::get`]), and when.
     std::sync::Mutex<Vec<(u64, std::time::Instant)>>,
+    /// Whether the model decodes on the host for that just now ([`PlanCache::room`]).
+    std::sync::Arc<PlanRoom>,
 );
+
+/// Whether the plans of one model have room on the device: what a server tells with the
+/// model ([`PlanRoom::note`]). A model's [`PlanCache`], and the plans its drafter builds for
+/// itself ([`RoomCell`]), each have one.
+#[derive(Debug, Default)]
+pub struct PlanRoom {
+    /// The MB free when a plan last found no room, plus one (0: every plan had room).
+    free: std::sync::atomic::AtomicUsize,
+    /// Requests waiting for a plan's room now.
+    waiting: std::sync::atomic::AtomicUsize,
+    /// A request waited as long as it may and the plan still had no room: the next ones do
+    /// not wait, until a plan of the model is built again.
+    spent: std::sync::atomic::AtomicBool,
+    /// When a plan was last built or found no room (ms since the process's first, plus one;
+    /// 0: never): of the states a model keeps, the latest tells where it decodes
+    /// ([`room_note`]).
+    at: std::sync::atomic::AtomicU64,
+}
+
+/// What a server tells of a model whose plans' states are `rooms` (the model's, its
+/// drafter's: [`crate::engine::Engine::plan_rooms`]): that its steps run on the host for
+/// want of room on the device, as the plan asked for last found ([`PlanRoom::no_room`]; a
+/// plan that found none once and was not asked for since does not say where the model
+/// decodes now), or that requests wait for that room. None while its plans have room.
+pub fn room_note(rooms: &[std::sync::Arc<PlanRoom>]) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let last = rooms.iter().filter(|r| r.at.load(Relaxed) != 0).max_by_key(|r| r.at.load(Relaxed));
+    if let Some(n) = last.and_then(|r| r.no_room().map(|_| r.note())) {
+        return n;
+    }
+    rooms.iter().find(|r| r.waiting() > 0).and_then(|r| r.note())
+}
+
+impl PlanRoom {
+    /// While the model's steps run on the host because the device had no memory for a decode
+    /// plan when it was last asked: how many MB it had free then. None once it was built.
+    pub fn no_room(&self) -> Option<usize> {
+        self.free.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1)
+    }
+    /// How many requests wait for the room of a plan of the model now.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// What a server tells with the model: None while its plans have room.
+    pub fn note(&self) -> Option<String> {
+        if let Some(f) = self.no_room() {
+            return Some(format!("host: no room on the device for the decode plan ({f} MB free)"));
+        }
+        (self.waiting() > 0).then(|| "waiting: no room on the device for the decode plan".to_string())
+    }
+    fn set(&self, free_mb: Option<usize>) {
+        if free_mb.is_none() {
+            self.spent.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.at
+            .store(epoch().elapsed().as_millis() as u64 + 1, std::sync::atomic::Ordering::Relaxed);
+        self.free
+            .store(free_mb.map_or(0, |f| f.saturating_add(1)), std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 thread_local! {
     /// The device memory free, in MB, when an allocation of a plan being built on this thread
     /// failed ([`alloc_failed`]).
     static ALLOC_FAILED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// The last plan built on this thread found no room ([`with_room`]): its cache tries again.
-    static ROOM_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The device memory free, in MB, when the last decode plan found none for itself, while no
@@ -1126,7 +1231,7 @@ static NO_ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 static NO_ROOM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A device allocation failed for want of memory, `free_mb` MB being free (a backend, while
-/// a plan is built or a weight it reads is sent to the device: [`with_room`]).
+/// a plan is built or a weight it reads is sent to the device: [`PlanCache::get`]).
 pub(crate) fn alloc_failed(free_mb: usize) {
     ALLOC_FAILED.with(|f| f.set(Some(free_mb)));
 }
@@ -1156,7 +1261,7 @@ fn epoch() -> std::time::Instant {
 }
 
 /// A weight found no room on the device (`free_mb` MB free): the others are not sent for
-/// [`PlanCache::RETRY`], unless room is made meanwhile ([`with_room`]). A weight is asked for
+/// [`PlanCache::RETRY`], unless room is made meanwhile ([`make_room`]). A weight is asked for
 /// by every matmul that would run on the device, and sending one prepares it on the host
 /// first, which a full card must not cost at every call.
 pub(crate) fn hold_uploads(free_mb: usize) {
@@ -1204,48 +1309,312 @@ fn require_room() -> Option<std::time::Duration> {
     (*S.get_or_init(|| std::env::var("OXINFER_REQUIRE_PLAN_ROOM").ok()?.parse().ok())).map(std::time::Duration::from_secs_f64)
 }
 
-/// Builds a decode plan with `build` (its graph over the model's device weights, then the
-/// backend's plan) on a device whose memory other sessions, or another
-/// process, may hold. A build that fails for want of memory ([`alloc_failed`]) has the idle
-/// sessions' device copies freed first ([`make_room`]) and is tried again. With no room
-/// still, the plan is None, its steps run on the host, and that is said: one line on stderr
-/// when it begins and one when a plan is built again, [`plan_no_room`] meanwhile, and the
-/// plan's cache tries again later ([`PlanCache::RETRY`]) instead of keeping the None for the
-/// model's life. (It was silent, and for the engine's life: a reply's bits and speed were the
-/// host's whenever another process held the card as the model's first step came.)
-pub(crate) fn with_room<T>(build: impl Fn() -> Option<T>) -> Option<T> {
+/// [`set_plan_room_wait`], in ms.
+static ROOM_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long a request waits for a plan's room while no other request of the process runs
+/// ([`set_plan_room_wait`]).
+pub const ROOM_WAIT_ALONE: std::time::Duration = std::time::Duration::from_secs(15);
+/// Requests that waited for a plan's room, and those of them whose wait ended without it.
+static ROOM_WAITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// How long a request waits for the room of a decode plan (or of the weights it reads) that
+/// the device has none for, before its steps run on the host: a server sets it
+/// (`--plan-room-wait`, 120 s by default); zero, the library's default, is no wait. While
+/// other requests of the process run, of any model, the room is theirs as a rule (their
+/// sessions' device copies) and comes back when they end: a request that waits then decodes
+/// on the device, where one that went on decoded on the host, several times slower and in
+/// other bits, until a later request found the room. With no other request running the
+/// room is another process's, or an idle model's weights, and nothing here gives it back:
+/// the wait is then [`ROOM_WAIT_ALONE`] at most (a job that is ending, a model being
+/// unloaded). When a wait ends without room, the steps run on the host, that is said
+/// ([`PlanRoom::note`], a line on stderr), and no request of the model waits again until
+/// one of its plans was built: they are tried every [`PlanCache::RETRY`] meanwhile, as
+/// without a wait.
+pub fn set_plan_room_wait(wait: std::time::Duration) {
+    ROOM_WAIT_MS.store(wait.as_millis().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_plan_room_wait`]'s.
+pub fn plan_room_wait() -> std::time::Duration {
+    std::time::Duration::from_millis(ROOM_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How many requests waited for the room of a decode plan in this process, and how many of
+/// those waits ended without it (their steps ran on the host).
+pub fn plan_room_waits() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let t0 = std::time::Instant::now();
+    (ROOM_WAITS[0].load(Relaxed), ROOM_WAITS[1].load(Relaxed))
+}
+
+/// What building a plan came to ([`try_build`]).
+enum Built<T> {
+    Plan(T),
+    /// The model cannot use one, whatever the device's memory.
+    Never,
+    /// No memory for it, this many MB being free, after the idle sessions gave theirs.
+    NoRoom(usize),
+}
+
+/// Builds a decode plan with `build` (its graph over the model's device weights, then the
+/// backend's plan) on a device whose memory other sessions, or another process, may hold. A
+/// build that fails for want of memory ([`alloc_failed`]) has the idle sessions' device
+/// copies freed first ([`make_room`]) and is tried again.
+fn try_build<T>(build: &impl Fn() -> Option<T>) -> Built<T> {
+    use std::sync::atomic::Ordering::Relaxed;
     loop {
         ALLOC_FAILED.with(|f| f.set(None));
         if let Some(p) = build() {
-            if NO_ROOM.swap(usize::MAX, Relaxed) != usize::MAX {
-                eprintln!("[device: room for the decode plan again: decoding on the device]");
-            }
-            return Some(p);
+            return Built::Plan(p);
         }
-        let free = ALLOC_FAILED.with(|f| f.take())?;
+        let Some(free) = ALLOC_FAILED.with(|f| f.take()) else {
+            return Built::Never;
+        };
         if make_room() {
             UPLOADS_HELD.store(0, Relaxed);
             continue;
         }
+        return Built::NoRoom(free);
+    }
+}
+
+/// A plan was built: the process's plans have room again.
+fn told_room() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if NO_ROOM.swap(usize::MAX, Relaxed) != usize::MAX {
+        eprintln!("[device: room for the decode plan again: decoding on the device]");
+    }
+}
+
+/// A plan found no room, `free` MB being free: its steps run on the host, which is said.
+fn told_no_room(free: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    NO_ROOM_COUNT.fetch_add(1, Relaxed);
+    if NO_ROOM.swap(free, Relaxed) == usize::MAX {
+        eprintln!(
+            "[device: no room for the decode plan ({free} MB free): decoding on the host until there is (tried again every {} s)]",
+            PlanCache::RETRY.as_secs()
+        );
+    }
+}
+
+/// Waits, as a request that does not run ([`crate::batch::parked`]: without its model's
+/// turn, shown as waiting for room), until the device may have the room a plan found none
+/// of: an idle session gave its copy, or the build is due again. False when the wait is
+/// over for good: `until` came, or `alone` while no other request of the process runs
+/// ([`ROOM_WAIT_ALONE`]), or the request was cancelled.
+fn await_plan_room(until: std::time::Instant, alone: std::time::Instant) -> bool {
+    let again = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    crate::batch::parked(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let now = std::time::Instant::now();
+            if crate::batch::cancelled() || now >= until || (now >= alone && !crate::batch::others_running_anywhere()) {
+                return false;
+            }
+            if make_room() || std::time::Instant::now() >= again {
+                return true;
+            }
+        }
+    })
+}
+
+/// Builds a plan under `lock` (one build at a time), unless `have` says it is there (or was
+/// found impossible, or without room a moment ago), and gives `keep` what the build came
+/// to. A build without room waits for it first, out of the lock and of the model's turn, up
+/// to [`plan_room_wait`] (a server's; [`set_plan_room_wait`], which see) and is tried again every half
+/// second; `room` counts the request among those waiting meanwhile. Then, or without a
+/// wait, the steps run on the host and that is said: one line on stderr when it begins and
+/// one when a plan is built again, [`plan_no_room`] meanwhile. (It was silent, and for the
+/// engine's life: a reply's bits and speed were the host's whenever another process held
+/// the card as the model's first step came.)
+fn build_waiting<T, R>(
+    lock: &std::sync::Mutex<()>,
+    room: &PlanRoom,
+    have: impl Fn() -> Option<R>,
+    build: impl Fn() -> Option<T>,
+    keep: impl FnOnce(Built<T>) -> R,
+) -> R {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    // (Counted among the model's waiting requests for as long as this one waits.)
+    struct Waits<'a>(&'a PlanRoom, bool);
+    impl Drop for Waits<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.waiting.fetch_sub(1, Relaxed);
+            }
+        }
+    }
+    let mut waits = Waits(room, false);
+    loop {
+        if let Some(r) = have() {
+            return r;
+        }
+        let building = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = have() {
+            return r;
+        }
+        let free = match try_build(&build) {
+            Built::NoRoom(free) => free,
+            b => {
+                if matches!(b, Built::Plan(_)) {
+                    told_room();
+                }
+                return keep(b);
+            }
+        };
         if let Some(wait) = require_room() {
             if t0.elapsed() < wait {
+                drop(building);
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 UPLOADS_HELD.store(0, Relaxed);
                 continue;
             }
             panic!("no room on the device for the decode plan ({free} MB free)");
         }
-        NO_ROOM_COUNT.fetch_add(1, Relaxed);
-        if NO_ROOM.swap(free, Relaxed) == usize::MAX {
-            eprintln!(
-                "[device: no room for the decode plan ({free} MB free): decoding on the host until there is (tried again every {} s)]",
-                PlanCache::RETRY.as_secs()
-            );
+        // A batched step runs other requests' rows and cannot wait; nor does a request wait
+        // again once one waited in vain (another process's card: nothing here frees it).
+        let wait = plan_room_wait();
+        if t0.elapsed() < wait && !room.spent.load(Relaxed) && !crate::batch::in_batch() && !crate::batch::cancelled() {
+            drop(building);
+            if !waits.1 {
+                waits.1 = true;
+                room.waiting.fetch_add(1, Relaxed);
+                if ROOM_WAITS[0].fetch_add(1, Relaxed) == 0 || trace_room() {
+                    eprintln!(
+                        "[device: no room for the decode plan ({free} MB free): the request waits for it, up to {:.0} s]",
+                        wait.as_secs_f64()
+                    );
+                }
+            }
+            if await_plan_room(t0 + wait, t0 + wait.min(ROOM_WAIT_ALONE)) {
+                UPLOADS_HELD.store(0, Relaxed);
+                continue;
+            }
+            // (The lock again, and the build once more: the room may have come just now.)
+            UPLOADS_HELD.store(0, Relaxed);
+            let _building = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(r) = have() {
+                return r;
+            }
+            let b = try_build(&build);
+            match &b {
+                Built::Plan(_) => told_room(),
+                Built::Never => {}
+                Built::NoRoom(free) => {
+                    if !crate::batch::cancelled() {
+                        room.spent.store(true, Relaxed);
+                    }
+                    ROOM_WAITS[1].fetch_add(1, Relaxed);
+                    told_no_room(*free);
+                }
+            }
+            return keep(b);
         }
-        ROOM_MISS.with(|m| m.set(true));
-        return None;
+        told_no_room(free);
+        return keep(Built::NoRoom(free));
+    }
+}
+
+/// `OXINFER_GPU_PLAN_DEBUG`: every wait for a plan's room is said, not the first one only.
+fn trace_room() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some())
+}
+
+/// What a model builds once for itself on the device (a drafter's plans, the engine of a
+/// model that runs whole passes there) and keeps for its life: built by [`RoomCell::get`]
+/// the first time it is asked. A build that finds no memory on the device is not kept as
+/// impossible: it is tried again [`PlanCache::RETRY`] later, after the idle sessions gave
+/// their copies and, on a server, after the request waited for the room
+/// ([`set_plan_room_wait`]), as a [`PlanCache`]'s plans are.
+pub struct RoomCell<T> {
+    cell: std::sync::OnceLock<Option<T>>,
+    lock: std::sync::Mutex<()>,
+    /// When the last build found no room.
+    miss: std::sync::Mutex<Option<std::time::Instant>>,
+    room: std::sync::Arc<PlanRoom>,
+}
+
+impl<T> Default for RoomCell<T> {
+    fn default() -> Self {
+        Self {
+            cell: Default::default(),
+            lock: Default::default(),
+            miss: Default::default(),
+            room: Default::default(),
+        }
+    }
+}
+
+impl<T> RoomCell<T> {
+    /// What was built (`Some(None)`: the model cannot use one), None before that and while
+    /// the device has no room for it.
+    pub fn peek(&self) -> Option<Option<&T>> {
+        self.cell.get().map(Option::as_ref)
+    }
+
+    /// Whether [`Self::get`] would build now: nothing is kept, and the last build without
+    /// room, if any, is [`PlanCache::RETRY`] ago.
+    pub fn due(&self) -> bool {
+        self.cell.get().is_none()
+            && self
+                .miss
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none_or(|t| t.elapsed() >= PlanCache::RETRY)
+    }
+
+    /// Whether the model runs on the host for want of room just now ([`PlanRoom`]).
+    pub fn room(&self) -> std::sync::Arc<PlanRoom> {
+        self.room.clone()
+    }
+
+    /// Keeps `value` as what was built, unless something is kept already.
+    pub fn set(&self, value: Option<T>) {
+        let _ = self.cell.set(value);
+    }
+
+    /// Takes what was built out (the cell is as new).
+    pub fn take(&mut self) -> Option<T> {
+        *self.miss.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
+        self.room.free.store(0, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut self.cell).into_inner().flatten()
+    }
+
+    /// What `build` made, the first time; None when the model cannot use it, and while the
+    /// device has no room for it (see the type).
+    pub fn get(&self, build: impl Fn() -> Option<T>) -> Option<&T> {
+        if let Some(v) = self.cell.get() {
+            return v.as_ref();
+        }
+        let have = || {
+            if self.cell.get().is_some() {
+                return Some(());
+            }
+            let m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
+            m.is_some_and(|t| t.elapsed() < PlanCache::RETRY).then_some(())
+        };
+        build_waiting(&self.lock, &self.room, have, build, |b| {
+            let mut m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
+            match b {
+                Built::NoRoom(free) => {
+                    *m = Some(std::time::Instant::now());
+                    self.room.set(Some(free));
+                }
+                b => {
+                    *m = None;
+                    if matches!(b, Built::Plan(_)) {
+                        self.room.set(None);
+                    }
+                    let _ = self.cell.set(match b {
+                        Built::Plan(p) => Some(p),
+                        _ => None,
+                    });
+                }
+            }
+        });
+        self.cell.get().and_then(Option::as_ref)
     }
 }
 
@@ -1264,8 +1633,15 @@ impl PlanCache {
     /// How long a plan that found no room on the device stays None before it is built again.
     pub const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
+    /// Whether the model's steps run on the host for want of room on the device just now
+    /// (and whether requests wait for that room): what a server tells with the model.
+    pub fn room(&self) -> std::sync::Arc<PlanRoom> {
+        self.3.clone()
+    }
+
     /// The plan for `key`, built by `make` the first time (a failure is remembered too; one
-    /// for want of room on the device, `with_room`, for [`Self::RETRY`]).
+    /// for want of room on the device for [`Self::RETRY`], after the request waited for the
+    /// room where a server has requests wait: [`set_plan_room_wait`]).
     pub fn get(&self, key: u64, make: impl Fn() -> Option<Box<dyn DecodePlan>>) -> Option<std::sync::Arc<dyn DecodePlan>> {
         let built = || -> Option<SharedPlan> {
             let v = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -1293,27 +1669,34 @@ impl PlanCache {
                 }
             }
         };
-        let _building = lock.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(p) = built() {
-            return p;
-        }
-        ROOM_MISS.with(|m| m.set(false));
-        let p: Option<std::sync::Arc<dyn DecodePlan>> = with_room(make).map(std::sync::Arc::from);
-        let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        v.retain(|(k, _)| *k != key);
-        {
-            let mut m = self.2.lock().unwrap_or_else(|p| p.into_inner());
-            m.retain(|(k, _)| *k != key);
-            if p.is_none() && ROOM_MISS.with(|m| m.take()) {
-                m.push((key, std::time::Instant::now()));
+        build_waiting(&lock, &self.3, built, make, |b| {
+            let (p, miss): (SharedPlan, Option<usize>) = match b {
+                Built::Plan(p) => (Some(std::sync::Arc::from(p)), None),
+                Built::Never => (None, None),
+                Built::NoRoom(free) => (None, Some(free)),
+            };
+            let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            v.retain(|(k, _)| *k != key);
+            {
+                let mut m = self.2.lock().unwrap_or_else(|p| p.into_inner());
+                m.retain(|(k, _)| *k != key);
+                if miss.is_some() {
+                    m.push((key, std::time::Instant::now()));
+                }
+                // (The model's state: what the plan asked for last found.)
+                match (miss, &p) {
+                    (Some(free), _) => self.3.set(Some(free)),
+                    (None, Some(_)) => self.3.set(None),
+                    (None, None) => {}
+                }
             }
-        }
-        if key != 0 && v.iter().filter(|(k, _)| *k != 0).count() >= Self::KEEP {
-            let i = v.iter().position(|(k, _)| *k != 0).unwrap();
-            v.remove(i);
-        }
-        v.push((key, p.clone()));
-        p
+            if key != 0 && v.iter().filter(|(k, _)| *k != 0).count() >= Self::KEEP {
+                let i = v.iter().position(|(k, _)| *k != 0).unwrap();
+                v.remove(i);
+            }
+            v.push((key, p.clone()));
+            p
+        })
     }
 }
 

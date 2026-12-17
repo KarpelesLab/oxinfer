@@ -139,6 +139,14 @@ impl Engine {
         self.lm.places_device()
     }
 
+    /// Whether the plans this model decodes with on a device have room there, one state for
+    /// each set of plans it keeps (the model's, its drafter's): shared by the model's
+    /// sessions, and read without the engine ([`crate::gpu::decode::PlanRoom::note`]: what a
+    /// server tells with the model). Empty for the families without such plans.
+    pub fn plan_rooms(&self) -> Vec<Arc<crate::gpu::decode::PlanRoom>> {
+        self.lm.plan_rooms()
+    }
+
     /// Moves the conversation's state from such a device to the host, where it is kept: its
     /// next pass copies it to the device again. True when it held any.
     pub fn release_device(&mut self) -> bool {
@@ -459,22 +467,38 @@ fn release_idle(slots: &[Slot], keep: Option<usize>) -> bool {
     })
 }
 
-/// [`release_idle`] for the copies of KV caches idle sessions hold in a device's own memory
-/// ([`Engine::release_kv_copy`]): the least recently used one is freed. Nothing of the device
-/// is used for it but its memory, so a step of any model may ask
-/// ([`crate::gpu::decode::add_room_hook`]).
-fn release_idle_kv(slots: &[Slot]) -> bool {
-    let mut order: Vec<(u64, usize)> = slots.iter().enumerate().map(|(i, s)| (s.used.load(Ordering::Relaxed), i)).collect();
-    order.sort_unstable();
-    order.into_iter().any(|(_, i)| {
-        let s = &slots[i];
-        // (Not a session a request runs on, nor the caller's own: both are held.)
-        if s.running.load(Ordering::Acquire) {
-            return false;
-        }
-        let Ok(mut e) = s.engine.try_lock() else { return false };
-        e.release_kv_copy()
-    })
+/// The sessions no request runs on, each with the clock of its last use ([`CLOCK`], every
+/// pool's): what a step of any model short of device memory chooses from
+/// ([`crate::gpu::decode::add_idle_hook`]).
+fn idle_sessions(slots: &[Slot]) -> Vec<(u64, usize)> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.running.load(Ordering::Acquire))
+        .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
+        .collect()
+}
+
+/// [`release_idle`] for one idle session, asked by a step of any model: the copy of its KV
+/// caches in a device's own memory is freed ([`Engine::release_kv_copy`]; nothing of the
+/// device is used for it but its memory), or, when the asking thread holds its model's turn
+/// (the device's work is one request's at a time), its state there moves to the host
+/// ([`Engine::release_device`]). True when it held any.
+fn release_idle_session(slots: &[Slot], i: usize) -> bool {
+    let s = &slots[i];
+    // (Not a session a request runs on, nor the caller's own: both are held.)
+    if s.running.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut e) = s.engine.try_lock() else { return false };
+    if e.release_kv_copy() {
+        return true;
+    }
+    let held = crate::batch::holding() && e.release_device();
+    if held {
+        s.bytes.store(e.cache_bytes().unwrap_or(0), Ordering::Relaxed);
+    }
+    held
 }
 
 impl EnginePool {
@@ -517,9 +541,13 @@ impl EnginePool {
             .lm
             .set_room_hook(Box::new(move || idle.upgrade().is_some_and(|s| release_idle(&s, None))));
         // And a step short of device memory for the copy of its session's KV caches (Qwen
-        // and Gemma on a discrete card) has an idle session's copy freed, of any pool.
-        let idle = Arc::downgrade(&slots);
-        crate::gpu::decode::add_room_hook(Box::new(move || idle.upgrade().map(|s| release_idle_kv(&s))));
+        // and Gemma on a discrete card), or for a decode plan, has an idle session's copy
+        // freed: the least recently used of every pool's, since the card is every model's.
+        let (idle, free) = (Arc::downgrade(&slots), Arc::downgrade(&slots));
+        crate::gpu::decode::add_idle_hook(crate::gpu::decode::IdleHook {
+            idle: Box::new(move || idle.upgrade().map(|s| idle_sessions(&s))),
+            free: Box::new(move |i| free.upgrade().is_some_and(|s| release_idle_session(&s, i))),
+        });
         Self {
             tok,
             fmt,

@@ -2061,6 +2061,20 @@ impl Lm {
             _ => return None,
         })
     }
+    /// [`Engine::plan_rooms`].
+    fn plan_rooms(&self) -> Vec<std::sync::Arc<crate::gpu::decode::PlanRoom>> {
+        match self {
+            Lm::Gemma { model, .. } => vec![model.plan_room()],
+            Lm::Qwen { model, .. } => vec![model.plan_room()],
+            Lm::QwenMtp { dec } => vec![dec.model().plan_room(), dec.mtp().plan_room()],
+            Lm::QwenDspark { dec } => std::iter::once(dec.model().plan_room()).chain(dec.draft().plan_rooms()).collect(),
+            Lm::GemmaDspark { dec } => std::iter::once(dec.model().plan_room()).chain(dec.draft().plan_rooms()).collect(),
+            Lm::Nemotron { model, .. } => vec![model.plan_room()],
+            Lm::Inkling2 { model, .. } => vec![model.plan_room()],
+            Lm::Inkling2Dspark { dec } => vec![dec.model().plan_room()],
+            _ => Vec::new(),
+        }
+    }
     /// [`crate::inkling::Inkling2Model::set_room_hook`] (the families without one take none).
     fn set_room_hook(&self, hook: crate::inkling::RoomHook) {
         match self {

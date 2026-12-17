@@ -541,6 +541,11 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
     HELD.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The bytes of every live device session's buffers ([`HELD`]).
+pub(super) fn sessions_bytes() -> usize {
+    held().iter().map(|e| e.cur).sum()
+}
+
 /// A request stopped between two passes for want of room on the device
 /// ([`Engine::await_room`]): it goes on when the room it needs is free.
 struct Waiter {
@@ -1497,7 +1502,12 @@ impl Engine {
         unsafe { e.x.cuMemGetInfo_v2(&mut free, &mut tot) };
         let free = crate::cuda::usable_free(free, tot);
         let arena_bytes = Self::arena_bytes(m);
-        if free < total + arena_bytes + RESERVE {
+        if free < total + arena_bytes + RESERVE || crate::cuda::plan_room_denied() {
+            // (A card that could hold them, were it not for what it holds just now: other
+            // sessions' or another process's. That is told as no room, and tried again.)
+            if total + arena_bytes + RESERVE <= tot {
+                crate::gpu::decode::alloc_failed(free >> 20);
+            }
             debug(&format!(
                 "{:.1} GB of weights and {:.1} GB of activations do not fit in {:.1} GB of free device memory",
                 total as f64 / 1e9,
@@ -1533,21 +1543,42 @@ impl Engine {
         e.max_kv_heads = c.full.kv_heads.max(c.swa.kv_heads);
         e.rank = rank;
         let kfuncs = e.kfuncs.clone();
+        // (What fails from here on with the device short of memory, another process having
+        // taken it meanwhile, is for want of room too.)
+        let short = |e: &Engine| {
+            let (mut free, mut tot) = (0usize, 0usize);
+            unsafe { e.x.cuMemGetInfo_v2(&mut free, &mut tot) };
+            let free = crate::cuda::usable_free(free, tot);
+            if free < arena_bytes + RESERVE {
+                crate::gpu::decode::alloc_failed(free >> 20);
+            }
+        };
         match e.upload_model(m, &kfuncs) {
             Ok(()) => {}
             Err(err) => {
                 debug(&format!("upload: {err}"));
+                short(&e);
                 return None;
             }
         }
-        let arena = e.make_arena(m)?;
+        let Some(arena) = e.make_arena(m) else {
+            short(&e);
+            return None;
+        };
         *e.arena.lock().unwrap() = arena;
         let cw = (CHUNK * h.max(e.max_kv_heads * 128)) * 4;
-        e.conv_scratch = (e.alloc(cw).ok()?, e.alloc(cw).ok()?);
+        let scratch = |e: &Engine, bytes: usize| {
+            let p = e.alloc(bytes).ok();
+            if p.is_none() {
+                short(e);
+            }
+            p
+        };
+        e.conv_scratch = (scratch(&e, cw)?, scratch(&e, cw)?);
         // The largest GEMM input: a chunk of the widest projection input, or the experts' rows.
         let widest = (2 * h).max(e.max_heads * 128).max(mi);
         let pairs = (CHUNK * widest).max(CHUNK * e.k_top * mi) / 2;
-        e.xsplit = (e.alloc(pairs * 4).ok()?, e.alloc(pairs * 4).ok()?, pairs);
+        e.xsplit = (scratch(&e, pairs * 4)?, scratch(&e, pairs * 4)?, pairs);
         debug(&format!(
             "{:.1} GB of weights on the device in {:.1} s ({t_pages:.1} s reading their pages; kinds {kinds:?}, lanes {})",
             total as f64 / 1e9,
@@ -4653,7 +4684,7 @@ mod tests {
             let cfg = super::super::Inkling2Config::load(&model).unwrap();
             let m = Inkling2Model::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
             let dev = device.then(|| Box::new(Engine::new_on(be, &m).expect("no engine for the tiny model")) as Box<dyn DevEngine>);
-            let _ = m.device.set(dev);
+            m.device.set(dev);
             m
         };
         let (mut mc, mut md) = (load(false), load(true));

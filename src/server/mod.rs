@@ -370,6 +370,12 @@ pub struct ServerOptions {
     /// GB. Families whose caches are not measured (see [`crate::engine::Engine::cache_bytes`])
     /// are only evicted under memory pressure.
     pub session_cache: Option<u64>,
+    /// How long a request waits for room on a GPU for its model's decode plan (or the weights
+    /// it reads) before its steps run on the host (key `plan_room_wait`: seconds, default 120;
+    /// 0: no wait). The room is other requests' sessions' as a rule and comes back when they
+    /// end; with no other request running (another process holds the card) the wait is 15 s
+    /// at most. See [`crate::gpu::decode::set_plan_room_wait`].
+    pub plan_room_wait: std::time::Duration,
     /// HTTP worker threads, the most connections served at once (key `workers`, default 32).
     pub workers: usize,
     /// Log one line per request to stderr (key `log`, default on).
@@ -506,6 +512,7 @@ impl Default for ServerOptions {
             workers: 32,
             parallel: DEFAULT_PARALLEL,
             session_cache: crate::engine::default_cache_budget(),
+            plan_room_wait: std::time::Duration::from_secs(120),
             log: true,
             prompt_cache: crate::snapshot::automatic_dir(),
             prompt_cache_gb: None,
@@ -575,6 +582,7 @@ impl ServerOptions {
         "workers",
         "parallel",
         "session_cache_gb",
+        "plan_room_wait",
         "log",
         "prompt_cache",
         "prompt_cache_gb",
@@ -673,6 +681,13 @@ impl ServerOptions {
                         Some((g * 1e9) as u64)
                     }
                 }
+            }
+            "plan_room_wait" => {
+                let s = num(value)?;
+                if !(s >= 0.0 && s.is_finite()) {
+                    bail!("plan_room_wait: expected seconds >= 0, got {value:?}");
+                }
+                self.plan_room_wait = std::time::Duration::from_secs_f64(s);
             }
             "log" => self.log = parse_bool(key, value)?,
             "prompt_cache" => self.prompt_cache = crate::snapshot::cache_option(value),
@@ -1141,6 +1156,7 @@ impl Api {
         models.prompt_cache_gb = opts.prompt_cache_gb;
         models.parallel = opts.parallel;
         models.session_cache = opts.session_cache;
+        crate::gpu::decode::set_plan_room_wait(opts.plan_room_wait);
         let peers = peer::Peers::new(&opts)?;
         let cluster = cluster::Cluster::new(&opts)?;
         let keys = keys::Keys::open(opts.keys_dir.clone())?;
