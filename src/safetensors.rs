@@ -458,9 +458,9 @@ impl SafeTensors {
         Self::open_part(path, in_memory, None)
     }
 
-    /// [`SafeTensors::open`] for a later file of a split GGUF model, whose tensors are named with
-    /// the first file's architecture and layer count (`gguf`).
-    fn open_part(path: &Path, in_memory: bool, gguf: Option<(&str, usize)>) -> Result<Self> {
+    /// [`SafeTensors::open`] for a later file of a split GGUF model, whose tensors are named
+    /// (and, merged ones, split) by the first file's header (`gguf`).
+    fn open_part(path: &Path, in_memory: bool, gguf: Option<&crate::gguf::Header>) -> Result<Self> {
         if let Some(hf) = crate::fsx::host_file(path) {
             let mut n8 = [0u8; 8];
             crate::fsx::read_host(hf, 0, &mut n8)?;
@@ -544,11 +544,11 @@ impl SafeTensors {
         Self::from_header(path, mmap, &head, 8 + n, len)
     }
 
-    fn from_gguf(path: &Path, mmap: Storage, part: Option<(&str, usize)>) -> Result<Self> {
+    fn from_gguf(path: &Path, mmap: Storage, part: Option<&crate::gguf::Header>) -> Result<Self> {
         let h = crate::gguf::parse_header(&mmap[..], mmap.len()).with_context(|| format!("{}", path.display()))?;
         let mut tensors = HashMap::new();
         let named = match part {
-            Some((arch, n_layers)) => crate::gguf::hf_tensors_as(&h, arch, n_layers),
+            Some(first) => crate::gguf::hf_tensors_of(&h, first),
             None => crate::gguf::hf_tensors(&h)?,
         };
         for crate::gguf::HfTensor {
@@ -932,9 +932,9 @@ impl ModelFiles {
             let parts = crate::gguf::split_files(dir)?;
             let mut shards = vec![SafeTensors::open(&parts[0], in_memory)?];
             let h = crate::gguf::header(&parts[0])?;
-            let (arch, n_layers) = (h.arch().to_string(), h.n_layers());
+            let arch = h.arch().to_string();
             for p in &parts[1..] {
-                shards.push(SafeTensors::open_part(p, in_memory, Some((&arch, n_layers)))?);
+                shards.push(SafeTensors::open_part(p, in_memory, Some(&h))?);
             }
             // DeepSeek V4.1 conversions that name the file of their engram tables instead of
             // counting it among their parts: beside the model, or one folder up.
@@ -944,7 +944,7 @@ impl ModelFiles {
                 && let Some(p) = [d.join(f), d.join("..").join(f)].into_iter().find(|p| p.is_file())
                 && !parts.contains(&p)
             {
-                shards.push(SafeTensors::open_part(&p, in_memory, Some((&arch, n_layers)))?);
+                shards.push(SafeTensors::open_part(&p, in_memory, Some(&h))?);
             }
             let mut index = HashMap::new();
             for (i, s) in shards.iter().enumerate() {

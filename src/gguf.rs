@@ -1516,9 +1516,23 @@ fn qwen4exp_merge_rows(h: &Header) -> Option<[usize; 3]> {
 }
 
 /// [`hf_tensors`] for one file of a split model, named with the first file's architecture and
-/// layer count (the other files carry only the `split.*` metadata).
+/// layer count (the other files carry only the `split.*` metadata). Merged Qwen4-Exp weights
+/// are split only when `h` has the metadata to split by: [`hf_tensors_of`] takes it from the
+/// first file.
 pub fn hf_tensors_as(h: &Header, arch: &str, n_layers: usize) -> Vec<HfTensor> {
-    let merge_rows = if arch == "qwen4exp" { qwen4exp_merge_rows(h) } else { None };
+    hf_tensors_named(h, h, arch, n_layers)
+}
+
+/// [`hf_tensors`] for a later file `h` of the split model whose first file's header is `first`:
+/// the tensors named, and llama.cpp's merged Qwen4-Exp weights split, by the first file's
+/// metadata. (ggml-org's Qwen4-35B-A3B files and those made with its recipe keep every tensor
+/// out of the first part.)
+pub fn hf_tensors_of(h: &Header, first: &Header) -> Vec<HfTensor> {
+    hf_tensors_named(h, first, first.arch(), first.n_layers())
+}
+
+fn hf_tensors_named(h: &Header, meta: &Header, arch: &str, n_layers: usize) -> Vec<HfTensor> {
+    let merge_rows = if arch == "qwen4exp" { qwen4exp_merge_rows(meta) } else { None };
     let mut out = Vec::with_capacity(h.tensors.len());
     for t in &h.tensors {
         let Some((name, shape)) = hf_tensor(arch, t, n_layers) else {
@@ -2067,6 +2081,23 @@ mod tests {
         );
         assert_eq!(part[0].name, "model.layers.0.linear_attn.in_proj_qkvz.weight");
         assert_eq!(part[0].shape, vec![64, 64]);
+        // With the first file's metadata (ggml-org's Qwen4 files: a first part of metadata
+        // alone, the tensors in the parts after it), a later part's merged tensors are split
+        // as the first file's are.
+        let later = Header {
+            meta: BTreeMap::new(),
+            tensors: h.tensors.clone(),
+        };
+        let first = Header {
+            meta: h.meta.clone(),
+            tensors: Vec::new(),
+        };
+        let split: Vec<(String, Vec<usize>, usize)> = hf_tensors_of(&later, &first)
+            .into_iter()
+            .map(|t| (t.name, t.shape, t.end - t.start))
+            .collect();
+        let whole: Vec<(String, Vec<usize>, usize)> = got.iter().map(|g| (g.0.clone(), g.1.clone(), g.3 - g.2)).collect();
+        assert_eq!(split, whole);
     }
 
     /// The `qwen4` pre-tokenizer (unsloth's Qwen4 files) is Qwen3.5's split with whole words kept

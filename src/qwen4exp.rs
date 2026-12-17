@@ -445,11 +445,12 @@ impl<'a> Exp<'a> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("{prefix}layers.{l}.");
-            // llama.cpp's merged weights are split again when the file is read (`crate::gguf`);
-            // left whole only in a later part of a split model, which has no metadata to split by.
+            // llama.cpp's merged weights are split again when the file is read (`crate::gguf`,
+            // a later part of a split model by its first file's metadata); left whole only
+            // when that metadata lacks the sizes to split by.
             if ld.has(&format!("{lp}attn_hyper_connection.down_inject.weight")) || ld.has(&format!("{lp}linear_attn.in_proj_qkvz.weight")) {
                 bail!(
-                    "merged Qwen4-Exp weights (hc_*_down_inject, attn_qkv_gate) outside the first file of a split GGUF are not supported"
+                    "merged Qwen4-Exp weights (hc_*_down_inject, attn_qkv_gate) in a GGUF file whose metadata does not give the sizes to split them by"
                 );
             }
             let indexer = if cfg.is_full(l) {
