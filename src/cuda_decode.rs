@@ -515,7 +515,7 @@ enum COp {
         /// else null).
         fr: F,
         /// The tensor-core kernel over the whole step (`dfattn_D`: fast prefill plans, head
-        /// dimensions 64, 128 and 256; else null).
+        /// dimensions 64, 128, 256 and 512; else null).
         fa: F,
         /// Its variant with the group's heads in one block and streamed tiles (`dfattn2_D`;
         /// null with `fa`), taken for steps over at least `fa2_from` positions.
@@ -1684,6 +1684,16 @@ fn fattn2_from(hd: usize) -> usize {
     }
 }
 
+/// Whether fast prefill plans run attention of head dimension 512 on the tensor cores
+/// (`dfattn_512`, `dfattnx_512`: Gemma 4 26B-A4B's five global layers, which read the whole
+/// prompt). `OXINFER_CUDA_FATTN_512=0`: the f32 kernel of the multi-token plans, `PF_ATTN`
+/// tokens a launch, as before (8,000 tokens then take 15.6 s on a DGX Spark, 12.7 s of them
+/// in these five layers).
+fn fattn_512() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_FATTN_512").map_or(true, |v| v != "0"))
+}
+
 /// Whether fast prefill plans run QSA's attention (`Op::AttendSel`) on the tensor cores: the
 /// causal `dfattn_D` while every token selects all blocks, else `dfattns_D` over each token's
 /// blocks (f16 keys, values and probabilities, as the dense prefill attention). With
@@ -2476,8 +2486,11 @@ impl CudaBackend {
                             } else {
                                 std::ptr::null_mut()
                             },
-                            fa: if (fast_attn || split_attn) && matches!(hd, 64 | 128 | 256) {
-                                self.func(&format!("{fa_name}_{hd}"))?
+                            fa: if (fast_attn || split_attn) && (matches!(hd, 64 | 128 | 256) || (hd == 512 && fattn_512())) {
+                                let f = self.func(&format!("{fa_name}_{hd}"))?;
+                                // (Head dimension 512: its tiles are dynamic shared memory.)
+                                let shm = crate::cuda::dfattn_shmem(hd) as std::ffi::c_int;
+                                (shm == 0 || unsafe { self.cu.cuFuncSetAttribute(f, 8, shm) } == 0).then_some(f)?
                             } else {
                                 std::ptr::null_mut()
                             },
@@ -4839,6 +4852,14 @@ impl CudaPlan<'_> {
                         256,
                         crate::cuda::dfattn2_shmem(hd as usize),
                         &mut args![qa, m.k, m.v, oa, ga, sp, p, tt, qs, os, gs, hb],
+                    )
+                } else if crate::cuda::dfattn_shmem(hd as usize) != 0 {
+                    be.launch_shm(
+                        fa,
+                        (tt.div_ceil(64), p.nh, 1),
+                        128,
+                        crate::cuda::dfattn_shmem(hd as usize),
+                        &mut args![qa, m.k, m.v, oa, ga, sp, p, tt, qs, os, gs],
                     )
                 } else {
                     // 64 queries of a head per block.

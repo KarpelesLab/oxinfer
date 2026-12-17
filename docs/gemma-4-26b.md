@@ -315,7 +315,10 @@ because the fast prompt itself slows down: 1.39 s for 2,000 tokens, 9.1 s for 6,
 s for 8,000, where the matmuls at the rate of a 500-token prompt would take 4.1 s. The rest
 grows with the square of the length (the attention over the whole prompt); it was not
 attributed further, and Qwen4-35B-A3B on the same machine reads 8,000 tokens at the rate of
-1,000 ([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)).
+1,000 ([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)). (It has been since: the
+five global layers ran their attention on the float kernel, and no longer do. The fast
+prompt reads 8,000 tokens in 3.1 s now and the shares of this table are those of
+[the next section](#cuda-the-global-layers-attention-on-the-tensor-cores-december-17).)
 
 So the precise prompt is within the 10 to 15% a default may cost from about 3,500 tokens and
 over it below, where most prompts are. It was not made the default by length, for two
@@ -351,3 +354,72 @@ a prompt fed in passes of 8 tokens on the int8 sweeps is exact by construction a
 157 tok/s, an eighth of the precise prompt
 ([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)). Not measured here: a discrete
 card, where the shares may differ.
+
+### CUDA: the global layers' attention on the tensor cores (December 17)
+
+Why the fast prompt slowed down with length. `OXINFER_CUDA_DECODE_TRACE=2` on the same DGX
+Spark and file, an 8,000-token prompt (four passes of up to 2,048 tokens), ms per pass:
+
+| pass (tokens before it) | attention, 30 layers | routed experts | dense matmuls | all the rest | the pass |
+|---|---:|---:|---:|---:|---:|
+| 2,048 (0) | 780 | 309 | 169 | 121 | 1,379 |
+| 2,048 (2,048) | 2,362 to 2,525 | 309 to 345 | 166 to 169 | 121 | 2,942 to 3,145 |
+| 2,048 (4,096) | 4,197 to 4,473 | 311 to 643 | 167 to 210 | 121 | 4,782 to 5,435 |
+| 1,856 (6,144) | 5,247 to 5,269 | 348 to 501 | 175 to 191 | 98 | 5,868 to 6,044 |
+
+Nothing but the attention grows: no cache is uploaded again (`KV caches up` is one copy of
+0.13 s for the prompt's 8,192 positions, 1 us on the later passes), nothing falls back to the
+host, the passes do not read one another's tokens again. And of the attention it is the five
+global layers. The 25 sliding layers (8 KV heads of 256, a 1,024-token window) ran on the
+tensor cores (`dfattnx_256`: under 2 ms a layer and pass, whatever the position). The global
+layers have 2 KV heads of 512, and the tensor-core kernel existed for head dimensions 64,
+128 and 256 only: they took the float kernel of the multi-token plans (`dattnt`, 8 tokens a
+launch), 0.15 s a layer on the first pass and 1.05 s on the last, where every one of 1,856
+tokens reads 8,000 keys of 512 floats.
+
+`dfattn_512` and `dfattnx_512` are that kernel at head dimension 512 (key tiles of 16, their
+f16 copies in dynamic shared memory: up to 67 KB a block, past the 48 KB a block has without
+asking). The same pass's attention is 52, 106, 178 and 259 to 290 ms (all 30 layers), and
+the prompt, `parity_bench`, best of 3, tok/s:
+
+| prompt tokens | the fast prompt, before | after | `--prefill-gemm exact`, before | after | what the precise prompt costs now |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 974 | 1,009 | 655 to 660 | 675 | 33% |
+| 250 | 1,638 to 1,643 | 1,774 | 1,157 to 1,171 | 1,238 | 30% |
+| 500 | 1,956 to 1,966 | 2,403 | 1,399 to 1,401 | 1,608 | 33% |
+| 1,000 | 1,832 to 1,836 | 2,789 | 1,387 to 1,402 | 1,852 | 34% |
+| 2,000 | 1,427 to 1,438 | 2,924 | 1,163 to 1,169 | 1,912 | 35% |
+| 3,000 | 1,113 to 1,115 | 2,789 | 936 to 939 | 1,795 | 36% |
+| 4,000 | 917 | 2,845 | 796 to 799 | 1,797 | 37% |
+| 6,000 | 652 to 657 | 2,679 | 589 | 1,671 | 38% |
+| 8,000 | 514 | **2,595** | 454 to 471 | 1,575 | 39% |
+
+("Before" at 2,000 to 8,000 was measured again on the new build with
+`OXINFER_CUDA_FATTN_512=0`: 1,427 / 917 / 653 / 515, the figures of the section above.) An
+8,000-token prompt takes 3.1 s in place of 15.6 s, a 2,000-token one 0.68 s in place of
+1.40 s, and the model reads 8,000 tokens at 89% of its rate at 2,000. On the same machine
+Qwen4-35B-A3B UD-Q4_K_M reads 2,000 tokens at 2,376 tok/s and 8,000 at 2,235 (94%), and the
+dense Qwen3.8-27B UD-Q4_K_M at 826 and 801 (97%). The precise prompt gained as much (its
+attention is the same kernel) and so costs 30 to 39% of the prompt speed at every length now,
+no longer a tenth at the long ones: that the cost fell to 8 to 16% from 3,000 tokens was the
+slow attention's doing, and there is no length left at which the precise prompt would fit a
+default.
+
+What it changes in the values: the global layers' keys, values and probabilities are two f16
+halves now, as the sliding layers' were, in place of f32. `pf_check`, 48 greedy tokens after
+the first N tokens of `docs/server.md`, CUDA against the CPU:
+
+| tokens | before: tokens that are the CPU's, KL at the first step | after | `--prefill-gemm exact` |
+|---:|---|---|---|
+| 700 | 2 of 48, 2.9e-3 | 48 of 48, 5.1e-5 | 48 of 48, 1.7e-10 |
+| 3,000 | 48 of 48, 1.3e-2 | 48 of 48, 4.1e-3 | 48 of 48, 1.4e-7 |
+| 6,000 | 48 of 48, 8.3e-4 | 48 of 48, 8.2e-4 | 48 of 48, 6.1e-7 |
+
+No further from the CPU than before on these three (the fast prompt's distance is the int8
+plane and the f16 GEMMs, not the attention). `cuda::tests::prefill_flash_attention_matches_definition`
+runs both kernels at 512 against the f64 definition (windows, gates, grouped heads, a partial
+last tile). `OXINFER_CUDA_FATTN_512=0` keeps the float kernel. On an RTX 5080 the kernel
+alone (`cuda::tests::fattn_bench`, 2,048 queries of 8 heads over 2 KV heads of 512):
+`dfattnx_512` 4.0 ms after no position and 26.4 ms after 6,144, `dfattn_512` 1.8 and 12.0
+ms. Not run: the whole model on a discrete card (14.6 GB of weights on a 16 GB card with
+another process on it), and Metal, whose kernels are other ones.

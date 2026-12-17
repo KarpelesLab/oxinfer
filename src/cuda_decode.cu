@@ -2038,8 +2038,8 @@ extern "C" __global__ void dguard_t(const float* x, unsigned int n, unsigned int
 // ---- Prefill attention on the tensor cores (`dfattn_D`, prefill plans' fast path): the step's
 // queries (tokens j at positions sp[4 j], consecutive) attend causally over a cache (rows of
 // nkv * D floats, keys at their positions; the last `window` only, if set). A 128-thread block
-// takes 64 queries of one head, a warp 16 of them; key tiles of 64 (32 at head dimension 256:
-// the tiles' shared memory) go to shared memory as f16 (keys and values), the scores Q K^T and the products P V are f16 MMAs with f32 sums, and the
+// takes 64 queries of one head, a warp 16 of them; key tiles of 64 (32 at head dimension 256,
+// 16 at 512: the tiles' shared memory) go to shared memory as f16 (keys and values), the scores Q K^T and the products P V are f16 MMAs with f32 sums, and the
 // softmax runs online in f32 (scores scaled by p.scale before the queries are rounded to f16).
 // Out of the step's t tokens, query rows past t are skipped. `gate`: out *= sigmoid(gate[h
 // g_stride + i]) as in dattn. Rows of q / out / gate are qs / os / gs floats apart.
@@ -2087,8 +2087,14 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
     constexpr unsigned int LD = D + 8; // halves per shared row (ldmatrix rows on distinct banks)
     constexpr int NP = SPLIT ? 2 : 1;  // the halves of an operand
     constexpr unsigned int LO = KT * LD; // where the lo halves of a tile start
-    __shared__ __align__(16) unsigned short Ks[NP * KT * LD];
-    __shared__ __align__(16) unsigned short Vs[NP * KT * LD];
+    // (Head dimension 512: the tiles are past the 48 KB a block has without asking, and come
+    // from dynamic shared memory, `dfattn_shmem` in `cuda.rs`.)
+    constexpr bool DYN = D > 256;
+    __shared__ __align__(16) unsigned short KsS[DYN ? 8 : NP * KT * LD];
+    __shared__ __align__(16) unsigned short VsS[DYN ? 8 : NP * KT * LD];
+    extern __shared__ __align__(16) unsigned short fa_dyn[];
+    unsigned short* Ks = DYN ? fa_dyn : KsS;
+    unsigned short* Vs = DYN ? fa_dyn + NP * KT * LD : VsS;
     unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
     unsigned int h = blockIdx.y, kvh = h / (p.nh / p.nkv);
     unsigned int j0 = blockIdx.x * FA_Q;
@@ -2276,13 +2282,13 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
 extern "C" __global__ void __launch_bounds__(128) dfattn_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                              unsigned int gs) { dfattn_body<D, KT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
-DFATTN(64, 64) DFATTN(128, 64) DFATTN(256, 32)
+DFATTN(64, 64) DFATTN(128, 64) DFATTN(256, 32) DFATTN(512, 16)
 // (`fax_kt` in `cuda_decode.rs`: the split kernels' key tiles.)
 #define DFATTNX(D, KT) \
 extern "C" __global__ void __launch_bounds__(128) dfattnx_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
                                                               const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                               unsigned int gs) { dfattn_body<D, KT, false, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
-DFATTNX(64, 64) DFATTNX(128, 32) DFATTNX(256, 16)
+DFATTNX(64, 64) DFATTNX(128, 32) DFATTNX(256, 16) DFATTNX(512, 16)
 // QSA's sparse attention over a step's tokens on the tensor cores (`Op::AttendSel`, fast prefill
 // plans): `dfattn_D` with each row's blocks from `dqsa_mask_t`.
 #define DFATTNS(D, KT) \

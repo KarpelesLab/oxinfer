@@ -2876,6 +2876,13 @@ pub(crate) const fn dfattn2_shmem(d: usize) -> u32 {
     (2 * 64 * d * 4 + 2 * 64 * (d + 8) * 2) as u32
 }
 
+/// Dynamic shared memory of `dfattn_D` and `dfattnx_D` (`DYN` in `dfattn_body`): none up to
+/// head dimension 256; at 512 the f16 tiles of 16 keys and values, twice for the split
+/// kernel's two halves (the plain one uses half of it).
+pub(crate) const fn dfattn_shmem(d: usize) -> u32 {
+    if d > 256 { (2 * 2 * 16 * (d + 8) * 2) as u32 } else { 0 }
+}
+
 /// `dfattn2`'s heads per block: the largest of 8, 4, 2, 1 dividing the GQA group (`nh / nkv`).
 pub(crate) fn dfattn2_heads(nh: usize, nkv: usize) -> u32 {
     let g = nh / nkv.max(1);
@@ -4770,6 +4777,8 @@ mod tests {
                 let hb = dfattn2_heads(nh, nkv);
                 if two {
                     assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn2_shmem(d) as c_int) }, 0);
+                } else if dfattn_shmem(d) != 0 {
+                    assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn_shmem(d) as c_int) }, 0);
                 }
                 let mut args = [
                     &dq as *const _ as *mut c_void,
@@ -4793,6 +4802,9 @@ mod tests {
                         assert!(if two {
                             let grid = ((t as u32).div_ceil(128 / hb), nh as u32 / hb, 1);
                             be.launch_shm(f, grid, 256, dfattn2_shmem(d), &mut args)
+                        } else if dfattn_shmem(d) != 0 {
+                            let grid = ((t as u32).div_ceil(64), nh as u32, 1);
+                            be.launch_shm(f, grid, 128, dfattn_shmem(d), &mut args[..11])
                         } else {
                             be.launch(f, ((t as u32).div_ceil(64), nh as u32), 128, &mut args[..11])
                         });
@@ -5004,6 +5016,10 @@ mod tests {
             ("dfattn", 128, 4, 2),
             ("dfattn", 256, 4, 2),
             ("dfattn", 256, 8, 2),
+            ("dfattn", 512, 4, 2),
+            ("dfattn", 512, 8, 2),
+            ("dfattnx", 256, 4, 2),
+            ("dfattnx", 512, 8, 2),
             ("dfattn2", 64, 4, 2),
             ("dfattn2", 128, 4, 2),
             ("dfattn2", 128, 4, 1),
@@ -5059,6 +5075,10 @@ mod tests {
                 assert!(if two {
                     let grid = ((t as u32).div_ceil(128 / hb), nh as u32 / hb, 1);
                     be.launch_shm(f, grid, 256, dfattn2_shmem(d), &mut args)
+                } else if dfattn_shmem(d) != 0 {
+                    assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn_shmem(d) as c_int) }, 0);
+                    let grid = ((t as u32).div_ceil(64), nh as u32, 1);
+                    be.launch_shm(f, grid, 128, dfattn_shmem(d), &mut args[..11])
                 } else {
                     be.launch(f, ((t as u32).div_ceil(64), nh as u32), 128, &mut args[..11])
                 });
