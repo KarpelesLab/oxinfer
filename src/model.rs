@@ -2135,6 +2135,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The device state of GPU decoding (the KV cache copies).
+    pub(crate) fn gpu_slot(&mut self) -> &mut crate::gpu::decode::Slot {
+        &mut self.gpu
+    }
+
     /// Bytes of memory its caches hold (host and device copies).
     pub fn cache_bytes(&self) -> usize {
         self.caches.iter().flatten().map(LayerCache::heap_bytes).sum::<usize>() + self.gpu.bytes()

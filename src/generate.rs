@@ -204,6 +204,10 @@ pub enum Chain {
 
 impl TextLm for Model<'_> {
     type Sess = Session;
+    fn await_room(&self, sess: &mut Session, tokens: usize) -> bool {
+        let pos = sess.pos + tokens;
+        sess.gpu_slot().kv_grows(pos)
+    }
     fn new_session(&self) -> Session {
         Model::new_session(self)
     }
@@ -250,6 +254,9 @@ impl TextLm for Model<'_> {
 
 impl TextLm for QwenModel<'_> {
     type Sess = QwenSession;
+    fn await_room(&self, sess: &mut QwenSession, tokens: usize) -> bool {
+        sess.gpu.kv_grows(self.session_len(sess) + tokens)
+    }
     fn new_session(&self) -> QwenSession {
         QwenModel::new_session(self)
     }

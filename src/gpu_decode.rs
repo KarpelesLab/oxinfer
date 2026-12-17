@@ -995,6 +995,62 @@ impl Slot {
     }
 }
 
+impl Slot {
+    /// Whether the device copy of the session's KV caches must be made, or made anew, larger,
+    /// to hold `pos` positions (a discrete CUDA card, where the copy is memory of its own;
+    /// false elsewhere and for a session that never ran on the device).
+    pub fn kv_grows(&self, _pos: usize) -> bool {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if let Some(s) = &self.0 {
+            return crate::cuda::slot_kv_grows(&**s, _pos);
+        }
+        false
+    }
+
+    /// Frees the device copy of the session's KV caches (a discrete CUDA card): the host
+    /// holds them, and the session's next step copies them to the device again. The bytes
+    /// freed (0: it held none, or the device keeps none of its own).
+    pub fn release_kv(&mut self) -> usize {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if let Some(s) = &mut self.0 {
+            return crate::cuda::slot_release_kv(&mut **s);
+        }
+        0
+    }
+}
+
+/// [`add_room_hook`].
+pub type RoomHook = Box<dyn Fn() -> Option<bool> + Send + Sync>;
+
+static ROOM_HOOKS: std::sync::Mutex<Vec<RoomHook>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds what a step short of device memory for a session's KV copy asks for room
+/// ([`make_room`]): `hook` frees the device copy of an idle session ([`Slot::release_kv`]) and
+/// returns `Some(true)`, `Some(false)` when it has none to free, None when what it stood for
+/// is gone (it is then forgotten). An [`crate::engine::EnginePool`] adds one for its sessions.
+pub fn add_room_hook(hook: RoomHook) {
+    ROOM_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).push(hook);
+}
+
+/// Asks the hooks ([`add_room_hook`]) to free an idle session's device copy: true when one did.
+pub fn make_room() -> bool {
+    let mut hooks = ROOM_HOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut freed = false;
+    hooks.retain(|h| {
+        if freed {
+            return true;
+        }
+        match h() {
+            Some(f) => {
+                freed = f;
+                true
+            }
+            None => false,
+        }
+    });
+    freed
+}
+
 impl Clone for Slot {
     fn clone(&self) -> Self {
         Slot(None)

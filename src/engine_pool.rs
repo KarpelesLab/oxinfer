@@ -144,6 +144,15 @@ impl Engine {
         self.lm.release_device()
     }
 
+    /// Frees the copy of the conversation's KV caches in a device's own memory, where a
+    /// session has one beside the host's caches (Qwen and Gemma on a discrete CUDA card): the
+    /// conversation is kept, and its next step copies the caches to the device again. True
+    /// when it held one. What an idle session of an [`EnginePool`] gives when a step of
+    /// another finds the device full.
+    pub fn release_kv_copy(&mut self) -> bool {
+        self.lm.release_kv_copy()
+    }
+
     /// Lets go of the conversation's caches (as [`Engine::reset`]) to free their memory, after
     /// storing the conversation in the prompt cache ([`EngineOptions::prompt_cache`]) when one
     /// is set and it is not there yet, so that the next request continuing it restores it from
@@ -449,6 +458,28 @@ fn release_idle(slots: &[Slot], keep: Option<usize>) -> bool {
     })
 }
 
+/// [`release_idle`] for the copies of KV caches idle sessions hold in a device's own memory
+/// ([`Engine::release_kv_copy`]): the least recently used one is freed. Nothing of the device
+/// is used for it but its memory, so a step of any model may ask
+/// ([`crate::gpu::decode::add_room_hook`]).
+fn release_idle_kv(slots: &[Slot]) -> bool {
+    let mut order: Vec<(u64, usize)> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
+        .collect();
+    order.sort_unstable();
+    order.into_iter().any(|(_, i)| {
+        let s = &slots[i];
+        // (Not a session a request runs on, nor the caller's own: both are held.)
+        if s.running.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut e) = s.engine.try_lock() else { return false };
+        e.release_kv_copy()
+    })
+}
+
 impl EnginePool {
     /// A pool of `slots` sessions: `engine` and `slots - 1` forks of it ([`Engine::fork`]; fewer
     /// when the engine cannot fork, which [`EnginePool::len`] tells), their requests scheduled with
@@ -488,6 +519,10 @@ impl EnginePool {
         lock(&slots[0].engine)
             .lm
             .set_room_hook(Box::new(move || idle.upgrade().is_some_and(|s| release_idle(&s, None))));
+        // And a step short of device memory for the copy of its session's KV caches (Qwen
+        // and Gemma on a discrete card) has an idle session's copy freed, of any pool.
+        let idle = Arc::downgrade(&slots);
+        crate::gpu::decode::add_room_hook(Box::new(move || idle.upgrade().map(|s| release_idle_kv(&s))));
         Self {
             tok,
             fmt,

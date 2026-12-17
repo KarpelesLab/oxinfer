@@ -1471,6 +1471,8 @@ struct CudaSlot {
     /// The one device buffer every mirror's keys and values live in (all layers grow together:
     /// one allocation and one free per growth, not two per layer).
     kv_arena: u64,
+    /// Its size.
+    kv_bytes: usize,
     states: Vec<(u64, usize)>,
     states_valid: bool,
     /// Multi-token plans: the recurrent states from before the last step, on the device
@@ -1492,7 +1494,83 @@ struct CudaSlot {
 }
 unsafe impl Send for CudaSlot {}
 
+/// [`crate::gpu::decode::Slot::kv_grows`].
+pub(super) fn slot_kv_grows(s: &(dyn std::any::Any + Send + Sync), pos: usize) -> bool {
+    // (A session whose copy was freed, or never fit, has it made by a step of its own too.)
+    s.downcast_ref::<CudaSlot>()
+        .is_some_and(|m| !m.kv.is_empty() && (m.kv_arena == 0 || m.kv.iter().any(|k| k.cap < pos)))
+}
+
+/// The bytes of every session's device copy of its KV caches now.
+pub(super) fn kv_copies_bytes() -> usize {
+    KV_HELD.load(Ordering::Relaxed)
+}
+
+/// [`crate::gpu::decode::Slot::release_kv`].
+pub(super) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usize {
+    s.downcast_mut::<CudaSlot>().map_or(0, CudaSlot::release_kv)
+}
+
+/// What a discrete card keeps free beside a session's new KV copy for a step to wait for no
+/// more ([`CudaPlan::await_kv_room`]): the other sessions' steps make buffers too.
+const KV_MARGIN: usize = 256 << 20;
+
+/// Sessions' KV copies freed to make room for another's ([`CudaSlot::release_kv`]), and the
+/// lone steps that waited for such room ([`CudaPlan::await_kv_room`]), in this process.
+static KV_RELEASED: AtomicU64 = AtomicU64::new(0);
+static KV_WAITS: AtomicU64 = AtomicU64::new(0);
+/// The bytes of every session's KV copy now ([`CudaSlot::kv_bytes`]).
+static KV_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The bytes of the first KV copy made (0: none yet).
+static KV_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `OXINFER_CUDA_KV_BUDGET=BYTES` (tests): a card with that much for its sessions' KV copies
+/// in all; `Nx`: N times the first copy made (no limit until one was).
+fn kv_budget() -> Option<usize> {
+    static B: std::sync::OnceLock<Option<(f64, bool)>> = std::sync::OnceLock::new();
+    let (n, first) = (*B.get_or_init(|| {
+        let v = std::env::var("OXINFER_CUDA_KV_BUDGET").ok()?;
+        match v.strip_suffix('x') {
+            Some(f) => Some((f.parse().ok()?, true)),
+            None => Some((v.parse().ok()?, false)),
+        }
+    }))?;
+    if !first {
+        return Some(n as usize);
+    }
+    match KV_FIRST.load(Ordering::Relaxed) {
+        0 => None,
+        f => Some((n * f as f64) as usize),
+    }
+}
+
+/// How many times a session's device copy of its KV caches was freed to make room for
+/// another session's, and how many steps waited for such room, in this process.
+pub(super) fn kv_room_counts() -> (u64, u64) {
+    (KV_RELEASED.load(Ordering::Relaxed), KV_WAITS.load(Ordering::Relaxed))
+}
+
 impl CudaSlot {
+    /// Frees the device copy of the KV caches (the host holds them; the next step makes the
+    /// copy again, [`CudaPlan::sync_kv`]): the bytes freed. The recurrent states' buffers stay.
+    fn release_kv(&mut self) -> usize {
+        if self.kv_arena == 0 || unsafe { self.cu.cuCtxSetCurrent(self.ctx) } != 0 {
+            return 0;
+        }
+        let bytes = self.kv_bytes;
+        unsafe { self.cu.cuMemFree_v2(self.kv_arena) };
+        KV_HELD.fetch_sub(bytes, Ordering::Relaxed);
+        self.kv_arena = 0;
+        self.kv_bytes = 0;
+        for m in &mut self.kv {
+            (m.k, m.v, m.cap, m.synced) = (0, 0, 0, 0);
+        }
+        KV_RELEASED.fetch_add(1, Ordering::Relaxed);
+        debug(&format!("a session's KV copies freed ({} MB)", bytes >> 20));
+        bytes.max(1)
+    }
+
     /// Where the kernels find recurrent state `i`: the host's copy during a step on it in place,
     /// else the device's.
     fn state(&self, i: usize) -> u64 {
@@ -1517,6 +1595,7 @@ impl Drop for CudaSlot {
             }
             if self.kv_arena != 0 {
                 self.cu.cuMemFree_v2(self.kv_arena);
+                KV_HELD.fetch_sub(self.kv_bytes, Ordering::Relaxed);
             }
             for &p in self.states.iter().map(|(p, _)| p).chain(&self.snap) {
                 if p != 0 {
@@ -3481,13 +3560,26 @@ impl CudaPlan<'_> {
                 let bytes = 2 * sizes.iter().sum::<usize>();
                 (sizes, bytes)
             };
+            // (Tests: a card with `kv_budget` for the copies.)
+            let alloc = |bytes: usize| {
+                if kv_budget().is_some_and(|b| KV_HELD.load(Ordering::Relaxed) + bytes > b) {
+                    return None;
+                }
+                self.be.alloc_zeroed(bytes)
+            };
             let mut cap = room;
             let (mut sizes, mut bytes) = size_of(cap);
-            let mut arena = self.be.alloc_zeroed(bytes);
+            let mut arena = alloc(bytes);
             if arena.is_none() && cap > least {
                 cap = least;
                 (sizes, bytes) = size_of(cap);
-                arena = self.be.alloc_zeroed(bytes);
+                arena = alloc(bytes);
+            }
+            // No memory for it: the copies idle sessions hold go first (the host has their
+            // caches; `gpu::decode::add_room_hook`). Before, the step ran on the CPU, and
+            // every step after it while the idle sessions kept theirs.
+            while arena.is_none() && crate::gpu::decode::make_room() {
+                arena = alloc(bytes);
             }
             let Some(arena) = arena else {
                 debug(&format!("no VRAM for the KV caches ({} MB)", bytes >> 20));
@@ -3511,8 +3603,12 @@ impl CudaPlan<'_> {
             }
             if slot.kv_arena != 0 {
                 unsafe { cu.cuMemFree_v2(slot.kv_arena) };
+                KV_HELD.fetch_sub(slot.kv_bytes, Ordering::Relaxed);
             }
+            KV_HELD.fetch_add(bytes, Ordering::Relaxed);
+            let _ = KV_FIRST.compare_exchange(0, bytes, Ordering::Relaxed, Ordering::Relaxed);
             slot.kv_arena = arena;
+            slot.kv_bytes = bytes;
         }
         for (i, (m, c)) in slot.kv.iter_mut().zip(kv.iter_mut()).enumerate() {
             let row = self.kv[i].0 * self.kv[i].1;
@@ -3566,6 +3662,7 @@ impl CudaPlan<'_> {
                     })
                     .collect(),
                 kv_arena: 0,
+                kv_bytes: 0,
                 states: Vec::new(),
                 states_valid: false,
                 snap: Vec::new(),
@@ -6210,6 +6307,77 @@ impl CudaPlan<'_> {
 }
 
 impl CudaPlan<'_> {
+    /// Before a step of the request's own (not a row of a batched one) takes the plan: when
+    /// the session's KV copy must be made anew to hold `pos + t` positions and a discrete
+    /// card has no memory for it, the copies of idle sessions are freed
+    /// ([`crate::gpu::decode::make_room`]); and when that is not enough while other requests
+    /// run on the model, this one lets go of its own copy and waits for memory, out of the
+    /// model's turn ([`crate::batch::parked`]), instead of running the step, and every step
+    /// after it, on the CPU (8 requests with prompts of 15k tokens on Qwen3.5-4B on a 16 GB
+    /// card: the prompts read at 64 tok/s and answered at 16 tok/s; docs/server.md). With no
+    /// other request running nothing would end the wait: the step goes on, on the CPU when the
+    /// memory is still not there, as before.
+    fn await_kv_room(&self, slot: &mut Slot, pos: usize, t: usize) {
+        if super::integrated() || crate::batch::in_batch() {
+            return;
+        }
+        let ms = slot
+            .0
+            .as_mut()
+            .and_then(|b| b.downcast_mut::<CudaSlot>())
+            .filter(|m| m.layout == self.layout);
+        if ms.as_ref().is_some_and(|m| m.kv_arena != 0 && m.kv.iter().all(|k| k.cap >= pos + t)) {
+            return;
+        }
+        let mut ms = ms;
+        let least = (pos + t).next_power_of_two().max(256);
+        let bytes = 2 * self.kv.iter().map(|&(n, hd)| (least * n * hd * 4).next_multiple_of(256)).sum::<usize>();
+        let cu = &self.be.cu;
+        // (The old copy is held until the new one has its rows: both at once.)
+        let fits = || {
+            let free = match kv_budget() {
+                Some(b) => b.saturating_sub(KV_HELD.load(Ordering::Relaxed)) + KV_MARGIN,
+                None => {
+                    let (mut free, mut all) = (0usize, 0usize);
+                    unsafe { cu.cuMemGetInfo_v2(&mut free, &mut all) };
+                    super::usable_free(free, all)
+                }
+            };
+            free >= bytes + KV_MARGIN
+        };
+        while !fits() {
+            if crate::gpu::decode::make_room() {
+                continue;
+            }
+            if !crate::batch::others_running() || crate::batch::cancelled() {
+                return;
+            }
+            if let Some(m) = ms.as_deref_mut()
+                && m.release_kv() > 0
+            {
+                continue;
+            }
+            KV_WAITS.fetch_add(1, Ordering::Relaxed);
+            debug(&format!("a step waits for {} kB for its KV copies", bytes >> 10));
+            // Without the model's turn and as a request that is not running, until the
+            // memory is there, an idle session can give it, or no other request runs.
+            crate::batch::parked(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if fits() || !crate::batch::others_running() || crate::batch::cancelled() {
+                        return;
+                    }
+                    if crate::gpu::decode::make_room() {
+                        return;
+                    }
+                }
+            });
+            if !self.be.bind() {
+                return;
+            }
+        }
+    }
+
     /// [`DecodePlan::step`], but for the end of a step on the host's states in place.
     fn step_at(&self, slot: &mut Slot, s: Step) -> bool {
         let be = self.be;
@@ -6232,6 +6400,7 @@ impl CudaPlan<'_> {
             debug("step: inputs do not match the plan");
             return false;
         }
+        self.await_kv_room(slot, s.pos, t);
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         check(be, || format!("what ran before a step of {t} token(s)"));
         let Some(ms) = self.slot(slot) else { return false };

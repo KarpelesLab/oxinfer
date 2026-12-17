@@ -2074,6 +2074,17 @@ impl Lm {
             _ => {}
         }
     }
+    /// [`Engine::release_kv_copy`].
+    fn release_kv_copy(&mut self) -> bool {
+        match self {
+            Lm::Gemma { sess, .. } => sess.gpu_slot().release_kv() > 0,
+            Lm::Qwen { sess, .. } => sess.gpu.release_kv() > 0,
+            Lm::QwenMtp { dec } => dec.sess.gpu.release_kv() > 0,
+            Lm::QwenDspark { dec } => dec.sess.gpu.release_kv() > 0,
+            Lm::GemmaDspark { dec } => dec.sess.gpu_slot().release_kv() > 0,
+            _ => false,
+        }
+    }
     /// Moves the session's device state to the host (the conversation is kept and goes back to
     /// the device at its next pass); true when it held any.
     fn release_device(&mut self) -> bool {

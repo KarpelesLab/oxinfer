@@ -312,6 +312,27 @@ pub(crate) fn is_pinned(cu: &Cu, p: *const c_void) -> bool {
     rc == Some(0)
 }
 
+/// [`crate::gpu::decode::Slot::kv_grows`] for a CUDA decode slot on a discrete card.
+pub(crate) fn slot_kv_grows(s: &(dyn std::any::Any + Send + Sync), pos: usize) -> bool {
+    !integrated() && decode::slot_kv_grows(s, pos)
+}
+
+/// [`crate::gpu::decode::Slot::release_kv`] for a CUDA decode slot on a discrete card.
+pub(crate) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usize {
+    if integrated() { 0 } else { decode::slot_release_kv(s) }
+}
+
+/// How many times a session's device copy of its KV caches was freed to make room for another
+/// session's, and how many steps waited for such room, in this process (a discrete card: tests).
+pub fn kv_room_counts() -> (u64, u64) {
+    decode::kv_room_counts()
+}
+
+/// The bytes of every session's device copy of its KV caches now (tests).
+pub fn kv_copies_bytes() -> usize {
+    decode::kv_copies_bytes()
+}
+
 /// How many sessions have their recurrent states on the device only just now: a batched decode
 /// step left them there (`gpu::decode::Row::states_lazy`, a discrete card) and the host has not
 /// read them since (tests and benchmarks).
