@@ -1625,11 +1625,32 @@ the build before (288 replies against 96 references made by master's binary):
   requests come in bursts of long prompts and whose clients want the whole sooner sets
   `decode_share=0` on the model.
 
+On an M3 Ultra the same holds on Metal and on the CPU (Qwen3-8B Q4_K_M, `--parallel 8`, 8
+requests of 64 tokens at once, release builds of master and of the branch; first token min
+/ median / max, tok/s in all; every reply its request's alone on master):
+
+| device, prompts | master | after | steps of 8 rows, master and after |
+|---|---|---|---|
+| Metal, one system prompt, 132 to 134 tokens | 0.20 / 1.07 / 1.78 s, 102.1 | 0.21 / 0.59 / 0.89 s, 126.9 | 38 of 68, 40 of 67 |
+| Metal, one system prompt, 1,940 to 1,942 tokens | 1.47 / 9.49 / 15.98 s, 27.2 | 1.56 / 2.67 / 3.56 s, 68.7 | 0 of 391 (one row each), 46 of 67 |
+| Metal, all different, 127 to 132 tokens | 0.19 / 1.04 / 1.69 s, 110.2 | 0.20 / 1.04 / 1.67 s, 110.9 | 57 of 71, 58 of 71 |
+| CPU, one system prompt, 132 to 134 tokens | 0.58 / 2.96 / 4.81 s, 57.9 | 0.59 / 1.32 / 1.90 s, 94.8 | 37 of 67, 39 of 70 |
+| CPU, one system prompt, 1,940 to 1,942 tokens | 7.10 / 40.35 / 65.99 s, 6.5 | 7.16 / 9.35 / 11.15 s, 25.2 | 0 of 379 (one row each), 41 of 66 |
+| CPU, all different, 127 to 132 tokens | 0.51 / 2.55 / 4.16 s, 70.6 | 0.50 / 2.49 / 3.99 s, 72.8 | 58 of 70, 58 of 71 |
+
+(A request alone: 0.07 to 0.20 s to the first token and 106 to 109 tok/s on Metal, 0.16 to
+0.57 s and 44 to 45 tok/s on the CPU.) A tiny model does not show any of this by itself: its
+reply of 8 tokens takes 1 ms on that machine, inside the 23 ms the replies have after a
+prompt of 483 tokens (`decode_share`), so every reply is over before the next prompt is
+read and no step has two rows. The tests therefore hold the steps until every request's
+first row waits (`Group::hold_steps`, `Group::rows_waiting`) and assert that the first
+step has them all (`GroupStats::widest`).
+
 `tests/cuda_prompt_burst.rs` (the tiny Qwen3.5, Gemma and Inkling-2 on a CUDA device: 8
 requests held until all wait, then let go together; each reply's tokens and the bits of
 its log-probabilities are its request's alone on a server and on an engine of its own;
 with the share on, the system prompt is kept once and 6 requests restore; nothing kept
-outlives its waiters; steps have several rows), `prompt_share::tests` and
+outlives its waiters; the first step has the 8 rows), `prompt_share::tests` and
 `batch::tests::a_first_token_goes_before_older_rows` and
 `a_row_given_with_the_turn_runs_before_the_next_prompt` (the scheduler on a toy model),
 `engine_pool::tests::a_burst_shares_its_prompts_and_matches_alone_qwen` and `_inkling` (the
