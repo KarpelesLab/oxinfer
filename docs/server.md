@@ -1583,6 +1583,8 @@ other families' sessions are let go of only under memory pressure). The Status v
 | `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; Metal has such kernels; CUDA's rows are exact, each weight read once for the step, unless `OXINFER_CUDA_MULTI_FAST=1`, then from 2 rows: [performance](performance.md#dgx-spark-cuda-exact-rows-december-17)) |
 | `decode_chunk` | model option | most prompt tokens a chunk reads, alone or beside other requests (default 0: the model's chunk). A prompt read alone takes the smaller chunks too: with 512, Llama-3.2-1B Q4_K_M on a DGX Spark reads a new prompt of 544 to 10731 tokens 4% to 11% slower on CUDA (chunks of 2048 without it: 347 ms against 329 for 5359 tokens) and as fast on the CPU, whose chunk is 512 already ([the measurements](performance.md#the-third-round-sessions-that-could-not-go-back-send-chunk-ends-december-17)) |
 | `decode_share` | model option | percent of the model's time the decoding requests have while a long prompt is read (default 90; 0: one step between two chunks; at most 95) |
+| `prompt_burst` | model option | the longest, in milliseconds, a batched step that is ready waits for short prompts (256 tokens or fewer left to read) to be read first: twice what the last step took, this at most (default 250; 0: one step between two prompts whatever they take): [requests that come together](#requests-that-come-together) |
+| `prompt_share` | model option | GiB of memory for what the requests of a model that wait together read once (the system prompt, a whole prompt) and restore from each other, an eighth of the free memory at most (default 4; 0: each request reads its own): [requests that come together](#requests-that-come-together) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |
 | `plan_room_wait` | `--plan-room-wait`, server option | seconds a request waits for room on a discrete card for its model's decode plan, or the weights it reads, before its steps run on the host (default 120; 15 at most while no other request of the server runs; 0: no wait): [the sixth round](#a-sixth-round-what-the-fifth-left) |
 | `place_rotate` | `--place-rotate`, server option | tokens of its reply after which a request gives its place on a discrete card to the request that has waited longest for one (Inkling-2; default 0: a place is held to the end of the reply): [the sixth round](#a-sixth-round-what-the-fifth-left) |
@@ -1592,9 +1594,11 @@ The library has them as `ServerOptions::parallel` / `ServerOptions::session_cach
 engine; `EnginePool::set_cache_budget` bounds a pool's sessions the same way, `trim`, `evict` and
 `idle_caches` act on them directly, `Engine::cache_bytes` / `Engine::evict_cache` on one); the C
 API through `oxi_server_new`'s options (`parallel=N`, `session_cache_gb=F`, model options
-`parallel=`, `max_batch=`, `batch_fast=`, `decode_chunk=`, `decode_share=`). `OXINFER_BATCH_TRACE=1` prints a line per batched step
-(rows, gather and run times) and per prompt chunk (tokens, position, the wait for the turn, run
-time).
+`parallel=`, `max_batch=`, `batch_fast=`, `decode_chunk=`, `decode_share=`, `prompt_burst=`, `prompt_share=`;
+`BatchOptions::prompt_burst` in milliseconds and `BatchOptions::prompt_share` in bytes). `OXINFER_BATCH_TRACE=1` prints a line per batched step
+(rows, gather and run times), per prompt chunk (tokens, position, the wait for the turn, run
+time), per prompt's last token (a row or a step of its own) and per state kept or restored
+for the requests that wait together.
 
 ### Status, cancelling and the caches
 

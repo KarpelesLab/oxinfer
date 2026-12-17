@@ -524,22 +524,22 @@ fn prefill_inner<M: TextLm + ?Sized>(
     hs
 }
 
-/// The logits after a prompt's last token, read as a decode step ([`crate::batch::decode_step`])
-/// by a request of a model's sessions (a server's, [`crate::engine::EnginePool`]): a row of
-/// the next batched step of the model's decoding requests when there are others, a step of
-/// its own when it is alone. None when the part left to read is not that one token (`ids`
-/// longer, soft tokens, interventions) or the thread is in no group, where [`prefill`] reads
-/// it.
+/// The logits after a prompt's last token, read as a decode step ([`crate::batch::first_step`]):
+/// a row of the next batched step of the model's decoding requests when there are others (a
+/// server's requests, [`crate::engine::EnginePool`]), a step of its own when the request is
+/// alone or the engine is nobody else's. None when the part left to read is not that one
+/// token (`ids` longer, soft tokens, interventions), where [`prefill`] reads it.
 ///
 /// A prompt's last token is a one-token pass by the rule of its cuts ([`prompt_cuts`]). The
 /// requests that come together each took a pass of the model for it, one after the other,
 /// where one step now gives all of them their first token (Qwen3.8-27B on a DGX Spark: 71
-/// ms a step whatever its rows up to 8). It is a decode step alone too, so that the first
-/// token does not depend on what else runs: a row computes what a one-token decode step
-/// computes, bit for bit, but [`prefill`]'s one-token pass takes its logits from another
-/// head on a device (`logits_device` after the pass, not the head inside the step), whose
-/// last bits differ. 1 of 24 requests of Qwen3.8-27B on a DGX Spark (CUDA) began "Tacking"
-/// as a row where it began "The" alone, until its lone request read the token as a step.
+/// ms a step whatever its rows up to 8). It is a decode step alone too, on a server and on
+/// an engine of one's own, so that the first token does not depend on what else runs: a row
+/// computes what a one-token decode step computes, bit for bit, but [`prefill`]'s one-token
+/// pass takes its logits from another head on a device (`logits_device` after the pass, not
+/// the head inside the step), whose last bits differ. 1 of 24 requests of Qwen3.8-27B on a
+/// DGX Spark (CUDA) began "Tacking" as a row where it began "The" alone, until its lone
+/// request read the token as a step.
 ///
 /// With the logits comes the request's registration as a decoding one when the step ran as
 /// a row: the caller keeps it while it decodes the reply plainly ([`decode`]: its steps are
@@ -556,7 +556,7 @@ pub fn prompt_row<M: TextLm>(
     overrides: &[(usize, Vec<f32>)],
 ) -> Option<(Vec<f32>, Option<crate::batch::Decoding>)> {
     let &[token] = ids else { return None };
-    if !overrides.is_empty() || crate::batch::member_id().is_none() || !prompt_rows() {
+    if !overrides.is_empty() || !prompt_rows() {
         return None;
     }
     let base = model.session_len(sess);
@@ -571,10 +571,11 @@ pub fn prompt_row<M: TextLm>(
     let batched = crate::batch::decoding();
     let logits = {
         let _decode = crate::pool::decode_scope();
-        crate::batch::decode_step(model, sess, token)
+        crate::batch::first_step(model, sess, token)
     };
-    // (A step of its own ran in the request's turn, which it still holds.)
-    let row = (!crate::batch::holding()).then_some(batched);
+    // (A step of its own ran in the request's turn, which it still holds, or on an engine
+    // that is in no group.)
+    let row = (crate::batch::member_id().is_some() && !crate::batch::holding()).then_some(batched);
     if crate::batch::trace() {
         eprintln!(
             "[prompt's last token: {}, {:.2} ms with its wait]",

@@ -252,6 +252,8 @@ struct Pending {
     sess: usize,
     token: u32,
     run: RunFn,
+    /// A prompt's last token ([`first_step`]): its request's first token comes of it.
+    first: bool,
 }
 
 /// What the group's scheduler hands the model to next.
@@ -591,6 +593,13 @@ impl Group {
     /// it runs; their logits go to `done`.
     fn run_batch<'a>(&'a self, mut st: MutexGuard<'a, St>) -> MutexGuard<'a, St> {
         let n = st.pending.len().min(self.opts.max_batch);
+        // The rows that have waited longest, the prompts' last tokens before the others:
+        // with more requests decoding than a step has rows, a request's first token otherwise
+        // stood behind every older row and came a prompt and a step after its own prompt
+        // (Qwen3.8-27B on a DGX Spark, from the ninth request on: 0.57 s for 0.1).
+        if st.pending.len() > n && st.pending.iter().any(|p| p.first) {
+            st.pending.sort_by_key(|p| !p.first);
+        }
         let rows: Vec<Pending> = st.pending.drain(..n).collect();
         let (t0, waited) = (Instant::now(), rows[0].since.elapsed());
         // (For the trace: how long the model sat idle before this step.)
@@ -1045,6 +1054,17 @@ unsafe fn run_rows<M: crate::generate::TextLm>(model: usize, sess: &[usize], tok
 /// group's decoding requests and returns without the turn (sampling and streaming the token need
 /// none; the loop's [`Decoding`] takes it back when it ends).
 pub fn decode_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, token: u32) -> Vec<f32> {
+    step(model, sess, token, false)
+}
+
+/// [`decode_step`] for a prompt's last token ([`crate::generate::prompt_row`]): among the rows
+/// that wait for a step it goes before those of the replies being written, which have their
+/// first tokens already.
+pub fn first_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, token: u32) -> Vec<f32> {
+    step(model, sess, token, true)
+}
+
+fn step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, token: u32, first: bool) -> Vec<f32> {
     let cur = CURRENT.with(|c| c.borrow().as_ref().map(|c| (c.group.clone(), c.id, c.decoding)));
     let Some((g, id, true)) = cur.filter(|(g, ..)| g.lock().members > 1) else {
         ensure_turn();
@@ -1078,6 +1098,7 @@ pub fn decode_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, to
         sess: sess as *mut M::Sess as usize,
         token,
         run: run_rows::<M>,
+        first,
     });
     if was_held {
         g.end_turn(&mut st);
@@ -1180,6 +1201,7 @@ mod tests {
                 sess: &mut sess as *mut usize as usize,
                 token: 0,
                 run: run_rows::<Toy>,
+                first: false,
             });
             st.queue.push_back((7, queued));
             st.batch_end = took.map(|t| (Instant::now(), t));
@@ -1255,6 +1277,42 @@ mod tests {
         assert_eq!(l, vec![6.0]);
         assert_eq!(other.join().unwrap(), 1, "the next request's prompt went before the row's step");
         drop(a);
+    }
+
+    /// With more rows waiting than a step takes, a prompt's last token goes before the older
+    /// rows of the replies being written, which keep their order.
+    #[test]
+    fn a_first_token_goes_before_older_rows() {
+        let toy = Toy {
+            steps: AtomicUsize::new(0),
+            widest: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+        };
+        let g = Group::new(BatchOptions {
+            max_batch: 2,
+            ..Default::default()
+        });
+        let mut sess = [0usize; 4];
+        let mut st = g.lock();
+        for (i, s) in sess.iter_mut().enumerate() {
+            st.pending.push(Pending {
+                id: i as u64 + 1,
+                since: Instant::now(),
+                model: &toy as *const Toy as usize,
+                sess: s as *mut usize as usize,
+                token: 0,
+                run: run_rows::<Toy>,
+                first: i == 3,
+            });
+        }
+        st.decoding = 4;
+        let st = g.run_batch(st);
+        let mut done: Vec<u64> = st.done.iter().map(|d| d.0).collect();
+        done.sort_unstable();
+        assert_eq!(done, vec![1, 4], "the step's rows");
+        assert_eq!(st.pending.iter().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3], "the rows left");
+        drop(st);
+        assert_eq!(sess, [1, 0, 0, 1]);
     }
 
     /// A request waiting for the turn as a long prompt goes as a short one once it is told
