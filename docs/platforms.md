@@ -246,7 +246,7 @@ pass alone is caught, and what the model does then.
 | Qwen4 | prompt, steps, rows (no chain on Qwen4) | 0.65 to 0.79, caught | the same |
 | Qwen3, Llama (the generic plan) | prompt, steps, chain, rows | 17 to 95, caught | the same |
 | Gemma (CellGemma's graph) | prompt, steps, chain, rows | caught | the same |
-| Inkling-2, also with its MTP layer | prompt, steps, chain, rows | 3.8 to 7.2, caught | the CPU's logits within rounding: the caches a Metal load chose in half precision stay so |
+| Inkling-2, also with its MTP layer | prompt, steps, chain, rows | 3.8 to 7.2, caught | the same: the sessions made from then on take float32 caches, as a load on the CPU (below) |
 | DeepSeek V4.1, also with a DSpark draft and with the vision tower | prompt, steps, rows | 6.8 to 42, caught | the CPU's logits bit for bit |
 | Nemotron-H | prompt, steps, rows | 51.9 to 52.5, caught | the same |
 | LookAtMyQuant pack (Qwen4) | prompt (the experts' sums), steps, rows | steps 1.09, rows 0.95, caught; the prompt's sums alone 0.05 on the tiny pack, 9.9 on the real one | the same |
@@ -266,13 +266,31 @@ the real ones (M3 Ultra, files from the machine's cache, `oxinfer doctor` sound 
 | Qwen4-35B-A3B IQ2_S (ISTA-DASLab) | at most 0.00171 | 50 to 104 |
 | Qwen4-35B-A3B LookAtMyQuant 3.5 | 0.00000 at every position | 9.9-11.6 / 14.4-75.5 / none / 49.0-68.3 |
 | Qwen3.5-0.8B (safetensors, bf16) | 0.00000 at every position | 34.7-39.1 / 77.6-129.9 / 54.7-113.5 / 65.6-73.8 |
+| Qwen3.8-27B IQ2_XS with its MTP layer (ISTA-DASLab, 8.77 GB) | 0.00028 / 0.00021 / none / 0.00035; the 611-token prompt 0.00264 | 36.2-36.4 / 71.4-100.1 / none / 53.5-69.6 |
 
 These are the first comparisons of Inkling-2 and of a Gemma model on Metal that compare the
 device with the CPU (see below), and CellGemma's first with its `<bos>`. With the fault
 injected each of these loads says `device: cpu (the GPU failed its self-check)` and answers
 in language (Inkling-2 Mini 35 tok/s in place of 88, Qwen4 34 in place of 88, CellGemma 25
 in place of 58 to 69); with the check off the same runs print text that is not language.
-The Qwen3.5 file is the 0.8B checkpoint, fetched for this; no Qwen3.8 file was run on Metal.
+The Qwen3.5 file is the 0.8B checkpoint and the Qwen3.8 file the smallest GGUF of the 27B
+(`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ2_XS-mtp`), both fetched for this. On the Qwen3.8 file
+`oxinfer doctor` ends with "the device agrees with the CPU within rounding on every pass"
+(13 rows compared, the same likeliest token in each) and, with the fault injected, with "the
+device does NOT compute this model as the CPU does" (13 of 13 rows `DIFFERENT`, exit 1).
+
+**Inkling-2 once the device is out of use.** A Metal load of Inkling-2 keeps its attention
+caches in half precision unless `kv_cache` says otherwise, a load on the CPU in float32, and
+the two round differently from the third token on. A model whose device was taken out of use
+went on with the half-precision caches and so was within rounding of a CPU load, not equal
+to it. Now the precision left to the default follows the device: a session made while the
+device is out of use has float32 caches (`Inkling2Model::kv_now`), an engine's session made
+before that is replaced at the start of the next conversation, and a chat request that would
+have continued such a session starts from its prompt instead. `tests/metal_families.rs`
+asserts for every family, Inkling-2 and its MTP variant included, that the logits after the
+device left are those of a load with `device=cpu`, bit for bit. (A `kv_cache` that was asked
+for is kept. A session that is fed with `send` in the library after the device left goes on
+with the caches it has: within rounding, as before.)
 
 What the check costs at load, whole `oxinfer -p "Name three colors." --max-tokens 24 --temp 0`
 runs, twice each (the check's own time in brackets):
@@ -550,7 +568,10 @@ turn, then sets of several (three in a row, five spread, the last ones), on each
 model: a 70-token prompt and 12 tokens of reply, a 40-token prompt, a picture where the model
 takes one, and three conversations decoded together as the server batches them. Each run must
 give the clean run's tokens with log-probabilities within 0.02 of it, or fail with the named
-error; a clean run after each must be the first clean run bit for bit. (A reply of other
+error; a clean run after each must be the first clean run bit for bit. (For Inkling-2,
+Qwen3.5 / 3.8 and Nemotron-H the run itself must be the clean run bit for bit or the named
+error, also for a second turn of 40 and of 70 tokens in the conversation the session holds:
+below.) (A reply of other
 tokens passes only if a CPU that is given those tokens finds their log-probabilities as near
 its own as the clean reply's are: what a half-written state gives is 2.4 to 3.4 away on the
 model where this was tried.)
@@ -558,38 +579,105 @@ model where this was tried.)
 | Family | what a failed buffer costs | of the sets failed (alone; three together) |
 |---|---|---|
 | Qwen4 | the pass again on the CPU from the session's tokens, then the device again | all recovered |
-| Qwen3, Llama, Gemma (no state updated in place) | the rows cut back, the pass on the CPU | all recovered (log-probabilities within 4e-6 to 3e-3) |
+| Qwen3, Llama, Gemma (no state updated in place) | the rows cut back, the pass on the CPU | all recovered (log-probabilities within 4e-6 to 3e-3), but the three buffers in a row on Qwen3 and Llama, where the output rows' product fails twice (below): the named error |
 | DeepSeek V4.1, with a DSpark draft, with a picture | the same; a failed draft pass is a round without a draft | all recovered (within 4e-5) |
 | LookAtMyQuant pack | the experts' sums on the CPU | all 36 recovered (within 5e-7) |
-| Inkling-2, with its MTP layer | a pass of up to 16 tokens runs again on the device, then on the CPU; a failed prompt pass of a session that held nothing starts over on the CPU | 41 of 41 and 15 of 15 recovered; three together 21 of 26, and 5 with other tokens at a near tie, each within 0.09 of the CPU's log-probabilities of its own tokens (a pass run again on the CPU rounds otherwise than the device); with MTP 35 of 35 and 16 of 16 |
-| Qwen3.5 / 3.8 | a prompt pass puts back the recurrent states it copied; a decode step needs a checkpoint of that position or the start of the conversation, else the request fails | 11 of 38 recovered, 27 the named error; three together 14 and 10 of 24; with the MTP layer 27 and 12 of 39; with a DSpark draft 37 and 6 of 43 (a failed draft or verification pass is a round without a draft) |
-| Nemotron-H | the same with its Mamba-2 states: put back for a prompt pass, the request fails for a decode step | 10 of 31 recovered, 21 the named error; three together 9 and 19 of 28 |
+| Inkling-2, with its MTP layer | the pass again on the device, once: a pass of up to 16 tokens, a prompt pass of up to 64 (the device's rings hold the rows it overwrote), a longer prompt pass of a session that held nothing (from the start). Failing again, or a longer prompt pass in a conversation the session holds: the request fails | all the clean reply bit for bit, or the named error: 39 and 2 of 41; the 40-token prompt 13 and 2 of 15; a second turn of 40 tokens 22 and 3 of 25, of 70 tokens 19 and 6; three together 23 and 3 of 26; with MTP 33 and 2 of 35, 13 and 3 of 16, 26 and 2 of 28, 22 and 5 of 27 |
+| Qwen3.5 / 3.8, with experts, with its MTP layer | the pass again on the device, once, from the recurrent states before it: a step writes the new states beside the old ones, a prompt or verification pass copies them first. Failing again: the request fails | all the clean reply bit for bit, or the named error (every set of one buffer recovered; the named ones are buffers failing in a row): 37 and 1 of 38; the 40-token prompt 15 and 1 of 16; a second turn 22 of 22 and 26 and 1 of 27; three together 24 of 24; with experts the same and 26 and 1 of 27 twice; with the MTP layer 38 and 1 of 39, 15 and 1, 26 and 1, 27 and 1 |
+| Qwen3.5 with a DSpark draft | the same; a failed draft pass is a round without a draft | 42 the clean reply bit for bit and 1 the named error of 43; 15 and 1 of 16 |
+| Nemotron-H | the same with its Mamba-2 states | 29 and 2 of 31; 14 and 1 of 15; a second turn 24 of 24 and 21 and 1 of 22; three together 28 of 28 |
 
 The named error is a 500 with code `gpu_pass_failed` from the server (an error event on a
 stream) and the text `gpu: a pass failed on the device part of the way ...`; the library's
 call panics with that text, the pool resets the session, and the next request of the
 conversation starts from its prompt. Decoded together, the other conversations of the step
-fail with it too: the step's rows share its command buffers. Before, the Qwen3.5 case went on
+fail with it too where the step's rows share its command buffers and its states (Inkling-2;
+a step of Qwen3.5 or Nemotron-H rows that fails twice is run for each conversation alone).
+Before, the Qwen3.5 case went on
 with a warning ("this conversation's replies may be wrong"), Inkling-2 and Nemotron-H went
 on without one, a failed chain panicked without a name, and a failed batched step said `a
 batched decode step failed` and no more.
 
-Why the recurrent families cannot always recover: the Gated DeltaNet and Mamba-2 states are
-updated in place on the device by the buffer that failed, a step keeps no copy of them (a
-copy a token would cost every token), and neither family keeps its tokens to run again as
-Qwen4 does. Inkling-2's device caches are rings indexed by position, so a short pass is
-simply written again; a long prompt pass overwrites ring rows of the positions before it,
-which is why only a fresh session can start over (a failed prompt pass of more than 64
-tokens in a conversation the session already holds is the named error).
+**A failed pass runs again on the device, not on the CPU (December 18, later).** The first
+form of this rule let a pass that failed run again on the CPU. For the families
+without state on the device that is the clean reply within rounding. For Inkling-2 it was not always: with three
+conversations decoded together, 5 of 26 failure sets gave other tokens at a near tie, since
+a pass computed on the CPU rounds otherwise than the same pass on the device, and a reply
+then told that a buffer had failed. And Qwen3.5 / 3.8 and Nemotron-H failed the request for
+most decode steps (27 of 38 and 21 of 31 sets), because the device updated their recurrent
+states in place and nothing held the states from before the step.
 
-Two things seen while testing this, both on tiny random models only and neither a fault of
-the failure path: Inkling-2's tiny model routes some prompts to other experts on the device's
-prompt kernels than on the CPU (a reply then 0.3 to 2.6 from the CPU's log-probabilities for
-prompts of 64 tokens and more, 0.000 to 0.004 for shorter ones; the real model is within
-0.00178 nats at every position `oxinfer doctor` compares, its 611-token prompt included), so
-the test chooses prompts whose clean reply is the CPU's; and its CPU with half-precision
-caches parts from its CPU with f32 caches at the third token, where Inkling-2 Mini gives the
-same 80 tokens with both, so the test's failure part runs with `kv_cache=f32`.
+Now, for Inkling-2, Qwen3.5 / 3.8 and Nemotron-H, a failed pass is put back and run again on
+the device, once. The same kernels on the same inputs give the same bits, so the reply is the
+clean run's bit for bit, which the test now asserts for these families (no tolerance, no
+comparison with the CPU); a pass that fails twice in a row ends the request with the named
+error. What it took:
+
+- **Decode steps of the recurrent families write the new states beside the old ones**
+  (`DecodePlan::step_aside`, `step_rows_aside`): each session has a second set of buffers for
+  its Gated DeltaNet or Mamba-2 states, the step's kernels read one set and write the other,
+  and after a step that succeeded the session exchanges the two (two pointers, no copy). A
+  step that fails has changed nothing it read. The chained greedy passes rotate three sets
+  the same way, so that a chain that fails keeps the states of its last pass that completed.
+  Cost: nothing measurable per token (Qwen3.8-27B IQ2_XS on the M3 Ultra, 300 tokens, three
+  runs each: greedy 37.7, 37.7 and 38.2 tok/s with the states aside, 37.7, 37.7 and 37.8 in
+  place; sampled 37.5, 37.5, 37.5 against 37.4, 37.5, 37.5); once a session, the second set
+  is allocated at its first step; and as much host memory again as the states, 19 MB a session for
+  Qwen3.5-0.8B and 149 MB for Qwen3.8-27B, which the session's size counts.
+  `OXINFER_METAL_STATES_ASIDE=0` writes in place as before (a failed step is then the named
+  error); the test runs its recurrent families both ways and the 9 replies (one conversation,
+  40 chained tokens, three together) are the same bit for bit.
+- **A prompt pass copies the recurrent states before each chunk** on Metal (a 1509-token
+  prompt on Qwen3.8-27B: 387.1 to 387.7 tok/s with the copies, 388.4 to 388.7 without, three
+  runs each, 0.3%; the same switch turns them off) and puts them back to run the chunk again; a verification pass does so with
+  the copy it already took for its rewind, and the replay of its kept tokens runs again from
+  that copy too. Before, a prompt pass in a conversation the session held had no states to go
+  back to (a checkpoint exists only for some positions).
+- **Inkling-2's passes run again on the device**: its caches are rings indexed by position
+  that keep 64 rows beyond the window, so a pass of up to 64 tokens is written again over
+  what it wrote; a longer prompt pass of a session that held nothing starts over from the
+  first token; a longer one in a conversation the session holds has overwritten rows of the
+  positions before it and is the named error (6 of the 52 sets of the 70-token second turn).
+- **The product of a few rows** (`matvec_rows`: a prompt's last row through the output
+  matrix, a drafter's heads) keeps nothing on the device and runs again there once; it was
+  the one place where a Qwen3.5 reply decoded with two others came out 4.8e-7 from the clean
+  one (the row after the prompt, computed on the CPU after the failure). Failing twice it is
+  the named error for every family, a drafter's head included.
+
+Left as it was: Qwen4, Qwen3, Llama, Gemma, DeepSeek V4.1 and the LookAtMyQuant packs run a
+failed pass again on the CPU and give the clean reply's tokens with log-probabilities within
+4e-6 to 3e-3 of it, not its bits (their rows of the table).
+
+**Inkling-2's tiny model and the device's prompt kernels.** While the first form of the test
+was written, Inkling-2's tiny model gave replies 0.3 to 2.6 from the CPU's log-probabilities
+on some prompts, and the test chose prompts where it did not. That is the tiny model's
+conditioning and not a fault of the kernels (`tests/inkling_prompt_metal.rs`, 60 prompts of
+17 to 130 tokens, the stream entering each of the 26 layer applications compared token by
+token with the CPU's):
+
+| | prompts with a token whose stream jumps (more than 5% of the scale) | streams before a jump | logits of the others |
+|---|---:|---:|---:|
+| device, prompt kernels (half-precision operands) | 47 of 60 | within 7.0e-3 | |
+| device, decode kernels, the prompt fed 16 tokens a pass (float32) | 0 of 60 | within 1.5e-5 | 0.0000 nats |
+| CPU against CPU, its input rows moved by a relative 1e-3 | 56 of 60 | within 1.2e-2 | |
+| the same, 1e-4 | 28 of 60 | within 1.8e-3 | |
+| the same, 1e-5 | 0 of 60 | within 1.7e-4 | 0.0002 nats |
+| the same, 1e-6 | 0 of 60 | within 2.7e-5 | 0.0000 nats |
+| device, prompt kernels, the same weights with every token through all 8 experts | 0 of 60 | within 3.0e-3 | 0.0087 nats |
+
+The tiny checkpoint sends each token to 2 of 8 experts by a router of random weights, where
+the third expert's score is often within 1e-4 of the second's. The prompt kernels multiply
+operands rounded to half precision (a relative 2e-4 to 5e-4), which is enough to send a token
+to another expert at some layer: its stream then jumps by 0.2 to 0.6 of the scale at that
+token and layer (the same token and layer for every prompt that shares the prefix), and the
+reply is another one. There is no threshold at 64 tokens: jumps appear from 17 tokens on, and
+a longer prompt has more tokens that can meet a near tie. The CPU does the same against
+itself when its input moves by as much, the float32 decode kernels never do, and with
+nothing to route the prompt kernels are within 0.0087 nats on all 60 prompts. A trained
+router does not sit on ties: Inkling-2 Mini is within 0.00178 nats of the CPU at every
+position `oxinfer doctor` compares, its 611-token prompt included. The failure test no longer
+chooses its prompts and no longer compares Inkling-2 with the CPU: it asks for the clean
+run's bits.
 
 **The validation layer.** With `MTL_DEBUG_LAYER=1` (Metal's API validation) the Metal tests
 gave two errors, both a buffer a kernel declares and does not read in that case, left
