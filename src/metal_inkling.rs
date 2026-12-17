@@ -4679,11 +4679,11 @@ impl InkMetal {
 
     /// A pass of up to [`MAX_T`] tokens as `run` encodes it, cut at every barrier and timed
     /// stage by stage (`OXINFER_INKLING_PROFILE`); prints the time per kernel every few passes.
-    #[allow(clippy::too_many_arguments)]
-    fn run_profiled(&self, c: &Cx, t: usize, pos: usize, dev: &InkDev, capture: &[usize], head_rows: usize, res: &[Id]) -> bool {
+    /// `encode` encodes the pass (`of_rows`: a batched pass of rows, counted apart).
+    fn run_profiled(&self, t: usize, of_rows: bool, res: &[Id], encode: &dyn Fn(&Pe)) -> bool {
         // (Passes of one token count apart: a pass of another size starts the count again.)
-        type Acc = (usize, usize, usize, Vec<(Vec<usize>, f64, usize)>, usize);
-        static ACC: std::sync::Mutex<Acc> = std::sync::Mutex::new((0, 0, 0, Vec::new(), 0));
+        type Acc = (usize, usize, usize, Vec<(Vec<usize>, f64, usize)>, (usize, bool));
+        static ACC: std::sync::Mutex<Acc> = std::sync::Mutex::new((0, 0, 0, Vec::new(), (0, false)));
         let pool = unsafe { (self.be.sels.pool_push)() };
         let (cb, enc) = begin_enc(self.be, &self.f);
         let pr = Prof {
@@ -4702,14 +4702,7 @@ impl InkMetal {
             DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
             BARRIERS.load(std::sync::atomic::Ordering::Relaxed),
         );
-        for si in 0..=self.plan.len() {
-            if si == self.plan.len() {
-                self.enc_final(&e, c, t, capture, head_rows, None);
-            } else {
-                self.enc_attn(&e, c, si, t, pos, dev, capture);
-                self.enc_moe(&e, c, si, t, pos, dev, false);
-            }
-        }
+        encode(&e);
         pr.stage.borrow_mut().push(0);
         e.cut(&pr);
         end_timed(self.be, &self.f, pr.cb.get(), e.enc.get());
@@ -4722,8 +4715,8 @@ impl InkMetal {
         }
         unsafe { (self.be.sels.pool_pop)(pool) };
         let mut acc = ACC.lock().unwrap_or_else(|p| p.into_inner());
-        if acc.4 != t {
-            *acc = (0, 0, 0, Vec::new(), t);
+        if acc.4 != (t, of_rows) {
+            *acc = (0, 0, 0, Vec::new(), (t, of_rows));
         }
         acc.0 += 1;
         acc.1 += DISPATCHES.load(std::sync::atomic::Ordering::Relaxed) - d0;
@@ -4779,8 +4772,9 @@ impl InkMetal {
             rows.sort_by(|a, b| b.1.total_cmp(&a.1));
             let total: f64 = rows.iter().map(|r| r.1).sum();
             eprintln!(
-                "[inkling profile: {} passes of {t} token(s); per pass {:.0} dispatches, {:.0} barriers, {:.0} us of GPU time in its stages]",
+                "[inkling profile: {} passes of {t} {}; per pass {:.0} dispatches, {:.0} barriers, {:.0} us of GPU time in its stages]",
                 acc.0,
+                if of_rows { "rows" } else { "token(s)" },
                 acc.1 as f64 / passes,
                 acc.2 as f64 / passes,
                 total
@@ -4788,7 +4782,7 @@ impl InkMetal {
             for (l, us, n) in rows.iter().take(40) {
                 eprintln!("  {us:8.1} us {:5.1}%  {n:6.1} stages  {l}", us / total * 100.0);
             }
-            *acc = (0, 0, 0, Vec::new(), t);
+            *acc = (0, 0, 0, Vec::new(), (t, of_rows));
         }
         true
     }
@@ -4962,7 +4956,16 @@ impl DevEngine for InkMetal {
                     .chain((2..steps).step_by(8).map(|s| s..(s + 8).min(steps)))
                     .collect();
                 if profile_every() > 0 {
-                    self.run_profiled(&c, n, pos, dev, capture, head_rows, indirect)
+                    self.run_profiled(n, false, indirect, &|e| {
+                        for si in 0..=self.plan.len() {
+                            if si == self.plan.len() {
+                                self.enc_final(e, &c, n, capture, head_rows, None);
+                            } else {
+                                self.enc_attn(e, &c, si, n, pos, dev, capture);
+                                self.enc_moe(e, &c, si, n, pos, dev, false);
+                            }
+                        }
+                    })
                 } else {
                     run_concurrent(self.be, &self.f, &parts, |e, r| {
                         let e = &Pe::new(e, None);
@@ -5067,9 +5070,7 @@ impl InkMetal {
             .collect();
         let indirect = if self.be.residency.is_some() { &[][..] } else { &self.indirect[..] };
         let dev0 = rows[0].dev;
-        let ok = run_concurrent(self.be, &self.f, &parts, |e, r| {
-            let e = &Pe::new(e, None);
-            e.use_resources(indirect);
+        let steps_of = |e: &Pe, r: std::ops::Range<usize>| {
             for si in r {
                 if si == self.plan.len() {
                     self.enc_final(e, &c, n, &[], n, None);
@@ -5078,8 +5079,18 @@ impl InkMetal {
                     self.enc_moe_rows(e, &c, si, n, 0, dev0, false, &rows);
                 }
             }
-        })
-        .0;
+        };
+        let ok = if profile_every() > 0 {
+            // (`OXINFER_INKLING_PROFILE`: stage by stage, as a pass of one session.)
+            self.run_profiled(n, true, indirect, &|e| steps_of(e, 0..steps))
+        } else {
+            run_concurrent(self.be, &self.f, &parts, |e, r| {
+                let e = &Pe::new(e, None);
+                e.use_resources(indirect);
+                steps_of(e, r);
+            })
+            .0
+        };
         drop(rows);
         if !ok {
             panic!("Metal: a batched Inkling-2 pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
