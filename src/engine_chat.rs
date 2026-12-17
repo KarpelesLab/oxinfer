@@ -481,6 +481,104 @@ impl Engine {
         if ids.is_empty() {
             bail!("empty prompt");
         }
+        let media = self.turn_media(&ids, feats)?;
+        self.cached_run(ids, media, messages, None, on_delta)
+    }
+
+    /// The soft tokens `feats` at their placeholders in `ids`.
+    fn turn_media(&self, ids: &[u32], feats: &[mm::MmFeature]) -> Result<TurnMedia> {
+        Ok(if feats.is_empty() {
+            TurnMedia::default()
+        } else {
+            TurnMedia {
+                overrides: mm::overrides(ids, feats, self.info.hidden_size)?,
+                spans: mm::vision_spans(ids, feats)?,
+                marks: mm::soft_token_marks(ids, feats)?,
+            }
+        })
+    }
+
+    /// A turn appended to the engine's own conversation ([`Engine::send`] and
+    /// [`Engine::send_tool_results`] with a format that writes a turn after the context):
+    /// `prompt` is the turn, `first` the message of a conversation's first turn, `turns` the
+    /// turns once it is fed.
+    ///
+    /// With `prompt_reuse=exact` the conversation going on is a prompt as any other. Its
+    /// passes are those the session read its prompts in ([`Engine::passes`]: the first
+    /// prompt's, cut after the head its conversations share and before its last token, then
+    /// each later turn's), and what the turn keeps of the cache ends where the last of them
+    /// did, before the previous prompt's last token: that token, the reply after it (whose
+    /// entries the decoding kernels computed) and the new turn are read as a prompt, in
+    /// passes of the engine's chunk and a last one-token step. The reply is then the one of an
+    /// engine that held nothing and reads the same tokens in the same passes: for a
+    /// conversation whose replies come back as the model wrote them, what [`Engine::chat`]
+    /// gives for its messages.
+    ///
+    /// The turn goes after the whole cache, as with `prompt_reuse=any`, when the session
+    /// cannot go back to the end of one of its prompt passes (no checkpoint left of one:
+    /// `prompt_checkpoints=0`, a restored snapshot of a session with recurrent state), when
+    /// the context did not come from prompts read here ([`Engine::complete`], a snapshot
+    /// without its passes), when what would be read again holds attachments' soft tokens
+    /// (only their identities are kept) and with interventions active.
+    pub(super) fn append_turn(
+        &mut self,
+        prompt: &chat::Prompt,
+        feats: &[mm::MmFeature],
+        first: Option<&Message>,
+        turns: usize,
+        on_delta: &mut dyn FnMut(&Delta) -> Flow,
+    ) -> Result<Reply> {
+        let turn = prompt.encode(&self.tok)?;
+        let think = self.config.think && !(self.whole_conversations() && self.config.task.is_some());
+        let base = self.context_len();
+        let exact = self.exact_reuse
+            && !self.whole_conversations()
+            && self.info.coreml.is_none()
+            && self.iv.spec.is_none()
+            && self.history.len() == base
+            && self.lm.feeds_parts()
+            && (self.lm.truncatable() || self.lm.checkpoints());
+        if exact && !turn.is_empty() {
+            if let (0, None, Some(first)) = (base, self.unfed, first) {
+                let media = self.turn_media(&turn, feats)?;
+                return self.cached_run(turn, media, Some(std::slice::from_ref(first)), None, on_delta);
+            }
+            // (The latest end of a prompt pass the session goes back to.)
+            let back = self.passes.iter().rev().copied().find(|&p| p < base && self.lm.reachable(p) == p);
+            if let Some(back) = back.filter(|&b| self.history_media.iter().all(|m| m.0 < b)) {
+                debug_assert!(back > 0);
+                let mut ids = self.history.clone();
+                ids.extend(self.unfed);
+                let at = ids.len();
+                let new = self.turn_media(&turn, feats)?;
+                ids.extend(turn);
+                let mut marks = self.history_media.clone();
+                marks.extend(new.marks.iter().map(|&(p, h)| (p + at, h)));
+                let media = TurnMedia {
+                    overrides: new.overrides.into_iter().map(|(p, e)| (p + at, e)).collect(),
+                    spans: new.spans.into_iter().map(|(p, h, w)| (p + at, h, w)).collect(),
+                    marks,
+                };
+                self.chat_ids = Some(self.history.clone());
+                return self.cached_run(ids, media, None, Some(turns), on_delta);
+            }
+        }
+        let reply = self.turn_ids(turn, feats, think)?.finish(self, on_delta)?;
+        self.turns = turns;
+        Ok(reply)
+    }
+
+    /// [`Engine::cached_prompt_ids`] with the soft tokens placed. `session`: the prompt is the
+    /// engine's own conversation with a turn appended ([`Engine::append_turn`]; the turns once
+    /// it is fed), cut where the session's prompt passes ended.
+    fn cached_run(
+        &mut self,
+        ids: Vec<u32>,
+        media: TurnMedia,
+        messages: Option<&[Message]>,
+        session: Option<usize>,
+        on_delta: &mut dyn FnMut(&Delta) -> Flow,
+    ) -> Result<Reply> {
         // With other sessions of the model: what follows runs in the group's turns.
         // (Waiting turns go to the shortest prompts first: what this one has left, as far as
         // the cache in memory goes.)
@@ -490,16 +588,7 @@ impl Engine {
                 .as_ref()
                 .map_or(0, |c| c.iter().zip(&ids).take_while(|(a, b)| a == b).count());
         let _member = self.group.as_ref().map(|g| crate::batch::enter_with(g, fresh));
-        let media = if feats.is_empty() {
-            TurnMedia::default()
-        } else {
-            TurnMedia {
-                overrides: mm::overrides(&ids, feats, self.info.hidden_size)?,
-                spans: mm::vision_spans(&ids, feats)?,
-                marks: mm::soft_token_marks(&ids, feats)?,
-            }
-        };
-        let turns = messages.map_or(0, |ms| ms.iter().filter(|m| m.role == Role::User).count().max(1));
+        let turns = session.unwrap_or_else(|| messages.map_or(0, |ms| ms.iter().filter(|m| m.role == Role::User).count().max(1)));
         // (DeepSeek's encoders close the thinking of a reply given to continue.)
         let whole = messages.is_some() && self.whole_conversations();
         let closed = whole && messages.is_some_and(|ms| ms.last().is_some_and(|m| m.role == Role::Assistant));
@@ -509,7 +598,7 @@ impl Engine {
             && chat::Task::ALL
                 .iter()
                 .any(|t| ids.last().is_some_and(|&l| self.tok.added_token_to_id(t.token()) == Some(l)));
-        let think = messages.is_some() && self.config.think && !closed && !task;
+        let think = (messages.is_some() || session.is_some()) && self.config.think && !closed && !task;
         self.thought = think;
         // (Set once the prompt is fed: the cache may start over on the way.)
         let reminded = whole
@@ -550,14 +639,11 @@ impl Engine {
         };
         soft.sort_unstable();
         let chunk = self.pass_chunk();
-        let mut cuts = PromptCuts::new(
-            shared,
-            ids.len(),
-            spans.then_some(first_soft),
-            messages.filter(|_| exact),
-            chunk,
-            soft.clone(),
-        );
+        let limit = spans.then_some(first_soft);
+        let mut cuts = match session {
+            Some(_) => PromptCuts::session(&self.passes, ids.len(), limit, chunk, soft.clone()),
+            None => PromptCuts::new(shared, ids.len(), limit, messages.filter(|_| exact), chunk, soft.clone()),
+        };
         let mut skip = match self.chat_ids.take() {
             Some(c) if self.context_len() == c.len() => {
                 let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
@@ -693,9 +779,32 @@ impl Engine {
                 true => cuts_of.take().unwrap_or_default(),
                 false => generate::prompt_cuts(shared, skip, ids.len(), spans.then_some(first_soft)).collect(),
             };
-            for b in parts {
+            // A session with checkpoints takes one more between the last two cuts, where the
+            // last pass before the last cut ends when the part is read in several: a prompt
+            // that grows at its end (a raw completion read again with more text, a long last
+            // message edited near its end) goes back to it, where its only place was the cut
+            // before, a chunk or more of tokens earlier. One more checkpoint is kept for it
+            // (`EngineOptions::prompt_checkpoints` + 1 at most), and as long as the session
+            // stands on one: the cap's rule is the sessions' own (the lowest and the newest
+            // stay).
+            let mid = match parts.last() {
+                Some(&last) if exact && checkpoints => {
+                    let from = parts.iter().rev().nth(1).map_or(skip, |&p| p.max(skip));
+                    let ends = generate::pass_ends(from, last, chunk, &soft);
+                    ends.len().checked_sub(2).map(|i| ends[i])
+                }
+                _ => None,
+            };
+            let at_pass = exact && checkpoints && skip > 0 && !parts.contains(&skip);
+            let cap = self.checkpoints + usize::from(mid.is_some() || at_pass);
+            let last = parts.last().copied();
+            let parts = parts.into_iter().flat_map(move |b| {
+                let between = mid.filter(|_| Some(b) == last);
+                between.map(|m| (m, false)).into_iter().chain(std::iter::once((b, true)))
+            });
+            for (b, is_cut) in parts {
                 let covering = match &self.pcache {
-                    Some(pc) if !truncatable => pc
+                    Some(pc) if !truncatable && is_cut => pc
                         .covering(&self.fingerprint, &ids[..b], marks_before(b), false)
                         .map(|e| e.path.clone()),
                     _ => None,
@@ -703,7 +812,7 @@ impl Engine {
                 if let (Some(path), Some(pc)) = (&covering, &mut self.pcache) {
                     pc.touch(path);
                 }
-                let store = self.pcache.is_some() && !truncatable && b > skip && b >= self.pcache_min && covering.is_none();
+                let store = is_cut && self.pcache.is_some() && !truncatable && b > skip && b >= self.pcache_min && covering.is_none();
                 let checkpoint = checkpoints && !self.lm.has_checkpoint(b);
                 if !store && !checkpoint && !in_parts {
                     continue;
@@ -735,7 +844,7 @@ impl Engine {
                     }
                 }
                 if checkpoint {
-                    self.lm.checkpoint(self.checkpoints);
+                    self.lm.checkpoint(cap);
                 }
                 if store && let Err(e) = self.store_snapshot() {
                     eprintln!("[prompt cache: {e:#}]");
@@ -1173,6 +1282,17 @@ impl<'a> PromptCuts<'a> {
             #[cfg(test)]
             rendered: 0,
         }
+    }
+
+    /// The cuts of the engine's own conversation with a turn appended
+    /// ([`Engine::append_turn`]): where the session's prompt passes ended (`passes`, each one
+    /// a cut: nothing is rendered) and before the last token.
+    fn session(passes: &[usize], len: usize, limit: Option<usize>, chunk: usize, soft: Vec<usize>) -> Self {
+        let mut cuts = PromptCuts::new(0, len, limit, None, chunk, soft);
+        cuts.turns = vec![0; passes.len()];
+        cuts.at = passes.iter().map(|&p| Some(p)).collect();
+        (cuts.lo, cuts.hi) = (passes.len(), passes.len());
+        cuts
     }
 
     fn system(&mut self, e: &Engine) -> &str {

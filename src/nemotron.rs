@@ -457,6 +457,102 @@ pub struct NemotronSession {
     /// step left them.
     gpu: crate::gpu::decode::Slot,
     gpu_kept: bool,
+    /// Checkpoints of earlier positions, lowest first ([`NemotronSession::checkpoint`]; shared
+    /// by the session's copies).
+    checkpoints: Vec<std::sync::Arc<Checkpoint>>,
+}
+
+/// What a session cannot rebuild of an earlier position once it has gone further: every Mamba
+/// block's convolution rows and state matrices as they were there. The attention blocks' KV
+/// caches keep every position and are cut back. See [`NemotronSession::checkpoint`].
+struct Checkpoint {
+    pos: usize,
+    /// The Mamba blocks' `(conv, ssm)`, in block order.
+    mamba: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl NemotronSession {
+    /// Takes a checkpoint of the current position (none when there is one already or `max` is
+    /// 0), keeping at most `max`: past that the lowest one (a shared prefix, say) and the
+    /// newest stay, the second lowest goes. Each holds the Mamba blocks' states, read from the
+    /// host's buffers, which GPU decoding updates in place: `(kernel - 1) * conv_dim + inner *
+    /// state` floats per Mamba block.
+    pub fn checkpoint(&mut self, max: usize) {
+        let pos = self.pos;
+        if max == 0 || pos == 0 || self.has_checkpoint(pos) {
+            return;
+        }
+        let mamba: Vec<(Vec<f32>, Vec<f32>)> = self
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                LayerState::Mamba { conv, ssm } => Some((conv.to_vec(), ssm.to_vec())),
+                _ => None,
+            })
+            .collect();
+        if std::env::var_os("OXINFER_DEBUG").is_some() {
+            let floats: usize = mamba.iter().map(|m| m.0.len() + m.1.len()).sum();
+            eprintln!("[Nemotron: checkpoint of position {pos}, {:.1} MB]", floats as f64 * 4e-6);
+        }
+        let at = self.checkpoints.partition_point(|c| c.pos < pos);
+        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, mamba }));
+        while self.checkpoints.len() > max {
+            self.checkpoints.remove(if max > 1 { 1 } else { 0 });
+        }
+    }
+
+    /// Whether there is a checkpoint of position `pos`.
+    pub fn has_checkpoint(&self, pos: usize) -> bool {
+        self.checkpoints.iter().any(|c| c.pos == pos)
+    }
+
+    /// The positions of the checkpoints, lowest first.
+    pub fn checkpoint_positions(&self) -> Vec<usize> {
+        self.checkpoints.iter().map(|c| c.pos).collect()
+    }
+
+    /// The latest position up to `len` that the session can go back to ([`Self::cut_to`]):
+    /// the current one when `len` is not below it, else the latest checkpoint up to `len` (0
+    /// when none).
+    pub fn reachable(&self, len: usize) -> usize {
+        if len >= self.pos {
+            return self.pos;
+        }
+        self.checkpoints.iter().map(|c| c.pos).filter(|&p| p <= len).max().unwrap_or(0)
+    }
+
+    /// Goes back to position `len`, a checkpoint's: the Mamba states are copied back into the
+    /// session's own buffers (those GPU decoding reads in place; the device is told they
+    /// changed) and the KV caches cut back (their device copies sync from there at the next
+    /// pass). The logits from there are those of a session that ran the same tokens up to
+    /// `len` in the same passes and nothing after, bit for bit.
+    pub fn cut_to(&mut self, len: usize) -> Result<()> {
+        if len >= self.pos {
+            return Ok(());
+        }
+        let Some(cp) = self.checkpoints.iter().find(|c| c.pos == len).cloned() else {
+            bail!("Nemotron: no checkpoint of position {len} to go back to (at {})", self.pos);
+        };
+        let mut from = cp.mamba.iter();
+        for st in &mut self.layers {
+            match st {
+                LayerState::Mamba { conv, ssm } => {
+                    let (c, s) = from.next().context("Nemotron: the checkpoint holds other states")?;
+                    if c.len() != conv.len() || s.len() != ssm.len() {
+                        bail!("Nemotron: the checkpoint of position {len} holds other states");
+                    }
+                    conv.copy_from_slice(c);
+                    ssm.copy_from_slice(s);
+                }
+                LayerState::Attn(cache) => cache.truncate(len),
+                LayerState::None => {}
+            }
+        }
+        self.pos = len;
+        self.gpu_kept = false;
+        self.checkpoints.retain(|c| c.pos <= len);
+        Ok(())
+    }
 }
 
 /// How a checkpoint names the language model's tensors.
@@ -808,6 +904,7 @@ impl<'a> NemotronModel<'a> {
             iv: Default::default(),
             gpu: Default::default(),
             gpu_kept: false,
+            checkpoints: Vec::new(),
         }
     }
 
@@ -1814,6 +1911,9 @@ impl crate::generate::TextLm for NemotronModel<'_> {
     fn forward(&self, sess: &mut NemotronSession, tokens: &[u32]) -> Vec<f32> {
         NemotronModel::forward(self, sess, tokens)
     }
+    fn cuts_prompts(&self, _sess: &NemotronSession) -> bool {
+        true
+    }
     /// GPU-sized chunks (1024 and up) take the prefill plan's size (as `QwenModel::prefill_chunk`).
     fn prefill_chunk(&self, chunk: usize) -> usize {
         let plan = chunk >= 1024
@@ -1891,7 +1991,7 @@ impl crate::dspark::Target for NemotronModel<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1952,8 +2052,22 @@ mod tests {
     /// (stacked experts), 1 the release's (one module per expert), 2 NeMo's (experts with the
     /// matrix axes swapped, `_fp32_params`). The same values in all three.
     fn tiny(dir: &Path, layout: usize) -> NemotronConfig {
+        tiny_with(dir, layout, 48).0
+    }
+
+    /// The tiny model as a folder the engine loads: its checkpoint (transformers' layout) with
+    /// the vocabulary of a byte tokenizer (`qwen::tiny`'s), `config.json` and `tokenizer.json`.
+    pub(crate) fn write_engine_model(dir: &Path) {
+        let (_, config) = tiny_with(dir, 0, crate::qwen::tiny::VOCAB);
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let tok = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+    }
+
+    /// [`tiny`] with a vocabulary of `vocab` tokens, and its `config.json`.
+    fn tiny_with(dir: &Path, layout: usize, vocab: usize) -> (NemotronConfig, Value) {
         let j = json!({
-            "model_type": "nemotron_h", "hidden_size": 32, "vocab_size": 48,
+            "model_type": "nemotron_h", "hidden_size": 32, "vocab_size": vocab,
             "hybrid_override_pattern": "ME*EM-", "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
             "mamba_num_heads": 4, "mamba_head_dim": 8, "n_groups": 2, "ssm_state_size": 8,
             "intermediate_size": 40, "moe_intermediate_size": 16, "moe_shared_expert_intermediate_size": 24,
@@ -2069,7 +2183,7 @@ mod tests {
         file.extend(data);
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
-        c
+        (c, j)
     }
 
     /// Without a reference (tools/nemotron_tiny.py has it): on a tiny random model the logits do
@@ -2156,5 +2270,65 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A session goes back to a checkpoint as a session that never held the rest: after the
+    /// same passes up to it, the logits of what follows have the same bits, also from an
+    /// earlier checkpoint with the passes between read again; the cap keeps the lowest and the
+    /// newest, and a position without a checkpoint is refused.
+    #[test]
+    fn checkpoint_cut_back_matches_fresh() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-nemotron-cp-{}", std::process::id()));
+        crate::pool::init(3);
+        let cfg = tiny(&dir, 0);
+        let files = ModelFiles::open(&dir, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let m = NemotronModel::load(cfg, &files, Quant::Bf16).unwrap();
+        let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size as u32);
+        let ids: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % v).collect();
+        let other: Vec<u32> = (0..13).map(|i| (i * 5 + 1) % v).collect();
+        let bits = |x: Vec<f32>| -> Vec<u32> { x.iter().map(|f| f.to_bits()).collect() };
+        // What follows position 24: the rest of the prompt in passes of 7, then single tokens.
+        let tail = |sess: &mut NemotronSession| -> Vec<u32> {
+            assert_eq!(sess.pos, 24);
+            let hs = crate::generate::prefill(&m, sess, &ids[24..], 7, &[]);
+            let mut out = m.logits(&hs[hs.len() - h..], 1);
+            for t in [5u32, 17, 2, 9] {
+                out.extend(m.forward(sess, &[t]));
+            }
+            bits(out)
+        };
+        let mut fresh = m.new_session();
+        crate::generate::prefill(&m, &mut fresh, &ids[..8], 8, &[]);
+        crate::generate::prefill(&m, &mut fresh, &ids[8..24], 8, &[]);
+        let want = tail(&mut fresh);
+        let mut s = m.new_session();
+        crate::generate::prefill(&m, &mut s, &ids[..8], 8, &[]);
+        s.checkpoint(2);
+        crate::generate::prefill(&m, &mut s, &ids[8..24], 8, &[]);
+        s.checkpoint(2);
+        assert_eq!(s.checkpoint_positions(), [8, 24]);
+        // Further: another pass and single tokens.
+        crate::generate::prefill(&m, &mut s, &other, 5, &[]);
+        m.forward(&mut s, &[3]);
+        assert_eq!((s.reachable(30), s.reachable(23), s.reachable(7)), (24, 8, 0));
+        assert!(NemotronSession::cut_to(&mut s, 20).is_err());
+        NemotronSession::cut_to(&mut s, 24).unwrap();
+        assert!(tail(&mut s) == want, "after going back to the checkpoint of 24");
+        // From the earlier one, the passes between read again.
+        assert_eq!(s.checkpoint_positions(), [8, 24]);
+        NemotronSession::cut_to(&mut s, 8).unwrap();
+        assert_eq!(s.checkpoint_positions(), [8]);
+        crate::generate::prefill(&m, &mut s, &ids[8..24], 8, &[]);
+        assert!(tail(&mut s) == want, "after going back to the checkpoint of 8");
+        // The cap: the lowest and the newest stay.
+        let mut s = m.new_session();
+        for (i, c) in ids.chunks(8).enumerate() {
+            crate::generate::prefill(&m, &mut s, c, 8, &[]);
+            s.checkpoint(if i < 3 { 3 } else { 2 });
+        }
+        assert_eq!(s.checkpoint_positions(), [8, 40]);
+        s.checkpoint(0);
+        assert_eq!(s.checkpoint_positions(), [8, 40]);
     }
 }

@@ -468,6 +468,18 @@ pub struct KimiSession {
     /// Runtime interventions ([`crate::intervene`]).
     pub iv: crate::intervene::State,
     rec: Option<Box<Record>>,
+    /// Checkpoints of earlier positions, lowest first ([`KimiSession::checkpoint`]; shared by
+    /// the session's copies).
+    checkpoints: Vec<std::sync::Arc<Checkpoint>>,
+}
+
+/// What a session cannot rebuild of an earlier position once it has gone further: every KDA
+/// layer's recurrent and convolution states as they were there. The MLA caches keep every
+/// position and are cut back. See [`KimiSession::checkpoint`].
+struct Checkpoint {
+    pos: usize,
+    /// The KDA layers' states, in layer order.
+    kda: Vec<KdaState>,
 }
 
 /// The keys each query of a pass attends to: None = every earlier key, or the sorted positions
@@ -822,6 +834,7 @@ impl<'a> KimiModel<'a> {
             pos: 0,
             iv: Default::default(),
             rec: None,
+            checkpoints: Vec::new(),
         }
     }
 
@@ -1487,6 +1500,89 @@ impl KimiSession {
     pub fn can_truncate(&self, len: usize) -> bool {
         len >= self.pos || self.rec.as_ref().is_some_and(|r| len >= r.pos)
     }
+
+    /// Takes a checkpoint of the current position (none when there is one already or `max` is
+    /// 0), keeping at most `max`: past that the lowest one (a shared prefix, say) and the
+    /// newest stay, the second lowest goes. Each holds the KDA layers' recurrent and
+    /// convolution states (`heads * head_dim^2 + 3 * (kernel - 1) * heads * head_dim` floats
+    /// per KDA layer: about 6 MB a layer at Kimi K3's size); the MLA caches keep every
+    /// position.
+    pub fn checkpoint(&mut self, max: usize) {
+        let pos = self.pos;
+        if max == 0 || pos == 0 || self.has_checkpoint(pos) {
+            return;
+        }
+        let kda: Vec<KdaState> = self
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                LayerState::Kda(st) => Some(st.clone()),
+                LayerState::Mla(_) => None,
+            })
+            .collect();
+        if std::env::var_os("OXINFER_DEBUG").is_some() {
+            let floats: usize = kda.iter().map(|k| k.s.len() + k.conv.len()).sum();
+            eprintln!("[Kimi: checkpoint of position {pos}, {:.1} MB]", floats as f64 * 4e-6);
+        }
+        let at = self.checkpoints.partition_point(|c| c.pos < pos);
+        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, kda }));
+        while self.checkpoints.len() > max {
+            self.checkpoints.remove(if max > 1 { 1 } else { 0 });
+        }
+    }
+
+    /// Whether there is a checkpoint of position `pos`.
+    pub fn has_checkpoint(&self, pos: usize) -> bool {
+        self.checkpoints.iter().any(|c| c.pos == pos)
+    }
+
+    /// The positions of the checkpoints, lowest first.
+    pub fn checkpoint_positions(&self) -> Vec<usize> {
+        self.checkpoints.iter().map(|c| c.pos).collect()
+    }
+
+    /// The latest position up to `len` that the session can go back to ([`Self::cut_to`]):
+    /// the current one when `len` is not below it, else the latest checkpoint up to `len` (0
+    /// when none).
+    pub fn reachable(&self, len: usize) -> usize {
+        if len >= self.pos {
+            return self.pos;
+        }
+        self.checkpoints.iter().map(|c| c.pos).filter(|&p| p <= len).max().unwrap_or(0)
+    }
+
+    /// Goes back to position `len`, a checkpoint's: the KDA states are copied back and the MLA
+    /// caches cut (`lat`, `dr` and `di`: the widths of a position's latent, key lanes and
+    /// index key). The logits from there are those of a session that ran the same tokens up
+    /// to `len` in the same passes and nothing after, bit for bit.
+    fn cut_to_with(&mut self, len: usize, (lat, dr, di): (usize, usize, usize)) -> Result<()> {
+        if len >= self.pos {
+            return Ok(());
+        }
+        let Some(cp) = self.checkpoints.iter().find(|c| c.pos == len).cloned() else {
+            bail!("Kimi: no checkpoint of position {len} to go back to (at {})", self.pos);
+        };
+        let mut kda = cp.kda.iter();
+        for st in &mut self.layers {
+            match st {
+                LayerState::Kda(k) => {
+                    let from = kda.next().context("Kimi: the checkpoint holds other states")?;
+                    k.s.copy_from_slice(&from.s);
+                    k.conv.copy_from_slice(&from.conv);
+                }
+                LayerState::Mla(cache) => {
+                    cache.c.truncate(len * lat);
+                    cache.r.truncate(len * dr);
+                    cache.idx.truncate(len * di);
+                    cache.len = cache.len.min(len);
+                }
+            }
+        }
+        self.pos = len;
+        self.rec = None;
+        self.checkpoints.retain(|c| c.pos <= len);
+        Ok(())
+    }
 }
 
 impl KimiModel<'_> {
@@ -1529,8 +1625,16 @@ impl KimiModel<'_> {
             }
         }
         sess.pos = len;
+        sess.checkpoints.retain(|c| c.pos <= len);
         // (Still good for a rollback further into the pass.)
         sess.rec = Some(rec);
+    }
+
+    /// [`KimiSession::cut_to_with`] of this model's cache widths: back to a checkpoint.
+    pub fn cut_to(&self, sess: &mut KimiSession, len: usize) -> Result<()> {
+        let c = &self.cfg;
+        let di = c.dsa_config.as_ref().map_or(0, |dc| dc.index_head_dim);
+        sess.cut_to_with(len, (c.kv_lora_rank, c.qk_rope_head_dim, di))
     }
 }
 
@@ -1559,6 +1663,9 @@ impl crate::generate::TextLm for KimiModel<'_> {
     }
     fn forward(&self, sess: &mut KimiSession, tokens: &[u32]) -> Vec<f32> {
         KimiModel::forward(self, sess, tokens)
+    }
+    fn cuts_prompts(&self, _sess: &KimiSession) -> bool {
+        true
     }
 }
 
@@ -1908,7 +2015,7 @@ pub fn tiktoken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2007,6 +2114,11 @@ mod tests {
     /// both, as in the release), streams banked every three layers, a dense first layer, latent
     /// MoE with its norm, shared experts, SiTU. `over`: keys replaced.
     fn tiny_config(over: serde_json::Value) -> KimiConfig {
+        KimiConfig::from_json(tiny_json(over)).unwrap()
+    }
+
+    /// The `config.json` of [`tiny_config`].
+    fn tiny_json(over: serde_json::Value) -> serde_json::Value {
         let mut c = serde_json::json!({
             "model_type": "kimi_k31",
             "text_config": {
@@ -2030,12 +2142,27 @@ mod tests {
         for (k, v) in over.as_object().unwrap() {
             c["text_config"][k] = v.clone();
         }
-        KimiConfig::from_json(c).unwrap()
+        c
     }
 
     /// Writes a tiny random checkpoint of [`tiny_config`] in Moonshot's naming (float32).
     fn tiny_checkpoint(dir: &std::path::Path) {
-        let c = tiny_config(serde_json::json!({}));
+        tiny_checkpoint_with(dir, serde_json::json!({}))
+    }
+
+    /// The tiny model as a folder the engine loads: its checkpoint with the vocabulary of a
+    /// byte tokenizer (`qwen::tiny`'s), `config.json` and `tokenizer.json`.
+    pub(crate) fn write_engine_model(dir: &std::path::Path) {
+        let over = serde_json::json!({"vocab_size": crate::qwen::tiny::VOCAB});
+        tiny_checkpoint_with(dir, over.clone());
+        std::fs::write(dir.join("config.json"), tiny_json(over).to_string()).unwrap();
+        let tok = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+    }
+
+    /// [`tiny_checkpoint`] of the config with `over`.
+    fn tiny_checkpoint_with(dir: &std::path::Path, over: serde_json::Value) {
+        let c = tiny_config(over);
         let la = &c.linear_attn_config;
         let (h, nh, v) = (c.hidden_size, c.num_attention_heads, c.vocab_size);
         let (kh, hd, kc) = (la.num_heads, la.head_dim, la.short_conv_kernel_size);
@@ -2414,5 +2541,64 @@ mod tests {
             let d = diff(&run(&load(over), 40), &base);
             assert!(d > 20.0 * tol, "{what}: the logits moved by {d} only");
         }
+    }
+
+    /// A session goes back to a checkpoint as a session that never held the rest: after the
+    /// same passes up to it, the logits of what follows have the same bits, also from an
+    /// earlier checkpoint with the passes between read again; the cap keeps the lowest and the
+    /// newest, and a position without a checkpoint is refused.
+    #[test]
+    fn checkpoint_cut_back_matches_fresh() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-kimi-cp-{}", std::process::id()));
+        tiny_checkpoint(&dir);
+        let files = ModelFiles::open(&dir, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let m = KimiModel::load(tiny_config(serde_json::json!({})), &files, Quant::Bf16).unwrap();
+        let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size as u32);
+        let ids: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % v).collect();
+        let other: Vec<u32> = (0..13).map(|i| (i * 5 + 1) % v).collect();
+        let bits = |x: Vec<f32>| -> Vec<u32> { x.iter().map(|f| f.to_bits()).collect() };
+        // What follows position 24: the rest of the prompt in passes of 7, then single tokens.
+        let tail = |sess: &mut KimiSession| -> Vec<u32> {
+            assert_eq!(sess.pos, 24);
+            let hs = crate::generate::prefill(&m, sess, &ids[24..], 7, &[]);
+            let mut out = m.logits(&hs[hs.len() - h..], 1);
+            for t in [5u32, 17, 2, 9] {
+                out.extend(m.forward(sess, &[t]));
+            }
+            bits(out)
+        };
+        let mut fresh = m.new_session();
+        crate::generate::prefill(&m, &mut fresh, &ids[..8], 8, &[]);
+        crate::generate::prefill(&m, &mut fresh, &ids[8..24], 8, &[]);
+        let want = tail(&mut fresh);
+        let mut s = m.new_session();
+        crate::generate::prefill(&m, &mut s, &ids[..8], 8, &[]);
+        s.checkpoint(2);
+        crate::generate::prefill(&m, &mut s, &ids[8..24], 8, &[]);
+        s.checkpoint(2);
+        assert_eq!(s.checkpoint_positions(), [8, 24]);
+        // Further: another pass and single tokens.
+        crate::generate::prefill(&m, &mut s, &other, 5, &[]);
+        m.forward(&mut s, &[3]);
+        assert_eq!((s.reachable(30), s.reachable(23), s.reachable(7)), (24, 8, 0));
+        assert!(m.cut_to(&mut s, 20).is_err());
+        m.cut_to(&mut s, 24).unwrap();
+        assert!(tail(&mut s) == want, "after going back to the checkpoint of 24");
+        // From the earlier one, the passes between read again.
+        assert_eq!(s.checkpoint_positions(), [8, 24]);
+        m.cut_to(&mut s, 8).unwrap();
+        assert_eq!(s.checkpoint_positions(), [8]);
+        crate::generate::prefill(&m, &mut s, &ids[8..24], 8, &[]);
+        assert!(tail(&mut s) == want, "after going back to the checkpoint of 8");
+        // The cap: the lowest and the newest stay.
+        let mut s = m.new_session();
+        for (i, c) in ids.chunks(8).enumerate() {
+            crate::generate::prefill(&m, &mut s, c, 8, &[]);
+            s.checkpoint(if i < 3 { 3 } else { 2 });
+        }
+        assert_eq!(s.checkpoint_positions(), [8, 40]);
+        s.checkpoint(0);
+        assert_eq!(s.checkpoint_positions(), [8, 40]);
     }
 }

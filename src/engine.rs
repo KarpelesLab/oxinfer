@@ -387,22 +387,40 @@ pub struct EngineOptions {
     /// Shortest conversation (in tokens) the prompt cache stores (default 64). Key
     /// `prompt_cache_min_tokens`.
     pub prompt_cache_min_tokens: Option<usize>,
-    /// Inkling-2, DeepSeek V4 / V4.1 and Qwen3.5 / 3.6 / 3.8 (dense, MoE, with MTP): in-memory
+    /// Inkling-2, DeepSeek V4 / V4.1, Qwen3.5 / 3.6 / 3.8 (dense, MoE, with MTP), GLM-5.3-Flash,
+    /// Kimi, Raon and Nemotron: in-memory
     /// checkpoints [`Engine::chat`] keeps of a conversation's prompt (the prefix shared by every
     /// conversation with the same system prompt and tools, and each prompt but its last token),
     /// so that the next conversation can reuse the cache up to one of them after a mismatch (a
     /// past reply rendered without its thinking, an edited message) instead of starting over:
     /// the models' convolutions, sliding windows, compressors' rows and recurrent states cannot
-    /// be cut back further than 64 positions otherwise (Qwen3.5's not at all). Each holds the
+    /// be cut back further than 64 positions otherwise (Qwen3.5's, Kimi's, Raon's and Nemotron's
+    /// not at all, or only inside their last pass). Each holds the
     /// sliding layers' last window of keys and values (Inkling-2-Mini: about 650 MB with f32
     /// caches, 180 MB with q8; DeepSeek-V4.1-Flash: about 22 MB, the window's raw keys and the
     /// compressors' pending rows, the compressed keys being shared), or the recurrent layers'
-    /// states (Qwen3.5-4B: about 50 MB, Qwen3.8-27B 150 MB); a draft's state beside it: a
+    /// states (Qwen3.5-4B: about 50 MB, Qwen3.8-27B 150 MB; Kimi K3: 6.3 MB for each of its
+    /// 69 KDA layers, about 430 MB; Raon-1 Nano: 1.05 MB for each of its 18 RDA layers, about
+    /// 19 MB; Nemotron-H Lightning: each Mamba block's state matrices and convolution rows,
+    /// 2.1 MB a block at 64 heads of 64 with a state of 128, about 48 MB for its 23); a
+    /// draft's state beside it: a
     /// few MB, see [`crate::dspark::DsparkDecoder::checkpoint`]. Past
-    /// the cap the lowest one and the newest stay. Default [`DEFAULT_PROMPT_CHECKPOINTS`], 0
+    /// the cap the lowest one and the newest stay.
+    ///
+    /// With `prompt_reuse=exact` a session takes one more, where the last pass before a
+    /// prompt's last cut ends when the tokens after the cut before are read in several passes
+    /// (a prompt longer than a prefill chunk past its last message cut; a raw prompt longer
+    /// than a chunk): a prompt that grows at its end, a raw completion sent again with more
+    /// text or a long last message edited near its end, goes back to it and reads less than a
+    /// chunk again, where it went back to the cut before that. So a session holds at most
+    /// this many checkpoints and one: the extra one only while its last prompt had such a
+    /// pass end or went back to one.
+    ///
+    /// Default [`DEFAULT_PROMPT_CHECKPOINTS`], 0
     /// turns them off: none is kept, and the prompt is still fed in the parts between them
-    /// ([`crate::generate::prompt_cuts`]), so the setting does not change a reply. Key
-    /// `prompt_checkpoints`.
+    /// ([`crate::generate::prompt_cuts`]), so the setting does not change a reply of
+    /// [`Engine::chat`] (with none, [`Engine::send`] puts a turn after the whole cache: see
+    /// there). Key `prompt_checkpoints`.
     pub prompt_checkpoints: Option<usize>,
     /// What a prompt may keep of what its session holds from earlier calls
     /// ([`Engine::chat`], [`Engine::complete_cached`]). `Some(true)` or None (the default): the
@@ -419,11 +437,13 @@ pub struct EngineOptions {
     /// model wrote it) and leaves a reply to depend on its session's past in rounding. For the
     /// families the engine feeds a prompt in parts (Gemma, Qwen, Llama and the other models on
     /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5, Mistral, LongCat, Ripple, Amazon
-    /// Ergo) and a session that goes back to any position or to checkpoints (Qwen4's, with
-    /// n-gram and indexer state, among them); the others (Kimi and Raon, whose recurrent states
-    /// go back only inside their last pass; Nemotron, whose Mamba states do not go back; an MTP
-    /// head's on a model without recurrent layers) keep what they kept before: nothing of
-    /// another prompt, all of their own conversation going on.
+    /// Ergo, Kimi, Raon, Nemotron) and a session that goes back to any position or to
+    /// checkpoints ([`EngineOptions::prompt_checkpoints`]: Qwen4's, with n-gram and indexer
+    /// state, among them; Kimi's and Raon's recurrent states, which go back only inside their
+    /// last pass, and Nemotron's Mamba states, which do not go back, are kept in them); the
+    /// others (an MTP head's on a model without recurrent layers) keep what they kept before:
+    /// nothing of another prompt, all of their own conversation going on. [`Engine::send`]
+    /// follows it too: the engine's own conversation going on is a prompt as any other.
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
@@ -1690,7 +1710,9 @@ impl Lm {
     /// convolutions and sliding windows cannot be cut back further than a few positions;
     /// DeepSeek V4 / V4.1, whose sliding windows and compressors' rows cannot either; with their
     /// drafts, whose state goes back with them; Qwen3.5 / 3.6 / 3.8, Qwen4 and the other models
-    /// with Gated DeltaNet layers, with or without MTP, whose recurrent states cannot at all).
+    /// with Gated DeltaNet layers, with or without MTP, whose recurrent states cannot at all;
+    /// Kimi and Raon, whose KDA / RDA states go back only inside their last pass; Nemotron,
+    /// whose Mamba states do not go back).
     fn checkpoints(&self) -> bool {
         // (The family's own answer, which the command line's loops ask too.)
         use generate::TextLm;
@@ -1703,6 +1725,9 @@ impl Lm {
             Lm::QwenMtp { dec } => dec.model().cuts_prompts(&dec.sess),
             Lm::QwenDspark { dec } => dec.model().cuts_prompts(&dec.sess),
             Lm::Glm5 { model, sess } => model.cuts_prompts(sess),
+            Lm::Kimi { model, sess } => model.cuts_prompts(sess),
+            Lm::Raon { model, sess } => model.cuts_prompts(sess),
+            Lm::Nemotron { model, sess } => model.cuts_prompts(sess),
             _ => false,
         }
     }
@@ -1717,6 +1742,9 @@ impl Lm {
             Lm::QwenMtp { dec } => dec.checkpoint(max),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.checkpoint(max),
             Lm::Glm5 { sess, .. } => sess.checkpoint(max),
+            Lm::Kimi { sess, .. } => sess.checkpoint(max),
+            Lm::Raon { sess, .. } => sess.checkpoint(max),
+            Lm::Nemotron { sess, .. } => sess.checkpoint(max),
             _ => {}
         }
     }
@@ -1731,6 +1759,9 @@ impl Lm {
             Lm::QwenMtp { dec } => dec.has_checkpoint(pos),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.has_checkpoint(pos),
             Lm::Glm5 { sess, .. } => sess.has_checkpoint(pos),
+            Lm::Kimi { sess, .. } => sess.has_checkpoint(pos),
+            Lm::Raon { sess, .. } => sess.has_checkpoint(pos),
+            Lm::Nemotron { sess, .. } => sess.has_checkpoint(pos),
             _ => false,
         }
     }
@@ -1746,6 +1777,9 @@ impl Lm {
             Lm::QwenMtp { dec } if dec.sess.checkpointable() => dec.reachable(len),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.reachable(len),
             Lm::Glm5 { sess, .. } if sess.checkpointable() => sess.reachable(len),
+            Lm::Kimi { sess, .. } => sess.reachable(len),
+            Lm::Raon { sess, .. } => sess.reachable(len),
+            Lm::Nemotron { sess, .. } => sess.reachable(len),
             _ if self.truncatable() => len,
             _ => 0,
         }
@@ -1762,6 +1796,9 @@ impl Lm {
             Lm::QwenMtp { dec } if dec.sess.checkpointable() => Some(dec.cut_to(len)),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => Some(dec.cut_to(len)),
             Lm::Glm5 { sess, .. } if sess.checkpointable() => Some(sess.cut_to(len)),
+            Lm::Kimi { model, sess } => Some(model.cut_to(sess, len)),
+            Lm::Raon { model, sess } => Some(model.cut_to(sess, len)),
+            Lm::Nemotron { sess, .. } => Some(sess.cut_to(len)),
             _ => None,
         };
         if let Some(r) = r {
@@ -1828,6 +1865,9 @@ impl Lm {
                 | Lm::Longcat { .. }
                 | Lm::Ripple { .. }
                 | Lm::Ergo { .. }
+                | Lm::Kimi { .. }
+                | Lm::Raon { .. }
+                | Lm::Nemotron { .. }
         )
     }
     /// The tokens a pass of [`Lm::prefill_only`] reads at most when asked for chunks of
@@ -1851,6 +1891,9 @@ impl Lm {
             Lm::Longcat { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Ripple { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Ergo { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Kimi { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Raon { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Nemotron { model, .. } => TextLm::prefill_chunk(*model, chunk),
             _ => chunk,
         }
     }
@@ -1869,6 +1912,9 @@ impl Lm {
             Lm::Longcat { model, .. } => model.mm_runs_whole(),
             Lm::Ripple { model, .. } => model.mm_runs_whole(),
             Lm::Ergo { model, .. } => model.mm_runs_whole(),
+            Lm::Kimi { model, .. } => model.mm_runs_whole(),
+            Lm::Raon { model, .. } => model.mm_runs_whole(),
+            Lm::Nemotron { model, .. } => model.mm_runs_whole(),
             _ => false,
         }
     }
@@ -1891,6 +1937,9 @@ impl Lm {
             Lm::Longcat { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Ripple { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Ergo { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Kimi { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Raon { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Nemotron { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             _ => bail!("not supported for this model family"),
         }
         Ok(())
@@ -4643,6 +4692,17 @@ impl Engine {
 
     /// Sends a user message and generates the reply, streaming it to `on_delta`.
     ///
+    /// For the chat formats that write a turn after the context (every one but DeepSeek's) the
+    /// turn is appended to the session's tokens, and with `prompt_reuse=exact` (the default)
+    /// the conversation going on is read as a prompt of [`Engine::chat`] is: the cache is kept
+    /// up to where the previous prompt was cut, before its last token, and that token, the
+    /// last reply (as the model wrote it, its thinking included) and the new turn are read in
+    /// the passes of a prompt, so the reply is the one of an engine that held nothing and
+    /// reads the same tokens. What it costs is the last reply read again ([`Stats::cached_tokens`]
+    /// and [`Stats::prompt_tokens`] say how much was kept and read); `prompt_reuse=any` puts
+    /// the turn after the whole cache, as do the cases `Engine::append_turn` lists (no
+    /// checkpoint to go back to, a context that did not come from prompts read here).
+    ///
     /// For the chat formats that render a conversation as a whole (DeepSeek V4 / V4.1) the
     /// engine keeps the session's messages and renders the conversation as
     /// [`Engine::chat`] does, so that a session reads as the encoders write it: in thinking
@@ -4689,9 +4749,9 @@ impl Engine {
         let (mm_text, feats) = self.prepare_media(media)?;
         let prompt = self.user_prompt(&self.fmt.user_content(&mm_text, user));
         // (The answer to a task is not reasoning: the prompt ends on the task's token.)
-        let think = self.config.think && !(self.whole_conversations() && self.config.task.is_some());
-        let reply = self.turn_prompt(&prompt, &feats, think)?.finish(self, on_delta)?;
-        self.turns += 1;
+        let first = Message::user(user).with_media(media.clone());
+        let first = Some(&first).filter(|_| self.turns == 0);
+        let reply = self.append_turn(&prompt, &feats, first, self.turns + 1, on_delta)?;
         self.reminded |= self.config.latest_reminder.is_some();
         Ok(reply)
     }
@@ -4888,8 +4948,7 @@ impl Engine {
         // longer known.)
         self.session = Default::default();
         let prompt = self.fmt.tool_results_prompt(results, self.config.think);
-        let think = self.config.think;
-        self.turn_prompt(&prompt, &[], think)?.finish(self, on_delta)
+        self.append_turn(&prompt, &[], None, self.turns, on_delta)
     }
 
     /// Feeds `prompt` as is (no chat template; `<bos>` first for Gemma in an empty context) and
@@ -5275,12 +5334,6 @@ impl Engine {
         self.turn_ids(ids, feats, think)
     }
 
-    /// [`Engine::turn`] for a rendered chat prompt.
-    fn turn_prompt(&mut self, prompt: &chat::Prompt, feats: &[mm::MmFeature], think: bool) -> Result<PendingTurn> {
-        let ids = prompt.encode(&self.tok)?;
-        self.turn_ids(ids, feats, think)
-    }
-
     /// [`Engine::turn`] for encoded tokens, fed as they are.
     fn turn_ids(&mut self, mut ids: Vec<u32>, feats: &[mm::MmFeature], think: bool) -> Result<PendingTurn> {
         if ids.is_empty() {
@@ -5590,7 +5643,7 @@ impl PendingTurn {
                 let max = limit(dec.sess.pos);
                 // (A session with recurrent layers goes back to a plain turn's start through a
                 // checkpoint there, one more than the prompt's.)
-                let cps = *checkpoints + 1;
+                let cps = *checkpoints + 1 + usize::from(*checkpoints > 0);
                 if max == 0 {
                     empty(0.0)
                 } else if crate::batch::contended() || !dec.drafting() {
@@ -5648,7 +5701,7 @@ impl PendingTurn {
                 // by cutting the session back, or (recurrent layers: Qwen3.5 / 3.6 / 3.8)
                 // through a checkpoint taken there, one more than the prompt's. A session that
                 // does neither (Qwen4-Exp's) keeps its rounds.
-                let cps = *checkpoints + 1;
+                let cps = *checkpoints + 1 + usize::from(*checkpoints > 0);
                 let plain_ok = crate::snapshot::SessionState::truncatable(&dec.sess) || dec.sess.checkpointable();
                 if max == 0 {
                     empty(0.0)
@@ -5698,7 +5751,7 @@ impl PendingTurn {
                 let max = limit(dec.sess.pos);
                 // (The session cannot cut back to a plain turn's start: a checkpoint there, one
                 // more than the prompt's.)
-                let cps = *checkpoints + 1;
+                let cps = *checkpoints + 1 + usize::from(*checkpoints > 0);
                 if max == 0 {
                     empty(0.0)
                 } else if crate::batch::contended() {
@@ -8494,29 +8547,34 @@ mod tests {
     /// What is kept: the prompt but its last token for a request sent again, the head the
     /// conversations share for another question, the previous turn's prompt but its last token
     /// for a next turn (the reply is read again: it was computed by the decoding kernels). On a
-    /// tiny dense Qwen3, a tiny Llama, a tiny Ripple (states cut back to any position; Ripple
-    /// for the families off the Qwen path that are read in parts since: Mistral, LongCat,
-    /// Ripple, Amazon Ergo), a tiny Qwen3.5 (recurrent layers: checkpoints) and a tiny Qwen4
-    /// (recurrent layers, the n-gram conv state and contexts, the indexer's keys:
-    /// checkpoints), plain, with its MTP layer and with a loop adapter (six layers, three of
-    /// them run three times on caches of their own).
+    /// tiny dense Qwen3, a tiny Llama, a tiny Ripple and a tiny Mistral (states cut back to
+    /// any position; the two for the families off the Qwen path: Mistral, LongCat, Ripple,
+    /// Amazon Ergo), and on sessions that go back to checkpoints: a tiny Qwen3.5 (recurrent
+    /// layers), a tiny Kimi and a tiny Raon (KDA / RDA states) and a tiny Nemotron (Mamba
+    /// states) and a tiny Qwen4 (recurrent layers, the n-gram conv state and contexts, the
+    /// indexer's keys), plain, with its MTP layer and with a loop adapter (six layers, three
+    /// of them run three times on caches of their own). Those hold a checkpoint of the head's
+    /// end, of the prompt's last cut and of the last pass end before it.
     #[test]
     fn a_reply_does_not_depend_on_what_its_session_held() {
-        for name in ["qwen3", "llama", "qwen35", "ripple", "qwen4", "qwen4-mtp", "qwen4-loop"] {
+        let names = [
+            "qwen3",
+            "llama",
+            "qwen35",
+            "ripple",
+            "mistral",
+            "kimi",
+            "raon",
+            "nemotron",
+            "qwen4",
+            "qwen4-mtp",
+            "qwen4-loop",
+        ];
+        for name in names {
             let dir = std::env::temp_dir().join(format!("oxinfer-reuse-{name}-{}", std::process::id()));
             let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
-            match name {
-                "ripple" => crate::ripple::tests::write_engine_model(&dir),
-                "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
-                "qwen4" | "qwen4-mtp" => crate::qwen::tiny::write_qwen4(&dir, false).unwrap(),
-                "qwen4-loop" => {
-                    let (lin, full) = ("linear_attention", "full_attention");
-                    crate::qwen::tiny::write_qwen4_layers(&dir, false, &[lin, lin, full, lin, full, lin]).unwrap();
-                    crate::qwen::tiny::write_qwen4_loop(&adapter, (2, 5), &[2, 4], 0.3).unwrap();
-                }
-                _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
-            }
-            let checkpoints = name == "qwen35" || name.starts_with("qwen4");
+            write_reuse_model(name, &dir);
+            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron") || name.starts_with("qwen4");
             let load = |reuse: &str| {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
@@ -8567,14 +8625,20 @@ mod tests {
                 let head = e.shared_prefix_len(ms, &ids);
                 let mut ends = crate::generate::pass_ends(0, head, 8, &[]);
                 ends.extend(crate::generate::pass_ends(head, ids.len() - 1, 8, &[]));
-                (ids, ends)
+                (ids, ends, head)
             };
             let own = ends_of(&request).1;
+            // (`(any, checkpoints)`: on a session that goes back to any position, and on one
+            // that goes back to the checkpoints of a session that read `before` alone: the
+            // head's end, the last cut and the last pass end between the two.)
             let chunks = |before: &[Message]| {
-                let (other, ends) = ends_of(before);
+                let (other, ends, head) = ends_of(before);
                 let same = other.iter().zip(&ids).take_while(|(a, b)| a == b).count();
                 let alike = ends.iter().zip(&own).take_while(|(a, b)| a == b && **a <= same);
-                alike.last().map_or(0, |p| *p.0)
+                let alike: Vec<usize> = alike.map(|p| *p.0).collect();
+                let n = ends.len();
+                let at = |p: &usize| *p == head || *p == ends[n - 1] || (n > 1 && ends[n - 2] > head && *p == ends[n - 2]);
+                (alike.last().map_or(0, |p| *p), alike.iter().rev().find(|p| at(p)).map_or(0, |p| *p))
             };
             for (what, before, kept) in &held {
                 let mut e = load("exact");
@@ -8582,11 +8646,19 @@ mod tests {
                     e.chat(b, &mut quiet).unwrap();
                 }
                 let r = e.chat(&request, &mut quiet).unwrap();
-                let kept = match checkpoints {
-                    true => *kept,
-                    _ => chunks(before.last().unwrap()).max(*kept),
-                };
-                assert_eq!(r.stats.cached_tokens, kept, "{name}, after {what}");
+                let (any, checkpoints) = chunks(before.last().unwrap());
+                let got = r.stats.cached_tokens;
+                match (checkpointed, before.len()) {
+                    (false, _) => assert_eq!(got, any.max(*kept), "{name}, after {what}"),
+                    (true, 1) => assert_eq!(got, checkpoints.max(*kept), "{name}, after {what}"),
+                    // (After several requests the session may hold one more checkpoint: the
+                    // pass end it went back to for the last of them.)
+                    (true, _) => assert!(
+                        got >= checkpoints.max(*kept) && got <= any.max(*kept),
+                        "{name}, after {what}: {got}"
+                    ),
+                }
+                assert!(got >= *kept, "{name}, after {what}: {got}");
                 assert!(steps(&r) == alone, "{name}: the reply after {what} is not the one alone");
             }
             // After a raw prompt of the request's first tokens: what is kept is where the
@@ -8600,9 +8672,15 @@ mod tests {
                 let raw = crate::generate::pass_ends(0, k - 1, 8, &[]);
                 let mut own = crate::generate::pass_ends(0, shared, 8, &[]);
                 own.extend(crate::generate::pass_ends(shared, len - 1, 8, &[]));
-                let alike = raw.iter().zip(&own).take_while(|(a, b)| a == b).last().map_or(0, |p| *p.0);
-                // (A session with checkpoints goes back to the raw prompt's own cut.)
-                let kept = if checkpoints && alike != k - 1 { 0 } else { alike };
+                let alike: Vec<usize> = raw.iter().zip(&own).take_while(|(a, b)| a == b).map(|p| *p.0).collect();
+                // (A session with checkpoints goes back to the raw prompt's own cut and to the
+                // last pass end before it.)
+                let n = raw.len();
+                let at = |p: &usize| *p == raw[n - 1] || (n > 1 && *p == raw[n - 2]);
+                let kept = match checkpointed {
+                    true => alike.iter().rev().find(|p| at(p)).map_or(0, |p| *p),
+                    false => alike.last().map_or(0, |p| *p),
+                };
                 assert_eq!(r.stats.cached_tokens, kept, "{name}, after its first {k} tokens");
                 assert!(
                     steps(&r) == alone,
@@ -8648,7 +8726,7 @@ mod tests {
             // is a cut of both.)
             let again = e.chat(&convo, &mut quiet).unwrap();
             // (A session with checkpoints kept the head's and the last prompt's.)
-            let least = if checkpoints { shared } else { len - 1 };
+            let least = if checkpointed { shared } else { len - 1 };
             assert!(again.stats.cached_tokens >= least, "{name}: {}", again.stats.cached_tokens);
             assert!(steps(&again) == fresh, "{name}: the second turn after the third");
             let mut e = load("exact");
@@ -8661,8 +8739,160 @@ mod tests {
             let mut e = load("any");
             e.chat(&nearly, &mut quiet).unwrap();
             let r = e.chat(&request, &mut quiet).unwrap();
-            if !checkpoints {
+            if !checkpointed {
                 assert!(r.stats.cached_tokens > shared + 16, "{name}: {}", r.stats.cached_tokens);
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A token hook that gives a reply's tokens.
+    struct Forced(Vec<u32>);
+    impl crate::token_hook::TokenHook for Forced {
+        fn on_token(&mut self, _reply: &[u32]) -> Vec<u32> {
+            Vec::new()
+        }
+        fn on_start(&mut self) -> Vec<u32> {
+            self.0.clone()
+        }
+    }
+
+    /// Writes the tiny model `name` of the reuse tests into `dir`.
+    fn write_reuse_model(name: &str, dir: &Path) {
+        match name {
+            "ripple" => crate::ripple::tests::write_engine_model(dir),
+            "kimi" => crate::kimi::tests::write_engine_model(dir),
+            "raon" => crate::raon::tests::write_engine_model(dir),
+            "nemotron" => crate::nemotron::tests::write_engine_model(dir),
+            "mistral" => drop(crate::mistral4::tiny::write_tiny(dir, serde_json::json!({})).unwrap()),
+            "qwen35" => crate::qwen::tiny::write(dir, false, false).unwrap(),
+            "qwen3" | "llama" => crate::qwen::tiny::write_dense(dir, name == "llama").unwrap(),
+            "qwen4" | "qwen4-mtp" => crate::qwen::tiny::write_qwen4(dir, false).unwrap(),
+            "qwen4-loop" => {
+                let (lin, full) = ("linear_attention", "full_attention");
+                crate::qwen::tiny::write_qwen4_layers(dir, false, &[lin, lin, full, lin, full, lin]).unwrap();
+                let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
+                crate::qwen::tiny::write_qwen4_loop(&adapter, (2, 5), &[2, 4], 0.3).unwrap();
+            }
+            _ => panic!("no tiny model {name}"),
+        }
+    }
+
+    /// [`Engine::send`] with a format that appends a turn to the context
+    /// (`prompt_reuse=exact`): the session's conversation going on is a prompt as any other.
+    /// It keeps the cache up to the previous prompt's last cut and reads that prompt's last
+    /// token, the reply and the new turn as a prompt, so a second and a third reply have the
+    /// bits of the replies of an engine that held nothing and is given the conversation whole
+    /// ([`Engine::chat`]; the replies are held to a schema, so that their text is their
+    /// tokens, or, for the two formats without a grammar, read from a token hook: their steps'
+    /// log-probabilities are the model's all the same). With `prompt_reuse=any` the turn goes
+    /// after the whole cache, as before. On
+    /// sessions that go back to any position (a tiny Qwen3, Llama, Ripple and Mistral) and to
+    /// checkpoints (a tiny Qwen3.5, Kimi, Raon and Nemotron).
+    #[test]
+    fn sessions_that_go_on_match_the_conversation_alone() {
+        let schema = crate::constrain::ResponseFormat::JsonSchema(
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
+        );
+        for name in ["qwen3", "llama", "qwen35", "ripple", "mistral", "kimi", "raon", "nemotron"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-send-{name}-{}", std::process::id()));
+            write_reuse_model(name, &dir);
+            let load = |reuse: &str| {
+                let mut o = cpu_options();
+                o.set("prefill_chunk", "8").unwrap();
+                o.set("prompt_reuse", reuse).unwrap();
+                o.set("lookup", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 14;
+                e.config_mut().think = false;
+                e.config_mut().system = SystemPrompt::Text("You answer briefly. ".repeat(2));
+                e.config_mut().logprobs = Some(64);
+                if e.fmt.tag_tokens().is_none() && e.fmt.text_marks().is_none() {
+                    e.config_mut().response_format = schema.clone();
+                } else {
+                    e.set_token_hook(Some(Box::new(Forced(b"{\"a\": 2718281}".iter().map(|&b| b as u32).collect()))));
+                }
+                e
+            };
+            let asks = ["Name a famous library, please.", "And another one, further south?", "Thanks."];
+            let mut e = load("exact");
+            let as_written = matches!(name, "qwen3" | "llama" | "qwen35" | "mistral");
+            let mut sent: Vec<Message> = Vec::new();
+            // (Where the session's prompts were cut: the head's end, then before each one's
+            // last token.)
+            let mut cuts: Vec<usize> = Vec::new();
+            let mut whole = 0;
+            for (turn, ask) in asks.iter().enumerate() {
+                let held = e.context_len();
+                let r = e.send(ask, &mut quiet).unwrap();
+                assert!(r.text.is_ascii() && r.text.starts_with('{'), "{name}: {:?}", r.text);
+                sent.push(Message::user(*ask));
+                // What the turn kept: the cache up to the previous prompt's last cut.
+                let len = r.stats.cached_tokens + r.stats.prompt_tokens;
+                let ids = e.history[..len].to_vec();
+                assert_eq!(r.stats.cached_tokens, cuts.last().copied().unwrap_or(0), "{name}, turn {turn}");
+                assert!(turn == 0 || (len > held && r.stats.cached_tokens < held), "{name}, turn {turn}");
+                if turn == 0 {
+                    let head = e.shared_prefix_len(&sent, &ids);
+                    assert!(head > 8 && head + 1 < len, "{name}: a head of {head} in {len}");
+                    cuts.push(head);
+                }
+                cuts.push(len - 1);
+                // An engine that held nothing and reads the session's tokens in the passes of
+                // a prompt cut at those places.
+                let mut f = load("exact");
+                let mut at = 0;
+                for &c in &cuts {
+                    f.lm.prefill_only(&ids[at..c], f.prefill_chunk, &[]).unwrap();
+                    f.history.extend_from_slice(&ids[at..c]);
+                    at = c;
+                }
+                let read = f.turn_prepared(ids[at..].to_vec(), TurnMedia::default(), false).unwrap();
+                let read = read.finish(&mut f, &mut quiet).unwrap();
+                assert!(
+                    steps(&r) == steps(&read),
+                    "{name}: reply {turn} of the session is not the one after its tokens read alone"
+                );
+                // The conversation given whole, where the format renders it as the session
+                // holds it: the first turn of all, every turn of the four formats that write
+                // a past reply as the model wrote it (Ripple's and Kimi's mark it otherwise,
+                // Raon's trims it).
+                let mut f = load("exact");
+                let alone = f.chat(&sent, &mut quiet).unwrap();
+                assert_eq!(alone.stats.cached_tokens, 0);
+                if ids_of(&f, &sent) == ids {
+                    whole += 1;
+                    assert!(
+                        steps(&r) == steps(&alone),
+                        "{name}: reply {turn} of the session is not the conversation's alone"
+                    );
+                    assert_eq!(e.passes, f.passes, "{name}, turn {turn}");
+                } else {
+                    assert!(turn > 0 && !as_written, "{name}, turn {turn}: not the conversation's prompt");
+                }
+                sent.push(Message::assistant(r.text.clone()));
+            }
+            assert!(whole == asks.len() || !as_written, "{name}: {whole}");
+            // `prompt_reuse=any`: after the whole cache.
+            let mut a = load("any");
+            a.send(asks[0], &mut quiet).unwrap();
+            let held = a.context_len();
+            let a2 = a.send(asks[1], &mut quiet).unwrap();
+            assert_eq!(a2.stats.cached_tokens, 0, "{name}");
+            assert!(a2.stats.prompt_tokens < held, "{name}: {} read", a2.stats.prompt_tokens);
+            assert!(a.context_len() >= held + a2.stats.prompt_tokens, "{name}");
+            // Without checkpoints a session that cannot go back otherwise goes on after its
+            // cache too.
+            if matches!(name, "qwen35" | "kimi" | "raon" | "nemotron") {
+                let mut o = cpu_options();
+                o.set("prompt_checkpoints", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 6;
+                e.send(asks[0], &mut quiet).unwrap();
+                let held = e.context_len();
+                let r = e.send(asks[1], &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, 0, "{name}");
+                assert!(r.stats.prompt_tokens < held, "{name}: {}", r.stats.prompt_tokens);
             }
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -8741,16 +8971,15 @@ mod tests {
     /// to the last end of a chunk the two prompts share (their passes end every
     /// `prefill_chunk` tokens and before the last token), and the reply after it has the bits
     /// of a session that held nothing; so has a prompt that turns away from the session's
-    /// inside a chunk. A session with checkpoints (a tiny Qwen3.5) goes back to a prompt's
-    /// last cut only: it keeps a prompt that grew when a chunk ended there, else nothing.
+    /// inside a chunk. A session with checkpoints (a tiny Qwen3.5, Kimi, Raon, Nemotron) goes
+    /// back to the last end of a chunk before a prompt's last token, of which it keeps a
+    /// checkpoint beside the one of the prompt's last cut: a prompt that grew keeps as much.
     #[test]
     fn a_raw_prompt_that_grows_keeps_its_chunks() {
-        for name in ["qwen3", "llama", "qwen35"] {
+        for name in ["qwen3", "llama", "qwen35", "mistral", "kimi", "raon", "nemotron"] {
             let dir = std::env::temp_dir().join(format!("oxinfer-reuse-raw-{name}-{}", std::process::id()));
-            match name {
-                "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
-                _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
-            }
+            write_reuse_model(name, &dir);
+            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron");
             let load = || {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
@@ -8769,25 +8998,33 @@ mod tests {
             let mut held = 0usize;
             for n in [21, 22, 39, 40, 41, 60] {
                 let r = e.complete_ids_cached(&ids[..n], &mut quiet).unwrap();
-                // (Of the prompt before: the chunks that end before its last token.)
-                // (A session with checkpoints: its prompt's last cut, when a chunk ends there.)
-                let kept = match name {
-                    "qwen35" if held == 0 || !(held - 1).is_multiple_of(8) => 0,
-                    "qwen35" => held - 1,
-                    _ => held.saturating_sub(1) / 8 * 8,
-                };
+                // (Of the prompt before: the chunks that end before its last token. A session
+                // with checkpoints has one of the last of them.)
+                let kept = held.saturating_sub(1) / 8 * 8;
                 assert_eq!(r.stats.cached_tokens, kept, "{name}: {n} tokens after {held}");
                 assert!(steps(&r) == fresh(n), "{name}: {n} tokens after {held} are not the reply alone");
+                // What the session holds for it: a checkpoint before the prompt's last token,
+                // one at the last chunk end before that, and at most one older (the default
+                // `prompt_checkpoints` of 2, and one). (Kimi's and Raon's sessions also go
+                // back inside their last pass, which is no checkpoint.)
+                if matches!(name, "qwen35" | "nemotron") {
+                    let at: Vec<usize> = (1..n).filter(|&p| e.lm.reachable(p) == p).collect();
+                    let end = (n - 2) / 8 * 8;
+                    assert!(at.len() <= DEFAULT_PROMPT_CHECKPOINTS + 1, "{name}: checkpoints at {at:?}");
+                    assert!(at.ends_with(&[end, n - 1]), "{name}: checkpoints at {at:?} of {n}");
+                }
                 held = n;
             }
-            // The same prompt again: all but its last token. A shorter one: its own chunks.
+            // The same prompt again: all but its last token. A shorter one: its own chunks
+            // (a session with checkpoints: the latest it has of them, which is the one a
+            // prompt before this one went back to).
             let r = e.complete_ids_cached(&ids[..60], &mut quiet).unwrap();
             assert_eq!(r.stats.cached_tokens, 59, "{name}");
             assert!(steps(&r) == fresh(60), "{name}: sent again");
             let r = e.complete_ids_cached(&ids[..30], &mut quiet).unwrap();
             assert_eq!(
                 r.stats.cached_tokens,
-                if name == "qwen35" { 0 } else { 24 },
+                if checkpointed { 16 } else { 24 },
                 "{name}: a shorter prompt"
             );
             assert!(steps(&r) == fresh(30), "{name}: a shorter prompt");
@@ -8795,7 +9032,7 @@ mod tests {
             let mut other = ids[..29].to_vec();
             other.extend(ids[..25].iter().rev());
             let r = e.complete_ids_cached(&other, &mut quiet).unwrap();
-            assert_eq!(r.stats.cached_tokens, if name == "qwen35" { 0 } else { 24 }, "{name}: another end");
+            assert_eq!(r.stats.cached_tokens, 24, "{name}: another end");
             let alone = steps(&load().complete_ids_cached(&other, &mut quiet).unwrap());
             assert!(steps(&r) == alone, "{name}: another end");
             std::fs::remove_dir_all(&dir).ok();
