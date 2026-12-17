@@ -54,8 +54,9 @@ pub fn hinted(bytes: usize) -> bool {
 }
 
 /// A first write to a hinted buffer that takes this long waited for the system to find a huge
-/// page ([`advise`]): one that is free is zeroed in a tenth of a millisecond, and a failed
-/// search for one took 1.5 to 26 ms where this was measured.
+/// page ([`advise`]): zeroing a free one's 2 MB takes about a tenth of a millisecond, and the
+/// restores above waited 29 to 495 ms a huge page (9.6 to 165.8 s over 335 of them). Not
+/// measured: how many waits fall between the two.
 const SLOW_FAULT: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// How long the hint is left out after such a write, doubled each time the next one waits
@@ -83,8 +84,8 @@ static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 /// for 0.27 to 0.30 s, `compact_stall` of `/proc/vmstat` rising by 5,240 to 6,372
 /// (docs/performance.md).
 /// So the hint measures itself: the first huge page of the range is written here (the byte it
-/// holds, written back), and when that takes [`SLOW_FAULT`] the range's hint is taken back and
-/// none is given for [`BACKOFF`], twice as long each time the next try waits too (64 s at
+/// holds, written back), and when that takes 0.5 ms or more (`SLOW_FAULT`) the range's hint is taken back and
+/// none is given for 1 s (`BACKOFF`), twice as long each time the next try waits too (64 s at
 /// most). `OXINFER_HUGE_PAGES=always`: the hint whatever it costs, as before. The caller owns
 /// the range (a block the allocator just made): no other thread reads it meanwhile.
 pub fn advise(p: *mut u8, bytes: usize) {

@@ -987,7 +987,7 @@ far longer than 256 tokens arriving beside a full set of promises.
 ##### A fourth round: what the third left
 
 December 17, the same card (an RTX 5080, 16 GB, 1.9 GB of it another process's), the
-machine at load averages of 8 to 30.
+machine at load averages of 6 to 16.
 
 - **Speculative rounds leave the huge-page hint out too, and the hint now measures
   itself.** Qwen3-8B Q4_K_M with its DSpark draft (`--spec-draft-fixed --draft-tokens 8
@@ -1016,8 +1016,8 @@ machine at load averages of 8 to 30.
   elsewhere: with no huge page free, every 2 MB of
   a hinted buffer waited for a compaction that failed, and restoring a conversation took
   up to 166 s for 0.3. The allocator now writes the first huge page of a hinted range
-  itself and times it (one that is free is zeroed in 0.1 ms; a failed search took 1.5 to
-  26 ms): at 0.5 ms or more the hint is taken back for that range and not given for 1 s,
+  itself and times it (zeroing a free one's 2 MB takes about 0.1 ms; the restores above
+  waited 29 to 495 ms a huge page, 335 of them): at 0.5 ms or more the hint is taken back for that range and not given for 1 s,
   doubled up to 64 s while the tries still wait. `OXINFER_HUGE_PAGES=always` is the hint
   of before, `0` none.
 - **A long prompt beside a full set of promises, and requests that name no

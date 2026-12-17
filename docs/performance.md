@@ -8138,7 +8138,7 @@ fault; `OXINFER_HUGE_PAGES=0` turns the hint off. A library user installs it wit
 `#[global_allocator]` (the measuring examples do). The buffers of a decode step and of a
 speculative round do not take the hint (`huge_alloc::hinted`), and the allocator times the
 first write to each hinted range: where it waited for the system to find a huge page (0.5
-ms or more; a free one is zeroed in 0.1) the hint is taken back and left out for 1 s,
+ms or more; zeroing a free one takes about 0.1) the hint is taken back and left out for 1 s,
 doubled up to 64 s while tries still wait (`OXINFER_HUGE_PAGES=always` keeps it whatever
 it costs). On a machine with 22 of 125 GB free in pieces the hint cost a restored
 conversation of 0.67 GB 9.6 to 165.8 s for 0.3
