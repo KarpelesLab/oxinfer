@@ -172,8 +172,8 @@ impl QwenModel<'_> {
     /// device whose plans have no [`crate::gpu::decode::DecodePlan::step_rows_capture`]) run
     /// one after the other. Gated DeltaNet layers run on each row's own recurrent states;
     /// Qwen4's rows also take their own n-gram rows, indexer keys and selections
-    /// (`exp_gpu_step_rows` in `qwen4exp.rs`; on the CPU `exp_forward_rows`, at most 7 rows a
-    /// pass).
+    /// (`exp_gpu_step_rows` in `qwen4exp.rs`; on the CPU `exp_forward_rows`, up to 15 rows a
+    /// pass on quantized weights, 7 on bf16).
     pub fn forward_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
@@ -220,11 +220,12 @@ impl QwenModel<'_> {
             for s in sess.iter_mut() {
                 s.gpu_rec = None;
             }
-            // (Not the wider columns `batch_scope` gives the other models: 8 rows of the
-            // UD-Q4_K_M GGUF as 8 columns of one pass were 2.2e-4 off in the logits (0 of 112
-            // tokens), and 2 and 4 rows had the one-token steps' bits; which of its matrices
-            // does not keep them past 7 columns was not looked for. More than 7 rows are split
-            // evenly, 8 as two passes of 4.)
+            // The wider columns `batch_scope` gives the other models: 8 to 15 rows are one
+            // pass over the weights. (Until December 2026 they were split, 8 as two passes of
+            // 4: as 8 columns the UD-Q4_K_M GGUF was 2.2e-4 off in the logits, because the
+            // routed experts took the prompt's GEMM from 8 rows whatever the decode kernels'
+            // limit was; see `decode_rows` in `moe.rs`.)
+            let _wide = self.batch_scope(b);
             let hs = self.exp_forward_rows(ex, sess, tokens);
             return hs
                 .chunks(self.batch_width().max(1) * h)
@@ -602,6 +603,48 @@ pub(crate) mod tests {
                         assert_eq!(alone[j].pos, batch[j].pos);
                         toks[j] = crate::sampler::argmax(&want[k]);
                     }
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A mixture of experts in a batched step of 8 to 15 rows: the routed experts stay on the
+    /// decode kernels with the dense matrices of the pass (`decode_rows` in `moe.rs`; they took
+    /// the prompt's GEMM from 8 rows, and a row was then not its one-token step). The tiny
+    /// Qwen3.5 with experts (recurrent layers; `forward_hidden_batch`) and the tiny Qwen4
+    /// (`exp_forward_rows`), Q8 and Q4, 5, 8, 9, 12 and 15 rows; bf16 (7 columns a pass) too.
+    #[test]
+    fn expert_rows_past_seven_match_one_token_steps() {
+        crate::pool::init(3);
+        for what in ["qwen35-moe", "qwen4"] {
+            let dir = crate::testdir::path(&format!("cpu-moe-rows-{what}"));
+            match what {
+                "qwen4" => crate::qwen::tiny::write_qwen4(&dir, false).unwrap(),
+                _ => crate::qwen::tiny::write(&dir, true, false).unwrap(),
+            }
+            let files = ModelFiles::open(&dir, true).unwrap();
+            for quant in [Quant::Q8, Quant::Q4, Quant::Bf16] {
+                let m = QwenModel::load(QwenConfig::load(&dir).unwrap(), &files, quant).unwrap();
+                for n in [5u32, 8, 9, 12, 15] {
+                    let prefill = |i: u32| {
+                        let p: Vec<u32> = (0..4 + 5 * (i % 6)).map(|j| (i * 31 + j * 7 + 3) % 256).collect();
+                        let mut s = m.new_session();
+                        m.forward(&mut s, &p);
+                        s
+                    };
+                    let mut alone: Vec<QwenSession> = (0..n).map(prefill).collect();
+                    let mut batch: Vec<QwenSession> = (0..n).map(prefill).collect();
+                    for step in 0..3u32 {
+                        let toks: Vec<u32> = (0..n).map(|i| (i * 17 + step * 23 + 1) % 256).collect();
+                        let want: Vec<Vec<f32>> = alone.iter_mut().zip(&toks).map(|(s, &t)| m.forward(s, &[t])).collect();
+                        let mut refs: Vec<&mut QwenSession> = batch.iter_mut().collect();
+                        let got = m.forward_batch(&mut refs, &toks);
+                        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(bits(g), bits(w), "{what} {quant:?}, {n} rows, step {step}, row {i}");
+                        }
+                    }
+                    assert_eq!(crate::kernels::decode_max_tokens(), 7);
                 }
             }
             std::fs::remove_dir_all(&dir).unwrap();

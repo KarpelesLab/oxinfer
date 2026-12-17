@@ -227,6 +227,16 @@ pub(crate) unsafe fn router_chunk(router: &[f32], x: &[f32], h: usize, ne: usize
 }
 
 /// Router logits `[t, ne]` of `t` rows of `x` (`[t, h]`) against `router` (`[ne, h]`, f32):
+/// Whether a pass of `t` rows runs the experts on the batch-invariant decode kernels
+/// ([`Experts::forward_batched`]): up to [`crate::kernels::decode_max_tokens`] rows (7 unless a
+/// speculative decoder or a batched step raised it), as the dense matrices of the same pass do.
+/// (Until December 2026 the experts took the prefill GEMM from 8 rows whatever the limit: a
+/// batched step of 8 to 15 rows of a mixture of experts then had the decode kernels' sums in
+/// its dense matrices and the GEMM's in its experts, 2e-4 from its one-token steps' logits.)
+fn decode_rows(t: usize) -> bool {
+    t <= crate::kernels::decode_max_tokens()
+}
+
 /// `logits[ti * ne + e] = dot(router row e, x row ti)`. A decode step's (a few thousand dot
 /// products of the hidden width, 30-50 us on one thread per layer) run in chunks of experts over
 /// the pool, prompts a task per token; the same dot products either way, so the same bits.
@@ -875,7 +885,7 @@ impl<'a> Experts<'a> {
         hook: Option<&crate::intervene::NeuronHook>,
         extra: Extra,
     ) {
-        if need.is_none() && t < TN && crate::kernels::moe_batched() && self.batched_ok(t, h, routes, None) {
+        if need.is_none() && decode_rows(t) && crate::kernels::moe_batched() && self.batched_ok(t, h, routes, None) {
             let done = self.forward_batched(x, t, h, routes, y, hook, None, Some(extra));
             debug_assert!(done);
             return;
@@ -913,7 +923,7 @@ impl<'a> Experts<'a> {
         }
         let mi = self.inter;
         let act = self.act;
-        if t < TN && crate::kernels::moe_batched() && self.forward_batched(x, t, h, routes, y, hook, shared, None) {
+        if decode_rows(t) && crate::kernels::moe_batched() && self.forward_batched(x, t, h, routes, y, hook, shared, None) {
             return;
         }
         if let Some(s) = shared {
