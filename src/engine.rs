@@ -1743,6 +1743,7 @@ impl Lm {
             Lm::GemmaDspark { dec } => dec.write_state(w),
             Lm::Inkling2 { sess, .. } => sess.write_state(w),
             Lm::DeepSeek4 { sess, .. } => sess.write_state(w),
+            Lm::Mistral5 { sess, .. } => sess.write_state(w),
             Lm::Inkling2Dspark { dec } => dec.write_state(w),
             Lm::DeepSeek4Dspark { dec } => dec.write_state(w),
             _ => bail!("session snapshots are not supported for this model family"),
@@ -1759,6 +1760,7 @@ impl Lm {
             Lm::GemmaDspark { dec } => dec.read_state(r),
             Lm::Inkling2 { sess, .. } => sess.read_state(r),
             Lm::DeepSeek4 { sess, .. } => sess.read_state(r),
+            Lm::Mistral5 { sess, .. } => sess.read_state(r),
             Lm::Inkling2Dspark { dec } => dec.read_state(r),
             Lm::DeepSeek4Dspark { dec } => dec.read_state(r),
             _ => bail!("session snapshots are not supported for this model family"),
@@ -1773,7 +1775,7 @@ impl Lm {
             Lm::QwenDspark { dec } => dec.sess.exp.is_none(),
             Lm::Inkling2 { model, .. } => model.snapshots(),
             Lm::Inkling2Dspark { dec } => dec.model().snapshots(),
-            Lm::DeepSeek4 { .. } | Lm::DeepSeek4Dspark { .. } => true,
+            Lm::DeepSeek4 { .. } | Lm::DeepSeek4Dspark { .. } | Lm::Mistral5 { .. } => true,
             _ => false,
         }
     }
@@ -2081,6 +2083,7 @@ impl Lm {
             Lm::Inkling2 { sess, .. } => sess.cache_bytes(),
             Lm::Inkling2Dspark { dec } => dec.sess.cache_bytes(),
             Lm::DeepSeek4 { sess, .. } => sess.cache_bytes(),
+            Lm::Mistral5 { sess, .. } => sess.heap_bytes(),
             Lm::DeepSeek4Dspark { dec } => dec.sess.cache_bytes(),
             _ => return None,
         })
@@ -9645,10 +9648,11 @@ mod tests {
     /// question after the same system prompt.
     #[test]
     fn a_reply_does_not_depend_on_the_snapshot_it_starts_from() {
-        for name in ["qwen3", "qwen35"] {
+        for name in ["qwen3", "qwen35", "mistral5"] {
             let dir = crate::testdir::path(&format!("reuse-pc-{name}"));
             match name {
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
+                "mistral5" => write_reuse_model(name, &dir),
                 _ => crate::qwen::tiny::write_dense(&dir, false).unwrap(),
             }
             let cache = dir.join("cache");

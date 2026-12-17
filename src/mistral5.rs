@@ -659,6 +659,57 @@ impl Mistral5Session {
     }
 }
 
+impl crate::snapshot::SessionState for Mistral5Session {
+    /// The position, each recurrent block's convolution inputs and state, each attention
+    /// block's cache with its indexer keys. Not the checkpoints: a session read back goes on
+    /// from where it was written.
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u64s("mi5.pos", &[self.pos as u64, self.blocks.len() as u64])?;
+        for (i, b) in self.blocks.iter().enumerate() {
+            match b {
+                BlockState::Gdp { conv, state } => {
+                    w.f32s(&format!("mi5.{i}.conv"), conv)?;
+                    w.f32s(&format!("mi5.{i}.state"), state)?;
+                }
+                BlockState::Attn(c) => {
+                    ensure!(c.len == self.pos, "Mistral 5: block {i} holds {} of {} positions", c.len, self.pos);
+                    crate::snapshot::write_kv(w, &format!("mi5.{i}"), c)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        let h = r.u64s_exact("mi5.pos", 2)?;
+        let pos = usize::try_from(h[0]).context("snapshot: position")?;
+        if h[1] != self.blocks.len() as u64 {
+            bail!("snapshot: the Mistral 5 state does not match the model");
+        }
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            match b {
+                BlockState::Gdp { conv, state } => {
+                    r.f32s_into(&format!("mi5.{i}.conv"), conv)?;
+                    r.f32s_into(&format!("mi5.{i}.state"), state)?;
+                }
+                BlockState::Attn(c) => {
+                    crate::snapshot::read_kv(r, &format!("mi5.{i}"), c, pos)?;
+                    if pos > 0 && c.aux().len() != pos * c.aux_dim.max(1) {
+                        bail!("snapshot: block {i} has no indexer keys");
+                    }
+                }
+            }
+        }
+        self.pos = pos;
+        self.checkpoints.clear();
+        Ok(())
+    }
+
+    fn truncatable(&self) -> bool {
+        false
+    }
+}
+
 pub struct Mistral5Model<'a> {
     pub cfg: Mistral5Config,
     pub quant: Quant,
