@@ -2964,6 +2964,117 @@ What is left on this GPU:
 - **Cohere**: unchanged this round (the cross-attention keys on the host, one pass per encoder
   chunk).
 
+#### What exact verification costs on Metal (December 17)
+
+A drafter's rounds verified on the fast kernels (`fast_verify`, `metal_fastv.metal`) are the one
+place where a reply still followed what its session held
+([server.md](server.md#concurrent-requests), "Whatever its session held"): the policies
+choose a round's length from times and acceptances measured over the replies before, and on
+Metal a round's length shows in its rounding. Where it comes from, in the plans
+(`MetalBackend::build_plan_inner`):
+
+- a round without drafts is a one-token step, on the one-token kernels, and a round with
+  drafts runs its tokens, the first included, on the fast matmuls;
+- on the GPUs of M1 to M3 a matrix takes the fast matmul only from some number of tokens on
+  (`fv_m3_from`: 3 tokens from 4096 rows, 6 from 2048, never below), so that a matrix's kernel
+  follows the round's length there a second time;
+- the fast matmul itself does not: a token's row has the same bits alone, first or last of a
+  pass of any length, in either token tile and on the kernels of 8 and of 16 tokens
+  (`decode_fv_rows_do_not_depend_on_the_pass`: 9 formats, 5 modes, 12 passes against the pass
+  of 16).
+
+So a fast plan would give a row the same bits at any length if rounds without drafts ran on it
+too, with every matrix on one kernel: fast and independent of the rounds, though not plain
+decoding's bits. What that costs is the fast matmul at one token, which takes what it takes at
+8 (`decode_fv_bench`, M3 Ultra, us against the one-token kernel, a matrix / a gate and up
+pair):
+
+| | 4096 x 4096 | 12288 x 4096 | 4096 x 12288 | 17408 x 5120 |
+|---|---:|---:|---:|---:|
+| bf16, one-token kernel | 46 / 79 | 133 / 256 | 131 / 259 | 231 / 456 |
+| bf16, fast at 1 to 8 tokens | 48 / 83 | 137 / 275 | 138 / 272 | 246 / 514 |
+| Q8_0, one-token kernel | 28 / 39 | 84 / 135 | 88 / 139 | 125 / 237 |
+| Q8_0, fast at 1 to 8 tokens | 39 / 64 | 79 / 147 | 107 / 202 | 138 / 277 |
+| Q4_K, one-token kernel | 25 / 32 | 97 / 82 | 66 / 82 | 158 / 141 |
+| Q4_K, fast at 1 to 8 tokens | 52 / 91 | 81 / 151 | 147 / 272 | 139 / 267 |
+
+A bf16 model's plain rounds would cost 3% to 13% more on it; a Q8_0 model's pairs 1.1 to 1.6
+times and a Q4_K model's 1.8 to 3.3 times a one-token step's (on an M5 Max a fast pass of 2
+tokens is 1.26 plain steps at Q8_0 and 1.92 at Q4_K_M,
+[above](#speculative-decoding-policies-retuned-november-2026)), and a DSpark policy decodes
+plainly in most rounds of a prose reply: not built. The exact multi-token kernels are the
+other way to the same bits at any length, those of one-token steps, and what they cost goes
+by how long a drafter's rounds are.
+
+M3 Ultra (the Mac Studio above, a live cluster member; `examples/draft_exact.rs`: 8 prompts
+(code, prose, a story, arithmetic, a rewrite, a table, a translation, a comparison), 300
+greedy tokens each, one engine that served another request first, three runs, tok/s over the
+replies' tokens), with the machine's own kernels and with those of the later GPUs
+(`OXINFER_METAL_TUNE=m5`: the kernel choices of an M4 / M5, not their speed):
+
+| | plain | fast | exact | exact against fast |
+|---|---:|---:|---:|---:|
+| Qwen3-8B Q4_K_M, its DSpark draft (Q4_K_M) | 106.1-107.2 | 119.8-122.4 | 100.6-101.9 | -16% to -17% |
+| the same, `OXINFER_METAL_TUNE=m5` | 106.2-107.0 | 115.8-119.0 | 99.3-99.8 | -14% to -17% |
+| Qwen3-8B Q4_K_M, prompt lookup alone | | 109.9-110.4 | 106.8-107.9 | -2% to -3% |
+| the same, `OXINFER_METAL_TUNE=m5` | | 109.1-110.1 | 106.2-107.0 | -3% |
+| Qwen3.5-4B bf16, its MTP layer | 79.0-79.5 | 94.8-94.9 | 101.1-102.1 | +7% to +8% |
+| the same, `OXINFER_METAL_TUNE=m5` | 79.1-79.5 | 93.6-93.8 | 101.4-102.1 | +8% to +9% |
+| Qwen3.5-4B bf16, prompt lookup alone | | 81.3-82.0 | 81.5-82.0 | 0% |
+| the same, `OXINFER_METAL_TUNE=m5` | | 81.4-81.7 | 81.9-82.0 | 0% |
+
+(The DSpark draft on a session that held nothing, each request on an engine of its own: 135.9
+fast against 106.6 exact, 128.8 against 98.3 with the later GPUs' kernels; the policy of a
+used session drafts less.) An MTP layer's rounds are of 4 tokens at most by default, where the
+exact kernels are the cheaper ones (its policy drafts a little less and verifies for less: 870
+to 895 passes for the 2105 tokens against 785); prompt lookup alone drafts in few rounds;
+a DSpark draft's blocks are of 8 tokens, where an exact pass costs two to four one-token
+steps, and its policy then decodes plainly most rounds, below plain decoding for what the
+probes cost (M5 Max, [fast verification](qwen.md#fast-verification): Qwen3-8B Q8_0 84.2
+against 125.5, Gemma 4 12B 52.6 against 92.6, Gemma 4 31B at 4 bits 25.9 against 46.2, under
+plain decoding).
+
+The texts do not show it at this length: all 16 replies of each row, on a session that held
+nothing and on a used one, are plain decoding's token for token, with the fast kernels as
+with the exact ones (so are the 3 runs' used sessions among themselves). The bits do
+(`--bits`: the log-probabilities of the 4 most likely tokens of each of 100 steps, the 8
+replies of a used session against those of sessions that held nothing; the same counts with
+the machine's kernels and with the later GPUs' unless two are given):
+
+| | fast: replies with the same bits | exact |
+|---|---:|---:|
+| Qwen3-8B with its DSpark draft | 0 of 8 | 8 of 8 |
+| Qwen3-8B, prompt lookup alone | 2 of 8 / 0 of 8 | 8 of 8 |
+| Qwen3.5-4B with its MTP layer | 0 of 8 | 8 of 8 |
+| Qwen3.5-4B, prompt lookup alone | 2 of 8 / 3 of 8 | 8 of 8 |
+
+On the fast kernels the two sessions part where their rounds first differ, between the 2nd and
+the 10th step, and 80% to 93% of a reply's entries are other bits with a draft or an MTP
+layer. Verified exactly, the sessions ran other rounds too (the MTP layer's 8 replies in 319
+passes on the used session and 337 on the others) and gave the same bits. Against plain
+decoding, exact rounds give its bits with prompt lookup alone (8 of 8). A DSpark decoder's
+replies are plain decoding's from the second step on, and an MTP decoder's differ from it in
+rounding at every step: from the first in both cases, which no round precedes and which is
+the same on every session, so it is the decoders' own reading of the prompt and not their
+rounds (not traced further).
+
+**The defaults since** (`spec_cost::fast_verify_for`): on Metal an MTP layer's rounds and
+prompt lookup's own are verified exactly, which costs them nothing to 3% and gives the same
+bits whatever the rounds, so whatever the session held; a DSpark draft's rounds keep the fast
+kernels, which exact verification slows by 14% to 17% here and by 22% to 44% on an M5 Max,
+and are the exception left: `fast_verify=0` (`--exact-verify`) for the bits of a session that
+held nothing there too, at that price, and `fast_verify=1` (`--fast-verify`) for the fast
+kernels with every drafter. Lookup's drafts inside an MTP or a DSpark decoder's rounds are
+verified as that decoder's. The build with these defaults on the same prompts, two runs:
+Qwen3.5-4B with its MTP layer 101.0 to 101.5 tok/s (101.4 to 101.9 with the later GPUs'
+kernels; 95.0 and 93.6 to 93.7 with `fast_verify=1`), prompt lookup alone on Qwen3-8B 106.5
+to 107.1 (106.3), Qwen3-8B with its draft 116.2 to 121.2 (117.9 to 118.3). On CUDA
+nothing changes and nothing needs to: a multi-token step there is its one-token steps bit for
+bit on every format since the exact sweeps
+([DGX Spark, CUDA: exact rows](#dgx-spark-cuda-exact-rows-december-17)), a fast plan
+(`build_plan_fast`, the prompt's GEMMs) is built only with `OXINFER_CUDA_MULTI_FAST=1`, and
+`fast_verify` otherwise selects nothing there.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the

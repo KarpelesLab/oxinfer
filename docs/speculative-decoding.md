@@ -232,6 +232,33 @@ With fast verification on a GPU the verification logits round differently from o
 steps', and tokens drawn on the device (`OXINFER_DEVICE_SAMPLING`) from the host's: the same
 distribution, not always the same tokens.
 
+Which rounds are fast (December 17). Fast verification matters on Metal only (CUDA's
+multi-token steps are its one-token steps bit for bit; the fast kernels are
+`metal_fastv.metal`), and there a reply verified on it follows the lengths of its rounds in
+rounding: a round without drafts is a one-token step on the one-token kernels, a round with
+drafts runs on the fast matmuls, and the policies choose lengths from what the session
+measured over the replies before. So the default goes by what exact verification costs each
+drafter, measured on an M3 Ultra with its own kernels and with the later GPUs'
+(`OXINFER_METAL_TUNE=m5`), 8 prompts of 300 greedy tokens on used sessions
+([performance.md](performance.md#what-exact-verification-costs-on-metal-december-17)):
+
+| drafter | fast, tok/s | exact | default on Metal |
+|---|---:|---:|---|
+| an MTP layer (Qwen3.5-4B bf16; plain 79.0 to 79.5) | 93.6 to 94.9 | 101.1 to 102.1 | exact |
+| prompt lookup alone (Qwen3-8B Q4_K_M; plain 106.1 to 107.2) | 109.1 to 110.4 | 106.2 to 107.9 | exact |
+| prompt lookup alone (Qwen3.5-4B bf16) | 81.3 to 82.0 | 81.5 to 82.0 | exact |
+| a DSpark draft (Qwen3-8B Q4_K_M) | 115.8 to 122.4 | 99.3 to 101.9 | fast |
+
+With an MTP layer or prompt lookup alone a reply on Metal then has the same bits whatever
+rounds its session ran (8 of 8 replies of a used session those of sessions that held nothing,
+with other rounds; 0 to 3 of 8 on the fast kernels), plain decoding's with lookup alone. A
+DSpark draft's rounds are the exception left (14% to 17% slower exact on that machine, below
+plain decoding, and 22% to 44% on an M5 Max): their replies were plain decoding's token for
+token in all of these runs, and differ in rounding from one session to another (0 of 8).
+`--exact-verify` / `fast_verify=0` verifies every drafter's rounds exactly, `--fast-verify` /
+`fast_verify=1` none (`EngineOptions::fast_verify_all`), and lookup's drafts inside an MTP or
+a DSpark decoder's rounds are verified as that decoder's.
+
 The greedy-only loops do not sample: the Gemma 4 assistant drafter (`--draft` with an assistant
 model; the CLI notes that `--temp` is ignored, the engine and the server decode a sampled or
 penalized request plainly) and the library's `deepseek4::ErnieMtpDecoder`.
@@ -379,8 +406,9 @@ on free prose there is rarely a match and the round is a plain one-token step.
   then drafts in 14 of 370 rounds and runs at 106.5 tok/s for 110.3 plain
   ([server.md](server.md#a-fourth-round-what-the-third-left)).
 - Exact like the other drafts: greedy output is the plain greedy output (bit for bit with
-  `--exact-verify`; with fast verification the logits may differ in rounding, as for DSpark and
-  MTP), and sampled output is plain sampling's for the same seed
+  `--exact-verify`, and by default on Metal for lookup's own rounds and an MTP layer's; with
+  fast verification the logits may differ in rounding, as a DSpark draft's rounds do by
+  default: [Seeds with a drafter](#seeds-with-a-drafter)), and sampled output is plain sampling's for the same seed
   ([Seeds with a drafter](#seeds-with-a-drafter)); a repetition penalty sees the accepted
   tokens as one-token decoding would.
 - With DSpark or MTP, a long lookup match (8 tokens or more: on shorter ones the draft models

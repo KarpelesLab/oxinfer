@@ -485,10 +485,18 @@ default) lifts that constraint.
 
 ## Fast verification
 
-On by default; `--exact-verify` (engine / C API / server key `fast_verify=0`;
-`DsparkOptions::fast_verify`, `MtpOptions::fast_verify` false) turns it off, so that greedy
-output is the plain greedy output token for token (the Q4 drafts marked "fast" above are then
-not used by default either). The multi-token GPU
+On by default for a DSpark draft's rounds; `--exact-verify` (engine / C API / server key
+`fast_verify=0`; `DsparkOptions::fast_verify`, `MtpOptions::fast_verify` false) turns it off,
+so that greedy output is the plain greedy output token for token (the Q4 drafts marked "fast"
+above are then not used by default either). Since December 17 an MTP layer's rounds and prompt
+lookup's own are verified exactly on Metal unless `--fast-verify` (`fast_verify=1`) asks for
+the fast kernels for every drafter: a reply verified on them follows the lengths of its
+rounds in rounding, so what its session measured before, and those two drafters lose nothing
+to 3% without them on an M3 Ultra (Qwen3.5-4B with its MTP layer 94.8 -> 101.1 to 102.1
+tok/s, as on the M5 Max below), where a DSpark draft loses 14% to 17% (Qwen3-8B Q4_K_M: 119.8
+to 122.4 -> 100.6 to 101.9, under plain decoding's 106 to 107) and 22% to 44% on the M5 Max
+([what exact verification costs on Metal](performance.md#what-exact-verification-costs-on-metal-december-17)).
+The multi-token GPU
 passes (the verification, and the DSpark draft's own passes) then run their matmuls on batched
 kernels (`metal_fastv.metal`): 8x8 f32 simdgroup-matrix products over all the tokens, the
 weights dequantized straight into the lanes' matrix fragments (each 32-value block's K order

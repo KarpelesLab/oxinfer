@@ -524,18 +524,36 @@ for 126 (7 ms more), a request sent again 143 for 27 (8 to 22 ms more). A server
 system prompt for the first time once per session and every request after it is the common
 case; the key is for requests that each bring a short system prompt of their own
 ([the measurements](performance.md#a-minimum-before-a-prompts-first-cut-december-17)).
-With a drafter the rule covers what a session keeps of its prompts, not the lengths of its
-rounds: a decoder keeps its draft policy from one reply to the next (`mtp=1`: the length it
-drafts next and the times and acceptances it measured), and `fast_verify` (the default) runs
-a round on batched kernels that are not batch-invariant, so where they round by the pass's
-length a reply follows its rounds in rounding. Metal takes the fast matvec at every length on
-any GPU but those of M1 to M3 and A14 to A17, and the tiny Qwen4 of
-`tests/gpu_qwen4_reuse.rs` with its MTP layer gave other bits there for a request after
-another question (rounds of 3, 3 and 0 drafts alone, of 1 and 0 on the used session;
-`OXINFER_METAL_TUNE=m5` on an M3 Ultra, and CI's macOS runner, whose paravirtual GPU is of
-that class), with every state restored: the same request with `mtp_fixed=1` (every round the
-same length) or `fast_verify=0` (rounds on the kernels that give a row the same bits at any
-length) has the bits of a session that held nothing, which is what the test holds it to.
+With a drafter a reply also has rounds, and a session keeps its draft policy from one reply
+to the next (`mtp=1`: the length it drafts next; every drafter: the times and acceptances it
+measured, which choose a round's length), so two replies to one request do not run the same
+rounds. On kernels that give a row the same bits at any length the rounds do not show. Fast
+verification (`fast_verify`) runs a round on batched kernels
+that are not the one-token kernels in rounding on Metal, where a round without drafts is a
+one-token step and a round with drafts runs on the fast matmuls (on the GPUs of M1 to M3 and
+A14 to A17 only from some number of tokens on, by the matrix), and a reply then follows its
+rounds in rounding: the tiny Qwen4 of `tests/gpu_qwen4_reuse.rs` with its MTP layer gave other
+bits for a request after another question (rounds of 3, 3 and 0 drafts alone, of 1 and 0 on
+the used session; `OXINFER_METAL_TUNE=m5` on an M3 Ultra, and CI's macOS runner, whose
+paravirtual GPU is of the later class), with every state restored. Since December 17 the
+default goes by what exactness costs each drafter
+([measured on an M3 Ultra](performance.md#what-exact-verification-costs-on-metal-december-17),
+8 prompts of 300 tokens on used sessions, with the machine's kernels and with the later
+GPUs'): an MTP layer's rounds and prompt lookup's own are verified exactly on Metal
+(Qwen3.5-4B with its layer 101.1 to 102.1 tok/s exact against 93.6 to 94.9 fast; lookup alone
+0% to 3% under fast), so a reply with them does not depend on what its session held (8 of 8
+replies of a used session the bits of sessions that held nothing, 0 to 3 of 8 on the fast
+kernels), which the test holds the defaults to on both classes of GPU; a DSpark draft's rounds keep the fast
+kernels (Qwen3-8B Q4_K_M with its draft: 115.8 to 122.4 tok/s fast, 99.3 to 101.9 exact,
+14% to 17% less and under plain decoding's 106 to 107; 22% to 44% less on an M5 Max) and are
+the exception left, in rounding (0 of 8 the same bits): all 16 replies of each of those runs,
+on sessions that held nothing and on used ones, were plain decoding's token for token on the
+fast kernels too.
+`fast_verify=0` (per-model key; `--exact-verify`) verifies every drafter's rounds exactly,
+`fast_verify=1` none, and rounds of one length (`mtp_fixed=1`) do not show either. On CUDA a
+model's multi-token steps are its one-token steps bit for bit by default
+(`OXINFER_CUDA_MULTI_FAST=1` asks for the prompt's GEMMs instead), so a drafter's rounds do
+not show there with either setting.
 `prompt_reuse=any` (per-model key)
 keeps the longest prefix as before. A raw completion (`/v1/completions`) has no message to cut
 it: its passes end every prefill chunk and before its last token, so a text sent again with
