@@ -651,8 +651,17 @@ DGX Spark, 1 / 2 / 4 / 8 streaming greedy requests of 160 tokens at once, tok/s 
 together: UD-Q4_K_M 54 / 55 / 47 / 45 before, 57 / 67 / 93 / 112 after; `:IQ2_S` 66 / 68 / 57 /
 54 before, 71 / 80 / 109 / 129 after; the looped model at depth 3, 33 / 31 / 27 / 26 before,
 32 / 39 / 53 / 64 after; every reply the one its request gets alone, before and
-after ([the measurements](qwen4.md#concurrent-requests-on-cuda-december-16)). Not batched: Qwen4
-on Metal (its `step_rows` declines a plan with QSA's ops) and on the CPU, LookAtMyQuant packs
+after ([the measurements](qwen4.md#concurrent-requests-on-cuda-december-16)). On Metal
+(since December 17: `MetalPlan::step_rows` takes the plan with QSA's ops) an M3 Ultra gives
+UD-Q4_K_M 105 / 104 / 104 / 104 tok/s in all at 1 / 2 / 4 / 8 requests before and 105 / 160
+to 163 / 197 to 198 / 228 after, every reply the one its request gets alone; on the CPU
+(`exp_forward_rows`, at most 7 rows a pass) the same machine gives 25 / 40 / 38 to 40 / 36
+before and 25 / 43 to 44 / 46 to 47 / 47 to 48 after
+([the measurements](qwen4.md#concurrent-requests-on-metal-and-on-the-cpu-december-17)).
+Inkling-2's sessions on the CPU run as rows of CPU passes too (AD-Q4_K: 31 / 32 / 28 to 31
+tok/s in all at 2 / 4 / 8 requests before, 34 / 37 / 37 after:
+[inkling.md](inkling.md#several-conversations-in-one-pass-on-metal-and-on-the-cpu-december-17)).
+Not batched: LookAtMyQuant packs
 (one-token plans of their own) and sessions past 262144 positions. With `mtp=1` (not the
 default for Qwen4) the requests of its MTP decoder took turns (no batched step in
 `OXINFER_BATCH_TRACE`; 62 to 70 tok/s in all at 2, 4 and 8 requests, a late request's first
@@ -1296,7 +1305,7 @@ gives the logits of one-token steps bit for bit (the CPU, the exact Metal kernel
 verification on a GPU and tokens drawn on the device round differently, as above. The Gemma 4
 assistant drafter's loop is greedy: a request that samples or has a repetition penalty decodes
 plainly instead (it used to get the greedy reply).
-DeepSeek V4, Qwen4 on Metal and on the CPU, streamed models and sessions with
+DeepSeek V4, streamed models and sessions with
 interventions run their decode steps one after the other, in turns (still interleaved with the
 other requests' prompts). `OXINFER_BATCH_TRACE=1` says why a Qwen model's rows were not taken
 (`batch: N rows one after the other (...)`).

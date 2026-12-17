@@ -1424,6 +1424,8 @@ chained on the device); plain (`mtp=0,lookup=0,draft=none,gpu_chain=0`) 56.6 (56
 - Metal: its `step_rows` declines a plan with QSA's ops (`MOp::QsaKey`, the scores, the
   top-k, the selected attention), so Qwen4's requests take turns there as before; the CPU's
   batched pass (`forward_hidden_batch`) does not take Qwen4 either. Neither was run here.
+  Both batch since December 17
+  ([below](#concurrent-requests-on-metal-and-on-the-cpu-december-17)).
 - LookAtMyQuant packs (one-token plans of their own, experts read from storage) and streamed
   weights take turns, as before.
 
@@ -1436,6 +1438,83 @@ it and now run under the step's later layers,
 releases, Qwen4-Exp's own checkpoint, images in concurrent requests (a row takes its
 session's image positions as its one-token step does; not exercised), more than 8 requests
 (`max_batch` is 8: a ninth row is a second step).
+
+### Concurrent requests on Metal and on the CPU (December 17)
+
+**Metal.** `MetalPlan::step_rows` takes Qwen4's plan since December 17
+(`step_rows_capture`): until then it declined every plan with QSA's ops and the requests took
+turns (`OXINFER_BATCH_TRACE`: "the Qwen4 device plan did not take 8 rows", an 8-row turn
+75.9 ms). The matvecs and the routed experts run over all the rows with the exact
+multi-token kernels; each row's indexer key is written at its own position into its
+session's key cache, its block scores go to rows of the score region (rows past the budget
+only; those short of it attend to everything), the top blocks are selected per row, and its
+sparse attention reads its own selection list; the Gated DeltaNet convolutions and rules and
+the n-gram block's convolution run per row on its session's states, as on CUDA. A row is
+its session's one-token step bit for bit: `tests/qwen4_metal_rows.rs` (the tiny Qwen4 and
+its looped form, bf16, Q8 and Q4, six sessions of 3 to 130 positions, 25 steps of changing
+sets, the logits and the residual streams the MTP head reads; also with
+`OXINFER_METAL_TUNE=m5`), and on the real weights `ROWS_CHECK=1 rows_bench` (UD-Q4_K_M):
+0 of 56 / 112 / 224 tokens differ at 2 / 4 / 8 rows after 137 tokens, 0 of 32 and 0 of 128
+at 2 and 8 rows after 3,000, the largest logit difference 0.
+
+Through `oxinfer serve` on an M3 Ultra (UD-Q4_K_M, 8 essay prompts, greedy, 160 tokens,
+streaming clients started together, `--parallel 8`, three repetitions; tok/s of each request
+and of all together; the user's server on the same machine was idle):
+
+| requests | before: each | before: all | after: each | after: all | replies as alone |
+|---|---|---|---|---|---|
+| 1 | 105.5 to 105.8 | | 104.0 to 105.1 | | |
+| 2 | 52.4 to 52.9 | 104.2 to 105.0 | 80.7 to 82.3 | 160.0 to 163.2 | 2 of 2 |
+| 4 | 26.3 to 26.8 | 104.0 to 105.9 | 50.0 to 50.4 | 196.5 to 198.1 | 4 of 4 |
+| 8 | 13.3 | 103.7 to 104.1 | 29.3 to 29.4 | 227.7 to 228.0 | 8 of 8 |
+
+(The replies were those each request gets alone before as well.) A step of 1 / 2 / 4 / 8
+rows takes 9.5 to 9.6 / 12.3 to 12.5 / 19.8 to 19.9 / 33.8 to 34.0 ms (`rows_bench`, three
+rounds); after 3,000 tokens 10.3 / 13.5 / 21.3 / 37.4 ms. What an 8-row step spends
+(`OXINFER_PF_PROFILE=1`, each op its own command buffer, 36.7 ms a step): the routed experts
+10.7 ms, the 8192x2048 matvecs 5.8, 2048x4096 2.9, 256x8192 2.4, 4096x2048 2.3, the head
+(248320x2048) 2.2, 8192x256 2.1, 4x8192 1.4, QSA's scores 1.4 (most of it the profile's
+command buffers), the hyper-connections' writes and norms 0.7, the attention 0.3, the keys
+0.1: the weights' kernels, not the ops on the sessions' states.
+
+**The CPU.** `forward_batch` takes Qwen4 on the CPU too (`QwenModel::exp_forward_rows`):
+the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
+DeltaNet and attention projections, the routers and the experts), and each row's n-gram
+block, Gated DeltaNet convolution and rule, indexer key and selection and attention run on
+its own session as its one-token pass runs them. At most 7 rows a pass (8 run as two passes
+of 4: as 8 columns of one pass the UD-Q4_K_M logits were 2.2e-4 off their one-token steps',
+0 of 112 tokens; which matrix does not keep its bits past 7 columns was not looked for).
+Bit for bit: lib test `qwen4_batched_rows_match_one_token_steps_cpu` (the tiny Qwen4 and
+its looped form, bf16, Q8 and Q4, nine sessions of 3 to 130 positions, one across an EOS)
+and `OXINFER_ROWS_CPU=1 ROWS_CHECK=1 rows_bench` on UD-Q4_K_M: 0 of 28 / 42 / 56 / 98 / 112
+tokens differ at 2 / 3 / 4 / 7 / 8 rows, 0 of 32 and 0 of 64 at 4 and 8 rows after 3,000
+tokens, the largest logit difference 0.
+
+What decided it (the brief was to build it only for 15% or more at 4 requests): a pass of 4
+tokens of one session, the quickest stand-in for a batched step, took 84 to 90 ms on the M3
+Ultra's 32 threads where four one-token steps took 124 to 134 (`pass_bench`, `rows_bench`,
+`ci` profile). The step built: 1 / 2 / 4 / 8 rows 31.7 to 36.7 / 55.4 to 55.6 / 94 to 103 /
+185 to 195 ms (three rounds), 4 rows 39 to 42 tok/s in all for 29.8 one after the other; of
+a 4-row step 50.5 ms are matmuls, 9.0 attention and state ops, 7.9 the head. Through
+`oxinfer serve` with `device=cpu` (release build, 96 tokens, two repetitions), tok/s of all
+together, before (the steps one after the other within a turn) and after:
+
+| requests | before | after | replies as alone |
+|---|---|---|---|
+| 1 | 25.2 to 26.1 | 25.1 to 25.7 | |
+| 2 | 40.2 to 40.4 | 42.8 to 43.9 | 2 of 2 |
+| 4 | 37.8 to 40.3 | 46.0 to 46.8 | 4 of 4 |
+| 8 | 35.7 to 35.8 | 46.7 to 47.6 | 8 of 8 |
+
+The server's gain at 4 is 14 to 24%, less than the benchmark's: in the release build a turn
+of two one-token steps ran in 48.3 to 48.9 ms, 24 ms a step, where a request alone gets 39
+ms a token (25.5 tok/s; why a lone request's token costs that much more than a step was not
+looked into). Streamed weights, LookAtMyQuant packs and sessions with interventions or image
+rows take turns as before.
+
+Not run: the GSQ-RCO builds and the looped model's release through the server on Metal (the
+looped form is in the tests), an M5 (the `m5` kernels ran on the M3 Ultra in the test), more
+than 8 requests.
 
 ### A batched step per op, and as a graph (December 16, later)
 

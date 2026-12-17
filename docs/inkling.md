@@ -1155,6 +1155,61 @@ CPU, where three were (`tests/cuda_inkling_wait.rs`; the table:
 Not run: more than 16 requests through the server, LoRA updates beside rows; on the discrete
 card the release (18.3 GB) and UD-IQ3_XXS.
 
+#### Several conversations in one pass on Metal and on the CPU (December 17)
+
+**Metal** already ran the requests' steps as rows of one pass (`InkMetal::run_rows`, with the
+expert groups: rows choosing the same expert read it once). Measured again on an M3 Ultra,
+Inkling-2-Mini AD-Q4_K through `oxinfer serve` (8 essay prompts, greedy, 200 tokens,
+streaming clients started together, three repetitions): one request 86.4 to 87.0 tok/s; 2
+requests 52.4 to 52.7 each, 104.2 to 105.0 in all; 4 requests 30.3 each, 119.6 to 120.0 in
+all; 8 requests 17.7 to 17.8 each, 138.3 to 139.7 in all; every reply the one its request
+gets alone (2 of 2, 4 of 4, 8 of 8 in every repetition). A pass of 1 / 2 / 4 / 8 rows takes
+11.6 to 12.2 / 18.1 / 33.1 / 58.4 ms (`inkling2_bench -b 2,4,8`; with
+`INKLING2_BENCH_CHECK=1` 0 of 42 / 84 / 168 rows differ from their one-token steps), the
+same with `OXINFER_METAL_TUNE=m5` (17.6 / 32.4 / 57.5).
+
+What CUDA gained from (each matrix read once for the rows, the rows' state ops in one
+launch, an expert read once for the rows that chose it) is either there already or small on
+Metal. `OXINFER_INKLING_PROFILE` now profiles the passes of rows too; an 8-row pass, 58.1 ms
+of GPU time in 2,720 dispatches: the routed experts' gate / up pairs 18.1 ms (31%) and
+their weighted down sums 14.0 (24%), the projections 8.7 (15%), the head 4.8 (8%), the
+2304x3072 matvecs 2.5, the gates 1.8, the attention 1.7, the convolutions 0.9, the routing
+0.8. A one-token pass is 12.0 ms in 639 dispatches. The experts cost 5.9 us a routed slot in
+rows for 6.5 alone: the pass is bound by the kernels' throughput over the weights, not by
+dispatches, and the ops on the sessions' states (the attention, the convolutions, the cache
+writes) are 2.6 ms of the 58, so row tables for them could gain 1.5 ms at most. No change
+was made there; what would help is faster exact multi-token kernels in general.
+
+**The CPU.** Sessions whose steps run on the CPU (`device=cpu`, or kept on the host beside
+a full device) run as rows of CPU passes since December 17
+(`Inkling2Model::forward_host_rows`, from `forward_each_or_rows`): the rows are the columns
+of the projections, routers, experts and mixes, and each row's convolutions, caches and
+attention are its own session's at its position. At most 7 rows a pass (what the decode
+kernels keep a one-token pass's bits for; 8 run as two passes of 4). Bit for bit: lib test
+`host_rows_match_one_token_steps_cpu` (nine sessions of 3 to 97 positions past the sliding
+window, f32 and f16 caches, changing sets), and on AD-Q4_K `INKLING2_BENCH_CHECK=1
+inkling2_bench --cpu -b 2,4,7,8`: 0 of 42 / 84 / 147 / 168 rows differ.
+`OXINFER_INKLING_HOST_ROWS=0` runs every session's pass alone as before; streamed weights do.
+
+The numbers (M3 Ultra, 32 threads): a pass of 4 tokens of one session, the stand-in measured
+first, took 97.8 ms for 34.9 ms a token (55.4 at 2, 202.8 at 8). The rows built: 2 / 4 / 8
+rows 57.3 to 57.8 / 103.6 to 105.3 / 206.3 to 209.4 ms a step (34.6 to 34.9 / 38.0 to 38.6 /
+38.2 to 38.8 tok/s in all) beside 34.2 to 34.5 ms for one (`ci` profile, three rounds).
+Through `oxinfer serve` with `device=cpu` (release build, 96 tokens, two repetitions), tok/s
+of all together, before and after:
+
+| requests | before | after | replies as alone |
+|---|---|---|---|
+| 1 | 23.4 to 23.6 | 23.5 to 23.6 | |
+| 2 | 31.0 to 31.3 | 34.2 to 34.6 | 2 of 2 |
+| 4 | 31.7 to 32.0 | 36.6 to 36.9 | 4 of 4 |
+| 8 | 28.1 to 31.1 | 36.9 to 37.2 | 8 of 8 |
+
+14 to 16% at 4 requests and 19 to 32% at 8: less than the stand-in promised, since the
+release build's one-token steps within a turn already run at 31 ms where a request alone
+gets 42 ms a token. Not run: the CPU rows beside a device's rows on a card too small for
+every session (the code path is the same pass; CUDA was not touched here).
+
 #### With LoRA adapters
 
 `examples/inkling2_cuda_check MODEL --lora DIR [--lora-off]` attaches an adapter as the server

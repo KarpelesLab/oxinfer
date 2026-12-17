@@ -8096,7 +8096,13 @@ the two GEMMs' speeds). `--prefill-gemm int8x3` or `fast` selects the others as 
 lib tests of the families (`inkling`, `qwen`, `gemma`, `deepseek4`, `kernels`, `quant`,
 `ggml`: 206 tests) pass there with `OXINFER_ACT_PLANES` unset, 2 and 3 (in one run of eight
 with it unset, `inkling::train::tests::gradient_window` found two gradients it holds equal
-1e-7 apart; it passed in the seven others and six times alone, and why is not known), and so
+1e-7 apart; it passed in the seven others and six times alone. The cause, found on December
+17: the transposed product of the backward pass (`lin_t` in `inkling_train.rs`) summed its
+rows in as many parts as the pool had threads, and other lib tests swap the process's pool
+for one of 1 to 4 threads while they run, so the two backward passes the test compares could
+sum in different orders. The parts are now 32 whatever the pool, added in order: the same
+bits with 1, 2, 3, 5, 8 and 24 threads, test `gradients_do_not_depend_on_the_thread_count`,
+which fails with the old partition at 2 threads as `gradient_window` beside it does), and so
 do the macOS-only integration tests (`deepseek41_dspark_metal`, `gemma_moe_gpu`, `gpu_chain`,
 `inkling_draft_metal`, `inkling_exact_metal`, `metal_split_attention`, `qwen4_metal`: 15
 tests), `gemma_moe_gpu` with Gemma's three CPU planes.

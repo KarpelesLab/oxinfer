@@ -174,6 +174,19 @@ it through checkpoints, as Qwen3.5's do: a copy of the recurrent or Mamba states
 head's end and at each prompt's last cut (`prompt_checkpoints`; Kimi K3 about 430 MB each,
 6.3 MB for each of its 69 KDA layers; Raon-1 Nano about 19 MB, 1.05 MB for each of its 18 RDA layers; Nemotron-H Lightning
 about 48 MB, 2.1 MB for each of its 23 Mamba blocks), which they kept nothing of another prompt without.
+Of the released models of these families, Raon-1 Nano (KRAFTON/Raon-1-nano, bf16) was run on
+December 17 on an M3 Ultra, on Metal and with `device=cpu`: `examples/prefix_check` with a
+prompt of 900 tokens and 64 greedy tokens after it, for a session that held nothing, the
+whole prompt, or its first 1, 8, 31, 32, 33, 450, 867, 898 or 899 tokens: 64 of 64 tokens and
+64 of 64 logits rows bit-equal to the fresh session's in all 12 cases on both, the first
+step's largest difference 0 (on the CPU the sessions that held 867 and 898 tokens went back
+to the checkpoint at 512 and read 388 tokens, 0.80 s for 1.78 s; on Metal, whose prompt is
+one pass, they read it whole, 1.0 s; the one that held 899 read one token on both, 21 ms).
+A second turn after a first reply (`examples/chat_turns --turns 2`, 639 prompt tokens of
+which 605 cached) gave the reply of a session that reads the two turns as one prompt
+(`--turns second`), on Metal and on the CPU, the same reply on both. A checkpoint measured
+20.2 MB (`OXINFER_DEBUG`), for the 19 MB computed. Kimi K3, Nemotron-H Lightning and a
+Mistral release were not in that machine's cache and were not run.
 
 **`Engine::send`** follows the rule too. On the formats that render a conversation whole
 (DeepSeek V4 / V4.1) the conversation is rendered and read as a prompt. On the others the
