@@ -149,6 +149,7 @@ pub mod png;
 pub mod pool;
 pub mod prof;
 pub mod prompt;
+pub mod prompt_share;
 pub mod quant;
 pub mod qwen;
 pub mod qwen25_vision;

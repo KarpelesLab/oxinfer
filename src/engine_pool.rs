@@ -1346,6 +1346,118 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Requests that come together read what their prompts start with once
+    /// (`crate::prompt_share`), have their prompts' last tokens as rows of one step
+    /// (`generate::prompt_row`), and each still gets the reply it gets alone, bit for bit.
+    fn burst_matches_alone(dir: &std::path::Path, opts: &EngineOptions, share: u64) {
+        let pool = |n: usize| {
+            let mut engine = Engine::load(dir.to_str().unwrap(), opts).unwrap();
+            engine.config_mut().max_tokens = 8;
+            engine.config_mut().logprobs = Some(64);
+            let batch = BatchOptions {
+                prompt_share: share,
+                ..Default::default()
+            };
+            EnginePool::new(engine, n, batch)
+        };
+        let steps = |r: &Reply| -> Vec<(u32, Vec<(u32, u32)>)> {
+            r.tokens
+                .iter()
+                .zip(&r.logprobs)
+                .map(|(&t, l)| (t, l.top.iter().map(|&(k, p)| (k, p.to_bits())).collect()))
+                .collect()
+        };
+        let system = "You answer briefly and in plain words. ".repeat(12);
+        let users = [
+            "Name a famous library.",
+            "Name a famous library.",
+            "Which river runs through Paris?",
+            "What is a prime number? Say it in a few words.",
+            "Name a tree.",
+            "Count to three.",
+        ];
+        let requests: Vec<Vec<Message>> = users
+            .iter()
+            .map(|u| vec![Message::system(system.clone()), Message::user(*u)])
+            .collect();
+        let alone: Vec<_> = requests
+            .iter()
+            .map(|r| {
+                let p = pool(1);
+                let mut s = p.slot(0);
+                steps(&s.chat(r, &mut quiet).unwrap())
+            })
+            .collect();
+        let p = pool(requests.len());
+        // (The model's turn is held until every request waits: the first one to read then
+        // knows the others.)
+        let held = crate::batch::enter(p.group());
+        let got: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let p = &p;
+                    sc.spawn(move || {
+                        let mut s = p.slot(i);
+                        let r = s.chat(r, &mut quiet).unwrap();
+                        (steps(&r), r.stats.restored_tokens)
+                    })
+                })
+                .collect();
+            let t0 = std::time::Instant::now();
+            while p.group().members() < requests.len() + 1 && t0.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if share > 0 {
+                while p.group().share().waiting() < requests.len() && t0.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            drop(held);
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (i, (g, a)) in got.iter().zip(&alone).enumerate() {
+            assert!(g.0 == *a, "request {i}: the reply in a burst is not the reply alone");
+        }
+        let (kept, restored) = p.group().share().counts();
+        let lent = got.iter().filter(|g| g.1 > 0).count();
+        if share > 0 {
+            // The head once, and the whole prompt of the two requests that are the same.
+            assert_eq!((kept, restored, lent), (2, 5, 5), "what the requests read once");
+        } else {
+            assert_eq!((kept, restored, lent), (0, 0, 0));
+        }
+        assert_eq!(p.group().share().bytes(), 0, "a state outlived the requests that wait for it");
+        let st = p.group().stats();
+        assert!(st.rows > st.batches, "no step had several rows: {st:?}");
+    }
+
+    #[test]
+    fn a_burst_shares_its_prompts_and_matches_alone_qwen() {
+        let dir = crate::testdir::path("pool-burst-qwen");
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.set("lookup", "0").unwrap();
+        opts.prompt_cache = None;
+        burst_matches_alone(&dir, &opts, 1 << 30);
+        burst_matches_alone(&dir, &opts, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_burst_shares_its_prompts_and_matches_alone_inkling() {
+        let dir = crate::testdir::path("pool-burst-inkling");
+        crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.set("lookup", "0").unwrap();
+        opts.prompt_cache = None;
+        burst_matches_alone(&dir, &opts, 1 << 30);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn simultaneous_releases_trim_the_pool_and_preserve_the_newest_cache() {
         let dir = crate::testdir::path("pool-budget");

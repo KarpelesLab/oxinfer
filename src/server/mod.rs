@@ -117,7 +117,13 @@ impl ModelSpec {
     /// - `decode_chunk`: chat models, the most prompt tokens a chunk reads while other requests
     ///   decode ([`crate::batch::BatchOptions::decode_chunk`]);
     /// - `decode_share`: chat models, the percentage of the model's time the decoding requests
-    ///   have while a long prompt is read ([`crate::batch::BatchOptions::decode_share`], default 90).
+    ///   have while a long prompt is read ([`crate::batch::BatchOptions::decode_share`], default 90);
+    /// - `prompt_burst`: chat models, the milliseconds a batched step waits for the short prompts
+    ///   of requests that came together ([`crate::batch::BatchOptions::prompt_burst`], default
+    ///   250; 0: one step between two prompts);
+    /// - `prompt_share`: chat models, the GiB of prompt states the sessions keep in memory for
+    ///   each other's waiting requests ([`crate::batch::BatchOptions::prompt_share`], default 4;
+    ///   0: every request reads its whole prompt).
     pub const KEYS: &'static [&'static str] = &[
         "kind",
         "system",
@@ -137,6 +143,8 @@ impl ModelSpec {
         "batch_fast",
         "decode_chunk",
         "decode_share",
+        "prompt_burst",
+        "prompt_share",
     ];
 
     /// Parses `[ID=]SOURCE[,KEY=VALUE...]`.

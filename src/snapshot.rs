@@ -352,9 +352,13 @@ impl<W: Write> SnapWriter<W> {
     }
 }
 
+/// Where a snapshot is read from: a file, or bytes in memory.
+trait Source: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Source for T {}
+
 /// Reads a snapshot file: its footer first, then the sections in file order.
 pub struct SnapReader {
-    f: File,
+    f: Box<dyn Source>,
     meta: Value,
     sections: Vec<Section>,
     next: usize,
@@ -371,10 +375,21 @@ impl SnapReader {
         if !md.file_type().is_file() {
             bail!("snapshot {}: not a regular file", path.display());
         }
-        let mut f = File::open(path).with_context(|| format!("snapshot {}", path.display()))?;
+        let f = File::open(path).with_context(|| format!("snapshot {}", path.display()))?;
         let size = f.metadata()?.len();
+        Self::from_source(Box::new(f), size, &path.display().to_string())
+    }
+
+    /// A snapshot held in memory ([`SnapWriter`] over a vector), read as [`SnapReader::open`]
+    /// reads a file.
+    pub fn from_bytes(bytes: std::sync::Arc<[u8]>) -> Result<Self> {
+        let size = bytes.len() as u64;
+        Self::from_source(Box::new(std::io::Cursor::new(bytes)), size, "in memory")
+    }
+
+    fn from_source(mut f: Box<dyn Source>, size: u64, from: &str) -> Result<Self> {
         if size < 8 + 24 {
-            bail!("snapshot {}: truncated", path.display());
+            bail!("snapshot {from}: truncated");
         }
         let mut head = [0u8; 8];
         f.read_exact(&mut head)?;
@@ -382,20 +397,20 @@ impl SnapReader {
         f.seek(SeekFrom::End(-24))?;
         f.read_exact(&mut tail)?;
         if &head != MAGIC || &tail[16..] != MAGIC {
-            bail!("snapshot {}: not an oxinfer session snapshot (or another version)", path.display());
+            bail!("snapshot {from}: not an oxinfer session snapshot (or another version)");
         }
         let flen = u64::from_le_bytes(tail[..8].try_into().unwrap());
         let expect = u64::from_le_bytes(tail[8..16].try_into().unwrap());
         if flen > MAX_FOOTER || flen + 24 + 8 > size {
-            bail!("snapshot {}: bad footer", path.display());
+            bail!("snapshot {from}: bad footer");
         }
         let data_end = size - 24 - flen;
         f.seek(SeekFrom::Start(data_end))?;
         let mut footer = vec![0u8; flen as usize];
         f.read_exact(&mut footer)?;
-        let meta: Value = serde_json::from_slice(&footer).with_context(|| format!("snapshot {}: footer", path.display()))?;
+        let meta: Value = serde_json::from_slice(&footer).with_context(|| format!("snapshot {from}: footer"))?;
         if meta.get("version").and_then(Value::as_u64) != Some(VERSION) {
-            bail!("snapshot {}: unsupported format version", path.display());
+            bail!("snapshot {from}: unsupported format version");
         }
         let mut sections = Vec::new();
         let mut off = 8u64;
@@ -410,13 +425,13 @@ impl SnapReader {
             let (offset, count) = (a[2].as_u64().context("offset")?, a[3].as_u64().context("count")?);
             let bytes = count.checked_mul(kind.size()).context("snapshot: section size")?;
             if offset != off || offset.checked_add(bytes).is_none_or(|e| e > data_end) {
-                bail!("snapshot {}: section {name} out of place", path.display());
+                bail!("snapshot {from}: section {name} out of place");
             }
             off += bytes;
             sections.push(Section { name, kind, offset, count });
         }
         if off != data_end {
-            bail!("snapshot {}: sections do not cover the data", path.display());
+            bail!("snapshot {from}: sections do not cover the data");
         }
         f.seek(SeekFrom::Start(8))?;
         let mut sum = Checksum::new();

@@ -524,6 +524,53 @@ fn prefill_inner<M: TextLm + ?Sized>(
     hs
 }
 
+/// The logits after a prompt's last token, read as a row of the next batched step of the
+/// model's decoding requests ([`crate::batch::decode_step`]) instead of a step of the
+/// request's own: None when the part left to read is not that one token (`ids` longer, soft
+/// tokens), or the request is alone on its model, where [`prefill`] reads it.
+///
+/// A prompt's last token is a one-token step by the rule of its cuts ([`prompt_cuts`]), and a
+/// row of a batched step computes what that step computes, so the reply's bits are the same;
+/// what changes is when: the requests that come together each took a step of the model for
+/// that token, one after the other, where one step now gives all of them their first token
+/// (Qwen3.8-27B on a DGX Spark: 71 ms a step whatever its rows up to 8).
+pub fn prompt_row<M: TextLm>(model: &M, sess: &mut M::Sess, ids: &[u32], overrides: &[(usize, Vec<f32>)]) -> Option<Vec<f32>> {
+    let &[token] = ids else { return None };
+    if !overrides.is_empty() || !crate::batch::contended() || !prompt_rows() {
+        return None;
+    }
+    let base = model.session_len(sess);
+    if let Some(st) = model.iv_state(sess) {
+        if st.active() {
+            return None;
+        }
+        st.gen_from = base;
+    }
+    crate::batch::set_remaining(0);
+    let t0 = Instant::now();
+    // (The turn comes back when the registration drops: what follows the prompt may be
+    // rounds of the request's own.)
+    let logits = {
+        let _batched = crate::batch::decoding();
+        let _decode = crate::pool::decode_scope();
+        crate::batch::decode_step(model, sess, token)
+    };
+    if crate::batch::trace() {
+        eprintln!(
+            "[prompt's last token: a row, {:.2} ms with its wait]",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    Some(logits)
+}
+
+/// `OXINFER_PROMPT_ROW=0`: a prompt's last token is a step of its request's own beside
+/// other requests too, as before December 18, 2026 ([`prompt_row`]).
+fn prompt_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_PROMPT_ROW").map_or(true, |v| v != "0"))
+}
+
 /// What a per-token callback wants next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {

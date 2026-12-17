@@ -587,7 +587,15 @@ impl Engine {
                 .chat_ids
                 .as_ref()
                 .map_or(0, |c| c.iter().zip(&ids).take_while(|(a, b)| a == b).count());
-        let _member = self.group.as_ref().map(|g| crate::batch::enter_with(g, fresh));
+        let group = self.group.clone();
+        let _member = group.as_ref().map(|g| crate::batch::join(g, fresh));
+        // The requests that wait with this one read what their prompts start with once
+        // (`crate::prompt_share`): it says what it is about to read before it waits.
+        let sharing = group.as_ref().filter(|g| {
+            g.options().prompt_share > 0 && self.exact_reuse && self.lm.snapshots() && self.iv.spec.is_none() && !self.iv.edited
+        });
+        let mut ticket = sharing.map(|g| g.share().wait(&self.fingerprint, &ids, crate::batch::member_id()));
+        crate::batch::ensure_turn();
         // Where a session takes room in a device's memory as it grows (Inkling-2 on CUDA), the
         // place was given before the prompt was tokens: the room for all of it is asked now,
         // and a request whose prompt does not fit beside the running ones waits here, before
@@ -720,8 +728,48 @@ impl Engine {
             }
         }
         self.pcache = pcache;
+        // A state another session of the model kept for the requests waiting with this one,
+        // by the same rule: up to a cut of this prompt it was read to in this prompt's passes.
+        let mut lent: Option<(Arc<crate::prompt_share::State>, usize)> = None;
+        if let Some(g) = sharing.filter(|_| exact && stored.is_none()) {
+            for st in g.share().states(&self.fingerprint) {
+                let n = crate::snapshot::media_agree(&st.media, &media.marks, common(&st.tokens));
+                let whole = |p: usize| truncatable || p == st.tokens.len();
+                let at = cuts.kept(self, &ids, &st.passes, &st.pass_keys, (n.min(ids.len() - 1), n), &whole);
+                if at > skip.max(lent.as_ref().map_or(0, |l| l.1)) && !(spans && at > first_soft) {
+                    lent = Some((st, at));
+                }
+            }
+        }
         let mut restored = 0;
-        if let Some((path, n)) = stored {
+        if let Some((st, n)) = lent {
+            self.flush_prompt_cache_logged();
+            let t0 = Instant::now();
+            match self.read_snapshot_bytes(st.bytes.clone()) {
+                Ok(len) => {
+                    if len > n {
+                        self.lm.truncate_to(n);
+                        self.truncate_history(n);
+                    }
+                    skip = n;
+                    restored = n;
+                    self.stats.restore_secs = t0.elapsed().as_secs_f64();
+                    if let Some(g) = sharing {
+                        g.share().restored();
+                    }
+                    if crate::batch::trace() {
+                        eprintln!(
+                            "[prompt share: {n} tokens another request read, restored in {:.2} ms]",
+                            self.stats.restore_secs * 1e3
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[prompt share: {e:#}]");
+                    skip = 0;
+                }
+            }
+        } else if let Some((path, n)) = stored {
             self.flush_prompt_cache_logged();
             let t0 = Instant::now();
             match self.read_snapshot(&path) {
@@ -811,6 +859,10 @@ impl Engine {
             let at_pass = exact && checkpoints && skip > 0 && !parts.contains(&skip);
             let cap = self.checkpoints + usize::from(mid.is_some() || at_pass);
             let last = parts.last().copied();
+            // (What the session holds already, for the requests that wait with this one.)
+            if let (Some(g), Some(t)) = (sharing, &ticket) {
+                self.lend(g, t, &ids, skip);
+            }
             let parts = parts.into_iter().flat_map(move |b| {
                 let between = mid.filter(|_| Some(b) == last);
                 between.map(|m| (m, false)).into_iter().chain(std::iter::once((b, true)))
@@ -862,8 +914,13 @@ impl Engine {
                 if store && let Err(e) = self.store_snapshot() {
                     eprintln!("[prompt cache: {e:#}]");
                 }
+                if is_cut && let (Some(g), Some(t)) = (sharing, &ticket) {
+                    self.lend(g, t, &ids, b);
+                }
             }
         }
+        // (The prompt is this session's now but for its end: no state is kept for it.)
+        drop(ticket.take());
         // A prompt without a cut is read whole below, its last token in the pass: nothing of it
         // is a prompt pass's to keep, and the session's conversation going on starts over as it
         // did (`Engine::append_turn`).
@@ -907,6 +964,69 @@ impl Engine {
         self.turns = turns;
         self.reminded = reminded;
         Ok(reply)
+    }
+
+    /// Keeps the session's state for the other waiting requests of the model whose prompts
+    /// start with the `at` first tokens of `ids` (`crate::prompt_share`), when the session
+    /// stands there after passes that are the prompt's own, some request waits for it and the
+    /// memory allows; those requests are told what they have left to read.
+    fn lend(&self, g: &crate::batch::Group, ticket: &crate::prompt_share::Ticket<'_>, ids: &[u32], at: usize) {
+        /// Under this many tokens a state is not worth its copies (the recurrent states of a
+        /// Qwen3.8-27B session are 150 MB whatever the tokens).
+        const MIN: usize = 16;
+        if at < MIN || self.context_len() != at || self.history.len() != at || self.passes.last() != Some(&at) {
+            return;
+        }
+        let share = g.share();
+        let wanted = share.wanted(ticket, &self.fingerprint, ids, at);
+        if wanted.is_empty() {
+            return;
+        }
+        let cap = crate::platform::available_memory()
+            .map_or(u64::MAX, |a| a / 8)
+            .min(g.options().prompt_share);
+        let need = self.cache_bytes().unwrap_or(0);
+        if share.bytes() as u64 + need > cap {
+            if crate::batch::trace() {
+                eprintln!(
+                    "[prompt share: {at} tokens not kept for {} requests: {} MB beside {} MB kept, {} MB allowed]",
+                    wanted.len(),
+                    need >> 20,
+                    share.bytes() >> 20,
+                    cap >> 20
+                );
+            }
+            return;
+        }
+        let t0 = Instant::now();
+        let bytes = match self.snapshot_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[prompt share: {e:#}]");
+                return;
+            }
+        };
+        if crate::batch::trace() {
+            eprintln!(
+                "[prompt share: {at} tokens kept for {} waiting requests, {} MB in {:.2} ms]",
+                wanted.len(),
+                bytes.len() >> 20,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        share.publish(crate::prompt_share::State {
+            model: self.fingerprint.clone(),
+            tokens: ids[..at].to_vec(),
+            media: self.session_media().to_vec(),
+            passes: self.passes.clone(),
+            pass_keys: self.pass_keys.clone(),
+            bytes: bytes.into(),
+        });
+        for (member, left) in wanted {
+            if let Some(m) = member {
+                g.set_remaining_of(m, left);
+            }
+        }
     }
 
     /// Stores a pending conversation snapshot, reporting a failure on stderr (the request goes

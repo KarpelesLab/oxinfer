@@ -1512,6 +1512,19 @@ impl Registry {
                         .filter(|&p: &u32| p <= 95)
                         .ok_or_else(|| anyhow::anyhow!("decode_share: expected a percentage from 0 to 95, got {v:?}"))?;
                 }
+                if let Some(v) = spec.option("prompt_burst") {
+                    b.prompt_burst = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("prompt_burst: expected milliseconds, got {v:?}"))?;
+                }
+                if let Some(v) = spec.option("prompt_share") {
+                    let gb: f64 = v
+                        .parse()
+                        .ok()
+                        .filter(|g: &f64| *g >= 0.0)
+                        .ok_or_else(|| anyhow::anyhow!("prompt_share: expected GiB >= 0, got {v:?}"))?;
+                    b.prompt_share = (gb * (1u64 << 30) as f64) as u64;
+                }
                 if let Some(v) = spec.option("max_batch") {
                     b.max_batch = v.parse().map_err(|_| anyhow::anyhow!("max_batch: expected a count, got {v:?}"))?;
                 }

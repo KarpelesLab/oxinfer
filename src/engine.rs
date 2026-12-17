@@ -4172,11 +4172,34 @@ impl Engine {
         if self.iv.spec.is_some() {
             bail!("cannot load a session while interventions are active");
         }
-        let mut r = crate::snapshot::SnapReader::open(path)?;
+        let r = crate::snapshot::SnapReader::open(path)?;
+        self.read_snapshot_from(r, &path.display().to_string())
+    }
+
+    /// [`Engine::read_snapshot`] of a state another session of the model kept in memory
+    /// ([`crate::prompt_share`]).
+    pub(crate) fn read_snapshot_bytes(&mut self, bytes: Arc<[u8]>) -> Result<usize> {
+        if !self.lm.snapshots() {
+            bail!("session snapshots are not supported for this model");
+        }
+        if self.iv.spec.is_some() {
+            bail!("cannot load a session while interventions are active");
+        }
+        let r = crate::snapshot::SnapReader::from_bytes(bytes)?;
+        self.read_snapshot_from(r, "a state kept in memory")
+    }
+
+    /// The session's snapshot in memory, as [`Engine::save_session`] writes it to a file.
+    pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_snapshot(&mut out)?;
+        Ok(out)
+    }
+
+    fn read_snapshot_from(&mut self, mut r: crate::snapshot::SnapReader, from: &str) -> Result<usize> {
         if r.meta()["model"].as_str() != Some(self.fingerprint.as_str()) {
             bail!(
-                "{}: the snapshot is of another model or other options ({})",
-                path.display(),
+                "{from}: the snapshot is of another model or other options ({})",
                 r.meta()["model_type"].as_str().unwrap_or("?")
             );
         }
@@ -4223,7 +4246,7 @@ impl Engine {
             }
             Err(e) => {
                 self.reset();
-                Err(e.context(format!("restore {}", path.display())))
+                Err(e.context(format!("restore {from}")))
             }
         }
     }
@@ -5894,6 +5917,27 @@ impl PendingTurn {
             };
         }
         let d: Decoded = match lm {
+            // (A prompt's last token beside other requests: a row of their next step, where
+            // the reply is decoded plainly.)
+            Lm::Gemma { model, sess, drafter }
+                if (drafter.is_none() || guided || !sampler.plain_greedy()) && ids.len() == 1 && crate::batch::contended() =>
+            {
+                let base = sess.pos;
+                let logits = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some(l) => l,
+                    None => {
+                        let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
+                        model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1)
+                    }
+                };
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(sess.pos);
+                if max == 0 {
+                    empty(0.0)
+                } else {
+                    plain!(*model, sess, base, logits, max)
+                }
+            }
             Lm::Gemma { model, sess, drafter } => {
                 let base = sess.pos;
                 let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
@@ -5926,9 +5970,15 @@ impl PendingTurn {
                 for &(p, gh, gw) in &spans {
                     sess.add_vision_span(base + p, gh, gw);
                 }
-                let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
-                // The last row's head on the device when there is one (the CPU's took ~1-4 ms).
-                let logits = model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1);
+                // (A prompt's last token beside other requests: a row of their next step.)
+                let logits = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some(l) => l,
+                    None => {
+                        let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
+                        // The last row's head on the device when there is one (the CPU's took ~1-4 ms).
+                        model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1)
+                    }
+                };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(sess.pos);
                 if max == 0 {
@@ -6192,8 +6242,13 @@ impl PendingTurn {
                 if let Some(lk) = lookup.as_mut() {
                     lk.opts.max_draft = lk.opts.max_draft.min(model.max_draft());
                 }
-                let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
-                let logits = model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1);
+                let logits = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some(l) => l,
+                    None => {
+                        let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
+                        model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1)
+                    }
+                };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(sess.pos);
                 if max == 0 {

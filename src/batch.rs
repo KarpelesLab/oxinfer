@@ -75,6 +75,21 @@ pub struct BatchOptions {
     /// jobs (a token per prompt chunk); at most 95. Requests with 256 prompt tokens or fewer
     /// left to read, and jobs that are not prompts, do not wait for the share.
     pub decode_share: u32,
+    /// How long, in milliseconds, a batched step waits for the short prompts that wait to be
+    /// read (256 tokens or fewer left: requests that came together), counted from the last
+    /// batched step's end or from when the oldest of its rows came: the prompts are read one
+    /// after the other meanwhile, each one's last token a row of the step that follows
+    /// ([`crate::generate::prompt_row`]), so that the requests of a burst have their first
+    /// tokens together and soon, instead of one prompt between two steps (the 24th of 24
+    /// first tokens on Qwen3.8-27B on a DGX Spark came after 9.8 s; docs/server.md). The
+    /// replies being decoded pause for that long at most between two steps. Default 250; 0:
+    /// one batched step between two prompts, as before December 18, 2026.
+    pub prompt_burst: u64,
+    /// The most memory, in bytes, the group's sessions keep of prompts for each other's
+    /// waiting requests ([`crate::prompt_share`]: the head or the whole of a prompt that
+    /// requests arriving together start with is read once). Default 4 GiB (and never more
+    /// than an eighth of the memory the system can give); 0: every request reads its own.
+    pub prompt_share: u64,
 }
 
 /// 0: not set (the backend's preference), 1: on, 2: off.
@@ -115,6 +130,8 @@ impl Default for BatchOptions {
             fast: false,
             decode_chunk: 0,
             decode_share: 90,
+            prompt_burst: 250,
+            prompt_share: 4 << 30,
         }
     }
 }
@@ -199,6 +216,8 @@ struct St {
     /// When the last job ended: rows submitted while it ran wait for the others from then on
     /// (they are sampling their token from that very job).
     freed: Option<Instant>,
+    /// When the last batched step ended ([`BatchOptions::prompt_burst`]).
+    batch_end: Option<Instant>,
     next_id: u64,
     stats: GroupStats,
 }
@@ -227,6 +246,7 @@ pub struct Group {
     st: Mutex<St>,
     cv: Condvar,
     opts: BatchOptions,
+    share: crate::prompt_share::PromptShare,
 }
 
 impl Group {
@@ -237,6 +257,7 @@ impl Group {
         Arc::new(Self {
             st: Mutex::new(St::default()),
             cv: Condvar::new(),
+            share: Default::default(),
             opts: BatchOptions {
                 max_batch: opts.max_batch.max(1),
                 decode_share: opts.decode_share.min(95),
@@ -247,6 +268,11 @@ impl Group {
 
     pub fn options(&self) -> &BatchOptions {
         &self.opts
+    }
+
+    /// What the group's sessions keep of prompts for each other's waiting requests.
+    pub fn share(&self) -> &crate::prompt_share::PromptShare {
+        &self.share
     }
 
     /// The size of the prompt chunks of the group's sessions for a model that reads chunks of
@@ -304,10 +330,24 @@ impl Group {
             (s, None) => s,
         };
         match next {
-            Some((id, _)) if !ready || st.last_batch => Grant::Solo(id),
+            Some((id, rem)) if !ready || st.last_batch || self.burst(st, rem) => Grant::Solo(id),
             _ if ready => Grant::Batch,
             _ => Grant::Wait,
         }
+    }
+
+    /// Whether a job of a request with `remaining` prompt tokens left goes before the batched
+    /// step that is ready ([`BatchOptions::prompt_burst`]): a short prompt, while the step's
+    /// rows have waited less than the burst's time.
+    fn burst(&self, st: &St, remaining: usize) -> bool {
+        if remaining == 0 || remaining > SHORT_PROMPT || self.opts.prompt_burst == 0 {
+            return false;
+        }
+        let Some(oldest) = st.pending.first().map(|p| p.since) else {
+            return false;
+        };
+        let from = st.batch_end.map_or(oldest, |e| e.max(oldest));
+        from.elapsed() < Duration::from_millis(self.opts.prompt_burst)
     }
 
     /// The requests that take the replies' share of the time: those decoding in batched steps
@@ -384,7 +424,10 @@ impl Group {
     /// Takes the turn for member `id` (see [`Group::grant`] for the order), after giving it up
     /// if `release` (a request between two of its jobs: it is in the queue again before anyone
     /// sees the turn free, so the replies' share does not end in between).
-    fn acquire(&self, id: u64, remaining: usize, release: bool) {
+    ///
+    /// Returns the prompt tokens the request has left to read as the queue had them when the
+    /// turn was given ([`Group::set_remaining_of`]).
+    fn acquire(&self, id: u64, mut remaining: usize, release: bool) -> usize {
         let mut st = self.lock();
         if release {
             self.end_turn(&mut st);
@@ -396,6 +439,9 @@ impl Group {
         // What this thread was last said to wait for (`WAIT_HOOK`).
         let mut told = None;
         loop {
+            if let Some(q) = st.queue.iter().find(|q| q.0 == id) {
+                remaining = q.1;
+            }
             match self.grant(&st) {
                 Grant::Solo(g) if g == id => {
                     st.queue.retain(|q| q.0 != id);
@@ -410,7 +456,7 @@ impl Group {
                     {
                         hook(None);
                     }
-                    return;
+                    return remaining;
                 }
                 // (A batch runs on one of its rows' threads: this one may be inside a prompt,
                 // whose thread settings are not a decode step's.)
@@ -438,6 +484,19 @@ impl Group {
                 }
             }
         }
+    }
+
+    /// Tells the group that the request `id` ([`member_id`]), which may be waiting for the
+    /// turn, has `remaining` prompt tokens left to read: what another request just read for
+    /// it is not its own to read ([`crate::prompt_share`]), so a prompt that was long may go
+    /// as a short one does.
+    pub fn set_remaining_of(&self, id: u64, remaining: usize) {
+        let mut st = self.lock();
+        if let Some(q) = st.queue.iter_mut().find(|q| q.0 == id) {
+            q.1 = remaining;
+        }
+        drop(st);
+        self.cv.notify_all();
     }
 
     fn release(&self) {
@@ -514,6 +573,7 @@ impl Group {
         }
         st.holder = None;
         st.freed = Some(Instant::now());
+        st.batch_end = st.freed;
         self.cv.notify_all();
         st
     }
@@ -582,6 +642,14 @@ pub fn enter(group: &Arc<Group>) -> Member {
 
 /// [`enter`] for a request with `remaining` prompt tokens to read (see [`set_remaining`]).
 pub fn enter_with(group: &Arc<Group>, remaining: usize) -> Member {
+    let m = join(group, remaining);
+    ensure_turn();
+    m
+}
+
+/// [`enter_with`] without the turn yet ([`ensure_turn`] takes it): the request is counted
+/// among the group's and has its [`member_id`], which others may be told before it waits.
+pub fn join(group: &Arc<Group>, remaining: usize) -> Member {
     if CURRENT.with(|c| c.borrow().is_some()) {
         return Member { active: false };
     }
@@ -604,8 +672,12 @@ pub fn enter_with(group: &Arc<Group>, remaining: usize) -> Member {
             parked: false,
         })
     });
-    ensure_turn();
     Member { active: true }
+}
+
+/// This thread's request in its group ([`Group::set_remaining_of`]); None outside a group.
+pub fn member_id() -> Option<u64> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|c| c.id))
 }
 
 /// Whether this thread holds a group's turn (and with it the compute lock).
@@ -623,12 +695,13 @@ pub fn ensure_turn() {
     }) else {
         return;
     };
-    g.acquire(id, rem, false);
+    let rem = g.acquire(id, rem, false);
     let run = crate::engine::run_lock_static();
     CURRENT.with(|c| {
         if let Some(c) = c.borrow_mut().as_mut() {
             c.holding = true;
             c.run = Some(run);
+            c.remaining = rem;
         }
     });
 }
@@ -685,12 +758,13 @@ pub fn yield_now() {
         return;
     };
     drop(run);
-    g.acquire(id, rem, true);
+    let rem = g.acquire(id, rem, true);
     let run = crate::engine::run_lock_static();
     CURRENT.with(|c| {
         if let Some(c) = c.borrow_mut().as_mut() {
             c.holding = true;
             c.run = Some(run);
+            c.remaining = rem;
         }
     });
 }
@@ -982,6 +1056,64 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    /// The short prompts of requests that came together are read before the batched step
+    /// that is ready, for the burst's time; rounds, long prompts and a group without a burst
+    /// keep the order of before.
+    #[test]
+    fn short_prompts_go_before_a_batched_step_for_the_bursts_time() {
+        let toy = Toy {
+            steps: AtomicUsize::new(0),
+            widest: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+        };
+        let mut sess = 0usize;
+        let mut grant = |burst: u64, queued: usize, waited: Duration| {
+            let g = Group::new(BatchOptions {
+                prompt_burst: burst,
+                ..Default::default()
+            });
+            let mut st = g.lock();
+            st.decoding = 1;
+            st.pending.push(Pending {
+                id: 1,
+                since: Instant::now(),
+                model: &toy as *const Toy as usize,
+                sess: &mut sess as *mut usize as usize,
+                token: 0,
+                run: run_rows::<Toy>,
+            });
+            st.queue.push_back((7, queued));
+            drop(st);
+            std::thread::sleep(waited);
+            let st = g.lock();
+            g.grant(&st)
+        };
+        assert_eq!(grant(250, 40, Duration::ZERO), Grant::Solo(7), "a short prompt in the burst's time");
+        assert_eq!(grant(0, 40, Duration::ZERO), Grant::Batch, "no burst: the step first");
+        assert_eq!(grant(250, 0, Duration::ZERO), Grant::Batch, "a round is not a prompt");
+        assert_eq!(
+            grant(250, 2000, Duration::ZERO),
+            Grant::Batch,
+            "a long prompt waits for the replies"
+        );
+        assert_eq!(grant(2, 40, Duration::from_millis(10)), Grant::Batch, "the burst's time is over");
+    }
+
+    /// A request waiting for the turn as a long prompt goes as a short one once it is told
+    /// that little is left for it to read.
+    #[test]
+    fn a_waiting_request_is_told_what_it_has_left() {
+        let g = Group::new(BatchOptions::default());
+        let mut st = g.lock();
+        st.queue.push_back((3, 2000));
+        st.share = Some((Instant::now(), Duration::from_secs(60)));
+        st.decoding = 1;
+        drop(st);
+        assert_eq!(g.grant(&g.lock()), Grant::Wait, "a long prompt behind the replies' share");
+        g.set_remaining_of(3, 30);
+        assert_eq!(g.grant(&g.lock()), Grant::Solo(3));
     }
 
     #[test]
