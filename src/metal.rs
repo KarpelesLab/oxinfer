@@ -3667,6 +3667,11 @@ impl Enc<'_> {
 }
 
 impl MetalBackend {
+    /// Whether the queue has residency sets ([`crate::gpu::metal_residency`]).
+    pub(crate) fn has_residency(&self) -> bool {
+        self.residency.is_some()
+    }
+
     /// Unmasked attention with 64- or 128-dimensional heads in one fused kernel (`flash_attn64` /
     /// `flash_attn128`): the operands keep the model's `[rows][heads * dh]` layout, so staging is
     /// three plain copies.

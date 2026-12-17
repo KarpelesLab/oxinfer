@@ -1049,6 +1049,22 @@ pub fn metal_passes() -> u64 {
     0
 }
 
+/// Tests: whether the Metal device has the queue's residency sets (macOS 15 and a device with
+/// the half GEMM kernels; `OXINFER_METAL_RESIDENCY=0` and the paravirtual GPU of macOS virtual
+/// machines: none). What DeepSeek V4.1's decode plan needs (`metal::ds41::supported`): without
+/// them that family's steps and rows are the host's, and a test holds it to that. False
+/// elsewhere.
+#[doc(hidden)]
+pub fn metal_residency() -> bool {
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    return installed()
+        .and_then(|b| b.as_any())
+        .and_then(|a| a.downcast_ref::<crate::metal::MetalBackend>())
+        .is_some_and(|b| b.has_residency());
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Tests: how many command buffers of language models' passes Metal has waited for since
 /// [`inject_failures`] was last given a list that is not empty (the numbers it takes, so
 /// `inject_failures(&[usize::MAX])` before a clean run counts that run's). 0 elsewhere.

@@ -42,6 +42,11 @@ struct Family {
     keys: Vec<(&'static str, String)>,
     /// Kinds of passes (`chain`, `rows`) whose rows the comparison must have and catch.
     kinds: &'static [&'static str],
+    /// Kinds of passes (`step`, `chain`, `rows`) that are the host's on this device: the
+    /// family has no decode plan here, and its prompt pass alone sends products to the
+    /// device. No fault of the device's kernels of these kinds may show in their rows, and
+    /// the load's check must have run none of them on the device.
+    host: &'static [&'static str],
     picture: bool,
 }
 
@@ -81,6 +86,15 @@ fn families(base: &Path) -> Vec<Family> {
             dir: dir(name.split('+').next().unwrap()),
             keys: keys.to_vec(),
             kinds,
+            // DeepSeek V4.1's decode plan reaches its experts through their addresses, which
+            // takes the queue's residency sets (macOS 15; none on the paravirtual GPU of
+            // CI's macOS virtual machines, none with `OXINFER_METAL_RESIDENCY=0`): without
+            // them `Plan::build` declines and the model decodes on the host.
+            host: if name.starts_with("deepseek41") && !oxinfer::gpu::metal_residency() {
+                &["step", "chain", "rows"]
+            } else {
+                &[]
+            },
             picture,
         });
     };
@@ -245,7 +259,7 @@ fn rows_of(pool: &EnginePool, prompt: &(dyn Fn(usize) -> Vec<u32> + Sync)) -> an
 /// False when the device ran none of the load's passes.
 fn wrong(f: &Family, below: u32) -> bool {
     let name = f.name;
-    let Some(w) = probe::wrong_device(name, &|| load(f), &toks(48, 9, below)) else {
+    let Some(w) = probe::wrong_device(name, &|| load(f), &toks(48, 9, below), f.host) else {
         return false;
     };
     for k in f.kinds {
@@ -253,13 +267,32 @@ fn wrong(f: &Family, below: u32) -> bool {
             w.kinds.iter().any(|x| x.0 == *k && x.1),
             "{name}: the comparison has no rows of the {k} passes: {w:?}"
         );
+        // (On the device, or on the host where the family has no plan here: none there.)
         assert!(
-            w.load.iter().any(|x| x.0 == *k && x.1 > 0),
-            "{name}: the load's check ran no {k} pass on the device: {w:?}"
+            w.load.iter().any(|x| x.0 == *k && (x.1 > 0) != f.host.contains(k)),
+            "{name}: the load's check ran the {k} passes elsewhere than this device has them: {w:?}"
         );
     }
-    for (k, has, caught, _) in &w.kinds {
-        assert!(!has || *caught, "{name}: a fault in the {k} passes alone is not caught: {w:?}");
+    for (k, has, caught, far) in &w.kinds {
+        if f.host.contains(k) {
+            // The host's passes: no fault of the device's kernels of that kind reaches them
+            // (the distance is the sound device's), and the rows, which follow no prompt
+            // pass, are the CPU's bit for bit (the steps follow the prompt pass, whose
+            // products are the device's: within rounding).
+            let sound = w.sound.iter().find(|x| x.0 == *k).map(|x| x.1);
+            assert!(
+                !caught && *far == 0.0 && (*k != "rows" || sound == Some(0.0)),
+                "{name}: the {k} passes are the host's on this device, and a fault of the device shows in them: {w:?}"
+            );
+        } else {
+            assert!(!has || *caught, "{name}: a fault in the {k} passes alone is not caught: {w:?}");
+        }
+    }
+    if !f.host.is_empty() {
+        eprintln!(
+            "[{name}: no decode plan on this device: its prompt pass sends products to it, its {:?} passes are the host's]",
+            f.host
+        );
     }
     assert!(w.kinds[0].1 && w.kinds[1].1, "{name}: {w:?}");
 

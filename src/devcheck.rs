@@ -903,6 +903,9 @@ pub mod probe {
         /// rows of it for this model, and whether a fault in that kind alone showed in them
         /// (the largest distance of its rows from the CPU's then, nats).
         pub kinds: Vec<(&'static str, bool, bool, f64)>,
+        /// The same rows on the sound device: the largest distance from the CPU's per kind
+        /// (0 for a kind the host computes: the CPU's rows bit for bit).
+        pub sound: Vec<(&'static str, f64)>,
         /// Whether the models' logits once the device was out of use are those of a load on
         /// the CPU bit for bit (else within rounding).
         pub exact: bool,
@@ -915,7 +918,12 @@ pub mod probe {
     /// with every pass wrong the report says so, a load takes the device out of use and
     /// says so, and that engine and the one loaded before give the CPU's logits bit for bit.
     /// None (said) where the device runs none of this model's passes.
-    pub fn wrong_device(name: &str, load: &dyn Fn() -> Engine, ids: &[u32]) -> Option<Wrong> {
+    ///
+    /// `host`: the kinds of the load's check (`rows`, `chain`) that this family computes on
+    /// the host on this device (a family without its decode plan here, whose prompt pass
+    /// alone sends products to the device: DeepSeek V4.1 without residency sets). The
+    /// check must have run none of them on the device, and every other kind there.
+    pub fn wrong_device(name: &str, load: &dyn Fn() -> Engine, ids: &[u32], host: &[&str]) -> Option<Wrong> {
         let before = crate::gpu::metal_passes();
         let mut sound = load();
         let kinds_at_load = super::last_passes();
@@ -926,8 +934,8 @@ pub mod probe {
         assert!(!crate::gpu::distrusted(), "{name}: a sound device failed the load's check");
         assert!(sound.info().device.starts_with("metal"), "{name}: {}", sound.info().device);
         assert!(
-            !kinds_at_load.is_empty() && kinds_at_load.iter().all(|k| k.1 > 0),
-            "{name}: a kind of pass of the load's check ran none on the device: {kinds_at_load:?}"
+            !kinds_at_load.is_empty() && kinds_at_load.iter().all(|k| (k.1 > 0) != host.contains(&k.0)),
+            "{name}: the load's check ran a kind of pass elsewhere than this device has it (on the host: {host:?}): {kinds_at_load:?}"
         );
         let on_device = sound.next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap();
         let report = super::report(&sound).unwrap();
@@ -951,6 +959,18 @@ pub mod probe {
         }
         let diffs = sound.device_check(&check, 2).unwrap();
         assert!(diffs.iter().all(super::Diff::ok), "{name}: {diffs:?}");
+        let sound_rows: Vec<(&'static str, f64)> = ["prompt", "step", "chain", "rows"]
+            .into_iter()
+            .map(|k| {
+                (
+                    k,
+                    diffs
+                        .iter()
+                        .filter(|d| d.pass == k)
+                        .fold(0f64, |m, d| m.max(d.kl.max(d.max_abs as f64))),
+                )
+            })
+            .collect();
 
         // Every pass wrong.
         let warned = crate::gpu::warnings().len();
@@ -1008,6 +1028,7 @@ pub mod probe {
         Some(Wrong {
             load: kinds_at_load,
             kinds,
+            sound: sound_rows,
             exact,
         })
     }
@@ -1061,6 +1082,7 @@ pub mod probe {
         Some(Wrong {
             load: kinds_at_load,
             kinds,
+            sound: Vec::new(),
             exact: true,
         })
     }
