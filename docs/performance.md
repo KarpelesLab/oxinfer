@@ -3076,6 +3076,70 @@ bit on every format since the exact sweeps
 (`build_plan_fast`, the prompt's GEMMs) is built only with `OXINFER_CUDA_MULTI_FAST=1`, and
 `fast_verify` otherwise selects nothing there.
 
+#### Where exact DSpark verification's time goes on the M3 Ultra (December 18)
+
+Exact verification leaves a DSpark draft's replies 3% to 5% under plain decoding here, which
+is why its rounds keep the fast kernels by default. The split, on Qwen3-8B Q4_K_M with its
+Q4_K_M draft, the same 8 prompts of 300 tokens on a used session (`examples/draft_exact.rs`,
+`OXINFER_DEBUG_DRAFT=1` for each round's times; this build: plain 105.9 to 106.0 tok/s, fast
+121.2 to 122.9, exact 100.5 to 101.2).
+
+What a verification pass costs by its length (`OXINFER_SPEC_SWEEP=1`, medians of 105 to 109
+passes each, ms; a one-token round is 9.8):
+
+| tokens in the pass | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| exact (`mvk_*`: each token's sums in the one-token kernel's order) | 17.8 | 20.8 | 27.2 | 35.4 | 38.1 | 42.6 | 47.5 |
+| fast (`metal_fastv.metal`: half-precision matrix products) | 17.8 | 19.6 | 19.7 | 20.1 | 20.2 | 20.6 | 21.0 |
+| a draft pass for that many drafts | 5.6 | 5.8 | 6.3 | 6.7 | 7.2 | 7.6 | 8.0 |
+
+The kernels that differ are the matvecs alone. At 2 tokens both plans run the exact ones on
+this GPU class (`fv_m3_from`), hence the same 17.8 ms; from 3 tokens the fast plan's matrices
+take the matrix products, which cost 0.2 to 0.4 ms a token more, where the exact kernels cost
+3 to 8 ms a token more (0.3 to 0.9 of a one-token step): they keep one accumulator per row
+and token and add each weight's term in the order the one-token kernel adds it, which is what
+makes a row's bits those of a plain step, and what the matrix product does not do.
+
+So a block of 7 drafts costs 8.0 + 47.5 = 55.5 ms verified exactly and 29.0 ms verified fast.
+At plain decoding's 9.43 ms a token the exact block pays from 5.9 tokens a round on, the fast
+one from 3.1. The draft gives 3.55 tokens a round over all rounds (2.55 of 7 drafts accepted)
+and 5.75 on the rounds its policy picks as the likeliest (4.75 accepted): 9.65 ms a token
+exactly verified, against 5.10 fast. No length does better: 2 drafts 11.4 ms a token, 4
+drafts 14.0, 7 drafts 15.6 over all rounds. With exact verification this draft does not beat
+plain decoding on this model at any length, and its policy finds that out and decodes plainly
+(1776 of the 1966 rounds; fast: 1119 of 1405).
+
+The replies' time by kind of round, exact against fast:
+
+| | exact: rounds, tokens, ms a token | fast |
+|---|---|---|
+| plain rounds | 1776, 1776, 9.77 | 1119, 1119, 9.74 |
+| rounds with a draft pass | 94, 265, 11.15 | 247, 1016, 6.84 |
+| prompt lookup's drafts alone | 96, 219, 9.15 | 39, 125, 6.54 |
+
+Two things make up the 4.5% between exact (101.2) and plain (105.9):
+
+- **The decoder's plain rounds are not chained**: 9.77 ms against the 9.43 of plain
+  decoding, whose greedy passes are queued one behind the other on the device
+  (`DecodePlan::greedy`). Plain decoding without the chain (`OXINFER_GPU_CHAIN=0`) is 102.0 to
+  102.7 tok/s, the same 3.5% lower. Only Inkling-2 has chained plain rounds under a DSpark
+  decoder (`Target::decode_greedy_feats`, which also hands back each pass's features for the
+  draft); the Qwen and generic graphs do not. That is 2.8% of the exact replies' time, and
+  1.9% of the fast ones' (1119 rounds at 0.31 ms).
+- **The probes**: draft rounds that lose, which the policy runs to follow the text within 2%
+  of the plain steps' time (`spec_cost::probe_due`): 265 tokens at 11.15 ms in place of 9.43,
+  2.1%. Prompt lookup's own rounds give 0.3% back.
+
+**The floor.** With the plain rounds chained, exact verification of this draft would sit 1%
+to 2% under plain decoding, the probes' share, and not above it, since no round of it wins.
+Above it takes an exact pass of 8 tokens in about 35 ms where it takes 47.5 (the M3 table of
+`mvk_table_m3` is already the fastest of the variants measured per matrix), or a draft that
+is accepted further. The default therefore stays: a DSpark draft's rounds on the fast kernels
+on Metal (`spec_cost::fast_verify_for`), `fast_verify=0` for plain decoding's bits at 4% to
+5% under plain decoding's speed and 17% under the fast rounds'. Not done here: chained plain
+rounds for the Qwen and generic graphs under a DSpark decoder, worth the 2% to 3% above to
+both modes.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
