@@ -7044,7 +7044,8 @@ together whose next turns follow one by one: the bits of the 64 largest log-prob
 
 **Left.** The cut after the head costs a conversation's first prompt a pass on this model
 when the head is short (about 85 ms here): a head not worth a pass of its own could stay with the
-rest, which would change the cuts of every family; not done. A prompt pass under 32 tokens
+rest, which would change the cuts of every family; an option since, off by default for what it
+costs the requests after the first ([below](#a-minimum-before-a-prompts-first-cut-december-17)). A prompt pass under 32 tokens
 ran on the host for Qwen4 (0.4 s for 29 tokens), and a short message after a short reply
 took that path: on the device since ([below](#qwen4-prompt-passes-under-32-tokens-december-17)).
 A discrete CUDA card was not run with the real model (the tiny model's
@@ -7346,13 +7347,153 @@ best of 5, the pass alone (the last token's step, 17 ms with its logits, comes a
 is 40 ms and more whatever it reads, and 0.4 to 0.5 ms a token past 32: a head of 52 tokens
 and a rest of 35 as two passes cost about 94 + 78 ms where one pass over the 87 costs 105,
 which is the 214 to 218 ms above (with the last token's step and two checkpoints) against
-about 135 for one pass. The cuts were not changed.
+about 135 for one pass. The cuts were not changed (an option since:
+[below](#a-minimum-before-a-prompts-first-cut-december-17)).
 
 **Tests.** `tests/gpu_qwen4_reuse.rs` (the tiny Qwen4 on CUDA): passes of 2 to 31 tokens at
 a session's start, after a pass and after going back to a checkpoint do not have the host's
 bits (the test fails with `OXINFER_PREFILL_GPU_SMALL=0`), are within 2e-3 of them, and a
 session that went back computes the bits of one that did not; the requests of the round
 before also with chunks of 20, plain and with MTP. The same test on Metal (an M3 Ultra).
+
+##### A minimum before a prompt's first cut (December 17)
+
+What `prompt_reuse=exact` costs the first prompt of a conversation whose head no session
+holds (a head pass, a pass over the rest and a one-token step where one pass read it all),
+and what removing that costs the requests after it. Three questions, measured on the DGX
+Spark (CUDA, the cluster server idle; `e2cf7a7c` is "before").
+
+**The option.** `prompt_cut_min=N` (engine / C API / per-model server key, `--prompt-cut-min`
+on the command line; 0 by default): a prompt is cut only where it has N tokens or more
+before the cut, a prefill chunk at most (`generate::prompt_cuts_min`). That holds for every
+kind of cut: the head's end when the head is that long, an earlier turn's prompt less its
+last token when that prompt was, and the prompt less its own last token when the prompt is.
+A shorter system prompt is read with the first message in one pass; a prompt shorter than N
+is read whole, its last token in the pass, without the one-token step. Whether a cut is
+there follows from its position alone, so two prompts that share their tokens up to a cut
+both have it or both lack it, and the passes are still a function of the prompt and the
+options: a reply does not depend on what its session held, under any N. What is not cut is
+not kept. A session that read a prompt whole holds no pass end of it (`Engine::passes` is
+`[0]`, and no snapshot of it is stored): the same prompt sent again, another question after
+the same short system prompt and the turn after a short conversation read from the start
+(the next turn in the passes of the conversation given whole, `Engine::send` too), and from
+the turn whose prompt has N tokens on the cuts are as before. A session with checkpoints
+takes none for a prompt without a cut.
+
+**Through the server** (`serve --parallel 8 --prompt-cache none --learn-dir none --preload`,
+`device=cuda`, greedy, streamed, the time to the first token in ms; a system prompt of 20
+words and eight questions, 200 tokens each, "alone" each request and each next turn's
+conversation first on a server of its own; then on one server eight other questions at
+once, the eight at once, the eight again one by one, a next turn of the first two, three new
+questions, six conversations each with a system prompt of 60 words of its own and a question
+of four or five words, another question after each of those system prompts, four turns of
+one such conversation, and three questions after a system prompt of 4,283 to 4,706 tokens).
+"0" is the default and gives the times of the build before; "128" is `prompt_cut_min=128`:
+
+| | Llama-3.2-1B Q4_K_M: 0 | 128 | Qwen3.5-0.8B bf16: 0 | 128 | Qwen4-35B-A3B UD-Q4_K_M (`mtp=0`): 0 | 128 |
+|---|---|---|---|---|---|---|
+| prompt tokens of the eight, of which the head | 75 to 82, 52 | | 57 to 64, 30 | | 68 to 75, 43 | |
+| each of the eight alone, on a server just started | 22.5 to 37.6 | 13.3 to 15.6 | 51.8 to 63.9 | 43.2 to 53.1 | 205 to 220 | 133 to 137 |
+| 8 at once on used sessions: replies equal alone, kept, tok/s in all | 8 of 8, 52, 897 | 8 of 8, 0, 924 | 8 of 8, 30, 438 | 8 of 8, 0, 444 | 8 of 8, 43, 120.7 | 8 of 8, 0, 116.4 |
+| the 8 again, one by one: equal alone, kept | 8 of 8, all but the last token | 8 of 8, 0 | 8 of 8, all but the last | 8 of 8, 0 | 8 of 8, all but the last | 8 of 8, 0 |
+| their first token | 5.5 to 6.7 | 13.7 to 15.2 | 10.3 to 11.7 | 27.1 to 33.7 | 23.8 to 26.6 | 129 to 140 |
+| a next turn (2): equal alone, kept | 2 of 2, 81 of 217, 77 of 299 | 2 of 2, 0 | 2 of 2, 63 of 178, 59 of 285 | 2 of 2, 0 | 2 of 2, 74 of 229, 70 of 294 | 2 of 2, 0 |
+| its first token | 18.6 to 20.7 | 23.1 to 30.8 | 30.8 to 36.3 | 43.3 to 50.3 | 155 to 182 | 204 to 238 |
+| a new question on a used session (the head kept, or 0) | 12.0 to 13.3 | 13.4 to 14.1 | 25.7 to 29.7 | 27.8 to 33.1 | 94 to 104 | 128 to 136 |
+| a new conversation with a system prompt of its own (6; 101 to 102, 84 to 85, 95 to 96 tokens) | 24.8 to 26.6 | 13.4 to 15.0 | 51.7 to 65.3 | 23.2 to 31.5 | 217 to 237 | 141 to 145 |
+| another question after each of those (90, 69, 82 kept, or 0) | 13.1 to 14.0 | 13.8 to 15.2 | 24.7 to 26.8 | 22.8 to 30.5 | 82 to 85 | 125 to 141 |
+| one of them sent again | 6.5 | 14.5 | 11.3 | 24.6 | 26.6 | 143 |
+| turns 2, 3 and 4 of one such conversation | 13.6, 14.1, 18.2 | 20.3, 13.5, 15.9 | 29.4, 26.7, 28.3 | 36.1, 28.7, 28.9 | 126, 123, 124 | 186, 129, 140 |
+| the long system prompt read for the first time (4306, 4720, 4731 tokens) | 275 | 279 | 433 | 439 | 2.31 s (2.21 s in a second run) | 2.20 s |
+| another question after it (all of it kept) | 19.8 to 20.1 | 19.1 to 20.2 | 35.7 to 43.0 | 37.3 to 44.3 | 106 to 116 | 105 to 107 |
+
+(Llama's eight alone at 0 were 22.2 to 25.9 in a second run, its 8 at once 812 tok/s: the
+rates of a row differ by that much from run to run. The second run of each model at 0 is
+the build with the option, `prompt_cut_min=0`: the times of the build before.) Every reply
+that was compared is the reply alone under both settings, as the rule has it: 8 of 8 at
+once, 8 of 8 again and 2 of 2 next turns on each of the three models.
+
+With 128 the first prompt after a system prompt no session holds takes 35% to 55% less
+(Qwen4 141 to 145 ms for 217 to 237, Qwen3.5-0.8B 23 to 32 for 52 to 65, Llama 13 to 15 for
+25 to 27), and a long system prompt is read once and kept as before. The price is on every
+request after the first one. On the two small models a new question after a head the session
+would have held costs 1 to 3 ms more (the head read again, the one-token step saved), the
+second turn of a short conversation 7 ms more (23% and 49%), a request sent again 8 to 22 ms
+more. On Qwen4 each of those is 32 to 56 ms, 60 ms and 105 to 116 ms more: a new question after the
+same system prompt goes from 82 to 104 ms to 125 to 141. So a system prompt under N tokens
+pays once without the option and at every request with it, and the option is ahead only
+while a head serves few requests: about two on Qwen4 (85 ms saved once, 32 to 56 lost at
+each request after), ten on the small ones. Two larger dense models, the same requests with
+64 tokens each and without the servers alone: Qwen3.8-27B UD-Q4_K_M 530 to 544 ms -> 288 to
+314 for a new conversation, 213 to 218 -> 274 to 320 for another question after its system
+prompt, turn 2 322 -> 420, the request again 90 -> 301; Qwen3.5-9B bf16 464 to 545 -> 130
+to 151, 317 to 328 -> 134 to 163, turn 2 210 -> 305, again 87 -> 148. (On Qwen3.5-9B bf16
+the option is ahead for the later requests too, because a short pass after a checkpoint is
+slow there: 15 to 27 tokens after the head take 230 to 360 ms where the 85 tokens of the
+whole prompt take 135, and a question of 22 to 24 tokens after the long system prompt 620 to
+650 ms. Not looked into.)
+
+That is why the default stays 0. A server reads a given system prompt for the first time
+once per session, and every request after that is the common case, which the cut makes
+faster on every model measured but one. `prompt_cut_min=128` on a model is for a server
+whose requests each bring a short system prompt of their own, or one request per prompt:
+there it removes the head's pass and the last token's step. Between the two is no setting:
+the passes have to follow from the prompt alone, so a head cannot be cut for the sessions
+that hold it and left with the rest for the one that does not.
+
+**Raw prompts (`prefix_check`), a session that held nothing**, the prompt's time in ms at 0
+(the build before: the same within 3% with `prompt_cut_min=0` of this one) and at 128, and
+the same prompt sent again:
+
+| tokens | Llama-3.2-1B: 0 | 128 | again: 0, 128 | Qwen3.5-0.8B: 0 | 128 | again: 0, 128 | Qwen4-35B-A3B: 0 | 128 | again: 0, 128 |
+|---|---:|---:|---|---:|---:|---|---:|---:|---|
+| 78 | 15.2 | 11.7 | 4.4, 11.7 | 26.4 | 21.1 | 8.3, 20.2 | 124 | 107 | 21.4, 107 |
+| 127 | 16.2 | 12.6 | 5.2, 12.6 | 29.5 | 22.8 | 8.4, 22.4 | 151 | 130 | 20.9, 130 |
+| 129 | 16.2 | 16.9 | 4.4, 4.5 | 28.8 | 29.1 | 7.9, 7.8 | 151 | 152 | 21.1, 21.3 |
+| 200 | 19.8 | 19.8 | 4.4, 4.6 | 32.0 | 33.3 | 8.4, 8.0 | 180 | 180 | 22.1, 21.1 |
+| 600 | 43.9 | 42.6 | 4.6, 4.6 | 59.1 | 60.2 | 8.4, 7.9 | 319 | 317 | 21.7, 20.7 |
+
+Every line of the 36 runs has the fresh session's bits (32 of 32 steps, the 20 largest
+log-probabilities of each: the prompt on a fresh session, sent again, and after sessions
+that read its first 1 to all but one tokens followed by others).
+
+**The last token's step.** It is there so that a prompt the cache holds whole and a prompt
+read for the first time both compute the last token with the same kernel. It costs 3.5 ms
+on Llama-3.2-1B (23% of a 78-token prompt's 15.2 ms, 22% at 127, 8% at 600), 5 to 7 ms on
+Qwen3.5-0.8B (20% to 23%, 10% at 600) and 17 to 20 ms on Qwen4-35B-A3B (14%, 6% at 600).
+Two other ways to the same guarantee. The last pass computed again when the cache holds the
+whole prompt: no step, and a request sent again costs the last pass (11.7 ms for 4.4 on
+Llama at 78 tokens, 107 for 21 on Qwen4), a next turn the tokens after the cut before; that
+is what the option does for a prompt under N tokens, with the costs of the table above. A
+cut at the prompt's end with the logits of its pass kept by the session: no step and
+nothing read again, but the next turn's rendering has to keep the prompt's last token (an
+opened thought does not stay; a reply given back without its thinking parts from the prompt
+earlier still), and a session, a checkpoint and a snapshot would each hold a row of logits;
+not done. Otherwise the one-token step is the cheapest: it is paid once per prompt, and
+what it buys is a request sent again after one step and a next turn that keeps its prompt.
+
+**The next turn.** It reads the previous prompt's last token, the reply and the new message
+less its last token in one pass (the cuts are the previous prompt less its last token and
+the new one less its own; Qwen4's turn 2 above: 81 tokens read, 126 ms), so the reply read
+again shares its pass with the new message already. A cut that kept the previous prompt's
+last token would take one row out of that pass (under 0.5 ms on Qwen4) and would need the
+rendering to keep that token, as above. Not changed.
+
+**A session that starts over** costs Qwen4 up to 24 ms before its first pass
+(`Engine::reset`: a new session, whose 30 layers' states are page-locked allocations): in
+the times above of every prompt read from its start, the new conversations at 0 included.
+A reset that kept the buffers would give them back; not done.
+
+**Tests.** `engine::tests::a_prompt_is_not_cut_below_the_minimum` (a tiny Qwen3, Llama,
+Mistral, Qwen3.5, Kimi and Qwen4 on the CPU; minimums of 0, the head, the head and one, the
+prompt less one, the prompt, and one past the chunk: where the passes end, what the request
+sent again, the request after another question and two next turns keep, and each reply bit
+for bit the one of a session that held nothing: a head as long as the minimum has its pass
+and is kept by the next conversation, a shorter one is read with the question),
+`sessions_that_go_on_match_alone_under_a_cut_minimum` (`Engine::send`, three turns on four
+tiny models, the first prompt whole and the later ones cut, and nothing cut: each reply and
+the passes recorded are those of `Engine::chat` given the conversation), and
+`tests/gpu_qwen4_reuse.rs` on CUDA under minimums of 128 and of a chunk.
 
 #### DGX Spark CPU (November 2026)
 

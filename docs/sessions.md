@@ -156,7 +156,18 @@ the prompt from its start does not compute, and a reply depended on what its ses
 served ([server.md](server.md#concurrent-requests),
 [the measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17)). A next
 turn therefore reads its last reply again. `prompt_reuse=any` (engine / C API / per-model
-server key) keeps the longest prefix as before. Mistral, LongCat, Ripple and Amazon Ergo
+server key) keeps the longest prefix as before. `prompt_cut_min=N` (the same three, and
+`--prompt-cut-min`; 0 by default) makes a cut only where the prompt has N tokens or more
+before it, a prefill chunk at most: a system prompt shorter than N is read with the first
+message in one pass and a prompt shorter than N whole, without the step for its last token,
+which halves the first prompt after a system prompt no session holds on a GPU (Qwen4-35B-A3B
+on a DGX Spark: 141 to 145 ms for 217 to 237). Nothing of what is not cut is kept: another
+question after the same short system prompt, the same prompt sent again and the turn after
+a short conversation read it again (82 to 104 ms -> 125 to 141, 27 -> 143 and 126 -> 186 on
+that model; 1 to 3, 8 to 22 and 7 ms more on Llama-3.2-1B and Qwen3.5-0.8B), which is why it
+is off by default: it is for a server whose requests each bring a short system prompt of
+their own. The replies do not depend on what a session held under any N
+([the measurements](performance.md#a-minimum-before-a-prompts-first-cut-december-17)). Mistral, LongCat, Ripple and Amazon Ergo
 sessions go back to any position and follow the rule; Kimi's and Raon's (recurrent states that
 go back only inside their last pass) and Nemotron's (Mamba states that do not go back) follow
 it through checkpoints, as Qwen3.5's do: a copy of the recurrent or Mamba states at the

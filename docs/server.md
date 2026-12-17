@@ -512,7 +512,18 @@ the replies alone (1 of 2 before) and 6 of 6 with `mtp=1` (1 of 6), their first 
 host), a question after a system prompt of 3663 tokens another conversation read after
 134 ms (1.62 s). The first prompt of a conversation whose system prompt the session does
 not hold takes two prompt passes and a step for one pass: 211 to 237 ms to the first token
-against 135 to 147 for 82 to 85 tokens.
+against 135 to 147 for 82 to 85 tokens. `prompt_cut_min=128` (per-model key, 0 by default)
+leaves a system prompt under 128 tokens with the first message, one pass, and reads a prompt
+under 128 tokens whole: 141 to 145 ms for 217 to 237 on that model, 13 to 15 for 25 to 27 on
+Llama-3.2-1B and 23 to 32 for 52 to 65 on Qwen3.5-0.8B, the replies still those of a session
+that held nothing (8 of 8 at once on used sessions, 8 of 8 again, 2 of 2 next turns on each).
+It is off by default because nothing is then kept of such a system prompt or such a prompt:
+another question after the same system prompt takes 125 to 141 ms for 82 to 104 on Qwen4
+(1 to 3 ms more on the two small models), the second turn of a short conversation 186 ms
+for 126 (7 ms more), a request sent again 143 for 27 (8 to 22 ms more). A server reads a
+system prompt for the first time once per session and every request after it is the common
+case; the key is for requests that each bring a short system prompt of their own
+([the measurements](performance.md#a-minimum-before-a-prompts-first-cut-december-17)).
 With a drafter the rule covers what a session keeps of its prompts, not the lengths of its
 rounds: a decoder keeps its draft policy from one reply to the next (`mtp=1`: the length it
 drafts next and the times and acceptances it measured), and `fast_verify` (the default) runs
@@ -560,6 +571,7 @@ tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`,
 `a_raw_prompt_that_grows_keeps_its_chunks`, `a_snapshot_read_in_other_passes_is_not_kept`,
 `a_next_turn_does_not_render_the_turns_before`, `deepseek_sessions_follow_the_encoder`,
 `sessions_that_go_on_match_the_conversation_alone`,
+`a_prompt_is_not_cut_below_the_minimum`, `sessions_that_go_on_match_alone_under_a_cut_minimum`,
 `engine::pool_slots::tests::a_reply_does_not_depend_on_the_other_requests` and `tests/server.rs`
 `chats_on_used_sessions_match_alone` and `qwen4_chats_on_used_sessions_match_alone`, and
 `tests/gpu_qwen4_reuse.rs` on CUDA and on Metal.
@@ -2127,7 +2139,7 @@ that is not a loopback name) never add models. A request with a user key adds a 
 its files are already in the cache, and never fetches.
 
 Model options: those of the engine for chat models (`quant`, `device`, `mmap`, `stream`, `mmproj`,
-`draft`, `mtp`, `lookup`, `prompt_cache`, `max_context`, `prefill_chunk`, `gpu_decode`, `gpu_chain`, ...; see
+`draft`, `mtp`, `lookup`, `prompt_cache`, `max_context`, `prefill_chunk`, `prompt_reuse`, `prompt_cut_min`, `gpu_decode`, `gpu_chain`, ...; see
 [As a library](library.md#as-a-library)),
 of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orpheus `snac` and
 `quant`, FLUX `transformer` / `base`, Stable Diffusion `lora` and `gpu_pass`, ...), and:
