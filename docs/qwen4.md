@@ -1330,6 +1330,30 @@ Qwen3.8-27B UD-Q4_K_M gives master's logits bit for bit
 Not done: llama.cpp as a second reference (the CPU's float pass was the reference throughout)
 and a per-layer count of the routes that differ (the switches gave the attribution).
 
+**The precise prompt by length, and the exact sweeps as a prompt kernel (December 17).** The
+same file on the same kind of machine a day later, `parity_bench MODEL pp=100,1000,8000 tg=0
+reps=3 device=cuda lookup=0 draft=none mtp=0`, best of 3, two rounds in turn:
+
+| prompt tokens | 100 | 1,000 | 8,000 |
+|---|---:|---:|---:|
+| the fast prompt (default), tok/s | 802 and 801 | 2185 and 2185 | 2220 and 2226 |
+| `--prefill-gemm exact` | 439 and 434 | 1315 and 1319 | 1360 and 1354 |
+| what the precise prompt costs | 45% | 40% | 39% |
+
+No length is within the 10 to 15% a default may cost, so the prompt stays fast unless asked.
+Whether the decode steps' exact kernels could read a prompt instead was measured too: a pass
+of up to 8 tokens runs on the int8 matvecs' sweeps (`mvqst_K` and the experts' `mvxqp_K`: the
+weights read once for the pass, each token its one-token step's bits), so a prompt fed in
+passes of 8 is exact by construction. 1,000 tokens that way take 6.39 s, **157 tok/s** (89 in
+passes of 4; both end on the same logits, bit for bit), against 2150 tok/s in one pass on the
+fast prompt and 1315 on the precise one: an eighth of the precise prompt. The sweeps multiply
+with `dp4a` at 0.6 to 0.7 G weight products a millisecond
+([above](#a-batched-step-per-op-and-as-a-graph-december-16-later)), a token is 3.2 G of them
+in three planes, and the prompt's GEMMs run the same products on the tensor cores: reading
+the weights once, which is what the sweeps bought the steps, is not what a prompt lacks. The
+precise prompt (`gemmi_K`, `gemmix_K`) is the device-side exact kernel, and its cost is its
+arithmetic, as measured part by part above.
+
 ### Concurrent requests on CUDA (December 16)
 
 The server batches the next tokens of the requests decoding at once into one pass

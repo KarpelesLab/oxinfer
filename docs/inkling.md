@@ -871,7 +871,8 @@ weight formats the model has, a few seconds; kept in `~/.cache/oxinfer/kernels`,
   values (every format but f32 / bf16 stores small integers or grid values times a scale per 16
   or 32), two tensor-core products per 16-wide step whose sums are scaled, minima added, with
   f32 adds: 5e-8 of the summed magnitudes at worst, as an f32 GEMM (the matvecs: 2e-8). Plain
-  f16 operands (`gpu_exact=0`, ~10% faster prefill) move the logits by KL ~2e-3: drifts of even
+  f16 operands (`gpu_exact=0`, ~10% faster prefill when it was introduced; 20 to 25% on a DGX
+  Spark in December 2026, below) move the logits by KL ~2e-3: drifts of even
   3e-6 tip some of this model's near-tied expert choices.
 - **LoRA adapters** on the dense projections (the attention's seven, the dynamic
   convolutions', the message gates', the unembedding) run beside the weights, for adapters

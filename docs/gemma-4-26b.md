@@ -286,3 +286,67 @@ steps of Qwen4-35B-A3B UD-Q4_K_M and Qwen3.5-0.8B on CUDA are byte-identical bef
 the new one since December 17
 ([performance](performance.md#the-flux-kernels-gelu-december-17)); Metal's (`metal.rs`, whose
 `precise::tanh` is not the fast one) keeps it, not measured.
+
+### CUDA: what the precise prompt costs by length (December 17)
+
+Whether the precise prompt could be the default at some lengths, on the build that also runs
+this file's Q4_0 matrices on the int8 matvecs in three planes (the dense ones since the exact
+rows of December 17, the routed experts since the same day:
+[performance](performance.md#routed-experts-in-q2_k-q3_k-iq4_nl-and-q4_0-december-17)). One
+DGX Spark, the Q4_0 file, `parity_bench MODEL pp=... tg=0 reps=3 device=cuda lookup=0
+draft=none mtp=0`, best of 3, two rounds in turn (load 2 from the job):
+
+| prompt tokens | the fast prompt (default), tok/s | `--prefill-gemm exact` | what the precise prompt costs |
+|---:|---:|---:|---:|
+| 100 | 974 and 974 | 660 and 655 | 32 to 33% |
+| 250 | 1638 and 1643 | 1157 and 1171 | 29% |
+| 500 | 1966 and 1956 | 1399 and 1401 | 28 to 29% |
+| 1,000 | 1832 and 1836 | 1402 and 1387 | 23 to 24% |
+| 2,000 | 1438 and 1432 | 1163 and 1169 | 18 to 19% |
+| 3,000 | 1115 and 1113 | 936 and 939 | 16% |
+| 4,000 | 918 and 917 | 796 and 799 | 13% |
+| 6,000 | 657 and 655 | 589 and 589 | 10% |
+| 8,000 | 514 and 514 | 454 and 471 | 8 to 12% |
+
+The precise kernels add about the same time to every token, 0.16 to 0.25 ms (0.17 s of a
+1,000-token prompt, 0.33 s of 2,000, 1.05 s of 6,000), and the share falls with the length
+because the fast prompt itself slows down: 1.39 s for 2,000 tokens, 9.1 s for 6,000 and 15.6
+s for 8,000, where the matmuls at the rate of a 500-token prompt would take 4.1 s. The rest
+grows with the square of the length (the attention over the whole prompt); it was not
+attributed further, and Qwen4-35B-A3B on the same machine reads 8,000 tokens at the rate of
+1,000 ([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)).
+
+So the precise prompt is within the 10 to 15% a default may cost from about 3,500 tokens and
+over it below, where most prompts are. It was not made the default by length, for two
+reasons:
+
+- A prompt is exact only if all of it is. A pass's kernels follow from that pass alone (its
+  position and length: what `prompt_reuse=exact` rests on,
+  [sessions.md](sessions.md)), and a prefill pass here is at most 2,048 tokens, at which
+  length the precise kernels cost 18 to 19%. A rule on the whole prompt's length instead
+  would make a reply depend on what its session held: a conversation that grows past the
+  length would keep a prefix read on the fast kernels where the same conversation sent whole
+  is read on the precise ones.
+- At these lengths the precise prompt gives the CPU's text less surely. 200 greedy tokens
+  after raw prompts, CUDA against the CPU (`pf_check`, `n=200 top=0 lookup=0 draft=none
+  mtp=0`):
+
+  | prompts | the fast prompt: texts that are the CPU's (parting at token) | `--prefill-gemm exact` |
+  |---|---|---|
+  | ten of 41 to 652 tokens (a question, code, a story, French, SQL, a proof; four cuts of a README of 257 to 652) | 4 of 10 (14, 72, 20, 7, 19, 2) | **10 of 10** |
+  | 2,100 and 3,000 tokens of two documents | 1 of 2 (7) | 2 of 2 |
+  | 6,000 tokens of three documents | 0 of 3 (118, 22, 76) | 2 of 3 (7) |
+
+  The 6,000-token text that parts does so at its seventh token; which of the two is nearer
+  the float pass there was not measured (the CPU's own prompt is three int8 planes on this
+  machine, not the float pass).
+
+`--prefill-gemm exact` (`prefill_gemm`, `OXINFER_PREFILL_GEMM=exact`) stays the switch. The
+ten short prompts are also the check that the int8 experts of this file left the agreement
+where it was: 31 of 31 before them on other prompts, 10 of 10 here.
+
+Whether the decode steps' exact kernels could read the prompt was measured on Qwen4-35B-A3B:
+a prompt fed in passes of 8 tokens on the int8 sweeps is exact by construction and runs at
+157 tok/s, an eighth of the precise prompt
+([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)). Not measured here: a discrete
+card, where the shares may differ.
