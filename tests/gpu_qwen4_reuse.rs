@@ -13,6 +13,8 @@
 
 #![cfg(all(feature = "gpu", not(any(target_os = "ios", target_arch = "wasm32"))))]
 
+mod isolate;
+
 use oxinfer::batch::BatchOptions;
 use oxinfer::engine::{Delta, Engine, EngineOptions, EnginePool, Message, Reply};
 use oxinfer::generate::Flow;

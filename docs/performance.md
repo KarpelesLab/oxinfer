@@ -7244,8 +7244,8 @@ the Spark, files under `~/.cache/oxinfer` after a run: `cuda_plain_turn` 1 kerne
 before, 0 after; `oxideav_e2e`'s `qwen_image_frame_matches_file` 1 module and 1 snapshot
 before, 0 and 0 after; the real directories 135 and 106 files before and after.
 
-Left: Qwen4's sessions with n-gram and indexer state and an MTP head's without recurrent
-layers (another change adds their checkpoints); the released Kimi, Raon, Nemotron and
+Left: an MTP head's sessions on a model without recurrent layers (Qwen4's take checkpoints
+since: [above](#qwen4-sessions-go-back-to-checkpoints-december-17)); the released Kimi, Raon, Nemotron and
 Mistral models, a GPU for those families, the discrete card and Metal were not run.
 
 #### DGX Spark CPU (November 2026)
