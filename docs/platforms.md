@@ -341,6 +341,18 @@ they computed nothing and the caller computes on the CPU (`tests/metal_families.
 attention with each of its command buffers failed, and with the wrong device, which the
 switch reaches too).
 
+On a GPU without residency sets (before macOS 15, `OXINFER_METAL_RESIDENCY=0`, the paravirtual
+GPU of macOS virtual machines) DeepSeek V4.1 has no decode plan, since the plan reaches the
+experts through their addresses: its prompt pass sends products to the device (6 passes in
+the load's check) and its steps and rows are the host's (none). The families' test holds it
+to that there: a wrong prompt pass is caught (6.81 nats on the tiny model) and takes the
+device out of use, no fault of the device's step or rows kernels shows in rows the host
+computes, the rows are the CPU's bit for bit, and a request with failed command buffers ends
+with the clean reply's tokens (log-probabilities within 3e-5: the pass ran again on the CPU).
+With residency sets every kind of pass runs on the device and is held to it as before. Run on
+the M3 Ultra with `OXINFER_METAL_TUNE=m5 OXINFER_METAL_RESIDENCY=0`, as the runner's GPU, every
+Metal test binary and the Metal tests of the library pass.
+
 #### On CUDA
 
 On CUDA the check is decode steps only: the sentence's first three tokens, one step each, the
@@ -521,6 +533,45 @@ verdict: the device agrees with the CPU within rounding on every pass
 
 A model whose passes the device does not run (no room, no kernel) gets "the device ran none of
 this model's passes" in place of a comparison of the CPU with itself.
+
+### Threads a threadgroup
+
+A Metal kernel is dispatched with a number of threads a threadgroup, and a pipeline takes at
+most `maxTotalThreadsPerThreadgroup` of them, which goes by the kernel (its registers, its
+threadgroup memory) and by the GPU. Without Metal's validation layer a dispatch above it is
+not refused: it computes something else and reports no error.
+
+The Gated DeltaNet rule of a decode step (`dec_gdn_rule`: Qwen3.5 / 3.8, and the
+LookAtMyQuant packs of them) keeps a value head's state in registers on `hdk / 32 * hdv`
+threads, 512 for heads of 128 by 128. An M3 Ultra takes 1024 threads of it. The paravirtual
+GPU of macOS virtual machines (GitHub's macOS arm64 runners, macOS 26.7) takes 448, and there
+every decode step, batched row and verification pass of the tiny Qwen3.5 of the tests had
+logits 0.85 to 1.3 from the CPU's and another likeliest token, where the prompt passes (128
+threads of `pf_gdn_rule`) were within 0.002. Since v0.0.6 (October 28), on any device that
+takes fewer than 512 threads of that kernel; no other device that does is known here. The
+load's self-check compares distributions: on the tiny model's nearly flat ones those logits are
+0.04 to 0.07 nats from the CPU's, under its 0.25, so the device stayed in use and the reply was
+0.96 to 1.09 from the CPU's log-probabilities of its own tokens. (What it gives on a released
+Qwen3.5 on such a device was not measured: there is none here.)
+
+Since December 18:
+
+- the plans ask the pipeline what it takes and, where it is less than the kernel needs, use
+  `dec_gdn_rule_s` (`max(hdk, hdv)` threads: 128 for those heads; a column's state is read
+  twice instead of kept in registers), whose values are within 1e-5 of the other kernel's;
+  `oxinfer doctor` prints both limits;
+- every dispatch of a language model's pass is held to its pipeline's limit. One above it is
+  left out and takes the GPU out of use for the process, with the warning "a kernel was
+  dispatched with N threads a threadgroup where this GPU takes M of it": such a GPU then
+  computes on the CPU, slower, rather than something else;
+- `tests/metal_families.rs` compares every family's reply but Inkling-2's with the CPU's of the
+  same tokens, and the sound device's rows of the load's check with the CPU's logits (within
+  0.05; 0.007 at most on the M3 Ultra), where it held the Qwen3.5 families to their own bits
+  only.
+
+`OXINFER_METAL_MAX_THREADS=448` on another Mac makes the plans choose as that device does (the
+tests and the families' test pass with it on the M3 Ultra; the kernel it leaves out still runs
+right there, so it does not reproduce the fault).
 
 ### Metal failures
 
@@ -714,6 +765,7 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_RESIDENCY=0` | no residency sets, as before macOS 15: buffers are bound per pass |
 | `OXINFER_METAL_MAX_BUFFER_GB=N` | a buffer above N GiB is refused, as a device refuses one above its `maxBufferLength` (58.3 GiB on the 96 GB M3 Ultra, about 0.6 of the memory). `OXINFER_METAL_WRAPS=1` prints the wrapped buffers of 256 MB and more: Qwen4-35B-A3B's largest is 0.39 GiB (weights are wrapped tensor by tensor) |
 | `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
+| `OXINFER_METAL_MAX_THREADS=N` | the plans take a pipeline for at most N threads a threadgroup (448: the paravirtual GPU of macOS virtual machines, see [Threads a threadgroup](#threads-a-threadgroup)) |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
 | `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers the host waits for are reported as failed though they ran: every family's passes, the chains, the batched rows, the drafters' and the backend's own products |
 | `OXINFER_METAL_STATES_ASIDE=0` | Qwen3.5 / 3.8 and Nemotron-H update their recurrent states in place and a prompt pass does not copy them first, as before December 18: a decode step that fails is then the named error ([Metal failures](#metal-failures)) |
