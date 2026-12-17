@@ -3003,11 +3003,15 @@ impl<'a> QwenModel<'a> {
         if let Some(r) = sess.gpu_rec.take() {
             sess.gpu_snap = SnapSpare(r.states);
         }
+        // Qwen4-Exp: a pass of a few tokens (a short message after a short reply, the end of a
+        // prompt after a cut) runs on the prefill plan as a longer one does, not on the host
+        // (13 ms a token for Qwen4-35B-A3B).
+        let exp_plan = prefill_gpu(t, "plan") || (t > 1 && crate::model::small_prompt_gpu() && prefill_gpu(PREFILL_GPU_MIN, "plan"));
         if t > 1 && gpu {
             let t0 = crate::clock::Instant::now();
             // (Once: each pass took 20-50 ms on Qwen4-35B-A3B for the experts' cache keys.)
             let built = self.gpu_plans.has(0) && self.gpu_plans.has(prefill_plan_key(&[]));
-            if self.exp.is_some() && !record && !built && prefill_gpu(t, "plan") {
+            if self.exp.is_some() && !record && !built && exp_plan {
                 // Qwen4-Exp: the prefill plan builds while the decode plan makes the expert
                 // weights resident (most of a first pass's setup).
                 // The routed experts go up while both build their graphs (Qwen4-35B-A3B on an
@@ -3048,7 +3052,7 @@ impl<'a> QwenModel<'a> {
         if let Some(ex) = &self.exp {
             if gpu
                 && !record
-                && prefill_gpu(t, "plan")
+                && exp_plan
                 && let Some(hs) = self.exp_gpu_prefill(ex, sess, tokens, mm)
             {
                 return hs;
@@ -4117,7 +4121,8 @@ impl Moe<'_> {
 }
 
 /// Qwen4-Exp passes of at least this many tokens (prefill) run Gated DeltaNet's rule and the
-/// attention on the GPU when there is one.
+/// attention on the GPU when there is one, where the host runs the pass (the prefill plan
+/// takes a pass of any length: `crate::model::small_prompt_gpu`).
 pub(crate) const PREFILL_GPU_MIN: usize = 32;
 
 /// Tokens per step of the Qwen4-Exp GPU prefill plan (`OXINFER_PREFILL_TOKENS`, default 2048:

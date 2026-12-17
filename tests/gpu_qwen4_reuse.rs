@@ -47,6 +47,60 @@ fn steps(r: &Reply) -> Vec<(u32, Vec<(u32, u32)>)> {
         .collect()
 }
 
+/// A prompt pass of fewer than 32 tokens (a short message after a reply, the end of a prompt
+/// after a cut) runs on the device's prompt plan as a longer one does: at the start of a
+/// session, after a long pass and after a short one, its hidden states are not the host's
+/// bits (the device's kernels round otherwise) and are within rounding of them; a session
+/// that went back to a checkpoint and one that held nothing compute the same bits.
+fn short_passes_run_on_the_device(dir: &std::path::Path) {
+    use oxinfer::qwen::QwenModel;
+    let files = oxinfer::safetensors::ModelFiles::open(dir, true).unwrap();
+    let cfg = oxinfer::config::QwenConfig::load(dir).unwrap();
+    let m = QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    let toks = |n: usize, k: u32| -> Vec<u32> { (0..n as u32).map(|j| (j * 97 + 13 * k + 5) % 256).collect() };
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+    for (head, n) in [(0usize, 2usize), (0, 5), (0, 31), (40, 3), (40, 20), (7, 29), (7, 31)] {
+        let pass = toks(n, 3);
+        let run = |device: bool| {
+            oxinfer::gpu::set_decode((!device).then_some(false));
+            let mut s = m.new_session();
+            if head > 0 {
+                m.prefill_hidden(&mut s, &toks(head, 1), &[]);
+            }
+            let hs = m.prefill_hidden(&mut s, &pass, &[]);
+            // (What follows the pass reads the states it left.)
+            let next = m.forward(&mut s, &[7]);
+            oxinfer::gpu::set_decode(None);
+            (hs, next)
+        };
+        let (dev, dev_next) = run(true);
+        let (host, host_next) = run(false);
+        assert_eq!(dev.len(), host.len());
+        assert!(
+            bits(&dev) != bits(&host),
+            "a pass of {n} tokens after {head} has the host's bits: it did not run on the device"
+        );
+        let scale = host.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let diff = dev.iter().zip(&host).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        assert!(diff <= 2e-3 * scale, "a pass of {n} tokens after {head}: {diff} of {scale}");
+        let scale = host_next.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let diff = dev_next.iter().zip(&host_next).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        assert!(diff <= 2e-3 * scale, "the step after a pass of {n} tokens after {head}: {diff} of {scale}");
+        // The same pass on a session that read other tokens after the head and went back.
+        if head > 0 {
+            let mut s = m.new_session();
+            m.prefill_hidden(&mut s, &toks(head, 1), &[]);
+            s.checkpoint(2);
+            m.prefill_hidden(&mut s, &toks(9, 5), &[]);
+            m.forward(&mut s, &[11]);
+            s.cut_to(head).unwrap();
+            let hs = m.prefill_hidden(&mut s, &pass, &[]);
+            assert!(bits(&hs) == bits(&dev), "a pass of {n} tokens after going back to {head}");
+            assert!(bits(&m.forward(&mut s, &[7])) == bits(&dev_next), "the step after it");
+        }
+    }
+}
+
 #[test]
 fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
     let (kind, device) = match cfg!(target_os = "macos") {
@@ -61,8 +115,9 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
     let dir = std::env::temp_dir().join(format!("oxinfer-gpu-qwen4-reuse-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
-    // (The tiny model's tokens are bytes: the prompts' passes are long enough for the device's
-    // prompt plan, 32 tokens; chunks of 48 end passes inside a message too.)
+    short_passes_run_on_the_device(&dir);
+    // (The tiny model's tokens are bytes: chunks of 48 end passes inside a message too, and
+    // with chunks of 20 every pass is under the 32 tokens the host used to read itself.)
     let plain: &[(&str, &str)] = &[("mtp", "0")];
     let fixed: &[(&str, &str)] = &[("mtp", "1"), ("mtp_fixed", "1")];
     let exact: &[(&str, &str)] = &[("mtp", "1"), ("fast_verify", "0")];
@@ -73,6 +128,9 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
         (" with MTP in fixed rounds", fixed, "1024"),
         (" with MTP verified exactly", exact, "48"),
         (" with MTP verified exactly", exact, "1024"),
+        ("", plain, "20"),
+        (" with MTP in fixed rounds", fixed, "20"),
+        (" with MTP verified exactly", exact, "20"),
     ] {
         let name = &format!("Qwen4{with}, chunks of {chunk}");
         let load = || {
