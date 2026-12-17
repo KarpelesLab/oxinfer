@@ -1078,6 +1078,7 @@ pub(crate) fn with_matmul_floor<R>(rows: usize, flops: f64, f: impl FnOnce() -> 
 }
 
 /// [`with_matmul_floor`]'s on this thread, if a pass set one.
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 pub(crate) fn matmul_floor() -> Option<(usize, f64)> {
     MATMUL_FLOOR.with(std::cell::Cell::get)
 }

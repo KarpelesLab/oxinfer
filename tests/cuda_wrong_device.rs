@@ -137,7 +137,9 @@ fn a_wrong_cuda_device_is_caught_at_load() {
     assert_eq!(passes(), before, "a command-line check ran a pass on a device without room");
     oxinfer::cuda::set_plan_room(true);
     oxinfer::gpu::inject_wrong(false);
-    // With room it compares its steps, and a streamed model's is left out.
+    // With room it compares its steps, and a streamed model's is left out. (A plan that
+    // found no room is tried again `PlanCache::RETRY` later.)
+    std::thread::sleep(oxinfer::gpu::decode::PlanCache::RETRY + std::time::Duration::from_millis(200));
     let rows = oxinfer::devcheck::load_rows(&held, &ids[..8], 256, &dir, false).expect("rows with room");
     assert!(!rows.is_empty() && rows.iter().all(oxinfer::devcheck::Diff::ok), "{rows:?}");
     assert!(oxinfer::devcheck::load_rows(&held, &ids[..8], 256, &dir, true).is_none());
