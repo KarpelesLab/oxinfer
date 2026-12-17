@@ -87,6 +87,13 @@ pub trait Target: TextLm {
         let hs = self.forward_feats(sess, tokens, &[], layers, feats);
         self.logits(&hs, tokens.len())
     }
+    /// The logits of a reply's first token from the hidden state of the prompt's last token,
+    /// as the target's plain decoding computes them (Qwen and Gemma: the head on the device's
+    /// matrix-vector kernels where there is one, whose rounding is not the host head's), so
+    /// that a decoder's first step has plain decoding's bits. By default [`TextLm::logits`].
+    fn first_logits(&self, hidden: &[f32]) -> Vec<f32> {
+        self.logits(hidden, 1)
+    }
     /// The LM head matrix (`[vocab, hidden]`) for a draft that runs on the GPU, if the target
     /// has one in a form the GPU plans take.
     fn lm_head(&self) -> Option<&Lin<'_>> {
@@ -4208,7 +4215,7 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
             start = end;
             last = hs[hs.len() - h..].to_vec();
         }
-        self.model.logits(&last, 1)
+        self.model.first_logits(&last)
     }
 
     /// Commits the token chosen from `prefill`'s logits (the first token of a reply).

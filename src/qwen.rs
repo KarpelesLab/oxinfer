@@ -3915,6 +3915,17 @@ impl crate::dspark::Target for QwenModel<'_> {
                     x[i * h..(i + 1) * h].copy_from_slice(emb);
                 }
                 x
+    /// [`Self::prefill_hidden`] with every row's hidden state, for a decoder that reads them
+    /// all (the MTP layer): a prompt chunk on the kernels plain decoding reads it with, so
+    /// that the cache it leaves has plain decoding's bits ([`Self::forward_hidden_mm`] runs a
+    /// chunk of 2 to 31 tokens on the host).
+    pub fn prefill_hidden_rows(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        if self.is_front() {
+            return self.forward_hidden_mm(sess, tokens, mm);
+        }
+        self.prefill_hidden_local(sess, tokens, mm)
+    }
+
             } else {
                 captured
                     .iter()
@@ -3934,6 +3945,9 @@ impl crate::dspark::Target for QwenModel<'_> {
         }
         let hs = crate::dspark::Target::forward_feats(self, sess, tokens, &[], layers, feats);
         self.logits(&hs, tokens.len())
+    fn first_logits(&self, hidden: &[f32]) -> Vec<f32> {
+        self.logits_device(hidden, 1)
+    }
     }
     fn embed_row(&self, token: u32, out: &mut [f32]) {
         if let Some(s) = &self.stream {

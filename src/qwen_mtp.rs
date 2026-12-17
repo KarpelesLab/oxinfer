@@ -1488,7 +1488,9 @@ impl<'m> MtpDecoder<'m> {
             if let Some(e) = self.sess.exp.as_mut() {
                 e.want_wide = !self.off;
             }
-            let hs = self.beside_draft(|d| d.model.forward_hidden_mm(&mut d.sess, c, &local));
+            // (The prompt's own kernels, as plain decoding reads a chunk: the cache then has
+            // its bits, and a chunk under 32 tokens runs on the device.)
+            let hs = self.beside_draft(|d| d.model.prefill_hidden_rows(&mut d.sess, c, &local));
             if !self.off {
                 self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
                 self.pend_t.extend_from_slice(&c[1..]);
@@ -1496,7 +1498,7 @@ impl<'m> MtpDecoder<'m> {
             }
             last = hs[hs.len() - h..].to_vec();
         }
-        self.model.logits(&last, 1)
+        self.model.logits_device(&last, 1)
     }
 
     /// Commits the token chosen from `prefill`'s logits (the first token of a reply).

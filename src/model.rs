@@ -3045,6 +3045,9 @@ impl crate::dspark::Target for Model<'_> {
     fn device_kv_slot<'s>(&self, sess: &'s mut Session) -> Option<&'s mut crate::gpu::decode::Slot> {
         Some(sess.gpu_slot())
     }
+    fn first_logits(&self, hidden: &[f32]) -> Vec<f32> {
+        self.logits_device(hidden, 1)
+    }
     fn prefill_feats(
         &self,
         sess: &mut Session,
