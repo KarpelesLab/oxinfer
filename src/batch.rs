@@ -75,15 +75,18 @@ pub struct BatchOptions {
     /// jobs (a token per prompt chunk); at most 95. Requests with 256 prompt tokens or fewer
     /// left to read, and jobs that are not prompts, do not wait for the share.
     pub decode_share: u32,
-    /// How long, in milliseconds, a batched step waits for the short prompts that wait to be
-    /// read (256 tokens or fewer left: requests that came together), counted from the last
-    /// batched step's end or from when the oldest of its rows came: the prompts are read one
-    /// after the other meanwhile, each one's last token a row of the step that follows
-    /// ([`crate::generate::prompt_row`]), so that the requests of a burst have their first
-    /// tokens together and soon, instead of one prompt between two steps (the 24th of 24
-    /// first tokens on Qwen3.8-27B on a DGX Spark came after 9.8 s; docs/server.md). The
-    /// replies being decoded pause for that long at most between two steps. Default 250; 0:
-    /// one batched step between two prompts, as before December 18, 2026.
+    /// The longest, in milliseconds, a batched step waits for the short prompts that wait to
+    /// be read (256 tokens or fewer left: requests that came together). A step that is ready
+    /// lets them go first while its rows have waited less than twice what the last step took
+    /// (counted from that step's end, or from when the oldest row came), and this long at
+    /// most: jobs shorter than a step (a prompt on a small model, a prompt whose beginning
+    /// another request read: [`crate::prompt_share`]) go several between two steps, each
+    /// one's last token a row of the step that follows ([`crate::generate::prompt_row`]),
+    /// where one step between every two of them was most of the wait for the last first
+    /// token; a prompt that takes longer than that goes alone between two steps, as before,
+    /// and before a group's first step nothing waits. Default 250; 0: one batched step
+    /// between two prompts whatever they take, as before December 18, 2026
+    /// (docs/server.md).
     pub prompt_burst: u64,
     /// The most memory, in bytes, the group's sessions keep of prompts for each other's
     /// waiting requests ([`crate::prompt_share`]: the head or the whole of a prompt that
@@ -293,8 +296,8 @@ struct St {
     /// When the last job ended: rows submitted while it ran wait for the others from then on
     /// (they are sampling their token from that very job).
     freed: Option<Instant>,
-    /// When the last batched step ended ([`BatchOptions::prompt_burst`]).
-    batch_end: Option<Instant>,
+    /// When the last batched step ended and how long it took ([`BatchOptions::prompt_burst`]).
+    batch_end: Option<(Instant, Duration)>,
     next_id: u64,
     stats: GroupStats,
 }
@@ -415,16 +418,17 @@ impl Group {
 
     /// Whether a job of a request with `remaining` prompt tokens left goes before the batched
     /// step that is ready ([`BatchOptions::prompt_burst`]): a short prompt, while the step's
-    /// rows have waited less than the burst's time.
+    /// rows have waited less than twice what the last step took (the burst's time at most).
+    /// Before the group's first step, none does: the first token of a burst's first request
+    /// is not held for the others' prompts.
     fn burst(&self, st: &St, remaining: usize) -> bool {
         if remaining == 0 || remaining > SHORT_PROMPT || self.opts.prompt_burst == 0 {
             return false;
         }
-        let Some(oldest) = st.pending.first().map(|p| p.since) else {
+        let (Some(oldest), Some((end, took))) = (st.pending.first().map(|p| p.since), st.batch_end) else {
             return false;
         };
-        let from = st.batch_end.map_or(oldest, |e| e.max(oldest));
-        from.elapsed() < Duration::from_millis(self.opts.prompt_burst)
+        end.max(oldest).elapsed() < (2 * took).min(Duration::from_millis(self.opts.prompt_burst))
     }
 
     /// The requests that take the replies' share of the time: those decoding in batched steps
@@ -649,8 +653,9 @@ impl Group {
             st.done.push((r.id, Some(l)));
         }
         st.holder = None;
-        st.freed = Some(Instant::now());
-        st.batch_end = st.freed;
+        let now = Instant::now();
+        st.freed = Some(now);
+        st.batch_end = Some((now, now.duration_since(t0)));
         self.cv.notify_all();
         st
     }
@@ -1161,7 +1166,7 @@ mod tests {
             running: AtomicUsize::new(0),
         };
         let mut sess = 0usize;
-        let mut grant = |burst: u64, queued: usize, waited: Duration| {
+        let mut grant = |burst: u64, queued: usize, waited: Duration, took: Option<Duration>| {
             let g = Group::new(BatchOptions {
                 prompt_burst: burst,
                 ..Default::default()
@@ -1177,20 +1182,40 @@ mod tests {
                 run: run_rows::<Toy>,
             });
             st.queue.push_back((7, queued));
+            st.batch_end = took.map(|t| (Instant::now(), t));
             drop(st);
             std::thread::sleep(waited);
             let st = g.lock();
             g.grant(&st)
         };
-        assert_eq!(grant(250, 40, Duration::ZERO), Grant::Solo(7), "a short prompt in the burst's time");
-        assert_eq!(grant(0, 40, Duration::ZERO), Grant::Batch, "no burst: the step first");
-        assert_eq!(grant(250, 0, Duration::ZERO), Grant::Batch, "a round is not a prompt");
+        let step = Some(Duration::from_millis(100));
         assert_eq!(
-            grant(250, 2000, Duration::ZERO),
+            grant(250, 40, Duration::ZERO, step),
+            Grant::Solo(7),
+            "a short prompt in the burst's time"
+        );
+        assert_eq!(grant(0, 40, Duration::ZERO, step), Grant::Batch, "no burst: the step first");
+        assert_eq!(
+            grant(250, 40, Duration::ZERO, None),
+            Grant::Batch,
+            "the group's first step waits for nothing"
+        );
+        assert_eq!(grant(250, 0, Duration::ZERO, step), Grant::Batch, "a round is not a prompt");
+        assert_eq!(
+            grant(250, 2000, Duration::ZERO, step),
             Grant::Batch,
             "a long prompt waits for the replies"
         );
-        assert_eq!(grant(2, 40, Duration::from_millis(10)), Grant::Batch, "the burst's time is over");
+        assert_eq!(
+            grant(250, 40, Duration::from_millis(10), Some(Duration::from_millis(2))),
+            Grant::Batch,
+            "twice the last step's time is over"
+        );
+        assert_eq!(
+            grant(2, 40, Duration::from_millis(10), step),
+            Grant::Batch,
+            "the burst's time is over"
+        );
     }
 
     /// A request that gives its prompt's last token as a row while it holds the turn
