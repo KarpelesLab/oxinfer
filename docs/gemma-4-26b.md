@@ -282,6 +282,7 @@ second token), and `--prefill-gemm exact` gives 31 of 31 for a quarter of the pr
 tokens in the table above), over the 15% a default may cost.
 The change reaches every model whose graph has a tanh GELU on CUDA (the Gemma families'
 language models); the SiLU models compute what they did (the logits of 48 greedy
-steps of Qwen4-35B-A3B UD-Q4_K_M and Qwen3.5-0.8B on CUDA are byte-identical before and after). Not changed: the same form in the FLUX kernels
-(`cuda_flux.cu`) and in Metal's (`metal.rs`, whose `precise::tanh` is not the fast one), not
-measured here.
+steps of Qwen4-35B-A3B UD-Q4_K_M and Qwen3.5-0.8B on CUDA are byte-identical before and after). The FLUX kernels (`cuda_flux.cu`) had the same form and take
+the new one since December 17
+([performance](performance.md#the-flux-kernels-gelu-december-17)); Metal's (`metal.rs`, whose
+`precise::tanh` is not the fast one) keeps it, not measured.

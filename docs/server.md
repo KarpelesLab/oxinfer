@@ -766,7 +766,13 @@ verification passes take it, and it is faster than the GEMMs were: UD-Q4_K_M 25.
 78.7 tok/s in all at 2 / 4 / 8 requests against 21.0 / 37.7 / 63.9, every reply the request's
 alone with the default options (prompt lookup on), UD-Q3_K_XL 29.8 / 51.8 / 88.1 likewise
 (19.0 / 34.3 / 59.3 the day before).
-`OXINFER_CUDA_MULTI_FAST=1` gives the GEMM plans back.
+`OXINFER_CUDA_MULTI_FAST=1` gives the GEMM plans back. A routed model's experts in Q2_K,
+Q3_K, IQ4_NL or Q4_0, the four formats whose experts still ran in floats, are on the int8
+kernels of the other formats since: the rows were their one-token steps' bits before and
+are after, and a step of 8 rows takes 1 to 12% less (Qwen4-35B-A3B with its experts
+requantized, 57.6 -> 50.7 ms in Q3_K; Gemma 4 26B-A4B Q4_0 decodes at 72.5 tok/s for 68;
+[performance](performance.md#routed-experts-in-q2_k-q3_k-iq4_nl-and-q4_0-december-17)).
+Not measured on a discrete card.
 
 Not run: Qwen3 MoE (a GGUF of Qwen3-30B-A3B does not load: `GGUF
 architecture "qwen3moe" is not supported`, and its safetensors were not fetched); a dense

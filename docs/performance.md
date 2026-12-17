@@ -6921,8 +6921,9 @@ the machine.
   was designed and not built: for one plane the dp4a sweep is already the read, so it could
   only take back the dense sweeps' 7.6 ms and part of the expert pairs' 8.6 at 8 rows, at most
   a fifth of that step.
-- *Routed experts* in Q2_K, Q3_K, IQ4_NL or Q4_0 keep the f32 expert matvecs (`mvxq_kind`;
-  the loader reads them now), not measured: no file on the machine has such experts.
+- *Routed experts* in Q2_K, Q3_K, IQ4_NL or Q4_0 kept the f32 expert matvecs (`mvxq_kind`),
+  not measured then: no file on the machine had such experts. They take the int8 ones since
+  ([below](#routed-experts-in-q2_k-q3_k-iq4_nl-and-q4_0-december-17)).
 - *With `gpu_exact`* (every matvec in floats) the formats with a lane per block of 32 are
   read once per token as before: their f32 sweep is no faster.
 - *A prompt's prefix kept in a session* gives another reply than the whole prompt read at
@@ -6933,6 +6934,71 @@ the machine.
   [the RTX 5080's rows](#cuda-on-a-discrete-card-1-2-4-and-8-requests-on-an-rtx-5080-december-17)),
   Gemma 4 26B-A4B and Qwen3-8B (not on the machine), sessions of
   thousands of tokens, more than 8 requests.
+
+#### Routed experts in Q2_K, Q3_K, IQ4_NL and Q4_0 (December 17)
+
+The four formats whose dense matrices moved to the int8 matvec in the round above still ran
+their routed experts in floats (`mvx_K`, `mvxs_K`, and `mvxg_K` over a step of several
+tokens): the gate / up pairs and the down sums of the few experts a token is routed to. `MQ`
+reads the four as int8 since that round, so the experts' int8 kernels (`mvxq_K`, `mvxsq_K`;
+with planes `mvxqp_K`, `mvxsqp_K`) take them now, as they took every other quantized format:
+x and the activations rounded to int8 per block of 32, the stored integers against them, a
+grid row per token of a step. `OXINFER_CUDA_MVXQ_REST=0` keeps the four in floats
+(`OXINFER_CUDA_MVXQ=0` every format).
+
+No published Qwen4 file with such experts was on the machine (unsloth's UD-Q4_K_M has them
+in Q4_K, Q5_K, Q6_K and IQ4_XS), so the 123 expert tensors of UD-Q4_K_M were requantized
+with the crate's own quantizer (`ggml_quant::quantize_row`, no importance matrix; the rest of
+the file as it is) into three files: every expert in Q3_K, the gate / up in IQ4_NL with the
+down in Q4_0, and every expert in Q2_K. They measure the kernels, not a quantization anyone
+ships. One DGX Spark, `rows_bench`, 24 steps, ms a step at 1 / 2 / 4 / 8 rows, the same
+build with the switch and without, one after the other per file:
+
+| experts | in floats | on int8 |
+|---|---|---|
+| Q3_K | 18.4 / 25.0 / 36.1 / 57.6 | **17.5 / 22.7 / 32.0 / 50.7** |
+| IQ4_NL gate / up, Q4_0 down | 18.2 / 23.6 / 33.0 / 50.9 | **17.4 / 22.3 / 30.9 / 50.4** |
+| Q2_K | 17.0 / 21.9 / 30.0 / 47.1 | **16.8 / 21.3 / 28.9 / 45.6** |
+
+(The build before the change against the one after, a round earlier: 18.9 / 24.6 / 38.0 /
+59.9 -> 17.5 / 22.5 / 31.9 / 50.8, 19.2 / 23.0 / 34.8 / 53.5 -> 16.7 / 22.3 / 31.1 / 49.2 and
+17.0 / 21.4 / 30.3 / 49.6 -> 16.9 / 21.3 / 29.0 / 45.7.) One row gains 1 to 5%, eight rows 1
+to 12%: Q3_K the most (its float kernel decodes two bit planes and a scale per 16 for every
+lane), Q2_K the least. `ROWS_CHECK=1`, 12 steps at 2, 4 and 8 rows: 0 of 196 rows differ from
+their one-token steps on each of the three files, and the largest difference of a logit is 0.
+That was so before the change too (`mvxg_K` gave each token its one-token sums in floats):
+the rows were exact already, they are now on the same kernels as the dense matrices and a
+little faster. `cuda::tests::ggml_experts_match_definition` runs four more pairs of formats
+on the int8 plans (Q3_K / Q2_K, Q2_K / Q3_K with fused gate / up rows, IQ4_NL / Q4_0, Q4_0 /
+IQ4_NL fused): the single-token plan within 3e-2 of the largest output of the definition in
+f64 with one plane and 1e-4 with three, a step of 8 tokens the one-token steps' bits; with
+the eight `cuda::tests::ggml_*` tests it passes on the machine.
+
+A published file with such experts is ggml-org's Gemma 4 26B-A4B Q4_0 (every matrix in
+Q4_0, the experts' gate / up and down among them). Decoding alone, `parity_bench ... pp=64
+tg=128 reps=3 device=cuda lookup=0 draft=none mtp=0`, two rounds in turn with the switch and
+without: 67.8 and 68.1 tok/s with the experts in floats, **72.6 and 72.5** on int8 (7% more;
+the prompt is not concerned, 691 to 704 tok/s at 64 tokens either way). Its steps of several
+rows were not measured (`rows_bench` loads the Qwen and Llama families).
+
+#### The FLUX kernels' GELU (December 17)
+
+`fx_gelu` in `cuda_flux.cu` (the MLP's activation of FLUX.1, Chroma, Qwen-Image and SD3
+passes on CUDA) still computed the tanh GELU as `0.5 a (1 + tanhf(t))`, the form the language
+models' kernels left on December 16: the sum cancels for negative gates, on a `tanhf` that
+the kernels' `--use_fast_math` makes the hardware's approximation. It is `a / (1 + exp(-2
+t))` now, the CPU's form (`kernels::gelu_tanh`). On a DGX Spark, the new
+`cuda::flux::tests::gelu_matches_definition` (the kernel over gates of -8 to 8 against the
+function in f64, value by value): a value's largest relative difference was 1.0 (a far
+negative gate's value was lost whole; those values are small, which is why a whole pass
+stayed inside its bound) and is 8.2e-6, 6.9e-6 from the CPU's. The passes with
+exact operands (`InputPrecision::Split`) are 1.7e-7 to 2.0e-7 in relative L2 from their
+definition where they were 1.0e-6 to 1.2e-6 (FLUX double and single blocks with and without
+a mask, Qwen-Image's variant, SD3), the level of the SwiGLU passes, which never took the
+kernel (1.9e-7 before and after); the tests' bound for them goes from 2e-5 to 6e-7. The
+passes with f16 operands keep 2.5e-4 to 3.2e-4, f16's own rounding. No image was generated
+for this: the measurements are the five `cuda::flux::tests`. Metal's kernels have the old
+form with a `precise::tanh` (not the fast one) and were not touched.
 
 #### What a prompt keeps of its session (December 17)
 
