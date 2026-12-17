@@ -861,6 +861,30 @@ impl<'a> Lin<'a> {
             Weight::Gguf(m) => crate::gpu::WeightRef::Gguf(m),
         }
     }
+    /// The weight on the device, sent there the first time. A weight the device took no copy
+    /// of is None for good, but for want of memory
+    /// ([`crate::gpu::decode::alloc_failed_pending`]: another process, or other sessions,
+    /// held the card): that one is sent again the next time it is asked for, so that a model
+    /// loaded beside a full card goes to the device when there is room. (The None was kept:
+    /// the model decoded on the host for its life.)
+    fn dev_or_upload(&self, be: &dyn crate::gpu::Backend, n_out: usize, n_in: usize) -> Option<&crate::gpu::DeviceWeight> {
+        if let Some(d) = self.dev.get() {
+            return d.as_ref();
+        }
+        if crate::gpu::decode::upload_held() {
+            return None;
+        }
+        // (Only this failure is the device's memory's.)
+        let _ = crate::gpu::decode::take_alloc_failed();
+        match be.upload(&self.as_ref(), n_out, n_in) {
+            None if crate::gpu::decode::alloc_failed_pending() => {
+                crate::gpu::decode::hold_uploads(crate::gpu::decode::take_alloc_failed().unwrap_or(0));
+                None
+            }
+            // (Two threads at once: the first one's stays, the other's is freed.)
+            w => self.dev.get_or_init(|| w).as_ref(),
+        }
+    }
     /// Device-side state for this layer on the active accelerator, whatever the op size (callers
     /// that bypass `Backend::wants`, such as convolutions, decide for themselves).
     pub(crate) fn device_weight(&self, n_out: usize, n_in: usize) -> Option<&crate::gpu::DeviceWeight> {
@@ -868,13 +892,13 @@ impl<'a> Lin<'a> {
             return None;
         }
         let be = crate::gpu::active()?;
-        self.dev.get_or_init(|| be.upload(&self.as_ref(), n_out, n_in)).as_ref()
+        self.dev_or_upload(be, n_out, n_in)
     }
     /// [`Self::device_weight`] for a Hadamard-folded weight too: for callers that transform the
     /// input themselves (whole-pass device plans).
     pub(crate) fn device_weight_unfolded(&self, n_out: usize, n_in: usize) -> Option<&crate::gpu::DeviceWeight> {
         let be = crate::gpu::active()?;
-        self.dev.get_or_init(|| be.upload(&self.as_ref(), n_out, n_in)).as_ref()
+        self.dev_or_upload(be, n_out, n_in)
     }
     /// Device-side state for this layer if the active accelerator wants the op at this size.
     fn device_state(&self, n_out: usize, n_in: usize, t: usize) -> Option<&crate::gpu::DeviceWeight> {
@@ -882,7 +906,7 @@ impl<'a> Lin<'a> {
         if self.fold.is_some() || !be.wants(n_out, n_in, t) {
             return None;
         }
-        self.dev.get_or_init(|| be.upload(&self.as_ref(), n_out, n_in)).as_ref()
+        self.dev_or_upload(be, n_out, n_in)
     }
     /// Don't keep device-side state between calls: an accelerator mapping of streamed weights
     /// (Metal wraps them in place) keeps their pages from leaving the page cache while it lives.

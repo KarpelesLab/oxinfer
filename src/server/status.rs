@@ -278,6 +278,11 @@ pub(crate) fn status_json(api: &Api) -> Value {
                 "memory": m.bytes,
                 "vram": m.vram,
                 "device": d.and_then(|d| d.device.clone()),
+                // (While a decode plan found no room on the device: the steps run on the host.)
+                "decode": d
+                    .and_then(|d| d.device.as_deref())
+                    .filter(|dev| m.loaded && *dev != "cpu")
+                    .and_then(|_| crate::gpu::decode::no_room_note()),
                 "model_type": d.and_then(|d| d.model_type.clone()),
                 "quant": d.and_then(|d| d.quant.clone()),
                 "format": d.and_then(|d| d.format),

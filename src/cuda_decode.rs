@@ -1766,10 +1766,19 @@ impl CudaBackend {
         })
     }
 
+    /// An allocation found no memory: told to the plan being built
+    /// ([`crate::gpu::decode::with_room`]).
+    fn alloc_failed(&self) {
+        let (mut free, mut all) = (0usize, 0usize);
+        unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
+        crate::gpu::decode::alloc_failed(super::usable_free(free, all) >> 20);
+    }
+
     /// Device allocation of `bytes` (zeroed), or None.
     fn alloc_zeroed(&self, bytes: usize) -> Option<u64> {
         let mut d = 0u64;
-        if unsafe { self.cu.cuMemAlloc_v2(&mut d, bytes.max(256)) } != 0 {
+        if super::plan_room_denied() || unsafe { self.cu.cuMemAlloc_v2(&mut d, bytes.max(256)) } != 0 {
+            self.alloc_failed();
             return None;
         }
         unsafe { self.cu.cuMemsetD8_v2(d, 0, bytes.max(256)) };

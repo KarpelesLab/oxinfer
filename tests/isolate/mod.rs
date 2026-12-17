@@ -10,6 +10,10 @@
 //!   `oxinfer-test-kernels` under `$TMPDIR`, the directory of the library's tests, kept from
 //!   one run to the next (a module takes seconds to compile).
 //!
+//! - `OXINFER_REQUIRE_PLAN_ROOM` at 30 (seconds): a decode plan that finds no room on the
+//!   device waits that long and then panics with "no room on the device for the decode plan
+//!   (N MB free)", instead of decoding on the host.
+//!
 //! A variable that is set already stays (a run that names its own directory, or `0`), and
 //! the processes a test starts inherit both.
 
@@ -44,6 +48,13 @@ extern "C" fn init() {
     }
     set("OXINFER_PROMPT_CACHE", dir().join("prompt-cache"));
     set("OXINFER_KERNEL_CACHE", std::env::temp_dir().join("oxinfer-test-kernels"));
+    // A decode plan that finds no room on the device (another process holds the card) waits
+    // 30 s for it and then fails the test saying so, instead of leaving its steps to the
+    // host, whose replies are other bits than the device's (`gpu::decode::with_room`).
+    if std::env::var_os("OXINFER_REQUIRE_PLAN_ROOM").is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("OXINFER_REQUIRE_PLAN_ROOM", "30") };
+    }
 }
 
 /// Runs [`init`] when the test binary is loaded.

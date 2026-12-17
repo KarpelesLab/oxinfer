@@ -341,6 +341,21 @@ pub fn set_kv_budget(bytes: Option<usize>) {
     decode::set_kv_budget(bytes);
 }
 
+/// [`set_plan_room`]'s.
+static PLAN_ROOM_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With `false`, the device has no memory for a model's weights, a decode plan's buffers or
+/// a session's copies from now on, as when another process holds the card (tests; `true`:
+/// its own again).
+pub fn set_plan_room(room: bool) {
+    PLAN_ROOM_DENIED.store(!room, Ordering::Relaxed);
+}
+
+/// [`set_plan_room`] said false.
+pub(crate) fn plan_room_denied() -> bool {
+    PLAN_ROOM_DENIED.load(Ordering::Relaxed)
+}
+
 /// The bytes of every session's device copy of its KV caches now (tests).
 pub fn kv_copies_bytes() -> usize {
     decode::kv_copies_bytes()
@@ -1701,11 +1716,13 @@ impl CudaBackend {
     fn upload_bytes(&self, ptr: *const u8, bytes: usize) -> Option<u64> {
         let (mut free, mut total) = (0usize, 0usize);
         unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) };
-        if usable_free(free, total) < bytes + VRAM_RESERVE {
+        if plan_room_denied() || usable_free(free, total) < bytes + VRAM_RESERVE {
+            crate::gpu::decode::alloc_failed(usable_free(free, total) >> 20);
             return None;
         }
         let mut d = 0u64;
         if unsafe { self.cu.cuMemAlloc_v2(&mut d, bytes) } != 0 {
+            crate::gpu::decode::alloc_failed(usable_free(free, total) >> 20);
             return None;
         }
         if integrated() && bytes >= (1 << 20) {
