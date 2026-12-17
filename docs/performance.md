@@ -7000,6 +7000,18 @@ passes with f16 operands keep 2.5e-4 to 3.2e-4, f16's own rounding. No image was
 for this: the measurements are the five `cuda::flux::tests`. Metal's kernels have the old
 form with a `precise::tanh` (not the fast one) and were not touched.
 
+#### The precise prompt on CUDA, model by model (December 17)
+
+What the prompt kernels that give the CPU's text cost on a DGX Spark, and what was done with
+each (the measurements are in the models' pages):
+
+| model | the precise prompt costs | by default |
+|---|---|---|
+| Gemma 4 26B-A4B Q4_0 ([gemma-4-26b.md](gemma-4-26b.md#cuda-what-the-precise-prompt-costs-by-length-december-17)) | 32% of the prompt speed at 100 tokens, 23% at 1,000, 18% at 2,000, 13% at 4,000, 8 to 12% at 8,000 | fast, as before: a pass is at most 2,048 tokens, and a rule on the prompt's length would make a reply depend on what its session held. `--prefill-gemm exact` (10 of 10 short texts the CPU's against 4) |
+| Qwen4-35B-A3B UD-Q4_K_M ([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)) | 45% at 100 tokens, 40% at 1,000, 39% at 8,000 | fast, as before. The decode steps' int8 sweeps as a prompt kernel: 157 tok/s against the precise prompt's 1315 |
+| Inkling-2 Mini AD-Q4_K ([inkling.md](inkling.md)) | 17% at 100 tokens, 20% at 1,000, 19% at 8,000 | exact, as before (17 of 17 texts the CPU's against 3 with `gpu_exact=0`) |
+| DeepSeek V4.1 UD-IQ1_S, passes under 1,536 tokens ([deepseek-v4.md](deepseek-v4.md#cuda-passes-under-1536-tokens-which-of-the-cpus-products-december-17)) | nothing for the attention's output projection; with exact experts a prompt 60% longer at 57 tokens, 27% at 634, 19% at 809, 14% at 999, 2% at 1,302 | the projection exact at every length and all exact from 1,024 tokens (both new); `--prefill-gemm exact` below |
+
 #### What a prompt keeps of its session (December 17)
 
 The 0 of 8 of Llama-3.2-1B above, taken apart on the same machine. `examples/prefix_check`

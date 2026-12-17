@@ -1576,7 +1576,118 @@ The last pass of a long prompt, whose experts are the CPU's, is what the default
 text as before), and neither did a CUDA prompt whose passes are all under 1,536 tokens:
 those keep the two planes, and seven of the ten such prompts above still leave the CPU's
 exact text by default (the 519-token one and the Python function were run again: the same
-tokens as before).
+tokens as before). (Since December 17 such a pass takes the output projection on the exact
+kernels, and all of them from 1,024 tokens:
+[below](#cuda-passes-under-1536-tokens-which-of-the-cpus-products-december-17).)
+
+##### CUDA passes under 1,536 tokens: which of the CPU's products (December 17)
+
+A CUDA pass under 1,536 tokens leaves two products to the CPU, the attention's output
+projection and the experts, and both ran on the two int8 planes. Which of the two turns the
+routers was measured with two masks that name the products the CPU takes on other kernels
+while the rest of the pass keeps its own (`OXINFER_DS4_CPU_EXACT` for the exact kernels,
+`OXINFER_DS4_CPU_X3` for three planes; bits as `OXINFER_DS4_GPU_EXACT`: 16 the output
+projection, 64 the experts). Same file and Spark, raw prompts (a French question, cuts of
+this repository's documents), `deepseek4_check --greedy TEXT 1 OUT --all`: the mean KL of the
+prompt's positions from the CPU's float pass, and in brackets the positions with another top
+token. One job at a time, load 9 to 19 from the job.
+
+| prompt tokens | CUDA before | projection exact | experts exact | projection exact, experts on three planes | `--prefill-gemm exact` | CPU alone (unchanged) |
+|---:|---|---|---|---|---|---|
+| 75 | 2.1e-1 (13) | 5.0e-8 (0) | 2.1e-1 (14) | 9.9e-9 (0) | 2.2e-10 (0) | 2.1e-1 (13) |
+| 306 | 3.9e-5 (0) | 1.8e-4 (0) | 1.3e-6 (0) | 2.0e-10 (0) | 2.0e-10 (0) | 3.8e-5 (0) |
+| 498 | 2.9e-3 (17) | 7.9e-4 (9) | 6.3e-4 (9) | 2.8e-3 (14) | 2.8e-3 (14) | 8.6e-4 (8) |
+| 602 | 2.8e-3 (8) | 1.7e-3 (13) | | 3.8e-10 (0) | 3.9e-10 (0) | 1.2e-3 (6) |
+| 634 | 1.1e-3 (8) | 4.3e-5 (1) | 4.4e-7 (0) | 4.3e-5 (1) | 4.3e-5 (1) | 5.8e-6 (1) |
+| 809 | 2.1e-5 (2) | 1.4e-4 (5) | | 2.7e-10 (0) | 2.7e-10 (0) | |
+| 999 | 1.8e-6 (0) | 4.2e-5 (1) | | 3.0e-10 (0) | 3.7e-10 (0) | 5.5e-3 (40) |
+| 1,042 | 1.4e-3 (14) | 2.1e-5 (0) | | 2.2e-10 (0) | 2.2e-10 (0) | 3.0e-4 (2) |
+| 1,302 | 3.8e-3 (34) | 2.9e-10 (0) | | 1.6e-4 (2) | 3.7e-10 (0) | |
+
+Neither product alone is the one. At 75 tokens the projection's two planes are the whole
+difference and the experts' none of it; at 306 and 634 the experts' are most of it; at 1,302
+the device already has most blocks' experts (it takes a block's from 24 rows an expert,
+whatever the pass's length) and the projection is all that is left. Each rounding turns
+router choices the other leaves, and a pass is the float pass's only with both precise: 2e-10
+to 4e-10 then, at seven of the nine lengths. At the two others a router's tie turns whatever
+the kernels: the 498-token prompt's first choice to differ (layer 10, position 3) has a
+margin that prints as 0.00000 in the float pass, the 634-token one's too (layer 13, position
+354), and the CUDA pass and the CPU's float pass round such a tie to different sides with
+exact kernels on both (`OXINFER_DS4_GPU_EXACT=255` changes no figure of the exact pass). Of a
+prompt's choices, 0.02 to 0.04% have a margin under 5e-6 and 0.5% one under 1e-4 (5 and 95 of
+19,920 at 498 tokens, 10 and 119 of 25,360 at 634), so a prompt of some hundred tokens holds
+a few choices that no two float paths need agree on. The three planes are not exact either,
+and at 1,302 tokens it is they that turn one (1.6e-4 where the exact pass is 3.7e-10).
+
+What each costs, the prompt's seconds, three rounds in turn (one new token):
+
+| prompt tokens | before | projection exact | and experts on three planes | `int8x3` | `exact` |
+|---:|---|---|---|---|---|
+| 57 | 4.8 (the first run after another prompt each round) | 3.7 to 3.8 | 4.5 to 4.8 (+24%) | 4.5 to 4.8 | 5.9 to 6.2 (+60%) |
+| 306 | 13.0 to 13.6 | 12.5 to 13.4 | 14.6 to 15.5 (+17%) | 15.0 to 15.7 | 16.6 (+30%) |
+| 634 | 21.4 to 21.7 | 21.1 to 21.4 | 25.1 to 25.2 (+19%) | 25.7 to 25.9 | 26.9 to 27.2 (+27%) |
+| 809 | 26.4 to 27.6 | 25.8 to 26.5 | 30.0 to 30.2 (+15%) | | 30.9 to 31.5 (+19%) |
+| 999 | 31.8 to 32.2 | 31.7 to 32.4 | 34.7 to 35.3 (+10%) | 35.5 to 35.6 | 36.1 to 36.4 (+14%) |
+| 1,302 | 39.5 to 40.7 | 39.6 to 40.0 | 40.0 to 40.4 (+1%) | | 40.4 to 40.9 (+2%) |
+
+The exact projection costs nothing at any length. Precise experts add 3 to 4 s on three
+planes and 4 to 6 s on the exact kernels to a prompt of 300 to 1,000 tokens (1 and 2 s at 57,
+0.4 and 0.9 s at 1,302, where few are left to the CPU), so their share falls with the length.
+
+And the texts: 100 greedy tokens after each prompt against those after the CPU's exact
+prompt (in brackets the steps at which the others part), before, with the rule below, and
+under `--prefill-gemm exact`.
+
+| prompts | CUDA before | now | `--prefill-gemm exact` |
+|---|---|---|---|
+| ten of 39 to 634 tokens (a question, code, a story, French, SQL, a proof, four cuts of a README) | 6 of 10 the same (36, 69, 2, 18) | **10 of 10** | 9 of 10 (2) |
+| 431, 602, 809, 837 and 999 tokens (cuts of this repository's documents) | 3 of 5 (16, 76) | 2 of 5 (16, 56, 76) | 5 of 5 |
+| 1,042 and 1,302 tokens | 0 of 2 (94, 15) | 1 of 2 (94) | 1 of 2 (94) |
+
+(The experts alone on the exact kernels: 7 of the first ten, parting at 36, 69 and 2.)
+
+So a CUDA pass of this model that would run on two planes now takes, by its length alone:
+
+- **the output projection on the exact kernels**, at every length: it costs nothing, it is
+  the whole difference at 75 tokens (13 of 76 positions had another top token) and nearer the
+  float pass at four of the seven lengths under 1,024 tokens above (further at 306, 809 and
+  999, where what it leaves to the experts' planes turns another choice);
+- **every product the CPU has on the exact kernels from 1,024 tokens** (`EXACT_PASS_FROM`;
+  the rule of the passes from 1,536 tokens, which give their experts to the device, taken
+  down to where it costs what a default may: 14% at 999 tokens, 12% at 1,042, 2% at 1,302),
+  and the rest of that prompt with it, as there;
+- below 1,024 tokens the experts' two planes as before: `--prefill-gemm exact` is the switch
+  there, for a prompt that takes 19% longer at 809 tokens, 27 to 30% at 306 to 634 and 60% at
+  57 (`int8x3`: 20 to 25%).
+
+The experts on three planes from 800 tokens, with the exact projection, were tried as the
+second rule and not kept: a prompt 15% longer at 809 tokens and 18% at 837, 3 of the 7 longer
+texts the CPU's exact ones where the two planes had 3 and the exact kernels 6, and at 1,302
+tokens it is the three planes that turn a choice.
+
+`--prefill-gemm hybrid` is the pass before at every length (two planes on every product, the
+passes from 1,536 tokens too), and `OXINFER_DS4_CPU_EXACT=0` puts the projection alone back
+on them. The default pass was checked against the named kernels, the same logits at every
+position to the bit: as `OXINFER_DS4_CPU_EXACT=16` at 999 tokens (75, 306 and 602 on the
+builds before the second rule) and as `OXINFER_PREFILL_GEMM=exact` at 1,042 and 1,302. What
+the second rule costs on the build as it is, three rounds in turn: 33.8 to 34.2 s under
+`--prefill-gemm hybrid` and 37.8 to 38.3 s by default at 1,042 tokens (12%), 39.4 to 40.1 s
+and 40.3 to 41.0 s at 1,302 (2%).
+
+So the kernels are settled by cost, and the texts only in part: under 1,024 tokens the exact
+projection brings every short prompt's text to the CPU's exact one and none of the five
+longer ones' (one more parts), which is what one of two roundings removed can do; the other
+is the experts', and the switch.
+
+The CPU alone keeps its two planes on every product. Its projection alone on the exact
+kernels moved it as much one way as the other (2.1e-1 to 2.8e-2 at 75 tokens, 5.5e-3 to
+2.4e-5 at 999, 1.2e-3 to 1.2e-3 at 602, 3.0e-4 to 1.3e-3 at 1,042: its other products round
+too) and is not free there (the prompt's seconds: 3.7 to 3.8 and 3.7 to 3.9 at 57 tokens,
+13.9 and 14.0 to 14.2 at 306, 24.1 to 24.3 and 25.5 to 25.8 at 634, 34.8 to 35.0 and 38.1 to
+38.4 at 999). Metal's passes are as they were (its products are its own). Not done: the
+experts on the device for shorter passes (the copies of a streamed pass cost more than they
+save under 24 rows an expert), and the ties themselves, which need one arithmetic on both
+paths rather than a more precise one on either.
 
 A resident GGUF checkpoint's experts on CUDA: no build of this model fits in memory (and no
 routed DeepSeek or Mistral GGUF file was at hand that does), so the same file was mapped
