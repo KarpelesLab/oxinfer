@@ -3446,6 +3446,21 @@ impl<'a> QwenModel<'a> {
             });
         match sel {
             _ if on_gpu => {}
+            // Rows of independent sequences under QSA (Qwen4's batched steps on the CPU): each
+            // row over its own cache, the positions its selection lists or all of them, as its
+            // one-token pass attends.
+            Some(sel) if each && sel.iter().any(|s| s.is_some()) => {
+                let w = nh * hd;
+                for (i, c) in caches.iter().enumerate() {
+                    let (qi, ai) = (&q[i * w..(i + 1) * w], &mut att[i * w..(i + 1) * w]);
+                    let at_pos = c.len - 1;
+                    ai.fill(0.0);
+                    match &sel[i] {
+                        Some(_) => crate::qwen4exp::attention_sel(qi, c, nh, 1, at_pos, &sel[i..i + 1], ai),
+                        None => attention(qi, c, nh, 1, at_pos, at.window, ai),
+                    }
+                }
+            }
             _ if each => {
                 let cs: Vec<&LayerCache> = caches.iter().map(|c| &**c).collect();
                 crate::model::attention_rows(&q, &cs, nh, at.window, &mut att);
@@ -3522,44 +3537,7 @@ impl<'a> QwenModel<'a> {
         // Causal depthwise conv over time (kernel kc, left context from the state), then SiLU.
         let _timer = prof::start(Cat::Attention);
         let mut c = crate::kernels::scratch(t * conv_dim);
-        {
-            let st_conv = &st.conv;
-            // Input row `i` (negative: the rows kept from before the pass).
-            let src = |i: isize| -> &[f32] {
-                if i >= 0 {
-                    &qkv[i as usize * conv_dim..(i as usize + 1) * conv_dim]
-                } else {
-                    let r = (kc as isize - 1 + i) as usize;
-                    &st_conv[r * conv_dim..(r + 1) * conv_dim]
-                }
-            };
-            // The taps as `[tap][channel]`, so that each tap is one pass over the channels: every
-            // channel still adds its taps in order from zero.
-            let mut wt = vec![0f32; kc * conv_dim];
-            for (ch, w) in gd.conv_w.chunks_exact(kc).enumerate() {
-                for (j, &v) in w.iter().enumerate() {
-                    wt[j * conv_dim + ch] = v;
-                }
-            }
-            for_chunks(&mut c, conv_dim, t > 1, |i, row| {
-                crate::kernels::wide(
-                    #[inline(always)]
-                    || {
-                        row.fill(0.0);
-                        for j in 0..kc {
-                            let x = src(i as isize - (kc as isize - 1) + j as isize);
-                            let w = &wt[j * conv_dim..(j + 1) * conv_dim];
-                            for ((s, &w), &x) in row.iter_mut().zip(w).zip(x) {
-                                *s += w * x;
-                            }
-                        }
-                        for s in row.iter_mut() {
-                            *s = *s / (1.0 + fast_exp(-*s));
-                        }
-                    },
-                )
-            });
-        }
+        gdn_conv(gd, &st.conv, &qkv, &mut c, conv_dim, kc);
         let rule = DeltaRule {
             nk,
             nv,
@@ -3580,23 +3558,7 @@ impl<'a> QwenModel<'a> {
             r.a.clone_from(&a);
             r.conv_dim = conv_dim;
         }
-        // Update conv state with the last kc-1 raw inputs.
-        {
-            let keep = kc - 1;
-            let mut new_state = vec![0f32; keep * conv_dim];
-            for slot in 0..keep {
-                // slot 0 is the oldest kept input: time index t - keep + slot
-                let ti = t as isize - keep as isize + slot as isize;
-                if ti >= 0 {
-                    new_state[slot * conv_dim..(slot + 1) * conv_dim]
-                        .copy_from_slice(&qkv[ti as usize * conv_dim..(ti as usize + 1) * conv_dim]);
-                } else {
-                    let old = (keep as isize + ti) as usize;
-                    new_state[slot * conv_dim..(slot + 1) * conv_dim].copy_from_slice(&st.conv[old * conv_dim..(old + 1) * conv_dim]);
-                }
-            }
-            st.conv.copy_from_slice(&new_state);
-        }
+        gdn_conv_keep(&mut st.conv, &qkv, conv_dim, kc);
 
         // Gated delta rule, recurrent over time, parallel over value heads.
         // The CPU rule writes every output (a device's pass gets zeros).
@@ -3640,6 +3602,135 @@ impl<'a> QwenModel<'a> {
         drop(_timer);
 
         gated_norm(&mut out, &z, &gd.norm_w, eps, sig, t * nv > 64);
+        linear(&gd.out, h, value_dim, &out, t, y);
+        for b in [qkv, z, c, out] {
+            crate::kernels::recycle(b);
+        }
+    }
+}
+
+/// Gated DeltaNet's causal depthwise convolution over the tokens `qkv` (`[t, conv_dim]`, kernel
+/// `kc`, the left context from the state `st_conv`: the last `kc - 1` inputs before the pass),
+/// then SiLU, into `c`.
+fn gdn_conv(gd: &Gdn, st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usize, kc: usize) {
+    let t = qkv.len() / conv_dim;
+    // Input row `i` (negative: the rows kept from before the pass).
+    let src = |i: isize| -> &[f32] {
+        if i >= 0 {
+            &qkv[i as usize * conv_dim..(i as usize + 1) * conv_dim]
+        } else {
+            let r = (kc as isize - 1 + i) as usize;
+            &st_conv[r * conv_dim..(r + 1) * conv_dim]
+        }
+    };
+    // The taps as `[tap][channel]`, so that each tap is one pass over the channels: every
+    // channel still adds its taps in order from zero.
+    let mut wt = vec![0f32; kc * conv_dim];
+    for (ch, w) in gd.conv_w.chunks_exact(kc).enumerate() {
+        for (j, &v) in w.iter().enumerate() {
+            wt[j * conv_dim + ch] = v;
+        }
+    }
+    for_chunks(c, conv_dim, t > 1, |i, row| {
+        crate::kernels::wide(
+            #[inline(always)]
+            || {
+                row.fill(0.0);
+                for j in 0..kc {
+                    let x = src(i as isize - (kc as isize - 1) + j as isize);
+                    let w = &wt[j * conv_dim..(j + 1) * conv_dim];
+                    for ((s, &w), &x) in row.iter_mut().zip(w).zip(x) {
+                        *s += w * x;
+                    }
+                }
+                for s in row.iter_mut() {
+                    *s = *s / (1.0 + fast_exp(-*s));
+                }
+            },
+        )
+    });
+}
+
+/// The convolution's state after the tokens `qkv`: the last `kc - 1` raw inputs.
+fn gdn_conv_keep(st_conv: &mut [f32], qkv: &[f32], conv_dim: usize, kc: usize) {
+    let t = qkv.len() / conv_dim;
+    let keep = kc - 1;
+    let mut new_state = vec![0f32; keep * conv_dim];
+    for slot in 0..keep {
+        // slot 0 is the oldest kept input: time index t - keep + slot
+        let ti = t as isize - keep as isize + slot as isize;
+        if ti >= 0 {
+            new_state[slot * conv_dim..(slot + 1) * conv_dim].copy_from_slice(&qkv[ti as usize * conv_dim..(ti as usize + 1) * conv_dim]);
+        } else {
+            let old = (keep as isize + ti) as usize;
+            new_state[slot * conv_dim..(slot + 1) * conv_dim].copy_from_slice(&st_conv[old * conv_dim..(old + 1) * conv_dim]);
+        }
+    }
+    st_conv.copy_from_slice(&new_state);
+}
+
+impl QwenModel<'_> {
+    /// [`Self::gdn_forward`] of one token for each of several independent sequences (`sts`:
+    /// their states; `hn`, `y`: `[sts.len(), hidden]`): the projections over all the rows (the
+    /// weights read once), then each row's convolution and delta rule on its own state, as its
+    /// one-token pass runs them.
+    pub(crate) fn gdn_forward_rows(&self, gd: &Gdn, sts: &mut [&mut GdnState], hn: &[f32], y: &mut [f32]) {
+        let cfg = &self.cfg;
+        let (h, t) = (cfg.hidden_size, sts.len());
+        let eps = cfg.rms_norm_eps as f32;
+        let (nk, nv, hdk, hdv) = (
+            cfg.linear_num_key_heads,
+            cfg.linear_num_value_heads,
+            cfg.linear_key_head_dim,
+            cfg.linear_value_head_dim,
+        );
+        let (key_dim, value_dim) = (nk * hdk, nv * hdv);
+        let conv_dim = 2 * key_dim + value_dim;
+        let kc = cfg.linear_conv_kernel_dim;
+        let mut qkv = crate::kernels::scratch(t * conv_dim);
+        let mut z = crate::kernels::scratch(t * value_dim);
+        let mut b = crate::kernels::zeros(t * nv);
+        let mut a = crate::kernels::zeros(t * nv);
+        linear_multi(
+            &mut [
+                (&gd.qkv, conv_dim, &mut qkv[..]),
+                (&gd.z, value_dim, &mut z[..]),
+                (&gd.b, nv, &mut b[..]),
+                (&gd.a, nv, &mut a[..]),
+            ],
+            h,
+            hn,
+            t,
+        );
+        let timer = prof::start(Cat::Attention);
+        let mut c = crate::kernels::scratch(t * conv_dim);
+        let mut out = crate::kernels::scratch(t * value_dim);
+        let rule = DeltaRule {
+            nk,
+            nv,
+            hdk,
+            hdv,
+            tiled: cfg.v_heads_tiled,
+            decay_coef: gd.decay_coef.clone(),
+            dt_bias: gd.dt_bias.clone(),
+        };
+        for (i, st) in sts.iter_mut().enumerate() {
+            let row = &qkv[i * conv_dim..(i + 1) * conv_dim];
+            let ci = &mut c[i * conv_dim..(i + 1) * conv_dim];
+            gdn_conv(gd, &st.conv, row, ci, conv_dim, kc);
+            gdn_conv_keep(&mut st.conv, row, conv_dim, kc);
+            rule.run(
+                &mut st.s,
+                ci,
+                &b[i * nv..(i + 1) * nv],
+                &a[i * nv..(i + 1) * nv],
+                1,
+                Some(&mut out[i * value_dim..(i + 1) * value_dim]),
+            );
+        }
+        drop(timer);
+        // (Each row's heads as its one-token pass norms them.)
+        gated_norm(&mut out, &z, &gd.norm_w, eps, cfg.gdn_sigmoid_gate(), t * nv > 64);
         linear(&gd.out, h, value_dim, &out, t, y);
         for b in [qkv, z, c, out] {
             crate::kernels::recycle(b);

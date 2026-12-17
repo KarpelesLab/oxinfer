@@ -44,7 +44,8 @@ impl QwenModel<'_> {
     ///
     /// The sequences share the layer matmuls on the CPU kernels (the device plans of
     /// `crate::gpu::decode` decode one sequence). Sessions with interventions or captures, the
-    /// Qwen4-Exp models and a batch of one take the one-token path, one sequence after another.
+    /// Qwen4 models (whose rows are `exp_forward_rows`, see [`Self::forward_batch`]) and a batch
+    /// of one take the one-token path, one sequence after another.
     pub fn forward_hidden_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<f32> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
@@ -167,11 +168,12 @@ impl QwenModel<'_> {
     /// tokens ([`crate::gpu::decode::DecodePlan::step_rows`]: the exact multi-token kernels,
     /// each session's attention on its own cache); on the CPU, [`Self::forward_hidden_batch`]
     /// (bit for bit the one-token steps) and the head over all rows. Sessions the batched paths
-    /// do not take (interventions, captures, streamed weights, lightning attention; Qwen4 on the
-    /// CPU and on a device whose plans have no [`crate::gpu::decode::DecodePlan::step_rows_capture`])
-    /// run one after the other. Gated DeltaNet layers run on each row's own recurrent states;
+    /// do not take (interventions, captures, streamed weights, lightning attention; Qwen4 on a
+    /// device whose plans have no [`crate::gpu::decode::DecodePlan::step_rows_capture`]) run
+    /// one after the other. Gated DeltaNet layers run on each row's own recurrent states;
     /// Qwen4's rows also take their own n-gram rows, indexer keys and selections
-    /// (`exp_gpu_step_rows` in `qwen4exp.rs`).
+    /// (`exp_gpu_step_rows` in `qwen4exp.rs`; on the CPU `exp_forward_rows`, at most 7 rows a
+    /// pass).
     pub fn forward_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
@@ -195,12 +197,31 @@ impl QwenModel<'_> {
             };
         }
         let plain = sess.iter().all(|s| !s.iv.active() && s.capture.is_empty());
-        if !plain || self.exp.is_some() {
+        if !plain {
             return one_by_one(sess);
+        }
+        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        // Qwen4: its own rows (`exp_forward_rows` in `qwen4exp.rs`), and the head over them.
+        if let Some(ex) = &self.exp {
+            if self.stream.is_some() || self.lamq_head.is_some() || sess.iter().any(|s| s.exp.is_none() || s.deepstack.is_some()) {
+                return one_by_one(sess);
+            }
+            for s in sess.iter_mut() {
+                s.gpu_rec = None;
+            }
+            // (Not the wider columns `batch_scope` gives the other models: 8 rows of the
+            // UD-Q4_K_M GGUF as 8 columns of one pass were 2.2e-4 off in the logits (0 of 112
+            // tokens), and 2 and 4 rows had the one-token steps' bits; which of its matrices
+            // does not keep them past 7 columns was not looked for. More than 7 rows are split
+            // evenly, 8 as two passes of 4.)
+            let hs = self.exp_forward_rows(ex, sess, tokens);
+            return hs
+                .chunks(self.batch_width().max(1) * h)
+                .flat_map(|rows| split_rows(&self.logits(rows, rows.len() / h), v))
+                .collect();
         }
         let _wide = self.batch_scope(b);
         let hs = self.forward_hidden_batch(sess, tokens);
-        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
         // The head as the layers: at most `batch_width` rows a pass, on the decode kernels (more
         // would take the prompt's GEMM, whose rounding is not a one-token step's).
         let width = self.batch_width().max(1);
@@ -485,6 +506,92 @@ pub(crate) mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Qwen4 on the CPU (`exp_forward_rows`): one token of each of several sessions in one pass
+    /// against each session's own one-token steps, on the tiny checkpoint and its looped form,
+    /// bf16, Q8 and Q4. Six sessions at different positions (two short of the indexer's budget,
+    /// the others attending sparsely; one across an EOS, where the n-grams restart), a set that
+    /// changes from step to step and comes in either order, all six once (and nine rows once:
+    /// two passes), steps some take alone in between. The logits and the residual streams the
+    /// MTP head reads are the one-token steps', bit for bit.
+    #[test]
+    fn qwen4_batched_rows_match_one_token_steps_cpu() {
+        crate::pool::init(3);
+        let (g, a) = ("linear_attention", "full_attention");
+        for (what, layers, looped) in [
+            ("base", crate::qwen::tiny::QWEN4_LAYERS.to_vec(), false),
+            ("looped", vec![g, g, a, g, a, g], true),
+        ] {
+            let dir = crate::testdir::path(&format!("cpu-qwen4-rows-{what}"));
+            crate::qwen::tiny::write_qwen4_layers(&dir, false, &layers).unwrap();
+            let ck = dir.join("loop").join(crate::qwen4_loop::CKPT);
+            if looped {
+                crate::qwen::tiny::write_qwen4_loop(&ck, (2, 5), &[2, 4], 0.15).unwrap();
+            }
+            let files = ModelFiles::open(&dir, true).unwrap();
+            for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+                let mut m = QwenModel::load(QwenConfig::load(&dir).unwrap(), &files, quant).unwrap();
+                if looped {
+                    m.attach_loop(&ck, &Default::default()).unwrap();
+                }
+                let lens = [3usize, 6, 17, 37, 61, 130, 9, 44, 75];
+                let mut alone = Vec::new();
+                let mut toks: Vec<u32> = Vec::new();
+                for (i, &n) in lens.iter().enumerate() {
+                    let mut prompt: Vec<u32> = (0..n as u32).map(|j| (j * 97 + 13 * i as u32 + 5) % 256).collect();
+                    if i == 3 {
+                        prompt[30] = crate::qwen::tiny::SPECIAL_BASE;
+                    }
+                    let mut s = m.new_session();
+                    let l = m.forward(&mut s, &prompt);
+                    toks.push(crate::sampler::argmax(&l));
+                    alone.push(s);
+                }
+                let mut batch = alone.clone();
+                for step in 0..16usize {
+                    let live: Vec<usize> = match step {
+                        5 => (0..6).collect(),
+                        7 => (0..lens.len()).collect(),
+                        9 => vec![1, 4],
+                        _ => (0..6).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
+                    };
+                    let ts: Vec<u32> = live.iter().map(|&j| toks[j]).collect();
+                    let want: Vec<Vec<f32>> = live.iter().map(|&j| m.forward(&mut alone[j], &[toks[j]])).collect();
+                    let got: Vec<Vec<f32>> = if step != 11 {
+                        let mut refs: Vec<_> = batch
+                            .iter_mut()
+                            .enumerate()
+                            .filter(|(j, _)| live.contains(j))
+                            .map(|(_, s)| s)
+                            .collect();
+                        if step % 2 == 1 {
+                            refs.reverse();
+                            let ts: Vec<u32> = ts.iter().rev().copied().collect();
+                            let mut got = m.forward_batch(&mut refs, &ts);
+                            got.reverse();
+                            got
+                        } else {
+                            m.forward_batch(&mut refs, &ts)
+                        }
+                    } else {
+                        // A session goes from rows back to its own steps.
+                        live.iter().map(|&j| m.forward(&mut batch[j], &[toks[j]])).collect()
+                    };
+                    for (k, &j) in live.iter().enumerate() {
+                        assert_eq!(bits(&got[k]), bits(&want[k]), "{what} {quant:?}, step {step}, session {j}: logits");
+                        assert_eq!(
+                            bits(m.mtp_hidden(&batch[j], &[])),
+                            bits(m.mtp_hidden(&alone[j], &[])),
+                            "{what} {quant:?}, step {step}, session {j}: the residual streams"
+                        );
+                        assert_eq!(alone[j].pos, batch[j].pos);
+                        toks[j] = crate::sampler::argmax(&want[k]);
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The logits of a batched step (the server's concurrent requests, `crate::batch`) are those

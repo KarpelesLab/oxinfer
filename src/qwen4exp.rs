@@ -884,6 +884,161 @@ impl<'a> QwenModel<'a> {
         self.exp_end(ex, sess, x, t, record)
     }
 
+    /// One decode step of several sessions on the CPU: `tokens[i]` appended to `sess[i]` at its
+    /// own position, the mixed hidden states `[sess.len(), h]` the LM head reads, each row
+    /// that of [`Self::exp_forward`] of its session's token alone, bit for bit. The rows are
+    /// the columns of the layers' matmuls (the hyper-connections' mixes, the Gated DeltaNet and
+    /// attention projections, the routers, the shared expert), so the dense weights are read
+    /// once for all of them; everything on a session's state runs for its row as its
+    /// one-token pass runs it: the n-gram block on its own tokens and convolution state, the
+    /// Gated DeltaNet convolution and delta rule, the indexer's keys and block selection, the
+    /// attention over its own cache at its own position. Sessions without interventions,
+    /// captures or streamed weights (the caller's check).
+    pub(crate) fn exp_forward_rows(&self, ex: &Exp<'a>, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<f32> {
+        let b = tokens.len();
+        assert!(b > 0 && sess.len() == b, "one token per session");
+        let h = self.cfg.hidden_size;
+        // (No more rows a pass than the decode kernels give the bits of a one-token pass for.)
+        let width = self.batch_width().max(1);
+        if b > width {
+            let per = b.div_ceil(b.div_ceil(width));
+            let mut out = Vec::with_capacity(b * h);
+            for (ss, ts) in sess.chunks_mut(per).zip(tokens.chunks(per)) {
+                out.extend(self.exp_forward_rows(ex, ss, ts));
+            }
+            return out;
+        }
+        let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
+        let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
+        let w = self.cfg.hc_count * h;
+        // Each row's streams and the RoPE row of its position, as its pass starts.
+        let mut x = vec![0f32; b * w];
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        for (i, (s, &tk)) in sess.iter_mut().zip(tokens).enumerate() {
+            let (xi, (c, sn)) = self.exp_begin(s, &[tk], &[]);
+            x[i * w..(i + 1) * w].copy_from_slice(&xi);
+            cos.extend(c);
+            sin.extend(sn);
+        }
+        let rope = (cos, sin);
+        let n_layers = self.layers.len();
+        let lp = ex.looped.as_deref();
+        let (mut anchor, mut s_prev, mut s_first) = (Vec::new(), Vec::new(), Vec::new());
+        let sched = match lp {
+            Some(lp) => lp.schedule(n_layers),
+            None => (0..n_layers).map(|l| (0, l)).collect(),
+        };
+        // (The passes of a looped model as `exp_forward` runs them, over the rows.)
+        for (p, l) in sched {
+            let mut slot = l;
+            if let Some(lp) = lp {
+                slot = lp.slot(n_layers, p, l);
+                if l == lp.core_start {
+                    if p == 0 {
+                        anchor.clone_from(&x);
+                    } else {
+                        s_prev = std::mem::take(&mut x);
+                        if p == 1 && lp.cd_first() {
+                            s_first.clone_from(&s_prev);
+                        }
+                        x = vec![0f32; b * w];
+                        lp.entry(p, &anchor, &s_prev, b, &mut x);
+                    }
+                }
+                if p > 0
+                    && let Some(mi) = lp.mixer_at(l)
+                {
+                    lp.mix(p, mi, &mut x, &s_prev, b);
+                }
+                if p == 0 && l == lp.core_end && lp.depth > 1 {
+                    lp.loop_cd(&mut x, if lp.cd_first() { &s_first } else { &s_prev }, b);
+                }
+            }
+            self.exp_layer_rows(ex, sess, l, slot, &mut x, &rope, p == 0);
+        }
+        let mut out = vec![0f32; b * h];
+        ex.mixer.mix(&self.cfg, &x, b, &mut out, &mut []);
+        for (i, s) in sess.iter_mut().enumerate() {
+            let es = s.exp.as_mut().expect("Qwen4-Exp session");
+            es.last_wide.clear();
+            es.last_wide.extend_from_slice(&x[i * w..(i + 1) * w]);
+            s.rec_span = None;
+            s.pos += 1;
+        }
+        out
+    }
+
+    /// [`Self::exp_layer`] for the rows of [`Self::exp_forward_rows`] (`x`: `[rows, hc * h]`,
+    /// `rope`: a row of each table per session).
+    #[allow(clippy::too_many_arguments)]
+    fn exp_layer_rows(
+        &self,
+        ex: &Exp<'a>,
+        sess: &mut [&mut QwenSession],
+        l: usize,
+        slot: usize,
+        x: &mut [f32],
+        rope: &(Vec<f32>, Vec<f32>),
+        ple: bool,
+    ) {
+        let cfg = &self.cfg;
+        let (h, hc) = (cfg.hidden_size, cfg.hc_count);
+        let (w, b) = (hc * h, sess.len());
+        let (cos, sin) = rope;
+        let mut hn = vec![0f32; b * h];
+        let mut y = vec![0f32; b * h];
+        let mut inj = vec![0f32; b * hc];
+        let layer = &self.layers[l];
+        let el = &ex.layers[l];
+        if let Some(pl) = &ex.ple
+            && pl.layer == l
+            && ple
+        {
+            for (i, s) in sess.iter_mut().enumerate() {
+                let es = s.exp.as_mut().unwrap();
+                pl.forward(cfg, None, &es.toks, &mut x[i * w..(i + 1) * w], 1, &mut es.ple_conv, None);
+            }
+        }
+        el.attn_hc.mix(cfg, x, b, &mut hn, &mut inj);
+        match &layer.mixer {
+            crate::qwen::Mixer::Lightning(_) | crate::qwen::Mixer::Conv(_) => unreachable!("Qwen4-Exp has no such layers"),
+            crate::qwen::Mixer::Gdn(gd) => {
+                let mut sts: Vec<&mut crate::qwen::GdnState> = sess
+                    .iter_mut()
+                    .map(|s| {
+                        s.gpu_states_kept = false;
+                        s.gdn[slot].as_mut().unwrap()
+                    })
+                    .collect();
+                self.gdn_forward_rows(gd, &mut sts, &hn, &mut y);
+            }
+            crate::qwen::Mixer::Attn(at) => {
+                let ix = el.indexer.as_ref().expect("QSA indexer");
+                // Each row's indexer on its own cache: its key, and the positions it attends to.
+                let sel: Vec<Option<Vec<u32>>> = sess
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let start = s.pos;
+                        self.qsa_select_all(ix, s, slot, &hn[i * h..(i + 1) * h], 1, start)
+                            .and_then(|mut v| v.pop().flatten())
+                    })
+                    .collect();
+                let mut caches: Vec<&mut LayerCache> = sess.iter_mut().map(|s| s.kv[slot].as_mut().unwrap()).collect();
+                if b == 1 {
+                    let start = caches[0].len;
+                    self.attn_forward_sel(at, caches[0], &hn, 1, start, cos, sin, Some(&sel), &mut y);
+                } else {
+                    self.attn_forward_caches(at, &mut caches, &hn, b, 0, cos, sin, Some(&sel), &mut y);
+                }
+            }
+        }
+        combine(x, &y, &inj, b, h, hc);
+        el.mlp_hc.mix(cfg, x, b, &mut hn, &mut inj);
+        layer.ffn.forward(&hn, b, h, &mut y, None, None);
+        combine(x, &y, &inj, b, h, hc);
+    }
+
     /// The start of a Qwen4-Exp forward of `tokens` (and the embeddings `mm` at some of them):
     /// the residual streams (`hc` copies of each token's embedding) and the RoPE tables; the
     /// n-gram contexts take the tokens.
