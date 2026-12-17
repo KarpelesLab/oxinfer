@@ -53,9 +53,6 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) {
     std::fs::write(path, out).unwrap();
 }
 
-/// One test at a time: `check` turns the chains off for a moment.
-
-/// Not a multiple of the argmax's 1024-value blocks.
 fn tmp(tag: &str, cfg: serde_json::Value) -> PathBuf {
     let dir = oxinfer::testdir::path(&format!("gemma-renew-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();

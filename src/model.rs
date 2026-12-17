@@ -2533,7 +2533,7 @@ impl<'a> Model<'a> {
     /// 26B-A4B brings down from an RTX 5080 took 1.1 to 2.0 s to write there, 0.05 s into
     /// memory written before, beside 0.25 s of kernels (docs/gemma-4-26b.md).
     ///
-    /// A session whose caches hold room for more than [`Self::RENEW_ROOM`] positions and one of
+    /// A session whose caches hold room for more than `RENEW_ROOM` (8192) positions and one of
     /// another model are made anew.
     pub fn renew_session(&self, sess: &mut Session) {
         let fits = sess.caches.len() == self.layers.len()
