@@ -2,17 +2,19 @@
 //! must be the reply its request gets alone on the same server, bit for bit (the tokens and
 //! the logits behind their log-probabilities), with what a burst shares:
 //!
-//! - the prompts' last tokens as rows of one batched step (`generate::prompt_row`). A lone
-//!   request reads that token as a decode step too: read as a one-token pass of the prompt
-//!   it took its logits from another head on the device, whose last bits differ from a
-//!   row's (Qwen3.8-27B on a DGX Spark: 1 of 24 requests began "Tacking" as a row where
-//!   it began "The" alone);
+//! - the prompts' last tokens as rows of one batched step (`generate::prompt_row`), each
+//!   with the logits of the head a prompt's own pass ends with (`batch::prompt_head`): the
+//!   head inside a step is another on the device, whose last bits differ (Qwen3.8-27B on a
+//!   DGX Spark: 1 of 24 requests began "Tacking" as a row where it began "The" alone).
+//!   So the reply is also the one an engine of its own gives (the command line's, and what
+//!   a decoder with a drafter starts from);
 //! - what the prompts start with read once and restored by the others (`prompt_share`),
 //!   on sessions whose caches have copies on the device (not Inkling-2's, which live on the
 //!   device and have no snapshot there: its requests share the rows only).
 //!
-//! The tiny random Qwen3.5 (Gated DeltaNet layers: recurrent states on the device) and the
-//! tiny Inkling-2. Skipped without an NVIDIA GPU.
+//! The tiny random Qwen3.5 (Gated DeltaNet layers: recurrent states on the device), the tiny
+//! Gemma and the tiny Inkling-2 (whose prompts keep a pass of their own for the last token
+//! on a device: its rows give no hidden states). Skipped without an NVIDIA GPU.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -38,7 +40,7 @@ fn steps(r: &Reply) -> Vec<(u32, Vec<(u32, u32)>)> {
 }
 
 fn burst_matches_alone(name: &str, dir: &std::path::Path, share: u64, copies: bool) {
-    let pool = |n: usize| {
+    let load = || {
         let mut o = EngineOptions::default();
         o.set("device", "cuda").unwrap();
         o.set("prompt_cache", "none").unwrap();
@@ -46,6 +48,10 @@ fn burst_matches_alone(name: &str, dir: &std::path::Path, share: u64, copies: bo
         let mut engine = Engine::load(dir.to_str().unwrap(), &o).unwrap();
         engine.config_mut().max_tokens = 8;
         engine.config_mut().logprobs = Some(64);
+        engine
+    };
+    let pool = |n: usize| {
+        let engine = load();
         let mut batch = BatchOptions::default();
         batch.prompt_share = share;
         EnginePool::new(engine, n, batch)
@@ -77,6 +83,15 @@ fn burst_matches_alone(name: &str, dir: &std::path::Path, share: u64, copies: bo
             .map(|(i, r)| steps(&p.slot(i).chat(r, &mut quiet).unwrap()))
             .collect()
     };
+    // And on an engine of its own (the command line's): there the prompt's last token is a
+    // pass of the prompt, whose head a server's step for that token takes
+    // (`batch::prompt_head`).
+    for (i, r) in requests.iter().enumerate().take(3) {
+        assert!(
+            steps(&load().chat(r, &mut quiet).unwrap()) == alone[i],
+            "{name}: request {i}'s reply alone on a server is not its reply on an engine of its own"
+        );
+    }
     let p = pool(requests.len());
     // (The model's turn is held until every request waits: the first one to read then knows
     // the others.)
@@ -151,6 +166,9 @@ fn a_burst_on_the_device_matches_alone() {
     oxinfer::qwen::tiny::write(&q, false, false).unwrap();
     burst_matches_alone("qwen3.5", &q, 1 << 30, true);
     burst_matches_alone("qwen3.5", &q, 0, true);
+    let g = dir.join("gemma");
+    oxinfer::cellgemma::tiny::write_tiny_sharp(&g, 3).unwrap();
+    burst_matches_alone("gemma", &g, 0, true);
     let ink = dir.join("inkling");
     oxinfer::inkling::tiny::write_tiny_metal_wide(&ink, 6).unwrap();
     // (Its sessions on a device have no snapshot, so nothing is shared: the rows only.)

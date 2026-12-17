@@ -628,6 +628,7 @@ impl Group {
         let out = {
             let _run = crate::engine::run_lock();
             let _rows = InBatch::new();
+            let _firsts = Firsts::new(rows.iter().filter(|r| r.first).map(|r| r.sess).collect());
             let sess: Vec<usize> = rows.iter().map(|r| r.sess).collect();
             let toks: Vec<u32> = rows.iter().map(|r| r.token).collect();
             // SAFETY: every row's thread waits in `decode_step` until its result is in `done`, so
@@ -901,6 +902,40 @@ impl Drop for InBatch {
     }
 }
 
+thread_local! {
+    /// The sessions whose step, running on this thread now, is a prompt's last token
+    /// ([`prompt_head`]).
+    static FIRSTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// [`prompt_head`] of the sessions at these addresses while it lives.
+struct Firsts;
+
+impl Firsts {
+    fn new(sess: Vec<usize>) -> Self {
+        FIRSTS.with(|f| *f.borrow_mut() = sess);
+        Firsts
+    }
+}
+
+impl Drop for Firsts {
+    fn drop(&mut self) {
+        FIRSTS.with(|f| f.borrow_mut().clear());
+    }
+}
+
+/// Whether the decode step this thread is running for `sess` reads a prompt's last token
+/// ([`first_step`]): the model then gives the logits of the head a prompt's pass ends with
+/// (`logits_device` over the final hidden state, as the engine takes them after
+/// [`crate::generate::prefill`], and as every decoder with a drafter does), not those of the
+/// head inside the step, whose last bits are others on a device. A request's first token is
+/// then the same bits whether its prompt's last token was a pass of its own, a step of its
+/// own or a row beside other requests, with a drafter or without.
+pub fn prompt_head<S>(sess: &S) -> bool {
+    let at = sess as *const S as usize;
+    FIRSTS.with(|f| f.borrow().contains(&at))
+}
+
 /// Whether this thread is running a batched step of several requests' rows: nothing in it may
 /// wait for the model's turn or for another request ([`parked`]), since it runs their rows.
 pub fn in_batch() -> bool {
@@ -1066,16 +1101,19 @@ pub fn first_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, tok
 
 fn step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, token: u32, first: bool) -> Vec<f32> {
     let cur = CURRENT.with(|c| c.borrow().as_ref().map(|c| (c.group.clone(), c.id, c.decoding)));
-    let Some((g, id, true)) = cur.filter(|(g, ..)| g.lock().members > 1) else {
+    let alone = |sess: &mut M::Sess| {
         ensure_turn();
-        return model.forward(sess, &[token]);
+        let _firsts = Firsts::new(if first { vec![sess as *mut M::Sess as usize] } else { Vec::new() });
+        model.forward(sess, &[token])
+    };
+    let Some((g, id, true)) = cur.filter(|(g, ..)| g.lock().members > 1) else {
+        return alone(sess);
     };
     // (A session that needs room on its device to take the token waits for it here, on its
     // own thread and out of the steps: a batched step cannot wait for one of its rows. Or the
     // step runs alone, in this request's turn, and its pass waits.)
     if model.await_room(sess, 1) {
-        ensure_turn();
-        return model.forward(sess, &[token]);
+        return alone(sess);
     }
     // The turn is given up with the row already waiting (a prompt's last token comes here
     // with the turn: `crate::generate::prompt_row`). Given up first, the turn went to the

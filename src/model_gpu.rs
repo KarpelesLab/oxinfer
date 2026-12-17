@@ -1263,6 +1263,20 @@ impl Model<'_> {
         for s in sess.iter_mut() {
             s.pos += 1;
         }
-        Some(logits.chunks(v).map(<[f32]>::to_vec).collect())
+        // (A prompt's last token: the head a prompt's pass ends with, `batch::prompt_head`.)
+        Some(
+            logits
+                .chunks(v)
+                .zip(hidden.chunks(h))
+                .zip(sess.iter())
+                .map(|((l, row), s)| {
+                    if crate::batch::prompt_head::<Session>(s) {
+                        self.logits_device(row, 1)
+                    } else {
+                        l.to_vec()
+                    }
+                })
+                .collect(),
+        )
     }
 }

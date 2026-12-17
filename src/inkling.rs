@@ -4134,6 +4134,12 @@ impl SendMutPtr {
 
 impl crate::generate::TextLm for Inkling2Model<'_> {
     type Sess = Inkling2Session;
+    fn prompt_step_head(&self, _sess: &Inkling2Session) -> bool {
+        // (On a device a step's logits are its own head's, a prompt's pass ends with the
+        // host's over the device's hidden state, and a pass of rows gives no hidden states:
+        // there a prompt's last token stays a pass of its own.)
+        self.device().is_none()
+    }
     fn new_session(&self) -> Inkling2Session {
         Inkling2Model::new_session(self)
     }

@@ -2631,7 +2631,7 @@ impl<'a> Model<'a> {
         if t == 1 {
             // OXINFER_GPU_DECODE_CHECK=1: compare every GPU step with the CPU path.
             let before = crate::gpu::decode::check().then(|| sess.clone());
-            if let Some((_, Some(l))) = self.gpu_step(sess, tokens[0], true) {
+            if let Some((hidden, Some(l))) = self.gpu_step(sess, tokens[0], true) {
                 if let Some(mut s2) = before {
                     let hs = self.forward_hidden_cpu(&mut s2, tokens, &[]);
                     crate::gpu::decode::report(s2.pos - 1, &self.logits(&hs, 1), &l);
@@ -2639,7 +2639,12 @@ impl<'a> Model<'a> {
                 if measure {
                     self.stream_choice.record(true, t0.elapsed().as_secs_f64());
                 }
-                return l;
+                // (A prompt's last token: the head a prompt's pass ends with.)
+                return if crate::batch::prompt_head(sess) {
+                    self.logits_device(&hidden, 1)
+                } else {
+                    l
+                };
             }
         }
         let hs = if t == 1 {
@@ -2647,7 +2652,11 @@ impl<'a> Model<'a> {
         } else {
             self.forward_hidden(sess, tokens)
         };
-        let l = self.logits(&hs[(t - 1) * h..], 1);
+        let l = if t == 1 && crate::batch::prompt_head(sess) {
+            self.logits_device(&hs[(t - 1) * h..], 1)
+        } else {
+            self.logits(&hs[(t - 1) * h..], 1)
+        };
         if measure {
             self.stream_choice.record(false, t0.elapsed().as_secs_f64());
         }

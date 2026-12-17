@@ -3295,6 +3295,17 @@ impl<'a> QwenModel<'a> {
         self.logits(hidden, t)
     }
 
+    /// The logits of a decode step of `sess` whose final hidden state is `hidden`: `logits`,
+    /// the step's own, or for a prompt's last token ([`crate::batch::prompt_head`]) those of
+    /// the head a prompt's pass ends with ([`Self::logits_device`]).
+    pub(crate) fn prompt_head(&self, sess: &QwenSession, hidden: &[f32], logits: Vec<f32>) -> Vec<f32> {
+        if crate::batch::prompt_head(sess) {
+            self.logits_device(hidden, 1)
+        } else {
+            logits
+        }
+    }
+
     pub fn forward(&self, sess: &mut QwenSession, tokens: &[u32]) -> Vec<f32> {
         if self.is_front() {
             return self
@@ -3307,7 +3318,7 @@ impl<'a> QwenModel<'a> {
         if t == 1 {
             // OXINFER_GPU_DECODE_CHECK=1: compare every GPU step with the CPU path.
             let before = crate::gpu::decode::check().then(|| sess.clone());
-            if let Some((_, Some(l))) = self.gpu_step(sess, tokens[0], true) {
+            if let Some((hidden, Some(l))) = self.gpu_step(sess, tokens[0], true) {
                 if let Some(mut s2) = before {
                     let hs = self.forward_impl(&mut s2, tokens, &[], false, false);
                     crate::gpu::decode::report(s2.pos - 1, &self.logits(&hs, 1), &l);
@@ -3315,11 +3326,16 @@ impl<'a> QwenModel<'a> {
                 if measure {
                     self.stream_choice.record(true, t0.elapsed().as_secs_f64());
                 }
-                return l;
+                return self.prompt_head(sess, &hidden, l);
             }
         }
         let hs = self.forward_hidden_mm(sess, tokens, &[]);
-        let l = self.logits(&hs[(t - 1) * self.cfg.hidden_size..], 1);
+        let last = &hs[(t - 1) * self.cfg.hidden_size..];
+        let l = if t == 1 && crate::batch::prompt_head(sess) {
+            self.logits_device(last, 1)
+        } else {
+            self.logits(last, 1)
+        };
         if measure {
             self.stream_choice.record(false, t0.elapsed().as_secs_f64());
         }

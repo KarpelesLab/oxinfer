@@ -2579,7 +2579,7 @@ impl<'a> QwenModel<'a> {
             s.rec_span = None;
             s.pos += 1;
         }
-        Some(logits.chunks(v).map(<[f32]>::to_vec).collect())
+        Some(self.prompt_heads(sess, &hidden, logits.chunks(v).map(<[f32]>::to_vec).collect()))
     }
 
     /// After a pass on the device at `pos` returned false: the n-gram contexts are cut back to

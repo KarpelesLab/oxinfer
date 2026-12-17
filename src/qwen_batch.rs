@@ -227,19 +227,33 @@ impl QwenModel<'_> {
             // limit was; see `decode_rows` in `moe.rs`.)
             let _wide = self.batch_scope(b);
             let hs = self.exp_forward_rows(ex, sess, tokens);
-            return hs
+            let l = hs
                 .chunks(self.batch_width().max(1) * h)
                 .flat_map(|rows| split_rows(&self.logits(rows, rows.len() / h), v))
                 .collect();
+            return self.prompt_heads(sess, &hs, l);
         }
         let _wide = self.batch_scope(b);
         let hs = self.forward_hidden_batch(sess, tokens);
         // The head as the layers: at most `batch_width` rows a pass, on the decode kernels (more
         // would take the prompt's GEMM, whose rounding is not a one-token step's).
         let width = self.batch_width().max(1);
-        hs.chunks(width * h)
+        let l = hs
+            .chunks(width * h)
             .flat_map(|rows| split_rows(&self.logits(rows, rows.len() / h), v))
-            .collect()
+            .collect();
+        self.prompt_heads(sess, &hs, l)
+    }
+
+    /// [`Self::prompt_head`] of each row of a step (`hidden`: `[rows, hidden]`).
+    pub(crate) fn prompt_heads(&self, sess: &[&mut QwenSession], hidden: &[f32], mut logits: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        let h = self.cfg.hidden_size;
+        for ((s, l), row) in sess.iter().zip(logits.iter_mut()).zip(hidden.chunks(h)) {
+            if crate::batch::prompt_head::<QwenSession>(s) {
+                *l = self.logits_device(row, 1);
+            }
+        }
+        logits
     }
 
     /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot;
@@ -386,7 +400,7 @@ impl QwenModel<'_> {
             s.rec_span = None;
             s.pos += 1;
         }
-        Some(logits.chunks(v).map(<[f32]>::to_vec).collect())
+        Some(self.prompt_heads(sess, &hidden, logits.chunks(v).map(<[f32]>::to_vec).collect()))
     }
 }
 
