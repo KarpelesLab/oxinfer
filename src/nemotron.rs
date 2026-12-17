@@ -457,6 +457,9 @@ pub struct NemotronSession {
     /// step left them.
     gpu: crate::gpu::decode::Slot,
     gpu_kept: bool,
+    /// The second set of buffers for the Mamba-2 states, where a device step writes the new
+    /// ones beside the old ([`crate::gpu::decode::DecodePlan::step_aside`]).
+    spare: crate::gpu::decode::SpareStates,
     /// Checkpoints of earlier positions, lowest first ([`NemotronSession::checkpoint`]; shared
     /// by the session's copies).
     checkpoints: Vec<std::sync::Arc<Checkpoint>>,
@@ -498,6 +501,31 @@ impl NemotronSession {
             }
         }
         self.gpu_kept = false;
+    }
+
+    /// The sizes of the Mamba-2 states in the plan's order (each block's convolution inputs,
+    /// then its state).
+    fn mamba_sizes(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .flat_map(|l| match l {
+                LayerState::Mamba { conv, ssm } => vec![conv.len(), ssm.len()],
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// After a device step that wrote the new Mamba-2 states to the spare set
+    /// ([`crate::gpu::decode::DecodePlan::step_aside`]): the two sets change places.
+    fn swap_spare(&mut self) {
+        let mut i = 0;
+        for l in self.layers.iter_mut() {
+            if let LayerState::Mamba { conv, ssm } = l {
+                self.spare.swap(i, conv);
+                self.spare.swap(i + 1, ssm);
+                i += 2;
+            }
+        }
     }
 
     /// After a one-token step on the device that returned false: when the device had started
@@ -944,6 +972,7 @@ impl<'a> NemotronModel<'a> {
             iv: Default::default(),
             gpu: Default::default(),
             gpu_kept: false,
+            spare: Default::default(),
             checkpoints: Vec::new(),
         }
     }
@@ -1671,6 +1700,8 @@ impl NemotronModel<'_> {
             }
         }
         let mut done = 0;
+        // (Whether the chunk is being run a second time.)
+        let mut again = false;
         while done < t {
             let m = n.min(t - done);
             // (The states from before the chunk: the device updates them in place, and a
@@ -1714,10 +1745,19 @@ impl NemotronModel<'_> {
                     eprintln!("[nemotron gpu prefill step failed at {}]", sess.pos);
                 }
                 if sess.gpu.take_failed() {
+                    // The states from before the chunk, and the chunk again on the device,
+                    // once: the chunk that did not fail, bit for bit (the host's pass of it
+                    // rounds otherwise); failing a second time, the request ends.
                     sess.put_mamba_states(&before);
+                    if !again {
+                        again = true;
+                        continue;
+                    }
+                    crate::gpu::pass_lost("a prompt pass failed a second time when run again (the session is as before it)");
                 }
                 break;
             }
+            again = false;
             sess.pos += m;
             done += m;
         }
@@ -1781,10 +1821,16 @@ impl NemotronModel<'_> {
         let mut sts: Vec<Vec<&mut [f32]>> = Vec::with_capacity(b);
         let mut slots = Vec::with_capacity(b);
         let mut poss = Vec::with_capacity(b);
+        let aside = plan.steps_aside();
+        let mut spares: Vec<Vec<&mut [f32]>> = Vec::new();
         for s in sessions.iter_mut() {
             poss.push(s.pos);
             let mut kv: Vec<&mut LayerCache> = Vec::new();
             let mut st: Vec<&mut [f32]> = Vec::new();
+            if aside {
+                let sizes = s.mamba_sizes();
+                spares.push(s.spare.slices(&sizes));
+            }
             for l in s.layers.iter_mut() {
                 match l {
                     LayerState::Attn(cache) => kv.push(cache),
@@ -1816,10 +1862,20 @@ impl NemotronModel<'_> {
                 states_lazy: false,
             })
             .collect();
-        let ok = plan.step_rows(&mut brows, &mut hidden, logits.as_deref_mut());
+        let ok = if aside {
+            plan.step_rows_aside(&mut brows, &mut spares, &mut hidden, logits.as_deref_mut())
+        } else {
+            plan.step_rows(&mut brows, &mut hidden, logits.as_deref_mut())
+        };
         drop(brows);
         drop(kvs);
         drop(sts);
+        drop(spares);
+        if ok && aside {
+            for s in sessions.iter_mut() {
+                s.swap_spare();
+            }
+        }
         drop(_timer);
         for s in sessions.iter_mut() {
             // (The batch's slot copies of the states are the host's, updated in place.)
@@ -1910,24 +1966,36 @@ impl NemotronModel<'_> {
                 LayerState::None => {}
             }
         }
-        let ok = plan.step(
-            &mut sess.gpu,
-            crate::gpu::decode::Step {
-                pos: sess.pos,
-                t: 1,
-                rope_cs: &[],
-                x: &x,
-                x2: &[],
-                kv: &mut kv,
-                states: &mut states,
-                hidden: &mut hidden,
-                logits: logits.as_deref_mut(),
-                params: None,
-                capture: None,
-                scratch: false,
-                states_kept: sess.gpu_kept,
-            },
-        );
+        let step = crate::gpu::decode::Step {
+            pos: sess.pos,
+            t: 1,
+            rope_cs: &[],
+            x: &x,
+            x2: &[],
+            kv: &mut kv,
+            states: &mut states,
+            hidden: &mut hidden,
+            logits: logits.as_deref_mut(),
+            params: None,
+            capture: None,
+            scratch: false,
+            states_kept: sess.gpu_kept,
+        };
+        // (The new Mamba-2 states beside the old ones where the plan can: a step the device
+        // fails then runs again from states that are whole, and the two sets change places.)
+        let aside = plan.steps_aside();
+        let ok = if aside {
+            let sizes: Vec<usize> = step.states.iter().map(|s| s.len()).collect();
+            let mut spare = sess.spare.slices(&sizes);
+            plan.step_aside(&mut sess.gpu, step, &mut spare)
+        } else {
+            plan.step(&mut sess.gpu, step)
+        };
+        drop(states);
+        drop(kv);
+        if ok && aside {
+            sess.swap_spare();
+        }
         drop(_timer);
         sess.gpu_kept = ok;
         if !ok {

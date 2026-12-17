@@ -2377,7 +2377,7 @@ impl MetalBackend {
             y_total += t * j.n_out;
         }
         let f = Fns::new(self);
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         if !self.ensure_staging(st, t * n_in * 4, y_total * 4) {
             return false;
@@ -2386,39 +2386,49 @@ impl MetalBackend {
         // SAFETY: the staging buffers were just sized for these copies.
         unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), f.contents(st.x) as *mut f32, t * n_in) };
         let t1 = Instant::now();
-        let (ok, _) = run_concurrent(self, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
-            for (w, up, (pipe, nr, ks), y_off) in &ws {
-                let w2 = up.as_ref().unwrap_or(w);
-                let p = MvParams {
-                    n_out: w.n_out as u32,
-                    n_in: n_in as u32,
-                    mode: if up.is_some() { MvMode::SiluPair } else { MvMode::Store } as u32,
-                    rows_per_tg: *nr as u32,
-                    w_off: w.data_off,
-                    s_off: w.scales_off,
-                    w2_off: w2.data_off,
-                    s2_off: w2.scales_off,
-                    o_off: w.offs_off,
-                    o2_off: w2.offs_off,
-                    gpr: w.gpr,
-                    gk: w.gk,
-                    ldy: t as u32,
-                    _p: 0,
-                };
-                e.pipe(*pipe);
-                e.buf(w.data, 0, 0);
-                e.buf(w.scales, 0, 1);
-                e.buf(st.x, 0, 2);
-                e.buf(st.y, y_off * 4, 3);
-                e.bytes(&p, 4);
-                e.buf(w2.data, 0, 5);
-                e.buf(w2.scales, 0, 6);
-                e.buf(w.offs, 0, 7);
-                e.buf(w2.offs, 0, 8);
-                e.buf(st.x, 0, 9);
-                e.dispatch((w.n_out.div_ceil(*nr), 1), 32 * ks);
-            }
-        });
+        let run = || {
+            run_concurrent(self, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
+                for (w, up, (pipe, nr, ks), y_off) in &ws {
+                    let w2 = up.as_ref().unwrap_or(w);
+                    let p = MvParams {
+                        n_out: w.n_out as u32,
+                        n_in: n_in as u32,
+                        mode: if up.is_some() { MvMode::SiluPair } else { MvMode::Store } as u32,
+                        rows_per_tg: *nr as u32,
+                        w_off: w.data_off,
+                        s_off: w.scales_off,
+                        w2_off: w2.data_off,
+                        s2_off: w2.scales_off,
+                        o_off: w.offs_off,
+                        o2_off: w2.offs_off,
+                        gpr: w.gpr,
+                        gk: w.gk,
+                        ldy: t as u32,
+                        _p: 0,
+                    };
+                    e.pipe(*pipe);
+                    e.buf(w.data, 0, 0);
+                    e.buf(w.scales, 0, 1);
+                    e.buf(st.x, 0, 2);
+                    e.buf(st.y, y_off * 4, 3);
+                    e.bytes(&p, 4);
+                    e.buf(w2.data, 0, 5);
+                    e.buf(w2.scales, 0, 6);
+                    e.buf(w.offs, 0, 7);
+                    e.buf(w2.offs, 0, 8);
+                    e.buf(st.x, 0, 9);
+                    e.dispatch((w.n_out.div_ceil(*nr), 1), 32 * ks);
+                }
+            })
+        };
+        // A command buffer in error: the product keeps nothing on the device, so it runs
+        // again there, once, and is then the product that did not fail, bit for bit (the
+        // caller's on the CPU rounds otherwise, and a reply's logits come through here: the
+        // row after a prompt). Failing a second time the request ends with the named error.
+        let ok = run().0 || run().0;
+        if !ok {
+            crate::gpu::pass_lost("a product of a few rows failed a second time when run again (nothing of it is kept)");
+        }
         let t2 = Instant::now();
         if ok {
             let yp = f.contents(st.y) as *const f32;
@@ -2465,7 +2475,7 @@ impl MetalBackend {
             }
         }
         let f = Fns::new(self);
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         // x: the slot's w1 row, then the tokens.
         let tok_off = r.next_multiple_of(4) * 4;
@@ -3789,8 +3799,12 @@ struct ChainDev {
     part: usize,
     /// The logits: arena float offset, count.
     logits: (usize, usize),
-    /// Second copies of the recurrent states (a chain's passes alternate between the two).
+    /// Second and third copies of the recurrent states: a chain's passes go round the host's
+    /// and these two (pass k reads copy k % 3 and writes the next), so that when a pass fails
+    /// the copy it read, the kept passes' states, is whole: the pass queued after it wrote
+    /// the third.
     alt: Vec<Id>,
+    alt2: Vec<Id>,
 }
 
 /// Positions of KV room a chain makes ahead of its passes (more as it grows).
@@ -3801,6 +3815,10 @@ struct MetalSlot {
     kv: Vec<KvMirror>,
     /// The recurrent states wrapped in place: (address, length, buffer).
     states: Vec<(usize, usize, Option<Buf>)>,
+    /// The session's second set of them ([`crate::gpu::decode::SpareStates`]), wrapped as
+    /// `states`: a step that writes the new states aside reads one set and writes the other,
+    /// and the two change places at each such step ([`MetalPlan::wrap_states`]).
+    spare: Vec<(usize, usize, Option<Buf>)>,
     /// A pass of the session failed once the device had started on it ([`slot_take_failed`]).
     failed: bool,
     release: (MsgVoid, Sel),
@@ -3808,7 +3826,7 @@ struct MetalSlot {
 
 impl Drop for MetalSlot {
     fn drop(&mut self) {
-        for (_, _, b) in &self.states {
+        for (_, _, b) in self.states.iter().chain(&self.spare) {
             if let Some(b) = b {
                 unsafe { (self.release.0)(b.id, self.release.1) };
             }
@@ -6575,14 +6593,16 @@ impl MetalBackend {
                 let part = total / 4;
                 total += (2 * vocab.div_ceil(1024) * 4).next_multiple_of(256);
                 let new_len: MsgNewBufLen = self.o.msg_send();
-                let mut alt = Vec::with_capacity(g.states.len());
+                let (mut alt, mut alt2) = (Vec::with_capacity(g.states.len()), Vec::with_capacity(g.states.len()));
                 for &n in &g.states {
-                    let b = unsafe { new_len(self.device, self.sels.new_buffer_len, (n * 4).max(16), 0) };
-                    if b.is_null() {
-                        return None;
+                    for copy in [&mut alt, &mut alt2] {
+                        let b = unsafe { new_len(self.device, self.sels.new_buffer_len, (n * 4).max(16), 0) };
+                        if b.is_null() {
+                            return None;
+                        }
+                        owned.push(b);
+                        copy.push(b);
                     }
-                    owned.push(b);
-                    alt.push(b);
                 }
                 Some(ChainDev {
                     embed,
@@ -6594,6 +6614,7 @@ impl MetalBackend {
                     part,
                     logits: (byte(lv) / 4, vocab),
                     alt,
+                    alt2,
                 })
             })(),
             _ => None,
@@ -7192,6 +7213,7 @@ impl MetalPlan<'_> {
                     })
                     .collect(),
                 states: Vec::new(),
+                spare: Vec::new(),
                 failed: false,
                 release,
             }));
@@ -7200,10 +7222,29 @@ impl MetalPlan<'_> {
     }
 
     /// Wraps the host recurrent states as device buffers (in place; re-wrapped only when one
-    /// moved). False if one cannot be wrapped without a copy.
+    /// moved). False if one cannot be wrapped without a copy. A state that is the buffer the
+    /// slot holds as its spare (the session exchanged the two after a step that wrote the new
+    /// states aside, [`Self::wrap_spare`]) takes that wrap, and the spare the state's.
     fn wrap_states(&self, slot: &mut MetalSlot, states: &[&mut [f32]]) -> bool {
         slot.states.resize_with(states.len(), || (0, 0, None));
-        for ((addr, len, buf), st) in slot.states.iter_mut().zip(states) {
+        for (i, st) in states.iter().enumerate() {
+            let a = st.as_ptr() as usize;
+            if slot.states[i].0 != a && slot.spare.get(i).is_some_and(|sp| sp.0 == a && sp.2.is_some()) {
+                std::mem::swap(&mut slot.states[i], &mut slot.spare[i]);
+            }
+        }
+        self.wrap_into(&mut slot.states, states)
+    }
+
+    /// Wraps the session's spare recurrent states (after [`Self::wrap_states`] of the states
+    /// themselves).
+    fn wrap_spare(&self, slot: &mut MetalSlot, spare: &[&mut [f32]]) -> bool {
+        slot.spare.resize_with(spare.len(), || (0, 0, None));
+        self.wrap_into(&mut slot.spare, spare)
+    }
+
+    fn wrap_into(&self, wraps: &mut [(usize, usize, Option<Buf>)], states: &[&mut [f32]]) -> bool {
+        for ((addr, len, buf), st) in wraps.iter_mut().zip(states) {
             let (a, l) = (st.as_ptr() as usize, st.len() * 4);
             if *addr == a && *len == l && buf.is_some() {
                 continue;
@@ -7211,6 +7252,7 @@ impl MetalPlan<'_> {
             if let Some(b) = buf.take() {
                 unsafe { (self.f.void)(b.id, self.f.s_release) };
             }
+            (*addr, *len) = (0, 0);
             let Some(b) = self.be.wrap(st.as_ptr() as *const u8, l) else {
                 return false;
             };
@@ -7224,6 +7266,8 @@ impl MetalPlan<'_> {
         true
     }
 }
+
+use crate::gpu::decode::states_aside;
 
 impl MetalPlan<'_> {
     /// Encodes an `MOp::HcPostNorm` for `t` tokens (a threadgroup per stream and token).
@@ -9830,6 +9874,7 @@ impl MetalPlan<'_> {
         hidden: &mut [f32],
         logits: Option<&mut [f32]>,
         capture: Option<&mut [f32]>,
+        mut spares: Option<&mut [Vec<&mut [f32]>]>,
     ) -> bool {
         let b = rows.len();
         let halves: usize = self.rope_halves.iter().sum();
@@ -9871,52 +9916,71 @@ impl MetalPlan<'_> {
         }) {
             return false;
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         // The rows' device slots (distinct sessions), their caches brought up to date.
+        if spares.as_ref().is_some_and(|sp| {
+            sp.iter()
+                .any(|s| s.len() != self.states.len() || s.iter().zip(&self.states).any(|(a, &n)| a.len() != n))
+        }) {
+            return false;
+        }
+        let aside = spares.is_some();
         let mut mss: Vec<*mut MetalSlot> = Vec::with_capacity(b);
-        for r in rows.iter_mut() {
+        for (j, r) in rows.iter_mut().enumerate() {
             let ms: *mut MetalSlot = self.slot_of(r.slot);
             if mss.contains(&ms) {
                 return false;
             }
             // SAFETY: each pointer is a distinct slot, borrowed from its row for this call.
-            if !self.sync_kv(unsafe { &mut *ms }, r.kv, r.pos, 1) || !self.wrap_states(unsafe { &mut *ms }, r.states) {
+            if !self.sync_kv(unsafe { &mut *ms }, r.kv, r.pos, 1)
+                || !self.wrap_states(unsafe { &mut *ms }, r.states)
+                || spares
+                    .as_deref_mut()
+                    .is_some_and(|sp| !self.wrap_spare(unsafe { &mut *ms }, &sp[j]))
+            {
                 return false;
             }
             mss.push(ms);
         }
-        // Each row's recurrent states (wrapped in place: the device updates the host's).
-        let stbs: Vec<Vec<(Id, usize)>> = mss
-            .iter()
-            .map(|&m| {
-                unsafe { &*m }
-                    .states
-                    .iter()
-                    .map(|(_, _, b)| b.as_ref().map_or((std::ptr::null_mut(), 0), |b| (b.id, b.offset_bytes)))
-                    .collect()
-            })
-            .collect();
+        // Each row's recurrent states (wrapped in place: the device updates the host's, or
+        // with `spares` writes the new ones to the row's second set).
+        let bufs = |w: &[(usize, usize, Option<Buf>)]| -> Vec<(Id, usize)> {
+            w.iter()
+                .map(|(_, _, b)| b.as_ref().map_or((std::ptr::null_mut(), 0), |b| (b.id, b.offset_bytes)))
+                .collect()
+        };
+        let stbs: Vec<Vec<(Id, usize)>> = mss.iter().map(|&m| bufs(&unsafe { &*m }.states)).collect();
+        let stos: Vec<Vec<(Id, usize)>> = match aside {
+            true => mss.iter().map(|&m| bufs(&unsafe { &*m }.spare)).collect(),
+            false => stbs.clone(),
+        };
         let arena = self.arena;
         let base = self.f.contents(arena);
-        for (j, r) in rows.iter().enumerate() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(r.x.as_ptr(), base.add(self.input + j * self.strides[0]) as *mut f32, self.n_input);
-                if let Some((off, n)) = self.input2 {
-                    std::ptr::copy_nonoverlapping(r.x2.as_ptr(), base.add(off + j * self.strides[3]) as *mut f32, n);
+        // The rows' inputs into the arena (again before the step runs a second time).
+        let load = || {
+            for (j, r) in rows.iter().enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(r.x.as_ptr(), base.add(self.input + j * self.strides[0]) as *mut f32, self.n_input);
+                    if let Some((off, n)) = self.input2 {
+                        std::ptr::copy_nonoverlapping(r.x2.as_ptr(), base.add(off + j * self.strides[3]) as *mut f32, n);
+                    }
+                }
+                // Row j of each RoPE table (`tokens` rows reserved per table).
+                let (mut src, mut dst) = (0, self.rope_off);
+                for &half in &self.rope_halves {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(r.rope_cs[src..].as_ptr(), base.add(dst + j * 2 * half * 4) as *mut f32, 2 * half)
+                    };
+                    src += 2 * half;
+                    dst += self.tokens * 2 * half * 4;
                 }
             }
-            // Row j of each RoPE table (`tokens` rows reserved per table).
-            let (mut src, mut dst) = (0, self.rope_off);
-            for &half in &self.rope_halves {
-                unsafe { std::ptr::copy_nonoverlapping(r.rope_cs[src..].as_ptr(), base.add(dst + j * 2 * half * 4) as *mut f32, 2 * half) };
-                src += 2 * half;
-                dst += self.tokens * 2 * half * 4;
+            for (i, st) in self.strengths.1.iter().enumerate() {
+                // SAFETY: the plan reserved one float per strength at this offset of the arena.
+                unsafe { *(base.add(self.strengths.0) as *mut f32).add(i) = st.get() };
             }
-        }
-        for (i, st) in self.strengths.1.iter().enumerate() {
-            // SAFETY: the plan reserved one float per strength at this offset of the arena.
-            unsafe { *(base.add(self.strengths.0) as *mut f32).add(i) = st.get() };
-        }
+        };
+        load();
         let want_logits = logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
         let kvbs: Vec<Vec<(Id, Id)>> = mss
@@ -9939,8 +10003,8 @@ impl MetalPlan<'_> {
                         }
                     }
                     MOp::GdnConv { .. } | MOp::GdnRule { .. } | MOp::Mamba2 { .. } => {
-                        for (j, stb) in stbs.iter().enumerate() {
-                            self.encode_row_rec(e, op, arena, consts, stb, j);
+                        for (j, (sto, sti)) in stos.iter().zip(&stbs).enumerate() {
+                            self.encode_row_rec(e, op, arena, consts, sto, sti, j);
                         }
                     }
                     MOp::QsaKey { .. } | MOp::QsaScore { .. } => self.encode_rows_qsa(e, op, arena, consts, &kvbs, &poss),
@@ -9969,9 +10033,19 @@ impl MetalPlan<'_> {
                 pf_reset();
             }
         } else {
-            let (ok, _) = run_concurrent(self.be, &self.f, &parts, encode);
+            let (mut ok, _) = run_concurrent(self.be, &self.f, &parts, encode);
+            if !ok && aside {
+                // (Each row's states are whole, its rows of the caches written by position:
+                // again, the step that did not fail.)
+                load();
+                ok = run_concurrent(self.be, &self.f, &parts, encode).0;
+            }
             if !ok {
-                rows_failed(&mss);
+                // (With the states written aside nothing of a row is half written: the
+                // caller steps each alone. Else every row's slot is told.)
+                if !aside {
+                    rows_failed(&mss);
+                }
                 return false;
             }
         }
@@ -10015,8 +10089,10 @@ impl MetalPlan<'_> {
 
     /// A recurrent op of [`Self::step_rows_impl`] for row `j` alone: the one-token kernel (that of
     /// a one-token step, so the row gets its bits) on row `j` of the plan's token rows and on the
-    /// row's own states `stb`, read and written in place.
-    fn encode_row_rec(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, stb: &[(Id, usize)], j: usize) {
+    /// row's own states, read from `sti` and written to `stb` (the same, or the row's second
+    /// set).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_row_rec(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, stb: &[(Id, usize)], sti: &[(Id, usize)], j: usize) {
         match op {
             MOp::GdnConv {
                 pipe,
@@ -10041,7 +10117,7 @@ impl MetalPlan<'_> {
                 e.buf(stb[*state].0, stb[*state].1, 2);
                 e.buf(consts, *w, 3);
                 e.bytes(&Gc { dim: *dim, kc: *kc }, 4);
-                e.buf(stb[*state].0, stb[*state].1, 5);
+                e.buf(sti[*state].0, sti[*state].1, 5);
                 if let Some(b) = bias {
                     e.buf(consts, *b, 6);
                 }
@@ -10069,7 +10145,7 @@ impl MetalPlan<'_> {
                 e.buf(stb[*state].0, stb[*state].1, 4);
                 e.buf(consts, *cst, 5);
                 e.bytes(p, 6);
-                e.buf(stb[*state].0, stb[*state].1, 7);
+                e.buf(sti[*state].0, sti[*state].1, 7);
                 e.dispatch((p.nh as usize, 1), 256);
             }
             MOp::GdnRule {
@@ -10095,7 +10171,7 @@ impl MetalPlan<'_> {
                 e.buf(stb[*state].0, stb[*state].1, 5);
                 e.buf(consts, *cst, 6);
                 e.bytes(p, 7);
-                e.buf(stb[*state].0, stb[*state].1, 8);
+                e.buf(sti[*state].0, sti[*state].1, 8);
                 e.dispatch((p.nv as usize, 1), (p.hdk / 32 * p.hdv) as usize);
             }
             _ => unreachable!("not a recurrent op"),
@@ -10292,7 +10368,7 @@ impl DecodePlan for MetalPlan<'_> {
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
-        self.step_rows_impl(rows, hidden, logits, None)
+        self.step_rows_impl(rows, hidden, logits, None, None)
     }
 
     fn step_rows_capture(
@@ -10302,7 +10378,7 @@ impl DecodePlan for MetalPlan<'_> {
         logits: Option<&mut [f32]>,
         capture: &mut [f32],
     ) -> bool {
-        self.step_rows_impl(rows, hidden, logits, Some(capture))
+        self.step_rows_impl(rows, hidden, logits, Some(capture), None)
     }
 
     fn tokens(&self) -> usize {
@@ -10313,7 +10389,7 @@ impl DecodePlan for MetalPlan<'_> {
         if self.tokens < 2 || keep == 0 || keep > self.tokens || self.ops.iter().any(|o| matches!(o, MOp::Mamba2 { .. })) {
             return false;
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let Some(ms) = slot
             .0
             .as_mut()
@@ -10346,9 +10422,42 @@ impl DecodePlan for MetalPlan<'_> {
         ok
     }
 
-    fn step(&self, slot: &mut Slot, mut s: Step) -> bool {
+    fn step(&self, slot: &mut Slot, s: Step) -> bool {
+        self.step_impl(slot, s, None)
+    }
+
+    fn steps_aside(&self) -> bool {
+        !self.states.is_empty() && self.pf.is_none() && states_aside()
+    }
+
+    fn step_aside(&self, slot: &mut Slot, s: Step, spare: &mut [&mut [f32]]) -> bool {
+        if self.tokens != 1 || !self.steps_aside() || s.t != 1 {
+            return false;
+        }
+        self.step_impl(slot, s, Some(spare))
+    }
+
+    fn step_rows_aside(
+        &self,
+        rows: &mut [crate::gpu::decode::Row],
+        spares: &mut [Vec<&mut [f32]>],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+    ) -> bool {
+        if !self.steps_aside() || spares.len() != rows.len() {
+            return false;
+        }
+        self.step_rows_impl(rows, hidden, logits, None, Some(spares))
+    }
+}
+
+impl MetalPlan<'_> {
+    /// [`DecodePlan::step`], or with `spare` [`DecodePlan::step_aside`]: the one-token step
+    /// reads the recurrent states where they are and writes the new ones to `spare`, and a
+    /// step the device fails runs again from the same inputs, once.
+    fn step_impl(&self, slot: &mut Slot, mut s: Step, spare: Option<&mut [&mut [f32]]>) -> bool {
         let t_start = Instant::now();
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let t_locked = Instant::now();
         let t = s.t;
         if t == 0
@@ -10363,59 +10472,74 @@ impl DecodePlan for MetalPlan<'_> {
                 .is_some_and(|c| self.capture.is_none_or(|(_, n)| c.len() < t * n))
             || s.states.len() != self.states.len()
             || s.states.iter().zip(&self.states).any(|(a, &n)| a.len() != n)
+            || spare
+                .as_ref()
+                .is_some_and(|sp| sp.len() != self.states.len() || sp.iter().zip(&self.states).any(|(a, &n)| a.len() != n))
             || s.pos + t > self.max_len
         {
             return false;
         }
+        let aside = spare.is_some();
         let ms = self.slot_of(slot);
         let pos = s.pos;
         if !self.sync_kv(ms, s.kv, pos, t) {
             return false;
         }
         let t_kv = Instant::now();
-        if !self.wrap_states(ms, s.states) {
+        if !self.wrap_states(ms, s.states) || spare.is_some_and(|sp| !self.wrap_spare(ms, sp)) {
             return false;
         }
-        let stb: Vec<(Id, usize)> = ms
-            .states
-            .iter()
-            .map(|(_, _, b)| b.as_ref().map_or((std::ptr::null_mut(), 0), |b| (b.id, b.offset_bytes)))
-            .collect();
+        let bufs = |w: &[(usize, usize, Option<Buf>)]| -> Vec<(Id, usize)> {
+            w.iter()
+                .map(|(_, _, b)| b.as_ref().map_or((std::ptr::null_mut(), 0), |b| (b.id, b.offset_bytes)))
+                .collect()
+        };
+        let stb = bufs(&ms.states);
+        // (Where a one-token step writes the new states: beside them, or over them.)
+        let sto = if aside { bufs(&ms.spare) } else { stb.clone() };
         let t_synced = Instant::now();
         let arena = self.arena;
         let base = self.f.contents(arena);
         let (h, ni) = (self.hidden.1, self.n_input);
-        for j in 0..t {
-            unsafe { std::ptr::copy_nonoverlapping(s.x[j * ni..].as_ptr(), base.add(self.input + j * self.strides[0]) as *mut f32, ni) };
-            if let Some((off, n)) = self.input2 {
-                unsafe { std::ptr::copy_nonoverlapping(s.x2[j * n..].as_ptr(), base.add(off + j * self.strides[3]) as *mut f32, n) };
-            }
-        }
-        if self.tokens > 1 {
-            // The per-token RoPE rows, table by table (`tokens` rows reserved per table).
-            let (mut src, mut dst) = (0, self.rope_off);
-            for &half in &self.rope_halves {
-                let n = t * 2 * half;
-                unsafe { std::ptr::copy_nonoverlapping(s.rope_cs[src..].as_ptr(), base.add(dst) as *mut f32, n) };
-                src += n;
-                dst += self.tokens * 2 * half * 4;
-            }
-        }
         match (self.params, s.params) {
-            (Some(((ho, hn), (co, cn))), Some((hot, cold, key))) if hot.len() == hn && cold.len() == cn => {
+            (Some(((_, hn), (_, cn))), Some((hot, cold, _))) if hot.len() == hn && cold.len() == cn => {}
+            (None, None) => {}
+            _ => return false,
+        }
+        // The step's inputs into the arena (again before a step runs a second time: the
+        // first run wrote over what it read).
+        let load = || {
+            for j in 0..t {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(s.x[j * ni..].as_ptr(), base.add(self.input + j * self.strides[0]) as *mut f32, ni)
+                };
+                if let Some((off, n)) = self.input2 {
+                    unsafe { std::ptr::copy_nonoverlapping(s.x2[j * n..].as_ptr(), base.add(off + j * self.strides[3]) as *mut f32, n) };
+                }
+            }
+            if self.tokens > 1 {
+                // The per-token RoPE rows, table by table (`tokens` rows reserved per table).
+                let (mut src, mut dst) = (0, self.rope_off);
+                for &half in &self.rope_halves {
+                    let n = t * 2 * half;
+                    unsafe { std::ptr::copy_nonoverlapping(s.rope_cs[src..].as_ptr(), base.add(dst) as *mut f32, n) };
+                    src += n;
+                    dst += self.tokens * 2 * half * 4;
+                }
+            }
+            if let (Some(((ho, hn), (co, cn))), Some((hot, cold, key))) = (self.params, s.params) {
                 unsafe { std::ptr::copy_nonoverlapping(hot.as_ptr(), base.add(ho) as *mut f32, hn) };
                 if self.params_key.load(Ordering::Relaxed) != key {
                     unsafe { std::ptr::copy_nonoverlapping(cold.as_ptr(), base.add(co) as *mut f32, cn) };
                     self.params_key.store(key, Ordering::Relaxed);
                 }
             }
-            (None, None) => {}
-            _ => return false,
-        }
-        for (i, st) in self.strengths.1.iter().enumerate() {
-            // SAFETY: the plan reserved one float per strength at this offset of the arena.
-            unsafe { *(base.add(self.strengths.0) as *mut f32).add(i) = st.get() };
-        }
+            for (i, st) in self.strengths.1.iter().enumerate() {
+                // SAFETY: the plan reserved one float per strength at this offset of the arena.
+                unsafe { *(base.add(self.strengths.0) as *mut f32).add(i) = st.get() };
+            }
+        };
+        load();
         let want_logits = s.logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
         let kvb: Vec<(Id, Id)> = ms.kv.iter().map(|m| (m.k, m.v)).collect();
@@ -10476,7 +10600,7 @@ impl DecodePlan for MetalPlan<'_> {
                     self.encode_multi(e, op, arena, consts, &kvb, &stb, pos, t);
                     continue;
                 }
-                self.encode_one(e, op, &kvb, &stb, &stb, pos, cs);
+                self.encode_one(e, op, &kvb, &sto, &stb, pos, cs);
             }
         };
         // The new keys and values go back to the host caches (scratch ones stay on the device,
@@ -10518,7 +10642,12 @@ impl DecodePlan for MetalPlan<'_> {
         };
         let (ok, gpu) = 'run: {
             if self.gate.is_some() {
-                (self.run_streamed(end, t, &encode), 0.0)
+                let mut ok = self.run_streamed(end, t, &encode);
+                if !ok && aside {
+                    load();
+                    ok = self.run_streamed(end, t, &encode);
+                }
+                (ok, 0.0)
             } else if let Some(pf) = &self.pf {
                 // One command buffer up to each MoE layer, whose routing is read back first (unless
                 // it is routed on the device).
@@ -10620,7 +10749,14 @@ impl DecodePlan for MetalPlan<'_> {
                 }
                 (ok, 0.0)
             } else {
-                run_concurrent(self.be, &self.f, &parts, |e, r| encode(e, r, &[]))
+                let mut r = run_concurrent(self.be, &self.f, &parts, |e, r| encode(e, r, &[]));
+                if !r.0 && aside {
+                    // The states it read are whole and its rows of the caches are written
+                    // by position: again, the step that did not fail.
+                    load();
+                    r = run_concurrent(self.be, &self.f, &parts, |e, r| encode(e, r, &[]));
+                }
+                r
             }
         };
         if !ok {
@@ -10631,6 +10767,11 @@ impl DecodePlan for MetalPlan<'_> {
             for (m, c) in ms.kv.iter_mut().zip(s.kv.iter_mut()) {
                 c.truncate(pos);
                 m.synced = m.synced.min(pos);
+            }
+            if aside {
+                // (The states are those before the step: nothing is half written. But the
+                // step failed twice, and a step on the CPU would not round as the device's.)
+                crate::gpu::pass_lost("a decode step failed a second time when run again (the recurrent states are as before it)");
             }
             ms.failed = true;
             return false;
@@ -10723,7 +10864,7 @@ impl MetalPlan<'_> {
         {
             return None;
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let ms = self.slot_of(slot);
         if !self.sync_kv(ms, kv, pos0, max.min(CHAIN_ROOM)) || !self.wrap_states(ms, states) {
             return None;
@@ -10743,6 +10884,8 @@ impl MetalPlan<'_> {
             .map(|(_, _, b)| b.as_ref().map_or((std::ptr::null_mut(), 0), |b| (b.id, b.offset_bytes)))
             .collect();
         let alt_st: Vec<(Id, usize)> = ch.alt.iter().map(|&b| (b, 0)).collect();
+        let alt2_st: Vec<(Id, usize)> = ch.alt2.iter().map(|&b| (b, 0)).collect();
+        let copies = [&host_st, &alt_st, &alt2_st];
         let end = self.ops.len();
         // As a step's: a small first command buffer.
         let at = |from: usize| (from..end).find(|&i| matches!(self.ops[i], MOp::Barrier)).unwrap_or(end);
@@ -10755,12 +10898,8 @@ impl MetalPlan<'_> {
         let submit = |k: usize, kvb: &[(Id, Id)]| -> Vec<Id> {
             let pos = pos0 + k;
             let cs = rope_cs(pos);
-            // Pass k reads copy k % 2 of the recurrent states and writes the other.
-            let (si, so) = if k.is_multiple_of(2) {
-                (&host_st, &alt_st)
-            } else {
-                (&alt_st, &host_st)
-            };
+            // Pass k reads copy k % 3 of the recurrent states and writes the next.
+            let (si, so) = (copies[k % 3], copies[(k + 1) % 3]);
             unsafe {
                 let pool = (be.sels.pool_push)();
                 let mut cbs = Vec::with_capacity(parts.len());
@@ -10887,34 +11026,39 @@ impl MetalPlan<'_> {
                 Chain::Stop => stopped = true,
             }
         }
-        if ok && kept % 2 == 1 && !alt_st.is_empty() {
-            // The kept passes' states are in the second copy: back to the host's.
-            ok &= run_concurrent(be, f, std::slice::from_ref(&(0..1)), |e, _| {
-                for ((a, h), &n) in alt_st.iter().zip(&host_st).zip(&self.states) {
-                    e.pipe(ch.copy);
-                    e.buf(a.0, a.1, 0);
-                    e.buf(h.0, h.1, 1);
-                    e.bytes(&(n as u32), 2);
-                    e.dispatch((n.div_ceil(256), 1), 256);
+        if kept % 3 != 0 && !alt_st.is_empty() {
+            // The kept passes' states are in the second or the third copy: back to the host's
+            // (on the device; on the host after a pass failed, or if that copy fails too:
+            // the copies are the device's own buffers, in the host's memory).
+            let from = copies[kept % 3];
+            let copied = ok
+                && run_concurrent(be, f, std::slice::from_ref(&(0..1)), |e, _| {
+                    for ((a, h), &n) in from.iter().zip(&host_st).zip(&self.states) {
+                        e.pipe(ch.copy);
+                        e.buf(a.0, a.1, 0);
+                        e.buf(h.0, h.1, 1);
+                        e.bytes(&(n as u32), 2);
+                        e.dispatch((n.div_ceil(256), 1), 256);
+                    }
+                })
+                .0;
+            if !copied {
+                for (a, st) in from.iter().zip(states.iter_mut()) {
+                    // SAFETY: no pass is in flight; the copy holds `st.len()` floats.
+                    unsafe { super::par_copy(st.as_mut_ptr(), f.contents(a.0).add(a.1) as *const f32, st.len()) };
                 }
-            })
-            .0;
+            }
         }
         if !ok {
             // A pass of the chain failed. The passes before it are kept: their tokens went to
             // `on` and their rows to the host caches, which hold nothing of the failed pass
-            // nor of the one queued after it; the device copies count as written from there.
-            // The recurrent states are another matter: the passes alternate between two
-            // copies of them, the failed pass wrote a part of one and the pass after it read
-            // that and wrote over the other, so neither is the kept passes' any more.
+            // nor of the one queued after it; the device copies count as written from there,
+            // and the recurrent states are the kept passes' (above). The caller's loop goes on
+            // from the last token given, in one-token steps; with none given the chain did
+            // not happen.
             for m in ms.kv.iter_mut() {
                 m.synced = m.synced.min(pos0 + kept);
             }
-            if !alt_st.is_empty() {
-                crate::gpu::pass_lost("left the recurrent states of a conversation between two positions (a chain of decode passes)");
-            }
-            // The caller's loop goes on from the last token given, in one-token steps; with
-            // none given the chain did not happen.
             if kept == 0 {
                 return None;
             }
@@ -11238,7 +11382,7 @@ mod tests {
                     .map(|(&a, &b)| a as f64 * b as f64)
                     .sum::<f64>()
             };
-            let mut st = be.staging.lock().unwrap();
+            let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
             let st = &mut *st;
             assert!(be.ensure_staging(st, n_in * 4, n_out * 4));
             let variants: Vec<(usize, usize)> = if fmt.specialized() { MV_VARIANTS.to_vec() } else { vec![(2, 4)] };
@@ -11467,7 +11611,7 @@ mod tests {
                 let (sx, sy) = (n_in + 16, n_out + 3);
                 let x: Vec<f32> = (0..ntok_max * sx).map(|_| lcg(&mut seed) * 4.0).collect();
                 let y0: Vec<f32> = (0..ntok_max * sy).map(|_| lcg(&mut seed)).collect();
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, ntok_max * sx * 4, ntok_max * sy * 4));
                 let ks_list: Vec<usize> = if fmt.specialized() { vec![1, 2, 4] } else { vec![4] };
@@ -11634,7 +11778,7 @@ mod tests {
                 };
                 // x: lo (n_in) at 0, xn (n_out) at 1024 floats; y: the gate (n_out) at 0, the
                 // three ops' output (n) at 4096 floats, the fused kernel's at 8192.
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, 4096 * 4, 12288 * 4));
                 let lo: Vec<f32> = (0..n_in).map(|_| lcg(&mut seed) * 6.0).collect();
@@ -12386,7 +12530,7 @@ mod tests {
                 let (sx, sy) = (n_in + 16, n_out + 3);
                 let x: Vec<f32> = (0..ntok.next_multiple_of(8) * sx).map(|_| lcg(&mut seed)).collect();
                 let y0: Vec<f32> = (0..ntok * sy).map(|_| lcg(&mut seed)).collect();
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, x.len() * 4, ntok * sy * 4));
                 let tt = if ntok <= 8 { 8 } else { 16 };
@@ -12492,7 +12636,7 @@ mod tests {
                 let (sx, sy) = (n_in + 16, n_out + 3);
                 let x: Vec<f32> = (0..ALL * sx).map(|_| lcg(&mut seed)).collect();
                 let y0: Vec<f32> = (0..ALL * sy).map(|_| lcg(&mut seed)).collect();
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, x.len() * 4, y0.len() * 4));
                 for mode in [MvMode::Store, MvMode::Add, MvMode::SiluPair, MvMode::GeluPair, MvMode::AddGated] {
@@ -12600,7 +12744,7 @@ mod tests {
                 }
                 let wb = be.wrap(big.as_ptr(), big.len()).unwrap();
                 let sbuf = be.wrap(bigs.as_ptr(), bigs.len()).unwrap();
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, 16 * n_in * 4, 16 * n_out * 4));
                 let wt = |c: usize| MvWeight {
@@ -12776,7 +12920,7 @@ mod tests {
                     },
                     gk,
                 };
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, 16 * n_in * 4, 16 * n_out * 4));
                 let reps = 32;
@@ -12958,7 +13102,7 @@ mod tests {
                     .collect();
                 let wb = be.wrap(big.as_ptr(), big.len()).unwrap();
                 let sbuf = be.wrap(bigs.as_ptr(), bigs.len()).unwrap();
-                let mut st = be.staging.lock().unwrap();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
                 let st = &mut *st;
                 assert!(be.ensure_staging(st, n_in * 4, n_out * 4));
                 unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), be.contents(st.x) as *mut f32, n_in) };

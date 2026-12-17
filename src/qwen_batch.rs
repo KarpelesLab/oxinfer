@@ -306,6 +306,10 @@ impl QwenModel<'_> {
             usize,
             bool,
         );
+        // (Where the plan writes the new recurrent states beside the old ones: each row's
+        // second set, [`crate::gpu::decode::DecodePlan::step_rows_aside`].)
+        let aside = plan.steps_aside() && sess.iter().any(|s| s.gdn.iter().any(Option::is_some));
+        let mut spares: Vec<Vec<&mut [f32]>> = Vec::new();
         let mut parts: Vec<Part> = sess
             .iter_mut()
             .map(|s| {
@@ -315,15 +319,20 @@ impl QwenModel<'_> {
                     gpu,
                     pos,
                     gpu_states_kept,
+                    states_spare: spare,
                     ..
                 } = &mut **s;
                 // The recurrent states in the plan's order, as a one-token step passes them.
                 // (As the device takes them: a card that kept them from the last step has them.)
-                let states = gdn
+                let states: Vec<&mut [f32]> = gdn
                     .iter_mut()
                     .flatten()
                     .flat_map(|g| [g.s.device_mut(), g.conv.device_mut()])
                     .collect();
+                if aside {
+                    let sizes: Vec<usize> = states.iter().map(|s| s.len()).collect();
+                    spares.push(spare.slices(&sizes));
+                }
                 (gpu, kv.iter_mut().flatten().collect(), states, *pos, *gpu_states_kept)
             })
             .collect();
@@ -343,9 +352,25 @@ impl QwenModel<'_> {
                 states_lazy: true,
             })
             .collect();
-        let ok = plan.step_rows(&mut rows, &mut hidden, Some(&mut logits));
+        let ok = if aside {
+            plan.step_rows_aside(&mut rows, &mut spares, &mut hidden, Some(&mut logits))
+        } else {
+            plan.step_rows(&mut rows, &mut hidden, Some(&mut logits))
+        };
         drop(rows);
         drop(parts);
+        drop(spares);
+        if ok && aside {
+            for s in sess.iter_mut() {
+                let QwenSession {
+                    gdn, states_spare: spare, ..
+                } = &mut **s;
+                for (i, g) in gdn.iter_mut().flatten().enumerate() {
+                    spare.swap(2 * i, &mut g.s);
+                    spare.swap(2 * i + 1, &mut g.conv);
+                }
+            }
+        }
         if !ok {
             if crate::batch::trace() {
                 eprintln!("batch: the device plan did not take {b} rows: one after the other");

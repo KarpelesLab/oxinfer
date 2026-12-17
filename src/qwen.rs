@@ -686,6 +686,9 @@ pub struct QwenSession {
     /// The recurrent states are as the last GPU step left them (see
     /// [`crate::gpu::decode::Step::states_kept`]); every CPU write clears it.
     pub(crate) gpu_states_kept: bool,
+    /// The second set of buffers for the recurrent states, where a device step writes the new
+    /// ones beside the old ([`crate::gpu::decode::DecodePlan::step_aside`]).
+    pub(crate) states_spare: crate::gpu::decode::SpareStates,
     /// Runtime interventions ([`crate::intervene`]).
     pub iv: crate::intervene::State,
     /// Layers whose output (the residual stream after the layer, before the final norm, as
@@ -769,7 +772,7 @@ impl QwenSession {
             .map(|s| s.capacity() * 4)
             .sum();
         let spare: usize = self.spare.iter().map(|s| s.capacity() * 4).sum();
-        kv + gdn + rec + snap + spare + self.gpu.bytes()
+        kv + gdn + rec + snap + spare + self.states_spare.bytes() + self.gpu.bytes()
     }
 }
 
@@ -828,12 +831,22 @@ impl QwenSession {
                 .zip(states.iter_mut())
                 .map(|(s, d)| (s.as_ptr() as usize, d.as_mut_ptr() as usize, s.len()))
                 .collect();
-            crate::pool::run(jobs.len(), &|i| {
-                let (s, d, n) = jobs[i];
-                // SAFETY: each job copies one snapshot into its own state, of the same length.
-                unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
-            });
-            if !r.plan.replay_recurrent(gpu, &mut states, pos - r.start) {
+            let put = || {
+                crate::pool::run(jobs.len(), &|i| {
+                    let (s, d, n) = jobs[i];
+                    // SAFETY: each job copies one snapshot into its own state, of the same length.
+                    unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
+                });
+            };
+            put();
+            let mut ok = r.plan.replay_recurrent(gpu, &mut states, pos - r.start);
+            if !ok && !on_device {
+                // With the host's copy of the states from before the pass: put back, and the
+                // replay again, once, which is then the replay that did not fail.
+                put();
+                ok = r.plan.replay_recurrent(gpu, &mut states, pos - r.start);
+            }
+            if !ok {
                 // (The states are the pass's first, with a part of the kept tokens' rule
                 // applied or none: no position's. Not an error a caller may go on from.)
                 crate::gpu::pass_lost(
@@ -1051,9 +1064,15 @@ impl QwenSession {
     /// request ends there rather than go on from them ([`crate::gpu::pass_lost`]: the client
     /// gets an error it can send again, and the conversation starts over). Attention-only
     /// sessions need nothing: their caches were cut back.
-    pub(crate) fn gpu_pass_failed(&mut self) {
-        if !self.gpu.take_failed() || (self.gdn.iter().all(Option::is_none) && self.exp.is_none()) {
-            return;
+    ///
+    /// True when the device had started on the pass and the session is as before it: the
+    /// caller may run the pass again on the device, which is then the pass that did not fail.
+    pub(crate) fn gpu_pass_failed(&mut self) -> bool {
+        if !self.gpu.take_failed() {
+            return false;
+        }
+        if self.gdn.iter().all(Option::is_none) && self.exp.is_none() {
+            return true;
         }
         self.gpu_states_kept = false;
         self.gpu_rec = None;
@@ -1061,14 +1080,14 @@ impl QwenSession {
         if let Some(cp) = self.checkpoints.iter().find(|c| c.pos == pos).cloned()
             && self.put_states(&cp)
         {
-            return;
+            return true;
         }
         if pos == 0 && self.exp.is_none() {
             // (The start of a conversation: states of zeros, as a new session's.)
             for s in self.recurrent_states() {
                 s.fill(0.0);
             }
-            return;
+            return true;
         }
         crate::gpu::pass_lost("left the recurrent states of a conversation (Gated DeltaNet) between two positions");
     }
@@ -1889,6 +1908,7 @@ impl<'a> QwenModel<'a> {
             pos: 0,
             gpu: Default::default(),
             gpu_states_kept: false,
+            states_spare: Default::default(),
             iv: Default::default(),
             capture: Vec::new(),
             captured: Vec::new(),
@@ -1942,6 +1962,8 @@ impl<'a> QwenModel<'a> {
             pos,
             gpu: _,
             gpu_states_kept,
+            // (The second set of state buffers stays: a step writes all of it.)
+            states_spare: _,
             iv,
             capture,
             captured,
@@ -2659,24 +2681,39 @@ impl<'a> QwenModel<'a> {
             .flatten()
             .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
             .collect();
-        let ok = plan.step(
-            &mut sess.gpu,
-            crate::gpu::decode::Step {
-                pos: sess.pos,
-                t: 1,
-                rope_cs: &cs,
-                x: &x,
-                x2: &[],
-                kv: &mut kv,
-                states: &mut states,
-                hidden: &mut hidden,
-                logits: logits.as_deref_mut(),
-                params: data.zip(ivc.as_ref()).map(|(d, c)| (&hot[..], &d.cold[..], c.id())),
-                capture: None,
-                scratch: false,
-                states_kept: kept,
-            },
-        );
+        let step = crate::gpu::decode::Step {
+            pos: sess.pos,
+            t: 1,
+            rope_cs: &cs,
+            x: &x,
+            x2: &[],
+            kv: &mut kv,
+            states: &mut states,
+            hidden: &mut hidden,
+            logits: logits.as_deref_mut(),
+            params: data.zip(ivc.as_ref()).map(|(d, c)| (&hot[..], &d.cold[..], c.id())),
+            capture: None,
+            scratch: false,
+            states_kept: kept,
+        };
+        // Where the plan can, the new recurrent states are written beside the old ones, so
+        // that a step the device fails runs again from states that are whole; the two sets
+        // then change places (no copy).
+        let aside = plan.steps_aside();
+        let ok = if aside {
+            let sizes: Vec<usize> = step.states.iter().map(|s| s.len()).collect();
+            let mut spare = sess.states_spare.slices(&sizes);
+            plan.step_aside(&mut sess.gpu, step, &mut spare)
+        } else {
+            plan.step(&mut sess.gpu, step)
+        };
+        drop(states);
+        if ok && aside {
+            for (i, g) in sess.gdn.iter_mut().flatten().enumerate() {
+                sess.states_spare.swap(2 * i, &mut g.s);
+                sess.states_spare.swap(2 * i + 1, &mut g.conv);
+            }
+        }
         sess.gpu_states_kept = ok;
         if !ok {
             sess.gpu_pass_failed();
@@ -2774,8 +2811,38 @@ impl<'a> QwenModel<'a> {
         captured.clear();
         captured.resize(t * nc * h, 0.0);
         let mut c = 0;
+        // (Whether the chunk is being run a second time.)
+        let mut again = false;
+        // Where a pass can fail part of the way (Metal: a command buffer in error), the
+        // recurrent states from before each chunk, which the device updates in place: a
+        // copy a chunk (19 MB for Qwen3.5-0.8B, 149 MB for Qwen3.8-27B, in parallel: under
+        // 1% of the chunk's own time), so that a prompt pass in a conversation the session
+        // holds, which has no checkpoint of its first position, runs again too.
+        let fallible = cfg!(all(
+            feature = "gpu",
+            any(target_os = "macos", target_os = "ios"),
+            target_arch = "aarch64"
+        )) && crate::gpu::decode::states_aside();
+        let mut before: Vec<Vec<f32>> = Vec::new();
         while c < t {
             let m = n.min(t - c);
+            if fallible && !again && sess.exp.is_none() {
+                let src: Vec<&[f32]> = sess.gdn.iter().flatten().flat_map(|g| [&g.s[..], &g.conv[..]]).collect();
+                before.resize_with(src.len(), Vec::new);
+                for (d, s) in before.iter_mut().zip(&src) {
+                    d.resize(s.len(), 0.0);
+                }
+                let jobs: Vec<(usize, usize, usize)> = src
+                    .iter()
+                    .zip(before.iter_mut())
+                    .map(|(s, d)| (s.as_ptr() as usize, d.as_mut_ptr() as usize, s.len()))
+                    .collect();
+                crate::pool::run(jobs.len(), &|i| {
+                    let (s, d, n) = jobs[i];
+                    // SAFETY: each job copies one state into its own buffer of that length.
+                    unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
+                });
+            }
             let (cos, sin) = self.rope_cs(&sess.spans, sess.pos, m);
             let mut cs = Vec::with_capacity(2 * m * half);
             for j in 0..m {
@@ -2816,9 +2883,40 @@ impl<'a> QwenModel<'a> {
                 if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                     eprintln!("[gpu prefill step failed at {}]", sess.pos);
                 }
-                sess.gpu_pass_failed();
+                // A chunk the device failed part of the way, with the states put back (a
+                // checkpoint of the position, or the start of the conversation; else the
+                // request ends): again on the device, once, which is the chunk that did not
+                // fail, bit for bit. The host's pass of it rounds otherwise, and a reply
+                // read from the two would show that the device had failed
+                // (`tests/metal_families.rs`); failing a second time, the request ends.
+                let back = if before.is_empty() {
+                    sess.gpu_pass_failed()
+                } else {
+                    let failed = sess.gpu.take_failed();
+                    if failed {
+                        for (d, s) in sess
+                            .gdn
+                            .iter_mut()
+                            .flatten()
+                            .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
+                            .zip(&before)
+                        {
+                            d.copy_from_slice(s);
+                        }
+                        sess.gpu_rec = None;
+                    }
+                    failed
+                };
+                if back {
+                    if !again {
+                        again = true;
+                        continue;
+                    }
+                    crate::gpu::pass_lost("a prompt pass failed a second time when run again (the session is as before it)");
+                }
                 break;
             }
+            again = false;
             sess.pos += m;
             c += m;
         }
@@ -2998,16 +3096,20 @@ impl<'a> QwenModel<'a> {
             });
         }
         let kept = sess.gpu_states_kept;
-        let mut kv: Vec<&mut LayerCache> = sess.kv.iter_mut().flatten().collect();
-        let mut states: Vec<&mut [f32]> = sess
-            .gdn
-            .iter_mut()
-            .flatten()
-            .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
-            .collect();
-        let ok = plan.step(
-            &mut sess.gpu,
-            crate::gpu::decode::Step {
+        // (One token, a round without drafts: the new states beside the old ones where the
+        // plan can, as a plain step, `Self::gpu_step_with`.)
+        let aside = t == 1 && plan.steps_aside();
+        // (Whether the pass is being run a second time.)
+        let mut again = false;
+        loop {
+            let mut kv: Vec<&mut LayerCache> = sess.kv.iter_mut().flatten().collect();
+            let mut states: Vec<&mut [f32]> = sess
+                .gdn
+                .iter_mut()
+                .flatten()
+                .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
+                .collect();
+            let step = crate::gpu::decode::Step {
                 pos: sess.pos,
                 t,
                 rope_cs: &cs,
@@ -3020,11 +3122,27 @@ impl<'a> QwenModel<'a> {
                 params: None,
                 capture: (!cap.is_empty()).then_some(&mut captured[..]),
                 scratch: false,
-                states_kept: kept,
-            },
-        );
-        sess.gpu_states_kept = ok;
-        if !ok {
+                states_kept: kept && !again,
+            };
+            let ok = if aside {
+                let sizes: Vec<usize> = step.states.iter().map(|s| s.len()).collect();
+                let mut spare = sess.states_spare.slices(&sizes);
+                plan.step_aside(&mut sess.gpu, step, &mut spare)
+            } else {
+                plan.step(&mut sess.gpu, step)
+            };
+            drop(states);
+            drop(kv);
+            sess.gpu_states_kept = ok;
+            if ok {
+                if aside {
+                    for (i, g) in sess.gdn.iter_mut().flatten().enumerate() {
+                        sess.states_spare.swap(2 * i, &mut g.s);
+                        sess.states_spare.swap(2 * i + 1, &mut g.conv);
+                    }
+                }
+                break;
+            }
             if std::env::var_os("OXINFER_METAL_TRACE").is_some() {
                 eprintln!("[multi-token GPU step failed: {t} tokens at {}]", sess.pos);
             }
@@ -3035,15 +3153,27 @@ impl<'a> QwenModel<'a> {
                 .flatten()
                 .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
                 .collect();
-            if t > 1 && !snap.is_empty() && snap.len() == dst.len() && snap.iter().zip(&dst).all(|(a, b)| a.len() == b.len()) {
-                if sess.gpu.take_failed() {
+            let back = if t > 1 && !snap.is_empty() && snap.len() == dst.len() && snap.iter().zip(&dst).all(|(a, b)| a.len() == b.len()) {
+                let failed = sess.gpu.take_failed();
+                if failed {
                     for (d, s) in dst.into_iter().zip(&snap) {
                         d.copy_from_slice(s);
                     }
                 }
+                failed
             } else {
                 drop(dst);
-                sess.gpu_pass_failed();
+                sess.gpu_pass_failed()
+            };
+            // With the session as before the pass: again on the device, once, which is the
+            // pass that did not fail, bit for bit; failing a second time the request ends
+            // (what the caller would run in its place rounds otherwise).
+            if back && !again {
+                again = true;
+                continue;
+            }
+            if back {
+                crate::gpu::pass_lost("a verification pass failed a second time when run again (the session is as before it)");
             }
             return None;
         }

@@ -970,11 +970,84 @@ pub trait DecodePlan: Send + Sync {
     fn step_rows(&self, _rows: &mut [Row], _hidden: &mut [f32], _logits: Option<&mut [f32]>) -> bool {
         false
     }
+    /// Whether the plan runs a one-token step with the new recurrent states written beside
+    /// the old ones ([`Self::step_aside`]): a one-token plan of a graph with recurrent states,
+    /// on a device whose buffers are the host's memory (Metal).
+    fn steps_aside(&self) -> bool {
+        false
+    }
+    /// [`Self::step`] of one token that reads the recurrent states from `s.states` and writes
+    /// the new ones to `spare` (buffers as `s.states`, [`SpareStates`]), so that a step the
+    /// device fails part of the way leaves the states it read as they were: it then runs
+    /// again, once, and is the step that did not fail, bit for bit. True: `spare` holds the
+    /// new states and the caller exchanges the two sets (no copy: a step costs what it cost).
+    /// False: the step did not run (`s.states` and the host caches are as before; a plan
+    /// that failed twice ends the request, [`crate::gpu::pass_lost`]). Only where
+    /// [`Self::steps_aside`].
+    fn step_aside(&self, _slot: &mut Slot, _s: Step, _spare: &mut [&mut [f32]]) -> bool {
+        false
+    }
+    /// [`Self::step_rows`] with each row's new recurrent states written to its `spares` entry
+    /// (as [`Self::step_aside`]; the caller exchanges each row's sets after a step that
+    /// returned true). A step the device fails runs again, once; failing again it returns
+    /// false with every row as it was, and the caller steps each row alone. Only where
+    /// [`Self::steps_aside`] of the one-token plan.
+    fn step_rows_aside(
+        &self,
+        _rows: &mut [Row],
+        _spares: &mut [Vec<&mut [f32]>],
+        _hidden: &mut [f32],
+        _logits: Option<&mut [f32]>,
+    ) -> bool {
+        false
+    }
     /// [`Self::step_rows`] of a graph with captured values ([`Graph::capture`]), which come back
     /// too: `[rows, n]` in `capture`, each row's as a one-token step's [`Step::capture`] (Qwen4's
     /// residual streams, which its MTP head reads). False (nothing changed) when the plan cannot.
     fn step_rows_capture(&self, _rows: &mut [Row], _hidden: &mut [f32], _logits: Option<&mut [f32]>, _capture: &mut [f32]) -> bool {
         false
+    }
+}
+
+/// Whether a pass on a device whose command buffers can fail part of the way (Metal) keeps
+/// the recurrent states from before it, to run again: one-token steps and rows write the new
+/// states beside the old ones ([`DecodePlan::step_aside`]) and a prompt pass copies them
+/// before each chunk. `OXINFER_METAL_STATES_ASIDE=0`: in place and without the copy, as
+/// before (a failed step then ends the request).
+pub fn states_aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_METAL_STATES_ASIDE").map_or(true, |v| v != "0"))
+}
+
+/// A session's second set of buffers for its recurrent states ([`DecodePlan::step_aside`]):
+/// a step writes the new states there and the session exchanges the two sets, so the states a
+/// failed step read are still whole. Made at the first such step (as much memory again as the
+/// states: 19 MB a session for Qwen3.5-0.8B, 149 MB for Qwen3.8-27B); a session's copy starts
+/// without them.
+#[derive(Default)]
+pub struct SpareStates(Vec<crate::quant::PageVec<f32>>);
+
+impl Clone for SpareStates {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl SpareStates {
+    /// The buffers, one per state of `sizes` (made, or made again when the sizes changed).
+    pub fn slices(&mut self, sizes: &[usize]) -> Vec<&mut [f32]> {
+        if self.0.len() != sizes.len() || self.0.iter().zip(sizes).any(|(b, &n)| b.len() != n) {
+            self.0 = sizes.iter().map(|&n| crate::quant::PageVec::zeroed(n)).collect();
+        }
+        self.0.iter_mut().map(|b| &mut b[..]).collect()
+    }
+    /// Bytes of host memory the buffers hold.
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|b| b.len() * 4).sum()
+    }
+    /// Exchanges buffer `i` with the session's state `with` (after a step that wrote it).
+    pub fn swap(&mut self, i: usize, with: &mut crate::quant::PageVec<f32>) {
+        std::mem::swap(&mut self.0[i], with);
     }
 }
 

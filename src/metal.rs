@@ -3674,7 +3674,7 @@ impl MetalBackend {
     fn flash_attention(&self, q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, out: &mut [f32]) -> bool {
         let d = heads * dh;
         let tqp = tq.next_multiple_of(32);
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         let ok = self.grow(&mut st.aq, tqp * d * 4)
             && self.grow(&mut st.ak, tk * d * 4)
@@ -3745,7 +3745,7 @@ impl MetalBackend {
             return false;
         };
         let (rh_n, rw_n) = ((2 * gh - 1) * 64, (2 * gw - 1) * 64);
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         let ok = self.grow(&mut st.aq, n * 3 * d * 4)
             && self.grow(&mut st.ak, n * (gh + gw) * 4)
@@ -3835,7 +3835,7 @@ impl MetalBackend {
         let d = heads * 128;
         let (tqp, tkp) = (tq.next_multiple_of(64), tk.next_multiple_of(64));
         let w = if half { 2 } else { 4 };
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         let ok = self.grow(&mut st.aq, tqp * d * w)
             && self.grow(&mut st.ak, tkp * d * w)
@@ -4247,7 +4247,7 @@ impl MetalBackend {
             plan.push(self.mma_pipe(&j.w, mw.offsets.is_some(), j.n_out, n_in, tile)?);
             y_total += rows * j.n_out;
         }
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         if !self.ensure_staging(st, rows * n_in * 4, y_total * 4)
             || !self.grow(&mut st.xh, rows * n_in * 2)
@@ -4680,7 +4680,7 @@ impl Backend for MetalBackend {
             return false; // no affine convolution kernel
         }
         let t_pad = t.div_ceil(TILE) * TILE;
-        let mut st = self.staging.lock().unwrap();
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         if !self.ensure_staging(&mut st, npx * g.cin * 4, t_pad * job.n_out * 4) {
             return false;
         }
@@ -4892,7 +4892,7 @@ impl Backend for MetalBackend {
                 tk.next_multiple_of(64),
                 tq.next_multiple_of(64),
             );
-            let mut st = self.staging.lock().unwrap();
+            let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
             let st = &mut *st;
             let ok = self.grow(&mut st.aq, heads * tqp * dhp * 4)
                 && self.grow(&mut st.ak, heads * tkp * dhp * 4)
@@ -5395,7 +5395,7 @@ impl Backend for MetalBackend {
                     slots[ti * k + j] = [i as u32, w.to_bits()];
                 }
             }
-            let mut st = self.staging.lock().unwrap();
+            let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
             let st = &mut *st;
             let pad = rows + 128;
             let ok = self.ensure_staging(st, (t + 1) * h * 4, t * h * 4)
@@ -5568,7 +5568,7 @@ impl Backend for MetalBackend {
                 }
                 y_total += t_pad * j.n_out;
             }
-            let mut st = self.staging.lock().unwrap();
+            let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
             if !self.ensure_staging(&mut st, t_pad * n_in * 4, y_total * 4) {
                 return false;
             }
