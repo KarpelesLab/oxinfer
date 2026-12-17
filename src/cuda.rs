@@ -328,6 +328,19 @@ pub fn kv_room_counts() -> (u64, u64) {
     decode::kv_room_counts()
 }
 
+/// How many steps found no memory for their session's device copy of its KV caches, in this
+/// process: each ran on the CPU (tests and measurements: on a card that requests share, none
+/// should while another request runs).
+pub fn kv_copy_failures() -> u64 {
+    decode::kv_copy_failures()
+}
+
+/// A card with `bytes` for its sessions' KV copies in all, from now on (None: the card's own
+/// memory), as `OXINFER_CUDA_KV_BUDGET` and whatever it says (tests).
+pub fn set_kv_budget(bytes: Option<usize>) {
+    decode::set_kv_budget(bytes);
+}
+
 /// The bytes of every session's device copy of its KV caches now (tests).
 pub fn kv_copies_bytes() -> usize {
     decode::kv_copies_bytes()

@@ -1528,6 +1528,11 @@ static KV_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `OXINFER_CUDA_KV_BUDGET=BYTES` (tests): a card with that much for its sessions' KV copies
 /// in all; `Nx`: N times the first copy made (no limit until one was).
 fn kv_budget() -> Option<usize> {
+    match KV_BUDGET_SET.load(Ordering::Relaxed) {
+        usize::MAX => {}
+        0 => return None,
+        b => return Some(b),
+    }
     static B: std::sync::OnceLock<Option<(f64, bool)>> = std::sync::OnceLock::new();
     let (n, first) = (*B.get_or_init(|| {
         let v = std::env::var("OXINFER_CUDA_KV_BUDGET").ok()?;
@@ -1543,6 +1548,24 @@ fn kv_budget() -> Option<usize> {
         0 => None,
         f => Some((n * f as f64) as usize),
     }
+}
+
+/// [`set_kv_budget`]'s (`usize::MAX`: not set, the environment's).
+static KV_BUDGET_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Sets what `OXINFER_CUDA_KV_BUDGET` stands for, in bytes, from now on (None: no limit but
+/// the card's), whatever the environment says.
+pub(super) fn set_kv_budget(bytes: Option<usize>) {
+    KV_BUDGET_SET.store(bytes.map_or(0, |b| b.clamp(1, usize::MAX - 1)), Ordering::Relaxed);
+}
+
+/// The steps that found no memory for their session's KV copy and were left to the CPU.
+static KV_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// How many steps found no memory for their session's KV copy, in this process: each was
+/// left to the CPU.
+pub(super) fn kv_copy_failures() -> u64 {
+    KV_FAILED.load(Ordering::Relaxed)
 }
 
 /// How many times a session's device copy of its KV caches was freed to make room for
@@ -3582,6 +3605,7 @@ impl CudaPlan<'_> {
                 arena = alloc(bytes);
             }
             let Some(arena) = arena else {
+                KV_FAILED.fetch_add(1, Ordering::Relaxed);
                 debug(&format!("no VRAM for the KV caches ({} MB)", bytes >> 20));
                 return false;
             };
@@ -6340,6 +6364,10 @@ impl CudaPlan<'_> {
             .map(|&(n, hd)| (least * n * hd * 4).next_multiple_of(256))
             .sum::<usize>();
         let cu = &self.be.cu;
+        // What the request's other slots gave up while it waits ([`crate::gpu::decode::beside`]):
+        // their next passes make those copies again, so the wait is for that room too
+        // (waiting for this copy alone, a round's target and draft took each other's in turn).
+        let beside = std::cell::Cell::new(0usize);
         // (The old copy is held until the new one has its rows: both at once.)
         let fits = || {
             let free = match kv_budget() {
@@ -6350,7 +6378,7 @@ impl CudaPlan<'_> {
                     super::usable_free(free, all)
                 }
             };
-            free >= bytes + KV_MARGIN
+            free >= bytes + beside.get() + KV_MARGIN
         };
         while !fits() {
             if crate::gpu::decode::make_room() {
@@ -6362,6 +6390,13 @@ impl CudaPlan<'_> {
             if let Some(m) = ms.as_deref_mut()
                 && m.release_kv() > 0
             {
+                continue;
+            }
+            // A request that waits holds no copy: not its other sessions' either (a drafted
+            // request's target and draft).
+            let more = crate::gpu::decode::release_beside();
+            if more > 0 {
+                beside.set(beside.get() + more);
                 continue;
             }
             KV_WAITS.fetch_add(1, Ordering::Relaxed);

@@ -92,6 +92,12 @@ pub trait Target: TextLm {
     fn lm_head(&self) -> Option<&Lin<'_>> {
         None
     }
+    /// The session's slot of GPU decoding, where it holds a device copy of its KV caches that
+    /// may be freed between two passes ([`crate::gpu::decode::Slot::release_kv`]: Qwen and
+    /// Gemma). A decoder's draft passes run [`crate::gpu::decode::beside`] it.
+    fn device_kv_slot<'s>(&self, _sess: &'s mut Self::Sess) -> Option<&'s mut crate::gpu::decode::Slot> {
+        None
+    }
     /// The rows of the LM head matrix for `tokens` (`[tokens.len(), hidden]`, so that a logit is
     /// the row's dot product with a final-normed state); false, with `out` untouched, when the
     /// target cannot read single rows (the caller then runs the whole head).
@@ -4033,9 +4039,50 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
         &mut self.dsess
     }
 
+    /// Frees the copies of KV caches the decoder's sessions hold in a device's own memory:
+    /// the target's and the draft's (its context and block plans each have one). The host
+    /// holds the caches, and the next pass of each copies them up again. True when it held
+    /// any. ([`crate::engine::Engine::release_kv_copy`]: an idle session's.)
+    pub fn release_kv_copies(&mut self) -> bool {
+        let target = self.model.device_kv_slot(&mut self.sess).map_or(0, |s| s.release_kv());
+        target + self.dsess.gpu_ctx.release_kv() + self.dsess.gpu_block.release_kv() > 0
+    }
+
+    /// Runs `pass`, passes on the target's session alone (a verification, a prompt's chunk, a
+    /// plain turn's steps), [`crate::gpu::decode::beside`] the draft's slots: a pass that
+    /// waits for room in the device's memory then holds none of the request's copies.
+    pub fn beside_draft<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
+        let mut ctx = std::mem::take(&mut self.dsess.gpu_ctx);
+        let mut block = std::mem::take(&mut self.dsess.gpu_block);
+        let r = crate::gpu::decode::beside(&mut [&mut ctx, &mut block], || pass(self));
+        (self.dsess.gpu_ctx, self.dsess.gpu_block) = (ctx, block);
+        r
+    }
+
+    /// [`Self::beside_draft`] for passes on the draft's session alone, beside the target's slot.
+    fn beside_target<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(mut slot) = self.model.device_kv_slot(&mut self.sess).map(std::mem::take) else {
+            return pass(self);
+        };
+        let r = crate::gpu::decode::beside(&mut [&mut slot], || pass(self));
+        if let Some(at) = self.model.device_kv_slot(&mut self.sess) {
+            *at = slot;
+        }
+        r
+    }
+
     /// Adds the pending features to the draft's context, at most [`Self::FLUSH`] positions per
     /// pass.
     fn flush(&mut self) {
+        if self.pending.1 == 0 {
+            self.pending.0.clear();
+            return;
+        }
+        self.beside_target(Self::flush_passes);
+    }
+
+    /// [`Self::flush`]'s passes.
+    fn flush_passes(&mut self) {
         let (feats, n) = std::mem::take(&mut self.pending);
         if let Some(nf) = feats.len().checked_div(n) {
             for c in feats.chunks(Self::FLUSH * nf) {
@@ -4056,16 +4103,17 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
         self.flush();
         let mut feats = Vec::new();
         let t0 = crate::clock::Instant::now();
-        let hs = self
-            .model
-            .prefill_feats(&mut self.sess, tokens, mm, &self.draft.cfg.target_layers, &mut feats);
+        let hs = self.beside_draft(|d| {
+            d.model
+                .prefill_feats(&mut d.sess, tokens, mm, &d.draft.cfg.target_layers, &mut feats)
+        });
         let t1 = t0.elapsed().as_secs_f64();
         // Inkling-2's drafter on the accelerator (made once, after the target's first pass made
         // its device state: the head product runs there), so that the context goes in there.
         if let Some(d) = &self.draft.ink {
             d.warm(self.model);
         }
-        self.draft.inject(&mut self.dsess, &feats, tokens.len());
+        self.beside_target(|d| d.draft.inject(&mut d.dsess, &feats, tokens.len()));
         if std::env::var_os("OXINFER_DEBUG_DRAFT").is_some() {
             eprintln!(
                 "[draft: prefill {} tokens: target {:.1} ms, draft context {:.1} ms]",
@@ -4201,7 +4249,8 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
             catch_up = (self.pending.1, 0.0);
             self.flush();
             catch_up.1 = t.elapsed().as_secs_f64();
-            draft.propose(model, &mut self.dsess, next, k, self.opts.p_min, self.opts.conf_min, sampler)
+            let (p_min, conf_min) = (self.opts.p_min, self.opts.conf_min);
+            self.beside_target(|d| draft.propose(model, &mut d.dsess, next, k, p_min, conf_min, sampler))
         } else {
             Proposal::default()
         };
@@ -4221,7 +4270,8 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
         seq.extend_from_slice(drafts);
         let check = std::env::var_os("OXINFER_CHECK_SPEC").is_some().then(|| self.sess.clone());
         let mut feats = Vec::new();
-        let logits = model.forward_verify(&mut self.sess, &seq, &draft.cfg.target_layers, &mut feats, self.opts.fast_verify);
+        let fast = self.opts.fast_verify;
+        let logits = self.beside_draft(|d| model.forward_verify(&mut d.sess, &seq, &draft.cfg.target_layers, &mut feats, fast));
         let verify_secs = t_round.elapsed().as_secs_f64() - draft_secs;
         if let Some(mut s1) = check {
             // Debug: the batched verification must match one-token forwards exactly.

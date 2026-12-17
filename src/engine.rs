@@ -2132,9 +2132,10 @@ impl Lm {
         match self {
             Lm::Gemma { sess, .. } => sess.gpu_slot().release_kv() > 0,
             Lm::Qwen { sess, .. } => sess.gpu.release_kv() > 0,
-            Lm::QwenMtp { dec } => dec.sess.gpu.release_kv() > 0,
-            Lm::QwenDspark { dec } => dec.sess.gpu.release_kv() > 0,
-            Lm::GemmaDspark { dec } => dec.sess.gpu_slot().release_kv() > 0,
+            // (A decoder's draft has copies of its own: they go too.)
+            Lm::QwenMtp { dec } => dec.release_kv_copies(),
+            Lm::QwenDspark { dec } => dec.release_kv_copies(),
+            Lm::GemmaDspark { dec } => dec.release_kv_copies(),
             _ => false,
         }
     }
@@ -2330,7 +2331,8 @@ fn dspark_then_plain<M: crate::dspark::Target>(
     let at = dec.plain_turn();
     let toks = d.tokens.clone();
     let n = toks.len();
-    let rest = generate::decode_from(dec.model(), &mut dec.sess, toks, generate::Start::Run(last), sampler, stop, max, cb);
+    let rest =
+        dec.beside_draft(|dec| generate::decode_from(dec.model(), &mut dec.sess, toks, generate::Start::Run(last), sampler, stop, max, cb));
     let fed = dec.model().session_len(&dec.sess) - at;
     dec.end_plain_turn(at, &rest.tokens[n - 1..][..fed]);
     d.then(rest)
@@ -2355,7 +2357,8 @@ fn mtp_then_plain(
     let at = dec.plain_turn(max_cps);
     let toks = d.tokens.clone();
     let n = toks.len();
-    let rest = generate::decode_from(dec.model(), &mut dec.sess, toks, generate::Start::Run(last), sampler, stop, max, cb);
+    let rest =
+        dec.beside_draft(|dec| generate::decode_from(dec.model(), &mut dec.sess, toks, generate::Start::Run(last), sampler, stop, max, cb));
     let fed = dec.sess.pos - at;
     dec.end_plain_turn(at, &rest.tokens[n - 1..][..fed]);
     d.then(rest)
@@ -2381,7 +2384,8 @@ fn dspark_then_plain_cp<M: crate::dspark::CheckpointTarget>(
     let at = dec.plain_turn_checkpointed(max_cps);
     let toks = d.tokens.clone();
     let n = toks.len();
-    let rest = generate::decode_from(dec.model(), &mut dec.sess, toks, generate::Start::Run(last), sampler, stop, max, cb);
+    let rest =
+        dec.beside_draft(|dec| generate::decode_from(dec.model(), &mut dec.sess, toks, generate::Start::Run(last), sampler, stop, max, cb));
     let fed = dec.model().session_len(&dec.sess) - at;
     dec.end_plain_turn(at, &rest.tokens[n - 1..][..fed]);
     d.then(rest)
@@ -5758,7 +5762,7 @@ impl PendingTurn {
                 } else if crate::batch::contended() || !dec.drafting() {
                     // Other requests decoding on the model: plain steps, batched with theirs.
                     let at = dec.plain_turn(cps);
-                    let d = generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb);
+                    let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
                     let fed = dec.sess.pos - at;
                     dec.end_plain_turn(at, &d.tokens[..fed]);
                     d
@@ -5817,7 +5821,7 @@ impl PendingTurn {
                 } else if plain_ok && crate::batch::contended() {
                     // Other requests decoding on the model: plain steps, batched with theirs.
                     let at = dec.plain_turn_checkpointed(cps);
-                    let d = generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb);
+                    let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
                     let fed = dec.sess.pos - at;
                     dec.end_plain_turn(at, &d.tokens[..fed]);
                     d
@@ -5841,7 +5845,7 @@ impl PendingTurn {
                 } else if crate::batch::contended() {
                     // As Qwen's above.
                     let at = dec.plain_turn();
-                    let d = generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb);
+                    let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
                     let fed = dec.sess.pos - at;
                     dec.end_plain_turn(at, &d.tokens[..fed]);
                     d
@@ -5866,7 +5870,7 @@ impl PendingTurn {
                 } else if crate::batch::contended() {
                     // As Qwen's above.
                     let at = dec.plain_turn_checkpointed(cps);
-                    let d = generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb);
+                    let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
                     let fed = dec.sess.pos - at;
                     dec.end_plain_turn(at, &d.tokens[..fed]);
                     d

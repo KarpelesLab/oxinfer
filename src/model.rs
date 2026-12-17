@@ -3018,6 +3018,9 @@ impl Model<'_> {
 /// The target of a DSpark draft ([`crate::dspark`]): Gemma 4 (and Gemma 3) text models. The
 /// features are read on the CPU path (one-token GPU steps do not record them).
 impl crate::dspark::Target for Model<'_> {
+    fn device_kv_slot<'s>(&self, sess: &'s mut Session) -> Option<&'s mut crate::gpu::decode::Slot> {
+        Some(sess.gpu_slot())
+    }
     fn prefill_feats(
         &self,
         sess: &mut Session,

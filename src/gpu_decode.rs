@@ -1019,6 +1019,49 @@ impl Slot {
     }
 }
 
+thread_local! {
+    /// The slots given to [`beside`] on this thread, innermost last.
+    static BESIDE: std::cell::RefCell<Vec<*mut Slot>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `pass`, a pass of this thread's request on one of its slots, with `others` the other
+/// slots the request holds device copies in (a speculative decoder's: the target's session
+/// and its draft's). A pass that must wait for room in the device's memory then lets go of
+/// those copies too ([`release_beside`]), so that a request that waits holds none: requests
+/// that each kept one copy while waiting for the other would otherwise wait for each other,
+/// until one of them went on on the CPU.
+pub fn beside<R>(others: &mut [&mut Slot], pass: impl FnOnce() -> R) -> R {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            BESIDE.with(|b| b.borrow_mut().truncate(self.0));
+        }
+    }
+    let back = Back(BESIDE.with(|b| {
+        let mut b = b.borrow_mut();
+        let n = b.len();
+        b.extend(others.iter_mut().map(|s| std::ptr::from_mut::<Slot>(s)));
+        n
+    }));
+    let r = pass();
+    drop(back);
+    r
+}
+
+/// Frees the device copies of the KV caches in the slots given to [`beside`] on this thread
+/// ([`Slot::release_kv`]): the bytes freed.
+pub fn release_beside() -> usize {
+    BESIDE.with(|b| {
+        b.borrow()
+            .iter()
+            // SAFETY: `beside` holds each slot's exclusive borrow for as long as its pointer
+            // is listed, on this thread, and its pass cannot reach the slot: nothing else
+            // reads or writes it meanwhile.
+            .map(|&p| unsafe { &mut *p }.release_kv())
+            .sum()
+    })
+}
+
 /// [`add_room_hook`].
 pub type RoomHook = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 

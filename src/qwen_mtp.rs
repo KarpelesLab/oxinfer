@@ -1304,10 +1304,43 @@ impl<'m> MtpDecoder<'m> {
         self.flush_logits(false).map(|r| r.0)
     }
 
+    /// Frees the copies of KV caches the decoder's sessions hold in a device's own memory: the
+    /// main model's and the layer's (the host holds the caches; the next pass of each copies
+    /// them up again). True when it held any. ([`crate::engine::Engine::release_kv_copy`].)
+    pub fn release_kv_copies(&mut self) -> bool {
+        self.sess.gpu.release_kv() + self.msess.gpu.release_kv() > 0
+    }
+
+    /// Runs `pass`, passes on the main model's session alone (a verification, a prompt's
+    /// chunk, a plain turn's steps), [`crate::gpu::decode::beside`] the layer's slot: a pass
+    /// that waits for room in the device's memory then holds none of the request's copies.
+    pub fn beside_draft<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
+        let mut slot = std::mem::take(&mut self.msess.gpu);
+        let r = crate::gpu::decode::beside(&mut [&mut slot], || pass(self));
+        self.msess.gpu = slot;
+        r
+    }
+
+    /// [`Self::beside_draft`] for the layer's passes, beside the main session's slot.
+    fn beside_target<R>(&mut self, pass: impl FnOnce(&mut Self) -> R) -> R {
+        let mut slot = std::mem::take(&mut self.sess.gpu);
+        let r = crate::gpu::decode::beside(&mut [&mut slot], || pass(self));
+        self.sess.gpu = slot;
+        r
+    }
+
     /// [`Self::flush`]; a few rows (the accepted tokens of a round) run one after the other on
     /// the layer's device plan when there is one ([`QwenMtp::gpu_row`]), the last with the head's
     /// logits when `want_logits` (None otherwise: the caller computes them).
     fn flush_logits(&mut self, want_logits: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        if self.pend_t.is_empty() {
+            return None;
+        }
+        self.beside_target(|d| d.flush_rows(want_logits))
+    }
+
+    /// [`Self::flush_logits`]'s passes.
+    fn flush_rows(&mut self, want_logits: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let n = self.pend_t.len();
         if n == 0 {
             return None;
@@ -1450,7 +1483,7 @@ impl<'m> MtpDecoder<'m> {
             if let Some(e) = self.sess.exp.as_mut() {
                 e.want_wide = !self.off;
             }
-            let hs = self.model.forward_hidden_mm(&mut self.sess, c, &local);
+            let hs = self.beside_draft(|d| d.model.forward_hidden_mm(&mut d.sess, c, &local));
             if !self.off {
                 self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
                 self.pend_t.extend_from_slice(&c[1..]);
@@ -1528,7 +1561,7 @@ impl<'m> MtpDecoder<'m> {
                 drafts.push(d);
                 if j + 1 < k {
                     let t = crate::clock::Instant::now();
-                    match mtp.gpu_row(model, &mut self.msess, &g, d, true) {
+                    match self.beside_target(|s| mtp.gpu_row(model, &mut s.msess, &g, d, true)) {
                         Some((g2, l2)) => (g, lg) = (g2, l2),
                         None => g = mtp.forward(model, &mut self.msess, &g, &[d]),
                     }
@@ -1553,7 +1586,8 @@ impl<'m> MtpDecoder<'m> {
         };
         // On the GPU when plain decoding runs there (the same arithmetic: greedy output is plain
         // GPU decoding's), else on the CPU.
-        let (hs, logits) = match model.gpu_verify_hidden(&mut self.sess, &seq, self.opts.fast_verify) {
+        let fast = self.opts.fast_verify;
+        let (hs, logits) = match self.beside_draft(|d| model.gpu_verify_hidden(&mut d.sess, &seq, fast)) {
             Some(r) => r,
             None => {
                 let hs = if k > 0 {

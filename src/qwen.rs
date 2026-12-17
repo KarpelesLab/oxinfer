@@ -3756,6 +3756,9 @@ impl QwenModel<'_> {
 }
 
 impl crate::dspark::Target for QwenModel<'_> {
+    fn device_kv_slot<'s>(&self, sess: &'s mut QwenSession) -> Option<&'s mut crate::gpu::decode::Slot> {
+        Some(&mut sess.gpu)
+    }
     fn prefill_feats(
         &self,
         sess: &mut QwenSession,

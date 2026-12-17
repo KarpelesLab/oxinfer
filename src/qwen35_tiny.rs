@@ -254,8 +254,20 @@ pub fn write_mtp_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
 /// target, with its own embeddings and LM head, blocks of 3, reading the streams entering the
 /// target's layers 0 and 1, a Markov head and a confidence head.
 pub fn write_draft(dir: &Path, seed: u64) -> Result<()> {
+    write_draft_of(dir, seed, 16)
+}
+
+/// [`write_draft`] with attention heads of 64 dimensions, which a CUDA device's decode plans
+/// take (heads of 64 to 512): this draft's passes run there, with device copies of its KV
+/// caches.
+pub fn write_draft_device(dir: &Path, seed: u64) -> Result<()> {
+    write_draft_of(dir, seed, 64)
+}
+
+/// [`write_draft`] with heads of `hd` dimensions.
+fn write_draft_of(dir: &Path, seed: u64, hd: usize) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    let (nh, nkv, hd, inter, dh) = (2usize, 1usize, 16usize, 32usize, H / 2);
+    let (nh, nkv, inter, dh) = (2usize, 1usize, 32usize, H / 2);
     let config = json!({
         "architectures": ["Qwen3DSparkModel"], "model_type": "qwen3", "hidden_size": dh,
         "num_hidden_layers": 1, "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd,
