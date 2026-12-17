@@ -7552,10 +7552,13 @@ impl MetalPlan<'_> {
                 e.bytes(&p, 6);
                 e.buf(arena, cs, 7);
                 e.bytes(&[sq, so, 2 * p.half_rot, 0u32], 8);
-                if let Some((kh, vh, _)) = half {
-                    e.buf(arena, kh, 9);
-                    e.buf(arena, vh, 10);
-                }
+                // (Bound also when no half rows are written, `_p[0]` 0: the kernel declares
+                // both, and Metal's validation layer refuses a dispatch with a declared
+                // buffer missing. The arena then, which the kernel does not touch through
+                // them.)
+                let (kh, vh) = half.map_or((0, 0), |h| (h.0, h.1));
+                e.buf(arena, kh, 9);
+                e.buf(arena, vh, 10);
                 e.dispatch(((p.nh + 2 * p.nkv) as usize, t), p.hd as usize);
             }
             MOp::AddNorm {
