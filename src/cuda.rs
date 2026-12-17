@@ -312,18 +312,22 @@ pub(crate) fn is_pinned(cu: &Cu, p: *const c_void) -> bool {
     rc == Some(0)
 }
 
-/// [`crate::gpu::decode::Slot::kv_grows`] for a CUDA decode slot on a discrete card.
+/// [`crate::gpu::decode::Slot::kv_grows`] for a CUDA decode slot. On a unified-memory device
+/// too: a session's copy of its KV caches is an allocation of its own there as well
+/// (`cuMemAlloc` takes system memory: the conversation is held twice), so the room rule is
+/// the same, with the system's memory for the card's.
 pub(crate) fn slot_kv_grows(s: &(dyn std::any::Any + Send + Sync), pos: usize) -> bool {
-    !integrated() && decode::slot_kv_grows(s, pos)
+    decode::slot_kv_grows(s, pos)
 }
 
-/// [`crate::gpu::decode::Slot::release_kv`] for a CUDA decode slot on a discrete card.
+/// [`crate::gpu::decode::Slot::release_kv`] for a CUDA decode slot (a discrete card's memory,
+/// or system memory on a unified-memory device: [`slot_kv_grows`]).
 pub(crate) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usize {
-    if integrated() { 0 } else { decode::slot_release_kv(s) }
+    decode::slot_release_kv(s)
 }
 
 /// How many times a session's device copy of its KV caches was freed to make room for another
-/// session's, and how many steps waited for such room, in this process (a discrete card: tests).
+/// session's, and how many steps waited for such room, in this process (tests).
 pub fn kv_room_counts() -> (u64, u64) {
     decode::kv_room_counts()
 }

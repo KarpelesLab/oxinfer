@@ -42,7 +42,7 @@ pub trait TextLm: Sync {
     /// model whose sessions take room in a device's memory as they grow waits here until
     /// `sess` has it (Inkling-2 on CUDA), or returns true for the step to run alone, in the
     /// request's own turn, where the pass itself may wait (a session whose device copy of
-    /// the KV caches must grow, on a discrete CUDA card). False and nothing by default.
+    /// the KV caches must grow, on CUDA). False and nothing by default.
     fn await_room(&self, _sess: &mut Self::Sess, _tokens: usize) -> bool {
         false
     }

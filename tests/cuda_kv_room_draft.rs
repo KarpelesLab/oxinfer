@@ -1,4 +1,5 @@
-//! Sessions that decode with a draft (a DSpark draft, an MTP layer) on a discrete CUDA card
+//! Sessions that decode with a draft (a DSpark draft, an MTP layer) on a CUDA device (a
+//! discrete card, or unified memory: the same rule on both, see `tests/cuda_kv_room.rs`)
 //! that has no memory for every session's copies of its KV caches: the target's copy and the
 //! draft's (a DSpark draft's context and block plans have one each, an MTP layer one). As
 //! `tests/cuda_kv_room.rs` for the sessions without a draft.
@@ -17,7 +18,7 @@
 //! `oxinfer::cuda::set_kv_budget` stands for the card's memory. The tiny random Qwen3.5 with
 //! its tiny DSpark draft (`tiny::write_draft_device`; fixed draft lengths: a random draft is
 //! never accepted), and with its
-//! MTP layer. Skipped on a device with unified memory and without an NVIDIA GPU.
+//! MTP layer. Skipped without an NVIDIA GPU, and only then.
 //!
 //! Its own test binary: it sets the process's KV budget and installs the GPU backend.
 
@@ -48,8 +49,8 @@ fn second(i: usize, reply: &str) -> Vec<Message> {
     m
 }
 
-/// `dir`'s model with the options `with` (its draft): false when the device keeps no copies.
-fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) -> bool {
+/// `dir`'s model with the options `with` (its draft).
+fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) {
     let options = |with: &[(&str, String)]| {
         let mut o = EngineOptions::default();
         o.set("device", "cuda").unwrap();
@@ -80,10 +81,7 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) -> bool {
         })
         .collect();
     assert_eq!(kv_copies_bytes(), 0, "{name}: copies held by no session");
-    if all == 0 {
-        eprintln!("{name}: no KV copies on this device (unified memory, or no decode plan): skipped");
-        return false;
-    }
+    assert!(all > 0, "{name}: a session holds no KV copy on the device (no decode plan?)");
     let target = {
         let mut e = Engine::load(dir.to_str().unwrap(), &options(&[("draft", "none".into()), ("mtp", "off".into())])).unwrap();
         e.config_mut().max_tokens = 24;
@@ -225,7 +223,6 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) -> bool {
     assert_eq!(pool.busy(), 0);
     drop(pool);
     set_kv_budget(None);
-    true
 }
 
 /// A request alone whose copy must grow, on a card with room for the larger copy and not for
@@ -291,12 +288,11 @@ fn drafted_sessions_share_the_memory_a_card_has_for_kv_copies() {
     let qdraft = q.join("dspark-draft");
     oxinfer::qwen::tiny::write_draft_device(&qdraft, 11).unwrap();
     let with = [("draft", qdraft.display().to_string()), ("draft_fixed", "on".into())];
-    if case("DSpark", &q, &with) {
-        grows_alone(&q);
-        // And with its MTP layer.
-        let m = dir.join("mtp");
-        oxinfer::qwen::tiny::write(&m, false, true).unwrap();
-        case("MTP", &m, &[("mtp", "on".into()), ("mtp_fixed", "on".into())]);
-    }
+    case("DSpark", &q, &with);
+    grows_alone(&q);
+    // And with its MTP layer.
+    let m = dir.join("mtp");
+    oxinfer::qwen::tiny::write(&m, false, true).unwrap();
+    case("MTP", &m, &[("mtp", "on".into()), ("mtp_fixed", "on".into())]);
     let _ = std::fs::remove_dir_all(&dir);
 }

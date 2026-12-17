@@ -1,5 +1,6 @@
-//! Two models on one discrete CUDA card that has no memory for every session's copy of its
-//! KV caches: the card is every model's (`gpu::decode::add_idle_hook`,
+//! Two models on one CUDA device (a discrete card, or unified memory: the same rule on both,
+//! see `tests/cuda_kv_room.rs`) that has no memory for every session's copy of its KV caches:
+//! the card is every model's (`gpu::decode::add_idle_hook`,
 //! `CudaPlan::await_kv_room`). As `tests/cuda_kv_room.rs` for the sessions of one model.
 //!
 //! - The idle session that gives its copy is the least recently used of all the models'
@@ -11,8 +12,7 @@
 //! - Every reply is the one of its conversation alone.
 //!
 //! `OXINFER_CUDA_KV_BUDGET=2x` stands for the card's memory: two sessions' copies. The tiny
-//! random Qwen3.5, loaded twice (two pools). Skipped on a device with unified memory and
-//! without an NVIDIA GPU.
+//! random Qwen3.5, loaded twice (two pools). Skipped without an NVIDIA GPU, and only then.
 //!
 //! Its own test binary: it sets the process's environment and installs the GPU backend.
 
@@ -98,11 +98,7 @@ fn two_models_share_the_memory_a_card_has_for_kv_copies() {
     // `b`'s conversation first, then `a`'s: both idle with their copies, the card's two.
     turn(&b, &first(1), &alone[1].1, "b's reply");
     let one = kv_copies_bytes();
-    if one == 0 {
-        eprintln!("no KV copies on this device (unified memory, or no decode plan): skipped");
-        let _ = std::fs::remove_dir_all(&dir);
-        return;
-    }
+    assert!(one > 0, "an idle session holds no KV copy on the device (no decode plan?)");
     turn(&a, &first(0), &alone[0].1, "a's reply");
     let two = kv_copies_bytes();
     assert_eq!(two, 2 * one);

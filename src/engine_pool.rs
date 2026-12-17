@@ -553,7 +553,7 @@ impl EnginePool {
             }
         }));
         // And a step short of device memory for the copy of its session's KV caches (Qwen
-        // and Gemma on a discrete card), or for a decode plan, has an idle session's copy
+        // and Gemma on CUDA), or for a decode plan, has an idle session's copy
         // freed: the least recently used of every pool's, since the card is every model's.
         let (idle, free) = (Arc::downgrade(&slots), Arc::downgrade(&slots));
         crate::gpu::decode::add_idle_hook(crate::gpu::decode::IdleHook {

@@ -1010,7 +1010,8 @@ impl Slot {
     }
 
     /// Whether the device copy of the session's KV caches must be made, or made anew, larger,
-    /// to hold `pos` positions (a discrete CUDA card, where the copy is memory of its own;
+    /// to hold `pos` positions (CUDA, where the copy is an allocation of its own, of a card's
+    /// memory or, on a unified-memory device, of the system's;
     /// false elsewhere and for a session that never ran on the device).
     pub fn kv_grows(&self, _pos: usize) -> bool {
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
@@ -1020,7 +1021,7 @@ impl Slot {
         false
     }
 
-    /// Frees the device copy of the session's KV caches (a discrete CUDA card): the host
+    /// Frees the device copy of the session's KV caches (CUDA): the host
     /// holds them, and the session's next step copies them to the device again. The bytes
     /// freed (0: it held none, or the device keeps none of its own).
     pub fn release_kv(&mut self) -> usize {

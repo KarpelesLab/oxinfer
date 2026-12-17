@@ -1511,7 +1511,7 @@ pub(super) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usiz
     s.downcast_mut::<CudaSlot>().map_or(0, CudaSlot::release_kv)
 }
 
-/// What a discrete card keeps free beside a session's new KV copy for a step to wait for no
+/// What the device keeps free beside a session's new KV copy for a step to wait for no
 /// more ([`CudaPlan::await_kv_room`]): the other sessions' steps make buffers too.
 const KV_MARGIN: usize = 256 << 20;
 
@@ -6455,8 +6455,9 @@ fn others_hold_room() -> bool {
 
 impl CudaPlan<'_> {
     /// Before a step of the request's own (not a row of a batched one) takes the plan: when
-    /// the session's KV copy must be made anew to hold `pos + t` positions and a discrete
-    /// card has no memory for it, the copies of idle sessions are freed
+    /// the session's KV copy must be made anew to hold `pos + t` positions and the device
+    /// (a discrete card, or the system's memory on a unified-memory device, where the copy
+    /// is an allocation of its own too) has no memory for it, the copies of idle sessions are freed
     /// ([`crate::gpu::decode::make_room`]); and when that is not enough while other requests
     /// run on the model, this one lets go of its own copy and waits for memory, out of the
     /// model's turn ([`crate::batch::parked`]), instead of running the step, and every step
@@ -6466,7 +6467,7 @@ impl CudaPlan<'_> {
     /// other request running, of any model, nothing would end the wait: the step goes on once the request
     /// has let go of its own copies, on the CPU when the memory is still not there.
     fn await_kv_room(&self, slot: &mut Slot, pos: usize, t: usize) {
-        if super::integrated() || crate::batch::in_batch() {
+        if crate::batch::in_batch() {
             return;
         }
         let ms = slot

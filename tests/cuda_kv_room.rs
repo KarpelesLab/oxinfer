@@ -1,7 +1,13 @@
-//! Sessions of one pool on a discrete CUDA card that has no memory for every session's copy of
-//! its KV caches (Qwen, Gemma: the caches are the host's, the device holds a copy a session's
+//! Sessions of one pool on a CUDA device that has no memory for every session's copy of its
+//! KV caches (Qwen, Gemma: the caches are the host's, the device holds a copy a session's
 //! steps read; `gpu::decode::Slot::release_kv`, `gpu::decode::add_room_hook`,
 //! `CudaPlan::await_kv_room`).
+//!
+//! The same holds on a discrete card and on a unified-memory device (a DGX Spark): there the
+//! copy is an allocation of its own too (`cuMemAlloc` takes system memory, so a conversation
+//! is held twice), and what is short is the system's memory. (Until December 2026 the room
+//! rule left unified memory out: a step whose copy found no memory ran on the CPU with idle
+//! sessions holding theirs, and this test failed there at its first count, 0 copies freed.)
 //!
 //! A step whose session's copy found no memory ran on the CPU, and so did every step after it
 //! while idle sessions kept their copies: 8 requests with prompts of 15k tokens on Qwen3.5-4B
@@ -14,9 +20,9 @@
 //!   of running on the CPU.
 //! - Every reply is the one of its conversation alone.
 //!
-//! `OXINFER_CUDA_KV_BUDGET=2x` stands for the card's memory: two sessions' copies. The tiny
-//! random Qwen3.5. Skipped on a device with unified memory (the copies are the host's pages
-//! there) and without an NVIDIA GPU.
+//! `OXINFER_CUDA_KV_BUDGET=2x` stands for the device's memory: two sessions' copies. The tiny
+//! random Qwen3.5. Skipped without an NVIDIA GPU, and only then: a CUDA device whose sessions
+//! hold no copy fails the test.
 //!
 //! Its own test binary: it sets the process's environment and installs the GPU backend.
 
@@ -101,11 +107,7 @@ fn sessions_share_the_memory_a_card_has_for_kv_copies() {
         g.remember(&first(i));
     }
     let two = kv_copies_bytes();
-    if two == 0 {
-        eprintln!("no KV copies on this device (unified memory, or no decode plan): skipped");
-        let _ = std::fs::remove_dir_all(&dir);
-        return;
-    }
+    assert!(two > 0, "two idle sessions hold no KV copy on the device (no decode plan?)");
     // A third: the least recently used idle session's copy is freed for it, and it runs on
     // the device (it has a copy when it is done).
     {
