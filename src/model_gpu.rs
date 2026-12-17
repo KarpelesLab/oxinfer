@@ -1154,6 +1154,16 @@ impl Model<'_> {
     pub fn forward_batch(&self, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
+        if b > 8 && self.gpu_decode_on() && crate::gpu::active().is_some() {
+            // More rows than a plan's 8: steps of at most 8 rows each, split evenly, in place
+            // of every session alone. (A row is its one-token step whatever it runs beside.)
+            let per = b.div_ceil(b.div_ceil(8));
+            return sess
+                .chunks_mut(per)
+                .zip(tokens.chunks(per))
+                .flat_map(|(s, t)| self.forward_batch(s, t))
+                .collect();
+        }
         if b > 1
             && let Some(l) = self.gpu_step_rows(sess, tokens)
         {
