@@ -11,6 +11,8 @@
 //!   and waited for the other went on on the CPU once they all waited.)
 //! - No step is left to the CPU for want of a copy, and every reply is the one of its
 //!   conversation alone.
+//! - A request alone whose copy must grow lets go of the old one when the card has no room
+//!   for both (`grows_alone`, without a draft).
 //!
 //! `oxinfer::cuda::set_kv_budget` stands for the card's memory. The tiny random Qwen3.5 with
 //! its tiny DSpark draft (`tiny::write_draft_device`; fixed draft lengths: a random draft is
@@ -226,6 +228,54 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) -> bool {
     true
 }
 
+/// A request alone whose copy must grow, on a card with room for the larger copy and not for
+/// it beside the old one (a copy that grows is made beside the one it replaces): the old one
+/// goes first and the reply stays on the device. (It went on on the CPU: nothing but a wait
+/// behind other requests let go of the old copy.)
+fn grows_alone(dir: &std::path::Path) {
+    let mut o = EngineOptions::default();
+    o.set("device", "cuda").unwrap();
+    o.set("prompt_cache", "none").unwrap();
+    o.set("lookup", "0").unwrap();
+    let load = || {
+        let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        e.config_mut().max_tokens = 24;
+        e
+    };
+    // (A second turn that takes the conversation past the 256 positions of its first copy.)
+    let long = |reply: &str| {
+        let mut m = first(0);
+        m.push(Message::assistant(reply));
+        m.push(Message::user("And then, at some length? ".repeat(12)));
+        m
+    };
+    set_kv_budget(None);
+    let (reply, small, large, tokens) = {
+        let mut e = load();
+        let a = e.chat(&first(0), &mut quiet).unwrap();
+        let small = kv_copies_bytes();
+        let b = e.chat(&long(&a.text), &mut quiet).unwrap();
+        (a.text, small, kv_copies_bytes(), b.tokens)
+    };
+    assert!(small > 0 && large > small, "the copy did not grow ({small} bytes, then {large})");
+    let (f0, w0) = (kv_copy_failures(), kv_room_counts().1);
+    let mut e = load();
+    assert!(e.chat(&first(0), &mut quiet).unwrap().text == reply);
+    set_kv_budget(Some(large + small / 2));
+    assert!(
+        e.chat(&long(&reply), &mut quiet).unwrap().tokens == tokens,
+        "the reply of the copy that grew"
+    );
+    assert_eq!(
+        kv_copy_failures(),
+        f0,
+        "a step alone was left to the CPU for want of its larger copy"
+    );
+    assert_eq!(kv_copies_bytes(), large);
+    assert_eq!(kv_room_counts().1, w0, "a request alone waited");
+    set_kv_budget(None);
+}
+
 #[test]
 fn drafted_sessions_share_the_memory_a_card_has_for_kv_copies() {
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
@@ -242,6 +292,7 @@ fn drafted_sessions_share_the_memory_a_card_has_for_kv_copies() {
     oxinfer::qwen::tiny::write_draft_device(&qdraft, 11).unwrap();
     let with = [("draft", qdraft.display().to_string()), ("draft_fixed", "on".into())];
     if case("DSpark", &q, &with) {
+        grows_alone(&q);
         // And with its MTP layer.
         let m = dir.join("mtp");
         oxinfer::qwen::tiny::write(&m, false, true).unwrap();

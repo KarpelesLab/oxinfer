@@ -6339,8 +6339,8 @@ impl CudaPlan<'_> {
     /// model's turn ([`crate::batch::parked`]), instead of running the step, and every step
     /// after it, on the CPU (8 requests with prompts of 15k tokens on Qwen3.5-4B on a 16 GB
     /// card: the prompts read at 64 tok/s and answered at 16 tok/s; docs/server.md). With no
-    /// other request running nothing would end the wait: the step goes on, on the CPU when the
-    /// memory is still not there, as before.
+    /// other request running nothing would end the wait: the step goes on once the request
+    /// has let go of its own copies, on the CPU when the memory is still not there.
     fn await_kv_room(&self, slot: &mut Slot, pos: usize, t: usize) {
         if super::integrated() || crate::batch::in_batch() {
             return;
@@ -6384,9 +6384,14 @@ impl CudaPlan<'_> {
             if crate::gpu::decode::make_room() {
                 continue;
             }
-            if !crate::batch::others_running() || crate::batch::cancelled() {
+            if crate::batch::cancelled() {
                 return;
             }
+            // Its own copy goes before it waits, and also when no other request runs: a copy
+            // that grows is made beside the old one, and a reply that passed 8192 positions
+            // alone on a 16 GB card (4.6 GB beside 2.3, Qwen3-8B) found no memory for both
+            // and went on on the CPU, where the new one alone fits (the host's caches are
+            // copied up again).
             if let Some(m) = ms.as_deref_mut()
                 && m.release_kv() > 0
             {
@@ -6398,6 +6403,9 @@ impl CudaPlan<'_> {
             if more > 0 {
                 beside.set(beside.get() + more);
                 continue;
+            }
+            if !crate::batch::others_running() {
+                return;
             }
             KV_WAITS.fetch_add(1, Ordering::Relaxed);
             debug(&format!("a step waits for {} kB for its KV copies", bytes >> 10));
