@@ -6868,11 +6868,14 @@ keeps only what such passes computed:
   snapshot's entries up to the last of those ends that is one of its own cuts, after the same
   cut as in the prompt. Entries a reply's steps computed are never kept: the next turn reads
   the reply again, as a prompt.
-- Not changed: `Engine::send` (the engine's own conversation going on) still feeds what
-  follows after the whole cache; the families the engine does not feed in parts (Mistral,
+- Not changed then: `Engine::send` (the engine's own conversation going on) still fed what
+  follows after the whole cache; the families the engine did not feed in parts (Mistral,
   Kimi, Nemotron, LongCat, Ripple, Raon) and the Qwen sessions that go back neither to any
-  position nor to a checkpoint (an MTP head's on a model without recurrent layers) keep what
-  they kept before.
+  position nor to a checkpoint (Qwen4's with n-gram and indexer state, an MTP head's without
+  recurrent layers) kept what they kept before. `send` and those families follow the rule
+  since, and Qwen4's sessions take checkpoints ([the second](#the-second-round-chunks-other-requests-other-families-december-17)
+  and [the third
+  round](#the-third-round-sessions-that-could-not-go-back-send-chunk-ends-december-17)).
 
 **After.** `prefix_check` on the same machine: every line has the fresh session's bits (64
 of 64 steps, the 20 largest log-probabilities of each), on CUDA at 78, 600 and 2500 tokens
@@ -7094,7 +7097,8 @@ module tests compare a cut-back session bit for bit with one that never held the
 Mistral has no tiny fixture and was not run). `Engine::send` on DeepSeek's format, which
 renders the conversation whole, follows it too. Kimi and Raon keep a recurrent state per
 layer that goes back only inside the last pass, Nemotron's Mamba states do not go back: they
-keep nothing of another prompt and all of their own conversation, as before.
+kept nothing of another prompt and all of their own conversation, as before (checkpoints
+since: the third round).
 
 **What a next turn costs on a larger model.** Qwen3.8-27B (UD-Q4_K_M GGUF), CUDA on the
 Spark, `think=0`, one request at a time, no prompt cache on disk; a first turn whose reply is
@@ -7116,9 +7120,133 @@ to the first token). Against a next turn with a short reply the share is larger:
 do not depend on it. `prompt_reuse=any` on the model gives the time back and the dependence
 on the session with it.
 
-Left: `Engine::send` on the formats that append a turn to the context; a session with
-checkpoints keeps no chunk end of a raw prompt; the discrete card and Metal were not run for
-this round.
+Left then: `Engine::send` on the formats that append a turn to the context; a session with
+checkpoints keeps no chunk end of a raw prompt (both done in [the third
+round](#the-third-round-sessions-that-could-not-go-back-send-chunk-ends-december-17)); the
+discrete card and Metal were not run for this round.
+
+##### The third round: sessions that could not go back, send, chunk ends (December 17)
+
+What the second round left open. Tiny models on the CPU for the rule (lib tests on the
+DGX Spark: 1082 passed with `--skip cuda:: --skip vulkan::`; a Vulkan test did not end there
+in 12 minutes, which was not looked into: those tests run none of this code), Llama-3.2-1B
+Q4_K_M through
+`serve` there for the measurements.
+
+**Kimi, Raon, Nemotron.** A Kimi or Raon session's recurrent states go back only inside the
+last pass and Nemotron's Mamba states not at all, so these sessions kept nothing of another
+prompt and the engine read their prompts in one piece. They now keep checkpoints of those
+states at pass ends, as Qwen3.5's do (`KimiSession::checkpoint`, `RaonSession::checkpoint`,
+`NemotronSession::checkpoint`, with `reachable` and `cut_to`; the caches of their attention
+layers hold every position and are cut back), the engine reads their prompts in parts, and
+they follow the rule: a new conversation keeps the head it shares, a next turn its earlier
+turns' cuts. What a checkpoint holds, and so what one costs in memory: Kimi K3 6.3 MB for
+each of its 69 KDA layers (96 heads of 128 x 128 floats), about 430 MB; Raon-1 Nano 1.05 MB
+for each of its 18 RDA layers, 19 MB; Nemotron-H Lightning 2.1 MB for each of its 23 Mamba
+blocks, 48 MB. `prompt_checkpoints` (2 by default) caps them and 0 turns them off, and with
+it everything these sessions keep of another prompt. Tests
+`kimi::`, `raon::` and `nemotron::tests::checkpoint_cut_back_matches_fresh` (a session cut
+back to a checkpoint of position 24, then 8, of 30: the logits of what follows bit for bit
+those of a session that never held the rest), and the three in the engine tests below. Not
+run: the released models, and these families on a GPU (none of the three is in that
+machine's cache; the checkpoints read the host's buffers, which their GPU steps write after
+every step).
+
+**Mistral** has a tiny fixture (`mistral4::tiny::write_tiny`: five layers of 32 with a NoPE
+layer, a layer on another's latent cache, three full indexers choosing 6 keys, a dense layer
+and four routed experts) and is in the engine tests: `mistral4::tests::tiny_model` (passes of
+40, 17 and 1 tokens within 5e-3 of one pass of 70; a session cut back to 40 bit for bit one
+that never held the rest).
+
+**The engine tests, on eight tiny models** (dense Qwen3, Llama, Ripple, Mistral: any
+position; Qwen3.5, Kimi, Raon, Nemotron: checkpoints), the bits of the 64 largest
+log-probabilities of every step against an engine that held nothing:
+`a_reply_does_not_depend_on_what_its_session_held` (after the same request, another
+question, a question that starts alike, another system prompt, raw prompts of its first 5 to
+all but 2 tokens, a second and a third turn), `a_raw_prompt_that_grows_keeps_its_chunks`
+(seven of them, Ripple not among them) and
+`sessions_that_go_on_match_the_conversation_alone`.
+
+**`Engine::send` on the formats that append a turn** (every one but DeepSeek's) put the
+turn after the whole cache: the reply's entries were the decoding kernels', and a second
+reply was not the one of a session that reads the conversation. With `prompt_reuse=exact`
+the cache is now kept up to where the previous prompt was cut, before its last token, and
+that token, the reply (as the model wrote it, thinking included) and the new turn are read
+as a prompt (`Engine::append_turn`). The test sends three turns and compares each reply with
+an engine that held nothing and reads the session's tokens in the passes of a prompt (8 of
+8 models, 3 of 3 turns), and, for the formats that send a reply back as written (Qwen's,
+Llama's, Mistral's), with `Engine::chat` given the messages (4 of 4 models, 3 of 3 turns,
+and the same recorded passes); Ripple's and Kimi's formats mark a past reply otherwise and
+Raon's trims it, so `chat` renders other tokens for them. The cost is the one of a next
+turn of `chat`: the last reply read again (the table above). The turn still goes after the
+whole cache where the session cannot go back to that cut: `prompt_checkpoints=0` on a
+session with checkpoints only (tested), a context from `Engine::complete` or from a snapshot
+without its passes, soft tokens of an attachment in the part to read again, interventions.
+
+**A chunk end before the last cut.** A session with checkpoints kept the head's end and each
+prompt's last cut, so a raw completion that grew kept nothing unless a chunk had ended at
+that cut. It now takes one more checkpoint where the last pass before the last cut ends,
+when the last part is read in several passes; a prompt that grows goes back to it. The
+bound: `prompt_checkpoints` + 1 per session (3 by default: the lowest, the chunk end, the
+last cut), the extra one only while the last prompt had such a pass end, each of the size
+given for the model (Qwen3.5-4B 50 MB, Qwen3.8-27B 150 MB, Inkling-2-Mini 650 MB with f32
+caches and 180 MB with q8, DeepSeek-V4.1-Flash 22 MB, and the three above). On the tiny
+Qwen3.5, Kimi, Raon and Nemotron with chunks of 8, prompts of 21, 22, 39, 40, 41 and 60
+tokens of one text keep 0, 16, 16, 32, 32 and 40, as the sessions that go back anywhere do
+(Qwen3.5 before: nothing, but for the 60 after the 41, whose last cut a chunk ended at; the
+other three nothing at all); the test counts the checkpoints after each (3 at most, the last
+two at the chunk end and the last cut). A prompt shorter than the session's goes back to the
+latest checkpoint the session still has of its chunks (16 of 30 after the 60, where a
+session that goes back anywhere keeps 24). Not measured on a released model with
+checkpoints: the saving is the prefill of the chunks kept, as in the Llama table above.
+
+**Beside another request, on the CPU too.** The second round ran the CPU before its change
+only. Llama-3.2-1B Q4_K_M, `serve --parallel 2`, six raw prompts of 538 to 2631 tokens, each
+alone on one server and then, on another just started, while another request decodes (a
+count to 3000, checked to be still writing when the reply ends); the text of 24 tokens,
+the five largest log-probabilities of the first step and every step's own compared:
+
+| | text | log-probabilities |
+|---|---|---|
+| CPU, default | 6 of 6 | 6 of 6 |
+| CPU, `decode_chunk=512` | 6 of 6 | 6 of 6 |
+| CUDA, default | 6 of 6 | 6 of 6 |
+| CUDA, `decode_chunk=512` | 6 of 6 | 6 of 6 |
+
+(And the CPU with `decode_chunk=512` against the CPU without: 6 of 6 and 6 of 6, its chunk
+being 512 already.)
+
+**What `decode_chunk=512` costs a prompt read alone.** Since the second round the cap
+applies whether or not another request decodes. The same model and machine, the time to the
+first token of a raw prompt new to the server, the median of five prompts of each length
+(their range in brackets):
+
+| prompt | CPU, default | CPU, `decode_chunk=512` | CUDA, default (chunks of 2048) | CUDA, `decode_chunk=512` |
+|---|---|---|---|---|
+| 544 tokens | 0.400 s (0.396 to 0.407) | 0.408 s (0.388 to 0.468) | 50 ms (42 to 52) | 54 ms (46 to 62) |
+| 1790 | 1.59 s (1.55 to 1.70) | 1.64 s (1.54 to 1.74) | 119 ms (112 to 127) | 131 ms (117 to 138) |
+| 2619 | 2.53 s (2.50 to 2.60) | 2.57 s (2.55 to 2.59) | 163 ms (159 to 167) | 170 ms (167 to 171) |
+| 5359 | 7.13 s (7.07 to 7.17) | 7.22 s (7.12 to 7.28) | 329 ms (324 to 337) | 347 ms (344 to 358) |
+| 10731 | 22.6 s (22.4 to 23.4) | 22.8 s (22.7 to 23.2) | 714 ms (709 to 724) | 756 ms (743 to 763) |
+
+On the CPU the chunk is 512 with or without the option: the same passes, and the 0.5% to
+3.5% between the columns are inside the runs' ranges. On CUDA the prompt is read in chunks
+of 512 where it was read in chunks of 2048: 4% to 11% longer (4 to 42 ms; 16,300 tok/s
+against 15,400 at 5359 tokens). Under the 10% to 15% that correctness may cost, so the cap
+stays the same alone and beside other requests, and the option stays off by default.
+
+**Caches of the integration tests.** `tests/*.rs` link the library as a program does, so
+the lib tests' own directories did not apply: `tests/cuda_*.rs` wrote kernel modules to
+`~/.cache/oxinfer/kernels` and `tests/oxideav_e2e.rs` snapshots to the default prompt
+cache. `tests/isolate` sets `OXINFER_PROMPT_CACHE` and `OXINFER_KERNEL_CACHE` to
+directories under `$TMPDIR` before `main` in every integration test. Under a fake `HOME` on
+the Spark, files under `~/.cache/oxinfer` after a run: `cuda_plain_turn` 1 kernel module
+before, 0 after; `oxideav_e2e`'s `qwen_image_frame_matches_file` 1 module and 1 snapshot
+before, 0 and 0 after; the real directories 135 and 106 files before and after.
+
+Left: Qwen4's sessions with n-gram and indexer state and an MTP head's without recurrent
+layers (another change adds their checkpoints); the released Kimi, Raon, Nemotron and
+Mistral models, a GPU for those families, the discrete card and Metal were not run.
 
 #### DGX Spark CPU (November 2026)
 

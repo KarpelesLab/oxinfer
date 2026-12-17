@@ -518,27 +518,34 @@ more at its end keeps the chunks the two share (Llama-3.2-1B on CUDA: a prompt o
 keeps 2048 and takes 0.14 s where a fresh server takes 0.25 s; one under a chunk keeps nothing), and a conversation
 that parts from its session inside a long message keeps the chunks before. Mistral, LongCat,
 Ripple and Amazon Ergo sessions go back to any position and follow the same rule since (they
-kept nothing of another request and the whole cache of their own conversation), and so does
-`Engine::send` on the formats that render a conversation whole (DeepSeek V4 / V4.1: the
-session's conversation is a prompt as any other, its second and third replies have the bits
-of the conversation sent whole to an engine that held nothing). The passes do not depend on
+kept nothing of another request and the whole cache of their own conversation). Kimi, Raon
+and Nemotron sessions follow it through checkpoints of their recurrent and Mamba states at
+the head's end and at each prompt's last cut, as Qwen3.5's do (`prompt_checkpoints`, 2 by
+default; a Kimi K3 checkpoint is about 430 MB, a Raon-1 Nano one 19 MB, a Nemotron-H
+Lightning one 48 MB): they kept nothing of another request before, and now keep the head
+their conversations share and their earlier turns. `Engine::send` (the command line's chat)
+follows it on every format: where the format renders a conversation whole (DeepSeek V4 /
+V4.1) the conversation is a prompt as any other, and where it appends a turn to the context
+the cache is kept up to the previous prompt's last cut and the reply before the turn is read
+again as a prompt, so second and third replies have the bits of an engine that held nothing
+([sessions.md](sessions.md)). The passes do not depend on
 the model's other requests either: `decode_chunk=N`, which caps the prompt chunks, now caps
 them whether or not another request is decoding (it did only then, and a prompt read beside
 a reply ran other passes than alone: with `decode_chunk=512` on a DGX Spark, 0 of 6 replies
 had the first step's log-probabilities of the reply alone, 3 of 6 the text; without it, the
-default, 6 of 6 before and after). Not covered: Kimi and Raon (recurrent attention states
-that go back only inside their last pass) and Nemotron (Mamba states that do not go back at
-all), which keep nothing of another request and the whole cache of their own conversation,
-as before; a Qwen model with an MTP head and no recurrent layers, the same; `Engine::send` on the formats that append a turn to the
-context (the command line's chat: every format but DeepSeek's), which goes on after the
-reply as the model computed it; a session with checkpoints (Qwen3.5 / 3.6 / 3.8, Inkling-2,
-DeepSeek), which goes back to its prompts' cuts and not to a chunk's end, so a raw prompt
-that grows keeps nothing there unless a chunk ended at the last prompt's cut.
+default, 6 of 6 before and after). A session with checkpoints (Qwen3.5 / 3.6 / 3.8,
+Inkling-2, DeepSeek, GLM-5, Kimi, Raon, Nemotron) went back to its prompts' cuts and not to a
+chunk's end, so a raw prompt that grew kept nothing there; it now keeps one more checkpoint,
+at the last chunk end before a prompt's last cut when its last part is longer than a chunk
+(`prompt_checkpoints` + 1 at most, 3 by default), and a raw prompt that grows keeps up to
+it. Not covered: a Qwen model with an MTP head and no recurrent layers, which keeps
+nothing of another request and the whole cache of its own conversation, as before.
 [The measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17);
 tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`,
 `a_reply_does_not_depend_on_the_snapshot_it_starts_from`,
 `a_raw_prompt_that_grows_keeps_its_chunks`, `a_snapshot_read_in_other_passes_is_not_kept`,
 `a_next_turn_does_not_render_the_turns_before`, `deepseek_sessions_follow_the_encoder`,
+`sessions_that_go_on_match_the_conversation_alone`,
 `engine::pool_slots::tests::a_reply_does_not_depend_on_the_other_requests` and `tests/server.rs`
 `chats_on_used_sessions_match_alone` and `qwen4_chats_on_used_sessions_match_alone`, and
 `tests/gpu_qwen4_reuse.rs` on CUDA and on Metal.
@@ -1019,7 +1026,7 @@ other families' sessions are let go of only under memory pressure). The Status v
 | `parallel` | `--parallel`, server option, model option | sessions of each chat model (default 4) |
 | `max_batch` | model option | most rows of a batched step (default 8) |
 | `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; Metal has such kernels; CUDA's rows are exact, each weight read once for the step, unless `OXINFER_CUDA_MULTI_FAST=1`, then from 2 rows: [performance](performance.md#dgx-spark-cuda-exact-rows-december-17)) |
-| `decode_chunk` | model option | most prompt tokens a chunk reads, alone or beside other requests (default 0: the model's chunk) |
+| `decode_chunk` | model option | most prompt tokens a chunk reads, alone or beside other requests (default 0: the model's chunk). A prompt read alone takes the smaller chunks too: with 512, Llama-3.2-1B Q4_K_M on a DGX Spark reads a new prompt of 544 to 10731 tokens 4% to 11% slower on CUDA (chunks of 2048 without it: 347 ms against 329 for 5359 tokens) and as fast on the CPU, whose chunk is 512 already ([the measurements](performance.md#the-third-round-sessions-that-could-not-go-back-send-chunk-ends-december-17)) |
 | `decode_share` | model option | percent of the model's time the decoding requests have while a long prompt is read (default 90; 0: one step between two chunks; at most 95) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |
 

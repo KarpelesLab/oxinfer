@@ -156,11 +156,36 @@ the prompt from its start does not compute, and a reply depended on what its ses
 served ([server.md](server.md#concurrent-requests),
 [the measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17)). A next
 turn therefore reads its last reply again. `prompt_reuse=any` (engine / C API / per-model
-server key) keeps the longest prefix as before. `Engine::send` follows the rule on the formats
-that render a conversation whole (DeepSeek V4 / V4.1); on the others it appends the turn to
-the context and goes on after the reply as the model computed it. Mistral, LongCat, Ripple
-and Amazon Ergo sessions go back to any position and follow the rule; Kimi, Raon (recurrent
-states) and Nemotron (Mamba states) do not go back and keep what they kept.
+server key) keeps the longest prefix as before. Mistral, LongCat, Ripple and Amazon Ergo
+sessions go back to any position and follow the rule; Kimi's and Raon's (recurrent states that
+go back only inside their last pass) and Nemotron's (Mamba states that do not go back) follow
+it through checkpoints, as Qwen3.5's do: a copy of the recurrent or Mamba states at the
+head's end and at each prompt's last cut (`prompt_checkpoints`; Kimi K3 about 430 MB each,
+6.3 MB for each of its 69 KDA layers; Raon-1 Nano about 19 MB, 1.05 MB for each of its 18 RDA layers; Nemotron-H Lightning
+about 48 MB, 2.1 MB for each of its 23 Mamba blocks), which they kept nothing of another prompt without.
+
+**`Engine::send`** follows the rule too. On the formats that render a conversation whole
+(DeepSeek V4 / V4.1) the conversation is rendered and read as a prompt. On the others the
+turn is appended to the session's tokens, and the cache is kept up to where the previous
+prompt was cut, before its last token: that token, the last reply as the model wrote it
+(thinking included) and the new turn are read as a prompt, so a second and a third reply have
+the bits of an engine that held nothing and reads the same tokens (test
+`engine::tests::sessions_that_go_on_match_the_conversation_alone`, on eight tiny models; for
+the formats that send a reply back as written, Qwen's, Llama's and Mistral's, those are the
+bits `Engine::chat` gives for the messages). A session that cannot go back to that cut puts
+the turn after the whole cache, as `prompt_reuse=any` does: with `prompt_checkpoints=0` on a
+session that goes back only to checkpoints, after `Engine::complete` or a snapshot without
+its passes, when the part to read again holds an attachment's soft tokens, and with
+interventions active.
+
+**A chunk end before the last cut.** A session that goes back only to checkpoints had none
+inside a long last part: a raw completion sent again with more text went back to nothing,
+and a long last message edited near its end to the cut before it. With `prompt_reuse=exact`
+it now takes one more checkpoint, where the last pass before a prompt's last cut ends, when
+the tokens after the cut before are read in several passes; a prompt that grows goes back to
+it and reads less than a chunk again. A session then holds `prompt_checkpoints` + 1 (3 by
+default: the lowest, the chunk end and the last cut), each of the size above, and only while
+its last prompt had such a pass end (`a_raw_prompt_that_grows_keeps_its_chunks` counts them).
 
 **DeepSeek V4 / V4.1: the same checkpoints.** Every layer keeps a sliding window of raw keys and
 the compressors keep the rows of the windows still pooling, both trimmed as the session goes on
