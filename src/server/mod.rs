@@ -376,6 +376,11 @@ pub struct ServerOptions {
     /// end; with no other request running (another process holds the card) the wait is 15 s
     /// at most. See [`crate::gpu::decode::set_plan_room_wait`].
     pub plan_room_wait: std::time::Duration,
+    /// After how many tokens of its reply a request gives its place on a GPU whose sessions
+    /// take room of their own (Inkling-2 on a discrete CUDA card) to the request that has
+    /// waited longest for one (key `place_rotate`; 0, the default: never, a place is held to
+    /// the end of the reply). See [`crate::inkling::set_place_rotate`].
+    pub place_rotate: usize,
     /// HTTP worker threads, the most connections served at once (key `workers`, default 32).
     pub workers: usize,
     /// Log one line per request to stderr (key `log`, default on).
@@ -513,6 +518,7 @@ impl Default for ServerOptions {
             parallel: DEFAULT_PARALLEL,
             session_cache: crate::engine::default_cache_budget(),
             plan_room_wait: std::time::Duration::from_secs(120),
+            place_rotate: 0,
             log: true,
             prompt_cache: crate::snapshot::automatic_dir(),
             prompt_cache_gb: None,
@@ -583,6 +589,7 @@ impl ServerOptions {
         "parallel",
         "session_cache_gb",
         "plan_room_wait",
+        "place_rotate",
         "log",
         "prompt_cache",
         "prompt_cache_gb",
@@ -689,6 +696,7 @@ impl ServerOptions {
                 }
                 self.plan_room_wait = std::time::Duration::from_secs_f64(s);
             }
+            "place_rotate" => self.place_rotate = value.parse().context("place_rotate")?,
             "log" => self.log = parse_bool(key, value)?,
             "prompt_cache" => self.prompt_cache = crate::snapshot::cache_option(value),
             "prompt_cache_gb" => self.prompt_cache_gb = opt_str(value).map(|v| num(&v)).transpose()?,
@@ -1157,6 +1165,7 @@ impl Api {
         models.parallel = opts.parallel;
         models.session_cache = opts.session_cache;
         crate::gpu::decode::set_plan_room_wait(opts.plan_room_wait);
+        crate::inkling::set_place_rotate(opts.place_rotate);
         let peers = peer::Peers::new(&opts)?;
         let cluster = cluster::Cluster::new(&opts)?;
         let keys = keys::Keys::open(opts.keys_dir.clone())?;

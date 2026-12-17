@@ -558,6 +558,53 @@ struct Waiter {
 
 /// The requests waiting for room, oldest first. (Locked after [`HELD`] where both are.)
 static WAITERS: std::sync::Mutex<Vec<Waiter>> = std::sync::Mutex::new(Vec::new());
+
+/// The requests of an engine that wait for a place without a session of theirs yet
+/// ([`DevEngine::claim`] said no, and they ask again): they stand in the line of
+/// [`WAITERS`] together, with the ticket of the first refusal, for as long as they keep
+/// asking. Only where places are given in turns ([`crate::inkling::place_rotate`]); without
+/// turns a new request is given a place when no request waits.
+struct Newcomers {
+    engine: usize,
+    ticket: u64,
+    /// Until when they count as waiting, unless one asks again.
+    alive: std::time::Instant,
+}
+
+static NEWCOMERS: std::sync::Mutex<Vec<Newcomers>> = std::sync::Mutex::new(Vec::new());
+
+/// How long new requests count as waiting after one of them was last refused a place (they
+/// ask again every 2 s, and at once when a place is free: [`Inkling2Model::wake_places`]),
+/// and after one of them was given a place (the others ask again at once).
+const NEWCOMERS_ALIVE: std::time::Duration = std::time::Duration::from_secs(5);
+const NEWCOMERS_PLACED: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The ticket of `engine`'s new requests waiting for a place, if any.
+fn newcomers(engine: usize) -> Option<u64> {
+    let now = std::time::Instant::now();
+    let mut n = NEWCOMERS.lock().unwrap_or_else(|p| p.into_inner());
+    n.retain(|e| e.alive > now);
+    n.iter().find(|e| e.engine == engine).map(|e| e.ticket)
+}
+
+/// A new request of `engine` was refused a place (`placed`: given one): see [`Newcomers`].
+fn newcomer(engine: usize, placed: bool) {
+    let now = std::time::Instant::now();
+    let mut n = NEWCOMERS.lock().unwrap_or_else(|p| p.into_inner());
+    n.retain(|e| e.alive > now);
+    match (n.iter_mut().find(|e| e.engine == engine), placed) {
+        (Some(e), false) => e.alive = now + NEWCOMERS_ALIVE,
+        (Some(e), true) => e.alive = e.alive.min(now + NEWCOMERS_PLACED),
+        (None, false) => n.push(Newcomers {
+            engine,
+            ticket: TICKETS.fetch_add(1, Ordering::Relaxed),
+            alive: now + NEWCOMERS_ALIVE,
+        }),
+        (None, true) => {}
+    }
+    drop(n);
+    room_changed();
+}
 /// Told when room may be free again: a promise ended, a session left the device, a waiter
 /// came or went. (With [`WAITERS`]' lock.)
 static ROOM_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -4332,11 +4379,19 @@ impl DevEngine for Engine {
         // The requests stopped in the middle for want of room go first ([`Self::await_room`]):
         // what a finished request leaves is theirs before it is a new request's.
         let me = self as *const Engine as usize;
-        let behind = waiters().iter().any(|w| w.engine == me);
+        // (With places taken in turns the new requests have a ticket in that line: the
+        // waiters that came before it go first, and those that gave their place since
+        // come after.)
+        let turns = crate::inkling::place_rotate() > 0;
+        let mine = if turns { newcomers(me) } else { None };
+        let behind = waiters().iter().any(|w| w.engine == me && mine.is_none_or(|t| w.ticket < t));
         if let Some(d) = sess.dev.as_mut() {
             let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
             let (free, owed) = self.promised_free(Some(ds.id));
             if behind || free.saturating_sub(owed) < target.saturating_sub(ds.held_bytes()) {
+                if turns {
+                    newcomer(me, false);
+                }
                 debug(&format!(
                     "no place for {reach} positions ({:.0} MB, {:.0} held): {:.0} MB free, {:.0} promised",
                     target as f64 / 1e6,
@@ -4352,10 +4407,16 @@ impl DevEngine for Engine {
             }
             ds.promise(target);
             sess.dev_room = target;
+            if turns {
+                newcomer(me, true);
+            }
             return Some(true);
         }
         let (free, owed) = self.promised_free(None);
         if behind || free.saturating_sub(owed) < target {
+            if turns {
+                newcomer(me, false);
+            }
             debug(&format!(
                 "no place for {reach} positions ({:.0} MB): {:.0} MB free, {:.0} promised",
                 target as f64 / 1e6,
@@ -4367,6 +4428,9 @@ impl DevEngine for Engine {
         let Some(ds) = self.upload_sess(m, sess, 1) else {
             return Some(false);
         };
+        if turns {
+            newcomer(me, true);
+        }
         debug(&format!(
             "a place for {reach} positions: {:.0} MB promised, {:.0} held",
             target as f64 / 1e6,
@@ -4391,16 +4455,32 @@ impl DevEngine for Engine {
         // prompt rather than in the middle of it.)
         let must = need.max(sess.dev_prompt);
         let need_bytes = self.grown_bytes(m, must);
-        // A session without buffers on the device has them made by its pass, with what it was
-        // promised (`run_pass`); one that holds the positions, or was promised them, goes on.
-        let Some(d) = sess.dev.as_mut() else { return true };
-        let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
-        if ds.holds(must) || held().iter().any(|e| e.id == ds.id && need_bytes <= e.target) {
-            return true;
-        }
-        // (A batched step runs other requests' rows: each row asked on its own thread.)
-        if crate::batch::in_batch() {
-            return true;
+        let me = self as *const Engine as usize;
+        // Places taken in turns ([`crate::inkling::set_place_rotate`]): a reply that has had
+        // its place for that many tokens, while a request waits for one, gives it up here,
+        // between two passes: its session goes to the host, and it waits in the line for
+        // its next turn. (The places were held for whole replies: with 32 requests and nine
+        // places the tenth request's first token came when the first reply ended.)
+        let turn = crate::inkling::place_rotate();
+        let from = sess.dev_from.max(sess.dev_prompt);
+        let yields = turn > 0
+            && sess.dev.is_some()
+            && need >= from + turn
+            && !crate::batch::in_batch()
+            && (newcomers(me).is_some() || waiters().iter().any(|w| w.engine == me));
+        if !yields {
+            // A session without buffers on the device has them made by its pass, with what it
+            // was promised (`run_pass`); one that holds the positions, or was promised them,
+            // goes on.
+            let Some(d) = sess.dev.as_mut() else { return true };
+            let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
+            if ds.holds(must) || held().iter().any(|e| e.id == ds.id && need_bytes <= e.target) {
+                return true;
+            }
+            // (A batched step runs other requests' rows: each row asked on its own thread.)
+            if crate::batch::in_batch() {
+                return true;
+            }
         }
         // What follows is the device's work and the places' accounts: in the model's turn, as
         // a place is taken ([`DevEngine::claim`]), so one request at a time.
@@ -4408,19 +4488,31 @@ impl DevEngine for Engine {
         if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
             return true;
         }
-        let me = self as *const Engine as usize;
         let want_bytes = self.grown_bytes(m, must + sess.dev_step);
         let mut waiting: Option<Waiting> = None;
         // (It has waited since it last found no request running: see below.)
         let mut looked = false;
         let t0 = std::time::Instant::now();
+        if yields {
+            debug(&format!(
+                "a reply gives its place to a waiting request after {} tokens",
+                need - from
+            ));
+            self.to_host(m, sess);
+            sess.dev_room = 0;
+            crate::inkling::ROOM_WAITS[2].fetch_add(1, Ordering::Relaxed);
+            waiting = Some(Waiting::new(me, false));
+            // (The new requests wait outside the model: they ask again now.)
+            m.wake_places();
+        }
         // (The requests running with room promised, those waiting and those of them that
-        // hold buffers: a wait ends when any of it changes.)
+        // hold buffers, and whether new requests wait: a wait ends when any of it changes.)
         let state = || {
             let running = held().iter().filter(|e| e.engine == me && e.target > 0).count();
+            let new = turn > 0 && newcomers(me).is_some();
             let ws = waiters();
             let mine = ws.iter().filter(|x| x.engine == me);
-            (running, mine.clone().count(), mine.filter(|x| x.holds).count())
+            (running, mine.clone().count(), mine.filter(|x| x.holds).count(), new)
         };
         let ok = loop {
             let (id, cur) = match sess.dev.as_mut() {
@@ -4433,17 +4525,20 @@ impl DevEngine for Engine {
             // The requests that wait go on in the order they came: what is free is the oldest
             // one's first, so that a request with a long prompt is not passed for ever by
             // those that need less.
+            // (The new requests waiting for a place stand in that line too, where places
+            // are taken in turns.)
+            let new = if turn > 0 { newcomers(me) } else { None };
             let (older, youngest_holder, others_hold) = match &waiting {
                 Some(w) => {
                     let ws = waiters();
                     let mine = ws.iter().filter(|x| x.engine == me);
                     (
-                        mine.clone().any(|x| x.ticket < w.0),
+                        mine.clone().any(|x| x.ticket < w.0) || new.is_some_and(|t| t < w.0),
                         mine.clone().filter(|x| x.holds).map(|x| x.ticket).max() == Some(w.0),
                         mine.clone().any(|x| x.ticket != w.0 && x.holds),
                     )
                 }
-                None => (waiters().iter().any(|x| x.engine == me), false, false),
+                None => (waiters().iter().any(|x| x.engine == me) || new.is_some(), false, false),
             };
             let (free, owed) = self.promised_free(id);
             let avail = free.saturating_sub(owed);
@@ -4458,14 +4553,16 @@ impl DevEngine for Engine {
                         sess.dev_room = bytes;
                         break true;
                     }
-                    // (A session that left the device to let an older request go on: on the
-                    // device again now, so that what it is promised is counted.)
+                    // (A session that left the device to let an older request go on, or
+                    // for its turn to come again: on the device again now, so that what it
+                    // is promised is counted.)
                     None => {
                         if let Some(ds) = self.upload_sess(m, sess, 1) {
                             ds.promise(bytes);
                             sess.dev_room = bytes;
                             sess.dev = Some(DevBox(Box::new(ds)));
                             sess.dev_off = false;
+                            sess.dev_from = need;
                             break true;
                         }
                     }

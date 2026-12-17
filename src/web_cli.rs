@@ -74,6 +74,9 @@ options:\n\
 \x20 --plan-room-wait S    seconds a request waits for room on a GPU for its model's decode plan\n\
 \x20                       before decoding on the host (default 120; 15 at most while no other\n\
 \x20                       request runs, the room being another process's; 0: no wait)\n\
+\x20 --place-rotate N      Inkling-2 on a discrete card: a reply gives its place there to the\n\
+\x20                       request that has waited longest for one after N tokens, and waits for\n\
+\x20                       its next turn (default 0: a place is held to the end of the reply)\n\
 \x20 --no-remote-media     do not fetch http(s) image / audio / video URLs (data: URLs only)\n\
 \x20 --local-media         also accept local paths and file:// URLs as media (trusted clients only)\n\
 \x20 --tls-cert FILE --tls-key FILE  HTTPS with this certificate chain and key (PEM).\n\

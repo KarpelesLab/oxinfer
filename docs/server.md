@@ -1332,6 +1332,8 @@ other families' sessions are let go of only under memory pressure). The Status v
 | `decode_chunk` | model option | most prompt tokens a chunk reads, alone or beside other requests (default 0: the model's chunk). A prompt read alone takes the smaller chunks too: with 512, Llama-3.2-1B Q4_K_M on a DGX Spark reads a new prompt of 544 to 10731 tokens 4% to 11% slower on CUDA (chunks of 2048 without it: 347 ms against 329 for 5359 tokens) and as fast on the CPU, whose chunk is 512 already ([the measurements](performance.md#the-third-round-sessions-that-could-not-go-back-send-chunk-ends-december-17)) |
 | `decode_share` | model option | percent of the model's time the decoding requests have while a long prompt is read (default 90; 0: one step between two chunks; at most 95) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |
+| `plan_room_wait` | `--plan-room-wait`, server option | seconds a request waits for room on a discrete card for its model's decode plan, or the weights it reads, before its steps run on the host (default 120; 15 at most while no other request of the server runs; 0: no wait): [the sixth round](#a-sixth-round-what-the-fifth-left) |
+| `place_rotate` | `--place-rotate`, server option | tokens of its reply after which a request gives its place on a discrete card to the request that has waited longest for one (Inkling-2; default 0: a place is held to the end of the reply): [the sixth round](#a-sixth-round-what-the-fifth-left) |
 
 The library has them as `ServerOptions::parallel` / `ServerOptions::session_cache` and
 `EnginePool::new(engine, slots, BatchOptions)` (`Engine::fork` for one more session of a loaded

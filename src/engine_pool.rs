@@ -290,7 +290,7 @@ pub struct EnginePool {
     budget: AtomicU64,
     /// The adapters attached since the load, by name.
     adapters: Mutex<Vec<PoolAdapter>>,
-    gate: (Mutex<Gate>, Condvar),
+    gate: Arc<(Mutex<Gate>, Condvar)>,
     /// Held while an arrival claims its session's place on the device.
     claims: Mutex<()>,
 }
@@ -540,6 +540,18 @@ impl EnginePool {
         lock(&slots[0].engine)
             .lm
             .set_room_hook(Box::new(move || idle.upgrade().is_some_and(|s| release_idle(&s, None))));
+        // Where a reply gives its place on the device to a request that waits for a session
+        // ([`crate::inkling::set_place_rotate`]), the requests waiting here ask again at once.
+        let gate = Arc::new((Mutex::new(Gate::default()), Condvar::new()));
+        let woken = Arc::downgrade(&gate);
+        lock(&slots[0].engine).lm.set_place_waker(Box::new(move || {
+            if let Some(g) = woken.upgrade() {
+                let mut gate = lock(&g.0);
+                gate.released = gate.released.wrapping_add(1);
+                drop(gate);
+                g.1.notify_all();
+            }
+        }));
         // And a step short of device memory for the copy of its session's KV caches (Qwen
         // and Gemma on a discrete card), or for a decode plan, has an idle session's copy
         // freed: the least recently used of every pool's, since the card is every model's.
@@ -556,7 +568,7 @@ impl EnginePool {
             group,
             budget: AtomicU64::new(u64::MAX),
             adapters: Mutex::new(Vec::new()),
-            gate: (Mutex::new(Gate::default()), Condvar::new()),
+            gate,
             claims: Mutex::new(()),
         }
     }
@@ -988,6 +1000,14 @@ impl EnginePool {
             slot.claiming.store(false, Ordering::Release);
             if wait {
                 return None;
+            }
+            // (Places taken in turns: the other requests waiting for one ask again now, so
+            // that the replies know whether to give theirs.)
+            if crate::inkling::place_rotate() > 0 {
+                let mut g = lock(&self.gate.0);
+                g.released = g.released.wrapping_add(1);
+                drop(g);
+                self.gate.1.notify_all();
             }
         }
         if let Err(e) = engine.set_adapter_tag(&tag) {

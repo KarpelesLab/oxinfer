@@ -2083,6 +2083,14 @@ impl Lm {
             _ => {}
         }
     }
+    /// [`crate::inkling::Inkling2Model::set_place_waker`] (the families without places take none).
+    fn set_place_waker(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        match self {
+            Lm::Inkling2 { model, .. } => model.set_place_waker(wake),
+            Lm::Inkling2Dspark { dec } => dec.model().set_place_waker(wake),
+            _ => {}
+        }
+    }
     /// [`Engine::on_device`].
     fn on_device(&self) -> bool {
         match self {

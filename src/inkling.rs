@@ -1374,9 +1374,43 @@ pub(crate) fn device_sessions_bytes() -> usize {
     cuda::sessions_bytes()
 }
 
-/// Requests that stopped between two passes to wait for room on their device, and sessions
-/// that left the device for an older waiting request ([`room_waits`]).
-pub(crate) static ROOM_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Requests that stopped between two passes to wait for room on their device, sessions
+/// that left the device for an older waiting request ([`room_waits`]), and replies that
+/// gave their place to a waiting request ([`place_yields`]).
+pub(crate) static ROOM_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`set_place_rotate`]'s (`usize::MAX`: not set).
+static PLACE_ROTATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// After how many tokens of its reply a request that has a place on a device whose
+/// sessions take room of their own (Inkling-2 on a discrete CUDA card) gives it to the
+/// request that has waited longest for one, and waits for the next in its turn (0: never,
+/// a place is held to the end of the reply). The places are then taken in turns of that
+/// many tokens: with more requests than places, a request's first tokens come after the
+/// turns before it instead of after whole replies, and every reply pauses while the others
+/// have their turns. A server sets it (`place_rotate`); `OXINFER_INKLING_ROTATE=N` is the
+/// same and wins.
+pub fn set_place_rotate(tokens: usize) {
+    PLACE_ROTATE.store(tokens.min(usize::MAX - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_place_rotate`]'s, or the environment's.
+pub fn place_rotate() -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(n) = *ENV.get_or_init(|| std::env::var("OXINFER_INKLING_ROTATE").ok().and_then(|v| v.parse().ok())) {
+        return n;
+    }
+    match PLACE_ROTATE.load(std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => 0,
+        n => n,
+    }
+}
+
+/// How many times a reply gave its place on the device to a waiting request
+/// ([`set_place_rotate`]), in this process.
+pub fn place_yields() -> u64 {
+    ROOM_WAITS[2].load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// How many times a request that had its place on a device waited for room there before
 /// going on (its prompt longer than its place was given for, or its reply past what it was
@@ -1481,6 +1515,9 @@ pub struct Inkling2Session {
     /// The length of that request's prompt once known ([`Inkling2Model::expect_device`]; 0:
     /// not yet): the room is asked for the whole of it before its first pass.
     pub(crate) dev_prompt: usize,
+    /// The position the session was at when it last got its place back from other requests
+    /// ([`set_place_rotate`]: its turn is counted from there, or from the prompt's end).
+    pub(crate) dev_from: usize,
     /// Checkpoints of earlier positions, lowest first ([`Inkling2Model::checkpoint`]; shared by
     /// the session's copies).
     pub(crate) checkpoints: Vec<std::sync::Arc<Checkpoint>>,
@@ -1674,6 +1711,8 @@ pub struct Inkling2Model<'a> {
     retired: Vec<Box<dyn DevEngine>>,
     /// [`Self::set_room_hook`].
     room: std::sync::OnceLock<RoomHook>,
+    /// [`Self::set_place_waker`]'s.
+    waker: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Bytes of weights a GPU engine may keep mapped (None: no limit): above it the passes stay
     /// on the CPU (a phone's GPU working set or app limit, `crate::stream::DeviceMemory`).
     pub gpu_budget: Option<u64>,
@@ -2246,6 +2285,7 @@ impl<'a> Inkling2Model<'a> {
             device: Default::default(),
             retired: Vec::new(),
             room: std::sync::OnceLock::new(),
+            waker: std::sync::OnceLock::new(),
             gpu_budget: None,
             weight_bytes: files.total_bytes(),
             act_planes: default_act_planes(),
@@ -2361,6 +2401,7 @@ impl<'a> Inkling2Model<'a> {
             dev_room: 0,
             dev_step: 0,
             dev_prompt: 0,
+            dev_from: 0,
             checkpoints: Vec::new(),
             floor: 0,
         }
@@ -2625,6 +2666,24 @@ impl<'a> Inkling2Model<'a> {
         let _ = self.room.set(hook);
     }
 
+    /// What is called when a place on the model's device is free for a request that waits
+    /// for one outside the model (a reply gave its own: [`set_place_rotate`]): what owns the
+    /// sessions has the requests waiting for a session ask again at once. Set once.
+    pub fn set_place_waker(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.waker.set(wake);
+    }
+
+    /// [`Self::set_place_waker`]'s, from a pass.
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn wake_places(&self) {
+        if let Some(w) = self.waker.get() {
+            w();
+        }
+    }
+
     /// [`Self::set_room_hook`]'s hook, from a pass.
     #[cfg_attr(
         not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
@@ -2676,7 +2735,7 @@ impl<'a> Inkling2Model<'a> {
         let step = room.clamp(1, claim_step());
         let got = self.device()?.claim(self, sess, from + CLAIM_PROMPT + step);
         if got.is_some() {
-            (sess.dev_step, sess.dev_prompt) = (step, 0);
+            (sess.dev_step, sess.dev_prompt, sess.dev_from) = (step, 0, 0);
         }
         got
     }
@@ -2712,7 +2771,7 @@ impl<'a> Inkling2Model<'a> {
     /// is still its request's: what [`Self::claim_device_for`] and [`Self::expect_device`]
     /// said of it carries over.
     pub(crate) fn carry_place(old: &Inkling2Session, new: &mut Inkling2Session) {
-        (new.dev_step, new.dev_prompt) = (old.dev_step, old.dev_prompt);
+        (new.dev_step, new.dev_prompt, new.dev_from) = (old.dev_step, old.dev_prompt, old.dev_from);
     }
 
     /// The request [`Self::claim_device_for`] gave a place to ended: the room it was promised
