@@ -101,6 +101,10 @@ fn families(base: &Path) -> Vec<Family> {
             ("mtp", "0".into()),
             ("draft", draft.to_str().unwrap().into()),
             ("draft_fixed", "1".into()),
+            // (DSpark verifies with the fast kernels by default on Metal, whose rounding
+            // goes by the round's length and by the GPU: the tiny model's clean reply was
+            // 1.03 from the CPU's on the CI runner's GPU. The exact ones are the CPU's.)
+            ("fast_verify", "0".into()),
         ],
         &[],
         false,
@@ -135,7 +139,11 @@ fn families(base: &Path) -> Vec<Family> {
     deepseek4::tiny::write_draft(&draft, &cfg, 3, 5).unwrap();
     add(
         "deepseek41+dspark",
-        &[("draft", draft.to_str().unwrap().into()), ("draft_fixed", "1".into())],
+        &[
+            ("draft", draft.to_str().unwrap().into()),
+            ("draft_fixed", "1".into()),
+            ("fast_verify", "0".into()),
+        ],
         &[],
         false,
     );
