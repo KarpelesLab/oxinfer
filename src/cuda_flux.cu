@@ -78,6 +78,14 @@ extern "C" __global__ void __launch_bounds__(256) fx_resid(float* x, const float
     for (u32 i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) xr[i] += gate[i] * (yr[i] + bias[i]);
 }
 
+// GELU (tanh form) as a sigmoid(2 t): the CPU's form (`kernels::gelu_tanh`). 0.5 a (1 + tanhf(t))
+// cancels for negative a, and `--use_fast_math` (these kernels' build) makes tanhf the hardware's
+// approximation (about 5e-4): as the decode kernels' `dgelu` (`cuda_decode.cu`).
+__device__ __forceinline__ float fx_gelu1(float a) {
+    float t = 0.7978845608028654f * (a + 0.044715f * a * a * a);
+    return a / (1.f + expf(-2.f * t));
+}
+
 // ---- gelu_tanh(m[r] + bias) over rows of n floats (ms apart) as input rows (hs values apart).
 // Grid (blocks, rows).
 template <bool WIDE>
@@ -87,8 +95,7 @@ __device__ __forceinline__ void fx_gelu_body(const float* m, u64 ms, const float
     for (u32 i = blockIdx.x * 256 + threadIdx.x; 2 * i < n; i += gridDim.x * 256) {
         float2 v = *(const float2*)(r + 2 * i), b = *(const float2*)(bias + 2 * i);
         float a0 = v.x + b.x, a1 = v.y + b.y;
-        float g0 = 0.5f * a0 * (1.f + tanhf(0.7978845608028654f * (a0 + 0.044715f * a0 * a0 * a0)));
-        float g1 = 0.5f * a1 * (1.f + tanhf(0.7978845608028654f * (a1 + 0.044715f * a1 * a1 * a1)));
+        float g0 = fx_gelu1(a0), g1 = fx_gelu1(a1);
         top = max(top, fx_top(g0, g1));
         fx_put<WIDE>(xh, blockIdx.y, hs, i, g0, g1);
     }

@@ -270,9 +270,11 @@ fn check_passes(glu: bool) {
         swiglu: glu,
     };
     let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
+    // (Split: 1.7e-7 to 2.0e-7 on a DGX Spark; 1.0e-6 to 1.2e-6 when the GELU was
+    // `0.5 a (1 + tanhf(t))`, which the SwiGLU passes never took.)
     for (inputs, masked, tol) in [
-        (InputPrecision::Split, false, 2e-5),
-        (InputPrecision::Split, true, 2e-5),
+        (InputPrecision::Split, false, 6e-7),
+        (InputPrecision::Split, true, 6e-7),
         (InputPrecision::Half, false, 5e-3),
         (InputPrecision::Half, true, 5e-3),
     ] {
@@ -306,6 +308,62 @@ fn check_passes(glu: bool) {
     // The mask changes the result (the kernel reads it).
     let (a, b) = (reference(None), reference(Some(&mask)));
     assert!(a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-3));
+}
+
+/// `fx_gelu_w` (the MLP's activation as f32 rows) against the tanh GELU in f64 and the CPU's
+/// `kernels::gelu_tanh`, value by value over gates of -8 to 8: to 5e-5 of each value, the
+/// negative ones too. (As `0.5 a (1 + tanhf(t))` under the kernels' `--use_fast_math` the
+/// values at gates under -2 were off by up to their own size: the sum cancels there, on a
+/// tanh good to about 5e-4.)
+#[test]
+fn gelu_matches_definition() {
+    let Some(be) = cuda() else { return };
+    let Some(fx) = CudaFlux::new(be) else { return };
+    assert!(be.bind());
+    let (rows, n) = (3usize, 4096usize);
+    let mut seed = 5u64;
+    // Gates spread over -8..8, and a share of small ones.
+    let x: Vec<f32> = (0..rows * n)
+        .map(|i| rnd(&mut seed) * if i % 4 == 0 { 0.5 } else { 16.0 })
+        .collect();
+    let bias: Vec<f32> = f32s(n, 0.25, &mut seed);
+    let bytes = |v: &[f32]| be.upload_bytes(v.as_ptr() as *const u8, std::mem::size_of_val(v)).unwrap();
+    let (xd, bd) = (bytes(&x), bytes(&bias));
+    let flag = bytes(&[0f32]);
+    let mut out = 0u64;
+    assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut out, rows * n * 4) }, 0);
+    assert!(be.launch(
+        fx.f.gelu[1],
+        ((n as u32 / 2).div_ceil(256), rows as u32),
+        256,
+        &mut args![xd, n as u64, bd, n as u32, out, n as u64, flag],
+    ));
+    let mut got = vec![0f32; rows * n];
+    assert_eq!(unsafe { be.cu.cuCtxSynchronize() }, 0);
+    assert_eq!(
+        unsafe { be.cu.cuMemcpyDtoH_v2(got.as_mut_ptr() as *mut c_void, out, rows * n * 4) },
+        0
+    );
+    for p in [xd, bd, out, flag] {
+        unsafe { be.cu.cuMemFree_v2(p) };
+    }
+    let (mut worst, mut worst_cpu) = (0f64, 0f64);
+    for (i, &g) in got.iter().enumerate() {
+        let a = x[i] + bias[i % n];
+        // (The same function as `gelu` above, in the form that keeps a negative gate's digits:
+        // 0.5 (1 + tanh t) is 1 / (1 + exp(-2 t)), and in f64 too the sum is 0 from t = -19.)
+        let v = a as f64;
+        let want = v / (1.0 + (-2.0 * 0.7978845608028654 * (v + 0.044715 * v * v * v)).exp());
+        let cpu = crate::kernels::gelu_tanh(a) as f64;
+        let rel = |v: f64| (g as f64 - v).abs() / v.abs().max(1e-30);
+        worst = worst.max(rel(want));
+        worst_cpu = worst_cpu.max(rel(cpu));
+        assert!(
+            rel(want) < 5e-5,
+            "gelu({a}) is {g} on the device, {want} by the definition, {cpu} on the CPU"
+        );
+    }
+    println!("fx_gelu_w: largest relative difference {worst:.2e} from the definition, {worst_cpu:.2e} from the CPU's");
 }
 
 fn cuda() -> Option<&'static CudaBackend> {
@@ -436,8 +494,8 @@ fn qwen_variant_matches_definition() {
     let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
     let mut results = Vec::new();
     for (inputs, split, tol) in [
-        (InputPrecision::Split, ni, 2e-5),
-        (InputPrecision::Split, n0, 2e-5),
+        (InputPrecision::Split, ni, 6e-7),
+        (InputPrecision::Split, n0, 6e-7),
         (InputPrecision::Half, n0, 5e-3),
     ] {
         let want = reference(split);
@@ -576,7 +634,7 @@ fn sd3_passes_match_definition() {
     };
     let want = reference();
     let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
-    for (inputs, tol) in [(InputPrecision::Split, 2e-5), (InputPrecision::Half, 5e-3)] {
+    for (inputs, tol) in [(InputPrecision::Split, 6e-7), (InputPrecision::Half, 5e-3)] {
         let inp = Sd3Input {
             img: &img,
             n_img: ni,
