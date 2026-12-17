@@ -166,6 +166,11 @@ def main():
                     miss += 1
                 elif open(p).read() == r["text"]:
                     ok += 1
+                else:
+                    want, got = open(p).read(), r["text"]
+                    at = next((j for j, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
+                    print(f"  request {convs.index(m)} differs from its reply alone at character {at} of "
+                          f"{len(want)}: alone {want[at:at + 40]!r}, here {got[at:at + 40]!r}", flush=True)
             same = f"{ok}/{n - miss}" + (f" ({miss} without a reference)" if miss else "")
         toks = [r["usage"].get("completion_tokens", 0) for r in res]
         ptoks = [r["usage"].get("prompt_tokens", 0) for r in res]

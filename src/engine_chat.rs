@@ -871,7 +871,7 @@ impl Engine {
             let last = parts.last().copied();
             // (What the session holds already, for the requests that wait with this one.)
             if let (Some(g), Some(t)) = (sharing, &ticket) {
-                self.lend(g, t, &ids, skip);
+                self.lend(g, t, &ids, skip, last.is_some_and(|l| l > skip));
             }
             let parts = parts.into_iter().flat_map(move |b| {
                 let between = mid.filter(|_| Some(b) == last);
@@ -925,7 +925,7 @@ impl Engine {
                     eprintln!("[prompt cache: {e:#}]");
                 }
                 if is_cut && let (Some(g), Some(t)) = (sharing, &ticket) {
-                    self.lend(g, t, &ids, b);
+                    self.lend(g, t, &ids, b, Some(b) != last);
                 }
             }
         }
@@ -980,8 +980,9 @@ impl Engine {
     /// Keeps the session's state for the other waiting requests of the model whose prompts
     /// start with the `at` first tokens of `ids` (`crate::prompt_share`), when the session
     /// stands there after passes that are the prompt's own, some request waits for it and the
-    /// memory allows; those requests are told what they have left to read.
-    fn lend(&self, g: &crate::batch::Group, ticket: &crate::prompt_share::Ticket<'_>, ids: &[u32], at: usize) {
+    /// memory allows; those requests are told what they have left to read. `more`: the
+    /// session reads on to a later cut of this prompt.
+    fn lend(&self, g: &crate::batch::Group, ticket: &crate::prompt_share::Ticket<'_>, ids: &[u32], at: usize, more: bool) {
         /// Under this many tokens a state is not worth its copies (the recurrent states of a
         /// Qwen3.8-27B session are 150 MB whatever the tokens).
         const MIN: usize = 16;
@@ -989,7 +990,7 @@ impl Engine {
             return;
         }
         let share = g.share();
-        let wanted = share.wanted(ticket, &self.fingerprint, ids, at);
+        let wanted = share.wanted(ticket, &self.fingerprint, ids, at, more);
         if wanted.is_empty() {
             return;
         }

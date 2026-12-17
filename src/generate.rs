@@ -534,7 +534,20 @@ fn prefill_inner<M: TextLm + ?Sized>(
 /// what changes is when: the requests that come together each took a step of the model for
 /// that token, one after the other, where one step now gives all of them their first token
 /// (Qwen3.8-27B on a DGX Spark: 71 ms a step whatever its rows up to 8).
-pub fn prompt_row<M: TextLm>(model: &M, sess: &mut M::Sess, ids: &[u32], overrides: &[(usize, Vec<f32>)]) -> Option<Vec<f32>> {
+///
+/// With the logits comes the request's registration as a decoding one, which the caller keeps
+/// while it decodes the reply plainly ([`decode`]: its steps are rows of the same steps) and
+/// drops after: the thread is without the model's turn until then, as between two steps of a
+/// decoding loop. Dropped here, the registration took the turn back first, behind the
+/// prompts of every request that came with this one: 24 requests of Qwen3.8-27B with prompts
+/// of 130 tokens had their first tokens computed after 0.4 to 8.6 s and given after 9.3 to
+/// 11.1 s.
+pub fn prompt_row<M: TextLm>(
+    model: &M,
+    sess: &mut M::Sess,
+    ids: &[u32],
+    overrides: &[(usize, Vec<f32>)],
+) -> Option<(Vec<f32>, crate::batch::Decoding)> {
     let &[token] = ids else { return None };
     if !overrides.is_empty() || !crate::batch::contended() || !prompt_rows() {
         return None;
@@ -548,10 +561,8 @@ pub fn prompt_row<M: TextLm>(model: &M, sess: &mut M::Sess, ids: &[u32], overrid
     }
     crate::batch::set_remaining(0);
     let t0 = Instant::now();
-    // (The turn comes back when the registration drops: what follows the prompt may be
-    // rounds of the request's own.)
+    let batched = crate::batch::decoding();
     let logits = {
-        let _batched = crate::batch::decoding();
         let _decode = crate::pool::decode_scope();
         crate::batch::decode_step(model, sess, token)
     };
@@ -561,7 +572,7 @@ pub fn prompt_row<M: TextLm>(model: &M, sess: &mut M::Sess, ids: &[u32], overrid
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
-    Some(logits)
+    Some((logits, batched))
 }
 
 /// `OXINFER_PROMPT_ROW=0`: a prompt's last token is a step of its request's own beside

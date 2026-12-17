@@ -104,7 +104,12 @@ impl PromptShare {
     /// The other waiting requests of `model` whose prompts start with the `at` first tokens of
     /// `ids` and go on after them, when no state of those tokens is kept yet: their group
     /// members and the tokens each has left after `at` (empty: nothing to keep a state for).
-    pub fn wanted(&self, me: &Ticket<'_>, model: &str, ids: &[u32], at: usize) -> Vec<(Option<u64>, usize)> {
+    ///
+    /// `more`: the reader goes on to a later cut of `ids`. The requests of the very same
+    /// prompt are then left out, they take the state of that cut (the same prompt has the
+    /// same cuts): a state kept at each cut for them was a copy for nothing (163 MB and 98 ms
+    /// at the system prompt's end of Qwen3.8-27B on a DGX Spark, with 7 requests of one prompt).
+    pub fn wanted(&self, me: &Ticket<'_>, model: &str, ids: &[u32], at: usize, more: bool) -> Vec<(Option<u64>, usize)> {
         let st = self.lock();
         let head = &ids[..at];
         if st.states.iter().any(|s| s.model == model && s.tokens == head) {
@@ -113,6 +118,7 @@ impl PromptShare {
         st.waiting
             .iter()
             .filter(|w| w.key != me.key && w.model == model && w.ids.len() > at && w.ids.starts_with(head))
+            .filter(|w| !(more && *w.ids == *ids))
             .map(|w| (w.member, w.ids.len() - at))
             .collect()
     }
@@ -171,17 +177,22 @@ mod tests {
         let share = PromptShare::default();
         let a = share.wait("m", &[1, 2, 3, 4], Some(1));
         // (Alone: nobody to keep a state for.)
-        assert!(share.wanted(&a, "m", &[1, 2, 3, 4], 2).is_empty());
+        assert!(share.wanted(&a, "m", &[1, 2, 3, 4], 2, false).is_empty());
         let b = share.wait("m", &[1, 2, 3, 9, 9], Some(2));
         let c = share.wait("m", &[1, 2], Some(3));
         let d = share.wait("other", &[1, 2, 3, 4], Some(4));
         // b goes on after [1, 2] and after [1, 2, 3]; c ends at [1, 2]; d is another model's.
-        assert_eq!(share.wanted(&a, "m", &[1, 2, 3, 4], 2), vec![(Some(2), 3)]);
-        assert_eq!(share.wanted(&a, "m", &[1, 2, 3, 4], 3), vec![(Some(2), 2)]);
-        assert!(share.wanted(&a, "m", &[1, 2, 3, 4], 4).is_empty());
+        assert_eq!(share.wanted(&a, "m", &[1, 2, 3, 4], 2, true), vec![(Some(2), 3)]);
+        assert_eq!(share.wanted(&a, "m", &[1, 2, 3, 4], 3, false), vec![(Some(2), 2)]);
+        assert!(share.wanted(&a, "m", &[1, 2, 3, 4], 4, false).is_empty());
+        // A request of the same prompt waits for the reader's last cut.
+        let e = share.wait("m", &[1, 2, 3, 4], Some(5));
+        assert_eq!(share.wanted(&a, "m", &[1, 2, 3, 4], 2, true), vec![(Some(2), 3)]);
+        assert_eq!(share.wanted(&a, "m", &[1, 2, 3, 4], 3, false), vec![(Some(2), 2), (Some(5), 1)]);
+        drop(e);
         share.publish(state("m", &[1, 2]));
         // (Kept once.)
-        assert!(share.wanted(&a, "m", &[1, 2, 3, 4], 2).is_empty());
+        assert!(share.wanted(&a, "m", &[1, 2, 3, 4], 2, false).is_empty());
         assert_eq!(share.states("m").len(), 1);
         assert_eq!(share.states("other").len(), 0);
         assert_eq!(share.bytes(), 4);

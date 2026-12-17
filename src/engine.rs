@@ -5926,17 +5926,19 @@ impl PendingTurn {
                 if (drafter.is_none() || guided || !sampler.plain_greedy()) && ids.len() == 1 && crate::batch::contended() =>
             {
                 let base = sess.pos;
-                let logits = match generate::prompt_row(*model, sess, &ids, &overrides) {
-                    Some(l) => l,
+                let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some((l, row)) => (l, Some(row)),
                     None => {
                         let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
-                        model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1)
+                        (model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1), None)
                     }
                 };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(sess.pos);
                 if max == 0 {
                     empty(0.0)
+                } else if row.is_some() {
+                    generate::decode(*model, sess, logits, sampler, stop, max, &mut cb)
                 } else {
                     plain!(*model, sess, base, logits, max)
                 }
@@ -5973,19 +5975,22 @@ impl PendingTurn {
                 for &(p, gh, gw) in &spans {
                     sess.add_vision_span(base + p, gh, gw);
                 }
-                // (A prompt's last token beside other requests: a row of their next step.)
-                let logits = match generate::prompt_row(*model, sess, &ids, &overrides) {
-                    Some(l) => l,
+                // (A prompt's last token beside other requests: a row of their next step, and
+                // the reply's steps after it without the turn in between: `prompt_row`.)
+                let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some((l, row)) => (l, Some(row)),
                     None => {
                         let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
                         // The last row's head on the device when there is one (the CPU's took ~1-4 ms).
-                        model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1)
+                        (model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1), None)
                     }
                 };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(sess.pos);
                 if max == 0 {
                     empty(0.0)
+                } else if row.is_some() {
+                    generate::decode(*model, sess, logits, sampler, stop, max, &mut cb)
                 } else {
                     plain!(*model, sess, base, logits, max)
                 }
@@ -6245,18 +6250,18 @@ impl PendingTurn {
                 if let Some(lk) = lookup.as_mut() {
                     lk.opts.max_draft = lk.opts.max_draft.min(model.max_draft());
                 }
-                let logits = match generate::prompt_row(*model, sess, &ids, &overrides) {
-                    Some(l) => l,
+                let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some((l, row)) => (l, Some(row)),
                     None => {
                         let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
-                        model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1)
+                        (model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1), None)
                     }
                 };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(sess.pos);
                 if max == 0 {
                     empty(0.0)
-                } else if !model.can_rollback() {
+                } else if row.is_some() || !model.can_rollback() {
                     // (A device whose sessions cannot go back: no lookup rounds.)
                     generate::decode(*model, sess, logits, sampler, stop, max, &mut cb)
                 } else {
