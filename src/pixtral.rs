@@ -39,6 +39,12 @@ pub struct PixtralConfig {
     pub image_token_id: u32,
     pub image_break_token_id: u32,
     pub image_end_token_id: u32,
+    /// Images prepared as mistral-common does (Mistral 5) rather than as transformers'
+    /// `PixtralProcessor`: a side over `image_size` scaled with Python's `round`, the image
+    /// always resized to whole merged tokens, in float32 with OpenCV's area interpolation.
+    pub area_resize: bool,
+    /// The projector's GELU in its tanh approximation (`projector_gelu_tanh_approximate`).
+    pub gelu_tanh: bool,
 }
 
 impl PixtralConfig {
@@ -69,6 +75,9 @@ impl PixtralConfig {
                 }
                 _ => Ok(None),
             };
+        }
+        if crate::mistral5::is_native_dir(dir) {
+            return Self::from_params(dir);
         }
         let Ok(b) = crate::fsx::read(&dir.join("config.json")) else {
             return Ok(None);
@@ -109,6 +118,47 @@ impl PixtralConfig {
             image_token_id: c["image_token_index"].as_u64().map_or_else(|| id("[IMG]", 10), |x| x as u32),
             image_break_token_id: id("[IMG_BREAK]", 12),
             image_end_token_id: id("[IMG_END]", 13),
+            area_resize: false,
+            gelu_tanh: false,
+        }))
+    }
+
+    /// The tower of a Mistral 5 release in Mistral's layout (`params.json` `vision_encoder`);
+    /// None without one.
+    fn from_params(dir: &Path) -> Result<Option<Self>> {
+        let c: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("params.json"))?)?;
+        let v = &c["vision_encoder"];
+        if !v.is_object() {
+            return Ok(None);
+        }
+        let u = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .with_context(|| format!("params.json: no vision_encoder.{k}"))
+        };
+        if v["mm_projector_id"].as_str().is_some_and(|p| p != "patch_merge") {
+            bail!("params.json: an unknown projector, {}", v["mm_projector_id"]);
+        }
+        if v["add_pre_mm_projector_layer_norm"].as_bool() == Some(false) || v["adapter_bias"].as_bool() == Some(true) {
+            bail!("params.json: a projector without its norm, or with biases, is not supported");
+        }
+        Ok(Some(Self {
+            hidden_size: u("hidden_size")?,
+            intermediate_size: u("intermediate_size")?,
+            num_hidden_layers: u("num_hidden_layers")?,
+            num_attention_heads: u("num_attention_heads")?,
+            patch_size: u("patch_size")?,
+            image_size: u("max_image_size").or_else(|_| u("image_size"))?,
+            rope_theta: v["rope_theta"].as_f64().unwrap_or(10_000.0),
+            spatial_merge_size: u("spatial_merge_size").unwrap_or(1),
+            image_mean: CLIP_MEAN,
+            image_std: CLIP_STD,
+            image_token_id: u("image_token_id").unwrap_or(10) as u32,
+            image_break_token_id: u("image_break_token_id").unwrap_or(12) as u32,
+            image_end_token_id: u("image_end_token_id").unwrap_or(13) as u32,
+            area_resize: true,
+            gelu_tanh: v["projector_gelu_tanh_approximate"].as_bool().unwrap_or(false),
         }))
     }
 
@@ -136,6 +186,7 @@ impl PixtralConfig {
             false => load_vocab(model),
         };
         let id = |s: &str, d: u32| tok.as_ref().and_then(|t| t.token_to_id(s)).unwrap_or(d);
+        let mistral5 = crate::config::model_type(model).is_ok_and(|m| crate::mistral5::is_model_type(&m));
         Ok(Self {
             hidden_size: u("clip.vision.embedding_length")?,
             intermediate_size: u("clip.vision.feed_forward_length")?,
@@ -150,6 +201,9 @@ impl PixtralConfig {
             image_token_id: id("[IMG]", 10),
             image_break_token_id: id("[IMG_BREAK]", 12),
             image_end_token_id: id("[IMG_END]", 13),
+            // (A Mistral 5 model: its tower's file is prepared for as the release is.)
+            area_resize: mistral5,
+            gelu_tanh: mistral5,
         })
     }
 }
@@ -314,9 +368,21 @@ impl<'a> PixtralTower<'a> {
             }
             Ok(w)
         };
+        // Float32 weights as the f32 rows of a dense matrix (no bf16 rounding).
+        let dense = |n: &str| -> Result<Lin<'a>> {
+            let bytes: Vec<u8> = files.f32(n)?.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Ok(Lin::gguf(crate::ggml::GgufMatrix::from_bytes(
+                crate::ggml::GgmlType::F32,
+                &bytes,
+                h,
+                3 * p * p,
+            )?))
+        };
         let patch = if gguf {
             match f16("v.patch_embd.weight", h, 3 * p * p)? {
                 Some(l) => l,
+                // (The Mistral 5 conversions keep the convolution in float32.)
+                None if files.info("v.patch_embd.weight").is_some_and(|t| t.dtype == "F32") => dense("v.patch_embd.weight")?,
                 None => {
                     let (kind, bytes) = files
                         .ggml("v.patch_embd.weight")
@@ -327,17 +393,7 @@ impl<'a> PixtralTower<'a> {
         } else {
             let n = format!("{pre}patch_conv.weight");
             match files.info(&n).map(|i| i.dtype.as_str()) {
-                Some("F16") | Some("F32") => {
-                    // Float weights: as f32 rows of a dense matrix (no bf16 rounding).
-                    let w = files.f32(&n)?;
-                    let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    Lin::gguf(crate::ggml::GgufMatrix::from_bytes(
-                        crate::ggml::GgmlType::F32,
-                        &bytes,
-                        h,
-                        3 * p * p,
-                    )?)
-                }
+                Some("F16") | Some("F32") => dense(&n)?,
                 _ => Lin::bf16(files.bf16_conv(&n, &[h, 3, p, p])?),
             }
         };
@@ -390,7 +446,11 @@ impl<'a> PixtralTower<'a> {
         let c = &self.cfg;
         let (mut fw, mut fh) = (w as f64, h as f64);
         let ratio = (fh / c.image_size as f64).max(fw / c.image_size as f64);
-        if ratio > 1.0 {
+        if ratio > 1.0 && c.area_resize {
+            // (Python's `round`: halves to the even neighbour.)
+            fh = (fh / ratio).round_ties_even().max(1.0);
+            fw = (fw / ratio).round_ties_even().max(1.0);
+        } else if ratio > 1.0 {
             fh = (fh / ratio).floor();
             fw = (fw / ratio).floor();
         }
@@ -404,6 +464,25 @@ impl<'a> PixtralTower<'a> {
     pub fn preprocess(&self, rgb: &[u8], w: usize, h: usize) -> PixtralImage {
         let c = &self.cfg;
         let (tw, th) = self.target_size(w, h);
+        if c.area_resize {
+            let img = crate::resample::resize_area_rgb_f32(rgb, w, h, tw, th);
+            let p = c.patch_size;
+            let (pw, ph) = (tw / p, th / p);
+            let d = 3 * p * p;
+            let mut patches = vec![0f32; ph * pw * d];
+            for (i, row) in patches.chunks_mut(d).enumerate() {
+                let (pr, pc) = (i / pw, i % pw);
+                for ch in 0..3 {
+                    for y in 0..p {
+                        for x in 0..p {
+                            let v = img[((pr * p + y) * tw + pc * p + x) * 3 + ch] / 255.0;
+                            row[(ch * p + y) * p + x] = (v - c.image_mean[ch]) / c.image_std[ch];
+                        }
+                    }
+                }
+            }
+            return PixtralImage { patches, ph, pw };
+        }
         let img = if (tw, th) == (w, h) {
             rgb.to_vec()
         } else {
@@ -520,7 +599,11 @@ impl<'a> PixtralTower<'a> {
         linear(&self.linear_1, th, h, &mo, t, &mut a);
         for_chunks(&mut a, th, true, |_, r| {
             for v in r.iter_mut() {
-                *v = crate::bert::gelu_erf(*v);
+                *v = if self.cfg.gelu_tanh {
+                    gelu_tanh(*v)
+                } else {
+                    crate::bert::gelu_erf(*v)
+                };
             }
         });
         let mut out = vec![0f32; t * th];

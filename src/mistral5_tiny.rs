@@ -137,6 +137,95 @@ pub fn tiny_params(vocab: usize, over: Value) -> Value {
     j
 }
 
+/// `vision_encoder` of a tiny Pixtral tower: patches of 2 pixels merged 2 x 2, images of at
+/// most 24 pixels a side, the image tokens of [`tiny_tekken`].
+pub fn tiny_vision() -> Value {
+    json!({
+        "image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13,
+        "intermediate_size": 32, "num_hidden_layers": 2, "num_attention_heads": 2,
+        "mm_projector_id": "patch_merge", "spatial_merge_size": 2, "hidden_size": 16, "num_channels": 3,
+        "image_size": 24, "max_image_size": 24, "patch_size": 2, "rope_theta": 10000.0,
+        "add_pre_mm_projector_layer_norm": true, "adapter_bias": false, "projector_gelu_tanh_approximate": true,
+    })
+}
+
+/// [`write_engine_model`] with the tower of [`tiny_vision`].
+pub fn write_engine_model_vision(dir: &Path) -> Result<Mistral5Config> {
+    write_tiny(dir, &tiny_params(TINY_VOCAB, json!({"vision_encoder": tiny_vision()})))
+}
+
+/// The tower of the checkpoint in `dir` ([`write_engine_model_vision`]) as llama.cpp's
+/// `mmproj` file `path` (`clip` / `pixtral`, float32).
+pub fn write_tiny_mmproj(dir: &Path, path: &Path) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    let pc = crate::pixtral::PixtralConfig::load(dir)?.context("no vision tower")?;
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let h = Mistral5Config::load(dir)?.dim;
+    let (vh, inter, p, mm) = (pc.hidden_size, pc.intermediate_size, pc.patch_size, pc.spatial_merge_size.pow(2));
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut put = |to: String, from: String, shape: Vec<usize>| -> Result<()> {
+        tensors.push((to, shape, files.f32(&from).with_context(|| from.clone())?));
+        Ok(())
+    };
+    let (t, mp) = ("model.vision_tower.", "model.multi_modal_projector.");
+    put("v.patch_embd.weight".into(), format!("{t}patch_conv.weight"), vec![vh, 3 * p * p])?;
+    put("v.pre_ln.weight".into(), format!("{t}ln_pre.weight"), vec![vh])?;
+    for l in 0..pc.num_hidden_layers {
+        let (b, g) = (format!("{t}transformer.layers.{l}."), format!("v.blk.{l}."));
+        put(format!("{g}ln1.weight"), format!("{b}attention_norm.weight"), vec![vh])?;
+        put(format!("{g}ln2.weight"), format!("{b}ffn_norm.weight"), vec![vh])?;
+        for (to, from) in [
+            ("attn_q", "q_proj"),
+            ("attn_k", "k_proj"),
+            ("attn_v", "v_proj"),
+            ("attn_out", "o_proj"),
+        ] {
+            put(format!("{g}{to}.weight"), format!("{b}attention.{from}.weight"), vec![vh, vh])?;
+        }
+        put(
+            format!("{g}ffn_gate.weight"),
+            format!("{b}feed_forward.gate_proj.weight"),
+            vec![inter, vh],
+        )?;
+        put(
+            format!("{g}ffn_up.weight"),
+            format!("{b}feed_forward.up_proj.weight"),
+            vec![inter, vh],
+        )?;
+        put(
+            format!("{g}ffn_down.weight"),
+            format!("{b}feed_forward.down_proj.weight"),
+            vec![vh, inter],
+        )?;
+    }
+    put("mm.input_norm.weight".into(), format!("{mp}norm.weight"), vec![vh])?;
+    put(
+        "mm.patch_merger.weight".into(),
+        format!("{mp}patch_merger.merging_layer.weight"),
+        vec![vh, vh * mm],
+    )?;
+    put("mm.1.weight".into(), format!("{mp}linear_1.weight"), vec![h, vh])?;
+    put("mm.2.weight".into(), format!("{mp}linear_2.weight"), vec![h, h])?;
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("clip")),
+        ("general.type", Meta::Str("mmproj")),
+        ("clip.has_vision_encoder", Meta::Bool(true)),
+        ("clip.projector_type", Meta::Str("pixtral")),
+        ("clip.vision.projection_dim", Meta::U32(h as u32)),
+        ("clip.vision.image_size", Meta::U32(pc.image_size as u32)),
+        ("clip.vision.patch_size", Meta::U32(p as u32)),
+        ("clip.vision.embedding_length", Meta::U32(vh as u32)),
+        ("clip.vision.feed_forward_length", Meta::U32(inter as u32)),
+        ("clip.vision.block_count", Meta::U32(pc.num_hidden_layers as u32)),
+        ("clip.vision.attention.head_count", Meta::U32(pc.num_attention_heads as u32)),
+        ("clip.vision.spatial_merge_size", Meta::U32(pc.spatial_merge_size as u32)),
+        ("clip.rope.freq_base", Meta::F32(pc.rope_theta as f32)),
+        ("clip.vision.image_mean", Meta::F32s(pc.image_mean.to_vec())),
+        ("clip.vision.image_std", Meta::F32s(pc.image_std.to_vec())),
+    ];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}
+
 /// The tiny model with the tokenizer of [`tiny_tekken`], as the engine loads it.
 pub fn write_engine_model(dir: &Path) -> Result<Mistral5Config> {
     write_tiny(dir, &tiny_params(TINY_VOCAB, json!({})))
@@ -238,6 +327,34 @@ pub fn write_tiny(dir: &Path, params: &Value) -> Result<Mistral5Config> {
                     moe(&mut add, fp);
                 }
             }
+        }
+        // The Pixtral tower and its projector, when the params have one.
+        let ve = &params["vision_encoder"];
+        if ve.is_object() {
+            let u = |k: &str| ve[k].as_u64().unwrap_or(0) as usize;
+            let (vh, inter, p, m) = (u("hidden_size"), u("intermediate_size"), u("patch_size"), u("spatial_merge_size"));
+            add("vision_encoder.patch_conv.weight".into(), &[vh, 3, p, p], mat(3 * p * p, 2.0), 0.0);
+            add("vision_encoder.ln_pre.weight".into(), &[vh], 0.2, 1.0);
+            for l in 0..u("num_hidden_layers") {
+                let b = format!("vision_encoder.transformer.layers.{l}.");
+                add(format!("{b}attention_norm.weight"), &[vh], 0.2, 1.0);
+                add(format!("{b}ffn_norm.weight"), &[vh], 0.2, 1.0);
+                for w in ["wq", "wk", "wv", "wo"] {
+                    add(format!("{b}attention.{w}.weight"), &[vh, vh], mat(vh, 2.0), 0.0);
+                }
+                add(format!("{b}feed_forward.w1.weight"), &[inter, vh], mat(vh, 2.0), 0.0);
+                add(format!("{b}feed_forward.w2.weight"), &[vh, inter], mat(inter, 2.0), 0.0);
+                add(format!("{b}feed_forward.w3.weight"), &[inter, vh], mat(vh, 2.0), 0.0);
+            }
+            add("pre_mm_projector_norm.weight".into(), &[vh], 0.2, 1.0);
+            add(
+                "patch_merger.merging_layer.weight".into(),
+                &[vh, vh * m * m],
+                mat(vh * m * m, 2.0),
+                0.0,
+            );
+            add("vision_language_adapter.w_in.weight".into(), &[h, vh], mat(vh, 3.0), 0.0);
+            add("vision_language_adapter.w_out.weight".into(), &[h, h], mat(h, 3.0), 0.0);
         }
         if let Some(m) = &c.mtp {
             let p = "mtp_layers.0.".to_string();

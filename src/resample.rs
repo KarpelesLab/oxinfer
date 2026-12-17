@@ -126,6 +126,128 @@ pub fn resize_bicubic_rgb8_torchvision(rgb: &[u8], w: usize, h: usize, tw: usize
     resize(rgb, w, h, tw, th, false, true, Filter::Bicubic)
 }
 
+/// Resizes interleaved RGB8 `w`x`h` to `tw`x`th` in float32 (values 0 to 255) like OpenCV's
+/// `cv2.resize(float32 image, (tw, th), interpolation=cv2.INTER_AREA)`, which mistral-common
+/// prepares images with: each output pixel the average of the source area it covers when
+/// neither side grows (whole blocks when both ratios are integers), else OpenCV's stand-in for
+/// it, a linear interpolation between two source pixels with the area mode's weights.
+pub fn resize_area_rgb_f32(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32> {
+    assert!(w > 0 && h > 0 && tw > 0 && th > 0 && rgb.len() == w * h * 3);
+    let src: Vec<f32> = rgb.iter().map(|&v| v as f32).collect();
+    if (tw, th) == (w, h) {
+        return src;
+    }
+    // (As OpenCV computes them: the inverse of dst / src in doubles.)
+    let (sx, sy) = (1.0 / (tw as f64 / w as f64), 1.0 / (th as f64 / h as f64));
+    let mut out = vec![0f32; tw * th * 3];
+    if sx >= 1.0 && sy >= 1.0 {
+        let (ix, iy) = (sx as usize, sy as usize);
+        if (sx - ix as f64).abs() < f64::EPSILON && (sy - iy as f64).abs() < f64::EPSILON {
+            let scale = 1.0 / (ix * iy) as f32;
+            for dy in 0..th {
+                for dx in 0..tw {
+                    for c in 0..3 {
+                        let mut sum = 0f32;
+                        for y in 0..iy {
+                            for x in 0..ix {
+                                sum += src[((dy * iy + y) * w + dx * ix + x) * 3 + c];
+                            }
+                        }
+                        out[(dy * tw + dx) * 3 + c] = sum * scale;
+                    }
+                }
+            }
+            return out;
+        }
+        let (xt, yt) = (area_tab(w, tw, sx), area_tab(h, th, sy));
+        let mut buf = vec![0f32; tw * 3];
+        let mut sum = vec![0f32; tw * 3];
+        let mut prev = usize::MAX;
+        for &(dy, y, beta) in &yt {
+            buf.fill(0.0);
+            for &(dx, x, alpha) in &xt {
+                for c in 0..3 {
+                    buf[dx * 3 + c] += src[(y * w + x) * 3 + c] * alpha;
+                }
+            }
+            if dy != prev {
+                if prev != usize::MAX {
+                    out[prev * tw * 3..][..tw * 3].copy_from_slice(&sum);
+                }
+                for (s, b) in sum.iter_mut().zip(&buf) {
+                    *s = beta * b;
+                }
+                prev = dy;
+            } else {
+                for (s, b) in sum.iter_mut().zip(&buf) {
+                    *s += beta * b;
+                }
+            }
+        }
+        if prev != usize::MAX {
+            out[prev * tw * 3..][..tw * 3].copy_from_slice(&sum);
+        }
+        return out;
+    }
+    // A side grows: two taps per axis, `(first source index, weight of the next one)`.
+    let taps = |n_in: usize, n_out: usize, scale: f64| -> Vec<(usize, f32)> {
+        let inv = n_out as f64 / n_in as f64;
+        (0..n_out)
+            .map(|d| {
+                let s = (d as f64 * scale).floor() as usize;
+                let f = ((d + 1) as f64 - (s + 1) as f64 * inv) as f32;
+                let f = if f <= 0.0 { 0.0 } else { f - f.floor() };
+                if s >= n_in - 1 { (n_in - 1, 0.0) } else { (s, f) }
+            })
+            .collect()
+    };
+    let (xt, yt) = (taps(w, tw, sx), taps(h, th, sy));
+    // Rows first, as OpenCV's horizontal pass, then between two of them.
+    let mut rows = vec![0f32; h * tw * 3];
+    for y in 0..h {
+        for (dx, &(x, f)) in xt.iter().enumerate() {
+            for c in 0..3 {
+                let a = src[(y * w + x) * 3 + c];
+                rows[(y * tw + dx) * 3 + c] = if x + 1 < w {
+                    a * (1.0 - f) + src[(y * w + x + 1) * 3 + c] * f
+                } else {
+                    a
+                };
+            }
+        }
+    }
+    for (dy, &(y, f)) in yt.iter().enumerate() {
+        let y1 = (y + 1).min(h - 1);
+        for i in 0..tw * 3 {
+            out[dy * tw * 3 + i] = rows[y * tw * 3 + i] * (1.0 - f) + rows[y1 * tw * 3 + i] * f;
+        }
+    }
+    out
+}
+
+/// OpenCV's `computeResizeAreaTab`: `(output index, source index, weight)` of every source
+/// sample an output one averages, shrinking `n_in` to `n_out` (`scale` = in / out).
+fn area_tab(n_in: usize, n_out: usize, scale: f64) -> Vec<(usize, usize, f32)> {
+    let mut tab = Vec::new();
+    for d in 0..n_out {
+        let f1 = d as f64 * scale;
+        let f2 = f1 + scale;
+        let cell = scale.min(n_in as f64 - f1);
+        let s2 = (f2.floor() as usize).min(n_in - 1);
+        let s1 = (f1.ceil() as usize).min(s2);
+        if s1 as f64 - f1 > 1e-3 {
+            tab.push((d, s1 - 1, ((s1 as f64 - f1) / cell) as f32));
+        }
+        for s in s1..s2 {
+            tab.push((d, s, (1.0 / cell) as f32));
+        }
+        if f2 - s2 as f64 > 1e-3 {
+            tab.push((d, s2, ((f2 - s2 as f64).min(1.0).min(cell) / cell) as f32));
+        }
+    }
+    tab
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resize(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize, vertical_first: bool, int16: bool, filter: Filter) -> Vec<u8> {
     assert_eq!(rgb.len(), w * h * 3, "image size mismatch");
@@ -222,6 +344,34 @@ mod tests {
     /// Position-weighted checksum.
     fn checksum(v: &[u8]) -> u64 {
         v.iter().enumerate().map(|(i, &x)| (i as u64 + 1) * x as u64).sum()
+    }
+
+    /// OpenCV 5.1.0: `cv2.resize(pattern as float32, (tw, th), interpolation=cv2.INTER_AREA)`,
+    /// its position-weighted sum in doubles and two of its values. Both sides shrink (the
+    /// area table, whole blocks for 12x8 to 6x4), both grow, one of each, one unchanged.
+    #[test]
+    fn area_matches_opencv() {
+        let sum = |v: &[f32]| -> f64 { v.iter().enumerate().map(|(i, &x)| (i as f64 + 1.0) * x as f64).sum() };
+        for (tw, th, want, at5, near_end) in [
+            (17, 5, 4325651.090600014, 52.74359130859375, 120.1111068725586),
+            (28, 28, 366388138.5630679, 0.0, 77.0),
+            (5, 4, 242769.08589935303, 107.5726547241211, 150.0),
+            (13, 3, 916903.0210075378, 112.66667175292969, 88.66667175292969),
+            (26, 18, 130627110.0, 0.0, 77.0),
+            (7, 9, 2379961.2355031967, 39.846153259277344, 153.1538543701172),
+            (13, 12, 14539641.84723854, 7.0, 77.0),
+            (4, 3, 88576.77439880371, 147.7948760986328, 141.20513916015625),
+        ] {
+            let r = resize_area_rgb_f32(&pattern(), 13, 9, tw, th);
+            assert_eq!(r.len(), tw * th * 3);
+            let got = sum(&r);
+            assert!((got - want).abs() <= want * 2e-7, "{tw}x{th}: {got} for {want}");
+            assert!((r[5] as f64 - at5).abs() < 1e-4, "{tw}x{th}: {}", r[5]);
+            assert!((r[r.len() - 2] as f64 - near_end).abs() < 1e-4, "{tw}x{th}: {}", r[r.len() - 2]);
+        }
+        let crop: Vec<u8> = pattern().chunks(13 * 3).take(8).flat_map(|row| row[..12 * 3].to_vec()).collect();
+        let r = resize_area_rgb_f32(&crop, 12, 8, 6, 4);
+        assert_eq!((sum(&r), r[5]), (363846.0, 32.5));
     }
 
     #[test]

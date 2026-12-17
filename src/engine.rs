@@ -5246,6 +5246,11 @@ impl Engine {
             Family::Mistral4 => {
                 bail!("this checkpoint has no vision tower (for a GGUF model: no mmproj file beside it; set the mmproj option)")
             }
+            Family::Mistral5 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
+            Family::Mistral5 if crate::pixtral::PixtralConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
+            Family::Mistral5 => {
+                bail!("this checkpoint has no vision tower (for a GGUF model: no mmproj file beside it; set the mmproj option)")
+            }
             Family::Inkling2 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
             Family::Inkling2 if crate::inkling_vision::Inkling2VisionConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
             Family::Inkling2 if crate::gguf::is_gguf(&self.info.path) => {
@@ -7322,6 +7327,119 @@ mod tests {
         let dir = crate::testdir::path(&format!("ds4-engine-{tag}-{v41}"));
         crate::deepseek4::tiny::write_chat(&dir, v41, serde_json::json!({})).unwrap();
         dir
+    }
+
+    /// Mistral 5 takes images through its Pixtral tower, prepared as mistral-common does: a
+    /// picture is resized to whole merged tokens (a side over the maximum scaled down first)
+    /// and becomes rows of `[IMG]` each closed by `[IMG_BREAK]`, the last by `[IMG_END]`, in
+    /// front of the user's text; the reply depends on the picture and not on how the prompt
+    /// is cut into passes; a GGUF file with the tower's `mmproj` beside it renders the same
+    /// prompt and soft tokens; without a tower images are refused.
+    #[cfg(feature = "media")]
+    #[test]
+    fn mistral5_chat_with_images() {
+        let dir = crate::testdir::path("mi5-engine-vision");
+        crate::mistral5::tiny::write_engine_model_vision(&dir).unwrap();
+        // 10 x 6 pixels: 3 x 2 merged tokens of 4 pixels (resized to 12 x 8). 40 x 20: scaled
+        // to 24 x 12, 6 x 3 tokens.
+        let pics: Vec<PathBuf> = [(10, 6, 1u8), (10, 6, 90), (40, 20, 7)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h, seed))| {
+                let p = dir.join(format!("pic{i}.bmp"));
+                bmp(&p, w, h, seed);
+                p
+            })
+            .collect();
+        let pic = |i: usize| Attachments {
+            images: vec![pics[i].clone()],
+            ..Default::default()
+        };
+        let convo = |i: usize| {
+            vec![
+                Message::system("You look at pictures."),
+                Message::user("What is in the picture?").with_media(pic(i)),
+            ]
+        };
+        let load = |model: &Path, chunk: &str| {
+            let mut o = cpu_options();
+            o.set("prefill_chunk", chunk).unwrap();
+            o.set("lookup", "0").unwrap();
+            let mut e = Engine::load(model.to_str().unwrap(), &o).unwrap();
+            e.config_mut().max_tokens = 8;
+            e.config_mut().logprobs = Some(64);
+            e.config_mut().think = true;
+            e
+        };
+        let mut e = load(&dir, "256");
+        assert!(e.accepts_images());
+        let small = "[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]";
+        let (text, feats) = e.render(&convo(0)).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "<s>[SYSTEM_PROMPT]You look at pictures.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\": \"high\"}}[/MODEL_SETTINGS][INST]{small}What is in the picture?[/INST]"
+            )
+        );
+        assert_eq!((feats.len(), feats[0].n, feats[0].token_id), (1, 6, 10));
+        let (wide, wf) = e.render(&convo(2)).unwrap();
+        let row = format!("{}[IMG_BREAK]", "[IMG]".repeat(6));
+        assert!(
+            wide.contains(&format!("[INST]{row}{row}{}[IMG_END]What", "[IMG]".repeat(6))),
+            "{wide}"
+        );
+        assert_eq!(wf[0].n, 18);
+        let (p, _) = e.render_prompt(&convo(0)).unwrap();
+        let ids = p.encode(&e.tok).unwrap();
+        assert_eq!(ids.iter().filter(|&&t| t == 10).count(), 6);
+        assert_eq!(ids.iter().filter(|&&t| t == 12 || t == 13).count(), 2);
+        let first = e.chat(&convo(0), &mut quiet).unwrap();
+        assert_eq!(first.stats.prompt_tokens, ids.len());
+        // Another picture: another reply. The same one read in other passes: the same steps
+        // to rounding, the same tokens.
+        let other = load(&dir, "256").chat(&convo(1), &mut quiet).unwrap();
+        assert!(steps(&first) != steps(&other), "the reply does not depend on the picture");
+        let chunked = load(&dir, "5").chat(&convo(0), &mut quiet).unwrap();
+        assert_eq!(chunked.tokens, first.tokens);
+        // The GGUF conversion with the tower's mmproj file beside it.
+        let gdir = crate::testdir::path("mi5-engine-vision-gguf");
+        std::fs::create_dir_all(&gdir).unwrap();
+        let gguf = gdir.join("tiny.gguf");
+        // (Float32 experts for the conversion: a checkpoint with bf16 experts.)
+        let fdir = crate::testdir::path("mi5-engine-vision-f");
+        let mut params = crate::mistral5::tiny::tiny_params(
+            crate::mistral5::tiny::TINY_VOCAB,
+            serde_json::json!({"vision_encoder": crate::mistral5::tiny::tiny_vision()}),
+        );
+        params["moe"]["experts_fake_quant"] = serde_json::Value::Null;
+        crate::mistral5::tiny::write_tiny(&fdir, &params).unwrap();
+        crate::mistral5::tiny::write_tiny_gguf(&fdir, &gguf, false).unwrap();
+        let mut g = load(&gguf, "256");
+        assert!(!g.accepts_images(), "no mmproj file yet");
+        assert!(g.chat(&convo(0), &mut quiet).is_err());
+        crate::mistral5::tiny::write_tiny_mmproj(&fdir, &gdir.join("mmproj-tiny.gguf")).unwrap();
+        let mut g = load(&gguf, "256");
+        assert!(g.accepts_images());
+        let mut f = load(&fdir, "256");
+        let (gt, gf) = g.render(&convo(0)).unwrap();
+        let (ft, ff) = f.render(&convo(0)).unwrap();
+        assert_eq!(gt, ft);
+        assert_eq!(gt, text);
+        let d = gf[0].emb.iter().zip(&ff[0].emb).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(d < 1e-4, "soft tokens of the mmproj file: {d}");
+        assert_eq!(
+            g.chat(&convo(0), &mut quiet).unwrap().tokens,
+            f.chat(&convo(0), &mut quiet).unwrap().tokens
+        );
+        // No tower: refused.
+        let mut o = cpu_options();
+        o.set("mmproj", "none").unwrap();
+        let mut none = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        assert!(!none.accepts_images());
+        assert!(none.chat(&convo(0), &mut quiet).is_err());
+        for d in [dir, gdir, fdir] {
+            std::fs::remove_dir_all(&d).ok();
+        }
     }
 
     /// DeepSeek V4.1 takes images through its vision tower: a picture becomes a run of

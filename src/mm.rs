@@ -455,7 +455,11 @@ fn prepare_pixtral(
     let tower = crate::pixtral::PixtralTower::load(pc, side.as_ref().unwrap_or(files), text_hidden)?;
     let (mut text, mut feats) = (String::new(), Vec::new());
     for i in 0..src.n_images() {
-        let (what, img) = src.image(i)?;
+        // (mistral-common puts a transparent image on white.)
+        let (what, img) = match tower.cfg.area_resize {
+            true => src.image_over(i, [255; 3])?,
+            false => src.image(i)?,
+        };
         let px = tower.preprocess(&img.data, img.width, img.height);
         let emb = tower.encode(&px);
         let n = emb.len() / text_hidden;
