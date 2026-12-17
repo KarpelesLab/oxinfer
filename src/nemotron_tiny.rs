@@ -1,0 +1,168 @@
+//! A tiny random Nemotron-H checkpoint (float32 noise from a fixed-seed generator, rounded to
+//! bf16: deterministic, meaningless), for tests that run the model and the engine without a real
+//! one and without Python ([`write_tiny`], [`write_engine_model`]). It only needs to run:
+//! nothing here is checked against NVIDIA's code.
+//!
+//! [`tiny_json`]: six blocks of 32 with every block type (`ME*EM-`: Mamba-2 with 4 heads of 8
+//! in 2 groups of state 8, attention with 4 heads of 8 over 2 key-value heads, mixtures of 4
+//! experts, 2 per token, with a shared one, a dense MLP).
+
+use super::*;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    }
+}
+
+/// The `config.json` of the tiny model with a vocabulary of `vocab` tokens; `over`: keys replaced.
+pub fn tiny_json(vocab: usize, over: Value) -> Value {
+    let mut j = json!({
+        "model_type": "nemotron_h", "hidden_size": 32, "vocab_size": vocab,
+        "hybrid_override_pattern": "ME*EM-", "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+        "mamba_num_heads": 4, "mamba_head_dim": 8, "n_groups": 2, "ssm_state_size": 8,
+        "intermediate_size": 40, "moe_intermediate_size": 16, "moe_shared_expert_intermediate_size": 24,
+        "n_routed_experts": 4, "num_experts_per_tok": 2, "routed_scaling_factor": 2.5,
+    });
+    for (k, v) in over.as_object().into_iter().flatten() {
+        j[k] = v.clone();
+    }
+    j
+}
+
+/// The tiny model as a folder the engine loads: its checkpoint (transformers' layout) with the
+/// vocabulary of a byte tokenizer (`qwen::tiny`'s), `config.json` and `tokenizer.json`; `over`:
+/// keys of [`tiny_json`] replaced (the sizes a device's kernels take, for a test on one).
+pub fn write_engine_model(dir: &Path, over: Value) {
+    let (_, config) = write_tiny(dir, 0, tiny_json(crate::qwen::tiny::VOCAB, over));
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let tok = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+}
+
+/// Writes `model.safetensors` of the model of config `j` ([`tiny_json`]) into `dir`, in one of
+/// the layouts: 0 transformers' (stacked experts), 1 the release's (one module per expert), 2
+/// NeMo's (experts with the matrix axes swapped, `_fp32_params`). The same values in all three.
+pub fn write_tiny(dir: &Path, layout: usize, j: Value) -> (NemotronConfig, Value) {
+    let c = NemotronConfig::from_json(&j).unwrap();
+    let (h, v, ne, mi) = (c.hidden_size, c.vocab_size, c.n_routed_experts, c.moe_intermediate_size);
+    let mut rng = Rng(0x4e3);
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    // `scale` times uniform noise plus `bias`, rounded to bf16 (so that the transposed
+    // experts, kept as bf16, hold the same values).
+    let mut add = |name: String, shape: &[usize], scale: f32, bias: f32| {
+        let n: usize = shape.iter().product();
+        let vals = (0..n).map(|_| half::bf16::from_f32(bias + scale * rng.next()).to_f32()).collect();
+        tensors.push((name, shape.to_vec(), vals));
+    };
+    let mat = |fan_in: usize, gain: f32| gain * (3.0 / fan_in as f32).sqrt();
+    let n = &NAMES[layout];
+    add(n.embed.into(), &[v, h], 1.5, 0.0);
+    add(n.head.into(), &[v, h], mat(h, 4.0), 0.0);
+    add(n.norm.into(), &[h], 0.2, 1.0);
+    for (l, b) in c.blocks.iter().enumerate() {
+        let lp = format!("{}{l}.", n.layers);
+        let p = format!("{lp}mixer.");
+        add(format!("{lp}norm.weight"), &[h], 0.2, 1.0);
+        match b {
+            Block::Mamba => {
+                let (inner, cd, nh) = (c.mamba_inner(), c.conv_dim(), c.mamba_num_heads);
+                let fp = if layout == 2 { format!("{p}_fp32_params.") } else { p.clone() };
+                add(format!("{p}in_proj.weight"), &[inner + cd + nh, h], mat(h, 2.0), 0.0);
+                add(format!("{p}conv1d.weight"), &[cd, 1, c.conv_kernel], 0.6, 0.0);
+                add(format!("{p}conv1d.bias"), &[cd], 0.2, 0.0);
+                add(format!("{fp}dt_bias"), &[nh], 3.0, -3.0);
+                add(format!("{fp}A_log"), &[nh], 1.0, 0.0);
+                add(format!("{fp}D"), &[nh], 0.5, 1.0);
+                add(format!("{p}norm.weight"), &[inner], 0.2, 1.0);
+                add(format!("{p}out_proj.weight"), &[h, inner], mat(inner, 2.0), 0.0);
+            }
+            Block::Attention => {
+                let (q, kv) = (c.num_attention_heads * c.head_dim, c.num_key_value_heads * c.head_dim);
+                add(format!("{p}q_proj.weight"), &[q, h], mat(h, 3.0), 0.0);
+                add(format!("{p}k_proj.weight"), &[kv, h], mat(h, 3.0), 0.0);
+                add(format!("{p}v_proj.weight"), &[kv, h], mat(h, 2.0), 0.0);
+                add(format!("{p}o_proj.weight"), &[h, q], mat(q, 2.0), 0.0);
+            }
+            Block::Moe => {
+                add(format!("{p}gate.weight"), &[ne, h], mat(h, 3.0), 0.0);
+                add(format!("{p}gate.e_score_correction_bias"), &[ne], 0.3, 0.0);
+                add(format!("{p}experts.up_proj"), &[ne, mi, h], mat(h, 2.0), 0.0);
+                add(format!("{p}experts.down_proj"), &[ne, h, mi], mat(mi, 2.0), 0.0);
+                let si = c.moe_shared_expert_intermediate_size;
+                add(format!("{p}shared_experts.up_proj.weight"), &[si, h], mat(h, 2.0), 0.0);
+                add(format!("{p}shared_experts.down_proj.weight"), &[h, si], mat(si, 2.0), 0.0);
+            }
+            Block::Mlp => {
+                add(format!("{p}up_proj.weight"), &[c.intermediate_size, h], mat(h, 2.0), 0.0);
+                add(
+                    format!("{p}down_proj.weight"),
+                    &[h, c.intermediate_size],
+                    mat(c.intermediate_size, 2.0),
+                    0.0,
+                );
+            }
+        }
+    }
+    // The stacked experts in the layout's storage.
+    let mut stored: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    for (name, shape, vals) in tensors {
+        let kind = ["up", "down"].into_iter().find(|k| name.ends_with(&format!("experts.{k}_proj")));
+        match (kind, layout) {
+            (Some(kind), 1) => {
+                let base = name.strip_suffix(&format!("{kind}_proj")).unwrap();
+                let per = shape[1] * shape[2];
+                for e in 0..shape[0] {
+                    stored.push((
+                        format!("{base}{e}.{kind}_proj.weight"),
+                        shape[1..].to_vec(),
+                        vals[e * per..(e + 1) * per].to_vec(),
+                    ));
+                }
+            }
+            (Some(kind), 2) => {
+                let base = name.strip_suffix(&format!("{kind}_proj")).unwrap();
+                let (e, o, i) = (shape[0], shape[1], shape[2]);
+                let mut sw = vec![0f32; vals.len()];
+                for x in 0..e {
+                    for r in 0..o {
+                        for cc in 0..i {
+                            sw[(x * i + cc) * o + r] = vals[(x * o + r) * i + cc];
+                        }
+                    }
+                }
+                let n = if kind == "up" { "gate_and_up_projs" } else { "down_projs" };
+                stored.push((format!("{base}{n}"), vec![e, i, o], sw));
+            }
+            _ => stored.push((name, shape, vals)),
+        }
+    }
+    let mut head = serde_json::Map::new();
+    let mut data: Vec<u8> = Vec::new();
+    // (`"torch_dtype": "bfloat16"` in `j`: stored as the release stores them, the same
+    // values. A float32 checkpoint this small is loaded as it is, exact, and a bf16 one in
+    // the formats of a release: what a device's prompt plan takes.)
+    let bf16 = j["torch_dtype"] == "bfloat16";
+    for (name, shape, vals) in stored {
+        let bytes: Vec<u8> = match bf16 {
+            true => vals.iter().flat_map(|&x| half::bf16::from_f32(x).to_le_bytes()).collect(),
+            false => vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        let dtype = if bf16 { "BF16" } else { "F32" };
+        let entry = json!({"dtype": dtype, "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]});
+        head.insert(name, entry);
+        data.extend(bytes);
+    }
+    let mut head = Value::Object(head).to_string();
+    while !head.len().is_multiple_of(8) {
+        head.push(' ');
+    }
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(head.as_bytes());
+    file.extend(data);
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    (c, j)
+}
