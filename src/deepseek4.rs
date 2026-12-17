@@ -372,9 +372,9 @@ pub struct DeepSeek4Session {
     )]
     gpu: crate::gpu::decode::Slot,
     gpu_kept: usize,
-    /// Where the prompt ends one of whose passes gave its experts to an accelerator
-    /// (`DeepSeek4Model::device_experts`): its later passes take the CPU's exact kernels as
-    /// that one did, whatever their length.
+    /// Where the prompt ends one of whose passes took the CPU's exact kernels beside an
+    /// accelerator (`DeepSeek4Model::exact_pass`): its later passes take them as that one
+    /// did, whatever their length.
     exact_to: usize,
     /// Checkpoints of earlier positions, lowest first ([`DeepSeek4Session::checkpoint`]; shared
     /// by the session's copies).
@@ -1364,7 +1364,7 @@ impl<'a> DeepSeek4Model<'a> {
             && crate::kernels::prefill_gemm() == PrefillGemm::Auto
         {
             // (A prompt with such a pass: all of it from there, a short last pass too.)
-            if self.device_experts(tokens.len()) {
+            if self.exact_pass(tokens.len()) {
                 sess.exact_to = sess.pos + tokens.len() + crate::generate::prompt_ahead();
             }
             let g = if sess.pos < sess.exact_to {
@@ -1372,10 +1372,40 @@ impl<'a> DeepSeek4Model<'a> {
             } else {
                 PrefillGemm::Hybrid
             };
+            // (A two-plane pass beside such an accelerator: the output projection exact.)
+            let own = if g == PrefillGemm::Hybrid && self.cpu_rounding_only() {
+                OUT_PROJ
+            } else {
+                0
+            };
             let k = PassKernels::current().with_prefill(g);
-            return k.run(|| self.forward_pass(sess, tokens, mm, layers, feats));
+            return k.run(|| pass_exact(own, || self.forward_pass(sess, tokens, mm, layers, feats)));
         }
         self.forward_pass(sess, tokens, mm, layers, feats)
+    }
+
+    /// Whether the CPU's rounding is all that moves a two-plane prompt pass of this model: a
+    /// V4.1 model beside an accelerator whose own products are exact and which leaves the
+    /// attention's output projection and the experts of a short pass to the CPU (the one that
+    /// takes the experts of longer passes as copies, [`Self::device_experts`]: CUDA with GGUF
+    /// experts). Each of the two roundings turns routers' choices that the other leaves. The
+    /// projection's exact kernels cost nothing there, so such a pass takes it on them
+    /// ([`OUT_PROJ`]) at every length; precise experts cost a short pass more than a default
+    /// may ([`EXACT_PASS_FROM`]). DeepSeek-V4.1-Flash-1214 UD-IQ1_S on a DGX Spark, mean KL of
+    /// a prompt's positions from the float pass, before and with the exact projection: 0.21
+    /// and 5.0e-8 at 75 tokens (13 of 76 top tokens were others), 3.9e-5 and 1.8e-4 at 306,
+    /// 2.9e-3 and 7.9e-4 at 498, 2.8e-3 and 1.7e-3 at 602, 1.1e-3 and 4.3e-5 at 634, 2.1e-5
+    /// and 1.4e-4 at 809, 1.8e-6 and 4.2e-5 at 999; of ten prompts of 39 to 634 tokens, six
+    /// and ten give the 100 greedy tokens of the CPU's exact prompt (docs/deepseek-v4.md).
+    fn cpu_rounding_only(&self) -> bool {
+        self.cfg.v41 && self.layers.first().is_some_and(|l| l.moe.experts.device_copies_from().is_some())
+    }
+
+    /// Whether a pass of `t` tokens beside such an accelerator ([`Self::device_experts`]'s)
+    /// takes the CPU's exact kernels for what it leaves to the CPU: the passes that give
+    /// their experts to the device, and the shorter ones from [`EXACT_PASS_FROM`] tokens.
+    fn exact_pass(&self, t: usize) -> bool {
+        self.device_experts(t) || (t >= EXACT_PASS_FROM && self.cpu_rounding_only())
     }
 
     /// Whether a pass of `t` tokens of a V4.1 model gives its routed experts to an accelerator
@@ -1391,9 +1421,8 @@ impl<'a> DeepSeek4Model<'a> {
     /// the 200 greedy tokens after it are those after the CPU's exact prompt (they parted at
     /// the first). The prompt takes 55.1 to 56.0 s before and 55.3 to 55.8 s now at 2,042
     /// tokens, 150.5 to 155.1 s and 155.8 to 157.5 s at 4,716, 242.5 to 246.2 s and 246.7 to
-    /// 248.9 s at 7,078 (docs/deepseek-v4.md). A prompt whose every pass is shorter keeps the
-    /// two planes: the exact kernels take 21% of its speed at 519 tokens, where the experts
-    /// are the CPU's (`--prefill-gemm exact` or `int8x3` for those).
+    /// 248.9 s at 7,078 (docs/deepseek-v4.md). A shorter pass: [`Self::exact_pass`] and
+    /// [`Self::cpu_rounding_only`].
     fn device_experts(&self, t: usize) -> bool {
         self.cfg.v41
             && self
@@ -2367,26 +2396,69 @@ pub(crate) fn gpu_exact<R>(bit: u32, t: usize, f: impl FnOnce() -> R) -> R {
             f()
         }
     };
-    if cpu_exact_mask() & bit != 0 && crate::kernels::in_lm_prefill() {
+    let (exact, x3) = cpu_exact_mask();
+    let exact = exact.unwrap_or_else(|| PASS_EXACT.with(|c| c.get()));
+    if (exact | x3) & bit != 0 && crate::kernels::in_lm_prefill() {
         use crate::kernels::{PassKernels, PrefillGemm};
-        return PassKernels::current().with_prefill(PrefillGemm::Exact).run(f);
+        let g = if exact & bit != 0 {
+            PrefillGemm::Exact
+        } else {
+            PrefillGemm::Int8x3
+        };
+        return PassKernels::current().with_prefill(g).run(f);
     }
     f()
 }
 
-/// Attribution (`OXINFER_DS4_CPU_EXACT`, a mask of [`gpu_exact_mask`]'s bits; none by default):
-/// the products of a prompt pass that the CPU, where it runs them, takes on its exact kernels
-/// while the rest of the pass keeps its own (the two int8 planes). To find which of the
-/// products a pass leaves to the CPU beside an accelerator turns a router's tie
+/// [`gpu_exact_mask`]'s bit of the attention's output projection.
+pub(crate) const OUT_PROJ: u32 = 16;
+
+/// The shortest prompt pass beside CUDA that takes the CPU's exact kernels for all it leaves
+/// to the CPU though its experts are still the CPU's ([`DeepSeek4Model::exact_pass`]; from
+/// 1,536 tokens the device has them). The exact experts add 4 to 6 s to a prompt of 300 to
+/// 1,000 tokens, so their share falls with its length: DeepSeek-V4.1-Flash-1214 UD-IQ1_S on a
+/// DGX Spark, the prompt's seconds with the exact projection alone and with all exact, three
+/// rounds in turn: 3.7 to 3.8 and 5.9 to 6.2 at 57 tokens (+60%), 12.5 to 13.4 and 16.6 at
+/// 306 (+30%), 21.1 to 21.4 and 26.9 to 27.2 at 634 (+27%), 25.8 to 26.5 and 30.9 to 31.5 at
+/// 809 (+19%), 31.7 to 32.4 and 36.1 to 36.4 at 999 (+14%), 39.6 to 40.0 and 40.4 to 40.9 at
+/// 1,302 (+2%: the device takes a block's experts from 24 rows each, most blocks' there).
+/// What a default may cost is reached near 1,000 tokens. With all exact the pass is 2e-10 to
+/// 4e-10 in mean KL from the float pass at 809, 999, 1,042 and 1,302 tokens (2.1e-5, 1.8e-6,
+/// 1.4e-3 and 3.8e-3 on two planes); the experts on three planes with the exact projection
+/// are 10% at 999 tokens and as near on three of the four, 1.6e-4 at 1,302
+/// (docs/deepseek-v4.md).
+pub(crate) const EXACT_PASS_FROM: usize = 1024;
+
+thread_local! {
+    /// The products ([`gpu_exact_mask`]'s bits) that the pass running on this thread takes on
+    /// the CPU's exact kernels where the CPU runs them ([`pass_exact`]).
+    static PASS_EXACT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f`, a prompt pass, with the products of `mask` on the CPU's exact kernels where the
+/// CPU runs them, the rest of the pass on its own.
+pub(crate) fn pass_exact<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PASS_EXACT.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(PASS_EXACT.with(|c| c.replace(mask)));
+    f()
+}
+
+/// `OXINFER_DS4_CPU_EXACT` and `OXINFER_DS4_CPU_X3`, masks of [`gpu_exact_mask`]'s bits: the
+/// products of a prompt pass that the CPU, where it runs them, takes on its exact kernels (in
+/// place of the pass's own choice, [`DeepSeek4Model::cpu_rounding_only`]: `0` for none), and
+/// those it takes on the three-plane int8 GEMM (none by default), while the rest of the pass
+/// keeps its kernels (the two int8 planes). To find which of the products a pass leaves to
+/// the CPU beside an accelerator turns a router's tie, and what each costs
 /// (docs/deepseek-v4.md: 16 and 64, the attention's output projection and the experts).
-fn cpu_exact_mask() -> u32 {
-    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *M.get_or_init(|| {
-        std::env::var("OXINFER_DS4_CPU_EXACT")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    })
+fn cpu_exact_mask() -> (Option<u32>, u32) {
+    static M: std::sync::OnceLock<(Option<u32>, u32)> = std::sync::OnceLock::new();
+    let mask = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse().ok());
+    *M.get_or_init(|| (mask("OXINFER_DS4_CPU_EXACT"), mask("OXINFER_DS4_CPU_X3").unwrap_or(0)))
 }
 
 /// The DSpark draft of DeepSeek V4 (the `mtp.*` stages of deepseek-ai/DeepSeek-V4-Flash-DSpark)

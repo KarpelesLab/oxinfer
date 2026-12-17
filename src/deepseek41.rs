@@ -1106,6 +1106,28 @@ pub(super) mod tests {
                 "one plane ({one:.1e}) no further than exact_prefill ({exact:.1e})"
             );
         }
+        // A pass whose products are named exact (`pass_exact`: what a pass beside CUDA does
+        // with the attention's output projection) runs them on the float kernels whatever the
+        // pass's own: every wrapped product named, a one-plane pass is the float pass (to what
+        // the products left out round), and none named changes nothing. (The projection alone
+        // leaves the other products' single plane, which is as far here.)
+        let (mut named, mut none, mut proj) = (0f32, 0f32, 0f32);
+        for n in [24, 48, 64] {
+            let float = pass(&m, n, false);
+            let scale = float.iter().fold(0f32, |a, b| a.max(b.abs()));
+            let far = |l: &[f32]| l.iter().zip(&float).fold(0f32, |w, (a, b)| w.max((a - b).abs())) / scale;
+            let plain = pass(&m, n, true);
+            assert_eq!(pass_exact(0, || pass(&m, n, true)), plain, "{n} tokens, no product named");
+            none = none.max(far(&plain));
+            named = named.max(far(&pass_exact(!0, || pass(&m, n, true))));
+            proj = proj.max(far(&pass_exact(OUT_PROJ, || pass(&m, n, true))));
+        }
+        eprintln!(
+            "[one-plane passes of 24 to 64 tokens: {none:.1e} of the logits' scale from the float pass, {proj:.1e} with the output projection exact, {named:.1e} with every wrapped product exact]"
+        );
+        if kernel == crate::kernels::PrefillGemm::Int8 {
+            assert!(named < none / 3.0, "every product exact ({named:.1e}) as far as none ({none:.1e})");
+        }
     }
 
     /// A tiny random V4.1 model, without a reference (tools/ref_deepseek41.py measures the
