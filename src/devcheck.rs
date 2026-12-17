@@ -272,6 +272,9 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         i.layers,
         i.device
     );
+    for l in unread_tensors(&i.path) {
+        let _ = writeln!(s, "{l}");
+    }
     let mut all = true;
     let short = e.plain_ids(PROMPT)?;
     // Past every backend's threshold for its prefill kernels (Metal: a chunk of 256 tokens).
@@ -321,6 +324,43 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         }
     );
     Ok((s, all))
+}
+
+/// The report's lines on the tensors of the GGUF model at `path` (every file of a split one)
+/// that the loader does not read ([`crate::gguf::unnamed_tensors`]): a line with their count
+/// per file, then every name, those inside a layer's namespace marked. Nothing for another
+/// format, or when every tensor is read.
+pub fn unread_tensors(path: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if path.extension().is_none_or(|x| x != "gguf") {
+        return out;
+    }
+    let Ok(files) = crate::gguf::split_files(path) else { return out };
+    let Some(first) = files.first().and_then(|p| crate::gguf::header(p).ok()) else {
+        return out;
+    };
+    if crate::gguf::own_names(&first) {
+        return out;
+    }
+    let (arch, n_layers) = (first.arch().to_string(), first.n_layers());
+    for f in &files {
+        let Ok(h) = crate::gguf::header(f) else { continue };
+        let names = crate::gguf::unnamed_tensors(&h, &arch, n_layers);
+        if names.is_empty() {
+            continue;
+        }
+        out.push(format!(
+            "tensors not read: {} of {} in {}",
+            names.len(),
+            h.tensors.len(),
+            f.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+        ));
+        for n in names {
+            let layer = crate::gguf::in_layer_namespace(&n, n_layers);
+            out.push(format!("  {n}{}", if layer { " (in a layer: IGNORED WEIGHT)" } else { "" }));
+        }
+    }
+    out
 }
 
 /// A sentence every tokenizer splits into a few tokens: the load check's prompt (its last two

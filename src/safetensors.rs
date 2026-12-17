@@ -551,6 +551,11 @@ impl SafeTensors {
             Some(first) => crate::gguf::hf_tensors_of(&h, first),
             None => crate::gguf::hf_tensors(&h)?,
         };
+        // The tensors the loader does not read: said once, an error inside a layer's namespace.
+        let meta = part.unwrap_or(&h);
+        if part.is_some() || !crate::gguf::own_names(&h) {
+            crate::gguf::check_unnamed(path, &h, meta.arch(), meta.n_layers())?;
+        }
         for crate::gguf::HfTensor {
             name,
             shape,

@@ -2507,7 +2507,16 @@ fn run_doctor(args: &Args) -> Result<()> {
     };
     // (Its own comparison, with the device left in use whatever it finds.)
     oxinfer::devcheck::set_mode(oxinfer::devcheck::Mode::Off);
-    let e = Engine::load(&args.model.to_string_lossy(), &opts)?;
+    let e = match Engine::load(&args.model.to_string_lossy(), &opts) {
+        Ok(e) => e,
+        Err(err) => {
+            // (A file the loader refuses for a tensor it does not know: which ones.)
+            for l in oxinfer::devcheck::unread_tensors(&args.model) {
+                println!("{l}");
+            }
+            return Err(err);
+        }
+    };
     let (report, ok) = oxinfer::devcheck::report(&e)?;
     print!("{report}");
     if !ok {

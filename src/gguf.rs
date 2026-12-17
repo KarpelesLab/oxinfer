@@ -1407,16 +1407,7 @@ pub fn hf_tensors(h: &Header) -> Result<Vec<HfTensor>> {
     // names; T5 encoders (`t5encoder`) get the transformers names.
     // (ComfyUI conversions of Qwen-Image-2.1 carry no metadata at all: a file without an
     // architecture whose tensors are a diffusion model's keeps its names too.)
-    let bare_diffusion = h.arch().is_empty()
-        && h.tensors
-            .iter()
-            .any(|t| t.name.starts_with("model.diffusion_model.") || t.name == "img_in.weight");
-    if bare_diffusion
-        || matches!(
-            h.arch(),
-            "flux" | "sd3" | "qwen_image" | "qwen_image21" | "pig" | "omnigen2" | "moss_image" | "t5encoder" | "clip" | "dflash" | "dspark"
-        )
-    {
+    if own_names(h) {
         let t5 = h.arch() == "t5encoder";
         // DeepSeek V4 DSpark drafts: the stages (and their head) named as the target's layers.
         let ds4 = h.arch() == "dflash" && h.get("dflash.hyper_connection.count").is_some();
@@ -1536,6 +1527,103 @@ pub fn hf_tensors_as(h: &Header, arch: &str, n_layers: usize) -> Vec<HfTensor> {
 /// out of the first part.)
 pub fn hf_tensors_of(h: &Header, first: &Header) -> Vec<HfTensor> {
     hf_tensors_named(h, first, first.arch(), first.n_layers())
+}
+
+/// Whether the tensors of `h` keep their own names ([`hf_tensors`]: diffusion transformers,
+/// `clip` files, drafts, T5 encoders), every one of them read under it.
+pub(crate) fn own_names(h: &Header) -> bool {
+    let bare_diffusion = h.arch().is_empty()
+        && h.tensors
+            .iter()
+            .any(|t| t.name.starts_with("model.diffusion_model.") || t.name == "img_in.weight");
+    bare_diffusion
+        || matches!(
+            h.arch(),
+            "flux" | "sd3" | "qwen_image" | "qwen_image21" | "pig" | "omnigen2" | "moss_image" | "t5encoder" | "clip" | "dflash" | "dspark"
+        )
+}
+
+/// The tensors of `h` the loaders give no name ([`hf_tensor`] is None for them: they are not
+/// read), in the file's order, for a model of architecture `arch` with `n_layers` layers (a
+/// later part of a split model: the first file's, as [`hf_tensors_of`]). Empty for the files
+/// whose tensors keep their own names ([`hf_tensors`]).
+pub fn unnamed_tensors(h: &Header, arch: &str, n_layers: usize) -> Vec<String> {
+    h.tensors
+        .iter()
+        .filter(|t| hf_tensor(arch, t, n_layers).is_none())
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+/// Whether the unnamed tensor `name` ([`unnamed_tensors`]) is in the namespace of a layer the
+/// loader builds: `blk.<l>.` for one of the model's `n_layers` layers. A loader that knows
+/// the family reads every weight of its layers, so a name it cannot place there is a layout
+/// it does not know (a new conversion, a weight added to the block) and the model would run
+/// with that weight ignored. Not the tensors beside the layers (a vision tower's `v.*`, a
+/// projector's `mm.*`, tables a family does not use) nor the next-token-prediction blocks
+/// after the last layer or under `nextn.`, which several loaders leave out on purpose.
+pub fn in_layer_namespace(name: &str, n_layers: usize) -> bool {
+    let Some((l, rest)) = name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
+        return false;
+    };
+    l.parse::<usize>().is_ok_and(|l| l < n_layers) && !rest.starts_with("nextn.")
+}
+
+/// What a load says of the tensors of `path` it does not read ([`unnamed_tensors`]): nothing
+/// when there are none; otherwise one line on stderr, once per file, with their count and the
+/// first few names (`oxinfer doctor` lists them all), and an error when one of them is in a
+/// layer's namespace ([`in_layer_namespace`]): the file has a layout this loader does not
+/// know, and running it would ignore a weight. `OXINFER_GGUF_UNKNOWN=warn` loads such a file
+/// anyway (the line says which tensors are ignored).
+pub fn check_unnamed(path: &Path, h: &Header, arch: &str, n_layers: usize) -> Result<()> {
+    let names = unnamed_tensors(h, arch, n_layers);
+    if names.is_empty() {
+        return Ok(());
+    }
+    let first = |v: &[&String]| {
+        let mut s = v.iter().take(4).map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
+        if v.len() > 4 {
+            s.push_str(", ...");
+        }
+        s
+    };
+    let layer: Vec<&String> = names.iter().filter(|n| in_layer_namespace(n, n_layers)).collect();
+    let tolerate = std::env::var("OXINFER_GGUF_UNKNOWN").is_ok_and(|v| v == "warn");
+    if !layer.is_empty() && !tolerate {
+        bail!(
+            "{}: {} tensor{} in the layers of this {arch} model {} not known to the loader ({}): the file has a \
+             layout this version does not read, and running it would ignore {}. `oxinfer doctor --model ...` lists \
+             every such tensor; OXINFER_GGUF_UNKNOWN=warn loads the file without them",
+            path.display(),
+            layer.len(),
+            if layer.len() == 1 { "" } else { "s" },
+            if layer.len() == 1 { "is" } else { "are" },
+            first(&layer),
+            if layer.len() == 1 { "it" } else { "them" },
+        );
+    }
+    static SAID: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|p| p == path) {
+        said.push(path.to_path_buf());
+        let all: Vec<&String> = names.iter().collect();
+        eprintln!(
+            "[{}: {} tensor{} not read by the {arch} loader ({}){}]",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("GGUF"),
+            names.len(),
+            if names.len() == 1 { "" } else { "s" },
+            first(&all),
+            if layer.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} of them in the model's layers, ignored (OXINFER_GGUF_UNKNOWN=warn)",
+                    layer.len()
+                )
+            }
+        );
+    }
+    Ok(())
 }
 
 fn hf_tensors_named(h: &Header, meta: &Header, arch: &str, n_layers: usize) -> Vec<HfTensor> {
@@ -1800,6 +1888,77 @@ mod tests {
         let reply = [128804, 128821, 72, 128822, 128803, 1];
         assert_eq!(from_header.decode(&reply, true).unwrap(), official.decode(&reply, true).unwrap());
         eprintln!("{same} tokens decode the same; {kept} added tokens that are not special are kept");
+    }
+
+    /// A tiny `qwen3` file of two layers with the tensors `extra` beside its own.
+    fn tiny_with(name: &str, extra: &[&str]) -> std::path::PathBuf {
+        use crate::deepseek4::tiny::{Meta, gguf_bytes};
+        let dir = crate::testdir::path(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = ["token_embd.weight", "blk.0.attn_q.weight", "blk.1.attn_q.weight"]
+            .iter()
+            .chain(extra)
+            .map(|n| (n.to_string(), vec![2, 2], vec![0.5; 4]))
+            .collect();
+        tensors.push(("output_norm.weight".into(), vec![2], vec![1.0; 2]));
+        let meta = [("general.architecture", Meta::Str("qwen3")), ("qwen3.block_count", Meta::U32(2))];
+        let path = dir.join("model.gguf");
+        std::fs::write(&path, gguf_bytes(&meta, &tensors)).unwrap();
+        path
+    }
+
+    /// Tensors the loader does not read: beside the layers (a tower's, a block after the last
+    /// layer, `nextn.` ones) the file loads and they are listed; inside a layer's namespace
+    /// the load is an error that names them, unless `OXINFER_GGUF_UNKNOWN=warn`.
+    #[test]
+    fn unknown_tensors_are_said_and_refused_inside_a_layer() {
+        // Every tensor known: nothing to say.
+        let p = tiny_with("gguf-unknown-none", &[]);
+        let h = read_header(&p).unwrap();
+        assert!(unnamed_tensors(&h, h.arch(), h.n_layers()).is_empty());
+        assert!(crate::safetensors::SafeTensors::open(&p, false).is_ok());
+        assert!(crate::devcheck::unread_tensors(&p).is_empty());
+
+        // Beside the layers: loaded, listed.
+        let beside = [
+            "v.patch_embd.weight",
+            "mm.0.weight",
+            "blk.2.attn_q_extra.weight",
+            "blk.1.nextn.thing.weight",
+        ];
+        let p = tiny_with("gguf-unknown-beside", &beside);
+        let h = read_header(&p).unwrap();
+        assert_eq!(unnamed_tensors(&h, h.arch(), h.n_layers()), beside);
+        assert!(beside.iter().all(|n| !in_layer_namespace(n, h.n_layers())));
+        check_unnamed(&p, &h, h.arch(), h.n_layers()).unwrap();
+        let st = crate::safetensors::SafeTensors::open(&p, false).unwrap();
+        assert_eq!(st.names().count(), 4);
+        let said = crate::devcheck::unread_tensors(&p);
+        assert_eq!(said.len(), 5, "{said:?}");
+        assert!(
+            said[0].contains("4 of 8") && said.iter().all(|l| !l.contains("IGNORED")),
+            "{said:?}"
+        );
+
+        // In a layer: refused, with the name.
+        let p = tiny_with("gguf-unknown-layer", &["v.patch_embd.weight", "blk.1.attn_rot.weight"]);
+        let h = read_header(&p).unwrap();
+        assert!(in_layer_namespace("blk.1.attn_rot.weight", h.n_layers()));
+        let err = format!("{:#}", check_unnamed(&p, &h, h.arch(), h.n_layers()).unwrap_err());
+        assert!(err.contains("blk.1.attn_rot.weight") && !err.contains("v.patch_embd"), "{err}");
+        let err = match crate::safetensors::SafeTensors::open(&p, false) {
+            Err(e) => format!("{e:#}"),
+            Ok(_) => panic!("a file with an unknown weight in a layer loaded"),
+        };
+        assert!(
+            err.contains("blk.1.attn_rot.weight") && err.contains("OXINFER_GGUF_UNKNOWN"),
+            "{err}"
+        );
+        let said = crate::devcheck::unread_tensors(&p);
+        assert!(
+            said.iter().any(|l| l.contains("blk.1.attn_rot.weight") && l.contains("IGNORED")),
+            "{said:?}"
+        );
     }
 
     #[test]
