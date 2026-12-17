@@ -550,6 +550,35 @@ pub struct Mistral5Session {
     /// Checkpoints of earlier positions, lowest first ([`Mistral5Session::checkpoint`]; shared
     /// by the session's copies).
     checkpoints: Vec<std::sync::Arc<Checkpoint>>,
+    /// The last pass, when it was a recorded one ([`Mistral5Model::truncate`] goes back
+    /// inside it).
+    rec: Option<Record>,
+}
+
+/// What a recorded pass keeps of one recurrent block so that the session can go back inside
+/// the pass: a state cannot be cut back, so the state and the convolution inputs before the
+/// pass are kept with the pass's inputs of the convolution and of the recurrence, and going
+/// back replays the recurrence over the kept tokens (the pass's arithmetic, without reading a
+/// weight matrix). At Mistral 5 Nano's size that is one state (0.8 MB) and 0.14 MB a token, per
+/// block.
+#[derive(Clone, Default)]
+struct GdpRecord {
+    s0: Vec<f32>,
+    conv0: Vec<f32>,
+    /// `q | k | v` before the convolution, `[t, channels]`.
+    raw: Vec<f32>,
+    /// After the convolution and SiLU, `[t, channels]`.
+    mixed: Vec<f32>,
+    /// The decay and strength projections, `[t, heads]` and `[t, heads * updates]`.
+    decay: Vec<f32>,
+    beta: Vec<f32>,
+}
+
+/// The records of the last pass, which started at `pos`: the recurrent blocks', in block order.
+#[derive(Clone)]
+struct Record {
+    pos: usize,
+    gdp: Vec<GdpRecord>,
 }
 
 /// What a session cannot rebuild of an earlier position once it has gone further: every
@@ -638,6 +667,7 @@ impl Mistral5Session {
         }
         self.pos = len;
         self.checkpoints.retain(|c| c.pos <= len);
+        self.rec = None;
         Ok(())
     }
 
@@ -702,6 +732,7 @@ impl crate::snapshot::SessionState for Mistral5Session {
         }
         self.pos = pos;
         self.checkpoints.clear();
+        self.rec = None;
         Ok(())
     }
 
@@ -1104,6 +1135,7 @@ impl<'a> Mistral5Model<'a> {
             pos: 0,
             iv: Default::default(),
             checkpoints: Vec::new(),
+            rec: None,
         }
     }
 
@@ -1211,11 +1243,31 @@ impl<'a> Mistral5Model<'a> {
         layers: &[usize],
         feats: &mut Vec<f32>,
     ) -> Vec<f32> {
+        self.forward_pass(sess, tokens, mm, layers, feats, false)
+    }
+
+    /// [`Self::forward_capture`]; with `record` the pass keeps what going back inside it
+    /// takes ([`Self::truncate`]).
+    fn forward_pass(
+        &self,
+        sess: &mut Mistral5Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+        record: bool,
+    ) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
         let c = &self.cfg;
         let (h, ns) = (c.dim, c.streams);
         let start = sess.pos;
+        // (New tokens end what the last recorded pass could go back to.)
+        sess.rec = None;
+        let mut rec = record.then(|| Record {
+            pos: start,
+            gdp: Vec::new(),
+        });
         let timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
             let rows: Vec<(usize, usize)> = tokens
@@ -1270,7 +1322,13 @@ impl<'a> Mistral5Model<'a> {
                 self.read(&x, t, w, norm, &mut sc);
             }
             match (&layer.mixer, &mut sess.blocks[l]) {
-                (Mixer::Gdp(g), BlockState::Gdp { conv, state }) => self.gdp_forward(g, &xa, t, conv, state, &mut o),
+                (Mixer::Gdp(g), BlockState::Gdp { conv, state }) => {
+                    let r = rec.as_mut().map(|r| {
+                        r.gdp.push(GdpRecord::default());
+                        r.gdp.last_mut().unwrap()
+                    });
+                    self.gdp_forward(g, &xa, t, conv, state, &mut o, r)
+                }
                 (Mixer::Attn(a), BlockState::Attn(cache)) => self.attn_forward(a, &xa, t, start, cache, &mut o),
                 _ => unreachable!("session of another model"),
             }
@@ -1291,7 +1349,54 @@ impl<'a> Mistral5Model<'a> {
         let mut out = vec![0f32; t * h];
         self.read(&x, t, &self.final_read, &self.final_norm, &mut out);
         sess.pos += t;
+        sess.rec = rec;
         out
+    }
+
+    /// Goes back to position `len`: to a checkpoint's ([`Mistral5Session::cut_to`]), or inside
+    /// the last pass when it was a recorded one (a drafting round's verification), whose kept
+    /// tokens are replayed on the states the pass started from. Panics when neither holds.
+    pub fn truncate(&self, sess: &mut Mistral5Session, len: usize) {
+        if len >= sess.pos {
+            return;
+        }
+        let mut rec = match sess.rec.take() {
+            Some(r) if len >= r.pos => r,
+            _ => {
+                sess.cut_to(len)
+                    .expect("Mistral 5: the recurrent states go back to a checkpoint or inside a recorded pass");
+                return;
+            }
+        };
+        let g = &self.cfg.gdp;
+        let (ch, nh, r) = (g.channels(), g.heads, g.householder);
+        let n = len - rec.pos;
+        let mut records = rec.gdp.iter_mut();
+        for (layer, st) in self.layers.iter().zip(&mut sess.blocks) {
+            match (&layer.mixer, st) {
+                (Mixer::Gdp(m), BlockState::Gdp { conv, state }) => {
+                    let gr = records.next().expect("a record per recurrent block");
+                    state.copy_from_slice(&gr.s0);
+                    gr.raw.truncate(n * ch);
+                    gr.mixed.truncate(n * ch);
+                    gr.decay.truncate(n * nh);
+                    gr.beta.truncate(n * nh * r);
+                    // The convolution's inputs: the last `kernel - 1` rows of what it had read.
+                    let keep = conv.len();
+                    let all: Vec<f32> = gr.conv0.iter().chain(&gr.raw).copied().collect();
+                    conv.copy_from_slice(&all[all.len() - keep..]);
+                    if n > 0 {
+                        self.gdp_scan(m, &gr.mixed, &gr.decay, &gr.beta, n, state, None);
+                    }
+                }
+                (_, BlockState::Attn(cache)) => cache.truncate(len),
+                _ => unreachable!("session of another model"),
+            }
+        }
+        sess.pos = len;
+        sess.checkpoints.retain(|c| c.pos <= len);
+        // (Still good for going back further into the pass.)
+        sess.rec = Some(rec);
     }
 
     /// `w2(act(w1 x))` over `t` rows into `y`.
@@ -1527,7 +1632,17 @@ impl<'a> Mistral5Model<'a> {
 
     /// The Gated DeltaProduct mixer over `xa` (`[t, H]`) into `out`, updating the convolution
     /// inputs `conv` and the heads' states `state`.
-    fn gdp_forward(&self, m: &Gdp, xa: &[f32], t: usize, conv: &mut [f32], state: &mut [f32], out: &mut [f32]) {
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_forward(
+        &self,
+        m: &Gdp,
+        xa: &[f32],
+        t: usize,
+        conv: &mut [f32],
+        state: &mut [f32],
+        out: &mut [f32],
+        rec: Option<&mut GdpRecord>,
+    ) {
         let c = &self.cfg;
         let g = &c.gdp;
         let (h, nh, r, dk, dv, kn) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
@@ -1574,18 +1689,64 @@ impl<'a> Mistral5Model<'a> {
                 *o = silu(*o);
             }
         });
+        if let Some(rec) = rec {
+            rec.s0 = state.to_vec();
+            rec.conv0 = conv.to_vec();
+            rec.raw = seq[conv.len()..].to_vec();
+            rec.mixed = mixed.clone();
+            rec.decay = decay.clone();
+            rec.beta = beta.clone();
+        }
         conv.copy_from_slice(&seq[t * ch..]);
+        let mut y = vec![0f32; nh * t * dv];
+        self.gdp_scan(m, &mixed, &decay, &beta, t, state, Some(&mut y));
+        drop(_timer);
+        let _timer = prof::start(Cat::Attention);
+        // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
+        let eps = c.norm_eps;
+        let mut z = vec![0f32; t * inner];
+        for_chunks(&mut z, inner, t > 1, |ti, row| {
+            let gt = &gate[ti * inner..(ti + 1) * inner];
+            for hh in 0..nh {
+                for p in 0..dv {
+                    row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
+                }
+            }
+            for (grp, w) in row.chunks_mut(dv).zip(m.norm.chunks(dv)) {
+                let rs = 1.0 / (dot(grp, grp) / dv as f32 + eps).sqrt();
+                for (x, &wn) in grp.iter_mut().zip(w) {
+                    *x = *x * rs * wn;
+                }
+            }
+        });
+        drop(_timer);
+        linear(&m.out, h, inner, &z, t, out);
+    }
+
+    /// The recurrence of a recurrent block over `t` tokens, head by head: `mixed` is `q | k |
+    /// v` after the convolution (`[t, channels]`), `decay` and `beta` the projections of the
+    /// decay and of the updates' strengths. Updates `state`; with `y` (`[heads][t][v_dim]`)
+    /// also reads each token's output.
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_scan(&self, m: &Gdp, mixed: &[f32], decay: &[f32], beta: &[f32], t: usize, state: &mut [f32], y: Option<&mut [f32]>) {
+        let g = &self.cfg.gdp;
+        let (nh, r, dk, dv) = (g.heads, g.householder, g.qk_dim, g.v_dim);
+        let ch = g.channels();
+        let (nq, nk) = (nh * dk, nh * r * dk);
         // Where update `j` of head `hh` sits among a token's keys, values or strengths: head
         // first as stored by Mistral, update first in a GGUF file.
-        let update_major = c.update_major;
+        let update_major = self.cfg.update_major;
         let at = move |hh: usize, j: usize| if update_major { j * nh + hh } else { hh * r + j };
         // The recurrence, head by head over the tokens.
         let qs = (dk as f32).powf(-0.5);
-        let mut y = vec![0f32; nh * t * dv];
+        let reads = y.is_some();
+        let mut none = vec![0f32; if reads { 0 } else { nh }];
+        let (y, per) = match y {
+            Some(y) => (y, t * dv),
+            None => (&mut none[..], 1),
+        };
         let sp = SendPtr(state.as_mut_ptr());
-        let mixed = &mixed;
-        let (decay, beta) = (&decay, &beta);
-        for_chunks(&mut y, t * dv, true, |hh, yh| {
+        for_chunks(y, per, true, |hh, yh| {
             // SAFETY: each head has its own state block.
             let st = unsafe { std::slice::from_raw_parts_mut(sp.get().add(hh * dv * dk), dv * dk) };
             let mut kn_ = vec![0f32; dk];
@@ -1613,6 +1774,9 @@ impl<'a> Mistral5Model<'a> {
                         axpy(s, d, &kn_);
                     }
                 }
+                if !reads {
+                    continue;
+                }
                 let qh = &row[hh * dk..(hh + 1) * dk];
                 let inv = qs / (dot(qh, qh) + 1e-6).sqrt();
                 for (o, &x) in kn_.iter_mut().zip(qh) {
@@ -1623,25 +1787,6 @@ impl<'a> Mistral5Model<'a> {
                 }
             }
         });
-        // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
-        let eps = c.norm_eps;
-        let mut z = vec![0f32; t * inner];
-        for_chunks(&mut z, inner, t > 1, |ti, row| {
-            let gt = &gate[ti * inner..(ti + 1) * inner];
-            for hh in 0..nh {
-                for p in 0..dv {
-                    row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
-                }
-            }
-            for (grp, w) in row.chunks_mut(dv).zip(m.norm.chunks(dv)) {
-                let rs = 1.0 / (dot(grp, grp) / dv as f32 + eps).sqrt();
-                for (x, &wn) in grp.iter_mut().zip(w) {
-                    *x = *x * rs * wn;
-                }
-            }
-        });
-        drop(_timer);
-        linear(&m.out, h, inner, &z, t, out);
     }
 }
 
@@ -1727,7 +1872,8 @@ impl crate::dspark::Target for Mistral5Model<'_> {
         layers: &[usize],
         feats: &mut Vec<f32>,
     ) -> Vec<f32> {
-        self.forward_capture(sess, tokens, mm, layers, feats)
+        // (Recorded: a drafting round goes back inside its verification pass.)
+        self.forward_pass(sess, tokens, mm, layers, feats, true)
     }
     fn embed_row(&self, token: u32, out: &mut [f32]) {
         Mistral5Model::embed_row(self, token, out)
@@ -1739,9 +1885,7 @@ impl crate::dspark::Target for Mistral5Model<'_> {
         self.cfg.vocab_size
     }
     fn truncate(&self, sess: &mut Mistral5Session, len: usize) {
-        if len < sess.pos {
-            sess.cut_to(len).expect("Mistral 5: going back takes a checkpoint");
-        }
+        Mistral5Model::truncate(self, sess, len)
     }
 }
 
@@ -2208,6 +2352,76 @@ pub(crate) mod tests {
         let mut copy = s.clone();
         copy.cut_to(a.len()).unwrap();
         assert_eq!(m.forward_hidden(&mut copy, &c), want);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Going back inside a recorded pass (a drafting round's verification) leaves no trace:
+    /// the tokens after it run as if the dropped ones never had, further back in the same pass
+    /// too, and to its start. The recurrent states are then those of a session that ran the
+    /// kept tokens in a pass of their own (to the rounding of a pass of another length). A
+    /// pass that was not recorded cannot be gone back into. Prompt-lookup rounds, which go back
+    /// so, give the tokens of plain decoding.
+    #[test]
+    fn going_back_inside_a_recorded_pass() {
+        use crate::dspark::Target as _;
+        let mut p = tiny::tiny_params(tiny::TINY_VOCAB, serde_json::json!({}));
+        p["moe"]["experts_fake_quant"] = Value::Null;
+        let dir = crate::testdir::path("mistral5-record");
+        let cfg = tiny::write_tiny(&dir, &p).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let m = Mistral5Model::load(cfg, &files, Quant::Bf16).unwrap();
+        let a: Vec<u32> = (0..9u32).map(|i| (i * 5 + 1) % 40).collect();
+        let b: Vec<u32> = (0..6u32).map(|i| (i * 11 + 2) % 40).collect();
+        let c: Vec<u32> = (0..7u32).map(|i| (i * 3 + 9) % 40).collect();
+        let run = |keep: usize| {
+            let mut s = m.new_session();
+            m.forward_hidden(&mut s, &a);
+            if keep > 0 {
+                m.forward_hidden(&mut s, &b[..keep]);
+            }
+            m.forward_hidden(&mut s, &c)
+        };
+        let mut s = m.new_session();
+        m.forward_hidden(&mut s, &a);
+        m.forward_feats(&mut s, &b, &[], &[], &mut Vec::new());
+        for keep in [4, 2, 0] {
+            m.truncate(&mut s, a.len() + keep);
+            assert_eq!(s.pos, a.len() + keep);
+            let mut go = s.clone();
+            let d = max_diff(&m.forward_hidden(&mut go, &c), &run(keep));
+            assert!(d < 2e-4, "{keep} kept: {d}");
+        }
+        // The pass's start again, then the tokens: the same bits as before any going back.
+        let mut fresh = m.new_session();
+        m.forward_hidden(&mut fresh, &a);
+        let want = m.forward_feats(&mut fresh, &b, &[], &[], &mut Vec::new());
+        assert_eq!(m.forward_feats(&mut s, &b, &[], &[], &mut Vec::new()), want);
+        // A plain pass is not recorded.
+        m.forward_hidden(&mut s, &c);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = s.clone();
+            m.truncate(&mut s, a.len() + b.len() + 2)
+        }));
+        assert!(r.is_err());
+        // Lookup rounds over a prompt that repeats: drafts are verified, some rejected.
+        let prompt: Vec<u32> = (0..48u32).map(|i| 40 + (i % 12) * 7).collect();
+        let stop = [2u32];
+        let plain = {
+            let mut s = m.new_session();
+            let hs = crate::generate::prefill(&m, &mut s, &prompt, 16, &[]);
+            let lg = m.logits(&hs[hs.len() - m.cfg.dim..], 1);
+            let mut sampler = crate::sampler::Sampler::new(0.0, 0, 1.0, 0);
+            crate::generate::decode(&m, &mut s, lg, &mut sampler, &stop, 40, &mut |_| crate::generate::Flow::Continue).tokens
+        };
+        let mut s = m.new_session();
+        let hs = crate::generate::prefill(&m, &mut s, &prompt, 16, &[]);
+        let lg = m.logits(&hs[hs.len() - m.cfg.dim..], 1);
+        let mut lk = crate::lookup::Lookup::new(crate::lookup::LookupOptions::default());
+        lk.extend(&prompt);
+        let mut dec = crate::lookup::LookupRounds::new(&m, &mut s, &mut lk);
+        let mut sampler = crate::sampler::Sampler::new(0.0, 0, 1.0, 0);
+        let got = crate::generate::decode_rounds(&mut dec, &lg, &mut sampler, &stop, 40, &mut |_| crate::generate::Flow::Continue).tokens;
+        assert_eq!(got, plain);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
