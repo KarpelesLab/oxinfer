@@ -559,7 +559,11 @@ Since December 18:
 - the plans ask the pipeline what it takes and, where it is less than the kernel needs, use
   `dec_gdn_rule_s` (`max(hdk, hdv)` threads: 128 for those heads; a column's state is read
   twice instead of kept in registers), whose values are within 1e-5 of the other kernel's;
-  `oxinfer doctor` prints both limits;
+  `oxinfer doctor` prints both limits. On the runner (448 threads of `dec_gdn_rule`, whose
+  threadgroup memory is 6272 bytes; 1024 of `dec_gdn_rule_s`, 2176 bytes) the tiny Qwen3.5's
+  steps are then within 0.002 of the CPU's logits and its replies, plain, with its MTP layer
+  and with a DSpark draft, 0.0005 to 0.0013 from the CPU's log-probabilities, as on the M3
+  Ultra (0.0006 to 0.0013);
 - every dispatch of a language model's pass is held to its pipeline's limit. One above it is
   left out and takes the GPU out of use for the process, with the warning "a kernel was
   dispatched with N threads a threadgroup where this GPU takes M of it": such a GPU then
