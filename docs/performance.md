@@ -3056,7 +3056,8 @@ decoding, exact rounds give its bits with prompt lookup alone (8 of 8). A DSpark
 replies are plain decoding's from the second step on, and an MTP decoder's differ from it in
 rounding at every step: from the first in both cases, which no round precedes and which is
 the same on every session, so it is the decoders' own reading of the prompt and not their
-rounds (not traced further).
+rounds. Since traced and removed: under exact verification both now give plain decoding's
+bits, 8 of 8 ([below](#short-passes-a-session-that-starts-over-and-plain-decodings-bits-under-a-drafter-december-17)).
 
 **The defaults since** (`spec_cost::fast_verify_for`): on Metal an MTP layer's rounds and
 prompt lookup's own are verified exactly, which costs them nothing to 3% and gives the same
@@ -7548,7 +7549,8 @@ to 151, 317 to 328 -> 134 to 163, turn 2 210 -> 305, again 87 -> 148. (On Qwen3.
 the option is ahead for the later requests too, because a short pass after a checkpoint is
 slow there: 15 to 27 tokens after the head take 230 to 360 ms where the 85 tokens of the
 whole prompt take 135, and a question of 22 to 24 tokens after the long system prompt 620 to
-650 ms. Not looked into.)
+650 ms. Since found: the model's MTP layer was on, and its decoder read a pass under 32
+tokens on the host; [below](#short-passes-a-session-that-starts-over-and-plain-decodings-bits-under-a-drafter-december-17).)
 
 That is why the default stays 0. A server reads a given system prompt for the first time
 once per session, and every request after that is the common case, which the cut makes
@@ -7599,7 +7601,7 @@ rendering to keep that token, as above. Not changed.
 **A session that starts over** costs Qwen4 up to 24 ms before its first pass
 (`Engine::reset`: a new session, whose 30 layers' states are page-locked allocations): in
 the times above of every prompt read from its start, the new conversations at 0 included.
-A reset that kept the buffers would give them back; not done.
+Since done, 0.4 to 1.1 ms: [below](#short-passes-a-session-that-starts-over-and-plain-decodings-bits-under-a-drafter-december-17).
 
 **Tests.** `engine::tests::a_prompt_is_not_cut_below_the_minimum` (a tiny Qwen3, Llama,
 Mistral, Qwen3.5, Kimi and Qwen4 on the CPU; minimums of 0, the head, the head and one, the
@@ -9219,3 +9221,119 @@ on one Spark with Q8_0. Replaying after rolling back 1, 3, 7 or 64 positions gav
 maximum absolute logit difference in both cases. Prompt lookup proposed 22 and 16 tokens
 respectively and preserved each device's 64-token greedy result. No separate draft model
 was available for these two checkpoints.
+
+## Short passes, a session that starts over, and plain decoding's bits under a drafter (December 17)
+
+Four things looked into together; `examples/turn_time.rs` (the first token of a
+conversation's next turn, on the session that holds it and on one that held nothing),
+`examples/prefix_check.rs` (which now prints what starting over costs) and
+`examples/draft_exact.rs --bits` are the tools. Every reply compared below has the bits of
+a session that held nothing.
+
+**A short pass after a checkpoint.** Qwen3.5-9B's slow short passes were its MTP decoder's,
+not the model's: `MtpDecoder::prefill_chunks` read a prompt chunk through
+`forward_hidden_mm`, which runs 2 to 31 tokens on the host, where plain decoding
+(`prefill_hidden`) takes the device's prompt plan for them. The decoder now reads its
+chunks as plain decoding does (`QwenModel::prefill_hidden_rows`). First token of a next
+turn, ms, three conversations of 2 runs or more (the new message read: 20 to 22, 28 to 30
+and 44 to 46 tokens; in brackets the same prompt on a session that held nothing):
+
+| | before: about 22 read | about 30 | about 46 | after: about 22 | about 30 | about 46 |
+|---|---:|---:|---:|---:|---:|---:|
+| DGX Spark, Qwen3.5-9B bf16, MTP (the default) | 397 to 406 | 469 to 485 | 208 to 261 (827 to 1157) | 190 to 193 | 193 to 196 | 189 to 194 (405 to 419) |
+| the same, `mtp=0` | 171 to 173 | 172 to 175 | 173 to 177 (351 to 361) | 167 to 176 | | (347 to 357) |
+| Qwen3.5-0.8B, MTP | 48 to 58 | 48 to 58 | 36 to 38 (112 to 140) | 28.4 to 33.4 | | (70 to 75) |
+| the same, `mtp=0` | 25 to 28.6 | | (60 to 65) | the same | | |
+| Qwen4-35B-A3B UD-Q4_K_M, MTP | 113 to 118 | 125 to 127 | 141 to 146 (286 to 322) | 106 to 113 | 118 to 131 | 137 to 143 (277 to 350) |
+| the same, `mtp=0` | 104 to 109 | 111 to 128 | 127 to 149 (257 to 289) | 99 to 104 | 110 to 114 | 124 to 128 (250 to 284) |
+| Qwen3.8-27B UD-Q4_K_M | 210 to 250 | | (453 to 514) | 215 to 230 | | |
+| the same with its DSpark draft | 228 to 248 | | (524 to 565) | 226 to 240 | | (509 to 533) |
+| Llama-3.2-1B Q4_K_M | 11.5 to 12.9 | | (27.5 to 29.5) | the same | | |
+| Inkling-2-Mini Q8_0 (11 and 19 tokens read) | 156 to 394 | 402 to 474 | (535 to 1028) | the same | | |
+| M3 Ultra (Metal), Qwen3.5-4B bf16, MTP | 164 to 210 | 167 to 189 | 114 to 133 (355 to 535) | 92.5 to 94.8 | 92.5 to 94.8 | 106 to 108 (246 to 264) |
+| the same, `mtp=0` | 85.8 to 86.3 | 84.9 to 86.7 | 96.2 to 97.1 (223 to 240) | 84.8 to 85.3 | 84.4 to 86.6 | 96.5 to 96.9 |
+| M3 Ultra, Qwen3-8B Q4_K_M | | | | 66.8 to 67.3 | 66.9 to 67.5 | 87.0 to 87.3 (178 to 200) |
+
+(Qwen4 had its own short plan already, so its figures moved within their spread.
+Inkling-2's vary from run to run by more than their size on that machine, in both builds;
+its passes run on the device whatever their length.) With the MTP layer off a pass of
+Qwen3.5-9B bf16 costs about 115 ms whatever its length under a hundred tokens, the 18 GB of
+weights read once, and the last token's step 60: 170 ms for a next turn against 135 for a
+whole prompt of 85 tokens in one pass is that, not a slow path.
+
+What the other families do with a pass of 2 to 31 tokens, read from the code and not
+measured (the Spark's hub cache holds none of them): Gemma, Qwen, Llama and Inkling-2 run
+it on the device (Inkling-2 on Metal up to 16 tokens without the prompt arena); DeepSeek
+V4 and V4.1, GLM-5, Mistral Large 4, Kimi, Raon, Nemotron and Longcat read it with the
+host's loop, which hands single matrix products to the backend from 32 rows on CUDA and 16
+on Metal. Left as it is.
+
+**A session that starts over.** `Engine::reset` made a new session. Traced on the Spark
+(Qwen4-35B-A3B UD-Q4_K_M, `prefix_check tokens=78`, `OXINFER_CUDA_DECODE_TRACE=1`): 12.7
+to 23.5 ms, of which the device's part was 2.4 ms to free its state and, at the next
+prompt's first pass, 3.3 to 3.8 ms for its 61 state buffers (66.2 MB) and 0.5 ms for the KV
+copies (256 positions, 13.1 MB). The rest was the host's: the 61 recurrent states, page
+aligned and zeroed, and the conversation's checkpoints, 66 MB each in one allocation,
+unmapped there and mapped again, page by page, when the next prompt took its own. Keeping
+the states alone left 7 to 10 ms. `QwenModel::renew_session` zeroes the states in place (in
+parallel, 0.3 to 1.0 ms), cuts the caches to nothing, keeps the device state and at most 3
+of the checkpoints' allocations for the next conversation's; an MTP decoder starts over
+around the same session. Starting over now takes 0.36 to 1.05 ms with and without the MTP
+layer, and a prompt of 78 tokens read from its start 120 to 121 ms for 128 to 130. What
+is cleared is what a conversation wrote: the states are written whole by any prompt, the
+caches are cut and not zeroed. A session whose caches hold room for more than 4096
+positions is still made anew, so that a long conversation's memory goes back; an idle
+session keeps up to three checkpoints' allocations (200 MB for Qwen4, 450 MB for
+Qwen3.8-27B), as it did while its conversation lasted.
+
+**Exact rounds and plain decoding's bits.** Two things kept a drafter's replies from
+plain decoding's bits, both in how the decoder read its prompt and neither in its rounds.
+A reply's first logits came from the host's head where plain decoding takes the device's
+matrix-vector kernels (`logits_device`): that was the DSpark decoder's first step. And the
+MTP decoder's short prompt chunks ran on the host (above), so its caches had other rounding
+and every step after did. With both read as plain decoding reads them, replies with plain
+decoding's bits (8 prompts, 100 steps of 4 log-probabilities each, on a session that held
+nothing and on a used one; 60 steps for Qwen3.8-27B):
+
+| | before | after | tok/s before -> after |
+|---|---:|---:|---|
+| M3 Ultra, Qwen3-8B Q4_K_M, its DSpark draft, `fast_verify=0` | 0 of 8 | 8 of 8 | 100.3 to 103.1 -> 100.3 to 101.9 |
+| M3 Ultra, Qwen3.5-4B bf16, its MTP layer (exact by default) | 0 of 8 | 8 of 8 | 94.0 -> 97.1 to 97.7 |
+| DGX Spark, Qwen3.5-9B bf16, its MTP layer (CUDA: always exact) | 0 of 8 | 8 of 8 | 24.3 to 24.6 -> 24.4 to 24.8 |
+| DGX Spark, Qwen3.8-27B UD-Q4_K_M, its DSpark draft | 0 of 8 | 8 of 8 | 21.9 to 23.6 -> 22.5 to 24.0 |
+
+It costs nothing, so "exact" now means plain decoding's bits: on CUDA for every drafter by
+default, on Metal for an MTP layer and prompt lookup by default and for a DSpark draft with
+`fast_verify=0`. `tests/gpu_draft_plain_bits.rs` holds an MTP layer and a DSpark draft to
+it on CUDA and Metal (a reply, the request again and a next turn, with the policies' own
+rounds and with every round drafting).
+
+**Exact DSpark rounds under plain decoding on Metal.** The policy did price its exact
+rounds with the exact kernels' prior (`CostPrior::detect(fast_verify)`), and on most runs
+it drafted little: 1806 of 1990 rounds plain steps at 9.55 ms, 155 rounds of 2 drafts
+verified at 3.2 + 20.6 ms for 2.36 tokens. One run in three or four was far worse: a plain
+step that the machine's other work held up once (97 ms among steps of 10) moved the
+policy's moving average of the plain step from 10 to 28 ms, draft rounds at 14 ms a token
+then won against it, and as a policy that drafts every round runs no plain step, nothing
+measured it again: 650 rounds to the end of the session, 84 tok/s. The plain step's cost
+is now the median of the last 5 (`spec_cost::PlainCost`), and a policy that drafts round
+after round takes a plain step every 64 rounds, 2 more at once when that one is not within
+25% of what it holds; the MTP policy has the same. Qwen3-8B Q4_K_M with its DSpark draft,
+8 prompts of 300 tokens on a used session, 3 runs each, the cluster's server on the
+machine:
+
+| | before, tok/s | after |
+|---|---:|---:|
+| plain decoding | 106.2 to 107.3 | 106.5 to 108.7 |
+| exact, prompt lookup off | 84.9 to 105.3 | 100.7 to 104.0 |
+| exact | 96.8 to 102.8 | 101.5 to 103.9 |
+| fast (the default for a DSpark draft on Metal) | 119.6 | 118.4 to 120.4 |
+
+Exact DSpark rounds stay 3% to 5% under plain decoding: the probes (2% of the plain steps'
+time by the policy's budget, and what a probe costs beside its own round, the draft's
+context caught up and the device's chain of plain steps left). Not removed; the default on
+Metal for a DSpark draft stays the fast kernels. Qwen3.5-4B with its MTP layer: 101.9 to
+102.6 for 79.5 to 79.8 plain, as before. On CUDA, where the rounds are exact by default,
+drafting is far ahead of plain decoding (the table above: 24 tok/s against 13.6 to 14.0
+with the MTP layer, 22.5 to 24.0 against 13.3 to 13.7 with the DSpark draft) and the same
+policy code runs.

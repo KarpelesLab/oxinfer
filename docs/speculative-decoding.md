@@ -256,7 +256,11 @@ drafter, measured on an M3 Ultra with its own kernels and with the later GPUs'
 
 With an MTP layer or prompt lookup alone a reply on Metal then has the same bits whatever
 rounds its session ran (8 of 8 replies of a used session those of sessions that held nothing,
-with other rounds; 0 to 3 of 8 on the fast kernels), plain decoding's with lookup alone. A
+with other rounds; 0 to 3 of 8 on the fast kernels), and they are plain decoding's bits: a
+decoder reads its prompt and computes a reply's first logits with plain decoding's kernels
+([performance.md](performance.md#short-passes-a-session-that-starts-over-and-plain-decodings-bits-under-a-drafter-december-17);
+8 of 8 against plain decoding with an MTP layer, with a DSpark draft under `fast_verify=0`,
+and on CUDA with both). A
 DSpark draft's rounds are the exception left (14% to 17% slower exact on that machine, below
 plain decoding, and 22% to 44% on an M5 Max): their replies were plain decoding's token for
 token in all of these runs, and differ in rounding from one session to another (0 of 8).
