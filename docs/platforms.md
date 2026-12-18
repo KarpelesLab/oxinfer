@@ -325,6 +325,8 @@ The largest for a sound device is 0.00053 nats, a five-hundredth of the toleranc
 and the largest difference of a single logit 0.080 (Mistral Large 4 in q8; 0.042 in q4,
 0.011 for DeepSeek V4 in q8). The test holds a sound device to a tenth of the tolerance
 and a wrong one to twice it, in every format. Nothing had to be changed for q8 and q4.
+With the kernels of GitHub's runners (`OXINFER_METAL_TUNE=m5 OXINFER_METAL_RESIDENCY=0`)
+every figure of the table is the same.
 
 The tiny models' distributions are flat, hence figures under 1 nat for a whole pass reversed;
 the real ones (M3 Ultra, files from the machine's cache, `oxinfer doctor` sound and with
