@@ -26,7 +26,8 @@
 //! the listing and the few small files that decide). `--fp8-grid` counts, over the bf16
 //! matrices of a release that have a `qscale_weight`, the values that are already FP8 (E4M3)
 //! values times their block's scale. `--long` reads the first N tokens of a text as one
-//! prompt and reports its rate, the session's memory and the indexers' choices (see `long`);
+//! prompt (`-` for TEXT: a fixed sequence of token ids, for a checkpoint without a tokenizer)
+//! and reports its rate, the session's memory and the indexers' choices (see `long`);
 //! `--compare-dumps` compares two of its dumps (CPU against a device).
 
 use anyhow::{Context, Result};
@@ -176,7 +177,7 @@ fn rss() -> (f64, f64) {
 fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let usage = "--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]";
     let model = args.next().context(usage)?;
-    let text = std::fs::read_to_string(args.next().context(usage)?)?;
+    let text = args.next().context(usage)?;
     let n: usize = args.next().context(usage)?.parse()?;
     let (mut chunk, mut steps, mut cpu, mut dump) = (1024usize, 16usize, false, None);
     let mut quant = oxinfer::model::Quant::Bf16;
@@ -197,12 +198,21 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
     let dir = Path::new(&model);
-    let tok = oxinfer::engine::load_tokenizer(dir)?;
+    let cfg = Mistral5Config::load(dir)?;
     let mut ids = vec![1u32];
-    ids.extend(oxinfer::prompt::Prompt::literal(&text).encode(&tok)?);
+    if text == "-" {
+        // (A checkpoint without a tokenizer, the tiny one: tokens of a fixed sequence.)
+        let mut x = 0x2545_f491u32;
+        ids.extend((1..n).map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            3 + (x >> 8) % (cfg.vocab_size as u32 - 3)
+        }));
+    } else {
+        let tok = oxinfer::engine::load_tokenizer(dir)?;
+        ids.extend(oxinfer::prompt::Prompt::literal(&std::fs::read_to_string(&text)?).encode(&tok)?);
+    }
     anyhow::ensure!(ids.len() >= n, "the text is {} tokens, {n} asked", ids.len());
     ids.truncate(n);
-    let cfg = Mistral5Config::load(dir)?;
     let files = ModelFiles::open(dir, !oxinfer::mistral5::is_native_dir(dir))?;
     let m = Mistral5Model::load(cfg, &files, quant)?;
     let (h, vocab) = (m.cfg.dim, m.cfg.vocab_size);
