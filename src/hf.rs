@@ -655,8 +655,10 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
     let want = format!("{}.gguf", quant.to_ascii_lowercase());
     // A split model is matched by its first part's name without `-00001-of-0000N`; the later
     // parts are not models of their own.
+    // (DevQuasar's parts are `name.Q4_K_M.gguf-00001-of-00005.gguf`: the name is whole already.)
     let model_name = |f: &str| -> Option<String> {
         match crate::gguf::split_name(f) {
+            Some((pre, 1, _, _)) if pre.to_ascii_lowercase().ends_with(".gguf") => Some(pre.to_string()),
             Some((pre, 1, _, _)) => Some(format!("{pre}.gguf")),
             Some(_) => None,
             None => Some(f.to_string()),
@@ -2741,6 +2743,33 @@ mod tests {
                 "base_model_int8/quantized_model-00002-of-00002.safetensors",
                 "base_model_int8/quantized_model.safetensors.index.json",
             ]
+        );
+    }
+
+    /// DevQuasar/mistralai.NemoChonk-Nano-95B-A7B-Preview-GGUF: a folder a quant, single files
+    /// `name.f16.gguf.Q2_K.gguf` and parts `name.f16.gguf.Q4_K_M.gguf-00001-of-00005.gguf`, the
+    /// MTP head and the projector at the top level.
+    #[test]
+    fn gguf_parts_named_after_a_whole_file() {
+        let n = "mistralai.NemoChonk-Nano-95B-A7B-Preview.f16.gguf";
+        let mut names = vec![
+            format!("Q2_K/{n}.Q2_K.gguf"),
+            format!("Q3_K_M/{n}.Q3_K_M.gguf"),
+            format!("mtp-{n}"),
+            format!("mmproj-{n}"),
+        ];
+        names.extend((1..=5).map(|i| format!("Q4_K_M/{n}.Q4_K_M.gguf-0000{i}-of-00005.gguf")));
+        names.extend((1..=9).map(|i| format!("Q8_0/{n}.Q8_0.gguf-0000{i}-of-00009.gguf")));
+        let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (name, parts) = gguf_parts("r/x", "Q2_K", &list, None).unwrap();
+        assert_eq!((name.as_str(), parts.len()), (names[0].as_str(), 1));
+        let (name, parts) = gguf_parts("r/x", "Q4_K_M", &list, None).unwrap();
+        assert_eq!(name, names[4]);
+        assert_eq!(parts, names[4..9]);
+        assert_eq!(gguf_parts("r/x", "Q8_0", &list, None).unwrap().1, names[9..]);
+        assert_eq!(
+            crate::gguf::mtp_sidecar_name(names.iter().map(String::as_str), &names[4]).as_deref(),
+            Some(names[2].as_str())
         );
     }
 
