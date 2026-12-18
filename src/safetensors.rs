@@ -774,6 +774,8 @@ pub struct ModelFiles {
     uses: Mutex<HashMap<String, (bool, bool)>>,
     /// bf16 copies of MLX-quantized tensors that were read as plain bf16 (never freed).
     dequantized: Mutex<HashMap<String, PageVec<u16>>>,
+    /// Names in `dequantized` that a loader keeps a slice of ([`Self::keep_converted`]).
+    kept_converted: Mutex<std::collections::HashSet<String>>,
     /// Aligned copies of tensors from host-kept shards or unaligned mapped ones (never freed).
     copies: Mutex<HashMap<String, (PageVec<u64>, usize)>>,
     /// Tensors whose memory [`ModelFiles::discard`] gave back (reading them again is an error).
@@ -886,6 +888,7 @@ impl ModelFiles {
             touched: Mutex::new(BTreeMap::new()),
             uses: Mutex::new(HashMap::new()),
             dequantized: Mutex::new(HashMap::new()),
+            kept_converted: Mutex::new(std::collections::HashSet::new()),
             copies: Mutex::new(HashMap::new()),
             discarded: Mutex::new(Default::default()),
             interleaved: Mutex::new(Default::default()),
@@ -963,6 +966,7 @@ impl ModelFiles {
                 touched: Mutex::new(BTreeMap::new()),
                 uses: Mutex::new(HashMap::new()),
                 dequantized: Mutex::new(HashMap::new()),
+                kept_converted: Mutex::new(std::collections::HashSet::new()),
                 copies: Mutex::new(HashMap::new()),
                 discarded: Mutex::new(Default::default()),
                 interleaved: Mutex::new(Default::default()),
@@ -1046,6 +1050,7 @@ impl ModelFiles {
             touched: Mutex::new(BTreeMap::new()),
             uses: Mutex::new(HashMap::new()),
             dequantized: Mutex::new(HashMap::new()),
+            kept_converted: Mutex::new(std::collections::HashSet::new()),
             copies: Mutex::new(HashMap::new()),
             discarded: Mutex::new(Default::default()),
             interleaved: Mutex::new(Default::default()),
@@ -1416,6 +1421,10 @@ impl ModelFiles {
                     }
                 };
                 cache.insert(name.to_string(), v);
+            } else {
+                // Handed out before and not given back since: whoever has that slice may
+                // still read it, so this copy is not one for `forget_converted` to free.
+                self.kept_converted.lock().unwrap().insert(name.to_string());
             }
             let v = &cache[name];
             // SAFETY: as in `mlx_bf16`.
@@ -1431,12 +1440,27 @@ impl ModelFiles {
     }
 
     /// Frees the bf16 copy [`Self::bf16`] made of float32 / float16 tensor `name`, once the
-    /// caller has quantized it and holds no slice of it.
+    /// caller has quantized it and holds no slice of it. Nothing when another loader said it
+    /// keeps a slice ([`Self::keep_converted`]).
     ///
     /// # Safety
-    /// No slice returned by [`Self::bf16`] for `name` may be used afterwards.
+    /// No slice returned by [`Self::bf16`] for `name` may be used afterwards, other than by
+    /// a holder that called [`Self::keep_converted`] before.
     pub unsafe fn forget_converted(&self, name: &str) {
+        if self.kept_converted.lock().unwrap().contains(name) {
+            return;
+        }
         self.dequantized.lock().unwrap().remove(name);
+    }
+
+    /// Says that a slice [`Self::bf16`] returned for `name` is kept for as long as `self`
+    /// lives: [`Self::forget_converted`] then leaves the copy of a float32 / float16 tensor
+    /// alone ([`Self::bf16`] says so itself when it hands out a copy a second time). A tied embedding table is read by rows from the bf16 copy while the LM head of
+    /// the same tensor is quantized from it: freeing the copy after the head (until December
+    /// 2026) left the table reading freed memory, so a float32 Gemma checkpoint in `q8` or
+    /// `q4` embedded its tokens with whatever the allocator had put there since.
+    pub fn keep_converted(&self, name: &str) {
+        self.kept_converted.lock().unwrap().insert(name.to_string());
     }
 
     /// A bf16 convolution weight in torch layout `shape` (`[out, in, spatial...]`). MLX stores

@@ -332,6 +332,9 @@ impl<'a> Table<'a> {
             bail!("tensor {full} has shape {:?}, expected [{rows}, {cols}]", info.shape);
         }
         let w = files.bf16(full)?;
+        // (The rows are read from this slice from now on: a float checkpoint's bf16 copy must
+        // outlive the quantizing of a tied LM head from the same tensor.)
+        files.keep_converted(full);
         if let Some(k) = store_as.kind() {
             files.mark_quant(full, k);
         }
@@ -411,7 +414,10 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
         files.mark_quant(full, k);
     }
     let lin = match q {
-        Quant::Bf16 => return Ok(Lin::bf16(w)),
+        Quant::Bf16 => {
+            files.keep_converted(full);
+            return Ok(Lin::bf16(w));
+        }
         Quant::Q8 => Lin::q8(quantize_bf16(w, n_out, n_in)),
         Quant::Q4 => Lin::q4(quantize_q4(w, n_out, n_in)),
     };

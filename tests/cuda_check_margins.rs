@@ -90,15 +90,16 @@ fn family(name: &str, dir: &Path, quant: &str) -> Option<Measured> {
         return None;
     }
     assert!(!oxinfer::gpu::distrusted(), "{name}: a sound device failed the load's check");
-    // (The tiny Gemma as `q8` and `q4` gives the same logit for every token after its
-    // `<bos>`, on the CPU as on the device: no computation can be told from another by
-    // them, and there is nothing to measure.)
+    // (A model that gives the same logit for every token has nothing to tell one
+    // computation from another by. None of these does: the tiny Gemma did as `q8` and
+    // `q4`, on the CPU as on the device, while its embedding table read freed memory,
+    // `tests/float_checkpoint_quant.rs`.)
     let sentence = sound.check_ids(devcheck::PROMPT).unwrap();
     let l = oxinfer::gpu::on_cpu(|| sound.next_logits_ids(std::slice::from_ref(&sentence)).unwrap());
-    if l[0].iter().all(|v| *v == l[0][0]) {
-        eprintln!("[{name}: the tiny model's logits are one value for every token in this format: skipped]");
-        return None;
-    }
+    assert!(
+        !l[0].iter().all(|v| *v == l[0][0]),
+        "{name}: the tiny model's logits are one value for every token"
+    );
     assert!(sound.info().device.starts_with("cuda"), "{name}: {}", sound.info().device);
     let at_load = devcheck::last_rows();
     assert!(
