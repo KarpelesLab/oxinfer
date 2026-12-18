@@ -1458,9 +1458,10 @@ impl<'a> Mistral5Model<'a> {
     }
 
     /// Whether `files` holds a multi-token prediction head (the release's `mtp_*` tensors, the
-    /// block after the last of a GGUF file).
+    /// block after the last of a GGUF file). A norm is asked for: a `--save-quantized` copy
+    /// keeps it under its name, the head's matrices under a quantized one.
     pub fn has_mtp_weights(files: &ModelFiles) -> bool {
-        files.has("mtp_linear.weight")
+        files.has("mtp_norm.weight")
     }
 
     /// Loads the multi-token prediction head from `files` (the checkpoint, or the `mtp-*.gguf`
@@ -3575,6 +3576,7 @@ pub(crate) mod tests {
                 // (Whatever quantization the load asks for: the copy's own.)
                 let mut sm = Mistral5Model::load(scfg, &sf, Quant::Bf16).unwrap();
                 assert_eq!(sm.quant, quant);
+                assert!(Mistral5Model::has_mtp_weights(&sf), "{quant:?}: the copy's head is not seen");
                 sm.load_mtp(&sf).unwrap();
                 let got = run(&sm);
                 // (A copy's q8 / q4 matrices are read in place where the source's were made at
