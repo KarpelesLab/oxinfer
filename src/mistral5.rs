@@ -1094,6 +1094,8 @@ pub struct Mistral5Model<'a> {
     stream: Option<crate::stream::StreamHook>,
     /// How a release's MXFP4 experts are used.
     experts: ExpertsMode,
+    /// How a release's FP8-scaled matrices are used.
+    trunk: TrunkMode,
 }
 
 /// Weight streaming for a checkpoint that does not fit in memory (as Mistral Large 4).
@@ -1106,6 +1108,73 @@ struct Loader<'a, 'c> {
     cfg: &'c Mistral5Config,
     quant: Quant,
     experts: ExpertsMode,
+    trunk: TrunkMode,
+}
+
+/// How the bf16 matrices of a release that come with FP8 block scales (`qscale_weight`: the
+/// attention blocks' projections and their indexers' queries, the dense feed-forwards, the
+/// shared experts, the head's input projection; 2.4 GB of the 9.4 GB a token of Mistral 5
+/// Nano reads) are used. They do not hold FP8 values: one value in sixteen is an E4M3 value
+/// times its block's scale, which is chance for bf16 (`mistral5_check --fp8-grid`). Mistral's
+/// serving code rounds them to FP8 at its load; here they are used as stored unless asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrunkMode {
+    /// As stored, in bf16.
+    Stored,
+    /// Rounded to FP8 at the load as Mistral's serving code does, and held as FP8 in memory
+    /// (a byte a weight and an exponent byte per 32): half the bytes of those matrices.
+    Fp8,
+    /// The same values held as bf16, on the bf16 kernels: what the rounding alone changes.
+    Fp8AsBf16,
+}
+
+impl TrunkMode {
+    /// `OXINFER_MISTRAL5_TRUNK=stored|fp8|fp8-bf16`, else [`TrunkMode::Stored`].
+    pub fn from_env() -> Self {
+        match std::env::var("OXINFER_MISTRAL5_TRUNK").ok().as_deref() {
+            Some("fp8") => Self::Fp8,
+            Some("fp8-bf16") => Self::Fp8AsBf16,
+            _ => Self::Stored,
+        }
+    }
+}
+
+/// `f(row, values)` over the rows of `v` (`n` values each), on the pool.
+fn par_rows<T: Send>(v: &mut [T], n: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    struct Ptr<T>(*mut T);
+    // SAFETY: tasks take disjoint rows.
+    unsafe impl<T> Sync for Ptr<T> {}
+    let (p, rows) = (Ptr(v.as_mut_ptr()), v.len() / n.max(1));
+    crate::pool::run(rows, &|r| {
+        let p = &p;
+        // SAFETY: row `r` is this task's alone.
+        f(r, unsafe { std::slice::from_raw_parts_mut(p.0.add(r * n), n) });
+    });
+}
+
+/// The FP8 E4M3 byte nearest to `x` (ties to the even mantissa), `x` clamped to the format's
+/// range of 448 first: what a cast to `float8_e4m3fn` gives after the clamp.
+pub(crate) fn e4m3_from_f32(x: f32) -> u8 {
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
+    let a = x.abs().min(448.0);
+    if a.is_nan() {
+        return 0x7F;
+    }
+    if a < 1.0 / 64.0 {
+        // Below the smallest normal value: multiples of 2^-9; eight of them is 2^-6.
+        let m = (a * 512.0).round_ties_even() as u8;
+        return sign | m;
+    }
+    let bits = a.to_bits();
+    let (mut e, mut m) = ((bits >> 23) as i32 - 127 + 7, (bits >> 20) & 7);
+    let rest = bits & 0x000F_FFFF;
+    if rest > 0x0008_0000 || (rest == 0x0008_0000 && m & 1 == 1) {
+        m += 1;
+        if m == 8 {
+            (m, e) = (0, e + 1);
+        }
+    }
+    sign | ((e as u8) << 3) | m as u8
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -1127,7 +1196,75 @@ impl<'a> Loader<'a, '_> {
     }
 
     fn lin(&self, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
+        if self.trunk != TrunkMode::Stored
+            && self.quant == Quant::Bf16
+            && let Some(l) = self.lin_fp8(full, n_out, n_in)?
+        {
+            return Ok(l);
+        }
         load_lin(self.files, full, n_out, n_in, self.quant)
+    }
+
+    /// A bf16 matrix of a release that has a `qscale_weight` (a power of two per row and 32
+    /// inputs), rounded to FP8 as Mistral's serving code rounds it at its load
+    /// (`quantize_weight_to_mxfp8`: the weight over its block's scale, clamped to E4M3's range
+    /// and rounded to the nearest E4M3 value) and held as [`TrunkMode`] says. None for a
+    /// matrix without scales (the recurrent blocks', the latent projections', the output
+    /// matrix: served as bf16 there too) or one that is not stored as bf16.
+    fn lin_fp8(&self, full: &str, n_out: usize, n_in: usize) -> Result<Option<Lin<'a>>> {
+        let Some(sn) = full.strip_suffix(".weight").map(|b| format!("{b}.qscale_weight")) else {
+            return Ok(None);
+        };
+        let (Some(wi), Some(si)) = (self.files.info(full), self.files.info(&sn)) else {
+            return Ok(None);
+        };
+        if wi.dtype != "BF16" || si.dtype != "F32" || !n_in.is_multiple_of(32) {
+            return Ok(None);
+        }
+        ensure!(
+            wi.shape == [n_out, n_in] && si.shape == [n_out, n_in / 32],
+            "{full}: shape {:?} with FP8 scales {:?}, expected [{n_out}, {n_in}]",
+            wi.shape,
+            si.shape
+        );
+        let (w, sc) = (self.files.bf16(full)?, self.files.f32(&sn)?);
+        ensure!(
+            sc.iter().all(|s| *s > 0.0 && s.to_bits() & 0x007F_FFFF == 0 && s.is_normal()),
+            "{sn}: FP8 block scales that are not powers of two"
+        );
+        self.files.note_use(full, true, false);
+        self.files.note_use(&sn, true, false);
+        let mut codes = PageVec::<u8>::zeroed(n_out * n_in);
+        par_rows(&mut codes, n_in, &|r, row| {
+            for (b, blk) in row.chunks_mut(32).enumerate() {
+                let s = sc[r * (n_in / 32) + b];
+                for (o, &u) in blk.iter_mut().zip(&w[r * n_in + 32 * b..]) {
+                    *o = e4m3_from_f32(f32::from_bits((u as u32) << 16) / s);
+                }
+            }
+        });
+        if self.trunk == TrunkMode::Fp8AsBf16 {
+            let mut v = PageVec::<u16>::zeroed(n_out * n_in);
+            let codes = &codes;
+            par_rows(&mut v, n_in, &|r, row| {
+                for (i, o) in row.iter_mut().enumerate() {
+                    let x = crate::ggml::e4m3_to_f32(codes[r * n_in + i]) * sc[r * (n_in / 32) + i / 32];
+                    *o = half::bf16::from_f32(x).to_bits();
+                }
+            });
+            return Ok(Some(Lin::bf16_owned(v)));
+        }
+        let mut e8 = PageVec::<u8>::zeroed(sc.len());
+        for (o, s) in e8.iter_mut().zip(&sc) {
+            *o = (s.to_bits() >> 23) as u8;
+        }
+        Ok(Some(Lin::gguf(crate::ggml::GgufMatrix::fp8_e8m0(
+            codes.into(),
+            e8.into(),
+            n_out,
+            n_in,
+            (1, 32),
+        )?)))
     }
 
     /// A small matrix whose outputs are gates (decay and update strengths, the indexer's head
@@ -1454,143 +1591,6 @@ pub(crate) fn with_gpu_exact<R>(f: impl FnOnce() -> R) -> R {
     if gpu_exact() { crate::gpu::exact_here(f) } else { f() }
 }
 
-impl<'a> Mistral5Model<'a> {
-    pub fn load(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
-        Self::load_with(cfg, files, quant, ExpertsMode::from_env())
-    }
-
-    /// [`Self::load`] with the release's MXFP4 experts used as `experts` says.
-    pub fn load_with(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant, experts: ExpertsMode) -> Result<Self> {
-        let quant = Quant::stored(files).unwrap_or(quant);
-        if experts == ExpertsMode::Repacked {
-            repack_room(files)?;
-        }
-        let ld = Loader {
-            files,
-            cfg: &cfg,
-            quant,
-            experts,
-        };
-        let (h, v) = (cfg.dim, cfg.vocab_size);
-        let embed = Table::load(files, "tok_embeddings.weight", v, h, table_quant(quant))?;
-        let lm_head = ld.lin("output.weight", v, h)?;
-        let final_norm = ld.getf("norm.weight", h)?;
-        let final_read = ld.read_weights("wide_residual_readout.")?;
-        let mut layers = Vec::with_capacity(cfg.blocks.len());
-        for (i, b) in cfg.blocks.iter().enumerate() {
-            layers.push(ld.layer(b).with_context(|| format!("block {i}"))?);
-        }
-        Ok(Self {
-            cfg,
-            quant,
-            embed,
-            lm_head,
-            final_read,
-            final_norm,
-            layers,
-            stream: None,
-            mtp: None,
-            experts,
-        })
-    }
-
-    /// Whether `files` holds a multi-token prediction head (the release's `mtp_*` tensors, the
-    /// block after the last of a GGUF file). A norm is asked for: a `--save-quantized` copy
-    /// keeps it under its name, the head's matrices under a quantized one.
-    pub fn has_mtp_weights(files: &ModelFiles) -> bool {
-        files.has("mtp_norm.weight")
-    }
-
-    /// Loads the multi-token prediction head from `files` (the checkpoint, or the `mtp-*.gguf`
-    /// file of a conversion): sessions made from here on keep its state, and
-    /// [`MtpRounds`] drafts with it.
-    pub fn load_mtp(&mut self, files: &'a ModelFiles) -> Result<()> {
-        let ld = Loader {
-            files,
-            cfg: &self.cfg,
-            quant: Quant::stored(files).unwrap_or(self.quant),
-            experts: self.experts,
-        };
-        self.mtp = Some(ld.mtp().context("the MTP head")?);
-        Ok(())
-    }
-
-    /// Tokens the multi-token prediction head drafts a round (0 without the head).
-    pub fn mtp_depth(&self) -> usize {
-        self.mtp.as_ref().map_or(0, |m| m.depth)
-    }
-
-    /// A block's weights apart from its routed experts.
-    fn dense_lins<'s>(&'s self, l: &'s Layer<'a>) -> Vec<&'s Lin<'a>> {
-        let mut v: Vec<&Lin> = match &l.mixer {
-            Mixer::Gdp(g) => vec![&g.q, &g.k, &g.v, &g.gate, &g.decay, &g.beta, &g.out],
-            Mixer::Attn(a) => {
-                let i = &a.indexer;
-                vec![&a.q, &a.k, &a.v, &a.o, &i.q, &i.k, &i.w]
-            }
-        };
-        match &l.ffn {
-            Ffn::None => {}
-            Ffn::Dense(m) => v.extend([&m.w1, &m.w2]),
-            Ffn::Moe(m, ..) => v.extend([&m.shared.w1, &m.shared.w2, &m.down, &m.up]),
-        }
-        v
-    }
-
-    /// The streaming units in execution order (see `crate::stream`): the blocks (routed experts
-    /// read on demand), then the LM head.
-    pub fn stream_units(&self) -> Vec<crate::stream::UnitSpec> {
-        let mut v: Vec<crate::stream::UnitSpec> = self
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(l, layer)| crate::stream::UnitSpec {
-                name: format!("block.{l}"),
-                ranges: self.dense_lins(layer).iter().flat_map(|w| w.mem_ranges()).collect(),
-                uses: 1.0,
-                parts: match &layer.ffn {
-                    Ffn::Moe(m, ..) => m.expert_ranges(),
-                    _ => Vec::new(),
-                },
-            })
-            .collect();
-        v.push(crate::stream::UnitSpec {
-            name: "lm_head".into(),
-            ranges: self.lm_head.mem_ranges(),
-            uses: 1.0,
-            parts: Vec::new(),
-        });
-        v
-    }
-
-    /// Marks the weights of the units with `streamed[i]` set as streamed (no accelerator state
-    /// kept between calls), and every routed expert.
-    pub fn mark_streamed(&self, streamed: &[bool]) {
-        for (l, layer) in self.layers.iter().enumerate() {
-            let s = streamed.get(l).copied().unwrap_or(false);
-            for w in self.dense_lins(layer) {
-                w.set_transient_device(s);
-            }
-            if let Ffn::Moe(m, ..) = &layer.ffn {
-                for e in m.w1.iter().chain(&m.w2) {
-                    e.set_transient_device(true);
-                }
-            }
-        }
-        self.lm_head
-            .set_transient_device(streamed.get(self.layers.len()).copied().unwrap_or(false));
-    }
-
-    /// Brackets every block and the LM head with `hook`'s units (None stops streaming).
-    pub fn set_stream(&mut self, hook: Option<crate::stream::StreamHook>) {
-        self.stream = hook;
-    }
-
-    pub fn new_session(&self) -> Mistral5Session {
-        let c = &self.cfg;
-        Mistral5Session {
-            blocks: self
-                .layers
 /// See [`selection_log`].
 static SELECTIONS: std::sync::Mutex<Option<Vec<Selection>>> = std::sync::Mutex::new(None);
 
@@ -1680,6 +1680,151 @@ fn linear(l: &Lin, n_out: usize, n_in: usize, x: &[f32], t: usize, y: &mut [f32]
     linear_multi(&mut [(l, n_out, y)], n_in, x, t);
 }
 
+impl<'a> Mistral5Model<'a> {
+    pub fn load(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
+        Self::load_with(cfg, files, quant, ExpertsMode::from_env())
+    }
+
+    /// [`Self::load`] with the release's MXFP4 experts used as `experts` says.
+    pub fn load_with(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant, experts: ExpertsMode) -> Result<Self> {
+        Self::load_as(cfg, files, quant, experts, TrunkMode::from_env())
+    }
+
+    /// [`Self::load_with`] with the release's FP8-scaled matrices used as `trunk` says.
+    pub fn load_as(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant, experts: ExpertsMode, trunk: TrunkMode) -> Result<Self> {
+        let quant = Quant::stored(files).unwrap_or(quant);
+        if experts == ExpertsMode::Repacked {
+            repack_room(files)?;
+        }
+        let ld = Loader {
+            files,
+            cfg: &cfg,
+            quant,
+            experts,
+            trunk,
+        };
+        let (h, v) = (cfg.dim, cfg.vocab_size);
+        let embed = Table::load(files, "tok_embeddings.weight", v, h, table_quant(quant))?;
+        let lm_head = ld.lin("output.weight", v, h)?;
+        let final_norm = ld.getf("norm.weight", h)?;
+        let final_read = ld.read_weights("wide_residual_readout.")?;
+        let mut layers = Vec::with_capacity(cfg.blocks.len());
+        for (i, b) in cfg.blocks.iter().enumerate() {
+            layers.push(ld.layer(b).with_context(|| format!("block {i}"))?);
+        }
+        Ok(Self {
+            cfg,
+            quant,
+            embed,
+            lm_head,
+            final_read,
+            final_norm,
+            layers,
+            stream: None,
+            mtp: None,
+            experts,
+            trunk,
+        })
+    }
+
+    /// Whether `files` holds a multi-token prediction head (the release's `mtp_*` tensors, the
+    /// block after the last of a GGUF file). A norm is asked for: a `--save-quantized` copy
+    /// keeps it under its name, the head's matrices under a quantized one.
+    pub fn has_mtp_weights(files: &ModelFiles) -> bool {
+        files.has("mtp_norm.weight")
+    }
+
+    /// Loads the multi-token prediction head from `files` (the checkpoint, or the `mtp-*.gguf`
+    /// file of a conversion): sessions made from here on keep its state, and
+    /// [`MtpRounds`] drafts with it.
+    pub fn load_mtp(&mut self, files: &'a ModelFiles) -> Result<()> {
+        let ld = Loader {
+            files,
+            cfg: &self.cfg,
+            quant: Quant::stored(files).unwrap_or(self.quant),
+            experts: self.experts,
+            trunk: self.trunk,
+        };
+        self.mtp = Some(ld.mtp().context("the MTP head")?);
+        Ok(())
+    }
+
+    /// Tokens the multi-token prediction head drafts a round (0 without the head).
+    pub fn mtp_depth(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.depth)
+    }
+
+    /// A block's weights apart from its routed experts.
+    fn dense_lins<'s>(&'s self, l: &'s Layer<'a>) -> Vec<&'s Lin<'a>> {
+        let mut v: Vec<&Lin> = match &l.mixer {
+            Mixer::Gdp(g) => vec![&g.q, &g.k, &g.v, &g.gate, &g.decay, &g.beta, &g.out],
+            Mixer::Attn(a) => {
+                let i = &a.indexer;
+                vec![&a.q, &a.k, &a.v, &a.o, &i.q, &i.k, &i.w]
+            }
+        };
+        match &l.ffn {
+            Ffn::None => {}
+            Ffn::Dense(m) => v.extend([&m.w1, &m.w2]),
+            Ffn::Moe(m, ..) => v.extend([&m.shared.w1, &m.shared.w2, &m.down, &m.up]),
+        }
+        v
+    }
+
+    /// The streaming units in execution order (see `crate::stream`): the blocks (routed experts
+    /// read on demand), then the LM head.
+    pub fn stream_units(&self) -> Vec<crate::stream::UnitSpec> {
+        let mut v: Vec<crate::stream::UnitSpec> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(l, layer)| crate::stream::UnitSpec {
+                name: format!("block.{l}"),
+                ranges: self.dense_lins(layer).iter().flat_map(|w| w.mem_ranges()).collect(),
+                uses: 1.0,
+                parts: match &layer.ffn {
+                    Ffn::Moe(m, ..) => m.expert_ranges(),
+                    _ => Vec::new(),
+                },
+            })
+            .collect();
+        v.push(crate::stream::UnitSpec {
+            name: "lm_head".into(),
+            ranges: self.lm_head.mem_ranges(),
+            uses: 1.0,
+            parts: Vec::new(),
+        });
+        v
+    }
+
+    /// Marks the weights of the units with `streamed[i]` set as streamed (no accelerator state
+    /// kept between calls), and every routed expert.
+    pub fn mark_streamed(&self, streamed: &[bool]) {
+        for (l, layer) in self.layers.iter().enumerate() {
+            let s = streamed.get(l).copied().unwrap_or(false);
+            for w in self.dense_lins(layer) {
+                w.set_transient_device(s);
+            }
+            if let Ffn::Moe(m, ..) = &layer.ffn {
+                for e in m.w1.iter().chain(&m.w2) {
+                    e.set_transient_device(true);
+                }
+            }
+        }
+        self.lm_head
+            .set_transient_device(streamed.get(self.layers.len()).copied().unwrap_or(false));
+    }
+
+    /// Brackets every block and the LM head with `hook`'s units (None stops streaming).
+    pub fn set_stream(&mut self, hook: Option<crate::stream::StreamHook>) {
+        self.stream = hook;
+    }
+
+    pub fn new_session(&self) -> Mistral5Session {
+        let c = &self.cfg;
+        Mistral5Session {
+            blocks: self
+                .layers
                 .iter()
                 .map(|l| match &l.mixer {
                     Mixer::Gdp(_) => BlockState::Gdp {
@@ -2460,6 +2605,11 @@ fn linear(l: &Lin, n_out: usize, n_in: usize, x: &[f32], t: usize, y: &mut [f32]
             // SAFETY: each task writes its own slot.
             unsafe { *sp.get().add(i) = Some(crate::mistral4::top_positions(&s, topk)) };
         });
+        if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
+            && let Some(Some(last)) = sel.last()
+        {
+            log.push((start + t - 1, last.clone()));
+        }
         sel
     }
 
@@ -2605,11 +2755,6 @@ fn linear(l: &Lin, n_out: usize, n_in: usize, x: &[f32], t: usize, y: &mut [f32]
             // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
             for_chunks(&mut z[r0 * inner..(r0 + t) * inner], inner, t > 1, |ti, row| {
                 let gt = &gate[ti * inner..(ti + 1) * inner];
-        if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
-            && let Some(Some(last)) = sel.last()
-        {
-            log.push((start + t - 1, last.clone()));
-        }
                 for hh in 0..nh {
                     for p in 0..dv {
                         row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
@@ -3319,6 +3464,87 @@ pub(crate) mod tests {
             }
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// The matrices a release stores with FP8 block scales (`qscale_weight`): unread by
+    /// default (the stored bf16 values); `TrunkMode::Fp8` rounds them to E4M3 over their
+    /// block's scale as Mistral's serving code does and holds them as FP8, with the values
+    /// `TrunkMode::Fp8AsBf16` holds as bf16; the recurrent blocks' matrices have no scales.
+    #[test]
+    fn fp8_trunk() {
+        // The encoder: every E4M3 value is its own byte, any value goes to the nearest one,
+        // a tie to the even mantissa, and what is beyond 448 to 448.
+        let vals: Vec<f32> = (0..=255u8).map(crate::ggml::e4m3_to_f32).filter(|v| v.is_finite()).collect();
+        for b in 0..=255u8 {
+            let v = crate::ggml::e4m3_to_f32(b);
+            if v.is_finite() {
+                assert_eq!(e4m3_from_f32(v), b, "{v}");
+            }
+        }
+        let mut x = 1e-4f32;
+        while x < 448.0 {
+            for v in [x, -x] {
+                let got = crate::ggml::e4m3_to_f32(e4m3_from_f32(v));
+                let best = vals.iter().map(|g| (g - v).abs()).fold(f32::INFINITY, f32::min);
+                assert_eq!((got - v).abs(), best, "{v} went to {got}");
+            }
+            x *= 1.0173;
+        }
+        assert_eq!(crate::ggml::e4m3_to_f32(e4m3_from_f32(1.0625)), 1.0);
+        assert_eq!(crate::ggml::e4m3_to_f32(e4m3_from_f32(1.1875)), 1.25);
+        assert_eq!(crate::ggml::e4m3_to_f32(e4m3_from_f32(-7.0 / 512.0 - 1.0 / 1024.0)), -1.0 / 64.0);
+        assert_eq!(crate::ggml::e4m3_to_f32(e4m3_from_f32(1e9)), 448.0);
+        assert_eq!(crate::ggml::e4m3_to_f32(e4m3_from_f32(-1e9)), -448.0);
+
+        let quantization = serde_json::json!({"quantization": {
+            "qformat_weight": "fp8_e4m3", "qscheme_weight": "BLOCK", "block_size_out": 1, "block_size_in": 32,
+            "use_ue8m0_for_qscales": true,
+        }});
+        let (dir, cfg) = tiny_model("mistral5-fp8", quantization);
+        let (plain_dir, _) = tiny_model("mistral5-fp8-none", serde_json::json!({}));
+        let (files, plain) = (ModelFiles::open(&dir, false).unwrap(), ModelFiles::open(&plain_dir, false).unwrap());
+        // (Block 2 is attention, block 0 recurrent.)
+        assert!(files.has("layers.3.attention.wq.qscale_weight") && files.has("layers.3.shared_experts.w1.qscale_weight"));
+        assert!(files.has("layers.1.ffn.ffn.w2.qscale_weight") && files.has("mtp_linear.qscale_weight"));
+        assert!(!files.has("layers.0.attention.wq.qscale_weight") && !plain.has("layers.3.attention.wq.qscale_weight"));
+        let tokens: Vec<u32> = (0..19u32).map(|i| (i * 11 + 2) % 40).collect();
+        let run = |files: &ModelFiles, trunk: TrunkMode, chunk: usize| {
+            let mut m = Mistral5Model::load_as(cfg.clone(), files, Quant::Bf16, ExpertsMode::InPlace, trunk).unwrap();
+            m.load_mtp(files).unwrap();
+            let mut s = m.new_session();
+            let hs: Vec<f32> = tokens.chunks(chunk).flat_map(|c| m.forward_hidden(&mut s, c)).collect();
+            let drafts = m.mtp_draft_logits(&mut s, 5, 3);
+            (hs, drafts)
+        };
+        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        // By default the scales are not read: the bits of the checkpoint without them.
+        let stored = run(&files, TrunkMode::Stored, 19);
+        let want = run(&plain, TrunkMode::Stored, 19);
+        assert!(
+            bits(&stored.0, &want.0) && bits(&stored.1, &want.1),
+            "the scales changed the default"
+        );
+        // Rounded to FP8: other values than the stored ones, the same held as FP8 and as bf16.
+        let (fp8, as_bf16) = (run(&files, TrunkMode::Fp8, 19), run(&files, TrunkMode::Fp8AsBf16, 19));
+        let scale = stored.0.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let (near, far) = (max_diff(&fp8.0, &as_bf16.0), max_diff(&as_bf16.0, &stored.0));
+        assert!(fp8.0.iter().chain(&fp8.1).all(|x| x.is_finite()));
+        assert!(
+            near < 2e-4 * scale,
+            "FP8 in memory is {near} from the same values in bf16 (up to {scale})"
+        );
+        assert!(far > 20.0 * near.max(1e-6), "rounding to FP8 changed nothing: {far} against {near}");
+        assert!(max_diff(&fp8.1, &as_bf16.1) < 1e-2, "the head's drafts");
+        // Held as FP8, a pass of up to 7 tokens is still its tokens' steps.
+        let steps = run(&files, TrunkMode::Fp8, 1);
+        for chunk in [2usize, 5, 7] {
+            assert!(
+                bits(&run(&files, TrunkMode::Fp8, chunk).0, &steps.0),
+                "FP8 passes of {chunk} tokens are not their steps"
+            );
+        }
+        // A plain checkpoint has nothing to round.
+        assert!(bits(&run(&plain, TrunkMode::Fp8, 19).0, &want.0));
     }
 
     /// A batched step of several sessions ([`Mistral5Model::forward_rows`], the engine's

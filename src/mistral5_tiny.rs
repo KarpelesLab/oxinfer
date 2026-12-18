@@ -479,6 +479,48 @@ pub fn write_tiny(dir: &Path, params: &Value) -> Result<Mistral5Config> {
             }
         }
     }
+    // `"quantization": {"qformat_weight": "fp8_e4m3"}`: the block scales the releases store
+    // beside the matrices their serving code holds as FP8 (attention and its indexer's
+    // queries, the dense feed-forwards, the shared experts, the head's input projection; not
+    // the recurrent blocks nor the latent projections): per row and 32 inputs, the smallest
+    // power of two that brings the block within E4M3's 448.
+    if params["quantization"]["qformat_weight"] == "fp8_e4m3" {
+        let names: std::collections::HashSet<String> = tensors.iter().map(|t| t.0.clone()).collect();
+        let scaled = |n: &str| {
+            let attn = ["wq", "wk", "wv", "wo"].iter().any(|w| {
+                n.strip_suffix(&format!("attention.{w}.weight"))
+                    .is_some_and(|p| names.contains(&format!("{p}attention.indexer.wk.weight")))
+            });
+            attn || n.ends_with("indexer.wq_b.weight")
+                || n.contains("shared_experts.")
+                || n.contains("ffn.ffn.")
+                || n == "mtp_linear.weight"
+        };
+        let mut scales = Vec::new();
+        for (name, shape, vals) in &tensors {
+            let Data::F(x) = vals else { continue };
+            if shape.len() != 2 || !shape[1].is_multiple_of(32) || !scaled(name) {
+                continue;
+            }
+            let sc: Vec<f32> = x
+                .chunks(32)
+                .map(|b| {
+                    let top = b.iter().fold(0f32, |m, &v| m.max(half::bf16::from_f32(v).to_f32().abs()));
+                    let mut s = 2f32.powi(-20);
+                    while top / s > 448.0 {
+                        s *= 2.0;
+                    }
+                    s
+                })
+                .collect();
+            scales.push((
+                name.replace(".weight", ".qscale_weight"),
+                vec![shape[0], shape[1] / 32],
+                Data::F32(sc),
+            ));
+        }
+        tensors.extend(scales);
+    }
     let mut head = serde_json::Map::new();
     let mut data: Vec<u8> = Vec::new();
     for (name, shape, vals) in tensors {
