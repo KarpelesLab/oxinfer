@@ -85,6 +85,7 @@ fn mistral5_prompt_products_on_the_device() {
     p["vision_encoder"] = tower;
     let cfg: Mistral5Config = tiny::write_tiny(&dir, &p).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
+    #[cfg(feature = "media")]
     let h_text = cfg.dim;
     let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     // Whether the family's default products are float32 here (a GPU without matrix units, M1
