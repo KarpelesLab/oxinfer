@@ -35,6 +35,11 @@ use oxinfer::mistral5::{Mistral5Config, Mistral5Model};
 use oxinfer::safetensors::{ModelFiles, SafeTensors};
 use std::path::Path;
 
+// (The allocator of the `oxinfer` binary: a device that reads the host's buffers in place
+// reads huge pages far faster, and the rates printed here are to be the binary's.)
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
+
 fn i64s(st: &SafeTensors, name: &str) -> Result<Vec<u32>> {
     Ok(st
         .bytes(name)?

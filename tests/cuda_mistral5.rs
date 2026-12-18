@@ -4,9 +4,11 @@
 //! passes of up to 7 tokens computed as steps send the trunk's to its matrix-vector kernels
 //! (the routed experts too where the device reads the host's memory, a GB10; on a discrete
 //! card they stay on the host). The device's prompt passes must agree with the
-//! CPU's in the same chunks (on a GB10: the bits of the CPU's GEMM in passes of 8 tokens or
-//! more, within 1.3e-5 of its one-token kernels in passes of 7), the steps too, a pass of 7
-//! tokens and a step of several sessions must have the bits of the device's one-token steps,
+//! CPU's in the same chunks (an RTX 5080: the bits of the CPU's GEMM in passes of 8 tokens
+//! or more; a GB10, whose experts are the device's in those passes too: within 1.6e-6; both
+//! within 1.3e-5 of its one-token kernels in passes of 7), the steps too, a pass of 7
+//! tokens and a step of several sessions (8 are one pass) must have the bits of the
+//! device's one-token steps,
 //! the multi-token prediction head's drafts must be the CPU's, and a reply through the
 //! engine must not depend on the device.
 //!
