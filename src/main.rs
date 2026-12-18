@@ -1729,6 +1729,7 @@ fn generate_reply<M: oxinfer::dspark::Target>(
     let own = model
         .own_rounds(sess, eos)
         .map(|mut dec| generate::decode_rounds(&mut *dec, &logits, sampler, eos, max_tokens, &mut |out| printer.print(tok, out)));
+    let in_rounds = lookup_on || own.is_some();
     let d = match lookup.as_mut() {
         _ if own.is_some() => {
             let d = own.unwrap();
@@ -1792,9 +1793,10 @@ fn generate_reply<M: oxinfer::dspark::Target>(
             st.bytes_read as f64 / 1e9 / d.forwards.max(1) as f64
         );
     }
-    // Tokens generated (plain decoding: one forward each; with prompt lookup, fewer forwards).
+    // Tokens generated (plain decoding: one forward each; in rounds, with prompt lookup or the
+    // model's own drafting head, fewer forwards).
     let n = d.tokens.len() - usize::from(d.reason == generate::StopReason::Stop);
-    (d.tokens, if lookup_on { n } else { d.forwards }, d.secs, printer.said)
+    (d.tokens, if in_rounds { n } else { d.forwards }, d.secs, printer.said)
 }
 
 fn report(prefill_tokens: usize, prefill_secs: f64, decode_tokens: usize, decode_secs: f64) {
