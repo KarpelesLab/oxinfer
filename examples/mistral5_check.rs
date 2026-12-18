@@ -222,6 +222,7 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (h, vocab) = (m.cfg.dim, m.cfg.vocab_size);
     let (rss0, anon0) = rss();
     let mut sess = m.new_session();
+    oxinfer::prof::reset();
     let t0 = std::time::Instant::now();
     let (mut last, mut mark, mut tm) = (Vec::new(), 0usize, std::time::Instant::now());
     // As the engine reads a prompt (`generate::prefill`: its chunks, and the prompt GEMM of
@@ -250,6 +251,10 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut sel = oxinfer::mistral5::selection_log(false);
     sel.retain(|(pos, _)| pos + 1 == n);
     let secs = t0.elapsed().as_secs_f64();
+    oxinfer::prof::report(secs, n);
+    if let Some(st) = oxinfer::gpu::active().and_then(|b| b.stats()) {
+        eprintln!("  gpu: {st}");
+    }
     println!(
         "prompt: {n} tokens in {secs:.1} s, {:.1} tok/s; session {:.1} MiB, {:.2} KiB a token",
         n as f64 / secs,
