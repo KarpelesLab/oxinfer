@@ -1175,6 +1175,13 @@ pub(crate) trait DevEngine: Send + Sync {
     ) -> Option<(usize, usize)> {
         None
     }
+    /// Whether the device draws tokens itself in a chain ([`DevEngine::sampled`]) at all:
+    /// false where it takes too few threads a threadgroup of the draws' kernels (Metal,
+    /// docs/platforms.md "Threads a threadgroup"), the host then drawing from each pass's
+    /// logits.
+    fn draws(&self) -> bool {
+        true
+    }
     /// [`DevEngine::greedy`] where each pass's token is chosen as `samp` chooses it
     /// ([`crate::sampler::DeviceSampling::pick`]) from the uniform `draw(j)` gives for pass `j`
     /// ([`Inkling2Model::decode_sampled`]); with `feats`, appending the streams `capture` lists
@@ -2655,6 +2662,13 @@ impl<'a> Inkling2Model<'a> {
     /// copies are freed, a server's request waits for the room, and the engine is built
     /// again later ([`crate::gpu::decode::RoomCell`]; it was None for the model's life, and
     /// every pass the host's).
+    /// Tests: whether a device that chains greedy passes also draws sampled tokens itself
+    /// ([`DevEngine::draws`]; true without a device).
+    #[doc(hidden)]
+    pub fn device_draws(&self) -> bool {
+        self.device().is_none_or(|d| d.draws())
+    }
+
     pub(crate) fn device(&self) -> Option<&dyn DevEngine> {
         // (No backend computes here: this thread's passes are the CPU's
         // ([`crate::gpu::on_cpu`], the device check's reference), or the device failed its

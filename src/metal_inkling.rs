@@ -4824,6 +4824,11 @@ impl DevEngine for InkMetal {
         self.greedy_impl(m, sess, first, max, &[], None, None, true, on).map(|r| (r.0, r.1))
     }
 
+    fn draws(&self) -> bool {
+        // (The draws are written for one threadgroup of 1024: `greedy_impl`.)
+        self.be.max_threads(self.p.samp) >= 1024 && self.be.max_threads(self.p.fsamp) >= 1024
+    }
+
     fn sampled(
         &self,
         m: &Inkling2Model,

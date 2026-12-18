@@ -490,6 +490,11 @@ fn inkling_sampled_chain_matches_host_steps() {
                     std::fs::remove_dir_all(&dir).unwrap();
                     return;
                 }
+                if !m.device_draws() {
+                    eprintln!("this device takes too few threads a threadgroup for Inkling-2's draws: the host draws, skipped");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                    return;
+                }
                 panic!("greedy chains but sampling does not");
             };
             let got = got.into_inner();
@@ -570,6 +575,12 @@ fn inkling_cut_sampling_chain_matches_host_steps() {
                 let Some(kept) = oxinfer::generate::decode_chain(&m, &mut sess, &mut ds, first, n, &mut on, &|| got.borrow().len()) else {
                     if m.decode_greedy(&mut base.clone(), first, 2, &mut |_| Chain::Go).is_none() {
                         eprintln!("no Inkling-2 chain on this device: skipped");
+                        oxinfer::inkling::set_device_sample_cap(None);
+                        std::fs::remove_dir_all(&dir).unwrap();
+                        return;
+                    }
+                    if !m.device_draws() {
+                        eprintln!("this device takes too few threads a threadgroup for Inkling-2's draws: the host draws, skipped");
                         oxinfer::inkling::set_device_sample_cap(None);
                         std::fs::remove_dir_all(&dir).unwrap();
                         return;
