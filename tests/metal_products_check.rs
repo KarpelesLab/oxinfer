@@ -1,5 +1,6 @@
 //! The load's device self-check on the families without a decode plan on Metal (Mistral 5,
-//! Mistral Large 4), on their tiny checkpoints: one-token steps and short prompt passes are
+//! Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4), on
+//! their tiny checkpoints: one-token steps and short prompt passes are
 //! the host's there, and the device takes the matrix products of a prompt's longer passes.
 //! The check's sentence and its decode steps therefore run nothing on the device, and until
 //! December 2026 the check compared the CPU with itself and kept a device it had not used.
@@ -139,6 +140,55 @@ fn a_family_without_a_decode_plan_is_checked_by_its_prompt_products() {
     assert!(
         family("mistral4", &dir),
         "mistral4: the device ran none of the check's prompt passes"
+    );
+
+    // The other families without a decode plan on Metal, as wide (the widths of
+    // `tests/cuda_products_check.rs`): GLM-5.3-Flash and GLM-5.3, LongCat, Kimi, Ripple,
+    // Raon, DeepSeek V4 (V4.1 has its plan here: `tests/metal_families.rs`).
+    for flash in [true, false] {
+        let name = if flash { "glm5-flash" } else { "glm5" };
+        let dir = base.join(name);
+        oxinfer::glm5::tiny::write_engine_model_with(
+            &dir,
+            flash,
+            json!({"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+        );
+        assert!(family(name, &dir), "{name}: the device ran none of the check's prompt passes");
+    }
+    let dir = base.join("longcat");
+    oxinfer::longcat::tiny::write_engine_model_with(
+        &dir,
+        json!({"hidden_size": 64, "ffn_hidden_size": 128, "expert_ffn_hidden_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+    );
+    assert!(family("longcat", &dir), "longcat: the device ran none of the check's prompt passes");
+    let dir = base.join("kimi");
+    oxinfer::kimi::tiny::write_engine_model_with(
+        &dir,
+        json!({"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 64, "routed_expert_hidden_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+    );
+    assert!(family("kimi", &dir), "kimi: the device ran none of the check's prompt passes");
+    let dir = base.join("ripple");
+    oxinfer::ripple::tiny::write_engine_model_with(
+        &dir,
+        json!({"hidden_size": 64, "intermediate_size": 128, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 16}),
+    );
+    assert!(family("ripple", &dir), "ripple: the device ran none of the check's prompt passes");
+    let dir = base.join("raon");
+    oxinfer::raon::tiny::write_engine_model_with(
+        &dir,
+        json!({"hidden_size": 64, "intermediate_size": 128, "q_lora_rank": 64, "kv_lora_rank": 32}),
+    );
+    assert!(family("raon", &dir), "raon: the device ran none of the check's prompt passes");
+    let dir = base.join("deepseek-v4");
+    oxinfer::deepseek4::tiny::write_chat(
+        &dir,
+        false,
+        json!({"hidden_size": 64, "moe_intermediate_size": 64, "q_lora_rank": 64}),
+    )
+    .unwrap();
+    assert!(
+        family("deepseek-v4", &dir),
+        "deepseek-v4: the device ran none of the check's prompt passes"
     );
 
     // As it is written for the library's tests (32 wide: no product of it has a kernel on

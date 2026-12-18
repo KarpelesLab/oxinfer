@@ -4813,7 +4813,11 @@ impl Engine {
             Lm::Raon { model, .. } => compare(*model, ids, chunk, how),
             Lm::DeepSeek4Dspark { dec } => compare(dec.model(), ids, chunk, how),
             Lm::Inkling2Dspark { dec } => compare(dec.model(), ids, chunk, how),
-            Lm::Ergo { .. } | Lm::UnlimitedOcr { .. } => bail!("the device check is not supported for this model family"),
+            // (Said at a load, [`Self::self_check`].)
+            Lm::Ergo { .. } => bail!("Amazon Ergo computes on the CPU whatever the device: nothing to compare"),
+            Lm::UnlimitedOcr { .. } => bail!(
+                "the device check does not run Unlimited-OCR (its prompts are pages, not text): the products its passes send to the device are unchecked"
+            ),
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             Lm::CoreMl(_) => bail!("the device check is not supported for Core ML models"),
         })
@@ -4852,11 +4856,14 @@ impl Engine {
                 return None;
             }
             let ids = self.check_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;
-            match crate::devcheck::load_steps(b.name()) {
+            let rows = match crate::devcheck::load_steps(b.name()) {
                 // (Its first tokens as decode steps only: [`crate::devcheck::load_steps`].)
-                Some(n) => self.device_check_as(&ids, crate::devcheck::How::LoadSteps(n)).ok(),
-                None => self.device_check_as(&ids, crate::devcheck::How::Load).ok(),
-            }
+                Some(n) => self.device_check_as(&ids, crate::devcheck::How::LoadSteps(n)),
+                None => self.device_check_as(&ids, crate::devcheck::How::Load),
+            };
+            // (A family the check does not run says so, as a check left out for want of
+            // room: until December 2026 its load said nothing.)
+            rows.map_err(|e| eprintln!("[device self-check: left out, {e}]")).ok()
         });
         if !kept {
             self.info.device = format!("cpu ({} failed its self-check)", b.name());
