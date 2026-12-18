@@ -290,6 +290,7 @@ first token:
 | Inkling-2's drafter | plain steps | a checkpoint of the reply's start, the reply read again |
 | MTP head (`mtp=1`), Qwen3.5 / 3.6 / 3.8 | plain steps | a checkpoint of the reply's start, the reply read again |
 | MTP head, Qwen4 | plain steps | the same (since December 16; before, plain steps for the rest of the cache's life) |
+| MTP head, Mistral 5 | plain steps, batched with the other requests' | nothing: the rounds stop where they are and the steps go on from the last token |
 | DSpark draft, Mistral Large 4 and DeepSeek V4 / V4.1 | rounds, in turns | nothing to get back |
 | DSpark draft on a Qwen4 session | rounds, in turns | nothing to get back |
 
