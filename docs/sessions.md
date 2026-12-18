@@ -361,7 +361,10 @@ V4 / V4.1 and ERNIE 5.5 (V4 and V4.1 with or without their DSpark draft; CPU and
 `src/deepseek4_tiny.rs`; with drafts: `inkling.rs` and `deepseek4.rs`
 `draft_checkpoint_cut_back_matches_fresh`, `engine.rs` `drafts_reuse_the_previous_prompt`,
 `drafts_prompt_cache_restores`, on the tiny drafts of `inkling_tiny.rs` `write_tiny_mtp` and
-`deepseek4_tiny.rs` `write_draft`). Not (yet): Mistral Large 4, Qwen3.8-Flash-Next (Qwen4-Exp: n-gram and indexer state), Core ML
+`deepseek4_tiny.rs` `write_draft`), Mistral 5 (the attention caches, the recurrent blocks'
+states, the session's checkpoints and, with `--mtp`, the head's state: `src/mistral5.rs`
+tests `mtp_head`, `checkpoint_cut_back_matches_fresh`; on the released Nano a 3687-token
+prompt is a 117 MB snapshot restored in 13 ms). Not (yet): Mistral Large 4, Qwen3.8-Flash-Next (Qwen4-Exp: n-gram and indexer state), Core ML
 models.
 
 Checks (M5 Max, Metal; the machine was shared with other jobs at load 30-95, which slowed the
