@@ -7,6 +7,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.42](https://github.com/KarpelesLab/oxinfer/compare/v0.0.41...v0.0.42) - 2026-12-18
+
+### Added
+
+- *(devcheck)* the load's device self-check runs by default on CUDA
+- *(gguf)* tensors the loader does not read are said, or refused
+- *(platform)* OXINFER_EMULATE_MEM_GB reads as the machine's memory
+- *(server)* places on a card can be taken in turns (place_rotate)
+- *(web)* the Status view says when a model decodes on the host for want of room
+- *(inkling)* sessions on the CPU run as rows of one pass
+- *(qwen)* Qwen4's concurrent requests share a CPU step
+- *(metal)* Inkling-2's profile covers the passes of rows
+- *(metal)* Qwen4's concurrent requests run as rows of one step
+
+### Fixed
+
+- *(batch)* the burst's wait builds with the browser's clock
+- *(metal)* Qwen3.5's delta rule on a GPU that takes fewer threads
+- *(pool)* a first token read as a step has the prompt's head
+- *(pool)* first tokens go before the rows of older replies
+- *(pool)* a lone request's first token is the row's, and comes first
+- *(server)* the model unloaded for device room is one that holds some
+- *(pool)* a first token read as a row is given at once
+- *(server)* a request left to the host for want of device room says so
+- *(metal)* a failed step of a recurrent model runs again
+- *(metal)* a failed Inkling-2 pass runs again on the device
+- *(inkling)* out of use, the device leaves a CPU load's bits
+- *(metal)* declared buffers are bound in the rows' RoPE and folded attention
+- *(metal)* the multi-token RoPE kernel has its half-row buffers bound
+- *(metal)* a wrong or failing device is caught on every family's path
+- *(gpu)* the pass's product floor builds without CUDA, its test waits
+- *(devcheck)* a command-line check asks for room, a check left out says so
+- *(cuda)* idle sessions' KV copies make room on unified memory too
+- *(rows_bench)* OXINFER_ROWS_KV=f16 on a device says why, no panic
+- *(nemotron)* Metal prompt passes under 32 tokens take the plan
+- *(pool)* a lone CPU request decodes at the one-token step's pace
+- *(server)* a GGUF in parts is on disk, its context known before a load
+- *(moe)* batched rows past 7 keep the experts on the decode kernels
+- *(deepseek4)* V4.1's CUDA passes under 1,536 tokens round less
+- *(cuda)* the FLUX kernels' GELU keeps a negative gate's digits
+- *(metal)* a failed pass leaves the session whole; self-check at load
+- *(web)* the opencode snippet declares what each model takes
+- *(server)* read the image shapes clients send, refuse by model name
+- *(engine)* reset gives the memory back, start_over keeps the buffers
+- *(spec)* one slow plain step no longer prices plain decoding out
+- *(spec)* a drafter reads its prompt as plain decoding does
+- *(cuda)* a request waits for its plan's room, the card is every model's
+- *(inkling)* a training gradient no longer depends on the thread count
+
+### Other
+
+- the delta rule on the runner's GPU after the fix
+- threads a threadgroup on Metal, the families without residency sets
+- *(metal)* the families' test on a GPU without residency sets
+- *(pool)* the burst tests keep their contexts under 512 positions
+- *(server)* the burst on an M3 Ultra, Metal and CPU
+- *(pool)* the burst tests hold the steps until every first row waits
+- *(server)* a lone request before and after
+- requests that come together, Qwen4 and Inkling-2 through the server
+- *(inkling)* a device checkpoint is one transfer, not 656
+- *(gemma)* the renewed session's test without the chain test's leftovers
+- *(pool)* the burst's wait follows the last step's time
+- *(gemma)* a prompt that starts over keeps its session's caches
+- *(pool)* requests that come together read shared prompts once
+- *(metal)* the DSpark families verify with the exact kernels
+- Qwen3.8-27B with failed command buffers, the clean reply's bytes
+- *(metal)* the families test's header says what it asserts now
+- the states-aside switch, Inkling-2's caches once the device left
+- where exact DSpark verification's time goes on the M3 Ultra
+- failed passes run again on the device; Qwen3.8 under doctor
+- *(metal)* the clean run's bits or the named error, any prompt
+- the MTP and DSpark rounds timed, 8 CPU rows on the M3 Ultra
+- rows through the server, the KV room on unified memory, the floors
+- *(raon)* short passes' products on the device on unified-memory CUDA
+- short Nemotron passes, a lone CPU request, 8 CPU rows, opencode limits
+- *(gpu)* more than 8 rows a step are steps of at most 8 on CUDA
+- *(cuda)* prompt attention at head dimension 512 on the tensor cores
+- *(weights)* the tensors a GGUF load does not read
+- *(performance)* what puts Qwen3.8-27B's rows at 15 to 22 tok/s
+- *(gpu)* more than 8 rows a step run as steps of 8, not one by one
+- V4.1's short CUDA passes, the precise prompt model by model
+- *(inkling)* what the exact CUDA prompt costs and what it gives
+- *(gemma)* the precise prompt's time a token, from 250 tokens
+- the precise CUDA prompt by length on Gemma 4 26B-A4B and Qwen4
+- routed experts of four more formats on int8, the FLUX GELU
+- *(cuda)* routed experts in Q2_K, Q3_K, IQ4_NL and Q4_0 on int8
+- *(metal)* the device self-check, failed passes, oxinfer doctor
+- images from clients, and what opencode needs to send them
+- short passes, starting over and a drafter's bits, measured
+- *(qwen)* a session that starts over keeps its buffers
+- an example that times a conversation's next turn
+- *(cuda)* name the type of an idle hook's session list
+- *(server)* the sixth round of requests waiting for room
+- Qwen4 and Inkling-2 rows on Metal and the CPU, Raon checkpoints
+
 ## [0.0.41](https://github.com/KarpelesLab/oxinfer/compare/v0.0.40...v0.0.41) - 2026-12-17
 
 ### Added
