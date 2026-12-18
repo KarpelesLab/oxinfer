@@ -26,7 +26,7 @@
 //! the token and looks up the engram rows the later layers need.
 
 use super::decode::{FastEnc, Fns, MvFmt, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant};
-use super::{Id, IntoInnerUnsafe, MetalBackend, Msg0, Msg1, MsgNewBufLen, MsgNewLib, MsgNewPipe, MsgVoid, Sel};
+use super::{Id, IntoInnerUnsafe, MetalBackend, Msg1, MsgNewBufLen, MsgNewPipe, MsgVoid, Sel};
 use crate::gpu::{Backend, DeviceWeight, WeightRef};
 use crate::model::Lin;
 use std::sync::Mutex;
@@ -417,7 +417,6 @@ fn compile(be: &MetalBackend, emb: Option<crate::ggml::GgmlType>) -> Option<(Vec
     let o = &be.o;
     let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
     let msg_str: unsafe extern "C" fn(Id, Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-    let msg0: Msg0 = o.msg_send();
     let ns = |s: &std::ffi::CStr| unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), s.as_ptr()) };
     let mut text = format!(
         "{}{}{}{SRC}",
@@ -428,25 +427,13 @@ fn compile(be: &MetalBackend, emb: Option<crate::ggml::GgmlType>) -> Option<(Vec
     if let Some(k) = emb {
         text.push_str(&format!("D41_EMB({})\n", k.name()));
     }
-    let src = std::ffi::CString::new(text).ok()?;
-    let new_lib: MsgNewLib = o.msg_send();
-    let mut err: Id = std::ptr::null_mut();
-    let lib = unsafe {
-        new_lib(
-            be.device,
-            o.sel(c"newLibraryWithSource:options:error:"),
-            ns(&src),
-            std::ptr::null_mut(),
-            &mut err,
-        )
-    };
-    if lib.is_null() {
-        if !err.is_null() {
-            let text = unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) };
+    let lib = match super::libcache::library(o, be.device, &text, false) {
+        Ok(lib) => lib,
+        Err(text) => {
             eprintln!("[deepseek v4.1 metal decode: the kernels do not build: {text}]");
+            return None;
         }
-        return None;
-    }
+    };
     let msg_fn: Msg1 = o.msg_send();
     let new_pipe: MsgNewPipe = o.msg_send();
     let pipe = |name: &str| -> Option<Id> {

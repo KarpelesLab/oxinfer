@@ -60,6 +60,8 @@ pub(crate) mod inkling;
 pub(crate) mod inkling_draft;
 #[path = "lamq_metal.rs"]
 pub(crate) mod lamq;
+#[path = "metal_libcache.rs"]
+pub(crate) mod libcache;
 #[path = "metal_onnx.rs"]
 mod onnx;
 #[path = "metal_prefill.rs"]
@@ -2929,30 +2931,9 @@ impl MetalBackend {
             + vi::SRC
             + onnx::SRC
             + cohere::SRC;
+        // (Through the kernel cache: `metal_libcache.rs`.)
         let compile = |src: &str, metal4: bool| -> Result<Id> {
-            let src = CString::new(src)?;
-            let ns_src = unsafe { msg_str(nsstring_cls, o.sel(c"stringWithUTF8String:"), src.as_ptr()) };
-            let mut opts: Id = std::ptr::null_mut();
-            if metal4 {
-                let cls = unsafe { get_class(c"MTLCompileOptions".as_ptr()) };
-                if cls.is_null() {
-                    bail!("no MTLCompileOptions");
-                }
-                opts = unsafe { msg0(msg0(cls, o.sel(c"alloc")), o.sel(c"init")) };
-                let set_ver: unsafe extern "C" fn(Id, Sel, u64) = o.msg_send();
-                unsafe { set_ver(opts, o.sel(c"setLanguageVersion:"), 0x4_0000) }; // MTLLanguageVersion4_0
-            }
-            let new_lib: MsgNewLib = o.msg_send();
-            let mut err: Id = std::ptr::null_mut();
-            let lib = unsafe { new_lib(device, o.sel(c"newLibraryWithSource:options:error:"), ns_src, opts, &mut err) };
-            if !opts.is_null() {
-                let void: MsgVoid = o.msg_send();
-                unsafe { void(opts, o.sel(c"release")) };
-            }
-            if lib.is_null() {
-                bail!("Metal shader compilation failed: {}", error_text(err));
-            }
-            Ok(lib)
+            libcache::library(&o, device, src, metal4).map_err(|e| anyhow!("Metal shader compilation failed: {e}"))
         };
         let t_compile = Instant::now();
         // Without matrix units the same GEMMs (half operands, f32 accumulation) on SIMD-group
@@ -3037,6 +3018,7 @@ impl MetalBackend {
             false if mma_env.as_deref() == Some("0") => (compile(&base_src, false)?, false, false, None),
             false => sg_lib(None)?,
         };
+        let compiled_ms = t_compile.elapsed().as_secs_f64() * 1e3;
         let pipeline = |name: &CStr| -> Result<Id> {
             let ns_name = unsafe { msg_str(nsstring_cls, o.sel(c"stringWithUTF8String:"), name.as_ptr()) };
             let msg_fn: Msg1 = o.msg_send();
@@ -3183,7 +3165,7 @@ impl MetalBackend {
         })();
         if std::env::var_os("OXINFER_METAL_TRACE").is_some() {
             eprintln!(
-                "[metal: library and pipelines ready in {:.0} ms (matrix units: {units}, half GEMMs: {has_mma})]",
+                "[metal: library and pipelines ready in {:.0} ms, {compiled_ms:.0} of them for the library (matrix units: {units}, half GEMMs: {has_mma})]",
                 t_compile.elapsed().as_secs_f64() * 1e3
             );
         }

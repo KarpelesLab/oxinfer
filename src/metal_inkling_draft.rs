@@ -189,36 +189,15 @@ fn chunk(f: MvFmt) -> usize {
 
 /// The library of the drafter's kernels, compiled once per process.
 fn library(be: &MetalBackend) -> Option<Id> {
-    use super::{Msg0, MsgNewLib};
     static LIB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let l = LIB.get_or_init(|| {
-        let o = &be.o;
-        let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id =
-            unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-        let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-        let msg0: Msg0 = o.msg_send();
-        let src = std::ffi::CString::new(SRC).ok()?;
-        let ns = unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), src.as_ptr()) };
-        let new_lib: MsgNewLib = o.msg_send();
-        let mut err: Id = std::ptr::null_mut();
-        let lib = unsafe {
-            new_lib(
-                be.device,
-                o.sel(c"newLibraryWithSource:options:error:"),
-                ns,
-                std::ptr::null_mut(),
-                &mut err,
-            )
-        };
-        if lib.is_null() {
-            if std::env::var_os("OXINFER_DEBUG").is_some() && !err.is_null() {
-                eprintln!("[inkling draft kernels: {}]", unsafe {
-                    o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription")))
-                });
+    let l = LIB.get_or_init(|| match super::libcache::library(&be.o, be.device, SRC, false) {
+        Ok(lib) => Some(lib as usize),
+        Err(text) => {
+            if std::env::var_os("OXINFER_DEBUG").is_some() {
+                eprintln!("[inkling draft kernels: {text}]");
             }
-            return None;
+            None
         }
-        Some(lib as usize)
     });
     l.map(|p| p as Id)
 }

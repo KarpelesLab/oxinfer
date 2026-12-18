@@ -7,7 +7,7 @@
 //! `OXINFER_DS4_GPU_ATTN=0` keeps it on the CPU.
 
 use super::decode::{Fns, run_concurrent};
-use super::{Id, IntoInnerUnsafe, MetalBackend, Msg0, Msg1, MsgNewBufLen, MsgNewLib, MsgNewPipe, MsgVoid};
+use super::{Id, IntoInnerUnsafe, MetalBackend, Msg1, MsgNewBufLen, MsgNewPipe, MsgVoid};
 
 const SRC: &str = include_str!("metal_ds4.metal");
 
@@ -25,28 +25,18 @@ fn compile(be: &MetalBackend) -> Option<Id> {
     let o = &be.o;
     let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
     let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-    let msg0: Msg0 = o.msg_send();
     let void: MsgVoid = o.msg_send();
     let ns = |s: &std::ffi::CStr| unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), s.as_ptr()) };
-    let src = std::ffi::CString::new(SRC).ok()?;
-    let new_lib: MsgNewLib = o.msg_send();
     let mut err: Id = std::ptr::null_mut();
-    let lib = unsafe {
-        new_lib(
-            be.device,
-            o.sel(c"newLibraryWithSource:options:error:"),
-            ns(&src),
-            std::ptr::null_mut(),
-            &mut err,
-        )
-    };
-    if lib.is_null() {
-        if std::env::var_os("OXINFER_DEBUG").is_some() && !err.is_null() {
-            let text = unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) };
-            eprintln!("[deepseek metal attention: {text}]");
+    let lib = match super::libcache::library(o, be.device, SRC, false) {
+        Ok(lib) => lib,
+        Err(text) => {
+            if std::env::var_os("OXINFER_DEBUG").is_some() {
+                eprintln!("[deepseek metal attention: {text}]");
+            }
+            return None;
         }
-        return None;
-    }
+    };
     let msg_fn: Msg1 = o.msg_send();
     let f = unsafe { msg_fn(lib, o.sel(c"newFunctionWithName:"), ns(c"ds4_attn")) };
     if f.is_null() {

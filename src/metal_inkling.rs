@@ -1639,47 +1639,17 @@ unsafe impl Send for Lib {}
 unsafe impl Sync for Lib {}
 
 fn library(be: &MetalBackend) -> anyhow::Result<&'static Lib> {
-    use super::{Msg0, MsgNewLib};
     static LIB: std::sync::OnceLock<Result<Lib, String>> = std::sync::OnceLock::new();
     let r = LIB.get_or_init(|| {
         let o = &be.o;
-        let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }
-            .map_err(|e| e.to_string())?
-            .into_inner_unsafe();
-        let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-        let msg0: Msg0 = o.msg_send();
         // The half-row GEMMs (and with them the prefill passes) wherever the backend has them:
         // on the matrix units, or on SIMD-group matrices without them (`OXINFER_INKLING_SG_PF=0`:
         // prefill on the CPU there, as before).
         let units = be.mma().is_some_and(|m| m.units);
         let mma = units || (be.mma().is_some() && !std::env::var("OXINFER_INKLING_SG_PF").is_ok_and(|v| v == "0"));
-        let src = std::ffi::CString::new(shader_src(mma, units)).map_err(|e| e.to_string())?;
         let t0 = std::time::Instant::now();
-        let ns = unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), src.as_ptr()) };
-        let new_lib: MsgNewLib = o.msg_send();
-        let mut err: Id = std::ptr::null_mut();
-        let mut opts: Id = std::ptr::null_mut();
-        if units {
-            let cls = unsafe { get_class(c"MTLCompileOptions".as_ptr()) };
-            if !cls.is_null() {
-                opts = unsafe { msg0(msg0(cls, o.sel(c"alloc")), o.sel(c"init")) };
-                let set_ver: unsafe extern "C" fn(Id, super::Sel, u64) = o.msg_send();
-                unsafe { set_ver(opts, o.sel(c"setLanguageVersion:"), 0x4_0000) }; // MTLLanguageVersion4_0
-            }
-        }
-        let lib = unsafe { new_lib(be.device, o.sel(c"newLibraryWithSource:options:error:"), ns, opts, &mut err) };
-        if !opts.is_null() {
-            let void: MsgVoid = o.msg_send();
-            unsafe { void(opts, be.sels.release) };
-        }
-        if lib.is_null() {
-            let text = if err.is_null() {
-                String::new()
-            } else {
-                unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) }
-            };
-            return Err(format!("Inkling-2 kernels: {text}"));
-        }
+        let lib =
+            super::libcache::library(o, be.device, &shader_src(mma, units), units).map_err(|text| format!("Inkling-2 kernels: {text}"))?;
         if std::env::var_os("OXINFER_DEBUG").is_some() {
             eprintln!("[inkling metal: kernels compiled in {:.2}s]", t0.elapsed().as_secs_f64());
         }
