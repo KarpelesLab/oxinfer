@@ -502,11 +502,20 @@ fn one_pass(t: usize) -> bool {
     cfg!(target_arch = "aarch64") && t <= 4
 }
 
+/// The thread count the row blocks of a product are laid out for when two kernels that round
+/// differently share them by the blocks' numbers (`Hybrid` / `Fast` on a CPU with SME): a
+/// fixed one, so that which rows take which kernel does not go by the pool's threads. (Until
+/// December 2026 it was the pool's, and a prompt pass's last bits on such a Mac went by
+/// `--threads`. Not measured on such a machine since: the blocks are a quarter smaller than
+/// with 12 threads and a ninth larger than with 18, and are claimed one at a time as before.)
+#[cfg(target_arch = "aarch64")]
+const HYBRID_LAYOUT_THREADS: usize = 16;
+
 /// Work items of a grouped matmul: `(job, row0, row1, token0, token1)`, row blocks of about
 /// `total_bytes / (8 * threads)` bytes and token chunks of at most 64 (whole TN tiles).
-fn grouped_blocks(segs: &[(usize, usize)], n_out: usize, row_bytes: usize, rq: usize) -> Vec<(u32, u32, u32, u32, u32)> {
+fn grouped_blocks(segs: &[(usize, usize)], n_out: usize, row_bytes: usize, rq: usize, threads: usize) -> Vec<(u32, u32, u32, u32, u32)> {
     let total = segs.iter().filter(|s| s.1 > 0).count() * n_out * row_bytes;
-    let target = (total / (pool::threads() * 8)).max(64 * 1024);
+    let target = (total / (threads * 8)).max(64 * 1024);
     let rows_per_block = (target / row_bytes).max(rq) / rq * rq;
     let mut blocks = Vec::new();
     for (j, &(s, len)) in segs.iter().enumerate() {
@@ -562,7 +571,7 @@ pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in
     assert!(y.len() == rows * n_out && rows.is_multiple_of(TN));
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ws.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(w, _)| w.len() * 2).sum());
-    let blocks = grouped_blocks(segs, n_out, n_in * 2, 16);
+    let blocks = grouped_blocks(segs, n_out, n_in * 2, 16, pool::threads());
     let xt = pack_xt(x, rows, n_in);
     let yp = SendPtr(y.as_mut_ptr());
     pool::run(blocks.len(), &|b| {
@@ -603,7 +612,14 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         } else {
             16
         };
-        let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 32);
+        // (A share that is neither all nor nothing: the layout of a fixed thread count, as
+        // in `matmul_quant_multi`.)
+        let layout = if share == 0 || share == 16 {
+            pool::threads()
+        } else {
+            HYBRID_LAYOUT_THREADS
+        };
+        let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 32, layout);
         let on_sme = |b: usize| share == 16 || b * share / 16 != (b + 1) * share / 16;
         // Each segment's tokens as their own 32-token panels (chunks of 64 tokens from the
         // segment start, so whole panels).
@@ -715,7 +731,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         }
         return;
     }
-    let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 16);
+    let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 16, pool::threads());
     #[cfg(target_arch = "aarch64")]
     if let Some(np) = i8_planes().filter(|_| ms.iter().all(|m| m.i8_layout().is_some())) {
         let xa = i8gemm::I8Act::new(x, rows, n_in, np);
@@ -3026,6 +3042,20 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     prof::add_bytes(total_bytes);
 
     let nthreads = pool::threads();
+    // `Hybrid` / `Fast` with SME give the row blocks to two kernels that round differently
+    // (see `path` below), by the blocks' numbers: the blocks are then laid out as for
+    // `HYBRID_LAYOUT_THREADS` threads whatever the pool has, so that the rounding of a row
+    // is the matrix's and the prompt's alone and not the thread count's.
+    #[cfg(target_arch = "aarch64")]
+    let nthreads = if t > decode_max
+        && prefill_kernel() == PrefillGemm::Sme
+        && sme::fits(n_in)
+        && matches!(prefill_effective(), PrefillGemm::Hybrid | PrefillGemm::Fast)
+    {
+        HYBRID_LAYOUT_THREADS
+    } else {
+        nthreads
+    };
     let bytes_per_row = (total_bytes / refs.iter().map(|j| j.m.n_out()).sum::<usize>()).max(1);
     let target = (total_bytes / (nthreads * 8)).max(128 * 1024);
     // Multiples of 32 rows (whole SME panels), 16 is enough elsewhere.
