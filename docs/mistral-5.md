@@ -157,17 +157,20 @@ feature of the released models) and on the released Nano.
 | the three in passes of 7 and of 1 token | 2.5e-5 to 3.7e-5 (24/24) | 1.9e-5 to 2.7e-5 (8/8) | |
 | tiny with the head, 40 tokens (MXFP4, bf16 experts, logit bias) | 2.4e-5 to 3.2e-5 (40/40) | 2.0e-5 to 2.8e-5 (6/6) | 4.2e-5 to 4.8e-5 (3/3) |
 | **Nano as released**, 6 tokens, CPU | 6.1e-6 / 7.0e-13 (6/6) | 7.4e-6 / 4.8e-13 (3/3) | 7.6e-6 / 1.8e-12 (3/3) |
+| Nano as released, 6 tokens, Mac Studio M3 Ultra (CPU and with Metal) | 6.1e-6 / 4.4e-13 (6/6) | 9.1e-6 / 4.2e-13 (3/3) | 6.7e-6 / 6.3e-13 (3/3) |
 | Nano, `--quant q8` | 1.8 / 4.0e-3 (6/6) | 0.95 / 1.2e-3 (3/3) | 1.0 / 7.7e-3 (3/3) |
 | Nano, `--quant q4` | 2.8 / 4.4e-2 (4/6) | 5.3 / 2.8e-2 (2/3) | 12.7 / 1.9 (0/3) |
 | Nano, AtomicChat's `Q4_K_M` GGUF | 2.3 / 2.0e-2 (6/6) | 1.4 / 9.5e-3 (3/3) | |
 | Nano, AtomicChat's `IQ2_S` GGUF | 7.1 / 2.1e-1 (6/6) | 7.2 / 1.3e-1 (2/3) | |
 | Nano, mrfakename's `Q3_K_M` GGUF | 3.0 / 3.9e-2 (6/6) | 2.9 / 4.9e-2 (2/3) | |
+| the same file on the M3 Ultra (CPU and with Metal) | 2.3 / 2.1e-2 (6/6) | 1.6 / 8.6e-3 (3/3) | |
 
 Hidden states agree within 9.4e-6 on the tiny checkpoints and 2.2e-5 on Nano (values up to
 about 10). Passes of 7 tokens and of 1 give the same figures to every digit shown, because
 they are the same bits: a pass of 2 to 7 tokens is computed row by row with the kernels of a
 one-token step (on Nano: 21,504 of 21,504 hidden values of a 7-token pass equal those of 7
-steps, on the CPU and with the CUDA device active; `mistral5_check --rows 7`), which is what
+steps, on the CPU and with the CUDA device active, and on an M3 Ultra with and without Metal,
+for the release and for the `Q4_K_M` file; `mistral5_check --rows 7`), which is what
 makes a drafting round's verification the same as plain decoding (unit test
 `mistral5::tests::passes_agree`, at bf16, q8 and q4).
 
@@ -320,6 +323,114 @@ to 5.1 tok/s, reading 0.15 to 0.17 GB a token from storage (half of the time is 
 for it), on the CPU and with CUDA, and 5.6 tok/s with `--mtp`, where a pass of several tokens
 shares its reads.
 
+## On a Mac (Metal)
+
+Measured on a Mac Studio M3 Ultra (32 cores, 96 GiB, macOS 27.2), release build. There is no
+Metal code of this family's own, and none is needed for it to run there as it does on a DGX
+Spark:
+
+- **What runs where.** One-token steps and passes of up to 7 tokens run on the CPU's kernels
+  (NEON; an M3 has no SME) with either device. With Metal active (the default) a prompt's
+  passes of 16 tokens or more send the trunk's matrix products to the GPU's GEMMs and keep the
+  release's MXFP4 experts on the CPU's grouped GEMM; `--device cpu` keeps everything on the
+  CPU. Both say so at the load (`[device: metal (prefill matmuls ...)]` / `[device: cpu]`).
+- **Float32 products on the GPU.** Metal's GEMMs round their operands to half precision by
+  default, also on the GPUs without matrix units (M1 to M4), where that is not faster for this
+  family: a 3596-token prompt was read in 15.6 to 15.8 s with them and in 15.5 s with the
+  float32 kernels, a 583-token one in 3.0 to 3.7 s against 3.1 to 3.3 s. So on those GPUs the
+  family's passes and its vision tower ask for the float32 kernels (`mistral5::gpu_exact`;
+  `OXINFER_MISTRAL5_GPU_EXACT=0` gives the half ones back, `=1` asks for float32 anywhere).
+  With them the last token's logits after the 3596-token prompt are within 5.4e-4 of the
+  CPU's (values up to 34.2, the ten highest in the same order within 1.4e-4); with the half
+  ones they were 0.79 away, the ten highest in another order. After the 26-token prompt all
+  262,144 logits have the CPU's bits. The tower costs 0.77 to 0.83 s for a 560 x 392 picture
+  (280 soft tokens) where the half kernels took 0.62 s, and the picture's description is then
+  the CPU's token for token, which it was not. On a GPU with matrix units (M5) the half
+  kernels are several times faster and stay the default; nothing was measured there
+  (`gpu_exact` turns them off for every family).
+- **Streamed by default on 96 GiB.** The release (63.3 GB) is more than 60% of that memory,
+  so the load says `the 63 GB checkpoint does not fit in memory: streaming it (--stream
+  --cache-budget-gb 72)`: 8.3 GB resident, the 48 GB of routed experts read on demand through
+  a 63 GB cache, which holds all of them once read. Decoding is 19.1 to 20.3 tok/s that way
+  and 20.1 to 20.5 with `--no-stream`, the same text. The `Q4_K_M` file (59.1 GB) is under the
+  limit and is read into memory (12 to 22 s).
+- **The same replies whatever the device and the drafting.** A three-sentence summary of a
+  3596-token text and a copy of its first paragraphs (256 tokens each): the same text with
+  `--no-lookup`, with prompt lookup and with `--no-lookup --mtp`, with Metal and with
+  `--device cpu`, six runs each. Through the server, one request asked again and again
+  after another conversation returns the same 96 `token_ids` with 27 of 28 prompt tokens
+  reused; the 3596-token request the same 64 after itself (3595 reused), after a request
+  sharing its text (3086 reused) and after one made of its first half (1038 reused), with
+  Metal; the first of these on the CPU and from the `Q4_K_M` file too.
+- **Through the server** (isolated, with Metal): a chat with `reasoning_content`, a tool
+  call and its result on `/v1/chat/completions` and `/v1/messages`, streamed and not,
+  `tool_choice: required`, the reasoning efforts and a `thinking` block; a drawn picture (a
+  red circle, a blue square, "HELLO 42": 325 prompt tokens) described correctly on both
+  endpoints, also on the CPU and from the `Q4_K_M` file with the `mmproj` file beside it.
+- **`oxinfer doctor --model`** compares the device with the CPU on its 13-token and 611-token
+  prompts: 0.00000 nats and the same token at every position, since the 611-token prompt's
+  products are the float32 ones. The check at the load runs its 13-token prompt, which is
+  under the 16 tokens a pass needs to go to the GPU, so it compares the CPU with itself (1.1
+  s) and says nothing; it is the doctor's long prompt that checks the device.
+- **Quantized weights give other replies on the two devices.** With `--quant q8` the CPU's
+  prompt GEMM rounds activations to int8 and the GPU's does not, as for every quantized
+  model: after the 3596-token prompt the logits differ by up to 0.99 (KL 1.1e-8, the same
+  token, the ten highest in the same order) and the replies part later (a 26-token prompt
+  gave the same text, a 43-token one did not). `--prefill-gemm exact` on the CPU leaves 0.52
+  (KL 1.3e-9). The `Q4_K_M` file: the same bits after the 26-token prompt, 0.80 after the
+  long one (KL 4.9e-9, the same token). Each device's reply is the same with and without
+  `--mtp`.
+- **Tests on the Mac**: the 14 library tests of the family and of what it leans on
+  (`mistral5::`, `ergo::tests::mxfp4_kernel`, `engine::tests::mistral5_chat_with_images`,
+  `a_reply_does_not_depend_on_what_its_session_held`, `gguf::tests::model_in_dir_and_heads`),
+  `tests/server.rs` `mistral5_concurrent_chats_match_alone`, and `tests/metal_mistral5.rs`:
+  the tiny model's prompt passes on the GPU in chunks of 80 and 32 tokens against the CPU's,
+  bf16, q8 and q4 (5120 of 5120 values the same bits with the float32 kernels, within 1.3e-2
+  of values up to 3.75 with the half ones), the tower's soft tokens (2304 of 2304), the
+  head's drafts and a reply through the engine.
+
+| Nano, M3 Ultra | prompt, 26 tokens | prompt, 3596 tokens | decode |
+|---|---|---|---|
+| release as stored, Metal | 47.2 to 47.8 | 228 to 229 | 19.1 to 20.3 |
+| release as stored, CPU (`--device cpu`) | 34.3 to 34.4 | 143 | 19.8 to 20.3 |
+| release, `--quant q8`, Metal | 55.4 to 57.0 | 231 to 233 | 27.0 to 28.0 |
+| release, `--quant q8`, CPU | 50.5 to 50.8 | 198 | 27.0 to 27.9 |
+| AtomicChat `Q4_K_M` GGUF, Metal | 30.9 to 31.8 | 235 to 256 | 30.8 to 32.9 |
+| AtomicChat `Q4_K_M` GGUF, CPU | 35.2 to 53.7 | 204 to 207 | 32.1 to 35.8 |
+
+Tokens a second, greedy, 128 tokens of reply. Decoding is the CPU's on both devices, at about
+twice a DGX Spark's rate (190 GB/s read for the release's 9.4 GB a token); Metal reads a long
+prompt 1.6 times as fast as the CPU for the release and 1.2 times for the quantized weights,
+whose CPU GEMM is the int8 one. The GGUF file decodes and reads short prompts a little faster
+with `--device cpu`.
+
+`--mtp` loses on the Mac except where the reply copies its prompt, so it stays off:
+
+| Nano, M3 Ultra, 256 tokens | plain | `--mtp` |
+|---|---|---|
+| Python class, release, Metal / CPU | 20.2 / 20.4 | 16.5 / 16.3 |
+| Python class, `--quant q8`, Metal / CPU | 28.1 / 28.0 | 23.2 / 22.6 |
+| Python class, `Q4_K_M` GGUF with the `mtp-*.gguf` beside it, Metal / CPU | 31.2 / 34.4 | 17.1 / 19.9 (2.2 to 2.4 tokens a pass) |
+| summary of the 3596-token text, release, Metal / CPU | 19.5 / 19.8 | 14.9 / 15.2 |
+| copy of its first paragraphs, release, Metal / CPU | 19.6 / 19.7 | 21.2 / 21.2 |
+
+Prompt lookup (the default) gains where the reply repeats the prompt: the copy at 27.8 tok/s
+with Metal and 29.0 on the CPU (2.2 to 2.4 tokens a pass, 84 to 86% of the drafted tokens
+kept), the summary at 19.6 (3 of 10 kept), the same text each time.
+
+Several requests at once, through the server (`/v1/chat/completions`, 160 tokens each):
+
+| requests | release, Metal: tok/s together (each) | release, CPU | `Q4_K_M` GGUF, Metal |
+|---|---|---|---|
+| 1 | 20.2 | 19.8 | 32.4 |
+| 2 | 31.8 (15.9) | 32.7 (16.3) | 45.3 (22.6) |
+| 4 | 45.0 (11.3) | 46.1 (11.5) | 53.6 (13.4) |
+| 8 | 44.3 (5.5) | 45.8 (5.7) | 52.9 (6.6) |
+
+`mistral5_check --batch 8` on the release: every logit of 2 to 8 sessions' steps the bits of
+the sessions' own, 17 tok/s one after another against 28.7 as one pass of 2, 35.5 of 4 and
+42.8 of 7; 8 rows are two passes of 4 and give 33.3.
+
 ## Flash
 
 Flash is the same code with other sizes (`mistral5::tests::released_patterns` reads both
@@ -339,17 +450,20 @@ been run on its weights yet.
   the released Nano (text, reasoning, tool calls, a picture described) are what argues
   against one.
 - **No device decode plan.** The steps run on the host's kernels on every device, and a
-  device takes a prompt's long passes (the GEMMs). So `oxinfer doctor --model` and the
-  server's self-check at the load report that there was nothing to compare (the device ran
-  none of the model's steps); CPU against CUDA is compared by `tests/cuda_mistral5.rs` and
-  by the logits above. On a DGX Spark a device plan would not help (the steps are bound by
-  the memory both share); on a discrete card it would, and is not written. Nothing was run
-  on a discrete card: no room of a plan is taken there, only the passes' own.
+  device takes a prompt's long passes (the GEMMs). So with CUDA `oxinfer doctor --model` and
+  the server's self-check at the load report that there was nothing to compare (the device
+  ran none of the model's steps); CPU against CUDA is compared by `tests/cuda_mistral5.rs`
+  and by the logits above, CPU against Metal by `tests/metal_mistral5.rs`, by the doctor's
+  long prompt and by the logits of [On a Mac](#on-a-mac-metal). On a DGX Spark or a Mac a
+  device plan would not help (the steps are bound by the memory both share); on a discrete
+  card it would, and is not written. Nothing was run on a discrete card: no room of a plan
+  is taken there, only the passes' own.
 - **The trunk is not kept as FP8.** The release's bf16 trunk holds FP8 values with a
   power-of-two scale per 32 columns (`qscale_weight`), so it could be held at one byte a
   weight with the same values, about halving the bytes read per token. It is read as bf16;
   `--quant q8` gives that bandwidth with int8 rounding (15.7 against 11 tok/s).
-- **`--mtp` is off by default** ([Speculative decoding](#speculative-decoding)).
+- **`--mtp` is off by default** ([Speculative decoding](#speculative-decoding); on a Mac it
+  loses 17 to 45% on code, [On a Mac](#on-a-mac-metal)).
 - **Images come before their message's text**, wherever the request put them, as
   `mistral-common` encodes a message.
 - **Decisions** are not supported for this family; the request is refused.
@@ -357,7 +471,9 @@ been run on its weights yet.
   indexer starts to select); the 1,048,576-token context is what the caches are sized for,
   not something that was run.
 - **GGUF files run on real weights**: AtomicChat's Nano `Q4_K_M` and `IQ2_S` (llama.cpp's
-  `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16). `IQ2_S` (2.4 GB
+  `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16) on the DGX Spark; that repository no
+  longer holds them (December 18), and on the Mac the files of the same names from
+  `ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF` stood beside the model. `IQ2_S` (2.4 GB
   read a token) calls a tool and describes a picture correctly, but at a KL of 0.1 to 0.2
   from the release it reasons in circles: the test questions the other files answer in 60
   to 200 tokens were still being thought about at 700. mrfakename's Nano `Q3_K_M` (the
@@ -370,18 +486,8 @@ been run on its weights yet.
   conversions with the head inside the file (`-MTP`) and the `MXFP4_MOE`, `Q8_0` and `BF16`
   model files were read by their headers only (metadata and tensor names and shapes), and
   the layouts by the tiny fixtures of `mistral5::tests::gguf_dialects`, not downloaded.
-- **Metal, Vulkan and x86-64 were not run on real weights.** The lib tests pass on x86-64
-  and the aarch64-apple-darwin clippy gate is clean. To run on a Mac:
-  1. `cargo test --lib mistral5::` and `cargo test --lib engine::tests::mistral5 engine::tests::a_reply_does_not_depend_on_what_its_session_held`
-     (the NEON kernels `mxfp4_dot` and `ergo::mxfp4_row`, and on an M4 or later the SME
-     path of the grouped GEMM that `PackedMat` feeds; `ergo::tests::mxfp4_kernel`).
-  2. `cargo test --test server -- mistral5_`.
-  3. `cargo run --release --example mistral5_check -- MODEL REF.safetensors --rows 7` and
-     `--batch 8` on the released Nano (the reference file from `tools/ref_mistral5.py`), on the CPU and with the Metal device active: every value equal.
-  4. `oxinfer --model mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt ...` with and without
-     `--device cpu`, a short and a long prompt with `--dump-logits`: the short one's logits
-     the same bits, the long one's within about 0.1; then `--mtp`, an image, and a tool call
-     through the server.
-  5. The speeds of this page (prompt, decode, 1 to 8 requests), and whether `--mtp` gains
-     there (it is bound by bandwidth here).
-  6. Flash streamed from the Mac's storage (258 GB against its memory).
+- **Vulkan, x86-64 and a Mac with matrix units were not run on real weights.** The lib tests
+  pass on x86-64. Metal was run on an M3 Ultra ([On a Mac](#on-a-mac-metal)); on an M4 or
+  later the grouped GEMM that `PackedMat` feeds takes its SME path, and on an M5 the GPU's
+  products are the half-precision ones of its matrix units: neither was run. Flash streamed
+  from a Mac's storage (258 GB against its memory) was not run either.
