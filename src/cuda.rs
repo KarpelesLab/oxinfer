@@ -421,6 +421,16 @@ pub(crate) fn products() -> u64 {
     decode::products()
 }
 
+/// A host pass's attention, routed experts or few-row products ran on the device and gave
+/// `y`: counted with its matrix products ([`products`]) and made wrong when a test asks
+/// (`OXINFER_CUDA_WRONG`). True.
+fn product_ran(y: &mut [f32]) -> bool {
+    if decode::products_ran() {
+        decode::product_wrong(y);
+    }
+    true
+}
+
 /// Tests, and `OXINFER_CUDA_WRONG=1`: the decode plans' passes return wrong hidden states, and
 /// a host pass's matrix products wrong results ([`crate::gpu::inject_wrong`]).
 pub(crate) fn inject_wrong(on: bool) {
@@ -3556,7 +3566,7 @@ impl Backend for CudaBackend {
         causal: bool,
         out: &mut [f32],
     ) -> bool {
-        self.attention_with(q, k, v, tq, tk, heads, dh, causal, None, out)
+        self.attention_with(q, k, v, tq, tk, heads, dh, causal, None, out) && product_ran(out)
     }
 
     fn attention_bias(
@@ -3575,7 +3585,7 @@ impl Backend for CudaBackend {
         if qb.len() != tq || kb.len() != tk {
             return false;
         }
-        self.attention_with(q, k, v, tq, tk, heads, dh, false, Some((qb, kb)), out)
+        self.attention_with(q, k, v, tq, tk, heads, dh, false, Some((qb, kb)), out) && product_ran(out)
     }
 
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool {
@@ -3773,6 +3783,12 @@ impl Backend for CudaBackend {
                 return false;
             }
         }
+        // (Counted, and made wrong when a test asks, as the products of [`Self::matmul`].)
+        if decode::products_ran() {
+            for j in jobs.iter_mut() {
+                decode::product_wrong(&mut j.y[..t * j.n_out]);
+            }
+        }
         true
     }
 
@@ -3896,7 +3912,7 @@ impl Backend for CudaBackend {
     }
 
     fn moe(&self, x: &[f32], t: usize, h: usize, mi: usize, routes: &[Vec<(usize, f32)>], dev: &DeviceWeight, y: &mut [f32]) -> bool {
-        self.moe_run(x, t, h, mi, routes, dev, y)
+        self.moe_run(x, t, h, mi, routes, dev, y) && product_ran(y)
     }
 }
 

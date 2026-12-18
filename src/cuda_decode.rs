@@ -1742,8 +1742,9 @@ pub(crate) fn passes() -> u64 {
     PASSES.load(Ordering::Relaxed)
 }
 
-/// Submissions of matrix products (a host pass's GEMMs, [`crate::gpu::Backend::matmul`])
-/// this process ran on the device ([`products`]).
+/// Submissions of a host pass's work (its GEMMs, [`crate::gpu::Backend::matmul`]; its
+/// attention, routed experts and few-row products: `attention`, `moe`, `matvec_rows`) this
+/// process ran on the device ([`products`]).
 static PRODUCTS: AtomicU64 = AtomicU64::new(0);
 
 /// How many submissions of matrix products the device ran for host passes in this process:
