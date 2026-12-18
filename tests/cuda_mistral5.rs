@@ -146,6 +146,47 @@ fn mistral5_prompt_products_on_the_device() {
     drop(m);
     drop(files);
 
+    // The matrices a release stores FP8 scales for, held as FP8 (`TrunkMode::Fp8`): the
+    // device reads them through its GGUF kernels, a prompt's passes and a step's rows alike.
+    {
+        use oxinfer::mistral5::{ExpertsMode, TrunkMode};
+        let dir = oxinfer::testdir::path("cuda-mistral5-fp8");
+        p["quantization"] = json!({"qformat_weight": "fp8_e4m3"});
+        let cfg: Mistral5Config = tiny::write_tiny(&dir, &p).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let m = Mistral5Model::load_as(cfg, &files, Quant::Bf16, ExpertsMode::InPlace, TrunkMode::Fp8).unwrap();
+        let run = |chunk: usize| {
+            let mut s = m.new_session();
+            let hs: Vec<f32> = ids[..80].chunks(chunk).flat_map(|c| m.forward_hidden(&mut s, c)).collect();
+            let steps: Vec<f32> = ids[80..].iter().flat_map(|&t| m.forward_hidden(&mut s, &[t])).collect();
+            (hs, steps)
+        };
+        for chunk in [80usize, 7, 1] {
+            let before = launches();
+            let cpu = oxinfer::gpu::on_cpu(|| run(chunk));
+            assert_eq!(launches(), before);
+            let dev = run(chunk);
+            assert!(launches() > before, "FP8, chunks of {chunk}: no product ran on the device");
+            let scale = cpu.0.iter().fold(0f32, |a, b| a.max(b.abs()));
+            let (dp, ds) = (diff(&dev.0, &cpu.0), diff(&dev.1, &cpu.1));
+            eprintln!("FP8, chunks of {chunk}: prompt within {dp:.2e}, steps within {ds:.2e} of the CPU's (states up to {scale:.2})");
+            assert!(
+                dp <= 2e-2 * scale && ds <= 2e-2 * scale,
+                "FP8, chunks of {chunk}: {dp} and {ds} from the CPU (up to {scale})"
+            );
+        }
+        let alone = run(1);
+        for k in [2usize, 5, 7] {
+            assert!(
+                bits(&run(k).0, &alone.0),
+                "FP8: passes of {k} tokens on the device are not their steps' bits"
+            );
+        }
+        drop(m);
+        drop(files);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // Through the engine: the reply with the device is the reply without, plain and with the
     // head's rounds.
     // (The checkpoint above has the tiny tokenizer: `tekken.json` is beside it.)
