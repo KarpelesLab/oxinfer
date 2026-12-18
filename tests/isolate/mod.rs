@@ -6,9 +6,9 @@
 //! - `OXINFER_PROMPT_CACHE` (the default prompt cache, and the keys, certificates and learn
 //!   directories beside it) at `oxinfer-test-<pid>/prompt-cache` under `$TMPDIR`, removed
 //!   when the process exits;
-//! - `OXINFER_KERNEL_CACHE` (the kernel modules a CUDA device compiles) at
-//!   `oxinfer-test-kernels` under `$TMPDIR`, the directory of the library's tests, kept from
-//!   one run to the next (a module takes seconds to compile).
+//! - `OXINFER_KERNEL_CACHE` (the kernel modules a CUDA device compiles, the kernel libraries
+//!   Metal compiles) at `oxinfer-test-kernels` under `$TMPDIR`, the directory of the
+//!   library's tests, kept from one run to the next (a module takes seconds to compile).
 //!
 //! - `OXINFER_REQUIRE_PLAN_ROOM` at 30 (seconds): a decode plan that finds no room on the
 //!   device waits that long and then panics with "no room on the device for the decode plan

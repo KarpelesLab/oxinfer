@@ -1,6 +1,7 @@
 //! Metal compute backend (Apple Silicon), reached through the Objective-C runtime with `dlsym`:
 //! no Metal framework is linked and nothing is needed at build time. Shaders are compiled from
-//! source at start-up. Weights live in page-aligned host memory (quantized matrices and whole
+//! source at the first start-up of a build on a machine and kept in the kernel cache
+//! (`metal_libcache.rs`: 13.4 s on an M3 Ultra, then 23 ms). Weights live in page-aligned host memory (quantized matrices and whole
 //! safetensors blobs) and are wrapped as shared `MTLBuffer`s without copying (unified memory), so
 //! "uploading" a model costs nothing.
 //!
@@ -2906,7 +2907,7 @@ impl MetalBackend {
             // SAFETY: `localizedDescription` returns an NSString owned by the NSError.
             unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) }
         };
-        // Compile the shader library from source: with the matrix-unit kernels (Metal 4) when the
+        // The shader library, compiled from source or read from the kernel cache: with the matrix-unit kernels (Metal 4) when the
         // GPU cores have neural accelerators (Apple10 family: M5, A19), else without.
         // OXINFER_METAL_MMA=0 leaves them out, =1 tries them on any device; `gpu::set_exact`
         // bypasses them at run time.

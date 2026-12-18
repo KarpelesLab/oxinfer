@@ -305,6 +305,27 @@ of a logit: Mistral Large 4 0.013, DeepSeek V4 0.0061, GLM-5.3 0.0024, GLM-5.3-F
 the others 0.0000), and with the kernels of GitHub's runners (`OXINFER_METAL_TUNE=m5
 OXINFER_METAL_RESIDENCY=0`) the same figures.
 
+The same nine in the formats their weights are loaded in (`--quant q8`, `q4`; Mistral 5 is
+bf16 only), December 19, as on CUDA (`tests/cuda_products_check.rs`). Nats between a sound
+M3 Ultra and the CPU in the check's pass, and with every pass wrong:
+
+| | bf16 | q8 | q4 |
+|---|---|---|---|
+| Mistral 5 | 0.00000, wrong 17.24 | | |
+| Mistral Large 4 | 0.00001, wrong 6.22 | 0.00053, wrong 4.65 | 0.00009, wrong 7.08 |
+| GLM-5.3-Flash | 0.00000, wrong 7.89 | 0.00000, wrong 8.03 | 0.00000, wrong 7.83 |
+| GLM-5.3 | 0.00000, wrong 12.96 | 0.00000, wrong 12.96 | 0.00000, wrong 12.92 |
+| LongCat | 0.00000, wrong 4.94 | 0.00000, wrong 4.94 | 0.00000, wrong 5.02 |
+| Kimi | 0.00000, wrong 1.10 | 0.00000, wrong 1.08 | 0.00000, wrong 1.11 |
+| Ripple | 0.00000, wrong 7.10 | 0.00000, wrong 7.10 | 0.00000, wrong 7.10 |
+| Raon | 0.00000, wrong 10.99 | 0.00000, wrong 10.99 | 0.00000, wrong 10.99 |
+| DeepSeek V4 | 0.00000, wrong 9.26 | 0.00001, wrong 9.23 | 0.00000, wrong 9.08 |
+
+The largest for a sound device is 0.00053 nats, a five-hundredth of the tolerance (0.25),
+and the largest difference of a single logit 0.080 (Mistral Large 4 in q8; 0.042 in q4,
+0.011 for DeepSeek V4 in q8). The test holds a sound device to a tenth of the tolerance
+and a wrong one to twice it, in every format. Nothing had to be changed for q8 and q4.
+
 The tiny models' distributions are flat, hence figures under 1 nat for a whole pass reversed;
 the real ones (M3 Ultra, files from the machine's cache, `oxinfer doctor` sound and with
 `OXINFER_METAL_WRONG=1`, the largest and the smallest of the positions of each kind):
@@ -702,23 +723,72 @@ verdict: the device agrees with the CPU within rounding on every pass
 
 A run with the check on once took 19 s on the M3 Ultra where its repeats took 5.2 s (4.7 s
 with the check off). It is not the check: the Metal backend compiles its kernels from source
-when it starts (one library for every family's kernels), macOS keeps the compiled library,
-and what it keeps is the last one compiled. Measured December 18 on the M3 Ultra (macOS
-27.2) with `OXINFER_METAL_TRACE=1`, which prints the time: "library and pipelines ready in"
-13.3 to 13.4 s when the library is compiled, 24 ms when the kept one is used. A copy of the
-same program under another name starts in 24 ms. A start with other kernels compiles again,
-and so does the next start with the first ones: another class of kernels
-(`OXINFER_METAL_TUNE=m5` after a run without it, and back: 13.3 s each time) and, by the same
-rule, another build whose kernel source differs. So a machine that runs two builds in turn
-(a server of one version and a test build of another) pays 13 s at each change, with the
-check on or off, and nothing once the same build starts twice in a row. Not changed: the
-compiled library is not kept by oxinfer itself (on CUDA the compiled modules are, under
-`OXINFER_KERNEL_CACHE`).
+(one library for every family's kernels), and that takes 13.4 s whenever the compiled
+library is not at hand. Since December 19 oxinfer keeps it itself, so the 13 s are paid
+once per build of oxinfer on a machine, at its first start, and never again:
+
+| M3 Ultra, macOS 27.2, a tiny model of each family, the whole `oxinfer --prompt` run | library compiled | library kept by macOS | library kept by oxinfer |
+|---|---|---|---|
+| Qwen3.5 | 13.7 s | 0.10 s | 0.10 s |
+| Inkling-2 (its own library of 814 kernels beside the backend's) | 17.9 s | 0.26 s | 0.27 s |
+| DeepSeek V4.1 (two small libraries of its own) | 13.8 s | 0.20 s | 0.19 s |
+| Qwen3.5 and Inkling-2 in turn, each start after the first two | | 0.10 s, 0.27 s | 0.10 s, 0.27 s |
+| "library and pipelines ready in" (`OXINFER_METAL_TRACE=1`) | 13.4 to 13.7 s | 24 ms | 29 ms |
+
+**Where the 13.4 s go.** All of it is Metal's compiler turning the source into a library
+(`newLibraryWithSource`); making the pipelines of the kernels a start needs takes 5 ms. The
+library is 2458 kernels from 0.8 MB of source. Compiled in growing parts: the GEMMs,
+convolutions and attention 0.4 s; the decode kernels written by hand 1.2 s; the
+matrix-vector kernels instantiated for each weight format (27 formats, 1906 kernels)
+10.3 s; the image, video, audio and matrix-unit kernels 1.5 s. Inkling-2's library takes
+4.1 to 4.4 s more, DeepSeek V4.1's two about 0.5 s together.
+
+**What macOS keeps.** It has a cache of compiled libraries of its own
+(`com.apple.metal/.../libraries.data` under the user's cache directory), one for every
+program without a bundle, held to about 1.1 GB a file. While a library is in it a start
+takes 24 ms. On this machine the file was full, and what it then keeps is not reliable: the
+libraries of two kernel classes (`OXINFER_METAL_TUNE=m5` and without) were compiled, both
+found again in the next four starts, and both gone in the two starts after those, with
+nothing else compiled in between (13.6 s and 13.5 s again). That is the 13 s that came back
+at each change of build or kernel class.
+
+**What oxinfer keeps.** Each library goes to the kernel cache, the directory of the CUDA
+modules: `~/.cache/oxinfer/kernels` (`OXINFER_KERNEL_CACHE=DIR`, or `0` for none), one
+file `metal-<key>.lib` a library: 42.8 MB for the backend's, 12.4 MB for Inkling-2's. The
+key is a hash of the source, the language version, the system's build and the GPU's name,
+so another build of oxinfer, a system update, another GPU or another kernel class is
+another file, and the two classes above start in 29 ms each in turn. The 16 files used
+last stay; older ones are removed when a new one is written. Reading the file, checking
+it and handing it to Metal takes 23 ms.
+
+A file is written under a temporary name and renamed, and is used only when its header
+names the key, its length and checksum hold, Metal loads it and it has the count of
+kernels it was stored with (Metal itself takes a library with flipped bits without a
+word); a file cut short, damaged or of another system is removed and the library compiled
+and stored again (`src/metal_libcache.rs`, with tests of each case). The library read back
+is the one compiled: its functions carry the same hashes in the same order.
+
+Not done, and why: compiling less. The matrix-vector kernels of the formats a model does
+not use are most of the 13.4 s, and Metal compiles several sources side by side (four
+libraries of an eighth of those kernels each, started together: 4.3 to 4.4 s each). But a
+kernel compiled without the others is not the same code: of the first 225 kernels, compiled
+alone, 115 have another hash than in the whole library, and nothing here can show that the
+difference leaves every result alone. So the library stays one, and the first start of a
+build still takes 13.4 s (18 s with Inkling-2). Compiling when oxinfer is built is not
+taken either: the build needs nothing of Xcode today, and a Mac with the command line
+tools alone, as this one, has no `metal` compiler (`xcrun metal`: not found).
+
+Storing uses `serializeToURL:error:` on the library, which Metal's headers declare for
+dynamic libraries and binary archives, not for a plain library (it answers to it on macOS
+27.2). Where a library does not, nothing is stored and a start compiles as before; the
+documented way, a dynamic library, was tried and is no way: making one from this source
+ran 112 s and failed.
 
 Ruled out on the way: the check's own first passes (the nine tiny models of
 `tests/metal_products_check.rs` load and are checked, sound and wrong, in 2.5 s in all once
 the library is kept, 16 s when it is compiled), a wait in the check's path (it has none: its
-only budgets end it sooner), and the first run of a new file as such (the copy above).
+only budgets end it sooner), and the first run of a new file as such (a copy of the program
+under another name starts in 24 ms).
 
 ### Threads a threadgroup
 
@@ -957,6 +1027,7 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
 | `OXINFER_METAL_MAX_THREADS=N` | the plans take a pipeline for at most N threads a threadgroup (448: the paravirtual GPU of macOS virtual machines, see [Threads a threadgroup](#threads-a-threadgroup)) |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
+| `OXINFER_KERNEL_CACHE=0` / `DIR` | the compiled kernel libraries are not kept (every start compiles them, or finds them in macOS's own cache), or are kept in `DIR` instead of `~/.cache/oxinfer/kernels` ([A start that takes 13 s more on a Mac](#a-start-that-takes-13-s-more-on-a-mac)) |
 | `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers the host waits for are reported as failed though they ran: every family's passes, the chains, the batched rows, the drafters' and the backend's own products |
 | `OXINFER_METAL_STATES_ASIDE=0` | Qwen3.5 / 3.8 and Nemotron-H update their recurrent states in place and a prompt pass does not copy them first, as before December 18: a decode step that fails is then the named error ([Metal failures](#metal-failures)) |
 | `OXINFER_METAL_WRONG=1` | every pass on the device hands back wrong values (hidden states and logits reversed and four times too large, a chain's tokens changed) |
