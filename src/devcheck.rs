@@ -25,7 +25,8 @@
 //!
 //! Two users: a model's load ([`crate::engine::Engine::load`]; on Metal a short prompt and two
 //! decode steps, on CUDA one to three decode steps, [`load_steps`]; for a family without a
-//! decode plan one prompt pass of 16 to 128 tokens: a fraction of a second),
+//! decode plan one prompt pass of 16 to 128 tokens, and two one-token steps where the device
+//! takes products of those too: a fraction of a second),
 //! which takes the device out of use for the process
 //! when they disagree ([`crate::gpu::distrust`]), and `oxinfer doctor`, which runs every kind of
 //! pass (a short pass, one-token steps, a prefill chunk) and prints where they first differ.
@@ -36,7 +37,7 @@
 //! steps and short passes are the host's (a family without a decode plan on the device:
 //! [`TextLm::products_checked`]; on Metal any model found so) is given a prompt long enough
 //! for the device to take its matrix products instead, and that pass is the one compared
-//! (`products`).
+//! (`products`), with the model's steps after it where the device ran products of them.
 
 use crate::generate::TextLm;
 

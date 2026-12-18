@@ -184,6 +184,51 @@ fn mistral5_prompt_products_on_the_device() {
         }
     }
 
+    // A GGUF conversion, in both layouts: the trunk's matrices of a step go through the same
+    // device kernels in the file's formats.
+    {
+        let gdir = oxinfer::testdir::path("cuda-mistral5-gguf");
+        let mut gp = p.clone();
+        gp["moe"]["experts_fake_quant"] = serde_json::Value::Null;
+        tiny::write_tiny(&gdir, &gp).unwrap();
+        for fork in [false, true] {
+            let path = gdir.join(if fork { "fork.gguf" } else { "pr.gguf" });
+            tiny::write_tiny_gguf(&gdir, &path, fork).unwrap();
+            let files = ModelFiles::open(&path, true).unwrap();
+            let m = Mistral5Model::load(Mistral5Config::load(&path).unwrap(), &files, Quant::Bf16).unwrap();
+            let run = |chunk: usize| {
+                let mut s = m.new_session();
+                ids[..21]
+                    .chunks(chunk)
+                    .flat_map(|c| m.forward_hidden(&mut s, c))
+                    .collect::<Vec<f32>>()
+            };
+            let whole = run(21);
+            let before = launches();
+            let alone = run(1);
+            let n = launches() - before;
+            let cpu = oxinfer::gpu::on_cpu(|| run(1));
+            let scale = whole.iter().fold(0f32, |a, b| a.max(b.abs()));
+            let (d, dc) = (diff(&alone, &whole), diff(&alone, &cpu));
+            eprintln!(
+                "GGUF (fork {fork}): steps within {d:.2e} of the prompt in one pass, {dc:.2e} of the CPU's steps (states up \
+                 to {scale:.2}), {n} submissions"
+            );
+            assert!(
+                n >= 21 * 4,
+                "GGUF (fork {fork}): {n} submissions for 21 steps: the trunk stayed on the host"
+            );
+            assert!(d <= 2e-2 * scale, "GGUF (fork {fork}): the steps differ by {d} (up to {scale})");
+            for k in [2usize, 5, 7] {
+                assert!(
+                    bits(&run(k), &alone),
+                    "GGUF (fork {fork}): passes of {k} tokens are not their steps' bits"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&gdir).ok();
+    }
+
     // The matrices a release stores FP8 scales for, held as FP8 (`TrunkMode::Fp8`): the
     // device reads them through its GGUF kernels, a prompt's passes and a step's rows alike.
     {
