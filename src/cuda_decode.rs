@@ -1722,7 +1722,7 @@ fn qsa_fa_on() -> bool {
 /// `OXINFER_CUDA_DECODE_TRACE=1`: times each step's parts (synchronizing after the kernels).
 /// Whether multi-token int8 matvecs sweep the weights once for their tokens (`mvqt_K`;
 /// `OXINFER_CUDA_MVQT=0`: a grid row per token of `mvq_K`, as before).
-fn mvqt_on() -> bool {
+pub(super) fn mvqt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQT").map_or(true, |v| v != "0"))
 }

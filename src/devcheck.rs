@@ -303,10 +303,11 @@ pub enum How {
     /// the CPU's half of them is cheap ([`Extras::load`]).
     Load,
     /// CUDA's check at a load: the first tokens (this many) as decode steps, as
-    /// [`How::Steps`]. For a model that has no decode steps on a device and whose prompt
-    /// products are the check's to compare ([`TextLm::products_checked`]), with this and
-    /// with [`How::Load`]: a prompt pass of all the tokens, again and again, long enough
-    /// for the device to take its products (`products`).
+    /// [`How::Steps`]. For a model that has no decode plan on a device and whose products
+    /// are the check's to compare ([`TextLm::products_checked`]), with this and with
+    /// [`How::Load`]: a prompt pass of all the tokens, again and again, long enough for the
+    /// device to take its products, then two one-token steps where the device takes
+    /// products of those (`products`).
     LoadSteps(usize),
 }
 
@@ -854,7 +855,9 @@ fn floor(n: usize) -> bool {
 /// matrix products of its longer prompt passes and nothing else). The check's sentence again
 /// and again as one prompt pass, of each length of [`PRODUCT_TOKENS`] in turn (and of
 /// [`Extras::prefill`] when it is longer) until the device runs some of it; that pass is then
-/// run on the CPU and compared, one row of kind `prefill`. Where the device ran the last
+/// run on the CPU and compared, one row of kind `prefill`, and after it the model's one-token
+/// steps where the device takes products of those too (`step_products`: a row of kind
+/// `step`; the kernels of a step are not a prompt pass's). Where the device ran the last
 /// token's output projection and nothing of the layers at any length, the first such pass is
 /// the one compared (the device did that much of it). At a load, a pass that took the
 /// device longer than [`PRODUCT_PASS_BUDGET`] is not run again on the CPU, and the load
@@ -899,7 +902,12 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
     let row = |n: usize, d: &[f32], td: f64| {
         let ((c, _), tc) = timed(|| crate::gpu::on_cpu(|| pass(&sentence(n))));
         took("prefill", td, tc);
-        vec![diff("prefill", n - 1, d, &c)]
+        let mut out = vec![diff("prefill", n - 1, d, &c)];
+        // (A load stops at the first pass that differs.)
+        if out[0].ok() || extras.budget.is_none() {
+            out.extend(step_products(model, ids, took));
+        }
+        out
     };
     // A pass of which the device ran the output projection alone, if no length gives more.
     let mut head: Option<(usize, Vec<f32>, f64)> = None;
@@ -930,8 +938,37 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
     }
     match head {
         Some((n, d, td)) => row(n, &d, td),
-        None => Vec::new(),
+        // (No prompt pass reached the device: its steps may still.)
+        None => step_products(model, ids, took).into_iter().collect(),
     }
+}
+
+/// The decode steps of a model compared by its products (`products`), where the device takes
+/// products of a one-token step too (Mistral 5 on CUDA: the trunk's matrix-vector products,
+/// which are other kernels than a prompt pass's GEMMs): the check's first two tokens fed one
+/// at a time to a fresh session, on the device and then on the CPU, and the logits after the
+/// second compared, one row of kind `step`. None when the device ran no product of them
+/// (the steps are the host's: nothing to compare).
+fn step_products<M: TextLm + ?Sized>(model: &M, ids: &[u32], took: &dyn Fn(&'static str, f64, f64)) -> Option<Diff> {
+    let h = model.hidden_size();
+    let n = ids.len().min(2);
+    let steps = || {
+        let mut s = model.new_session();
+        let mut l = Vec::new();
+        for &t in &ids[..n] {
+            let hs = model.forward_hidden_mm(&mut s, &[t], &[]);
+            l = model.logits(&hs[hs.len() - h..], 1);
+        }
+        l
+    };
+    let before = product_work();
+    let (d, td) = timed(|| kind("step", steps));
+    if product_work() == before {
+        return None;
+    }
+    let (c, tc) = timed(|| crate::gpu::on_cpu(steps));
+    took("step", td, tc);
+    Some(diff("step", n - 1, &d, &c))
 }
 
 /// What a model's load does with the check.

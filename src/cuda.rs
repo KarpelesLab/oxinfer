@@ -3753,6 +3753,25 @@ impl Backend for CudaBackend {
                         &zero as *const _ as *mut c_void,
                     ],
                 ),
+                // Several rows of a format with the sweep (`mvft_K`, [`mvft_kind`]): the weights
+                // read once for all of them, each row its one-row launch's bits (as the decode
+                // plans' steps of several tokens; a grid row per input row reads them `t` times).
+                None if tt > 1 && k.mvft_on && !k.mvft.is_null() && decode::mvqt_on() => self.launch(
+                    k.mvft,
+                    (no.div_ceil(k.mv_block), 1),
+                    k.mv_threads,
+                    &mut [
+                        &w as *const _ as *mut c_void,
+                        &x as *const _ as *mut c_void,
+                        &y as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &xs as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &zero as *const _ as *mut c_void,
+                        &tt as *const _ as *mut c_void,
+                    ],
+                ),
                 None => self.launch(
                     k.mv,
                     (no.div_ceil(k.mv_block), tt),

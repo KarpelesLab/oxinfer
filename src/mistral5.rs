@@ -58,10 +58,7 @@
 
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
-use crate::model::{
-    LayerCache, Lin, Quant, Table, attention, attention_prefill, linear, linear_grouped, linear_multi, load_lin, load_lin_experts,
-    table_quant,
-};
+use crate::model::{LayerCache, Lin, Quant, Table, attention, attention_prefill, linear_grouped, load_lin, load_lin_experts, table_quant};
 use crate::prof::{self, Cat};
 use crate::quant::PageVec;
 use crate::safetensors::ModelFiles;
@@ -1594,6 +1591,95 @@ impl<'a> Mistral5Model<'a> {
         Mistral5Session {
             blocks: self
                 .layers
+/// See [`selection_log`].
+static SELECTIONS: std::sync::Mutex<Option<Vec<Selection>>> = std::sync::Mutex::new(None);
+
+/// A position and the positions its token attends to in one attention block.
+type Selection = (usize, Vec<u32>);
+
+/// Measurements (`examples/mistral5_check.rs --long`): starts (`true`) or ends recording what
+/// the indexers choose, and returns what was recorded since the start: for each pass of each
+/// attention block that selected, in the order they ran, the position of the pass's last
+/// token and the positions it attends to (sorted). Process-wide.
+#[doc(hidden)]
+pub fn selection_log(on: bool) -> Vec<Selection> {
+    let mut log = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner());
+    let old = log.take().unwrap_or_default();
+    *log = on.then(Vec::new);
+    old
+}
+
+/// Fewest weights (outputs times inputs, over the matrices of one call) for a step's products
+/// to go to the device ([`device_steps`]): below it a submission costs more than the CPU's
+/// read of them (the indexer's small projections, a step's few gates).
+const DEVICE_STEP_MIN: usize = 1 << 21;
+
+/// [`DEVICE_STEP_MIN`], or `OXINFER_MISTRAL5_DEVICE_STEP_MIN` (tests: a tiny model's matrices).
+fn device_step_min() -> usize {
+    static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("OXINFER_MISTRAL5_DEVICE_STEP_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEVICE_STEP_MIN)
+    })
+}
+
+/// Whether one-token steps and the short passes computed as steps (up to
+/// [`decode_max_tokens`] tokens: a drafting round's verification, what is left of a prompt
+/// after a reused prefix, several sessions' tokens) send the trunk's matrix products to the
+/// device's matrix-vector kernels ([`crate::model::linear_rows_device`]): on CUDA, where
+/// they read the weights faster than the host's cores do (a DGX Spark: bf16 at about 250
+/// GB/s against 100). `OXINFER_MISTRAL5_DEVICE_STEPS=0` keeps the steps on the host, `=1`
+/// asks for them on any device that has such kernels. The routed experts stay on the host
+/// either way (a release's are read where the file stores them), and so do the weights of a
+/// checkpoint streamed from storage.
+///
+/// Each row of such a pass is one launch row of the device's kernel, computed alone: a
+/// token's result does not depend on the pass it is in or on the rows beside it, as on the
+/// host. It is not the host's bits (another order of summation in float32).
+fn device_steps() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let Some(b) = crate::gpu::active() else { return false };
+    SET.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_STEPS").ok().map(|v| v.trim() != "0"))
+        .unwrap_or_else(|| b.name().starts_with("cuda"))
+}
+
+/// [`crate::model::linear_multi`] for this family: the products of a step (see
+/// [`device_steps`]) on the device, four rows a submission, the host's kernels for whatever
+/// the device does not take (and for every longer pass, whose products the device takes as
+/// GEMMs where it wants them).
+fn linear_multi(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize) {
+    let on_device = t <= decode_max_tokens()
+        && device_steps()
+        && jobs.iter().map(|(_, n, _)| n * n_in).sum::<usize>() >= device_step_min()
+        && jobs.iter().all(|(l, _, _)| !l.is_transient());
+    if on_device {
+        let mut r0 = 0;
+        while r0 < t {
+            let n = (t - r0).min(4);
+            let mut dj: Vec<(&Lin, Option<&Lin>, usize, &mut [f32])> = jobs
+                .iter_mut()
+                .map(|(l, no, y)| (*l, None, *no, &mut y[r0 * *no..(r0 + n) * *no]))
+                .collect();
+            if !crate::model::linear_rows_device(&mut dj, n_in, &x[r0 * n_in..(r0 + n) * n_in], n) {
+                break;
+            }
+            r0 += n;
+        }
+        if r0 == t {
+            return;
+        }
+        // (The device took none of them, or stopped: the whole call on the host.)
+    }
+    crate::model::linear_multi(jobs, n_in, x, t);
+}
+
+/// [`linear_multi`] of one matrix.
+fn linear(l: &Lin, n_out: usize, n_in: usize, x: &[f32], t: usize, y: &mut [f32]) {
+    linear_multi(&mut [(l, n_out, y)], n_in, x, t);
+}
+
                 .iter()
                 .map(|l| match &l.mixer {
                     Mixer::Gdp(_) => BlockState::Gdp {
@@ -2228,14 +2314,14 @@ impl<'a> Mistral5Model<'a> {
                 let mut a = vec![vec![0f32; f]; r.len()];
                 let mut jobs: Vec<(&Lin, usize, &mut [f32])> =
                     r.iter().zip(a.iter_mut()).map(|(&(e, _), o)| (&m.w1[e], f, &mut o[..])).collect();
-                linear_multi(&mut jobs, l, lat, 1);
+                crate::model::linear_multi(&mut jobs, l, lat, 1);
                 let mut o = vec![0f32; l];
                 for (&(e, w), a) in r.iter().zip(a.iter_mut()) {
                     act(a, c.clamp);
                     if let Some(k) = hook {
                         k.apply_rows(Target::Expert(e), a, f, &[ti]);
                     }
-                    linear(&m.w2[e], l, f, a, 1, &mut o);
+                    crate::model::linear(&m.w2[e], l, f, a, 1, &mut o);
                     axpy(y, w, &o);
                 }
             }
@@ -2519,6 +2605,11 @@ impl<'a> Mistral5Model<'a> {
             // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
             for_chunks(&mut z[r0 * inner..(r0 + t) * inner], inner, t > 1, |ti, row| {
                 let gt = &gate[ti * inner..(ti + 1) * inner];
+        if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
+            && let Some(Some(last)) = sel.last()
+        {
+            log.push((start + t - 1, last.clone()));
+        }
                 for hh in 0..nh {
                     for p in 0..dv {
                         row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
@@ -2615,8 +2706,9 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     fn n_layers(&self) -> usize {
         self.cfg.blocks.len()
     }
-    /// No decode plan on any device: a prompt's long passes are what the device computes of
-    /// this model, in float32 on CUDA.
+    /// No decode plan on any device: the device computes matrix products of this model, a
+    /// prompt's long passes as GEMMs (float32 on CUDA) and, on CUDA, the trunk's matrices
+    /// of a one-token step (`device_steps`); a load compares both.
     fn products_checked(&self) -> bool {
         true
     }
@@ -2680,15 +2772,15 @@ impl crate::intervene::Host for Mistral5Model<'_> {
                 let mut lat = vec![0f32; l];
                 match m.packed.get(e) {
                     Some(pk) => crate::ergo::mxfp4_linear(pk[1].codes, pk[1].scales, l, f, &one, 1, &mut lat),
-                    None => linear(&m.w2[e], l, f, &one, 1, &mut lat),
+                    None => crate::model::linear(&m.w2[e], l, f, &one, 1, &mut lat),
                 }
                 lat.iter_mut().zip(&m.norm).for_each(|(x, w)| *x *= w);
-                linear(&m.up, h, l, &lat, 1, &mut y);
+                crate::model::linear(&m.up, h, l, &lat, 1, &mut y);
             }
             (Ffn::Dense(m), _) | (Ffn::Moe(Moe { shared: m, .. }, ..), _) => {
                 let mut one = vec![0f32; m.inter];
                 one[n] = 1.0;
-                linear(&m.w2, h, m.inter, &one, 1, &mut y);
+                crate::model::linear(&m.w2, h, m.inter, &one, 1, &mut y);
             }
             _ => panic!("block {layer} has no feed-forward"),
         }

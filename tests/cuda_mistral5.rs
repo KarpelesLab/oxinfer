@@ -1,14 +1,17 @@
 //! Mistral 5 on CUDA, on a tiny random checkpoint wide enough for the device's products
-//! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan, so a
-//! prompt's passes send their matrix products to the device and one-token steps run on the
-//! CPU. The device's prompt passes must agree with the CPU's in the same chunks (on a GB10:
-//! the bits of the CPU's GEMM in passes of 8 tokens or more, within 1.3e-5 of its one-token
-//! kernels in passes of 7), the steps after a device prompt too, the multi-token prediction
-//! head's drafts must be the CPU's, and a reply through the engine must not depend on the
-//! device.
+//! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan. A
+//! prompt's passes send their matrix products to the device's GEMMs; one-token steps and the
+//! passes of up to 7 tokens computed as steps send the trunk's to its matrix-vector kernels
+//! (the routed experts stay on the host). The device's prompt passes must agree with the
+//! CPU's in the same chunks (on a GB10: the bits of the CPU's GEMM in passes of 8 tokens or
+//! more, within 1.3e-5 of its one-token kernels in passes of 7), the steps too, a pass of 7
+//! tokens and a step of several sessions must have the bits of the device's one-token steps,
+//! the multi-token prediction head's drafts must be the CPU's, and a reply through the
+//! engine must not depend on the device.
 //!
 //! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU
-//! backend and lowers its floor for a product (`OXINFER_CUDA_MIN_T`, `OXINFER_CUDA_MIN_FLOPS`).
+//! backend and lowers its floors for a product (`OXINFER_CUDA_MIN_T`, `OXINFER_CUDA_MIN_FLOPS`,
+//! `OXINFER_MISTRAL5_DEVICE_STEP_MIN`).
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
@@ -20,15 +23,10 @@ use oxinfer::model::Quant;
 use oxinfer::safetensors::ModelFiles;
 use serde_json::json;
 
+/// Submissions of a host pass's products the device ran so far (its GEMMs and its
+/// matrix-vector rows).
 fn launches() -> u64 {
-    oxinfer::gpu::active()
-        .and_then(|b| b.stats())
-        .and_then(|s| {
-            s.split(" launches")
-                .next()
-                .and_then(|n| n.rsplit(' ').next().and_then(|n| n.parse().ok()))
-        })
-        .unwrap_or(0)
+    oxinfer::gpu::device_products().unwrap_or(0)
 }
 
 #[test]
@@ -39,6 +37,7 @@ fn mistral5_prompt_products_on_the_device() {
     unsafe {
         std::env::set_var("OXINFER_CUDA_MIN_T", "2");
         std::env::set_var("OXINFER_CUDA_MIN_FLOPS", "0");
+        std::env::set_var("OXINFER_MISTRAL5_DEVICE_STEP_MIN", "0");
     }
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
@@ -92,7 +91,7 @@ fn mistral5_prompt_products_on_the_device() {
         let other = dev.0.iter().zip(&cpu.0).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
         eprintln!(
             "chunks of {chunk}: prompt within {dp:.2e} ({other} of {} values other bits), steps within {ds:.2e} of the CPU's \
-             (states up to {scale:.2}), {n} launches",
+             (states up to {scale:.2}), {n} submissions",
             dev.0.len()
         );
         assert!(dp <= tol, "chunks of {chunk}: the prompt's states differ by {dp} (up to {scale})");
@@ -103,6 +102,47 @@ fn mistral5_prompt_products_on_the_device() {
         let top = |hs: &[f32]| -> Vec<u32> { m.logits(hs, hs.len() / h).chunks(v).map(oxinfer::sampler::argmax).collect() };
         assert_eq!(top(&dev.1), top(&cpu.1), "chunks of {chunk}: the steps' best tokens");
     }
+    // The steps are the device's: a one-token step runs products there, and none inside
+    // `on_cpu`.
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let steps = |n: usize| {
+        let mut s = m.new_session();
+        let hs: Vec<f32> = ids[..n].iter().flat_map(|&t| m.forward_hidden(&mut s, &[t])).collect();
+        (hs, s)
+    };
+    let before = launches();
+    let (alone, _) = steps(14);
+    assert!(launches() > before, "one-token steps ran no product on the device");
+    // A pass of 7 tokens, and of 2 to 6, has the bits of its tokens' steps (each row of a
+    // short pass is a launch row of its own), and so does what follows it.
+    for k in 2..=7usize {
+        let mut s = m.new_session();
+        let mut hs = Vec::new();
+        for c in ids[..14].chunks(k) {
+            hs.extend(m.forward_hidden(&mut s, c));
+        }
+        assert!(bits(&hs, &alone), "passes of {k} tokens on the device are not their steps' bits");
+    }
+    // Several sessions' steps as one pass: each row its session's own step (2, 5 and 9
+    // sessions of other lengths; 9 are passes of 5 and 4).
+    for n in [2usize, 5, 9] {
+        let mut ss: Vec<_> = (0..n).map(|i| steps(1 + i % 4).1).collect();
+        let toks: Vec<u32> = (0..n).map(|i| ids[20 + i]).collect();
+        let want: Vec<f32> = ss
+            .iter()
+            .zip(&toks)
+            .flat_map(|(s, &t)| m.forward_hidden(&mut s.clone(), &[t]))
+            .collect();
+        let mut refs: Vec<&mut _> = ss.iter_mut().collect();
+        let got = m.forward_rows(&mut refs, &toks);
+        assert!(
+            bits(&got, &want),
+            "a step of {n} sessions on the device is not the sessions' own steps"
+        );
+    }
+    // The output projection of a step is the device's too, a row at a time.
+    let l1: Vec<f32> = alone.chunks(h).take(5).flat_map(|r| m.logits(r, 1)).collect();
+    assert!(bits(&m.logits(&alone[..5 * h], 5), &l1), "the logits of 5 rows are not each row's");
     drop(m);
     drop(files);
 
