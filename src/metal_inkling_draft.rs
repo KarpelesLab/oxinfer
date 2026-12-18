@@ -9,7 +9,7 @@
 //! cache and copies the new rows back; rows the host gained otherwise are uploaded before use.
 
 use super::decode::{FastEnc, Fns, MvFmt, MvMode, MvParams, MvWeight, MvkPipe, encode_mv, run_concurrent};
-use super::{Id, IntoInnerUnsafe, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
+use super::{Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::ggml::GgmlType;
 use crate::gpu::decode::Slot;
 use crate::inkling_draft::{InkDraft, InkDraftDevice, KeysValues};
@@ -203,23 +203,8 @@ fn library(be: &MetalBackend) -> Option<Id> {
 }
 
 fn pipeline(be: &MetalBackend, lib: Id, name: &str) -> Option<Id> {
-    use super::{Msg1, MsgNewPipe};
-    let o = &be.o;
-    let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-    let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-    let cname = std::ffi::CString::new(name).ok()?;
-    let ns = unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), cname.as_ptr()) };
-    let msg_fn: Msg1 = o.msg_send();
-    let f = unsafe { msg_fn(lib, o.sel(c"newFunctionWithName:"), ns) };
-    if f.is_null() {
-        return None;
-    }
-    let new_pipe: MsgNewPipe = o.msg_send();
-    let mut err: Id = std::ptr::null_mut();
-    let p = unsafe { new_pipe(be.device, o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-    let void: MsgVoid = o.msg_send();
-    unsafe { void(f, be.sels.release) };
-    (!p.is_null()).then_some(p)
+    let narrow = |sg: usize| super::libcache::library(&be.o, be.device, &super::guard::narrow_src(SRC, sg), false).ok();
+    super::guard::kernel_pipeline(&be.o, be.device, &be.guard, lib, name, &narrow).ok()
 }
 
 /// The drafter on the active Metal backend, with the target's LM head `head` (`[vp, H]`) and

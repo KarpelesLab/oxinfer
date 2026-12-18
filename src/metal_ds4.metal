@@ -2,6 +2,27 @@
 // of rows of a key table (its sliding window, then its chosen compressed keys); the keys are the
 // values (one shared 512-wide key-value head), and each head has a learned sink logit.
 #include <metal_stdlib>
+// The SIMD-groups and threads of the threadgroups that the kernels dispatched with 256
+// threads are written for: 8 and 256, or fewer in the library compiled for a device that
+// takes fewer threads of one of them (`metal_guard.rs`, NARROW).
+#ifndef OX_SG
+#define OX_SG 8
+#endif
+#define OX_NT (OX_SG * 32)
+// The sum and the maximum of a value a SIMD-group (`r[0 .. OX_SG]`).
+#if OX_SG == 8
+#define OX_SUM(r) (((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])))
+#define OX_MAX(r) max(max(max(r[0], r[1]), max(r[2], r[3])), max(max(r[4], r[5]), max(r[6], r[7])))
+#elif OX_SG == 4
+#define OX_SUM(r) ((r[0] + r[1]) + (r[2] + r[3]))
+#define OX_MAX(r) max(max(r[0], r[1]), max(r[2], r[3]))
+#elif OX_SG == 2
+#define OX_SUM(r) (r[0] + r[1])
+#define OX_MAX(r) max(r[0], r[1])
+#else
+#define OX_SUM(r) (r[0])
+#define OX_MAX(r) (r[0])
+#endif
 using namespace metal;
 
 struct Ds4AttnP {
@@ -20,7 +41,7 @@ kernel void ds4_attn(device const float* q [[buffer(0)]], device const float* kt
                      device const float* sink [[buffer(4)]], device float* out [[buffer(5)]],
                      constant Ds4AttnP& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    uint h = tg.x * 8 + sg, i = tg.y;
+    uint h = tg.x * OX_SG + sg, i = tg.y;
     if (h >= p.nh) {
         return;
     }

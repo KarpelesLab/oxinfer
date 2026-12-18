@@ -7,7 +7,7 @@
 //! `OXINFER_DS4_GPU_ATTN=0` keeps it on the CPU.
 
 use super::decode::{Fns, run_concurrent};
-use super::{Id, IntoInnerUnsafe, MetalBackend, Msg1, MsgNewBufLen, MsgNewPipe, MsgVoid};
+use super::{Id, MetalBackend, MsgNewBufLen, MsgVoid};
 
 const SRC: &str = include_str!("metal_ds4.metal");
 
@@ -23,11 +23,6 @@ fn pipeline(be: &MetalBackend) -> Option<Id> {
 
 fn compile(be: &MetalBackend) -> Option<Id> {
     let o = &be.o;
-    let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-    let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-    let void: MsgVoid = o.msg_send();
-    let ns = |s: &std::ffi::CStr| unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), s.as_ptr()) };
-    let mut err: Id = std::ptr::null_mut();
     let lib = match super::libcache::library(o, be.device, SRC, false) {
         Ok(lib) => lib,
         Err(text) => {
@@ -37,15 +32,8 @@ fn compile(be: &MetalBackend) -> Option<Id> {
             return None;
         }
     };
-    let msg_fn: Msg1 = o.msg_send();
-    let f = unsafe { msg_fn(lib, o.sel(c"newFunctionWithName:"), ns(c"ds4_attn")) };
-    if f.is_null() {
-        return None;
-    }
-    let new_pipe: MsgNewPipe = o.msg_send();
-    let p = unsafe { new_pipe(be.device, o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-    unsafe { void(f, be.sels.release) };
-    (!p.is_null()).then_some(p)
+    let narrow = |sg: usize| super::libcache::library(o, be.device, &super::guard::narrow_src(SRC, sg), false).ok();
+    super::guard::kernel_pipeline(o, be.device, &be.guard, lib, "ds4_attn", &narrow).ok()
 }
 
 /// Attention of `t` queries (`q` `[t, nh, 512]`, unscaled) to rows of `keys` (`[nk, 512]`): query

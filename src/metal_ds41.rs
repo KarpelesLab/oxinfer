@@ -26,7 +26,7 @@
 //! the token and looks up the engram rows the later layers need.
 
 use super::decode::{FastEnc, Fns, MvFmt, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant};
-use super::{Id, IntoInnerUnsafe, MetalBackend, Msg1, MsgNewBufLen, MsgNewPipe, MsgVoid, Sel};
+use super::{Id, MetalBackend, MsgNewBufLen, MsgVoid, Sel};
 use crate::gpu::{Backend, DeviceWeight, WeightRef};
 use crate::model::Lin;
 use std::sync::Mutex;
@@ -415,9 +415,6 @@ fn release(be: &MetalBackend, id: Id) {
 /// order), and with `emb`, the pipeline of that GGUF type's embedding rows.
 fn compile(be: &MetalBackend, emb: Option<crate::ggml::GgmlType>) -> Option<(Vec<Id>, Option<Id>)> {
     let o = &be.o;
-    let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-    let msg_str: unsafe extern "C" fn(Id, Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-    let ns = |s: &std::ffi::CStr| unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), s.as_ptr()) };
     let mut text = format!(
         "{}{}{}{SRC}",
         super::SHADER_SRC,
@@ -434,18 +431,9 @@ fn compile(be: &MetalBackend, emb: Option<crate::ggml::GgmlType>) -> Option<(Vec
             return None;
         }
     };
-    let msg_fn: Msg1 = o.msg_send();
-    let new_pipe: MsgNewPipe = o.msg_send();
     let pipe = |name: &str| -> Option<Id> {
-        let c = std::ffi::CString::new(name).ok()?;
-        let f = unsafe { msg_fn(lib, o.sel(c"newFunctionWithName:"), ns(&c)) };
-        if f.is_null() {
-            return None;
-        }
-        let mut err: Id = std::ptr::null_mut();
-        let p = unsafe { new_pipe(be.device, o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-        release(be, f);
-        (!p.is_null()).then_some(p)
+        let narrow = |sg: usize| super::libcache::library(o, be.device, &super::guard::narrow_src(&text, sg), false).ok();
+        super::guard::kernel_pipeline(o, be.device, &be.guard, lib, name, &narrow).ok()
     };
     let pipes = NAMES.iter().map(|n| pipe(n)).collect::<Option<Vec<Id>>>()?;
     let emb = match emb {
@@ -2225,7 +2213,7 @@ impl Plan {
                 },
                 3,
             );
-            e.dispatch((g.nt, 1), 1024);
+            e.dispatch((g.nt, 1), e.fit(1024, 32));
         }
         for l in from..upto {
             self.encode_layer(rec, st, l, g);
@@ -2330,7 +2318,7 @@ impl Plan {
             },
             4,
         );
-        self.d(e, P_COLL, (1, 1), 1024);
+        self.d(e, P_COLL, (1, 1), e.fit(1024, 32));
     }
 
     /// Rows of `d`: norm (with weight `w` when given) and / or the rotation by the angles at arena
@@ -2402,7 +2390,7 @@ impl Plan {
                     },
                     4,
                 );
-                self.d(&e, P_ENG, (n, 1), 1024);
+                self.d(&e, P_ENG, (n, 1), e.fit(1024, 32));
             }
             xin = o.xe;
         }
@@ -2485,7 +2473,7 @@ impl Plan {
                         },
                         4,
                     );
-                    self.d(&e, P_POOL, (1, 1), 1024);
+                    self.d(&e, P_POOL, (1, 1), e.fit(1024, 32));
                 }
             }
         }
@@ -2604,7 +2592,7 @@ impl Plan {
                     },
                     2,
                 );
-                self.d(&e, P_TOPK, (1, 1), 1024);
+                self.d(&e, P_TOPK, (1, 1), e.fit(1024, 32));
                 if let Some((_, _, bs)) = makes(j) {
                     let nb = nv(j).div_ceil(bs);
                     e.buf(sj(j).scores, j * cap4(j), 0);
@@ -2636,7 +2624,7 @@ impl Plan {
                         },
                         2,
                     );
-                    self.d(&e, P_TOPK, (1, 1), 1024);
+                    self.d(&e, P_TOPK, (1, 1), e.fit(1024, 32));
                 }
                 r.barrier("indexer");
                 let e = r.e();
@@ -2652,7 +2640,7 @@ impl Plan {
                         },
                         2,
                     );
-                    self.d(&e, P_MASK, (1, 1), 1024);
+                    self.d(&e, P_MASK, (1, 1), e.fit(1024, 32));
                 }
             }
         }
@@ -2978,7 +2966,7 @@ impl Plan {
                 e.buf(a, o.logits.t(j), 0);
                 e.buf(a, o.amax.t(j), 1);
                 e.bytes(&p, 2);
-                self.d(&e, P_AMAX, (parts, 1), 1024);
+                self.d(&e, P_AMAX, (parts, 1), e.fit(1024, 32));
             }
             r.barrier("head");
             let e = r.e();
@@ -2986,7 +2974,7 @@ impl Plan {
                 e.buf(a, o.amax.t(j), 0);
                 e.buf(a, o.tok.t(j), 1);
                 e.bytes(&p, 2);
-                self.d(&e, P_AMAXF, (1, 1), 1024);
+                self.d(&e, P_AMAXF, (1, 1), e.fit(1024, 32));
             }
         }
     }
@@ -3470,7 +3458,7 @@ mod tests {
                 .collect();
             let (sb, ob) = (k.buf(&s), k.buf(&vec![0f32; kk]));
             let p = k.buf(&[f32::from_bits(n as u32), f32::from_bits(kk as u32), 0.0, 0.0]);
-            k.run(|e| k.go(e, P_TOPK, &[sb, ob, p], (1, 1), 1024));
+            k.run(|e| k.go(e, P_TOPK, &[sb, ob, p], (1, 1), e.fit(1024, 32)));
             let got: Vec<u32> = k.read(ob, kk).iter().map(|v| v.to_bits()).collect();
             assert_eq!(got, top(&s, kk), "n {n}, k {kk}");
         }
@@ -3584,10 +3572,10 @@ mod tests {
         let (kvb, scb, plo) = (k.buf(&kv), k.buf(&sc), k.buf(&vec![0f32; d]));
         let plp = k.buf(&[f32::from_bits(d as u32), f32::from_bits(2), eps, 0.0]);
         k.run(|e| {
-            k.go(e, P_COLL, &[xb, prb, wb, ob, cp], (1, 1), 1024);
+            k.go(e, P_COLL, &[xb, prb, wb, ob, cp], (1, 1), e.fit(1024, 32));
             k.go(e, P_POST, &[xb, o1b, o2b, mb, xo, pp], (h.div_ceil(256), 1), 256);
             k.go(e, P_NR, &[rb, rob, nwb, csb, np], (3, 1), 256);
-            k.go(e, P_POOL, &[kvb, scb, nwb, plo, plp], (1, 1), 1024);
+            k.go(e, P_POOL, &[kvb, scb, nwb, plo, plp], (1, 1), e.fit(1024, 32));
         });
         let rms = |v: &[f64]| 1.0 / (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64 + eps as f64).sqrt();
         let y: Vec<f64> = (0..h).map(|i| (0..n).map(|c| pre[c] as f64 * x[c * h + i] as f64).sum()).collect();
@@ -3955,7 +3943,7 @@ mod tests {
                 e.buf(b, 0, i);
             }
             e.bytes(&ep, 4);
-            e.dispatch((n, 1), 1024);
+            e.dispatch((n, 1), e.fit(1024, 32));
         });
         // Indexer.
         let mut qr: Vec<f64> = iq.iter().map(|&v| v as f64).collect();
@@ -4088,7 +4076,7 @@ mod tests {
                 e.buf(tb, 0, 1);
                 e.buf(xb, 0, 2);
                 e.bytes(&p, 3);
-                e.dispatch((toks.len(), 1), 1024);
+                e.dispatch((toks.len(), 1), e.fit(1024, 32));
             });
             let got = k.read(xb, toks.len() * xs);
             for (i, &t) in toks.iter().enumerate() {
@@ -4136,48 +4124,54 @@ mod tests {
                 e.buf(xb, 0, 0);
                 e.buf(pb, 0, 1);
                 e.bytes(&p, 2);
-                e.dispatch((parts, 1), 1024);
+                e.dispatch((parts, 1), e.fit(1024, 32));
                 e.barrier();
                 e.pipe(k.pipes[P_AMAXF]);
                 e.buf(pb, 0, 0);
                 e.buf(ob, 0, 1);
                 e.bytes(&p, 2);
-                e.dispatch((1, 1), 1024);
+                e.dispatch((1, 1), e.fit(1024, 32));
             });
             assert_eq!(k.read(ob, 1)[0].to_bits(), crate::sampler::argmax(&v));
         }
     }
 
     /// Every pipeline takes the threadgroups the plan dispatches (a kernel whose registers cut
-    /// its threads per threadgroup below them would leave rows undone).
+    /// its threads per threadgroup below them would leave rows undone). The kernels of one
+    /// threadgroup a row work with any multiple of 32 threads and are dispatched with what
+    /// the device takes of them (`FastEnc::fit`): 32 is what they need.
+    /// (`OXINFER_METAL_MAX_THREADS=128` holds this for the paths of a device that takes
+    /// fewer.)
     #[test]
     fn pipelines_take_their_threadgroups() {
         let Some(k) = kit() else { return };
-        let max: unsafe extern "C" fn(Id, Sel) -> usize = k.be.o.msg_send();
-        let sel = k.be.o.sel(c"maxTotalThreadsPerThreadgroup");
         let threads = [
             (P_DOTS, 256),
             (P_MIX, 32),
-            (P_COLL, 1024),
+            (P_COLL, 32),
             (P_NR, 256),
-            (P_POOL, 1024),
+            (P_POOL, 32),
             (P_ATTN, 256),
             (P_COMB, 256),
             (P_POST, 256),
-            (P_ENG, 1024),
+            (P_ENG, 32),
             (P_ROUTE, 32),
             (P_IDX, 256),
             (P_BLK, 256),
-            (P_MASK, 1024),
-            (P_TOPK, 1024),
-            (P_AMAX, 1024),
-            (P_AMAXF, 1024),
-            (P_EMB_BF, 1024),
+            (P_MASK, 32),
+            (P_TOPK, 32),
+            (P_AMAX, 32),
+            (P_AMAXF, 32),
+            (P_EMB_BF, 32),
         ];
         assert_eq!(threads.len(), NAMES.len());
         for (p, t) in threads {
-            let m = unsafe { max(k.pipes[p], sel) };
-            assert!(m >= t, "{}: at most {m} threads a threadgroup, dispatched with {t}", NAMES[p]);
+            // (A kernel that computes the same in smaller threadgroups is dispatched in them,
+            // and one compiled for fewer SIMD-groups reports the 256 it stands for:
+            // `metal_guard.rs`.)
+            let m = k.be.max_threads(k.pipes[p]);
+            let fits = super::super::guard::fitted(super::super::guard::kind_of(NAMES[p]), (1, 1, 1), t, m, true).is_some();
+            assert!(fits, "{}: at most {m} threads a threadgroup, dispatched with {t}", NAMES[p]);
         }
     }
 }

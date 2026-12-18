@@ -1,23 +1,32 @@
 //! The Metal kernel libraries, compiled once per machine.
 //!
-//! The backend's library is 2458 kernels in one source of 0.8 MB, and Metal's compiler takes
-//! 13.4 s for it on an M3 Ultra (10.3 s of them for the matrix-vector kernels of each weight
-//! format); Inkling-2's own library takes 4.4 s. macOS keeps compiled libraries in a cache of
-//! its own, shared by every program without a bundle and rotated by size, so a start found
-//! its library there (19 ms) or did not (13.4 s) by what else had been compiled since.
+//! The backend's kernels are 2458 in 0.8 MB of source, and Metal's compiler takes 13.4 s for
+//! them as one library on an M3 Ultra (10.3 s of them for the matrix-vector kernels of each
+//! weight format); Inkling-2's own library takes 4.4 s. macOS keeps compiled libraries in a
+//! cache of its own, shared by every program without a bundle and rotated by size, so a
+//! start found its library there (19 ms) or did not (13.4 s) by what else had been compiled
+//! since.
 //!
 //! [`library`] keeps each library in oxinfer's kernel cache instead (`$OXINFER_KERNEL_CACHE`,
 //! default `~/.cache/oxinfer/kernels`, `0` turns it off: the directory of the CUDA modules),
 //! as `metal-<key>.lib`: the library as Metal serializes it, under a header of ours. The key
 //! is a hash of the source, the language version, the system's build and the GPU's name, so
 //! another build of oxinfer, a system update or another GPU compiles again and leaves the
-//! old file to be pruned (the 16 most recently used stay).
+//! old file to be pruned (the 96 most recently used stay: a library a weight format, see
+//! below, and one more for each on a GPU that takes fewer threads a threadgroup).
 //!
 //! The same code: a library read back has the function hashes of the one compiled, in the
-//! same order (checked on an M3 Ultra, macOS 27.2), where compiling the kernels as several
-//! libraries does not (115 of the first 225 kernels get another hash when the others are
-//! left out of the source), which is why the library is kept whole rather than split by
-//! family or compiled in parts side by side.
+//! same order (checked on an M3 Ultra, macOS 27.2). Compiling the kernels as several
+//! libraries does not keep the hashes (115 of the first 225 kernels get another hash when
+//! the others are left out of the source), so a split that goes by the model would make a
+//! kernel's code depend on what else was loaded. The split that is made is fixed instead:
+//! the backend's library without the per-format matrix-vector kernels
+//! ([`without_kernels`]), and one library a weight format with all of that format's
+//! kernels, compiled the first time a kernel of the format is asked for. Each of them is
+//! always the same source, whole, so the same code on every start whatever the model; and
+//! what they compute was held against the one library's by results, not by hashes
+//! (docs/platforms.md, "A start that takes 13 s more on a Mac").
+//! `OXINFER_METAL_LIBRARIES=one` compiles the one library as before.
 //!
 //! A file is written under a temporary name and renamed; it is used only when its header
 //! names this key, its length and checksum hold, Metal loads it and it has the count of
@@ -35,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAGIC: &[u8; 8] = b"OXMTLIB1";
 const HEADER: usize = 8 + 16 + 8 + 8 + 8;
 /// The files kept: the most recently used ones.
-const KEEP: usize = 16;
+const KEEP: usize = 96;
 
 /// The kernel cache: `$OXINFER_KERNEL_CACHE` (`0`: none), else `~/.cache/oxinfer/kernels`
 /// (on iOS in the app's Library/Caches); in the library's tests `oxinfer-test-kernels` under
@@ -211,6 +220,78 @@ fn touch(path: &Path) {
     }
 }
 
+/// Whether `code` (a line outside any braces, comments removed) is only instantiations of
+/// kernel macros: `ATTN(2, 1) ATTN(2, 2)`, `GEMM(gemm_F32, F32W2, MK_GG(F32W2)) GG(F16)`.
+fn only_macro_calls(code: &str) -> bool {
+    let mut rest = code.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let name = rest.len()
+            - rest
+                .trim_start_matches(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                .len();
+        if name == 0 || !rest.as_bytes()[0].is_ascii_uppercase() || !rest[name..].starts_with('(') {
+            return false;
+        }
+        // (The call's closing parenthesis: its arguments may hold calls of their own.)
+        let mut open = 0usize;
+        let Some(close) = rest[name..].find(|c: char| {
+            match c {
+                '(' => open += 1,
+                ')' => open -= 1,
+                _ => {}
+            }
+            open == 0
+        }) else {
+            return false;
+        };
+        rest = rest[name + close + 1..].trim_start().trim_start_matches(';').trim_start();
+    }
+    true
+}
+
+/// `src` without its kernels: the definitions `kernel void name(...) { ... }` at the top
+/// level and the lines that only instantiate kernel macros go; the types, functions,
+/// templates, macros and pragmas stay, in their order. What a library of a weight format's
+/// matvec kernels is compiled after: they need the templates of the decode source, not its
+/// 550 kernels (which were 2 s of each such library's 2.2 to 2.8 s).
+pub(crate) fn without_kernels(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let (mut depth, mut directive, mut skipping, mut body) = (0i32, false, false, false);
+    for line in src.lines() {
+        let t = line.trim();
+        if directive || t.starts_with('#') {
+            // (A preprocessor directive and the lines it continues on: kept as they are.)
+            directive = t.ends_with('\\');
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or("");
+        if !skipping && depth == 0 {
+            if t.starts_with("kernel ") {
+                (skipping, body) = (true, false);
+            } else if only_macro_calls(code) {
+                continue;
+            }
+        }
+        let (open, close) = (code.matches('{').count() as i32, code.matches('}').count() as i32);
+        depth += open - close;
+        if skipping {
+            body |= open > 0;
+            if body && depth == 0 {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// The Objective-C calls of this file.
 struct Rt<'a> {
     o: &'a Objc,
@@ -326,6 +407,12 @@ impl Rt<'_> {
 /// The library of `src` for `device` (Metal 4's language when `metal4`): from the kernel
 /// cache where it is there, else compiled and stored. The error is the compiler's.
 pub(crate) fn library(o: &Objc, device: Id, src: &str, metal4: bool) -> Result<Id, String> {
+    // `OXINFER_METAL_SALT=text`: a comment at the end of every source, so that neither this
+    // cache nor macOS's has the library (to time the compiler: the code is the same).
+    if let Some(salt) = std::env::var("OXINFER_METAL_SALT").ok().filter(|s| !s.contains('\n')) {
+        let salted = format!("{src}\n// {salt}\n");
+        return library_in(dir().as_deref(), o, device, &salted, metal4).map(|(lib, _)| lib);
+    }
     library_in(dir().as_deref(), o, device, src, metal4).map(|(lib, _)| lib)
 }
 
@@ -448,6 +535,46 @@ fn cached(rt: &Rt, dir: Option<&Path>, src: &str, metal4: bool) -> Result<(Id, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_without_its_kernels_keeps_everything_else() {
+        let src = "#include <metal_stdlib>\n\
+                   struct P { uint n; };\n\
+                   inline float f(float a) { return a * 2.f; } // not a kernel {\n\
+                   #define K(N, D) \\\n\
+                   kernel void N(device float* x [[buffer(0)]]) { \\\n\
+                       x[0] = D; }\n\
+                   kernel void one(device float* x [[buffer(0)]],\n\
+                                   uint i [[thread_position_in_grid]]) {\n\
+                       if (i < 4) { x[i] = f(x[i]); }\n\
+                   }\n\
+                   K(two, 2) K(three, 3)\n\
+                   #pragma clang fp reassociate(off)\n\
+                   template <typename T> inline T g(T a) {\n\
+                       return a;\n\
+                   }\n\
+                   static const float TABLE[2] = { 1.f, 2.f };\n";
+        let got = without_kernels(src);
+        assert!(!got.contains("kernel void one") && !got.contains("K(two, 2)"), "{got}");
+        for kept in [
+            "#include <metal_stdlib>",
+            "struct P { uint n; };",
+            "inline float f(float a)",
+            "#define K(N, D)",
+            "kernel void N(device float* x [[buffer(0)]]) {",
+            "x[0] = D; }",
+            "#pragma clang fp reassociate(off)",
+            "template <typename T> inline T g(T a) {",
+            "return a;",
+            "static const float TABLE[2] = { 1.f, 2.f };",
+        ] {
+            assert!(got.contains(kept), "{kept} is gone:\n{got}");
+        }
+        assert_eq!(got.lines().count(), src.lines().count() - 5);
+        assert!(only_macro_calls("ATTN(2, 1) ATTN_H(16, 4);"));
+        assert!(only_macro_calls("GEMM(gemm_F32, F32W2, MK_GG(F32W2)) GG(F16)"));
+        assert!(!only_macro_calls("float x = F(1);") && !only_macro_calls("F(G(1)") && !only_macro_calls("f(1)"));
+    }
 
     const SRC: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
         kernel void twice(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] *= 2.0f; }\n\

@@ -25,7 +25,7 @@
 //! the iOS Simulator, copied up and back).
 
 use super::decode::{FastEnc, Fns};
-use super::{Id, IntoInnerUnsafe, MetalBackend, Msg0, Msg1, MsgNewBufLen, MsgNewLib, MsgNewPipe, MsgU, MsgVoid};
+use super::{Id, IntoInnerUnsafe, MetalBackend, Msg0, MsgNewBufLen, MsgNewLib, MsgU, MsgVoid};
 use crate::ggml::GgmlType;
 use crate::gpu::WeightRef;
 use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
@@ -70,38 +70,33 @@ fn compile(be: &MetalBackend) -> Option<Pipes> {
     let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
     let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
     let msg0: Msg0 = o.msg_send();
-    let void: MsgVoid = o.msg_send();
     let ns = |s: &std::ffi::CStr| unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), s.as_ptr()) };
-    let src = std::ffi::CString::new(SRC).ok()?;
     let new_lib: MsgNewLib = o.msg_send();
-    let mut err: Id = std::ptr::null_mut();
-    let lib = unsafe {
-        new_lib(
-            be.device,
-            o.sel(c"newLibraryWithSource:options:error:"),
-            ns(&src),
-            std::ptr::null_mut(),
-            &mut err,
-        )
-    };
-    if lib.is_null() {
-        if !err.is_null() {
-            let text = unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) };
-            eprintln!("[LookAtMyQuant metal kernels: {text}]");
-        }
-        return None;
-    }
-    let msg_fn: Msg1 = o.msg_send();
-    let new_pipe: MsgNewPipe = o.msg_send();
-    let pipe = |name: &std::ffi::CStr| -> Option<Id> {
-        let f = unsafe { msg_fn(lib, o.sel(c"newFunctionWithName:"), ns(name)) };
-        if f.is_null() {
+    let make = |text: &str| -> Option<Id> {
+        let src = std::ffi::CString::new(text).ok()?;
+        let mut err: Id = std::ptr::null_mut();
+        let lib = unsafe {
+            new_lib(
+                be.device,
+                o.sel(c"newLibraryWithSource:options:error:"),
+                ns(&src),
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        if lib.is_null() {
+            if !err.is_null() {
+                let text = unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) };
+                eprintln!("[LookAtMyQuant metal kernels: {text}]");
+            }
             return None;
         }
-        let mut err: Id = std::ptr::null_mut();
-        let p = unsafe { new_pipe(be.device, o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-        unsafe { void(f, be.sels.release) };
-        (!p.is_null()).then_some(p)
+        Some(lib)
+    };
+    let lib = make(SRC)?;
+    let pipe = |name: &std::ffi::CStr| -> Option<Id> {
+        let narrow = |sg: usize| make(&super::guard::narrow_src(SRC, sg));
+        super::guard::kernel_pipeline(o, be.device, &be.guard, lib, &name.to_string_lossy(), &narrow).ok()
     };
     Some(Pipes {
         mv: pipe(c"lq_mv")?,
@@ -385,7 +380,7 @@ fn encode_experts(
         e.buf(b.arena, xr, 1);
         e.buf(b.consts, signs, 2);
         wv(&[h as u32, h as u32, 1, (1.0 / (h as f32).sqrt()).to_bits()], 3);
-        e.dispatch((1, 1), (h / 2).min(1024));
+        e.dispatch((1, 1), e.fit((h / 2).min(1024), 32));
         e.barrier();
     }
     if nv {
@@ -411,7 +406,7 @@ fn encode_experts(
     e.buf(b.arena, gbuf, 1);
     e.buf(b.arena, abuf, 2);
     wv(&pr(mi, 2 * mi), 3);
-    e.dispatch((k, 1), mi.min(1024));
+    e.dispatch((k, 1), e.fit(mi.min(1024), 32));
     e.barrier();
     e.pipe(pp.xdn);
     e.buf(b.arena, xtab, 0);
@@ -425,14 +420,14 @@ fn encode_experts(
     e.buf(b.arena, xtab, 0);
     e.buf(b.arena, dbuf, 1);
     wv(&pr(h, mi), 2);
-    e.dispatch((k, 1), (h / 2).min(1024));
+    e.dispatch((k, 1), e.fit((h / 2).min(1024), 32));
     e.barrier();
     e.pipe(pp.xsum);
     e.buf(b.arena, xtab, 0);
     e.buf(b.arena, dbuf, 1);
     e.buf(b.arena, y, 2);
     wv(&pr(h, mi), 3);
-    e.dispatch((h.div_ceil(256), 1), 256);
+    e.dispatch_flat(h, 1, 256);
     e.barrier();
 }
 
@@ -1416,13 +1411,13 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 None,
             )
             .ok_or("the next layer's router")?;
-            let topk = named("dec_topk")?;
+            let (topk, threads) = be.topk_kernel("dec_topk", nx.n).ok_or("the router's top-k kernel")?;
             ops.push(LOp::D {
                 pipe: topk,
                 bufs: vec![(B::A(plog), 0), (B::A(ps), 1), (B::A(plog), 3)],
                 words: vec![(vec![nx.n as u32, *k as u32, 0, 0], 2)],
                 grid: (1, 1),
-                threads: nx.n.next_multiple_of(32),
+                threads,
             });
             ops.push(LOp::RouteDone);
             let n = ops.len();
@@ -2638,12 +2633,26 @@ fn lower(
                     None,
                 )?;
             }
+            // (A logit a thread, or up to 8 where the device takes fewer threads of it:
+            // `MetalBackend::topk_kernel`.)
+            let want = n_exp.next_multiple_of(32);
+            let (topk, threads) = match p("dec_topk")? {
+                wide if max_threads(wide) >= want => (wide, want),
+                _ => {
+                    let small = p("dec_topk_s")?;
+                    let t = super::guard::fit(want, 32, max_threads(small));
+                    if max_threads(small) < t || *n_exp > 8 * t {
+                        return None;
+                    }
+                    (small, t)
+                }
+            };
             ops.push(LOp::D {
-                pipe: p("dec_topk")?,
+                pipe: topk,
                 bufs: vec![(a(*logits), 0), (a(*sel), 1), (a(*logits), 3)],
                 words: vec![(vec![*n_exp as u32, *k as u32, 0, 0], 2)],
                 grid: (1, 1),
-                threads: n_exp.next_multiple_of(32),
+                threads,
             });
             ops.push(LOp::RouteDone);
         }
@@ -2929,13 +2938,13 @@ impl LamqPlan {
                 e.buf(self.arena, *scores, 3);
                 wv(&p, 4);
                 e.bytes_slice(&cs[*c0..*c0 + 2 * p[2] as usize], 5);
-                e.dispatch((nb.div_ceil(256), 1), 256);
+                e.dispatch_flat(nb, 1, 256);
                 e.barrier();
                 e.pipe(*topk);
                 e.buf(self.arena, *scores, 0);
                 e.buf(self.arena, *sel, 1);
                 wv(&[nb as u32, *top as u32, *r as u32, pos as u32], 2);
-                e.dispatch((1, 1), 1024);
+                e.dispatch((1, 1), e.fit(1024, 32));
             }
             LOp::Attn {
                 plain,
@@ -2995,7 +3004,7 @@ impl LamqPlan {
                     e.buf(self.arena, gb, 2);
                     wv(&ap, 3);
                     wv(&[*hd as u32], 4);
-                    e.dispatch((*nh, 1), 256);
+                    e.dispatch((*nh, 1), e.fit(256, 32));
                 }
             }
             LOp::Barrier => e.barrier(),
@@ -3663,7 +3672,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
                 e.buf(arena, xro, 1);
                 e.buf(core.consts, lx.signs, 2);
                 wv(&e, &[(t * h) as u32, h as u32, 2, (1.0 / (h as f32).sqrt()).to_bits()], 3);
-                e.dispatch((t, 1), (h / 2).min(1024));
+                e.dispatch((t, 1), e.fit((h / 2).min(1024), 32));
                 e.barrier();
             }
             e.pipe(pipes.pgemm);
@@ -3681,7 +3690,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             e.buf(arena, go, 1);
             e.buf(arena, ao, 2);
             wv(&e, &pr(mi, 2 * mi), 3);
-            e.dispatch((np, 1), mi.min(1024));
+            e.dispatch((np, 1), e.fit(mi.min(1024), 32));
             e.barrier();
             e.pipe(pipes.pgemm);
             e.buf(arena, xdo, 0);
@@ -3697,14 +3706,14 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             e.buf(arena, xdo, 0);
             e.buf(arena, dout, 1);
             wv(&e, &pr(h, mi), 2);
-            e.dispatch((np, 1), (h / 2).min(1024));
+            e.dispatch((np, 1), e.fit((h / 2).min(1024), 32));
             e.barrier();
             e.pipe(pipes.pcomb);
             e.buf(arena, dout, 0);
             e.buf(arena, yo, 1);
             e.buf(arena, tpo, 2);
             wv(&e, &[h as u32, k as u32, 0, 0], 3);
-            e.dispatch((h.div_ceil(256), t), 256);
+            e.dispatch_flat(h, t, 256);
             (f.void)(enc, f.s_end);
             (f.void)(cb, f.s_commit);
             (f.void)(cb, f.s_wait);
@@ -4252,7 +4261,7 @@ mod tests {
                             std::slice::from_raw_parts([2048u32 * tgs as u32, 2048, 0, 0x3d000000].as_ptr() as *const f32, 4),
                             3,
                         );
-                        e.dispatch((tgs, 1), 1024);
+                        e.dispatch((tgs, 1), e.fit(1024, 32));
                         if barrier {
                             e.barrier();
                         }

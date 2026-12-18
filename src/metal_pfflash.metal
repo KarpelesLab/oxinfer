@@ -205,4 +205,9 @@ kernel void pffs_##HD(device const float* q [[buffer(0)]], device const float* k
                       ushort lane [[thread_index_in_simdgroup]]) { \
     threadgroup float sb[2 * QG * NS * 64]; \
     pffs_body<HD, NS, QG>(q, kc, vc, out, gate, a, tg, sg, lane, sb); }
-PFFS_INST(256, 2, 4) PFFS_INST(512, 4, 2)
+// (OX_SG SIMD-groups a threadgroup: 8, or fewer where a device takes fewer threads.)
+#if OX_SG >= 4
+PFFS_INST(256, 2, OX_SG / 2) PFFS_INST(512, 4, OX_SG / 4)
+#elif OX_SG == 2
+PFFS_INST(256, 2, 1)
+#endif

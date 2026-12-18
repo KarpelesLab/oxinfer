@@ -32,11 +32,71 @@ struct IMixP { uint h; uint ns; uint norm; uint x; uint q; uint out; uint out_qs
 // to 3 (h <= 3072), keep their x and states in registers from the first pass to the output.)
 template <uint NSM>
 inline void ink_mix_body(device float* a, device const float* c, constant IMixP& p, uint qi, uint ti, uint tid, uint sg, uint lane,
-                         threadgroup float* red) {
+                         threadgroup float* red, uint threads) {
     constexpr uint nt = 1024;
     uint h = p.h, ns = p.ns;
     device const float* x = a + p.x + (ulong)ti * h;
     device const float* q = c + p.q + (ulong)qi * h;
+    if (threads != nt) {
+        // A device that takes fewer threads of this kernel: `threads` of them (a multiple of
+        // 32), the values read from memory where the 1024 hold theirs in registers, the sums
+        // over the SIMD-groups taken one after the other (another order: within rounding).
+        uint nsg = threads / 32;
+        float d[NSM + 2];
+        for (uint j = 0; j < NSM + 2; j++) d[j] = 0.f;
+        for (uint i = tid; i < h; i += threads) {
+            float xv = x[i], qv = q[i];
+            for (uint j = 0; j < NSM; j++)
+                if (j < ns) d[j] = fma(qv, a[p.s[j] + (ulong)ti * h + i], d[j]);
+            d[NSM] = fma(qv, xv, d[NSM]);
+            d[NSM + 1] = fma(xv, xv, d[NSM + 1]);
+        }
+        for (uint j = 0; j < NSM + 2; j++) {
+            float v = simd_sum(d[j]);
+            if (lane == 0) red[64 + sg * 18 + j] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < NSM + 2) {
+            float t = 0.f;
+            for (uint s = 0; s < nsg; s++) t += red[64 + s * 18 + tid];
+            red[tid] = t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float r = rsqrt(red[NSM + 1] / float(h) + p.mix_eps);
+        float sc[NSM + 1];
+        float m = -INFINITY;
+        for (uint j = 0; j <= NSM; j++) {
+            sc[j] = j == NSM ? red[NSM] * r * p.scale : (j < ns ? red[j] * p.scale : -INFINITY);
+            m = max(m, sc[j]);
+        }
+        float l = 0.f;
+        for (uint j = 0; j <= NSM; j++) { sc[j] = sc[j] == -INFINITY ? 0.f : exp(sc[j] - m); l += sc[j]; }
+        for (uint j = 0; j <= NSM; j++) sc[j] /= l;
+        device float* out = a + p.out + (ulong)qi * p.out_qs + (ulong)ti * h;
+        // (Every state and x of a channel are read before its output is written: in place as
+        // the registers' path.)
+        float oss = 0.f;
+        for (uint i = tid; i < h; i += threads) {
+            float v = sc[NSM] * (x[i] * r);
+            for (uint j = 0; j < NSM; j++) if (j < ns) v += sc[j] * a[p.s[j] + (ulong)ti * h + i];
+            out[i] = v;
+            oss += v * v;
+        }
+        if (p.norm == 0 && p.cat == 0) return;
+        oss = simd_sum(oss);
+        if (lane == 0) red[32 + sg] = oss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.f;
+        for (uint s = 0; s < nsg; s++) tot += red[32 + s];
+        float rn = rsqrt(tot / float(h) + p.eps);
+        uint copies = p.cat == 0 ? 0 : (qi == p.cat_last ? p.cat_n : 1);
+        for (uint i = tid; i < h; i += threads) {
+            float v = out[i];
+            for (uint cc = 0; cc < copies; cc++) a[p.cat + (ulong)(qi + cc) * p.cat_qs + (ulong)ti * p.cat_ts + i] = v * rn;
+            if (p.norm != 0) out[i] = v * rn * c[p.nw + (ulong)qi * h + i];
+        }
+        return;
+    }
     // j < ns: q . state j; NSM: q . x; NSM + 1: x . x (sums over the threadgroup in `red` from 64:
     // 32 SIMD-groups x 18).
     float d[NSM + 2];
@@ -103,21 +163,24 @@ inline void ink_mix_body(device float* a, device const float* c, constant IMixP&
 }
 kernel void ink_mix(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IMixP& p [[buffer(2)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                    uint2 nt2 [[threads_per_threadgroup]]) {
     threadgroup float red[64 + 32 * 18];
-    ink_mix_body<16>(a, c, p, tg.x, tg.y, tid, sg, lane, red);
+    ink_mix_body<16>(a, c, p, tg.x, tg.y, tid, sg, lane, red, nt2.x);
 }
 kernel void ink_mix5(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IMixP& p [[buffer(2)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint2 nt2 [[threads_per_threadgroup]]) {
     threadgroup float red[64 + 32 * 18];
-    ink_mix_body<5>(a, c, p, tg.x, tg.y, tid, sg, lane, red);
+    ink_mix_body<5>(a, c, p, tg.x, tg.y, tid, sg, lane, red, nt2.x);
 }
 kernel void ink_mix8(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IMixP& p [[buffer(2)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint2 nt2 [[threads_per_threadgroup]]) {
     threadgroup float red[64 + 32 * 18];
-    ink_mix_body<8>(a, c, p, tg.x, tg.y, tid, sg, lane, red);
+    ink_mix_body<8>(a, c, p, tg.x, tg.y, tid, sg, lane, red, nt2.x);
 }
 
 // ---- RMS norm of rows (grid x: token): `out = x * rsqrt(mean(x^2) + eps) (* w)`; rows `xs` /
@@ -154,15 +217,17 @@ kernel void ink_gmix(device float* a [[buffer(0)]], constant IGmP& p [[buffer(1)
     a[p.out + o] = (1.f - precise::tanh(a[p.f + o])) * x + precise::tanh(a[p.g + o]) * m;
 }
 
-// The same and the RMS norm of the result with the weights at `w` into `nout` (one threadgroup of
-// 1024 per token).
+// The same and the RMS norm of the result with the weights at `w` into `nout` (one threadgroup
+// per token, of 1024 threads or of the multiple of 32 the device takes: the norm's sum is then
+// taken in another order).
 struct IGnP { uint h; uint x; uint m; uint f; uint g; uint nout; uint w; float eps; };
 kernel void ink_gmix_norm(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IGnP& p [[buffer(2)]],
                           uint ti [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[32];
     float ss = 0.f;
-    for (uint i = tid; i < p.h; i += 1024) {
+    for (uint i = tid; i < p.h; i += nt) {
         ulong o = (ulong)ti * p.h + i;
         float v = (1.f - precise::tanh(a[p.f + o])) * a[p.x + o] + precise::tanh(a[p.g + o]) * a[p.m + o];
         a[p.nout + o] = v;
@@ -172,9 +237,9 @@ kernel void ink_gmix_norm(device float* a [[buffer(0)]], device const float* c [
     if (lane == 0) red[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.f;
-    for (uint g = 0; g < 32; g++) tot += red[g];
+    for (uint g = 0; g < nt / 32; g++) tot += red[g];
     float r = rsqrt(tot / float(p.h) + p.eps);
-    for (uint i = tid; i < p.h; i += 1024) {
+    for (uint i = tid; i < p.h; i += nt) {
         ulong o = (ulong)ti * p.h + i;
         a[p.nout + o] = a[p.nout + o] * r * c[p.w + i];
     }
@@ -200,6 +265,7 @@ kernel void ink_gfg(device float* a [[buffer(0)]], device const uchar* fw [[buff
                     constant IGfP& p [[buffer(3)]], device const float* c [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[8];
+#if OX_SG == 8
     uint row = tg.x * 64 + sg * 8 + lane / 4, part = lane % 4, ti = tg.y;
     uint r = min(row, p.h - 1), per = p.rank / 4;
     device const float* d = a + p.d + (ulong)ti * p.rank + part * per;
@@ -231,6 +297,46 @@ kernel void ink_gfg(device float* a [[buffer(0)]], device const uchar* fw [[buff
         for (uint i = 0; i < 8; i++) t += red[i];
         a[p.ss + (ulong)ti * 64 + tg.x] = t;
     }
+#else
+    // (Fewer SIMD-groups a threadgroup: the same 64 rows in 8 / OX_SG passes, pass k's
+    // SIMD-group sg doing what SIMD-group k OX_SG + sg does above, so the same sums.)
+    uint ti = tg.y;
+    for (uint ps = 0; ps < 8 / OX_SG; ps++) {
+        uint vsg = ps * OX_SG + sg;
+        uint row = tg.x * 64 + vsg * 8 + lane / 4, part = lane % 4;
+        uint r = min(row, p.h - 1), per = p.rank / 4;
+        device const float* d = a + p.d + (ulong)ti * p.rank + part * per;
+        ulong w0 = (ulong)r * p.rank + part * per;
+        float f = 0.f, g = 0.f;
+        for (uint i = 0; i < per; i += 4) {
+            float4 dv = float4(*((device const packed_float4*)(d + i)));
+            float4 fv = gf_w(fw, p.bf, w0 + i), gv = gf_w(gw, p.bf, w0 + i);
+            f = fma(fv.x, dv.x, f); f = fma(fv.y, dv.y, f); f = fma(fv.z, dv.z, f); f = fma(fv.w, dv.w, f);
+            g = fma(gv.x, dv.x, g); g = fma(gv.y, dv.y, g); g = fma(gv.z, dv.z, g); g = fma(gv.w, dv.w, g);
+        }
+        f += simd_shuffle_xor(f, 1);
+        f += simd_shuffle_xor(f, 2);
+        g += simd_shuffle_xor(g, 1);
+        g += simd_shuffle_xor(g, 2);
+        bool mine = part == 0 && row < p.h;
+        ulong o = (ulong)ti * p.h + row;
+        float v = mine ? (1.f - precise::tanh(f)) * a[p.x + o] + precise::tanh(g) * a[p.m + o] : 0.f;
+        if (p.ss == 0) {
+            if (mine) a[p.out + o] = v;
+            continue;
+        }
+        if (mine) a[p.out + o] = v * c[p.w + row];
+        float s2 = simd_sum(v * v);
+        if (lane == 0) red[vsg] = s2;
+    }
+    if (p.ss == 0) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane == 0) {
+        float t = 0.f;
+        for (uint i = 0; i < 8; i++) t += red[i];
+        a[p.ss + (ulong)ti * 64 + tg.x] = t;
+    }
+#endif
 }
 // The RMS norm's factor of a row whose sums of squares `ink_gfg` left in `np` (<= 64) partials at
 // `ss`, in a SIMD-group (all lanes get it; the same sum in every kernel).
@@ -429,13 +535,13 @@ inline void ink_attn_body(device float* a, device const float* c, constant IAP& 
     if (split >= ns) return;
     uint j0 = lo + split * chunk, j1 = min(hi, j0 + chunk);
     uint h0 = g * G, pp = p.pos + ti;
-    for (uint i = tid; i < G * HD; i += 256) qs[i] = a[p.q + (ulong)ti * p.nh * HD + h0 * HD + i] * p.scale;
+    for (uint i = tid; i < G * HD; i += OX_NT) qs[i] = a[p.q + (ulong)ti * p.nh * HD + h0 * HD + i] * p.scale;
     // The bias of the distances this slice covers: pp - j for j in j0..j1, below the extent.
     uint dmin = pp + 1 - j1, dmax = pp - j0;
     uint nb = dmin < p.extent ? min(dmax + 1, p.extent) - dmin : 0;
     // (Item i: head i / nb, distance dmin + i % nb; the threads on the items there are rather than
     // on G * 1024 slots, most of them past the distances of a short range.)
-    for (uint i = tid; i < G * nb; i += 256) {
+    for (uint i = tid; i < G * nb; i += OX_NT) {
         uint gg = i / nb, k = i % nb;
         float b = 0.f;
         device const float* rq = a + p.r + ((ulong)ti * p.nh + h0 + gg) * p.dr;
@@ -452,8 +558,8 @@ inline void ink_attn_body(device float* a, device const float* c, constant IAP& 
     ulong koff = (ulong)g * HD;
     // (Keys interleaved over the SIMD-groups, SIMD-group sg taking keys j0 + sg + 8 k, so that a
     // short range keeps all of them busy.)
-    for (uint base = j0 + sg; base < j1; base += 8 * 32) {
-        uint j = base + 8 * lane;
+    for (uint base = j0 + sg; base < j1; base += OX_SG * 32) {
+        uint j = base + OX_SG * lane;
         float s[G];
         for (int gg = 0; gg < G; gg++) s[gg] = -INFINITY;
         if (j < j1) {
@@ -490,12 +596,12 @@ inline void ink_attn_body(device float* a, device const float* c, constant IAP& 
             for (int d = 0; d < D; d++) o[gg][d] *= al;
             m[gg] = mn;
         }
-        uint nbk = min(32u, (j1 - base + 7) / 8);
+        uint nbk = min(32u, (j1 - base + OX_SG - 1) / OX_SG);
         // (The values of 8 keys loaded together, then accumulated in key order.)
         for (uint t0 = 0; t0 < nbk; t0 += 8) {
             float v8[8][D];
             for (uint u = 0; u < 8; u++) {
-                uint jj = min(base + 8 * (t0 + u), j1 - 1);
+                uint jj = min(base + OX_SG * (t0 + u), j1 - 1);
                 ulong row = INK_ROW(jj) * p.kw + koff + lane * D;
                 device const uchar* vcb = INK_VB(jj);
                 device const float* vsb = INK_VS(jj);
@@ -518,13 +624,13 @@ inline void ink_attn_body(device float* a, device const float* c, constant IAP& 
         for (int d = 0; d < D; d++) so[sg * HD + lane * D + d] = o[gg][d];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float M = sm[0];
-        for (uint s2 = 1; s2 < 8; s2++) M = max(M, sm[s2]);
+        for (uint s2 = 1; s2 < OX_SG; s2++) M = max(M, sm[s2]);
         float L = 0.f;
-        for (uint s2 = 0; s2 < 8; s2++) L += sm[s2] == -INFINITY ? 0.f : sm[8 + s2] * exp(sm[s2] - M);
+        for (uint s2 = 0; s2 < OX_SG; s2++) L += sm[s2] == -INFINITY ? 0.f : sm[8 + s2] * exp(sm[s2] - M);
         device float* pr = a + p.part + (((ulong)ti * p.nh + hh) * p.maxsplit + split) * (HD + 2);
-        for (uint i = tid; i < HD; i += 256) {
+        for (uint i = tid; i < HD; i += OX_NT) {
             float acc = 0.f;
-            for (uint s2 = 0; s2 < 8; s2++) if (sm[s2] != -INFINITY) acc += so[s2 * HD + i] * exp(sm[s2] - M);
+            for (uint s2 = 0; s2 < OX_SG; s2++) if (sm[s2] != -INFINITY) acc += so[s2 * HD + i] * exp(sm[s2] - M);
             pr[i] = acc;
         }
         if (tid == 0) { pr[HD] = M; pr[HD + 1] = L; }
@@ -564,13 +670,13 @@ template <int D, int G>
 inline void ink_attv_fin(device float* a, constant IAP& p, uint ns, uint split, uint ti, uint h0, uint tid, threadgroup float* sm,
                          threadgroup float* so, thread const float* gpre, thread const float* spre) {
     constexpr uint HD = D * 32;
-    for (uint i = tid, k = 0; i < G * HD; i += 256, k++) {
+    for (uint i = tid, k = 0; i < G * HD; i += OX_NT, k++) {
         uint gg = i / HD, d = i % HD;
         threadgroup const float* smg = sm + gg * 16;
         float M = smg[0];
-        for (uint s2 = 1; s2 < 8; s2++) M = max(M, smg[s2]);
+        for (uint s2 = 1; s2 < OX_SG; s2++) M = max(M, smg[s2]);
         float L = 0.f, acc = 0.f;
-        for (uint s2 = 0; s2 < 8; s2++) {
+        for (uint s2 = 0; s2 < OX_SG; s2++) {
             if (smg[s2] == -INFINITY) continue;
             float f = exp(smg[s2] - M);
             L += smg[8 + s2] * f;
@@ -614,7 +720,7 @@ inline void ink_attv_fin(device float* a, constant IAP& p, uint ns, uint split, 
     threadgroup float* wl = so + G * 64;        // [G][64] sums
     threadgroup float* wh = so + 2 * G * 64;    // [G] the sums L
     INK_COH device const float* ph0 = (INK_COH device const float*)(a + p.part + ((ulong)ti * p.nh + h0) * p.maxsplit * (HD + 2));
-    for (uint i = tid; i < G * ns; i += 256) {
+    for (uint i = tid; i < G * ns; i += OX_NT) {
         uint gg = i / ns, s2 = i % ns;
         INK_COH device const float* q = ph0 + ((ulong)gg * p.maxsplit + s2) * (HD + 2);
         wm[gg * 64 + s2] = q[HD];
@@ -635,7 +741,7 @@ inline void ink_attv_fin(device float* a, constant IAP& p, uint ns, uint split, 
         wh[tid] = L;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < G * HD; i += 256) {
+    for (uint i = tid; i < G * HD; i += OX_NT) {
         uint gg = i / HD, d = i % HD;
         INK_COH device const float* q = ph0 + (ulong)gg * p.maxsplit * (HD + 2) + d;
         ulong o = (ulong)ti * p.nh * HD + (h0 + gg) * HD + d;
@@ -666,9 +772,9 @@ inline void ink_attv_body(device float* a, device const float* c, constant IAP& 
     uint j0 = lo + split * chunk, j1 = min(hi, j0 + chunk);
     uint h0 = g * G, pp = p.pos + ti;
     // (The heads' output gates and sinks, needed at the end, loaded first.)
-    float gpre[(G * HD + 255) / 256], spre[G];
-    for (uint k = 0; k < (G * HD + 255) / 256; k++) {
-        uint i = tid + 256 * k;
+    float gpre[(G * HD + OX_NT - 1) / OX_NT], spre[G];
+    for (uint k = 0; k < (G * HD + OX_NT - 1) / OX_NT; k++) {
+        uint i = tid + OX_NT * k;
         gpre[k] = p.fin != 0 && i < G * HD ? a[p.gate + (ulong)ti * p.nh * HD + h0 * HD + i] : 0.f;
     }
     for (int gg = 0; gg < G; gg++) spre[gg] = p.fin != 0 ? a[p.sink + (ulong)ti * p.nh + h0 + gg] : 0.f;
@@ -687,15 +793,15 @@ inline void ink_attv_body(device float* a, device const float* c, constant IAP& 
         o[gg] = 0.f;
     }
     ulong koff = (ulong)g * HD + lane * D;
-    for (uint base = j0 + sg; base < j1; base += 8 * INK_AKB) {
+    for (uint base = j0 + sg; base < j1; base += OX_SG * INK_AKB) {
         float4 k4[INK_AKB], v4[INK_AKB];
         float cr[INK_AKB];
         for (uint u = 0; u < INK_AKB; u++) {
-            uint jr = base + 8 * u, dist = pp - jr;
+            uint jr = base + OX_SG * u, dist = pp - jr;
             cr[u] = lane < p.dr && jr < j1 && dist < p.extent ? c[p.rel + lane * p.extent + dist] : 0.f;
         }
         for (uint u = 0; u < INK_AKB; u++) {
-            uint j = min(base + 8 * u, j1 - 1);
+            uint j = min(base + OX_SG * u, j1 - 1);
             ulong row = INK_ROW(j) * p.kw + koff;
             k4[u] = kv_get4<KFMT>(INK_KB(j), INK_KS(j), row);
             v4[u] = kv_get4<KFMT>(INK_VB(j), INK_VS(j), row);
@@ -704,7 +810,7 @@ inline void ink_attv_body(device float* a, device const float* c, constant IAP& 
             float s[INK_AKB];
             float mx = m[gg];
             for (uint u = 0; u < INK_AKB; u++) {
-                uint j = base + 8 * u;
+                uint j = base + OX_SG * u;
                 float4 pr = k4[u] * q4[gg];
                 float dot = simd_sum(((pr.x + pr.y) + (pr.z + pr.w)) + rrv[gg] * cr[u]);
                 s[u] = j < j1 ? dot : -INFINITY;
@@ -769,9 +875,9 @@ inline void ink_attf_body(device float* a, device const float* c, constant IAP& 
     uint grp = p.nh / p.nkv, h0 = g * G, pp = p.pos + ti;
     g = h0 / grp;
     // (The heads' output gates and sinks, needed at the end, loaded first.)
-    float gpre[(G * HD + 255) / 256], spre[G];
-    for (uint k = 0; k < (G * HD + 255) / 256; k++) {
-        uint i = tid + 256 * k;
+    float gpre[(G * HD + OX_NT - 1) / OX_NT], spre[G];
+    for (uint k = 0; k < (G * HD + OX_NT - 1) / OX_NT; k++) {
+        uint i = tid + OX_NT * k;
         gpre[k] = p.fin != 0 && i < G * HD ? a[p.gate + (ulong)ti * p.nh * HD + h0 * HD + i] : 0.f;
     }
     for (int gg = 0; gg < G; gg++) spre[gg] = p.fin != 0 ? a[p.sink + (ulong)ti * p.nh + h0 + gg] : 0.f;
@@ -786,7 +892,7 @@ inline void ink_attf_body(device float* a, device const float* c, constant IAP& 
     float tau = 1.f;
     if (qp.alpha != 0.f) tau = 1.f + qp.alpha * log(max(1.f, float(qp.pos + ti + 1) / qp.floor_));
     // Queries (`ink_q`): red[gg * 4 + s] the head's SIMD-group sums.
-    for (uint w = tid; w < G * HD; w += 256) {
+    for (uint w = tid; w < G * HD; w += OX_NT) {
         uint gg = w / HD, ch = w % HD;
         float v = a[qp.q + (ulong)ti * qp.w + (h0 + gg) * HD + ch] * c[qp.qs + (h0 + gg) * HD + ch];
         qv[w] = v;
@@ -803,7 +909,7 @@ inline void ink_attf_body(device float* a, device const float* c, constant IAP& 
         if (lane < 16) rr[sg * 16 + lane] = r * tau;
     }
     // Keys and values (`ink_kv`): red[16 + kk * 4 + s] and red[48 + kk * 4 + s].
-    for (uint w = tid; w < nloc * HD; w += 256) {
+    for (uint w = tid; w < nloc * HD; w += OX_NT) {
         uint kk = w / HD, ch = w % HD, tj = kt0 + kk, chg = g * HD + ch;
         uint pos = kp.pos + tj;
         float sk = a[kp.k + (ulong)tj * kw + chg], sv = a[kp.v + (ulong)tj * kw + chg];
@@ -846,7 +952,7 @@ inline void ink_attf_body(device float* a, device const float* c, constant IAP& 
         if (f < 1.f) v *= f;
         q4[gg] = (v * tau) * p.scale;
     }
-    for (uint w = tid; w < nloc * HD; w += 256) {
+    for (uint w = tid; w < nloc * HD; w += OX_NT) {
         uint kk = w / HD, ch = w % HD, tj = kt0 + kk, chg = g * HD + ch;
         float nk = 0.f, nv = 0.f;
         for (uint s = 0; s < 4; s++) nk += red[16 + kk * 4 + s];
@@ -891,15 +997,15 @@ inline void ink_attf_body(device float* a, device const float* c, constant IAP& 
         o[gg] = 0.f;
     }
     ulong koff = (ulong)g * HD + lane * D;
-    for (uint base = j0 + sg; base < j1; base += 8 * INK_AKB) {
+    for (uint base = j0 + sg; base < j1; base += OX_SG * INK_AKB) {
         float4 k4[INK_AKB], v4[INK_AKB];
         float cr[INK_AKB];
         for (uint u = 0; u < INK_AKB; u++) {
-            uint jr = base + 8 * u, dist = pp - jr;
+            uint jr = base + OX_SG * u, dist = pp - jr;
             cr[u] = lane < p.dr && jr < j1 && dist < p.extent ? c[p.rel + lane * p.extent + dist] : 0.f;
         }
         for (uint u = 0; u < INK_AKB; u++) {
-            uint j = min(base + 8 * u, j1 - 1);
+            uint j = min(base + OX_SG * u, j1 - 1);
             if (j >= p.pos) {
                 k4[u] = *(threadgroup const float4*)(kt + (j - p.pos - kt0) * HD + lane * D);
                 v4[u] = *(threadgroup const float4*)(vt + (j - p.pos - kt0) * HD + lane * D);
@@ -913,7 +1019,7 @@ inline void ink_attf_body(device float* a, device const float* c, constant IAP& 
             float s[INK_AKB];
             float mx = m[gg];
             for (uint u = 0; u < INK_AKB; u++) {
-                uint j = base + 8 * u;
+                uint j = base + OX_SG * u;
                 float4 pr = k4[u] * q4[gg];
                 float dot = simd_sum(((pr.x + pr.y) + (pr.z + pr.w)) + rrv[gg] * cr[u]);
                 s[u] = j < j1 ? dot : -INFINITY;
@@ -1021,7 +1127,7 @@ struct IMvfP { uint n_out; uint n_in; uint w; uint x; uint y; uint ss; uint np; 
 kernel void ink_mvf(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IMvfP& p [[buffer(2)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
-    uint r = tg.x * 8 + sg, ti = tg.y;
+    uint r = tg.x * OX_SG + sg, ti = tg.y;
     if (r >= p.n_out) return;
     device const float4* w = (device const float4*)(c + p.w + (ulong)r * p.n_in);
     device const float4* x = (device const float4*)(a + p.x + (ulong)ti * p.n_in);
@@ -1185,6 +1291,7 @@ kernel void ink_softcap(device float* a [[buffer(0)]], constant ICapP& p [[buffe
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float tv[8];
     threadgroup uint ti[8];
+#if OX_SG == 8
     bool in = gid.x < p.u;
     float y = -INFINITY;
     if (in) {
@@ -1223,6 +1330,60 @@ kernel void ink_softcap(device float* a [[buffer(0)]], constant ICapP& p [[buffe
         a[p.am + 2 * tg.x] = bv;
         a[p.am + 2 * tg.x + 1] = as_type<float>(bi);
     }
+#else
+    // (Fewer SIMD-groups a threadgroup: the same 256 logits in 8 / OX_SG passes, pass k's
+    // SIMD-group sg doing what SIMD-group k OX_SG + sg does above, so the same partials.)
+    threadgroup float tw[8];
+    for (uint ps = 0; ps < 8 / OX_SG; ps++) {
+        uint vsg = ps * OX_SG + sg, gx = tg.x * 256 + ps * OX_NT + tid;
+        bool in = gx < p.u;
+        float y = -INFINITY;
+        if (in) {
+            float x = a[p.x + (ulong)gid.y * p.v + gx];
+            y = precise::tanh(x / p.cap) * p.cap;
+            if (p.pen > 0.f && p.pen != 1.f && ((((device uint*)a)[p.seen + (gx >> 5)] >> (gx & 31)) & 1u))
+                y = y < 0.f ? y * p.pen : y / p.pen;
+            a[p.out + (ulong)gid.y * p.u + gx] = y;
+        }
+        if (p.am == 0) continue;
+        bool c = in && y > -INFINITY;
+        float bv = c ? y : -INFINITY;
+        uint bi = c ? gx : 0xffffffffu;
+        amax_simd(bv, bi);
+        if (lane == 0) { tv[vsg] = bv; ti[vsg] = bi; }
+    }
+    if (p.am == 0) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.inv_t > 0.f) {
+        float m = tv[0];
+        for (uint k = 1; k < 8; k++) m = max(m, tv[k]);
+        for (uint ps = 0; ps < 8 / OX_SG; ps++) {
+            uint vsg = ps * OX_SG + sg, gx = tg.x * 256 + ps * OX_NT + tid;
+            bool in = gx < p.u;
+            // (What this thread stored in the first pass.)
+            float y = in ? a[p.out + (ulong)gid.y * p.u + gx] : -INFINITY;
+            bool c = in && y > -INFINITY;
+            float w = c && m > -INFINITY ? exp((y - m) * p.inv_t) : 0.f;
+            float sw = simd_sum(w);
+            if (lane == 0) tw[vsg] = sw;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float t = 0.f;
+            for (uint k = 0; k < 8; k++) t += tw[k];
+            a[p.am + 2 * tg.x] = m;
+            a[p.am + 2 * tg.x + 1] = t;
+        }
+        return;
+    }
+    if (tid == 0) {
+        float bv = tv[0];
+        uint bi = ti[0];
+        for (uint k = 1; k < 8; k++) amax_pick(bv, bi, tv[k], ti[k]);
+        a[p.am + 2 * tg.x] = bv;
+        a[p.am + 2 * tg.x + 1] = as_type<float>(bi);
+    }
+#endif
 }
 
 // A temperature draw over the whole vocabulary (one threadgroup of 1024; at most 1024 partials of
@@ -1304,17 +1465,18 @@ kernel void ink_samp(device float* a [[buffer(0)]], constant ISampP& p [[buffer(
 // marked seen (`seen`, as `mark_seen`).
 struct IAmP { uint n; uint am; uint tok; uint seen; };
 kernel void ink_amax(device float* a [[buffer(0)]], constant IAmP& p [[buffer(1)]], uint tid [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint nt [[threads_per_threadgroup]]) {
     threadgroup float tv[32];
     threadgroup uint ti[32];
     float bv = -INFINITY;
     uint bi = 0xffffffffu;
-    for (uint k = tid; k < p.n; k += 1024) amax_pick(bv, bi, a[p.am + 2 * k], as_type<uint>(a[p.am + 2 * k + 1]));
+    for (uint k = tid; k < p.n; k += nt) amax_pick(bv, bi, a[p.am + 2 * k], as_type<uint>(a[p.am + 2 * k + 1]));
     amax_simd(bv, bi);
     if (lane == 0) { tv[sg] = bv; ti[sg] = bi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        for (uint k = 1; k < 32; k++) amax_pick(bv, bi, tv[k], ti[k]);
+        for (uint k = 1; k < nt / 32; k++) amax_pick(bv, bi, tv[k], ti[k]);
         uint t = bi == 0xffffffffu ? 0u : bi;
         ((device uint*)a)[p.tok] = t;
         mark_seen(a, p.seen, t);
@@ -1518,7 +1680,8 @@ kernel void ink_fsamp(device float* a [[buffer(0)]], constant IFsP& p [[buffer(1
 
 // ---- The input row of a pass whose token the device chose (`ink_amax` of the pass before): the
 // embedding table's row of the token (uint at `tok`) dequantized as the host does, then the
-// embedding norm (weights at `nw`) into `x` (one threadgroup of 1024; h <= 4096). Tables: MLX
+// embedding norm (weights at `nw`) into `x` (one threadgroup, of 1024 or of any multiple of 32
+// threads: the same bits; h <= 4096). Tables: MLX
 // affine rows (`bits` 2, 4 or 8, a bf16 scale and offset per `group`; `q`, `s`, `b` addresses),
 // GGUF rows of `rb` bytes (`ink_embed_<type>`), bf16 rows.
 // The norm sums the squares in the host's order (`inkling::embed_norm`: 32 lanes, each over
@@ -1527,7 +1690,7 @@ kernel void ink_fsamp(device float* a [[buffer(0)]], constant IFsP& p [[buffer(1
 // bit (a chained pass and a verification pass of the same token give the same logits).
 struct IEmbP { ulong q; ulong s; ulong b; uint h; uint tok; uint x; uint nw; float eps; uint rb; uint bits; uint group; };
 inline void ink_embed_norm(device float* a, device const float* c, constant IEmbP& p, threadgroup float* xs, threadgroup float* red,
-                           uint tid) {
+                           uint tid, uint nt) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
         float ss = 0.f;
@@ -1537,11 +1700,11 @@ inline void ink_embed_norm(device float* a, device const float* c, constant IEmb
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float r = red[0];
-    for (uint i = tid; i < p.h; i += 1024) a[p.x + i] = xs[i] * (r * c[p.nw + i]);
+    for (uint i = tid; i < p.h; i += nt) a[p.x + i] = xs[i] * (r * c[p.nw + i]);
 }
 inline float bf16f(ushort v) { return as_type<float>(uint(v) << 16); }
 kernel void ink_embed_mlx(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IEmbP& p [[buffer(2)]],
-                          uint tid [[thread_index_in_threadgroup]]) {
+                          uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
 #pragma clang fp contract(off)
     threadgroup float xs[4096];
     threadgroup float red[32];
@@ -1550,36 +1713,36 @@ kernel void ink_embed_mlx(device float* a [[buffer(0)]], device const float* c [
     device const uint* w = (device const uint*)p.q + (ulong)row * (p.h / per);
     device const ushort* sc = (device const ushort*)p.s + (ulong)row * ng;
     device const ushort* bs = (device const ushort*)p.b + (ulong)row * ng;
-    for (uint i = tid; i < p.h; i += 1024) {
+    for (uint i = tid; i < p.h; i += nt) {
         uint q = (w[i / per] >> (p.bits * (i % per))) & mask;
         uint g = i / p.group;
         float t = bf16f(sc[g]) * float(q);
         xs[i] = t + bf16f(bs[g]);
     }
-    ink_embed_norm(a, c, p, xs, red, tid);
+    ink_embed_norm(a, c, p, xs, red, tid, nt);
 }
 kernel void ink_embed_bf(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IEmbP& p [[buffer(2)]],
-                         uint tid [[thread_index_in_threadgroup]]) {
+                         uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float xs[4096];
     threadgroup float red[32];
     uint row = ((device const uint*)a)[p.tok];
     device const ushort* w = (device const ushort*)p.q + (ulong)row * p.h;
-    for (uint i = tid; i < p.h; i += 1024) xs[i] = bf16f(w[i]);
-    ink_embed_norm(a, c, p, xs, red, tid);
+    for (uint i = tid; i < p.h; i += nt) xs[i] = bf16f(w[i]);
+    ink_embed_norm(a, c, p, xs, red, tid, nt);
 }
 #define INK_EMB(T) \
 kernel void ink_embed_##T(device float* a [[buffer(0)]], device const float* c [[buffer(1)]], constant IEmbP& p [[buffer(2)]], \
-                          uint tid [[thread_index_in_threadgroup]]) { \
+                          uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) { \
     threadgroup float xs[4096]; \
     threadgroup float red[32]; \
     uint row = ((device const uint*)a)[p.tok]; \
     T##W w = { { (device const uchar*)p.q, p.rb } }; \
-    for (uint b = tid; b < p.h / 32; b += 1024) { \
+    for (uint b = tid; b < p.h / 32; b += nt) { \
         float4 v[8]; \
         load(w, row, b, v); \
         for (uint i = 0; i < 8; i++) *(threadgroup float4*)(xs + b * 32 + 4 * i) = v[i]; \
     } \
-    ink_embed_norm(a, c, p, xs, red, tid); }
+    ink_embed_norm(a, c, p, xs, red, tid, nt); }
 
 // ---- Weight formats of the experts beyond the decode library's. NVFP4 (ggml's blocks of 64:
 // four unsigned E4M3 scales, halved, then four runs of 8 bytes holding elements j and j + 8 of
@@ -2023,15 +2186,17 @@ kernel void NAME##_gsum(device float* a [[buffer(0)]], device const IXT* tab [[b
 kernel void NAME##_dconv(device float* a [[buffer(0)]], device const IXT* tab [[buffer(1)]], constant IXP& p [[buffer(2)]], \
                          constant uint4& gq [[buffer(3)]], device const float* c [[buffer(4)]], constant ICrP& cp [[buffer(5)]], \
                          device float* ring [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], \
+                         uint nt [[threads_per_threadgroup]], \
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float part[16 * 32]; \
     uint lpr = gq.w, rg = lane / lpr, jj = lane % lpr, nr = 32 / lpr; \
     uint r = tg * nr + rg; \
-    if (sg < p.k) { \
-        IXT e = tab[as_type<uint>(a[p.sel + sg])]; \
+    /* (A SIMD-group an expert; the experts past the threadgroup's SIMD-groups in turn.) */ \
+    for (uint s = sg; s < p.k; s += nt / 32) { \
+        IXT e = tab[as_type<uint>(a[p.sel + s])]; \
         T f = MAKE(e, p.inter); \
-        float v = ink_lsum(ink_row_acc<T, X, CH>(f, min(r, p.h - 1), a + p.act + (ulong)sg * p.inter, p.inter / CH, jj, lpr), lpr); \
-        if (jj == 0) part[sg * nr + rg] = v * (a[p.sel + p.k + sg] * e.factor); \
+        float v = ink_lsum(ink_row_acc<T, X, CH>(f, min(r, p.h - 1), a + p.act + (ulong)s * p.inter, p.inter / CH, jj, lpr), lpr); \
+        if (jj == 0) part[s * nr + rg] = v * (a[p.sel + p.k + s] * e.factor); \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
     uint i = tg * nr + lane; \
@@ -2101,7 +2266,7 @@ kernel void NAME(device const uchar* wb [[buffer(0)]], device const uchar* sb [[
 struct IGsP { uint y; uint n; uint ss; uint np; uint h; float eps; uint _p0; uint _p1; };
 kernel void ink_gsc(device float* a [[buffer(0)]], constant IGsP& p [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    uint ti = tg.y, i = tg.x * 256 + tid;
+    uint ti = tg.y, i = tg.x * OX_NT + tid;
     float sc = ink_gscale(a, p.ss + ti * 64, p.np, p.h, p.eps, lane);
     if (i < p.n) a[p.y + (ulong)ti * p.n + i] *= sc;
 }

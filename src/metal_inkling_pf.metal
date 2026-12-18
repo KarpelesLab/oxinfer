@@ -41,19 +41,20 @@ inline float situ(float g, float u, float cg, float cu) {
 kernel void ink_situ_half(device const float* gu [[buffer(0)]], device half* ah [[buffer(1)]], device float* rs [[buffer(2)]],
                           constant ISiP& p [[buffer(3)]], device const float* fac [[buffer(4)]],
                           uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[8];
     device const float* row = gu + (ulong)r * 2 * p.n;
     float f = fac[r];
     float m = 0.f;
-    for (uint i = tid; i < p.n; i += 256) {
+    for (uint i = tid; i < p.n; i += nt) {
         float g = (p.il == 2 ? row[2 * i] : row[i]) * f, u = (p.il == 2 ? row[2 * i + 1] : row[p.n + i]) * f;
         m = max(m, fabs(situ(g, u, p.cap_g, p.cap_u)));
     }
-    m = tg_max(m, sg, lane, red);
+    m = tg_max(m, sg, lane, red, nt);
     float inv, s = row_scale(m, inv);
     device half* out = ah + (ulong)r * p.n;
-    for (uint i = tid; i < p.n; i += 256) {
+    for (uint i = tid; i < p.n; i += nt) {
         float g = (p.il == 2 ? row[2 * i] : row[i]) * f, u = (p.il == 2 ? row[2 * i + 1] : row[p.n + i]) * f;
         out[i] = half(situ(g, u, p.cap_g, p.cap_u) * s);
     }

@@ -2,6 +2,27 @@
 // matvecs (which run on the decode library's). Activations are float rows of the arena `a`
 // (offsets in floats), the drafter's small tables are in the constants `c`.
 #include <metal_stdlib>
+// The SIMD-groups and threads of the threadgroups that the kernels dispatched with 256
+// threads are written for: 8 and 256, or fewer in the library compiled for a device that
+// takes fewer threads of one of them (`metal_guard.rs`, NARROW).
+#ifndef OX_SG
+#define OX_SG 8
+#endif
+#define OX_NT (OX_SG * 32)
+// The sum and the maximum of a value a SIMD-group (`r[0 .. OX_SG]`).
+#if OX_SG == 8
+#define OX_SUM(r) (((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])))
+#define OX_MAX(r) max(max(max(r[0], r[1]), max(r[2], r[3])), max(max(r[4], r[5]), max(r[6], r[7])))
+#elif OX_SG == 4
+#define OX_SUM(r) ((r[0] + r[1]) + (r[2] + r[3]))
+#define OX_MAX(r) max(max(r[0], r[1]), max(r[2], r[3]))
+#elif OX_SG == 2
+#define OX_SUM(r) (r[0] + r[1])
+#define OX_MAX(r) max(r[0], r[1])
+#else
+#define OX_SUM(r) (r[0])
+#define OX_MAX(r) (r[0])
+#endif
 using namespace metal;
 
 inline float idr_sum(float v, threadgroup float* red, uint tid, uint nt) {
@@ -184,12 +205,12 @@ kernel void idr_logit(device float* a [[buffer(0)]], device const float* cv [[bu
 struct DArgP { uint n; uint x; uint tok; uint i; };
 kernel void idr_argmax(device float* a [[buffer(0)]], constant DArgP& p [[buffer(1)]],
                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
+                       uint lane [[thread_index_in_simdgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float bv[32];
     threadgroup uint bi[32];
     float m = -INFINITY;
     uint mi = 0xffffffffu;
-    for (uint t = tid; t < p.n; t += 1024) {
+    for (uint t = tid; t < p.n; t += nt) {
         float v = a[p.x + t];
         if (v > m) { m = v; mi = t; }
     }
@@ -200,6 +221,6 @@ kernel void idr_argmax(device float* a [[buffer(0)]], constant DArgP& p [[buffer
     if (tid != 0) return;
     float best = bv[0];
     uint bidx = bi[0];
-    for (uint i = 1; i < 32; i++) if (bv[i] > best || (bv[i] == best && bi[i] < bidx)) { best = bv[i]; bidx = bi[i]; }
+    for (uint i = 1; i < nt / 32; i++) if (bv[i] > best || (bv[i] == best && bi[i] < bidx)) { best = bv[i]; bidx = bi[i]; }
     a[p.tok + p.i] = as_type<float>(bidx);
 }

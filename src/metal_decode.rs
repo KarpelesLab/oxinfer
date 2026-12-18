@@ -485,120 +485,161 @@ pub(crate) fn decode_src() -> String {
     iq1s_half_grid() + &mxfp4_half_pairs() + &src
 }
 
-/// The decode kernels' source with the matvec instantiations.
-pub(crate) fn shader_src() -> String {
+/// The decode kernels written by hand, with the sparse-attention ones: what the matvec
+/// instantiations of a weight format are compiled after ([`format_kernels_src`]).
+pub(crate) fn shader_prefix() -> String {
     let mut s = decode_src();
     s.push_str(QSA_SRC);
+    s
+}
+
+/// The weight formats with matvec kernels of their own, by the name their kernels carry:
+/// [`all_formats`]' and MXFP4 (routed experts only).
+pub(crate) fn kernel_formats() -> Vec<String> {
+    let mut v: Vec<String> = all_formats().into_iter().map(MvFmt::name).collect();
+    v.push("MXFP4".into());
+    v
+}
+
+/// The format whose matvec kernels `kernel` is one of, by its name (`mv_Q4_K_2_4`,
+/// `mvx_q8_pair`, `mvxt_Q6_K_64x4_sum`: the format between underscores, the longest that
+/// fits), if it is of the families [`format_kernels_src`] instantiates.
+pub(crate) fn format_of_kernel(kernel: &str) -> Option<String> {
+    let family = kernel.split('_').next()?;
+    if !matches!(family, "mv" | "mvx" | "mvxt" | "mvxd" | "mvs" | "mvh" | "mvt" | "mvk") {
+        return None;
+    }
+    let rest = &kernel[family.len()..];
+    kernel_formats()
+        .into_iter()
+        .filter(|n| rest.starts_with(&format!("_{n}_")) || rest == format!("_{n}"))
+        .max_by_key(|n| n.len())
+}
+
+/// The matvec kernels of one weight format (a name of [`kernel_formats`]), instantiated from
+/// the templates of [`shader_prefix`]: a library of its own, compiled when a model first
+/// asks for a kernel of the format (`MetalBackend::named_pipeline`). Each format's source
+/// is always this, whole, whatever the model: its library is the same code for every model
+/// that has the format.
+pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
+    let mut s = String::new();
     // MXFP4 has the routed-expert kernels only (no decode matvec: it is not in `all_formats`).
-    {
+    if format == "MXFP4" {
         let (nrp, nrs) = MXFP4_ROWS;
         s.push_str("#define MKD_MXFP4(e) MXMXFP4{ (e).q, p.gpr }\n");
         let _ = writeln!(s, "MVXD(mvxd_MXFP4, MXMXFP4, X32, 32, MKD_MXFP4, {nrp}, {nrs})");
+        return Some(s);
     }
-    for f in all_formats() {
-        // MoE experts: `mvx_<fmt>_pair` / `_sum`.
-        let (t, x, ch, mk) = f.kernel_types();
-        let n = f.name();
-        let _ = writeln!(s, "#define MKX_{n}(e) {mk}");
-        let _ = writeln!(s, "MVX(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
-        // Several tokens' expert sums in one dispatch (multi-token steps): `mvx_<fmt>_bsum`.
-        let _ = writeln!(s, "MVXB(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
-        // The same on tiled copies, of each geometry: `mvxt_<fmt>_<rows>x<groups>_pair` / `_sum`.
-        if let Some((t, x, ch, mk)) = f.tiled_kernel_types() {
-            let _ = writeln!(s, "#define MKXT_{n}(e) {mk}");
-            for (r, k) in XT_GEOS {
-                let _ = writeln!(s, "MVXT(mvxt_{n}_{r}x{k}, {t}, {x}, {ch}, MKXT_{n}, {r}, {k})");
-                let _ = writeln!(s, "MVXTB(mvxt_{n}_{r}x{k}, {t}, {x}, {ch}, MKXT_{n}, {r}, {k})");
+    let f = all_formats().into_iter().find(|f| f.name() == format)?;
+    // MoE experts: `mvx_<fmt>_pair` / `_sum`.
+    let (t, x, ch, mk) = f.kernel_types();
+    let n = f.name();
+    let _ = writeln!(s, "#define MKX_{n}(e) {mk}");
+    let _ = writeln!(s, "MVX(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+    // Several tokens' expert sums in one dispatch (multi-token steps): `mvx_<fmt>_bsum`.
+    let _ = writeln!(s, "MVXB(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+    // The same on tiled copies, of each geometry: `mvxt_<fmt>_<rows>x<groups>_pair` / `_sum`.
+    if let Some((t, x, ch, mk)) = f.tiled_kernel_types() {
+        let _ = writeln!(s, "#define MKXT_{n}(e) {mk}");
+        for (r, k) in XT_GEOS {
+            let _ = writeln!(s, "MVXT(mvxt_{n}_{r}x{k}, {t}, {x}, {ch}, MKXT_{n}, {r}, {k})");
+            let _ = writeln!(s, "MVXTB(mvxt_{n}_{r}x{k}, {t}, {x}, {ch}, MKXT_{n}, {r}, {k})");
+        }
+    }
+    // DeepSeek V4.1's routed experts on dots of their own: `mvxd_<fmt>_pair` / `_sum`.
+    if let Some((nrp, nrs)) = mvxd_rows(f) {
+        let _ = writeln!(s, "#define MKD_{n}(e) MX{n}{{ (e).q, p.gpr }}");
+        let x = if matches!(f, MvFmt::Gguf(GgmlType::IQ1_S | GgmlType::IQ1_M)) {
+            "X32S"
+        } else {
+            "X32"
+        };
+        let _ = writeln!(s, "MVXD(mvxd_{n}, MX{n}, {x}, 32, MKD_{n}, {nrp}, {nrs})");
+    }
+    for &(nr, ks) in &MV_VARIANTS {
+        if f.specialized() || (nr, ks) == (2, 4) {
+            let _ = writeln!(s, "{}", f.instantiate_mv(nr, ks));
+        }
+    }
+    // Short rows: `mvs_<fmt>_<L>` (see `mv_short`), and the hyper-connection read's up
+    // projections `mvh_<fmt>_<L>` (see `dec_hc_up`).
+    if f.specialized() {
+        for l in MVS_LANES {
+            let one = f.instantiate_mv(l, MVS_KS);
+            let name = format!("mv_{n}_{l}_{MVS_KS}");
+            let _ = writeln!(s, "{}", one.replacen("MV_", "MVS_", 1).replacen(&name, &format!("mvs_{n}_{l}"), 1));
+            if f.mvh() {
+                let _ = writeln!(s, "{}", one.replacen("MV_", "MVH_", 1).replacen(&name, &format!("mvh_{n}_{l}"), 1));
             }
         }
-        // DeepSeek V4.1's routed experts on dots of their own: `mvxd_<fmt>_pair` / `_sum`.
-        if let Some((nrp, nrs)) = mvxd_rows(f) {
-            let _ = writeln!(s, "#define MKD_{n}(e) MX{n}{{ (e).q, p.gpr }}");
-            let x = if matches!(f, MvFmt::Gguf(GgmlType::IQ1_S | GgmlType::IQ1_M)) {
-                "X32S"
-            } else {
-                "X32"
-            };
-            let _ = writeln!(s, "MVXD(mvxd_{n}, MX{n}, {x}, 32, MKD_{n}, {nrp}, {nrs})");
-        }
-        for &(nr, ks) in &MV_VARIANTS {
-            if f.specialized() || (nr, ks) == (2, 4) {
-                let _ = writeln!(s, "{}", f.instantiate_mv(nr, ks));
-            }
-        }
-        // Short rows: `mvs_<fmt>_<L>` (see `mv_short`), and the hyper-connection read's up
-        // projections `mvh_<fmt>_<L>` (see `dec_hc_up`).
-        if f.specialized() {
-            for l in MVS_LANES {
-                let one = f.instantiate_mv(l, MVS_KS);
-                let name = format!("mv_{n}_{l}_{MVS_KS}");
-                let _ = writeln!(s, "{}", one.replacen("MV_", "MVS_", 1).replacen(&name, &format!("mvs_{n}_{l}"), 1));
-                if f.mvh() {
-                    let _ = writeln!(s, "{}", one.replacen("MV_", "MVH_", 1).replacen(&name, &format!("mvh_{n}_{l}"), 1));
-                }
-            }
-        }
-        // A few rows at once (`mvt_<fmt>_1_<ks>`, see `MetalBackend::mvt_pipe`).
-        for ks in [1, 2, 4] {
-            let name = format!("mvt_{n}_1_{ks}");
-            let _ = match f {
-                MvFmt::Bf16 => writeln!(s, "MVT_RAW({name}, MBf, X16, 16, 1, {ks})"),
-                MvFmt::Q8 => writeln!(s, "MVT_Q8({name}, 1, {ks})"),
-                MvFmt::Q4 => writeln!(s, "MVT_Q4({name}, 1, {ks})"),
-                MvFmt::Gguf(GgmlType::F32) => writeln!(s, "MVT_LOAD({name}, F32W2, 1, {ks})"),
-                MvFmt::Gguf(k) => writeln!(s, "MVT_LOAD({name}, {}W, 1, {ks})", k.name()),
-            };
-        }
-        // Multi-token: the SIMD-group splits of the single-token variants (the same per-row
-        // arithmetic), more rows per threadgroup (each x chunk loaded once for them).
-        for ks in [1, 2, 4] {
-            if f.specialized() || ks == 4 {
-                for tt in MVK_CLASSES {
-                    // The variants of short and long rows (decode_mvk_bench: all of them).
-                    let mut vs: Vec<(usize, MvkKind, MvkGeo)> = if mvk_all_for(f, tt) {
-                        let gs = mvk_bench_list("OXINFER_MVK_GS", "1");
-                        let ks_ = mvk_bench_list("OXINFER_MVK_H", "0,1,2,3,6,7,8");
-                        let mut v = Vec::new();
-                        for nr in mvk_bench_list("OXINFER_MVK_NR", "1,2,4") {
-                            for &k in &ks_ {
-                                for &g in &gs {
-                                    let k = MvkKind::ALL[k.min(8)];
-                                    let cs = if k.per_token() { 1..=MVK_MAX_C } else { 1..=1 };
-                                    for c in cs {
-                                        let g = MvkGeo { g, c };
-                                        if g.valid(nr, ks, tt, k) && k.ok(f) {
-                                            v.push((nr, k, g));
-                                        }
+    }
+    // A few rows at once (`mvt_<fmt>_1_<ks>`, see `MetalBackend::mvt_pipe`).
+    for ks in [1, 2, 4] {
+        let name = format!("mvt_{n}_1_{ks}");
+        let _ = match f {
+            MvFmt::Bf16 => writeln!(s, "MVT_RAW({name}, MBf, X16, 16, 1, {ks})"),
+            MvFmt::Q8 => writeln!(s, "MVT_Q8({name}, 1, {ks})"),
+            MvFmt::Q4 => writeln!(s, "MVT_Q4({name}, 1, {ks})"),
+            MvFmt::Gguf(GgmlType::F32) => writeln!(s, "MVT_LOAD({name}, F32W2, 1, {ks})"),
+            MvFmt::Gguf(k) => writeln!(s, "MVT_LOAD({name}, {}W, 1, {ks})", k.name()),
+        };
+    }
+    // Multi-token: the SIMD-group splits of the single-token variants (the same per-row
+    // arithmetic), more rows per threadgroup (each x chunk loaded once for them).
+    for ks in [1, 2, 4] {
+        if f.specialized() || ks == 4 {
+            for tt in MVK_CLASSES {
+                // The variants of short and long rows (decode_mvk_bench: all of them).
+                let mut vs: Vec<(usize, MvkKind, MvkGeo)> = if mvk_all_for(f, tt) {
+                    let gs = mvk_bench_list("OXINFER_MVK_GS", "1");
+                    let ks_ = mvk_bench_list("OXINFER_MVK_H", "0,1,2,3,6,7,8");
+                    let mut v = Vec::new();
+                    for nr in mvk_bench_list("OXINFER_MVK_NR", "1,2,4") {
+                        for &k in &ks_ {
+                            for &g in &gs {
+                                let k = MvkKind::ALL[k.min(8)];
+                                let cs = if k.per_token() { 1..=MVK_MAX_C } else { 1..=1 };
+                                for c in cs {
+                                    let g = MvkGeo { g, c };
+                                    if g.valid(nr, ks, tt, k) && k.ok(f) {
+                                        v.push((nr, k, g));
                                     }
                                 }
                             }
                         }
-                        v
-                    } else {
-                        let chunk = f.chunk() * 32 * ks;
-                        let few = MVK_FEW_ROWS - 1;
-                        (1..=MVK_MAX_C + 1)
-                            .map(|c| c * chunk)
-                            .flat_map(|n_in| {
-                                [false, true].into_iter().flat_map(move |pair| {
-                                    [
-                                        mvk_variant(f, MVK_FEW_ROWS, n_in, ks, tt, pair),
-                                        mvk_variant(f, few, n_in, ks, tt, pair),
-                                        mvk_variant(f, MVK_TALL, n_in, ks, tt, pair),
-                                    ]
-                                })
-                            })
-                            .collect()
-                    };
-                    vs.sort_by_key(|&(nr, kind, g)| (nr, kind as u8, g));
-                    vs.dedup();
-                    for (nr, kind, g) in vs {
-                        let _ = writeln!(s, "{}", f.instantiate_k(nr, ks, tt, kind, g));
                     }
+                    v
+                } else {
+                    let chunk = f.chunk() * 32 * ks;
+                    let few = MVK_FEW_ROWS - 1;
+                    (1..=MVK_MAX_C + 1)
+                        .map(|c| c * chunk)
+                        .flat_map(|n_in| {
+                            [false, true].into_iter().flat_map(move |pair| {
+                                [
+                                    mvk_variant(f, MVK_FEW_ROWS, n_in, ks, tt, pair),
+                                    mvk_variant(f, few, n_in, ks, tt, pair),
+                                    mvk_variant(f, MVK_TALL, n_in, ks, tt, pair),
+                                ]
+                            })
+                        })
+                        .collect()
+                };
+                vs.sort_by_key(|&(nr, kind, g)| (nr, kind as u8, g));
+                vs.dedup();
+                for (nr, kind, g) in vs {
+                    let _ = writeln!(s, "{}", f.instantiate_k(nr, ks, tt, kind, g));
                 }
             }
         }
     }
+    Some(s)
+}
+
+/// The decode kernels that follow the matvec instantiations in the one-library source: the
+/// fast verification matmuls, the flash prefill attention, the state-space kernels.
+pub(crate) fn shader_tail() -> String {
+    let mut s = String::new();
     // The sources appended after these (the matrix-unit GEMMs) keep the default (fast) math.
     s.push_str("#pragma clang fp reassociate(on)\n");
     // Fast verification matmuls (`fv_<fmt>_<tokens>`).
@@ -617,6 +658,20 @@ pub(crate) fn shader_src() -> String {
     }
     s.push_str(PFF_SRC);
     s.push_str(SSD_SRC);
+    s
+}
+
+/// The decode kernels' source with every format's matvec instantiations: the one library
+/// of `OXINFER_METAL_LIBRARIES=one` (what every start compiled before the formats had
+/// libraries of their own).
+pub(crate) fn shader_src() -> String {
+    let mut s = shader_prefix();
+    // (MXFP4 first, then the formats in order, as the source always had them.)
+    s.push_str(&format_kernels_src("MXFP4").unwrap_or_default());
+    for f in all_formats() {
+        s.push_str(&format_kernels_src(&f.name()).unwrap_or_default());
+    }
+    s.push_str(&shader_tail());
     s
 }
 
@@ -1323,13 +1378,12 @@ fn xt_geo(part: &str) -> (usize, usize) {
         .unwrap_or(if part == "pair" { (16, 8) } else { (16, 4) })
 }
 
-/// The expert kernel of `fmt` (`part`: "pair" or "sum") for weights of row parameters `q`
-/// (`expert_tables`): on tiled copies (`GG_TILED` in the row bytes) `mvxt_<fmt>_<geometry>`,
-/// else `mvx_<fmt>`.
-fn xname(fmt: MvFmt, q: (u32, u32), part: &str) -> String {
+/// The expert kernel of `fmt` (`part`: "pair", "sum" or "bsum") for weights of row parameters
+/// `q` (`expert_tables`): on tiled copies (`GG_TILED` in the row bytes) `mvxt_<fmt>_<geo>` of the
+/// geometry `geo` (rows, SIMD-groups), else `mvx_<fmt>` (a row a threadgroup of 32 threads).
+fn xname(fmt: MvFmt, q: (u32, u32), part: &str, geo: (usize, usize)) -> String {
     if q.0 & super::GG_TILED != 0 {
-        let (r, k) = xt_geo(part);
-        format!("mvxt_{}_{r}x{k}_{part}", fmt.name())
+        format!("mvxt_{}_{}x{}_{part}", fmt.name(), geo.0, geo.1)
     } else {
         format!("mvx_{}_{part}", fmt.name())
     }
@@ -1340,16 +1394,6 @@ fn xname(fmt: MvFmt, q: (u32, u32), part: &str) -> String {
 fn xb_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_XB").map_or(true, |v| v != "0"))
-}
-
-/// The rows and threads a threadgroup of [`xname`]'s kernel.
-fn xrows(q: (u32, u32), part: &str) -> (usize, usize) {
-    if q.0 & super::GG_TILED != 0 {
-        let (r, k) = xt_geo(part);
-        (r, 32 * k)
-    } else {
-        (1, 32)
-    }
 }
 
 /// The formats with routed-expert kernels of their own (`mvxd_<fmt>_pair` / `_sum`, DeepSeek
@@ -1690,11 +1734,9 @@ struct MvkParams {
 /// `objc_msgSend` typed for the encoder calls, and their selectors, looked up once (`Objc::msg_send`
 /// and `Objc::sel` go through `dlsym`, too slow for the ~1000 calls of a decode step).
 pub(crate) struct Fns {
-    set_pipe: MsgSetPipe,
+    pub(crate) guard: super::guard::Guard,
     set_buf: MsgSetBuffer,
     set_bytes: MsgSetBytes,
-    dispatch: MsgDispatch,
-    dispatch_ind: unsafe extern "C" fn(Id, Sel, Id, usize, *const MtlSize),
     barrier: unsafe extern "C" fn(Id, Sel, u64),
     use_res: unsafe extern "C" fn(Id, Sel, *const Id, usize, usize),
     pub(crate) enc_type: unsafe extern "C" fn(Id, Sel, u64) -> Id,
@@ -1702,12 +1744,8 @@ pub(crate) struct Fns {
     pub(crate) void: MsgVoid,
     pub(crate) status: MsgU,
     contents: MsgPtr,
-    s_pipe: Sel,
     s_buf: Sel,
     s_bytes: Sel,
-    s_dispatch: Sel,
-    s_max_threads: Sel,
-    s_dispatch_ind: Sel,
     s_barrier: Sel,
     s_use_res: Sel,
     pub(crate) s_enc_type: Sel,
@@ -1724,11 +1762,9 @@ impl Fns {
     pub(crate) fn new(b: &MetalBackend) -> Self {
         let o = &b.o;
         Fns {
-            set_pipe: o.msg_send(),
+            guard: b.guard,
             set_buf: o.msg_send(),
             set_bytes: o.msg_send(),
-            dispatch: o.msg_send(),
-            dispatch_ind: o.msg_send(),
             barrier: o.msg_send(),
             use_res: o.msg_send(),
             enc_type: o.msg_send(),
@@ -1736,12 +1772,8 @@ impl Fns {
             void: o.msg_send(),
             status: o.msg_send(),
             contents: o.msg_send(),
-            s_pipe: b.sels.set_pipeline,
             s_buf: b.sels.set_buffer,
             s_bytes: b.sels.set_bytes,
-            s_dispatch: b.sels.dispatch,
-            s_max_threads: o.sel(c"maxTotalThreadsPerThreadgroup"),
-            s_dispatch_ind: o.sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
             s_barrier: o.sel(c"memoryBarrierWithScope:"),
             s_use_res: b.sels.use_resources,
             s_enc_type: o.sel(c"computeCommandEncoderWithDispatchType:"),
@@ -1759,59 +1791,23 @@ impl Fns {
     }
 }
 
-/// A compute encoder being filled through [`Fns`].
+/// A compute encoder being filled through [`Fns`]. Its pipelines and dispatches go through
+/// the [`super::guard::Guard`], which holds every dispatch to what its pipeline takes on this
+/// device.
 pub(crate) struct FastEnc<'f> {
     pub enc: Id,
     pub f: &'f Fns,
-    /// The threads a threadgroup of the pipeline set last may have on this device (0: none
-    /// set yet): [`Self::dispatch`] holds every dispatch to it ([`threads_exceeded`]).
-    max_threads: std::sync::atomic::AtomicUsize,
-}
-
-/// A kernel was about to be dispatched with more threads a threadgroup than its pipeline takes
-/// on this device (`maxTotalThreadsPerThreadgroup`, which goes by the kernel's registers and
-/// threadgroup memory and by the GPU: 448 for `dec_gdn_rule` on the paravirtual GPU of macOS
-/// virtual machines, 1024 on an M3 Ultra). Metal does not refuse such a dispatch without its
-/// validation layer: it computes something else (that kernel's steps there: logits 1 away from
-/// the CPU's, another likeliest token). The plans ask for kernels the device takes
-/// ([`MetalBackend::max_threads`]); a dispatch that still exceeds it takes the device out of
-/// use for the process, said once: slow and right rather than fast and wrong.
-#[cold]
-fn threads_exceeded(threads: usize, max: usize) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        crate::gpu::distrust(format!(
-            "metal: a kernel was dispatched with {threads} threads a threadgroup where this GPU takes {max} of it,              which computes something else: every model of this process computes on the CPU from now on, slower;              `oxinfer doctor --model ...` prints a report to send (docs/platforms.md, Threads a threadgroup)"
-        ));
-    }
 }
 
 impl<'f> FastEnc<'f> {
     pub(crate) fn new(enc: Id, f: &'f Fns) -> Self {
-        FastEnc {
-            enc,
-            f,
-            max_threads: std::sync::atomic::AtomicUsize::new(0),
-        }
+        FastEnc { enc, f }
     }
 }
 
 impl FastEnc<'_> {
     pub(crate) fn pipe(&self, p: Id) {
-        unsafe { (self.f.set_pipe)(self.enc, self.f.s_pipe, p) };
-        // SAFETY: a property read of a live pipeline state.
-        let max = unsafe { (self.f.status)(p, self.f.s_max_threads) } as usize;
-        self.max_threads.store(max, std::sync::atomic::Ordering::Relaxed);
-    }
-    /// Whether the pipeline set last takes threadgroups of `threads` (said, and the device out
-    /// of use, when not: the dispatch is then left out, its results being undefined anyway).
-    fn takes(&self, threads: usize) -> bool {
-        let max = self.max_threads.load(std::sync::atomic::Ordering::Relaxed);
-        if max != 0 && threads > max {
-            threads_exceeded(threads, max);
-            return false;
-        }
-        true
+        self.f.guard.pipe(self.enc, p);
     }
     pub(crate) fn buf(&self, b: Id, offset: usize, index: usize) {
         unsafe { (self.f.set_buf)(self.enc, self.f.s_buf, b, offset, index) };
@@ -1838,39 +1834,35 @@ impl FastEnc<'_> {
             )
         };
     }
+    /// The threads a threadgroup for the pipeline set last, for a kernel that works with any
+    /// multiple of `unit` up to `want`: `want` where the device takes it of this pipeline,
+    /// else the largest multiple of `unit` it takes ([`super::guard::fit`]).
+    pub(crate) fn fit(&self, want: usize, unit: usize) -> usize {
+        super::guard::fit(want, unit, self.f.guard.current(self.enc))
+    }
+    /// Dispatches a kernel that takes its element from the thread's position in the grid
+    /// over `n` elements by `rows`: threadgroups of `want` threads, or of what the pipeline
+    /// takes where that is less (such a kernel computes the same with any).
+    pub(crate) fn dispatch_flat(&self, n: usize, rows: usize, want: usize) {
+        let t = self.fit(want, 32);
+        self.dispatch((n.div_ceil(t), rows), t);
+    }
+    /// [`Self::fit`] among `want` halved down to `unit` (kernels that share a fixed count of
+    /// elements out: `want` is `unit` times a power of two).
+    pub(crate) fn fit_pow2(&self, want: usize, unit: usize) -> usize {
+        super::guard::fit_pow2(want, unit, self.f.guard.current(self.enc))
+    }
     pub(crate) fn dispatch(&self, groups: (usize, usize), threads: usize) {
-        let g = MtlSize {
-            w: groups.0,
-            h: groups.1,
-            d: 1,
-        };
-        let t = MtlSize { w: threads, h: 1, d: 1 };
-        if !self.takes(threads) {
-            return;
-        }
-        unsafe { (self.f.dispatch)(self.enc, self.f.s_dispatch, &g, &t) };
+        self.f.guard.dispatch(self.enc, (groups.0, groups.1, 1), threads);
     }
     /// [`Self::dispatch`] over a 3-D grid of threadgroups.
     pub(crate) fn dispatch3(&self, groups: (usize, usize, usize), threads: usize) {
-        let g = MtlSize {
-            w: groups.0,
-            h: groups.1,
-            d: groups.2,
-        };
-        let t = MtlSize { w: threads, h: 1, d: 1 };
-        if !self.takes(threads) {
-            return;
-        }
-        unsafe { (self.f.dispatch)(self.enc, self.f.s_dispatch, &g, &t) };
+        self.f.guard.dispatch(self.enc, groups, threads);
     }
     /// [`Self::dispatch`] with the threadgroup counts read by the GPU from `buf` at `offset`
     /// (three u32s, written by an earlier dispatch).
     pub(crate) fn dispatch_indirect(&self, buf: Id, offset: usize, threads: usize) {
-        let t = MtlSize { w: threads, h: 1, d: 1 };
-        if !self.takes(threads) {
-            return;
-        }
-        unsafe { (self.f.dispatch_ind)(self.enc, self.f.s_dispatch_ind, buf, offset, &t) };
+        self.f.guard.dispatch_indirect(self.enc, buf, offset, threads);
     }
     /// Makes buffers reached only through addresses resident for this encoder.
     pub(crate) fn use_resources(&self, ids: &[Id]) {
@@ -2550,7 +2542,7 @@ impl MetalBackend {
                 e.buf(st.x, tok_off, 1);
                 e.buf(st.x, 0, 2);
                 e.bytes(&mp, 3);
-                e.dispatch((1, 1), r.next_multiple_of(32));
+                e.dispatch_flat(r, 1, r.next_multiple_of(32));
                 e.barrier();
                 let p = MvParams {
                     n_out: v as u32,
@@ -2585,7 +2577,7 @@ impl MetalBackend {
                 e.buf(st.y, 0, 0);
                 e.buf(st.x, tok_off, 1);
                 e.bytes(&mp, 2);
-                e.dispatch((1, 1), 1024);
+                e.dispatch((1, 1), e.fit(1024, 32));
                 e.barrier();
             }
         });
@@ -3998,6 +3990,30 @@ impl MetalBackend {
         self.mma_pair_pipes(w, n_out, n_in)
     }
 
+    /// The routed experts' kernel of `fmt` and `part` ([`xname`]) with its rows and threads a
+    /// threadgroup: a row on 32 threads off tiled copies; on them the geometry `geo`, or
+    /// (None) [`xt_geo`]'s where the device takes its threads of the kernel, else the widest
+    /// of [`XT_GEOS`] it takes (the same rows' sums over fewer SIMD-groups: in another
+    /// order). None where it takes none.
+    fn expert_kernel(&self, fmt: MvFmt, q: (u32, u32), part: &str, geo: Option<(usize, usize)>) -> Option<(Id, (usize, usize))> {
+        if q.0 & super::GG_TILED == 0 {
+            return Some((self.named_pipeline(&xname(fmt, q, part, (1, 1)))?, (1, 32)));
+        }
+        let take = |geo: (usize, usize)| {
+            let p = self.named_pipeline(&xname(fmt, q, part, geo))?;
+            (self.max_threads(p) >= 32 * geo.1).then_some((p, (geo.0, 32 * geo.1)))
+        };
+        if let Some(geo) = geo {
+            return take(geo);
+        }
+        let first = xt_geo(part);
+        take(first).or_else(|| {
+            let mut rest: Vec<(usize, usize)> = XT_GEOS.iter().copied().filter(|g| g.1 < first.1).collect();
+            rest.sort_by_key(|g| (std::cmp::Reverse(g.1), g.0 != first.0));
+            rest.into_iter().find_map(take)
+        })
+    }
+
     fn build_plan_mode(&self, g: &Graph, tokens: usize, fast: bool, pf: bool) -> Option<MetalPlan<'_>> {
         let plan = self.build_plan_inner(g, tokens, fast, pf);
         // The checkpoint's experts the plan made tiled copies of (`expert_tables`), given back
@@ -4939,7 +4955,7 @@ impl MetalBackend {
                         }
                         emit.push(MOp::Barrier);
                         emit.push(MOp::PfTopk {
-                            pipe: self.named_pipeline("pf_topk")?,
+                            pipe: self.topk_kernel("pf_topk", n_exp)?.0,
                             logits: pf_rt,
                             sel: byte(sel),
                             n: n_exp as u32,
@@ -4978,7 +4994,7 @@ impl MetalBackend {
                     emit.push(MOp::Barrier);
                     if pf {
                         emit.push(MOp::PfTopk {
-                            pipe: self.named_pipeline("pf_topk")?,
+                            pipe: self.topk_kernel("pf_topk", n_exp)?.0,
                             logits: byte(logits),
                             sel: byte(sel),
                             n: n_exp as u32,
@@ -4992,7 +5008,7 @@ impl MetalBackend {
                         });
                     } else {
                         emit.push(MOp::Topk {
-                            pipe: self.named_pipeline("dec_topk")?,
+                            pipe: self.topk_kernel("dec_topk", n_exp)?.0,
                             logits: byte(logits),
                             sel: byte(sel),
                             n: n_exp as u32,
@@ -5243,16 +5259,19 @@ impl MetalBackend {
                         }
                         None => None,
                     };
+                    let (pair, nr_pair) = self.expert_kernel(pf.0, g, "pair", None)?;
+                    let (sum, nr_sum) = self.expert_kernel(pf.1, d, "sum", None)?;
+                    // (Every token's sums in one dispatch: of the sums' geometry.)
                     let tb = if mt && lora.is_none() && xb_on() {
-                        self.named_pipeline(&xname(pf.1, d, "bsum"))
+                        self.expert_kernel(pf.1, d, "bsum", Some((nr_sum.0, nr_sum.1 / 32))).map(|k| k.0)
                     } else {
                         None
                     };
                     emit.push(MOp::Experts {
                         tb,
-                        pair: self.named_pipeline(&xname(pf.0, g, "pair"))?,
-                        sum: self.named_pipeline(&xname(pf.1, d, "sum"))?,
-                        nr: [xrows(g, "pair"), xrows(d, "sum")],
+                        pair,
+                        sum,
+                        nr: [nr_pair, nr_sum],
                         tabs,
                         fused,
                         gelu: ex.gelu,
@@ -6190,7 +6209,9 @@ impl MetalBackend {
                         _ => None,
                     }
                     .filter(|_| half.is_some() || cache_half)
-                    .and_then(|(n, q, th)| Some((self.named_pipeline(n)?, q, th)));
+                    .and_then(|(n, q, th)| Some((self.named_pipeline(n)?, q, th)))
+                    // (`pfm_512` on 256 threads: where the device takes them of it.)
+                    .filter(|&(p, _, th)| self.max_threads(p) >= th);
                     if mma.is_none() {
                         if cache_half {
                             // (No f32 kernel reads half caches.)
@@ -7410,7 +7431,11 @@ impl MetalPlan<'_> {
                 e.bytes(p, 6);
                 e.bytes(&ts, 7);
                 // A SIMD-group per state row, 8 rows a threadgroup.
-                e.dispatch((p.nh as usize, (p.hd as usize).div_ceil(8)), 256);
+                {
+                    // (A SIMD-group a row of the state: any count of them a threadgroup.)
+                    let th = e.fit(256, 32);
+                    e.dispatch((p.nh as usize, (p.hd as usize).div_ceil(th / 32)), th);
+                }
             }
             MOp::Norm {
                 pipe,
@@ -7431,16 +7456,16 @@ impl MetalPlan<'_> {
                     e.buf(arena, *x, 0);
                     e.buf(arena, *out, 1);
                     e.bytes(&[sx as u32, so as u32], 4);
-                    e.dispatch((*rows, t), *threads);
+                    e.dispatch((*rows, t), e.fit(*threads, 32));
                 } else if native {
                     e.buf(arena, *x, 0);
                     e.buf(arena, *out, 1);
-                    e.dispatch((t, 1), *threads);
+                    e.dispatch((t, 1), e.fit(*threads, 32));
                 } else {
                     for j in 0..t {
                         e.buf(arena, *x + j * sx * 4, 0);
                         e.buf(arena, *out + j * so * 4, 1);
-                        e.dispatch((*rows, 1), *threads);
+                        e.dispatch((*rows, 1), e.fit(*threads, 32));
                     }
                 }
             }
@@ -7481,7 +7506,7 @@ impl MetalPlan<'_> {
                 for j in 0..t {
                     e.buf(arena, *logits + j * sl, 0);
                     e.buf(arena, *sel + j * ss, 1);
-                    e.dispatch((1, 1), (*n as usize).next_multiple_of(32));
+                    e.dispatch((1, 1), e.fit((*n as usize).next_multiple_of(32), 32));
                 }
             }
             MOp::Experts {
@@ -7679,7 +7704,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *wn, 4);
                 e.bytes(p, 5);
                 e.bytes(&ts, 6);
-                e.dispatch((1, t), *threads);
+                e.dispatch((1, t), e.fit(*threads, 32));
             }
             MOp::Ew {
                 a, b, out, n, p, t: tk, ..
@@ -7692,7 +7717,7 @@ impl MetalPlan<'_> {
                 e.bytes(p, 3);
                 e.bytes(n, 4);
                 e.bytes(&ts, 5);
-                e.dispatch(((*n as usize).div_ceil(256), t), 256);
+                e.dispatch_flat(*n as usize, t, 256);
             }
             MOp::LoraDown { .. } | MOp::LoraUp { .. } => self.encode_lora(e, op, arena, consts, t),
             MOp::Fold { pipe, x, out, signs, p } => {
@@ -7701,7 +7726,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 1);
                 e.buf(consts, *signs, 2);
                 e.bytes(p, 3);
-                e.dispatch(((p.n / p.block) as usize, t), p.block.min(1024) as usize);
+                e.dispatch(((p.n / p.block) as usize, t), e.fit(p.block.min(1024) as usize, 32));
             }
             MOp::Glu {
                 g, u, out, n, gelu, t: tk, ..
@@ -7713,7 +7738,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 2);
                 e.bytes(&[*n, *gelu], 3);
                 e.bytes(&ts, 4);
-                e.dispatch(((*n as usize).div_ceil(256), t), 256);
+                e.dispatch_flat(*n as usize, t, 256);
             }
             MOp::GdnConv {
                 x,
@@ -7735,7 +7760,7 @@ impl MetalPlan<'_> {
                 e.bytes(&[*dim, *kc], 4);
                 e.bytes(&[t as u32, sx, so, bias.is_some() as u32], 5);
                 e.buf(consts, bias.unwrap_or(0), 6);
-                e.dispatch(((*dim as usize).div_ceil(256), 1), 256);
+                e.dispatch_flat(*dim as usize, 1, 256);
             }
             MOp::GdnRule {
                 c,
@@ -7840,7 +7865,7 @@ impl MetalPlan<'_> {
                         e.buf(arena, gt, 2);
                         e.bytes(&p, 3);
                         e.bytes(hd, 4);
-                        e.dispatch((p.nh as usize, 1), 256);
+                        e.dispatch((p.nh as usize, 1), e.fit(256, 32));
                     }
                 }
             }
@@ -7862,7 +7887,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 3);
                 e.bytes(&[*n, *hc], 4);
                 e.bytes(&ts, 5);
-                e.dispatch((*hc as usize, t), 1024);
+                e.dispatch((*hc as usize, t), e.fit(1024, 32));
             }
             MOp::LoopBlend {
                 a,
@@ -7884,7 +7909,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *coef, 4);
                 e.bytes(p, 5);
                 e.bytes(&ts, 6);
-                e.dispatch((*hc as usize, t), 1024);
+                e.dispatch((*hc as usize, t), e.fit(1024, 32));
             }
             MOp::QsaKey {
                 pipe, k, kv, w, p, t: tk, ..
@@ -7939,7 +7964,7 @@ impl MetalPlan<'_> {
                         e.buf(arena, *scores + (j - g0) * ss, 3);
                         e.bytes(&p, 4);
                         e.buf(arena, cs + j * 2 * p.half_rot as usize * 4, 5);
-                        e.dispatch(((p.nb as usize).div_ceil(256), 1), 256);
+                        e.dispatch_flat(p.nb as usize, 1, 256);
                     }
                     e.barrier();
                     for j in g0..g1 {
@@ -7948,7 +7973,7 @@ impl MetalPlan<'_> {
                         e.buf(arena, *scores + (j - g0) * ss, 0);
                         e.buf(arena, sel + j * sl, 1);
                         e.bytes(&[nb as u32, *top as u32, r as u32, (pos + j) as u32], 2);
-                        e.dispatch((1, 1), 1024);
+                        e.dispatch((1, 1), e.fit(1024, 32));
                     }
                     g0 = g1;
                 }
@@ -8124,7 +8149,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, l.u + j * su, 1);
                 e.buf(arena, *sel + j * ssel, 5);
                 e.buf(arena, *act + j * sact, 6);
-                e.dispatch((mi.div_ceil(256), k), 256);
+                e.dispatch_flat(mi, k, 256);
             }
             e.barrier();
         }
@@ -8168,7 +8193,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, l.u + j * su, 0);
                 e.buf(arena, *sel + j * ssel, 4);
                 e.buf(arena, *y + j * sy, 5);
-                e.dispatch((h.div_ceil(256), 1), 256);
+                e.dispatch_flat(h, 1, 256);
             }
         }
     }
@@ -8502,7 +8527,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *gate, 2);
                 e.bytes(n, 3);
                 e.bytes(ts, 4);
-                e.dispatch(((*n as usize).div_ceil(256), t), 256);
+                e.dispatch_flat(*n as usize, t, 256);
             }
             MOp::PfTopk {
                 pipe,
@@ -8520,7 +8545,7 @@ impl MetalPlan<'_> {
                 e.bytes(&[*n, *k, if *sigmoid { 2 } else { scale.is_some() as u32 }, 0], 2);
                 e.buf(consts, scale.unwrap_or(0), 3);
                 e.bytes(ts, 4);
-                e.dispatch((t, 1), (*n as usize).next_multiple_of(32));
+                e.dispatch((t, 1), e.fit((*n as usize).next_multiple_of(32), 32));
             }
             MOp::PfExperts(i, phase) => {
                 let x = &pf.experts[*i];
@@ -8702,7 +8727,7 @@ impl MetalPlan<'_> {
                     e.bytes(p, 7);
                     e.bytes(&two, 8);
                     let w = if two != 0 { 2 * p.n } else { p.n } as usize;
-                    e.dispatch((w.div_ceil(256), er), 256);
+                    e.dispatch_flat(w, er, 256);
                     e.barrier();
                 };
                 if all
@@ -8910,7 +8935,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, *kh, 2);
                     e.buf(arena, *vh, 3);
                     e.bytes(&[*n4, lo as u32], 4);
-                    e.dispatch(((*n4 as usize).div_ceil(256), pos - lo), 256);
+                    e.dispatch_flat(*n4 as usize, pos - lo, 256);
                 }
             }
             MOp::PfAttn {
@@ -8960,10 +8985,10 @@ impl MetalPlan<'_> {
                 e.bytes(&[*dim, *kc], 4);
                 e.bytes(&[t as u32, *sx, *so, bias.is_some() as u32], 5);
                 e.buf(consts, bias.unwrap_or(0), 6);
-                e.dispatch(((*dim as usize).div_ceil(256), t), 256);
+                e.dispatch_flat(*dim as usize, t, 256);
                 e.barrier();
                 e.pipe(shift);
-                e.dispatch(((*dim as usize).div_ceil(256), 1), 256);
+                e.dispatch_flat(*dim as usize, 1, 256);
             }
             // A threadgroup per token.
             MOp::QsaKey {
@@ -9473,7 +9498,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 1);
                 e.buf(consts, w.unwrap_or(0), 2);
                 e.bytes(p, 3);
-                e.dispatch((*rows, 1), *threads);
+                e.dispatch((*rows, 1), e.fit(*threads, 32));
             }
             MOp::Mv {
                 pipe,
@@ -9503,7 +9528,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *sel, 1);
                 e.bytes(&[*n, *k, if *sigmoid { 2 } else { scale.is_some() as u32 }, *slow], 2);
                 e.buf(consts, scale.unwrap_or(0), 3);
-                e.dispatch((1, 1), (*n as usize).next_multiple_of(32));
+                e.dispatch((1, 1), e.fit((*n as usize).next_multiple_of(32), 32));
             }
             MOp::Experts {
                 pair,
@@ -9624,7 +9649,7 @@ impl MetalPlan<'_> {
                     e.buf(consts, *w0, 7);
                     e.bytes(np, 8);
                 }
-                e.dispatch((1, 1), *threads);
+                e.dispatch((1, 1), e.fit(*threads, 32));
             }
             MOp::Ew { pipe, a, b, out, n, p, .. } => {
                 e.pipe(*pipe);
@@ -9633,7 +9658,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 2);
                 e.bytes(p, 3);
                 e.bytes(n, 4);
-                e.dispatch(((*n as usize).div_ceil(256), 1), 256);
+                e.dispatch_flat(*n as usize, 1, 256);
             }
             MOp::PleGate {
                 pipe, k, q, v, out, n, hc, ..
@@ -9644,7 +9669,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *v, 2);
                 e.buf(arena, *out, 3);
                 e.bytes(&[*n, *hc], 4);
-                e.dispatch((*hc as usize, 1), 1024);
+                e.dispatch((*hc as usize, 1), e.fit(1024, 32));
             }
             MOp::LoopBlend {
                 pipe,
@@ -9664,7 +9689,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 3);
                 e.buf(consts, *coef, 4);
                 e.bytes(p, 5);
-                e.dispatch((*hc as usize, 1), 1024);
+                e.dispatch((*hc as usize, 1), e.fit(1024, 32));
             }
             MOp::Steer { pipe, x, hot, cold, p } => {
                 e.pipe(*pipe);
@@ -9672,7 +9697,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *hot, 1);
                 e.buf(arena, *cold, 2);
                 e.bytes(p, 3);
-                e.dispatch((1, 1), 1024);
+                e.dispatch((1, 1), e.fit(1024, 32));
             }
             MOp::NeuronEdit { pipe, act, hot, n } => {
                 e.pipe(*pipe);
@@ -9689,7 +9714,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 1);
                 e.buf(consts, *signs, 2);
                 e.bytes(p, 3);
-                e.dispatch(((p.n / p.block) as usize, 1), p.block.min(1024) as usize);
+                e.dispatch(((p.n / p.block) as usize, 1), e.fit(p.block.min(1024) as usize, 32));
             }
             MOp::Glu {
                 pipe, g, u, out, n, gelu, ..
@@ -9699,7 +9724,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *u, 1);
                 e.buf(arena, *out, 2);
                 e.bytes(&[*n, *gelu], 3);
-                e.dispatch(((*n as usize).div_ceil(256), 1), 256);
+                e.dispatch_flat(*n as usize, 1, 256);
             }
             MOp::GdnConv {
                 pipe,
@@ -9727,7 +9752,7 @@ impl MetalPlan<'_> {
                 if let Some(b) = bias {
                     e.buf(consts, *b, 6);
                 }
-                e.dispatch(((*dim as usize).div_ceil(256), 1), 256);
+                e.dispatch_flat(*dim as usize, 1, 256);
             }
             MOp::Mamba2 {
                 pipe,
@@ -9749,7 +9774,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *cst, 5);
                 e.bytes(p, 6);
                 e.buf(sti[*state].0, sti[*state].1, 7);
-                e.dispatch((p.nh as usize, 1), 256);
+                e.dispatch((p.nh as usize, 1), e.fit(256, 32));
             }
             MOp::GdnRule {
                 pipe,
@@ -9812,7 +9837,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, *scores, 3);
                     e.bytes(&p, 4);
                     e.bytes_slice(&cs[*c0..*c0 + 2 * p.half_rot as usize], 5);
-                    e.dispatch((nb.div_ceil(256), 1), 256);
+                    e.dispatch_flat(nb, 1, 256);
                 }
             }
             MOp::QsaTopk {
@@ -9824,7 +9849,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, *scores, 0);
                     e.buf(arena, *sel, 1);
                     e.bytes(&[nb as u32, *top as u32, *r as u32, pos as u32], 2);
-                    e.dispatch((1, 1), 1024);
+                    e.dispatch((1, 1), e.fit(1024, 32));
                 }
             }
             MOp::Attn {
@@ -9908,7 +9933,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, gate.unwrap_or(0), 2);
                     e.bytes(&p, 3);
                     e.bytes(hd, 4);
-                    e.dispatch((p.nh as usize, 1), 256);
+                    e.dispatch((p.nh as usize, 1), e.fit(256, 32));
                 }
             }
         }
@@ -10177,7 +10202,7 @@ impl MetalPlan<'_> {
                 if let Some(b) = bias {
                     e.buf(consts, *b, 6);
                 }
-                e.dispatch(((*dim as usize).div_ceil(256), 1), 256);
+                e.dispatch_flat(*dim as usize, 1, 256);
             }
             MOp::Mamba2 {
                 pipe,
@@ -10202,7 +10227,7 @@ impl MetalPlan<'_> {
                 e.buf(consts, *cst, 5);
                 e.bytes(p, 6);
                 e.buf(sti[*state].0, sti[*state].1, 7);
-                e.dispatch((p.nh as usize, 1), 256);
+                e.dispatch((p.nh as usize, 1), e.fit(256, 32));
             }
             MOp::GdnRule {
                 pipe,
@@ -10294,7 +10319,7 @@ impl MetalPlan<'_> {
                         e.buf(arena, *scores + s * ss, 3);
                         e.bytes(&p, 4);
                         e.buf(arena, cs + j * 2 * p.half_rot as usize * 4, 5);
-                        e.dispatch((nb(j).div_ceil(256), 1), 256);
+                        e.dispatch_flat(nb(j), 1, 256);
                     }
                     e.barrier();
                     for (s, &j) in rows.iter().enumerate() {
@@ -10302,7 +10327,7 @@ impl MetalPlan<'_> {
                         e.buf(arena, *scores + s * ss, 0);
                         e.buf(arena, sel + j * sl, 1);
                         e.bytes(&[nb(j) as u32, *top as u32, r as u32, poss[j] as u32], 2);
-                        e.dispatch((1, 1), 1024);
+                        e.dispatch((1, 1), e.fit(1024, 32));
                     }
                 }
             }
@@ -10411,7 +10436,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, gt, 2);
                     e.bytes(&p, 3);
                     e.bytes(hd, 4);
-                    e.dispatch((p.nh as usize, 1), 256);
+                    e.dispatch((p.nh as usize, 1), e.fit(256, 32));
                 }
             }
             _ => unreachable!("not a KV op"),
@@ -10993,12 +11018,12 @@ impl MetalPlan<'_> {
                         e.pipe(ch.amax_part);
                         e.buf(arena, 0, 0);
                         e.bytes(&ap, 1);
-                        e.dispatch((vocab.div_ceil(1024), 1), 256);
+                        e.dispatch((vocab.div_ceil(1024), 1), e.fit_pow2(256, 32));
                         e.barrier();
                         e.pipe(ch.amax_fin);
                         e.buf(arena, 0, 0);
                         e.bytes(&ap, 1);
-                        e.dispatch((1, 1), 1024);
+                        e.dispatch((1, 1), e.fit(1024, 32));
                     }
                     (f.void)(enc, f.s_end);
                     (f.void)(cb, f.s_commit);
@@ -11095,7 +11120,7 @@ impl MetalPlan<'_> {
                         e.buf(a.0, a.1, 0);
                         e.buf(h.0, h.1, 1);
                         e.bytes(&(n as u32), 2);
-                        e.dispatch((n.div_ceil(256), 1), 256);
+                        e.dispatch_flat(n, 1, 256);
                     }
                 })
                 .0;
@@ -11246,6 +11271,10 @@ impl MetalBackend {
         let (nr, threads) = tiled.map_or((1, 32), |(r, k)| (r, 32 * k));
         let sn = if batched { "bsum" } else { "sum" };
         let (pair, sum) = (self.named_pipeline(&name(fg, "pair"))?, self.named_pipeline(&name(fd, sn))?);
+        // (A geometry of more threads a threadgroup than the device takes of the kernels.)
+        if self.max_threads(pair) < threads || self.max_threads(sum) < threads {
+            return None;
+        }
         let (tg, tu, td) = (&tabs[0], &tabs[if fused { 0 } else { 1 }], tabs.last().unwrap());
         let xbp = [nt as u32, h as u32, ssel as u32, (k * mi) as u32, h as u32, 0, 0, 0];
         let p = |n_out: usize, n_in: usize, mode: MvMode, q: u32, r2: usize| MvParams {
@@ -11870,7 +11899,7 @@ mod tests {
                     e.buf(st.x, 0, 2);
                     e.bytes(&[3.0f32, sc, 0.0, 0.0], 3);
                     e.bytes(&(n_in as u32), 4);
-                    e.dispatch((n_in.div_ceil(256), 1), 256);
+                    e.dispatch_flat(n_in, 1, 256);
                     e.barrier();
                     encode_mv(e, spipe, snr, sks, &w, None, (st.x, 0), (st.y, 0), MvMode::Store, (st.y, 0));
                     e.barrier();
@@ -11880,7 +11909,7 @@ mod tests {
                     e.buf(st.y, 4096 * 4, 2);
                     e.bytes(&[4.0f32, hc as f32, 0.0, sc], 3);
                     e.bytes(&(n as u32), 4);
-                    e.dispatch((n.div_ceil(256), 1), 256);
+                    e.dispatch_flat(n, 1, 256);
                 });
                 assert!(ok);
                 let y = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, 12288) };
@@ -12047,12 +12076,12 @@ mod tests {
                 e.pipe(apart);
                 e.buf(arena, 0, 0);
                 e.bytes(&p, 1);
-                e.dispatch((v.len().div_ceil(1024), 1), 256);
+                e.dispatch((v.len().div_ceil(1024), 1), e.fit_pow2(256, 32));
                 e.barrier();
                 e.pipe(afin);
                 e.buf(arena, 0, 0);
                 e.bytes(&p, 1);
-                e.dispatch((1, 1), 1024);
+                e.dispatch((1, 1), e.fit(1024, 32));
             });
             assert!(ok);
             let got = unsafe { *(ap as *const u32).add(1) };
@@ -12068,7 +12097,6 @@ mod tests {
     fn dec_topk_paths_agree() {
         let Ok(be) = MetalBackend::new() else { return };
         let f = Fns::new(&be);
-        let pipe = be.named_pipeline("dec_topk").unwrap();
         let new_len: MsgNewBufLen = be.o.msg_send();
         let arena = unsafe { new_len(be.device, be.sels.new_buffer_len, 4096 * 4, 0) };
         assert!(!arena.is_null());
@@ -12109,12 +12137,14 @@ mod tests {
                 let mut outs = Vec::new();
                 for slow in [0u32, 1] {
                     let (ok, _) = run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| {
+                        // (The kernel a plan is given for `n` experts on this device.)
+                        let (pipe, threads) = be.topk_kernel("dec_topk", n).expect("a top-k kernel");
                         e.pipe(pipe);
                         e.buf(arena, 0, 0);
                         e.buf(arena, 1024 * 4, 1);
                         e.bytes(&[n as u32, k as u32, 1u32, slow], 2);
                         e.buf(arena, 2048 * 4, 3);
-                        e.dispatch((1, 1), n.next_multiple_of(32));
+                        e.dispatch((1, 1), threads);
                     });
                     assert!(ok);
                     outs.push(unsafe { std::slice::from_raw_parts(ap.add(1024), 2 * k).to_vec() });
@@ -12205,7 +12235,10 @@ mod tests {
             e.buf(arena, o_c * 4, 5);
             e.bytes(&p, 6);
             e.bytes(&ts, 7);
-            e.dispatch((nh, hd.div_ceil(8)), 256);
+            {
+                let th = e.fit(256, 32);
+                e.dispatch((nh, hd.div_ceil(th / 32)), th);
+            }
             e.barrier();
             e.pipe(chunk);
             e.buf(arena, o_x * 4, 0);
@@ -12259,8 +12292,7 @@ mod tests {
         let Ok(be) = MetalBackend::new() else { return };
         let f = Fns::new(&be);
         let new_len: MsgNewBufLen = be.o.msg_send();
-        let max: MsgU = be.o.msg_send();
-        let real = |p: Id| unsafe { max(p, be.o.sel(c"maxTotalThreadsPerThreadgroup")) } as usize;
+        let real = |p: Id| be.guard.device_limit(p);
         let (mut compared, mut worst) = (0, 0f32);
         for (nk, nv, hdk, hdv) in [
             (2usize, 4usize, 128usize, 128usize),
@@ -12295,7 +12327,12 @@ mod tests {
                 "the kernel on {tn} threads: {}",
                 real(narrow)
             );
-            if real(wide) < tw || real(wide_t) < tw {
+            // (`OXINFER_METAL_MAX_THREADS`: the dispatches are held to it.)
+            if be.max_threads(narrow) < tn || be.max_threads(narrow_t) < tn {
+                eprintln!("[heads of {hdk} by {hdv}: no kernel on {tn} threads under OXINFER_METAL_MAX_THREADS]");
+                continue;
+            }
+            if be.max_threads(wide) < tw || be.max_threads(wide_t) < tw {
                 // (Only the narrow kernels run here: nothing to hold them against but the
                 // models' own comparisons with the CPU.)
                 eprintln!(
@@ -12451,7 +12488,7 @@ mod tests {
                 e.buf(arena, o_c * 4, 5);
                 e.bytes(&p, 6);
                 e.buf(arena, o_s1 * 4, 7);
-                e.dispatch((nh, 1), 256);
+                e.dispatch((nh, 1), e.fit(256, 32));
             });
         }
         run(&|e| {
@@ -12464,7 +12501,10 @@ mod tests {
             e.buf(arena, o_c * 4, 5);
             e.bytes(&p, 6);
             e.bytes(&[t as u32, sx as u32, sz as u32, inner as u32], 7);
-            e.dispatch((nh, hd.div_ceil(8)), 256);
+            {
+                let th = e.fit(256, 32);
+                e.dispatch((nh, hd.div_ceil(th / 32)), th);
+            }
         });
         let bits = |a: &[f32], o: usize, n: usize| a[o..o + n].iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(a, o_y1, t * inner), bits(a, o_y2, t * inner), "mamba2 outputs");
@@ -12494,7 +12534,7 @@ mod tests {
                 e.bytes(&gc, 4);
                 e.buf(arena, o_s1 * 4, 5);
                 e.buf(arena, o_b * 4, 6);
-                e.dispatch((dim.div_ceil(256), 1), 256);
+                e.dispatch_flat(dim, 1, 256);
             });
         }
         let multi = be.named_pipeline("dec_gdn_conv_t").unwrap();
@@ -12507,7 +12547,7 @@ mod tests {
             e.bytes(&gc, 4);
             e.bytes(&[t as u32, dim as u32, dim as u32, 1], 5);
             e.buf(arena, o_b * 4, 6);
-            e.dispatch((dim.div_ceil(256), 1), 256);
+            e.dispatch_flat(dim, 1, 256);
         });
         let (conv, shift) = (be.named_pipeline("pf_conv").unwrap(), be.named_pipeline("pf_conv_state").unwrap());
         run(&|e| {
@@ -12519,10 +12559,10 @@ mod tests {
             e.bytes(&gc, 4);
             e.bytes(&[t as u32, dim as u32, dim as u32, 1], 5);
             e.buf(arena, o_b * 4, 6);
-            e.dispatch((dim.div_ceil(256), t), 256);
+            e.dispatch_flat(dim, t, 256);
             e.barrier();
             e.pipe(shift);
-            e.dispatch((dim.div_ceil(256), 1), 256);
+            e.dispatch_flat(dim, 1, 256);
         });
         assert_eq!(bits(a, o_y1, t * dim), bits(a, o_y2, t * dim), "dec_gdn_conv_t with a bias");
         assert_eq!(bits(a, o_y1, t * dim), bits(a, o_y3, t * dim), "pf_conv with a bias");
@@ -12537,16 +12577,16 @@ mod tests {
             a[1024 + i] = lcg(&mut seed) * 0.1;
         }
         a[1024 + n] = 2.5;
-        let topk = be.named_pipeline("dec_topk").unwrap();
+        let (topk, threads) = be.topk_kernel("dec_topk", n).unwrap();
         run(&|e| {
             e.pipe(topk);
             e.buf(arena, 0, 0);
             e.buf(arena, 2048 * 4, 1);
             e.bytes(&[n as u32, k as u32, 2u32, 0], 2);
             e.buf(arena, 1024 * 4, 3);
-            e.dispatch((1, 1), n);
+            e.dispatch((1, 1), threads);
         });
-        let pf = be.named_pipeline("pf_topk").unwrap();
+        let (pf, threads) = be.topk_kernel("pf_topk", n).unwrap();
         run(&|e| {
             e.pipe(pf);
             e.buf(arena, 0, 0);
@@ -12554,7 +12594,7 @@ mod tests {
             e.bytes(&[n as u32, k as u32, 2u32, 0], 2);
             e.buf(arena, 1024 * 4, 3);
             e.bytes(&[n as u32, 2 * k as u32, 0, 0], 4);
-            e.dispatch((1, 1), n);
+            e.dispatch((1, 1), threads);
         });
         assert_eq!(bits(a, 2048, 2 * k), bits(a, 3072, 2 * k), "pf_topk sigmoid routing");
         // The host: the top k of sigmoid + bias, their sigmoids renormalized, times the scale.
@@ -13724,7 +13764,7 @@ mod tests {
                             e.buf(wq.id, wq.offset_bytes, 2);
                             e.bytes(&p, 3);
                             e.bytes(&(hd as u32), 4);
-                            e.dispatch((nh, 1), 256);
+                            e.dispatch((nh, 1), e.fit(256, 32));
                             e.barrier();
                         }
                     };
@@ -13855,7 +13895,7 @@ mod tests {
                         e.buf(wq.id, wq.offset_bytes, 2);
                         e.bytes(&p, 3);
                         e.bytes(&(hd as u32), 4);
-                        e.dispatch((nh, 1), 256);
+                        e.dispatch((nh, 1), e.fit(256, 32));
                         e.barrier();
                     };
                     let enc = |e: &FastEnc| (0..nl).for_each(|li| enc1(e, li));

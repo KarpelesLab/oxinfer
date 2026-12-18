@@ -29,7 +29,7 @@
 use super::decode::{
     FastEnc, Fns, MvFmt, MvMode, MvParams, MvWeight, MvkPipe, begin_enc, encode_mv, end_commit, end_timed, run_concurrent, wait_timed,
 };
-use super::{GGUF_GPU_TYPES, Id, IntoInnerUnsafe, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
+use super::{GGUF_GPU_TYPES, Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::generate::Chain;
 use crate::ggml::GgmlType;
 use crate::gpu::WeightRef;
@@ -1665,30 +1665,20 @@ fn library(be: &MetalBackend) -> anyhow::Result<&'static Lib> {
 
 impl Lib {
     fn pipeline(&self, be: &MetalBackend, name: &str) -> Option<Id> {
-        use super::{Msg1, MsgNewPipe, MsgVoid};
         let mut m = self.pipes.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(&p) = m.get(name) {
             return Some(p as Id);
         }
-        let o = &be.o;
-        let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id =
-            unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-        let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-        let cname = std::ffi::CString::new(name).ok()?;
-        let ns = unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), cname.as_ptr()) };
-        let msg_fn: Msg1 = o.msg_send();
-        let f = unsafe { msg_fn(self.lib, o.sel(c"newFunctionWithName:"), ns) };
-        if f.is_null() {
-            return None;
-        }
-        let new_pipe: MsgNewPipe = o.msg_send();
-        let mut err: Id = std::ptr::null_mut();
-        let p = unsafe { new_pipe(be.device, o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-        let void: MsgVoid = o.msg_send();
-        unsafe { void(f, be.sels.release) };
-        if p.is_null() {
-            return None;
-        }
+        let narrow = |sg: usize| {
+            super::libcache::library(
+                &be.o,
+                be.device,
+                &super::guard::narrow_src(&shader_src(self.mma, self.units), sg),
+                self.units,
+            )
+            .ok()
+        };
+        let p = super::guard::kernel_pipeline(&be.o, be.device, &be.guard, self.lib, name, &narrow).ok()?;
         m.insert(name.to_string(), p as usize);
         Some(p)
     }
@@ -4223,7 +4213,12 @@ impl InkMetal {
                 e.buf(self.consts, 0, 4);
                 e.bytes(&cp, 5);
                 e.buf(sd.rings[3].0, 0, 6);
-                e.dispatch((h.div_ceil(32 / ld.exp.lpr.1 as usize), 1), 32 * self.topk);
+                // (A SIMD-group an expert, or the experts in turn on the SIMD-groups the device
+                // takes of the kernel.)
+                e.dispatch(
+                    (h.div_ceil(32 / ld.exp.lpr.1 as usize), 1),
+                    super::guard::fit(32 * self.topk, 32, self.be.max_threads(ld.exp.dconv)),
+                );
                 e.barrier();
                 return;
             }
@@ -5198,6 +5193,11 @@ impl InkMetal {
         if sp.is_some_and(|s| s.inv_t > 0.0 && (!s.inv_t.is_finite() || self.unpadded.div_ceil(256) > 1024)) {
             return None;
         }
+        // (The draws are written for one threadgroup of 1024: where the device takes fewer of
+        // one, the host draws from each pass's logits.)
+        if sp.is_some_and(|s| s.inv_t > 0.0 && self.be.max_threads(if s.cut.is_some() { self.p.fsamp } else { self.p.samp }) < 1024) {
+            return None;
+        }
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         if sess.dev.is_none() && !self.upload(m, sess) {
             sess.dev = None;
@@ -6001,6 +6001,10 @@ mod samp_tests {
         let lib = library(&be).unwrap();
         let f = Fns::new(&be);
         let (softcap, fsamp) = (lib.pipeline(&be, "ink_softcap").unwrap(), lib.pipeline(&be, "ink_fsamp").unwrap());
+        if be.max_threads(fsamp) < 1024 || be.max_threads(softcap) < 256 {
+            eprintln!("the device takes fewer than 1024 threads of ink_fsamp: the host draws there");
+            return;
+        }
         let u = 201_024usize;
         let n = u.div_ceil(256);
         let (x_off, cap_off, am_off) = (0usize, u, 2 * u);

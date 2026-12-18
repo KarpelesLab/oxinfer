@@ -8,6 +8,27 @@
 // indices), each an index into the kind's table; 200 bf16, 201 f16, 202 f32 rows. Rows are
 // whole 32-bit words (n a multiple of 32) at any address (read from the word before).
 #include <metal_stdlib>
+// The SIMD-groups and threads of the threadgroups that the kernels dispatched with 256
+// threads are written for: 8 and 256, or fewer in the library compiled for a device that
+// takes fewer threads of one of them (`metal_guard.rs`, NARROW).
+#ifndef OX_SG
+#define OX_SG 8
+#endif
+#define OX_NT (OX_SG * 32)
+// The sum and the maximum of a value a SIMD-group (`r[0 .. OX_SG]`).
+#if OX_SG == 8
+#define OX_SUM(r) (((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])))
+#define OX_MAX(r) max(max(max(r[0], r[1]), max(r[2], r[3])), max(max(r[4], r[5]), max(r[6], r[7])))
+#elif OX_SG == 4
+#define OX_SUM(r) ((r[0] + r[1]) + (r[2] + r[3]))
+#define OX_MAX(r) max(max(r[0], r[1]), max(r[2], r[3]))
+#elif OX_SG == 2
+#define OX_SUM(r) (r[0] + r[1])
+#define OX_MAX(r) max(r[0], r[1])
+#else
+#define OX_SUM(r) (r[0])
+#define OX_MAX(r) (r[0])
+#endif
 using namespace metal;
 
 // 64 bits of a row of `nbits` bits from bit `bit` on, zero past its end; the row starts `boff`
@@ -156,18 +177,23 @@ template <uint NR>
 inline void lq_mv_body(device const uchar* w, device const float* sc, device const float* x, device float* y, constant MVP& p,
                        device const float* gate, device const uint* idx, device const float* signs, LqLora lo, uint tg, uint tid,
                        uint sg, uint lane, threadgroup float* xs, threadgroup float* red) {
+    // (A row's SIMD-groups: p.ks, at most the threadgroup's.)
+#if OX_SG == 8
     uint ks = p.ks, n = p.n_in;
-    uint rpt = 8u / ks * NR;
+#else
+    uint ks = min(p.ks, uint(OX_SG)), n = p.n_in;
+#endif
+    uint rpt = uint(OX_SG) / ks * NR;
     uint r0 = tg * rpt + (sg / ks) * NR, part = sg % ks;
     float acc[NR];
     if (p.fold != 0u) {
-        for (uint i = tid; i < n; i += 256u) {
+        for (uint i = tid; i < n; i += OX_NT) {
             float a = x[i];
             xs[i] = p.has_signs != 0u ? a * signs[i] : a;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        lq_fwht_blocks(xs, n, p.block, tid, 256u);
-        for (uint i = tid; i < n; i += 256u) xs[i] *= p.fscale;
+        lq_fwht_blocks(xs, n, p.block, tid, OX_NT);
+        for (uint i = tid; i < n; i += OX_NT) xs[i] *= p.fscale;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < NR; j++) {
             uint r = min(r0 + j, p.n_out - 1u);
@@ -228,9 +254,9 @@ inline void lq_mvt_body(device const uchar* w, device const float* sc, device co
                         device const float* gate, device const uint* idx, LqLora lo, uint tg, uint tid, uint sg, uint lane,
                         threadgroup float* tab) {
     uint tl = p.kind <= 4u ? 4096u : (p.kind < 200u ? (1u << (p.kind - 100u)) : 0u);
-    for (uint i = tid; i < tl; i += 256u) tab[i] = sc[p.n_out + i];
+    for (uint i = tid; i < tl; i += OX_NT) tab[i] = sc[p.n_out + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint r0 = (tg * 8u + sg) * NR;
+    uint r0 = (tg * OX_SG + sg) * NR;
     float acc[NR];
     for (uint j = 0; j < NR; j++) {
         uint r = min(r0 + j, p.n_out - 1u);
@@ -358,9 +384,9 @@ inline void lq_xrows(uint k, device const uchar* q, device const uchar* scl, dev
                      device const float* x, device float* out, uint n_out, uint n_in, uint s, uint tgx, uint tid, uint sg, uint lane,
                      threadgroup float* tt) {
     uint tl = k <= 4u ? 4096u : (k < 200u ? (1u << (k - 100u)) : 0u);
-    for (uint i = tid; i < tl; i += 256u) tt[i] = tab[i];
+    for (uint i = tid; i < tl; i += OX_NT) tt[i] = tab[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint r0 = (tgx * 8u + sg) * LQ_XR;
+    uint r0 = (tgx * OX_SG + sg) * LQ_XR;
     for (uint j = 0; j < LQ_XR; j++) {
         uint r = r0 + j;
         if (r >= n_out) break;
@@ -476,8 +502,47 @@ struct HCA { uint h; uint hc; uint post; float eps; float fscale; uint block; ui
 kernel void lq_hca(device float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
                    device const float* w [[buffer(3)]], device const float* signs [[buffer(4)]], device float* xn [[buffer(5)]],
                    device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint tid [[thread_index_in_threadgroup]],
-                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                   uint nt [[threads_per_threadgroup]]) {
     threadgroup float v[8192];
+    if (nt != 1024u) {
+        // A device that takes fewer threads of this kernel: `nt` of them (a multiple of 32),
+        // thread t the values t, t + nt, ... of every stream (hc <= 8), each stream's sum over
+        // the SIMD-groups in their order (another order than the 1024 threads': within
+        // rounding), the values read back from `xw` where the 1024 hold theirs.
+        const uint n = p.h * p.hc, nsg = nt / 32u;
+        float ss[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        for (uint i = tid; i < n; i += nt) {
+            uint s = i / p.h;
+            float a = xw[i];
+            if (p.post != 0u) {
+                a += y[i - s * p.h] * (2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(p.hc)))));
+                xw[i] = a;
+            }
+            ss[s] += a * a;
+        }
+        for (uint s = 0; s < p.hc; s++) {
+            float t = simd_sum(ss[s]);
+            if (lane == 0u) v[sg * 8u + s] = t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k[8];
+        for (uint s = 0; s < p.hc; s++) {
+            float tot = 0.f;
+            for (uint q = 0; q < nsg; q++) tot += v[q * 8u + s];
+            k[s] = rsqrt(tot / float(p.h) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += nt) {
+            float a = xw[i] * k[i / p.h] * w[i];
+            xn[i] = a;
+            v[i] = a * signs[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lq_fwht_blocks(v, n, p.block, tid, nt);
+        for (uint i = tid; i < n; i += nt) xf[i] = v[i] * p.fscale;
+        return;
+    }
     const uint n = p.h * p.hc, na = min(1024u, n), e = n / na;
     const bool on = tid < na;
     const uint i0 = on ? tid * e : 0u, s = i0 / p.h;
@@ -527,17 +592,17 @@ kernel void lq_hcb(device const uchar* wq [[buffer(0)]], device const float* sc 
     threadgroup float tab[4096];
     uint tl = p.kind <= 4u ? 4096u : (p.kind < 200u ? (1u << (p.kind - 100u)) : 0u);
     uint n_out = p.h * p.hc;
-    for (uint i = tid; i < tl; i += 256u) tab[i] = sc[n_out + i];
-    for (uint i = tid; i < p.lr; i += 256u) {
+    for (uint i = tid; i < tl; i += OX_NT) tab[i] = sc[n_out + i];
+    for (uint i = tid; i < p.lr; i += OX_NT) {
         float u = lo[i] * p.act;
         float a = u / (1.0f + precise::exp(-u));
         xs[i] = p.has_signs != 0u ? a * signs[i] : a;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    lq_fwht_blocks(xs, p.lr, p.block, tid, 256u);
-    for (uint i = tid; i < p.lr; i += 256u) xs[i] *= p.fscale;
+    lq_fwht_blocks(xs, p.lr, p.block, tid, OX_NT);
+    for (uint i = tid; i < p.lr; i += OX_NT) xs[i] *= p.fscale;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint i = tg * 8u + sg;
+    uint i = tg * OX_SG + sg;
     if (i >= p.h) return;
     float acc = 0.f;
     for (uint s = 0; s < p.hc; s++) {
@@ -559,14 +624,16 @@ kernel void lq_hca1(device const float* xw [[buffer(0)]], device const float* y 
                     device const float* w [[buffer(3)]], device const float* signs [[buffer(4)]], device float* xn [[buffer(5)]],
                     device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint b [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                    uint lane [[thread_index_in_simdgroup]]) {
+                    uint lane [[thread_index_in_simdgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float v[1024];
     threadgroup float red[32];
-    const uint i = b * 1024u + tid, s = i / p.h, s0 = s * p.h;
+    // (1024 threads, a value of the block each; or the multiple of 32 a device takes of this
+    // kernel, thread t the values t, t + nt, ...: the stream's sum then in another order.)
+    const uint s = (b * 1024u) / p.h, s0 = s * p.h;
     float g = p.post != 0u ? 2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(p.hc)))) : 0.f;
     // The stream's sum of squares (its h values, h / 1024 a thread).
     float ss = 0.f;
-    for (uint j = tid; j < p.h; j += 1024u) {
+    for (uint j = tid; j < p.h; j += nt) {
         float a = xw[s0 + j];
         if (p.post != 0u) a += y[j] * g;
         ss += a * a;
@@ -575,16 +642,19 @@ kernel void lq_hca1(device const float* xw [[buffer(0)]], device const float* y 
     if (lane == 0u) red[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.f;
-    for (uint q = 0; q < 32u; q++) tot += red[q];
+    for (uint q = 0; q < nt / 32u; q++) tot += red[q];
     float k = rsqrt(tot / float(p.h) + p.eps);
-    float a = xw[i];
-    if (p.post != 0u) a += y[i - s0] * g;
-    float o = a * k * w[i];
-    xn[i] = o;
-    v[tid] = o * signs[i];
+    for (uint e = tid; e < 1024u; e += nt) {
+        const uint i = b * 1024u + e;
+        float a = xw[i];
+        if (p.post != 0u) a += y[i - s0] * g;
+        float o = a * k * w[i];
+        xn[i] = o;
+        v[e] = o * signs[i];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    lq_fwht_blocks(v, 1024u, min(p.block, 1024u), tid, 1024u);
-    xf[i] = v[tid];
+    lq_fwht_blocks(v, 1024u, min(p.block, 1024u), tid, nt);
+    for (uint e = tid; e < 1024u; e += nt) xf[b * 1024u + e] = v[e];
 }
 kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
                     device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
@@ -643,7 +713,7 @@ kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs
     device const uchar* scl = p.side == 0u ? e.gs : e.ds;
     device const float* tab = tabs + (p.side == 0u ? e.gt : e.dt);
     uint tl = k <= 4u ? 4096u : (1u << (k - 100u));
-    for (uint i = tid; i < tl; i += 256u) tt[i] = tab[i];
+    for (uint i = tid; i < tl; i += OX_NT) tt[i] = tab[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint n = p.n_in, rb = lq_row_bytes(k, n);
     device const float* xs[8];
@@ -652,7 +722,7 @@ kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs
         xs[c] = x + (ulong)(p.by_pair != 0u ? pc : ptok[pc]) * n;
     }
     for (uint j = 0; j < 4u; j++) {
-        uint r = (tg.x * 8u + sg) * 4u + j;
+        uint r = (tg.x * OX_SG + sg) * 4u + j;
         if (r >= p.n_out) break;
         LqRow rw = lq_row(q + (ulong)r * rb);
         float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };

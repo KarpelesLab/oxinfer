@@ -55,6 +55,8 @@ mod dit;
 pub(crate) mod ds4;
 #[path = "metal_ds41.rs"]
 pub(crate) mod ds41;
+#[path = "metal_guard.rs"]
+pub(crate) mod guard;
 #[path = "metal_inkling.rs"]
 pub(crate) mod inkling;
 #[path = "metal_inkling_draft.rs"]
@@ -80,6 +82,27 @@ const MIN_FLOPS: f64 = 3e8; // ~0.15 ms submission cost vs ~1 TFLOP/s on the CPU
 
 const SHADER_SRC: &str = r#"
 #include <metal_stdlib>
+// The SIMD-groups and threads of the threadgroups that the kernels dispatched with 256
+// threads are written for: 8 and 256, or fewer in the library compiled for a device that
+// takes fewer threads of one of them (`metal_guard.rs`, NARROW).
+#ifndef OX_SG
+#define OX_SG 8
+#endif
+#define OX_NT (OX_SG * 32)
+// The sum and the maximum of a value a SIMD-group (`r[0 .. OX_SG]`).
+#if OX_SG == 8
+#define OX_SUM(r) (((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])))
+#define OX_MAX(r) max(max(max(r[0], r[1]), max(r[2], r[3])), max(max(r[4], r[5]), max(r[6], r[7])))
+#elif OX_SG == 4
+#define OX_SUM(r) ((r[0] + r[1]) + (r[2] + r[3]))
+#define OX_MAX(r) max(max(r[0], r[1]), max(r[2], r[3]))
+#elif OX_SG == 2
+#define OX_SUM(r) (r[0] + r[1])
+#define OX_MAX(r) max(r[0], r[1])
+#else
+#define OX_SUM(r) (r[0])
+#define OX_MAX(r) (r[0])
+#endif
 #include <metal_simdgroup_matrix>
 using namespace metal;
 struct P { uint n_out; uint n_in; uint w_off; uint s_off; };
@@ -1822,32 +1845,40 @@ inline float row_scale(float m, thread float& inv) {
     inv = ldexp(1.0f, -e);
     return ldexp(1.0f, e);
 }
-inline float tg_max(float m, uint sg, uint lane, threadgroup float* red) {
+// (`nt`: the threads of the threadgroup, 256 or a smaller multiple of 32 on a device that
+// takes fewer of the kernel: a maximum is the same in any order.)
+inline float tg_max(float m, uint sg, uint lane, threadgroup float* red, uint nt = 256) {
     m = simd_max(m);
     if (lane == 0) red[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (nt != 256) {
+        float r = red[0];
+        for (uint i = 1; i < nt / 32; i++) r = max(r, red[i]);
+        return r;
+    }
     return max(max(max(red[0], red[1]), max(red[2], red[3])), max(max(red[4], red[5]), max(red[6], red[7])));
 }
 kernel void x_half(device const float* x [[buffer(0)]], device half* xh [[buffer(1)]], device float* rs [[buffer(2)]],
                    constant XH& p [[buffer(3)]], device const uint* src [[buffer(4)]],
                    uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                   uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[8];
     uint sr = p.gather != 0 ? src[r] : r;
     uint n4 = p.n / 4;
     if (sr == 0xffffffffu) {
         device half4* out = (device half4*)(xh + (ulong)r * p.n);
-        for (uint i = tid; i < n4; i += 256) out[i] = half4(0.f);
+        for (uint i = tid; i < n4; i += nt) out[i] = half4(0.f);
         if (tid == 0) rs[r] = 1.f;
         return;
     }
     device const float4* row = (device const float4*)(x + (ulong)sr * p.stride);
     float m = 0.f;
-    for (uint i = tid; i < n4; i += 256) { float4 v = abs(row[i]); m = max(m, max(max(v.x, v.y), max(v.z, v.w))); }
-    m = tg_max(m, sg, lane, red);
+    for (uint i = tid; i < n4; i += nt) { float4 v = abs(row[i]); m = max(m, max(max(v.x, v.y), max(v.z, v.w))); }
+    m = tg_max(m, sg, lane, red, nt);
     float inv, s = row_scale(m, inv);
     device half4* out = (device half4*)(xh + (ulong)r * p.n);
-    for (uint i = tid; i < n4; i += 256) out[i] = half4(row[i] * s);
+    for (uint i = tid; i < n4; i += nt) out[i] = half4(row[i] * s);
     if (tid == 0) rs[r] = inv;
 }
 // act(gate) * up (SiLU, or GELU-tanh with `gelu` = 1, squared ReLU of the gate alone with 2; with `limit` > 0 gate clamped above and up
@@ -1860,18 +1891,19 @@ struct SH { uint n; uint gelu; uint split; float limit; };
 kernel void silu_half(device const float* gu [[buffer(0)]], device half* ah [[buffer(1)]], device float* rs [[buffer(2)]],
                       constant SH& p [[buffer(3)]],
                       uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[8];
     // (gelu == 2: squared ReLU of rows of n alone, Nemotron-H's ungated experts.)
     device const float4* g = (device const float4*)(gu + (ulong)r * (p.split != 0 || p.gelu == 2 ? 1 : 2) * p.n);
     device const float4* u = p.gelu == 2 ? g : p.split != 0 ? (device const float4*)(gu + (ulong)(p.split + r) * p.n) : g + p.n / 4;
     uint n4 = p.n / 4;
     float m = 0.f;
-    for (uint i = tid; i < n4; i += 256) { float4 v = abs(act_mul4(g[i], u[i], p.gelu, p.limit)); m = max(m, max(max(v.x, v.y), max(v.z, v.w))); }
-    m = tg_max(m, sg, lane, red);
+    for (uint i = tid; i < n4; i += nt) { float4 v = abs(act_mul4(g[i], u[i], p.gelu, p.limit)); m = max(m, max(max(v.x, v.y), max(v.z, v.w))); }
+    m = tg_max(m, sg, lane, red, nt);
     float inv, s = row_scale(m, inv);
     device half4* out = (device half4*)(ah + (ulong)r * p.n);
-    for (uint i = tid; i < n4; i += 256) out[i] = half4(act_mul4(g[i], u[i], p.gelu, p.limit) * s);
+    for (uint i = tid; i < n4; i += nt) out[i] = half4(act_mul4(g[i], u[i], p.gelu, p.limit) * s);
     if (tid == 0) rs[r] = inv;
 }
 // Fused attention for 128-wide heads, no mask, on the matrix units: q / k / v of type T (the
@@ -2091,8 +2123,8 @@ kernel void moe_combine(device const float* o [[buffer(0)]], device const float2
 // [row, weight]. Threadgroup 0 writes `args`: indirect dispatch sizes, (rows, 1, 1), then (gu_x,
 // tiles of class c, 1) for c = 0..2, then (dn_x, tiles of class c, 1).
 struct RT { uint t; uint k; uint n_exp; uint sel_stride; uint max_tiles; uint gu_x; uint dn_x; uint _p; };
-#define RT_THREADS 256
-#define RT_PER 4
+#define RT_THREADS OX_NT
+#define RT_PER (4 * 8 / OX_SG)
 inline uint rt_id(device const float* sel, constant RT& p, uint i) {
     return as_type<uint>(sel[(ulong)(i / p.k) * p.sel_stride + i % p.k]);
 }
@@ -2794,6 +2826,8 @@ pub(crate) fn gpu_class() -> GpuClass {
 pub struct MetalBackend {
     stats: Stats,
     o: Objc,
+    /// Sets pipelines and dispatches them, each dispatch held to its pipeline's limit.
+    pub(crate) guard: guard::Guard,
     _foundation: dlsym::Library,
     device: Id,
     queue: Id,
@@ -2824,6 +2858,14 @@ pub struct MetalBackend {
     sels: Sels,
     /// The compiled shader library, and pipelines made from it on demand (decode kernels).
     lib: Id,
+    /// The source a weight format's matvec kernels are compiled after, and whether in Metal
+    /// 4's language (None: they are in `lib`, `OXINFER_METAL_LIBRARIES=one`).
+    fmt_src: Option<(String, bool)>,
+    /// The source the library was compiled from, and whether as Metal 4: the narrow variants
+    /// of its kernels are compiled from it ([`guard::kernel_pipeline`]).
+    main_src: (String, bool),
+    /// The formats' libraries compiled or read so far, by format name (0: it failed).
+    fmt_libs: Mutex<std::collections::HashMap<String, usize>>,
     named: Mutex<std::collections::HashMap<String, Id>>,
     /// Expert weight spans wrapped by decode plans, shared by the plans of one model (a model's
     /// single- and multi-token plans would otherwise each wire every expert: 78 GB twice for
@@ -2838,10 +2880,8 @@ unsafe impl Sync for MetalBackend {}
 struct Sels {
     command_buffer: Sel,
     compute_encoder: Sel,
-    set_pipeline: Sel,
     set_buffer: Sel,
     set_bytes: Sel,
-    dispatch: Sel,
     end_encoding: Sel,
     commit: Sel,
     wait: Sel,
@@ -2898,15 +2938,6 @@ impl MetalBackend {
         let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }
             .map_err(|e| anyhow!("{e}"))?
             .into_inner_unsafe();
-        let nsstring_cls = unsafe { get_class(c"NSString".as_ptr()) };
-        let msg_str: unsafe extern "C" fn(Id, Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-        let error_text = |err: Id| -> String {
-            if err.is_null() {
-                return String::new();
-            }
-            // SAFETY: `localizedDescription` returns an NSString owned by the NSError.
-            unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) }
-        };
         // The shader library, compiled from source or read from the kernel cache: with the matrix-unit kernels (Metal 4) when the
         // GPU cores have neural accelerators (Apple10 family: M5, A19), else without.
         // OXINFER_METAL_MMA=0 leaves them out, =1 tries them on any device; `gpu::set_exact`
@@ -2922,19 +2953,26 @@ impl MetalBackend {
             Some("1") => true,
             _ => apple10,
         };
-        let base_src = format!(
-            "{SHADER_SRC}{}{GGUF_SHADER_SRC}{}{}",
-            gguf_shader_tables(),
-            decode::shader_src(),
-            dit::SRC
-        ) + dit::LTX_SRC
-            + dit::H3_SRC
-            + vi::SRC
-            + onnx::SRC
-            + cohere::SRC;
+        // The matvec kernels of each weight format are libraries of their own, compiled when a
+        // model first asks for one of the format ([`Self::format_library`]): they are most of
+        // what the compiler takes (10.3 s of 13.4 s on an M3 Ultra for all 27 formats).
+        // `OXINFER_METAL_LIBRARIES=one`: every format's in this library, as before.
+        let one_library = std::env::var("OXINFER_METAL_LIBRARIES").as_deref() == Ok("one");
+        let head_src = format!("{SHADER_SRC}{}{GGUF_SHADER_SRC}", gguf_shader_tables());
+        let decode_src = if one_library {
+            decode::shader_src()
+        } else {
+            decode::shader_prefix() + &decode::shader_tail()
+        };
+        let base_src = format!("{head_src}{decode_src}{}", dit::SRC) + dit::LTX_SRC + dit::H3_SRC + vi::SRC + onnx::SRC + cohere::SRC;
         // (Through the kernel cache: `metal_libcache.rs`.)
+        // (The source the library was made of is kept: `guard::kernel_pipeline`'s narrow
+        // variants are compiled from it.)
+        let main_src = std::cell::RefCell::new((String::new(), false));
         let compile = |src: &str, metal4: bool| -> Result<Id> {
-            libcache::library(&o, device, src, metal4).map_err(|e| anyhow!("Metal shader compilation failed: {e}"))
+            let lib = libcache::library(&o, device, src, metal4).map_err(|e| anyhow!("Metal shader compilation failed: {e}"))?;
+            *main_src.borrow_mut() = (src.to_string(), metal4);
+            Ok(lib)
         };
         let t_compile = Instant::now();
         // Without matrix units the same GEMMs (half operands, f32 accumulation) on SIMD-group
@@ -3020,20 +3058,22 @@ impl MetalBackend {
             false => sg_lib(None)?,
         };
         let compiled_ms = t_compile.elapsed().as_secs_f64() * 1e3;
+        // What a format's library is compiled after: this library's definitions and language.
+        let fmt_src = (!one_library).then(|| {
+            let defs = match (has_mma, units) {
+                (true, true) => format!("#define GTM {MMA_GTM}\n#define MMA_UNITS 1\n"),
+                (true, false) => format!("#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n"),
+                _ => String::new(),
+            };
+            // (Without the kernels of that source: its types, templates and macros only.)
+            let templates = libcache::without_kernels(&format!("{head_src}{}", decode::shader_prefix()));
+            (format!("{defs}{templates}"), has_mma && units)
+        });
+        let main_src = main_src.into_inner();
+        let the_guard = guard::Guard::new(&o);
         let pipeline = |name: &CStr| -> Result<Id> {
-            let ns_name = unsafe { msg_str(nsstring_cls, o.sel(c"stringWithUTF8String:"), name.as_ptr()) };
-            let msg_fn: Msg1 = o.msg_send();
-            let f = unsafe { msg_fn(lib, o.sel(c"newFunctionWithName:"), ns_name) };
-            if f.is_null() {
-                bail!("kernel {name:?} not found");
-            }
-            let new_pipe: MsgNewPipe = o.msg_send();
-            let mut err: Id = std::ptr::null_mut();
-            let p = unsafe { new_pipe(device, o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-            if p.is_null() {
-                bail!("pipeline for {name:?} failed: {}", error_text(err));
-            }
-            Ok(p)
+            let narrow = |sg: usize| libcache::library(&o, device, &guard::narrow_src(&main_src.0, sg), main_src.1).ok();
+            guard::kernel_pipeline(&o, device, &the_guard, lib, &name.to_string_lossy(), &narrow).map_err(|e| anyhow!("{e}"))
         };
         let pipes = [pipeline(c"gemm_bf")?, pipeline(c"gemm_q8")?, pipeline(c"gemm_q4")?];
         let pipe_q4a = pipeline(c"gemm_q4a")?;
@@ -3098,10 +3138,8 @@ impl MetalBackend {
         let sels = Sels {
             command_buffer: o.sel(c"commandBuffer"),
             compute_encoder: o.sel(c"computeCommandEncoder"),
-            set_pipeline: o.sel(c"setComputePipelineState:"),
             set_buffer: o.sel(c"setBuffer:offset:atIndex:"),
             set_bytes: o.sel(c"setBytes:length:atIndex:"),
-            dispatch: o.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
             end_encoding: o.sel(c"endEncoding"),
             commit: o.sel(c"commit"),
             wait: o.sel(c"waitUntilCompleted"),
@@ -3173,6 +3211,8 @@ impl MetalBackend {
         Ok(Self {
             residency,
             stats: Stats::default(),
+            guard: the_guard,
+            main_src,
             o,
             _foundation: foundation,
             device,
@@ -3213,6 +3253,8 @@ impl MetalBackend {
             }),
             sels,
             lib,
+            fmt_src,
+            fmt_libs: Mutex::new(std::collections::HashMap::new()),
             named: Mutex::new(std::collections::HashMap::new()),
             shared_wraps: Mutex::new(std::collections::HashMap::new()),
             tiled: Mutex::new(std::collections::HashMap::new()),
@@ -3224,12 +3266,23 @@ impl MetalBackend {
     /// memory and by the GPU). `OXINFER_METAL_MAX_THREADS=N` caps what is reported here, to
     /// run on one GPU the kernels a plan chooses on a device that takes fewer.
     pub(crate) fn max_threads(&self, pipe: Id) -> usize {
-        static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let cap = *CAP.get_or_init(|| std::env::var("OXINFER_METAL_MAX_THREADS").ok().and_then(|v| v.parse().ok()));
-        let u: MsgU = self.o.msg_send();
-        // SAFETY: a property read of a live pipeline state.
-        let max = unsafe { u(pipe, self.o.sel(c"maxTotalThreadsPerThreadgroup")) } as usize;
-        cap.map_or(max, |c| max.min(c))
+        self.guard.limit(pipe)
+    }
+
+    /// The router's top-k kernel (`dec_topk`, or `pf_topk` for the tokens of a prompt pass) for
+    /// `n` experts, with the threads a threadgroup it is dispatched with: the kernel of a
+    /// logit a thread where the device takes `n` rounded up to 32 threads of it, else the one
+    /// of up to 8 logits a thread (`dec_topk_s` / `pf_topk_s`: the same experts and weights,
+    /// bit for bit). None where the device takes neither.
+    pub(crate) fn topk_kernel(&self, name: &str, n: usize) -> Option<(Id, usize)> {
+        let want = n.next_multiple_of(32);
+        let p = self.named_pipeline(name)?;
+        if self.max_threads(p) >= want {
+            return Some((p, want));
+        }
+        let p = self.named_pipeline(&format!("{name}_s"))?;
+        let threads = guard::fit(want, 32, self.max_threads(p));
+        (self.max_threads(p) >= threads && n <= 8 * threads).then_some((p, threads))
     }
 
     /// The Gated DeltaNet rule's kernels for heads of `hdk` by `hdv` (`multi`: the
@@ -3246,47 +3299,63 @@ impl MetalBackend {
         pick("dec_gdn_rule", "dec_gdn_rule_t", hdk / 32 * hdv).or_else(|| pick("dec_gdn_rule_s", "dec_gdn_rule_ts", hdk.max(hdv)))
     }
 
-    /// The pipeline of kernel `name` in the library (made once, then cached).
+    /// The library of the matvec kernels of the weight format `kernel` is of
+    /// ([`decode::format_of_kernel`]): compiled, or read from the kernel cache, the first time
+    /// a kernel of the format is asked for. A format's library is always the same source
+    /// whatever the model, so it is the same code for every model with that format.
+    fn format_library(&self, kernel: &str) -> Option<Id> {
+        let (head, metal4) = self.fmt_src.as_ref()?;
+        let format = decode::format_of_kernel(kernel)?;
+        let mut libs = self.fmt_libs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&l) = libs.get(&format) {
+            return (l != 0).then_some(l as Id);
+        }
+        let t = Instant::now();
+        let src = format!("{head}{}", decode::format_kernels_src(&format)?);
+        let lib = match libcache::library(&self.o, self.device, &src, *metal4) {
+            Ok(l) => l,
+            Err(e) => {
+                crate::gpu::warn(format!(
+                    "metal: the matrix-vector kernels of {format} weights failed to compile, their users fall back to slower paths: {}",
+                    e.lines().find(|l| l.contains("error")).unwrap_or(&e)
+                ));
+                std::ptr::null_mut()
+            }
+        };
+        if std::env::var_os("OXINFER_METAL_TRACE").is_some() {
+            eprintln!(
+                "[metal: the library of {format} matvec kernels ready in {:.0} ms]",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        libs.insert(format, lib as usize);
+        (!lib.is_null()).then_some(lib)
+    }
+
+    /// The pipeline of kernel `name` in the library, or in its weight format's (made once,
+    /// then cached).
     pub(crate) fn named_pipeline(&self, name: &str) -> Option<Id> {
         let mut m = self.named.lock().unwrap();
         if let Some(&p) = m.get(name) {
             return Some(p);
         }
-        let msg_str: unsafe extern "C" fn(Id, Sel, *const std::ffi::c_char) -> Id = self.o.msg_send();
-        let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id =
-            unsafe { self.o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-        let cname = CString::new(name).ok()?;
-        let ns_name = unsafe {
-            msg_str(
-                get_class(c"NSString".as_ptr()),
-                self.o.sel(c"stringWithUTF8String:"),
-                cname.as_ptr(),
-            )
+        let narrow = |sg: usize| libcache::library(&self.o, self.device, &guard::narrow_src(&self.main_src.0, sg), self.main_src.1).ok();
+        let made = match guard::kernel_pipeline(&self.o, self.device, &self.guard, self.lib, name, &narrow) {
+            Ok(p) => Ok(p),
+            // (Not a kernel of the library: one of its weight format's, compiled now.)
+            Err(e) => match self.format_library(name) {
+                Some(lib) => guard::kernel_pipeline(&self.o, self.device, &self.guard, lib, name, &|_| None),
+                None => Err(e),
+            },
         };
-        let msg_fn: Msg1 = self.o.msg_send();
-        let f = unsafe { msg_fn(self.lib, self.o.sel(c"newFunctionWithName:"), ns_name) };
-        if f.is_null() {
-            return None;
-        }
-        let new_pipe: MsgNewPipe = self.o.msg_send();
-        let mut err: Id = std::ptr::null_mut();
-        let p = unsafe { new_pipe(self.device, self.o.sel(c"newComputePipelineStateWithFunction:error:"), f, &mut err) };
-        let void: MsgVoid = self.o.msg_send();
-        unsafe { void(f, self.sels.release) };
-        if p.is_null() {
-            let why = if err.is_null() {
-                "no error given".to_string()
-            } else {
-                let msg0: Msg0 = self.o.msg_send();
-                // SAFETY: `localizedDescription` returns an NSString owned by the NSError.
-                unsafe { self.o.nsstring_to_string(msg0(err, self.o.sel(c"localizedDescription"))) }
-            };
-            // The kernel exists but cannot run: whatever needed it takes a slower path.
-            crate::gpu::warn(format!(
-                "metal: the pipeline of kernel {name} failed, its users fall back to slower paths: {why}"
-            ));
-            return None;
-        }
+        let p = match made {
+            Ok(p) => p,
+            Err(why) if why.ends_with("not found") => return None,
+            Err(why) => {
+                crate::gpu::warn(format!("metal: {why}; its users fall back to slower paths"));
+                return None;
+            }
+        };
         if std::env::var_os("OXINFER_METAL_PIPES").is_some() {
             let u: MsgU = self.o.msg_send();
             let (mt, w, tm) = unsafe {
@@ -3637,8 +3706,7 @@ struct Enc<'a> {
 
 impl Enc<'_> {
     fn pipe(&self, p: Id) {
-        let f: MsgSetPipe = self.b.o.msg_send();
-        unsafe { f(self.enc, self.b.sels.set_pipeline, p) };
+        self.b.guard.pipe(self.enc, p);
     }
     fn buf(&self, b: Id, offset: usize, index: usize) {
         let f: MsgSetBuffer = self.b.o.msg_send();
@@ -3657,14 +3725,7 @@ impl Enc<'_> {
         };
     }
     fn dispatch(&self, groups: (usize, usize), threads: usize) {
-        let f: MsgDispatch = self.b.o.msg_send();
-        let g = MtlSize {
-            w: groups.0,
-            h: groups.1,
-            d: 1,
-        };
-        let t = MtlSize { w: threads, h: 1, d: 1 };
-        unsafe { f(self.enc, self.b.sels.dispatch, &g, &t) };
+        self.b.guard.dispatch(self.enc, (groups.0, groups.1, 1), threads);
     }
     /// Makes buffers that are only reached through addresses stored in other buffers resident.
     fn use_resources(&self, ids: &[Id]) {
@@ -4726,10 +4787,10 @@ impl Backend for MetalBackend {
             }
         }
         let msg0: Msg0 = self.o.msg_send();
-        let set_pipe: MsgSetPipe = self.o.msg_send();
+        let set_pipe = |enc: Id, p: Id| self.guard.pipe(enc, p);
         let set_buf: MsgSetBuffer = self.o.msg_send();
         let set_bytes: MsgSetBytes = self.o.msg_send();
-        let dispatch: MsgDispatch = self.o.msg_send();
+        let dispatch = |enc: Id, g: &MtlSize, t: &MtlSize| self.guard.dispatch(enc, (g.w, g.h, g.d), t.w * t.h * t.d);
         let void: MsgVoid = self.o.msg_send();
         let status: MsgU = self.o.msg_send();
         unsafe {
@@ -4757,7 +4818,7 @@ impl Backend for MetalBackend {
                         groups: *gr as u32,
                         eps: n.eps,
                     };
-                    set_pipe(enc, self.sels.set_pipeline, self.group_stats);
+                    set_pipe(enc, self.group_stats);
                     set_buf(enc, self.sels.set_buffer, st.x, 0, 0);
                     set_buf(enc, self.sels.set_buffer, st.stats.id, 0, 1);
                     set_bytes(
@@ -4767,12 +4828,7 @@ impl Backend for MetalBackend {
                         std::mem::size_of::<Gs>(),
                         2,
                     );
-                    dispatch(
-                        enc,
-                        self.sels.dispatch,
-                        &MtlSize { w: *gr, h: 1, d: 1 },
-                        &MtlSize { w: 256, h: 1, d: 1 },
-                    );
+                    dispatch(enc, &MtlSize { w: *gr, h: 1, d: 1 }, &MtlSize { w: 256, h: 1, d: 1 });
                 }
                 Some(n) => {
                     #[repr(C)]
@@ -4784,7 +4840,7 @@ impl Backend for MetalBackend {
                         c: g.cin as u32,
                         eps: n.eps,
                     };
-                    set_pipe(enc, self.sels.set_pipeline, self.row_stats);
+                    set_pipe(enc, self.row_stats);
                     set_buf(enc, self.sels.set_buffer, st.x, 0, 0);
                     set_buf(enc, self.sels.set_buffer, st.stats.id, 0, 1);
                     set_bytes(
@@ -4794,12 +4850,7 @@ impl Backend for MetalBackend {
                         std::mem::size_of::<Rs>(),
                         2,
                     );
-                    dispatch(
-                        enc,
-                        self.sels.dispatch,
-                        &MtlSize { w: npx, h: 1, d: 1 },
-                        &MtlSize { w: 32, h: 1, d: 1 },
-                    );
+                    dispatch(enc, &MtlSize { w: npx, h: 1, d: 1 }, &MtlSize { w: 32, h: 1, d: 1 });
                 }
                 None => {}
             }
@@ -4832,7 +4883,7 @@ impl Backend for MetalBackend {
                 },
                 _p: 0,
             };
-            set_pipe(enc, self.sels.set_pipeline, f32_pipe.unwrap_or(self.conv_pipes[fi]));
+            set_pipe(enc, f32_pipe.unwrap_or(self.conv_pipes[fi]));
             set_buf(enc, self.sels.set_buffer, mw.data.id, 0, 0);
             set_buf(
                 enc,
@@ -4858,7 +4909,7 @@ impl Backend for MetalBackend {
                 d: 1,
             };
             let threads = MtlSize { w: 128, h: 1, d: 1 };
-            dispatch(enc, self.sels.dispatch, &groups, &threads);
+            dispatch(enc, &groups, &threads);
             void(enc, self.sels.end_encoding);
             void(cb, self.sels.commit);
             void(cb, self.sels.wait);
@@ -4946,10 +4997,10 @@ impl Backend for MetalBackend {
                 }
             }
             let msg0: Msg0 = self.o.msg_send();
-            let set_pipe: MsgSetPipe = self.o.msg_send();
+            let set_pipe = |enc: Id, p: Id| self.guard.pipe(enc, p);
             let set_buf: MsgSetBuffer = self.o.msg_send();
             let set_bytes: MsgSetBytes = self.o.msg_send();
-            let dispatch: MsgDispatch = self.o.msg_send();
+            let dispatch = |enc: Id, g: &MtlSize, t: &MtlSize| self.guard.dispatch(enc, (g.w, g.h, g.d), t.w * t.h * t.d);
             let void: MsgVoid = self.o.msg_send();
             let status: MsgU = self.o.msg_send();
             unsafe {
@@ -4978,7 +5029,7 @@ impl Backend for MetalBackend {
                         w_off: 0,
                         s_off: 0,
                     };
-                    set_pipe(enc, self.sels.set_pipeline, self.gemm_f32);
+                    set_pipe(enc, self.gemm_f32);
                     set_buf(enc, self.sels.set_buffer, st.ak.id, h * tkp * dhp * 4, 0);
                     set_buf(enc, self.sels.set_buffer, st.ak.id, 0, 1);
                     set_buf(enc, self.sels.set_buffer, st.aq.id, h * tqp * dhp * 4, 2);
@@ -4992,7 +5043,6 @@ impl Backend for MetalBackend {
                     );
                     dispatch(
                         enc,
-                        self.sels.dispatch,
                         &MtlSize {
                             w: tkp / TILE,
                             h: tqp / TILE,
@@ -5000,7 +5050,7 @@ impl Backend for MetalBackend {
                         },
                         &MtlSize { w: 128, h: 1, d: 1 },
                     );
-                    set_pipe(enc, self.sels.set_pipeline, self.softmax);
+                    set_pipe(enc, self.softmax);
                     set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 0);
                     set_bytes(
                         enc,
@@ -5009,12 +5059,7 @@ impl Backend for MetalBackend {
                         std::mem::size_of::<Sm>(),
                         1,
                     );
-                    dispatch(
-                        enc,
-                        self.sels.dispatch,
-                        &MtlSize { w: tqp, h: 1, d: 1 },
-                        &MtlSize { w: 32, h: 1, d: 1 },
-                    );
+                    dispatch(enc, &MtlSize { w: tqp, h: 1, d: 1 }, &MtlSize { w: 32, h: 1, d: 1 });
                     // Output: transposed values as the "weights" ([dho, tkp]), probabilities as the input.
                     let p = Params {
                         n_out: dho as u32,
@@ -5022,7 +5067,7 @@ impl Backend for MetalBackend {
                         w_off: 0,
                         s_off: 0,
                     };
-                    set_pipe(enc, self.sels.set_pipeline, self.gemm_f32);
+                    set_pipe(enc, self.gemm_f32);
                     set_buf(enc, self.sels.set_buffer, st.av.id, h * dho * tkp * 4, 0);
                     set_buf(enc, self.sels.set_buffer, st.av.id, 0, 1);
                     set_buf(enc, self.sels.set_buffer, st.asc.id, 0, 2);
@@ -5036,7 +5081,6 @@ impl Backend for MetalBackend {
                     );
                     dispatch(
                         enc,
-                        self.sels.dispatch,
                         &MtlSize {
                             w: dho / TILE,
                             h: tqp / TILE,
@@ -5605,10 +5649,10 @@ impl Backend for MetalBackend {
                 }
             }
             let msg0: Msg0 = self.o.msg_send();
-            let set_pipe: MsgSetPipe = self.o.msg_send();
+            let set_pipe = |enc: Id, p: Id| self.guard.pipe(enc, p);
             let set_buf: MsgSetBuffer = self.o.msg_send();
             let set_bytes: MsgSetBytes = self.o.msg_send();
-            let dispatch: MsgDispatch = self.o.msg_send();
+            let dispatch = |enc: Id, g: &MtlSize, t: &MtlSize| self.guard.dispatch(enc, (g.w, g.h, g.d), t.w * t.h * t.d);
             let void: MsgVoid = self.o.msg_send();
             let status: MsgU = self.o.msg_send();
             unsafe {
@@ -5635,7 +5679,7 @@ impl Backend for MetalBackend {
                         w_off: (mw.data.offset_bytes / elem_bytes) as u32,
                         s_off: s_off as u32,
                     };
-                    set_pipe(enc, self.sels.set_pipeline, pipe);
+                    set_pipe(enc, pipe);
                     if let Some((ob, gpr, gk)) = &mw.offsets {
                         let op = OffsetParams {
                             o_off: (ob.offset_bytes / 2) as u32,
@@ -5674,7 +5718,7 @@ impl Backend for MetalBackend {
                         d: 1,
                     };
                     let threads = MtlSize { w: 128, h: 1, d: 1 };
-                    dispatch(enc, self.sels.dispatch, &groups, &threads);
+                    dispatch(enc, &groups, &threads);
                     y_off += t_pad * j.n_out;
                 }
                 void(enc, self.sels.end_encoding);
@@ -5714,6 +5758,61 @@ mod tests {
     use super::*;
     use crate::kernels;
     use crate::quant::{quantize_bf16, quantize_q4};
+
+    /// The names of a library's functions.
+    fn function_names(b: &MetalBackend, lib: Id) -> Vec<String> {
+        let msg0: Msg0 = b.o.msg_send();
+        let count: MsgU = b.o.msg_send();
+        let at: unsafe extern "C" fn(Id, Sel, u64) -> Id = b.o.msg_send();
+        // SAFETY: `functionNames` is an NSArray of NSStrings owned by the library.
+        unsafe {
+            let names = msg0(lib, b.o.sel(c"functionNames"));
+            (0..count(names, b.o.sel(c"count")))
+                .map(|i| b.o.nsstring_to_string(at(names, b.o.sel(c"objectAtIndex:"), i)))
+                .collect()
+        }
+    }
+
+    /// Each weight format's matvec kernels are a library of their own, compiled when first
+    /// asked for: it holds kernels of that format only (none of the source it is compiled
+    /// after), the library of every start holds none of them, and a kernel's name finds
+    /// its format's library.
+    #[test]
+    fn a_format_s_library_holds_its_matvec_kernels_only() {
+        let Ok(b) = MetalBackend::new() else { return };
+        if b.fmt_src.is_none() {
+            eprintln!("[one library (OXINFER_METAL_LIBRARIES=one): nothing to check]");
+            return;
+        }
+        let main = function_names(&b, b.lib);
+        let strays: Vec<&String> = main.iter().filter(|n| decode::format_of_kernel(n).is_some()).collect();
+        assert!(strays.is_empty(), "matvec kernels in the library of every start: {strays:?}");
+        assert!(main.iter().any(|n| n == "dec_rms_norm") && main.iter().any(|n| n == "gemm_bf"));
+        let mut total = 0;
+        for format in decode::kernel_formats() {
+            let lib = b
+                .format_library(&format!("mv_{format}_2_4"))
+                .unwrap_or_else(|| panic!("the library of {format} matvec kernels"));
+            let names = function_names(&b, lib);
+            assert!(!names.is_empty(), "{format}: an empty library");
+            for n in &names {
+                assert_eq!(
+                    decode::format_of_kernel(n).as_deref(),
+                    Some(format.as_str()),
+                    "{n} is in the library of {format} kernels"
+                );
+            }
+            total += names.len();
+        }
+        eprintln!(
+            "[{} kernels in the library of every start, {total} in the formats' libraries]",
+            main.len()
+        );
+        assert!(total > 1000, "{total} matvec kernels");
+        // A name of no format's family, and one of a format that does not exist.
+        assert!(decode::format_of_kernel("dec_rms_norm").is_none() && decode::format_of_kernel("mv_NOPE_2_4").is_none());
+        assert!(b.named_pipeline("mv_bf_2_4").is_some() && b.named_pipeline("mv_NOPE_2_4").is_none());
+    }
 
     /// A backend with the matrix-unit kernels, or None (other devices skip these tests).
     fn backend() -> Option<MetalBackend> {
@@ -6148,7 +6247,12 @@ mod tests {
                     assert!(e < 1e-2, "{kind:?}: decode relative error {e} against the CPU");
                 }
                 for geo in super::decode::XT_GEOS {
-                    let t = be.decode_experts_once(&gw, up, &dw, (h, mi), gelu, xi, rt, Some(geo)).unwrap();
+                    // (A geometry of more threads a threadgroup than the device takes: not one
+                    // a plan is given.)
+                    let Some(t) = be.decode_experts_once(&gw, up, &dw, (h, mi), gelu, xi, rt, Some(geo)) else {
+                        assert!(guard::cap().is_some_and(|c| c < 32 * geo.1), "{kind:?}: no tiled decode {geo:?}");
+                        continue;
+                    };
                     let (ea, ey) = (row_err(&t.0, &plain.0, mi), row_err(&t.1, &plain.1, h));
                     assert!(ea < 1e-5 && ey < 1e-5, "{kind:?}: tiled decode {geo:?} off by {ea} / {ey}");
                 }

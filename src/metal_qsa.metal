@@ -322,6 +322,64 @@ kernel void pf_topk(device const float* logits [[buffer(0)]], device float* sel 
     }
 }
 
+// dec_topk / pf_topk on fewer threads than logits (`dec_topk_s`, `pf_topk_s`: a device that
+// takes fewer threads a threadgroup of those kernels than the router has experts). Thread t
+// holds logits t, t + nt, ... (8 at most: n <= 8 nt) and the rounds are dec_topk's threadgroup
+// rounds: the same experts in the same order (ties to the lower index) and, the weights being
+// made by the same code from the same chosen logits, the same bits.
+inline void topk_small_body(device const float* logits, device float* sel, constant uint4& p, device const float* scale, uint tid, uint nt,
+                            uint sg, uint lane, threadgroup float* bv, threadgroup uint* bi, threadgroup float* chosen) {
+    uint n = p.x, k = p.y;
+    float v[8];
+    for (uint c = 0; c < 8; c++) {
+        uint i = tid + c * nt;
+        float a = i < n ? logits[i] : -INFINITY;
+        if (p.z == 2 && i < n) a = 1.0f / (1.0f + exp(-a)) + scale[i];
+        v[c] = a;
+    }
+    uint nsg = (nt + 31) / 32;
+    for (uint j = 0; j < k; j++) {
+        // This thread's largest (the lowest index of it), then the SIMD-group's, then the group's.
+        float lm = v[0];
+        uint lc = 0;
+        for (uint c = 1; c < 8; c++) if (v[c] > lm) { lm = v[c]; lc = c; }
+        float m = simd_max(lm);
+        uint idx = simd_min(lm == m ? tid + lc * nt : 0xffffffffu);
+        if (lane == 0) { bv[sg] = m; bi[sg] = idx; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float best = bv[0]; uint bidx = bi[0];
+        for (uint i = 1; i < nsg; i++) if (bv[i] > best || (bv[i] == best && bi[i] < bidx)) { best = bv[i]; bidx = bi[i]; }
+        for (uint c = 0; c < 8; c++) if (tid + c * nt == bidx) v[c] = -INFINITY;
+        if (tid == 0) { sel[j] = as_type<float>(bidx); chosen[j] = best; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0 && p.z == 2) {
+        route_sigmoid_weights(logits, sel, k, n, scale, chosen);
+    } else if (tid == 0) {
+        float m = chosen[0], s = 0.f;
+        for (uint j = 0; j < k; j++) { float e = exp(chosen[j] - m); chosen[j] = e; s += e; }
+        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (p.z != 0 ? scale[as_type<uint>(sel[j])] : 1.f);
+    }
+}
+kernel void dec_topk_s(device const float* logits [[buffer(0)]], device float* sel [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                       device const float* scale [[buffer(3)]],
+                       uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[32];
+    threadgroup uint bi[32];
+    threadgroup float chosen[64];
+    topk_small_body(logits, sel, p, scale, tid, nt, sg, lane, bv, bi, chosen);
+}
+kernel void pf_topk_s(device const float* logits [[buffer(0)]], device float* sel [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                      device const float* scale [[buffer(3)]], constant uint4& ts [[buffer(4)]],
+                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[32];
+    threadgroup uint bi[32];
+    threadgroup float chosen[64];
+    topk_small_body(logits + (ulong)t * ts.x, sel + (ulong)t * ts.y, p, scale, tid, nt, sg, lane, bv, bi, chosen);
+}
+
 // Gated DeltaNet's gated RMSNorm in place after pf_gdn_rule: grid (value head, token), hdv threads;
 // o = o / sqrt(mean(o^2) + eps) * w * gate(z), gate sigmoid (p.y != 0) or SiLU. ts: strides of out
 // and z.

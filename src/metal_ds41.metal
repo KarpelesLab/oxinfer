@@ -40,8 +40,8 @@ kernel void d41_dots(device const float* w [[buffer(0)]], device const float* x 
     device const float4* xv = (device const float4*)(x + b);
     device const float4* wv = (device const float4*)((r < p.rows ? w + (ulong)r * p.len : x) + b);
     float4 a = 0.f;
-    for (uint i = tid; i < chunk / 4; i += 256) a = fma(wv[i], xv[i], a);
-    float t = d41_tg_sum((a.x + a.y) + (a.z + a.w), red, tid, 256, sg, lane);
+    for (uint i = tid; i < chunk / 4; i += OX_NT) a = fma(wv[i], xv[i], a);
+    float t = d41_tg_sum((a.x + a.y) + (a.z + a.w), red, tid, OX_NT, sg, lane);
     if (tid == 0) part[r * p.split + s] = t;
 }
 // The mixing weights from the dot products (DeepSeek's hc_split_sinkhorn): out = pre [n], post
@@ -125,12 +125,27 @@ struct CollP { uint h; uint n; float eps; uint _p; };
 kernel void d41_collapse(device const float* x [[buffer(0)]], device const float* pre [[buffer(1)]], device const float* w [[buffer(2)]],
                          device float* out [[buffer(3)]], constant CollP& p [[buffer(4)]],
                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+                         uint lane [[thread_index_in_simdgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[32];
+    if (p.h > 8 * nt) {
+        // (Fewer threads than an eighth of the row, on a device that takes fewer of this
+        // kernel: the sums are kept in `out`, each thread's own values, and scaled there.)
+        float ss = 0.f;
+        for (uint i = tid; i < p.h; i += nt) {
+            float v = 0.f;
+            for (uint k = 0; k < p.n; k++) v = fma(pre[k], x[k * p.h + i], v);
+            out[i] = v;
+            ss += v * v;
+        }
+        float t = d41_tg_sum(ss, red, tid, nt, sg, lane);
+        float sc = 1.0f / precise::sqrt(t / float(p.h) + p.eps);
+        for (uint i = tid; i < p.h; i += nt) out[i] = out[i] * sc * w[i];
+        return;
+    }
     float y[8];
     float ss = 0.f;
     for (uint j = 0; j < 8; j++) {
-        uint i = tid + 1024 * j;
+        uint i = tid + nt * j;
         float v = 0.f;
         if (i < p.h) {
             for (uint k = 0; k < p.n; k++) v = fma(pre[k], x[k * p.h + i], v);
@@ -138,10 +153,10 @@ kernel void d41_collapse(device const float* x [[buffer(0)]], device const float
         y[j] = v;
         ss += v * v;
     }
-    float t = d41_tg_sum(ss, red, tid, 1024, sg, lane);
+    float t = d41_tg_sum(ss, red, tid, nt, sg, lane);
     float sc = 1.0f / precise::sqrt(t / float(p.h) + p.eps);
     for (uint j = 0; j < 8; j++) {
-        uint i = tid + 1024 * j;
+        uint i = tid + nt * j;
         if (i < p.h) out[i] = y[j] * sc * w[i];
     }
 }
@@ -159,12 +174,12 @@ kernel void d41_norm_rope(device const float* src [[buffer(0)]], device float* d
     float sc = 1.f;
     if (p.flags & 1u) {
         float ss = 0.f;
-        for (uint i = tid; i < p.d; i += 256) ss += x[i] * x[i];
-        float t = d41_tg_sum(ss, red, tid, 256, sg, lane);
+        for (uint i = tid; i < p.d; i += OX_NT) ss += x[i] * x[i];
+        float t = d41_tg_sum(ss, red, tid, OX_NT, sg, lane);
         sc = 1.0f / precise::sqrt(t / float(p.d) + p.eps);
     }
     uint t0 = p.d - 2 * p.half_;
-    for (uint q = tid; q < p.d / 2; q += 256) {
+    for (uint q = tid; q < p.d / 2; q += OX_NT) {
         uint i0 = 2 * q;
         float a = x[i0], b = x[i0 + 1];
         if (p.flags & 1u) {
@@ -189,8 +204,30 @@ struct PoolP { uint d; uint r; float eps; uint _p; };
 kernel void d41_pool(device const float* kv [[buffer(0)]], device const float* sc [[buffer(1)]], device const float* w [[buffer(2)]],
                      device float* out [[buffer(3)]], constant PoolP& p [[buffer(4)]],
                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+                     uint lane [[thread_index_in_simdgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[32];
+    if (p.d > nt) {
+        // (More channels than threads, on a device that takes fewer of this kernel: the
+        // pooled values are kept in `out`, each thread's own, and normed there.)
+        float ss = 0.f;
+        for (uint c = tid; c < p.d; c += nt) {
+            float mx = -INFINITY;
+            for (uint j = 0; j < p.r; j++) mx = max(mx, sc[j * p.d + c]);
+            float tot = 0.f, acc = 0.f;
+            for (uint j = 0; j < p.r; j++) {
+                float e = precise::exp(sc[j * p.d + c] - mx);
+                tot += e;
+                acc += e * kv[j * p.d + c];
+            }
+            float v = acc / tot;
+            out[c] = v;
+            ss += v * v;
+        }
+        float t = d41_tg_sum(ss, red, tid, nt, sg, lane);
+        float s = 1.0f / precise::sqrt(t / float(p.d) + p.eps);
+        for (uint c = tid; c < p.d; c += nt) out[c] = out[c] * s * w[c];
+        return;
+    }
     float v = 0.f;
     if (tid < p.d) {
         float mx = -INFINITY;
@@ -203,7 +240,7 @@ kernel void d41_pool(device const float* kv [[buffer(0)]], device const float* s
         }
         v = acc / tot;
     }
-    float t = d41_tg_sum(v * v, red, tid, 1024, sg, lane);
+    float t = d41_tg_sum(v * v, red, tid, nt, sg, lane);
     float s = 1.0f / precise::sqrt(t / float(p.d) + p.eps);
     if (tid < p.d) out[tid] = v * s * w[tid];
 }
@@ -219,7 +256,7 @@ kernel void d41_attn(device const float* q [[buffer(0)]], device const float* ri
                      constant AttnP& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint HD = 512;
-    uint h = tg.x * 8 + sg;
+    uint h = tg.x * OX_SG + sg;
     if (h >= p.nh) return;
     device const float* qh = q + (ulong)h * HD;
     float qv[16];
@@ -270,25 +307,28 @@ kernel void d41_attn_comb(device const float* part [[buffer(0)]], device const f
     device const float* ph = part + (ulong)h * p.splits * (HD + 2);
     float M = sink[h];
     for (uint s = 0; s < p.splits; s++) M = max(M, ph[s * (HD + 2)]);
-    float L = precise::exp(sink[h] - M);
-    float a = 0.f, b = 0.f;
-    for (uint s = 0; s < p.splits; s++) {
-        device const float* r = ph + s * (HD + 2);
-        float f = r[0] == -INFINITY ? 0.f : precise::exp(r[0] - M);
-        L += r[1] * f;
-        a += r[2 + 2 * tid] * f;
-        b += r[3 + 2 * tid] * f;
+    // (Thread t's pairs: t alone on 256 threads, t + OX_NT, ... on fewer.)
+    for (uint pr = tid; pr < HD / 2; pr += OX_NT) {
+        float L = precise::exp(sink[h] - M);
+        float a = 0.f, b = 0.f;
+        for (uint s = 0; s < p.splits; s++) {
+            device const float* r = ph + s * (HD + 2);
+            float f = r[0] == -INFINITY ? 0.f : precise::exp(r[0] - M);
+            L += r[1] * f;
+            a += r[2 + 2 * pr] * f;
+            b += r[3 + 2 * pr] * f;
+        }
+        a /= L; b /= L;
+        uint t0 = HD - 2 * p.half_, d = 2 * pr;
+        if (d >= t0) {
+            uint k = (d - t0) / 2;
+            float c = cs[k], s = -cs[p.half_ + k];
+            float a2 = a * c - b * s, b2 = b * c + a * s;
+            a = a2; b = b2;
+        }
+        out[(ulong)h * HD + d] = a;
+        out[(ulong)h * HD + d + 1] = b;
     }
-    a /= L; b /= L;
-    uint t0 = HD - 2 * p.half_, d = 2 * tid;
-    if (d >= t0) {
-        uint k = (d - t0) / 2;
-        float c = cs[k], s = -cs[p.half_ + k];
-        float a2 = a * c - b * s, b2 = b * c + a * s;
-        a = a2; b = b2;
-    }
-    out[(ulong)h * HD + d] = a;
-    out[(ulong)h * HD + d + 1] = b;
 }
 
 // ---- After a block: x_out[k] = post[k] (o1 + o2) + sum_j comb[j][k] x_in[j] -----------------
@@ -315,7 +355,8 @@ struct EngP { uint h; uint n; float eps; uint _p; };
 kernel void d41_engram(device const float* xin [[buffer(0)]], device const float* kv [[buffer(1)]], device const float* w [[buffer(2)]],
                        device float* xout [[buffer(3)]], constant EngP& p [[buffer(4)]],
                        uint k [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[32];
     uint h = p.h;
     device const float* xc = xin + (ulong)k * h;
@@ -323,18 +364,18 @@ kernel void d41_engram(device const float* xin [[buffer(0)]], device const float
     device const float* wk = w + (ulong)k * h;
     device const float* val = kv + (ulong)p.n * h;
     float d = 0.f, xx = 0.f, kk = 0.f;
-    for (uint i = tid; i < h; i += 1024) {
+    for (uint i = tid; i < h; i += nt) {
         d += xc[i] * wk[i] * key[i];
         xx += xc[i] * xc[i];
         kk += key[i] * key[i];
     }
-    d = d41_tg_sum(d, red, tid, 1024, sg, lane);
-    xx = d41_tg_sum(xx, red, tid, 1024, sg, lane);
-    kk = d41_tg_sum(kk, red, tid, 1024, sg, lane);
+    d = d41_tg_sum(d, red, tid, nt, sg, lane);
+    xx = d41_tg_sum(xx, red, tid, nt, sg, lane);
+    kk = d41_tg_sum(kk, red, tid, nt, sg, lane);
     float rstd = 1.0f / (precise::sqrt(xx / float(h) + p.eps) * precise::sqrt(kk / float(h) + p.eps));
     d = d * rstd * precise::rsqrt(float(h));
     float g = d41_sigmoid(copysign(precise::sqrt(max(abs(d), 1e-6f)), d));
-    for (uint i = tid; i < h; i += 1024) xout[(ulong)k * h + i] = fma(g, val[i], xc[i]);
+    for (uint i = tid; i < h; i += nt) xout[(ulong)k * h + i] = fma(g, val[i], xc[i]);
 }
 
 // ---- MoE routing -----------------------------------------------------------------------------
@@ -429,7 +470,7 @@ kernel void d41_idx_score(device const float* iq [[buffer(0)]], device const flo
     const uint NI = 32, DI = 128;
     threadgroup float qt[DI * NI];
     uint t0 = DI - 2 * p.half_;
-    for (uint q = tid; q < NI * DI / 2; q += 256) {
+    for (uint q = tid; q < NI * DI / 2; q += OX_NT) {
         uint hh = q / (DI / 2), d0 = 2 * (q % (DI / 2));
         float a = iq[hh * DI + d0], b = iq[hh * DI + d0 + 1];
         if (d0 >= t0) {
@@ -444,7 +485,7 @@ kernel void d41_idx_score(device const float* iq [[buffer(0)]], device const flo
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float wh = iw[lane] * p.ws;
     for (uint j = 0; j < 8; j++) {
-        uint w = tg * 64 + sg * 8 + j;
+        uint w = tg * (OX_SG * 8) + sg * 8 + j;
         if (w >= p.nv) break;
         if (p.has_mask != 0 && mask[w / p.bs] == 0) {
             if (lane == 0) scores[w] = -INFINITY;
@@ -478,10 +519,10 @@ kernel void d41_block_max(device const float* s [[buffer(0)]], device float* out
 // mask[b] = 1 for the `k` blocks listed in idx, 0 for the other of nb blocks. One threadgroup.
 struct MaskP { uint nb; uint k; uint _p0; uint _p1; };
 kernel void d41_mask(device const uint* idx [[buffer(0)]], device uint* mask [[buffer(1)]], constant MaskP& p [[buffer(2)]],
-                     uint tid [[thread_index_in_threadgroup]]) {
-    for (uint i = tid; i < p.nb; i += 1024) mask[i] = 0;
+                     uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    for (uint i = tid; i < p.nb; i += nt) mask[i] = 0;
     threadgroup_barrier(mem_flags::mem_device);
-    for (uint i = tid; i < p.k; i += 1024) mask[idx[i]] = 1;
+    for (uint i = tid; i < p.k; i += nt) mask[idx[i]] = 1;
 }
 
 // The k largest of n scores (ties to the lower position), as positions in ascending order, into
@@ -495,17 +536,18 @@ inline uint d41_key(float f) {
 struct TopkP { uint n; uint k; uint _p0; uint _p1; };
 kernel void d41_topk(device const float* s [[buffer(0)]], device uint* out [[buffer(1)]], constant TopkP& p [[buffer(2)]],
                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+                     uint lane [[thread_index_in_simdgroup]], uint nt [[threads_per_threadgroup]]) {
+    const uint nsg = nt / 32;
     threadgroup atomic_uint hist[256];
     threadgroup uint st[4]; // prefix, need (still to take within the prefix)
     threadgroup uint sgc[2][32];
     if (tid == 0) { st[0] = 0; st[1] = p.k; }
     uint mask = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (uint i = tid; i < 256; i += 1024) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        for (uint i = tid; i < 256; i += nt) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint prefix = st[0];
-        for (uint i = tid; i < p.n; i += 1024) {
+        for (uint i = tid; i < p.n; i += nt) {
             uint u = d41_key(s[i]);
             if ((u & mask) == prefix) atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
         }
@@ -527,7 +569,7 @@ kernel void d41_topk(device const float* s [[buffer(0)]], device uint* out [[buf
     }
     uint T = st[0], need_eq = st[1];
     uint taken = 0, eq_seen = 0;
-    for (uint b0 = 0; b0 < p.n; b0 += 1024) {
+    for (uint b0 = 0; b0 < p.n; b0 += nt) {
         uint i = b0 + tid;
         uint u = i < p.n ? d41_key(s[i]) : 0u;
         uint gt = (i < p.n && u > T) ? 1u : 0u, eq = (i < p.n && u == T) ? 1u : 0u;
@@ -535,13 +577,13 @@ kernel void d41_topk(device const float* s [[buffer(0)]], device uint* out [[buf
         if (lane == 31) sgc[0][sg] = ex_eq + eq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint base_eq = 0, tot_eq = 0;
-        for (uint j = 0; j < 32; j++) { if (j < sg) base_eq += sgc[0][j]; tot_eq += sgc[0][j]; }
+        for (uint j = 0; j < nsg; j++) { if (j < sg) base_eq += sgc[0][j]; tot_eq += sgc[0][j]; }
         uint take = (gt != 0 || (eq != 0 && eq_seen + base_eq + ex_eq < need_eq)) ? 1u : 0u;
         uint ex_t = simd_prefix_exclusive_sum(take);
         if (lane == 31) sgc[1][sg] = ex_t + take;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint base_t = 0, tot_t = 0;
-        for (uint j = 0; j < 32; j++) { if (j < sg) base_t += sgc[1][j]; tot_t += sgc[1][j]; }
+        for (uint j = 0; j < nsg; j++) { if (j < sg) base_t += sgc[1][j]; tot_t += sgc[1][j]; }
         if (take != 0) out[taken + base_t + ex_t] = i;
         taken += tot_t;
         eq_seen += tot_eq;
@@ -556,10 +598,10 @@ kernel void d41_topk(device const float* s [[buffer(0)]], device uint* out [[buf
 struct EmbP { uint h; uint n; uint rb; uint ts; uint xs; uint _p0; uint _p1; uint _p2; };
 kernel void d41_embed_bf(device const ushort* w [[buffer(0)]], device const uint* tok [[buffer(1)]], device float* x [[buffer(2)]],
                          constant EmbP& p [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
-                         uint tid [[thread_index_in_threadgroup]]) {
+                         uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
     uint row = tok[t * p.ts];
     device float* xr = x + (ulong)t * p.xs;
-    for (uint i = tid; i < p.h; i += 1024) {
+    for (uint i = tid; i < p.h; i += nt) {
         float v = as_type<float>(uint(w[(ulong)row * p.h + i]) << 16);
         for (uint k = 0; k < p.n; k++) xr[k * p.h + i] = v;
     }
@@ -567,11 +609,11 @@ kernel void d41_embed_bf(device const ushort* w [[buffer(0)]], device const uint
 #define D41_EMB(T) \
 kernel void d41_embed_##T(device const uchar* w [[buffer(0)]], device const uint* tok [[buffer(1)]], device float* x [[buffer(2)]], \
                           constant EmbP& p [[buffer(3)]], uint t [[threadgroup_position_in_grid]], \
-                          uint tid [[thread_index_in_threadgroup]]) { \
+                          uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) { \
     uint row = tok[t * p.ts]; \
     T##W wt = { { w, p.rb } }; \
     device float* xr = x + (ulong)t * p.xs; \
-    for (uint b = tid; b < p.h / 32; b += 1024) { \
+    for (uint b = tid; b < p.h / 32; b += nt) { \
         float4 v[8]; \
         load(wt, row, b, v); \
         for (uint k = 0; k < p.n; k++) \
@@ -586,34 +628,39 @@ struct AmP { uint n; uint parts; uint _p0; uint _p1; };
 inline void d41_pick(thread float& bv, thread uint& bi, float v, uint i) {
     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
 }
-inline void d41_pick_tg(thread float& bv, thread uint& bi, threadgroup float* tv, threadgroup uint* ti, uint tid, uint sg, uint lane) {
+inline void d41_pick_tg(thread float& bv, thread uint& bi, threadgroup float* tv, threadgroup uint* ti, uint tid, uint sg, uint lane,
+                        uint nt) {
     for (ushort m = 16; m > 0; m >>= 1) d41_pick(bv, bi, simd_shuffle_xor(bv, m), simd_shuffle_xor(bi, m));
     if (lane == 0) { tv[sg] = bv; ti[sg] = bi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0)
-        for (uint k = 1; k < 32; k++) d41_pick(bv, bi, tv[k], ti[k]);
+        for (uint k = 1; k < nt / 32; k++) d41_pick(bv, bi, tv[k], ti[k]);
 }
 kernel void d41_amax(device const float* x [[buffer(0)]], device float* part [[buffer(1)]], constant AmP& p [[buffer(2)]],
                      uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint nt [[threads_per_threadgroup]]) {
     threadgroup float tv[32];
     threadgroup uint ti[32];
-    uint i = g * 1024 + tid;
-    float v = i < p.n ? x[i] : -INFINITY;
-    bool c = i < p.n && v > -INFINITY;
-    float bv = c ? v : -INFINITY;
-    uint bi = c ? i : 0xffffffffu;
-    d41_pick_tg(bv, bi, tv, ti, tid, sg, lane);
+    // (A threadgroup takes 1024 values whatever its threads: one each, or several in order.)
+    float bv = -INFINITY;
+    uint bi = 0xffffffffu;
+    for (uint j = tid; j < 1024; j += nt) {
+        uint i = g * 1024 + j;
+        float v = i < p.n ? x[i] : -INFINITY;
+        if (i < p.n && v > bv) { bv = v; bi = i; }
+    }
+    d41_pick_tg(bv, bi, tv, ti, tid, sg, lane, nt);
     if (tid == 0) { part[2 * g] = bv; part[2 * g + 1] = as_type<float>(bi); }
 }
 kernel void d41_amax_fin(device const float* part [[buffer(0)]], device uint* tok [[buffer(1)]], constant AmP& p [[buffer(2)]],
                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+                         uint lane [[thread_index_in_simdgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float tv[32];
     threadgroup uint ti[32];
     float bv = -INFINITY;
     uint bi = 0xffffffffu;
-    for (uint k = tid; k < p.parts; k += 1024) d41_pick(bv, bi, part[2 * k], as_type<uint>(part[2 * k + 1]));
-    d41_pick_tg(bv, bi, tv, ti, tid, sg, lane);
+    for (uint k = tid; k < p.parts; k += nt) d41_pick(bv, bi, part[2 * k], as_type<uint>(part[2 * k + 1]));
+    d41_pick_tg(bv, bi, tv, ti, tid, sg, lane, nt);
     if (tid == 0) tok[0] = bi == 0xffffffffu ? 0u : bi;
 }
