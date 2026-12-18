@@ -543,7 +543,122 @@ struct Moe<'a> {
     norm: Vec<f32>,   // [latent]
     w1: Vec<Lin<'a>>, // per expert [hidden, latent]
     w2: Vec<Lin<'a>>, // per expert [latent, hidden]
+    /// The experts of a release read where they are stored (`w1` and `w2` are then empty):
+    /// see [`ExpertsMode`].
+    packed: Vec<[Packed<'a>; 2]>,
     shared: Mlp<'a>,
+}
+
+/// One MXFP4 matrix of a release as stored: two E2M1 codes a byte, an E8M0 scale per 32 values.
+#[derive(Clone, Copy)]
+struct Packed<'a> {
+    codes: &'a [u8],
+    scales: &'a [u8],
+}
+
+impl Packed<'_> {
+    fn bytes(&self) -> usize {
+        self.codes.len() + self.scales.len()
+    }
+    fn mem_ranges(&self) -> Vec<(usize, usize)> {
+        vec![
+            (self.codes.as_ptr() as usize, self.codes.len()),
+            (self.scales.as_ptr() as usize, self.scales.len()),
+        ]
+    }
+}
+
+/// One MXFP4 matrix as bf16 into `out`: exactly its values (a code of two significant bits
+/// times a power of two).
+fn mxfp4_bf16(p: &Packed, out: &mut [u16]) {
+    let k = &crate::ggml::tables::KVALUES_MXFP4;
+    let (blocks, codes) = (out.as_chunks_mut::<32>().0, p.codes.as_chunks::<16>().0);
+    for ((o, c), &s) in blocks.iter_mut().zip(codes).zip(p.scales) {
+        let d = crate::ggml::e8m0_half(s);
+        let tab: [u16; 16] = std::array::from_fn(|i| ((k[i] as f32 * d).to_bits() >> 16) as u16);
+        for (o2, &b) in o.as_chunks_mut::<2>().0.iter_mut().zip(c) {
+            o2[0] = tab[(b & 15) as usize];
+            o2[1] = tab[(b >> 4) as usize];
+        }
+    }
+}
+
+/// Decoded experts of one grouped matmul of [`packed_grouped`] hold at most this many bytes.
+const GROUP_BYTES: usize = 1 << 30;
+
+/// The grouped matmul of a prompt's pass ([`matmul_grouped`]) over experts read in place:
+/// matrix `which` (0: `w1`, 1: `w2`) of expert `e` on rows `segs[e]` of `x`. The experts with
+/// rows are decoded to bf16 (the same values) a group of at most [`GROUP_BYTES`] at a time.
+fn packed_grouped(ps: &[[Packed; 2]], which: usize, segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
+    let used: Vec<usize> = (0..ps.len()).filter(|&e| segs[e].1 > 0).collect();
+    let per = (GROUP_BYTES / (n_out * n_in * 2)).max(1);
+    let mut buf = vec![0u16; per.min(used.len()) * n_out * n_in];
+    for group in used.chunks(per) {
+        {
+            let _timer = prof::start(Cat::Matmul);
+            let parts: Vec<std::sync::Mutex<&mut [u16]>> = buf.chunks_mut(n_out * n_in).map(std::sync::Mutex::new).collect();
+            crate::pool::run(group.len(), &|i| mxfp4_bf16(&ps[group[i]][which], &mut parts[i].lock().unwrap()));
+        }
+        let ws: Vec<&[u16]> = buf.chunks(n_out * n_in).take(group.len()).collect();
+        let (r0, r1) = (segs[group[0]].0, segs[group[group.len() - 1]].0 + segs[group[group.len() - 1]].1);
+        let rebased: Vec<(usize, usize)> = group.iter().map(|&e| (segs[e].0 - r0, segs[e].1)).collect();
+        matmul_grouped(&ws, &rebased, n_out, n_in, &x[r0 * n_in..r1 * n_in], &mut y[r0 * n_out..r1 * n_out]);
+    }
+}
+
+impl Moe<'_> {
+    fn n_experts(&self) -> usize {
+        self.w1.len().max(self.packed.len())
+    }
+    /// Bytes of one expert's two matrices.
+    fn expert_bytes(&self) -> usize {
+        match self.packed.first() {
+            Some(p) => p[0].bytes() + p[1].bytes(),
+            None => self.w1[0].bytes() + self.w2[0].bytes(),
+        }
+    }
+    /// Where each expert's weights are in memory (a part of its block for weight streaming).
+    fn expert_ranges(&self) -> Vec<Vec<(usize, usize)>> {
+        if !self.packed.is_empty() {
+            return self
+                .packed
+                .iter()
+                .map(|p| p[0].mem_ranges().into_iter().chain(p[1].mem_ranges()).collect())
+                .collect();
+        }
+        self.w1
+            .iter()
+            .zip(&self.w2)
+            .map(|(a, b)| a.mem_ranges().into_iter().chain(b.mem_ranges()).collect())
+            .collect()
+    }
+}
+
+/// How the MXFP4 routed experts of a release (`weight` as packed codes beside `weight_scale`)
+/// are used. A GGUF file's experts are ggml matrices whatever this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertsMode {
+    /// Read where the file stores them, with float32 activations: in passes of 7 tokens or
+    /// fewer on a kernel that decodes a row and multiplies it (`ergo::mxfp4_linear`: a
+    /// token's result does not depend on the pass it is in), in a prompt's passes decoded to
+    /// bf16 a group at a time for the grouped GEMM. Nothing is kept: the experts stay mapped,
+    /// a model larger than memory is streamed, and the products are the reference's to
+    /// float32 rounding.
+    InPlace,
+    /// Repacked into ggml's MXFP4 blocks in memory at the load (the same values) and run on
+    /// the kernels a GGUF model's experts take: int8 activations in passes of 7 tokens or
+    /// fewer, a GPU's products in a prompt's. Needs the experts in memory beside the file.
+    Repacked,
+}
+
+impl ExpertsMode {
+    /// `OXINFER_MISTRAL5_EXPERTS=inplace|repack`, else [`ExpertsMode::InPlace`].
+    pub fn from_env() -> Self {
+        match std::env::var("OXINFER_MISTRAL5_EXPERTS").ok().as_deref() {
+            Some("repack") | Some("repacked") => Self::Repacked,
+            _ => Self::InPlace,
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -865,6 +980,8 @@ pub struct Mistral5Model<'a> {
     layers: Vec<Layer<'a>>,
     /// Weight streaming: unit `l` is block `l`, the last one the LM head.
     stream: Option<crate::stream::StreamHook>,
+    /// How a release's MXFP4 experts are used.
+    experts: ExpertsMode,
 }
 
 /// Weight streaming for a checkpoint that does not fit in memory (as Mistral Large 4).
@@ -876,6 +993,7 @@ struct Loader<'a, 'c> {
     files: &'a ModelFiles,
     cfg: &'c Mistral5Config,
     quant: Quant,
+    experts: ExpertsMode,
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -1019,7 +1137,37 @@ impl<'a> Loader<'a, '_> {
     fn moe(&self, p: &str) -> Result<Moe<'a>> {
         let (h, m) = (self.cfg.dim, &self.cfg.moe);
         let (ne, f, l) = (m.experts, m.hidden, m.latent);
+        // A release's MXFP4 experts where they are stored (see [`ExpertsMode`]).
+        let first = format!("{p}experts.0.w1.weight");
+        let packed = if self.experts == ExpertsMode::InPlace && crate::model::is_mxfp4(self.files, &first) {
+            let one = |e: usize, w: &str, n_out: usize, n_in: usize| -> Result<Packed<'a>> {
+                let (pn, sn) = (
+                    format!("{p}experts.{e}.{w}.weight_packed"),
+                    format!("{p}experts.{e}.{w}.weight_scale"),
+                );
+                let shapes = (
+                    self.files.info(&pn).map(|i| i.shape.clone()),
+                    self.files.info(&sn).map(|i| i.shape.clone()),
+                );
+                ensure!(
+                    n_in.is_multiple_of(32) && shapes == (Some(vec![n_out, n_in / 2]), Some(vec![n_out, n_in / 32])),
+                    "{pn}: MXFP4 shapes {shapes:?} for [{n_out}, {n_in}]"
+                );
+                let (codes, scales) = (self.files.bytes(&pn)?, self.files.bytes(&sn)?);
+                self.files.note_use(&pn, true, false);
+                self.files.note_use(&sn, true, false);
+                Ok(Packed { codes, scales })
+            };
+            (0..ne)
+                .map(|e| Ok([one(e, "w1", f, l)?, one(e, "w2", l, f)?]))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let experts = |w: &str, n_out: usize, n_in: usize| -> Result<Vec<Lin<'a>>> {
+            if !packed.is_empty() {
+                return Ok(Vec::new());
+            }
             let stacked = format!("{p}experts.{w}");
             if ["", ".q8", ".q4"].iter().any(|s| self.files.has(&format!("{stacked}{s}"))) {
                 return load_lin_experts(self.files, &stacked, ne, n_out, n_in, self.quant);
@@ -1044,6 +1192,7 @@ impl<'a> Loader<'a, '_> {
             norm: self.getf(&format!("{p}routed_expert_norm.weight"), l)?,
             w1: experts("w1", f, l)?,
             w2: experts("w2", l, f)?,
+            packed,
             shared: self.mlp(&format!("{p}shared_experts."), f)?,
         })
     }
@@ -1169,9 +1318,21 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
 
 impl<'a> Mistral5Model<'a> {
     pub fn load(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
+        Self::load_with(cfg, files, quant, ExpertsMode::from_env())
+    }
+
+    /// [`Self::load`] with the release's MXFP4 experts used as `experts` says.
+    pub fn load_with(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant, experts: ExpertsMode) -> Result<Self> {
         let quant = Quant::stored(files).unwrap_or(quant);
-        repack_room(files)?;
-        let ld = Loader { files, cfg: &cfg, quant };
+        if experts == ExpertsMode::Repacked {
+            repack_room(files)?;
+        }
+        let ld = Loader {
+            files,
+            cfg: &cfg,
+            quant,
+            experts,
+        };
         let (h, v) = (cfg.dim, cfg.vocab_size);
         let embed = Table::load(files, "tok_embeddings.weight", v, h, table_quant(quant))?;
         let lm_head = ld.lin("output.weight", v, h)?;
@@ -1191,6 +1352,7 @@ impl<'a> Mistral5Model<'a> {
             layers,
             stream: None,
             mtp: None,
+            experts,
         })
     }
 
@@ -1208,6 +1370,7 @@ impl<'a> Mistral5Model<'a> {
             files,
             cfg: &self.cfg,
             quant: Quant::stored(files).unwrap_or(self.quant),
+            experts: self.experts,
         };
         self.mtp = Some(ld.mtp().context("the MTP head")?);
         Ok(())
@@ -1247,12 +1410,7 @@ impl<'a> Mistral5Model<'a> {
                 ranges: self.dense_lins(layer).iter().flat_map(|w| w.mem_ranges()).collect(),
                 uses: 1.0,
                 parts: match &layer.ffn {
-                    Ffn::Moe(m, ..) => {
-                        m.w1.iter()
-                            .zip(&m.w2)
-                            .map(|(a, b)| a.mem_ranges().into_iter().chain(b.mem_ranges()).collect())
-                            .collect()
-                    }
+                    Ffn::Moe(m, ..) => m.expert_ranges(),
                     _ => Vec::new(),
                 },
             })
@@ -1332,11 +1490,7 @@ impl<'a> Mistral5Model<'a> {
                 Ffn::None => 0,
                 Ffn::Dense(m) => mlp(m),
                 Ffn::Moe(m, ..) => {
-                    mlp(&m.shared)
-                        + m.router.len() * 4
-                        + m.down.bytes()
-                        + m.up.bytes()
-                        + self.cfg.moe.top_k * (m.w1[0].bytes() + m.w2[0].bytes())
+                    mlp(&m.shared) + m.router.len() * 4 + m.down.bytes() + m.up.bytes() + self.cfg.moe.top_k * m.expert_bytes()
                 }
             };
         }
@@ -1749,7 +1903,40 @@ impl<'a> Mistral5Model<'a> {
         let mut lat = vec![0f32; t * l];
         linear(&m.down, l, h, sc, t, &mut lat);
         let mut y = vec![0f32; t * l];
-        if t <= decode_max_tokens() {
+        if !m.packed.is_empty() && t <= decode_max_tokens() {
+            // A release's experts where they are stored, in decoding and in the few tokens of
+            // a drafting round's verification: each expert, in the order of the file, on the
+            // tokens that chose it. A row's products do not depend on the rows beside it and
+            // a token adds its experts in that same order whatever the pass, so a pass's
+            // tokens have the bits of their one-token steps.
+            let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+            for (ti, r) in routes.iter().enumerate() {
+                for &(e, w) in r {
+                    rows[e].push((ti, w));
+                }
+            }
+            let _timer = prof::start(Cat::Matmul);
+            let (mut xs, mut a, mut o) = (Vec::new(), Vec::new(), Vec::new());
+            for (e, rs) in rows.iter().enumerate().filter(|(_, rs)| !rs.is_empty()) {
+                let (n, pk) = (rs.len(), &m.packed[e]);
+                xs.clear();
+                for &(ti, _) in rs {
+                    xs.extend_from_slice(&lat[ti * l..(ti + 1) * l]);
+                }
+                a.resize(n * f, 0f32);
+                crate::ergo::mxfp4_linear(pk[0].codes, pk[0].scales, f, l, &xs, n, &mut a);
+                for_chunks(&mut a, f, n > 1, |_, r| act(r, c.clamp));
+                if let Some(k) = hook.filter(|k| k.edits(Target::Expert(e))) {
+                    let src: Vec<usize> = rs.iter().map(|r| r.0).collect();
+                    k.apply_rows(Target::Expert(e), &mut a, f, &src);
+                }
+                o.resize(n * l, 0f32);
+                crate::ergo::mxfp4_linear(pk[1].codes, pk[1].scales, l, f, &a, n, &mut o);
+                for (i, &(ti, w)) in rs.iter().enumerate() {
+                    axpy(&mut y[ti * l..(ti + 1) * l], w, &o[i * l..(i + 1) * l]);
+                }
+            }
+        } else if t <= decode_max_tokens() {
             // Decode, and the few tokens of a drafting round's verification, a token at a time
             // (the bits of a one-token step): every chosen expert sees the same row, so the
             // first matmuls run as one batch.
@@ -1807,9 +1994,17 @@ impl<'a> Mistral5Model<'a> {
                     row.copy_from_slice(&lat[src[i] * l..(src[i] + 1) * l]);
                 }
             });
-            let w1: Vec<&Lin> = m.w1.iter().collect();
+            // (A release's experts read in place: decoded to bf16 a group at a time.)
+            let grouped = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {
+                if m.packed.is_empty() {
+                    let ws: Vec<&Lin> = [&m.w1, &m.w2][which].iter().collect();
+                    linear_grouped(&ws, &segs, n_out, n_in, x, y);
+                } else {
+                    packed_grouped(&m.packed, which, &segs, n_out, n_in, x, y);
+                }
+            };
             let mut a = vec![0f32; rows * f];
-            linear_grouped(&w1, &segs, f, l, &xs, &mut a);
+            grouped(0, f, l, &xs, &mut a);
             let clamp = c.clamp;
             for_chunks(&mut a, f, true, |_, r| act(r, clamp));
             if let Some(k) = hook {
@@ -1819,9 +2014,8 @@ impl<'a> Mistral5Model<'a> {
                     }
                 }
             }
-            let w2: Vec<&Lin> = m.w2.iter().collect();
             let mut o = vec![0f32; rows * l];
-            linear_grouped(&w2, &segs, l, f, &a, &mut o);
+            grouped(1, l, f, &a, &mut o);
             for_chunks(&mut y, l, true, |ti, yr| {
                 for &(i, w) in &slot[ti] {
                     axpy(yr, w, &o[i * l..(i + 1) * l]);
@@ -2134,7 +2328,7 @@ impl crate::intervene::Host for Mistral5Model<'_> {
         match (&self.layers.get(layer)?.ffn, target) {
             (Ffn::Dense(m), Target::Mlp) => Some(m.inter),
             (Ffn::Moe(m, ..), Target::Shared) => Some(m.shared.inter),
-            (Ffn::Moe(m, ..), Target::Expert(e)) if e < m.w1.len() => Some(self.cfg.moe.hidden),
+            (Ffn::Moe(m, ..), Target::Expert(e)) if e < m.n_experts() => Some(self.cfg.moe.hidden),
             _ => None,
         }
     }
@@ -2150,7 +2344,10 @@ impl crate::intervene::Host for Mistral5Model<'_> {
                 let mut one = vec![0f32; f];
                 one[n] = 1.0;
                 let mut lat = vec![0f32; l];
-                linear(&m.w2[e], l, f, &one, 1, &mut lat);
+                match m.packed.get(e) {
+                    Some(pk) => crate::ergo::mxfp4_linear(pk[1].codes, pk[1].scales, l, f, &one, 1, &mut lat),
+                    None => linear(&m.w2[e], l, f, &one, 1, &mut lat),
+                }
                 lat.iter_mut().zip(&m.norm).for_each(|(x, w)| *x *= w);
                 linear(&m.up, h, l, &lat, 1, &mut y);
             }
@@ -2607,8 +2804,13 @@ pub(crate) mod tests {
             let (dir, cfg) = tiny_model(&format!("mistral5-passes-{case}"), over);
             assert_eq!(crate::config::model_type(&dir).unwrap(), MODEL_TYPE);
             let files = ModelFiles::open(&dir, false).unwrap();
-            for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
-                let m = Mistral5Model::load(cfg.clone(), &files, quant).unwrap();
+            for (quant, mode) in [
+                (Quant::Bf16, ExpertsMode::InPlace),
+                (Quant::Bf16, ExpertsMode::Repacked),
+                (Quant::Q8, ExpertsMode::InPlace),
+                (Quant::Q4, ExpertsMode::Repacked),
+            ] {
+                let m = Mistral5Model::load_with(cfg.clone(), &files, quant, mode).unwrap();
                 let h = cfg.dim;
                 let mut s = m.new_session();
                 let whole = m.forward_hidden(&mut s, &tokens);
@@ -2616,7 +2818,8 @@ pub(crate) mod tests {
                 assert_eq!(s.pos, tokens.len());
                 // Later tokens differ from earlier ones (the state and the caches matter).
                 assert!(max_diff(&whole[..h], &whole[(tokens.len() - 1) * h..]) > 1e-3);
-                let exact = quant == Quant::Bf16 && case != "mxfp4";
+                // (A release's MXFP4 experts read in place run on float activations too.)
+                let exact = quant == Quant::Bf16 && (case != "mxfp4" || mode == ExpertsMode::InPlace);
                 for chunk in [1usize, 5, 9] {
                     let mut s = m.new_session();
                     let mut got = Vec::new();
@@ -2627,7 +2830,7 @@ pub(crate) mod tests {
                     // only that it runs is checked there.)
                     assert!(got.iter().all(|x| x.is_finite()));
                     let d = max_diff(&whole, &got);
-                    assert!(!exact || d < 2e-4, "{case} {quant:?} chunks of {chunk}: {d}");
+                    assert!(!exact || d < 2e-4, "{case} {quant:?} {mode:?} chunks of {chunk}: {d}");
                 }
                 // A pass of a few tokens (a drafting round's verification) has the bits of
                 // its tokens' one-token steps, at every precision.
@@ -2639,7 +2842,7 @@ pub(crate) mod tests {
                     let pass = m.forward_hidden(&mut b, &tokens[9..9 + k]);
                     assert!(
                         steps == pass,
-                        "{case} {quant:?}: a pass of {k} tokens differs from its steps by {}",
+                        "{case} {quant:?} {mode:?}: a pass of {k} tokens differs from its steps by {}",
                         max_diff(&steps, &pass)
                     );
                 }

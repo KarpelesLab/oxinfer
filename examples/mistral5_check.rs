@@ -9,6 +9,7 @@
 //! mistral5_check --tokenize MODEL FILE
 //! mistral5_check --chat MODEL FILE
 //! mistral5_check --plan SPEC CACHE
+//! mistral5_check --vision MODEL MMPROJ.gguf W H
 //! ```
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
@@ -168,6 +169,58 @@ fn main() -> Result<()> {
                 f["name"].as_str().unwrap_or("?")
             );
         }
+        return Ok(());
+    }
+    if model == "--vision" {
+        // The release's vision tower against a conversion's mmproj file, on a drawn picture
+        // of W x H pixels: the soft tokens of both.
+        let usage = "--vision MODEL MMPROJ.gguf W H";
+        let dir = args.next().context(usage)?;
+        let mmproj = args.next().context(usage)?;
+        let w: usize = args.next().context(usage)?.parse()?;
+        let h: usize = args.next().context(usage)?.parse()?;
+        let dir = Path::new(&dir);
+        let dim = Mistral5Config::load(dir)?.dim;
+        let rgb: Vec<u8> = (0..w * h * 3)
+            .map(|i| {
+                let (x, y, c) = (i / 3 % w, i / 3 / w, i % 3);
+                let disc = (x as i64 - w as i64 / 3).pow(2) + (y as i64 - h as i64 / 2).pow(2) < (h as i64 / 4).pow(2);
+                match (disc, c) {
+                    (true, 0) => 230,
+                    (true, _) => 30,
+                    (false, _) => ((x * 255 / w + y * (c + 1) * 40 / h) % 256) as u8,
+                }
+            })
+            .collect();
+        let run = |files: &ModelFiles, cfg: oxinfer::pixtral::PixtralConfig| -> Result<(Vec<f32>, String)> {
+            let t0 = std::time::Instant::now();
+            let tower = oxinfer::pixtral::PixtralTower::load(cfg, files, dim)?;
+            let img = tower.preprocess(&rgb, w, h);
+            let out = tower.encode(&img);
+            eprintln!("[{} soft tokens in {:.2}s]", out.len() / dim, t0.elapsed().as_secs_f64());
+            Ok((out, tower.placeholder(&img)))
+        };
+        let files = ModelFiles::open(dir, false)?;
+        let own = oxinfer::pixtral::PixtralConfig::load(dir)?.context("the model has no vision tower")?;
+        let (a, pa) = run(&files, own)?;
+        let side = Path::new(&mmproj);
+        let sf = ModelFiles::open(side, false)?;
+        let m = oxinfer::pixtral::Mmproj::File(side.to_path_buf());
+        let cfg = oxinfer::pixtral::PixtralConfig::load_with(dir, &m)?.context("not a Pixtral mmproj file")?;
+        let (b, pb) = run(&sf, cfg)?;
+        anyhow::ensure!(
+            a.len() == b.len() && pa == pb,
+            "{} and {} values, placeholders equal: {}",
+            a.len(),
+            b.len(),
+            pa == pb
+        );
+        let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let scale = a.iter().fold(0f32, |m, x| m.max(x.abs()));
+        println!(
+            "vision: {w}x{h} pixels, {} soft tokens of {dim}; the mmproj file's within {max:.3e} of the release's (values up to {scale:.2})",
+            a.len() / dim
+        );
         return Ok(());
     }
     if model == "--tokenize" {

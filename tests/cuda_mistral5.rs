@@ -1,9 +1,11 @@
 //! Mistral 5 on CUDA, on a tiny random checkpoint wide enough for the device's products
 //! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan, so a
 //! prompt's passes send their matrix products to the device and one-token steps run on the
-//! CPU. The device's prompt passes must agree with the CPU's within the half-precision
-//! products' rounding, the steps after a device prompt too, the multi-token prediction head's
-//! drafts must be the CPU's, and a reply through the engine must not depend on the device.
+//! CPU. The device's prompt passes must agree with the CPU's in the same chunks (on a GB10:
+//! the bits of the CPU's GEMM in passes of 8 tokens or more, within 1.3e-5 of its one-token
+//! kernels in passes of 7), the steps after a device prompt too, the multi-token prediction
+//! head's drafts must be the CPU's, and a reply through the engine must not depend on the
+//! device.
 //!
 //! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU
 //! backend and lowers its floor for a product (`OXINFER_CUDA_MIN_T`, `OXINFER_CUDA_MIN_FLOPS`).
@@ -75,17 +77,23 @@ fn mistral5_prompt_products_on_the_device() {
         }
         (hs, steps, drafts)
     };
-    let cpu = oxinfer::gpu::on_cpu(|| run(80));
-    let scale = cpu.0.iter().fold(0f32, |a, b| a.max(b.abs()));
-    let tol = 2e-2 * scale;
     for chunk in [80, 32, 7] {
+        // The CPU's pass in the same chunks (a pass of 7 tokens or fewer takes the one-token
+        // kernels, whose rounding is not a long pass's: not the device's doing).
         let before = launches();
+        let cpu = oxinfer::gpu::on_cpu(|| run(chunk));
+        assert_eq!(launches(), before, "the CPU's pass ran a product on the device");
+        let scale = cpu.0.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let tol = 2e-2 * scale;
         let dev = run(chunk);
-        assert!(launches() > before, "chunks of {chunk}: no product ran on the device");
+        let n = launches() - before;
+        assert!(n > 0, "chunks of {chunk}: no product ran on the device");
         let (dp, ds) = (diff(&dev.0, &cpu.0), diff(&dev.1, &cpu.1));
+        let other = dev.0.iter().zip(&cpu.0).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
         eprintln!(
-            "chunks of {chunk}: prompt within {dp:.2e}, steps within {ds:.2e} of the CPU's (states up to {scale:.2}), {} launches",
-            launches() - before
+            "chunks of {chunk}: prompt within {dp:.2e} ({other} of {} values other bits), steps within {ds:.2e} of the CPU's \
+             (states up to {scale:.2}), {n} launches",
+            dev.0.len()
         );
         assert!(dp <= tol, "chunks of {chunk}: the prompt's states differ by {dp} (up to {scale})");
         assert!(ds <= tol, "chunks of {chunk}: the steps' states differ by {ds} (up to {scale})");
@@ -103,10 +111,10 @@ fn mistral5_prompt_products_on_the_device() {
     // (The checkpoint above has the tiny tokenizer: `tekken.json` is beside it.)
     let reply = |mtp: bool| {
         let mut o = EngineOptions::default();
-        o.set("max_tokens", "24").unwrap();
         o.prompt_cache = None;
         o.mtp = mtp;
         let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        e.config_mut().max_tokens = 24;
         let text = "The river and the lantern. ".repeat(8);
         e.send(&text, &mut |_| oxinfer::generate::Flow::Continue).unwrap().tokens
     };
