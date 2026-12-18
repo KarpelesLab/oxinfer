@@ -402,17 +402,17 @@ fn connect_to_an_address() {
     assert_eq!(status, 403, "{out}");
     assert!(c.sees(&a.id()).is_none());
     // a's HTTP address: a answers, and is named.
+    // (The machine's name is read before and after: macOS changes what `gethostname` gives
+    // while a machine runs, "Marks-Mac-Studio" one moment and "MarksMacStudio" the next.)
+    let named_before = super::super::web::hostname();
     let (status, out) = connect(&c, &a.addr().to_string(), None);
     assert_eq!(status, 200, "{out}");
     let port = a.cluster()["cluster"]["listen"].as_str().unwrap().to_string();
     assert_eq!(out["connected"], port, "{out}");
     assert_eq!(out["member"]["id"], a.id(), "{out}");
     assert_eq!(out["member"]["known"], false, "{out}");
-    assert_eq!(
-        out["member"]["name"].as_str().map(str::to_string),
-        super::super::web::hostname(),
-        "{out}"
-    );
+    let named = out["member"]["name"].as_str().map(str::to_string);
+    assert!(named == named_before || named == super::super::web::hostname(), "{out}");
     // Neither the request's answer nor anything else of it holds the secret.
     assert!(!out.to_string().contains(&secret));
     wait_for("c and a see each other", || up(&c, &a) && up(&a, &c));
