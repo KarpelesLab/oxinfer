@@ -232,7 +232,10 @@ fn log(pipe: usize, threads: usize, max: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .insert((pipe, threads))
     {
-        eprintln!("[metal dispatch {}: {threads} threads a threadgroup, limit {max}]", name_of(pipe));
+        say(&format!(
+            "[metal dispatch {}: {threads} threads a threadgroup, limit {max}]",
+            name_of(pipe)
+        ));
     }
 }
 
