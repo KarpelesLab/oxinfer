@@ -568,6 +568,10 @@ impl Packed<'_> {
     }
 }
 
+/// In a prompt's pass, an expert read in place that at most this many tokens chose runs on the
+/// row kernel instead of the grouped GEMM.
+const SPARSE_ROWS: usize = 2;
+
 /// A release's MXFP4 matrix for the prompt passes' grouped GEMM ([`matmul_quant_grouped`],
 /// which decodes a few rows at a time beside its float products): [`Packed`] with its shape.
 /// (Short passes take [`packed_batch`], never the int8-activation decode kernels.)
@@ -844,6 +848,15 @@ struct GdpRecord {
     /// The decay and strength projections, `[t, heads]` and `[t, heads * updates]`.
     decay: Vec<f32>,
     beta: Vec<f32>,
+}
+
+/// A run of consecutive tokens of one session in a recurrent block's pass: its length, the
+/// session's convolution inputs and states, and where a recorded pass keeps what it needs.
+struct GdpSeq<'s> {
+    n: usize,
+    conv: &'s mut [f32],
+    state: &'s mut [f32],
+    rec: Option<&'s mut GdpRecord>,
 }
 
 /// The records of the last pass, which started at `pos`: the recurrent blocks', in block order.
@@ -1749,9 +1762,9 @@ impl<'a> Mistral5Model<'a> {
                         r.gdp.push(GdpRecord::default());
                         r.gdp.last_mut().unwrap()
                     });
-                    self.gdp_forward(g, &xa, t, conv, state, &mut o, r)
+                    self.gdp_forward(g, &xa, t, &mut [GdpSeq { n: t, conv, state, rec: r }], &mut o)
                 }
-                (Mixer::Attn(a), BlockState::Attn(cache)) => self.attn_forward(a, &xa, t, start, cache, &mut o),
+                (Mixer::Attn(a), BlockState::Attn(cache)) => self.attn_forward(a, &xa, t, &mut [(t, start, cache)], &mut o),
                 _ => unreachable!("session of another model"),
             }
             self.write(&mut x, t, &layer.conn, &o);
@@ -1777,14 +1790,125 @@ impl<'a> Mistral5Model<'a> {
                 r.mtp_last = ms.last.clone();
                 r.hidden = out.clone();
             }
-            let skip = usize::from(ms.last.is_empty());
-            let hid: Vec<f32> = ms.last.iter().chain(&out[..(t - 1) * h]).copied().collect();
-            if t > skip {
-                self.mtp_layer(hd, &emb[skip * h..], &hid, t - skip, &mut ms.cache, false);
-            }
-            ms.last = out[(t - 1) * h..].to_vec();
+            self.mtp_feed(hd, ms, &emb, &out, t);
         }
         sess.rec = rec;
+        out
+    }
+
+    /// Feeds the head's cache with a pass of `t` tokens (`emb`: their embeddings, `out`: their
+    /// final hidden states): the input of each position whose next token the pass read.
+    fn mtp_feed(&self, hd: &MtpHead, ms: &mut MtpState, emb: &[f32], out: &[f32], t: usize) {
+        let h = self.cfg.dim;
+        let skip = usize::from(ms.last.is_empty());
+        let hid: Vec<f32> = ms.last.iter().chain(&out[..(t - 1) * h]).copied().collect();
+        if t > skip {
+            self.mtp_layer(hd, &emb[skip * h..], &hid, t - skip, &mut ms.cache, false);
+        }
+        ms.last = out[(t - 1) * h..].to_vec();
+    }
+
+    /// One step of several sessions (`tokens[i]` appended to `sess[i]`): their final hidden
+    /// states (`[sessions, dim]`), each row the bits of the session's own one-token step. Every
+    /// matrix is read once for all of them (a step is bound by the memory the weights are
+    /// read from): the rows go through the kernels of passes of up to
+    /// [`decode_max_tokens`] tokens, whose rows do not depend on each other (more sessions
+    /// run as several such passes), and each session's recurrence, attention and caches are
+    /// its own. Sessions with runtime interventions run alone.
+    pub fn forward_rows(&self, sess: &mut [&mut Mistral5Session], tokens: &[u32]) -> Vec<f32> {
+        assert_eq!(sess.len(), tokens.len());
+        let (h, ns) = (self.cfg.dim, self.cfg.streams);
+        let n = sess.len();
+        if n < 2 || sess.iter().any(|s| s.iv.active()) {
+            return sess
+                .iter_mut()
+                .zip(tokens)
+                .flat_map(|(s, &t)| self.forward_hidden(s, &[t]))
+                .collect();
+        }
+        let max = decode_max_tokens().max(1);
+        if n > max {
+            // (Passes of about the same size: 8 sessions as 4 and 4.)
+            let per = n.div_ceil(n.div_ceil(max));
+            return sess
+                .chunks_mut(per)
+                .zip(tokens.chunks(per))
+                .flat_map(|(s, t)| self.forward_rows(s, t))
+                .collect();
+        }
+        let timer = prof::start(Cat::Embed);
+        if let Some(st) = &self.stream {
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            st.need_ranges(&rows);
+        }
+        let mut x = vec![0f32; n * ns * h];
+        for (row, &tk) in x.chunks_mut(ns * h).zip(tokens) {
+            let (first, rest) = row.split_at_mut(h);
+            self.embed.row(tk as usize, first);
+            for r in rest.chunks_mut(h) {
+                r.copy_from_slice(first);
+            }
+        }
+        drop(timer);
+        let emb: Vec<f32> = x.chunks(ns * h).flat_map(|row| row[..h].iter().copied()).collect();
+        for s in sess.iter_mut() {
+            s.rec = None;
+        }
+        let mut xa = vec![0f32; n * h];
+        let mut sc = vec![0f32; n * h];
+        let mut o = vec![0f32; n * h];
+        for (l, layer) in self.layers.iter().enumerate() {
+            let _unit = crate::stream::enter(&self.stream, l);
+            self.read(&x, n, &layer.conn.read, &layer.norm, &mut xa);
+            if let Ffn::Moe(_, w, norm) = &layer.ffn {
+                self.read(&x, n, w, norm, &mut sc);
+            }
+            match &layer.mixer {
+                Mixer::Gdp(g) => {
+                    let mut seqs: Vec<GdpSeq> = sess
+                        .iter_mut()
+                        .map(|s| match &mut s.blocks[l] {
+                            BlockState::Gdp { conv, state } => GdpSeq {
+                                n: 1,
+                                conv,
+                                state,
+                                rec: None,
+                            },
+                            _ => unreachable!("session of another model"),
+                        })
+                        .collect();
+                    self.gdp_forward(g, &xa, n, &mut seqs, &mut o);
+                }
+                Mixer::Attn(a) => {
+                    let mut seqs: Vec<(usize, usize, &mut LayerCache)> = sess
+                        .iter_mut()
+                        .map(|s| match &mut s.blocks[l] {
+                            BlockState::Attn(cache) => (1, s.pos, cache),
+                            _ => unreachable!("session of another model"),
+                        })
+                        .collect();
+                    self.attn_forward(a, &xa, n, &mut seqs, &mut o);
+                }
+            }
+            self.write(&mut x, n, &layer.conn, &o);
+            if let Some(fc) = &layer.ffn_conn {
+                self.read(&x, n, &fc.read, &layer.ffn_norm, &mut xa);
+                match &layer.ffn {
+                    Ffn::Dense(m) => self.mlp_forward(m, &xa, n, &mut o, None, Target::Mlp),
+                    Ffn::Moe(m, ..) => self.moe_forward(l, m, &xa, &sc, n, &mut o, None),
+                    Ffn::None => unreachable!(),
+                }
+                self.write(&mut x, n, fc, &o);
+            }
+        }
+        let mut out = vec![0f32; n * h];
+        self.read(&x, n, &self.final_read, &self.final_norm, &mut out);
+        for (i, s) in sess.iter_mut().enumerate() {
+            s.pos += 1;
+            if let (Some(hd), Some(ms)) = (&self.mtp, s.mtp.as_mut()) {
+                self.mtp_feed(hd, ms, &emb[i * h..(i + 1) * h], &out[i * h..(i + 1) * h], 1);
+            }
+        }
         out
     }
 
@@ -1819,7 +1943,7 @@ impl<'a> Mistral5Model<'a> {
             return Vec::new();
         }
         let mut o = vec![0f32; n * h];
-        self.attn_forward(&hd.attn, &xa, n, start, cache, &mut o);
+        self.attn_forward(&hd.attn, &xa, n, &mut [(n, start, cache)], &mut o);
         let mut res = x.clone();
         add_inplace(&mut res, &o);
         let mut xf = vec![0f32; n * h];
@@ -1965,6 +2089,43 @@ impl<'a> Mistral5Model<'a> {
         add_inplace(y, &r);
     }
 
+    /// Experts read in place on the rows that chose them, a row at a time ([`packed_batch`]):
+    /// `rows[e]` are expert `e`'s tokens and routing weights, `lat` the latent inputs (`[t,
+    /// latent]`); each token's weighted outputs are added to its row of `y`, its experts in
+    /// the order of the file.
+    fn packed_rows(&self, m: &Moe, rows: &[Vec<(usize, f32)>], lat: &[f32], hook: Option<&NeuronHook>, y: &mut [f32]) {
+        let (f, l) = (self.cfg.moe.hidden, self.cfg.moe.latent);
+        // Job `j`: expert `used[j]` on rows `off[j]..off[j + 1]` of the gathered inputs.
+        let used: Vec<usize> = (0..rows.len()).filter(|&e| !rows[e].is_empty()).collect();
+        let mut off = vec![0usize];
+        let mut xs = Vec::new();
+        for &e in &used {
+            for &(ti, _) in &rows[e] {
+                xs.extend_from_slice(&lat[ti * l..(ti + 1) * l]);
+            }
+            off.push(off[off.len() - 1] + rows[e].len());
+        }
+        let n = off[used.len()];
+        let w = |which: usize| -> Vec<Packed> { used.iter().map(|&e| m.packed[e][which]).collect() };
+        let mut a = vec![0f32; n * f];
+        packed_batch(&w(0), &off, f, l, &xs, &mut a);
+        let clamp = self.cfg.clamp;
+        for_chunks(&mut a, f, true, |_, r| act(r, clamp));
+        if let Some(k) = hook {
+            for (j, &e) in used.iter().enumerate().filter(|(_, e)| k.edits(Target::Expert(**e))) {
+                let src: Vec<usize> = rows[e].iter().map(|r| r.0).collect();
+                k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
+            }
+        }
+        let mut o = vec![0f32; n * l];
+        packed_batch(&w(1), &off, l, f, &a, &mut o);
+        for (j, &e) in used.iter().enumerate() {
+            for (i, &(ti, w)) in rows[e].iter().enumerate() {
+                axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
+            }
+        }
+    }
+
     /// The routed experts' output in the latent space, RMS-normed (`[t, latent]`), for the
     /// routed input `sc` (`[t, dim]`).
     fn routed(&self, block: usize, m: &Moe, sc: &[f32], t: usize, hook: Option<&NeuronHook>) -> Vec<f32> {
@@ -2003,35 +2164,7 @@ impl<'a> Mistral5Model<'a> {
                     rows[e].push((ti, w));
                 }
             }
-            // Job `j`: expert `used[j]` on rows `off[j]..off[j + 1]` of the gathered inputs.
-            let used: Vec<usize> = (0..ne).filter(|&e| !rows[e].is_empty()).collect();
-            let mut off = vec![0usize];
-            let mut xs = Vec::new();
-            for &e in &used {
-                for &(ti, _) in &rows[e] {
-                    xs.extend_from_slice(&lat[ti * l..(ti + 1) * l]);
-                }
-                off.push(off[off.len() - 1] + rows[e].len());
-            }
-            let n = off[used.len()];
-            let w = |which: usize| -> Vec<Packed> { used.iter().map(|&e| m.packed[e][which]).collect() };
-            let mut a = vec![0f32; n * f];
-            packed_batch(&w(0), &off, f, l, &xs, &mut a);
-            let clamp = c.clamp;
-            for_chunks(&mut a, f, true, |_, r| act(r, clamp));
-            if let Some(k) = hook {
-                for (j, &e) in used.iter().enumerate().filter(|(_, e)| k.edits(Target::Expert(**e))) {
-                    let src: Vec<usize> = rows[e].iter().map(|r| r.0).collect();
-                    k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
-                }
-            }
-            let mut o = vec![0f32; n * l];
-            packed_batch(&w(1), &off, l, f, &a, &mut o);
-            for (j, &e) in used.iter().enumerate() {
-                for (i, &(ti, w)) in rows[e].iter().enumerate() {
-                    axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
-                }
-            }
+            self.packed_rows(m, &rows, &lat, hook, &mut y);
         } else if t <= decode_max_tokens() {
             // Decode, and the few tokens of a drafting round's verification, a token at a time
             // (the bits of a one-token step): every chosen expert sees the same row, so the
@@ -2061,10 +2194,22 @@ impl<'a> Mistral5Model<'a> {
                     count[e] += 1;
                 }
             }
+            // Experts read in place that few tokens chose take the row kernel: a tile of the
+            // GEMM would decode the whole expert for them and multiply its padding.
+            let sparse = |e: usize| !m.packed.is_empty() && count[e] <= SPARSE_ROWS;
+            if (0..ne).any(|e| count[e] > 0 && sparse(e)) {
+                let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+                for (ti, r) in routes.iter().enumerate() {
+                    for &(e, w) in r.iter().filter(|r| sparse(r.0)) {
+                        rows[e].push((ti, w));
+                    }
+                }
+                self.packed_rows(m, &rows, &lat, hook, &mut y);
+            }
             let mut segs = Vec::with_capacity(ne);
             let mut rows = 0;
-            for &n in &count {
-                let len = n.next_multiple_of(TN);
+            for (e, &n) in count.iter().enumerate() {
+                let len = if sparse(e) { 0 } else { n.next_multiple_of(TN) };
                 segs.push((rows, len));
                 rows += len;
             }
@@ -2075,6 +2220,7 @@ impl<'a> Mistral5Model<'a> {
                 .enumerate()
                 .map(|(ti, r)| {
                     r.iter()
+                        .filter(|r| !sparse(r.0))
                         .map(|&(e, w)| {
                             let i = fill[e];
                             fill[e] += 1;
@@ -2092,7 +2238,9 @@ impl<'a> Mistral5Model<'a> {
             });
             // (A release's experts read in place: decoded beside the products.)
             let grouped = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {
-                if m.packed.is_empty() {
+                if x.is_empty() {
+                    // (Every expert of the pass on the row kernel.)
+                } else if m.packed.is_empty() {
                     let ws: Vec<&Lin> = [&m.w1, &m.w2][which].iter().collect();
                     linear_grouped(&ws, &segs, n_out, n_in, x, y);
                 } else {
@@ -2177,7 +2325,11 @@ impl<'a> Mistral5Model<'a> {
 
     /// Causal multi-query attention without positions over `xa` (`[t, H]`) into `out`, over the
     /// indexer's choice of positions past `topk`.
-    fn attn_forward(&self, a: &Attn, xa: &[f32], t: usize, start: usize, cache: &mut LayerCache, out: &mut [f32]) {
+    ///
+    /// `seqs`: the pass's rows as runs of consecutive tokens, each of one session (its length,
+    /// its position before the pass and its cache). One run of `t` is a prompt's pass; several
+    /// of one token are a batched step, whose projections read the weights once for all.
+    fn attn_forward(&self, a: &Attn, xa: &[f32], t: usize, seqs: &mut [(usize, usize, &mut LayerCache)], out: &mut [f32]) {
         let c = &self.cfg;
         let (h, nh, nkv, hd) = (c.dim, c.n_heads, c.n_kv_heads, c.head_dim);
         let mut q = vec![0f32; t * nh * hd];
@@ -2195,49 +2347,52 @@ impl<'a> Mistral5Model<'a> {
         );
         // The shared attention kernels score with scale 1.
         scale_inplace(&mut q, (hd as f32).powf(-0.5));
-        let sel = self.select(&a.indexer, xa, t, start, cache);
-        // The tokens that see every position, then those that select: each part with the
-        // kernels a pass of only such tokens takes.
-        let dense = sel.iter().take_while(|s| s.is_none()).count();
         let mut att = vec![0f32; t * nh * hd];
-        if dense > 0 {
-            cache.push(&k[..dense * nkv * hd], &v[..dense * nkv * hd], dense);
-            let (qd, od) = (&q[..dense * nh * hd], &mut att[..dense * nh * hd]);
-            if dense >= 32 {
-                attention_prefill(qd, cache, nh, dense, start, None, None, od);
-            } else {
-                attention(qd, cache, nh, dense, start, None, od);
-            }
-        }
-        if dense < t {
-            let n = t - dense;
-            cache.push(&k[dense * nkv * hd..], &v[dense * nkv * hd..], n);
-            crate::qwen4exp::attention_sel(
-                &q[dense * nh * hd..],
-                cache,
-                nh,
-                n,
-                start + dense,
-                &sel[dense..],
-                &mut att[dense * nh * hd..],
+        let mut r0 = 0;
+        for (t, start, cache) in seqs.iter_mut() {
+            let (t, start) = (*t, *start);
+            let (q, k, v) = (
+                &q[r0 * nh * hd..(r0 + t) * nh * hd],
+                &k[r0 * nkv * hd..(r0 + t) * nkv * hd],
+                &v[r0 * nkv * hd..(r0 + t) * nkv * hd],
             );
+            let att = &mut att[r0 * nh * hd..(r0 + t) * nh * hd];
+            let sel = self.select(&a.indexer, &xa[r0 * h..(r0 + t) * h], t, start, cache);
+            // The tokens that see every position, then those that select: each part with the
+            // kernels a pass of only such tokens takes.
+            let dense = sel.iter().take_while(|s| s.is_none()).count();
+            if dense > 0 {
+                cache.push(&k[..dense * nkv * hd], &v[..dense * nkv * hd], dense);
+                let (qd, od) = (&q[..dense * nh * hd], &mut att[..dense * nh * hd]);
+                if dense >= 32 {
+                    attention_prefill(qd, cache, nh, dense, start, None, None, od);
+                } else {
+                    attention(qd, cache, nh, dense, start, None, od);
+                }
+            }
+            if dense < t {
+                let n = t - dense;
+                cache.push(&k[dense * nkv * hd..], &v[dense * nkv * hd..], n);
+                crate::qwen4exp::attention_sel(
+                    &q[dense * nh * hd..],
+                    cache,
+                    nh,
+                    n,
+                    start + dense,
+                    &sel[dense..],
+                    &mut att[dense * nh * hd..],
+                );
+            }
+            r0 += t;
         }
+        debug_assert_eq!(r0, t);
         linear(&a.o, h, nh * hd, &att, t, out);
     }
 
-    /// The Gated DeltaProduct mixer over `xa` (`[t, H]`) into `out`, updating the convolution
-    /// inputs `conv` and the heads' states `state`.
-    #[allow(clippy::too_many_arguments)]
-    fn gdp_forward(
-        &self,
-        m: &Gdp,
-        xa: &[f32],
-        t: usize,
-        conv: &mut [f32],
-        state: &mut [f32],
-        out: &mut [f32],
-        rec: Option<&mut GdpRecord>,
-    ) {
+    /// The Gated DeltaProduct mixer over `xa` (`[t, H]`) into `out`, updating each run's
+    /// convolution inputs and heads' states (`seqs`: the pass's rows as runs of consecutive
+    /// tokens, see [`Self::attn_forward`]).
+    fn gdp_forward(&self, m: &Gdp, xa: &[f32], t: usize, seqs: &mut [GdpSeq], out: &mut [f32]) {
         let c = &self.cfg;
         let g = &c.gdp;
         let (h, nh, r, dk, dv, kn) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
@@ -2262,59 +2417,69 @@ impl<'a> Mistral5Model<'a> {
             xa,
             t,
         );
-        let _timer = prof::start(Cat::Attention);
-        // The causal depthwise convolution over `q | k | v` (history first), then SiLU.
-        let mut seq = vec![0f32; conv.len() + t * ch];
-        seq[..conv.len()].copy_from_slice(conv);
-        for_chunks(&mut seq[conv.len()..], ch, t > 1, |ti, row| {
-            row[..nq].copy_from_slice(&q[ti * nq..(ti + 1) * nq]);
-            row[nq..nq + nk].copy_from_slice(&k[ti * nk..(ti + 1) * nk]);
-            row[nq + nk..].copy_from_slice(&v[ti * nv..(ti + 1) * nv]);
-        });
-        let mut mixed = vec![0f32; t * ch];
-        for_chunks(&mut mixed, ch, t > 1, |ti, row| {
-            for j in 0..kn {
-                let src = &seq[(ti + j) * ch..(ti + j + 1) * ch];
-                let wj = &m.conv_w[j * ch..(j + 1) * ch];
-                for ((o, &x), &w) in row.iter_mut().zip(src).zip(wj) {
-                    *o += w * x;
-                }
-            }
-            for o in row.iter_mut() {
-                *o = silu(*o);
-            }
-        });
-        if let Some(rec) = rec {
-            rec.s0 = state.to_vec();
-            rec.conv0 = conv.to_vec();
-            rec.raw = seq[conv.len()..].to_vec();
-            rec.mixed = mixed.clone();
-            rec.decay = decay.clone();
-            rec.beta = beta.clone();
-        }
-        conv.copy_from_slice(&seq[t * ch..]);
-        let mut y = vec![0f32; nh * t * dv];
-        self.gdp_scan(m, &mixed, &decay, &beta, t, state, Some(&mut y));
-        drop(_timer);
-        let _timer = prof::start(Cat::Attention);
-        // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
         let eps = c.norm_eps;
         let mut z = vec![0f32; t * inner];
-        for_chunks(&mut z, inner, t > 1, |ti, row| {
-            let gt = &gate[ti * inner..(ti + 1) * inner];
-            for hh in 0..nh {
-                for p in 0..dv {
-                    row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
+        let mut r0 = 0;
+        for sq in seqs.iter_mut() {
+            let t = sq.n;
+            let (q, k, v) = (&q[r0 * nq..(r0 + t) * nq], &k[r0 * nk..(r0 + t) * nk], &v[r0 * nv..(r0 + t) * nv]);
+            let (gate, decay, beta) = (
+                &gate[r0 * inner..(r0 + t) * inner],
+                &decay[r0 * nh..(r0 + t) * nh],
+                &beta[r0 * nh * r..(r0 + t) * nh * r],
+            );
+            let (conv, state) = (&mut *sq.conv, &mut *sq.state);
+            let _timer = prof::start(Cat::Attention);
+            // The causal depthwise convolution over `q | k | v` (history first), then SiLU.
+            let mut seq = vec![0f32; conv.len() + t * ch];
+            seq[..conv.len()].copy_from_slice(conv);
+            for_chunks(&mut seq[conv.len()..], ch, t > 1, |ti, row| {
+                row[..nq].copy_from_slice(&q[ti * nq..(ti + 1) * nq]);
+                row[nq..nq + nk].copy_from_slice(&k[ti * nk..(ti + 1) * nk]);
+                row[nq + nk..].copy_from_slice(&v[ti * nv..(ti + 1) * nv]);
+            });
+            let mut mixed = vec![0f32; t * ch];
+            for_chunks(&mut mixed, ch, t > 1, |ti, row| {
+                for j in 0..kn {
+                    let src = &seq[(ti + j) * ch..(ti + j + 1) * ch];
+                    let wj = &m.conv_w[j * ch..(j + 1) * ch];
+                    for ((o, &x), &w) in row.iter_mut().zip(src).zip(wj) {
+                        *o += w * x;
+                    }
                 }
-            }
-            for (grp, w) in row.chunks_mut(dv).zip(m.norm.chunks(dv)) {
-                let rs = 1.0 / (dot(grp, grp) / dv as f32 + eps).sqrt();
-                for (x, &wn) in grp.iter_mut().zip(w) {
-                    *x = *x * rs * wn;
+                for o in row.iter_mut() {
+                    *o = silu(*o);
                 }
+            });
+            if let Some(rec) = sq.rec.as_deref_mut() {
+                rec.s0 = state.to_vec();
+                rec.conv0 = conv.to_vec();
+                rec.raw = seq[conv.len()..].to_vec();
+                rec.mixed = mixed.clone();
+                rec.decay = decay.to_vec();
+                rec.beta = beta.to_vec();
             }
-        });
-        drop(_timer);
+            conv.copy_from_slice(&seq[t * ch..]);
+            let mut y = vec![0f32; nh * t * dv];
+            self.gdp_scan(m, &mixed, decay, beta, t, state, Some(&mut y));
+            // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
+            for_chunks(&mut z[r0 * inner..(r0 + t) * inner], inner, t > 1, |ti, row| {
+                let gt = &gate[ti * inner..(ti + 1) * inner];
+                for hh in 0..nh {
+                    for p in 0..dv {
+                        row[hh * dv + p] = y[(hh * t + ti) * dv + p] * silu(gt[hh * dv + p]);
+                    }
+                }
+                for (grp, w) in row.chunks_mut(dv).zip(m.norm.chunks(dv)) {
+                    let rs = 1.0 / (dot(grp, grp) / dv as f32 + eps).sqrt();
+                    for (x, &wn) in grp.iter_mut().zip(w) {
+                        *x = *x * rs * wn;
+                    }
+                }
+            });
+            r0 += t;
+        }
+        debug_assert_eq!(r0, t);
         linear(&m.out, h, inner, &z, t, out);
     }
 
@@ -2410,6 +2575,19 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     }
     fn cuts_prompts(&self, _sess: &Mistral5Session) -> bool {
         true
+    }
+    /// The sessions' tokens as one pass ([`Mistral5Model::forward_rows`]): each row the bits
+    /// of its session's own step, the weights read once for all.
+    fn forward_batch(&self, sess: &mut [&mut Mistral5Session], tokens: &[u32]) -> Vec<Vec<f32>> {
+        let hs = Mistral5Model::forward_rows(self, sess, tokens);
+        let v = self.cfg.vocab_size;
+        let per = decode_max_tokens().max(1);
+        hs.chunks(per * self.cfg.dim)
+            .flat_map(|rows| {
+                let l = self.logits(rows, rows.len() / self.cfg.dim);
+                l.chunks(v).map(<[f32]>::to_vec).collect::<Vec<_>>()
+            })
+            .collect()
     }
 }
 
@@ -2949,6 +3127,67 @@ pub(crate) mod tests {
             }
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// A batched step of several sessions ([`Mistral5Model::forward_rows`], the engine's
+    /// concurrent replies): each row's logits are the bits of the session's own step, at
+    /// every precision, with experts read in place and repacked, with the head's cache fed,
+    /// for sessions of different lengths (some past the indexer's `topk`) and for more
+    /// sessions than a pass takes; and the sessions go on as if they had stepped alone.
+    #[test]
+    fn batched_steps_are_the_sessions_own() {
+        use crate::generate::TextLm;
+        let (dir, cfg) = tiny_model("mistral5-batch", serde_json::json!({}));
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let toks = |seed: u32, n: usize| -> Vec<u32> { (0..n as u32).map(|i| (i * 7 + seed * 5 + 3) % 40).collect() };
+        for (quant, mode) in [
+            (Quant::Bf16, ExpertsMode::InPlace),
+            (Quant::Bf16, ExpertsMode::Repacked),
+            (Quant::Q8, ExpertsMode::InPlace),
+            (Quant::Q4, ExpertsMode::Repacked),
+        ] {
+            let mut m = Mistral5Model::load_with(cfg.clone(), &files, quant, mode).unwrap();
+            m.load_mtp(&files).unwrap();
+            for n in [2usize, 3, 9] {
+                let lens: Vec<usize> = (0..n).map(|i| [1, 23, 6, 14, 2][i % 5] + i / 5).collect();
+                let fresh = |with_head: bool| -> Vec<Mistral5Session> {
+                    lens.iter()
+                        .enumerate()
+                        .map(|(i, &len)| {
+                            let mut s = m.new_session();
+                            if !with_head || i % 2 == 1 {
+                                s.mtp = None;
+                            }
+                            m.forward_hidden(&mut s, &toks(i as u32, len));
+                            s
+                        })
+                        .collect()
+                };
+                for with_head in [false, true] {
+                    let (mut alone, mut together) = (fresh(with_head), fresh(with_head));
+                    for step in 0..3u32 {
+                        let next: Vec<u32> = (0..n as u32).map(|i| (i * 11 + step * 3 + 1) % 40).collect();
+                        let want: Vec<Vec<f32>> = alone.iter_mut().zip(&next).map(|(s, &t)| m.forward(s, &[t])).collect();
+                        let mut refs: Vec<&mut Mistral5Session> = together.iter_mut().collect();
+                        let got = m.forward_batch(&mut refs, &next);
+                        assert_eq!(got.len(), n);
+                        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                            assert!(
+                                g == w,
+                                "{quant:?} {mode:?} {n} sessions, step {step}, row {i}: off by {}",
+                                max_diff(g, w)
+                            );
+                        }
+                    }
+                    // The head's drafts after the batched steps are those after lone ones.
+                    for (a, b) in alone.iter_mut().zip(together.iter_mut()).filter(|(a, _)| a.mtp.is_some()) {
+                        assert_eq!(a.pos, b.pos);
+                        assert_eq!(m.mtp_draft(a, 5, 3, &[]), m.mtp_draft(b, 5, 3, &[]));
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The short passes' kernel over experts read in place ([`packed_batch`]): each output is

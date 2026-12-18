@@ -4,7 +4,7 @@
 //! after feeding each of them, and with `--mtp` there `mtp_logits` `[depth, vocab]`):
 //!
 //! ```text
-//! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K]
+//! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K] [--batch K]
 //! mistral5_check --write-tiny DIR [--bf16-experts] [--logit-bias] [--decay-min X]
 //! mistral5_check --tokenize MODEL FILE
 //! mistral5_check --chat MODEL FILE
@@ -249,7 +249,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let refp = args.next().context(usage)?;
-    let (mut chunk, mut cpu, mut mmap, mut rows) = (None, false, false, 0usize);
+    let (mut chunk, mut cpu, mut mmap, mut rows, mut batch) = (None, false, false, 0usize, 0usize);
     let mut quant = oxinfer::model::Quant::Bf16;
     let mut dump: Option<String> = None;
     while let Some(a) = args.next() {
@@ -258,6 +258,7 @@ fn main() -> Result<()> {
             "--quant" => quant = oxinfer::model::Quant::parse(&args.next().context("--quant Q")?).context("--quant bf16|q8|q4")?,
             "--cpu" => cpu = true,
             "--rows" => rows = args.next().context("--rows K")?.parse::<usize>()?,
+            "--batch" => batch = args.next().context("--batch K")?.parse::<usize>()?,
             "--mmap" => mmap = true,
             "--dump" => dump = Some(args.next().context("--dump FILE")?),
             other => anyhow::bail!("unknown argument {other}"),
@@ -328,6 +329,46 @@ fn main() -> Result<()> {
             println!(
                 "a pass of {k} tokens against {k} steps: max diff {max:.3e}, {same} of {} values the same bits",
                 one.len()
+            );
+        }
+    }
+    if batch > 0 {
+        // Steps of 2..=K sessions as one pass against each session's own steps: the logits
+        // (what concurrent replies get), and the time of 8 steps each way.
+        use oxinfer::generate::TextLm;
+        for k in 2..=batch {
+            let fresh = || -> Vec<_> {
+                (0..k)
+                    .map(|i| {
+                        let mut s = m.new_session();
+                        m.forward_hidden(&mut s, &ids[..(i % ids.len()) + 1]);
+                        s
+                    })
+                    .collect()
+            };
+            let (mut alone, mut together) = (fresh(), fresh());
+            let (mut same, mut all, mut max) = (0usize, 0usize, 0f32);
+            let (mut ta, mut tb) = (0f64, 0f64);
+            let mut next: Vec<u32> = (0..k).map(|i| ids[(i + 1) % ids.len()]).collect();
+            for _ in 0..8 {
+                let t0 = std::time::Instant::now();
+                let want: Vec<Vec<f32>> = alone.iter_mut().zip(&next).map(|(s, &t)| m.forward(s, &[t])).collect();
+                ta += t0.elapsed().as_secs_f64();
+                let t0 = std::time::Instant::now();
+                let mut refs: Vec<_> = together.iter_mut().collect();
+                let got = m.forward_batch(&mut refs, &next);
+                tb += t0.elapsed().as_secs_f64();
+                for (g, w) in got.iter().zip(&want) {
+                    same += g.iter().zip(w).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
+                    all += g.len();
+                    max = g.iter().zip(w).map(|(x, y)| (x - y).abs()).fold(max, f32::max);
+                }
+                next = want.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+            }
+            println!(
+                "{k} sessions, 8 steps: {same} of {all} logits the same bits (max diff {max:.3e}); {:.1} tok/s one after another, {:.1} tok/s as one pass",
+                (8 * k) as f64 / ta,
+                (8 * k) as f64 / tb
             );
         }
     }
