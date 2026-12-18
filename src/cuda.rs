@@ -1007,6 +1007,9 @@ struct GgKernels {
     /// the f32 matvecs).
     pub(crate) mvft: *mut c_void,
     pub(crate) mvpft: *mut c_void,
+    /// `mvj_packed`: several `mvft` products in one launch (the module of
+    /// [`Backend::matvec_packed`] only; null elsewhere).
+    mvj: *mut c_void,
     /// Whether the plans take `mvft` / `mvpft` for this format ([`mvft_kind`]).
     pub(crate) mvft_on: bool,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
@@ -1661,6 +1664,9 @@ pub struct CudaBackend {
     /// The ggml kernels by format id (None: the module did not compile or load). Code, not
     /// weights: the modules stay loaded for the process, like the main one.
     gg: Mutex<std::collections::HashMap<u32, Option<GgKernels>>>,
+    /// The matrices [`Backend::matvec_packed`] has read in place (by address): their pages
+    /// were touched on the host once.
+    packed_seen: Mutex<std::collections::HashSet<usize>>,
     /// bf16, q8, q4
     funcs: [*mut c_void; 3],
     /// GEMM over affine Q4 weights.
@@ -1813,6 +1819,7 @@ impl CudaBackend {
             module,
             wcache: Default::default(),
             gg: Mutex::new(std::collections::HashMap::new()),
+            packed_seen: Mutex::new(std::collections::HashSet::new()),
             funcs,
             func_q4a,
             conv_funcs,
@@ -2087,6 +2094,12 @@ impl CudaBackend {
             "#define GGML_ONLY 1\n#define HAS_{id} 1\n{defs}{def}{}{body}\n{gemmq}",
             ggml_tables_src()
         );
+        // (A variant of a kind by its definitions is a module of its own.)
+        let tag = if defs.contains("PACKED_MXFP4") {
+            format!("{tag}-packed")
+        } else {
+            tag
+        };
         match self.cached_module(&src, &format!("ggml-{{sm}}-{id}{tag}"), "ggml.cu") {
             Ok(module) => {
                 let get = |name: String| -> Option<*mut c_void> {
@@ -2129,6 +2142,7 @@ impl CudaBackend {
                     mvqp: q8.then(|| get(format!("mvqp_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3: q8.then(|| get(format!("mvq3_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvft: get(format!("mvft_{id}")).unwrap_or(std::ptr::null_mut()),
+                    mvj: get("mvj_packed".to_string()).unwrap_or(std::ptr::null_mut()),
                     mvft_on: false,
                     mvpft: get(format!("mvpft_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
@@ -3251,6 +3265,28 @@ impl CudaBackend {
     }
 }
 
+impl CudaBackend {
+    /// The kernels of [`Backend::matvec_packed`]: `K_OQ4`'s compiled with `PACKED_MXFP4`
+    /// (`inkling_cuda.cu`), once.
+    fn packed_kernels(&self) -> Option<GgKernels> {
+        const ID: u32 = 203;
+        let cached = self.gg.lock().unwrap().get(&ID).copied();
+        match cached {
+            Some(k) => k,
+            None => {
+                let k = self
+                    .gg_compile_id(201, "MXFP4-packed", 0, false, "#define PACKED_MXFP4 1\n")
+                    .map(|mut k| {
+                        k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
+                        k
+                    });
+                self.gg.lock().unwrap().insert(ID, k);
+                k
+            }
+        }
+    }
+}
+
 impl Backend for CudaBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -3712,6 +3748,136 @@ impl Backend for CudaBackend {
     /// caller inside `gpu::quant_rows`.
     fn matvec_rows_max(&self) -> usize {
         ROWS_MAX
+    }
+
+    /// On a device that walks the host's page tables ([`host_rows`]): the `K_OQ4` matvec
+    /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
+    /// input and result pointers the host's own. A matrix's pages are read once on the host
+    /// before its first product (a page the process has not mapped costs the device a fault
+    /// each).
+    fn takes_packed(&self) -> bool {
+        host_rows() && self.bind() && self.packed_kernels().is_some()
+    }
+
+    fn matvec_packed(&self, jobs: &mut [crate::gpu::PackedJob]) -> bool {
+        let fits = |j: &crate::gpu::PackedJob| {
+            (1..=ROWS_MAX).contains(&j.t)
+                && j.n_in.is_multiple_of(32)
+                && j.codes.len() == j.n_out * j.n_in / 2
+                && j.scales.len() == j.n_out * j.n_in / 32
+                && j.x.len() >= j.t * j.n_in
+                && j.y.len() >= j.t * j.n_out
+                && (1..=HOST_ROWS_MAX).contains(&(j.t * j.n_out))
+        };
+        if jobs.is_empty() || !host_rows() || !jobs.iter().all(fits) || !self.bind() {
+            return false;
+        }
+        let Some(k) = self.packed_kernels() else { return false };
+        let t_rows = Instant::now();
+        {
+            let mut seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
+            for j in jobs.iter() {
+                if seen.insert(j.codes.as_ptr() as usize) {
+                    for m in [j.codes, j.scales] {
+                        let mut sum = 0u8;
+                        for i in (0..m.len()).step_by(4096).chain([m.len() - 1]) {
+                            // SAFETY: inside `m`.
+                            sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&m[i]) });
+                        }
+                        std::hint::black_box(sum);
+                    }
+                }
+            }
+        }
+        /// `PkJob` in `inkling_cuda.cu`.
+        #[repr(C)]
+        struct PkJob {
+            w: Wg,
+            x: u64,
+            y: u64,
+            nt: u64,
+        }
+        let table: Vec<PkJob> = jobs
+            .iter_mut()
+            .map(|j| {
+                let y = &mut j.y[..j.t * j.n_out];
+                let last = y.len() - 1;
+                for i in (0..y.len()).step_by(1024).chain([last]) {
+                    // SAFETY: inside `y`, held exclusively.
+                    unsafe { std::ptr::write_volatile(&mut y[i], std::ptr::read_volatile(&y[i])) };
+                }
+                PkJob {
+                    w: Wg {
+                        q: j.codes.as_ptr() as u64,
+                        s: j.scales.as_ptr() as u64,
+                        rb: (j.n_in / 2) as u64,
+                        f: 1.0,
+                        sr: 1,
+                        sc: 32,
+                        ncb: (j.n_in / 32) as u32,
+                        ..Wg::default()
+                    },
+                    x: j.x.as_ptr() as u64,
+                    y: y.as_mut_ptr() as u64,
+                    nt: j.t as u64,
+                }
+            })
+            .collect();
+        let sweep = k.mvft_on && !k.mvft.is_null() && decode::mvqt_on();
+        let (ni, no, zero) = (jobs[0].n_in as u32, jobs[0].n_out as u32, 0u32);
+        // One launch for them all where they are one shape (the experts of a mixture), the
+        // device reading the table where the host has it too.
+        let ok = if sweep && !k.mvj.is_null() && table.len() <= 65535 && jobs.iter().all(|j| (j.n_in as u32, j.n_out as u32) == (ni, no)) {
+            let tp = table.as_ptr() as u64;
+            self.launch(
+                k.mvj,
+                (no.div_ceil(k.mv_block), table.len() as u32),
+                k.mv_threads,
+                &mut [
+                    &tp as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                ],
+            )
+        } else {
+            jobs.iter().zip(&table).all(|(j, e)| {
+                let (tt, ni, no) = (j.t as u32, j.n_in as u32, j.n_out as u32);
+                let (w, x, y) = (&e.w, &e.x, &e.y);
+                let mut args = vec![
+                    w as *const _ as *mut c_void,
+                    x as *const _ as *mut c_void,
+                    y as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                    &zero as *const _ as *mut c_void,
+                ];
+                if tt > 1 && sweep {
+                    args.push(&tt as *const _ as *mut c_void);
+                    self.launch(k.mvft, (no.div_ceil(k.mv_block), 1), k.mv_threads, &mut args)
+                } else {
+                    self.launch(k.mv, (no.div_ceil(k.mv_block), tt), k.mv_threads, &mut args)
+                }
+            })
+        };
+        if !ok {
+            // (What was launched writes into the caller's buffers: wait for it.)
+            unsafe { self.cu.cuCtxSynchronize() };
+            return false;
+        }
+        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+            return false;
+        }
+        self.stats.rows_calls.fetch_add(1, Ordering::Relaxed);
+        self.stats.rows_products.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        self.stats.rows_ns.fetch_add(t_rows.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if decode::products_ran() {
+            for j in jobs.iter_mut() {
+                decode::product_wrong(&mut j.y[..j.t * j.n_out]);
+            }
+        }
+        true
     }
 
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
@@ -4907,9 +5073,105 @@ mod tests {
         }
     }
 
+    /// `matvec_packed`: MXFP4 as Mistral 5's releases store it, read where the host has it, 1
+    /// to 8 rows a matrix and several matrices a submission, against the stored values in
+    /// f64; each row its own bits whatever the rows beside it, and whether the matrices are
+    /// of one shape (one launch for them all) or not (a launch each). Declined (false) by a
+    /// device that does not read the host's pages.
+    #[test]
+    fn packed_mxfp4_rows_match_definition() {
+        let Some(be) = backend() else { return };
+        let each = packed_rows_case(&be, &[(96, 64), (40, 160)]);
+        let one = packed_rows_case(&be, &[(96, 64), (96, 64), (96, 64)]);
+        if let (Some(a), Some(b)) = (each, one) {
+            assert!(
+                a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "one launch and a launch each differ"
+            );
+        }
+    }
+
+    /// The first matrix's first row of results, or None where the device declines.
+    fn packed_rows_case(be: &CudaBackend, shapes: &[(usize, usize)]) -> Option<Vec<f32>> {
+        let mut seed = 77;
+        let mats: Vec<(Vec<u8>, Vec<u8>, Vec<f32>)> = shapes
+            .iter()
+            .map(|&(n_out, n_in)| {
+                let codes: Vec<u8> = (0..n_out * n_in / 2).map(|_| (rnd(&mut seed).to_bits() >> 9) as u8).collect();
+                let scales: Vec<u8> = (0..n_out * n_in / 32)
+                    .map(|_| 121 + ((rnd(&mut seed).to_bits() >> 12) % 6) as u8)
+                    .collect();
+                let mut dense = vec![0f32; n_out * n_in];
+                for r in 0..n_out {
+                    crate::ergo::mxfp4_row(
+                        &codes[r * n_in / 2..(r + 1) * n_in / 2],
+                        &scales[r * n_in / 32..(r + 1) * n_in / 32],
+                        &mut dense[r * n_in..(r + 1) * n_in],
+                    );
+                }
+                (codes, scales, dense)
+            })
+            .collect();
+        let mut alone: Vec<Vec<f32>> = Vec::new();
+        for t in 1..=8usize {
+            let xs: Vec<Vec<f32>> = shapes
+                .iter()
+                .map(|&(_, n_in)| (0..t * n_in).map(|i| ((i * 13 + 5) % 31) as f32 / 9.0 - 1.5).collect())
+                .collect();
+            let mut ys: Vec<Vec<f32>> = shapes.iter().map(|&(n_out, _)| vec![0f32; t * n_out]).collect();
+            let mut jobs: Vec<crate::gpu::PackedJob> = shapes
+                .iter()
+                .zip(&mats)
+                .zip(xs.iter().zip(ys.iter_mut()))
+                .map(|((&(n_out, n_in), m), (x, y))| crate::gpu::PackedJob {
+                    codes: &m.0,
+                    scales: &m.1,
+                    n_out,
+                    n_in,
+                    t,
+                    x,
+                    y,
+                })
+                .collect();
+            if !be.matvec_packed(&mut jobs) {
+                assert!(
+                    !host_rows(),
+                    "matvec_packed declined {t} rows on a device that reads the host's pages"
+                );
+                eprintln!("this device does not read the host's memory in place: skipped");
+                return None;
+            }
+            drop(jobs);
+            for (k, &(n_out, n_in)) in shapes.iter().enumerate() {
+                for j in 0..t {
+                    for o in 0..n_out {
+                        let (row, xr) = (&mats[k].2[o * n_in..(o + 1) * n_in], &xs[k][j * n_in..(j + 1) * n_in]);
+                        let v: f64 = row.iter().zip(xr).map(|(&a, &b)| a as f64 * b as f64).sum();
+                        let m: f64 = row.iter().zip(xr).map(|(&a, &b)| (a as f64 * b as f64).abs()).sum();
+                        let got = ys[k][j * n_out + o] as f64;
+                        assert!(
+                            (got - v).abs() < 2e-6 * (m + 1e-3),
+                            "matrix {k}, row {j} of {t}, output {o}: {got} against {v}"
+                        );
+                    }
+                }
+                // (The inputs' first row is the same at every `t`.)
+                if t == 1 {
+                    alone.push(ys[k].clone());
+                }
+                assert!(
+                    ys[k][..n_out].iter().zip(&alone[k]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "matrix {k}: row 0 of {t} rows is not its own bits"
+                );
+            }
+        }
+        alone.into_iter().next()
+    }
+
     /// `matvec_rows` over Q8 and Q4 weights (the prompt's LM head of a model in those formats):
-    /// 1 to 4 rows of a vocabulary-sized matrix against the dense values in f64; a layer-sized
-    /// matrix, a gate / up pair and affine Q4 are declined (the caller's CPU path).
+    /// 1 to 8 rows of a vocabulary-sized matrix against the dense values in f64; a layer-sized
+    /// matrix (outside `gpu::quant_rows`), a gate / up pair and affine Q4 are declined (the
+    /// caller's CPU path).
     #[test]
     fn quant_matvec_rows_match_definition() {
         let Some(be) = backend() else { return };

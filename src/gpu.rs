@@ -89,6 +89,20 @@ pub struct RowsJob<'a> {
     pub y: &'a mut [f32],
 }
 
+/// One product of [`Backend::matvec_packed`]: `y[t][n_out] = W x[t]` over an MXFP4 matrix as
+/// Mistral 5's releases store it, where the host has it (`codes`: `[n_out, n_in / 2]` bytes,
+/// two E2M1 codes each in the order of the values, the low half first; `scales`: `[n_out,
+/// n_in / 32]` E8M0 exponents), each job with its own `t` input rows.
+pub struct PackedJob<'a> {
+    pub codes: &'a [u8],
+    pub scales: &'a [u8],
+    pub n_out: usize,
+    pub n_in: usize,
+    pub t: usize,
+    pub x: &'a [f32],
+    pub y: &'a mut [f32],
+}
+
 /// A DSpark draft's vanilla Markov head, greedy, in one submission ([`Backend::markov_greedy`]):
 /// slot `i`'s logits (`logits` row `i`) get the bias `w2 * w1[prev]`, where `prev` is `first`
 /// for slot 0 and slot `i - 1`'s argmax after its bias otherwise.
@@ -199,6 +213,20 @@ pub trait Backend: Send + Sync {
     /// pass, where the device reads the weights faster than the CPU. Returns false if nothing was
     /// computed (the caller then runs the batch on the CPU).
     fn matvec_rows(&self, _x: &[f32], _t: usize, _n_in: usize, _jobs: &mut [RowsJob]) -> bool {
+        false
+    }
+    /// The products of `jobs` in one submission, their weights read in place from the host's
+    /// memory (a mapped checkpoint: nothing is copied to the device, which must be able to
+    /// read the host's pages: CUDA on a device that walks the host's page tables). Each row
+    /// of each product is computed alone, as [`Self::matvec_rows`]'s, and a job has at most
+    /// [`Self::matvec_rows_max`] rows. Returns false, with nothing the caller may use, when
+    /// the device does not take them.
+    fn matvec_packed(&self, _jobs: &mut [PackedJob]) -> bool {
+        false
+    }
+    /// Whether [`Self::matvec_packed`] is there on this device (a caller with many products
+    /// chooses between it and its own GEMM before it gathers their rows).
+    fn takes_packed(&self) -> bool {
         false
     }
     /// Most rows [`Self::matvec_rows`] takes in one call (4; CUDA 8).

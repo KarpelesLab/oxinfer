@@ -71,6 +71,13 @@ __device__ __forceinline__ W wglob(W w) {
 #define K_OQ8 200
 #define K_OQ4 201
 #define K_F8 202
+// See `BSC`.
+#ifdef PACKED_MXFP4
+#undef PACKED_MXFP4
+#define PACKED_MXFP4 1
+#else
+#define PACKED_MXFP4 0
+#endif
 
 __device__ __forceinline__ float h2f(u16 h) {
     float f;
@@ -134,6 +141,9 @@ __device__ __forceinline__ float4 dq(const u8* row, u32 b, u32 j) {
         } else {
             o = make_float4(e4m3(byte(u, 0)), e4m3(byte(u, 1)), e4m3(byte(u, 2)), e4m3(byte(u, 3)));
         }
+    } else if constexpr (K == K_OQ4 && PACKED_MXFP4) {
+        const u8* q = row + 16 * b + 2 * j;
+        o = make_float4(kvalues_mxfp4[q[0] & 15], kvalues_mxfp4[q[0] >> 4], kvalues_mxfp4[q[1] & 15], kvalues_mxfp4[q[1] >> 4]);
     } else if constexpr (K == K_Q4_0 || K == K_IQ4_NL || K == K_OQ4) {
         const u8* B = K == K_OQ4 ? row + 16 * b : row + 18 * b + 2;
         float d = K == K_OQ4 ? 1.f : h2f(rd16(B - 2));
@@ -329,7 +339,12 @@ __device__ __forceinline__ float4 dq(const u8* row, u32 b, u32 j) {
 #define BLOCK_SCALED(K) ((K) == K_F8 || (K) == K_OQ8 || (K) == K_OQ4)
 // Block scale `i` of `s`: floats, or halves with `SCALES_F16` (the language models' Q4 weights,
 // whose device copy keeps the checkpoint's f16 scales: `cuda_decode.rs`'s prefill plans).
-#ifdef SCALES_F16
+// With `PACKED_MXFP4` the kind `K_OQ4` is MXFP4 as Mistral 5's releases store it, read where
+// the host has it: two E2M1 codes a byte in the order of the values (the low half first; twice
+// the values, as `kvalues_mxfp4`), and an E8M0 exponent byte per 32 values in `W::s`.
+#if PACKED_MXFP4
+#define BSC(s, i) e8m0_half(((const u8*)(s))[i])
+#elif defined(SCALES_F16)
 #define BSC(s, i) h2f(((const u16*)(s))[i])
 #else
 #define BSC(s, i) ((s)[i])
@@ -2007,6 +2022,9 @@ __device__ __forceinline__ float4 dqi(const u8* row, u32 b, u32 j) {
             o = make_float4(sbyte(u, 0), sbyte(u, 1), sbyte(u, 2), sbyte(u, 3));
         else
             o = make_float4(e4m3(byte(u, 0)), e4m3(byte(u, 1)), e4m3(byte(u, 2)), e4m3(byte(u, 3)));
+    } else if constexpr (K == K_OQ4 && PACKED_MXFP4) {
+        const u8* q = row + 16 * b + 2 * j;
+        o = make_float4(kvalues_mxfp4[q[0] & 15], kvalues_mxfp4[q[0] >> 4], kvalues_mxfp4[q[1] & 15], kvalues_mxfp4[q[1] >> 4]);
     } else if constexpr (K == K_Q4_0 || K == K_IQ4_NL || K == K_OQ4) {
         const u8* B = K == K_OQ4 ? row + 16 * b : row + 18 * b + 2;
         u32 u = (K == K_OQ4 ? rd32(B + 4 * (j & 3)) : rd32h(B + 4 * (j & 3))) >> (4 * (j >> 2));
@@ -5116,3 +5134,22 @@ extern "C" __global__ void __launch_bounds__(512) lora_k(LoraJobs p) {
     }
 }
 #endif // GGML_ONLY
+
+// Several products over packed MXFP4 matrices in one launch (`Backend::matvec_packed`: the
+// routed experts of a Mistral 5 release for a step, each a few hundred microseconds of weights,
+// where a launch each costs as much as the product): grid row y is `jobs[y]`, up to MVFT rows
+// of x against one matrix, as `mvft_K` takes them (each row its one-row launch's bits).
+#if PACKED_MXFP4 && defined(GGML_ONLY)
+struct PkJob {
+    W w;
+    const float* x;
+    float* y;
+    u64 nt;
+};
+extern "C" __global__ void __launch_bounds__(256) mvj_packed(const PkJob* jobs, u32 n_in, u32 n_out) {
+    PkJob j = jobs[blockIdx.y];
+    __builtin_assume(__isGlobal(j.x));
+    __builtin_assume(__isGlobal(j.y));
+    mvft_body<K_OQ4>(wglob(j.w), j.x, j.y, n_in, n_out, n_in, n_out, 0, (u32)j.nt);
+}
+#endif
