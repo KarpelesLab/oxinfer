@@ -1211,6 +1211,7 @@ pub(crate) fn quant_rows<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread is inside [`quant_rows`].
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 pub(crate) fn quant_rows_here() -> bool {
     QUANT_ROWS.with(|c| c.get())
 }

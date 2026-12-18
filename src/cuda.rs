@@ -3750,15 +3750,15 @@ impl Backend for CudaBackend {
         ROWS_MAX
     }
 
-    /// On a device that walks the host's page tables ([`host_rows`]): the `K_OQ4` matvec
-    /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
-    /// input and result pointers the host's own. A matrix's pages are read once on the host
-    /// before its first product (a page the process has not mapped costs the device a fault
-    /// each).
     fn takes_packed(&self) -> bool {
         host_rows() && self.bind() && self.packed_kernels().is_some()
     }
 
+    /// On a device that walks the host's page tables (`host_rows`): the `K_OQ4` matvec
+    /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
+    /// input and result pointers the host's own. A matrix's pages are read once on the host
+    /// before its first product (a page the process has not mapped costs the device a fault
+    /// each).
     fn matvec_packed(&self, jobs: &mut [crate::gpu::PackedJob]) -> bool {
         let fits = |j: &crate::gpu::PackedJob| {
             (1..=ROWS_MAX).contains(&j.t)
