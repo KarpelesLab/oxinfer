@@ -53,66 +53,77 @@ fn mistral5_prompt_products_on_the_device() {
     p["gdp"]["v_head_dim"] = json!(32);
     let cfg: Mistral5Config = tiny::write_tiny(&dir, &p).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
-    let mut m = Mistral5Model::load(cfg, &files, Quant::Bf16).unwrap();
-    m.load_mtp(&files).unwrap();
-    let (h, v) = (m.cfg.dim, m.cfg.vocab_size);
-    let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
-    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    // (Quantized at the load too, as `--quant` does: the device reads those formats in place.)
+    for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+        let mut m = Mistral5Model::load(cfg.clone(), &files, quant).unwrap();
+        m.load_mtp(&files).unwrap();
+        let (h, v) = (m.cfg.dim, m.cfg.vocab_size);
+        let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
 
-    // The prompt in one pass and in chunks, then steps and the head's drafts.
-    let run = |chunk: usize| {
-        let mut s = m.new_session();
-        let mut hs = Vec::new();
-        for c in ids[..80].chunks(chunk) {
-            hs.extend(m.forward_hidden(&mut s, c));
-        }
-        let drafts = m.mtp_draft(&mut s, ids[80], 3, &[]);
-        let mut steps = Vec::new();
-        for &t in &ids[80..] {
-            steps.extend(m.forward_hidden(&mut s, &[t]));
-        }
-        (hs, steps, drafts)
-    };
-    // The family's default products, then the float32 ones asked of every family (`gpu_exact`),
-    // which are the CPU's GEMM bit for bit. The default ones are float32 too on a GPU without
-    // matrix units (M1 to M4: `mistral5::gpu_exact`), and round their operands to half
-    // precision on one that has them.
-    let floats = oxinfer::gpu::metal_half_gemms_without_units();
-    for (asked, chunk) in [(false, 80), (false, 32), (false, 7), (true, 80), (true, 32), (true, 7)] {
-        oxinfer::gpu::set_exact(asked);
-        let exact = asked || floats;
-        // The CPU's pass in the same chunks (a pass of 7 tokens or fewer takes the one-token
-        // kernels, whose rounding is not a long pass's: not the device's doing).
-        let before = submissions();
-        let cpu = oxinfer::gpu::on_cpu(|| run(chunk));
-        assert_eq!(submissions(), before, "the CPU's pass ran a product on the device");
-        let scale = cpu.0.iter().fold(0f32, |a, b| a.max(b.abs()));
-        let tol = if exact { 1e-4 } else { 2e-2 } * scale;
-        let dev = run(chunk);
-        let n = submissions() - before;
-        assert!(n > 0, "chunks of {chunk}: no product ran on the device");
-        let (dp, ds) = (diff(&dev.0, &cpu.0), diff(&dev.1, &cpu.1));
-        let other = dev.0.iter().zip(&cpu.0).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        eprintln!(
-            "gpu_exact {asked} (float32 products: {exact}), chunks of {chunk}: prompt within {dp:.2e} ({other} of {} values other bits), steps within {ds:.2e} of the CPU's \
+        // The prompt in one pass and in chunks, then steps and the head's drafts.
+        let run = |chunk: usize| {
+            let mut s = m.new_session();
+            let mut hs = Vec::new();
+            for c in ids[..80].chunks(chunk) {
+                hs.extend(m.forward_hidden(&mut s, c));
+            }
+            let drafts = m.mtp_draft(&mut s, ids[80], 3, &[]);
+            let mut steps = Vec::new();
+            for &t in &ids[80..] {
+                steps.extend(m.forward_hidden(&mut s, &[t]));
+            }
+            (hs, steps, drafts)
+        };
+        // The family's default products, then the float32 ones asked of every family (`gpu_exact`),
+        // which are the CPU's GEMM bit for bit. The default ones are float32 too on a GPU without
+        // matrix units (M1 to M4: `mistral5::gpu_exact`), and round their operands to half
+        // precision on one that has them.
+        let floats = oxinfer::gpu::metal_half_gemms_without_units();
+        for (asked, chunk) in [(false, 80), (false, 32), (false, 7), (true, 80), (true, 32), (true, 7)] {
+            // (Quantized weights: the CPU's one-token kernels round a short pass's activations
+            // to int8, so a short pass on the device, which only this test sends there, has
+            // nothing to be held to.)
+            if chunk <= 7 && quant != Quant::Bf16 {
+                continue;
+            }
+            oxinfer::gpu::set_exact(asked);
+            let exact = asked || floats;
+            // The CPU's pass in the same chunks (a pass of 7 tokens or fewer takes the one-token
+            // kernels, whose rounding is not a long pass's: not the device's doing).
+            let before = submissions();
+            let cpu = oxinfer::gpu::on_cpu(|| run(chunk));
+            assert_eq!(submissions(), before, "the CPU's pass ran a product on the device");
+            let scale = cpu.0.iter().fold(0f32, |a, b| a.max(b.abs()));
+            let tol = if exact { 1e-4 } else { 2e-2 } * scale;
+            let dev = run(chunk);
+            let n = submissions() - before;
+            assert!(n > 0, "chunks of {chunk}: no product ran on the device");
+            let (dp, ds) = (diff(&dev.0, &cpu.0), diff(&dev.1, &cpu.1));
+            let other = dev.0.iter().zip(&cpu.0).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            eprintln!(
+                "{quant:?}, gpu_exact {asked} (float32 products: {exact}), chunks of {chunk}: prompt within {dp:.2e} ({other} of {} values other bits), steps within {ds:.2e} of the CPU's \
              (states up to {scale:.2}), {n} submissions",
-            dev.0.len()
-        );
-        assert!(dp <= tol, "chunks of {chunk}: the prompt's states differ by {dp} (up to {scale})");
-        assert!(ds <= tol, "chunks of {chunk}: the steps' states differ by {ds} (up to {scale})");
-        // (A pass of 7 tokens or fewer never goes to the device but here, and the CPU computes
-        // it with its one-token kernels, whose sums are in another order.)
-        if exact && chunk > 7 {
-            assert_eq!(other, 0, "chunks of {chunk}: the float32 products are not the CPU's bits");
+                dev.0.len()
+            );
+            assert!(dp <= tol, "chunks of {chunk}: the prompt's states differ by {dp} (up to {scale})");
+            assert!(ds <= tol, "chunks of {chunk}: the steps' states differ by {ds} (up to {scale})");
+            // (A pass of 7 tokens or fewer never goes to the device but here, and the CPU computes
+            // it with its one-token kernels, whose sums are in another order.)
+            if exact && chunk > 7 {
+                assert_eq!(
+                    other, 0,
+                    "{quant:?}, chunks of {chunk}: the float32 products are not the CPU's bits"
+                );
+            }
+            assert_eq!(dev.0.len(), 80 * h);
+            assert_eq!(dev.2, cpu.2, "chunks of {chunk}: the head's drafts");
+            // The same best token at every position.
+            let top = |hs: &[f32]| -> Vec<u32> { m.logits(hs, hs.len() / h).chunks(v).map(oxinfer::sampler::argmax).collect() };
+            assert_eq!(top(&dev.1), top(&cpu.1), "chunks of {chunk}: the steps' best tokens");
         }
-        assert_eq!(dev.0.len(), 80 * h);
-        assert_eq!(dev.2, cpu.2, "chunks of {chunk}: the head's drafts");
-        // The same best token at every position.
-        let top = |hs: &[f32]| -> Vec<u32> { m.logits(hs, hs.len() / h).chunks(v).map(oxinfer::sampler::argmax).collect() };
-        assert_eq!(top(&dev.1), top(&cpu.1), "chunks of {chunk}: the steps' best tokens");
+        oxinfer::gpu::set_exact(false);
     }
-    oxinfer::gpu::set_exact(false);
-    drop(m);
     drop(files);
 
     // Through the engine: the reply with the device is the reply without, plain and with the
