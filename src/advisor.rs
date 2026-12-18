@@ -338,6 +338,13 @@ const STT: &[Cap] = &[SpeechToText, Translation];
 const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
+/// Mistral 5 Nano (measured on a DGX Spark, see docs/mistral-5.md).
+const MISTRAL5_NANO: &str = "tested on a DGX Spark (CPU and CUDA): 10.5-11 tok/s, four replies at once 21 tok/s together, prompts 78 tok/s on \
+     the CPU and 124 with CUDA; images, tools and the reasoning effort on both chat APIs; mapped, nothing copied at the load; \
+     --mtp drafts with its own head (no faster there)";
+/// Mistral 5 Flash (docs/mistral-5.md).
+const MISTRAL5_FLASH: &str =
+    "not run on its weights yet; the same code as Nano, streamed where it does not fit (216 GB of experts read on demand)";
 /// Ternary-Bonsai 2.5 27B (measured on an M5 Max, see docs/weights.md).
 const BONSAI25: &str = "agentic Qwen3.8-27B in Hadamard-folded ternary weights with an MTP head (--mtp) and the mmproj \
      for images (also :Q2_0-mtp, and :PQ2_0 / :PTQ1_0 / :Q2_0 without the head); M5 Max Metal: PQ2_0 / Q2_0 32-37 tok/s \
@@ -828,6 +835,44 @@ pub const CATALOG: &[Model] = &[
     .speed(19.6, 48)
     .moe()
     .note(PARAMS),
+    // Mistral 5 Nano and Flash ("NemoChonk"): the releases keep the trunk in bf16 and the routed
+    // experts as MXFP4, read in place. Bytes per token: the loader's report (the trunk and 10
+    // experts in each mixture), which is nearly all bf16.
+    Model::new(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        Kind::Chat,
+        95.2,
+        63.3,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::Bf16, "bf16, MXFP4 experts")
+    .speed(9.4, 40)
+    .moe()
+    .note(MISTRAL5_NANO),
+    Model::new(
+        "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+        Kind::Chat,
+        422.1,
+        258.3,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::Bf16, "bf16, MXFP4 experts")
+    .speed(34.0, 52)
+    .moe()
+    .note(MISTRAL5_FLASH),
+    // llama.cpp's conversion (the `nemochonk` architecture); the repository has no mmproj file,
+    // so images need `--mmproj` with Serveurperso/NemoChonk-Nano-95B-A7B-Preview-GGUF's.
+    Model::new(
+        "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF:Q4_K_M",
+        Kind::Chat,
+        95.2,
+        59.1,
+        &[Text, Thinking, Tools],
+    )
+    .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+    .speed(3.94, 40)
+    .moe()
+    .note("tested on a DGX Spark (CPU and CUDA): 18-21 tok/s, four replies at once 28 tok/s together, prompts 121 tok/s on the CPU and 153 with CUDA; images with --mmproj and the file of Serveurperso/NemoChonk-Nano-95B-A7B-Preview-GGUF (3.4 GB); further from the release than the release itself (KL 1e-2 to 2e-2 on a short prompt)"),
     // LongCat-2.5 and LongCat-2.0: never run (3.5 TB each); the agreement with the published code
     // is measured on tiny checkpoints, the loader on the releases' headers, and
     // LongCat-Flash-Lite-Sparse (the same architecture) was run on its real weights. Bytes per
