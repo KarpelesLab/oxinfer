@@ -16,16 +16,19 @@
 //! two.
 //!
 //! Two users: a model's load ([`crate::engine::Engine::load`]; on Metal a short prompt and two
-//! decode steps, on CUDA one to three decode steps, [`load_steps`]: a fraction of a second),
+//! decode steps, on CUDA one to three decode steps, [`load_steps`]; for a family without a
+//! decode plan one prompt pass of 16 to 128 tokens: a fraction of a second),
 //! which takes the device out of use for the process
 //! when they disagree ([`crate::gpu::distrust`]), and `oxinfer doctor`, which runs every kind of
 //! pass (a short pass, one-token steps, a prefill chunk) and prints where they first differ.
 //!
 //! A comparison is of what the device ran. Where the backend counts its work
 //! (`device_work`) and the device ran none of the check's passes, nothing is compared (the
-//! CPU against itself would read as a sound device) and the load says so; on Metal a model
-//! whose short passes are the host's is first given a prompt long enough for the device to
-//! take its matrix products (`products`: the families without a decode plan there).
+//! CPU against itself would read as a sound device) and the load says so. A model whose
+//! steps and short passes are the host's (a family without a decode plan on the device:
+//! [`TextLm::products_checked`]; on Metal any model found so) is given a prompt long enough
+//! for the device to take its matrix products instead, and that pass is the one compared
+//! (`products`).
 
 use crate::generate::TextLm;
 
@@ -537,6 +540,21 @@ pub const PRODUCT_TOKENS: [usize; 4] = [16, 32, 64, 128];
 /// none: each one is a pass on the host that compares nothing.
 pub const PRODUCTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// How long the device's half of the prompt pass of `products` may take at a load for the
+/// CPU's half to be run after it: the CPU's is as long or longer, and a model whose weights
+/// do not fit the machine's memory reads them from storage twice for it. Above it the pass
+/// is not compared and the load says so ([`at_load`]). The passes measured take the device
+/// 0.08 s (Llama-3.2-1B Q4_K_M) and 0.16 to 0.38 s (Raon-1 nano) for 32 tokens on a DGX
+/// Spark; Mistral 5 Nano's whole check (63 GB, 16 tokens, both halves) 0.81 to 0.85 s on an
+/// M3 Ultra.
+pub const PRODUCT_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    /// Why this thread's last comparison by products compared nothing though the device ran
+    /// its pass ([`PRODUCT_PASS_BUDGET`]): said by [`at_load`].
+    static LEFT_OUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// What the device ran of language models so far, where the backend counts it (CUDA: the
 /// passes of its decode plans, [`crate::gpu::device_passes`]; Metal: every pass and product
 /// read back from the device, [`crate::gpu::metal_passes`]). None elsewhere. A comparison
@@ -570,7 +588,9 @@ fn floor(n: usize) -> bool {
 /// [`Extras::prefill`] when it is longer) until the device runs some of it; that pass is then
 /// run on the CPU and compared, one row of kind `prefill`. Where the device ran the last
 /// token's output projection and nothing of the layers at any length, the first such pass is
-/// the one compared (the device did that much of it). Empty when the device ran none of
+/// the one compared (the device did that much of it). At a load, a pass that took the
+/// device longer than [`PRODUCT_PASS_BUDGET`] is not run again on the CPU, and the load
+/// says so. Empty when the device ran none of
 /// them, or when a load ([`Extras::budget`]) has spent [`PRODUCTS_BUDGET`] finding out: the
 /// caller then says that nothing was compared ([`at_load`]). Until December 2026 such a
 /// model's 13-token prompt was compared with itself, both times on the CPU, and the device
@@ -620,6 +640,15 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
         }
         let before = product_work();
         let ((d, layers), td) = timed(|| kind("prefill", || pass(&sentence(n))));
+        if extras.budget.is_some() && td > PRODUCT_PASS_BUDGET.as_secs_f64() && product_work() != before {
+            LEFT_OUT.with(|l| {
+                *l.borrow_mut() = Some(format!(
+                    "the prompt pass of {n} tokens took {td:.1} s on the device, and the CPU's half of the comparison would \
+                     take as long or longer (`oxinfer doctor --model ...` runs it)"
+                ))
+            });
+            return Vec::new();
+        }
         if layers != before {
             return row(n, &d, td);
         }
@@ -685,7 +714,14 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     }
     let t = std::time::Instant::now();
     BY_PRODUCTS.with(|b| b.set(false));
+    LEFT_OUT.with(|l| l.borrow_mut().take());
     let Some(diffs) = run() else { return true };
+    if diffs.is_empty()
+        && let Some(why) = LEFT_OUT.with(|l| l.borrow_mut().take())
+    {
+        eprintln!("[device self-check: left out, {why}: this model's passes on the device are unchecked]");
+        return true;
+    }
     if diffs.is_empty() {
         // (As a check left out for want of room, [`room_at_load`]: said, since the model's
         // passes on the device, if it has any later, are unchecked.)
