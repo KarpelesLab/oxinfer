@@ -3111,6 +3111,27 @@ fn run_image(args: &Args) -> Result<()> {
 /// Attachments prepared for the first user turn: placeholder text and soft tokens.
 type Mm = (String, Vec<oxinfer::mm::MmFeature>);
 
+/// The device against the CPU on a few tokens, as an engine's load checks it: a device that
+/// computes something else goes out of use before the first token (`oxinfer::devcheck`).
+/// Every command-line run of a language model held directly: plain decoding, a rendered
+/// conversation, and the speculative decoders (the MTP layer, a DSpark draft), whose runs
+/// went unchecked and said nothing of it until December 2026 (a Qwen3.5 / 3.8 checkpoint
+/// streamed from storage decodes with its MTP layer by default).
+fn device_check<M: generate::TextLm + ?Sized>(args: &Args, model: &M, tok: &Tokenizer, chunk: usize) {
+    if !iv_requested(&args.iv)
+        && !oxinfer::devcheck::at_load(&args.model.display().to_string(), || {
+            let mut ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
+            // (After `<bos>` where the tokenizer has one: `Engine::check_ids`.)
+            if let Some(bos) = tok.token_to_id("<bos>") {
+                ids.insert(0, bos);
+            }
+            oxinfer::devcheck::load_rows(model, &ids, chunk, &args.model, args.stream)
+        })
+    {
+        eprintln!("[device: cpu (the GPU failed its self-check)]");
+    }
+}
+
 fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
     args: &Args,
     model: &M,
@@ -3133,20 +3154,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
     )? {
         return Ok(());
     }
-    // The device against the CPU on a few tokens, as an engine's load checks it: a device that
-    // computes something else goes out of use before the first token (`oxinfer::devcheck`).
-    if !iv_requested(&args.iv)
-        && !oxinfer::devcheck::at_load(&args.model.display().to_string(), || {
-            let mut ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
-            // (After `<bos>` where the tokenizer has one: `Engine::check_ids`.)
-            if let Some(bos) = tok.token_to_id("<bos>") {
-                ids.insert(0, bos);
-            }
-            oxinfer::devcheck::load_rows(model, &ids, chunk, &args.model, args.stream)
-        })
-    {
-        eprintln!("[device: cpu (the GPU failed its self-check)]");
-    }
+    device_check(args, model, tok, chunk);
     let (mm_text, mut mm_feats) = mm;
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
@@ -3335,6 +3343,7 @@ fn run_chat_rendered<M: oxinfer::dspark::CheckpointTarget + oxinfer::intervene::
     )? {
         return Ok(());
     }
+    device_check(args, model, tok, chunk);
     let (mm_text, mm_feats) = mm;
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
@@ -5139,6 +5148,7 @@ fn run_qwen_mtp(
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
         .with_min_p(args.min_p);
+    device_check(args, model, tok, args.prefill_chunk.unwrap_or(256));
     let mut dec = MtpDecoder::new(model, mtp, opts);
     dec.lookup = make_lookup(args, eos, DraftSource::Mtp);
     if dec.opts.draft_tokens > oxinfer::qwen_mtp::max_exact_draft() {
@@ -5451,9 +5461,10 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
         .with_min_p(args.min_p);
+    let chunk = args.prefill_chunk.unwrap_or(256);
+    device_check(args, model, tok, chunk);
     let mut dec = dspark_decoder(args, model, draft, eos);
     dspark_note(args, &dec);
-    let chunk = args.prefill_chunk.unwrap_or(256);
     let mut unfed: Option<u32> = None;
     let mut turn = |dec: &mut DsparkDecoder<M>, text: &chat::Prompt| -> Result<()> {
         let mut ids = text.encode(tok)?;
@@ -5557,9 +5568,10 @@ fn run_dspark_rendered<M: oxinfer::dspark::CheckpointTarget<Sess: Clone>>(
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
         .with_min_p(args.min_p);
+    let chunk = args.prefill_chunk.unwrap_or(256);
+    device_check(args, model, tok, chunk);
     let mut dec = dspark_decoder(args, model, draft, eos);
     dspark_note(args, &dec);
-    let chunk = args.prefill_chunk.unwrap_or(256);
     let h = model.hidden_size();
     let mut cfg = ChatConfig::default();
     chat_config(args, &mut cfg);
@@ -5833,19 +5845,7 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
     )? {
         return Ok(());
     }
-    // (The device against the CPU on a few tokens, as `run_text` and an engine's load do.)
-    if !iv_requested(&args.iv)
-        && !oxinfer::devcheck::at_load(&args.model.display().to_string(), || {
-            let mut ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
-            // (After `<bos>` where the tokenizer has one: `Engine::check_ids`.)
-            if let Some(bos) = tok.token_to_id("<bos>") {
-                ids.insert(0, bos);
-            }
-            oxinfer::devcheck::load_rows(model, &ids, chunk, &args.model, args.stream)
-        })
-    {
-        eprintln!("[device: cpu (the GPU failed its self-check)]");
-    }
+    device_check(&args, model, &tok, chunk);
 
     if args.chat {
         let mut first = true;

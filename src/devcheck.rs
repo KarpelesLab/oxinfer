@@ -59,8 +59,7 @@ pub const REFERENCE_SPREAD: f64 = 1.0;
 
 /// Below this spread, as a fraction of 1 or of the largest logit's size if that is more, a
 /// set of logits is not brought to [`REFERENCE_SPREAD`]: its logits are one value up to
-/// rounding (a model that says nothing, the tiny Gemma as `q8` after its `<bos>`), and
-/// scaling that rounding up would compare noise.
+/// rounding (a model that says nothing), and scaling that rounding up would compare noise.
 pub const SPREAD_FLOOR: f64 = 1e-3;
 
 /// The criterion a comparison failed ([`Diff::failed`]).
@@ -319,8 +318,31 @@ pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how:
             })
         }
         How::Load => compare_with(model, ids, chunk, 2, Extras::load()),
-        How::LoadSteps(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
+        How::LoadSteps(n) => {
+            let rows = compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET);
+            if !rows.is_empty() || !STREAMED.with(|s| s.get()) {
+                return rows;
+            }
+            // A checkpoint streamed from storage has no decode plan on CUDA, whatever its
+            // family: its steps are the host's, and the device takes the matrix products of
+            // its prompt passes from 32 tokens on. That pass is what there is to compare
+            // (until December 2026 `OXINFER_GPU_CHECK_STREAMED=1` compared nothing of a
+            // streamed Qwen, Llama, Gemma or MiniCPM, while a device that computes
+            // something else turned such a model's reply to a 180-token prompt into
+            // punctuation).
+            TOOK.with(|t| t.borrow_mut().clear());
+            products(model, ids, chunk, Extras::load(), &|what, dev, cpu| {
+                TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, 0)));
+            })
+        }
     }
+}
+
+thread_local! {
+    /// Whether the check this thread's last [`room_at_load`] let through is of a checkpoint
+    /// streamed from storage: [`How::LoadSteps`] then goes on to the prompt products where
+    /// the device ran none of the steps.
+    static STREAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How long [`compare_steps`] goes on to another token after its first: a load's check is at
@@ -1204,6 +1226,7 @@ pub fn load_steps(backend: &str) -> Option<usize> {
 /// here. A check left out is said on stderr with its reason (one line a load): the model's
 /// passes on the device are then unchecked.
 pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -> bool {
+    STREAMED.with(|s| s.set(false));
     if !b.name().starts_with("cuda") {
         return true;
     }
@@ -1214,7 +1237,11 @@ pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -
         return false;
     }
     if streamed && !streamed_asked() {
-        trace("the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it)".into());
+        trace(
+            "the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it): the products of its prompt \
+             passes on the device are unchecked"
+                .into(),
+        );
         return false;
     }
     let Some((free, _)) = b.device_memory() else { return true };
@@ -1231,6 +1258,7 @@ pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -
         ));
         return false;
     }
+    STREAMED.with(|s| s.set(streamed));
     true
 }
 
@@ -1239,7 +1267,19 @@ pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -
 /// ([`PRODUCT_PASS_BUDGET`]).
 pub fn streamed_asked() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| std::env::var("OXINFER_GPU_CHECK_STREAMED").is_ok_and(|v| v.trim() == "1"))
+    match STREAMED_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ENV.get_or_init(|| std::env::var("OXINFER_GPU_CHECK_STREAMED").is_ok_and(|v| v.trim() == "1")),
+    }
+}
+
+static STREAMED_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: [`streamed_asked`] for the loads to come, over the environment's.
+#[doc(hidden)]
+pub fn set_streamed_asked(on: bool) {
+    STREAMED_SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The bytes of the weights of the model at `path` as its files have them: a file (every part
