@@ -143,15 +143,19 @@ impl PixtralConfig {
         if v["add_pre_mm_projector_layer_norm"].as_bool() == Some(false) || v["adapter_bias"].as_bool() == Some(true) {
             bail!("params.json: a projector without its norm, or with biases, is not supported");
         }
+        let (patch_size, spatial_merge_size, heads) = (u("patch_size")?, u("spatial_merge_size").unwrap_or(1), u("num_attention_heads")?);
+        if patch_size == 0 || spatial_merge_size == 0 || heads == 0 {
+            bail!("params.json: a vision encoder with a patch, merge or head count of 0");
+        }
         Ok(Some(Self {
             hidden_size: u("hidden_size")?,
             intermediate_size: u("intermediate_size")?,
             num_hidden_layers: u("num_hidden_layers")?,
-            num_attention_heads: u("num_attention_heads")?,
-            patch_size: u("patch_size")?,
+            num_attention_heads: heads,
+            patch_size,
             image_size: u("max_image_size").or_else(|_| u("image_size"))?,
             rope_theta: v["rope_theta"].as_f64().unwrap_or(10_000.0),
-            spatial_merge_size: u("spatial_merge_size").unwrap_or(1),
+            spatial_merge_size,
             image_mean: CLIP_MEAN,
             image_std: CLIP_STD,
             image_token_id: u("image_token_id").unwrap_or(10) as u32,
