@@ -513,6 +513,29 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
 }
 
 thread_local! {
+    /// What this thread's last check at a load said of itself when it compared nothing
+    /// ([`unchecked`]).
+    static UNCHECKED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Why the last check at a load on this thread ([`at_load`]) compared nothing, as its line on
+/// stderr said it: left out (the checkpoint is streamed, no plain room on the device, the
+/// family is not run), switched off, or run without the device taking any of its passes.
+/// None when it compared the device with the CPU, or when no device is active. A load keeps
+/// it ([`crate::engine::ModelInfo::device_check`]) and a server's `GET /api/web/activity`
+/// gives it, so that
+/// a model whose passes on the device are unchecked says so where its device is read.
+pub fn unchecked() -> Option<String> {
+    UNCHECKED.with(|u| u.borrow().clone())
+}
+
+/// A check that compared nothing: said on stderr and kept for [`unchecked`].
+fn say_unchecked(note: String) {
+    eprintln!("[device self-check: {note}]");
+    UNCHECKED.with(|u| *u.borrow_mut() = Some(note));
+}
+
+thread_local! {
     /// Whether this thread's last comparison looked for a prompt pass the device takes
     /// products of (`products`): what [`at_load`] says of one that compared nothing.
     static BY_PRODUCTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -640,7 +663,7 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
         }
         let before = product_work();
         let ((d, layers), td) = timed(|| kind("prefill", || pass(&sentence(n))));
-        if extras.budget.is_some() && td > PRODUCT_PASS_BUDGET.as_secs_f64() && product_work() != before {
+        if extras.budget.is_some() && !streamed_asked() && td > PRODUCT_PASS_BUDGET.as_secs_f64() && product_work() != before {
             LEFT_OUT.with(|l| {
                 *l.borrow_mut() = Some(format!(
                     "the prompt pass of {n} tokens took {td:.1} s on the device, and the CPU's half of the comparison would \
@@ -707,9 +730,12 @@ pub fn mode(backend: &str) -> Mode {
 /// that compared nothing (the device ran none of its passes) says so without it, on CUDA and
 /// on Metal.
 pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
+    UNCHECKED.with(|u| u.borrow_mut().take());
     let Some(b) = crate::gpu::active() else { return true };
     let mode = mode(b.name());
     if mode == Mode::Off {
+        // (Kept, not printed: the one who switched it off knows.)
+        UNCHECKED.with(|u| *u.borrow_mut() = Some("off (OXINFER_GPU_CHECK)".into()));
         return true;
     }
     let t = std::time::Instant::now();
@@ -719,33 +745,34 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     if diffs.is_empty()
         && let Some(why) = LEFT_OUT.with(|l| l.borrow_mut().take())
     {
-        eprintln!("[device self-check: left out, {why}: this model's passes on the device are unchecked]");
+        say_unchecked(format!("left out, {why}: this model's passes on the device are unchecked"));
         return true;
     }
     if diffs.is_empty() {
         // (As a check left out for want of room, [`room_at_load`]: said, since the model's
         // passes on the device, if it has any later, are unchecked.)
         if b.name().starts_with("cuda") && BY_PRODUCTS.with(|b| b.get()) {
-            eprintln!(
-                "[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for \
+            say_unchecked(format!(
+                "nothing compared, the device ran none of this model's passes (no decode plan for \
                  it, and a prompt pass of up to {} tokens sent it no product: no room on it now, or matrices it has \
-                 no kernel for): its passes on the device, if longer prompts have any, are unchecked]",
+                 no kernel for): its passes on the device, if longer prompts have any, are unchecked",
                 PRODUCT_TOKENS[3]
-            );
+            ));
         } else if b.name().starts_with("cuda") {
-            eprintln!(
-                "[device self-check: nothing compared, the device ran none of this model's steps (no decode plan for \
-                 it, or no room for one now)]"
+            say_unchecked(
+                "nothing compared, the device ran none of this model's steps (no decode plan for it, or no room for \
+                 one now)"
+                    .into(),
             );
         } else if b.name().starts_with("metal") {
             // (Until December 2026 Metal's loads said nothing here, and compared the CPU
             // with itself: `products`.)
-            eprintln!(
-                "[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for \
+            say_unchecked(format!(
+                "nothing compared, the device ran none of this model's passes (no decode plan for \
                  it here, and a prompt pass of up to {} tokens sent it no product): its passes on the device, if longer \
-                 prompts have any, are unchecked]",
+                 prompts have any, are unchecked",
                 PRODUCT_TOKENS[3]
-            );
+            ));
         }
         return true;
     }
@@ -1013,14 +1040,14 @@ pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -
     if !b.name().starts_with("cuda") {
         return true;
     }
-    let trace = |why: String| eprintln!("[device self-check: left out, {why}]");
+    let trace = |why: String| say_unchecked(format!("left out, {why}"));
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
     if crate::cuda::plan_room_denied() {
         trace("the device has no room (set_plan_room)".into());
         return false;
     }
-    if streamed {
-        trace("the checkpoint is streamed from storage".into());
+    if streamed && !streamed_asked() {
+        trace("the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it)".into());
         return false;
     }
     let Some((free, _)) = b.device_memory() else { return true };
@@ -1038,6 +1065,14 @@ pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -
         return false;
     }
     true
+}
+
+/// `OXINFER_GPU_CHECK_STREAMED=1`: a load's check runs on a checkpoint streamed from storage
+/// too ([`room_at_load`]), and its prompt pass is compared whatever the device's half took
+/// ([`PRODUCT_PASS_BUDGET`]).
+pub fn streamed_asked() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("OXINFER_GPU_CHECK_STREAMED").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The bytes of the weights of the model at `path` as its files have them: a file (every part

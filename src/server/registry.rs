@@ -164,6 +164,7 @@ impl Loaded {
     fn details(&self, load_secs: f64) -> Details {
         let mut d = Details {
             device: None,
+            device_check: None,
             model_type: None,
             quant: None,
             format: None,
@@ -177,6 +178,7 @@ impl Loaded {
             let e = pool.slot(0);
             let i = e.info();
             d.device = Some(i.device.clone());
+            d.device_check = i.device_check.clone();
             d.model_type = Some(i.model_type.clone());
             d.quant = Some(i.quant.as_str().to_string());
             d.format = Some(i.format);
@@ -207,6 +209,8 @@ impl Loaded {
 pub(crate) struct Details {
     /// `cpu` or the GPU backend's name (chat models).
     pub device: Option<String>,
+    /// Why the load's device self-check compared nothing (None: it compared, or no device).
+    pub device_check: Option<String>,
     pub model_type: Option<String>,
     pub quant: Option<String>,
     pub format: Option<&'static str>,

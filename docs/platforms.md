@@ -534,7 +534,14 @@ are entitled to, and cannot blame a device for something else:
   would free idle sessions' copies, wait for running requests' (`--plan-room-wait`) or use up
   the model's one wait before any request came. The model's requests then take the room as
   they did before, unchecked;
-- the weights are streamed from storage (`--stream`): the largest checkpoints, not measured;
+- the weights are streamed from storage (`--stream`): the check's passes read weights of
+  their own from storage and push a conversation's out of the page cache.
+  `OXINFER_GPU_CHECK_STREAMED=1` runs it all the same, whatever its pass takes. Measured on
+  Mistral 5 Flash (258 GB on a DGX Spark of 121 GB, one prompt pass of 32 tokens): 0.00000
+  nats in 6.9 and 12.7 s, the injected fault caught at 13.96 nats, and a whole 24-token run
+  in 27.4 and 41.2 s where it takes 13.3 and 13.8 s without the check
+  ([Mistral 5](mistral-5.md#flash)): off by default. Other streamed families were not
+  measured;
 - the device ran none of the check's steps (a layer kind without a kernel, `--gpu-decode
   off`, no room for the plan), or, for a family without a decode plan, no product of a prompt
   pass of up to 128 tokens (matrices the card has no kernel for: widths that are not
@@ -549,12 +556,18 @@ passes on the device are then unchecked:
 
 ```
 [device self-check: left out, 0.9 GiB free on the device where its steps may take 3.9]
+[device self-check: left out, the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it)]
 [device self-check: nothing compared, the device ran none of this model's steps (no decode plan for it, or no room for one now)]
 [device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it, and a prompt pass of up to 128 tokens sent it no product: no room on it now, or matrices it has no kernel for): its passes on the device, if longer prompts have any, are unchecked]
 [device self-check: left out, the device check does not run Unlimited-OCR (its prompts are pages, not text): the products its passes send to the device are unchecked]
 ```
 
-`GET /health` stays `ok` in both cases: nothing is wrong with the device.
+`GET /health` stays `ok` in both cases: nothing is wrong with the device. The model's entry
+in `GET /api/web/activity` carries the same reason as `device_check` beside `device` (since
+December 19; absent when the check compared the device with the CPU, `off
+(OXINFER_GPU_CHECK)` when it was switched off), so that a model whose passes on the device
+are unchecked says so where its device is read (`tests/cuda_products_check.rs` asserts it
+for a tiny Mistral 5 loaded streamed).
 
 **On a full card (December 18).** The RTX 5080 (16 GB, 1.9 to 2.4 GB of it another
 program's), Qwen3.5-4B Q4_K_M (2.7 GB of weights, 3.1 GB of the card once a request has run),

@@ -278,6 +278,8 @@ pub(crate) fn status_json(api: &Api) -> Value {
                 "memory": m.bytes,
                 "vram": m.vram,
                 "device": d.and_then(|d| d.device.as_deref()).map(crate::gpu::device_now),
+                // (A load whose check of the device compared nothing: why.)
+                "device_check": d.filter(|_| m.loaded).and_then(|d| d.device_check.clone()),
                 // (While a decode plan of this model found no room on the device: its steps
                 // run on the host, or its requests wait for the room.)
                 "decode": d.filter(|d| m.loaded && d.device.as_deref() != Some("cpu")).and_then(|d| d.decode_note()),

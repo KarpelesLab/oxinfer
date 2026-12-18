@@ -70,6 +70,11 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64) {
     assert_eq!(passes(), plans, "{name}: a decode plan ran for a family that has none");
     assert!(!oxinfer::gpu::distrusted(), "{name}: a sound device failed the load's check");
     assert!(sound.info().device.starts_with("cuda"), "{name}: {}", sound.info().device);
+    assert_eq!(
+        sound.info().device_check,
+        None,
+        "{name}: a check that compared says nothing of itself"
+    );
     let sentence = sound.check_ids(devcheck::PROMPT).unwrap();
     assert!((4..MIN_T).contains(&sentence.len()), "{name}: {} tokens", sentence.len());
     // The comparison: one row, of the long prompt pass, and none of what the host computed
@@ -191,6 +196,23 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
         p["gdp"]["qk_head_dim"] = json!(32);
         p["gdp"]["v_head_dim"] = json!(32);
         oxinfer::mistral5::tiny::write_tiny(&dir, &p).unwrap();
+        // A checkpoint streamed from storage: its check is left out, and the load says so
+        // on stderr and in what a server reports of the model (`Info::device_check`).
+        {
+            let before = products();
+            let mut o = EngineOptions::default();
+            o.set("device", "auto").unwrap();
+            o.set("stream", "on").unwrap();
+            o.prompt_cache = None;
+            let e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            let why = e.info().device_check.clone().unwrap_or_default();
+            assert!(
+                why.starts_with("left out") && why.contains("streamed from storage"),
+                "a streamed load's check: {why:?}"
+            );
+            assert_eq!(products(), before, "a check left out ran products on the device");
+            assert!(e.info().device.starts_with("cuda"), "{}", e.info().device);
+        }
         run("mistral5", &dir, &["bf16"]);
         assert!(seen.borrow().last().unwrap().1.0 == 0.0, "mistral5: not the CPU's bits: {seen:?}");
     }

@@ -1510,6 +1510,10 @@ pub struct ModelInfo {
     pub streamed_bytes: usize,
     /// "cpu" or the GPU backend's name (used for prefill matmuls); `coreml-<units>` for Core ML.
     pub device: String,
+    /// Why the load's device self-check compared nothing ([`crate::devcheck::unchecked`]:
+    /// left out, off, or the device took none of its passes). None when it compared the
+    /// device with the CPU, and on the CPU.
+    pub device_check: Option<String>,
     /// CPU worker threads (0 for Core ML models, which do not use the pool).
     pub threads: usize,
     pub mmap: bool,
@@ -3819,6 +3823,7 @@ impl Engine {
             },
             streamed_bytes: streamed,
             device: gpu.map(|b| b.name().to_string()).unwrap_or_else(|| "cpu".into()),
+            device_check: None,
             threads: pool::threads(),
             mmap,
             speculative,
@@ -3929,6 +3934,7 @@ impl Engine {
             checkpoint_bytes: l.bytes,
             streamed_bytes: 0,
             device: format!("coreml-{}", l.info.units.as_str()),
+            device_check: None,
             threads: 0,
             mmap: false,
             speculative: Speculative::None,
@@ -4865,6 +4871,7 @@ impl Engine {
             // room: until December 2026 its load said nothing.)
             rows.map_err(|e| eprintln!("[device self-check: left out, {e}]")).ok()
         });
+        self.info.device_check = crate::devcheck::unchecked();
         if !kept {
             self.info.device = format!("cpu ({} failed its self-check)", b.name());
         }
