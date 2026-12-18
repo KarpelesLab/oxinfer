@@ -2714,6 +2714,12 @@ impl crate::generate::TextLm for DeepSeek4Model<'_> {
     fn session_len(&self, sess: &DeepSeek4Session) -> usize {
         sess.pos
     }
+    /// Where the model has no decode plan (V4 on any device, V4.1 anywhere but on Metal): a
+    /// prompt's long passes are what the device computes of it, and what its self-check
+    /// compares ([`crate::devcheck`]). With V4.1's plan on Metal the check is of its steps.
+    fn products_checked(&self) -> bool {
+        !self.gpu_decode()
+    }
     fn cuts_prompts(&self, _sess: &DeepSeek4Session) -> bool {
         true
     }

@@ -9448,9 +9448,9 @@ mod tests {
     /// Writes the tiny model `name` of the reuse tests into `dir`.
     fn write_reuse_model(name: &str, dir: &Path) {
         match name {
-            "ripple" => crate::ripple::tests::write_engine_model(dir),
-            "kimi" => crate::kimi::tests::write_engine_model(dir),
-            "raon" => crate::raon::tests::write_engine_model(dir),
+            "ripple" => crate::ripple::tiny::write_engine_model(dir),
+            "kimi" => crate::kimi::tiny::write_engine_model(dir),
+            "raon" => crate::raon::tiny::write_engine_model(dir),
             "nemotron" => crate::nemotron::tests::write_engine_model(dir),
             "mistral5" | "mistral5-mtp" => drop(crate::mistral5::tiny::write_engine_model(dir).unwrap()),
             "mistral" => drop(crate::mistral4::tiny::write_tiny(dir, serde_json::json!({})).unwrap()),

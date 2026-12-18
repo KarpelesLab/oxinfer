@@ -39,14 +39,17 @@ pub trait TextLm: Sync {
     fn session_len(&self, sess: &Self::Sess) -> usize;
     /// Whether the device self-check ([`crate::devcheck`]) compares this model by a prompt
     /// pass long enough for the device's matrix products, and by nothing else: a family
-    /// without a decode plan on any device, whose one-token steps and short passes are the
-    /// host's and whose long prompt passes send products to the device that are then the
-    /// CPU's within rounding (Mistral 5: float32 on CUDA, the same bits on a DGX Spark).
-    /// A load's check then goes straight to that pass. False by default: a family with a
-    /// decode plan is checked by its steps, and its prompt passes on CUDA round otherwise
-    /// than the CPU's on purpose (f16 and int8 GEMMs), which is not a fault of the device.
-    /// On Metal a model that does not say so is still compared this way when the device
-    /// ran none of its short prompt and steps (found out by running them: Mistral Large 4).
+    /// without a decode plan on the device, whose one-token steps and short passes are the
+    /// host's and whose long prompt passes send products to the device (Mistral 5, Mistral
+    /// Large 4, GLM-5, LongCat, Kimi, Ripple, Raon, DeepSeek V4). A load's check then goes
+    /// straight to that pass, with the host's share of it on its exact prompt products on
+    /// both sides (`devcheck::products`): the device's are then within 0.00001 nats of the
+    /// CPU's on every one of these families' tiny models, in every format, on CUDA.
+    /// False by default: a family with a decode plan is checked by its steps, and its prompt
+    /// passes on CUDA run on a prefill plan that rounds otherwise than the CPU's on purpose
+    /// (f16 and int8 GEMMs), which is not a fault of the device. On Metal a model that does
+    /// not say so is still compared this way when the device ran none of its short prompt
+    /// and steps (found out by running them).
     fn products_checked(&self) -> bool {
         false
     }

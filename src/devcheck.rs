@@ -184,7 +184,7 @@ pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how:
         How::Steps => compare_steps(model, ids, STEPS_BUDGET),
         // (A model that says its short passes are the host's on any device: straight to
         // the prompt pass the device takes products of, without a pass that would find out.)
-        How::Load | How::LoadSteps(_) if model.products_checked() => {
+        How::Load | How::LoadSteps(_) if by_products(model) => {
             TOOK.with(|t| t.borrow_mut().clear());
             let counted = std::cell::Cell::new(crate::gpu::metal_passes());
             products(model, ids, chunk, Extras::load(), &|what, dev, cpu| {
@@ -381,7 +381,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
     // (What counts as the device's work: for a model whose prompt products are the check's
     // to compare, those too, which CUDA counts apart: the doctor's long prompt is then
     // compared as it ran.)
-    let work = || if model.products_checked() { product_work() } else { device_work() };
+    let work = || if by_products(model) { product_work() } else { device_work() };
     let ran = work();
     TOOK.with(|t| t.borrow_mut().clear());
     let counted = std::cell::Cell::new(crate::gpu::metal_passes());
@@ -390,19 +390,29 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
         let n = crate::gpu::metal_passes();
         TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, n - counted.replace(n))));
     };
-    let ((dev, mut dsess), td) = timed(|| trace_on(model, ids, chunk, steps, metal));
+    // (A model compared by its products: the host's share of both halves on its exact
+    // prompt products, as in `products`.)
+    let exact = by_products(model);
+    let trace = || {
+        if exact {
+            crate::kernels::exact_prefill_here(|| trace_on(model, ids, chunk, steps, metal))
+        } else {
+            trace_on(model, ids, chunk, steps, metal)
+        }
+    };
+    let ((dev, mut dsess), td) = timed(trace);
     if ran.is_some() && work() == ran {
         // Nothing of it ran on the device (no room there now, no plan for this model): the
         // host computed these rows, and a second pass of it would say nothing. On Metal a
         // model without a decode plan still sends the products of its longer prompt passes
         // to the device: a prompt long enough for them is compared instead.
         drop(dsess);
-        if !metal && !model.products_checked() {
+        if !metal && !by_products(model) {
             return Vec::new();
         }
         return products(model, ids, chunk, extras, &took);
     }
-    let ((cpu, csess), tc) = timed(|| crate::gpu::on_cpu(|| trace_on(model, ids, chunk, steps, metal)));
+    let ((cpu, csess), tc) = timed(|| crate::gpu::on_cpu(trace));
     took("prompt and steps", td, tc);
     let cpu_took = std::time::Duration::from_secs_f64(tc);
     let first = ids.len() - (dev.len().max(1) - 1) - 1;
@@ -499,6 +509,22 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
     out
 }
 
+thread_local! {
+    /// Whether this thread's last comparison looked for a prompt pass the device takes
+    /// products of (`products`): what [`at_load`] says of one that compared nothing.
+    static BY_PRODUCTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `model` is compared by a prompt pass long enough for the device's products and
+/// nothing else: what the model says ([`TextLm::products_checked`]), or
+/// `OXINFER_GPU_CHECK_PRODUCTS=1` / `0` for every model (to measure a family's products
+/// against the CPU's before it is opted in, or to take a family back to its decode steps).
+fn by_products<M: TextLm + ?Sized>(model: &M) -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("OXINFER_GPU_CHECK_PRODUCTS").ok().map(|v| v.trim() != "0"))
+        .unwrap_or_else(|| model.products_checked())
+}
+
 /// The lengths of the prompt pass a comparison tries in turn, on Metal, for a model whose
 /// short prompt and decode steps the device ran none of (`products`). A backend takes a
 /// pass's matrix products from a number of tokens on and from a size of product on (Metal:
@@ -542,12 +568,15 @@ fn floor(n: usize) -> bool {
 /// matrix products of its longer prompt passes and nothing else). The check's sentence again
 /// and again as one prompt pass, of each length of [`PRODUCT_TOKENS`] in turn (and of
 /// [`Extras::prefill`] when it is longer) until the device runs some of it; that pass is then
-/// run on the CPU and compared, one row of kind `prefill`. Empty when the device ran none of
+/// run on the CPU and compared, one row of kind `prefill`. Where the device ran the last
+/// token's output projection and nothing of the layers at any length, the first such pass is
+/// the one compared (the device did that much of it). Empty when the device ran none of
 /// them, or when a load ([`Extras::budget`]) has spent [`PRODUCTS_BUDGET`] finding out: the
 /// caller then says that nothing was compared ([`at_load`]). Until December 2026 such a
 /// model's 13-token prompt was compared with itself, both times on the CPU, and the device
 /// reported sound without having been used.
 fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Extras, took: &dyn Fn(&'static str, f64, f64)) -> Vec<Diff> {
+    BY_PRODUCTS.with(|b| b.set(true));
     if ids.len() < 2 {
         return Vec::new();
     }
@@ -556,30 +585,55 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
     let lens = PRODUCT_TOKENS
         .into_iter()
         .chain((extras.prefill > PRODUCT_TOKENS[3]).then_some(extras.prefill));
-    for n in lens {
-        // (The first token once: a tokenizer's `<bos>`, where the check's ids start with it.)
-        let long: Vec<u32> = ids.iter().chain(ids[1..].iter().cycle()).copied().take(n).collect();
-        let pass = || {
+    // (The first token once: a tokenizer's `<bos>`, where the check's ids start with it.)
+    let sentence = |n: usize| -> Vec<u32> { ids.iter().chain(ids[1..].iter().cycle()).copied().take(n).collect() };
+    // The pass's logits, and the device's count once its layers had run: the output
+    // projection of the last token is a product of its own, which a device may take of a
+    // pass whose layers it left to the host.
+    //
+    // Both halves with the host's exact prompt products
+    // ([`crate::kernels::exact_prefill_here`]). A prompt pass of quantized weights rounds
+    // its activations to int8 on the host by default, and a device's products of the same
+    // weights take them in float32: a pass on the device, which leaves some of its matrices
+    // to the host, is then that rounding away from a pass on the CPU, and a routed model
+    // turns it into another choice of experts (the tiny Mistral Large 4 on CUDA: 0.26 nats
+    // as `q8` and 0.05 as `q4` between two sound computations, 0.00000 with this). What is
+    // compared is the device's products as a reply's prompt runs them.
+    let pass = |long: &[u32]| {
+        crate::kernels::exact_prefill_here(|| {
             let mut s = model.new_session();
-            let hs = crate::generate::prefill(model, &mut s, &long, chunk.max(long.len()), &[]);
-            model.logits(&hs[hs.len() - h..], 1)
-        };
+            let hs = crate::generate::prefill(model, &mut s, long, chunk.max(long.len()), &[]);
+            let layers = product_work();
+            (model.logits(&hs[hs.len() - h..], 1), layers)
+        })
+    };
+    let row = |n: usize, d: &[f32], td: f64| {
+        let ((c, _), tc) = timed(|| crate::gpu::on_cpu(|| pass(&sentence(n))));
+        took("prefill", td, tc);
+        vec![diff("prefill", n - 1, d, &c)]
+    };
+    // A pass of which the device ran the output projection alone, if no length gives more.
+    let mut head: Option<(usize, Vec<f32>, f64)> = None;
+    for n in lens {
         if !floor(n) {
             continue;
         }
         let before = product_work();
-        let (d, td) = timed(|| kind("prefill", pass));
-        if product_work() == before {
-            if extras.budget.is_some() && since.elapsed() > PRODUCTS_BUDGET {
-                break;
-            }
-            continue;
+        let ((d, layers), td) = timed(|| kind("prefill", || pass(&sentence(n))));
+        if layers != before {
+            return row(n, &d, td);
         }
-        let (c, tc) = timed(|| crate::gpu::on_cpu(pass));
-        took("prefill", td, tc);
-        return vec![diff("prefill", n - 1, &d, &c)];
+        if head.is_none() && product_work() != before {
+            head = Some((n, d, td));
+        }
+        if extras.budget.is_some() && since.elapsed() > PRODUCTS_BUDGET {
+            break;
+        }
     }
-    Vec::new()
+    match head {
+        Some((n, d, td)) => row(n, &d, td),
+        None => Vec::new(),
+    }
 }
 
 /// What a model's load does with the check.
@@ -630,11 +684,19 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
         return true;
     }
     let t = std::time::Instant::now();
+    BY_PRODUCTS.with(|b| b.set(false));
     let Some(diffs) = run() else { return true };
     if diffs.is_empty() {
         // (As a check left out for want of room, [`room_at_load`]: said, since the model's
         // passes on the device, if it has any later, are unchecked.)
-        if b.name().starts_with("cuda") {
+        if b.name().starts_with("cuda") && BY_PRODUCTS.with(|b| b.get()) {
+            eprintln!(
+                "[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for \
+                 it, and a prompt pass of up to {} tokens sent it no product: no room on it now, or matrices it has \
+                 no kernel for): its passes on the device, if longer prompts have any, are unchecked]",
+                PRODUCT_TOKENS[3]
+            );
+        } else if b.name().starts_with("cuda") {
             eprintln!(
                 "[device self-check: nothing compared, the device ran none of this model's steps (no decode plan for \
                  it, or no room for one now)]"
@@ -785,12 +847,28 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
             continue;
         }
         compared += diffs.len();
-        let _ = writeln!(
-            s,
-            "{what}: {} tokens, the last {steps} as decode steps, device then CPU in {:.2} s",
-            ids.len(),
-            t.elapsed().as_secs_f64()
-        );
+        // (What ran: a model whose short prompt and steps are the host's is compared by
+        // one longer prompt pass, `products`, whose one row is the only `prefill` row a
+        // comparison of [`How::Passes`] has.)
+        if let [d] = &diffs[..]
+            && d.pass == "prefill"
+        {
+            let _ = writeln!(
+                s,
+                "{what}: the device ran none of its {} tokens and {steps} decode steps (the host computes them); the \
+                 sentence repeated to {} tokens as one prompt pass, device then CPU in {:.2} s",
+                ids.len(),
+                d.pos + 1,
+                t.elapsed().as_secs_f64()
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "{what}: {} tokens, the last {steps} as decode steps, device then CPU in {:.2} s",
+                ids.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
         for d in &diffs {
             all &= d.ok();
             let _ = writeln!(

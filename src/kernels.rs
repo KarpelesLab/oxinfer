@@ -2765,6 +2765,22 @@ pub(crate) fn prompt_gemm_scope(g: Option<PrefillGemm>) -> PromptGemmScope {
     PromptGemmScope(own)
 }
 
+/// Runs `f` with the exact prefill GEMM ([`PrefillGemm::Exact`]) for the prompt passes of
+/// this thread, whatever is selected and whatever a model would choose for its own prompts:
+/// the CPU's half of a comparison with a device whose products take float32 activations
+/// ([`crate::devcheck`]), where the default's int8 rounding of the activations would be
+/// the larger part of the distance.
+pub(crate) fn exact_prefill_here<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PREFILL_GEMM_HERE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(PREFILL_GEMM_HERE.with(|c| c.replace(gemm_code(PrefillGemm::Exact))));
+    f()
+}
+
 /// Whether this thread is inside [`lm_prefill`].
 pub(crate) fn in_lm_prefill() -> bool {
     LM_PREFILL.with(|c| c.get())

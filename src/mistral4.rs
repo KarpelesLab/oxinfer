@@ -1335,6 +1335,12 @@ impl crate::generate::TextLm for Mistral4Model<'_> {
     fn session_len(&self, sess: &Mistral4Session) -> usize {
         sess.pos
     }
+    /// No decode plan on any device: a prompt's long passes are what the device computes of
+    /// this model (their matrix products, the attention of a chunk that starts the context and the routed experts), and what its self-check compares
+    /// ([`crate::devcheck`]; docs/platforms.md has each family's figures).
+    fn products_checked(&self) -> bool {
+        true
+    }
     fn forward_hidden_mm(&self, sess: &mut Mistral4Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         Mistral4Model::forward_hidden_mm(self, sess, tokens, mm)
     }

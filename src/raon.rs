@@ -1001,6 +1001,12 @@ impl crate::generate::TextLm for RaonModel<'_> {
     fn session_len(&self, sess: &RaonSession) -> usize {
         sess.pos
     }
+    /// No decode plan on any device: a prompt's long passes are what the device computes of
+    /// this model (their matrix products), and what its self-check compares
+    /// ([`crate::devcheck`]; docs/platforms.md has each family's figures).
+    fn products_checked(&self) -> bool {
+        true
+    }
     fn forward_hidden_mm(&self, sess: &mut RaonSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         RaonModel::forward_hidden_mm(self, sess, tokens, mm)
     }
@@ -1070,66 +1076,14 @@ impl crate::intervene::Host for RaonModel<'_> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Tiny random checkpoints of the family, for its tests and the device tests
+/// (`tests/cuda_products_check.rs`, `tests/metal_products_check.rs`).
+#[doc(hidden)]
+pub mod tiny {
     use super::*;
 
-    #[test]
-    fn released_config() {
-        let c = RaonConfig::from_json(serde_json::json!({
-            "model_type": "raon1_nano", "hidden_size": 1536, "num_hidden_layers": 24, "num_attention_heads": 32,
-            "head_dim": 128, "vocab_size": 259840, "tie_word_embeddings": true, "rms_norm_eps": 1e-6,
-            "rope_parameters": null, "hidden_act": "silu", "intermediate_size": 6144, "q_lora_rank": 512,
-            "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
-            "mla_use_nope": true, "mla_use_output_gate": true, "raon_mhc_streams": 4,
-            "rda_config": {
-                "num_heads": 16, "head_dim": 128, "conv_kernel_size": 4, "full_rank_gate": true, "gate_lower_bound": -5.0,
-                "mla_layers": [4, 8, 12, 16, 20, 24],
-                "rda_layers": [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23],
-            },
-            "per_layer_embedding_dim": 256, "per_layer_embedding_layout_version": 2,
-        }))
-        .unwrap();
-        assert_eq!((0..24).filter(|&l| c.is_rda(l)).count(), 18);
-        assert!(c.is_rda(0) && !c.is_rda(3) && !c.is_rda(23));
-        let (r, m) = (c.rda_dims(), c.mla_dims());
-        assert_eq!((r.nh, r.hd, r.rank, r.kc, r.lower), (16, 128, 128, 4, -5.0));
-        assert_eq!((m.nh, m.lat, m.dn, m.dr, m.vd, m.ql), (32, 512, 128, 64, 128, 512));
-        assert_eq!(c.streams(), 4);
-        // What is not implemented, or does not make a model, is refused.
-        let bad = |k: &str, v: serde_json::Value| {
-            let mut raw = tiny_json();
-            match k.strip_prefix("rda.") {
-                Some(k) => raw["rda_config"][k] = v,
-                None => raw[k] = v,
-            }
-            RaonConfig::from_json(raw).is_err()
-        };
-        assert!(bad("rda.gate_lower_bound", serde_json::Value::Null));
-        assert!(bad("rda.rda_layers", serde_json::json!([1, 2, 9])));
-        assert!(bad("rda.mla_layers", serde_json::json!([1, 4])));
-        assert!(bad("raon_mhc_streams", 1.into()));
-        assert!(bad("per_layer_embedding_layout_version", 1.into()));
-    }
-
-    #[test]
-    fn helmert() {
-        for n in 2..6 {
-            let q = helmert_basis(n);
-            let nm = n - 1;
-            for a in 0..nm {
-                // Columns are orthonormal and sum to zero.
-                assert!((0..n).map(|i| q[i * nm + a]).sum::<f32>().abs() < 1e-6);
-                for b in 0..nm {
-                    let d: f32 = (0..n).map(|i| q[i * nm + a] * q[i * nm + b]).sum();
-                    assert!((d - f32::from(a == b)).abs() < 1e-6);
-                }
-            }
-        }
-    }
-
     /// The config of the tiny model: RDA and MLA layers, four streams, per-layer embeddings.
-    fn tiny_json() -> serde_json::Value {
+    pub fn tiny_json() -> serde_json::Value {
         serde_json::json!({
             "vocab_size": 48, "hidden_size": 32, "intermediate_size": 48, "num_hidden_layers": 5,
             "num_attention_heads": 2, "head_dim": 8, "rms_norm_eps": 1e-6,
@@ -1143,7 +1097,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn tiny_config(over: serde_json::Value) -> RaonConfig {
+    pub fn tiny_config(over: serde_json::Value) -> RaonConfig {
         let mut c = tiny_json();
         for (k, v) in over.as_object().unwrap() {
             c[k] = v.clone();
@@ -1152,14 +1106,22 @@ pub(crate) mod tests {
     }
 
     /// Writes a tiny random checkpoint of [`tiny_config`] in KRAFTON's naming (float32).
-    fn tiny_checkpoint(dir: &std::path::Path) {
+    pub fn tiny_checkpoint(dir: &std::path::Path) {
         tiny_checkpoint_with(dir, serde_json::json!({}))
     }
 
     /// The tiny model as a folder the engine loads: its checkpoint with the vocabulary of a
     /// byte tokenizer (`qwen::tiny`'s), `config.json` and `tokenizer.json`.
-    pub(crate) fn write_engine_model(dir: &std::path::Path) {
-        let over = serde_json::json!({"vocab_size": crate::qwen::tiny::VOCAB, "model_type": "raon1_nano"});
+    pub fn write_engine_model(dir: &std::path::Path) {
+        write_engine_model_with(dir, serde_json::json!({}))
+    }
+
+    /// [`write_engine_model`] of the config with `more` (the widths a device's kernels take).
+    pub fn write_engine_model_with(dir: &std::path::Path, more: serde_json::Value) {
+        let mut over = serde_json::json!({"vocab_size": crate::qwen::tiny::VOCAB, "model_type": "raon1_nano"});
+        for (k, v) in more.as_object().unwrap() {
+            over[k] = v.clone();
+        }
         tiny_checkpoint_with(dir, over.clone());
         let mut config = tiny_json();
         for (k, v) in over.as_object().unwrap() {
@@ -1171,7 +1133,7 @@ pub(crate) mod tests {
     }
 
     /// [`tiny_checkpoint`] of the config with `over`.
-    fn tiny_checkpoint_with(dir: &std::path::Path, over: serde_json::Value) {
+    pub fn tiny_checkpoint_with(dir: &std::path::Path, over: serde_json::Value) {
         let c = tiny_config(over);
         let (h, nh, v, n, nl) = (c.hidden_size, c.num_attention_heads, c.vocab_size, c.streams(), c.num_hidden_layers);
         let (r, m, pd) = (c.rda_dims(), c.mla_dims(), c.per_layer_embedding_dim);
@@ -1260,6 +1222,66 @@ pub(crate) mod tests {
         file.extend(data);
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::tiny::*;
+    use super::*;
+
+    #[test]
+    fn released_config() {
+        let c = RaonConfig::from_json(serde_json::json!({
+            "model_type": "raon1_nano", "hidden_size": 1536, "num_hidden_layers": 24, "num_attention_heads": 32,
+            "head_dim": 128, "vocab_size": 259840, "tie_word_embeddings": true, "rms_norm_eps": 1e-6,
+            "rope_parameters": null, "hidden_act": "silu", "intermediate_size": 6144, "q_lora_rank": 512,
+            "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
+            "mla_use_nope": true, "mla_use_output_gate": true, "raon_mhc_streams": 4,
+            "rda_config": {
+                "num_heads": 16, "head_dim": 128, "conv_kernel_size": 4, "full_rank_gate": true, "gate_lower_bound": -5.0,
+                "mla_layers": [4, 8, 12, 16, 20, 24],
+                "rda_layers": [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23],
+            },
+            "per_layer_embedding_dim": 256, "per_layer_embedding_layout_version": 2,
+        }))
+        .unwrap();
+        assert_eq!((0..24).filter(|&l| c.is_rda(l)).count(), 18);
+        assert!(c.is_rda(0) && !c.is_rda(3) && !c.is_rda(23));
+        let (r, m) = (c.rda_dims(), c.mla_dims());
+        assert_eq!((r.nh, r.hd, r.rank, r.kc, r.lower), (16, 128, 128, 4, -5.0));
+        assert_eq!((m.nh, m.lat, m.dn, m.dr, m.vd, m.ql), (32, 512, 128, 64, 128, 512));
+        assert_eq!(c.streams(), 4);
+        // What is not implemented, or does not make a model, is refused.
+        let bad = |k: &str, v: serde_json::Value| {
+            let mut raw = tiny_json();
+            match k.strip_prefix("rda.") {
+                Some(k) => raw["rda_config"][k] = v,
+                None => raw[k] = v,
+            }
+            RaonConfig::from_json(raw).is_err()
+        };
+        assert!(bad("rda.gate_lower_bound", serde_json::Value::Null));
+        assert!(bad("rda.rda_layers", serde_json::json!([1, 2, 9])));
+        assert!(bad("rda.mla_layers", serde_json::json!([1, 4])));
+        assert!(bad("raon_mhc_streams", 1.into()));
+        assert!(bad("per_layer_embedding_layout_version", 1.into()));
+    }
+
+    #[test]
+    fn helmert() {
+        for n in 2..6 {
+            let q = helmert_basis(n);
+            let nm = n - 1;
+            for a in 0..nm {
+                // Columns are orthonormal and sum to zero.
+                assert!((0..n).map(|i| q[i * nm + a]).sum::<f32>().abs() < 1e-6);
+                for b in 0..nm {
+                    let d: f32 = (0..n).map(|i| q[i * nm + a] * q[i * nm + b]).sum();
+                    assert!((d - f32::from(a == b)).abs() < 1e-6);
+                }
+            }
+        }
     }
 
     /// A tiny random model, without a reference (tools/ref_raon.py measures the agreement with

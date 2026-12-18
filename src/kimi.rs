@@ -1655,6 +1655,12 @@ impl crate::generate::TextLm for KimiModel<'_> {
     fn session_len(&self, sess: &KimiSession) -> usize {
         sess.pos
     }
+    /// No decode plan on any device: a prompt's long passes are what the device computes of
+    /// this model (their matrix products and routed experts), and what its self-check compares
+    /// ([`crate::devcheck`]; docs/platforms.md has each family's figures).
+    fn products_checked(&self) -> bool {
+        true
+    }
     fn forward_hidden_mm(&self, sess: &mut KimiSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         KimiModel::forward_hidden_mm(self, sess, tokens, mm)
     }
@@ -2026,111 +2032,21 @@ pub fn tiktoken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
     crate::tokenizer::from_value(&bpe_json(&normal, &added)).map_err(|e| anyhow::anyhow!("tiktoken.model: {e}"))
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Tiny random checkpoints of the family, for its tests and the device tests
+/// (`tests/cuda_products_check.rs`, `tests/metal_products_check.rs`).
+#[doc(hidden)]
+pub mod tiny {
     use super::*;
-
-    #[test]
-    fn names() {
-        let n = |name: &str, ne: &[usize]| gguf_name(name, ne);
-        assert_eq!(
-            n("blk.59.attn_k_b.weight", &[128, 512, 96]),
-            Some(("model.layers.59.self_attn.k_b".into(), vec![96, 512, 128]))
-        );
-        assert_eq!(
-            n("blk.1.ffn_down_exps.weight", &[3072, 3584, 896]),
-            Some(("model.layers.1.block_sparse_moe.experts.down_proj".into(), vec![896, 3584, 3072]))
-        );
-        assert_eq!(
-            n("blk.0.ssm_conv1d_q.weight", &[4, 1, 12288, 1]).map(|x| x.0).as_deref(),
-            Some("model.layers.0.self_attn.q_conv1d.weight")
-        );
-        // The two gates share Moonshot's name; the layer kind tells them apart.
-        assert_eq!(n("blk.0.ssm_g.weight", &[8, 4]), n("blk.0.attn_gate.weight", &[8, 4]));
-        assert_eq!(
-            n("output_res_score.weight", &[7168]),
-            Some(("model.output_attn_res_score".into(), vec![7168]))
-        );
-        assert_eq!(n("blk.3.unknown.weight", &[1]), None);
-    }
-
-    /// The released Kimi-K3.1-Pro config (its text keys, with the ones this loader ignores).
-    #[test]
-    fn released_config() {
-        let full: Vec<usize> = (1..=93).filter(|l| l % 4 == 0 || *l == 93).collect();
-        let kda: Vec<usize> = (1..=93).filter(|l| !full.contains(l)).collect();
-        // (In two halves: one `json!` of this many keys passes the macro recursion limit.)
-        let mut text = serde_json::json!({
-            "activation_situ_beta": 4.0, "activation_situ_linear_beta": 25.0, "attn_res_block_size": 12,
-            "bad_words_ids": null, "bos_token_id": 163584, "eos_token_id": 163586,
-            "dsa_config": {
-                "dsa_layers": full, "index_topk": 2048, "index_head_dim": 128, "index_num_heads": 32,
-                "index_rope_dim": 0, "index_k_norm_type": "layernorm", "index_topk_freq": 1,
-                "index_skip_topk_offset": 1,
-            },
-            "first_k_dense_replace": 1, "hidden_act": "situ", "hidden_size": 7168, "intermediate_size": 33792,
-            "kv_lora_rank": 512, "latent_moe_use_norm": true,
-            "linear_attn_config": {
-                "full_attn_layers": full, "gate_lower_bound": -5.0, "head_dim": 128, "kda_layers": kda,
-                "num_heads": 96, "short_conv_kernel_size": 4, "use_full_rank_gate": true,
-            },
-            "max_position_embeddings": 1048576, "mla_use_nope": true, "mla_use_output_gate": true,
-        });
-        let more = serde_json::json!({
-            "model_type": "kimi_linear", "moe_intermediate_size": 3072, "moe_layer_freq": 1,
-            "moe_renormalize": true, "moe_router_activation_func": "sigmoid", "num_attention_heads": 96,
-            "num_expert_group": 1, "num_experts": 896, "num_experts_per_token": 16, "num_hidden_layers": 93,
-            "num_key_value_heads": 96, "num_nextn_predict_layers": 0, "num_shared_experts": 2,
-            "q_lora_rank": 1536, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64,
-            "quantization_config": {"format": "mxfp4-pack-quantized", "quant_method": "compressed-tensors"},
-            "rms_norm_eps": 1e-05, "routed_expert_hidden_size": 3584, "routed_scaling_factor": 1.0,
-            "tie_word_embeddings": false, "topk_group": 1, "topk_method": "noaux_tc", "use_grouped_topk": true,
-            "v_head_dim": 128, "vocab_size": 163840,
-        });
-        for (k, v) in more.as_object().unwrap() {
-            text[k] = v.clone();
-        }
-        let c = KimiConfig::from_json(serde_json::json!({
-            "architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k31",
-            "media_placeholder_token_id": 163605, "text_config": text,
-        }))
-        .unwrap();
-        assert_eq!((c.num_hidden_layers, c.hidden_size, c.num_experts), (93, 7168, Some(896)));
-        assert!(c.is_kda(0) && !c.is_kda(3) && c.is_dsa(3) && c.is_dsa(92) && !c.is_dsa(0));
-        assert!(!c.is_moe(0) && c.is_moe(1) && c.is_moe(92));
-        assert_eq!(c.dsa_config.as_ref().unwrap().index_norm_eps, 1e-6);
-        assert_eq!(
-            c.act(),
-            Act::Situ {
-                beta: 4.0,
-                linear_beta: 25.0
-            }
-        );
-        // Kimi K3: the same without `dsa_config`; Kimi-Linear-48B's KDA is refused.
-        let mut raw = serde_json::to_value(serde_json::json!({
-            "vocab_size": 8, "hidden_size": 8, "intermediate_size": 8, "num_hidden_layers": 2, "num_attention_heads": 1,
-            "q_lora_rank": 4, "kv_lora_rank": 4, "qk_nope_head_dim": 4, "qk_rope_head_dim": 4, "v_head_dim": 4,
-            "mla_use_nope": true,
-            "linear_attn_config": {
-                "full_attn_layers": [2], "kda_layers": [1], "head_dim": 4, "num_heads": 2, "short_conv_kernel_size": 4,
-                "gate_lower_bound": -5.0, "use_full_rank_gate": true,
-            },
-        }))
-        .unwrap();
-        assert!(KimiConfig::from_json(raw.clone()).is_ok_and(|c| !c.is_dsa(1)));
-        raw["linear_attn_config"]["use_full_rank_gate"] = false.into();
-        assert!(KimiConfig::from_json(raw).is_err());
-    }
 
     /// The config of the tiny model: KDA layers, MLA layers with an indexer (the last two layers
     /// both, as in the release), streams banked every three layers, a dense first layer, latent
     /// MoE with its norm, shared experts, SiTU. `over`: keys replaced.
-    fn tiny_config(over: serde_json::Value) -> KimiConfig {
+    pub fn tiny_config(over: serde_json::Value) -> KimiConfig {
         KimiConfig::from_json(tiny_json(over)).unwrap()
     }
 
     /// The `config.json` of [`tiny_config`].
-    fn tiny_json(over: serde_json::Value) -> serde_json::Value {
+    pub fn tiny_json(over: serde_json::Value) -> serde_json::Value {
         let mut c = serde_json::json!({
             "model_type": "kimi_k31",
             "text_config": {
@@ -2158,14 +2074,22 @@ pub(crate) mod tests {
     }
 
     /// Writes a tiny random checkpoint of [`tiny_config`] in Moonshot's naming (float32).
-    fn tiny_checkpoint(dir: &std::path::Path) {
+    pub fn tiny_checkpoint(dir: &std::path::Path) {
         tiny_checkpoint_with(dir, serde_json::json!({}))
     }
 
     /// The tiny model as a folder the engine loads: its checkpoint with the vocabulary of a
     /// byte tokenizer (`qwen::tiny`'s), `config.json` and `tokenizer.json`.
-    pub(crate) fn write_engine_model(dir: &std::path::Path) {
-        let over = serde_json::json!({"vocab_size": crate::qwen::tiny::VOCAB});
+    pub fn write_engine_model(dir: &std::path::Path) {
+        write_engine_model_with(dir, serde_json::json!({}))
+    }
+
+    /// [`write_engine_model`] of the config with `more` (the widths a device's kernels take).
+    pub fn write_engine_model_with(dir: &std::path::Path, more: serde_json::Value) {
+        let mut over = serde_json::json!({"vocab_size": crate::qwen::tiny::VOCAB});
+        for (k, v) in more.as_object().unwrap() {
+            over[k] = v.clone();
+        }
         tiny_checkpoint_with(dir, over.clone());
         std::fs::write(dir.join("config.json"), tiny_json(over).to_string()).unwrap();
         let tok = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
@@ -2173,7 +2097,7 @@ pub(crate) mod tests {
     }
 
     /// [`tiny_checkpoint`] of the config with `over`.
-    fn tiny_checkpoint_with(dir: &std::path::Path, over: serde_json::Value) {
+    pub fn tiny_checkpoint_with(dir: &std::path::Path, over: serde_json::Value) {
         let c = tiny_config(over);
         let la = &c.linear_attn_config;
         let (h, nh, v) = (c.hidden_size, c.num_attention_heads, c.vocab_size);
@@ -2296,6 +2220,104 @@ pub(crate) mod tests {
         file.extend(data);
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::tiny::*;
+    use super::*;
+
+    #[test]
+    fn names() {
+        let n = |name: &str, ne: &[usize]| gguf_name(name, ne);
+        assert_eq!(
+            n("blk.59.attn_k_b.weight", &[128, 512, 96]),
+            Some(("model.layers.59.self_attn.k_b".into(), vec![96, 512, 128]))
+        );
+        assert_eq!(
+            n("blk.1.ffn_down_exps.weight", &[3072, 3584, 896]),
+            Some(("model.layers.1.block_sparse_moe.experts.down_proj".into(), vec![896, 3584, 3072]))
+        );
+        assert_eq!(
+            n("blk.0.ssm_conv1d_q.weight", &[4, 1, 12288, 1]).map(|x| x.0).as_deref(),
+            Some("model.layers.0.self_attn.q_conv1d.weight")
+        );
+        // The two gates share Moonshot's name; the layer kind tells them apart.
+        assert_eq!(n("blk.0.ssm_g.weight", &[8, 4]), n("blk.0.attn_gate.weight", &[8, 4]));
+        assert_eq!(
+            n("output_res_score.weight", &[7168]),
+            Some(("model.output_attn_res_score".into(), vec![7168]))
+        );
+        assert_eq!(n("blk.3.unknown.weight", &[1]), None);
+    }
+
+    /// The released Kimi-K3.1-Pro config (its text keys, with the ones this loader ignores).
+    #[test]
+    fn released_config() {
+        let full: Vec<usize> = (1..=93).filter(|l| l % 4 == 0 || *l == 93).collect();
+        let kda: Vec<usize> = (1..=93).filter(|l| !full.contains(l)).collect();
+        // (In two halves: one `json!` of this many keys passes the macro recursion limit.)
+        let mut text = serde_json::json!({
+            "activation_situ_beta": 4.0, "activation_situ_linear_beta": 25.0, "attn_res_block_size": 12,
+            "bad_words_ids": null, "bos_token_id": 163584, "eos_token_id": 163586,
+            "dsa_config": {
+                "dsa_layers": full, "index_topk": 2048, "index_head_dim": 128, "index_num_heads": 32,
+                "index_rope_dim": 0, "index_k_norm_type": "layernorm", "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            },
+            "first_k_dense_replace": 1, "hidden_act": "situ", "hidden_size": 7168, "intermediate_size": 33792,
+            "kv_lora_rank": 512, "latent_moe_use_norm": true,
+            "linear_attn_config": {
+                "full_attn_layers": full, "gate_lower_bound": -5.0, "head_dim": 128, "kda_layers": kda,
+                "num_heads": 96, "short_conv_kernel_size": 4, "use_full_rank_gate": true,
+            },
+            "max_position_embeddings": 1048576, "mla_use_nope": true, "mla_use_output_gate": true,
+        });
+        let more = serde_json::json!({
+            "model_type": "kimi_linear", "moe_intermediate_size": 3072, "moe_layer_freq": 1,
+            "moe_renormalize": true, "moe_router_activation_func": "sigmoid", "num_attention_heads": 96,
+            "num_expert_group": 1, "num_experts": 896, "num_experts_per_token": 16, "num_hidden_layers": 93,
+            "num_key_value_heads": 96, "num_nextn_predict_layers": 0, "num_shared_experts": 2,
+            "q_lora_rank": 1536, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64,
+            "quantization_config": {"format": "mxfp4-pack-quantized", "quant_method": "compressed-tensors"},
+            "rms_norm_eps": 1e-05, "routed_expert_hidden_size": 3584, "routed_scaling_factor": 1.0,
+            "tie_word_embeddings": false, "topk_group": 1, "topk_method": "noaux_tc", "use_grouped_topk": true,
+            "v_head_dim": 128, "vocab_size": 163840,
+        });
+        for (k, v) in more.as_object().unwrap() {
+            text[k] = v.clone();
+        }
+        let c = KimiConfig::from_json(serde_json::json!({
+            "architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k31",
+            "media_placeholder_token_id": 163605, "text_config": text,
+        }))
+        .unwrap();
+        assert_eq!((c.num_hidden_layers, c.hidden_size, c.num_experts), (93, 7168, Some(896)));
+        assert!(c.is_kda(0) && !c.is_kda(3) && c.is_dsa(3) && c.is_dsa(92) && !c.is_dsa(0));
+        assert!(!c.is_moe(0) && c.is_moe(1) && c.is_moe(92));
+        assert_eq!(c.dsa_config.as_ref().unwrap().index_norm_eps, 1e-6);
+        assert_eq!(
+            c.act(),
+            Act::Situ {
+                beta: 4.0,
+                linear_beta: 25.0
+            }
+        );
+        // Kimi K3: the same without `dsa_config`; Kimi-Linear-48B's KDA is refused.
+        let mut raw = serde_json::to_value(serde_json::json!({
+            "vocab_size": 8, "hidden_size": 8, "intermediate_size": 8, "num_hidden_layers": 2, "num_attention_heads": 1,
+            "q_lora_rank": 4, "kv_lora_rank": 4, "qk_nope_head_dim": 4, "qk_rope_head_dim": 4, "v_head_dim": 4,
+            "mla_use_nope": true,
+            "linear_attn_config": {
+                "full_attn_layers": [2], "kda_layers": [1], "head_dim": 4, "num_heads": 2, "short_conv_kernel_size": 4,
+                "gate_lower_bound": -5.0, "use_full_rank_gate": true,
+            },
+        }))
+        .unwrap();
+        assert!(KimiConfig::from_json(raw.clone()).is_ok_and(|c| !c.is_dsa(1)));
+        raw["linear_attn_config"]["use_full_rank_gate"] = false.into();
+        assert!(KimiConfig::from_json(raw).is_err());
     }
 
     /// A toy tiktoken vocabulary (the bytes, `aa`, `aaa`) and Kimi's tag tokens.

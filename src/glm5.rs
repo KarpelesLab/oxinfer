@@ -1932,6 +1932,12 @@ impl crate::generate::TextLm for Glm5Model<'_> {
     fn session_len(&self, sess: &Glm5Session) -> usize {
         sess.pos
     }
+    /// No decode plan on any device: a prompt's long passes are what the device computes of
+    /// this model (their matrix products and routed experts), and what its self-check compares
+    /// ([`crate::devcheck`]; docs/platforms.md has each family's figures).
+    fn products_checked(&self) -> bool {
+        true
+    }
     fn cuts_prompts(&self, sess: &Glm5Session) -> bool {
         sess.checkpointable()
     }
@@ -2024,93 +2030,16 @@ impl crate::dspark::Target for Glm5Model<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Tiny random checkpoints of the family, for its tests and the device tests
+/// (`tests/cuda_products_check.rs`, `tests/metal_products_check.rs`).
+#[doc(hidden)]
+pub mod tiny {
     use super::*;
 
-    #[test]
-    fn names() {
-        assert_eq!(
-            gguf_name("blk.3.attn_k_b.weight", &[256, 512, 64], 45),
-            Some(("model.layers.3.self_attn.k_b".into(), vec![64, 512, 256]))
-        );
-        assert_eq!(
-            gguf_name("blk.0.ssm_conv1d_q.weight", &[4, 1, 8192], 45),
-            Some(("model.layers.0.self_attn.q_conv1d.weight".into(), vec![8192, 1, 4]))
-        );
-        assert_eq!(
-            gguf_name("blk.7.ffn_gate_exps.weight", &[4096, 2048, 288], 45),
-            Some(("model.layers.7.mlp.experts.gate_proj".into(), vec![288, 2048, 4096]))
-        );
-        assert_eq!(
-            gguf_name("blk.7.indexer_compressor_ape.weight", &[128, 4], 45)
-                .map(|x| x.0)
-                .as_deref(),
-            Some("model.layers.7.self_attn.indexer.index_kpool_compress_ape")
-        );
-        assert_eq!(
-            gguf_name("blk.0.ssm_a", &[64], 45).map(|x| x.0).as_deref(),
-            Some("model.layers.0.self_attn.ssm_a")
-        );
-        // The MTP block of a file that carries one is not read.
-        assert_eq!(gguf_name("blk.45.attn_q_a.weight", &[4096, 1536], 45), None);
-        assert_eq!(
-            gguf_name("output.weight", &[4096, 154880], 45).map(|x| x.1),
-            Some(vec![154880, 4096])
-        );
-    }
-
-    /// The fields of the releases' configs that decide the architecture.
-    #[test]
-    fn configs() {
-        let n = 45;
-        let types: Vec<&str> = (0..n)
-            .map(|i| {
-                if i % 4 == 3 {
-                    "deepseek_sparse_attention"
-                } else {
-                    "linear_attention"
-                }
-            })
-            .collect();
-        let flash = serde_json::json!({
-            "model_type": "glm5_next",
-            "text_config": {
-                "model_type": "glm5_next_text", "hidden_size": 4096, "num_hidden_layers": n, "num_attention_heads": 64,
-                "vocab_size": 154880, "intermediate_size": 12288, "moe_intermediate_size": 2048, "n_routed_experts": 288,
-                "num_experts_per_tok": 8, "kv_lora_rank": 512, "q_lora_rank": 1536, "qk_nope_head_dim": 256,
-                "qk_rope_head_dim": 0, "v_head_dim": 256, "index_topk": 2048, "index_kpool": 4, "first_k_dense_replace": 3,
-                "layer_types": types,
-                "linear_attn_config": {"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0},
-                "hc_mult": 4, "swiglu_limit": 10.0, "scoring_func": "sigmoid", "n_group": 1
-            }
-        });
-        let c = Glm5Config::from_json(&flash).unwrap();
-        assert_eq!((c.hc_mult, c.index_kpool, c.qk_head_dim(), c.kda_heads), (4, 4, 256, 64));
-        assert_eq!(c.kda.iter().filter(|k| **k).count(), 34);
-        assert_eq!(c.sparse.iter().filter(|s| **s).count(), 42);
-        assert!(c.indexer_full.iter().all(|f| *f));
-        assert_eq!(c.kda_lower_bound, Some(-5.0));
-        assert_eq!(c.latent_norm_eps, c.rms_norm_eps);
-        // GLM-5.3: no hyper-connections, no pools, an indexer every fourth layer after the first three.
-        let dsa = serde_json::json!({
-            "model_type": "glm_moe_dsa", "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
-            "vocab_size": 154880, "intermediate_size": 12288, "n_routed_experts": 256, "kv_lora_rank": 512,
-            "q_lora_rank": 2048, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256,
-            "index_topk_freq": 4, "index_skip_topk_offset": 3, "rope_parameters": {"rope_theta": 8000000, "rope_type": "default"}
-        });
-        let c = Glm5Config::from_json(&dsa).unwrap();
-        assert_eq!((c.hc_mult, c.index_kpool, c.qk_head_dim(), c.swiglu_limit), (1, 1, 256, 0.0));
-        assert_eq!(c.indexer_full.iter().filter(|f| **f).count(), 21);
-        assert!(c.kda.iter().all(|k| !*k));
-        assert_eq!((c.rope_theta, c.latent_norm_eps), (8e6, 1e-6));
-        assert!(Glm5Config::from_json(&serde_json::json!({"model_type": "llama"})).is_err());
-    }
-
     /// A deterministic uniform generator in [-1, 1).
-    struct Rng(u64);
+    pub struct Rng(pub u64);
     impl Rng {
-        fn next(&mut self) -> f32 {
+        pub fn next(&mut self) -> f32 {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
         }
@@ -2119,12 +2048,41 @@ mod tests {
     /// Writes a tiny random checkpoint in the release's naming (float32): GLM-5.3-Flash (KDA and
     /// MLA layers, one of them sharing the previous layer's choice, hyper-connections, pools of
     /// 2) or GLM-5.3 (rotary MLA, a shared layer); returns its config.
-    fn tiny_checkpoint(dir: &std::path::Path, flash: bool, topk: usize) -> Glm5Config {
+    pub fn tiny_checkpoint(dir: &std::path::Path, flash: bool, topk: usize) -> Glm5Config {
         tiny_checkpoint_vocab(dir, flash, topk, 32)
     }
 
     /// [`tiny_checkpoint`] with a vocabulary of `vocab` tokens.
-    fn tiny_checkpoint_vocab(dir: &std::path::Path, flash: bool, topk: usize, vocab: usize) -> Glm5Config {
+    pub fn tiny_checkpoint_vocab(dir: &std::path::Path, flash: bool, topk: usize, vocab: usize) -> Glm5Config {
+        tiny_checkpoint_with(dir, flash, topk, vocab, serde_json::json!({}))
+    }
+
+    /// The special tokens of [`write_engine_model_with`]'s tokenizer, after its 256 bytes.
+    pub const SPECIAL: [&str; 9] = [
+        "<|endoftext|>",
+        "[gMASK]",
+        "<sop>",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<think>",
+        "</think>",
+    ];
+
+    /// The tiny model of the config with `over` (the widths a device's kernels take) as a
+    /// folder the engine loads: its checkpoint, `config.json`, a byte tokenizer with the chat
+    /// format's tokens and `generation_config.json`.
+    pub fn write_engine_model_with(dir: &std::path::Path, flash: bool, over: serde_json::Value) -> Glm5Config {
+        let c = tiny_checkpoint_with(dir, flash, 4, 256 + SPECIAL.len(), over);
+        let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, 256);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+        std::fs::write(dir.join("generation_config.json"), r#"{"eos_token_id": 256}"#).unwrap();
+        c
+    }
+
+    /// [`tiny_checkpoint_vocab`] of the config with `over`.
+    pub fn tiny_checkpoint_with(dir: &std::path::Path, flash: bool, topk: usize, vocab: usize, over: serde_json::Value) -> Glm5Config {
         let kinds: &[&str] = if flash {
             &["linear_attention", "indexed_attention", "indexed_attention", "linear_attention"]
         } else {
@@ -2145,6 +2103,9 @@ mod tests {
             o.insert("swiglu_limit".into(), 0.5.into());
             o.insert("linear_num_heads".into(), 2.into());
             o.insert("linear_head_dim".into(), 4.into());
+        }
+        for (k, v) in over.as_object().unwrap() {
+            j[k.as_str()] = v.clone();
         }
         let c = Glm5Config::from_json(&j).unwrap();
         let (h, nh, v, ql, lat) = (c.hidden_size, c.num_attention_heads, c.vocab_size, c.q_lora_rank, c.kv_lora_rank);
@@ -2246,6 +2207,91 @@ mod tests {
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
         std::fs::write(dir.join("config.json"), j.to_string()).unwrap();
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tiny::*;
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(
+            gguf_name("blk.3.attn_k_b.weight", &[256, 512, 64], 45),
+            Some(("model.layers.3.self_attn.k_b".into(), vec![64, 512, 256]))
+        );
+        assert_eq!(
+            gguf_name("blk.0.ssm_conv1d_q.weight", &[4, 1, 8192], 45),
+            Some(("model.layers.0.self_attn.q_conv1d.weight".into(), vec![8192, 1, 4]))
+        );
+        assert_eq!(
+            gguf_name("blk.7.ffn_gate_exps.weight", &[4096, 2048, 288], 45),
+            Some(("model.layers.7.mlp.experts.gate_proj".into(), vec![288, 2048, 4096]))
+        );
+        assert_eq!(
+            gguf_name("blk.7.indexer_compressor_ape.weight", &[128, 4], 45)
+                .map(|x| x.0)
+                .as_deref(),
+            Some("model.layers.7.self_attn.indexer.index_kpool_compress_ape")
+        );
+        assert_eq!(
+            gguf_name("blk.0.ssm_a", &[64], 45).map(|x| x.0).as_deref(),
+            Some("model.layers.0.self_attn.ssm_a")
+        );
+        // The MTP block of a file that carries one is not read.
+        assert_eq!(gguf_name("blk.45.attn_q_a.weight", &[4096, 1536], 45), None);
+        assert_eq!(
+            gguf_name("output.weight", &[4096, 154880], 45).map(|x| x.1),
+            Some(vec![154880, 4096])
+        );
+    }
+
+    /// The fields of the releases' configs that decide the architecture.
+    #[test]
+    fn configs() {
+        let n = 45;
+        let types: Vec<&str> = (0..n)
+            .map(|i| {
+                if i % 4 == 3 {
+                    "deepseek_sparse_attention"
+                } else {
+                    "linear_attention"
+                }
+            })
+            .collect();
+        let flash = serde_json::json!({
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text", "hidden_size": 4096, "num_hidden_layers": n, "num_attention_heads": 64,
+                "vocab_size": 154880, "intermediate_size": 12288, "moe_intermediate_size": 2048, "n_routed_experts": 288,
+                "num_experts_per_tok": 8, "kv_lora_rank": 512, "q_lora_rank": 1536, "qk_nope_head_dim": 256,
+                "qk_rope_head_dim": 0, "v_head_dim": 256, "index_topk": 2048, "index_kpool": 4, "first_k_dense_replace": 3,
+                "layer_types": types,
+                "linear_attn_config": {"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0},
+                "hc_mult": 4, "swiglu_limit": 10.0, "scoring_func": "sigmoid", "n_group": 1
+            }
+        });
+        let c = Glm5Config::from_json(&flash).unwrap();
+        assert_eq!((c.hc_mult, c.index_kpool, c.qk_head_dim(), c.kda_heads), (4, 4, 256, 64));
+        assert_eq!(c.kda.iter().filter(|k| **k).count(), 34);
+        assert_eq!(c.sparse.iter().filter(|s| **s).count(), 42);
+        assert!(c.indexer_full.iter().all(|f| *f));
+        assert_eq!(c.kda_lower_bound, Some(-5.0));
+        assert_eq!(c.latent_norm_eps, c.rms_norm_eps);
+        // GLM-5.3: no hyper-connections, no pools, an indexer every fourth layer after the first three.
+        let dsa = serde_json::json!({
+            "model_type": "glm_moe_dsa", "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
+            "vocab_size": 154880, "intermediate_size": 12288, "n_routed_experts": 256, "kv_lora_rank": 512,
+            "q_lora_rank": 2048, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256,
+            "index_topk_freq": 4, "index_skip_topk_offset": 3, "rope_parameters": {"rope_theta": 8000000, "rope_type": "default"}
+        });
+        let c = Glm5Config::from_json(&dsa).unwrap();
+        assert_eq!((c.hc_mult, c.index_kpool, c.qk_head_dim(), c.swiglu_limit), (1, 1, 256, 0.0));
+        assert_eq!(c.indexer_full.iter().filter(|f| **f).count(), 21);
+        assert!(c.kda.iter().all(|k| !*k));
+        assert_eq!((c.rope_theta, c.latent_norm_eps), (8e6, 1e-6));
+        assert!(Glm5Config::from_json(&serde_json::json!({"model_type": "llama"})).is_err());
     }
 
     /// Through the engine, with a tokenizer that has the chat format's tokens: a conversation of

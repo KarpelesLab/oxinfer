@@ -1,18 +1,23 @@
-//! The load's device self-check of Mistral 5 on CUDA, on its tiny checkpoint
-//! (`oxinfer::mistral5::tiny`, 64 wide): the family has no decode plan, so the check's
-//! decode steps run on the host and compare nothing. Its prompt's long passes send float32
-//! matrix products to the device, and those are what the check now compares
+//! The load's device self-check of the families without a decode plan on CUDA (Mistral 5,
+//! Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and
+//! V4.1), on their tiny checkpoints at widths the device's kernels take (multiples of its
+//! tiles of 64 outputs and 32 inputs). Their decode steps run on the host and compare
+//! nothing; their prompt's long passes send matrix products (and, for some, the attention
+//! and the routed experts) to the device, and those are what the check compares
 //! (`TextLm::products_checked`, `oxinfer::devcheck::How::LoadSteps`): a prompt pass long
 //! enough for the device to take its products, on the device and on the CPU.
 //!
+//! For each family, in each of the formats its weights are loaded in (bf16, `q8`, `q4`):
+//!
 //! - a sound device is kept, by a comparison that ran products on it
-//!   (`oxinfer::gpu::device_products`), and the doctor's report agrees;
+//!   (`oxinfer::gpu::device_products`) and no decode plan; the comparison is one row, of
+//!   the long prompt pass, well inside the tolerance; the doctor's report agrees and says
+//!   what it ran;
 //! - a device whose products come back wrong (`oxinfer::gpu::inject_wrong`,
 //!   `OXINFER_CUDA_WRONG=1`) is caught at the load and taken out of use, and the model then
 //!   computes what a load on the CPU computes, bit for bit.
 //!
-//! (`tests/metal_products_check.rs` is the same on Metal, where every family without a
-//! decode plan is checked so.)
+//! (`tests/metal_products_check.rs` is the same on Metal.)
 //!
 //! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU
 //! backend, takes it out of use and sets its floor for a product (`OXINFER_CUDA_MIN_T`,
@@ -25,14 +30,123 @@ mod isolate;
 use oxinfer::devcheck;
 use oxinfer::engine::{Engine, EngineOptions};
 use serde_json::json;
+use std::path::Path;
 
-/// The floor of this binary's device products, in rows: above the tiny tokenizer's count of
+/// The floor of this binary's device products, in rows: above the tiny tokenizers' count of
 /// the check's sentence (asserted), so that its prompt pass would be the host's as a real
 /// model's 13 tokens are under the device's floor, and within the check's longest pass.
 const MIN_T: usize = 125;
 
+fn load(dir: &Path, quant: &str) -> Engine {
+    let mut o = EngineOptions::default();
+    o.set("device", "auto").unwrap();
+    o.set("lookup", "0").unwrap();
+    o.set("quant", quant).unwrap();
+    o.prompt_cache = None;
+    Engine::load(dir.to_str().unwrap(), &o).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()))
+}
+
+fn products() -> u64 {
+    oxinfer::gpu::device_products().expect("CUDA counts its products")
+}
+
+fn passes() -> u64 {
+    oxinfer::gpu::device_passes().expect("CUDA counts its passes")
+}
+
+/// The family at `dir`, loaded as `quant`, on a sound device and on a wrong one: the sound
+/// device's distance from the CPU in the check's pass (nats) and the wrong one's.
+fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64) {
+    let name = &format!("{name} {quant}");
+    // A sound device: the load's check ran products on it, and kept it.
+    let (before, plans) = (products(), passes());
+    let mut sound = load(dir, quant);
+    assert!(products() > before, "{name}: the load's check ran no product on the device");
+    assert_eq!(
+        devcheck::last_passes().iter().map(|k| k.0).collect::<Vec<_>>(),
+        ["prefill"],
+        "{name}: the load's check"
+    );
+    assert_eq!(passes(), plans, "{name}: a decode plan ran for a family that has none");
+    assert!(!oxinfer::gpu::distrusted(), "{name}: a sound device failed the load's check");
+    assert!(sound.info().device.starts_with("cuda"), "{name}: {}", sound.info().device);
+    let sentence = sound.check_ids(devcheck::PROMPT).unwrap();
+    assert!((4..MIN_T).contains(&sentence.len()), "{name}: {} tokens", sentence.len());
+    // The comparison: one row, of the long prompt pass, and none of what the host computed
+    // on both sides.
+    let rows = sound.device_check(&sentence, 2).unwrap();
+    assert!(
+        rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
+        "{name}: the comparison's rows: {rows:?}"
+    );
+    let near = rows[0].kl;
+    // (A tenth of the tolerance at most: on the real weights the sound device was 0.0000x.)
+    assert!(
+        near < devcheck::TOLERANCE_NATS / 10.0,
+        "{name}: a sound device is {near} nats from the CPU"
+    );
+    let report = devcheck::report(&sound).unwrap();
+    assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
+    // (The report says what it ran: one prompt pass, not the short prompt and its steps.)
+    assert!(
+        report.0.contains("as one prompt pass") && !report.0.contains("the last 4 as decode steps"),
+        "{name}: {}",
+        report.0
+    );
+    let below = sound.info().vocab_size.min(200) as u32;
+    let ids: Vec<u32> = (0..MIN_T as u32 + 28).map(|i| 3 + (i * 37 + 9) % (below - 3)).collect();
+    let before = products();
+    sound.next_logits_ids(std::slice::from_ref(&ids)).unwrap();
+    assert!(
+        products() > before,
+        "{name}: a prompt of {} tokens ran no product on the device",
+        ids.len()
+    );
+    let want = oxinfer::gpu::on_cpu(|| load(dir, quant).next_logits_ids(std::slice::from_ref(&ids)).unwrap());
+
+    // A device whose products come back wrong: the doctor's report says so, the load's check
+    // takes it out of use, and the engine computes on the CPU, bit for bit.
+    oxinfer::gpu::inject_wrong(true);
+    let rows = sound.device_check(&sentence, 2).unwrap();
+    assert!(rows.len() == 1 && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
+    let far = rows[0].kl;
+    // (Four times the tolerance at least.)
+    assert!(
+        far > 4.0 * devcheck::TOLERANCE_NATS,
+        "{name}: a wrong device is only {far} nats from the CPU"
+    );
+    let report = devcheck::report(&sound).unwrap();
+    assert!(
+        !report.1 && report.0.contains("DIFFERENT") && report.0.contains("does NOT compute"),
+        "{name}: {}",
+        report.0
+    );
+    let mut e = load(dir, quant);
+    assert!(oxinfer::gpu::distrusted(), "{name}: the load's check did not catch the device");
+    assert!(e.info().device.starts_with("cpu (cuda"), "{name}: {}", e.info().device);
+    let w = oxinfer::gpu::warnings();
+    assert!(
+        w.iter().any(|w| w.contains("does not compute") && w.contains("self-check")),
+        "{name}: {w:?}"
+    );
+    assert!(
+        e.next_logits_ids(std::slice::from_ref(&ids)).unwrap() == want,
+        "{name}: not the CPU's bits"
+    );
+    // (So does a model loaded before it was found out.)
+    assert!(
+        sound.next_logits_ids(std::slice::from_ref(&ids)).unwrap() == want,
+        "{name}: the model loaded before is not on the CPU"
+    );
+    drop((e, sound));
+    oxinfer::gpu::inject_wrong(false);
+    oxinfer::gpu::trust_again();
+    eprintln!("[{name}: sound {near:.5} nats from the CPU's, wrong {far:.2}]");
+    (near, far)
+}
+
 #[test]
-fn mistral5_is_checked_by_its_prompt_products() {
+fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
     // Before any thread of the test reads the environment.
     // SAFETY: the only test of this binary, nothing else runs yet.
     unsafe {
@@ -45,84 +159,108 @@ fn mistral5_is_checked_by_its_prompt_products() {
         return;
     };
     assert_eq!(devcheck::mode(b.name()), devcheck::Mode::Enforce);
-    let dir = oxinfer::testdir::path("cuda-products-check");
-    // Widths in multiples of the device's tiles of 64 outputs and 32 inputs
-    // (`tests/cuda_mistral5.rs`).
-    let mut p = oxinfer::mistral5::tiny::tiny_params(
-        oxinfer::mistral5::tiny::TINY_VOCAB,
-        json!({"dim": 64, "head_dim": 16, "hidden_dim": 128, "max_position_embeddings": 4096}),
-    );
-    p["moe"]["expert_hidden_dim"] = json!(128);
-    p["moe"]["expert_latent_dim"] = json!(64);
-    p["gdp"]["qk_head_dim"] = json!(32);
-    p["gdp"]["v_head_dim"] = json!(32);
-    oxinfer::mistral5::tiny::write_tiny(&dir, &p).unwrap();
-    let load = || {
-        let mut o = EngineOptions::default();
-        o.set("device", "auto").unwrap();
-        o.set("lookup", "0").unwrap();
-        o.prompt_cache = None;
-        Engine::load(dir.to_str().unwrap(), &o).unwrap()
+    let base = oxinfer::testdir::path("cuda-products-check");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    // (`OXINFER_TEST_FAMILY=name` or `name:format`: that one alone, to measure with.)
+    let only = std::env::var("OXINFER_TEST_FAMILY").ok();
+    let (only, format) = match only.as_deref().map(|o| o.split_once(':').unwrap_or((o, ""))) {
+        Some((name, format)) => (Some(name), Some(format).filter(|f| !f.is_empty())),
+        None => (None, None),
     };
-    let products = || oxinfer::gpu::device_products().expect("CUDA counts its products");
-    let passes = || oxinfer::gpu::device_passes().expect("CUDA counts its passes");
+    let wanted = |name: &str| only.is_none_or(|o| o == name);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let run = |name: &str, dir: &Path, quants: &[&str]| {
+        for q in quants.iter().filter(|q| format.is_none_or(|f| f == **q)) {
+            let got = family(name, dir, q);
+            seen.borrow_mut().push((format!("{name} {q}"), got));
+        }
+    };
+    let all = ["bf16", "q8", "q4"];
 
-    // A sound device: the load's check ran products on it, and kept it.
-    let (before, plans) = (products(), passes());
-    let mut sound = load();
-    assert!(products() > before, "the load's check ran no product on the device");
-    assert_eq!(passes(), plans, "a decode plan ran for a family that has none");
-    assert!(!oxinfer::gpu::distrusted(), "a sound device failed the load's check");
-    assert!(sound.info().device.starts_with("cuda"), "{}", sound.info().device);
-    let sentence = sound.check_ids(devcheck::PROMPT).unwrap();
-    assert!((4..MIN_T).contains(&sentence.len()), "{} tokens", sentence.len());
-    // The comparison: one row, of the long prompt pass, and none of what the host computed
-    // on both sides.
-    let rows = sound.device_check(&sentence, 2).unwrap();
-    assert!(
-        rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
-        "the comparison's rows: {rows:?}"
-    );
-    eprintln!(
-        "[sound: after {} tokens {:.5} nats from the CPU's, logits within {:.2e}]",
-        rows[0].pos + 1,
-        rows[0].kl,
-        rows[0].max_abs
-    );
-    let report = devcheck::report(&sound).unwrap();
-    assert!(report.1 && report.0.contains("agrees with the CPU"), "{}", report.0);
-    let below = sound.info().vocab_size.min(200) as u32;
-    let ids: Vec<u32> = (0..MIN_T as u32 + 28).map(|i| 3 + (i * 37 + 9) % (below - 3)).collect();
-    let before = products();
-    sound.next_logits_ids(std::slice::from_ref(&ids)).unwrap();
-    assert!(products() > before, "a prompt of {} tokens ran no product on the device", ids.len());
-    let want = oxinfer::gpu::on_cpu(|| load().next_logits_ids(std::slice::from_ref(&ids)).unwrap());
+    // Mistral 5 (`tests/cuda_mistral5.rs`'s widths): float32 products, the CPU's bits.
+    if wanted("mistral5") {
+        let dir = base.join("mistral5");
+        let mut p = oxinfer::mistral5::tiny::tiny_params(
+            oxinfer::mistral5::tiny::TINY_VOCAB,
+            json!({"dim": 64, "head_dim": 16, "hidden_dim": 128, "max_position_embeddings": 4096}),
+        );
+        p["moe"]["expert_hidden_dim"] = json!(128);
+        p["moe"]["expert_latent_dim"] = json!(64);
+        p["gdp"]["qk_head_dim"] = json!(32);
+        p["gdp"]["v_head_dim"] = json!(32);
+        oxinfer::mistral5::tiny::write_tiny(&dir, &p).unwrap();
+        run("mistral5", &dir, &["bf16"]);
+        assert!(seen.borrow().last().unwrap().1.0 == 0.0, "mistral5: not the CPU's bits: {seen:?}");
+    }
+    if wanted("mistral4") {
+        let dir = base.join("mistral4");
+        oxinfer::mistral4::tiny::write_tiny(
+            &dir,
+            json!({"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 64, "kv_lora_rank": 32, "v_head_dim": 32}),
+        )
+        .unwrap();
+        run("mistral4", &dir, &all);
+    }
+    for flash in [true, false] {
+        let name = if flash { "glm5-flash" } else { "glm5" };
+        if wanted(name) {
+            let dir = base.join(name);
+            oxinfer::glm5::tiny::write_engine_model_with(
+                &dir,
+                flash,
+                json!({"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+            );
+            run(name, &dir, &all);
+        }
+    }
+    if wanted("longcat") {
+        let dir = base.join("longcat");
+        oxinfer::longcat::tiny::write_engine_model_with(
+            &dir,
+            json!({"hidden_size": 64, "ffn_hidden_size": 128, "expert_ffn_hidden_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+        );
+        run("longcat", &dir, &all);
+    }
+    if wanted("kimi") {
+        let dir = base.join("kimi");
+        oxinfer::kimi::tiny::write_engine_model_with(
+            &dir,
+            json!({"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 64, "routed_expert_hidden_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+        );
+        run("kimi", &dir, &all);
+    }
+    if wanted("ripple") {
+        let dir = base.join("ripple");
+        oxinfer::ripple::tiny::write_engine_model_with(
+            &dir,
+            json!({"hidden_size": 64, "intermediate_size": 128, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 16}),
+        );
+        run("ripple", &dir, &all);
+    }
+    if wanted("raon") {
+        let dir = base.join("raon");
+        oxinfer::raon::tiny::write_engine_model_with(
+            &dir,
+            json!({"hidden_size": 64, "intermediate_size": 128, "q_lora_rank": 64, "kv_lora_rank": 32}),
+        );
+        run("raon", &dir, &all);
+    }
+    for v41 in [false, true] {
+        let name = if v41 { "deepseek-v41" } else { "deepseek-v4" };
+        if wanted(name) {
+            let dir = base.join(name);
+            oxinfer::deepseek4::tiny::write_chat(
+                &dir,
+                v41,
+                json!({"hidden_size": 64, "moe_intermediate_size": 64, "q_lora_rank": 64}),
+            )
+            .unwrap();
+            run(name, &dir, &all);
+        }
+    }
 
-    // A device whose products come back wrong: the doctor's report says so, the load's check
-    // takes it out of use, and the engine computes on the CPU, bit for bit.
-    oxinfer::gpu::inject_wrong(true);
-    let rows = sound.device_check(&sentence, 2).unwrap();
-    assert!(rows.len() == 1 && !rows[0].ok(), "a wrong device's rows: {rows:?}");
-    eprintln!("[wrong: {:.2} nats from the CPU's]", rows[0].kl);
-    let report = devcheck::report(&sound).unwrap();
-    assert!(
-        !report.1 && report.0.contains("DIFFERENT") && report.0.contains("does NOT compute"),
-        "{}",
-        report.0
-    );
-    let mut e = load();
-    assert!(oxinfer::gpu::distrusted(), "the load's check did not catch the device");
-    assert!(e.info().device.starts_with("cpu (cuda"), "{}", e.info().device);
-    let w = oxinfer::gpu::warnings();
-    assert!(
-        w.iter().any(|w| w.contains("does not compute") && w.contains("self-check")),
-        "{w:?}"
-    );
-    assert!(e.next_logits_ids(std::slice::from_ref(&ids)).unwrap() == want);
-    // (So does a model loaded before it was found out.)
-    assert!(sound.next_logits_ids(std::slice::from_ref(&ids)).unwrap() == want);
-    drop((e, sound));
-    oxinfer::gpu::inject_wrong(false);
-    oxinfer::gpu::trust_again();
-    std::fs::remove_dir_all(&dir).ok();
+    assert!(!oxinfer::gpu::distrusted());
+    eprintln!("[sound and wrong, nats, by family and format: {:.5?}]", seen.borrow());
+    std::fs::remove_dir_all(&base).ok();
 }

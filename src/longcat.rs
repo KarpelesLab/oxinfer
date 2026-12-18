@@ -1299,6 +1299,12 @@ impl crate::generate::TextLm for LongcatModel<'_> {
     fn session_len(&self, sess: &LongcatSession) -> usize {
         sess.pos
     }
+    /// No decode plan on any device: a prompt's long passes are what the device computes of
+    /// this model (their matrix products and routed experts), and what its self-check compares
+    /// ([`crate::devcheck`]; docs/platforms.md has each family's figures).
+    fn products_checked(&self) -> bool {
+        true
+    }
     fn forward_hidden_mm(&self, sess: &mut LongcatSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         LongcatModel::forward_hidden_mm(self, sess, tokens, mm)
     }
@@ -1358,8 +1364,144 @@ impl crate::intervene::Host for LongcatModel<'_> {
     }
 }
 
+/// Tiny random checkpoints of the family, for its tests and the device tests
+/// (`tests/cuda_products_check.rs`, `tests/metal_products_check.rs`).
+#[doc(hidden)]
+pub mod tiny {
+    use super::*;
+
+    pub fn tiny_config(over: Value) -> LongcatConfig {
+        LongcatConfig::from_json(&tiny_json(over)).unwrap()
+    }
+
+    /// The `config.json` of [`tiny_config`].
+    pub fn tiny_json(over: Value) -> Value {
+        let mut c: Value = serde_json::from_str(
+            r#"{
+            "architectures": ["LongcatCausalLM"], "vocab_size": 300, "hidden_size": 32, "ffn_hidden_size": 48,
+            "expert_ffn_hidden_size": 24, "num_layers": 2, "num_attention_heads": 2, "kv_lora_rank": 8,
+            "q_lora_rank": 12, "qk_rope_head_dim": 4, "v_head_dim": 8, "qk_nope_head_dim": 8,
+            "mla_scale_q_lora": true, "mla_scale_kv_lora": true, "routed_scaling_factor": 3, "n_routed_experts": 4,
+            "rms_norm_eps": 1e-5, "eos_token_id": 2, "rope_theta": 10000.0, "zero_expert_num": 2,
+            "zero_expert_type": "identity", "moe_topk": 3, "oe_vocab_size_ratio": 2.5, "oe_neighbor_num": 3,
+            "oe_split_num": 2, "oe_ignore_tokens": "199:224", "index_n_heads": 2, "index_head_dim": 8,
+            "index_topk": 8, "index_k_norm_type": "rms", "cli_factor": 2, "index_local_tokens": 2,
+            "index_init_tokens": 1,
+            "rope_scaling": {"original_max_position_embeddings": 16, "rope_type": "deepseek_yarn", "factor": 8,
+                             "beta_fast": 32, "beta_slow": 1, "mscale": 1, "mscale_all_dim": 1}
+        }"#,
+        )
+        .unwrap();
+        for (k, v) in over.as_object().unwrap() {
+            c[k.as_str()] = v.clone();
+        }
+        c
+    }
+
+    /// Writes a tiny random checkpoint of [`tiny_config`] in the released naming (float32).
+    pub fn tiny_checkpoint(dir: &std::path::Path) {
+        tiny_checkpoint_with(dir, serde_json::json!({}))
+    }
+
+    /// The tiny model of the config with `over` (the widths a device's kernels take) as a
+    /// folder the engine loads: its checkpoint, `config.json` and a byte tokenizer
+    /// (`qwen::tiny`'s, within the 300 tokens of the vocabulary).
+    pub fn write_engine_model_with(dir: &std::path::Path, over: Value) {
+        tiny_checkpoint_with(dir, over.clone());
+        std::fs::write(dir.join("config.json"), tiny_json(over).to_string()).unwrap();
+        let tok = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+    }
+
+    /// [`tiny_checkpoint`] of the config with `over`.
+    pub fn tiny_checkpoint_with(dir: &std::path::Path, over: Value) {
+        let c = tiny_config(over);
+        let (h, nh, v) = (c.hidden_size, c.num_attention_heads, c.vocab_size);
+        let (ql, lat, dn, dr, vd) = (c.q_lora_rank, c.kv_lora_rank, c.qk_nope_head_dim, c.qk_rope_head_dim, c.v_head_dim);
+        let (ne, nz, mi, ffn) = (c.n_routed_experts, c.zero_expert_num, c.expert_ffn_hidden_size, c.ffn_hidden_size);
+        let ix = c.index.as_ref().unwrap();
+        let oe = c.oe.as_ref().unwrap();
+        let mut seed = 0x6c6f6e67u64;
+        let mut rng = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        // `scale` times uniform noise, plus `bias`.
+        let mut add = |name: String, shape: &[usize], scale: f32, bias: f32| {
+            let n: usize = shape.iter().product();
+            let bytes = (0..n).flat_map(|_| (bias + scale * rng()).to_le_bytes()).collect();
+            tensors.push((name, shape.to_vec(), bytes));
+        };
+        let mat = |fan_in: usize, gain: f32| gain * (3.0 / fan_in as f32).sqrt();
+        add("model.embed_tokens.weight".into(), &[v, h], 1.7, 0.0);
+        add("lm_head.weight".into(), &[v, h], mat(h, 3.0), 0.0);
+        add("model.norm.weight".into(), &[h], 0.2, 1.0);
+        let dim = h / oe.tables();
+        for i in 0..oe.tables() {
+            add(format!("model.oe_embed_tokens{i}.weight"), &[oe.rows(i), dim], 1.7, 0.0);
+            add(format!("model.oe_embed_proj{i}.weight"), &[h, dim], mat(dim, 1.0), 0.0);
+        }
+        for l in 0..c.num_layers {
+            let lp = format!("model.layers.{l}.");
+            for i in 0..2 {
+                add(format!("{lp}input_layernorm.{i}.weight"), &[h], 0.2, 1.0);
+                add(format!("{lp}post_attention_layernorm.{i}.weight"), &[h], 0.2, 1.0);
+                let ap = format!("{lp}self_attn.{i}.");
+                add(format!("{ap}q_a_proj.weight"), &[ql, h], mat(h, 1.0), 0.0);
+                add(format!("{ap}q_a_layernorm.weight"), &[ql], 0.2, 1.0);
+                add(format!("{ap}q_b_proj.weight"), &[nh * (dn + dr), ql], mat(ql, 0.7), 0.0);
+                add(format!("{ap}kv_a_proj_with_mqa.weight"), &[lat + dr, h], mat(h, 1.0), 0.0);
+                add(format!("{ap}kv_a_layernorm.weight"), &[lat], 0.2, 1.0);
+                add(format!("{ap}kv_b_proj.weight"), &[nh * (dn + vd), lat], mat(lat, 0.5), 0.0);
+                add(format!("{ap}o_proj.weight"), &[h, nh * vd], mat(nh * vd, 0.5), 0.0);
+                if c.has_indexer(2 * l + i) {
+                    add(
+                        format!("{ap}indexer.wq_b.weight"),
+                        &[ix.n_heads * ix.head_dim, ql],
+                        mat(ql, 2.0),
+                        0.0,
+                    );
+                    add(format!("{ap}indexer.wk.weight"), &[ix.head_dim, h], mat(h, 2.0), 0.0);
+                    add(format!("{ap}indexer.k_norm.weight"), &[ix.head_dim], 0.2, 1.0);
+                    add(format!("{ap}indexer.weights_proj.weight"), &[ix.n_heads, h], mat(h, 1.0), 0.0);
+                }
+                let mp = format!("{lp}mlps.{i}.");
+                add(format!("{mp}gate_proj.weight"), &[ffn, h], mat(h, 1.0), 0.0);
+                add(format!("{mp}up_proj.weight"), &[ffn, h], mat(h, 1.0), 0.0);
+                add(format!("{mp}down_proj.weight"), &[h, ffn], mat(ffn, 0.5), 0.0);
+            }
+            add(format!("{lp}mlp.router.classifier.weight"), &[ne + nz, h], mat(h, 1.0), 0.0);
+            add(format!("{lp}mlp.router.e_score_correction_bias"), &[ne + nz], 0.05, 0.0);
+            for e in 0..ne {
+                let ep = format!("{lp}mlp.experts.{e}.");
+                add(format!("{ep}gate_proj.weight"), &[mi, h], mat(h, 1.0), 0.0);
+                add(format!("{ep}up_proj.weight"), &[mi, h], mat(h, 1.0), 0.0);
+                add(format!("{ep}down_proj.weight"), &[h, mi], mat(mi, 0.5), 0.0);
+            }
+        }
+        let mut head = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let entry = serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]});
+            head.insert(name, entry);
+            data.extend(bytes);
+        }
+        let mut head = Value::Object(head).to_string();
+        while !head.len().is_multiple_of(8) {
+            head.push(' ');
+        }
+        let mut file = (head.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(head.as_bytes());
+        file.extend(data);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::tiny::*;
     use super::*;
     use serde_json::json;
 
@@ -1457,114 +1599,6 @@ mod tests {
         let p: f32 = r.iter().map(|e| e.1).sum::<f32>() / 6.0;
         assert!((r[0].1 / 6.0 - 0.5).abs() < 1e-6 && (p - 0.625).abs() < 1e-6, "{r:?}");
         assert_eq!(ignore_tokens(Some(&json!("3, 7:9"))).unwrap(), vec![3, 7, 8]);
-    }
-
-    fn tiny_config(over: Value) -> LongcatConfig {
-        let mut c: Value = serde_json::from_str(
-            r#"{
-            "architectures": ["LongcatCausalLM"], "vocab_size": 300, "hidden_size": 32, "ffn_hidden_size": 48,
-            "expert_ffn_hidden_size": 24, "num_layers": 2, "num_attention_heads": 2, "kv_lora_rank": 8,
-            "q_lora_rank": 12, "qk_rope_head_dim": 4, "v_head_dim": 8, "qk_nope_head_dim": 8,
-            "mla_scale_q_lora": true, "mla_scale_kv_lora": true, "routed_scaling_factor": 3, "n_routed_experts": 4,
-            "rms_norm_eps": 1e-5, "eos_token_id": 2, "rope_theta": 10000.0, "zero_expert_num": 2,
-            "zero_expert_type": "identity", "moe_topk": 3, "oe_vocab_size_ratio": 2.5, "oe_neighbor_num": 3,
-            "oe_split_num": 2, "oe_ignore_tokens": "199:224", "index_n_heads": 2, "index_head_dim": 8,
-            "index_topk": 8, "index_k_norm_type": "rms", "cli_factor": 2, "index_local_tokens": 2,
-            "index_init_tokens": 1,
-            "rope_scaling": {"original_max_position_embeddings": 16, "rope_type": "deepseek_yarn", "factor": 8,
-                             "beta_fast": 32, "beta_slow": 1, "mscale": 1, "mscale_all_dim": 1}
-        }"#,
-        )
-        .unwrap();
-        for (k, v) in over.as_object().unwrap() {
-            c[k.as_str()] = v.clone();
-        }
-        LongcatConfig::from_json(&c).unwrap()
-    }
-
-    /// Writes a tiny random checkpoint of [`tiny_config`] in the released naming (float32).
-    fn tiny_checkpoint(dir: &std::path::Path) {
-        let c = tiny_config(json!({}));
-        let (h, nh, v) = (c.hidden_size, c.num_attention_heads, c.vocab_size);
-        let (ql, lat, dn, dr, vd) = (c.q_lora_rank, c.kv_lora_rank, c.qk_nope_head_dim, c.qk_rope_head_dim, c.v_head_dim);
-        let (ne, nz, mi, ffn) = (c.n_routed_experts, c.zero_expert_num, c.expert_ffn_hidden_size, c.ffn_hidden_size);
-        let ix = c.index.as_ref().unwrap();
-        let oe = c.oe.as_ref().unwrap();
-        let mut seed = 0x6c6f6e67u64;
-        let mut rng = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
-        };
-        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-        // `scale` times uniform noise, plus `bias`.
-        let mut add = |name: String, shape: &[usize], scale: f32, bias: f32| {
-            let n: usize = shape.iter().product();
-            let bytes = (0..n).flat_map(|_| (bias + scale * rng()).to_le_bytes()).collect();
-            tensors.push((name, shape.to_vec(), bytes));
-        };
-        let mat = |fan_in: usize, gain: f32| gain * (3.0 / fan_in as f32).sqrt();
-        add("model.embed_tokens.weight".into(), &[v, h], 1.7, 0.0);
-        add("lm_head.weight".into(), &[v, h], mat(h, 3.0), 0.0);
-        add("model.norm.weight".into(), &[h], 0.2, 1.0);
-        let dim = h / oe.tables();
-        for i in 0..oe.tables() {
-            add(format!("model.oe_embed_tokens{i}.weight"), &[oe.rows(i), dim], 1.7, 0.0);
-            add(format!("model.oe_embed_proj{i}.weight"), &[h, dim], mat(dim, 1.0), 0.0);
-        }
-        for l in 0..c.num_layers {
-            let lp = format!("model.layers.{l}.");
-            for i in 0..2 {
-                add(format!("{lp}input_layernorm.{i}.weight"), &[h], 0.2, 1.0);
-                add(format!("{lp}post_attention_layernorm.{i}.weight"), &[h], 0.2, 1.0);
-                let ap = format!("{lp}self_attn.{i}.");
-                add(format!("{ap}q_a_proj.weight"), &[ql, h], mat(h, 1.0), 0.0);
-                add(format!("{ap}q_a_layernorm.weight"), &[ql], 0.2, 1.0);
-                add(format!("{ap}q_b_proj.weight"), &[nh * (dn + dr), ql], mat(ql, 0.7), 0.0);
-                add(format!("{ap}kv_a_proj_with_mqa.weight"), &[lat + dr, h], mat(h, 1.0), 0.0);
-                add(format!("{ap}kv_a_layernorm.weight"), &[lat], 0.2, 1.0);
-                add(format!("{ap}kv_b_proj.weight"), &[nh * (dn + vd), lat], mat(lat, 0.5), 0.0);
-                add(format!("{ap}o_proj.weight"), &[h, nh * vd], mat(nh * vd, 0.5), 0.0);
-                if c.has_indexer(2 * l + i) {
-                    add(
-                        format!("{ap}indexer.wq_b.weight"),
-                        &[ix.n_heads * ix.head_dim, ql],
-                        mat(ql, 2.0),
-                        0.0,
-                    );
-                    add(format!("{ap}indexer.wk.weight"), &[ix.head_dim, h], mat(h, 2.0), 0.0);
-                    add(format!("{ap}indexer.k_norm.weight"), &[ix.head_dim], 0.2, 1.0);
-                    add(format!("{ap}indexer.weights_proj.weight"), &[ix.n_heads, h], mat(h, 1.0), 0.0);
-                }
-                let mp = format!("{lp}mlps.{i}.");
-                add(format!("{mp}gate_proj.weight"), &[ffn, h], mat(h, 1.0), 0.0);
-                add(format!("{mp}up_proj.weight"), &[ffn, h], mat(h, 1.0), 0.0);
-                add(format!("{mp}down_proj.weight"), &[h, ffn], mat(ffn, 0.5), 0.0);
-            }
-            add(format!("{lp}mlp.router.classifier.weight"), &[ne + nz, h], mat(h, 1.0), 0.0);
-            add(format!("{lp}mlp.router.e_score_correction_bias"), &[ne + nz], 0.05, 0.0);
-            for e in 0..ne {
-                let ep = format!("{lp}mlp.experts.{e}.");
-                add(format!("{ep}gate_proj.weight"), &[mi, h], mat(h, 1.0), 0.0);
-                add(format!("{ep}up_proj.weight"), &[mi, h], mat(h, 1.0), 0.0);
-                add(format!("{ep}down_proj.weight"), &[h, mi], mat(mi, 0.5), 0.0);
-            }
-        }
-        let mut head = serde_json::Map::new();
-        let mut data = Vec::new();
-        for (name, shape, bytes) in tensors {
-            let entry = json!({"dtype": "F32", "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]});
-            head.insert(name, entry);
-            data.extend(bytes);
-        }
-        let mut head = Value::Object(head).to_string();
-        while !head.len().is_multiple_of(8) {
-            head.push(' ');
-        }
-        let mut file = (head.len() as u64).to_le_bytes().to_vec();
-        file.extend_from_slice(head.as_bytes());
-        file.extend(data);
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("model.safetensors"), file).unwrap();
     }
 
     /// A tiny random checkpoint in the released naming, without a reference (`docs/longcat.md`
