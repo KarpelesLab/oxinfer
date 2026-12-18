@@ -107,7 +107,7 @@ pub(crate) fn packed_names(files: &ModelFiles) -> std::collections::HashSet<Stri
 }
 
 /// Bytes the MXFP4 experts of a release take once repacked into ggml's blocks, in memory
-/// ([`crate::model::mxfp4_matrix`]: 17 bytes for the release's 16 and its scale byte apart); 0
+/// (`model::mxfp4_matrix`: 17 bytes for the release's 16 and its scale byte apart); 0
 /// for a GGUF file, whose experts are read in place.
 pub fn repacked_bytes(files: &ModelFiles) -> u64 {
     files
