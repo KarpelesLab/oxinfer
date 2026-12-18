@@ -1368,10 +1368,11 @@ mod tests {
                 .collect()
         };
         // A long prompt (over `batch::SHORT_PROMPT` tokens of these tokenizers, one a byte) whose
-        // contexts stay under 512 positions: past that Inkling-2's attention on the CPU reads
-        // the keys in as many slices as keep the cores busy (`attend_grouped`), so the last
-        // bits of a step are those of the pool's thread count, which other lib tests change
-        // while this one runs (`pool::init` in `gradients_do_not_depend_on_the_thread_count`).
+        // contexts stay under 512 positions. (Past that Inkling-2's attention on the CPU reads
+        // the keys in slices, `attend_grouped`: as many as kept the cores busy until December
+        // 2026, when the last bits of a step were those of the pool's thread count, which
+        // other lib tests change while this one runs; as many as the keys ask for since,
+        // `tests/thread_count_bits.rs`.)
         let system = "You answer briefly and in plain words. ".repeat(8);
         let users = [
             "Name a famous library.",

@@ -3781,10 +3781,27 @@ impl<'a> Inkling2Model<'a> {
     }
 }
 
+/// Fewest keys of a slice of [`attend_grouped`].
+const GROUPED_SLICE_KEYS: usize = 512;
+/// Most slices a query's keys are read in ([`attend_grouped`]).
+const GROUPED_SLICES: usize = 32;
+
+/// In how many slices [`attend_grouped`] reads the `keys` keys of one query. By the keys
+/// alone: the slices' partial softmaxes are summed in slice order, so their number is part
+/// of the result's last bits. Until December 2026 it was as many as kept the pool's threads
+/// busy (`threads / (queries * kv heads)`, at most one per 512 keys), and past 512 positions
+/// a step's bits went by the thread count: the same request gave another reply on another
+/// machine, or with another `--threads`.
+fn grouped_slices(keys: usize) -> usize {
+    keys.div_ceil(GROUPED_SLICE_KEYS).clamp(1, GROUPED_SLICES)
+}
+
 /// The attention of a few queries (decoding, short passes): one task per (query, key/value
 /// head, slice of the keys), the query heads of a key/value head together so that each cached
 /// key and value is decoded once for all of them; the slices' partial softmaxes are merged with
-/// the sink after. The same as one softmax over the keys and the sink up to rounding.
+/// the sink after. The same as one softmax over the keys and the sink up to rounding, and the
+/// same bits whatever the threads ([`grouped_slices`]) and whatever other queries the pass
+/// holds.
 #[allow(clippy::too_many_arguments)]
 fn attend_grouped(
     a: &Attn,
@@ -3815,10 +3832,10 @@ fn attend_grouped(
         };
         (lo, p + 1)
     };
-    // Slices of at least 512 keys, as many as keep the cores busy.
-    let longest = (0..t).map(|i| range(i).1 - range(i).0).max().unwrap_or(1);
-    let want = crate::pool::threads().div_ceil(t * nkv).max(1);
-    let slices = want.min(longest.div_ceil(512)).max(1);
+    // A query's keys in slices of at least `GROUPED_SLICE_KEYS`, at most `GROUPED_SLICES` of
+    // them: by the number of keys it reads and nothing else ([`grouped_slices`]).
+    let slices_of = |i: usize| grouped_slices(range(i).1 - range(i).0);
+    let slices = (0..t).map(slices_of).max().unwrap_or(1);
     // Per (query, kv head, slice, head of the group): running max, sum, then `d` accumulators.
     let stride = d + 2;
     let mut part = vec![0f32; t * nkv * slices * groups * stride];
@@ -3827,7 +3844,13 @@ fn attend_grouped(
         let (i, g, sl) = (task / (nkv * slices), task / slices % nkv, task % slices);
         let (lo, hi) = range(i);
         let n = hi - lo;
-        let (j0, j1) = (lo + n * sl / slices, lo + n * (sl + 1) / slices);
+        // (This query's own count: the slots past it stay empty.)
+        let own = slices_of(i);
+        let (j0, j1) = if sl < own {
+            (lo + n * sl / own, lo + n * (sl + 1) / own)
+        } else {
+            (lo, lo)
+        };
         // SAFETY: each task writes its own slots of `part`.
         let res = unsafe { std::slice::from_raw_parts_mut(pp.get().add(task * groups * stride), groups * stride) };
         if j0 == j1 {
