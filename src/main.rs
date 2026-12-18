@@ -4152,8 +4152,7 @@ fn run_mistral5(mut args: Args) -> Result<()> {
         );
         args.stream = true;
     }
-    // (A release is mapped: its MXFP4 experts are repacked in memory at the load, and a copy
-    // of the file's would be kept for nothing.)
+    // (A release is mapped: its MXFP4 experts are read where they are stored.)
     args.mmap |= args.stream || oxinfer::mistral5::is_native_dir(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     let mut model = oxinfer::mistral5::Mistral5Model::load(cfg, &files, args.quant)?;

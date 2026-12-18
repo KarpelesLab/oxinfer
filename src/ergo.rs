@@ -176,6 +176,31 @@ fn pair_table() -> &'static [[f32; 2]; 256] {
 /// exactly the values the format stores.
 #[inline]
 pub(crate) fn mxfp4_row(packed: &[u8], scales: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if packed.len() == scales.len() * 16 && out.len() == scales.len() * 32 {
+        use std::arch::aarch64::*;
+        // The same values (a small integer times a power of two is exact), 32 at a time.
+        // SAFETY: NEON is part of aarch64; the lengths were checked above.
+        unsafe {
+            let tab = vld1q_s8(KVALUES_MXFP4.as_ptr());
+            let mask = vdupq_n_u8(15);
+            for (b, &s) in scales.iter().enumerate() {
+                let d = vdupq_n_f32(e8m0_half(s));
+                let c = vld1q_u8(packed.as_ptr().add(16 * b));
+                let (lo, hi) = (vqtbl1q_s8(tab, vandq_u8(c, mask)), vqtbl1q_s8(tab, vshrq_n_u8::<4>(c)));
+                let o = out.as_mut_ptr().add(32 * b);
+                for (h, v) in [vzip1q_s8(lo, hi), vzip2q_s8(lo, hi)].into_iter().enumerate() {
+                    let (w0, w1) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
+                    let o = o.add(16 * h);
+                    vst1q_f32(o, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0))), d));
+                    vst1q_f32(o.add(4), vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(w0)), d));
+                    vst1q_f32(o.add(8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1))), d));
+                    vst1q_f32(o.add(12), vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(w1)), d));
+                }
+            }
+        }
+        return;
+    }
     let t = pair_table();
     let (ob, pb) = (out.as_chunks_mut::<32>().0, packed.as_chunks::<16>().0);
     for ((o, p), &s) in ob.iter_mut().zip(pb).zip(scales) {

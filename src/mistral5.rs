@@ -38,8 +38,8 @@
 //! weights and FP8 activations rounded at run time, FP8 KV and indexer caches and bf16 residual
 //! streams: its outputs differ from these in the low bits (see docs/mistral-5.md). The trunk's
 //! bf16 tensors already hold the FP8 values (the `qscale_weight` companions are not needed);
-//! the routed experts are MXFP4 and stay so (repacked into ggml's MXFP4 blocks, the same
-//! values).
+//! the routed experts are MXFP4 and stay so, read where the release stores them
+//! ([`ExpertsMode`]).
 //!
 //! Checkpoints: Mistral's layout (tensor names by sublayer index: a mixture's tensors sit under
 //! its mixer's index, a dense feed-forward's under its own) and llama.cpp GGUF files, whose
@@ -568,41 +568,129 @@ impl Packed<'_> {
     }
 }
 
-/// One MXFP4 matrix as bf16 into `out`: exactly its values (a code of two significant bits
-/// times a power of two).
-fn mxfp4_bf16(p: &Packed, out: &mut [u16]) {
-    let k = &crate::ggml::tables::KVALUES_MXFP4;
-    let (blocks, codes) = (out.as_chunks_mut::<32>().0, p.codes.as_chunks::<16>().0);
-    for ((o, c), &s) in blocks.iter_mut().zip(codes).zip(p.scales) {
-        let d = crate::ggml::e8m0_half(s);
-        let tab: [u16; 16] = std::array::from_fn(|i| ((k[i] as f32 * d).to_bits() >> 16) as u16);
-        for (o2, &b) in o.as_chunks_mut::<2>().0.iter_mut().zip(c) {
-            o2[0] = tab[(b & 15) as usize];
-            o2[1] = tab[(b >> 4) as usize];
+/// A release's MXFP4 matrix for the prompt passes' grouped GEMM ([`matmul_quant_grouped`],
+/// which decodes a few rows at a time beside its float products): [`Packed`] with its shape.
+/// (Short passes take [`packed_batch`], never the int8-activation decode kernels.)
+struct PackedMat<'a> {
+    p: Packed<'a>,
+    n_out: usize,
+    n_in: usize,
+}
+
+impl QMat for PackedMat<'_> {
+    fn n_out(&self) -> usize {
+        self.n_out
+    }
+    fn n_in(&self) -> usize {
+        self.n_in
+    }
+    fn bytes(&self) -> usize {
+        self.p.bytes()
+    }
+    fn dequantize_rows(&self, r0: usize, r1: usize, out: &mut [f32]) {
+        let n = self.n_in;
+        crate::ergo::mxfp4_row(&self.p.codes[r0 * n / 2..r1 * n / 2], &self.p.scales[r0 * n / 32..r1 * n / 32], out);
+    }
+    fn dequantize_block(&self, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) -> bool {
+        let n = self.n_in;
+        if !k0.is_multiple_of(32) || !k1.is_multiple_of(32) || k1 > n || k0 >= k1 {
+            return false;
         }
+        for (r, o) in (r0..r1).zip(out.chunks_exact_mut(k1 - k0)) {
+            crate::ergo::mxfp4_row(
+                &self.p.codes[(r * n + k0) / 2..(r * n + k1) / 2],
+                &self.p.scales[(r * n + k0) / 32..(r * n + k1) / 32],
+                o,
+            );
+        }
+        true
+    }
+    unsafe fn rows_t1(&self, _: &crate::quant::QAct, _: usize, _: *mut f32, _: usize, _: usize) {
+        unreachable!("experts read in place have no int8-activation kernels")
+    }
+    unsafe fn rows_tc(&self, _: &crate::quant::QAct, _: usize, _: usize, _: *mut f32, _: usize, _: usize) {
+        unreachable!("experts read in place have no int8-activation kernels")
     }
 }
 
-/// Decoded experts of one grouped matmul of [`packed_grouped`] hold at most this many bytes.
-const GROUP_BYTES: usize = 1 << 30;
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+// SAFETY: tasks write disjoint elements.
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+impl OutPtr {
+    #[inline(always)]
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
 
-/// The grouped matmul of a prompt's pass ([`matmul_grouped`]) over experts read in place:
-/// matrix `which` (0: `w1`, 1: `w2`) of expert `e` on rows `segs[e]` of `x`. The experts with
-/// rows are decoded to bf16 (the same values) a group of at most [`GROUP_BYTES`] at a time.
-fn packed_grouped(ps: &[[Packed; 2]], which: usize, segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
-    let used: Vec<usize> = (0..ps.len()).filter(|&e| segs[e].1 > 0).collect();
-    let per = (GROUP_BYTES / (n_out * n_in * 2)).max(1);
-    let mut buf = vec![0u16; per.min(used.len()) * n_out * n_in];
-    for group in used.chunks(per) {
-        {
-            let _timer = prof::start(Cat::Matmul);
-            let parts: Vec<std::sync::Mutex<&mut [u16]>> = buf.chunks_mut(n_out * n_in).map(std::sync::Mutex::new).collect();
-            crate::pool::run(group.len(), &|i| mxfp4_bf16(&ps[group[i]][which], &mut parts[i].lock().unwrap()));
+/// Rows `off[j]..off[j + 1]` of `y` (`[_, n_out]`) = those rows of `x` (`[_, n_in]`) times
+/// MXFP4 matrix `ps[j]` read in place, every matrix in one parallel region. An output is one
+/// row of a matrix times one input row, computed alone: it does not depend on the other
+/// rows, jobs or threads.
+fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
+    let _timer = prof::start(Cat::Matmul);
+    prof::add_bytes(ps.iter().map(|p| p.bytes()).sum());
+    let per = (ps.len() * n_out).div_ceil(crate::pool::threads() * 4).max(1);
+    let tasks: Vec<(usize, usize)> = (0..ps.len()).flat_map(|j| (0..n_out).step_by(per).map(move |r| (j, r))).collect();
+    let yp = OutPtr(y.as_mut_ptr());
+    crate::pool::run(tasks.len(), &|i| {
+        let (j, r0) = tasks[i];
+        let p = &ps[j];
+        #[cfg(not(target_arch = "aarch64"))]
+        let mut row = vec![0f32; n_in];
+        for r in r0..(r0 + per).min(n_out) {
+            let (codes, scales) = (
+                &p.codes[r * n_in / 2..(r + 1) * n_in / 2],
+                &p.scales[r * n_in / 32..(r + 1) * n_in / 32],
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            crate::ergo::mxfp4_row(codes, scales, &mut row);
+            for ti in off[j]..off[j + 1] {
+                let xr = &x[ti * n_in..(ti + 1) * n_in];
+                #[cfg(target_arch = "aarch64")]
+                let v = mxfp4_dot(codes, scales, xr);
+                #[cfg(not(target_arch = "aarch64"))]
+                let v = dot(&row, xr);
+                // SAFETY: element (ti, r) belongs to this task alone.
+                unsafe { *yp.get().add(ti * n_out + r) = v };
+            }
         }
-        let ws: Vec<&[u16]> = buf.chunks(n_out * n_in).take(group.len()).collect();
-        let (r0, r1) = (segs[group[0]].0, segs[group[group.len() - 1]].0 + segs[group[group.len() - 1]].1);
-        let rebased: Vec<(usize, usize)> = group.iter().map(|&e| (segs[e].0 - r0, segs[e].1)).collect();
-        matmul_grouped(&ws, &rebased, n_out, n_in, &x[r0 * n_in..r1 * n_in], &mut y[r0 * n_out..r1 * n_out]);
+    });
+}
+
+/// One MXFP4 row (two codes a byte, a scale per 32 values) times `x`, straight from the codes:
+/// per block of 32 the sum of `code * x` in four lanes, times the block's scale.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn mxfp4_dot(codes: &[u8], scales: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    assert!(codes.len() == scales.len() * 16 && x.len() == scales.len() * 32);
+    // SAFETY: NEON is part of aarch64; every load is inside the slices checked above.
+    unsafe {
+        let tab = vld1q_s8(crate::ggml::tables::KVALUES_MXFP4.as_ptr());
+        let mask = vdupq_n_u8(15);
+        let (mut acc0, mut acc1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        for (b, &s) in scales.iter().enumerate() {
+            let c = vld1q_u8(codes.as_ptr().add(16 * b));
+            // Values 0, 2, .. 30 are the low halves, 1, 3, .. 31 the high ones.
+            let (lo, hi) = (vqtbl1q_s8(tab, vandq_u8(c, mask)), vqtbl1q_s8(tab, vshrq_n_u8::<4>(c)));
+            let xp = x.as_ptr().add(32 * b);
+            let (mut s0, mut s1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            for (h, v) in [vzip1q_s8(lo, hi), vzip2q_s8(lo, hi)].into_iter().enumerate() {
+                let (w0, w1) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
+                let xq = xp.add(16 * h);
+                s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0))), vld1q_f32(xq));
+                s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_high_s16(w0)), vld1q_f32(xq.add(4)));
+                s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1))), vld1q_f32(xq.add(8)));
+                s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_high_s16(w1)), vld1q_f32(xq.add(12)));
+            }
+            let d = crate::ggml::e8m0_half(s);
+            acc0 = vfmaq_n_f32(acc0, s0, d);
+            acc1 = vfmaq_n_f32(acc1, s1, d);
+        }
+        vaddvq_f32(vaddq_f32(acc0, acc1))
     }
 }
 
@@ -640,8 +728,8 @@ impl Moe<'_> {
 pub enum ExpertsMode {
     /// Read where the file stores them, with float32 activations: in passes of 7 tokens or
     /// fewer on a kernel that decodes a row and multiplies it (`ergo::mxfp4_linear`: a
-    /// token's result does not depend on the pass it is in), in a prompt's passes decoded to
-    /// bf16 a group at a time for the grouped GEMM. Nothing is kept: the experts stay mapped,
+    /// token's result does not depend on the pass it is in), in a prompt's passes decoded a few
+    /// rows at a time inside the grouped GEMM. Nothing is kept: the experts stay mapped,
     /// a model larger than memory is streamed, and the products are the reference's to
     /// float32 rounding.
     InPlace,
@@ -1172,8 +1260,8 @@ impl<'a> Loader<'a, '_> {
             if ["", ".q8", ".q4"].iter().any(|s| self.files.has(&format!("{stacked}{s}"))) {
                 return load_lin_experts(self.files, &stacked, ne, n_out, n_in, self.quant);
             }
-            // (One tensor an expert, on the pool: a release's are repacked as they load, 50 GB
-            // of Nano's.)
+            // (One tensor an expert, on the pool: with `ExpertsMode::Repacked` a release's are
+            // repacked as they load, 50 GB of Nano's.)
             let slots: Vec<std::sync::Mutex<Option<Result<Lin<'a>>>>> = (0..ne).map(|_| std::sync::Mutex::new(None)).collect();
             crate::pool::run(ne, &|e| {
                 *slots[e].lock().unwrap() = Some(self.lin(&format!("{p}experts.{e}.{w}.weight"), n_out, n_in));
@@ -1915,25 +2003,33 @@ impl<'a> Mistral5Model<'a> {
                     rows[e].push((ti, w));
                 }
             }
-            let _timer = prof::start(Cat::Matmul);
-            let (mut xs, mut a, mut o) = (Vec::new(), Vec::new(), Vec::new());
-            for (e, rs) in rows.iter().enumerate().filter(|(_, rs)| !rs.is_empty()) {
-                let (n, pk) = (rs.len(), &m.packed[e]);
-                xs.clear();
-                for &(ti, _) in rs {
+            // Job `j`: expert `used[j]` on rows `off[j]..off[j + 1]` of the gathered inputs.
+            let used: Vec<usize> = (0..ne).filter(|&e| !rows[e].is_empty()).collect();
+            let mut off = vec![0usize];
+            let mut xs = Vec::new();
+            for &e in &used {
+                for &(ti, _) in &rows[e] {
                     xs.extend_from_slice(&lat[ti * l..(ti + 1) * l]);
                 }
-                a.resize(n * f, 0f32);
-                crate::ergo::mxfp4_linear(pk[0].codes, pk[0].scales, f, l, &xs, n, &mut a);
-                for_chunks(&mut a, f, n > 1, |_, r| act(r, c.clamp));
-                if let Some(k) = hook.filter(|k| k.edits(Target::Expert(e))) {
-                    let src: Vec<usize> = rs.iter().map(|r| r.0).collect();
-                    k.apply_rows(Target::Expert(e), &mut a, f, &src);
+                off.push(off[off.len() - 1] + rows[e].len());
+            }
+            let n = off[used.len()];
+            let w = |which: usize| -> Vec<Packed> { used.iter().map(|&e| m.packed[e][which]).collect() };
+            let mut a = vec![0f32; n * f];
+            packed_batch(&w(0), &off, f, l, &xs, &mut a);
+            let clamp = c.clamp;
+            for_chunks(&mut a, f, true, |_, r| act(r, clamp));
+            if let Some(k) = hook {
+                for (j, &e) in used.iter().enumerate().filter(|(_, e)| k.edits(Target::Expert(**e))) {
+                    let src: Vec<usize> = rows[e].iter().map(|r| r.0).collect();
+                    k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
                 }
-                o.resize(n * l, 0f32);
-                crate::ergo::mxfp4_linear(pk[1].codes, pk[1].scales, l, f, &a, n, &mut o);
-                for (i, &(ti, w)) in rs.iter().enumerate() {
-                    axpy(&mut y[ti * l..(ti + 1) * l], w, &o[i * l..(i + 1) * l]);
+            }
+            let mut o = vec![0f32; n * l];
+            packed_batch(&w(1), &off, l, f, &a, &mut o);
+            for (j, &e) in used.iter().enumerate() {
+                for (i, &(ti, w)) in rows[e].iter().enumerate() {
+                    axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
                 }
             }
         } else if t <= decode_max_tokens() {
@@ -1994,13 +2090,14 @@ impl<'a> Mistral5Model<'a> {
                     row.copy_from_slice(&lat[src[i] * l..(src[i] + 1) * l]);
                 }
             });
-            // (A release's experts read in place: decoded to bf16 a group at a time.)
+            // (A release's experts read in place: decoded beside the products.)
             let grouped = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {
                 if m.packed.is_empty() {
                     let ws: Vec<&Lin> = [&m.w1, &m.w2][which].iter().collect();
                     linear_grouped(&ws, &segs, n_out, n_in, x, y);
                 } else {
-                    packed_grouped(&m.packed, which, &segs, n_out, n_in, x, y);
+                    let ms: Vec<PackedMat> = m.packed.iter().map(|p| PackedMat { p: p[which], n_out, n_in }).collect();
+                    matmul_quant_grouped(&ms.iter().collect::<Vec<_>>(), &segs, x, y);
                 }
             };
             let mut a = vec![0f32; rows * f];
@@ -2851,6 +2948,54 @@ pub(crate) mod tests {
                 assert!(logits.iter().all(|x| x.is_finite()));
             }
             std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The short passes' kernel over experts read in place ([`packed_batch`]): each output is
+    /// its matrix row (the values the codes and scales store) times its input row, the same
+    /// bits whatever the other jobs and rows of the call.
+    #[test]
+    fn packed_rows() {
+        let mut seed = 9u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as u32
+        };
+        let (n_out, n_in) = (21, 96);
+        let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..3)
+            .map(|_| {
+                (
+                    (0..n_out * n_in / 2).map(|_| next() as u8).collect(),
+                    (0..n_out * n_in / 32).map(|_| 120 + (next() % 12) as u8).collect(),
+                )
+            })
+            .collect();
+        let ps: Vec<Packed> = mats.iter().map(|(c, s)| Packed { codes: c, scales: s }).collect();
+        // Jobs of 2, 1 and 3 input rows.
+        let off = [0usize, 2, 3, 6];
+        let x: Vec<f32> = (0..6 * n_in).map(|_| next() as f32 / (1u32 << 23) as f32 - 1.0).collect();
+        let mut y = vec![0f32; 6 * n_out];
+        packed_batch(&ps, &off, n_out, n_in, &x, &mut y);
+        let mut w = vec![0f32; n_out * n_in];
+        for (j, p) in ps.iter().enumerate() {
+            crate::ergo::mxfp4_row(p.codes, p.scales, &mut w);
+            for ti in off[j]..off[j + 1] {
+                let xr = &x[ti * n_in..(ti + 1) * n_in];
+                for r in 0..n_out {
+                    let (want, scale) = w[r * n_in..(r + 1) * n_in].iter().zip(xr).fold((0f64, 0f64), |(a, m), (w, x)| {
+                        (a + (*w as f64) * (*x as f64), m + (w * x).abs() as f64)
+                    });
+                    let got = y[ti * n_out + r] as f64;
+                    assert!(
+                        (got - want).abs() <= 1e-5 * scale.max(1e-30),
+                        "job {j} row {r} token {ti}: {got} for {want}"
+                    );
+                }
+                // Alone, the same bits.
+                let mut one = vec![0f32; n_out];
+                packed_batch(&ps[j..j + 1], &[0, 1], n_out, n_in, xr, &mut one);
+                assert!(one == y[ti * n_out..(ti + 1) * n_out], "job {j} token {ti} alone");
+            }
         }
     }
 

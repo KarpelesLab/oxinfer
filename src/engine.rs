@@ -3022,8 +3022,7 @@ impl Engine {
             m => m.clone(),
         };
         // (Amazon Ergo's experts are read in place, never copied: always mapped. So is a
-        // Mistral 5 release: its MXFP4 experts are repacked in memory at the load, and a copy
-        // of the file's would be 50 GB of Nano's kept for nothing.)
+        // Mistral 5 release, whose MXFP4 experts are read in place too.)
         let mmap = opts.mmap
             || stream.is_some()
             || too_big
