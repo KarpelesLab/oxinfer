@@ -173,8 +173,9 @@ When a language model is loaded for a GPU, a fixed sentence (`The capital of Fra
 and the capital of Italy is`: 13 tokens with Qwen's tokenizer) is run through it twice, on the
 device and on the CPU: the prompt as one pass, its last two tokens as decode steps. The three
 next-token distributions are compared (Kullback-Leibler divergence of the device's from the
-CPU's, in nats). Above 0.25 nats, or with a value that is not a number, the device is taken out
-of use for the whole process: every model computes on the CPU from then on, the reason is
+CPU's, in nats). Above 0.25 nats (as the logits are, or brought to one spread where they are
+flat: [a flat distribution](#a-flat-distribution), below), or with a value that is not a
+number, the device is taken out of use for the whole process: every model computes on the CPU from then on, the reason is
 printed as a `WARNING` line and kept (`GET /health` answers `"degraded": true` with it under
 `"warnings"`, the Status view shows it, `oxi_warnings` returns it), and the model's device reads
 `cpu (metal failed its self-check)` in `GET /api/web/activity` (the Status view) and in what
@@ -261,6 +262,88 @@ Cost: 0.58 s on Qwen4-35B-A3B on the M3 Ultra, of which about 0.2 s is the first
 start-up that the first prompt would have paid anyway (that prompt's 96 tokens then take 0.15 s
 in place of 0.35 s). It runs by default on Metal and on CUDA (below); on Vulkan it runs when
 asked for.
+
+#### A flat distribution
+
+The divergence in nats says how far apart two distributions are, and two flat ones are never
+far apart: sets of logits that have nothing to do with each other are about their variance
+apart, so from a spread (the standard deviation of the logits over the vocabulary) of half a
+logit down, any device passed. It was seen: a GPU that ran Qwen3.5's delta rule on more
+threads than it takes gave the tiny model logits 0.85 to 1.3 from the CPU's at 0.04 to 0.07
+nats ([Threads a threadgroup](#threads-a-threadgroup)). The tiny Qwen3.5 and Qwen4 of the
+tests (spreads of 0.22 to 0.32) were 0.37 to 0.67 nats from a device whose passes return
+other values, not far above the tolerance, and the same kind of model with its output
+projection a hundred times smaller was 0.007 from it: kept.
+
+Since December 19 the comparison is made a second time where the CPU's logits are flatter
+than a spread of 1: both sets are multiplied by the one factor that brings the CPU's to a
+spread of 1, and the divergence is taken again. Both figures are held to 0.25 nats. At a
+spread of 1, logits that have nothing to do with each other are 0.9 to 1.0 nats apart and a
+device that returns one value for every token 0.5, whatever the model's own spread; rounding
+that moves every logit by a seventh of the spread is 0.01. Logits that are one value up to
+rounding (a spread under a thousandth of their size) are not scaled. A model whose logits
+are spread by 1 or more is compared as before, once: the second figure is then the first,
+and what was measured of sound devices stands. The warning says which criterion failed, and
+so does `oxinfer doctor` (which prints each position's spread).
+
+On an RTX 5080, the tiny models as bf16 / `q8` / `q4` (`tests/cuda_check_margins.rs`,
+`tests/cuda_products_check.rs`, `tests/cuda_streamed_check.rs`; a sound device at the load
+and in the doctor's passes, then the injected fault, nats as the logits are and at a spread
+of 1):
+
+| tiny model | spread | sound, at most | wrong device, at least | wrong, at a spread of 1 |
+|---|---|---|---|---|
+| Qwen3.5 dense | 0.22 to 0.32 | 0.0002 (0.0031 at a spread of 1) | 0.41 | 5.5 |
+| Qwen3.5 MoE | 0.22 to 0.32 | 0.00005 (0.0010) | 0.37 | 5.4 |
+| Qwen4 | 0.22 to 0.32 | 0.0000 | 0.64 | 5.0 |
+| Qwen3, Llama | 2.4 to 3.3 | 0.00002 | 4.8 | the same |
+| Gemma | 2.4 to 3.3 | 0.0000 | 10.1 | the same |
+| Inkling-2 | about 1 | 0.0083 (`q4`, the doctor's long prompt) | 4.0 | 4.0 |
+| MiniCPM | about 1 | 0.0007 | 5.2 | 5.4 |
+| the families compared by their prompt products (Mistral 5, Mistral Large 4, GLM-5.3 and Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and V4.1) | 1 and more | 0.0000 | 1.08 (Kimi), 4.6 to 17.2 | the same |
+| Qwen3 with its output projection and embeddings a hundredth of their size (a flat model made for the test) | about 0.03 | 0.0000 | **0.007 at most: passed by the first criterion at every position** | 5.4: caught |
+| Qwen3.5 streamed, by its prompt products | 0.2 to 0.3 | 0.0000 | **0.05: passed by the first** | 0.88: caught |
+| Gemma (the flat tiny one) streamed, by its prompt products | under 1 | 0.0000 | **0.01: passed by the first** | 0.79: caught |
+
+On real weights the least spread at the positions the check reads is 0.88 (Orpheus 3B) to
+3.0 (CellGemma E4B), so the second criterion is the first there, and a sound device's
+figures are the ones measured before (the table above and those under [On CUDA](#on-cuda)).
+Not run on Metal: the criterion is the comparison's, the same code for every backend, and it
+can only add a failure where the first found none; the Metal tests' sound figures (logits
+within 0.007 of the CPU's on a tiny Qwen3.5 of spread 0.24: 0.0005 nats at a spread of 1)
+are far inside it.
+
+**What it does not find.** A fault that leaves the distribution where it was. The sharp
+tiny Gemma has one token 9 logits above the others whatever its layers compute: with the
+products of its streamed prompt pass wrong and its other logits up to 7.3 from the CPU's,
+its distribution is 0.00004 nats from the CPU's by either criterion. A criterion that read
+the unlikely tokens' logits would find it, and would also blame the sound devices whose
+logits differ there (Inkling-2 on Metal: up to 3 on tokens of no weight).
+
+#### The CPU's own rounding
+
+The reference is the CPU as a reply computes. On quantized weights (`--quant q8` / `q4`, a
+GGUF file) the CPU's decode kernels round each activation to one int8 plane; a device's
+float products of the same weights do not. On most models that is inside the tolerance (the
+tables). On CellGemma E4B loaded as `--quant q8` on a DGX Spark it is not: one step after
+`<bos>` and one more token, the CPU's default step is 0.50 nats from the CUDA device's
+(`q4`: 0.31), and 0.00001 and 0.00000 from it with the CPU's activations in two planes and
+three (`OXINFER_ACT_PLANES`). The load took a sound device out of use every time, and
+`oxinfer doctor`, which did not run that step, read "agrees".
+
+Since December 19 a position that differs from the CPU as a reply computes is compared with
+the CPU's exact products (activations in three planes, exact prompt products) before the
+device is blamed; the device goes out of use when it is beyond the tolerance of both. A
+device that computes something else is nats from either (the injected fault on that model:
+29.2 and 34.2). The load says so, and the doctor's report has the load's own steps as a
+third block on CUDA:
+
+```
+[device self-check: 1 position compared with the CPU's exact products: its decode kernels' one-plane rounding of the activations alone is 0.50 nats from the device on this model]
+```
+
+That the CPU's default step on that model is half a nat from its own exact products at that
+position is the CPU's precision in `q8`, not the check's matter, and is left as found.
 
 #### Every family on Metal (December 18)
 
@@ -549,6 +632,33 @@ with the check than without. With the fault injected and the check off, Llama-3.
 text that is not language; with the check on, the reply is the CPU's (Qwen3.8-27B: 5.3 s for
 the run in place of 3.9 s).
 
+Measured again December 19 on the DGX Spark with both criteria and the formats a checkpoint
+is quantized to at its load (`--quant q8` / `q4`), which the table above does not have: the
+load's check on a sound device and with the fault injected, and the doctor's report (9 to 11
+positions: the short prompt, the long one, the load's steps):
+
+| Model | format | least spread of the logits | sound device at the load, nats | the doctor's largest | wrong device (`OXINFER_CUDA_WRONG=1`) |
+|---|---|---|---|---|---|
+| Llama-3.2-1B | Q4_K_M | 1.20 | 0.00073 | 0.00073 | 16.05 |
+| Orpheus 3B | Q4_K_M | 0.88 | 0.00080 | 0.00096 | 12.07 (15.81 at a spread of 1) |
+| MiniCPM5-15B-A2.5B | Q4_K_M | 1.67 | 0.00589 | 0.00589 | 23.47 |
+| MiniCPM5-15B-A2.5B safetensors | bf16 | 1.63 | 0.00000 | 0.00056 | 22.32 |
+| | `q8` | 1.63 | 0.01093 | 0.01093 | 22.26 |
+| | `q4` | 1.72 | 0.01880 | 0.01880 | 22.59 |
+| CellGemma E4B safetensors | bf16 | 3.00 | 0.00000 | 0.00002 | 26.80 |
+| | `q8` | 2.64 | 0.00018 against the CPU's exact products (**0.50 against its default ones**) | 0.048 | 29.17 |
+| | `q4` | 2.58 | 0.00056 (**0.31**) | 0.035 | 34.18 |
+| Qwen3.8-27B | UD-Q4_K_M | 2.31 | 0.00016 | 0.0032 | 31.06 |
+| | UD-Q3_K_XL | 2.32 | 0.00017 | 0.0097 | 30.78 |
+
+Every spread but one is above 1, where the second criterion is the first; Orpheus's 0.88
+makes its figures 1.3 times larger at a spread of 1. The two CellGemma rows in bold are the
+false alarm the check raised until that day and what it compares now
+([The CPU's own rounding](#the-cpus-own-rounding)). With it, a sound device is at most
+0.019 nats from the CPU at a load (MiniCPM5 as `q4`) and 0.048 in the doctor's passes, and
+the injected fault at least 12: the tolerance is 13 times the first and a forty-eighth of
+the second.
+
 Where the check is left out on CUDA, so that it cannot take or wait for memory that requests
 are entitled to, and cannot blame a device for something else:
 
@@ -557,14 +667,49 @@ are entitled to, and cannot blame a device for something else:
   would free idle sessions' copies, wait for running requests' (`--plan-room-wait`) or use up
   the model's one wait before any request came. The model's requests then take the room as
   they did before, unchecked;
-- the weights are streamed from storage (`--stream`): the check's passes read weights of
-  their own from storage and push a conversation's out of the page cache.
-  `OXINFER_GPU_CHECK_STREAMED=1` runs it all the same, whatever its pass takes. Measured on
-  Mistral 5 Flash (258 GB on a DGX Spark of 121 GB, one prompt pass of 32 tokens): 0.00000
-  nats in 6.9 and 12.7 s, the injected fault caught at 13.96 nats, and a whole 24-token run
-  in 27.4 and 41.2 s where it takes 13.3 and 13.8 s without the check
-  ([Mistral 5](mistral-5.md#flash)): off by default. Other streamed families were not
-  measured;
+- the weights are streamed from storage (`--stream`, or a checkpoint too large for the
+  machine's memory): the check's passes read weights of their own from storage and push a
+  conversation's out of the page cache. `OXINFER_GPU_CHECK_STREAMED=1` runs it all the
+  same, whatever its pass takes. Off by default for every family, by what it costs (the
+  table below).
+
+  A streamed checkpoint has no decode plan on CUDA, whatever its family: its steps are the
+  host's, and the device takes the matrix products of its prompt passes from 32 tokens on.
+  What there is to check is therefore one prompt pass of 32 tokens, on the device and on the
+  CPU, as for the families without a decode plan. Until December 19 the switch ran the
+  decode steps of a streamed Qwen, Llama, Gemma or MiniCPM and compared nothing ("the device
+  ran none of this model's steps"), and the command-line runs that decode with the MTP layer
+  (a streamed Qwen3.5 / 3.8 by default) or a DSpark draft ran no check and said nothing;
+  both run that pass now. It matters: with the fault injected and the check left out, each
+  of the five models below answers a prompt of 194 to 271 tokens with text that is not language
+  (`**2.** **,** **,** **, and**`, `kz ！  lbugpwdpdpdp`); with the switch the fault is
+  caught at the load and the reply is the CPU's.
+
+  Measured December 19 on a DGX Spark, each checkpoint forced to stream (`--stream`; all of
+  them fit its memory, so their files stayed in the page cache, which is the cheapest case
+  a streamed check has), whole `oxinfer --stream -p "Name three colors." --max-tokens 16
+  --temp 0 --prompt-cache none` runs, three each:
+
+  | Model | whole run, check left out | with `OXINFER_GPU_CHECK_STREAMED=1` | more | the check's own time (device, CPU) | sound, nats | wrong device |
+  |---|---|---|---|---|---|---|
+  | Llama-3.2-1B Q4_K_M | 1.13-1.16 s | 1.27-1.31 s | 12% | 0.15 s (0.07-0.08, 0.06) | 0.00000 | 11.57 |
+  | MiniCPM5-15B-A2.5B Q4_K_M | 2.33-2.37 s | 2.88-2.99 s | 25% | 1.20-1.25 s (0.33, 0.31) | 0.00000 | 10.69 |
+  | MiniCPM5-15B-A2.5B safetensors (bf16) | 6.00-6.25 s | 8.77-8.86 s | 44% | 3.50-3.58 s (3.09-3.15, 0.29) | 0.00000 | 14.58 |
+  | CellGemma E4B safetensors (bf16) | 2.46-2.48 s | 3.37-3.44 s | 38% | 0.97-1.01 s (0.62-0.66, 0.23-0.24) | 0.00000 | 52.28 |
+  | Qwen3.8-27B UD-Q4_K_M (MTP decoding) | 4.26-4.48 s | 6.77-6.92 s | 57% | 3.02-3.09 s (1.48-1.54, 1.23-1.25) | 0.00000 | 13.42 |
+  | Mistral 5 Flash (258 GB on the 121 GB machine, read from storage; December 18) | 13.3, 13.8 s | 27.4, 41.2 s | 2 to 3 times | 6.9, 12.7 s | 0.00000 | 13.96 |
+
+  One model of five is inside the 10 to 15% a check may cost to run unasked, and it is the
+  one nobody streams (0.8 GB); the others cost 25 to 57% of a short run with their files in
+  memory, and a checkpoint that is streamed because it does not fit reads every layer from
+  storage twice for it ([Mistral 5](mistral-5.md#flash)). So the switch stays a switch, for
+  the Qwen and Llama path, Gemma, MiniCPM and Mistral 5 as measured, and for the other
+  families that stream (Mistral Large 4, DeepSeek V4 / V4.1, Kimi, Ripple, Raon, LongCat,
+  GLM-5.3, Inkling-2), **which were not measured**: no checkpoint of theirs was on the
+  machine but GLM-5.3-Flash and DeepSeek V4.1 Flash, 169 and 217 GB that its running server
+  holds or that were not this work's to read through, and Raon-1 nano came down the line at
+  1 MB/s. The decode steps alone, which is what the switch ran for the first four before,
+  cost 0 to 4% and compare nothing;
 - the device ran none of the check's steps (a layer kind without a kernel, `--gpu-decode
   off`, no room for the plan), or, for a family without a decode plan, no product of a prompt
   pass of up to 128 tokens (matrices the card has no kernel for: widths that are not
@@ -579,7 +724,7 @@ passes on the device are then unchecked:
 
 ```
 [device self-check: left out, 0.9 GiB free on the device where its steps may take 3.9]
-[device self-check: left out, the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it)]
+[device self-check: left out, the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it): the products of its prompt passes on the device are unchecked]
 [device self-check: nothing compared, the device ran none of this model's steps (no decode plan for it, or no room for one now)]
 [device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it, and a prompt pass of up to 128 tokens sent it no product: no room on it now, or matrices it has no kernel for): its passes on the device, if longer prompts have any, are unchecked]
 [device self-check: left out, the device check does not run Unlimited-OCR (its prompts are pages, not text): the products its passes send to the device are unchecked]
@@ -590,7 +735,9 @@ in `GET /api/web/activity` carries the same reason as `device_check` beside `dev
 December 19; absent when the check compared the device with the CPU, `off
 (OXINFER_GPU_CHECK)` when it was switched off), so that a model whose passes on the device
 are unchecked says so where its device is read (`tests/cuda_products_check.rs` asserts it
-for a tiny Mistral 5 loaded streamed).
+for a tiny Mistral 5 loaded streamed, `tests/cuda_streamed_check.rs` for a tiny Qwen3,
+Llama, Qwen3.5, Gemma and MiniCPM in bf16, `q8` and `q4`, with what the switch then
+compares and catches).
 
 **On a full card (December 18).** The RTX 5080 (16 GB, 1.9 to 2.4 GB of it another
 program's), Qwen3.5-4B Q4_K_M (2.7 GB of weights, 3.1 GB of the card once a request has run),
@@ -670,8 +817,12 @@ of 32; on CUDA: the card's name, compute capability, multiprocessors, the driver
 version, total and free memory, whether it is the machine's or the card's own, and which decode
 paths are on), the tensors of a GGUF file the loader does not read, the model, then the device
 against the CPU position by position: a short prompt with
-four decode steps, and a 611-token prompt (the prefill kernels) with two. It exits with an error
-when a position differs by more than the tolerance. Nothing of the user's is in the report but
+four decode steps, a 611-token prompt (the prefill kernels) with two, and on CUDA the load's
+own check (the sentence's first tokens as decode steps from an empty session). It applies the
+load's criteria (0.25 nats as the logits are and, where they are flat, brought to a spread of
+1; a position beyond it is compared with the CPU's exact products before it counts), prints
+each position's spread, says which criterion a position failed, and exits with an error when
+one did. Nothing of the user's is in the report but
 the model's path. 3.7 s after the load for Qwen4-35B-A3B on the M3 Ultra (0.7 s and 3.0 s).
 
 ```
@@ -686,23 +837,37 @@ short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.67 s
 verdict: the device agrees with the CPU within rounding on every pass
 ```
 
+(The Mac's report as it read before December 19: its rows now end `, logits' spread 2.46:
+ok` as the CUDA ones below, and a `criteria:` line precedes the verdict. Not run again on
+the Mac.)
+
 On CUDA (RTX 5080, Llama-3.2-1B Q4_K_M: 0.16 s and 0.26 s after the load, though the first
 report on the machine took 17 s in all and the next ones 1 s, which was not looked into; DGX
 Spark, Qwen3.8-27B UD-Q4_K_M: 2.8 s and 9.3 s, at most 0.0032 nats; Gemma 4 26B-A4B Q4_0: 2.2
 s and 4.5 s, at most 0.145):
 
 ```
-GPU backend: cuda (sm_120)
-  device: NVIDIA GeForce RTX 5080; compute capability 12.0, 84 multiprocessors; driver's CUDA version 13.2
-  memory: 15.5 GiB, 13.3 GiB free now (the card's own: weights, caches and states are copied to it); host memory by copies
+GPU backend: cuda (sm_121)
+  device: NVIDIA GB10; compute capability 12.1, 48 multiprocessors; driver's CUDA version 13.0
+  memory: 121.7 GiB, 39.9 GiB free now (shared with the host: the kernels read the host's weights and states in place); pageable host memory through the host's page tables
   decode: graphs on; int8 matvecs on (experts on), swept over a step's tokens on
-short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.16 s
-  prompt position    8: likeliest token    6864 (device)    6864 (CPU), 0.00063 nats apart, largest logit difference 0.231: ok
-  step   position   10: likeliest token   10057 (device)   10057 (CPU), 0.00450 nats apart, largest logit difference 0.327: ok
-long prompt: 611 tokens, the last 2 as decode steps, device then CPU in 0.26 s
-  prompt position  608: likeliest token   15704 (device)   15704 (CPU), 0.00002 nats apart, largest logit difference 0.177: ok
+short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.29 s
+  prompt  position    8: likeliest token    6864 (device)    6864 (CPU), 0.00017 nats apart, largest logit difference 0.201, logits' spread 2.46: ok
+  step    position   10: likeliest token   10057 (device)   10057 (CPU), 0.00056 nats apart, largest logit difference 0.230, logits' spread 2.27: ok
+long prompt: 611 tokens, the last 2 as decode steps, device then CPU in 0.53 s
+  prompt  position  608: likeliest token   15704 (device)   15704 (CPU), 0.00002 nats apart, largest logit difference 0.185, logits' spread 2.39: ok
+the load's check: the first 3 tokens as decode steps from an empty session, device then CPU in 0.04 s
+  step    position    0: likeliest token   16309 (device)   16309 (CPU), 0.00035 nats apart, largest logit difference 0.159, logits' spread 1.20: ok
+  step    position    1: likeliest token     315 (device)     315 (CPU), 0.00073 nats apart, largest logit difference 0.331, logits' spread 2.40: ok
+criteria: at most 0.25 nats between the two next-token distributions, as they are and, for logits flatter than that, brought to a spread of 1; a position beyond it is compared with the CPU's exact products before it counts (the load's check applies the same)
 verdict: the device agrees with the CPU within rounding on every pass
 ```
+
+(Llama-3.2-1B Q4_K_M on a DGX Spark, December 19; some rows left out.) A position that fails
+reads `DIFFERENT (the next-token distribution)` or, on a distribution too flat for that
+figure, gives both figures (`0.00680 nats apart` and `5.42 nats at a spread of 1` on the
+flat model of the tests) and `DIFFERENT (the logits brought to a spread of 1 (a distribution
+too flat for its divergence to tell))`; the verdict names the criteria that failed.
 
 A model whose passes the device does not run (no room, no kernel) gets "the device ran none of
 this model's passes" in place of a comparison of the CPU with itself. For a model that is
@@ -1035,6 +1200,59 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_WRONG=1` | every pass on the device hands back wrong values (hidden states and logits reversed and four times too large, a chain's tokens changed) |
 | `OXINFER_METAL_PIPES=1` | prints each kernel's thread limits as its pipeline is made |
 | `OXINFER_GPU_PLAN_DEBUG=1` | prints why a pass was not taken by the device, and a failed buffer's error |
+
+### A reply that went by the thread count
+
+A reply should be the request's and the model's, not the machine's: the same bits with 4
+threads as with 32. The kernels are written for that (a row of a product does not depend on
+the rows computed beside it, a query's attention not on the other queries), and
+`tests/thread_count_bits.rs` now holds every language-model family to it: the tiny model of
+each of the 20 (Inkling-2 in two shapes, Qwen3.5 dense and MoE, Qwen4, Qwen3, Llama, Gemma,
+MiniCPM, Nemotron, Mistral 5, Mistral Large 4, GLM-5.3 and its Flash, LongCat, Kimi, Ripple,
+Raon, DeepSeek V4 and V4.1) as bf16, `q8` and `q4`, on the CPU with pools of 1, 2, 3, 5, 8,
+16 and 33 threads, prompts of 530 and 700 tokens and a greedy reply of 6 tokens with its
+log-probabilities: 58 runs, the same bits (x86-64, AVX-512; aarch64, a DGX Spark).
+
+What was found, December 19, each of the same kind: a sum split into as many parts as the
+pool had threads, the parts added in their order, so that the number of parts was in the
+result's last bits.
+
+| Where | What went by the thread count | Now |
+|---|---|---|
+| Inkling-2, CPU attention of a few queries past 512 positions (`attend_grouped`: decode steps, short passes) | the keys of a query were read in `threads / (queries x key heads)` slices, at most one per 512 keys, and the slices' partial softmaxes summed: a step's last bits, and now and then a token | one slice per 512 keys the query reads, at most 32, whatever the pool and the other queries |
+| Whisper, cross attention | `2 x threads / (queries x heads)` chunks of the audio positions: a transcript's log-probabilities, by `--threads` and by how many hypotheses decoded together | chunks of 256 positions (6 for 30 s) |
+| Stable Diffusion's group normalization (`sd::ops::GroupNorm`: the UNet and the VAE) | four chunks of pixels per thread for the per-group sums: an image's last bits | chunks of 256 pixels |
+| The `hybrid` and `fast` prompt kernels on a CPU with SME (Apple M4 and later) | the row blocks of a product go to two kernels that round differently (SME, and the int8 GEMM on NEON), by the blocks' numbers, and the blocks' sizes came from the thread count: which rows took which rounding | where the two share a product, blocks laid out as for 16 threads |
+
+With the old slicing the test's six Inkling-2 runs differ from 3 threads on (the replies'
+tokens happen to be the same there, their log-probabilities are not). The cost of the new one
+is not measurable: the tiny wide Inkling-2 on a loaded 32-core Threadripper, ms per decode
+step at 600 / 2000 / 6000 positions of context, before and after: 2.14 / 10.66 / 58.56 and
+2.29 / 9.22 / 65.65 with 4 threads, 2.90 / 5.17 / 23.73 and 2.92 / 5.35 / 21.24 with 16, 2.78
+/ 4.95 / 15.64 and 2.74 / 5.07 / 15.32 with 32 (each the best of three; the two runs are
+minutes apart on a machine doing other work). Whisper's and the group norm's have unit tests
+(1 to 40 threads; 1, 2 and 5 queries), not timings: the work is the same, in chunks of a
+fixed size. **The SME change was not run**: no machine with SME was at hand (the Mac Studio
+is an M3 Ultra); it compiles for `aarch64-apple-darwin`, and on such a Mac the blocks are a
+quarter smaller than with 12 threads and a ninth larger than with 18.
+
+Looked at and left as they are, because their parts are whole rows, tokens or elements, each
+computed by one thread whatever the split: the attention of every other family (shared
+heads, blocked, per head), the matmuls' row blocks and token tiles in every format outside
+the hybrid case above, the grouped products of the routed experts, DeepSeek V4's indexer,
+the MoE batching, the adapters' training (fixed parts since it was written), the image and
+audio models' elementwise passes, the voice isolator's scan, the tokenizer and the readers.
+
+Found by that test on the way, and not a matter of threads: **a float32 checkpoint with a
+tied embedding table, loaded as `q8` or `q4`, embedded its tokens with freed memory.** A
+float32 or float16 tensor is read through a bf16 copy, which the loader frees once the matrix
+is quantized; Gemma's embedding table is the LM head's tensor and went on reading the copy.
+The tiny Gemma gave logits of one value on most loads and other logits on others, by what the
+process had allocated before, on the CPU as on a GPU. The released Gemma checkpoints are
+bf16 and were not affected; a float32 fine-tune loaded with `--quant q8` was. A copy that a
+table keeps, or that is handed out twice, is no longer freed
+(`tests/float_checkpoint_quant.rs`: six loads of each format in a row, the same bits, the
+exact head's token).
 
 ## CUDA
 

@@ -705,6 +705,14 @@ use, taken here as RAM - 4 GB (macOS and the rest). With `q8`:
 A 16 GB Mac can still run UD-IQ3_XXS memory-mapped (`--mmap`): the weights are then page cache
 that macOS may drop and read again, slower but working.
 
+**The same bits with any number of threads (December 19).** Past 512 positions the CPU
+attention of a decode step reads a query's keys in slices and sums the slices' partial
+softmaxes. There were as many slices as kept the pool's threads busy, so a step's last bits,
+and now and then a reply's token, went by `--threads` and by the machine. There is now one
+slice per 512 keys the query reads (at most 32), whatever the pool: the same bits with 1 to
+33 threads in bf16, `q8` and `q4`, at no measurable cost
+([platforms](platforms.md#a-reply-that-went-by-the-thread-count)).
+
 ## On the GPU
 
 With the Metal backend (the default on Apple Silicon), every pass runs on the GPU
