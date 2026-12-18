@@ -363,6 +363,10 @@ pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::ti
     let ran = device_work();
     let mut dev = model.new_session();
     let mut cpu = None;
+    // (A second session of the CPU's, on its exact products: from the first position that
+    // differs on.)
+    let mut exact: Option<M::Sess> = None;
+    BY_EXACT.with(|b| b.set((0, 0.0)));
     let mut out = Vec::with_capacity(ids.len());
     let mut since = None;
     for (i, &t) in ids.iter().enumerate() {
@@ -379,11 +383,69 @@ pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::ti
             model.logits(&hs[hs.len() - h..], 1)
         });
         out.push(diff("step", i, &d, &c));
+        if !out[i].ok() || exact.is_some() {
+            // Against the CPU's exact products before the device is blamed ([`exactly`]).
+            let e = exactly(|| {
+                crate::gpu::on_cpu(|| {
+                    let fed = exact.is_some();
+                    let sess = exact.get_or_insert_with(|| model.new_session());
+                    let mut hs = Vec::new();
+                    for &t in if fed { &ids[i..=i] } else { &ids[..=i] } {
+                        hs = model.forward_hidden_mm(sess, &[t], &[]);
+                    }
+                    model.logits(&hs[hs.len() - h..], 1)
+                })
+            });
+            let row = diff("step", i, &d, &e);
+            if row.ok() && !out[i].ok() {
+                note_exact(out[i].kl.max(out[i].scaled));
+                out[i] = row;
+            }
+        }
         if !out[i].ok() || since.elapsed() > budget {
             break;
         }
     }
     out
+}
+
+/// `f` with the calling thread's CPU kernels on their exact products: the activations of
+/// the decode kernels' int8 products in [`crate::quant::MAX_PLANES`] planes (a float's
+/// bits) and a prompt pass's products exact ([`crate::kernels::exact_prefill_here`]).
+///
+/// The second reference of a comparison. The first is the CPU as a reply computes: on
+/// quantized weights its decode kernels round each activation to one int8 plane, which a
+/// device's float products of the same weights do not, and on some models that rounding
+/// alone is more than the tolerance. CellGemma E4B as `--quant q8` on a DGX Spark, one
+/// step after `<bos>` and one more token: the CPU's default step is 0.50 nats from the
+/// CUDA device's (`q4`: 0.31), its exact one 0.00000, and the sound device was taken out of
+/// use at every load. A position that fails against the first reference is therefore
+/// compared with this one, and the device is blamed when it is beyond the tolerance of
+/// both: a device that computes something else is nats from either (the injected fault: 29
+/// and 34 on that model).
+fn exactly<R>(f: impl FnOnce() -> R) -> R {
+    let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(crate::quant::MAX_PLANES));
+    crate::kernels::exact_prefill_here(f)
+}
+
+thread_local! {
+    /// Positions of this thread's last comparison that agreed with the CPU's exact products
+    /// and not with its default ones ([`exactly`]), and the largest divergence the default
+    /// ones gave there.
+    static BY_EXACT: std::cell::Cell<(usize, f64)> = const { std::cell::Cell::new((0, 0.0)) };
+}
+
+fn note_exact(was: f64) {
+    BY_EXACT.with(|b| b.set((b.get().0 + 1, b.get().1.max(was))));
+}
+
+/// Tests and reports: how many positions of this thread's last comparison were within the
+/// tolerance of the CPU's exact products and beyond it of the CPU's default ones (its own
+/// one-plane rounding of the activations, which is not the device's fault), and the largest
+/// divergence the default ones gave there.
+#[doc(hidden)]
+pub fn last_by_exact() -> (usize, f64) {
+    BY_EXACT.with(|b| b.get())
 }
 
 /// The passes of a reply that [`compare`] adds, on Metal, to a prompt pass and one-token
@@ -536,6 +598,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
     // compared as it ran.)
     let work = || if by_products(model) { product_work() } else { device_work() };
     let ran = work();
+    BY_EXACT.with(|b| b.set((0, 0.0)));
     TOOK.with(|t| t.borrow_mut().clear());
     let counted = std::cell::Cell::new(crate::gpu::metal_passes());
     let took = |what, dev, cpu| {
@@ -577,6 +640,18 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
         .enumerate()
         .map(|(i, (d, c))| diff(if i == 0 && prompt { "prompt" } else { "step" }, first + i, d, c))
         .collect();
+    if out.iter().any(|d| !d.ok()) {
+        // Against the CPU's exact products before the device is blamed ([`exactly`]): the
+        // positions that differ from the CPU's default ones alone are the CPU's rounding.
+        let (again, _) = exactly(|| crate::gpu::on_cpu(|| trace_on(model, ids, chunk, steps, metal)));
+        for (i, (d, e)) in dev.iter().zip(&again).enumerate() {
+            let row = diff(out[i].pass, out[i].pos, d, e);
+            if row.ok() && !out[i].ok() {
+                note_exact(out[i].kl.max(out[i].scaled));
+                out[i] = row;
+            }
+        }
+    }
     // A load stops at the first pass that differs (the device goes out of use either way);
     // the doctor's report goes on, and says of every kind of pass whether it differs.
     let stops = extras.budget.is_some();
@@ -782,6 +857,7 @@ fn floor(n: usize) -> bool {
 /// reported sound without having been used.
 fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Extras, took: &dyn Fn(&'static str, f64, f64)) -> Vec<Diff> {
     BY_PRODUCTS.with(|b| b.set(true));
+    BY_EXACT.with(|b| b.set((0, 0.0)));
     if ids.len() < 2 {
         return Vec::new();
     }
@@ -894,6 +970,7 @@ pub fn mode(backend: &str) -> Mode {
 pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     UNCHECKED.with(|u| u.borrow_mut().take());
     LAST_ROWS.with(|l| l.borrow_mut().clear());
+    BY_EXACT.with(|b| b.set((0, 0.0)));
     let Some(b) = crate::gpu::active() else { return true };
     let mode = mode(b.name());
     if mode == Mode::Off {
@@ -966,6 +1043,17 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
                 eprintln!("[device self-check: {what}: {dev:.3} s on the device ({n} passes), {cpu:.3} s on the CPU]");
             }
         });
+    }
+    if let (n @ 1.., was) = last_by_exact()
+        && diffs.iter().all(Diff::ok)
+    {
+        // (Said whatever the trace: the CPU's default kernels are that far from the device
+        // on this model, and from their own exact products.)
+        eprintln!(
+            "[device self-check: {n} position{} compared with the CPU's exact products: its decode kernels' one-plane rounding \
+             of the activations alone is {was:.2} nats from the device on this model]",
+            if n == 1 { "" } else { "s" }
+        );
     }
     let Some(bad) = diffs.iter().find(|d| !d.ok()) else { return true };
     let said = format!(
@@ -1069,13 +1157,35 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
     while long.len() < 600 {
         long.extend_from_slice(&short);
     }
-    for (what, ids, steps) in [("short prompt", &short, 4usize), ("long prompt", &long, 2)] {
+    // (On CUDA the load compares the sentence's first tokens as decode steps, from an empty
+    // session, which neither prompt of the report runs: the report runs them too, so that
+    // what a load found is in it.)
+    let load = crate::gpu::active().and_then(|b| load_steps(b.name()));
+    let blocks = [
+        ("short prompt", &short, Some(4usize)),
+        ("long prompt", &long, Some(2)),
+        ("the load's check", &short, None),
+    ];
+    for (what, ids, steps) in blocks {
         let t = std::time::Instant::now();
-        let diffs = e.device_check(ids, steps)?;
+        let diffs = match (steps, load) {
+            (Some(steps), _) => e.device_check(ids, steps)?,
+            (None, Some(n)) => {
+                let rows = e.device_check_as(ids, How::LoadSteps(n))?;
+                // (A model compared by its products: the short prompt's block has that pass.)
+                if rows.iter().any(|d| d.pass == "prefill") {
+                    Vec::new()
+                } else {
+                    rows
+                }
+            }
+            (None, None) => Vec::new(),
+        };
         if diffs.is_empty() {
             continue;
         }
         compared += diffs.len();
+        let steps = steps.unwrap_or(0);
         // (What ran: a model whose short prompt and steps are the host's is compared by
         // one longer prompt pass, `products`, whose one row is the only `prefill` row a
         // comparison of [`How::Passes`] has.)
@@ -1090,12 +1200,26 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
                 d.pos + 1,
                 t.elapsed().as_secs_f64()
             );
+        } else if steps == 0 {
+            let _ = writeln!(
+                s,
+                "{what}: the first {} tokens as decode steps from an empty session, device then CPU in {:.2} s",
+                diffs.len(),
+                t.elapsed().as_secs_f64()
+            );
         } else {
             let _ = writeln!(
                 s,
                 "{what}: {} tokens, the last {steps} as decode steps, device then CPU in {:.2} s",
                 ids.len(),
                 t.elapsed().as_secs_f64()
+            );
+        }
+        if let (n @ 1.., was) = last_by_exact() {
+            let _ = writeln!(
+                s,
+                "  ({n} of these positions against the CPU's exact products: its decode kernels' one-plane rounding of the \
+                 activations alone is up to {was:.2} nats from the device there, which is not the device's doing)"
             );
         }
         for d in &diffs {

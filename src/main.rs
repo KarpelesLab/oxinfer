@@ -5845,7 +5845,7 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
     )? {
         return Ok(());
     }
-    device_check(&args, model, &tok, chunk);
+    device_check(args, model, &tok, chunk);
 
     if args.chat {
         let mut first = true;

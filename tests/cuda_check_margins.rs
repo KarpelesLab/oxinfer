@@ -170,7 +170,7 @@ fn scale_tensor(path: &Path, name: &str, by: f32) -> bool {
     );
     match t["dtype"].as_str().unwrap() {
         "BF16" => {
-            for c in bytes[a..b].chunks_exact_mut(2) {
+            for c in bytes[a..b].as_chunks_mut::<2>().0 {
                 let v = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16) * by;
                 // (Rounded to the nearest bf16.)
                 let bits = v.to_bits();
@@ -179,7 +179,7 @@ fn scale_tensor(path: &Path, name: &str, by: f32) -> bool {
             }
         }
         "F32" => {
-            for c in bytes[a..b].chunks_exact_mut(4) {
+            for c in bytes[a..b].as_chunks_mut::<4>().0 {
                 let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * by;
                 c.copy_from_slice(&v.to_le_bytes());
             }

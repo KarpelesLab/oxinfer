@@ -4789,7 +4789,7 @@ impl Engine {
     }
 
     /// [`Self::device_check`], or `ids` as decode steps only ([`crate::devcheck::How`]).
-    fn device_check_as(&self, ids: &[u32], how: crate::devcheck::How) -> Result<Vec<crate::devcheck::Diff>> {
+    pub(crate) fn device_check_as(&self, ids: &[u32], how: crate::devcheck::How) -> Result<Vec<crate::devcheck::Diff>> {
         if crate::gpu::active().is_none() {
             return Ok(Vec::new());
         }
