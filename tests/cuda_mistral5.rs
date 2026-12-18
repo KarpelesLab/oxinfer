@@ -146,6 +146,44 @@ fn mistral5_prompt_products_on_the_device() {
     drop(m);
     drop(files);
 
+    // `--quant q8` and `q4`: a step's trunk products are the device's too (float32 sums over
+    // the int8 and 4-bit blocks, where the host's kernels of a short pass round the
+    // activations to int8: the two are that rounding apart), each row alone as in bf16.
+    for quant in [Quant::Q8, Quant::Q4] {
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let cfg = Mistral5Config::from_json(&p).unwrap();
+        let m = Mistral5Model::load(cfg, &files, quant).unwrap();
+        let run = |chunk: usize| {
+            let mut s = m.new_session();
+            ids[..21]
+                .chunks(chunk)
+                .flat_map(|c| m.forward_hidden(&mut s, c))
+                .collect::<Vec<f32>>()
+        };
+        // Held against the prompt as one pass, whose products are float32 sums over the same
+        // blocks on the device and on the host (a tiny random model's routes move with the
+        // int8 rounding of the host's steps: those are not a measure).
+        let whole = run(21);
+        let cpu = oxinfer::gpu::on_cpu(|| run(21));
+        let before = launches();
+        let alone = run(1);
+        let n = launches() - before;
+        let scale = whole.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let (d, dc) = (diff(&alone, &whole), diff(&whole, &cpu));
+        eprintln!(
+            "{quant:?}: steps within {d:.2e} of the prompt in one pass, that within {dc:.2e} of the CPU's (states up to \
+             {scale:.2}), {n} submissions"
+        );
+        assert!(n >= 21 * 4, "{quant:?}: {n} submissions for 21 steps: the trunk stayed on the host");
+        assert!(d <= 2e-2 * scale, "{quant:?}: the steps differ by {d} (up to {scale})");
+        for k in [2usize, 5, 7] {
+            assert!(
+                bits(&run(k), &alone),
+                "{quant:?}: passes of {k} tokens on the device are not their steps' bits"
+            );
+        }
+    }
+
     // The matrices a release stores FP8 scales for, held as FP8 (`TrunkMode::Fp8`): the
     // device reads them through its GGUF kernels, a prompt's passes and a step's rows alike.
     {

@@ -3674,7 +3674,8 @@ impl Backend for CudaBackend {
     /// `mvp_K` for a gate / up pair, SiLU). Over Q8 and Q4 weights, unless `gpu::exact`, a matrix
     /// of `QUANT_ROWS_MIN` outputs or more alone (an LM head) through the same kernel
     /// (`Self::quant_wg`: f32 sums, where the CPU's head rounds the activations to int8); a
-    /// draft's layers in those formats stay on the CPU.
+    /// draft's layers in those formats stay on the CPU, and a layer's go here only for a
+    /// caller inside `gpu::quant_rows`.
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
         if jobs.is_empty() || !(1..=4).contains(&t) || !n_in.is_multiple_of(32) || x.len() < t * n_in || !self.bind() {
             return false;
@@ -3682,10 +3683,9 @@ impl Backend for CudaBackend {
         let mut ws = Vec::with_capacity(jobs.len());
         let mut y_total = 0usize;
         for j in jobs.iter() {
-            let head = jobs.len() == 1
-                && j.up.is_none()
-                && j.n_out >= QUANT_ROWS_MIN
-                && !crate::gpu::exact()
+            // (Or any matrix of a caller that sends all of them here: `gpu::quant_rows`.)
+            let head = (crate::gpu::quant_rows_here()
+                || (jobs.len() == 1 && j.up.is_none() && j.n_out >= QUANT_ROWS_MIN && !crate::gpu::exact()))
                 && crate::qwen::prefill_gpu(usize::MAX, "plan");
             let gg = |w: &WeightRef, d: &DeviceWeight| match w {
                 WeightRef::Gguf(_) => d.downcast_ref::<CudaWeightBox>().and_then(|b| Wg::of(&b.0)),

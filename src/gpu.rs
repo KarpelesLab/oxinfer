@@ -1158,6 +1158,32 @@ pub fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    static QUANT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's [`Backend::matvec_rows`] taking the Q8 and Q4 matrices of a
+/// layer too, where the backend has kernels for them (CUDA: float32 sums over the int8 and
+/// 4-bit blocks). Without it only a vocabulary's matrix goes there in those formats: a
+/// layer's is the host's, whose kernels round a step's activations to int8, and a caller
+/// that mixes both would compute a token two ways. For a family that sends every such
+/// product of its steps one way (Mistral 5).
+pub(crate) fn quant_rows<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            QUANT_ROWS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(QUANT_ROWS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread is inside [`quant_rows`].
+pub(crate) fn quant_rows_here() -> bool {
+    QUANT_ROWS.with(|c| c.get())
+}
+
+thread_local! {
     static MATMUL_FLOOR: std::cell::Cell<Option<(usize, f64)>> = const { std::cell::Cell::new(None) };
 }
 

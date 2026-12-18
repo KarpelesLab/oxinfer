@@ -1662,7 +1662,8 @@ fn linear_multi(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], 
                 .iter_mut()
                 .map(|(l, no, y)| (*l, None, *no, &mut y[r0 * *no..(r0 + n) * *no]))
                 .collect();
-            if !crate::model::linear_rows_device(&mut dj, n_in, &x[r0 * n_in..(r0 + n) * n_in], n) {
+            let xr = &x[r0 * n_in..(r0 + n) * n_in];
+            if !crate::gpu::quant_rows(|| crate::model::linear_rows_device(&mut dj, n_in, xr, n)) {
                 break;
             }
             r0 += n;
