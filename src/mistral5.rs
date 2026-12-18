@@ -870,6 +870,20 @@ struct Record {
     hidden: Vec<f32>,
 }
 
+impl Record {
+    /// Adds the record of the pass that followed this one: the two are then one pass to go
+    /// back into, from this one's start.
+    fn append(&mut self, next: Record) {
+        for (a, b) in self.gdp.iter_mut().zip(next.gdp) {
+            a.raw.extend(b.raw);
+            a.mixed.extend(b.mixed);
+            a.decay.extend(b.decay);
+            a.beta.extend(b.beta);
+        }
+        self.hidden.extend(next.hidden);
+    }
+}
+
 /// What a session cannot rebuild of an earlier position once it has gone further: every
 /// recurrent block's convolution inputs and states as they were there. The attention blocks'
 /// caches keep every position and are cut back.
@@ -2652,6 +2666,35 @@ impl crate::dspark::Target for Mistral5Model<'_> {
         // (Recorded: a drafting round goes back inside its verification pass.)
         self.forward_pass(sess, tokens, mm, layers, feats, true)
     }
+    /// A verification pass, in runs of at most [`decode_max_tokens`] tokens: each run is
+    /// computed as its tokens' steps are (and so is its head), where one longer pass would go
+    /// through the prompt's GEMMs, on the host or on a device, and round otherwise. A drafter
+    /// that proposes more tokens than a short pass takes (prompt lookup with a device active)
+    /// then still gives plain decoding's tokens, whatever it had seen before. The runs are one
+    /// recorded pass to go back into. `fast` changes nothing: there is no faster pass.
+    fn forward_verify(&self, sess: &mut Mistral5Session, tokens: &[u32], layers: &[usize], feats: &mut Vec<f32>, _fast: bool) -> Vec<f32> {
+        let cap = decode_max_tokens().max(1);
+        if tokens.len() <= cap || !layers.is_empty() {
+            let hs = self.forward_pass(sess, tokens, &[], layers, feats, true);
+            return self.logits(&hs, tokens.len());
+        }
+        let mut logits = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
+        let mut whole: Option<Record> = None;
+        for run in tokens.chunks(cap) {
+            let hs = self.forward_pass(sess, run, &[], &[], &mut Vec::new(), true);
+            logits.extend(self.logits(&hs, run.len()));
+            let r = sess.rec.take().expect("a recorded pass");
+            whole = Some(match whole {
+                None => r,
+                Some(mut w) => {
+                    w.append(r);
+                    w
+                }
+            });
+        }
+        sess.rec = whole;
+        logits
+    }
     fn embed_row(&self, token: u32, out: &mut [f32]) {
         Mistral5Model::embed_row(self, token, out)
     }
@@ -3395,6 +3438,38 @@ pub(crate) mod tests {
         m.forward_hidden(&mut fresh, &a);
         let want = m.forward_feats(&mut fresh, &b, &[], &[], &mut Vec::new());
         assert_eq!(m.forward_feats(&mut s, &b, &[], &[], &mut Vec::new()), want);
+        // A verification of more tokens than a short pass takes: the logits of its tokens'
+        // steps (one plain pass of them rounds otherwise), and one pass to go back into.
+        let long: Vec<u32> = (0..17u32).map(|i| (i * 13 + 4) % 40).collect();
+        let mut steps = m.new_session();
+        m.forward_hidden(&mut steps, &a);
+        let by_step: Vec<f32> = long
+            .iter()
+            .flat_map(|&t| crate::generate::TextLm::forward(&m, &mut steps, &[t]))
+            .collect();
+        let mut v = m.new_session();
+        m.forward_hidden(&mut v, &a);
+        assert_eq!(m.forward_verify(&mut v, &long, &[], &mut Vec::new(), true), by_step);
+        let mut plain = m.new_session();
+        m.forward_hidden(&mut plain, &a);
+        let hs = m.forward_hidden(&mut plain, &long);
+        assert_ne!(
+            m.logits(&hs, long.len()),
+            by_step,
+            "a long pass has the steps' bits: nothing is tested"
+        );
+        for keep in [16, 9, 7, 3, 0] {
+            m.truncate(&mut v, a.len() + keep);
+            assert_eq!(v.pos, a.len() + keep);
+            let mut go = v.clone();
+            let mut fresh = m.new_session();
+            m.forward_hidden(&mut fresh, &a);
+            if keep > 0 {
+                m.forward_hidden(&mut fresh, &long[..keep]);
+            }
+            let d = max_diff(&m.forward_hidden(&mut go, &c), &m.forward_hidden(&mut fresh, &c));
+            assert!(d < 2e-4, "{keep} of a long verification kept: {d}");
+        }
         // A plain pass is not recorded.
         m.forward_hidden(&mut s, &c);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
