@@ -37,14 +37,16 @@ pub trait TextLm: Sync {
     }
     /// Tokens in the session's cache (the position of the next token).
     fn session_len(&self, sess: &Self::Sess) -> usize;
-    /// Whether the device self-check ([`crate::devcheck`]) may hold a prompt pass of this
-    /// model on a CUDA device to the CPU's when the device ran none of its decode steps: a
-    /// family without a decode plan, whose long prompt passes send float32 matrix products
-    /// to the device and are then the CPU's within rounding (Mistral 5: the same bits on a
-    /// DGX Spark). False by default: a family with a decode plan is checked by its steps,
-    /// and its prompt passes on CUDA round otherwise than the CPU's on purpose (f16 and int8
-    /// GEMMs), which is not a fault of the device. Metal's check does not ask: its prompt
-    /// passes are compared for every family.
+    /// Whether the device self-check ([`crate::devcheck`]) compares this model by a prompt
+    /// pass long enough for the device's matrix products, and by nothing else: a family
+    /// without a decode plan on any device, whose one-token steps and short passes are the
+    /// host's and whose long prompt passes send products to the device that are then the
+    /// CPU's within rounding (Mistral 5: float32 on CUDA, the same bits on a DGX Spark).
+    /// A load's check then goes straight to that pass. False by default: a family with a
+    /// decode plan is checked by its steps, and its prompt passes on CUDA round otherwise
+    /// than the CPU's on purpose (f16 and int8 GEMMs), which is not a fault of the device.
+    /// On Metal a model that does not say so is still compared this way when the device
+    /// ran none of its short prompt and steps (found out by running them: Mistral Large 4).
     fn products_checked(&self) -> bool {
         false
     }

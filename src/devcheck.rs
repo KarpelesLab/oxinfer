@@ -22,10 +22,10 @@
 //! pass (a short pass, one-token steps, a prefill chunk) and prints where they first differ.
 //!
 //! A comparison is of what the device ran. Where the backend counts its work
-//! ([`device_work`]) and the device ran none of the check's passes, nothing is compared (the
+//! (`device_work`) and the device ran none of the check's passes, nothing is compared (the
 //! CPU against itself would read as a sound device) and the load says so; on Metal a model
 //! whose short passes are the host's is first given a prompt long enough for the device to
-//! take its matrix products ([`products`]: the families without a decode plan there).
+//! take its matrix products (`products`: the families without a decode plan there).
 
 use crate::generate::TextLm;
 
@@ -170,9 +170,10 @@ pub enum How {
     /// the CPU's half of them is cheap ([`Extras::load`]).
     Load,
     /// CUDA's check at a load: the first tokens (this many) as decode steps, as
-    /// [`How::Steps`]; where the device ran none of them and the model's prompt products are
-    /// its to check ([`TextLm::products_checked`]), a prompt pass of all the tokens, again
-    /// and again, long enough for the device to take its products ([`products`]).
+    /// [`How::Steps`]. For a model that has no decode steps on a device and whose prompt
+    /// products are the check's to compare ([`TextLm::products_checked`]), with this and
+    /// with [`How::Load`]: a prompt pass of all the tokens, again and again, long enough
+    /// for the device to take its products (`products`).
     LoadSteps(usize),
 }
 
@@ -181,17 +182,18 @@ pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how:
     match how {
         How::Passes(steps) => compare(model, ids, chunk, steps),
         How::Steps => compare_steps(model, ids, STEPS_BUDGET),
-        How::Load => compare_with(model, ids, chunk, 2, Extras::load()),
-        How::LoadSteps(n) => {
-            let out = compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET);
-            if !out.is_empty() || !model.products_checked() {
-                return out;
-            }
+        // (A model that says its short passes are the host's on any device: straight to
+        // the prompt pass the device takes products of, without a pass that would find out.)
+        How::Load | How::LoadSteps(_) if model.products_checked() => {
             TOOK.with(|t| t.borrow_mut().clear());
+            let counted = std::cell::Cell::new(crate::gpu::metal_passes());
             products(model, ids, chunk, Extras::load(), &|what, dev, cpu| {
-                TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, 0)));
+                let n = crate::gpu::metal_passes();
+                TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, n - counted.replace(n))));
             })
         }
+        How::Load => compare_with(model, ids, chunk, 2, Extras::load()),
+        How::LoadSteps(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
     }
 }
 
@@ -207,7 +209,7 @@ pub const STEPS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 /// token once `budget` has passed since the device's first step returned (what that step
 /// took is mostly the first use of the model on the device, which the first request would
 /// have paid). Empty, with nothing run on the CPU, when the device did not run the first
-/// step, where the backend can tell ([`device_work`]).
+/// step, where the backend can tell (`device_work`).
 pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::time::Duration) -> Vec<Diff> {
     let h = model.hidden_size();
     let ran = device_work();
@@ -345,8 +347,8 @@ pub fn diff_token(pass: &'static str, pos: usize, tok: u32, cpu: &[f32]) -> Diff
 
 /// [`trace`] on the device and on the CPU, compared row by row; on Metal a step's logits are
 /// the pass's own and the rows of [`Extras::all`] follow. Where the device ran none of it
-/// ([`device_work`]): on Metal the one row of a longer prompt pass that it did run
-/// ([`products`]), else empty.
+/// (`device_work`): on Metal the one row of a longer prompt pass that it did run
+/// (`products`), else empty.
 pub fn compare<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize) -> Vec<Diff> {
     compare_with(model, ids, chunk, steps, Extras::all())
 }
@@ -487,14 +489,14 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
 }
 
 /// The lengths of the prompt pass a comparison tries in turn, on Metal, for a model whose
-/// short prompt and decode steps the device ran none of ([`products`]). A backend takes a
+/// short prompt and decode steps the device ran none of (`products`). A backend takes a
 /// pass's matrix products from a number of tokens on and from a size of product on (Metal:
 /// 16 tokens, and 3e8 multiply-adds a product, so 16 tokens of a product 3072 by 3072, 64 of
 /// one 1536 by 1536), which the check cannot ask of a model it knows as a [`TextLm`]: it
 /// finds the length by the device's count of what it ran.
 pub const PRODUCT_TOKENS: [usize; 4] = [16, 32, 64, 128];
 
-/// How long a load goes on to a longer prompt pass in [`products`] while the device has run
+/// How long a load goes on to a longer prompt pass in `products` while the device has run
 /// none: each one is a pass on the host that compares nothing.
 pub const PRODUCTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
 
@@ -511,7 +513,7 @@ fn device_work() -> Option<u64> {
     }
 }
 
-/// [`device_work`] and the matrix products of host passes, which CUDA counts apart
+/// `device_work` and the matrix products of host passes, which CUDA counts apart
 /// ([`crate::gpu::device_products`]; Metal's count has them).
 fn product_work() -> Option<u64> {
     Some(device_work()? + crate::gpu::device_products().unwrap_or(0))
@@ -628,7 +630,7 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
             );
         } else if b.name().starts_with("metal") {
             // (Until December 2026 Metal's loads said nothing here, and compared the CPU
-            // with itself: [`products`].)
+            // with itself: `products`.)
             eprintln!(
                 "[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for \
                  it here, and a prompt pass of up to {} tokens sent it no product): its passes on the device, if longer \
