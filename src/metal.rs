@@ -3699,6 +3699,12 @@ impl MetalBackend {
         self.residency.is_some()
     }
 
+    /// Whether the matrix products round their operands to half precision without matrix units
+    /// to run them on ([`crate::gpu::metal_half_gemms_without_units`]).
+    pub(crate) fn half_gemms_without_units(&self) -> bool {
+        self.mma.as_ref().is_some_and(|m| !m.units)
+    }
+
     /// Unmasked attention with 64- or 128-dimensional heads in one fused kernel (`flash_attn64` /
     /// `flash_attn128`): the operands keep the model's `[rows][heads * dh]` layout, so staging is
     /// three plain copies.

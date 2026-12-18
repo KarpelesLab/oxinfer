@@ -1065,6 +1065,22 @@ pub fn metal_residency() -> bool {
     false
 }
 
+/// Whether the device active on this thread is a Metal GPU without matrix units (M1 to M4, A14
+/// to A18) whose matrix products round their operands to half precision all the same (the
+/// kernels of the matrix units on SIMD-group matrices, which the prefill plans are written
+/// for). There a family whose passes are plain products can take the float32 ones
+/// ([`exact_here`]) when it measured them no slower. False elsewhere, and with
+/// `OXINFER_METAL_MMA=0` (no half kernels at all).
+pub fn metal_half_gemms_without_units() -> bool {
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    return active()
+        .and_then(|b| b.as_any())
+        .and_then(|a| a.downcast_ref::<crate::metal::MetalBackend>())
+        .is_some_and(|b| b.half_gemms_without_units());
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Tests: how many command buffers of language models' passes Metal has waited for since
 /// [`inject_failures`] was last given a list that is not empty (the numbers it takes, so
 /// `inject_failures(&[usize::MAX])` before a clean run counts that run's). 0 elsewhere.

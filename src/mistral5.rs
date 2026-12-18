@@ -1431,6 +1431,22 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
     idx.into_iter().zip(s).map(|(i, s)| (i, s / sum * scale)).collect()
 }
 
+/// Whether a pass's products on a device are the float32 ones ([`crate::gpu::exact_here`]):
+/// `OXINFER_MISTRAL5_GPU_EXACT=1` / `0`, else on a Metal GPU without matrix units
+/// ([`crate::gpu::metal_half_gemms_without_units`]), whose default products round their
+/// operands to half precision and are no faster for it here. Measured on an M3 Ultra with the
+/// released Nano: a 3596-token prompt read in 15.5 s with the float32 products and in 15.6 to
+/// 15.8 s with the half ones, a 583-token one in 3.1 to 3.3 s against 3.0 to 3.7 s; the last
+/// token's logits then differ from the CPU's by at most 5.4e-4 (the ten highest in the same
+/// order) instead of 0.79 (not in the same order). Where the GPU has matrix units the half products are several
+/// times faster and stay (the engine's `gpu_exact` turns them off for every family); CUDA's
+/// products are float32 already and are left as they are.
+fn gpu_exact() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::env::var("OXINFER_MISTRAL5_GPU_EXACT").ok().map(|v| v.trim() != "0"))
+        .unwrap_or_else(crate::gpu::metal_half_gemms_without_units)
+}
+
 impl<'a> Mistral5Model<'a> {
     pub fn load(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
         Self::load_with(cfg, files, quant, ExpertsMode::from_env())
@@ -1692,8 +1708,25 @@ impl<'a> Mistral5Model<'a> {
     }
 
     /// [`Self::forward_capture`]; with `record` the pass keeps what going back inside it
-    /// takes ([`Self::truncate`]).
+    /// takes ([`Self::truncate`]). The products a device takes are float32 ones where
+    /// [`gpu_exact`] says so.
     fn forward_pass(
+        &self,
+        sess: &mut Mistral5Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+        record: bool,
+    ) -> Vec<f32> {
+        if gpu_exact() {
+            crate::gpu::exact_here(|| self.forward_pass_as_is(sess, tokens, mm, layers, feats, record))
+        } else {
+            self.forward_pass_as_is(sess, tokens, mm, layers, feats, record)
+        }
+    }
+
+    fn forward_pass_as_is(
         &self,
         sess: &mut Mistral5Session,
         tokens: &[u32],

@@ -1,8 +1,9 @@
 //! Mistral 5 on Metal, on a tiny random checkpoint wide enough for the device's products
 //! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan, so a
 //! prompt's long passes send their matrix products to the device and one-token steps run on
-//! the CPU. The device's prompt passes must agree with the CPU's in the same chunks (within the
-//! rounding of half-precision operands by default, bit for bit with `gpu_exact`), the steps
+//! the CPU. The device's prompt passes must agree with the CPU's in the same chunks (bit for
+//! bit with float32 products: `gpu_exact`, and the family's default on a GPU without matrix
+//! units; within the rounding of half-precision operands on one that has them), the steps
 //! after a device prompt too, the multi-token prediction head's drafts must be the CPU's, and
 //! a reply through the engine must not depend on the device.
 //! (`tests/cuda_mistral5.rs` is the same on CUDA.)
@@ -72,10 +73,14 @@ fn mistral5_prompt_products_on_the_device() {
         }
         (hs, steps, drafts)
     };
-    // The default products (half-precision operands, float32 sums: `OXINFER_METAL_MMA`), then
-    // the float32 ones (`gpu_exact`), which are the CPU's GEMM bit for bit.
-    for (exact, chunk) in [(false, 80), (false, 32), (false, 7), (true, 80), (true, 32), (true, 7)] {
-        oxinfer::gpu::set_exact(exact);
+    // The family's default products, then the float32 ones asked of every family (`gpu_exact`),
+    // which are the CPU's GEMM bit for bit. The default ones are float32 too on a GPU without
+    // matrix units (M1 to M4: `mistral5::gpu_exact`), and round their operands to half
+    // precision on one that has them.
+    let floats = oxinfer::gpu::metal_half_gemms_without_units();
+    for (asked, chunk) in [(false, 80), (false, 32), (false, 7), (true, 80), (true, 32), (true, 7)] {
+        oxinfer::gpu::set_exact(asked);
+        let exact = asked || floats;
         // The CPU's pass in the same chunks (a pass of 7 tokens or fewer takes the one-token
         // kernels, whose rounding is not a long pass's: not the device's doing).
         let before = submissions();
@@ -89,7 +94,7 @@ fn mistral5_prompt_products_on_the_device() {
         let (dp, ds) = (diff(&dev.0, &cpu.0), diff(&dev.1, &cpu.1));
         let other = dev.0.iter().zip(&cpu.0).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
         eprintln!(
-            "exact {exact}, chunks of {chunk}: prompt within {dp:.2e} ({other} of {} values other bits), steps within {ds:.2e} of the CPU's \
+            "gpu_exact {asked} (float32 products: {exact}), chunks of {chunk}: prompt within {dp:.2e} ({other} of {} values other bits), steps within {ds:.2e} of the CPU's \
              (states up to {scale:.2}), {n} submissions",
             dev.0.len()
         );
