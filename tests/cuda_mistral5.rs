@@ -2,7 +2,8 @@
 //! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan. A
 //! prompt's passes send their matrix products to the device's GEMMs; one-token steps and the
 //! passes of up to 7 tokens computed as steps send the trunk's to its matrix-vector kernels
-//! (the routed experts stay on the host). The device's prompt passes must agree with the
+//! (the routed experts too where the device reads the host's memory, a GB10; on a discrete
+//! card they stay on the host). The device's prompt passes must agree with the
 //! CPU's in the same chunks (on a GB10: the bits of the CPU's GEMM in passes of 8 tokens or
 //! more, within 1.3e-5 of its one-token kernels in passes of 7), the steps too, a pass of 7
 //! tokens and a step of several sessions must have the bits of the device's one-token steps,
@@ -123,9 +124,10 @@ fn mistral5_prompt_products_on_the_device() {
         }
         assert!(bits(&hs, &alone), "passes of {k} tokens on the device are not their steps' bits");
     }
-    // Several sessions' steps as one pass: each row its session's own step (2, 5 and 9
-    // sessions of other lengths; 9 are passes of 5 and 4).
-    for n in [2usize, 5, 9] {
+    // Several sessions' steps as one pass: each row its session's own step (2, 5, 8, 9 and
+    // 16 sessions of other lengths; 8 are one pass, as wide as a submission of the device, 9
+    // are passes of 5 and 4, 16 of 8 and 8).
+    for n in [2usize, 5, 8, 9, 16] {
         let mut ss: Vec<_> = (0..n).map(|i| steps(1 + i % 4).1).collect();
         let toks: Vec<u32> = (0..n).map(|i| ids[20 + i]).collect();
         let want: Vec<f32> = ss

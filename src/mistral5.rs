@@ -36,10 +36,11 @@
 //!
 //! Everything runs in float32 on the stored weights. The reference serves the trunk with FP8
 //! weights and FP8 activations rounded at run time, FP8 KV and indexer caches and bf16 residual
-//! streams: its outputs differ from these in the low bits (see docs/mistral-5.md). The trunk's
-//! bf16 tensors already hold the FP8 values (the `qscale_weight` companions are not needed);
-//! the routed experts are MXFP4 and stay so, read where the release stores them
-//! ([`ExpertsMode`]).
+//! streams: its outputs differ from these (see docs/mistral-5.md). The trunk's bf16 tensors
+//! are not FP8 values: the reference rounds 112 of them to E4M3 times their `qscale_weight`
+//! scales at its load, which [`TrunkMode::Fp8`] does on request (KL 1.5e-3 from the stored
+//! values on Nano, and slower: the default reads what is stored). The routed experts are
+//! MXFP4 and stay so, read where the release stores them ([`ExpertsMode`]).
 //!
 //! Checkpoints: Mistral's layout (tensor names by sublayer index: a mixture's tensors sit under
 //! its mixer's index, a dense feed-forward's under its own) and llama.cpp GGUF files, whose
@@ -659,6 +660,61 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f3
             }
         }
     });
+}
+
+/// [`packed_batch`], on the device where a step's products go there ([`device_steps`]) and
+/// the device reads the experts where the host has them
+/// ([`crate::gpu::Backend::matvec_packed`]: CUDA on a DGX Spark; `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`
+/// keeps them on the host): all the matrices of the call in one submission, each output
+/// still one row of a matrix times one input row, computed alone. Not (`resident` false)
+/// for a checkpoint streamed from storage: a device reads a page that is not in memory far
+/// slower than the host's read-ahead brings it.
+fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32], resident: bool) {
+    if resident
+        && !ps.is_empty()
+        && packed_on_device()
+        && let Some(be) = crate::gpu::active()
+    {
+        let _timer = prof::start(Cat::Matmul);
+        let max = be.matvec_rows_max().max(1);
+        let mut rest = &mut y[..off[ps.len()] * n_out];
+        let mut jobs = Vec::with_capacity(ps.len());
+        for (j, p) in ps.iter().enumerate() {
+            // (An expert's rows, as many a job as the device takes.)
+            let mut r0 = off[j];
+            while r0 < off[j + 1] {
+                let t = (off[j + 1] - r0).min(max);
+                let (yj, tail) = rest.split_at_mut(t * n_out);
+                rest = tail;
+                jobs.push(crate::gpu::PackedJob {
+                    codes: p.codes,
+                    scales: p.scales,
+                    n_out,
+                    n_in,
+                    t,
+                    x: &x[r0 * n_in..(r0 + t) * n_in],
+                    y: yj,
+                });
+                r0 += t;
+            }
+        }
+        if be.matvec_packed(&mut jobs) {
+            return;
+        }
+    }
+    packed_batch(ps, off, n_out, n_in, x, y);
+}
+
+/// Whether a release's experts, read in place, are computed by the device
+/// ([`packed_products`]): where a step's products go there ([`device_steps`]) and it reads
+/// the host's memory, unless `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`.
+fn packed_on_device() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    device_steps()
+        && *ON.get_or_init(|| {
+            std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").map_or(true, |v| v.trim() != "0")
+                && crate::gpu::active().is_some_and(|b| b.takes_packed())
+        })
 }
 
 /// One MXFP4 row (two codes a byte, a scale per 32 values) times `x`, straight from the codes:
@@ -1631,9 +1687,10 @@ fn device_step_min() -> usize {
 /// device's matrix-vector kernels ([`crate::model::linear_rows_device`]): on CUDA, where
 /// they read the weights faster than the host's cores do (a DGX Spark: bf16 at about 250
 /// GB/s against 100). `OXINFER_MISTRAL5_DEVICE_STEPS=0` keeps the steps on the host, `=1`
-/// asks for them on any device that has such kernels. The routed experts stay on the host
-/// either way (a release's are read where the file stores them), and so do the weights of a
-/// checkpoint streamed from storage.
+/// asks for them on any device that has such kernels. A release's routed experts, read
+/// where the file stores them, go with them where the device reads the host's memory
+/// ([`packed_products`]) and stay on the host elsewhere, as do the weights of a checkpoint
+/// streamed from storage.
 ///
 /// Each row of such a pass is one launch row of the device's kernel, computed alone: a
 /// token's result does not depend on the pass it is in or on the rows beside it, as on the
@@ -1643,6 +1700,17 @@ fn device_steps() -> bool {
     let Some(b) = crate::gpu::active() else { return false };
     SET.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_STEPS").ok().map(|v| v.trim() != "0"))
         .unwrap_or_else(|| b.name().starts_with("cuda"))
+}
+
+/// Sessions a pass of [`Mistral5Model::forward_rows`] takes: the tokens the step kernels take
+/// ([`decode_max_tokens`], 7), or the rows of a device's submission where the steps run there
+/// (CUDA: 8, so that 8, 16 or 32 requests are whole passes).
+fn rows_width() -> usize {
+    let n = decode_max_tokens().max(1);
+    match crate::gpu::active() {
+        Some(b) if device_steps() => b.matvec_rows_max().clamp(n, 15),
+        _ => n,
+    }
 }
 
 /// [`crate::model::linear_multi`] for this family: the products of a step (see
@@ -2113,9 +2181,9 @@ impl<'a> Mistral5Model<'a> {
                 .flat_map(|(s, &t)| self.forward_hidden(s, &[t]))
                 .collect();
         }
-        let max = decode_max_tokens().max(1);
+        let max = rows_width();
         if n > max {
-            // (Passes of about the same size: 8 sessions as 4 and 4.)
+            // (Passes of about the same size: 9 sessions as 5 and 4.)
             let per = n.div_ceil(n.div_ceil(max));
             return sess
                 .chunks_mut(per)
@@ -2123,6 +2191,8 @@ impl<'a> Mistral5Model<'a> {
                 .flat_map(|(s, t)| self.forward_rows(s, t))
                 .collect();
         }
+        // (A pass as wide as the device's submission is a pass of steps too.)
+        let _wide = (n > decode_max_tokens()).then(|| crate::kernels::decode_max_scope(n));
         let timer = prof::start(Cat::Embed);
         if let Some(st) = &self.stream {
             let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
@@ -2351,6 +2421,7 @@ impl<'a> Mistral5Model<'a> {
 
     /// `w2(act(w1 x))` over `t` rows into `y`.
     fn mlp_forward(&self, m: &Mlp, x: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>, target: Target) {
+        let _p = prof::phase(12, "feed-forward (dense, shared expert)");
         let (h, mi) = (self.cfg.dim, m.inter);
         let mut a = vec![0f32; t * mi];
         linear(&m.w1, mi, h, x, t, &mut a);
@@ -2369,6 +2440,7 @@ impl<'a> Mistral5Model<'a> {
     fn moe_forward(&self, block: usize, m: &Moe, x: &[f32], sc: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
         self.mlp_forward(&m.shared, x, t, y, hook.filter(|k| k.edits(Target::Shared)), Target::Shared);
         let hook = hook.filter(|k| k.experts());
+        let _p = prof::phase(10, "routed experts (router, latent projections, experts)");
         let lat = self.routed(block, m, sc, t, hook);
         let (h, l) = (self.cfg.dim, self.cfg.moe.latent);
         let mut r = vec![0f32; t * h];
@@ -2381,6 +2453,7 @@ impl<'a> Mistral5Model<'a> {
     /// latent]`); each token's weighted outputs are added to its row of `y`, its experts in
     /// the order of the file.
     fn packed_rows(&self, m: &Moe, rows: &[Vec<(usize, f32)>], lat: &[f32], hook: Option<&NeuronHook>, y: &mut [f32]) {
+        let _p = prof::phase(11, "experts read in place");
         let (f, l) = (self.cfg.moe.hidden, self.cfg.moe.latent);
         // Job `j`: expert `used[j]` on rows `off[j]..off[j + 1]` of the gathered inputs.
         let used: Vec<usize> = (0..rows.len()).filter(|&e| !rows[e].is_empty()).collect();
@@ -2395,7 +2468,7 @@ impl<'a> Mistral5Model<'a> {
         let n = off[used.len()];
         let w = |which: usize| -> Vec<Packed> { used.iter().map(|&e| m.packed[e][which]).collect() };
         let mut a = vec![0f32; n * f];
-        packed_batch(&w(0), &off, f, l, &xs, &mut a);
+        packed_products(&w(0), &off, f, l, &xs, &mut a, self.stream.is_none());
         let clamp = self.cfg.clamp;
         for_chunks(&mut a, f, true, |_, r| act(r, clamp));
         if let Some(k) = hook {
@@ -2405,7 +2478,7 @@ impl<'a> Mistral5Model<'a> {
             }
         }
         let mut o = vec![0f32; n * l];
-        packed_batch(&w(1), &off, l, f, &a, &mut o);
+        packed_products(&w(1), &off, l, f, &a, &mut o, self.stream.is_none());
         for (j, &e) in used.iter().enumerate() {
             for (i, &(ti, w)) in rows[e].iter().enumerate() {
                 axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
@@ -2483,7 +2556,11 @@ impl<'a> Mistral5Model<'a> {
             }
             // Experts read in place that few tokens chose take the row kernel: a tile of the
             // GEMM would decode the whole expert for them and multiply its padding.
-            let sparse = |e: usize| !m.packed.is_empty() && count[e] <= SPARSE_ROWS;
+            // On a device that reads them where the host has them, all of them do: each
+            // expert is swept once per few of its rows by the kernels of the steps, where
+            // the host's GEMM is bound by its decoding.
+            let all = !m.packed.is_empty() && self.stream.is_none() && packed_on_device();
+            let sparse = |e: usize| !m.packed.is_empty() && (all || count[e] <= SPARSE_ROWS);
             if (0..ne).any(|e| count[e] > 0 && sparse(e)) {
                 let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
                 for (ti, r) in routes.iter().enumerate() {
@@ -2622,6 +2699,7 @@ impl<'a> Mistral5Model<'a> {
     /// its position before the pass and its cache). One run of `t` is a prompt's pass; several
     /// of one token are a batched step, whose projections read the weights once for all.
     fn attn_forward(&self, a: &Attn, xa: &[f32], t: usize, seqs: &mut [(usize, usize, &mut LayerCache)], out: &mut [f32]) {
+        let _p = prof::phase(14, "attention blocks (projections, indexer, attention)");
         let c = &self.cfg;
         let (h, nh, nkv, hd) = (c.dim, c.n_heads, c.n_kv_heads, c.head_dim);
         let mut q = vec![0f32; t * nh * hd];
@@ -2685,6 +2763,7 @@ impl<'a> Mistral5Model<'a> {
     /// convolution inputs and heads' states (`seqs`: the pass's rows as runs of consecutive
     /// tokens, see [`Self::attn_forward`]).
     fn gdp_forward(&self, m: &Gdp, xa: &[f32], t: usize, seqs: &mut [GdpSeq], out: &mut [f32]) {
+        let _p = prof::phase(13, "recurrent blocks (projections, convolutions, scan)");
         let c = &self.cfg;
         let g = &c.gdp;
         let (h, nh, r, dk, dv, kn) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
@@ -2879,7 +2958,8 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     fn forward_batch(&self, sess: &mut [&mut Mistral5Session], tokens: &[u32]) -> Vec<Vec<f32>> {
         let hs = Mistral5Model::forward_rows(self, sess, tokens);
         let v = self.cfg.vocab_size;
-        let per = decode_max_tokens().max(1);
+        let per = rows_width();
+        let _wide = (per > decode_max_tokens()).then(|| crate::kernels::decode_max_scope(per));
         hs.chunks(per * self.cfg.dim)
             .flat_map(|rows| {
                 let l = self.logits(rows, rows.len() / self.cfg.dim);
