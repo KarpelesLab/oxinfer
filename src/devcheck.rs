@@ -38,6 +38,55 @@ use crate::generate::TextLm;
 /// other values: 12 to 14 on Qwen4-35B-A3B.
 pub const TOLERANCE_NATS: f64 = 0.25;
 
+/// The spread (standard deviation over the vocabulary) that a flat set of logits is brought to
+/// for the check's second criterion ([`Diff::scaled`]).
+///
+/// [`TOLERANCE_NATS`] alone is blind on a flat distribution: two sets of logits that have
+/// nothing to do with each other are about their variance apart in nats, so from a spread of
+/// half a logit down any device passes. The tiny Qwen3.5 and Qwen4 of the tests (spreads of
+/// 0.23 to 0.32) are 0.37 to 0.67 nats from a device whose passes return other values, and
+/// the same kind of model with its output projection a hundred times smaller 0.007: kept.
+/// (It happened: a GPU that ran Qwen3.5's delta rule on more threads than it takes gave the
+/// tiny model logits 0.85 to 1.3 from the CPU's at 0.04 to 0.07 nats, docs/platforms.md.)
+/// So the comparison is made a second time with both sets of logits multiplied by the one
+/// factor that brings the CPU's to this spread, where they are flatter than it: at a spread
+/// of 1, unrelated logits are 0.9 to 1.0 nats apart, a device that returns the same value
+/// for every token 0.5, the injected fault 7 and more, whatever the model's own spread was;
+/// rounding that moves each logit by a seventh of the spread 0.01. A model whose logits are
+/// at least this spread apart is compared as it is, once: the second criterion is then the
+/// first, and what was measured of sound devices with it stands.
+pub const REFERENCE_SPREAD: f64 = 1.0;
+
+/// Below this spread, as a fraction of 1 or of the largest logit's size if that is more, a
+/// set of logits is not brought to [`REFERENCE_SPREAD`]: its logits are one value up to
+/// rounding (a model that says nothing, the tiny Gemma as `q8` after its `<bos>`), and
+/// scaling that rounding up would compare noise.
+pub const SPREAD_FLOOR: f64 = 1e-3;
+
+/// The criterion a comparison failed ([`Diff::failed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// A value of the device's that is not a number.
+    NotANumber,
+    /// The next-token distributions as they are: more than [`TOLERANCE_NATS`] apart.
+    Distribution,
+    /// The same with the logits brought to [`REFERENCE_SPREAD`]: more than
+    /// [`TOLERANCE_NATS`] apart there, on a distribution too flat for the first criterion to
+    /// tell.
+    Flat,
+}
+
+impl Failed {
+    /// In a few words: what differs.
+    pub fn what(self) -> &'static str {
+        match self {
+            Failed::NotANumber => "a value that is not a number",
+            Failed::Distribution => "the next-token distribution",
+            Failed::Flat => "the logits brought to a spread of 1 (a distribution too flat for its divergence to tell)",
+        }
+    }
+}
+
 /// How the device's logits of one position compare with the CPU's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Diff {
@@ -53,14 +102,77 @@ pub struct Diff {
     pub kl: f64,
     /// Largest difference between two logits.
     pub max_abs: f32,
+    /// The divergence again, with both sets of logits multiplied by the factor that brings
+    /// the CPU's to a spread of [`REFERENCE_SPREAD`] where they are flatter than that (the
+    /// second criterion: it does not shrink with a flat distribution); `kl` itself where
+    /// they are not, or where they are one value up to rounding ([`SPREAD_FLOOR`]). For a
+    /// chained token ([`diff_token`]): its gap times that factor.
+    pub scaled: f64,
+    /// The spread of the CPU's logits (their standard deviation over the vocabulary; 0 with
+    /// a value that is not a number): how flat the distribution compared is.
+    pub spread: f64,
     /// Whether every logit of the device is a finite number.
     pub finite: bool,
 }
 
 impl Diff {
-    /// Whether the device agrees with the CPU within rounding.
+    /// Whether the device agrees with the CPU within rounding, by both criteria.
     pub fn ok(&self) -> bool {
-        self.finite && self.kl <= TOLERANCE_NATS
+        self.failed().is_none()
+    }
+
+    /// The criterion by which the device differs from the CPU beyond rounding, the first of:
+    /// a value that is not a number, the distributions as they are, the distributions of the
+    /// logits brought to [`REFERENCE_SPREAD`] (both held to [`TOLERANCE_NATS`]). None: it
+    /// agrees.
+    pub fn failed(&self) -> Option<Failed> {
+        if !self.finite || self.kl.is_nan() || self.scaled.is_nan() {
+            Some(Failed::NotANumber)
+        } else if self.kl > TOLERANCE_NATS {
+            Some(Failed::Distribution)
+        } else if self.scaled > TOLERANCE_NATS {
+            Some(Failed::Flat)
+        } else {
+            None
+        }
+    }
+
+    /// How far the device's next-token distribution is "from the CPU's", for a message:
+    /// the nats, and those of the second criterion where it is the one that failed.
+    pub fn apart(&self) -> String {
+        match self.failed() {
+            Some(Failed::NotANumber) => "not a number".into(),
+            Some(Failed::Flat) => format!(
+                "{:.2} nats from the CPU's, and {:.2} with the logits brought to a spread of {REFERENCE_SPREAD} (a distribution too flat \
+                 for the first figure to tell)",
+                self.kl, self.scaled
+            ),
+            _ => format!("{:.2} nats from the CPU's", self.kl),
+        }
+    }
+}
+
+/// The spread of the logits `x`: their standard deviation over the vocabulary (0 for none, or
+/// with a value that is not a number).
+pub fn spread(x: &[f32]) -> f64 {
+    if x.is_empty() || x.iter().any(|v| !v.is_finite()) {
+        return 0.0;
+    }
+    let n = x.len() as f64;
+    let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
+    (x.iter().map(|&v| (v as f64 - mean) * (v as f64 - mean)).sum::<f64>() / n).sqrt()
+}
+
+/// The factor that brings the logits `cpu` to [`REFERENCE_SPREAD`]: 1 where their spread is
+/// that already or more, where they are one value up to rounding ([`SPREAD_FLOOR`]) or where
+/// one of them is not a number.
+pub fn spread_factor(cpu: &[f32]) -> f64 {
+    let spread = spread(cpu);
+    let size = cpu.iter().fold(0f64, |m, &v| m.max((v as f64).abs()));
+    if spread >= REFERENCE_SPREAD || spread < SPREAD_FLOOR * size.max(1.0) || !size.is_finite() {
+        1.0
+    } else {
+        REFERENCE_SPREAD / spread
     }
 }
 
@@ -74,23 +186,32 @@ pub fn diff(pass: &'static str, pos: usize, dev: &[f32], cpu: &[f32]) -> Diff {
             .0
     };
     let max_abs = dev.iter().zip(cpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    // log-softmax of both in f64, then sum p_cpu * (log p_cpu - log p_dev).
-    let lse = |x: &[f32]| {
-        let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-        m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln()
-    };
-    let kl = if !finite || dev.len() != cpu.len() || cpu.iter().any(|v| !v.is_finite()) {
-        f64::INFINITY
-    } else {
+    // log-softmax of both in f64 (their logits times `f`), then sum p_cpu * (log p_cpu -
+    // log p_dev).
+    let comparable = finite && dev.len() == cpu.len() && cpu.iter().all(|v| v.is_finite());
+    let kl_at = |f: f64| {
+        let lse = |x: &[f32]| {
+            let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64 * f;
+            m + x.iter().map(|&v| (v as f64 * f - m).exp()).sum::<f64>().ln()
+        };
         let (ld, lc) = (lse(dev), lse(cpu));
         dev.iter()
             .zip(cpu)
             .map(|(&d, &c)| {
-                let lp = c as f64 - lc;
-                lp.exp() * (lp - (d as f64 - ld))
+                let lp = c as f64 * f - lc;
+                lp.exp() * (lp - (d as f64 * f - ld))
             })
             .sum::<f64>()
             .max(0.0)
+    };
+    let (kl, scaled) = if !comparable {
+        (f64::INFINITY, f64::INFINITY)
+    } else {
+        let kl = kl_at(1.0);
+        match spread_factor(cpu) {
+            f if f > 1.0 => (kl, kl_at(f)),
+            _ => (kl, kl),
+        }
     };
     Diff {
         pass,
@@ -98,6 +219,8 @@ pub fn diff(pass: &'static str, pos: usize, dev: &[f32], cpu: &[f32]) -> Diff {
         top: (top(dev), top(cpu)),
         kl,
         max_abs,
+        scaled,
+        spread: spread(cpu),
         finite,
     }
 }
@@ -338,12 +461,17 @@ pub fn diff_token(pass: &'static str, pos: usize, tok: u32, cpu: &[f32]) -> Diff
     } else {
         f32::INFINITY
     };
+    // (The second criterion: the gap as the logits brought to the reference spread have
+    // it.)
+    let scaled = if finite { gap as f64 * spread_factor(cpu) } else { f64::INFINITY };
     Diff {
         pass,
         pos,
         top: (tok, best.0),
         kl: gap as f64,
         max_abs: gap,
+        scaled,
+        spread: spread(cpu),
         finite,
     }
 }
@@ -527,6 +655,18 @@ thread_local! {
 /// a model whose passes on the device are unchecked says so where its device is read.
 pub fn unchecked() -> Option<String> {
     UNCHECKED.with(|u| u.borrow().clone())
+}
+
+thread_local! {
+    /// The rows of this thread's last check at a load ([`last_rows`]).
+    static LAST_ROWS: std::cell::RefCell<Vec<Diff>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests and measurements: the rows the last check at a load on this thread compared
+/// ([`at_load`]; empty when it compared nothing or was not run).
+#[doc(hidden)]
+pub fn last_rows() -> Vec<Diff> {
+    LAST_ROWS.with(|l| l.borrow().clone())
 }
 
 /// A check that compared nothing: said on stderr and kept for [`unchecked`].
@@ -731,6 +871,7 @@ pub fn mode(backend: &str) -> Mode {
 /// on Metal.
 pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     UNCHECKED.with(|u| u.borrow_mut().take());
+    LAST_ROWS.with(|l| l.borrow_mut().clear());
     let Some(b) = crate::gpu::active() else { return true };
     let mode = mode(b.name());
     if mode == Mode::Off {
@@ -742,6 +883,7 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     BY_PRODUCTS.with(|b| b.set(false));
     LEFT_OUT.with(|l| l.borrow_mut().take());
     let Some(diffs) = run() else { return true };
+    LAST_ROWS.with(|l| l.borrow_mut().clone_from(&diffs));
     if diffs.is_empty()
         && let Some(why) = LEFT_OUT.with(|l| l.borrow_mut().take())
     {
@@ -777,20 +919,24 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
         return true;
     }
     if std::env::var_os("OXINFER_GPU_CHECK_TRACE").is_some() {
-        // (By kind of pass, in the order they ran.)
-        let mut kinds: Vec<(&str, usize, f64)> = Vec::new();
+        // (By kind of pass, in the order they ran: the largest divergence, as the logits are
+        // and brought to the reference spread.)
+        let mut kinds: Vec<(&str, usize, f64, f64)> = Vec::new();
         for d in &diffs {
             match kinds.iter_mut().find(|k| k.0 == d.pass) {
-                Some(k) => (k.1, k.2) = (k.1 + 1, k.2.max(d.kl)),
-                None => kinds.push((d.pass, 1, d.kl)),
+                Some(k) => (k.1, k.2, k.3) = (k.1 + 1, k.2.max(d.kl), k.3.max(d.scaled)),
+                None => kinds.push((d.pass, 1, d.kl, d.scaled)),
             }
         }
-        let by: Vec<String> = kinds.iter().map(|(p, n, kl)| format!("{p} x{n} {kl:.5}")).collect();
+        let by: Vec<String> = kinds.iter().map(|(p, n, kl, sc)| format!("{p} x{n} {kl:.5} / {sc:.5}")).collect();
         eprintln!(
-            "[device self-check: {} positions in {:.3} s, at most {:.5} nats from the CPU ({})]",
+            "[device self-check: {} positions in {:.3} s, at most {:.5} nats from the CPU, {:.5} at a spread of {REFERENCE_SPREAD} (the \
+             logits' spread: {:.2} at least) ({})]",
             diffs.len(),
             t.elapsed().as_secs_f64(),
             diffs.iter().map(|d| d.kl).fold(0.0, f64::max),
+            diffs.iter().map(|d| d.scaled).fold(0.0, f64::max),
+            diffs.iter().map(|d| d.spread).fold(f64::INFINITY, f64::min),
             by.join(", ")
         );
         TOOK.with(|t| {
@@ -802,15 +948,11 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     let Some(bad) = diffs.iter().find(|d| !d.ok()) else { return true };
     let said = format!(
         "the {} GPU does not compute {what} as the CPU does (self-check at load: after the {} at position {} its \
-         next-token distribution is {} from the CPU's, likeliest token {} against {})",
+         next-token distribution is {}, likeliest token {} against {})",
         b.name(),
         bad.pass,
         bad.pos,
-        if bad.kl.is_finite() {
-            format!("{:.2} nats", bad.kl)
-        } else {
-            "not a number".into()
-        },
+        bad.apart(),
         bad.top.0,
         bad.top.1
     );
@@ -897,6 +1039,8 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
     }
     let mut all = true;
     let mut compared = 0usize;
+    // The criteria that failed, in the order met (the load's own: [`Diff::failed`]).
+    let mut failed: Vec<Failed> = Vec::new();
     let short = e.check_ids(PROMPT)?;
     // Past every backend's threshold for its prefill kernels (Metal: a chunk of 256 tokens).
     let mut long = Vec::new();
@@ -934,16 +1078,32 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         }
         for d in &diffs {
             all &= d.ok();
+            if let Some(f) = d.failed()
+                && !failed.contains(&f)
+            {
+                failed.push(f);
+            }
             let _ = writeln!(
                 s,
-                "  {:<7} position {:>4}: likeliest token {:>7} (device) {:>7} (CPU), {:.5} nats apart, largest logit difference {:.3}: {}",
+                "  {:<7} position {:>4}: likeliest token {:>7} (device) {:>7} (CPU), {:.5} nats apart, largest logit difference {:.3}, \
+                 logits' spread {:.2}{}: {}",
                 d.pass,
                 d.pos,
                 d.top.0,
                 d.top.1,
                 d.kl,
                 d.max_abs,
-                if d.ok() { "ok" } else { "DIFFERENT" }
+                d.spread,
+                // (The second criterion's figure where it is another: a flat distribution.)
+                if d.scaled != d.kl {
+                    format!(", {:.5} nats at a spread of {REFERENCE_SPREAD}", d.scaled)
+                } else {
+                    String::new()
+                },
+                match d.failed() {
+                    None => "ok".to_string(),
+                    Some(f) => format!("DIFFERENT ({})", f.what()),
+                }
             );
         }
     }
@@ -952,18 +1112,25 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
     }
     let _ = writeln!(
         s,
-        "verdict: {}",
-        if crate::gpu::active().is_none() {
-            "the model computes on the CPU"
-        } else if compared == 0 {
-            "the device ran none of this model's passes (no room on it now, or no device plan for this model): the model \
-             computes on the CPU, nothing to compare"
-        } else if all {
-            "the device agrees with the CPU within rounding on every pass"
-        } else {
-            "the device does NOT compute this model as the CPU does: run with --device cpu and send this report"
-        }
+        "criteria: at most {TOLERANCE_NATS} nats between the two next-token distributions, as they are and, for logits \
+         flatter than that, brought to a spread of {REFERENCE_SPREAD} (the load's check applies the same two)"
     );
+    let verdict = if crate::gpu::active().is_none() {
+        "the model computes on the CPU".to_string()
+    } else if compared == 0 {
+        "the device ran none of this model's passes (no room on it now, or no device plan for this model): the model \
+         computes on the CPU, nothing to compare"
+            .to_string()
+    } else if all {
+        "the device agrees with the CPU within rounding on every pass".to_string()
+    } else {
+        let by: Vec<&str> = failed.iter().map(|f| f.what()).collect();
+        format!(
+            "the device does NOT compute this model as the CPU does (failed by: {}): run with --device cpu and send this report",
+            by.join("; ")
+        )
+    };
+    let _ = writeln!(s, "verdict: {verdict}");
     Ok((s, all))
 }
 
@@ -1150,6 +1317,94 @@ mod tests {
         nan[5] = f32::NAN;
         let d = diff("step", 4, &nan, &cpu);
         assert!(!d.ok() && !d.finite && d.kl.is_infinite());
+        assert_eq!(d.failed(), Some(Failed::NotANumber));
+    }
+
+    /// Logits that have nothing to do with the CPU's, on distributions of every flatness:
+    /// the divergence shrinks with the spread and passes under the tolerance from a spread
+    /// of about half a logit down; the divergence at the reference spread stays where it is
+    /// and catches each. Rounding passes both at every spread.
+    #[test]
+    fn a_flat_distribution_does_not_hide_other_logits() {
+        // (Two fixed pseudo-random sets of unit spread.)
+        let noise = |seed: u32| -> Vec<f32> {
+            let mut s = seed;
+            (0..512)
+                .map(|_| {
+                    // The sum of four uniforms, centred: near enough a normal.
+                    let mut v = 0f32;
+                    for _ in 0..4 {
+                        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                        v += (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                    }
+                    v * 3f32.sqrt()
+                })
+                .collect()
+        };
+        let (a, b) = (noise(7), noise(99));
+        let mut missed = 0;
+        for spread in [8.0f32, 2.0, 1.0, 0.5, 0.25, 0.1, 0.01, 0.002] {
+            let cpu: Vec<f32> = a.iter().map(|v| v * spread).collect();
+            // Another result of the same scale; the same reversed and four times too large
+            // (what the injected faults return); one value for every token.
+            let other: Vec<f32> = b.iter().map(|v| v * spread).collect();
+            let reversed: Vec<f32> = cpu.iter().rev().map(|v| v * 4.0).collect();
+            let zero = vec![0f32; cpu.len()];
+            for (what, dev, least) in [("other", &other, 0.8), ("reversed", &reversed, 5.0), ("zero", &zero, 0.4)] {
+                let d = diff("step", 0, dev, &cpu);
+                assert!(!d.ok(), "spread {spread}, {what}: {d:?}");
+                // (At the reference spread or as it is, whichever is the sharper: never
+                // under what the same logits give at a spread of 1.)
+                assert!(d.scaled > least, "spread {spread}, {what}: {d:?}");
+                if d.kl <= TOLERANCE_NATS {
+                    // What the divergence alone let through.
+                    assert_eq!(d.failed(), Some(Failed::Flat), "spread {spread}, {what}");
+                    missed += 1;
+                } else {
+                    assert_eq!(d.failed(), Some(Failed::Distribution), "spread {spread}, {what}");
+                }
+                if spread >= 2.0 {
+                    assert_eq!(d.scaled, d.kl, "spread {spread}, {what}: compared once");
+                }
+            }
+            // Rounding: every logit off by a hundredth of the spread.
+            let near: Vec<f32> = cpu
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v + if i % 2 == 0 { 1e-2 } else { -1e-2 } * spread)
+                .collect();
+            let d = diff("step", 0, &near, &cpu);
+            assert!(
+                d.ok() && d.scaled < 1e-3 * (spread as f64).max(1.0).powi(2),
+                "spread {spread}: {d:?}"
+            );
+            // A constant added to every logit is the same distribution.
+            let shifted: Vec<f32> = cpu.iter().map(|v| v + 1.5).collect();
+            let d = diff("step", 0, &shifted, &cpu);
+            assert!(d.ok() && d.scaled < 1e-3, "spread {spread}: {d:?}");
+        }
+        // (At a spread of 0.25 and under, all three; at 0.5 two of them.)
+        assert!(missed >= 12, "the divergence alone missed {missed}");
+        // One value for every token on both sides, exactly or up to rounding: nothing to
+        // tell apart, and no rounding scaled up into a difference.
+        let flat = vec![2.0f32; 16];
+        assert!(diff("step", 0, &flat, &flat).ok());
+        let noisy: Vec<f32> = a.iter().map(|v| 30.0 + v * 1e-5).collect();
+        let other: Vec<f32> = b.iter().map(|v| 30.0 + v * 1e-5).collect();
+        assert_eq!(spread_factor(&noisy), 1.0);
+        assert!(diff("step", 0, &other, &noisy).ok());
+        // A chained token: the likeliest, and one from other logits.
+        let cpu: Vec<f32> = a.iter().map(|v| v * 0.02).collect();
+        let best = diff_token("chain", 0, 0, &cpu).top.1;
+        assert!(diff_token("chain", 0, best, &cpu).ok());
+        let worst = (0..cpu.len() as u32)
+            .min_by(|&i, &j| cpu[i as usize].total_cmp(&cpu[j as usize]))
+            .unwrap();
+        let d = diff_token("chain", 0, worst, &cpu);
+        assert!(d.kl <= TOLERANCE_NATS && d.failed() == Some(Failed::Flat), "{d:?}");
+        let cpu: Vec<f32> = a.iter().map(|v| v * 8.0).collect();
+        let d = diff_token("chain", 0, worst, &cpu);
+        assert_eq!(d.failed(), Some(Failed::Distribution), "{d:?}");
     }
 }
 

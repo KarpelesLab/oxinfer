@@ -55,8 +55,9 @@ fn passes() -> u64 {
 }
 
 /// The family at `dir`, loaded as `quant`, on a sound device and on a wrong one: the sound
-/// device's distance from the CPU in the check's pass (nats) and the wrong one's.
-fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64) {
+/// device's distance from the CPU in the check's pass (nats) and the wrong one's, then the
+/// same two with the logits brought to the reference spread (the check's second criterion).
+fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     let name = &format!("{name} {quant}");
     // A sound device: the load's check ran products on it, and kept it.
     let (before, plans) = (products(), passes());
@@ -84,7 +85,12 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64) {
         rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
         "{name}: the comparison's rows: {rows:?}"
     );
-    let near = rows[0].kl;
+    let (near, near_rel) = (rows[0].kl, rows[0].scaled);
+    // (And by the second criterion: 0.00000 too.)
+    assert!(
+        near_rel < devcheck::TOLERANCE_NATS / 10.0,
+        "{name}: a sound device is {near_rel} nats from the CPU at the reference spread"
+    );
     // (A tenth of the tolerance at most: 0.00000 on each of them on an RTX 5080.)
     assert!(
         near < devcheck::TOLERANCE_NATS / 10.0,
@@ -114,7 +120,12 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64) {
     oxinfer::gpu::inject_wrong(true);
     let rows = sound.device_check(&sentence, 2).unwrap();
     assert!(rows.len() == 1 && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
-    let far = rows[0].kl;
+    let (far, far_rel) = (rows[0].kl, rows[0].scaled);
+    // (The second criterion: never under the first.)
+    assert!(
+        far_rel >= far,
+        "{name}: {far_rel} nats at the reference spread, {far} as the logits are"
+    );
     // (Twice the tolerance at least: the tiny Kimi's flat distributions are 1.08 away, the
     // others 4.6 and more.)
     assert!(
@@ -147,8 +158,8 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64) {
     drop((e, sound));
     oxinfer::gpu::inject_wrong(false);
     oxinfer::gpu::trust_again();
-    eprintln!("[{name}: sound {near:.5} nats from the CPU's, wrong {far:.2}]");
-    (near, far)
+    eprintln!("[{name}: sound {near:.5} nats from the CPU's ({near_rel:.5} at the reference spread), wrong {far:.2} ({far_rel:.2})]");
+    (near, far, near_rel, far_rel)
 }
 
 #[test]
@@ -284,6 +295,9 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
     }
 
     assert!(!oxinfer::gpu::distrusted());
-    eprintln!("[sound and wrong, nats, by family and format: {:.5?}]", seen.borrow());
+    eprintln!(
+        "[sound and wrong, nats, then sound and wrong at the reference spread, by family and format: {:.5?}]",
+        seen.borrow()
+    );
     std::fs::remove_dir_all(&base).ok();
 }
