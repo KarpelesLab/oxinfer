@@ -1575,12 +1575,12 @@ impl SendPtr {
 }
 
 #[derive(Clone, Copy)]
-struct SendSel(*mut Option<Vec<u32>>);
+struct SendSel(*mut Vec<u32>);
 unsafe impl Send for SendSel {}
 unsafe impl Sync for SendSel {}
 impl SendSel {
     #[inline(always)]
-    fn get(self) -> *mut Option<Vec<u32>> {
+    fn get(self) -> *mut Vec<u32> {
         self.0
     }
 }
@@ -1619,6 +1619,73 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
     let s: Vec<f32> = idx.iter().map(|&i| sigmoid(logits[i])).collect();
     let sum: f32 = s.iter().sum();
     idx.into_iter().zip(s).map(|(i, s)| (i, s / sum * scale)).collect()
+}
+
+/// The positions an indexer chooses for each of its rows: row `r` (queries `q[r]`, `[heads,
+/// d]`, and head weights `w[r]`) scores the first `counts[r]` positions' keys (`keys`, `d`
+/// floats a position) as the sum over its heads of `w * relu(q . key)`, and takes the `topk`
+/// highest ([`crate::mistral4::top_positions`]).
+///
+/// A score is the same sum whatever the order of the loops around it, so they are ordered
+/// for the memory the keys take (half a kilobyte a position: 33 MB at 65,536 positions, half
+/// a gigabyte at a million): a block of keys that fits a core's cache is scored by every
+/// head of several rows before the next is read, and the few rows of a step, a drafting
+/// round or what is left of a prompt split their positions over the cores instead of their
+/// rows. Reading the keys once per head and row, on one core for a step, was what a long
+/// context cost: on Nano at 65,536 tokens a step took 93 to 123 ms where it takes 53 with a
+/// short prompt (docs/mistral-5.md has the figures after this).
+fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Vec<Vec<u32>> {
+    /// Rows a task scores together.
+    const GROUP: usize = 8;
+    /// Positions a task scores of a row whose positions are split.
+    const SPAN: usize = 4096;
+    // Keys a block: 32 KB of them.
+    let kb = (8192 / d.max(1)).max(1);
+    // Adds, for rows `r0..`, the scores of the positions from `lo` on to `ss[r - r0]` (a
+    // row's slice ends where its positions do).
+    let score = |r0: usize, ss: &mut [&mut [f32]], lo: usize| {
+        let hi = lo + ss.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut b0 = lo;
+        while b0 < hi {
+            let b1 = (b0 + kb).min(hi);
+            for (j, s) in ss.iter_mut().enumerate() {
+                let (r, e) = (r0 + j, b1.min(lo + s.len()));
+                if e <= b0 {
+                    continue;
+                }
+                for hh in 0..ni {
+                    let qh = &q[(r * ni + hh) * d..(r * ni + hh + 1) * d];
+                    let wh = w[r * ni + hh];
+                    for (o, key) in s[b0 - lo..e - lo].iter_mut().zip(keys[b0 * d..e * d].chunks(d)) {
+                        *o += wh * dot(qh, key).max(0.0);
+                    }
+                }
+            }
+            b0 = b1;
+        }
+    };
+    let n = counts.len();
+    let mut sel: Vec<Vec<u32>> = vec![Vec::new(); n];
+    if n < 2 * GROUP {
+        for (r, out) in sel.iter_mut().enumerate() {
+            let mut s = vec![0f32; counts[r]];
+            for_chunks(&mut s, SPAN, true, |ci, part| score(r, &mut [part], ci * SPAN));
+            *out = crate::mistral4::top_positions(&s, topk);
+        }
+        return sel;
+    }
+    let sp = SendSel(sel.as_mut_ptr());
+    crate::pool::run(n.div_ceil(GROUP), &|g| {
+        let (r0, r1) = (g * GROUP, ((g + 1) * GROUP).min(n));
+        let mut bufs: Vec<Vec<f32>> = counts[r0..r1].iter().map(|&c| vec![0f32; c]).collect();
+        let mut ss: Vec<&mut [f32]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
+        score(r0, &mut ss, 0);
+        for (j, s) in bufs.iter().enumerate() {
+            // SAFETY: each task writes the slots of its own rows.
+            unsafe { *sp.get().add(r0 + j) = crate::mistral4::top_positions(s, topk) };
+        }
+    });
+    sel
 }
 
 /// Whether a pass's products on a device are the float32 ones ([`crate::gpu::exact_here`]):
@@ -2679,27 +2746,10 @@ impl<'a> Mistral5Model<'a> {
         let mut q = vec![0f32; n * ni * d];
         linear(&ix.q, ni * d, h, &xr, n, &mut q);
         let _timer = prof::start(Cat::Attention);
-        let keys = cache.aux();
-        let sp = SendSel(sel.as_mut_ptr());
-        let rows = &rows;
-        crate::pool::run(n, &|r| {
-            let i = rows[r];
-            let p = start + i;
-            let mut s = vec![0f32; p + 1];
-            let mut dots = vec![0f32; p + 1];
-            for hh in 0..ni {
-                let qh = &q[(r * ni + hh) * d..(r * ni + hh + 1) * d];
-                let wh = w[r * ni + hh];
-                for (o, key) in dots.iter_mut().zip(keys.chunks(d)) {
-                    *o = dot(qh, key);
-                }
-                for (o, &v) in s.iter_mut().zip(&dots) {
-                    *o += wh * v.max(0.0);
-                }
-            }
-            // SAFETY: each task writes its own slot.
-            unsafe { *sp.get().add(i) = Some(crate::mistral4::top_positions(&s, topk)) };
-        });
+        let counts: Vec<usize> = rows.iter().map(|&i| start + i + 1).collect();
+        for (&i, chosen) in rows.iter().zip(index_select(&q, &w, cache.aux(), d, ni, &counts, topk)) {
+            sel[i] = Some(chosen);
+        }
         if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
             && let Some(Some(last)) = sel.last()
         {
@@ -2950,7 +3000,8 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     }
     /// No decode plan on any device: the device computes matrix products of this model, a
     /// prompt's long passes as GEMMs (float32 on CUDA) and, on CUDA, the trunk's matrices
-    /// of a one-token step (`device_steps`); a load compares both.
+    /// of a one-token step (`device_steps`) and, where it reads the host's memory, a
+    /// release's routed experts in both (`packed_products`); a load compares both.
     fn products_checked(&self) -> bool {
         true
     }
@@ -3653,6 +3704,43 @@ pub(crate) mod tests {
     /// every precision, with experts read in place and repacked, with the head's cache fed,
     /// for sessions of different lengths (some past the indexer's `topk`) and for more
     /// sessions than a pass takes; and the sessions go on as if they had stepped alone.
+    /// The indexer's choice of positions is the one of the definition (each row: every
+    /// position's score as the sum over the heads of `w * relu(q . key)`, the heads in
+    /// order, then the highest), score for score, whether the rows are few (their positions
+    /// split over the cores, past one span) or many (groups of rows a block of keys at a
+    /// time), and whatever the rows' numbers of positions.
+    #[test]
+    fn index_select_is_the_definition() {
+        let mut seed = 5u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+        };
+        let (d, ni, topk) = (24usize, 3usize, 50usize);
+        let positions = 9500usize;
+        let keys: Vec<f32> = (0..positions * d).map(|_| next()).collect();
+        for counts in [
+            vec![9500usize],
+            vec![4096, 4097, 9000],
+            (0..37).map(|r| 600 + 211 * r).collect::<Vec<_>>(),
+        ] {
+            let n = counts.len();
+            let q: Vec<f32> = (0..n * ni * d).map(|_| next()).collect();
+            let w: Vec<f32> = (0..n * ni).map(|_| next()).collect();
+            let got = index_select(&q, &w, &keys, d, ni, &counts, topk);
+            for (r, &c) in counts.iter().enumerate() {
+                let mut s = vec![0f32; c];
+                for hh in 0..ni {
+                    let qh = &q[(r * ni + hh) * d..(r * ni + hh + 1) * d];
+                    for (o, key) in s.iter_mut().zip(keys.chunks(d)) {
+                        *o += w[r * ni + hh] * dot(qh, key).max(0.0);
+                    }
+                }
+                assert_eq!(got[r], crate::mistral4::top_positions(&s, topk), "row {r} of {n}, {c} positions");
+            }
+        }
+    }
+
     /// What a load's check asks a card for is the trunk: every byte a step reads
     /// ([`Mistral5Model::streamed_bytes`]) less the routed experts it reads, whichever way
     /// the experts are held, and none of the other experts.
