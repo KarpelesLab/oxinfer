@@ -461,7 +461,12 @@ fn prepare_pixtral(
             false => src.image(i)?,
         };
         let px = tower.preprocess(&img.data, img.width, img.height);
-        let emb = tower.encode(&px);
+        // (Mistral 5's tower, the one with the area filter: its products on a device as the
+        // model's own are, `mistral5::with_gpu_exact`.)
+        let emb = match tower.cfg.area_resize {
+            true => crate::mistral5::with_gpu_exact(|| tower.encode(&px)),
+            false => tower.encode(&px),
+        };
         let n = emb.len() / text_hidden;
         eprintln!(
             "[image {what}: {}x{} -> {}x{} patches -> {} soft tokens, {:.2}s]",

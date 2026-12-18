@@ -21,6 +21,33 @@ use oxinfer::model::Quant;
 use oxinfer::safetensors::ModelFiles;
 use serde_json::json;
 
+/// A 24-bit BMP of a gradient.
+#[cfg(feature = "media")]
+fn bmp(path: &std::path::Path, w: usize, h: usize) {
+    let row = (w * 3).next_multiple_of(4);
+    let size = 54 + row * h;
+    let mut b = Vec::with_capacity(size);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&(size as u32).to_le_bytes());
+    b.extend_from_slice(&[0, 0, 0, 0]);
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(h as i32).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&((row * h) as u32).to_le_bytes());
+    b.extend_from_slice(&[0; 16]);
+    for y in 0..h {
+        for x in 0..w {
+            b.extend_from_slice(&[(x * 13 + y * 7) as u8, (x * 39) as u8, (y * 11 + 5) as u8]);
+        }
+        b.resize(b.len() + row - w * 3, 0);
+    }
+    std::fs::write(path, b).unwrap();
+}
+
 fn submissions() -> u64 {
     oxinfer::gpu::active()
         .and_then(|b| b.stats())
@@ -51,15 +78,24 @@ fn mistral5_prompt_products_on_the_device() {
     p["moe"]["expert_latent_dim"] = json!(64);
     p["gdp"]["qk_head_dim"] = json!(32);
     p["gdp"]["v_head_dim"] = json!(32);
+    // (A vision tower of the same widths, for its pass below.)
+    let mut tower = tiny::tiny_vision();
+    tower["hidden_size"] = json!(64);
+    tower["intermediate_size"] = json!(128);
+    p["vision_encoder"] = tower;
     let cfg: Mistral5Config = tiny::write_tiny(&dir, &p).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
+    let h_text = cfg.dim;
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    // Whether the family's default products are float32 here (a GPU without matrix units, M1
+    // to M4: `mistral5::gpu_exact`) or round their operands to half precision.
+    let floats = oxinfer::gpu::metal_half_gemms_without_units();
     // (Quantized at the load too, as `--quant` does: the device reads those formats in place.)
     for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
         let mut m = Mistral5Model::load(cfg.clone(), &files, quant).unwrap();
         m.load_mtp(&files).unwrap();
         let (h, v) = (m.cfg.dim, m.cfg.vocab_size);
         let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
-        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
 
         // The prompt in one pass and in chunks, then steps and the head's drafts.
         let run = |chunk: usize| {
@@ -79,7 +115,6 @@ fn mistral5_prompt_products_on_the_device() {
         // which are the CPU's GEMM bit for bit. The default ones are float32 too on a GPU without
         // matrix units (M1 to M4: `mistral5::gpu_exact`), and round their operands to half
         // precision on one that has them.
-        let floats = oxinfer::gpu::metal_half_gemms_without_units();
         for (asked, chunk) in [(false, 80), (false, 32), (false, 7), (true, 80), (true, 32), (true, 7)] {
             // (Quantized weights: the CPU's one-token kernels round a short pass's activations
             // to int8, so a short pass on the device, which only this test sends there, has
@@ -123,6 +158,36 @@ fn mistral5_prompt_products_on_the_device() {
             assert_eq!(top(&dev.1), top(&cpu.1), "chunks of {chunk}: the steps' best tokens");
         }
         oxinfer::gpu::set_exact(false);
+    }
+    // A picture's soft tokens: the tower's products on the device as the model's own are.
+    #[cfg(feature = "media")]
+    {
+        let pic = dir.join("pic.bmp");
+        bmp(&pic, 24, 24);
+        let pics = [pic];
+        let soft = || {
+            let req = oxinfer::mm::MmRequest::new(&dir, &pics, &[]);
+            oxinfer::mm::prepare(&req, &files, h_text).unwrap().1.remove(0).emb
+        };
+        let cpu = oxinfer::gpu::on_cpu(soft);
+        let before = submissions();
+        let dev = soft();
+        assert!(submissions() > before, "the tower ran no product on the device");
+        let other = dev.iter().zip(&cpu).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let scale = cpu.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let d = diff(&dev, &cpu);
+        eprintln!(
+            "the tower: {} soft tokens within {d:.2e} of the CPU's ({other} of {} values other bits, up to {scale:.2})",
+            dev.len() / h_text,
+            dev.len()
+        );
+        assert!(d <= 2e-2 * scale, "the tower's soft tokens differ by {d} (up to {scale})");
+        if floats {
+            assert!(
+                d <= 1e-4 * scale,
+                "the tower's float32 products: {d} from the CPU's (up to {scale})"
+            );
+        }
     }
     drop(files);
 

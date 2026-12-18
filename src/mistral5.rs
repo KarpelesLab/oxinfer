@@ -1441,10 +1441,20 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
 /// order) instead of 0.79 (not in the same order). Where the GPU has matrix units the half products are several
 /// times faster and stay (the engine's `gpu_exact` turns them off for every family); CUDA's
 /// products are float32 already and are left as they are.
+///
+/// The vision tower's products too ([`with_gpu_exact`] around its pass): there the float32
+/// ones cost 0.77 to 0.83 s against 0.62 s for a picture of 280 soft tokens, once a picture,
+/// and the picture's reply is then the CPU's token for token, which it was not.
 fn gpu_exact() -> bool {
     static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     SET.get_or_init(|| std::env::var("OXINFER_MISTRAL5_GPU_EXACT").ok().map(|v| v.trim() != "0"))
         .unwrap_or_else(crate::gpu::metal_half_gemms_without_units)
+}
+
+/// Runs `f`, a pass of the model or of its vision tower, with the float32 products on the
+/// device where [`gpu_exact`] says so.
+pub(crate) fn with_gpu_exact<R>(f: impl FnOnce() -> R) -> R {
+    if gpu_exact() { crate::gpu::exact_here(f) } else { f() }
 }
 
 impl<'a> Mistral5Model<'a> {
@@ -1709,7 +1719,7 @@ impl<'a> Mistral5Model<'a> {
 
     /// [`Self::forward_capture`]; with `record` the pass keeps what going back inside it
     /// takes ([`Self::truncate`]). The products a device takes are float32 ones where
-    /// [`gpu_exact`] says so.
+    /// [`gpu_exact`] says so ([`with_gpu_exact`]).
     fn forward_pass(
         &self,
         sess: &mut Mistral5Session,
@@ -1719,11 +1729,7 @@ impl<'a> Mistral5Model<'a> {
         feats: &mut Vec<f32>,
         record: bool,
     ) -> Vec<f32> {
-        if gpu_exact() {
-            crate::gpu::exact_here(|| self.forward_pass_as_is(sess, tokens, mm, layers, feats, record))
-        } else {
-            self.forward_pass_as_is(sess, tokens, mm, layers, feats, record)
-        }
+        with_gpu_exact(|| self.forward_pass_as_is(sess, tokens, mm, layers, feats, record))
     }
 
     fn forward_pass_as_is(
