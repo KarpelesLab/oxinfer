@@ -317,7 +317,8 @@ impl Header {
     /// ship the layer as a sidecar ([`mtp_sidecar_name`]).
     pub fn lacks_qwen_mtp(&self) -> bool {
         // (And llama.cpp's Mistral 5 files, whose conversions ship the head as `mtp-*.gguf`.)
-        (self.arch().starts_with("qwen") || self.arch() == "nemochonk") && self.arch_u64("nextn_predict_layers").unwrap_or(0) == 0
+        (self.arch().starts_with("qwen") || matches!(self.arch(), "nemochonk" | "mistral5"))
+            && self.arch_u64("nextn_predict_layers").unwrap_or(0) == 0
     }
 
     fn arch_u64(&self, k: &str) -> Option<usize> {
@@ -1856,29 +1857,26 @@ pub fn is_dspark_name(name: &str) -> bool {
 }
 
 /// The first file of the GGUF model in folder `dir` (a single `.gguf`, or part 1 of a split one;
-/// leaving out vision projectors, n-gram tables and `dspark*` / `*-DSpark.gguf` drafts), when the folder holds
-/// no other checkpoint.
+/// leaving out vision projectors, n-gram tables, `dspark*` / `*-DSpark.gguf` drafts and
+/// `mtp-*.gguf` heads), when the folder holds no other checkpoint. A folder that holds nothing
+/// but one `mtp-*.gguf` head (what `--mtp-from DIR` may name) is that file.
 pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
     if !dir.is_dir() || dir.join("config.json").is_file() {
         return None;
     }
-    let mut ggufs: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+    let (mut heads, mut ggufs): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) = std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.ends_with(".gguf")
-                && !is_mmproj_name(n)
-                && !is_mtp_name(n)
-                && !is_ngram_name(n)
-                && !is_dspark_name(n)
-                && split_name(n).is_none_or(|s| s.1 == 1)
+            n.ends_with(".gguf") && !is_mmproj_name(n) && !is_ngram_name(n) && !is_dspark_name(n) && split_name(n).is_none_or(|s| s.1 == 1)
         })
-        .collect();
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_mtp_name));
     ggufs.sort();
-    match ggufs.as_slice() {
-        [one] => Some(one.clone()),
+    heads.sort();
+    match (ggufs.as_slice(), heads.as_slice()) {
+        ([one], _) | ([], [one]) => Some(one.clone()),
         _ => None,
     }
 }
@@ -1905,6 +1903,29 @@ pub fn scalar_metadata(h: &Header) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder's model leaves out the files that go with one, and a folder of nothing but a
+    /// multi-token prediction head (`--mtp-from DIR`) is that head.
+    #[test]
+    fn model_in_dir_and_heads() {
+        let dir = crate::testdir::path("gguf-model-in-dir");
+        let touch = |sub: &str, names: &[&str]| {
+            let d = dir.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            for n in names {
+                std::fs::write(d.join(n), b"").unwrap();
+            }
+            d
+        };
+        let d = touch("both", &["m-Q4_K_M.gguf", "mtp-m-BF16.gguf", "mmproj-m-BF16.gguf"]);
+        assert_eq!(model_in_dir(&d), Some(d.join("m-Q4_K_M.gguf")));
+        let d = touch("head", &["mtp-m-Q8_0.gguf"]);
+        assert_eq!(model_in_dir(&d), Some(d.join("mtp-m-Q8_0.gguf")));
+        let d = touch("heads", &["mtp-m-Q8_0.gguf", "mtp-m-BF16.gguf"]);
+        assert_eq!(model_in_dir(&d), None);
+        let d = touch("two", &["a.gguf", "b.gguf", "mtp-a.gguf"]);
+        assert_eq!(model_in_dir(&d), None);
+    }
 
     /// The added tokens of DeepSeek V4.1 that its `tokenizer.json` does not mark special, by
     /// their ids in the release's vocabulary.
