@@ -106,6 +106,44 @@ pub(crate) fn packed_names(files: &ModelFiles) -> std::collections::HashSet<Stri
         .collect()
 }
 
+/// Bytes the MXFP4 experts of a release take once repacked into ggml's blocks, in memory
+/// ([`crate::model::mxfp4_matrix`]: 17 bytes for the release's 16 and its scale byte apart); 0
+/// for a GGUF file, whose experts are read in place.
+pub fn repacked_bytes(files: &ModelFiles) -> u64 {
+    files
+        .names()
+        .filter(|n| n.ends_with(".weight_packed"))
+        .filter_map(|n| files.info(n))
+        .map(|i| (i.end - i.start) as u64 / 16 * 17)
+        .sum()
+}
+
+/// Errors when the machine cannot hold the repacked experts of a release
+/// ([`repacked_bytes`]) beside the rest of its weights: loading it would take the system into
+/// swap. (Most of the 258 GB of Flash's release. A conversion that keeps the experts as MXFP4
+/// is mapped.)
+fn repack_room(files: &ModelFiles) -> Result<()> {
+    let repack = repacked_bytes(files);
+    let Some(av) = crate::platform::available_memory().filter(|_| repack > 0) else {
+        return Ok(());
+    };
+    // The rest is mapped (the engine and the CLI map a release) or already in memory.
+    let rest = match files.mappings() {
+        Some(_) => files.total_bytes().saturating_sub(repack),
+        None => 0,
+    };
+    if repack + rest > av {
+        bail!(
+            "Mistral 5: the release's MXFP4 experts are repacked in memory ({:.0} GB, beside {:.0} GB of other weights) and {:.0} GB \
+             are available: use a GGUF conversion that keeps the experts as MXFP4 (MXFP4_MOE), which is read in place",
+            repack as f64 / 1e9,
+            rest as f64 / 1e9,
+            av as f64 / 1e9
+        );
+    }
+    Ok(())
+}
+
 /// The name a tensor of Mistral's layout is read under: the vision tower and projector as
 /// transformers names them (what [`crate::pixtral`] reads, see
 /// [`crate::mistral4::native_name`]), the MXFP4 experts as compressed-tensors names them
@@ -986,8 +1024,15 @@ impl<'a> Loader<'a, '_> {
             if ["", ".q8", ".q4"].iter().any(|s| self.files.has(&format!("{stacked}{s}"))) {
                 return load_lin_experts(self.files, &stacked, ne, n_out, n_in, self.quant);
             }
-            (0..ne)
-                .map(|e| self.lin(&format!("{p}experts.{e}.{w}.weight"), n_out, n_in))
+            // (One tensor an expert, on the pool: a release's are repacked as they load, 50 GB
+            // of Nano's.)
+            let slots: Vec<std::sync::Mutex<Option<Result<Lin<'a>>>>> = (0..ne).map(|_| std::sync::Mutex::new(None)).collect();
+            crate::pool::run(ne, &|e| {
+                *slots[e].lock().unwrap() = Some(self.lin(&format!("{p}experts.{e}.{w}.weight"), n_out, n_in));
+            });
+            slots
+                .into_iter()
+                .map(|s| s.into_inner().unwrap().expect("every expert was loaded"))
                 .collect()
         };
         let bn = format!("{p}router_biases");
@@ -1125,6 +1170,7 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
 impl<'a> Mistral5Model<'a> {
     pub fn load(cfg: Mistral5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
         let quant = Quant::stored(files).unwrap_or(quant);
+        repack_room(files)?;
         let ld = Loader { files, cfg: &cfg, quant };
         let (h, v) = (cfg.dim, cfg.vocab_size);
         let embed = Table::load(files, "tok_embeddings.weight", v, h, table_quant(quant))?;
@@ -1703,21 +1749,25 @@ impl<'a> Mistral5Model<'a> {
         let mut lat = vec![0f32; t * l];
         linear(&m.down, l, h, sc, t, &mut lat);
         let mut y = vec![0f32; t * l];
-        if t == 1 {
-            // Decode: every chosen expert sees the same row, so the first matmuls run as one batch.
-            let r = &routes[0];
-            let mut a = vec![vec![0f32; f]; r.len()];
-            let mut jobs: Vec<(&Lin, usize, &mut [f32])> =
-                r.iter().zip(a.iter_mut()).map(|(&(e, _), o)| (&m.w1[e], f, &mut o[..])).collect();
-            linear_multi(&mut jobs, l, &lat, 1);
-            let mut o = vec![0f32; l];
-            for (&(e, w), a) in r.iter().zip(a.iter_mut()) {
-                act(a, c.clamp);
-                if let Some(k) = hook {
-                    k.apply(Target::Expert(e), a, f);
+        if t <= decode_max_tokens() {
+            // Decode, and the few tokens of a drafting round's verification, a token at a time
+            // (the bits of a one-token step): every chosen expert sees the same row, so the
+            // first matmuls run as one batch.
+            for (ti, r) in routes.iter().enumerate() {
+                let (lat, y) = (&lat[ti * l..(ti + 1) * l], &mut y[ti * l..(ti + 1) * l]);
+                let mut a = vec![vec![0f32; f]; r.len()];
+                let mut jobs: Vec<(&Lin, usize, &mut [f32])> =
+                    r.iter().zip(a.iter_mut()).map(|(&(e, _), o)| (&m.w1[e], f, &mut o[..])).collect();
+                linear_multi(&mut jobs, l, lat, 1);
+                let mut o = vec![0f32; l];
+                for (&(e, w), a) in r.iter().zip(a.iter_mut()) {
+                    act(a, c.clamp);
+                    if let Some(k) = hook {
+                        k.apply_rows(Target::Expert(e), a, f, &[ti]);
+                    }
+                    linear(&m.w2[e], l, f, a, 1, &mut o);
+                    axpy(y, w, &o);
                 }
-                linear(&m.w2[e], l, f, a, 1, &mut o);
-                axpy(&mut y, w, &o);
             }
         } else {
             // Each expert's tokens gathered into one segment (padded to whole GEMM tiles), all
@@ -2578,6 +2628,20 @@ pub(crate) mod tests {
                     assert!(got.iter().all(|x| x.is_finite()));
                     let d = max_diff(&whole, &got);
                     assert!(!exact || d < 2e-4, "{case} {quant:?} chunks of {chunk}: {d}");
+                }
+                // A pass of a few tokens (a drafting round's verification) has the bits of
+                // its tokens' one-token steps, at every precision.
+                for k in [2usize, 4, 7] {
+                    let (mut a, mut b) = (m.new_session(), m.new_session());
+                    m.forward_hidden(&mut a, &tokens[..9]);
+                    m.forward_hidden(&mut b, &tokens[..9]);
+                    let steps: Vec<f32> = tokens[9..9 + k].iter().flat_map(|&t| m.forward_hidden(&mut a, &[t])).collect();
+                    let pass = m.forward_hidden(&mut b, &tokens[9..9 + k]);
+                    assert!(
+                        steps == pass,
+                        "{case} {quant:?}: a pass of {k} tokens differs from its steps by {}",
+                        max_diff(&steps, &pass)
+                    );
                 }
                 let logits = m.forward(&mut m.new_session(), &tokens);
                 assert_eq!(logits.len(), cfg.vocab_size);

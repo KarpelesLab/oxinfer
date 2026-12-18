@@ -1,0 +1,120 @@
+//! Mistral 5 on CUDA, on a tiny random checkpoint wide enough for the device's products
+//! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan, so a
+//! prompt's passes send their matrix products to the device and one-token steps run on the
+//! CPU. The device's prompt passes must agree with the CPU's within the half-precision
+//! products' rounding, the steps after a device prompt too, the multi-token prediction head's
+//! drafts must be the CPU's, and a reply through the engine must not depend on the device.
+//!
+//! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU
+//! backend and lowers its floor for a product (`OXINFER_CUDA_MIN_T`, `OXINFER_CUDA_MIN_FLOPS`).
+
+#![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+
+mod isolate;
+
+use oxinfer::engine::{Engine, EngineOptions};
+use oxinfer::mistral5::{Mistral5Config, Mistral5Model, tiny};
+use oxinfer::model::Quant;
+use oxinfer::safetensors::ModelFiles;
+use serde_json::json;
+
+fn launches() -> u64 {
+    oxinfer::gpu::active()
+        .and_then(|b| b.stats())
+        .and_then(|s| {
+            s.split(" launches")
+                .next()
+                .and_then(|n| n.rsplit(' ').next().and_then(|n| n.parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn mistral5_prompt_products_on_the_device() {
+    // Every product of a pass of two tokens or more is the device's (the tiny model's are far
+    // below the floor of a real one). Before any thread of the test reads the environment.
+    // SAFETY: the only test of this binary, nothing else runs yet.
+    unsafe {
+        std::env::set_var("OXINFER_CUDA_MIN_T", "2");
+        std::env::set_var("OXINFER_CUDA_MIN_FLOPS", "0");
+    }
+    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
+    let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
+        eprintln!("no CUDA device: skipped");
+        return;
+    };
+    let dir = oxinfer::testdir::path("cuda-mistral5");
+    // Widths in multiples of the device's tiles of 64 outputs and 32 inputs.
+    let mut p = tiny::tiny_params(
+        tiny::TINY_VOCAB,
+        json!({"dim": 64, "head_dim": 16, "hidden_dim": 128, "max_position_embeddings": 4096}),
+    );
+    p["moe"]["expert_hidden_dim"] = json!(128);
+    p["moe"]["expert_latent_dim"] = json!(64);
+    p["gdp"]["qk_head_dim"] = json!(32);
+    p["gdp"]["v_head_dim"] = json!(32);
+    let cfg: Mistral5Config = tiny::write_tiny(&dir, &p).unwrap();
+    let files = ModelFiles::open(&dir, true).unwrap();
+    let mut m = Mistral5Model::load(cfg, &files, Quant::Bf16).unwrap();
+    m.load_mtp(&files).unwrap();
+    let (h, v) = (m.cfg.dim, m.cfg.vocab_size);
+    let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+
+    // The prompt in one pass and in chunks, then steps and the head's drafts.
+    let run = |chunk: usize| {
+        let mut s = m.new_session();
+        let mut hs = Vec::new();
+        for c in ids[..80].chunks(chunk) {
+            hs.extend(m.forward_hidden(&mut s, c));
+        }
+        let drafts = m.mtp_draft(&mut s, ids[80], 3, &[]);
+        let mut steps = Vec::new();
+        for &t in &ids[80..] {
+            steps.extend(m.forward_hidden(&mut s, &[t]));
+        }
+        (hs, steps, drafts)
+    };
+    let cpu = oxinfer::gpu::on_cpu(|| run(80));
+    let scale = cpu.0.iter().fold(0f32, |a, b| a.max(b.abs()));
+    let tol = 2e-2 * scale;
+    for chunk in [80, 32, 7] {
+        let before = launches();
+        let dev = run(chunk);
+        assert!(launches() > before, "chunks of {chunk}: no product ran on the device");
+        let (dp, ds) = (diff(&dev.0, &cpu.0), diff(&dev.1, &cpu.1));
+        eprintln!(
+            "chunks of {chunk}: prompt within {dp:.2e}, steps within {ds:.2e} of the CPU's (states up to {scale:.2}), {} launches",
+            launches() - before
+        );
+        assert!(dp <= tol, "chunks of {chunk}: the prompt's states differ by {dp} (up to {scale})");
+        assert!(ds <= tol, "chunks of {chunk}: the steps' states differ by {ds} (up to {scale})");
+        assert_eq!(dev.0.len(), 80 * h);
+        assert_eq!(dev.2, cpu.2, "chunks of {chunk}: the head's drafts");
+        // The same best token at every position.
+        let top = |hs: &[f32]| -> Vec<u32> { m.logits(hs, hs.len() / h).chunks(v).map(oxinfer::sampler::argmax).collect() };
+        assert_eq!(top(&dev.1), top(&cpu.1), "chunks of {chunk}: the steps' best tokens");
+    }
+    drop(m);
+    drop(files);
+
+    // Through the engine: the reply with the device is the reply without, plain and with the
+    // head's rounds.
+    // (The checkpoint above has the tiny tokenizer: `tekken.json` is beside it.)
+    let reply = |mtp: bool| {
+        let mut o = EngineOptions::default();
+        o.set("max_tokens", "24").unwrap();
+        o.prompt_cache = None;
+        o.mtp = mtp;
+        let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        let text = "The river and the lantern. ".repeat(8);
+        e.send(&text, &mut |_| oxinfer::generate::Flow::Continue).unwrap().tokens
+    };
+    let want = oxinfer::gpu::on_cpu(|| reply(false));
+    assert!(!want.is_empty());
+    let before = launches();
+    assert_eq!(reply(false), want, "the reply with the device");
+    assert!(launches() > before, "the engine's prompt ran no product on the device");
+    assert_eq!(reply(true), want, "the reply with the device and the MTP head");
+    std::fs::remove_dir_all(&dir).ok();
+}

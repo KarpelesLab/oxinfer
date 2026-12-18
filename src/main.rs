@@ -4152,7 +4152,9 @@ fn run_mistral5(mut args: Args) -> Result<()> {
         );
         args.stream = true;
     }
-    args.mmap |= args.stream;
+    // (A release is mapped: its MXFP4 experts are repacked in memory at the load, and a copy
+    // of the file's would be kept for nothing.)
+    args.mmap |= args.stream || oxinfer::mistral5::is_native_dir(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     let mut model = oxinfer::mistral5::Mistral5Model::load(cfg, &files, args.quant)?;
     // --mtp: the checkpoint's multi-token prediction head, or the `mtp-*.gguf` beside a

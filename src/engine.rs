@@ -3021,8 +3021,15 @@ impl Engine {
             crate::pixtral::Mmproj::File(p) => crate::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), opts.cache_dir.as_deref())?),
             m => m.clone(),
         };
-        // (Amazon Ergo's experts are read in place, never copied: always mapped.)
-        let mmap = opts.mmap || stream.is_some() || too_big || exp || family == Family::Ergo;
+        // (Amazon Ergo's experts are read in place, never copied: always mapped. So is a
+        // Mistral 5 release: its MXFP4 experts are repacked in memory at the load, and a copy
+        // of the file's would be 50 GB of Nano's kept for nothing.)
+        let mmap = opts.mmap
+            || stream.is_some()
+            || too_big
+            || exp
+            || family == Family::Ergo
+            || (family == Family::Mistral5 && crate::mistral5::is_native_dir(&dir));
         let files = {
             let mut f = ModelFiles::open(&dir, !mmap)?;
             crate::lamq::configure(&mut f, opts.router_mode.as_deref(), opts.cold_cache_mb)?;

@@ -4,10 +4,11 @@
 //! after feeding each of them, and with `--mtp` there `mtp_logits` `[depth, vocab]`):
 //!
 //! ```text
-//! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]
+//! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K]
 //! mistral5_check --write-tiny DIR [--bf16-experts] [--logit-bias] [--decay-min X]
 //! mistral5_check --tokenize MODEL FILE
 //! mistral5_check --chat MODEL FILE
+//! mistral5_check --plan SPEC CACHE
 //! ```
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
@@ -16,7 +17,9 @@
 //! `--write-tiny` writes the tiny random checkpoint of `oxinfer::mistral5::tiny` (Mistral's
 //! layout: `params.json`, `consolidated.safetensors`), which the reference script reads too.
 //! `--tokenize` prints the ids of each line of FILE (a JSON string each), as literal text;
-//! `--chat` those of the prompt of each line's conversation (see `chat_prompt`).
+//! `--chat` those of the prompt of each line's conversation (see `chat_prompt`). `--plan` lists
+//! the files the hub would be asked for a repo id or `org/name:QUANT` (nothing is fetched but
+//! the listing and the few small files that decide).
 
 use anyhow::{Context, Result};
 use oxinfer::mistral5::{Mistral5Config, Mistral5Model};
@@ -150,6 +153,23 @@ fn main() -> Result<()> {
     if model == "--write-tiny" {
         return write_tiny(args);
     }
+    #[cfg(feature = "hf")]
+    if model == "--plan" {
+        // What `SPEC` (a repo id, `org/name:QUANT`) would fetch into CACHE: nothing is downloaded.
+        let spec = args.next().context("--plan SPEC CACHE")?;
+        let cache = args.next().context("--plan SPEC CACHE")?;
+        let p = oxinfer::hf::plan(&spec, Some(Path::new(&cache)))?.to_json();
+        let files = p["files"].as_array().cloned().unwrap_or_default();
+        println!("{spec}: {} files, {:.2} GB", files.len(), p["total"].as_f64().unwrap_or(0.0) / 1e9);
+        for f in files {
+            println!(
+                "  {:8.2} GB  {}",
+                f["size"].as_f64().unwrap_or(0.0) / 1e9,
+                f["name"].as_str().unwrap_or("?")
+            );
+        }
+        return Ok(());
+    }
     if model == "--tokenize" {
         // Each line of FILE is a JSON string; prints its ids, and checks that they decode back.
         let dir = args.next().context("--tokenize MODEL FILE")?;
@@ -176,7 +196,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let refp = args.next().context(usage)?;
-    let (mut chunk, mut cpu, mut mmap) = (None, false, false);
+    let (mut chunk, mut cpu, mut mmap, mut rows) = (None, false, false, 0usize);
     let mut quant = oxinfer::model::Quant::Bf16;
     let mut dump: Option<String> = None;
     while let Some(a) = args.next() {
@@ -184,6 +204,7 @@ fn main() -> Result<()> {
             "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
             "--quant" => quant = oxinfer::model::Quant::parse(&args.next().context("--quant Q")?).context("--quant bf16|q8|q4")?,
             "--cpu" => cpu = true,
+            "--rows" => rows = args.next().context("--rows K")?.parse::<usize>()?,
             "--mmap" => mmap = true,
             "--dump" => dump = Some(args.next().context("--dump FILE")?),
             other => anyhow::bail!("unknown argument {other}"),
@@ -197,7 +218,8 @@ fn main() -> Result<()> {
     oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
     let dir = Path::new(&model);
     let cfg = Mistral5Config::load(dir)?;
-    let files = ModelFiles::open(dir, !mmap)?;
+    // (A release is mapped, as the engine does: its experts are repacked in memory.)
+    let files = ModelFiles::open(dir, !mmap && !oxinfer::mistral5::is_native_dir(dir))?;
     let t0 = std::time::Instant::now();
     let mut m = Mistral5Model::load(cfg, &files, quant)?;
     if Mistral5Model::has_mtp_weights(&files) {
@@ -237,6 +259,24 @@ fn main() -> Result<()> {
         let next = oxinfer::sampler::argmax(&ours[ours.len() - vocab..]);
         let got = m.mtp_draft_logits(&mut sess, next, want.len() / vocab);
         report("MTP drafts", &got, &want, vocab);
+    }
+    if rows > 0 {
+        // A pass of K tokens against the same tokens one at a time, from the same session:
+        // what a drafting round's verification is to plain decoding.
+        let toks: Vec<u32> = (0..rows).map(|i| ids[i % ids.len()]).collect();
+        for k in 2..=rows {
+            let (mut a, mut b) = (m.new_session(), m.new_session());
+            m.forward_hidden(&mut a, &ids);
+            m.forward_hidden(&mut b, &ids);
+            let one: Vec<f32> = toks[..k].iter().flat_map(|&t| m.forward_hidden(&mut a, &[t])).collect();
+            let pass = m.forward_hidden(&mut b, &toks[..k]);
+            let max = one.iter().zip(&pass).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let same = one.iter().zip(&pass).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
+            println!(
+                "a pass of {k} tokens against {k} steps: max diff {max:.3e}, {same} of {} values the same bits",
+                one.len()
+            );
+        }
     }
     if st.info("gen").is_some() {
         let gen_ids = i64s(&st, "gen")?;
