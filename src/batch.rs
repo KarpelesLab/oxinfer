@@ -463,7 +463,9 @@ impl Group {
         let (Some(oldest), Some((end, took))) = (st.pending.first().map(|p| p.since), st.batch_end) else {
             return false;
         };
-        end.max(oldest).elapsed() < (2 * took).min(Duration::from_millis(self.opts.prompt_burst))
+        // (Compared, not `Ord::max`: the browser's clock is a float of milliseconds.)
+        let since = if oldest > end { oldest } else { end };
+        since.elapsed() < (2 * took).min(Duration::from_millis(self.opts.prompt_burst))
     }
 
     /// The requests that take the replies' share of the time: those decoding in batched steps
