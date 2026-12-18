@@ -161,6 +161,7 @@ feature of the released models) and on the released Nano.
 | Nano, `--quant q4` | 2.8 / 4.4e-2 (4/6) | 5.3 / 2.8e-2 (2/3) | 12.7 / 1.9 (0/3) |
 | Nano, AtomicChat's `Q4_K_M` GGUF | 2.3 / 2.0e-2 (6/6) | 1.4 / 9.5e-3 (3/3) | |
 | Nano, AtomicChat's `IQ2_S` GGUF | 7.1 / 2.1e-1 (6/6) | 7.2 / 1.3e-1 (2/3) | |
+| Nano, mrfakename's `Q3_K_M` GGUF | 3.0 / 3.9e-2 (6/6) | 2.9 / 4.9e-2 (2/3) | |
 
 Hidden states agree within 9.4e-6 on the tiny checkpoints and 2.2e-5 on Nano (values up to
 about 10). Passes of 7 tokens and of 1 give the same figures to every digit shown, because
@@ -273,6 +274,8 @@ and 3687 tokens followed by 128 tokens of reply; tokens a second.
 | AtomicChat `Q4_K_M` GGUF, CPU | 38.0 to 39.2 | 120.4 to 120.9 | 16.7 to 21.8 |
 | AtomicChat `IQ2_S` GGUF (28.8 GB), CUDA | 44.6 to 45.0 | 144.7 | 17.0 to 19.4 |
 | AtomicChat `IQ2_S` GGUF, CPU | 45.6 | 130.4 | 18.0 to 19.6 |
+| mrfakename `Q3_K_M` GGUF (47.7 GB, the fork's layout), CUDA | 47.1 to 48.0 | 152.8 | 19.7 to 20.8 |
+| mrfakename `Q3_K_M` GGUF, CPU | 45.4 | 119.5 | 17.6 to 23.4 |
 
 Decoding is bound by memory bandwidth: the release reads 9.4 GB a token (the bf16 trunk and
 shared experts; the 10 routed experts of each of the 28 mixtures are 0.9 GB of it), `--quant q8` 5.8 GB
@@ -357,7 +360,13 @@ been run on its weights yet.
   `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16). `IQ2_S` (2.4 GB
   read a token) calls a tool and describes a picture correctly, but at a KL of 0.1 to 0.2
   from the release it reasons in circles: the test questions the other files answer in 60
-  to 200 tokens were still being thought about at 700. The
+  to 200 tokens were still being thought about at 700. mrfakename's Nano `Q3_K_M` (the
+  fork's `mistral5` layout, which its Flash files use too; 3.4 GB read a token) passes the
+  same server checks as `Q4_K_M` (chat, tools on both endpoints, the reasoning efforts, a
+  picture, a request sent again and after another conversation) and drafts with
+  Serveurperso's `mtp` file beside it (2.37 tokens a pass, 14.6 tok/s against 19.8 plain).
+  Its converter writes every tensor with four dimensions, which the first real file showed
+  and the tiny fixture now reproduces. The
   conversions with the head inside the file (`-MTP`) and the `MXFP4_MOE`, `Q8_0` and `BF16`
   model files were read by their headers only (metadata and tensor names and shapes), and
   the layouts by the tiny fixtures of `mistral5::tests::gguf_dialects`, not downloaded.
