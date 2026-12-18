@@ -46,13 +46,14 @@ mixture of experts). What is new against the families already here:
   projection of the shortcut, RMS-norms their weighted sum and projects it back; a shared
   expert reads the feed-forward's own input. The activation is `(16 tanh(relu(x) / 16))^2`.
 - **MXFP4 experts in the release itself.** The routed experts are stored as 4-bit MXFP4
-  (`experts_fake_quant: "mxfp4"`: the model was trained for it), the rest as bf16 holding FP8
-  values.
+  (`experts_fake_quant: "mxfp4"`: the model was trained for it), the rest as bf16, 112
+  matrices of it with the scales (`qscale_weight`) Mistral's server rounds them to FP8 with.
 
-Everything runs in float32 on the stored weights. Mistral's vLLM model also rounds activations
-to FP8 at run time and keeps FP8 attention and indexer caches and bf16 residual streams; that
-is a serving optimization, not part of the weights, and is not reproduced: outputs differ from
-the reference in the low bits (see [Decisions](#decisions-and-what-is-not-done)).
+Everything runs in float32 on the stored weights. Mistral's vLLM model also rounds those 112
+matrices and the activations to FP8 at its load and at run time and keeps FP8 attention and
+indexer caches and bf16 residual streams; that is a serving optimization, not part of the
+weights, and is not reproduced by default: outputs differ from that server's (see
+[Decisions](#decisions-and-what-is-not-done)).
 
 ## Checkpoints
 
@@ -176,9 +177,7 @@ makes a drafting round's verification the same as plain decoding (unit test
 `mistral5::tests::passes_agree`, at bf16, q8 and q4).
 
 The numpy reference takes about a minute a token on Nano, hence the 6 tokens. The last three
-rows are what quantizing costs, against the same reference: the trunk already holds FP8
-values the model was trained with, and a second rounding shows more than on a bf16-trained
-model. `--quant q8` keeps every top token of the 9 positions at a KL of 1e-3 to 4e-3;
+rows are what quantizing costs, against the same reference. `--quant q8` keeps every top token of the 9 positions at a KL of 1e-3 to 4e-3;
 `--quant q4` changes 3 of 9 and all three of the head's drafts on this prompt (in a real reply
 the head's drafts are kept as often, 2.56 tokens a pass against 2.61), about twice the
 distance of a `Q4_K_M` conversion. The release as stored is the default and the
@@ -538,10 +537,21 @@ machine it fits in.
   device plan would not help (the steps are bound by the memory both share); on a discrete
   card it would, and is not written. Nothing was run on a discrete card: no room of a plan
   is taken there, only the passes' own.
-- **The trunk is not kept as FP8.** The release's bf16 trunk holds FP8 values with a
-  power-of-two scale per 32 columns (`qscale_weight`), so it could be held at one byte a
-  weight with the same values, about halving the bytes read per token. It is read as bf16;
-  `--quant q8` gives that bandwidth with int8 rounding (15.7 against 11 tok/s).
+- **The trunk is not kept as FP8.** 112 of Nano's bf16 matrices (2.61 GB) come with a
+  power-of-two scale per 32 columns (`qscale_weight`), and this page said until December 19
+  that they hold FP8 values. They do not: 5.92% of their values are on the E4M3 grid times
+  their scale, where chance is 6.25% (`mistral5_check --fp8-grid`, every value of every such
+  matrix). Mistral's vLLM model rounds them to E4M3 when it loads (`quantize_weight_to_mxfp8`),
+  which changes the model: against the numpy reference on the stored values the prefill
+  logits move by up to 0.78 (KL 1.5e-3, every top token the same), a step's by 0.61 (KL
+  1.5e-3). `OXINFER_MISTRAL5_TRUNK=fp8` does that rounding at the load and keeps the
+  matrices at one byte a weight (8.17 GB read a token against 9.40), and is slower: 8.6
+  against 11.3 tok/s on the DGX Spark's CPU (the FP8 kernel decodes at 73 GB/s where bf16
+  is read at 114), 10.2 with CUDA, whose kernels do not take the format here. `fp8-bf16`
+  holds the same rounded values as bf16 (the same logits against the reference). The default is
+  the stored values (`stored`): they are what the files hold, and nothing is gained by
+  leaving them. Unit test `mistral5::tests::fp8_trunk`; `tests/cuda_mistral5.rs` runs the
+  switch on a CUDA device.
 - **`--mtp` is off by default** ([Speculative decoding](#speculative-decoding); on a Mac it
   loses 17 to 45% on code, [On a Mac](#on-a-mac-metal)).
 - **Images come before their message's text**, wherever the request put them, as
