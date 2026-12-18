@@ -200,7 +200,8 @@ model has them, as long as 0.5 s of the load has not gone into it:
 stops at the first pass that differs; `oxinfer doctor` goes on and prints all of them.
 
 **A model whose short passes the device does not run.** The families without a decode plan
-on Metal (Mistral 5, Mistral Large 4) compute their one-token steps and short prompt passes
+on Metal (Mistral 5, Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon,
+DeepSeek V4) compute their one-token steps and short prompt passes
 on the CPU with either device; the GPU takes the matrix products of a prompt's longer passes,
 from 16 tokens and from a size of product on. The check's 13 tokens and two steps therefore
 ran nothing on the GPU, were run a second time on the CPU, agreed with themselves, and the
@@ -209,7 +210,19 @@ the load of such a model, and nothing said so. The check now counts what the dev
 that is nothing, the sentence is fed again and again as one prompt pass of 16, 32, 64 and 128
 tokens in turn, until the device runs products of it; that pass is then run on the CPU and
 the two compared (one position, shown as `prefill`). A model that says it has no steps on
-any device (Mistral 5) goes straight to that pass. Where no length reaches the device (a
+the device (each of the families above) goes straight to that pass. Where the device takes
+the last token's output projection and nothing of the layers at any length, the first such
+pass is the one compared.
+
+In that pass the host's share, on both sides, runs on its exact prompt products. By default
+a prompt pass of quantized weights (`--quant q8` / `q4`, a GGUF file) rounds its activations
+to int8 on the CPU, where a device's products of the same weights take them in float32, and
+a pass on the device leaves the matrices it has no kernel for to the host: two sound
+computations are then that rounding apart, and a routed model turns it into another choice
+of experts (the tiny Mistral Large 4 on CUDA: 0.26 nats as `q8`, above the tolerance, and
+0.05 as `q4`; 0.00000 with the exact products). What is compared is the device's products,
+as a reply's prompt runs them. `OXINFER_GPU_CHECK_PRODUCTS=1` sends any model to that pass
+and `0` any model to its steps (to measure with). Where no length reaches the device (a
 model too small for the GPU to take anything of it; a load that has spent 0.75 s finding
 out), nothing is compared and the load says so in one line, as on CUDA. Batched rows that
 the CPU computed (a family without a decode plan on this GPU) are no longer rows of the
@@ -278,8 +291,19 @@ pass alone is caught, and what the model does then.
 | LookAtMyQuant pack (Qwen4) | prompt (the experts' sums), steps, rows | steps 1.09, rows 0.95, caught; the prompt's sums alone 0.05 on the tiny pack, 9.9 on the real one | the same |
 | Mistral Large 4 | none of the short prompt and steps (no decode plan on Metal); a prompt pass of 128 tokens sends its products (19 passes; `tests/metal_products_check.rs`) | 6.22, caught | the CPU's logits bit for bit |
 | Mistral 5 | the same: a prompt pass of 128 tokens (26 passes) | 17.24, caught | the same |
+| GLM-5.3-Flash, GLM-5.3 | the same (13 and 11 passes) | 7.89 and 12.96, caught | the same |
+| LongCat | the same (12 passes) | 4.94, caught | the same |
+| Kimi | the same (32 passes) | 1.10, caught | the same |
+| Ripple | the same (25 passes) | 7.10, caught | the same |
+| Raon | the same (12 passes) | 10.99, caught | the same |
+| DeepSeek V4 (V4.1 has its plan, above) | the same (16 passes) | 9.26, caught | the same |
 | Mistral Large 4, 32 wide (no product of it has a kernel on the GPU) | none | nothing compared, and said | |
 | Inkling-2 with a picture, tiny | none at these sizes | | |
+
+A sound M3 Ultra is within 0.013 of the CPU on those nine (nats, and the largest difference
+of a logit: Mistral Large 4 0.013, DeepSeek V4 0.0061, GLM-5.3 0.0024, GLM-5.3-Flash 0.0009,
+the others 0.0000), and with the kernels of GitHub's runners (`OXINFER_METAL_TUNE=m5
+OXINFER_METAL_RESIDENCY=0`) the same figures.
 
 The tiny models' distributions are flat, hence figures under 1 nat for a whole pass reversed;
 the real ones (M3 Ultra, files from the machine's cache, `oxinfer doctor` sound and with
@@ -392,30 +416,82 @@ token of a reply goes through. The check stops at the first position that is wro
 the first position once the CPU has taken more than 0.15 s (a dense 27B model's CPU step alone
 is 1 s: one position is compared there, three on the others).
 
-**Mistral 5 on CUDA** has no decode steps on the device (no decode plan): until December 18
-its check ran one step on the host and said that nothing was compared, and the products its
-long prompt passes send to the device were unchecked. Its products there are float32 ones,
-the CPU's GEMM bit for bit on a DGX Spark ([Mistral 5](mistral-5.md)), so the rounding that
-keeps the prompt pass out of the other families' check does not apply: the model says so
-(`TextLm::products_checked`) and its load compares a prompt pass of the sentence repeated to
-32, 64 or 128 tokens, the first the device takes products of (the device's floor is 32 tokens
-on a card with its own memory). `OXINFER_CUDA_WRONG=1` now makes those products wrong as well
-as the decode plans' passes. On the tiny model on an RTX 5080 (`tests/cuda_products_check.rs`):
-0.00000 nats and the CPU's bits on a sound device, 17.24 nats with the fault injected, the
-device then out of use and the logits those of a load on the CPU. On the released
-Nano (63.3 GB) on a DGX Spark, December 18: 0.00000 nats on the sound device in 1.37 and
-2.22 s (0.81 and 1.67 s on the device, 0.55 s on the CPU), a whole `-p "Name three colors."
---max-tokens 24 --temp 0` run in 5.93 and 6.96 s against 4.75 s twice with
-`OXINFER_GPU_CHECK=0`; with the fault injected 14.36 nats at position 31, the device out of
-use and the reply the sound one word for word (6.67 s); `oxinfer doctor --model` 0.00000 nats
-on the 32-token pass and at the three positions of its 611-token prompt (16.7 s), and 12.99
-to 15.84 nats at all four with the fault, exit 1 ([Mistral 5](mistral-5.md)). Not run on a
-card with its own memory on the released weights; on a card with less free memory than
-the weights and an eighth more the check is left out as for every model (below). The other
-families without a decode plan on CUDA (Mistral Large 4, GLM-5, LongCat, Kimi, Ripple, RAON)
-are as before: one step on the host, nothing compared, said; their prompt products on CUDA
-are the half-precision and int8 ones, whose distance from the CPU's is each family's own
-figure and not something this check's tolerance was measured against.
+**The families without a decode plan on CUDA** (Mistral 5, Mistral Large 4, GLM-5.3 and
+GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and V4.1) have no decode steps on the
+device: until December 18 their check ran one step on the host and said that nothing was
+compared, and what their long prompt passes send to the device (matrix products; for some
+the attention of a chunk that starts the context, the routed experts, the output projection)
+was unchecked. Each now says so (`TextLm::products_checked`) and its load compares a prompt
+pass of the sentence repeated to 32, 64 or 128 tokens, the first the device takes products
+of (the device's floor is 32 tokens and 1e9 multiply-adds a product; Raon's own is 16 tokens
+on unified memory). `OXINFER_CUDA_WRONG=1` now makes those products wrong, all four kinds,
+as well as the decode plans' passes.
+
+They were not opted in at first because the distance of a sound device from the CPU in such
+a pass had not been measured. It was, December 18, on the tiny models at widths the card
+takes, in each format the weights load in (`tests/cuda_products_check.rs`, RTX 5080). With
+the host's default prompt products: 0.00000 nats in bf16 on all nine, and as `q8` / `q4`
+0.26 / 0.05 on Mistral Large 4 (above the tolerance), 0.0008 / 0.0003 on GLM-5.3, 0.0001 on
+DeepSeek V4 as `q4`, 0.00001 and less elsewhere. None of it is the card's: its products of
+bf16, `q8`, `q4` and GGUF matrices take float32 activations (the half-precision and int8
+GEMMs are the prefill plans', which these families do not have), and the distance is the
+host's int8 rounding of the activations in the matrices the card left to it (a GGUF
+matrix's activations go to the card as two halves each: float32 but for the last bits). With the host's
+exact products in the check's pass (above), sound and with the fault injected:
+
+| Family (tiny model, RTX 5080) | sound, bf16 / q8 / q4 | wrong, bf16 / q8 / q4 |
+|---|---|---|
+| Mistral 5 (bf16 only) | 0.00000, the CPU's bits | 17.24 |
+| Mistral Large 4 | 0.00000 each | 6.22 / 4.64 / 7.07 |
+| GLM-5.3-Flash | 0.00000 each | 7.89 / 8.03 / 7.83 |
+| GLM-5.3 | 0.00000 each | 12.96 / 12.96 / 12.92 |
+| LongCat | 0.00000 each | 4.94 / 4.94 / 5.02 |
+| Kimi | 0.00000 each | 1.10 / 1.08 / 1.11 |
+| Ripple | 0.00000 each | 7.10 each |
+| Raon | 0.00000 each | 10.99 each |
+| DeepSeek V4 | 0.00000 each | 9.26 / 9.23 / 9.09 |
+| DeepSeek V4.1 | 0.00000 each | 7.51 / 7.47 / 8.39 |
+
+Each wrong device is caught at the load and the model's logits are then those of a load on
+the CPU, bit for bit. Kimi's 1.1 nats is its tiny model's flat distribution (four times the
+tolerance all the same).
+
+On real weights, a DGX Spark (December 18). Raon-1 nano (7.1 GB of bf16 safetensors, the
+one of these families whose release fits this work's downloads), `-p "Name three colors."
+--max-tokens 24 --temp 0`, twice each:
+
+| format | the check (one 32-token pass, device + CPU) | sound | `OXINFER_CUDA_WRONG=1` | whole run, off -> on |
+|---|---|---|---|---|
+| bf16 | 0.47 to 0.49 s (0.36 to 0.38 + 0.10) | 0.00000 nats | 19.35, caught | 2.14 to 2.58 -> 2.76 to 3.78 s |
+| `--quant q8` | 0.32 s (0.20 + 0.12) | 0.00000 | 20.16, caught | 2.74 to 2.76 -> 2.99 to 3.03 s |
+| `--quant q4` | 0.27 s (0.16 + 0.11) | 0.00000 | 10.80, caught | 2.32 to 2.66 -> 2.48 to 3.07 s |
+
+With the fault caught the reply is the sound one ("Three colors are red, blue, and green.")
+from `device: cpu (the GPU failed its self-check)`; with the check off the same run prints
+a date in Korean, or `any() or method() or method()`. `oxinfer doctor` agrees at 32 and at
+600 tokens (0.00000 nats, the same likeliest token) in each format. For the products of a
+GGUF file, whose kernel is another (the stored blocks, the activations as two halves each),
+no release of these families is small enough: Llama-3.2-1B Q4_K_M was run as such a family
+runs (`--gpu-decode off`, `OXINFER_PREFILL_GPU=0`, `OXINFER_GPU_CHECK_PRODUCTS=1`: the host's
+pass with its products on the device): 0.00000 nats sound, 11.57 with the fault, the check
+0.13 s. And the released Mistral 5 Nano (63.3 GB) on a DGX Spark, measured the same day
+before the exact products were the check's (its products are float32 ones either way):
+0.00000 nats on the sound device in 1.37 and 2.22 s (0.81 and 1.67 s on the device, 0.55 s
+on the CPU), a whole `-p "Name three colors." --max-tokens 24 --temp 0` run in 5.93 and
+6.96 s against 4.75 s twice with `OXINFER_GPU_CHECK=0`; with the fault injected 14.36 nats
+at position 31, the device out of use and the reply the sound one word for word (6.67 s);
+`oxinfer doctor --model` 0.00000 nats on the 32-token pass and at the three positions of its
+611-token prompt (16.7 s), and 12.99 to 15.84 nats at all four with the fault, exit 1
+([Mistral 5](mistral-5.md)). **Not run on real weights**: Mistral Large 4, GLM-5.3, LongCat,
+Kimi, Ripple and DeepSeek V4 on CUDA (57 GB to 3.5 TB a release; the line this was measured
+over gave 4 MB/s, four hours for the smallest), and Mistral 5 on a card with its own memory.
+
+A load does not wait on this pass without end: where its half on the device takes more than
+5 s (a model that reads its weights from storage for it), the CPU's half is not run, and the
+load says that the model's passes on the device are unchecked (`oxinfer doctor` runs both).
+
+On a card with less free memory than the weights and an eighth more the check is left out as
+for every model (below).
 
 Measured December 17 on a DGX Spark (unified memory) and an RTX 5080 (16 GB of its own), whole
 `oxinfer -p "Name three colors." --max-tokens 24 --temp 0` runs with the check off and on, twice
@@ -459,9 +535,14 @@ are entitled to, and cannot blame a device for something else:
   the model's one wait before any request came. The model's requests then take the room as
   they did before, unchecked;
 - the weights are streamed from storage (`--stream`): the largest checkpoints, not measured;
-- the device ran none of the check's steps (no decode plan for this model, a layer kind
-  without a kernel, `--gpu-decode off`): nothing is compared and the CPU is not run a second
-  time for nothing.
+- the device ran none of the check's steps (a layer kind without a kernel, `--gpu-decode
+  off`, no room for the plan), or, for a family without a decode plan, no product of a prompt
+  pass of up to 128 tokens (matrices the card has no kernel for: widths that are not
+  multiples of 64 outputs and 32 inputs): nothing is compared and the CPU is not run a
+  second time for nothing;
+- the family is one the check does not run: Unlimited-OCR (its prompts are pages; the
+  products its passes send to the device are unchecked) and Amazon Ergo (it computes on the
+  CPU whatever the device: nothing to compare).
 
 Each of these is said once at the load, on stderr (the server's log), since the model's
 passes on the device are then unchecked:
@@ -469,6 +550,8 @@ passes on the device are then unchecked:
 ```
 [device self-check: left out, 0.9 GiB free on the device where its steps may take 3.9]
 [device self-check: nothing compared, the device ran none of this model's steps (no decode plan for it, or no room for one now)]
+[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it, and a prompt pass of up to 128 tokens sent it no product: no room on it now, or matrices it has no kernel for): its passes on the device, if longer prompts have any, are unchecked]
+[device self-check: left out, the device check does not run Unlimited-OCR (its prompts are pages, not text): the products its passes send to the device are unchecked]
 ```
 
 `GET /health` stays `ok` in both cases: nothing is wrong with the device.
@@ -586,7 +669,43 @@ verdict: the device agrees with the CPU within rounding on every pass
 ```
 
 A model whose passes the device does not run (no room, no kernel) gets "the device ran none of
-this model's passes" in place of a comparison of the CPU with itself.
+this model's passes" in place of a comparison of the CPU with itself. For a model that is
+checked by its prompt products (a family without a decode plan on the device) the report
+says what it ran; until December 18 it read "13 tokens, the last 4 as decode steps" above
+that one row:
+
+```
+short prompt: the device ran none of its 10 tokens and 4 decode steps (the host computes them); the sentence repeated to 32 tokens as one prompt pass, device then CPU in 0.55 s
+  prefill position   31: likeliest token      44 (device)      44 (CPU), 0.00000 nats apart, largest logit difference 0.000: ok
+long prompt: 600 tokens, the last 2 as decode steps, device then CPU in 2.84 s
+  prompt  position  597: likeliest token   23244 (device)   23244 (CPU), 0.00000 nats apart, largest logit difference 0.000: ok
+  step    position  598: likeliest token     310 (device)     310 (CPU), 0.00000 nats apart, largest logit difference 0.000: ok
+verdict: the device agrees with the CPU within rounding on every pass
+```
+
+(Raon-1 nano on a DGX Spark.)
+
+### A start that takes 13 s more on a Mac
+
+A run with the check on once took 19 s on the M3 Ultra where its repeats took 5.2 s (4.7 s
+with the check off). It is not the check: the Metal backend compiles its kernels from source
+when it starts (one library for every family's kernels), macOS keeps the compiled library,
+and what it keeps is the last one compiled. Measured December 18 on the M3 Ultra (macOS
+27.2) with `OXINFER_METAL_TRACE=1`, which prints the time: "library and pipelines ready in"
+13.3 to 13.4 s when the library is compiled, 24 ms when the kept one is used. A copy of the
+same program under another name starts in 24 ms. A start with other kernels compiles again,
+and so does the next start with the first ones: another class of kernels
+(`OXINFER_METAL_TUNE=m5` after a run without it, and back: 13.3 s each time) and, by the same
+rule, another build whose kernel source differs. So a machine that runs two builds in turn
+(a server of one version and a test build of another) pays 13 s at each change, with the
+check on or off, and nothing once the same build starts twice in a row. Not changed: the
+compiled library is not kept by oxinfer itself (on CUDA the compiled modules are, under
+`OXINFER_KERNEL_CACHE`).
+
+Ruled out on the way: the check's own first passes (the nine tiny models of
+`tests/metal_products_check.rs` load and are checked, sound and wrong, in 2.5 s in all once
+the library is kept, 16 s when it is compiled), a wait in the check's path (it has none: its
+only budgets end it sooner), and the first run of a new file as such (the copy above).
 
 ### Threads a threadgroup
 

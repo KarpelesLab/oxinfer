@@ -120,7 +120,11 @@ reads 21 / 25 / 38 tokens comes after 93 to 100 / 98 to 106 / 109 to 118 ms in p
 to 115 / 116 to 122 / 153 to 159, with the bits of a session that held nothing. Not on a card
 with memory of its own, which would hold 2.1 GB of copies for 3% to 10%
 ([the measurement](performance.md), `raon::CUDA_FLOOR`). The model has no decode plan on a
-GPU: its steps are the host's, and the load says that its device self-check compared nothing.
+GPU: its steps are the host's, and the load's device self-check compares a prompt pass long
+enough for the device's products instead (32 tokens on CUDA: 0.27 to 0.49 s of the load on a
+DGX Spark, 0.00000 nats from the CPU in bf16, `q8` and `q4`, 10.8 to 20.2 with the fault
+injected, which is caught; [The device self-check](platforms.md#the-device-self-check)).
+Until December 18 the load said that it had compared nothing.
 
 ## Not done
 
