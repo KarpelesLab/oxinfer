@@ -469,6 +469,10 @@ fn host_rows() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"))
 }
 
+/// Most rows of one [`Backend::matvec_rows`] call: what the sweep kernels take (`MVFT` in
+/// `inkling_cuda.cu`).
+const ROWS_MAX: usize = 8;
+
 /// Most floats of a result that [`host_rows`] lets a kernel write in place (64 pages).
 const HOST_ROWS_MAX: usize = 1 << 16;
 
@@ -3706,8 +3710,12 @@ impl Backend for CudaBackend {
     /// (`Self::quant_wg`: f32 sums, where the CPU's head rounds the activations to int8); a
     /// draft's layers in those formats stay on the CPU, and a layer's go here only for a
     /// caller inside `gpu::quant_rows`.
+    fn matvec_rows_max(&self) -> usize {
+        ROWS_MAX
+    }
+
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
-        if jobs.is_empty() || !(1..=4).contains(&t) || !n_in.is_multiple_of(32) || x.len() < t * n_in || !self.bind() {
+        if jobs.is_empty() || !(1..=ROWS_MAX).contains(&t) || !n_in.is_multiple_of(32) || x.len() < t * n_in || !self.bind() {
             return false;
         }
         let mut ws = Vec::with_capacity(jobs.len());
@@ -4860,7 +4868,7 @@ mod tests {
             .iter()
             .map(|(m, _)| be.upload(&WeightRef::Gguf(m), n_out, n_in).unwrap())
             .collect();
-        for t in 1..=4usize {
+        for t in 1..=8usize {
             let x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
             let (mut y0, mut y1) = (vec![0f32; t * n_out], vec![0f32; t * n_out]);
             let mut jobs = [
@@ -4912,7 +4920,7 @@ mod tests {
         let formats = [("q8", WeightRef::Q8(&q8), dense_q8(&q8)), ("q4", WeightRef::Q4(&q4), dense_q4(&q4))];
         for (fmt, wr, dense) in &formats {
             let dev = be.upload(wr, n_out, n_in).unwrap();
-            for t in 1..=4usize {
+            for t in 1..=8usize {
                 let x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
                 let mut y = vec![0f32; t * n_out];
                 let mut jobs = [crate::gpu::RowsJob {
@@ -4944,6 +4952,46 @@ mod tests {
                 y: &mut y,
             }];
             assert!(!be.matvec_rows(&x, 1, n_in, &mut jobs), "{fmt}: a layer-sized matrix");
+            // ... but for a caller that sends all its layers' here (`gpu::quant_rows`): each
+            // row of 1 to 8 its own bits, whatever the rows beside it.
+            let mut alone = Vec::new();
+            for t in [1usize, 3, 8] {
+                let x: Vec<f32> = (0..t * n_in).map(|i| ((i * 7 + 3) % 23) as f32 / 11.0 - 1.0).collect();
+                let mut y = vec![0f32; t * small];
+                let mut jobs = [crate::gpu::RowsJob {
+                    w: wref(wr),
+                    dev: &dev,
+                    up: None,
+                    n_out: small,
+                    y: &mut y,
+                }];
+                assert!(
+                    crate::gpu::quant_rows(|| be.matvec_rows(&x, t, n_in, &mut jobs)),
+                    "{fmt}: a layer-sized matrix of {t} rows inside quant_rows"
+                );
+                for o in 0..small {
+                    let v: f64 = dense[o * n_in..(o + 1) * n_in]
+                        .iter()
+                        .zip(&x)
+                        .map(|(&a, &b)| a as f64 * b as f64)
+                        .sum();
+                    let m: f64 = dense[o * n_in..(o + 1) * n_in]
+                        .iter()
+                        .zip(&x)
+                        .map(|(&a, &b)| (a as f64 * b as f64).abs())
+                        .sum();
+                    assert!((y[o] as f64 - v).abs() < 2e-6 * (m + 1e-3), "{fmt}: layer row {o} of {t}");
+                }
+                if t == 1 {
+                    alone = y.clone();
+                }
+                // (The inputs' first row is the same at every `t`.)
+                assert!(
+                    y[..small].iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{fmt}: row 0 of {t} rows is not its own bits"
+                );
+            }
+            let x: Vec<f32> = (0..n_in).map(|_| rnd(&mut seed)).collect();
             let mut jobs = [crate::gpu::RowsJob {
                 w: wref(wr),
                 dev: &dev,

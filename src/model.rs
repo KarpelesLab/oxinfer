@@ -1183,7 +1183,7 @@ fn linear_multi_base(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f
     }
 }
 
-/// Matmuls of `t` (1 to 4) rows over one shared input on the accelerator's matrix-vector
+/// Matmuls of `t` rows (1 to 4; to the backend's `matvec_rows_max`) over one shared input on the accelerator's matrix-vector
 /// kernels, whatever their size (see [`crate::gpu::Backend::matvec_rows`]): each job is `(W,
 /// up, n_out, y)`, `y = W x`, or with `up` (same shape and format) `y = silu(W x) * (up x)`.
 /// Returns false, with nothing written, when there is no accelerator or it cannot take every job

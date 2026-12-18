@@ -194,12 +194,16 @@ pub trait Backend: Send + Sync {
     /// Runs a batch of matmuls over one shared input in a single submission. Returns false if
     /// nothing was computed (the caller then runs the whole batch on the CPU).
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool;
-    /// Runs a batch of matrix-vector products over `t` (1 to 4) input rows in one submission,
+    /// Runs a batch of matrix-vector products over `t` (1 to [`Self::matvec_rows_max`]) input rows in one submission,
     /// whatever their size ([`Backend::wants`] does not apply): the few rows of a draft model's
     /// pass, where the device reads the weights faster than the CPU. Returns false if nothing was
     /// computed (the caller then runs the batch on the CPU).
     fn matvec_rows(&self, _x: &[f32], _t: usize, _n_in: usize, _jobs: &mut [RowsJob]) -> bool {
         false
+    }
+    /// Most rows [`Self::matvec_rows`] takes in one call (4; CUDA 8).
+    fn matvec_rows_max(&self) -> usize {
+        4
     }
     /// See [`MarkovJob`]: the whole chain in one submission. Returns false if nothing was
     /// computed (the caller then runs the chain itself).

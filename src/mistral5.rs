@@ -1646,7 +1646,7 @@ fn device_steps() -> bool {
 }
 
 /// [`crate::model::linear_multi`] for this family: the products of a step (see
-/// [`device_steps`]) on the device, four rows a submission, the host's kernels for whatever
+/// [`device_steps`]) on the device, as many rows a submission as it takes (CUDA: 8), the host's kernels for whatever
 /// the device does not take (and for every longer pass, whose products the device takes as
 /// GEMMs where it wants them).
 fn linear_multi(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize) {
@@ -1655,9 +1655,10 @@ fn linear_multi(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], 
         && jobs.iter().map(|(_, n, _)| n * n_in).sum::<usize>() >= device_step_min()
         && jobs.iter().all(|(l, _, _)| !l.is_transient());
     if on_device {
+        let rows_max = crate::gpu::active().map_or(4, |b| b.matvec_rows_max());
         let mut r0 = 0;
         while r0 < t {
-            let n = (t - r0).min(4);
+            let n = (t - r0).min(rows_max);
             let mut dj: Vec<(&Lin, Option<&Lin>, usize, &mut [f32])> = jobs
                 .iter_mut()
                 .map(|(l, no, y)| (*l, None, *no, &mut y[r0 * *no..(r0 + n) * *no]))
