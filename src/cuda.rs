@@ -459,6 +459,19 @@ pub(crate) fn host_states() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
+/// Whether [`Backend::matvec_rows`] hands the kernels the caller's own input and result
+/// buffers ([`host_states`]'s device: a GPU that walks the host's page tables).
+/// `OXINFER_CUDA_HOST_ROWS=0` copies them through the staging buffers as on other devices.
+fn host_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    integrated()
+        && HOST_PAGES.load(Ordering::Relaxed)
+        && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"))
+}
+
+/// Most floats of a result that [`host_rows`] lets a kernel write in place (64 pages).
+const HOST_ROWS_MAX: usize = 1 << 16;
+
 /// The memory an allocation on the device can still take, from what `cuMemGetInfo` gave. On an
 /// integrated device the driver reports the system's free pages (`MemFree`, measured on a DGX
 /// Spark), which leaves out the page cache the kernel gives back on demand: the files a model was
@@ -1566,6 +1579,10 @@ struct Stats {
     copy_in_ns: AtomicU64,
     gpu_ns: AtomicU64,
     copy_out_ns: AtomicU64,
+    /// [`Backend::matvec_rows`]: its calls, the products of them, and their time.
+    rows_calls: AtomicU64,
+    rows_products: AtomicU64,
+    rows_ns: AtomicU64,
 }
 
 type WKey = (usize, usize, u64);
@@ -2016,7 +2033,12 @@ impl CudaBackend {
         let k = match cached {
             Some(k) => k,
             None => {
-                let k = self.gg_compile_id(id, name, 0, false, defs);
+                // (The sweep of a step's several rows as for the warp-per-row ggml formats,
+                // [`mvft_kind`]: one read of the weights for them.)
+                let k = self.gg_compile_id(id, name, 0, false, defs).map(|mut k| {
+                    k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
+                    k
+                });
                 self.gg.lock().unwrap().insert(id, k);
                 k
             }
@@ -3340,7 +3362,15 @@ impl Backend for CudaBackend {
 
     fn stats(&self) -> Option<String> {
         let n = self.stats.calls.load(Ordering::Relaxed);
-        let parts: Vec<String> = [flux::report(), flux::unet::report(), flux::cohere::report()]
+        let rows = self.stats.rows_calls.load(Ordering::Relaxed);
+        let rows = (rows > 0).then(|| {
+            format!(
+                "{rows} submissions of {} matrix-vector products: {:.1} ms",
+                self.stats.rows_products.load(Ordering::Relaxed),
+                self.stats.rows_ns.load(Ordering::Relaxed) as f64 / 1e6
+            )
+        });
+        let parts: Vec<String> = [rows, flux::report(), flux::unet::report(), flux::cohere::report()]
             .into_iter()
             .flatten()
             .collect();
@@ -3728,14 +3758,44 @@ impl Backend for CudaBackend {
             ws.push((k, w, up, y_total));
             y_total += t * j.n_out;
         }
-        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
-        if !self.ensure_staging(&mut st, t * n_in * 4, y_total * 4) || !self.htod(st.x, &x[..t * n_in]) {
-            return false;
-        }
-        let (tt, ni, xs) = (t as u32, n_in as u32, n_in as u32);
-        for (j, &(k, w, up, off)) in jobs.iter().zip(&ws) {
-            let (no, y, zero) = (j.n_out as u32, st.y + (off * 4) as u64, 0u32);
+        // Where the device reads and writes the host's memory through its page tables (a DGX
+        // Spark), the kernels take the caller's buffers as they are: no copy of the input up
+        // nor of the results down (two driver calls and more a product, of a few kilobytes
+        // each: a quarter of a step of Mistral 5 Nano, whose 210 products a token come one at
+        // a time). The staging buffers elsewhere, and for a result too large to be on pages
+        // the host already wrote (a vocabulary's logits in a fresh allocation: the device's
+        // first write to such a page is slow).
+        let t_rows = Instant::now();
+        let direct = host_rows() && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
+        let mut staging = None;
+        let x_dev = if direct {
+            for j in jobs.iter_mut() {
+                // (Every page the host's own: one float a page written back.)
+                let y = &mut j.y[..t * j.n_out];
+                let last = y.len() - 1;
+                for i in (0..y.len()).step_by(1024).chain([last]) {
+                    // SAFETY: inside `y`, held exclusively.
+                    unsafe { std::ptr::write_volatile(&mut y[i], std::ptr::read_volatile(&y[i])) };
+                }
+            }
+            x.as_ptr() as u64
+        } else {
+            let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.ensure_staging(&mut st, t * n_in * 4, y_total * 4) || !self.htod(st.x, &x[..t * n_in]) {
+                return false;
+            }
             let x = st.x;
+            staging = Some(st);
+            x
+        };
+        let (tt, ni, xs) = (t as u32, n_in as u32, n_in as u32);
+        for (j, &(k, w, up, off)) in jobs.iter_mut().zip(&ws) {
+            let y = match &staging {
+                Some(st) => st.y + (off * 4) as u64,
+                None => j.y.as_mut_ptr() as u64,
+            };
+            let (no, zero) = (j.n_out as u32, 0u32);
+            let x = x_dev;
             let ok = match up {
                 Some(w2) => self.launch(
                     k.mvp,
@@ -3792,16 +3852,29 @@ impl Backend for CudaBackend {
                 return false;
             }
         }
-        for (j, &(_, _, _, off)) in jobs.iter_mut().zip(&ws) {
-            let n = t * j.n_out;
-            if unsafe {
-                self.cu
-                    .cuMemcpyDtoH_v2(j.y.as_mut_ptr() as *mut c_void, st.y + (off * 4) as u64, n * 4)
-            } != 0
-            {
-                return false;
+        match &staging {
+            Some(st) => {
+                for (j, &(_, _, _, off)) in jobs.iter_mut().zip(&ws) {
+                    let n = t * j.n_out;
+                    if unsafe {
+                        self.cu
+                            .cuMemcpyDtoH_v2(j.y.as_mut_ptr() as *mut c_void, st.y + (off * 4) as u64, n * 4)
+                    } != 0
+                    {
+                        return false;
+                    }
+                }
+            }
+            // (The kernels wrote the results where they go: wait for them.)
+            None => {
+                if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+                    return false;
+                }
             }
         }
+        self.stats.rows_calls.fetch_add(1, Ordering::Relaxed);
+        self.stats.rows_products.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        self.stats.rows_ns.fetch_add(t_rows.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // (Counted, and made wrong when a test asks, as the products of [`Self::matmul`].)
         if decode::products_ran() {
             for j in jobs.iter_mut() {

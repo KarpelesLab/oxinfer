@@ -179,7 +179,7 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let model = args.next().context(usage)?;
     let text = args.next().context(usage)?;
     let n: usize = args.next().context(usage)?.parse()?;
-    let (mut chunk, mut steps, mut cpu, mut dump) = (1024usize, 16usize, false, None);
+    let (mut chunk, mut steps, mut cpu, mut dump) = (0usize, 16usize, false, None);
     let mut quant = oxinfer::model::Quant::Bf16;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -190,6 +190,10 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--dump" => dump = Some(args.next().context(usage)?),
             other => anyhow::bail!("unknown argument {other}"),
         }
+    }
+    // (The engine's chunks: 512 tokens on the CPU, 1024 with a device.)
+    if chunk == 0 {
+        chunk = if cpu { 512 } else { 1024 };
     }
     let dev = if cpu {
         oxinfer::platform::DevicePref::Cpu
@@ -220,14 +224,16 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut sess = m.new_session();
     let t0 = std::time::Instant::now();
     let (mut last, mut mark, mut tm) = (Vec::new(), 0usize, std::time::Instant::now());
-    let chunks: Vec<&[u32]> = ids.chunks(chunk).collect();
+    // As the engine reads a prompt (`generate::prefill`: its chunks, and the prompt GEMM of
+    // a language model's prompt), an eighth at a time.
+    let chunks: Vec<&[u32]> = ids.chunks(n.div_ceil(8).next_multiple_of(chunk)).collect();
     for (i, c) in chunks.iter().enumerate() {
         if i + 1 == chunks.len() {
             oxinfer::mistral5::selection_log(true);
         }
-        let hs = m.forward_hidden(&mut sess, c);
+        let hs = oxinfer::generate::prefill(&m, &mut sess, c, chunk, &[]);
         last = hs[hs.len() - h..].to_vec();
-        if (sess.pos - mark) * 8 >= n || i + 1 == chunks.len() {
+        {
             let (r, a) = rss();
             println!(
                 "tokens {mark}..{}: {:.1} tok/s; session {:.0} MiB, process {:.0} MiB more ({:.0} not mapped files)",
@@ -240,7 +246,9 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
             (mark, tm) = (sess.pos, std::time::Instant::now());
         }
     }
-    let sel = oxinfer::mistral5::selection_log(false);
+    // (The choices of the prompt's last pass.)
+    let mut sel = oxinfer::mistral5::selection_log(false);
+    sel.retain(|(pos, _)| pos + 1 == n);
     let secs = t0.elapsed().as_secs_f64();
     println!(
         "prompt: {n} tokens in {secs:.1} s, {:.1} tok/s; session {:.1} MiB, {:.2} KiB a token",
