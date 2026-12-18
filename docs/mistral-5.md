@@ -246,9 +246,9 @@ read once, the rows computed each alone), and the head's three drafts about half
 | AtomicChat `Q4_K_M` GGUF with Serveurperso's `mtp-*.gguf`, CUDA | 2.44 | 14.8 | 14.2 |
 
 Prompt lookup drafting (the default, [speculative-decoding.md](speculative-decoding.md)) is
-verified by the same passes: a three-sentence summary of a 3687-token text came at 12.8 tok/s
-against 11.1 without it (173 passes for 231 tokens, 57 of 94 drafted tokens kept), the same
-text.
+verified by the same passes, a long one as its tokens' steps so the reply is the plain one: a
+three-sentence summary of a 3687-token text came at 10.8 tok/s against 11.1 without it (187
+passes for 231 tokens, 43 of 69 drafted tokens kept), the same text, so it gains nothing there.
 
 ## Speed
 
