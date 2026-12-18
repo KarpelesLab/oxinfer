@@ -780,6 +780,10 @@ resident on the device:
   generator is left as if it had drawn for the tokens kept only, so a chain and one-token steps
   give the same tokens from the same seed (256 tokens at temperature 1 on UD-IQ3_XXS: the same
   text with `OXINFER_GPU_CHAIN=0`; `tests/gpu_chain.rs` checks it on a tiny checkpoint).
+  On Metal the two draw kernels (`ink_samp`, `ink_fsamp`) are written for one threadgroup
+  of 1024 threads: a GPU that takes fewer of them (none known; `OXINFER_METAL_MAX_THREADS`
+  emulates one) keeps the passes on the device and leaves each draw to the host, greedy
+  decoding still chaining (docs/platforms.md, "Threads a threadgroup").
 - **Top-k, top-p, min-p and the repetition penalty** chain on the device too (a grammar or a
   log-probability record keeps the host's sampler). The penalty is applied by the soft-cap
   kernel to the tokens of a bit set kept on the device (uploaded from the sampler's at the start

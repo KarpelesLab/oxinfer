@@ -890,9 +890,10 @@ verdict: the device agrees with the CPU within rounding on every pass
 
 A run with the check on once took 19 s on the M3 Ultra where its repeats took 5.2 s (4.7 s
 with the check off). It is not the check: the Metal backend compiles its kernels from source
-(one library for every family's kernels), and that takes 13.4 s whenever the compiled
-library is not at hand. Since December 19 oxinfer keeps it itself, so the 13 s are paid
-once per build of oxinfer on a machine, at its first start, and never again:
+(then one library for every family's kernels), and that took 13.4 s whenever the compiled
+library was not at hand. Since December 19 oxinfer keeps it itself, so the wait is paid
+once per build of oxinfer on a machine, at its first start, and never again; and that first
+start compiles less than it did ([below](#compiling-less-the-first-start-of-a-build)):
 
 | M3 Ultra, macOS 27.2, a tiny model of each family, the whole `oxinfer --prompt` run | library compiled | library kept by macOS | library kept by oxinfer |
 |---|---|---|---|
@@ -924,9 +925,10 @@ modules: `~/.cache/oxinfer/kernels` (`OXINFER_KERNEL_CACHE=DIR`, or `0` for none
 file `metal-<key>.lib` a library: 42.8 MB for the backend's, 12.4 MB for Inkling-2's. The
 key is a hash of the source, the language version, the system's build and the GPU's name,
 so another build of oxinfer, a system update, another GPU or another kernel class is
-another file, and the two classes above start in 29 ms each in turn. The 16 files used
-last stay; older ones are removed when a new one is written. Reading the file, checking
-it and handing it to Metal takes 23 ms.
+another file, and the two classes above start in 29 ms each in turn. The 96 files used
+last stay (a library is now a file of its own for each weight format, below); older ones
+are removed when a new one is written. Reading the file, checking it and handing it to
+Metal takes 23 ms.
 
 A file is written under a temporary name and renamed, and is used only when its header
 names the key, its length and checksum hold, Metal loads it and it has the count of
@@ -935,15 +937,9 @@ word); a file cut short, damaged or of another system is removed and the library
 and stored again (`src/metal_libcache.rs`, with tests of each case). The library read back
 is the one compiled: its functions carry the same hashes in the same order.
 
-Not done, and why: compiling less. The matrix-vector kernels of the formats a model does
-not use are most of the 13.4 s, and Metal compiles several sources side by side (four
-libraries of an eighth of those kernels each, started together: 4.3 to 4.4 s each). But a
-kernel compiled without the others is not the same code: of the first 225 kernels, compiled
-alone, 115 have another hash than in the whole library, and nothing here can show that the
-difference leaves every result alone. So the library stays one, and the first start of a
-build still takes 13.4 s (18 s with Inkling-2). Compiling when oxinfer is built is not
-taken either: the build needs nothing of Xcode today, and a Mac with the command line
-tools alone, as this one, has no `metal` compiler (`xcrun metal`: not found).
+Compiling when oxinfer is built is not taken: the build needs nothing of Xcode today, and a
+Mac with the command line tools alone, as this one, has no `metal` compiler (`xcrun metal`:
+not found).
 
 Storing uses `serializeToURL:error:` on the library, which Metal's headers declare for
 dynamic libraries and binary archives, not for a plain library (it answers to it on macOS
@@ -956,6 +952,50 @@ Ruled out on the way: the check's own first passes (the nine tiny models of
 the library is kept, 16 s when it is compiled), a wait in the check's path (it has none: its
 only budgets end it sooner), and the first run of a new file as such (a copy of the program
 under another name starts in 24 ms).
+
+#### Compiling less: the first start of a build
+
+The matrix-vector kernels of the weight formats a model does not use were most of the
+13.4 s, so since December 19 they are not compiled for it. The source is cut the same way
+on every start, whatever the model:
+
+- the backend's library is everything but the per-format matrix-vector kernels (556
+  kernels): 3.2 s to compile;
+- each weight format has a library of its own with all of that format's kernels (27
+  formats, 1904 kernels in all), compiled the first time a kernel of the format is asked
+  for: 0.28 s (F32) to 0.88 s (Q4_K) each, and kept like the others (2 ms to read back).
+
+| M3 Ultra, the whole `oxinfer -p "Say hi." -n 4` run, a source no cache has seen (`OXINFER_METAL_SALT`), second of two | one library | a library a format | either, libraries kept |
+|---|---|---|---|
+| Qwen3-8B Q4_K_M (Q4_K, Q6_K) | 14.7 s | 5.7 s | 1.1 s |
+| Qwen4-35B-A3B UD-Q4_K_M (Q8_0, F32, IQ4_XS, Q5_K, bf16, Q4_K, Q6_K) | 14.8 s | 8.5 s | 1.2 s |
+| Inkling-2-Mini AD-Q4_K (Q8_0, and Inkling-2's own library) | 20.2 s | 10.5 s | 2.4 s |
+| "library and pipelines ready in" | 13.6 to 13.7 s | 3.2 s | 30 ms / 12 ms |
+| the kernel cache after the Qwen3-8B run | 1 file, 41 MB | 3 files, 12 MB | |
+
+Why this cut and no finer one. A kernel compiled without the others is not the same code:
+of the first 225 kernels, compiled alone, 115 have another function hash than in the whole
+library, so a library made of what one model needs would make a kernel's code depend on
+what was loaded. Here each library is always the same source, compiled whole, so a
+kernel's code is the same on every start and for every model; what is left to show is
+that the cut itself changes no result, and that is held by results rather than by hashes:
+
+- every format's kernels of one token against the CPU's products
+  (`metal::decode::tests`, each kernel variant of each format): the values they return,
+  written out with `OXINFER_MV_DUMP`, are the same 4,446,240 bytes from the formats'
+  libraries, from the one library (`OXINFER_METAL_LIBRARIES=one`) and from the build
+  before;
+- the tiny Qwen3.5, Qwen3.5 MoE and Nemotron-H of `tests/metal_families.rs` give the same
+  bits as the build before (`OXINFER_METAL_FAMILIES_BITS=1`: nine hashes of the steps of
+  chained, single and batched decoding), and the released files of the table above the
+  same text as the build before at temperature 0;
+- the library's tests and the integration tests pass as before (below, with the limits).
+
+`OXINFER_METAL_LIBRARIES=one` compiles the one library as before. What is left of a first
+start: the 3.2 s of the backend's library (the decode kernels written by hand, the image,
+video, audio and matrix-unit kernels: every family's, compiled together for the reason
+above), Inkling-2's 4.4 s, and a model of seven formats compiles seven libraries one
+after the other (4.2 s of Qwen4's 8.5).
 
 ### Threads a threadgroup
 
@@ -987,8 +1027,9 @@ Since December 18:
   steps are then within 0.002 of the CPU's logits and its replies, plain, with its MTP layer
   and with a DSpark draft, 0.0005 to 0.0013 from the CPU's log-probabilities, as on the M3
   Ultra (0.0006 to 0.0013);
-- every dispatch of a language model's pass is held to its pipeline's limit. One above it is
-  left out and takes the GPU out of use for the process, with the warning "a kernel was
+- every dispatch is held to its pipeline's limit: since December 19 every Metal dispatch of
+  the crate, of language, image, audio and video models alike (below). One above it is
+  left out and takes the GPU out of use for the process, with the warning "kernel K was
   dispatched with N threads a threadgroup where this GPU takes M of it": such a GPU then
   computes on the CPU, slower, rather than something else;
 - `tests/metal_families.rs` compares every family's reply but Inkling-2's with the CPU's of the
@@ -999,6 +1040,113 @@ Since December 18:
 `OXINFER_METAL_MAX_THREADS=448` on another Mac makes the plans choose as that device does (the
 tests and the families' test pass with it on the M3 Ultra; the kernel it leaves out still runs
 right there, so it does not reproduce the fault).
+
+#### A device that takes fewer threads (December 19)
+
+Until then the net above was all a device with lower limits had for most kernels: one
+dispatch above a limit and every model of the process computed on the CPU. And it was
+under the language models' passes only. Now:
+
+**One place dispatches.** `src/metal_guard.rs` alone sets a pipeline on an encoder and
+dispatches it, for every family: language, image (the diffusion transformers, the UNets,
+the VAEs), audio (Whisper, Cohere Transcribe, the vocoders) and video (LTX). It notes what
+each pipeline takes when it is set and holds each dispatch to it. `tests/metal_dispatch_guard.rs`
+reads the sources on every platform: no other file of the crate names the selectors that
+set a pipeline or dispatch one, the guard checks before each of its two sends, and the
+kernels it dispatches in smaller threadgroups are written for that (below). The other half
+is at run time: with `OXINFER_METAL_THREADS_STRICT=1` a dispatch above its limit panics,
+and the tests run so under `OXINFER_METAL_MAX_THREADS`.
+
+**What the kernels are dispatched with** on the M3 Ultra, where every pipeline takes 1024
+(`OXINFER_METAL_THREADS_LOG=1` prints each kernel's; the library's tests and the integration
+tests together dispatch 825 kernels): 158 on 32 threads a threadgroup, 91 on 64, 6 on 72
+or 96, 411 on 128, 162 on 256, 4 on 512 (`dec_gdn_rule`, `dec_gdn_rule_t`,
+`dec_qk_rope_t`, `dec_topk`) and 22 on 1024 (the argmax over the vocabulary and the
+embeddings' norms of the decode plans, of DeepSeek V4.1 and of Inkling-2: `mk_argmax`,
+`dec_amax_fin`, nine `d41_*`, `ink_amax`, `ink_embed_bf`, `ink_mix5`, `idr_argmax`;
+`dec_loop_blend`, `dec_ple_gate`, `dec_qsa_topk`; Inkling-2's draws `ink_samp` and
+`ink_fsamp`). Some of these counts go by the model (a row's length, a head's width): a
+released Qwen4 has `dec_rms_norm` and `dec_hc_post_norm` on 256, the tiny models on 32.
+
+**A path at lower limits**, by how a kernel uses its threadgroup:
+
+- a thread an element (66 kernels: the element-wise ones, the copies, the convolutions'
+  and GEMMs' helpers; they read their position in the grid and nothing of the
+  threadgroup): dispatched in threadgroups of what the device takes over the same
+  elements. The same bits;
+- a row a threadgroup, the threads striding over it (52 kernels or families of them: the
+  norms, `dec_add_norm`, the argmax over the vocabulary, the embeddings, the top-k of the
+  routers, RoPE, Inkling-2's and DeepSeek V4.1's mixes and norms): they ask how many
+  threads their threadgroup has and are dispatched with what the device takes, in
+  multiples of 32. A sum is then taken over other parts of the row, so the values are
+  within rounding, not the same bits; a maximum or an index is the same;
+- written for 8 SIMD-groups, 256 threads (37 kernels or families: the attention kernels of
+  decoding and of prompt passes `dec_attn_*`, `dec_attv_*`, `pf_attn_*`, `pfa_*`,
+  `pffs_*`, DeepSeek V4 / V4.1's and Inkling-2's, the prompt passes' norms, activations,
+  router and MoE tail, the LoRA kernels, the LookAtMyQuant matrix-vector kernels): the
+  shaders name that count `OX_SG`, and where a device takes fewer than 256 threads of one
+  the library is compiled a second time with `OX_SG` 4 and the kernel dispatched on 128
+  threads (the keys, rows or heads a SIMD-group took spread over 4 instead of 8; twice the
+  threadgroups where a SIMD-group took a row of its own). Two of them, Inkling-2's gate
+  and soft cap, do the 8 SIMD-groups' work in two passes and give the same bits; the
+  others sum in another order;
+- chosen by the plan, which asks the pipeline: the Gated DeltaNet rule (`dec_gdn_rule_s`,
+  above), the routers' top-k (a logit a thread where the device takes as many threads as
+  there are experts, else `dec_topk_s` / `pf_topk_s`, which stride), the tiled expert
+  kernels (16 rows on 8 SIMD-groups, else on 4), the 512-wide heads of a prompt pass on
+  the matrix units (`pfm_512` on 256 threads, else `pffs_512`), Inkling-2's draw on the
+  device (1024 threads: below that the host draws from the logits the device hands
+  back).
+
+With the full limit every kernel is compiled from the same tokens as before (`OX_SG` is 8)
+and dispatched as before.
+
+**Held by results.** On the M3 Ultra `cargo test --release --lib` (1198 passed, 44 ignored)
+and `cargo test --release --test '*'` (50 binaries, 109 passed, 11 ignored) pass as
+before, with the kernels of GitHub's runners (`OXINFER_METAL_TUNE=m5
+OXINFER_METAL_RESIDENCY=0`: 1198, and 107, two tests running their second process only
+with residency sets), and with `OXINFER_METAL_MAX_THREADS=448`, `256` and `128`, each
+with `OXINFER_METAL_THREADS_STRICT=1` (1198 and 109 each time): the same comparisons
+with the CPU at the same tolerances, and no dispatch above a limit. What the tests had to
+learn: a geometry of the tiled expert kernels, the wide delta rule and DeepSeek V4.1's
+256-thread kernels are asked of the device before they are run directly, and the two
+tests of Inkling-2's sampled chains skip where the host draws
+(`Inkling2Model::device_draws`).
+
+Released files, M3 Ultra, a prompt of 370 to 390 tokens and 128 tokens decoded at
+temperature 0, median of 3 runs each, tok/s of the prompt / of decoding, the load's
+self-check on:
+
+| | the build before | full limit (1024) | 448 | 256 | 128 |
+|---|---|---|---|---|---|
+| Qwen3-8B Q4_K_M | 1026 / 104.3 | 1028 / 105.3 | 1026 / 102.1 | 1026 / 98.1 | 1009 / 86.5 |
+| Qwen4-35B-A3B UD-Q4_K_M | 1380 / 104.2 | 1386 / 110.4 | 1379 / 101.3 | 1371 / 99.1 | 1370 / 93.3 |
+| Inkling-2-Mini AD-Q4_K | 702 / 82.7 | 706 / 81.5 | 697 / 77.9 | 698 / 73.9 | 694 / 62.1 |
+| MiniCPM5-15B-A2.5B Q4_K_M | 2196 / 197.0 | 2191 / 196.0 | 2194 / 195.9 | 2194 / 196.3 | 2183 / 168.2 |
+| Qwen4-35B-A3B LookAtMyQuant 3.5 | 145 / 27.6 | 146 / 27.3 | 144 / 26.8 | 146 / 26.2 | 141 / 21.1 |
+
+The self-check's largest distance is the same at every limit as at the full one and as
+with the build before: 0.00638 nats for Qwen3-8B, 0.00750 for MiniCPM5, 0.00000 for the
+three others (the prompt pass, two steps, a chain's two tokens and two batched rows of
+each).
+
+At the full limit each gives the text of the build before, byte for byte. Qwen3-8B and the
+LookAtMyQuant pack give that text at every limit; Qwen4, Inkling-2-Mini and MiniCPM5 give
+another continuation at some (sums in another order move a near tie at temperature 0),
+every one on the device, with no warning. Decoding is up to 8% slower at 448
+and up to 10% at 256 (what ran on 1024 or 512 threads: the argmax over the vocabulary,
+the delta rule) and 14 to 24% slower at 128 (attention and the other 256-thread kernels
+over 4 SIMD-groups instead of 8); prompt passes within 3%. (Qwen4's decoding at the full
+limit ran at 104 to 111 tok/s over six runs of this build, the figure being the last
+three's median; at 104 in the two runs of the build before.)
+
+**What is left.** Below 128 threads no kernel has a narrower variant: the net. And a
+kernel's threads can go by the model: a head's width for the delta rule
+(`dec_gdn_rule_s`: `max(hdk, hdv)` threads, 128 for the released Qwen3.5 / 3.8 / Qwen4),
+the experts for Inkling-2's router (a thread an expert), so a model larger than the ones
+above can still meet the net at 128, said by its warning. None of this was run on a GPU
+that has a lower limit itself, only under `OXINFER_METAL_MAX_THREADS` on one that takes
+1024 (the paravirtual GPU of the CI runners runs the tiny models of the tests).
 
 ### Metal failures
 
@@ -1192,8 +1340,12 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_RESIDENCY=0` | no residency sets, as before macOS 15: buffers are bound per pass |
 | `OXINFER_METAL_MAX_BUFFER_GB=N` | a buffer above N GiB is refused, as a device refuses one above its `maxBufferLength` (58.3 GiB on the 96 GB M3 Ultra, about 0.6 of the memory). `OXINFER_METAL_WRAPS=1` prints the wrapped buffers of 256 MB and more: Qwen4-35B-A3B's largest is 0.39 GiB (weights are wrapped tensor by tensor) |
 | `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
-| `OXINFER_METAL_MAX_THREADS=N` | the plans take a pipeline for at most N threads a threadgroup (448: the paravirtual GPU of macOS virtual machines, see [Threads a threadgroup](#threads-a-threadgroup)) |
+| `OXINFER_METAL_MAX_THREADS=N` | every pipeline is taken to have at most N threads a threadgroup: the plans choose their kernels and every dispatch is held as on a device with that limit (448: the paravirtual GPU of macOS virtual machines, see [Threads a threadgroup](#threads-a-threadgroup)) |
+| `OXINFER_METAL_THREADS_LOG=1` | prints each kernel's name, the threads a threadgroup it is dispatched with and its pipeline's limit, once per pair |
+| `OXINFER_METAL_THREADS_STRICT=1` / `list` | a dispatch above its pipeline's limit panics instead of taking the GPU out of use (the tests' way of finding one), or (`list`) is printed once and dispatched as asked: for listing what a model would meet under `OXINFER_METAL_MAX_THREADS` on a GPU that takes more, never on the device with the lower limit itself |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
+| `OXINFER_METAL_LIBRARIES=one` | one library for every kernel of the backend, as before December 19, instead of a library a weight format ([Compiling less](#compiling-less-the-first-start-of-a-build)) |
+| `OXINFER_METAL_SALT=text` | a comment at the end of every kernel source, so that no cache (macOS's or oxinfer's) has the libraries: for timing a first start |
 | `OXINFER_KERNEL_CACHE=0` / `DIR` | the compiled kernel libraries are not kept (every start compiles them, or finds them in macOS's own cache), or are kept in `DIR` instead of `~/.cache/oxinfer/kernels` ([A start that takes 13 s more on a Mac](#a-start-that-takes-13-s-more-on-a-mac)) |
 | `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers the host waits for are reported as failed though they ran: every family's passes, the chains, the batched rows, the drafters' and the backend's own products |
 | `OXINFER_METAL_STATES_ASIDE=0` | Qwen3.5 / 3.8 and Nemotron-H update their recurrent states in place and a prompt pass does not copy them first, as before December 18: a decode step that fails is then the named error ([Metal failures](#metal-failures)) |
