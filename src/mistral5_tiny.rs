@@ -694,6 +694,14 @@ pub fn write_tiny_gguf(dir: &Path, path: &Path, fork: bool) -> Result<()> {
         }
     }
     tensors.extend(extra);
+    // (The fork's converter writes every tensor with four dimensions, the last ones of 1.)
+    if fork {
+        for t in &mut tensors {
+            while t.1.len() < 4 {
+                t.1.insert(0, 1);
+            }
+        }
+    }
     let per_block = |f: &dyn Fn(&Block) -> usize| Meta::U32s(c.blocks.iter().map(|b| f(b) as u32).collect());
     let arch: &'static str = if fork { "mistral5" } else { "nemochonk" };
     let key = |k: &str| -> &'static str { Box::leak(format!("{arch}.{k}").into_boxed_str()) };

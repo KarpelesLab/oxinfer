@@ -2804,13 +2804,25 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
     }))
 }
 
+/// A GGUF tensor's dimensions in row-major order, without the dimensions of 1 some
+/// conversions pad every tensor with (mrfakename's files give a `[24, 3072]` matrix as
+/// `3072 x 24 x 1 x 1`, which a quantized tensor's reader does not look at and a bf16 one's
+/// does).
+fn gguf_shape(ne: &[usize]) -> Vec<usize> {
+    let mut shape: Vec<usize> = ne.iter().rev().copied().skip_while(|&d| d == 1).collect();
+    if shape.is_empty() {
+        shape.push(1);
+    }
+    shape
+}
+
 /// The name (Mistral's, by block) and PyTorch-order shape of a llama.cpp `nemochonk` tensor
 /// (`ne`: ggml's shape); None for tensors not read (the MTP block of a draft file among them).
 /// Tensors whose values the conversion changed get names of their own: the stream weights after
 /// their sigmoids (`read`, `write`, the diagonal `mix`), `decay.a` (`-exp(A_log)`) and the one
 /// convolution kernel.
 pub(crate) fn gguf_name(name: &str, ne: &[usize], n_layers: usize) -> Option<(String, Vec<usize>)> {
-    let shape: Vec<usize> = ne.iter().rev().copied().collect();
+    let shape = gguf_shape(ne);
     let top = match name {
         "token_embd.weight" => Some("tok_embeddings.weight"),
         "output.weight" => Some("output.weight"),
@@ -2966,7 +2978,7 @@ impl crate::generate::RoundDecoder for MtpRounds<'_, '_> {
 /// recurrent block in Mistral's order, `-exp(A_log)` and one convolution kernel as in
 /// `nemochonk` files.
 pub(crate) fn gguf_name_fork(name: &str, ne: &[usize], n_layers: usize) -> Option<(String, Vec<usize>)> {
-    let shape: Vec<usize> = ne.iter().rev().copied().collect();
+    let shape = gguf_shape(ne);
     if name == "wide_res_readout.weight" {
         return Some(("wide_residual_readout.read_logit".to_string(), shape));
     }
