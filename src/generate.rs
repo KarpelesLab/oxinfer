@@ -37,6 +37,17 @@ pub trait TextLm: Sync {
     }
     /// Tokens in the session's cache (the position of the next token).
     fn session_len(&self, sess: &Self::Sess) -> usize;
+    /// Whether the device self-check ([`crate::devcheck`]) may hold a prompt pass of this
+    /// model on a CUDA device to the CPU's when the device ran none of its decode steps: a
+    /// family without a decode plan, whose long prompt passes send float32 matrix products
+    /// to the device and are then the CPU's within rounding (Mistral 5: the same bits on a
+    /// DGX Spark). False by default: a family with a decode plan is checked by its steps,
+    /// and its prompt passes on CUDA round otherwise than the CPU's on purpose (f16 and int8
+    /// GEMMs), which is not a fault of the device. Metal's check does not ask: its prompt
+    /// passes are compared for every family.
+    fn products_checked(&self) -> bool {
+        false
+    }
     /// Before a decode step of `tokens` tokens joins a batched step ([`crate::batch::decode_step`],
     /// on the request's own thread), since a batched step cannot wait for one of its rows: a
     /// model whose sessions take room in a device's memory as they grow waits here until

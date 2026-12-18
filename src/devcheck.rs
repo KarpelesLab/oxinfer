@@ -20,6 +20,12 @@
 //! which takes the device out of use for the process
 //! when they disagree ([`crate::gpu::distrust`]), and `oxinfer doctor`, which runs every kind of
 //! pass (a short pass, one-token steps, a prefill chunk) and prints where they first differ.
+//!
+//! A comparison is of what the device ran. Where the backend counts its work
+//! ([`device_work`]) and the device ran none of the check's passes, nothing is compared (the
+//! CPU against itself would read as a sound device) and the load says so; on Metal a model
+//! whose short passes are the host's is first given a prompt long enough for the device to
+//! take its matrix products ([`products`]: the families without a decode plan there).
 
 use crate::generate::TextLm;
 
@@ -163,6 +169,11 @@ pub enum How {
     /// Metal's check at a load: [`How::Passes`] with two steps, the other passes only while
     /// the CPU's half of them is cheap ([`Extras::load`]).
     Load,
+    /// CUDA's check at a load: the first tokens (this many) as decode steps, as
+    /// [`How::Steps`]; where the device ran none of them and the model's prompt products are
+    /// its to check ([`TextLm::products_checked`]), a prompt pass of all the tokens, again
+    /// and again, long enough for the device to take its products ([`products`]).
+    LoadSteps(usize),
 }
 
 /// [`compare`], [`compare_steps`] or a load's comparison, as `how` says.
@@ -171,6 +182,16 @@ pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how:
         How::Passes(steps) => compare(model, ids, chunk, steps),
         How::Steps => compare_steps(model, ids, STEPS_BUDGET),
         How::Load => compare_with(model, ids, chunk, 2, Extras::load()),
+        How::LoadSteps(n) => {
+            let out = compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET);
+            if !out.is_empty() || !model.products_checked() {
+                return out;
+            }
+            TOOK.with(|t| t.borrow_mut().clear());
+            products(model, ids, chunk, Extras::load(), &|what, dev, cpu| {
+                TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, 0)));
+            })
+        }
     }
 }
 
@@ -186,10 +207,10 @@ pub const STEPS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 /// token once `budget` has passed since the device's first step returned (what that step
 /// took is mostly the first use of the model on the device, which the first request would
 /// have paid). Empty, with nothing run on the CPU, when the device did not run the first
-/// step, where the backend can tell ([`crate::gpu::device_passes`]).
+/// step, where the backend can tell ([`device_work`]).
 pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::time::Duration) -> Vec<Diff> {
     let h = model.hidden_size();
-    let ran = crate::gpu::device_passes();
+    let ran = device_work();
     let mut dev = model.new_session();
     let mut cpu = None;
     let mut out = Vec::with_capacity(ids.len());
@@ -197,7 +218,7 @@ pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::ti
     for (i, &t) in ids.iter().enumerate() {
         let hs = model.forward_hidden_mm(&mut dev, &[t], &[]);
         let d = model.logits(&hs[hs.len() - h..], 1);
-        if i == 0 && ran.is_some() && crate::gpu::device_passes() == ran {
+        if i == 0 && ran.is_some() && device_work() == ran {
             // The host computed it (no room on the device now, no plan for this model).
             return out;
         }
@@ -323,8 +344,9 @@ pub fn diff_token(pass: &'static str, pos: usize, tok: u32, cpu: &[f32]) -> Diff
 }
 
 /// [`trace`] on the device and on the CPU, compared row by row; on Metal a step's logits are
-/// the pass's own and the rows of [`Extras::all`] follow. Empty when the device ran none of
-/// it, where the backend can tell ([`crate::gpu::device_passes`]).
+/// the pass's own and the rows of [`Extras::all`] follow. Where the device ran none of it
+/// ([`device_work`]): on Metal the one row of a longer prompt pass that it did run
+/// ([`products`]), else empty.
 pub fn compare<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize) -> Vec<Diff> {
     compare_with(model, ids, chunk, steps, Extras::all())
 }
@@ -354,7 +376,7 @@ fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
 /// steps, [`load_steps`]).
 pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize, extras: Extras) -> Vec<Diff> {
     let metal = crate::gpu::active().is_some_and(|b| b.name().starts_with("metal"));
-    let ran = crate::gpu::device_passes();
+    let ran = device_work();
     TOOK.with(|t| t.borrow_mut().clear());
     let counted = std::cell::Cell::new(crate::gpu::metal_passes());
     let took = |what, dev, cpu| {
@@ -363,10 +385,16 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
         TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, n - counted.replace(n))));
     };
     let ((dev, mut dsess), td) = timed(|| trace_on(model, ids, chunk, steps, metal));
-    if ran.is_some() && crate::gpu::device_passes() == ran {
+    if ran.is_some() && device_work() == ran {
         // Nothing of it ran on the device (no room there now, no plan for this model): the
-        // host computed these rows, and a second pass of it would say nothing.
-        return Vec::new();
+        // host computed these rows, and a second pass of it would say nothing. On Metal a
+        // model without a decode plan still sends the products of its longer prompt passes
+        // to the device: a prompt long enough for them is compared instead.
+        drop(dsess);
+        if !metal && !model.products_checked() {
+            return Vec::new();
+        }
+        return products(model, ids, chunk, extras, &took);
     }
     let ((cpu, csess), tc) = timed(|| crate::gpu::on_cpu(|| trace_on(model, ids, chunk, steps, metal)));
     took("prompt and steps", td, tc);
@@ -458,6 +486,89 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
     out
 }
 
+/// The lengths of the prompt pass a comparison tries in turn, on Metal, for a model whose
+/// short prompt and decode steps the device ran none of ([`products`]). A backend takes a
+/// pass's matrix products from a number of tokens on and from a size of product on (Metal:
+/// 16 tokens, and 3e8 multiply-adds a product, so 16 tokens of a product 3072 by 3072, 64 of
+/// one 1536 by 1536), which the check cannot ask of a model it knows as a [`TextLm`]: it
+/// finds the length by the device's count of what it ran.
+pub const PRODUCT_TOKENS: [usize; 4] = [16, 32, 64, 128];
+
+/// How long a load goes on to a longer prompt pass in [`products`] while the device has run
+/// none: each one is a pass on the host that compares nothing.
+pub const PRODUCTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// What the device ran of language models so far, where the backend counts it (CUDA: the
+/// passes of its decode plans, [`crate::gpu::device_passes`]; Metal: every pass and product
+/// read back from the device, [`crate::gpu::metal_passes`]). None elsewhere. A comparison
+/// over which it did not move compared the CPU with itself. (Passes are serialized across
+/// the engines of a process, so another model's do not move it meanwhile.)
+fn device_work() -> Option<u64> {
+    match crate::gpu::active() {
+        Some(b) if b.name().starts_with("metal") => Some(crate::gpu::metal_passes()),
+        Some(_) => crate::gpu::device_passes(),
+        None => None,
+    }
+}
+
+/// [`device_work`] and the matrix products of host passes, which CUDA counts apart
+/// ([`crate::gpu::device_products`]; Metal's count has them).
+fn product_work() -> Option<u64> {
+    Some(device_work()? + crate::gpu::device_products().unwrap_or(0))
+}
+
+/// Whether the active backend takes any product of a pass of `n` tokens, however large
+/// (its floor in tokens: Metal 16, CUDA 32, or as set): a shorter pass is the host's
+/// whatever the model, and running one would find nothing out.
+fn floor(n: usize) -> bool {
+    crate::gpu::active().is_some_and(|b| b.wants(1 << 16, 1 << 16, n))
+}
+
+/// The comparison of a model whose short prompt and decode steps stayed on the host (Metal:
+/// a family without a decode plan there, Mistral 5, Mistral Large 4: the device takes the
+/// matrix products of its longer prompt passes and nothing else). The check's sentence again
+/// and again as one prompt pass, of each length of [`PRODUCT_TOKENS`] in turn (and of
+/// [`Extras::prefill`] when it is longer) until the device runs some of it; that pass is then
+/// run on the CPU and compared, one row of kind `prefill`. Empty when the device ran none of
+/// them, or when a load ([`Extras::budget`]) has spent [`PRODUCTS_BUDGET`] finding out: the
+/// caller then says that nothing was compared ([`at_load`]). Until December 2026 such a
+/// model's 13-token prompt was compared with itself, both times on the CPU, and the device
+/// reported sound without having been used.
+fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Extras, took: &dyn Fn(&'static str, f64, f64)) -> Vec<Diff> {
+    if ids.len() < 2 {
+        return Vec::new();
+    }
+    let h = model.hidden_size();
+    let since = std::time::Instant::now();
+    let lens = PRODUCT_TOKENS
+        .into_iter()
+        .chain((extras.prefill > PRODUCT_TOKENS[3]).then_some(extras.prefill));
+    for n in lens {
+        // (The first token once: a tokenizer's `<bos>`, where the check's ids start with it.)
+        let long: Vec<u32> = ids.iter().chain(ids[1..].iter().cycle()).copied().take(n).collect();
+        let pass = || {
+            let mut s = model.new_session();
+            let hs = crate::generate::prefill(model, &mut s, &long, chunk.max(long.len()), &[]);
+            model.logits(&hs[hs.len() - h..], 1)
+        };
+        if !floor(n) {
+            continue;
+        }
+        let before = product_work();
+        let (d, td) = timed(|| kind("prefill", pass));
+        if product_work() == before {
+            if extras.budget.is_some() && since.elapsed() > PRODUCTS_BUDGET {
+                break;
+            }
+            continue;
+        }
+        let (c, tc) = timed(|| crate::gpu::on_cpu(pass));
+        took("prefill", td, tc);
+        return vec![diff("prefill", n - 1, &d, &c)];
+    }
+    Vec::new()
+}
+
 /// What a model's load does with the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -497,7 +608,8 @@ pub fn mode(backend: &str) -> Mode {
 /// ([`crate::gpu::distrust`]; under `OXINFER_GPU_CHECK=warn` it is only said). False: the
 /// device went out of use. `what` names the model in the message. With
 /// `OXINFER_GPU_CHECK_TRACE` the check's time and largest divergence are printed; a check
-/// that compared nothing (the device ran none of the steps) says so without it.
+/// that compared nothing (the device ran none of its passes) says so without it, on CUDA and
+/// on Metal.
 pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     let Some(b) = crate::gpu::active() else { return true };
     let mode = mode(b.name());
@@ -509,11 +621,19 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     if diffs.is_empty() {
         // (As a check left out for want of room, [`room_at_load`]: said, since the model's
         // passes on the device, if it has any later, are unchecked.)
-        // (CUDA, where a check without room is said too; Metal's loads are as they were.)
         if b.name().starts_with("cuda") {
             eprintln!(
                 "[device self-check: nothing compared, the device ran none of this model's steps (no decode plan for \
                  it, or no room for one now)]"
+            );
+        } else if b.name().starts_with("metal") {
+            // (Until December 2026 Metal's loads said nothing here, and compared the CPU
+            // with itself: [`products`].)
+            eprintln!(
+                "[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for \
+                 it here, and a prompt pass of up to {} tokens sent it no product): its passes on the device, if longer \
+                 prompts have any, are unchecked]",
+                PRODUCT_TOKENS[3]
             );
         }
         return true;
@@ -833,7 +953,7 @@ pub fn load_rows<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, path:
         return None;
     }
     Some(match load_steps(b.name()) {
-        Some(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
+        Some(n) => compare_as(model, ids, chunk, How::LoadSteps(n)),
         None => compare_as(model, ids, chunk, How::Load),
     })
 }
@@ -899,7 +1019,8 @@ pub mod probe {
     pub struct Wrong {
         /// The kinds of passes the load's check ran, with the device's passes for each.
         pub load: Vec<(&'static str, u64)>,
-        /// Per kind of pass (`prompt`, `step`, `chain`, `rows`): whether the comparison has
+        /// Per kind of pass (`prompt`, `step`, `chain`, `rows`, `prefill`: the last is the
+        /// long prompt pass of a model whose short ones are the host's): whether the comparison has
         /// rows of it for this model, and whether a fault in that kind alone showed in them
         /// (the largest distance of its rows from the CPU's then, nats).
         pub kinds: Vec<(&'static str, bool, bool, f64)>,
@@ -937,19 +1058,24 @@ pub mod probe {
             !kinds_at_load.is_empty() && kinds_at_load.iter().all(|k| (k.1 > 0) != host.contains(&k.0)),
             "{name}: the load's check ran a kind of pass elsewhere than this device has it (on the host: {host:?}): {kinds_at_load:?}"
         );
+        let ran = crate::gpu::metal_passes();
         let on_device = sound.next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap();
+        let ran = crate::gpu::metal_passes() > ran;
         let report = super::report(&sound).unwrap();
         assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
         let want = crate::gpu::on_cpu(|| load().next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap());
+        // (By the device's own count, or by other bits than the CPU's: a family whose
+        // products on the device are the float32 ones gives the CPU's bits from a device
+        // that ran, Mistral 5 on a GPU without matrix units.)
         assert!(
-            on_device != want,
-            "{name}: the device's logits are the CPU's bit for bit: did it run?"
+            ran || on_device != want,
+            "{name}: the device ran none of `ids`, and the logits are the CPU's bit for bit"
         );
 
         // One kind of pass wrong at a time.
         let check = sound.check_ids(super::PROMPT).unwrap();
         let mut kinds = Vec::new();
-        for k in ["prompt", "step", "chain", "rows"] {
+        for k in ["prompt", "step", "chain", "rows", "prefill"] {
             super::wrong_in(Some(k));
             let diffs = sound.device_check(&check, 2).unwrap();
             super::wrong_in(None);
@@ -959,7 +1085,7 @@ pub mod probe {
         }
         let diffs = sound.device_check(&check, 2).unwrap();
         assert!(diffs.iter().all(super::Diff::ok), "{name}: {diffs:?}");
-        let sound_rows: Vec<(&'static str, f64)> = ["prompt", "step", "chain", "rows"]
+        let sound_rows: Vec<(&'static str, f64)> = ["prompt", "step", "chain", "rows", "prefill"]
             .into_iter()
             .map(|k| {
                 (
@@ -1057,7 +1183,7 @@ pub mod probe {
             "{name}: a kind of pass of the load's check ran none on the device: {kinds_at_load:?}"
         );
         let mut kinds = Vec::new();
-        for k in ["prompt", "step", "chain", "rows"] {
+        for k in ["prompt", "step", "chain", "rows", "prefill"] {
             super::wrong_in(Some(k));
             let diffs = super::compare_with(model, ids, 1024, 2, super::Extras::all());
             super::wrong_in(None);

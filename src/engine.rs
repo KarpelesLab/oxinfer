@@ -4851,13 +4851,10 @@ impl Engine {
             if !crate::devcheck::room_at_load(b, self.info.checkpoint_bytes, from_storage) {
                 return None;
             }
-            let mut ids = self.check_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;
+            let ids = self.check_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;
             match crate::devcheck::load_steps(b.name()) {
-                // (Decode steps only: [`crate::devcheck::load_steps`].)
-                Some(n) => {
-                    ids.truncate(n.max(1));
-                    self.device_check_as(&ids, crate::devcheck::How::Steps).ok()
-                }
+                // (Its first tokens as decode steps only: [`crate::devcheck::load_steps`].)
+                Some(n) => self.device_check_as(&ids, crate::devcheck::How::LoadSteps(n)).ok(),
                 None => self.device_check_as(&ids, crate::devcheck::How::Load).ok(),
             }
         });

@@ -1013,8 +1013,8 @@ pub fn inject_failures(_at: &[usize]) {
     crate::metal::decode::inject_failures(_at);
 }
 
-/// Tests: the device's decode passes return wrong hidden states (Metal and CUDA; nothing
-/// elsewhere).
+/// Tests: the device's passes return wrong hidden states, and the matrix products a host
+/// pass sends it wrong results (Metal and CUDA; nothing elsewhere).
 #[doc(hidden)]
 pub fn inject_wrong(_on: bool) {
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
@@ -1035,12 +1035,24 @@ pub fn device_passes() -> Option<u64> {
     None
 }
 
+/// How many submissions of matrix products the device ran for host passes in this process,
+/// where the backend counts them (CUDA; None elsewhere): what a family without a decode plan
+/// sends the device of a prompt's long passes, which [`device_passes`] does not count.
+pub fn device_products() -> Option<u64> {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if active().is_some_and(|b| b.name().starts_with("cuda")) {
+        return Some(crate::cuda::products());
+    }
+    None
+}
+
 /// Tests: how many passes and device products of language models Metal ran in this process,
 /// by any path (a decode plan's steps, prompt passes, rows and chained passes; Inkling-2's
 /// engine; DeepSeek V4.1's plan; a LookAtMyQuant pack's; the drafters'; the products a host
 /// pass sends to the device). 0 elsewhere. What tells a check that compared the device from
-/// one that compared the CPU with itself; the load's check does not read it (on Metal it
-/// compares whatever ran, so that a path nobody counted is still checked).
+/// one that compared the CPU with itself: the load's check reads it since December 2026
+/// (`devcheck::device_work`; until then it compared whatever ran, and for a family whose
+/// short passes are the host's that was the CPU twice).
 #[doc(hidden)]
 pub fn metal_passes() -> u64 {
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]

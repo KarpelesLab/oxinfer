@@ -415,8 +415,14 @@ pub(crate) fn pass_ran(hidden: &mut [f32]) {
     decode::pass_ran(hidden);
 }
 
-/// Tests, and `OXINFER_CUDA_WRONG=1`: the decode plans' passes return wrong hidden states
-/// ([`crate::gpu::inject_wrong`]).
+/// How many submissions of a host pass's matrix products the device ran in this process
+/// ([`crate::gpu::device_products`]).
+pub(crate) fn products() -> u64 {
+    decode::products()
+}
+
+/// Tests, and `OXINFER_CUDA_WRONG=1`: the decode plans' passes return wrong hidden states, and
+/// a host pass's matrix products wrong results ([`crate::gpu::inject_wrong`]).
 pub(crate) fn inject_wrong(on: bool) {
     decode::inject_wrong(on);
 }
@@ -3644,6 +3650,12 @@ impl Backend for CudaBackend {
         self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
         self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
         self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // (Counted, and made wrong when a test asks: `OXINFER_CUDA_WRONG`.)
+        if decode::products_ran() {
+            for j in jobs.iter_mut() {
+                decode::product_wrong(&mut j.y[..t * j.n_out]);
+            }
+        }
         true
     }
 

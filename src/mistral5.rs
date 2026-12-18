@@ -2615,6 +2615,11 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     fn n_layers(&self) -> usize {
         self.cfg.blocks.len()
     }
+    /// No decode plan on any device: a prompt's long passes are what the device computes of
+    /// this model, in float32 on CUDA.
+    fn products_checked(&self) -> bool {
+        true
+    }
     fn iv_state<'s>(&self, sess: &'s mut Mistral5Session) -> Option<&'s mut crate::intervene::State> {
         Some(&mut sess.iv)
     }

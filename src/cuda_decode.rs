@@ -1742,11 +1742,35 @@ pub(crate) fn passes() -> u64 {
     PASSES.load(Ordering::Relaxed)
 }
 
+/// Submissions of matrix products (a host pass's GEMMs, [`crate::gpu::Backend::matmul`])
+/// this process ran on the device ([`products`]).
+static PRODUCTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many submissions of matrix products the device ran for host passes in this process:
+/// what a family without a decode plan sends it of a prompt's long passes (Mistral 5), and
+/// what the load's check of such a model counts ([`crate::gpu::device_products`]).
+pub(crate) fn products() -> u64 {
+    PRODUCTS.load(Ordering::Relaxed)
+}
+
+/// A submission of matrix products ran on the device: counted ([`products`]). `wrong`: whether
+/// its results are to be made wrong ([`inject_wrong`]; each with [`product_wrong`]).
+pub(crate) fn products_ran() -> bool {
+    PRODUCTS.fetch_add(1, Ordering::Relaxed);
+    wrong_injected()
+}
+
+/// [`inject_wrong`]'s result on a product the device gave back.
+pub(crate) fn product_wrong(y: &mut [f32]) {
+    make_wrong(y, None);
+}
+
 /// Whether a step's hidden rows are read back wrong ([`inject_wrong`]): 0 unset, 1 on, 2 off.
 static WRONG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Tests, and `OXINFER_CUDA_WRONG=1`: every pass of a decode plan gives its hidden states (and
-/// logits) back reversed and four times too large, as a device that computes something else
+/// logits) back reversed and four times too large, and so does every matrix product of a
+/// host pass ([`products_ran`]), as a device that computes something else
 /// than the CPU gives them (what the load's self-check, [`crate::devcheck`], is there to
 /// catch; `OXINFER_METAL_WRONG` on Metal).
 pub(crate) fn inject_wrong(on: bool) {
