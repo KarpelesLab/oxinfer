@@ -52,7 +52,11 @@ What runs, following transformers' `WhisperFeatureExtractor` and
   batch of windows (see "On Metal" below).
 - **Decoder**: learned positions, causal self-attention over a KV cache, cross-attention over the
   window's encoder output (keys and values computed once per window, kept head-major and attended
-  with the keys split across threads), the output projection tied to the token embedding. On
+  with the keys split across threads, in chunks of 256 positions whatever the thread count and
+  the number of hypotheses: until December 19 the chunks went by both, and with them the last
+  bits of a transcript's log-probabilities,
+  [platforms](platforms.md#a-reply-that-went-by-the-thread-count)), the output projection tied
+  to the token embedding. On
   Metal the decoder steps run on the device too, and greedy decoding chains several steps per
   submission.
 - **Decoding**: greedy by default (`TranscribeOptions::temperatures` for sampling and fallback);
