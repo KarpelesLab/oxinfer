@@ -160,6 +160,7 @@ feature of the released models) and on the released Nano.
 | Nano, `--quant q8` | 1.8 / 4.0e-3 (6/6) | 0.95 / 1.2e-3 (3/3) | 1.0 / 7.7e-3 (3/3) |
 | Nano, `--quant q4` | 2.8 / 4.4e-2 (4/6) | 5.3 / 2.8e-2 (2/3) | 12.7 / 1.9 (0/3) |
 | Nano, AtomicChat's `Q4_K_M` GGUF | 2.3 / 2.0e-2 (6/6) | 1.4 / 9.5e-3 (3/3) | |
+| Nano, AtomicChat's `IQ2_S` GGUF | 7.1 / 2.1e-1 (6/6) | 7.2 / 1.3e-1 (2/3) | |
 
 Hidden states agree within 9.4e-6 on the tiny checkpoints and 2.2e-5 on Nano (values up to
 about 10). Passes of 7 tokens and of 1 give the same figures to every digit shown, because
@@ -246,9 +247,14 @@ read once, the rows computed each alone), and the head's three drafts about half
 | AtomicChat `Q4_K_M` GGUF with Serveurperso's `mtp-*.gguf`, CUDA | 2.44 | 14.8 | 14.2 |
 
 Prompt lookup drafting (the default, [speculative-decoding.md](speculative-decoding.md)) is
-verified by the same passes, a long one as its tokens' steps so the reply is the plain one: a
-three-sentence summary of a 3687-token text came at 10.8 tok/s against 11.1 without it (187
-passes for 231 tokens, 43 of 69 drafted tokens kept), the same text, so it gains nothing there.
+verified by the same passes. With a device active it may propose more tokens than a short
+pass takes; such a verification runs in runs of at most 7 tokens, each with its tokens'
+steps' bits (one long pass would go through the prompt's GEMMs and round otherwise), so the
+reply is plain decoding's whatever the drafter had seen. On Nano with CUDA: the same reply
+with and without it for a three-sentence summary of a 3687-token text (187 passes for 231
+tokens, 43 of 69 drafted tokens kept, 10.8 tok/s against 11.1: no gain there) and for the
+`IQ2_S` file, whose reply did differ before the passes were cut so
+(`mistral5::tests::going_back_inside_a_recorded_pass`).
 
 ## Speed
 
@@ -265,6 +271,8 @@ and 3687 tokens followed by 128 tokens of reply; tokens a second.
 | `--save-quantized` q4 copy (55.9 GB), CUDA | | 118.3 | 20.1 |
 | AtomicChat `Q4_K_M` GGUF (59.1 GB), CUDA | 46.4 to 48.5 | 152.6 to 153.1 | 18.5 to 19.3 |
 | AtomicChat `Q4_K_M` GGUF, CPU | 38.0 to 39.2 | 120.4 to 120.9 | 16.7 to 21.8 |
+| AtomicChat `IQ2_S` GGUF (28.8 GB), CUDA | 44.6 to 45.0 | 144.7 | 17.0 to 19.4 |
+| AtomicChat `IQ2_S` GGUF, CPU | 45.6 | 130.4 | 18.0 to 19.6 |
 
 Decoding is bound by memory bandwidth: the release reads 9.4 GB a token (the bf16 trunk and
 shared experts; the 10 routed experts of each of the 28 mixtures are 0.9 GB of it), `--quant q8` 5.8 GB
@@ -345,8 +353,11 @@ been run on its weights yet.
 - **Contexts.** The longest prompt run on Nano is 3687 tokens (past the 2048 where the
   indexer starts to select); the 1,048,576-token context is what the caches are sized for,
   not something that was run.
-- **GGUF files run on real weights**: AtomicChat's Nano `Q4_K_M` (llama.cpp's
-  `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16). The
+- **GGUF files run on real weights**: AtomicChat's Nano `Q4_K_M` and `IQ2_S` (llama.cpp's
+  `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16). `IQ2_S` (2.4 GB
+  read a token) calls a tool and describes a picture correctly, but at a KL of 0.1 to 0.2
+  from the release it reasons in circles: the test questions the other files answer in 60
+  to 200 tokens were still being thought about at 700. The
   conversions with the head inside the file (`-MTP`) and the `MXFP4_MOE`, `Q8_0` and `BF16`
   model files were read by their headers only (metadata and tensor names and shapes), and
   the layouts by the tiny fixtures of `mistral5::tests::gguf_dialects`, not downloaded.
