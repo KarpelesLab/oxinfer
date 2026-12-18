@@ -4858,7 +4858,13 @@ impl Engine {
         let kept = crate::devcheck::at_load(&what, || {
             // (Not where the check's steps would have to wait for the device's memory, or
             // take it from other sessions: [`crate::devcheck::room_at_load`].)
-            if !crate::devcheck::room_at_load(b, self.info.checkpoint_bytes, from_storage) {
+            // (Mistral 5: the device takes the trunk and never the routed experts, most of
+            // the checkpoint.)
+            let on_device = match &self.lm {
+                Lm::Mistral5 { model, .. } => (model.device_bytes() as u64).min(self.info.checkpoint_bytes),
+                _ => self.info.checkpoint_bytes,
+            };
+            if !crate::devcheck::room_at_load(b, on_device, from_storage) {
                 return None;
             }
             let ids = self.check_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;

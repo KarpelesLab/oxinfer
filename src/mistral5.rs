@@ -1841,6 +1841,22 @@ impl<'a> Mistral5Model<'a> {
         v
     }
 
+    /// The bytes of the weights a device computes with (the trunk's matrices and the output
+    /// projection: what a prompt's long passes and the steps send it, copied to a card with
+    /// memory of its own). The routed experts are not among them: the host's, or read where
+    /// the host has them. What a load's check asks room for
+    /// ([`crate::devcheck::room_at_load`]) in place of the whole checkpoint, so that a card
+    /// smaller than the model, which takes this family's trunk all the same, is checked.
+    pub fn device_bytes(&self) -> usize {
+        self.lm_head.bytes()
+            + self
+                .layers
+                .iter()
+                .flat_map(|l| self.dense_lins(l))
+                .map(|w| w.bytes())
+                .sum::<usize>()
+    }
+
     /// The streaming units in execution order (see `crate::stream`): the blocks (routed experts
     /// read on demand), then the LM head.
     pub fn stream_units(&self) -> Vec<crate::stream::UnitSpec> {
@@ -2938,6 +2954,9 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     fn products_checked(&self) -> bool {
         true
     }
+    fn device_weight_bytes(&self) -> Option<u64> {
+        Some(self.device_bytes() as u64)
+    }
     fn iv_state<'s>(&self, sess: &'s mut Mistral5Session) -> Option<&'s mut crate::intervene::State> {
         Some(&mut sess.iv)
     }
@@ -3634,6 +3653,33 @@ pub(crate) mod tests {
     /// every precision, with experts read in place and repacked, with the head's cache fed,
     /// for sessions of different lengths (some past the indexer's `topk`) and for more
     /// sessions than a pass takes; and the sessions go on as if they had stepped alone.
+    /// What a load's check asks a card for is the trunk: every byte a step reads
+    /// ([`Mistral5Model::streamed_bytes`]) less the routed experts it reads, whichever way
+    /// the experts are held, and none of the other experts.
+    #[test]
+    fn device_bytes_are_the_trunk() {
+        use crate::generate::TextLm;
+        let (dir, cfg) = tiny_model("mistral5-device-bytes", serde_json::json!({}));
+        let files = ModelFiles::open(&dir, false).unwrap();
+        for (quant, mode) in [
+            (Quant::Bf16, ExpertsMode::InPlace),
+            (Quant::Bf16, ExpertsMode::Repacked),
+            (Quant::Q4, ExpertsMode::Repacked),
+        ] {
+            let m = Mistral5Model::load_with(cfg.clone(), &files, quant, mode).unwrap();
+            let (mut routed, mut small) = (0, 0);
+            for l in &m.layers {
+                if let Ffn::Moe(e, ..) = &l.ffn {
+                    routed += cfg.moe.top_k * e.expert_bytes();
+                    small += e.router.len() * 4;
+                }
+            }
+            assert!(routed > 0);
+            assert_eq!(m.device_bytes() + routed + small, m.streamed_bytes(), "{quant:?} {mode:?}");
+            assert_eq!(TextLm::device_weight_bytes(&m), Some(m.device_bytes() as u64));
+        }
+    }
+
     #[test]
     fn batched_steps_are_the_sessions_own() {
         use crate::generate::TextLm;

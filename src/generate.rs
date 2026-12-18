@@ -53,6 +53,14 @@ pub trait TextLm: Sync {
     fn products_checked(&self) -> bool {
         false
     }
+    /// The bytes of the weights a device computes with, where that is not the checkpoint
+    /// (None): what a load's check asks room for on a card with memory of its own
+    /// ([`crate::devcheck::room_at_load`]). Mistral 5 sends a device its trunk and never
+    /// its routed experts, most of the checkpoint: a card smaller than the model takes the
+    /// trunk all the same, and is checked.
+    fn device_weight_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Before a decode step of `tokens` tokens joins a batched step ([`crate::batch::decode_step`],
     /// on the request's own thread), since a batched step cannot wait for one of its rows: a
     /// model whose sessions take room in a device's memory as they grow waits here until

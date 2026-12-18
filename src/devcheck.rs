@@ -1383,7 +1383,8 @@ pub fn load_steps(backend: &str) -> Option<usize> {
     }
 }
 
-/// Whether a load's check may run its steps on `b` now, for a model of `weights` bytes
+/// Whether a load's check may run its steps on `b` now, for a model of `weights` bytes (those
+/// the device computes with: the checkpoint's, or the part of it a family sends there)
 /// (`streamed`: read from storage as they are used, not held in memory). Always, on a backend that is not
 /// CUDA. On CUDA the device's memory is every model's and every process's, and a model's first
 /// step there takes what it needs of it: its weights' copy on a card with memory of its own,
@@ -1489,7 +1490,11 @@ pub fn load_rows<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, path:
         return None;
     }
     let b = crate::gpu::active()?;
-    if !room_at_load(b, weights_on_disk(path), streamed) {
+    let on_disk = weights_on_disk(path);
+    let on_device = model
+        .device_weight_bytes()
+        .map_or(on_disk, |n| if on_disk > 0 { n.min(on_disk) } else { n });
+    if !room_at_load(b, on_device, streamed) {
         return None;
     }
     Some(match load_steps(b.name()) {
