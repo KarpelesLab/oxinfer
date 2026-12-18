@@ -199,6 +199,24 @@ model has them, as long as 0.5 s of the load has not gone into it:
 `OXINFER_GPU_CHECK_EXTRAS=0` leaves both out, `1` runs them whatever the time taken. The load
 stops at the first pass that differs; `oxinfer doctor` goes on and prints all of them.
 
+**A model whose short passes the device does not run.** The families without a decode plan
+on Metal (Mistral 5, Mistral Large 4) compute their one-token steps and short prompt passes
+on the CPU with either device; the GPU takes the matrix products of a prompt's longer passes,
+from 16 tokens and from a size of product on. The check's 13 tokens and two steps therefore
+ran nothing on the GPU, were run a second time on the CPU, agreed with themselves, and the
+device was kept without having been used: until December 18 a wrong device was not caught at
+the load of such a model, and nothing said so. The check now counts what the device ran. Where
+that is nothing, the sentence is fed again and again as one prompt pass of 16, 32, 64 and 128
+tokens in turn, until the device runs products of it; that pass is then run on the CPU and
+the two compared (one position, shown as `prefill`). A model that says it has no steps on
+any device (Mistral 5) goes straight to that pass. Where no length reaches the device (a
+model too small for the GPU to take anything of it; a load that has spent 0.75 s finding
+out), nothing is compared and the load says so in one line, as on CUDA:
+
+```
+[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it here, and a prompt pass of up to 128 tokens sent it no product): its passes on the device, if longer prompts have any, are unchecked]
+```
+
 What rounding alone gives, device against CPU, on the M3 Ultra (`oxinfer doctor`, below; the
 largest of 8 positions, a 13-token and a 611-token prompt):
 
@@ -250,7 +268,9 @@ pass alone is caught, and what the model does then.
 | DeepSeek V4.1, also with a DSpark draft and with the vision tower | prompt, steps, rows | 6.8 to 42, caught | the CPU's logits bit for bit |
 | Nemotron-H | prompt, steps, rows | 51.9 to 52.5, caught | the same |
 | LookAtMyQuant pack (Qwen4) | prompt (the experts' sums), steps, rows | steps 1.09, rows 0.95, caught; the prompt's sums alone 0.05 on the tiny pack, 9.9 on the real one | the same |
-| Mistral Large 4 | none: no decode plan on Metal, and a short prompt's attention stays on the CPU | nothing to compare | |
+| Mistral Large 4 | none of the short prompt and steps (no decode plan on Metal); a prompt pass of 128 tokens sends its products (19 passes; `tests/metal_products_check.rs`) | 6.22, caught | the CPU's logits bit for bit |
+| Mistral 5 | the same: a prompt pass of 128 tokens (26 passes) | 17.24, caught | the same |
+| Mistral Large 4, 32 wide (no product of it has a kernel on the GPU) | none | nothing compared, and said | |
 | Inkling-2 with a picture, tiny | none at these sizes | | |
 
 The tiny models' distributions are flat, hence figures under 1 nat for a whole pass reversed;
@@ -324,8 +344,8 @@ the number of device passes of each kind. A check that is left out on CUDA, or t
 nothing, says so and why in one line on stderr without it (below). Limits: the check
 is a few positions of one short prompt. It does not run the prefill kernels of long prompts
 (`oxinfer doctor` does; see the costs above), it does not run when the model has no logits to
-read (Amazon Ergo, Unlimited-OCR, Core ML), it compares nothing for a model whose passes the
-device does not run at that length (Mistral Large 4 on Metal), and a fault that only shows
+read (Amazon Ergo, Unlimited-OCR, Core ML), it compares nothing, and says so, for a model
+none of whose passes of up to 128 tokens the device runs, and a fault that only shows
 under memory pressure or after minutes of use passes it.
 
 **Pictures, sound and video.** The image, audio and video models (SD, FLUX, the DiTs, Whisper
@@ -363,6 +383,25 @@ prompt kernels are the fast ones by default and their rounding is a documented, 
 token of a reply goes through. The check stops at the first position that is wrong, and after
 the first position once the CPU has taken more than 0.15 s (a dense 27B model's CPU step alone
 is 1 s: one position is compared there, three on the others).
+
+**Mistral 5 on CUDA** has no decode steps on the device (no decode plan): until December 18
+its check ran one step on the host and said that nothing was compared, and the products its
+long prompt passes send to the device were unchecked. Its products there are float32 ones,
+the CPU's GEMM bit for bit on a DGX Spark ([Mistral 5](mistral-5.md)), so the rounding that
+keeps the prompt pass out of the other families' check does not apply: the model says so
+(`TextLm::products_checked`) and its load compares a prompt pass of the sentence repeated to
+32, 64 or 128 tokens, the first the device takes products of (the device's floor is 32 tokens
+on a card with its own memory). `OXINFER_CUDA_WRONG=1` now makes those products wrong as well
+as the decode plans' passes. On the tiny model on an RTX 5080 (`tests/cuda_products_check.rs`):
+0.00000 nats and the CPU's bits on a sound device, 17.24 nats with the fault injected, the
+device then out of use and the logits those of a load on the CPU. **Not run on the released
+weights on CUDA**: Nano's load on a DGX Spark with this check was not timed (the pass costs a
+prompt of that length on the device and on the CPU), and on a card with less free memory than
+the weights and an eighth more the check is left out as for every model (below). The other
+families without a decode plan on CUDA (Mistral Large 4, GLM-5, LongCat, Kimi, Ripple, RAON)
+are as before: one step on the host, nothing compared, said; their prompt products on CUDA
+are the half-precision and int8 ones, whose distance from the CPU's is each family's own
+figure and not something this check's tolerance was measured against.
 
 Measured December 17 on a DGX Spark (unified memory) and an RTX 5080 (16 GB of its own), whole
 `oxinfer -p "Name three colors." --max-tokens 24 --temp 0` runs with the check off and on, twice

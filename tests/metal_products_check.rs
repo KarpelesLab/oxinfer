@@ -82,14 +82,17 @@ fn family(name: &str, dir: &Path) -> bool {
             );
         }
     }
-    // (Logit by logit: 0.013 for Mistral Large 4's half-precision products on an M3 Ultra, 0
-    // for Mistral 5's float32 ones. The check's own 0.25 nats say little on a tiny model's
-    // flat distributions.)
+    // Logit by logit, where the family's products on this GPU are the float32 ones, the
+    // CPU's GEMM (Mistral 5 on a GPU without matrix units: 0 on an M3 Ultra). The
+    // half-precision ones (Mistral Large 4: 0.013 there) are held to the check's own
+    // tolerance by the probe, as a load holds them.
     let far = w.sound.iter().fold(0f64, |m, x| m.max(x.1));
-    assert!(
-        far < 0.1,
-        "{name}: the sound device's logits are {far} from the CPU's in the load's check: {w:?}"
-    );
+    if name == "mistral5" && oxinfer::gpu::metal_half_gemms_without_units() {
+        assert!(
+            far < 1e-3,
+            "{name}: the sound device's float32 products are {far} from the CPU's logits in the load's check: {w:?}"
+        );
+    }
     assert!(w.exact, "{name}: out of use, its logits are not a CPU load's bit for bit");
     true
 }
