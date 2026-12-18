@@ -911,6 +911,10 @@ pub struct GroupNorm {
     eps: f32,
 }
 
+/// Pixels in one chunk of [`GroupNorm::apply`]'s sums (a 64 x 64 latent is 16 chunks, a
+/// 1024 x 1024 image 4096).
+const GN_CHUNK: usize = 256;
+
 impl GroupNorm {
     pub fn load(t: &Tensors, prefix: &str, groups: usize, eps: f32) -> Result<Self> {
         let w = t.f32(&format!("{prefix}.weight"))?;
@@ -927,8 +931,12 @@ impl GroupNorm {
         let g = self.groups;
         let cpg = c / g;
         debug_assert_eq!(x.len(), n * c);
-        // One pass: each pixel chunk accumulates per-group sums (f64), then reduce.
-        let chunks = (pool::threads() * 4).min(n).max(1);
+        // One pass: each pixel chunk accumulates per-group sums (f64), then reduce. The
+        // chunks are `GN_CHUNK` pixels whatever the pool: the order of the sums, and with it
+        // the last bits of the mean and variance, is the image size's alone. (Until December
+        // 2026 there were four chunks per thread of the pool, and an image's last bits went
+        // by `--threads`.)
+        let chunks = n.div_ceil(GN_CHUNK).max(1);
         let per = n.div_ceil(chunks);
         let mut part = vec![0f64; chunks * g * 2];
         let pp = SyncPtr(part.as_mut_ptr());
@@ -1660,6 +1668,34 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Group normalization: the same bits whatever the pool's threads (the sums are taken
+    /// in chunks of `GN_CHUNK` pixels, then added in the chunks' order).
+    #[test]
+    fn group_norm_does_not_depend_on_the_thread_count() {
+        let mut rng = Rng::new(11);
+        for &(n, c, groups) in &[(4096usize, 64usize, 32usize), (1000, 96, 32), (7, 32, 8), (300, 320, 32)] {
+            let gn = GroupNorm {
+                w: rng.normals(c),
+                b: rng.normals(c),
+                groups,
+                eps: 1e-6,
+            };
+            let x: Vec<f32> = rng.normals(n * c).iter().map(|v| v * 3.0 + 0.7).collect();
+            let bits = |silu: bool| {
+                let mut y = x.clone();
+                gn.apply(&mut y, n, silu);
+                y.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            pool::init(1);
+            let want = [bits(false), bits(true)];
+            for threads in [1usize, 2, 3, 7, 16, 40] {
+                pool::init(threads);
+                assert_eq!(bits(false), want[0], "{n} pixels of {c} channels, {threads} threads");
+                assert_eq!(bits(true), want[1], "{n} pixels of {c} channels, {threads} threads, SiLU");
+            }
+        }
+    }
 
     /// The blocked attention against the two-pass one: partial query tiles and key blocks, head
     /// widths that are not multiples of 8, causal masks, fewer keys than queries.
