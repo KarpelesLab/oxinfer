@@ -453,6 +453,15 @@ pub struct CrossLayer {
     dh: usize,
 }
 
+/// Positions in one chunk of [`CrossLayer::attend`]: 30 s of audio (1500 positions) are 6
+/// chunks, so one step's 20 heads are 120 tasks of 250 dot products.
+const CROSS_CHUNK: usize = 256;
+
+/// The chunks [`CrossLayer::attend`] reads `n` positions in: a function of `n` alone.
+fn cross_chunks(n: usize) -> usize {
+    n.div_ceil(CROSS_CHUNK).max(1)
+}
+
 impl CrossLayer {
     fn new(k: &[f32], v: &[f32], n: usize, nh: usize, dh: usize, bf16: bool) -> Self {
         Self {
@@ -473,11 +482,18 @@ impl CrossLayer {
     /// Attention of `t` (pre-scaled) queries `[t][heads * dh]` over all positions into `out`.
     /// Positions are split into chunks so a single query keeps every thread busy; the chunks'
     /// partial softmax sums are merged at the end.
+    ///
+    /// The chunks are [`CROSS_CHUNK`] positions each, whatever the pool and however many
+    /// queries come: the sum's order, and with it the result's last bits, is the audio
+    /// length's alone. (Until December 2026 there were as many chunks as kept twice the
+    /// pool's threads busy over the queries' rows, so that a transcript's log-probabilities,
+    /// and a token within rounding of another, went by `--threads` and by how many
+    /// hypotheses decoded together.)
     fn attend(&self, q: &[f32], t: usize, out: &mut [f32]) {
         let (nh, dh, n) = (self.nh, self.dh, self.n);
         let d = nh * dh;
         let rows = t * nh;
-        let chunks = (2 * crate::pool::threads()).div_ceil(rows).clamp(1, n.div_ceil(128));
+        let chunks = cross_chunks(n);
         let per = n.div_ceil(chunks);
         // Per task: max, sum, then dh weighted values.
         let stride = dh + 2;
@@ -1571,6 +1587,45 @@ mod tests {
                 ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4
             })
             .collect()
+    }
+
+    /// The cross attention of a query: the same bits whatever the pool's threads and however
+    /// many queries come with it (one hypothesis or five, a prompt's tokens at once), over
+    /// 30 s of audio, a short clip and one under a chunk, with bf16 and f32 keys.
+    #[test]
+    fn cross_attention_does_not_depend_on_the_threads_or_the_batch() {
+        let (nh, dh) = (6usize, 64usize);
+        let d = nh * dh;
+        for (n, bf16) in [(1500usize, true), (1500, false), (700, true), (130, true)] {
+            let k: Vec<f32> = rand(n * d, 3).iter().map(|v| v * 4.0).collect();
+            let v = rand(n * d, 4);
+            let layer = CrossLayer::new(&k, &v, n, nh, dh, bf16);
+            let q: Vec<f32> = rand(5 * d, 5).iter().map(|v| v * 3.0).collect();
+            let bits = |t: usize| {
+                let mut out = vec![0f32; t * d];
+                layer.attend(&q[..t * d], t, &mut out);
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            crate::pool::init(1);
+            let want = bits(5);
+            assert!(want.iter().any(|&b| f32::from_bits(b) != 0.0));
+            for threads in [1usize, 2, 3, 7, 16, 40] {
+                crate::pool::init(threads);
+                assert_eq!(bits(5), want, "{n} positions, {threads} threads");
+                assert_eq!(bits(1), want[..d], "{n} positions, {threads} threads, one query");
+                assert_eq!(bits(2), want[..2 * d], "{n} positions, {threads} threads, two queries");
+            }
+        }
+        assert_eq!(
+            (
+                cross_chunks(0),
+                cross_chunks(1),
+                cross_chunks(256),
+                cross_chunks(257),
+                cross_chunks(1500)
+            ),
+            (1, 1, 1, 2, 6)
+        );
     }
 
     /// Batching relies on a row of a matmul not depending on the rows computed with it: up to
