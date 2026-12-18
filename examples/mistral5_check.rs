@@ -10,6 +10,9 @@
 //! mistral5_check --chat MODEL FILE
 //! mistral5_check --plan SPEC CACHE
 //! mistral5_check --vision MODEL MMPROJ.gguf W H
+//! mistral5_check --fp8-grid MODEL
+//! mistral5_check --long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]
+//! mistral5_check --compare-dumps A B VOCAB
 //! ```
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
@@ -20,7 +23,11 @@
 //! `--tokenize` prints the ids of each line of FILE (a JSON string each), as literal text;
 //! `--chat` those of the prompt of each line's conversation (see `chat_prompt`). `--plan` lists
 //! the files the hub would be asked for a repo id or `org/name:QUANT` (nothing is fetched but
-//! the listing and the few small files that decide).
+//! the listing and the few small files that decide). `--fp8-grid` counts, over the bf16
+//! matrices of a release that have a `qscale_weight`, the values that are already FP8 (E4M3)
+//! values times their block's scale. `--long` reads the first N tokens of a text as one
+//! prompt and reports its rate, the session's memory and the indexers' choices (see `long`);
+//! `--compare-dumps` compares two of its dumps (CPU against a device).
 
 use anyhow::{Context, Result};
 use oxinfer::mistral5::{Mistral5Config, Mistral5Model};
@@ -147,6 +154,142 @@ fn chat_prompt(c: &serde_json::Value) -> Result<oxinfer::prompt::Prompt> {
     Mistral5Chat.conversation_prompt(&conv).context("no conversation prompt")
 }
 
+/// Resident memory of this process, MiB: all of it, and what is not a mapped file's.
+fn rss() -> (f64, f64) {
+    let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |k: &str| -> f64 {
+        st.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    };
+    (kb("VmRSS:") / 1024.0, kb("RssAnon:") / 1024.0)
+}
+
+/// `--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]`: the first N
+/// tokens of TEXT (after `<s>`) as a prompt in chunks of C (default 1024), then K greedy
+/// steps: the rate of every eighth of the prompt, the session's memory, the indexers' choices
+/// for the prompt's last token, then going back to the prompt's end (a checkpoint) and the
+/// same steps again. `--dump` writes the logits after the prompt and after each step (f32)
+/// and, in `FILE.sel`, each attention block's chosen positions for the prompt's last token.
+fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let usage = "--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]";
+    let model = args.next().context(usage)?;
+    let text = std::fs::read_to_string(args.next().context(usage)?)?;
+    let n: usize = args.next().context(usage)?.parse()?;
+    let (mut chunk, mut steps, mut cpu, mut dump) = (1024usize, 16usize, false, None);
+    let mut quant = oxinfer::model::Quant::Bf16;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--chunk" => chunk = args.next().context(usage)?.parse()?,
+            "--steps" => steps = args.next().context(usage)?.parse()?,
+            "--cpu" => cpu = true,
+            "--quant" => quant = oxinfer::model::Quant::parse(&args.next().context(usage)?).context("--quant bf16|q8|q4")?,
+            "--dump" => dump = Some(args.next().context(usage)?),
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+    let dev = if cpu {
+        oxinfer::platform::DevicePref::Cpu
+    } else {
+        oxinfer::platform::DevicePref::Auto
+    };
+    oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    let dir = Path::new(&model);
+    let tok = oxinfer::engine::load_tokenizer(dir)?;
+    let mut ids = vec![1u32];
+    ids.extend(oxinfer::prompt::Prompt::literal(&text).encode(&tok)?);
+    anyhow::ensure!(ids.len() >= n, "the text is {} tokens, {n} asked", ids.len());
+    ids.truncate(n);
+    let cfg = Mistral5Config::load(dir)?;
+    let files = ModelFiles::open(dir, !oxinfer::mistral5::is_native_dir(dir))?;
+    let m = Mistral5Model::load(cfg, &files, quant)?;
+    let (h, vocab) = (m.cfg.dim, m.cfg.vocab_size);
+    let (rss0, anon0) = rss();
+    let mut sess = m.new_session();
+    let t0 = std::time::Instant::now();
+    let (mut last, mut mark, mut tm) = (Vec::new(), 0usize, std::time::Instant::now());
+    let chunks: Vec<&[u32]> = ids.chunks(chunk).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        if i + 1 == chunks.len() {
+            oxinfer::mistral5::selection_log(true);
+        }
+        let hs = m.forward_hidden(&mut sess, c);
+        last = hs[hs.len() - h..].to_vec();
+        if (sess.pos - mark) * 8 >= n || i + 1 == chunks.len() {
+            let (r, a) = rss();
+            println!(
+                "tokens {mark}..{}: {:.1} tok/s; session {:.0} MiB, process {:.0} MiB more ({:.0} not mapped files)",
+                sess.pos,
+                (sess.pos - mark) as f64 / tm.elapsed().as_secs_f64(),
+                sess.heap_bytes() as f64 / 1048576.0,
+                r - rss0,
+                a - anon0
+            );
+            (mark, tm) = (sess.pos, std::time::Instant::now());
+        }
+    }
+    let sel = oxinfer::mistral5::selection_log(false);
+    let secs = t0.elapsed().as_secs_f64();
+    println!(
+        "prompt: {n} tokens in {secs:.1} s, {:.1} tok/s; session {:.1} MiB, {:.2} KiB a token",
+        n as f64 / secs,
+        sess.heap_bytes() as f64 / 1048576.0,
+        sess.heap_bytes() as f64 / 1024.0 / n as f64
+    );
+    for (b, (pos, s)) in sel.iter().enumerate() {
+        // How far back the choice reaches: the share of it among the latest positions, and
+        // in each quarter of the context.
+        let recent = s.iter().filter(|&&p| p as usize + s.len() > *pos).count();
+        let q: Vec<usize> = (0..4)
+            .map(|k| s.iter().filter(|&&p| p as usize * 4 / (pos + 1) == k).count())
+            .collect();
+        println!(
+            "indexer {b}: {} of {} positions chosen for position {pos}: {recent} among the latest {}, by quarter of the context {q:?}, earliest {}",
+            s.len(),
+            pos + 1,
+            s.len(),
+            s.first().copied().unwrap_or(0)
+        );
+    }
+    // Steps, then back to the prompt's end and the same steps again: the same bits.
+    sess.checkpoint(4);
+    let mut out = m.logits(&last, 1);
+    let run = |sess: &mut oxinfer::mistral5::Mistral5Session, first: &[f32]| -> (Vec<f32>, f64) {
+        let t0 = std::time::Instant::now();
+        let (mut all, mut next) = (Vec::new(), oxinfer::sampler::argmax(first));
+        for _ in 0..steps {
+            let l = m.forward(sess, &[next]);
+            next = oxinfer::sampler::argmax(&l);
+            all.extend(l);
+        }
+        (all, t0.elapsed().as_secs_f64())
+    };
+    let (a, ta) = run(&mut sess, &out);
+    sess.cut_to(n)?;
+    let (b, tb) = run(&mut sess, &out);
+    let same = a.iter().zip(&b).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
+    println!(
+        "{steps} steps after the prompt: {:.1} tok/s; again after going back to position {n}: {:.1} tok/s, {same} of {} logits the same bits",
+        steps as f64 / ta,
+        steps as f64 / tb,
+        a.len()
+    );
+    out.extend(a);
+    debug_assert_eq!(out.len(), (steps + 1) * vocab);
+    if let Some(path) = dump {
+        let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).with_context(|| format!("write {path}"))?;
+        let lines: Vec<String> = sel
+            .iter()
+            .map(|(pos, s)| format!("{pos} {}", s.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")))
+            .collect();
+        std::fs::write(format!("{path}.sel"), lines.join("\n"))?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]";
@@ -220,6 +363,112 @@ fn main() -> Result<()> {
         println!(
             "vision: {w}x{h} pixels, {} soft tokens of {dim}; the mmproj file's within {max:.3e} of the release's (values up to {scale:.2})",
             a.len() / dim
+        );
+        return Ok(());
+    }
+    if model == "--long" {
+        return long(args);
+    }
+    if model == "--compare-dumps" {
+        // Two dumps of `--long`: the logits row by row and the indexers' choices.
+        let usage = "--compare-dumps A B VOCAB";
+        let (a, b) = (args.next().context(usage)?, args.next().context(usage)?);
+        let vocab: usize = args.next().context(usage)?.parse()?;
+        let read = |p: &str| -> Result<Vec<f32>> {
+            Ok(std::fs::read(p)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect())
+        };
+        let (la, lb) = (read(&a)?, read(&b)?);
+        anyhow::ensure!(la.len() == lb.len(), "{} and {} values", la.len(), lb.len());
+        for (i, (x, y)) in la.chunks(vocab).zip(lb.chunks(vocab)).enumerate() {
+            let (max, kl, same) = compare(x, y);
+            let bits = x.iter().zip(y).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+            let top = |v: &[f32]| {
+                let mut i: Vec<usize> = (0..v.len()).collect();
+                i.sort_by(|&p, &q| v[q].total_cmp(&v[p]));
+                i.truncate(10);
+                i
+            };
+            let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            println!(
+                "row {i}: max logit diff {max:.3e} (values up to {peak:.1}), KL {kl:.3e}, same top-1 {same}, ten highest in the \
+                 same order {}, {bits} of {vocab} the same bits",
+                top(x) == top(y)
+            );
+        }
+        let sel = |p: &str| -> Vec<Vec<u32>> {
+            std::fs::read_to_string(format!("{p}.sel"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect())
+                .collect()
+        };
+        let (sa, sb) = (sel(&a), sel(&b));
+        let (mut both, mut all) = (0usize, 0usize);
+        for (x, y) in sa.iter().zip(&sb) {
+            let set: std::collections::HashSet<u32> = x.iter().copied().collect();
+            both += y.iter().filter(|v| set.contains(v)).count();
+            all += x.len();
+        }
+        if all > 0 {
+            println!(
+                "indexers: {} selections on each side, {both} of {all} chosen positions the same",
+                sa.len().min(sb.len())
+            );
+        }
+        return Ok(());
+    }
+    if model == "--fp8-grid" {
+        // The release's `quantization` section names FP8 E4M3 weights in blocks of 32 inputs
+        // with power-of-two scales, and the files hold a `qscale_weight` beside some bf16
+        // matrices: how many of those matrices' values are already E4M3 values times their
+        // block's scale (a bf16 value has 7 mantissa bits, E4M3 three: one in 16 by chance).
+        let dir = args.next().context("--fp8-grid MODEL")?;
+        let files = ModelFiles::open(Path::new(&dir), false)?;
+        let mut names: Vec<String> = files.names().filter(|n| n.ends_with(".qscale_weight")).cloned().collect();
+        names.sort();
+        let (mut on, mut all, mut bytes, mut pow2, mut scales, mut top) = (0u64, 0u64, 0u64, 0u64, 0u64, 0f32);
+        for q in &names {
+            let wn = q.replace(".qscale_weight", ".weight");
+            let (Some(wi), Some(qi)) = (files.info(&wn), files.info(q)) else {
+                continue;
+            };
+            if wi.dtype != "BF16" || wi.shape.len() != 2 || qi.shape.len() != 2 || qi.shape[0] != wi.shape[0] {
+                println!("{wn}: {} {:?} with scales {:?}: not read", wi.dtype, wi.shape, qi.shape);
+                continue;
+            }
+            let (rows, cols, blocks) = (wi.shape[0], wi.shape[1], qi.shape[1]);
+            let per = cols / blocks;
+            let (w, sc) = (files.bf16(&wn)?, files.f32(q)?);
+            for (r, row) in w.chunks(cols).enumerate().take(rows) {
+                for (b, blk) in row.chunks(per).enumerate() {
+                    let s = sc[r * blocks + b];
+                    scales += 1;
+                    pow2 += u64::from(s > 0.0 && s.to_bits() & 0x007F_FFFF == 0);
+                    for &u in blk {
+                        let a = (f32::from_bits((u as u32) << 16) / s).abs();
+                        top = top.max(a);
+                        let grid = if a < 1.0 / 64.0 {
+                            a * 512.0 == (a * 512.0).trunc()
+                        } else {
+                            a <= 448.0 && a.to_bits() & 0x000F_FFFF == 0
+                        };
+                        on += u64::from(grid);
+                    }
+                }
+            }
+            all += w.len() as u64;
+            bytes += 2 * w.len() as u64;
+        }
+        println!(
+            "{} matrices with a qscale_weight, {:.2} GB as bf16: {on} of {all} values ({:.2}%) are E4M3 values times their              block's scale (6.25% of bf16 values are by chance); {pow2} of {scales} scales are powers of two; largest              |weight / scale| {top}",
+            names.len(),
+            bytes as f64 / 1e9,
+            100.0 * on as f64 / all.max(1) as f64
         );
         return Ok(());
     }
