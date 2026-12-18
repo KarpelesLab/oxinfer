@@ -505,7 +505,7 @@ the model's path. 3.7 s after the load for Qwen4-35B-A3B on the M3 Ultra (0.7 s 
 GPU backend: metal
   device: Apple M3 Ultra; kernel class m3 (M1-M3, A14-A17) (OXINFER_METAL_TUNE=m3|m5 overrides)
   memory: working set 77.8 GiB, largest buffer 58.3 GiB, allocated now 0.00 GiB, page 16384 bytes
-  matrix units: on; residency sets: on
+  matrix units: none (their half-precision kernels on SIMD-group matrices); residency sets: on
   kernel dec_gdn_rule: up to 1024 threads a group, execution width 32
 short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.67 s
   prompt position    8: likeliest token    6511 (device)    6511 (CPU), 0.00003 nats apart, largest logit difference 0.057: ok

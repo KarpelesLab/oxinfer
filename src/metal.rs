@@ -5141,7 +5141,9 @@ impl Backend for MetalBackend {
             format!(
                 "matrix units: {}; residency sets: {}",
                 match (&self.mma, &self.mma_error) {
-                    (Some(_), _) => "on".to_string(),
+                    (Some(m), _) if m.units => "on".to_string(),
+                    // (M1 to M4: the same kernels, half operands and float32 sums.)
+                    (Some(_), _) => "none (their half-precision kernels on SIMD-group matrices)".to_string(),
                     (None, Some(e)) => format!("off ({e})"),
                     (None, None) => "off (not this GPU, or OXINFER_METAL_MMA=0)".to_string(),
                 },
