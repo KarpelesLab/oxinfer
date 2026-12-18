@@ -343,8 +343,8 @@ const MISTRAL5_NANO: &str = "tested on a DGX Spark (CPU and CUDA): 10.5-11 tok/s
      the CPU and 124 with CUDA; images, tools and the reasoning effort on both chat APIs; mapped, nothing copied at the load; \
      --mtp drafts with its own head (no faster there)";
 /// Mistral 5 Flash (docs/mistral-5.md).
-const MISTRAL5_FLASH: &str =
-    "not run on its weights yet; the same code as Nano, streamed where it does not fit (216 GB of experts read on demand)";
+const MISTRAL5_FLASH: &str = "tested on a DGX Spark, streamed (258 GB against 121 GB of memory, 216 GB of experts read on demand): 1.8-3.4 tok/s, \
+     prompts 19 tok/s with CUDA; images, tools and the reasoning effort on both chat APIs; --mtp 2.2 tok/s where plain is 1.8";
 /// Ternary-Bonsai 2.5 27B (measured on an M5 Max, see docs/weights.md).
 const BONSAI25: &str = "agentic Qwen3.8-27B in Hadamard-folded ternary weights with an MTP head (--mtp) and the mmproj \
      for images (also :Q2_0-mtp, and :PQ2_0 / :PTQ1_0 / :Q2_0 without the head); M5 Max Metal: PQ2_0 / Q2_0 32-37 tok/s \

@@ -158,6 +158,7 @@ feature of the released models) and on the released Nano.
 | tiny with the head, 40 tokens (MXFP4, bf16 experts, logit bias) | 2.4e-5 to 3.2e-5 (40/40) | 2.0e-5 to 2.8e-5 (6/6) | 4.2e-5 to 4.8e-5 (3/3) |
 | **Nano as released**, 6 tokens, CPU | 6.1e-6 / 7.0e-13 (6/6) | 7.4e-6 / 4.8e-13 (3/3) | 7.6e-6 / 1.8e-12 (3/3) |
 | Nano as released, 6 tokens, Mac Studio M3 Ultra (CPU and with Metal) | 6.1e-6 / 4.4e-13 (6/6) | 9.1e-6 / 4.2e-13 (3/3) | 6.7e-6 / 6.3e-13 (3/3) |
+| Flash as released, 6 tokens, DGX Spark (CPU and with CUDA) | 5.7e-6 / 7.6e-13 (6/6) | 9.9e-6 / 6.8e-13 (3/3) | 1.3e-5 / 9.9e-13 (3/3) |
 | Nano, `--quant q8` | 1.8 / 4.0e-3 (6/6) | 0.95 / 1.2e-3 (3/3) | 1.0 / 7.7e-3 (3/3) |
 | Nano, `--quant q4` | 2.8 / 4.4e-2 (4/6) | 5.3 / 2.8e-2 (2/3) | 12.7 / 1.9 (0/3) |
 | Nano, AtomicChat's `Q4_K_M` GGUF | 2.3 / 2.0e-2 (6/6) | 1.4 / 9.5e-3 (3/3) | |
@@ -453,8 +454,54 @@ the sessions' own, 17 tok/s one after another against 28.7 as one pass of 2, 35.
 
 Flash is the same code with other sizes (`mistral5::tests::released_patterns` reads both
 releases' `params.json`). Its 258 GB do not fit a 121 GB machine: the trunk (43 GB with the tables, the head and
-the tower) stays resident and the 216 GB of routed experts are read on demand. It has not
-been run on its weights yet.
+the tower) stays resident and the 216 GB of routed experts are read on demand.
+
+Run on its released weights on a DGX Spark (121 GB of memory, December 18 and 19): the load
+streams it by itself (`--stream --cache-budget-gb 91`: 29.5 GB resident, the experts through
+61 GB of page cache), in 2 s once the files have been read before and 18 s the first time.
+
+- **Agreement.** The numpy reference on the same six tokens (9 min 43 s and 67 GB for it):
+  prompt logits within 5.7e-6, three decode steps within 9.9e-6, three drafts of the MTP
+  head within 1.3e-5, hidden states within 2.7e-5, the same token everywhere, on the CPU and
+  with CUDA (the table above). `--device cpu` gives the same 96-token reply as CUDA, word
+  for word.
+- **Speed.** A token reads 34.2 GB of which 4.2 GB are routed experts (360 of them); what
+  the cache does not hold comes from storage, so the rate follows what the conversation has
+  already touched. A 26-token prompt at 3.7 to 3.8 tok/s and 96 tokens at 1.8 tok/s (0.39 GB
+  read from storage per token, 42% of the time waiting for it), CPU and CUDA alike; a
+  19-token prompt and 24 tokens asked a second time 6.4 to 7.7 and 3.2 to 3.4 tok/s; a
+  3687-token prompt at 18.7 tok/s with CUDA, then 1.0 tok/s for 64 tokens (0.64 GB a token:
+  the prompt's experts had replaced the others in the cache). `--mtp`: 2.2 tok/s in place of
+  1.8, the same text (2.82 tokens a pass, 34 passes for 96 tokens): here a pass costs its
+  reads, and the head saves passes. Through the server, 160 tokens each: one request 1.5
+  tok/s, two at once 2.1 together (1.1 each).
+- **The server.** Chat, a system prompt, a tool call and its result on
+  `/v1/chat/completions` and `/v1/messages` (streamed equal to not streamed, `tool_choice:
+  required`), the reasoning efforts low and high, a `thinking` block, and the drawn picture
+  (415 prompt tokens, its 368 soft tokens in 12 to 21 s) described correctly on both
+  endpoints. A request repeated, alone or after
+  another conversation, gives the same tokens (`prompt_reuse=exact`: 35 of 36 prompt tokens
+  reused, the same 70 tokens each time).
+- **The device check.** `oxinfer doctor --model` compares a 32-token prompt pass (0.00000
+  nats, 13 to 15 s for both halves) and a 611-token prompt with two steps (0.00000 nats and
+  the same token at the three positions, largest logit differences 0.057, 0.174 and 0.062,
+  61 s): "the device agrees with the CPU within rounding on every pass". With
+  `OXINFER_CUDA_WRONG=1`: 13.96, 15.31, 11.57 and 12.59 nats, four of four `DIFFERENT`,
+  exit 1. At a load the check is left out for a streamed checkpoint, and says so:
+  `[device self-check: left out, the checkpoint is streamed from storage
+  (OXINFER_GPU_CHECK_STREAMED=1 runs it)]` on stderr and as `device_check` of the model in
+  `GET /api/web/activity`. With that switch it runs: 0.00000 nats in 6.9 and 12.7 s (4.9 and 10.1 s
+  the device's half, 2.0 and 2.6 s the CPU's), and with the fault injected 13.96 nats,
+  caught, the device out of use and the same reply. It stays off by default for its cost:
+  a whole `-p "Name three colors." --max-tokens 24` run takes 13.3 and 13.8 s without it
+  and 27.4 and 41.2 s with it, since its two passes read experts of their own and push the
+  conversation's out of the cache (the reply then decodes at 1.6 to 1.8 tok/s in place of
+  3.2 to 3.4). A streamed Flash's prompts of 32 tokens and more therefore use a device
+  that the load has not compared; `oxinfer doctor --model` is the comparison.
+
+Not run: Flash's GGUF conversions (mrfakename's `Q3_K_M` is 210 GB), `--quant` and
+`--save-quantized` on it (the same code as Nano's), more than two requests at once, and a
+machine it fits in.
 
 ## Decisions and what is not done
 
