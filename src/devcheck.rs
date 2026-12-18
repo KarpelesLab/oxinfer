@@ -15,6 +15,14 @@
 //! device that computes something else is off by nats. [`TOLERANCE_NATS`] sits between the
 //! two.
 //!
+//! Two things that figure alone gets wrong, each with its remedy. A flat distribution: two
+//! sets of logits that have nothing to do with each other are a fraction of a nat apart when
+//! both are flat, so the comparison is made a second time with the logits brought to one
+//! spread ([`REFERENCE_SPREAD`], [`Diff::scaled`]). The CPU's own rounding: on quantized
+//! weights its decode kernels round the activations to one int8 plane, which on some models
+//! is more than the tolerance by itself, so a position that differs is compared with the
+//! CPU's exact products before the device is blamed (`exactly`).
+//!
 //! Two users: a model's load ([`crate::engine::Engine::load`]; on Metal a short prompt and two
 //! decode steps, on CUDA one to three decode steps, [`load_steps`]; for a family without a
 //! decode plan one prompt pass of 16 to 128 tokens: a fraction of a second),
@@ -328,7 +336,7 @@ pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how:
             // its prompt passes from 32 tokens on. That pass is what there is to compare
             // (until December 2026 `OXINFER_GPU_CHECK_STREAMED=1` compared nothing of a
             // streamed Qwen, Llama, Gemma or MiniCPM, while a device that computes
-            // something else turned such a model's reply to a 180-token prompt into
+            // something else turned such a model's reply to a prompt of 200 tokens into
             // punctuation).
             TOOK.with(|t| t.borrow_mut().clear());
             products(model, ids, chunk, Extras::load(), &|what, dev, cpu| {
@@ -1259,7 +1267,8 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
     let _ = writeln!(
         s,
         "criteria: at most {TOLERANCE_NATS} nats between the two next-token distributions, as they are and, for logits \
-         flatter than that, brought to a spread of {REFERENCE_SPREAD} (the load's check applies the same two)"
+         flatter than that, brought to a spread of {REFERENCE_SPREAD}; a position beyond it is compared with the CPU's exact \
+         products before it counts (the load's check applies the same)"
     );
     let verdict = if crate::gpu::active().is_none() {
         "the model computes on the CPU".to_string()
