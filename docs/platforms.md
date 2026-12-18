@@ -402,9 +402,15 @@ keeps the prompt pass out of the other families' check does not apply: the model
 on a card with its own memory). `OXINFER_CUDA_WRONG=1` now makes those products wrong as well
 as the decode plans' passes. On the tiny model on an RTX 5080 (`tests/cuda_products_check.rs`):
 0.00000 nats and the CPU's bits on a sound device, 17.24 nats with the fault injected, the
-device then out of use and the logits those of a load on the CPU. **Not run on the released
-weights on CUDA**: Nano's load on a DGX Spark with this check was not timed (the pass costs a
-prompt of that length on the device and on the CPU), and on a card with less free memory than
+device then out of use and the logits those of a load on the CPU. On the released
+Nano (63.3 GB) on a DGX Spark, December 18: 0.00000 nats on the sound device in 1.37 and
+2.22 s (0.81 and 1.67 s on the device, 0.55 s on the CPU), a whole `-p "Name three colors."
+--max-tokens 24 --temp 0` run in 5.93 and 6.96 s against 4.75 s twice with
+`OXINFER_GPU_CHECK=0`; with the fault injected 14.36 nats at position 31, the device out of
+use and the reply the sound one word for word (6.67 s); `oxinfer doctor --model` 0.00000 nats
+on the 32-token pass and at the three positions of its 611-token prompt (16.7 s), and 12.99
+to 15.84 nats at all four with the fault, exit 1 ([Mistral 5](mistral-5.md)). Not run on a
+card with its own memory on the released weights; on a card with less free memory than
 the weights and an eighth more the check is left out as for every model (below). The other
 families without a decode plan on CUDA (Mistral Large 4, GLM-5, LongCat, Kimi, Ripple, RAON)
 are as before: one step on the host, nothing compared, said; their prompt products on CUDA
@@ -431,6 +437,7 @@ read of its weights), which the first request pays when the check does not:
 | Llama-3.2-1B Q4_K_M | Spark | 3 | 0.20 s | 1.23-1.25 -> 1.28-1.30 s | 0.00073 | 16.0 |
 | Llama-3.2-1B Q8_0 | Spark | 3 | 0.16-0.17 s | 1.19-1.21 -> 1.27-1.31 s | 0.00039 | 16.9 |
 | Qwen3.5-0.8B safetensors | Spark | 3 | 0.21-0.22 s | 1.25 -> 1.33-1.35 s | 0.00000 | 30.5 |
+| Mistral 5 Nano safetensors (63.3 GB; December 18, one prompt pass of 32 tokens) | Spark | 1 | 1.37-2.22 s | 4.75 -> 5.93-6.96 s | 0.00000 | 14.4 |
 | Llama-3.2-1B Q4_K_M | RTX 5080 | 3 | 0.10 s | 0.91-1.00 -> 0.94-1.01 s | 0.00075 | 16.0 |
 | Llama-3.2-1B Q8_0 | RTX 5080 | 3 | 0.15 s | 1.10-1.21 -> 1.13-1.15 s | 0.00049 | 16.9 |
 | Qwen3.5-0.8B safetensors | RTX 5080 | 3 | 0.21 s | 1.18-1.29 -> 1.33-1.34 s | 0.00000 | 30.5 |

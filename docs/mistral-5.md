@@ -474,8 +474,18 @@ been run on its weights yet.
   ([On a Mac](#on-a-mac-metal)); on CUDA on the tiny model only
   (`tests/cuda_products_check.rs` on an RTX 5080: 0 nats sound, 17.24 with
   `OXINFER_CUDA_WRONG=1`, caught), where until December 18 both reported that there was
-  nothing to compare. The check's cost on the released weights on a DGX Spark was not
-  measured. CPU against CUDA is also compared by `tests/cuda_mistral5.rs` and by the logits
+  nothing to compare. On the released Nano on a DGX Spark (December 18, the sentence
+  repeated to 32 tokens as one prompt pass): 0.00000 nats from the CPU, in 1.37 and 2.22 s
+  (0.81 and 1.67 s the device's half, 0.55 s the CPU's); a whole `-p "Name three colors."
+  --max-tokens 24` run takes 5.93 and 6.96 s with the check and 4.75 s twice with
+  `OXINFER_GPU_CHECK=0`. With `OXINFER_CUDA_WRONG=1` the load says that the GPU is 14.36
+  nats from the CPU after the prefill at position 31 (token 158537 against 1327), the
+  device reads `cpu (the GPU failed its self-check)` and the reply is the sound one, word
+  for word (6.67 s). `oxinfer doctor --model` there: the 32-token pass 0.00000 nats (2.00
+  s), a 611-token prompt and two steps after it 0.00000 nats and the same token at each of
+  the three positions (largest logit differences 0.025, 0.028 and 0.077; 16.7 s), "the
+  device agrees with the CPU within rounding on every pass"; with the fault injected 14.36,
+  13.32, 15.84 and 12.99 nats, four of four `DIFFERENT`, exit 1. CPU against CUDA is also compared by `tests/cuda_mistral5.rs` and by the logits
   above, CPU against Metal by `tests/metal_mistral5.rs` and by the logits of
   [On a Mac](#on-a-mac-metal). On a DGX Spark or a Mac a
   device plan would not help (the steps are bound by the memory both share); on a discrete
