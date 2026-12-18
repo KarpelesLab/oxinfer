@@ -211,7 +211,15 @@ tokens in turn, until the device runs products of it; that pass is then run on t
 the two compared (one position, shown as `prefill`). A model that says it has no steps on
 any device (Mistral 5) goes straight to that pass. Where no length reaches the device (a
 model too small for the GPU to take anything of it; a load that has spent 0.75 s finding
-out), nothing is compared and the load says so in one line, as on CUDA:
+out), nothing is compared and the load says so in one line, as on CUDA. Batched rows that
+the CPU computed (a family without a decode plan on this GPU) are no longer rows of the
+comparison either: `oxinfer doctor` listed them as `ok` whatever the device did.
+
+On the released Mistral 5 Nano (63.3 GB, M3 Ultra): the old check took 1.10 s for 5 positions
+and 0 passes on the GPU; the new one 0.81 to 0.85 s for a 16-token pass, 112 products on the
+GPU, 0.00000 nats. Whole runs 5.19 to 5.25 s with it, 4.64 to 4.66 s without. With
+`OXINFER_METAL_WRONG=1`: 9.66 nats, caught, the reply the sound one; before, the load passed
+and the reply was not language ([Mistral 5](mistral-5.md#on-a-mac-metal)).
 
 ```
 [device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it here, and a prompt pass of up to 128 tokens sent it no product): its passes on the device, if longer prompts have any, are unchecked]

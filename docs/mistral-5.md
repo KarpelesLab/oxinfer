@@ -367,11 +367,26 @@ Spark:
   `tool_choice: required`, the reasoning efforts and a `thinking` block; a drawn picture (a
   red circle, a blue square, "HELLO 42": 325 prompt tokens) described correctly on both
   endpoints, also on the CPU and from the `Q4_K_M` file with the `mmproj` file beside it.
-- **`oxinfer doctor --model`** compares the device with the CPU on its 13-token and 611-token
-  prompts: 0.00000 nats and the same token at every position, since the 611-token prompt's
-  products are the float32 ones. The check at the load runs its 13-token prompt, which is
-  under the 16 tokens a pass needs to go to the GPU, so it compares the CPU with itself (1.1
-  s) and says nothing; it is the doctor's long prompt that checks the device.
+- **The self-check at the load uses the GPU** (since December 18). Its 13-token sentence is
+  under the 16 tokens a pass needs to go to the GPU, and its steps are the CPU's, so until
+  then it compared the CPU with itself (5 positions, 0 passes on the device, 1.10 s), said
+  nothing and kept the device: with `OXINFER_METAL_WRONG=1` the load passed and the reply
+  was `-se .dr .dr . . . .`. The check now feeds the sentence repeated to 16 tokens as one
+  prompt pass, on the GPU (112 products) and on the CPU, and compares the next-token
+  distributions: 0.00000 nats on the sound device, in 0.81 to 0.85 s (0.49 to 0.53 s the
+  device's half, which is mostly the kernels' first use, and 0.31 s the CPU's), where the
+  check that compared nothing took 1.10 s. A whole `--prompt "Name three colors."
+  --max-tokens 24` run takes 5.19 to 5.25 s with the check and 4.64 to 4.66 s with
+  `OXINFER_GPU_CHECK=0` (the first prompt's 72 tokens are then read in 1.31 s in place of
+  0.99 s). With `OXINFER_METAL_WRONG=1` the load says that the GPU is 9.66 nats from the CPU
+  after the prefill at position 15, the device reads `cpu (the GPU failed its self-check)`
+  and the reply is the sound one, word for word (5.19 s).
+- **`oxinfer doctor --model`** compares the same 16-token pass (0.00000 nats) and a
+  611-token prompt with two steps after it: 0.00000 nats and the same token at each of the
+  three positions, since the products are the float32 ones. It no longer lists the two
+  batched rows, which the CPU computes on either device and which read `ok` whatever the
+  GPU did. With the fault injected: 9.66, 11.90, 20.30 and 15.97 nats, four of four
+  `DIFFERENT`, "the device does NOT compute this model as the CPU does", exit 1.
 - **Quantized weights give other replies on the two devices.** With `--quant q8` the CPU's
   prompt GEMM rounds activations to int8 and the GPU's does not, as for every quantized
   model: after the 3596-token prompt the logits differ by up to 0.99 (KL 1.1e-8, the same
@@ -383,7 +398,10 @@ Spark:
 - **Tests on the Mac**: the 14 library tests of the family and of what it leans on
   (`mistral5::`, `ergo::tests::mxfp4_kernel`, `engine::tests::mistral5_chat_with_images`,
   `a_reply_does_not_depend_on_what_its_session_held`, `gguf::tests::model_in_dir_and_heads`),
-  `tests/server.rs` `mistral5_concurrent_chats_match_alone`, and `tests/metal_mistral5.rs`:
+  `tests/server.rs` `mistral5_concurrent_chats_match_alone`, `tests/metal_products_check.rs`
+  (the load's check on the tiny model: one prompt pass on the GPU, 0 from the CPU's logits
+  when sound, 17.24 nats and the device out of use when wrong, the CPU's logits bit for bit
+  after that) and `tests/metal_mistral5.rs`:
   the tiny model's prompt passes on the GPU in chunks of 80 and 32 tokens against the CPU's,
   bf16, q8 and q4 (5120 of 5120 values the same bits with the float32 kernels, within 1.3e-2
   of values up to 3.75 with the half ones), the tower's soft tokens (2304 of 2304), the
@@ -450,11 +468,16 @@ been run on its weights yet.
   the released Nano (text, reasoning, tool calls, a picture described) are what argues
   against one.
 - **No device decode plan.** The steps run on the host's kernels on every device, and a
-  device takes a prompt's long passes (the GEMMs). So with CUDA `oxinfer doctor --model` and
-  the server's self-check at the load report that there was nothing to compare (the device
-  ran none of the model's steps); CPU against CUDA is compared by `tests/cuda_mistral5.rs`
-  and by the logits above, CPU against Metal by `tests/metal_mistral5.rs`, by the doctor's
-  long prompt and by the logits of [On a Mac](#on-a-mac-metal). On a DGX Spark or a Mac a
+  device takes a prompt's long passes (the GEMMs). The self-check at the load and `oxinfer
+  doctor --model` therefore compare a prompt pass long enough for the device (16 tokens on
+  Metal, 32 or more on CUDA) and no step: on Metal measured on the released Nano
+  ([On a Mac](#on-a-mac-metal)); on CUDA on the tiny model only
+  (`tests/cuda_products_check.rs` on an RTX 5080: 0 nats sound, 17.24 with
+  `OXINFER_CUDA_WRONG=1`, caught), where until December 18 both reported that there was
+  nothing to compare. The check's cost on the released weights on a DGX Spark was not
+  measured. CPU against CUDA is also compared by `tests/cuda_mistral5.rs` and by the logits
+  above, CPU against Metal by `tests/metal_mistral5.rs` and by the logits of
+  [On a Mac](#on-a-mac-metal). On a DGX Spark or a Mac a
   device plan would not help (the steps are bound by the memory both share); on a discrete
   card it would, and is not written. Nothing was run on a discrete card: no room of a plan
   is taken there, only the passes' own.

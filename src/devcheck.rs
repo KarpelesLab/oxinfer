@@ -378,7 +378,11 @@ fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
 /// steps, [`load_steps`]).
 pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, steps: usize, extras: Extras) -> Vec<Diff> {
     let metal = crate::gpu::active().is_some_and(|b| b.name().starts_with("metal"));
-    let ran = device_work();
+    // (What counts as the device's work: for a model whose prompt products are the check's
+    // to compare, those too, which CUDA counts apart: the doctor's long prompt is then
+    // compared as it ran.)
+    let work = || if model.products_checked() { product_work() } else { device_work() };
+    let ran = work();
     TOOK.with(|t| t.borrow_mut().clear());
     let counted = std::cell::Cell::new(crate::gpu::metal_passes());
     let took = |what, dev, cpu| {
@@ -387,7 +391,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
         TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, n - counted.replace(n))));
     };
     let ((dev, mut dsess), td) = timed(|| trace_on(model, ids, chunk, steps, metal));
-    if ran.is_some() && device_work() == ran {
+    if ran.is_some() && work() == ran {
         // Nothing of it ran on the device (no room there now, no plan for this model): the
         // host computed these rows, and a second pass of it would say nothing. On Metal a
         // model without a decode plan still sends the products of its longer prompt passes
@@ -456,6 +460,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
     drop((dsess, csess));
     if extras.rows && go(&out) {
         // One step of two sessions, one at the start and one a token in.
+        let before = crate::gpu::metal_passes();
         let (rows, td) = timed(|| {
             let (mut a, mut b) = (model.new_session(), model.new_session());
             model.forward(&mut b, &[ids[0]]);
@@ -467,8 +472,14 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
                 [model.forward(&mut s, &[ids[0]]), model.forward(&mut s, &[ids[1]])]
             })
         });
+        // (Rows the host computed, where the model has no decode plan on this device, are
+        // the CPU's against the CPU's: not rows of the comparison. Until December 2026 they
+        // were, and read "ok" in the doctor's report whatever the device.)
+        let on_device = crate::gpu::metal_passes() > before;
         took("rows", td, tc);
-        out.extend(rows.iter().zip(&want).enumerate().map(|(i, (d, c))| diff("rows", i, d, c)));
+        if on_device {
+            out.extend(rows.iter().zip(&want).enumerate().map(|(i, (d, c))| diff("rows", i, d, c)));
+        }
     }
     if extras.prefill > 0 && go(&out) {
         // The sentence again and again, as one prompt.

@@ -263,9 +263,11 @@ fn wrong(f: &Family, below: u32) -> bool {
         return false;
     };
     for k in f.kinds {
+        // (Rows of them where the device runs them; none where they are the host's, which
+        // would be the CPU's against the CPU's.)
         assert!(
-            w.kinds.iter().any(|x| x.0 == *k && x.1),
-            "{name}: the comparison has no rows of the {k} passes: {w:?}"
+            w.kinds.iter().any(|x| x.0 == *k && x.1 != (f.host.contains(k) && *k == "rows")),
+            "{name}: the comparison's rows of the {k} passes are not where this device has them: {w:?}"
         );
         // (On the device, or on the host where the family has no plan here: none there.)
         assert!(
@@ -277,11 +279,10 @@ fn wrong(f: &Family, below: u32) -> bool {
         if f.host.contains(k) {
             // The host's passes: no fault of the device's kernels of that kind reaches them
             // (the distance is the sound device's), and the rows, which follow no prompt
-            // pass, are the CPU's bit for bit (the steps follow the prompt pass, whose
-            // products are the device's: within rounding).
-            let sound = w.sound.iter().find(|x| x.0 == *k).map(|x| x.1);
+            // pass and are the CPU's bit for bit, are not in the comparison (the steps
+            // follow the prompt pass, whose products are the device's: within rounding).
             assert!(
-                !caught && *far == 0.0 && (*k != "rows" || sound == Some(0.0)),
+                !caught && *far == 0.0 && (*k != "rows" || !has),
                 "{name}: the {k} passes are the host's on this device, and a fault of the device shows in them: {w:?}"
             );
         } else {
