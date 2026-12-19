@@ -8,8 +8,10 @@
 //!   quantizer is not continuous, and with half-precision operands before it the tiny model
 //!   is 1.5 of 3.8 away, with exact ones 2e-6 (the kernel itself is the CPU's function bit
 //!   for bit: `metal::decode::tests::dec_nvfp4_act_is_the_definition`);
-//! - the NVFP4 layout: Metal's plans take no NVFP4 matrix (no matrix-vector kernel), so the
-//!   passes are the host's, which send the device nothing; the CPU's logits.
+//! - the NVFP4 layout as a user loads it (the quantizer's switch off): its plans are
+//!   declined and its passes are the host's, which send the device nothing; the CPU's
+//!   logits. (With the switch on a plan does take it, its matrices as half-precision
+//!   values, and is 1.9 of 3.9 away.)
 //!
 //! Passes on an M3 Ultra (December 2026). Asked for with `OXINFER_METAL_GLIMMER_TEST=1`
 //! until a round has seen it on more Macs. Its own test binary: it installs the
@@ -24,10 +26,7 @@ use glimmer_device::Plans;
 
 #[test]
 fn glimmer_plans_on_the_device() {
-    if std::env::var("OXINFER_METAL_GLIMMER_TEST").is_ok_and(|v| v == "1") {
-        // SAFETY: the only test of this binary, nothing else runs yet.
-        unsafe { std::env::set_var("OXINFER_METAL_NVFP4_ACT", "1") };
-    } else {
+    if !std::env::var("OXINFER_METAL_GLIMMER_TEST").is_ok_and(|v| v == "1") {
         eprintln!("set OXINFER_METAL_GLIMMER_TEST=1 to run it");
         return;
     }
@@ -41,7 +40,17 @@ fn glimmer_plans_on_the_device() {
         "metal-glimmer",
         [Plans::Device, Plans::Device, Plans::Any],
         [2.5e-2, 1e-4, 1e-4],
-        &|i| oxinfer::gpu::set_exact(i == 1),
+        &|i| {
+            // The second checkpoint alone with the quantizer in its plans and exact products;
+            // the third as a user loads it. SAFETY: the only test of this binary, and its
+            // passes have returned when this runs.
+            oxinfer::gpu::set_exact(i == 1);
+            if i == 1 {
+                unsafe { std::env::set_var("OXINFER_METAL_NVFP4_ACT", "1") };
+            } else {
+                unsafe { std::env::remove_var("OXINFER_METAL_NVFP4_ACT") };
+            }
+        },
     );
     assert!(oxinfer::gpu::metal_passes() > before, "nothing ran on the device");
     let said = oxinfer::gpu::warnings();
