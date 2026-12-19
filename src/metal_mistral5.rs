@@ -1283,6 +1283,174 @@ mod tests {
         }
     }
 
+    /// A mapped file the device reads in place, after the system has dropped its pages from
+    /// memory (what streaming does to weights that were not read for a while, and what the
+    /// system does by itself when memory is short): the same values as before, read from the
+    /// file again. With a residency set the pages are wired and stay; without one they go and
+    /// the next command buffer that binds the buffer brings them back.
+    #[test]
+    fn mistral5_mapped_pages_dropped_are_read_again() {
+        unsafe extern "C" {
+            fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
+            fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+        }
+        let Ok(be) = MetalBackend::new() else { return };
+        let be: &'static MetalBackend = Box::leak(Box::new(be));
+        let mut seed = 5u64;
+        let s = &mut seed;
+        let (f, l, ne, k) = (4096usize, 768usize, 12usize, 10usize);
+        let (nc, nsc) = (f * l / 2, f * l / 32);
+        // The file: each expert's scales then codes, first matrix then second, after a header
+        // that is not a whole page (as a release's tensors lie).
+        let page = 16384;
+        let mut bytes = vec![0u8; (1000 + 2 * ne * (nc + nsc)).next_multiple_of(page)];
+        let (mut t1, mut t2) = (vec![0u64; 2 * ne], vec![0u64; 2 * ne]);
+        let mut at = 1000;
+        for e in 0..ne {
+            for tab in [&mut t1, &mut t2] {
+                for (j, n, scale) in [(2 * e + 1, nsc, true), (2 * e, nc, false)] {
+                    for x in &mut bytes[at..at + n] {
+                        let r = ((lcg(s) + 0.5) * 256.0) as u32;
+                        *x = if scale { 118 + (r % 12) as u8 } else { r as u8 };
+                    }
+                    tab[j] = at as u64;
+                    at += n;
+                }
+            }
+        }
+        let dir = crate::testdir::TestDir::new("metal-mistral5-dropped");
+        let path = dir.path().join("experts.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: the file is the test's own and is not written while mapped.
+        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        let run = |ptr: *const u8, s: &mut u64| {
+            let mut b = Builder::new(be).unwrap();
+            let (lat, sel, ea, eo, y) = (b.buf(l), b.buf(2 * k), b.buf(k * f), b.buf(k * l), b.buf(l));
+            let norm = b.consts(&rnd(l, 2.0, s));
+            let base = b.wrap(ptr, bytes.len()).unwrap();
+            let (c1, c2) = (b.offsets(&t1), b.offsets(&t2));
+            let xp = |tab, x, per_slot, y, n_out, n_in, act| Step {
+                op: Op::Xp {
+                    base: [base, base],
+                    tab,
+                    x,
+                    per_slot,
+                    y,
+                    sel,
+                    n_out,
+                    n_in,
+                    k,
+                    act,
+                },
+                beside: false,
+            };
+            let steps = vec![
+                xp(c1, lat, false, ea, f, l, Some(6.0)),
+                xp(c2, ea, true, eo, l, f, None),
+                Step {
+                    op: Op::XSum {
+                        o: eo,
+                        sel,
+                        norm,
+                        y,
+                        l,
+                        k,
+                        eps: 1e-5,
+                    },
+                    beside: false,
+                },
+            ];
+            let eng = b.finish(steps).unwrap();
+            let xs = rnd(RMAX * l, 2.0, s);
+            let mut sels = Vec::new();
+            for row in 0..RMAX {
+                let mut ids: Vec<usize> = (0..k).map(|j| (row + j) % ne).collect();
+                ids.sort_unstable();
+                sels.extend(ids.iter().map(|&e| f32::from_bits(e as u32)));
+                sels.extend(rnd(k, 1.0, s));
+            }
+            let pass = move |eng: &Engine| {
+                eng.run(
+                    0..3,
+                    &Pass {
+                        rows: RMAX,
+                        seq: false,
+                        states: &[],
+                    },
+                    |a| {
+                        a.put(lat, l, &xs);
+                        a.put(sel, 2 * k, &sels);
+                    },
+                    &mut |_, _| {},
+                    &|_| false,
+                    |a| a.get(y, RMAX, l),
+                )
+            };
+            (eng, pass)
+        };
+        let in_memory = || {
+            let mut v = vec![0u8; bytes.len() / page];
+            // SAFETY: the mapping's own range, a byte a page.
+            unsafe { mincore(map.as_ptr() as *mut _, bytes.len(), v.as_mut_ptr()) };
+            v.iter().filter(|b| **b & 1 != 0).count()
+        };
+        // The values from a copy in memory, then from the mapped file.
+        let mut copy = PageVec::<u8>::zeroed(bytes.len());
+        copy.copy_from_slice(&bytes);
+        let mut s2 = *s;
+        let (eng0, pass0) = run(copy.as_ptr(), &mut s2);
+        let want = pass0(&eng0);
+        // (What the drop does to pages no buffer is over: read, then dropped.)
+        let sum = map.iter().step_by(page).fold(0u64, |a, b| a + *b as u64);
+        let read = in_memory();
+        // SAFETY: the mapping's own range.
+        unsafe { msync(map.as_ptr() as *mut _, bytes.len(), 2) };
+        let unwrapped = in_memory();
+        std::hint::black_box(sum);
+        let (eng, pass) = run(map.as_ptr(), s);
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(want.iter().any(|v| *v != 0.0));
+        assert!(same(&pass(&eng), &want), "the mapped file is not read as its copy in memory");
+        let pages = bytes.len() / page;
+        let before = in_memory();
+        // (Darwin: `msync(MS_INVALIDATE)` drops a mapped file's pages, see
+        // `crate::safetensors::release_copied`.)
+        // SAFETY: the mapping's own range.
+        unsafe { msync(map.as_ptr() as *mut _, bytes.len(), 2) };
+        let after = in_memory();
+        assert!(
+            same(&pass(&eng), &want),
+            "the device misread a mapped file whose pages were dropped"
+        );
+        let again = in_memory();
+        eprintln!(
+            "[a mapped file of {pages} pages (read: {read} in memory, {unwrapped} once dropped) read in place by the device \
+             (residency set: {}): {before} pages in memory after a pass, {after} once dropped, {again} after the next pass; the \
+             values are the same]",
+            be.has_residency()
+        );
+        // Dropped while a pass runs, a few times: every pass the same values.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let (stop, addr) = (&stop, map.as_ptr() as usize);
+            sc.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // SAFETY: the mapping's own range, alive for the scope.
+                    unsafe { msync(addr as *mut _, pages * page, 2) };
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            });
+            for i in 0..40 {
+                assert!(
+                    same(&pass(&eng), &want),
+                    "pass {i} misread a mapped file whose pages are dropped as it runs"
+                );
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
     /// One token of a recurrent block as the host computes it (`Mistral5Model::gdp_mix`).
     #[allow(clippy::too_many_arguments)]
     fn gdp_ref(
