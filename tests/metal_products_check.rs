@@ -1,5 +1,5 @@
-//! The load's device self-check on the families without a decode plan on Metal (Mistral 5,
-//! Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4), on
+//! The load's device self-check on the families without a decode plan on Metal (Mistral
+//! Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4), on
 //! their tiny checkpoints: one-token steps and short prompt passes are
 //! the host's there, and the device takes the matrix products of a prompt's longer passes.
 //! The check's sentence and its decode steps therefore run nothing on the device, and until
@@ -15,6 +15,10 @@
 //!   bit for bit;
 //! - a model whose passes the device takes at no length of the check's is compared with
 //!   nothing: no rows, rather than the CPU's against the CPU's.
+//!
+//! Mistral 5 is here too, with what changed for it on December 19: its steps are command
+//! buffers of its own on the device, so its check has steps and its comparison the prompt,
+//! the steps and the batched rows, each of them caught on a wrong device.
 //!
 //! Each family in each of the formats its weights are loaded in (bf16, `q8`, `q4`; Mistral 5
 //! in bf16 alone), as `tests/cuda_products_check.rs` on CUDA: the sound device's distance
@@ -75,15 +79,31 @@ fn family(family: &str, dir: &Path, quant: &str) -> Option<(f64, f64)> {
         assert!(report.contains("nothing to compare"), "{name}: {report}");
         return None;
     };
-    // The load's check: the long prompt pass alone, on the device.
+    // Mistral 5 has had its steps on the device since December 19 (`mistral5_gpu.rs`): its
+    // check is a prompt pass and steps on the device, and the comparison has the prompt, the
+    // steps and the batched rows, each caught when wrong.
+    let planned = family == "mistral5";
+    // The load's check: the long prompt pass alone, on the device (and steps, where the
+    // device runs them).
     assert!(
-        w.load.len() == 1 && w.load[0].0 == "prefill" && w.load[0].1 > 0,
+        !w.load.is_empty()
+            && w.load[0].0 == "prefill"
+            && w.load.iter().all(|x| x.1 > 0 && (x.0 == "prefill" || (planned && x.0 == "step")))
+            && (w.load.len() == 1) != planned,
         "{name}: the load's check ran {:?}",
         w.load
     );
     let mut wrong = 0.0;
     for (k, has, caught, far) in &w.kinds {
-        if *k == "prefill" {
+        if planned {
+            // (The check's short prompt is the device's only where it reads the release's
+            // routed experts in place: its products are under the floor here as a real
+            // model's 13 tokens are under Metal's 16.)
+            if matches!(*k, "step" | "rows") {
+                assert!(*has && *caught, "{name}: wrong {k} passes are not caught ({far} nats): {w:?}");
+                wrong = if *k == "step" { *far } else { wrong };
+            }
+        } else if *k == "prefill" {
             assert!(*has && *caught, "{name}: a wrong prompt pass is not caught ({far} nats): {w:?}");
             wrong = *far;
         } else {
@@ -111,10 +131,13 @@ fn family(family: &str, dir: &Path, quant: &str) -> Option<(f64, f64)> {
     // difference): one row, of the long prompt pass.
     let rows = load(dir).device_check(&sentence, 2).unwrap();
     assert!(
-        rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
+        match planned {
+            false => rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
+            true => rows.len() > 1 && rows.iter().all(|r| r.ok()) && rows.iter().any(|r| r.pass == "step"),
+        },
         "{name}: the comparison's rows: {rows:?}"
     );
-    let sound = rows[0].kl;
+    let sound = rows.iter().fold(0f64, |m, r| m.max(r.kl));
     eprintln!("[{name}: sound {sound:.5} nats from the CPU's, wrong {wrong:.2}]");
     // A tenth of the tolerance at most for a sound device, twice it at least for a wrong
     // one (on an M3 Ultra: 0.00053 at most, Mistral Large 4 in q8, and 0.00001 or less for

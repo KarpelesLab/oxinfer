@@ -338,11 +338,13 @@ const STT: &[Cap] = &[SpeechToText, Translation];
 const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
-/// Mistral 5 Nano (measured on a DGX Spark, see docs/mistral-5.md).
+/// Mistral 5 Nano (measured on a DGX Spark and a Mac Studio M3 Ultra, see docs/mistral-5.md).
 const MISTRAL5_NANO: &str = "tested on a DGX Spark: 17-19 tok/s with CUDA (the steps' products on the device; 22 with --quant q8, 28 with q4) \
      and 11 on its CPU, eight replies at once 46 tok/s together, prompts 130 tok/s with CUDA and 78 on the CPU, 77 for one of 65,536 tokens \
-     (20 KiB of session a token); images, tools and the reasoning effort on both chat APIs; mapped, nothing copied at the load; \
-     --mtp drafts with its own head (no faster there)";
+     (20 KiB of session a token); on a Mac Studio M3 Ultra (96 GB) with Metal 50 tok/s (64 with --quant q8, 74 with q4; 20 on its CPU), \
+     four replies at once 95 together, prompts 412 tok/s, 291 for one of 65,536 tokens: the release is kept in memory whole there (its \
+     experts read by the device, given back under memory pressure) and gives 31 tok/s streamed; images, tools and the reasoning effort on \
+     both chat APIs; mapped, nothing copied at the load; --mtp drafts with its own head (no faster there)";
 /// Mistral 5 Flash (docs/mistral-5.md).
 const MISTRAL5_FLASH: &str = "tested on a DGX Spark, streamed (258 GB against 121 GB of memory, 216 GB of experts read on demand): 1.8-3.4 tok/s, \
      prompts 19 tok/s with CUDA; images, tools and the reasoning effort on both chat APIs; --mtp 2.2 tok/s where plain is 1.8";

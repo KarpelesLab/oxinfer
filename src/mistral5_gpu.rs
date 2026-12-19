@@ -117,15 +117,34 @@ pub(super) struct Plan {
     /// The recurrences alone, every block's beside the others: going back inside a recorded
     /// pass ([`Mistral5Model::dev_replay`]).
     replay: std::ops::Range<usize>,
-    eng: Engine,
+    /// The engine, and what is kept in memory for it (read through the plan itself).
+    keep: std::sync::Arc<Keep>,
     isl: Vec<Island>,
     /// The streams a pass starts from, and its final hidden states.
     x0: Tb,
     out: Tb,
     body: std::ops::Range<usize>,
     /// The blocks again with every mixture's routed experts on the host, where `body` has any
-    /// on the device: what a pass runs once they were given back ([`Plan::give_back`]).
+    /// on the device: what a pass runs once they were given back ([`Keep::give_back`]).
     body_host: Option<std::ops::Range<usize>>,
+    /// Where the routed experts are computed and why, for the load's report.
+    why: String,
+    /// The output matrix, from `hid` to `logits`, where the device has it.
+    head: Option<std::ops::Range<usize>>,
+    hid: Tb,
+    logits: Tb,
+    /// The routed experts of every mixture are the device's.
+    experts: bool,
+    /// Each block's routed experts as a prompt's pass runs them on the device.
+    mixes: Vec<Option<Mix>>,
+}
+
+/// A plan's engine and the experts the device keeps in memory for it: shared with the thread
+/// that watches the system's memory pressure while they are kept ([`Keep::watch`]).
+pub(super) struct Keep {
+    eng: Engine,
+    /// Whether the plan has a body with the experts on the host (something to give back).
+    hosted: bool,
     /// The bytes of the mapped files the device keeps in memory for the experts.
     xbytes: usize,
     /// Whether the experts were given back; a pass holds it for reading.
@@ -137,16 +156,13 @@ pub(super) struct Plan {
     back_at: std::sync::atomic::AtomicU64,
     away_ms: std::sync::atomic::AtomicU64,
     born: crate::clock::Instant,
-    /// Where the routed experts are computed and why, for the load's report.
-    why: String,
-    /// The output matrix, from `hid` to `logits`, where the device has it.
-    head: Option<std::ops::Range<usize>>,
-    hid: Tb,
-    logits: Tb,
-    /// The routed experts of every mixture are the device's.
-    experts: bool,
-    /// Each block's routed experts as a prompt's pass runs them on the device.
-    mixes: Vec<Option<Mix>>,
+}
+
+impl std::ops::Deref for Plan {
+    type Target = Keep;
+    fn deref(&self) -> &Keep {
+        &self.keep
+    }
 }
 
 fn backend() -> Option<&'static MetalBackend> {
@@ -750,18 +766,23 @@ impl Plan {
             e.beside(Op::Gdp { ord, p, z: p[3], d });
         }
         let replay = at..e.steps.len();
-        Some(Plan {
-            be,
-            gdp,
-            replay,
+        let keep = std::sync::Arc::new(Keep {
             eng: b.finish(e.steps)?,
-            body_host,
+            hosted: body_host.is_some(),
             xbytes,
             given_back: std::sync::RwLock::new(false),
             asked_at: std::sync::atomic::AtomicU64::new(0),
             back_at: std::sync::atomic::AtomicU64::new(0),
             away_ms: std::sync::atomic::AtomicU64::new(60_000),
             born: crate::clock::Instant::now(),
+        });
+        Keep::watch(&keep);
+        Some(Plan {
+            be,
+            gdp,
+            replay,
+            keep,
+            body_host,
             why,
             isl: e.isl,
             x0: x[0],
@@ -776,13 +797,37 @@ impl Plan {
     }
 }
 
-impl Plan {
+impl Keep {
+    /// Watches the system's memory pressure for as long as the plan lives, where it keeps
+    /// experts in memory: a pass asks too ([`Keep::mind_pressure`]), but a model that is
+    /// served and idle runs none, and would keep them whatever is loaded beside it. (It does
+    /// not make the giving back fast enough for a load that takes 5 GB a second: see
+    /// docs/mistral-5.md.)
+    fn watch(keep: &std::sync::Arc<Keep>) {
+        if !keep.hosted || keep.xbytes == 0 {
+            return;
+        }
+        let weak = std::sync::Arc::downgrade(keep);
+        let spawned = std::thread::Builder::new().name("mistral5-memory".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let Some(k) = weak.upgrade() else { return };
+                k.mind_pressure();
+            }
+        });
+        if let Err(e) = spawned {
+            crate::gpu::warn(format!(
+                "Mistral 5 on Metal: no thread to watch the memory pressure ({e}): asked at each pass only"
+            ));
+        }
+    }
+
     /// Gives the experts' pages back to the system (a buffer the device has read keeps its
     /// pages in memory for as long as it lives): from the next pass on the routed experts are
-    /// the host's, read from the mapped files as any reader does, until [`Plan::take_back`].
+    /// the host's, read from the mapped files as any reader does, until [`Keep::take_back`].
     fn give_back(&self, because: &str) {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.body_host.is_none() {
+        if !self.hosted {
             return;
         }
         let mut gone = self.given_back.write().unwrap_or_else(|p| p.into_inner());
@@ -816,17 +861,17 @@ impl Plan {
         !*gone
     }
 
-    /// [`Plan::give_back`] when the system reports memory pressure, and [`Plan::take_back`]
+    /// [`Keep::give_back`] when the system reports memory pressure, and [`Keep::take_back`]
     /// once there has been none for a while and the experts fit what is free beside the
-    /// system's reserve and a tenth of the memory (asked at most every 100 ms: two sysctls).
+    /// system's reserve and a tenth of the memory (asked at most every 40 ms: two sysctls).
     fn mind_pressure(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.body_host.is_none() {
+        if !self.hosted {
             return;
         }
         let now = self.born.elapsed().as_millis() as u64;
         let last = self.asked_at.load(Relaxed);
-        if now < last + 100 || self.asked_at.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        if now < last + 40 || self.asked_at.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
             return;
         }
         let pressed = crate::platform::memory_pressure().is_some_and(|l| l >= 2);
@@ -853,7 +898,7 @@ impl Plan {
 /// experts on the host, see docs/mistral-5.md), the checkpoint is at most 70% of memory (what
 /// streaming would let the page cache hold of it) and fits what is free now beside the system's
 /// reserve (waited for while memory is being freed). What the 60% rule protects, memory for what is loaded later, is kept by giving the
-/// experts back when the system reports pressure ([`Plan::give_back`]).
+/// experts back when the system reports pressure ([`Keep::give_back`]).
 pub(super) fn kept_whole(bytes: u64) -> Option<String> {
     let be = backend()?;
     if !(asked() && experts_asked() && be.has_residency()) {
