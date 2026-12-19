@@ -731,6 +731,13 @@ weights with its draft and its projector, on a DGX Spark
 were not run (`UD-Q2_K_XL`, 335 GB in seven parts, was not fetched: that machine's link gave
 5.5 MB/s, 17 hours).
 
+AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF and
+AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF are GSQ-RCO builds of the 1214
+snapshot ([what they hold and what was checked](#atomicchats-gsq-rco-builds-of-1214-and-the-uncensored-ones)):
+six builds each, `:IQ2_XXS-Engram-Q3_K` (222.9 GB), `:IQ1_M` (231.5), `:IQ2_XS-Engram-Q2_K`
+(246.1), `:IQ2_XXS` (249.0), `:IQ2_XS` (292.2) and `:Q2_K-Fast` (303.7), in seven parts, with
+the 1214 projector and DSpark draft of AtomicChat's other repository at the top level.
+
 ```sh
 # every part in one folder (233 GB with the engram tables)
 ./target/release/oxinfer --model unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S -p "Why is the sky blue?"
@@ -740,7 +747,10 @@ were not run (`UD-Q2_K_XL`, 335 GB in seven parts, was not fetched: that machine
 ./target/release/oxinfer --model unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ1_S -p "Why is the sky blue?"
 # the 1214 snapshot, with the release's MXFP4 experts (433 GB)
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 -p "Why is the sky blue?"
-# AtomicChat: its parts and ISTA-DASLab's DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf beside them, then
+# the 1214 snapshot in AtomicChat's GSQ-RCO builds (249 GB), and with the refusal direction removed
+./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ2_XXS -p "Why is the sky blue?"
+./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF:IQ2_XXS -p "Why is the sky blue?"
+# AtomicChat's 1017 Uncensored: its parts and ISTA-DASLab's DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf beside them, then
 ./target/release/oxinfer --model DIR/FIRST-PART.gguf -p "..."
 ```
 
@@ -1723,6 +1733,74 @@ unified memory would hold them twice): not measured, for want of a file. The str
 experts, device against CPU with CUDA after the huge pages, three rounds (two at 7,078
 tokens): 55.0 to 56.1 s against 57.3 to 57.7 s at 2,042 tokens, 241 to 243 s against 259 to
 264 s at 7,078.
+
+#### AtomicChat's GSQ-RCO builds of 1214, and the Uncensored ones
+
+AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF holds the 1214 snapshot as ordinary GGUF in
+llama.cpp's `deepseek41` layout (1043 tensors, the hash inputs in the header), with a ggml type
+chosen per tensor under a size budget (RCO, as ISTA-DASLab's builds of 1017): the routed
+experts as IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, Q2_K or Q3_K stacks, the dense matrices Q5_K
+and Q8_0, the norms and small tensors F32 and BF16. GSQ (Gumbel-Softmax rounding of the codes
+with the scales kept) was applied to one tensor, the Q5_K output head, row by row where it
+beat the reference rounding. Nothing in the files is new to a GGUF reader: the format and the
+thirteen type ids are standard ones.
+
+Each build is seven parts: the header and tokenizer (5.8 MB), the head (0.46 GB), the engram
+table, and four parts of layers. Builds share parts, by content:
+
+| Build | Size | Engram table (part 3) | Layers (parts 4 to 7) |
+|---|---|---|---|
+| `:IQ2_XXS-Engram-Q3_K` | 222.9 GB | Q3_K, 84.5 GB | 137.9 GB, those of `:IQ2_XXS` |
+| `:IQ1_M` | 231.5 GB | IQ4_NL, 110.6 GB | 120.4 GB |
+| `:IQ2_XS-Engram-Q2_K` | 246.1 GB | Q2_K, 64.5 GB | 181.1 GB, those of `:IQ2_XS` |
+| `:IQ2_XXS` | 249.0 GB | IQ4_NL | 137.9 GB |
+| `:IQ2_XS` | 292.2 GB | IQ4_NL | 181.1 GB |
+| `:Q2_K-Fast` | 303.7 GB | IQ4_NL | 192.6 GB |
+
+The head is the same file in all six, and the IQ4_NL table is the one of
+unsloth/DeepSeek-V4.1-Flash-1214-GGUF's last part (the same tensor bytes after another
+header). The hub lists a SHA-256 for every part, so the fetcher takes a part whose content it
+already holds under another name of the repository as a hard link to that file, and downloads
+nothing: a second build costs its own parts only (`:IQ2_XXS-Engram-Q3_K` after `:IQ2_XXS`: 84.5
+GB instead of 222.9; `:IQ1_M` after it: 120.4 GB instead of 231.5). Only a file whose own
+SHA-256 was checked when it was fetched is linked to, both must have the listed size, and a
+file system that refuses the link leaves the download (`hf::offline_tests::
+the_same_content_under_another_name_is_linked`). In the base repository each build is a folder
+with its own copy of every part; in the Uncensored one the parts are at the top level (and
+`Q2_K-Fast` a second time in a folder: `:Q2_K-Fast` takes the top-level one).
+
+The Uncensored repository is the base one with a rank-1 refusal-direction LoRA merged at
+scale 2 into 82 Q5_K tensors (every layer's `attn_output_b` and `ffn_down_shexp`, the two
+`engram_kv`), requantized as Q5_K; its first three parts are the base repository's byte for
+byte (so the chat template, the tokenizer and the engram table are unchanged), and the routed
+experts are untouched. The adapter itself is `lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf`
+(0.46 GB, 122 pairs: it also has the 40 `ffn_down_exps` stacks, which the release did not
+merge), and `--lora` takes it on the base repository ([LoRA adapters](lora.md), where the
+merge is checked on sampled rows: all codes of the merged rows are the nearest codes of
+`base + 2 B A`).
+
+Checked without the layers' 138 GB (December 19):
+
+- The loader maps the 1043 tensors of each of the six builds (sparse local files with the
+  real headers, `deepseek4_check FILE --load`, `OXINFER_GGUF_UNKNOWN=warn`: no unknown tensor
+  or type).
+- Decoding, on the files' own bytes: 63 samples of about 1 MiB of whole rows from the middle
+  of the first, middle and last tensor of every ggml type of four builds (Q8_0, Q2_K, Q3_K,
+  Q4_K, Q5_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ1_M; 176 million weights), read from the hub by
+  HTTP ranges, dequantized by `ggml_quant_check deq` and by ggml's own `dequantize_row_*`
+  (`ggml-quants.c` built on its own): bit for bit the same floats in all 63. The same for
+  4,096 rows of the GSQ head (21 million weights) and for 14,336 rows of the engram table in
+  each of its three types (IQ4_NL, Q3_K, Q2_K), which a third decoder written in numpy also
+  reproduces bit for bit.
+- The smaller engram tables against the IQ4_NL one, on those 14,336 rows (the first two, and
+  runs of 2,048 at six places of the 768 million): row cosine 0.986 on average for Q3_K (0.979
+  at least) and 0.955 for Q2_K (0.934 at least); the difference is 17% and 31% of the rows'
+  RMS. The table is read through the loader's generic row table, whatever its type.
+- The engram part of `:IQ2_XXS` on a DGX Spark was rebuilt from the tensor bytes of unsloth's
+  part and this repository's 192-byte header, and has the SHA-256 the hub lists.
+
+Not run yet: the model on these weights (the layers' download was in progress when this was
+written).
 
 #### DeepSeek-V4.1-Flash-1214 AD-MXFP4 on the real weights
 

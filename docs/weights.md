@@ -129,6 +129,16 @@ A file goes from nothing to complete in these steps:
 5. A file whose content was checked is written down in `.oxinfer-verified`, a small JSON file
    in the repository's cache folder: its name, size, modification time and hash.
 
+A file the hub lists a SHA-256 of is not downloaded when the repository's cache folder already
+holds that content under another name: a file with a record of the same SHA-256 and size,
+whose size and modification time still are the recorded ones. The new name becomes a hard link
+to it and gets its own record, and the line says `the content of OTHER (SIZE, the same sha256),
+linked to it`. A file without a record (copied in by hand, or never checked) is not linked to,
+and a file system that refuses the link leaves the download. Repositories that list one file
+several times are the case: the six DeepSeek V4.1 GSQ-RCO builds of AtomicChat share a 110.6 GB
+engram part and, in pairs, 138 to 181 GB of layers. The sizes `--download-only` and the
+server's download plan report count such a file as there, when the listing they read has the hash.
+
 What a download is checked against depends on where the file is listed:
 
 | The file | Checked against | |
@@ -307,6 +317,7 @@ log-probability difference over the top 10 of those steps):
 | File | What it is | Result |
 |---|---|---|
 | `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ2_XS-mtp` (8.8 GB) | GSQ-RCO: every tensor quantized at each standard ggml type with GSQ (grid assignments and scales learned per tensor), then one type chosen per tensor under a size budget (RCO). The file is ordinary GGUF with thirteen types side by side (F32, BF16, Q2_K, Q4_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS); nothing new to decode | 32/32 tokens as llama.cpp, within 0.31; `--mtp` from the embedded layer: 3.58 tokens per forward, 88% of drafts accepted |
+| `AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` (six builds, 223-304 GB) and its base `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` | GSQ-RCO on DeepSeek V4.1 (`deepseek41`, seven parts): a type per tensor from IQ1_S to Q8_0, GSQ on the Q5_K head only, the engram table as IQ4_NL, Q3_K or Q2_K; the Uncensored builds with a rank-1 LoRA merged into 82 Q5_K tensors | not yet run on the weights; all six builds' headers load, and 63 samples of the files' own bytes (176 million weights, ten types) decode bit for bit as ggml's `dequantize_row_*` ([DeepSeek V4.1](deepseek-v4.md#atomicchats-gsq-rco-builds-of-1214-and-the-uncensored-ones)) |
 | `DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF:MTP-IQ3_M` (5.7 GB) | Qwen3.5-9B fine-tune with the MTP layer (`blk.32.nextn.*`), IQ3_S / Q4_K | 26 tokens as llama.cpp (within 0.65), then a near tie (0.334 against 0.316); `--mtp`: 2.33 tokens per forward. The repository's `MTP-IQ2_M` file is damaged on the Hub (its first 10.97 MB, the whole header, are zeros) |
 | `HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive` `Q4_K_M`, `ccore/Qwen3.5-4B-3D-Coder` `Q4_K_M` (2.7 GB each) | Qwen3.5-4B fine-tunes in the usual layout (the second with the newer `nextn_predict_layers = 0` and `attention.recurrent_layers` keys) | 16 tokens as llama.cpp (within 0.28) then a near tie (0.202 against 0.199); 32/32 (within 0.25) |
 | `prism-ml/Ternary-Bonsai-2-2B-gguf` `Q2_0` / `PQ2_0` / `PTQ1_0` (0.4-0.5 GB) | ternary weights, Hadamard-folded, tied output head (below) | `Q2_0`: 48/48 tokens as llama.cpp, within 0.22; the other two packings give the same 48 tokens |

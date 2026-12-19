@@ -827,6 +827,34 @@ pub const CATALOG: &[Model] = &[
     .speed(12.5, 40)
     .moe()
     .note("tested: runs streamed (8.0 GB resident) on the CPU and on Metal, greedy tokens as llama.cpp's on chat prompts, 5-6 tok/s on an M3 Ultra with 96 GB (bound by storage: 290 GB of MXFP4 experts); image input from its mmproj file, run on these weights (drawn PNG and JPEG pictures described, one and two a prompt); its DSpark draft (8.5 GB) is fetched with it and used on the CPU path (5.8 against 5.5 tok/s), not by default on Metal there (4.8-6.1 against 5.5-6.3)"),
+    // AtomicChat's GSQ-RCO builds of the 1214 snapshot (ordinary GGUF, llama.cpp's `deepseek41`
+    // layout in seven parts, a ggml type per tensor: IQ1_M to Q5_K, the head with GSQ rounding),
+    // and the same with a rank-1 refusal-direction LoRA merged into 82 Q5_K tensors. Six builds
+    // each, 223 to 304 GB: `:IQ1_M`, `:IQ2_XXS`, `:IQ2_XS`, `:Q2_K-Fast`, and the twins with a
+    // smaller engram table `:IQ2_XXS-Engram-Q3_K`, `:IQ2_XS-Engram-Q2_K`. Parts that builds
+    // share (the IQ4_NL engram table, a twin's experts) are fetched once (docs/deepseek-v4.md).
+    Model::new(
+        "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ2_XXS",
+        Kind::Chat,
+        748.0,
+        249.0,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::GgufLow, "GGUF IQ2_XXS")
+    .speed(7.45, 40)
+    .moe()
+    .note("supported, not run on the weights: the Uncensored repository's first three parts are these byte for byte, and its other four differ in 82 tensors; six builds from 223 GB (`:IQ2_XXS-Engram-Q3_K`) to 304 GB (`:Q2_K-Fast`), 111 GB of each the engram table (84 GB as Q3_K, 65 GB as Q2_K); image input from its mmproj file and its DSpark draft are those of AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF; `--lora AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf:2` is the Uncensored release's edit at run time"),
+    Model::new(
+        "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF:IQ2_XXS",
+        Kind::Chat,
+        748.0,
+        249.0,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::GgufLow, "GGUF IQ2_XXS")
+    .speed(7.45, 40)
+    .moe()
+    .note("supported, not yet run on the weights: the loader maps the 1043 tensors of all six builds (headers), 176 million weights sampled from them over ten ggml types decode bit for bit as ggml's own code decodes them, and the merged tensors are the base repository's plus twice the repository's LoRA (checked on sampled rows); six builds from 223 GB (`:IQ2_XXS-Engram-Q3_K`) to 304 GB (`:Q2_K-Fast`), 111 GB of each the engram table (84 GB as Q3_K, 65 GB as Q2_K); image input from its mmproj file and its DSpark draft are those of AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,
