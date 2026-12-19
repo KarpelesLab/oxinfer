@@ -1859,8 +1859,37 @@ loses on the other two texts (-9% and -13%): a verification pass of this build c
 plain steps than it does on a Spark, where the draft is the faster choice. That default was
 left as it is.
 
-Not run: the other five builds and the base repository on the weights, llama.cpp on these
-files, and a CUDA device (the same build's download to a DGX Spark was still running).
+The same build on a DGX Spark (GB10, 121 GB of unified memory), with CUDA and `--device cpu`
+(December 20; other jobs ran on the machine, load average 11-14). The nine files have the
+hub's SHA-256 there too, the engram part as rebuilt above.
+
+- The same five chat prompts: CUDA and the CPU write the same tokens on four (plain,
+  thinking, the tool call, the picture); the fifth holds the time of day from
+  `get_current_datetime` and is the same up to it. A passphrase in a 9,041-token prompt is
+  found on both (prefill 37.9 tok/s with CUDA, 26.3 on the CPU). Of the three 128-token
+  prompts, two give the same text on both devices and the story parts after 68 tokens, as
+  this family's texts do between these two devices
+  ([CUDA against the CPU](#cuda-against-the-cpu-two-int8-planes-and-the-routers-ties-december-16));
+  each device repeats its own text in every run, with and without the draft.
+- `oxinfer doctor`: the device agrees with the CPU on every pass (a 32-token and a 611-token
+  prompt pass; the steps are the host's with either device). With `OXINFER_CUDA_WRONG=1` it
+  reports 11.3 to 16.6 nats at four positions and fails. The load's own check is left out
+  for a checkpoint streamed from storage, and says so; with `OXINFER_GPU_CHECK_STREAMED=1` it
+  runs, keeps the sound device, and takes the wrong one out of use (13.62 nats after the
+  prefill at position 31), after which the reply is the CPU's. Without that check the wrong
+  device's reply to a 10-token prompt was the CPU's as well (nothing of so short a prompt
+  runs on the device), with 0 of 36 drafts accepted.
+- Perplexity, the same 16 chunks: 2.5938 with CUDA (295 s) and 2.5933 on the CPU (322 s).
+- The server, the same 18 checks with CUDA: all pass, the replies those of the Mac's run;
+  1, 2, 4 and 8 requests at once each give the tokens they have alone, 7.5 to 8.2 tok/s in all.
+- Speed, 128 tokens, warm: 8.7-9.1 tok/s plain and 8.8-9.3 with the draft on the first
+  prompt on a quieter machine (unsloth's UD-IQ1_S here: 8.7-8.9 and 9.9-10.7); later, under
+  the load above, 6.0-6.4 plain on both devices and 6.7-6.8 (sky), 7.9-8.1 (Python) and 5.9
+  (story) with the draft, which is the default: +8%, +28% and -6%. Chat prompts of 68 to 443
+  tokens prefill at 12 to 23 tok/s.
+
+Not run: the other five builds and the base repository on the weights, and llama.cpp on these
+files.
 
 #### DeepSeek-V4.1-Flash-1214 AD-MXFP4 on the real weights
 
