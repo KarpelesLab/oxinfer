@@ -340,8 +340,8 @@ const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
 /// Mistral 5 Nano (measured on a DGX Spark and a Mac Studio M3 Ultra, see docs/mistral-5.md).
 const MISTRAL5_NANO: &str = "tested on a DGX Spark: 17-19 tok/s with CUDA (the steps' products on the device; 22 with --quant q8, 28 with q4) \
-     and 11 on its CPU, eight replies at once 46 tok/s together, prompts 130 tok/s with CUDA and 78 on the CPU, 77 for one of 65,536 tokens \
-     (20 KiB of session a token); on a Mac Studio M3 Ultra (96 GB) with Metal 50 tok/s (64 with --quant q8, 74 with q4; 20 on its CPU), \
+     and 11 on its CPU, the Q4_K_M GGUF 34, eight replies at once 46 tok/s together, prompts 130 tok/s with CUDA and 78 on the CPU, 81 for \
+     one of 65,536 tokens and 70 for one of 131,072 (20 KiB of session a token); on a Mac Studio M3 Ultra (96 GB) with Metal 50 tok/s (64 with --quant q8, 74 with q4; 20 on its CPU), \
      four replies at once 95 together, prompts 412 tok/s, 291 for one of 65,536 tokens: the release is kept in memory whole there (its \
      experts read by the device, given back under memory pressure) and gives 31 tok/s streamed; images, tools and the reasoning effort on \
      both chat APIs; mapped, nothing copied at the load; --mtp drafts with its own head (no faster there)";

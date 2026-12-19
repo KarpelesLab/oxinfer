@@ -596,7 +596,11 @@ on a DGX Spark its release's MXFP4 experts read by the device where the host has
 first, because the device read pages of a mapped file wrong once the system had taken them
 back): its load compares a prompt pass and a
 step, and the fault is injected into both
-([Mistral 5](mistral-5.md#steps-on-a-cuda-device); `tests/cuda_mistral5_steps_check.rs`).
+([Mistral 5](mistral-5.md#steps-on-a-cuda-device); `tests/cuda_mistral5_steps_check.rs`). On a device that reads the host's
+memory (a DGX Spark) the routed experts of a GGUF file are read where the file is mapped as
+the release's are, their pages locked from the load on a thread of its own; a lock the
+system refuses, or one past `OXINFER_CUDA_LOCK_MAX_GB`, leaves them to the host with a line
+saying so (`tests/cuda_mistral5_gguf_experts.rs`).
 
 They were not opted in at first because the distance of a sound device from the CPU in such
 a pass had not been measured. It was, December 18, on the tiny models at widths the card

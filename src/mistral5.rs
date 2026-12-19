@@ -714,9 +714,13 @@ fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &
 }
 
 /// What `OXINFER_MISTRAL5_DEVICE_EXPERTS` says of the routed experts a device may read where
-/// the host has them: `0` keeps them on the host, `steps` gives the device those of the
-/// steps and short passes and leaves a GGUF file's to the host's grouped GEMM in a prompt's
-/// long passes; anything else, or nothing, the device has them in both.
+/// the host has them: `0` keeps them on the host; `all` gives the device a GGUF file's in a
+/// prompt's long passes too; anything else, or nothing, the device has a release's in steps
+/// and long passes and a GGUF file's in the steps and short passes only, its long passes
+/// left to the host's grouped GEMM (`steps` says the same). That default is the measured
+/// one: Nano `Q4_K_M` on a DGX Spark reads a 4020-token prompt at 116.8 tok/s with the
+/// experts' long passes on the device and at 154.7 with them on the host, and decodes at
+/// 33.6 to 34.2 tok/s either way against 24.0 to 24.4 with the experts on the host.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceExperts {
     Off,
@@ -729,8 +733,8 @@ fn device_experts() -> DeviceExperts {
     *SET.get_or_init(
         || match std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").ok().as_deref().map(str::trim) {
             Some("0") => DeviceExperts::Off,
-            Some("steps") => DeviceExperts::Steps,
-            _ => DeviceExperts::All,
+            Some("all") => DeviceExperts::All,
+            _ => DeviceExperts::Steps,
         },
     )
 }
@@ -3365,8 +3369,8 @@ impl<'a> Mistral5Model<'a> {
 
     /// Whether a prompt's long passes compute every routed expert of `m` on the rows that
     /// chose it, on a device that reads the experts where the host has them: a release's
-    /// ([`packed_on_device`]), and a GGUF file's ([`Self::ggml_on_device`]) unless
-    /// `OXINFER_MISTRAL5_DEVICE_EXPERTS=steps`. A row's products then do not depend on the
+    /// ([`packed_on_device`]), and a GGUF file's ([`Self::ggml_on_device`]) with
+    /// `OXINFER_MISTRAL5_DEVICE_EXPERTS=all`. A row's products then do not depend on the
     /// rows beside it.
     fn experts_by_rows(&self, m: &Moe) -> bool {
         match m.packed.is_empty() {

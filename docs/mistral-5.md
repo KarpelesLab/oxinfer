@@ -1060,9 +1060,33 @@ machine it fits in.
   Since the evening of December 19 a device that reads the host's memory takes them where
   the file is mapped (`Backend::matvec_inplace`: the format's float32 matvec, one launch
   for a mixture's experts, pages locked as the release's; rows whose length the kernels do
-  not read whole stay on the host; `OXINFER_MISTRAL5_DEVICE_EXPERTS=0` or `steps`).
-  **Not yet measured on real weights**: tiny files with Q4_0, Q8_0, Q4_K and Q6_K experts
-  only (`tests/cuda_mistral5_gguf_experts.rs`, `cuda::tests::inplace_ggml_rows_match_definition`).
+  not read whole stay on the host), in the steps and the short passes; a prompt's long
+  passes keep the host's grouped GEMM for them. Measured on AtomicChat's `Q4_K_M` (59.1 GB,
+  SHA-256 checked) on the DGX Spark, 192 tokens, two runs each, master's binary the same
+  night for "before":
+
+  | Nano `Q4_K_M`, DGX Spark, CUDA | decode tok/s | a 4020-token prompt, tok/s |
+  |---|---|---|
+  | before | 22.9 and 24.0 | 157.4 |
+  | the experts on the host (`OXINFER_MISTRAL5_DEVICE_EXPERTS=0`) | 24.0 and 24.4 | 157.5 |
+  | the default: the device's in steps and short passes | 33.7 and 34.1 | 154.7 |
+  | the device's in long passes too (`=all`) | 33.8 and 34.2 | 116.8 |
+
+  A step's routed experts take 11.1 ms where the host's took 22.0 (`--profile`). In a long
+  pass the device's row-by-row products lose to the host's GEMM, which is why they are a
+  switch there. The three give three replies that are each sound and part after a few
+  hundred bytes (float32 sums on the device, activations rounded to int8 on the host, as
+  for every GGUF model); with the experts on the host the reply is master's byte for byte.
+  `mistral5_check --rows 7`, `--batch 8` and `--runs 8` on the file: every value the same
+  bits (8 sessions 48.5 tok/s together, 32.4 one after another). The load's check does not
+  fail the device, `oxinfer doctor --model` agrees on 8 of 8 rows (at most 0.00051 nats), and with
+  `OXINFER_CUDA_WRONG=1` the load fails the device at position 31, the reply is the CPU's
+  byte for byte, and `doctor` reports 8 of 8 `DIFFERENT`. With `OXINFER_CUDA_LOCK_MAX_GB=2`
+  the experts go to the host with a line saying so (24.0 tok/s). With Serveurperso's `mtp`
+  file beside it (measured with `=all`): 2.40 tokens a pass, the same reply as plain
+  decoding, 23.3 tok/s against 33.8 (off, as above). Tiny files with Q4_0, Q8_0, Q4_K and Q6_K experts are held to it by
+  `tests/cuda_mistral5_gguf_experts.rs` and `cuda::tests::inplace_ggml_rows_match_definition`.
+  Not measured: another quantization of the real model, and `BF16-MXFP4-MTP` again.
   `IQ1_S` on the Spark: 21.4 tok/s with the steps on the device, 14.5 with them
   on the host and 17.3 on the CPU (192 tokens), the rows check the same bits, `doctor` at
   most 0.00312 nats on 8 rows. At a KL of 0.14 to 0.29 from the release it is a file to
