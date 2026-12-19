@@ -876,6 +876,27 @@ pub const PRODUCT_TOKENS: [usize; 4] = [16, 32, 64, 128];
 /// none: each one is a pass on the host that compares nothing.
 pub const PRODUCTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// [`PRODUCTS_BUDGET`] in milliseconds as a test set it ([`set_products_budget`]); `u64::MAX`: unset.
+static PRODUCTS_BUDGET_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Tests: [`PRODUCTS_BUDGET`] for the loads to come (a tiny model's passes take no time;
+/// a budget of nothing is a model whose first pass on the host takes longer than it). None:
+/// the constant again.
+#[doc(hidden)]
+pub fn set_products_budget(budget: Option<std::time::Duration>) {
+    PRODUCTS_BUDGET_SET.store(
+        budget.map_or(u64::MAX, |b| b.as_millis() as u64),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn products_budget() -> std::time::Duration {
+    match PRODUCTS_BUDGET_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => PRODUCTS_BUDGET,
+        ms => std::time::Duration::from_millis(ms),
+    }
+}
+
 /// How long the device's half of the prompt pass of `products` may take at a load for the
 /// CPU's half to be run after it: the CPU's is as long or longer, and a model whose weights
 /// do not fit the machine's memory reads them from storage twice for it. Above it the pass
@@ -884,6 +905,12 @@ pub const PRODUCTS_BUDGET: std::time::Duration = std::time::Duration::from_milli
 /// Spark; Mistral 5 Nano's whole check (63 GB, 16 tokens, both halves) 0.81 to 0.85 s on an
 /// M3 Ultra.
 pub const PRODUCT_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    /// The longest prompt pass this thread's last comparison by products tried (`products`;
+    /// 0: none): what [`at_load`] says of one that compared nothing.
+    static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 thread_local! {
     /// Why this thread's last comparison by products compared nothing though the device ran
@@ -984,10 +1011,18 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
     };
     // A pass of which the device ran the output projection alone, if no length gives more.
     let mut head: Option<(usize, Vec<f32>, f64)> = None;
+    // (A streamed checkpoint's check that was asked for goes on to the longest pass
+    // whatever the shorter ones took, as it compares whatever its pass takes: Inkling-2-Mini
+    // UD-IQ1_S streamed sends a DGX Spark products from 128 tokens on, its pass of 32 takes
+    // the host 1 s, and until December 2026 the load stopped there and said that no pass of
+    // up to 128 tokens had sent the device a product.)
+    let whatever = STREAMED.with(|s| s.get()) && streamed_asked();
+    TRIED.with(|t| t.set(0));
     for n in lens {
         if !floor(n) {
             continue;
         }
+        TRIED.with(|t| t.set(n));
         let before = product_work();
         let ((d, layers), td) = timed(|| kind("prefill", || pass(&sentence(n))));
         if extras.budget.is_some() && !streamed_asked() && td > PRODUCT_PASS_BUDGET.as_secs_f64() && product_work() != before {
@@ -1005,7 +1040,7 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
         if head.is_none() && product_work() != before {
             head = Some((n, d, td));
         }
-        if extras.budget.is_some() && since.elapsed() > PRODUCTS_BUDGET {
+        if extras.budget.is_some() && !whatever && since.elapsed() >= products_budget() {
             break;
         }
     }
@@ -1112,12 +1147,18 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     if diffs.is_empty() {
         // (As a check left out for want of room, [`room_at_load`]: said, since the model's
         // passes on the device, if it has any later, are unchecked.)
+        // (The longest pass tried: a load stops at the first one that leaves it over
+        // [`PRODUCTS_BUDGET`].)
+        let tried = match TRIED.with(|t| t.get()) {
+            0 => PRODUCT_TOKENS[3],
+            n => n,
+        };
         if b.name().starts_with("cuda") && BY_PRODUCTS.with(|b| b.get()) {
             say_unchecked(format!(
                 "nothing compared, the device ran none of this model's passes (no decode plan for \
-                 it, and a prompt pass of up to {} tokens sent it no product: no room on it now, or matrices it has \
-                 no kernel for): its passes on the device, if longer prompts have any, are unchecked",
-                PRODUCT_TOKENS[3]
+                 it, and a prompt pass of up to {tried} tokens sent it no product: no room on it now, matrices it has \
+                 no kernel for, or products it takes of longer passes only): its passes on the device, if longer \
+                 prompts have any, are unchecked (`oxinfer doctor --model ...` compares a prompt of 600 tokens)"
             ));
         } else if b.name().starts_with("cuda") {
             say_unchecked(
@@ -1130,9 +1171,8 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
             // with itself: `products`.)
             say_unchecked(format!(
                 "nothing compared, the device ran none of this model's passes (no decode plan for \
-                 it here, and a prompt pass of up to {} tokens sent it no product): its passes on the device, if longer \
-                 prompts have any, are unchecked",
-                PRODUCT_TOKENS[3]
+                 it here, and a prompt pass of up to {tried} tokens sent it no product): its passes on the device, if \
+                 longer prompts have any, are unchecked"
             ));
         }
         return true;
