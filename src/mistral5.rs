@@ -757,10 +757,10 @@ fn ggml_matrix<'s>(l: &'s Lin) -> Option<&'s crate::ggml::GgufMatrix> {
     }
 }
 
-/// [`packed_products`] for the routed experts of a GGUF file (`ls[j]` on rows `off[j]..off[j
-/// + 1]`): on the device, read where the host has them with the format's float32 matvec
-/// ([`crate::gpu::Backend::matvec_inplace`]), each output one row of a matrix times one
-/// input row, computed alone. Where the device declines (a lock refused: it then says so),
+/// [`packed_products`] for the routed experts of a GGUF file (`ls[j]` on the rows from
+/// `off[j]` to `off[j + 1]`): on the device, read where the host has them with the format's
+/// float32 matvec ([`crate::gpu::Backend::matvec_inplace`]), each output one row of a matrix
+/// times one input row, computed alone. Where the device declines (a lock refused: it then says so),
 /// the host's step kernels, a row at a time.
 fn ggml_products(ls: &[&Lin], off: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
     if let Some(be) = crate::gpu::active()
@@ -2731,7 +2731,7 @@ impl<'a> Mistral5Model<'a> {
     /// other sessions' as one pass ([`Self::forward_runs`]): passes of one class send each
     /// matrix to the same place (the device's GEMM or the host's, which follows from the rows
     /// of a pass: [`crate::gpu::Backend::wants`]), so that as rows of one pass, asked for as
-    /// a pass of the first one's rows ([`crate::gpu::rows_as`]), each has the products of its
+    /// a pass of the first one's rows (`gpu::rows_as`), each has the products of its
     /// own. None for a pass that is read alone: one short enough to be computed as steps,
     /// a streamed checkpoint, a session with interventions, no CUDA device (the one whose
     /// products were checked row by row, `tests/cuda_mistral5.rs`), or
@@ -2763,9 +2763,9 @@ impl<'a> Mistral5Model<'a> {
     ///
     /// What makes a row the bits of its own pass: the device's and the host's GEMMs compute
     /// an output from its row of the input alone; a matrix goes where a pass of the first
-    /// session's rows sends it ([`crate::gpu::rows_as`]), which is where each session's own
+    /// session's rows sends it (`gpu::rows_as`), which is where each session's own
     /// pass does (their class); the routed experts run on the rows that chose them where the
-    /// device computes them so, and pass by pass elsewhere ([`Self::moe_forward_runs`]).
+    /// device computes them so, and pass by pass elsewhere (`moe_forward_runs`).
     pub fn forward_runs(&self, runs: &mut [(&mut Mistral5Session, &[u32])]) -> Vec<Vec<f32>> {
         if runs.len() < 2 {
             return runs.iter_mut().map(|(s, t)| self.forward_hidden(s, t)).collect();

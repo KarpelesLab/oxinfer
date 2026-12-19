@@ -3564,9 +3564,13 @@ impl CudaBackend {
 /// The multiple a ggml matrix's row length must be of for the matvec kernels to read it
 /// where the host has it ([`Backend::matvec_inplace`]): the formats whose rows come through
 /// shared memory on this device ([`mv_stage`]) are read a superblock of 256 values at a
-/// time, the others a block of 32.
+/// time, the others a block of the format (32 values at least).
 fn inplace_cols(kind: crate::ggml::GgmlType) -> usize {
-    if mv_stage(kind, integrated()) { 256 } else { 32 }
+    if mv_stage(kind, integrated()) {
+        256
+    } else {
+        kind.block_size().max(32)
+    }
 }
 
 /// One product of [`CudaBackend::rows_in_place`]: `y[t][n_out] = W x[t]`, `W` (`w`'s
@@ -5738,6 +5742,9 @@ mod tests {
             GgmlType::Q8_0,
             GgmlType::Q4_0,
             GgmlType::F16,
+            GgmlType::MXFP4,
+            GgmlType::Q3_K,
+            GgmlType::IQ4_XS,
         ] {
             assert!(be.takes_inplace(kind, 256), "{kind}");
             let mut first: Vec<Vec<f32>> = Vec::new();
