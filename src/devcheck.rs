@@ -176,7 +176,7 @@ impl Diff {
             Some(Failed::Distribution)
         } else if self.scaled > TOLERANCE_NATS {
             Some(Failed::Flat)
-        } else if self.exact && !(self.logits <= LOGITS_TOLERANCE) {
+        } else if self.exact && (self.logits.is_nan() || self.logits > LOGITS_TOLERANCE) {
             Some(Failed::Logits)
         } else {
             None
