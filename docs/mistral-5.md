@@ -1056,8 +1056,13 @@ machine it fits in.
   Its rates on the Spark (192 tokens): 13.3 to 15.5 tok/s with the steps on the device,
   10.7 with them on the host, 11.1 on the CPU, 12.7 to 13.0 with `--mtp`; a 4038-token
   prompt at 155.7 tok/s with CUDA and 91.6 on the CPU. It decodes slower than the release
-  (18.8) because a GGUF file's routed experts are ggml blocks, which no device reads where
-  the host has them: they stay on the host's kernels, 35.9 ms of a step's 65.
+  (18.8) because a GGUF file's routed experts were the host's then, 35.9 ms of a step's 65.
+  Since the evening of December 19 a device that reads the host's memory takes them where
+  the file is mapped (`Backend::matvec_inplace`: the format's float32 matvec, one launch
+  for a mixture's experts, pages locked as the release's; rows whose length the kernels do
+  not read whole stay on the host; `OXINFER_MISTRAL5_DEVICE_EXPERTS=0` or `steps`).
+  **Not yet measured on real weights**: tiny files with Q4_0, Q8_0, Q4_K and Q6_K experts
+  only (`tests/cuda_mistral5_gguf_experts.rs`, `cuda::tests::inplace_ggml_rows_match_definition`).
   `IQ1_S` on the Spark: 21.4 tok/s with the steps on the device, 14.5 with them
   on the host and 17.3 on the CPU (192 tokens), the rows check the same bits, `doctor` at
   most 0.00312 nats on 8 rows. At a KL of 0.14 to 0.29 from the release it is a file to
