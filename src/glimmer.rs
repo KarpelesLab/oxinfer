@@ -221,7 +221,7 @@ pub fn packed_q4(files: &crate::safetensors::ModelFiles, full: &str, n_out: usiz
     if group * groups != n_in || !group.is_multiple_of(crate::quant::QBLOCK) {
         bail!("{pn}: {groups} groups in rows of {n_in}");
     }
-    let words = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+    let words = |b: &[u8]| -> Vec<u16> { b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect() };
     for n in [&pn, &sn, &on] {
         files.note_use(n, true, false);
     }
@@ -329,5 +329,180 @@ pub fn act_scales(files: &crate::safetensors::ModelFiles, lp: &str, h: usize, in
             Ok(Some((g, d)))
         }
         _ => bail!("{lp}mlp: activation scales on some of its projections only"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate::TextLm;
+    use crate::model::{Model, Quant};
+    use crate::safetensors::ModelFiles;
+    use serde_json::json;
+
+    #[test]
+    fn e4m3_bytes_are_the_nearest_values() {
+        let v = crate::ggml::e4m3_to_f32;
+        for b in 0..0x7fu8 {
+            assert_eq!(e4m3_byte(v(b)), b);
+        }
+        // Between two values: the nearer one, and of a tie the even mantissa.
+        for b in 0..0x7eu8 {
+            let (lo, hi) = (v(b), v(b + 1));
+            let even = if b & 1 == 0 { b } else { b + 1 };
+            assert_eq!(e4m3_byte(lo + (hi - lo) * 0.5), even, "the tie above byte {b}");
+            assert_eq!(e4m3_byte(lo + (hi - lo) * 0.25), b);
+            assert_eq!(e4m3_byte(lo + (hi - lo) * 0.75), b + 1);
+        }
+        assert_eq!(e4m3_byte(448.0), 0x7e);
+        assert_eq!(e4m3_byte(0.0), 0);
+    }
+
+    /// [`nvfp4_act`] against the definition written out value by value: the scale through the
+    /// table of E4M3 values, the code by a search of the grid.
+    #[test]
+    fn quantized_inputs_follow_the_definition() {
+        let bf16 = |v: f32| half::bf16::from_f32(v).to_f32();
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for scale in [0.0015f32, 0.004, 1.0, 37.5] {
+            let mut x: Vec<f32> = (0..64 * 16)
+                .map(|i| next() * [0.01f32, 1.0, 40.0, 3000.0][i / 16 % 4] * scale)
+                .collect();
+            // A block of zeros, a NaN, values on a tie between two codes, a huge value.
+            x[32..48].fill(0.0);
+            x[5] = f32::NAN;
+            x[7] = -0.0;
+            x[100] = 1e30;
+            let gs = 1.0f32 / scale;
+            let mut want = Vec::new();
+            for blk in x.chunks(16) {
+                let b: Vec<f32> = blk.iter().map(|v| if v.is_nan() { 0.0 } else { bf16(*v) }).collect();
+                let max = b.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let t = (max * (1.0f32 / 6.0)) * gs;
+                let sf = crate::ggml::e4m3_to_f32(e4m3_byte(t.clamp(0.0, 448.0)));
+                for &v in &b {
+                    if sf == 0.0 {
+                        want.push(0.0);
+                        continue;
+                    }
+                    // (Beyond the grid: its largest value.)
+                    let a = (v * (gs / sf)).abs().min(6.0);
+                    // The nearest of the grid, a tie to the even code.
+                    let mut best = 0;
+                    for c in 1..8 {
+                        let (d, e) = ((E2M1[c] - a).abs(), (E2M1[best] - a).abs());
+                        if d < e || (d == e && c.is_multiple_of(2)) {
+                            best = c;
+                        }
+                    }
+                    want.push(bf16(E2M1[best] * (sf / gs)).copysign(v));
+                }
+            }
+            let mut got = x.clone();
+            nvfp4_act(&mut got, 64, scale);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "scale {scale}, value {i}: {} gives {g}, the definition {w}",
+                    x[i]
+                );
+            }
+            // Values on the grid stay (a block whose largest is 6 scales by one).
+            if scale == 1.0 {
+                let mut y: Vec<f32> = E2M1.iter().flat_map(|&v| [v, -v]).collect();
+                let before = y.clone();
+                nvfp4_act(&mut y, 16, 1.0);
+                assert_eq!(y, before);
+            }
+        }
+    }
+
+    /// The three layouts of the tiny model: logits of a prompt in one pass, in passes of 7 and
+    /// of its last tokens as one-token steps.
+    fn runs(dir: &std::path::Path) -> (Model<'static>, [Vec<f32>; 3]) {
+        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true).unwrap()));
+        let m = Model::load(crate::config::TextConfig::load(dir).unwrap(), files, Quant::Bf16).unwrap();
+        let h = m.cfg.hidden_size;
+        let ids: Vec<u32> = (0..40u32).map(|i| (i * 37 + 5) % 250).collect();
+        let pass = |chunk: usize, steps: usize| {
+            let mut s = m.new_session();
+            let mut out = Vec::new();
+            for c in ids[..40 - steps].chunks(chunk) {
+                let hs = TextLm::forward_hidden_mm(&m, &mut s, c, &[]);
+                out.extend(TextLm::logits(&m, &hs, hs.len() / h));
+            }
+            for &t in &ids[40 - steps..] {
+                out.extend(TextLm::forward(&m, &mut s, &[t]));
+            }
+            out
+        };
+        let r = [pass(40, 0), pass(7, 0), pass(40, 12)];
+        (m, r)
+    }
+
+    fn worst(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// The NVFP4 layout: the matrices stay NVFP4 blocks, the MLPs carry their activation
+    /// scales, and a pass, passes of 7 and one-token steps give the same logits. (The steps'
+    /// kernels with one int8 plane of activations were 1.9 away: a rounding before the
+    /// quantizer is another code, hence the three planes `Model::load` chooses.)
+    #[test]
+    fn the_nvfp4_layout_reads_as_stored() {
+        let dir = crate::testdir::path("glimmer-nvfp4-layout");
+        let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
+        let deq = tiny::write_tiny_nvfp4(&dir, &config).unwrap();
+        let (m, [whole, parts, steps]) = runs(&dir);
+        assert!(m.layers.iter().all(|l| l.act_scale == Some((0.0015, 0.004))));
+        // The embedding's rows are the values the stored codes stand for.
+        let (_, _, emb) = deq.iter().find(|t| t.0 == "model.language_model.embed_tokens.weight").unwrap();
+        let h = m.cfg.hidden_size;
+        for tok in [0u32, 7, 255] {
+            let row = m.embed_scaled(tok);
+            assert_eq!(row, emb[tok as usize * h..(tok as usize + 1) * h], "token {tok}");
+        }
+        let top = whole.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let (p, s) = (worst(&whole, &parts), worst(&whole, &steps));
+        assert!(p < 1e-4 * top, "passes of 7: {p} of {top}");
+        assert!(s < 1e-4 * top, "one-token steps: {s} of {top}");
+    }
+
+    /// The bf16 layout, llama.cpp's GGUF dialect of it and the INT4 release's packed codes.
+    #[test]
+    fn the_other_layouts_agree() {
+        let dir = crate::testdir::path("glimmer-layouts");
+        let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
+        tiny::write_tiny(&dir, &config).unwrap();
+        let (_, [whole, parts, steps]) = runs(&dir);
+        let top = whole.iter().fold(0f32, |a, b| a.max(b.abs()));
+        assert!(worst(&whole, &parts) < 1e-4 * top && worst(&whole, &steps) < 1e-4 * top);
+        // The same float weights with the NVFP4 release's activation scales: the quantizer is
+        // in the pass (other logits), in a pass and in steps alike.
+        let act = crate::testdir::path("glimmer-layouts-act");
+        tiny::write_tiny_act(&act, &config).unwrap();
+        let (_, [wa, pa, sa]) = runs(&act);
+        assert!(worst(&wa, &whole) > 0.02 * top, "the scales change nothing: {}", worst(&wa, &whole));
+        assert!(worst(&wa, &pa) < 1e-4 * top && worst(&wa, &sa) < 1e-4 * top);
+        let gguf = dir.join("tiny.gguf");
+        tiny::write_tiny_gguf(&dir, &gguf).unwrap();
+        let (_, [g, ..]) = runs(&gguf);
+        assert!(worst(&whole, &g) < 1e-4 * top, "the GGUF dialect: {}", worst(&whole, &g));
+        // The packed 4-bit codes: other weights (a 4-bit grid), read by the 4-bit kernels.
+        let int4 = crate::testdir::path("glimmer-layouts-int4");
+        tiny::write_tiny_int4(&int4, &config, 32, 32).unwrap();
+        let (m4, [w4, p4, s4]) = runs(&int4);
+        assert_eq!(m4.quant, Quant::Q4);
+        // (Other weights: the tiny model's random matrices on a grid of 16 values.)
+        assert!(worst(&w4, &whole) > 1e-3 * top);
+        let (p, s) = (worst(&w4, &p4), worst(&w4, &s4));
+        eprintln!("the 4-bit layout: passes of 7 within {p:.2e}, steps within {s:.2e} of one pass (up to {top:.1})");
+        assert!(p < 0.2 * top && s < 0.2 * top, "{p} {s} of {top}");
     }
 }

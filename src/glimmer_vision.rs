@@ -160,7 +160,6 @@ impl GlimmerVisionConfig {
                 .iter()
                 .find(|t| t.name == name)
                 .and_then(|t| t.ne.get(i).copied())
-                .map(|v| v as usize)
                 .with_context(|| format!("{}: no {name}", path.display()))
         };
         let layers = int("block_count")?;

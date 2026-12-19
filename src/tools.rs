@@ -1744,10 +1744,6 @@ pub fn run_builtin(call: &ToolCall) -> String {
     }
 }
 
-/// A small arithmetic evaluator for the `calculate` tool. Integers are exact: an integer
-/// literal and the sum, difference, product, remainder, whole power and exact quotient of
-/// integers are computed in 128 bits (`evaluate`); anything else (a fraction, a function, an
-/// inexact division, a result past 128 bits) is an `f64`.
 // ---- Muse Glimmer --------------------------------------------------------------------------------
 
 /// Muse Glimmer 1.5 (its `chat_template.jinja`): tools are declared in the system message as
@@ -1943,6 +1939,10 @@ pub mod glimmer {
     }
 }
 
+/// A small arithmetic evaluator for the `calculate` tool. Integers are exact: an integer
+/// literal and the sum, difference, product, remainder, whole power and exact quotient of
+/// integers are computed in 128 bits (`evaluate`); anything else (a fraction, a function, an
+/// inexact division, a result past 128 bits) is an `f64`.
 pub mod calc {
     pub fn format(v: f64) -> String {
         if v.fract() == 0.0 && v.abs() < 1e15 {

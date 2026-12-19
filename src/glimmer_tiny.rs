@@ -126,6 +126,9 @@ enum Data {
 
 type Tensors = Vec<(String, Vec<usize>, Data)>;
 
+/// A tensor as values: its name, shape and float values.
+pub type Values = (String, Vec<usize>, Vec<f32>);
+
 fn save(path: &Path, tensors: Tensors, meta: Option<Value>) -> Result<()> {
     let mut head = serde_json::Map::new();
     if let Some(m) = meta {
@@ -142,7 +145,7 @@ fn save(path: &Path, tensors: Tensors, meta: Option<Value>) -> Result<()> {
             Data::F8(x) => ("F8_E4M3", x),
         };
         anyhow::ensure!(
-            bytes.len() % shape.iter().product::<usize>().max(1) == 0,
+            bytes.len().is_multiple_of(shape.iter().product::<usize>().max(1)),
             "{name}: shape and values differ"
         );
         let entry = json!({"dtype": dtype, "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]});
@@ -316,7 +319,7 @@ fn pack_nibbles(q: &[u8]) -> Vec<u8> {
 /// a scale and a minimum per `vgroup`, its `v` and `fc2` as int8 with a scale per `vgroup`;
 /// everything else in bf16. (The release's groups are 256 and 32.) Returns the dequantized
 /// tensors, as the release's `packed_quant_config.json` defines them (rounded to bf16).
-pub fn write_tiny_int4(dir: &Path, config: &Value, group: usize, vgroup: usize) -> Result<Vec<(String, Vec<usize>, Vec<f32>)>> {
+pub fn write_tiny_int4(dir: &Path, config: &Value, group: usize, vgroup: usize) -> Result<Vec<Values>> {
     let mut config = config.clone();
     config["quantization_config"] = json!({
         "quant_method": "fractional_q4", "format": "packed", "bits": 4, "group_size": group,
@@ -337,7 +340,7 @@ pub fn write_tiny_int4(dir: &Path, config: &Value, group: usize, vgroup: usize) 
         }
         let (rows, cols) = (shape[0], shape[1]);
         let g = if vision { vgroup } else { group };
-        anyhow::ensure!(cols % g == 0, "{name}: {cols} columns in groups of {g}");
+        anyhow::ensure!(cols.is_multiple_of(g), "{name}: {cols} columns in groups of {g}");
         let ng = cols / g;
         if vision && (base.ends_with("attn.v_proj") || base.ends_with("mlp.fc2")) {
             // int8, a scale per group.
@@ -421,7 +424,7 @@ pub fn nvfp4(x: &[f32]) -> (Vec<u8>, Vec<u8>, f32, Vec<f32>) {
 /// quantized activations (`input_scale`: [`crate::glimmer::nvfp4_act`]); the vision tower's
 /// `mlp.fc1` in NVFP4 too and its other matrices in MXFP8 (`weight` in E4M3,
 /// `weight_scale_inv`); everything else in bf16. Returns the tensors the codes stand for.
-pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<usize>, Vec<f32>)>> {
+pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<Values>> {
     let mut config = config.clone();
     config["quantization_config"] = json!({
         "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "kv_cache_quant_algo": null,
@@ -438,7 +441,7 @@ pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<u
         let tower = shape.len() == 2 && name.starts_with("model.vision_tower.layers.");
         if tower && !base.ends_with("mlp.fc1") {
             let (rows, cols) = (shape[0], shape[1]);
-            anyhow::ensure!(cols % 32 == 0, "{name}: {cols} columns in blocks of 32");
+            anyhow::ensure!(cols.is_multiple_of(32), "{name}: {cols} columns in blocks of 32");
             let (mut w, mut e, mut vals) = (Vec::new(), Vec::new(), Vec::new());
             for blk in x.chunks(32) {
                 let amax = blk.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-30);
@@ -465,7 +468,7 @@ pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<u
             continue;
         }
         let (rows, cols) = (shape[0], shape[1]);
-        anyhow::ensure!(cols % 16 == 0, "{name}: {cols} columns in blocks of 16");
+        anyhow::ensure!(cols.is_multiple_of(16), "{name}: {cols} columns in blocks of 16");
         let (codes, scales, factor, values) = nvfp4(&x);
         let mlp = base.contains(".mlp.");
         ts.push((name.clone(), vec![rows, cols / 2], Data::U8(codes)));
@@ -542,7 +545,7 @@ pub fn write_tiny_draft(dir: &Path, config: &Value, form: DraftForm) -> Result<(
             }
             DraftForm::Int4 if quant => {
                 let g = 32;
-                anyhow::ensure!(shape[1] % g == 0, "{name}: {} columns in groups of {g}", shape[1]);
+                anyhow::ensure!(shape[1].is_multiple_of(g), "{name}: {} columns in groups of {g}", shape[1]);
                 let (mut codes, mut scales, mut offs) = (Vec::new(), Vec::new(), Vec::new());
                 for w in x.chunks(g) {
                     let (s, o, c) = fractional_q4(w);

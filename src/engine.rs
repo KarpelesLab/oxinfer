@@ -7313,6 +7313,59 @@ mod tests {
         std::fs::write(path, b).unwrap();
     }
 
+    /// Muse Glimmer reads pictures: the tiny model's tower puts a token per 2 x 2 patches of
+    /// the resized picture into the prompt, the reply to the same conversation is the same from
+    /// a session that held another one and from a new engine, and the NVFP4 layout's tower
+    /// (NVFP4 and MXFP8 matrices) is read too.
+    #[cfg(feature = "media")]
+    #[test]
+    fn glimmer_reads_pictures() {
+        use crate::glimmer::tiny;
+        for form in ["bf16", "nvfp4"] {
+            let dir = crate::testdir::path(&format!("glimmer-engine-vision-{form}"));
+            let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}));
+            if form == "nvfp4" {
+                tiny::write_tiny_nvfp4(&dir, &config).unwrap();
+            } else {
+                tiny::write_tiny(&dir, &config).unwrap();
+            }
+            let pics: Vec<PathBuf> = (0..2u8)
+                .map(|i| {
+                    let p = dir.join(format!("pic{i}.bmp"));
+                    bmp(&p, 24 + 8 * i as usize, 16, i * 40);
+                    p
+                })
+                .collect();
+            let with = |i: usize| {
+                vec![Message::user("What is in the picture?").with_media(Attachments {
+                    images: vec![pics[i].clone()],
+                    ..Default::default()
+                })]
+            };
+            let load = || {
+                let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+                e.config_mut().max_tokens = 6;
+                e
+            };
+            let mut e = load();
+            assert!(e.accepts_images(), "{form}: {:?}", e.image_input_error());
+            let plain = e.chat(&[Message::user("What is in the picture?")], &mut quiet).unwrap();
+            let a = e.chat(&with(0), &mut quiet).unwrap();
+            // 24 x 16 pixels in cells of 4: 6 x 4 tokens between the two marks.
+            assert_eq!(
+                a.stats.cached_tokens + a.stats.prompt_tokens,
+                plain.stats.cached_tokens + plain.stats.prompt_tokens + 26,
+                "{form}"
+            );
+            let b = e.chat(&with(1), &mut quiet).unwrap();
+            let again = e.chat(&with(0), &mut quiet).unwrap();
+            assert_eq!(again.tokens, a.tokens, "{form}: after another picture");
+            let mut fresh = load();
+            assert_eq!(fresh.chat(&with(0), &mut quiet).unwrap().tokens, a.tokens, "{form}: a new engine");
+            assert_eq!(fresh.chat(&with(1), &mut quiet).unwrap().tokens, b.tokens, "{form}: a new engine");
+        }
+    }
+
     /// An agent's conversation with images (tool results showing pictures, as opencode sends
     /// them: a user message of attachments after the tool's): every next turn still reuses the
     /// cache up to the previous prompt, also from the prompt cache in another engine, and the
