@@ -63,10 +63,24 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     let (before, plans) = (products(), passes());
     let mut sound = load(dir, quant);
     assert!(products() > before, "{name}: the load's check ran no product on the device");
+    // (Mistral 5 has the products of its one-token steps on the device too, since December
+    // 2026: its load compares a step after the prompt pass, and a comparison of the short
+    // prompt finds its steps on the device, `tests/cuda_mistral5_steps_check.rs`. Until
+    // this test knew, it failed on that family.)
+    let steps = name.starts_with("mistral5");
+    let kinds: &[&str] = if steps { &["prefill", "step"] } else { &["prefill"] };
     assert_eq!(
         devcheck::last_passes().iter().map(|k| k.0).collect::<Vec<_>>(),
-        ["prefill"],
+        kinds,
         "{name}: the load's check"
+    );
+    let load_row = devcheck::last_rows().into_iter().next().expect("a row");
+    // (The third criterion, of the pass whose reference is the CPU's exact products: the
+    // logits themselves, a tenth of their tolerance at most.)
+    assert!(
+        load_row.pass == "prefill" && load_row.exact && load_row.logits < devcheck::LOGITS_TOLERANCE / 10.0,
+        "{name}: a sound device's logits are {} of their spread from the CPU's: {load_row:?}",
+        load_row.logits
     );
     assert_eq!(passes(), plans, "{name}: a decode plan ran for a family that has none");
     assert!(!oxinfer::gpu::distrusted(), "{name}: a sound device failed the load's check");
@@ -82,10 +96,11 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     // on both sides.
     let rows = sound.device_check(&sentence, 2).unwrap();
     assert!(
-        rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
+        (steps || (rows.len() == 1 && rows[0].pass == "prefill")) && !rows.is_empty() && rows.iter().all(|d| d.ok()),
         "{name}: the comparison's rows: {rows:?}"
     );
-    let (near, near_rel) = (rows[0].kl, rows[0].scaled);
+    let near = rows.iter().map(|d| d.kl).fold(0.0, f64::max);
+    let near_rel = rows.iter().map(|d| d.scaled).fold(0.0, f64::max);
     // (And by the second criterion: 0.00000 too.)
     assert!(
         near_rel < devcheck::TOLERANCE_NATS / 10.0,
@@ -100,7 +115,7 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
     // (The report says what it ran: one prompt pass, not the short prompt and its steps.)
     assert!(
-        report.0.contains("as one prompt pass") && !report.0.contains("the last 4 as decode steps"),
+        steps || (report.0.contains("as one prompt pass") && !report.0.contains("the last 4 as decode steps")),
         "{name}: {}",
         report.0
     );
@@ -119,8 +134,12 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     // takes it out of use, and the engine computes on the CPU, bit for bit.
     oxinfer::gpu::inject_wrong(true);
     let rows = sound.device_check(&sentence, 2).unwrap();
-    assert!(rows.len() == 1 && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
-    let (far, far_rel) = (rows[0].kl, rows[0].scaled);
+    assert!(
+        (steps || rows.len() == 1) && rows.iter().any(|d| !d.ok()),
+        "{name}: a wrong device's rows: {rows:?}"
+    );
+    let far = rows.iter().map(|d| d.kl).fold(0.0, f64::max);
+    let far_rel = rows.iter().map(|d| d.scaled).fold(0.0, f64::max);
     // (The second criterion: never under the first.)
     assert!(
         far_rel >= far,
@@ -225,7 +244,12 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
             assert!(e.info().device.starts_with("cuda"), "{}", e.info().device);
         }
         run("mistral5", &dir, &["bf16"]);
-        assert!(seen.borrow().last().unwrap().1.0 == 0.0, "mistral5: not the CPU's bits: {seen:?}");
+        // (Its steps on the device are float products in another order than the host's:
+        // 3e-13 nats on a DGX Spark, where the prompt pass alone was the CPU's bits.)
+        assert!(
+            seen.borrow().last().unwrap().1.0 < 1e-9,
+            "mistral5: not the CPU's products: {seen:?}"
+        );
     }
     if wanted("mistral4") {
         let dir = base.join("mistral4");

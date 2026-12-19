@@ -45,7 +45,11 @@ fn products() -> u64 {
 /// The family at `dir` as `quant`, streamed: (sound nats, sound at the reference spread,
 /// wrong nats, wrong at the reference spread), or None where the device takes no product
 /// of the tiny model's prompt pass.
-fn family(name: &str, dir: &Path, quant: &str) -> Option<(f64, f64, f64, f64)> {
+///
+/// `pinned`: a model whose next-token distribution does not move with what its layers
+/// compute (the sharp tiny Gemma): the wrong device is then found by the logits themselves
+/// (`Failed::Logits`), the two criteria of the distribution seeing nothing.
+fn family(name: &str, dir: &Path, quant: &str, pinned: bool) -> Option<(f64, f64, f64, f64)> {
     let name = &format!("{name} {quant}");
     // By default: left out, and said.
     devcheck::set_streamed_asked(false);
@@ -89,6 +93,12 @@ fn family(name: &str, dir: &Path, quant: &str) -> Option<(f64, f64, f64, f64)> {
         near_scaled < devcheck::TOLERANCE_NATS / 10.0,
         "{name}: a sound device is {near} nats from the CPU, {near_scaled} at the reference spread"
     );
+    // (The third criterion: the pass's reference is the CPU's exact products.)
+    let near_logits = rows[0].logits;
+    assert!(
+        rows[0].exact && near_logits < devcheck::LOGITS_TOLERANCE / 10.0,
+        "{name}: a sound device's logits are {near_logits} of their spread from the CPU's: {rows:?}"
+    );
     let want = oxinfer::gpu::on_cpu(|| load(dir, quant, true).next_logits_ids(std::slice::from_ref(&ids)).unwrap());
 
     // A device whose products come back wrong: caught at the load.
@@ -96,14 +106,28 @@ fn family(name: &str, dir: &Path, quant: &str) -> Option<(f64, f64, f64, f64)> {
     let mut e = load(dir, quant, true);
     let rows = devcheck::last_rows();
     assert!(rows.len() == 1 && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
-    let (far, far_scaled) = (rows[0].kl, rows[0].scaled);
-    // (Twice the tolerance at least. The tiny Qwen3.5's flat logits are 0.05 nats from a
-    // wrong device's as they are, which the first criterion passes, and 0.89 at the
-    // reference spread, as unrelated logits are; the others 5 and more.)
-    assert!(
-        far_scaled > 2.0 * devcheck::TOLERANCE_NATS,
-        "{name}: a wrong device is only {far_scaled} nats from the CPU at the reference spread"
-    );
+    let (far, far_scaled, far_logits) = (rows[0].kl, rows[0].scaled, rows[0].logits);
+    if pinned {
+        // The distribution is where it was, by both of its criteria, and the logits are
+        // not: caught by those, three times their tolerance away at least.
+        assert!(
+            far < devcheck::TOLERANCE_NATS / 10.0 && far_scaled < devcheck::TOLERANCE_NATS / 10.0,
+            "{name}: this model's distribution was to stay where it was: {rows:?}"
+        );
+        assert_eq!(rows[0].failed(), Some(devcheck::Failed::Logits), "{name}: {rows:?}");
+        assert!(
+            far_logits > 3.0 * devcheck::LOGITS_TOLERANCE,
+            "{name}: a wrong device's logits are only {far_logits} of their spread from the CPU's"
+        );
+    } else {
+        // (Twice the tolerance at least. The tiny Qwen3.5's flat logits are 0.05 nats from a
+        // wrong device's as they are, which the first criterion passes, and 0.89 at the
+        // reference spread, as unrelated logits are; the others 5 and more.)
+        assert!(
+            far_scaled > 2.0 * devcheck::TOLERANCE_NATS,
+            "{name}: a wrong device is only {far_scaled} nats from the CPU at the reference spread"
+        );
+    }
     assert!(oxinfer::gpu::distrusted(), "{name}: the load's check did not catch the device");
     assert!(e.info().device.starts_with("cpu (cuda"), "{name}: {}", e.info().device);
     assert!(
@@ -118,7 +142,7 @@ fn family(name: &str, dir: &Path, quant: &str) -> Option<(f64, f64, f64, f64)> {
     oxinfer::gpu::inject_wrong(false);
     oxinfer::gpu::trust_again();
     eprintln!(
-        "[{name} streamed: sound {near:.5} nats from the CPU's ({near_scaled:.5} at the reference spread), wrong {far:.2} ({far_scaled:.2})]"
+        "[{name} streamed: sound {near:.5} nats from the CPU's ({near_scaled:.5} at the reference spread, logits {near_logits:.6} of their spread), wrong {far:.5} ({far_scaled:.5}, logits {far_logits:.3})]"
     );
     Some((near, near_scaled, far, far_scaled))
 }
@@ -149,7 +173,7 @@ fn a_streamed_checkpoint_is_checked_by_its_prompt_products_when_asked() {
     let mut compared = 0;
     let mut go = |name: &str, dir: &Path| {
         for q in ["bf16", "q8", "q4"].iter().filter(|q| format.is_none_or(|f| f == **q)) {
-            compared += usize::from(family(name, dir, q).is_some());
+            compared += usize::from(family(name, dir, q, name == "gemma-sharp").is_some());
         }
     };
     use oxinfer::{cellgemma, minicpm, qwen};
@@ -170,13 +194,21 @@ fn a_streamed_checkpoint_is_checked_by_its_prompt_products_when_asked() {
     }
     if wanted("gemma") {
         let dir = base.join("gemma");
-        // (The flat tiny Gemma. The sharp one, `write_tiny_sharp`, has one token 9 logits
-        // above the others whatever its layers compute: with the products of its prompt
-        // pass wrong, logits up to 7.3 from the CPU's on the other tokens, its next-token
-        // distribution is 0.00004 nats from the CPU's. A fault that leaves the distribution
-        // where it was is not one the check finds, by either criterion.)
+        // (The flat tiny Gemma.)
         cellgemma::tiny::write_tiny(&dir, 3).unwrap();
         go("gemma", &dir);
+    }
+    if wanted("gemma-sharp") {
+        // The sharp one has one token 9 logits above the others whatever its layers
+        // compute (the token it was fed, through the residual stream and the tied
+        // embeddings): with the products of its prompt pass wrong, logits up to 7.3 from
+        // the CPU's on the other tokens, its next-token distribution is 0.00004 nats from
+        // the CPU's. Until December 2026 the check did not find that device, by either
+        // criterion of the distribution; the pass's reference being the CPU's exact
+        // products, the logits themselves are compared since.
+        let dir = base.join("gemma-sharp");
+        cellgemma::tiny::write_tiny_sharp(&dir, 3).unwrap();
+        go("gemma-sharp", &dir);
     }
     if wanted("minicpm") {
         let dir = base.join("minicpm");

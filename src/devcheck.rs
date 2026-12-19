@@ -71,6 +71,26 @@ pub const REFERENCE_SPREAD: f64 = 1.0;
 /// rounding (a model that says nothing), and scaling that rounding up would compare noise.
 pub const SPREAD_FLOOR: f64 = 1e-3;
 
+/// How far the device's logits may be from the CPU's exact ones, as a fraction of the CPU's
+/// spread ([`Diff::logits`]), in a pass whose reference is the CPU's exact products
+/// ([`Diff::exact`]): the third criterion.
+///
+/// The two others read the next-token distribution, and a model may have one that the
+/// device's share of the pass does not move. The sharp tiny Gemma of the tests gives the
+/// token it was fed 9 logits more than any other through its residual stream and tied
+/// embeddings, whatever its layers add: streamed, with every product of its prompt pass
+/// wrong on the device, its other logits are up to 7 from the CPU's and its distribution
+/// 0.00004 nats from it, by either criterion. The products are used (the logits move by
+/// 0.4 to 0.6 of their spread) and the fault reaches them; nothing a distribution shows.
+/// So where the reference is exact (a prompt pass compared by its products: float32
+/// products on the device, the host's exact ones on the CPU, 0.00000 nats and under a
+/// thousandth of the spread between two sound computations on every model measured,
+/// docs/platforms.md) the logits themselves are held to this. Unrelated logits are 1.4
+/// spreads apart. It is not applied to a pass compared with the CPU as a reply computes:
+/// rounding there moves the logits of tokens of no weight by more than it moves the
+/// distribution.
+pub const LOGITS_TOLERANCE: f64 = 0.1;
+
 /// The criterion a comparison failed ([`Diff::failed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failed {
@@ -82,6 +102,10 @@ pub enum Failed {
     /// [`TOLERANCE_NATS`] apart there, on a distribution too flat for the first criterion to
     /// tell.
     Flat,
+    /// The logits themselves, in a pass compared with the CPU's exact products: more than
+    /// [`LOGITS_TOLERANCE`] of their spread from the CPU's, on a distribution that the
+    /// device's share of the pass does not move.
+    Logits,
 }
 
 impl Failed {
@@ -91,6 +115,9 @@ impl Failed {
             Failed::NotANumber => "a value that is not a number",
             Failed::Distribution => "the next-token distribution",
             Failed::Flat => "the logits brought to a spread of 1 (a distribution too flat for its divergence to tell)",
+            Failed::Logits => {
+                "the logits themselves, against the CPU's exact products (a distribution that does not move with what the device computed)"
+            }
         }
     }
 }
@@ -121,6 +148,15 @@ pub struct Diff {
     pub spread: f64,
     /// Whether every logit of the device is a finite number.
     pub finite: bool,
+    /// How far the device's logits are from the CPU's, as a fraction of the CPU's spread:
+    /// the root mean square over the vocabulary of their differences, less the mean
+    /// difference (which no distribution reads). 0 where the CPU's logits are one value up
+    /// to rounding ([`SPREAD_FLOOR`]), infinite with a value that is not a number.
+    pub logits: f64,
+    /// Whether the CPU's side was computed with its exact products and the device's with
+    /// float products of the same weights (a prompt pass compared by its products, on
+    /// CUDA): `logits` is then held to [`LOGITS_TOLERANCE`], the third criterion.
+    pub exact: bool,
 }
 
 impl Diff {
@@ -140,6 +176,8 @@ impl Diff {
             Some(Failed::Distribution)
         } else if self.scaled > TOLERANCE_NATS {
             Some(Failed::Flat)
+        } else if self.exact && !(self.logits <= LOGITS_TOLERANCE) {
+            Some(Failed::Logits)
         } else {
             None
         }
@@ -155,8 +193,20 @@ impl Diff {
                  for the first figure to tell)",
                 self.kl, self.scaled
             ),
+            Some(Failed::Logits) => format!(
+                "{:.5} nats from the CPU's, with logits {:.2} of their spread from the CPU's exact ones (a distribution that does not \
+                 move with what the device computed)",
+                self.kl, self.logits
+            ),
             _ => format!("{:.2} nats from the CPU's", self.kl),
         }
+    }
+
+    /// This comparison as one whose reference is the CPU's exact products: held to the
+    /// third criterion too ([`Diff::exact`]).
+    pub fn against_exact(mut self) -> Diff {
+        self.exact = true;
+        self
     }
 }
 
@@ -221,6 +271,24 @@ pub fn diff(pass: &'static str, pos: usize, dev: &[f32], cpu: &[f32]) -> Diff {
             _ => (kl, kl),
         }
     };
+    // The logits themselves, in spreads of the CPU's.
+    let spread = spread(cpu);
+    let size = cpu.iter().fold(0f64, |m, &v| m.max((v as f64).abs()));
+    let logits = if !comparable {
+        f64::INFINITY
+    } else if spread < SPREAD_FLOOR * size.max(1.0) {
+        0.0
+    } else {
+        let n = cpu.len() as f64;
+        let mean = dev.iter().zip(cpu).map(|(&d, &c)| d as f64 - c as f64).sum::<f64>() / n;
+        let sq = dev
+            .iter()
+            .zip(cpu)
+            .map(|(&d, &c)| (d as f64 - c as f64 - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        sq.sqrt() / spread
+    };
     Diff {
         pass,
         pos,
@@ -228,8 +296,10 @@ pub fn diff(pass: &'static str, pos: usize, dev: &[f32], cpu: &[f32]) -> Diff {
         kl,
         max_abs,
         scaled,
-        spread: spread(cpu),
+        spread,
         finite,
+        logits,
+        exact: false,
     }
 }
 
@@ -567,6 +637,8 @@ pub fn diff_token(pass: &'static str, pos: usize, tok: u32, cpu: &[f32]) -> Diff
         scaled,
         spread: spread(cpu),
         finite,
+        logits: 0.0,
+        exact: false,
     }
 }
 
@@ -903,7 +975,13 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
     let row = |n: usize, d: &[f32], td: f64| {
         let ((c, _), tc) = timed(|| crate::gpu::on_cpu(|| pass(&sentence(n))));
         took("prefill", td, tc);
-        let mut out = vec![diff("prefill", n - 1, d, &c)];
+        // (Float products on the device against the host's exact ones: the logits
+        // themselves are held too, [`LOGITS_TOLERANCE`]. On CUDA, where that was measured.)
+        let mut row = diff("prefill", n - 1, d, &c);
+        if crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda")) {
+            row = row.against_exact();
+        }
+        let mut out = vec![row];
         // (A load stops at the first pass that differs.)
         if out[0].ok() || extras.budget.is_none() {
             out.extend(step_products(model, ids, took));
@@ -1076,12 +1154,13 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
         let by: Vec<String> = kinds.iter().map(|(p, n, kl, sc)| format!("{p} x{n} {kl:.5} / {sc:.5}")).collect();
         eprintln!(
             "[device self-check: {} positions in {:.3} s, at most {:.5} nats from the CPU, {:.5} at a spread of {REFERENCE_SPREAD} (the \
-             logits' spread: {:.2} at least) ({})]",
+             logits' spread: {:.2} at least; the logits {:.5} of it apart at most) ({})]",
             diffs.len(),
             t.elapsed().as_secs_f64(),
             diffs.iter().map(|d| d.kl).fold(0.0, f64::max),
             diffs.iter().map(|d| d.scaled).fold(0.0, f64::max),
             diffs.iter().map(|d| d.spread).fold(f64::INFINITY, f64::min),
+            diffs.iter().map(|d| d.logits).fold(0.0, f64::max),
             by.join(", ")
         );
         TOOK.with(|t| {
@@ -1233,17 +1312,25 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         compared += diffs.len();
         let steps = steps.unwrap_or(0);
         // (What ran: a model whose short prompt and steps are the host's is compared by
-        // one longer prompt pass, `products`, whose one row is the only `prefill` row a
-        // comparison of [`How::Passes`] has.)
-        if let [d] = &diffs[..]
+        // one longer prompt pass, `products`, whose row is the only `prefill` row a
+        // comparison of [`How::Passes`] has and its first; a row of kind `step` follows
+        // it where the device takes products of the model's one-token steps, Mistral 5 on
+        // CUDA. Until December 2026 such a report read "the last 4 as decode steps" over
+        // those two rows.)
+        if let [d, more @ ..] = &diffs[..]
             && d.pass == "prefill"
         {
             let _ = writeln!(
                 s,
                 "{what}: the device ran none of its {} tokens and {steps} decode steps (the host computes them); the \
-                 sentence repeated to {} tokens as one prompt pass, device then CPU in {:.2} s",
+                 sentence repeated to {} tokens as one prompt pass{}, device then CPU in {:.2} s",
                 ids.len(),
                 d.pos + 1,
+                if more.is_empty() {
+                    ""
+                } else {
+                    ", then its first tokens as steps the device takes products of"
+                },
                 t.elapsed().as_secs_f64()
             );
         } else if steps == 0 {
@@ -1287,10 +1374,15 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
                 d.max_abs,
                 d.spread,
                 // (The second criterion's figure where it is another: a flat distribution.)
-                if d.scaled != d.kl {
-                    format!(", {:.5} nats at a spread of {REFERENCE_SPREAD}", d.scaled)
-                } else {
-                    String::new()
+                // (And the third's, where the reference is the CPU's exact products.)
+                match (d.scaled != d.kl, d.exact) {
+                    (true, true) => format!(
+                        ", {:.5} nats at a spread of {REFERENCE_SPREAD}, the logits {:.5} of their spread apart",
+                        d.scaled, d.logits
+                    ),
+                    (true, false) => format!(", {:.5} nats at a spread of {REFERENCE_SPREAD}", d.scaled),
+                    (false, true) => format!(", the logits {:.5} of their spread apart", d.logits),
+                    (false, false) => String::new(),
                 },
                 match d.failed() {
                     None => "ok".to_string(),
@@ -1306,7 +1398,8 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
         s,
         "criteria: at most {TOLERANCE_NATS} nats between the two next-token distributions, as they are and, for logits \
          flatter than that, brought to a spread of {REFERENCE_SPREAD}; a position beyond it is compared with the CPU's exact \
-         products before it counts (the load's check applies the same)"
+         products before it counts; in a prompt pass compared by its products, the logits themselves within {LOGITS_TOLERANCE} of \
+         their spread of the CPU's exact ones (the load's check applies the same)"
     );
     let verdict = if crate::gpu::active().is_none() {
         "the model computes on the CPU".to_string()
@@ -1534,6 +1627,52 @@ mod tests {
         let d = diff("step", 4, &nan, &cpu);
         assert!(!d.ok() && !d.finite && d.kl.is_infinite());
         assert_eq!(d.failed(), Some(Failed::NotANumber));
+    }
+
+    /// A distribution that one token holds whatever the others' logits are (the sharp tiny
+    /// Gemma streamed: the token it was fed, 9 logits above the rest): other logits on the
+    /// device leave it where it is, by both criteria of the distribution, and are found by
+    /// the logits themselves where the reference is the CPU's exact products, and only
+    /// there.
+    #[test]
+    fn a_pinned_distribution_does_not_hide_other_logits() {
+        let noise = |seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            (0..512)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 6.0
+                })
+                .collect()
+        };
+        let pin = |mut x: Vec<f32>| {
+            x[77] = 16.0;
+            x
+        };
+        let (cpu, other) = (pin(noise(1)), pin(noise(2)));
+        let d = diff("prefill", 31, &other, &cpu);
+        assert!(d.kl < TOLERANCE_NATS / 10.0 && d.scaled == d.kl && d.top == (77, 77), "{d:?}");
+        assert!(d.logits > 1.0 && d.ok(), "a pass compared with the CPU as a reply computes: {d:?}");
+        let d = d.against_exact();
+        assert_eq!(d.failed(), Some(Failed::Logits), "{d:?}");
+        assert!(d.apart().contains("of their spread"), "{}", d.apart());
+        // Rounding, and one constant added to every logit (no distribution reads it).
+        let near: Vec<f32> = cpu
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v + 3.0 + if i % 2 == 0 { 0.004 } else { -0.004 })
+            .collect();
+        let d = diff("prefill", 31, &near, &cpu).against_exact();
+        assert!(d.ok() && d.logits < 0.01, "{d:?}");
+        // Logits that are one value up to rounding have no spread to measure against.
+        let flat = vec![2.0f32; 64];
+        let mut dev = flat.clone();
+        dev[3] += 1e-6;
+        let d = diff("prefill", 31, &dev, &flat).against_exact();
+        assert!(d.ok() && d.logits == 0.0, "{d:?}");
+        // Not a number.
+        dev[3] = f32::NAN;
+        assert_eq!(diff("prefill", 31, &dev, &flat).against_exact().failed(), Some(Failed::NotANumber));
     }
 
     /// Logits that have nothing to do with the CPU's, on distributions of every flatness:
