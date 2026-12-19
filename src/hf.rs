@@ -2807,8 +2807,8 @@ mod tests {
     }
 
     /// meta-models/Muse-Glimmer-1.5-30B-GGUF: the model, its DFlash-2 drafter with the same
-    /// quant suffix and the projector at the top level. `:Q4_K` (and no quant: one model) is
-    /// the model, the drafter is the repository's draft, the projector its mmproj file.
+    /// quant suffix and the projector at the top level. `:Q4_K` is the model, the drafter is
+    /// the repository's draft, the projector its mmproj file.
     #[test]
     fn gguf_muse_glimmer() {
         use crate::pixtral::Mmproj;
@@ -2820,7 +2820,7 @@ mod tests {
             "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
         ];
         let list = listing_of(&names);
-        for q in ["Q4_K", "INT4-Q4_K", ""] {
+        for q in ["Q4_K", "INT4-Q4_K", "q4_k"] {
             let (name, parts) = gguf_parts("r/x", q, &list, None).unwrap();
             assert_eq!((name.as_str(), parts.len()), (names[1], 1), "{q:?}");
         }
