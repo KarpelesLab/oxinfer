@@ -498,8 +498,8 @@ fn usage() -> ! {
          \x20                      (llama.cpp mmproj GGUF, path or org/repo/file; default: the checkpoint's,\n\
          \x20                      or the mmproj*.gguf beside a GGUF model, which org/repo:QUANT\n\
          \x20                      fetches with it), or none (nothing fetched)\n\
-         \x20 --lora FILE[:SCALE]  Qwen, Llama, Gemma, Inkling-2: a LoRA adapter applied at run time\n\
-         \x20                      (repeatable; scale 1): a PEFT folder (adapter_config.json +\n\
+         \x20 --lora FILE[:SCALE]  Qwen, Llama, Gemma, Inkling-2, DeepSeek V4 / V4.1: a LoRA adapter\n\
+         \x20                      applied at run time (repeatable; scale 1): a PEFT folder (adapter_config.json +\n\
          \x20                      adapter_model.safetensors, or org/repo holding one) or a llama.cpp\n\
          \x20                      GGUF adapter (for a GGUF base of its architecture; org/repo/file.gguf),\n\
          \x20                      or an abliterated release's edit.safetensors (its file, folder or\n\
@@ -2856,9 +2856,10 @@ fn run(mut args: Args) -> Result<()> {
     ) || model_type.starts_with("minimax")
         || oxinfer::minicpm::is_model_type(&model_type)
         || oxinfer::qwen4exp::is_model_type(&model_type)
-        || oxinfer::inkling::is_model_type(&model_type);
+        || oxinfer::inkling::is_model_type(&model_type)
+        || matches!(model_type.as_str(), "deepseek_v4" | "deepseek_v41");
     if !args.loras.is_empty() && !adaptable {
-        bail!("--lora: LoRA adapters are supported for Qwen, Llama, Gemma and Inkling-2 models, not {model_type}");
+        bail!("--lora: LoRA adapters are supported for Qwen, Llama, Gemma, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}");
     }
     // Only ordinary generation on snapshot-capable families takes the automatic cache
     // path. Diagnostics, specialized commands and explicit opt-outs keep their own runners.
@@ -3978,6 +3979,7 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     args.mmap |= args.stream;
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     let mut model = oxinfer::deepseek4::DeepSeek4Model::load(cfg, &files, args.quant)?;
+    attach_loras(&args, &mut model)?;
     let tok = load_tokenizer(&args.model)?;
     let fmt: &dyn ChatFormat = if model.cfg.v41 {
         &chat::DeepSeek41Chat

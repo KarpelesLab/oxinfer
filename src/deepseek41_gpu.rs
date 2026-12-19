@@ -25,7 +25,7 @@ pub(crate) fn wanted() -> bool {
 /// Whether `m`'s decode steps run on the GPU: [`wanted`], with a Metal device in use (not with
 /// `--device cpu`) and no plan that declined the model.
 pub(crate) fn decodes(m: &DeepSeek4Model) -> bool {
-    wanted() && backend().is_some() && !matches!(m.gpu_plan.get(), Some(None))
+    !m.lora && wanted() && backend().is_some() && !matches!(m.gpu_plan.get(), Some(None))
 }
 
 /// `OXINFER_DS41_CHAIN=0`: greedy decoding one step at a time instead of chained on the device
@@ -166,6 +166,11 @@ fn desc<'m>(m: &'m DeepSeek4Model<'_>) -> Option<md::ModelDesc<'m>> {
 fn plan<'p>(m: &'p DeepSeek4Model<'_>, be: &'static MetalBackend) -> Option<&'p Plan> {
     m.gpu_plan
         .get_or_init(|| {
+            // The plan reads the matrices themselves: it has no LoRA updates.
+            if m.lora {
+                eprintln!("[deepseek v4.1: a LoRA adapter is attached, which the GPU decode plan does not take: decoding on the CPU]");
+                return None;
+            }
             let t = std::time::Instant::now();
             let p = desc(m).and_then(|d| Plan::build(be, &d));
             if std::env::var_os("OXINFER_DEBUG").is_some() || p.is_none() {
@@ -857,6 +862,55 @@ mod tests {
         let got = pass_on(&m, &mut gpu, &[tok], true, None, be).unwrap();
         assert!(rel(&got, &want) < 1e-3);
         eprintln!("worst relative logit difference {worst:.2e}");
+    }
+
+    /// With a LoRA adapter attached the plan, which reads the matrices themselves, declines
+    /// the model: the steps run on the CPU with the adapter's updates, and give the logits of
+    /// the model with the updates merged into its weights.
+    #[test]
+    fn gpu_plan_declines_a_lora() {
+        use crate::lora::{LoraSpec, PeftModule, attach_specs, write_peft};
+        let Some(be) = own_backend() else { return };
+        let dir = crate::testdir::path("ds41-gpu-test-lora");
+        super::super::tests::tiny_checkpoint_with(&dir, over());
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let cfg = super::super::tests::tiny_config(over());
+        let (h, gr) = (cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank);
+        let modules: Vec<PeftModule> = (0..cfg.num_hidden_layers)
+            .map(|l| PeftModule {
+                key: format!("base_model.model.model.layers.{l}.attn.wo_b"),
+                a: (0..gr).map(|i| ((i * 7 + l) % 13) as f32 * 0.05 - 0.3).collect(),
+                b: (0..h).map(|i| ((i * 5 + l) % 11) as f32 * 0.04 - 0.2).collect(),
+            })
+            .collect();
+        let ad = dir.join("adapter");
+        write_peft(&ad, &serde_json::json!({"peft_type": "LORA", "r": 1, "lora_alpha": 1}), 1, &modules).unwrap();
+        let spec = [LoraSpec::new(&ad, 1.0)];
+        let load = || DeepSeek4Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        let base = load();
+        assert!(plan(&base, be).is_some());
+        let mut m = load();
+        attach_specs(&mut m, &spec, &dir, false).unwrap();
+        let mut merged = load();
+        attach_specs(&mut merged, &spec, &dir, true).unwrap();
+        assert!(!decodes(&m) && plan(&m, be).is_none());
+        let (mut s, mut sm, mut sb) = (prefilled(&m), prefilled(&merged), prefilled(&base));
+        assert!(
+            pass_on(&m, &mut s, &[5], false, None, be).is_none(),
+            "a GPU step without the adapter's updates"
+        );
+        let got = m.forward(&mut s, &[5]);
+        let want = merged.forward(&mut sm, &[5]);
+        let plain = base.forward(&mut sb, &[5]);
+        let d = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let top = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(
+            d(&got, &want) < 2e-2 * top,
+            "{} from the merged model (logits up to {top})",
+            d(&got, &want)
+        );
+        assert!(d(&plain, &want) > 10.0 * d(&got, &want), "the adapter hardly moves the logits");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Letting go of the wrapped experts (what a bulk prefill pass of a streamed model does

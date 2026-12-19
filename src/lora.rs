@@ -41,6 +41,15 @@
 //! at load, like any module that finds no layer): separate stacked `gate_proj` / `up_proj`
 //! parameters (their two wrappers have the same shape, and the keys do not say which is which),
 //! and both layouts on the same expert weight.
+//!
+//! DeepSeek V4 / V4.1 ([`crate::deepseek4`]) take updates on the attention's projections
+//! (`attn.wq_a`, `wq_b`, `wkv`, `wo_b`, and the grouped `wo_a`, whose update is split by the
+//! groups' output rows: `LoraAdapter::attach_row_parts`), the compressors and indexers, V4.1's
+//! engram projection (`engram.wkv`), the shared expert, each routed expert
+//! (`ffn.experts.E.gate_proj` / `up_proj` / `down_proj`), the embedding and the head. The CUDA
+//! paths compute the base products and the host adds the updates; the Metal decode plan of
+//! V4.1, which reads the matrices themselves, declines an adapted model (it then decodes on
+//! the CPU).
 
 use crate::kernels::dot;
 use crate::pool;
@@ -1288,6 +1297,32 @@ impl LoraAdapter {
         Ok(())
     }
 
+    /// [`LoraAdapter::attach`] for a matrix the model holds as `lins.len()` blocks of `n_out`
+    /// rows, each a layer of its own over its own input of `n_in` (DeepSeek V4's grouped output
+    /// projection, `attn.wo_a`: `[groups * o_lora, heads * head_dim / groups]`, group `g` reading
+    /// its slice of the heads): block `g` gets the pair's `A` and rows `g * n_out ..` of its `B`.
+    pub(crate) fn attach_row_parts(&mut self, lins: &mut [crate::model::Lin], name: &str, n_out: usize, n_in: usize) -> Result<()> {
+        let Some(p) = self.take_pair(name, lins.len() * n_out, n_in)? else {
+            return Ok(());
+        };
+        let r = p.r;
+        for (g, lin) in lins.iter_mut().enumerate() {
+            let part = Pair {
+                a: p.a.clone(),
+                b: p.b[g * n_out * r..(g + 1) * n_out * r].to_vec(),
+                r,
+                n_in,
+                n_out,
+            }
+            .pruned();
+            if part.r > 0 {
+                let d = self.delta(part, None, None);
+                self.put(lin, d)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The pair of module `name`, checked against a layer of `n_out x n_in`.
     fn take_pair(&mut self, name: &str, n_out: usize, n_in: usize) -> Result<Option<Pair>> {
         let Some(p) = self.modules.remove(name) else {
@@ -1526,7 +1561,8 @@ impl LoraAdapter {
 
 /// A language model that runtime LoRA adapters attach to (by Hugging Face module name, see the
 /// module docs): Qwen / Llama ([`crate::qwen::QwenModel`]), Gemma ([`crate::model::Model`]),
-/// Inkling-2 ([`crate::inkling::Inkling2Model`]).
+/// Inkling-2 ([`crate::inkling::Inkling2Model`]), DeepSeek V4 / V4.1
+/// ([`crate::deepseek4::DeepSeek4Model`]).
 pub trait Adaptable {
     /// Attaches the modules of `ad` to the layers they target and returns how many were attached
     /// (errors when one matches no layer or has another shape).
@@ -1548,6 +1584,12 @@ impl Adaptable for crate::model::Model<'_> {
 impl Adaptable for crate::inkling::Inkling2Model<'_> {
     fn attach_lora(&mut self, ad: &mut LoraAdapter) -> Result<usize> {
         crate::inkling::Inkling2Model::attach_lora(self, ad)
+    }
+}
+
+impl Adaptable for crate::deepseek4::DeepSeek4Model<'_> {
+    fn attach_lora(&mut self, ad: &mut LoraAdapter) -> Result<usize> {
+        crate::deepseek4::DeepSeek4Model::attach_lora(self, ad)
     }
 }
 

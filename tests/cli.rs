@@ -158,6 +158,61 @@ fn persistence_preserves_inputs() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// `--lora` on a DeepSeek V4.1 GGUF file (the tiny model, an adapter in the layout of AtomicChat's
+/// "Uncensored" one: `attn_output_b`, `ffn_down_shexp`, every expert of `ffn_down_exps`,
+/// `engram_kv`): the adapter is attached and reported, at scale 0 the reply is the base model's,
+/// merged (`--lora-merge`) it is the runtime adapter's; an adapter of another architecture is
+/// refused.
+#[test]
+fn deepseek41_gguf_takes_a_lora() {
+    use oxinfer::deepseek4::tiny;
+    let dir = temp("ds41-gguf-lora");
+    tiny::write_chat(&dir.join("ckpt"), true, serde_json::json!({})).unwrap();
+    let eos = format!("{{\"eos_token_id\": {}}}", tiny::SPECIAL_BASE + 1);
+    fs::write(dir.join("ckpt/generation_config.json"), eos).unwrap();
+    fs::create_dir_all(dir.join("gguf")).unwrap();
+    let model = dir.join("gguf/Tiny-V41-F32.gguf");
+    tiny::write_gguf(&dir.join("ckpt"), &model).unwrap();
+    let updates = tiny::write_lora(&model, &dir.join("Tiny-LoRA.gguf"), "deepseek41").unwrap();
+    tiny::write_lora(&model, &dir.join("Other-LoRA.gguf"), "deepseek4").unwrap();
+    let ask = |options: &[&str], ok: bool| -> String {
+        let mut args = vec![
+            "--model",
+            "gguf/Tiny-V41-F32.gguf",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--show-tokens",
+            "--max-tokens",
+            "12",
+            "--no-system",
+            "--prompt-cache",
+            "none",
+            "-p",
+            "What is it?",
+        ];
+        args.extend_from_slice(options);
+        run(&dir, &args, ok)
+    };
+    let reply = |log: &str| -> String {
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("[output ids"))
+            .unwrap_or_else(|| panic!("no output ids in {log}"));
+        line.to_string()
+    };
+    let base = reply(&ask(&[], true));
+    let log = ask(&["--lora", "Tiny-LoRA.gguf:2"], true);
+    assert!(log.contains("[LoRA ") && log.contains(&format!("{updates} ")), "{log}");
+    let adapted = reply(&log);
+    assert_ne!(adapted, base, "the adapter changes nothing");
+    assert_eq!(reply(&ask(&["--lora", "Tiny-LoRA.gguf:0"], true)), base);
+    assert_eq!(reply(&ask(&["--lora", "Tiny-LoRA.gguf:2", "--lora-merge"], true)), adapted);
+    let log = ask(&["--lora", "Other-LoRA.gguf"], false);
+    assert!(log.contains("deepseek4"), "{log}");
+}
+
 /// DeepSeek V4.1 from a GGUF file with its tokenizer and the projector file beside it, with a
 /// picture: the prompt is the template's tokens around the picture's span (17 positions of the
 /// placeholder for 24 x 16 pixels), a blank line and the text, through the plain decoding loop

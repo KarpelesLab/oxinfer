@@ -885,6 +885,53 @@ pub fn write_mla_draft_stub(path: &Path, hidden: usize) -> Result<()> {
     std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }
 
+/// Writes a llama.cpp LoRA adapter for the GGUF file `model` ([`write_gguf`]) in the layout of
+/// AtomicChat's DeepSeek V4.1 "Uncensored" adapter: rank 1 on every layer's `attn_output_b`,
+/// `ffn_down_shexp` and the stack `ffn_down_exps` (a pair an expert) and on the engram layers'
+/// `engram_kv`, the alpha spelled `adapter.lora_alpha` (a key llama.cpp does not read); and a
+/// pair on the token embedding, which that adapter does not have. `arch` is the header's
+/// `general.architecture` (`deepseek41` for one the model takes). Returns the number of updates
+/// (the stacks counted an expert).
+pub fn write_lora(model: &Path, path: &Path, arch: &'static str) -> Result<usize> {
+    let c = DeepSeek4Config::load(model)?;
+    let mut seed = 5u64;
+    let mut rnd = |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let (h, mi, ne) = (c.hidden_size, c.moe_intermediate_size, c.n_routed_experts);
+    let (gr, n) = (c.o_groups * c.o_lora_rank, c.hc_mult);
+    let cols = (c.engram_max_ngram_size - 1) * c.engram_n_heads * c.engram_head_dim;
+    // ([`gguf_bytes`] takes a tensor's dimensions reversed: `lora_a` `[r, n_in]`, `lora_b`
+    // `[n_out, r]`, a stack with the experts first.)
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut pair = |name: String, a: Vec<usize>, b: Vec<usize>| {
+        tensors.push((format!("{name}.weight.lora_a"), a.clone(), rnd(a.iter().product(), 0.5)));
+        tensors.push((format!("{name}.weight.lora_b"), b.clone(), rnd(b.iter().product(), 0.3)));
+    };
+    for l in 0..c.num_hidden_layers {
+        pair(format!("blk.{l}.attn_output_b"), vec![1, gr], vec![h, 1]);
+        pair(format!("blk.{l}.ffn_down_shexp"), vec![1, mi], vec![h, 1]);
+        pair(format!("blk.{l}.ffn_down_exps"), vec![ne, 1, mi], vec![ne, h, 1]);
+        if c.engram_layer_ids.contains(&l) {
+            pair(format!("blk.{l}.engram_kv"), vec![1, cols], vec![(n + 1) * h, 1]);
+        }
+    }
+    pair("token_embd".into(), vec![c.vocab_size, 1], vec![h, 1]);
+    let meta = [
+        ("general.architecture", Meta::Str(arch)),
+        ("general.type", Meta::Str("adapter")),
+        ("adapter.type", Meta::Str("lora")),
+        ("adapter.lora_alpha", Meta::F32(1.0)),
+    ];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())?;
+    Ok(c.num_hidden_layers * (2 + ne) + c.engram_layer_ids.len() + 1)
+}
+
 /// A GGUF metadata value of [`write_draft`].
 pub(crate) enum Meta {
     U32(u32),

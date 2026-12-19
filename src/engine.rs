@@ -2892,10 +2892,10 @@ impl Engine {
         if !opts.loras.is_empty()
             && !matches!(
                 family,
-                Family::Gemma4 | Family::Gemma3 | Family::Qwen | Family::Llama | Family::Inkling2
+                Family::Gemma4 | Family::Gemma3 | Family::Qwen | Family::Llama | Family::Inkling2 | Family::DeepSeek4
             )
         {
-            bail!("LoRA adapters (lora) are supported for Qwen, Llama, Gemma and Inkling-2 models, not {model_type}");
+            bail!("LoRA adapters (lora) are supported for Qwen, Llama, Gemma, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}");
         }
         let lora_specs = opts
             .loras
@@ -3320,6 +3320,7 @@ impl Engine {
                 }
                 decision = None;
                 let mut model = DeepSeek4Model::load(config::DeepSeek4Config::load(&dir)?, files, opts.quant)?;
+                loras = crate::lora::attach_specs(&mut model, &lora_specs, &dir, opts.lora_merge)?;
                 if let Some(so) = stream.clone() {
                     streamer = Some(crate::stream::attach_deepseek4(&mut model, files, so)?);
                 }

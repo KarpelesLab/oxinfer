@@ -45,7 +45,7 @@ adapter.
 |---|---|
 | CLI | `--lora FILE[:SCALE]` (repeatable), `--lora-merge`; also with `--prompt-cache` / sessions and `--decide` |
 | Library | `EngineOptions::loras` (`Vec<oxinfer::lora::LoraSpec>`) and `lora_merge`, or `opts.set("lora", "FILE[:SCALE]")` once per adapter (`none` clears the list, a JSON array of specs adds them all) and `opts.set("lora_merge", "1")`; `Engine::loras()` lists the attached adapters (`oxinfer::lora::Attached`: path, format, rank, alpha, updates, merged count, bytes), `Engine::set_lora_strength(i, s)` changes a strength (0: off) and starts the conversation again |
-| Lower level | `oxinfer::lora::attach_specs(&mut model, &specs, model_path, merge)` on a `QwenModel`, Gemma `Model` or `Inkling2Model` (the `Adaptable` trait); `LoraAdapter::open` / `load` / `load_gguf` |
+| Lower level | `oxinfer::lora::attach_specs(&mut model, &specs, model_path, merge)` on a `QwenModel`, Gemma `Model`, `Inkling2Model` or `DeepSeek4Model` (the `Adaptable` trait); `LoraAdapter::open` / `load` / `load_gguf` |
 | C API | `lora=FILE[:SCALE]` lines (repeatable) and `lora_merge=1` in the options of `oxi_engine_load`; `oxi_engine_loras_json`, `oxi_engine_set_lora_strength(engine, index, strength)` |
 | Server, per request | `MODEL@PROFILE` runs with the profile's adapter ([learning from outcomes](learning.md)) |
 | Training | `oxinfer lora-train --model M --profile DIR` writes a PEFT folder [trained from episodes and outcomes](learning.md#training-a-lora-from-episodes). The CPU supports dense Qwen3, Llama 3, dense Qwen3.5 / 3.6 / 3.8 and Inkling-2. [`--device cuda`](learning.md#on-cuda) supports the dense Qwen and Llama models listed here, excluding Qwen3.5 GGUF files. |
@@ -206,6 +206,28 @@ switched on runs on the CPU (within the test's bound, 2e-3, of the CPU-only mode
 requests without it stay on the device with the base model's bits, and the warning is recorded.
 Real weights, and the speeds: [inkling.md](inkling.md#with-lora-adapters).
 
+DeepSeek V4 / V4.1 have no side paths on a device. With CUDA the device computes the base
+products it computes without an adapter (a prompt's dense products; routed experts with an
+update stay on the host, as on the other MoE families' host path) and the host
+adds each update after its product; decode steps run on the CPU with either device anyway. The
+Metal decode plan of V4.1 reads the matrices themselves, so it declines a model with a runtime
+update attached, at any strength, and says so once (`[deepseek v4.1: a LoRA adapter is attached, which
+the GPU decode plan does not take: decoding on the CPU]`): the steps then run on the CPU with
+the updates. `--lora-merge` keeps the Metal plan when every update merges (the merged weights are ordinary
+weights; the embedding's update never merges), at
+the cost of the merge: a merged tensor is requantized in its own type and held in memory, which
+for the routed experts of a streamed checkpoint means the whole stack of every adapted layer.
+Adapters attached to a loaded model (the server's pool) are not taken by this family. ERNIE 5.5,
+which shares the code path, refuses adapters. Checked on tiny models:
+`deepseek4::tests::lora_runtime_updates_match_merged_weights` (V4 and V4.1, a rank-2 PEFT
+adapter on every adaptable module: runtime against merged for a 70-token prompt in passes of
+70, 7 and 1 and four steps; strength 0 is the base model bit for bit; a router module is an
+error), `deepseek4::tests::gguf_lora_on_a_v41_gguf` (a GGUF adapter in AtomicChat's layout on a
+V4.1 GGUF), `tests/cuda_deepseek_lora.rs` (the same on a CUDA device: 7.0e-2 from the merged
+model on logits up to 12.5 that the adapter moves by 15, the same figure in passes of 70, 7 and
+1, which is the merge's rounding to bf16) and `deepseek41::gpu::tests::gpu_plan_declines_a_lora`
+(Metal).
+
 ## Families and what is adapted
 
 | Family | Layers | Experts | Embedding | Head |
@@ -213,12 +235,13 @@ Real weights, and the speeds: [inkling.md](inkling.md#with-lora-adapters).
 | Qwen3 / 3.5 / 3.6 / 3.8 (dense and MoE), Qwen2 / 2.5-VL, Llama 3, Granite 4, MiniMax, LFM3 (the Qwen code path) | attention `q/k/v/o_proj`, Gated DeltaNet `in_proj_qkv/z/a/b`, `out_proj`, MLP and shared-expert `gate/up/down_proj`; the Qwen3.5 / 3.8 MTP layer (`mtp.fc`, its attention, MLP or experts) | routed experts, per expert | yes | `lm_head` (untied) |
 | Gemma 4 / 3 | attention and MLP projections | 26B-A4B routed experts | yes (before the `sqrt(hidden)` scale, as in llama.cpp) | `lm_head` |
 | Inkling-2 (`inkling2`, `inkling2_loop`) | `wq_du`, `wk_dv`, `wv_dv`, `wr_du`, `gate_attn`, `attn_sink_proj`, `wo_ud`, the dynamic convolutions' `weight_proj`, the loop gates' `controllers.*` | routed experts (`gate_up_proj`, `down_proj`; interleaved `w13` rows of the release are handled) | yes (before the embedding norm) | `unembed` (as `lm_head`) |
+| DeepSeek V4 / V4.1 (`deepseek_v4`, `deepseek_v41`; GGUF `deepseek4`, `deepseek41`) | attention `wq_a`, `wq_b`, `wkv`, `wo_a` (grouped: the update is split by the groups' rows), `wo_b`; the compressors' `wkv` / `wgate`; the indexers' `wq_b`, `weights_proj`, `wk` or `compressor.*`; V4.1's `engram.wkv`; the shared expert's `gate/up/down_proj` | routed experts, per expert (`ffn.experts.E.gate_proj`, `up_proj`, `down_proj`; GGUF stacks `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`) | yes | `lm_head` |
 
 MTP-layer modules (PEFT `mtp.fc`, `mtp.layers.0.*`; GGUF `blk.N.nextn.eh_proj` and the tensors of
 the blocks past the main layers) wait in the model until its MTP layer loads (`load_mtp`, when MTP
 drafting is on) and are attached there: they change the drafts, not the verified text. Without the
 MTP layer they are not used. Qwen4-Exp (Qwen3.8-Flash-Next) MTP layers refuse them, as do the
-other families. Other families (Mistral Large 4, DeepSeek V4, GLM-5.3, Kimi, LongCat, Nemotron,
+other families. Other families (Mistral Large 4, GLM-5.3, Kimi, LongCat, Nemotron, ERNIE 5.5,
 Core ML models) refuse `lora` with an error. An adapter module that matches no layer, or a layer of another shape,
 is an error at load: nothing is skipped silently. A looped Inkling layer is adapted once, so its
 update applies in every pass, as with the weights it updates (llama.cpp shares them the same way).
@@ -440,3 +463,37 @@ Unit tests: `moe::tests::expert_lora_matches_merged_weights` checks expert updat
 weights merged in f64 for the three expert layouts: PEFT stacked, PEFT per expert, and the
 per-expert fused `gate_up_proj` of GGUF stacks. It covers fused and split storage, and decode,
 short passes and grouped prefill. `lora::tests` checks the low-rank product and the name mapping.
+
+**(f) DeepSeek V4.1: AtomicChat's adapter against its baked release, by range reads.**
+`AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` is
+`AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` with
+`lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf` merged at scale 2 into 82 Q5_K tensors (40
+`attn_output_b`, 40 `ffn_down_shexp`, the two `engram_kv`); the adapter also holds pairs for
+the 40 `ffn_down_exps` stacks (384 experts each), which the release leaves unmerged. The base
+is 138 GB of backbone and was not downloaded: the check reads the same rows of both
+repositories and the adapter's pairs over HTTP ranges (256 rows a tensor, an independent
+decoder written from `ggml-quants.c`). A Q5_K block stores each weight as a code on a grid
+given by its sub-block's scale and minimum, and the quantizer's last step takes the nearest
+code; so if the baked rows are `base + s B A` requantized, the baked codes are the nearest
+codes of `base + s B A` on the baked file's own grid:
+
+| Tensor (rows) | codes equal at s = 0 | 1 | 1.5 | **2** | 2.5 | 3 |
+|---|---|---|---|---|---|---|
+| `blk.0.attn_output_b` (0-255) | 93.75% | 96.55% | 98.20% | **100.00%** | 97.86% | 95.25% |
+| `blk.39.attn_output_b` (4000-4255) | 92.70% | 95.99% | 97.90% | **100.00%** | 97.54% | 94.58% |
+| `blk.27.ffn_down_shexp` (2000-2255) | 92.15% | 95.52% | 97.70% | **100.00%** | 97.46% | 94.43% |
+| `blk.1.engram_kv` (25000-25255) | 93.47% | 96.43% | 98.16% | **100.00%** | 97.90% | 95.36% |
+
+Every code of the 256 x 8192, 2304 or 6144 weights matches at scale 2 and at no other, which
+fixes the pairs' layout, the orientation of `A` and `B` and the scale: `--lora FILE:2` on the
+base repository is the release's merge before its rounding. (The update is small against that
+rounding: its RMS is 4.6e-4 to 6.3e-4 where the grid's rounding error is 5.8e-4 to 8.9e-4, so
+the baked rows are 3.8e-4 to 5.9e-4 RMS from `base + 2 B A`, 2.5% of the weights' RMS, and a
+least-squares fit of the scale on the dequantized difference gives 1.53 to 1.70, not 2.) The
+adapter's `engram_kv` pair is zero on the first 20,480 of the 25,600 output rows, and those rows
+are byte-identical in the two repositories, as are the routed experts and the other tensors
+sampled (`ffn_down_exps` of layers 0 and 39, `ffn_gate_shexp`, `attn_output_a`). The adapter
+writes its alpha as `adapter.lora_alpha`, like the Inkling-2 one, so both engines run it at
+`alpha / r = 1` times the given scale. Not run: the base repository with the adapter
+attached, on the weights (the tiny-model tests above cover the code path; this check covers
+the real file's layout and scale).

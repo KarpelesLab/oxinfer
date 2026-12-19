@@ -87,6 +87,38 @@ impl<'a> Layer41<'a> {
     pub(super) fn comp(&self) -> Option<&Comp41<'a>> {
         self.comp.as_ref()
     }
+    /// Attaches the modules of `ad` for this layer's parts (`layers.{l}.attn.compressor.*`,
+    /// `.attn.indexer.*`, `.engram.wkv`; see [`DeepSeek4Model::attach_lora`]).
+    pub(super) fn attach_lora(&mut self, ad: &mut crate::lora::LoraAdapter, c: &DeepSeek4Config, l: usize) -> Result<()> {
+        let (h, hd, ql, n) = (c.hidden_size, c.head_dim, c.q_lora_rank, c.hc_mult);
+        let ap = format!("layers.{l}.attn.");
+        if let Some(cp) = &mut self.comp {
+            ad.attach(&mut cp.wkv, &format!("{ap}compressor.wkv"), hd, h, None, None)?;
+            if let Some(g) = &mut cp.wgate {
+                ad.attach(g, &format!("{ap}compressor.wgate"), hd, h, None, None)?;
+            }
+        }
+        if let Some(ix) = &mut self.idx {
+            let (ni, di) = (c.index_n_heads, c.index_head_dim);
+            ad.attach(&mut ix.wq, &format!("{ap}indexer.wq_b"), ni * di, ql, None, None)?;
+            ad.attach(&mut ix.proj, &format!("{ap}indexer.weights_proj"), ni, h, None, None)?;
+            if let Some(wk) = &mut ix.wk {
+                ad.attach(wk, &format!("{ap}indexer.wk"), di, hd, None, None)?;
+            }
+        }
+        if let Some(e) = &mut self.engram {
+            let cols = (c.engram_max_ngram_size - 1) * c.engram_n_heads;
+            ad.attach(
+                &mut e.wkv,
+                &format!("layers.{l}.engram.wkv"),
+                (n + 1) * h,
+                cols * c.engram_head_dim,
+                None,
+                None,
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn lins(&self) -> Vec<&Lin<'a>> {
         let mut v = Vec::new();
         if let Some(cp) = &self.comp {

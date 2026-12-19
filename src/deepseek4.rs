@@ -665,6 +665,10 @@ pub struct DeepSeek4Model<'a> {
         allow(dead_code)
     )]
     gpu_plan: std::sync::OnceLock<Option<Box<dyn std::any::Any + Send + Sync>>>,
+    /// A LoRA adapter is attached ([`Self::attach_lora`]) with updates that were not merged
+    /// into the weights, switched on or not: the decode plan, which reads the matrices
+    /// themselves, is not built, and the steps run on the CPU.
+    pub(crate) lora: bool,
     /// The int8 planes the CPU's decode kernels round activations to (passes of up to
     /// [`crate::kernels::decode_max_tokens`] tokens over quantized matrices), and those of the
     /// output head's input: [`default_act_planes`] at load.
@@ -1144,6 +1148,7 @@ impl<'a> DeepSeek4Model<'a> {
             ern,
             stream: None,
             gpu_plan: Default::default(),
+            lora: false,
             act_planes: default_act_planes(),
             exact_prefill: default_exact_prefill(),
         };
@@ -1198,6 +1203,79 @@ impl<'a> DeepSeek4Model<'a> {
             exact_to: 0,
             checkpoints: Vec::new(),
         }
+    }
+
+    /// Attaches the modules of a runtime LoRA adapter (see `crate::lora`), named as the
+    /// checkpoint names its tensors (a llama.cpp adapter's `blk.N.attn_output_b.weight.lora_a`
+    /// is `layers.N.attn.wo_b`): the attention's `wq_a`, `wq_b`, `wkv`, `wo_a` (its groups
+    /// share the pair's `A`) and `wo_b`, the compressors' and indexers' projections, V4.1's
+    /// engram projection (`engram.wkv`), the shared expert (`ffn.shared_experts.*_proj`), the
+    /// routed experts per expert (`ffn.experts`), the output head (`lm_head`) and the token
+    /// embedding. The routers (`ffn.gate`), the hyper-connection mixers and the engram tables
+    /// take none: a module for one of them is an error, as any module that finds no layer.
+    ///
+    /// Every update is applied on the CPU after its matrix's product, wherever that product
+    /// ran. An adapted model's routed experts stay on the CPU in a prompt pass
+    /// (`moe::Experts::device_copies_from`), and its decode steps do too: the Metal decode
+    /// plan is not built for a model with runtime updates, whatever the adapter's strength.
+    pub fn attach_lora(&mut self, ad: &mut crate::lora::LoraAdapter) -> Result<usize> {
+        if self.ern.is_some() {
+            bail!("LoRA adapters are not supported for ERNIE 5.5");
+        }
+        self.gpu_plan = Default::default();
+        let merged = ad.merged();
+        let c = self.cfg.clone();
+        let (h, v, nh, hd, ql) = (c.hidden_size, c.vocab_size, c.num_attention_heads, c.head_dim, c.q_lora_rank);
+        let (g, r) = (c.o_groups, c.o_lora_rank);
+        if let Some(d) = ad.take_embed(v, h)? {
+            self.embed.add_lora(d);
+        }
+        for (l, layer) in self.layers.iter_mut().enumerate() {
+            let p = format!("layers.{l}.");
+            ad.attach_experts(&mut layer.moe.experts, &format!("{p}ffn.experts"), h)?;
+            let s = &mut layer.moe.shared;
+            let mi = s.inter;
+            for (lin, name, n_out, n_in) in [
+                (&mut s.gate, "gate_proj", mi, h),
+                (&mut s.up, "up_proj", mi, h),
+                (&mut s.down, "down_proj", h, mi),
+            ] {
+                ad.attach(lin, &format!("{p}ffn.shared_experts.{name}"), n_out, n_in, None, None)?;
+            }
+            let a = &mut layer.attn;
+            for (lin, name, n_out, n_in) in [
+                (&mut a.wq_a, "wq_a", ql, h),
+                (&mut a.wq_b, "wq_b", nh * hd, ql),
+                (&mut a.wkv, "wkv", hd, h),
+                (&mut a.wo_b, "wo_b", h, g * r),
+            ] {
+                ad.attach(lin, &format!("{p}attn.{name}"), n_out, n_in, None, None)?;
+            }
+            ad.attach_row_parts(&mut a.wo_a, &format!("{p}attn.wo_a"), r, nh * hd / g)?;
+            // (V4's own compressors and indexers; V4.1's are in `x41`.)
+            let comp = |ad: &mut crate::lora::LoraAdapter, cp: &mut Compressor, q: &str| -> Result<()> {
+                let w = cp.width();
+                ad.attach(&mut cp.wkv, &format!("{q}wkv"), w, h, None, None)?;
+                ad.attach(&mut cp.wgate, &format!("{q}wgate"), w, h, None, None)
+            };
+            if let Some(cp) = &mut a.comp {
+                comp(ad, cp, &format!("{p}attn.compressor."))?;
+            }
+            if let Some(ix) = &mut a.indexer {
+                let (ni, di) = (c.index_n_heads, c.index_head_dim);
+                ad.attach(&mut ix.wq, &format!("{p}attn.indexer.wq_b"), ni * di, ql, None, None)?;
+                ad.attach(&mut ix.proj, &format!("{p}attn.indexer.weights_proj"), ni, h, None, None)?;
+                comp(ad, &mut ix.comp, &format!("{p}attn.indexer.compressor."))?;
+            }
+        }
+        for (l, x) in self.x41.iter_mut().enumerate() {
+            x.attach_lora(ad, &c, l)?;
+        }
+        ad.attach(&mut self.head, "lm_head", v, h, None, None)?;
+        let n = ad.finish()?;
+        // (Updates merged into the weights are weights: only runtime ones keep the plan away.)
+        self.lora |= n > ad.merged() - merged;
+        Ok(n)
     }
 
     fn attn_lins<'s>(&'s self, a: &'s Attn<'a>) -> Vec<&'s Lin<'a>> {
@@ -1732,7 +1810,13 @@ fn grouped_out(c: &DeepSeek4Config, a: &Attn, att: &[f32], t: usize, gate: Optio
             xg[(gi * t + ti) * gd..(gi * t + ti + 1) * gd].copy_from_slice(&att[ti * nh * hd + gi * gd..ti * nh * hd + (gi + 1) * gd]);
         }
     }
-    let yg = crate::mistral4::per_head(&a.wo_a, &xg, t, gd, r);
+    let mut yg = crate::mistral4::per_head(&a.wo_a, &xg, t, gd, r);
+    // (The grouped GEMM is the base product: a group's LoRA update is added here.)
+    for (gi, w) in a.wo_a.iter().enumerate() {
+        if let Some(d) = w.active_lora() {
+            d.apply(&xg[gi * t * gd..(gi + 1) * t * gd], t, &mut yg[gi * t * r..(gi + 1) * t * r]);
+        }
+    }
     let mut y = vec![0f32; t * g * r];
     for ti in 0..t {
         for gi in 0..g {
@@ -3115,6 +3199,232 @@ mod tests {
             assert!((row - 1.0).abs() < 1e-3 && (col - 1.0).abs() < 1e-5, "{row} {col}");
         }
         assert!(pre.iter().all(|&p| p > 0.0 && p < 1.01) && post.iter().all(|&p| p > 0.0 && p < 2.0));
+    }
+
+    /// The adaptable modules of a model of `c` and their shapes: (`layers.N. ...` or `lm_head`,
+    /// rows, columns), the routed experts one module an expert.
+    fn lora_modules(c: &DeepSeek4Config) -> Vec<(String, usize, usize)> {
+        let (h, nh, hd, ql) = (c.hidden_size, c.num_attention_heads, c.head_dim, c.q_lora_rank);
+        let (g, r, mi) = (c.o_groups, c.o_lora_rank, c.moe_intermediate_size);
+        let (ni, di) = (c.index_n_heads, c.index_head_dim);
+        let mut v = vec![("lm_head".to_string(), c.vocab_size, h)];
+        for l in 0..c.num_hidden_layers {
+            let ratio = c.ratio(l);
+            let mut add = |n: &str, n_out: usize, n_in: usize| v.push((format!("layers.{l}.{n}"), n_out, n_in));
+            add("attn.wq_a", ql, h);
+            add("attn.wq_b", nh * hd, ql);
+            add("attn.wkv", hd, h);
+            add("attn.wo_a", g * r, nh * hd / g);
+            add("attn.wo_b", h, g * r);
+            if c.v41 {
+                let is_kv = ratio > 0 && c.kv_source_layer_ids.contains(&l);
+                if is_kv {
+                    add("attn.compressor.wkv", hd, h);
+                    if ratio > 1 {
+                        add("attn.compressor.wgate", hd, h);
+                    }
+                }
+                if ratio > 0 && c.index_source_layer_ids.contains(&l) {
+                    add("attn.indexer.wq_b", ni * di, ql);
+                    add("attn.indexer.weights_proj", ni, h);
+                    if is_kv {
+                        add("attn.indexer.wk", di, hd);
+                    }
+                }
+                if c.engram_layer_ids.contains(&l) {
+                    let cols = (c.engram_max_ngram_size - 1) * c.engram_n_heads;
+                    add("engram.wkv", (c.hc_mult + 1) * h, cols * c.engram_head_dim);
+                }
+            } else if ratio > 0 {
+                let coff = if ratio == 4 { 2 } else { 1 };
+                add("attn.compressor.wkv", coff * hd, h);
+                add("attn.compressor.wgate", coff * hd, h);
+                if ratio == 4 {
+                    add("attn.indexer.wq_b", ni * di, ql);
+                    add("attn.indexer.weights_proj", ni, h);
+                    add("attn.indexer.compressor.wkv", coff * di, h);
+                    add("attn.indexer.compressor.wgate", coff * di, h);
+                }
+            }
+            for (n, n_out, n_in) in [("gate_proj", mi, h), ("up_proj", mi, h), ("down_proj", h, mi)] {
+                add(&format!("ffn.shared_experts.{n}"), n_out, n_in);
+                for e in 0..c.n_routed_experts {
+                    add(&format!("ffn.experts.{e}.{n}"), n_out, n_in);
+                }
+            }
+        }
+        v
+    }
+
+    /// The logits after a 70-token prompt read in passes of `chunk` and after four more tokens.
+    fn prompt_and_steps(m: &DeepSeek4Model, chunk: usize) -> Vec<f32> {
+        let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size);
+        let ids: Vec<u32> = (0..70).map(|i| (i * 7 + 3) % v as u32).collect();
+        let mut sess = m.new_session();
+        let hs = crate::generate::prefill(m, &mut sess, &ids, chunk, &[]);
+        let mut out = m.logits(&hs[hs.len() - h..], 1);
+        for t in [5u32, 17, 2, 9] {
+            out.extend(m.forward(&mut sess, &[t]));
+        }
+        out
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// A PEFT adapter of rank 2 on every adaptable module of the tiny V4 and V4.1 models (the
+    /// attention's five projections with the grouped `wo_a`, the compressors, the indexers,
+    /// V4.1's engram projection, the shared expert, each routed expert, the head): the model
+    /// with the runtime updates gives the logits of the model with the same updates merged
+    /// into its weights, for a prompt in one pass (the grouped GEMMs), in passes of 7 and of 1
+    /// (the decode kernels) and for the steps after it; at strength 0 it is the base model,
+    /// bit for bit; a module for a part that takes none (a router) is an error.
+    #[test]
+    fn lora_runtime_updates_match_merged_weights() {
+        use crate::lora::{LoraSpec, PeftModule, attach_specs, write_peft};
+        for v41 in [false, true] {
+            let dir = crate::testdir::path(&format!("ds4-lora-{v41}"));
+            let cfg = if v41 {
+                tiny::write_v41(&dir, serde_json::json!({})).unwrap()
+            } else {
+                tiny::write_v4(&dir, serde_json::json!({})).unwrap()
+            };
+            let files = ModelFiles::open(&dir, true).unwrap();
+            let load = || DeepSeek4Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+            let mut seed = 77u64;
+            let mut rnd = |n: usize, amp: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+                    })
+                    .collect()
+            };
+            let rank = 2;
+            let modules = lora_modules(&cfg);
+            let peft: Vec<PeftModule> = modules
+                .iter()
+                .map(|(name, n_out, n_in)| PeftModule {
+                    key: if name == "lm_head" {
+                        "base_model.model.lm_head".to_string()
+                    } else {
+                        format!("base_model.model.model.{name}")
+                    },
+                    a: rnd(rank * n_in, 0.5),
+                    b: rnd(n_out * rank, 0.3),
+                })
+                .collect();
+            let ad = dir.join("adapter");
+            let conf = serde_json::json!({"peft_type": "LORA", "r": rank, "lora_alpha": rank});
+            write_peft(&ad, &conf, rank, &peft).unwrap();
+            let spec = |scale: f32| [LoraSpec::new(&ad, scale)];
+            let base = load();
+            let mut run = load();
+            let at = attach_specs(&mut run, &spec(1.0), &dir, false).unwrap();
+            // (The grouped `wo_a` counts once a group.)
+            assert_eq!(
+                at[0].modules,
+                modules.len() + cfg.num_hidden_layers * (cfg.o_groups - 1),
+                "v41 {v41}"
+            );
+            assert_eq!(at[0].merged, 0);
+            assert!(run.lora && !base.lora);
+            let mut merged = load();
+            let am = attach_specs(&mut merged, &spec(1.0), &dir, true).unwrap();
+            assert_eq!(am[0].merged, am[0].modules, "v41 {v41}: every update merges into a float weight");
+            assert!(!merged.lora, "merged updates are weights");
+            let want = prompt_and_steps(&merged, 70);
+            let plain = prompt_and_steps(&base, 70);
+            let scale = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+            // (The merged weights are rounded to bf16 again.)
+            let tol = 2e-2 * scale;
+            assert!(
+                max_diff(&want, &plain) > 10.0 * tol,
+                "v41 {v41}: the adapter hardly moves the logits"
+            );
+            for chunk in [70, 7, 1] {
+                let d = max_diff(&prompt_and_steps(&run, chunk), &want);
+                assert!(
+                    d <= tol,
+                    "v41 {v41}, passes of {chunk}: {d} from the merged model (logits up to {scale})"
+                );
+            }
+            at[0].set_strength(0.0).unwrap();
+            for chunk in [70, 7] {
+                assert_eq!(
+                    bits(&prompt_and_steps(&run, chunk)),
+                    bits(&prompt_and_steps(&base, chunk)),
+                    "v41 {v41}"
+                );
+            }
+            // A router takes no update: nothing is skipped silently.
+            let bad = dir.join("bad");
+            let router = PeftModule {
+                key: "base_model.model.model.layers.0.ffn.gate".into(),
+                a: rnd(rank * cfg.hidden_size, 0.1),
+                b: rnd(cfg.n_routed_experts * rank, 0.1),
+            };
+            write_peft(&bad, &conf, rank, &[router]).unwrap();
+            let e = attach_specs(&mut load(), &[LoraSpec::new(&bad, 1.0)], &dir, false).unwrap_err();
+            assert!(format!("{e:#}").contains("match no layer"), "{e:#}");
+            drop((base, run, merged));
+            drop(files);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A llama.cpp adapter in the layout of AtomicChat's DeepSeek V4.1 "Uncensored" one (rank 1
+    /// on `attn_output_b`, `ffn_down_shexp`, the stack `ffn_down_exps` and `engram_kv`, its
+    /// alpha spelled `adapter.lora_alpha`, which llama.cpp does not read) and a token-embedding
+    /// pair, on the tiny V4.1 GGUF at strength 2, the scale that release was merged at: the
+    /// runtime updates give the logits of the merged weights.
+    #[test]
+    fn gguf_lora_on_a_v41_gguf() {
+        use crate::lora::{LoraSpec, attach_specs};
+        let dir = crate::testdir::path("ds41-lora-gguf");
+        let ckpt = dir.join("ckpt");
+        // (With the tokenizer, which the GGUF's header carries.)
+        tiny::write_chat(&ckpt, true, serde_json::json!({})).unwrap();
+        let gdir = dir.join("gguf");
+        std::fs::create_dir_all(&gdir).unwrap();
+        let model = gdir.join("Tiny-V41-F32.gguf");
+        tiny::write_gguf(&ckpt, &model).unwrap();
+        let cfg = DeepSeek4Config::load(&model).unwrap();
+        let files = ModelFiles::open(&model, true).unwrap();
+        let load = || DeepSeek4Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        let ad = dir.join("Tiny-LoRA.gguf");
+        let updates = tiny::write_lora(&model, &ad, "deepseek41").unwrap();
+        let spec = [LoraSpec::new(&ad, 2.0)];
+        let base = load();
+        let mut run = load();
+        let at = attach_specs(&mut run, &spec, &model, false).unwrap();
+        assert_eq!(at[0].modules, updates);
+        assert_eq!((at[0].format, at[0].rank), ("gguf", 1));
+        let mut merged = load();
+        let am = attach_specs(&mut merged, &spec, &model, true).unwrap();
+        // (All but the embedding's, which stays a runtime update.)
+        assert_eq!(am[0].merged, am[0].modules - 1);
+        let want = prompt_and_steps(&merged, 70);
+        let scale = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+        // (The merged weights are rounded to bf16 again, and this adapter moves the logits by
+        // more than their size.)
+        let tol = 2e-2 * scale;
+        assert!(
+            max_diff(&want, &prompt_and_steps(&base, 70)) > 20.0 * tol,
+            "the adapter hardly moves the logits"
+        );
+        for chunk in [70, 7, 1] {
+            let d = max_diff(&prompt_and_steps(&run, chunk), &want);
+            assert!(d <= tol, "passes of {chunk}: {d} from the merged model (logits up to {scale})");
+        }
+        // An adapter of another architecture is refused, as llama.cpp refuses it.
+        let other = dir.join("Other-LoRA.gguf");
+        tiny::write_lora(&model, &other, "deepseek4").unwrap();
+        assert!(attach_specs(&mut load(), &[LoraSpec::new(&other, 1.0)], &model, false).is_err());
+        drop((base, run, merged));
+        drop(files);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The tiny V4 and V4.1 models (`tag` names the checkpoint folder).
