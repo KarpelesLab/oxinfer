@@ -1797,7 +1797,15 @@ Checked without the layers' 138 GB (December 19):
   at least) and 0.955 for Q2_K (0.934 at least); the difference is 17% and 31% of the rows'
   RMS. The table is read through the loader's generic row table, whatever its type.
 - The engram part of `:IQ2_XXS` on a DGX Spark was rebuilt from the tensor bytes of unsloth's
-  part and this repository's 192-byte header, and has the SHA-256 the hub lists.
+  part and this repository's 192-byte header, and has the SHA-256 the hub lists
+  (`--verify`: 110.60 GB checked in 156 s).
+- Each of the twelve specs (six builds of two repositories) resolves to nine files: its seven
+  parts, `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` and `DeepSeek-V4.1-Flash-1214-DSpark.gguf`.
+- The link, on the real files: with `:IQ2_XXS`'s first three parts in the cache and verified,
+  the download plan of `:IQ1_M` counts 111.05 of its 240.95 GB as there, and
+  `--model ...:IQ1_M --download-only` fetches the 5.8 MB first part, then prints `the content
+  of ...IQ2_XXS-00002-of-00007.gguf (455.1 MB, the same sha256), linked to it` and the same for
+  the 110.60 GB third part (the same inodes afterwards), and goes on to the fourth.
 
 Not run yet: the model on these weights (the layers' download was in progress when this was
 written).
