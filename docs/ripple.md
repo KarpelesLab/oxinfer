@@ -171,6 +171,11 @@ cargo run --release --example lm_check -- MODEL_DIR ref.safetensors --layers 10 
 - Quantized activations for the NVFP4 checkpoint (the deviation described above; the quantizer
   exists, `glimmer::nvfp4_act`, but Ripple's variant was not checked against anything), GGUF conversions, GPU decoding (no
   whole-pass graph for this family; the GPU, when present, runs the matmuls of long passes).
+  Since December 19 a CUDA device has a kernel for NVFP4 blocks (written for Muse Glimmer,
+  tested against the format's definition), so those matmuls of the NVFP4 checkpoint can run
+  there too, checked against the CPU at the load like every device product
+  (`tests/cuda_products_check.rs` passes for the tiny Ripple); that was not run on the real
+  Ripple weights.
 - The base model (`Ripple-65B-Base-Preview`) has the same architecture and should load; it was
   not tried.
 - Padded batches and caller-given 4D masks of the modeling code: there are none here.
