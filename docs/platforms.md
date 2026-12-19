@@ -201,8 +201,10 @@ model has them, as long as 0.5 s of the load has not gone into it:
 stops at the first pass that differs; `oxinfer doctor` goes on and prints all of them.
 
 **A model whose short passes the device does not run.** The families without a decode plan
-on Metal (Mistral 5, Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon,
-DeepSeek V4) compute their one-token steps and short prompt passes
+on Metal (Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon,
+DeepSeek V4; Mistral 5 until December 19, whose steps have since been command buffers of the
+family's own on the device, compared as steps and rows:
+[Mistral 5](mistral-5.md#on-a-mac-metal)) compute their one-token steps and short prompt passes
 on the CPU with either device; the GPU takes the matrix products of a prompt's longer passes,
 from 16 tokens and from a size of product on. The check's 13 tokens and two steps therefore
 ran nothing on the GPU, were run a second time on the CPU, agreed with themselves, and the
@@ -428,7 +430,7 @@ pass alone is caught, and what the model does then.
 | Nemotron-H | prompt, steps, rows | 51.9 to 52.5, caught | the same |
 | LookAtMyQuant pack (Qwen4) | prompt (the experts' sums), steps, rows | steps 1.09, rows 0.95, caught; the prompt's sums alone 0.05 on the tiny pack, 9.9 on the real one | the same |
 | Mistral Large 4 | none of the short prompt and steps (no decode plan on Metal); a prompt pass of 128 tokens sends its products (19 passes; `tests/metal_products_check.rs`) | 6.22, caught | the CPU's logits bit for bit |
-| Mistral 5 | the same: a prompt pass of 128 tokens (26 passes) | 17.24, caught | the same |
+| Mistral 5 (its steps on the device since December 19) | a prompt pass of 128 tokens (30 passes) and 4 steps | steps 260.2, rows 207.7, caught (17.24 for the prompt pass alone, before) | the same |
 | GLM-5.3-Flash, GLM-5.3 | the same (13 and 11 passes) | 7.89 and 12.96, caught | the same |
 | LongCat | the same (12 passes) | 4.94, caught | the same |
 | Kimi | the same (32 passes) | 1.10, caught | the same |
@@ -1443,6 +1445,7 @@ For reproducing on one Mac what another would do. None changes a default.
 |---|---|
 | `OXINFER_EMULATE_MEM_GB=N` | the machine's memory as every decision that reads it sees it (which weights stream, which experts are wrapped per pass, the session cache's share): `64` on a 96 GB machine takes the choices of a 64 GB one. The memory itself is not limited |
 | `OXINFER_METAL_RESIDENCY=0` | no residency sets, as before macOS 15: buffers are bound per pass |
+| `OXINFER_EMULATE_MEM_PRESSURE=N` | the system's memory pressure as every decision that reads it sees it (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical): `2` has Mistral 5 stream a release it would keep whole, or give the routed experts its device holds back at the next pass ([Mistral 5](mistral-5.md#on-a-mac-metal)) |
 | `OXINFER_METAL_MAX_BUFFER_GB=N` | a buffer above N GiB is refused, as a device refuses one above its `maxBufferLength` (58.3 GiB on the 96 GB M3 Ultra, about 0.6 of the memory). `OXINFER_METAL_WRAPS=1` prints the wrapped buffers of 256 MB and more: Qwen4-35B-A3B's largest is 0.39 GiB (weights are wrapped tensor by tensor) |
 | `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
 | `OXINFER_METAL_MAX_THREADS=N` | every pipeline is taken to have at most N threads a threadgroup: the plans choose their kernels and every dispatch is held as on a device with that limit (448: the paravirtual GPU of macOS virtual machines, see [Threads a threadgroup](#threads-a-threadgroup)) |
