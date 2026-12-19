@@ -7,6 +7,166 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.43](https://github.com/KarpelesLab/oxinfer/compare/v0.0.42...v0.0.43) - 2026-12-19
+
+### Added
+
+- *(glimmer)* the advisor's device rule, save-quantized, the GGUF repo
+- *(glimmer)* the vision tower, images in every release's layout
+- *(glimmer)* device tests, a Metal kernel for the quantized MLP inputs
+- *(dspark)* DFlash-2 drafts, Muse Glimmer's drafters
+- *(glimmer)* grammars for its replies, the engine's session tests
+- *(cuda)* NVFP4 blocks in the device plans, the quantized MLP inputs
+- *(glimmer)* the NVFP4 release's weights and quantized activations on the CPU
+- *(chat)* Muse Glimmer's chat format
+- *(glimmer)* Muse Glimmer's decoder on the Gemma engine
+- *(examples)* ggml_quant_check deq, raw blocks to floats
+- *(lora)* adapters on DeepSeek V4 and V4.1
+- *(hf)* link a part the cache holds under another name
+- *(mistral5)* quantized releases kept whole, host steps where faster
+- *(mistral5)* experts given back under pressure return on Metal
+- *(mistral5)* a release kept whole for Metal, experts given back
+- *(mistral5)* the steps on Metal as a few command buffers
+- *(mistral5)* the FP8-scaled matrices as FP8, on request
+- *(advisor)* Mistral 5 Nano and Flash in the catalog
+- *(mistral5)* concurrent replies step as one pass, the weights read once
+- *(mistral5)* a release's MXFP4 experts are read where they are stored
+- *(mistral5)* --save-quantized copies of a release
+- *(mistral5)* speculative decoding with the MTP head
+- *(mistral5)* image input through the Pixtral tower
+- *(mistral5)* session snapshots for the prompt cache
+- *(mistral5)* tiny GGUF fixtures, session tests, hub layout
+- *(mistral5)* tokenizer, chat format, engine family, GGUF dialects
+- *(mistral5)* the trunk of Mistral 5 Nano and Flash
+
+### Fixed
+
+- *(test)* a test process may hold more than a shell's 256 descriptors
+- *(glimmer)* the NVFP4 form's passes stay on the CPU on Metal
+- *(glimmer)* exact products for the NVFP4 form's passes on Metal
+- *(glimmer)* the NVFP4 form's three planes whatever a dense model's are
+- *(glimmer)* an mmproj file's query and key rows are in pair order
+- *(cli)* a line break between a reply's reasoning and its text
+- *(mistral5)* memory pressure watched while Metal keeps the experts
+- *(mistral5)* a 4-bit GGUF file's steps stay on the CPU on Metal
+- *(mistral5)* a load right after another is kept whole on Metal too
+- *(mistral5)* the boxed matvec in the operation itself
+- *(devcheck)* the logits criterion without a negated comparison
+- *(devcheck)* an asked-for streamed check reaches the pass the device takes
+- *(doctor)* a streamed checkpoint's passes on a CUDA device are compared
+- *(gemma)* two activation planes for a dense model's CPU decode kernels
+- *(devcheck)* a wrong device behind a distribution that does not move
+- *(test)* pages are not locked on Windows, the empty range neither
+- *(cuda)* lock the pages of MXFP4 matrices the device reads in place
+- *(gpu)* the builds without CUDA, and a doc link
+- *(mistral5)* the load's check on a card smaller than the model
+- *(test)* the dispatch guard's source test reads a CRLF checkout
+- *(test)* a host name that changes between two reads fails no cluster test
+- *(metal)* the dispatch log goes to stderr itself
+- *(metal)* every dispatch is held to its pipeline's limit
+- *(devcheck)* the CPU's own rounding no longer takes a sound device out
+- *(devcheck)* a streamed checkpoint's check compares its prompt products
+- *(safetensors)* a tied table keeps the bf16 copy its head was quantized from
+- *(kernels)* the hybrid SME prefill lays its blocks out for 16 threads
+- *(sd)* group normalization sums in chunks of the image's size alone
+- *(whisper)* cross attention sums in chunks of the audio's length alone
+- *(inkling)* a reply's bits no longer follow the thread count
+- *(devcheck)* a flat distribution no longer hides a wrong device
+- *(devcheck)* a load's check that compared nothing says so in the status
+- *(devcheck)* a product pass that takes the device 5 s is not run twice
+- *(test)* the tiny GLM-5 writer's generator is its own
+- *(devcheck)* Metal's other families, and a family left out says so
+- *(devcheck)* CUDA checks the families without a decode plan
+- *(cuda)* a wrong device is wrong in every product of a host pass
+- *(devcheck)* rows the host computed are not rows of the comparison
+- *(devcheck)* Mistral 5's load goes straight to its product pass
+- *(devcheck)* a model without a decode plan is checked by its products
+- *(test)* Metal's Mistral 5 test builds without the media feature
+- *(mistral5)* the vision tower's products as the model's on Metal
+- *(metal)* doctor says a GPU without matrix units has none
+- *(mistral5)* float32 products on a Metal GPU without matrix units
+- *(mistral5)* GGUF tensors padded to four dimensions load
+- *(mistral5)* a long verification pass is its tokens' steps
+- *(pixtral)* a params.json with a size of 0 is an error, not a division
+- *(gguf)* a folder of one MTP head is that head, fork files find theirs
+- *(cli)* the decode rate with a model's own drafting head counts tokens
+- *(mistral5)* a quantized copy's MTP head is found
+- *(hf)* parts named after a whole file resolve for org/repo:QUANT
+- *(mistral5)* releases are mapped, short passes are their tokens' steps
+- *(mistral5)* drafting rounds go back inside their verification pass
+
+### Other
+
+- *(metal)* the NVFP4 layout as a user loads it
+- *(metal)* is_multiple_of in the quantizer test's values
+- *(glimmer)* INT4 on its weights, NVFP4 on the int8 matvecs
+- *(cuda)* NVFP4 blocks on the int8 matvecs
+- the adapters' family list on one line
+- *(glimmer)* the model page, the catalog, what was measured
+- *(glimmer)* the fast prompt plan stays the default for the NVFP4 form
+- *(ripple)* a CUDA device's NVFP4 kernel may take its prompt products
+- *(metal)* Muse Glimmer among the families when asked; the help's lines
+- *(hf)* Muse Glimmer's GGUF repository by its quant names
+- *(server)* Muse Glimmer's concurrent chats, drafter and tools
+- *(glimmer)* the quantizer's definition, the layouts, pictures
+- *(ripple)* the NVFP4 checkpoint's activation scales as a deviation
+- *(deepseek)* which specs were resolved
+- *(deepseek)* the link on the real 110.6 GB part
+- *(deepseek)* AtomicChat's 1214 GSQ-RCO and Uncensored builds
+- *(mistral5)* the steps, the experts and long prompts on Metal
+- *(mistral5)* a prompt's routed experts on the Metal device
+- *(mistral5)* mapped pages the system dropped, read in place on Metal
+- *(mistral5)* the Metal steps without their experiments' switches
+- *(mistral5)* the Metal recurrence a few elements a thread
+- *(mistral5)* Metal step kernels a few elements a thread
+- *(mistral5)* the recurrences of a step on the Metal device
+- *(mistral5)* a boxed matvec in the Metal steps' operations
+- *(cuda)* Mistral 5's load check on a card with its own memory
+- *(devcheck)* streamed checks on real weights, CellGemma in two planes
+- *(mistral5)* the steps on a CUDA device, long contexts, a discrete card
+- *(cuda)* the experts' pages locked on fault
+- *(cuda)* a doc link to a private function
+- *(mistral5)* the indexers' scoring at long contexts
+- *(mistral5)* mistral5_check with the binary's allocator
+- *(mistral5)* a release's routed experts on a DGX Spark's device
+- *(mistral5)* the profile of a long prompt in mistral5_check
+- *(cuda)* MXFP4 matrices read where the host has them
+- *(mistral5)* the stored trunk is not FP8 values
+- *(cuda)* up to eight rows a matvec_rows submission
+- *(cuda)* matvec rows in the caller's buffers on a DGX Spark
+- *(mistral5)* mistral5_check --long on a checkpoint without a tokenizer
+- *(mistral5)* a GGUF file's steps on a CUDA device
+- *(mistral5)* q8 and q4 steps on the CUDA device too
+- *(mistral5)* the FP8 trunk on a CUDA device
+- *(mistral5)* long prompts and the FP8 grid in mistral5_check
+- *(mistral5)* a step's trunk products run on a CUDA device
+- *(metal)* a first start compiles less; kernels at lower thread limits
+- *(inkling)* sampled chains are the host's where the device cannot draw
+- *(whisper)* the cross attention's chunks no longer go by the threads
+- *(platforms)* what the device check compares now, and the thread count
+- *(devcheck)* the module and the report say both remedies
+- *(devcheck)* the q8 and q4 figures hold with the runners' kernels
+- *(metal)* where a Mac's 13 s of start went, and what is kept now
+- *(devcheck)* Metal's product check in q8 and q4 too
+- *(metal)* the kernel libraries are compiled once per machine
+- *(mistral5)* Flash on its released weights on a DGX Spark
+- *(devcheck)* every family without a decode plan, measured
+- *(mistral5)* the load's device check on Nano on a DGX Spark
+- *(devcheck)* the check of the families without a decode plan
+- *(mistral5)* Nano on a Mac Studio M3 Ultra, measured
+- *(mistral5)* Metal's products on q8 and q4 weights too
+- *(mistral5)* the prompt's products on Metal against the CPU's
+- *(mistral5)* mrfakename's Nano Q3_K_M (the fork's layout) on a DGX Spark
+- *(mistral5)* Nano's IQ2_S GGUF on a DGX Spark
+- *(mistral5)* prompt lookup's figures after step-exact verification
+- *(sessions)* Mistral 5 among the families with prompt cache snapshots
+- *(mistral5)* the model page, measured on a DGX Spark
+- *(mistral5)* no link to a private item in repacked_bytes
+- *(mistral5)* in-place experts on the grouped GEMM and a NEON row kernel
+- *(mistral5)* lint fixes, Mistral 5 in the help of --mtp, --mmproj, --no-stream
+- *(mistral5)* the MTP head against the numpy reference
+- *(mistral5)* concurrent chats and both chat endpoints on the tiny model
+
 ## [0.0.42](https://github.com/KarpelesLab/oxinfer/compare/v0.0.41...v0.0.42) - 2026-12-18
 
 ### Added
