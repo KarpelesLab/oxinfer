@@ -41,6 +41,10 @@ pub fn parent() -> PathBuf {
     static START: Once = Once::new();
     START.call_once(|| {
         let _ = std::fs::create_dir_all(&dir);
+        // (A test process holds a descriptor per mapped fixture of every test running at once:
+        // more than the 256 a macOS shell allows, on a machine with many cores.)
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        let _ = crate::server::fdlimit::raise();
         if cfg!(not(target_family = "wasm")) {
             sweep(&dir, STALE);
         }
