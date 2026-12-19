@@ -2737,6 +2737,16 @@ impl<'a> Mistral5Model<'a> {
             linear(&m.down, l, h, sc, t, &mut lat);
             lat
         });
+        // A prompt's pass on a Metal device that reads the release's experts in place: each
+        // token through its experts with the kernels of the steps (`mistral5_gpu.rs`).
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        if !m.packed.is_empty()
+            && t > decode_max_tokens()
+            && hook.is_none()
+            && let Some(y) = self.dev_routed(block, &routes, &lat, t)
+        {
+            return y;
+        }
         let mut y = vec![0f32; t * l];
         if !m.packed.is_empty() && t <= decode_max_tokens() {
             // A release's experts where they are stored, in decoding and in the few tokens of

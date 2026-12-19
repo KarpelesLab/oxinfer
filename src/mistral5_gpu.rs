@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::metal::MetalBackend;
-use crate::metal::mistral5::{Arena, Builder, Engine, GDP_MAX, GdpDims, Op, Pass, RMAX, Step, Tb, Wrap, pass_ran};
+use crate::metal::mistral5::{Arena, Builder, Engine, GDP_MAX, GdpDims, Mix, Op, Pass, RMAX, Step, Tb, Wrap, pass_ran};
 
 /// What a model keeps of its steps on the device: built at the first step.
 #[derive(Default)]
@@ -145,6 +145,8 @@ pub(super) struct Plan {
     logits: Tb,
     /// The routed experts of every mixture are the device's.
     experts: bool,
+    /// Each block's routed experts as a prompt's pass runs them on the device.
+    mixes: Vec<Option<Mix>>,
 }
 
 fn backend() -> Option<&'static MetalBackend> {
@@ -326,6 +328,7 @@ impl Plan {
         }
         let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
         let mut xbytes = 0;
+        let mut mixes: Vec<Option<Mix>> = vec![None; m.layers.len()];
         // The blocks, then (where a mixture's experts are the device's) the blocks again with
         // all of them on the host: the same buffers, for a pass after the experts were given
         // back to the system.
@@ -401,7 +404,18 @@ impl Plan {
                         };
                         let (t1, t2) = (tab(&mut b, 0)?, tab(&mut b, 1)?);
                         xbytes += me.spans.iter().map(|sp| sp.1).sum::<usize>();
-                        Some((base, t1, t2))
+                        let norm = b.consts(&me.norm);
+                        mixes[l] = Some(Mix {
+                            base,
+                            tabs: [t1, t2],
+                            norm,
+                            f,
+                            l: la,
+                            k: mc.top_k,
+                            clamp,
+                            eps,
+                        });
+                        Some((base, t1, t2, norm))
                     });
                 let hosted = moe.is_some() && dev.is_none();
                 if !force_host {
@@ -426,7 +440,7 @@ impl Plan {
                         act: None,
                     };
                     y2 = Some(r);
-                    if let Some((base, t1, t2)) = dev {
+                    if let Some((base, t1, t2, norm)) = dev {
                         let (ne, k, f, la) = (mc.experts, mc.top_k, mc.hidden, mc.latent);
                         side.push_back(Op::Router {
                             w: b.consts(&me.router),
@@ -471,7 +485,7 @@ impl Plan {
                         side.push_back(Op::XSum {
                             o: eo,
                             sel,
-                            norm: b.consts(&me.norm),
+                            norm,
                             y: ylat,
                             l: la,
                             k,
@@ -745,6 +759,7 @@ impl Plan {
             hid,
             logits,
             experts,
+            mixes,
         })
     }
 }
@@ -875,6 +890,44 @@ impl Mistral5Model<'_> {
             }
             p
         }))
+    }
+
+    /// The routed experts of block `block` on the `t` tokens of a prompt's pass, on the
+    /// device where it reads them in place ([`Engine::experts`]): `routes` each token's
+    /// experts and weights, `lat` the shortcut in the experts' latent space; the result as
+    /// [`Mistral5Model::routed`] gives it. None where the host computes them: no plan, the
+    /// experts on the host or given back, `OXINFER_MISTRAL5_DEVICE_EXPERTS=steps`.
+    pub(super) fn dev_routed(&self, block: usize, routes: &[Vec<(usize, f32)>], lat: &[f32], t: usize) -> Option<Vec<f32>> {
+        static STEPS_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *STEPS_ONLY.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").is_ok_and(|v| v.trim() == "steps")) {
+            return None;
+        }
+        let plan = self.dev_plan()?;
+        let mx = plan.mixes.get(block)?.as_ref()?;
+        // (The experts stay where they are for the call.)
+        plan.mind_pressure();
+        let gone = plan.given_back.read().unwrap_or_else(|e| e.into_inner());
+        if *gone || routes.len() != t || routes.iter().any(|r| r.len() != mx.k) {
+            return None;
+        }
+        // A token's experts in the order of the file, as the host adds them.
+        let k = mx.k;
+        let mut sel = vec![0u32; t * 2 * k];
+        for (r, s) in routes.iter().zip(sel.chunks_mut(2 * k)) {
+            let mut r = r.clone();
+            r.sort_unstable_by_key(|x| x.0);
+            for (j, &(e, w)) in r.iter().enumerate() {
+                s[j] = e as u32;
+                s[k + j] = w.to_bits();
+            }
+        }
+        let mut y = vec![0f32; t * mx.l];
+        let _p = prof::phase(20, "routed experts of a prompt's pass on the device");
+        if !plan.eng.experts(mx, lat, &sel, t, &mut y) {
+            return None;
+        }
+        pass_ran(&mut y);
+        Some(y)
     }
 
     /// [`Mistral5Model::metal_steps`].

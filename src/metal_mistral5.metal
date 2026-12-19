@@ -224,6 +224,69 @@ kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* ta
     }
 }
 
+// ---- The same products for the many tokens of a prompt's pass, an expert read once for up to
+// M5_PAIRS of the (token, slot) pairs that chose it: an item of `items` (`is` uints) is the expert,
+// the number of its pairs and each pair's token and slot. A thread computes `nr` whole rows
+// of the expert (32 threads a threadgroup along grid x): a block of 32 weights decoded once
+// and multiplied with each pair's input. Each (token, slot, row) is summed alone, block after
+// block, in one order whatever the item and the pass it is in. (m5_xp spreads one row over a
+// SIMD-group to have a step's few rows soon, and reads the expert once a token.)
+#define M5_PAIRS 8
+struct M5Xg { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint is; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
+kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
+                   device float* y [[buffer(3)]], device const uint* items [[buffer(4)]], constant M5Xg& p [[buffer(5)]],
+                   device const uchar* base1 [[buffer(6)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    device const uint* it = items + (ulong)tg.y * p.is;
+    const uint e = it[0], n = min(it[1], (uint)M5_PAIRS);
+    ulong xo[M5_PAIRS], yo[M5_PAIRS];
+    for (uint q = 0; q < M5_PAIRS; q++) {
+        // (Past the item's pairs: its first one again, read and not written.)
+        uint row = it[2 + 2 * (q < n ? q : 0)], slot = it[3 + 2 * (q < n ? q : 0)];
+        xo[q] = (ulong)row * p.xrs + (ulong)slot * p.xs;
+        yo[q] = (ulong)row * p.yrs + (ulong)slot * p.n_out;
+    }
+    const uint nb = p.n_in / 32;
+    const ulong tc = tab[2 * e], ts = tab[2 * e + 1], low = 0x7fffffffffffffffUL;
+    for (uint j = 0; j < p.nr; j++) {
+        uint r = (tg.x * 32 + ti) * p.nr + j;
+        if (r >= p.n_out) return;
+        device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)r * (p.n_in / 2);
+        device const uchar* S = ((ts >> 63) != 0 ? base1 : base) + (ts & low) + (ulong)r * (p.n_in / 32);
+        float acc[M5_PAIRS];
+        for (uint q = 0; q < M5_PAIRS; q++) acc[q] = 0.f;
+        for (uint c = 0; c < nb; c++) {
+            uint e8 = S[c];
+            float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
+            float4 w[8];
+            for (uint i = 0; i < 4; i++) {
+                uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4 * i));
+                w[2 * i] = float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y])));
+                w[2 * i + 1] = float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w])));
+            }
+            for (uint q = 0; q < n; q++) {
+                device const float4* xv = (device const float4*)(x + xo[q]) + 8 * c;
+                float4 s = 0.f, t = 0.f;
+                for (uint i = 0; i < 4; i++) {
+                    s = fma(w[2 * i], xv[2 * i], s);
+                    t = fma(w[2 * i + 1], xv[2 * i + 1], t);
+                }
+                s += t;
+                acc[q] += d * ((s.x + s.y) + (s.z + s.w));
+            }
+        }
+        for (uint q = 0; q < n; q++) {
+            float v = acc[q];
+            if (p.act != 0) {
+                float g = p.clamp * precise::tanh(max(v, 0.f) * p.inv);
+                v = g * g;
+            }
+            y[yo[q] + r] = v;
+        }
+    }
+}
+
 // ---- A token's experts added and normed: y = rms_norm(sum_s weight[s] o[s]) * norm over `l`,
 // the slots in `sel`'s order. One threadgroup a token (the layout of m5_read).
 struct M5XSum { uint l; uint k; uint os; uint ys; uint ss; float eps; uint _p0; uint _p1; };

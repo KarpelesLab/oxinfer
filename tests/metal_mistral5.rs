@@ -111,6 +111,10 @@ fn mistral5_prompt_products_on_the_device() {
         m.load_mtp(files).unwrap();
         let (h, v) = (m.cfg.dim, m.cfg.vocab_size);
         let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
+        // Whether the device reads the release's routed experts in place (a mapped release on
+        // a system with residency sets): its steps' and its prompt passes' are then its own.
+        let device_experts =
+            mapped && oxinfer::gpu::metal_residency() && std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").as_deref() != Ok("0");
 
         // The prompt in one pass and in chunks, then steps and the head's drafts.
         let run = |chunk: usize| {
@@ -165,8 +169,10 @@ fn mistral5_prompt_products_on_the_device() {
             }
             assert!(ds <= tol, "chunks of {chunk}: the steps' states differ by {ds} (up to {scale})");
             // (A pass of 7 tokens or fewer never goes to the device but here, and the CPU computes
-            // it with its one-token kernels, whose sums are in another order.)
-            if exact && chunk > 7 {
+            // it with its one-token kernels, whose sums are in another order. So are the
+            // device's sums of the routed experts it reads in place: float32, a rounding away.)
+            let prompt_experts = device_experts && std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").as_deref() != Ok("steps");
+            if exact && chunk > 7 && !prompt_experts {
                 assert_eq!(
                     other, 0,
                     "{quant:?}, chunks of {chunk}: the float32 products are not the CPU's bits"
@@ -192,8 +198,6 @@ fn mistral5_prompt_products_on_the_device() {
         let n = oxinfer::gpu::metal_passes() - before;
         // (4-bit weights with the routed experts on the host: the host's steps are the faster
         // ones, and the load says so.)
-        let device_experts =
-            mapped && oxinfer::gpu::metal_residency() && std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").as_deref() != Ok("0");
         if quant == Quant::Q4 && !device_experts {
             assert_eq!(
                 n, 0,

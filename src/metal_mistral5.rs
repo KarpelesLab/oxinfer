@@ -28,7 +28,7 @@ const SRC: &str = include_str!("metal_mistral5.metal");
 /// matvecs).
 pub(crate) const RMAX: usize = 8;
 
-const NAMES: [&str; 7] = ["m5_read", "m5_wr", "m5_router", "m5_route", "m5_xp", "m5_xsum", "m5_gdp"];
+const NAMES: [&str; 8] = ["m5_read", "m5_wr", "m5_router", "m5_route", "m5_xp", "m5_xsum", "m5_gdp", "m5_xpg"];
 const P_READ: usize = 0;
 const P_WR: usize = 1;
 const P_ROUTER: usize = 2;
@@ -36,6 +36,7 @@ const P_ROUTE: usize = 3;
 const P_XP: usize = 4;
 const P_XSUM: usize = 5;
 const P_GDP: usize = 6;
+const P_XPG: usize = 7;
 
 /// What the recurrence's kernel takes at most (`M5_MAXDK`, `M5_MAXDV`, `M5_MAXR`): the key
 /// and value widths of a head (a threadgroup has a thread a value or more, and no fewer than
@@ -204,6 +205,41 @@ pub(crate) enum Op {
 pub(crate) struct Step {
     pub(crate) op: Op,
     pub(crate) beside: bool,
+}
+
+/// A mixture's routed experts as a prompt's pass runs them ([`Engine::experts`]): the wraps
+/// that hold them and each projection's table as in [`Op::Xp`], the norm's weights in the
+/// constants, the experts' width `f`, the latent width `l`, the experts a token.
+#[derive(Clone, Copy)]
+pub(crate) struct Mix {
+    pub(crate) base: [usize; 2],
+    pub(crate) tabs: [usize; 2],
+    pub(crate) norm: usize,
+    pub(crate) f: usize,
+    pub(crate) l: usize,
+    pub(crate) k: usize,
+    pub(crate) clamp: f32,
+    pub(crate) eps: f32,
+}
+
+/// Tokens of a prompt's pass [`Engine::experts`] runs in one command buffer (their experts'
+/// activations are 164 KiB a token for Nano: 84 MiB).
+pub(crate) const PROMPT_ROWS: usize = 512;
+
+/// The (token, slot) pairs an item of `m5_xpg` takes, and an item's uints: its expert, the
+/// number of its pairs, the pairs.
+const PAIRS: usize = 8;
+const ITEM: usize = 2 + 2 * PAIRS;
+
+/// Where [`Op::Xp`]'s kernel reads and writes: (buffer, offset in bytes) of the inputs, the
+/// outputs and the chosen experts, and each one's floats a row.
+struct XpAt {
+    x: Wrap,
+    y: Wrap,
+    sel: Wrap,
+    xrs: usize,
+    yrs: usize,
+    ss: usize,
 }
 
 fn new_buf(be: &MetalBackend, bytes: usize) -> Option<Id> {
@@ -384,6 +420,7 @@ impl Builder {
             steps,
             wraps: std::sync::RwLock::new(std::mem::take(&mut self.wraps)),
             lock: std::sync::Mutex::new(()),
+            scratch: std::sync::Mutex::new(None),
         })
     }
 }
@@ -437,6 +474,8 @@ pub(crate) struct Engine {
     wraps: std::sync::RwLock<Vec<Held>>,
     /// One pass at a time: the arena is the pass's.
     lock: std::sync::Mutex<()>,
+    /// [`Engine::experts`]'s buffer and its size, made at its first call; one call at a time.
+    scratch: std::sync::Mutex<Option<(Id, usize)>>,
 }
 
 // SAFETY: the buffers are the engine's own and a pass holds `lock`.
@@ -455,6 +494,9 @@ impl Drop for Engine {
         unwrap(self.be, &ws);
         release(self.be, self.arena);
         release(self.be, self.consts);
+        if let Some((id, _)) = self.scratch.get_mut().unwrap_or_else(|p| p.into_inner()).take() {
+            release(self.be, id);
+        }
     }
 }
 
@@ -803,51 +845,19 @@ impl Engine {
                 k,
                 act,
             } => {
-                #[repr(C)]
-                struct P {
-                    n_out: u32,
-                    n_in: u32,
-                    xs: u32,
-                    xrs: u32,
-                    yrs: u32,
-                    ss: u32,
-                    clamp: f32,
-                    inv: f32,
-                    act: u32,
-                    nr: u32,
-                    _p: [u32; 2],
-                }
-                let clamp = act.unwrap_or(1.0);
-                // (About four blocks of 32 values a lane.)
-                let nr = (4 / (n_in / 32).div_ceil(32).max(1)).clamp(1, 4);
-                e.pipe(self.pipes[P_XP]);
                 let base = {
                     let w = self.wraps.read().unwrap_or_else(|p| p.into_inner());
                     base.map(|i| w[i].2.expect("a step on experts that were given back"))
                 };
-                e.buf(base[0].0, base[0].1, 0);
-                e.buf(base[1].0, base[1].1, 6);
-                e.buf(self.consts, tab, 1);
-                e.buf(a, x.at, 2);
-                e.buf(a, y.at, 3);
-                e.buf(a, sel.at, 4);
-                e.bytes(
-                    &P {
-                        n_out: n_out as u32,
-                        n_in: n_in as u32,
-                        xs: if per_slot { n_in as u32 } else { 0 },
-                        xrs: x.n as u32,
-                        yrs: y.n as u32,
-                        ss: sel.n as u32,
-                        clamp,
-                        inv: 1.0 / clamp,
-                        act: act.is_some() as u32,
-                        nr: nr as u32,
-                        _p: [0; 2],
-                    },
-                    5,
-                );
-                e.dispatch3((n_out.div_ceil(nr), k, rows), 32);
+                let at = XpAt {
+                    x: (a, x.at),
+                    y: (a, y.at),
+                    sel: (a, sel.at),
+                    xrs: x.n,
+                    yrs: y.n,
+                    ss: sel.n,
+                };
+                self.enc_xp(e, base, tab, &at, per_slot, (n_out, n_in, k), act, rows);
             }
             Op::XSum {
                 o,
@@ -858,34 +868,15 @@ impl Engine {
                 k,
                 eps,
             } => {
-                #[repr(C)]
-                struct P {
-                    l: u32,
-                    k: u32,
-                    os: u32,
-                    ys: u32,
-                    ss: u32,
-                    eps: f32,
-                    _p: [u32; 2],
-                }
-                e.pipe(self.pipes[P_XSUM]);
-                e.buf(a, o.at, 0);
-                e.buf(a, sel.at, 1);
-                e.buf(self.consts, norm, 2);
-                e.buf(a, y.at, 3);
-                e.bytes(
-                    &P {
-                        l: l as u32,
-                        k: k as u32,
-                        os: o.n as u32,
-                        ys: y.n as u32,
-                        ss: sel.n as u32,
-                        eps,
-                        _p: [0; 2],
-                    },
-                    4,
-                );
-                e.dispatch((1, rows), e.fit(1024, 32));
+                let at = XpAt {
+                    x: (a, o.at),
+                    y: (a, y.at),
+                    sel: (a, sel.at),
+                    xrs: o.n,
+                    yrs: y.n,
+                    ss: sel.n,
+                };
+                self.enc_xsum(e, &at, norm, (l, k), eps, rows);
             }
             Op::Gdp { ord, p, z, ref d } => {
                 #[repr(C)]
@@ -932,6 +923,259 @@ impl Engine {
             }
             Op::Host(_) | Op::Fork(_) | Op::Join | Op::Cut(_) => unreachable!("an island inside a command buffer"),
         }
+    }
+}
+
+impl Engine {
+    /// [`Op::Xp`] on `rows` rows: `dims` is (`n_out`, `n_in`, experts a row).
+    #[allow(clippy::too_many_arguments)]
+    fn enc_xp(
+        &self,
+        e: &FastEnc,
+        base: [Wrap; 2],
+        tab: usize,
+        at: &XpAt,
+        per_slot: bool,
+        dims: (usize, usize, usize),
+        act: Option<f32>,
+        rows: usize,
+    ) {
+        #[repr(C)]
+        struct P {
+            n_out: u32,
+            n_in: u32,
+            xs: u32,
+            xrs: u32,
+            yrs: u32,
+            ss: u32,
+            clamp: f32,
+            inv: f32,
+            act: u32,
+            nr: u32,
+            _p: [u32; 2],
+        }
+        let (n_out, n_in, k) = dims;
+        let clamp = act.unwrap_or(1.0);
+        // (About four blocks of 32 values a lane.)
+        let nr = (4 / (n_in / 32).div_ceil(32).max(1)).clamp(1, 4);
+        e.pipe(self.pipes[P_XP]);
+        e.buf(base[0].0, base[0].1, 0);
+        e.buf(base[1].0, base[1].1, 6);
+        e.buf(self.consts, tab, 1);
+        e.buf(at.x.0, at.x.1, 2);
+        e.buf(at.y.0, at.y.1, 3);
+        e.buf(at.sel.0, at.sel.1, 4);
+        e.bytes(
+            &P {
+                n_out: n_out as u32,
+                n_in: n_in as u32,
+                xs: if per_slot { n_in as u32 } else { 0 },
+                xrs: at.xrs as u32,
+                yrs: at.yrs as u32,
+                ss: at.ss as u32,
+                clamp,
+                inv: 1.0 / clamp,
+                act: act.is_some() as u32,
+                nr: nr as u32,
+                _p: [0; 2],
+            },
+            5,
+        );
+        e.dispatch3((n_out.div_ceil(nr), k, rows), 32);
+    }
+
+    /// The experts' products of a prompt's pass (`m5_xpg`): `items` (buffer, offset, count)
+    /// of [`ITEM`] uints each, `dims` (`n_out`, `n_in`), `at.ss` unused.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_xpg(
+        &self,
+        e: &FastEnc,
+        base: [Wrap; 2],
+        tab: usize,
+        at: &XpAt,
+        per_slot: bool,
+        dims: (usize, usize),
+        act: Option<f32>,
+        items: usize,
+    ) {
+        #[repr(C)]
+        struct P {
+            n_out: u32,
+            n_in: u32,
+            xs: u32,
+            xrs: u32,
+            yrs: u32,
+            is: u32,
+            clamp: f32,
+            inv: f32,
+            act: u32,
+            nr: u32,
+            _p: [u32; 2],
+        }
+        let (n_out, n_in) = dims;
+        let clamp = act.unwrap_or(1.0);
+        // (A thread about a thousand weights, times the pairs of its item.)
+        let nr = (1024 / n_in).clamp(1, 8);
+        e.pipe(self.pipes[P_XPG]);
+        e.buf(base[0].0, base[0].1, 0);
+        e.buf(base[1].0, base[1].1, 6);
+        e.buf(self.consts, tab, 1);
+        e.buf(at.x.0, at.x.1, 2);
+        e.buf(at.y.0, at.y.1, 3);
+        e.buf(at.sel.0, at.sel.1, 4);
+        e.bytes(
+            &P {
+                n_out: n_out as u32,
+                n_in: n_in as u32,
+                xs: if per_slot { n_in as u32 } else { 0 },
+                xrs: at.xrs as u32,
+                yrs: at.yrs as u32,
+                is: ITEM as u32,
+                clamp,
+                inv: 1.0 / clamp,
+                act: act.is_some() as u32,
+                nr: nr as u32,
+                _p: [0; 2],
+            },
+            5,
+        );
+        e.dispatch((n_out.div_ceil(32 * nr), items), 32);
+    }
+
+    /// [`Op::XSum`] on `rows` rows (`at.x` the experts' outputs): `dims` is (`l`, experts a row).
+    fn enc_xsum(&self, e: &FastEnc, at: &XpAt, norm: usize, dims: (usize, usize), eps: f32, rows: usize) {
+        #[repr(C)]
+        struct P {
+            l: u32,
+            k: u32,
+            os: u32,
+            ys: u32,
+            ss: u32,
+            eps: f32,
+            _p: [u32; 2],
+        }
+        e.pipe(self.pipes[P_XSUM]);
+        e.buf(at.x.0, at.x.1, 0);
+        e.buf(at.sel.0, at.sel.1, 1);
+        e.buf(self.consts, norm, 2);
+        e.buf(at.y.0, at.y.1, 3);
+        e.bytes(
+            &P {
+                l: dims.0 as u32,
+                k: dims.1 as u32,
+                os: at.xrs as u32,
+                ys: at.yrs as u32,
+                ss: at.ss as u32,
+                eps,
+                _p: [0; 2],
+            },
+            4,
+        );
+        e.dispatch((1, rows), e.fit(1024, 32));
+    }
+
+    /// A mixture's routed experts on the `t` tokens of a prompt's pass: `lat` (`[t, l]`) through each token's experts (`sel`: `[t, 2 k]`, a
+    /// token's experts in the order of the file, then their weights' bits), their weighted
+    /// sum RMS-normed into `y` (`[t, l]`). A token is computed alone, as in a step, so its
+    /// result does not depend on the pass it is in; it is a rounding away from its step's (the
+    /// products' kernel, `m5_xpg`, reads an expert once for several of the tokens that chose
+    /// it and adds a row's blocks in another order). [`PROMPT_ROWS`] tokens a command buffer,
+    /// run again once where the device fails it; false, with `y` not to be used, where the
+    /// experts were given back or the device failed twice.
+    pub(crate) fn experts(&self, mx: &Mix, lat: &[f32], sel: &[u32], t: usize, y: &mut [f32]) -> bool {
+        let (f, l, k) = (mx.f, mx.l, mx.k);
+        assert!(lat.len() == t * l && sel.len() == t * 2 * k && y.len() == t * l && l.is_multiple_of(64) && f.is_multiple_of(64));
+        let wraps = self.wraps.read().unwrap_or_else(|p| p.into_inner());
+        let (Some(b0), Some(b1)) = (wraps[mx.base[0]].2, wraps[mx.base[1]].2) else {
+            return false;
+        };
+        let cap = t.min(PROMPT_ROWS);
+        // The scratch buffer: the inputs, the chosen experts, the activations, the experts'
+        // outputs, the result.
+        let o_sel = 4 * cap * l;
+        let o_it = (o_sel + 4 * cap * 2 * k).next_multiple_of(256);
+        let o_a = (o_it + 4 * cap * k * ITEM).next_multiple_of(256);
+        let o_o = o_a + 4 * cap * k * f;
+        let o_y = o_o + 4 * cap * k * l;
+        let bytes = o_y + 4 * cap * l;
+        let mut scratch = self.scratch.lock().unwrap_or_else(|p| p.into_inner());
+        if scratch.is_none_or(|s| s.1 < bytes) {
+            if let Some((id, _)) = scratch.take() {
+                release(self.be, id);
+            }
+            let Some(id) = new_buf(self.be, bytes) else { return false };
+            *scratch = Some((id, bytes));
+        }
+        let buf = scratch.expect("made above").0;
+        let base = self.f.contents(buf);
+        let mut r0 = 0;
+        while r0 < t {
+            let n = (t - r0).min(cap);
+            // The items: each expert's (token, slot) pairs in the order of the tokens, a few
+            // an item (at most a pair an item: n k of them).
+            let mut by: std::collections::BTreeMap<u32, Vec<[u32; 2]>> = std::collections::BTreeMap::new();
+            for (ti, s) in sel[r0 * 2 * k..(r0 + n) * 2 * k].chunks(2 * k).enumerate() {
+                for (j, &e) in s[..k].iter().enumerate() {
+                    by.entry(e).or_default().push([ti as u32, j as u32]);
+                }
+            }
+            let mut items: Vec<u32> = Vec::with_capacity(n * k * ITEM / 4);
+            for (&e, pairs) in &by {
+                for c in pairs.chunks(PAIRS) {
+                    let at = items.len();
+                    items.extend([e, c.len() as u32]);
+                    items.extend(c.iter().flatten());
+                    items.resize(at + ITEM, 0);
+                }
+            }
+            let ni = items.len() / ITEM;
+            // SAFETY: the buffer holds `cap` rows of each part (sized above), n <= cap, and
+            // at most n k items.
+            unsafe {
+                std::ptr::copy_nonoverlapping(lat[r0 * l..].as_ptr(), base as *mut f32, n * l);
+                std::ptr::copy_nonoverlapping(sel[r0 * 2 * k..].as_ptr(), base.add(o_sel) as *mut u32, n * 2 * k);
+                std::ptr::copy_nonoverlapping(items.as_ptr(), base.add(o_it) as *mut u32, items.len());
+            }
+            let encode = |e: &FastEnc| {
+                let a1 = XpAt {
+                    x: (buf, 0),
+                    y: (buf, o_a),
+                    sel: (buf, o_it),
+                    xrs: l,
+                    yrs: k * f,
+                    ss: 0,
+                };
+                self.enc_xpg(e, [b0, b1], mx.tabs[0], &a1, false, (f, l), Some(mx.clamp), ni);
+                e.barrier();
+                let a2 = XpAt {
+                    x: (buf, o_a),
+                    y: (buf, o_o),
+                    sel: (buf, o_it),
+                    xrs: k * f,
+                    yrs: k * l,
+                    ss: 0,
+                };
+                self.enc_xpg(e, [b0, b1], mx.tabs[1], &a2, true, (l, f), None, ni);
+                e.barrier();
+                let a3 = XpAt {
+                    x: (buf, o_o),
+                    y: (buf, o_y),
+                    sel: (buf, o_sel),
+                    xrs: k * l,
+                    yrs: l,
+                    ss: 2 * k,
+                };
+                self.enc_xsum(e, &a3, mx.norm, (l, k), mx.eps, n);
+            };
+            let run = || run_concurrent_then(self.be, &self.f, &[std::ops::Range { start: 0, end: 1 }], |e, _| encode(e), |_| {}).0;
+            if !run() && !run() {
+                return false;
+            }
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(base.add(o_y) as *const f32, y[r0 * l..].as_mut_ptr(), n * l) };
+            r0 += n;
+        }
+        true
     }
 }
 
@@ -1330,6 +1574,131 @@ mod tests {
             }
             close(&got, &want, 1e-3, "experts");
         }
+    }
+
+    /// The routed experts of a prompt's pass ([`Engine::experts`]: more tokens than a command
+    /// buffer of it takes) are the steps' ([`Op::Xp`] and [`Op::XSum`] on the rows of the
+    /// arena) within rounding, and a token's the same bits whatever the pass it is in; given
+    /// back, the call says so.
+    #[test]
+    fn mistral5_prompt_experts_are_the_steps() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let be: &'static MetalBackend = Box::leak(Box::new(be));
+        let mut seed = 11u64;
+        let s = &mut seed;
+        let (f, l, ne, k) = (320usize, 128usize, 12usize, 10usize);
+        let (nc, nsc) = (f * l / 2, f * l / 32);
+        let mut bytes = PageVec::<u8>::zeroed(2 * ne * (nc + nsc));
+        let (mut t1, mut t2) = (vec![0u64; 2 * ne], vec![0u64; 2 * ne]);
+        let mut at = 0;
+        for e in 0..ne {
+            for tab in [&mut t1, &mut t2] {
+                for (j, n, scale) in [(2 * e + 1, nsc, true), (2 * e, nc, false)] {
+                    for x in &mut bytes[at..at + n] {
+                        let r = ((lcg(s) + 0.5) * 256.0) as u32;
+                        *x = if scale { 118 + (r % 12) as u8 } else { r as u8 };
+                    }
+                    tab[j] = at as u64;
+                    at += n;
+                }
+            }
+        }
+        let mut b = Builder::new(be).unwrap();
+        let (lat, sel, ea, eo, y) = (b.buf(l), b.buf(2 * k), b.buf(k * f), b.buf(k * l), b.buf(l));
+        let norm = b.consts(&rnd(l, 2.0, s));
+        let base = b.wrap(bytes.as_ptr(), bytes.len()).unwrap();
+        let (c1, c2) = (b.offsets(&t1), b.offsets(&t2));
+        let xp = |tab, x, per_slot, y, n_out, n_in, act| Step {
+            op: Op::Xp {
+                base: [base, base],
+                tab,
+                x,
+                per_slot,
+                y,
+                sel,
+                n_out,
+                n_in,
+                k,
+                act,
+            },
+            beside: false,
+        };
+        let steps = vec![
+            xp(c1, lat, false, ea, f, l, Some(6.0)),
+            xp(c2, ea, true, eo, l, f, None),
+            Step {
+                op: Op::XSum {
+                    o: eo,
+                    sel,
+                    norm,
+                    y,
+                    l,
+                    k,
+                    eps: 1e-5,
+                },
+                beside: false,
+            },
+        ];
+        let eng = b.finish(steps).unwrap();
+        let mx = Mix {
+            base: [base, base],
+            tabs: [c1, c2],
+            norm,
+            f,
+            l,
+            k,
+            clamp: 6.0,
+            eps: 1e-5,
+        };
+        let t = PROMPT_ROWS + 43;
+        let xs = rnd(t * l, 2.0, s);
+        let mut sels = Vec::new();
+        for row in 0..t {
+            let mut ids: Vec<usize> = (0..k).map(|j| (row * 7 + j) % ne).collect();
+            ids.sort_unstable();
+            sels.extend(ids.iter().map(|&e| e as u32));
+            sels.extend(rnd(k, 1.0, s).iter().map(|w| w.to_bits()));
+        }
+        // The steps: the tokens by passes of up to RMAX rows.
+        let mut want = Vec::new();
+        for r0 in (0..t).step_by(RMAX) {
+            let n = (t - r0).min(RMAX);
+            let sf: Vec<f32> = sels[r0 * 2 * k..(r0 + n) * 2 * k].iter().map(|v| f32::from_bits(*v)).collect();
+            want.extend(eng.run(
+                0..3,
+                &Pass {
+                    rows: n,
+                    seq: false,
+                    states: &[],
+                },
+                |a| {
+                    a.put(lat, l, &xs[r0 * l..(r0 + n) * l]);
+                    a.put(sel, 2 * k, &sf);
+                },
+                &mut |_, _| {},
+                &|_| false,
+                |a| a.get(y, n, l),
+            ));
+        }
+        assert!(want.iter().any(|v| *v != 0.0));
+        let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        let mut got = vec![0f32; t * l];
+        assert!(eng.experts(&mx, &xs, &sels, t, &mut got));
+        close(&got, &want, 1e-4, "a prompt's pass against its tokens' steps");
+        let want = got.clone();
+        // A pass of other tokens: each one's values again, bit for bit.
+        let (r0, n) = (37, 100);
+        let mut part = vec![0f32; n * l];
+        assert!(eng.experts(&mx, &xs[r0 * l..(r0 + n) * l], &sels[r0 * 2 * k..(r0 + n) * 2 * k], n, &mut part));
+        assert!(
+            same(&part, &want[r0 * l..(r0 + n) * l]),
+            "a token's values depend on the pass it is in"
+        );
+        eng.give_back();
+        assert!(!eng.experts(&mx, &xs, &sels, t, &mut got), "experts given back were read");
+        assert!(eng.take_back());
+        assert!(eng.experts(&mx, &xs, &sels, t, &mut got));
+        assert!(same(&got, &want));
     }
 
     /// A mapped file the device reads in place, after the system has dropped its pages from
