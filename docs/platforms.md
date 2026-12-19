@@ -339,14 +339,16 @@ tokens), which is why the first two criteria read the distribution.
 | pass compared by its products, CUDA | sound, logits apart (of their spread) | wrong device | 
 |---|---|---|
 | the sharp tiny Gemma streamed, bf16 / `q8` / `q4` (0.00004 to 0.00005 nats: passed by both criteria of the distribution) | 0.000000 | **0.97 to 0.98: caught** |
-| the other streamed tiny models (Qwen3, Llama, Qwen3.5, the flat Gemma, MiniCPM, Inkling-2), each format | 0.000000 | 1.29 to 1.42 |
-| the ten families checked by their products, tiny, each format, in memory and streamed | under 0.000001 | 1.0 and more |
+| the other streamed tiny models (Qwen3, Llama, Qwen3.5, the flat Gemma, MiniCPM, Inkling-2), each format | 0.000000 | 1.29 to 1.44 |
+| the ten families checked by their products, tiny, each format, in memory and streamed | 0.000005 at most | 0.57 (Kimi) to 1.57 |
 | Llama-3.2-1B Q4_K_M streamed (DGX Spark) | 0.00000 | 1.30 |
 | Raon-1 nano streamed | 0.00000 | 1.74 |
+| Inkling-2-Mini UD-IQ1_S streamed (a pass of 128 tokens) | 0.00001 | 1.70 |
 | DeepSeek V4.1 Flash UD-IQ1_S (217 GB, streamed) | 0.00001 | 1.66 |
 
 Unrelated logits are 1.4 spreads apart; the tolerance is a tenth of a spread, ten thousand
-times what a sound device gave and a tenth of the nearest wrong one
+times what a sound device gave and a sixth of the nearest wrong one (the tiny Kimi, whose
+distribution is the flattest of them and which the first criterion catches at 1.1 nats)
 (`tests/cuda_streamed_check.rs`: the sharp Gemma with the fault is asserted to pass both
 distribution criteria and fail this one; `tests/cuda_products_check.rs`). The trace of a
 load (`OXINFER_GPU_CHECK_TRACE=1`) prints the figure on every backend, and `oxinfer doctor`
@@ -363,13 +365,14 @@ depends on its layers).
 #### The CPU's own rounding
 
 The reference is the CPU as a reply computes. On quantized weights (`--quant q8` / `q4`, a
-GGUF file) the CPU's decode kernels round each activation to one int8 plane; a device's
-float products of the same weights do not. On most models that is inside the tolerance (the
-tables). On CellGemma E4B loaded as `--quant q8` on a DGX Spark it is not: one step after
-`<bos>` and one more token, the CPU's default step is 0.50 nats from the CUDA device's
-(`q4`: 0.31), and 0.00001 and 0.00000 from it with the CPU's activations in two planes and
-three (`OXINFER_ACT_PLANES`). The load took a sound device out of use every time, and
-`oxinfer doctor`, which did not run that step, read "agrees".
+GGUF file) the CPU's decode kernels round each activation to int8 planes (one, on the Qwen
+and Llama path; two for a dense model of the Gemma family since December 19, below); a
+device's float products of the same weights do not. On most models that is inside the
+tolerance (the tables). On CellGemma E4B loaded as `--quant q8` on a DGX Spark with one
+plane it was not: one step after `<bos>` and one more token, the CPU's step was 0.50 nats
+from the CUDA device's (`q4`: 0.31), and 0.00001 and 0.00000 from it with the CPU's
+activations in two planes and three (`OXINFER_ACT_PLANES`). The load took a sound device out
+of use every time, and `oxinfer doctor`, which did not run that step, read "agrees".
 
 Since December 19 a position that differs from the CPU as a reply computes is compared with
 the CPU's exact products (activations in three planes, exact prompt products) before the
@@ -382,8 +385,20 @@ third block on CUDA:
 [device self-check: 1 position compared with the CPU's exact products: its decode kernels' one-plane rounding of the activations alone is 0.50 nats from the device on this model]
 ```
 
-That the CPU's default step on that model is half a nat from its own exact products at that
-position is the CPU's precision in `q8`, not the check's matter, and is left as found.
+That was the check's half. The other half was the CPU's: a step half a nat from the model's
+own exact products is a wrong step, device or no device, and the reply of that model on the
+CPU parted from the exact one at the 24th or the 43rd token of a 60-token reply (`q4`: the
+8th, or the first). A dense model of the Gemma family now takes two planes on the CPU's
+decode kernels by default (routed models already took three), which costs its steps 1 to 2%
+as `q8` and 3 to 9% as `q4` and brings them to 0.0000001 nats of the exact ones
+([CellGemma](cellgemma.md#the-cpus-steps-in-two-planes) has every figure and the switch
+back). With it the load's check on that model compares three positions with the CPU as a
+reply computes and needs no second reference: 0.00001 nats in `q8` and in `q4`, the logits
+0.0005 and 0.0004 of their spread apart. The comparison with the exact products stays, for
+the models and positions where one plane is still what the CPU computes: the Qwen and Llama
+path, whose decode plans on a CUDA device round as the CPU's one plane does (its steps are
+0.00003 to 0.005 nats from the exact ones on the four models measured, and moving the CPU
+alone would move the two sides of this check apart; the figures are on the CellGemma page).
 
 #### Every family on Metal (December 18)
 
@@ -636,9 +651,20 @@ on the CPU), a whole `-p "Name three colors." --max-tokens 24 --temp 0` run in 5
 at position 31, the device out of use and the reply the sound one word for word (6.67 s);
 `oxinfer doctor --model` 0.00000 nats on the 32-token pass and at the three positions of its
 611-token prompt (16.7 s), and 12.99 to 15.84 nats at all four with the fault, exit 1
-([Mistral 5](mistral-5.md)). **Not run on real weights**: Mistral Large 4, GLM-5.3, LongCat,
-Kimi, Ripple and DeepSeek V4 on CUDA (57 GB to 3.5 TB a release; the line this was measured
-over gave 4 MB/s, four hours for the smallest). Mistral 5 Nano was run on a card with its
+([Mistral 5](mistral-5.md)).
+
+DeepSeek V4.1 Flash on a DGX Spark (December 19; the UD-IQ1_S conversion with its DSpark
+draft, 217 GB on a machine of 121 GB, so it streams and its check is the switch's, below):
+the pass of 32 tokens 0.00000 nats from the CPU's, the logits 0.00001 of their spread apart,
+in 5.3 s (2.7 s on the device, 2.5 s on the CPU; 14.5 s the first time, the files not yet in
+the page cache); with the fault injected 15.09 nats, the device out of use and the reply
+("Red, blue, and green.") the sound one and the one of `--device cpu`, word for word;
+`oxinfer doctor` 0.00000 nats on that pass in 67 s.
+
+**Not run on real weights**: Mistral Large 4 (378 GB the smallest conversion found), GLM-5.3
+(93 GB; the GLM-5.3-Flash on the machine is its running server's), LongCat (138 GB), Kimi
+(580 GB), DeepSeek V4 Flash (82.5 GB) and Ripple (57 GB) on CUDA: the line this was measured
+over gave 3 to 3.6 MB/s on December 19 as on the 18th, five hours for the smallest. Mistral 5 Nano was run on a card with its
 own memory on December 19 (an RTX 5080, the `IQ1_S` and `MXFP4_MOE` conversions, whose
 trunks fit its 16 GB): the load's check 0.02231 and 0.00185 nats in 1.5 to 2.1 s, 30.55 and
 31.59 with the fault and the reply then the CPU's byte for byte
@@ -704,15 +730,16 @@ positions: the short prompt, the long one, the load's steps):
 | | `q8` | 1.63 | 0.01093 | 0.01093 | 22.26 |
 | | `q4` | 1.72 | 0.01880 | 0.01880 | 22.59 |
 | CellGemma E4B safetensors | bf16 | 3.00 | 0.00000 | 0.00002 | 26.80 |
-| | `q8` | 2.64 | 0.00018 against the CPU's exact products (**0.50 against its default ones**) | 0.048 | 29.17 |
-| | `q4` | 2.58 | 0.00056 (**0.31**) | 0.035 | 34.18 |
+| | `q8` | 2.64 | 0.00001 (**0.50** with the CPU's steps in one plane, as they were until that day; 0.00018 from its exact products) | 0.046 | 29.19 |
+| | `q4` | 2.58 | 0.00001 (**0.31**; 0.00056) | 0.035 | 34.16 |
 | Qwen3.8-27B | UD-Q4_K_M | 2.31 | 0.00016 | 0.0032 | 31.06 |
 | | UD-Q3_K_XL | 2.32 | 0.00017 | 0.0097 | 30.78 |
 
 Every spread but one is above 1, where the second criterion is the first; Orpheus's 0.88
 makes its figures 1.3 times larger at a spread of 1. The two CellGemma rows in bold are the
-false alarm the check raised until that day and what it compares now
-([The CPU's own rounding](#the-cpus-own-rounding)). With it, a sound device is at most
+false alarm the check raised until that day and what the CPU's steps are now
+([The CPU's own rounding](#the-cpus-own-rounding); the check on that model costs a whole
+run 0.1 to 0.2 s of 4.9 as `q8` and 0.2 to 0.6 s of 3.5 as `q4`). With it, a sound device is at most
 0.019 nats from the CPU at a load (MiniCPM5 as `q4`) and 0.048 in the doctor's passes, and
 the injected fault at least 12: the tolerance is 13 times the first and a forty-eighth of
 the second.
@@ -728,8 +755,9 @@ are entitled to, and cannot blame a device for something else:
 - the weights are streamed from storage (`--stream`, or a checkpoint too large for the
   machine's memory): the check's passes read weights of their own from storage and push a
   conversation's out of the page cache. `OXINFER_GPU_CHECK_STREAMED=1` runs it all the
-  same, whatever its pass takes. Off by default for every family, by what it costs (the
-  table below).
+  same, whatever its pass takes: the sentence repeated to 32, 64 and 128 tokens in turn
+  until the device takes products of one. Off by default for every family, by what it costs
+  (the table below).
 
   A streamed checkpoint has no decode plan on CUDA, whatever its family: its steps are the
   host's, and the device takes the matrix products of its prompt passes from 32 tokens on.
@@ -756,18 +784,37 @@ are entitled to, and cannot blame a device for something else:
   | CellGemma E4B safetensors (bf16) | 2.46-2.48 s | 3.37-3.44 s | 38% | 0.97-1.01 s (0.62-0.66, 0.23-0.24) | 0.00000 | 52.28 |
   | Qwen3.8-27B UD-Q4_K_M (MTP decoding) | 4.26-4.48 s | 6.77-6.92 s | 57% | 3.02-3.09 s (1.48-1.54, 1.23-1.25) | 0.00000 | 13.42 |
   | Mistral 5 Flash (258 GB on the 121 GB machine, read from storage; December 18) | 13.3, 13.8 s | 27.4, 41.2 s | 2 to 3 times | 6.9, 12.7 s | 0.00000 | 13.96 |
+  | Raon-1 nano safetensors (7.1 GB, bf16) | 1.65-1.67 s | 2.01-2.12 s | 22 to 28% | 0.56-0.60 s (0.40-0.42, 0.10) | 0.00000 | 19.35 |
+  | Inkling-2-Mini UD-IQ1_S (7.8 GB; passes of 32, 64 and 128 tokens, the device takes the last) | 5.41-5.52 s | 12.67-12.71 s | 2.3 times | 7.53-7.55 s (2.28-2.31, 2.26-2.29 for the pass of 128) | 0.00000 | 5.22 |
+  | DeepSeek V4.1 Flash UD-IQ1_S with its DSpark draft (217 GB on the 121 GB machine: streamed by default, its files in the page cache as far as they fit) | 6.11-6.41 s | 11.08-11.76 s | 80% | 5.33-5.36 s (2.65-2.68, 2.47-2.49) | 0.00000 | 15.09 |
 
-  One model of five is inside the 10 to 15% a check may cost to run unasked, and it is the
-  one nobody streams (0.8 GB); the others cost 25 to 57% of a short run with their files in
+  One model of eight is inside the 10 to 15% a check may cost to run unasked, and it is the
+  one nobody streams (0.8 GB); the others cost 22 to 133% of a short run with their files in
   memory, and a checkpoint that is streamed because it does not fit reads every layer from
   storage twice for it ([Mistral 5](mistral-5.md#flash)). So the switch stays a switch, for
-  the Qwen and Llama path, Gemma, MiniCPM and Mistral 5 as measured, and for the other
-  families that stream (Mistral Large 4, DeepSeek V4 / V4.1, Kimi, Ripple, Raon, LongCat,
-  GLM-5.3, Inkling-2), **which were not measured**: no checkpoint of theirs was on the
-  machine but GLM-5.3-Flash and DeepSeek V4.1 Flash, 169 and 217 GB that its running server
-  holds or that were not this work's to read through, and Raon-1 nano came down the line at
-  1 MB/s. The decode steps alone, which is what the switch ran for the first four before,
-  cost 0 to 4% and compare nothing;
+  the Qwen and Llama path, Gemma, MiniCPM, Mistral 5, Raon, Inkling-2 and DeepSeek V4.1 as
+  measured, and for the other families that stream (Mistral Large 4, DeepSeek V4, Kimi,
+  Ripple, LongCat, GLM-5.3), **which were not measured**: no checkpoint of theirs was on
+  the machine but its running server's GLM-5.3-Flash, and the smallest of the others is five
+  hours of its line. Every wrong device of the table is caught at the load and the reply is
+  then the CPU's. The decode steps alone, which is what the switch ran for the first four
+  before, cost 0 to 4% and compare nothing.
+
+  Inkling-2-Mini is the model whose row was a defect until that day. Streamed, a DGX Spark
+  takes its products from 128 tokens on, and its pass of 32 tokens on the host takes 1 s,
+  more than a load gives the shorter passes (0.75 s) before it stops: with the switch on the
+  load took 1.4 s more, said "nothing compared ... a prompt pass of up to 128 tokens sent it
+  no product" of a pass of 32, and the injected fault, which turns the reply to a prompt of
+  651 tokens into another, went by. A check that was asked for now goes on to the longest
+  pass whatever the shorter ones took, and a load that does stop says how far it went and
+  names the doctor (`tests/cuda_check_reach.rs`: a tiny streamed Qwen3 with a floor its
+  passes of 32 and 64 tokens are under and no time for them, sound and with the fault).
+  `oxinfer doctor` of a streamed checkpoint of a family that has a decode plan (Qwen, Llama,
+  Gemma, MiniCPM, Inkling-2) said until then that the device ran none of the model's passes
+  and that the model computed on the CPU, exit code 0, with the fault as without it: it
+  compares the load's pass and its long prompt now (Llama-3.2-1B Q4_K_M `--stream`: 0.00000
+  to 0.00003 nats at four positions, 10.2 to 18.3 with the fault, exit code 1; Inkling-2-Mini
+  0.00000 and 5.2 to 16.8; Raon-1 nano 0.00000 and 10.0 to 19.4);
 - the device ran none of the check's steps (a layer kind without a kernel, `--gpu-decode
   off`, no room for the plan), or, for a family without a decode plan, no product of a prompt
   pass of up to 128 tokens (matrices the card has no kernel for: widths that are not
@@ -784,7 +831,7 @@ passes on the device are then unchecked:
 [device self-check: left out, 0.9 GiB free on the device where its steps may take 3.9]
 [device self-check: left out, the checkpoint is streamed from storage (OXINFER_GPU_CHECK_STREAMED=1 runs it): the products of its prompt passes on the device are unchecked]
 [device self-check: nothing compared, the device ran none of this model's steps (no decode plan for it, or no room for one now)]
-[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it, and a prompt pass of up to 128 tokens sent it no product: no room on it now, or matrices it has no kernel for): its passes on the device, if longer prompts have any, are unchecked]
+[device self-check: nothing compared, the device ran none of this model's passes (no decode plan for it, and a prompt pass of up to 128 tokens sent it no product: no room on it now, matrices it has no kernel for, or products it takes of longer passes only): its passes on the device, if longer prompts have any, are unchecked (`oxinfer doctor --model ...` compares a prompt of 600 tokens)]
 [device self-check: left out, the device check does not run Unlimited-OCR (its prompts are pages, not text): the products its passes send to the device are unchecked]
 ```
 

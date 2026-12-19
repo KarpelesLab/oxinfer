@@ -124,7 +124,10 @@ GPU: its steps are the host's, and the load's device self-check compares a promp
 enough for the device's products instead (32 tokens on CUDA: 0.27 to 0.49 s of the load on a
 DGX Spark, 0.00000 nats from the CPU in bf16, `q8` and `q4`, 10.8 to 20.2 with the fault
 injected, which is caught; [The device self-check](platforms.md#the-device-self-check)).
-Until December 18 the load said that it had compared nothing.
+Until December 18 the load said that it had compared nothing. Forced to stream (`--stream`),
+the check is a switch as for every streamed checkpoint (`OXINFER_GPU_CHECK_STREAMED=1`): the
+same pass in 0.56 to 0.60 s, 0.00000 nats, the fault 19.35 and caught, for 22 to 28% of a
+short run (1.65 to 1.67 s without it, 2.01 to 2.12 s with it), which is why it stays one.
 
 ## Not done
 

@@ -868,6 +868,14 @@ GPU with its own kernels (`src/inkling_cuda.cu`, compiled by NVRTC at the first 
 weight formats the model has, a few seconds; kept in `~/.cache/oxinfer/kernels`,
 `OXINFER_KERNEL_CACHE=DIR` or `0`). The host looks up the embeddings and samples.
 
+A checkpoint that is streamed (`--stream`, or too large for the machine) does not take this
+engine: its steps are the host's and the device takes the matrix products of its prompt
+passes, on a DGX Spark from 128 tokens on for Inkling-2-Mini UD-IQ1_S. The load's device
+self-check is then a switch (`OXINFER_GPU_CHECK_STREAMED=1`), which compares a pass of 128
+tokens and adds 7.3 s to a run of 5.4 s (0.00000 nats sound, 5.22 with the fault injected, caught),
+and `oxinfer doctor --model M --stream` compares that pass and a prompt of 611 tokens in
+25 s ([platforms](platforms.md#on-cuda)).
+
 - **Passes of up to 16 tokens** (decoding, verification) on decode kernels: matvecs (the
   projections of one input in one launch), the chosen experts' rows read in place, the mixes and
   convolutions per token, attention split over the keys and merged with the sink; each such pass

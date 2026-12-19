@@ -1436,6 +1436,21 @@ Not run: the larger builds, a discrete CUDA card (its rule was emulated), and a 
 checkpoint small enough to be resident (its experts stay on the CPU with CUDA: the mapped
 run below).
 
+##### The device self-check on these files (December 19)
+
+The checkpoint streams, so its load leaves the device self-check out and says so
+([platforms](platforms.md#on-cuda)); `OXINFER_GPU_CHECK_STREAMED=1` runs it. Measured on the
+same Spark with the DSpark draft, `-p "Name three colors." --max-tokens 16 --temp 0
+--prompt-cache none`, three runs each, the files in the page cache as far as they fit: 6.11
+to 6.41 s without the check and 11.08 to 11.76 s with it (80% more), the check itself 5.33
+to 5.36 s (one pass of 32 tokens: 2.65 to 2.68 s on the device, 2.47 to 2.49 s on the CPU;
+14.5 s and a run of 40 s the first time, from storage). A sound device is 0.00000 nats from
+the CPU there and its logits 0.00001 of their spread apart; with `OXINFER_CUDA_WRONG=1`
+15.09 nats and 1.66, the device taken out of use and the reply ("Red, blue, and green.")
+that of the sound run and of `--device cpu` (6.22 s). `oxinfer doctor --model` takes 67 s
+and reads 0.00000 on that pass. At 80% of a short run the check stays a switch for this
+family.
+
 ##### The prompt's page faults: huge pages (December 16)
 
 The copy-back timed apart (`dtoh` in `cuda.rs`, a 463-token prompt, the 3.0 GB of results of

@@ -8537,7 +8537,10 @@ seven, after a float prompt and after `int8x3`. So the Gemma models with routed 
 **three planes** (two for the output head) and the routed models' prompt GEMM by default
 (`model::MOE_DECODE_PLANES`, `model::default_prompt_gemm`, the `act_planes` and
 `prompt_gemm` fields of `Model`; `OXINFER_GEMMA_ACT_PLANES=1` and
-`OXINFER_PREFILL_GEMM=fast` are what was before). With these defaults on the Spark: 32.2 to
+`OXINFER_PREFILL_GEMM=fast` are what was before; since December 19 a dense model of that
+family, CellGemma E4B, takes **two planes** on its steps and keeps the fast prompt GEMM, for
+1 to 9% of its decode speed: [CellGemma](cellgemma.md#the-cpus-steps-in-two-planes), which
+also has what one plane costs MiniCPM5, Llama, Orpheus, Qwen3.8 and Raon). With these defaults on the Spark: 32.2 to
 33.8 tok/s on the short prompts and 27.0 to 27.9 on the long one (10 to 12% under one
 plane), and a prompt at 72 to 100 and 106 to 107 tok/s where `fast` read it at 133 to 219
 and 178 to 181 (the float GEMM: 33 to 70 and 98 to 100, so three planes are 1.4 to 2.2 times

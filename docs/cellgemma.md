@@ -290,3 +290,72 @@ sampled lists part), 254 up and 273 down. Decoding is bound by the weights' byte
 (the 282,240-row head 1.44 GB of it), 628 GB/s at 66.9 tok/s, the matvecs alone
 (`OXINFER_DEC_ONLY=barrier,mv`) 703 GB/s, near the bf16 matvec's rate on this GPU; `--quant q8`
 would halve the bytes. llama.cpp's Homebrew build there (5780) does not load Gemma 4.
+
+## The CPU's steps in two planes
+
+On quantized weights (`--quant q8` / `q4`) the CPU's decode kernels round each activation to
+int8 before a product. Until December 19 this model's did so once (one plane), as every
+dense model's did, and a step was then up to 0.04 nats from the model's own float pass on
+ordinary text and half a nat at the worst position met (the second token after `<bos>`,
+which the device self-check of a CUDA load compares: a sound device was taken out of use for
+it, [platforms](platforms.md#the-cpus-own-rounding)). A greedy reply left the float pass's
+text at its 24th or 43rd token as `q8` and at its 8th or first as `q4`.
+
+A dense model of the Gemma family now rounds in **two planes** (the second is the rounding of
+what the first left; the routed Gemma models take three,
+[Gemma 4 26B](gemma-4-26b.md#the-cpus-int8-activations-three-planes-december-2026)).
+Measured with `examples/planes_check` on the released E4B checkpoint, two prompts (28 and
+369 tokens), a float prompt pass and then 100 greedy steps on the decode kernels, each step
+against the float pass's; a DGX Spark (20 threads) and a Threadripper 9970X (16 threads, the
+machine busy with other work):
+
+| | steps: mean KL from the float pass (largest) | replies of the two prompts leaving the float text | Spark, steps tok/s | 9970X, steps tok/s |
+|---|---|---|---|---|
+| `q8`, one plane | 4.7e-3 to 4.9e-3 (3.9e-2) | at step 24 and 43 | 21.5 to 21.8, 20.3 to 20.4 | 10.6 to 11.4, 11.1 to 11.5 |
+| `q8`, two planes (the default) | 7e-8 to 9e-8 (6.6e-7) | neither | 21.1 to 21.5, 20.2 (1 to 2% less) | 10.2 to 10.9, 10.6 to 11.0 (3 to 5%) |
+| `q8`, three planes | 2e-9 | neither | 21.5, 20.1 | |
+| `q4`, one plane | 3.5e-3 to 5.3e-3 | at step 8 and 1 | 39.1 to 39.2, 33.6 to 33.8 | 20.3 to 21.1, 18.7 to 20.2 |
+| `q4`, two planes (the default) | 7.4e-8 to 7.9e-8 | neither | 35.7 to 37.2, 32.1 to 32.9 (3 to 9%) | 18.6 to 20.0, 15.6 to 18.8 (5 to 9%, one round 17% on the busy machine) |
+
+Whole runs of the command line on the CPU (a prompt of 89 tokens, 96 tokens of reply, three
+runs each): `q8` decodes at 21.4 to 22.6 tok/s with one plane and 21.6 to 22.4 with two on
+the Spark, 12.7 to 12.9 and 11.8 to 12.4 on the 9970X (4 to 7%); `q4` at 40.4 to 41.2 and
+37.0 to 39.1 on the Spark (4 to 8%), 20.9 to 22.7 and 19.0 to 19.5 on the 9970X (8 to 15%).
+The replies differ between the two, as they must: one plane's was the one that left the
+float pass's text.
+
+What two planes do not buy cheaply, and what was therefore left:
+
+- **Short passes on the decode kernels** (a pass of up to 15 tokens: the tokens a lookup or
+  a draft proposes, verified at once) share the steps' rounding, so that a verified token
+  is the token a step gives; they take the two planes too and are 23% slower as `q8` on the
+  Spark (67 to 52 tok/s in passes of seven; 16 to 19% on the 9970X) and 37 to 40% as `q4`.
+  Their largest distance from the float pass goes from 1.96 nats to 5.6e-6.
+- **The prompt's matrix products** (passes of 16 tokens and more) keep the engine's fast
+  GEMM, which rounds once: 250 to 315 tok/s on the Spark and a mean 0.005 to 0.011 nats a
+  position from the float pass (1.3 at the worst, the same likeliest token at 499 of 516
+  positions), where the two-plane GEMM reads 151 to 175 tok/s (40 to 45% less; 13 to 21%
+  less on the 9970X) at 3e-7. That is more than correctness may cost unasked:
+  `--prefill-gemm int8x2` (or `exact`) selects it.
+
+`OXINFER_GEMMA_ACT_PLANES=1` gives the steps of before. On a CUDA device nothing changes: a
+dense Gemma's decode plan keeps its one plane there (`model::device_act_planes`), measured
+0.00001 nats from the CPU's two-plane steps at a load of this checkpoint in either format.
+On Metal it was not run.
+
+The other families that round once on the CPU, for comparison (the same tool, the Spark;
+they were left at one plane, because the decode plans of the Qwen and Llama path on a CUDA
+device round as the CPU does, and moving one side alone would part the two):
+
+| model, steps | one plane: mean KL (largest) | two planes | tok/s, one -> two |
+|---|---|---|---|
+| MiniCPM5-15B-A2.5B safetensors `q8` | 1.7e-3 to 4.8e-3 (8e-2), the texts part at step 24 and 1 | 3e-8 to 4e-5 | 34.6 to 35.6 -> 32.8 to 33.1, 29.9 to 30.6 -> 27.8 to 29.9 (2 to 7%) |
+| Llama-3.2-1B Q4_K_M | 3e-5 to 2.9e-4 (1.2e-3), one text parts at step 14 | 5e-9 | 119 to 125 -> 115 to 120, 103 to 105 -> 100 to 102 (3 to 4%; on the 9970X 3 to 10%, Q8_0 5 to 11%) |
+| Orpheus 3B Q4_K_M | 1.3e-4 to 1.7e-4 | 2e-9 | 49.4 to 49.8 -> 47.7 to 48.8, 40.4 to 40.7 -> 39.2 to 39.8 (1 to 4%) |
+| Qwen3.8-27B UD-Q4_K_M | 4.5e-5 to 7.6e-5 (1.9e-3) | 1e-9 | 7.24 -> 6.96, 6.98 -> 6.42 to 6.73 (4 to 8%) |
+| Raon-1 nano `q8` | 3.0e-4 to 5.6e-4 (5.3e-3), one text parts at step 70 | 4e-9 to 8e-9 | 51.9 to 52.2 -> 51.3 to 51.6, 50.7 to 51.6 -> 50.1 to 50.7 (1%) |
+| Raon-1 nano `q4` | 4.3e-5 to 8.8e-4 (4.5e-3), one text parts at step 85 | 7e-10 to 1.4e-8 | 70.8 to 76.6 -> 72.7 to 72.8, 76.8 to 77.1 -> 73.4 to 73.7 (4 to 5%) |
+
+Their steps are a tenth to a hundredth of what CellGemma's were from the float pass, and
+within the cost a correct default may have; they are the next candidates, with their device
+plans moved in the same change.
