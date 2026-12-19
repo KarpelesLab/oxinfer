@@ -25,7 +25,7 @@ use crate::metal::mistral5::{Arena, Builder, Engine, GDP_MAX, GdpDims, Op, Pass,
 
 /// What a model keeps of its steps on the device: built at the first step.
 #[derive(Default)]
-pub(super) struct Steps(std::sync::OnceLock<Option<Plan>>);
+pub(super) struct Steps(std::sync::OnceLock<Result<Plan, String>>);
 
 /// What the host computes inside a pass.
 enum Island {
@@ -139,8 +139,8 @@ pub(super) struct Plan {
     born: crate::clock::Instant,
     /// Where the routed experts are computed and why, for the load's report.
     why: String,
-    /// The output matrix: from `hid` to `logits`.
-    head: std::ops::Range<usize>,
+    /// The output matrix, from `hid` to `logits`, where the device has it.
+    head: Option<std::ops::Range<usize>>,
     hid: Tb,
     logits: Tb,
     /// The routed experts of every mixture are the device's.
@@ -202,7 +202,13 @@ impl Emit {
 }
 
 impl Plan {
-    fn build(m: &Mistral5Model, be: &'static MetalBackend) -> Option<Plan> {
+    /// The plan, or why the steps stay on the host.
+    fn build(m: &Mistral5Model, be: &'static MetalBackend) -> Result<Plan, String> {
+        let mut why = "a part of the model is not taken by the kernels of its steps (OXINFER_DEBUG=1 names a matrix)".to_string();
+        Plan::build_on(m, be, &mut why).ok_or(why)
+    }
+
+    fn build_on(m: &Mistral5Model, be: &'static MetalBackend, why_not: &mut String) -> Option<Plan> {
         let c = &m.cfg;
         let (h, ns, eps, clamp) = (c.dim, c.streams, c.norm_eps, c.clamp);
         let mc = &c.moe;
@@ -672,6 +678,14 @@ impl Plan {
         let body = bodies[0].clone();
         let body_host = bodies.get(1).cloned();
         let moes = m.layers.iter().filter(|l| matches!(l.ffn, Ffn::Moe(..))).count();
+        // With the experts on the host a step stops twice a mixture for them, which bounds it
+        // (30 to 33 tok/s for Nano on an M3 Ultra whatever the trunk's format): the host's own
+        // steps on 4-bit weights are faster than that (39.7), on the release's bf16 (20.5)
+        // and on 8-bit ones (28.1) slower.
+        if moes > 0 && !experts && m.quant == Quant::Q4 {
+            *why_not = "with the routed experts on the CPU the CPU's steps are the faster ones on 4-bit weights".to_string();
+            return None;
+        }
         let why = if moes == 0 {
             String::new()
         } else if experts {
@@ -694,18 +708,22 @@ impl Plan {
             };
             format!("the routed experts on the CPU beside it ({reason})")
         };
-        e.then(Op::Mv {
-            m: b.mat(&m.lm_head, c.vocab_size, h)?,
-            x: hid,
-            y: logits,
-            act: None,
+        // (The output matrix of a streamed checkpoint stays the host's.)
+        let head = b.mat(&m.lm_head, c.vocab_size, h).map(|m| {
+            e.then(Op::Mv {
+                m,
+                x: hid,
+                y: logits,
+                act: None,
+            });
+            e.steps.len() - 1..e.steps.len()
         });
-        let head = e.steps.len() - 1..e.steps.len();
+        let at = e.steps.len();
         // (A replay's outputs are read by nothing: each block's go where its gate was read.)
         for (ord, (&p, &d)) in gdp.iter().zip(&dims).enumerate() {
             e.beside(Op::Gdp { ord, p, z: p[3], d });
         }
-        let replay = head.end..e.steps.len();
+        let replay = at..e.steps.len();
         Some(Plan {
             be,
             gdp,
@@ -832,28 +850,31 @@ impl Mistral5Model<'_> {
     /// Metal, the steps are kept on the host, or the model has a part the kernels do not take
     /// (a matrix streamed from storage, a LoRA, a format without a kernel).
     fn dev_plan(&self) -> Option<&Plan> {
+        self.dev_built()?.as_ref().ok()
+    }
+
+    /// The plan or why there is none; None where the device is not Metal or the steps were
+    /// asked on the host.
+    fn dev_built(&self) -> Option<&Result<Plan, String>> {
         if !asked() {
             return None;
         }
         let be = backend()?;
-        self.dev
-            .0
-            .get_or_init(|| {
-                let t0 = crate::clock::Instant::now();
-                let p = Plan::build(self, be);
-                if std::env::var_os("OXINFER_DEBUG").is_some() {
-                    match &p {
-                        Some(p) => eprintln!(
-                            "[mistral 5 metal steps: built in {:.2} s, the routed experts on the {}]",
-                            t0.elapsed().as_secs_f64(),
-                            if p.experts { "device" } else { "host" }
-                        ),
-                        None => eprintln!("[mistral 5 metal steps: not for this model (the steps stay on the host)]"),
-                    }
+        Some(self.dev.0.get_or_init(|| {
+            let t0 = crate::clock::Instant::now();
+            let p = Plan::build(self, be);
+            if std::env::var_os("OXINFER_DEBUG").is_some() {
+                match &p {
+                    Ok(p) => eprintln!(
+                        "[mistral 5 metal steps: built in {:.2} s, the routed experts on the {}]",
+                        t0.elapsed().as_secs_f64(),
+                        if p.experts { "device" } else { "host" }
+                    ),
+                    Err(why) => eprintln!("[mistral 5 metal steps: the steps stay on the host: {why}]"),
                 }
-                p
-            })
-            .as_ref()
+            }
+            p
+        }))
     }
 
     /// [`Mistral5Model::metal_steps`].
@@ -864,7 +885,10 @@ impl Mistral5Model<'_> {
 
     /// [`Mistral5Model::metal_note`].
     pub(super) fn dev_note(&self) -> Option<String> {
-        let p = self.dev_plan()?;
+        let p = match self.dev_built()? {
+            Ok(p) => p,
+            Err(why) => return Some(format!("the steps on the CPU ({why})")),
+        };
         let mut s = "the steps as a few command buffers on the device".to_string();
         if !p.why.is_empty() {
             s.push_str(", ");
@@ -1145,7 +1169,7 @@ impl Mistral5Model<'_> {
             states: &[],
         };
         let mut out = plan.eng.run(
-            plan.head.clone(),
+            plan.head.clone()?,
             &pass,
             |a| a.put(plan.hid, h, &hidden[..t * h]),
             &mut |_, _| {},

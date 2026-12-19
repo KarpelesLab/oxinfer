@@ -190,12 +190,25 @@ fn mistral5_prompt_products_on_the_device() {
         let before = oxinfer::gpu::metal_passes();
         let (alone, _) = steps(21);
         let n = oxinfer::gpu::metal_passes() - before;
+        // (4-bit weights with the routed experts on the host: the host's steps are the faster
+        // ones, and the load says so.)
+        let device_experts =
+            mapped && oxinfer::gpu::metal_residency() && std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").as_deref() != Ok("0");
+        if quant == Quant::Q4 && !device_experts {
+            assert_eq!(
+                n, 0,
+                "{quant:?} (mapped: {mapped}): steps on the device with the experts on the host"
+            );
+            assert_eq!(m.metal_steps(), None);
+            assert!(m.metal_note().is_some_and(|n| n.contains("the steps on the CPU")));
+            continue;
+        }
         assert!(n >= 21, "{quant:?}: {n} passes on the device for 21 one-token steps");
         // The routed experts are the device's where it reads them in place and keeps them
         // resident (a mapped release, a queue with residency sets), else the host's.
         assert_eq!(
             m.metal_steps(),
-            Some(mapped && oxinfer::gpu::metal_residency() && std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").as_deref() != Ok("0")),
+            Some(device_experts),
             "{quant:?} (mapped: {mapped}): where the routed experts run"
         );
         let before = oxinfer::gpu::metal_passes();

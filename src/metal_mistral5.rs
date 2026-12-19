@@ -303,25 +303,44 @@ impl Builder {
     /// streamed weight, a format without a kernel or without the exact kernels of several
     /// rows).
     pub(crate) fn mat(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Option<Box<Mv>> {
-        if lin.active_lora().is_some() || lin.is_transient() || lin.fold.is_some() {
-            return None;
+        let m = self.mat_of(lin, n_out, n_in);
+        if let Err(why) = &m
+            && std::env::var_os("OXINFER_DEBUG").is_some()
+        {
+            eprintln!("[mistral 5 metal steps: a {n_out} x {n_in} matrix is not taken: {why}]");
+        }
+        m.ok()
+    }
+
+    fn mat_of(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Result<Box<Mv>, &'static str> {
+        if lin.active_lora().is_some() {
+            return Err("a LoRA is on it");
+        }
+        if lin.is_transient() {
+            return Err("it is streamed from storage");
+        }
+        if lin.fold.is_some() {
+            return Err("it is Hadamard-folded");
         }
         let w = lin.as_ref();
         if let crate::gpu::WeightRef::Gguf(g) = &w
             && g.x4
         {
-            return None;
+            return Err("a GGUF format in four-row blocks");
         }
-        let dw = lin.device_weight(n_out, n_in)?;
-        let mw = MvWeight::new(&w, dw, n_out, n_in)?;
+        let dw = lin.device_weight(n_out, n_in).ok_or("the device does not hold it")?;
+        let mw = MvWeight::new(&w, dw, n_out, n_in).ok_or("no matvec kernel for its format")?;
         if let Some(m) = dw.downcast_ref::<MetalWeight>() {
             m.keep_resident(&self.be.residency);
         }
         let (nr, ks) = mv_variant(mw.fmt, n_in);
-        let k = self.be.mvk_pipes(mw.fmt, n_out, n_in, ks, RMAX, false)?;
-        Some(Box::new(Mv {
+        let k = self
+            .be
+            .mvk_pipes(mw.fmt, n_out, n_in, ks, RMAX, false)
+            .ok_or("no kernels of several rows for its format")?;
+        Ok(Box::new(Mv {
             w: mw,
-            pipe: self.be.mv_pipe(mw.fmt, nr, ks)?,
+            pipe: self.be.mv_pipe(mw.fmt, nr, ks).ok_or("no matvec pipeline for its format")?,
             nr,
             ks,
             k,

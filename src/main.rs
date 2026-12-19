@@ -4152,7 +4152,7 @@ fn run_mistral5(mut args: Args) -> Result<()> {
     let size: u64 = oxinfer::safetensors::checkpoint_bytes(&args.model);
     // (A release that a Metal device reads whole in place is kept in memory where it fits what
     // is free now: `mistral5::too_big`.)
-    let native = oxinfer::mistral5::is_native_dir(&args.model) && args.quant == Quant::Bf16;
+    let native = oxinfer::mistral5::is_native_dir(&args.model);
     let (too_big, kept) = oxinfer::mistral5::too_big(size, native && !args.stream);
     if let Some(why) = kept.filter(|_| !args.no_stream && !args.mmap) {
         eprintln!("[{why}]");

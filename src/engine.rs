@@ -3008,7 +3008,7 @@ impl Engine {
         // (A Mistral 5 release that a Metal device reads whole in place is kept in memory where
         // it fits what is free now, unless streaming is asked for: `mistral5::too_big`.)
         let too_big = if family == Family::Mistral5 && too_big && !app_moe {
-            let native = crate::mistral5::is_native_dir(&dir) && opts.quant == Quant::Bf16;
+            let native = crate::mistral5::is_native_dir(&dir);
             let (big, kept) = crate::mistral5::too_big(ckpt_bytes, native && opts.stream_mode == StreamMode::Auto && opts.stream.is_none());
             if let Some(why) = kept {
                 eprintln!("[{why}]");
