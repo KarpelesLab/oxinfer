@@ -82,7 +82,8 @@ fn only_the_guard_sets_pipelines_and_dispatches() {
 #[test]
 fn the_guard_checks_before_each_dispatch() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(root.join("src").join(GUARD)).unwrap();
+    // (A Windows checkout has CRLF line ends; the searches below are written for LF.)
+    let text = std::fs::read_to_string(root.join("src").join(GUARD)).unwrap().replace("\r\n", "\n");
     let mut sends = 0;
     for (name, sel) in [
         ("fn dispatch(", "self.s_dispatch,"),
