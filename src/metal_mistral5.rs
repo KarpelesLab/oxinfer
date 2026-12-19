@@ -364,7 +364,7 @@ impl Builder {
             arena_bytes: self.arena,
             consts,
             steps,
-            own: std::mem::take(&mut self.own),
+            own: std::sync::Mutex::new(std::mem::take(&mut self.own)),
             lock: std::sync::Mutex::new(()),
         })
     }
@@ -422,7 +422,7 @@ pub(crate) struct Engine {
     arena_bytes: usize,
     consts: Id,
     steps: Vec<Step>,
-    own: Vec<Id>,
+    own: std::sync::Mutex<Vec<Id>>,
     /// One pass at a time: the arena is the pass's.
     lock: std::sync::Mutex<()>,
 }
@@ -433,12 +433,13 @@ unsafe impl Sync for Engine {}
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        let own = std::mem::take(self.own.get_mut().unwrap_or_else(|p| p.into_inner()));
         if let Some(r) = &self.be.residency
-            && !self.own.is_empty()
+            && !own.is_empty()
         {
-            r.update(&self.own, false);
+            r.update(&own, false);
         }
-        for &id in self.own.iter().chain([&self.arena, &self.consts]) {
+        for &id in own.iter().chain([&self.arena, &self.consts]) {
             release(self.be, id);
         }
     }
@@ -480,6 +481,24 @@ impl Arena<'_> {
 }
 
 impl Engine {
+    /// Gives back buffers of [`Builder::wrap`] (out of the residency set, released: their
+    /// pages are the system's to drop again), once no pass runs. No step that binds them may
+    /// run afterwards.
+    pub(crate) fn give_back(&self, ws: &[Wrap]) {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut own = self.own.lock().unwrap_or_else(|p| p.into_inner());
+        let ids: Vec<Id> = ws.iter().map(|w| w.0).filter(|id| own.contains(id)).collect();
+        if let Some(r) = &self.be.residency
+            && !ids.is_empty()
+        {
+            r.update(&ids, false);
+        }
+        for id in &ids {
+            release(self.be, *id);
+        }
+        own.retain(|id| !ids.contains(id));
+    }
+
     /// Runs steps `range` on `rows` rows: `before` fills the pass's inputs, `host` computes
     /// the islands, `wants` says which [`Op::Cut`]s the pass takes, `after` reads the results.
     /// A command buffer the device fails is encoded and run again once (nothing it reads was

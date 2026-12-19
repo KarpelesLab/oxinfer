@@ -1174,6 +1174,23 @@ pub struct Mistral5Model<'a> {
     dev: dev::Steps,
 }
 
+/// Whether a checkpoint of `bytes` is streamed from storage by default, and where a release
+/// (`native`: Mistral's own files, whose experts a device can read in place) over the general
+/// rule's 60% of memory is kept whole all the same, why (a line for the load to print): on
+/// Metal, see `mistral5_gpu.rs`.
+pub fn too_big(bytes: u64, native: bool) -> (bool, Option<String>) {
+    let big = crate::mistral4::too_big(bytes);
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    if big
+        && native
+        && let Some(why) = dev::kept_whole(bytes)
+    {
+        return (false, Some(why));
+    }
+    let _ = native;
+    (big, None)
+}
+
 /// Weight streaming for a checkpoint that does not fit in memory (as Mistral Large 4).
 pub fn default_stream() -> crate::stream::StreamOptions {
     crate::mistral4::default_stream()
@@ -2854,6 +2871,24 @@ impl<'a> Mistral5Model<'a> {
         return self.dev_experts();
         #[allow(unreachable_code)]
         None
+    }
+
+    /// Where the steps run as command buffers of the family's own on a Metal device: what
+    /// runs there and where the routed experts are computed, with the reason, for the load's
+    /// report (the steps are built by this call). None where the steps are the host's.
+    pub fn metal_note(&self) -> Option<String> {
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        return self.dev_note();
+        #[allow(unreachable_code)]
+        None
+    }
+
+    /// Tests: gives the routed experts a Metal device kept in memory back to the system, as
+    /// memory pressure does.
+    #[doc(hidden)]
+    pub fn metal_give_back(&self) {
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        self.dev_give_back("asked to");
     }
 
     /// Whether the experts' pages may be locked in memory for a device to read them in place:

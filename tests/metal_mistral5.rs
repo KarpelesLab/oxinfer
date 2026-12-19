@@ -275,6 +275,25 @@ fn mistral5_prompt_products_on_the_device() {
                 "{quant:?}: steps after going back inside a recorded pass"
             );
         }
+        // The experts given back to the system in the middle of a reply (what memory pressure
+        // does): the steps go on, the host's experts beside the device's part, within rounding
+        // of the steps before.
+        if m.metal_steps() == Some(true) {
+            let mut s = m.new_session();
+            let mut hs: Vec<f32> = ids[..10].iter().flat_map(|&t| m.forward_hidden(&mut s, &[t])).collect();
+            m.metal_give_back();
+            assert_eq!(m.metal_steps(), Some(false), "{quant:?}: the experts were not given back");
+            let before = oxinfer::gpu::metal_passes();
+            hs.extend(ids[10..21].iter().flat_map(|&t| m.forward_hidden(&mut s, &[t])));
+            assert!(oxinfer::gpu::metal_passes() - before >= 11, "{quant:?}: the steps left the device");
+            assert!(bits(&hs[..10 * h], &alone[..10 * h]), "{quant:?}: the steps before the experts were given back");
+            let d = diff(&hs, &alone);
+            eprintln!("{quant:?}: steps with the experts given back after 10 tokens within {d:.2e} of the steps with them");
+            if quant == Quant::Bf16 {
+                assert!(d <= 1e-4 * scale, "{quant:?}: steps after the experts were given back differ by {d}");
+            }
+            assert!(m.metal_note().is_some_and(|n| n.contains("experts")));
+        }
     }
     // A GGUF conversion, in both layouts: the steps are the device's in the file's formats,
     // its routed experts (ggml matrices) the host's beside them.

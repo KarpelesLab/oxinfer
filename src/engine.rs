@@ -3005,6 +3005,18 @@ impl Engine {
             moe_big && crate::mistral4::too_big(ckpt_bytes)
         };
         let too_big = too_big || (family == Family::Longcat && crate::longcat::too_big(crate::safetensors::checkpoint_bytes(&dir)));
+        // (A Mistral 5 release that a Metal device reads whole in place is kept in memory where
+        // it fits what is free now, unless streaming is asked for: `mistral5::too_big`.)
+        let too_big = if family == Family::Mistral5 && too_big && !app_moe {
+            let native = crate::mistral5::is_native_dir(&dir) && opts.quant == Quant::Bf16;
+            let (big, kept) = crate::mistral5::too_big(ckpt_bytes, native && opts.stream_mode == StreamMode::Auto && opts.stream.is_none());
+            if let Some(why) = kept {
+                eprintln!("[{why}]");
+            }
+            big
+        } else {
+            too_big
+        };
         // Too big for memory: streamed with a page-cache budget unless told otherwise
         // (2.5-3.5x faster than demand paging on the 378 GB UD-Q2_K_XL, see the README).
         // Qwen and Gemma checkpoints larger than this device holds (a 27B on a 12 GB phone)
@@ -3435,6 +3447,9 @@ impl Engine {
                 }
                 if let Some(so) = stream.clone() {
                     streamer = Some(crate::stream::attach_mistral5(&mut model, files, so)?);
+                }
+                if let Some(note) = model.metal_note() {
+                    eprintln!("[Mistral 5 on Metal: {note}]");
                 }
                 let model = arena.keep(model);
                 let c = &model.cfg;

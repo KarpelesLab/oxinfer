@@ -123,6 +123,19 @@ pub(super) struct Plan {
     x0: Tb,
     out: Tb,
     body: std::ops::Range<usize>,
+    /// The blocks again with every mixture's routed experts on the host, where `body` has any
+    /// on the device: what a pass runs once they were given back ([`Plan::give_back`]).
+    body_host: Option<std::ops::Range<usize>>,
+    /// The buffers over the experts in the mapped files, and their bytes.
+    xwraps: Vec<Wrap>,
+    xbytes: usize,
+    /// Whether the experts were given back; a pass holds it for reading.
+    given_back: std::sync::RwLock<bool>,
+    /// When the system's memory pressure was last asked (ms since the plan was built).
+    asked_at: std::sync::atomic::AtomicU64,
+    born: crate::clock::Instant,
+    /// Where the routed experts are computed and why, for the load's report.
+    why: String,
     /// The output matrix: from `hid` to `logits`.
     head: std::ops::Range<usize>,
     hid: Tb,
@@ -130,6 +143,10 @@ pub(super) struct Plan {
     /// The routed experts of every mixture are the device's.
     experts: bool,
 }
+
+// SAFETY: `xwraps` are Metal buffers of the engine, given back under its lock and once.
+unsafe impl Send for Plan {}
+unsafe impl Sync for Plan {}
 
 fn backend() -> Option<&'static MetalBackend> {
     crate::gpu::active()?.as_any()?.downcast_ref::<MetalBackend>()
@@ -269,7 +286,6 @@ impl Plan {
             && (1..=8).contains(&g.kernel);
         let mut gdp: Vec<[Tb; 6]> = Vec::new();
         let mut dims: Vec<GdpDims> = Vec::new();
-        let mut cur = 0;
         let mut experts = true;
         let nb = m.layers.len();
         let clamp_at = b.consts(&[clamp]);
@@ -303,346 +319,392 @@ impl Plan {
                 eps,
             });
         }
-        let mut last: Option<Last> = None;
-        for (l, layer) in m.layers.iter().enumerate() {
-            let (sc, lat, lg) = (scs[l % 2], lats[l % 2], lgs[l % 2]);
-            // The block's reads: the mixer's and, of a mixture, the shortcut's.
-            let norm = b.consts(&layer.norm);
-            let mut reads: Vec<(&[f32], usize, Tb)> = vec![(&layer.conn.read, norm, xa)];
-            let moe = match &layer.ffn {
-                Ffn::Moe(me, w, norm) => {
-                    reads.push((w, b.consts(norm), sc));
-                    Some(me)
-                }
-                _ => None,
-            };
-            match last.take() {
-                Some(w) => write_read(&mut e, &mut b, w, &reads, (h, ns, eps)),
-                None => {
-                    for (i, &(w, norm, out)) in reads.iter().enumerate() {
-                        let op = Op::Read {
-                            x: x[cur],
-                            w: b.consts(w),
-                            norm,
-                            out,
-                            h,
-                            ns,
-                            eps,
-                        };
-                        if i == 0 { e.then(op) } else { e.beside(op) }
+        let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut xwraps: Vec<Wrap> = Vec::new();
+        let mut xbytes = 0;
+        // The blocks, then (where a mixture's experts are the device's) the blocks again with
+        // all of them on the host: the same buffers, for a pass after the experts were given
+        // back to the system.
+        for force_host in [false, true] {
+            if force_host && xwraps.is_empty() {
+                break;
+            }
+            let start = e.steps.len();
+            let mut cur = 0;
+            let mut ord = 0;
+            let mut last: Option<Last> = None;
+            for (l, layer) in m.layers.iter().enumerate() {
+                let (sc, lat, lg) = (scs[l % 2], lats[l % 2], lgs[l % 2]);
+                // The block's reads: the mixer's and, of a mixture, the shortcut's.
+                let norm = b.consts(&layer.norm);
+                let mut reads: Vec<(&[f32], usize, Tb)> = vec![(&layer.conn.read, norm, xa)];
+                let moe = match &layer.ffn {
+                    Ffn::Moe(me, w, norm) => {
+                        reads.push((w, b.consts(norm), sc));
+                        Some(me)
+                    }
+                    _ => None,
+                };
+                match last.take() {
+                    Some(w) => write_read(&mut e, &mut b, w, &reads, (h, ns, eps)),
+                    None => {
+                        for (i, &(w, norm, out)) in reads.iter().enumerate() {
+                            let op = Op::Read {
+                                x: x[cur],
+                                w: b.consts(w),
+                                norm,
+                                out,
+                                h,
+                                ns,
+                                eps,
+                            };
+                            if i == 0 { e.then(op) } else { e.beside(op) }
+                        }
                     }
                 }
-            }
-            let id = e.island(Island::Capture { l, x: x[cur] });
-            e.then(Op::Cut(id));
-            // A mixture's experts on the device where one buffer holds them, else on the
-            // host beside the device's part of the block.
-            let dev = moe
-                .filter(|me| on_device && me.packed.len() == mc.experts && (1..=2).contains(&me.spans.len()))
-                .and_then(|me| {
-                    let (f, la) = (mc.hidden, mc.latent);
-                    let sized = |p: &Packed, n: usize| p.codes.len() == n / 2 && p.scales.len() == n / 32;
-                    me.packed
-                        .iter()
-                        .all(|p| sized(&p[0], f * la) && sized(&p[1], f * la))
-                        .then_some(())?;
-                    // (A mixture over two files of a release: a buffer each, the second one's
-                    // tensors marked in the table.)
-                    let first = b.wrap(me.spans[0].0 as *const u8, me.spans[0].1)?;
-                    let base = match me.spans.get(1) {
-                        Some(sp) => [first, b.wrap(sp.0 as *const u8, sp.1)?],
-                        None => [first, first],
-                    };
-                    let at = |m: &[u8]| -> Option<u64> {
-                        let a = m.as_ptr() as usize;
-                        let i = me.spans.iter().position(|sp| sp.0 <= a && a + m.len() <= sp.0 + sp.1)?;
-                        Some((a - me.spans[i].0) as u64 | (i as u64) << 63)
-                    };
-                    let tab = |b: &mut Builder, w: usize| -> Option<usize> {
-                        let mut offs = Vec::with_capacity(2 * me.packed.len());
-                        for p in &me.packed {
-                            offs.push(at(p[w].codes)?);
-                            offs.push(at(p[w].scales)?);
-                        }
-                        Some(b.offsets(&offs))
-                    };
-                    let (t1, t2) = (tab(&mut b, 0)?, tab(&mut b, 1)?);
-                    Some((base, t1, t2))
-                });
-            let hosted = moe.is_some() && dev.is_none();
-            experts &= !hosted;
-            // The routed experts' own chain, from the shortcut to their output `r`: on the
-            // device each of its operations runs beside one of the block's (`side`), which
-            // neither reads what it writes nor writes what it reads.
-            let mut side: std::collections::VecDeque<Op> = std::collections::VecDeque::new();
-            let mut y2 = None;
-            if let Some(me) = moe {
-                side.push_back(Op::Mv {
-                    m: b.mat(&me.down, mc.latent, h)?,
-                    x: sc,
-                    y: lat,
-                    act: None,
-                });
-                let up = Op::Mv {
-                    m: b.mat(&me.up, h, mc.latent)?,
-                    x: ylat,
-                    y: r,
-                    act: None,
-                };
-                y2 = Some(r);
-                if let Some((base, t1, t2)) = dev {
-                    let (ne, k, f, la) = (mc.experts, mc.top_k, mc.hidden, mc.latent);
-                    side.push_back(Op::Router {
-                        w: b.consts(&me.router),
+                let id = e.island(Island::Capture { l, x: x[cur] });
+                e.then(Op::Cut(id));
+                // A mixture's experts on the device where one buffer holds them, else on the
+                // host beside the device's part of the block.
+                let dev = moe
+                    .filter(|me| on_device && !force_host && me.packed.len() == mc.experts && (1..=2).contains(&me.spans.len()))
+                    .and_then(|me| {
+                        let (f, la) = (mc.hidden, mc.latent);
+                        let sized = |p: &Packed, n: usize| p.codes.len() == n / 2 && p.scales.len() == n / 32;
+                        me.packed
+                            .iter()
+                            .all(|p| sized(&p[0], f * la) && sized(&p[1], f * la))
+                            .then_some(())?;
+                        // (A mixture over two files of a release: a buffer each, the second one's
+                        // tensors marked in the table.)
+                        let first = b.wrap(me.spans[0].0 as *const u8, me.spans[0].1)?;
+                        let base = match me.spans.get(1) {
+                            Some(sp) => [first, b.wrap(sp.0 as *const u8, sp.1)?],
+                            None => [first, first],
+                        };
+                        let at = |m: &[u8]| -> Option<u64> {
+                            let a = m.as_ptr() as usize;
+                            let i = me.spans.iter().position(|sp| sp.0 <= a && a + m.len() <= sp.0 + sp.1)?;
+                            Some((a - me.spans[i].0) as u64 | (i as u64) << 63)
+                        };
+                        let tab = |b: &mut Builder, w: usize| -> Option<usize> {
+                            let mut offs = Vec::with_capacity(2 * me.packed.len());
+                            for p in &me.packed {
+                                offs.push(at(p[w].codes)?);
+                                offs.push(at(p[w].scales)?);
+                            }
+                            Some(b.offsets(&offs))
+                        };
+                        let (t1, t2) = (tab(&mut b, 0)?, tab(&mut b, 1)?);
+                        xwraps.push(first);
+                        xwraps.extend(me.spans.get(1).map(|_| base[1]));
+                        xbytes += me.spans.iter().map(|sp| sp.1).sum::<usize>();
+                        Some((base, t1, t2))
+                    });
+                let hosted = moe.is_some() && dev.is_none();
+                if !force_host {
+                    experts &= !hosted;
+                }
+                // The routed experts' own chain, from the shortcut to their output `r`: on the
+                // device each of its operations runs beside one of the block's (`side`), which
+                // neither reads what it writes nor writes what it reads.
+                let mut side: std::collections::VecDeque<Op> = std::collections::VecDeque::new();
+                let mut y2 = None;
+                if let Some(me) = moe {
+                    side.push_back(Op::Mv {
+                        m: b.mat(&me.down, mc.latent, h)?,
                         x: sc,
-                        out: lg,
-                        h,
-                        ne,
-                    });
-                    side.push_back(Op::Route {
-                        logits: lg,
-                        bias: b.consts(&me.bias),
-                        sel,
-                        ne,
-                        k,
-                        scale: mc.scale,
-                        on_logits: mc.bias_on_logits,
-                    });
-                    side.push_back(Op::Xp {
-                        base,
-                        tab: t1,
-                        x: lat,
-                        per_slot: false,
-                        y: ea,
-                        sel,
-                        n_out: f,
-                        n_in: la,
-                        k,
-                        act: Some(clamp),
-                    });
-                    side.push_back(Op::Xp {
-                        base,
-                        tab: t2,
-                        x: ea,
-                        per_slot: true,
-                        y: eo,
-                        sel,
-                        n_out: la,
-                        n_in: f,
-                        k,
+                        y: lat,
                         act: None,
                     });
-                    side.push_back(Op::XSum {
-                        o: eo,
-                        sel,
-                        norm: b.consts(&me.norm),
-                        y: ylat,
-                        l: la,
-                        k,
-                        eps,
-                    });
-                }
-                side.push_back(up);
-            }
-            // The mixer: its projections (and, beside them, the shortcut's to the experts'
-            // latent space and the router), the recurrence or the host's attention, its
-            // output matrix.
-            match &layer.mixer {
-                Mixer::Gdp(gd) => {
-                    let ms = [
-                        (&gd.q, gq),
-                        (&gd.k, gk),
-                        (&gd.v, gv),
-                        (&gd.gate, inner),
-                        (&gd.decay, g.heads),
-                        (&gd.beta, g.heads * g.householder),
-                    ];
-                    // (The device's recurrence: the block's own rows, see `Plan::gdp`.)
-                    let gp = if gdp_dev { ms.map(|(_, n)| b.buf(n)) } else { gp };
-                    for (i, (lin, n)) in ms.into_iter().enumerate() {
-                        let op = Op::Mv {
-                            m: b.mat(lin, n, h)?,
-                            x: xa,
-                            y: gp[i],
+                    let up = Op::Mv {
+                        m: b.mat(&me.up, h, mc.latent)?,
+                        x: ylat,
+                        y: r,
+                        act: None,
+                    };
+                    y2 = Some(r);
+                    if let Some((base, t1, t2)) = dev {
+                        let (ne, k, f, la) = (mc.experts, mc.top_k, mc.hidden, mc.latent);
+                        side.push_back(Op::Router {
+                            w: b.consts(&me.router),
+                            x: sc,
+                            out: lg,
+                            h,
+                            ne,
+                        });
+                        side.push_back(Op::Route {
+                            logits: lg,
+                            bias: b.consts(&me.bias),
+                            sel,
+                            ne,
+                            k,
+                            scale: mc.scale,
+                            on_logits: mc.bias_on_logits,
+                        });
+                        side.push_back(Op::Xp {
+                            base,
+                            tab: t1,
+                            x: lat,
+                            per_slot: false,
+                            y: ea,
+                            sel,
+                            n_out: f,
+                            n_in: la,
+                            k,
+                            act: Some(clamp),
+                        });
+                        side.push_back(Op::Xp {
+                            base,
+                            tab: t2,
+                            x: ea,
+                            per_slot: true,
+                            y: eo,
+                            sel,
+                            n_out: la,
+                            n_in: f,
+                            k,
                             act: None,
-                        };
-                        if i == 0 { e.then(op) } else { e.beside(op) }
+                        });
+                        side.push_back(Op::XSum {
+                            o: eo,
+                            sel,
+                            norm: b.consts(&me.norm),
+                            y: ylat,
+                            l: la,
+                            k,
+                            eps,
+                        });
                     }
-                    e.beside_from(&mut side, if dev.is_some() { 2 } else { 1 });
-                    // (The host's experts beside the device's part of the block from here,
-                    // or from after the host's recurrence.)
-                    let fork = |e: &mut Emit| {
+                    side.push_back(up);
+                }
+                // The mixer: its projections (and, beside them, the shortcut's to the experts'
+                // latent space and the router), the recurrence or the host's attention, its
+                // output matrix.
+                match &layer.mixer {
+                    Mixer::Gdp(gd) => {
+                        let ms = [
+                            (&gd.q, gq),
+                            (&gd.k, gk),
+                            (&gd.v, gv),
+                            (&gd.gate, inner),
+                            (&gd.decay, g.heads),
+                            (&gd.beta, g.heads * g.householder),
+                        ];
+                        // (The device's recurrence: the block's own rows, see `Plan::gdp`.)
+                        let gp = match gdp.get(ord) {
+                            Some(g) => *g,
+                            None if gdp_dev => ms.map(|(_, n)| b.buf(n)),
+                            None => gp,
+                        };
+                        for (i, (lin, n)) in ms.into_iter().enumerate() {
+                            let op = Op::Mv {
+                                m: b.mat(lin, n, h)?,
+                                x: xa,
+                                y: gp[i],
+                                act: None,
+                            };
+                            if i == 0 { e.then(op) } else { e.beside(op) }
+                        }
+                        e.beside_from(&mut side, if dev.is_some() { 2 } else { 1 });
+                        // (The host's experts beside the device's part of the block from here,
+                        // or from after the host's recurrence.)
+                        let fork = |e: &mut Emit| {
+                            if hosted {
+                                let id = e.island(Island::Routed { l, sc, lat, y: ylat });
+                                e.then(Op::Fork(id));
+                            }
+                        };
+                        if gdp_dev {
+                            fork(&mut e);
+                            let d = GdpDims {
+                                nh: g.heads,
+                                r: g.householder,
+                                dk: g.qk_dim,
+                                dv: g.v_dim,
+                                kn: g.kernel,
+                                update_major: c.update_major,
+                                decay_min: g.decay_min,
+                                eps,
+                                conv_w: b.consts(&gd.conv_w),
+                                a: b.consts(&gd.a),
+                                dt_bias: b.consts(&gd.dt_bias),
+                                norm: b.consts(&gd.norm),
+                            };
+                            e.then(Op::Gdp { ord, p: gp, z, d });
+                            if gdp.len() == ord {
+                                gdp.push(gp);
+                                dims.push(d);
+                            }
+                            ord += 1;
+                            if !hosted {
+                                e.beside_from(&mut side, 1);
+                            }
+                        } else {
+                            let id = e.island(Island::Gdp { l, p: gp, z });
+                            e.then(Op::Host(id));
+                            fork(&mut e);
+                        }
+                        e.then(Op::Mv {
+                            m: b.mat(&gd.out, h, inner)?,
+                            x: z,
+                            y: o,
+                            act: None,
+                        });
+                    }
+                    Mixer::Attn(a) => {
+                        e.then(Op::Mv {
+                            m: b.mat(&a.q, aq, h)?,
+                            x: xa,
+                            y: tq,
+                            act: None,
+                        });
+                        e.beside(Op::Mv {
+                            m: b.mat(&a.k, akv, h)?,
+                            x: xa,
+                            y: tk,
+                            act: None,
+                        });
+                        e.beside(Op::Mv {
+                            m: b.mat(&a.v, akv, h)?,
+                            x: xa,
+                            y: tv,
+                            act: None,
+                        });
+                        e.beside_from(&mut side, if dev.is_some() { 2 } else { 1 });
+                        let id = e.island(Island::Attn {
+                            l,
+                            xa,
+                            q: tq,
+                            k: tk,
+                            v: tv,
+                            att,
+                        });
+                        e.then(Op::Host(id));
                         if hosted {
                             let id = e.island(Island::Routed { l, sc, lat, y: ylat });
                             e.then(Op::Fork(id));
                         }
-                    };
-                    if gdp_dev {
-                        fork(&mut e);
-                        let d = GdpDims {
-                            nh: g.heads,
-                            r: g.householder,
-                            dk: g.qk_dim,
-                            dv: g.v_dim,
-                            kn: g.kernel,
-                            update_major: c.update_major,
-                            decay_min: g.decay_min,
-                            eps,
-                            conv_w: b.consts(&gd.conv_w),
-                            a: b.consts(&gd.a),
-                            dt_bias: b.consts(&gd.dt_bias),
-                            norm: b.consts(&gd.norm),
-                        };
-                        e.then(Op::Gdp {
-                            ord: gdp.len(),
-                            p: gp,
-                            z,
-                            d,
+                        e.then(Op::Mv {
+                            m: b.mat(&a.o, h, aq)?,
+                            x: att,
+                            y: o,
+                            act: None,
                         });
-                        gdp.push(gp);
-                        dims.push(d);
-                        if !hosted {
-                            e.beside_from(&mut side, 1);
-                        }
-                    } else {
-                        let id = e.island(Island::Gdp { l, p: gp, z });
-                        e.then(Op::Host(id));
-                        fork(&mut e);
                     }
-                    e.then(Op::Mv {
-                        m: b.mat(&gd.out, h, inner)?,
-                        x: z,
-                        y: o,
-                        act: None,
-                    });
                 }
-                Mixer::Attn(a) => {
-                    e.then(Op::Mv {
-                        m: b.mat(&a.q, aq, h)?,
-                        x: xa,
-                        y: tq,
-                        act: None,
-                    });
-                    e.beside(Op::Mv {
-                        m: b.mat(&a.k, akv, h)?,
-                        x: xa,
-                        y: tk,
-                        act: None,
-                    });
-                    e.beside(Op::Mv {
-                        m: b.mat(&a.v, akv, h)?,
-                        x: xa,
-                        y: tv,
-                        act: None,
-                    });
-                    e.beside_from(&mut side, if dev.is_some() { 2 } else { 1 });
-                    let id = e.island(Island::Attn {
-                        l,
-                        xa,
-                        q: tq,
-                        k: tk,
-                        v: tv,
-                        att,
-                    });
-                    e.then(Op::Host(id));
-                    if hosted {
-                        let id = e.island(Island::Routed { l, sc, lat, y: ylat });
-                        e.then(Op::Fork(id));
+                // (The host's experts end before their output is read: the join. Then `up`.)
+                let beside = |e: &mut Emit, side: &mut std::collections::VecDeque<Op>| {
+                    if !hosted {
+                        e.beside_from(side, 1);
                     }
-                    e.then(Op::Mv {
-                        m: b.mat(&a.o, h, aq)?,
-                        x: att,
-                        y: o,
-                        act: None,
-                    });
+                };
+                beside(&mut e, &mut side);
+                let kw: Vec<f32> = layer.conn.keep.iter().chain(&layer.conn.write).copied().collect();
+                let next = (cur + 1) % 3;
+                let w = Last {
+                    xi: x[cur],
+                    y: o,
+                    y2: None,
+                    kw,
+                    xo: x[next],
+                };
+                cur = next;
+                let Some(fc) = &layer.ffn_conn else {
+                    if moe.is_some() {
+                        return None;
+                    }
+                    last = Some(w);
+                    continue;
+                };
+                let norm = b.consts(&layer.ffn_norm);
+                write_read(&mut e, &mut b, w, &[(&fc.read, norm, xa)], (h, ns, eps));
+                beside(&mut e, &mut side);
+                let mlp = match &layer.ffn {
+                    Ffn::Dense(d) => d,
+                    Ffn::Moe(me, ..) => &me.shared,
+                    Ffn::None => return None,
+                };
+                e.then(Op::Mv {
+                    m: b.mat(&mlp.w1, mlp.inter, h)?,
+                    x: xa,
+                    y: act,
+                    act: Some(clamp_at),
+                });
+                beside(&mut e, &mut side);
+                e.then(Op::Mv {
+                    m: b.mat(&mlp.w2, h, mlp.inter)?,
+                    x: act,
+                    y: o,
+                    act: None,
+                });
+                beside(&mut e, &mut side);
+                if hosted {
+                    e.then(Op::Join);
                 }
-            }
-            // (The host's experts end before their output is read: the join. Then `up`.)
-            let beside = |e: &mut Emit, side: &mut std::collections::VecDeque<Op>| {
-                if !hosted {
-                    e.beside_from(side, 1);
+                while let Some(op) = side.pop_front() {
+                    e.then(op);
                 }
-            };
-            beside(&mut e, &mut side);
-            let kw: Vec<f32> = layer.conn.keep.iter().chain(&layer.conn.write).copied().collect();
-            let next = (cur + 1) % 3;
-            let w = Last {
-                xi: x[cur],
-                y: o,
-                y2: None,
-                kw,
-                xo: x[next],
-            };
-            cur = next;
-            let Some(fc) = &layer.ffn_conn else {
-                if moe.is_some() {
-                    return None;
-                }
-                last = Some(w);
-                continue;
-            };
-            let norm = b.consts(&layer.ffn_norm);
-            write_read(&mut e, &mut b, w, &[(&fc.read, norm, xa)], (h, ns, eps));
-            beside(&mut e, &mut side);
-            let mlp = match &layer.ffn {
-                Ffn::Dense(d) => d,
-                Ffn::Moe(me, ..) => &me.shared,
-                Ffn::None => return None,
-            };
-            e.then(Op::Mv {
-                m: b.mat(&mlp.w1, mlp.inter, h)?,
-                x: xa,
-                y: act,
-                act: Some(clamp_at),
-            });
-            beside(&mut e, &mut side);
-            e.then(Op::Mv {
-                m: b.mat(&mlp.w2, h, mlp.inter)?,
-                x: act,
-                y: o,
-                act: None,
-            });
-            beside(&mut e, &mut side);
-            if hosted {
-                e.then(Op::Join);
+                let kw: Vec<f32> = fc.keep.iter().chain(&fc.write).copied().collect();
+                let next = (cur + 1) % 3;
+                last = Some(Last {
+                    xi: x[cur],
+                    y: o,
+                    y2,
+                    kw,
+                    xo: x[next],
+                });
+                cur = next;
             }
-            while let Some(op) = side.pop_front() {
-                e.then(op);
+            let norm = b.consts(&m.final_norm);
+            match last.take() {
+                Some(w) => write_read(&mut e, &mut b, w, &[(&m.final_read, norm, out)], (h, ns, eps)),
+                None => e.then(Op::Read {
+                    x: x[cur],
+                    w: b.consts(&m.final_read),
+                    norm,
+                    out,
+                    h,
+                    ns,
+                    eps,
+                }),
             }
-            let kw: Vec<f32> = fc.keep.iter().chain(&fc.write).copied().collect();
-            let next = (cur + 1) % 3;
-            last = Some(Last {
-                xi: x[cur],
-                y: o,
-                y2,
-                kw,
-                xo: x[next],
-            });
-            cur = next;
+            let id = e.island(Island::Capture { l: nb, x: x[cur] });
+            e.then(Op::Cut(id));
+            bodies.push(start..e.steps.len());
         }
-        let norm = b.consts(&m.final_norm);
-        match last.take() {
-            Some(w) => write_read(&mut e, &mut b, w, &[(&m.final_read, norm, out)], (h, ns, eps)),
-            None => e.then(Op::Read {
-                x: x[cur],
-                w: b.consts(&m.final_read),
-                norm,
-                out,
-                h,
-                ns,
-                eps,
-            }),
-        }
-        let id = e.island(Island::Capture { l: nb, x: x[cur] });
-        e.then(Op::Cut(id));
-        let body = 0..e.steps.len();
+        let body = bodies[0].clone();
+        let body_host = bodies.get(1).cloned();
+        let moes = m.layers.iter().filter(|l| matches!(l.ffn, Ffn::Moe(..))).count();
+        let why = if moes == 0 {
+            String::new()
+        } else if experts {
+            format!(
+                "the routed experts read in place on the device ({:.1} GB of the mapped checkpoint kept in memory for it; given back, \
+                 and computed on the CPU, if the system reports memory pressure)",
+                xbytes as f64 / 1e9
+            )
+        } else {
+            let reason = if !experts_asked() {
+                "OXINFER_MISTRAL5_DEVICE_EXPERTS=0"
+            } else if m.stream.is_some() {
+                "the checkpoint is streamed from storage"
+            } else if !m.fits_memory {
+                "the checkpoint is larger than memory"
+            } else if !b.keeps_resident() {
+                "no residency sets on this system"
+            } else {
+                "they are not all MXFP4 tensors of mapped files"
+            };
+            format!("the routed experts on the CPU beside it ({reason})")
+        };
         e.then(Op::Mv {
             m: b.mat(&m.lm_head, c.vocab_size, h)?,
             x: hid,
             y: logits,
             act: None,
         });
-        let head = body.end..e.steps.len();
+        let head = e.steps.len() - 1..e.steps.len();
         // (A replay's outputs are read by nothing: each block's go where its gate was read.)
         for (ord, (&p, &d)) in gdp.iter().zip(&dims).enumerate() {
             e.beside(Op::Gdp { ord, p, z: p[3], d });
@@ -653,6 +715,13 @@ impl Plan {
             gdp,
             replay,
             eng: b.finish(e.steps)?,
+            body_host,
+            xwraps,
+            xbytes,
+            given_back: std::sync::RwLock::new(false),
+            asked_at: std::sync::atomic::AtomicU64::new(0),
+            born: crate::clock::Instant::now(),
+            why,
             isl: e.isl,
             x0: x[0],
             out,
@@ -663,6 +732,70 @@ impl Plan {
             experts,
         })
     }
+}
+
+impl Plan {
+    /// Gives the experts' pages back to the system (a buffer the device has read keeps its
+    /// pages in memory for as long as it lives): from the next pass on the routed experts are
+    /// the host's, read from the mapped files as any reader does. Once: they do not return.
+    fn give_back(&self, because: &str) {
+        if self.body_host.is_none() {
+            return;
+        }
+        let mut gone = self.given_back.write().unwrap_or_else(|p| p.into_inner());
+        if *gone {
+            return;
+        }
+        *gone = true;
+        self.eng.give_back(&self.xwraps);
+        crate::gpu::warn(format!(
+            "Mistral 5 on Metal: {because}: the {:.1} GB of routed experts the device kept in memory are given back to the system \
+             and computed on the CPU from now on, slower (the same replies within rounding); load again to have them back",
+            self.xbytes as f64 / 1e9
+        ));
+    }
+
+    /// [`Plan::give_back`] when the system reports memory pressure (asked at most every 100
+    /// ms: a sysctl).
+    fn mind_pressure(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.body_host.is_none() {
+            return;
+        }
+        let now = self.born.elapsed().as_millis() as u64;
+        let last = self.asked_at.load(Relaxed);
+        if now < last + 100 || self.asked_at.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        if crate::platform::memory_pressure().is_some_and(|l| l >= 2) {
+            self.give_back("the system reports memory pressure");
+        }
+    }
+}
+
+/// Whether a release of `bytes` that the general rule would stream (over 60% of memory) is
+/// kept in memory whole on this machine, and why, as a line for the load: where the steps run
+/// on a Metal device that reads the routed experts in place (some 50% faster than with the
+/// experts on the host, see docs/mistral-5.md), the checkpoint is at most 70% of memory (what
+/// streaming would let the page cache hold of it) and fits what is free now beside the system's
+/// reserve. What the 60% rule protects, memory for what is loaded later, is kept by giving the
+/// experts back when the system reports pressure ([`Plan::give_back`]).
+pub(super) fn kept_whole(bytes: u64) -> Option<String> {
+    let be = backend()?;
+    if !(asked() && experts_asked() && be.has_residency()) {
+        return None;
+    }
+    let total = crate::platform::total_memory()?;
+    let free = crate::platform::free_memory()?;
+    let fits = bytes as f64 <= 0.7 * total as f64 && bytes + crate::platform::memory_reserve() <= free;
+    (fits && crate::platform::memory_pressure().is_none_or(|l| l < 2)).then(|| {
+        format!(
+            "the {:.0} GB checkpoint is over 60% of memory and is kept in memory all the same ({:.0} GB free now): the Metal device \
+             reads its routed experts in place, and they are given back if the system reports memory pressure (--stream streams it)",
+            bytes as f64 / 1e9,
+            free as f64 / 1e9
+        )
+    })
 }
 
 impl Mistral5Model<'_> {
@@ -696,7 +829,26 @@ impl Mistral5Model<'_> {
 
     /// [`Mistral5Model::metal_steps`].
     pub(super) fn dev_experts(&self) -> Option<bool> {
-        self.dev_plan().map(|p| p.experts)
+        self.dev_plan()
+            .map(|p| p.experts && !*p.given_back.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// [`Mistral5Model::metal_note`].
+    pub(super) fn dev_note(&self) -> Option<String> {
+        let p = self.dev_plan()?;
+        let mut s = "the steps as a few command buffers on the device".to_string();
+        if !p.why.is_empty() {
+            s.push_str(", ");
+            s.push_str(&p.why);
+        }
+        Some(s)
+    }
+
+    /// [`Mistral5Model::metal_give_back`].
+    pub(super) fn dev_give_back(&self, because: &str) {
+        if let Some(p) = self.dev_plan() {
+            p.give_back(because);
+        }
     }
 
     /// Rows a step of several sessions takes on the device (0: the steps are the host's).
@@ -738,6 +890,13 @@ impl Mistral5Model<'_> {
         let (aq, akv) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
         let nf = layers.len();
         let _p = prof::phase(15, "steps on the device (with the host's part between its command buffers)");
+        // (The experts stay where they are for the pass.)
+        plan.mind_pressure();
+        let gone = plan.given_back.read().unwrap_or_else(|e| e.into_inner());
+        let body = match (&plan.body_host, *gone) {
+            (Some(host), true) => host.clone(),
+            _ => plan.body.clone(),
+        };
         // The sessions' recurrent blocks as the device takes them, and what a recorded pass
         // keeps of them from before it.
         let mut states: Vec<Vec<(Wrap, Wrap)>> = Vec::new();
@@ -849,7 +1008,7 @@ impl Mistral5Model<'_> {
             states: &states,
         };
         let (mut out, kept) = plan.eng.run(
-            plan.body.clone(),
+            body,
             &pass,
             |a| a.put(plan.x0, ns * h, &x[..rows * ns * h]),
             &mut host,

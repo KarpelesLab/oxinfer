@@ -231,6 +231,46 @@ pub fn free_memory() -> Option<u64> {
     None
 }
 
+/// The system's memory pressure where it reports one (Apple systems,
+/// `kern.memorystatus_vm_pressure_level`): 1 normal, 2 warning (the system is compressing and
+/// about to swap), 4 critical. None elsewhere. `OXINFER_EMULATE_MEM_PRESSURE=N` answers N: what
+/// a load or a pass does about it, tried on a machine that has memory.
+pub fn memory_pressure() -> Option<u32> {
+    if let Some(v) = std::env::var("OXINFER_EMULATE_MEM_PRESSURE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+    {
+        return Some(v);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                oldlen: *mut usize,
+                new: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut v = 0i32;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: `v` holds `len` bytes; nothing is written to the kernel.
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&raw mut v).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        return (rc == 0 && len == 4 && v > 0).then_some(v as u32);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Physical memory in bytes, when the platform reports it. `OXINFER_EMULATE_MEM_GB=N` (read
 /// once) answers N GiB instead: the loading decisions of a smaller machine tried on a larger one
 /// (which weights are wrapped per pass, streamed, copied: see docs/platforms.md).

@@ -4150,10 +4150,17 @@ fn run_mistral5(mut args: Args) -> Result<()> {
     // A checkpoint larger than most of RAM is streamed with a page-cache budget of 70% of RAM,
     // unless `--no-stream` (or `--mmap`) asks for plain demand paging.
     let size: u64 = oxinfer::safetensors::checkpoint_bytes(&args.model);
-    if oxinfer::mistral4::too_big(size) && args.no_stream {
+    // (A release that a Metal device reads whole in place is kept in memory where it fits what
+    // is free now: `mistral5::too_big`.)
+    let native = oxinfer::mistral5::is_native_dir(&args.model) && args.quant == Quant::Bf16;
+    let (too_big, kept) = oxinfer::mistral5::too_big(size, native && !args.stream);
+    if let Some(why) = kept.filter(|_| !args.no_stream && !args.mmap) {
+        eprintln!("[{why}]");
+    }
+    if too_big && args.no_stream {
         args.mmap = true;
     }
-    if oxinfer::mistral4::too_big(size) && !args.stream && !args.mmap {
+    if too_big && !args.stream && !args.mmap {
         let budget = oxinfer::mistral5::default_stream().cache_budget.unwrap_or(0) as f64 / 1e9;
         args.cache_budget_gb = Some(args.cache_budget_gb.unwrap_or(budget));
         eprintln!(
@@ -4227,6 +4234,9 @@ fn run_mistral5(mut args: Args) -> Result<()> {
     } else {
         None
     };
+    if let Some(note) = model.metal_note() {
+        eprintln!("[Mistral 5 on Metal: {note}]");
+    }
     *STREAM.lock().unwrap() = streamer.clone();
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
     let r = run_text(&args, &model, &tok, &eos, fmt, mm);
