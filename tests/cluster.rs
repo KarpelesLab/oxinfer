@@ -9,8 +9,162 @@ use oxinfer::server::{Api, ServerOptions, http};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+/// The longest one wait of these tests lasts (a condition, a server that stops, an answer that
+/// was asked to end): what takes a second on a developer's machine has two minutes on a loaded
+/// runner. A wait that is not over by then fails its test, saying what it waited for and what
+/// the servers were doing ([`state`]), instead of holding the whole run until it is cancelled.
+const WAIT: Duration = Duration::from_secs(120);
+/// The longest a request that is answered by itself takes (a model loaded, a few tokens or
+/// steps).
+const ANSWER: Duration = Duration::from_secs(300);
+/// The longest a test lasts, and with it a request the test holds until it cancels it
+/// ([`held`]): past it the process ends ([`watchdog`]).
+const TEST: Duration = Duration::from_secs(900);
+/// A connection to a loopback port, and a request written to it.
+const CONNECT: Duration = Duration::from_secs(10);
+
+/// What a test's thread knows of its servers, for the message of a wait that fails.
+#[derive(Default)]
+struct Ctx {
+    /// The servers started by the test: the address, the handler, the API key.
+    nodes: Mutex<Vec<(SocketAddr, Weak<Api>, Option<String>)>>,
+    /// What the test waits for now, and since when.
+    doing: Mutex<Option<(String, Instant)>>,
+}
+
+thread_local! {
+    static CTX: Arc<Ctx> = Arc::default();
+}
+
+fn ctx() -> Arc<Ctx> {
+    CTX.with(Arc::clone)
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Notes what the test's thread waits for from now on (what [`watchdog`] says of a test that
+/// never ended).
+fn doing(what: &str) {
+    *locked(&ctx().doing) = Some((what.to_string(), Instant::now()));
+}
+
+/// Writes `msg` to the process's standard error itself, which the test harness does not hold
+/// back: a failure is then in the log at once, whatever its test does afterwards (a panic's
+/// own message is only shown when the test is over).
+fn say(msg: &str) {
+    let _ = writeln!(std::io::stderr(), "\n[tests/cluster.rs] {msg}");
+}
+
+/// Fails the test with `msg` and what its servers were doing.
+fn fail(msg: &str) -> ! {
+    let msg = format!("{msg}{}", state(&ctx()));
+    say(&msg);
+    panic!("{msg}");
+}
+
+/// `GET path` with nothing waited for longer than five seconds: for [`state`], which must
+/// not itself wait on a server that is stuck.
+fn peek(addr: SocketAddr, key: Option<&str>, path: &str) -> Option<String> {
+    let limit = Some(Duration::from_secs(5));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+    s.set_read_timeout(limit).ok()?;
+    s.set_write_timeout(limit).ok()?;
+    let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n").ok()?;
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n")?;
+    Some(dechunk(head, rest))
+}
+
+/// What the servers of the test are doing, for the message of a wait that failed: each one's
+/// requests in flight and its view of its peers, and what the threads of the process say they
+/// wait on (`GET /v1/debug/threads`). Read from another thread and waited for ten seconds: a
+/// server that is stuck on a lock would hold the message too.
+fn state(ctx: &Ctx) -> String {
+    let nodes: Vec<(SocketAddr, Arc<Api>, Option<String>)> = locked(&ctx.nodes)
+        .iter()
+        .filter_map(|(addr, api, key)| Some((*addr, api.upgrade()?, key.clone())))
+        .collect();
+    if nodes.is_empty() {
+        return String::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        for (addr, api, _) in &nodes {
+            let reqs: Vec<Value> = api.requests().iter().map(|r| r.to_json()).collect();
+            out.push_str(&format!("\n  {addr}: requests {}", Value::from(reqs)));
+            let _ = tx.send(std::mem::take(&mut out));
+            out.push_str(&format!("\n  {addr}: peers {}", api.status()["peers"]));
+            let _ = tx.send(std::mem::take(&mut out));
+        }
+        // (One process: the threads are the same whichever server is asked.)
+        let threads = nodes.iter().find_map(|(addr, _, key)| {
+            let v: Value = serde_json::from_str(&peek(*addr, key.as_deref(), "/v1/debug/threads")?).ok()?;
+            Some(v["threads"].clone()).filter(|t| t.is_array())
+        });
+        let _ = tx.send(match threads {
+            Some(t) => format!("\n  threads: {t}"),
+            None => "\n  threads: no server answered GET /v1/debug/threads within 5 s".to_string(),
+        });
+    });
+    let (mut out, until) = (String::from("\nthe servers:"), Instant::now() + Duration::from_secs(10));
+    loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(part) => out.push_str(&part),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                out.push_str("\n  (the rest was not read within 10 s: a server's state is held by a thread that is stuck)");
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Ends the process when the test that holds it is not over after [`TEST`], with what the test
+/// was waiting for and what its servers were doing: the last resort, for a wait no deadline of
+/// this file covers (a call into the server that never returns). Every other test of the run
+/// ends with it, which a run cancelled after an hour and a half loses too, without a word.
+struct Watchdog(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        *locked(&self.0.0) = true;
+        self.0.1.notify_all();
+    }
+}
+
+fn watchdog(test: &'static str) -> Watchdog {
+    let over = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (o, ctx, t0) = (over.clone(), ctx(), Instant::now());
+    std::thread::spawn(move || {
+        let mut done = locked(&o.0);
+        while !*done {
+            let left = TEST.saturating_sub(t0.elapsed());
+            if left.is_zero() {
+                let at = match &*locked(&ctx.doing) {
+                    Some((what, since)) => format!("its last wait: {what}, begun {:.0} s ago", since.elapsed().as_secs_f64()),
+                    None => "it had not waited for anything".to_string(),
+                };
+                say(&format!(
+                    "{test} is not over after {TEST:?} ({at}): the process ends here{}",
+                    state(&ctx)
+                ));
+                std::process::exit(101);
+            }
+            done = o.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    });
+    Watchdog(over)
+}
 
 /// A running server and its handler.
 struct Node {
@@ -22,9 +176,40 @@ impl Node {
     fn addr(&self) -> SocketAddr {
         self.http.as_ref().unwrap().addr()
     }
+
+    /// Stops the server, which lets its requests in flight finish.
     fn stop(&mut self) {
-        if let Some(h) = self.http.take() {
-            h.stop().unwrap();
+        self.end(false);
+    }
+
+    /// [`Node::stop`], waited for [`WAIT`] at most. `cancelling`: the requests in flight, and
+    /// those that arrive while the server stops, are cancelled.
+    fn end(&mut self, cancelling: bool) {
+        let Some(h) = self.http.take() else { return };
+        let addr = h.addr();
+        doing(&format!("the server at {addr} to stop"));
+        let stopping = std::thread::spawn(move || h.stop());
+        let t0 = Instant::now();
+        while !stopping.is_finished() {
+            if cancelling {
+                for r in self.api.requests() {
+                    self.api.cancel(&r.id);
+                }
+            }
+            if t0.elapsed() > WAIT {
+                let msg = format!("the server at {addr} did not stop within {WAIT:?}");
+                if std::thread::panicking() {
+                    // (The test failed already: said, and the server's threads are left.)
+                    say(&format!("{msg}{}", state(&ctx())));
+                    return;
+                }
+                fail(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped = stopping.join();
+        if !std::thread::panicking() {
+            stopped.expect("the thread that stops the server").unwrap();
         }
     }
 }
@@ -32,10 +217,7 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         // (A failed test leaves requests running: the listener would wait for them.)
-        for r in self.api.requests() {
-            self.api.cancel(&r.id);
-        }
-        self.stop();
+        self.end(true);
     }
 }
 
@@ -52,6 +234,9 @@ fn node_at(listen: &str, opts: &str) -> Node {
     }
     let api = Api::new(o).unwrap();
     let http = http::start(api.clone()).unwrap();
+    let key = opts.split(';').find_map(|p| p.trim().strip_prefix("api_key=")).map(str::to_string);
+    let at = SocketAddr::from(([127, 0, 0, 1], http.addr().port()));
+    locked(&ctx().nodes).push((at, Arc::downgrade(&api), key));
     Node { api, http: Some(http) }
 }
 
@@ -64,21 +249,77 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// A thread's result, waited for [`WAIT`] at most: `what` is what the thread was to bring (an
+/// answer the test asked to end, a command's output).
+fn joined<T>(what: &str, t: std::thread::JoinHandle<T>) -> T {
+    doing(what);
+    let t0 = Instant::now();
+    while !t.is_finished() {
+        if t0.elapsed() > WAIT {
+            fail(&format!("{what}: not after {WAIT:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+/// A process of a test, killed when the test is done with it, however that is.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// `oxinfer cluster ARGS` as a command of this machine: its exit status, and what it printed
-/// on standard output and on standard error.
+/// on standard output and on standard error. It has [`WAIT`] to end.
 fn cluster_command(args: &[&str]) -> (Option<i32>, String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxinfer"))
-        .arg("cluster")
-        .args(args)
-        .env_remove("OXINFER_API_KEY")
-        .env_remove("OXINFER_CLUSTER_SECRET")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+    let what = format!("oxinfer cluster {}", args.join(" "));
+    let mut child = Killed(
+        std::process::Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+            .arg("cluster")
+            .args(args)
+            .env_remove("OXINFER_API_KEY")
+            .env_remove("OXINFER_CLUSTER_SECRET")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // (Read while it runs: a full pipe would hold the command.)
+    fn reader(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        let mut pipe = pipe.unwrap();
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = pipe.read_to_end(&mut raw);
+            String::from_utf8_lossy(&raw).into_owned()
+        })
+    }
+    let (out, err) = (reader(child.0.stdout.take()), reader(child.0.stderr.take()));
+    doing(&format!("`{what}` to end"));
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        if t0.elapsed() > WAIT {
+            // (Killed: its pipes end, and what it had printed is in the message.)
+            let _ = child.0.kill();
+            let _ = child.0.wait();
+            let (out, err) = (joined("its standard output", out), joined("its standard error", err));
+            fail(&format!(
+                "`{what}` did not end within {WAIT:?}; it had printed {out:?} and, on standard error, {err:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     (
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
+        status.code(),
+        joined(&format!("the standard output of `{what}`"), out),
+        joined(&format!("the standard error of `{what}`"), err),
     )
 }
 
@@ -88,6 +329,7 @@ fn cluster_command(args: &[&str]) -> (Option<i32>, String, String) {
 /// wants that key from it too.
 #[test]
 fn the_cluster_command_and_its_exit_status() {
+    let _over = watchdog("the_cluster_command_and_its_exit_status");
     // A server on every address, without a key: read-only to the network, managed from here.
     let open = node_at("0.0.0.0:0", "keys_dir=none");
     assert!(!open.api.options().loopback_only());
@@ -145,26 +387,73 @@ fn dechunk(head: &str, rest: &str) -> String {
     out
 }
 
-/// One HTTP/1.1 request with an optional key; the status and the body.
+/// One HTTP/1.1 request with an optional key; the status and the body. The answer has
+/// [`ANSWER`] to come.
 fn request(addr: SocketAddr, method: &str, path: &str, key: Option<&str>, body: &str) -> (u16, String) {
     request_as(addr, method, path, key.map(|k| format!("Authorization: Bearer {k}\r\n")), body)
 }
 
 /// [`request`] with its own header lines (each ending with CRLF).
 fn request_as(addr: SocketAddr, method: &str, path: &str, headers: Option<String>, body: &str) -> (u16, String) {
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    request_within(ANSWER, addr, method, path, headers, body)
+}
+
+/// A request its test holds until it cancels it, or until something else of the test ends it:
+/// the answer may take as long as the test does ([`TEST`]); the test waits for it with
+/// [`joined`] from the moment it is due.
+fn held(addr: SocketAddr, headers: Option<String>, body: &str) -> (u16, String) {
+    request_within(TEST, addr, "POST", "/v1/images/generations", headers, body)
+}
+
+/// [`request_as`] whose whole answer comes within `limit` of the connection: else the test
+/// fails with what had come of the answer and what the servers were doing.
+fn request_within(limit: Duration, addr: SocketAddr, method: &str, path: &str, headers: Option<String>, body: &str) -> (u16, String) {
+    let what = format!("{method} {path} at {addr}");
+    doing(&format!("the answer to {what}"));
+    let t0 = Instant::now();
+    let mut s = std::net::TcpStream::connect_timeout(&addr, CONNECT).unwrap_or_else(|e| fail(&format!("{what}: no connection: {e}")));
+    s.set_write_timeout(Some(CONNECT)).unwrap();
     let auth = headers.unwrap_or_default();
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
-    .unwrap();
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).unwrap();
+    .unwrap_or_else(|e| fail(&format!("{what}: the request was not taken: {e}")));
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 16 << 10]);
+    let so_far = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw);
+        let cut = text.char_indices().nth(600).map_or(text.len(), |(i, _)| i);
+        format!("{} bytes of an answer had come: {:?}", raw.len(), &text[..cut])
+    };
+    loop {
+        // (One timeout for all that is left, not a short one many times over: a read that
+        // times out leaves a Windows socket in a state that may lose what arrives then.)
+        let left = limit.saturating_sub(t0.elapsed());
+        if left.is_zero() {
+            fail(&format!("{what}: the answer did not end within {limit:?}; {}", so_far(&raw)));
+        }
+        s.set_read_timeout(Some(left)).unwrap();
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => fail(&format!("{what}: the connection failed ({e}); {}", so_far(&raw))),
+        }
+    }
     let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, rest) = text.split_once("\r\n\r\n").unwrap();
-    (head.split(' ').nth(1).unwrap().parse().unwrap(), dechunk(head, rest))
+    let Some((head, rest)) = text.split_once("\r\n\r\n") else {
+        fail(&format!("{what}: the connection ended without a response; {}", so_far(&raw)))
+    };
+    let status = head.split(' ').nth(1).and_then(|c| c.parse().ok());
+    let Some(status) = status else {
+        fail(&format!("{what}: not an HTTP response; {}", so_far(&raw)))
+    };
+    (status, dechunk(head, rest))
 }
 
 fn json_of(body: &str) -> Value {
@@ -186,10 +475,14 @@ fn tiny_chat(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Waits for `ok`, [`WAIT`] at most; then fails with what the servers were doing.
 fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    doing(what);
     let t0 = Instant::now();
     while !ok() {
-        assert!(t0.elapsed() < Duration::from_secs(120), "{what}: not after 120 s");
+        if t0.elapsed() >= WAIT {
+            fail(&format!("{what}: not after {WAIT:?}"));
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -199,6 +492,7 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
 /// without the peer's key are refused by it.
 #[test]
 fn union_proxying_and_auth() {
+    let _over = watchdog("union_proxying_and_auth");
     let dir = tiny_chat("union");
     let m = dir.display();
     let b = node(&format!(
@@ -315,6 +609,7 @@ fn union_proxying_and_auth() {
 /// answered with a 502 while it is away; it is used again once it answers.
 #[test]
 fn dead_peer_and_recovery() {
+    let _over = watchdog("dead_peer_and_recovery");
     let dir = tiny_chat("dead");
     let m = dir.display();
     let port = free_port();
@@ -381,6 +676,7 @@ fn dead_peer_and_recovery() {
 /// no key for them does not start.
 #[test]
 fn peers_need_the_key() {
+    let _over = watchdog("peers_need_the_key");
     let open = node("model=m=/nonexistent/model");
     let keyed = node("api_key=theirs; local_admin=0; model=k=/nonexistent/model");
     let a = node(&format!(
@@ -425,6 +721,7 @@ fn peers_need_the_key() {
 /// last as long as they are given steps.
 #[test]
 fn balancing_and_cancel() {
+    let _over = watchdog("balancing_and_cancel");
     let dir = oxinfer::testdir::path("cluster-sd3");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
@@ -434,7 +731,7 @@ fn balancing_and_cancel() {
     let slow = |stream: bool| {
         json!({"model": "sd3", "prompt": "a fox", "size": "256x256", "steps": 100000, "seed": 1, "stream": stream}).to_string()
     };
-    let spawn = |body: String| std::thread::spawn(move || request(addr, "POST", "/v1/images/generations", None, &body));
+    let spawn = |body: String| std::thread::spawn(move || held(addr, None, &body));
     let running = |api: &Arc<Api>| api.requests().into_iter().filter(|r| r.step.is_some_and(|s| s.0 > 0)).count();
 
     // The first runs here; the second, while this machine's model is busy, on the peer.
@@ -451,14 +748,16 @@ fn balancing_and_cancel() {
 
     // Cancelled on the front: its client gets the error event, and the peer stops.
     assert!(a.api.cancel(&fwd.id));
-    let (st, body) = second.join().unwrap();
+    let (st, body) = joined("the end of the stream cancelled on the front", second);
     assert_eq!(st, 200, "{body}");
     assert!(body.contains("\"cancelled\""), "{body}");
     wait_for("the peer's request to stop", || b.api.requests().is_empty());
     assert_eq!(a.api.status()["peers"][0]["inflight"], 0);
 
     // A client that goes away in the middle of a forwarded stream: the peer stops too.
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = std::net::TcpStream::connect_timeout(&addr, CONNECT).unwrap();
+    s.set_write_timeout(Some(CONNECT)).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
     let body = slow(true);
     write!(
         s,
@@ -468,7 +767,12 @@ fn balancing_and_cancel() {
     .unwrap();
     wait_for("the third request denoising on the peer", || running(&b.api) == 1);
     let mut some = [0u8; 64];
-    s.read_exact(&mut some).unwrap();
+    doing("the first bytes of the third request's stream");
+    if let Err(e) = s.read_exact(&mut some) {
+        fail(&format!(
+            "the first 64 bytes of the third request's stream did not come within {WAIT:?}: {e}"
+        ));
+    }
     drop(s);
     wait_for("the peer's request to stop after its client left", || b.api.requests().is_empty());
     wait_for("the front to forget it", || a.api.requests().len() == 1);
@@ -476,7 +780,7 @@ fn balancing_and_cancel() {
     // The one running here all along is cancelled as before.
     let id = a.api.requests()[0].id.clone();
     assert!(a.api.cancel(&id));
-    assert_eq!(first.join().unwrap().0, 499);
+    assert_eq!(joined("the answer to the request cancelled here", first).0, 499);
     wait_for("both machines idle", || a.api.requests().is_empty() && b.api.requests().is_empty());
 
     // Two requests arriving together: one each (the second is counted against the first's
@@ -488,7 +792,7 @@ fn balancing_and_cancel() {
                 let (go, body) = (go.clone(), slow(false));
                 std::thread::spawn(move || {
                     go.wait();
-                    request(addr, "POST", "/v1/images/generations", None, &body)
+                    held(addr, None, &body)
                 })
             })
             .collect();
@@ -500,7 +804,8 @@ fn balancing_and_cancel() {
             assert!(a.api.cancel(&r.id));
         }
         for t in pair {
-            assert_eq!(t.join().unwrap().0, 499);
+            let (st, body) = joined(&format!("round {round}: the answers to the two cancelled requests"), t);
+            assert_eq!(st, 499, "round {round}: {body}");
         }
         wait_for("both machines idle again", || {
             a.api.requests().is_empty() && b.api.requests().is_empty()
@@ -520,7 +825,7 @@ fn balancing_and_cancel() {
     for r in a.api.requests() {
         assert!(a.api.cancel(&r.id));
     }
-    assert_eq!(hold.join().unwrap().0, 499);
+    assert_eq!(joined("the answer to the request that held this machine", hold).0, 499);
     wait_for("this machine idle", || a.api.requests().is_empty());
     assert_eq!(named(&quick).0, 200);
     assert_eq!(forwarded(), n + 2, "the conversation's machine");
@@ -538,8 +843,9 @@ fn balancing_and_cancel() {
     assert!(a.api.requests().iter().all(|r| r.peer.is_none()));
     let running_id = a.api.requests().into_iter().find(|r| r.step.is_some_and(|s| s.0 > 0)).unwrap().id;
     assert!(a.api.cancel(&running_id));
-    assert_eq!(hold.join().unwrap().0, 499);
-    assert_eq!(fallback.join().unwrap().0, 200);
+    assert_eq!(joined("the answer to the request that held this machine", hold).0, 499);
+    let (st, body) = joined("the answer to the request that came back from the peer", fallback);
+    assert_eq!(st, 200, "{body}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -552,6 +858,7 @@ fn balancing_and_cancel() {
 /// front does not count: what a request it has dropped is to it.
 #[test]
 fn a_request_ended_here_is_not_another_servers() {
+    let _over = watchdog("a_request_ended_here_is_not_another_servers");
     let dir = oxinfer::testdir::path("cluster-sd3-ended");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
@@ -561,7 +868,7 @@ fn a_request_ended_here_is_not_another_servers() {
     let slow = json!({"model": "sd3", "prompt": "a fox", "size": "256x256", "steps": 100000, "seed": 1, "stream": false}).to_string();
     let spawn = |to: SocketAddr, headers: Option<String>| {
         let body = slow.clone();
-        std::thread::spawn(move || request_as(to, "POST", "/v1/images/generations", headers, &body))
+        std::thread::spawn(move || held(to, headers, &body))
     };
     let running = |api: &Arc<Api>| api.requests().into_iter().filter(|r| r.step.is_some_and(|s| s.0 > 0)).count();
 
@@ -584,7 +891,11 @@ fn a_request_ended_here_is_not_another_servers() {
     for r in a.api.requests() {
         assert!(a.api.cancel(&r.id));
     }
-    assert_eq!((first.join().unwrap().0, second.join().unwrap().0), (499, 499));
+    let (first, second) = (
+        joined("the answer to the request cancelled here", first),
+        joined("the answer to the request cancelled on its way to the peer", second),
+    );
+    assert_eq!((first.0, second.0), (499, 499), "{} / {}", first.1, second.1);
     wait_for("only the stray request left", || {
         a.api.requests().is_empty() && b.api.requests().len() == 1
     });
@@ -594,7 +905,7 @@ fn a_request_ended_here_is_not_another_servers() {
     // The peer stops it; the front is not told before its next poll.
     let id = b.api.requests()[0].id.clone();
     assert!(b.api.cancel(&id));
-    assert_eq!(stray.join().unwrap().0, 499);
+    assert_eq!(joined("the answer to the stray request the peer cancelled", stray).0, 499);
     wait_for("the peer idle", || b.api.requests().is_empty());
 
     // Two requests arriving together: one each.
@@ -604,7 +915,7 @@ fn a_request_ended_here_is_not_another_servers() {
             let (go, body) = (go.clone(), slow.clone());
             std::thread::spawn(move || {
                 go.wait();
-                request(addr, "POST", "/v1/images/generations", None, &body)
+                held(addr, None, &body)
             })
         })
         .collect();
@@ -616,7 +927,7 @@ fn a_request_ended_here_is_not_another_servers() {
         assert!(a.api.cancel(&r.id));
     }
     for t in pair {
-        assert_eq!(t.join().unwrap().0, 499);
+        assert_eq!(joined("the answers to the two cancelled requests", t).0, 499);
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -625,6 +936,7 @@ fn a_request_ended_here_is_not_another_servers() {
 /// machine that has it.
 #[test]
 fn models_on_request_and_profiles() {
+    let _over = watchdog("models_on_request_and_profiles");
     // A repo in the cache both machines read (its weights are not real: loading it fails, on
     // the machine that was chosen).
     let base = oxinfer::testdir::path("cluster-auto");
