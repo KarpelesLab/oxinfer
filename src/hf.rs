@@ -2806,6 +2806,36 @@ mod tests {
         );
     }
 
+    /// meta-models/Muse-Glimmer-1.5-30B-GGUF: the model, its DFlash-2 drafter with the same
+    /// quant suffix and the projector at the top level. `:Q4_K` (and no quant: one model) is
+    /// the model, the drafter is the repository's draft, the projector its mmproj file.
+    #[test]
+    fn gguf_muse_glimmer() {
+        use crate::pixtral::Mmproj;
+        let names = [
+            ".gitattributes",
+            "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "README.md",
+            "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        ];
+        let list = listing_of(&names);
+        for q in ["Q4_K", "INT4-Q4_K", ""] {
+            let (name, parts) = gguf_parts("r/x", q, &list, None).unwrap();
+            assert_eq!((name.as_str(), parts.len()), (names[1], 1), "{q:?}");
+        }
+        assert_eq!(gguf_mmproj(&list, names[1], &[], &Mmproj::Auto).as_deref(), Some(names[4]));
+        assert!(crate::gguf::is_dspark_name(names[3]) && !crate::gguf::is_dspark_name(names[1]));
+        assert!(crate::gguf::is_mmproj_name(names[4]) && !crate::gguf::is_mmproj_name(names[3]));
+        let dir = crate::testdir::path("hf-glimmer-gguf");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            gguf_draft("r/x", &list, &dir, names[1], crate::dspark::Fetch::Any).as_deref(),
+            Some(names[3])
+        );
+        assert_eq!(gguf_draft("r/x", &list, &dir, names[1], crate::dspark::Fetch::None), None);
+    }
+
     /// OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF: models, projector and MTP sidecars at the
     /// top level, the sidecars with the models' quant suffixes.
     #[test]

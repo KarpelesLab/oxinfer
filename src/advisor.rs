@@ -2415,19 +2415,22 @@ fn path_of(m: &Model) -> EnginePath {
 /// Whether the backend has kernels for the bulk of the weights: Metal takes every format but
 /// NVFP4 and MXFP8 (FP8 with 128 x 128 block scales only; the ternary GGUF types too); CUDA
 /// takes bf16, oxinfer's / MLX's Q8 and Q4 blocks and the GGUF types but the ternary ones
-/// (`cuda.rs`'s `gg_supported`), no FP8 or NVFP4; Vulkan bf16 and the Q8 / Q4 blocks, no GGUF
-/// or FP8 (`vulkan.rs` `upload_weight`).
+/// (`cuda.rs`'s `gg_supported`), no FP8; of NVFP4, Muse Glimmer's (its decode plans read the
+/// blocks and quantize the MLPs' inputs; Ripple's steps stay on the host, its long passes'
+/// products alone go to the device); Vulkan bf16 and the Q8 / Q4 blocks, no GGUF or FP8
+/// (`vulkan.rs` `upload_weight`).
 /// A GGUF file is also recognized by its repo id (entries such as the Orpheus GGUFs are listed
 /// without a fixed format).
 fn gpu_takes(kind: GpuKind, format: Format, label: &str, repo: &str) -> bool {
-    if label.contains("NVFP4") || label.contains("MXFP8") {
+    let lower = repo.to_ascii_lowercase();
+    let nvfp4 = label.contains("NVFP4") || lower.contains("nvfp4");
+    if label.contains("MXFP8") || (nvfp4 && !(kind == GpuKind::Cuda && lower.contains("muse-glimmer"))) {
         return false;
     }
-    let lower = repo.to_ascii_lowercase();
     let gguf = lower.contains("gguf") || format.ggml().is_some();
     match kind {
         GpuKind::Metal => true,
-        GpuKind::Cuda => !label.contains("FP8") && !(gguf && ternary(&lower)) && !lower.contains("nvfp4"),
+        GpuKind::Cuda => !label.contains("FP8") && !(gguf && ternary(&lower)),
         GpuKind::Vulkan => matches!(format, Format::Bf16 | Format::Q8 | Format::Q4) && !label.contains("FP8") && !gguf,
     }
 }
@@ -2479,6 +2482,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
             | "gemma4_unified"
             | "gemma4_unified_text" => true,
             m if crate::qwen4exp::is_model_type(m) || crate::inkling::is_model_type(m) || crate::minicpm::is_model_type(m) => true,
+            m if crate::glimmer::is_model_type(m) => true,
             m if crate::nemotron::is_model_type(m) => metal,
             "deepseek_v41" => metal,
             _ => false,
@@ -2521,6 +2525,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
         "gemma4",
         "granite-4",
         "inkling",
+        "muse-glimmer",
         "minicpm5",
         "mnn-pocket",
         "zawen",

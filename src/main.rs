@@ -5760,6 +5760,17 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
             );
         }
         if let Some(out) = &args.save_quantized {
+            // The whole release: Muse Glimmer's vision tower too (kept as stored).
+            if model.cfg.glimmer {
+                if model.layers.iter().any(|l| l.act_scale.is_some()) {
+                    bail!(
+                        "--save-quantized: this checkpoint is NVFP4 as released (its weights are read as stored); load it directly instead"
+                    );
+                }
+                if let Some(vc) = oxinfer::glimmer_vision::GlimmerVisionConfig::load(&args.model)? {
+                    oxinfer::glimmer_vision::GlimmerVision::load(vc, files, model.cfg.hidden_size)?;
+                }
+            }
             return save_quantized(&args.model, out, files, model.quant);
         }
         let fmt: &(dyn chat::ChatFormat + Sync) = if model.cfg.glimmer { &chat::GlimmerChat } else { &chat::Gemma3Chat };

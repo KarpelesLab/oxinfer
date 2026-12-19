@@ -145,7 +145,7 @@ impl GlimmerVisionConfig {
     }
 
     /// The settings of a llama.cpp `mmproj` file (`clip.vision.*`). What the file does not say
-    /// is the release's: which layers attend over the whole image ([`default_full`]), two
+    /// is the release's: which layers attend over the whole image (`default_full`), two
     /// frames a patch, the angles' base, the image token.
     pub fn from_mmproj(path: &Path) -> Result<Self> {
         let h = crate::gguf::header(path)?;
