@@ -2857,9 +2857,12 @@ fn run(mut args: Args) -> Result<()> {
         || oxinfer::minicpm::is_model_type(&model_type)
         || oxinfer::qwen4exp::is_model_type(&model_type)
         || oxinfer::inkling::is_model_type(&model_type)
-        || matches!(model_type.as_str(), "deepseek_v4" | "deepseek_v41");
+        || matches!(model_type.as_str(), "deepseek_v4" | "deepseek_v41")
+        || oxinfer::glimmer::is_model_type(&model_type);
     if !args.loras.is_empty() && !adaptable {
-        bail!("--lora: LoRA adapters are supported for Qwen, Llama, Gemma, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}");
+        bail!(
+            "--lora: LoRA adapters are supported for Qwen, Llama, Gemma, Muse Glimmer, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}"
+        );
     }
     // Only ordinary generation on snapshot-capable families takes the automatic cache
     // path. Diagnostics, specialized commands and explicit opt-outs keep their own runners.
@@ -2872,6 +2875,8 @@ fn run(mut args: Args) -> Result<()> {
     };
     match model_type.as_str() {
         "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" | "gemma3" | "gemma3_text" => generate(args, run_gemma),
+        // Muse Glimmer: the Gemma decoder with Glimmer's attention gate and norms.
+        mt if oxinfer::glimmer::is_model_type(mt) => generate(args, run_gemma),
         "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
         | "qwen3_vl" | "lfm3" | "lfm3_omni" => generate(args, run_qwen),
         // Qwen4-Exp and Qwen4.
@@ -5747,15 +5752,19 @@ fn run_gemma(mut args: Args) -> Result<()> {
 
 fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles, eos: Vec<u32>, t0: Instant) -> Result<()> {
     let tok = load_tokenizer(&args.model)?;
-    if model.cfg.gemma3 {
+    if model.cfg.gemma3 || model.cfg.glimmer {
         if args.draft.is_some() || !mm_request(args).is_empty() {
-            bail!("speculative decoding and attachments are not supported for Gemma 3 yet");
+            bail!(
+                "speculative decoding and attachments are not supported for {} without the prompt cache (remove --prompt-cache none)",
+                if model.cfg.glimmer { "Muse Glimmer" } else { "Gemma 3" }
+            );
         }
         if let Some(out) = &args.save_quantized {
             return save_quantized(&args.model, out, files, model.quant);
         }
-        let eos = chat::with_turn_end(&chat::Gemma3Chat, &tok, eos);
-        return run_text(args, model, &tok, &eos, &chat::Gemma3Chat, Default::default());
+        let fmt: &(dyn chat::ChatFormat + Sync) = if model.cfg.glimmer { &chat::GlimmerChat } else { &chat::Gemma3Chat };
+        let eos = chat::with_turn_end(fmt, &tok, eos);
+        return run_text(args, model, &tok, &eos, fmt, Default::default());
     }
     let fmt = chat::GemmaChat::for_model(&args.model);
     // (This runner tokenizes the rendered text as one string.)

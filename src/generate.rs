@@ -1139,6 +1139,43 @@ pub struct TextStream {
     /// The token inside the text that opens the tool calls, the text before it that belongs to
     /// them ([`ChatFormat::tool_call_lead`]), and whether the token came.
     lead: Option<(u32, &'static str, bool)>,
+    recips: Option<Recips>,
+}
+
+/// The token ids of a format whose reply is messages addressed to a recipient
+/// ([`crate::chat::Recipients`]), and where the reply is.
+struct Recips {
+    open: u32,
+    sep: u32,
+    role: Vec<u32>,
+    think: Vec<u32>,
+    text: Vec<Vec<u32>>,
+    /// The tokens of the header being read (a reply starts inside one).
+    header: Option<Vec<u32>>,
+    called: bool,
+    /// The last token was a header's or a message's delimiter, not content.
+    markup: bool,
+}
+
+/// What a message is, by its header.
+#[derive(Clone, Copy, PartialEq)]
+enum To {
+    Think,
+    Text,
+    Call,
+}
+
+impl Recips {
+    fn to(&self, header: &[u32]) -> To {
+        let name = header.strip_prefix(&self.role[..]).unwrap_or(header);
+        if name == self.think {
+            To::Think
+        } else if self.text.iter().any(|t| name == t) {
+            To::Text
+        } else {
+            To::Call
+        }
+    }
 }
 
 /// The state of a format whose blocks are marked in plain text ([`crate::chat::TextMarks`]).
@@ -1211,13 +1248,36 @@ impl TextStream {
             lead: fmt
                 .tool_call_lead()
                 .and_then(|(token, before)| Some((tok.token_to_id(token)?, before, false))),
+            recips: fmt.recipients().and_then(|r| {
+                let ids = |s: &str| tok.encode(s, false).ok().map(|e| e.get_ids().to_vec());
+                Some(Recips {
+                    open: tok.token_to_id(r.open)?,
+                    sep: tok.token_to_id(r.sep)?,
+                    role: ids(r.role)?,
+                    think: ids(r.think)?,
+                    text: r.text.iter().map(|t| ids(t)).collect::<Option<_>>()?,
+                    header: Some(Vec::new()),
+                    called: false,
+                    markup: false,
+                })
+            }),
         }
+    }
+
+    /// Whether the last token given to [`TextStream::on_token`] was markup of a reply written
+    /// as addressed messages (a header's token, a message's end): not content, whatever
+    /// [`TextStream::thinking`] says.
+    pub fn markup(&self) -> bool {
+        self.recips.as_ref().is_some_and(|r| r.markup)
     }
 
     /// Whether the reply has opened its tool calls (formats with tags; the others open them
     /// with one token, [`ChatFormat::tool_call_marker`]).
     pub fn called(&self) -> bool {
-        self.tags.as_ref().is_some_and(|t| t.called) || self.marks.as_ref().is_some_and(|m| m.called) || self.lead.is_some_and(|l| l.2)
+        self.tags.as_ref().is_some_and(|t| t.called)
+            || self.marks.as_ref().is_some_and(|m| m.called)
+            || self.lead.is_some_and(|l| l.2)
+            || self.recips.as_ref().is_some_and(|r| r.called)
     }
 
     /// The token ids that open and close a thinking block (`u32::MAX` if none).
@@ -1254,6 +1314,25 @@ impl TextStream {
             }
             return false;
         }
+        if let Some(r) = &mut self.recips {
+            let was = self.thinking;
+            if id == r.open {
+                (r.header, r.markup) = (Some(Vec::new()), true);
+            } else if id == r.sep && r.header.is_some() {
+                let header = r.header.take().unwrap_or_default();
+                let to = r.to(&header);
+                self.thinking = to == To::Think;
+                r.called |= to == To::Call;
+                r.markup = true;
+            } else if let Some(h) = &mut r.header {
+                h.push(id);
+                r.markup = true;
+            } else {
+                // (A message's end is a special token: `delta` shows none.)
+                r.markup = false;
+            }
+            return self.thinking != was;
+        }
         if let Some((token, _, called)) = &mut self.lead {
             *called |= id == *token;
         }
@@ -1287,9 +1366,27 @@ impl TextStream {
             Some((i, _)) => &visible[..i],
             None => visible,
         };
-        let shown: Vec<u32> = match &self.tags {
+        let shown: Vec<u32> = match (&self.recips, &self.tags) {
+            // Headers are not text, and nothing is shown from the header of a tool call.
+            (Some(r), _) => {
+                let (mut shown, mut header) = (Vec::new(), Some(Vec::new()));
+                for &id in visible {
+                    if id == r.open {
+                        header = Some(Vec::new());
+                    } else if id == r.sep && header.is_some() {
+                        if r.to(&header.take().unwrap_or_default()) == To::Call {
+                            break;
+                        }
+                    } else if let Some(h) = &mut header {
+                        h.push(id);
+                    } else {
+                        shown.push(id);
+                    }
+                }
+                shown
+            }
             // Tags are not text, and nothing is shown from the tag that opens the tool calls.
-            Some(t) => {
+            (None, Some(t)) => {
                 let (mut shown, mut tag): (Vec<u32>, Option<(bool, Vec<u32>)>) = (Vec::new(), None);
                 for &id in visible {
                     if id == t.open || id == t.close {
@@ -1306,7 +1403,7 @@ impl TextStream {
                 }
                 shown
             }
-            None => {
+            (None, None) => {
                 // What a message header holds between its opening token and its content kind is a name.
                 let mut in_header = false;
                 visible

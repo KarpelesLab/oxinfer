@@ -1748,6 +1748,201 @@ pub fn run_builtin(call: &ToolCall) -> String {
 /// literal and the sum, difference, product, remainder, whole power and exact quotient of
 /// integers are computed in 128 bits (`evaluate`); anything else (a fraction, a function, an
 /// inexact division, a result past 128 bits) is an `f64`.
+// ---- Muse Glimmer --------------------------------------------------------------------------------
+
+/// Muse Glimmer 1.5 (its `chat_template.jinja`): tools are declared in the system message as
+/// JSON lines, a call is a message addressed to the tool (`<|start|>assistant to=NAME<|message|>`)
+/// holding an `<atem:function_calls>` block, one call a message, and a result is a message of the
+/// role `tool NAME` holding a `<tool_output>` block.
+pub mod glimmer {
+    use super::*;
+
+    const START: &str = "<|start|>";
+    const MESSAGE: &str = "<|message|>";
+    /// The recipients whose messages are not calls.
+    pub const OWN: [&str; 3] = ["self", "commentary", "user"];
+
+    /// Text given to the template, with what could be read as structure broken (the template's
+    /// `esc`): every special token is spelled `<|...|>`, and a bare media placeholder would be
+    /// rewritten by the processor.
+    pub fn esc(s: &str) -> String {
+        s.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+    }
+
+    /// [`esc`] on one line (`esc_header`).
+    pub fn esc_header(s: &str) -> String {
+        esc(s).replace(['\r', '\n'], " ")
+    }
+
+    /// [`esc_header`] inside an attribute (`esc_attr`).
+    pub fn esc_attr(s: &str) -> String {
+        esc_header(s)
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    fn unesc_attr(s: &str) -> String {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+    }
+
+    use super::deepseek::to_json;
+
+    /// The part of the system message that declares the tools (`render_tool_defs`).
+    pub fn tools_block(tools: &[ToolSpec]) -> String {
+        let mut s = String::from(
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata",
+        );
+        if !tools.is_empty() {
+            s.push_str("\n{\"name\": \"\", \"description\": \"\"}");
+        }
+        s.push_str("\n// Function schemas");
+        for t in tools {
+            // Empty parameters are an empty object schema, and a schema that does not say
+            // takes no other properties.
+            let p = match t.parameters.as_object() {
+                None if t.parameters.is_null() => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),
+                Some(o) if o.is_empty() => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),
+                Some(o) if !o.contains_key("additionalProperties") => {
+                    let j = to_json(&t.parameters);
+                    format!("{}, \"additionalProperties\": false}}", &j[..j.len() - 1])
+                }
+                _ => to_json(&t.parameters),
+            };
+            s.push_str(&format!(
+                "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                esc(&to_json(&Value::String(t.name.clone()))),
+                esc(&to_json(&Value::String(t.description.clone()))),
+                esc(&p)
+            ));
+        }
+        s.push_str(
+            "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+        );
+        s
+    }
+
+    /// The part of the system message that lists who a message can be addressed to
+    /// (`render_valid_recipients`).
+    pub fn recipients(tools: &[ToolSpec]) -> String {
+        let mut s = String::from(
+            "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+        );
+        let mut names = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+        if let Some(first) = tools.first() {
+            names.push(format!("\"{}\"", esc_header(&format!("[func_name] (e.g., {})", first.name))));
+            s.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        }
+        names.push("\"user\"".to_string());
+        s.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
+        s.push_str(&format!("\n# Valid recipients: {}.", names.join(", ")));
+        s
+    }
+
+    /// The content of a call's message (`render_atem`): strings as they are, the other values
+    /// as JSON.
+    pub fn call(c: &ToolCall) -> String {
+        let mut s = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", esc_attr(&c.name));
+        for (k, v) in &c.arguments {
+            let value = match v {
+                Value::String(t) => esc(t),
+                other => esc(&to_json(other)),
+            };
+            s.push_str(&format!("<atem:parameter name=\"{}\">{value}</atem:parameter>\n", esc_attr(k)));
+        }
+        s.push_str("</atem:invoke>\n</atem:function_calls>");
+        s
+    }
+
+    /// A tool's message with a call's result, up to its end token.
+    pub fn response(r: &ToolResult) -> String {
+        // (The template refuses a result without a name.)
+        let name = if r.name.is_empty() { "tool" } else { r.name.as_str() };
+        format!(
+            "{START}tool {}{MESSAGE}<tool_output name=\"{}\">\n{}\n</tool_output>",
+            esc_header(name),
+            esc_attr(name),
+            esc(&r.content)
+        )
+    }
+
+    /// The value of the attribute `name` of a tag's inside (`<atem:invoke name="x">`: ` name="x"`).
+    fn name_attr(tag: &str) -> Option<String> {
+        let mut rest = tag;
+        while let Some(i) = rest.find("name=\"") {
+            // (A word of its own: not `rename="..."`.)
+            let own = rest[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            let value = &rest[i + 6..];
+            let end = value.find('"')?;
+            if own && end > 0 {
+                return Some(unesc_attr(&value[..end]));
+            }
+            rest = &value[end..];
+        }
+        None
+    }
+
+    /// Every call of a reply decoded with its special tokens (what follows the generation
+    /// prompt `<|start|>assistant`): the `<atem:invoke>` blocks of the messages that are not
+    /// addressed to `self`, `commentary` or `user`. A parameter's value is JSON when it reads as
+    /// JSON and text otherwise (not trimmed), as the release's response parser has it; one that
+    /// `tools` declares a string stays the text the model wrote.
+    pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        let declared_string = |tool: &str, key: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == tool)
+                .and_then(|t| {
+                    t.parameters
+                        .pointer(&format!("/properties/{}/type", key.replace('~', "~0").replace('/', "~1")))
+                })
+                .is_some_and(|t| t == "string")
+        };
+        let mut calls = Vec::new();
+        for message in raw.split(START) {
+            let Some((header, body)) = message.split_once(MESSAGE) else {
+                continue;
+            };
+            let to = header
+                .split_once("to=")
+                .map_or("", |(_, r)| r.split_whitespace().next().unwrap_or(""));
+            if to.is_empty() || OWN.contains(&to) {
+                continue;
+            }
+            let body = ["<|eom|>", "<|eot|>", "<|end_of_text|>"]
+                .iter()
+                .fold(body, |b, end| b.split(end).next().unwrap_or(b));
+            for inv in body.split("<atem:invoke").skip(1) {
+                let Some((tag, rest)) = inv.split_once('>') else { continue };
+                let name = name_attr(tag).unwrap_or_else(|| to.to_string());
+                let rest = rest.split("</atem:invoke>").next().unwrap_or(rest);
+                let mut arguments = Map::new();
+                for par in rest.split("<atem:parameter").skip(1) {
+                    let Some((tag, value)) = par.split_once('>') else { continue };
+                    let Some(key) = name_attr(tag) else { continue };
+                    let Some((value, _)) = value.split_once("</atem:parameter>") else {
+                        continue;
+                    };
+                    let parsed = if declared_string(&name, &key) {
+                        None
+                    } else {
+                        serde_json::from_str::<Value>(value).ok()
+                    };
+                    arguments.insert(key, parsed.unwrap_or_else(|| Value::String(value.to_string())));
+                }
+                calls.push(ToolCall { name, arguments });
+            }
+        }
+        calls
+    }
+}
+
 pub mod calc {
     pub fn format(v: f64) -> String {
         if v.fract() == 0.0 && v.abs() < 1e15 {

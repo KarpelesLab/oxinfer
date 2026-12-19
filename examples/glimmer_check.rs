@@ -1,0 +1,317 @@
+//! Compares a Muse Glimmer checkpoint run by oxinfer with reference outputs (as written by
+//! `tools/ref_glimmer.py`: `ids` (I64), `logits` `[n, vocab]` at every prompt position (the last
+//! 8 of a prompt of more than 64 tokens), `gen` (I64, greedy tokens) and `decode_logits`
+//! `[len(gen), vocab]`, the logits after feeding each of them one at a time):
+//!
+//! ```text
+//! glimmer_check MODEL REF.safetensors [--chunk N] [--cpu] [--mmap] [--quant bf16|q8|q4]
+//! glimmer_check --write-tiny DIR [--gguf FILE] [--int4 DIR]
+//! glimmer_check --tokenize MODEL FILE
+//! glimmer_check --chat MODEL CASES.jsonl
+//! ```
+//!
+//! MODEL: a release folder, a GGUF file or a hub id. Prints, for the prefill (in chunks of N
+//! tokens, default the whole prompt) and for the token-by-token decode, the largest logit
+//! difference, the mean KL divergence and the agreement of the top token. `--write-tiny` writes
+//! the tiny random checkpoint of `oxinfer::glimmer::tiny` (the release's layout, which the
+//! reference script reads too), `--gguf` its decoder as a `muse-glimmer` GGUF file and `--int4`
+//! the same model in the INT4 release's packed layout. `--tokenize` prints the ids of each line
+//! of FILE (a JSON string each), as literal text. `--chat` renders each conversation of
+//! CASES.jsonl (as `tools/ref_glimmer_chat.py` writes them, with the release's template's text
+//! and the release's tokenizer's ids) and compares the text and the ids.
+
+use anyhow::{Context, Result};
+use oxinfer::generate::TextLm;
+use oxinfer::safetensors::{ModelFiles, SafeTensors};
+use std::path::Path;
+
+// (The allocator of the `oxinfer` binary, so the rates printed here are the binary's.)
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
+
+fn i64s(st: &SafeTensors, name: &str) -> Result<Vec<u32>> {
+    Ok(st
+        .bytes(name)?
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c) as u32)
+        .collect())
+}
+
+fn f32s(st: &SafeTensors, name: &str) -> Result<Vec<f32>> {
+    Ok(st.bytes(name)?.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+}
+
+/// Max |a - b|, KL(softmax(b) || softmax(a)), whether the argmaxes agree.
+fn compare(a: &[f32], b: &[f32]) -> (f32, f64, bool) {
+    let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let lse = |v: &[f32]| {
+        let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+    };
+    let (la, lb) = (lse(a), lse(b));
+    let kl = b
+        .iter()
+        .zip(a)
+        .map(|(&y, &x)| {
+            let pb = (y as f64 - lb).exp();
+            pb * ((y as f64 - lb) - (x as f64 - la))
+        })
+        .sum::<f64>();
+    let am = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+    (max, kl, am(a) == am(b))
+}
+
+fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
+    let n = refs.len() / vocab;
+    let (mut max, mut kl, mut same, mut worst, mut off) = (0f32, 0f64, 0, 0, Vec::new());
+    for i in 0..n {
+        let (m, k, s) = compare(&ours[i * vocab..(i + 1) * vocab], &refs[i * vocab..(i + 1) * vocab]);
+        if m > max {
+            (max, worst) = (m, i);
+        }
+        if !s {
+            off.push(i);
+        }
+        kl += k;
+        same += s as usize;
+    }
+    if !off.is_empty() {
+        eprintln!("[{what}: another top token at positions {off:?}]");
+    }
+    let scale = refs.iter().fold(0f32, |a, b| a.max(b.abs()));
+    println!(
+        "{what}: {n} positions, max logit diff {max:.3e} (at {worst}; logits up to {scale:.1}), mean KL {:.3e}, same top-1 {same}/{n}",
+        kl / n as f64
+    );
+}
+
+fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use oxinfer::glimmer::tiny;
+    let dir = args.next().context("--write-tiny DIR")?;
+    let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}));
+    tiny::write_tiny(Path::new(&dir), &config)?;
+    eprintln!("[wrote {dir}]");
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--gguf" => {
+                let f = args.next().context("--gguf FILE")?;
+                tiny::write_tiny_gguf(Path::new(&dir), Path::new(&f))?;
+                eprintln!("[wrote {f}]");
+            }
+            "--int4" => {
+                let d = args.next().context("--int4 DIR")?;
+                tiny::write_tiny_int4(Path::new(&d), &config, 32, 32)?;
+                eprintln!("[wrote {d}]");
+            }
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+    Ok(())
+}
+
+/// The prompt of a conversation given as JSON on `date`: `system`, `tools` (`name`,
+/// `description`, `parameters`), `think`, `effort`, `schema` and `messages` (`role` `system` /
+/// `user` / `assistant` / `tool`, `content`, and for a reply `reasoning` and `calls` of `name`
+/// and `arguments`; for a tool's message its `name`).
+fn chat_prompt(c: &serde_json::Value, date: &str) -> Result<String> {
+    use oxinfer::chat::{Conversation, GlimmerChat, Turn};
+    use oxinfer::prompt::Prompt;
+    use oxinfer::tools::{ToolCall, ToolResult, ToolSpec};
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let tools: Vec<ToolSpec> = list(&c["tools"])
+        .iter()
+        .map(|t| ToolSpec::new(text(&t["name"]), text(&t["description"]), t["parameters"].clone()))
+        .collect();
+    let messages = list(&c["messages"]);
+    let calls: Vec<Vec<ToolCall>> = messages
+        .iter()
+        .map(|m| {
+            list(&m["calls"])
+                .iter()
+                .map(|k| ToolCall::new(text(&k["name"]), k["arguments"].as_object().cloned().unwrap_or_default()))
+                .collect()
+        })
+        .collect();
+    let results: Vec<Vec<ToolResult>> = messages
+        .iter()
+        .map(|m| vec![ToolResult::new(text(&m["name"]), text(&m["content"]))])
+        .collect();
+    let mut turns = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        let content = m["content"].as_str().unwrap_or_default();
+        turns.push(match m["role"].as_str().context("role")? {
+            "system" => Turn::System(content),
+            "user" => Turn::User(Prompt::user(m["media"].as_str().unwrap_or_default(), content)),
+            "assistant" => Turn::Assistant {
+                content,
+                reasoning: m["reasoning"].as_str(),
+                calls: &calls[i],
+            },
+            "tool" => Turn::ToolResults(&results[i]),
+            r => anyhow::bail!("role {r}"),
+        });
+    }
+    let mut conv = Conversation::new(&turns);
+    conv.system = c["system"].as_str();
+    conv.tools = &tools;
+    conv.think = c["think"].as_bool().unwrap_or(true);
+    conv.effort = c["effort"]
+        .as_str()
+        .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
+        .transpose()?;
+    conv.response_format = Some(&c["schema"]).filter(|s| !s.is_null());
+    Ok(GlimmerChat::conversation_on(date, &conv))
+}
+
+/// `--chat MODEL CASES.jsonl`: every case's text and ids against the reference's.
+fn chat(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let dir = oxinfer::engine::resolve_model(&args.next().context("--chat MODEL CASES.jsonl")?, None)?;
+    let tok = oxinfer::engine::load_tokenizer(&dir)?;
+    let (mut n, mut bad) = (0, 0);
+    for line in std::fs::read_to_string(args.next().context("--chat MODEL CASES.jsonl")?)?.lines() {
+        let case: serde_json::Value = serde_json::from_str(line)?;
+        let name = case["name"].as_str().unwrap_or("?");
+        n += 1;
+        // A case of plain text: the ids alone.
+        let ours = match case["raw"].as_str() {
+            Some(raw) => raw.to_string(),
+            None => chat_prompt(&case["conversation"], case["date"].as_str().unwrap_or(""))?,
+        };
+        let want = case["text"].as_str().context("text")?;
+        if ours != want {
+            bad += 1;
+            let at = ours.bytes().zip(want.bytes()).take_while(|(a, b)| a == b).count();
+            let cut = |s: &str| {
+                let from = (0..=at.min(s.len())).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+                s[from..].chars().take(120).collect::<String>()
+            };
+            println!(
+                "{name}: TEXT differs at byte {at}\n  ours: {:?}\n  ref:  {:?}",
+                cut(&ours),
+                cut(want)
+            );
+            continue;
+        }
+        let ids = oxinfer::prompt::Prompt::template(&ours).encode(&tok)?;
+        let want: Vec<u32> = case["ids"]
+            .as_array()
+            .context("ids")?
+            .iter()
+            .map(|v| v.as_u64().unwrap_or(0) as u32)
+            .collect();
+        if ids != want {
+            bad += 1;
+            let at = ids.iter().zip(&want).take_while(|(a, b)| a == b).count();
+            println!(
+                "{name}: IDS differ at {at} of {} / {}: ours {:?}, ref {:?}",
+                ids.len(),
+                want.len(),
+                &ids[at..(at + 8).min(ids.len())],
+                &want[at..(at + 8).min(want.len())]
+            );
+        } else {
+            println!("{name}: same text, same {} ids", ids.len());
+        }
+    }
+    println!("{} of {n} cases agree", n - bad);
+    anyhow::ensure!(bad == 0, "{bad} cases differ");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: glimmer_check MODEL REF.safetensors [--chunk N] [--cpu] [--mmap] [--quant Q]";
+    let model = args.next().context(usage)?;
+    if model == "--write-tiny" {
+        return write_tiny(args);
+    }
+    if model == "--chat" {
+        return chat(args);
+    }
+    if model == "--tokenize" {
+        let dir = oxinfer::engine::resolve_model(&args.next().context("--tokenize MODEL FILE")?, None)?;
+        let tok = oxinfer::engine::load_tokenizer(&dir)?;
+        for line in std::fs::read_to_string(args.next().context("--tokenize MODEL FILE")?)?.lines() {
+            let text: String = serde_json::from_str(line)?;
+            let enc = tok.encode(text.as_str(), false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+            println!("{:?}", enc.get_ids());
+        }
+        return Ok(());
+    }
+    let refp = args.next().context(usage)?;
+    let (mut chunk, mut cpu, mut mmap, mut quant) = (None, false, false, oxinfer::model::Quant::Bf16);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
+            "--cpu" => cpu = true,
+            "--mmap" => mmap = true,
+            "--quant" => quant = oxinfer::model::Quant::parse(&args.next().context("--quant Q")?).context("--quant: bf16, q8 or q4")?,
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+    let dir = oxinfer::engine::resolve_model(&model, None)?;
+    let dev = if cpu {
+        oxinfer::platform::DevicePref::Cpu
+    } else {
+        oxinfer::platform::DevicePref::Auto
+    };
+    oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    let files = ModelFiles::open(&dir, !mmap)?;
+    let st = SafeTensors::open(Path::new(&refp), true)?;
+    let t0 = std::time::Instant::now();
+    let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&dir)?, &files, quant)?;
+    eprintln!("[loaded in {:.1}s]", t0.elapsed().as_secs_f64());
+    let vocab = m.cfg.vocab_size;
+
+    let ids = i64s(&st, "ids")?;
+    let refs = f32s(&st, "logits")?;
+    let kept = refs.len() / vocab;
+    let chunk = chunk.unwrap_or(ids.len()).max(1);
+    let mut sess = m.new_session();
+    let mut ours = Vec::with_capacity(refs.len());
+    let t0 = std::time::Instant::now();
+    let mut done = 0;
+    for c in ids.chunks(chunk) {
+        let hs = TextLm::forward_hidden_mm(&m, &mut sess, c, &[]);
+        // (Only the rows the reference kept.)
+        let from = (ids.len() - kept).saturating_sub(done).min(c.len());
+        let h = m.cfg.hidden_size;
+        ours.extend(TextLm::logits(&m, &hs[from * h..], c.len() - from));
+        done += c.len();
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "[prefill {} tokens in chunks of {chunk}: {dt:.2}s, {:.1} tok/s]",
+        ids.len(),
+        ids.len() as f64 / dt
+    );
+    report("prefill", &ours, &refs, vocab);
+
+    if st.info("gen").is_some() {
+        let gen_ids = i64s(&st, "gen")?;
+        let dref = f32s(&st, "decode_logits")?;
+        let mut got = Vec::with_capacity(dref.len());
+        let mut greedy = Vec::with_capacity(gen_ids.len());
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0 as u32;
+        // Our own greedy continuation of the prompt, beside the logits after the reference's.
+        let mut next = argmax(&ours[ours.len() - vocab..]);
+        let t0 = std::time::Instant::now();
+        for &tk in &gen_ids {
+            greedy.push(next);
+            let lg = TextLm::forward(&m, &mut sess, &[tk]);
+            if next == tk {
+                next = argmax(&lg);
+            }
+            got.extend(lg);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        eprintln!("[decode {} tokens: {:.1} tok/s]", gen_ids.len(), gen_ids.len() as f64 / dt);
+        report("decode", &got, &dref, vocab);
+        let same = greedy.iter().zip(&gen_ids).take_while(|(a, b)| a == b).count();
+        println!("greedy tokens: {same}/{} match the reference's", gen_ids.len());
+    }
+    Ok(())
+}

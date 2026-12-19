@@ -54,6 +54,22 @@ pub struct TextMarks {
     pub call: &'static str,
 }
 
+/// A reply written as messages with a header that says who each is addressed to (Muse Glimmer:
+/// the generation prompt ends inside the first header, `<|start|>assistant`, and the model
+/// writes ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`). `open`
+/// opens a message and `sep` ends its header (both single tokens); `role` is what a header
+/// starts with after `open`; a header that ends with `think` opens reasoning, one that ends with
+/// one of `text` opens text of the reply, and any other one a tool call.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct Recipients {
+    pub open: &'static str,
+    pub sep: &'static str,
+    pub role: &'static str,
+    pub think: &'static str,
+    pub text: &'static [&'static str],
+}
+
 /// How thoroughly a model reasons in thinking mode, for the formats that say it in the prompt
 /// (DeepSeek V4.1: a budget from 1 to 100 in a first line of the system part; DeepSeek V4: an
 /// instruction for [`ReasoningEffort::Max`] only). The names are the encoders' own; other formats
@@ -67,6 +83,12 @@ pub enum ReasoningEffort {
     High,
     /// A budget of 100.
     Max,
+    /// OpenAI's `medium`: [`ReasoningEffort::High`] for DeepSeek's templates, a level of its
+    /// own for Muse Glimmer.
+    Medium,
+    /// OpenAI's `xhigh`: [`ReasoningEffort::High`] for DeepSeek's templates, a level of its own
+    /// for Muse Glimmer.
+    XHigh,
     /// A budget from 1 to 100.
     Budget(u8),
 }
@@ -76,7 +98,7 @@ impl ReasoningEffort {
     pub fn budget(self) -> u8 {
         match self {
             Self::Low => 50,
-            Self::High => 75,
+            Self::High | Self::Medium | Self::XHigh => 75,
             Self::Max => 100,
             Self::Budget(n) => n.clamp(1, 100),
         }
@@ -100,7 +122,9 @@ impl std::str::FromStr for ReasoningEffort {
         let t = s.trim().to_ascii_lowercase();
         Ok(match t.as_str() {
             "low" | "minimal" => Self::Low,
-            "high" | "medium" | "xhigh" | "none" => Self::High,
+            "high" | "none" => Self::High,
+            "medium" => Self::Medium,
+            "xhigh" => Self::XHigh,
             "max" => Self::Max,
             n => match n.parse::<u8>() {
                 Ok(n) if (1..=100).contains(&n) => Self::Budget(n),
@@ -412,6 +436,11 @@ pub trait ChatFormat {
     /// Whether the format writes [`ReasoningEffort`] in its prompts.
     fn takes_reasoning_effort(&self) -> bool {
         false
+    }
+    /// For a format whose reply is messages addressed to a recipient (then
+    /// [`ChatFormat::think_tokens`] is empty and [`ChatFormat::tool_call_marker`] is no token).
+    fn recipients(&self) -> Option<Recipients> {
+        None
     }
 }
 
@@ -2767,6 +2796,270 @@ impl ChatFormat for InklingChat {
         }
         s.push_str(&crate::tools::inkling::calls(calls));
         s
+    }
+}
+
+/// Muse Glimmer 1.5 (its `chat_template.jinja`): `<|begin_of_text|>`, then messages
+/// `<|start|>ROLE<|message|>...<|eot|>`. The first is always a system message: a fixed line,
+/// the knowledge cutoff, today's date, the system prompt given, the tools' declarations, the
+/// reasoning strength and the recipients a message can be addressed to, joined by blank lines.
+/// A reply is one or more messages of the assistant, each addressed to a recipient: `to=self`
+/// (reasoning), `to=commentary` (text before tool calls), `to=NAME` (a call of that tool, one a
+/// message) and `to=user` (the answer, which ends the turn with `<|eot|>`; the others end with
+/// `<|eom|>` and the model goes on). The generation prompt is `<|start|>assistant`: the model
+/// writes its recipient itself.
+///
+/// The template breaks what could be read as structure in the text it is given (`<|` becomes
+/// `< |`), then the whole is tokenized as one string; so is it here.
+///
+/// The model always reasons: the strength is 8 (`low`), 32 (`medium`), 256 (`high`) or 512
+/// (`xhigh`, the template's default, and what thinking mode without an effort gives here);
+/// without thinking mode it is 8.
+pub struct GlimmerChat;
+
+impl GlimmerChat {
+    pub const BOS: &'static str = "<|begin_of_text|>";
+    const START: &'static str = "<|start|>";
+    const MESSAGE: &'static str = "<|message|>";
+    const EOT: &'static str = "<|eot|>";
+    const EOM: &'static str = "<|eom|>";
+    /// What opens and closes an image's placeholders, and the placeholder of one feature.
+    pub const IMAGE_START: &'static str = "<|image_start|>";
+    pub const IMAGE_END: &'static str = "<|image_end|>";
+    pub const IMAGE_TOKEN: &'static str = "<|patch|>";
+    /// The template's `cutoff_date`.
+    const CUTOFF: &'static str = "2026-02-28";
+
+    /// The reasoning strength written in the system message.
+    pub fn strength(think: bool, effort: Option<ReasoningEffort>) -> u32 {
+        match (think, effort) {
+            (false, _) => 8,
+            (true, None) => 512,
+            (true, Some(ReasoningEffort::Low)) => 8,
+            (true, Some(ReasoningEffort::Medium)) => 32,
+            (true, Some(ReasoningEffort::High)) => 256,
+            (true, Some(ReasoningEffort::XHigh | ReasoningEffort::Max)) => 512,
+            (true, Some(ReasoningEffort::Budget(n))) => match n {
+                ..=25 => 8,
+                26..=50 => 32,
+                51..=75 => 256,
+                _ => 512,
+            },
+        }
+    }
+
+    /// Today's local date, `2026-12-19` (the template's `strftime_now('%Y-%m-%d')`).
+    fn today() -> String {
+        crate::tools::local_now().0[..10].to_string()
+    }
+
+    /// The system message that opens a conversation, written on `date`.
+    pub fn system_on(date: &str, system: Option<&str>, tools: &[ToolSpec], strength: u32, schema: Option<&serde_json::Value>) -> String {
+        use crate::tools::glimmer as g;
+        let mut parts = vec![
+            "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+            format!("Knowledge cutoff: {}.", Self::CUTOFF),
+        ];
+        if !date.is_empty() {
+            parts.push(format!("Current date: {date}."));
+        }
+        // (The model was trained on "strength": the template renames the word.)
+        let instructions = system.map(|s| {
+            g::esc(s)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH")
+        });
+        let instructions = instructions.filter(|s| !s.is_empty());
+        let own_strength = instructions
+            .as_ref()
+            .is_some_and(|s| s.to_lowercase().contains("reasoning strength:"));
+        parts.extend(instructions);
+        if !tools.is_empty() {
+            parts.push(g::tools_block(tools));
+        }
+        if let Some(schema) = schema.filter(|s| s.is_object()) {
+            parts.push(format!(
+                "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                g::esc(&crate::tools::deepseek::to_json(schema))
+            ));
+        }
+        if !own_strength {
+            parts.push(format!("Reasoning strength: {strength}."));
+        }
+        parts.push(g::recipients(tools));
+        format!("{}system{}{}{}", Self::START, Self::MESSAGE, parts.join("\n\n"), Self::EOT)
+    }
+
+    fn user(content: &str) -> String {
+        format!("{}user{}{content}{}", Self::START, Self::MESSAGE, Self::EOT)
+    }
+
+    /// The content of a user message given as text: the placeholders of its attachments (as
+    /// [`crate::mm`] writes them in front of it) as they are, the rest with its structure broken.
+    fn user_text(content: &str) -> String {
+        let mut at = 0;
+        while content[at..].starts_with(Self::IMAGE_START)
+            && let Some(i) = content[at..].find(Self::IMAGE_END)
+        {
+            at += i + Self::IMAGE_END.len();
+        }
+        format!("{}{}", &content[..at], crate::tools::glimmer::esc(&content[at..]))
+    }
+
+    fn generation_prompt() -> String {
+        format!("{}assistant", Self::START)
+    }
+
+    /// The messages of a past reply after the generation prompt, without the end token of the
+    /// last: its reasoning, then its text and calls.
+    fn reply(content: &str, reasoning: Option<&str>, calls: &[ToolCall]) -> String {
+        use crate::tools::glimmer as g;
+        let next = format!("{}{}", Self::EOM, Self::generation_prompt());
+        let mut messages = Vec::new();
+        if let Some(r) = reasoning.filter(|r| !r.is_empty()) {
+            messages.push(format!(" to=self{}{}", Self::MESSAGE, g::esc(r)));
+        }
+        if calls.is_empty() {
+            if !content.is_empty() || messages.is_empty() {
+                messages.push(format!(" to=user{}{}", Self::MESSAGE, g::esc(content)));
+            }
+        } else {
+            if !content.is_empty() {
+                messages.push(format!(" to=commentary{}{}", Self::MESSAGE, g::esc(content)));
+            }
+            for c in calls {
+                messages.push(format!(" to={}{}{}", g::esc_header(&c.name), Self::MESSAGE, g::call(c)));
+            }
+        }
+        messages.join(&next)
+    }
+
+    fn results(results: &[ToolResult]) -> String {
+        results
+            .iter()
+            .map(|r| format!("{}{}", crate::tools::glimmer::response(r), Self::EOT))
+            .collect()
+    }
+
+    /// A whole conversation (see [`GlimmerChat`]) as the template renders it on `date`
+    /// (`2026-12-19`; empty: no date line).
+    pub fn conversation_on(date: &str, c: &Conversation) -> String {
+        use crate::tools::glimmer as g;
+        let mut s = String::new();
+        if !c.continues {
+            s.push_str(Self::BOS);
+            let schema = c.response_format.filter(|_| !c.json_object);
+            s.push_str(&Self::system_on(date, c.system, c.tools, Self::strength(c.think, c.effort), schema));
+        }
+        let turns = c.turns;
+        for (i, turn) in turns.iter().enumerate() {
+            match turn {
+                Turn::System(text) => s.push_str(&format!("{}system{}{}{}", Self::START, Self::MESSAGE, g::esc(text), Self::EOT)),
+                Turn::User(content) => s.push_str(&Self::user(&content.text_with(g::esc))),
+                Turn::Assistant { content, reasoning, calls } => {
+                    s.push_str(&Self::generation_prompt());
+                    s.push_str(&Self::reply(content, *reasoning, calls));
+                    // A reply to continue is left open; calls followed by more of the
+                    // assistant's messages end as a message, not as the turn.
+                    let more = matches!(turns.get(i + 1), Some(Turn::Assistant { .. }));
+                    // (Reasoning alone is a message, not the end of the turn.)
+                    let reasoning_only = calls.is_empty() && content.is_empty() && reasoning.is_some_and(|r| !r.is_empty());
+                    if i + 1 < turns.len() {
+                        let message = reasoning_only || (!calls.is_empty() && more);
+                        s.push_str(if message { Self::EOM } else { Self::EOT });
+                    }
+                }
+                Turn::ToolResults(results) => s.push_str(&Self::results(results)),
+                Turn::ToolContents(results) => {
+                    for r in results {
+                        s.push_str(&format!(
+                            "{}tool tool{}<tool_output name=\"tool\">\n{}\n</tool_output>{}",
+                            Self::START,
+                            Self::MESSAGE,
+                            r.text_with(g::esc),
+                            Self::EOT
+                        ));
+                    }
+                }
+                // (Messages of other formats: nothing this one writes.)
+                _ => {}
+            }
+        }
+        if !matches!(turns.last(), Some(Turn::Assistant { .. })) {
+            s.push_str(&Self::generation_prompt());
+        }
+        s
+    }
+}
+
+impl ChatFormat for GlimmerChat {
+    fn conversation_start(&self, system: Option<&str>, think: bool) -> String {
+        self.conversation_start_tools(system, think, &[])
+    }
+    fn user_turn(&self, content: &str, _think: bool) -> String {
+        format!("{}{}", Self::user(&Self::user_text(content)), Self::generation_prompt())
+    }
+    fn end_of_model_turn(&self) -> String {
+        Self::EOT.to_string()
+    }
+    fn end_of_turn_token(&self) -> &'static str {
+        Self::EOT
+    }
+    fn think_tokens(&self) -> (&'static str, &'static str) {
+        ("", "")
+    }
+    fn starts_in_thinking(&self, _think: bool) -> bool {
+        false
+    }
+    fn recipients(&self) -> Option<Recipients> {
+        Some(Recipients {
+            open: Self::START,
+            sep: Self::MESSAGE,
+            role: "assistant",
+            think: " to=self",
+            text: &[" to=user", " to=commentary"],
+        })
+    }
+    fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
+        format!(
+            "{}{}",
+            Self::BOS,
+            Self::system_on(&Self::today(), system, tools, Self::strength(think, None), None)
+        )
+    }
+    fn tool_call_marker(&self) -> &'static str {
+        ""
+    }
+    fn parse_tool_calls(&self, raw: &str) -> Vec<ToolCall> {
+        crate::tools::glimmer::parse_calls_for(raw, &[])
+    }
+    fn parse_tool_calls_for(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        crate::tools::glimmer::parse_calls_for(raw, tools)
+    }
+    fn tool_results(&self, results: &[ToolResult], _think: bool) -> String {
+        // The reply ended on `<|eot|>` (sampled, not fed); the results follow it.
+        format!("{}{}{}", Self::EOT, Self::results(results), Self::generation_prompt())
+    }
+    fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
+        Self::reply(content, None, calls)
+    }
+    fn conversation_prompt(&self, conversation: &Conversation) -> Option<Prompt> {
+        Some(Prompt::template(Self::conversation_on(&Self::today(), conversation)))
+    }
+    fn takes_reasoning_effort(&self) -> bool {
+        true
+    }
+    fn first_turn_prompt(&self, system: Option<&str>, think: bool, tools: &[ToolSpec], content: &Prompt) -> Prompt {
+        let mut s = self.conversation_start_tools(system, think, tools);
+        s.push_str(&Self::user(&content.text_with(crate::tools::glimmer::esc)));
+        s.push_str(&Self::generation_prompt());
+        Prompt::template(s)
+    }
+    fn user_turn_prompt(&self, content: &Prompt, _think: bool) -> Prompt {
+        let user = Self::user(&content.text_with(crate::tools::glimmer::esc));
+        Prompt::template(format!("{user}{}", Self::generation_prompt()))
     }
 }
 

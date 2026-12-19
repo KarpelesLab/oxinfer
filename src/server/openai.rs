@@ -2687,8 +2687,8 @@ mod tests {
         let effort = |x: Value| with("reasoning_effort", x).map(|r| (r.think, r.effort, r.minimal));
         assert_eq!(effort(json!("max")).unwrap(), (Some(true), Some(ReasoningEffort::Max), false));
         assert_eq!(effort(json!("low")).unwrap(), (Some(true), Some(ReasoningEffort::Low), false));
-        assert_eq!(effort(json!("medium")).unwrap(), (Some(true), Some(ReasoningEffort::High), false));
-        assert_eq!(effort(json!("xhigh")).unwrap(), (Some(true), Some(ReasoningEffort::High), false));
+        assert_eq!(effort(json!("medium")).unwrap(), (Some(true), Some(ReasoningEffort::Medium), false));
+        assert_eq!(effort(json!("xhigh")).unwrap(), (Some(true), Some(ReasoningEffort::XHigh), false));
         assert_eq!(effort(json!("none")).unwrap(), (Some(false), Some(ReasoningEffort::High), false));
         assert_eq!(effort(json!("minimal")).unwrap(), (Some(false), Some(ReasoningEffort::Low), true));
         assert_eq!(effort(json!("72")).unwrap(), (Some(true), Some(ReasoningEffort::Budget(72)), false));

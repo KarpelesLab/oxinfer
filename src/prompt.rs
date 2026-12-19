@@ -149,6 +149,16 @@ impl Prompt {
         self.push_literal(rest);
     }
 
+    /// The text with each literal part (what a user wrote) replaced by `f` of it: for a format
+    /// whose template rewrites the text it is given (Muse Glimmer breaks the spelling of a
+    /// special token there) and then tokenizes the whole as one string.
+    pub fn text_with(&self, f: impl Fn(&str) -> String) -> String {
+        self.parts
+            .iter()
+            .map(|(kind, text)| if *kind == Kind::Literal { f(text) } else { text.clone() })
+            .collect()
+    }
+
     /// Whether the prompt opens with literal text (what a user wrote, not an attachment).
     pub fn opens_with_text(&self) -> bool {
         matches!(self.parts.first(), Some((Kind::Literal, _)))

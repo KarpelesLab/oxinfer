@@ -65,6 +65,7 @@ impl Lm {
     }
     fn fmt(&self) -> &'static dyn ChatFormat {
         match self {
+            Lm::Gemma(m, _) if m.cfg.glimmer => &crate::chat::GlimmerChat,
             Lm::Gemma(m, _) if m.cfg.gemma3 => &crate::chat::Gemma3Chat,
             Lm::Gemma(..) => &GemmaChat,
             Lm::Qwen(.., f) => *f,

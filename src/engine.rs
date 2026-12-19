@@ -1474,6 +1474,8 @@ pub enum Family {
     Ergo,
     /// Baidu Unlimited-SVG (`unlimited_svg`, by architecture): an image to SVG markup.
     UnlimitedSvg,
+    /// Muse Glimmer (`muse_glimmer`), on the Gemma decoder.
+    Glimmer,
 }
 
 /// Speculative decoding in use.
@@ -2845,6 +2847,7 @@ impl Engine {
         let family = match model_type.as_str() {
             "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Family::Gemma4,
             "gemma3" | "gemma3_text" => Family::Gemma3,
+            m if crate::glimmer::is_model_type(m) => Family::Glimmer,
             "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
             | "qwen3_vl" | "lfm3" | "lfm3_omni" => Family::Qwen,
             // Qwen4-Exp and Qwen4.
@@ -2892,10 +2895,18 @@ impl Engine {
         if !opts.loras.is_empty()
             && !matches!(
                 family,
-                Family::Gemma4 | Family::Gemma3 | Family::Qwen | Family::Llama | Family::Inkling2 | Family::DeepSeek4
+                Family::Gemma4
+                    | Family::Gemma3
+                    | Family::Glimmer
+                    | Family::Qwen
+                    | Family::Llama
+                    | Family::Inkling2
+                    | Family::DeepSeek4
             )
         {
-            bail!("LoRA adapters (lora) are supported for Qwen, Llama, Gemma, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}");
+            bail!(
+                "LoRA adapters (lora) are supported for Qwen, Llama, Gemma, Muse Glimmer, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}"
+            );
         }
         let lora_specs = opts
             .loras
@@ -3025,7 +3036,12 @@ impl Engine {
             Some(crate::stream::auto_stream_on(&device_mem, ckpt_bytes, runtime).unwrap_or_else(crate::mistral4::default_stream))
         } else if too_big {
             Some(crate::mistral4::default_stream())
-        } else if !exp && matches!(family, Family::Qwen | Family::Llama | Family::Gemma4 | Family::Gemma3) {
+        } else if !exp
+            && matches!(
+                family,
+                Family::Qwen | Family::Llama | Family::Gemma4 | Family::Gemma3 | Family::Glimmer
+            )
+        {
             crate::stream::auto_stream_on(&device_mem, ckpt_bytes, 0)
         } else {
             None
@@ -3053,7 +3069,7 @@ impl Engine {
         let tok = load_tokenizer(&dir)?;
         let eos = config::load_eos_ids(&dir);
         let (lm, fmt, quant, layers, hidden, vocab, streamed): (Lm, &'static (dyn ChatFormat + Sync), _, _, _, _, _) = match family {
-            Family::Gemma4 | Family::Gemma3 => {
+            Family::Gemma4 | Family::Gemma3 | Family::Glimmer => {
                 let mut model = Model::load(config::TextConfig::load(&dir)?, files, opts.quant)?;
                 let c = &model.cfg;
                 let base = BaseCheck {
@@ -3082,7 +3098,9 @@ impl Engine {
                     }
                     _ => None,
                 };
-                let fmt: &'static (dyn ChatFormat + Sync) = if model.cfg.gemma3 {
+                let fmt: &'static (dyn ChatFormat + Sync) = if model.cfg.glimmer {
+                    &chat::GlimmerChat
+                } else if model.cfg.gemma3 {
                     &chat::Gemma3Chat
                 } else {
                     chat::GemmaChat::for_model(&dir)
@@ -4529,7 +4547,10 @@ impl Engine {
             _ => bail!(
                 "adapters are attached to a loaded model for Inkling-2 and for Qwen-path and Gemma models decoded without MTP or a DSpark draft, not {}{}",
                 self.info.model_type,
-                if matches!(self.info.family, Family::Qwen | Family::Llama | Family::Gemma4 | Family::Gemma3) {
+                if matches!(
+                    self.info.family,
+                    Family::Qwen | Family::Llama | Family::Gemma4 | Family::Gemma3 | Family::Glimmer
+                ) {
                     " with speculative decoding"
                 } else {
                     ""
@@ -5233,10 +5254,13 @@ impl Engine {
         let f = self.fmt;
         let tags = f.tag_tokens();
         let marks = f.text_marks();
+        let addressed = f.recipients().is_some();
         let thinking = !f.think_tokens().0.is_empty()
+            || addressed
             || tags.as_ref().is_some_and(|t| !t.think.is_empty())
             || marks.as_ref().is_some_and(|m| !m.think_open.is_empty());
         let tools = !f.tool_call_marker().is_empty()
+            || addressed
             || tags.as_ref().is_some_and(|t| !t.calls.is_empty())
             || marks.as_ref().is_some_and(|m| !m.call.is_empty());
         let trained = self
@@ -5396,6 +5420,8 @@ impl Engine {
     fn completion_text(&self, prompt: &str, fresh: bool) -> String {
         if fresh && matches!(self.info.family, Family::Gemma4 | Family::Gemma3) {
             format!("<bos>{prompt}")
+        } else if fresh && self.info.family == Family::Glimmer {
+            format!("{}{prompt}", chat::GlimmerChat::BOS)
         } else {
             prompt.to_string()
         }
@@ -5961,7 +5987,7 @@ impl PendingTurn {
             let logprob = config.logprobs.and_then(|_| {
                 let log = log.lock().unwrap_or_else(|p| p.into_inner());
                 let mut e = log.get(out.len() - 1).filter(|e| e.token == id)?.clone();
-                e.content = !(delimiter || th || called);
+                e.content = !(delimiter || th || called || stream.markup());
                 Some(e)
             });
             let f = on_delta(&Delta {
@@ -6472,7 +6498,7 @@ impl PendingTurn {
             for (e, &t) in logprobs.iter_mut().zip(&d.tokens) {
                 let delimiter = ts.on_token(t);
                 called |= Some(t) == call_id || ts.called();
-                e.content = !(delimiter || ts.thinking() || called || stop.contains(&t));
+                e.content = !(delimiter || ts.thinking() || called || ts.markup() || stop.contains(&t));
             }
         }
         // A forced call that the token limit cut short is not a call.
