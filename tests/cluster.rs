@@ -26,11 +26,19 @@ const TEST: Duration = Duration::from_secs(900);
 /// A connection to a loopback port, and a request written to it.
 const CONNECT: Duration = Duration::from_secs(10);
 
+/// A server a test started: its loopback address, its handler while the test holds it, its
+/// API key.
+struct Seen {
+    addr: SocketAddr,
+    api: Weak<Api>,
+    key: Option<String>,
+}
+
 /// What a test's thread knows of its servers, for the message of a wait that fails.
 #[derive(Default)]
 struct Ctx {
-    /// The servers started by the test: the address, the handler, the API key.
-    nodes: Mutex<Vec<(SocketAddr, Weak<Api>, Option<String>)>>,
+    /// The servers started by the test.
+    nodes: Mutex<Vec<Seen>>,
     /// What the test waits for now, and since when.
     doing: Mutex<Option<(String, Instant)>>,
 }
@@ -90,7 +98,7 @@ fn peek(addr: SocketAddr, key: Option<&str>, path: &str) -> Option<String> {
 fn state(ctx: &Ctx) -> String {
     let nodes: Vec<(SocketAddr, Arc<Api>, Option<String>)> = locked(&ctx.nodes)
         .iter()
-        .filter_map(|(addr, api, key)| Some((*addr, api.upgrade()?, key.clone())))
+        .filter_map(|n| Some((n.addr, n.api.upgrade()?, n.key.clone())))
         .collect();
     if nodes.is_empty() {
         return String::new();
@@ -235,8 +243,11 @@ fn node_at(listen: &str, opts: &str) -> Node {
     let api = Api::new(o).unwrap();
     let http = http::start(api.clone()).unwrap();
     let key = opts.split(';').find_map(|p| p.trim().strip_prefix("api_key=")).map(str::to_string);
-    let at = SocketAddr::from(([127, 0, 0, 1], http.addr().port()));
-    locked(&ctx().nodes).push((at, Arc::downgrade(&api), key));
+    locked(&ctx().nodes).push(Seen {
+        addr: SocketAddr::from(([127, 0, 0, 1], http.addr().port())),
+        api: Arc::downgrade(&api),
+        key,
+    });
     Node { api, http: Some(http) }
 }
 
