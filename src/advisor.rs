@@ -573,11 +573,11 @@ pub const CATALOG: &[Model] = &[
     Model::new("meta-models/Muse-Glimmer-1.5-30B-NVFP4", Kind::Chat, 30.0, 17.4, GEMMA_L)
         .fixed(Format::Q4, "NVFP4")
         .speed(14.91, 52)
-        .note("NVFP4 weights and quantized MLP inputs as released; tested on a DGX Spark: 11-12 tok/s with CUDA, 5-6 on the CPU (its prompts at 13-15 tok/s there: use the GGUF on a CPU); 31 GB while loading; requests at once scale to 2x only on CUDA; no Metal plan"),
+        .note("NVFP4 weights and quantized MLP inputs as released; tested on a DGX Spark: 15-17 tok/s with CUDA, 5-6 on the CPU (its prompts at 13-15 tok/s there: use the GGUF on a CPU); 31 GB while loading; no Metal plan"),
     Model::new("meta-models/Muse-Glimmer-1.5-30B-INT4", Kind::Chat, 30.0, 16.1, GEMMA_L)
         .fixed(Format::Q4, "INT4")
         .speed(14.91, 52)
-        .note("supported, not run with its weights (the GGUF holds the same codes and was)"),
+        .note("tested on a DGX Spark: 14-17 tok/s with CUDA (26 with draft=auto), 8-9 on the CPU; its prompts on CUDA at 100 tok/s (the GGUF, the same model: 900)"),
     Model::new("meta-models/Muse-Glimmer-1.5-30B", Kind::Chat, 30.0, 59.6, GEMMA_L)
         .speed(53.1, 52)
         .note("supported, not run with its weights (its NVFP4 and GGUF forms were)"),

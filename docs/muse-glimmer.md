@@ -146,12 +146,16 @@ the reference in float32:
 | form | pass | max logit difference (logits up to 19.6) | mean KL | top token | greedy tokens |
 |---|---|---|---|---|---|
 | NVFP4, CPU | one pass / steps | 4.6 / 3.6 | 4.5e-2 / 9.8e-2 | 43 of 45 / 3 of 3 | 3 of 3 |
-| NVFP4, CUDA | one pass / steps | 5.2 / 3.3 | 3.9e-2 / 6.9e-2 | 43 of 45 / 3 of 3 | 3 of 3 |
+| NVFP4, CUDA, the precise prompt plan, float matvecs | one pass / steps | 5.2 / 3.3 | 3.9e-2 / 6.9e-2 | 43 of 45 / 3 of 3 | 3 of 3 |
 | NVFP4, CPU, passes of 16 | | 4.1 / 3.3 | 4.0e-2 / 7.7e-2 | 44 of 45 / 3 of 3 | 3 of 3 |
-| NVFP4, CUDA, the fast prompt plan (the default) | | 4.9 / 4.1 | 4.4e-2 / 7.8e-2 | 42 of 45 / 3 of 3 | 3 of 3 |
+| NVFP4, CUDA as it runs (the fast prompt plan, int8 matvecs in three planes) | one pass / steps | 4.9 / 3.3 | 4.4e-2 / 5.5e-2 | 42 of 45 / 3 of 3 | 3 of 3 |
 | the reference in float64 against itself in float32 | | 5.2 / 3.9 | 4.0e-2 / 5.5e-2 | 42 of 45 / 3 of 3 | the same |
+| INT4, CPU | one pass / steps | 0.093 / 0.36 | 1.4e-5 / 8.6e-4 | 45 of 45 / 3 of 3 | 3 of 3 |
+| INT4, CUDA | one pass / steps | 0.093 / 0.061 | 1.4e-5 / 2.2e-5 | 45 of 45 / 3 of 3 | 3 of 3 |
+| GGUF `Q4_K` against the INT4 reference, CPU | one pass / steps | 0.12 / 0.30 | 2.5e-5 / 3.4e-4 | 45 of 45 / 3 of 3 | 3 of 3 |
+| GGUF `Q4_K` against the INT4 reference, CUDA | one pass / steps | 0.53 / 0.34 | 3.4e-4 / 5.5e-4 | 44 of 45 (a near tie) / 3 of 3 | 3 of 3 |
 
-The last row is why the others are not nearer: with the real NVFP4 weights the same numpy
+The NVFP4 reference's own row is why the NVFP4 rows are not nearer: with the real NVFP4 weights the same numpy
 code in two float precisions is as far from itself as oxinfer is from either. Each of the 104
 activation quantizers turns a difference in the last bit into another 4-bit code now and then,
 and 52 layers carry it on. The tiny model, where nothing sits that close to a boundary, agrees
@@ -159,15 +163,22 @@ to 4e-6, so the definitions are the same; on the real weights no two implementat
 add their products in a different order can agree better than this, and that includes Meta's
 own kernels. It is also why a CUDA device reads a prompt on its fast plan by default (below).
 
-A CUDA device against the CPU (`oxinfer doctor --model`): the NVFP4 form at most 0.024 nats
+A CUDA device against the CPU (`oxinfer doctor --model`): the NVFP4 form at most 0.049 nats
 apart on a 13-token prompt and its 4 steps and 0.00003 on a 611-token prompt, the GGUF at most
 0.00054 and 0.00005, the same likeliest token at every compared position but one near tie in
 the NVFP4 load check (0.028 nats). With `OXINFER_CUDA_WRONG=1` the load's self-check catches
 the device (9.2 and 11.0 nats) and the reply is then the one `--device cpu` gives, byte for
 byte.
 
-The GGUF file's own agreement with the reference (the reference reads the INT4 folder, whose
-codes the file holds) and the INT4 and bf16 folders: see "What was run".
+The INT4 rows are against a float reference of the INT4 codes (float activations: the
+card's W4A16 serving form), and with float activations oxinfer is within its kernels'
+rounding of it, so nothing here asks for the recipe's int8 activations (see "What is not
+done"; Meta's own engine ships as compiled ExecuTorch programs, whose outputs could not be
+produced here). The GGUF file holds the same codes and scales with each group's offset
+rounded into a float16 minimum times a 6-bit integer: its values are within 2e-5 of the
+folder's (4e-7 of 0.02 in the matrices compared), which is why it is compared with the same
+reference. The INT4 device against the CPU (`oxinfer doctor`): at most 0.0073 nats;
+`OXINFER_CUDA_WRONG=1` caught at 11.2 nats.
 
 ## Sessions, several requests
 
@@ -199,12 +210,13 @@ byte with the drafter, without it and with `draft=auto`:
 |---|---|---|---|---|---|
 | GGUF `Q4_K`, `dflash-*.gguf` | CUDA | 18.3 tok/s | 38.8 tok/s | 8.8 | 76% |
 | GGUF `Q4_K`, `dflash-*.gguf` | CPU | 9.4 tok/s | 20.0 to 20.9 tok/s | 8.3 to 8.8 | 77 to 79% |
-| NVFP4, `-NVFP4-assistant` | CUDA | 12.3 tok/s | 12.5 tok/s | 1.9 | 77% |
+| INT4, `-INT4-assistant` | CUDA | 15.7 tok/s | 25.6 to 26.8 tok/s | 6.7 | 75 to 78% |
+| NVFP4, `-NVFP4-assistant` | CUDA | 17.0 tok/s | 16.3 to 16.4 tok/s | 1.4 to 1.9 | 55% |
 
-The NVFP4 drafter is as good as the GGUF's (the same share accepted), but on CUDA it gains
-nothing yet: the NVFP4 matrices have no int8 kernel there, a pass over a block of drafts costs
-about 0.43 of a step per token, and the policy, which measures its passes, stops drafting after
-a few blocks. See "What is not done".
+The NVFP4 drafter gains nothing on CUDA yet: the form's steps take three int8 planes of
+their inputs, a pass over a block of drafts costs more per token there than the 4-bit forms'
+one plane does, and the policy, which measures its passes, mostly declines to draft. The
+reply is the same either way.
 
 ## Devices
 
@@ -231,7 +243,9 @@ A DGX Spark (GB10, 20 cores, unified memory), December 19, greedy decoding, tok/
 |---|---|---|---|---|---|
 | GGUF `Q4_K` | CUDA | 914 | 257 to 430 | 14.4 to 20.6 | 14.9 GB |
 | GGUF `Q4_K` | CPU | 64.5 | 66 to 75 | 8.2 to 9.9 | 14.9 GB |
-| NVFP4 | CUDA | 776 (313 with `--prefill-gemm exact`) | 195 to 403 | 10.7 to 12.3 | 31 GB at the load |
+| INT4 | CUDA | 103 | 76 to 102 | 13.7 to 17.2 | 30 GB at the load |
+| INT4 | CPU | 64.6 | 66 | 8.5 to 8.7 | 31 GB at the load |
+| NVFP4 | CUDA | 776 (313 with `--prefill-gemm exact`) | 195 to 403 | 15.0 to 17.0 | 31 GB at the load |
 | NVFP4 | CPU | 13.2 | 14.8 | 5.0 to 6.2 | 32.5 GB at the load |
 
 A decoded token reads 14.9 GB in both forms. The CPU reads an NVFP4 prompt slowly (the
@@ -247,11 +261,12 @@ over all of them; every reply is the token ids it gets alone:
 | form | 1 | 2 | 4 | 8 at once |
 |---|---|---|---|---|
 | GGUF `Q4_K`, CUDA | 16.4 | 27.8 | 51.9 | 91.2 |
-| NVFP4, CUDA | 12.0 | 16.3 | 21.2 | 23.7 |
+| INT4, CUDA | 15.3 | 22.2 | 37.6 | 58.6 |
+| NVFP4, CUDA | 16.7 | 26.6 | 40.9 | 50.1 |
 
 A prompt of 8992 tokens with a fact in its middle is answered correctly in 12.4 s (GGUF) and
 34.6 s (NVFP4, on the precise prompt plan at the time); asked again it gives the same token
-ids from the cache in 3.1 s and 5.4 s.
+ids from the cache in 3.1 s and 3.6 s.
 
 ## What was run
 
@@ -263,9 +278,11 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   back, repeated requests (the same token ids, also after another conversation), 1 to 8
   requests at once, a 9000-token prompt; an image; the drafter by path and by `draft=auto`.
   The NVFP4 form against the numpy reference (above).
-- **INT4** and **bf16** (with `--quant q8` / `q4` and `--save-quantized`), their drafters, and
-  the GGUF file against the reference: **not run yet** at the time of writing; their layouts
-  are tested on tiny checkpoints only (the table above).
+- **INT4** with `-INT4-assistant`: the same list, and the numpy reference, which is also the
+  GGUF file's.
+- **bf16** (with `--quant q8` / `q4` and `--save-quantized`) and its `-assistant`: **not run
+  yet** at the time of writing; that layout is tested on tiny checkpoints only (the table
+  above).
 - **Metal**: nothing (see Devices).
 
 ## What is not done
@@ -288,12 +305,16 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
 - **Video.** The release's processor also takes video (frames in pairs through the same
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.
-- **NVFP4 on CUDA has no int8 kernel**: its matrices run on the float matvec, so a step of
-  several rows (requests at once, a drafter's blocks) costs about 0.43 of a step per extra row
-  where the `Q4_K` file's costs 0.06: 8 requests at once give 23.7 tok/s against 91.2, and
-  the drafter gains nothing. What is missing is NVFP4 in the int8 reader of the device's
-  kernels (`MQ` in `inkling_cuda.cu`: the E2M1 codes doubled are int8, the block scales
-  float per 16) with the three planes the form's steps ask for.
+- **NVFP4 with several rows on CUDA** scales less than the GGUF (50.1 tok/s at 8 requests
+  for 16.7 alone; the GGUF 91.2 for 16.4) and its drafter gains nothing: its matrices are on
+  the int8 matvecs (`MQ` in `inkling_cuda.cu`; on the float matvec 8 at once gave 23.7 tok/s
+  and one request 12.0), but in the three planes its quantized inputs ask for.
+- **The INT4 folder's prompt on CUDA** runs its products on the host (103 tok/s on a
+  7501-token prompt where the GGUF reads 914): the folder's blocks are affine 4-bit with an
+  offset per 256, which the device's GEMMs do not take, and its steps of several rows scale
+  less (58.6 tok/s at 8 for the GGUF's 91.2). The GGUF file is the same model and the form
+  for a GPU; oxinfer does not turn the folder into `Q4_K` blocks itself, since the file's
+  values are the folder's only to 2e-5.
 - **The CPU's NVFP4 prompt speed** (13 to 15 tok/s) and the NVFP4 tower's float products.
 - **The drafter is not on by default** though it doubles the GGUF form's speed on both
   devices; `draft=auto` turns it on.
