@@ -1217,6 +1217,17 @@ pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType) -> bool {
         )
 }
 
+/// Whether NVFP4 blocks get the int8 matvecs (`MQ<K_NVFP4>`: the E2M1 codes as twice their
+/// value, a float scale per 16), so that a step of several rows reads them once: on the float
+/// matvec a row more cost 0.43 of a step (Muse Glimmer 1.5 NVFP4 on a DGX Spark: 8 requests at
+/// once 23.7 tok/s for 12.0 alone; docs/muse-glimmer.md). The graphs that hold such matrices ask
+/// for three planes of x where their inputs must be exact ([`crate::gpu_decode::Graph::act_planes`]).
+/// `OXINFER_CUDA_MVQ_NVFP4=0` keeps the float matvec.
+pub(crate) fn mvq_nvfp4(kind: crate::ggml::GgmlType) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    kind == crate::ggml::GgmlType::NVFP4 && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_NVFP4").map_or(true, |v| v != "0"))
+}
+
 /// Whether a step of several tokens runs the f32 matvecs of `kind` as one sweep of the weights
 /// (`mvft_K` / `mvpft_K`, each token its one-token step's bits) instead of a grid row per token
 /// (a read of the weights per token): on a unified-memory device, for the formats where the
@@ -1457,6 +1468,15 @@ pub(crate) fn ggml_tables_src() -> String {
             .collect(),
     );
     arr("float", "kvalues_mxfp4", KVALUES_MXFP4.iter().map(|v| format!("{v}.f")).collect());
+    // The same as bytes, four to a word (`MQ<K_NVFP4>`).
+    arr(
+        "unsigned int",
+        "kvalues_mxfp4_w",
+        KVALUES_MXFP4
+            .chunks(4)
+            .map(|c| format!("{:#x}u", u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])))
+            .collect(),
+    );
     for (name, t) in [
         ("iq2xxs_grid", &IQ2XXS_GRID[..]),
         ("iq2xs_grid", &IQ2XS_GRID[..]),
@@ -2073,7 +2093,7 @@ impl CudaBackend {
     fn gg_compile(&self, kind: crate::ggml::GgmlType, rows: u32) -> Option<GgKernels> {
         let q8 = {
             use crate::ggml::GgmlType::*;
-            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more()) || mvq_rest(kind)
+            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more()) || mvq_rest(kind) || mvq_nvfp4(kind)
         };
         let defs = if mv_stage(kind, integrated()) { "#define MV_STAGE 1\n" } else { "" };
         let mut k = self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, defs)?;
@@ -7187,7 +7207,7 @@ mod tests {
         let n_in = 256 * 16;
         let mut seed = 11u64;
         for kind in [
-            Q8_0, Q6_K, IQ4_XS, IQ4_NL, Q4_0, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M,
+            Q8_0, Q6_K, IQ4_XS, IQ4_NL, Q4_0, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, NVFP4,
         ] {
             let k = be.gg_kernels(kind).expect("kernels");
             assert!(!k.mq_dump.is_null(), "{kind}: no mq_dump");

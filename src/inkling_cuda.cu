@@ -3004,7 +3004,7 @@ __device__ __forceinline__ constexpr bool has_mq() {
     return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q5_K || K == K_IQ4_XS || K == K_IQ4_NL || K == K_Q4_0 || K == K_Q3_K ||
            K == K_Q2_K ||
            K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ3_XXS || K == K_IQ3_S || K == K_IQ1_S ||
-           K == K_IQ1_M;
+           K == K_IQ1_M || K == K_NVFP4;
 }
 // Whether `MQ<K>` has a scale per 16 values (`s0` for the first 16 of a block, `s1` for the rest).
 template <int K>
@@ -3290,6 +3290,21 @@ struct MQ {
             s0 = 2 * (int)(sv & 7) + 1;
             s1 = 2 * (int)((sv >> 3) & 7) + 1;
             d = h2f((u16)((s0w >> 12) | ((s1w >> 8) & 0x00f0) | ((s2w >> 4) & 0x0f00) | (s3w & 0xf000))) * 0.125f;
+        } else if constexpr (K == K_NVFP4) {
+            // Half a block of 64 (36 bytes, 4-byte aligned): two 16s, each 8 bytes whose low
+            // halves are its values 0 .. 7 and high halves 8 .. 15, E2M1 codes read as twice
+            // their value (an int8), with an unsigned E4M3 scale each (`d`, `m`: half of it).
+            const u8* B = rp + 36 * (b >> 1);
+            u32 sb = 2 * (b & 1);
+            const u32 t[4] = {kvalues_mxfp4_w[0], kvalues_mxfp4_w[1], kvalues_mxfp4_w[2], kvalues_mxfp4_w[3]};
+            const u32* qp = (const u32*)(B + 4 + 8 * sb);
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                iq4_vals(qp[2 * h], t, w[4 * h], w[4 * h + 2]);
+                iq4_vals(qp[2 * h + 1], t, w[4 * h + 1], w[4 * h + 3]);
+            }
+            d = ue4m3_half(B[sb]);
+            m = ue4m3_half(B[sb + 1]);
         } else {
             const u8* B = rp + 34 * b;
             ld32x8_h(B + 2, (u32*)w);
@@ -3309,6 +3324,15 @@ struct MQ {
                 x1 = __dp4a(0x01010101, xq[j + 4], x1);
             }
             return xd.x * d * (float)(s0 * a0 + s1 * a1) - xd.x * m * (float)(m0 * x0 + m1 * x1);
+        } else if constexpr (K == K_NVFP4) {
+            // (A float scale per 16; each product and the sum rounded once, on every path.)
+            int a0 = 0, a1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                a0 = __dp4a(w[j], xq[j], a0);
+                a1 = __dp4a(w[j + 4], xq[j + 4], a1);
+            }
+            return __fmul_rn(xd.x, __fadd_rn(__fmul_rn(d, (float)a0), __fmul_rn(m, (float)a1)));
         } else if constexpr (mq16<K>()) {
             int a0 = 0, a1 = 0;
 #pragma unroll
@@ -3786,9 +3810,9 @@ __device__ __forceinline__ void mq_dump_body(const u8* rp, u32 nb, int* q, float
             for (int j = 0; j < 8; j++)
 #pragma unroll
                 for (int i = 0; i < 4; i++) q[32 * b + 4 * j + i] = (int)(signed char)(u8)((u32)m.w[j] >> (8 * i));
-            float s0 = K == K_Q8_0 || K == K_IQ4_NL || K == K_Q4_0 ? m.d : m.d * (float)m.s0;
+            float s0 = K == K_Q8_0 || K == K_IQ4_NL || K == K_Q4_0 || K == K_NVFP4 ? m.d : m.d * (float)m.s0;
             sc[2 * b] = s0;
-            sc[2 * b + 1] = mq16<K>() ? m.d * (float)m.s1 : s0;
+            sc[2 * b + 1] = K == K_NVFP4 ? m.m : mq16<K>() ? m.d * (float)m.s1 : s0;
         } else {
             sc[2 * b] = sc[2 * b + 1] = 0.f;
         }
