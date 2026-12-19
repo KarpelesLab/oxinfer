@@ -459,27 +459,49 @@ pub(crate) fn host_states() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
-/// Locks the pages `m` lies in into memory (`mlock`, which reads them in first): for memory
-/// of a mapped file that the device is to read where the host has it
-/// ([`Backend::matvec_packed`]). False where the system refuses (`RLIMIT_MEMLOCK`, no memory)
-/// and off unix. The lock lasts as long as the mapping.
+/// Locks the pages `m` lies in into memory and reads them in: for memory of a mapped file
+/// that the device is to read where the host has it ([`Backend::matvec_packed`]). False
+/// where the system refuses (`RLIMIT_MEMLOCK`, too many mappings) and off unix. The lock
+/// lasts as long as the mapping.
+///
+/// On Linux the lock is taken on fault (`mlock2`, `MLOCK_ONFAULT`) and a byte of every page
+/// is read after it: plain `mlock` moves the pages in one at a time and took 0.5 ms more for
+/// a matrix of 1.5 MB, 3 s of a 97-token prompt of Mistral 5 Nano whose experts were all in
+/// the page cache.
 fn pin_pages(m: &[u8]) -> bool {
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn getpagesize() -> i32;
             fn mlock(addr: *const c_void, len: usize) -> i32;
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
         }
         if m.is_empty() {
             return true;
         }
-        // SAFETY: no memory is read or written; the range is whole pages around `m`.
-        unsafe {
-            let ps = (getpagesize() as usize).max(1);
-            let a = m.as_ptr() as usize / ps * ps;
-            let e = (m.as_ptr() as usize + m.len()).next_multiple_of(ps);
-            mlock(a as *const c_void, e - a) == 0
+        // SAFETY: the range is whole pages around `m`; nothing is written.
+        let ps = (unsafe { getpagesize() } as usize).max(1);
+        let a = m.as_ptr() as usize / ps * ps;
+        let e = (m.as_ptr() as usize + m.len()).next_multiple_of(ps);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            /// `mlock2`'s number.
+            const SYS_MLOCK2: std::ffi::c_long = if cfg!(target_arch = "aarch64") { 284 } else { 325 };
+            const MLOCK_ONFAULT: std::ffi::c_int = 1;
+            // SAFETY: as above.
+            if unsafe { syscall(SYS_MLOCK2, a as *const c_void, e - a, MLOCK_ONFAULT) } == 0 {
+                let mut sum = 0u8;
+                for i in (0..m.len()).step_by(ps).chain([m.len() - 1]) {
+                    // SAFETY: inside `m`.
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&m[i]) });
+                }
+                std::hint::black_box(sum);
+                return true;
+            }
         }
+        // SAFETY: as above.
+        unsafe { mlock(a as *const c_void, e - a) == 0 }
     }
     #[cfg(not(unix))]
     {
