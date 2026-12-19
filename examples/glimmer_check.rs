@@ -115,6 +115,11 @@ fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
                 tiny::write_tiny_draft(Path::new(&d), &tiny::tiny_draft_config(tiny::TINY_VOCAB), form)?;
                 eprintln!("[wrote {d}]");
             }
+            "--act" => {
+                let d = args.next().context("--act DIR")?;
+                tiny::write_tiny_act(Path::new(&d), &config)?;
+                eprintln!("[wrote {d}]");
+            }
             "--nvfp4" => {
                 let d = args.next().context("--nvfp4 DIR")?;
                 tiny::write_tiny_nvfp4(Path::new(&d), &config)?;

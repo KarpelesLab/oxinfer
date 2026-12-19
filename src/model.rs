@@ -2457,6 +2457,12 @@ impl<'a> Model<'a> {
             act_planes = Some((crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES));
             // (The prompt's products likewise: as for routed experts.)
             prompt_gemm = prompt_gemm.or_else(|| Some(crate::kernels::routed_prompt_gemm()));
+            // Said once at load: on Metal no pass of such a model is a device plan.
+            if crate::gpu::active().is_some_and(|b| b.name() == "metal") {
+                eprintln!(
+                    "[metal: this model's MLPs are NVFP4 with quantized inputs; its device plans are declined (Metal has no NVFP4 matrix-vector kernel, and its kernel for the quantized inputs is off until verified: OXINFER_METAL_NVFP4_ACT=1), so one-token steps run on the CPU and long passes send their products to the device]"
+                );
+            }
         }
         Ok(Self {
             cfg,

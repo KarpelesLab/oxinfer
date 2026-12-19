@@ -265,6 +265,25 @@ pub fn write_tiny(dir: &Path, config: &Value) -> Result<()> {
     save(&dir.join("model.safetensors"), ts, None)
 }
 
+/// [`write_tiny`] with the NVFP4 release's activation scales and nothing else of it: bf16
+/// weights whose MLPs read quantized inputs ([`crate::glimmer::nvfp4_act`]). No release is
+/// stored so; it puts the quantizer into plans of a device that takes no NVFP4 matrix.
+pub fn write_tiny_act(dir: &Path, config: &Value) -> Result<()> {
+    write_side_files(dir, config)?;
+    let mut ts: Tensors = Vec::new();
+    for (n, s, x) in tensors(config) {
+        if let Some(base) = n
+            .strip_suffix(".weight")
+            .filter(|b| b.starts_with("model.language_model.") && b.contains(".mlp."))
+        {
+            let scale = if base.ends_with("down_proj") { 0.004 } else { 0.0015 };
+            ts.push((format!("{base}.input_scale"), vec![], Data::F32(vec![scale])));
+        }
+        ts.push((n, s, Data::F(x)));
+    }
+    save(&dir.join("model.safetensors"), ts, None)
+}
+
 /// The tiny model with its tokenizer, as the engine loads it.
 pub fn write_engine_model(dir: &Path) -> Result<()> {
     write_tiny(dir, &tiny_config(TINY_VOCAB, json!({})))

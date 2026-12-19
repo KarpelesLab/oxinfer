@@ -505,6 +505,9 @@ pub(crate) fn kernel_formats() -> Vec<String> {
 /// `mvx_q8_pair`, `mvxt_Q6_K_64x4_sum`: the format between underscores, the longest that
 /// fits), if it is of the families [`format_kernels_src`] instantiates.
 pub(crate) fn format_of_kernel(kernel: &str) -> Option<String> {
+    if kernel.starts_with("dec_nvfp4_act") {
+        return Some(NVFP4_ACT.into());
+    }
     let family = kernel.split('_').next()?;
     if !matches!(family, "mv" | "mvx" | "mvxt" | "mvxd" | "mvs" | "mvh" | "mvt" | "mvk") {
         return None;
@@ -522,6 +525,9 @@ pub(crate) fn format_of_kernel(kernel: &str) -> Option<String> {
 /// is always this, whole, whatever the model: its library is the same code for every model
 /// that has the format.
 pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
+    if format == NVFP4_ACT {
+        return Some(NVFP4_ACT_SRC.to_string());
+    }
     let mut s = String::new();
     // MXFP4 has the routed-expert kernels only (no decode matvec: it is not in `all_formats`).
     if format == "MXFP4" {
@@ -704,6 +710,17 @@ impl MetalBackend {
 }
 
 const FV_SRC: &str = include_str!("metal_fastv.metal");
+/// The quantizer of an NVFP4 MLP's inputs (`dec_nvfp4_act`, `dec_nvfp4_act_t`; `Ew::Nvfp4Act`),
+/// a library of its own like a weight format's ([`format_kernels_src`] of [`NVFP4_ACT`]): only
+/// a model with such MLPs compiles it.
+const NVFP4_ACT_SRC: &str = include_str!("metal_nvfp4_act.metal");
+const NVFP4_ACT: &str = "NVFP4ACT";
+/// Whether plans take [`crate::gpu::decode::Ew::Nvfp4Act`] (`OXINFER_METAL_NVFP4_ACT=1`). Off
+/// until the kernel has run on a Mac (`tests/metal_glimmer.rs`): a plan with the op is declined
+/// and the model's passes are the CPU's.
+pub(crate) fn nvfp4_act_on() -> bool {
+    std::env::var("OXINFER_METAL_NVFP4_ACT").is_ok_and(|v| v == "1")
+}
 /// Prefill attention on the SIMD-group matrices (`pff_<head dim>`, `MOp::PfFlash`).
 const PFF_SRC: &str = include_str!("metal_pfflash.metal");
 /// Mamba-2's chunked scan for prefill plans (`pf_ssd_chunk`, `pf_ssd_state`; `MOp::Mamba2::ssd`).
@@ -5453,19 +5470,26 @@ impl MetalBackend {
                 }
                 Op::Ew { kind, a, b, out, n } => {
                     use crate::gpu::decode::Ew;
+                    let (mut one, mut many) = ("dec_ew", "dec_ew_t");
                     let p = match kind {
                         Ew::Scale(s) => [0.0, s, 0.0, 0.0],
                         Ew::Softcap(c) => [1.0, c, 0.0, 0.0],
                         Ew::Combine { sa, sb, s } => [2.0, sa, sb, s],
                         Ew::SiluScale(s) => [3.0, s, 0.0, 0.0],
-                        // (No kernel here: the CPU's path.)
-                        Ew::Nvfp4Act { .. } => return None,
+                        // Kernels of their own (blocks of 16 read whole: not in place).
+                        Ew::Nvfp4Act { gs } => {
+                            if !nvfp4_act_on() || !n.is_multiple_of(16) || a.buf == out.buf {
+                                return None;
+                            }
+                            (one, many) = ("dec_nvfp4_act", "dec_nvfp4_act_t");
+                            [gs, 0.0, 0.0, 0.0]
+                        }
                     };
                     if matches!(kind, Ew::Combine { .. }) && b.is_none() {
                         return None;
                     }
                     emit.push(MOp::Ew {
-                        pipe: self.named_pipeline("dec_ew")?,
+                        pipe: self.named_pipeline(one)?,
                         a: byte(a),
                         b: byte(b.unwrap_or(a)),
                         out: byte(out),
@@ -5473,7 +5497,7 @@ impl MetalBackend {
                         p,
                         t: if mt {
                             Some((
-                                self.named_pipeline("dec_ew_t")?,
+                                self.named_pipeline(many)?,
                                 [ts(a) as u32, ts(b.unwrap_or(a)) as u32, ts(out) as u32, 0],
                             ))
                         } else {
