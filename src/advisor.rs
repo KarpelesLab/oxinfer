@@ -565,19 +565,20 @@ pub const CATALOG: &[Model] = &[
         .note("supported, untested (only its NVFP4 copy was run)"),
     // Muse Glimmer 1.5: every form ran on a DGX Spark (their bytes per token are
     // the loader's; docs/muse-glimmer.md); the INT4 one reads the same codes as the GGUF, the
-    // bf16 one every matrix but the embedding table and the vision tower.
+    // bf16 one every matrix but the embedding table and the vision tower. The GGUF, INT4 and
+    // NVFP4 forms also on an M3 Ultra (Metal and its CPU).
     Model::new("meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K", Kind::Chat, 30.0, 15.7, GEMMA_L)
         .fixed(Format::GgufQ4K, "GGUF Q4_K (INT4)")
         .speed(14.91, 52)
-        .note("the INT4 weights as Q4_K, images through its mmproj file; tested on a DGX Spark: 14-21 tok/s with CUDA, 8-10 on the CPU; draft=auto (the dflash file beside it) doubles both"),
+        .note("the INT4 weights as Q4_K, images through its mmproj file; tested on a DGX Spark: 14-21 tok/s with CUDA, 8-10 on the CPU; draft=auto (the dflash file beside it) doubles both; on an M3 Ultra 35-39 tok/s with Metal (draft=auto gains nothing there), 15-17 on its CPU"),
     Model::new("meta-models/Muse-Glimmer-1.5-30B-NVFP4", Kind::Chat, 30.0, 17.4, GEMMA_L)
         .fixed(Format::Q4, "NVFP4")
         .speed(14.91, 52)
-        .note("NVFP4 weights and quantized MLP inputs as released; tested on a DGX Spark: 15-17 tok/s with CUDA, 5-6 on the CPU (its prompts at 13-15 tok/s there: use the GGUF on a CPU); 31 GB while loading; no Metal plan"),
+        .note("NVFP4 weights and quantized MLP inputs as released; tested on a DGX Spark: 15-17 tok/s with CUDA, 5-6 on the CPU (its prompts at 13-15 tok/s there: use the GGUF on a CPU); on an M3 Ultra 36-37 tok/s with Metal, 10-12 on its CPU; 31 GB while loading"),
     Model::new("meta-models/Muse-Glimmer-1.5-30B-INT4", Kind::Chat, 30.0, 16.1, GEMMA_L)
         .fixed(Format::Q4, "INT4")
         .speed(14.91, 52)
-        .note("tested on a DGX Spark: 14-17 tok/s with CUDA (26 with draft=auto), 8-9 on the CPU; its prompts on CUDA at 100 tok/s (the GGUF, the same model: 900)"),
+        .note("tested on a DGX Spark: 14-17 tok/s with CUDA (26 with draft=auto), 8-9 on the CPU; its prompts on CUDA at 100 tok/s (the GGUF, the same model: 900); on an M3 Ultra 34-37 tok/s with Metal, 14-16 on its CPU, 32 GB resident (the GGUF: 16)"),
     Model::new("meta-models/Muse-Glimmer-1.5-30B", Kind::Chat, 30.0, 59.6, GEMMA_L)
         .speed(53.1, 52)
         .note("tested on a DGX Spark: 4-6 tok/s with CUDA (14-15 with draft=auto, 14 with --quant q4), 2.5 on the CPU"),
@@ -2431,18 +2432,18 @@ fn path_of(m: &Model) -> EnginePath {
 }
 
 /// Whether the backend has kernels for the bulk of the weights: Metal takes every format but
-/// NVFP4 and MXFP8 (FP8 with 128 x 128 block scales only; the ternary GGUF types too); CUDA
-/// takes bf16, oxinfer's / MLX's Q8 and Q4 blocks and the GGUF types but the ternary ones
-/// (`cuda.rs`'s `gg_supported`), no FP8; of NVFP4, Muse Glimmer's (its decode plans read the
-/// blocks and quantize the MLPs' inputs; Ripple's steps stay on the host, its long passes'
-/// products alone go to the device); Vulkan bf16 and the Q8 / Q4 blocks, no GGUF or FP8
+/// MXFP8 and, of NVFP4, only Muse Glimmer's (FP8 with 128 x 128 block scales only; the
+/// ternary GGUF types too); CUDA takes bf16, oxinfer's / MLX's Q8 and Q4 blocks and the GGUF
+/// types but the ternary ones (`cuda.rs`'s `gg_supported`), no FP8; of NVFP4, Muse Glimmer's
+/// on both (its decode plans read the blocks and quantize the MLPs' inputs; Ripple's steps
+/// stay on the host, its long passes' products alone go to the device); Vulkan bf16 and the Q8 / Q4 blocks, no GGUF or FP8
 /// (`vulkan.rs` `upload_weight`).
 /// A GGUF file is also recognized by its repo id (entries such as the Orpheus GGUFs are listed
 /// without a fixed format).
 fn gpu_takes(kind: GpuKind, format: Format, label: &str, repo: &str) -> bool {
     let lower = repo.to_ascii_lowercase();
     let nvfp4 = label.contains("NVFP4") || lower.contains("nvfp4");
-    if label.contains("MXFP8") || (nvfp4 && !(kind == GpuKind::Cuda && lower.contains("muse-glimmer"))) {
+    if label.contains("MXFP8") || (nvfp4 && !(matches!(kind, GpuKind::Cuda | GpuKind::Metal) && lower.contains("muse-glimmer"))) {
         return false;
     }
     let gguf = lower.contains("gguf") || format.ggml().is_some();
@@ -3309,8 +3310,12 @@ mod tests {
         // Qwen2.5 (attention biases), LFM3 (convolutions), DeepSeek V4 (no graph): CPU decode.
         assert_eq!(label(&rows, "MiniMaxAI/SynLogic-7B", 0), "GPU (Metal) prefill, CPU decode");
         assert_eq!(label(&rows, "LiquidAI/LFM3-1.7B", 0), "GPU (Metal) prefill, CPU decode");
-        // FP8 has Metal GEMMs, no decode matvec; NVFP4 neither.
+        // FP8 has Metal GEMMs, no decode matvec; NVFP4 neither, but Muse Glimmer's.
         assert_eq!(label(&rows, "MiniMaxAI/MiniMax-H3-Image-PE", 0), "CPU");
+        assert_eq!(
+            label(&rows, "meta-models/Muse-Glimmer-1.5-30B-NVFP4", 0),
+            "GPU (Metal) prefill + decode"
+        );
         // Folded ternary weights: the Metal decode graph.
         assert_eq!(
             label(&rows, "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp", 0),
