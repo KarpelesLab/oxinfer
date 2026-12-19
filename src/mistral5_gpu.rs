@@ -206,7 +206,11 @@ impl Emit {
 impl Plan {
     /// The plan, or why the steps stay on the host.
     fn build(m: &Mistral5Model, be: &'static MetalBackend) -> Result<Plan, String> {
-        let mut why = "a part of the model is not taken by the kernels of its steps (OXINFER_DEBUG=1 names a matrix)".to_string();
+        let mut why = match m.stream.is_some() {
+            true => "the checkpoint's blocks are streamed from storage: the device reads only what stays in memory",
+            false => "a part of the model is not taken by the kernels of its steps (OXINFER_DEBUG=1 names a matrix)",
+        }
+        .to_string();
         Plan::build_on(m, be, &mut why).ok_or(why)
     }
 
@@ -840,7 +844,7 @@ impl Plan {
 /// on a Metal device that reads the routed experts in place (some 50% faster than with the
 /// experts on the host, see docs/mistral-5.md), the checkpoint is at most 70% of memory (what
 /// streaming would let the page cache hold of it) and fits what is free now beside the system's
-/// reserve. What the 60% rule protects, memory for what is loaded later, is kept by giving the
+/// reserve (waited for while memory is being freed). What the 60% rule protects, memory for what is loaded later, is kept by giving the
 /// experts back when the system reports pressure ([`Plan::give_back`]).
 pub(super) fn kept_whole(bytes: u64) -> Option<String> {
     let be = backend()?;
@@ -848,9 +852,24 @@ pub(super) fn kept_whole(bytes: u64) -> Option<String> {
         return None;
     }
     let total = crate::platform::total_memory()?;
-    let free = crate::platform::free_memory()?;
-    let fits = bytes as f64 <= 0.7 * total as f64 && bytes + crate::platform::memory_reserve() <= free;
-    (fits && crate::platform::memory_pressure().is_none_or(|l| l < 2)).then(|| {
+    let mut free = crate::platform::free_memory()?;
+    let calm = || crate::platform::memory_pressure().is_none_or(|l| l < 2);
+    if bytes as f64 > 0.7 * total as f64 || !calm() {
+        return None;
+    }
+    // What a process that has just ended kept in memory (another load of this model: its
+    // experts, which the device held) comes back over a second or two: while what is free
+    // grows, wait for it, up to 5 s, rather than stream for as long as this load lives.
+    let need = bytes + crate::platform::memory_reserve();
+    let t0 = crate::clock::Instant::now();
+    let (mut last, mut still) = (free, 0);
+    while free < need && still < 3 && t0.elapsed().as_secs_f64() < 5.0 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        free = crate::platform::free_memory()?;
+        still = if free > last + (64 << 20) { 0 } else { still + 1 };
+        last = last.max(free);
+    }
+    (free >= need && calm()).then(|| {
         format!(
             "the {:.0} GB checkpoint is over 60% of memory and is kept in memory all the same ({:.0} GB free now): the Metal device \
              reads its routed experts in place, and they are given back if the system reports memory pressure (--stream streams it)",
