@@ -3790,7 +3790,7 @@ impl Backend for CudaBackend {
     /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
     /// input and result pointers the host's own.
     ///
-    /// A matrix's pages are locked in memory before its first product ([`pin_pages`]), which
+    /// A matrix's pages are locked in memory before its first product (`pin_pages`), which
     /// also reads them in. They are a mapped file's, which the system takes back when it
     /// wants memory, and the device does not see that happen: with another file being read
     /// beside a 16,384-token prompt of Mistral 5 Nano, the logits after it were 0.36 from a
