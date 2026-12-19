@@ -698,9 +698,17 @@ impl Plan {
         let moes = m.layers.iter().filter(|l| matches!(l.ffn, Ffn::Moe(..))).count();
         // With the experts on the host a step stops twice a mixture for them, which bounds it
         // (30 to 33 tok/s for Nano on an M3 Ultra whatever the trunk's format): the host's own
-        // steps on 4-bit weights are faster than that (39.7), on the release's bf16 (20.5)
-        // and on 8-bit ones (28.1) slower.
-        if moes > 0 && !experts && m.quant == Quant::Q4 {
+        // steps on 4-bit weights are faster than that (39.7 for `--quant q4`, 31.5 against
+        // 30.1 for a `Q4_K_M` file), on the release's bf16 (20.5) and on 8-bit ones (28.1)
+        // slower. So by the bits a weight of the feed-forwards' first matrices.
+        let (mut bytes, mut weights) = (0usize, 0usize);
+        for l in &m.layers {
+            if let Ffn::Dense(f) | Ffn::Moe(Moe { shared: f, .. }, ..) = &l.ffn {
+                bytes += f.w1.bytes();
+                weights += f.inter * h;
+            }
+        }
+        if moes > 0 && !experts && (8 * bytes) < 6 * weights {
             *why_not = "with the routed experts on the CPU the CPU's steps are the faster ones on 4-bit weights".to_string();
             return None;
         }
