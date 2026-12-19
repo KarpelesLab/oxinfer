@@ -1779,7 +1779,7 @@ merge), and `--lora` takes it on the base repository ([LoRA adapters](lora.md), 
 merge is checked on sampled rows: all codes of the merged rows are the nearest codes of
 `base + 2 B A`).
 
-Checked without the layers' 138 GB (December 19):
+Checked without the layers' 138 GB (December 19), before the run below:
 
 - The loader maps the 1043 tensors of each of the six builds (sparse local files with the
   real headers, `deepseek4_check FILE --load`, `OXINFER_GGUF_UNKNOWN=warn`: no unknown tensor
@@ -1808,8 +1808,59 @@ Checked without the layers' 138 GB (December 19):
   of ...IQ2_XXS-00002-of-00007.gguf (455.1 MB, the same sha256), linked to it` and the same for
   the 110.60 GB third part (the same inodes afterwards), and goes on to the fourth.
 
-Not run yet: the model on these weights (the layers' download was in progress when this was
-written).
+On the weights: the Uncensored repository's `:IQ2_XXS` (249.0 GB) on a Mac Studio M3 Ultra
+with 96 GB of memory, Metal and `--device cpu` (December 19). `--download-only` took the nine
+files, each with its SHA-256 checked (the 110.6 GB part in 62 s). The model is streamed: 7.45
+GB read per token, the part cache holds half of the 137.9 GB of routed experts; the process's
+own memory (peak footprint) is 1.0-1.7 GB on the CPU and 2.0-3.8 GB on Metal, its resident
+set with the mapped page cache 18-80 GB.
+
+- Chat with the default settings, each on Metal and on the CPU: plain, `--think` (17 x 23 =
+  391 after its reasoning), `--tools` (one `calculate` call, 1234 x 5678 = 7,006,652), two
+  calls in one reply (`calculate` and `get_current_datetime`, both run, both results in the
+  next turn) and `--image` with a drawn picture (a red circle left, a blue square right, on
+  white: described so). The two devices write the same tokens on all five prompts, and on the
+  three 128-token speed prompts below with and without the draft.
+- `oxinfer doctor`: "the device agrees with the CPU within rounding on every pass"; the
+  furthest position is 0.00029 nats apart (a decode step after a 611-token prompt), against
+  the criterion's 0.25. With `OXINFER_METAL_WRONG=1` the load's check finds the device 101.68
+  nats from the CPU at the step at position 11, says so, and the process computes on the CPU:
+  the reply's 40 tokens are those of `--device cpu`.
+- Perplexity, wikitext-2 test, 16 chunks of 512 with a BOS (`deepseek4_check --ppl ... --bos`):
+  2.5941 on Metal (166 s) and 2.5960 on the CPU (237 s); the same 16 chunks give 2.1366 with
+  the AD-MXFP4 build on this machine and 2.778 with unsloth's UD-IQ1_S on a DGX Spark, so this
+  build sits between the 433 GB and the 233 GB one, as its size does. llama.cpp was not run on
+  it.
+- The server (`oxinfer serve` on a loopback port, its own state directories, `--parallel 8`,
+  Metal): a chat completion three times with the same `token_ids`, and the same ids from
+  `/v1/messages`; streamed replies equal to the unstreamed ones on both endpoints; a tool
+  call on both endpoints, streamed and not (`get_weather`, `{"city":"Paris"}`), and its result
+  used in the next turn (278 of 335 prompt tokens from the cache); reasoning on both
+  (`reasoning_content` of 283 characters, the same streamed, then "391"; a `thinking` block
+  before the text); 1, 2, 4 and 8 different requests at once, every reply the tokens it has
+  alone, 42 / 51 / 55 / 53 tok/s in all.
+
+Speed, tok/s, 128 greedy tokens after a 10- to 21-token prompt without the system prompt or
+prompt-lookup drafting, two rounds, warm; the same text from every run of a prompt:
+
+| | "Why is the sky blue?" | a Python function | a short story |
+|---|---|---|---|
+| drafts accepted; tokens a target pass | 62 of 73 (85%); 1.97 | 88 of 92 (96%); 3.28 | 40 of 57 (70%); 1.47 |
+| Metal, default (no draft) | 16.3-17.5 | 16.5-16.7 | 16.3-16.6 |
+| Metal, `--draft auto` | 12.0-15.6 | 15.8 | 13.8 |
+| CPU, `--no-draft` | 10.1 | 10.3-10.4 | 10.3 |
+| CPU, default (the draft) | 8.8-8.9 | 11.8 | 9.4 |
+
+Metal decodes at 16-17 tok/s (5.3-6.4 with the AD-MXFP4 build here, whose 290 GB of experts
+are bound by storage; these 138 GB are half in memory), and chat prompts of 68 to 443 tokens
+prefill at 8.5 to 34 tok/s on Metal and 17 to 29 on the CPU. Metal's default leaves the draft
+out, rightly: it loses 4 to 30% there. On the CPU the default draft wins on code (+14%) and
+loses on the other two texts (-9% and -13%): a verification pass of this build costs more
+plain steps than it does on a Spark, where the draft is the faster choice. That default was
+left as it is.
+
+Not run: the other five builds and the base repository on the weights, llama.cpp on these
+files, and a CUDA device (the same build's download to a DGX Spark was still running).
 
 #### DeepSeek-V4.1-Flash-1214 AD-MXFP4 on the real weights
 

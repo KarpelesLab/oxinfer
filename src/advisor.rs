@@ -872,7 +872,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufLow, "GGUF IQ2_XXS")
     .speed(7.45, 40)
     .moe()
-    .note("supported, not yet run on the weights: the loader maps the 1043 tensors of all six builds (headers), 176 million weights sampled from them over ten ggml types decode bit for bit as ggml's own code decodes them, and the merged tensors are the base repository's plus twice the repository's LoRA (checked on sampled rows); six builds from 223 GB (`:IQ2_XXS-Engram-Q3_K`) to 304 GB (`:Q2_K-Fast`), 111 GB of each the engram table (84 GB as Q3_K, 65 GB as Q2_K); image input from its mmproj file and its DSpark draft are those of AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF"),
+    .note("tested on an M3 Ultra with 96 GB (streamed, Metal and CPU, the same tokens on both): chat, thinking, tool calls, two calls in one reply, an image from its mmproj file, the server's endpoints with 1 to 8 requests at once; perplexity 2.594 on 16 chunks of wikitext-2 (AD-MXFP4 2.137, UD-IQ1_S 2.778); decode 16-17 tok/s on Metal, 10 on the CPU (9-12 with its draft, the CPU's default), prefill 8-34 tok/s; not run on CUDA; the merged tensors are the base repository's plus twice the repository's LoRA (checked on sampled rows); six builds from 223 GB (`:IQ2_XXS-Engram-Q3_K`) to 304 GB (`:Q2_K-Fast`), 111 GB of each the engram table (84 GB as Q3_K, 65 GB as Q2_K); image input from its mmproj file and its DSpark draft are those of AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,
