@@ -428,6 +428,7 @@ pass alone is caught, and what the model does then.
 | Inkling-2, also with its MTP layer | prompt, steps, chain, rows | 3.8 to 7.2, caught | the same: the sessions made from then on take float32 caches, as a load on the CPU (below) |
 | DeepSeek V4.1, also with a DSpark draft and with the vision tower | prompt, steps, rows | 6.8 to 42, caught | the CPU's logits bit for bit |
 | Nemotron-H | prompt, steps, rows | 51.9 to 52.5, caught | the same |
+| Muse Glimmer, bf16 and the NVFP4 release's layout (December 20; asked for with `OXINFER_METAL_GLIMMER_TEST=1`) | prompt, steps, chain, rows (the NVFP4 layout's prompt as rows of its decode plan, on float32 products: a tiny random model's quantizers are held to the CPU on those alone) | NVFP4 layout 4.0 to 8.6, caught | the same |
 | LookAtMyQuant pack (Qwen4) | prompt (the experts' sums), steps, rows | steps 1.09, rows 0.95, caught; the prompt's sums alone 0.05 on the tiny pack, 9.9 on the real one | the same |
 | Mistral Large 4 | none of the short prompt and steps (no decode plan on Metal); a prompt pass of 128 tokens sends its products (19 passes; `tests/metal_products_check.rs`) | 6.22, caught | the CPU's logits bit for bit |
 | Mistral 5 (its steps on the device since December 19) | a prompt pass of 128 tokens (30 passes) and 4 steps | steps 260.2, rows 207.7, caught (17.24 for the prompt pass alone, before) | the same |

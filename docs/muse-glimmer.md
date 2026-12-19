@@ -270,19 +270,17 @@ reply is the same either way.
   once so that it gives the CPU's codes. The load's self-check compares a prompt pass and
   steps with the CPU; `OXINFER_CUDA_WRONG=1` is caught and the model then computes on the CPU
   (`tests/cuda_glimmer.rs`, `tests/cuda_glimmer_wrong.rs`).
-- **Metal**: bf16, INT4 and GGUF as the other Gemma-engine models. The NVFP4 form runs on
-  the CPU there, and the load says so: Metal has no matrix-vector kernel for NVFP4 blocks, so
-  its plans are declined, and the device's products for a host pass are half precision
-  (`OXINFER_METAL_NVFP4_PRODUCTS=1` sends them anyway). The activation
-  quantizer exists as a Metal kernel (`metal_nvfp4_act.metal`) and is the CPU's function bit
-  for bit on an M3 Ultra (`dec_nvfp4_act_is_the_definition`); plans take it with
-  `OXINFER_METAL_NVFP4_ACT=1`, which no released form needs while the matrices have no
-  kernel. On the tiny checkpoints (`tests/metal_glimmer.rs`, `OXINFER_METAL_GLIMMER_TEST=1`,
-  M3 Ultra): bf16 plans within 2.2e-2 of 4.5 of the CPU's logits; with the quantizer in the
-  plans and exact products 2e-6; the NVFP4 layout the CPU's bits. With half-precision
-  products before the quantizer the tiny NVFP4 model is 1.9 of 3.9 away, which is why its
-  passes stay on the CPU (the released weights showed no such sensitivity on CUDA's fast
-  prompt plan, so the device's products may well be usable: not measured). **The released weights have not been run on Metal.**
+- **Metal**: whole decode steps (one token, greedy chains, the rows of several requests or
+  of a drafter's block) and the prompt on device plans for every form; measured on an
+  M3 Ultra, see [On a Mac](#on-a-mac-metal). For NVFP4 the decode kernels read ggml's NVFP4
+  blocks with the tensor's factor (`mv_NVFP4_*`, `mvk_NVFP4_*`, `mvt_NVFP4` in
+  `metal_decode.metal`: float32 products of the stored codes and scales), the chain's
+  embedding kernel reads the NVFP4 table (the host's values bit for bit), and the plans hold
+  the activation quantizer (`metal_nvfp4_act.metal`, the CPU's function bit for bit,
+  `dec_nvfp4_act_is_the_definition`). The load's self-check compares a prompt pass, steps,
+  a chain and rows with the CPU; `OXINFER_METAL_WRONG=1` is caught and the model then
+  computes on the CPU (`tests/metal_glimmer.rs`, the `glimmer` and `glimmer-nvfp4` rows of
+  `tests/metal_families.rs`, both asked for with `OXINFER_METAL_GLIMMER_TEST=1`).
 
 ## Speed
 
@@ -322,6 +320,110 @@ A prompt of 8992 tokens with a fact in its middle is answered correctly in 12.4 
 34.6 s (NVFP4, on the precise prompt plan at the time); asked again it gives the same token
 ids from the cache in 3.1 s and 3.6 s.
 
+## On a Mac (Metal)
+
+A Mac Studio (M3 Ultra, 32 cores, 96 GB), December 20, the released weights of the four
+forms, greedy decoding, tok/s:
+
+| form | device | prompt of 11069 tokens | prompt of 212 to 842 | decoding | resident |
+|---|---|---|---|---|---|
+| GGUF `Q4_K` | Metal | 393 | 262 to 375 | 35 to 39 | 16.2 GB |
+| GGUF `Q4_K` | CPU | 91.7 | 80 to 95 | 15.2 to 17.3 | 16.2 GB |
+| INT4 | Metal | 392 | 267 to 375 | 34 to 37 | 32.4 GB |
+| INT4 | CPU | 92.6 | 84 to 96 | 14.2 to 15.9 | 32.4 GB |
+| NVFP4 | Metal | 387 | 254 to 367 | 35 to 38 | 33.5 GB |
+| NVFP4 | CPU | 39.7 | 37 to 40 | 10.4 to 11.7 | 33.4 GB |
+| bf16 | Metal | 324 | 183 to 221 | 13.8 to 18.5 | 59.9 GB |
+| bf16 | CPU | | 18 to 32 | 4.0 to 5.8 | |
+
+The 11069-token prompt has a fact in its middle and is answered correctly by every form on
+Metal and, bf16 aside (not run there), on the CPU. An image of 448 x 336 pixels (192
+tokens): 1.0 s on Metal (1.2 s for the bf16 tower), 1.9 to 2.0 s on the CPU. The INT4 folder holds twice the GGUF's memory (its codes
+and the blocks made of them); the GGUF is the form for a Mac.
+
+**Metal against the CPU.** GGUF, INT4 and bf16 give the CPU's token ids: four prompts each
+(plain, reasoning, a tool call with its result fed back, an image) and, for GGUF and INT4,
+256-token replies (5 of 5) and the 11069-token prompt. `oxinfer doctor --model` finds every pass
+within rounding: at most 0.00042 nats (GGUF), 0.00065 (INT4) and 0.00001 (bf16) on a
+13-token prompt, its 4 steps, a chain, rows, and a 611-token prompt. With
+`OXINFER_METAL_WRONG=1` the load's self-check catches the device (15.5 nats for GGUF and
+INT4, 14.1 for bf16, 14.0 for NVFP4), the device reads `cpu (the GPU failed its self-check)`
+and the reply is the one `--device cpu` gives, token for token.
+
+**NVFP4.** `doctor` finds every pass within rounding too, at most 0.040 nats (the 13-token
+prompt) and 0.031 (rows), 0.00006 after 611 tokens. Its replies are not the CPU's token for
+token, for the reason given under Agreement: no two orders of adding the products give the
+same codes behind 104 quantizers. Every position's logits of a 219-token text against the
+CPU's one pass (logits up to 20):
+
+| pass | max logit difference | mean KL | top token | tok/s |
+|---|---|---|---|---|
+| the CPU in passes of 16 | 4.9 | 4.3e-2 | 191 of 219 | 17.5 |
+| Metal, the prefill plan (the default) | 4.4 | 4.4e-2 | 199 of 219 | 288 |
+| Metal, passes of 64 on the plan | 4.6 | 4.1e-2 | 197 of 219 | 193 |
+| Metal, float32 products (`OXINFER_METAL_NVFP4_PRODUCTS=float32`) | 5.4 | 4.4e-2 | 191 of 219 | 113 |
+| Metal, one-token steps (passes of 8 on the decode plan's rows: the same bits) | 5.0 | 4.6e-2 | 191 of 219 | 37.5 (35.0) |
+
+The CPU is as far from itself as the device is from it, so the prompt runs on the prefill
+plan (half-precision operands in its products), 2 to 3 times faster than float32 products:
+387 tok/s for 186 on the 11069-token prompt. `OXINFER_METAL_NVFP4_PRODUCTS=float32` computes
+a prompt's products in float32 (a host pass), `=cpu` sends the device nothing in a prompt
+pass; `OXINFER_METAL_NVFP4_MV=0` and `OXINFER_METAL_NVFP4_ACT=0` decline the decode kernels
+(the steps are then the host's). A prompt pass that no plan takes and that is too short for
+the device's products (fewer than 16 tokens) runs as rows of the decode plan, each token as
+a step computes it (35 tok/s for the host's 12). A tiny random model is another matter:
+`tests/metal_glimmer.rs` holds the NVFP4 layout to the CPU on float32 products (6.4e-6 of
+3.9; on the plan it is 1.3 away), bf16 plans within 2.2e-2 of 4.5.
+
+What a reply of the NVFP4 form does not depend on, on Metal: asked again it is the same
+token ids (also after another conversation); streamed and unstreamed are the same; with 1,
+2, 4 and 8 requests at once each reply is the one it gets alone; with the drafter (fast or
+exact verification) it is plain decoding's 256 tokens. The last needed a change: a prefill
+plan that copies residuals out for a drafter could not fuse some norms with the product
+after them, a rounding apart from the plain plan, and the reply parted at token 29; a graph
+with quantized inputs no longer fuses them, at no measurable cost.
+
+The server with `parallel=8`, 8 different prompts of 96 tokens (`--prompt-cache none`), all
+checks of the list under What was run passing for every form; tok/s over all requests,
+every reply the token ids it gets alone:
+
+| form | 1 | 2 | 4 | 8 at once | server resident |
+|---|---|---|---|---|---|
+| GGUF `Q4_K`, Metal | 36.5 | 39.2 | 47.3 | 51.6 | 18.5 GB |
+| INT4, Metal | 36.3 | 38.8 | 38.2 | 48.6 | 33.3 GB |
+| NVFP4, Metal | 37.8 | 34.2 | 37.4 | 40.0 | 34.3 GB |
+| bf16, Metal | 14.5 | 26.6 | 48.1 | 46.5 | 57.9 GB |
+
+The drafters, a 256-token reply (the Python function with tests), the same token ids with
+the drafter and without in every row:
+
+| form | device | plain | with `draft=auto` | tokens a pass | drafts accepted | resident with it |
+|---|---|---|---|---|---|---|
+| GGUF `Q4_K` | Metal | 36.1 tok/s | 36.3 tok/s | 1.23 | 52% | 18.2 GB |
+| GGUF `Q4_K` | CPU | 15.2 tok/s | 17.4 tok/s | 3.16 | 82% | 18.4 GB |
+| INT4 | Metal | 35.9 tok/s | 36.0 tok/s | 1.23 | 44% | 35.8 GB |
+| INT4 | CPU | 14.4 tok/s | 14.1 tok/s | 1.35 | 66% | 35.7 GB |
+| NVFP4 | Metal | 37.6 tok/s | 33.6 tok/s | 1.15 | 78% | 37.1 GB |
+| NVFP4 | CPU | 11.1 tok/s | 10.8 tok/s | 1.15 | 86% | 36.8 GB |
+| bf16 | Metal | 14.8 tok/s | 30.5 to 37.6 tok/s | 5.3 to 6.6 | 47 to 52% | 64.6 GB |
+
+Deviations on Metal, plainly:
+
+- **The drafter gains nothing for the 4-bit forms** (and costs the NVFP4 form 10%): the
+  policy measures its passes and mostly declines to draft, since a pass over several rows of
+  4-bit blocks costs nearly as much per row as a step (the same shows in the server's table:
+  51.6 tok/s at 8 requests for 36.5 alone, NVFP4 40.0 for 37.8). bf16 gains 2.1 to 2.5
+  times. Not on by default, as elsewhere.
+- **bf16 with its drafter on a 96 GB machine** is at the edge: 64.6 GB resident, and the
+  prompt's first pass took 3.0, 13.8 and 16.4 s in three runs for 1.2 s without the drafter
+  (the device's own time in them 0.6 to 3.2 s; the rest is the 60 GB of weights coming back
+  from disk, as far as was seen: not pursued).
+- **The NVFP4 form's reply follows how its prompt is cut into passes**, in rounding, as on
+  every device (table above): a prompt read in one pass and the same prompt continued from
+  a cached prefix can part at a near tie. Replies to the same request are the same.
+- The bf16 form's CPU figures are those of the four prompts only (no long prompt, no
+  drafter run on the CPU).
+
 ## What was run
 
 On the released weights, on a DGX Spark (CUDA and its CPU):
@@ -338,7 +440,11 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   for byte and `doctor` finds them within 0.00001 nats, a wrong device is caught at 11.8
   nats. `--quant q8` and `q4` on both devices, and `--save-quantized` with `q4`: the 19 GB
   copy is written in 27 s, loads, answers at 14.3 tok/s and reads the image.
-- **Metal**: nothing (see Devices).
+- **Metal** (a Mac Studio, M3 Ultra): the four forms with their drafters and the same list
+  (replies on both devices, the self-check sound and with a wrong device, `doctor`, the
+  server's chat, streaming, reasoning, tools on both endpoints with results fed back,
+  repeated requests, 1 to 8 requests at once, an 11069-token prompt, an image, `draft=auto`);
+  see [On a Mac](#on-a-mac-metal).
 
 ## What is not done
 
@@ -353,10 +459,10 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   in bf16 (`kv_cache_quant_algo` is null) and Meta's engine keeps them unquantized unless
   asked, as oxinfer always does; the quantized caches, which save memory at long contexts, are
   not implemented.
-- **NVFP4 on Metal**: see Devices. What is missing is the decode matrix-vector kernel for
-  NVFP4 blocks (the `MV_` / `MVK_` / `MVT_` / `MVS_` kernel families of `metal_decode.rs`, with
-  the tensor's factor as a parameter and the type added to `GGUF_GPU_TYPES`), and a run of
-  the released weights on a Mac.
+- **On Metal**: the drafters gain nothing for the 4-bit forms, whose passes of several
+  rows scale little (see [On a Mac](#on-a-mac-metal)); only an M3 Ultra was measured (the
+  tiny-model tests are asked for with `OXINFER_METAL_GLIMMER_TEST=1` until another Mac has
+  run them).
 - **Video.** The release's processor also takes video (frames in pairs through the same
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.

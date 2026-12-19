@@ -565,8 +565,8 @@ pub const CATALOG: &[Model] = &[
         .note("supported, untested (only its NVFP4 copy was run)"),
     // Muse Glimmer 1.5: every form ran on a DGX Spark (their bytes per token are
     // the loader's; docs/muse-glimmer.md); the INT4 one reads the same codes as the GGUF, the
-    // bf16 one every matrix but the embedding table and the vision tower. The GGUF, INT4 and
-    // NVFP4 forms also on an M3 Ultra (Metal and its CPU).
+    // bf16 one every matrix but the embedding table and the vision tower. The four forms also
+    // on an M3 Ultra (Metal and its CPU).
     Model::new("meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K", Kind::Chat, 30.0, 15.7, GEMMA_L)
         .fixed(Format::GgufQ4K, "GGUF Q4_K (INT4)")
         .speed(14.91, 52)
@@ -581,7 +581,7 @@ pub const CATALOG: &[Model] = &[
         .note("tested on a DGX Spark: 14-17 tok/s with CUDA (26 with draft=auto), 8-9 on the CPU; its prompts on CUDA at 100 tok/s (the GGUF, the same model: 900); on an M3 Ultra 34-37 tok/s with Metal, 14-16 on its CPU, 32 GB resident (the GGUF: 16)"),
     Model::new("meta-models/Muse-Glimmer-1.5-30B", Kind::Chat, 30.0, 59.6, GEMMA_L)
         .speed(53.1, 52)
-        .note("tested on a DGX Spark: 4-6 tok/s with CUDA (14-15 with draft=auto, 14 with --quant q4), 2.5 on the CPU"),
+        .note("tested on a DGX Spark: 4-6 tok/s with CUDA (14-15 with draft=auto, 14 with --quant q4), 2.5 on the CPU; on an M3 Ultra 14-18 tok/s with Metal (30-38 with draft=auto, 65 GB resident then), 4-6 on its CPU"),
     Model::new("unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL", Kind::Chat, 125.0, 111.0, AGENT)
         .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_XL")
         .speed(3.8, 48)
