@@ -70,7 +70,9 @@ weights, and is not reproduced by default: outputs differ from that server's (se
   activations: in decoding and in passes of up to 7 tokens each output is one stored row
   times one input row, computed alone (a NEON kernel that multiplies straight from the
   codes on aarch64), so a token's result does not depend on the pass it is in; in a prompt's
-  passes the grouped GEMM decodes a few rows at a time beside its products. So the experts
+  passes the grouped GEMM decodes a few rows at a time beside its products; a DGX Spark's
+  CUDA device reads them from the same mapped bytes in both
+  ([Steps on a CUDA device](#steps-on-a-cuda-device)). So the experts
   stay mapped, a release larger than memory is streamed like a GGUF file, and the products
   are the reference's to float32 rounding (see [Agreement](#agreement)).
   `OXINFER_MISTRAL5_EXPERTS=repack` instead repacks them into ggml's MXFP4 blocks in memory
@@ -160,12 +162,20 @@ feature of the released models) and on the released Nano.
 | **Nano as released**, 6 tokens, CPU | 6.1e-6 / 7.0e-13 (6/6) | 7.4e-6 / 4.8e-13 (3/3) | 7.6e-6 / 1.8e-12 (3/3) |
 | Nano as released, 6 tokens, Mac Studio M3 Ultra (CPU and with Metal) | 6.1e-6 / 4.4e-13 (6/6) | 9.1e-6 / 4.2e-13 (3/3) | 6.7e-6 / 6.3e-13 (3/3) |
 | Flash as released, 6 tokens, DGX Spark (CPU and with CUDA) | 5.7e-6 / 7.6e-13 (6/6) | 9.9e-6 / 6.8e-13 (3/3) | 1.3e-5 / 9.9e-13 (3/3) |
+| Nano as released, DGX Spark, the steps and the routed experts on the CUDA device (December 19) | 5.7e-6 / 3.9e-13 (6/6) | 1.2e-5 / 7.6e-13 (3/3) | 6.3e-6 / 1.1e-12 (3/3) |
 | Nano, `--quant q8` | 1.8 / 4.0e-3 (6/6) | 0.95 / 1.2e-3 (3/3) | 1.0 / 7.7e-3 (3/3) |
 | Nano, `--quant q4` | 2.8 / 4.4e-2 (4/6) | 5.3 / 2.8e-2 (2/3) | 12.7 / 1.9 (0/3) |
 | Nano, AtomicChat's `Q4_K_M` GGUF | 2.3 / 2.0e-2 (6/6) | 1.4 / 9.5e-3 (3/3) | |
 | Nano, AtomicChat's `IQ2_S` GGUF | 7.1 / 2.1e-1 (6/6) | 7.2 / 1.3e-1 (2/3) | |
 | Nano, mrfakename's `Q3_K_M` GGUF | 3.0 / 3.9e-2 (6/6) | 2.9 / 4.9e-2 (2/3) | |
 | the same file on the M3 Ultra (CPU and with Metal) | 2.3 / 2.1e-2 (6/6) | 1.6 / 8.6e-3 (3/3) | |
+| Nano, AtomicChat's `MXFP4_MOE` GGUF (Q8_0 trunk, MXFP4 experts), x86-64 CPU | 0.92 / 2.1e-3 (6/6) | 1.2 / 1.8e-3 (3/3) | |
+| the same file, steps on an RTX 5080 | 1.0 / 1.2e-3 (6/6) | 0.48 / 4.9e-4 (3/3) | |
+| Nano, AtomicChat's `IQ1_S` GGUF, x86-64 CPU | 7.5 / 2.9e-1 (6/6) | 7.0 / 1.4e-1 (2/3) | |
+| the same file, steps on an RTX 5080 | 7.7 / 2.9e-1 (6/6) | 7.0 / 1.4e-1 (2/3) | |
+| Nano, AtomicChat's `IQ1_S` GGUF, DGX Spark, steps on the CUDA device | 7.6 / 2.9e-1 (6/6) | 7.0 / 1.4e-1 (2/3) | |
+| Nano, ox-ox's `BF16-MXFP4-MTP` GGUF (the head in the file), DGX Spark CPU | 0.88 / 1.7e-3 (6/6) | 0.52 / 9.1e-4 (3/3) | |
+| the same file, steps on the CUDA device | 0.79 / 1.4e-3 (6/6) | 0.43 / 7.4e-4 (3/3) | 0.90 / 4.2e-3 (3/3) |
 
 Hidden states agree within 9.4e-6 on the tiny checkpoints and 2.2e-5 on Nano (values up to
 about 10). Passes of 7 tokens and of 1 give the same figures to every digit shown, because
@@ -216,12 +226,15 @@ pictures: within 6.1e-5 for 224 x 224 pixels (64 tokens), 2.0e-3 for 644 x 448 (
   with `--mtp`, the snapshot written without it was refused, the prompt read, and the next
   run restored the new one.
 - **Several requests at once** share a decode step: up to 7 sessions' tokens go through each
-  matrix as one pass, so the weights (9.4 GB a token for Nano) are read once for all of them,
-  and each row is computed as it is alone (`Mistral5Model::forward_rows`; 8 rows are two
-  passes of 4). Each reply is the one the request gets alone
+  matrix as one pass (8 where a CUDA device computes the steps, the rows one submission
+  takes), so the weights (9.4 GB a token for Nano) are read once for all of them, and each
+  row is computed as it is alone (`Mistral5Model::forward_rows`; more sessions are split
+  evenly, 16 as two passes of 8). Each reply is the one the request gets alone
   (`mistral5::tests::batched_steps_are_the_sessions_own`: 2, 3 and 9 sessions, bf16, q8 and
-  q4, with and without the head; on Nano, `mistral5_check --batch 8`: every logit of 2 to 8
-  sessions' steps equal to the sessions' own steps; `tests/server.rs`
+  q4, with and without the head; `tests/cuda_mistral5.rs`: 2, 5, 8, 9 and 16 sessions with
+  the steps on a device; on Nano, `mistral5_check --batch 8`: every logit of 2 to 8
+  sessions' steps equal to the sessions' own steps, on the CPU and with the steps and the
+  experts on the device, as stored, at q8 and at q4; `tests/server.rs`
   `mistral5_concurrent_chats_match_alone`: four requests through the server, with prompt
   lookup, without it and with the head's drafts, on both chat endpoints). The figures are
   under [Speed](#speed).
@@ -249,6 +262,12 @@ read once, the rows computed each alone), and the head's three drafts about half
 | release, `--quant q8`, CUDA | 2.53 | 16.3 | 14.3 |
 | `--save-quantized` q4 copy, CUDA | 2.56 | 18.9 | 17.5 |
 | AtomicChat `Q4_K_M` GGUF with Serveurperso's `mtp-*.gguf`, CUDA | 2.44 | 14.8 | 14.2 |
+| release, CUDA, the steps on the device (December 19, 192 tokens) | | 17.0 to 18.8 | 13.4 |
+| ox-ox `BF16-MXFP4-MTP` GGUF (the head in the file), CUDA, the steps on the device | 2.09 | 13.3 to 15.5 | 12.7 to 13.0 |
+| the same file, CPU | 2.06 | 11.1 | 10.3 |
+
+With the steps on the device the head loses more than it did: a plain step got faster and
+a round's passes of several rows did not get faster by as much.
 
 Prompt lookup drafting (the default, [speculative-decoding.md](speculative-decoding.md)) is
 verified by the same passes. With a device active it may propose more tokens than a short
@@ -280,15 +299,35 @@ and 3687 tokens followed by 128 tokens of reply; tokens a second.
 | mrfakename `Q3_K_M` GGUF (47.7 GB, the fork's layout), CUDA | 47.1 to 48.0 | 152.8 | 19.7 to 20.8 |
 | mrfakename `Q3_K_M` GGUF, CPU | 45.4 | 119.5 | 17.6 to 23.4 |
 
+Those are the figures of December 18, when every step ran on the host's kernels. Since
+December 19 a CUDA device computes the steps' matrix products too
+([Steps on a CUDA device](#steps-on-a-cuda-device)), which on the same machine gives:
+
+| Nano, DGX Spark, CUDA | prompt, 4038 tokens | decode, 192 tokens | decode before |
+|---|---|---|---|
+| release as stored | 130.2 | 17.0 to 18.1 | 10.6 to 11.3 |
+| release, `--quant q8` | | 22.0 | 15.6 to 15.8 |
+| release, `--quant q4` | | 27.8 | 21.7 to 22.7 |
+| release, the routed experts on the host (`OXINFER_MISTRAL5_DEVICE_EXPERTS=0`) | 122.9 to 123.6 | 16.8 to 17.1 | |
+| release, the steps on the host (`OXINFER_MISTRAL5_DEVICE_STEPS=0`) | | 11.1 | |
+| release, CPU (`--device cpu`) | 77.7 | 10.8 to 11.3 | 10.8 to 11.0 |
+
+The replies are the same text as before in each row, and the same on the device, with the
+experts on the host and on the CPU. These are whole runs of a new process, which locks each
+routed expert's pages at its first use (below): before the lock was added the same runs
+gave 138.4 tok/s for the prompt and 18.8, 23.9 and 30.9 tok/s for the three formats, which
+is what a server's later requests see. A 97-token prompt takes 2.0 to 2.7 s in a new
+process (1.3 to 1.6 s with the experts on the host).
+
 Decoding is bound by memory bandwidth: the release reads 9.4 GB a token (the bf16 trunk and
 shared experts; the 10 routed experts of each of the 28 mixtures are 0.9 GB of it), `--quant q8` 5.8 GB
-and `--quant q4` 3.5 GB, and the steps run on the host's kernels on every device (there is no
-device decode plan, see below). With CUDA the long passes of a prompt go to the device's
+and `--quant q4` 3.5 GB. With CUDA the long passes of a prompt go to the device's
 GEMMs. The load maps the files: about 2 s to the first token's pass from a warm page cache,
 `--quant` included (the trunk is quantized as it is read), and `--save-quantized` writes its
 56 GB in 34 s.
 
-Several requests at once, through the server (`/v1/chat/completions`, 160 tokens each, CUDA):
+Several requests at once, through the server (`/v1/chat/completions`, 160 tokens each, CUDA),
+on December 18 with the steps on the host:
 
 | requests | release: tok/s together (each) | q4 copy | `Q4_K_M` GGUF |
 |---|---|---|---|
@@ -297,8 +336,37 @@ Several requests at once, through the server (`/v1/chat/completions`, 160 tokens
 | 4 | 21.3 (5.3) | 28.5 (7.1) | 28.0 (7.0) |
 | 8 | 21.5 (2.7) | 28.9 (3.6) | 28.3 (3.5) |
 
-Past 4 requests the total does not grow: 8 rows are two passes of 4, and a pass of 4 already
-takes the memory bandwidth there is.
+Past 4 requests the total did not grow: 8 rows were two passes of 4, and a pass of 4 on the
+host already takes the memory bandwidth there is. With the steps on the device a pass takes
+8 rows; the sessions' steps alone, as one pass (`mistral5_check --batch 8`, tok/s together,
+every logit the bits of the session's own step):
+
+| sessions | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| release as stored | 27.9 | 35.8 | 40.2 | 45.4 | 47.7 | 51.8 | 46.1 |
+| `--quant q8` | 33.4 | 41.6 | 46.7 | 49.9 | 52.3 | 55.8 | 46.2 |
+| `--quant q4` | 36.5 | 48.4 | 51.2 | 51.8 | 56.0 | 61.0 | 50.3 |
+| release, steps on the host | 16.5 to 24.5 | | | | | | |
+
+And through the server (`serve --parallel 16` and `32`, the release as stored, streamed
+requests of 96 tokens each, wall time from the first request sent to the last reply's end,
+so prompts included; `shared`: one system prompt of 554 tokens and 16 or 32 different
+questions; `different`: prompts of 81 tokens with nothing in common):
+
+| requests | tok/s together | first token: earliest, median, latest | `/health` `host_fallbacks` |
+|---|---|---|---|
+| 1 (after the load) | 19 | | 0 |
+| 16, shared | 34.3 and 39.3 | 6.4, 11.0, 14.6 s and 4.3, 8.0, 10.7 s | 0 |
+| 16, different | 35.5 | 2.3, 9.9, 16.0 s | 0 |
+| 32, shared | 37.6 and 41.8 | 8.5, 17.9, 25.5 s and 4.8, 13.1, 19.2 s | 0 |
+| 32, different | 36.3 | 2.2, 19.0, 32.2 s | 0 |
+
+Every reply differs from the others (16 and 32 topics), none failed. The first tokens are
+late because the prompts are read one request after another between the others' steps (32
+prompts of 81 tokens are 2603 tokens, 19 s of the device's time at the long passes' rate),
+and past 8 requests the steps are two to four passes a round: 16 and 32 requests get no
+more together than 8 do. The shared system prompt is read once: the other 15 or 31 requests
+report 539 of their 554 prompt tokens as cached.
 
 The experts read in place against `OXINFER_MISTRAL5_EXPERTS=repack` (the int8-activation
 kernels and the int8 GEMM of the GGUF path, 50 GB more memory and a copy at the load):
@@ -307,8 +375,10 @@ with CUDA and 78 against 92 on the CPU. In place is the default because it is th
 reference's arithmetic (see [Agreement](#agreement)), needs no second copy of the experts
 and lets a release larger than memory be streamed.
 
-CPU and CUDA: after the 26-token prompt every one of the 262,144 logits has the same bits on
-both (passes that short stay on the host); after the 3687-token prompt, whose passes ran on
+CPU and CUDA: with the steps on the host (December 18, or `OXINFER_MISTRAL5_DEVICE_STEPS=0`)
+every one of the 262,144 logits after the 26-token prompt has the same bits on both (passes
+that short stay on the host); with the steps on the device they are each within 1.2e-5 of
+the reference ([Agreement](#agreement)). After the 3687-token prompt, whose passes ran on
 the device's GEMMs, they differ by at most 6.8e-2 (values up to 34.7, the ten highest in the
 same order within 1.5e-2, the same token chosen), which is float32 summation order through
 40 blocks of recurrence. The `Q4_K_M` file gives the same bits on both after the short
@@ -322,6 +392,143 @@ routed experts read on demand through a cache of 10.9 GB), Nano gives the same r
 to 5.1 tok/s, reading 0.15 to 0.17 GB a token from storage (half of the time is spent waiting
 for it), on the CPU and with CUDA, and 5.6 tok/s with `--mtp`, where a pass of several tokens
 shares its reads.
+
+## Steps on a CUDA device
+
+There is still no device decode plan for this family (no kernel of its recurrence or its
+wide residual). What a CUDA device takes since December 19 is the steps' matrix products,
+which are nearly all of a step's time:
+
+- **The trunk.** The matrices of a one-token step, and of the short passes computed as steps
+  (up to 7 tokens: a drafting round, what is left of a prompt after a reused prefix, several
+  sessions' tokens), go to the device's matrix-vector kernels where they hold 2 million
+  weights or more (`Backend::matvec_rows`, at most 8 rows a submission): bf16 as stored,
+  Q8 and Q4 of `--quant`, and a GGUF file's formats, all as float32 sums. Each row is a row of
+  the kernel's launch, computed alone, so a token's result still does not depend on the pass
+  it is in or on the rows beside it (`mistral5_check --rows 7`: 21,504 of 21,504 hidden
+  values of a 7-token pass the bits of 7 steps, as stored and at q8; `--batch 8`: every
+  logit of 2 to 8 sessions the session's own). It is not the host's bits: a GGUF file's
+  steps round activations to int8 on the host and not on the device, as its prompt passes
+  already did. `OXINFER_MISTRAL5_DEVICE_STEPS=0` keeps the steps on the host.
+- **In the host's buffers.** A DGX Spark's device walks the host's page tables, so a step's
+  inputs and results are the caller's own buffers there, with no copy to staging memory
+  (`OXINFER_CUDA_HOST_ROWS=0` copies as on other devices). The process's allocator matters
+  for that: the `oxinfer` binary's (`huge_alloc`) keeps such buffers in large pages, and
+  `mistral5_check` without it read a 16,384-token prompt at 50.5 tok/s where it reads 94.1
+  with it.
+- **The release's routed experts**, MXFP4 read where the file stores them, go to the same
+  device in the same way (`Backend::matvec_packed`: the Q4 kernel compiled for the release's
+  layout of codes and E8M0 scales, one launch for the 10 experts of a mixture), in steps and
+  in a prompt's long passes: a 4038-token prompt at 130.2 tok/s against 122.9 to 123.6 with
+  them on the host's grouped GEMM, a step at up to 18.8 against 17.0 to 17.1 tok/s, and 8
+  sessions' steps at 46 to 52 tok/s together where the host's experts gave at most 28.8
+  (`OXINFER_MISTRAL5_DEVICE_EXPERTS=0`). Only where the device reads the host's memory: on
+  a card with its own memory the experts (49.6 GB) do not fit beside the trunk and stay on
+  the host, as they do when the checkpoint is streamed from storage.
+- **The experts' pages are locked in memory** before the device first reads them, a matrix
+  at its first use (`mlock2` with `MLOCK_ONFAULT` and a read of every page; plain `mlock`
+  cost 0.5 ms more a matrix). They are pages of the mapped file, which the system takes back
+  when it wants memory, and the device read them wrong when that happened: a 16,384-token
+  prompt read while another 84 GB of files were being read beside it gave logits 0.36 from
+  a quiet run's (KL 8.1e-4, the ten highest in another order at 3 of 17 positions), and a
+  65,536-token one read during a download 0.042. With the experts on the host the same two
+  runs are the same bytes, and with the pages locked they are too (three runs of three
+  under that pressure). The lock is paid once an expert and process: a first 97-token
+  prompt takes 2.0 to 2.7 s where it took 1.3, and the figures of this page are those
+  with it unless they say otherwise. So on a DGX Spark the
+  experts a conversation has used stay in memory until the model is unloaded (at most 49.6
+  GB for Nano), where before they could be dropped and read again. A checkpoint larger
+  than the memory available at its load keeps its experts on the host, and so does one
+  whose lock the system refuses (`RLIMIT_MEMLOCK`).
+- **A step's time on a DGX Spark**, as stored, once its experts' pages are locked: 53 ms, of which the recurrent blocks 20.0, the
+  routed experts 10.7, the dense feed-forwards and shared experts 9.6, the vocabulary 6.4
+  and the attention blocks 2.7 (`--profile`).
+- **Checked at the load.** The self-check compares a prompt pass and a step of the device
+  with the CPU's (`TextLm::products_checked`): on Nano 2 positions in 1.8 to 2.2 s, 0.00000
+  nats. With `OXINFER_CUDA_WRONG=1` the load reports 32.30 nats at position 31, the device
+  reads `cpu (the GPU failed its self-check)` and the reply is the CPU's, at 11.4 tok/s.
+  `oxinfer doctor --model`: 0.00000 nats on all 8 rows (a short prompt and its steps in
+  1.8 s, a 600-token one in 10.7 s); with the fault 8 of 8 `DIFFERENT` (27 to 57 nats),
+  exit 1. `tests/cuda_mistral5.rs` and `tests/cuda_mistral5_steps_check.rs` hold the tiny
+  model to it, and `cuda::tests::packed_mxfp4_rows_match_definition` the experts' kernel to
+  the format's definition.
+
+### A card with its own memory
+
+Run on an RTX 5080 (16 GB) in an x86-64 machine (64 cores, 32 threads used) with the two
+conversions whose trunk fits the card; the experts stay on the host.
+
+| Nano, RTX 5080 | decode, card | decode, CPU | load check | with `OXINFER_CUDA_WRONG=1` |
+|---|---|---|---|---|
+| AtomicChat `IQ1_S` (23.9 GB) | 8.6 | 6.1 (6.3 with the steps on the host) | 2 positions in 1.9 to 2.1 s, 0.02231 nats | 30.55 nats, device `cpu`, the CPU's reply byte for byte |
+| AtomicChat `MXFP4_MOE` (53.4 GB) | 21.4 to 22.2 | 10.2 to 11.0 | 1.46 s, 0.00185 nats | 31.59 nats, device `cpu`, the CPU's reply byte for byte |
+
+- `oxinfer doctor --model` agrees on both (at most 0.00116 and 0.00101 nats); with the
+  fault 8 of 8 `DIFFERENT`, exit 1. `mistral5_check --rows 7` and `--batch 8` give the same
+  bits on both (8 sessions 23.3 to 25.3 tok/s together on `MXFP4_MOE`).
+- The load's check asks the card for the room of what the steps put there, the trunk
+  (`TextLm::device_weight_bytes`), not of the whole model. Before that it was left out on
+  this card ("13.7 GiB free on the device where its steps may take 26.1") while the steps
+  ran there unchecked, and an injected fault gave a reply of noise.
+- **Prompts are slower on this card than on this CPU**: a 3886-token prompt of `MXFP4_MOE`
+  at 57.0 tok/s against 82.1 with `--device cpu`. The experts' grouped GEMM on the host
+  takes 14.8 ms a token when a device is active against 9.5 without, and the card's GEMMs
+  are no faster than 64 cores on the trunk. Not changed: `--device cpu` for long prompts
+  there, the card for the replies.
+- `IQ1_S` on the CPU and on the card give replies that part after about 260 bytes (int8
+  activations on the host, float32 on the device), as every GGUF model's do.
+
+## Long contexts
+
+Run on Nano as stored on a DGX Spark (`mistral5_check --long`: a prompt of Wikipedia text
+read in chunks of 1024, 16 steps after it, the session cut back to the prompt's end and the
+16 steps again; December 19).
+
+| prompt | where | prompt tok/s (first eighth -> last) | session | 16 steps after, tok/s | after going back |
+|---|---|---|---|---|---|
+| 4096 | CUDA | 113.3 | 110.2 MiB | 16.5 and 17.6 | the same bits |
+| 16,384 | CUDA | 90.8 and 101.9 | 350.2 MiB, 21.89 KiB a token | 16.5 and 17.6 | 4,194,304 of 4,194,304 logits the same bits |
+| 16,384 | CPU | 64.3 | 350.2 MiB | 10.2 and 10.7 | the same bits |
+| 65,536 | CUDA | 77.3 (88.5 -> 71.3) | 1310.2 MiB, 20.47 KiB a token | 11.3 and 17.1 | the same bits |
+| 65,536 | CPU | 55.5 (72.4 -> 50.7) | 1310.2 MiB | 8.1 and 10.4 | the same bits |
+| 16,384, before the indexers' loops were reordered (below) | CUDA | 94.1 (141.9 -> 78.7) | | 12.5 and 15.7 | the same bits |
+| the same | CPU | 55.6 | | 9.5 and 9.9 | the same bits |
+| 65,536, before | CUDA | 66.7 (109.2 -> 51.5) | | 8.1 and 10.7 | the same bits |
+| the same | CPU | 49.0 (71.8 -> 40.0) | | 6.3 and 7.6 | the same bits |
+
+- **Memory** is what the page's first section says: 20 KiB a token for the 8 attention
+  blocks' caches, which double their capacity as they grow (hence 27.55 KiB a token at 4096
+  and 20.47 at 65,536), and about 30 MiB of recurrent state whatever the length. The process
+  holds nothing else that grows. The full context would take 20 GiB a session.
+- **CPU against CUDA.** After 16,384 tokens the logits of the prompt's end and of 16 steps
+  differ by at most 0.038 (KL at most 3.8e-7), with the same token chosen and the ten
+  highest in the same order at 17 of 17 positions, and the 8 indexers choose the same
+  positions but 2 of 16,384. After 65,536 tokens: at most 0.45 (KL 2.2e-3), the same token
+  at 17 of 17 positions, the ten highest in the same order at 14 of 17, and 16,362 of 16,384
+  chosen positions the same. That is float32 rounding carried through 65,536 steps of
+  recurrence, not a fault of either side.
+- **What the indexers choose.** Of the 2048 positions a token attends to at 65,536, 279 to
+  883 (by block) are among the latest 2048: most of what is attended to is far back.
+- **What slows down** is the indexers' scoring, which reads every cached position's key for
+  every new token (half a kilobyte a position and block). It read them once per indexer
+  head and token, and a step's on one core; the loops now take a block of keys that fits a
+  core's cache through every head of several tokens, and a step's positions are split over
+  the cores (`mistral5::index_select`, the same sums in the same order: the CPU's logits
+  after 65,536 tokens and 16 steps are the same bytes before and after,
+  `mistral5::tests::index_select_is_the_definition`). At 65,536 tokens the attention blocks
+  then take 6.8 ms a token of a prompt on the device (8.9 before) where the routed experts
+  take 3.3 and the recurrent blocks 1.6, the last eighth of the prompt is read at 71.3
+  tok/s instead of 51.5, and a step takes 59 to 88 ms instead of 93 to 123. What is left
+  grows with the context all the same: a million positions are 0.5 GB of keys to read per
+  block and token.
+- **A session after a long prompt** through the server (`serve --parallel 2`, a document of
+  15,575 tokens as the system prompt and one question after another): the first request's
+  first token after 163.7 and 165.8 s (two runs, 94 to 95 tok/s), the next two and the first question asked again
+  after 0.34 to 0.39 s with 15,575 of 15,584 to 15,587 prompt tokens cached, 48 tokens of
+  reply in 2.5 to 2.7 s, and the first question's reply the same the second time.
+  `/health` counts no host fallback.
+- **Not run:** past 65,536 tokens. At the rates above a prompt of 262,144 tokens is hours of
+  reading on this machine, and the full 1,048,576 was not attempted.
 
 ## On a Mac (Metal)
 
@@ -513,30 +720,15 @@ machine it fits in.
   (Python, numpy float64). A mistake of reading shared by both would not show; the replies of
   the released Nano (text, reasoning, tool calls, a picture described) are what argues
   against one.
-- **No device decode plan.** The steps run on the host's kernels on every device, and a
-  device takes a prompt's long passes (the GEMMs). The self-check at the load and `oxinfer
-  doctor --model` therefore compare a prompt pass long enough for the device (16 tokens on
-  Metal, 32 or more on CUDA) and no step: on Metal measured on the released Nano
-  ([On a Mac](#on-a-mac-metal)); on CUDA on the tiny model only
-  (`tests/cuda_products_check.rs` on an RTX 5080: 0 nats sound, 17.24 with
-  `OXINFER_CUDA_WRONG=1`, caught), where until December 18 both reported that there was
-  nothing to compare. On the released Nano on a DGX Spark (December 18, the sentence
-  repeated to 32 tokens as one prompt pass): 0.00000 nats from the CPU, in 1.37 and 2.22 s
-  (0.81 and 1.67 s the device's half, 0.55 s the CPU's); a whole `-p "Name three colors."
-  --max-tokens 24` run takes 5.93 and 6.96 s with the check and 4.75 s twice with
-  `OXINFER_GPU_CHECK=0`. With `OXINFER_CUDA_WRONG=1` the load says that the GPU is 14.36
-  nats from the CPU after the prefill at position 31 (token 158537 against 1327), the
-  device reads `cpu (the GPU failed its self-check)` and the reply is the sound one, word
-  for word (6.67 s). `oxinfer doctor --model` there: the 32-token pass 0.00000 nats (2.00
-  s), a 611-token prompt and two steps after it 0.00000 nats and the same token at each of
-  the three positions (largest logit differences 0.025, 0.028 and 0.077; 16.7 s), "the
-  device agrees with the CPU within rounding on every pass"; with the fault injected 14.36,
-  13.32, 15.84 and 12.99 nats, four of four `DIFFERENT`, exit 1. CPU against CUDA is also compared by `tests/cuda_mistral5.rs` and by the logits
-  above, CPU against Metal by `tests/metal_mistral5.rs` and by the logits of
-  [On a Mac](#on-a-mac-metal). On a DGX Spark or a Mac a
-  device plan would not help (the steps are bound by the memory both share); on a discrete
-  card it would, and is not written. Nothing was run on a discrete card: no room of a plan
-  is taken there, only the passes' own.
+- **No device decode plan.** A device takes a prompt's long passes (the GEMMs) and, on
+  CUDA, the steps' matrix products ([Steps on a CUDA device](#steps-on-a-cuda-device)); the
+  recurrence, the residual and the attention between them are the host's. The self-check at
+  the load and `oxinfer doctor --model` compare a prompt pass long enough for the device
+  (16 tokens on Metal, 32 or more on CUDA) and, on CUDA, a step. On Metal the steps stay on
+  the host ([On a Mac](#on-a-mac-metal)). CPU against CUDA is also compared by
+  `tests/cuda_mistral5.rs` and by the logits above, CPU against Metal by
+  `tests/metal_mistral5.rs`. A plan that kept the residual on a card with its own memory
+  would save that card the copies of each product's input and result; it is not written.
 - **The trunk is not kept as FP8.** 112 of Nano's bf16 matrices (2.61 GB) come with a
   power-of-two scale per 32 columns (`qscale_weight`), and this page said until December 19
   that they hold FP8 values. They do not: 5.92% of their values are on the E4M3 grid times
@@ -557,9 +749,8 @@ machine it fits in.
 - **Images come before their message's text**, wherever the request put them, as
   `mistral-common` encodes a message.
 - **Decisions** are not supported for this family; the request is refused.
-- **Contexts.** The longest prompt run on Nano is 3687 tokens (past the 2048 where the
-  indexer starts to select); the 1,048,576-token context is what the caches are sized for,
-  not something that was run.
+- **Contexts.** The longest prompt run on Nano is 65,536 tokens ([Long contexts](#long-contexts));
+  the 1,048,576-token context is what the caches are sized for, not something that was run.
 - **GGUF files run on real weights**: AtomicChat's Nano `Q4_K_M` and `IQ2_S` (llama.cpp's
   `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16) on the DGX Spark; that repository no
   longer holds them (December 18), and on the Mac the files of the same names from
@@ -572,12 +763,38 @@ machine it fits in.
   picture, a request sent again and after another conversation) and drafts with
   Serveurperso's `mtp` file beside it (2.37 tokens a pass, 14.6 tok/s against 19.8 plain).
   Its converter writes every tensor with four dimensions, which the first real file showed
-  and the tiny fixture now reproduces. The
-  conversions with the head inside the file (`-MTP`) and the `MXFP4_MOE`, `Q8_0` and `BF16`
-  model files were read by their headers only (metadata and tensor names and shapes), and
-  the layouts by the tiny fixtures of `mistral5::tests::gguf_dialects`, not downloaded.
-- **Vulkan, x86-64 and a Mac with matrix units were not run on real weights.** The lib tests
-  pass on x86-64. Metal was run on an M3 Ultra ([On a Mac](#on-a-mac-metal)); on an M4 or
+  and the tiny fixture now reproduces. AtomicChat's repository is now
+  `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (the old name redirects) and holds `IQ1_S`,
+  `IQ2_XXS`, `IQ2_S`, `IQ2_M`, `Q3_K_M`, `Q4_K_M` and `MXFP4_MOE`. Run since, on December
+  19: `MXFP4_MOE` (53.4 GB: a Q8_0 trunk and the experts as MXFP4, so the Q8_0 and the MXFP4
+  readers on real weights) and `IQ1_S` (23.9 GB) on an RTX 5080's machine
+  ([A card with its own memory](#a-card-with-its-own-memory)), `IQ1_S` again on the DGX
+  Spark and ox-ox's `BF16-MXFP4-MTP` (59.9 GB in two parts, the multi-token prediction head
+  inside the file) there; every file's SHA-256 was checked against the hub's.
+  `BF16-MXFP4-MTP` is not the release's values: it sits where the release with its trunk
+  rounded to FP8 sits (0.79 and KL 1.4e-3 from the reference, where
+  `OXINFER_MISTRAL5_TRUNK=fp8` gives 0.78 and 1.5e-3), so its converter rounded the trunk
+  as Mistral's server does. Its head is found in the file with no flag and `--mtp` drafts
+  with it (2.09 tokens a pass, the same reply as plain decoding on the device and on the
+  CPU); the device, the device with the steps on the host and the CPU give the same 192
+  tokens; `mistral5_check --rows 7` and `--batch 8` the same bits (8 sessions 38.1 tok/s
+  together); `oxinfer doctor --model` at most 0.00002 nats on 8 rows; with
+  `OXINFER_CUDA_WRONG=1` the load's check fails the device and the reply is the CPU's.
+  Its rates on the Spark (192 tokens): 13.3 to 15.5 tok/s with the steps on the device,
+  10.7 with them on the host, 11.1 on the CPU, 12.7 to 13.0 with `--mtp`; a 4038-token
+  prompt at 155.7 tok/s with CUDA and 91.6 on the CPU. It decodes slower than the release
+  (18.8) because a GGUF file's routed experts are ggml blocks, which no device reads where
+  the host has them: they stay on the host's kernels, 35.9 ms of a step's 65.
+  `IQ1_S` on the Spark: 21.4 tok/s with the steps on the device, 14.5 with them
+  on the host and 17.3 on the CPU (192 tokens), the rows check the same bits, `doctor` at
+  most 0.00312 nats on 8 rows. At a KL of 0.14 to 0.29 from the release it is a file to
+  test with, not to use.
+  Not run: a file of Q8_0 or BF16 throughout. No listed repository holds one any more
+  (AtomicChat's has none, ox-ox's has the bf16 trunk only with MXFP4 experts); Q8_0 and bf16
+  tensors are read by the two files above, and the layouts by the tiny fixtures of
+  `mistral5::tests::gguf_dialects`.
+- **Vulkan and a Mac with matrix units were not run on real weights.** x86-64 was, with an
+  RTX 5080 and without ([A card with its own memory](#a-card-with-its-own-memory)). Metal was run on an M3 Ultra ([On a Mac](#on-a-mac-metal)); on an M4 or
   later the grouped GEMM that `PackedMat` feeds takes its SME path, and on an M5 the GPU's
   products are the half-precision ones of its matrix units: neither was run. Flash streamed
   from a Mac's storage (258 GB against its memory) was not run either.

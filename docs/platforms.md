@@ -533,6 +533,14 @@ of (the device's floor is 32 tokens and 1e9 multiply-adds a product; Raon's own 
 on unified memory). `OXINFER_CUDA_WRONG=1` now makes those products wrong, all four kinds,
 as well as the decode plans' passes.
 
+Mistral 5 has since (December 19) the matrix products of its steps on a CUDA device too, and
+on a DGX Spark its release's MXFP4 experts read by the device where the host has them
+(`Backend::matvec_rows`, `Backend::matvec_packed`; the experts' pages are locked in memory
+first, because the device read pages of a mapped file wrong once the system had taken them
+back): its load compares a prompt pass and a
+step, and the fault is injected into both
+([Mistral 5](mistral-5.md#steps-on-a-cuda-device); `tests/cuda_mistral5_steps_check.rs`).
+
 They were not opted in at first because the distance of a sound device from the CPU in such
 a pass had not been measured. It was, December 18, on the tiny models at widths the card
 takes, in each format the weights load in (`tests/cuda_products_check.rs`, RTX 5080). With
@@ -590,7 +598,14 @@ at position 31, the device out of use and the reply the sound one word for word 
 611-token prompt (16.7 s), and 12.99 to 15.84 nats at all four with the fault, exit 1
 ([Mistral 5](mistral-5.md)). **Not run on real weights**: Mistral Large 4, GLM-5.3, LongCat,
 Kimi, Ripple and DeepSeek V4 on CUDA (57 GB to 3.5 TB a release; the line this was measured
-over gave 4 MB/s, four hours for the smallest), and Mistral 5 on a card with its own memory.
+over gave 4 MB/s, four hours for the smallest). Mistral 5 Nano was run on a card with its
+own memory on December 19 (an RTX 5080, the `IQ1_S` and `MXFP4_MOE` conversions, whose
+trunks fit its 16 GB): the load's check 0.02231 and 0.00185 nats in 1.5 to 2.1 s, 30.55 and
+31.59 with the fault and the reply then the CPU's byte for byte
+([Mistral 5](mistral-5.md#a-card-with-its-own-memory)). There the check had been left out
+for want of room for the whole model (26.1 GiB asked of 13.7 free) while the steps ran on
+the card: a family whose steps put only part of the model on the device now says how much
+(`TextLm::device_weight_bytes`), and the check asks for that.
 
 A load does not wait on this pass without end: where its half on the device takes more than
 5 s (a model that reads its weights from storage for it), the CPU's half is not run, and the
@@ -620,6 +635,9 @@ read of its weights), which the first request pays when the check does not:
 | Llama-3.2-1B Q8_0 | Spark | 3 | 0.16-0.17 s | 1.19-1.21 -> 1.27-1.31 s | 0.00039 | 16.9 |
 | Qwen3.5-0.8B safetensors | Spark | 3 | 0.21-0.22 s | 1.25 -> 1.33-1.35 s | 0.00000 | 30.5 |
 | Mistral 5 Nano safetensors (63.3 GB; December 18, one prompt pass of 32 tokens) | Spark | 1 | 1.37-2.22 s | 4.75 -> 5.93-6.96 s | 0.00000 | 14.4 |
+| Mistral 5 Nano safetensors (December 19: a prompt pass and a step, the steps on the device) | Spark | 2 | 1.80-2.24 s | prompt and reply 2.95 s twice -> 2.23-4.27 s | 0.00000 | 32.3 |
+| Mistral 5 Nano `IQ1_S` GGUF (23.9 GB, the trunk on the 16 GB card; December 19) | RTX 5080 | 2 | 1.9-2.1 s | | 0.02231 | 30.6 |
+| Mistral 5 Nano `MXFP4_MOE` GGUF (53.4 GB, the trunk on the card; December 19) | RTX 5080 | 2 | 1.46 s | | 0.00185 | 31.6 |
 | Llama-3.2-1B Q4_K_M | RTX 5080 | 3 | 0.10 s | 0.91-1.00 -> 0.94-1.01 s | 0.00075 | 16.0 |
 | Llama-3.2-1B Q8_0 | RTX 5080 | 3 | 0.15 s | 1.10-1.21 -> 1.13-1.15 s | 0.00049 | 16.9 |
 | Qwen3.5-0.8B safetensors | RTX 5080 | 3 | 0.21 s | 1.18-1.29 -> 1.33-1.34 s | 0.00000 | 30.5 |
