@@ -90,7 +90,7 @@ pub(crate) enum Op {
     },
     /// `y = W x`.
     Mv {
-        m: Mv,
+        m: Box<Mv>,
         x: Tb,
         y: Tb,
     },
