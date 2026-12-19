@@ -398,30 +398,23 @@ pub fn compare_as<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, how:
             })
         }
         How::Load => compare_with(model, ids, chunk, 2, Extras::load()),
-        How::LoadSteps(n) => {
-            let rows = compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET);
-            if !rows.is_empty() || !STREAMED.with(|s| s.get()) {
-                return rows;
-            }
-            // A checkpoint streamed from storage has no decode plan on CUDA, whatever its
-            // family: its steps are the host's, and the device takes the matrix products of
-            // its prompt passes from 32 tokens on. That pass is what there is to compare
-            // (until December 2026 `OXINFER_GPU_CHECK_STREAMED=1` compared nothing of a
-            // streamed Qwen, Llama, Gemma or MiniCPM, while a device that computes
-            // something else turned such a model's reply to a prompt of 200 tokens into
-            // punctuation).
-            TOOK.with(|t| t.borrow_mut().clear());
-            products(model, ids, chunk, Extras::load(), &|what, dev, cpu| {
-                TOOK.with(|t| t.borrow_mut().push((what, dev, cpu, 0)));
-            })
-        }
+        How::LoadSteps(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
     }
 }
 
 thread_local! {
-    /// Whether the check this thread's last [`room_at_load`] let through is of a checkpoint
-    /// streamed from storage: [`How::LoadSteps`] then goes on to the prompt products where
-    /// the device ran none of the steps.
+    /// Whether this thread's comparisons are of a checkpoint streamed from storage on CUDA
+    /// (the check its last [`room_at_load`] let through; a report's model, [`report`]).
+    ///
+    /// Such a checkpoint has no decode plan on CUDA, whatever its family: its steps are the
+    /// host's, and the device takes the matrix products of its prompt passes from 32 tokens
+    /// on. It is therefore compared as the families without a decode plan are
+    /// (`by_products`): by a prompt pass long enough for those products. Until December
+    /// 2026 `OXINFER_GPU_CHECK_STREAMED=1` compared nothing of a streamed Qwen, Llama,
+    /// Gemma or MiniCPM, while a device that computes something else turned such a model's
+    /// reply to a prompt of 200 tokens into punctuation; and `oxinfer doctor` went on
+    /// saying of one that the device ran none of its passes and that the model computed on
+    /// the CPU, with the injected fault as without it, exit code 0.
     static STREAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -861,13 +854,14 @@ thread_local! {
 }
 
 /// Whether `model` is compared by a prompt pass long enough for the device's products and
-/// nothing else: what the model says ([`TextLm::products_checked`]), or
+/// nothing else: what the model says ([`TextLm::products_checked`]), a checkpoint streamed
+/// from storage on CUDA whatever its family (`STREAMED`), or
 /// `OXINFER_GPU_CHECK_PRODUCTS=1` / `0` for every model (to measure a family's products
 /// against the CPU's before it is opted in, or to take a family back to its decode steps).
 fn by_products<M: TextLm + ?Sized>(model: &M) -> bool {
     static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| std::env::var("OXINFER_GPU_CHECK_PRODUCTS").ok().map(|v| v.trim() != "0"))
-        .unwrap_or_else(|| model.products_checked())
+        .unwrap_or_else(|| model.products_checked() || STREAMED.with(|s| s.get()))
 }
 
 /// The lengths of the prompt pass a comparison tries in turn, on Metal, for a model whose
@@ -1095,6 +1089,8 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     UNCHECKED.with(|u| u.borrow_mut().take());
     LAST_ROWS.with(|l| l.borrow_mut().clear());
     BY_EXACT.with(|b| b.set((0, 0.0)));
+    // (Of the model before on this thread: `room_at_load` sets it for this one.)
+    STREAMED.with(|s| s.set(false));
     let Some(b) = crate::gpu::active() else { return true };
     let mode = mode(b.name());
     if mode == Mode::Off {
@@ -1274,6 +1270,16 @@ pub fn report(e: &crate::engine::Engine) -> anyhow::Result<(String, bool)> {
     }
     let mut all = true;
     let mut compared = 0usize;
+    // (A checkpoint streamed from storage on CUDA is compared by its prompt products, as
+    // its load compares it: `STREAMED`. Put back when the report is done.)
+    struct Streamed(bool);
+    impl Drop for Streamed {
+        fn drop(&mut self) {
+            STREAMED.with(|s| s.set(self.0));
+        }
+    }
+    let cuda = crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda"));
+    let _streamed = Streamed(STREAMED.with(|s| s.replace(cuda && i.streamed_bytes > 0)));
     // The criteria that failed, in the order met (the load's own: [`Diff::failed`]).
     let mut failed: Vec<Failed> = Vec::new();
     let short = e.check_ids(PROMPT)?;

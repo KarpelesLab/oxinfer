@@ -99,7 +99,26 @@ fn family(name: &str, dir: &Path, quant: &str, pinned: bool) -> Option<(f64, f64
         rows[0].exact && near_logits < devcheck::LOGITS_TOLERANCE / 10.0,
         "{name}: a sound device's logits are {near_logits} of their spread from the CPU's: {rows:?}"
     );
+    // The doctor's report compares the same pass (until December 2026 it said of a streamed
+    // checkpoint that the device ran none of its passes and that the model computed on the
+    // CPU, with the fault below as without it).
+    let report = devcheck::report(&sound).unwrap();
+    // (One prompt pass long enough for the device's products; the tiny MiniCPM sends it
+    // some of its 59-token sentence already, and that pass is then the one compared.)
+    assert!(
+        report.1 && report.0.contains("agrees with the CPU") && !report.0.contains("nothing to compare"),
+        "{name}: {}",
+        report.0
+    );
     let want = oxinfer::gpu::on_cpu(|| load(dir, quant, true).next_logits_ids(std::slice::from_ref(&ids)).unwrap());
+    oxinfer::gpu::inject_wrong(true);
+    let report = devcheck::report(&sound).unwrap();
+    assert!(
+        !report.1 && report.0.contains("DIFFERENT") && report.0.contains("does NOT compute"),
+        "{name}: a wrong device's report: {}",
+        report.0
+    );
+    oxinfer::gpu::inject_wrong(false);
 
     // A device whose products come back wrong: caught at the load.
     oxinfer::gpu::inject_wrong(true);
