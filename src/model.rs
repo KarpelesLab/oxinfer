@@ -2453,7 +2453,9 @@ impl<'a> Model<'a> {
         // MLPs that read quantized activations (Muse Glimmer's NVFP4 release) turn a rounding
         // of a product into another code of the next quantizer: the decode kernels' products
         // in three planes, which are the float products' to the last bits.
-        if act_planes.is_none() && layers.iter().any(|l| l.act_scale.is_some()) {
+        // (Whatever a dense model's own planes are; `OXINFER_GEMMA_ACT_PLANES` alone sets others.)
+        let quantized_inputs = layers.iter().any(|l| l.act_scale.is_some());
+        if quantized_inputs && std::env::var_os("OXINFER_GEMMA_ACT_PLANES").is_none() {
             act_planes = Some((crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES));
             // (The prompt's products likewise: as for routed experts.)
             prompt_gemm = prompt_gemm.or_else(|| Some(crate::kernels::routed_prompt_gemm()));

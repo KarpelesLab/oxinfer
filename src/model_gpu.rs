@@ -180,6 +180,11 @@ impl<'a> Model<'a> {
         // The NVFP4 release's MLPs: their input as its kernels read it (`Ew::Nvfp4Act`).
         let quant_act = self.layers[from..upto].iter().any(|l| l.act_scale.is_some());
         let hq = g.buf(if quant_act { h } else { 1 });
+        // (Its products in the model's planes on a device too, whatever a dense model's plans
+        // take: a rounding before a quantizer is another code.)
+        if let (true, Some((p, _))) = (quant_act, self.act_planes) {
+            g.act_planes = g.act_planes.max(p.dense.max(p.mlp_down));
+        }
         let hidden = g.buf(h);
         let logits = g.buf(if prefill { 1 } else { cfg.vocab_size });
         g.input = x;
