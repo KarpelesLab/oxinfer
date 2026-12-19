@@ -3013,6 +3013,9 @@ impl ChatFormat for GlimmerChat {
     fn starts_in_thinking(&self, _think: bool) -> bool {
         false
     }
+    fn tool_syntax(&self) -> Option<crate::constrain::ToolSyntax> {
+        Some(crate::constrain::ToolSyntax::Glimmer)
+    }
     fn recipients(&self) -> Option<Recipients> {
         Some(Recipients {
             open: Self::START,

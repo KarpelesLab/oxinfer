@@ -388,13 +388,14 @@ fn forced_calls_are_what_each_format_writes_and_parses() {
         name: "now".into(),
         arguments: Map::new(),
     };
-    let formats: [(&dyn ChatFormat, ToolSyntax); 6] = [
+    let formats: [(&dyn ChatFormat, ToolSyntax); 7] = [
         (&chat::QWEN3, ToolSyntax::QwenJson),
         (&chat::QWEN, ToolSyntax::QwenXml),
         (&chat::GemmaChat, ToolSyntax::Gemma),
         (&chat::MistralChat, ToolSyntax::Mistral),
         (&chat::DeepSeekChat, ToolSyntax::Dsml),
         (&chat::DeepSeek41Chat, ToolSyntax::Dsml41),
+        (&chat::GlimmerChat, ToolSyntax::Glimmer),
     ];
     for (fmt, syntax) in formats {
         assert_eq!(fmt.tool_syntax(), Some(syntax));
@@ -499,6 +500,7 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
         ToolSyntax::Mistral,
         ToolSyntax::Dsml,
         ToolSyntax::Dsml41,
+        ToolSyntax::Glimmer,
     ] {
         let e = err(ToolChoice::Required, &odd, Some(syntax));
         assert!(e.contains("tool \"odd\"") && e.contains("\"minimum\" is not supported"), "{e}");
@@ -509,7 +511,22 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
                 .unwrap()
                 .unwrap(),
         );
-        assert_eq!(call_accepts(&c, "{\"a\": 1}"), Some(true));
+        // (Muse Glimmer's document is a message to the user, after a reasoning message or not.)
+        let doc = if syntax == ToolSyntax::Glimmer {
+            " to=user<|message|>{\"a\": 1}"
+        } else {
+            "{\"a\": 1}"
+        };
+        assert_eq!(call_accepts(&c, doc), Some(true));
+        if syntax == ToolSyntax::Glimmer {
+            let thought = format!(" to=self<|message|>Let me see: a < b.\n<|eom|><|start|>assistant{doc}");
+            assert_eq!(call_accepts(&c, &thought), None);
+            let c = compile_with(&v, &ResponseFormat::JsonObject, &ToolChoice::Auto, &odd, Some(syntax), true);
+            let c = Arc::new(c.unwrap().unwrap());
+            assert_eq!(call_accepts(&c, &thought), Some(true));
+            assert_eq!(call_accepts(&c, doc), Some(true));
+            assert_eq!(call_accepts(&c, "{\"a\": 1}"), None);
+        }
         let call = ToolCall {
             name: "odd".into(),
             arguments: json!({"n": -1, "other": "x"}).as_object().unwrap().clone(),
@@ -521,6 +538,7 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
             ToolSyntax::Mistral => &chat::MistralChat,
             ToolSyntax::Dsml => &chat::DeepSeekChat,
             ToolSyntax::Dsml41 => &chat::DeepSeek41Chat,
+            ToolSyntax::Glimmer => &chat::GlimmerChat,
         };
         let text = fmt.assistant_text("", std::slice::from_ref(&call));
         assert_eq!(call_accepts(&c, &text), Some(true), "{syntax:?}: {text}");

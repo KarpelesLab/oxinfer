@@ -9318,6 +9318,7 @@ mod tests {
             "qwen4",
             "qwen4-mtp",
             "qwen4-loop",
+            "glimmer",
         ];
         for name in names {
             let dir = crate::testdir::path(&format!("reuse-{name}"));
@@ -9515,6 +9516,7 @@ mod tests {
             "raon" => crate::raon::tiny::write_engine_model(dir),
             "nemotron" => crate::nemotron::tests::write_engine_model(dir),
             "mistral5" | "mistral5-mtp" => drop(crate::mistral5::tiny::write_engine_model(dir).unwrap()),
+            "glimmer" => crate::glimmer::tiny::write_engine_model(dir).unwrap(),
             "mistral" => drop(crate::mistral4::tiny::write_tiny(dir, serde_json::json!({})).unwrap()),
             "qwen35" => crate::qwen::tiny::write(dir, false, false).unwrap(),
             "qwen3" | "llama" => crate::qwen::tiny::write_dense(dir, name == "llama").unwrap(),
@@ -9550,6 +9552,7 @@ mod tests {
             "deepseek4",
             "deepseek41",
             "inkling",
+            "glimmer",
         ];
         for name in names {
             let dir = crate::testdir::path(&format!("context-{name}"));
@@ -9603,7 +9606,7 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
         );
         for name in [
-            "qwen3", "llama", "qwen35", "ripple", "mistral", "kimi", "raon", "nemotron", "mistral5",
+            "qwen3", "llama", "qwen35", "ripple", "mistral", "kimi", "raon", "nemotron", "mistral5", "glimmer",
         ] {
             let dir = crate::testdir::path(&format!("reuse-send-{name}"));
             write_reuse_model(name, &dir);
@@ -9878,11 +9881,11 @@ mod tests {
     /// question after the same system prompt.
     #[test]
     fn a_reply_does_not_depend_on_the_snapshot_it_starts_from() {
-        for name in ["qwen3", "qwen35", "mistral5"] {
+        for name in ["qwen3", "qwen35", "mistral5", "glimmer"] {
             let dir = crate::testdir::path(&format!("reuse-pc-{name}"));
             match name {
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
-                "mistral5" => write_reuse_model(name, &dir),
+                "mistral5" | "glimmer" => write_reuse_model(name, &dir),
                 _ => crate::qwen::tiny::write_dense(&dir, false).unwrap(),
             }
             let cache = dir.join("cache");
@@ -9950,7 +9953,9 @@ mod tests {
     /// checkpoint beside the one of the prompt's last cut: a prompt that grew keeps as much.
     #[test]
     fn a_raw_prompt_that_grows_keeps_its_chunks() {
-        for name in ["qwen3", "llama", "qwen35", "mistral", "kimi", "raon", "nemotron", "mistral5"] {
+        for name in [
+            "qwen3", "llama", "qwen35", "mistral", "kimi", "raon", "nemotron", "mistral5", "glimmer",
+        ] {
             let dir = crate::testdir::path(&format!("reuse-raw-{name}"));
             write_reuse_model(name, &dir);
             let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron" | "mistral5");

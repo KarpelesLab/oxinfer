@@ -111,6 +111,12 @@ pub enum ToolSyntax {
     Dsml,
     /// DeepSeek V4.1: the same with tag names that start with a space (`<｜DSML｜ calls>`).
     Dsml41,
+    /// Muse Glimmer: a message to the tool, ` to=NAME<|message|><atem:function_calls>` with
+    /// an `<atem:invoke name="NAME">` of `<atem:parameter name="KEY">VALUE</atem:parameter>`
+    /// lines (strings bare, other values as JSON). A reply is messages with a header: a
+    /// document is the text of ` to=user<|message|>`, and with thinking on a reasoning
+    /// message (` to=self`) may stand before either.
+    Glimmer,
 }
 
 // ---- the vocabulary as bytes ----------------------------------------------------------------------
@@ -577,6 +583,39 @@ impl Builder<'_> {
                 s.extend(self.text("</function>\n</tool_call>"));
                 s
             }
+            ToolSyntax::Glimmer => {
+                let mut s = self.text(&format!(
+                    " to={}<|message|><atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+                    crate::tools::glimmer::esc_header(name),
+                    crate::tools::glimmer::esc_attr(name)
+                ));
+                let close = self.text("</atem:parameter>\n");
+                let member = |b: &mut Self, key: Vec<Sym>, values: Vec<Vec<Sym>>| {
+                    let mut m = b.text("<atem:parameter name=\"");
+                    m.extend(key);
+                    m.extend(b.text("\">"));
+                    m.push(Sym::Rule(b.g.rule(values)));
+                    m.extend(close.clone());
+                    m
+                };
+                match self.parameters(tool)? {
+                    Some(params) => {
+                        for (k, mut values, json, required) in params {
+                            values.extend(json);
+                            let key = self.g.lit(crate::tools::glimmer::esc_attr(&k).as_bytes());
+                            let m = member(self, key, values);
+                            s.extend(if required { m } else { vec![self.g.opt(m)] });
+                        }
+                    }
+                    None => {
+                        let (key, bare) = (self.name(), self.bare());
+                        let m = member(self, key, vec![vec![Sym::Rule(bare)]]);
+                        s.extend(self.g.repeat(m, 0, None));
+                    }
+                }
+                s.extend(self.text("</atem:invoke>\n</atem:function_calls>"));
+                s
+            }
             ToolSyntax::Dsml | ToolSyntax::Dsml41 => {
                 const D: &str = "｜DSML｜";
                 let (tc, inv, par) = if syntax == ToolSyntax::Dsml41 {
@@ -634,6 +673,20 @@ pub fn compile(
     tools: &[ToolSpec],
     syntax: Option<ToolSyntax>,
 ) -> Result<Option<Compiled>> {
+    compile_with(vocab, format, choice, tools, syntax, false)
+}
+
+/// [`compile`]; `reasoning`: for a syntax whose reasoning is a message of the reply
+/// ([`ToolSyntax::Glimmer`]), one may stand before the document or the call (the turn's
+/// thinking mode is on).
+pub fn compile_with(
+    vocab: &Arc<Vocab>,
+    format: &ResponseFormat,
+    choice: &ToolChoice,
+    tools: &[ToolSpec],
+    syntax: Option<ToolSyntax>,
+    reasoning: bool,
+) -> Result<Option<Compiled>> {
     let forced = *choice != ToolChoice::Auto;
     let mut b = Builder {
         g: Grammar::new(),
@@ -642,14 +695,19 @@ pub fn compile(
         bare: None,
     };
     let mut alts = Vec::new();
+    let addressed = syntax == Some(ToolSyntax::Glimmer);
     if !forced {
-        alts.push(vec![Sym::Rule(match format {
+        let doc = Sym::Rule(match format {
             ResponseFormat::Text => return Ok(None),
             ResponseFormat::JsonObject => schema::json_object(&mut b.g, &mut b.prims),
             ResponseFormat::JsonSchema(s) => {
                 schema::compile(&mut b.g, &mut b.prims, s, &Dialect::Json).context("response_format schema")?
             }
-        })]);
+        });
+        // (Muse Glimmer: the document is the text of a message to the user.)
+        let mut alt = if addressed { b.text(" to=user<|message|>") } else { Vec::new() };
+        alt.push(doc);
+        alts.push(alt);
     }
     let callable: Vec<&ToolSpec> = match choice {
         ToolChoice::Function(name) => {
@@ -685,7 +743,21 @@ pub fn compile(
             }
         }
     }
-    let root = b.g.rule(alts);
+    let mut root = b.g.rule(alts);
+    if addressed && reasoning {
+        // A reasoning message may come first: any text, then the next message's start.
+        let any = b.g.new_rule();
+        let chars = Compiler::new(&mut b.g, &mut b.prims, &NO_SCHEMA, &Dialect::Json).char_then(b"", true, Sym::Rule(any));
+        b.g.add_alt(any, Vec::new());
+        for a in chars {
+            b.g.add_alt(any, a);
+        }
+        let mut think = b.text(" to=self<|message|>");
+        think.push(Sym::Rule(any));
+        think.extend(b.text("<|eom|><|start|>assistant"));
+        think.push(Sym::Rule(root));
+        root = b.g.rule(vec![vec![Sym::Rule(root)], think]);
+    }
     let nl = b.g.byte(b'\n');
     let mut after = b.g.repeat(vec![nl], 0, Some(2));
     after.push(Sym::Rule(root));
@@ -853,15 +925,16 @@ impl Cache {
             bail!("response_format and tool_choice are not supported for this model's chat format");
         }
         let syntax = fmt.tool_syntax();
+        let reasoning = think && syntax == Some(ToolSyntax::Glimmer);
         let key = format!(
-            "{format:?}|{choice:?}|{syntax:?}|{}",
+            "{format:?}|{choice:?}|{syntax:?}|{reasoning}|{}",
             serde_json::to_string(tools).unwrap_or_default()
         );
         let compiled = match self.compiled.iter().find(|c| c.0 == key) {
             Some(c) => c.1.clone(),
             None => {
                 let vocab = self.vocab(tok);
-                let Some(c) = compile(&vocab, format, choice, tools, syntax)? else {
+                let Some(c) = compile_with(&vocab, format, choice, tools, syntax, reasoning)? else {
                     return Ok(None);
                 };
                 let c = Arc::new(c);
