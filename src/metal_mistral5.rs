@@ -243,7 +243,7 @@ impl Builder {
     /// residency set. None: a matrix the kernels do not take (a LoRA on it, a folded or
     /// streamed weight, a format without a kernel or without the exact kernels of several
     /// rows).
-    pub(crate) fn mat(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Option<Mv> {
+    pub(crate) fn mat(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Option<Box<Mv>> {
         if lin.active_lora().is_some() || lin.is_transient() || lin.fold.is_some() {
             return None;
         }
@@ -260,13 +260,13 @@ impl Builder {
         }
         let (nr, ks) = mv_variant(mw.fmt, n_in);
         let k = self.be.mvk_pipes(mw.fmt, n_out, n_in, ks, RMAX, false)?;
-        Some(Mv {
+        Some(Box::new(Mv {
             w: mw,
             pipe: self.be.mv_pipe(mw.fmt, nr, ks)?,
             nr,
             ks,
             k,
-        })
+        }))
     }
 
     /// Host memory the device reads in place for as long as the engine lives (the caller keeps
@@ -450,21 +450,22 @@ impl Engine {
             };
             let end = steps[at..].iter().position(stops).map_or(steps.len(), |p| at + p);
             let seg = &steps[at..end];
-            let mut island = fork.map(|id| {
-                let arena = &arena;
-                let host = &mut *host;
-                move || host(id, arena)
-            });
-            let ok = if seg.iter().all(|s| matches!(s.op, Op::Cut(_) | Op::Join)) {
-                if let Some(f) = island.as_mut() {
-                    f();
+            let ok = {
+                let mut island = fork.map(|id| {
+                    let arena = &arena;
+                    let host = &mut *host;
+                    move || host(id, arena)
+                });
+                if seg.iter().all(|s| matches!(s.op, Op::Cut(_) | Op::Join)) {
+                    if let Some(f) = island.as_mut() {
+                        f();
+                    }
+                    true
+                } else {
+                    // (The island once, beside the first attempt.)
+                    self.segment(seg, rows, island.as_mut().map(|f| f as &mut dyn FnMut())) || self.segment(seg, rows, None)
                 }
-                true
-            } else {
-                // (The island once, beside the first attempt.)
-                self.segment(seg, rows, island.as_mut().map(|f| f as &mut dyn FnMut())) || self.segment(seg, rows, None)
             };
-            drop(island);
             if !ok {
                 crate::gpu::pass_lost(
                     "a part of a Mistral 5 step failed a second time when run again (the recurrent states and the caches hold \
