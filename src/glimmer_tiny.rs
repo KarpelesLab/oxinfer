@@ -119,6 +119,9 @@ enum Data {
     F16(Vec<f32>),
     U8(Vec<u8>),
     I8(Vec<i8>),
+    F32(Vec<f32>),
+    /// FP8 E4M3 bytes.
+    F8(Vec<u8>),
 }
 
 type Tensors = Vec<(String, Vec<usize>, Data)>;
@@ -135,6 +138,8 @@ fn save(path: &Path, tensors: Tensors, meta: Option<Value>) -> Result<()> {
             Data::F16(x) => ("F16", x.iter().flat_map(|&x| half::f16::from_f32(x).to_le_bytes()).collect()),
             Data::U8(x) => ("U8", x),
             Data::I8(x) => ("I8", x.into_iter().map(|v| v as u8).collect()),
+            Data::F32(x) => ("F32", x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+            Data::F8(x) => ("F8_E4M3", x),
         };
         anyhow::ensure!(
             bytes.len() % shape.iter().product::<usize>().max(1) == 0,
@@ -357,6 +362,81 @@ pub fn write_tiny_int4(dir: &Path, config: &Value, group: usize, vgroup: usize) 
         let off = if vision { "weight_min" } else { "weight_offset" };
         ts.push((format!("{base}.{off}"), vec![rows, ng], Data::F16(offs)));
         deq.push((name, shape, d));
+    }
+    save(&dir.join("model.safetensors"), ts, None)?;
+    Ok(deq)
+}
+
+/// One matrix in NVFP4 as ModelOpt stores it: the E2M1 codes two a byte (the even column in
+/// the low nibble), an E4M3 scale per 16 weights of a row, and the tensor's factor
+/// `max / 2688`; a weight is `code * scale * factor`. Returns them with the values they stand
+/// for.
+pub fn nvfp4(x: &[f32]) -> (Vec<u8>, Vec<u8>, f32, Vec<f32>) {
+    const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let amax = x.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-12);
+    let factor = amax / 2688.0;
+    let (mut codes, mut scales, mut values) = (Vec::with_capacity(x.len()), Vec::new(), Vec::with_capacity(x.len()));
+    for blk in x.chunks(16) {
+        let max = blk.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let byte = crate::glimmer::e4m3_byte((max / 6.0 / factor).clamp(2f32.powi(-9), 448.0));
+        let s = crate::ggml::e4m3_to_f32(byte) * factor;
+        scales.push(byte);
+        for &v in blk {
+            let a = (v / s).abs();
+            let code = E2M1
+                .iter()
+                .enumerate()
+                .min_by(|p, q| (p.1 - a).abs().total_cmp(&(q.1 - a).abs()))
+                .map_or(0, |(i, _)| i);
+            codes.push(code as u8 | if v < 0.0 { 8 } else { 0 });
+            values.push((E2M1[code] * crate::ggml::e4m3_to_f32(byte) * factor).copysign(v));
+        }
+    }
+    (pack_nibbles(&codes), scales, factor, values)
+}
+
+/// Writes the checkpoint of `config` into `dir` in the layout of the NVFP4 release (ModelOpt's:
+/// `quantization_config.quant_method: modelopt`): the decoder's matrices, embedding and head
+/// as `weight` (packed E2M1 codes), `weight_scale` (E4M3, one per 16 weights) and
+/// `weight_scale_2` (the tensor's factor), the MLP's projections with the scale of their
+/// quantized activations (`input_scale`: [`crate::glimmer::nvfp4_act`]); everything else in
+/// bf16. Returns the tensors the codes stand for.
+pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<usize>, Vec<f32>)>> {
+    let mut config = config.clone();
+    config["quantization_config"] = json!({
+        "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "kv_cache_quant_algo": null,
+        "producer": {"name": "modelopt", "version": "0.39.0"},
+    });
+    write_side_files(dir, &config)?;
+    let mut ts: Tensors = Vec::new();
+    let mut deq = Vec::new();
+    for (name, shape, x) in tensors(&config) {
+        let text = name.starts_with("model.language_model.") || name == "lm_head.weight";
+        let base = name.trim_end_matches(".weight").to_string();
+        if shape.len() != 2 || !text {
+            deq.push((
+                name.clone(),
+                shape.clone(),
+                x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect(),
+            ));
+            ts.push((name, shape, Data::F(x)));
+            continue;
+        }
+        let (rows, cols) = (shape[0], shape[1]);
+        anyhow::ensure!(cols % 16 == 0, "{name}: {cols} columns in blocks of 16");
+        let (codes, scales, factor, values) = nvfp4(&x);
+        let mlp = base.contains(".mlp.");
+        ts.push((name.clone(), vec![rows, cols / 2], Data::U8(codes)));
+        ts.push((format!("{base}.weight_scale"), vec![rows, cols / 16], Data::F8(scales)));
+        // (The release has a scalar for the MLP's and one value for the others.)
+        let one = if mlp { vec![] } else { vec![1] };
+        ts.push((format!("{base}.weight_scale_2"), one, Data::F32(vec![factor])));
+        if mlp {
+            // A scale that saturates a few of the largest activations, as a calibrated one does.
+            let s = if base.ends_with("down_proj") { 0.004 } else { 0.0015 };
+            ts.push((format!("{base}.input_scale"), vec![], Data::F32(vec![s])));
+        }
+        deq.push((name, shape, values));
     }
     save(&dir.join("model.safetensors"), ts, None)?;
     Ok(deq)

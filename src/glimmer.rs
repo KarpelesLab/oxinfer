@@ -228,3 +228,106 @@ pub fn packed_q4(files: &crate::safetensors::ModelFiles, full: &str, n_out: usiz
     let (s, o) = (words(files.bytes(&sn)?), words(files.bytes(&on)?));
     Ok(Some(crate::quant::from_packed_q4(files.bytes(&pn)?, &s, &o, n_out, n_in, group)))
 }
+
+/// The byte of the E4M3 value nearest to `x` (ties to the even mantissa), for `x` from 0 to 448.
+pub fn e4m3_byte(x: f32) -> u8 {
+    // (The positive values are in the order of their bytes; 0x7f is NaN.)
+    let v = crate::ggml::e4m3_to_f32;
+    let (mut lo, mut hi) = (0u8, 0x7eu8);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if v(mid) <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0x7e {
+        return lo;
+    }
+    let (below, above) = (x - v(lo), v(lo + 1) - x);
+    if above < below || (above == below && lo & 1 == 1) {
+        lo + 1
+    } else {
+        lo
+    }
+}
+
+/// The magnitudes of the E2M1 codes.
+const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+/// Rows of `n` activations (`n` a multiple of 16) replaced by what an NVFP4 kernel reads of
+/// them, as the NVFP4 release's MLPs take their inputs (ModelOpt's `input_scale`, here
+/// `act_scale`; ExecuTorch's `nvfp4_folded_activation_reference` with a static scale): the
+/// values rounded to bf16, then per 16 of them a block scale
+/// `e4m3(min((max * (1/6)) * gs, 448))` with `gs = 1 / act_scale`, each value the E2M1 code
+/// nearest to `x * (gs / scale)` (ties to the even code, at most 6) times `scale / gs`, and
+/// the result rounded to bf16.
+pub fn nvfp4_act(x: &mut [f32], n: usize, act_scale: f32) {
+    debug_assert!(n.is_multiple_of(16));
+    let bf16 = |v: f32| half::bf16::from_f32(v).to_f32();
+    let gs = 1.0f32 / act_scale;
+    let sixth = 1.0f32 / 6.0;
+    let body = |_: usize, row: &mut [f32]| {
+        for blk in row.chunks_mut(16) {
+            let mut max = 0f32;
+            for v in blk.iter_mut() {
+                *v = if v.is_nan() { 0.0 } else { bf16(*v) };
+                max = max.max(v.abs());
+            }
+            let sf = crate::ggml::e4m3_to_f32(e4m3_byte(((max * sixth) * gs).clamp(0.0, 448.0)));
+            if sf == 0.0 {
+                blk.fill(0.0);
+                continue;
+            }
+            let (mul, back) = (gs / sf, sf / gs);
+            for v in blk.iter_mut() {
+                let a = (*v * mul).abs();
+                // (Round to the nearest code, a tie to the one with an even mantissa.)
+                let code = (a > 0.25) as usize
+                    + (a >= 0.75) as usize
+                    + (a > 1.25) as usize
+                    + (a >= 1.75) as usize
+                    + (a > 2.5) as usize
+                    + (a >= 3.5) as usize
+                    + (a > 5.0) as usize;
+                *v = bf16((E2M1[code] * back).copysign(*v));
+            }
+        }
+    };
+    crate::kernels::for_chunks(x, n, x.len() > 4 * n, body);
+}
+
+/// The activation scales of the MLP of the layer named `lp` (`model.language_model.layers.N.`)
+/// in the NVFP4 release ([`nvfp4_act`]): of the gate and up projections' input (one scale: the
+/// release's kernels fuse the two) and of the down projection's. None without them.
+pub fn act_scales(files: &crate::safetensors::ModelFiles, lp: &str, h: usize, inter: usize) -> Result<Option<(f32, f32)>> {
+    let get = |name: &str| -> Result<Option<f32>> {
+        let full = format!("{lp}mlp.{name}.input_scale");
+        if !files.has(&full) {
+            return Ok(None);
+        }
+        let v = files.f32(&full)?;
+        match v.first() {
+            Some(&s) if v.len() == 1 && s.is_finite() && s >= f32::MIN_POSITIVE => Ok(Some(s)),
+            _ => bail!("{full}: not one positive scale"),
+        }
+    };
+    // `OXINFER_GLIMMER_ACT=bf16`: the MLPs read their inputs as they are (weights alone in NVFP4).
+    if std::env::var("OXINFER_GLIMMER_ACT").is_ok_and(|v| v == "bf16") {
+        return Ok(None);
+    }
+    match (get("gate_proj")?, get("up_proj")?, get("down_proj")?) {
+        (None, None, None) => Ok(None),
+        (Some(g), Some(u), Some(d)) => {
+            if g != u {
+                bail!("{lp}mlp: the gate and up projections have different activation scales ({g}, {u})");
+            }
+            if !h.is_multiple_of(16) || !inter.is_multiple_of(16) {
+                bail!("{lp}mlp: NVFP4 activations of {h} and {inter} values are not whole blocks of 16");
+            }
+            Ok(Some((g, d)))
+        }
+        _ => bail!("{lp}mlp: activation scales on some of its projections only"),
+    }
+}

@@ -56,6 +56,56 @@ def bf16_round(a):
     return u.astype(np.uint32).view(np.float32)
 
 
+def e4m3_table():
+    """The 256 values of an FP8 E4M3 byte (sign, 4 exponent bits biased by 7, 3 mantissa bits)."""
+    t = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        e, m = (b >> 3) & 15, b & 7
+        v = (m / 8.0) * 2.0**-6 if e == 0 else (1.0 + m / 8.0) * 2.0 ** (e - 7)
+        t[b] = -v if b & 0x80 else v
+    return t
+
+
+E4M3 = e4m3_table()
+# The positive E4M3 values in the order of their bytes (0x7f is NaN in `e4m3fn`).
+E4M3_POS = E4M3[:0x7F].astype(np.float32)
+E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
+
+
+def e4m3_round(x):
+    """float32 values from 0 to 448 rounded to the nearest E4M3 value (ties to the even
+    mantissa), as float32."""
+    x = np.asarray(x, dtype=np.float32)
+    lo = np.clip(np.searchsorted(E4M3_POS, x, side="right") - 1, 0, 0x7E)
+    hi = np.minimum(lo + 1, 0x7E)
+    below, above = x - E4M3_POS[lo], E4M3_POS[hi] - x
+    up = (hi > lo) & ((above < below) | ((above == below) & (lo % 2 == 1)))
+    return E4M3_POS[np.where(up, hi, lo)]
+
+
+def nvfp4_act(x, act_scale):
+    """The activations an NVFP4 kernel reads (rows of a multiple of 16 values), as the NVFP4
+    release's MLPs take their inputs with ModelOpt's static `input_scale`: ExecuTorch's
+    `nvfp4_folded_activation_reference`. The values rounded to bfloat16; per 16 a block scale
+    `e4m3(min((max * float32(1/6)) * gs, 448))` with `gs = 1 / act_scale`; each value the E2M1
+    code nearest to `x * (gs / scale)` (ties to the even code, at most 6) times `scale / gs`;
+    the result rounded to bfloat16. All in float32, as the definition is."""
+    f32 = np.float32
+    x = bf16_round(np.nan_to_num(np.asarray(x, dtype=np.float64).astype(f32), nan=0.0))
+    m, k = x.shape
+    b = x.reshape(m, k // 16, 16)
+    gs = f32(1.0) / f32(act_scale)
+    sf = e4m3_round(np.clip((np.abs(b).max(2) * f32(1.0 / 6.0)) * gs, 0, 448).astype(f32))
+    nz = sf != 0
+    mul = (gs / np.where(nz, sf, f32(1.0))).astype(f32)
+    a = np.abs(b * mul[:, :, None]).astype(f32)
+    code = (a > 0.25).astype(int) + (a >= 0.75) + (a > 1.25) + (a >= 1.75) + (a > 2.5) + (a >= 3.5) + (a > 5.0)
+    back = (sf / gs).astype(f32)
+    out = np.copysign(E2M1[code] * back[:, :, None], b).astype(f32)
+    out = np.where(nz[:, :, None], out, f32(0.0))
+    return bf16_round(out.reshape(m, k)).astype(F)
+
+
 class Files:
     def __init__(self, d):
         self.t = {}
@@ -84,7 +134,8 @@ class Files:
             a = np.frombuffer(mm, dtype="<f4", count=count, offset=off)
         elif dtype == "F16":
             a = np.frombuffer(mm, dtype="<f2", count=count, offset=off).astype(np.float32)
-        elif dtype == "U8":
+        elif dtype in ("U8", "F8_E4M3"):
+            # (FP8 as its bytes: `lin` decodes them.)
             a = np.frombuffer(mm, dtype=np.uint8, count=count, offset=off)
         elif dtype == "I8":
             a = np.frombuffer(mm, dtype=np.int8, count=count, offset=off)
@@ -102,9 +153,20 @@ class Files:
         q = np.stack([p & 0xF, p >> 4], axis=-1).reshape(p.shape[0], -1)
         return q.astype(np.float32)
 
-    # A matrix [out, in] (or the rows `rows` of it): floats, or the INT4 release's packed forms.
+    # A matrix [out, in] (or the rows `rows` of it): floats, the INT4 release's packed forms, or
+    # the NVFP4 release's (ModelOpt): `weight` two E2M1 codes a byte (the even column in the low
+    # nibble; a code is a sign bit and three bits of magnitude), `weight_scale` an E4M3 scale
+    # per 16 weights of a row and `weight_scale_2` one float32 factor; a weight is the product
+    # of the three.
     def lin(self, n, rows=None):
         cut = (lambda a: a) if rows is None else (lambda a: a[rows])
+        if self.has(n) and self.has(n + "_scale_2"):
+            p = cut(self.raw(n))
+            q = np.stack([p & 0xF, p >> 4], axis=-1).reshape(p.shape[0], -1)
+            v = np.where(q & 8, -E2M1[q & 7], E2M1[q & 7]).astype(F)
+            s = E4M3[cut(self.raw(n + "_scale"))].astype(F)
+            g = float(self.raw(n + "_scale_2").reshape(-1)[0])
+            return v * np.repeat(s, 16, axis=1) * g
         if self.has(n):
             w = cut(self.raw(n))
             if self.t[n][2] == "I8":
@@ -211,7 +273,16 @@ class Model:
         o = o @ f.lin(p + "self_attn.o_proj.weight").T
         x = x + rms(o, self.post_eps) * (1.0 + f.get(p + "post_attention_layernorm.weight"))
         m = rms(x, self.eps) * (1.0 + f.get(p + "pre_feedforward_layernorm.weight"))
+        # The NVFP4 release's MLPs read their inputs quantized (`input_scale`).
+        act = f.has(p + "mlp.gate_proj.input_scale") and not os.environ.get("REF_GLIMMER_BF16_ACT")
+        scale = lambda n: float(f.raw(p + "mlp." + n + ".input_scale").reshape(-1)[0])
+        if act:
+            if scale("gate_proj") != scale("up_proj"):
+                raise SystemExit(p + "mlp: gate and up projections with different activation scales")
+            m = nvfp4_act(m, scale("gate_proj"))
         m = silu(m @ f.lin(p + "mlp.gate_proj.weight").T) * (m @ f.lin(p + "mlp.up_proj.weight").T)
+        if act:
+            m = nvfp4_act(m, scale("down_proj"))
         m = m @ f.lin(p + "mlp.down_proj.weight").T
         return x + rms(m, self.post_eps) * (1.0 + f.get(p + "post_feedforward_layernorm.weight"))
 
@@ -373,4 +444,5 @@ def main():
     print("top5 last", np.argsort(-logits[-1])[:5], np.sort(logits[-1])[::-1][:5])
 
 
-main()
+if __name__ == "__main__":
+    main()

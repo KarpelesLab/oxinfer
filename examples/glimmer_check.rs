@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! glimmer_check MODEL REF.safetensors [--chunk N] [--cpu] [--mmap] [--quant bf16|q8|q4]
-//! glimmer_check --write-tiny DIR [--gguf FILE] [--int4 DIR]
+//! glimmer_check --write-tiny DIR [--gguf FILE] [--int4 DIR] [--nvfp4 DIR]
 //! glimmer_check --tokenize MODEL FILE
 //! glimmer_check --chat MODEL CASES.jsonl
 //! ```
@@ -14,8 +14,8 @@
 //! tokens, default the whole prompt) and for the token-by-token decode, the largest logit
 //! difference, the mean KL divergence and the agreement of the top token. `--write-tiny` writes
 //! the tiny random checkpoint of `oxinfer::glimmer::tiny` (the release's layout, which the
-//! reference script reads too), `--gguf` its decoder as a `muse-glimmer` GGUF file and `--int4`
-//! the same model in the INT4 release's packed layout. `--tokenize` prints the ids of each line
+//! reference script reads too), `--gguf` its decoder as a `muse-glimmer` GGUF file, `--int4`
+//! the same model in the INT4 release's packed layout and `--nvfp4` in the NVFP4 release's. `--tokenize` prints the ids of each line
 //! of FILE (a JSON string each), as literal text. `--chat` renders each conversation of
 //! CASES.jsonl (as `tools/ref_glimmer_chat.py` writes them, with the release's template's text
 //! and the release's tokenizer's ids) and compares the text and the ids.
@@ -103,6 +103,11 @@ fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--int4" => {
                 let d = args.next().context("--int4 DIR")?;
                 tiny::write_tiny_int4(Path::new(&d), &config, 32, 32)?;
+                eprintln!("[wrote {d}]");
+            }
+            "--nvfp4" => {
+                let d = args.next().context("--nvfp4 DIR")?;
+                tiny::write_tiny_nvfp4(Path::new(&d), &config)?;
                 eprintln!("[wrote {d}]");
             }
             other => anyhow::bail!("unknown argument {other}"),

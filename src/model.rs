@@ -1626,6 +1626,10 @@ pub struct Layer<'a> {
     down: Lin<'a>,
     /// Muse Glimmer: the gate of the attended values, `[heads * head_dim, hidden]`.
     attn_gate: Option<Lin<'a>>,
+    /// Muse Glimmer's NVFP4 release: the scales of the MLP's quantized activations (ModelOpt's
+    /// `input_scale`), of the input of the gate and up projections and of the down
+    /// projection's ([`crate::glimmer::nvfp4_act`]).
+    pub act_scale: Option<(f32, f32)>,
     ple: Option<PleLayer<'a>>,
     moe: Option<GemmaMoe<'a>>,
     layer_scalar: f32,
@@ -2415,6 +2419,11 @@ impl<'a> Model<'a> {
                 } else {
                     None
                 },
+                act_scale: if cfg.glimmer {
+                    crate::glimmer::act_scales(files, &format!("{prefix}{lp}"), h, inter)?
+                } else {
+                    None
+                },
                 ple: ple_l,
                 moe,
                 layer_scalar,
@@ -2440,7 +2449,15 @@ impl<'a> Model<'a> {
             inv_freq_full = base.iter().zip(&ff).map(|(b, f)| if *f > 1e6 { 0.0 } else { b / f }).collect();
         }
 
-        let (act_planes, prompt_gemm) = (default_act_planes(&cfg), default_prompt_gemm(&cfg));
+        let (mut act_planes, mut prompt_gemm) = (default_act_planes(&cfg), default_prompt_gemm(&cfg));
+        // MLPs that read quantized activations (Muse Glimmer's NVFP4 release) turn a rounding
+        // of a product into another code of the next quantizer: the decode kernels' products
+        // in three planes, which are the float products' to the last bits.
+        if act_planes.is_none() && layers.iter().any(|l| l.act_scale.is_some()) {
+            act_planes = Some((crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES));
+            // (The prompt's products likewise: as for routed experts.)
+            prompt_gemm = prompt_gemm.or_else(|| Some(crate::kernels::routed_prompt_gemm()));
+        }
         Ok(Self {
             cfg,
             quant,
@@ -3061,7 +3078,14 @@ impl<'a> Model<'a> {
         let inter = layer.inter;
         let mut d = o; // reuse buffer [t, h]
         // Decoding on the CPU: projections, activation and quantization in one region.
-        let dense_q = hook.is_none() && layer.down.active_lora().is_none() && cpu_decode_kernels(&layer.down, h, inter, t);
+        // (NVFP4 activations: the MLP reads its inputs as the release's kernels do.)
+        if let Some((s, _)) = layer.act_scale {
+            crate::glimmer::nvfp4_act(&mut hn, h, s);
+        }
+        let dense_q = hook.is_none()
+            && layer.act_scale.is_none()
+            && layer.down.active_lora().is_none()
+            && cpu_decode_kernels(&layer.down, h, inter, t);
         let gelu = if cfg.glimmer {
             crate::moe::Act::Silu
         } else {
@@ -3122,6 +3146,9 @@ impl<'a> Model<'a> {
             }
             if let Some(k) = &hook {
                 k.apply(Target::Mlp, &mut g, inter);
+            }
+            if let Some((_, s)) = layer.act_scale {
+                crate::glimmer::nvfp4_act(&mut g, inter, s);
             }
             linear(&layer.down, h, inter, &g, t, &mut d);
         }
