@@ -334,6 +334,123 @@ fn deepseek41_gguf_with_mmproj_takes_an_image() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Muse Glimmer reads an attachment and decodes with a draft in the engine's loop only, which
+/// the command line took with the prompt cache alone: `--prompt-cache none` gave "not supported
+/// ... without the prompt cache". The cache was never needed for either: with
+/// `--prompt-cache none` the run takes the engine's loop without one, and its prompt and reply
+/// are the tokens of the run with a cache. A raw prompt (`--raw`), in the plain loop and in the
+/// engine's, prints the text of what the model writes (a reply is messages with a header each,
+/// and the text after a raw prompt was read as a header that never ended: nothing was printed).
+#[test]
+fn glimmer_image_and_draft_without_the_prompt_cache() {
+    use oxinfer::glimmer::tiny;
+    let dir = temp("glimmer-no-cache");
+    let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}));
+    tiny::write_tiny(&dir.join("ckpt"), &config).unwrap();
+    tiny::write_tiny_draft(
+        &dir.join("draft"),
+        &tiny::tiny_draft_config(tiny::TINY_VOCAB),
+        tiny::DraftForm::Bf16,
+    )
+    .unwrap();
+    // A 24 x 16 BMP (24 bits a pixel, rows of 72 bytes).
+    let mut bmp = b"BM".to_vec();
+    bmp.extend((54u32 + 72 * 16).to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend(54u32.to_le_bytes());
+    bmp.extend(40u32.to_le_bytes());
+    bmp.extend(24i32.to_le_bytes());
+    bmp.extend(16i32.to_le_bytes());
+    bmp.extend(1u16.to_le_bytes());
+    bmp.extend(24u16.to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend((72u32 * 16).to_le_bytes());
+    bmp.extend([0; 16]);
+    bmp.extend((0..72 * 16).map(|i| (i * 7 % 251) as u8));
+    fs::write(dir.join("pic.bmp"), bmp).unwrap();
+    let ask = |options: &[&str]| {
+        let mut args = vec!["--model", "ckpt", "--max-tokens", "6", "--no-system", "-p", "What is it?"];
+        args.extend_from_slice(options);
+        let (prompts, (outputs, _), log) = chat_turns_logged(&dir, &args, "");
+        assert_eq!((prompts.len(), outputs.len()), (1, 1), "{options:?}: {log}");
+        (prompts[0].clone(), outputs[0].clone(), log)
+    };
+    let plain = ask(&["--prompt-cache", "none"]);
+    let patch = tiny::SPECIAL_BASE + tiny::SPECIAL.iter().position(|s| *s == "<|patch|>").unwrap() as u32;
+    let mut cases: Vec<&[&str]> = vec![&["--draft", "draft"]];
+    if cfg!(feature = "media") {
+        cases.push(&["--image", "pic.bmp"]);
+        cases.push(&["--image", "pic.bmp", "--draft", "draft"]);
+    }
+    for case in cases {
+        let with = |cache: &str| ask(&[case, &["--prompt-cache", cache]].concat());
+        let (cached, uncached) = (with("pc"), with("none"));
+        assert_eq!(uncached.0, cached.0, "{case:?}: the prompt");
+        assert_eq!(uncached.1, cached.1, "{case:?}: the reply");
+        assert!(!uncached.2.contains("prompt cache"), "{case:?}: {}", uncached.2);
+        let soft = uncached.0.iter().filter(|&&t| t == patch).count();
+        if case.contains(&"--image") {
+            assert!(
+                soft > 0 && uncached.0.len() == plain.0.len() + soft + 2,
+                "{case:?}: {:?}",
+                uncached.0
+            );
+        } else {
+            // (The draft changes no token: the reply is the plain loop's.)
+            assert_eq!((&uncached.0, &uncached.1), (&plain.0, &plain.1), "{case:?}");
+        }
+        if case.contains(&"--draft") {
+            assert!(uncached.2.contains("speculative Dspark"), "{case:?}: {}", uncached.2);
+        }
+    }
+    assert!(!dir.join("default-cache").exists(), "a run without the cache wrote one");
+    // A mode of the plain runner does not go with them, and the message says which.
+    let log = run(
+        &dir,
+        &[
+            "--model",
+            "ckpt",
+            "--draft",
+            "draft",
+            "--print-prompt",
+            "-p",
+            "Hi",
+            "--prompt-cache",
+            "none",
+        ],
+        false,
+    );
+    assert!(log.contains("--print-prompt") && !log.contains("without the prompt cache"), "{log}");
+    // A raw prompt: the text of the tokens the model writes, in both loops.
+    let raw = |prompt: &str, cache: &str| {
+        let args = [
+            "--model",
+            "ckpt",
+            "--max-tokens",
+            "6",
+            "--raw",
+            "-p",
+            prompt,
+            "--prompt-cache",
+            cache,
+        ];
+        let (_, (outputs, text), log) = chat_turns_logged(&dir, &args, "");
+        let bytes: Vec<u8> = outputs[0].iter().filter(|&&t| t < 256).map(|&t| t as u8).collect();
+        assert!(!bytes.is_empty(), "the tiny model wrote no text: {log}");
+        (
+            String::from_utf8_lossy(&bytes).into_owned(),
+            text.trim_end_matches(['\n', '\u{1b}', '[', '0', 'm']).to_string(),
+        )
+    };
+    for prompt in ["Once upon", "<|start|>assistant to=user<|message|>Hel"] {
+        for cache in ["none", "pc"] {
+            let (wrote, printed) = raw(prompt, cache);
+            assert_eq!(printed, wrote, "{prompt:?}, prompt cache {cache}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// DeepSeek V4.1: a special token spelled in the prompt is text in a chat prompt (the bytes of
 /// `<｜User｜>` between the template's own tokens), through the plain decoding loop and through
 /// the engine (with a prompt cache) alike; a raw prompt is tokenized whole, where it is the token.

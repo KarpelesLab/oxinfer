@@ -182,6 +182,46 @@ folder's (4e-7 of 0.02 in the matrices compared), which is why it is compared wi
 reference. The INT4 device against the CPU (`oxinfer doctor`): at most 0.0073 nats;
 `OXINFER_CUDA_WRONG=1` caught at 11.2 nats.
 
+## Raw prompts
+
+`/v1/completions`, `--raw` and `Engine::complete` continue a prompt as it is given, as text or
+as token ids, without the template. A chat reply is read from inside the header the generation
+prompt opens (`<|start|>assistant`, then the model writes ` to=user<|message|>`); a raw prompt
+is read from where it ends:
+
+- in a header (after `<|start|>`, before its `<|message|>`): the model ends the header and the
+  messages after it are read as in a chat reply;
+- anywhere else (plain text, or inside a message: a reply given to continue, in its answer or
+  in its reasoning): what the model writes is text from its first token.
+
+The headers the model writes on the way (`<|start|>assistant to=self<|message|>`) and the
+tokens that end a message are markup: they are counted in `completion_tokens` and are neither
+in `text` nor in `logprobs`. Everything else is, the reasoning too (a raw continuation has one
+text; this holds for every family: a `<think>` block a Qwen model writes in a raw continuation
+has its log probabilities with its text). Nothing is shown from the header of a tool call on.
+
+Before this, every raw continuation on Muse Glimmer whose prompt did not end in a header came
+back with an empty `text` and empty `logprobs` and its tokens counted: the text was read as a
+header that never ended. It did so for a text prompt and for token ids, with and without
+`logprobs`, streamed or not (the reading of a reply is the same code on every device; `engine::tests`
+`raw_continuations_give_their_text_and_logprobs`, `tests/server.rs`
+`completions_give_text_and_logprobs_wherever_the_prompt_ends`, which also ask a tiny Gemma and
+a tiny Qwen3 the same requests: those always answered them).
+
+## Without the prompt cache
+
+Nothing of the model needs the prompt cache. On the command line `--prompt-cache none` selects
+the family's plain decoding loop, which reads text only; an image attachment and a drafter
+(`--draft`) are the engine's, so a run with either takes the engine's loop and keeps no cache
+there. Its prompt and its reply are the token ids of the run with a cache (`tests/cli.rs`
+`glimmer_image_and_draft_without_the_prompt_cache`; the command line used to refuse both with
+"not supported ... without the prompt cache", and Gemma 3 with an image the same way). What
+the engine's loop does not take is refused by name: `--raw` with an attachment, and the plain
+runner's modes (`--print-prompt`, `--dump-logits`, `--dump-mm`, `--save-quantized`,
+`--stream-trace`, `--output`) with an attachment or a drafter. A server with
+`prompt_cache=none` reads pictures and decodes with the drafter as with a cache (`tests/server.rs`
+`glimmer_images_and_drafter_without_a_prompt_cache`).
+
 ## Sessions, several requests
 
 The model is a Gemma-engine model for the session machinery, so everything there holds and is

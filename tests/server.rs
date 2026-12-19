@@ -1369,6 +1369,143 @@ fn raw_cache_across_restarts() {
     s.stop().unwrap();
 }
 
+/// `/v1/completions` on a tiny random Muse Glimmer gives the text and the log probabilities of
+/// the tokens it counts, whatever the request's shape: a prompt as text or as token ids, plain
+/// text, a chat prompt with a reply to continue (in its answer or in its reasoning), with and
+/// without `logprobs`, streamed or not. The reply of Muse Glimmer is messages with a header
+/// each, and what followed a raw prompt was read as a header that never ended: every one of
+/// these requests came back with an empty `text` and no log probability, and its
+/// `completion_tokens` counted. A tiny Gemma and a tiny Qwen3 answer the same requests the same
+/// way (they always did).
+#[test]
+fn completions_give_text_and_logprobs_wherever_the_prompt_ends() {
+    use oxinfer::glimmer::tiny;
+    let base = oxinfer::testdir::path("server-raw-text");
+    let (glimmer, gemma, qwen) = (base.join("glimmer"), base.join("gemma"), base.join("qwen"));
+    tiny::write_engine_model(&glimmer).unwrap();
+    oxinfer::cellgemma::tiny::write_tiny_sharp(&gemma, 3).unwrap();
+    oxinfer::qwen::tiny::write_dense(&qwen, false).unwrap();
+    let s = serve(&format!(
+        "model=glimmer={},device=cpu; model=gemma={},device=cpu; model=qwen={},device=cpu",
+        glimmer.display(),
+        gemma.display(),
+        qwen.display()
+    ));
+    let special = |name: &str| json!(tiny::SPECIAL_BASE as usize + tiny::SPECIAL.iter().position(|s| *s == name).unwrap());
+    let bytes = |text: &str| text.bytes().map(|b| json!(b)).collect::<Vec<Value>>();
+    // A chat prompt as the template writes it, then what the reply holds so far.
+    let reply = |to: &str, said: &str| {
+        let mut ids = vec![special("<|begin_of_text|>"), special("<|start|>")];
+        ids.extend(bytes("user"));
+        ids.push(special("<|message|>"));
+        ids.extend(bytes("Hi"));
+        ids.extend([special("<|eot|>"), special("<|start|>")]);
+        ids.extend(bytes(&format!("assistant to={to}")));
+        ids.push(special("<|message|>"));
+        ids.extend(bytes(said));
+        Value::Array(ids)
+    };
+    let fresh = [vec![special("<|begin_of_text|>")], bytes("Once upon")].concat();
+    let glimmer_prompts = [
+        ("text", json!("Once upon")),
+        ("ids", Value::Array(fresh)),
+        ("ids, an answer to continue", reply("user", "Hel")),
+        ("ids, reasoning to continue", reply("self", "Hm")),
+        (
+            "text, an answer to continue",
+            json!("<|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>Hel"),
+        ),
+    ];
+    let plain_prompts = [("text", json!("Once upon")), ("ids", Value::Array(bytes("Once upon")))];
+    let cases = [
+        ("glimmer", &glimmer_prompts[..]),
+        ("gemma", &plain_prompts[..]),
+        ("qwen", &plain_prompts[..]),
+    ];
+    for (model, prompts) in cases {
+        for (name, prompt) in prompts {
+            let ask = |logprobs: bool, stream: bool| -> (String, Vec<Value>, u64) {
+                let mut req = json!({"model": model, "prompt": prompt, "temperature": 0, "max_tokens": 6,
+                    "stream": stream, "stream_options": {"include_usage": true}});
+                if logprobs {
+                    req["logprobs"] = json!(2);
+                }
+                let (st, body) = request(s.addr(), "POST", "/v1/completions", &req.to_string());
+                assert_eq!(st, 200, "{model}, {name}: {body}");
+                let chunks = if stream { sse_events(&body) } else { vec![json_of(&body)] };
+                let of = |c: &Value, key: &str| c["choices"][0]["logprobs"][key].as_array().cloned().unwrap_or_default();
+                let text: String = chunks.iter().filter_map(|c| c["choices"][0]["text"].as_str()).collect();
+                let tokens: Vec<Value> = chunks.iter().flat_map(|c| of(c, "tokens")).collect();
+                let probs: Vec<Value> = chunks.iter().flat_map(|c| of(c, "token_logprobs")).collect();
+                assert_eq!(tokens.len(), probs.len(), "{model}, {name}");
+                assert!(
+                    probs.iter().all(|p| p.as_f64().is_some_and(|p| p <= 0.0)),
+                    "{model}, {name}: {probs:?}"
+                );
+                let counted = chunks.iter().filter_map(|c| c["usage"]["completion_tokens"].as_u64()).max();
+                (text, tokens, counted.unwrap())
+            };
+            let (text, tokens, counted) = ask(true, false);
+            let tag = format!("{model}, {name}: {text:?} {tokens:?}");
+            assert!(counted > 0, "{tag}");
+            // (The tiny models write bytes, a token each: every token counted has its entry.)
+            assert!(!text.is_empty(), "no text for {counted} tokens: {tag}");
+            assert_eq!(tokens.len() as u64, counted, "{tag}");
+            // The same text without the log probabilities, and both streamed.
+            let (plain, none, n) = ask(false, false);
+            assert_eq!((plain.as_str(), none.len(), n), (text.as_str(), 0, counted), "{tag}");
+            let (streamed, entries, n) = ask(true, true);
+            assert_eq!((streamed.as_str(), &entries, n), (text.as_str(), &tokens, counted), "{tag}");
+            let (streamed, none, n) = ask(false, true);
+            assert_eq!((streamed.as_str(), none.len(), n), (text.as_str(), 0, counted), "{tag}");
+        }
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// A server without a prompt cache (`prompt_cache=none`, as every server of these tests) reads
+/// pictures and decodes with a drafter on a tiny random Muse Glimmer: the cache is needed for
+/// neither (the command line refused both without it, for a reason of its own runner). The
+/// picture is in the prompt, and the reply with the drafter is the reply without it.
+#[cfg(feature = "media")]
+#[test]
+fn glimmer_images_and_drafter_without_a_prompt_cache() {
+    use oxinfer::glimmer::tiny;
+    let dir = oxinfer::testdir::path("server-glimmer-no-cache");
+    tiny::write_tiny(&dir, &tiny::tiny_config(tiny::TINY_VOCAB, json!({}))).unwrap();
+    let draft = dir.join("draft");
+    tiny::write_tiny_draft(&draft, &tiny::tiny_draft_config(tiny::TINY_VOCAB), tiny::DraftForm::Bf16).unwrap();
+    let s = serve(&format!(
+        "model=plain={0},device=cpu,draft=none; model=drafted={0},device=cpu,draft={1},draft_fixed=on",
+        dir.display(),
+        draft.display()
+    ));
+    let url = format!("data:image/bmp;base64,{}", b64_encode(&bmp(24, 16, 40)));
+    let chat = |model: &str, content: Value| {
+        let req = json!({"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": 6,
+            "return_token_ids": true});
+        let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+        assert_eq!(st, 200, "{model}: {body}");
+        json_of(&body)
+    };
+    let picture = || json!([{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}]);
+    let text = chat("plain", json!("What is this?"));
+    let seen = chat("plain", picture());
+    assert!(
+        seen["usage"]["prompt_tokens"].as_u64() > text["usage"]["prompt_tokens"].as_u64(),
+        "the picture is in the prompt: {seen} {text}"
+    );
+    assert_eq!(seen["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    for (content, want) in [(json!("What is this?"), &text), (picture(), &seen)] {
+        let got = chat("drafted", content);
+        assert_eq!(got["choices"][0], want["choices"][0], "the reply with the drafter");
+        assert_eq!(got["usage"]["prompt_tokens"], want["usage"]["prompt_tokens"]);
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A thinking conversation on a tiny random Inkling-2-Mini: each request extends the previous
 /// one with the reply as returned (its `reasoning_content` too, which the re-rendered
 /// conversation leaves out, so the reply's tokens differ from those in the cache). The second

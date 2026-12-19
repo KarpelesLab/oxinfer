@@ -1721,6 +1721,9 @@ fn generate_reply<M: oxinfer::dspark::Target>(
     fed: &[u32],
 ) -> (Vec<u32>, usize, f64, Said) {
     let mut printer = Printer::new(fmt, think, tok);
+    if RAW.load(std::sync::atomic::Ordering::Relaxed) {
+        printer.stream = TextStream::continuing(fmt, tok, fed);
+    }
     ngram_begin(sampler, fed);
     let stream = STREAM.lock().unwrap().clone();
     let trace = TRACE.load(std::sync::atomic::Ordering::Relaxed);
@@ -2682,6 +2685,7 @@ fn run_decide(args: &Args) -> Result<()> {
 fn run(mut args: Args) -> Result<()> {
     *LOOKUP.lock().unwrap() = make_lookup(&args, &[], DraftSource::Lookup);
     *NGRAM.lock().unwrap() = (args.no_repeat_ngram, Vec::new());
+    RAW.store(args.raw, std::sync::atomic::Ordering::Relaxed);
     // ANEMLL models (meta.yaml + compiled Core ML parts) run on Core ML, not on our kernels.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     if anemll_cli::detect(&args.model) {
@@ -2880,8 +2884,13 @@ fn run(mut args: Args) -> Result<()> {
     }
     // Only ordinary generation on snapshot-capable families takes the automatic cache
     // path. Diagnostics, specialized commands and explicit opt-outs keep their own runners.
+    // Gemma 3 and Muse Glimmer read attachments and decode with a draft in the engine only
+    // (their own runner is the plain text loop): those runs take the engine's path with
+    // `--prompt-cache none` too, which then keeps no cache (`run_session` passes the option on).
+    let engine_only = (model_type.starts_with("gemma3") || oxinfer::glimmer::is_model_type(&model_type))
+        && (args.draft.is_some() || !mm_request(&args).is_empty());
     let generate = |args: Args, uncached: fn(Args) -> Result<()>| {
-        if args.prompt_cache.is_none() && validate_session(&args).is_ok() {
+        if (args.prompt_cache.is_none() || engine_only) && validate_session(&args).is_ok() {
             run_session(&args)
         } else {
             uncached(args)
@@ -4812,6 +4821,10 @@ fn load_dspark<'a>(
 
 static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The run continues its prompt as it is (`--raw`): a reply is read from where the prompt ends
+/// ([`TextStream::continuing`]), not from a chat template's generation prompt.
+static RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The prompt-lookup drafter of plain decoding (`--lookup`), whose context is the session's
 /// tokens.
 static LOOKUP: std::sync::Mutex<Option<oxinfer::lookup::Lookup>> = std::sync::Mutex::new(None);
@@ -5769,8 +5782,12 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
     let tok = load_tokenizer(&args.model)?;
     if model.cfg.gemma3 || model.cfg.glimmer {
         if args.draft.is_some() || !mm_request(args).is_empty() {
+            // (With or without the prompt cache these run in the engine, `run`'s `engine_only`:
+            // what comes here is a mode the engine's path does not take.)
             bail!(
-                "speculative decoding and attachments are not supported for {} without the prompt cache (remove --prompt-cache none)",
+                "speculative decoding (--draft) and attachments are not supported for {} together with a mode of the plain runner \
+                 (--raw, --print-prompt, --dump-logits, --dump-mm, --save-quantized, --stream-trace, --output, --capture-activations, \
+                 --make-direction): remove that option, or the draft and the attachments",
                 if model.cfg.glimmer { "Muse Glimmer" } else { "Gemma 3" }
             );
         }
