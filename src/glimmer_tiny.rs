@@ -442,6 +442,138 @@ pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<u
     Ok(deq)
 }
 
+/// How a tiny drafter's matrices are stored ([`write_tiny_draft`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftForm {
+    Bf16,
+    /// The INT4 drafter's packed codes (groups of 32 here).
+    Int4,
+    /// The NVFP4 drafter's (ModelOpt, weights only).
+    Nvfp4,
+}
+
+/// The config of the tiny DFlash-2 drafter of the tiny model ([`tiny_config`]): two layers of
+/// its width, blocks of 4, the streams entering layers 2 and 5.
+pub fn tiny_draft_config(vocab: usize) -> Value {
+    json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 64, "intermediate_size": 128,
+        "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "rms_norm_eps": 1e-5,
+        "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "vocab_size": vocab,
+        "hidden_act": "silu", "attention_bias": false, "tie_word_embeddings": false, "is_causal": false,
+        "num_target_layers": 6, "bos_token_id": id("<|begin_of_text|>"),
+        "eos_token_id": [id("<|end_of_text|>"), id("<|eot|>")],
+        "dflash_config": {
+            "block_size": 4, "mask_token_id": id("<|reserved_special_token_1818|>"), "target_layer_ids": [1, 4],
+            "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 8, "selector_top_k": 4,
+        },
+        "dtype": "bfloat16", "sliding_window": WINDOW, "use_sliding_window": true,
+        "layer_types": ["sliding_attention", "sliding_attention"], "use_cache": false,
+    })
+}
+
+/// Writes a tiny DFlash-2 drafter ([`tiny_draft_config`]) into `dir` as the release's
+/// `-assistant` repositories store theirs (`form`): `config.json` and `model.safetensors`,
+/// the projections of the context, of the attention and of the MLP in `form`, everything
+/// else (norms, convolutions, the selector) in bf16.
+pub fn write_tiny_draft(dir: &Path, config: &Value, form: DraftForm) -> Result<()> {
+    let n = |k: &str| config[k].as_u64().unwrap() as usize;
+    let d = &config["dflash_config"];
+    let dn = |k: &str| d[k].as_u64().unwrap() as usize;
+    let (h, v, inter) = (n("hidden_size"), n("vocab_size"), n("intermediate_size"));
+    let (q, kv) = (n("num_attention_heads") * n("head_dim"), n("num_key_value_heads") * n("head_dim"));
+    let (taps, groups, rank) = (dn("conv_kernel_size"), h / dn("conv_group_size"), dn("selector_rank"));
+    let feats = d["target_layer_ids"].as_array().unwrap().len() * h;
+    let mut rng = Rng(0xd2f1);
+    let mat = |fan_in: usize, gain: f32| gain * (3.0 / fan_in as f32).sqrt();
+    let mut ts: Tensors = Vec::new();
+    // (name, shape, scale, bias, quantized in `form`).
+    let mut add = |name: String, shape: &[usize], scale: f32, bias: f32, quant: bool| -> Result<()> {
+        let len: usize = shape.iter().product();
+        let x: Vec<f32> = (0..len).map(|_| bias + scale * rng.next()).collect();
+        let base = name.trim_end_matches(".weight").to_string();
+        match form {
+            DraftForm::Nvfp4 if quant => {
+                let (codes, scales, factor, _) = nvfp4(&x);
+                ts.push((name, vec![shape[0], shape[1] / 2], Data::U8(codes)));
+                ts.push((format!("{base}.weight_scale"), vec![shape[0], shape[1] / 16], Data::F8(scales)));
+                ts.push((format!("{base}.weight_scale_2"), vec![1], Data::F32(vec![factor])));
+            }
+            DraftForm::Int4 if quant => {
+                let g = 32;
+                anyhow::ensure!(shape[1] % g == 0, "{name}: {} columns in groups of {g}", shape[1]);
+                let (mut codes, mut scales, mut offs) = (Vec::new(), Vec::new(), Vec::new());
+                for w in x.chunks(g) {
+                    let (s, o, c) = fractional_q4(w);
+                    scales.push(s);
+                    offs.push(o);
+                    codes.extend(c);
+                }
+                ts.push((
+                    format!("{base}.weight_packed"),
+                    vec![shape[0], shape[1] / 2],
+                    Data::U8(pack_nibbles(&codes)),
+                ));
+                ts.push((format!("{base}.weight_scale"), vec![shape[0], shape[1] / g], Data::F16(scales)));
+                ts.push((format!("{base}.weight_offset"), vec![shape[0], shape[1] / g], Data::F16(offs)));
+            }
+            _ => ts.push((name, shape.to_vec(), Data::F(x))),
+        }
+        Ok(())
+    };
+    add("fc.weight".into(), &[h, feats], mat(feats, 2.0), 0.0, true)?;
+    add("hidden_norm.weight".into(), &[h], 0.2, 1.0, false)?;
+    add("norm.weight".into(), &[h], 0.2, 1.0, false)?;
+    for l in 0..n("num_hidden_layers") {
+        let lp = format!("layers.{l}.");
+        add(format!("{lp}input_layernorm.weight"), &[h], 0.2, 1.0, false)?;
+        add(format!("{lp}post_attention_layernorm.weight"), &[h], 0.2, 1.0, false)?;
+        add(format!("{lp}self_attn.q_proj.weight"), &[q, h], mat(h, 3.0), 0.0, true)?;
+        add(format!("{lp}self_attn.k_proj.weight"), &[kv, h], mat(h, 3.0), 0.0, true)?;
+        add(format!("{lp}self_attn.v_proj.weight"), &[kv, h], mat(h, 2.0), 0.0, true)?;
+        add(format!("{lp}self_attn.o_proj.weight"), &[h, q], mat(q, 2.0), 0.0, true)?;
+        add(format!("{lp}self_attn.q_norm.weight"), &[n("head_dim")], 0.2, 1.0, false)?;
+        add(format!("{lp}self_attn.k_norm.weight"), &[n("head_dim")], 0.2, 1.0, false)?;
+        add(format!("{lp}mlp.gate_proj.weight"), &[inter, h], mat(h, 2.0), 0.0, true)?;
+        add(format!("{lp}mlp.up_proj.weight"), &[inter, h], mat(h, 2.0), 0.0, true)?;
+        add(format!("{lp}mlp.down_proj.weight"), &[h, inter], mat(inter, 2.0), 0.0, true)?;
+        for cv in ["attention_conv", "mlp_conv"] {
+            // (The base kernel of a trained drafter is near the identity: 1 on the row itself.)
+            add(format!("{lp}{cv}.base_kernel"), &[2, taps, h], 0.5, 0.5, false)?;
+            add(
+                format!("{lp}{cv}.kernel_projection.weight"),
+                &[2 * taps * groups, h],
+                mat(h, 0.5),
+                0.0,
+                false,
+            )?;
+        }
+    }
+    // (The INT4 release names the codebooks without `.weight`.)
+    let w = if form == DraftForm::Int4 { "" } else { ".weight" };
+    add(format!("candidate_selector.predecessor_codebook{w}"), &[v, rank], 1.0, 0.0, false)?;
+    add(format!("candidate_selector.successor_codebook{w}"), &[v, rank], 1.0, 0.0, false)?;
+    add(
+        "candidate_selector.hidden_projection.weight".into(),
+        &[rank, h],
+        mat(h, 2.0),
+        0.0,
+        false,
+    )?;
+    let mut config = config.clone();
+    match form {
+        DraftForm::Bf16 => {}
+        DraftForm::Int4 => {
+            config["quantization_config"] = json!({"quant_method": "fractional_q4", "bits": 4, "group_size": 32, "format": "packed"});
+        }
+        DraftForm::Nvfp4 => {
+            config["quantization_config"] = json!({"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 16});
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), config.to_string())?;
+    save(&dir.join("model.safetensors"), ts, None)
+}
+
 /// Rows of a query or key projection (`[heads * hd, cols]`) from the release's order (the two
 /// halves of a rotary pair `hd / 2` apart) to a GGUF file's (side by side).
 pub fn interleave_rows(x: &[f32], hd: usize, cols: usize) -> Vec<f32> {

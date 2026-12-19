@@ -186,6 +186,7 @@ impl InkDraftConfig {
             block_size: self.block_size,
             sample_from_anchor: false,
             target_layers: self.target_layers.clone(),
+            dflash2: None,
             softcap: Some(self.softcap),
             rope: crate::config::YarnParams {
                 rope_theta: self.theta,

@@ -105,6 +105,16 @@ fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
                 tiny::write_tiny_int4(Path::new(&d), &config, 32, 32)?;
                 eprintln!("[wrote {d}]");
             }
+            "--draft" | "--draft-int4" | "--draft-nvfp4" => {
+                let d = args.next().context("--draft DIR")?;
+                let form = match a.as_str() {
+                    "--draft" => tiny::DraftForm::Bf16,
+                    "--draft-int4" => tiny::DraftForm::Int4,
+                    _ => tiny::DraftForm::Nvfp4,
+                };
+                tiny::write_tiny_draft(Path::new(&d), &tiny::tiny_draft_config(tiny::TINY_VOCAB), form)?;
+                eprintln!("[wrote {d}]");
+            }
             "--nvfp4" => {
                 let d = args.next().context("--nvfp4 DIR")?;
                 tiny::write_tiny_nvfp4(Path::new(&d), &config)?;
@@ -248,8 +258,10 @@ fn main() -> Result<()> {
     }
     let refp = args.next().context(usage)?;
     let (mut chunk, mut cpu, mut mmap, mut quant) = (None, false, false, oxinfer::model::Quant::Bf16);
+    let mut draft = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--draft" => draft = Some(args.next().context("--draft DRAFT")?),
             "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
             "--cpu" => cpu = true,
             "--mmap" => mmap = true,
@@ -277,10 +289,28 @@ fn main() -> Result<()> {
     let chunk = chunk.unwrap_or(ids.len()).max(1);
     let mut sess = m.new_session();
     let mut ours = Vec::with_capacity(refs.len());
+    // The drafter: its context is the target's streams at the prompt's positions.
+    let ddir = draft.map(|d| oxinfer::engine::resolve_model(&d, None)).transpose()?;
+    let dfiles = ddir.as_ref().map(|d| ModelFiles::open(d, !mmap)).transpose()?;
+    let dm = match (&ddir, &dfiles) {
+        (Some(d), Some(f)) => Some(oxinfer::dspark::Dspark::load(d, f, m.cfg.hidden_size, vocab, quant)?),
+        _ => None,
+    };
+    let mut dsess = dm.as_ref().map(|d| d.new_session());
+    let mut feats_all = Vec::new();
     let t0 = std::time::Instant::now();
     let mut done = 0;
     for c in ids.chunks(chunk) {
-        let hs = TextLm::forward_hidden_mm(&m, &mut sess, c, &[]);
+        let hs = match (&dm, &mut dsess) {
+            (Some(d), Some(ds)) => {
+                let mut feats = Vec::new();
+                let hs = oxinfer::dspark::Target::forward_feats(&m, &mut sess, c, &[], &d.cfg.target_layers, &mut feats);
+                d.inject(ds, &feats, c.len());
+                feats_all.extend(feats);
+                hs
+            }
+            _ => TextLm::forward_hidden_mm(&m, &mut sess, c, &[]),
+        };
         // (Only the rows the reference kept.)
         let from = (ids.len() - kept).saturating_sub(done).min(c.len());
         let h = m.cfg.hidden_size;
@@ -294,6 +324,35 @@ fn main() -> Result<()> {
         ids.len() as f64 / dt
     );
     report("prefill", &ours, &refs, vocab);
+    if let (Some(d), Some(ds)) = (&dm, &mut dsess) {
+        let fref = f32s(&st, "draft_feats")?;
+        let worst = feats_all.iter().zip(&fref).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let top = fref.iter().fold(0f32, |a, b| a.max(b.abs()));
+        println!("draft context: {} values, max diff {worst:.3e} (values up to {top:.1})", fref.len());
+        let anchor = i64s(&st, "draft_anchor")?[0];
+        let (cand, scores, want) = (i64s(&st, "draft_cand")?, f32s(&st, "draft_scores")?, i64s(&st, "draft_tokens")?);
+        let k = want.len();
+        let t0 = std::time::Instant::now();
+        let (lg, got) = d.draft_logits(&m, ds, anchor, k);
+        let dt = t0.elapsed().as_secs_f64();
+        let top_k = cand.len() / k;
+        let (mut worst, mut shared) = (0f32, 0usize);
+        for r in 0..k {
+            let row = &lg[r * vocab..(r + 1) * vocab];
+            for (c, s) in cand[r * top_k..(r + 1) * top_k].iter().zip(&scores[r * top_k..(r + 1) * top_k]) {
+                let ours = row[*c as usize];
+                if ours.is_finite() {
+                    shared += 1;
+                    worst = worst.max((ours - s).abs());
+                }
+            }
+        }
+        let same = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+        println!(
+            "draft: {k} rows in {dt:.3}s, {shared}/{} candidates the reference's, max score diff {worst:.3e} on them, tokens {same}/{k} the reference's",
+            k * top_k
+        );
+    }
 
     if st.info("gen").is_some() {
         let gen_ids = i64s(&st, "gen")?;

@@ -1857,11 +1857,12 @@ pub fn is_mtp_name(name: &str) -> bool {
 
 /// Whether a file name is a DSpark draft's as releases name it: `dspark*.gguf` (unsloth's
 /// `dspark-Mistral-Large-4-1T-A52B-Q8_0.gguf`) or `*-DSpark.gguf` (AtomicChat's
-/// `DeepSeek-V4.1-Flash-1214-DSpark.gguf`), case-insensitive. The names
+/// `DeepSeek-V4.1-Flash-1214-DSpark.gguf`), or Muse Glimmer's DFlash-2 drafter
+/// (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`), case-insensitive. The names
 /// `crate::dspark::draft_for` looks for beside a model and a download brings along.
 pub fn is_dspark_name(name: &str) -> bool {
     let n = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    n.ends_with(".gguf") && (n.starts_with("dspark") || n.ends_with("-dspark.gguf"))
+    n.ends_with(".gguf") && (n.starts_with("dspark") || n.ends_with("-dspark.gguf") || n.starts_with("dflash-muse-glimmer"))
 }
 
 /// The first file of the GGUF model in folder `dir` (a single `.gguf`, or part 1 of a split one;

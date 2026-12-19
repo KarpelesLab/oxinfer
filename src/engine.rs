@@ -2942,10 +2942,10 @@ impl Engine {
         if dspark_given
             && !matches!(
                 family,
-                Family::Gemma4 | Family::Qwen | Family::Mistral4 | Family::DeepSeek4 | Family::Inkling2
+                Family::Gemma4 | Family::Glimmer | Family::Qwen | Family::Mistral4 | Family::DeepSeek4 | Family::Inkling2
             )
         {
-            bail!("DSpark drafts are for Qwen, Gemma 4, Mistral Large 4, DeepSeek V4 and Inkling-2 models");
+            bail!("DSpark drafts are for Qwen, Gemma 4, Muse Glimmer, Mistral Large 4, DeepSeek V4 and Inkling-2 models");
         }
         if dspark_given && mtp {
             bail!("choose MTP or a DSpark draft, not both");

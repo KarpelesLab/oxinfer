@@ -263,6 +263,49 @@ pub struct DsparkConfig {
     pub embed_scale: Option<f32>,
     /// DSpine's code bridge between the layers and its refinement of the drafts.
     pub bridge: Option<BridgeConfig>,
+    /// DFlash-2's block convolutions and candidate selector (Muse Glimmer's drafters).
+    pub dflash2: Option<Dflash2Config>,
+}
+
+/// What DFlash-2 (z-lab, `DFlash2DraftModel`; llama.cpp's `dflash` files with
+/// `dflash.conv_kernel_size`) adds to a DFlash backbone whose mask rows predict their own
+/// positions:
+///
+/// - **Convolutions over the block.** Around the attention and around the MLP of every layer,
+///   the sublayer's normed input `x` (`[rows, H]`) gives per row the coefficients
+///   `kernel_projection(x)` (`[2, taps, H / group]`); the sublayer then reads `conv(x, side
+///   0)` and its output `y` becomes `conv(y, side 1)`, where `conv(v, side)[r] = sum over taps
+///   t of (base_kernel[side][t] + coefficient[side][t] of the channel's group) * v[r - t]`
+///   (rows before the block's first are zeros; the base kernel has a weight per channel).
+/// - **A candidate selector** in place of a Markov head: of each mask row's logits the
+///   `top_k` largest stay candidates, and a candidate `c` scores `logit[c] +
+///   (predecessor_codebook[prev] * hidden_projection(h_row)) . successor_codebook[c]`, `prev`
+///   the token chosen for the row before (the anchor for the first). The other tokens are out.
+/// - Every row sees the context positions within the window of its own position (keys at a
+///   distance below `sliding_window`), not those of the anchor's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Dflash2Config {
+    pub taps: usize,
+    pub group: usize,
+    pub rank: usize,
+    pub top_k: usize,
+}
+
+impl Dflash2Config {
+    fn of(taps: Option<usize>, group: Option<usize>, rank: Option<usize>, top_k: Option<usize>, hidden: usize) -> Result<Option<Self>> {
+        let (Some(taps), Some(group)) = (taps, group) else {
+            if rank.is_some_and(|r| r > 0) || top_k.is_some_and(|k| k > 0) {
+                bail!("a DFlash draft with a candidate selector and no block convolutions is not supported");
+            }
+            return Ok(None);
+        };
+        let (rank, top_k) = (rank.unwrap_or(0), top_k.unwrap_or(0));
+        if taps == 0 || group == 0 || !hidden.is_multiple_of(group) || rank == 0 || top_k == 0 {
+            bail!("bad DFlash-2 sizes: {taps} taps, groups of {group}, selector rank {rank}, top {top_k}");
+        }
+        Ok(Some(Self { taps, group, rank, top_k }))
+    }
 }
 
 /// The sizes of a DSpine code bridge (`dflash_config.selected_prefix_code_bridge`).
@@ -351,6 +394,7 @@ impl DsparkConfig {
                 mask: MaskEmbed::Token(noise as u32),
                 embed_scale: None,
                 bridge: None,
+                dflash2: None,
                 backbone: Backbone::Ds4(Box::new(ds)),
             };
             if c.block_size < 2 || c.target_layers.is_empty() {
@@ -447,6 +491,16 @@ impl DsparkConfig {
             Some(s) => Some(s as f32),
             None => (!gemma).then_some(1.0),
         };
+        let dflash2 = Dflash2Config::of(
+            u("conv_kernel_size"),
+            u("conv_group_size"),
+            u("selector_rank"),
+            u("selector_top_k"),
+            hidden,
+        )?;
+        if dflash2.is_some() && f("logit_scale").is_some_and(|s| s != 1.0) {
+            bail!("a DFlash-2 draft with a logit scale is not supported");
+        }
         let c = Self {
             hidden,
             n_layers,
@@ -457,13 +511,15 @@ impl DsparkConfig {
             windows,
             causal,
             block_size: need("block_size")?,
-            sample_from_anchor: !matches!(get("sample_from_anchor"), Some(Value::Bool(false))),
+            // (A DFlash-2 block's mask rows predict their own positions.)
+            sample_from_anchor: dflash2.is_none() && !matches!(get("sample_from_anchor"), Some(Value::Bool(false))),
             target_layers,
             softcap: f("final_logit_softcapping").filter(|&c| c > 0.0).map(|c| c as f32),
             rope,
             mask,
             embed_scale,
             bridge: None,
+            dflash2,
         };
         c.check()?;
         Ok(c)
@@ -618,7 +674,17 @@ impl DsparkConfig {
         let sample_from_anchor = c
             .get("sample_from_anchor")
             .and_then(Json::as_bool)
-            .unwrap_or(!archs.contains(&"DFlashDraftModel"));
+            .unwrap_or(!archs.contains(&"DFlashDraftModel") && !archs.contains(&"DFlash2DraftModel"));
+        let dflash2 = Dflash2Config::of(
+            u("conv_kernel_size"),
+            u("conv_group_size"),
+            u("selector_rank"),
+            u("selector_top_k"),
+            hidden,
+        )?;
+        if dflash2.is_some() && (sample_from_anchor || f("output_multiplier").is_some_and(|m| m != 1.0)) {
+            bail!("this DFlash-2 draft's variant is not supported (drafts read from the anchor row, or a logit multiplier)");
+        }
         let mask = MaskEmbed::Token(need("mask_token_id")? as u32);
         // DSpine: a code bridge written after every layer, the last write redone per slot with
         // the token actually drafted before it. Other bridge variants are trained differently
@@ -706,6 +772,7 @@ impl DsparkConfig {
             // Speculators embed with the verifier's raw table; the others like the target.
             embed_scale: speculators.then_some(1.0),
             bridge,
+            dflash2,
         };
         cfg.check()?;
         Ok(cfg)
@@ -779,6 +846,23 @@ struct Layer<'a> {
     gate: Lin<'a>,
     up: Lin<'a>,
     down: Lin<'a>,
+    /// DFlash-2: the convolutions around the attention and around the MLP.
+    conv: Option<(Conv<'a>, Conv<'a>)>,
+}
+
+/// One of DFlash-2's block convolutions ([`Dflash2Config`]): the base kernel `[2, taps, H]`
+/// and the projection of a row onto its coefficients `[2 * taps * H / group, H]`.
+struct Conv<'a> {
+    base: Vec<f32>,
+    proj: Lin<'a>,
+}
+
+/// DFlash-2's candidate selector ([`Dflash2Config`]): the codebooks `[vocab, rank]` and the
+/// projection of a row `[rank, H]`.
+struct Selector<'a> {
+    pred: Table<'a>,
+    succ: Table<'a>,
+    hidden: Lin<'a>,
 }
 
 /// The Markov head: `markov_w1` `[V, R]` embeds the previous token, `markov_w2` `[V, R]` maps the
@@ -857,6 +941,7 @@ pub struct Dspark<'a> {
     verify_cap: std::sync::atomic::AtomicUsize,
     markov: Option<Markov<'a>>,
     bridge: Option<Bridge<'a>>,
+    selector: Option<Selector<'a>>,
     conf: Option<Confidence>,
     /// The draft's own embeddings / LM head, when it needs them (else the target's are used).
     embed: Option<Table<'a>>,
@@ -1348,6 +1433,23 @@ pub const KNOWN: &[(&str, &str, ByDefault)] = &[
     // A default where the passes run on a device that verifies cheaply (`ByDefault::Device`:
     // not the CPU, not an M1 to M3 class Apple GPU).
     ("thinkingmachines/Inkling-2-Mini", "unsloth/Inkling-2-Mini-GGUF", ByDefault::Device),
+    // Muse Glimmer's DFlash-2 drafters, one per release of the model (the GGUF repository
+    // keeps its own beside the model, `dflash-*.gguf`).
+    (
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        ByDefault::No,
+    ),
+    (
+        "meta-models/Muse-Glimmer-1.5-30B-INT4",
+        "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+        ByDefault::No,
+    ),
+    (
+        "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        ByDefault::No,
+    ),
 ];
 
 /// Whether a `-`-separated part of a GGUF file name is its quantization (`Q8_0`, `IQ4_XS`,
@@ -1753,6 +1855,7 @@ impl<'a> Dspark<'a> {
                 verify_cap: Default::default(),
                 markov: None,
                 bridge: None,
+                selector: None,
                 conf: None,
                 embed: None,
                 head: None,
@@ -1764,7 +1867,8 @@ impl<'a> Dspark<'a> {
                 cfg,
             });
         }
-        if has("d2t") || has("model.d2t") || files.names().any(|n| n.starts_with("selector_") || n.starts_with("lilicorr")) {
+        let other_selector = cfg.dflash2.is_none() && files.names().any(|n| n.starts_with("selector_"));
+        if has("d2t") || has("model.d2t") || other_selector || files.names().any(|n| n.starts_with("lilicorr")) {
             bail!("this DFlash draft needs a reduced vocabulary, selector or LiLiCorr head (not supported)");
         }
         let nm = Names {
@@ -1781,7 +1885,11 @@ impl<'a> Dspark<'a> {
             Ok(())
         };
         let lin = |n: &str, n_out: usize, n_in: usize| -> Result<Lin<'a>> {
-            shape(n, &[n_out, n_in])?;
+            // (Packed 4-bit codes and NVFP4, Muse Glimmer's INT4 and NVFP4 drafters, are read
+            // as stored: their loaders check their shapes.)
+            if !has(&format!("{n}_packed")) && !crate::model::is_nvfp4(files, n) {
+                shape(n, &[n_out, n_in])?;
+            }
             load_lin(files, n, n_out, n_in, quant)
         };
         let vecf = |n: &str, len: usize| -> Result<Vec<f32>> {
@@ -1876,7 +1984,32 @@ impl<'a> Dspark<'a> {
                     n
                 }
             };
+            // DFlash-2's convolutions stay as stored (bf16 in every release).
+            let conv = match &c.dflash2 {
+                Some(d) => {
+                    let one = |g: &str, hf: &str| -> Result<Conv<'a>> {
+                        let (bn, pn) = if gguf {
+                            (ln(&format!("{g}_conv_base"), ""), ln(&format!("{g}_conv_proj.weight"), ""))
+                        } else {
+                            (
+                                ln("", &format!("{hf}.base_kernel")),
+                                ln("", &format!("{hf}.kernel_projection.weight")),
+                            )
+                        };
+                        shape(&bn, &[2, d.taps, h])?;
+                        let n_out = 2 * d.taps * (h / d.group);
+                        shape(&pn, &[n_out, h])?;
+                        Ok(Conv {
+                            base: files.f32(&bn)?,
+                            proj: load_lin(files, &pn, n_out, h, Quant::Bf16)?,
+                        })
+                    };
+                    Some((one("attn", "attention_conv")?, one("ffn", "mlp_conv")?))
+                }
+                None => None,
+            };
             layers.push(Layer {
+                conv,
                 attn,
                 ffn_norm: vecf(&ffn_norm, h)?,
                 gate: lin(&ln("ffn_gate.weight", "mlp.gate_proj.weight"), c.inter, h)?,
@@ -1912,6 +2045,30 @@ impl<'a> Dspark<'a> {
             })
         } else {
             None
+        };
+        let selector = match &c.dflash2 {
+            Some(d) => {
+                if markov.is_some() || !matches!(c.backbone, Backbone::Gqa(_)) {
+                    bail!("a DFlash-2 draft has grouped-query attention layers and no Markov head");
+                }
+                // (The codebooks are embeddings: some releases name them without `.weight`.)
+                let book = |g: &str, hf: &str| -> Result<Table<'a>> {
+                    let mut n = nm.top(g, &format!("candidate_selector.{hf}.weight"));
+                    if !has(&n) {
+                        n = nm.top(g, &format!("candidate_selector.{hf}"));
+                    }
+                    shape(&n, &[vocab, d.rank])?;
+                    Table::load(files, &n, vocab, d.rank, Quant::Bf16)
+                };
+                let hn = nm.top("selector_hidden.weight", "candidate_selector.hidden_projection.weight");
+                shape(&hn, &[d.rank, h])?;
+                Some(Selector {
+                    pred: book("selector_predecessor.weight", "predecessor_codebook")?,
+                    succ: book("selector_successor.weight", "successor_codebook")?,
+                    hidden: load_lin(files, &hn, d.rank, h, Quant::Bf16)?,
+                })
+            }
+            None => None,
         };
         let bridge = match &c.bridge {
             Some(b) => {
@@ -2024,6 +2181,7 @@ impl<'a> Dspark<'a> {
                 verify_cap: Default::default(),
                 markov,
                 bridge: None,
+                selector: None,
                 conf,
                 embed,
                 head,
@@ -2066,6 +2224,7 @@ impl<'a> Dspark<'a> {
             verify_cap: Default::default(),
             markov,
             bridge,
+            selector,
             conf,
             embed,
             head,
@@ -2482,18 +2641,26 @@ impl<'a> Dspark<'a> {
                 Attn::Gqa(q) => (&q.attn_norm, q.post_attn.as_ref()),
             };
             rmsnorm_f32w_rows(&x, h, att_norm, c.eps, &mut hn);
+            let after = l.conv.as_ref().map(|(a, _)| self.conv_in(a, &mut hn, nb));
             match (&l.attn, &c.backbone) {
                 (Attn::Mla(m), _) => self.mla_attention(m, sess, li, &hn, nb, lo, &cos, &sin, &mut o),
                 (Attn::Gqa(q), Backbone::Gqa(g)) => self.gqa_attention(q, g, sess, li, &hn, nb, lo, &mut o),
                 _ => unreachable!(),
+            }
+            if let (Some((a, _)), Some(k)) = (&l.conv, &after) {
+                self.conv(a, 1, k, &mut o, nb);
             }
             if let Some(w) = post_attn {
                 rmsnorm_f32w_rows_inplace(&mut o, h, w, c.eps);
             }
             add_inplace(&mut x, &o);
             rmsnorm_f32w_rows(&x, h, &l.ffn_norm, c.eps, &mut hn);
+            let after = l.conv.as_ref().map(|(_, m)| self.conv_in(m, &mut hn, nb));
             let g = self.glu(l, &hn, nb);
             self.lin(&mut [(&l.down, h, &mut o[..])], c.inter, &g, nb);
+            if let (Some((_, m)), Some(k)) = (&l.conv, &after) {
+                self.conv(m, 1, k, &mut o, nb);
+            }
             if let Attn::Gqa(q) = &l.attn {
                 if let Some(w) = &q.post_ffn {
                     rmsnorm_f32w_rows_inplace(&mut o, h, w, c.eps);
@@ -2512,6 +2679,84 @@ impl<'a> Dspark<'a> {
         }
         rmsnorm_f32w_rows_inplace(&mut x, h, &m.out_norm, c.eps);
         x
+    }
+
+    /// A DFlash-2 convolution before its sublayer ([`Dflash2Config`]): `x` (`[nb, H]`, the
+    /// sublayer's normed input) becomes what the sublayer reads; returns the coefficients of
+    /// the convolution after it (`[nb, taps, groups]`).
+    fn conv_in(&self, cv: &Conv, x: &mut [f32], nb: usize) -> Vec<f32> {
+        let d = self.cfg.dflash2.as_ref().expect("a convolution without its sizes");
+        let h = self.cfg.hidden;
+        let per = d.taps * (h / d.group);
+        let mut k = vec![0f32; nb * 2 * per];
+        self.lin(&mut [(&cv.proj, 2 * per, &mut k[..])], h, x, nb);
+        let (mut before, mut after) = (Vec::with_capacity(nb * per), Vec::with_capacity(nb * per));
+        for row in k.chunks(2 * per) {
+            before.extend_from_slice(&row[..per]);
+            after.extend_from_slice(&row[per..]);
+        }
+        self.conv(cv, 0, &before, x, nb);
+        after
+    }
+
+    /// `x[r] = sum over taps t of (base[side][t] + k[r][t] of the channel's group) * x[r - t]`
+    /// over the block's rows (`x` `[nb, H]`, `k` `[nb, taps, groups]`), see [`Dflash2Config`].
+    fn conv(&self, cv: &Conv, side: usize, k: &[f32], x: &mut [f32], nb: usize) {
+        let d = self.cfg.dflash2.as_ref().expect("a convolution without its sizes");
+        let h = self.cfg.hidden;
+        let (taps, gs) = (d.taps, d.group);
+        let groups = h / gs;
+        let base = &cv.base[side * taps * h..(side + 1) * taps * h];
+        let src = x.to_vec();
+        for_chunks(x, h, nb > 1, |r, out| {
+            let kr = &k[r * taps * groups..(r + 1) * taps * groups];
+            for (t, (bt, kt)) in base.chunks(h).zip(kr.chunks(groups)).enumerate() {
+                if t == 0 {
+                    for ((o, b), g) in out.chunks_mut(gs).zip(bt.chunks(gs)).zip(kt) {
+                        for (v, b) in o.iter_mut().zip(b) {
+                            *v *= b + g;
+                        }
+                    }
+                } else if r >= t {
+                    let prev = &src[(r - t) * h..(r - t + 1) * h];
+                    for (((o, b), g), p) in out.chunks_mut(gs).zip(bt.chunks(gs)).zip(kt).zip(prev.chunks(gs)) {
+                        for ((v, b), p) in o.iter_mut().zip(b).zip(p) {
+                            *v += (b + g) * p;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// DFlash-2's candidate selector on one row's logits ([`Dflash2Config`]): the `top_k`
+    /// largest keep their logit plus the pair score with `prev`, the others are out.
+    fn select(&self, s: &Selector, hid: &[f32], prev: u32, logits: &mut [f32]) {
+        let d = self.cfg.dflash2.as_ref().expect("a selector without its sizes");
+        let r = d.rank;
+        // The candidates: the largest logits (of equals, the lower ids).
+        let mut top: Vec<(f32, u32)> = Vec::with_capacity(d.top_k + 1);
+        for (i, &v) in logits.iter().enumerate() {
+            if top.len() == d.top_k && v <= top[d.top_k - 1].0 {
+                continue;
+            }
+            let at = top.partition_point(|&(t, _)| t >= v);
+            top.insert(at, (v, i as u32));
+            top.truncate(d.top_k);
+        }
+        let mut hp = vec![0f32; r];
+        linear(&s.hidden, r, self.cfg.hidden, hid, 1, &mut hp);
+        let mut p = vec![0f32; r];
+        s.pred.row(prev as usize, &mut p);
+        for (a, b) in p.iter_mut().zip(&hp) {
+            *a *= b;
+        }
+        let mut sc = vec![0f32; r];
+        logits.fill(f32::NEG_INFINITY);
+        for (v, c) in top {
+            s.succ.row(c as usize, &mut sc);
+            logits[c as usize] = v + dot(&p, &sc);
+        }
     }
 
     /// The bridge write after layer `li` on the block's residual streams `x` (`[nb, H]`, updated
@@ -2744,12 +2989,17 @@ impl<'a> Dspark<'a> {
                     (&bk[o..o + hd], &bv[o..o + hd])
                 }
             };
-            let mut s: Vec<f32> = (0..n_ctx + rows).map(|j| dot(qh, kv(j).0) * g.attn_scale).collect();
+            // (DFlash-2: the context within the window of the row's own position.)
+            let skip = match c.windows[li] {
+                w if w > 0 && c.dflash2.is_some() => (pos + i + 1).saturating_sub(lo + w).min(n_ctx),
+                _ => 0,
+            };
+            let mut s: Vec<f32> = (skip..n_ctx + rows).map(|j| dot(qh, kv(j).0) * g.attn_scale).collect();
             softmax_inplace(&mut s);
             // SAFETY: each (row, head) task writes its own output slice.
             let out = unsafe { std::slice::from_raw_parts_mut(ap.get().add((i * nh + hh) * hd), hd) };
             for (j, &p) in s.iter().enumerate() {
-                axpy(out, p, kv(j).1);
+                axpy(out, p, kv(skip + j).1);
             }
         });
         self.lin(&mut [(&l.o, h, o)], nh * hd, &att, nb);
@@ -2909,6 +3159,9 @@ impl<'a> Dspark<'a> {
             let hid_i = &rows[i * h..(i + 1) * h];
             if let Some(b) = &self.bridge {
                 self.refine(target, b, &stash, first + i, prev, li);
+            }
+            if let Some(s) = &self.selector {
+                self.select(s, hid_i, prev, li);
             }
             let mut w1 = Vec::new();
             if let Some(m) = &self.markov {
@@ -3126,7 +3379,9 @@ impl Dspark<'_> {
                 return None;
             }
             let Backbone::Gqa(g) = &self.cfg.backbone else { return None };
-            if self.ink.is_some() {
+            // (DFlash-2's convolutions and selector have no plan: the block's products go to
+            // the device one by one, [`Dspark::lin`].)
+            if self.ink.is_some() || self.cfg.dflash2.is_some() {
                 return None;
             }
             let be = crate::gpu::active()?;

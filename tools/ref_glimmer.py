@@ -378,6 +378,94 @@ class Model:
         return rms(x @ f.lin("model.vision_projection.weight").T, self.eps)
 
 
+# --- the DFlash-2 drafter ---------------------------------------------------------------
+# `*-assistant` of the release (`DFlash2DraftModel`): a few Qwen3-style layers over a block
+# `[anchor, mask, ..]` at the positions after the context. The context is the target's
+# residual streams entering `target_layer_ids + 1` at every position it ran, through `fc` and
+# an RMS norm; each layer projects it to keys and values with the projections it uses on the
+# block. Attention is not causal: a row sees every key less than `sliding_window` away.
+# Around the attention and around the MLP a convolution over the block's rows: the sublayer's
+# normed input x gives per row `kernel_projection(x)` = [2, taps, groups]; the sublayer reads
+# `conv(x, 0)` and its output y becomes `conv(y, 1)`, with `conv(v, s)[r] = sum_t (base[s][t]
+# + coef[s][t][group]) v[r - t]` (zeros before the block). The mask rows' final states go
+# through the target's head (no multiplier, no cap); of each row's logits the `selector_top_k`
+# largest are candidates, scored `logit + (predecessor[prev] * hidden_projection(h)) .
+# successor[c]`, `prev` the token chosen for the row before (the anchor first).
+class Draft:
+    def __init__(self, d):
+        self.cfg = json.load(open(os.path.join(d, "config.json")))
+        self.f = Files(d)
+        self.d = self.cfg["dflash_config"]
+        self.layers = [i + 1 for i in self.d["target_layer_ids"]]
+
+    def conv(self, v, coef, base, gs):
+        rows, h = v.shape
+        out = np.zeros_like(v)
+        for t in range(base.shape[0]):
+            prev = v if t == 0 else np.concatenate([np.zeros((t, h), F), v[:-t]])
+            out += (base[t][None, :] + np.repeat(coef[:, t, :], gs, axis=1)) * prev
+        return out
+
+    def propose(self, feats, anchor, embed, head):
+        c, d, f = self.cfg, self.d, self.f
+        h, nh, nkv, hd = c["hidden_size"], c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+        eps, win = c["rms_norm_eps"], c["sliding_window"]
+        taps, gs, nb = d["conv_kernel_size"], d["conv_group_size"], d["block_size"]
+        t = feats.shape[0]
+        ctx = rms(feats @ f.lin("fc.weight").T, eps) * f.get("hidden_norm.weight")
+        x = embed([anchor] + [d["mask_token_id"]] * (nb - 1))
+        inv = 1.0 / c["rope_parameters"]["rope_theta"] ** (np.arange(0, hd, 2, dtype=F) / hd)
+        ang = np.arange(t + nb, dtype=F)[:, None] * inv
+        cos, sin = np.concatenate([np.cos(ang)] * 2, -1)[:, None], np.concatenate([np.sin(ang)] * 2, -1)[:, None]
+        rot = lambda v, cs, sn: v * cs + np.concatenate([-v[..., hd // 2 :], v[..., : hd // 2]], -1) * sn
+        qpos = t + np.arange(nb)
+        see = np.abs(qpos[:, None] - np.arange(t + nb)[None, :]) < win
+        g = nh // nkv
+
+        def around(name, v, sub):
+            base = f.get(name + ".base_kernel").reshape(2, taps, h)
+            coef = (v @ f.lin(name + ".kernel_projection.weight").T).reshape(nb, 2, taps, h // gs)
+            return self.conv(sub(self.conv(v, coef[:, 0], base[0], gs)), coef[:, 1], base[1], gs)
+
+        for i in range(c["num_hidden_layers"]):
+            p = f"layers.{i}."
+
+            def attn(a):
+                q = (a @ f.lin(p + "self_attn.q_proj.weight").T).reshape(nb, nh, hd)
+                q = rot(rms(q, eps) * f.get(p + "self_attn.q_norm.weight"), cos[t:], sin[t:])
+                kv_in = np.concatenate([ctx, a])
+                k = (kv_in @ f.lin(p + "self_attn.k_proj.weight").T).reshape(t + nb, nkv, hd)
+                k = rot(rms(k, eps) * f.get(p + "self_attn.k_norm.weight"), cos, sin)
+                v = (kv_in @ f.lin(p + "self_attn.v_proj.weight").T).reshape(t + nb, nkv, hd)
+                o = np.zeros((nb, nh, hd), F)
+                for r in range(nb):
+                    for hh in range(nh):
+                        s = (k[see[r], hh // g] @ q[r, hh]) * hd**-0.5
+                        o[r, hh] = softmax(s) @ v[see[r], hh // g]
+                return o.reshape(nb, -1) @ f.lin(p + "self_attn.o_proj.weight").T
+
+            def mlp(a):
+                m = silu(a @ f.lin(p + "mlp.gate_proj.weight").T) * (a @ f.lin(p + "mlp.up_proj.weight").T)
+                return m @ f.lin(p + "mlp.down_proj.weight").T
+
+            x = x + around(p + "attention_conv", rms(x, eps) * f.get(p + "input_layernorm.weight"), attn)
+            x = x + around(p + "mlp_conv", rms(x, eps) * f.get(p + "post_attention_layernorm.weight"), mlp)
+        hid = (rms(x, eps) * f.get("norm.weight"))[1:]
+        logits = head(hid)
+        k = d["selector_top_k"]
+        cand = np.argsort(-logits, axis=-1, kind="stable")[:, :k]
+        book = lambda n: f.get(n + ".weight" if f.has(n + ".weight") else n)
+        pred, succ = book("candidate_selector.predecessor_codebook"), book("candidate_selector.successor_codebook")
+        hp = hid @ f.lin("candidate_selector.hidden_projection.weight").T
+        prev, path, scores = anchor, [], []
+        for r in range(nb - 1):
+            s = logits[r, cand[r]] + succ[cand[r]] @ (pred[prev] * hp[r])
+            prev = int(cand[r][int(np.argmax(s))])
+            path.append(prev)
+            scores.append(s)
+        return cand, np.stack(scores), path
+
+
 def save(path, tensors):
     head, data = {}, b""
     for k, v in tensors.items():
@@ -391,6 +479,9 @@ def save(path, tensors):
     h += " " * (-len(h) % 8)
     with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(h)) + h.encode() + data)
+
+
+p_embed = "model.language_model.embed_tokens.weight"
 
 
 def main():
@@ -423,7 +514,13 @@ def main():
         res["image"] = img
         x = np.concatenate([img, x])
     taps = tuple(int(t) for t in opt["--feats"].split(",")) if "--feats" in opt else ()
+    draft = Draft(opt["--draft"]) if "--draft" in opt else None
+    if draft:
+        taps = tuple(draft.layers)
     h = m.run(x, taps)
+    if draft:
+        res["draft_feats"] = m.taps
+        feats = m.taps
     if taps:
         res["feats"] = m.taps
     keep = h if len(ids) <= 64 else h[-8:]
@@ -431,6 +528,15 @@ def main():
     res["hidden"], res["logits"] = keep, logits
     gen, steps = [], []
     nxt = int(np.argmax(logits[-1]))
+    if draft:
+        # The block after the prompt's greedy token (which the target has not run).
+        raw = lambda hh: hh @ m.f.lin("lm_head.weight").T
+        cand, scores, path = draft.propose(feats, nxt, lambda ids: m.f.lin(p_embed, rows=np.array(ids)).astype(F), raw)
+        res["draft_anchor"] = np.array([nxt], np.int64)
+        res["draft_cand"] = cand.astype(np.int64)
+        res["draft_scores"] = scores
+        res["draft_tokens"] = np.array(path, np.int64)
+        print("draft", path)
     for _ in range(nd):
         gen.append(nxt)
         lg = m.logits(m.run(m.embed([nxt])))[0]
