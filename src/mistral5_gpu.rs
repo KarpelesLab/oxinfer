@@ -244,12 +244,12 @@ impl Plan {
                 .layers
                 .iter()
                 .filter_map(|l| match &l.ffn {
-                    Ffn::Moe(me, ..) => Some(me.span.map(|s| s.1 >> 20)),
+                    Ffn::Moe(me, ..) => Some(me.spans.iter().map(|s| s.1 >> 20).collect::<Vec<_>>()),
                     _ => None,
                 })
                 .collect();
             eprintln!(
-                "[mistral 5 metal steps: experts asked {}, streamed {}, fits memory {}, residency sets {}, MiB a mixture's experts span {spans:?}]",
+                "[mistral 5 metal steps: experts asked {}, streamed {}, fits memory {}, residency sets {}, MiB of each mixture's experts by file {spans:?}]",
                 experts_asked(),
                 m.stream.is_some(),
                 m.fits_memory,
@@ -264,7 +264,7 @@ impl Plan {
         // arrays.
         let gdp_dev = gdp_asked()
             && (1..=GDP_MAX.0).contains(&g.qk_dim)
-            && (1..=GDP_MAX.1).contains(&g.v_dim)
+            && (2..=GDP_MAX.1).contains(&g.v_dim)
             && (1..=GDP_MAX.2).contains(&g.householder)
             && (1..=8).contains(&g.kernel);
         let mut gdp: Vec<[Tb; 6]> = Vec::new();
@@ -338,30 +338,36 @@ impl Plan {
             // A mixture's experts on the device where one buffer holds them, else on the
             // host beside the device's part of the block.
             let dev = moe
-                .filter(|me| on_device && me.packed.len() == mc.experts)
-                .and_then(|me| me.span.map(|s| (me, s)))
-                .and_then(|(me, (at, len))| {
+                .filter(|me| on_device && me.packed.len() == mc.experts && (1..=2).contains(&me.spans.len()))
+                .and_then(|me| {
                     let (f, la) = (mc.hidden, mc.latent);
                     let sized = |p: &Packed, n: usize| p.codes.len() == n / 2 && p.scales.len() == n / 32;
                     me.packed
                         .iter()
                         .all(|p| sized(&p[0], f * la) && sized(&p[1], f * la))
                         .then_some(())?;
-                    let base = b.wrap(at as *const u8, len)?;
-                    let tab = |b: &mut Builder, w: usize| {
-                        let offs: Vec<u64> = me
-                            .packed
-                            .iter()
-                            .flat_map(|p| {
-                                [
-                                    (p[w].codes.as_ptr() as usize - at) as u64,
-                                    (p[w].scales.as_ptr() as usize - at) as u64,
-                                ]
-                            })
-                            .collect();
-                        b.offsets(&offs)
+                    // (A mixture over two files of a release: a buffer each, the second one's
+                    // tensors marked in the table.)
+                    let first = b.wrap(me.spans[0].0 as *const u8, me.spans[0].1)?;
+                    let base = match me.spans.get(1) {
+                        Some(sp) => [first, b.wrap(sp.0 as *const u8, sp.1)?],
+                        None => [first, first],
                     };
-                    Some((base, tab(&mut b, 0), tab(&mut b, 1)))
+                    let at = |m: &[u8]| -> Option<u64> {
+                        let a = m.as_ptr() as usize;
+                        let i = me.spans.iter().position(|sp| sp.0 <= a && a + m.len() <= sp.0 + sp.1)?;
+                        Some((a - me.spans[i].0) as u64 | (i as u64) << 63)
+                    };
+                    let tab = |b: &mut Builder, w: usize| -> Option<usize> {
+                        let mut offs = Vec::with_capacity(2 * me.packed.len());
+                        for p in &me.packed {
+                            offs.push(at(p[w].codes)?);
+                            offs.push(at(p[w].scales)?);
+                        }
+                        Some(b.offsets(&offs))
+                    };
+                    let (t1, t2) = (tab(&mut b, 0)?, tab(&mut b, 1)?);
+                    Some((base, t1, t2))
                 });
             let hosted = moe.is_some() && dev.is_none();
             experts &= !hosted;

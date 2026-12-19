@@ -38,7 +38,8 @@ const P_XSUM: usize = 5;
 const P_GDP: usize = 6;
 
 /// What the recurrence's kernel takes at most (`M5_MAXDK`, `M5_MAXDV`, `M5_MAXR`): the key
-/// and value widths of a head (a threadgroup has a thread a value) and the updates a token.
+/// and value widths of a head (a threadgroup has a thread a value or more, and no fewer than
+/// 32) and the updates a token.
 pub(crate) const GDP_MAX: (usize, usize, usize) = (256, 128, 4);
 
 /// A recurrent block's sizes and constants for [`Op::Gdp`].
@@ -154,10 +155,11 @@ pub(crate) enum Op {
     },
     /// The chosen experts' rows, MXFP4 read in place: `y[slot] = W[sel[slot]] x` (`x` one row
     /// for every slot, or with `per_slot` a row of `n_in` a slot), through the activation
-    /// with `act`. `base` holds the experts and `tab` ([`Builder::offsets`]) where each one's
-    /// codes and scales start in it.
+    /// with `act`. `base` holds the experts (two buffers where they are in two files, else one
+    /// twice) and `tab` ([`Builder::offsets`]) where each one's codes and scales start, the
+    /// top bit set for the second buffer.
     Xp {
-        base: Wrap,
+        base: [Wrap; 2],
         tab: usize,
         x: Tb,
         per_slot: bool,
@@ -830,7 +832,8 @@ impl Engine {
                 // (About four blocks of 32 values a lane.)
                 let nr = (4 / (n_in / 32).div_ceil(32).max(1)).clamp(1, 4);
                 e.pipe(self.pipes[P_XP]);
-                e.buf(base.0, base.1, 0);
+                e.buf(base[0].0, base[0].1, 0);
+                e.buf(base[1].0, base[1].1, 6);
                 e.buf(self.consts, tab, 1);
                 e.buf(a, x.at, 2);
                 e.buf(a, y.at, 3);
@@ -931,7 +934,7 @@ impl Engine {
                         },
                         4,
                     );
-                    e.dispatch((d.nh, 1), d.dv);
+                    e.dispatch((d.nh, 1), e.fit_pow2(d.dv * 16, d.dv));
                 }
             }
             Op::Host(_) | Op::Fork(_) | Op::Join | Op::Cut(_) => unreachable!("an island inside a command buffer"),
@@ -1231,7 +1234,27 @@ mod tests {
                     at += nc_;
                 }
             }
-            let base = b.wrap(all.as_ptr(), at).unwrap();
+            // (And the experts of odd index in a second buffer, as a mixture over two files.)
+            let mut other = PageVec::<u8>::zeroed(all.len());
+            let two = f == 128;
+            if two {
+                for e in (1..ne).step_by(2) {
+                    for (tab, n) in [(&mut t1, nc_), (&mut t2, nc_)] {
+                        for (j, n) in [(2 * e, n), (2 * e + 1, ns_)] {
+                            let from = tab[j] as usize;
+                            other[from..from + n].copy_from_slice(&all[from..from + n]);
+                            all[from..from + n].fill(0);
+                            tab[j] |= 1 << 63;
+                        }
+                    }
+                }
+            }
+            let first = b.wrap(all.as_ptr(), at).unwrap();
+            let base = if two {
+                [first, b.wrap(other.as_ptr(), at).unwrap()]
+            } else {
+                [first, first]
+            };
             let (t1, t2) = (b.offsets(&t1), b.offsets(&t2));
             let steps = vec![
                 Step {

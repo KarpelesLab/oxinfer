@@ -544,14 +544,14 @@ struct Moe<'a> {
     /// The experts of a release read where they are stored (`w1` and `w2` are then empty):
     /// see [`ExpertsMode`].
     packed: Vec<[Packed<'a>; 2]>,
-    /// The part of one mapped file that holds every tensor of `packed` (address, bytes), for a
-    /// device that reads them in place through one buffer (Metal's steps); None where they
-    /// are not all in one mapped file.
+    /// The parts of the mapped files that hold the tensors of `packed` (address, bytes; one a
+    /// file that has any), for a device that reads them in place through a buffer a part
+    /// (Metal's steps); empty where a tensor is not in a mapped file.
     #[cfg_attr(
         not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
         allow(dead_code)
     )]
-    span: Option<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
     shared: Mlp<'a>,
 }
 
@@ -1508,16 +1508,21 @@ impl<'a> Loader<'a, '_> {
                 .map(|s| s.into_inner().unwrap().expect("every expert was loaded"))
                 .collect()
         };
-        let span = self.files.mappings().and_then(|maps| {
-            let rs = packed.iter().flatten().flat_map(|p| p.mem_ranges());
-            let (lo, hi) = rs.fold((usize::MAX, 0), |(lo, hi), (a, n)| (lo.min(a), hi.max(a + n)));
-            (lo < hi
-                && maps.iter().any(|m| {
-                    let base = m.bytes.as_ptr() as usize;
-                    base <= lo && hi <= base + m.bytes.len()
-                }))
-            .then_some((lo, hi - lo))
-        });
+        let spans = self
+            .files
+            .mappings()
+            .and_then(|maps| {
+                let mut parts = vec![(usize::MAX, 0usize); maps.len()];
+                for (a, n) in packed.iter().flatten().flat_map(|p| p.mem_ranges()) {
+                    let at = maps.iter().position(|m| {
+                        let base = m.bytes.as_ptr() as usize;
+                        base <= a && a + n <= base + m.bytes.len()
+                    })?;
+                    parts[at] = (parts[at].0.min(a), parts[at].1.max(a + n));
+                }
+                Some(parts.into_iter().filter(|p| p.0 < p.1).map(|(lo, hi)| (lo, hi - lo)).collect())
+            })
+            .unwrap_or_default();
         let bn = format!("{p}router_biases");
         Ok(Moe {
             router: self.getf(&format!("{p}gate.weight"), ne * h)?,
@@ -1528,7 +1533,7 @@ impl<'a> Loader<'a, '_> {
             w1: experts("w1", f, l)?,
             w2: experts("w2", l, f)?,
             packed,
-            span,
+            spans,
             shared: self.mlp(&format!("{p}shared_experts."), f)?,
         })
     }

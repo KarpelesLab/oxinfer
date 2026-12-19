@@ -177,7 +177,8 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
 // byte (values 2 b and 2 b + 1 of a row in byte b's low and high nibbles), an E8M0 scale byte
 // per 32 values, `n_out` rows of `n_in` an expert. `base` is the part of the mapped file that
 // holds a mixture's experts and `tab` where each one's tensors start in it (expert e: its
-// codes at tab[2 e], its scales at tab[2 e + 1], in bytes). y[slot][r] = row r of the slot's
+// codes at tab[2 e], its scales at tab[2 e + 1], in bytes; with the top bit set, in `base1`:
+// a mixture over two files). y[slot][r] = row r of the slot's
 // expert (its id in `sel`) times the slot's input row, with `act` through the activation. A
 // SIMD-group `nr` (at most 4) rows (grid x), a slot a grid row, a token a grid layer: lane l
 // adds a row's blocks of 32 values l, l + 32, ..., and the lanes' sums are added. `mxfp4_h[b]`
@@ -185,6 +186,7 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
 struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
 kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
                   device float* y [[buffer(3)]], device const uint* sel [[buffer(4)]], constant M5Xp& p [[buffer(5)]],
+                  device const uchar* base1 [[buffer(6)]],
                   uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp contract(off)
     uint slot = tg.y;
@@ -197,8 +199,9 @@ kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* ta
         bool ok = r < p.n_out;
         float acc = 0.f;
         if (ok) {
-            device const uchar* C = base + tab[2 * e] + (ulong)r * (p.n_in / 2);
-            device const uchar* S = base + tab[2 * e + 1] + (ulong)r * (p.n_in / 32);
+            const ulong tc = tab[2 * e], ts = tab[2 * e + 1], low = 0x7fffffffffffffffUL;
+            device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)r * (p.n_in / 2);
+            device const uchar* S = ((ts >> 63) != 0 ? base1 : base) + (ts & low) + (ulong)r * (p.n_in / 32);
             for (uint c = lane; c < nb; c += 32) {
                 uint e8 = S[c];
                 float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
@@ -261,15 +264,19 @@ kernel void m5_xsum(device const float* o [[buffer(0)]], device const uint* sel 
 // s += (v_j - s . k_j) beta_j k_j on unit keys, read with the unit query times dk^-0.5), the
 // gate (y silu(gate)) and the RMS norm over a head's values.
 //
-// A threadgroup a head, of `dv` threads: thread p owns row p of the head's state (dv x dk) and
-// the head's channels p, p + dv, ... of the convolution (it alone reads and writes their
-// history, kept as the host keeps it: the last `kn - 1` inputs, oldest first). The head's
-// convolved q, k and v and its gated values go through threadgroup memory. `A` is the arena
-// (offsets and row strides in floats), `C` the constants: the convolution's kernels
-// [kn][channels], the heads' -exp(A_log) and step biases, the norm's weights.
+// A threadgroup a head, of `dv` times L threads (L a power of two up to 16): a row of the
+// head's state (dv x dk) has 16 "places", place v holding the elements v, v + 16, ..., and a
+// thread of a row holds the places l, l + L, ... (the same values with any L: a product of a
+// row is its places' sums added in order). Thread n also owns the head's channels n, n + T,
+// ... of the convolution (it alone reads and writes their history, kept as the host keeps it:
+// the last `kn - 1` inputs, oldest first). The head's convolved q, k and v, the sums and the
+// gated values go through threadgroup memory. `A` is the arena (offsets and row strides in
+// floats), `C` the constants: the convolution's kernels [kn][channels], the heads'
+// -exp(A_log) and step biases, the norm's weights.
 #define M5_MAXDK 256
 #define M5_MAXDV 128
 #define M5_MAXR 4
+#define M5_PL 16
 struct M5Gdp {
     uint nh; uint r; uint dk; uint dv;
     uint kn; uint ch; uint t; uint row0;
@@ -280,25 +287,33 @@ struct M5Gdp {
 };
 kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffer(1)]], device float* A [[buffer(2)]],
                    device const float* C [[buffer(3)]], constant M5Gdp& p [[buffer(4)]],
-                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint2 nt [[threads_per_threadgroup]]) {
 #pragma clang fp contract(off)
     threadgroup float gq[M5_MAXDK];
     threadgroup float gk[M5_MAXR * M5_MAXDK];
     threadgroup float gv[M5_MAXR * M5_MAXDV];
     threadgroup float gy[M5_MAXDV];
+    // Sums in parts: a vector's squares by element mod 32, a row's product by place.
+    threadgroup float pn[(M5_MAXR + 1) * 32];
+    threadgroup float gn[M5_MAXR + 2];
+    threadgroup float pd[M5_MAXDV * M5_PL];
     const uint hh = tg.x, dk = p.dk, dv = p.dv, r = p.r, kn = p.kn, ch = p.ch;
     const uint nq = p.nh * dk, nk = p.nh * r * dk;
     const uint per = dk + r * (dk + dv);
+    const uint T = nt.x, L = T / dv;
+    const uint row_ = tid / L, l = tid % L;
     float s[M5_MAXDK];
-    device float* st = state + ((ulong)hh * dv + tid) * dk;
-    for (uint i = 0; i < dk; i++) s[i] = st[i];
+    device float* st = state + ((ulong)hh * dv + row_) * dk;
+    for (uint v = l; v < M5_PL; v += L)
+        for (uint i = v; i < dk; i += M5_PL) s[i] = st[i];
     for (uint ti = 0; ti < p.t; ti++) {
         const ulong row = p.row0 + ti;
         device const float* q = A + p.oq + row * p.sq;
         device const float* k = A + p.ok + row * p.sk;
         device const float* v = A + p.ov + row * p.sv;
         // The convolution of this thread's channels, and their history moved on.
-        for (uint n = tid; n < per; n += dv) {
+        for (uint n = tid; n < per; n += T) {
             uint c;
             float raw;
             threadgroup float* dst;
@@ -329,7 +344,22 @@ kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffe
             if (kn > 1) hist[(ulong)(kn - 2) * ch + c] = raw;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // The recurrence on this thread's row of the state.
+        // The query's and the keys' norms: vector 0 the query, 1 + j key j.
+        if (tid < 32)
+            for (uint w = 0; w <= r; w++) {
+                threadgroup float* g = w == 0 ? gq : gk + (w - 1) * dk;
+                float a = 0.f;
+                for (uint i = tid; i < dk; i += 32) a += g[i] * g[i];
+                pn[w * 32 + tid] = a;
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid <= r) {
+            float a = 0.f;
+            for (uint i = 0; i < 32; i++) a += pn[tid * 32 + i];
+            gn[tid] = (tid == 0 ? p.qs : 1.0f) / precise::sqrt(a + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The recurrence on this thread's places of its row of the state.
         float x = A[p.od + row * p.sd + hh] + C[p.cb + hh];
         float lg = C[p.ca + hh] * (x > 20.f ? x : precise::log(1.0f + precise::exp(x)));
         if (p.has_min != 0) lg = max(lg, p.decay_min);
@@ -337,30 +367,54 @@ kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffe
         for (uint j = 0; j < r; j++) {
             threadgroup float* kj = gk + j * dk;
             uint u = p.update_major != 0 ? j * p.nh + hh : hh * r + j;
-            float kk = 0.f;
-            for (uint i = 0; i < dk; i++) kk += kj[i] * kj[i];
-            const float inv = 1.0f / precise::sqrt(kk + 1e-6f);
+            const float inv = gn[1 + j];
             const float b = 1.0f / (1.0f + precise::exp(-A[p.ob + row * p.sb + u]));
-            if (j == 0)
-                for (uint i = 0; i < dk; i++) s[i] = s[i] * eg;
+            for (uint w = l; w < M5_PL; w += L) {
+                float d = 0.f;
+                for (uint i = w; i < dk; i += M5_PL) {
+                    if (j == 0) s[i] = s[i] * eg;
+                    d += s[i] * (kj[i] * inv);
+                }
+                pd[row_ * M5_PL + w] = d;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float d = 0.f;
-            for (uint i = 0; i < dk; i++) d += s[i] * (kj[i] * inv);
-            d = (gv[j * dv + tid] - d) * b;
-            for (uint i = 0; i < dk; i++) s[i] += d * (kj[i] * inv);
+            for (uint w = 0; w < M5_PL; w++) d += pd[row_ * M5_PL + w];
+            d = (gv[j * dv + row_] - d) * b;
+            for (uint w = l; w < M5_PL; w += L)
+                for (uint i = w; i < dk; i += M5_PL) s[i] += d * (kj[i] * inv);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        float qq = 0.f;
-        for (uint i = 0; i < dk; i++) qq += gq[i] * gq[i];
-        const float qi = p.qs / precise::sqrt(qq + 1e-6f);
-        float y = 0.f;
-        for (uint i = 0; i < dk; i++) y += s[i] * (gq[i] * qi);
-        const float g = A[p.og + row * p.sg + hh * dv + tid];
-        gy[tid] = y * (g / (1.0f + precise::exp(-g)));
+        const float qi = gn[0];
+        for (uint w = l; w < M5_PL; w += L) {
+            float y = 0.f;
+            for (uint i = w; i < dk; i += M5_PL) y += s[i] * (gq[i] * qi);
+            pd[row_ * M5_PL + w] = y;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float ss = 0.f;
-        for (uint i = 0; i < dv; i++) ss += gy[i] * gy[i];
-        const float rs = 1.0f / precise::sqrt(ss / float(dv) + p.eps);
-        A[p.oz + row * p.sz + hh * dv + tid] = gy[tid] * rs * C[p.cn + hh * dv + tid];
+        if (l == 0) {
+            float y = 0.f;
+            for (uint w = 0; w < M5_PL; w++) y += pd[row_ * M5_PL + w];
+            const float g = A[p.og + row * p.sg + hh * dv + row_];
+            gy[row_] = y * (g / (1.0f + precise::exp(-g)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The norm over the head's values.
+        if (tid < 32) {
+            float a = 0.f;
+            for (uint i = tid; i < dv; i += 32) a += gy[i] * gy[i];
+            pn[tid] = a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float a = 0.f;
+            for (uint i = 0; i < 32; i++) a += pn[i];
+            gn[M5_MAXR + 1] = 1.0f / precise::sqrt(a / float(dv) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (l == 0) A[p.oz + row * p.sz + hh * dv + row_] = gy[row_] * gn[M5_MAXR + 1] * C[p.cn + hh * dv + row_];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = 0; i < dk; i++) st[i] = s[i];
+    for (uint v = l; v < M5_PL; v += L)
+        for (uint i = v; i < dk; i += M5_PL) st[i] = s[i];
 }
