@@ -5458,6 +5458,8 @@ impl MetalBackend {
                         Ew::Softcap(c) => [1.0, c, 0.0, 0.0],
                         Ew::Combine { sa, sb, s } => [2.0, sa, sb, s],
                         Ew::SiluScale(s) => [3.0, s, 0.0, 0.0],
+                        // (No kernel here: the CPU's path.)
+                        Ew::Nvfp4Act { .. } => return None,
                     };
                     if matches!(kind, Ew::Combine { .. }) && b.is_none() {
                         return None;

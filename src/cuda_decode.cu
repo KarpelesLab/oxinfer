@@ -1292,6 +1292,38 @@ extern "C" __global__ void dglu(const float* g, const float* u, float* out, unsi
 // + i]) b[s n + i]) * p1 over p0 streams, 5 the write, out[i] += a[i % m] * 2 sigmoid(b[i / m] * p1)
 // for m = p0 (n = streams * m); 7 a gated add, out[i] += sigmoid(b[0]) * a[i] (a GGUF matvec's
 // `LinMode::AddGated`). The sums in the CPU path's order.
+// 8: the values an NVFP4 kernel reads of `a` (`Ew::Nvfp4Act`, `crate::glimmer::nvfp4_act`, bit
+// for bit: every product and quotient rounded once, whatever the compiler's options), p0 = gs.
+__device__ __forceinline__ float dbf16(float v) {
+    unsigned int u = __float_as_uint(v);
+    return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+// The E4M3 value nearest to `t` in [0, 448] (ties to the even mantissa).
+__device__ __forceinline__ float de4m3_round(float t) {
+    if (t < 0.015625f) return rintf(__fmul_rn(t, 512.f)) * 0.001953125f;
+    unsigned int e = __float_as_uint(t) >> 23;
+    float m = rintf(__fmul_rn(t, __uint_as_float((257u - e) << 23)));
+    return __fmul_rn(m, __uint_as_float((e - 3u) << 23));
+}
+__device__ __forceinline__ float dnvfp4_act(const float* a, unsigned int i, float gs) {
+    const float* blk = a + (i & ~15u);
+    float mx = 0.f;
+    for (unsigned int j = 0; j < 16; j++) {
+        float v = blk[j];
+        v = v != v ? 0.f : fabsf(dbf16(v));
+        mx = v > mx ? v : mx;
+    }
+    float t = __fmul_rn(__fmul_rn(mx, 0.16666667163372040f), gs);
+    float sf = de4m3_round(t > 448.f ? 448.f : t);
+    if (sf == 0.f) return 0.f;
+    float x = a[i];
+    x = x != x ? 0.f : dbf16(x);
+    float av = fabsf(__fmul_rn(x, __fdiv_rn(gs, sf)));
+    unsigned int c = (av > 0.25f) + (av >= 0.75f) + (av > 1.25f) + (av >= 1.75f) + (av > 2.5f) + (av >= 3.5f) + (av > 5.f);
+    float q = c < 4 ? 0.5f * (float)c : c == 4 ? 2.f : c == 5 ? 3.f : c == 6 ? 4.f : 6.f;
+    float r = dbf16(__fmul_rn(q, __fdiv_rn(sf, gs)));
+    return __uint_as_float(__float_as_uint(r) | (__float_as_uint(x) & 0x80000000u));
+}
 __device__ __forceinline__ void dew_one(const float* a, const float* b, float* out, unsigned int n, unsigned int kind, float p0, float p1,
                                         float p2, unsigned int i) {
     if (kind == 4) {
@@ -1308,6 +1340,10 @@ __device__ __forceinline__ void dew_one(const float* a, const float* b, float* o
     }
     if (kind == 7) {
         out[i] += dsig(b[0]) * a[i];
+        return;
+    }
+    if (kind == 8) {
+        out[i] = dnvfp4_act(a, i, p0);
         return;
     }
     float v = a[i];

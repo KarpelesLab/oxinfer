@@ -2476,8 +2476,13 @@ impl CudaBackend {
                             Ew::Softcap(c) => (1, [c, 0.0, 0.0]),
                             Ew::Combine { sa, sb, s } => (2, [sa, sb, s]),
                             Ew::SiluScale(s) => (3, [s, 0.0, 0.0]),
+                            Ew::Nvfp4Act { gs } => (8, [gs, 0.0, 0.0]),
                         };
                         if k == 2 && b.is_none() {
+                            return None;
+                        }
+                        // (Blocks of 16 read whole: not in place.)
+                        if k == 8 && (!n.is_multiple_of(16) || a.buf == out.buf) {
                             return None;
                         }
                         ops.push(COp::Ew {

@@ -401,6 +401,10 @@ pub enum Ew {
     Combine { sa: f32, sb: f32, s: f32 },
     /// `out = silu(a * s)`
     SiluScale(f32),
+    /// The values an NVFP4 kernel reads of `a` ([`crate::glimmer::nvfp4_act`] with the
+    /// activations' scale `1 / gs`): blocks of 16, so `n` a multiple of 16 and `out` another
+    /// place than `a`. CUDA only (a Metal plan with it is declined: the CPU's path).
+    Nvfp4Act { gs: f32 },
 }
 
 impl<'a> Op<'a> {

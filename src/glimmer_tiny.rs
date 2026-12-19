@@ -6,7 +6,7 @@
 //! independent reference a real or tiny checkpoint is compared with).
 //!
 //! [`tiny_config`]: six layers of 64 (`s s f s s f`: sliding layers with a window of 6 and a
-//! rotary embedding, global layers without positions), 4 query heads of 16 on 2 key / value
+//! rotary embedding, global layers without positions), 4 query heads of 64 on 2 key / value
 //! heads, an MLP of 128, a vocabulary of [`TINY_VOCAB`] (the bytes, then [`SPECIAL`]), and a
 //! perception encoder of 3 layers of 32 (`w f w`: windows of 4 x 4 patches of 2 x 2 pixels).
 
@@ -88,7 +88,7 @@ pub fn tiny_config(vocab: usize, over: Value) -> Value {
             "attention_bias": false, "attention_dropout": 0.0,
             "bos_token_id": id("<|begin_of_text|>"), "eos_token_id": id("<|end_of_text|>"),
             "pad_token_id": id("<|finetune_right_pad|>"),
-            "final_logit_softcapping": 20.0, "head_dim": 16, "hidden_activation": "silu", "hidden_size": 64,
+            "final_logit_softcapping": 20.0, "head_dim": 64, "hidden_activation": "silu", "hidden_size": 64,
             "intermediate_size": 128, "layer_rope_theta": thetas, "layer_types": types,
             "max_position_embeddings": 1048576, "model_type": "muse_glimmer_text",
             "num_attention_heads": 4, "num_hidden_layers": 6, "num_key_value_heads": 2,

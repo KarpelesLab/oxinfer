@@ -1404,7 +1404,8 @@ fn fits_halves(x: &[f32]) -> bool {
 }
 
 /// The ggml formats with device kernels (`dq<K>` in `inkling_cuda.cu`): every block format but
-/// the ternary and 1-bit ones, and the float ones.
+/// the ternary and 1-bit ones, the float ones, and NVFP4 in ggml's blocks (how the loaders
+/// hold a release's NVFP4 matrices, `model::nvfp4_blocks`; its tensor's factor is `W::f`).
 fn gg_supported(kind: crate::ggml::GgmlType) -> bool {
     use crate::ggml::GgmlType::*;
     matches!(
@@ -1431,6 +1432,7 @@ fn gg_supported(kind: crate::ggml::GgmlType) -> bool {
             | IQ4_NL
             | IQ4_XS
             | MXFP4
+            | NVFP4
     )
 }
 
@@ -6370,7 +6372,7 @@ mod tests {
         assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, t * n_out * 4) }, 0);
         for kind in [
             F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-            IQ3_S, IQ4_NL, IQ4_XS, MXFP4,
+            IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4,
         ] {
             let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
             let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();

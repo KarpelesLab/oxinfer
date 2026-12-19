@@ -177,6 +177,9 @@ impl<'a> Model<'a> {
         let ob = g.buf(h);
         let act = g.buf(max_inter);
         let act2 = g.buf(max_inter);
+        // The NVFP4 release's MLPs: their input as its kernels read it (`Ew::Nvfp4Act`).
+        let quant_act = self.layers[from..upto].iter().any(|l| l.act_scale.is_some());
+        let hq = g.buf(if quant_act { h } else { 1 });
         let hidden = g.buf(h);
         let logits = g.buf(if prefill { 1 } else { cfg.vocab_size });
         g.input = x;
@@ -380,6 +383,21 @@ impl<'a> Model<'a> {
                 g.ops.push(Op::norm(x, hn, &layer.ln_pre_ffn, h, eps));
             }
             let inter = layer.inter;
+            let nvfp4_act = |a, out, n, scale: f32| Op::Ew {
+                kind: Ew::Nvfp4Act { gs: 1.0 / scale },
+                a,
+                b: None,
+                out,
+                n,
+            };
+            let hn_in = hn;
+            let hn = match layer.act_scale {
+                Some((s, _)) => {
+                    g.ops.push(nvfp4_act(hn_in, hq, h, s));
+                    hq
+                }
+                None => hn_in,
+            };
             let (gw, uw) = (layer.gate.as_ref(), layer.up.as_ref());
             if pairable(&gw, &uw) && !layer.gate.has_lora() && !layer.up.has_lora() && layer.gate.fold.is_none() && layer.up.fold.is_none()
             {
@@ -417,7 +435,14 @@ impl<'a> Model<'a> {
                 });
             }
             let down_at = g.ops.len();
-            put(&mut g, &layer.down, h, inter, act, ob, LinMode::Store)?;
+            let down_in = match layer.act_scale {
+                Some((_, s)) => {
+                    g.ops.push(nvfp4_act(act, act2, inter, s));
+                    act2
+                }
+                None => act,
+            };
+            put(&mut g, &layer.down, h, inter, down_in, ob, LinMode::Store)?;
             if let Some(m) = &layer.moe {
                 // Routed experts beside the dense MLP, on the same residual x:
                 // ob = norm(ob, post_dense) + norm(experts(norm(x, pre)), post).
