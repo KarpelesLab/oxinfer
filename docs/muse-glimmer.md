@@ -228,12 +228,17 @@ reply is the same either way.
   steps with the CPU; `OXINFER_CUDA_WRONG=1` is caught and the model then computes on the CPU
   (`tests/cuda_glimmer.rs`, `tests/cuda_glimmer_wrong.rs`).
 - **Metal**: bf16, INT4 and GGUF as the other Gemma-engine models. The NVFP4 form runs its
-  one-token steps on the CPU and sends the products of long passes to the device: Metal has
-  no matrix-vector kernel for NVFP4 blocks, so its plans are declined, and the load says so.
-  The activation quantizer exists as a Metal kernel (`metal_nvfp4_act.metal`) but is off until
-  it has been run on a Mac (`OXINFER_METAL_NVFP4_ACT=1`). **Nothing of this model has been run
-  on Metal yet**; `tests/metal_glimmer.rs` and the Glimmer entries of
-  `tests/metal_families.rs` are written and wait for a Mac (`OXINFER_METAL_GLIMMER_TEST=1`).
+  one-token steps on the CPU and sends the products of long passes to the device as exact
+  ones (`OXINFER_METAL_MMA=1`: the fast half-precision ones): Metal has no matrix-vector
+  kernel for NVFP4 blocks, so its plans are declined, and the load says so. The activation
+  quantizer exists as a Metal kernel (`metal_nvfp4_act.metal`) and is the CPU's function bit
+  for bit on an M3 Ultra (`dec_nvfp4_act_is_the_definition`); plans take it with
+  `OXINFER_METAL_NVFP4_ACT=1`, which no released form needs while the matrices have no
+  kernel. On the tiny checkpoints (`tests/metal_glimmer.rs`, `OXINFER_METAL_GLIMMER_TEST=1`,
+  M3 Ultra): bf16 plans within 2.2e-2 of 4.5 of the CPU's logits; with the quantizer in the
+  plans and exact products 2e-6; the NVFP4 layout the CPU's bits. With half-precision
+  products before the quantizer the tiny NVFP4 model is 1.9 of 3.9 away, which is why its
+  passes ask for exact ones. **The released weights have not been run on Metal.**
 
 ## Speed
 
@@ -300,8 +305,8 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   not implemented.
 - **NVFP4 on Metal**: see Devices. What is missing is the decode matrix-vector kernel for
   NVFP4 blocks (the `MV_` / `MVK_` / `MVT_` / `MVS_` kernel families of `metal_decode.rs`, with
-  the tensor's factor as a parameter and the type added to `GGUF_GPU_TYPES`), then the
-  verification of `dec_nvfp4_act` on a Mac.
+  the tensor's factor as a parameter and the type added to `GGUF_GPU_TYPES`), and a run of
+  the released weights on a Mac.
 - **Video.** The release's processor also takes video (frames in pairs through the same
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.

@@ -716,8 +716,10 @@ const FV_SRC: &str = include_str!("metal_fastv.metal");
 const NVFP4_ACT_SRC: &str = include_str!("metal_nvfp4_act.metal");
 const NVFP4_ACT: &str = "NVFP4ACT";
 /// Whether plans take [`crate::gpu::decode::Ew::Nvfp4Act`] (`OXINFER_METAL_NVFP4_ACT=1`). Off
-/// until the kernel has run on a Mac (`tests/metal_glimmer.rs`): a plan with the op is declined
-/// and the model's passes are the CPU's.
+/// by default: a plan with the op is declined and the model's passes are the host's. The
+/// kernel is the CPU's function bit for bit (`dec_nvfp4_act_is_the_definition`), but no
+/// released checkpoint has the op without NVFP4 matrices, which have no matvec kernel here,
+/// and a plan's half-precision products before it are other codes (`tests/metal_glimmer.rs`).
 pub(crate) fn nvfp4_act_on() -> bool {
     std::env::var("OXINFER_METAL_NVFP4_ACT").is_ok_and(|v| v == "1")
 }
@@ -11373,6 +11375,13 @@ mod tests {
     use crate::ggml::GgufMatrix;
     use crate::quant::{PageVec, Q4Matrix, QBuf, QMatrix};
 
+    /// A value on a boundary between two E2M1 codes for most block scales: an odd number of
+    /// quarters of a power of two near `mag`.
+    fn x_tie(i: usize, mag: f32) -> f32 {
+        let unit = f32::from_bits(mag.to_bits() & 0xff80_0000) / 8.0;
+        [1.0f32, 3.0, 5.0, 7.0, 10.0, 14.0, 20.0][i % 7] * unit * if i % 2 == 0 { 1.0 } else { -1.0 }
+    }
+
     fn lcg(s: &mut u64) -> f32 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
@@ -11952,6 +11961,85 @@ mod tests {
                     unsafe { (f.void)(b, f.s_release) };
                 }
             }
+        }
+    }
+
+    /// `dec_nvfp4_act` and `dec_nvfp4_act_t` against [`crate::glimmer::nvfp4_act`], bit for
+    /// bit: rows of several magnitudes with values on the codes' boundaries, zeros, NaNs and
+    /// infinities, for activation scales that make large and tiny block scales.
+    #[test]
+    fn dec_nvfp4_act_is_the_definition() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let f = Fns::new(&be);
+        let (one, many) = (
+            be.named_pipeline("dec_nvfp4_act").expect("dec_nvfp4_act"),
+            be.named_pipeline("dec_nvfp4_act_t").expect("dec_nvfp4_act_t"),
+        );
+        let (n, t, stride) = (1024usize, 3usize, 1040usize);
+        let mut seed = 5u64;
+        let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        assert!(be.ensure_staging(st, t * stride * 4, 2 * t * stride * 4));
+        for (case, act_scale) in [0.0015f32, 0.004, 0.07, 1.0, 3.0e-5, 40.0].into_iter().enumerate() {
+            let mut x = vec![0f32; t * stride];
+            for (i, v) in x.iter_mut().enumerate() {
+                let mag = [0.01f32, 0.3, 2.0, 30.0, 1e-4, 400.0][(i / 48 + case) % 6];
+                *v = lcg(&mut seed) * mag;
+                // Exact multiples of a quarter of the block's first value: ties of the codes.
+                match i % 37 {
+                    5 => *v = 0.0,
+                    9 => *v = -0.0,
+                    11 => *v = x_tie(i, mag),
+                    _ => {}
+                }
+            }
+            if case == 1 {
+                (x[70], x[200], x[333], x[stride + 9]) = (f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+            }
+            let mut want = x.clone();
+            for row in want.chunks_mut(stride) {
+                crate::glimmer::nvfp4_act(&mut row[..n], n, act_scale);
+            }
+            unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), f.contents(st.x) as *mut f32, x.len()) };
+            let p = [1.0f32 / act_scale, 0.0, 0.0, 0.0];
+            let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
+                // One row, then the three rows at their stride.
+                e.pipe(one);
+                e.buf(st.x, 0, 0);
+                e.buf(st.x, 0, 1);
+                e.buf(st.y, 0, 2);
+                e.bytes(&p, 3);
+                e.bytes(&(n as u32), 4);
+                e.dispatch_flat(n, 1, 256);
+                e.pipe(many);
+                e.buf(st.x, 0, 0);
+                e.buf(st.x, 0, 1);
+                e.buf(st.y, t * stride * 4, 2);
+                e.bytes(&p, 3);
+                e.bytes(&(n as u32), 4);
+                e.bytes(&[stride as u32, stride as u32, stride as u32, 0], 5);
+                e.dispatch_flat(n, t, 256);
+            });
+            assert!(ok);
+            let y = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, 2 * t * stride) };
+            let mut codes = std::collections::BTreeSet::new();
+            for r in 0..t {
+                for i in 0..n {
+                    let w = want[r * stride + i];
+                    let got = y[t * stride + r * stride + i];
+                    assert_eq!(
+                        got.to_bits(),
+                        w.to_bits(),
+                        "scale {act_scale}, row {r}, value {i}: {} gives {got} on the device, {w} on the CPU",
+                        x[r * stride + i]
+                    );
+                    if r == 0 {
+                        assert_eq!(y[i].to_bits(), w.to_bits(), "scale {act_scale}, one row, value {i}");
+                    }
+                    codes.insert(w.to_bits());
+                }
+            }
+            assert!(codes.len() > 8, "scale {act_scale}: {} distinct values only", codes.len());
         }
     }
 

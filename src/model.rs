@@ -2462,7 +2462,7 @@ impl<'a> Model<'a> {
             // Said once at load: on Metal no pass of such a model is a device plan.
             if crate::gpu::active().is_some_and(|b| b.name() == "metal") {
                 eprintln!(
-                    "[metal: this model's MLPs are NVFP4 with quantized inputs; its device plans are declined (Metal has no NVFP4 matrix-vector kernel, and its kernel for the quantized inputs is off until verified: OXINFER_METAL_NVFP4_ACT=1), so one-token steps run on the CPU and long passes send their products to the device]"
+                    "[metal: this model's MLPs are NVFP4 with quantized inputs; its device plans are declined (Metal has no NVFP4 matrix-vector kernel), so one-token steps run on the CPU and long passes send their products to the device as exact ones]"
                 );
             }
         }
@@ -2864,6 +2864,15 @@ impl<'a> Model<'a> {
         assert!(t > 0);
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
+        // MLPs that read quantized inputs, on Metal: the products this pass sends to the
+        // device are exact ones (half-precision operands before a quantizer are other codes:
+        // the tiny NVFP4 model was 1.9 of 3.9 from the CPU on an M3 Ultra with them, and is
+        // the CPU's bits with these). `OXINFER_METAL_MMA=1` keeps the fast products.
+        let _exact = crate::gpu::exact_scope(
+            self.layers.first().is_some_and(|l| l.act_scale.is_some())
+                && std::env::var_os("OXINFER_METAL_MMA").is_none()
+                && crate::gpu::active().is_some_and(|b| b.name() == "metal"),
+        );
         if t > 1 {
             let _ = self.gpu_plan();
         }

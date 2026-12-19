@@ -720,6 +720,22 @@ pub fn exact_here<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// [`exact_here`] as a scope: on (when `on`) until the value is dropped.
+pub(crate) fn exact_scope(on: bool) -> ExactScope {
+    ExactScope(on.then(|| EXACT_HERE.with(|c| c.replace(true))))
+}
+
+/// See [`exact_scope`].
+pub(crate) struct ExactScope(Option<bool>);
+
+impl Drop for ExactScope {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            EXACT_HERE.with(|c| c.set(was));
+        }
+    }
+}
+
 /// Runs MoE expert matmuls on the GPU when the backend can (prefill). Process-wide; affects
 /// models loaded afterwards. Default: on, or `OXINFER_METAL_MOE=0` for off.
 pub fn set_moe_offload(on: bool) {

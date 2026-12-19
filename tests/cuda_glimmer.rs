@@ -28,5 +28,5 @@ fn glimmer_plans_on_the_device() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    glimmer_device::run("cuda-glimmer", [Plans::Device; 3], [2e-2, 1e-4, 1e-4]);
+    glimmer_device::run("cuda-glimmer", [Plans::Device; 3], [2e-2, 1e-4, 1e-4], &|_| {});
 }

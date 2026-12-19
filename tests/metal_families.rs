@@ -181,8 +181,8 @@ fn families(base: &Path) -> Vec<Family> {
     mistral4::tiny::write_tiny(&dir("mistral"), serde_json::json!({})).unwrap();
     add("mistral", &[], &[], false);
     // Muse Glimmer (the Gemma engine's layers with its gate and norms), in bf16 and in the
-    // NVFP4 release's layout. Not run on a Mac yet: asked for until it has been
-    // (`OXINFER_METAL_GLIMMER_TEST=1`, as `tests/metal_glimmer.rs`).
+    // NVFP4 release's layout (whose load sends the device nothing: skipped). Passes on an
+    // M3 Ultra; asked for (`OXINFER_METAL_GLIMMER_TEST=1`, as `tests/metal_glimmer.rs`).
     if std::env::var("OXINFER_METAL_GLIMMER_TEST").is_ok_and(|v| v == "1") {
         use oxinfer::glimmer::tiny;
         let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}));
