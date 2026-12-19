@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.44](https://github.com/KarpelesLab/oxinfer/compare/v0.0.43...v0.0.44) - 2026-12-19
+
+### Added
+
+- *(glimmer)* the NVFP4 form on Metal
+- *(metal)* decode matvec kernels for NVFP4 blocks
+
+### Fixed
+
+- *(test)* an empty range is pinned on every system
+- *(advisor)* Muse Glimmer decodes on the device's plans
+- *(glimmer)* a drafter's prompt plan computes the plain one's norms
+- *(cli)* Glimmer image and --draft without the prompt cache
+- *(glimmer)* raw continuations return their text and logprobs
+- *(test)* GGUF experts on the host are held to the CPU over the format
+- *(test)* cuda_products_check keeps Mistral 5's experts on the host
+- *(cuda)* in-place ggml rows only at widths the kernels read whole
+
+### Other
+
+- *(deepseek)* the 1214 Uncensored IQ2_XXS build with CUDA
+- *(glimmer)* the four forms on an M3 Ultra
+- *(metal)* a drafter's prompt of the NVFP4 layout is the plain one's bits
+- *(advisor)* Muse Glimmer on an M3 Ultra
+- *(mistral5)* the default for GGUF experts on a CUDA device
+- *(mistral5)* GGUF experts on the device in steps, host in long passes
+- *(mistral5)* GGUF experts on the device, not yet measured on real weights
+- *(cuda)* cuda_products_check as master has it
+- *(batch)* a step between two prompt passes, the lock on its thread
+- *(mistral5)* GGUF experts, prompt rows and indexer scores on CUDA
+- *(batch)* short prompts that wait together read as one pass
+- *(glimmer)* bf16 on its weights
+- *(deepseek)* the 1214 Uncensored IQ2_XXS build on the weights
+- *(lora)* the Metal plan's refusal, run on an M3 Ultra
+
 ## [0.0.43](https://github.com/KarpelesLab/oxinfer/compare/v0.0.42...v0.0.43) - 2026-12-19
 
 ### Added
