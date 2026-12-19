@@ -808,6 +808,15 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
                     let size = list.get(&name).and_then(|(s, _)| *s);
                     let have = std::fs::metadata(dir.join(&name)).map(|m| m.len()).unwrap_or(0);
                     let have = size.map_or(have, |s| have.min(s));
+                    // (A file the cache has under another name is linked, not fetched.)
+                    let have = match (size, list.get(&name)) {
+                        (Some(s), Some((_, Source::Url(_, Some(Check::Sum(sum))))))
+                            if have < s && integrity::same_content(dir, &name, sum, s).is_some() =>
+                        {
+                            s
+                        }
+                        _ => have,
+                    };
                     PlanFile { name, size, have }
                 })
                 .collect(),
@@ -2047,6 +2056,9 @@ fn progress_line(label: &str, done: u64, total: Option<u64>, secs: f64) -> Strin
 /// size and, when a hub lists one, the sum of the content ([`integrity::check_of`]), and only then
 /// renamed to the final name; a file that was checked is written down as verified
 /// ([`integrity::record`]).
+///
+/// A file whose listed SHA-256 is that of another file of the folder, verified and unchanged
+/// ([`integrity::same_content`]), is not downloaded: it becomes a hard link to that file.
 fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &Source, index: usize, count: usize) -> Result<()> {
     use std::io::IsTerminal;
     let path = dir.join(name);
@@ -2111,6 +2123,27 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
     let (sum, at_hub) = integrity::check_of(&cfg, repo, name, expected, src);
     // The file is replaced: what was known of the old one is not known of the new.
     integrity::forget(dir, name);
+    // The same content under another name of the repository, verified when it was fetched: the
+    // file becomes a link to it and nothing is downloaded. (AtomicChat's DeepSeek V4.1 GSQ-RCO
+    // builds: every build with an IQ4_NL engram table lists the same 110.6 GB part, and a
+    // build and its compact-table twin the same four parts of experts.) A file system that
+    // refuses the link leaves the download.
+    if let (Some(s), Some(size), Source::Url(..)) = (sum, expected, src)
+        && let Some(other) = integrity::same_content(dir, name, &s, size)
+    {
+        let _ = std::fs::remove_file(&path);
+        if std::fs::hard_link(dir.join(&other), &path).is_ok() {
+            let _ = std::fs::remove_file(part_file(&path));
+            let _ = integrity::record(dir, name, &s);
+            eprintln!(
+                "[{repo}/{name}: the content of {other} ({}, the same {}), linked to it]",
+                human_gb(size),
+                s.kind()
+            );
+            progress(size, Some(size));
+            return Ok(());
+        }
+    }
     let url = match src {
         Source::Inline(b) => match sum {
             Some(s) if integrity::sum_of_bytes(b, &s) != s => {

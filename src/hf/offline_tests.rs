@@ -778,6 +778,55 @@ fn a_download_with_other_content_is_not_kept() {
     }
 }
 
+/// A repository that lists one content under several names (builds that share parts): the
+/// second name is a link to the first, verified, file and is not downloaded, and the plan
+/// counts it as there. A file that changed since it was verified is not linked to.
+#[test]
+fn the_same_content_under_another_name_is_linked() {
+    let body: Arc<Vec<u8>> = Arc::new((0..100_000u32).map(|i| (i % 249) as u8 + 1).collect());
+    let gets = Arc::new(AtomicUsize::new(0));
+    let (data, count) = (body.clone(), gets.clone());
+    let (hub, _) = serve(move |head, s| match path_of(head) {
+        p if p.starts_with("/api/models/") => {
+            let lfs = serde_json::json!({"sha256": sha256_hex(&data), "size": data.len()});
+            let files: Vec<serde_json::Value> = ["a/part.gguf", "b/part.gguf", "c/part.gguf"]
+                .iter()
+                .map(|n| serde_json::json!({"rfilename": n, "size": data.len(), "lfs": lfs}))
+                .collect();
+            reply(s, "200 OK", "", serde_json::json!({ "siblings": files }).to_string().as_bytes())
+        }
+        _ => {
+            count.fetch_add(1, Ordering::SeqCst);
+            reply(s, "200 OK", "Accept-Ranges: bytes\r\n", &data)
+        }
+    });
+    let (root, dir) = cache("same-content", "org/same");
+    net::with_cfg(cfg(hub, hub, Hub::HuggingFace), || {
+        let n = body.len() as u64;
+        assert_eq!(plan("org/same/b/part.gguf", Some(&root)).unwrap().missing(), n);
+        let a = resolve_file("org/same/a/part.gguf", Some(&root)).unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        assert_eq!(plan("org/same/b/part.gguf", Some(&root)).unwrap().missing(), 0);
+        let b = resolve_file("org/same/b/part.gguf", Some(&root)).unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 1, "the second name was downloaded");
+        assert!(std::fs::read(&b).unwrap() == *body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().ino(), std::fs::metadata(&b).unwrap().ino());
+        }
+        assert!(integrity::recorded(&dir, "b/part.gguf").is_some());
+        // Both changed (they are one file): neither is what was verified, and the third name
+        // is downloaded.
+        std::fs::write(&a, vec![7u8; body.len() - 1]).unwrap();
+        assert_eq!(plan("org/same/c/part.gguf", Some(&root)).unwrap().missing(), n);
+        let c = resolve_file("org/same/c/part.gguf", Some(&root)).unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        assert!(std::fs::read(&c).unwrap() == *body);
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn sha256_of_a_listing() {
     let h = sha256_of_hex(&sha256_hex(b"abc")).unwrap();

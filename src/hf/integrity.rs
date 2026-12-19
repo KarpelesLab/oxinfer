@@ -209,6 +209,26 @@ pub(super) fn recorded(dir: &Path, name: &str) -> Option<Sum> {
     }
 }
 
+/// Another file of the cache folder `dir` than `name` that was verified to have the SHA-256
+/// `sum` and has not changed since, of `size` bytes: the same content under another name (a
+/// repository of several builds that share parts lists one content under each build's name).
+/// The first by name.
+pub(super) fn same_content(dir: &Path, name: &str, sum: &Sum, size: u64) -> Option<String> {
+    let Sum::Sha256(_) = sum else { return None };
+    let hex = sum.hex();
+    let all = records(dir);
+    let mut names: Vec<&String> = all
+        .iter()
+        .filter(|(n, e)| n.as_str() != name && e["sha256"].as_str() == Some(hex.as_str()) && e["size"].as_u64() == Some(size))
+        .map(|(n, _)| n)
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .find(|n| stamp(&dir.join(n)).is_some_and(|at| is_of(&all[n.as_str()], at)))
+        .cloned()
+}
+
 /// Rewrites the record of `dir` with `change` applied, under the record's lock; the records of
 /// files that are gone or have changed are dropped on the way.
 fn rewrite(dir: &Path, change: &dyn Fn(&mut Records)) -> Result<()> {
