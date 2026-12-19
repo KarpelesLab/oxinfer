@@ -54,6 +54,8 @@ impl Quant {
             .metadata("oxinfer_quant")
             .and_then(Quant::parse)
             .or_else(|| files.is_mlx().then_some(Quant::Q4))
+            // (Muse Glimmer's INT4 release: packed 4-bit codes, loaded as affine Q4.)
+            .or_else(|| files.has("lm_head.weight_packed").then_some(Quant::Q4))
     }
 }
 
@@ -320,6 +322,13 @@ impl<'a> Table<'a> {
         if let Some(t) = crate::comfy_quant::table(files, full, rows, cols)? {
             return Ok(t);
         }
+        if let Some(m) = crate::glimmer::packed_q4(files, full, rows, cols)? {
+            return Ok(Table::Q4(m));
+        }
+        // (An NVFP4 table, as Muse Glimmer's ModelOpt package stores its embedding.)
+        if !files.has(&format!("{full}_packed")) && is_nvfp4(files, full) {
+            return Ok(Table::Gguf(nvfp4_matrix(files, full, rows, cols)?));
+        }
         // SAFETY: the table borrows `files` for 'a, which outlives every model holding it.
         if let Some(st) = unsafe { files.quantized(full, rows, cols)? } {
             return Ok(match st {
@@ -384,6 +393,10 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     // ComfyUI's `comfy_quant` weights (int8 with ConvRot, W6A8, its NVFP4 packing).
     if let Some(l) = crate::comfy_quant::lin(files, full, n_out, n_in)? {
         return Ok(l);
+    }
+    // Muse Glimmer's INT4 release: packed codes with a fractional zero point, as affine Q4.
+    if let Some(m) = crate::glimmer::packed_q4(files, full, n_out, n_in)? {
+        return Ok(Lin::q4(m));
     }
     // MXFP4 (compressed-tensors): repacked into ggml's MXFP4 blocks.
     if is_mxfp4(files, full) {
@@ -1611,6 +1624,8 @@ pub struct Layer<'a> {
     gate: Lin<'a>,
     up: Lin<'a>,
     down: Lin<'a>,
+    /// Muse Glimmer: the gate of the attended values, `[heads * head_dim, hidden]`.
+    attn_gate: Option<Lin<'a>>,
     ple: Option<PleLayer<'a>>,
     moe: Option<GemmaMoe<'a>>,
     layer_scalar: f32,
@@ -1639,6 +1654,9 @@ impl<'a> Model<'a> {
             }
             if let Some(v) = &mut layer.v {
                 swap(v);
+            }
+            if let Some(g) = &mut layer.attn_gate {
+                swap(g);
             }
         }
         old
@@ -2228,7 +2246,9 @@ impl Session {
 impl<'a> Model<'a> {
     pub fn load(cfg: TextConfig, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
         let quant = Quant::stored(files).unwrap_or(quant);
-        let has = |n: &str| files.has(n) || files.has(&format!("{n}.q8")) || files.has(&format!("{n}.q4"));
+        // (`_packed`: Muse Glimmer's INT4 release.)
+        let has =
+            |n: &str| files.has(n) || files.has(&format!("{n}.q8")) || files.has(&format!("{n}.q4")) || files.has(&format!("{n}_packed"));
         let prefix = if has("model.language_model.embed_tokens.weight") {
             "model.language_model."
         } else if has("model.embed_tokens.weight") {
@@ -2257,10 +2277,14 @@ impl<'a> Model<'a> {
 
         // Tied: lookups and the LM head read the same tensor (one copy in a pre-quantized file).
         let embed = Table::load(files, &format!("{prefix}embed_tokens.weight"), cfg.vocab_size, h, head_quant)?;
-        let head = lin_with("embed_tokens.weight", cfg.vocab_size, h, head_quant)?;
+        // (Muse Glimmer: a head of its own, beside the model.)
+        let head = if cfg.glimmer {
+            load_lin(files, "lm_head.weight", cfg.vocab_size, h, head_quant)?
+        } else {
+            lin_with("embed_tokens.weight", cfg.vocab_size, h, head_quant)?
+        };
         // Norm weights in f32 straight from the file (fp32 checkpoints keep their precision).
-        let off = cfg.norm_offset();
-        let nw = |name: &str, shape: &[usize]| -> Result<Vec<f32>> {
+        let nw_off = |name: &str, shape: &[usize], off: f32| -> Result<Vec<f32>> {
             let full = format!("{prefix}{name}");
             let info = files.info(&full).with_context(|| format!("missing tensor {full}"))?;
             if info.shape != shape {
@@ -2268,7 +2292,18 @@ impl<'a> Model<'a> {
             }
             Ok(files.f32(&full)?.into_iter().map(|v| off + v).collect())
         };
-        let final_norm = nw("norm.weight", &[h])?;
+        let off = cfg.norm_offset();
+        let nw = |name: &str, shape: &[usize]| nw_off(name, shape, off);
+        // (Muse Glimmer's final norm has a plain gain.)
+        let final_norm = nw_off("norm.weight", &[h], if cfg.glimmer { 0.0 } else { off })?;
+        // Muse Glimmer's query and key norms have no gain: the queries' is `qk_scale_factor`
+        // (a GGUF file stores both).
+        let qk_norm = |name: &str, hd: usize, q: bool| -> Result<Vec<f32>> {
+            if cfg.glimmer && !files.has(&format!("{prefix}{name}")) {
+                return Ok(vec![if q { cfg.qk_scale_factor.unwrap_or(1.0) as f32 } else { 1.0 }; hd]);
+            }
+            nw(name, &[hd])
+        };
         let ple = if cfg.has_ple() {
             Some(PleGlobal {
                 embed: Table::load(
@@ -2303,7 +2338,7 @@ impl<'a> Model<'a> {
                     } else {
                         Some(gl("self_attn.v_proj.weight", n_kv * hd, h)?)
                     },
-                    Some(nw(&format!("{lp}self_attn.k_norm.weight"), &[hd])?),
+                    Some(qk_norm(&format!("{lp}self_attn.k_norm.weight"), hd, false)?),
                 )
             } else {
                 (None, None, None)
@@ -2366,7 +2401,7 @@ impl<'a> Model<'a> {
                 k,
                 v,
                 o: gl("self_attn.o_proj.weight", h, nh * hd)?,
-                q_norm: nw(&format!("{lp}self_attn.q_norm.weight"), &[hd])?,
+                q_norm: qk_norm(&format!("{lp}self_attn.q_norm.weight"), hd, true)?,
                 k_norm,
                 ln_in: nw(&format!("{lp}input_layernorm.weight"), &[h])?,
                 ln_post_attn: nw(&format!("{lp}post_attention_layernorm.weight"), &[h])?,
@@ -2375,6 +2410,11 @@ impl<'a> Model<'a> {
                 gate: gl("mlp.gate_proj.weight", inter, h)?,
                 up: gl("mlp.up_proj.weight", inter, h)?,
                 down: gl("mlp.down_proj.weight", h, inter)?,
+                attn_gate: if cfg.glimmer {
+                    Some(gl("self_attn.gate_proj.weight", nh * hd, h)?)
+                } else {
+                    None
+                },
                 ple: ple_l,
                 moe,
                 layer_scalar,
@@ -2389,7 +2429,7 @@ impl<'a> Model<'a> {
         };
         let inv_freq_sliding = scaled(rope_inv_freq(cfg.head_dim, rs.theta, rs.proportion), rs.factor);
         let mut inv_freq_full = scaled(rope_inv_freq(cfg.global_head_dim, rf.theta, rf.proportion), rf.factor);
-        if !cfg.gemma3 && files.has("rope_freqs") {
+        if cfg.v_norm() && files.has("rope_freqs") {
             // GGUF: llama.cpp rotates the whole global head, dividing each frequency by
             // `rope_freqs` (proportional RoPE: 1 for the rotated pairs, huge for the others).
             let ff = files.f32("rope_freqs")?;
@@ -2450,6 +2490,9 @@ impl<'a> Model<'a> {
                 set(v, format!("{p}self_attn.v_proj"), kv, h)?;
             }
             set(&mut layer.o, format!("{p}self_attn.o_proj"), h, nh * hd)?;
+            if let Some(g) = &mut layer.attn_gate {
+                set(g, format!("{p}self_attn.gate_proj"), nh * hd, h)?;
+            }
             set(&mut layer.gate, format!("{p}mlp.gate_proj"), inter, h)?;
             set(&mut layer.up, format!("{p}mlp.up_proj"), inter, h)?;
             set(&mut layer.down, format!("{p}mlp.down_proj"), h, inter)?;
@@ -2467,6 +2510,7 @@ impl<'a> Model<'a> {
         for l in &self.layers {
             n += l.q.bytes() + l.o.bytes() + l.gate.bytes() + l.up.bytes() + l.down.bytes();
             n += l.k.as_ref().map_or(0, |x| x.bytes()) + l.v.as_ref().map_or(0, |x| x.bytes());
+            n += l.attn_gate.as_ref().map_or(0, |x| x.bytes());
             if let Some(p) = &l.ple {
                 n += p.gate.bytes() + p.proj.bytes();
             }
@@ -2604,11 +2648,25 @@ impl<'a> Model<'a> {
     /// The main model's input embedding of `tok`, scaled by sqrt(hidden) (as fed to the drafter).
     pub fn embed_scaled(&self, tok: u32) -> Vec<f32> {
         let h = self.cfg.hidden_size;
-        let scale = (h as f32).sqrt();
         let mut e = vec![0f32; h];
         self.embed.row(tok as usize, &mut e);
-        e.iter_mut().for_each(|v| *v *= scale);
+        // (Muse Glimmer: the row as stored; a pass norms its input rows, see `Self::embed_in`.)
+        if !self.cfg.glimmer {
+            let scale = (h as f32).sqrt();
+            e.iter_mut().for_each(|v| *v *= scale);
+        }
         e
+    }
+
+    /// Turns rows of [`Self::embed_scaled`] or of multimodal soft tokens (`[t, hidden]`) into
+    /// the residual stream entering the first layer: nothing for Gemma, an RMS norm without a
+    /// gain for Muse Glimmer.
+    pub fn embed_in(&self, rows: &mut [f32]) {
+        if self.cfg.glimmer {
+            let (h, eps) = (self.cfg.hidden_size, self.cfg.rms_norm_eps as f32);
+            let t = rows.len() / h;
+            for_chunks(rows, h, t > 1, |_, row| rmsnorm_inplace(row, None, eps));
+        }
     }
 
     /// Logits `[t, vocab]` for final-normed hidden states `[t, hidden]` before the soft cap.
@@ -2648,13 +2706,17 @@ impl<'a> Model<'a> {
     fn softcap(&self, mut logits: Vec<f32>) -> Vec<f32> {
         let cfg = &self.cfg;
         let _timer = prof::start(Cat::Head);
+        // (Muse Glimmer: the logits times `output_multiplier` first.)
+        let mult = cfg.output_multiplier.filter(|_| cfg.glimmer).map_or(1.0, |m| m as f32);
         if let Some(cap) = cfg.final_logit_softcapping {
             let cap = cap as f32;
             for_chunks(&mut logits, 8192, true, |_, c| {
                 for v in c.iter_mut() {
-                    *v = (*v / cap).tanh() * cap;
+                    *v = (*v * mult / cap).tanh() * cap;
                 }
             });
+        } else if mult != 1.0 {
+            for_chunks(&mut logits, 8192, true, |_, c| scale_inplace(c, mult));
         }
         logits
     }
@@ -2797,12 +2859,14 @@ impl<'a> Model<'a> {
             }
             s.need_ranges(&rows);
         }
-        // Token embeddings, scaled by sqrt(hidden).
+        // Token embeddings, scaled by sqrt(hidden) (Muse Glimmer: as stored, normed below).
         let mut x = vec![0f32; t * h];
-        let scale = (h as f32).sqrt();
+        let scale = if cfg.glimmer { 1.0 } else { (h as f32).sqrt() };
         for_chunks(&mut x, h, par, |ti, row| {
             self.embed.row(tokens[ti] as usize, row);
-            row.iter_mut().for_each(|v| *v *= scale);
+            if scale != 1.0 {
+                row.iter_mut().for_each(|v| *v *= scale);
+            }
         });
         // Multimodal soft tokens replace the placeholder embeddings; PLE uses the pad token there.
         let mut ple_tokens: Vec<u32> = tokens.to_vec();
@@ -2811,6 +2875,7 @@ impl<'a> Model<'a> {
             x[i * h..(i + 1) * h].copy_from_slice(emb);
             ple_tokens[i] = 0;
         }
+        self.embed_in(&mut x);
         let tokens = &ple_tokens[..];
 
         // Per-layer embeddings: [t, nl, p]
@@ -2908,9 +2973,12 @@ impl<'a> Model<'a> {
         let hd = layer.hd;
         let n_kv = layer.n_kv;
         let eps = cfg.rms_norm_eps as f32;
+        let post_eps = cfg.post_eps();
         let half = hd / 2;
         let (cos, sin) = rope;
         let par = t > 1;
+        // (A Muse Glimmer GGUF file's query and key rows: rotary pairs side by side.)
+        let rot: fn(&mut [f32], &[f32], &[f32]) = if cfg.glimmer_gguf { apply_rope_interleaved } else { apply_rope };
 
         // ---- Attention ----
         let mut hn = vec![0f32; t * h];
@@ -2920,8 +2988,12 @@ impl<'a> Model<'a> {
         let mut q = vec![0f32; t * nh * hd];
         let mut k = vec![0f32; if layer.own_kv { t * n_kv * hd } else { 0 }];
         let mut v = vec![0f32; if layer.own_kv && !layer.k_eq_v { t * n_kv * hd } else { 0 }];
+        let mut ag = vec![0f32; if layer.attn_gate.is_some() { t * nh * hd } else { 0 }];
         {
             let mut jobs: Vec<(&Lin, usize, &mut [f32])> = vec![(&layer.q, nh * hd, &mut q[..])];
+            if let Some(g) = &layer.attn_gate {
+                jobs.push((g, nh * hd, &mut ag[..]));
+            }
             if layer.own_kv {
                 jobs.push((layer.k.as_ref().unwrap(), n_kv * hd, &mut k[..]));
                 if !layer.k_eq_v {
@@ -2934,7 +3006,7 @@ impl<'a> Model<'a> {
         for_chunks(&mut q, hd, par, |i, qh| {
             let ti = i / nh;
             rmsnorm_f32w_inplace(qh, &layer.q_norm, eps);
-            apply_rope(qh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
+            rot(qh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
             if qscale != 1.0 {
                 scale_inplace(qh, qscale);
             }
@@ -2944,14 +3016,14 @@ impl<'a> Model<'a> {
             if layer.k_eq_v {
                 v = k.clone();
             }
-            if !cfg.gemma3 {
+            if cfg.v_norm() {
                 for_chunks(&mut v, hd, par, |_, vh| rmsnorm_inplace(vh, None, eps));
             }
             let k_norm = layer.k_norm.as_deref().unwrap();
             for_chunks(&mut k, hd, par, |i, kh| {
                 let ti = i / n_kv;
                 rmsnorm_f32w_inplace(kh, k_norm, eps);
-                apply_rope(kh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
+                rot(kh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
             });
             sess.caches[l].as_mut().unwrap().push(&k, &v, t);
         }
@@ -2967,9 +3039,18 @@ impl<'a> Model<'a> {
             attention_ext(&q, cache, nh, t, start, window, !cfg.bidirectional(), ext, &mut att);
         }
 
+        if layer.attn_gate.is_some() {
+            // Muse Glimmer: every attended value times the sigmoid of its gate.
+            let ag = &ag[..];
+            for_chunks(&mut att, nh * hd, par, |ti, row| {
+                for (a, g) in row.iter_mut().zip(&ag[ti * nh * hd..(ti + 1) * nh * hd]) {
+                    *a *= 1.0 / (1.0 + (-g).exp());
+                }
+            });
+        }
         let mut o = vec![0f32; t * h];
         linear(&layer.o, h, nh * hd, &att, t, &mut o);
-        rmsnorm_f32w_rows_inplace(&mut o, h, &layer.ln_post_attn, eps);
+        rmsnorm_f32w_rows_inplace(&mut o, h, &layer.ln_post_attn, post_eps);
         add_inplace(x, &o);
         if let Some(iv) = iv {
             iv.point(2 * l + 1, x, h, start);
@@ -2981,7 +3062,11 @@ impl<'a> Model<'a> {
         let mut d = o; // reuse buffer [t, h]
         // Decoding on the CPU: projections, activation and quantization in one region.
         let dense_q = hook.is_none() && layer.down.active_lora().is_none() && cpu_decode_kernels(&layer.down, h, inter, t);
-        let gelu = crate::moe::Act::GeluTanh;
+        let gelu = if cfg.glimmer {
+            crate::moe::Act::Silu
+        } else {
+            crate::moe::Act::GeluTanh
+        };
         // A decode step of a mixture-of-experts layer: the router's logits in the same region.
         let mut routes_pre = None;
         let moe_router = layer
@@ -3030,7 +3115,11 @@ impl<'a> Model<'a> {
             let mut g = vec![0f32; t * inter];
             let mut u = vec![0f32; t * inter];
             linear_multi(&mut [(&layer.gate, inter, &mut g[..]), (&layer.up, inter, &mut u[..])], h, &hn, t);
-            gelu_mul(&mut g, &u);
+            if cfg.glimmer {
+                silu_mul(&mut g, &u);
+            } else {
+                gelu_mul(&mut g, &u);
+            }
             if let Some(k) = &hook {
                 k.apply(Target::Mlp, &mut g, inter);
             }
@@ -3066,7 +3155,7 @@ impl<'a> Model<'a> {
             rmsnorm_f32w_rows_inplace(&mut e, h, &m.ln_post, eps);
             add_inplace(&mut d, &e);
         }
-        rmsnorm_f32w_rows_inplace(&mut d, h, &layer.ln_post_ffn, eps);
+        rmsnorm_f32w_rows_inplace(&mut d, h, &layer.ln_post_ffn, post_eps);
         add_inplace(x, &d);
 
         // ---- Per-layer embedding injection ----
@@ -3124,6 +3213,7 @@ impl Model<'_> {
                 let out = &mut f[fi * h..(fi + 1) * h];
                 if l == 0 {
                     out.copy_from_slice(&self.embed_scaled(tokens[ti]));
+                    self.embed_in(out);
                 } else {
                     let ci = cap.binary_search(&(l - 1)).unwrap();
                     out.copy_from_slice(&rows[(ti * nc + ci) * h..(ti * nc + ci + 1) * h]);
@@ -3206,6 +3296,7 @@ impl crate::dspark::Target for Model<'_> {
                 for &(i, emb) in mm {
                     x[i * h..(i + 1) * h].copy_from_slice(emb);
                 }
+                self.embed_in(&mut x);
                 x
             } else {
                 captured
@@ -3234,7 +3325,11 @@ impl crate::dspark::Target for Model<'_> {
         self.embed.row(token as usize, out);
     }
     fn embed_scale(&self) -> f32 {
-        (self.cfg.hidden_size as f32).sqrt()
+        if self.cfg.glimmer {
+            1.0
+        } else {
+            (self.cfg.hidden_size as f32).sqrt()
+        }
     }
     fn head_raw(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         self.logits_raw(hidden, t)
@@ -3320,7 +3415,7 @@ impl<'a> Layer<'a> {
     /// The weights every pass reads (all but the routed experts).
     fn dense_lins(&self) -> Vec<&Lin<'a>> {
         let mut v = vec![&self.q, &self.o, &self.gate, &self.up, &self.down];
-        v.extend(self.k.iter().chain(self.v.iter()));
+        v.extend(self.k.iter().chain(self.v.iter()).chain(self.attn_gate.iter()));
         if let Some(p) = &self.ple {
             v.extend([&p.gate, &p.proj]);
         }

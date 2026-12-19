@@ -90,6 +90,7 @@ pub mod generate;
 pub mod ggml;
 pub mod ggml_quant;
 pub mod gguf;
+pub mod glimmer;
 pub mod glm5;
 pub mod glp;
 pub mod gpu;

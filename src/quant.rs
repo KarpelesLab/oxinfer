@@ -1600,6 +1600,55 @@ fn quantize_q4_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> Q4Matrix {
     }
 }
 
+/// A matrix of 4-bit codes with a fractional zero point (the packed layout of Muse Glimmer's
+/// INT4 release: `packed` `[n_out, n_in / 2]`, the even column in the low nibble; `scales` and
+/// `offsets` float16 `[n_out, n_in / group]`; a weight is `(code + offset) * scale`) as Q4 with
+/// offsets: the block scale is the group's, the group's term `(8 + offset) * scale` in bf16.
+pub fn from_packed_q4(packed: &[u8], scales: &[u16], offsets: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
+    assert!(group.is_multiple_of(QBLOCK) && n_in.is_multiple_of(group));
+    assert_eq!(packed.len(), n_out * n_in / 2);
+    let gpr = n_in / group;
+    assert_eq!(scales.len(), n_out * gpr);
+    assert_eq!(offsets.len(), n_out * gpr);
+    let bpr = n_in / QBLOCK;
+    let mut q = PageVec::<u8>::zeroed(n_out * n_in / 2);
+    let mut sc = PageVec::<u16>::zeroed(n_out * bpr);
+    let mut off = PageVec::<u16>::zeroed(n_out * gpr);
+    let (qp, sp, op) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()), SendPtr(off.as_mut_ptr()));
+    let rows_per_task = (256 * 1024 / n_in).max(1);
+    pool::run(n_out.div_ceil(rows_per_task), &|task| {
+        let r0 = task * rows_per_task;
+        for r in r0..(r0 + rows_per_task).min(n_out) {
+            // SAFETY: rows are disjoint between tasks.
+            let qrow = unsafe { std::slice::from_raw_parts_mut(qp.get().add(r * n_in / 2), n_in / 2) };
+            let srow = unsafe { std::slice::from_raw_parts_mut(sp.get().add(r * bpr), bpr) };
+            let orow = unsafe { std::slice::from_raw_parts_mut(op.get().add(r * gpr), gpr) };
+            let prow = &packed[r * n_in / 2..(r + 1) * n_in / 2];
+            for g in 0..gpr {
+                let s = f16_to_f32(scales[r * gpr + g]);
+                orow[g] = f32_to_bf16((8.0 + f16_to_f32(offsets[r * gpr + g])) * s);
+                for blk in g * group / QBLOCK..(g + 1) * group / QBLOCK {
+                    srow[blk] = scales[r * gpr + g];
+                }
+            }
+            for blk in 0..bpr {
+                let p = &prow[blk * 16..blk * 16 + 16];
+                let nib = |e: usize| (p[e / 2] >> (4 * (e % 2))) & 15;
+                for j in 0..16 {
+                    qrow[blk * 16 + j] = nib(j) | (nib(j + 16) << 4);
+                }
+            }
+        }
+    });
+    Q4Matrix {
+        q: q.into(),
+        scales: sc.into(),
+        n_out,
+        n_in,
+        offsets: Some(Offsets { v: off.into(), group }),
+    }
+}
+
 /// Repacks an MLX affine 4-bit matrix (`w = scale * q + bias` per group of `group` elements, eight
 /// nibbles per little-endian u32, low nibble first) into Q4_0 layout plus per-group offsets:
 /// `scale * q + bias = scale * (q - 8) + (bias + 8 * scale)`. The nibbles carry over unchanged.

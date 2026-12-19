@@ -171,6 +171,9 @@ impl<'a> Model<'a> {
         let qkv = g.buf(nh * max_hd + 2 * max_kv * max_hd);
         let qo = g.buf(nh * max_hd);
         let att = g.buf(nh * max_hd);
+        // Muse Glimmer: the gates of the attended values.
+        let agate = g.buf(if cfg.glimmer { nh * max_hd } else { 1 });
+        let post_eps = cfg.post_eps();
         let ob = g.buf(h);
         let act = g.buf(max_inter);
         let act2 = g.buf(max_inter);
@@ -180,7 +183,8 @@ impl<'a> Model<'a> {
         g.hidden = hidden;
         g.n_hidden = h;
         if from == 0 {
-            g.embed = Some((&self.embed, (h as f32).sqrt()));
+            // (Muse Glimmer: the row as stored, normed by the graph's first op.)
+            g.embed = Some((&self.embed, if cfg.glimmer { 1.0 } else { (h as f32).sqrt() }));
             g.embed2 = self.ple.as_ref().map(|p| &p.embed);
         }
         g.rope_halves = vec![self.inv_freq_sliding.len(), self.inv_freq_full.len()];
@@ -275,6 +279,21 @@ impl<'a> Model<'a> {
         // The norm after each residual step is fused into it (`Op::AddNorm`), across layers too:
         // the input norm of a layer comes with the last step of the one before.
         let mut have_hn = false;
+        if cfg.glimmer && from == 0 {
+            // The input rows (token embeddings, soft tokens) through an RMS norm without a gain.
+            g.ops.push(Op::Norm {
+                x,
+                out: x,
+                w: None,
+                pre: 1.0,
+                n: h,
+                rows: 1,
+                x_stride: h,
+                out_stride: h,
+                eps,
+                add: false,
+            });
+        }
         for (l, layer) in self.layers.iter().enumerate() {
             if l < from || l >= upto {
                 continue;
@@ -302,6 +321,9 @@ impl<'a> Model<'a> {
                     qkv_jobs.push((layer.v.as_ref()?, n_kv * hd, h, hn, qkv.at((nh + n_kv) * hd), LinMode::Store));
                 }
             }
+            if let Some(ga) = &layer.attn_gate {
+                qkv_jobs.push((ga, nh * hd, h, hn, agate, LinMode::Store));
+            }
             put_all(&mut g, &qkv_jobs)?;
             g.ops.push(Op::QkRope {
                 qkv,
@@ -315,12 +337,12 @@ impl<'a> Model<'a> {
                 q_stride: hd,
                 k_off: nh * hd,
                 v_off: (nh + n_kv) * hd,
-                interleaved: false,
+                interleaved: cfg.glimmer_gguf,
                 q_norm: Some(&layer.q_norm),
                 k_norm: layer.k_norm.as_deref(),
                 eps,
                 rope: if layer.sliding { 0 } else { 1 },
-                v_norm: !cfg.gemma3,
+                v_norm: cfg.v_norm(),
                 v_from_k: layer.k_eq_v,
             });
             if self.inv_freq_sliding.len() * 2 != hd && layer.sliding || !layer.sliding && self.inv_freq_full.len() * 2 != hd {
@@ -335,12 +357,15 @@ impl<'a> Model<'a> {
                 hd,
                 scale: qscale,
                 window: layer.sliding.then_some(cfg.sliding_window),
-                gate: None,
+                gate: layer.attn_gate.as_ref().map(|_| (agate, hd)),
                 block: None,
             });
             put(&mut g, &layer.o, h, nh * hd, att, ob, LinMode::Store)?;
-            // A hooked point splits the fused residual step: add, hook, then the norm.
-            let mid = hooked(2 * l + 1).is_some();
+            // A hooked point splits the fused residual step: add, hook, then the norm. So does
+            // a norm after a sublayer with an eps of its own (Muse Glimmer): the fused step has
+            // one eps for both of its norms.
+            let split = post_eps != eps;
+            let mid = hooked(2 * l + 1).is_some() || split;
             g.ops.push(Op::AddNorm {
                 y: ob,
                 x,
@@ -348,7 +373,7 @@ impl<'a> Model<'a> {
                 scale: 1.0,
                 next: (!mid).then_some((hn, &layer.ln_pre_ffn[..])),
                 n: h,
-                eps,
+                eps: post_eps,
             });
             if mid {
                 steer(&mut g, 2 * l + 1);
@@ -366,7 +391,7 @@ impl<'a> Model<'a> {
                     n_in: h,
                     x: hn,
                     y: act,
-                    mode: LinMode::GeluPair,
+                    mode: if cfg.glimmer { LinMode::SiluPair } else { LinMode::GeluPair },
                 });
             } else {
                 put_all(
@@ -381,7 +406,7 @@ impl<'a> Model<'a> {
                     u: act,
                     out: act,
                     n: inter,
-                    gelu: true,
+                    gelu: !cfg.glimmer,
                 });
             }
             if let Some(e) = dense_edit {
@@ -478,7 +503,7 @@ impl<'a> Model<'a> {
                 g.ops.push(one(eo, ob, Some(&m.ln_post), true));
             }
             let ple = layer.ple.as_ref().zip(pli);
-            let post = hooked(2 * l + 2).is_some();
+            let post = hooked(2 * l + 2).is_some() || split;
             let last_next = (!post).then_some(next_norm);
             g.ops.push(Op::AddNorm {
                 y: ob,
@@ -487,7 +512,7 @@ impl<'a> Model<'a> {
                 scale: if ple.is_some() { 1.0 } else { layer.layer_scalar },
                 next: if ple.is_some() { None } else { last_next },
                 n: h,
-                eps,
+                eps: post_eps,
             });
             if let Some((pw, pli)) = ple {
                 put(&mut g, &pw.gate, p, h, x, gp, LinMode::Store)?;
@@ -539,6 +564,15 @@ impl<'a> Model<'a> {
             return Some(g);
         }
         put(&mut g, &self.head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?;
+        if let Some(m) = cfg.output_multiplier.filter(|_| cfg.glimmer) {
+            g.ops.push(Op::Ew {
+                kind: Ew::Scale(m as f32),
+                a: logits,
+                b: None,
+                out: logits,
+                n: cfg.vocab_size,
+            });
+        }
         if let Some(cap) = cfg.final_logit_softcapping {
             g.ops.push(Op::Ew {
                 kind: Ew::Softcap(cap as f32),

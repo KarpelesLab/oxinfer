@@ -370,8 +370,9 @@ impl Header {
             "nemochonk" | "mistral5" => crate::mistral5::MODEL_TYPE,
             "inkling2" => "inkling2",
             "inkling2_loop" => "inkling2_loop",
+            "muse-glimmer" => crate::glimmer::MODEL_TYPE,
             a => bail!(
-                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, minicpm5_moe and qwen2 are)"
+                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are)"
             ),
         })
     }
@@ -410,6 +411,9 @@ impl Header {
         }
         if crate::inkling::is_model_type(mt) {
             return crate::inkling::gguf_config(self);
+        }
+        if crate::glimmer::is_model_type(mt) {
+            return crate::glimmer::gguf_config(self);
         }
         if crate::minicpm::is_model_type(mt) {
             return self.minicpm5_config();
@@ -1206,6 +1210,10 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
     // Inkling-2: the release's naming.
     if matches!(arch, "inkling2" | "inkling2_loop") {
         return crate::inkling::gguf_name(&t.name, &t.ne);
+    }
+    // Muse Glimmer: the release's naming.
+    if arch == "muse-glimmer" {
+        return crate::glimmer::gguf_name(&t.name, &t.ne);
     }
     // Nemotron-H: transformers' naming.
     if matches!(arch, "nemotron_h" | "nemotron_h_moe") {

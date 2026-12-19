@@ -96,6 +96,26 @@ pub struct TextConfig {
     /// layer has the same head dim, and the layer pattern does not force a global last layer.
     #[serde(skip)]
     pub gemma3: bool,
+    /// Muse Glimmer (set from `model_type`, see [`crate::glimmer`]): Gemma 3's layer with the
+    /// token embedding RMS-normed instead of scaled, weightless query / key norms, queries times
+    /// [`Self::qk_scale_factor`], gated attention outputs, SiLU, an untied head, and the logits
+    /// times [`Self::output_multiplier`] before the soft cap.
+    #[serde(skip)]
+    pub glimmer: bool,
+    /// Muse Glimmer: the eps of the two norms after a sublayer (the others use `rms_norm_eps`).
+    #[serde(default)]
+    pub post_norm_eps: Option<f64>,
+    /// Muse Glimmer: the normed queries are multiplied by this.
+    #[serde(default)]
+    pub qk_scale_factor: Option<f64>,
+    /// Muse Glimmer: the head's logits are multiplied by this before the soft cap.
+    #[serde(default)]
+    pub output_multiplier: Option<f64>,
+    /// Muse Glimmer GGUF files (llama.cpp's `muse-glimmer`): the rows of the query and key
+    /// projections are in the order of a rotary embedding over adjacent pairs, the norm gains
+    /// are stored with their `1 +` and the query norm's with `qk_scale_factor`.
+    #[serde(default)]
+    pub glimmer_gguf: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +191,11 @@ impl TextConfig {
     pub fn from_json(raw: serde_json::Value) -> Result<Self> {
         let mt = raw.get("model_type").and_then(|v| v.as_str()).unwrap_or_default();
         let gemma3 = mt == "gemma3" || mt == "gemma3_text";
+        let glimmer = crate::glimmer::is_model_type(mt);
         let mut text = raw.get("text_config").cloned().unwrap_or(raw);
+        if glimmer && let Some(o) = text.as_object_mut() {
+            crate::glimmer::text_config(o)?;
+        }
         if gemma3 && let Some(o) = text.as_object_mut() {
             for (k, v) in GEMMA3_DEFAULTS {
                 if o.get(k).is_none_or(|x| x.is_null()) {
@@ -200,6 +224,7 @@ impl TextConfig {
         }
         let mut cfg: TextConfig = serde_json::from_value(text).context("parse text config")?;
         cfg.gemma3 = gemma3;
+        cfg.glimmer = glimmer;
         if cfg.bidirectional() && (gemma3 || cfg.use_bidirectional_attention.as_ref().is_some_and(|v| v == "all")) {
             // As transformers' Gemma3TextConfig: the stored window spans both directions, so each
             // side sees `window / 2` (keys less than `window / 2 + 1` positions away).
@@ -239,9 +264,24 @@ impl TextConfig {
         self.query_pre_attn_scalar.map_or(1.0, |s| s.powf(-0.5) as f32)
     }
 
-    /// RMSNorm weight offset: Gemma 3 scales by `1 + weight`.
+    /// RMSNorm weight offset: Gemma 3 and Muse Glimmer scale by `1 + weight` (a Glimmer GGUF
+    /// file stores the sum).
     pub fn norm_offset(&self) -> f32 {
-        if self.gemma3 { 1.0 } else { 0.0 }
+        if self.gemma3 || (self.glimmer && !self.glimmer_gguf) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether the values are RMS-normed (Gemma 4).
+    pub fn v_norm(&self) -> bool {
+        !self.gemma3 && !self.glimmer
+    }
+
+    /// The eps of the norms after the attention and after the MLP.
+    pub fn post_eps(&self) -> f32 {
+        self.post_norm_eps.unwrap_or(self.rms_norm_eps) as f32
     }
 
     fn finalize(&mut self) -> Result<()> {
@@ -258,6 +298,7 @@ impl TextConfig {
             bail!("layer_types has {} entries, expected {}", lt.len(), self.num_hidden_layers);
         }
         if !self.gemma3
+            && !self.glimmer
             && let Some(last) = lt.last_mut()
         {
             *last = "full_attention".to_string();
