@@ -6314,12 +6314,21 @@ impl PendingTurn {
             }
             Lm::Mistral5 { model, sess } => {
                 let base = sess.pos;
-                let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
-                let logits = model.logits(&hs[hs.len() - model.cfg.dim..], 1);
+                // (A prompt's last token in a server: a row of the other requests' next
+                // step when there are some, and the reply then goes on in those steps.)
+                let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
+                    Some(r) => r,
+                    None => {
+                        let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
+                        (model.logits(&hs[hs.len() - model.cfg.dim..], 1), None)
+                    }
+                };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(sess.pos);
                 if max == 0 {
                     empty(0.0)
+                } else if row.is_some() {
+                    generate::decode(*model, sess, logits, sampler, stop, max, &mut cb)
                 } else if model.mtp_depth() > 0 && !crate::batch::contended() {
                     // The multi-token prediction head's rounds, until another request decodes
                     // on the model: then plain steps, which join theirs in batched ones.

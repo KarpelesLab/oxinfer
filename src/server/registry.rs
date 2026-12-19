@@ -1554,6 +1554,11 @@ impl Registry {
                         .parse()
                         .map_err(|_| anyhow::anyhow!("prompt_burst: expected milliseconds, got {v:?}"))?;
                 }
+                if let Some(v) = spec.option("prompt_rows") {
+                    b.prompt_rows = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("prompt_rows: expected a count of tokens, got {v:?}"))?;
+                }
                 if let Some(v) = spec.option("prompt_share") {
                     let gb: f64 = v
                         .parse()

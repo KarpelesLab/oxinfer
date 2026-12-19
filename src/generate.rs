@@ -149,6 +149,22 @@ pub trait TextLm: Sync {
     fn forward_batch(&self, sess: &mut [&mut Self::Sess], tokens: &[u32]) -> Vec<Vec<f32>> {
         sess.iter_mut().zip(tokens).map(|(s, &t)| self.forward(s, &[t])).collect()
     }
+    /// A pass of `tokens` of a prompt (appended to `sess`) read together with the passes of
+    /// the other requests that wait for the model, where the family has a pass of several
+    /// sessions' prompts whose rows are the bits of each session's own pass
+    /// ([`Self::forward_runs`]; the implementation asks [`crate::batch::prompt_run`]): its
+    /// hidden states (`[tokens, hidden]`). None, with nothing run, when the pass is the
+    /// request's own to read ([`TextLm::prefill_hidden`]): by default, always.
+    fn prompt_run(&self, _sess: &mut Self::Sess, _tokens: &[u32]) -> Option<Vec<f32>> {
+        None
+    }
+    /// The prompt passes `runs` (the tokens appended to each session) and their hidden
+    /// states, each as [`Self::forward_hidden_mm`] of the session's own tokens gives them,
+    /// bit for bit. A family that offers [`Self::prompt_run`] reads the weights once for all
+    /// of them; by default the sessions run one after the other.
+    fn forward_runs(&self, runs: &mut [(&mut Self::Sess, &[u32])]) -> Vec<Vec<f32>> {
+        runs.iter_mut().map(|(s, t)| self.forward_hidden_mm(s, t, &[])).collect()
+    }
     /// Whether a decode step of `sess` that reads a prompt's last token
     /// ([`crate::batch::prompt_head`]) gives the logits the engine takes after a prompt's own
     /// pass, bit for bit: [`prompt_row`] reads the token as a step (a row beside other
@@ -540,7 +556,12 @@ fn prefill_inner<M: TextLm + ?Sized>(
             .collect();
         let tr = Instant::now();
         PROMPT_AHEAD.with(|a| a.set(ids.len() - end));
-        hs = model.prefill_hidden(sess, c, &local, end == ids.len());
+        // (With the other requests' prompts that wait, where the family reads them as one
+        // pass: `TextLm::prompt_run`.)
+        hs = match local.is_empty().then(|| model.prompt_run(sess, c)).flatten() {
+            Some(hs) => hs,
+            None => model.prefill_hidden(sess, c, &local, end == ids.len()),
+        };
         PROMPT_AHEAD.with(|a| a.set(0));
         if crate::batch::trace() {
             eprintln!(

@@ -121,6 +121,9 @@ impl ModelSpec {
     /// - `prompt_burst`: chat models, the milliseconds a batched step waits for the short prompts
     ///   of requests that came together ([`crate::batch::BatchOptions::prompt_burst`], default
     ///   250; 0: one step between two prompts);
+    /// - `prompt_rows`: chat models, the most prompt tokens one pass reads for several
+    ///   requests that wait together ([`crate::batch::BatchOptions::prompt_rows`], default 512;
+    ///   0: every request reads its own prompt);
     /// - `prompt_share`: chat models, the GiB of prompt states the sessions keep in memory for
     ///   each other's waiting requests ([`crate::batch::BatchOptions::prompt_share`], default 4;
     ///   0: every request reads its whole prompt).
@@ -144,6 +147,7 @@ impl ModelSpec {
         "decode_chunk",
         "decode_share",
         "prompt_burst",
+        "prompt_rows",
         "prompt_share",
     ];
 

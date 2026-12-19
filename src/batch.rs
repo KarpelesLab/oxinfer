@@ -93,6 +93,15 @@ pub struct BatchOptions {
     /// requests arriving together start with is read once). Default 4 GiB (and never more
     /// than an eighth of the memory the system can give); 0: every request reads its own.
     pub prompt_share: u64,
+    /// The most prompt tokens one pass reads for several requests at once: the short prompts
+    /// (256 tokens or fewer left) of requests that wait together are read as rows of one
+    /// pass of the model, as many of them as fit in this many rows, where the family has
+    /// such a pass ([`crate::generate::TextLm::prompt_run`]: Mistral 5 on a CUDA device),
+    /// each with the bits of its own pass. The weights are read once for them, a step of
+    /// the replies goes between two such passes and not between two prompts, and the
+    /// requests of one pass have their first tokens together. Default 512; 0: every request
+    /// reads its own prompt.
+    pub prompt_rows: usize,
 }
 
 /// 0: not set (the backend's preference), 1: on, 2: off.
@@ -135,6 +144,7 @@ impl Default for BatchOptions {
             decode_share: 90,
             prompt_burst: 250,
             prompt_share: 4 << 30,
+            prompt_rows: 512,
         }
     }
 }
@@ -256,10 +266,29 @@ struct Pending {
     first: bool,
 }
 
+/// Runs the prompt passes `runs` (each a type-erased `&mut M::Sess` and its tokens' address
+/// and count) of the model (`&M`) as one pass: the hidden states of each.
+type RunsFn = unsafe fn(model: usize, runs: &[(usize, usize, usize)]) -> Vec<Vec<f32>>;
+
+/// A prompt pass that waits to be read with others' ([`prompt_run`]).
+#[derive(Clone, Copy)]
+struct Run {
+    id: u64,
+    model: usize,
+    sess: usize,
+    tokens: usize,
+    len: usize,
+    /// Passes of one key may be rows of one pass ([`crate::generate::TextLm::prompt_run`]).
+    key: u64,
+    run: RunsFn,
+}
+
 /// What the group's scheduler hands the model to next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Grant {
     Batch,
+    /// The prompt passes that wait together, as one pass ([`Group::run_runs`]).
+    Runs,
     Solo(u64),
     /// A batch waits for its rows (until the deadline), or nothing waits.
     Wait,
@@ -279,6 +308,12 @@ struct St {
     /// Members waiting for something other requests hold ([`parked`]).
     parked: usize,
     pending: Vec<Pending>,
+    /// Prompt passes that wait to be read together ([`prompt_run`]), oldest first, and the
+    /// hidden states of those that were, by member (None: the pass failed).
+    runs: Vec<Run>,
+    runs_done: Vec<(u64, Option<Vec<f32>>)>,
+    /// The last job was such a pass.
+    last_runs: bool,
     /// Batched steps wait ([`Group::hold_steps`]).
     steps_held: usize,
     /// Logits of finished batched rows by member (None: the batch failed).
@@ -317,6 +352,11 @@ pub struct GroupStats {
     pub turns: u64,
     /// The most rows a step ran.
     pub widest: u64,
+    /// Passes that read several requests' prompts at once, the prompts they read and the
+    /// most one read ([`BatchOptions::prompt_rows`]).
+    pub prompt_passes: u64,
+    pub prompt_runs: u64,
+    pub prompt_widest: u64,
 }
 
 /// [`Group::hold_steps`] while it lives.
@@ -331,6 +371,8 @@ impl Drop for StepsHeld<'_> {
 }
 
 const BATCH: u64 = u64::MAX;
+/// The holder while a pass reads several requests' prompts ([`Group::run_runs`]).
+const RUNS: u64 = u64::MAX - 1;
 
 /// A job of a request with at most this many prompt tokens left to read does not wait for the
 /// decoding requests' share ([`BatchOptions::decode_share`]): a new short request gets its
@@ -444,8 +486,17 @@ impl Group {
             (s, None) => s,
         };
         let held = st.steps_held > 0;
+        // The prompt passes that wait to be read together go once the requests that may join
+        // them have had their turn (a job of a short prompt: it registers its own pass or
+        // reads it), a batched step between two such passes as between two jobs; the other
+        // jobs (a round, a long prompt's chunk) take turns with them.
+        let runs = !st.runs.is_empty();
+        let joins = |rem: usize| rem > 0 && rem <= SHORT_PROMPT;
         match next {
-            Some((id, rem)) if !ready || held || st.last_batch || self.burst(st, rem) => Grant::Solo(id),
+            Some((id, rem)) if (joins(rem) || !runs || st.last_runs) && (!ready || held || st.last_batch || self.burst(st, rem)) => {
+                Grant::Solo(id)
+            }
+            _ if runs && (!ready || held || st.last_batch) => Grant::Runs,
             _ if ready && !held => Grant::Batch,
             _ => Grant::Wait,
         }
@@ -473,7 +524,7 @@ impl Group {
     fn replying(&self, st: &St) -> usize {
         st.decoding
             + st.queue.iter().filter(|q| q.1 <= SHORT_PROMPT).count()
-            + usize::from(matches!(st.holder, Some(h) if h != BATCH) && !st.turn_long)
+            + usize::from(matches!(st.holder, Some(h) if h != BATCH && h != RUNS) && !st.turn_long)
     }
 
     /// What is left of the replies' share of the device after a long prompt's chunk
@@ -528,7 +579,7 @@ impl Group {
                 .max(Duration::from_micros(100))
         });
         // (A job waiting for the turn goes when the decoding requests' share ends.)
-        let share = self.shared(&st).filter(|_| !st.queue.is_empty());
+        let share = self.shared(&st).filter(|_| !st.queue.is_empty() || !st.runs.is_empty());
         let timeout = match (gather, share) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -567,6 +618,7 @@ impl Group {
                     st.turn_from = Some(Instant::now());
                     st.turn_long = remaining > SHORT_PROMPT;
                     st.last_batch = false;
+                    st.last_runs = false;
                     st.stats.turns += 1;
                     drop(st);
                     if told.is_some()
@@ -641,6 +693,7 @@ impl Group {
         let idle = st.freed.map(|f| f.elapsed());
         st.holder = Some(BATCH);
         st.last_batch = true;
+        st.last_runs = false;
         st.last_long = false;
         st.stats.batches += 1;
         st.stats.rows += n as u64;
@@ -702,6 +755,86 @@ impl Group {
         let now = Instant::now();
         st.freed = Some(now);
         st.batch_end = Some((now, now.duration_since(t0)));
+        self.cv.notify_all();
+        st
+    }
+}
+
+impl Group {
+    /// Runs the oldest waiting prompt pass and those that may be rows of one pass with it
+    /// (its model's and key's, in the order they came, while they fit in
+    /// [`BatchOptions::prompt_rows`] rows) as one pass, the lock released while it runs;
+    /// their hidden states go to `runs_done`.
+    fn run_runs<'a>(&'a self, mut st: MutexGuard<'a, St>) -> MutexGuard<'a, St> {
+        let (model, key, cap) = (st.runs[0].model, st.runs[0].key, self.opts.prompt_rows.max(1));
+        let mut rows = 0;
+        let mut take = Vec::new();
+        st.runs.retain(|r| {
+            let fits = r.model == model && r.key == key && (take.is_empty() || rows + r.len <= cap);
+            if fits {
+                rows += r.len;
+                take.push(*r);
+            }
+            !fits
+        });
+        let t0 = Instant::now();
+        st.holder = Some(RUNS);
+        st.last_batch = false;
+        st.last_runs = true;
+        st.last_long = false;
+        st.stats.prompt_passes += 1;
+        st.stats.prompt_runs += take.len() as u64;
+        st.stats.prompt_widest = st.stats.prompt_widest.max(take.len() as u64);
+        drop(st);
+        // Any failure (a panic in the model) fails the passes instead of leaving them waiting.
+        struct Fail<'g>(&'g Group, Vec<u64>);
+        impl Drop for Fail<'_> {
+            fn drop(&mut self) {
+                if self.1.is_empty() {
+                    return;
+                }
+                let mut st = self.0.lock();
+                st.runs_done.extend(self.1.iter().map(|&id| (id, None)));
+                st.holder = None;
+                drop(st);
+                self.0.cv.notify_all();
+            }
+        }
+        let mut fail = Fail(self, take.iter().map(|r| r.id).collect());
+        let out = {
+            let _run = crate::engine::run_lock();
+            let _rows = InBatch::new();
+            let runs: Vec<(usize, usize, usize)> = take.iter().map(|r| (r.sess, r.tokens, r.len)).collect();
+            // SAFETY: every pass's thread waits in `prompt_run` until its result is in
+            // `runs_done`, so its session and tokens are not used elsewhere, and the model
+            // outlives the pass; the passes taken are of one model (one `RunsFn`).
+            let run = std::panic::AssertUnwindSafe(|| unsafe { (take[0].run)(model, &runs) });
+            match std::panic::catch_unwind(run) {
+                Ok(out) => out,
+                Err(p) => {
+                    let why = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                    self.lock().failed_why = why;
+                    std::panic::resume_unwind(p)
+                }
+            }
+        };
+        fail.1.clear();
+        if trace() {
+            eprintln!(
+                "[prompts: {} of them as one pass of {rows} tokens, ran in {:.2} ms]",
+                take.len(),
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let mut st = self.lock();
+        for (r, h) in take.iter().zip(out) {
+            st.runs_done.push((r.id, Some(h)));
+        }
+        st.holder = None;
+        st.freed = Some(Instant::now());
         self.cv.notify_all();
         st
     }
@@ -872,7 +1005,7 @@ pub fn yield_now() {
     };
     let waiting = {
         let st = g.lock();
-        !st.queue.is_empty() || !st.pending.is_empty()
+        !st.queue.is_empty() || !st.pending.is_empty() || !st.runs.is_empty()
     };
     if !waiting {
         return;
@@ -1113,6 +1246,89 @@ pub fn decoding() -> Decoding {
     }
 }
 
+unsafe fn run_runs<M: crate::generate::TextLm>(model: usize, runs: &[(usize, usize, usize)]) -> Vec<Vec<f32>> {
+    // SAFETY: see `Group::run_runs`: `model` is a `&M`, each run a distinct `&mut M::Sess` and
+    // the tokens its thread holds.
+    let model = unsafe { &*(model as *const M) };
+    let mut rs: Vec<(&mut M::Sess, &[u32])> = runs
+        .iter()
+        .map(|&(s, t, n)| unsafe { (&mut *(s as *mut M::Sess), std::slice::from_raw_parts(t as *const u32, n)) })
+        .collect();
+    model.forward_runs(&mut rs)
+}
+
+/// A pass of a request's prompt (`tokens` appended to `sess`: a part between two of its cuts,
+/// or a chunk of one) read with the passes of the other requests that wait for the model, as
+/// rows of one pass ([`crate::generate::TextLm::forward_runs`]; `key`: the passes of one key
+/// may share a pass): its hidden states. None, with nothing run, when the request reads it
+/// itself: the thread is in no group or alone in it, the group reads no prompts together
+/// ([`BatchOptions::prompt_rows`] 0), the request has more than 256 tokens left to read (a
+/// long prompt's chunks take their turns with the replies' share), or no other request
+/// waits.
+///
+/// The thread comes with the turn (a prompt's pass) and leaves with it. Between the two it
+/// gives the turn up with its pass registered: the requests that wait for the turn get it in
+/// their order and register their own, and when none is left to come the passes run as one,
+/// on the thread of one of them. 16 requests of Mistral 5 Nano that came together read their
+/// prompts one after the other before, a batched step of the replies between every two
+/// (docs/mistral-5.md has the figures).
+pub fn prompt_run<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, tokens: &[u32], key: u64) -> Option<Vec<f32>> {
+    let (g, id, rem) = CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|c| c.holding)
+            .map(|c| (c.group.clone(), c.id, c.remaining))
+    })?;
+    if g.opts.prompt_rows == 0 || rem > SHORT_PROMPT || tokens.is_empty() {
+        return None;
+    }
+    let mut st = g.lock();
+    // (Someone to read with: a pass that waits, or a request with a prompt that waits for
+    // the turn.)
+    if st.members < 2 || (st.runs.is_empty() && !st.queue.iter().any(|q| q.1 > 0 && q.1 <= SHORT_PROMPT)) {
+        return None;
+    }
+    let run = CURRENT.with(|c| {
+        let mut b = c.borrow_mut();
+        let c = b.as_mut()?;
+        c.holding = false;
+        c.run.take()
+    });
+    drop(run);
+    st.runs.push(Run {
+        id,
+        model: model as *const M as usize,
+        sess: sess as *mut M::Sess as usize,
+        tokens: tokens.as_ptr() as usize,
+        len: tokens.len(),
+        key,
+        run: run_runs::<M>,
+    });
+    g.end_turn(&mut st);
+    // (To register is not a job: the next request that waits goes at once, with no batched
+    // step in between.)
+    st.last_batch = true;
+    g.cv.notify_all();
+    let hs = loop {
+        if let Some(i) = st.runs_done.iter().position(|d| d.0 == id) {
+            let (_, r) = st.runs_done.swap_remove(i);
+            let why = st.failed_why.clone();
+            drop(st);
+            break r.unwrap_or_else(|| match why {
+                Some(w) if w.starts_with(crate::gpu::PASS_LOST) => panic!("{w}"),
+                Some(w) => panic!("a pass over several prompts failed: {w}"),
+                None => panic!("a pass over several prompts failed"),
+            });
+        }
+        match g.grant(&st) {
+            Grant::Runs => st = g.run_runs(st),
+            _ => st = g.wait(st),
+        }
+    };
+    ensure_turn();
+    Some(hs)
+}
+
 unsafe fn run_rows<M: crate::generate::TextLm>(model: usize, sess: &[usize], tokens: &[u32]) -> Vec<Vec<f32>> {
     // SAFETY: see `Group::run_batch`: `model` is a `&M`, each `sess` a distinct `&mut M::Sess`.
     let model = unsafe { &*(model as *const M) };
@@ -1312,6 +1528,124 @@ mod tests {
             Grant::Batch,
             "the burst's time is over"
         );
+    }
+
+    /// A model that reads several sessions' prompts as one pass: a token's "hidden state" is
+    /// the token plus its position in its session.
+    struct Reader {
+        passes: AtomicUsize,
+        widest: AtomicUsize,
+        alone: AtomicUsize,
+        running: AtomicUsize,
+    }
+    impl crate::generate::TextLm for Reader {
+        type Sess = usize;
+        fn new_session(&self) -> usize {
+            0
+        }
+        fn hidden_size(&self) -> usize {
+            1
+        }
+        fn n_layers(&self) -> usize {
+            1
+        }
+        fn session_len(&self, s: &usize) -> usize {
+            *s
+        }
+        fn forward_hidden_mm(&self, s: &mut usize, t: &[u32], _: &[(usize, &[f32])]) -> Vec<f32> {
+            self.alone.fetch_add(1, Ordering::SeqCst);
+            self.read(s, t)
+        }
+        fn logits(&self, h: &[f32], _: usize) -> Vec<f32> {
+            h.to_vec()
+        }
+        fn prompt_run(&self, s: &mut usize, t: &[u32]) -> Option<Vec<f32>> {
+            // (Passes of an even and of an odd first token do not go together.)
+            prompt_run(self, s, t, u64::from(t[0] % 2))
+        }
+        fn forward_runs(&self, runs: &mut [(&mut usize, &[u32])]) -> Vec<Vec<f32>> {
+            assert!(in_batch());
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            self.widest.fetch_max(runs.len(), Ordering::SeqCst);
+            assert!(runs.iter().all(|r| r.1[0] % 2 == runs[0].1[0] % 2), "passes of two keys together");
+            runs.iter_mut().map(|(s, t)| self.read(s, t)).collect()
+        }
+    }
+    impl Reader {
+        fn read(&self, s: &mut usize, t: &[u32]) -> Vec<f32> {
+            assert_eq!(self.running.fetch_add(1, Ordering::SeqCst), 0, "two jobs at once");
+            std::thread::sleep(Duration::from_micros(300));
+            let hs = t.iter().enumerate().map(|(i, &t)| (*s + i + t as usize) as f32).collect();
+            *s += t.len();
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            hs
+        }
+    }
+
+    /// The short prompts of requests that wait together are read as one pass
+    /// ([`prompt_run`]), each with what its own pass gives: all of one key in one pass when
+    /// they fit in [`BatchOptions::prompt_rows`], in as many passes as that takes when they do
+    /// not, each request for itself with 0, and a long prompt's chunks never.
+    #[test]
+    fn prompts_that_wait_together_are_one_pass() {
+        // (rows a pass, first tokens, tokens a prompt) -> (passes, widest, read alone)
+        let case = |prompt_rows: usize, firsts: &[u32], len: usize| {
+            let model = Arc::new(Reader {
+                passes: AtomicUsize::new(0),
+                widest: AtomicUsize::new(0),
+                alone: AtomicUsize::new(0),
+                running: AtomicUsize::new(0),
+            });
+            let g = Group::new(BatchOptions {
+                prompt_rows,
+                ..Default::default()
+            });
+            // The turn is held until every request waits for it.
+            let held = enter(&g);
+            let threads: Vec<_> = firsts
+                .iter()
+                .enumerate()
+                .map(|(i, &first)| {
+                    let (model, g) = (model.clone(), g.clone());
+                    std::thread::spawn(move || {
+                        let ids: Vec<u32> = (0..len as u32).map(|j| first + 2 * j * (i as u32 + 1)).collect();
+                        let _m = join(&g, ids.len());
+                        ensure_turn();
+                        let mut s = 3 * i;
+                        let hs = crate::generate::prefill(&*model, &mut s, &ids, 1024, &[]);
+                        assert_eq!(s, 3 * i + len);
+                        let want: Vec<f32> = ids.iter().enumerate().map(|(j, &t)| (3 * i + j + t as usize) as f32).collect();
+                        assert_eq!(hs, want, "request {i}");
+                    })
+                })
+                .collect();
+            let t0 = Instant::now();
+            while g.lock().queue.len() < firsts.len() && t0.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(g.lock().queue.len(), firsts.len(), "the requests do not wait for the turn");
+            drop(held);
+            for t in threads {
+                t.join().unwrap();
+            }
+            let st = g.stats();
+            assert_eq!(st.prompt_passes as usize, model.passes.load(Ordering::SeqCst));
+            let st = g.lock();
+            assert!(st.runs.is_empty() && st.runs_done.is_empty() && st.holder.is_none());
+            (
+                model.passes.load(Ordering::SeqCst),
+                model.widest.load(Ordering::SeqCst),
+                model.alone.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(case(512, &[2, 4, 6, 8, 10], 40), (1, 5, 0), "five prompts, one pass");
+        assert_eq!(case(512, &[2, 3, 4, 5, 6], 40), (2, 3, 0), "two keys, a pass each");
+        assert_eq!(case(100, &[2, 4, 6, 8, 10], 40), (3, 2, 0), "passes of 100 rows at most");
+        assert_eq!(case(0, &[2, 4, 6], 40), (0, 0, 3), "each for itself");
+        assert_eq!(case(512, &[2], 40), (0, 0, 1), "a request alone reads its own");
+        // (Long prompts: chunks of 1024 tokens, each a job of its request.)
+        let (passes, _, alone) = case(512, &[2, 4], 300);
+        assert_eq!((passes, alone), (0, 2), "long prompts keep their own passes");
     }
 
     /// A request that gives its prompt's last token as a row while it holds the turn
