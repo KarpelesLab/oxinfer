@@ -1148,6 +1148,11 @@ pub struct Mistral5Model<'a> {
     layers: Vec<Layer<'a>>,
     /// Weight streaming: unit `l` is block `l`, the last one the LM head.
     stream: Option<crate::stream::StreamHook>,
+    /// Whether the files fit the memory there was at the load: a device that reads a
+    /// release's experts where the host has them locks their pages
+    /// ([`crate::gpu::Backend::matvec_packed`]), which a checkpoint larger than memory must
+    /// not ask for (its pages have to come and go).
+    fits_memory: bool,
     /// How a release's MXFP4 experts are used.
     experts: ExpertsMode,
     /// How a release's FP8-scaled matrices are used.
@@ -1858,6 +1863,7 @@ impl<'a> Mistral5Model<'a> {
             final_norm,
             layers,
             stream: None,
+            fits_memory: crate::platform::available_memory().is_none_or(|av| files.total_bytes() <= av),
             mtp: None,
             experts,
             trunk,
@@ -2551,7 +2557,7 @@ impl<'a> Mistral5Model<'a> {
         let n = off[used.len()];
         let w = |which: usize| -> Vec<Packed> { used.iter().map(|&e| m.packed[e][which]).collect() };
         let mut a = vec![0f32; n * f];
-        packed_products(&w(0), &off, f, l, &xs, &mut a, self.stream.is_none());
+        packed_products(&w(0), &off, f, l, &xs, &mut a, self.lockable());
         let clamp = self.cfg.clamp;
         for_chunks(&mut a, f, true, |_, r| act(r, clamp));
         if let Some(k) = hook {
@@ -2561,7 +2567,7 @@ impl<'a> Mistral5Model<'a> {
             }
         }
         let mut o = vec![0f32; n * l];
-        packed_products(&w(1), &off, l, f, &a, &mut o, self.stream.is_none());
+        packed_products(&w(1), &off, l, f, &a, &mut o, self.lockable());
         for (j, &e) in used.iter().enumerate() {
             for (i, &(ti, w)) in rows[e].iter().enumerate() {
                 axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
@@ -2642,7 +2648,7 @@ impl<'a> Mistral5Model<'a> {
             // On a device that reads them where the host has them, all of them do: each
             // expert is swept once per few of its rows by the kernels of the steps, where
             // the host's GEMM is bound by its decoding.
-            let all = !m.packed.is_empty() && self.stream.is_none() && packed_on_device();
+            let all = !m.packed.is_empty() && self.lockable() && packed_on_device();
             let sparse = |e: usize| !m.packed.is_empty() && (all || count[e] <= SPARSE_ROWS);
             if (0..ne).any(|e| count[e] > 0 && sparse(e)) {
                 let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
@@ -2716,6 +2722,13 @@ impl<'a> Mistral5Model<'a> {
         }
         rmsnorm_f32w_rows_inplace(&mut y, l, &m.norm, c.norm_eps);
         y
+    }
+
+    /// Whether the experts' pages may be locked in memory for a device to read them in place:
+    /// not when the checkpoint is streamed from storage or was larger than the memory there
+    /// was at the load.
+    fn lockable(&self) -> bool {
+        self.stream.is_none() && self.fits_memory
     }
 
     /// The positions each of the `t` tokens attends to: None while a token sees at most `topk`

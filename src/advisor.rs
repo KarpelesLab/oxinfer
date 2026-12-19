@@ -339,8 +339,9 @@ const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
 /// Mistral 5 Nano (measured on a DGX Spark, see docs/mistral-5.md).
-const MISTRAL5_NANO: &str = "tested on a DGX Spark (CPU and CUDA): 10.5-11 tok/s, four replies at once 21 tok/s together, prompts 78 tok/s on \
-     the CPU and 124 with CUDA; images, tools and the reasoning effort on both chat APIs; mapped, nothing copied at the load; \
+const MISTRAL5_NANO: &str = "tested on a DGX Spark: 19 tok/s with CUDA (the steps' products on the device; 24 with --quant q8, 31 with q4) \
+     and 11 on its CPU, eight replies at once 47 tok/s together, prompts 138 tok/s with CUDA and 78 on the CPU, 67 for one of 65,536 tokens \
+     (20 KiB of session a token); images, tools and the reasoning effort on both chat APIs; mapped, nothing copied at the load; \
      --mtp drafts with its own head (no faster there)";
 /// Mistral 5 Flash (docs/mistral-5.md).
 const MISTRAL5_FLASH: &str = "tested on a DGX Spark, streamed (258 GB against 121 GB of memory, 216 GB of experts read on demand): 1.8-3.4 tok/s, \
@@ -860,10 +861,10 @@ pub const CATALOG: &[Model] = &[
     .speed(34.0, 52)
     .moe()
     .note(MISTRAL5_FLASH),
-    // llama.cpp's conversion (the `nemochonk` architecture); the repository has no mmproj file,
-    // so images need `--mmproj` with Serveurperso/NemoChonk-Nano-95B-A7B-Preview-GGUF's.
+    // llama.cpp's conversion (the `nemochonk` architecture). The repository was
+    // `...-Preview-GGUF` until December (that name redirects) and now holds an mmproj file.
     Model::new(
-        "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF:Q4_K_M",
+        "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF:Q4_K_M",
         Kind::Chat,
         95.2,
         59.1,
@@ -872,7 +873,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
     .speed(3.94, 40)
     .moe()
-    .note("tested on a DGX Spark (CPU and CUDA): 18-21 tok/s, four replies at once 28 tok/s together, prompts 121 tok/s on the CPU and 153 with CUDA; images with --mmproj and the file of Serveurperso/NemoChonk-Nano-95B-A7B-Preview-GGUF (3.4 GB); further from the release than the release itself (KL 1e-2 to 2e-2 on a short prompt)"),
+    .note("tested on a DGX Spark (CPU and CUDA): 18-21 tok/s, four replies at once 28 tok/s together, prompts 121 tok/s on the CPU and 153 with CUDA (measured before the steps' products went to the device); images with the repository's mmproj file (3.4 GB); the same repository's MXFP4_MOE (53.4 GB) gives 22 tok/s with its trunk on an RTX 5080; further from the release than the release itself (KL 1e-2 to 2e-2 on a short prompt)"),
     // LongCat-2.5 and LongCat-2.0: never run (3.5 TB each); the agreement with the published code
     // is measured on tiny checkpoints, the loader on the releases' headers, and
     // LongCat-Flash-Lite-Sparse (the same architecture) was run on its real weights. Bytes per

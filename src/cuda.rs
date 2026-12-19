@@ -459,6 +459,35 @@ pub(crate) fn host_states() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
+/// Locks the pages `m` lies in into memory (`mlock`, which reads them in first): for memory
+/// of a mapped file that the device is to read where the host has it
+/// ([`Backend::matvec_packed`]). False where the system refuses (`RLIMIT_MEMLOCK`, no memory)
+/// and off unix. The lock lasts as long as the mapping.
+fn pin_pages(m: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn getpagesize() -> i32;
+            fn mlock(addr: *const c_void, len: usize) -> i32;
+        }
+        if m.is_empty() {
+            return true;
+        }
+        // SAFETY: no memory is read or written; the range is whole pages around `m`.
+        unsafe {
+            let ps = (getpagesize() as usize).max(1);
+            let a = m.as_ptr() as usize / ps * ps;
+            let e = (m.as_ptr() as usize + m.len()).next_multiple_of(ps);
+            mlock(a as *const c_void, e - a) == 0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        false
+    }
+}
+
 /// Whether [`Backend::matvec_rows`] hands the kernels the caller's own input and result
 /// buffers ([`host_states`]'s device: a GPU that walks the host's page tables).
 /// `OXINFER_CUDA_HOST_ROWS=0` copies them through the staging buffers as on other devices.
@@ -1667,6 +1696,8 @@ pub struct CudaBackend {
     /// The matrices [`Backend::matvec_packed`] has read in place (by address): their pages
     /// were touched on the host once.
     packed_seen: Mutex<std::collections::HashSet<usize>>,
+    /// Set when a lock of such a matrix's pages was refused: no more of them are taken.
+    packed_off: std::sync::atomic::AtomicBool,
     /// bf16, q8, q4
     funcs: [*mut c_void; 3],
     /// GEMM over affine Q4 weights.
@@ -1820,6 +1851,7 @@ impl CudaBackend {
             wcache: Default::default(),
             gg: Mutex::new(std::collections::HashMap::new()),
             packed_seen: Mutex::new(std::collections::HashSet::new()),
+            packed_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
             func_q4a,
             conv_funcs,
@@ -3751,14 +3783,20 @@ impl Backend for CudaBackend {
     }
 
     fn takes_packed(&self) -> bool {
-        host_rows() && self.bind() && self.packed_kernels().is_some()
+        host_rows() && !self.packed_off.load(Ordering::Relaxed) && self.bind() && self.packed_kernels().is_some()
     }
 
     /// On a device that walks the host's page tables (`host_rows`): the `K_OQ4` matvec
     /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
-    /// input and result pointers the host's own. A matrix's pages are read once on the host
-    /// before its first product (a page the process has not mapped costs the device a fault
-    /// each).
+    /// input and result pointers the host's own.
+    ///
+    /// A matrix's pages are locked in memory before its first product ([`pin_pages`]), which
+    /// also reads them in. They are a mapped file's, which the system takes back when it
+    /// wants memory, and the device does not see that happen: with another file being read
+    /// beside a 16,384-token prompt of Mistral 5 Nano, the logits after it were 0.36 from a
+    /// quiet run's (KL 8e-4), and the same bytes once the pages were locked
+    /// (docs/mistral-5.md). Where a lock is refused the matrix and every later one are the
+    /// host's ([`Backend::takes_packed`] then says so).
     fn matvec_packed(&self, jobs: &mut [crate::gpu::PackedJob]) -> bool {
         let fits = |j: &crate::gpu::PackedJob| {
             (1..=ROWS_MAX).contains(&j.t)
@@ -3769,7 +3807,7 @@ impl Backend for CudaBackend {
                 && j.y.len() >= j.t * j.n_out
                 && (1..=HOST_ROWS_MAX).contains(&(j.t * j.n_out))
         };
-        if jobs.is_empty() || !host_rows() || !jobs.iter().all(fits) || !self.bind() {
+        if jobs.is_empty() || !host_rows() || self.packed_off.load(Ordering::Relaxed) || !jobs.iter().all(fits) || !self.bind() {
             return false;
         }
         let Some(k) = self.packed_kernels() else { return false };
@@ -3777,15 +3815,12 @@ impl Backend for CudaBackend {
         {
             let mut seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
             for j in jobs.iter() {
-                if seen.insert(j.codes.as_ptr() as usize) {
-                    for m in [j.codes, j.scales] {
-                        let mut sum = 0u8;
-                        for i in (0..m.len()).step_by(4096).chain([m.len() - 1]) {
-                            // SAFETY: inside `m`.
-                            sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&m[i]) });
-                        }
-                        std::hint::black_box(sum);
+                if !seen.contains(&(j.codes.as_ptr() as usize)) {
+                    if !pin_pages(j.codes) || !pin_pages(j.scales) {
+                        self.packed_off.store(true, Ordering::Relaxed);
+                        return false;
                     }
+                    seen.insert(j.codes.as_ptr() as usize);
                 }
             }
         }
@@ -5071,6 +5106,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `pin_pages` locks the pages a slice lies in, wherever it starts and ends in them: the
+    /// process's locked memory (`VmLck`) grows by them where the system allows the lock, and
+    /// nothing is read or changed.
+    #[test]
+    fn pin_pages_locks_the_range() {
+        fn locked_kb() -> Option<u64> {
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            s.lines().find(|l| l.starts_with("VmLck:"))?.split_whitespace().nth(1)?.parse().ok()
+        }
+        assert!(pin_pages(&[]));
+        let v = vec![7u8; 1 << 20];
+        let before = locked_kb();
+        let ok = pin_pages(&v[1000..(1 << 20) - 1000]);
+        if let (true, Some(b), Some(a)) = (ok, before, locked_kb()) {
+            assert!(a >= b + 512, "locked {b} kB before and {a} kB after a megabyte");
+        }
+        assert!(v.iter().all(|&x| x == 7));
     }
 
     /// `matvec_packed`: MXFP4 as Mistral 5's releases store it, read where the host has it, 1
