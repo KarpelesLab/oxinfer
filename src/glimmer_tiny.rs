@@ -58,7 +58,7 @@ impl Rng {
 /// The vision part of [`tiny_config`].
 pub fn tiny_vision() -> Value {
     json!({
-        "hidden_act": "gelu", "hidden_size": 32, "intermediate_size": 64, "layer_norm_eps": 1e-5,
+        "hidden_act": "gelu", "hidden_size": 64, "intermediate_size": 128, "layer_norm_eps": 1e-5,
         "layer_types": ["window_attention", "full_attention", "window_attention"],
         "max_position_embeddings": 16, "merge_size": 2, "model_type": "muse_glimmer_vision",
         "num_attention_heads": 2, "num_hidden_layers": 3, "patch_size": 2, "patch_temporal": 2,
@@ -81,7 +81,7 @@ pub fn tiny_config(vocab: usize, over: Value) -> Value {
         "image_token_id": id("<|patch|>"),
         "video_token_id": id("<|video|>"),
         "model_type": "muse_glimmer",
-        "out_hidden_size": 128,
+        "out_hidden_size": 256,
         "projector_hidden_act": "gelu",
         "projector_hidden_size": 48,
         "text_config": {
@@ -418,8 +418,9 @@ pub fn nvfp4(x: &[f32]) -> (Vec<u8>, Vec<u8>, f32, Vec<f32>) {
 /// `quantization_config.quant_method: modelopt`): the decoder's matrices, embedding and head
 /// as `weight` (packed E2M1 codes), `weight_scale` (E4M3, one per 16 weights) and
 /// `weight_scale_2` (the tensor's factor), the MLP's projections with the scale of their
-/// quantized activations (`input_scale`: [`crate::glimmer::nvfp4_act`]); everything else in
-/// bf16. Returns the tensors the codes stand for.
+/// quantized activations (`input_scale`: [`crate::glimmer::nvfp4_act`]); the vision tower's
+/// `mlp.fc1` in NVFP4 too and its other matrices in MXFP8 (`weight` in E4M3,
+/// `weight_scale_inv`); everything else in bf16. Returns the tensors the codes stand for.
 pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<usize>, Vec<f32>)>> {
     let mut config = config.clone();
     config["quantization_config"] = json!({
@@ -432,7 +433,29 @@ pub fn write_tiny_nvfp4(dir: &Path, config: &Value) -> Result<Vec<(String, Vec<u
     for (name, shape, x) in tensors(&config) {
         let text = name.starts_with("model.language_model.") || name == "lm_head.weight";
         let base = name.trim_end_matches(".weight").to_string();
-        if shape.len() != 2 || !text {
+        // The tower's layers: `mlp.fc1` in NVFP4 like the decoder's, the others in MXFP8 (E4M3
+        // weights, a power of two per 32 of a row as an E8M0 byte).
+        let tower = shape.len() == 2 && name.starts_with("model.vision_tower.layers.");
+        if tower && !base.ends_with("mlp.fc1") {
+            let (rows, cols) = (shape[0], shape[1]);
+            anyhow::ensure!(cols % 32 == 0, "{name}: {cols} columns in blocks of 32");
+            let (mut w, mut e, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+            for blk in x.chunks(32) {
+                let amax = blk.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-30);
+                let p = (amax / 448.0).log2().ceil() as i32;
+                e.push((p + 127) as u8);
+                for &v in blk {
+                    let b = crate::glimmer::e4m3_byte((v.abs() * 2f32.powi(-p)).min(448.0));
+                    w.push(b | if v < 0.0 { 0x80 } else { 0 });
+                    vals.push((crate::ggml::e4m3_to_f32(b) * 2f32.powi(p)).copysign(v));
+                }
+            }
+            ts.push((name.clone(), shape.clone(), Data::F8(w)));
+            ts.push((format!("{base}.weight_scale_inv"), vec![rows, cols / 32], Data::U8(e)));
+            deq.push((name, shape, vals));
+            continue;
+        }
+        if shape.len() != 2 || !(text || tower) {
             deq.push((
                 name.clone(),
                 shape.clone(),

@@ -5329,6 +5329,14 @@ impl Engine {
             Family::Mistral5 => {
                 bail!("this checkpoint has no vision tower (for a GGUF model: no mmproj file beside it; set the mmproj option)")
             }
+            Family::Glimmer if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
+            Family::Glimmer if crate::glimmer_vision::GlimmerVisionConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
+            Family::Glimmer if crate::gguf::is_gguf(&self.info.path) => {
+                bail!(
+                    "this checkpoint has no vision tower (for a GGUF model: no muse-glimmer-1.5 mmproj file beside it; set the mmproj option)"
+                )
+            }
+            Family::Glimmer => bail!("this checkpoint has no vision tower (text only)"),
             Family::Inkling2 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
             Family::Inkling2 if crate::inkling_vision::Inkling2VisionConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
             Family::Inkling2 if crate::gguf::is_gguf(&self.info.path) => {
@@ -8526,7 +8534,28 @@ mod tests {
         crate::qwen::tiny::write(&q, false, false).unwrap();
         let qdraft = q.join("dspark-draft");
         crate::qwen::tiny::write_draft(&qdraft, 11).unwrap();
+        // Muse Glimmer with its DFlash-2 drafter: the bf16 pair, and the NVFP4 release's.
+        let gl = |form: &str| {
+            use crate::glimmer::tiny;
+            let d = crate::testdir::path(&format!("glimmer-engine-d{tag}-{form}"));
+            let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}));
+            let draft = d.join("dspark-draft");
+            let dform = if form == "nvfp4" {
+                tiny::write_tiny_nvfp4(&d, &config).unwrap();
+                tiny::DraftForm::Nvfp4
+            } else {
+                tiny::write_tiny(&d, &config).unwrap();
+                tiny::DraftForm::Bf16
+            };
+            tiny::write_tiny_draft(&draft, &tiny::tiny_draft_config(tiny::TINY_VOCAB), dform).unwrap();
+            let with = vec![("draft", draft.display().to_string()), ("draft_fixed", "on".into())];
+            (d, with)
+        };
+        let (gl_bf, gl_bf_with) = gl("bf16");
+        let (gl_nv, gl_nv_with) = gl("nvfp4");
         vec![
+            ("Muse Glimmer DFlash-2", gl_bf, gl_bf_with),
+            ("Muse Glimmer NVFP4 DFlash-2", gl_nv, gl_nv_with),
             ("Inkling-2 MTP", ink, vec![("mtp", "on".into())]),
             ("DeepSeek V4 DSpark", ds, vec![("draft", draft.display().to_string())]),
             ("DeepSeek V4.1 DSpark", ds41, vec![("draft", draft41.display().to_string())]),
@@ -8575,7 +8604,13 @@ mod tests {
             let plain = turns(&mut draft_engine(&dir, &[]));
             assert!(spec.iter().map(|r| r.stats.drafted).sum::<usize>() > 0, "{name}: no drafts");
             let len1 = spec[0].stats.prompt_tokens;
-            assert!(spec[0].tokens.len() > 64, "{name}: a short first reply");
+            // (The tiny Muse Glimmer ends its reply sooner than the others.)
+            let long = if name.starts_with("Muse Glimmer") { 8 } else { 64 };
+            assert!(
+                spec[0].tokens.len() > long,
+                "{name}: a first reply of {} tokens",
+                spec[0].tokens.len()
+            );
             assert!(
                 spec[1].stats.cached_tokens + 1 >= len1,
                 "{name}: {} cached of {len1}",

@@ -167,6 +167,12 @@ class Files:
             s = E4M3[cut(self.raw(n + "_scale"))].astype(F)
             g = float(self.raw(n + "_scale_2").reshape(-1)[0])
             return v * np.repeat(s, 16, axis=1) * g
+        if self.has(n) and self.has(n + "_scale_inv"):
+            # MXFP8 (the NVFP4 release's vision tower): E4M3 weights, a power of two (an E8M0
+            # byte) per 32 of a row.
+            w = E4M3[cut(self.raw(n))].astype(np.float32)
+            e = cut(self.raw(n + "_scale_inv")).astype(np.int32) - 127
+            return (w * np.repeat(np.exp2(e.astype(np.float32)), w.shape[1] // e.shape[1], axis=1)).astype(F)
         if self.has(n):
             w = cut(self.raw(n))
             if self.t[n][2] == "I8":
@@ -179,6 +185,10 @@ class Files:
         s = np.repeat(s, g, axis=1)
         if self.has(n + "_offset"):
             w = (q + np.repeat(cut(self.raw(n + "_offset")), g, axis=1)) * s
+            # (REF_GLIMMER_INT4_FLOAT=1: the codes' values as a 4-bit kernel computes with
+            # them, without the rounding to bf16 the release's loader for transformers adds.)
+            if os.environ.get("REF_GLIMMER_INT4_FLOAT"):
+                return w.astype(F)
         else:
             w = q * s + np.repeat(cut(self.raw(n + "_min")), g, axis=1)
         return bf16_round(w).astype(F)
@@ -507,9 +517,11 @@ def main():
         v = [int(t) for t in opt["--image"].split(",")]
         gh, gw = v[0], v[1]
         rng = np.random.default_rng(v[2] if len(v) > 2 else 1)
-        px = rng.uniform(-1.0, 1.0, (gh * gw, 3 * 14 * 14)).astype(np.float32)
-        px = np.concatenate([px, px], -1)
+        vc = m.cfg["vision_config"]
+        px = rng.uniform(-1.0, 1.0, (gh * gw, 3 * vc["patch_size"] ** 2)).astype(np.float32)
+        px = np.concatenate([px] * vc.get("patch_temporal", 2), -1)
         res["pixels"] = px
+        res["grid"] = np.array([gh, gw], np.int64)
         img = m.image(px.astype(F), gh, gw)
         res["image"] = img
         x = np.concatenate([img, x])

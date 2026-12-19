@@ -288,7 +288,47 @@ fn main() -> Result<()> {
     eprintln!("[loaded in {:.1}s]", t0.elapsed().as_secs_f64());
     let vocab = m.cfg.vocab_size;
 
-    let ids = i64s(&st, "ids")?;
+    let mut ids = i64s(&st, "ids")?;
+    // An image of the reference: its soft tokens against ours, then in front of the prompt.
+    let mut image = Vec::new();
+    if st.info("pixels").is_some() {
+        use oxinfer::glimmer_vision::{GlimmerImage, GlimmerVision, GlimmerVisionConfig};
+        let (vc, side) = GlimmerVisionConfig::load_with(&dir, &oxinfer::pixtral::Mmproj::Auto)?.context("the model has no vision tower")?;
+        let side = side.map(|p| oxinfer::glimmer_vision::open_mmproj(&p)).transpose()?;
+        let t0 = std::time::Instant::now();
+        let tower = GlimmerVision::load(vc, side.as_ref().unwrap_or(&files), m.cfg.hidden_size)?;
+        let (grid, px) = (i64s(&st, "grid")?, f32s(&st, "pixels")?);
+        let (rows, cols) = (grid[0] as usize, grid[1] as usize);
+        // (The reference's rows hold the frame twice.)
+        let d = px.len() / (rows * cols) / tower.cfg.patch_temporal;
+        let patches: Vec<f32> = px
+            .chunks(d * tower.cfg.patch_temporal)
+            .flat_map(|r| r[..d].iter().copied())
+            .collect();
+        let t1 = std::time::Instant::now();
+        image = tower.encode(&GlimmerImage { patches, rows, cols });
+        let want = f32s(&st, "image")?;
+        // (The reference's rows are after the norm of the rows that enter the text model.)
+        let mut normed = image.clone();
+        m.embed_in(&mut normed);
+        let worst = normed.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let top = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+        println!(
+            "image: {rows}x{cols} patches, {} soft tokens, max diff {worst:.3e} (values up to {top:.2}); tower loaded in {:.2}s, encoded in {:.2}s",
+            want.len() / m.cfg.hidden_size,
+            (t1 - t0).as_secs_f64(),
+            t1.elapsed().as_secs_f64()
+        );
+        anyhow::ensure!(
+            image.len() == want.len(),
+            "image: {} values for the reference's {}",
+            image.len(),
+            want.len()
+        );
+        let mut all = vec![tower.cfg.image_token_id; image.len() / m.cfg.hidden_size];
+        all.extend(&ids);
+        ids = all;
+    }
     let refs = f32s(&st, "logits")?;
     let kept = refs.len() / vocab;
     let chunk = chunk.unwrap_or(ids.len()).max(1);
@@ -314,7 +354,14 @@ fn main() -> Result<()> {
                 feats_all.extend(feats);
                 hs
             }
-            _ => TextLm::forward_hidden_mm(&m, &mut sess, c, &[]),
+            _ => {
+                let h = m.cfg.hidden_size;
+                let mm: Vec<(usize, &[f32])> = (done..done + c.len())
+                    .filter(|&i| i * h < image.len())
+                    .map(|i| (i - done, &image[i * h..(i + 1) * h]))
+                    .collect();
+                TextLm::forward_hidden_mm(&m, &mut sess, c, &mm)
+            }
         };
         // (Only the rows the reference kept.)
         let from = (ids.len() - kept).saturating_sub(done).min(c.len());

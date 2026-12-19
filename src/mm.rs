@@ -273,6 +273,9 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     if let Some((ic, side)) = crate::inkling_vision::Inkling2VisionConfig::load_with(args.model, &args.mmproj)? {
         return prepare_inkling(src, files, text_hidden, ic, side);
     }
+    if let Some((gc, side)) = crate::glimmer_vision::GlimmerVisionConfig::load_with(args.model, &args.mmproj)? {
+        return prepare_glimmer(src, files, text_hidden, gc, side);
+    }
     if let Some((vc, token_id, side)) = crate::deepseek41_vision::load_with(args.model, &args.mmproj)? {
         return prepare_deepseek41(src, files, text_hidden, vc, token_id, side);
     }
@@ -552,6 +555,60 @@ fn prepare_inkling(
         text.push_str(crate::chat::InklingChat::IMAGE);
         text.push_str(&crate::chat::InklingChat::IMAGE_TOKEN.repeat(n));
         text.push_str("<|end_message|>");
+        feats.push(MmFeature {
+            token_id: tower.cfg.image_token_id,
+            emb,
+            n,
+            grids: Vec::new(),
+        });
+    }
+    Ok((text, feats))
+}
+
+/// Muse Glimmer images: each `<|image_start|>`, a placeholder per token of its grid and
+/// `<|image_end|>`, in front of the message's text. The image is resized to its grid of at
+/// most `--max-soft-tokens` tokens (the model's 4096 by default).
+fn prepare_glimmer(
+    src: &Sources,
+    files: &ModelFiles,
+    text_hidden: usize,
+    gc: crate::glimmer_vision::GlimmerVisionConfig,
+    side: Option<std::path::PathBuf>,
+) -> Result<(String, Vec<MmFeature>)> {
+    use crate::chat::GlimmerChat;
+    let args = src.req;
+    if src.n_videos() > 0 || src.n_audios() > 0 {
+        bail!("this model takes images only here (its video input is not implemented; no audio)");
+    }
+    if side.is_none() && crate::gguf::is_gguf(args.model) {
+        bail!("no mmproj file beside the GGUF model (give one with --mmproj)");
+    }
+    let t = Instant::now();
+    // A GGUF model's tower: the mmproj file, under the checkpoint's names.
+    let side = side.map(|p| crate::glimmer_vision::open_mmproj(&p)).transpose()?;
+    let tower = crate::glimmer_vision::GlimmerVision::load(gc, side.as_ref().unwrap_or(files), text_hidden)?;
+    let (mut text, mut feats) = (String::new(), Vec::new());
+    for i in 0..src.n_images() {
+        let (what, img) = src.image(i)?;
+        let px = tower.preprocess(&img.data, img.width, img.height, args.max_soft_tokens)?;
+        let emb = tower.encode(&px);
+        let n = emb.len() / text_hidden;
+        eprintln!(
+            "[image {what}: {}x{} -> {}x{} patches -> {} soft tokens, {:.2}s]",
+            img.width,
+            img.height,
+            px.cols,
+            px.rows,
+            n,
+            t.elapsed().as_secs_f64()
+        );
+        if let (Some(prefix), 0) = (args.dump_mm, i) {
+            dump(&format!("{}_pixels.bin", prefix.display()), &px.patches)?;
+            dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+        }
+        text.push_str(GlimmerChat::IMAGE_START);
+        text.push_str(&GlimmerChat::IMAGE_TOKEN.repeat(n));
+        text.push_str(GlimmerChat::IMAGE_END);
         feats.push(MmFeature {
             token_id: tower.cfg.image_token_id,
             emb,
