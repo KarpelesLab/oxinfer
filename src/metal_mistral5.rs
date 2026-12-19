@@ -18,7 +18,7 @@
 //! `decode_mvk_matches_single_token`), and the kernels of this family take a row per
 //! threadgroup or per grid row. So a row of a pass has the bits of its own one-token step.
 
-use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_spin};
+use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_then};
 use super::{Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::model::Lin;
 
@@ -217,25 +217,6 @@ fn release(be: &MetalBackend, id: Id) {
         let void: MsgVoid = be.o.msg_send();
         unsafe { void(id, be.sels.release) };
     }
-}
-
-/// How long a pass watches a command buffer before it sleeps until it completes
-/// ([`run_concurrent_spin`]; `OXINFER_MISTRAL5_SPIN_US`, 0: sleeps at once).
-fn spin() -> std::time::Duration {
-    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::time::Duration::from_micros(*US.get_or_init(|| {
-        std::env::var("OXINFER_MISTRAL5_SPIN_US")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    }))
-}
-
-/// Experiments: no barrier between a command buffer's operations (wrong results; what the
-/// stages cost).
-fn no_barriers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("OXINFER_MISTRAL5_NO_BARRIERS").is_some())
 }
 
 /// The pipelines of `SRC`, in [`NAMES`] order.
@@ -587,7 +568,7 @@ impl Engine {
     /// committed: whether it completed.
     fn segment(&self, seg: &[Step], pass: &Pass, mut island: Option<&mut dyn FnMut()>) -> bool {
         let _p = crate::prof::phase(18, "steps on the device: command buffers (encoded, run and waited for)");
-        let (ok, gpu) = run_concurrent_spin(
+        let (ok, gpu) = run_concurrent_then(
             self.be,
             &self.f,
             &[std::ops::Range { start: 0, end: 1 }],
@@ -597,7 +578,7 @@ impl Engine {
                     if matches!(s.op, Op::Cut(_) | Op::Join) {
                         continue;
                     }
-                    if !first && !s.beside && !no_barriers() {
+                    if !first && !s.beside {
                         e.barrier();
                     }
                     first = false;
@@ -611,49 +592,12 @@ impl Engine {
                     f();
                 }
             },
-            spin(),
         );
         crate::prof::phase_add(19, "steps on the device: the device's time in them", gpu);
         ok
     }
 
     fn encode(&self, e: &FastEnc, op: &Op, pass: &Pass) {
-        // XXX experiment: kinds of operations left out (`kind,kind`: wrong results) or encoded
-        // several times (`kind*n`): their time.
-        static SKIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let skip = SKIP.get_or_init(|| std::env::var("OXINFER_MISTRAL5_SKIP").unwrap_or_default());
-        let mut times = 1;
-        if !skip.is_empty() {
-            let kind = match op {
-                Op::Read { .. } => "read",
-                Op::Wr { .. } => "wr",
-                Op::Mv { m, .. } if m.w.n_out * m.w.n_in > 100_000_000 => "head",
-                Op::Mv { m, .. } if m.w.n_out * m.w.n_in >= 12_000_000 => "bigmv",
-                Op::Mv { .. } => "smallmv",
-                Op::Router { .. } => "router",
-                Op::Route { .. } => "route",
-                Op::Xp { .. } => "xp",
-                Op::XSum { .. } => "xsum",
-                Op::Gdp { .. } => "gdp",
-                _ => "",
-            };
-            for k in skip.split(',') {
-                match k.split_once('*') {
-                    Some((k, n)) if k == kind => times = n.parse().unwrap_or(1),
-                    None if k == kind => return,
-                    _ => {}
-                }
-            }
-        }
-        for i in 0..times {
-            if i > 0 && !no_barriers() {
-                e.barrier();
-            }
-            self.encode_one(e, op, pass);
-        }
-    }
-
-    fn encode_one(&self, e: &FastEnc, op: &Op, pass: &Pass) {
         let a = self.arena;
         let rows = pass.rows;
         match *op {

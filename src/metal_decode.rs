@@ -2210,23 +2210,7 @@ pub(crate) fn run_concurrent_then(
     f: &Fns,
     parts: &[std::ops::Range<usize>],
     encode: impl Fn(&FastEnc, std::ops::Range<usize>),
-    after: impl FnMut(Option<usize>),
-) -> (bool, f64) {
-    run_concurrent_spin(b, f, parts, encode, after, std::time::Duration::ZERO)
-}
-
-/// [`run_concurrent_then`], the caller's thread watching each command buffer's status for up
-/// to `spin` before it sleeps until the buffer completes: a short buffer's caller is then on
-/// its way some 100 us sooner than the system wakes a sleeping thread (measured on an M3
-/// Ultra, see docs/mistral-5.md), at the price of a core kept busy for that long. For passes
-/// made of many short buffers with host work between them.
-pub(crate) fn run_concurrent_spin(
-    b: &MetalBackend,
-    f: &Fns,
-    parts: &[std::ops::Range<usize>],
-    encode: impl Fn(&FastEnc, std::ops::Range<usize>),
     mut after: impl FnMut(Option<usize>),
-    spin: std::time::Duration,
 ) -> (bool, f64) {
     unsafe {
         let t0 = Instant::now();
@@ -2246,13 +2230,6 @@ pub(crate) fn run_concurrent_spin(
         let mut t_after = ta.elapsed();
         let mut ok = true;
         for (j, &cb) in cbs.iter().enumerate() {
-            if !spin.is_zero() {
-                // (Status 4 is completed, 5 an error: both end the buffer.)
-                let since = Instant::now();
-                while (f.status)(cb, f.s_status) < 4 && since.elapsed() < spin {
-                    std::hint::spin_loop();
-                }
-            }
             (f.void)(cb, f.s_wait);
             let st = match fail_injected() {
                 true => 5, // MTLCommandBufferStatusError
