@@ -2297,9 +2297,10 @@ fn lamq_ok(m: &crate::ggml::GgufMatrix) -> bool {
 }
 
 /// GGUF types with a matrix-unit GEMM (`mma_<TYPE>` / `mmag_<TYPE>` in `MMA_SHADER_SRC`): all but
-/// F32, whose values would lose precision as half, and MXFP4 / NVFP4 (which have the GEMMs but
-/// no decode matvec, so they are not in [`GGUF_GPU_TYPES`]; NVFP4, with its tensor-wide factor,
-/// no pair GEMMs either).
+/// F32, whose values would lose precision as half, and MXFP4 / NVFP4 (which have the GEMMs
+/// and are not in [`GGUF_GPU_TYPES`]: MXFP4 has no decode matvec, and NVFP4's, which take its
+/// tensor-wide factor, are the decode plans' own, `decode::MvFmt::of_dense`; NVFP4 has no
+/// pair GEMMs either).
 const GGUF_MMA_TYPES: [GgmlType; 26] = [
     GgmlType::MXFP4,
     GgmlType::NVFP4,

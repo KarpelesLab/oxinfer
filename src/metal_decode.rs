@@ -4334,6 +4334,24 @@ impl MetalBackend {
         let mut streamed: Vec<StreamedMv> = Vec::new();
         let mut experts: Vec<StreamedExperts> = Vec::new();
         let mut max_len = usize::MAX;
+        // Whether prefill plans fuse a norm with the half rows of the GEMM after it
+        // (`pf_norm_half`, which sums in another order than the norm alone). Not in a graph
+        // with quantized MLP inputs (Muse Glimmer's NVFP4 form): a plan that copies residuals
+        // out for a drafter has a copy between some of those norms and their GEMMs and
+        // cannot fuse them, a rounding apart from the plan that can, and behind 104
+        // quantizers that was another reply with a drafter than without (the released
+        // weights on an M3 Ultra: parted at token 29 of 256; the same 256 since). The
+        // unfused norms cost a 11069-token prompt nothing measurable.
+        let quantized = g.ops.iter().any(|o| {
+            matches!(
+                o,
+                Op::Ew {
+                    kind: crate::gpu::decode::Ew::Nvfp4Act { .. },
+                    ..
+                }
+            )
+        });
+        let pf_norm_half = || pf_norm_half() && !quantized;
         // Prefill plans: Gemma 4's MoE layer tails (see `pf_moe_tails`).
         let tails = if pf && pf_norm_half() && pf_moe_tail() {
             pf_moe_tails(g)
