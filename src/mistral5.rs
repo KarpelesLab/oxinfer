@@ -544,6 +544,14 @@ struct Moe<'a> {
     /// The experts of a release read where they are stored (`w1` and `w2` are then empty):
     /// see [`ExpertsMode`].
     packed: Vec<[Packed<'a>; 2]>,
+    /// The part of one mapped file that holds every tensor of `packed` (address, bytes), for a
+    /// device that reads them in place through one buffer (Metal's steps); None where they
+    /// are not all in one mapped file.
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    span: Option<(usize, usize)>,
     shared: Mlp<'a>,
 }
 
@@ -1157,6 +1165,9 @@ pub struct Mistral5Model<'a> {
     experts: ExpertsMode,
     /// How a release's FP8-scaled matrices are used.
     trunk: TrunkMode,
+    /// The steps on a Metal device (`mistral5_gpu.rs`), built at the first one.
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    dev: dev::Steps,
 }
 
 /// Weight streaming for a checkpoint that does not fit in memory (as Mistral Large 4).
@@ -1493,6 +1504,16 @@ impl<'a> Loader<'a, '_> {
                 .map(|s| s.into_inner().unwrap().expect("every expert was loaded"))
                 .collect()
         };
+        let span = self.files.mappings().and_then(|maps| {
+            let rs = packed.iter().flatten().flat_map(|p| p.mem_ranges());
+            let (lo, hi) = rs.fold((usize::MAX, 0), |(lo, hi), (a, n)| (lo.min(a), hi.max(a + n)));
+            (lo < hi
+                && maps.iter().any(|m| {
+                    let base = m.bytes.as_ptr() as usize;
+                    base <= lo && hi <= base + m.bytes.len()
+                }))
+            .then_some((lo, hi - lo))
+        });
         let bn = format!("{p}router_biases");
         Ok(Moe {
             router: self.getf(&format!("{p}gate.weight"), ne * h)?,
@@ -1503,6 +1524,7 @@ impl<'a> Loader<'a, '_> {
             w1: experts("w1", f, l)?,
             w2: experts("w2", l, f)?,
             packed,
+            span,
             shared: self.mlp(&format!("{p}shared_experts."), f)?,
         })
     }
@@ -1693,6 +1715,10 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
     sel
 }
 
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+#[path = "mistral5_gpu.rs"]
+mod dev;
+
 /// Whether a pass's products on a device are the float32 ones ([`crate::gpu::exact_here`]):
 /// `OXINFER_MISTRAL5_GPU_EXACT=1` / `0`, else on a Metal GPU without matrix units
 /// ([`crate::gpu::metal_half_gemms_without_units`]), whose default products round their
@@ -1770,8 +1796,14 @@ fn device_step_min() -> usize {
 fn device_steps() -> bool {
     static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let Some(b) = crate::gpu::active() else { return false };
-    SET.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_STEPS").ok().map(|v| v.trim() != "0"))
-        .unwrap_or_else(|| b.name().starts_with("cuda"))
+    let set = SET.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_STEPS").ok().map(|v| v.trim() != "0"));
+    // (Metal runs a step as a few command buffers of its own, `mistral5_gpu.rs`: a
+    // submission a product costs more there than the host's read of the matrix, and is
+    // only what `=products` asks for, to measure it.)
+    if b.name().starts_with("metal") {
+        return std::env::var("OXINFER_MISTRAL5_DEVICE_STEPS").is_ok_and(|v| v.trim() == "products");
+    }
+    set.unwrap_or_else(|| b.name().starts_with("cuda"))
 }
 
 /// Sessions a pass of [`Mistral5Model::forward_rows`] takes: the tokens the step kernels take
@@ -1867,6 +1899,8 @@ impl<'a> Mistral5Model<'a> {
             mtp: None,
             experts,
             trunk,
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            dev: Default::default(),
         })
     }
 
@@ -2034,6 +2068,10 @@ impl<'a> Mistral5Model<'a> {
         let c = &self.cfg;
         let _unit = crate::stream::enter(&self.stream, self.layers.len());
         let _timer = prof::start(Cat::Head);
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        if let Some(l) = self.dev_logits(hidden, t) {
+            return l;
+        }
         let mut logits = vec![0f32; t * c.vocab_size];
         linear(&self.lm_head, c.vocab_size, c.dim, hidden, t, &mut logits);
         logits
@@ -2180,6 +2218,14 @@ impl<'a> Mistral5Model<'a> {
         let nf = layers.len();
         feats.clear();
         feats.resize(t * nf * h, 0.0);
+        // A short pass on a Metal device (`mistral5_gpu.rs`): the blocks below are then left out.
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        let dev = match (&iv, t <= decode_max_tokens()) {
+            (None, true) => self.dev_blocks(&mut [&mut *sess], &x, t, true, layers, feats, rec.as_mut()),
+            _ => None,
+        };
+        #[cfg(not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
+        let dev: Option<Vec<f32>> = None;
         let mut capture = |l: usize, x: &[f32]| {
             for (k, _) in layers.iter().enumerate().filter(|e| *e.1 == l) {
                 for ti in 0..t {
@@ -2193,7 +2239,7 @@ impl<'a> Mistral5Model<'a> {
         let mut xa = vec![0f32; t * h];
         let mut sc = vec![0f32; t * h];
         let mut o = vec![0f32; t * h];
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter().enumerate().filter(|_| dev.is_none()) {
             let _unit = crate::stream::enter(&self.stream, l);
             capture(l, &x);
             self.read(&x, t, &layer.conn.read, &layer.norm, &mut xa);
@@ -2224,9 +2270,15 @@ impl<'a> Mistral5Model<'a> {
             }
             point(2 * l + 2, &mut x);
         }
-        capture(self.layers.len(), &x);
-        let mut out = vec![0f32; t * h];
-        self.read(&x, t, &self.final_read, &self.final_norm, &mut out);
+        let out = match dev {
+            Some(out) => out,
+            None => {
+                capture(self.layers.len(), &x);
+                let mut out = vec![0f32; t * h];
+                self.read(&x, t, &self.final_read, &self.final_norm, &mut out);
+                out
+            }
+        };
         sess.pos += t;
         // The head's cache: the input of each position whose next token this pass read.
         if let (Some(hd), Some(ms), Some(emb)) = (&self.mtp, sess.mtp.as_mut(), emb) {
@@ -2271,6 +2323,8 @@ impl<'a> Mistral5Model<'a> {
                 .collect();
         }
         let max = rows_width();
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        let max = max.max(self.dev_rows());
         if n > max {
             // (Passes of about the same size: 9 sessions as 5 and 4.)
             let per = n.div_ceil(n.div_ceil(max));
@@ -2300,10 +2354,15 @@ impl<'a> Mistral5Model<'a> {
         for s in sess.iter_mut() {
             s.rec = None;
         }
+        // On a Metal device (`mistral5_gpu.rs`): the blocks below are then left out.
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        let dev = self.dev_blocks(sess, &x, n, false, &[], &mut [], None);
+        #[cfg(not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
+        let dev: Option<Vec<f32>> = None;
         let mut xa = vec![0f32; n * h];
         let mut sc = vec![0f32; n * h];
         let mut o = vec![0f32; n * h];
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter().enumerate().filter(|_| dev.is_none()) {
             let _unit = crate::stream::enter(&self.stream, l);
             self.read(&x, n, &layer.conn.read, &layer.norm, &mut xa);
             if let Ffn::Moe(_, w, norm) = &layer.ffn {
@@ -2347,8 +2406,14 @@ impl<'a> Mistral5Model<'a> {
                 self.write(&mut x, n, fc, &o);
             }
         }
-        let mut out = vec![0f32; n * h];
-        self.read(&x, n, &self.final_read, &self.final_norm, &mut out);
+        let out = match dev {
+            Some(out) => out,
+            None => {
+                let mut out = vec![0f32; n * h];
+                self.read(&x, n, &self.final_read, &self.final_norm, &mut out);
+                out
+            }
+        };
         for (i, s) in sess.iter_mut().enumerate() {
             s.pos += 1;
             if let (Some(hd), Some(ms)) = (&self.mtp, s.mtp.as_mut()) {
@@ -2578,6 +2643,13 @@ impl<'a> Mistral5Model<'a> {
     /// The routed experts' output in the latent space, RMS-normed (`[t, latent]`), for the
     /// routed input `sc` (`[t, dim]`).
     fn routed(&self, block: usize, m: &Moe, sc: &[f32], t: usize, hook: Option<&NeuronHook>) -> Vec<f32> {
+        self.routed_from(block, m, sc, None, t, hook)
+    }
+
+    /// [`Self::routed`], with `lat` the shortcut's projection to the experts' latent space
+    /// where the caller has it already (a step on a Metal device, whose products are the
+    /// device's).
+    fn routed_from(&self, block: usize, m: &Moe, sc: &[f32], lat: Option<Vec<f32>>, t: usize, hook: Option<&NeuronHook>) -> Vec<f32> {
         let c = &self.cfg;
         let (h, mc) = (c.dim, &c.moe);
         let (ne, f, l) = (mc.experts, mc.hidden, mc.latent);
@@ -2598,8 +2670,11 @@ impl<'a> Mistral5Model<'a> {
                 s.need_parts(block, &used);
             }
         }
-        let mut lat = vec![0f32; t * l];
-        linear(&m.down, l, h, sc, t, &mut lat);
+        let lat = lat.unwrap_or_else(|| {
+            let mut lat = vec![0f32; t * l];
+            linear(&m.down, l, h, sc, t, &mut lat);
+            lat
+        });
         let mut y = vec![0f32; t * l];
         if !m.packed.is_empty() && t <= decode_max_tokens() {
             // A release's experts where they are stored, in decoding and in the few tokens of
@@ -2724,6 +2799,18 @@ impl<'a> Mistral5Model<'a> {
         y
     }
 
+    /// Tests and reports: whether the steps run as command buffers of the family's own on a
+    /// Metal device (`mistral5_gpu.rs`), and then whether the routed experts are the
+    /// device's too (read where the file has them) rather than the host's beside it. None
+    /// where the steps are the host's.
+    #[doc(hidden)]
+    pub fn metal_steps(&self) -> Option<bool> {
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        return self.dev_experts();
+        #[allow(unreachable_code)]
+        None
+    }
+
     /// Whether the experts' pages may be locked in memory for a device to read them in place:
     /// not when the checkpoint is streamed from storage or was larger than the memory there
     /// was at the load.
@@ -2794,6 +2881,27 @@ impl<'a> Mistral5Model<'a> {
             xa,
             t,
         );
+        let att = self.attn_mix(a, xa, q, &k, &v, t, seqs);
+        linear(&a.o, h, nh * hd, &att, t, out);
+    }
+
+    /// What an attention block does between its projections and its output matrix: the
+    /// queries `q` (`[t, heads * head_dim]`), keys and values (`[t, kv heads * head_dim]`) of
+    /// the rows `xa`, over each run's cache and the positions its indexer chooses; the
+    /// attention's output before the output matrix.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_mix(
+        &self,
+        a: &Attn,
+        xa: &[f32],
+        mut q: Vec<f32>,
+        k: &[f32],
+        v: &[f32],
+        t: usize,
+        seqs: &mut [(usize, usize, &mut LayerCache)],
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let (h, nh, nkv, hd) = (c.dim, c.n_heads, c.n_kv_heads, c.head_dim);
         // The shared attention kernels score with scale 1.
         scale_inplace(&mut q, (hd as f32).powf(-0.5));
         let mut att = vec![0f32; t * nh * hd];
@@ -2835,7 +2943,7 @@ impl<'a> Mistral5Model<'a> {
             r0 += t;
         }
         debug_assert_eq!(r0, t);
-        linear(&a.o, h, nh * hd, &att, t, out);
+        att
     }
 
     /// The Gated DeltaProduct mixer over `xa` (`[t, H]`) into `out`, updating each run's
@@ -2845,8 +2953,8 @@ impl<'a> Mistral5Model<'a> {
         let _p = prof::phase(13, "recurrent blocks (projections, convolutions, scan)");
         let c = &self.cfg;
         let g = &c.gdp;
-        let (h, nh, r, dk, dv, kn) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
-        let (ch, inner) = (g.channels(), g.inner());
+        let (h, nh, r, dk, dv) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim);
+        let inner = g.inner();
         let (nq, nk, nv) = (nh * dk, nh * r * dk, nh * r * dv);
         let mut q = vec![0f32; t * nq];
         let mut k = vec![0f32; t * nk];
@@ -2867,6 +2975,21 @@ impl<'a> Mistral5Model<'a> {
             xa,
             t,
         );
+        let z = self.gdp_mix(m, [&q, &k, &v, &gate, &decay, &beta], t, seqs);
+        linear(&m.out, h, inner, &z, t, out);
+    }
+
+    /// What a recurrent block does between its projections and its output matrix: the
+    /// convolution over `q | k | v`, the recurrence and the gated norm of each run, from the
+    /// projections `p` (`q`, `k`, `v`, `gate`, `decay`, `beta`, `[t, _]` each); the block's
+    /// output before the output matrix (`[t, inner]`).
+    fn gdp_mix(&self, m: &Gdp, p: [&[f32]; 6], t: usize, seqs: &mut [GdpSeq]) -> Vec<f32> {
+        let [q, k, v, gate, decay, beta] = p;
+        let c = &self.cfg;
+        let g = &c.gdp;
+        let (nh, r, dk, dv, kn) = (g.heads, g.householder, g.qk_dim, g.v_dim, g.kernel);
+        let (ch, inner) = (g.channels(), g.inner());
+        let (nq, nk, nv) = (nh * dk, nh * r * dk, nh * r * dv);
         let eps = c.norm_eps;
         let mut z = vec![0f32; t * inner];
         let mut r0 = 0;
@@ -2930,7 +3053,7 @@ impl<'a> Mistral5Model<'a> {
             r0 += t;
         }
         debug_assert_eq!(r0, t);
-        linear(&m.out, h, inner, &z, t, out);
+        z
     }
 
     /// The recurrence of a recurrent block over `t` tokens, head by head: `mixed` is `q | k |

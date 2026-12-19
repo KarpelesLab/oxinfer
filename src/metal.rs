@@ -65,6 +65,8 @@ pub(crate) mod inkling_draft;
 pub(crate) mod lamq;
 #[path = "metal_libcache.rs"]
 pub(crate) mod libcache;
+#[path = "metal_mistral5.rs"]
+pub(crate) mod mistral5;
 #[path = "metal_onnx.rs"]
 mod onnx;
 #[path = "metal_prefill.rs"]

@@ -1412,7 +1412,7 @@ const MXFP4_ROWS: (usize, usize) = (2, 2);
 
 /// `mxfp4_h`: for a byte of an MXFP4 block, its two E2M1 values (ggml's doubled table) as halves,
 /// the low nibble's in the low 16 bits (the `mvxd_MXFP4` kernels' dots).
-fn mxfp4_half_pairs() -> String {
+pub(crate) fn mxfp4_half_pairs() -> String {
     let h = |n: usize| half::f16::from_f32(crate::ggml::tables::KVALUES_MXFP4[n] as f32).to_bits() as u32;
     let mut s = String::from("constant uint mxfp4_h[256] = {");
     for b in 0..256usize {

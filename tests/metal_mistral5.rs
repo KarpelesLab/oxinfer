@@ -1,11 +1,15 @@
 //! Mistral 5 on Metal, on a tiny random checkpoint wide enough for the device's products
-//! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts): the family has no decode plan, so a
-//! prompt's long passes send their matrix products to the device and one-token steps run on
-//! the CPU. The device's prompt passes must agree with the CPU's in the same chunks (bit for
-//! bit with float32 products: `gpu_exact`, and the family's default on a GPU without matrix
-//! units; within the rounding of half-precision operands on one that has them), the steps
-//! after a device prompt too, the multi-token prediction head's drafts must be the CPU's, and
-//! a reply through the engine must not depend on the device.
+//! (`oxinfer::mistral5::tiny`, 64 wide, MXFP4 experts). A prompt's long passes send their
+//! matrix products to the device's GEMMs; one-token steps, passes of up to 7 tokens and steps
+//! of several sessions run as a few command buffers of the family's own (`mistral5_gpu.rs`:
+//! the residual streams, the trunk's products and a release's routed experts on the device,
+//! the recurrences and the attention on the host between them). The device's prompt passes
+//! must agree with the CPU's in the same chunks (bit for bit with float32 products:
+//! `gpu_exact`, and the family's default on a GPU without matrix units; within the rounding
+//! of half-precision operands on one that has them), the steps within float32 rounding, a
+//! pass of 2 to 7 tokens and a step of 2 to 16 sessions must have the bits of the device's
+//! one-token steps, the multi-token prediction head's drafts must be the CPU's, and a reply
+//! through the engine must not depend on the device.
 //! (`tests/cuda_mistral5.rs` is the same on CUDA.)
 //!
 //! Its own test binary: it installs the process-wide GPU backend and lowers its floor for a
@@ -92,9 +96,19 @@ fn mistral5_prompt_products_on_the_device() {
     // to M4: `mistral5::gpu_exact`) or round their operands to half precision.
     let floats = oxinfer::gpu::metal_half_gemms_without_units();
     // (Quantized at the load too, as `--quant` does: the device reads those formats in place.)
-    for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
-        let mut m = Mistral5Model::load(cfg.clone(), &files, quant).unwrap();
-        m.load_mtp(&files).unwrap();
+    // (Mapped, as the engine opens a release: the device then reads the routed experts where
+    // the file has them. Read into memory, they are the host's beside the device's products.)
+    let mapped_files = ModelFiles::open(&dir, false).unwrap();
+    for (quant, mapped) in [
+        (Quant::Bf16, true),
+        (Quant::Bf16, false),
+        (Quant::Q8, true),
+        (Quant::Q4, true),
+        (Quant::Q4, false),
+    ] {
+        let files = if mapped { &mapped_files } else { &files };
+        let mut m = Mistral5Model::load(cfg.clone(), files, quant).unwrap();
+        m.load_mtp(files).unwrap();
         let (h, v) = (m.cfg.dim, m.cfg.vocab_size);
         let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
 
@@ -143,6 +157,12 @@ fn mistral5_prompt_products_on_the_device() {
                 dev.0.len()
             );
             assert!(dp <= tol, "chunks of {chunk}: the prompt's states differ by {dp} (up to {scale})");
+            // (Quantized weights: the steps are float32 sums on the device and round their
+            // activations to int8 on the CPU, which on a tiny random model moves the routes:
+            // they are held to the prompt as one pass below.)
+            if quant != Quant::Bf16 {
+                continue;
+            }
             assert!(ds <= tol, "chunks of {chunk}: the steps' states differ by {ds} (up to {scale})");
             // (A pass of 7 tokens or fewer never goes to the device but here, and the CPU computes
             // it with its one-token kernels, whose sums are in another order.)
@@ -159,6 +179,142 @@ fn mistral5_prompt_products_on_the_device() {
             assert_eq!(top(&dev.1), top(&cpu.1), "chunks of {chunk}: the steps' best tokens");
         }
         oxinfer::gpu::set_exact(false);
+
+        // The steps are the device's: a one-token step runs there, and none inside `on_cpu`.
+        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let steps = |n: usize| {
+            let mut s = m.new_session();
+            let hs: Vec<f32> = ids[..n].iter().flat_map(|&t| m.forward_hidden(&mut s, &[t])).collect();
+            (hs, s)
+        };
+        let before = oxinfer::gpu::metal_passes();
+        let (alone, _) = steps(21);
+        let n = oxinfer::gpu::metal_passes() - before;
+        assert!(n >= 21, "{quant:?}: {n} passes on the device for 21 one-token steps");
+        // The routed experts are the device's where it reads them in place and keeps them
+        // resident (a mapped release, a queue with residency sets), else the host's.
+        assert_eq!(
+            m.metal_steps(),
+            Some(mapped && oxinfer::gpu::metal_residency() && std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").as_deref() != Ok("0")),
+            "{quant:?} (mapped: {mapped}): where the routed experts run"
+        );
+        let before = oxinfer::gpu::metal_passes();
+        let cpu = oxinfer::gpu::on_cpu(|| steps(21).0);
+        assert_eq!(oxinfer::gpu::metal_passes(), before, "the CPU's steps ran on the device");
+        // Held against the CPU's prompt in one pass, whose products are float32 sums as the
+        // device's are (the host's steps on quantized weights round their activations to
+        // int8: on this tiny random model that is 1e-1 of the states from the first tokens
+        // on, and it moves a route within 20 tokens, as rounding in the last bits does once
+        // here: the quantized steps are held to the pass on their first 8 tokens).
+        let whole = oxinfer::gpu::on_cpu(|| {
+            let mut s = m.new_session();
+            m.forward_hidden(&mut s, &ids[..21])
+        });
+        let scale = whole.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let n = if quant == Quant::Bf16 { 21 } else { 8 } * h;
+        let (d, dc) = (diff(&alone[..n], &whole[..n]), diff(&alone[..n], &cpu[..n]));
+        eprintln!(
+            "{quant:?} (mapped: {mapped}): {} steps on the device within {d:.2e} of the CPU's prompt in one pass, {dc:.2e} of the CPU's steps (states up to {scale:.2})",
+            n / h
+        );
+        assert!(
+            d <= 1e-4 * scale,
+            "{quant:?}: the steps differ by {d} from the prompt in one pass (up to {scale})"
+        );
+        if quant == Quant::Bf16 {
+            assert!(dc <= 1e-4 * scale, "the steps differ by {dc} from the CPU's (up to {scale})");
+        }
+        // A pass of 2 to 7 tokens has the bits of its tokens' steps, and so does what follows.
+        for k in 2..=7usize {
+            let mut s = m.new_session();
+            let mut hs = Vec::new();
+            for c in ids[..21].chunks(k) {
+                hs.extend(m.forward_hidden(&mut s, c));
+            }
+            assert!(
+                bits(&hs, &alone),
+                "{quant:?}: passes of {k} tokens on the device are not their steps' bits"
+            );
+        }
+        // Several sessions' steps as one pass: each row its session's own step (8 are one
+        // pass, 9 are passes of 5 and 4, 16 of 8 and 8).
+        for n in [2usize, 5, 7, 8, 9, 16] {
+            let mut ss: Vec<_> = (0..n).map(|i| steps(1 + i % 4).1).collect();
+            let toks: Vec<u32> = (0..n).map(|i| ids[20 + i]).collect();
+            let want: Vec<f32> = ss
+                .iter()
+                .zip(&toks)
+                .flat_map(|(s, &t)| m.forward_hidden(&mut s.clone(), &[t]))
+                .collect();
+            let mut refs: Vec<&mut _> = ss.iter_mut().collect();
+            let got = m.forward_rows(&mut refs, &toks);
+            assert!(
+                bits(&got, &want),
+                "{quant:?}: a step of {n} sessions on the device is not the sessions' own steps"
+            );
+        }
+        // The output matrix of a step is the device's too, a row at a time.
+        let l1: Vec<f32> = alone.chunks(h).take(5).flat_map(|r| m.logits(r, 1)).collect();
+        assert!(
+            bits(&m.logits(&alone[..5 * h], 5), &l1),
+            "{quant:?}: the logits of 5 rows are not each row's"
+        );
+        // Going back inside a recorded pass and on from there: the bits of the steps.
+        {
+            use oxinfer::dspark::Target;
+            let mut s = m.new_session();
+            for c in ids[..8].chunks(4) {
+                m.forward_hidden(&mut s, c);
+            }
+            let mut feats = Vec::new();
+            m.forward_verify(&mut s, &ids[8..14], &[], &mut feats, false);
+            Target::truncate(&m, &mut s, 11);
+            let after: Vec<f32> = ids[11..21].iter().flat_map(|&t| m.forward_hidden(&mut s, &[t])).collect();
+            assert!(
+                bits(&after, &alone[11 * h..]),
+                "{quant:?}: steps after going back inside a recorded pass"
+            );
+        }
+    }
+    // A GGUF conversion, in both layouts: the steps are the device's in the file's formats,
+    // its routed experts (ggml matrices) the host's beside them.
+    {
+        let gdir = oxinfer::testdir::path("metal-mistral5-gguf");
+        let mut gp = p.clone();
+        gp["moe"]["experts_fake_quant"] = serde_json::Value::Null;
+        gp.as_object_mut().unwrap().remove("vision_encoder");
+        tiny::write_tiny(&gdir, &gp).unwrap();
+        let ids: Vec<u32> = (0..96u32).map(|i| 40 + (i * 37 + 5) % 250).collect();
+        for fork in [false, true] {
+            let path = gdir.join(if fork { "fork.gguf" } else { "pr.gguf" });
+            tiny::write_tiny_gguf(&gdir, &path, fork).unwrap();
+            let files = ModelFiles::open(&path, true).unwrap();
+            let m = Mistral5Model::load(Mistral5Config::load(&path).unwrap(), &files, Quant::Bf16).unwrap();
+            let run = |chunk: usize| {
+                let mut s = m.new_session();
+                ids[..21]
+                    .chunks(chunk)
+                    .flat_map(|c| m.forward_hidden(&mut s, c))
+                    .collect::<Vec<f32>>()
+            };
+            let whole = run(21);
+            let before = oxinfer::gpu::metal_passes();
+            let alone = run(1);
+            let n = oxinfer::gpu::metal_passes() - before;
+            let scale = whole.iter().fold(0f32, |a, b| a.max(b.abs()));
+            let d = diff(&alone, &whole);
+            eprintln!("GGUF (fork {fork}): steps within {d:.2e} of the prompt in one pass (states up to {scale:.2}), {n} passes");
+            assert!(n >= 21, "GGUF (fork {fork}): {n} passes on the device for 21 steps");
+            assert!(d <= 2e-2 * scale, "GGUF (fork {fork}): the steps differ by {d} (up to {scale})");
+            for k in [2usize, 5, 7] {
+                let pass = run(k);
+                assert!(
+                    pass.iter().zip(&alone).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "GGUF (fork {fork}): passes of {k} tokens are not their steps' bits"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&gdir).ok();
     }
     // A picture's soft tokens: the tower's products on the device as the model's own are.
     #[cfg(feature = "media")]

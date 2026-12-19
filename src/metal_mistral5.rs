@@ -1,0 +1,1105 @@
+//! Mistral 5 steps on Metal: a one-token step, a pass of a few tokens computed as steps and a
+//! step of several sessions as a few command buffers, where the host's kernels read every
+//! weight matrix through the CPU.
+//!
+//! The model side (`mistral5_gpu.rs`) writes a step as a list of [`Op`]s over activation
+//! buffers ([`Tb`], rows of one arena the host reads and writes too): the reads and writes of
+//! the residual streams, the matrix products (the decode matvec kernels of
+//! `metal_decode.metal`), the activation, the routing and the routed experts of a release read
+//! where the file stores them (`metal_mistral5.metal`). What the host keeps (a recurrent
+//! block's convolution and recurrence, an attention block's indexer and attention over the
+//! session's cache, the experts of a checkpoint streamed from storage) is a [`Op::Host`] or an
+//! [`Op::Fork`]: the command buffer encoded so far is committed and waited for, the host
+//! computes from the arena into the arena, and encoding goes on.
+//!
+//! A pass has up to [`RMAX`] rows (the tokens of a short pass, or one token of each of several
+//! sessions). Every row is computed from its own input alone: the matvecs of several rows are
+//! the exact multi-token kernels (a row's outputs are the one-token kernel's bits,
+//! `decode_mvk_matches_single_token`), and the kernels of this family take a row per
+//! threadgroup or per grid row. So a row of a pass has the bits of its own one-token step.
+
+use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_then};
+use super::{Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
+use crate::model::Lin;
+
+const SRC: &str = include_str!("metal_mistral5.metal");
+
+/// Rows of a pass at most (the sessions of a batched step; a class of the exact multi-token
+/// matvecs).
+pub(crate) const RMAX: usize = 8;
+
+const NAMES: [&str; 7] = ["m5_read", "m5_write", "m5_act", "m5_router", "m5_route", "m5_xp", "m5_xsum"];
+const P_READ: usize = 0;
+const P_WRITE: usize = 1;
+const P_ACT: usize = 2;
+const P_ROUTER: usize = 3;
+const P_ROUTE: usize = 4;
+const P_XP: usize = 5;
+const P_XSUM: usize = 6;
+
+/// An activation buffer of the arena: [`RMAX`] rows of `n` floats (a multiple of 64), row `j`
+/// at byte `at + 4 n j`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Tb {
+    at: usize,
+    pub(crate) n: usize,
+}
+
+impl Tb {
+    fn t(self, j: usize) -> usize {
+        self.at + 4 * self.n * j
+    }
+}
+
+/// A matvec: the weight as the kernels address it, its one-token pipeline and variant, and the
+/// exact kernels of passes of several rows.
+#[derive(Clone, Copy)]
+pub(crate) struct Mv {
+    w: MvWeight,
+    pipe: Id,
+    nr: usize,
+    ks: usize,
+    k: MvkPipe,
+}
+
+/// A part of host memory wrapped for the device: (buffer, offset in bytes).
+pub(crate) type Wrap = (Id, usize);
+
+/// One operation of a step, on every row of the pass.
+pub(crate) enum Op {
+    /// `out = rms_norm(sum_s w[s] x[s]) * norm`: `w` (`ns` floats) and `norm` (`h`) in the
+    /// constants.
+    Read {
+        x: Tb,
+        w: usize,
+        norm: usize,
+        out: Tb,
+        h: usize,
+        ns: usize,
+        eps: f32,
+    },
+    /// `xo[s] = keep[s] xi[s] + write[s] (y + y2)`: `c` holds `keep` then `write`.
+    Write {
+        xi: Tb,
+        y: Tb,
+        y2: Option<Tb>,
+        c: usize,
+        xo: Tb,
+        h: usize,
+        ns: usize,
+    },
+    /// `y = W x`.
+    Mv {
+        m: Mv,
+        x: Tb,
+        y: Tb,
+    },
+    /// The activation of `n` values in place.
+    Act {
+        a: Tb,
+        n: usize,
+        clamp: f32,
+    },
+    /// A router's logits: `out[e] = w[e] . x` (`w`: `[ne, h]` in the constants).
+    Router {
+        w: usize,
+        x: Tb,
+        out: Tb,
+        h: usize,
+        ne: usize,
+    },
+    /// The `k` experts of a token and their weights, from its logits, to `sel`.
+    Route {
+        logits: Tb,
+        bias: usize,
+        sel: Tb,
+        ne: usize,
+        k: usize,
+        scale: f32,
+        on_logits: bool,
+    },
+    /// The chosen experts' rows, MXFP4 read in place: `y[slot] = W[sel[slot]] x` (`x` one row
+    /// for every slot, or with `per_slot` a row of `n_in` a slot), through the activation
+    /// with `act`. `base` holds the experts and `tab` ([`Builder::offsets`]) where each one's
+    /// codes and scales start in it.
+    Xp {
+        base: Wrap,
+        tab: usize,
+        x: Tb,
+        per_slot: bool,
+        y: Tb,
+        sel: Tb,
+        n_out: usize,
+        n_in: usize,
+        k: usize,
+        act: Option<f32>,
+    },
+    /// `y = rms_norm(sum_slot weight[slot] o[slot]) * norm` over `l`.
+    XSum {
+        o: Tb,
+        sel: Tb,
+        norm: usize,
+        y: Tb,
+        l: usize,
+        k: usize,
+        eps: f32,
+    },
+    /// The host computes island `id` from the arena, once what was encoded before it has run.
+    Host(u32),
+    /// The host computes island `id` while the device runs the operations up to the next
+    /// [`Op::Join`] (which do not read what the island writes, nor write what it reads).
+    Fork(u32),
+    Join,
+    /// As [`Op::Host`], only in a pass that asks for island `id` ([`Engine::run`]'s `wants`).
+    Cut(u32),
+}
+
+/// An [`Op`] and whether it may run beside the one before it (it reads nothing that one
+/// writes): no barrier between the two.
+pub(crate) struct Step {
+    pub(crate) op: Op,
+    pub(crate) beside: bool,
+}
+
+fn new_buf(be: &MetalBackend, bytes: usize) -> Option<Id> {
+    let f: MsgNewBufLen = be.o.msg_send();
+    let id = unsafe { f(be.device, be.sels.new_buffer_len, bytes.max(16), 0) };
+    (!id.is_null()).then_some(id)
+}
+
+fn release(be: &MetalBackend, id: Id) {
+    if !id.is_null() {
+        let void: MsgVoid = be.o.msg_send();
+        unsafe { void(id, be.sels.release) };
+    }
+}
+
+/// The pipelines of `SRC`, in [`NAMES`] order.
+fn compile(be: &MetalBackend) -> Option<Vec<Id>> {
+    let o = &be.o;
+    let text = format!("{}{SRC}", super::decode::mxfp4_half_pairs());
+    let lib = match super::libcache::library(o, be.device, &text, false) {
+        Ok(lib) => lib,
+        Err(text) => {
+            crate::gpu::warn(format!(
+                "Mistral 5 on Metal: the kernels of its steps do not build ({text}); the steps run on the CPU"
+            ));
+            return None;
+        }
+    };
+    let pipes = NAMES
+        .iter()
+        .map(|n| super::guard::kernel_pipeline(o, be.device, &be.guard, lib, n, &|_| None).ok())
+        .collect::<Option<Vec<Id>>>();
+    release(be, lib);
+    pipes
+}
+
+/// Builds an [`Engine`]: buffers, constants, matrices and wraps, then the steps.
+pub(crate) struct Builder {
+    be: &'static MetalBackend,
+    pipes: Vec<Id>,
+    arena: usize,
+    consts: Vec<u8>,
+    own: Vec<Id>,
+}
+
+impl Builder {
+    pub(crate) fn new(be: &'static MetalBackend) -> Option<Self> {
+        Some(Builder {
+            be,
+            pipes: compile(be)?,
+            arena: 0,
+            consts: Vec::new(),
+            own: Vec::new(),
+        })
+    }
+
+    /// A buffer of [`RMAX`] rows of `floats`.
+    pub(crate) fn buf(&mut self, floats: usize) -> Tb {
+        let n = floats.max(1).next_multiple_of(64);
+        let at = self.arena.next_multiple_of(256);
+        self.arena = at + n * 4 * RMAX;
+        Tb { at, n }
+    }
+
+    /// `v` in the constants: its offset.
+    pub(crate) fn consts(&mut self, v: &[f32]) -> usize {
+        let at = self.consts.len().next_multiple_of(256);
+        self.consts.resize(at, 0);
+        self.consts.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        at
+    }
+
+    /// `v` in the constants as 64-bit values: its offset.
+    pub(crate) fn offsets(&mut self, v: &[u64]) -> usize {
+        let at = self.consts.len().next_multiple_of(256);
+        self.consts.resize(at, 0);
+        self.consts.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        at
+    }
+
+    /// The matvec of `lin` (`[n_out, n_in]`), its weights kept resident where the queue has a
+    /// residency set. None: a matrix the kernels do not take (a LoRA on it, a folded or
+    /// streamed weight, a format without a kernel or without the exact kernels of several
+    /// rows).
+    pub(crate) fn mat(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Option<Mv> {
+        if lin.active_lora().is_some() || lin.is_transient() || lin.fold.is_some() {
+            return None;
+        }
+        let w = lin.as_ref();
+        if let crate::gpu::WeightRef::Gguf(g) = &w
+            && g.x4
+        {
+            return None;
+        }
+        let dw = lin.device_weight(n_out, n_in)?;
+        let mw = MvWeight::new(&w, dw, n_out, n_in)?;
+        if let Some(m) = dw.downcast_ref::<MetalWeight>() {
+            m.keep_resident(&self.be.residency);
+        }
+        let (nr, ks) = mv_variant(mw.fmt, n_in);
+        let k = self.be.mvk_pipes(mw.fmt, n_out, n_in, ks, RMAX, false)?;
+        Some(Mv {
+            w: mw,
+            pipe: self.be.mv_pipe(mw.fmt, nr, ks)?,
+            nr,
+            ks,
+            k,
+        })
+    }
+
+    /// Host memory the device reads in place for as long as the engine lives (the caller keeps
+    /// it alive and unmoved that long), in the queue's residency set where there is one.
+    /// None where it cannot be wrapped without a copy.
+    pub(crate) fn wrap(&mut self, ptr: *const u8, len: usize) -> Option<Wrap> {
+        let (id, off) = self.be.wrap_raw(ptr, len)?;
+        self.own.push(id);
+        let f = Fns::new(self.be);
+        if f.contents(id) as usize + off != ptr as usize {
+            return None;
+        }
+        if let Some(r) = &self.be.residency {
+            r.update(&[id], true);
+        }
+        Some((id, off))
+    }
+
+    /// Whether the queue keeps wrapped memory resident (a residency set): without one a wrap
+    /// is made resident again at every submission that binds it.
+    pub(crate) fn keeps_resident(&self) -> bool {
+        self.be.residency.is_some()
+    }
+
+    pub(crate) fn finish(mut self, steps: Vec<Step>) -> Option<Engine> {
+        let be = self.be;
+        let arena = new_buf(be, self.arena.max(16))?;
+        let Some(consts) = new_buf(be, self.consts.len().max(16)) else {
+            release(be, arena);
+            return None;
+        };
+        let f = Fns::new(be);
+        // SAFETY: the buffer was made for these bytes.
+        unsafe { std::ptr::copy_nonoverlapping(self.consts.as_ptr(), f.contents(consts), self.consts.len()) };
+        Some(Engine {
+            be,
+            f,
+            pipes: std::mem::take(&mut self.pipes),
+            arena,
+            arena_bytes: self.arena,
+            consts,
+            steps,
+            own: std::mem::take(&mut self.own),
+            lock: std::sync::Mutex::new(()),
+        })
+    }
+}
+
+impl Drop for Builder {
+    fn drop(&mut self) {
+        // (An engine that was not finished: its wraps go.)
+        if let Some(r) = &self.be.residency
+            && !self.own.is_empty()
+        {
+            r.update(&self.own, false);
+        }
+        for &id in &self.own {
+            release(self.be, id);
+        }
+    }
+}
+
+/// The steps of a model on the device.
+pub(crate) struct Engine {
+    be: &'static MetalBackend,
+    f: Fns,
+    pipes: Vec<Id>,
+    arena: Id,
+    arena_bytes: usize,
+    consts: Id,
+    steps: Vec<Step>,
+    own: Vec<Id>,
+    /// One pass at a time: the arena is the pass's.
+    lock: std::sync::Mutex<()>,
+}
+
+// SAFETY: the buffers are the engine's own and a pass holds `lock`.
+unsafe impl Send for Engine {}
+unsafe impl Sync for Engine {}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(r) = &self.be.residency
+            && !self.own.is_empty()
+        {
+            r.update(&self.own, false);
+        }
+        for &id in self.own.iter().chain([&self.arena, &self.consts]) {
+            release(self.be, id);
+        }
+    }
+}
+
+/// The arena of a pass, as the host reads and writes it.
+pub(crate) struct Arena<'e> {
+    base: *mut u8,
+    bytes: usize,
+    _e: std::marker::PhantomData<&'e Engine>,
+}
+
+// SAFETY: islands read and write disjoint buffers of the arena, one at a time or beside
+// device work that does not touch theirs.
+unsafe impl Send for Arena<'_> {}
+unsafe impl Sync for Arena<'_> {}
+
+impl Arena<'_> {
+    /// Rows `0..rows` of `tb`, their first `n` floats each, one after the other.
+    pub(crate) fn get(&self, tb: Tb, rows: usize, n: usize) -> Vec<f32> {
+        assert!(n <= tb.n && rows <= RMAX && tb.t(rows) <= self.bytes);
+        let mut v = vec![0f32; rows * n];
+        for (j, o) in v.chunks_mut(n.max(1)).enumerate() {
+            // SAFETY: inside the arena (checked above).
+            unsafe { std::ptr::copy_nonoverlapping(self.base.add(tb.t(j)) as *const f32, o.as_mut_ptr(), n) };
+        }
+        v
+    }
+
+    /// Writes `v` (`[rows, n]`) to the first `n` floats of rows `0..rows` of `tb`.
+    pub(crate) fn put(&self, tb: Tb, n: usize, v: &[f32]) {
+        let rows = v.len() / n.max(1);
+        assert!(n <= tb.n && rows <= RMAX && tb.t(rows) <= self.bytes);
+        for (j, o) in v.chunks(n.max(1)).enumerate() {
+            // SAFETY: inside the arena (checked above).
+            unsafe { std::ptr::copy_nonoverlapping(o.as_ptr(), self.base.add(tb.t(j)) as *mut f32, n) };
+        }
+    }
+}
+
+impl Engine {
+    /// Runs steps `range` on `rows` rows: `before` fills the pass's inputs, `host` computes
+    /// the islands, `wants` says which [`Op::Cut`]s the pass takes, `after` reads the results.
+    /// A command buffer the device fails is encoded and run again once (nothing it reads was
+    /// written by itself: the model side keeps it so); failing again, the pass is lost
+    /// ([`crate::gpu::pass_lost`]: the host's islands have moved the sessions on).
+    pub(crate) fn run<R>(
+        &self,
+        range: std::ops::Range<usize>,
+        rows: usize,
+        before: impl FnOnce(&Arena),
+        host: &mut dyn FnMut(u32, &Arena),
+        wants: &dyn Fn(u32) -> bool,
+        after: impl FnOnce(&Arena) -> R,
+    ) -> R {
+        assert!((1..=RMAX).contains(&rows));
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let arena = Arena {
+            base: self.f.contents(self.arena),
+            bytes: self.arena_bytes,
+            _e: std::marker::PhantomData,
+        };
+        before(&arena);
+        let steps = &self.steps[range];
+        let mut i = 0;
+        while i < steps.len() {
+            // What the device runs next: up to the next island, or (a fork) to its join.
+            let (fork, at) = match steps[i].op {
+                Op::Host(id) => {
+                    host(id, &arena);
+                    i += 1;
+                    continue;
+                }
+                Op::Cut(id) => {
+                    if wants(id) {
+                        host(id, &arena);
+                    }
+                    i += 1;
+                    continue;
+                }
+                Op::Join => {
+                    i += 1;
+                    continue;
+                }
+                Op::Fork(id) => (Some(id), i + 1),
+                _ => (None, i),
+            };
+            let stops = |s: &Step| match s.op {
+                Op::Host(_) | Op::Fork(_) => true,
+                Op::Join => fork.is_some(),
+                Op::Cut(id) => wants(id),
+                _ => false,
+            };
+            let end = steps[at..].iter().position(stops).map_or(steps.len(), |p| at + p);
+            let seg = &steps[at..end];
+            let mut island = fork.map(|id| {
+                let arena = &arena;
+                let host = &mut *host;
+                move || host(id, arena)
+            });
+            let ok = if seg.iter().all(|s| matches!(s.op, Op::Cut(_) | Op::Join)) {
+                if let Some(f) = island.as_mut() {
+                    f();
+                }
+                true
+            } else {
+                // (The island once, beside the first attempt.)
+                self.segment(seg, rows, island.as_mut().map(|f| f as &mut dyn FnMut())) || self.segment(seg, rows, None)
+            };
+            drop(island);
+            if !ok {
+                crate::gpu::pass_lost(
+                    "a part of a Mistral 5 step failed a second time when run again (the recurrent states and the caches hold \
+                     the part of the step before it)",
+                );
+            }
+            i = end;
+        }
+        after(&arena)
+    }
+
+    /// One command buffer of `seg` on `rows` rows, `island` run on the host once it is
+    /// committed: whether it completed.
+    fn segment(&self, seg: &[Step], rows: usize, mut island: Option<&mut dyn FnMut()>) -> bool {
+        run_concurrent_then(
+            self.be,
+            &self.f,
+            &[std::ops::Range { start: 0, end: 1 }],
+            |e, _| {
+                let mut first = true;
+                for s in seg {
+                    if matches!(s.op, Op::Cut(_) | Op::Join) {
+                        continue;
+                    }
+                    if !first && !s.beside {
+                        e.barrier();
+                    }
+                    first = false;
+                    self.encode(e, &s.op, rows);
+                }
+            },
+            |done| {
+                if done.is_none()
+                    && let Some(f) = island.take()
+                {
+                    f();
+                }
+            },
+        )
+        .0
+    }
+
+    fn encode(&self, e: &FastEnc, op: &Op, rows: usize) {
+        let a = self.arena;
+        match *op {
+            Op::Read {
+                x,
+                w,
+                norm,
+                out,
+                h,
+                ns,
+                eps,
+            } => {
+                #[repr(C)]
+                struct P {
+                    h: u32,
+                    ns: u32,
+                    xs: u32,
+                    os: u32,
+                    eps: f32,
+                    _p: [u32; 3],
+                }
+                e.pipe(self.pipes[P_READ]);
+                e.buf(a, x.at, 0);
+                e.buf(self.consts, w, 1);
+                e.buf(self.consts, norm, 2);
+                e.buf(a, out.at, 3);
+                e.bytes(
+                    &P {
+                        h: h as u32,
+                        ns: ns as u32,
+                        xs: x.n as u32,
+                        os: out.n as u32,
+                        eps,
+                        _p: [0; 3],
+                    },
+                    4,
+                );
+                e.dispatch((1, rows), 32);
+            }
+            Op::Write { xi, y, y2, c, xo, h, ns } => {
+                #[repr(C)]
+                struct P {
+                    h: u32,
+                    ns: u32,
+                    xs: u32,
+                    ys: u32,
+                    has2: u32,
+                    y2s: u32,
+                    _p: [u32; 2],
+                }
+                let z = y2.unwrap_or(y);
+                e.pipe(self.pipes[P_WRITE]);
+                e.buf(a, xi.at, 0);
+                e.buf(a, y.at, 1);
+                e.buf(a, z.at, 2);
+                e.buf(self.consts, c, 3);
+                e.buf(a, xo.at, 4);
+                e.bytes(
+                    &P {
+                        h: h as u32,
+                        ns: ns as u32,
+                        xs: xi.n as u32,
+                        ys: y.n as u32,
+                        has2: y2.is_some() as u32,
+                        y2s: z.n as u32,
+                        _p: [0; 2],
+                    },
+                    5,
+                );
+                e.dispatch_flat(h, rows, 256);
+            }
+            Op::Mv { ref m, x, y } => {
+                if rows == 1 {
+                    encode_mv(e, m.pipe, m.nr, m.ks, &m.w, None, (a, x.at), (a, y.at), MvMode::Store, (a, 0));
+                } else {
+                    encode_mvk_t(
+                        e,
+                        m.k.pick(rows),
+                        &m.w,
+                        None,
+                        MvMode::Store,
+                        rows,
+                        (a, x.at),
+                        (a, y.at),
+                        (a, 0),
+                        (x.n, y.n, 0),
+                    );
+                }
+            }
+            Op::Act { a: t, n, clamp } => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                    stride: u32,
+                    clamp: f32,
+                    inv: f32,
+                }
+                e.pipe(self.pipes[P_ACT]);
+                e.buf(a, t.at, 0);
+                e.bytes(
+                    &P {
+                        n: n as u32,
+                        stride: t.n as u32,
+                        clamp,
+                        inv: 1.0 / clamp,
+                    },
+                    1,
+                );
+                e.dispatch_flat(n, rows, 256);
+            }
+            Op::Router { w, x, out, h, ne } => {
+                e.pipe(self.pipes[P_ROUTER]);
+                e.buf(self.consts, w, 0);
+                e.buf(a, x.at, 1);
+                e.buf(a, out.at, 2);
+                e.bytes(&[h as u32, ne as u32, x.n as u32, out.n as u32], 3);
+                e.dispatch_flat(ne, rows, 64);
+            }
+            Op::Route {
+                logits,
+                bias,
+                sel,
+                ne,
+                k,
+                scale,
+                on_logits,
+            } => {
+                #[repr(C)]
+                struct P {
+                    ne: u32,
+                    k: u32,
+                    ls: u32,
+                    ss: u32,
+                    scale: f32,
+                    on_logits: u32,
+                    _p: [u32; 2],
+                }
+                e.pipe(self.pipes[P_ROUTE]);
+                e.buf(a, logits.at, 0);
+                e.buf(self.consts, bias, 1);
+                e.buf(a, sel.at, 2);
+                e.bytes(
+                    &P {
+                        ne: ne as u32,
+                        k: k as u32,
+                        ls: logits.n as u32,
+                        ss: sel.n as u32,
+                        scale,
+                        on_logits: on_logits as u32,
+                        _p: [0; 2],
+                    },
+                    3,
+                );
+                e.dispatch((1, rows), 32);
+            }
+            Op::Xp {
+                base,
+                tab,
+                x,
+                per_slot,
+                y,
+                sel,
+                n_out,
+                n_in,
+                k,
+                act,
+            } => {
+                #[repr(C)]
+                struct P {
+                    n_out: u32,
+                    n_in: u32,
+                    xs: u32,
+                    xrs: u32,
+                    yrs: u32,
+                    ss: u32,
+                    clamp: f32,
+                    inv: f32,
+                    act: u32,
+                    _p: [u32; 3],
+                }
+                let clamp = act.unwrap_or(1.0);
+                e.pipe(self.pipes[P_XP]);
+                e.buf(base.0, base.1, 0);
+                e.buf(self.consts, tab, 1);
+                e.buf(a, x.at, 2);
+                e.buf(a, y.at, 3);
+                e.buf(a, sel.at, 4);
+                e.bytes(
+                    &P {
+                        n_out: n_out as u32,
+                        n_in: n_in as u32,
+                        xs: if per_slot { n_in as u32 } else { 0 },
+                        xrs: x.n as u32,
+                        yrs: y.n as u32,
+                        ss: sel.n as u32,
+                        clamp,
+                        inv: 1.0 / clamp,
+                        act: act.is_some() as u32,
+                        _p: [0; 3],
+                    },
+                    5,
+                );
+                let t = e.fit(64, 32);
+                e.dispatch3((n_out.div_ceil(t), k, rows), t);
+            }
+            Op::XSum {
+                o,
+                sel,
+                norm,
+                y,
+                l,
+                k,
+                eps,
+            } => {
+                #[repr(C)]
+                struct P {
+                    l: u32,
+                    k: u32,
+                    os: u32,
+                    ys: u32,
+                    ss: u32,
+                    eps: f32,
+                    _p: [u32; 2],
+                }
+                e.pipe(self.pipes[P_XSUM]);
+                e.buf(a, o.at, 0);
+                e.buf(a, sel.at, 1);
+                e.buf(self.consts, norm, 2);
+                e.buf(a, y.at, 3);
+                e.bytes(
+                    &P {
+                        l: l as u32,
+                        k: k as u32,
+                        os: o.n as u32,
+                        ys: y.n as u32,
+                        ss: sel.n as u32,
+                        eps,
+                        _p: [0; 2],
+                    },
+                    4,
+                );
+                e.dispatch((1, rows), 32);
+            }
+            Op::Host(_) | Op::Fork(_) | Op::Join | Op::Cut(_) => unreachable!("an island inside a command buffer"),
+        }
+    }
+}
+
+/// A pass ran on the device and gave `rows` ([`super::decode::pass_ran`]: counted, and made
+/// wrong where a fault is injected).
+pub(crate) fn pass_ran(rows: &mut [f32]) {
+    super::decode::pass_ran(rows);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::PageVec;
+
+    fn lcg(s: &mut u64) -> f32 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    }
+
+    fn rnd(n: usize, scale: f32, s: &mut u64) -> Vec<f32> {
+        (0..n).map(|_| lcg(s) * scale).collect()
+    }
+
+    fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}");
+        let scale = want.iter().fold(1e-6f32, |a, b| a.max(b.abs()));
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() <= tol * scale, "{what} at {i}: {g} vs {w} (values up to {scale})");
+        }
+    }
+
+    /// Runs `steps` on rows `0..rows` of `ins` and returns `out`'s rows, then checks that
+    /// every row of a pass of several is the row computed alone, bit for bit.
+    fn rows_alone(eng: &Engine, ins: &[(Tb, usize, &[f32])], out: (Tb, usize), what: &str) -> Vec<f32> {
+        let run = |from: usize, rows: usize| {
+            eng.run(
+                0..eng.steps.len(),
+                rows,
+                |a| {
+                    for &(tb, n, v) in ins {
+                        a.put(tb, n, &v[from * n..(from + rows) * n]);
+                    }
+                },
+                &mut |_, _| {},
+                &|_| false,
+                |a| a.get(out.0, rows, out.1),
+            )
+        };
+        let all = run(0, RMAX);
+        for rows in [1usize, 2, 3, 5, 7] {
+            for from in [0, RMAX - rows] {
+                let part = run(from, rows);
+                let want = &all[from * out.1..(from + rows) * out.1];
+                assert!(
+                    part.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{what}: {rows} rows from {from} are not the bits of the same rows in a pass of {RMAX}"
+                );
+            }
+        }
+        all
+    }
+
+    fn act(v: f32, clamp: f32) -> f32 {
+        let r = clamp * (v.max(0.0) / clamp).tanh();
+        r * r
+    }
+
+    /// The decoded values of an MXFP4 row (`n` values).
+    fn mxfp4_row(codes: &[u8], scales: &[u8], n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let c = (codes[i / 2] >> (4 * (i % 2))) & 15;
+                crate::ggml::e8m0_half(scales[i / 32]) * crate::ggml::tables::KVALUES_MXFP4[c as usize] as f32
+            })
+            .collect()
+    }
+
+    /// Every kernel of the family against the host's arithmetic, each row of a pass the row
+    /// computed alone.
+    #[test]
+    fn mistral5_step_kernels_match_the_host() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let be: &'static MetalBackend = Box::leak(Box::new(be));
+        let mut seed = 11u64;
+        let s = &mut seed;
+
+        // The read and the write of the streams.
+        for (h, ns) in [(64usize, 3usize), (3072, 3), (100, 1), (4096, 8)] {
+            let mut b = Builder::new(be).unwrap();
+            let (x, out) = (b.buf(ns * h), b.buf(h));
+            let (w, norm) = (rnd(ns, 2.0, s), rnd(h, 2.0, s));
+            let (wc, nc) = (b.consts(&w), b.consts(&norm));
+            let eng = b
+                .finish(vec![Step {
+                    op: Op::Read {
+                        x,
+                        w: wc,
+                        norm: nc,
+                        out,
+                        h,
+                        ns,
+                        eps: 1e-5,
+                    },
+                    beside: false,
+                }])
+                .unwrap();
+            let xs = rnd(RMAX * ns * h, 3.0, s);
+            let got = rows_alone(&eng, &[(x, ns * h, &xs)], (out, h), "read");
+            let mut want = vec![0f32; RMAX * h];
+            for (xr, o) in xs.chunks(ns * h).zip(want.chunks_mut(h)) {
+                for (sx, &ws) in xr.chunks(h).zip(&w) {
+                    for (o, x) in o.iter_mut().zip(sx) {
+                        *o += ws * x;
+                    }
+                }
+                crate::kernels::rmsnorm_f32w_inplace(o, &norm, 1e-5);
+            }
+            close(&got, &want, 2e-5, "read");
+
+            for two in [false, true] {
+                let mut b = Builder::new(be).unwrap();
+                let (xi, y, y2, xo) = (b.buf(ns * h), b.buf(h), b.buf(h), b.buf(ns * h));
+                let c = rnd(2 * ns, 2.0, s);
+                let cc = b.consts(&c);
+                let eng = b
+                    .finish(vec![Step {
+                        op: Op::Write {
+                            xi,
+                            y,
+                            y2: two.then_some(y2),
+                            c: cc,
+                            xo,
+                            h,
+                            ns,
+                        },
+                        beside: false,
+                    }])
+                    .unwrap();
+                let (ys, y2s) = (rnd(RMAX * h, 3.0, s), rnd(RMAX * h, 3.0, s));
+                let got = rows_alone(&eng, &[(xi, ns * h, &xs), (y, h, &ys), (y2, h, &y2s)], (xo, ns * h), "write");
+                let want: Vec<f32> = (0..RMAX * ns * h)
+                    .map(|j| {
+                        let (row, st, i) = (j / (ns * h), j / h % ns, j % h);
+                        let u = ys[row * h + i] + if two { y2s[row * h + i] } else { 0.0 };
+                        c[st] * xs[j] + c[ns + st] * u
+                    })
+                    .collect();
+                assert!(
+                    got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "write (two outputs: {two}): not the host's bits"
+                );
+            }
+        }
+
+        // The activation.
+        for n in [128usize, 1000, 12288] {
+            let mut b = Builder::new(be).unwrap();
+            let a = b.buf(n);
+            let eng = b
+                .finish(vec![Step {
+                    op: Op::Act { a, n, clamp: 6.0 },
+                    beside: false,
+                }])
+                .unwrap();
+            let xs = rnd(RMAX * n, 30.0, s);
+            let got = rows_alone(&eng, &[(a, n, &xs)], (a, n), "act");
+            let want: Vec<f32> = xs.iter().map(|&v| act(v, 6.0)).collect();
+            close(&got, &want, 1e-5, "act");
+        }
+
+        // The router and the routes.
+        for (h, ne, k, on_logits) in [
+            (64usize, 16usize, 4usize, false),
+            (3072, 512, 10, false),
+            (1024, 1000, 16, true),
+            (68, 33, 1, false),
+        ] {
+            let mut b = Builder::new(be).unwrap();
+            let (x, lg, sel) = (b.buf(h), b.buf(ne), b.buf(2 * k));
+            let w: Vec<f32> = (0..ne * h).map(|_| lcg(s)).collect();
+            // (Biases that decide some choices, and equal scores to break by index.)
+            let mut bias = rnd(ne, 0.2, s);
+            bias[ne / 2] = bias[ne / 3];
+            let bc = b.consts(&bias);
+            let wr = b.consts(&w);
+            let eng = b
+                .finish(vec![
+                    Step {
+                        op: Op::Router { w: wr, x, out: lg, h, ne },
+                        beside: false,
+                    },
+                    Step {
+                        op: Op::Route {
+                            logits: lg,
+                            bias: bc,
+                            sel,
+                            ne,
+                            k,
+                            scale: 2.5,
+                            on_logits,
+                        },
+                        beside: false,
+                    },
+                ])
+                .unwrap();
+            let xs = rnd(RMAX * h, 0.5, s);
+            let logits = rows_alone(&eng, &[(x, h, &xs)], (lg, ne), "router");
+            let mut want = vec![0f32; RMAX * ne];
+            crate::moe::router_logits(&w[..ne * h], &xs, h, RMAX, &mut want);
+            close(&logits, &want, 2e-5, "router");
+            let got = rows_alone(&eng, &[(x, h, &xs)], (sel, 2 * k), "route");
+            for (row, (g, lg)) in got.chunks(2 * k).zip(logits.chunks(ne)).enumerate() {
+                // The host's routes from the device's logits, in the order of the file.
+                let mut r = if on_logits {
+                    let sg: Vec<f32> = lg.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+                    let mut idx: Vec<usize> = (0..ne).collect();
+                    idx.sort_by(|&a, &b| (lg[b] + bias[b]).total_cmp(&(lg[a] + bias[a])).then(a.cmp(&b)));
+                    idx.truncate(k);
+                    let sum: f32 = idx.iter().map(|&i| sg[i]).sum();
+                    idx.into_iter().map(|i| (i, sg[i] / sum * 2.5)).collect::<Vec<_>>()
+                } else {
+                    crate::moe::route_sigmoid(lg, &bias, k, 2.5)
+                };
+                r.sort_by_key(|e| e.0);
+                let ids: Vec<usize> = g[..k].iter().map(|v| v.to_bits() as usize).collect();
+                assert_eq!(
+                    ids,
+                    r.iter().map(|e| e.0).collect::<Vec<_>>(),
+                    "routes of row {row} ({ne} experts, {k} chosen)"
+                );
+                close(&g[k..], &r.iter().map(|e| e.1).collect::<Vec<_>>(), 1e-5, "route weights");
+            }
+        }
+
+        // The experts in place, their sum and norm.
+        for (f, l, ne, k) in [(128usize, 64usize, 6usize, 3usize), (4096, 768, 12, 10), (96, 32, 5, 5)] {
+            let mut b = Builder::new(be).unwrap();
+            let (lat, sel, ea, eo, y) = (b.buf(l), b.buf(2 * k), b.buf(k * f), b.buf(k * l), b.buf(l));
+            let bytes = |n: usize, s: &mut u64, scale: bool| {
+                let mut v = PageVec::<u8>::zeroed(n.next_multiple_of(16384));
+                for x in v.iter_mut().take(n) {
+                    let r = ((lcg(s) + 0.5) * 256.0) as u32;
+                    *x = if scale { 118 + (r % 12) as u8 } else { r as u8 };
+                }
+                v
+            };
+            let (c1, s1) = (bytes(ne * f * l / 2, s, false), bytes(ne * f * l / 32, s, true));
+            let (c2, s2) = (bytes(ne * f * l / 2, s, false), bytes(ne * f * l / 32, s, true));
+            let norm = rnd(l, 2.0, s);
+            let nc = b.consts(&norm);
+            // (One buffer for the four tensors, each expert's parts found through the table,
+            // as the tensors of a file are: here the second matrices first, experts reversed.)
+            let (nc_, ns_) = (f * l / 2, f * l / 32);
+            let mut all = PageVec::<u8>::zeroed((2 * ne * (nc_ + ns_) + 64).next_multiple_of(16384));
+            let (mut t1, mut t2) = (vec![0u64; 2 * ne], vec![0u64; 2 * ne]);
+            let mut at = 64;
+            for e in (0..ne).rev() {
+                for (tab, cs, ss) in [(&mut t2, &c2, &s2), (&mut t1, &c1, &s1)] {
+                    all[at..at + ns_].copy_from_slice(&ss[e * ns_..(e + 1) * ns_]);
+                    tab[2 * e + 1] = at as u64;
+                    at += ns_;
+                    all[at..at + nc_].copy_from_slice(&cs[e * nc_..(e + 1) * nc_]);
+                    tab[2 * e] = at as u64;
+                    at += nc_;
+                }
+            }
+            let base = b.wrap(all.as_ptr(), at).unwrap();
+            let (t1, t2) = (b.offsets(&t1), b.offsets(&t2));
+            let steps = vec![
+                Step {
+                    op: Op::Xp {
+                        base,
+                        tab: t1,
+                        x: lat,
+                        per_slot: false,
+                        y: ea,
+                        sel,
+                        n_out: f,
+                        n_in: l,
+                        k,
+                        act: Some(6.0),
+                    },
+                    beside: false,
+                },
+                Step {
+                    op: Op::Xp {
+                        base,
+                        tab: t2,
+                        x: ea,
+                        per_slot: true,
+                        y: eo,
+                        sel,
+                        n_out: l,
+                        n_in: f,
+                        k,
+                        act: None,
+                    },
+                    beside: false,
+                },
+                Step {
+                    op: Op::XSum {
+                        o: eo,
+                        sel,
+                        norm: nc,
+                        y,
+                        l,
+                        k,
+                        eps: 1e-5,
+                    },
+                    beside: false,
+                },
+            ];
+            let eng = b.finish(steps).unwrap();
+            let xs = rnd(RMAX * l, 2.0, s);
+            // Each row's experts (ascending) and weights, as the routing kernel writes them.
+            let mut routes = Vec::new();
+            let mut sels = Vec::new();
+            for row in 0..RMAX {
+                let ids: Vec<usize> = (0..k).map(|j| (row + j * (ne / k).max(1)) % ne).collect();
+                let mut ids = if k == ne { (0..ne).collect() } else { ids };
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(), k);
+                let ws = rnd(k, 1.0, s);
+                sels.extend(ids.iter().map(|&e| f32::from_bits(e as u32)));
+                sels.extend(&ws);
+                routes.push((ids, ws));
+            }
+            let got = rows_alone(&eng, &[(lat, l, &xs), (sel, 2 * k, &sels)], (y, l), "experts");
+            let mut want = vec![0f32; RMAX * l];
+            for ((ids, ws), (x, o)) in routes.iter().zip(xs.chunks(l).zip(want.chunks_mut(l))) {
+                for (&e, &wt) in ids.iter().zip(ws) {
+                    let a: Vec<f32> = (0..f)
+                        .map(|r| {
+                            let at = e * f + r;
+                            let row = mxfp4_row(&c1[at * l / 2..], &s1[at * l / 32..], l);
+                            act(row.iter().zip(x).map(|(a, b)| a * b).sum::<f32>(), 6.0)
+                        })
+                        .collect();
+                    for (r, o) in o.iter_mut().enumerate() {
+                        let at = e * l + r;
+                        let row = mxfp4_row(&c2[at * f / 2..], &s2[at * f / 32..], f);
+                        *o += wt * row.iter().zip(&a).map(|(a, b)| a * b).sum::<f32>();
+                    }
+                }
+                crate::kernels::rmsnorm_f32w_inplace(o, &norm, 1e-5);
+            }
+            close(&got, &want, 1e-3, "experts");
+        }
+    }
+}
