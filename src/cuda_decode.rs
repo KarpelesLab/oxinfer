@@ -1131,29 +1131,14 @@ fn pf_planes(g: &Graph) -> usize {
     let n = n.unwrap_or(match prompt_gemm() {
         G::Exact | G::F32 | G::Int8x3 => MAX_PLANES,
         G::Int8x2 => 2,
-        // MLPs that quantize their inputs (`Ew::Nvfp4Act`): the fast prompt's rounding of a
-        // product becomes other codes, so the default prompt is the precise one (Muse
-        // Glimmer's tiny NVFP4 model: logits 1.8 from the CPU's and 63 of 104 best tokens on
-        // the fast prompt, 1.0e-5 and all of them on this one; docs/muse-glimmer.md). The
-        // fast prompt stays a setting (`--prefill-gemm fast`).
-        G::Auto if quantizes_inputs(g) => MAX_PLANES,
+        // (MLPs that quantize their inputs, `Ew::Nvfp4Act`, keep the fast prompt too: on a
+        // tiny random model its rounding becomes other codes and moves the logits by 1.8,
+        // but on Muse Glimmer's NVFP4 release it is as near the float reference as the
+        // precise prompt and as two float precisions of the reference are to each other,
+        // mean KL 4e-2, at 776 against 313 tok/s; docs/muse-glimmer.md.)
         _ => 1,
     });
     n.clamp(1, act_planes(g))
-}
-
-/// Whether `g` holds a quantizer of an MLP's inputs ([`crate::gpu::decode::Ew::Nvfp4Act`]).
-fn quantizes_inputs(g: &Graph) -> bool {
-    use crate::gpu::decode::Ew;
-    g.ops.iter().any(|op| {
-        matches!(
-            op,
-            Op::Ew {
-                kind: Ew::Nvfp4Act { .. },
-                ..
-            }
-        )
-    })
 }
 
 thread_local! {

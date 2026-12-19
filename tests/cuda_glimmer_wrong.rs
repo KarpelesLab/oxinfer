@@ -18,6 +18,10 @@ use oxinfer::glimmer::tiny;
 
 #[test]
 fn a_wrong_cuda_device_is_caught_at_a_glimmer_load() {
+    // (The precise prompt plan: the tiny random model's quantizers turn the fast one's
+    // rounding into other codes.)
+    // SAFETY: the only test of this binary, nothing else runs yet.
+    unsafe { std::env::set_var("OXINFER_CUDA_PREFILL_PLANES", "3") };
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
         eprintln!("no CUDA device: skipped");
