@@ -19,7 +19,8 @@
 //!   products (rows of the decode plan, each a step's arithmetic).
 //!   `OXINFER_METAL_NVFP4_MV=0` declines its plans, and its passes are then the host's with
 //!   the float32 products: the CPU's logits again. Last, the default: the prompt on the
-//!   device's plan (finite logits, passes on the device; no distance is held).
+//!   device's plan (finite logits, passes on the device; no distance is held), and the same
+//!   bits from the plan a drafter's prompt runs on.
 //!
 //! Passes on an M3 Ultra (December 2026). Asked for with `OXINFER_METAL_GLIMMER_TEST=1`
 //! until a round has seen it on more Macs. Its own test binary: it installs the
@@ -115,4 +116,25 @@ fn glimmer_plans_on_the_device() {
     );
     assert!(ran >= 8 && oxinfer::gpu::metal_passes() - before > ran);
     assert!(plan.iter().all(|v| v.is_finite()));
+    // A drafter's prompt (the plan that copies residuals out) is the plain prompt's bits: its
+    // plans compute the same norms (`pf_norm_half` is not fused in a graph with quantizers).
+    // On a model 1024 wide: at 64 the fused norm's sum is the other's, bit for bit.
+    use oxinfer::glimmer::tiny;
+    let wide = oxinfer::testdir::path("metal-glimmer").join("nvfp4-wide");
+    let over = serde_json::json!({ "hidden_size": 1024, "intermediate_size": 2048 });
+    tiny::write_tiny_nvfp4(&wide, &tiny::tiny_config(tiny::TINY_VOCAB, over)).unwrap();
+    let files = oxinfer::safetensors::ModelFiles::open(&wide, true).unwrap();
+    let cfg = oxinfer::config::TextConfig::load(&wide).unwrap();
+    let m = oxinfer::model::Model::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    let before = oxinfer::gpu::metal_passes();
+    let plain = TextLm::forward_hidden_mm(&m, &mut m.new_session(), &ids[..40], &[]);
+    let mut feats = Vec::new();
+    let drafted = oxinfer::dspark::Target::forward_feats(&m, &mut m.new_session(), &ids[..40], &[], &[1, 3, 5], &mut feats);
+    assert!(oxinfer::gpu::metal_passes() - before >= 2, "the prompts did not run on the device");
+    assert!(!feats.is_empty() && plain.iter().all(|v| v.is_finite()));
+    assert!(
+        plain == drafted,
+        "a drafter's prompt is not the plain prompt's bits: {:.2e} apart",
+        far(&plain, &drafted)
+    );
 }

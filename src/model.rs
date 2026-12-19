@@ -1704,8 +1704,8 @@ pub struct Model<'a> {
 /// difference in a product's last bit into another code now and then, so any two orders of
 /// adding the products part as far as these do. A 219-token text on an M3 Ultra, every
 /// position's logits against the CPU's one pass: mean KL 4.3e-2 for the CPU itself in passes
-/// of 16, 4.3e-2 for the half-precision plan (290 tok/s) and 4.4e-2 for the float32 products
-/// (116 tok/s). A tiny random model is another matter (1.9 of 3.9 in logits with the
+/// of 16, 4.4e-2 for the half-precision plan (288 tok/s) and 4.4e-2 for the float32 products
+/// (113 tok/s). A tiny random model is another matter (1.9 of 3.9 in logits with the
 /// half-precision operands, 6e-6 with float32): its tests ask for `float32`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum QuantizedProducts {
