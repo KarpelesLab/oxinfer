@@ -626,6 +626,8 @@ impl Engine {
                 .iter()
                 .any(|t| ids.last().is_some_and(|&l| self.tok.added_token_to_id(t.token()) == Some(l)));
         let think = (messages.is_some() || session.is_some()) && self.config.think && !closed && !task;
+        // (No chat template: a raw continuation, read from where its prompt ends.)
+        let raw = messages.is_none() && session.is_none();
         self.thought = think;
         // (Set once the prompt is fed: the cache may start over on the way.)
         let reminded = whole
@@ -634,7 +636,11 @@ impl Engine {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
             self.start_over();
-            let reply = self.turn_prepared(ids, media, think)?.finish(self, on_delta)?;
+            let mut turn = self.turn_prepared(ids, media, think)?;
+            if raw {
+                turn = turn.raw(Vec::new());
+            }
+            let reply = turn.finish(self, on_delta)?;
             self.turns = turns;
             self.reminded = reminded;
             return Ok(reply);
@@ -947,9 +953,11 @@ impl Engine {
         self.unfed = None;
         // Prompt parts fed above count as fed.
         let pre = (skip - cached, pre_secs);
-        let mut reply = self
-            .turn_prepared(ids[skip..].to_vec(), media.from(skip), think)?
-            .finish(self, on_delta)?;
+        let mut turn = self.turn_prepared(ids[skip..].to_vec(), media.from(skip), think)?;
+        if raw {
+            turn = turn.raw(ids[..skip].to_vec());
+        }
+        let mut reply = turn.finish(self, on_delta)?;
         reply.stats.cached_tokens = cached;
         reply.stats.prompt_tokens += pre.0;
         reply.stats.prefill_secs += pre.1;

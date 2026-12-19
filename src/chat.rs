@@ -59,7 +59,8 @@ pub struct TextMarks {
 /// writes ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`). `open`
 /// opens a message and `sep` ends its header (both single tokens); `role` is what a header
 /// starts with after `open`; a header that ends with `think` opens reasoning, one that ends with
-/// one of `text` opens text of the reply, and any other one a tool call.
+/// one of `text` opens text of the reply, and any other one a tool call. `end` are the tokens
+/// that end a message (markup as the headers are, not content of the reply).
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Recipients {
@@ -68,6 +69,7 @@ pub struct Recipients {
     pub role: &'static str,
     pub think: &'static str,
     pub text: &'static [&'static str],
+    pub end: &'static [&'static str],
 }
 
 /// How thoroughly a model reasons in thinking mode, for the formats that say it in the prompt
@@ -3023,6 +3025,7 @@ impl ChatFormat for GlimmerChat {
             role: "assistant",
             think: " to=self",
             text: &[" to=user", " to=commentary"],
+            end: &[Self::EOM, Self::EOT],
         })
     }
     fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {

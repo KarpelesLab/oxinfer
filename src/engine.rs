@@ -5416,7 +5416,7 @@ impl Engine {
     /// generates a continuation. Call [`Engine::reset`] first for a fresh context.
     pub fn complete(&mut self, prompt: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         let text = self.completion_text(prompt, self.context_len() == 0 && self.unfed.is_none());
-        self.turn(&text, &[], false)?.finish(self, on_delta)
+        self.turn(&text, &[], false)?.raw(Vec::new()).finish(self, on_delta)
     }
 
     fn completion_text(&self, prompt: &str, fresh: bool) -> String {
@@ -5434,7 +5434,7 @@ impl Engine {
     /// [`Engine::reset`] first for a fresh context.
     pub fn complete_ids(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.tok.validate_ids(ids, self.info.vocab_size)?;
-        self.turn_ids(ids.to_vec(), &[], false)?.finish(self, on_delta)
+        self.turn_ids(ids.to_vec(), &[], false)?.raw(Vec::new()).finish(self, on_delta)
     }
 
     /// The decision assets, when loaded (a Jev bundle, or [`EngineOptions::decision_from`]).
@@ -5840,6 +5840,7 @@ impl Engine {
             spans,
             marks,
             think,
+            raw: None,
         })
     }
 }
@@ -5883,9 +5884,18 @@ struct PendingTurn {
     /// The soft tokens' identities (positions in ids).
     marks: crate::snapshot::MediaMarks,
     think: bool,
+    /// A raw continuation (no chat template): the prompt's tokens before `ids`, as far as the
+    /// caller knows them (the cache's own tokens are used instead when they are known).
+    raw: Option<Vec<u32>>,
 }
 
 impl PendingTurn {
+    /// The turn as a raw continuation: `before` is what of the prompt precedes its tokens.
+    pub(crate) fn raw(mut self, before: Vec<u32>) -> Self {
+        self.raw = Some(before);
+        self
+    }
+
     fn finish(self, e: &mut Engine, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         // Core ML models do not use the thread pool. With other sessions of the model, the
         // group's turn (which holds the lock).
@@ -5897,6 +5907,7 @@ impl PendingTurn {
             spans,
             marks,
             think,
+            raw,
         } = self;
         if e.device_left() && e.lm.context_len() == 0 {
             // (A session made for a device since taken out of use, and that holds nothing
@@ -5971,7 +5982,21 @@ impl PendingTurn {
             .filter(|m| !m.is_empty())
             .and_then(|m| tok.token_to_id(m));
 
-        let mut stream = TextStream::new(*fmt, think, tok);
+        // A chat reply starts where its generation prompt ends. A raw continuation starts
+        // where its prompt does (in a message's header or not, for the formats that have
+        // them), and all the text it gives is the completion's, the reasoning too: so are the
+        // log probabilities.
+        let raw: Option<Vec<u32>> = raw.map(|before| {
+            let mut context = if known { history.clone() } else { before };
+            context.extend_from_slice(&ids);
+            context
+        });
+        let new_stream = || match &raw {
+            Some(context) => TextStream::continuing(*fmt, tok, context),
+            None => TextStream::new(*fmt, think, tok),
+        };
+        let is_raw = raw.is_some();
+        let mut stream = new_stream();
         let (mut text, mut thinking) = (String::new(), String::new());
         let cancel_flag = cancel.clone();
         let mut called = false;
@@ -5989,7 +6014,7 @@ impl PendingTurn {
             let logprob = config.logprobs.and_then(|_| {
                 let log = log.lock().unwrap_or_else(|p| p.into_inner());
                 let mut e = log.get(out.len() - 1).filter(|e| e.token == id)?.clone();
-                e.content = !(delimiter || th || called || stream.markup());
+                e.content = !(delimiter || (th && !is_raw) || called || stream.markup());
                 Some(e)
             });
             let f = on_delta(&Delta {
@@ -6505,11 +6530,11 @@ impl PendingTurn {
         }
         let mut logprobs = std::mem::take(&mut *log.lock().unwrap_or_else(|p| p.into_inner()));
         if !logprobs.is_empty() {
-            let (mut ts, mut called) = (TextStream::new(*fmt, think, tok), false);
+            let (mut ts, mut called) = (new_stream(), false);
             for (e, &t) in logprobs.iter_mut().zip(&d.tokens) {
                 let delimiter = ts.on_token(t);
                 called |= Some(t) == call_id || ts.called();
-                e.content = !(delimiter || ts.thinking() || called || ts.markup() || stop.contains(&t));
+                e.content = !(delimiter || (ts.thinking() && !is_raw) || called || ts.markup() || stop.contains(&t));
             }
         }
         // A forced call that the token limit cut short is not a call.
@@ -9308,6 +9333,122 @@ mod tests {
         e.complete_ids(&ids, &mut quiet).unwrap();
         assert!(e.session_tokens().starts_with(&[195, first.tokens[0], 101, 204, 129]));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A raw continuation ([`Engine::complete`] and the like, the server's `/v1/completions`)
+    /// gives the text and the log probabilities of what the model writes, wherever its prompt
+    /// ends. Muse Glimmer's reply is messages with a header each, and a chat reply starts inside
+    /// the header its generation prompt opens: a raw prompt that ended anywhere else (plain
+    /// text, a reply given to continue) was read as a header that never ended, so the reply's
+    /// tokens were counted and neither their text nor their log probabilities came back. The
+    /// reasoning a raw continuation writes is part of its text, for every family: its tokens
+    /// have their log probabilities too (they had none).
+    #[test]
+    fn raw_continuations_give_their_text_and_logprobs() {
+        // What a client of `/v1/completions` gets: every delta's text, and the entries of the
+        // tokens that are content.
+        type Call<'a> = dyn FnMut(&mut Engine, &mut dyn FnMut(&Delta) -> Flow) -> Reply + 'a;
+        fn run(e: &mut Engine, forced: &[u32], call: &mut Call) -> (String, usize) {
+            e.set_token_hook(Some(Box::new(Forced(forced.to_vec()))));
+            e.config_mut().max_tokens = forced.len();
+            e.config_mut().logprobs = Some(2);
+            let (mut text, mut entries) = (String::new(), 0);
+            let reply = call(e, &mut |d: &Delta| {
+                text.push_str(d.text);
+                entries += usize::from(d.logprob.is_some_and(|l| l.content));
+                Flow::Continue
+            });
+            assert_eq!(reply.tokens, forced);
+            assert_eq!(reply.logprobs.iter().filter(|l| l.content).count(), entries);
+            (text, entries)
+        }
+        let load = |name: &str| {
+            let dir = crate::testdir::path(&format!("raw-text-{name}"));
+            match name {
+                "gemma" => crate::cellgemma::tiny::write_tiny_sharp(&dir, 3).unwrap(),
+                _ => write_reuse_model(name, &dir),
+            }
+            let mut o = cpu_options();
+            o.set("lookup", "0").unwrap();
+            (Engine::load(dir.to_str().unwrap(), &o).unwrap(), dir)
+        };
+        let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<u32>>();
+
+        // Muse Glimmer.
+        let (mut e, dir) = load("glimmer");
+        let enc = |e: &Engine, s: &str| e.tokenizer().encode(s, false).unwrap().get_ids().to_vec();
+        let chat = e.chat_prompt_ids(&[Message::user("Hi")]).unwrap();
+        let after = |e: &Engine, s: &str| [&chat[..], &enc(e, s)[..]].concat();
+        let two = " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>ok";
+        // (the prompt's tokens, what the model writes, the text, the tokens that are content)
+        let cases = [
+            // Plain text.
+            (enc(&e, "<|begin_of_text|>Once upon"), enc(&e, " a time"), " a time", 7),
+            // A reply given to continue, in its answer and in its reasoning.
+            (after(&e, " to=user<|message|>Hel"), enc(&e, "lo!"), "lo!", 3),
+            (
+                after(&e, " to=self<|message|>Hm"),
+                enc(&e, format!("m<|eom|><|start|>assistant{two}").as_str()),
+                "mhmok",
+                5,
+            ),
+            // A prompt that ends in a header, whole (the chat prompt) or not: the model ends it.
+            (chat.clone(), enc(&e, " to=user<|message|>ok"), "ok", 2),
+            (chat.clone(), enc(&e, two), "hmok", 4),
+            (after(&e, " to=us"), enc(&e, "er<|message|>ok"), "ok", 2),
+        ];
+        for (i, (prompt, forced, text, n)) in cases.iter().enumerate() {
+            let want = (text.to_string(), *n);
+            // A prompt that replaces the context (with what the cache keeps of the last one).
+            let got = run(&mut e, forced, &mut |e, d| e.complete_ids_cached(prompt, d).unwrap());
+            assert_eq!(got, want, "Muse Glimmer, case {i}, complete_ids_cached");
+            // The same appended to an empty context, whole and in two calls (the first one's
+            // reply is not kept: the second one's prompt is read after the context's tokens).
+            e.reset();
+            let got = run(&mut e, forced, &mut |e, d| e.complete_ids(prompt, d).unwrap());
+            assert_eq!(got, want, "Muse Glimmer, case {i}, complete_ids");
+            // (Left with nothing of this prompt, for the next one.)
+            e.reset();
+        }
+        // The prompt as text.
+        let got = run(&mut e, &bytes(" a time"), &mut |e, d| e.complete_cached("Once upon", d).unwrap());
+        assert_eq!(got, (" a time".to_string(), 7), "Muse Glimmer, complete_cached");
+        e.reset();
+        let got = run(&mut e, &bytes(" a time"), &mut |e, d| e.complete("Once upon", d).unwrap());
+        assert_eq!(got, (" a time".to_string(), 7), "Muse Glimmer, complete");
+        // A chat reply is read as before: from inside the header the generation prompt opens.
+        e.set_token_hook(Some(Box::new(Forced(enc(&e, two)))));
+        e.config_mut().max_tokens = enc(&e, two).len();
+        let r = e.chat(&[Message::user("Hi")], &mut quiet).unwrap();
+        assert_eq!((r.text.as_str(), r.thinking.as_str()), ("ok", "hm"));
+        assert_eq!(r.logprobs.iter().filter(|l| l.content).count(), 2);
+        drop(e);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Gemma and Qwen3: the same requests.
+        for name in ["gemma", "qwen3"] {
+            let (mut e, dir) = load(name);
+            let prompt = enc(&e, "Once upon");
+            let got = run(&mut e, &bytes(" a time"), &mut |e, d| e.complete_ids_cached(&prompt, d).unwrap());
+            assert_eq!(got, (" a time".to_string(), 7), "{name}, complete_ids_cached");
+            let got = run(&mut e, &bytes(" a time"), &mut |e, d| e.complete_cached("Once upon", d).unwrap());
+            assert_eq!(got, (" a time".to_string(), 7), "{name}, complete_cached");
+            if name == "qwen3" {
+                // Reasoning in a raw continuation: its text is the completion's, and so are its
+                // tokens' log probabilities (the two tags are not content).
+                let forced = enc(&e, "a<think>b</think>c");
+                assert_eq!(forced.len(), 5);
+                let got = run(&mut e, &forced, &mut |e, d| e.complete_ids_cached(&prompt, d).unwrap());
+                assert_eq!(got, ("abc".to_string(), 3), "{name}, reasoning");
+                // (In a chat reply it stays apart, without log probabilities.)
+                e.set_token_hook(Some(Box::new(Forced(forced.clone()))));
+                let r = e.chat(&[Message::user("Hi")], &mut quiet).unwrap();
+                assert_eq!((r.text.as_str(), r.thinking.as_str()), ("ac", "b"), "{name}");
+                assert_eq!(r.logprobs.iter().filter(|l| l.content).count(), 2, "{name}");
+            }
+            drop(e);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// Qwen3.5 (dense and MoE, plain and with MTP): a next turn whose past reply is rendered

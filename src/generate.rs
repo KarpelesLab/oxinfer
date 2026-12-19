@@ -1171,7 +1171,13 @@ struct Recips {
     role: Vec<u32>,
     think: Vec<u32>,
     text: Vec<Vec<u32>>,
-    /// The tokens of the header being read (a reply starts inside one).
+    /// The tokens that end a message.
+    end: Vec<u32>,
+    /// The tokens of the header the reply starts inside, if it starts inside one: a chat
+    /// reply does (the generation prompt opens it), a raw continuation only when its prompt
+    /// ends in one ([`TextStream::continuing`]).
+    start: Option<Vec<u32>>,
+    /// The tokens of the header being read.
     header: Option<Vec<u32>>,
     called: bool,
     /// The last token was a header's or a message's delimiter, not content.
@@ -1277,12 +1283,34 @@ impl TextStream {
                     role: ids(r.role)?,
                     think: ids(r.think)?,
                     text: r.text.iter().map(|t| ids(t)).collect::<Option<_>>()?,
+                    end: r.end.iter().filter_map(|t| tok.token_to_id(t)).collect(),
+                    start: Some(Vec::new()),
                     header: Some(Vec::new()),
                     called: false,
                     markup: false,
                 })
             }),
         }
+    }
+
+    /// The stream of a raw continuation of `context` (the tokens the model continues, no chat
+    /// template: [`crate::engine::Engine::complete`] and the like), without thinking mode.
+    ///
+    /// A format whose reply is addressed messages ([`crate::chat::Recipients`]) reads a chat
+    /// reply from inside the header its generation prompt opens. A raw prompt opens one only
+    /// when it ends in one (after the token that opens a message, before the one that ends its
+    /// header): then the stream goes on from that header. Otherwise (plain text, or a prompt
+    /// that ends inside a message, a reply given to continue) what the model writes is text
+    /// from its first token, where it was read as a header that never ended and nothing of it
+    /// was shown.
+    pub fn continuing(fmt: &dyn ChatFormat, tok: &Tokenizer, context: &[u32]) -> Self {
+        let mut s = Self::new(fmt, false, tok);
+        if let Some(r) = &mut s.recips {
+            let last = context.iter().rposition(|&t| t == r.open || t == r.sep);
+            r.start = last.filter(|&i| context[i] == r.open).map(|i| context[i + 1..].to_vec());
+            r.header = r.start.clone();
+        }
+        s
     }
 
     /// Whether the last token given to [`TextStream::on_token`] was markup of a reply written
@@ -1349,8 +1377,8 @@ impl TextStream {
                 h.push(id);
                 r.markup = true;
             } else {
-                // (A message's end is a special token: `delta` shows none.)
-                r.markup = false;
+                // (A message's end is a special token, of which `delta` shows nothing.)
+                r.markup = r.end.contains(&id);
             }
             return self.thinking != was;
         }
@@ -1390,7 +1418,7 @@ impl TextStream {
         let shown: Vec<u32> = match (&self.recips, &self.tags) {
             // Headers are not text, and nothing is shown from the header of a tool call.
             (Some(r), _) => {
-                let (mut shown, mut header) = (Vec::new(), Some(Vec::new()));
+                let (mut shown, mut header) = (Vec::new(), r.start.clone());
                 for &id in visible {
                     if id == r.open {
                         header = Some(Vec::new());
