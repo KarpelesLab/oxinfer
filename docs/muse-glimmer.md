@@ -227,10 +227,10 @@ reply is the same either way.
   once so that it gives the CPU's codes. The load's self-check compares a prompt pass and
   steps with the CPU; `OXINFER_CUDA_WRONG=1` is caught and the model then computes on the CPU
   (`tests/cuda_glimmer.rs`, `tests/cuda_glimmer_wrong.rs`).
-- **Metal**: bf16, INT4 and GGUF as the other Gemma-engine models. The NVFP4 form runs its
-  one-token steps on the CPU and sends the products of long passes to the device as exact
-  ones (`OXINFER_METAL_MMA=1`: the fast half-precision ones): Metal has no matrix-vector
-  kernel for NVFP4 blocks, so its plans are declined, and the load says so. The activation
+- **Metal**: bf16, INT4 and GGUF as the other Gemma-engine models. The NVFP4 form runs on
+  the CPU there, and the load says so: Metal has no matrix-vector kernel for NVFP4 blocks, so
+  its plans are declined, and the device's products for a host pass are half precision
+  (`OXINFER_METAL_NVFP4_PRODUCTS=1` sends them anyway). The activation
   quantizer exists as a Metal kernel (`metal_nvfp4_act.metal`) and is the CPU's function bit
   for bit on an M3 Ultra (`dec_nvfp4_act_is_the_definition`); plans take it with
   `OXINFER_METAL_NVFP4_ACT=1`, which no released form needs while the matrices have no
@@ -238,7 +238,8 @@ reply is the same either way.
   M3 Ultra): bf16 plans within 2.2e-2 of 4.5 of the CPU's logits; with the quantizer in the
   plans and exact products 2e-6; the NVFP4 layout the CPU's bits. With half-precision
   products before the quantizer the tiny NVFP4 model is 1.9 of 3.9 away, which is why its
-  passes ask for exact ones. **The released weights have not been run on Metal.**
+  passes stay on the CPU (the released weights showed no such sensitivity on CUDA's fast
+  prompt plan, so the device's products may well be usable: not measured). **The released weights have not been run on Metal.**
 
 ## Speed
 

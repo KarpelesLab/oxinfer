@@ -9,7 +9,7 @@
 //!   is 1.5 of 3.8 away, with exact ones 2e-6 (the kernel itself is the CPU's function bit
 //!   for bit: `metal::decode::tests::dec_nvfp4_act_is_the_definition`);
 //! - the NVFP4 layout: Metal's plans take no NVFP4 matrix (no matrix-vector kernel), so the
-//!   passes are the host's, which ask for exact products themselves; the CPU's logits.
+//!   passes are the host's, which send the device nothing; the CPU's logits.
 //!
 //! Passes on an M3 Ultra (December 2026). Asked for with `OXINFER_METAL_GLIMMER_TEST=1`
 //! until a round has seen it on more Macs. Its own test binary: it installs the

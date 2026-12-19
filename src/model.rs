@@ -2462,7 +2462,7 @@ impl<'a> Model<'a> {
             // Said once at load: on Metal no pass of such a model is a device plan.
             if crate::gpu::active().is_some_and(|b| b.name() == "metal") {
                 eprintln!(
-                    "[metal: this model's MLPs are NVFP4 with quantized inputs; its device plans are declined (Metal has no NVFP4 matrix-vector kernel), so one-token steps run on the CPU and long passes send their products to the device as exact ones]"
+                    "[metal: this model's MLPs are NVFP4 with quantized inputs; Metal has no NVFP4 matrix-vector kernel and half-precision products before a quantizer are other codes, so it runs on the CPU]"
                 );
             }
         }
@@ -2864,14 +2864,14 @@ impl<'a> Model<'a> {
         assert!(t > 0);
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
-        // MLPs that read quantized inputs, on Metal: the products this pass sends to the
-        // device are exact ones (half-precision operands before a quantizer are other codes:
-        // the tiny NVFP4 model was 1.9 of 3.9 from the CPU on an M3 Ultra with them, and is
-        // the CPU's bits with these). `OXINFER_METAL_MMA=1` keeps the fast products.
-        let _exact = crate::gpu::exact_scope(
+        // MLPs that read quantized inputs, on Metal: this pass sends the device nothing.
+        // Its products there are of half-precision operands and weights, and a rounding
+        // before a quantizer is another code: the tiny NVFP4 model was 1.9 of 3.9 from the
+        // CPU on an M3 Ultra with them. `OXINFER_METAL_NVFP4_PRODUCTS=1` sends them.
+        let _cpu = crate::gpu::cpu_scope(
             self.layers.first().is_some_and(|l| l.act_scale.is_some())
-                && std::env::var_os("OXINFER_METAL_MMA").is_none()
-                && crate::gpu::active().is_some_and(|b| b.name() == "metal"),
+                && crate::gpu::active().is_some_and(|b| b.name() == "metal")
+                && !std::env::var("OXINFER_METAL_NVFP4_PRODUCTS").is_ok_and(|v| v == "1"),
         );
         if t > 1 {
             let _ = self.gpu_plan();
