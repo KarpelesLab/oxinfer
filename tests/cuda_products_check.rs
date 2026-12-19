@@ -264,6 +264,11 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
     unsafe {
         std::env::set_var("OXINFER_CUDA_MIN_T", MIN_T.to_string());
         std::env::set_var("OXINFER_CUDA_MIN_FLOPS", "0");
+        // Mistral 5's routed experts stay on the host here. A device that reads the host's
+        // memory (a DGX Spark) takes them in the steps too, whatever their size, and the
+        // load's check then compares a step as well: `tests/cuda_mistral5_steps_check.rs`
+        // is that case. This binary's is the families whose steps send the device nothing.
+        std::env::set_var("OXINFER_MISTRAL5_DEVICE_EXPERTS", "0");
     }
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(b)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
