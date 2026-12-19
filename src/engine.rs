@@ -2895,13 +2895,7 @@ impl Engine {
         if !opts.loras.is_empty()
             && !matches!(
                 family,
-                Family::Gemma4
-                    | Family::Gemma3
-                    | Family::Glimmer
-                    | Family::Qwen
-                    | Family::Llama
-                    | Family::Inkling2
-                    | Family::DeepSeek4
+                Family::Gemma4 | Family::Gemma3 | Family::Glimmer | Family::Qwen | Family::Llama | Family::Inkling2 | Family::DeepSeek4
             )
         {
             bail!(
