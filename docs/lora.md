@@ -225,8 +225,9 @@ adapter on every adaptable module: runtime against merged for a 70-token prompt 
 error), `deepseek4::tests::gguf_lora_on_a_v41_gguf` (a GGUF adapter in AtomicChat's layout on a
 V4.1 GGUF), `tests/cuda_deepseek_lora.rs` (the same on a CUDA device: 7.0e-2 from the merged
 model on logits up to 12.5 that the adapter moves by 15, the same figure in passes of 70, 7 and
-1, which is the merge's rounding to bf16) and `deepseek41::gpu::tests::gpu_plan_declines_a_lora`
-(Metal).
+1, which is the merge's rounding to bf16) and
+`deepseek4::v41::gpu::tests::gpu_plan_declines_a_lora` (Metal, run on an M3 Ultra: the base
+model gets its plan, the adapted one none, and its CPU step is the merged model's).
 
 ## Families and what is adapted
 
