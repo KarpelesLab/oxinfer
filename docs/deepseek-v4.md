@@ -1799,7 +1799,8 @@ Checked without the layers' 138 GB (December 19):
 - The engram part of `:IQ2_XXS` on a DGX Spark was rebuilt from the tensor bytes of unsloth's
   part and this repository's 192-byte header, and has the SHA-256 the hub lists
   (`--verify`: 110.60 GB checked in 156 s).
-- Each of the twelve specs (six builds of two repositories) resolves to nine files: its seven
+- Each spec tried (the Uncensored repository's six builds, and `:IQ2_XXS`,
+  `:IQ2_XXS-Engram-Q3_K` and `:Q2_K-Fast` of the base one) resolves to nine files: its seven
   parts, `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` and `DeepSeek-V4.1-Flash-1214-DSpark.gguf`.
 - The link, on the real files: with `:IQ2_XXS`'s first three parts in the cache and verified,
   the download plan of `:IQ1_M` counts 111.05 of its 240.95 GB as there, and
