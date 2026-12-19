@@ -150,6 +150,8 @@ the reference in float32:
 | NVFP4, CPU, passes of 16 | | 4.1 / 3.3 | 4.0e-2 / 7.7e-2 | 44 of 45 / 3 of 3 | 3 of 3 |
 | NVFP4, CUDA as it runs (the fast prompt plan, int8 matvecs in three planes) | one pass / steps | 4.9 / 3.3 | 4.4e-2 / 5.5e-2 | 42 of 45 / 3 of 3 | 3 of 3 |
 | the reference in float64 against itself in float32 | | 5.2 / 3.9 | 4.0e-2 / 5.5e-2 | 42 of 45 / 3 of 3 | the same |
+| bf16, CPU | one pass / steps | 1.2e-4 / 5.7e-5 | 4.5e-11 / 2.7e-11 | 45 of 45 / 3 of 3 | 3 of 3 |
+| bf16, CUDA | one pass / steps | 0.016 / 0.015 | 6.3e-7 / 9.0e-7 | 45 of 45 / 3 of 3 | 3 of 3 |
 | INT4, CPU | one pass / steps | 0.093 / 0.36 | 1.4e-5 / 8.6e-4 | 45 of 45 / 3 of 3 | 3 of 3 |
 | INT4, CUDA | one pass / steps | 0.093 / 0.061 | 1.4e-5 / 2.2e-5 | 45 of 45 / 3 of 3 | 3 of 3 |
 | GGUF `Q4_K` against the INT4 reference, CPU | one pass / steps | 0.12 / 0.30 | 2.5e-5 / 3.4e-4 | 45 of 45 / 3 of 3 | 3 of 3 |
@@ -210,6 +212,7 @@ byte with the drafter, without it and with `draft=auto`:
 |---|---|---|---|---|---|
 | GGUF `Q4_K`, `dflash-*.gguf` | CUDA | 18.3 tok/s | 38.8 tok/s | 8.8 | 76% |
 | GGUF `Q4_K`, `dflash-*.gguf` | CPU | 9.4 tok/s | 20.0 to 20.9 tok/s | 8.3 to 8.8 | 77 to 79% |
+| bf16, `-assistant` | CUDA | 5.7 tok/s | 14.4 to 15.4 tok/s | 6.6 to 9.5 | 74 to 81% |
 | INT4, `-INT4-assistant` | CUDA | 15.7 tok/s | 25.6 to 26.8 tok/s | 6.7 | 75 to 78% |
 | NVFP4, `-NVFP4-assistant` | CUDA | 17.0 tok/s | 16.3 to 16.4 tok/s | 1.4 to 1.9 | 55% |
 
@@ -249,6 +252,10 @@ A DGX Spark (GB10, 20 cores, unified memory), December 19, greedy decoding, tok/
 |---|---|---|---|---|---|
 | GGUF `Q4_K` | CUDA | 914 | 257 to 430 | 14.4 to 20.6 | 14.9 GB |
 | GGUF `Q4_K` | CPU | 64.5 | 66 to 75 | 8.2 to 9.9 | 14.9 GB |
+| bf16 | CUDA | 641 | 148 to 211 | 4.2 to 6.0 | 52 GB |
+| bf16 | CPU | | 27.9 | 2.5 | 58 GB |
+| bf16, `--quant q8` | CUDA / CPU | | 154 / 33.6 | 7.0 / 4.3 | 81 / 74 GB at the load |
+| bf16, `--quant q4` (also saved with `--save-quantized`, 19 GB) | CUDA / CPU | | 345 / 80.5 | 14.0 / 8.0 | 67 / 73 GB at the load |
 | INT4 | CUDA | 103 | 76 to 102 | 13.7 to 17.2 | 30 GB at the load |
 | INT4 | CPU | 64.6 | 66 | 8.5 to 8.7 | 31 GB at the load |
 | NVFP4 | CUDA | 776 (313 with `--prefill-gemm exact`) | 195 to 403 | 15.0 to 17.0 | 31 GB at the load |
@@ -267,6 +274,7 @@ over all of them; every reply is the token ids it gets alone:
 | form | 1 | 2 | 4 | 8 at once |
 |---|---|---|---|---|
 | GGUF `Q4_K`, CUDA | 16.4 | 27.8 | 51.9 | 91.2 |
+| bf16, CUDA | 5.2 | 8.4 | 15.6 | 27.6 |
 | INT4, CUDA | 15.3 | 22.2 | 37.6 | 58.6 |
 | NVFP4, CUDA | 16.7 | 26.6 | 40.9 | 50.1 |
 
@@ -286,9 +294,10 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   The NVFP4 form against the numpy reference (above).
 - **INT4** with `-INT4-assistant`: the same list, and the numpy reference, which is also the
   GGUF file's.
-- **bf16** (with `--quant q8` / `q4` and `--save-quantized`) and its `-assistant`: **not run
-  yet** at the time of writing; that layout is tested on tiny checkpoints only (the table
-  above).
+- **bf16** with `-assistant`: the same list; the device and the CPU give the same reply byte
+  for byte and `doctor` finds them within 0.00001 nats, a wrong device is caught at 11.8
+  nats. `--quant q8` and `q4` on both devices, and `--save-quantized` with `q4`: the 19 GB
+  copy is written in 27 s, loads, answers at 14.3 tok/s and reads the image.
 - **Metal**: nothing (see Devices).
 
 ## What is not done
