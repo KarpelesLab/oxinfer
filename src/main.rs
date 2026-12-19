@@ -379,7 +379,8 @@ fn usage() -> ! {
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\
          \x20 --prompt-cut-min N   tokens a prompt has before its first cut (default 0: every cut)\n\
          \x20 --draft DIR          speculative decoding with a DSpark draft (Qwen, Gemma 4, Mistral Large 4,\n\
-         \x20                      DeepSeek V4: a Hugging Face draft folder / repo id or a dflash GGUF; greedy\n\
+         \x20                      DeepSeek V4, Muse Glimmer's DFlash-2 drafters: a Hugging Face draft folder /\n\
+         \x20                      repo id or a dflash GGUF; greedy\n\
          \x20                      and sampled, same output distribution; `auto`: the one beside the model or\n\
          \x20                      in the download cache, else the model's known draft fetched; see the\n\
          \x20                      README) or a Gemma 4 assistant (drafter) model (greedy only)\n\
@@ -493,8 +494,10 @@ fn usage() -> ! {
          \x20 --max-soft-tokens N  image token budget: Gemma 4: 70, 140, 280 (default), 560 or 1120;\n\
          \x20                      Qwen: merged tokens of 32x32 pixels (default 16384)\n\
          \x20                      DeepSeek V4.1: positions of an image's span (default 1024)\n\
+         \x20                      Muse Glimmer: tokens of 28x28 pixels (default and most 4096)\n\
          \x20 --dump-mm PREFIX     write multimodal soft tokens / patches as f32 files (for reference checks)\n\
-         \x20 --mmproj FILE|none   Mistral Large 4, Mistral 5, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1: the vision tower\n\
+         \x20 --mmproj FILE|none   Mistral Large 4, Mistral 5, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1,\n\
+         \x20                      Muse Glimmer: the vision tower\n\
          \x20                      (llama.cpp mmproj GGUF, path or org/repo/file; default: the checkpoint's,\n\
          \x20                      or the mmproj*.gguf beside a GGUF model, which org/repo:QUANT\n\
          \x20                      fetches with it), or none (nothing fetched)\n\
