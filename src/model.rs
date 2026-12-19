@@ -922,7 +922,7 @@ impl<'a> Lin<'a> {
     /// Device-side state for this layer if the active accelerator wants the op at this size.
     fn device_state(&self, n_out: usize, n_in: usize, t: usize) -> Option<&crate::gpu::DeviceWeight> {
         let be = crate::gpu::active()?;
-        if self.fold.is_some() || !be.wants(n_out, n_in, t) {
+        if self.fold.is_some() || !be.wants(n_out, n_in, crate::gpu::asked_rows(t)) {
             return None;
         }
         self.dev_or_upload(be, n_out, n_in)
@@ -1157,7 +1157,9 @@ fn linear_multi_base(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f
     let owned: Vec<Option<crate::gpu::DeviceWeight>> = jobs
         .iter()
         .map(|(l, n, _)| match be {
-            Some(b) if l.is_transient() && l.fold.is_none() && b.wants(*n, n_in, t) => b.upload(&l.as_ref(), *n, n_in),
+            Some(b) if l.is_transient() && l.fold.is_none() && b.wants(*n, n_in, crate::gpu::asked_rows(t)) => {
+                b.upload(&l.as_ref(), *n, n_in)
+            }
             _ => None,
         })
         .collect();

@@ -4194,13 +4194,14 @@ fn run_mistral5(mut args: Args) -> Result<()> {
     // (A release is mapped: its MXFP4 experts are read where they are stored.)
     args.mmap |= args.stream || oxinfer::mistral5::is_native_dir(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
-    let mut model = oxinfer::mistral5::Mistral5Model::load(cfg, &files, args.quant)?;
     // --mtp: the checkpoint's multi-token prediction head, or the `mtp-*.gguf` beside a
-    // conversion (--mtp-from).
+    // conversion (--mtp-from). (Opened before the model, which borrows it and gives the
+    // device's locks of its memory back when it goes.)
     let side = match &args.mtp_from {
         Some(p) => Some(safetensors::ModelFiles::open(p, !args.mmap)?),
         None => None,
     };
+    let mut model = oxinfer::mistral5::Mistral5Model::load(cfg, &files, args.quant)?;
     if args.mtp || side.is_some() {
         let from = side.as_ref().unwrap_or(&files);
         if !oxinfer::mistral5::Mistral5Model::has_mtp_weights(from) {

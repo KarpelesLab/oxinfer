@@ -3971,7 +3971,34 @@ __device__ __forceinline__ void gemmix_any(const W* tab, const GemmP& p, const u
 // `GGML_ONLY` (the language models' decode and prefill plans, `cuda_decode.rs`): only the matvec
 // and the GEMMs of the kinds asked for.
 #ifdef GGML_ONLY
+// One product of a launch over matrices read where the host has them (`Backend::matvec_packed`,
+// `Backend::matvec_inplace`): `nt` rows of x (`n_in` floats apart) against one matrix into rows
+// of y (`n_out` apart) for the sweeps `mvj_*`, one row of each for `mvjr_K`.
+struct PkJob {
+    W w;
+    const float* x;
+    float* y;
+    u64 nt;
+};
+// `mvj_K`: grid row y is `jobs[y]` as `mvft_K` takes it (each row its one-row launch's bits);
+// `mvjr_K`: grid row y is `jobs[y]`'s one row as `mv_K` takes it (the formats without the
+// sweep: a job of several rows is an entry a row). Several small products (a mixture's routed
+// experts for a step, each a few hundred microseconds of weights) in one launch, where a
+// launch each costs as much as the product.
 #define KERNELS(K)                                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256) mvj_##K(const PkJob* jobs, u32 n_in, u32 n_out) {                                    \
+        PkJob j = jobs[blockIdx.y];                                                                                                        \
+        __builtin_assume(__isGlobal(j.x));                                                                                                 \
+        __builtin_assume(__isGlobal(j.y));                                                                                                 \
+        mvft_body<K>(wglob(j.w), j.x, j.y, n_in, n_out, n_in, n_out, 0, (u32)j.nt);                                                        \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvjr_##K(const PkJob* jobs, u32 n_in, u32 n_out) {                                   \
+        PkJob j = jobs[blockIdx.y];                                                                                                        \
+        __builtin_assume(__isGlobal(j.x));                                                                                                 \
+        __builtin_assume(__isGlobal(j.y));                                                                                                 \
+        /* (`mv_K` finds its row of x and y by the grid row times the strides: none here.) */                                             \
+        mv_body<K>(wglob(j.w), j.x, j.y, n_in, n_out, 0, 0, 0);                                                                            \
+    }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) mv_##K(W w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode) { \
         mv_body<K>(w, x, y, n_in, n_out, xs, ys, mode);                                                                                    \
     }                                                                                                                                      \
@@ -5159,21 +5186,4 @@ extern "C" __global__ void __launch_bounds__(512) lora_k(LoraJobs p) {
 }
 #endif // GGML_ONLY
 
-// Several products over packed MXFP4 matrices in one launch (`Backend::matvec_packed`: the
-// routed experts of a Mistral 5 release for a step, each a few hundred microseconds of weights,
-// where a launch each costs as much as the product): grid row y is `jobs[y]`, up to MVFT rows
-// of x against one matrix, as `mvft_K` takes them (each row its one-row launch's bits).
-#if PACKED_MXFP4 && defined(GGML_ONLY)
-struct PkJob {
-    W w;
-    const float* x;
-    float* y;
-    u64 nt;
-};
-extern "C" __global__ void __launch_bounds__(256) mvj_packed(const PkJob* jobs, u32 n_in, u32 n_out) {
-    PkJob j = jobs[blockIdx.y];
-    __builtin_assume(__isGlobal(j.x));
-    __builtin_assume(__isGlobal(j.y));
-    mvft_body<K_OQ4>(wglob(j.w), j.x, j.y, n_in, n_out, n_in, n_out, 0, (u32)j.nt);
-}
-#endif
+// (`Backend::matvec_packed`'s launch: `mvj_201` of the module compiled with `PACKED_MXFP4`.)

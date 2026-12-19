@@ -459,44 +459,73 @@ pub(crate) fn host_states() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
-/// Locks the pages `m` lies in into memory and reads them in: for memory of a mapped file
-/// that the device is to read where the host has it ([`Backend::matvec_packed`]). False
-/// where the system refuses (`RLIMIT_MEMLOCK`, too many mappings) and off unix. The lock
-/// lasts as long as the mapping.
-///
-/// On Linux the lock is taken on fault (`mlock2`, `MLOCK_ONFAULT`) and a byte of every page
-/// is read after it: plain `mlock` moves the pages in one at a time and took 0.5 ms more for
-/// a matrix of 1.5 MB, 3 s of a 97-token prompt of Mistral 5 Nano whose experts were all in
-/// the page cache.
-fn pin_pages(m: &[u8]) -> bool {
+/// The system's page size.
+fn page_size() -> usize {
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn getpagesize() -> i32;
+        }
+        // SAFETY: no arguments, no state.
+        (unsafe { getpagesize() } as usize).max(1)
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+/// Locks the pages `m` lies in into memory and reads them in ([`pin_span`]).
+#[cfg(test)]
+fn pin_pages(m: &[u8]) -> bool {
+    if m.is_empty() {
+        return true;
+    }
+    let ps = page_size();
+    pin_span(m.as_ptr() as usize / ps * ps, (m.as_ptr() as usize + m.len()).next_multiple_of(ps))
+}
+
+/// Locks the whole pages `a..e` into memory and brings them in: memory of a mapped file that
+/// the device is to read where the host has it ([`Backend::matvec_packed`],
+/// [`Backend::matvec_inplace`]). False where the system refuses (`RLIMIT_MEMLOCK`, too many
+/// mappings) and off unix. The lock lasts as long as the mapping, or until [`unpin_span`].
+///
+/// On Linux the lock is taken on fault (`mlock2`, `MLOCK_ONFAULT`) and the pages are then
+/// brought in by one `madvise(MADV_POPULATE_READ)` (Linux 5.14; a byte of every page read
+/// where the system has none): plain `mlock` moves the pages in one at a time and took 0.5
+/// ms more for a matrix of 1.5 MB, 3 s of a 97-token prompt of Mistral 5 Nano whose experts
+/// were all in the page cache.
+fn pin_span(a: usize, e: usize) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
             fn mlock(addr: *const c_void, len: usize) -> i32;
             #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
             fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
         }
-        if m.is_empty() {
+        if e <= a {
             return true;
         }
-        // SAFETY: the range is whole pages around `m`; nothing is written.
-        let ps = (unsafe { getpagesize() } as usize).max(1);
-        let a = m.as_ptr() as usize / ps * ps;
-        let e = (m.as_ptr() as usize + m.len()).next_multiple_of(ps);
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             /// `mlock2`'s number.
             const SYS_MLOCK2: std::ffi::c_long = if cfg!(target_arch = "aarch64") { 284 } else { 325 };
             const MLOCK_ONFAULT: std::ffi::c_int = 1;
-            // SAFETY: as above.
+            const MADV_POPULATE_READ: i32 = 22;
+            // SAFETY: whole pages of the caller's mapping; nothing is written.
             if unsafe { syscall(SYS_MLOCK2, a as *const c_void, e - a, MLOCK_ONFAULT) } == 0 {
-                let mut sum = 0u8;
-                for i in (0..m.len()).step_by(ps).chain([m.len() - 1]) {
-                    // SAFETY: inside `m`.
-                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&m[i]) });
+                // SAFETY: as above.
+                if unsafe { madvise(a as *mut c_void, e - a, MADV_POPULATE_READ) } != 0 {
+                    let ps = page_size();
+                    let mut sum = 0u8;
+                    for at in (a..e).step_by(ps) {
+                        // SAFETY: inside the caller's mapping.
+                        sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(at as *const u8) });
+                    }
+                    std::hint::black_box(sum);
                 }
-                std::hint::black_box(sum);
                 return true;
             }
         }
@@ -505,9 +534,62 @@ fn pin_pages(m: &[u8]) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = m;
+        let _ = (a, e);
         false
     }
+}
+
+/// Gives the whole pages `a..e` back to the system's care ([`pin_span`]'s lock ends).
+fn unpin_span(a: usize, e: usize) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn munlock(addr: *const c_void, len: usize) -> i32;
+        }
+        if e > a {
+            // SAFETY: whole pages; a range that is not mapped any more is an error the call
+            // returns, not a fault.
+            unsafe { munlock(a as *const c_void, e - a) };
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, e);
+    }
+}
+
+/// [`set_lock_room`]'s: `u64::MAX` for the system's own.
+static LOCK_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The memory the device may still lock for matrices it reads where the host has them is
+/// `bytes` from now on (None: what the system can give less its reserve,
+/// [`crate::platform::memory_headroom`]), as when other processes hold the rest (tests).
+pub fn set_lock_room(bytes: Option<u64>) {
+    LOCK_ROOM.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// Whether `bytes` more of locked memory leave the system its reserve. Locked pages are not
+/// given back under pressure, as the page cache they were is: without this a model whose
+/// experts no longer fit beside what other processes took since its load would push the
+/// machine into its swap, where it now leaves them to the host's kernels.
+fn lock_room(bytes: u64) -> bool {
+    match LOCK_ROOM.load(Ordering::Relaxed) {
+        u64::MAX => crate::platform::memory_headroom().is_none_or(|h| h >= bytes),
+        room => room >= bytes,
+    }
+}
+
+/// `OXINFER_CUDA_LOCK_MAX_GB`: the most memory of weights the device reads in place that is
+/// locked (a number of GB, fractions allowed; none by default). Locked pages stay resident
+/// as long as their model is loaded: Mistral 5 Nano's routed experts are 48 GB of the
+/// release, as many of them as replies used. Past the cap the matrices not yet locked are
+/// left to the host's kernels, which is said once a request.
+fn lock_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let gb: f64 = std::env::var("OXINFER_CUDA_LOCK_MAX_GB").ok()?.trim().parse().ok()?;
+        (gb >= 0.0).then_some((gb * (1u64 << 30) as f64) as u64)
+    })
 }
 
 /// Whether [`Backend::matvec_rows`] hands the kernels the caller's own input and result
@@ -1058,9 +1140,11 @@ struct GgKernels {
     /// the f32 matvecs).
     pub(crate) mvft: *mut c_void,
     pub(crate) mvpft: *mut c_void,
-    /// `mvj_packed`: several `mvft` products in one launch (the module of
-    /// [`Backend::matvec_packed`] only; null elsewhere).
+    /// `mvj_K`: several `mvft` products in one launch, and `mvjr_K`: several one-row `mv`
+    /// products in one launch ([`CudaBackend::rows_in_place`]: the matrices a device reads
+    /// where the host has them).
     mvj: *mut c_void,
+    mvjr: *mut c_void,
     /// Whether the plans take `mvft` / `mvpft` for this format ([`mvft_kind`]).
     pub(crate) mvft_on: bool,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
@@ -1737,11 +1821,16 @@ pub struct CudaBackend {
     /// The ggml kernels by format id (None: the module did not compile or load). Code, not
     /// weights: the modules stay loaded for the process, like the main one.
     gg: Mutex<std::collections::HashMap<u32, Option<GgKernels>>>,
-    /// The matrices [`Backend::matvec_packed`] has read in place (by address): their pages
-    /// were touched on the host once.
-    packed_seen: Mutex<std::collections::HashSet<usize>>,
-    /// Set when a lock of such a matrix's pages was refused: no more of them are taken.
+    /// The memory [`Backend::matvec_packed`] and [`Backend::matvec_inplace`] read in place,
+    /// by address with its length: its pages are locked ([`CudaBackend::pin_ranges`]).
+    packed_seen: Mutex<std::collections::HashMap<usize, usize>>,
+    /// Set when a lock of such a matrix's pages was refused: no more of them are taken until
+    /// locked memory is given back ([`Backend::unlock_inplace`]).
     packed_off: std::sync::atomic::AtomicBool,
+    /// [`INDEX_SRC`]'s kernel, compiled at its first use (0: it did not compile, or gave
+    /// other bits than the host once: [`Backend::index_scores`] declines from then on).
+    index: std::sync::OnceLock<usize>,
+    index_off: std::sync::atomic::AtomicBool,
     /// bf16, q8, q4
     funcs: [*mut c_void; 3],
     /// GEMM over affine Q4 weights.
@@ -1894,8 +1983,10 @@ impl CudaBackend {
             module,
             wcache: Default::default(),
             gg: Mutex::new(std::collections::HashMap::new()),
-            packed_seen: Mutex::new(std::collections::HashSet::new()),
+            packed_seen: Mutex::new(std::collections::HashMap::new()),
             packed_off: std::sync::atomic::AtomicBool::new(false),
+            index: std::sync::OnceLock::new(),
+            index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
             func_q4a,
             conv_funcs,
@@ -2218,7 +2309,8 @@ impl CudaBackend {
                     mvqp: q8.then(|| get(format!("mvqp_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3: q8.then(|| get(format!("mvq3_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvft: get(format!("mvft_{id}")).unwrap_or(std::ptr::null_mut()),
-                    mvj: get("mvj_packed".to_string()).unwrap_or(std::ptr::null_mut()),
+                    mvj: get(format!("mvj_{id}")).unwrap_or(std::ptr::null_mut()),
+                    mvjr: get(format!("mvjr_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvft_on: false,
                     mvpft: get(format!("mvpft_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
@@ -2955,6 +3047,12 @@ impl CudaBackend {
 /// Compiles `src` with NVRTC for compute capability `sm` into a native binary (or PTX when NVRTC
 /// cannot give one), NUL-terminated for `cuModuleLoadData`.
 fn nvrtc_image(src: &str, name: &str, sm: (c_int, c_int)) -> Result<Vec<u8>> {
+    nvrtc_image_as(src, name, sm, true)
+}
+
+/// [`nvrtc_image`] with (`fast`) or without `--use_fast_math`: without it single-precision
+/// subnormals are not flushed to zero, as a kernel that is to give the host's bits needs.
+fn nvrtc_image_as(src: &str, name: &str, sm: (c_int, c_int), fast: bool) -> Result<Vec<u8>> {
     let nvrtc = {
         use dlsym::Bindings;
         // SAFETY: libnvrtc's initialisers have no preconditions.
@@ -2970,6 +3068,7 @@ fn nvrtc_image(src: &str, name: &str, sm: (c_int, c_int)) -> Result<Vec<u8>> {
     }
     let arch = CString::new(format!("--gpu-architecture=sm_{}{}", sm.0, sm.1))?;
     let opts = [arch.as_ptr(), c"--use_fast_math".as_ptr()];
+    let opts = &opts[..if fast { 2 } else { 1 }];
     let rc = unsafe { nvrtc.nvrtcCompileProgram(prog, opts.len() as c_int, opts.as_ptr()) };
     if rc != 0 {
         let mut n = 0usize;
@@ -3018,6 +3117,12 @@ impl CudaBackend {
     /// (`tag` with `{sm}` standing for the compute capability) holding the source and the binary,
     /// used again only for exactly that source (NVRTC takes seconds for a large module).
     pub(crate) fn cached_module(&self, src: &str, tag: &str, unit: &str) -> Result<*mut c_void> {
+        self.cached_module_as(src, tag, unit, true)
+    }
+
+    /// [`Self::cached_module`], compiled with or without `--use_fast_math`
+    /// ([`nvrtc_image_as`]; the two under tags of their own).
+    fn cached_module_as(&self, src: &str, tag: &str, unit: &str, fast: bool) -> Result<*mut c_void> {
         let dir = match std::env::var("OXINFER_KERNEL_CACHE") {
             Ok(v) if v == "0" => None,
             Ok(v) => Some(std::path::PathBuf::from(v)),
@@ -3044,7 +3149,11 @@ impl CudaBackend {
                 return Ok(m);
             }
         }
-        let img = self.compile(src, unit)?;
+        let img = if fast {
+            self.compile(src, unit)?
+        } else {
+            nvrtc_image_as(src, unit, self.sm, false)?
+        };
         if let Some(d) = &dir
             && std::fs::create_dir_all(d).is_ok()
         {
@@ -3359,6 +3468,333 @@ impl CudaBackend {
                 self.gg.lock().unwrap().insert(ID, k);
                 k
             }
+        }
+    }
+}
+
+/// Positions and rows a block of [`INDEX_SRC`]'s kernel scores.
+const INDEX_TP: usize = 32;
+const INDEX_TR: usize = 8;
+
+/// The scores of an indexer's rows over cached keys ([`Backend::index_scores`]): a thread a
+/// (row, position), a block [`INDEX_TR`] rows by [`INDEX_TP`] positions with the keys and
+/// the queries of the block in shared memory.
+///
+/// Every operation is the host's, in the host's order (`kernels::dot`: eight lanes, lane
+/// `l` the products of elements `l`, `l + 8`, .. added in order from 0, the lanes then
+/// added in order, then the elements past the last whole eight; a product and a sum are
+/// two roundings, `__fmul_rn` and `__fadd_rn`, which the compiler does not fuse), and the
+/// module is compiled without `--use_fast_math`, so a score has the host's bits.
+const INDEX_SRC: &str = r#"
+typedef unsigned int u32;
+typedef unsigned long long u64;
+#define TP 32
+#define TR 8
+extern "C" __global__ void index_scores(const float* q, const float* w, const float* keys, float* out,
+                                        const u32* counts, u32 d, u32 ni, u32 n, u64 stride) {
+    extern __shared__ float sh[];
+    float* sk = sh;
+    float* sq = sh + TP * d;
+    u32 p0 = blockIdx.x * TP, r0 = blockIdx.y * TR;
+    u32 nr = n - r0 < TR ? n - r0 : TR;
+    u32 top = 0;
+    for (u32 j = 0; j < nr; j++) top = counts[r0 + j] > top ? counts[r0 + j] : top;
+    if (p0 >= top) return;
+    u32 np = top - p0 < TP ? top - p0 : TP;
+    for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) sk[i] = keys[(u64)p0 * d + i];
+    for (u32 i = threadIdx.x; i < nr * ni * d; i += blockDim.x) sq[i] = q[(u64)r0 * ni * d + i];
+    __syncthreads();
+    u32 j = threadIdx.x / TP, pp = threadIdx.x % TP;
+    if (j >= nr || pp >= np) return;
+    u32 r = r0 + j, p = p0 + pp;
+    if (p >= counts[r]) return;
+    const float* key = sk + pp * d;
+    float o = 0.f;
+    u32 chunks = d / 8;
+    for (u32 h = 0; h < ni; h++) {
+        const float* qh = sq + (j * ni + h) * d;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+        for (u32 i = 0; i < chunks; i++) {
+            const float* x = qh + i * 8;
+            const float* y = key + i * 8;
+            a0 = __fadd_rn(a0, __fmul_rn(x[0], y[0]));
+            a1 = __fadd_rn(a1, __fmul_rn(x[1], y[1]));
+            a2 = __fadd_rn(a2, __fmul_rn(x[2], y[2]));
+            a3 = __fadd_rn(a3, __fmul_rn(x[3], y[3]));
+            a4 = __fadd_rn(a4, __fmul_rn(x[4], y[4]));
+            a5 = __fadd_rn(a5, __fmul_rn(x[5], y[5]));
+            a6 = __fadd_rn(a6, __fmul_rn(x[6], y[6]));
+            a7 = __fadd_rn(a7, __fmul_rn(x[7], y[7]));
+        }
+        float s = __fadd_rn(0.f, a0);
+        s = __fadd_rn(s, a1);
+        s = __fadd_rn(s, a2);
+        s = __fadd_rn(s, a3);
+        s = __fadd_rn(s, a4);
+        s = __fadd_rn(s, a5);
+        s = __fadd_rn(s, a6);
+        s = __fadd_rn(s, a7);
+        for (u32 i = chunks * 8; i < d; i++) s = __fadd_rn(s, __fmul_rn(qh[i], key[i]));
+        // (`max(s, 0)`: a NaN gives 0, as the host's.)
+        float m = s > 0.f ? s : 0.f;
+        o = __fadd_rn(o, __fmul_rn(w[r * ni + h], m));
+    }
+    out[(u64)r * stride + p] = o;
+}
+"#;
+
+impl CudaBackend {
+    /// [`INDEX_SRC`]'s kernel, compiled once (None where it does not compile).
+    fn index_kernel(&self) -> Option<*mut c_void> {
+        let f = *self.index.get_or_init(|| {
+            let Ok(module) = self.cached_module_as(INDEX_SRC, "index-{sm}", "index.cu", false) else {
+                return 0;
+            };
+            let mut f = std::ptr::null_mut();
+            // SAFETY: a module of this context, a name of its source.
+            match unsafe { self.cu.cuModuleGetFunction(&mut f, module, c"index_scores".as_ptr()) } {
+                0 => f as usize,
+                _ => 0,
+            }
+        });
+        (f != 0).then_some(f as *mut c_void)
+    }
+}
+
+/// The multiple a ggml matrix's row length must be of for the matvec kernels to read it
+/// where the host has it ([`Backend::matvec_inplace`]): the formats whose rows come through
+/// shared memory on this device ([`mv_stage`]) are read a superblock of 256 values at a
+/// time, the others a block of 32.
+fn inplace_cols(kind: crate::ggml::GgmlType) -> usize {
+    if mv_stage(kind, integrated()) { 256 } else { 32 }
+}
+
+/// One product of [`CudaBackend::rows_in_place`]: `y[t][n_out] = W x[t]`, `W` (`w`'s
+/// pointers) in the host's memory `mem`.
+struct HostJob<'a> {
+    w: Wg,
+    mem: [&'a [u8]; 2],
+    n_out: usize,
+    n_in: usize,
+    t: usize,
+    x: &'a [f32],
+    y: &'a mut [f32],
+}
+
+impl CudaBackend {
+    /// The products of `jobs` on the matvec kernels `k`, their weights, inputs and results the
+    /// host's own memory ([`host_rows`]'s device), each row of each product computed alone.
+    ///
+    /// A matrix's pages are locked in memory before its first product ([`pin_span`]), which
+    /// also reads them in. They are a mapped file's, which the system takes back when it
+    /// wants memory, and the device does not see that happen: with another file being read
+    /// beside a 16,384-token prompt of Mistral 5 Nano, the logits after it were 0.36 from a
+    /// quiet run's (KL 8e-4), and the same bytes once the pages were locked
+    /// (docs/mistral-5.md). Where a lock is refused the matrix and every later one are the
+    /// host's ([`Backend::takes_packed`] then says so), and so are they once the pages locked
+    /// would leave the system less than its reserve ([`lock_room`]).
+    ///
+    /// One launch for the lot where the jobs are one shape (a mixture's experts): a table
+    /// entry a job on the format's sweep (`mvj_K`), or a row on its one-row matvec
+    /// (`mvjr_K`); else a launch a job.
+    fn rows_in_place(&self, k: GgKernels, jobs: &mut [HostJob]) -> bool {
+        let fits = |j: &HostJob| {
+            (1..=ROWS_MAX).contains(&j.t)
+                && j.x.len() >= j.t * j.n_in
+                && j.y.len() >= j.t * j.n_out
+                && (1..=HOST_ROWS_MAX).contains(&(j.t * j.n_out))
+        };
+        if jobs.is_empty() || !jobs.iter().all(fits) {
+            return false;
+        }
+        let t_rows = Instant::now();
+        if !self.pin_once(jobs) {
+            return false;
+        }
+        /// `PkJob` in `inkling_cuda.cu`.
+        #[repr(C)]
+        struct PkJob {
+            w: Wg,
+            x: u64,
+            y: u64,
+            nt: u64,
+        }
+        for j in jobs.iter_mut() {
+            // (Every page of a result the host's own: one float a page written back.)
+            let y = &mut j.y[..j.t * j.n_out];
+            let last = y.len() - 1;
+            for i in (0..y.len()).step_by(1024).chain([last]) {
+                // SAFETY: inside `y`, held exclusively.
+                unsafe { std::ptr::write_volatile(&mut y[i], std::ptr::read_volatile(&y[i])) };
+            }
+        }
+        let sweep = k.mvft_on && !k.mvft.is_null() && decode::mvqt_on();
+        let (ni, no, zero) = (jobs[0].n_in as u32, jobs[0].n_out as u32, 0u32);
+        let one_shape = jobs.iter().all(|j| (j.n_in as u32, j.n_out as u32) == (ni, no));
+        // (The device reads the table where the host has it too.)
+        let table: Vec<PkJob> = if sweep {
+            jobs.iter_mut()
+                .map(|j| PkJob {
+                    w: j.w,
+                    x: j.x.as_ptr() as u64,
+                    y: j.y.as_mut_ptr() as u64,
+                    nt: j.t as u64,
+                })
+                .collect()
+        } else {
+            jobs.iter_mut()
+                .flat_map(|j| {
+                    let (w, x, y, ni, no) = (j.w, j.x.as_ptr() as u64, j.y.as_mut_ptr() as u64, j.n_in, j.n_out);
+                    (0..j.t).map(move |r| PkJob {
+                        w,
+                        x: x + (r * ni * 4) as u64,
+                        y: y + (r * no * 4) as u64,
+                        nt: 1,
+                    })
+                })
+                .collect()
+        };
+        let table_kernel = if sweep { k.mvj } else { k.mvjr };
+        let ok = if one_shape && !table_kernel.is_null() && table.len() <= 65535 {
+            let tp = table.as_ptr() as u64;
+            self.launch(
+                table_kernel,
+                (no.div_ceil(k.mv_block), table.len() as u32),
+                k.mv_threads,
+                &mut [
+                    &tp as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                ],
+            )
+        } else {
+            jobs.iter_mut().all(|j| {
+                let (tt, ni, no) = (j.t as u32, j.n_in as u32, j.n_out as u32);
+                let (w, x, y) = (j.w, j.x.as_ptr() as u64, j.y.as_mut_ptr() as u64);
+                let mut args = vec![
+                    &w as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                    &zero as *const _ as *mut c_void,
+                ];
+                if tt > 1 && sweep {
+                    args.push(&tt as *const _ as *mut c_void);
+                    self.launch(k.mvft, (no.div_ceil(k.mv_block), 1), k.mv_threads, &mut args)
+                } else {
+                    self.launch(k.mv, (no.div_ceil(k.mv_block), tt), k.mv_threads, &mut args)
+                }
+            })
+        };
+        if !ok {
+            // (What was launched writes into the caller's buffers: wait for it.)
+            unsafe { self.cu.cuCtxSynchronize() };
+            return false;
+        }
+        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+            return false;
+        }
+        self.stats.rows_calls.fetch_add(1, Ordering::Relaxed);
+        self.stats.rows_products.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        self.stats.rows_ns.fetch_add(t_rows.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if decode::products_ran() {
+            for j in jobs.iter_mut() {
+                decode::product_wrong(&mut j.y[..j.t * j.n_out]);
+            }
+        }
+        true
+    }
+
+    /// Locks the pages of the matrices of `jobs` that were not seen yet
+    /// ([`Self::pin_ranges`]).
+    fn pin_once(&self, jobs: &[HostJob]) -> bool {
+        let ranges: Vec<(usize, usize)> = jobs
+            .iter()
+            .flat_map(|j| j.mem.iter().map(|m| (m.as_ptr() as usize, m.len())))
+            .collect();
+        self.pin_ranges(&ranges)
+    }
+
+    /// Locks the pages of the memory `ranges` (address, length) that is not locked yet into
+    /// memory and brings them in ([`pin_span`]), the ranges that touch as one span. False,
+    /// with a line on stderr and the request counted among those left to the host
+    /// ([`crate::batch::on_host`]), where the system refuses a lock (`RLIMIT_MEMLOCK`) or the
+    /// pages would leave it less than its reserve ([`lock_room`]): no more matrices are read
+    /// in place from then on, until locked memory is given back ([`Self::unpin_ranges`]).
+    fn pin_ranges(&self, ranges: &[(usize, usize)]) -> bool {
+        if self.packed_off.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut new: Vec<(usize, usize)> = ranges.iter().copied().filter(|r| r.1 > 0 && !seen.contains_key(&r.0)).collect();
+        if new.is_empty() {
+            return true;
+        }
+        new.sort_unstable();
+        new.dedup_by_key(|r| r.0);
+        let ps = page_size();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(new.len());
+        for &(at, len) in &new {
+            let (a, e) = (at / ps * ps, (at + len).next_multiple_of(ps));
+            match spans.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(e),
+                _ => spans.push((a, e)),
+            }
+        }
+        let bytes: u64 = spans.iter().map(|s| (s.1 - s.0) as u64).sum();
+        let held: u64 = seen.values().map(|&l| l as u64).sum();
+        let refused = if lock_cap().is_some_and(|cap| held + bytes > cap) {
+            Some(format!(
+                "{} MB of weights are locked for the device already, as many as OXINFER_CUDA_LOCK_MAX_GB allows",
+                held >> 20
+            ))
+        } else if !lock_room(bytes) {
+            Some(format!(
+                "no memory to lock {} MB more of the weights the device reads in place",
+                bytes.div_ceil(1 << 20)
+            ))
+        } else {
+            let mut done = 0;
+            let ok = spans.iter().all(|&(a, e)| {
+                let ok = pin_span(a, e);
+                done += usize::from(ok);
+                ok
+            });
+            if !ok {
+                for &(a, e) in &spans[..done] {
+                    unpin_span(a, e);
+                }
+            }
+            (!ok).then(|| "the system refuses to lock the weights the device reads in place (RLIMIT_MEMLOCK)".to_string())
+        };
+        if let Some(why) = refused {
+            self.packed_off.store(true, Ordering::Relaxed);
+            drop(seen);
+            crate::batch::on_host(&why);
+            return false;
+        }
+        seen.extend(new);
+        true
+    }
+
+    /// Unlocks the pages of the memory `ranges` (address, length) that [`Self::pin_ranges`]
+    /// locked and forgets them: a mapping that goes away (another may come at its address).
+    /// Matrices are read in place again after a refused lock.
+    fn unpin_ranges(&self, ranges: &[(usize, usize)]) {
+        let mut seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let ps = page_size();
+        let mut any = false;
+        for r in ranges {
+            if let Some(len) = seen.remove(&r.0) {
+                unpin_span(r.0 / ps * ps, (r.0 + len).next_multiple_of(ps));
+                any = true;
+            }
+        }
+        if any {
+            self.packed_off.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -3834,7 +4270,7 @@ impl Backend for CudaBackend {
     /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
     /// input and result pointers the host's own.
     ///
-    /// A matrix's pages are locked in memory before its first product (`pin_pages`), which
+    /// A matrix's pages are locked in memory before its first product (`pin_span`), which
     /// also reads them in. They are a mapped file's, which the system takes back when it
     /// wants memory, and the device does not see that happen: with another file being read
     /// beside a 16,384-token prompt of Mistral 5 Nano, the logits after it were 0.36 from a
@@ -3843,120 +4279,201 @@ impl Backend for CudaBackend {
     /// host's ([`Backend::takes_packed`] then says so).
     fn matvec_packed(&self, jobs: &mut [crate::gpu::PackedJob]) -> bool {
         let fits = |j: &crate::gpu::PackedJob| {
-            (1..=ROWS_MAX).contains(&j.t)
-                && j.n_in.is_multiple_of(32)
-                && j.codes.len() == j.n_out * j.n_in / 2
-                && j.scales.len() == j.n_out * j.n_in / 32
-                && j.x.len() >= j.t * j.n_in
-                && j.y.len() >= j.t * j.n_out
-                && (1..=HOST_ROWS_MAX).contains(&(j.t * j.n_out))
+            j.n_in.is_multiple_of(32) && j.codes.len() == j.n_out * j.n_in / 2 && j.scales.len() == j.n_out * j.n_in / 32
         };
         if jobs.is_empty() || !host_rows() || self.packed_off.load(Ordering::Relaxed) || !jobs.iter().all(fits) || !self.bind() {
             return false;
         }
         let Some(k) = self.packed_kernels() else { return false };
-        let t_rows = Instant::now();
-        {
-            let mut seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
-            for j in jobs.iter() {
-                if !seen.contains(&(j.codes.as_ptr() as usize)) {
-                    if !pin_pages(j.codes) || !pin_pages(j.scales) {
-                        self.packed_off.store(true, Ordering::Relaxed);
-                        return false;
-                    }
-                    seen.insert(j.codes.as_ptr() as usize);
-                }
-            }
-        }
-        /// `PkJob` in `inkling_cuda.cu`.
-        #[repr(C)]
-        struct PkJob {
-            w: Wg,
-            x: u64,
-            y: u64,
-            nt: u64,
-        }
-        let table: Vec<PkJob> = jobs
+        let mut hj: Vec<HostJob> = jobs
             .iter_mut()
-            .map(|j| {
-                let y = &mut j.y[..j.t * j.n_out];
-                let last = y.len() - 1;
-                for i in (0..y.len()).step_by(1024).chain([last]) {
-                    // SAFETY: inside `y`, held exclusively.
-                    unsafe { std::ptr::write_volatile(&mut y[i], std::ptr::read_volatile(&y[i])) };
-                }
-                PkJob {
-                    w: Wg {
-                        q: j.codes.as_ptr() as u64,
-                        s: j.scales.as_ptr() as u64,
-                        rb: (j.n_in / 2) as u64,
-                        f: 1.0,
-                        sr: 1,
-                        sc: 32,
-                        ncb: (j.n_in / 32) as u32,
-                        ..Wg::default()
-                    },
-                    x: j.x.as_ptr() as u64,
-                    y: y.as_mut_ptr() as u64,
-                    nt: j.t as u64,
-                }
+            .map(|j| HostJob {
+                w: Wg {
+                    q: j.codes.as_ptr() as u64,
+                    s: j.scales.as_ptr() as u64,
+                    rb: (j.n_in / 2) as u64,
+                    f: 1.0,
+                    sr: 1,
+                    sc: 32,
+                    ncb: (j.n_in / 32) as u32,
+                    ..Wg::default()
+                },
+                mem: [j.codes, j.scales],
+                n_out: j.n_out,
+                n_in: j.n_in,
+                t: j.t,
+                x: j.x,
+                y: &mut *j.y,
             })
             .collect();
-        let sweep = k.mvft_on && !k.mvft.is_null() && decode::mvqt_on();
-        let (ni, no, zero) = (jobs[0].n_in as u32, jobs[0].n_out as u32, 0u32);
-        // One launch for them all where they are one shape (the experts of a mixture), the
-        // device reading the table where the host has it too.
-        let ok = if sweep && !k.mvj.is_null() && table.len() <= 65535 && jobs.iter().all(|j| (j.n_in as u32, j.n_out as u32) == (ni, no)) {
-            let tp = table.as_ptr() as u64;
-            self.launch(
-                k.mvj,
-                (no.div_ceil(k.mv_block), table.len() as u32),
-                k.mv_threads,
-                &mut [
-                    &tp as *const _ as *mut c_void,
-                    &ni as *const _ as *mut c_void,
-                    &no as *const _ as *mut c_void,
-                ],
-            )
-        } else {
-            jobs.iter().zip(&table).all(|(j, e)| {
-                let (tt, ni, no) = (j.t as u32, j.n_in as u32, j.n_out as u32);
-                let (w, x, y) = (&e.w, &e.x, &e.y);
-                let mut args = vec![
-                    w as *const _ as *mut c_void,
-                    x as *const _ as *mut c_void,
-                    y as *const _ as *mut c_void,
-                    &ni as *const _ as *mut c_void,
-                    &no as *const _ as *mut c_void,
-                    &ni as *const _ as *mut c_void,
-                    &no as *const _ as *mut c_void,
-                    &zero as *const _ as *mut c_void,
-                ];
-                if tt > 1 && sweep {
-                    args.push(&tt as *const _ as *mut c_void);
-                    self.launch(k.mvft, (no.div_ceil(k.mv_block), 1), k.mv_threads, &mut args)
-                } else {
-                    self.launch(k.mv, (no.div_ceil(k.mv_block), tt), k.mv_threads, &mut args)
-                }
-            })
-        };
-        if !ok {
-            // (What was launched writes into the caller's buffers: wait for it.)
-            unsafe { self.cu.cuCtxSynchronize() };
+        self.rows_in_place(k, &mut hj)
+    }
+
+    fn lock_inplace(&self, ranges: &[(usize, usize)]) -> bool {
+        host_rows() && self.pin_ranges(ranges)
+    }
+
+    fn unlock_inplace(&self, ranges: &[(usize, usize)]) {
+        self.unpin_ranges(ranges);
+    }
+
+    fn locked_inplace(&self) -> u64 {
+        let seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.values().map(|&l| l as u64).sum()
+    }
+
+    /// On a device that reads the host's memory in place: the keys are read where the
+    /// session's cache has them and the scores written where the caller wants them. A few
+    /// scores of every call are computed on the host too: they must be the same bits, and
+    /// a device that gives others is said to and not asked again
+    /// ([`crate::batch::on_host`]; the caller then scores on the host).
+    fn index_scores(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        keys: &[f32],
+        d: usize,
+        ni: usize,
+        counts: &[usize],
+        stride: usize,
+        out: &mut [f32],
+    ) -> bool {
+        let n = counts.len();
+        let top = counts.iter().copied().max().unwrap_or(0);
+        let shmem = (INDEX_TP * d + INDEX_TR * ni * d) * 4;
+        if n == 0
+            || top == 0
+            || d == 0
+            || ni == 0
+            || shmem > 48 << 10
+            || top > stride
+            || top > u32::MAX as usize
+            || q.len() < n * ni * d
+            || w.len() < n * ni
+            || keys.len() < top * d
+            || out.len() < n * stride
+            || !host_rows()
+            || self.index_off.load(Ordering::Relaxed)
+            || !self.bind()
+        {
             return false;
         }
-        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+        let Some(f) = self.index_kernel() else { return false };
+        let counts32: Vec<u32> = counts.iter().map(|&c| c as u32).collect();
+        // (Every page of the result the host's own before the device writes it.)
+        let ps = page_size() / 4;
+        for r in 0..n {
+            let row = &mut out[r * stride..r * stride + counts[r]];
+            for i in (0..row.len()).step_by(ps.max(1)).chain(row.len().checked_sub(1)) {
+                // SAFETY: inside `row`, held exclusively.
+                unsafe { std::ptr::write_volatile(&mut row[i], 0.0) };
+            }
+        }
+        let (qp, wp, kp, op, cp) = (
+            q.as_ptr() as u64,
+            w.as_ptr() as u64,
+            keys.as_ptr() as u64,
+            out.as_mut_ptr() as u64,
+            counts32.as_ptr() as u64,
+        );
+        let (d32, ni32, n32, st) = (d as u32, ni as u32, n as u32, stride as u64);
+        let ok = self.launch_shm(
+            f,
+            (top.div_ceil(INDEX_TP) as u32, n.div_ceil(INDEX_TR) as u32, 1),
+            (INDEX_TP * INDEX_TR) as u32,
+            shmem as u32,
+            &mut [
+                &qp as *const _ as *mut c_void,
+                &wp as *const _ as *mut c_void,
+                &kp as *const _ as *mut c_void,
+                &op as *const _ as *mut c_void,
+                &cp as *const _ as *mut c_void,
+                &d32 as *const _ as *mut c_void,
+                &ni32 as *const _ as *mut c_void,
+                &n32 as *const _ as *mut c_void,
+                &st as *const _ as *mut c_void,
+            ],
+        );
+        // (What was launched writes into the caller's buffer: wait for it either way.)
+        if (unsafe { self.cu.cuCtxSynchronize() }) != 0 || !ok {
             return false;
         }
-        self.stats.rows_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats.rows_products.fetch_add(jobs.len() as u64, Ordering::Relaxed);
-        self.stats.rows_ns.fetch_add(t_rows.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if decode::products_ran() {
-            for j in jobs.iter_mut() {
-                decode::product_wrong(&mut j.y[..j.t * j.n_out]);
+            for r in 0..n {
+                decode::product_wrong(&mut out[r * stride..r * stride + counts[r]]);
+            }
+        }
+        // The host's own sums at a few places of the first and the last row.
+        let host = |r: usize, p: usize| -> f32 {
+            let mut o = 0f32;
+            for h in 0..ni {
+                let qh = &q[(r * ni + h) * d..(r * ni + h + 1) * d];
+                o += w[r * ni + h] * crate::kernels::dot(qh, &keys[p * d..(p + 1) * d]).max(0.0);
+            }
+            o
+        };
+        for r in [0, n - 1] {
+            let c = counts[r];
+            for p in [0, c / 3, c / 2 + 1, c - 1] {
+                let p = p.min(c - 1);
+                if host(r, p).to_bits() != out[r * stride + p].to_bits() {
+                    self.index_off.store(true, Ordering::Relaxed);
+                    crate::batch::on_host("the device's indexer scores are not the host's");
+                    return false;
+                }
             }
         }
         true
+    }
+
+    fn takes_inplace(&self, kind: crate::ggml::GgmlType, n_in: usize) -> bool {
+        n_in > 0
+            && n_in.is_multiple_of(inplace_cols(kind))
+            && host_rows()
+            && !self.packed_off.load(Ordering::Relaxed)
+            && self.bind()
+            && self.gg_kernels(kind).is_some()
+    }
+
+    /// [`Backend::matvec_packed`] for ggml matrices: the format's own f32 matvec (`mv_K`, or
+    /// its sweep where the format has one), the rows read from the mapped file.
+    fn matvec_inplace(&self, jobs: &mut [crate::gpu::InplaceJob]) -> bool {
+        let Some(kind) = jobs.first().map(|j| j.w.kind) else { return false };
+        let fits = |j: &crate::gpu::InplaceJob| {
+            j.w.kind == kind
+                && !j.w.x4
+                && j.w.block_scales.is_none()
+                && j.w.n_in.is_multiple_of(inplace_cols(kind))
+                && j.w.data.len() == j.w.n_out * j.w.row_bytes()
+                // (The kernels load words: a device copy starts on a page, a tensor of a GGUF
+                // file on a multiple of the file's alignment, 32.)
+                && (j.w.data.as_ptr() as usize).is_multiple_of(32)
+        };
+        if !host_rows() || self.packed_off.load(Ordering::Relaxed) || !jobs.iter().all(fits) || !self.bind() {
+            return false;
+        }
+        let Some(k) = self.gg_kernels(kind) else { return false };
+        let mut hj: Vec<HostJob> = jobs
+            .iter_mut()
+            .map(|j| HostJob {
+                w: Wg {
+                    q: j.w.data.as_ptr() as u64,
+                    rb: j.w.row_bytes() as u64,
+                    f: 1.0,
+                    sr: 1,
+                    sc: 1,
+                    ncb: 1,
+                    ..Wg::default()
+                },
+                mem: [&j.w.data[..], &[]],
+                n_out: j.w.n_out,
+                n_in: j.w.n_in,
+                t: j.t,
+                x: j.x,
+                y: &mut *j.y,
+            })
+            .collect();
+        self.rows_in_place(k, &mut hj)
     }
 
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
@@ -5187,6 +5704,218 @@ mod tests {
                 a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
                 "one launch and a launch each differ"
             );
+        }
+    }
+
+    /// `matvec_inplace`: a GGUF file's matrices read where the host has them, 1 to 8 rows a
+    /// matrix, several matrices a submission, against
+    /// the dequantized rows in f64; each row its own bits whatever the rows beside it and
+    /// whether the matrices go as one launch (one shape) or one each. A lock the system
+    /// cannot give (no room) declines, says so once, and the matrices are read in place
+    /// again once locked memory was given back.
+    #[test]
+    fn inplace_ggml_rows_match_definition() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        if !host_rows() {
+            let m = GgufMatrix::from_bytes(GgmlType::Q8_0, &random_blocks(GgmlType::Q8_0, 64, &mut 3), 32, 64).unwrap();
+            let (x, mut y) = (vec![0.5f32; 64], vec![0f32; 32]);
+            let mut jobs = [crate::gpu::InplaceJob {
+                w: &m,
+                t: 1,
+                x: &x,
+                y: &mut y,
+            }];
+            assert!(!be.takes_inplace(GgmlType::Q8_0, 64) && !be.matvec_inplace(&mut jobs));
+            eprintln!("this device does not read the host's memory in place: skipped");
+            return;
+        }
+        let mut seed = 31;
+        for kind in [
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::F16,
+        ] {
+            assert!(be.takes_inplace(kind, 256), "{kind}");
+            let mut first: Vec<Vec<f32>> = Vec::new();
+            // (And a tiny model's shapes, for the formats read a block of 32 values at a
+            // time: the others are declined at that width.)
+            let small = be.takes_inplace(kind, 64);
+            if !small && kind.block_size() <= 32 {
+                let m = GgufMatrix::from_bytes(kind, &random_blocks(kind, 64, &mut 5), 32, 64).unwrap();
+                let (x, mut y) = (vec![0.5f32; 64], vec![0f32; 32]);
+                let mut jobs = [crate::gpu::InplaceJob {
+                    w: &m,
+                    t: 1,
+                    x: &x,
+                    y: &mut y,
+                }];
+                assert!(!be.matvec_inplace(&mut jobs), "{kind}: rows of 64 values taken");
+            }
+            let mut cases = vec![vec![(96usize, 256usize); 3], vec![(96, 256), (40, 512)]];
+            if small {
+                cases.push(vec![(128, 64); 5]);
+                cases.push(vec![(64, 128); 5]);
+            }
+            for (case, shapes) in cases.into_iter().enumerate() {
+                // (Other values a matrix, the first one's the same in every case.)
+                let mats: Vec<(GgufMatrix, Vec<f32>)> = shapes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(n_out, n_in))| {
+                        let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut (77 + i as u64));
+                        let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+                        let mut d = vec![0f32; n_out * n_in];
+                        m.dequantize_rows(0, n_out, &mut d);
+                        (m, d)
+                    })
+                    .collect();
+                let mut alone: Vec<Vec<f32>> = Vec::new();
+                for t in [1usize, 2, 3, 5, 8] {
+                    let xs: Vec<Vec<f32>> = shapes
+                        .iter()
+                        .map(|&(_, n_in)| {
+                            (0..t * n_in)
+                                .map(|i| {
+                                    if i < n_in {
+                                        ((i * 13 + 5) % 31) as f32 / 9.0 - 1.5
+                                    } else {
+                                        rnd(&mut seed) * 2.0
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let mut ys: Vec<Vec<f32>> = shapes.iter().map(|&(n_out, _)| vec![0f32; t * n_out]).collect();
+                    let mut jobs: Vec<crate::gpu::InplaceJob> = mats
+                        .iter()
+                        .zip(xs.iter().zip(ys.iter_mut()))
+                        .map(|(m, (x, y))| crate::gpu::InplaceJob { w: &m.0, t, x, y })
+                        .collect();
+                    assert!(be.matvec_inplace(&mut jobs), "{kind}: matvec_inplace declined {t} rows");
+                    drop(jobs);
+                    for (k, &(n_out, n_in)) in shapes.iter().enumerate() {
+                        for j in 0..t {
+                            for o in 0..n_out {
+                                let (row, xr) = (&mats[k].1[o * n_in..(o + 1) * n_in], &xs[k][j * n_in..(j + 1) * n_in]);
+                                let v: f64 = row.iter().zip(xr).map(|(&a, &b)| a as f64 * b as f64).sum();
+                                let m: f64 = row.iter().zip(xr).map(|(&a, &b)| (a as f64 * b as f64).abs()).sum();
+                                let got = ys[k][j * n_out + o] as f64;
+                                assert!(
+                                    (got - v).abs() < 2e-6 * (m + 1e-3),
+                                    "{kind}, matrix {k}, row {j} of {t}, output {o}: {got} against {v}"
+                                );
+                            }
+                        }
+                        if t == 1 {
+                            alone.push(ys[k].clone());
+                        }
+                        assert!(
+                            ys[k][..n_out].iter().zip(&alone[k]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{kind}, matrix {k}: row 0 of {t} rows is not its own bits"
+                        );
+                    }
+                }
+                if case < 2 {
+                    first.push(alone.swap_remove(0));
+                }
+                // The matrices go away: their pages are given back.
+                let mem: Vec<(usize, usize)> = mats.iter().map(|m| (m.0.data.as_ptr() as usize, m.0.data.len())).collect();
+                assert!(be.locked_inplace() > 0);
+                be.unlock_inplace(&mem);
+                assert_eq!(be.locked_inplace(), 0, "{kind}: locked memory left after the matrices");
+            }
+            assert!(
+                first[0].iter().zip(&first[1]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{kind}: one launch and a launch each differ"
+            );
+        }
+        // No room for a lock: declined, and nothing is read in place until memory is given back.
+        let kind = GgmlType::Q4_K;
+        let mk = |seed: &mut u64| GgufMatrix::from_bytes(kind, &random_blocks(kind, 64, seed), 64, 256).unwrap();
+        let (a, b) = (mk(&mut seed), mk(&mut seed));
+        let x = vec![0.25f32; 256];
+        let run = |m: &GgufMatrix| {
+            let mut y = vec![0f32; 64];
+            let mut jobs = [crate::gpu::InplaceJob {
+                w: m,
+                t: 1,
+                x: &x,
+                y: &mut y,
+            }];
+            be.matvec_inplace(&mut jobs).then_some(y)
+        };
+        let want = run(&a).expect("a matrix read in place");
+        let lost = crate::batch::host_fallbacks().0;
+        set_lock_room(Some(0));
+        assert!(run(&b).is_none(), "a lock without room was taken");
+        assert!(crate::batch::host_fallbacks().0 > lost, "the refused lock was not reported");
+        assert!(
+            !be.takes_inplace(kind, 256) && run(&a).is_none(),
+            "read in place after a refused lock"
+        );
+        set_lock_room(None);
+        be.unlock_inplace(&[(a.data.as_ptr() as usize, a.data.len())]);
+        assert_eq!(be.locked_inplace(), 0);
+        assert_eq!(run(&a), Some(want), "not read in place again once memory was given back");
+        assert!(run(&b).is_some());
+        be.unlock_inplace(&[(a.data.as_ptr() as usize, a.data.len()), (b.data.as_ptr() as usize, b.data.len())]);
+    }
+
+    /// `index_scores`: every score has the bits of the host's sum (`kernels::dot` of each
+    /// head's query and the key, clamped at 0, times the head's weight, the heads added in
+    /// order), for keys of a multiple of eight values and not, rows of other numbers of
+    /// positions, more rows and positions than a block takes, a NaN and subnormal values.
+    /// Declined by a device that does not read the host's memory in place.
+    #[test]
+    fn index_scores_are_the_hosts_bits() {
+        let Some(be) = backend() else { return };
+        let mut seed = 41;
+        for (d, ni, positions, counts) in [
+            (128usize, 4usize, 3000usize, vec![3000usize]),
+            (128, 4, 700, (0..21).map(|r| 100 + 30 * r).collect::<Vec<_>>()),
+            (20, 3, 1000, vec![1, 33, 1000, 32, 999, 64, 7, 500, 31]),
+            (8, 1, 70, vec![70, 69]),
+        ] {
+            let n = counts.len();
+            let mut keys: Vec<f32> = (0..positions * d).map(|_| rnd(&mut seed) * 2.0).collect();
+            let mut q: Vec<f32> = (0..n * ni * d).map(|_| rnd(&mut seed) * 2.0).collect();
+            let w: Vec<f32> = (0..n * ni).map(|_| rnd(&mut seed)).collect();
+            // (Values whose products are subnormal, zeros of both signs, and a NaN.)
+            keys[3] = 1e-30;
+            q[3] = 1e-12;
+            keys[d + 1] = -0.0;
+            q[1] = 0.0;
+            keys[2 * d] = f32::NAN;
+            let stride = positions + 5;
+            let mut out = vec![-7f32; n * stride];
+            if !be.index_scores(&q, &w, &keys, d, ni, &counts, stride, &mut out) {
+                assert!(!host_rows(), "index_scores declined on a device that reads the host's pages");
+                eprintln!("this device does not read the host's memory in place: skipped");
+                return;
+            }
+            for (r, &c) in counts.iter().enumerate() {
+                for p in 0..c {
+                    let mut o = 0f32;
+                    for h in 0..ni {
+                        let qh = &q[(r * ni + h) * d..(r * ni + h + 1) * d];
+                        o += w[r * ni + h] * crate::kernels::dot(qh, &keys[p * d..(p + 1) * d]).max(0.0);
+                    }
+                    assert_eq!(
+                        out[r * stride + p].to_bits(),
+                        o.to_bits(),
+                        "d {d}, {ni} heads: row {r}, position {p}: {} against {o}",
+                        out[r * stride + p]
+                    );
+                }
+                assert!(
+                    out[r * stride + c..(r + 1) * stride].iter().all(|&x| x == -7.0),
+                    "row {r}: written past its positions"
+                );
+            }
         }
     }
 

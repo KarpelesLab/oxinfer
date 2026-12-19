@@ -710,6 +710,16 @@ pub fn write_gguf(dir: &Path, path: &Path) -> Result<()> {
 /// A GGUF file of float32 tensors: `(name, shape as the loader sees it (the file's dimensions
 /// reversed), values)`.
 pub(crate) fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+    gguf_bytes_as(meta, tensors, &|_, _| None)
+}
+
+/// [`gguf_bytes`] with the tensors `kind` names a ggml format for (by name and shape)
+/// quantized to it, their last dimension the rows' length.
+pub(crate) fn gguf_bytes_as(
+    meta: &[(&str, Meta)],
+    tensors: &[(String, Vec<usize>, Vec<f32>)],
+    kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>,
+) -> Vec<u8> {
     let put_str = |b: &mut Vec<u8>, s: &str| {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
@@ -789,23 +799,32 @@ pub(crate) fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, 
             }
         }
     }
+    let data: Vec<(u32, Vec<u8>)> = tensors
+        .iter()
+        .map(|(name, shape, values)| match kind(name, shape) {
+            Some(k) => (
+                k.id(),
+                crate::ggml_quant::quantize_matrix(k, values, *shape.last().expect("a matrix"), None),
+            ),
+            // F32
+            None => (0, values.iter().flat_map(|x| x.to_le_bytes()).collect()),
+        })
+        .collect();
     let mut off = 0u64;
-    for (name, shape, _) in tensors {
+    for ((name, shape, _), (id, bytes)) in tensors.iter().zip(&data) {
         put_str(&mut b, name);
         b.extend((shape.len() as u32).to_le_bytes());
         for &d in shape.iter().rev() {
             b.extend((d as u64).to_le_bytes());
         }
-        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(id.to_le_bytes());
         b.extend(off.to_le_bytes());
-        off += (shape.iter().product::<usize>() as u64 * 4).next_multiple_of(32);
+        off += (bytes.len() as u64).next_multiple_of(32);
     }
     b.resize(b.len().next_multiple_of(32), 0);
-    for (_, _, values) in tensors {
+    for (_, bytes) in &data {
         let start = b.len();
-        for x in values {
-            b.extend(x.to_le_bytes());
-        }
+        b.extend(bytes);
         b.resize(start + (b.len() - start).next_multiple_of(32), 0);
     }
     b

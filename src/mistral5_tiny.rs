@@ -558,7 +558,24 @@ pub fn write_tiny(dir: &Path, params: &Value) -> Result<Mistral5Config> {
 /// convolution kernels and stack a block's experts. The tokenizer of [`tiny_tekken`] goes into
 /// the header when the vocabulary is its size.
 pub fn write_tiny_gguf(dir: &Path, path: &Path, fork: bool) -> Result<()> {
-    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    write_tiny_gguf_as(dir, path, fork, None)
+}
+
+/// [`write_tiny_gguf`] with the routed experts' matrices in the ggml format `experts` (None:
+/// float32, as every other tensor), as a quantized conversion stores them.
+pub fn write_tiny_gguf_as(dir: &Path, path: &Path, fork: bool, experts: Option<crate::ggml::GgmlType>) -> Result<()> {
+    write_tiny_gguf_experts(dir, path, fork, experts, false)
+}
+
+/// [`write_tiny_gguf_as`] with the experts stored in float32 again, as the values the format
+/// `experts` holds for them: the model a quantized file's experts are, without the format
+/// (what a device that reads the format is held against, on kernels that round nothing).
+pub fn write_tiny_gguf_dequantized(dir: &Path, path: &Path, fork: bool, experts: crate::ggml::GgmlType) -> Result<()> {
+    write_tiny_gguf_experts(dir, path, fork, Some(experts), true)
+}
+
+fn write_tiny_gguf_experts(dir: &Path, path: &Path, fork: bool, experts: Option<crate::ggml::GgmlType>, dequantized: bool) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
     let c = Mistral5Config::load(dir)?;
     let files = crate::safetensors::ModelFiles::open(dir, true)?;
     let (h, v, ns) = (c.dim, c.vocab_size, c.streams);
@@ -824,5 +841,16 @@ pub fn write_tiny_gguf(dir: &Path, path: &Path, fork: bool) -> Result<()> {
         meta.push(("tokenizer.ggml.eos_token_id", Meta::U32(2)));
         meta.push(("tokenizer.ggml.add_bos_token", Meta::Bool(false)));
     }
-    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+    let is_expert = |name: &str| name.ends_with("_exps.weight");
+    if let (Some(k), true) = (experts, dequantized) {
+        for (_, shape, values) in tensors.iter_mut().filter(|t| is_expert(&t.0)) {
+            let n_in = *shape.last().context("an expert's shape")?;
+            let bytes = crate::ggml_quant::quantize_matrix(k, values, n_in, None);
+            for (row, src) in values.chunks_mut(n_in).zip(bytes.chunks(k.row_bytes(n_in))) {
+                crate::ggml::dequantize_row(k, src, row);
+            }
+        }
+    }
+    let kind = |name: &str, _: &[usize]| experts.filter(|_| !dequantized && is_expert(name));
+    std::fs::write(path, gguf_bytes_as(&meta, &tensors, &kind)).with_context(|| path.display().to_string())
 }

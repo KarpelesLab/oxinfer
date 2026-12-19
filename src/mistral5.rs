@@ -713,16 +713,96 @@ fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &
     packed_batch(ps, off, n_out, n_in, x, y);
 }
 
+/// What `OXINFER_MISTRAL5_DEVICE_EXPERTS` says of the routed experts a device may read where
+/// the host has them: `0` keeps them on the host, `steps` gives the device those of the
+/// steps and short passes and leaves a GGUF file's to the host's grouped GEMM in a prompt's
+/// long passes; anything else, or nothing, the device has them in both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceExperts {
+    Off,
+    Steps,
+    All,
+}
+
+fn device_experts() -> DeviceExperts {
+    static SET: std::sync::OnceLock<DeviceExperts> = std::sync::OnceLock::new();
+    *SET.get_or_init(
+        || match std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").ok().as_deref().map(str::trim) {
+            Some("0") => DeviceExperts::Off,
+            Some("steps") => DeviceExperts::Steps,
+            _ => DeviceExperts::All,
+        },
+    )
+}
+
 /// Whether a release's experts, read in place, are computed by the device
 /// ([`packed_products`]): where a step's products go there ([`device_steps`]) and it reads
 /// the host's memory, unless `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`.
 fn packed_on_device() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    device_steps()
-        && *ON.get_or_init(|| {
-            std::env::var("OXINFER_MISTRAL5_DEVICE_EXPERTS").map_or(true, |v| v.trim() != "0")
-                && crate::gpu::active().is_some_and(|b| b.takes_packed())
-        })
+    device_steps() && *ON.get_or_init(|| device_experts() != DeviceExperts::Off && crate::gpu::active().is_some_and(|b| b.takes_packed()))
+}
+
+/// The ggml matrix of a GGUF file's routed expert as a device reads it where the host has
+/// it ([`crate::gpu::Backend::matvec_inplace`]): the rows as the file stores them. None for
+/// rows interleaved for the CPU's kernels (Q8_0), a matrix with block scales, a streamed
+/// one, one with a runtime update.
+fn ggml_matrix<'s>(l: &'s Lin) -> Option<&'s crate::ggml::GgufMatrix> {
+    if l.fold.is_some() || l.has_lora() || l.is_transient() {
+        return None;
+    }
+    match &l.w {
+        crate::model::Weight::Gguf(m) if !m.x4 && m.block_scales.is_none() => Some(m),
+        _ => None,
+    }
+}
+
+/// [`packed_products`] for the routed experts of a GGUF file (`ls[j]` on rows `off[j]..off[j
+/// + 1]`): on the device, read where the host has them with the format's float32 matvec
+/// ([`crate::gpu::Backend::matvec_inplace`]), each output one row of a matrix times one
+/// input row, computed alone. Where the device declines (a lock refused: it then says so),
+/// the host's step kernels, a row at a time.
+fn ggml_products(ls: &[&Lin], off: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
+    if let Some(be) = crate::gpu::active()
+        && let Some(ms) = ls.iter().map(|l| ggml_matrix(l)).collect::<Option<Vec<_>>>()
+        && !ms.is_empty()
+    {
+        let _timer = prof::start(Cat::Matmul);
+        let max = be.matvec_rows_max().max(1);
+        let mut rest = &mut y[..off[ls.len()] * n_out];
+        let mut jobs = Vec::with_capacity(ms.len());
+        for (j, m) in ms.iter().enumerate() {
+            let mut r0 = off[j];
+            while r0 < off[j + 1] {
+                let t = (off[j + 1] - r0).min(max);
+                let (yj, tail) = rest.split_at_mut(t * n_out);
+                rest = tail;
+                jobs.push(crate::gpu::InplaceJob {
+                    w: m,
+                    t,
+                    x: &x[r0 * n_in..(r0 + t) * n_in],
+                    y: yj,
+                });
+                r0 += t;
+            }
+        }
+        if be.matvec_inplace(&mut jobs) {
+            prof::add_bytes(ms.iter().map(|m| m.data.len()).sum());
+            return;
+        }
+    }
+    for (j, l) in ls.iter().enumerate() {
+        for ti in off[j]..off[j + 1] {
+            crate::model::linear(
+                l,
+                n_out,
+                n_in,
+                &x[ti * n_in..(ti + 1) * n_in],
+                1,
+                &mut y[ti * n_out..(ti + 1) * n_out],
+            );
+        }
+    }
 }
 
 /// One MXFP4 row (two codes a byte, a scale per 32 values) times `x`, straight from the codes:
@@ -1172,6 +1252,11 @@ pub struct Mistral5Model<'a> {
     /// The steps on a Metal device (`mistral5_gpu.rs`), built at the first one.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     dev: dev::Steps,
+    /// The thread that locks the experts' memory for a device ahead of their use
+    /// ([`Mistral5Model::prelock`]; None inside: there is none).
+    prelock: std::sync::OnceLock<Option<Prelock>>,
+    /// [`Mistral5Model::pass_shapes`], once.
+    shapes: std::sync::OnceLock<Vec<(usize, usize)>>,
 }
 
 /// Whether a checkpoint of `bytes` is streamed from storage by default, and where a release
@@ -1189,6 +1274,32 @@ pub fn too_big(bytes: u64, native: bool) -> (bool, Option<String>) {
     }
     let _ = native;
     (big, None)
+}
+
+/// See [`Mistral5Model::prelock`].
+struct Prelock {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The experts' pages a device locked to read them in place are unlocked and forgotten with
+/// the model: its files are unmapped after it, and another mapping may come at their
+/// address, whose pages the device would then read without a lock (an idle model unloaded
+/// and loaded again).
+impl Drop for Mistral5Model<'_> {
+    fn drop(&mut self) {
+        if let Some(Some(mut p)) = self.prelock.take() {
+            p.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(t) = p.thread.take() {
+                let _ = t.join();
+            }
+        }
+        if let Some(be) = crate::gpu::installed()
+            && be.locked_inplace() > 0
+        {
+            be.unlock_inplace(&self.expert_mem());
+        }
+    }
 }
 
 /// Weight streaming for a checkpoint that does not fit in memory (as Mistral Large 4).
@@ -1688,6 +1799,132 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
 /// context cost: on Nano at 65,536 tokens a step took 93 to 123 ms where it takes 53 with a
 /// short prompt (docs/mistral-5.md has the figures after this).
 fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Vec<Vec<u32>> {
+    match index_select_device(q, w, keys, d, ni, counts, topk) {
+        Some(sel) => sel,
+        None => index_select_host(q, w, keys, d, ni, counts, topk),
+    }
+}
+
+/// Fewest products of two numbers (positions times heads times the keys' width, over the
+/// rows of a call) for [`index_select`] to ask the device for the scores: below it the
+/// host's cores are done before a submission is.
+const DEVICE_INDEX_MIN: usize = 1 << 22;
+
+/// [`DEVICE_INDEX_MIN`], `OXINFER_MISTRAL5_DEVICE_INDEX_MIN` (tests), or with
+/// `OXINFER_MISTRAL5_DEVICE_INDEX=0` never.
+fn device_index_min() -> usize {
+    static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        if std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "0") {
+            return usize::MAX;
+        }
+        std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEVICE_INDEX_MIN)
+    })
+}
+
+/// [`index_select`] with the scores computed by the device where it gives the host's bits
+/// ([`crate::gpu::Backend::index_scores`]: a CUDA device that reads the keys where the
+/// session has them), the rows a group at a time (32 MB of scores at most) and each row's
+/// highest positions then taken by the host's cores. None where the device does not take
+/// them or the call is too small for it ([`device_index_min`]).
+///
+/// The scores are the same bits, so the positions are the same: nothing of a reply depends
+/// on which of the two scored. On a DGX Spark with Nano at 65,536 positions the host's
+/// cores took 6.8 ms a token of a prompt for them (docs/mistral-5.md has what the device
+/// takes).
+fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Option<Vec<Vec<u32>>> {
+    let n = counts.len();
+    let work = counts.iter().sum::<usize>().saturating_mul(ni * d);
+    if n == 0 || work < device_index_min() {
+        return None;
+    }
+    let be = crate::gpu::active()?;
+    let mut sel: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut buf: Vec<f32> = Vec::new();
+    let mut r0 = 0;
+    while r0 < n {
+        // (Counts ascend with the rows of a pass: the last row of a group has the most.)
+        let mut r1 = r0 + 1;
+        let stride = |r1: usize| counts[r0..r1].iter().copied().max().unwrap_or(0);
+        while r1 < n && (r1 + 1 - r0) * stride(r1 + 1) <= 8 << 20 {
+            r1 += 1;
+        }
+        let st = stride(r1);
+        if buf.len() < (r1 - r0) * st {
+            buf.resize((r1 - r0) * st, 0.0);
+        }
+        let out = &mut buf[..(r1 - r0) * st];
+        if !be.index_scores(
+            &q[r0 * ni * d..r1 * ni * d],
+            &w[r0 * ni..r1 * ni],
+            keys,
+            d,
+            ni,
+            &counts[r0..r1],
+            st,
+            out,
+        ) {
+            // (Declined at the first group, or a device that went wrong since: the host
+            // scores the whole call.)
+            return None;
+        }
+        let out = &*out;
+        let sp = SendSel(sel.as_mut_ptr());
+        let pick = |j: usize| {
+            let chosen = top_positions(&out[j * st..j * st + counts[r0 + j]], topk);
+            // SAFETY: each task writes the slot of its own row.
+            unsafe { *sp.get().add(r0 + j) = chosen };
+        };
+        if r1 - r0 == 1 {
+            pick(0);
+        } else {
+            crate::pool::run(r1 - r0, &pick);
+        }
+        r0 = r1;
+    }
+    Some(sel)
+}
+
+/// The `k` largest of `scores` (ties to the lower position), sorted by position: the choice
+/// of [`crate::mistral4::top_positions`], which orders the positions through their scores;
+/// here the `k`-th largest score is found among the values themselves, then one pass takes
+/// what is above it and the first positions that equal it. At 65,536 positions and `k` of
+/// 2048 that is several times less work a row.
+fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
+    let n = scores.len();
+    if k >= n {
+        return (0..n as u32).collect();
+    }
+    if k == 0 {
+        return Vec::new();
+    }
+    // (An integer that orders as `f32::total_cmp` does.)
+    let key = |x: f32| -> i32 {
+        let b = x.to_bits() as i32;
+        b ^ ((((b >> 31) as u32) >> 1) as i32)
+    };
+    let mut keys: Vec<i32> = scores.iter().map(|&x| key(x)).collect();
+    let thr = *keys.select_nth_unstable_by(k - 1, |a, b| b.cmp(a)).1;
+    let above = scores.iter().filter(|&&x| key(x) > thr).count();
+    let mut ties = k - above;
+    let mut out = Vec::with_capacity(k);
+    for (i, &x) in scores.iter().enumerate() {
+        let kx = key(x);
+        if kx > thr {
+            out.push(i as u32);
+        } else if kx == thr && ties > 0 {
+            ties -= 1;
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
+/// [`index_select`] on the host's cores.
+fn index_select_host(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Vec<Vec<u32>> {
     /// Rows a task scores together.
     const GROUP: usize = 8;
     /// Positions a task scores of a row whose positions are split.
@@ -1723,7 +1960,7 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
         for (r, out) in sel.iter_mut().enumerate() {
             let mut s = vec![0f32; counts[r]];
             for_chunks(&mut s, SPAN, true, |ci, part| score(r, &mut [part], ci * SPAN));
-            *out = crate::mistral4::top_positions(&s, topk);
+            *out = top_positions(&s, topk);
         }
         return sel;
     }
@@ -1735,7 +1972,7 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
         score(r0, &mut ss, 0);
         for (j, s) in bufs.iter().enumerate() {
             // SAFETY: each task writes the slots of its own rows.
-            unsafe { *sp.get().add(r0 + j) = crate::mistral4::top_positions(s, topk) };
+            unsafe { *sp.get().add(r0 + j) = top_positions(s, topk) };
         }
     });
     sel
@@ -1927,6 +2164,8 @@ impl<'a> Mistral5Model<'a> {
             trunk,
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             dev: Default::default(),
+            prelock: std::sync::OnceLock::new(),
+            shapes: std::sync::OnceLock::new(),
         })
     }
 
@@ -2451,6 +2690,174 @@ impl<'a> Mistral5Model<'a> {
         out
     }
 
+    /// The shapes (outputs, inputs) of the matrices a prompt's pass multiplies by: whether
+    /// each goes to the device follows from the rows of the pass ([`Self::run_class`]).
+    fn pass_shapes(&self) -> Vec<(usize, usize)> {
+        let c = &self.cfg;
+        let (h, g, mc) = (c.dim, &c.gdp, &c.moe);
+        let mut v = vec![
+            (g.heads * g.qk_dim, h),
+            (g.heads * g.householder * g.qk_dim, h),
+            (g.heads * g.householder * g.v_dim, h),
+            (g.inner(), h),
+            (g.heads, h),
+            (g.heads * g.householder, h),
+            (h, g.inner()),
+            (c.n_heads * c.head_dim, h),
+            (c.n_kv_heads * c.head_dim, h),
+            (h, c.n_heads * c.head_dim),
+            (mc.latent, h),
+            (h, mc.latent),
+            (mc.hidden, mc.latent),
+            (mc.latent, mc.hidden),
+            (h, 2 * h),
+        ];
+        for l in &self.layers {
+            if let Mixer::Attn(a) = &l.mixer {
+                let ic = &a.indexer.cfg;
+                v.extend([(ic.dim, h), (ic.heads, h), (ic.heads * ic.dim, h)]);
+            }
+            match &l.ffn {
+                Ffn::Dense(m) | Ffn::Moe(Moe { shared: m, .. }, ..) => v.extend([(m.inter, h), (h, m.inter)]),
+                Ffn::None => {}
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The class of a prompt pass of `t` tokens of `sess` among those that may be read with
+    /// other sessions' as one pass ([`Self::forward_runs`]): passes of one class send each
+    /// matrix to the same place (the device's GEMM or the host's, which follows from the rows
+    /// of a pass: [`crate::gpu::Backend::wants`]), so that as rows of one pass, asked for as
+    /// a pass of the first one's rows ([`crate::gpu::rows_as`]), each has the products of its
+    /// own. None for a pass that is read alone: one short enough to be computed as steps,
+    /// a streamed checkpoint, a session with interventions, no CUDA device (the one whose
+    /// products were checked row by row, `tests/cuda_mistral5.rs`), or
+    /// `OXINFER_MISTRAL5_PROMPT_ROWS=0`.
+    pub fn run_class(&self, sess: &Mistral5Session, t: usize) -> Option<u64> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if t <= decode_max_tokens()
+            || self.stream.is_some()
+            || sess.iv.active()
+            || !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_PROMPT_ROWS").map_or(true, |v| v.trim() != "0"))
+        {
+            return None;
+        }
+        let be = crate::gpu::active().filter(|b| b.name().starts_with("cuda"))?;
+        let shapes = self.shapes.get_or_init(|| self.pass_shapes());
+        // (A bit a shape; the attention's kernels of a pass follow from its own length.)
+        let mut key = u64::from(t >= 32) << 63;
+        for (i, &(n_out, n_in)) in shapes.iter().enumerate() {
+            key |= u64::from(be.wants(n_out, n_in, t)) << (i % 63);
+        }
+        Some(key)
+    }
+
+    /// Several sessions' prompt passes as one (`runs`: each session and the tokens appended
+    /// to it, all of one [`Self::run_class`]): the final-normed hidden states of each, the
+    /// bits of [`Self::forward_hidden`] of its own tokens. Every matrix is multiplied once
+    /// for all the rows; each session's recurrence, attention, indexers and caches are its
+    /// own, as are its head's.
+    ///
+    /// What makes a row the bits of its own pass: the device's and the host's GEMMs compute
+    /// an output from its row of the input alone; a matrix goes where a pass of the first
+    /// session's rows sends it ([`crate::gpu::rows_as`]), which is where each session's own
+    /// pass does (their class); the routed experts run on the rows that chose them where the
+    /// device computes them so, and pass by pass elsewhere ([`Self::moe_forward_runs`]).
+    pub fn forward_runs(&self, runs: &mut [(&mut Mistral5Session, &[u32])]) -> Vec<Vec<f32>> {
+        if runs.len() < 2 {
+            return runs.iter_mut().map(|(s, t)| self.forward_hidden(s, t)).collect();
+        }
+        let (total, asked) = (runs.iter().map(|r| r.1.len()).sum(), runs[0].1.len());
+        with_gpu_exact(|| crate::gpu::rows_as(total, asked, || self.forward_runs_as_is(runs)))
+    }
+
+    fn forward_runs_as_is(&self, runs: &mut [(&mut Mistral5Session, &[u32])]) -> Vec<Vec<f32>> {
+        let c = &self.cfg;
+        let (h, ns) = (c.dim, c.streams);
+        let lens: Vec<usize> = runs.iter().map(|r| r.1.len()).collect();
+        let t: usize = lens.iter().sum();
+        assert!(lens.iter().all(|&n| n > 0));
+        let tokens: Vec<u32> = runs.iter().flat_map(|r| r.1.iter().copied()).collect();
+        let timer = prof::start(Cat::Embed);
+        let mut x = vec![0f32; t * ns * h];
+        for_chunks(&mut x, ns * h, true, |ti, row| {
+            let tk = tokens[ti] as usize;
+            let (first, rest) = row.split_at_mut(h);
+            self.embed.row(if tk < c.vocab_size { tk } else { 0 }, first);
+            for r in rest.chunks_mut(h) {
+                r.copy_from_slice(first);
+            }
+        });
+        drop(timer);
+        let emb: Option<Vec<f32>> = self
+            .mtp
+            .is_some()
+            .then(|| x.chunks(ns * h).flat_map(|row| row[..h].iter().copied()).collect());
+        for (s, _) in runs.iter_mut() {
+            s.rec = None;
+        }
+        let mut xa = vec![0f32; t * h];
+        let mut sc = vec![0f32; t * h];
+        let mut o = vec![0f32; t * h];
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.read(&x, t, &layer.conn.read, &layer.norm, &mut xa);
+            if let Ffn::Moe(_, w, norm) = &layer.ffn {
+                self.read(&x, t, w, norm, &mut sc);
+            }
+            match &layer.mixer {
+                Mixer::Gdp(g) => {
+                    let mut seqs: Vec<GdpSeq> = runs
+                        .iter_mut()
+                        .zip(&lens)
+                        .map(|((s, _), &n)| match &mut s.blocks[l] {
+                            BlockState::Gdp { conv, state } => GdpSeq { n, conv, state, rec: None },
+                            _ => unreachable!("session of another model"),
+                        })
+                        .collect();
+                    self.gdp_forward(g, &xa, t, &mut seqs, &mut o);
+                }
+                Mixer::Attn(a) => {
+                    let mut seqs: Vec<(usize, usize, &mut LayerCache)> = runs
+                        .iter_mut()
+                        .zip(&lens)
+                        .map(|((s, _), &n)| match &mut s.blocks[l] {
+                            BlockState::Attn(cache) => (n, s.pos, cache),
+                            _ => unreachable!("session of another model"),
+                        })
+                        .collect();
+                    self.attn_forward(a, &xa, t, &mut seqs, &mut o);
+                }
+            }
+            self.write(&mut x, t, &layer.conn, &o);
+            if let Some(fc) = &layer.ffn_conn {
+                self.read(&x, t, &fc.read, &layer.ffn_norm, &mut xa);
+                match &layer.ffn {
+                    Ffn::Dense(m) => self.mlp_forward(m, &xa, t, &mut o, None, Target::Mlp),
+                    Ffn::Moe(m, ..) => self.moe_forward_runs(l, m, &xa, &sc, t, &lens, &mut o, None),
+                    Ffn::None => unreachable!(),
+                }
+                self.write(&mut x, t, fc, &o);
+            }
+        }
+        let mut out = vec![0f32; t * h];
+        self.read(&x, t, &self.final_read, &self.final_norm, &mut out);
+        let mut r0 = 0;
+        let mut hs = Vec::with_capacity(runs.len());
+        for ((s, _), &n) in runs.iter_mut().zip(&lens) {
+            let own = out[r0 * h..(r0 + n) * h].to_vec();
+            s.pos += n;
+            if let (Some(hd), Some(ms), Some(emb)) = (&self.mtp, s.mtp.as_mut(), &emb) {
+                self.mtp_feed(hd, ms, &emb[r0 * h..(r0 + n) * h], &own, n);
+            }
+            hs.push(own);
+            r0 += n;
+        }
+        hs
+    }
+
     /// The head's block over `n` inputs (`emb`: the next tokens' embeddings, `hid`: the hidden
     /// states, `[n, dim]` each), whose keys and values go to `cache`. With `full`, its output
     /// after `mtp_norm` (`[n, dim]`); else only the cache is fed.
@@ -2654,20 +3061,51 @@ impl<'a> Mistral5Model<'a> {
     /// sum RMS-normed and projected back.
     #[allow(clippy::too_many_arguments)]
     fn moe_forward(&self, block: usize, m: &Moe, x: &[f32], sc: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
+        self.moe_forward_runs(block, m, x, sc, t, &[t], y, hook)
+    }
+
+    /// [`Self::moe_forward`] over the rows of several sessions' passes (`runs`: their
+    /// lengths, `t` in all). Where a device computes every routed expert a row at a time
+    /// ([`Self::experts_by_rows`]) the experts run over all the rows at once; else each
+    /// pass's experts run as in its own pass, since how an expert is computed on the host
+    /// follows from how many of a pass's tokens chose it.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_forward_runs(
+        &self,
+        block: usize,
+        m: &Moe,
+        x: &[f32],
+        sc: &[f32],
+        t: usize,
+        runs: &[usize],
+        y: &mut [f32],
+        hook: Option<&NeuronHook>,
+    ) {
         self.mlp_forward(&m.shared, x, t, y, hook.filter(|k| k.edits(Target::Shared)), Target::Shared);
         let hook = hook.filter(|k| k.experts());
         let _p = prof::phase(10, "routed experts (router, latent projections, experts)");
-        let lat = self.routed(block, m, sc, t, hook);
+        let lat = if runs.len() < 2 || self.experts_by_rows(m) {
+            self.routed(block, m, sc, t, hook)
+        } else {
+            let mut lat = Vec::with_capacity(t * self.cfg.moe.latent);
+            let mut r0 = 0;
+            for &n in runs {
+                lat.extend(self.routed(block, m, &sc[r0 * self.cfg.dim..(r0 + n) * self.cfg.dim], n, hook));
+                r0 += n;
+            }
+            lat
+        };
         let (h, l) = (self.cfg.dim, self.cfg.moe.latent);
         let mut r = vec![0f32; t * h];
         linear(&m.up, h, l, &lat, t, &mut r);
         add_inplace(y, &r);
     }
 
-    /// Experts read in place on the rows that chose them, a row at a time ([`packed_batch`]):
-    /// `rows[e]` are expert `e`'s tokens and routing weights, `lat` the latent inputs (`[t,
-    /// latent]`); each token's weighted outputs are added to its row of `y`, its experts in
-    /// the order of the file.
+    /// Experts read in place on the rows that chose them, a row at a time (a release's:
+    /// [`packed_products`]; a GGUF file's on a device: [`ggml_products`]): `rows[e]` are
+    /// expert `e`'s tokens and routing weights, `lat` the latent inputs (`[t, latent]`); each
+    /// token's weighted outputs are added to its row of `y`, its experts in the order of the
+    /// file.
     fn packed_rows(&self, m: &Moe, rows: &[Vec<(usize, f32)>], lat: &[f32], hook: Option<&NeuronHook>, y: &mut [f32]) {
         let _p = prof::phase(11, "experts read in place");
         let (f, l) = (self.cfg.moe.hidden, self.cfg.moe.latent);
@@ -2682,9 +3120,18 @@ impl<'a> Mistral5Model<'a> {
             off.push(off[off.len() - 1] + rows[e].len());
         }
         let n = off[used.len()];
-        let w = |which: usize| -> Vec<Packed> { used.iter().map(|&e| m.packed[e][which]).collect() };
+        let products = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {
+            if m.packed.is_empty() {
+                let ls: Vec<&Lin> = used.iter().map(|&e| &[&m.w1, &m.w2][which][e]).collect();
+                ggml_products(&ls, &off, n_out, n_in, x, y);
+            } else {
+                let w: Vec<Packed> = used.iter().map(|&e| m.packed[e][which]).collect();
+                packed_products(&w, &off, n_out, n_in, x, y, self.lockable());
+            }
+        };
+        self.prelock();
         let mut a = vec![0f32; n * f];
-        packed_products(&w(0), &off, f, l, &xs, &mut a, self.lockable());
+        products(0, f, l, &xs, &mut a);
         let clamp = self.cfg.clamp;
         for_chunks(&mut a, f, true, |_, r| act(r, clamp));
         if let Some(k) = hook {
@@ -2694,7 +3141,7 @@ impl<'a> Mistral5Model<'a> {
             }
         }
         let mut o = vec![0f32; n * l];
-        packed_products(&w(1), &off, l, f, &a, &mut o, self.lockable());
+        products(1, l, f, &a, &mut o);
         for (j, &e) in used.iter().enumerate() {
             for (i, &(ti, w)) in rows[e].iter().enumerate() {
                 axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
@@ -2748,7 +3195,8 @@ impl<'a> Mistral5Model<'a> {
             return y;
         }
         let mut y = vec![0f32; t * l];
-        if !m.packed.is_empty() && t <= decode_max_tokens() {
+        let in_place = !m.packed.is_empty() || self.ggml_on_device(m);
+        if in_place && t <= decode_max_tokens() {
             // A release's experts where they are stored, in decoding and in the few tokens of
             // a drafting round's verification: each expert, in the order of the file, on the
             // tokens that chose it. A row's products do not depend on the rows beside it and
@@ -2795,8 +3243,8 @@ impl<'a> Mistral5Model<'a> {
             // On a device that reads them where the host has them, all of them do: each
             // expert is swept once per few of its rows by the kernels of the steps, where
             // the host's GEMM is bound by its decoding.
-            let all = !m.packed.is_empty() && self.lockable() && packed_on_device();
-            let sparse = |e: usize| !m.packed.is_empty() && (all || count[e] <= SPARSE_ROWS);
+            let all = self.experts_by_rows(m);
+            let sparse = |e: usize| all || (!m.packed.is_empty() && count[e] <= SPARSE_ROWS);
             if (0..ne).any(|e| count[e] > 0 && sparse(e)) {
                 let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
                 for (ti, r) in routes.iter().enumerate() {
@@ -2912,6 +3360,120 @@ impl<'a> Mistral5Model<'a> {
     /// was at the load.
     fn lockable(&self) -> bool {
         self.stream.is_none() && self.fits_memory
+    }
+
+    /// Whether a prompt's long passes compute every routed expert of `m` on the rows that
+    /// chose it, on a device that reads the experts where the host has them: a release's
+    /// ([`packed_on_device`]), and a GGUF file's ([`Self::ggml_on_device`]) unless
+    /// `OXINFER_MISTRAL5_DEVICE_EXPERTS=steps`. A row's products then do not depend on the
+    /// rows beside it.
+    fn experts_by_rows(&self, m: &Moe) -> bool {
+        match m.packed.is_empty() {
+            false => self.lockable() && packed_on_device(),
+            true => device_experts() == DeviceExperts::All && self.ggml_on_device(m),
+        }
+    }
+
+    /// Whether the routed experts of `m`, a GGUF file's ggml matrices, are computed by the
+    /// device where the host has them ([`ggml_products`]): where a step's products go there
+    /// ([`device_steps`]), the device reads the host's memory and has a matvec of their
+    /// format, and their pages may be locked ([`Self::lockable`]); not with
+    /// `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`. Each row is then a float32 product of the stored
+    /// values, as the trunk's steps are there, where the host's kernels round the
+    /// activations to int8.
+    fn ggml_on_device(&self, m: &Moe) -> bool {
+        if !m.packed.is_empty() || !self.lockable() || device_experts() == DeviceExperts::Off || !device_steps() {
+            return false;
+        }
+        let (Some(be), Some(a), Some(b)) = (crate::gpu::active(), m.w1.first(), m.w2.first()) else {
+            return false;
+        };
+        // (Every expert as the kernels read them: whole 32-value blocks from an address the
+        // file's alignment gives, of one format a projection.)
+        let fits = |ls: &[Lin], first: &Lin| {
+            let Some((kind, n_in)) = ggml_matrix(first).map(|g| (g.kind, g.n_in)) else {
+                return false;
+            };
+            be.takes_inplace(kind, n_in)
+                && ls.iter().all(|l| {
+                    ggml_matrix(l).is_some_and(|g| g.kind == kind && g.n_in == n_in && (g.data.as_ptr() as usize).is_multiple_of(32))
+                })
+        };
+        fits(&m.w1, a) && fits(&m.w2, b)
+    }
+
+    /// The memory of every routed expert a device may read where the host has it (address,
+    /// length): a release's codes and scales, a GGUF file's rows; the head's mixture too.
+    fn expert_mem(&self) -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        let moes = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                Ffn::Moe(m, ..) => Some(m),
+                _ => None,
+            })
+            .chain(self.mtp.as_ref().map(|h| &h.moe));
+        for m in moes {
+            for p in m.packed.iter().flatten() {
+                v.extend(p.mem_ranges());
+            }
+            if m.packed.is_empty() {
+                v.extend(
+                    m.w1.iter()
+                        .chain(&m.w2)
+                        .filter_map(ggml_matrix)
+                        .map(|g| (g.data.as_ptr() as usize, g.data.len())),
+                );
+            }
+        }
+        v
+    }
+
+    /// Starts, once, a thread that locks the experts' memory for the device ahead of their
+    /// first use ([`crate::gpu::Backend::lock_inplace`], a few experts a call, in the order of
+    /// the file), where a device reads them in place and the system could give twice their
+    /// size ([`crate::platform::memory_headroom`]: locked pages are not given back under
+    /// pressure, so the whole is taken ahead only where memory is plentiful; elsewhere, and
+    /// with `OXINFER_MISTRAL5_PRELOCK=0`, each expert is locked at its first use). An expert a request reaches first is locked by that request. The thread
+    /// ends with the model.
+    fn prelock(&self) {
+        self.prelock.get_or_init(|| {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_PRELOCK").map_or(true, |v| v.trim() != "0")) || !self.lockable() {
+                return None;
+            }
+            let be = crate::gpu::active()?;
+            if !be.takes_packed()
+                && !self
+                    .layers
+                    .iter()
+                    .any(|l| matches!(&l.ffn, Ffn::Moe(m, ..) if self.ggml_on_device(m)))
+            {
+                return None;
+            }
+            let ranges = self.expert_mem();
+            let bytes: u64 = ranges.iter().map(|r| r.1 as u64).sum();
+            if ranges.is_empty() || crate::platform::memory_headroom().is_some_and(|h| h / 2 < bytes) {
+                return None;
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name("oxinfer-prelock".into())
+                .spawn(move || {
+                    for part in ranges.chunks(64) {
+                        if flag.load(std::sync::atomic::Ordering::Relaxed) || !be.lock_inplace(part) {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Prelock {
+                stop,
+                thread: Some(thread),
+            })
+        });
     }
 
     /// The positions each of the `t` tokens attends to: None while a token sees at most `topk`
@@ -3254,6 +3816,22 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
     }
     fn cuts_prompts(&self, _sess: &Mistral5Session) -> bool {
         true
+    }
+    /// A step's logits are those the engine takes after a prompt's own pass: the same
+    /// output projection over the same hidden state ([`Mistral5Model::logits`]), a pass of
+    /// one token being computed as a step is, alone or as a row
+    /// (`mistral5::tests::batched_steps_are_the_sessions_own`).
+    fn prompt_step_head(&self, _sess: &Mistral5Session) -> bool {
+        true
+    }
+    /// With the other requests' prompt passes of its class that wait
+    /// ([`Mistral5Model::run_class`], [`crate::batch::prompt_run`]).
+    fn prompt_run(&self, sess: &mut Mistral5Session, tokens: &[u32]) -> Option<Vec<f32>> {
+        let key = self.run_class(sess, tokens.len())?;
+        crate::batch::prompt_run(self, sess, tokens, key)
+    }
+    fn forward_runs(&self, runs: &mut [(&mut Mistral5Session, &[u32])]) -> Vec<Vec<f32>> {
+        Mistral5Model::forward_runs(self, runs)
     }
     /// The sessions' tokens as one pass ([`Mistral5Model::forward_rows`]): each row the bits
     /// of its session's own step, the weights read once for all.
@@ -3960,6 +4538,7 @@ pub(crate) mod tests {
             let q: Vec<f32> = (0..n * ni * d).map(|_| next()).collect();
             let w: Vec<f32> = (0..n * ni).map(|_| next()).collect();
             let got = index_select(&q, &w, &keys, d, ni, &counts, topk);
+            assert_eq!(got, index_select_host(&q, &w, &keys, d, ni, &counts, topk));
             for (r, &c) in counts.iter().enumerate() {
                 let mut s = vec![0f32; c];
                 for hh in 0..ni {
@@ -3969,6 +4548,41 @@ pub(crate) mod tests {
                     }
                 }
                 assert_eq!(got[r], crate::mistral4::top_positions(&s, topk), "row {r} of {n}, {c} positions");
+            }
+        }
+    }
+
+    /// The highest positions are those of the definition (the positions ordered by score,
+    /// ties to the lower one), whatever the scores: many of them equal, zeros of both
+    /// signs, negative ones, infinities.
+    #[test]
+    fn top_positions_is_the_definition() {
+        let mut seed = 99u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for n in [0usize, 1, 5, 64, 1000, 5000] {
+            for kinds in 0..4 {
+                let scores: Vec<f32> = (0..n)
+                    .map(|_| {
+                        let r = next();
+                        match kinds {
+                            0 => (r % 100_000) as f32 / 7.0 - 3000.0,
+                            // Few values: many ties.
+                            1 => (r % 5) as f32 * 0.5,
+                            2 => [0.0, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::MIN_POSITIVE][(r % 7) as usize],
+                            _ => 0.0,
+                        }
+                    })
+                    .collect();
+                for k in [0usize, 1, 2, 50, 999, 1000, 4999, 5000, 6000] {
+                    assert_eq!(
+                        top_positions(&scores, k),
+                        crate::mistral4::top_positions(&scores, k),
+                        "{n} scores (kind {kinds}), the {k} highest"
+                    );
+                }
             }
         }
     }

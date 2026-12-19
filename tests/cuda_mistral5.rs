@@ -41,6 +41,7 @@ fn mistral5_prompt_products_on_the_device() {
         std::env::set_var("OXINFER_CUDA_MIN_T", "2");
         std::env::set_var("OXINFER_CUDA_MIN_FLOPS", "0");
         std::env::set_var("OXINFER_MISTRAL5_DEVICE_STEP_MIN", "0");
+        std::env::set_var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN", "0");
     }
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
@@ -144,6 +145,49 @@ fn mistral5_prompt_products_on_the_device() {
             "a step of {n} sessions on the device is not the sessions' own steps"
         );
     }
+    // Several sessions' prompts as one pass (`forward_runs`: what requests that wait together
+    // get): each session's states are its own pass's bits, and so is what follows.
+    for lens in [
+        vec![9usize, 20, 31],
+        vec![40, 80, 33, 64],
+        vec![8, 8],
+        vec![12, 12, 12, 12, 12, 12, 12, 12, 12],
+    ] {
+        let prompt = |i: usize, n: usize| -> Vec<u32> { (0..n).map(|j| ids[(j + i * 11) % ids.len()]).collect() };
+        let fresh = |i: usize| if i % 2 == 1 { steps(3 + i).1 } else { m.new_session() };
+        let prompts: Vec<Vec<u32>> = lens.iter().enumerate().map(|(i, &n)| prompt(i, n)).collect();
+        let mut alone: Vec<_> = (0..lens.len()).map(fresh).collect();
+        let mut together: Vec<_> = (0..lens.len()).map(fresh).collect();
+        let class = m.run_class(&together[0], lens[0]);
+        assert!(class.is_some(), "a prompt of {} tokens on a CUDA device has no class", lens[0]);
+        for (s, &n) in together.iter().zip(&lens) {
+            assert_eq!(m.run_class(s, n), class, "prompts of {lens:?} tokens are not of one class");
+        }
+        let want: Vec<Vec<f32>> = alone.iter_mut().zip(&prompts).map(|(s, p)| m.forward_hidden(s, p)).collect();
+        let before = launches();
+        let mut rs: Vec<(&mut _, &[u32])> = together.iter_mut().zip(&prompts).map(|(s, p)| (s, &p[..])).collect();
+        let got = m.forward_runs(&mut rs);
+        assert!(launches() > before);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                bits(g, w),
+                "prompts of {lens:?} tokens as one pass: prompt {i} is not its own pass's bits"
+            );
+        }
+        for (i, (a, b)) in alone.iter_mut().zip(together.iter_mut()).enumerate() {
+            assert_eq!(a.pos, b.pos);
+            let drafts = (m.mtp_draft(a, ids[5], 3, &[]), m.mtp_draft(b, ids[5], 3, &[]));
+            assert_eq!(drafts.0, drafts.1, "prompts of {lens:?}: the head's drafts after prompt {i}");
+            let (x, y) = (m.forward_hidden(a, &ids[3..5]), m.forward_hidden(b, &ids[3..5]));
+            assert!(
+                bits(&x, &y),
+                "prompts of {lens:?} tokens as one pass: what follows prompt {i} differs"
+            );
+        }
+    }
+    // A pass that is read alone has no class.
+    assert_eq!(m.run_class(&m.new_session(), 7), None);
+    assert_eq!(oxinfer::gpu::on_cpu(|| m.run_class(&m.new_session(), 40)), None);
     // The output projection of a step is the device's too, a row at a time.
     let l1: Vec<f32> = alone.chunks(h).take(5).flat_map(|r| m.logits(r, 1)).collect();
     assert!(bits(&m.logits(&alone[..5 * h], 5), &l1), "the logits of 5 rows are not each row's");
@@ -292,5 +336,108 @@ fn mistral5_prompt_products_on_the_device() {
     assert_eq!(reply(false), want, "the reply with the device");
     assert!(launches() > before, "the engine's prompt ran no product on the device");
     assert_eq!(reply(true), want, "the reply with the device and the MTP head");
+
+    // Requests that come together: their prompts are read as rows of one pass
+    // (`batch::prompt_run`), their last tokens as rows of one step, and each reply is the
+    // one its request gets alone on the same server, bit for bit.
+    {
+        use oxinfer::batch::BatchOptions;
+        use oxinfer::engine::{EnginePool, Message, Reply};
+        let pool = |n: usize, prompt_rows: usize| {
+            let mut o = EngineOptions::default();
+            o.set("device", "cuda").unwrap();
+            o.prompt_cache = None;
+            let mut engine = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            engine.config_mut().max_tokens = 8;
+            engine.config_mut().logprobs = Some(32);
+            let mut batch = BatchOptions::default();
+            batch.prompt_rows = prompt_rows;
+            EnginePool::new(engine, n, batch)
+        };
+        let steps = |r: &Reply| -> Vec<(u32, Vec<(u32, u32)>)> {
+            r.tokens
+                .iter()
+                .zip(&r.logprobs)
+                .map(|(&t, l)| (t, l.top.iter().map(|&(k, p)| (k, p.to_bits())).collect()))
+                .collect()
+        };
+        fn quiet(_: &oxinfer::engine::Delta) -> oxinfer::generate::Flow {
+            oxinfer::generate::Flow::Continue
+        }
+        let system = "You answer briefly and in plain words. ".repeat(2);
+        let mut requests: Vec<Vec<Message>> = [
+            "Name a famous library, and say where it stands.",
+            "Which river runs through Paris? One word.",
+            "What is a prime number? Say it in a few words.",
+            "Name a tree that keeps its leaves in winter.",
+        ]
+        .iter()
+        .map(|u| vec![Message::system(system.clone()), Message::user(*u)])
+        .collect();
+        for u in [
+            "Tell me about the tides, in one line, and about the moon.",
+            "How does bread rise? Answer in one short sentence.",
+            "Count from one to five, slowly, in words, with commas.",
+            "Why is the sky blue at noon and red in the evening?",
+        ] {
+            requests.push(vec![Message::user(u)]);
+        }
+        let n = requests.len();
+        let alone: Vec<_> = {
+            let p = pool(n, 0);
+            requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| steps(&p.slot(i).chat(r, &mut quiet).unwrap()))
+                .collect()
+        };
+        assert!(alone.iter().all(|a| !a.is_empty()));
+        for prompt_rows in [512usize, 100, 0] {
+            let p = pool(n, prompt_rows);
+            // (The model's turn is held until every request waits for it.)
+            let held = oxinfer::batch::enter(p.group());
+            let got: Vec<_> = std::thread::scope(|sc| {
+                let hs: Vec<_> = requests
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let p = &p;
+                        sc.spawn(move || {
+                            let r = p.slot(i).chat(r, &mut quiet).unwrap();
+                            (steps(&r), r.stats.host.clone())
+                        })
+                    })
+                    .collect();
+                let t0 = std::time::Instant::now();
+                while p.group().members() < n + 1 && t0.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                while p.group().share().waiting() < n && t0.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                drop(held);
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (i, (g, a)) in got.iter().zip(&alone).enumerate() {
+                assert_eq!(g.1, None, "request {i} ran on the host");
+                assert!(
+                    g.0 == *a,
+                    "prompt_rows {prompt_rows}: request {i}'s reply among others is not its reply alone\n alone {:?}\n among {:?}",
+                    a.iter().map(|s| s.0).collect::<Vec<_>>(),
+                    g.0.iter().map(|s| s.0).collect::<Vec<_>>()
+                );
+            }
+            let st = p.group().stats();
+            eprintln!("prompt_rows {prompt_rows}: {st:?}");
+            if prompt_rows == 0 {
+                assert_eq!(st.prompt_passes, 0, "{st:?}");
+            } else {
+                assert!(
+                    st.prompt_runs >= 4 && st.prompt_widest >= 2,
+                    "prompt_rows {prompt_rows}: the prompts were not read together: {st:?}"
+                );
+            }
+        }
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

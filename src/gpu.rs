@@ -103,6 +103,16 @@ pub struct PackedJob<'a> {
     pub y: &'a mut [f32],
 }
 
+/// One product of [`Backend::matvec_inplace`]: `y[t][n_out] = W x[t]` over a ggml matrix
+/// where the host has it (the rows of a mapped GGUF file), each job with its own `t` input
+/// rows.
+pub struct InplaceJob<'a> {
+    pub w: &'a crate::ggml::GgufMatrix,
+    pub t: usize,
+    pub x: &'a [f32],
+    pub y: &'a mut [f32],
+}
+
 /// A DSpark draft's vanilla Markov head, greedy, in one submission ([`Backend::markov_greedy`]):
 /// slot `i`'s logits (`logits` row `i`) get the bias `w2 * w1[prev]`, where `prev` is `first`
 /// for slot 0 and slot `i - 1`'s argmax after its bias otherwise.
@@ -215,6 +225,27 @@ pub trait Backend: Send + Sync {
     fn matvec_rows(&self, _x: &[f32], _t: usize, _n_in: usize, _jobs: &mut [RowsJob]) -> bool {
         false
     }
+    /// The scores of an indexer's rows over cached keys, on the device: for row `r` (queries
+    /// `q[r]`, `[ni, d]`, and head weights `w[r]`) and each of its first `counts[r]`
+    /// positions `p` (keys `[positions, d]`), `out[r * stride + p]` is the sum over the
+    /// heads, in order, of `w * max(dot(q, key), 0)` with [`crate::kernels::dot`]'s own
+    /// order of operations: the bits the host computes. False (nothing to rely on in `out`)
+    /// where the device has no such kernel, cannot read the host's memory in place, or once
+    /// gave other bits than the host.
+    #[allow(clippy::too_many_arguments)]
+    fn index_scores(
+        &self,
+        _q: &[f32],
+        _w: &[f32],
+        _keys: &[f32],
+        _d: usize,
+        _ni: usize,
+        _counts: &[usize],
+        _stride: usize,
+        _out: &mut [f32],
+    ) -> bool {
+        false
+    }
     /// The products of `jobs` in one submission, their weights read in place from the host's
     /// memory (a mapped checkpoint: nothing is copied to the device, which must be able to
     /// read the host's pages: CUDA on a device that walks the host's page tables). Each row
@@ -228,6 +259,35 @@ pub trait Backend: Send + Sync {
     /// chooses between it and its own GEMM before it gathers their rows).
     fn takes_packed(&self) -> bool {
         false
+    }
+    /// [`Self::matvec_packed`] over matrices in a ggml block format, all of one format, read
+    /// where the host has them with the format's float32 matrix-vector kernel (no rounding
+    /// of the inputs). False, with nothing the caller may use, when the device does not take
+    /// them (a matrix whose rows were interleaved for the CPU's kernels, one with block
+    /// scales, a refused lock).
+    fn matvec_inplace(&self, _jobs: &mut [InplaceJob]) -> bool {
+        false
+    }
+    /// Whether [`Self::matvec_inplace`] is there for matrices of `kind` with rows of `n_in`
+    /// values on this device (its kernels read some formats 256 values at a time).
+    fn takes_inplace(&self, _kind: crate::ggml::GgmlType, _n_in: usize) -> bool {
+        false
+    }
+    /// Locks the memory `ranges` (address, length), which [`Self::matvec_packed`] or
+    /// [`Self::matvec_inplace`] will read, into memory ahead of its first use there (each
+    /// does it for what it has not seen: this is for a caller that knows what is coming, off
+    /// the path of a request). False where the device reads nothing in place or the lock is
+    /// refused.
+    fn lock_inplace(&self, _ranges: &[(usize, usize)]) -> bool {
+        false
+    }
+    /// Unlocks what [`Self::lock_inplace`], [`Self::matvec_packed`] and
+    /// [`Self::matvec_inplace`] locked of the memory `ranges` and forgets it: the caller is
+    /// about to unmap it, or leaves the device.
+    fn unlock_inplace(&self, _ranges: &[(usize, usize)]) {}
+    /// Bytes of the host's memory locked for this device to read in place.
+    fn locked_inplace(&self) -> u64 {
+        0
     }
     /// Most rows [`Self::matvec_rows`] takes in one call (4; CUDA 8).
     fn matvec_rows_max(&self) -> usize {
@@ -1010,6 +1070,37 @@ pub fn mtp_on_device() -> bool {
 /// Installs the backend for this process (call once, before loading models).
 pub fn install(b: Option<Box<dyn Backend>>) {
     let _ = ACTIVE.set(b);
+}
+
+thread_local! {
+    /// [`rows_as`]'s: the rows of the pass and the rows its products are asked as.
+    static ROWS_AS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Runs `f`, a pass over `total` rows of several sessions, with its products over all the
+/// rows asked of the device as those of a pass of `t` rows ([`asked_rows`]): whether a
+/// matrix goes to the device ([`Backend::wants`]) follows from the rows of a pass, and each
+/// session's rows must go where its own pass of `t` rows sends them. A product over one
+/// session's rows (fewer than `total`) is asked as what it is.
+pub(crate) fn rows_as<R>(total: usize, t: usize, f: impl FnOnce() -> R) -> R {
+    struct Back((usize, usize));
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ROWS_AS.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(ROWS_AS.with(|c| c.replace((total, t))));
+    f()
+}
+
+/// The rows a product over `t` rows asks the device with ([`Backend::wants`]): `t`, or
+/// inside [`rows_as`] on this thread, for a product over all the rows of its pass, the rows
+/// it names.
+pub(crate) fn asked_rows(t: usize) -> usize {
+    match ROWS_AS.with(|c| c.get()) {
+        (total, asked) if total == t && total > 0 => asked,
+        _ => t,
+    }
 }
 
 /// Whether a backend choice (possibly "none") was installed already.

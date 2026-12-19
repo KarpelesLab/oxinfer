@@ -4,7 +4,7 @@
 //! after feeding each of them, and with `--mtp` there `mtp_logits` `[depth, vocab]`):
 //!
 //! ```text
-//! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K] [--batch K]
+//! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K] [--batch K] [--runs K]
 //! mistral5_check --write-tiny DIR [--bf16-experts] [--logit-bias] [--decay-min X]
 //! mistral5_check --tokenize MODEL FILE
 //! mistral5_check --chat MODEL FILE
@@ -526,7 +526,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let refp = args.next().context(usage)?;
-    let (mut chunk, mut cpu, mut mmap, mut rows, mut batch) = (None, false, false, 0usize, 0usize);
+    let (mut chunk, mut cpu, mut mmap, mut rows, mut batch, mut runs) = (None, false, false, 0usize, 0usize, 0usize);
     let mut quant = oxinfer::model::Quant::Bf16;
     let mut dump: Option<String> = None;
     while let Some(a) = args.next() {
@@ -536,6 +536,7 @@ fn main() -> Result<()> {
             "--cpu" => cpu = true,
             "--rows" => rows = args.next().context("--rows K")?.parse::<usize>()?,
             "--batch" => batch = args.next().context("--batch K")?.parse::<usize>()?,
+            "--runs" => runs = args.next().context("--runs K")?.parse::<usize>()?,
             "--mmap" => mmap = true,
             "--dump" => dump = Some(args.next().context("--dump FILE")?),
             other => anyhow::bail!("unknown argument {other}"),
@@ -648,6 +649,69 @@ fn main() -> Result<()> {
                 (8 * k) as f64 / tb
             );
         }
+    }
+    if runs > 0 {
+        // The prompts of K sessions (other tokens and lengths, half of them after a first
+        // turn) as rows of one pass against each session's own pass: what requests that
+        // wait together get (`batch::prompt_run`). Those of one class go together.
+        let prompt = |i: usize| -> Vec<u32> {
+            let n = 9 + (i * 37) % (2 * ids.len());
+            (0..n).map(|j| ids[(j + i * 7) % ids.len()]).collect()
+        };
+        let fresh = || -> Vec<_> {
+            (0..runs)
+                .map(|i| {
+                    let mut s = m.new_session();
+                    if i % 2 == 1 {
+                        m.forward_hidden(&mut s, &ids);
+                    }
+                    s
+                })
+                .collect()
+        };
+        let prompts: Vec<Vec<u32>> = (0..runs).map(prompt).collect();
+        let (mut alone, mut together) = (fresh(), fresh());
+        let t0 = std::time::Instant::now();
+        let want: Vec<Vec<f32>> = alone.iter_mut().zip(&prompts).map(|(s, p)| m.forward_hidden(s, p)).collect();
+        let ta = t0.elapsed().as_secs_f64();
+        let mut classes: Vec<(Option<u64>, Vec<usize>)> = Vec::new();
+        for (i, (s, p)) in together.iter().zip(&prompts).enumerate() {
+            let c = m.run_class(s, p.len());
+            match classes.iter_mut().find(|k| k.0 == c && c.is_some()) {
+                Some(k) => k.1.push(i),
+                None => classes.push((c, vec![i])),
+            }
+        }
+        let mut got: Vec<Vec<f32>> = vec![Vec::new(); runs];
+        let t0 = std::time::Instant::now();
+        let mut left: Vec<Option<&mut _>> = together.iter_mut().map(Some).collect();
+        for (_, members) in &classes {
+            let mut rs: Vec<(&mut _, &[u32])> = members.iter().map(|&i| (left[i].take().unwrap(), &prompts[i][..])).collect();
+            for (&i, hs) in members.iter().zip(m.forward_runs(&mut rs)) {
+                got[i] = hs;
+            }
+        }
+        let tb = t0.elapsed().as_secs_f64();
+        let tokens: usize = prompts.iter().map(|p| p.len()).sum();
+        let (mut same, mut all, mut max) = (0usize, 0usize, 0f32);
+        for (g, w) in got.iter().zip(&want) {
+            same += g.iter().zip(w).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
+            all += w.len();
+            max = g.iter().zip(w).map(|(x, y)| (x - y).abs()).fold(max, f32::max);
+        }
+        // What follows a prompt read with others is the session's own too.
+        let mut after = 0usize;
+        for (a, b) in alone.iter_mut().zip(together.iter_mut()) {
+            let (x, y) = (m.forward_hidden(a, &[ids[0]]), m.forward_hidden(b, &[ids[0]]));
+            after += x.iter().zip(&y).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        }
+        println!(
+            "{runs} prompts ({tokens} tokens, {} passes): {same} of {all} values the same bits (max diff {max:.3e}), {after} values of \
+             the next step differ; {:.1} tok/s one after another, {:.1} tok/s together",
+            classes.len(),
+            tokens as f64 / ta,
+            tokens as f64 / tb
+        );
     }
     if st.info("gen").is_some() {
         let gen_ids = i64s(&st, "gen")?;
