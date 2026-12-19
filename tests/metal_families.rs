@@ -92,10 +92,6 @@ fn families(base: &Path) -> Vec<Family> {
             // them `Plan::build` declines and the model decodes on the host.
             host: if name.starts_with("deepseek41") && !oxinfer::gpu::metal_residency() {
                 &["step", "chain", "rows"]
-            } else if name == "glimmer-nvfp4" {
-                // Metal has no matrix-vector kernel for NVFP4 blocks: no decode plan, the
-                // prompt pass's products alone on the device.
-                &["step", "chain", "rows"]
             } else {
                 &[]
             },
@@ -181,7 +177,8 @@ fn families(base: &Path) -> Vec<Family> {
     mistral4::tiny::write_tiny(&dir("mistral"), serde_json::json!({})).unwrap();
     add("mistral", &[], &[], false);
     // Muse Glimmer (the Gemma engine's layers with its gate and norms), in bf16 and in the
-    // NVFP4 release's layout (whose load sends the device nothing: skipped). Passes on an
+    // NVFP4 release's layout (its matrices on the NVFP4 matvec kernels, the quantizer of the
+    // MLPs' inputs in its plans; the check's prompt as rows of its decode plan). Passes on an
     // M3 Ultra; asked for (`OXINFER_METAL_GLIMMER_TEST=1`, as `tests/metal_glimmer.rs`).
     if std::env::var("OXINFER_METAL_GLIMMER_TEST").is_ok_and(|v| v == "1") {
         use oxinfer::glimmer::tiny;
@@ -189,7 +186,7 @@ fn families(base: &Path) -> Vec<Family> {
         tiny::write_tiny(&dir("glimmer"), &config).unwrap();
         add("glimmer", &[("draft", "none".into())], &["chain", "rows"], false);
         tiny::write_tiny_nvfp4(&dir("glimmer-nvfp4"), &config).unwrap();
-        add("glimmer-nvfp4", &[("draft", "none".into())], &[], false);
+        add("glimmer-nvfp4", &[("draft", "none".into())], &["chain", "rows"], false);
     }
     out
 }
@@ -333,6 +330,12 @@ fn wrong(f: &Family, below: u32) -> bool {
 
 #[test]
 fn every_family_on_a_wrong_device_and_on_one_that_fails() {
+    // Muse Glimmer's NVFP4 layout: a tiny random model is held to the CPU on float32
+    // products alone (on the device's prompt plan, the default, its logits are 1.7 away: the
+    // quantizers of its MLPs' inputs are not continuous; the released weights are another
+    // matter, `docs/muse-glimmer.md`). SAFETY: the only test of this binary, nothing else
+    // runs yet.
+    unsafe { std::env::set_var("OXINFER_METAL_NVFP4_PRODUCTS", "float32") };
     let plat = oxinfer::platform::detect();
     let Ok(Some(_)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
         eprintln!("[no GPU backend: skipped]");

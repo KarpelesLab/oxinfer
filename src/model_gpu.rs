@@ -708,6 +708,11 @@ impl<'a> Model<'a> {
         if !self.gpu_decode_on() {
             return None;
         }
+        // MLPs that read quantized inputs, on Metal, asked for float32 products or none
+        // (`QuantizedProducts`): the prefill plan's are of half-precision operands.
+        if self.metal_quantized_products().is_some_and(|p| p != super::QuantizedProducts::Half) {
+            return None;
+        }
         let tokens = crate::qwen::prefill_plan_tokens();
         let key = cap.iter().fold((1u64 << 61) | tokens as u64, |k, &l| {
             k.wrapping_mul(0x100000001b3).wrapping_add(l as u64 + 1)
@@ -1021,6 +1026,37 @@ impl<'a> Model<'a> {
         fast: bool,
     ) -> Option<Vec<f32>> {
         self.gpu_verify_hidden(sess, tokens, layers, feats, fast).map(|r| r.1)
+    }
+
+    /// A prompt pass of a model whose MLPs read quantized inputs (Muse Glimmer's NVFP4
+    /// release), on Metal, that no prefill plan took and that is too small for the device to
+    /// take its products ([`crate::gpu::Backend::wants`]: fewer than 16 tokens, or small
+    /// matrices): in passes of up to 16 rows of the multi-token decode plan, each token
+    /// computed as a one-token step computes it (float32 sums, the quantizer in the plan),
+    /// where the host took 55 to 90 ms a token of the released weights. None (nothing
+    /// changed) where that does not apply or no plan takes the model.
+    pub(super) fn gpu_prompt_rows(&self, sess: &mut Session, tokens: &[u32]) -> Option<Vec<f32>> {
+        if self.metal_quantized_products().is_none_or(|p| p == super::QuantizedProducts::Cpu) || !sess.capture.is_empty() {
+            return None;
+        }
+        let (h, inter) = (self.cfg.hidden_size, self.cfg.intermediate_size);
+        if crate::gpu::active()?.wants(inter, h, tokens.len()) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(tokens.len() * h);
+        for c in tokens.chunks(16) {
+            match self.gpu_verify_hidden(sess, c, &[], &mut Vec::new(), false) {
+                Some((hs, _)) => out.extend(hs),
+                None if out.is_empty() => return None,
+                // (A pass the device failed after others ran: the rest on the host.)
+                None => {
+                    let done = out.len() / h;
+                    out.extend(self.forward_hidden_cpu(sess, &tokens[done..], &[]));
+                    return Some(out);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// [`Model::gpu_verify`] that also returns the final-normed hidden states `[t, hidden]`.

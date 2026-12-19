@@ -1697,6 +1697,37 @@ pub struct Model<'a> {
     pub prompt_gemm: Option<crate::kernels::PrefillGemm>,
 }
 
+/// What a prompt pass of a model whose MLPs read quantized inputs (Muse Glimmer's NVFP4
+/// release) sends to a Metal device (`OXINFER_METAL_NVFP4_PRODUCTS`).
+///
+/// On the released weights the choice is one of speed: each of the 104 quantizers turns a
+/// difference in a product's last bit into another code now and then, so any two orders of
+/// adding the products part as far as these do. A 219-token text on an M3 Ultra, every
+/// position's logits against the CPU's one pass: mean KL 4.3e-2 for the CPU itself in passes
+/// of 16, 4.3e-2 for the half-precision plan (290 tok/s) and 4.4e-2 for the float32 products
+/// (116 tok/s). A tiny random model is another matter (1.9 of 3.9 in logits with the
+/// half-precision operands, 6e-6 with float32): its tests ask for `float32`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum QuantizedProducts {
+    /// Its passes as the other models': prefill plans and products with half-precision
+    /// operands (the default).
+    Half,
+    /// Its matrix products computed in float32 (`float32`): no prefill plan, a host pass
+    /// with the device's float32 products.
+    Float32,
+    /// Nothing (`cpu` or `0`).
+    Cpu,
+}
+
+/// See [`QuantizedProducts`].
+pub(crate) fn metal_quantized_products() -> QuantizedProducts {
+    match std::env::var("OXINFER_METAL_NVFP4_PRODUCTS").as_deref().map(str::trim) {
+        Ok("float32" | "exact") => QuantizedProducts::Float32,
+        Ok("cpu" | "0") => QuantizedProducts::Cpu,
+        _ => QuantizedProducts::Half,
+    }
+}
+
 /// The int8 planes of a model's CPU decode activations at load ([`Model::act_planes`]):
 /// `OXINFER_GEMMA_ACT_PLANES` for every model of this loader (one digit for all products, or
 /// five: attention and dense projections, the experts' gate / up, their down, a dense MLP's
@@ -2461,11 +2492,17 @@ impl<'a> Model<'a> {
             act_planes = Some((crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES));
             // (The prompt's products likewise: as for routed experts.)
             prompt_gemm = prompt_gemm.or_else(|| Some(crate::kernels::routed_prompt_gemm()));
-            // Said once at load: on Metal no pass of such a model is a device plan.
+            // Said at load when a switch moved the prompt's passes from the device's plans.
             if crate::gpu::active().is_some_and(|b| b.name() == "metal") {
-                eprintln!(
-                    "[metal: this model's MLPs are NVFP4 with quantized inputs; Metal has no NVFP4 matrix-vector kernel and half-precision products before a quantizer are other codes, so it runs on the CPU]"
-                );
+                match metal_quantized_products() {
+                    QuantizedProducts::Half => {}
+                    QuantizedProducts::Cpu => {
+                        eprintln!("[metal: OXINFER_METAL_NVFP4_PRODUCTS=cpu: this model's prompt passes send the device nothing]")
+                    }
+                    QuantizedProducts::Float32 => eprintln!(
+                        "[metal: OXINFER_METAL_NVFP4_PRODUCTS=float32: this model's prompt passes are host passes with the device's float32 products, slower than its plans]"
+                    ),
+                }
             }
         }
         Ok(Self {
@@ -2834,6 +2871,12 @@ impl<'a> Model<'a> {
         {
             return hs;
         }
+        if mm.is_empty()
+            && tokens.len() > 1
+            && let Some(hs) = self.gpu_prompt_rows(sess, tokens)
+        {
+            return hs;
+        }
         self.forward_hidden_cpu(sess, tokens, mm)
     }
 
@@ -2861,20 +2904,23 @@ impl<'a> Model<'a> {
         self.forward_hidden_mm(sess, tokens, mm)
     }
 
+    /// [`metal_quantized_products`] where it applies: a model whose MLPs read quantized
+    /// inputs, on a Metal device.
+    pub(crate) fn metal_quantized_products(&self) -> Option<QuantizedProducts> {
+        (self.layers.first().is_some_and(|l| l.act_scale.is_some()) && crate::gpu::active().is_some_and(|b| b.name() == "metal"))
+            .then(metal_quantized_products)
+    }
+
     fn forward_hidden_cpu(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
-        // MLPs that read quantized inputs, on Metal: this pass sends the device nothing.
-        // Its products there are of half-precision operands and weights, and a rounding
-        // before a quantizer is another code: the tiny NVFP4 model was 1.9 of 3.9 from the
-        // CPU on an M3 Ultra with them. `OXINFER_METAL_NVFP4_PRODUCTS=1` sends them.
-        let _cpu = crate::gpu::cpu_scope(
-            self.layers.first().is_some_and(|l| l.act_scale.is_some())
-                && crate::gpu::active().is_some_and(|b| b.name() == "metal")
-                && !std::env::var("OXINFER_METAL_NVFP4_PRODUCTS").is_ok_and(|v| v == "1"),
-        );
+        // MLPs that read quantized inputs, on Metal ([`QuantizedProducts`]): float32 products
+        // (`gpu::exact`) or none where asked, else the device's half-precision ones.
+        let products = self.metal_quantized_products();
+        let _cpu = crate::gpu::cpu_scope(products == Some(QuantizedProducts::Cpu));
+        let _exact = crate::gpu::exact_scope(products == Some(QuantizedProducts::Float32));
         if t > 1 {
             let _ = self.gpu_plan();
         }
