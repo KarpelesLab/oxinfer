@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::metal::MetalBackend;
-use crate::metal::mistral5::{Arena, Builder, Engine, Op, RMAX, Step, Tb, pass_ran};
+use crate::metal::mistral5::{Arena, Builder, Engine, GDP_MAX, GdpDims, Op, Pass, RMAX, Step, Tb, Wrap, pass_ran};
 
 /// What a model keeps of its steps on the device: built at the first step.
 #[derive(Default)]
@@ -42,7 +42,81 @@ enum Island {
     Capture { l: usize, x: Tb },
 }
 
+/// A session's recurrent blocks as the device reads and writes them: the convolution inputs
+/// and the states of each block where the session has them, wrapped at the session's first
+/// step on the device and for as long as they stay where they are. A copy of a session
+/// starts without them (its blocks are other memory).
+#[derive(Default)]
+pub(super) struct SessBufs(Option<Held>);
+
+struct Held {
+    be: &'static MetalBackend,
+    /// Per recurrent block: the addresses of its convolution inputs and state, and their
+    /// buffers.
+    blocks: Vec<(usize, usize, Wrap, Wrap)>,
+}
+
+// SAFETY: the buffers are Metal objects used under the session's `&mut` and released once.
+unsafe impl Send for Held {}
+unsafe impl Sync for Held {}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let ws: Vec<Wrap> = self.blocks.iter().flat_map(|b| [b.2, b.3]).collect();
+        crate::metal::mistral5::unwrap(self.be, &ws);
+    }
+}
+
+impl Clone for SessBufs {
+    fn clone(&self) -> Self {
+        SessBufs(None)
+    }
+}
+
+impl SessBufs {
+    /// The buffers of `blocks`' recurrent ones, in block order: those held if the blocks are
+    /// where they were, else wrapped anew. None where the device does not take them.
+    fn of(&mut self, be: &'static MetalBackend, blocks: &mut [BlockState]) -> Option<Vec<(Wrap, Wrap)>> {
+        let at: Vec<(usize, usize, usize, usize)> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                BlockState::Gdp { conv, state } => Some((conv.as_ptr() as usize, conv.len() * 4, state.as_ptr() as usize, state.len() * 4)),
+                _ => None,
+            })
+            .collect();
+        let held = self
+            .0
+            .as_ref()
+            .is_some_and(|h| h.blocks.len() == at.len() && h.blocks.iter().zip(&at).all(|(b, a)| (b.0, b.1) == (a.0, a.2)));
+        if !held {
+            self.0 = None;
+            let mut h = Held { be, blocks: Vec::new() };
+            for &(c, cl, s, sl) in &at {
+                // (No inputs kept by a convolution of one tap: its page all the same.)
+                let cw = crate::metal::mistral5::wrap(be, c as *const u8, cl.max(4))?;
+                let Some(sw) = crate::metal::mistral5::wrap(be, s as *const u8, sl) else {
+                    crate::metal::mistral5::unwrap(be, &[cw]);
+                    return None;
+                };
+                h.blocks.push((c, s, cw, sw));
+            }
+            let ws: Vec<Wrap> = h.blocks.iter().flat_map(|b| [b.2, b.3]).collect();
+            crate::metal::mistral5::resident(be, &ws, true);
+            self.0 = Some(h);
+        }
+        Some(self.0.as_ref()?.blocks.iter().map(|b| (b.2, b.3)).collect())
+    }
+}
+
 pub(super) struct Plan {
+    be: &'static MetalBackend,
+    /// The recurrent blocks' projections (queries, keys, values, gate, decay, strengths) where
+    /// the recurrences are the device's: a block's own rows of the arena, which a recorded
+    /// pass reads after it and going back inside one fills again. Empty: the host's.
+    gdp: Vec<[Tb; 6]>,
+    /// The recurrences alone, every block's beside the others: going back inside a recorded
+    /// pass ([`Mistral5Model::dev_replay`]).
+    replay: std::ops::Range<usize>,
     eng: Engine,
     isl: Vec<Island>,
     /// The streams a pass starts from, and its final hidden states.
@@ -67,6 +141,13 @@ fn backend() -> Option<&'static MetalBackend> {
 fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("OXINFER_MISTRAL5_DEVICE_STEPS").is_ok_and(|v| matches!(v.trim(), "0" | "products")))
+}
+
+/// Whether the recurrences are the device's where its kernel takes the block's sizes
+/// (`OXINFER_MISTRAL5_DEVICE_GDP=0`: the host's, between two command buffers).
+fn gdp_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_GDP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether a release's routed experts, read in place, are the device's where they can be
@@ -150,10 +231,36 @@ impl Plan {
         // The experts on the device: a release's, read in place, in memory and kept there.
         let on_device =
             experts_asked() && m.lockable() && b.keeps_resident() && mc.latent.is_multiple_of(32) && mc.hidden.is_multiple_of(32);
+        if std::env::var_os("OXINFER_DEBUG").is_some() {
+            let spans: Vec<_> = m
+                .layers
+                .iter()
+                .filter_map(|l| match &l.ffn {
+                    Ffn::Moe(me, ..) => Some(me.span.map(|s| s.1 >> 20)),
+                    _ => None,
+                })
+                .collect();
+            eprintln!(
+                "[mistral 5 metal steps: experts asked {}, streamed {}, fits memory {}, residency sets {}, MiB a mixture's experts span {spans:?}]",
+                experts_asked(),
+                m.stream.is_some(),
+                m.fits_memory,
+                b.keeps_resident()
+            );
+        }
         let mut e = Emit {
             steps: Vec::new(),
             isl: Vec::new(),
         };
+        // The recurrences on the device: a head's values a thread each, within the kernel's
+        // arrays.
+        let gdp_dev = gdp_asked()
+            && (1..=GDP_MAX.0).contains(&g.qk_dim)
+            && (1..=GDP_MAX.1).contains(&g.v_dim)
+            && (1..=GDP_MAX.2).contains(&g.householder)
+            && (1..=8).contains(&g.kernel);
+        let mut gdp: Vec<[Tb; 6]> = Vec::new();
+        let mut dims: Vec<GdpDims> = Vec::new();
         let mut cur = 0;
         let mut experts = true;
         let nb = m.layers.len();
@@ -207,6 +314,8 @@ impl Plan {
                         (&gd.decay, g.heads),
                         (&gd.beta, g.heads * g.householder),
                     ];
+                    // (The device's recurrence: the block's own rows, see `Plan::gdp`.)
+                    let gp = if gdp_dev { ms.map(|(_, n)| b.buf(n)) } else { gp };
                     for (i, (lin, n)) in ms.into_iter().enumerate() {
                         let op = Op::Mv {
                             m: b.mat(lin, n, h)?,
@@ -218,8 +327,33 @@ impl Plan {
                     if let Some(op) = down {
                         e.beside(op);
                     }
-                    let id = e.island(Island::Gdp { l, p: gp, z });
-                    e.then(Op::Host(id));
+                    if gdp_dev {
+                        let d = GdpDims {
+                            nh: g.heads,
+                            r: g.householder,
+                            dk: g.qk_dim,
+                            dv: g.v_dim,
+                            kn: g.kernel,
+                            update_major: c.update_major,
+                            decay_min: g.decay_min,
+                            eps,
+                            conv_w: b.consts(&gd.conv_w),
+                            a: b.consts(&gd.a),
+                            dt_bias: b.consts(&gd.dt_bias),
+                            norm: b.consts(&gd.norm),
+                        };
+                        e.then(Op::Gdp {
+                            ord: gdp.len(),
+                            p: gp,
+                            z,
+                            d,
+                        });
+                        gdp.push(gp);
+                        dims.push(d);
+                    } else {
+                        let id = e.island(Island::Gdp { l, p: gp, z });
+                        e.then(Op::Host(id));
+                    }
                 }
                 Mixer::Attn(a) => {
                     e.then(Op::Mv {
@@ -459,7 +593,15 @@ impl Plan {
             y: logits,
         });
         let head = body.end..e.steps.len();
+        // (A replay's outputs are read by nothing: each block's go where its gate was read.)
+        for (ord, (&p, &d)) in gdp.iter().zip(&dims).enumerate() {
+            e.beside(Op::Gdp { ord, p, z: p[3], d });
+        }
+        let replay = head.end..e.steps.len();
         Some(Plan {
+            be,
+            gdp,
+            replay,
             eng: b.finish(e.steps)?,
             isl: e.isl,
             x0: x[0],
@@ -545,7 +687,27 @@ impl Mistral5Model<'_> {
         ];
         let (aq, akv) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
         let nf = layers.len();
-        let _p = prof::phase(15, "steps on the device (with the host's recurrences and attention)");
+        let _p = prof::phase(15, "steps on the device (with the host's part between its command buffers)");
+        // The sessions' recurrent blocks as the device takes them, and what a recorded pass
+        // keeps of them from before it.
+        let mut states: Vec<Vec<(Wrap, Wrap)>> = Vec::new();
+        if !plan.gdp.is_empty() {
+            for s in sess.iter_mut() {
+                let s: &mut Mistral5Session = s;
+                states.push(s.dev.of(plan.be, &mut s.blocks)?);
+            }
+            if let Some(r) = rec.as_deref_mut() {
+                r.gdp.extend(sess[0].blocks.iter().filter_map(|b| match b {
+                    BlockState::Gdp { conv, state } => Some(GdpRecord {
+                        s0: state.to_vec(),
+                        conv0: conv.to_vec(),
+                        ..Default::default()
+                    }),
+                    _ => None,
+                }));
+            }
+        }
+        let recording = rec.is_some() && !plan.gdp.is_empty();
         // The rows a call of the host's kernels takes: a short pass's tokens, or the sessions
         // of a step by halves beyond the 7 rows their step kernels were written for.
         let per = if seq || rows <= 7 { rows } else { rows.div_ceil(2) };
@@ -553,6 +715,7 @@ impl Mistral5Model<'_> {
         // would be sent to the device from: the bits of a one-token step.)
         let mut on_host = |id: u32, a: &Arena| match &plan.isl[id as usize] {
             Island::Gdp { l, p, z } => {
+                let _p = prof::phase(16, "steps on the device: the host's recurrences");
                 let Mixer::Gdp(gd) = &self.layers[*l].mixer else { unreachable!() };
                 let v: Vec<Vec<f32>> = p.iter().zip(sizes).map(|(tb, n)| a.get(*tb, rows, n)).collect();
                 let mut r = rec.as_deref_mut().map(|r| {
@@ -575,6 +738,7 @@ impl Mistral5Model<'_> {
                 a.put(*z, sizes[3], &zz);
             }
             Island::Attn { l, xa, q, k, v, att } => {
+                let _p = prof::phase(17, "steps on the device: the host's indexers and attention");
                 let Mixer::Attn(at) = &self.layers[*l].mixer else { unreachable!() };
                 let (xa, q, k, v) = (a.get(*xa, rows, h), a.get(*q, rows, aq), a.get(*k, rows, akv), a.get(*v, rows, akv));
                 let mut out = Vec::with_capacity(rows * aq);
@@ -629,16 +793,99 @@ impl Mistral5Model<'_> {
         };
         let mut host = |id: u32, a: &Arena| crate::gpu::on_cpu(|| on_host(id, a));
         let wants = |id: u32| matches!(&plan.isl[id as usize], Island::Capture { l, .. } if layers.contains(l));
-        let mut out = plan.eng.run(
-            plan.body.clone(),
+        let pass = Pass {
             rows,
+            seq,
+            states: &states,
+        };
+        let (mut out, kept) = plan.eng.run(
+            plan.body.clone(),
+            &pass,
             |a| a.put(plan.x0, ns * h, &x[..rows * ns * h]),
             &mut host,
             &wants,
-            |a| a.get(plan.out, rows, h),
+            |a| {
+                // A recorded pass: each recurrent block's inputs of the convolution (`q | k |
+                // v` a token), decays and strengths, from the block's rows.
+                let kept: Vec<[Vec<f32>; 3]> = match recording {
+                    true => plan
+                        .gdp
+                        .iter()
+                        .map(|p| {
+                            let (q, k, v) = (
+                                a.get(p[0], rows, sizes[0]),
+                                a.get(p[1], rows, sizes[1]),
+                                a.get(p[2], rows, sizes[2]),
+                            );
+                            let raw = (0..rows)
+                                .flat_map(|i| {
+                                    let part = |v: &[f32], n: usize| v[i * n..(i + 1) * n].to_vec();
+                                    [part(&q, sizes[0]), part(&k, sizes[1]), part(&v, sizes[2])].concat()
+                                })
+                                .collect();
+                            [raw, a.get(p[4], rows, sizes[4]), a.get(p[5], rows, sizes[5])]
+                        })
+                        .collect(),
+                    false => Vec::new(),
+                };
+                (a.get(plan.out, rows, h), kept)
+            },
         );
+        if let Some(r) = rec {
+            for (g, [raw, decay, beta]) in r.gdp.iter_mut().zip(kept) {
+                (g.raw, g.decay, g.beta) = (raw, decay, beta);
+            }
+        }
         pass_ran(&mut out);
         Some(out)
+    }
+
+    /// Going back inside a recorded pass whose recurrences the device computed: the first `n`
+    /// tokens of `recs` (a record a recurrent block) again, on the session's convolution
+    /// inputs and states, which the caller has put back as they were before the pass. The
+    /// device's own arithmetic in the same order: the states of those tokens' steps, bit for
+    /// bit. False (nothing done) where the device does not take it.
+    pub(super) fn dev_replay(&self, sess: &mut Mistral5Session, recs: &[GdpRecord], n: usize) -> bool {
+        let Some(plan) = self.dev_plan() else { return false };
+        if plan.gdp.is_empty() || plan.gdp.len() != recs.len() {
+            return false;
+        }
+        let Some(st) = sess.dev.of(plan.be, &mut sess.blocks) else {
+            return false;
+        };
+        let states = [st];
+        let g = &self.cfg.gdp;
+        let (nh, r) = (g.heads, g.householder);
+        let (nq, nk, ch, inner) = (nh * g.qk_dim, nh * r * g.qk_dim, g.channels(), g.inner());
+        let _p = prof::phase(15, "steps on the device (with the host's part between its command buffers)");
+        for t0 in (0..n).step_by(RMAX) {
+            let rows = (n - t0).min(RMAX);
+            let pass = Pass {
+                rows,
+                seq: true,
+                states: &states,
+            };
+            plan.eng.run(
+                plan.replay.clone(),
+                &pass,
+                |a| {
+                    for (p, rec) in plan.gdp.iter().zip(recs) {
+                        let raw = &rec.raw[t0 * ch..(t0 + rows) * ch];
+                        let part = |from: usize, to: usize| -> Vec<f32> { raw.chunks(ch).flat_map(|row| row[from..to].to_vec()).collect() };
+                        a.put(p[0], nq, &part(0, nq));
+                        a.put(p[1], nk, &part(nq, nq + nk));
+                        a.put(p[2], ch - nq - nk, &part(nq + nk, ch));
+                        a.put(p[3], inner, &vec![0f32; rows * inner]);
+                        a.put(p[4], nh, &rec.decay[t0 * nh..(t0 + rows) * nh]);
+                        a.put(p[5], nh * r, &rec.beta[t0 * nh * r..(t0 + rows) * nh * r]);
+                    }
+                },
+                &mut |_, _| {},
+                &|_| false,
+                |_| (),
+            );
+        }
+        true
     }
 
     /// The logits of `t` hidden rows on the device, each row's its own (the output matrix on
@@ -649,9 +896,14 @@ impl Mistral5Model<'_> {
         if t == 0 || t > RMAX {
             return None;
         }
+        let pass = Pass {
+            rows: t,
+            seq: false,
+            states: &[],
+        };
         let mut out = plan.eng.run(
             plan.head.clone(),
-            t,
+            &pass,
             |a| a.put(plan.hid, h, &hidden[..t * h]),
             &mut |_, _| {},
             &|_| false,

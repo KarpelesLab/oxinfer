@@ -60,6 +60,14 @@ pub fn phase(slot: usize, name: &'static str) -> PhaseTimer {
     PhaseTimer(slot, Instant::now())
 }
 
+/// Adds `secs` to phase `slot` (named `name` in the report) as one call: a time measured
+/// elsewhere (a device's own time for a command buffer).
+pub fn phase_add(slot: usize, name: &'static str, secs: f64) {
+    PHASE_NAMES[slot].get_or_init(|| name);
+    PHASE_NANOS[slot].fetch_add((secs * 1e9) as u64, Ordering::Relaxed);
+    PHASE_CALLS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
 impl Drop for PhaseTimer {
     #[inline]
     fn drop(&mut self) {

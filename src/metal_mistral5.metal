@@ -201,3 +201,113 @@ kernel void m5_xsum(device const float* o [[buffer(0)]], device const uint* sel 
     float r = 1.0f / precise::sqrt(ss / float(p.l) + p.eps);
     for (uint i = lane; i < p.l; i += 32) yr[i] = yr[i] * (r * norm[i]);
 }
+
+// ---- A recurrent block between its projections and its output matrix, for `t` consecutive
+// tokens of one session (rows `row0 ..` of the buffers): the causal depthwise convolution over
+// q | k | v and SiLU, the recurrence (the state decayed, then `r` updates
+// s += (v_j - s . k_j) beta_j k_j on unit keys, read with the unit query times dk^-0.5), the
+// gate (y silu(gate)) and the RMS norm over a head's values.
+//
+// A threadgroup a head, of `dv` threads: thread p owns row p of the head's state (dv x dk) and
+// the head's channels p, p + dv, ... of the convolution (it alone reads and writes their
+// history, kept as the host keeps it: the last `kn - 1` inputs, oldest first). The head's
+// convolved q, k and v and its gated values go through threadgroup memory. `A` is the arena
+// (offsets and row strides in floats), `C` the constants: the convolution's kernels
+// [kn][channels], the heads' -exp(A_log) and step biases, the norm's weights.
+#define M5_MAXDK 256
+#define M5_MAXDV 128
+#define M5_MAXR 4
+struct M5Gdp {
+    uint nh; uint r; uint dk; uint dv;
+    uint kn; uint ch; uint t; uint row0;
+    uint oq; uint ok; uint ov; uint og; uint od; uint ob; uint oz;
+    uint sq; uint sk; uint sv; uint sg; uint sd; uint sb; uint sz;
+    uint cw; uint ca; uint cb; uint cn;
+    uint update_major; uint has_min; float decay_min; float eps; float qs; uint _p0;
+};
+kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffer(1)]], device float* A [[buffer(2)]],
+                   device const float* C [[buffer(3)]], constant M5Gdp& p [[buffer(4)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float gq[M5_MAXDK];
+    threadgroup float gk[M5_MAXR * M5_MAXDK];
+    threadgroup float gv[M5_MAXR * M5_MAXDV];
+    threadgroup float gy[M5_MAXDV];
+    const uint hh = tg.x, dk = p.dk, dv = p.dv, r = p.r, kn = p.kn, ch = p.ch;
+    const uint nq = p.nh * dk, nk = p.nh * r * dk;
+    const uint per = dk + r * (dk + dv);
+    float s[M5_MAXDK];
+    device float* st = state + ((ulong)hh * dv + tid) * dk;
+    for (uint i = 0; i < dk; i++) s[i] = st[i];
+    for (uint ti = 0; ti < p.t; ti++) {
+        const ulong row = p.row0 + ti;
+        device const float* q = A + p.oq + row * p.sq;
+        device const float* k = A + p.ok + row * p.sk;
+        device const float* v = A + p.ov + row * p.sv;
+        // The convolution of this thread's channels, and their history moved on.
+        for (uint n = tid; n < per; n += dv) {
+            uint c;
+            float raw;
+            threadgroup float* dst;
+            if (n < dk) {
+                c = hh * dk + n;
+                raw = q[c];
+                dst = gq + n;
+            } else if (n < dk + r * dk) {
+                uint m = n - dk, j = m / dk;
+                uint u = p.update_major != 0 ? j * p.nh + hh : hh * r + j;
+                uint cc = u * dk + m % dk;
+                c = nq + cc;
+                raw = k[cc];
+                dst = gk + m;
+            } else {
+                uint m = n - dk - r * dk, j = m / dv;
+                uint u = p.update_major != 0 ? j * p.nh + hh : hh * r + j;
+                uint cc = u * dv + m % dv;
+                c = nq + nk + cc;
+                raw = v[cc];
+                dst = gv + m;
+            }
+            float o = 0.f;
+            for (uint j = 0; j + 1 < kn; j++) o += C[p.cw + j * ch + c] * hist[(ulong)j * ch + c];
+            o += C[p.cw + (kn - 1) * ch + c] * raw;
+            *dst = o / (1.0f + precise::exp(-o));
+            for (uint j = 0; j + 2 < kn; j++) hist[(ulong)j * ch + c] = hist[(ulong)(j + 1) * ch + c];
+            if (kn > 1) hist[(ulong)(kn - 2) * ch + c] = raw;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The recurrence on this thread's row of the state.
+        float x = A[p.od + row * p.sd + hh] + C[p.cb + hh];
+        float lg = C[p.ca + hh] * (x > 20.f ? x : precise::log(1.0f + precise::exp(x)));
+        if (p.has_min != 0) lg = max(lg, p.decay_min);
+        const float eg = precise::exp(lg);
+        for (uint j = 0; j < r; j++) {
+            threadgroup float* kj = gk + j * dk;
+            uint u = p.update_major != 0 ? j * p.nh + hh : hh * r + j;
+            float kk = 0.f;
+            for (uint i = 0; i < dk; i++) kk += kj[i] * kj[i];
+            const float inv = 1.0f / precise::sqrt(kk + 1e-6f);
+            const float b = 1.0f / (1.0f + precise::exp(-A[p.ob + row * p.sb + u]));
+            if (j == 0)
+                for (uint i = 0; i < dk; i++) s[i] = s[i] * eg;
+            float d = 0.f;
+            for (uint i = 0; i < dk; i++) d += s[i] * (kj[i] * inv);
+            d = (gv[j * dv + tid] - d) * b;
+            for (uint i = 0; i < dk; i++) s[i] += d * (kj[i] * inv);
+        }
+        float qq = 0.f;
+        for (uint i = 0; i < dk; i++) qq += gq[i] * gq[i];
+        const float qi = p.qs / precise::sqrt(qq + 1e-6f);
+        float y = 0.f;
+        for (uint i = 0; i < dk; i++) y += s[i] * (gq[i] * qi);
+        const float g = A[p.og + row * p.sg + hh * dv + tid];
+        gy[tid] = y * (g / (1.0f + precise::exp(-g)));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float ss = 0.f;
+        for (uint i = 0; i < dv; i++) ss += gy[i] * gy[i];
+        const float rs = 1.0f / precise::sqrt(ss / float(dv) + p.eps);
+        A[p.oz + row * p.sz + hh * dv + tid] = gy[tid] * rs * C[p.cn + hh * dv + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < dk; i++) st[i] = s[i];
+}

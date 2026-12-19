@@ -18,7 +18,7 @@
 //! `decode_mvk_matches_single_token`), and the kernels of this family take a row per
 //! threadgroup or per grid row. So a row of a pass has the bits of its own one-token step.
 
-use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_then};
+use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_spin};
 use super::{Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::model::Lin;
 
@@ -28,7 +28,16 @@ const SRC: &str = include_str!("metal_mistral5.metal");
 /// matvecs).
 pub(crate) const RMAX: usize = 8;
 
-const NAMES: [&str; 7] = ["m5_read", "m5_write", "m5_act", "m5_router", "m5_route", "m5_xp", "m5_xsum"];
+const NAMES: [&str; 8] = [
+    "m5_read",
+    "m5_write",
+    "m5_act",
+    "m5_router",
+    "m5_route",
+    "m5_xp",
+    "m5_xsum",
+    "m5_gdp",
+];
 const P_READ: usize = 0;
 const P_WRITE: usize = 1;
 const P_ACT: usize = 2;
@@ -36,6 +45,40 @@ const P_ROUTER: usize = 3;
 const P_ROUTE: usize = 4;
 const P_XP: usize = 5;
 const P_XSUM: usize = 6;
+const P_GDP: usize = 7;
+
+/// What the recurrence's kernel takes at most (`M5_MAXDK`, `M5_MAXDV`, `M5_MAXR`): the key
+/// and value widths of a head (a threadgroup has a thread a value) and the updates a token.
+pub(crate) const GDP_MAX: (usize, usize, usize) = (256, 128, 4);
+
+/// A recurrent block's sizes and constants for [`Op::Gdp`].
+#[derive(Clone, Copy)]
+pub(crate) struct GdpDims {
+    pub(crate) nh: usize,
+    pub(crate) r: usize,
+    pub(crate) dk: usize,
+    pub(crate) dv: usize,
+    pub(crate) kn: usize,
+    pub(crate) update_major: bool,
+    pub(crate) decay_min: Option<f32>,
+    pub(crate) eps: f32,
+    /// In the constants: the convolution's kernels, the heads' `-exp(A_log)` and step biases,
+    /// the norm's weights.
+    pub(crate) conv_w: usize,
+    pub(crate) a: usize,
+    pub(crate) dt_bias: usize,
+    pub(crate) norm: usize,
+}
+
+/// What a pass runs on: its rows, whether they are consecutive tokens of one session (else
+/// one token of each of as many sessions), and each session's recurrent blocks' convolution
+/// inputs and states as the device reads and writes them (`[session][recurrent block]`,
+/// [`wrap`]; empty where no [`Op::Gdp`] runs).
+pub(crate) struct Pass<'a> {
+    pub(crate) rows: usize,
+    pub(crate) seq: bool,
+    pub(crate) states: &'a [Vec<(Wrap, Wrap)>],
+}
 
 /// An activation buffer of the arena: [`RMAX`] rows of `n` floats (a multiple of 64), row `j`
 /// at byte `at + 4 n j`.
@@ -144,6 +187,15 @@ pub(crate) enum Op {
         k: usize,
         eps: f32,
     },
+    /// Recurrent block `ord` (among the recurrent ones) from its six projections `p` (queries,
+    /// keys, values, gate, decay, strengths) to the input `z` of its output matrix, on the
+    /// sessions' convolution inputs and states ([`Pass::states`]), which it moves on.
+    Gdp {
+        ord: usize,
+        p: [Tb; 6],
+        z: Tb,
+        d: GdpDims,
+    },
     /// The host computes island `id` from the arena, once what was encoded before it has run.
     Host(u32),
     /// The host computes island `id` while the device runs the operations up to the next
@@ -172,6 +224,25 @@ fn release(be: &MetalBackend, id: Id) {
         let void: MsgVoid = be.o.msg_send();
         unsafe { void(id, be.sels.release) };
     }
+}
+
+/// How long a pass watches a command buffer before it sleeps until it completes
+/// ([`run_concurrent_spin`]; `OXINFER_MISTRAL5_SPIN_US`, 0: sleeps at once).
+fn spin() -> std::time::Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("OXINFER_MISTRAL5_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }))
+}
+
+/// Experiments: no barrier between a command buffer's operations (wrong results; what the
+/// stages cost).
+fn no_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OXINFER_MISTRAL5_NO_BARRIERS").is_some())
 }
 
 /// The pipelines of `SRC`, in [`NAMES`] order.
@@ -329,6 +400,35 @@ impl Drop for Builder {
     }
 }
 
+/// Host memory of a session (page-aligned, alive and unmoved until [`unwrap`]) for the device
+/// to read and write in place.
+pub(crate) fn wrap(be: &MetalBackend, ptr: *const u8, len: usize) -> Option<Wrap> {
+    let (id, off) = be.wrap_raw(ptr, len)?;
+    if Fns::new(be).contents(id) as usize + off != ptr as usize {
+        release(be, id);
+        return None;
+    }
+    Some((id, off))
+}
+
+/// The buffers of [`wrap`] kept resident where the queue has a residency set (or no longer),
+/// as one change of the set.
+pub(crate) fn resident(be: &MetalBackend, ws: &[Wrap], keep: bool) {
+    if let Some(r) = &be.residency
+        && !ws.is_empty()
+    {
+        r.update(&ws.iter().map(|w| w.0).collect::<Vec<_>>(), keep);
+    }
+}
+
+/// Gives back the buffers of [`wrap`].
+pub(crate) fn unwrap(be: &MetalBackend, ws: &[Wrap]) {
+    resident(be, ws, false);
+    for w in ws {
+        release(be, w.0);
+    }
+}
+
 /// The steps of a model on the device.
 pub(crate) struct Engine {
     be: &'static MetalBackend,
@@ -404,12 +504,13 @@ impl Engine {
     pub(crate) fn run<R>(
         &self,
         range: std::ops::Range<usize>,
-        rows: usize,
+        pass: &Pass,
         before: impl FnOnce(&Arena),
         host: &mut dyn FnMut(u32, &Arena),
         wants: &dyn Fn(u32) -> bool,
         after: impl FnOnce(&Arena) -> R,
     ) -> R {
+        let rows = pass.rows;
         assert!((1..=RMAX).contains(&rows));
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let arena = Arena {
@@ -462,14 +563,16 @@ impl Engine {
                     }
                     true
                 } else {
-                    // (The island once, beside the first attempt.)
-                    self.segment(seg, rows, island.as_mut().map(|f| f as &mut dyn FnMut())) || self.segment(seg, rows, None)
+                    // (The island once, beside the first attempt. A recurrence moves its
+                    // states on where they are: what ran of it cannot run again.)
+                    let again = !seg.iter().any(|s| matches!(s.op, Op::Gdp { .. }));
+                    self.segment(seg, pass, island.as_mut().map(|f| f as &mut dyn FnMut())) || (again && self.segment(seg, pass, None))
                 }
             };
             if !ok {
                 crate::gpu::pass_lost(
-                    "a part of a Mistral 5 step failed a second time when run again (the recurrent states and the caches hold \
-                     the part of the step before it)",
+                    "a part of a Mistral 5 step failed (a second time when run again, where it could be: the recurrent states \
+                     and the caches hold the part of the step before it)",
                 );
             }
             i = end;
@@ -479,8 +582,9 @@ impl Engine {
 
     /// One command buffer of `seg` on `rows` rows, `island` run on the host once it is
     /// committed: whether it completed.
-    fn segment(&self, seg: &[Step], rows: usize, mut island: Option<&mut dyn FnMut()>) -> bool {
-        run_concurrent_then(
+    fn segment(&self, seg: &[Step], pass: &Pass, mut island: Option<&mut dyn FnMut()>) -> bool {
+        let _p = crate::prof::phase(18, "steps on the device: command buffers (encoded, run and waited for)");
+        let (ok, gpu) = run_concurrent_spin(
             self.be,
             &self.f,
             &[std::ops::Range { start: 0, end: 1 }],
@@ -490,11 +594,11 @@ impl Engine {
                     if matches!(s.op, Op::Cut(_) | Op::Join) {
                         continue;
                     }
-                    if !first && !s.beside {
+                    if !first && !s.beside && !no_barriers() {
                         e.barrier();
                     }
                     first = false;
-                    self.encode(e, &s.op, rows);
+                    self.encode(e, &s.op, pass);
                 }
             },
             |done| {
@@ -504,12 +608,15 @@ impl Engine {
                     f();
                 }
             },
-        )
-        .0
+            spin(),
+        );
+        crate::prof::phase_add(19, "steps on the device: the device's time in them", gpu);
+        ok
     }
 
-    fn encode(&self, e: &FastEnc, op: &Op, rows: usize) {
+    fn encode(&self, e: &FastEnc, op: &Op, pass: &Pass) {
         let a = self.arena;
+        let rows = pass.rows;
         match *op {
             Op::Read {
                 x,
@@ -751,6 +858,49 @@ impl Engine {
                 );
                 e.dispatch((1, rows), 32);
             }
+            Op::Gdp { ord, p, z, ref d } => {
+                #[repr(C)]
+                struct P {
+                    dims: [u32; 8],
+                    at: [u32; 7],
+                    stride: [u32; 7],
+                    consts: [u32; 4],
+                    update_major: u32,
+                    has_min: u32,
+                    decay_min: f32,
+                    eps: f32,
+                    qs: f32,
+                    _p: u32,
+                }
+                let ch = d.nh * (d.dk + d.r * (d.dk + d.dv));
+                let fl = |t: Tb| (t.at / 4) as u32;
+                e.pipe(self.pipes[P_GDP]);
+                e.buf(a, 0, 2);
+                e.buf(self.consts, 0, 3);
+                // One run of the session's tokens, or a token of each session.
+                let runs = if pass.seq { 1 } else { rows };
+                for i in 0..runs {
+                    let (conv, state) = pass.states[i][ord];
+                    e.buf(conv.0, conv.1, 0);
+                    e.buf(state.0, state.1, 1);
+                    e.bytes(
+                        &P {
+                            dims: [d.nh, d.r, d.dk, d.dv, d.kn, ch, if pass.seq { rows } else { 1 }, i].map(|v| v as u32),
+                            at: [fl(p[0]), fl(p[1]), fl(p[2]), fl(p[3]), fl(p[4]), fl(p[5]), fl(z)],
+                            stride: [p[0].n, p[1].n, p[2].n, p[3].n, p[4].n, p[5].n, z.n].map(|v| v as u32),
+                            consts: [d.conv_w, d.a, d.dt_bias, d.norm].map(|v| (v / 4) as u32),
+                            update_major: d.update_major as u32,
+                            has_min: d.decay_min.is_some() as u32,
+                            decay_min: d.decay_min.unwrap_or(0.0),
+                            eps: d.eps,
+                            qs: (d.dk as f32).powf(-0.5),
+                            _p: 0,
+                        },
+                        4,
+                    );
+                    e.dispatch((d.nh, 1), d.dv);
+                }
+            }
             Op::Host(_) | Op::Fork(_) | Op::Join | Op::Cut(_) => unreachable!("an island inside a command buffer"),
         }
     }
@@ -790,7 +940,11 @@ mod tests {
         let run = |from: usize, rows: usize| {
             eng.run(
                 0..eng.steps.len(),
-                rows,
+                &Pass {
+                    rows,
+                    seq: false,
+                    states: &[],
+                },
                 |a| {
                     for &(tb, n, v) in ins {
                         a.put(tb, n, &v[from * n..(from + rows) * n]);
@@ -1101,6 +1255,231 @@ mod tests {
                 crate::kernels::rmsnorm_f32w_inplace(o, &norm, 1e-5);
             }
             close(&got, &want, 1e-3, "experts");
+        }
+    }
+
+    /// One token of a recurrent block as the host computes it (`Mistral5Model::gdp_mix`).
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_ref(
+        d: &GdpDims,
+        cw: &[f32],
+        a: &[f32],
+        dt: &[f32],
+        norm: &[f32],
+        conv: &mut [f32],
+        state: &mut [f32],
+        p: [&[f32]; 6],
+    ) -> Vec<f32> {
+        let (nh, r, dk, dv, kn) = (d.nh, d.r, d.dk, d.dv, d.kn);
+        let (nq, nk) = (nh * dk, nh * r * dk);
+        let ch = nh * (dk + r * (dk + dv));
+        let raw: Vec<f32> = p[0].iter().chain(p[1]).chain(p[2]).copied().collect();
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        let mixed: Vec<f32> = (0..ch)
+            .map(|c| {
+                let mut o = 0f32;
+                for j in 0..kn {
+                    o += cw[j * ch + c] * if j + 1 < kn { conv[j * ch + c] } else { raw[c] };
+                }
+                silu(o)
+            })
+            .collect();
+        if kn > 1 {
+            conv.copy_within(ch.., 0);
+            let keep = conv.len();
+            conv[keep - ch..].copy_from_slice(&raw);
+        }
+        let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f32>();
+        let mut z = vec![0f32; nh * dv];
+        for hh in 0..nh {
+            let x = p[4][hh] + dt[hh];
+            let mut lg = a[hh] * if x > 20.0 { x } else { x.exp().ln_1p() };
+            if let Some(lo) = d.decay_min {
+                lg = lg.max(lo);
+            }
+            let eg = lg.exp();
+            let st = &mut state[hh * dv * dk..(hh + 1) * dv * dk];
+            for j in 0..r {
+                let u = if d.update_major { j * nh + hh } else { hh * r + j };
+                let kj = &mixed[nq + u * dk..nq + (u + 1) * dk];
+                let vj = &mixed[nq + nk + u * dv..nq + nk + (u + 1) * dv];
+                let inv = 1.0 / (dot(kj, kj) + 1e-6).sqrt();
+                let kn_: Vec<f32> = kj.iter().map(|x| x * inv).collect();
+                let b = 1.0 / (1.0 + (-p[5][u]).exp());
+                for (pi, s) in st.chunks_mut(dk).enumerate() {
+                    if j == 0 {
+                        s.iter_mut().for_each(|x| *x *= eg);
+                    }
+                    let dd = (vj[pi] - dot(s, &kn_)) * b;
+                    s.iter_mut().zip(&kn_).for_each(|(x, k)| *x += dd * k);
+                }
+            }
+            let qh = &mixed[hh * dk..(hh + 1) * dk];
+            let inv = (dk as f32).powf(-0.5) / (dot(qh, qh) + 1e-6).sqrt();
+            let qn: Vec<f32> = qh.iter().map(|x| x * inv).collect();
+            let row = &mut z[hh * dv..(hh + 1) * dv];
+            for (pi, s) in st.chunks(dk).enumerate() {
+                row[pi] = dot(s, &qn) * silu(p[3][hh * dv + pi]);
+            }
+            let rs = 1.0 / (dot(row, row) / dv as f32 + d.eps).sqrt();
+            for (x, w) in row.iter_mut().zip(&norm[hh * dv..]) {
+                *x = *x * rs * w;
+            }
+        }
+        z
+    }
+
+    /// The recurrence's kernel against the host's arithmetic; a pass of several tokens and a
+    /// step of several sessions are the tokens' own steps, bit for bit, states included.
+    #[test]
+    fn mistral5_recurrence_kernel_matches_the_host() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let be: &'static MetalBackend = Box::leak(Box::new(be));
+        let mut seed = 23u64;
+        let s = &mut seed;
+        let shapes = [
+            (3usize, 3usize, 128usize, 64usize, 4usize, false, None),
+            (2, 2, 32, 32, 4, true, Some(-0.5f32)),
+            (4, 1, 16, 8, 2, false, None),
+            (2, 3, 256, 128, 3, false, None),
+            (5, 4, 24, 40, 1, true, None),
+        ];
+        for (nh, r, dk, dv, kn, update_major, decay_min) in shapes {
+            let ch = nh * (dk + r * (dk + dv));
+            let sizes = [nh * dk, nh * r * dk, nh * r * dv, nh * dv, nh, nh * r];
+            let mut b = Builder::new(be).unwrap();
+            let p = sizes.map(|n| b.buf(n));
+            let z = b.buf(nh * dv);
+            let (cw, a, dt, norm) = (
+                rnd(kn * ch, 1.5, s),
+                rnd(nh, 1.0, s).iter().map(|x| -x.abs() - 0.01).collect::<Vec<_>>(),
+                rnd(nh, 2.0, s),
+                rnd(nh * dv, 2.0, s),
+            );
+            let d = GdpDims {
+                nh,
+                r,
+                dk,
+                dv,
+                kn,
+                update_major,
+                decay_min,
+                eps: 1e-5,
+                conv_w: b.consts(&cw),
+                a: b.consts(&a),
+                dt_bias: b.consts(&dt),
+                norm: b.consts(&norm),
+            };
+            let eng = b
+                .finish(vec![Step {
+                    op: Op::Gdp { ord: 0, p, z, d },
+                    beside: false,
+                }])
+                .unwrap();
+            // A session: its convolution inputs and state, as the host holds them.
+            let session = |s: &mut u64| {
+                let (mut conv, mut state) = (PageVec::<f32>::zeroed((kn - 1) * ch), PageVec::<f32>::zeroed(nh * dv * dk));
+                conv.iter_mut().for_each(|x| *x = lcg(s));
+                state.iter_mut().for_each(|x| *x = lcg(s) * 0.5);
+                (conv, state)
+            };
+            let wraps = |c: &PageVec<f32>, st: &PageVec<f32>| {
+                vec![(
+                    wrap(be, c.as_ptr() as *const u8, (c.len() * 4).max(4)).unwrap(),
+                    wrap(be, st.as_ptr() as *const u8, st.len() * 4).unwrap(),
+                )]
+            };
+            let nt = 6;
+            let toks: Vec<Vec<f32>> = sizes.iter().map(|&n| rnd(nt * n, 2.0, s)).collect();
+            // Runs tokens `from..to` of `toks` as one pass on a session.
+            let run = |st: &[Vec<(Wrap, Wrap)>], from: usize, to: usize, seq: bool| {
+                eng.run(
+                    0..1,
+                    &Pass {
+                        rows: to - from,
+                        seq,
+                        states: st,
+                    },
+                    |ar| {
+                        for (tb, (v, &n)) in p.iter().zip(toks.iter().zip(&sizes)) {
+                            ar.put(*tb, n, &v[from * n..to * n]);
+                        }
+                    },
+                    &mut |_, _| {},
+                    &|_| false,
+                    |ar| ar.get(z, to - from, nh * dv),
+                )
+            };
+            let (c0, s0) = session(s);
+            // Token by token, against the host's arithmetic.
+            let (c1, s1) = (c0.clone(), s0.clone());
+            let w1 = wraps(&c1, &s1);
+            let steps: Vec<f32> = (0..nt).flat_map(|i| run(std::slice::from_ref(&w1), i, i + 1, true)).collect();
+            let (mut cr, mut sr) = (c0.to_vec(), s0.to_vec());
+            let want: Vec<f32> = (0..nt)
+                .flat_map(|i| {
+                    let rows: Vec<&[f32]> = toks.iter().zip(&sizes).map(|(v, &n)| &v[i * n..(i + 1) * n]).collect();
+                    gdp_ref(
+                        &d,
+                        &cw,
+                        &a,
+                        &dt,
+                        &norm,
+                        &mut cr,
+                        &mut sr,
+                        [rows[0], rows[1], rows[2], rows[3], rows[4], rows[5]],
+                    )
+                })
+                .collect();
+            let what = format!("recurrence ({nh} heads, {r} updates, {dk} x {dv}, {kn} taps)");
+            close(&steps, &want, 2e-4, &what);
+            close(&s1, &sr, 2e-4, &format!("{what}: the states"));
+            if kn > 1 {
+                assert!(
+                    c1.iter().zip(&cr).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{what}: the convolution's inputs"
+                );
+            }
+            // Passes of several tokens: the steps' bits, outputs and states.
+            for cuts in [vec![0, nt], vec![0, 2, 5, nt], vec![0, 1, nt]] {
+                let (c2, s2) = (c0.clone(), s0.clone());
+                let w2 = wraps(&c2, &s2);
+                let got: Vec<f32> = cuts
+                    .windows(2)
+                    .flat_map(|w| run(std::slice::from_ref(&w2), w[0], w[1], true))
+                    .collect();
+                let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same(&got, &steps), "{what}: passes cut at {cuts:?} are not the steps' bits");
+                assert!(same(&s2, &s1) && same(&c2, &c1), "{what}: the states after passes cut at {cuts:?}");
+                unwrap(be, &[w2[0].0, w2[0].1]);
+            }
+            // A token of each of several sessions as one pass: each session's own step.
+            let ss: Vec<_> = (0..nt).map(|_| session(s)).collect();
+            let alone: Vec<(Vec<f32>, Vec<f32>)> = ss
+                .iter()
+                .enumerate()
+                .map(|(i, (c, st))| {
+                    let (c, st) = (c.clone(), st.clone());
+                    let w = wraps(&c, &st);
+                    let zz = run(std::slice::from_ref(&w), i, i + 1, true);
+                    unwrap(be, &[w[0].0, w[0].1]);
+                    (zz, st.to_vec())
+                })
+                .collect();
+            let ws: Vec<Vec<(Wrap, Wrap)>> = ss.iter().map(|(c, st)| wraps(c, st)).collect();
+            let together = run(&ws, 0, nt, false);
+            for (i, (zz, st)) in alone.iter().enumerate() {
+                let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same(&together[i * nh * dv..(i + 1) * nh * dv], zz),
+                    "{what}: session {i} of a step of {nt}"
+                );
+                assert!(same(&ss[i].1, st), "{what}: session {i}'s state after a step of {nt}");
+            }
+            for w in ws {
+                unwrap(be, &[w[0].0, w[0].1]);
+            }
+            unwrap(be, &[w1[0].0, w1[0].1]);
         }
     }
 }

@@ -878,6 +878,10 @@ enum BlockState {
 
 #[derive(Clone)]
 pub struct Mistral5Session {
+    /// The recurrent blocks as a Metal device reads and writes them (`mistral5_gpu.rs`).
+    /// (Before `blocks`: given back before the memory they are over.)
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    dev: dev::SessBufs,
     blocks: Vec<BlockState>,
     pub pos: usize,
     /// Runtime interventions ([`crate::intervene`]).
@@ -2016,6 +2020,8 @@ impl<'a> Mistral5Model<'a> {
     pub fn new_session(&self) -> Mistral5Session {
         let c = &self.cfg;
         Mistral5Session {
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            dev: Default::default(),
             blocks: self
                 .layers
                 .iter()
@@ -2536,6 +2542,10 @@ impl<'a> Mistral5Model<'a> {
         let g = &self.cfg.gdp;
         let (ch, nh, r) = (g.channels(), g.heads, g.householder);
         let n = len - rec.pos;
+        // A pass whose recurrences a Metal device computed kept no convolved inputs: the device
+        // replays it (its own arithmetic, so that the states are those of the kept tokens'
+        // steps), from the convolution inputs and the states before the pass.
+        let on_device = n > 0 && rec.gdp.first().is_some_and(|g| g.mixed.len() != g.raw.len());
         let mut records = rec.gdp.iter_mut();
         for (layer, st) in self.layers.iter().zip(&mut sess.blocks) {
             match (&layer.mixer, st) {
@@ -2546,6 +2556,10 @@ impl<'a> Mistral5Model<'a> {
                     gr.mixed.truncate(n * ch);
                     gr.decay.truncate(n * nh);
                     gr.beta.truncate(n * nh * r);
+                    if on_device {
+                        conv.copy_from_slice(&gr.conv0);
+                        continue;
+                    }
                     // The convolution's inputs: the last `kernel - 1` rows of what it had read.
                     let keep = conv.len();
                     let all: Vec<f32> = gr.conv0.iter().chain(&gr.raw).copied().collect();
@@ -2556,6 +2570,32 @@ impl<'a> Mistral5Model<'a> {
                 }
                 (_, BlockState::Attn(cache)) => cache.truncate(len),
                 _ => unreachable!("session of another model"),
+            }
+        }
+        if on_device {
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            let done = self.dev_replay(sess, &rec.gdp, n);
+            #[cfg(not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
+            let done = false;
+            if !done {
+                // (The device is no longer there: the host's arithmetic over the same inputs,
+                // a rounding away from the steps the device ran.)
+                let mut records = rec.gdp.iter();
+                for (layer, st) in self.layers.iter().zip(&mut sess.blocks) {
+                    if let (Mixer::Gdp(m), BlockState::Gdp { conv, state }) = (&layer.mixer, st) {
+                        let gr = records.next().expect("a record per recurrent block");
+                        let (nq, nk) = (nh * g.qk_dim, nh * r * g.qk_dim);
+                        let rows = |a: usize, b: usize| -> Vec<f32> { gr.raw.chunks(ch).flat_map(|row| row[a..b].to_vec()).collect() };
+                        let zero = vec![0f32; n * g.inner()];
+                        let mut seqs = [GdpSeq { n, conv, state, rec: None }];
+                        self.gdp_mix(
+                            m,
+                            [&rows(0, nq), &rows(nq, nq + nk), &rows(nq + nk, ch), &zero, &gr.decay, &gr.beta],
+                            n,
+                            &mut seqs,
+                        );
+                    }
+                }
             }
         }
         if let Some(ms) = &mut sess.mtp {
