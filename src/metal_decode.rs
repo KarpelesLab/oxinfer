@@ -1636,6 +1636,9 @@ pub(crate) enum MvMode {
     SiluMul = 8,
     /// `relu(Wx)^2` (Nemotron-H; the expert pair kernels: of the first matrix).
     Relu2 = 9,
+    /// Mistral 5's clamped squared ReLU, `(l tanh(relu(Wx) / l))^2`, the clamp `l` at the gate
+    /// buffer (one for every token).
+    SqTanhClamp = 10,
 }
 
 impl MetalBackend {
@@ -11733,6 +11736,7 @@ mod tests {
                             MvMode::SiluPair,
                             MvMode::GeluPair,
                             MvMode::AddGated,
+                            MvMode::SqTanhClamp,
                             MvMode::SiluClampPair,
                         ] {
                             let up = wt(1);

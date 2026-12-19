@@ -8,75 +8,112 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// The kernels that norm a row share one layout: 1024 "places" a row, place v holding the
+// elements v, v + 1024, ...; 32 places a SIMD-group's lanes (the squares of a group's places
+// added by `simd_sum`), and the 32 sums added in order. A threadgroup of fewer than 32
+// SIMD-groups gives each several groups of places in turn: the same values with any size of
+// threadgroup (a multiple of 32 threads), and a thread reads few elements one after the other.
+#define M5_PLACES 1024
+
 // ---- The read of the residual streams: out = rms_norm(sum_s w[s] x[s]) * norm, a row of `h`
-// from `ns` streams of `h`. One SIMD-group a row (grid (1, rows)), lane l the elements l,
-// l + 32, ...
+// from `ns` streams of `h`. One threadgroup a row (grid (1, rows)).
 struct M5Read { uint h; uint ns; uint xs; uint os; float eps; uint _p0; uint _p1; uint _p2; };
 kernel void m5_read(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* norm [[buffer(2)]],
                     device float* out [[buffer(3)]], constant M5Read& p [[buffer(4)]],
-                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint2 nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp contract(off)
+    threadgroup float part[32];
+    const uint G = nt.x / 32;
     device const float* xr = x + (ulong)tg.y * p.xs;
     device float* o = out + (ulong)tg.y * p.os;
     float ws[8];
     for (uint s = 0; s < 8; s++) ws[s] = s < p.ns ? w[s] : 0.f;
-    float ss = 0.f;
-    for (uint i = lane; i < p.h; i += 32) {
-        float v = 0.f;
-        for (uint s = 0; s < p.ns; s++) v += ws[s] * xr[s * p.h + i];
-        o[i] = v;
-        ss += v * v;
+    for (uint g = sg; g < 32; g += G) {
+        float ss = 0.f;
+        for (uint i = g * 32 + lane; i < p.h; i += M5_PLACES) {
+            float v = 0.f;
+            for (uint s = 0; s < p.ns; s++) v += ws[s] * xr[s * p.h + i];
+            o[i] = v;
+            ss += v * v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) part[g] = ss;
     }
-    ss = simd_sum(ss);
-    float r = 1.0f / precise::sqrt(ss / float(p.h) + p.eps);
-    for (uint i = lane; i < p.h; i += 32) o[i] = o[i] * (r * norm[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (uint g = 0; g < 32; g++) tot += part[g];
+    float r = 1.0f / precise::sqrt(tot / float(p.h) + p.eps);
+    for (uint g = sg; g < 32; g += G)
+        for (uint i = g * 32 + lane; i < p.h; i += M5_PLACES) o[i] = o[i] * (r * norm[i]);
 }
 
-// ---- The write back: xo[s] = keep[s] xi[s] + write[s] (y + y2), `c` holding keep then write.
-// A thread an element (grid x), a row of the grid a token.
-struct M5Write { uint h; uint ns; uint xs; uint ys; uint has2; uint y2s; uint _p0; uint _p1; };
-kernel void m5_write(device const float* xi [[buffer(0)]], device const float* y [[buffer(1)]], device const float* y2 [[buffer(2)]],
-                     device const float* c [[buffer(3)]], device float* xo [[buffer(4)]], constant M5Write& p [[buffer(5)]],
-                     uint2 gid [[thread_position_in_grid]]) {
+// ---- A write back and the reads after it as one kernel: xo[s] = keep[s] xi[s] + write[s]
+// (y + y2), then for each of `nr` (1 or 2) reads out_g = rms_norm(sum_s w_g[s] xo[s]) *
+// norm_g (m5_read's arithmetic). `c` holds keep, write, then each read's weights (`ns` each).
+// A threadgroup a row and read (grid (nr, rows)); the first read's stores xo.
+struct M5Wr { uint h; uint ns; uint xs; uint ys; uint has2; uint y2s; uint os0; uint os1; float eps; uint _p0; uint _p1; uint _p2; };
+kernel void m5_wr(device const float* xi [[buffer(0)]], device const float* y [[buffer(1)]], device const float* y2 [[buffer(2)]],
+                  device const float* c [[buffer(3)]], device float* xo [[buffer(4)]], device const float* norm0 [[buffer(5)]],
+                  device float* out0 [[buffer(6)]], device const float* norm1 [[buffer(7)]], device float* out1 [[buffer(8)]],
+                  constant M5Wr& p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint2 nt [[threads_per_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp contract(off)
-    uint i = gid.x;
-    if (i >= p.h) return;
-    ulong row = gid.y;
-    float u = y[row * p.ys + i];
-    if (p.has2 != 0) u += y2[row * p.y2s + i];
-    for (uint s = 0; s < p.ns; s++) {
-        ulong at = row * p.xs + s * p.h + i;
-        xo[at] = c[s] * xi[at] + c[p.ns + s] * u;
+    threadgroup float part[32];
+    const uint G = nt.x / 32;
+    const ulong row = tg.y;
+    const bool first = tg.x == 0;
+    device const float* norm = first ? norm0 : norm1;
+    device float* o = first ? out0 + row * p.os0 : out1 + row * p.os1;
+    float ws[8], kp[8], wt[8];
+    for (uint s = 0; s < 8; s++) {
+        bool ok = s < p.ns;
+        kp[s] = ok ? c[s] : 0.f;
+        wt[s] = ok ? c[p.ns + s] : 0.f;
+        ws[s] = ok ? c[(2 + tg.x) * p.ns + s] : 0.f;
     }
+    for (uint g = sg; g < 32; g += G) {
+        float ss = 0.f;
+        for (uint i = g * 32 + lane; i < p.h; i += M5_PLACES) {
+            float u = y[row * p.ys + i];
+            if (p.has2 != 0) u += y2[row * p.y2s + i];
+            float v = 0.f;
+            for (uint s = 0; s < p.ns; s++) {
+                ulong at = row * p.xs + s * p.h + i;
+                float xn = kp[s] * xi[at] + wt[s] * u;
+                if (first) xo[at] = xn;
+                v += ws[s] * xn;
+            }
+            o[i] = v;
+            ss += v * v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) part[g] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (uint g = 0; g < 32; g++) tot += part[g];
+    float r = 1.0f / precise::sqrt(tot / float(p.h) + p.eps);
+    for (uint g = sg; g < 32; g += G)
+        for (uint i = g * 32 + lane; i < p.h; i += M5_PLACES) o[i] = o[i] * (r * norm[i]);
 }
 
-// ---- The activation in place: a = (clamp tanh(max(a, 0) / clamp))^2.
-struct M5Act { uint n; uint stride; float clamp; float inv; };
-kernel void m5_act(device float* a [[buffer(0)]], constant M5Act& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
-#pragma clang fp contract(off)
-    if (gid.x >= p.n) return;
-    device float* v = a + (ulong)gid.y * p.stride + gid.x;
-    float r = p.clamp * precise::tanh(max(*v, 0.f) * p.inv);
-    *v = r * r;
-}
-
-// ---- A router's logits: out[e] = w[e] . x over `h` (a multiple of 4), a thread an expert.
+// ---- A router's logits: out[e] = w[e] . x over `h` (a multiple of 4), a SIMD-group an expert
+// (grid (ne, rows)): lane l adds the products of elements 4 l .. 4 l + 3, 4 (l + 32) .., and
+// the lanes' sums are added.
 struct M5Router { uint h; uint ne; uint xs; uint os; };
 kernel void m5_router(device const float* w [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]],
-                      constant M5Router& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
-    uint e = gid.x;
-    if (e >= p.ne) return;
+                      constant M5Router& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    uint e = tg.x;
     device const float4* wr = (device const float4*)(w + (ulong)e * p.h);
-    device const float4* xr = (device const float4*)(x + (ulong)gid.y * p.xs);
-    float4 a = 0.f, b = 0.f;
+    device const float4* xr = (device const float4*)(x + (ulong)tg.y * p.xs);
+    float4 a = 0.f;
     uint n = p.h / 4;
-    for (uint i = 0; i + 1 < n; i += 2) {
-        a = fma(wr[i], xr[i], a);
-        b = fma(wr[i + 1], xr[i + 1], b);
-    }
-    if (n % 2 == 1) a = fma(wr[n - 1], xr[n - 1], a);
-    a += b;
-    out[(ulong)gid.y * p.os + e] = (a.x + a.y) + (a.z + a.w);
+    for (uint i = lane; i < n; i += 32) a = fma(wr[i], xr[i], a);
+    float v = simd_sum((a.x + a.y) + (a.z + a.w));
+    if (lane == 0) out[(ulong)tg.y * p.os + e] = v;
 }
 
 // ---- A token's routes: the `k` (at most 16) experts of `ne` (at most 1024) with the largest
@@ -142,64 +179,80 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
 // holds a mixture's experts and `tab` where each one's tensors start in it (expert e: its
 // codes at tab[2 e], its scales at tab[2 e + 1], in bytes). y[slot][r] = row r of the slot's
 // expert (its id in `sel`) times the slot's input row, with `act` through the activation. A
-// thread a row (grid x), a slot a grid row, a token a grid layer. `mxfp4_h[b]` is byte b's
-// two values as halves (doubled, the scale halved: ggml's table).
-struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint _p0; uint _p1; uint _p2; };
+// SIMD-group `nr` (at most 4) rows (grid x), a slot a grid row, a token a grid layer: lane l
+// adds a row's blocks of 32 values l, l + 32, ..., and the lanes' sums are added. `mxfp4_h[b]`
+// is byte b's two values as halves (doubled, the scale halved: ggml's table).
+struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
 kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
                   device float* y [[buffer(3)]], device const uint* sel [[buffer(4)]], constant M5Xp& p [[buffer(5)]],
-                  uint3 gid [[thread_position_in_grid]]) {
+                  uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp contract(off)
-    uint r = gid.x;
-    if (r >= p.n_out) return;
-    uint slot = gid.y;
-    ulong row = gid.z;
+    uint slot = tg.y;
+    ulong row = tg.z;
     uint e = sel[row * p.ss + slot];
-    device const uchar* C = base + tab[2 * e] + (ulong)r * (p.n_in / 2);
-    device const uchar* S = base + tab[2 * e + 1] + (ulong)r * (p.n_in / 32);
     device const float4* xv = (device const float4*)(x + row * p.xrs + (ulong)slot * p.xs);
-    float acc = 0.f;
     uint nb = p.n_in / 32;
-    for (uint c = 0; c < nb; c++) {
-        uint e8 = S[c];
-        float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
-        float4 s = 0.f, t = 0.f;
-        for (uint i = 0; i < 4; i++) {
-            uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4 * i));
-            s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), xv[8 * c + 2 * i], s);
-            t = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), xv[8 * c + 2 * i + 1], t);
+    for (uint j = 0; j < p.nr; j++) {
+        uint r = tg.x * p.nr + j;
+        bool ok = r < p.n_out;
+        float acc = 0.f;
+        if (ok) {
+            device const uchar* C = base + tab[2 * e] + (ulong)r * (p.n_in / 2);
+            device const uchar* S = base + tab[2 * e + 1] + (ulong)r * (p.n_in / 32);
+            for (uint c = lane; c < nb; c += 32) {
+                uint e8 = S[c];
+                float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
+                float4 s = 0.f, t = 0.f;
+                for (uint i = 0; i < 4; i++) {
+                    uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4 * i));
+                    s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), xv[8 * c + 2 * i], s);
+                    t = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), xv[8 * c + 2 * i + 1], t);
+                }
+                s += t;
+                acc += d * ((s.x + s.y) + (s.z + s.w));
+            }
         }
-        s += t;
-        acc += d * ((s.x + s.y) + (s.z + s.w));
+        acc = simd_sum(acc);
+        if (p.act != 0) {
+            float q = p.clamp * precise::tanh(max(acc, 0.f) * p.inv);
+            acc = q * q;
+        }
+        if (ok && lane == 0) y[row * p.yrs + (ulong)slot * p.n_out + r] = acc;
     }
-    if (p.act != 0) {
-        float q = p.clamp * precise::tanh(max(acc, 0.f) * p.inv);
-        acc = q * q;
-    }
-    y[row * p.yrs + (ulong)slot * p.n_out + r] = acc;
 }
 
 // ---- A token's experts added and normed: y = rms_norm(sum_s weight[s] o[s]) * norm over `l`,
-// the slots in `sel`'s order. One SIMD-group a token.
+// the slots in `sel`'s order. One threadgroup a token (the layout of m5_read).
 struct M5XSum { uint l; uint k; uint os; uint ys; uint ss; float eps; uint _p0; uint _p1; };
 kernel void m5_xsum(device const float* o [[buffer(0)]], device const uint* sel [[buffer(1)]], device const float* norm [[buffer(2)]],
                     device float* y [[buffer(3)]], constant M5XSum& p [[buffer(4)]],
-                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint2 nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp contract(off)
+    threadgroup float part[32];
+    const uint G = nt.x / 32;
     device const float* orow = o + (ulong)tg.y * p.os;
     device const uint* sr = sel + (ulong)tg.y * p.ss;
     device float* yr = y + (ulong)tg.y * p.ys;
     float ws[16];
     for (uint s = 0; s < 16; s++) ws[s] = s < p.k ? as_type<float>(sr[p.k + s]) : 0.f;
-    float ss = 0.f;
-    for (uint i = lane; i < p.l; i += 32) {
-        float v = 0.f;
-        for (uint s = 0; s < p.k; s++) v += ws[s] * orow[s * p.l + i];
-        yr[i] = v;
-        ss += v * v;
+    for (uint g = sg; g < 32; g += G) {
+        float ss = 0.f;
+        for (uint i = g * 32 + lane; i < p.l; i += M5_PLACES) {
+            float v = 0.f;
+            for (uint s = 0; s < p.k; s++) v += ws[s] * orow[s * p.l + i];
+            yr[i] = v;
+            ss += v * v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) part[g] = ss;
     }
-    ss = simd_sum(ss);
-    float r = 1.0f / precise::sqrt(ss / float(p.l) + p.eps);
-    for (uint i = lane; i < p.l; i += 32) yr[i] = yr[i] * (r * norm[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (uint g = 0; g < 32; g++) tot += part[g];
+    float r = 1.0f / precise::sqrt(tot / float(p.l) + p.eps);
+    for (uint g = sg; g < 32; g += G)
+        for (uint i = g * 32 + lane; i < p.l; i += M5_PLACES) yr[i] = yr[i] * (r * norm[i]);
 }
 
 // ---- A recurrent block between its projections and its output matrix, for `t` consecutive

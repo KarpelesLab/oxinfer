@@ -703,6 +703,11 @@ inline void mv_store(float a, float b, device float* y, uint mode, uint o, uint 
         // Squared ReLU (Nemotron-H's MLPs and experts; of the first matrix of a pair).
         float r = max(a, 0.f);
         y[o] = r * r;
+    } else if (mode == 10) {
+        // Mistral 5's clamped squared ReLU, the clamp l at *gate: (l tanh(max(a, 0) / l))^2.
+        float l = gate[0];
+        float r = l * precise::tanh(max(a, 0.f) / l);
+        y[o] = r * r;
     } else y[o] += a / (1.0f + exp(-gate[0]));
 }
 template <int NR, int KS>
@@ -1082,6 +1087,11 @@ inline void mvk_out(device float* y, uint o, uint mode, float a, float b, device
     } else if (mode == 9) {
         // Squared ReLU (Nemotron-H's MLPs and experts; of the first matrix of a pair).
         float r = max(a, 0.f);
+        y[o] = r * r;
+    } else if (mode == 10) {
+        // Mistral 5's clamped squared ReLU, the clamp l at *gate: (l tanh(max(a, 0) / l))^2.
+        float l = gate[0];
+        float r = l * precise::tanh(max(a, 0.f) / l);
         y[o] = r * r;
     } else y[o] += a / (1.0f + exp(-gate[0]));
 }

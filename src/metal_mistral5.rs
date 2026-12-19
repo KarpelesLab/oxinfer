@@ -28,24 +28,14 @@ const SRC: &str = include_str!("metal_mistral5.metal");
 /// matvecs).
 pub(crate) const RMAX: usize = 8;
 
-const NAMES: [&str; 8] = [
-    "m5_read",
-    "m5_write",
-    "m5_act",
-    "m5_router",
-    "m5_route",
-    "m5_xp",
-    "m5_xsum",
-    "m5_gdp",
-];
+const NAMES: [&str; 7] = ["m5_read", "m5_wr", "m5_router", "m5_route", "m5_xp", "m5_xsum", "m5_gdp"];
 const P_READ: usize = 0;
-const P_WRITE: usize = 1;
-const P_ACT: usize = 2;
-const P_ROUTER: usize = 3;
-const P_ROUTE: usize = 4;
-const P_XP: usize = 5;
-const P_XSUM: usize = 6;
-const P_GDP: usize = 7;
+const P_WR: usize = 1;
+const P_ROUTER: usize = 2;
+const P_ROUTE: usize = 3;
+const P_XP: usize = 4;
+const P_XSUM: usize = 5;
+const P_GDP: usize = 6;
 
 /// What the recurrence's kernel takes at most (`M5_MAXDK`, `M5_MAXDV`, `M5_MAXR`): the key
 /// and value widths of a head (a threadgroup has a thread a value) and the updates a token.
@@ -121,27 +111,28 @@ pub(crate) enum Op {
         ns: usize,
         eps: f32,
     },
-    /// `xo[s] = keep[s] xi[s] + write[s] (y + y2)`: `c` holds `keep` then `write`.
-    Write {
+    /// `xo[s] = keep[s] xi[s] + write[s] (y + y2)`, then `nr` (1 or 2) reads of `xo` to `out`
+    /// as [`Op::Read`]s, as one kernel: `c` holds `keep`, `write`, then each read's weights.
+    Wr {
         xi: Tb,
         y: Tb,
         y2: Option<Tb>,
         c: usize,
         xo: Tb,
+        nr: usize,
+        norm: [usize; 2],
+        out: [Tb; 2],
         h: usize,
         ns: usize,
+        eps: f32,
     },
-    /// `y = W x`.
+    /// `y = W x`, or with `act` (the constants' offset of the clamp `l`) `y = (l tanh(relu(W
+    /// x) / l))^2`.
     Mv {
         m: Box<Mv>,
         x: Tb,
         y: Tb,
-    },
-    /// The activation of `n` values in place.
-    Act {
-        a: Tb,
-        n: usize,
-        clamp: f32,
+        act: Option<usize>,
     },
     /// A router's logits: `out[e] = w[e] . x` (`w`: `[ne, h]` in the constants).
     Router {
@@ -260,7 +251,17 @@ fn compile(be: &MetalBackend) -> Option<Vec<Id>> {
     };
     let pipes = NAMES
         .iter()
-        .map(|n| super::guard::kernel_pipeline(o, be.device, &be.guard, lib, n, &|_| None).ok())
+        .map(
+            |n| match super::guard::kernel_pipeline(o, be.device, &be.guard, lib, n, &|_| None) {
+                Ok(p) => Some(p),
+                Err(text) => {
+                    crate::gpu::warn(format!(
+                        "Mistral 5 on Metal: no pipeline for the kernel {n} of its steps ({text}); the steps run on the CPU"
+                    ));
+                    None
+                }
+            },
+        )
         .collect::<Option<Vec<Id>>>();
     release(be, lib);
     pipes
@@ -615,6 +616,42 @@ impl Engine {
     }
 
     fn encode(&self, e: &FastEnc, op: &Op, pass: &Pass) {
+        // XXX experiment: kinds of operations left out (`kind,kind`: wrong results) or encoded
+        // several times (`kind*n`): their time.
+        static SKIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let skip = SKIP.get_or_init(|| std::env::var("OXINFER_MISTRAL5_SKIP").unwrap_or_default());
+        let mut times = 1;
+        if !skip.is_empty() {
+            let kind = match op {
+                Op::Read { .. } => "read",
+                Op::Wr { .. } => "wr",
+                Op::Mv { m, .. } if m.w.n_out * m.w.n_in > 100_000_000 => "head",
+                Op::Mv { m, .. } if m.w.n_out * m.w.n_in >= 12_000_000 => "bigmv",
+                Op::Mv { .. } => "smallmv",
+                Op::Router { .. } => "router",
+                Op::Route { .. } => "route",
+                Op::Xp { .. } => "xp",
+                Op::XSum { .. } => "xsum",
+                Op::Gdp { .. } => "gdp",
+                _ => "",
+            };
+            for k in skip.split(',') {
+                match k.split_once('*') {
+                    Some((k, n)) if k == kind => times = n.parse().unwrap_or(1),
+                    None if k == kind => return,
+                    _ => {}
+                }
+            }
+        }
+        for i in 0..times {
+            if i > 0 && !no_barriers() {
+                e.barrier();
+            }
+            self.encode_one(e, op, pass);
+        }
+    }
+
+    fn encode_one(&self, e: &FastEnc, op: &Op, pass: &Pass) {
         let a = self.arena;
         let rows = pass.rows;
         match *op {
@@ -652,9 +689,21 @@ impl Engine {
                     },
                     4,
                 );
-                e.dispatch((1, rows), 32);
+                e.dispatch((1, rows), e.fit(1024, 32));
             }
-            Op::Write { xi, y, y2, c, xo, h, ns } => {
+            Op::Wr {
+                xi,
+                y,
+                y2,
+                c,
+                xo,
+                nr,
+                norm,
+                out,
+                h,
+                ns,
+                eps,
+            } => {
                 #[repr(C)]
                 struct P {
                     h: u32,
@@ -663,15 +712,21 @@ impl Engine {
                     ys: u32,
                     has2: u32,
                     y2s: u32,
-                    _p: [u32; 2],
+                    os: [u32; 2],
+                    eps: f32,
+                    _p: [u32; 3],
                 }
                 let z = y2.unwrap_or(y);
-                e.pipe(self.pipes[P_WRITE]);
+                e.pipe(self.pipes[P_WR]);
                 e.buf(a, xi.at, 0);
                 e.buf(a, y.at, 1);
                 e.buf(a, z.at, 2);
                 e.buf(self.consts, c, 3);
                 e.buf(a, xo.at, 4);
+                e.buf(self.consts, norm[0], 5);
+                e.buf(a, out[0].at, 6);
+                e.buf(self.consts, norm[1], 7);
+                e.buf(a, out[1].at, 8);
                 e.bytes(
                     &P {
                         h: h as u32,
@@ -680,50 +735,25 @@ impl Engine {
                         ys: y.n as u32,
                         has2: y2.is_some() as u32,
                         y2s: z.n as u32,
-                        _p: [0; 2],
+                        os: [out[0].n as u32, out[1].n as u32],
+                        eps,
+                        _p: [0; 3],
                     },
-                    5,
+                    9,
                 );
-                e.dispatch_flat(h, rows, 256);
+                e.dispatch((nr, rows), e.fit(1024, 32));
             }
-            Op::Mv { ref m, x, y } => {
+            Op::Mv { ref m, x, y, act } => {
+                // (The clamp: one for every token.)
+                let (mode, gate) = match act {
+                    Some(at) => (MvMode::SqTanhClamp, (self.consts, at)),
+                    None => (MvMode::Store, (a, 0)),
+                };
                 if rows == 1 {
-                    encode_mv(e, m.pipe, m.nr, m.ks, &m.w, None, (a, x.at), (a, y.at), MvMode::Store, (a, 0));
+                    encode_mv(e, m.pipe, m.nr, m.ks, &m.w, None, (a, x.at), (a, y.at), mode, gate);
                 } else {
-                    encode_mvk_t(
-                        e,
-                        m.k.pick(rows),
-                        &m.w,
-                        None,
-                        MvMode::Store,
-                        rows,
-                        (a, x.at),
-                        (a, y.at),
-                        (a, 0),
-                        (x.n, y.n, 0),
-                    );
+                    encode_mvk_t(e, m.k.pick(rows), &m.w, None, mode, rows, (a, x.at), (a, y.at), gate, (x.n, y.n, 0));
                 }
-            }
-            Op::Act { a: t, n, clamp } => {
-                #[repr(C)]
-                struct P {
-                    n: u32,
-                    stride: u32,
-                    clamp: f32,
-                    inv: f32,
-                }
-                e.pipe(self.pipes[P_ACT]);
-                e.buf(a, t.at, 0);
-                e.bytes(
-                    &P {
-                        n: n as u32,
-                        stride: t.n as u32,
-                        clamp,
-                        inv: 1.0 / clamp,
-                    },
-                    1,
-                );
-                e.dispatch_flat(n, rows, 256);
             }
             Op::Router { w, x, out, h, ne } => {
                 e.pipe(self.pipes[P_ROUTER]);
@@ -731,7 +761,7 @@ impl Engine {
                 e.buf(a, x.at, 1);
                 e.buf(a, out.at, 2);
                 e.bytes(&[h as u32, ne as u32, x.n as u32, out.n as u32], 3);
-                e.dispatch_flat(ne, rows, 64);
+                e.dispatch((ne, rows), 32);
             }
             Op::Route {
                 logits,
@@ -793,9 +823,12 @@ impl Engine {
                     clamp: f32,
                     inv: f32,
                     act: u32,
-                    _p: [u32; 3],
+                    nr: u32,
+                    _p: [u32; 2],
                 }
                 let clamp = act.unwrap_or(1.0);
+                // (About four blocks of 32 values a lane.)
+                let nr = (4 / (n_in / 32).div_ceil(32).max(1)).clamp(1, 4);
                 e.pipe(self.pipes[P_XP]);
                 e.buf(base.0, base.1, 0);
                 e.buf(self.consts, tab, 1);
@@ -813,12 +846,12 @@ impl Engine {
                         clamp,
                         inv: 1.0 / clamp,
                         act: act.is_some() as u32,
-                        _p: [0; 3],
+                        nr: nr as u32,
+                        _p: [0; 2],
                     },
                     5,
                 );
-                let t = e.fit(64, 32);
-                e.dispatch3((n_out.div_ceil(t), k, rows), t);
+                e.dispatch3((n_out.div_ceil(nr), k, rows), 32);
             }
             Op::XSum {
                 o,
@@ -856,7 +889,7 @@ impl Engine {
                     },
                     4,
                 );
-                e.dispatch((1, rows), 32);
+                e.dispatch((1, rows), e.fit(1024, 32));
             }
             Op::Gdp { ord, p, z, ref d } => {
                 #[repr(C)]
@@ -1025,56 +1058,81 @@ mod tests {
                 crate::kernels::rmsnorm_f32w_inplace(o, &norm, 1e-5);
             }
             close(&got, &want, 2e-5, "read");
-
-            for two in [false, true] {
-                let mut b = Builder::new(be).unwrap();
-                let (xi, y, y2, xo) = (b.buf(ns * h), b.buf(h), b.buf(h), b.buf(ns * h));
-                let c = rnd(2 * ns, 2.0, s);
-                let cc = b.consts(&c);
-                let eng = b
-                    .finish(vec![Step {
-                        op: Op::Write {
-                            xi,
-                            y,
-                            y2: two.then_some(y2),
-                            c: cc,
-                            xo,
-                            h,
-                            ns,
-                        },
-                        beside: false,
-                    }])
-                    .unwrap();
-                let (ys, y2s) = (rnd(RMAX * h, 3.0, s), rnd(RMAX * h, 3.0, s));
-                let got = rows_alone(&eng, &[(xi, ns * h, &xs), (y, h, &ys), (y2, h, &y2s)], (xo, ns * h), "write");
-                let want: Vec<f32> = (0..RMAX * ns * h)
-                    .map(|j| {
-                        let (row, st, i) = (j / (ns * h), j / h % ns, j % h);
-                        let u = ys[row * h + i] + if two { y2s[row * h + i] } else { 0.0 };
-                        c[st] * xs[j] + c[ns + st] * u
-                    })
-                    .collect();
-                assert!(
-                    got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "write (two outputs: {two}): not the host's bits"
-                );
-            }
         }
 
-        // The activation.
-        for n in [128usize, 1000, 12288] {
+        // A write and the reads after it as one kernel: the host's bits for the streams, and
+        // for the reads the bits of the read's own kernel on them.
+        for (h, ns, nr, two) in [
+            (64usize, 3usize, 1usize, false),
+            (3072, 3, 2, true),
+            (100, 1, 2, false),
+            (4096, 8, 1, true),
+        ] {
             let mut b = Builder::new(be).unwrap();
-            let a = b.buf(n);
+            let (xi, y, y2) = (b.buf(ns * h), b.buf(h), b.buf(h));
+            let (xo, o0, o1, p0, p1) = (b.buf(ns * h), b.buf(h), b.buf(h), b.buf(h), b.buf(h));
+            let (kw, w0, w1) = (rnd(2 * ns, 2.0, s), rnd(ns, 2.0, s), rnd(ns, 2.0, s));
+            let (n0, n1) = (rnd(h, 2.0, s), rnd(h, 2.0, s));
+            let all: Vec<f32> = kw.iter().chain(&w0).chain(&w1).copied().collect();
+            let (c, cw0, cw1) = (b.consts(&all), b.consts(&w0), b.consts(&w1));
+            let (cn0, cn1) = (b.consts(&n0), b.consts(&n1));
+            let y2 = two.then_some(y2);
+            let read = |w, norm, out, beside| Step {
+                op: Op::Read {
+                    x: xo,
+                    w,
+                    norm,
+                    out,
+                    h,
+                    ns,
+                    eps: 1e-5,
+                },
+                beside,
+            };
             let eng = b
-                .finish(vec![Step {
-                    op: Op::Act { a, n, clamp: 6.0 },
-                    beside: false,
-                }])
+                .finish(vec![
+                    Step {
+                        op: Op::Wr {
+                            xi,
+                            y,
+                            y2,
+                            c,
+                            xo,
+                            nr,
+                            norm: [cn0, cn1],
+                            out: [o0, o1],
+                            h,
+                            ns,
+                            eps: 1e-5,
+                        },
+                        beside: false,
+                    },
+                    read(cw0, cn0, p0, false),
+                    read(cw1, cn1, p1, true),
+                ])
                 .unwrap();
-            let xs = rnd(RMAX * n, 30.0, s);
-            let got = rows_alone(&eng, &[(a, n, &xs)], (a, n), "act");
-            let want: Vec<f32> = xs.iter().map(|&v| act(v, 6.0)).collect();
-            close(&got, &want, 1e-5, "act");
+            let (xs, ys, y2s) = (rnd(RMAX * ns * h, 3.0, s), rnd(RMAX * h, 3.0, s), rnd(RMAX * h, 3.0, s));
+            let mut ins: Vec<(Tb, usize, &[f32])> = vec![(xi, ns * h, &xs), (y, h, &ys)];
+            if let Some(y2) = y2 {
+                ins.push((y2, h, &y2s));
+            }
+            let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+            let what = format!("write and {nr} reads ({h} x {ns})");
+            let got = rows_alone(&eng, &ins, (xo, ns * h), &what);
+            let want: Vec<f32> = (0..RMAX * ns * h)
+                .map(|j| {
+                    let (row, st, i) = (j / (ns * h), j / h % ns, j % h);
+                    let u = ys[row * h + i] + if two { y2s[row * h + i] } else { 0.0 };
+                    kw[st] * xs[j] + kw[ns + st] * u
+                })
+                .collect();
+            assert!(same(&got, &want), "{what}: the streams are not the host's bits");
+            let got = rows_alone(&eng, &ins, (o0, h), &what);
+            assert!(same(&got, &rows_alone(&eng, &ins, (p0, h), &what)), "{what}: the first read");
+            if nr == 2 {
+                let got = rows_alone(&eng, &ins, (o1, h), &what);
+                assert!(same(&got, &rows_alone(&eng, &ins, (p1, h), &what)), "{what}: the second read");
+            }
         }
 
         // The router and the routes.
