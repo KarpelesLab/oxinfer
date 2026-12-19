@@ -5694,11 +5694,15 @@ mod tests {
             let s = std::fs::read_to_string("/proc/self/status").ok()?;
             s.lines().find(|l| l.starts_with("VmLck:"))?.split_whitespace().nth(1)?.parse().ok()
         }
-        // (Where pages cannot be locked, Windows, it is refused, the empty range too.)
-        assert!(pin_pages(&[]) == cfg!(unix));
+        // (An empty range has no page to lock; where pages cannot be locked, Windows, any
+        // other range is refused.)
+        assert!(pin_pages(&[]));
         let v = vec![7u8; 1 << 20];
         let before = locked_kb();
         let ok = pin_pages(&v[1000..(1 << 20) - 1000]);
+        if cfg!(not(unix)) {
+            assert!(!ok, "a range was locked where it cannot be");
+        }
         if let (true, Some(b), Some(a)) = (ok, before, locked_kb()) {
             assert!(a >= b + 512, "locked {b} kB before and {a} kB after a megabyte");
         }
