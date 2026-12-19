@@ -2417,6 +2417,7 @@ fn path_of(m: &Model) -> EnginePath {
                 "flash-next",
                 "qwen4-",
                 "inkling",
+                "muse-glimmer",
             ]) =>
         {
             EnginePath::Graph
@@ -3312,10 +3313,12 @@ mod tests {
         assert_eq!(label(&rows, "LiquidAI/LFM3-1.7B", 0), "GPU (Metal) prefill, CPU decode");
         // FP8 has Metal GEMMs, no decode matvec; NVFP4 neither, but Muse Glimmer's.
         assert_eq!(label(&rows, "MiniMaxAI/MiniMax-H3-Image-PE", 0), "CPU");
-        assert_eq!(
-            label(&rows, "meta-models/Muse-Glimmer-1.5-30B-NVFP4", 0),
-            "GPU (Metal) prefill + decode"
-        );
+        for form in ["-NVFP4", "-GGUF:Q4_K", "-INT4", ""] {
+            assert_eq!(
+                label(&rows, &format!("meta-models/Muse-Glimmer-1.5-30B{form}"), 0),
+                "GPU (Metal) prefill + decode"
+            );
+        }
         // Folded ternary weights: the Metal decode graph.
         assert_eq!(
             label(&rows, "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp", 0),
