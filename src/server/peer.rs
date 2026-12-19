@@ -16,7 +16,7 @@ use super::watch::{self, WatchOptions};
 use super::{Api, ApiError, ApiRequest, ApiResponse, Kind, Output, activity, learn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -73,6 +73,10 @@ pub(crate) const POLL: Duration = Duration::from_secs(2);
 const REFRESH: Duration = Duration::from_secs(30);
 /// A peer that has not answered for this long has the requests forwarded to it ended.
 const STALLED: Duration = Duration::from_secs(30);
+/// How often a thread that waits for a peer's answer to a request sent on looks whether the
+/// request was ended here meanwhile ([`Ended`]): how long a cancel, a client that left or the
+/// watch may take to free it when nothing wakes its read.
+const LOOK: Duration = Duration::from_millis(250);
 /// Connections to a peer kept open after a forwarded request, and for how long: a request sent
 /// within that time of another's end takes one of them, and does not wait for the peer to
 /// accept a connection (its listener looks for new ones every 25 ms). Not for longer: a peer
@@ -791,6 +795,9 @@ pub(crate) struct Flown {
     answer: Mutex<Instant>,
     /// Why it was ended: the peer made no progress with it, or stopped answering.
     ended: Mutex<Option<String>>,
+    /// Its connection was ended from here (a cancel, a client that left, the request taken
+    /// from its thread): the thread that reads it stops waiting ([`Flown::over`]).
+    cut: AtomicBool,
     /// Its kind reports progress ([`watch::reports`]).
     reports: bool,
     /// The request here that was sent on (None: not a request of the activity's).
@@ -808,9 +815,15 @@ impl Flown {
         *e = Some(why.to_string());
         drop(e);
         if let Some(s) = lock(&self.stream).as_ref() {
-            let _ = s.shutdown(Shutdown::Both);
+            cut(s);
         }
         true
+    }
+
+    /// The request was ended here, for a reason ([`Flown::end`]) or by its connection
+    /// ([`Flown::cut`]): what the thread that waits for its answer asks ([`Ended`]).
+    fn over(&self) -> bool {
+        self.cut.load(Ordering::Relaxed) || lock(&self.ended).is_some()
     }
 
     fn ended(&self) -> Option<String> {
@@ -854,6 +867,55 @@ impl Suspect {
         match self.until.map(|t| t.saturating_duration_since(Instant::now())) {
             Some(left) if !left.is_zero() => json!({"why": self.why, "secs_left": left.as_secs_f64().ceil(), "strikes": self.strikes}),
             _ => Value::Null,
+        }
+    }
+}
+
+/// Ends a connection another thread may be waiting on for a peer's answer.
+///
+/// Not what frees that thread: where the system wakes a read on a socket that is shut down
+/// (Linux, macOS) the thread goes on at once, and where it does not (Windows, whose blocked
+/// `recv` only ends when the other side closes, or when the system gives up a half-closed
+/// connection after two minutes) the thread finds out by asking, every [`LOOK`] ([`Ended`]).
+/// Before that, a request cancelled on a Windows front that had sent it on to a peer, and
+/// whose answer is not streamed (the peer does not look at the connection while it computes),
+/// went on for those two minutes, here and on the peer.
+fn cut(s: &TcpStream) {
+    // (The tests' Windows: nothing wakes the read.)
+    #[cfg(test)]
+    if tests::DEAF.with(std::cell::Cell::get) {
+        return;
+    }
+    let _ = s.shutdown(Shutdown::Both);
+}
+
+/// Whether the request a connection carries was ended here while its answer is waited for: the
+/// read then ends with an error instead of waiting on ([`Watched`]).
+type Ended = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A connection to a peer as its response is read from it: with `ended`, a read that waits
+/// looks every [`LOOK`] (the socket's read timeout, set by [`Peer::exchange`]) whether the
+/// request was ended, and no read begins once it was.
+struct Watched {
+    wire: Wire,
+    ended: Option<Ended>,
+}
+
+impl Read for Watched {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(ended) = &self.ended else {
+            return self.wire.read(buf);
+        };
+        loop {
+            if ended() {
+                return Err(io_err("the request was ended here"));
+            }
+            match self.wire.read(buf) {
+                // (Nothing came within `LOOK`. The TLS wires keep what they had read of a
+                // record: the next read goes on from there.)
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                r => return r,
+            }
         }
     }
 }
@@ -906,13 +968,13 @@ enum Framing {
 struct Reply {
     status: u16,
     content_type: String,
-    r: BufReader<Wire>,
+    r: BufReader<Watched>,
     framing: Framing,
     /// The peer closes the connection after this response.
     close: bool,
 }
 
-fn read_line(r: &mut BufReader<Wire>) -> std::io::Result<String> {
+fn read_line(r: &mut BufReader<Watched>) -> std::io::Result<String> {
     let mut line = Vec::new();
     r.by_ref().take(16 << 10).read_until(b'\n', &mut line)?;
     if !line.ends_with(b"\n") {
@@ -921,8 +983,9 @@ fn read_line(r: &mut BufReader<Wire>) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&line).trim_end().to_string())
 }
 
-/// Sends a request and reads the response's head.
-fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> std::io::Result<Reply> {
+/// Sends a request and reads the response's head. `ended`: asked while the response is waited
+/// for, its head and its body ([`Watched`]; the socket's read timeout is then [`LOOK`]).
+fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8], ended: Option<Ended>) -> std::io::Result<Reply> {
     let mut head = format!("{method} {target} HTTP/1.1\r\nContent-Length: {}\r\n", body.len());
     for (k, v) in headers {
         // (Header values come from this server's options and the client's request line.)
@@ -935,7 +998,7 @@ fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], bo
     let mut out = head.into_bytes();
     out.extend_from_slice(body);
     s.write_all(&out)?;
-    let mut r = BufReader::with_capacity(64 << 10, s);
+    let mut r = BufReader::with_capacity(64 << 10, Watched { wire: s, ended });
     let status_line = read_line(&mut r)?;
     let status: u16 = status_line
         .split_whitespace()
@@ -1026,7 +1089,7 @@ impl Reply {
 
     /// The connection, when the response was read to its end and the peer keeps it open.
     fn into_idle(self) -> Option<Wire> {
-        (matches!(self.framing, Framing::Done) && !self.close && self.r.buffer().is_empty()).then(|| self.r.into_inner())
+        (matches!(self.framing, Framing::Done) && !self.close && self.r.buffer().is_empty()).then(|| self.r.into_inner().wire)
     }
 
     fn read_all(&mut self, cap: usize) -> std::io::Result<Vec<u8>> {
@@ -1055,7 +1118,7 @@ pub(crate) fn call(
     } else {
         &[("Content-Type", "application/json")]
     };
-    let mut r = request(w, method, target, headers, body)?;
+    let mut r = request(w, method, target, headers, body, None)?;
     let body = r.read_all(cap)?;
     Ok((r.status, body, r.into_idle()))
 }
@@ -1075,7 +1138,7 @@ pub(crate) fn call_with_key(
     if let Some(a) = &auth {
         headers.push(("Authorization", a));
     }
-    let mut r = request(w, method, target, &headers, body)?;
+    let mut r = request(w, method, target, &headers, body, None)?;
     let body = r.read_all(16 << 20)?;
     Ok((r.status, body))
 }
@@ -1478,8 +1541,11 @@ impl Peer {
 
     /// Sends a request on a connection kept from an earlier one, else on a new one, and reads
     /// the response's head. `each` sees every connection tried, before it is used. The error
-    /// says whether the peer took a connection. `ended`: the request was ended on purpose
-    /// while it waited (a cancel, the watch): it is not sent again on another connection.
+    /// says whether the peer took a connection. `ended`: whether the request was ended on
+    /// purpose (a cancel, the watch). It is asked while the response is waited for, the body
+    /// after the head too, every [`LOOK`], instead of `answer_in`: the wait then ends by an
+    /// error, whether or not the system wakes a read on a connection that is shut down
+    /// ([`cut`]). And a request that was ended is not sent again on another connection.
     #[allow(clippy::too_many_arguments)]
     fn exchange(
         &self,
@@ -1489,7 +1555,7 @@ impl Peer {
         body: &[u8],
         answer_in: Option<Duration>,
         each: &mut dyn FnMut(&TcpStream),
-        ended: &dyn Fn() -> bool,
+        ended: Option<&Ended>,
     ) -> Result<Reply, (bool, std::io::Error)> {
         if self.is_gone() {
             return Err((false, io_err("the member left the cluster")));
@@ -1516,12 +1582,12 @@ impl Peer {
             each(s.tcp());
             let r = s
                 .tcp()
-                .set_read_timeout(answer_in)
-                .and_then(|()| request(s, method, target, headers, body));
+                .set_read_timeout(if ended.is_some() { Some(LOOK) } else { answer_in })
+                .and_then(|()| request(s, method, target, headers, body, ended.cloned()));
             match r {
                 Ok(r) => return Ok(r),
                 // A kept connection the peer had closed: once more on a new one.
-                Err(_) if !fresh && !ended() => {
+                Err(_) if !fresh && !ended.is_some_and(|e| e()) => {
                     fresh = true;
                     s = self.open().map_err(|e| (false, e))?;
                 }
@@ -1604,7 +1670,7 @@ impl Peer {
             body.as_bytes(),
             Some(ANSWER),
             &mut |_| {},
-            &|| false,
+            None,
         ) {
             let _ = r.read_all(1 << 16);
         }
@@ -1618,7 +1684,7 @@ impl Peer {
         if with_key {
             headers.push(("Authorization", auth.as_str()));
         }
-        let mut r = self.exchange("GET", "/v1/cluster", &headers, &[], Some(ANSWER), &mut |_| {}, &|| false)?;
+        let mut r = self.exchange("GET", "/v1/cluster", &headers, &[], Some(ANSWER), &mut |_| {}, None)?;
         let body = r.read_all(4 << 20).map_err(|e| (true, e))?;
         Ok((r.status, body))
     }
@@ -1742,7 +1808,7 @@ impl Peer {
             body.as_bytes(),
             Some(ANSWER),
             &mut |_| {},
-            &|| false,
+            None,
         )?;
         let out = r.read_all(4 << 20).map_err(|e| (true, e))?;
         let status = r.status;
@@ -1758,7 +1824,7 @@ impl Peer {
             f.end("it stopped answering");
         }
         for s in lock(&self.conns).values() {
-            let _ = s.shutdown(Shutdown::Both);
+            cut(s);
         }
     }
 
@@ -3029,6 +3095,7 @@ impl Peers {
             phase: AtomicU8::new(0),
             answer: Mutex::new(Instant::now()),
             ended: Mutex::new(None),
+            cut: AtomicBool::new(false),
             reports: watch::reports(kind),
             task: task.as_ref().map(|t| t.id.clone()),
         });
@@ -3040,8 +3107,13 @@ impl Peers {
             }
             *lock(&flown.stream) = s.try_clone().ok();
             if let (Some(t), Ok(c)) = (&task, s.try_clone()) {
+                // (Run by a cancel, and when the request is taken from this thread: the
+                // thread that waits for the answer is told by the flag, wherever the
+                // connection's end does not wake it.)
+                let flown = flown.clone();
                 t.on_cancel(Box::new(move || {
-                    let _ = c.shutdown(Shutdown::Both);
+                    flown.cut.store(true, Ordering::Relaxed);
+                    cut(&c);
                 }));
             }
             ours = s.try_clone().ok();
@@ -3081,8 +3153,11 @@ impl Peers {
                 ApiError::new(502, format!("{label}: no response ({e})")).code("peer_unavailable"),
             ),
         };
-        let ended = || flown.ended().is_some() || cancelled();
-        let sent = peer.exchange(&req.method, &target, &headers, &req.body, None, &mut each, &ended);
+        let ended: Ended = {
+            let (flown, task) = (flown.clone(), task.clone());
+            Arc::new(move || flown.over() || task.as_ref().is_some_and(|t| t.cancelled()))
+        };
+        let sent = peer.exchange(&req.method, &target, &headers, &req.body, None, &mut each, Some(&ended));
         let mut flight = Flight {
             peer: peer.clone(),
             conn,
@@ -3351,6 +3426,188 @@ pub(crate) fn node_json(api: &Api) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What this thread ends is ended as on Windows: shutting a connection down wakes no
+        /// read that waits on it ([`cut`]).
+        pub(super) static DEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Waits for `ok`, thirty seconds at most.
+    fn within(what: &str, mut ok: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "{what}: not after 30 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A request's head and body, read from a connection (None: it ended first).
+    fn read_request(s: &mut TcpStream) -> Option<(String, String)> {
+        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+        let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+        loop {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    return Some((head.to_string(), body.to_string()));
+                }
+            }
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// A read that waits for a peer's answer ends when its request is ended, with nothing to
+    /// wake it: the head, and the body after the head. Until then it waits, however long.
+    #[test]
+    fn a_wait_for_an_answer_ends_with_its_request() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (done, held) = std::sync::mpsc::channel::<()>();
+        // The peer: a head that promises ten bytes and five of them to the first request,
+        // nothing to the second; both connections stay open.
+        let peer = std::thread::spawn(move || {
+            let (mut first, _) = l.accept().unwrap();
+            read_request(&mut first).unwrap();
+            first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345").unwrap();
+            let (mut second, _) = l.accept().unwrap();
+            read_request(&mut second).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(120));
+        });
+        for whole_head in [true, false] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let ended: Ended = {
+                let flag = flag.clone();
+                Arc::new(move || flag.load(Ordering::Relaxed))
+            };
+            let w = connect_plain(&addr).unwrap();
+            w.tcp().set_read_timeout(Some(LOOK)).unwrap();
+            let t0 = Instant::now();
+            let ender = std::thread::spawn(move || {
+                std::thread::sleep(LOOK * 4);
+                flag.store(true, Ordering::Relaxed);
+            });
+            let e = if whole_head {
+                let mut r = request(w, "POST", "/x", &[], b"{}", Some(ended)).unwrap();
+                let mut got = Vec::new();
+                assert!(r.read(&mut got).unwrap());
+                assert_eq!(got, b"12345");
+                r.read(&mut got).unwrap_err()
+            } else {
+                request(w, "POST", "/x", &[], b"{}", Some(ended)).err().expect("no head came")
+            };
+            // (It waited through several looks, and not much longer than the last one.)
+            assert!(t0.elapsed() >= LOOK * 4, "{:?}", t0.elapsed());
+            assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+            assert!(e.to_string().contains("ended here"), "{e}");
+            ender.join().unwrap();
+        }
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    /// A request sent on to a peer, whose answer is not streamed, is cancelled on a system
+    /// that wakes no read when the connection is shut down (Windows; here [`DEAF`]): its
+    /// client has the cancel's error at once, and the peer is told to stop. The peer is a
+    /// listener of this test that lists a model, takes the request and never answers it.
+    #[test]
+    fn a_cancel_frees_a_request_no_read_wakes_for() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        // What the peer was asked: the names of the requests it holds, and of those it was
+        // told to stop.
+        let (taken, stopped) = (
+            Arc::new(Mutex::new(Vec::<String>::new())),
+            Arc::new(Mutex::new(Vec::<String>::new())),
+        );
+        let over = Arc::new(AtomicBool::new(false));
+        {
+            let (taken, stopped, over) = (taken.clone(), stopped.clone(), over.clone());
+            std::thread::spawn(move || {
+                for s in l.incoming() {
+                    let Ok(mut s) = s else { break };
+                    if over.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (taken, stopped, over) = (taken.clone(), stopped.clone(), over.clone());
+                    std::thread::spawn(move || {
+                        let Some((head, body)) = read_request(&mut s) else { return };
+                        let answer = |s: &mut TcpStream, body: &str| {
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                        };
+                        if !head.contains("Authorization: Bearer k") {
+                            // (A peer is asked without the key too: one that answers is not used.)
+                            let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                        } else if head.starts_with("GET /v1/cluster ") {
+                            let node = json!({"object": "cluster.node", "version": env!("CARGO_PKG_VERSION"),
+                                "models": [{"id": "far", "kind": "chat", "loaded": true, "requests": 0}]});
+                            answer(&mut s, &node.to_string());
+                        } else if head.starts_with("POST /v1/cluster/cancel ") {
+                            let v: Value = serde_json::from_str(&body).unwrap();
+                            lock(&stopped).push(v["request"].as_str().unwrap().to_string());
+                            answer(&mut s, "{}");
+                        } else {
+                            let name = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("X-Oxinfer-Forwarded: "))
+                                .unwrap_or_default()
+                                .to_string();
+                            lock(&taken).push(name);
+                            // (Never answered: the connection stays open until the test ends.)
+                            let t0 = Instant::now();
+                            while !over.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(120) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let opts = format!("keys_dir=none; learn_dir=none; prompt_cache=none; log=0; peer={addr},key=k");
+        let api = Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let asked = {
+            let api = api.clone();
+            std::thread::spawn(move || {
+                let body = json!({"model": "far", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+                match api.handle(&ApiRequest::post_json("/v1/chat/completions", &body)) {
+                    Output::Full(r) => (r.status, String::from_utf8_lossy(&r.body).into_owned()),
+                    Output::Stream { .. } => panic!("a stream"),
+                }
+            })
+        };
+        within("the request on the peer", || lock(&taken).len() == 1);
+        let name = lock(&taken)[0].clone();
+        let reqs = api.requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert_eq!(reqs[0].peer.as_deref(), Some(addr.to_string().as_str()));
+        // Cancelled, and nothing wakes the thread that waits for the peer's answer.
+        DEAF.with(|d| d.set(true));
+        assert!(api.cancel(&reqs[0].id));
+        DEAF.with(|d| d.set(false));
+        within("the cancelled request's answer", || asked.is_finished());
+        let (status, body) = asked.join().unwrap();
+        assert_eq!(status, 499, "{body}");
+        assert!(body.contains("\"cancelled\""), "{body}");
+        within("the peer told to stop the request", || lock(&stopped).contains(&name));
+        assert!(api.requests().is_empty());
+        over.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+    }
 
     #[test]
     fn peer_spec_syntax() {

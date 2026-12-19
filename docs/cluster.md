@@ -2618,7 +2618,17 @@ What the front does:
   (the status page, `Api::cancel`), or a client that goes away from a streamed response, closes
   the connection to the peer and tells it to stop the request (`POST /v1/cluster/cancel` with
   the name the front gave the request: a response that is not streamed is not written until it
-  is done, so the peer would not notice the closed connection). The peer's errors come back as
+  is done, so the peer would not notice the closed connection). The thread that waits for the
+  peer's answer is not left to the closed connection to wake it: it looks every 250 ms whether
+  its request was ended (a cancel, a client that left, the watch). Linux and macOS wake a read
+  on a connection that is shut down, Windows does not: there a cancelled request whose answer
+  is not streamed went on waiting, here and on the peer, until the system gave the half-closed
+  connection up, two minutes later. That is what the two image tests of `tests/cluster.rs`
+  took on the Windows runner, in each of the four runs looked at: 240 s for two such cancels
+  and 366 s for three, against 4 s on Linux; one run never ended at all. With the look, a
+  listener that takes a request and never answers it, and a cancel that wakes nothing, end
+  the request in under a second on Linux (`peer::tests`); on Windows it is compiled, not
+  run. The peer's errors come back as
   the peer worded them. The connection to the peer is kept for 2 s after a response and reused
   by the next request: a new one waits for the peer's listener to accept it, which looks for
   connections every 25 ms.
