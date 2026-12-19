@@ -155,11 +155,11 @@ pub(crate) enum Op {
     },
     /// The chosen experts' rows, MXFP4 read in place: `y[slot] = W[sel[slot]] x` (`x` one row
     /// for every slot, or with `per_slot` a row of `n_in` a slot), through the activation
-    /// with `act`. `base` holds the experts (two buffers where they are in two files, else one
-    /// twice) and `tab` ([`Builder::offsets`]) where each one's codes and scales start, the
-    /// top bit set for the second buffer.
+    /// with `act`. `base` holds the experts (two of [`Builder::wrap`] where they are in two
+    /// files, else one twice) and `tab` ([`Builder::offsets`]) where each one's codes and
+    /// scales start, the top bit set for the second buffer.
     Xp {
-        base: [Wrap; 2],
+        base: [usize; 2],
         tab: usize,
         x: Tb,
         per_slot: bool,
@@ -256,8 +256,12 @@ pub(crate) struct Builder {
     pipes: Vec<Id>,
     arena: usize,
     consts: Vec<u8>,
-    own: Vec<Id>,
+    wraps: Vec<Held>,
 }
+
+/// Host memory wrapped for an engine: its address and bytes, and its buffer while the device
+/// has it ([`Engine::give_back`]).
+type Held = (usize, usize, Option<Wrap>);
 
 impl Builder {
     pub(crate) fn new(be: &'static MetalBackend) -> Option<Self> {
@@ -266,7 +270,7 @@ impl Builder {
             pipes: compile(be)?,
             arena: 0,
             consts: Vec::new(),
-            own: Vec::new(),
+            wraps: Vec::new(),
         })
     }
 
@@ -325,19 +329,14 @@ impl Builder {
     }
 
     /// Host memory the device reads in place for as long as the engine lives (the caller keeps
-    /// it alive and unmoved that long), in the queue's residency set where there is one.
-    /// None where it cannot be wrapped without a copy.
-    pub(crate) fn wrap(&mut self, ptr: *const u8, len: usize) -> Option<Wrap> {
-        let (id, off) = self.be.wrap_raw(ptr, len)?;
-        self.own.push(id);
-        let f = Fns::new(self.be);
-        if f.contents(id) as usize + off != ptr as usize {
-            return None;
-        }
-        if let Some(r) = &self.be.residency {
-            r.update(&[id], true);
-        }
-        Some((id, off))
+    /// it alive and unmoved that long), in the queue's residency set where there is one: its
+    /// place among the engine's wraps, for [`Op::Xp`]. None where it cannot be wrapped
+    /// without a copy.
+    pub(crate) fn wrap(&mut self, ptr: *const u8, len: usize) -> Option<usize> {
+        let w = wrap(self.be, ptr, len)?;
+        resident(self.be, &[w], true);
+        self.wraps.push((ptr as usize, len, Some(w)));
+        Some(self.wraps.len() - 1)
     }
 
     /// Whether the queue keeps wrapped memory resident (a residency set): without one a wrap
@@ -364,7 +363,7 @@ impl Builder {
             arena_bytes: self.arena,
             consts,
             steps,
-            own: std::sync::Mutex::new(std::mem::take(&mut self.own)),
+            wraps: std::sync::RwLock::new(std::mem::take(&mut self.wraps)),
             lock: std::sync::Mutex::new(()),
         })
     }
@@ -373,14 +372,8 @@ impl Builder {
 impl Drop for Builder {
     fn drop(&mut self) {
         // (An engine that was not finished: its wraps go.)
-        if let Some(r) = &self.be.residency
-            && !self.own.is_empty()
-        {
-            r.update(&self.own, false);
-        }
-        for &id in &self.own {
-            release(self.be, id);
-        }
+        let ws: Vec<Wrap> = self.wraps.iter().filter_map(|w| w.2).collect();
+        unwrap(self.be, &ws);
     }
 }
 
@@ -422,7 +415,7 @@ pub(crate) struct Engine {
     arena_bytes: usize,
     consts: Id,
     steps: Vec<Step>,
-    own: std::sync::Mutex<Vec<Id>>,
+    wraps: std::sync::RwLock<Vec<Held>>,
     /// One pass at a time: the arena is the pass's.
     lock: std::sync::Mutex<()>,
 }
@@ -433,15 +426,16 @@ unsafe impl Sync for Engine {}
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let own = std::mem::take(self.own.get_mut().unwrap_or_else(|p| p.into_inner()));
-        if let Some(r) = &self.be.residency
-            && !own.is_empty()
-        {
-            r.update(&own, false);
-        }
-        for &id in own.iter().chain([&self.arena, &self.consts]) {
-            release(self.be, id);
-        }
+        let ws: Vec<Wrap> = self
+            .wraps
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|w| w.2)
+            .collect();
+        unwrap(self.be, &ws);
+        release(self.be, self.arena);
+        release(self.be, self.consts);
     }
 }
 
@@ -481,22 +475,35 @@ impl Arena<'_> {
 }
 
 impl Engine {
-    /// Gives back buffers of [`Builder::wrap`] (out of the residency set, released: their
-    /// pages are the system's to drop again), once no pass runs. No step that binds them may
-    /// run afterwards.
-    pub(crate) fn give_back(&self, ws: &[Wrap]) {
+    /// Gives the memory of [`Builder::wrap`] back to the system (its buffers out of the
+    /// residency set and released: a buffer the device has read keeps its pages in memory for
+    /// as long as it lives), once no pass runs. No step that binds a wrap may run until
+    /// [`Engine::take_back`].
+    pub(crate) fn give_back(&self) {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut own = self.own.lock().unwrap_or_else(|p| p.into_inner());
-        let ids: Vec<Id> = ws.iter().map(|w| w.0).filter(|id| own.contains(id)).collect();
-        if let Some(r) = &self.be.residency
-            && !ids.is_empty()
-        {
-            r.update(&ids, false);
+        let mut wraps = self.wraps.write().unwrap_or_else(|p| p.into_inner());
+        let ws: Vec<Wrap> = wraps.iter_mut().filter_map(|w| w.2.take()).collect();
+        unwrap(self.be, &ws);
+    }
+
+    /// Wraps the memory of [`Builder::wrap`] again after [`Engine::give_back`]: whether the
+    /// device has all of it (else none).
+    pub(crate) fn take_back(&self) -> bool {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut wraps = self.wraps.write().unwrap_or_else(|p| p.into_inner());
+        for i in 0..wraps.len() {
+            if wraps[i].2.is_none() {
+                wraps[i].2 = wrap(self.be, wraps[i].0 as *const u8, wraps[i].1);
+            }
+            if wraps[i].2.is_none() {
+                let ws: Vec<Wrap> = wraps.iter_mut().filter_map(|w| w.2.take()).collect();
+                unwrap(self.be, &ws);
+                return false;
+            }
         }
-        for id in &ids {
-            release(self.be, *id);
-        }
-        own.retain(|id| !ids.contains(id));
+        let ws: Vec<Wrap> = wraps.iter().filter_map(|w| w.2).collect();
+        resident(self.be, &ws, true);
+        true
     }
 
     /// Runs steps `range` on `rows` rows: `before` fills the pass's inputs, `host` computes
@@ -795,6 +802,10 @@ impl Engine {
                 // (About four blocks of 32 values a lane.)
                 let nr = (4 / (n_in / 32).div_ceil(32).max(1)).clamp(1, 4);
                 e.pipe(self.pipes[P_XP]);
+                let base = {
+                    let w = self.wraps.read().unwrap_or_else(|p| p.into_inner());
+                    base.map(|i| w[i].2.expect("a step on experts that were given back"))
+                };
                 e.buf(base[0].0, base[0].1, 0);
                 e.buf(base[1].0, base[1].1, 6);
                 e.buf(self.consts, tab, 1);

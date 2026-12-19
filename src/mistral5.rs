@@ -2884,11 +2884,17 @@ impl<'a> Mistral5Model<'a> {
     }
 
     /// Tests: gives the routed experts a Metal device kept in memory back to the system, as
-    /// memory pressure does.
+    /// memory pressure does, or with `back` has the device take them again as when memory is
+    /// free again. Whether the device has them afterwards.
     #[doc(hidden)]
-    pub fn metal_give_back(&self) {
+    pub fn metal_give_back(&self, back: bool) -> bool {
         #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
-        self.dev_give_back("asked to");
+        return self.dev_give_back(back);
+        #[allow(unreachable_code)]
+        {
+            let _ = back;
+            false
+        }
     }
 
     /// Whether the experts' pages may be locked in memory for a device to read them in place:

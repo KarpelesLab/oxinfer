@@ -126,13 +126,16 @@ pub(super) struct Plan {
     /// The blocks again with every mixture's routed experts on the host, where `body` has any
     /// on the device: what a pass runs once they were given back ([`Plan::give_back`]).
     body_host: Option<std::ops::Range<usize>>,
-    /// The buffers over the experts in the mapped files, and their bytes.
-    xwraps: Vec<Wrap>,
+    /// The bytes of the mapped files the device keeps in memory for the experts.
     xbytes: usize,
     /// Whether the experts were given back; a pass holds it for reading.
     given_back: std::sync::RwLock<bool>,
-    /// When the system's memory pressure was last asked (ms since the plan was built).
+    /// When the system's memory pressure was last asked and when experts given back may
+    /// return (ms since the plan was built), and how long they stay away the next time
+    /// (doubled each time, up to an hour).
     asked_at: std::sync::atomic::AtomicU64,
+    back_at: std::sync::atomic::AtomicU64,
+    away_ms: std::sync::atomic::AtomicU64,
     born: crate::clock::Instant,
     /// Where the routed experts are computed and why, for the load's report.
     why: String,
@@ -143,10 +146,6 @@ pub(super) struct Plan {
     /// The routed experts of every mixture are the device's.
     experts: bool,
 }
-
-// SAFETY: `xwraps` are Metal buffers of the engine, given back under its lock and once.
-unsafe impl Send for Plan {}
-unsafe impl Sync for Plan {}
 
 fn backend() -> Option<&'static MetalBackend> {
     crate::gpu::active()?.as_any()?.downcast_ref::<MetalBackend>()
@@ -320,13 +319,12 @@ impl Plan {
             });
         }
         let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut xwraps: Vec<Wrap> = Vec::new();
         let mut xbytes = 0;
         // The blocks, then (where a mixture's experts are the device's) the blocks again with
         // all of them on the host: the same buffers, for a pass after the experts were given
         // back to the system.
         for force_host in [false, true] {
-            if force_host && xwraps.is_empty() {
+            if force_host && xbytes == 0 {
                 break;
             }
             let start = e.steps.len();
@@ -396,8 +394,6 @@ impl Plan {
                             Some(b.offsets(&offs))
                         };
                         let (t1, t2) = (tab(&mut b, 0)?, tab(&mut b, 1)?);
-                        xwraps.push(first);
-                        xwraps.extend(me.spans.get(1).map(|_| base[1]));
                         xbytes += me.spans.iter().map(|sp| sp.1).sum::<usize>();
                         Some((base, t1, t2))
                     });
@@ -681,7 +677,7 @@ impl Plan {
         } else if experts {
             format!(
                 "the routed experts read in place on the device ({:.1} GB of the mapped checkpoint kept in memory for it; given back, \
-                 and computed on the CPU, if the system reports memory pressure)",
+                 and computed on the CPU, while the system reports memory pressure)",
                 xbytes as f64 / 1e9
             )
         } else {
@@ -716,10 +712,11 @@ impl Plan {
             replay,
             eng: b.finish(e.steps)?,
             body_host,
-            xwraps,
             xbytes,
             given_back: std::sync::RwLock::new(false),
             asked_at: std::sync::atomic::AtomicU64::new(0),
+            back_at: std::sync::atomic::AtomicU64::new(0),
+            away_ms: std::sync::atomic::AtomicU64::new(60_000),
             born: crate::clock::Instant::now(),
             why,
             isl: e.isl,
@@ -737,8 +734,9 @@ impl Plan {
 impl Plan {
     /// Gives the experts' pages back to the system (a buffer the device has read keeps its
     /// pages in memory for as long as it lives): from the next pass on the routed experts are
-    /// the host's, read from the mapped files as any reader does. Once: they do not return.
+    /// the host's, read from the mapped files as any reader does, until [`Plan::take_back`].
     fn give_back(&self, because: &str) {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.body_host.is_none() {
             return;
         }
@@ -747,16 +745,35 @@ impl Plan {
             return;
         }
         *gone = true;
-        self.eng.give_back(&self.xwraps);
-        crate::gpu::warn(format!(
-            "Mistral 5 on Metal: {because}: the {:.1} GB of routed experts the device kept in memory are given back to the system \
-             and computed on the CPU from now on, slower (the same replies within rounding); load again to have them back",
-            self.xbytes as f64 / 1e9
-        ));
+        self.eng.give_back();
+        let away = self.away_ms.load(Relaxed);
+        self.back_at.store(self.born.elapsed().as_millis() as u64 + away, Relaxed);
+        self.away_ms.store((away * 2).min(3_600_000), Relaxed);
+        eprintln!(
+            "[Mistral 5 on Metal: {because}: the {:.1} GB of routed experts the device kept in memory are given back to the system \
+             and computed on the CPU, slower (the same replies within rounding); they return once memory has been free again \
+             for {} s]",
+            self.xbytes as f64 / 1e9,
+            away / 1000
+        );
     }
 
-    /// [`Plan::give_back`] when the system reports memory pressure (asked at most every 100
-    /// ms: a sysctl).
+    /// The experts on the device again: whether it has them.
+    fn take_back(&self, because: &str) -> bool {
+        let mut gone = self.given_back.write().unwrap_or_else(|p| p.into_inner());
+        if *gone && self.eng.take_back() {
+            *gone = false;
+            eprintln!(
+                "[Mistral 5 on Metal: {because}: the routed experts are read in place on the device again ({:.1} GB kept in memory)]",
+                self.xbytes as f64 / 1e9
+            );
+        }
+        !*gone
+    }
+
+    /// [`Plan::give_back`] when the system reports memory pressure, and [`Plan::take_back`]
+    /// once there has been none for a while and the experts fit what is free beside the
+    /// system's reserve and a tenth of the memory (asked at most every 100 ms: two sysctls).
     fn mind_pressure(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.body_host.is_none() {
@@ -767,8 +784,20 @@ impl Plan {
         if now < last + 100 || self.asked_at.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
             return;
         }
-        if crate::platform::memory_pressure().is_some_and(|l| l >= 2) {
+        let pressed = crate::platform::memory_pressure().is_some_and(|l| l >= 2);
+        let gone = *self.given_back.read().unwrap_or_else(|p| p.into_inner());
+        if pressed && !gone {
             self.give_back("the system reports memory pressure");
+        } else if gone {
+            // (Short, or not room enough yet: the wait starts again.)
+            let room = crate::platform::total_memory().map_or(0, |t| t / 10) + crate::platform::memory_reserve();
+            let free = !pressed && crate::platform::free_memory().is_some_and(|f| f >= self.xbytes as u64 + room);
+            if !free {
+                let away = self.away_ms.load(Relaxed) / 2;
+                self.back_at.store(now + away, Relaxed);
+            } else if now >= self.back_at.load(Relaxed) {
+                self.take_back("memory is free again");
+            }
         }
     }
 }
@@ -845,9 +874,14 @@ impl Mistral5Model<'_> {
     }
 
     /// [`Mistral5Model::metal_give_back`].
-    pub(super) fn dev_give_back(&self, because: &str) {
-        if let Some(p) = self.dev_plan() {
-            p.give_back(because);
+    pub(super) fn dev_give_back(&self, back: bool) -> bool {
+        match self.dev_plan() {
+            Some(p) if back => p.take_back("asked to"),
+            Some(p) => {
+                p.give_back("asked to");
+                false
+            }
+            None => false,
         }
     }
 
