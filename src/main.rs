@@ -2379,7 +2379,18 @@ fn run_session(args: &Args) -> Result<()> {
     let mut media = attachments(args);
     let mut turn = |e: &mut Engine, text: &str| -> Result<()> {
         let mut out = std::io::stdout();
+        // (Reasoning and the reply's text are separate messages for some models, Muse Glimmer's
+        // for one, with nothing printable between them: a line break where one ends and the
+        // other starts, unless the text printed so far ends with one.)
+        let (mut thinking, mut at_line_start) = (false, true);
         let mut print = |d: &oxinfer::engine::Delta| {
+            if !d.text.is_empty() {
+                if d.thinking != thinking && !at_line_start {
+                    let _ = out.write_all(b"\n");
+                }
+                thinking = d.thinking;
+                at_line_start = d.text.ends_with('\n');
+            }
             let _ = out.write_all(d.text.as_bytes());
             let _ = out.flush();
             Flow::Continue
