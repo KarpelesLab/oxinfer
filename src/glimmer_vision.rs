@@ -318,6 +318,10 @@ pub struct GlimmerVision<'a> {
     fc2: Lin<'a>,
     proj: Lin<'a>,
     text_hidden: usize,
+    /// An `mmproj` file's query and key rows: the two halves of a head side by side, pair by
+    /// pair (llama.cpp's rotary embedding turns adjacent values), as the text model's are in
+    /// its GGUF file.
+    interleaved: bool,
 }
 
 /// A preprocessed image: a grid of `rows` x `cols` patches, each `[3 * p * p]` normalized
@@ -493,6 +497,7 @@ impl<'a> GlimmerVision<'a> {
             fc2: load_lin(files, "model.vision_adapter.fc2.weight", ph, ph, Quant::Bf16)?,
             proj: load_lin(files, "model.vision_projection.weight", text_hidden, ph, Quant::Bf16)?,
             text_hidden,
+            interleaved: files.metadata("format") == Some("gguf"),
             cfg,
         })
     }
@@ -602,6 +607,11 @@ impl<'a> GlimmerVision<'a> {
         let mut hn = vec![0f32; n * h];
         let (mut q, mut k, mut v) = (vec![0f32; n * h], vec![0f32; n * h], vec![0f32; n * h]);
         let mut a = vec![0f32; n * inter];
+        let rot: fn(&mut [f32], &[f32], &[f32]) = if self.interleaved {
+            crate::kernels::apply_rope_interleaved
+        } else {
+            apply_rope
+        };
         for (b, &full) in self.blocks.iter().zip(&c.full) {
             layer_norm_rows(&x, h, &b.norm1, eps, &mut hn);
             linear_multi(
@@ -616,7 +626,7 @@ impl<'a> GlimmerVision<'a> {
             for buf in [&mut q, &mut k] {
                 for_chunks(buf, hd, true, |i, head| {
                     let j = i / nh;
-                    apply_rope(head, &cos[j * half..(j + 1) * half], &sin[j * half..(j + 1) * half]);
+                    rot(head, &cos[j * half..(j + 1) * half], &sin[j * half..(j + 1) * half]);
                 });
             }
             let att = if full || windows.len() == 1 {
@@ -715,5 +725,48 @@ mod tests {
         );
         assert_eq!(n("mm.2.weight"), "model.vision_projection.weight");
         assert!(mmproj_name("v.class_embd").is_none());
+    }
+
+    /// The tower of an `mmproj` file (query and key rows in llama.cpp's order, a patch
+    /// embedding per frame) gives the checkpoint's own tower's vectors.
+    #[test]
+    fn an_mmproj_file_is_the_checkpoint_s_tower() {
+        use crate::glimmer::tiny;
+        let dir = crate::testdir::path("glimmer-vision-mmproj");
+        let mut vision = tiny::tiny_vision();
+        // (The file does not say which layers see the whole image: the release's rule.)
+        vision["num_hidden_layers"] = 4.into();
+        vision["layer_types"] = serde_json::json!(["window_attention", "window_attention", "window_attention", "full_attention"]);
+        let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({"vision_config": vision}));
+        tiny::write_tiny(&dir, &config).unwrap();
+        let side = dir.join("mmproj-tiny.gguf");
+        tiny::write_tiny_mmproj(&dir, &side).unwrap();
+        assert_eq!(crate::pixtral::projector_type(&side).as_deref(), Some(PROJECTOR));
+
+        let own = GlimmerVisionConfig::load(&dir).unwrap().unwrap();
+        let theirs = GlimmerVisionConfig::from_mmproj(&side).unwrap();
+        assert_eq!(theirs.full, own.full);
+        assert_eq!(
+            (theirs.hidden_size, theirs.patch_temporal, theirs.side, theirs.projector_hidden_size),
+            (own.hidden_size, own.patch_temporal, own.side, own.projector_hidden_size)
+        );
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let other = open_mmproj(&side).unwrap();
+        let a = GlimmerVision::load(own, &files, 64).unwrap();
+        let b = GlimmerVision::load(theirs, &other, 64).unwrap();
+        let (w, h) = (24, 16);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 37 % 251) as u8).collect();
+        let img = a.preprocess(&rgb, w, h, 0).unwrap();
+        let (x, y) = (a.encode(&img), b.encode(&img));
+        assert_eq!(x.len(), y.len());
+        let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let diff = x.iter().zip(&y).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(top > 0.1 && diff <= 1e-4 * top, "vectors differ by {diff} (up to {top})");
+        // Read as a checkpoint's rows, the same file is another tower.
+        let mut wrong = GlimmerVision::load(GlimmerVisionConfig::from_mmproj(&side).unwrap(), &other, 64).unwrap();
+        wrong.interleaved = false;
+        let z = wrong.encode(&img);
+        let off = x.iter().zip(&z).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(off > 1e-2 * top, "the row order makes no difference here ({off} of {top})");
     }
 }

@@ -741,3 +741,95 @@ pub fn write_tiny_gguf(dir: &Path, path: &Path) -> Result<()> {
         .collect();
     std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }
+
+/// Writes the vision tower of the checkpoint in `dir` ([`write_tiny`]) as the `mmproj` file
+/// `path`, in float32, as the release's is laid out: llama.cpp's `clip` names, one patch
+/// embedding per frame, query and key rows (and biases) with their rotary pairs side by side.
+pub fn write_tiny_mmproj(dir: &Path, path: &Path) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let vc = &config["vision_config"];
+    let n = |k: &str| vc[k].as_u64().unwrap() as usize;
+    let (d, vi, vl, nh, ps) = (
+        n("hidden_size"),
+        n("intermediate_size"),
+        n("num_hidden_layers"),
+        n("num_attention_heads"),
+        n("patch_size"),
+    );
+    let (frames, positions) = (n("patch_temporal"), n("pos_emb_height") * n("pos_emb_width"));
+    let ph = config["projector_hidden_size"].as_u64().unwrap() as usize;
+    let h = config["text_config"]["hidden_size"].as_u64().unwrap() as usize;
+    let oh = d * n("merge_size") * n("merge_size");
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let get = |name: &str| files.f32(name).with_context(|| name.to_string());
+    let p = "model.vision_tower.";
+    let mut tensors: Vec<Values> = Vec::new();
+    let px = 3 * ps * ps;
+    let pe = get(&format!("{p}patch_embedder.patch_embedding.weight"))?;
+    for t in 0..frames {
+        let part: Vec<f32> = pe.chunks(px * frames).flat_map(|r| r[t * px..(t + 1) * px].to_vec()).collect();
+        let name = if t == 0 {
+            "v.patch_embd.weight".to_string()
+        } else {
+            format!("v.patch_embd.weight.{t}")
+        };
+        tensors.push((name, vec![d, 3, ps, ps], part));
+    }
+    let table = get(&format!("{p}patch_embedder.position_embedding_table.weight"))?;
+    tensors.push(("v.position_embd.weight".into(), vec![positions, d], table));
+    for (to, from) in [("pre_ln", "ln_pre"), ("post_ln", "ln_post")] {
+        for s in ["weight", "bias"] {
+            tensors.push((format!("v.{to}.{s}"), vec![d], get(&format!("{p}{from}.{s}"))?));
+        }
+    }
+    let hd = d / nh;
+    for l in 0..vl {
+        let (blk, lp) = (format!("v.blk.{l}."), format!("{p}layers.{l}."));
+        for (to, from, rows, cols) in [
+            ("ln1", "norm1", d, 0),
+            ("ln2", "norm2", d, 0),
+            ("attn_q", "attn.q_proj", d, d),
+            ("attn_k", "attn.k_proj", d, d),
+            ("attn_v", "attn.v_proj", d, d),
+            ("attn_out", "attn.proj", d, d),
+            ("ffn_up", "mlp.fc1", vi, d),
+            ("ffn_down", "mlp.fc2", d, vi),
+        ] {
+            let (mut w, mut b) = (get(&format!("{lp}{from}.weight"))?, get(&format!("{lp}{from}.bias"))?);
+            if matches!(to, "attn_q" | "attn_k") {
+                w = interleave_rows(&w, hd, cols);
+                b = interleave_rows(&b, hd, 1);
+            }
+            let shape = if cols == 0 { vec![rows] } else { vec![rows, cols] };
+            tensors.push((format!("{blk}{to}.weight"), shape, w));
+            tensors.push((format!("{blk}{to}.bias"), vec![rows], b));
+        }
+    }
+    for (i, (from, shape)) in [
+        ("model.vision_adapter.fc1.weight", vec![ph, oh]),
+        ("model.vision_adapter.fc2.weight", vec![ph, ph]),
+        ("model.vision_projection.weight", vec![h, ph]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        tensors.push((format!("mm.{i}.weight"), shape, get(from)?));
+    }
+    let eps = vc["layer_norm_eps"].as_f64().unwrap() as f32;
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("clip")),
+        ("general.type", Meta::Str("mmproj")),
+        ("clip.has_vision_encoder", Meta::Bool(true)),
+        ("clip.vision.projection_dim", Meta::U32(h as u32)),
+        ("clip.vision.patch_size", Meta::U32(ps as u32)),
+        ("clip.vision.embedding_length", Meta::U32(d as u32)),
+        ("clip.vision.feed_forward_length", Meta::U32(vi as u32)),
+        ("clip.vision.block_count", Meta::U32(vl as u32)),
+        ("clip.vision.attention.head_count", Meta::U32(nh as u32)),
+        ("clip.vision.attention.layer_norm_epsilon", Meta::F32(eps)),
+        ("clip.vision.spatial_merge_size", Meta::U32(n("merge_size") as u32)),
+        ("clip.vision.projector_type", Meta::Str(crate::glimmer_vision::PROJECTOR)),
+    ];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}

@@ -587,8 +587,13 @@ fn prepare_glimmer(
     // A GGUF model's tower: the mmproj file, under the checkpoint's names.
     let side = side.map(|p| crate::glimmer_vision::open_mmproj(&p)).transpose()?;
     let tower = crate::glimmer_vision::GlimmerVision::load(gc, side.as_ref().unwrap_or(files), text_hidden)?;
+    let loaded = t.elapsed().as_secs_f64();
+    if loaded > 0.5 {
+        eprintln!("[vision tower read in {loaded:.2}s]");
+    }
     let (mut text, mut feats) = (String::new(), Vec::new());
     for i in 0..src.n_images() {
+        let t = Instant::now();
         let (what, img) = src.image(i)?;
         let px = tower.preprocess(&img.data, img.width, img.height, args.max_soft_tokens)?;
         let emb = tower.encode(&px);
