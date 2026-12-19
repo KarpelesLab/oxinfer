@@ -314,6 +314,10 @@ struct St {
     runs_done: Vec<(u64, Option<Vec<f32>>)>,
     /// The last job was such a pass.
     last_runs: bool,
+    /// The requests of the last such pass whose first rows are due ([`ROWS_DUE`]), and when
+    /// the pass ended; none once a batched step ran.
+    due: Vec<u64>,
+    due_from: Option<Instant>,
     /// Batched steps wait ([`Group::hold_steps`]).
     steps_held: usize,
     /// Logits of finished batched rows by member (None: the batch failed).
@@ -379,6 +383,12 @@ const RUNS: u64 = u64::MAX - 1;
 /// first token as before (one batched step between its jobs), and only long prompts are held
 /// back. (Their own jobs are short too: the share after each is short.)
 const SHORT_PROMPT: usize = 256;
+
+/// After a pass that read several requests' prompts ([`prompt_run`]), the longest the next
+/// such pass waits for the batched step that gives those requests their first token (each
+/// puts its prompt's last token there as a row): the step is a twentieth of a pass's time,
+/// and without it the first tokens of a burst all waited for the last prompt to be read.
+const ROWS_DUE: Duration = Duration::from_millis(100);
 
 /// The scheduler of a model's concurrent sessions (see the module docs).
 pub struct Group {
@@ -492,11 +502,20 @@ impl Group {
         // jobs (a round, a long prompt's chunk) take turns with them.
         let runs = !st.runs.is_empty();
         let joins = |rem: usize| rem > 0 && rem <= SHORT_PROMPT;
+        // After such a pass, the step that holds its requests' first rows goes before the
+        // next one, once the rows are there (or were not in time): until then the requests
+        // take their turns to give them, as if no step were ready.
+        let due = !held && !st.due.is_empty() && st.due_from.is_some_and(|t| t.elapsed() < ROWS_DUE);
+        let coming = due && st.due.iter().any(|id| !st.pending.iter().any(|p| p.id == *id));
+        let ready = ready && !coming;
+        let gives = |id: u64| due && st.due.contains(&id);
         match next {
-            Some((id, rem)) if (joins(rem) || !runs || st.last_runs) && (!ready || held || st.last_batch || self.burst(st, rem)) => {
+            Some((id, rem))
+                if (joins(rem) || !runs || st.last_runs || gives(id)) && (!ready || held || st.last_batch || self.burst(st, rem)) =>
+            {
                 Grant::Solo(id)
             }
-            _ if runs && (!ready || held || st.last_batch) => Grant::Runs,
+            _ if runs && !due && (!ready || held || st.last_batch) => Grant::Runs,
             _ if ready && !held => Grant::Batch,
             _ => Grant::Wait,
         }
@@ -581,6 +600,15 @@ impl Group {
         // (A job waiting for the turn goes when the decoding requests' share ends.)
         let share = self.shared(&st).filter(|_| !st.queue.is_empty() || !st.runs.is_empty());
         let timeout = match (gather, share) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // (The next prompt pass goes when the last one's first rows had their time.)
+        let due = st
+            .due_from
+            .filter(|t| !st.runs.is_empty() && t.elapsed() < ROWS_DUE)
+            .map(|t| ROWS_DUE.saturating_sub(t.elapsed()).max(Duration::from_micros(100)));
+        let timeout = match (timeout, due) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -694,6 +722,8 @@ impl Group {
         st.holder = Some(BATCH);
         st.last_batch = true;
         st.last_runs = false;
+        st.due.clear();
+        st.due_from = None;
         st.last_long = false;
         st.stats.batches += 1;
         st.stats.rows += n as u64;
@@ -835,6 +865,8 @@ impl Group {
         }
         st.holder = None;
         st.freed = Some(Instant::now());
+        st.due = take.iter().map(|r| r.id).collect();
+        st.due_from = st.freed;
         self.cv.notify_all();
         st
     }
@@ -1295,6 +1327,8 @@ pub fn prompt_run<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, tok
         c.run.take()
     });
     drop(run);
+    // (Read by the last pass and here with what it has left: no first row comes of it yet.)
+    st.due.retain(|d| *d != id);
     st.runs.push(Run {
         id,
         model: model as *const M as usize,
@@ -1646,6 +1680,79 @@ mod tests {
         // (Long prompts: chunks of 1024 tokens, each a job of its request.)
         let (passes, _, alone) = case(512, &[2, 4], 300);
         assert_eq!((passes, alone), (0, 2), "long prompts keep their own passes");
+    }
+
+    /// After a pass that read several requests' prompts, the step that holds those requests'
+    /// first rows goes before the next such pass: it waits for the rows ([`ROWS_DUE`] at
+    /// most), then the step runs, then the next pass.
+    #[test]
+    fn a_step_goes_between_two_prompt_passes() {
+        let toy = Toy {
+            steps: AtomicUsize::new(0),
+            widest: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+        };
+        let g = Group::new(BatchOptions::default());
+        let (mut sess, tokens) = ([0usize; 2], [0u32; 4]);
+        let mut st = g.lock();
+        // A pass waits (request 9's prompt); requests 1 and 2 were just read by another.
+        st.runs.push(Run {
+            id: 9,
+            model: 0,
+            sess: 0,
+            tokens: tokens.as_ptr() as usize,
+            len: 4,
+            key: 0,
+            run: run_runs::<Toy>,
+        });
+        st.due = vec![1, 2];
+        st.due_from = Some(Instant::now());
+        st.last_runs = true;
+        st.decoding = 2;
+        assert_eq!(g.grant(&st), Grant::Wait, "the next pass went before the first rows came");
+        let row = |id: u64, s: &mut usize| Pending {
+            id,
+            since: Instant::now(),
+            model: &toy as *const Toy as usize,
+            sess: s as *mut usize as usize,
+            token: 0,
+            run: run_rows::<Toy>,
+            first: true,
+        };
+        let (a, b) = sess.split_at_mut(1);
+        st.pending.push(row(1, &mut a[0]));
+        assert_eq!(g.grant(&st), Grant::Wait, "a step without the second request's row");
+        // (The second request takes its turn to give it: the first one's row does not make
+        // the step ready before.)
+        st.queue.push_back((2, 0));
+        st.last_runs = false;
+        assert_eq!(g.grant(&st), Grant::Solo(2));
+        // (Another request's round waits for the next pass as before.)
+        st.queue[0] = (7, 0);
+        assert_eq!(g.grant(&st), Grant::Wait);
+        st.queue.clear();
+        st.pending.push(row(2, &mut b[0]));
+        assert_eq!(g.grant(&st), Grant::Batch, "the rows are there");
+        // Once the step ran, the next pass.
+        let mut st = g.run_batch(st);
+        assert!(st.due.is_empty() && st.due_from.is_none());
+        assert_eq!(g.grant(&st), Grant::Runs);
+        // Rows that do not come hold the next pass for `ROWS_DUE` only, and not at all while
+        // the steps are held (the tests that count a step's rows).
+        st.done.clear();
+        st.due = vec![1, 2];
+        st.due_from = Some(Instant::now());
+        st.last_batch = false;
+        assert_eq!(g.grant(&st), Grant::Wait);
+        st.steps_held = 1;
+        assert_eq!(g.grant(&st), Grant::Runs, "held steps hold the passes");
+        st.steps_held = 0;
+        st.due_from = Instant::now().checked_sub(2 * ROWS_DUE);
+        assert!(st.due_from.is_some());
+        assert_eq!(g.grant(&st), Grant::Runs, "the rows did not come in time");
+        st.runs.clear();
+        drop(st);
+        assert_eq!(sess, [1, 1]);
     }
 
     /// A request that gives its prompt's last token as a row while it holds the turn

@@ -251,9 +251,10 @@ and one mixture of its own, fed the last hidden state and the token just chosen)
 3 tokens, each from the one before, and the next pass verifies them with the last token, so
 the reply is the one plain decoding gives (`MtpRounds`; `mistral5::tests::mtp_head`, and on
 Nano the same 256 tokens for a code prompt, as stored, at q8 and from a q4 copy). It is
-**off by default** because on a DGX Spark it gains at most 10% on the release as stored and
-loses 7 to 12% on quantized weights: a pass of 4 rows costs about 1.9 steps (the weights are
-read once, the rows computed each alone), and the head's three drafts about half a step more.
+**off by default** because on a DGX Spark it gains at most 5% on the release as stored when
+the text is code and loses 13% on prose, and loses 18 to 27% on quantized weights: a pass of
+4 rows costs about 1.9 steps (the weights are read once, the rows computed each alone), and
+the head's three drafts come on top.
 
 | Nano, DGX Spark, 256 tokens of Python | tokens a pass | tok/s plain | tok/s with `--mtp` |
 |---|---|---|---|
@@ -262,12 +263,23 @@ read once, the rows computed each alone), and the head's three drafts about half
 | release, `--quant q8`, CUDA | 2.53 | 16.3 | 14.3 |
 | `--save-quantized` q4 copy, CUDA | 2.56 | 18.9 | 17.5 |
 | AtomicChat `Q4_K_M` GGUF with Serveurperso's `mtp-*.gguf`, CUDA | 2.44 | 14.8 | 14.2 |
-| release, CUDA, the steps on the device (December 19, 192 tokens) | | 17.0 to 18.8 | 13.4 |
+| release, CUDA, the steps on the device (December 19, 192 tokens of Python) | 2.34 | 17.2 and 18.2 | 18.1 and 18.7 |
+| the same, 192 tokens of prose (how the tides work) | 1.96 | 17.4 and 18.2 | 15.3 and 15.6 |
+| release, `--quant q4`, CUDA, the steps on the device, Python | 2.31 | 31.3 and 32.2 | 26.0 and 26.4 |
+| the same, prose | 2.06 | 31.3 and 32.5 | 22.9 and 23.6 |
 | ox-ox `BF16-MXFP4-MTP` GGUF (the head in the file), CUDA, the steps on the device | 2.09 | 13.3 to 15.5 | 12.7 to 13.0 |
 | the same file, CPU | 2.06 | 11.1 | 10.3 |
 
-With the steps on the device the head loses more than it did: a plain step got faster and
-a round's passes of several rows did not get faster by as much.
+With the steps on the device a round is no cheaper than the steps it replaces (two runs of
+each, new processes, `--no-lookup` for the plain ones; an earlier run of this page gave 13.4
+tok/s for the head on the release, which these do not reproduce). A round is one pass of
+up to 4 rows, about 100 ms where a step takes 55, and the head's drafts: three one-row passes
+of its attention block, its mixture and the vocabulary's projection (`--profile`: that
+projection takes 11.8 ms a token with the head against 6.7 without). **The drafts cannot be
+rows of one pass**: each is made from the token the one before chose, so they are three
+passes in a row, and they are on the device's kernels already (the same one-row products as
+a step's). At 2.34 tokens a pass the head gains 3 to 5% on the release, at 1.96 it loses
+13%, and on q4, where a step is cheaper, it loses at both. So it stays a switch.
 
 Prompt lookup drafting (the default, [speculative-decoding.md](speculative-decoding.md)) is
 verified by the same passes. With a device active it may propose more tokens than a short
@@ -316,8 +328,10 @@ The replies are the same text as before in each row, and the same on the device,
 experts on the host and on the CPU. These are whole runs of a new process, which locks each
 routed expert's pages at its first use (below): before the lock was added the same runs
 gave 138.4 tok/s for the prompt and 18.8, 23.9 and 30.9 tok/s for the three formats, which
-is what a server's later requests see. A 97-token prompt takes 2.0 to 2.7 s in a new
-process (1.3 to 1.6 s with the experts on the host).
+is what a server's later requests see. A 97-token prompt took 2.0 to 2.7 s in a new
+process then (1.3 to 1.6 s with the experts on the host); since the evening of December 19
+the experts are locked on a thread of their own from the load, and a 110-token prompt in a
+new process takes 0.92 to 0.93 s (below).
 
 Decoding is bound by memory bandwidth: the release reads 9.4 GB a token (the bf16 trunk and
 shared experts; the 10 routed experts of each of the 28 mixtures are 0.9 GB of it), `--quant q8` 5.8 GB
@@ -367,6 +381,47 @@ prompts of 81 tokens are 2603 tokens, 19 s of the device's time at the long pass
 and past 8 requests the steps are two to four passes a round: 16 and 32 requests get no
 more together than 8 do. The shared system prompt is read once: the other 15 or 31 requests
 report 539 of their 554 prompt tokens as cached.
+
+**Prompts read together** (the evening of December 19). The short prompts (256 tokens or
+fewer left to read) of requests that wait together are now rows of one pass, at most
+`prompt_rows` tokens a pass (model option, default 512; `0`: a pass each, as before;
+`Mistral5Model::forward_runs`, [server.md](server.md#concurrent-requests)), and one batched
+step runs between two such passes. Each request's states are the bits of its own pass:
+every product goes where a pass of that request's length sends it, the rows of a GEMM do
+not depend on each other, and what belongs to a session (recurrence, attention, indexer)
+is computed for it alone (`mistral5_check --runs 8` on Nano: 307,200 of 307,200 hidden
+values of 8 prompts of 100 tokens the same bits and no value of the next step different, as
+stored, at q8 and at q4; 65.6, 48.7 and 51.5 tok/s one after another, 99.7, 90.5 and 93.5
+together). Through the server (`serve --parallel 32`, 96 tokens each, `tools/bench/serve_burst.py`;
+`different`: prompts of 81 to 89 tokens; `shared`: a system prompt of about 500 tokens and
+a different question each; before is master's binary the same evening, one run each):
+
+| requests | first token before: earliest, median, latest | after | tok/s together before | after |
+|---|---|---|---|---|
+| 1, different | 7.9 s (the first request after the load) | 8.1 s | 7.9 | 8.5 |
+| 4, different | 1.6, 3.8, 4.9 s | 3.9, 3.9, 3.9 s | 26.8 | 29.5 |
+| 16, different | 2.0, 10.4, 17.1 s | 10.6, 11.9, 12.0 s | 34.9 | 38.5 |
+| 32, different | 1.9, 18.0, 29.5 s | 9.6, 18.9, 19.2 s | 37.7 | 41.5 |
+| 1, shared | 3.9 s | 3.8 s | 10.9 | 11.2 |
+| 4, shared | 4.1, 4.5, 5.0 s | 4.2, 4.2, 4.2 s | 25.7 | 27.6 |
+| 16, shared | 4.0, 8.0, 11.2 s | 6.1, 6.3, 6.3 s | 38.6 | 42.9 |
+| 32, shared | 4.6, 12.9, 16.2 s | 9.3, 9.6, 9.7 s | 41.6 | 45.2 |
+
+Every reply is the text its request gets alone on a server of its own, in every row before
+and after (1, 4, 16 and 32 of them), and `/health` counts no host fallback. What it buys is
+the latest first token (29.5 to 19.2 s for 32 different prompts, 16.2 to 9.7 s with a shared
+one) and 7 to 11% more tokens a second together. **The median first token of different
+prompts is not better** (10.4 to 11.9 s for 16, 18.0 to 18.9 s for 32) and the earliest is
+later: reading the prompts is bound by the device, 100 to 160 tok/s whether they are one
+pass or sixteen (a pass of 7 prompts, 493 tokens, takes 3.1 s), so 16 prompts are 12 s of it
+either way, and read together they are done together where one after another the first was
+done first. The trace of a burst of 16 shows 7 first rows in one step right after the first
+pass of 7 prompts, yet the clients saw their first text only after the next pass: a reply's
+first token is one step and its second waits for a pass of 3 to 4 s. Giving the replies a
+share of the time between two prompt passes would bring the earliest back and make the
+latest later; it was not tried. With `prompt_rows=0` the figures are the old ones (16
+different: 2.8, 9.9, 16.6 s and 35.5 tok/s), with 256 and 1024 they are within the runs'
+spread of the default's.
 
 The experts read in place against `OXINFER_MISTRAL5_EXPERTS=repack` (the int8-activation
 kernels and the int8 GEMM of the GGUF path, 50 GB more memory and a copy at the load):
@@ -433,13 +488,34 @@ which are nearly all of a step's time:
   a quiet run's (KL 8.1e-4, the ten highest in another order at 3 of 17 positions), and a
   65,536-token one read during a download 0.042. With the experts on the host the same two
   runs are the same bytes, and with the pages locked they are too (three runs of three
-  under that pressure). The lock is paid once an expert and process: a first 97-token
-  prompt takes 2.0 to 2.7 s where it took 1.3, and the figures of this page are those
-  with it unless they say otherwise. So on a DGX Spark the
-  experts a conversation has used stay in memory until the model is unloaded (at most 49.6
-  GB for Nano), where before they could be dropped and read again. A checkpoint larger
-  than the memory available at its load keeps its experts on the host, and so does one
-  whose lock the system refuses (`RLIMIT_MEMLOCK`).
+  under that pressure). The figures of this page are those with the lock unless they say
+  otherwise.
+- **The lock's cost, and when it is not taken.** Locking an expert at its first use made a
+  new process's first prompt slower (110 tokens, three runs each: 1.54 to 1.58 s; 1.56 to
+  1.58 s with the experts on the host). The experts are now locked from the load on a
+  thread of their own, a few dozen matrices at a time so that a request that needs others
+  is not held up, and the same prompt takes 0.92 to 0.93 s (1.55 to 1.63 s with
+  `OXINFER_MISTRAL5_PRELOCK=0`, which locks at first use as before). The price is memory
+  that stays: a server holds 44.6 GiB locked from its first request on (`VmLck` 46,792,716
+  kB), where locking at first use held 24.4 GiB after one request and 39.6 GiB after 106.
+  They are unlocked when the model is dropped, an idle unload included. The thread is not
+  started when the experts are more than half of the memory the system could give at the
+  load. `OXINFER_CUDA_LOCK_MAX_GB=N` caps what is locked. Where a lock is not to be had
+  (the cap, `RLIMIT_MEMLOCK`, or memory that other processes took since the load:
+  `platform::memory_headroom`), nothing fails: from then on every expert is the host's,
+  locked or not, so that a reply is not computed half one way and half the other, a line on
+  stderr says so once a request, `/health` counts the request in `host_fallbacks`, and the
+  device reads them again once locked memory was given back. Measured on Nano: with a cap
+  of 4 GB "4080 MB of weights are locked for the device already, as many as
+  OXINFER_CUDA_LOCK_MAX_GB allows" and 17.6 tok/s; with `ulimit -l` at 1 GB "the system
+  refuses to lock the weights the device reads in place (RLIMIT_MEMLOCK)" and 17.2 tok/s
+  (17.2 to 18.2 with the lock). A checkpoint larger than the memory available at its load
+  keeps its experts on the host as before.
+  (`cuda::tests::packed_mxfp4_rows_match_definition` and
+  `inplace_ggml_rows_match_definition` refuse a lock and take it back;
+  `tests/cuda_mistral5_gguf_experts.rs` counts the locked bytes while a model lives and
+  after it is dropped.) Not tried: memory that runs out while the thread is locking, on a
+  machine made short of it on purpose.
 - **A step's time on a DGX Spark**, as stored, once its experts' pages are locked: 53 ms, of which the recurrent blocks 20.0, the
   routed experts 10.7, the dense feed-forwards and shared experts 9.6, the vocabulary 6.4
   and the attention blocks 2.7 (`--profile`).
@@ -496,17 +572,41 @@ read in chunks of 1024, 16 steps after it, the session cut back to the prompt's 
 | 65,536, before | CUDA | 66.7 (109.2 -> 51.5) | | 8.1 and 10.7 | the same bits |
 | the same | CPU | 49.0 (71.8 -> 40.0) | | 6.3 and 7.6 | the same bits |
 
+The same again on the evening of December 19 with another text (this repository's
+documentation, which has more numbers and code in it than the Wikipedia text above), to go
+past 65,536:
+
+| prompt | where | prompt tok/s (first eighth -> last) | session | 16 steps after, tok/s | after going back |
+|---|---|---|---|---|---|
+| 16,384 | CUDA | 85.9 (119.1 -> 78.6) | 350.2 MiB | 15.0 and 16.6 | the same bits |
+| 16,384 | CPU | 62.7 | 350.2 MiB | 9.8 and 10.2 | the same bits |
+| 49,152 | CUDA | 83.2 (last eighth 73.0) | 1310.2 MiB | 15.5 and 16.8 | the same bits |
+| 65,536 | CUDA | 81.0 and 81.7 (103.4 and 107.0 -> 71.4 and 73.8) | 1310.2 MiB | 11.2 and 16.7, 11.3 and 16.8 | the same bits |
+| 65,536 | CPU | 54.5 (68.0 -> 49.8) | 1310.2 MiB | 8.3 and 10.9 | the same bits |
+| 131,072 | CUDA | 69.7 (96.1 -> 59.0), 31 minutes | 2590.2 MiB, 20.24 KiB a token | 8.4 and 15.8 | 4,194,304 of 4,194,304 logits the same bits |
+
 - **Memory** is what the page's first section says: 20 KiB a token for the 8 attention
   blocks' caches, which double their capacity as they grow (hence 27.55 KiB a token at 4096
   and 20.47 at 65,536), and about 30 MiB of recurrent state whatever the length. The process
   holds nothing else that grows. The full context would take 20 GiB a session.
+- **The steps do not slow down with the context as the table's first figure suggests.** The
+  first of the two step rates is low after 16,384, 65,536 and 131,072 tokens (15.0, 11.3,
+  8.4 tok/s) and not after 49,152 (15.5). The caches double their capacity as they grow, so
+  at a power of two the first step after the prompt is the one that moves the whole session
+  (1.3 GB at 65,536, 2.6 GB at 131,072), and the 16 steps took 0.46 s and 0.9 s longer the
+  first time than the second there; that copy was not timed by itself. The second figure is the steps themselves: 16.6 to 16.8 tok/s from 16,384 to
+  65,536 tokens and 15.8 at 131,072, where a short context gives 17 to 18.
 - **CPU against CUDA.** After 16,384 tokens the logits of the prompt's end and of 16 steps
   differ by at most 0.038 (KL at most 3.8e-7), with the same token chosen and the ten
   highest in the same order at 17 of 17 positions, and the 8 indexers choose the same
   positions but 2 of 16,384. After 65,536 tokens: at most 0.45 (KL 2.2e-3), the same token
   at 17 of 17 positions, the ten highest in the same order at 14 of 17, and 16,362 of 16,384
   chosen positions the same. That is float32 rounding carried through 65,536 steps of
-  recurrence, not a fault of either side.
+  recurrence, not a fault of either side. With the second text, after the experts' pages
+  were locked: at most 0.76 after 16,384 tokens (KL at most 8.9e-4, the same token at 17 of
+  17 positions, the ten highest in the same order at 14, 16,374 of 16,384 chosen positions
+  the same) and at most 0.39 after 65,536 (KL at most 1.4e-3, 17 of 17, 13 of 17, 16,357 of
+  16,384).
 - **What the indexers choose.** Of the 2048 positions a token attends to at 65,536, 279 to
   883 (by block) are among the latest 2048: most of what is attended to is far back.
 - **What slows down** is the indexers' scoring, which reads every cached position's key for
@@ -520,15 +620,33 @@ read in chunks of 1024, 16 steps after it, the session cut back to the prompt's 
   take 3.3 and the recurrent blocks 1.6, the last eighth of the prompt is read at 71.3
   tok/s instead of 51.5, and a step takes 59 to 88 ms instead of 93 to 123. What is left
   grows with the context all the same: a million positions are 0.5 GB of keys to read per
-  block and token.
+  block and token. At 131,072 tokens the attention blocks take 8.9 ms a token of a prompt
+  (6.6 at 65,536, 6.4 at 49,152, 4.5 at 16,384), the routed experts 3.6 and the recurrent
+  blocks 1.4.
+- **The scores on the device were tried and are not the default.** A CUDA kernel computes
+  the indexers' scores with the host's bits (`Backend::index_scores`: the eight partial
+  sums of `kernels::dot` in the same order, products and sums not fused; four scores of
+  every call are compared with the host's, and a difference sends the scoring back to the
+  host for good and says so). With it the 65,536-token prompt was read at 78.2 tok/s
+  against 81.0 and 81.7 without, the attention blocks at 7.1 ms a token against 6.6: this
+  kernel is no faster than the host's 20 cores, and where its time goes was not profiled.
+  All three runs give the same bytes (every logit of the
+  prompt's end and of 16 steps, and the 16,384 chosen positions). It is a switch,
+  `OXINFER_MISTRAL5_DEVICE_INDEX=1`
+  (`cuda::tests::index_scores_are_the_hosts_bits`, `tests/cuda_mistral5.rs`). The highest
+  positions are now picked by one pass over the scores after finding the 2048th highest
+  (`mistral5::tests::top_positions_is_the_definition`), with no difference in the rates
+  above. So the cost that grows with the context is still there: it is the host's
+  arithmetic over every key, in an order that must not change for the bits to stay.
 - **A session after a long prompt** through the server (`serve --parallel 2`, a document of
   15,575 tokens as the system prompt and one question after another): the first request's
   first token after 163.7 and 165.8 s (two runs, 94 to 95 tok/s), the next two and the first question asked again
   after 0.34 to 0.39 s with 15,575 of 15,584 to 15,587 prompt tokens cached, 48 tokens of
   reply in 2.5 to 2.7 s, and the first question's reply the same the second time.
   `/health` counts no host fallback.
-- **Not run:** past 65,536 tokens. At the rates above a prompt of 262,144 tokens is hours of
-  reading on this machine, and the full 1,048,576 was not attempted.
+- **Not run:** past 131,072 tokens. At the rates above a prompt of 262,144 tokens is more
+  than an hour of reading on this machine (the last eighth of 131,072 was read at 59 tok/s)
+  and 5.2 GB of session, and the full 1,048,576 was not attempted.
 
 ## On a Mac (Metal)
 
@@ -904,7 +1022,7 @@ machine it fits in.
 - **Images come before their message's text**, wherever the request put them, as
   `mistral-common` encodes a message.
 - **Decisions** are not supported for this family; the request is refused.
-- **Contexts.** The longest prompt run on Nano is 65,536 tokens ([Long contexts](#long-contexts));
+- **Contexts.** The longest prompt run on Nano is 131,072 tokens ([Long contexts](#long-contexts));
   the 1,048,576-token context is what the caches are sized for, not something that was run.
 - **GGUF files run on real weights**: AtomicChat's Nano `Q4_K_M` and `IQ2_S` (llama.cpp's
   `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16) on the DGX Spark; that repository no

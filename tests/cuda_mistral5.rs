@@ -41,6 +41,7 @@ fn mistral5_prompt_products_on_the_device() {
         std::env::set_var("OXINFER_CUDA_MIN_T", "2");
         std::env::set_var("OXINFER_CUDA_MIN_FLOPS", "0");
         std::env::set_var("OXINFER_MISTRAL5_DEVICE_STEP_MIN", "0");
+        std::env::set_var("OXINFER_MISTRAL5_DEVICE_INDEX", "1");
         std::env::set_var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN", "0");
     }
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);

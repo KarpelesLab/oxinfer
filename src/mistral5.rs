@@ -1810,12 +1810,15 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
 /// host's cores are done before a submission is.
 const DEVICE_INDEX_MIN: usize = 1 << 22;
 
-/// [`DEVICE_INDEX_MIN`], `OXINFER_MISTRAL5_DEVICE_INDEX_MIN` (tests), or with
-/// `OXINFER_MISTRAL5_DEVICE_INDEX=0` never.
+/// The floor of [`index_select_device`]: never unless `OXINFER_MISTRAL5_DEVICE_INDEX=1`, then
+/// [`DEVICE_INDEX_MIN`] or `OXINFER_MISTRAL5_DEVICE_INDEX_MIN` (tests). Off by default
+/// because it measured no faster than the host's cores: Nano on a DGX Spark read a
+/// 65,536-token prompt at 78.2 tok/s with it and 81.0 without (the attention blocks 7.1
+/// against 6.6 ms a token), the same bits either way.
 fn device_index_min() -> usize {
     static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
-        if std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "0") {
+        if !std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "1") {
             return usize::MAX;
         }
         std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN")
@@ -1832,9 +1835,7 @@ fn device_index_min() -> usize {
 /// them or the call is too small for it ([`device_index_min`]).
 ///
 /// The scores are the same bits, so the positions are the same: nothing of a reply depends
-/// on which of the two scored. On a DGX Spark with Nano at 65,536 positions the host's
-/// cores took 6.8 ms a token of a prompt for them (docs/mistral-5.md has what the device
-/// takes).
+/// on which of the two scored. A switch, not the default ([`device_index_min`]).
 fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Option<Vec<Vec<u32>>> {
     let n = counts.len();
     let work = counts.iter().sum::<usize>().saturating_mul(ni * d);

@@ -490,11 +490,11 @@ fn pin_pages(m: &[u8]) -> bool {
 /// [`Backend::matvec_inplace`]). False where the system refuses (`RLIMIT_MEMLOCK`, too many
 /// mappings) and off unix. The lock lasts as long as the mapping, or until [`unpin_span`].
 ///
-/// On Linux the lock is taken on fault (`mlock2`, `MLOCK_ONFAULT`) and the pages are then
-/// brought in by one `madvise(MADV_POPULATE_READ)` (Linux 5.14; a byte of every page read
-/// where the system has none): plain `mlock` moves the pages in one at a time and took 0.5
-/// ms more for a matrix of 1.5 MB, 3 s of a 97-token prompt of Mistral 5 Nano whose experts
-/// were all in the page cache.
+/// On Linux the lock is taken on fault (`mlock2`, `MLOCK_ONFAULT`) and a byte of every page
+/// is read after it: plain `mlock` moves the pages in one at a time and took 0.5 ms more for
+/// a matrix of 1.5 MB, 3 s of a 97-token prompt of Mistral 5 Nano whose experts were all in
+/// the page cache, and with `madvise(MADV_POPULATE_READ)` in place of the reads a first
+/// prompt of 110 tokens took 2.9 to 3.0 s where it takes 1.55 to 1.63.
 fn pin_span(a: usize, e: usize) -> bool {
     #[cfg(unix)]
     {
@@ -502,8 +502,6 @@ fn pin_span(a: usize, e: usize) -> bool {
             fn mlock(addr: *const c_void, len: usize) -> i32;
             #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
             fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
-            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-            fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
         }
         if e <= a {
             return true;
@@ -513,19 +511,15 @@ fn pin_span(a: usize, e: usize) -> bool {
             /// `mlock2`'s number.
             const SYS_MLOCK2: std::ffi::c_long = if cfg!(target_arch = "aarch64") { 284 } else { 325 };
             const MLOCK_ONFAULT: std::ffi::c_int = 1;
-            const MADV_POPULATE_READ: i32 = 22;
             // SAFETY: whole pages of the caller's mapping; nothing is written.
             if unsafe { syscall(SYS_MLOCK2, a as *const c_void, e - a, MLOCK_ONFAULT) } == 0 {
-                // SAFETY: as above.
-                if unsafe { madvise(a as *mut c_void, e - a, MADV_POPULATE_READ) } != 0 {
-                    let ps = page_size();
-                    let mut sum = 0u8;
-                    for at in (a..e).step_by(ps) {
-                        // SAFETY: inside the caller's mapping.
-                        sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(at as *const u8) });
-                    }
-                    std::hint::black_box(sum);
+                let ps = page_size();
+                let mut sum = 0u8;
+                for at in (a..e).step_by(ps) {
+                    // SAFETY: inside the caller's mapping.
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(at as *const u8) });
                 }
+                std::hint::black_box(sum);
                 return true;
             }
         }
@@ -1827,6 +1821,9 @@ pub struct CudaBackend {
     /// Set when a lock of such a matrix's pages was refused: no more of them are taken until
     /// locked memory is given back ([`Backend::unlock_inplace`]).
     packed_off: std::sync::atomic::AtomicBool,
+    /// Why (the line of the refusal): every request whose matrices stay on the host for it
+    /// is told ([`CudaBackend::lock_declined`]).
+    packed_why: Mutex<String>,
     /// [`INDEX_SRC`]'s kernel, compiled at its first use (0: it did not compile, or gave
     /// other bits than the host once: [`Backend::index_scores`] declines from then on).
     index: std::sync::OnceLock<usize>,
@@ -1985,6 +1982,7 @@ impl CudaBackend {
             gg: Mutex::new(std::collections::HashMap::new()),
             packed_seen: Mutex::new(std::collections::HashMap::new()),
             packed_off: std::sync::atomic::AtomicBool::new(false),
+            packed_why: Mutex::new(String::new()),
             index: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
@@ -3775,12 +3773,26 @@ impl CudaBackend {
             (!ok).then(|| "the system refuses to lock the weights the device reads in place (RLIMIT_MEMLOCK)".to_string())
         };
         if let Some(why) = refused {
+            *self.packed_why.lock().unwrap_or_else(|p| p.into_inner()) = why.clone();
             self.packed_off.store(true, Ordering::Relaxed);
             drop(seen);
             crate::batch::on_host(&why);
             return false;
         }
         seen.extend(new);
+        true
+    }
+
+    /// Whether matrices read in place are left to the host after a refused lock
+    /// ([`Self::pin_ranges`]); this thread's request is then told so, as the one that met
+    /// the refusal was ([`crate::batch::on_host`], once a request): the requests after it
+    /// run on the host for the same reason and are counted too.
+    fn lock_declined(&self) -> bool {
+        if !self.packed_off.load(Ordering::Relaxed) {
+            return false;
+        }
+        let why = self.packed_why.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        crate::batch::on_host(&why);
         true
     }
 
@@ -4285,7 +4297,7 @@ impl Backend for CudaBackend {
         let fits = |j: &crate::gpu::PackedJob| {
             j.n_in.is_multiple_of(32) && j.codes.len() == j.n_out * j.n_in / 2 && j.scales.len() == j.n_out * j.n_in / 32
         };
-        if jobs.is_empty() || !host_rows() || self.packed_off.load(Ordering::Relaxed) || !jobs.iter().all(fits) || !self.bind() {
+        if jobs.is_empty() || !host_rows() || self.lock_declined() || !jobs.iter().all(fits) || !self.bind() {
             return false;
         }
         let Some(k) = self.packed_kernels() else { return false };
@@ -4453,7 +4465,7 @@ impl Backend for CudaBackend {
                 // file on a multiple of the file's alignment, 32.)
                 && (j.w.data.as_ptr() as usize).is_multiple_of(32)
         };
-        if !host_rows() || self.packed_off.load(Ordering::Relaxed) || !jobs.iter().all(fits) || !self.bind() {
+        if !host_rows() || self.lock_declined() || !jobs.iter().all(fits) || !self.bind() {
             return false;
         }
         let Some(k) = self.gg_kernels(kind) else { return false };
@@ -5864,6 +5876,11 @@ mod tests {
             !be.takes_inplace(kind, 256) && run(&a).is_none(),
             "read in place after a refused lock"
         );
+        // (The next request is told as well: its matrices are the host's for the same reason.)
+        let _ = crate::batch::take_on_host();
+        let lost = crate::batch::host_fallbacks().0;
+        assert!(run(&a).is_none());
+        assert!(crate::batch::host_fallbacks().0 > lost, "a later request was not told");
         set_lock_room(None);
         be.unlock_inplace(&[(a.data.as_ptr() as usize, a.data.len())]);
         assert_eq!(be.locked_inplace(), 0);

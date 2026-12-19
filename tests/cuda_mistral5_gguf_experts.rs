@@ -47,6 +47,7 @@ fn mistral5_gguf_experts_on_the_device() {
         std::env::set_var("OXINFER_CUDA_MIN_T", "2");
         std::env::set_var("OXINFER_CUDA_MIN_FLOPS", "0");
         std::env::set_var("OXINFER_MISTRAL5_DEVICE_STEP_MIN", "0");
+        std::env::set_var("OXINFER_MISTRAL5_DEVICE_INDEX", "1");
         std::env::set_var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN", "0");
         // (The locks are this test's to count: none taken ahead on another thread.)
         std::env::set_var("OXINFER_MISTRAL5_PRELOCK", "0");
