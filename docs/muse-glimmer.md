@@ -1,0 +1,301 @@
+# Muse Glimmer 1.5
+
+`meta-models/Muse-Glimmer-1.5-30B` (Meta, Apache-2.0; `model_type: muse_glimmer`) is a dense
+30B decoder with a perception encoder for images: text and images in, text out, reasoning at
+four strengths, tool calls, a context of 1,048,576 tokens. It comes in four forms, each with a
+DFlash-2 drafter of its own, and oxinfer reads all four as they are stored:
+
+| repository | what it holds | size | drafter |
+|---|---|---|---|
+| `meta-models/Muse-Glimmer-1.5-30B` | bf16 | 59.6 GB | `-assistant`, 5.5 GB |
+| `meta-models/Muse-Glimmer-1.5-30B-NVFP4` | ModelOpt mixed precision: NVFP4 weights, NVFP4 inputs of the MLPs, an NVFP4 / MXFP8 vision tower | 17.4 GB | `-NVFP4-assistant`, 1.9 GB |
+| `meta-models/Muse-Glimmer-1.5-30B-INT4` | packed 4-bit codes in groups of 256, a 4-bit / 8-bit vision tower | 16.1 GB | `-INT4-assistant`, 1.8 GB |
+| `meta-models/Muse-Glimmer-1.5-30B-GGUF` | the INT4 weights as `Q4_K` (`:Q4_K`), the tower as an mmproj file | 15.7 GB + 1.7 GB | `dflash-*.gguf` in the repository, 1.9 GB |
+
+The NVFP4 and INT4 forms are not conversions of the bf16 one: each was trained for its format
+(quantization-aware distillation), so they are run as stored and never requantized.
+`meta-models/Muse-Glimmer-1.5-30B-ExecuTorch` holds exported programs for Meta's own engine
+and is not loadable here.
+
+```sh
+oxinfer --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 -p "Why is the sky blue?"
+oxinfer --model meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K --image photo.jpg -p "What is this?"
+oxinfer serve --model glimmer=meta-models/Muse-Glimmer-1.5-30B-NVFP4,draft=auto
+```
+
+## The model
+
+The decoder (`glimmer.rs`) is Gemma 3's layer with a few changes, and runs as a variant of the
+Gemma engine (`model.rs`, `model_gpu.rs`): 52 layers of width 6656, an MLP of 19968, 32 query
+heads of 128 on 2 key / value heads, a vocabulary of 202,048.
+
+- Three layers in four attend to the last 2048 positions with a rotary embedding (theta
+  500,000); every fourth attends to the whole context with no position signal at all.
+- The token embedding goes through an RMS norm without a gain (and so do an image's soft
+  tokens); the two norms after a sublayer have an eps of their own.
+- Queries and keys are RMS-normed per head, queries then scaled; the attended values of every
+  head are gated per channel by a sigmoid of a projection of the layer's input before the
+  output projection.
+- The MLP is SwiGLU with SiLU. The head is not tied to the embedding; its logits are multiplied
+  by 0.196 and soft-capped at 20.
+
+The vision tower (`glimmer_vision.rs`) is a ViT of 50 layers of width 1536 (16 heads, MLP
+8960) over 14 x 14 pixel patches: a learned 32 x 32 position table resampled to the image's
+grid, a two-dimensional rotary embedding, attention within windows of 32 x 32 patches except
+in every fourth layer and the last, which see the whole image. Patches are merged 2 x 2, go
+through a two-layer adapter and a projection to the decoder's width, and stand in the prompt
+as one token per 28 x 28 pixels between `<|image_start|>` and `<|image_end|>`. An image is
+resized (Lanczos, as Pillow's) to the grid nearest its shape of at most 4096 tokens
+(`--max-soft-tokens` lowers the budget).
+
+## Checkpoints
+
+- **bf16** (`model-000NN-of-00012.safetensors`): read in place; `--quant q8` / `q4` quantize
+  at load and `--save-quantized DIR` writes the quantized copy, the vision tower included.
+- **NVFP4** (ModelOpt's `MIXED_PRECISION` package). Every matrix of the decoder, the embedding
+  and the head are E2M1 codes with an E4M3 scale per 16 and a factor per tensor
+  (`weight_scale`, `weight_scale_2`); they are repacked into ggml's NVFP4 blocks, which hold
+  the same codes and scales, and the kernels read those: no value changes. The three
+  projections of each MLP also carry an `input_scale`: the release is W4A4 there, the kernels
+  it is served with quantize what enters those projections to NVFP4 with that static scale,
+  and so does oxinfer (`glimmer::nvfp4_act`: the input rounded to bf16, blocks of 16, an E4M3
+  scale per block, E2M1 codes, the value rounded to bf16), at the MLP's input and between the
+  activation and the down projection. The quantizer is not continuous, so a rounding upstream
+  becomes another code: with these weights the CPU's decode kernels compute their products
+  in three int8 planes instead of one (at no cost in speed: 6.2 against 6.0 tok/s; on the
+  released weights it makes no measurable difference, see Agreement).
+  `--quant` changes nothing (the weights stay as stored) and `--save-quantized` says the
+  checkpoint is quantized already. The blocks are repacked at the load, so the process holds
+  about 31 GB while it loads (17.4 GB of file, 14.9 GB of blocks). In the vision tower `mlp.fc1` is NVFP4 and the
+  other matrices MXFP8 (E4M3 values with a power of two per 32, `weight_scale_inv`); both
+  are read as stored.
+- **INT4** (`weight_packed`, `weight_scale`, `weight_offset`: 4-bit codes with a float16
+  scale and fractional offset per 256 weights, `(q + offset) scale`): read as affine 4-bit
+  blocks. The vision tower's matrices are 4-bit with a scale and a minimum per 32, or int8
+  with a scale per 32.
+- **GGUF** (`general.architecture: muse-glimmer`): the INT4 codes stored as `Q4_K`, with the
+  query and key rows in the order of a rotary embedding over adjacent pairs and the norm
+  gains stored with their `1 +`. The projector file (`clip`, projector `muse-glimmer-1.5`)
+  holds the tower as `Q4_1` / `Q8_0`, its query and key rows (and biases) in that order of
+  pairs too and one patch embedding per frame, and is found beside the model (`--mmproj`
+  names another).
+
+## Chat format
+
+The release's `chat_template.jinja`, written out in `chat::GlimmerChat`:
+
+```text
+<|begin_of_text|><|start|>system<|message|>...<|eot|><|start|>user<|message|>...<|eot|>
+<|start|>assistant to=self<|message|>reasoning<|eom|>
+<|start|>assistant to=get_weather<|message|><atem:function_calls>...</atem:function_calls><|eom|>
+<|start|>tool get_weather<|message|><tool_output>...</tool_output><|eot|>
+<|start|>assistant to=user<|message|>the answer<|eot|>
+```
+
+The first message is always a system message: a fixed line, the knowledge cutoff, today's
+date, the system prompt given, the tools' declarations as JSON lines, the reasoning strength
+and the recipients a message may be addressed to. A reply is one or more messages of the
+assistant, each addressed to a recipient: `to=self` is reasoning, `to=commentary` text before
+tool calls, `to=NAME` a call of that tool (one call a message) and `to=user` the answer, which
+alone ends the turn. The server returns reasoning as `reasoning_content` on
+`/v1/chat/completions` and as a `thinking` block on `/v1/messages`, calls as `tool_calls` and
+`tool_use` blocks, streamed or not, and results go back in as `tool` messages. A forced call
+(`tool_choice`) and a JSON schema asked of the reply constrain the decoding from the message
+header on.
+
+The model always reasons; the strength is a number in the system message: 8 (`low`), 32
+(`medium`), 256 (`high`) or 512 (`xhigh`, the template's default, and what thinking mode
+without an effort gives). Without thinking mode it is 8.
+
+What a message says is text: the template breaks `<|` into `< |` in what it is given, and so
+does oxinfer, so a user cannot write a header into the prompt.
+
+The prompt is the template's for 23 conversations (system prompts, tools, calls and their
+results, reasoning kept and dropped, every strength, images): `tools/ref_glimmer_chat.py`
+renders the release's template with jinja2 and tokenizes with the release's `tokenizer.json`,
+and `examples/glimmer_check.rs --chat` gives the same text and the same ids in all 23.
+
+## Agreement
+
+`tools/ref_glimmer.py` is a numpy implementation written from the release's
+`modeling_muse_glimmer.py` and from the formats' definitions, independent of oxinfer's code
+(nothing downloaded is executed). It reads every layout: bf16, the INT4 codes, NVFP4 with the
+activation quantizer, MXFP8, the vision tower, the drafters.
+
+On tiny random checkpoints with every feature (`glimmer::tiny`, `examples/glimmer_check.rs`;
+24 prompt tokens and 8 greedy steps unless said):
+
+| checkpoint | max logit difference | top token |
+|---|---|---|
+| bf16, CPU | 1.3e-5 | 32 of 32 |
+| bf16, passes of 7 | 7.6e-6 | 32 of 32 |
+| GGUF dialect | 1.1e-5 | 32 of 32 |
+| NVFP4 layout, CPU | 3.8e-6 | 32 of 32 |
+| NVFP4 layout, CUDA plans | 3.8e-6 | 32 of 32 |
+| NVFP4 layout, one int8 plane in the steps (not the default) | 1.9 | 4 of 8 |
+| image of 12 x 20 patches (60 tokens), bf16 / INT4 layout / NVFP4 layout | 1.3e-5 / 7.0e-6 / 8.7e-6 on the soft tokens | 80 of 80 after it (bf16, NVFP4) |
+| drafter, bf16 | 1.6e-5 on the candidates' scores | 12 of 12 candidates, the same tokens |
+
+The INT4 layout of the tiny model is 0.1 to 0.2 from the reference in logits: its kernels
+compute a decode step's products from one int8 plane of the activations, and a tiny random
+model's logits move with that; the real weights are below.
+
+On the released weights (a DGX Spark, December 19), a 45-token sentence and 3 greedy steps,
+the reference in float32:
+
+| form | pass | max logit difference (logits up to 19.6) | mean KL | top token | greedy tokens |
+|---|---|---|---|---|---|
+| NVFP4, CPU | one pass / steps | 4.6 / 3.6 | 4.5e-2 / 9.8e-2 | 43 of 45 / 3 of 3 | 3 of 3 |
+| NVFP4, CUDA | one pass / steps | 5.2 / 3.3 | 3.9e-2 / 6.9e-2 | 43 of 45 / 3 of 3 | 3 of 3 |
+| NVFP4, CPU, passes of 16 | | 4.1 / 3.3 | 4.0e-2 / 7.7e-2 | 44 of 45 / 3 of 3 | 3 of 3 |
+| NVFP4, CUDA, the fast prompt plan (the default) | | 4.9 / 4.1 | 4.4e-2 / 7.8e-2 | 42 of 45 / 3 of 3 | 3 of 3 |
+| the reference in float64 against itself in float32 | | 5.2 / 3.9 | 4.0e-2 / 5.5e-2 | 42 of 45 / 3 of 3 | the same |
+
+The last row is why the others are not nearer: with the real NVFP4 weights the same numpy
+code in two float precisions is as far from itself as oxinfer is from either. Each of the 104
+activation quantizers turns a difference in the last bit into another 4-bit code now and then,
+and 52 layers carry it on. The tiny model, where nothing sits that close to a boundary, agrees
+to 4e-6, so the definitions are the same; on the real weights no two implementations that
+add their products in a different order can agree better than this, and that includes Meta's
+own kernels. It is also why a CUDA device reads a prompt on its fast plan by default (below).
+
+A CUDA device against the CPU (`oxinfer doctor --model`): the NVFP4 form at most 0.024 nats
+apart on a 13-token prompt and its 4 steps and 0.00003 on a 611-token prompt, the GGUF at most
+0.00054 and 0.00005, the same likeliest token at every compared position but one near tie in
+the NVFP4 load check (0.028 nats). With `OXINFER_CUDA_WRONG=1` the load's self-check catches
+the device (9.2 and 11.0 nats) and the reply is then the one `--device cpu` gives, byte for
+byte.
+
+The GGUF file's own agreement with the reference (the reference reads the INT4 folder, whose
+codes the file holds) and the INT4 and bf16 folders: see "What was run".
+
+## Sessions, several requests
+
+The model is a Gemma-engine model for the session machinery, so everything there holds and is
+tested on the tiny checkpoints (`engine::tests`, `tests/server.rs`
+`glimmer_concurrent_chats_match_alone`): a reply does not depend on what the session held
+(`prompt_reuse=exact`); prompt cache snapshots restore to the same tokens; requests that run
+at once are rows of one pass and each gets the token ids it gets alone, with prompt lookup,
+without it and with the drafter; streamed and unstreamed replies are the same tokens on both
+chat endpoints.
+
+## Speculative decoding
+
+Each form has a DFlash-2 drafter (`dspark.rs`): 5 layers of the decoder's width fed the
+target's residual stream at five depths, which fills a block of 16 masked positions in one
+pass. Against DFlash it adds grouped causal convolutions over the block's rows around the
+attention and the MLP, and a candidate selector in place of a Markov head: each row keeps its
+16 best candidates, scored with the token chosen before it. The target verifies a block in one
+pass, so the reply is plain decoding's.
+
+`draft=auto` (or `--draft auto`) takes the drafter of the model's own form: the repository's
+`-assistant` for the safetensors releases, the `dflash-*.gguf` beside a GGUF model. It is not
+on by default.
+
+On a DGX Spark, a 256-token reply (a Python function with tests), the same reply byte for
+byte with the drafter, without it and with `draft=auto`:
+
+| form | device | plain (prompt lookup) | with the drafter | tokens a pass | drafts accepted |
+|---|---|---|---|---|---|
+| GGUF `Q4_K`, `dflash-*.gguf` | CUDA | 18.3 tok/s | 38.8 tok/s | 8.8 | 76% |
+| GGUF `Q4_K`, `dflash-*.gguf` | CPU | 9.4 tok/s | 20.0 to 20.9 tok/s | 8.3 to 8.8 | 77 to 79% |
+| NVFP4, `-NVFP4-assistant` | CUDA | 12.3 tok/s | 12.5 tok/s | 1.9 | 77% |
+
+The NVFP4 drafter is as good as the GGUF's (the same share accepted), but on CUDA it gains
+nothing yet: the NVFP4 matrices have no int8 kernel there, a pass over a block of drafts costs
+about 0.43 of a step per token, and the policy, which measures its passes, stops drafting after
+a few blocks. See "What is not done".
+
+## Devices
+
+- **CPU** (x86-64, aarch64): everything.
+- **CUDA**: whole decode steps and the prompt on device plans for every form. For NVFP4 the
+  plans read ggml's NVFP4 blocks (`gg_supported`) and hold the activation quantizer as an
+  operation of their own (`Ew::Nvfp4Act`), computed with every product and quotient rounded
+  once so that it gives the CPU's codes. The load's self-check compares a prompt pass and
+  steps with the CPU; `OXINFER_CUDA_WRONG=1` is caught and the model then computes on the CPU
+  (`tests/cuda_glimmer.rs`, `tests/cuda_glimmer_wrong.rs`).
+- **Metal**: bf16, INT4 and GGUF as the other Gemma-engine models. The NVFP4 form runs its
+  one-token steps on the CPU and sends the products of long passes to the device: Metal has
+  no matrix-vector kernel for NVFP4 blocks, so its plans are declined, and the load says so.
+  The activation quantizer exists as a Metal kernel (`metal_nvfp4_act.metal`) but is off until
+  it has been run on a Mac (`OXINFER_METAL_NVFP4_ACT=1`). **Nothing of this model has been run
+  on Metal yet**; `tests/metal_glimmer.rs` and the Glimmer entries of
+  `tests/metal_families.rs` are written and wait for a Mac (`OXINFER_METAL_GLIMMER_TEST=1`).
+
+## Speed
+
+A DGX Spark (GB10, 20 cores, unified memory), December 19, greedy decoding, tok/s:
+
+| form | device | prompt of 7501 tokens | prompt of 212 to 413 | decoding | resident |
+|---|---|---|---|---|---|
+| GGUF `Q4_K` | CUDA | 914 | 257 to 430 | 14.4 to 20.6 | 14.9 GB |
+| GGUF `Q4_K` | CPU | 64.5 | 66 to 75 | 8.2 to 9.9 | 14.9 GB |
+| NVFP4 | CUDA | 776 (313 with `--prefill-gemm exact`) | 195 to 403 | 10.7 to 12.3 | 31 GB at the load |
+| NVFP4 | CPU | 13.2 | 14.8 | 5.0 to 6.2 | 32.5 GB at the load |
+
+A decoded token reads 14.9 GB in both forms. The CPU reads an NVFP4 prompt slowly (the
+activation quantizer and float products of the 4-bit blocks: a 7501-token prompt takes nine
+and a half minutes); on that machine the GGUF is the form for the CPU.
+
+An image of 448 x 336 pixels (192 tokens): the mmproj tower takes 0.9 s on the device's
+plans and 2.7 s on the CPU; the NVFP4 / MXFP8 tower 4.9 s (its products are float).
+
+The server with `parallel=8`, 8 different prompts of 96 tokens, all requests together, tok/s
+over all of them; every reply is the token ids it gets alone:
+
+| form | 1 | 2 | 4 | 8 at once |
+|---|---|---|---|---|
+| GGUF `Q4_K`, CUDA | 16.4 | 27.8 | 51.9 | 91.2 |
+| NVFP4, CUDA | 12.0 | 16.3 | 21.2 | 23.7 |
+
+A prompt of 8992 tokens with a fact in its middle is answered correctly in 12.4 s (GGUF) and
+34.6 s (NVFP4, on the precise prompt plan at the time); asked again it gives the same token
+ids from the cache in 3.1 s and 5.4 s.
+
+## What was run
+
+On the released weights, on a DGX Spark (CUDA and its CPU):
+
+- **GGUF `Q4_K`** with its mmproj and `dflash` files, and **NVFP4** with `-NVFP4-assistant`:
+  replies on both devices; the load's self-check sound and with a wrong device; `oxinfer
+  doctor`; the server's chat, streaming, reasoning, tools on both endpoints with results fed
+  back, repeated requests (the same token ids, also after another conversation), 1 to 8
+  requests at once, a 9000-token prompt; an image; the drafter by path and by `draft=auto`.
+  The NVFP4 form against the numpy reference (above).
+- **INT4** and **bf16** (with `--quant q8` / `q4` and `--save-quantized`), their drafters, and
+  the GGUF file against the reference: **not run yet** at the time of writing; their layouts
+  are tested on tiny checkpoints only (the table above).
+- **Metal**: nothing (see Devices).
+
+## What is not done
+
+- **The INT4 recipe's activations.** The INT4 form was trained with dynamic int8 activations
+  at the input of every projection (a scale per token) and its card says a runtime without
+  them may serve the weights with float activations, which is what Meta's own GGUF does in
+  llama.cpp. oxinfer does not apply that quantizer: prompt passes use float activations, and
+  a decode step on the CPU uses oxinfer's own int8 plane of the activations, which is the same
+  idea but not the recipe's definition (no float16 scale).
+- **Quantized key / value caches.** Both recipes were trained with the 13 global layers'
+  caches quantized (4-bit, NVFP4 or affine). The NVFP4 package's serving default keeps them
+  in bf16 (`kv_cache_quant_algo` is null) and Meta's engine keeps them unquantized unless
+  asked, as oxinfer always does; the quantized caches, which save memory at long contexts, are
+  not implemented.
+- **NVFP4 on Metal**: see Devices. What is missing is the decode matrix-vector kernel for
+  NVFP4 blocks (the `MV_` / `MVK_` / `MVT_` / `MVS_` kernel families of `metal_decode.rs`, with
+  the tensor's factor as a parameter and the type added to `GGUF_GPU_TYPES`), then the
+  verification of `dec_nvfp4_act` on a Mac.
+- **Video.** The release's processor also takes video (frames in pairs through the same
+  tower); only images are implemented, and a video is refused with a message.
+- **`--quant` on the quantized forms** changes nothing: they are read as stored.
+- **NVFP4 on CUDA has no int8 kernel**: its matrices run on the float matvec, so a step of
+  several rows (requests at once, a drafter's blocks) costs about 0.43 of a step per extra row
+  where the `Q4_K` file's costs 0.06: 8 requests at once give 23.7 tok/s against 91.2, and
+  the drafter gains nothing. What is missing is NVFP4 in the int8 reader of the device's
+  kernels (`MQ` in `inkling_cuda.cu`: the E2M1 codes doubled are int8, the block scales
+  float per 16) with the three planes the form's steps ask for.
+- **The CPU's NVFP4 prompt speed** (13 to 15 tok/s) and the NVFP4 tower's float products.
+- **The drafter is not on by default** though it doubles the GGUF form's speed on both
+  devices; `draft=auto` turns it on.
+- **The load line says `bf16`** for the NVFP4 and INT4 folders (the engine's word for
+  "as stored").

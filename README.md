@@ -136,6 +136,7 @@ optional.
 | [MiniCPM5-15B-A2.5B](docs/minicpm.md) | 15B MoE (2.5B active) with gated attention, sigmoid-routed experts; bf16 and GGUF, CUDA decoding |
 | [Raon-1 nano](docs/raon.md) | delta-rule linear attention and gated MLA on four residual streams, per-layer embeddings |
 | [Ripple-65B Preview](docs/ripple.md) | dense 65B with sliding and full attention layers, gated attention, value residuals; run as NVFP4 |
+| [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) | dense 30B with images, sliding and global layers, gated attention; NVFP4 with quantized MLP inputs, INT4, GGUF and bf16, each with a DFlash-2 drafter; CUDA decoding |
 | [Liquid LFM3 and LFM3-Omni](docs/lfm3.md) | conv and attention hybrid for small devices; Omni reads images and audio and answers in text or speech |
 | [Qwen3.8-Flash-Next](docs/qwen-flash-next.md) | 125B MoE with an n-gram embedding table |
 | [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B: the release of Qwen3.8-Flash-Next's architecture, GGUF with images and MTP; OpenUncensored's edit of it |

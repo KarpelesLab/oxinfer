@@ -563,6 +563,24 @@ pub const CATALOG: &[Model] = &[
     Model::new("ricursiveAI/Ripple-65B-Preview", Kind::Chat, 65.0, 129.6, AGENT)
         .speed(128.5, 80)
         .note("supported, untested (only its NVFP4 copy was run)"),
+    // Muse Glimmer 1.5: the NVFP4 and GGUF forms ran on a DGX Spark (their bytes per token are
+    // the loader's; docs/muse-glimmer.md); the INT4 one reads the same codes as the GGUF, the
+    // bf16 one every matrix but the embedding table and the vision tower.
+    Model::new("meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K", Kind::Chat, 30.0, 15.7, GEMMA_L)
+        .fixed(Format::GgufQ4K, "GGUF Q4_K (INT4)")
+        .speed(14.91, 52)
+        .note("the INT4 weights as Q4_K, images through its mmproj file; tested on a DGX Spark: 14-21 tok/s with CUDA, 8-10 on the CPU; draft=auto (the dflash file beside it) doubles both"),
+    Model::new("meta-models/Muse-Glimmer-1.5-30B-NVFP4", Kind::Chat, 30.0, 17.4, GEMMA_L)
+        .fixed(Format::Q4, "NVFP4")
+        .speed(14.91, 52)
+        .note("NVFP4 weights and quantized MLP inputs as released; tested on a DGX Spark: 11-12 tok/s with CUDA, 5-6 on the CPU (its prompts at 13-15 tok/s there: use the GGUF on a CPU); 31 GB while loading; requests at once scale to 2x only on CUDA; no Metal plan"),
+    Model::new("meta-models/Muse-Glimmer-1.5-30B-INT4", Kind::Chat, 30.0, 16.1, GEMMA_L)
+        .fixed(Format::Q4, "INT4")
+        .speed(14.91, 52)
+        .note("supported, not run with its weights (the GGUF holds the same codes and was)"),
+    Model::new("meta-models/Muse-Glimmer-1.5-30B", Kind::Chat, 30.0, 59.6, GEMMA_L)
+        .speed(53.1, 52)
+        .note("supported, not run with its weights (its NVFP4 and GGUF forms were)"),
     Model::new("unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL", Kind::Chat, 125.0, 111.0, AGENT)
         .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_XL")
         .speed(3.8, 48)
