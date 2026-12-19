@@ -6,6 +6,9 @@
 //! `ggml_quant_check cmp IN.bin DIR...` reads `DIR/<TYPE>.bin` / `DIR/<TYPE>_im.bin` (the same
 //! rows quantized by llama.cpp's `ggml_quantize_chunk`, without and with the importance matrix)
 //! and reports per type the share of identical blocks and the RMSE of both quantizations.
+//! `ggml_quant_check deq TYPE N_PER_ROW IN.bin OUT.f32` dequantizes raw blocks (a tensor's bytes
+//! as a GGUF file stores them, rows of `N_PER_ROW` weights) to little-endian f32 with oxinfer's
+//! decoder: to compare it with another decoder on the bytes of a released file.
 
 use oxinfer::ggml::{GgmlType, dequantize_row};
 use oxinfer::ggml_quant::quantize_row;
@@ -22,8 +25,34 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        _ => anyhow::bail!("usage: ggml_quant_check gen OUT.bin [MODEL.gguf] | cmp IN.bin DIR..."),
+        Some("deq") if args.len() == 6 => deq(&args[2], args[3].parse()?, Path::new(&args[4]), Path::new(&args[5])),
+        _ => anyhow::bail!("usage: ggml_quant_check gen OUT.bin [MODEL.gguf] | cmp IN.bin DIR... | deq TYPE N_PER_ROW IN.bin OUT.f32"),
     }
+}
+
+/// `deq`: the rows of `input` (blocks of ggml type `kind`, `n` weights a row) as f32.
+fn deq(kind: &str, n: usize, input: &Path, out: &Path) -> anyhow::Result<()> {
+    let kind = GgmlType::ALL
+        .iter()
+        .copied()
+        .find(|k| k.name() == kind)
+        .ok_or_else(|| anyhow::anyhow!("unknown ggml type {kind}"))?;
+    let bytes = std::fs::read(input)?;
+    let rb = kind.row_bytes(n);
+    anyhow::ensure!(
+        n > 0 && n.is_multiple_of(kind.block_size()) && bytes.len().is_multiple_of(rb),
+        "{} bytes are not rows of {n} {kind} weights ({rb} bytes a row)",
+        bytes.len()
+    );
+    let mut row = vec![0f32; n];
+    let mut o = Vec::with_capacity(bytes.len() / rb * n * 4);
+    for src in bytes.chunks(rb) {
+        dequantize_row(kind, src, &mut row);
+        o.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    std::fs::write(out, o)?;
+    println!("{} rows of {n} {kind} weights", bytes.len() / rb);
+    Ok(())
 }
 
 const N: usize = 2048;
