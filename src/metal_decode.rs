@@ -332,6 +332,18 @@ impl MvFmt {
             WeightRef::Gguf(_) => return None,
         })
     }
+    /// [`Self::of`], and NVFP4 blocks with their one tensor-wide factor (`mv_NVFP4_*`:
+    /// Muse Glimmer's and Ripple's NVFP4 releases) in rows of whole blocks of 64. Only the
+    /// plans' matvecs and the few-rows products take those: the routed experts' tables
+    /// carry no factor, so [`Self::of`] stays without them.
+    pub(crate) fn of_dense(w: &WeightRef, n_in: usize) -> Option<MvFmt> {
+        match w {
+            WeightRef::Gguf(g) if g.kind == GgmlType::NVFP4 => {
+                (nvfp4_mv_on() && super::fp8_ok(g) && n_in.is_multiple_of(64)).then_some(MvFmt::Gguf(GgmlType::NVFP4))
+            }
+            _ => Self::of(w),
+        }
+    }
     pub(crate) fn name(self) -> String {
         match self {
             MvFmt::Bf16 => "bf".into(),
@@ -357,6 +369,7 @@ impl MvFmt {
                 GgmlType::IQ4_XS => format!("MV_IQ4({n}, {nr}, {ks})"),
                 GgmlType::Q2_0 | GgmlType::PQ2_0 | GgmlType::PTQ1_0 => format!("MV_RAW({n}, M{}, X32, 32, {nr}, {ks})", k.name()),
                 GgmlType::F32 => format!("MV_GEN({n}, F32W2, {nr}, {ks})"),
+                GgmlType::NVFP4 => format!("MV_NV({n}, {nr}, {ks})"),
                 k => format!("MV_GEN({n}, {}W, {nr}, {ks})", k.name()),
             },
         }
@@ -425,6 +438,13 @@ impl MvFmt {
                 GgmlType::Q2_0 => raw("MQ2_0", "X32", 32),
                 GgmlType::PQ2_0 => raw("MPQ2_0", "X32", 32),
                 GgmlType::PTQ1_0 => raw("MPTQ1_0", "X32", 32),
+                // (No expert kernel reads it: `MvFmt::of` gives no NVFP4. The factor at `s`.)
+                GgmlType::NVFP4 => (
+                    "MGen<NvfW>".into(),
+                    "X32",
+                    32,
+                    "MGen<NvfW>{ NvfW{ (e).q, *(device const float*)(e).s, (p.n_in / 64) * 36 } }".into(),
+                ),
                 k => gen_(format!("{}W", k.name())),
             },
         }
@@ -437,7 +457,7 @@ impl MvFmt {
         use GgmlType::*;
         let MvFmt::Gguf(k) = self else { return None };
         // (The ternary dots read plain rows only.)
-        if !super::GGUF_MMA_TYPES.contains(&k) || matches!(k, F8E4M3 | Q2_0 | PQ2_0 | PTQ1_0) {
+        if !super::GGUF_MMA_TYPES.contains(&k) || matches!(k, F8E4M3 | NVFP4 | Q2_0 | PQ2_0 | PTQ1_0) {
             return None;
         }
         let (t, x, ch, mk) = self.kernel_types();
@@ -498,6 +518,7 @@ pub(crate) fn shader_prefix() -> String {
 pub(crate) fn kernel_formats() -> Vec<String> {
     let mut v: Vec<String> = all_formats().into_iter().map(MvFmt::name).collect();
     v.push("MXFP4".into());
+    v.push("NVFP4".into());
     v
 }
 
@@ -536,14 +557,18 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
         let _ = writeln!(s, "MVXD(mvxd_MXFP4, MXMXFP4, X32, 32, MKD_MXFP4, {nrp}, {nrs})");
         return Some(s);
     }
-    let f = all_formats().into_iter().find(|f| f.name() == format)?;
+    // NVFP4 has the plans' matvecs only (`MvFmt::of_dense`): no expert kernels.
+    let nvfp4 = MvFmt::Gguf(GgmlType::NVFP4);
+    let f = all_formats().into_iter().chain([nvfp4]).find(|f| f.name() == format)?;
     // MoE experts: `mvx_<fmt>_pair` / `_sum`.
     let (t, x, ch, mk) = f.kernel_types();
     let n = f.name();
-    let _ = writeln!(s, "#define MKX_{n}(e) {mk}");
-    let _ = writeln!(s, "MVX(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
-    // Several tokens' expert sums in one dispatch (multi-token steps): `mvx_<fmt>_bsum`.
-    let _ = writeln!(s, "MVXB(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+    if f != nvfp4 {
+        let _ = writeln!(s, "#define MKX_{n}(e) {mk}");
+        let _ = writeln!(s, "MVX(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+        // Several tokens' expert sums in one dispatch (multi-token steps): `mvx_<fmt>_bsum`.
+        let _ = writeln!(s, "MVXB(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+    }
     // The same on tiled copies, of each geometry: `mvxt_<fmt>_<rows>x<groups>_pair` / `_sum`.
     if let Some((t, x, ch, mk)) = f.tiled_kernel_types() {
         let _ = writeln!(s, "#define MKXT_{n}(e) {mk}");
@@ -587,6 +612,7 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
             MvFmt::Q8 => writeln!(s, "MVT_Q8({name}, 1, {ks})"),
             MvFmt::Q4 => writeln!(s, "MVT_Q4({name}, 1, {ks})"),
             MvFmt::Gguf(GgmlType::F32) => writeln!(s, "MVT_LOAD({name}, F32W2, 1, {ks})"),
+            MvFmt::Gguf(GgmlType::NVFP4) => writeln!(s, "MVT_NV({name}, 1, {ks})"),
             MvFmt::Gguf(k) => writeln!(s, "MVT_LOAD({name}, {}W, 1, {ks})", k.name()),
         };
     }
@@ -677,6 +703,7 @@ pub(crate) fn shader_src() -> String {
     for f in all_formats() {
         s.push_str(&format_kernels_src(&f.name()).unwrap_or_default());
     }
+    s.push_str(&format_kernels_src("NVFP4").unwrap_or_default());
     s.push_str(&shader_tail());
     s
 }
@@ -715,13 +742,18 @@ const FV_SRC: &str = include_str!("metal_fastv.metal");
 /// a model with such MLPs compiles it.
 const NVFP4_ACT_SRC: &str = include_str!("metal_nvfp4_act.metal");
 const NVFP4_ACT: &str = "NVFP4ACT";
-/// Whether plans take [`crate::gpu::decode::Ew::Nvfp4Act`] (`OXINFER_METAL_NVFP4_ACT=1`). Off
-/// by default: a plan with the op is declined and the model's passes are the host's. The
-/// kernel is the CPU's function bit for bit (`dec_nvfp4_act_is_the_definition`), but no
-/// released checkpoint has the op without NVFP4 matrices, which have no matvec kernel here,
-/// and a plan's half-precision products before it are other codes (`tests/metal_glimmer.rs`).
+/// Whether plans take [`crate::gpu::decode::Ew::Nvfp4Act`]. On: the kernel is the CPU's
+/// function bit for bit (`dec_nvfp4_act_is_the_definition`). `OXINFER_METAL_NVFP4_ACT=0`
+/// declines a plan with the op, and the model's passes are then the host's.
+/// Whether NVFP4 blocks have the plans' matvecs (`mv_NVFP4_*`, float32 products of the stored
+/// codes, scales and factor). On; `OXINFER_METAL_NVFP4_MV=0` declines them, and a model of such
+/// matrices then has no plan on the device, as before the kernels existed.
+pub(crate) fn nvfp4_mv_on() -> bool {
+    std::env::var("OXINFER_METAL_NVFP4_MV").map_or(true, |v| v != "0")
+}
+
 pub(crate) fn nvfp4_act_on() -> bool {
-    std::env::var("OXINFER_METAL_NVFP4_ACT").is_ok_and(|v| v == "1")
+    std::env::var("OXINFER_METAL_NVFP4_ACT").map_or(true, |v| v != "0")
 }
 /// Prefill attention on the SIMD-group matrices (`pff_<head dim>`, `MOp::PfFlash`).
 const PFF_SRC: &str = include_str!("metal_pfflash.metal");
@@ -1498,7 +1530,21 @@ pub(crate) struct MvWeight {
 impl MvWeight {
     pub(crate) fn new(w: &WeightRef, dev: &DeviceWeight, n_out: usize, n_in: usize) -> Option<Self> {
         let mw = dev.downcast_ref::<MetalWeight>()?;
-        let fmt = MvFmt::of(w)?;
+        Self::of_format(MvFmt::of(w)?, w, mw, n_out, n_in)
+    }
+
+    /// [`Self::new`] for a plan's matvecs and the few-rows products: NVFP4 blocks too
+    /// ([`MvFmt::of_dense`]; the tensor's factor is the float at `scales_off`).
+    pub(crate) fn dense(w: &WeightRef, dev: &DeviceWeight, n_out: usize, n_in: usize) -> Option<Self> {
+        let mw = dev.downcast_ref::<MetalWeight>()?;
+        let fmt = MvFmt::of_dense(w, n_in)?;
+        if fmt == MvFmt::Gguf(GgmlType::NVFP4) && mw.scales.is_none() {
+            return None;
+        }
+        Self::of_format(fmt, w, mw, n_out, n_in)
+    }
+
+    fn of_format(fmt: MvFmt, w: &WeightRef, mw: &MetalWeight, n_out: usize, n_in: usize) -> Option<Self> {
         if !n_in.is_multiple_of(fmt.chunk()) || (matches!(fmt, MvFmt::Gguf(_)) && !n_in.is_multiple_of(32)) {
             return None;
         }
@@ -2421,11 +2467,11 @@ impl MetalBackend {
         let mut ws = Vec::with_capacity(jobs.len());
         let mut y_total = 0;
         for j in jobs.iter() {
-            let Some(w) = MvWeight::new(&j.w, j.dev, j.n_out, n_in) else {
+            let Some(w) = MvWeight::dense(&j.w, j.dev, j.n_out, n_in) else {
                 return false;
             };
             let up = match &j.up {
-                Some((u, d)) => match MvWeight::new(u, d, j.n_out, n_in) {
+                Some((u, d)) => match MvWeight::dense(u, d, j.n_out, n_in) {
                     Some(u) if u.fmt == w.fmt => Some(u),
                     _ => return false,
                 },
@@ -4713,7 +4759,7 @@ impl MetalBackend {
                         let (m, a) = MvWeight::streamed(w, n_out, n_in)?;
                         (m, Some(a))
                     } else {
-                        (MvWeight::new(w, dev, n_out, n_in)?, None)
+                        (MvWeight::dense(w, dev, n_out, n_in)?, None)
                     };
                     let (mw2, sa2) = match w2 {
                         Some((w2, d2)) => {
@@ -4721,7 +4767,7 @@ impl MetalBackend {
                                 let (m, a) = MvWeight::streamed(w2, n_out, n_in)?;
                                 (m, Some(a))
                             } else {
-                                (MvWeight::new(w2, d2, n_out, n_in)?, None)
+                                (MvWeight::dense(w2, d2, n_out, n_in)?, None)
                             };
                             if m.fmt != mw.fmt || m.gk != mw.gk || m.gpr != mw.gpr {
                                 return None; // a pair shares one kernel
@@ -6854,6 +6900,16 @@ impl MetalBackend {
                 e.kind = 2;
                 e.rb = (2 * n) as u32;
                 e.q = wrap(w.as_ptr() as *const u8, w.len() * 2)?;
+            }
+            // NVFP4 with its tensor's one factor (Muse Glimmer's NVFP4 release).
+            Table::Gguf(m) if m.kind == GgmlType::NVFP4 => {
+                if m.x4 || m.n_in != n || !n.is_multiple_of(64) || !super::fp8_ok(m) {
+                    return None;
+                }
+                e.kind = 12;
+                e.bits = m.block_scales.as_ref()?.get(0).to_bits();
+                e.rb = m.row_bytes() as u32;
+                e.q = wrap(m.data.as_ptr(), m.data.len())?;
             }
             Table::Gguf(m) => {
                 if m.x4 || m.block_scales.is_some() || m.n_in != n {
@@ -11431,6 +11487,14 @@ mod tests {
                 crate::quant::dequantize_rows_q4(&m, 0, n_out, &mut deq);
                 (m.q.to_vec(), m.scales.iter().flat_map(|v| v.to_le_bytes()).collect())
             }
+            // (Its factor is the float the kernels read at the scales' offset.)
+            MvFmt::Gguf(GgmlType::NVFP4) => {
+                let m = nvfp4_random(n_out, n_in, seed);
+                m.dequantize_rows(0, n_out, &mut deq);
+                let mut sc = m.block_scales.as_ref().unwrap().s[0].to_le_bytes().to_vec();
+                sc.resize(16, 0);
+                (m.data.to_vec(), sc)
+            }
             MvFmt::Gguf(k) => {
                 let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), seed);
                 GgufMatrix::from_bytes(k, &raw, n_out, n_in)
@@ -11440,6 +11504,14 @@ mod tests {
             }
         };
         (data, scales, deq)
+    }
+
+    /// An NVFP4 matrix as a ModelOpt release's (`crate::model::nvfp4_blocks`): random codes,
+    /// E4M3 scales between 2^-3 and 2^3 and a tensor-wide factor that is not a power of two.
+    fn nvfp4_random(n_out: usize, n_in: usize, seed: &mut u64) -> GgufMatrix {
+        let packed: Vec<u8> = (0..n_out * n_in / 2).map(|_| (lcg(seed).to_bits() >> 9) as u8).collect();
+        let sc: Vec<u8> = (0..n_out * n_in / 16).map(|_| 32 + (lcg(seed).to_bits() >> 9) as u8 % 48).collect();
+        crate::model::nvfp4_blocks(&packed, &sc, 0.013 + lcg(seed).abs() * 0.01, n_out, n_in).unwrap()
     }
 
     /// Every matvec kernel variant against an exact (f64) product, in the store, add and SiLU
@@ -11465,6 +11537,7 @@ mod tests {
             MvFmt::Gguf(GgmlType::IQ1_S),
             MvFmt::Gguf(GgmlType::IQ1_M),
             MvFmt::Gguf(GgmlType::IQ2_XXS),
+            MvFmt::Gguf(GgmlType::NVFP4),
         ];
         for fmt in fmts {
             let (d1, s1, w1) = matrix(fmt, n_out, n_in, &mut seed);
@@ -11601,13 +11674,24 @@ mod tests {
         use crate::gpu::{Backend, RowsJob};
         let Ok(be) = MetalBackend::new() else { return };
         let mut seed = 5u64;
-        let fmts = [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::F16, GgmlType::IQ4_XS];
+        let fmts = [
+            GgmlType::Q8_0,
+            GgmlType::Q6_K,
+            GgmlType::Q4_K,
+            GgmlType::F16,
+            GgmlType::IQ4_XS,
+            GgmlType::NVFP4,
+        ];
         for kind in fmts {
             for (n_out, n_in) in [(37, 512), (70, 2048), (21, 4096), (9, 8192)] {
                 let mats: Vec<(GgufMatrix, Vec<f32>)> = (0..2)
                     .map(|_| {
-                        let raw = crate::ggml::random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
-                        let m = GgufMatrix::from_bytes(kind, &raw, n_out, n_in).unwrap();
+                        let m = if kind == GgmlType::NVFP4 {
+                            nvfp4_random(n_out, n_in, &mut seed)
+                        } else {
+                            let raw = crate::ggml::random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+                            GgufMatrix::from_bytes(kind, &raw, n_out, n_in).unwrap()
+                        };
                         let mut deq = vec![0f32; n_out * n_in];
                         m.dequantize_rows(0, n_out, &mut deq);
                         (m, deq)
@@ -11681,6 +11765,7 @@ mod tests {
         let mut fmts: Vec<(MvFmt, u32)> = all_formats().into_iter().map(|f| (f, 0)).collect();
         fmts.push((MvFmt::Q4, 2));
         fmts.push((MvFmt::Q4, 1));
+        fmts.push((MvFmt::Gguf(GgmlType::NVFP4), 0));
         let shapes: &[(usize, usize, &[usize])] = &[
             (37, 512, &[2, 5, 8, 11]),
             (19, 4096, &[3, 8]),
@@ -12083,6 +12168,13 @@ mod tests {
             let raw = crate::ggml::random_blocks(k, rows * n / k.block_size(), &mut seed);
             tables.push((format!("{k:?}"), Table::Gguf(GgufMatrix::from_bytes(k, &raw, rows, n).unwrap())));
         }
+        // (Every scale byte, the zeros and the subnormal ones included.)
+        let packed: Vec<u8> = (0..rows * n / 2).map(|_| (lcg(&mut seed).to_bits() >> 9) as u8).collect();
+        let sc: Vec<u8> = (0..rows * n / 16).map(|_| (lcg(&mut seed).to_bits() >> 9) as u8).collect();
+        tables.push((
+            "nvfp4".into(),
+            Table::Gguf(crate::model::nvfp4_blocks(&packed, &sc, 0.0137, rows, n).unwrap()),
+        ));
         let mut w16p = PageVec::<u16>::zeroed(w16.len());
         w16p.copy_from_slice(&w16);
         let w16s: &'static [u16] = &Box::leak(Box::new(w16p))[..];

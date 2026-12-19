@@ -817,6 +817,14 @@ MV_SIG(NAME) { IQ4_TABLE \
 MV_SIG(NAME) { threadgroup float red[2 * NR * KS]; \
     MGen<W> f = { W{ { wb + p.w_off, p.gpr } } }; MGen<W> f2 = { W{ { wb2 + p.w2_off, p.gpr } } }; \
     mv_body<MGen<W>, X32, 32, NR, KS>(f, f2, x, y, p, tg, sg, lane, red, gate); }
+// NVFP4 (ggml's blocks of 64 with the tensor's factor, the GEMMs' `NvfW`): a chunk of 32 is
+// half a block, its values the float32 products of code, scale and factor (`load`), and the
+// factor the one float at `s_off` of the scales' buffer.
+#define MK_NVW(WB, SB, WO, SO) NvfW{ (WB) + (WO), *(device const float*)((SB) + (SO)), (p.n_in / 64) * 36 }
+#define MV_NV(NAME, NR, KS) \
+MV_SIG(NAME) { threadgroup float red[2 * NR * KS]; \
+    MGen<NvfW> f = { MK_NVW(wb, sb, p.w_off, p.s_off) }; MGen<NvfW> f2 = { MK_NVW(wb2, sb2, p.w2_off, p.s2_off) }; \
+    mv_body<MGen<NvfW>, X32, 32, NR, KS>(f, f2, x, y, p, tg, sg, lane, red, gate); }
 
 #pragma clang fp reassociate(on)
 // ---- The same for a few input rows (1 to 4, `p.ldy`; rows of x and y are n_in / n_out apart), a
@@ -932,6 +940,10 @@ MV_SIG(NAME) { threadgroup float red[8 * NR * KS]; \
 MV_SIG(NAME) { threadgroup float red[8 * NR * KS]; \
     W f = W{ { wb + p.w_off, p.gpr } }; W f2 = W{ { wb2 + p.w2_off, p.gpr } }; \
     mvtl_body<W, NR, KS>(f, f2, x, y, p, tg, sg, lane, red); }
+#define MVT_NV(NAME, NR, KS) \
+MV_SIG(NAME) { threadgroup float red[8 * NR * KS]; \
+    NvfW f = MK_NVW(wb, sb, p.w_off, p.s_off); NvfW f2 = MK_NVW(wb2, sb2, p.w2_off, p.s2_off); \
+    mvtl_body<NvfW, NR, KS>(f, f2, x, y, p, tg, sg, lane, red); }
 
 #pragma clang fp reassociate(off)
 // ---- Matvecs of several tokens (speculative verification in a decoding plan): the weights are read once for up to
@@ -1478,6 +1490,10 @@ MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
 MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
     MGen<W> f = { W{ { wb + p.w_off, p.gpr } } }; MGen<W> f2 = { W{ { wb2 + p.w2_off, p.gpr } } }; \
     mvk_body<MGen<W>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
+#define MVK_NV(NAME, NR, KS, TT, H, G, C) \
+MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
+    MGen<NvfW> f = { MK_NVW(wb, sb, p.w_off, p.s_off) }; MGen<NvfW> f2 = { MK_NVW(wb2, sb2, p.w2_off, p.s2_off) }; \
+    mvk_body<MGen<NvfW>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
 
 // ---- RMSNorm over rows of n: out = x * rsqrt(mean(x^2) + eps) * w (w optional; `add`: out += ...).
 // One threadgroup per row.
@@ -3719,7 +3735,8 @@ kernel void dec_amax_fin(device float* a [[buffer(0)]], constant AmP& p [[buffer
 // token table, dequantized as the host's `Table::row` (the same operations in the same order, no
 // contraction), times `scale`, into `out` (`n` floats). A thread per 32 values (a block, or a
 // 32-value run of a 256-value K-quant super-block). Kinds (`EK_*` in metal_decode.rs): GGUF rows
-// of `rb` bytes at `q` (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q4_K, Q5_K, Q6_K);
+// of `rb` bytes at `q` (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q4_K, Q5_K, Q6_K; NVFP4
+// with its tensor's one factor as the bits of `bits`);
 // oxinfer's int8 rows (`q`, f32 scales per 32 at `s`); its Q4_0-layout rows (`q`, f16 scales at
 // `s`, bf16 affine offsets per `group` at `o`, or none when `o` is 0); MLX affine rows (`bits`,
 // bf16 scales and biases per `group` at `s` and `o`).
@@ -3852,6 +3869,27 @@ kernel void dec_embed(device float* a [[buffer(0)]], constant EmP& p [[buffer(1)
             int q = int(lo | (((qh[l] >> (2 * part)) & 3) << 4)) - 32;
             float ds = d * float(as_type<char>(sc[l / 16 + 2 * part]));
             v[l] = ds * float(q);
+        }
+        break;
+    }
+    case 12: { // NVFP4: two sub-blocks of 16 of block c / 2, times the tensor's factor (`bits`)
+        device const uchar* b = R + (c / 2) * 36;
+        const float kv[8] = { 0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f };   // (the doubled table)
+        float fac = as_type<float>(p.bits);
+        for (uint s2 = 0; s2 < 2; s2++) {
+            uint s = 2 * (c % 2) + s2;
+            // Half the unsigned E4M3 scale, as `ggml::ue4m3_half` has it (exact).
+            uint x = b[s] & 0x7f, e = (x >> 3) & 15, m = x & 7;
+            float d = e == 0 ? float(m) * as_type<float>(uint(127 - 10) << 23) : float(8 + m) * as_type<float>(uint(127 + e - 11) << 23);
+            if (x == 0 || x == 0x7f) d = 0.f;
+            device const uchar* q = b + 4 + 8 * s;
+            for (uint j = 0; j < 8; j++) {
+                uint lo = q[j] & 15, hi = q[j] >> 4;
+                float v0 = d * ((lo & 8) != 0 ? -kv[lo & 7] : kv[lo & 7]);
+                float v1 = d * ((hi & 8) != 0 ? -kv[hi & 7] : kv[hi & 7]);
+                v[16 * s2 + j] = v0 * fac;
+                v[16 * s2 + j + 8] = v1 * fac;
+            }
         }
         break;
     }
