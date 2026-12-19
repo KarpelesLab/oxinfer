@@ -11379,7 +11379,7 @@ mod tests {
     /// quarters of a power of two near `mag`.
     fn x_tie(i: usize, mag: f32) -> f32 {
         let unit = f32::from_bits(mag.to_bits() & 0xff80_0000) / 8.0;
-        [1.0f32, 3.0, 5.0, 7.0, 10.0, 14.0, 20.0][i % 7] * unit * if i % 2 == 0 { 1.0 } else { -1.0 }
+        [1.0f32, 3.0, 5.0, 7.0, 10.0, 14.0, 20.0][i % 7] * unit * if i.is_multiple_of(2) { 1.0 } else { -1.0 }
     }
 
     fn lcg(s: &mut u64) -> f32 {
