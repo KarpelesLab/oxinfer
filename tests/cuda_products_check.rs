@@ -46,6 +46,81 @@ fn load(dir: &Path, quant: &str) -> Engine {
     Engine::load(dir.to_str().unwrap(), &o).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()))
 }
 
+fn load_streamed(dir: &Path, quant: &str) -> Engine {
+    let mut o = EngineOptions::default();
+    o.set("device", "auto").unwrap();
+    o.set("lookup", "0").unwrap();
+    o.set("quant", quant).unwrap();
+    o.set("stream", "on").unwrap();
+    o.prompt_cache = None;
+    Engine::load(dir.to_str().unwrap(), &o).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()))
+}
+
+/// The family at `dir` as `quant`, streamed from storage (`--stream`; what a checkpoint
+/// larger than the machine's memory is by default): its check is left out by default, and
+/// said; with `OXINFER_GPU_CHECK_STREAMED=1` its prompt pass is compared (a sound device
+/// kept, by the three criteria; a wrong one caught, and the model then on the CPU). The
+/// sound device's nats and logits, the wrong one's; None where the family's tiny model
+/// does not stream or the device takes no product of it streamed.
+fn streamed(name: &str, dir: &Path, quant: &str) -> Option<(f64, f64, f64, f64)> {
+    let name = &format!("{name} {quant} streamed");
+    devcheck::set_streamed_asked(false);
+    let before = products();
+    let e = load_streamed(dir, quant);
+    if e.info().streamed_bytes == 0 {
+        eprintln!("[{name}: this family's tiny model is not streamed]");
+        return None;
+    }
+    let why = e.info().device_check.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("left out") && why.contains("streamed from storage") && why.contains("OXINFER_GPU_CHECK_STREAMED=1"),
+        "{name}: a streamed load's check by default: {why:?}"
+    );
+    assert_eq!(products(), before, "{name}: a check left out ran products on the device");
+    assert!(e.info().device.starts_with("cuda"), "{name}: {}", e.info().device);
+    drop(e);
+
+    devcheck::set_streamed_asked(true);
+    let sound = load_streamed(dir, quant);
+    let rows = devcheck::last_rows();
+    if rows.is_empty() {
+        let said = sound.info().device_check.clone().unwrap_or_default();
+        assert!(said.contains("nothing compared"), "{name}: {said:?}");
+        eprintln!("[{name}: the device takes no product of this tiny model streamed: {said}]");
+        devcheck::set_streamed_asked(false);
+        return None;
+    }
+    assert!(products() > before, "{name}: the check ran no product on the device");
+    assert!(
+        rows[0].pass == "prefill" && rows[0].exact && rows.iter().all(|d| d.ok()),
+        "{name}: the comparison's rows: {rows:?}"
+    );
+    assert_eq!(sound.info().device_check, None, "{name}");
+    assert!(!oxinfer::gpu::distrusted(), "{name}: a sound device failed the check");
+    let (near, near_logits) = (rows[0].kl.max(rows[0].scaled), rows[0].logits);
+    assert!(
+        near < devcheck::TOLERANCE_NATS / 10.0 && near_logits < devcheck::LOGITS_TOLERANCE / 10.0,
+        "{name}: a sound device is {near} nats and {near_logits} of the logits' spread from the CPU"
+    );
+    oxinfer::gpu::inject_wrong(true);
+    let e = load_streamed(dir, quant);
+    let rows = devcheck::last_rows();
+    assert!(rows.len() == 1 && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
+    let (far, far_logits) = (rows[0].kl.max(rows[0].scaled), rows[0].logits);
+    assert!(
+        far > 2.0 * devcheck::TOLERANCE_NATS && far_logits > 3.0 * devcheck::LOGITS_TOLERANCE,
+        "{name}: a wrong device is only {far} nats and {far_logits} of the logits' spread from the CPU"
+    );
+    assert!(oxinfer::gpu::distrusted(), "{name}: the load's check did not catch the device");
+    assert!(e.info().device.starts_with("cpu (cuda"), "{name}: {}", e.info().device);
+    drop((e, sound));
+    oxinfer::gpu::inject_wrong(false);
+    oxinfer::gpu::trust_again();
+    devcheck::set_streamed_asked(false);
+    eprintln!("[{name}: sound {near:.5} nats, logits {near_logits:.6} of their spread; wrong {far:.2}, logits {far_logits:.2}]");
+    Some((near, near_logits, far, far_logits))
+}
+
 fn products() -> u64 {
     oxinfer::gpu::device_products().expect("CUDA counts its products")
 }
@@ -206,10 +281,13 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
     };
     let wanted = |name: &str| only.is_none_or(|o| o == name);
     let seen = std::cell::RefCell::new(Vec::new());
+    // (The loads of each family streamed from storage whose check compared.)
+    let streamed_seen = std::cell::Cell::new(0usize);
     let run = |name: &str, dir: &Path, quants: &[&str]| {
         for q in quants.iter().filter(|q| format.is_none_or(|f| f == **q)) {
             let got = family(name, dir, q);
             seen.borrow_mut().push((format!("{name} {q}"), got));
+            streamed_seen.set(streamed_seen.get() + usize::from(streamed(name, dir, q).is_some()));
         }
     };
     let all = ["bf16", "q8", "q4"];
@@ -319,6 +397,11 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
     }
 
     assert!(!oxinfer::gpu::distrusted());
+    assert!(
+        only.is_some() || streamed_seen.get() > 0,
+        "no family's streamed check compared anything"
+    );
+    eprintln!("[{} streamed loads compared]", streamed_seen.get());
     eprintln!(
         "[sound and wrong, nats, then sound and wrong at the reference spread, by family and format: {:.5?}]",
         seen.borrow()

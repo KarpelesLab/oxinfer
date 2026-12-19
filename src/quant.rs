@@ -415,6 +415,24 @@ pub(crate) fn act_planes_scope(p: ActPlanes) -> ActPlanesScope {
     ActPlanesScope(ACT_PLANES_HERE.with(|c| c.replace(p.code())))
 }
 
+/// [`act_planes_scope`] of `p`, or of the planes the thread already has where those are more
+/// (product by product): a model's own planes inside a caller's that asked for more, which
+/// the model's must not take back (the device check's exact reference,
+/// `crate::devcheck`, runs a model inside three planes).
+pub(crate) fn act_planes_scope_at_least(p: ActPlanes) -> ActPlanesScope {
+    let here = ACT_PLANES_HERE.with(|c| c.get());
+    if here & ACT_PLANES_SET == 0 {
+        return act_planes_scope(p);
+    }
+    let at = |shift: u32| 1 + ((here >> shift) & 3) as usize;
+    act_planes_scope(ActPlanes {
+        dense: p.dense.max(at(0)),
+        expert_in: p.expert_in.max(at(2)),
+        expert_down: p.expert_down.max(at(4)),
+        mlp_down: p.mlp_down.max(at(6)),
+    })
+}
+
 /// The calling thread's raw setting (for [`crate::kernels::ThreadSettings`]).
 pub(crate) fn act_planes_here() -> u16 {
     ACT_PLANES_HERE.with(|c| c.get())

@@ -1677,18 +1677,36 @@ pub struct Model<'a> {
 /// `OXINFER_GEMMA_ACT_PLANES` for every model of this loader (one digit for all products, or
 /// five: attention and dense projections, the experts' gate / up, their down, a dense MLP's
 /// down, the output head), else [`MOE_DECODE_PLANES`] (the head [`HEAD_PLANES`] at most) for
-/// a model with routed experts, else none (the process's, `OXINFER_ACT_PLANES`).
+/// a model with routed experts and [`DENSE_DECODE_PLANES`] for one without.
 pub fn default_act_planes(cfg: &TextConfig) -> Option<(crate::quant::ActPlanes, usize)> {
+    let n = if cfg.moe().is_some() {
+        MOE_DECODE_PLANES
+    } else {
+        DENSE_DECODE_PLANES
+    };
+    env_act_planes().or(Some((crate::quant::ActPlanes::all(n), n.min(HEAD_PLANES))))
+}
+
+/// `OXINFER_GEMMA_ACT_PLANES` ([`default_act_planes`]).
+fn env_act_planes() -> Option<(crate::quant::ActPlanes, usize)> {
     static E: std::sync::OnceLock<Option<(crate::quant::ActPlanes, usize)>> = std::sync::OnceLock::new();
-    let env = *E.get_or_init(|| {
+    *E.get_or_init(|| {
         let v = std::env::var("OXINFER_GEMMA_ACT_PLANES").ok();
         let (p, more) = v.as_deref().and_then(crate::quant::ActPlanes::parse)?;
         Some((p, more.first().copied().unwrap_or(p.dense)))
-    });
-    env.or(cfg
-        .moe()
-        .is_some()
-        .then(|| (crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES.min(HEAD_PLANES))))
+    })
+}
+
+/// The int8 planes a device's decode plans of a model take ([`crate::gpu_decode::Graph::act_planes`];
+/// 0: the backend's own): the model's own where it has routed experts or where
+/// `OXINFER_GEMMA_ACT_PLANES` set them, as before; a dense model's [`DENSE_DECODE_PLANES`]
+/// are the CPU kernels' alone (a device's plans were measured with one plane, and with more
+/// they leave their prefill plans: `cuda_decode.rs`).
+pub(crate) fn device_act_planes(cfg: &TextConfig, planes: Option<(crate::quant::ActPlanes, usize)>) -> usize {
+    if cfg.moe().is_none() && env_act_planes().is_none() {
+        return 0;
+    }
+    planes.map_or(0, |(p, _)| p.dense.max(p.expert_in).max(p.expert_down).max(p.mlp_down))
 }
 
 /// The CPU prompt GEMM of a model where none is selected ([`Model::prompt_gemm`]):
@@ -1708,6 +1726,20 @@ pub fn default_prompt_gemm(cfg: &TextConfig) -> Option<crate::kernels::PrefillGe
 /// default GEMM (one plane) is 0.5 to 2.6 from the float pass at its positions, and six of
 /// the seven texts decoded after it part: [`default_prompt_gemm`].
 pub const MOE_DECODE_PLANES: usize = 3;
+
+/// The planes of [`default_act_planes`] for a model without routed experts, without the
+/// environment's: two. One plane (7 bits a value) was the default until December 2026, as
+/// it is for the other dense families, and on quantized weights (`--quant q8` / `q4`, a
+/// GGUF file) it is not a small rounding on this one: CellGemma E4B as `q8` on a DGX
+/// Spark's CPU, 100 greedy steps after a float prompt pass, is 4.7e-3 to 4.9e-3 nats a
+/// step in mean from the float pass (3.9e-2 at most) and its text parts from the float
+/// pass's at step 24 and 43 of two prompts; one step after `<bos>` and one more token it
+/// is half a nat from its own exact products, which took a sound CUDA device out of use
+/// at every load until the device check learned of it (docs/platforms.md, "The CPU's own
+/// rounding"). With two planes: 7e-8 to 9e-8 (7e-7 at most), no text parts, for 1 to 2% of
+/// the decode speed there (docs/cellgemma.md has the x86-64 figures). A third buys
+/// nothing that shows (2e-9). Bf16 weights have no int8 kernels and are as they were.
+pub const DENSE_DECODE_PLANES: usize = 2;
 
 /// Most planes of the output head's input by default (it feeds nothing back).
 pub const HEAD_PLANES: usize = 2;
@@ -2585,7 +2617,7 @@ impl<'a> Model<'a> {
         let _timer = prof::start(Cat::Head);
         let _planes = self
             .act_planes
-            .map(|p| crate::quant::act_planes_scope(crate::quant::ActPlanes::all(p.1)));
+            .map(|p| crate::quant::act_planes_scope_at_least(crate::quant::ActPlanes::all(p.1)));
         let mut logits = crate::kernels::zeros_from(t * cfg.vocab_size, 1 << 16);
         let _unit = crate::stream::enter(&self.stream, self.layer_unit(self.layers.len()));
         linear(&self.head, cfg.vocab_size, cfg.hidden_size, hidden, t, &mut logits);
@@ -2743,7 +2775,7 @@ impl<'a> Model<'a> {
     fn forward_hidden_cpu(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
-        let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
+        let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         if t > 1 {
             let _ = self.gpu_plan();
@@ -3852,7 +3884,8 @@ mod tests {
     use super::*;
 
     /// A model with routed experts loads with three planes (two for the head) and the routed
-    /// models' prompt GEMM; one without keeps the process's planes and the engine's GEMM.
+    /// models' prompt GEMM; one without with two planes, which its device plans do not
+    /// take, and the engine's GEMM.
     #[test]
     fn routed_experts_take_the_planes() {
         let cfg = |moe: bool| -> TextConfig {
@@ -3866,10 +3899,76 @@ mod tests {
         if std::env::var_os("OXINFER_GEMMA_ACT_PLANES").is_none() {
             let want = (crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES.min(HEAD_PLANES));
             assert!(default_act_planes(&cfg(true)) == Some(want));
-            assert!(default_act_planes(&cfg(false)).is_none());
+            let dense = (
+                crate::quant::ActPlanes::all(DENSE_DECODE_PLANES),
+                DENSE_DECODE_PLANES.min(HEAD_PLANES),
+            );
+            assert!(default_act_planes(&cfg(false)) == Some(dense));
+            assert_eq!(device_act_planes(&cfg(false), Some(dense)), 0);
+            assert_eq!(device_act_planes(&cfg(true), Some(want)), MOE_DECODE_PLANES);
         }
         assert_eq!(default_prompt_gemm(&cfg(true)), Some(crate::kernels::routed_prompt_gemm()));
         assert_eq!(default_prompt_gemm(&cfg(false)), None);
+    }
+
+    /// A dense model's decode steps on int8 matrices (`--quant q8` / `q4`): with the planes
+    /// it loads with, two, its steps are those of two planes and nearer the float pass (the
+    /// same tokens in one pass on the exact prompt kernels) than with the one plane it had
+    /// until December 2026, by its next-token distributions and by its logits. On CellGemma
+    /// E4B that plane was 4.9e-3 nats a step and half a nat at one (docs/cellgemma.md);
+    /// `examples/planes_check` measures a checkpoint.
+    #[test]
+    fn a_dense_model_decodes_with_two_planes() {
+        let dir = crate::testdir::path("gemma-dense-planes");
+        crate::cellgemma::tiny::write_tiny_sharp(&dir, 3).unwrap();
+        let files = crate::safetensors::ModelFiles::open(&dir, true).unwrap();
+        let ids: Vec<u32> = (0..24u32).map(|i| 3 + (i * 37 + 9) % 197).collect();
+        for quant in [Quant::Q8, Quant::Q4] {
+            let mut m = Model::load(TextConfig::load(&dir).unwrap(), &files, quant).unwrap();
+            let v = m.cfg.vocab_size;
+            let float = crate::kernels::exact_prefill_here(|| {
+                let hs = m.forward_hidden(&mut m.new_session(), &ids);
+                m.logits(&hs, ids.len())
+            });
+            let steps = |m: &Model| -> Vec<f32> {
+                let mut s = m.new_session();
+                ids.iter()
+                    .flat_map(|&t| {
+                        let hs = m.forward_hidden(&mut s, &[t]);
+                        m.logits(&hs, 1)
+                    })
+                    .collect()
+            };
+            // (The largest divergence of a step from the float pass, and the logits' distance.)
+            let far = |x: &[f32]| {
+                x.chunks(v).zip(float.chunks(v)).fold((0f64, 0f64), |w, (x, y)| {
+                    let d = crate::devcheck::diff("step", 0, x, y);
+                    (w.0.max(d.kl), w.1.max(d.logits))
+                })
+            };
+            let default = steps(&m);
+            let mut with = |n: usize| {
+                m.act_planes = Some((crate::quant::ActPlanes::all(n), n.min(HEAD_PLANES)));
+                steps(&m)
+            };
+            let (one, two) = (with(1), with(2));
+            if std::env::var_os("OXINFER_GEMMA_ACT_PLANES").is_none() {
+                assert!(default == two, "{quant:?}: the default steps are not two planes'");
+            }
+            let (f1, f2) = (far(&one), far(&two));
+            eprintln!(
+                "[tiny dense Gemma {quant:?} on the CPU: decode steps with 1 / 2 planes are {:.1e} / {:.1e} nats from the float pass at most, their logits {:.1e} / {:.1e} of their spread]",
+                f1.0, f2.0, f1.1, f2.1
+            );
+            assert!(
+                f2.1 < f1.1 / 10.0,
+                "{quant:?}: two planes' logits ({:.1e} of their spread) are not ten times nearer than one's ({:.1e})",
+                f2.1,
+                f1.1
+            );
+            assert!(f2.0 <= f1.0 && f2.0 < 1e-5, "{quant:?}: {f2:?} against {f1:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The prefill attention (GEMMs over shared key / value copies) against the per-head loop,

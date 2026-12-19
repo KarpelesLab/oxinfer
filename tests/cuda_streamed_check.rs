@@ -1,6 +1,6 @@
 //! The load's device self-check of a checkpoint streamed from storage on CUDA, for the
 //! families that have a decode plan there when their weights are held in memory (Qwen3,
-//! Llama, Qwen3.5, Gemma, MiniCPM). Streamed, such a model has no decode plan: its steps
+//! Llama, Qwen3.5, Gemma, MiniCPM, Inkling-2). Streamed, such a model has no decode plan: its steps
 //! are the host's, and the device takes the matrix products of its prompt passes.
 //!
 //! - By default the check is left out, and the load says so (`ModelInfo::device_check`):
@@ -209,6 +209,13 @@ fn a_streamed_checkpoint_is_checked_by_its_prompt_products_when_asked() {
         let dir = base.join("gemma-sharp");
         cellgemma::tiny::write_tiny_sharp(&dir, 3).unwrap();
         go("gemma-sharp", &dir);
+    }
+    if wanted("inkling") {
+        // (Inkling-2 has an engine of its own on the device when its weights are held in
+        // memory; streamed, its prompt passes' products are what the device takes.)
+        let dir = base.join("inkling");
+        oxinfer::inkling::tiny::write_tiny_metal_wide(&dir, 6).unwrap();
+        go("inkling", &dir);
     }
     if wanted("minicpm") {
         let dir = base.join("minicpm");

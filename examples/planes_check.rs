@@ -2,7 +2,7 @@
 //! buy and cost on a model, against the model's own float pass:
 //!
 //! ```text
-//! planes_check MODEL PROMPT.txt.. [--family inkling|qwen|glm|mistral|deepseek|text] [--quant q8|bf16]
+//! planes_check MODEL PROMPT.txt.. [--family inkling|qwen|glm|mistral|deepseek|raon|ripple|text] [--quant q8|q4|bf16]
 //!     [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--prof] [--after G] [--gemm fast,int8x2,int8x3,int8,f32]
 //!     [--device auto|exact --dump DIR [--name NAME] [--split K]] [--check DIR [--at STEP] [--list KL]]
 //! ```
@@ -115,6 +115,38 @@ lm_global!(
     forward_hidden,
     |m: &oxinfer::glm5::Glm5Model| m.cfg.vocab_size
 );
+/// The families whose only pass is `forward_hidden_mm`, their planes the process's.
+macro_rules! lm_global_mm {
+    ($ty:ty, $sess:ty) => {
+        impl Lm for $ty {
+            type Sess = $sess;
+            fn session(&self) -> $sess {
+                self.new_session()
+            }
+            fn pass(&self, s: &mut $sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+                let mut out = Vec::new();
+                for c in ids.chunks(chunk) {
+                    let hs = self.forward_hidden_mm(s, c, &[]);
+                    out.extend(self.logits(&hs, c.len()));
+                }
+                out
+            }
+            fn step(&self, s: &mut $sess, id: u32) -> Vec<f32> {
+                let hs = self.forward_hidden_mm(s, &[id], &[]);
+                self.logits(&hs, 1)
+            }
+            fn vocab(&self) -> usize {
+                self.cfg.vocab_size
+            }
+            fn planes(&mut self, n: usize) {
+                oxinfer::quant::set_act_planes(Some(ActPlanes::all(n)));
+            }
+        }
+    };
+}
+lm_global_mm!(oxinfer::raon::RaonModel<'_>, oxinfer::raon::RaonSession);
+lm_global_mm!(oxinfer::ripple::RippleModel<'_>, oxinfer::ripple::RippleSession);
+
 impl Lm for oxinfer::deepseek4::DeepSeek4Model<'_> {
     type Sess = oxinfer::deepseek4::DeepSeek4Session;
     fn session(&self) -> Self::Sess {
@@ -556,7 +588,7 @@ fn run<M: Lm>(m: &mut M, prompts: &[(String, Vec<u32>)], o: &Opts) {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: planes_check MODEL PROMPT.txt.. [--family F] [--quant q8|bf16] [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--gemm fast,int8x2,int8x3,f32]";
+    let usage = "usage: planes_check MODEL PROMPT.txt.. [--family F] [--quant q8|q4|bf16] [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--gemm fast,int8x2,int8x3,f32]";
     let model = args.next().context(usage)?;
     let mut o = Opts {
         n: 200,
@@ -581,6 +613,7 @@ fn main() -> Result<()> {
             "--quant" => {
                 quant = match val()?.as_str() {
                     "q8" => Quant::Q8,
+                    "q4" => Quant::Q4,
                     "bf16" => Quant::Bf16,
                     v => bail!("--quant {v}"),
                 }
@@ -669,7 +702,7 @@ fn main() -> Result<()> {
     };
     let low = dir.to_string_lossy().to_lowercase();
     let family = family.unwrap_or_else(|| {
-        ["inkling", "glm", "mistral", "deepseek", "ernie", "gemma", "llama"]
+        ["inkling", "glm", "mistral", "deepseek", "ernie", "gemma", "llama", "raon", "ripple"]
             .iter()
             .find(|f| low.contains(*f))
             .unwrap_or(&"qwen")
@@ -739,6 +772,16 @@ fn main() -> Result<()> {
         )?),
         "text" | "gemma" | "llama" => go!(oxinfer::model::Model::load(
             oxinfer::config::TextConfig::load(&dir)?,
+            &files,
+            quant
+        )?),
+        "raon" => go!(oxinfer::raon::RaonModel::load(
+            oxinfer::raon::RaonConfig::load(&dir)?,
+            &files,
+            quant
+        )?),
+        "ripple" => go!(oxinfer::ripple::RippleModel::load(
+            oxinfer::ripple::RippleConfig::load(&dir)?,
             &files,
             quant
         )?),

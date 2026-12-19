@@ -153,10 +153,9 @@ impl<'a> Model<'a> {
         let max_kv = self.layers.iter().map(|l| l.n_kv).max()?;
         let max_inter = self.layers.iter().map(|l| l.inter).max()?;
         let mut g = Graph::new();
-        // (A routed model's planes, as the CPU's: `Model::act_planes`.)
-        g.act_planes = self
-            .act_planes
-            .map_or(0, |(p, _)| p.dense.max(p.expert_in).max(p.expert_down).max(p.mlp_down));
+        // (A routed model's planes, as the CPU's: `Model::act_planes`. A dense model's two
+        // are the CPU kernels' alone.)
+        g.act_planes = crate::model::device_act_planes(&self.cfg, self.act_planes);
         if let Some(s) = &self.stream {
             g.gate = Some(std::sync::Arc::new(s.clone()));
         }

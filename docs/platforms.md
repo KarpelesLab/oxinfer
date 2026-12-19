@@ -313,12 +313,52 @@ can only add a failure where the first found none; the Metal tests' sound figure
 within 0.007 of the CPU's on a tiny Qwen3.5 of spread 0.24: 0.0005 nats at a spread of 1)
 are far inside it.
 
-**What it does not find.** A fault that leaves the distribution where it was. The sharp
-tiny Gemma has one token 9 logits above the others whatever its layers compute: with the
-products of its streamed prompt pass wrong and its other logits up to 7.3 from the CPU's,
-its distribution is 0.00004 nats from the CPU's by either criterion. A criterion that read
-the unlikely tokens' logits would find it, and would also blame the sound devices whose
-logits differ there (Inkling-2 on Metal: up to 3 on tokens of no weight).
+#### A distribution that does not move
+
+Both criteria read the next-token distribution, and a model can have one that the device's
+share of a pass does not move. The sharp tiny Gemma of the tests gives the token it was fed
+9 logits more than any other, through its residual stream and its tied embeddings, whatever
+its layers add. Streamed, with every product of its prompt pass wrong on the device, its
+distribution is 0.00004 nats from the CPU's by either criterion: until December 19 that
+device was kept. The products are used on that path (the check counts them, and the other
+logits move by up to 7.3) and the injected fault reaches every one of them (each
+submission's results come back reversed and four times too large); what does not move is
+the one figure the check read.
+
+Where the reference is exact, the logits themselves are now compared (the third
+criterion): the root mean square over the vocabulary of the differences between the
+device's logits and the CPU's, less their mean difference (which no distribution reads), as
+a fraction of the CPU's spread, held to 0.1. It applies to a prompt pass compared by its
+products on CUDA, where the device's products take float32 activations and the CPU's half
+runs on its exact prompt products, so that two sound computations differ by the order of
+their sums and nothing else. It is not applied to a pass compared with the CPU as a reply
+computes (decode steps, the Metal passes): rounding there moves the logits of tokens of no
+weight by more than it moves the distribution (Inkling-2 on Metal: up to 3 logits on such
+tokens), which is why the first two criteria read the distribution.
+
+| pass compared by its products, CUDA | sound, logits apart (of their spread) | wrong device | 
+|---|---|---|
+| the sharp tiny Gemma streamed, bf16 / `q8` / `q4` (0.00004 to 0.00005 nats: passed by both criteria of the distribution) | 0.000000 | **0.97 to 0.98: caught** |
+| the other streamed tiny models (Qwen3, Llama, Qwen3.5, the flat Gemma, MiniCPM, Inkling-2), each format | 0.000000 | 1.29 to 1.42 |
+| the ten families checked by their products, tiny, each format, in memory and streamed | under 0.000001 | 1.0 and more |
+| Llama-3.2-1B Q4_K_M streamed (DGX Spark) | 0.00000 | 1.30 |
+| Raon-1 nano streamed | 0.00000 | 1.74 |
+| DeepSeek V4.1 Flash UD-IQ1_S (217 GB, streamed) | 0.00001 | 1.66 |
+
+Unrelated logits are 1.4 spreads apart; the tolerance is a tenth of a spread, ten thousand
+times what a sound device gave and a tenth of the nearest wrong one
+(`tests/cuda_streamed_check.rs`: the sharp Gemma with the fault is asserted to pass both
+distribution criteria and fail this one; `tests/cuda_products_check.rs`). The trace of a
+load (`OXINFER_GPU_CHECK_TRACE=1`) prints the figure on every backend, and `oxinfer doctor`
+on the rows it is held on. **Not held on Metal**, where it was not measured: a prompt pass
+compared by its products there has the same two criteria as before.
+
+**What it still does not find.** A fault in a pass the check does not run. The load compares
+one pass, of 32 tokens or three steps: a device that is right there and wrong on a kernel
+only longer prompts or other layers reach is found by `oxinfer doctor` (a 611-token prompt)
+or not at all. And on the passes compared with the CPU as a reply computes, a fault that
+leaves the distribution where it was (none is known on a real model, whose next token
+depends on its layers).
 
 #### The CPU's own rounding
 
