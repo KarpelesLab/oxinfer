@@ -5139,7 +5139,8 @@ mod tests {
             let s = std::fs::read_to_string("/proc/self/status").ok()?;
             s.lines().find(|l| l.starts_with("VmLck:"))?.split_whitespace().nth(1)?.parse().ok()
         }
-        assert!(pin_pages(&[]));
+        // (Where pages cannot be locked, Windows, it is refused, the empty range too.)
+        assert!(pin_pages(&[]) == cfg!(unix));
         let v = vec![7u8; 1 << 20];
         let before = locked_kb();
         let ok = pin_pages(&v[1000..(1 << 20) - 1000]);
