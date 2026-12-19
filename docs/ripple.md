@@ -146,6 +146,16 @@ cargo run --release --example lm_check -- MODEL_DIR ref.safetensors --layers 10 
   input activations: Ricursive's local runtime (`inference/local`) has kernels that quantize
   what enters the MLPs' `down_proj`. oxinfer does not: the weights are the checkpoint's, the
   activations stay float.
+  **This is a deviation from the release's runtime, not only a missing feature.** The
+  checkpoint is W4A4 with static scales: 240 `input_scale` tensors (one each for `gate_proj`,
+  `up_proj` and `down_proj` of the 80 layers, the first two equal), `input_activations` of 4
+  bits in `quantization_config`, and `inference/local/model.py` passes
+  `down_proj.input_scale_inv` to `silu_fp4` (`ripple_kernels.py`), under SGLang's `w4a4` mode,
+  which quantizes the input of the gate and up projections as well. oxinfer and
+  `tools/ref_ripple.py` follow the transformers file (`modeling_ricursive.py`), which never
+  reads the scales, so the agreement measured above is with that file and says nothing about
+  the runtime the release ships. How far the logits move on the real weights was not measured
+  (on Muse Glimmer's tiny NVFP4 model, leaving the same step out moves them by 2 to 3).
 - The key / value cache keeps every position of every layer (8 KB per token and layer, 0.66 MB
   per token in all): the sliding layers do not drop what leaves their window, so a session can
   be cut back to any position. A very long context costs memory accordingly (21 GB at 32k
@@ -158,7 +168,8 @@ cargo run --release --example lm_check -- MODEL_DIR ref.safetensors --layers 10 
 - Trimming the caches of the sliding layers to their window.
 - The DFlash2 draft (`ricursiveAI/Ripple-65B-Preview-DFlash2`): not read, `--draft` is refused.
   Prompt-lookup rounds run (the caches are cut back on a rejected round).
-- Quantized activations for the NVFP4 checkpoint (above), GGUF conversions, GPU decoding (no
+- Quantized activations for the NVFP4 checkpoint (the deviation described above; the quantizer
+  exists, `glimmer::nvfp4_act`, but Ripple's variant was not checked against anything), GGUF conversions, GPU decoding (no
   whole-pass graph for this family; the GPU, when present, runs the matmuls of long passes).
 - The base model (`Ripple-65B-Base-Preview`) has the same architecture and should load; it was
   not tried.
