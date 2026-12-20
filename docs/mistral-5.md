@@ -674,7 +674,7 @@ the 2,048 highest scores. The benchmark generates 128-wide keys and queries and 
 one row or a 512-row chunk ending at the indicated context length.
 
 The table shows median times in milliseconds for 512 rows over five runs on a DGX Spark
-(GB10, 20 CPU threads). To isolate the CUDA change, all runs in this section use the CPU
+(GB10, 20 CPU threads). To isolate the CUDA change, the table and tiny checkpoint use the CPU
 code from `f267d289`, before the paired-head and tie-counting changes above.
 
 | Heads | Context length | CPU | Original CUDA | Revised CUDA |
@@ -692,6 +692,12 @@ A tiny generated checkpoint with four 128-wide indexer heads and `topk=2048` rea
 values, the logits of 16 steps and 280 recorded sets of positions matched byte for byte.
 This checkpoint spends much more of its time in the indexer than Nano. The new kernel
 has yet to be timed on the released weights.
+
+With both optimizations enabled, the same benchmark on a second Spark selected identical
+positions on the CPU and CUDA for all 12 shapes. For 512 queries and four heads, the CPU
+won at 16,384 positions (18.2 ms against 21.5). CUDA won at 65,536 (35.5 ms against 71.1)
+and 131,072 (55.1 ms against 140.0). With eight heads CUDA won at all three lengths.
+The faster choice depends on both the context length and the number of heads.
 
 ## On a Mac (Metal)
 
