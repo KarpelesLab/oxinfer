@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.46](https://github.com/KarpelesLab/oxinfer/compare/v0.0.45...v0.0.46) - 2026-12-20
+
+### Fixed
+
+- *(tokenizer)* keep vocabulary exports deterministic
+
+### Other
+
+- *(performance)* measure Qwen4 expert reuse and prompt encoding
+- *(lamq)* retain frequent decode experts in small GPU caches
+- *(lamq)* favor frequently routed experts across prompt chunks
+- *(lamq)* protect batched expert hits in CUDA and Metal caches
+- *(tokenizer)* reuse BPE results within long prompts
+- *(cuda)* specialize the Gated DeltaNet recurrence for 128×128
+- *(qwen4)* report batched Metal throughput on both M3 checkpoints
+- *(tokenizer)* build Tekken and tiktoken tables directly from ranks
+- *(performance)* measure Q8_0 decode on x86-64
+- *(cpu)* decode eight GGUF Q8_0 blocks at once with VNNI
+- *(metal)* use both halves of each SIMD group for Qwen4 expert sums
+- *(metal)* trim empty SIMD groups from batched Qwen4 Q8_0 projections
+- *(cuda)* use smaller tiles for lightly routed int8 experts
+- *(performance)* measure Q6_K decoding on two Q4_K_M models
+- *(cpu)* decode Q6_K rows with AVX-512 VNNI
+- *(gguf)* build tokenizer tables directly from the header
+- *(changelog)* render the start token as inline code
+
 ## [0.0.45](https://github.com/KarpelesLab/oxinfer/compare/v0.0.44...v0.0.45) - 2026-12-20
 
 ### Added
