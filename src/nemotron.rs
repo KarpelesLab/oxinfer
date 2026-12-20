@@ -1261,6 +1261,113 @@ impl<'a> NemotronModel<'a> {
         x
     }
 
+    /// Most sessions [`Self::host_step_batch`] reads as rows of one pass: what the
+    /// batch-invariant decode kernels take in every format (`kernels::decode_max_tokens`'
+    /// default), so that each row keeps the bits of its one-token pass.
+    const HOST_BATCH: usize = 7;
+
+    /// One token of each of 2 to [`Self::HOST_BATCH`] sessions on the host, the weights read
+    /// once for all of them: the final-normed hidden states `[sessions, hidden]`, each row the
+    /// bits of [`Self::forward_hidden`] of its session's token alone. The matrices every row
+    /// goes through (Mamba-2's projections, the attention's, the shared experts, the MLPs)
+    /// take the rows together on the decode kernels, whose rows do not depend on the rows
+    /// beside them; what belongs to a session (the convolution and the states of its Mamba-2
+    /// blocks, its attention over its own cache, its routed experts) runs row by row, as in
+    /// its own step. None, with nothing run, for sessions with interventions.
+    fn host_step_batch(&self, sess: &mut [&mut NemotronSession], toks: &[u32]) -> Option<Vec<f32>> {
+        let b = sess.len();
+        if !(2..=Self::HOST_BATCH).contains(&b) || toks.len() != b || sess.iter().any(|s| s.iv.active()) {
+            return None;
+        }
+        let c = &self.cfg;
+        let h = c.hidden_size;
+        let eps = c.layer_norm_epsilon as f32;
+        let mut x = vec![0f32; b * h];
+        {
+            let _timer = prof::start(Cat::Embed);
+            for (row, &tk) in x.chunks_mut(h).zip(toks) {
+                let tk = tk as usize;
+                self.embed.row(if tk < c.vocab_size { tk } else { 0 }, row);
+            }
+        }
+        let mut hn = vec![0f32; b * h];
+        let mut o = vec![0f32; b * h];
+        for (l, layer) in self.layers.iter().enumerate() {
+            // (Row by row, as a one-token pass norms its row.)
+            for (xr, hr) in x.chunks(h).zip(hn.chunks_mut(h)) {
+                rmsnorm_f32w_rows(xr, h, &layer.norm, eps, hr);
+            }
+            o.fill(0.0);
+            match &layer.mixer {
+                Mixer::Mamba(m) => {
+                    let inner = c.mamba_inner();
+                    let pw = inner + c.conv_dim() + c.mamba_num_heads;
+                    let mut proj = vec![0f32; b * pw];
+                    linear(&m.in_proj, pw, h, &hn, b, &mut proj);
+                    let mut z = vec![0f32; b * inner];
+                    for ((s, pr), zr) in sess.iter_mut().zip(proj.chunks(pw)).zip(z.chunks_mut(inner)) {
+                        let dt_limit = (s.dt_min, s.dt_max);
+                        let LayerState::Mamba { conv, ssm } = &mut s.layers[l] else {
+                            unreachable!("session of another model")
+                        };
+                        zr.copy_from_slice(&self.mamba_core(m, pr, 1, dt_limit, conv, ssm));
+                    }
+                    linear(&m.out_proj, h, inner, &z, b, &mut o);
+                }
+                Mixer::Attn(a) => {
+                    let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+                    let mut q = vec![0f32; b * nh * hd];
+                    let mut k = vec![0f32; b * nkv * hd];
+                    let mut v = vec![0f32; b * nkv * hd];
+                    linear_multi(
+                        &mut [
+                            (&a.q, nh * hd, &mut q[..]),
+                            (&a.k, nkv * hd, &mut k[..]),
+                            (&a.v, nkv * hd, &mut v[..]),
+                        ],
+                        h,
+                        &hn,
+                        b,
+                    );
+                    scale_inplace(&mut q, (hd as f32).powf(-0.5));
+                    let mut att = vec![0f32; b * nh * hd];
+                    for (i, s) in sess.iter_mut().enumerate() {
+                        let start = s.pos;
+                        let LayerState::Attn(cache) = &mut s.layers[l] else {
+                            unreachable!("session of another model")
+                        };
+                        cache.push(&k[i * nkv * hd..(i + 1) * nkv * hd], &v[i * nkv * hd..(i + 1) * nkv * hd], 1);
+                        let (qr, ar) = (&q[i * nh * hd..(i + 1) * nh * hd], &mut att[i * nh * hd..(i + 1) * nh * hd]);
+                        attention(qr, cache, nh, 1, start, None, ar);
+                    }
+                    linear(&a.o, h, nh * hd, &att, b, &mut o);
+                }
+                Mixer::Moe(m) => {
+                    let ne = m.up.len();
+                    self.mlp_forward(&m.shared, &hn, b, &mut o, None, Target::Shared);
+                    let mut logits = vec![0f32; b * ne];
+                    for (xr, lg) in hn.chunks(h).zip(logits.chunks_mut(ne)) {
+                        crate::moe::router_logits(&m.router, xr, h, 1, lg);
+                    }
+                    for ((xr, lg), yr) in hn.chunks(h).zip(logits.chunks(ne)).zip(o.chunks_mut(h)) {
+                        let r = route_sigmoid(lg, &m.bias, c.num_experts_per_tok, c.routed_scaling_factor as f32);
+                        self.moe_routed_row(m, xr, &r, yr, None);
+                    }
+                }
+                Mixer::Mlp(m) => self.mlp_forward(m, &hn, b, &mut o, None, Target::Mlp),
+            }
+            add_inplace(&mut x, &o);
+        }
+        for xr in x.chunks_mut(h) {
+            rmsnorm_f32w_rows_inplace(xr, h, &self.final_norm, eps);
+        }
+        for s in sess.iter_mut() {
+            s.pos += 1;
+            s.gpu_kept = false;
+        }
+        Some(x)
+    }
+
     /// `down(relu(up x)^2)` over `t` rows into `y`.
     fn mlp_forward(&self, m: &Mlp, x: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>, target: Target) {
         let (h, mi) = (self.cfg.hidden_size, m.inter);
@@ -1287,21 +1394,7 @@ impl<'a> NemotronModel<'a> {
             .collect();
         let hook = hook.filter(|k| k.experts());
         if t == 1 {
-            // Decode: every chosen expert sees the same row, so the up matmuls run as one batch.
-            let r = &routes[0];
-            let mut a = vec![vec![0f32; mi]; r.len()];
-            let mut jobs: Vec<(&Lin, usize, &mut [f32])> =
-                r.iter().zip(a.iter_mut()).map(|(&(e, _), o)| (&m.up[e], mi, &mut o[..])).collect();
-            linear_multi(&mut jobs, h, x, 1);
-            let mut o = vec![0f32; h];
-            for (&(e, w), a) in r.iter().zip(a.iter_mut()) {
-                relu2(a);
-                if let Some(k) = hook {
-                    k.apply(Target::Expert(e), a, mi);
-                }
-                linear(&m.down[e], h, mi, a, 1, &mut o);
-                axpy(y, w, &o);
-            }
+            self.moe_routed_row(m, x, &routes[0], y, hook);
             return;
         }
         // Each expert's tokens gathered into one segment (padded to whole GEMM tiles), all
@@ -1362,6 +1455,24 @@ impl<'a> NemotronModel<'a> {
         });
     }
 
+    /// One row's routed experts `r` added to `y` (a decode step: every chosen expert sees the
+    /// same row, so the up matmuls run as one batch).
+    fn moe_routed_row(&self, m: &Moe, x: &[f32], r: &[(usize, f32)], y: &mut [f32], hook: Option<&NeuronHook>) {
+        let (h, mi) = (self.cfg.hidden_size, self.cfg.moe_intermediate_size);
+        let mut a = vec![vec![0f32; mi]; r.len()];
+        let mut jobs: Vec<(&Lin, usize, &mut [f32])> = r.iter().zip(a.iter_mut()).map(|(&(e, _), o)| (&m.up[e], mi, &mut o[..])).collect();
+        linear_multi(&mut jobs, h, x, 1);
+        let mut o = vec![0f32; h];
+        for (&(e, w), a) in r.iter().zip(a.iter_mut()) {
+            relu2(a);
+            if let Some(k) = hook {
+                k.apply(Target::Expert(e), a, mi);
+            }
+            linear(&m.down[e], h, mi, a, 1, &mut o);
+            axpy(y, w, &o);
+        }
+    }
+
     /// Causal grouped-query attention without positions over `xa` (`[t, H]`) into `out`.
     fn attn_forward(&self, a: &Attn, xa: &[f32], t: usize, start: usize, cache: &mut LayerCache, out: &mut [f32]) {
         let c = &self.cfg;
@@ -1396,18 +1507,22 @@ impl<'a> NemotronModel<'a> {
     #[allow(clippy::too_many_arguments)]
     fn mamba_forward(&self, m: &Mamba, xa: &[f32], t: usize, dt_limit: (f32, f32), conv: &mut [f32], ssm: &mut [f32], out: &mut [f32]) {
         let c = &self.cfg;
-        let (h, nh, hd, ng, ns, kn) = (
-            c.hidden_size,
-            c.mamba_num_heads,
-            c.mamba_head_dim,
-            c.n_groups,
-            c.ssm_state_size,
-            c.conv_kernel,
-        );
-        let (inner, cd) = (c.mamba_inner(), c.conv_dim());
-        let pw = inner + cd + nh;
+        let (h, inner) = (c.hidden_size, c.mamba_inner());
+        let pw = inner + c.conv_dim() + c.mamba_num_heads;
         let mut proj = vec![0f32; t * pw];
         linear(&m.in_proj, pw, h, xa, t, &mut proj);
+        let z = self.mamba_core(m, &proj, t, dt_limit, conv, ssm);
+        linear(&m.out_proj, h, inner, &z, t, out);
+    }
+
+    /// Mamba-2 between its two projections: `proj` (`[t, inner + conv_dim + heads]`, the input
+    /// projection of a session's next `t` tokens) to the gated, normed states `[t, inner]` the
+    /// output projection reads, updating `conv` and `ssm`.
+    fn mamba_core(&self, m: &Mamba, proj: &[f32], t: usize, dt_limit: (f32, f32), conv: &mut [f32], ssm: &mut [f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let (nh, hd, ng, ns, kn) = (c.mamba_num_heads, c.mamba_head_dim, c.n_groups, c.ssm_state_size, c.conv_kernel);
+        let (inner, cd) = (c.mamba_inner(), c.conv_dim());
+        let pw = inner + cd + nh;
         let _timer = prof::start(Cat::Attention);
         // The causal depthwise convolution over `x | B | C` (history first), then SiLU.
         let mut seq = Vec::with_capacity(conv.len() + t * cd);
@@ -1473,8 +1588,7 @@ impl<'a> NemotronModel<'a> {
                 }
             }
         });
-        drop(_timer);
-        linear(&m.out_proj, h, inner, &z, t, out);
+        z
     }
 }
 
@@ -1987,6 +2101,52 @@ impl NemotronModel<'_> {
         Some(logits.unwrap_or_default())
     }
 
+    /// [`crate::generate::TextLm::forward_batch`]: one token of each session, the logits after
+    /// each, every row the bits of [`Self::forward`] of its session's token alone. On a device,
+    /// its plan for several conversations (up to 16 a step); on the host, the weights read
+    /// once for up to [`Self::HOST_BATCH`] of them ([`Self::host_step_batch`]); one after the
+    /// other where neither takes them.
+    pub fn forward_batch(&self, sess: &mut [&mut NemotronSession], tokens: &[u32]) -> Vec<Vec<f32>> {
+        let b = sess.len();
+        assert!(b > 0 && tokens.len() == b, "one token per session");
+        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        let one_by_one = |ss: &mut [&mut NemotronSession], tt: &[u32]| -> Vec<Vec<f32>> {
+            ss.iter_mut().zip(tt).map(|(s, &t)| self.forward(s, &[t])).collect()
+        };
+        if b == 1 {
+            return one_by_one(sess, tokens);
+        }
+        let mut out = Vec::with_capacity(b);
+        // (A session the device's plans take decodes on them alone too: `gpu_ok`.)
+        if sess.iter().all(|s| self.gpu_ok(s)) {
+            for (ss, tt) in sess.chunks_mut(16).zip(tokens.chunks(16)) {
+                match self.gpu_step_batch(ss, tt, true, false) {
+                    Some(all) => out.extend(all.chunks(v).map(<[f32]>::to_vec)),
+                    None => out.extend(one_by_one(ss, tt)),
+                }
+            }
+            return out;
+        }
+        // (With a device its matmuls may be the device's, whose rows are not the decode
+        // kernels': the sessions it does not decode take turns.)
+        if crate::gpu::active().is_some() {
+            return one_by_one(sess, tokens);
+        }
+        // Rows of at most `HOST_BATCH`, split evenly (8 as 4 and 4).
+        let per = b.div_ceil(b.div_ceil(Self::HOST_BATCH));
+        for (ss, tt) in sess.chunks_mut(per).zip(tokens.chunks(per)) {
+            match self.host_step_batch(ss, tt) {
+                Some(hs) => {
+                    let logits = self.logits(&hs, ss.len());
+                    out.extend(logits.chunks(v).map(<[f32]>::to_vec));
+                    debug_assert_eq!(hs.len(), ss.len() * h);
+                }
+                None => out.extend(one_by_one(ss, tt)),
+            }
+        }
+        out
+    }
+
     /// Whether [`Self::forward_rows_batch`] can take `n` sessions (a GPU plan for them builds).
     pub fn can_batch(&self, n: usize) -> bool {
         n > 1
@@ -2131,15 +2291,7 @@ impl crate::generate::TextLm for NemotronModel<'_> {
     /// (up to 16 a step; each row the bits of its session's one-token step), one after the
     /// other where there is none.
     fn forward_batch(&self, sess: &mut [&mut NemotronSession], tokens: &[u32]) -> Vec<Vec<f32>> {
-        let v = self.cfg.vocab_size;
-        let mut out = Vec::with_capacity(sess.len());
-        for (ss, tt) in sess.chunks_mut(16).zip(tokens.chunks(16)) {
-            match self.gpu_step_batch(ss, tt, true, false) {
-                Some(all) => out.extend(all.chunks(v).map(<[f32]>::to_vec)),
-                None => out.extend(ss.iter_mut().zip(tt).map(|(s, &t)| NemotronModel::forward(self, s, &[t]))),
-            }
-        }
-        out
+        NemotronModel::forward_batch(self, sess, tokens)
     }
     fn cuts_prompts(&self, _sess: &NemotronSession) -> bool {
         true
@@ -2392,6 +2544,79 @@ pub(crate) mod tests {
             .insert("lattice.pad.orig_ne0.blk.0.ssm_in.weight".into(), crate::gguf::Value::U(32));
         let e = gguf_config(&h).unwrap_err().to_string();
         assert!(e.contains("ShimQuant") && e.contains("not supported"), "{e}");
+    }
+
+    /// Requests at once on the CPU: one token of each of several sessions read together
+    /// ([`NemotronModel::forward_batch`], the weights once for up to 7 rows) gives each
+    /// session the logits of its own step, bit for bit, and leaves it the states of that
+    /// step: in float32 (the tiny checkpoint as it is), bf16, q8, q4 and from a GGUF file,
+    /// for 2, 3, 7, 8 and 9 sessions of different lengths.
+    #[test]
+    fn requests_at_once_read_the_weights_once_on_the_cpu() {
+        crate::pool::init(3);
+        let base = crate::testdir::path("nemotron-host-batch");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let sizes = serde_json::json!({
+            "torch_dtype": "bfloat16", "hidden_size": 64, "head_dim": 16, "mamba_head_dim": 32, "ssm_state_size": 32,
+            "intermediate_size": 64, "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64,
+        });
+        let check = |what: &str, m: &NemotronModel| {
+            for n in [2usize, 3, 7, 8, 9] {
+                let mut together: Vec<NemotronSession> = (0..n)
+                    .map(|k| {
+                        let mut s = m.new_session();
+                        let ids: Vec<u32> = (0..3 + 2 * k as u32).map(|i| (i * 7 + 3 + k as u32) % 48).collect();
+                        m.forward_hidden(&mut s, &ids);
+                        s
+                    })
+                    .collect();
+                let mut alone = together.clone();
+                for step in 0..4u32 {
+                    let t: Vec<u32> = (0..n as u32).map(|k| (k * 31 + step * 7 + 2) % 48).collect();
+                    let mut refs: Vec<&mut NemotronSession> = together.iter_mut().collect();
+                    let all = m.forward_batch(&mut refs, &t);
+                    for (k, s) in alone.iter_mut().enumerate() {
+                        assert!(
+                            bits(&m.forward(s, &[t[k]])) == bits(&all[k]),
+                            "{what}, {n} together, step {step}: row {k} is not its step alone"
+                        );
+                    }
+                }
+                for (a, b) in together.iter_mut().zip(alone.iter_mut()) {
+                    assert_eq!(a.pos, b.pos);
+                    assert!(
+                        bits(&m.forward(a, &[9])) == bits(&m.forward(b, &[9])),
+                        "{what}, {n}: the step after"
+                    );
+                }
+            }
+        };
+        // (The rows went through one pass: a batch of two is not two passes.)
+        let dir = base.join("f32");
+        let cfg = tiny(&dir, 0);
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let m = NemotronModel::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        let mut two = [m.new_session(), m.new_session()];
+        let mut refs: Vec<&mut NemotronSession> = two.iter_mut().collect();
+        assert!(
+            m.host_step_batch(&mut refs, &[1, 2]).is_some(),
+            "two sessions are not read together"
+        );
+        check("float32", &m);
+        let path = dir.join("tiny.gguf");
+        super::tiny::write_gguf(&dir, &path, &cfg, false).unwrap();
+        let gguf = ModelFiles::open(&path, true).unwrap();
+        check(
+            "GGUF",
+            &NemotronModel::load(NemotronConfig::load(&path).unwrap(), &gguf, Quant::Bf16).unwrap(),
+        );
+        let dir = base.join("bf16");
+        let (cfg, _) = tiny::write_tiny(&dir, 0, tiny::tiny_json(48, sizes));
+        let files = ModelFiles::open(&dir, true).unwrap();
+        for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+            check(quant.as_str(), &NemotronModel::load(cfg.clone(), &files, quant).unwrap());
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// Without a reference (tools/nemotron_tiny.py has it): on a tiny random model the logits do
