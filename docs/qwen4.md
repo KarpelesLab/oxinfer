@@ -1239,7 +1239,26 @@ on sixteen. At sixteen threads the difference was within run-to-run variation.
 Each run used synthetic activations and fixed routes through twelve groups of eight
 experts, with three activation planes. Times are medians of five alternating runs,
 each taking the median of 40 sweeps after two warmups. The outputs matched bit for
-bit across both builds and all thread counts. Full-model throughput was not measured.
+bit across both builds and all thread counts.
+
+In the full 40-layer decoder the difference at 8–32 threads was smaller than the
+run-to-run variation. This test used the two UD-Q4_K_M files' original headers
+and generated weights with the same dimensions and formats. The generated values
+affect routing, so these are timings for that workload only.
+
+| Threads | AVX2 (tok/s) | AVX-512 VNNI (tok/s) |
+|---:|---:|---:|
+| 1 | 3.37 | 3.45 |
+| 8 | 10.86 | 10.84 |
+| 16 | 11.82 | 11.99 |
+| 32 | 10.95 | 11.13 |
+
+Only the Q4_K and Q5_K row kernels varied between runs. Each started with a copy
+of the same session after 15 prompt tokens, with three activation planes and two
+for the output head. The table gives medians over eight pairs of 24 greedy steps
+at each thread count (six pairs of eight steps on one thread), alternating which
+kernel ran first on the same physical cores. All 248,320 logits at each of the
+1,248 timed steps matched the AVX2 reference bit for bit.
 
 ### CUDA in the CPU's planes (December 16)
 
@@ -1383,6 +1402,23 @@ in three planes, and the prompt's GEMMs run the same products on the tensor core
 the weights once, which is what the sweeps bought the steps, is not what a prompt lacks. The
 precise prompt (`gemmi_K`, `gemmix_K`) is the device-side exact kernel, and its cost is its
 arithmetic, as measured part by part above.
+
+#### Two Qwen4-35B-A3B GGUFs on a DGX Spark (December 21)
+
+On the released weights at `8f0d2779`, `parity_bench` gave these median
+rates in tokens/s over three warm runs (`ci` profile, GB10, `device=cuda
+lookup=0 draft=none mtp=0`). Decode follows a short prompt.
+
+| GGUF | 512 prompt tokens | 2,048 | 4,096 | 128 decode tokens |
+|---|---:|---:|---:|---:|
+| Unsloth UD-Q4_K_M | 1,954 | 2,320 | 2,316 | 55.9 |
+| GSQ-RCO IQ2_S | 1,689 | 2,152 | 2,102 | 72.4 |
+
+CUDA used the GGUF expert kernels in all 40 layers. Both files passed
+`qwen4_gguf_multi_token_passes_and_rewinds`. In the separate precise prompt
+check, the largest absolute logit difference from the CPU had a median of
+0.0003 and 0.0004 respectively over the last position of a 136-token prompt
+and the next 12 steps.
 
 ### Concurrent requests on CUDA (December 16)
 
