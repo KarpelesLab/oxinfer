@@ -1,13 +1,13 @@
-//! Nemotron-H's prompt passes of 2 to 31 tokens on a GPU (Metal: the device whose plans take
-//! its Mamba-2 blocks), on the tiny random checkpoint (`nemotron::tiny`): such a pass (a short
+//! Nemotron-H's prompt passes of 2 to 31 tokens on a GPU (Metal and CUDA: the devices whose
+//! plans take its Mamba-2 blocks), on the tiny random checkpoint (`nemotron::tiny`): such a pass (a short
 //! next turn, a question after a system prompt the session holds, the end of a prompt after a
 //! cut) runs on the device's prompt plan as a longer one does, where the host read it until
 //! December 2026, and with `prompt_reuse=exact`, the default, a reply after it has the bits of
 //! the reply of a session that held nothing: the same request again, another question after
 //! the same system prompt, a next turn and the one after.
 //!
-//! Skipped where the device has no plan for the model (CUDA: its plans do not take the
-//! Mamba-2 blocks, and the passes are the host's whatever their length) and without a GPU.
+//! Skipped where the device has no plan for the model (Vulkan: the passes are the host's
+//! whatever their length) and without a GPU.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -90,6 +90,28 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) -> bool {
             assert!(bits(&m.forward(&mut s, &[7])) == bits(&dev_next), "the step after it");
         }
     }
+    // The image model's steps (`forward_rows`: the logits of a range of the head's rows, a
+    // matrix of their own on the device): the host's within rounding, token after token.
+    let mut mr = NemotronModel::load(NemotronConfig::load(dir).unwrap(), &files, oxinfer::model::Quant::Bf16).unwrap();
+    mr.load_head_rows(&files, 16..200).unwrap();
+    let rows = |device: bool| {
+        oxinfer::gpu::set_decode((!device).then_some(false));
+        let mut s = mr.new_session();
+        let all: Vec<Vec<f32>> = toks(12, 7).iter().map(|&t| mr.forward_rows(&mut s, &[t])).collect();
+        oxinfer::gpu::set_decode(None);
+        all
+    };
+    let (dev, host) = (rows(true), rows(false));
+    for (i, (a, b)) in dev.iter().zip(&host).enumerate() {
+        assert_eq!((a.len(), b.len()), (184, 184));
+        let scale = b.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let diff = a.iter().zip(b.iter()).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(diff <= 5e-3 * scale, "the head's rows at step {i}: {diff} of {scale}");
+    }
+    assert!(
+        dev.iter().zip(&host).any(|(a, b)| bits(a) != bits(b)),
+        "the steps over the head's rows have the host's bits: they did not run on the device"
+    );
     true
 }
 

@@ -481,6 +481,16 @@ pub const CATALOG: &[Model] = &[
         .speed(6.44, 52)
         .moe()
         .note("not run in this layout (its GGUF and the Transcribe fine-tune were); bytes per token from the parameter count"),
+    // Nemotron-Labs Cascade 3: the bf16 release and the Q4_K_M GGUF ran (docs/nemotron.md).
+    Model::new("nvidia/Nemotron-Labs-Cascade-3-30B-A3B", Kind::Chat, 31.6, 63.2, AGENT)
+        .speed(6.44, 52)
+        .moe()
+        .note("thinking kept across turns by its template; no MTP, no speculative decoding (Mamba-2 state)"),
+    Model::new("Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M", Kind::Chat, 31.6, 24.5, AGENT)
+        .fixed(Format::GgufQ4, "GGUF Q4_K_M")
+        .speed(2.47, 52)
+        .moe()
+        .note("Cascade 3 in GGUF; also :Q4_0-experts-Q8_0 (18.9 GB) and mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"),
     Model::new("MiniMaxAI/SynLogic-32B", Kind::Chat, 32.8, 66.0, &[Text]).note("a Qwen2.5 fine-tune"),
     Model::new("Qwen/Qwen3.6-35B-A3B", Kind::Chat, 35.0, 69.0, AGENT)
         .speed(6.0, 40)
@@ -2397,7 +2407,9 @@ fn path_of(m: &Model) -> EnginePath {
         return EnginePath::CoreMl;
     }
     match m.kind {
-        Kind::Chat if has(&["ternary-bonsai", "nemotron", "deepseek-v4.1"]) => EnginePath::GraphMetal,
+        Kind::Chat if has(&["ternary-bonsai", "deepseek-v4.1"]) => EnginePath::GraphMetal,
+        // (Nemotron-H: Metal's plans, and CUDA's since December 2026.)
+        Kind::Chat if has(&["nemotron"]) => EnginePath::Graph,
         Kind::Chat
             if has(&[
                 "qwen3.5",
@@ -2472,8 +2484,8 @@ fn ternary(lower: &str) -> bool {
 /// Kept with the plan builders (`qwen.rs`, `model_gpu.rs`, `qwen4exp.rs`, `nemotron.rs`,
 /// `inkling*.rs`, `deepseek41_gpu.rs`) and the backends' declines (`cuda_decode.rs`): Qwen2 /
 /// Qwen2.5-VL, LFM3, MiniMax, GLM-5.3, Kimi, LongCat, Mistral Large 4, Mistral 5, DeepSeek V4.0, ERNIE,
-/// Raon, Ripple build no plan; CUDA declines Nemotron-H's (Mamba-2, grouped norms) and has
-/// no DeepSeek V4.1 plan, which Metal has; Ergo runs on the CPU alone; Vulkan has no decode plan.
+/// Raon, Ripple build no plan; CUDA has no DeepSeek V4.1 plan, which Metal has (Nemotron-H's,
+/// with its Mamba-2 blocks and grouped norms, CUDA takes since December 2026); Ergo runs on the CPU alone; Vulkan has no decode plan.
 pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
     // LookAtMyQuant packs (Qwen4 by their model_type): no decode plan, the prompt's GEMMs on Metal.
     if kind == GpuKind::Vulkan || source.to_ascii_lowercase().contains("lookatmyquant") {
@@ -2503,7 +2515,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
             | "gemma4_unified_text" => true,
             m if crate::qwen4exp::is_model_type(m) || crate::inkling::is_model_type(m) || crate::minicpm::is_model_type(m) => true,
             m if crate::glimmer::is_model_type(m) => true,
-            m if crate::nemotron::is_model_type(m) => metal,
+            m if crate::nemotron::is_model_type(m) => true,
             "deepseek_v41" => metal,
             _ => false,
         });
@@ -2511,7 +2523,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
     let s = source.to_ascii_lowercase();
     let has = |p: &[&str]| p.iter().any(|x| s.contains(x));
     // (Most specific first: `deepseek-v4.1` before `deepseek`, `qwen2` before `qwen`.)
-    if has(&["deepseek-v4.1", "nemotron"]) {
+    if has(&["deepseek-v4.1"]) {
         return Some(metal);
     }
     if has(&[
@@ -2545,6 +2557,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
         "gemma4",
         "granite-4",
         "inkling",
+        "nemotron",
         "muse-glimmer",
         "minicpm5",
         "mnn-pocket",

@@ -168,8 +168,8 @@ fn a_download_to_a_faster_member_is_weighed() {
 }
 
 /// Two members have the files and the room: the faster one for this model, which is not the
-/// same member for every model (a Nemotron-H decodes on the CPU of a CUDA machine, on the GPU
-/// of a Mac).
+/// same member for every model (a DeepSeek V4.1 decodes on the CPU of a CUDA machine, on the
+/// GPU of a Mac; so did a Nemotron-H until CUDA's plans took its Mamba-2 blocks).
 #[test]
 fn the_faster_member_for_this_model() {
     let mut n = vec![mac(), pc()];
@@ -188,7 +188,7 @@ fn the_faster_member_for_this_model() {
     assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
     assert!(l.starts_with("pc (cuda)") && l.contains("alternative mac (metal)"), "{l}");
     // A family CUDA has no decode plan for: Metal decodes it, the PC's CPU would.
-    let gguf = chat("nvidia/Nemotron-dense-20b-GGUF:Q4_K_M", 20);
+    let gguf = chat("org/DeepSeek-V4.1-dense-20b-GGUF:Q4_K_M", 20);
     for me in 0..2 {
         let (opts, l) = pick(&gguf, &n, me, Purpose::Request);
         assert_eq!(place_of(&opts, &n), ["mac"], "{l}");
@@ -1198,9 +1198,14 @@ fn a_family_without_a_cuda_plan_is_a_cpu_figure() {
     named.arch = Some("qwen3".into());
     let (opts, _) = pick(&named, &n, 0, Purpose::Request);
     assert_eq!(on(&opts, &n, "shiro").device, "cuda");
-    // Qwen4 decodes on CUDA since 7245034; Nemotron-H on Metal only; Vulkan has no plan.
+    // Qwen4 decodes on CUDA since 7245034, Nemotron-H since its Mamba-2 kernel; Vulkan has no plan.
     assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("qwen4_moe"), ""), Some(true));
-    assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("nemotron_h"), ""), Some(false));
+    assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("nemotron_h"), ""), Some(true));
+    assert_eq!(
+        advisor::family_decodes(GpuKind::Cuda, None, "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"),
+        Some(true)
+    );
+    assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("deepseek_v41"), ""), Some(false));
     assert_eq!(advisor::family_decodes(GpuKind::Metal, Some("nemotron_h"), ""), Some(true));
     assert_eq!(advisor::family_decodes(GpuKind::Vulkan, Some("qwen3"), ""), Some(false));
     assert_eq!(advisor::family_decodes(GpuKind::Cuda, None, "org/brand-new-arch"), None);
