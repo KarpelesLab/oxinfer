@@ -740,6 +740,14 @@ pub(crate) fn set_peer(task: &Task, addr: &str) {
     s.moved();
 }
 
+/// The peer did not take the request after all (it cannot be reached): the request is not
+/// shown as running there while it waits for another machine, or for this one.
+pub(crate) fn unset_peer(task: &Task) {
+    let mut s = task.state();
+    s.peer = None;
+    s.moved();
+}
+
 pub(crate) fn set_stream(task: &Task) {
     task.stream.store(true, Ordering::Relaxed);
 }

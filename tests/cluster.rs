@@ -849,7 +849,13 @@ fn balancing_and_cancel() {
     wait_for("a request denoising here", || running(&a.api) == 1);
     b.stop();
     let fallback = spawn(quick.clone());
-    wait_for("the second request waiting here", || a.api.requests().len() == 2);
+    // (Back from the peer, which refuses the connection: until then it is shown as sent there.
+    // The peer's server used to take up to two seconds to stop, for the connection the front
+    // kept to it, and the front's poll had found it gone before this request came.)
+    wait_for("the second request waiting here", || {
+        let reqs = a.api.requests();
+        reqs.len() == 2 && reqs.iter().all(|r| r.peer.is_none())
+    });
     assert_eq!(a.api.status()["peers"][0]["up"], false);
     assert!(a.api.requests().iter().all(|r| r.peer.is_none()));
     let running_id = a.api.requests().into_iter().find(|r| r.step.is_some_and(|s| s.0 > 0)).unwrap().id;

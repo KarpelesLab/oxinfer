@@ -3259,6 +3259,9 @@ impl Peers {
             Err((false, e)) => {
                 flight.tell = false;
                 unreachable(&e);
+                if let Some(t) = &task {
+                    activity::unset_peer(t);
+                }
                 return Err(Lost::Unreachable);
             }
             Err(_) if cancelled() => return Err(Lost::Failed(activity::cancelled_error())),
@@ -3275,6 +3278,10 @@ impl Peers {
             if st.error.as_deref() != Some(msg) {
                 eprintln!("[WARNING: {label} {msg}]");
                 st.error = Some(msg.into());
+            }
+            drop(st);
+            if let Some(t) = &task {
+                activity::unset_peer(t);
             }
             return Err(Lost::Unreachable);
         }
