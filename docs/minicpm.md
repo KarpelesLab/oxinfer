@@ -236,6 +236,40 @@ the CPU's (KL over the top 20 3.9e-5 after, 5.2e-5 with `gemmi_K`); Q4_K_M 8 of 
 (the same split, KL 3.9e-4 after, 7.1e-4 with `gemmi_K`); after against `gemmi_K` 32 of 32 on
 both.
 
+#### Routed experts quantized at load on a DGX Spark (December 21)
+
+The CUDA prompt plan added for [Nemotron-H](nemotron.md) also handles MiniCPM5's
+16 selected experts per MoE layer. On the released MiniCPM5-15B-A2.5B safetensors,
+`OXINFER_GPU_PLAN_DEBUG=1` confirmed that CUDA built a 2,048-token prompt plan for
+both quantizations. With `OXINFER_CUDA_OWN_EXPERTS=0` it declined the plan at
+the experts and the host ran the prompt with matrix products on the GPU.
+
+Median tokens/s over three warm runs with `parity_bench` at `8f0d2779` (`ci`
+profile, GB10, 20 host threads, `device=cuda lookup=0 draft=none prompt_cache=none
+pp=512,2048 tg=32 reps=3`). The decode measurement follows a separate short prompt.
+
+| Quantization | Prompt path | 512 tokens | 2,048 tokens | Decode |
+|---|---|---:|---:|---:|
+| `quant=q8` | Host | 338.4 | 510.1 | 72.1 |
+| `quant=q8` | CUDA | 2,855.0 | 3,859.6 | 72.5 |
+| `quant=q4` | Host | 310.7 | 485.0 | 111.1 |
+| `quant=q4` | CUDA | 3,241.5 | 4,038.7 | 113.2 |
+
+On the first 2,100 tokens of `tools/bench/corpus.txt`, `pf_check` gave the same
+32 greedy tokens on both paths at q4. At q8 the paths agreed on six tokens.
+At the seventh, the host path preferred token 978 over 30 by 0.100 in log
+probability and CUDA preferred 30 by 0.034. A CPU float32 pass on the same
+q8 weights preferred 978 by 0.048.
+
+To measure the effect beyond that split, we used `planes_check` with its input
+cut to the same 2,100 token IDs as `pf_check` and `-n 31`. Each run reproduced
+its 32 greedy tokens. The reference for each distribution was a float32 CPU
+pass over that run's prompt and continuation, using the same quantized weights.
+Mean KL divergence from the reference fell from 3.39e-3 to 1.74e-3 nats for
+q8 and from 3.01e-3 to 1.34e-3 for q4. The reference agreed on the top token
+at 29 of 32 positions on the host path and 30 on CUDA for q8, and 31 on both
+for q4. These results cover one prompt.
+
 ## Not done
 
 - MTP / DSpark: openbmb publishes a DSpark draft (`openbmb/MiniCPM5-15B-A2.5B-DSpark`); it was
