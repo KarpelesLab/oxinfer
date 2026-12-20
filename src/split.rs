@@ -765,7 +765,8 @@ pub struct Worker {
 impl Worker {
     /// Loads layers `from..` of `model` (a path or a repo id, as the engine takes them; a
     /// Qwen-path model of dense layers, GLM-5.3 or GLM-5.3-Flash) and serves them on
-    /// [`WorkerOptions::listen`]. The model stays loaded for the life of the process.
+    /// [`WorkerOptions::listen`]. Dropping the worker stops its listener. Connections already
+    /// open keep the model loaded until their fronts close them.
     pub fn start(model: &str, opts: &WorkerOptions) -> Result<Worker> {
         if opts.key.is_empty() {
             bail!("split-worker: a key is needed (--key KEY, or OXINFER_SPLIT_KEY): the front gives the same one");
@@ -840,8 +841,16 @@ impl Worker {
 
     /// Stops accepting connections (those open end with their fronts).
     pub fn stop(self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.wait();
+        drop(self);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = t.join();
+        }
     }
 }
 
@@ -1177,17 +1186,21 @@ mod tests {
         qwen_meta(dir, cfg)
     }
 
-    /// The whole model, and its front with a worker running the layers from `from`.
-    fn pair(dir: &std::path::Path, from: usize, quant: Quant) -> (&'static QwenModel<'static>, &'static QwenModel<'static>, Worker) {
-        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true).unwrap()));
-        let cfg = QwenConfig::load(dir).unwrap();
-        let whole: &'static QwenModel = Box::leak(Box::new(QwenModel::load(cfg.clone(), files, quant).unwrap()));
-        let w = worker_quant(dir, from, quant);
-        let client = Client::connect(&w.addr().to_string(), KEY, meta(dir, &cfg)).unwrap();
-        assert_eq!(client.k(), from);
-        let front: &'static QwenModel = Box::leak(Box::new(QwenModel::load_part(cfg, files, quant, 0..from, Some(client)).unwrap()));
-        assert_eq!(front.cfg.num_hidden_layers, from);
-        (whole, front, w)
+    /// Dropping a worker ends the listener, even when a front still has a connection to it.
+    #[test]
+    fn dropping_a_worker_ends_its_listener() {
+        let dir = crate::testdir::path("split-drop");
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        let cfg = QwenConfig::load(&dir).unwrap();
+        let w = worker(&dir, 2);
+        let client = Client::connect(&w.addr().to_string(), KEY, meta(&dir, &cfg)).unwrap();
+        let listener = Arc::downgrade(&w.stop);
+        drop(w);
+        assert!(listener.upgrade().is_none(), "listener still running");
+        // Connections already made outlive the listener.
+        assert_eq!(client.logits(&vec![0.; cfg.hidden_size], 1).unwrap().len(), cfg.vocab_size);
+        drop(client);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A prompt in chunks, decode steps, a checkpoint and a cut back to it, a copy of the
@@ -1197,8 +1210,15 @@ mod tests {
     }
 
     fn same_as_whole_quant(dir: &std::path::Path, from: usize, quant: Quant) {
-        let (whole, front, w) = pair(dir, from, quant);
-        let run = |m: &'static QwenModel<'static>| -> Vec<Vec<u32>> {
+        let files = ModelFiles::open(dir, true).unwrap();
+        let cfg = QwenConfig::load(dir).unwrap();
+        let whole = QwenModel::load(cfg.clone(), &files, quant).unwrap();
+        let w = worker_quant(dir, from, quant);
+        let client = Client::connect(&w.addr().to_string(), KEY, meta(dir, &cfg)).unwrap();
+        assert_eq!(client.k(), from);
+        let front = QwenModel::load_part(cfg, &files, quant, 0..from, Some(client)).unwrap();
+        assert_eq!(front.cfg.num_hidden_layers, from);
+        let run = |m: &QwenModel| -> Vec<Vec<u32>> {
             let mut out = Vec::new();
             let mut s = m.new_session();
             // A prompt of 45 tokens in chunks of 16 (the last chunk's hidden states are read).
@@ -1235,7 +1255,7 @@ mod tests {
             out.push(bits(&m.forward(&mut s2, &[2])));
             out
         };
-        let (a, b) = (run(whole), run(front));
+        let (a, b) = (run(&whole), run(&front));
         assert_eq!(a.len(), b.len());
         for (i, (x, y)) in a.iter().zip(&b).enumerate() {
             assert!(x == y, "output {i} of the split model differs from the whole model's");
@@ -1335,11 +1355,14 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let sh = sh.clone();
-                std::thread::spawn(move || serve(&sh, Box::new(s), &|| {}));
-            }
+        // This front opens two connections: the head and a single session.
+        let worker = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    let (s, _) = listener.accept().unwrap();
+                    scope.spawn(|| serve(&sh, Box::new(s), &|| {}).unwrap());
+                }
+            });
         });
         let client = Client::connect(&addr, KEY, meta).unwrap();
         let sess = Sess::new(&client, false);
@@ -1367,6 +1390,8 @@ mod tests {
         let seen = lock(&notes.0).clone();
         let twice: Vec<PassKernels> = sent.iter().flat_map(|k| [*k, *k]).collect();
         assert_eq!(seen, twice);
+        drop((sess, client));
+        worker.join().unwrap();
         // Flags no front sends are refused, not run with some default.
         assert!(PassKernels::from_bits(0).is_none());
         for k in sent {

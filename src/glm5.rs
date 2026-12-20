@@ -2381,12 +2381,12 @@ mod tests {
         for flash in [true, false] {
             let dir = crate::testdir::path(&format!("glm5-split-{flash}"));
             let cfg = tiny_checkpoint(&dir, flash, 4);
-            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
-            let whole: &'static Glm5Model = Box::leak(Box::new(Glm5Model::load(cfg.clone(), files, Quant::Bf16).unwrap()));
+            let files = ModelFiles::open(&dir, true).unwrap();
+            let whole = Glm5Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
             let v = cfg.vocab_size as u32;
             let ids: Vec<u32> = (0..41).map(|i| (i * 7 + 3) % v).collect();
             // (Every output, the tokens the greedy steps chose.)
-            let run = |m: &'static Glm5Model<'static>, rewind: bool| -> (Vec<Vec<u32>>, Vec<u32>) {
+            let run = |m: &Glm5Model, rewind: bool| -> (Vec<Vec<u32>>, Vec<u32>) {
                 let h = m.cfg.hidden_size;
                 let (mut out, mut toks) = (Vec::new(), Vec::new());
                 let mut s = m.new_session();
@@ -2432,10 +2432,10 @@ mod tests {
                 out.push(bits(&m.forward(&mut s, &[1])));
                 (out, toks)
             };
-            let base = run(whole, true);
+            let base = run(&whole, true);
             // (The same passes without the tokens that were cut away.)
-            assert!(base == run(whole, false), "flash {flash}: a session that went back differs");
-            let bytes = weight_bytes(files, &cfg).unwrap();
+            assert!(base == run(&whole, false), "flash {flash}: a session that went back differs");
+            let bytes = weight_bytes(&files, &cfg).unwrap();
             assert_eq!(bytes.layers.len(), cfg.num_hidden_layers);
             assert!(bytes.embed > 0 && bytes.head > 0 && bytes.layers.iter().all(|b| *b > 0));
             for from in 1..cfg.num_hidden_layers {
@@ -2455,11 +2455,9 @@ mod tests {
                 assert_eq!(plan.bytes, Some((bytes.embed + before, bytes.head + all - before)));
                 let client = Client::connect(&w.addr().to_string(), KEY, crate::split::glm5_meta(&dir, &cfg)).unwrap();
                 assert_eq!(client.k(), from);
-                let front: &'static Glm5Model = Box::leak(Box::new(
-                    Glm5Model::load_part(cfg.clone(), files, Quant::Bf16, 0..from, Some(client)).unwrap(),
-                ));
+                let front = Glm5Model::load_part(cfg.clone(), &files, Quant::Bf16, 0..from, Some(client)).unwrap();
                 assert_eq!(front.layer_range(), 0..from);
-                let split = run(front, true);
+                let split = run(&front, true);
                 assert_eq!(base.1, split.1, "flash {flash}, cut at {from}: the greedy tokens differ");
                 for (i, (x, y)) in base.0.iter().zip(&split.0).enumerate() {
                     assert!(x == y, "flash {flash}, cut at {from}: output {i} of the split model differs");
