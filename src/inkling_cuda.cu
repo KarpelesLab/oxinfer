@@ -860,9 +860,13 @@ __device__ __forceinline__ bool mv_staged(const u8* const* rps, u32 nb, u32 lane
         uint2 r[NM][NW];
         u32 rh[NM];
         u32 ng = (nb + 31) / 32;
-        // Group c: its bytes (the last group may hold fewer superblocks), as 8-byte words and the
-        // 2-byte pieces past the last whole word (Q6_K's 210-byte superblocks).
-        auto bytes = [&](u32 c) { return min(4u, (nb - 32 * c) / 8) * SB; };
+        // Group c: its bytes (the last group may hold fewer blocks), as 8-byte words and the
+        // 2-byte pieces past the last whole word (Q6_K's 210-byte superblocks). By blocks of 32,
+        // not by superblocks of 8 of them: a Q8_0 row may end inside one (2688 values are 84
+        // blocks, ten superblocks and a half), and counted in whole superblocks its last blocks
+        // were not staged: their lanes read the group before's bytes (until December 2026; the
+        // formats with superblocks of their own always end on one, for them the count is the same).
+        auto bytes = [&](u32 c) { return min(32u, nb - 32 * c) * SB / 8; };
         auto load = [&](u32 c) {
             u32 n = bytes(c), nw = n / 8, nh = (n % 8) / 2;
 #pragma unroll

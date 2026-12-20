@@ -7680,6 +7680,134 @@ mod tests {
         assert!(be.upload_weight(&WeightRef::Gguf(&m)).is_none());
     }
 
+    /// The matvecs that read their rows through shared memory (`MV_STAGE`: a unified-memory
+    /// device's, compiled here for any card) over Q8_0 rows that end inside a superblock of 256
+    /// values: 2688 values (Nemotron-H's hidden size: 84 blocks of 32), 352 and 96. The float
+    /// matvec against the dequantized rows' products in f64, its sweep of a step's tokens the
+    /// same bits, and the int8 matvec against the definition over the rounded x. Until
+    /// December 2026 a group's bytes were counted in whole superblocks and the last blocks of
+    /// such a row were read from the group before's: every product of a Q8_0 matrix of
+    /// Nemotron-H on a DGX Spark was another number (its image model's head, 1.4 of 78 off).
+    #[test]
+    fn staged_matvecs_take_rows_that_end_inside_a_superblock() {
+        use crate::ggml::{GgmlType::Q8_0, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        let (n_out, t) = (37usize, 3usize);
+        let mut seed = 4242;
+        for n_in in [2688usize, 352, 96, 1024] {
+            let x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+            let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+            let mut dy = 0u64;
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, t * n_out * 4) }, 0);
+            let bytes = random_blocks(Q8_0, n_out * n_in / Q8_0.block_size(), &mut seed);
+            let m = GgufMatrix::from_bytes(Q8_0, &bytes, n_out, n_in).unwrap();
+            let mut dense = vec![0f32; n_out * n_in];
+            m.dequantize_rows(0, n_out, &mut dense);
+            let cw = be.upload_weight(&WeightRef::Gguf(&m)).unwrap();
+            let (_, w) = Wg::of(&cw).unwrap();
+            let (ni, no, xsu, ysu, mode) = (n_in as u32, n_out as u32, n_in as u32, n_out as u32, 0u32);
+            let dots = |xr: &dyn Fn(usize, usize) -> f64| -> (Vec<f64>, Vec<f64>) {
+                let mut r = vec![0f64; t * n_out];
+                let mut mag = vec![0f64; t * n_out];
+                for j in 0..t {
+                    for o in 0..n_out {
+                        for (i, &a) in dense[o * n_in..(o + 1) * n_in].iter().enumerate() {
+                            let p = a as f64 * xr(j, i);
+                            r[j * n_out + o] += p;
+                            mag[j * n_out + o] += p.abs();
+                        }
+                    }
+                }
+                (r, mag)
+            };
+            let worst = |y: &[f32], (r, mag): &(Vec<f64>, Vec<f64>)| {
+                y.iter()
+                    .zip(r)
+                    .zip(mag)
+                    .map(|((&a, &b), &m)| (a as f64 - b).abs() / (m + 1e-3))
+                    .fold(0f64, f64::max)
+            };
+            let exact = dots(&|j, i| x[j * n_in + i] as f64);
+            let qa = crate::quant::quantize_act(&x, t, n_in);
+            let rounded = dots(&|j, i| qa.q[j * n_in + i] as f64 * qa.scales[(j * n_in + i) / 32] as f64);
+            for rows in [1u32, 2] {
+                let what = format!("{n_in} values, {rows} rows per warp");
+                let k = be
+                    .gg_compile_id(Q8_0.id(), "Q8_0-staged", rows, true, "#define MV_STAGE 1\n")
+                    .unwrap_or_else(|| panic!("no staged kernels with {rows} rows per warp"));
+                let run = |f, sweep: bool| -> Vec<f32> {
+                    let nt = t as u32;
+                    let mut a = vec![
+                        &w as *const _ as *mut c_void,
+                        &dx as *const _ as *mut c_void,
+                        &dy as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &xsu as *const _ as *mut c_void,
+                        &ysu as *const _ as *mut c_void,
+                        &mode as *const _ as *mut c_void,
+                    ];
+                    if sweep {
+                        a.push(&nt as *const _ as *mut c_void);
+                    }
+                    let grid = (no.div_ceil(k.mv_block), if sweep { 1 } else { t as u32 });
+                    assert!(be.launch(f, grid, k.mv_threads, &mut a));
+                    let mut y = vec![0f32; t * n_out];
+                    assert!(be.dtoh(&mut y, dy));
+                    y
+                };
+                let y = run(k.mv, false);
+                let e = worst(&y, &exact);
+                assert!(e < 2e-6, "matvec, {what}: {e:.2e} of the summed magnitudes");
+                if !k.mvft.is_null() {
+                    let s = run(k.mvft, true);
+                    assert!(
+                        y.iter().zip(&s).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "sweep, {what}: not the grid rows' bits"
+                    );
+                }
+                // The int8 matvec over x as `dq8_x` rounds it.
+                let nb = n_in / 32;
+                let (mut xq, mut xd) = (0u64, 0u64);
+                assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq, t * n_in) }, 0);
+                assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd, t * nb * 8) }, 0);
+                let mut a = [
+                    &dx as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &xsu as *const _ as *mut c_void,
+                    &xq as *const _ as *mut c_void,
+                    &xd as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(k.dq8_x, (ni / 32, t as u32), 256, &mut a));
+                let mut a = [
+                    &w as *const _ as *mut c_void,
+                    &xq as *const _ as *mut c_void,
+                    &xd as *const _ as *mut c_void,
+                    &dy as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                    &ysu as *const _ as *mut c_void,
+                    &mode as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(k.mvq, (no.div_ceil(k.mv_threads / 32), t as u32), k.mv_threads, &mut a));
+                let mut y = vec![0f32; t * n_out];
+                assert!(be.dtoh(&mut y, dy));
+                let e = worst(&y, &rounded);
+                assert!(e < 2e-6, "int8 matvec, {what}: {e:.2e} of the summed magnitudes");
+                unsafe {
+                    be.cu.cuMemFree_v2(xq);
+                    be.cu.cuMemFree_v2(xd);
+                }
+            }
+            be.free_weight(&cw);
+            unsafe {
+                be.cu.cuMemFree_v2(dx);
+                be.cu.cuMemFree_v2(dy);
+            }
+        }
+    }
+
     /// An MoE block over GGUF weights (routing with a gated shared expert, routed experts with
     /// split and with fused gate / up rows, the shared expert's down projection added under its
     /// gate, `LinMode::AddGated`) as a single-token plan, a multi-token plan and a prefill plan:
