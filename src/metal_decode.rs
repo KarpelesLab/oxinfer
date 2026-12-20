@@ -1758,6 +1758,22 @@ impl MetalBackend {
         let top = mvk_class(tokens);
         for (i, &tt) in MVK_CLASSES.iter().enumerate() {
             let tt = if i <= top { tt } else { MVK_CLASSES[top] };
+            // Qwen4's 4096 and 8192 output projections have 64 Q8_0 blocks a row.
+            // Groups 2 and 3 of the one-token kernel add only zeros, so dropping
+            // them preserves its reduction. On an M3 Ultra this cuts the 8-row
+            // 8192 x 2048 matvec from 138 to 95 us. Keep the LM head's own split.
+            let ks = if ks == 4
+                && n_in == 2048
+                && (4096..MVK_TALL).contains(&n_out)
+                && !pair
+                && (2..=8).contains(&tt)
+                && fmt == MvFmt::Gguf(GgmlType::Q8_0)
+                && crate::metal::gpu_class() == crate::metal::GpuClass::M3
+            {
+                2
+            } else {
+                ks
+            };
             let (nr, kind, mut g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair);
             let mut pipe = self.mvk_pipe(fmt, nr, ks, tt, kind, g)?;
             // The larger groups of NVFP4 pairs need 512 threads. The same kernel with
@@ -4870,7 +4886,7 @@ impl MetalBackend {
                         )),
                         None => None,
                     };
-                    // (The multi-token kernels above keep the one-row variant's `ks`: the same bits.)
+                    // Multi-token kernels keep the one-row variant's reduction order.
                     let (nr, ks) = mv_short(mw.fmt, n_in).unwrap_or((nr, ks));
                     emit.push(MOp::Mv {
                         pipe: self.mv_pipe(mw.fmt, nr, ks)?,
@@ -11818,8 +11834,14 @@ mod tests {
         // Glimmer's row lengths, enough rows to take the larger threadgroups. Leave
         // a last partial group in both cases.
         let glimmer: &[(usize, usize, &[usize])] = &[(1025, 6656, &[2, 3, 4, 5, 6, 7, 8, 11]), (1025, 19968, &[2, 4, 8, 16])];
+        // At ks=4 compare Qwen4's two-group batched kernel with four groups for one token.
+        let qwen: &[(usize, usize, &[usize])] = &[(4097, 2048, &[2, 3, 4, 5, 6, 7, 8])];
         for &(fmt, gk) in &fmts {
-            let more = if fmt == MvFmt::Gguf(GgmlType::NVFP4) { glimmer } else { &[] };
+            let more = match fmt {
+                MvFmt::Gguf(GgmlType::NVFP4) => glimmer,
+                MvFmt::Gguf(GgmlType::Q8_0) => qwen,
+                _ => &[],
+            };
             for &(n_out, n_in, toks) in shapes.iter().chain(more) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
