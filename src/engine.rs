@@ -5433,7 +5433,8 @@ impl Engine {
         self.append_turn(&prompt, &[], None, self.turns, on_delta)
     }
 
-    /// Feeds `prompt` as is (no chat template; `<bos>` first for Gemma in an empty context) and
+    /// Feeds `prompt` as is (no chat template; `<bos>` first for Gemma in an empty context,
+    /// `<s>` for Nemotron-H) and
     /// generates a continuation. Call [`Engine::reset`] first for a fresh context.
     pub fn complete(&mut self, prompt: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         let text = self.completion_text(prompt, self.context_len() == 0 && self.unfed.is_none());
@@ -5445,6 +5446,11 @@ impl Engine {
             format!("<bos>{prompt}")
         } else if fresh && self.info.family == Family::Glimmer {
             format!("{}{prompt}", chat::GlimmerChat::BOS)
+        } else if fresh && self.info.family == Family::Nemotron && self.tok.encode("<s>", false).is_ok_and(|e| e.get_ids().len() == 1) {
+            // (Plain text as the releases' tokenizer encodes it, `<s>` first, which their chat
+            // templates do not write: what transformers, vLLM and llama.cpp feed a raw
+            // completion. Until December 2026 the text went without it.)
+            format!("<s>{prompt}")
         } else {
             prompt.to_string()
         }
@@ -9715,6 +9721,26 @@ mod tests {
                 format!("<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{tail}")
             );
         }
+        // A raw completion in an empty context starts with `<s>`, as the release's tokenizer
+        // encodes plain text (its post-processor; the chat prompts above have none).
+        let bos = enc(&e, "<s>");
+        assert_eq!(bos.len(), 1);
+        let forced = enc(&e, " a time");
+        e.config_mut().max_tokens = forced.len();
+        for cached in [false, true] {
+            e.reset();
+            e.set_token_hook(Some(Box::new(Forced(forced.clone()))));
+            let r = match cached {
+                false => e.complete("Once upon", &mut quiet).unwrap(),
+                true => e.complete_cached("Once upon", &mut quiet).unwrap(),
+            };
+            assert_eq!((r.text.as_str(), e.context_len()), (" a time", 1 + 9 + 7), "cached {cached}");
+            // (Appended to a context that holds something: no second one.)
+            e.set_token_hook(Some(Box::new(Forced(forced.clone()))));
+            e.complete(" and", &mut quiet).unwrap();
+            assert_eq!(e.context_len(), 1 + 9 + 7 + 4 + 7);
+        }
+        e.reset();
         // (what the model writes, with thinking: reasoning and text; without: reasoning and text)
         let cases = [
             ("b</think>c", ("b", "c"), ("", "bc")),

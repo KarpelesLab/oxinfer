@@ -2286,6 +2286,12 @@ pub(crate) mod tests {
         write_engine_model(dir);
         let fixture: Value = serde_json::from_str(include_str!("../tests/data/nemotron_chat.json")).unwrap();
         std::fs::write(dir.join("chat_template.jinja"), fixture["cascade3"]["digest"].as_str().unwrap()).unwrap();
+        // (With the releases' start-of-text token, which their tokenizer puts before plain
+        // text and no chat template writes: in the place of `<|endoftext|>`, which they lack.)
+        let mut special = crate::qwen::tiny::SPECIAL;
+        special[0] = "<s>";
+        let tok = crate::inkling::tiny::byte_tokenizer(&special, crate::qwen::tiny::SPECIAL_BASE);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
     }
 
     /// The tiny model as llama.cpp's GGUF file is the model of the checkpoint it was written
