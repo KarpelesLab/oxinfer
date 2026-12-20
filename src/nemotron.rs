@@ -2121,10 +2121,33 @@ impl NemotronModel<'_> {
         Some(logits.unwrap_or_default())
     }
 
+    /// The device against the CPU on a few tokens, for a pipeline that holds this model itself
+    /// (the image model, the speech model: an engine's load and the command line's text runs
+    /// have their own, [`crate::devcheck`]): [`crate::devcheck::PROMPT`] as the active
+    /// backend's loads compare it. A device that computes something else goes out of use for
+    /// the process before the pipeline's first token, and the model computes on the CPU
+    /// (false). Until December 20 these pipelines' loads compared nothing: with a device
+    /// returning other values, an image came out as another image and nothing said so.
+    /// `path`: the checkpoint, for the room its steps need on the device.
+    pub fn check_at_load(&self, tok: &crate::tokenizer::Tokenizer, path: &Path) -> bool {
+        let kept = crate::devcheck::at_load(&path.display().to_string(), || {
+            let mut ids = tok.encode(crate::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
+            if let Some(bos) = tok.token_to_id("<s>") {
+                ids.insert(0, bos);
+            }
+            ids.retain(|&t| (t as usize) < self.cfg.vocab_size);
+            crate::devcheck::load_rows(self, &ids, 256, path, false)
+        });
+        if !kept {
+            eprintln!("[device: cpu (the GPU failed its self-check)]");
+        }
+        kept
+    }
+
     /// [`crate::generate::TextLm::forward_batch`]: one token of each session, the logits after
     /// each, every row the bits of [`Self::forward`] of its session's token alone. On a device,
     /// its plan for several conversations (up to 16 a step); on the host, the weights read
-    /// once for up to 7 (bf16) or 15 (quantized) of them ([`Self::host_step_batch`]); one after the
+    /// once for up to 7 (bf16) or 15 (quantized) of them (`host_step_batch`); one after the
     /// other where neither takes them.
     pub fn forward_batch(&self, sess: &mut [&mut NemotronSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = sess.len();

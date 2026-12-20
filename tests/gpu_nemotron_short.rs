@@ -263,5 +263,30 @@ fn a_nemotron_reply_does_not_depend_on_what_its_session_held() {
             );
         }
     }
+    // The pipelines that hold the model themselves (the image model, the speech model)
+    // compare the device with the CPU at their load too (`NemotronModel::check_at_load`), and
+    // a device returning other values goes out of use. (Last: it is out for the process.)
+    {
+        use oxinfer::nemotron::{NemotronConfig, NemotronModel};
+        let files = oxinfer::safetensors::ModelFiles::open(&dir, true).unwrap();
+        let cfg = NemotronConfig::load(&dir).unwrap();
+        let m = NemotronModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+        let tok = oxinfer::engine::load_tokenizer(&dir).unwrap();
+        assert!(
+            m.check_at_load(&tok, &dir),
+            "a sound device fails the check of a model held directly"
+        );
+        if let Some(why) = oxinfer::devcheck::unchecked() {
+            // (No plain room on the card: the check is left out, as an engine's.)
+            eprintln!("the check at a pipeline's load compared nothing ({why}): not tested");
+        } else {
+            assert!(!oxinfer::devcheck::last_rows().is_empty(), "the check compared nothing");
+            oxinfer::gpu::inject_wrong(true);
+            let kept = m.check_at_load(&tok, &dir);
+            oxinfer::gpu::inject_wrong(false);
+            assert!(!kept, "a device returning other values passes the check of a model held directly");
+            assert!(oxinfer::gpu::distrusted() && oxinfer::gpu::active().is_none());
+        }
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

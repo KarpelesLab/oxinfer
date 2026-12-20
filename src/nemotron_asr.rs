@@ -1120,6 +1120,8 @@ impl SpeechLm {
                 lm.cfg.hidden_size
             );
         }
+        // (The device against the CPU before the first recording: `NemotronModel::check_at_load`.)
+        lm.check_at_load(&tok, dir);
         let fmt = &crate::chat::NEMOTRON_V35;
         let stop = crate::chat::with_turn_end(fmt, &tok, crate::config::load_eos_ids(dir));
         Ok(Self {

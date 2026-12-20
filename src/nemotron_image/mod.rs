@@ -578,6 +578,8 @@ impl NemotronImage {
         let mut lm = NemotronModel::load(cfg, fs, opts.quant)?;
         // Inside an image only the visual tokens' logits are read: their rows of the head.
         lm.load_head_rows(fs, vocab.vis_start as usize..vocab.vis_end as usize)?;
+        // (The device against the CPU before the first image: `NemotronModel::check_at_load`.)
+        lm.check_at_load(&tok, &dir);
         Ok(NemotronImage {
             lm,
             vit,
