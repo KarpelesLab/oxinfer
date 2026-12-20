@@ -2615,6 +2615,11 @@ queue, is never answered, and stays there after giving up, since nobody reads th
 to find it closed: one descriptor each, until none is left. A response that streams, and a
 request that is being answered, are never cut short by this.
 
+The same holds when the server stops (`Running::stop`, `oxi_server_stop`, the idle shutdown):
+the requests under way are answered, and a connection that asks nothing is closed after that
+second instead of being read for the rest of its 30 s. A server with one connection kept open
+by its client took 30.0 s to stop before that, and takes about one now (`http::tls_tests`).
+
 **When no descriptor is left** all the same: the listener waits before it tries again (50 ms,
 doubling to one second; one line in the log every 5 s at most), and closes the connections it
 cannot take instead of leaving their clients to wait (it keeps one descriptor in reserve for

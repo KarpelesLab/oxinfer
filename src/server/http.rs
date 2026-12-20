@@ -116,6 +116,66 @@ thread_local! {
     static ANSWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How often a handler that waits looks whether its client is still there ([`client_left`]).
+const CLIENT_LOOK: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// The socket of the connection this thread serves, for as long as it does ([`serve`]), and
+    /// when a handler last looked at it ([`client_left`]).
+    static CLIENT: std::cell::Cell<(*const TcpStream, Option<Instant>)> = const { std::cell::Cell::new((std::ptr::null(), None)) };
+}
+
+/// [`CLIENT`] is this thread's connection until dropped.
+struct Serving;
+
+impl Serving {
+    fn of(stream: &TcpStream) -> Serving {
+        CLIENT.with(|c| c.set((std::ptr::from_ref(stream), None)));
+        Serving
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        CLIENT.with(|c| c.set((std::ptr::null(), None)));
+    }
+}
+
+/// Whether the client whose request this thread is answering has gone away: it closed its
+/// connection, or the connection was reset. For a handler that waits long for something it
+/// can give up (a request sent on to a peer, whose answer is not streamed): while a handler
+/// runs nothing reads the connection, and a client that left was found out when the answer
+/// was written to it. Looked at once per [`CLIENT_LOOK`] at most (false in between), and false
+/// on a thread that serves no connection (a member's request, a streamed body's producer).
+///
+/// A look is a peek of one byte that waits [`STREAM_READ_PROBE`]: nothing is taken from the
+/// connection, so nothing can be lost by it on any system. A client is gone when the peek
+/// reads the end of the connection, as [`serve`] has it for a streamed response. Not seen: a
+/// client that sent something more before it closed (the next request already; over TLS, the
+/// alert that says it closes), whose bytes are what the peek finds.
+pub(crate) fn client_left() -> bool {
+    CLIENT.with(|c| {
+        let (stream, looked) = c.get();
+        if stream.is_null() || looked.is_some_and(|t| t.elapsed() < CLIENT_LOOK) {
+            return false;
+        }
+        c.set((stream, Some(Instant::now())));
+        // SAFETY: `serve` set the pointer, on this thread, from the shared borrow of the socket
+        // it holds until it returns, and its `Serving` clears it before that borrow ends.
+        let stream = unsafe { &*stream };
+        let Ok(before) = stream.read_timeout() else { return false };
+        if stream.set_read_timeout(Some(STREAM_READ_PROBE)).is_err() {
+            return false;
+        }
+        let peeked = stream.peek(&mut [0u8; 1]);
+        let _ = stream.set_read_timeout(before);
+        match peeked {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted),
+        }
+    })
+}
+
 fn answered() -> u64 {
     ANSWERED.with(std::cell::Cell::get)
 }
@@ -434,7 +494,7 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
     // The first bytes, read (not peeked: every platform's sockets can) and handed on. A
     // connection that sends none within the idle time ends here.
     let mut first = vec![0u8; MAX_HELLO];
-    let n = read_idle(&mut stream, shared, &mut first, idle, BUSY_GRACE)?;
+    let n = read_idle(&stream, shared, &mut first, idle, BUSY_GRACE)?;
     if n == 0 {
         return Ok(());
     }
@@ -491,7 +551,7 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
 /// a worker ([`Shared::busy`]) it is not waited on beyond `grace`: 0 comes back, as when the
 /// client closes, and the connection ends. A client that kept it open for its next request
 /// opens another, as it does when a server closes an idle connection, and takes its turn.
-fn read_idle(stream: &mut TcpStream, shared: &Shared, buf: &mut [u8], idle: Duration, grace: Duration) -> std::io::Result<usize> {
+fn read_idle(mut stream: &TcpStream, shared: &Shared, buf: &mut [u8], idle: Duration, grace: Duration) -> std::io::Result<usize> {
     let began = Instant::now();
     let r = loop {
         let left = idle.saturating_sub(began.elapsed());
@@ -579,6 +639,9 @@ impl Wake {
 /// requests is not kept, and one that falls silent in the middle of a request is not waited on
 /// for long ([`read_idle`]).
 fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: Duration, shared: &Shared) -> std::io::Result<()> {
+    // (Shared from here on: a handler, which runs on this thread, may look at it.)
+    let mut stream: &TcpStream = stream;
+    let _serving = Serving::of(stream);
     session.set_addrs(stream.peer_addr().ok(), stream.local_addr().ok());
     let wake = Arc::new(Wake::default());
     {
@@ -678,7 +741,7 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
 
 /// Writes what the session has queued, until the engine has no more (a body is handed over in
 /// pieces). Whether anything went out.
-fn send_queued(session: &mut Session, stream: &mut TcpStream) -> std::io::Result<bool> {
+fn send_queued(session: &mut Session, mut stream: &TcpStream) -> std::io::Result<bool> {
     let mut sent = false;
     loop {
         match session.to_send() {

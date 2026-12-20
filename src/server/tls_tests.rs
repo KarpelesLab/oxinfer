@@ -300,6 +300,49 @@ fn a_kept_connection_does_not_hold_a_server_that_stops() {
     assert_eq!(s.read(&mut [0u8; 1]).unwrap_or(0), 0);
 }
 
+/// A handler that waits learns that its client went away ([`client_left`]): a client that
+/// closed its connection, over plain HTTP and over TLS, and not one that waits for its answer.
+#[test]
+fn a_handler_sees_its_client_leave() {
+    // What the handler found: its client gone (true), or still there after two seconds.
+    let (tx, found) = std::sync::mpsc::channel::<bool>();
+    let tx = Mutex::new(tx);
+    let (addr, _tls) = mini(&options(""), Duration::from_secs(30), move |req: &Request| {
+        let limit = if req.path() == "/long" { 30 } else { 2 };
+        let t0 = Instant::now();
+        let mut left = false;
+        while !left && t0.elapsed() < Duration::from_secs(limit) {
+            left = client_left();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = tx.lock().unwrap().send(left);
+        Response::new(status(204))
+    });
+    let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let wait = Duration::from_secs(60);
+    // It stays: not gone, and answered.
+    let mut s = dial(addr).unwrap();
+    s.write_all(get("/short").as_bytes()).unwrap();
+    assert!(!found.recv_timeout(wait).unwrap());
+    let mut head = [0u8; 12];
+    s.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 204");
+    // It leaves.
+    let mut s = dial(addr).unwrap();
+    s.write_all(get("/long").as_bytes()).unwrap();
+    drop(s);
+    assert!(found.recv_timeout(wait).unwrap());
+    // Over TLS: the same two.
+    let (mut s, _) = tls_to(addr, None, b"http/1.1").unwrap();
+    s.write_all(get("/short").as_bytes()).unwrap();
+    assert!(!found.recv_timeout(wait).unwrap());
+    let (mut s, _) = tls_to(addr, None, b"http/1.1").unwrap();
+    s.write_all(get("/long").as_bytes()).unwrap();
+    // (As a client that is killed: the connection ends without the alert of a TLS close.)
+    s.tcp().shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(found.recv_timeout(wait).unwrap());
+}
+
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 

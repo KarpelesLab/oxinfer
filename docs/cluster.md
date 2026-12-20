@@ -2615,7 +2615,8 @@ What the front does:
   `model`, in a JSON body or a form; tried with chat completions, token counts, image
   generation and embeddings, not with the form endpoints), and the response passed through as
   it arrives, server-sent events included. A cancel on the front
-  (the status page, `Api::cancel`), or a client that goes away from a streamed response, closes
+  (the status page, `Api::cancel`), or a client that goes away (see below for a response that
+  is not streamed), closes
   the connection to the peer and tells it to stop the request (`POST /v1/cluster/cancel` with
   the name the front gave the request: a response that is not streamed is not written until it
   is done, so the peer would not notice the closed connection). The thread that waits for the
@@ -2628,7 +2629,58 @@ What the front does:
   and 366 s for three, against 4 s on Linux; one run never ended at all. With the look, a
   listener that takes a request and never answers it, and a cancel that wakes nothing, end
   the request in under a second on Linux (`peer::tests`); on Windows it is compiled, not
-  run. The peer's errors come back as
+  run.
+
+  A client that goes away from a response that is not streamed is seen by the same look:
+  nothing is written to such a client until the answer is whole, so its leaving was found
+  out only then, and the peer computed the answer to its end for nobody. The thread that
+  waits for the peer is the one that serves the client's connection, and every 250 ms it
+  peeks at it (one byte, waited for 1 ms, nothing taken): at the end of the connection, or a
+  reset, the request ends with status 499 and the peer is told to stop. With a listener that
+  never answers as the peer, the request of a client that closed its connection is gone from
+  the front and stopped on the peer in under a second, and the request of a client that
+  stays waits on (`peer::tests`); without the look that test fails after its 30 s. What is not
+  seen: a client that sent something more before it closed (the next request already; over
+  TLS, the alert of an orderly close, which a client that is killed or times out does not
+  send), a client behind a proxy that keeps its own connection open, and a request that a
+  member sent on in its turn (that member is told to stop by the one before it). A client
+  that closes only its sending side and still waits for the answer is taken for one that
+  left, as it already was for a streamed response.
+
+  The other waits of this kind were looked for in the whole server, and end the same way
+  now (a look every 250 ms at a flag set beside the shutdown), each with a test that leaves
+  the shutdown out as Windows does (`cluster::tests::wake`, 1.1 s for the three; each fails
+  after its 30 s when the flag is not set):
+
+  | The wait | Ended by | Where no read wakes, it lasted |
+  |---|---|---|
+  | a member's connection between two requests | the server stops, the node leaves its cluster | up to 120 s (its own limit), or until the member closed it (30 s when it is idle) |
+  | a reverse link waiting to be taken up | the same | up to 90 s (half the parking time, then the whole of it) |
+  | a split's front waiting for its member's answer | the member is found gone | up to `OXINFER_SPLIT_TIMEOUT`, 1800 s: the request busy, the model not unloaded, no new split |
+  | a split's member waiting for the front's next pass | the front is found gone, the server stops | for ever: the thread and the last layers kept |
+
+  The last two matter when the other machine goes away without a word (power, a cable):
+  a process that ends closes its connections, and that wakes a read on every system. What
+  already had a limit short enough, or polls a flag, was left alone: the handshakes and
+  hellos (8 s), the throughput burst (10 s), the polls of a member (3 s) and the calls to it (5 s), the HTTP
+  listener and the split worker's (they look for connections every 25 ms and 20 ms, and at
+  whether they stop). The cluster port's listener is ended by a connection the server makes
+  to itself, which works on every system; should that connection fail, the listener ends at
+  the next connection anyone makes. Not changed: the hello of a split's link waits up to
+  1800 s for the member to load its layers and is ended by nothing if that machine goes
+  away meanwhile (on every system), and a write that blocks has its timeout only (30 s; the
+  split's 1800 s).
+
+  On the reads that time out: Microsoft's documentation says that a receive that times out
+  leaves a socket in an indeterminate state and may lose data that arrives at that moment.
+  Nothing this server does can lose data by itself (a read that times out returned
+  nothing, and the next one reads into the same buffer; the TLS links keep what they had of
+  a record), and the HTTP listener has relied on such reads since before this (every 100 ms
+  on an idle connection, 1 ms every 50 ms under a stream). Whether Windows itself drops
+  bytes then was not measured: no Windows machine ran these tests. The look at a client's
+  connection is a peek, which takes nothing whatever the system does.
+
+  The peer's errors come back as
   the peer worded them. The connection to the peer is kept for 2 s after a response and reused
   by the next request: a new one waits for the peer's listener to accept it, which looks for
   connections every 25 ms.

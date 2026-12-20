@@ -3226,9 +3226,22 @@ impl Peers {
                 ApiError::new(502, format!("{label}: no response ({e})")).code("peer_unavailable"),
             ),
         };
+        // The client went away while its answer was waited for: seen by the thread that waits,
+        // when it is the one that serves the client's connection (`http::client_left`: a look
+        // at that connection every quarter of a second). The request ends here, and the peer
+        // is told to stop it on the way out, as for a cancel. Before that a client that left
+        // a request whose answer is not streamed was found out when the whole answer was
+        // written to it: the peer computed it to its end for nobody.
+        let left = Arc::new(AtomicBool::new(false));
+        let gone = || ApiError::new(499, "the client closed the request");
         let ended: Ended = {
-            let (flown, task) = (flown.clone(), task.clone());
-            Arc::new(move || flown.over() || task.as_ref().is_some_and(|t| t.cancelled()))
+            let (flown, task, left) = (flown.clone(), task.clone(), left.clone());
+            Arc::new(move || {
+                if super::http::client_left() {
+                    left.store(true, Ordering::Relaxed);
+                }
+                left.load(Ordering::Relaxed) || flown.over() || task.as_ref().is_some_and(|t| t.cancelled())
+            })
         };
         let sent = peer.exchange(&req.method, &target, &headers, &req.body, None, &mut each, Some(&ended));
         let mut flight = Flight {
@@ -3241,6 +3254,8 @@ impl Peers {
         };
         let mut reply = match sent {
             Ok(r) => r,
+            // (Before anything is held against the peer: it did nothing wrong.)
+            Err(_) if left.load(Ordering::Relaxed) => return Err(Lost::Failed(gone())),
             Err((false, e)) => {
                 flight.tell = false;
                 unreachable(&e);
@@ -3276,6 +3291,7 @@ impl Peers {
             let body = match reply.read_all(1 << 30) {
                 Ok(b) => b,
                 Err(_) if cancelled() => return Err(Lost::Failed(activity::cancelled_error())),
+                Err(_) if left.load(Ordering::Relaxed) => return Err(Lost::Failed(gone())),
                 Err(e) => {
                     return Err(match flown.ended() {
                         Some(_) => silent(&flown, &e),
@@ -3621,23 +3637,31 @@ mod tests {
         assert!(!cut.read());
     }
 
-    /// A request sent on to a peer, whose answer is not streamed, is cancelled on a system
-    /// that wakes no read when the connection is shut down (Windows; here [`DEAF`]): its
-    /// client has the cancel's error at once, and the peer is told to stop. The peer is a
-    /// listener of this test that lists a model, takes the request and never answers it.
-    #[test]
-    fn a_cancel_frees_a_request_no_read_wakes_for() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        // What the peer was asked: the names of the requests it holds, and of those it was
-        // told to stop.
-        let (taken, stopped) = (
-            Arc::new(Mutex::new(Vec::<String>::new())),
-            Arc::new(Mutex::new(Vec::<String>::new())),
-        );
-        let over = Arc::new(AtomicBool::new(false));
-        {
-            let (taken, stopped, over) = (taken.clone(), stopped.clone(), over.clone());
+    /// A peer that is a listener of the test: it lists the chat model `far`, takes the requests
+    /// for it and never answers them, and notes what it is told to stop.
+    struct Silent {
+        addr: std::net::SocketAddr,
+        /// The names of the requests it holds, and of those it was told to stop.
+        taken: Arc<Mutex<Vec<String>>>,
+        stopped: Arc<Mutex<Vec<String>>>,
+        over: Arc<AtomicBool>,
+    }
+
+    impl Silent {
+        fn start() -> Silent {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let (taken, stopped) = (
+                Arc::new(Mutex::new(Vec::<String>::new())),
+                Arc::new(Mutex::new(Vec::<String>::new())),
+            );
+            let over = Arc::new(AtomicBool::new(false));
+            let peer = Silent {
+                addr,
+                taken: taken.clone(),
+                stopped: stopped.clone(),
+                over: over.clone(),
+            };
             std::thread::spawn(move || {
                 for s in l.incoming() {
                     let Ok(mut s) = s else { break };
@@ -3681,9 +3705,34 @@ mod tests {
                     });
                 }
             });
+            peer
         }
-        let opts = format!("keys_dir=none; learn_dir=none; prompt_cache=none; log=0; peer={addr},key=k");
-        let api = Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+
+        /// A server whose only peer this is.
+        fn front(&self) -> Arc<Api> {
+            let opts = format!(
+                "listen=127.0.0.1:0; keys_dir=none; learn_dir=none; prompt_cache=none; log=0; peer={},key=k",
+                self.addr
+            );
+            Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            self.over.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(self.addr);
+        }
+    }
+
+    /// A request sent on to a peer, whose answer is not streamed, is cancelled on a system
+    /// that wakes no read when the connection is shut down (Windows; here [`DEAF`]): its
+    /// client has the cancel's error at once, and the peer is told to stop. The peer is a
+    /// listener of this test that lists a model, takes the request and never answers it.
+    #[test]
+    fn a_cancel_frees_a_request_no_read_wakes_for() {
+        let peer = Silent::start();
+        let api = peer.front();
         let asked = {
             let api = api.clone();
             std::thread::spawn(move || {
@@ -3694,11 +3743,11 @@ mod tests {
                 }
             })
         };
-        within("the request on the peer", || lock(&taken).len() == 1);
-        let name = lock(&taken)[0].clone();
+        within("the request on the peer", || lock(&peer.taken).len() == 1);
+        let name = lock(&peer.taken)[0].clone();
         let reqs = api.requests();
         assert_eq!(reqs.len(), 1, "{reqs:?}");
-        assert_eq!(reqs[0].peer.as_deref(), Some(addr.to_string().as_str()));
+        assert_eq!(reqs[0].peer.as_deref(), Some(peer.addr.to_string().as_str()));
         // Cancelled, and nothing wakes the thread that waits for the peer's answer.
         DEAF.with(|d| d.set(true));
         assert!(api.cancel(&reqs[0].id));
@@ -3707,10 +3756,49 @@ mod tests {
         let (status, body) = asked.join().unwrap();
         assert_eq!(status, 499, "{body}");
         assert!(body.contains("\"cancelled\""), "{body}");
-        within("the peer told to stop the request", || lock(&stopped).contains(&name));
+        within("the peer told to stop the request", || lock(&peer.stopped).contains(&name));
         assert!(api.requests().is_empty());
-        over.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+    }
+
+    /// A client that goes away from a request sent on to a peer, whose answer is not streamed
+    /// (nothing is written to the client until the answer is whole, and the peer never gives
+    /// one here): the request ends on this server and the peer is told to stop it. A client
+    /// that stays is left to wait.
+    #[test]
+    fn a_client_that_leaves_frees_the_request_sent_on_for_it() {
+        let peer = Silent::start();
+        let api = peer.front();
+        let running = super::super::http::start(api.clone()).unwrap();
+        let ask = || {
+            let mut s = TcpStream::connect_timeout(&running.addr(), Duration::from_secs(5)).unwrap();
+            let body = json!({"model": "far", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+            write!(
+                s,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            s
+        };
+        let stays = ask();
+        within("the first request on the peer", || lock(&peer.taken).len() == 1);
+        let leaves = ask();
+        within("the second request on the peer", || lock(&peer.taken).len() == 2);
+        let name = lock(&peer.taken)[1].clone();
+        assert_eq!(api.requests().len(), 2);
+        drop(leaves);
+        within("the peer told to stop the request of the client that left", || {
+            lock(&peer.stopped).contains(&name)
+        });
+        within("that request to end here", || api.requests().len() == 1);
+        // The other waits on, through several looks at its client.
+        std::thread::sleep(LOOK * 4);
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(*lock(&peer.stopped), [name]);
+        // And ends as its client goes.
+        drop(stays);
+        within("the first request to end", || api.requests().is_empty());
+        running.stop().unwrap();
     }
 
     #[test]
