@@ -254,10 +254,7 @@ struct ColdCache {
     base: usize,
     gpu: u64,
     slot: usize,
-    owner: Vec<Option<(u32, u32)>>,
-    stamp: Vec<u64>,
-    map: HashMap<(u32, u32), usize>,
-    clock: u64,
+    slots: crate::lamq::slots::ExpertSlots,
     /// A prefetch started the next layer's pass (its experts' preparation takes the same clock).
     prefetched: bool,
     /// Slots read by a prefetch and not used yet; prefetched experts read and used since load.
@@ -301,33 +298,9 @@ fn read_slots_with(store: &crate::lamq::ColdStore, l: usize, need: &[(usize, usi
     }
     // (Leave no slot claiming what it does not hold.)
     if let Some(c) = cache.as_mut() {
-        for &(s, _, _) in need {
-            if let Some(o) = c.owner[s].take() {
-                c.map.remove(&o);
-            }
-        }
+        c.slots.discard(need);
     }
     false
-}
-
-/// The slot of `key` in the cache: `(slot, whether it must be read)`; a new key takes a free slot,
-/// else the least recently used one stamped before `keep` (None: every slot is kept).
-fn claim(c: &mut ColdCache, key: (u32, u32), keep: u64) -> Option<(usize, bool)> {
-    if let Some(&s) = c.map.get(&key) {
-        c.stamp[s] = c.clock;
-        return Some((s, false));
-    }
-    let s = (0..c.owner.len())
-        .filter(|&s| c.stamp[s] < keep || c.owner[s].is_none())
-        .min_by_key(|&s| (c.owner[s].is_some(), c.stamp[s]))?;
-    if let Some(old) = c.owner[s].take() {
-        c.map.remove(&old);
-    }
-    c.owner[s] = Some(key);
-    c.map.insert(key, s);
-    c.stamp[s] = c.clock;
-    c.pf[s] = false;
-    Some((s, true))
 }
 
 /// The plan's buffers the expert kernels use.
@@ -1514,10 +1487,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 base: f.contents(buf) as usize,
                 gpu: be.buffer_gpu_address(buf),
                 slot,
-                owner: vec![None; n],
-                stamp: vec![0; n],
-                map: HashMap::new(),
-                clock: 0,
+                slots: crate::lamq::slots::ExpertSlots::new(n),
                 prefetched: false,
                 pf: vec![false; n],
                 pf_reads: 0,
@@ -1567,7 +1537,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map_or("none".into(), |c| format!("{} slots of {} KB", c.owner.len(), c.slot >> 10))
+                .map_or("none".into(), |c| format!("{} slots of {} KB", c.slots.len(), c.slot >> 10))
         );
     }
     Ok(LamqPlan {
@@ -3038,18 +3008,19 @@ impl LamqPlan {
     fn prefetch_experts(&self, lx: &LayerX, psel: usize, cache: &mut Option<ColdCache>) {
         let Some(c) = cache.as_mut() else { return };
         let base = self.f.contents(self.arena);
-        c.clock += 1;
+        c.slots.advance();
         c.prefetched = true;
-        let keep = c.clock - 1;
+        // SAFETY: the prediction contains k expert ids in the arena.
+        let predicted = unsafe { std::slice::from_raw_parts(base.add(psel).cast::<u32>(), lx.k) };
+        c.slots.protect(lx.layer, predicted.iter().map(|&x| x as usize));
         let mut need = Vec::new();
-        for j in 0..lx.k {
-            // SAFETY: the prediction's k ids in the arena.
-            let x = unsafe { (*(base.add(psel) as *const f32).add(j)).to_bits() } as usize;
+        for &id in predicted {
+            let x = id as usize;
             if x >= lx.n || lx.hot[x].is_some() {
                 continue;
             }
             let Some(cd) = lx.cold[x] else { continue };
-            let Some((s, read)) = claim(c, (lx.layer as u32, x as u32), keep) else {
+            let Some((s, read)) = c.slots.claim((lx.layer as u32, x as u32), true) else {
                 break;
             };
             if read {
@@ -3091,8 +3062,10 @@ impl LamqPlan {
         if let Some(c) = cache.as_mut() {
             // (A prefetch for this layer started its pass already.)
             if !std::mem::take(&mut c.prefetched) {
-                c.clock += 1;
+                c.slots.advance();
             }
+            c.slots
+                .protect(lx.layer, chosen.iter().map(|&(x, _)| x as usize).filter(|&x| lx.hot[x].is_none()));
         }
         for (j, &(x, _)) in chosen.iter().enumerate() {
             let x = x as usize;
@@ -3103,11 +3076,11 @@ impl LamqPlan {
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[x]) else {
                 return false;
             };
-            let keep = c.clock;
-            let Some((s, read)) = claim(c, (lx.layer as u32, x as u32), keep) else {
+            let Some((s, read)) = c.slots.claim((lx.layer as u32, x as u32), false) else {
                 return false;
             };
             if read {
+                c.pf[s] = false;
                 misses += 1;
                 bytes += cd.nbytes as u64;
                 need.push((s, x, cd.nbytes));
@@ -3511,7 +3484,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         return false;
     }
     let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
-    let slots = cache.as_ref().map_or(0, |c| c.owner.len());
+    let slots = cache.as_ref().map_or(0, |c| c.slots.len());
     // Batches of experts, in ascending order, with at most a cache's worth of cold ones.
     let mut batches: Vec<Vec<usize>> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
@@ -3583,8 +3556,9 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
         let mut need = Vec::new();
         if let Some(c) = cache.as_mut() {
-            c.clock += 1;
+            c.slots.advance();
             c.prefetched = false;
+            c.slots.protect(lx.layer, batch.iter().copied().filter(|&x| lx.hot[x].is_none()));
         }
         for &e in batch {
             if let Some(a) = lx.hot[e] {
@@ -3594,11 +3568,11 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[e]) else {
                 return false;
             };
-            let keep = c.clock;
-            let Some((sl, read)) = claim(c, (lx.layer as u32, e as u32), keep) else {
+            let Some((sl, read)) = c.slots.claim((lx.layer as u32, e as u32), false) else {
                 return false;
             };
             if read {
+                c.pf[sl] = false;
                 need.push((sl, e, cd.nbytes));
             }
             addrs.push(cold_addrs(c, sl, &cd));

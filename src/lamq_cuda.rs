@@ -160,10 +160,7 @@ const XD_BYTES: usize = 88;
 struct ColdCache {
     base: u64,
     slot: usize,
-    owner: Vec<Option<(u32, u32)>>,
-    stamp: Vec<u64>,
-    map: HashMap<(u32, u32), usize>,
-    clock: u64,
+    slots: crate::lamq::slots::ExpertSlots,
     stage: *mut u8,
     stage_bytes: usize,
 }
@@ -868,10 +865,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             Some(ColdCache {
                 base,
                 slot,
-                owner: vec![None; n],
-                stamp: vec![0; n],
-                map: HashMap::new(),
-                clock: 0,
+                slots: crate::lamq::slots::ExpertSlots::new(n),
                 stage: stage as *mut u8,
                 stage_bytes,
             })
@@ -887,7 +881,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             bd.spans.len(),
             cache
                 .as_ref()
-                .map_or("none".into(), |c| format!("{} slots of {} KB", c.owner.len(), c.slot >> 10))
+                .map_or("none".into(), |c| format!("{} slots of {} KB", c.slots.len(), c.slot >> 10))
         );
     }
     let id = PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1588,11 +1582,6 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
         crate::pool::run(pieces.len(), &run);
         READ_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if ok.load(std::sync::atomic::Ordering::Relaxed) != pieces.len() {
-            for &(s, _, _) in round {
-                if let Some(o) = c.owner[s].take() {
-                    c.map.remove(&o);
-                }
-            }
             return false;
         }
         let tc = std::time::Instant::now();
@@ -1623,24 +1612,6 @@ fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] 
         off(d.dn.s_in),
         off(d.dn.s_out),
     ]
-}
-
-/// The slot of `key` (see the Metal plan's `claim`).
-fn claim(c: &mut ColdCache, key: (u32, u32), keep: u64) -> Option<(usize, bool)> {
-    if let Some(&s) = c.map.get(&key) {
-        c.stamp[s] = c.clock;
-        return Some((s, false));
-    }
-    let s = (0..c.owner.len())
-        .filter(|&s| c.stamp[s] < keep || c.owner[s].is_none())
-        .min_by_key(|&s| (c.owner[s].is_some(), c.stamp[s]))?;
-    if let Some(old) = c.owner[s].take() {
-        c.map.remove(&old);
-    }
-    c.owner[s] = Some(key);
-    c.map.insert(key, s);
-    c.stamp[s] = c.clock;
-    Some((s, true))
 }
 
 impl LamqPlan {
@@ -1700,7 +1671,9 @@ impl LamqPlan {
         let mut need: Vec<(usize, usize, usize)> = Vec::new();
         let (mut hits, mut misses, mut bytes) = (0u64, 0u64, 0u64);
         if let Some(c) = cache.as_mut() {
-            c.clock += 1;
+            c.slots.advance();
+            c.slots
+                .protect(lx.layer, chosen.iter().map(|&(x, _)| x as usize).filter(|&x| lx.hot[x].is_none()));
         }
         for (j, &(x, _)) in chosen.iter().enumerate() {
             let x = x as usize;
@@ -1711,8 +1684,7 @@ impl LamqPlan {
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[x]) else {
                 return false;
             };
-            let keep = c.clock;
-            let Some((sl, read)) = claim(c, (lx.layer as u32, x as u32), keep) else {
+            let Some((sl, read)) = c.slots.claim((lx.layer as u32, x as u32), false) else {
                 return false;
             };
             if read {
@@ -1729,6 +1701,7 @@ impl LamqPlan {
                 return false;
             };
             if !fill_slots(cu, store, lx.layer, &need, c) {
+                c.slots.discard(&need);
                 return false;
             }
             MISS_B.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -2087,7 +2060,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         return false;
     }
     let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
-    let slots = cache.as_ref().map_or(0, |c| c.owner.len());
+    let slots = cache.as_ref().map_or(0, |c| c.slots.len());
     let mut batches: Vec<Vec<usize>> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut cold_in = 0;
@@ -2178,7 +2151,8 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
         let mut need = Vec::new();
         if let Some(c) = cache.as_mut() {
-            c.clock += 1;
+            c.slots.advance();
+            c.slots.protect(lx.layer, batch.iter().copied().filter(|&x| lx.hot[x].is_none()));
         }
         for &e in batch {
             if let Some(a) = lx.hot[e] {
@@ -2188,8 +2162,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[e]) else {
                 return false;
             };
-            let keep = c.clock;
-            let Some((sl, read)) = claim(c, (lx.layer as u32, e as u32), keep) else {
+            let Some((sl, read)) = c.slots.claim((lx.layer as u32, e as u32), false) else {
                 return false;
             };
             if read {
@@ -2203,6 +2176,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             };
             // (The previous batch's kernels read slots this one may take.)
             if unsafe { cu.cuCtxSynchronize() } != 0 || !fill_slots(cu, store, lx.layer, &need, c) {
+                c.slots.discard(&need);
                 return false;
             }
             let bytes: usize = need.iter().map(|n| n.2).sum();

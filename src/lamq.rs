@@ -43,6 +43,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(
+    test,
+    all(
+        feature = "gpu",
+        any(
+            all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"),
+            not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))
+        )
+    )
+))]
+#[path = "lamq_slots.rs"]
+pub(crate) mod slots;
+
 /// The file that marks a packed checkpoint.
 pub const MANIFEST: &str = "manifest.json";
 
