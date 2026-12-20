@@ -4984,6 +4984,29 @@ ran eight pairs of eight steps per thread count, except on one thread,
 where it ran six pairs of four steps. All 248,320 logits at every step
 matched the warmup bit for bit.
 
+#### Q8_0 decoding on x86-64 (December 21)
+
+Q8_0 rows whose width is a multiple of 256 use the same VNNI dot products.
+Flipping the sign bit adds 128 to each weight. The decoder subtracts the
+offset in integers and applies the scales to the two halves of each block
+before adding them. `wide_q8_rows_match_portable_bit_for_bit` checks the
+results against the portable decoder.
+
+The full-model comparison used a local conversion of OmniCoder-9B Q4_K_M.
+Both kernels read the same file, with every Q4_K and Q6_K matrix requantized
+to Q8_0 using the largest absolute value per 32 weights divided by 127 as
+the scale.
+With the [Q6_K test setup](#q6_k-decoding-on-x86-64-december-21), median
+decode speed in tokens/s was 0.87 → 3.05 on one thread, 4.86 → 6.23 on
+eight, 5.99 → 7.04 on sixteen and 6.84 → 6.86 on 32. All logits matched
+bit for bit. At 32 threads the difference was within run-to-run variation.
+
+On eight threads with random blocks in Qwen4-35B-A3B's projection shapes,
+the two-plane output head (248320 × 2048) took 11.10 → 9.73 ms and the
+three-plane attention output (2048 × 4096) 485 → 290 µs. These are single
+matrix timings from `matvec_bench` with a 180 MiB ring or at least two
+copies per matrix, taking the upper median of ten runs.
+
 #### x86-64 CPU long-context decode attention (December 2026)
 
 The gap left above: one token after 4096 on Llama-3.2-1B spent 5.4 ms in attention with a half
