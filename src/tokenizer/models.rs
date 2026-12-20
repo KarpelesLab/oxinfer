@@ -94,7 +94,7 @@ pub struct ModelJson {
     #[serde(default)]
     ignore_merges: Option<bool>,
     /// Not a `tokenizer.json` key: a merge ranks by the id of the token it makes instead of by
-    /// its place in the list (tiktoken vocabularies, see `crate::kimi::bpe_json`).
+    /// its place in the list (tiktoken vocabularies, see `crate::kimi::ranked_bpe`).
     #[serde(default)]
     rank_by_id: Option<bool>,
     #[serde(default)]

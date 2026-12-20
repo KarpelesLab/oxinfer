@@ -1933,53 +1933,40 @@ pub(crate) fn byte_chars() -> [char; 256] {
     out
 }
 
-/// A `tokenizer.json` equivalent to a tiktoken vocabulary: byte-level BPE over `normal` (token
+#[cfg(test)]
+pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) -> serde_json::Value {
+    ranked_bpe(normal.iter().map(|(s, id)| (s.as_str(), *id)), added, PRETOKENIZER, false).into_json()
+}
+
+/// The BPE tables of a tiktoken vocabulary: byte-level BPE over `normal` (token
 /// strings in GPT-2's byte characters, with their ids, which are the tiktoken ranks) whose merges
 /// are every split of a token into two tokens, ranked by the id of the token they make
 /// (`rank_by_id`). That is tiktoken's rule: of all adjacent pairs that form a token, merge the
 /// one forming the lowest-ranked token, the leftmost on ties. `added`: the special tokens
 /// (content, id, special).
-pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) -> serde_json::Value {
-    bpe_json_with(normal, added, PRETOKENIZER, false)
-}
-
-/// [`bpe_json`] with the pre-tokenizer pattern given, and with `whole_words` a piece that is a
-/// token as a whole taken as that token before any merge (what tiktoken itself does; Mistral's
-/// tekken).
-pub(crate) fn bpe_json_with(
-    normal: &[(String, u32)],
-    added: &[(String, u32, bool)],
-    pattern: &str,
-    whole_words: bool,
-) -> serde_json::Value {
-    let normal: Vec<_> = normal.iter().map(|(s, id)| (s.as_str(), *id)).collect();
-    ranked_bpe(&normal, added, pattern, whole_words).into_json()
-}
-
 pub(crate) fn ranked_bpe<'a>(
-    normal: &[(&'a str, u32)],
+    normal: impl Iterator<Item = (&'a str, u32)> + Clone,
     added: &[(String, u32, bool)],
     pattern: &str,
     whole_words: bool,
 ) -> crate::tokenizer::BpeSpec<'a> {
     use serde_json::json;
-    let ids: std::collections::HashSet<&str> = normal.iter().map(|t| t.0).collect();
-    let mut merges = Vec::new();
+    // Only normal tokens can take part in a merge. Insert special tokens after
+    // finding the pairs so the vocabulary itself can serve as the lookup table.
+    let mut vocab = std::collections::HashMap::with_capacity(normal.size_hint().0.saturating_add(added.len()));
+    vocab.extend(normal.clone().map(|(s, id)| (s.to_string(), id)));
+    let mut merges = Vec::with_capacity(vocab.len());
     for (s, _) in normal {
         for (i, _) in s.char_indices().skip(1) {
             let (a, b) = s.split_at(i);
-            if ids.contains(a) && ids.contains(b) {
+            if vocab.contains_key(a) && vocab.contains_key(b) {
                 merges.push((a, b));
             }
         }
     }
     // (The special tokens are in the model's vocabulary too: an added token that is not would be
     // renumbered after it, which moves it when the ids have a gap.)
-    let vocab = normal
-        .iter()
-        .map(|&(s, id)| (s.to_string(), id))
-        .chain(added.iter().map(|(s, id, _)| (s.clone(), *id)))
-        .collect();
+    vocab.extend(added.iter().map(|(s, id, _)| (s.clone(), *id)));
     let added: Vec<serde_json::Value> = added
         .iter()
         .map(|(s, id, special)| {
@@ -2017,8 +2004,13 @@ pub(crate) fn ranked_bpe<'a>(
 /// `tokenizer_config.json` (`added_tokens_decoder`) or `<|reserved_token_N|>`, as
 /// `tokenization_kimi.py` builds them.
 pub fn tiktoken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
-    const RESERVED: usize = 256;
-    let text = String::from_utf8(crate::fsx::read(&dir.join("tiktoken.model"))?).context("tiktoken.model is not text")?;
+    tiktoken_file(dir, 256, PRETOKENIZER, false)
+}
+
+/// Qwen4 and Kimi both store byte strings and their ranks in `tiktoken.model`.
+pub(crate) fn tiktoken_file(dir: &Path, reserved: usize, pattern: &str, whole_words: bool) -> Result<crate::tokenizer::Tokenizer> {
+    let path = dir.join("tiktoken.model");
+    let text = String::from_utf8(crate::fsx::read(&path)?).with_context(|| format!("{}: not text", path.display()))?;
     let chars = byte_chars();
     let mut normal = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -2035,7 +2027,7 @@ pub fn tiktoken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let added: Vec<(String, u32, bool)> = (n..n + RESERVED)
+    let added: Vec<(String, u32, bool)> = (n..n + reserved)
         .map(|id| {
             let e = &names["added_tokens_decoder"][id.to_string()];
             match e["content"].as_str() {
@@ -2044,7 +2036,9 @@ pub fn tiktoken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
             }
         })
         .collect();
-    crate::tokenizer::from_value(&bpe_json(&normal, &added)).map_err(|e| anyhow::anyhow!("tiktoken.model: {e}"))
+    ranked_bpe(normal.iter().map(|(s, id)| (s.as_str(), *id)), &added, pattern, whole_words)
+        .build()
+        .map_err(|e| anyhow::anyhow!("tiktoken.model: {e}"))
 }
 
 /// Tiny random checkpoints of the family, for its tests and the device tests

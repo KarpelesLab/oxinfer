@@ -100,40 +100,7 @@ pub fn uses_tiktoken(dir: &Path) -> bool {
 /// ranks, named by `tokenizer_config.json` (`added_tokens_decoder`) or `<|reserved_token_N|>`.
 /// All of them are recognized in text, as `encode(..., allowed_special="all")` does.
 pub fn tiktoken_tokenizer(dir: &Path) -> Result<Tokenizer> {
-    let path = dir.join(TIKTOKEN_FILE);
-    let text = String::from_utf8(crate::fsx::read(&path)?).with_context(|| format!("{}: not text", path.display()))?;
-    let chars = crate::kimi::byte_chars();
-    let mut normal = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let (tok, rank) = line
-            .split_once(' ')
-            .with_context(|| format!("{TIKTOKEN_FILE}: bad line {line:?}"))?;
-        let bytes = crate::b64::decode(tok).with_context(|| format!("{TIKTOKEN_FILE}: bad base64 {tok:?}"))?;
-        let rank: u32 = rank
-            .trim()
-            .parse()
-            .with_context(|| format!("{TIKTOKEN_FILE}: bad rank in {line:?}"))?;
-        normal.push((bytes.iter().map(|&b| chars[b as usize]).collect::<String>(), rank));
-    }
-    let n = normal.len();
-    let names: Value = crate::fsx::read(&dir.join("tokenizer_config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let added: Vec<(String, u32, bool)> = (n..n + QWEN4_RESERVED)
-        .map(|id| {
-            let e = &names["added_tokens_decoder"][id.to_string()];
-            match e["content"].as_str() {
-                Some(c) => (c.to_string(), id as u32, e["special"].as_bool().unwrap_or(true)),
-                None => (format!("<|reserved_token_{id}|>"), id as u32, true),
-            }
-        })
-        .collect();
-    let mut v = crate::kimi::bpe_json(&normal, &added);
-    v["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(QWEN4_SPLIT);
-    // tiktoken looks a piece up whole before merging.
-    v["model"]["ignore_merges"] = json!(true);
-    crate::tokenizer::from_value(&v).map_err(|e| anyhow!("{TIKTOKEN_FILE}: {e}"))
+    crate::kimi::tiktoken_file(dir, QWEN4_RESERVED, QWEN4_SPLIT, true)
 }
 
 // ---- Python's JSON text ------------------------------------------------------------------------

@@ -4314,11 +4314,15 @@ pub(crate) fn gguf_name_fork(name: &str, ne: &[usize], n_layers: usize) -> Optio
 /// kept in decoded text.
 pub fn tekken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
     let v: Value = serde_json::from_slice(&crate::fsx::read(&dir.join("tekken.json"))?).context("tekken.json")?;
-    crate::tokenizer::from_value(&tekken_json(&v)?).map_err(|e| anyhow!("tekken.json: {e}"))
+    with_tekken(&v, |bpe| bpe.build().map_err(|e| anyhow!("tekken.json: {e}")))
 }
 
 /// The `tokenizer.json` equivalent of a `tekken.json` (see [`tekken_tokenizer`]).
 pub fn tekken_json(v: &Value) -> Result<Value> {
+    with_tekken(v, |bpe| Ok(bpe.into_json()))
+}
+
+fn with_tekken<T>(v: &Value, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -> Result<T>) -> Result<T> {
     let cfg = &v["config"];
     let pattern = cfg["pattern"].as_str().context("tekken.json: no config.pattern")?;
     let n_special = cfg["default_num_special_tokens"]
@@ -4352,7 +4356,12 @@ pub fn tekken_json(v: &Value) -> Result<Value> {
         let name = t["token_str"].as_str().context("tekken.json: a special token has no name")?;
         added[rank] = (name.to_string(), rank as u32, t["is_control"].as_bool().unwrap_or(true));
     }
-    Ok(crate::kimi::bpe_json_with(&normal, &added, pattern, true))
+    build(crate::kimi::ranked_bpe(
+        normal.iter().map(|(s, id)| (s.as_str(), *id)),
+        &added,
+        pattern,
+        true,
+    ))
 }
 
 #[path = "mistral5_tiny.rs"]
@@ -4897,7 +4906,15 @@ pub(crate) mod tests {
     /// three, special tokens spelled in text left as text, and `[THINK]` kept when decoding.
     #[test]
     fn tekken() {
-        let tok = crate::tokenizer::from_value(&tekken_json(&tiny::tiny_tekken()).unwrap()).unwrap();
+        let v = tiny::tiny_tekken();
+        let tok = with_tekken(&v, |bpe| bpe.build()).unwrap();
+        let exported = crate::tokenizer::from_value(&tekken_json(&v).unwrap()).unwrap();
+        assert_eq!(tok.get_vocab(true), exported.get_vocab(true));
+        for text in [" then thing", "héllo ✓ [INST]1234567[/INST][THINK]"] {
+            let a = tok.encode(text, false).unwrap();
+            assert_eq!(a.get_ids(), exported.encode(text, false).unwrap().get_ids());
+            assert_eq!(tok.decode(a.get_ids(), true).unwrap(), exported.decode(a.get_ids(), true).unwrap());
+        }
         let ids = |t: &str| crate::prompt::Prompt::literal(t).encode(&tok).unwrap();
         let b = |c: char| c as u32 + 40;
         // "th" 296, "he" 297, " t" 298, "the" 299, " the" 300, "in" 301, "ing" 302, ": " 303.

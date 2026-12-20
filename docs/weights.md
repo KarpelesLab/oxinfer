@@ -304,6 +304,30 @@ the OS cache and drafting and prompt caching off. They exclude generation.
 For the Qwen4 tokenizer the median peak resident size fell from 146 to 106 MiB.
 The input was the first GGUF part's header, including its real vocabulary.
 
+### Native Mistral, Qwen4 and Kimi tokenizers
+
+The Mistral 5 loader now builds the merge table from `tekken.json` ranks.
+Qwen4 and Kimi share a reader for `tiktoken.model` and retain their own
+split patterns, reserved tokens and whole-word lookup rules.
+
+These are medians of eight fresh processes per build on a DGX Spark,
+alternating build order (`ci` profile, no default features). Times include
+reading the tokenizer from warm files. Peak RSS covers the process through
+verification. The first three rows use **generated** vocabularies with
+130,072 ordinary tokens, starting with all single bytes and byte pairs.
+The last row uses the actual Qwen3.8-27B UD-Q4_K_M GGUF.
+
+| Tokenizer | Before | Direct | Peak RSS before | Peak RSS direct |
+|---|---:|---:|---:|---:|
+| Mistral 5 Tekken | 225 ms | 139 ms | 234 MiB | 114 MiB |
+| Qwen4 tiktoken | 177 ms | 74 ms | 165 MiB | 47 MiB |
+| Kimi tiktoken | 179 ms | 78 ms | 165 MiB | 47 MiB |
+| Qwen3.8 GGUF | 267 ms | 158 ms | 144 MiB | 103 MiB |
+
+The two builds produced identical IDs on the benchmark corpus with added
+multilingual and special-token text. Every ID also matched on reverse lookup
+and on decoding with and without special tokens.
+
 ### Tensors the loader does not read
 
 A GGUF tensor is read under the name its family's loader gives it. One without such a name used
