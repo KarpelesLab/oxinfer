@@ -358,10 +358,10 @@ fn usage() -> ! {
          \x20 --task NAME          DeepSeek V4 / V4.1: the task the reply is for, whose token ends the\n\
          \x20                      prompt (action, query, authority, domain, title, read_url)\n\
          \x20 --keep-reasoning     DeepSeek V4 / V4.1, Nemotron-H: keep the reasoning of past replies in\n\
-         \x20                      the prompt\n\
+         \x20                      the prompt (DeepSeek drops it without tools, Nemotron-H but\n\
+         \x20                      Cascade 3 that of the replies before the last user message)\n\
          \x20 --drop-reasoning     Nemotron-Labs Cascade 3: drop the reasoning of the replies before the\n\
          \x20                      last user message (its template's truncate_history_thinking)\n\
-         \x20                      (they drop it without tools)\n\
          \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma)\n\
          \x20 --max-tokens N       max new tokens (default 1024)\n\
          \x20 --temp F             temperature, 0 = greedy (default 0)\n\
