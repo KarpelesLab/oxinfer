@@ -688,6 +688,43 @@ const NAMES: [Names; 4] = [
     },
 ];
 
+/// The int8 planes a model's decode kernels round activations to
+/// ([`crate::quant::ActPlanes`]: the CPU's kernels over quantized matrices, q8, q4 and GGUF
+/// blocks, and a device's int8 matvecs, [`crate::gpu_decode::Graph::act_planes`]), and those
+/// of the output head's input: [`DECODE_PLANES`] for every product and [`HEAD_PLANES`] at most
+/// for the head, or `OXINFER_NEMOTRON_ACT_PLANES`: one digit for all (`1`: one plane, the
+/// kernels' rounding before December 20) or five (the dense projections, the experts' up,
+/// their down, a dense MLP's down, the head).
+pub fn default_act_planes() -> (crate::quant::ActPlanes, usize) {
+    static M: std::sync::OnceLock<(crate::quant::ActPlanes, usize)> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let v = std::env::var("OXINFER_NEMOTRON_ACT_PLANES").ok();
+        match v.as_deref().and_then(crate::quant::ActPlanes::parse) {
+            Some((p, more)) => (p, more.first().copied().unwrap_or(p.dense)),
+            None => (crate::quant::ActPlanes::all(DECODE_PLANES), DECODE_PLANES.min(HEAD_PLANES)),
+        }
+    })
+}
+
+/// The planes of [`default_act_planes`] without the environment's: three, as the other
+/// routed models take. One plane (7 bits a value, the kernels' rounding until December 20)
+/// is not a small rounding on this family. Nemotron-Labs Cascade 3 on an M3 Ultra's CPU,
+/// the 161 positions of a text as one-token steps against the bf16 reference: 2.8e-2 nats
+/// in mean as `q8` and 9.8e-2 as `q4` with one plane, 1.4e-2 and 6.5e-2 with three, which
+/// is what the float products of the same matrices give (two planes: 1.4e-2 and 6.7e-2);
+/// the rounding alone was as much as `q8`'s own. Nemotron-Labs-Image's Q4_0 file, whose
+/// steps spread their probability over 196,560 visual tokens: 6.5e-3 nats a step from the
+/// float products with one plane, 0.00000 with three, and on a DGX Spark its load's check
+/// took the CUDA device out of use at 1.56 nats (the device's int8 matvecs round as the
+/// CPU's kernels do, each its own way through the routed experts). Three planes cost the
+/// CPU's steps 1 to 3% as `q8` / `q4` and 9% on a Q4_K_M GGUF file on the M3 Ultra, 6% as
+/// `q4` on a DGX Spark, and nothing that shows on its CUDA device (docs/nemotron.md).
+pub const DECODE_PLANES: usize = 3;
+
+/// Most planes of the output head's input by default: its rounding moves the logits and
+/// nothing after them, and its matrix is the largest a token reads.
+pub const HEAD_PLANES: usize = 2;
+
 pub struct NemotronModel<'a> {
     pub cfg: NemotronConfig,
     pub quant: Quant,
@@ -700,6 +737,9 @@ pub struct NemotronModel<'a> {
     head_rows: Option<(std::ops::Range<usize>, Option<Lin<'a>>)>,
     final_norm: Vec<f32>,
     layers: Vec<Layer<'a>>,
+    /// The int8 planes the decode kernels round activations to, and those of the output
+    /// head's input: [`default_act_planes`] at load.
+    pub act_planes: (crate::quant::ActPlanes, usize),
     /// The GPU decode plan (`crate::gpu::decode`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
 }
@@ -1016,6 +1056,7 @@ impl<'a> NemotronModel<'a> {
             head_rows: None,
             final_norm,
             layers,
+            act_planes: default_act_planes(),
             gpu_plans: Default::default(),
         })
     }
@@ -1061,10 +1102,23 @@ impl<'a> NemotronModel<'a> {
         n
     }
 
+    /// Until the guard drops, this thread's decode kernels round activations to the model's
+    /// planes ([`Self::act_planes`]), or to a caller's where those are more (the device
+    /// check's exact reference runs a model inside three).
+    fn planes(&self) -> impl Drop {
+        crate::quant::act_planes_scope_at_least(self.act_planes.0)
+    }
+
+    /// [`Self::planes`] for the output head's input.
+    fn head_planes(&self) -> impl Drop {
+        crate::quant::act_planes_scope_at_least(crate::quant::ActPlanes::all(self.act_planes.1))
+    }
+
     /// LM-head logits `[t, vocab]` for final-normed hidden states `[t, hidden]`.
     pub fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let c = &self.cfg;
         let _timer = prof::start(Cat::Head);
+        let _planes = self.head_planes();
         let mut logits = vec![0f32; t * c.vocab_size];
         linear(&self.lm_head, c.vocab_size, c.hidden_size, hidden, t, &mut logits);
         logits
@@ -1130,6 +1184,7 @@ impl<'a> NemotronModel<'a> {
             return self.logits(last, 1)[rows.clone()].to_vec();
         };
         let _timer = prof::start(Cat::Head);
+        let _planes = self.head_planes();
         let mut logits = vec![0f32; rows.len()];
         linear(head, rows.len(), h, last, 1, &mut logits);
         logits
@@ -1204,6 +1259,7 @@ impl<'a> NemotronModel<'a> {
     ) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        let _planes = self.planes();
         let c = &self.cfg;
         let h = c.hidden_size;
         let eps = c.layer_norm_epsilon as f32;
@@ -1299,6 +1355,7 @@ impl<'a> NemotronModel<'a> {
         // (Quantized matrices: up to 15 rows on the int8 decode kernels for this thread's
         // passes, where their default is 7.)
         let _scope = (b > crate::kernels::decode_max_tokens()).then(|| crate::kernels::decode_max_scope(b));
+        let _planes = self.planes();
         let c = &self.cfg;
         let h = c.hidden_size;
         let eps = c.layer_norm_epsilon as f32;
@@ -1634,6 +1691,9 @@ impl NemotronModel<'_> {
             l.device_weight(n_out, n_in)
         };
         let mut g = Graph::new();
+        // (A device's int8 matvecs in the planes of the CPU's kernels.)
+        let p = self.act_planes.0;
+        g.act_planes = p.dense.max(p.expert_in).max(p.expert_down).max(p.mlp_down);
         let x = g.buf(h);
         let hn = g.buf(h);
         let has_mamba = self.layers.iter().any(|l| matches!(l.mixer, Mixer::Mamba(_)));
@@ -2588,6 +2648,63 @@ pub(crate) mod tests {
             .insert("lattice.pad.orig_ne0.blk.0.ssm_in.weight".into(), crate::gguf::Value::U(32));
         let e = gguf_config(&h).unwrap_err().to_string();
         assert!(e.contains("ShimQuant") && e.contains("not supported"), "{e}");
+    }
+
+    /// The decode kernels' rounding of activations: over quantized matrices (q8, q4, GGUF
+    /// blocks) a one-token step rounds its activations to int8, and with the model's planes
+    /// ([`default_act_planes`]: three, two for the head) its hidden states and logits are
+    /// those of the float products (the same tokens as one pass on the exact GEMM), where
+    /// one plane, the kernels' rounding before, is far from them.
+    #[test]
+    fn decode_steps_round_activations_in_planes() {
+        crate::pool::init(3);
+        let base = crate::testdir::path("nemotron-planes");
+        let sizes = serde_json::json!({
+            "torch_dtype": "bfloat16", "hidden_size": 64, "head_dim": 16, "mamba_head_dim": 32, "ssm_state_size": 32,
+            "intermediate_size": 64, "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64,
+        });
+        let (cfg, _) = tiny::write_tiny(&base, 0, tiny::tiny_json(48, sizes));
+        let files = ModelFiles::open(&base, true).unwrap();
+        let ids: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % 48).collect();
+        let far = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        for quant in [Quant::Q8, Quant::Q4] {
+            let mut m = NemotronModel::load(cfg.clone(), &files, quant).unwrap();
+            assert_eq!(m.act_planes.1, HEAD_PLANES.min(DECODE_PLANES), "the head's planes");
+            // The float products: one pass of the tokens (the exact GEMM outside a prompt).
+            let whole = {
+                let mut s = m.new_session();
+                let hs = m.forward_hidden(&mut s, &ids);
+                (m.logits(&hs, ids.len()), hs)
+            };
+            let steps = |m: &NemotronModel| {
+                let mut s = m.new_session();
+                let (mut hs, mut lg) = (Vec::new(), Vec::new());
+                for &t in &ids {
+                    let h = m.forward_hidden(&mut s, &[t]);
+                    lg.extend(m.logits(&h, 1));
+                    hs.extend(h);
+                }
+                (far(&lg, &whole.0), far(&hs, &whole.1))
+            };
+            let with = steps(&m);
+            m.act_planes = (crate::quant::ActPlanes::ONE, 1);
+            let one = steps(&m);
+            let q = quant.as_str();
+            assert!(
+                one.1 > 1e-4,
+                "{q}: one plane is the float products ({:.1e}): nothing is rounded here",
+                one.1
+            );
+            assert!(
+                with.1 < one.1 / 100.0 && with.0 < one.0 / 20.0,
+                "{q}: hidden states {:.1e} and logits {:.1e} from the float products with the model's planes, {:.1e} and {:.1e} with one",
+                with.1,
+                with.0,
+                one.1,
+                one.0
+            );
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// Requests at once on the CPU: one token of each of several sessions read together
