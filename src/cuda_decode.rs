@@ -241,6 +241,18 @@ struct GdnP {
     hdv: u32,
 }
 
+/// `dmamba2_t`'s parameters (`DM2` in `cuda_decode.cu`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mamba2P {
+    nh: u32,
+    hd: u32,
+    ng: u32,
+    ns: u32,
+    dt_min: f32,
+    dt_max: f32,
+}
+
 /// `dqsa_key`'s parameters (`DQK` in `cuda_decode.cu`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -290,6 +302,7 @@ impl COp {
             COp::Attn { .. } => "attention",
             COp::GdnConv { .. } => "gdn-conv",
             COp::GdnRule { .. } => "gdn-rule",
+            COp::Mamba2 { .. } => "mamba2",
             COp::Glu { .. } => "glu",
             COp::Ew { .. } => "ew",
             COp::LoraDown { .. } | COp::LoraUp { .. } => "lora",
@@ -551,6 +564,20 @@ enum COp {
         /// Prefill plans: every token of the step at once (`dgdn_conv_p`), when the output
         /// shares no buffer with the input.
         par: bool,
+        /// Mamba-2's convolution: a bias under the SiLU (address 0: none).
+        bias: P,
+    },
+    /// `Op::Mamba2` (`dmamba2_t`): the tokens of a step in order, in one launch.
+    Mamba2 {
+        f: F,
+        xbc: P,
+        z: P,
+        dt: P,
+        out: P,
+        state: usize,
+        /// `a`, `d`, `dt_bias`: a value per head each.
+        cst: P,
+        p: Mamba2P,
     },
     GdnRule {
         f: F,
@@ -667,7 +694,8 @@ impl COp {
                 ..
             } => vec![&mut qkv.a, &mut qo.a, &mut kout.a, &mut vout.a, &mut qn.a, &mut kn.a, &mut cs.a],
             COp::Attn { q, out, gate, idx, .. } => vec![&mut q.a, &mut out.a, &mut gate.a, &mut idx.a],
-            COp::GdnConv { x, out, w, save, .. } => vec![&mut x.a, &mut out.a, &mut w.a, &mut save.a],
+            COp::GdnConv { x, out, w, save, bias, .. } => vec![&mut x.a, &mut out.a, &mut w.a, &mut save.a, &mut bias.a],
+            COp::Mamba2 { xbc, z, dt, out, cst, .. } => vec![&mut xbc.a, &mut z.a, &mut dt.a, &mut out.a, &mut cst.a],
             COp::GdnRule {
                 c,
                 z,
@@ -2127,7 +2155,12 @@ impl CudaBackend {
                         out_stride,
                         eps,
                         add,
-                    } if w.as_deref().is_none_or(|w| w.len() == n) => {
+                    } if w
+                        .as_deref()
+                        .is_none_or(|w| w.len() == n || (w.len() == rows * n && x_stride == n && out_stride == n)) =>
+                    {
+                        // (Weights per row: Mamba-2's norm over the groups of its output.)
+                        let per_row = w.as_deref().is_some_and(|w| rows > 1 && w.len() == rows * n);
                         let f = self.func("dnorm")?;
                         let (xp, op, wp) = (byte(x), byte(out), w.as_deref().map_or(P::default(), &mut cst));
                         let p = NormP {
@@ -2138,7 +2171,7 @@ impl CudaBackend {
                             x_stride: x_stride as u32,
                             o_stride: out_stride as u32,
                             pre,
-                            w_stride: 0,
+                            w_stride: if per_row { n as u32 } else { 0 },
                         };
                         // One-token plans: a norm of the row right after the previous norm's rows,
                         // with its weights right after theirs (Qwen4-Exp's per-stream norms), joins
@@ -2148,6 +2181,7 @@ impl CudaBackend {
                             ts: a.ts,
                         };
                         let joined = !mt
+                            && !per_row
                             && rows == 1
                             && x_stride == n
                             && out_stride == n
@@ -2352,6 +2386,19 @@ impl CudaBackend {
                                         gelu: (mode == LinMode::GeluPair) as u32,
                                     });
                                 }
+                                (LinMode::Relu2, None) => {
+                                    // The product, then relu(y)^2 in place.
+                                    mv(k, wg, byte(y), 0);
+                                    ops.push(COp::Ew {
+                                        f: self.func("dew")?,
+                                        a: byte(y),
+                                        b: byte(y),
+                                        out: byte(y),
+                                        n: n_out as u32,
+                                        kind: 9,
+                                        p: [0.0; 3],
+                                    });
+                                }
                                 _ => return None,
                             }
                             continue;
@@ -2371,13 +2418,13 @@ impl CudaBackend {
                             }
                             None => None,
                         };
+                        let relu2 = mode == LinMode::Relu2;
                         let (mode, gate) = match mode {
-                            LinMode::Store => (0, P::default()),
+                            LinMode::Store | LinMode::Relu2 => (0, P::default()),
                             LinMode::Add => (1, P::default()),
                             LinMode::SiluPair => (2, P::default()),
                             LinMode::GeluPair => (3, P::default()),
                             LinMode::AddGated(v) => (4, byte(v)),
-                            LinMode::Relu2 => return None,
                         };
                         if cw2.is_some() != (mode == 2 || mode == 3) {
                             return None;
@@ -2395,6 +2442,18 @@ impl CudaBackend {
                             mode,
                             gate,
                         });
+                        if relu2 {
+                            // relu(y)^2 in place.
+                            ops.push(COp::Ew {
+                                f: self.func("dew")?,
+                                a: byte(y),
+                                b: byte(y),
+                                out: byte(y),
+                                n: n_out as u32,
+                                kind: 9,
+                                p: [0.0; 3],
+                            });
+                        }
                     }
                     Op::QkRope {
                         qkv,
@@ -2881,8 +2940,8 @@ impl CudaBackend {
                         w,
                         dim,
                         kc,
-                        bias: None,
-                    } => {
+                        bias,
+                    } if bias.is_none_or(|b| b.len() == dim) => {
                         // Prefill plans: every token at once (no history in registers: any kernel
                         // size, Qwen4-Exp's n-gram conv of 10), or in turn with kc <= 9.
                         let par = pf && x.buf != out.buf && std::env::var("OXINFER_CUDA_GDN_CONV").map_or(true, |v| v != "0");
@@ -2899,6 +2958,42 @@ impl CudaBackend {
                             kc: kc as u32,
                             save: if mt && !pf { save(dim) } else { P::default() },
                             par,
+                            bias: bias.map_or(P::default(), &mut cst),
+                        });
+                    }
+                    Op::Mamba2(ref m) => {
+                        // One-token plans and prefill plans (a multi-token decode plan would
+                        // have to keep the op's inputs for a rewind inside a step: no model
+                        // with Mamba-2 verifies drafts).
+                        let ok = (!mt || pf)
+                            && m.ns.is_multiple_of(32)
+                            && m.ns <= 256
+                            && m.ng > 0
+                            && m.nh.is_multiple_of(m.ng)
+                            && g.states.get(m.state) == Some(&(m.nh * m.hd * m.ns))
+                            && [m.a, m.d, m.dt_bias].iter().all(|v| v.len() == m.nh);
+                        if !ok {
+                            return None;
+                        }
+                        let mut v = m.a.to_vec();
+                        v.extend_from_slice(m.d);
+                        v.extend_from_slice(m.dt_bias);
+                        ops.push(COp::Mamba2 {
+                            f: self.func("dmamba2_t")?,
+                            xbc: byte(m.xbc),
+                            z: byte(m.z),
+                            dt: byte(m.dt),
+                            out: byte(m.out),
+                            state: m.state,
+                            cst: cst(&v),
+                            p: Mamba2P {
+                                nh: m.nh as u32,
+                                hd: m.hd as u32,
+                                ng: m.ng as u32,
+                                ns: m.ns as u32,
+                                dt_min: m.dt_min,
+                                dt_max: m.dt_max,
+                            },
                         });
                     }
                     Op::GdnRule(ref r) => {
@@ -3024,8 +3119,10 @@ impl CudaBackend {
                     }
                     Op::Experts(ref ex) => {
                         // (At most 32 slots: `mvxs_K`'s `MVXS_SLOTS`.)
+                        // (Squared-ReLU experts, Nemotron-H's: the gate matrix in both slots of
+                        // the pair kernels, activation 3, which takes the gate product alone.)
                         if ex.k > 32
-                            || ex.relu2
+                            || (ex.relu2 && (ex.up.is_some() || ex.gelu || ex.lora.is_some()))
                             || ex.edits.is_some()
                             || !ex.h.is_multiple_of(32)
                             || !ex.inter.is_multiple_of(32)
@@ -3123,8 +3220,8 @@ impl CudaBackend {
                                 h: ex.h as u32,
                                 inter: ex.inter as u32,
                                 k: ex.k as u32,
-                                r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
-                                gelu: ex.gelu as u32,
+                                r2off: if ex.up.is_some() || ex.relu2 { 0 } else { ex.inter as u32 },
+                                gelu: if ex.relu2 { 3 } else { ex.gelu as u32 },
                                 add: ex.add as u32,
                                 gpair: if ex.k <= 16 { kb.mvxg } else { std::ptr::null_mut() },
                                 qpair: std::ptr::null_mut(),
@@ -3221,8 +3318,8 @@ impl CudaBackend {
                                 h: ex.h as u32,
                                 inter: ex.inter as u32,
                                 k: ex.k as u32,
-                                r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
-                                gelu: ex.gelu as u32,
+                                r2off: if ex.up.is_some() || ex.relu2 { 0 } else { ex.inter as u32 },
+                                gelu: if ex.relu2 { 3 } else { ex.gelu as u32 },
                                 add: ex.add as u32,
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
@@ -3313,15 +3410,15 @@ impl CudaBackend {
                             h: ex.h as u32,
                             inter: ex.inter as u32,
                             k: ex.k as u32,
-                            r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
-                            gelu: ex.gelu as u32,
+                            r2off: if ex.up.is_some() || ex.relu2 { 0 } else { ex.inter as u32 },
+                            gelu: if ex.relu2 { 3 } else { ex.gelu as u32 },
                             add: ex.add as u32,
                             lora,
                         });
                     }
                     Op::Steer { .. } | Op::NeuronEdit { .. } | Op::Fold { .. } => return None,
-                    // Nemotron-H's ops (Mamba-2, grouped norms): the CPU for now.
-                    Op::Mamba2(_) | Op::Norm { .. } | Op::GdnConv { .. } => return None,
+                    // (A norm or a conv of another shape than the kernels'.)
+                    Op::Norm { .. } | Op::GdnConv { .. } => return None,
                 }
             }
             Some(())
@@ -3345,6 +3442,7 @@ impl CudaBackend {
             | COp::QkRope { .. }
             | COp::GdnConv { .. }
             | COp::GdnRule { .. }
+            | COp::Mamba2 { .. }
             | COp::AddNorm { .. }
             | COp::PleGate { .. }
             | COp::Topk { .. }
@@ -3461,7 +3559,7 @@ impl CudaBackend {
         let (first_writer, last_writer): (Vec<Vec<usize>>, Vec<Vec<usize>>) = {
             let (mut first, mut last) = (vec![usize::MAX; g.states.len()], vec![usize::MAX; g.states.len()]);
             for (i, op) in ops.iter().enumerate() {
-                if let COp::GdnConv { state, .. } | COp::GdnRule { state, .. } = op {
+                if let COp::GdnConv { state, .. } | COp::GdnRule { state, .. } | COp::Mamba2 { state, .. } = op {
                     last[*state] = i;
                     first[*state] = first[*state].min(i);
                 }
@@ -4177,10 +4275,30 @@ impl CudaPlan<'_> {
                 w,
                 dim,
                 kc,
+                bias,
                 ..
             } => {
-                let (x, out, st, w) = (x.at(j), out.at(j), slot.state(state), w.a);
-                be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc])
+                let (x, out, st, w, bias) = (x.at(j), out.at(j), slot.state(state), w.a, bias.a);
+                be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc, bias])
+            }
+            COp::Mamba2 {
+                f,
+                xbc,
+                z,
+                dt,
+                out,
+                state,
+                cst,
+                p,
+            } => {
+                let (xa, za, da, oa, sa, cst) = (xbc.at(j), z.at(j), dt.at(j), out.at(j), slot.state(state), cst.a);
+                let (one, zero) = (1u32, 0u32);
+                be.launch(
+                    f,
+                    (p.nh, p.hd.div_ceil(8)),
+                    256,
+                    &mut args![xa, za, da, oa, sa, cst, p, one, zero, zero, zero, zero],
+                )
             }
             COp::GdnRule {
                 f,
@@ -4510,7 +4628,10 @@ impl CudaPlan<'_> {
             let pd = gp(actf, inter, d, inter, h, h);
             return Some(
                 be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
-                    && if tab_u == tab_g {
+                    && if gelu == 3 {
+                        // (Squared ReLU: the gate rows alone.)
+                        gu(tab_g, raw, inter)
+                    } else if tab_u == tab_g {
                         gu(tab_g, raw, 2 * inter)
                     } else {
                         gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
@@ -4576,7 +4697,10 @@ impl CudaPlan<'_> {
             return Some(
                 be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
                     && round(xa, h, xs, tt, xq, xd, xqs, xds)
-                    && if tab_u == tab_g {
+                    && if gelu == 3 {
+                        // (Squared ReLU: the gate rows alone.)
+                        gu(tab_g, raw, inter)
+                    } else if tab_u == tab_g {
                         gu(tab_g, raw, 2 * inter)
                     } else {
                         gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
@@ -4609,7 +4733,10 @@ impl CudaPlan<'_> {
                     256,
                     &mut args![xa, h, xs, xh, flag, one_f, no_top],
                 )
-                && if tab_u == tab_g {
+                && if gelu == 3 {
+                    // (Squared ReLU: the gate rows alone.)
+                    gu(tab_g, raw, inter)
+                } else if tab_u == tab_g {
                     // The fused gate / up matrix: its 2 inter rows at once.
                     gu(tab_g, raw, 2 * inter)
                 } else {
@@ -5090,15 +5217,44 @@ impl CudaPlan<'_> {
                 dim,
                 kc,
                 par,
+                bias,
                 ..
             } => {
-                let (xa, oa, sa, w, xs, os) = (x.a, out.a, slot.state(state), w.a, st(x), st(out));
+                let (xa, oa, sa, w, xs, os, bias) = (x.a, out.a, slot.state(state), w.a, st(x), st(out), bias.a);
                 if par {
-                    be.launch(pf.conv_p, (dim.div_ceil(256), tt), 256, &mut args![xa, oa, sa, w, dim, kc, xs, os])
-                        && be.launch(pf.conv_st, (dim.div_ceil(256), 1), 256, &mut args![xa, sa, dim, kc, tt, xs])
+                    be.launch(
+                        pf.conv_p,
+                        (dim.div_ceil(256), tt),
+                        256,
+                        &mut args![xa, oa, sa, w, dim, kc, xs, os, bias],
+                    ) && be.launch(pf.conv_st, (dim.div_ceil(256), 1), 256, &mut args![xa, sa, dim, kc, tt, xs])
                 } else {
-                    be.launch(pf.conv, (dim.div_ceil(256), 1), 256, &mut args![xa, oa, sa, w, dim, kc, tt, xs, os])
+                    be.launch(
+                        pf.conv,
+                        (dim.div_ceil(256), 1),
+                        256,
+                        &mut args![xa, oa, sa, w, dim, kc, tt, xs, os, bias],
+                    )
                 }
+            }
+            COp::Mamba2 {
+                f,
+                xbc,
+                z,
+                dt,
+                out,
+                state,
+                cst,
+                p,
+            } => {
+                let (xa, za, da, oa, sa, cst) = (xbc.a, z.a, dt.a, out.a, slot.state(state), cst.a);
+                let (xs, zs, ds, os) = (st(xbc), st(z), st(dt), st(out));
+                be.launch(
+                    f,
+                    (p.nh, p.hd.div_ceil(8)),
+                    256,
+                    &mut args![xa, za, da, oa, sa, cst, p, tt, xs, zs, ds, os],
+                )
             }
             COp::GdnRule {
                 c,
@@ -5799,15 +5955,22 @@ impl CudaPlan<'_> {
                 }) && be.launch(rf.combine, (p.nh, tt), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
             }
             COp::GdnConv {
-                x, out, state, w, dim, kc, ..
+                x,
+                out,
+                state,
+                w,
+                dim,
+                kc,
+                bias,
+                ..
             } => {
-                let (xa, oa, sa, wa, xs, os) = (x.a, out.a, slot.state(state), w.a, st(x), st(out));
+                let (xa, oa, sa, wa, xs, os, bias) = (x.a, out.a, slot.state(state), w.a, st(x), st(out), bias.a);
                 if kc <= 9 {
                     be.launch(
                         tf.conv,
                         (dim.div_ceil(256), 1),
                         256,
-                        &mut args![xa, oa, sa, wa, dim, kc, tt, xs, os],
+                        &mut args![xa, oa, sa, wa, dim, kc, tt, xs, os, bias],
                     )
                 } else {
                     // Every token at once: the outputs must not overlap the inputs.
@@ -5815,8 +5978,12 @@ impl CudaPlan<'_> {
                     if xa < end(out) && oa < end(x) {
                         return None;
                     }
-                    be.launch(tf.conv_p, (dim.div_ceil(256), tt), 256, &mut args![xa, oa, sa, wa, dim, kc, xs, os])
-                        && be.launch(tf.conv_st, (dim.div_ceil(256), 1), 256, &mut args![xa, sa, dim, kc, tt, xs])
+                    be.launch(
+                        tf.conv_p,
+                        (dim.div_ceil(256), tt),
+                        256,
+                        &mut args![xa, oa, sa, wa, dim, kc, xs, os, bias],
+                    ) && be.launch(tf.conv_st, (dim.div_ceil(256), 1), 256, &mut args![xa, sa, dim, kc, tt, xs])
                 }
             }
             COp::GdnRule {
@@ -6252,11 +6419,23 @@ impl CudaPlan<'_> {
                 }
                 // The recurrent ops: a grid row per row of the step, each on its session's state.
                 COp::GdnConv {
-                    x, out, state, w, dim, kc, ..
+                    x,
+                    out,
+                    state,
+                    w,
+                    dim,
+                    kc,
+                    bias,
+                    ..
                 } if !per_row && x.a != 0 && out.a != 0 => {
                     let stt = rf.stt + (state * self.tokens * 8) as u64;
-                    let (xa, oa, wa, xs, os) = (x.a, out.a, w.a, st(x), st(out));
-                    be.launch(rf.conv, (dim.div_ceil(256), bb), 256, &mut args![xa, oa, stt, wa, dim, kc, xs, os])
+                    let (xa, oa, wa, xs, os, bias) = (x.a, out.a, w.a, st(x), st(out), bias.a);
+                    be.launch(
+                        rf.conv,
+                        (dim.div_ceil(256), bb),
+                        256,
+                        &mut args![xa, oa, stt, wa, dim, kc, xs, os, bias],
+                    )
                 }
                 COp::GdnRule {
                     c,
@@ -6284,6 +6463,7 @@ impl CudaPlan<'_> {
                 | COp::Attn { .. }
                 | COp::GdnConv { .. }
                 | COp::GdnRule { .. }
+                | COp::Mamba2 { .. }
                 | COp::QsaKey { .. }
                 | COp::QsaSel { .. } => {
                     // SAFETY: as above; the slots are only read here.
@@ -7331,6 +7511,10 @@ impl CudaPlan<'_> {
         {
             return false;
         }
+        // (Mamba-2's inputs are not kept.)
+        if self.ops.iter().any(|o| matches!(o, COp::Mamba2 { .. })) {
+            return false;
+        }
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let Some(ms) = self.slot(slot) else { return false };
         if keep == 0 || ms.last.0 != self.id || keep > ms.last.1 {
@@ -7389,6 +7573,7 @@ impl CudaPlan<'_> {
                     kc,
                     save,
                     par,
+                    bias,
                     ..
                 } => {
                     let kept = COp::GdnConv {
@@ -7401,12 +7586,13 @@ impl CudaPlan<'_> {
                         kc,
                         save,
                         par,
+                        bias,
                     };
                     match (keep > 1).then(|| self.launch_batched(&kept, ms, keep)).flatten() {
                         Some(ok) => ok,
                         None => (0..keep).all(|j| {
-                            let (x, out, st, w) = (save.at(j), out.at(j), ms.state(state), w.a);
-                            be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc])
+                            let (x, out, st, w, bias) = (save.at(j), out.at(j), ms.state(state), w.a, bias.a);
+                            be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc, bias])
                         }),
                     }
                 }

@@ -457,7 +457,9 @@ __device__ __forceinline__ void dmvx_pair(const DW* tab, const DW* tab2, const f
         act[(size_t)s * 2 * inter + row] = a;
         act[(size_t)s * 2 * inter + inter + row] = b;
     } else {
-        act[(size_t)s * inter + row] = (gelu ? dgelu(a) : a / (1.0f + expf(-a))) * b;
+        // gelu 3: relu(gate)^2 (Nemotron-H's experts; the up product, of the same row, is not used).
+        float r = fmaxf(a, 0.f);
+        act[(size_t)s * inter + row] = gelu == 3 ? r * r : (gelu ? dgelu(a) : a / (1.0f + expf(-a))) * b;
     }
 }
 template <int F>
@@ -1181,26 +1183,70 @@ extern "C" __global__ void dattn_combine(const float* part, float* out, const fl
 
 // ---- Gated DeltaNet: causal depthwise conv (kernel kc) with SiLU, a thread per channel; the state
 // [kc - 1][dim] holds the earlier inputs (oldest first) and shifts in this one.
-__device__ __forceinline__ void dgdn_conv_body(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc) {
+// `bias` (null: none; Mamba-2's convolution has one): silu(sum + bias).
+__device__ __forceinline__ void dgdn_conv_body(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc,
+                                               const float* bias) {
     unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= dim) return;
     float xv = x[ch];
     float s = 0.f;
     for (unsigned int j = 0; j + 1 < kc; j++) s += w[ch * kc + j] * st[j * dim + ch];
     s += w[ch * kc + kc - 1] * xv;
+    if (bias) s += bias[ch];
     out[ch] = s / (1.0f + expf(-s));
     for (unsigned int j = 0; j + 2 < kc; j++) st[j * dim + ch] = st[(j + 1) * dim + ch];
     st[(kc - 2) * dim + ch] = xv;
 }
-extern "C" __global__ void dgdn_conv(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc) {
-    dgdn_conv_body(x, out, st, w, dim, kc);
+extern "C" __global__ void dgdn_conv(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc,
+                                     const float* bias) {
+    dgdn_conv_body(x, out, st, w, dim, kc, bias);
 }
 // `dgdn_conv` for the rows of a batched step (grid (blocks, rows)): row t's x and out `xs`, `os`
 // floats apart, on its own session's state `stt[t]`.
 extern "C" __global__ void dgdn_conv_r(const float* x, float* out, float* const* stt, const float* w, unsigned int dim, unsigned int kc,
-                                       unsigned int xs, unsigned int os) {
+                                       unsigned int xs, unsigned int os, const float* bias) {
     size_t t = blockIdx.y;
-    dgdn_conv_body(x + t * xs, out + t * os, stt[t], w, dim, kc);
+    dgdn_conv_body(x + t * xs, out + t * os, stt[t], w, dim, kc, bias);
+}
+
+// ---- Mamba-2's selective state update (`Op::Mamba2`), a block per head and 8 of its rows, a warp
+// per row r of the head's [hd, ns] state, a lane every 32nd state column (ns a multiple of 32, at
+// most 256): dt = softplus(dt_raw + dt_bias) clamped, S <- exp(dt a) S + (dt x_r) B, y_r = S_r . C,
+// out = (y + d x_r) silu(z). The tokens of a step in order, the row in the warp's registers
+// between them; the products and sums are explicit, so a token has the same bits whether it runs
+// alone or among others. cst: a[nh], d[nh], dt_bias[nh]. The strides: floats between tokens.
+struct DM2 { unsigned int nh, hd, ng, ns; float dt_min, dt_max; };
+extern "C" __global__ void dmamba2_t(const float* xbc, const float* z, const float* dtr, float* out, float* st, const float* cst, DM2 p,
+                                     unsigned int nt, unsigned int xs, unsigned int zs, unsigned int ds, unsigned int os) {
+    unsigned int h = blockIdx.x, r = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (r >= p.hd) return;
+    unsigned int g = h / (p.nh / p.ng), inner = p.nh * p.hd, nc = p.ns / 32;
+    size_t base = ((size_t)h * p.hd + r) * p.ns + lane;
+    float s[8];
+    for (unsigned int i = 0; i < nc; i++) s[i] = st[base + 32 * i];
+    float a = cst[h], dd = cst[p.nh + h], db = cst[2 * p.nh + h];
+    for (size_t t = 0; t < nt; t++) {
+        const float* xb = xbc + t * xs;
+        const float* B = xb + inner + g * p.ns;
+        const float* C = xb + inner + (p.ng + g) * p.ns;
+        float zz = __fadd_rn(dtr[t * ds + h], db);
+        float dt = fminf(fmaxf(zz > 20.f ? zz : logf(1.f + expf(zz)), p.dt_min), p.dt_max);
+        float da = expf(__fmul_rn(dt, a));
+        float xv = xb[h * p.hd + r];
+        float dx = __fmul_rn(dt, xv);
+        float y = 0.f;
+        for (unsigned int i = 0; i < nc; i++) {
+            float v = __fmaf_rn(dx, B[lane + 32 * i], __fmul_rn(s[i], da));
+            s[i] = v;
+            y = __fmaf_rn(v, C[lane + 32 * i], y);
+        }
+        y = warp_sum(y);
+        if (lane == 0) {
+            float gz = z[t * zs + h * p.hd + r];
+            out[t * os + h * p.hd + r] = __fmul_rn(__fmaf_rn(dd, xv, y), gz / (1.0f + expf(-gz)));
+        }
+    }
+    for (unsigned int i = 0; i < nc; i++) st[base + 32 * i] = s[i];
 }
 // The gated delta rule for one token, a block per value head; thread (part, j) keeps rows 32 part ..
 // 32 part + 31 of column j of the head's [hdk, hdv] state in registers. Then the gated RMSNorm.
@@ -1344,6 +1390,12 @@ __device__ __forceinline__ void dew_one(const float* a, const float* b, float* o
     }
     if (kind == 8) {
         out[i] = dnvfp4_act(a, i, p0);
+        return;
+    }
+    if (kind == 9) {
+        // relu(a)^2 (Nemotron-H's MLPs).
+        float r = fmaxf(a[i], 0.f);
+        out[i] = r * r;
         return;
     }
     float v = a[i];
@@ -1613,7 +1665,7 @@ extern "C" __global__ void dattn_combine_t(const float* part, float* out, const 
 // `dgdn_conv` over nt tokens in order, a thread per channel keeping the channel's history
 // (kc <= 9) in registers.
 extern "C" __global__ void dgdn_conv_t(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc,
-                                       unsigned int nt, unsigned int xs, unsigned int os) {
+                                       unsigned int nt, unsigned int xs, unsigned int os, const float* bias) {
     unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= dim) return;
     float h[8], wk[9];
@@ -1624,6 +1676,7 @@ extern "C" __global__ void dgdn_conv_t(const float* x, float* out, float* st, co
         float s = 0.f;
         for (unsigned int j = 0; j + 1 < kc; j++) s += wk[j] * h[j];
         s += wk[kc - 1] * xv;
+        if (bias) s += bias[ch];
         out[t * os + ch] = s / (1.0f + expf(-s));
         for (unsigned int j = 0; j + 2 < kc; j++) h[j] = h[j + 1];
         h[kc - 2] = xv;
@@ -1636,7 +1689,7 @@ extern "C" __global__ void dgdn_conv_t(const float* x, float* out, float* st, co
 // order, so the tokens need not run in turn. `out` must not share memory with `x`; the state is
 // left as it was (`dgdn_conv_st` then moves it on).
 extern "C" __global__ void dgdn_conv_p(const float* x, float* out, const float* st, const float* w, unsigned int dim, unsigned int kc,
-                                       unsigned int xs, unsigned int os) {
+                                       unsigned int xs, unsigned int os, const float* bias) {
     unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= dim) return;
     size_t t = blockIdx.y;
@@ -1646,6 +1699,7 @@ extern "C" __global__ void dgdn_conv_p(const float* x, float* out, const float* 
         s += w[ch * kc + j] * h;
     }
     s += w[ch * kc + kc - 1] * x[t * xs + ch];
+    if (bias) s += bias[ch];
     out[t * os + ch] = s / (1.0f + expf(-s));
 }
 // The conv state after nt tokens: the last kc - 1 inputs (the state's own rows where nt < kc - 1).
@@ -2028,8 +2082,9 @@ extern "C" __global__ void dmoe_glu(const float* raw, unsigned short* acth, floa
     size_t e = blockIdx.y;
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float g = raw[e * 2 * n + i], u = raw[e * 2 * n + n + i];
-    float a = (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * u;
+    float g = raw[e * 2 * n + i], r = fmaxf(g, 0.f);
+    // (gelu 3: relu(gate)^2, the up half of the row not written.)
+    float a = gelu == 3 ? r * r : (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * raw[e * 2 * n + n + i];
     if (actf) actf[e * n + i] = a;
     unsigned short hv;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(dh_in(a, sc)));
@@ -2042,8 +2097,8 @@ extern "C" __global__ void dmoe_glu_f(const float* raw, float* actf, unsigned in
     size_t e = blockIdx.y;
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float g = raw[e * 2 * n + i], u = raw[e * 2 * n + n + i];
-    actf[e * n + i] = (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * u;
+    float g = raw[e * 2 * n + i], r = fmaxf(g, 0.f);
+    actf[e * n + i] = gelu == 3 ? r * r : (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * raw[e * 2 * n + n + i];
 }
 // y[t] (+)= inv sum_s weight_s d[t k + s] (the down GEMM's rows of h, slots in order; `inv` undoes
 // the activations' scale); grid (blocks of h, tokens), y rows `ys` floats apart.

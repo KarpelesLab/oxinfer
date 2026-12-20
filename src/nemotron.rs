@@ -1138,6 +1138,15 @@ impl<'a> NemotronModel<'a> {
             feats.clear();
             return hs;
         }
+        // One token: the device's decode plan, as a reply's steps (the device self-check feeds
+        // its steps through here: until December 2026 they ran on the host on both sides, and
+        // the check never saw the decode kernels).
+        if let ([tok], true, true) = (tokens, layers.is_empty(), mm.is_empty())
+            && let Some((hs, _)) = self.gpu_step(sess, *tok, false)
+        {
+            feats.clear();
+            return hs;
+        }
         self.forward_capture_host(sess, tokens, mm, layers, feats)
     }
 
@@ -2029,7 +2038,7 @@ impl NemotronModel<'_> {
             return None;
         }
         if let (Some(mut cpu), Some(l)) = (check, &logits) {
-            let hs = self.forward_hidden(&mut cpu, &[tok]);
+            let hs = self.forward_capture_host(&mut cpu, &[tok], &[], &[], &mut Vec::new());
             let mut want = self.logits(&hs, 1);
             if let (Some((r, Some(_))), true) = (&self.head_rows, rows) {
                 want = want[r.clone()].to_vec();

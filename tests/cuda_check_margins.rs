@@ -132,6 +132,15 @@ fn family(name: &str, dir: &Path, quant: &str) -> Option<Measured> {
         !rows.is_empty() && rows.iter().all(|d| !d.ok()),
         "{name}: a wrong device's rows: {rows:?}"
     );
+    if std::env::var_os("OXINFER_TEST_ROWS").is_some() {
+        eprintln!("[{name}: a wrong device's rows: {rows:?}]");
+    }
+    // (Nemotron-H as `q8` / `q4`: no prompt plan takes its experts in these formats, its
+    // prompt passes are the host's with some of their products on the device, and a wrong
+    // device is 0.7 to 2.5 nats away there on the tiny model: over the tolerance, as
+    // asserted above, not by the margin below, which its steps have.)
+    let host_prompt = name.starts_with("nemotron") && quant != "bf16";
+    let rows: Vec<Diff> = rows.into_iter().filter(|d| !(host_prompt && d.pass == "prompt")).collect();
     let wrong = least(&rows);
     // (Nats away at the reference spread whatever the model: 7 and more.)
     assert!(
@@ -351,7 +360,17 @@ fn both_criteria_on_the_families_that_decode_on_cuda() {
     if wanted("nemotron") {
         let dir = base.join("nemotron");
         std::fs::create_dir_all(&dir).unwrap();
-        nemotron::tiny::write_engine_model(&dir, json!({}));
+        // (The sizes the device's kernels take: heads of 64 for the attention and Mamba-2, a
+        // state of 64, 128 wide; stored in bf16 as the releases.)
+        nemotron::tiny::write_engine_model(
+            &dir,
+            json!({
+                "torch_dtype": "bfloat16",
+                "hidden_size": 128, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+                "mamba_num_heads": 4, "mamba_head_dim": 64, "n_groups": 2, "ssm_state_size": 64,
+                "intermediate_size": 128, "moe_intermediate_size": 64, "moe_shared_expert_intermediate_size": 64,
+            }),
+        );
         run("nemotron", &dir);
     }
     if wanted("flat") {

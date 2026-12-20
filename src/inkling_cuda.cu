@@ -3637,7 +3637,11 @@ __device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const floa
             return;
         }
         float a;
-        if (gelu) {
+        if (gelu == 3) {
+            // relu(gate)^2 (Nemotron-H's experts: the up product, of the same row, is not used).
+            a = fmaxf(g, 0.f);
+            u = a;
+        } else if (gelu) {
             float c = 0.7978845608f * (g + 0.044715f * g * g * g);
             a = g / (1.0f + expf(-2.0f * c));
         } else {
@@ -3759,7 +3763,11 @@ __device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8*
             return;
         }
         float a;
-        if (gelu) {
+        if (gelu == 3) {
+            // relu(gate)^2 (Nemotron-H's experts: the up product, of the same row, is not used).
+            a = fmaxf(g, 0.f);
+            u = a;
+        } else if (gelu) {
             float c = 0.7978845608f * (g + 0.044715f * g * g * g);
             a = g / (1.0f + expf(-2.0f * c));
         } else {
@@ -3922,7 +3930,10 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
                 continue;
             }
             float a;
-            if (gelu) {
+            if (gelu == 3) {
+                a = fmaxf(gg, 0.f);
+                u = a;
+            } else if (gelu) {
                 float c = 0.7978845608f * (gg + 0.044715f * gg * gg * gg);
                 a = gg / (1.0f + expf(-2.0f * c));
             } else {
