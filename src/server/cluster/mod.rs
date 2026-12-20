@@ -1616,13 +1616,32 @@ impl Cluster {
                 h.insert(k.clone(), v.clone());
             }
         }
-        link.tcp().set_read_timeout(Some(if kind == "split" {
-            Duration::from_secs(1800)
-        } else {
-            Duration::from_secs(8)
-        }))?;
         write_json_line(&mut link, &hello)?;
-        let answer = read_json_line(&mut link)?;
+        let answer = if kind == "split" {
+            // The answer can take as long as a cold load. End the wait once the member
+            // is known gone, even on the very first connection of a split.
+            link.tcp().set_read_timeout(Some(LOOK))?;
+            let ended = self.auto.opening(&link.peer, extra);
+            let mut waiting = Watched {
+                wire: &mut link,
+                ended: Some(ended.clone()),
+                limit: Some(crate::split::answer_timeout()),
+            };
+            match read_json_line(&mut waiting) {
+                // As for a refusal: do not charge the address for this or start the load
+                // over again at every other address, including parked reverse links.
+                Err(e) if ended() || e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("stopped waiting for the member to load its layers: {e}"),
+                    ));
+                }
+                r => r?,
+            }
+        } else {
+            link.tcp().set_read_timeout(Some(Duration::from_secs(8)))?;
+            read_json_line(&mut link)?
+        };
         link.tcp().set_read_timeout(None)?;
         if answer.get("ok").and_then(Value::as_bool) != Some(true) {
             let msg = answer.get("error").and_then(Value::as_str).unwrap_or("refused").to_string();

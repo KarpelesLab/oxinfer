@@ -124,3 +124,27 @@ fn the_ends_of_a_split_stop_waiting() {
     assert!(e.contains("ended here"), "{e}");
     wait_for("b lets the connection go", || tail.tails_active() == 0);
 }
+
+/// The very first link, before it can be cut: the worker took the request but is
+/// waiting for a load to finish. The front leaves while the worker is still waiting.
+#[test]
+fn a_split_ends_while_its_worker_loads() {
+    let dir = state_dir("wake-opening");
+    crate::qwen::tiny::write(&dir, false, false).unwrap();
+    let a = node("wake-opening-a", "");
+    let b = node("wake-opening-b", "");
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    a.api.cluster_split(dir.to_str().unwrap(), &[("device", "cpu")], None).unwrap();
+    let loading = b.api.models.admit_outside(1, "earlier load").unwrap();
+    let c = a.api.cluster.clone();
+    let opening = std::thread::spawn(move || c.auto.open_front().err().map(|e| e.to_string()));
+    wait_for("the worker has the request", || b.api.cluster.auto.moving());
+    std::thread::sleep(LOOK * 2);
+    assert!(!opening.is_finished());
+    deaf(|| a.api.cluster.leave().unwrap());
+    soon("the front to stop waiting for the load", || opening.is_finished());
+    let e = opening.join().unwrap().expect("the member left before the load");
+    assert!(e.contains("stopped waiting"), "{e}");
+    drop(loading);
+}

@@ -91,11 +91,7 @@ impl crate::split::Dial for Front {
         let link = c
             .dial(&self.worker, "split", &self.hello)
             .map_err(|e| anyhow::anyhow!("split: member {}: {e}", &self.worker[..8]))?;
-        let secs = std::env::var("OXINFER_SPLIT_TIMEOUT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1800);
-        let secs = Duration::from_secs(secs);
+        let secs = crate::split::answer_timeout();
         link.tcp().set_write_timeout(Some(secs))?;
         // The member's answers are waited for `secs` at most, with a look every `LOOK` at
         // whether the split was ended here ([`Front::cut`]): where the system does not wake a
@@ -305,6 +301,22 @@ impl Auto {
             .iter()
             .find(|f| f.model == id)
             .map_or(0, |f| f.ending.load(Ordering::Relaxed))
+    }
+
+    /// A split's hello waits while the member loads the last layers. At this point there
+    /// is no connection for [`Front::cut`] to end and, on the first load, no model yet for
+    /// [`tick`] to unload. Watch the member itself as well as a split ended by the stall watch.
+    pub(super) fn opening(&self, worker: &str, hello: &Value) -> Ended {
+        let front = lock(&self.st)
+            .fronts
+            .iter()
+            .find(|f| f.worker == worker && f.hello == *hello)
+            .cloned();
+        Arc::new(move || {
+            front.as_ref().is_none_or(|f| {
+                (!f.external && f.dead.load(Ordering::Relaxed)) || f.cluster.upgrade().is_none_or(|c| !c.enabled() || c.gone(&f.worker))
+            })
+        })
     }
 
     /// For the tests: a connection to the member of the first split set up here, as the

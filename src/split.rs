@@ -96,9 +96,9 @@ pub fn set_dialer(name: &str, dial: Option<Arc<dyn Dial>>) {
 /// The prefix of a [`set_dialer`] name in the `split` option.
 pub const CLUSTER_PREFIX: &str = "cluster:";
 
-/// The longest the worker may take to answer a pass (`OXINFER_SPLIT_TIMEOUT`, seconds; default
+/// The longest the worker may take to load its layers or answer a pass (`OXINFER_SPLIT_TIMEOUT`, seconds; default
 /// 1800: a first pass pages its half of the weights in from disk).
-fn answer_timeout() -> Duration {
+pub(crate) fn answer_timeout() -> Duration {
     let secs = std::env::var("OXINFER_SPLIT_TIMEOUT")
         .ok()
         .and_then(|v| v.parse().ok())

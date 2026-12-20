@@ -2659,6 +2659,7 @@ What the front does:
   |---|---|---|
   | a member's connection between two requests | the server stops, the node leaves its cluster | up to 120 s (its own limit), or until the member closed it (30 s when it is idle) |
   | a reverse link waiting to be taken up | the same | up to 90 s (half the parking time, then the whole of it) |
+  | a split's first connection waiting for the member to load its layers | the member is found gone, the split ends or the front leaves | up to 1800 s on every system |
   | a split's front waiting for its member's answer | the member is found gone | up to `OXINFER_SPLIT_TIMEOUT`, 1800 s: the request busy, the model not unloaded, no new split |
   | a split's member waiting for the front's next pass | the front is found gone, the server stops | for ever: the thread and the last layers kept |
 
@@ -2669,10 +2670,11 @@ What the front does:
   listener and the split worker's (they look for connections every 25 ms and 20 ms, and at
   whether they stop). The cluster port's listener is ended by a connection the server makes
   to itself, which works on every system; should that connection fail, the listener ends at
-  the next connection anyone makes. Not changed: the hello of a split's link waits up to
-  1800 s for the member to load its layers and is ended by nothing if that machine goes
-  away meanwhile (on every system), and a write that blocks has its timeout only (30 s; the
-  split's 1800 s).
+  the next connection anyone makes. A split's hello now waits up to `OXINFER_SPLIT_TIMEOUT`
+  (1800 s by default) for the member to load its layers. If the member goes away during
+  the load, the front stops waiting within 250 ms of learning that, without starting over
+  at another address. A write that blocks still has its timeout only (30 s, or 1800 s
+  by default on a split).
 
   On the reads that time out: Microsoft's documentation says that a receive that times out
   leaves a socket in an indeterminate state and may lose data that arrives at that moment.
