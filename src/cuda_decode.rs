@@ -1550,6 +1550,19 @@ struct CudaSlot {
 }
 unsafe impl Send for CudaSlot {}
 
+/// Device pointers whose lifetimes the unload test checks with the driver.
+#[cfg(test)]
+pub(super) fn test_allocations(plans: &[&CudaPlan<'_>], slot: &Slot) -> Vec<u64> {
+    let mut ptrs: Vec<_> = plans.iter().flat_map(|p| p.owned.iter().copied()).collect();
+    if let Some(s) = slot.0.as_ref().and_then(|b| b.downcast_ref::<CudaSlot>()) {
+        ptrs.push(s.kv_arena);
+        ptrs.extend(s.states.iter().map(|s| s.0));
+        ptrs.extend_from_slice(&s.snap);
+        ptrs.retain(|&p| p != 0);
+    }
+    ptrs
+}
+
 /// [`crate::gpu::decode::Slot::kv_grows`].
 pub(super) fn slot_kv_grows(s: &(dyn std::any::Any + Send + Sync), pos: usize) -> bool {
     // (A session whose copy was freed, or never fit, has it made by a step of its own too.)

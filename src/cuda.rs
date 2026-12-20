@@ -9019,17 +9019,29 @@ mod tests {
     }
 
     /// A model's GGUF device weights, its decode and prefill plans and a session's device state
-    /// are freed with it: loading, running, dropping and loading again (the server's idle unload
-    /// and reload) leaves the device's free memory where it was, and the second load runs. Where
-    /// the device shares the system's memory (DGX Spark) its free memory is the system's, which
-    /// the other tests of this binary and every other process move by more than the model's 164
-    /// MB: the figures are printed there, not asserted.
+    /// are freed with it. Check the driver's allocation IDs. Concurrent tests can change the
+    /// card's free memory by more than a model and can reuse an address as soon as it is freed.
     #[test]
     fn ggml_weights_and_plans_are_freed_with_their_model() {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
         use crate::gpu::decode::{DecodePlan, Graph, LinMode, Op, Slot, Step};
         let Some(be) = backend() else { return };
-        const MB: u64 = 1 << 20;
+        use dlsym::Bindings;
+        type GetAttribute = unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int;
+        // SAFETY: CUDA driver API signature with a CUdeviceptr and a C enum.
+        let attr = unsafe { be.cu.library().get::<GetAttribute>("cuPointerGetAttribute") }.unwrap();
+        let buffer_id = |ptr| {
+            const CU_POINTER_ATTRIBUTE_BUFFER_ID: c_int = 7;
+            const CUDA_ERROR_INVALID_VALUE: c_int = 1;
+            let mut id = 0u64;
+            // SAFETY: BUFFER_ID writes an unsigned long long. The driver validates the
+            // address and assigns each allocation a unique ID for the process lifetime.
+            match unsafe { attr.call((std::ptr::from_mut(&mut id).cast(), CU_POINTER_ATTRIBUTE_BUFFER_ID, ptr)) } {
+                0 => Some(id),
+                CUDA_ERROR_INVALID_VALUE => None,
+                rc => panic!("cuPointerGetAttribute({ptr:#x}) returned {rc}"),
+            }
+        };
         let (h, inter) = (4096usize, 16384usize);
         let mut seed = 3u64;
         // 164 MB of weights: gate (Q8_0), up (Q4_K), down (Q6_K).
@@ -9044,18 +9056,8 @@ mod tests {
             .collect();
         let ones = vec![1f32; h];
         let xin: Vec<f32> = (0..16 * h).map(|_| rnd(&mut seed)).collect();
-        // Compiles the formats' kernels (code, kept for the process) before measuring.
-        drop(
-            ms.iter()
-                .map(|m| be.upload(&WeightRef::Gguf(m), m.n_out, m.n_in))
-                .collect::<Vec<_>>(),
-        );
-        let free = || be.device_memory().expect("device memory").0;
-        let shared = INTEGRATED.load(Ordering::Relaxed);
-        let before = free();
-        let mut after = Vec::new();
         let mut outs: Vec<Vec<f32>> = Vec::new();
-        for _load in 0..2 {
+        for load in 1..=2 {
             let devs: Vec<DeviceWeight> = ms
                 .iter()
                 .map(|m| be.upload(&WeightRef::Gguf(m), m.n_out, m.n_in).expect("device weight"))
@@ -9116,35 +9118,18 @@ mod tests {
             assert!(a.iter().all(|v| v.is_finite()) && a.iter().any(|&v| v != 0.0));
             let worst = a.iter().zip(&b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
             assert!(worst < 1e-3, "prefill and single-token steps differ by {worst:.2e}");
-            // The other tests of this binary allocate and free on the same card meanwhile: the
-            // margin of the unload check below (14 MB under the weights failed 1 run in 15 on
-            // an RTX 5080).
-            let held = before.saturating_sub(free());
-            assert!(
-                shared || held + 48 * MB > 164 * MB,
-                "the loaded model holds only {} MB of device memory",
-                held / MB
-            );
+            let mut ptrs = decode::test_allocations(&[&one, &pf], &slot);
+            assert!(ptrs.len() >= 4, "each plan owns an arena and constants");
+            ptrs.extend(devs.iter().map(|w| w.downcast_ref::<CudaWeightBox>().unwrap().0.data));
+            let live: Vec<_> = ptrs.into_iter().map(|p| (p, buffer_id(p).expect("live allocation"))).collect();
             outs.push(a);
             drop(slot);
             drop(pf);
             drop(one);
             drop(g);
             drop(devs);
-            after.push(free());
-        }
-        // Other processes share the card: a margin well under the model's 164 MB.
-        for (i, &f) in after.iter().enumerate() {
-            let what = format!(
-                "after unload {}: {} MB of device memory free, {} before the first load",
-                i + 1,
-                f / MB,
-                before / MB
-            );
-            if shared {
-                println!("{what} (the system's memory)");
-            } else {
-                assert!(f + 48 * MB >= before, "{what}");
+            for (ptr, id) in live {
+                assert_ne!(buffer_id(ptr), Some(id), "allocation {id} at {ptr:#x} survived unload {load}");
             }
         }
         assert!(
