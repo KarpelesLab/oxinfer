@@ -1831,10 +1831,9 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
 const DEVICE_INDEX_MIN: usize = 1 << 22;
 
 /// The floor of [`index_select_device`]: never unless `OXINFER_MISTRAL5_DEVICE_INDEX=1`, then
-/// [`DEVICE_INDEX_MIN`] or `OXINFER_MISTRAL5_DEVICE_INDEX_MIN` (tests). Off by default
-/// because it measured no faster than the host's cores: Nano on a DGX Spark read a
-/// 65,536-token prompt at 78.2 tok/s with it and 81.0 without (the attention blocks 7.1
-/// against 6.6 ms a token), the same bits either way.
+/// [`DEVICE_INDEX_MIN`] or `OXINFER_MISTRAL5_DEVICE_INDEX_MIN` (tests). Off by default.
+/// On Nano the first kernel read a 65,536-token prompt at 78.2 tok/s with it and 81.0
+/// without. The new kernel is faster in isolation on a DGX Spark (docs/mistral-5.md).
 fn device_index_min() -> usize {
     static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
@@ -4589,6 +4588,71 @@ pub(crate) mod tests {
         }
         // A plain checkpoint has nothing to round.
         assert!(bits(&run(&plain, TrunkMode::Fp8, 19).0, &want.0));
+    }
+
+    /// Time scoring and selecting positions for one step or a chunk of a long prompt.
+    /// Run this test alone (`--ignored --nocapture`). With `OXINFER_MISTRAL5_DEVICE_INDEX=1`
+    /// it installs CUDA for the process and checks all chosen positions against the CPU.
+    #[test]
+    #[ignore]
+    fn index_select_bench() {
+        let cuda = std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "1");
+        if cuda {
+            let pref = crate::platform::DevicePref::Gpu(crate::platform::GpuKind::Cuda);
+            let be = crate::gpu::init(&crate::platform::detect(), pref).unwrap().unwrap();
+            eprintln!("Scoring on {}", be.name());
+        }
+        eprintln!("{} CPU threads", crate::pool::threads());
+        let mut seed = 5u64;
+        let mut floats = |len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+                })
+                .collect()
+        };
+        let (d, k) = (128, 2048);
+        for ni in [4, 8] {
+            for n in [1, 512] {
+                for positions in [16384, 65536, 131072] {
+                    let counts: Vec<usize> = (positions - n + 1..=positions).collect();
+                    let keys = floats(positions * d);
+                    let q = floats(n * ni * d);
+                    let w = floats(n * ni);
+                    let host = || index_select_host(&q, &w, &keys, d, ni, &counts, k);
+                    let device = || index_select_device(&q, &w, &keys, d, ni, &counts, k).expect("CUDA declined the indexer");
+                    let want = host();
+                    let measure = |run: &dyn Fn() -> Vec<Vec<u32>>| {
+                        let start = crate::clock::Instant::now();
+                        let got = run();
+                        let ms = start.elapsed().as_secs_f64() * 1000.0;
+                        assert!(got == want, "{ni} heads, {n} rows, {positions} positions");
+                        ms
+                    };
+                    if cuda {
+                        measure(&device);
+                    }
+                    let mut cpu_ms = Vec::new();
+                    let mut gpu_ms = Vec::new();
+                    for _ in 0..if n == 1 { 31 } else { 5 } {
+                        cpu_ms.push(measure(&host));
+                        if cuda {
+                            gpu_ms.push(measure(&device));
+                        }
+                    }
+                    let median = |mut v: Vec<f64>| {
+                        v.sort_unstable_by(f64::total_cmp);
+                        v[v.len() / 2]
+                    };
+                    eprint!("{ni} heads, {n} rows to {positions} positions, CPU {:.3} ms", median(cpu_ms));
+                    if cuda {
+                        eprint!(", CUDA {:.3} ms", median(gpu_ms));
+                    }
+                    eprintln!();
+                }
+            }
+        }
     }
 
     /// A batched step of several sessions ([`Mistral5Model::forward_rows`], the engine's
