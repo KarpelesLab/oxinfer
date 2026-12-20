@@ -184,11 +184,21 @@ fn a_nemotron_reply_does_not_depend_on_what_its_session_held() {
     }
     // (The tiny model's tokens are bytes: with chunks of 20 every pass is under the 32 tokens
     // the host used to read itself, with chunks of 48 the ends of the prompts are.)
-    for chunk in ["20", "48", "1024"] {
-        let name = &format!("Nemotron-H, chunks of {chunk}");
+    // (And with the matrices quantized at the load, where a device without a prompt plan for
+    // them, CUDA, reads a prompt on the host and decodes on its plan.)
+    for (quant, chunk) in [
+        ("bf16", "20"),
+        ("bf16", "48"),
+        ("bf16", "1024"),
+        ("q8", "48"),
+        ("q4", "48"),
+        ("q4", "20"),
+    ] {
+        let name = &format!("Nemotron-H as {quant}, chunks of {chunk}");
         let load = || {
             let mut o = EngineOptions::default();
             o.set("device", device).unwrap();
+            o.set("quant", quant).unwrap();
             o.set("prefill_chunk", chunk).unwrap();
             o.set("lookup", "0").unwrap();
             o.prompt_cache = None;
