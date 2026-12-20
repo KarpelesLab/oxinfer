@@ -76,12 +76,18 @@ a step's tokens in order, a block per head, with explicit fused multiply-adds; t
 convolution with its bias; the grouped RMSNorm; the squared ReLU of the MLPs and of the routed
 experts), the plan for several conversations in one step (requests at once and the image
 model's batches: each row the bits of its session's one-token step, the Mamba-2 op a launch a
-row), and prompt passes on the prefill plan where the experts' format has a kernel over a
-step's tokens: bf16 and GGUF experts. A `q8` / `q4` prompt pass stays the host's, with its
-matrix products on the device (no grouped expert GEMM over oxinfer's own q8 / q4 layouts on
-CUDA yet: such a prompt is read at 200 to 480 tokens a second on a DGX Spark, twice as fast
-or as slow from one run to the next, where the CPU alone reads 270 to 350 and bf16 on its
-plan 830 to 1,200). Figures on a DGX Spark: [Nemotron-Labs Cascade 3](#speed-and-memory).
+row), and prompt passes on the prefill plan, the routed experts as GEMMs grouped by expert:
+bf16 and GGUF experts, and `--quant q8` / `q4` ones through the kernels the dense matrices
+of such a plan already took (`K_OQ8`, `K_OQ4`). The last was missing at first: a plan with
+q8 or q4 experts was declined, for every routed model, and the prompt was the host's pass
+with its matrix products on the device, at 140 to 480 tokens a second on a DGX Spark, twice
+as fast or as slow from one run to the next. On the plan the 4,616-token prompt is read at
+1,566 tok/s as q8 and 2,243 as q4 (the Q4_K_M GGUF: 1,774, bf16: 835; the first runs after
+a build, with these kernels to compile, read it at 490 to 910 and 385 to 665). `OXINFER_CUDA_OWN_EXPERTS=0`
+declines it as before. A process that asks for a precise prompt (`--prefill-gemm exact`,
+`int8x2`, `int8x3`: activations in planes) keeps the host's pass for these formats: the
+grouped GEMMs are half precision, one plane's rounding. Figures on a DGX Spark:
+[Nemotron-Labs Cascade 3](#speed-and-memory).
 
 ### On Metal
 
@@ -351,14 +357,15 @@ chat format, the flat distributions of running text). M3 Ultra and a DGX Spark.
 | Metal, bf16 | 0.87, 3.3e-3, 16/16 | 0.68, 3.0e-6, 24/24 | 3.4e-3, 155/161; read one token at a time (the decode plan) 5.0e-10, 161/161 |
 | CUDA, bf16 | 0.31, 1.1e-4, 16/16 | 0.68, 4.4e-6, 24/24 | 4.0e-3, 157/161; one token at a time 4.2e-6, 161/161 |
 | CPU, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.55, 5.9e-5, 24/24 | 1.3e-2, 141/161 |
-| CUDA, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.55, 5.9e-5, 24/24 (thinking off: 1.23, 5.8e-3) | 1.3e-2, 141/161; one token at a time 1.3e-2, 142/161 |
+| CUDA, `--quant q8` | 1.36, 8.5e-3, 15/16 (the host's pass, before the prompt plan: 1.28, 6.5e-3, 16/16) | 1.56, 7.8e-5, 24/24 | 1.3e-2, 140/161; one token at a time 1.3e-2, 142/161 |
 | CPU, the saved q8 copy | 1.24, 6.6e-3, 15/16 | 1.59, 1.3e-4, 24/24 | 1.4e-2, 142/161 |
 | CPU, `--quant q4` | 3.31, 3.3e-2, 15/16 | 4.35, 4.3e-3, 24/24 | 6.6e-2, 141/161 |
 | Metal, `--quant q4` | 3.32, 3.3e-2, 15/16 | 4.40, 3.9e-3, 24/24 (thinking off: 4.1e-2) | 6.6e-2, 139/161 |
-| CUDA, `--quant q4` | 3.31, 3.3e-2, 15/16 | 4.35, 4.3e-3, 24/24 (thinking off: 4.0e-2) | 6.6e-2, 141/161 |
+| CUDA, `--quant q4` | 3.09, 4.0e-2, 15/16 (the host's pass: 3.31, 3.3e-2) | 4.37, 4.2e-3, 24/24 (thinking off: 4.0e-2) | 6.7e-2, 140/161; one token at a time 6.6e-2, 141/161 |
 | CPU, the saved q4 copy | 3.31, 3.3e-2, 15/16 | 4.05, 5.3e-3, 24/24 | 6.5e-2, 141/161 |
-| CPU, Jpluethe's Q4_K_M GGUF (other weights than the reference's: the file's own rounding) | 4.19, 4.2e-2, 15/16 | 4.81, 4.3e-2, 21/24 | 0.105, 129/161 |
-| Metal, the same GGUF | 4.20, 4.2e-2, 15/16 | 5.39, 4.4e-2, 21/24 | 0.106, 130/161 |
+| CPU, Jpluethe's Q4_K_M GGUF (other weights than the reference's: the file's own rounding) | 4.19, 4.2e-2, 15/16 | 3.47, 1.1e-2, 23/24 (thinking off: 4.4e-2, 21/24) | 0.105, 129/161 |
+| CUDA, the same file | 5.03, 3.6e-2, 15/16 | 3.67, 9.6e-3, 24/24 | 0.110, 131/161; one token at a time 0.105, 130/161 |
+| Metal, the same GGUF | 4.20, 4.2e-2, 15/16 | 3.40, 1.2e-2, 23/24 (thinking off: 4.4e-2, 21/24) | 0.106, 130/161 |
 
 The q8, q4 and GGUF rows on the CPU and on CUDA are with the decode steps' activations in
 three planes ([the decode kernels' rounding](#the-decode-kernels-rounding); with one, the
@@ -441,7 +448,14 @@ llama.cpp itself does not read either; it is refused by name. A GGUF's embedded 
 selects Cascade 3's chat format as the release's does. Jpluethe's Q4_K_M (24.5 GB; 25
 matrices in Q8_0, 110 in Q5_0, the experts in Q4_K) ran on its real weights (the tables above
 and below); `:Q4_0-experts-Q8_0` of the same repository is 18.9 GB (its name ends in `Q8_0`:
-ask for it by its whole tag). llama.cpp itself adds `<s>` before a chat prompt for these files
+ask for it by its whole tag). On a DGX Spark's CUDA device the Q4_K_M file's prompts run on
+the prefill plan (1,774 tok/s on the 4,616-token prompt, the passphrase found) and it decodes
+at 62 to 66 tok/s; `oxinfer doctor` agrees with the CPU on every pass (0.0030 nats at most),
+`OXINFER_CUDA_WRONG=1` is caught at load (47.79 nats) with the CPU's reply after, and the
+server's checks pass as on the other forms. Its greedy reply parts from the CPU's at the
+sixth token (the place where this file parts from the bf16 reply, a near tie: the steps
+themselves are within 1e-8 nats of the CPU's, `OXINFER_GPU_DECODE_CHECK=1`, and the CPU gives
+its own reply with every prompt GEMM); on Metal it is the CPU's. llama.cpp itself adds `<s>` before a chat prompt for these files
 (`add_bos_token`), which the release's template and oxinfer do not.
 
 MLX, oMLX and exl3 conversions are not read (no loader for those layouts of this family).
@@ -484,10 +498,12 @@ the CPU was then 3 times slower than it should be (compressed memory).
 | | load | prompt | decode | device memory |
 |---|---|---|---|---|
 | CUDA, bf16 | 0.2 s (the file in the page cache) | 835 tok/s; 1,198 on the 13,221-token prompt | 31 tok/s | 61.0 GB (the machine's available memory falls by as much: the mapped file is page cache) |
-| CUDA, `--quant q8` | 16 s | 200 to 400 between runs (the host's pass, its products on the device; the CPU alone: 268) | 46 to 52 | 34.5 GB, beside 30 GB of q8 matrices on the host |
-| CUDA, `--quant q4` | 10.5 s | 260 to 480 between runs (the same; the CPU alone: 352) | 58 | 18.6 GB, beside 19 GB on the host |
+| CUDA, `--quant q8` | 16 s | 1,566 (the prefill plan; 490 to 910 in the first runs after a build; the host's pass before it: 140 to 400; the CPU alone: 268) | 46 to 52 | 35.5 GB with the prompt plan (34.5 without), beside 30 GB of q8 matrices on the host |
+| CUDA, `--quant q4` | 10.5 s | 2,243 (the same; 385 to 665 in the first runs; before: 260 to 480; the CPU alone: 352) | 56 to 58 | 19.6 GB (18.6 without), beside 19 GB on the host |
+| CUDA, Q4_K_M GGUF | 0.3 s | 1,774 (its experts have a kernel over a step's tokens: the prompt is on the prefill plan) | 62 to 66 | 24.4 GB peak in the process |
 | CPU, bf16 | 0.2 s | 154 | 16 | |
 | CPU, `--quant q4` | 10.5 s | 352 | 30 | |
+| CPU, Q4_K_M GGUF | 7.2 s | 354 | 34 | |
 
 Before December 20 the CUDA rows were the CPU's (the plans declined the model).
 
@@ -501,12 +517,14 @@ gets alone: the same in every cell):
 | M3 Ultra Metal, the saved q4 copy | 135 | 189 | 215 | 271 |
 | M3 Ultra Metal, Q4_K_M GGUF | 134 | 144 | 181 | 213 |
 | DGX Spark CUDA, bf16 | 33 | 43 | 56 | 64 |
-| DGX Spark CUDA, `--quant q8` | 48 | 69 | 84 | 93 |
+| DGX Spark CUDA, `--quant q8` | 48 to 54 | 53 to 71 | 77 to 85 | 91 to 95 |
 | DGX Spark CUDA, `--quant q4` | 58 | 80 | 101 | 115 |
+| DGX Spark CUDA, Q4_K_M GGUF | 67 | 92 | 112 | 125 |
 | M3 Ultra CPU, the saved q4 copy | 53 | 69 | 81 | 85 |
 | M3 Ultra CPU, Q4_K_M GGUF | 57 | 69 | 73 | 70 |
 | M3 Ultra CPU, bf16 | 31 | 37 | 49 | 50 |
 | DGX Spark CPU, `--quant q4` | 28 | 34 | 38 | 41 |
+| DGX Spark CPU, Q4_K_M GGUF | 30 | 35 | 38 | 36 |
 
 The requests share a step (`TextLm::forward_batch`; until December 20 they took turns, one
 step each, and the total stayed what one request gets: 56 at every width on the M3 Ultra's
@@ -526,8 +544,8 @@ make no more than its 4).
 ### The server
 
 An isolated `oxinfer serve` (`--parallel 8`, greedy requests), with the bf16 release, the
-saved q4 copy and the Q4_K_M GGUF on Metal, and with bf16, `--quant q8` and `--quant q4` on
-CUDA: the same request twice gives the same reply; streamed replies are the unstreamed ones
+saved q4 copy and the Q4_K_M GGUF on Metal, and with bf16, `--quant q8`, `--quant q4` and
+the Q4_K_M GGUF on CUDA: the same request twice gives the same reply; streamed replies are the unstreamed ones
 (text, reasoning, tool calls, on both APIs); `/v1/messages` gives the reasoning as a
 `thinking` block equal to `/v1/chat/completions`' `reasoning_content`; a second turn after a
 reply with reasoning works; a raw completion returns its text and the log probabilities of
@@ -541,9 +559,9 @@ its `thinking` block when unstreamed, and none when streamed.
 
 `oxinfer doctor` on Metal: every pass within rounding of the CPU (bf16: at most 0.00009 nats;
 the saved q8 copy 0.0085, the saved q4 copy 0.0099, the GGUF 0.012: a prompt plan's
-half-precision activations); on CUDA: bf16 at most 0.00029 nats, `--quant q8` and `q4`
-0.00000 at every position (the int8 matvecs round the activations as the CPU's kernels do,
-in the same three planes, and such a prompt is the host's pass). With `OXINFER_METAL_WRONG=1`
+half-precision activations); on CUDA: bf16 at most 0.00029 nats, `--quant q8` 0.00003 and
+`q4` 0.00013 (the steps 0.00000: the int8 matvecs round the activations as the CPU's kernels
+do, in the same three planes; the rest is the prompt plan's half precision). With `OXINFER_METAL_WRONG=1`
 the load's check catches the device (42.65 nats at the first compared position in bf16,
 41.42 for the GGUF), with `OXINFER_CUDA_WRONG=1` too (47.80 nats in bf16, 47.85 as q8, 46.88
 as q4); the run goes on on the CPU and gives the CPU's 24 tokens.
@@ -721,6 +739,39 @@ in 53 to 69 s (the experts are transposed, and quantized with `--quant`); the 9.
 takes about 0.4 s in the encoders and 4.3 s (q8) or 2.8 s (q4) in the language model, 1.6 to 3
 times real time; the 97.6 s one 6.6 s and 78 s in bf16 (1280 prompt tokens, then 513 tokens at about 8
 per second), 1.2 times real time.
+
+**On a DGX Spark's CUDA device** (since December 20; before, the language model ran on its
+CPU): as `--quant q8` and `q4` the 9.3 s recording gives the CPU's transcript (1.3 s in all
+as q4, 7 times real time); the load's check runs (`OXINFER_CUDA_WRONG=1`: caught one step
+after `<s>`, 78.6 nats, and the CPU's transcript after); `oxinfer doctor` as q8 reads
+0.00005 nats at most. The 97.6 s recording as q8 is transcribed in 18.7 s (505 tokens, 5.2
+times real time; the CPU: 28 s, 502 tokens, 3.5 times). Its transcript is not the CPU's to
+the end, and neither is the CPU's own from one prompt GEMM to another:
+
+| the 97.6 s recording, q8 | words | the same text as the CPU's exact prompt up to character |
+|---|---|---|
+| CPU, `--prefill-gemm exact` or `int8x2` (the same text) | 350 | |
+| CPU, the default (`fast`) | 351 | 1104 (a speaker tag inside the passage where the voices overlap) |
+| CUDA, the prompt on its plan | 352 | 1319 |
+| CUDA before the prompt plan took q8 experts (the host's pass, products on the device) | 348 | 248 (the name: "Qtile" for "Qtie", one of the two nobody could know) |
+
+**In bf16 the device does not take the model there.** NeMo's export stores the experts with
+their axes swapped, and they are transposed into the host's own memory: 63 GB of the machine
+after the load, where a mapped checkpoint's pages are given back. The device's copy is 62 GB
+more, in the same 131 GB. Tried, it loaded in 263 s (the CPU: 89 s), the process reached
+118.7 GB, and the machine was left with 1 GB free and its 15 GB of swap full. A device that
+shares the host's memory now takes a Nemotron-H model only if its copy leaves an eighth of
+the machine available (`nemotron::unified_room`); otherwise the model computes on the CPU
+and the load says so:
+
+```
+[device: cpu for this model: the cuda (sm_121)'s copy of its weights (62.4 GB) would leave the machine 4.8 GB of its 131 GB (67.2 GB are available beside what the host holds; --quant q8 or q4 takes less of both)]
+```
+
+The run is then the CPU's (the same transcript, 61 GB left available at the lowest, no
+swap). Cascade 3 and Lightning in bf16 are not concerned (their files are mapped, 56 GB stay
+available beside the device's copy), nor is any `--quant`. `OXINFER_NEMOTRON_DEVICE_ROOM=0`
+takes the device whatever the memory.
 
 The Transcribe checkpoint also answers as a plain chat model (`--prompt "What is the capital of
 France? One word."` gives "Paris"), on the same code as Lightning.

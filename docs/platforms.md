@@ -302,7 +302,7 @@ of 1):
 | Gemma | 2.4 to 3.3 | 0.0000 | 10.1 | the same |
 | Inkling-2 | about 1 | 0.0083 (`q4`, the doctor's long prompt) | 4.0 | 4.0 |
 | MiniCPM | about 1 | 0.0007 | 5.2 | 5.4 |
-| Nemotron-H (128 wide: Mamba-2 heads of 64, a state of 64) | about 4 | 0.0000 in bf16, `q8` and `q4` (the routed experts in 4 bits, the rest in 8; the activations in three planes since December 20: 0.0027 and 0.0014 with one) | 39.6 in its steps (a `q8` / `q4` prompt pass has no plan and is the host's with products on the device: 2.5 / 0.74 there, over the tolerance) | the same |
+| Nemotron-H (128 wide: Mamba-2 heads of 64, a state of 64) | about 4 | 0.0000 in bf16, `q8` and `q4` (the routed experts in 4 bits, the rest in 8; the activations in three planes since December 20: 0.0027 and 0.0014 with one) | 39.7 in its steps and prompts (`q8` / `q4` prompts on the prefill plan since December 20: 0.0070 / 0.0010 from the CPU's there, sound) | the same |
 | the families compared by their prompt products (Mistral 5, Mistral Large 4, GLM-5.3 and Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and V4.1) | 1 and more | 0.0000 | 1.08 (Kimi), 4.6 to 17.2 | the same |
 | Qwen3 with its output projection and embeddings a hundredth of their size (a flat model made for the test) | about 0.03 | 0.0000 | **0.007 at most: passed by the first criterion at every position** | 5.4: caught |
 | Qwen3.5 streamed, by its prompt products | 0.2 to 0.3 | 0.0000 | **0.05: passed by the first** | 0.88: caught |
@@ -2523,6 +2523,13 @@ one that counts. The same runs then take 13.3 to 14.7 GB and 19.1 to 22.4 GB. Wh
 makes at load is still held twice, once for the CPU's kernels and once on the device, and
 `--models` still counts two copies of every weight on such a device, which is now the upper
 bound and not the rule for GGUF and bf16 files.
+
+One model is held twice whatever the file: Nemotron 3.5 Transcribe in bf16, whose experts
+are stored with their axes swapped and transposed into the host's own memory at load (63 GB
+of the machine). The device's copy of it, 62 GB more, was admitted weight by weight by the
+reserve above and left the machine 1 GB free with its swap full. A Nemotron-H model now
+stays on the CPU when the device's whole copy would not leave an eighth of the machine
+available ([Nemotron 3.5](nemotron.md#the-real-weights)).
 
 Copying from a mapping needed one more thing: the driver copies host memory that is not in the
 process's page table yet, in pieces that do not start on a page boundary (a tensor of a GGUF
