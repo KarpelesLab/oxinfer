@@ -424,6 +424,45 @@ Deviations on Metal, plainly:
 - The bf16 form's CPU figures are those of the four prompts only (no long prompt, no
   drafter run on the CPU).
 
+### Batched NVFP4 decode on M3
+
+The measurements above predate an optimization to the multi-token matvecs on M3-class
+GPUs. In the new kernel each lane keeps 32 E2M1 codes in half precision and two scales
+in float32. The codes are exactly representable as half. Each token still gets the same
+float32 products and sums in the same order as a single step. The gate and up projections
+at 5 to 8 tokens run four row groups together where the pipeline takes 512 threads, one
+group where it only takes 128.
+
+On the M3 Ultra, with generated weights of the decoder's dimensions, the SiLU pair
+(19968 × 6656) at 8 tokens took 1.10 ms, down from 1.70 ms. The down projection
+(6656 × 19968) took 0.67 ms, down from 1.00 ms. To reproduce the kernel timings, run
+the benchmark on the two matrix shapes.
+
+```sh
+export OXINFER_MVK_FMTS=NVFP4 OXINFER_MVK_T=2,4,8
+OXINFER_MVK_PAIR=1 OXINFER_MVK_SHAPES=19968x6656 cargo test --profile ci --lib decode_mvk_bench -- --ignored --nocapture
+OXINFER_MVK_SHAPES=6656x19968 cargo test --profile ci --lib decode_mvk_bench -- --ignored --nocapture
+```
+
+The same Mac ran a two-layer NVFP4 model generated with `glimmer::tiny::write_tiny_nvfp4`.
+It had the released model's widths and head counts, one sliding and one global layer,
+and the tiny vocabulary of 288. Each session gave `Model::forward_batch` one token at
+each of 192 steps. These are milliseconds per step for the whole batch, the median of
+five groups of 32 steps after 32 warmup steps. The two runs took the builds in opposite
+orders.
+
+| Sessions | Before | After |
+|---|---|---|
+| 1 | 1.31–1.33 | 1.27–1.31 |
+| 2 | 2.41–2.42 | 1.94–1.96 |
+| 4 | 4.18–4.20 | 3.45–3.49 |
+| 8 | 7.54–7.55 | 5.21–5.23 |
+
+At eight sessions the step took 31% less time. All 829,440 logits matched bit for bit
+across both builds and both runs, and the first session matched its run alone. The
+kernel test `decode_mvk_matches_single_token` also passed with a 128-thread limit.
+Speed on the 52-layer model with its full vocabulary and drafter remains to be measured.
+
 ## What was run
 
 On the released weights, on a DGX Spark (CUDA and its CPU):
@@ -459,10 +498,11 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   in bf16 (`kv_cache_quant_algo` is null) and Meta's engine keeps them unquantized unless
   asked, as oxinfer always does; the quantized caches, which save memory at long contexts, are
   not implemented.
-- **On Metal**: the drafters gain nothing for the 4-bit forms, whose passes of several
-  rows scale little (see [On a Mac](#on-a-mac-metal)); only an M3 Ultra was measured (the
-  tiny-model tests are asked for with `OXINFER_METAL_GLIMMER_TEST=1` until another Mac has
-  run them).
+- **On Metal**, the drafters gained nothing for the 4-bit forms in the runs above. The
+  released NVFP4 weights and their drafter have yet to be timed again after the
+  [multi-token kernel change](#batched-nvfp4-decode-on-m3). Only an M3 Ultra was measured.
+  The tiny-model tests are asked for with `OXINFER_METAL_GLIMMER_TEST=1` until another Mac
+  has run them.
 - **Video.** The release's processor also takes video (frames in pairs through the same
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.
