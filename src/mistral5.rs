@@ -4716,9 +4716,9 @@ pub(crate) mod tests {
             let w = values(ni);
             let mut got = vec![0.; 129];
             index_pairs(&mut got, &keys, &q, &w);
-            for (i, key) in keys.chunks_exact(128).enumerate() {
+            for (i, key) in keys.as_chunks::<128>().0.iter().enumerate() {
                 let mut want = 0f32;
-                for (query, weight) in q.chunks_exact(128).zip(&w) {
+                for (query, weight) in q.as_chunks::<128>().0.iter().zip(&w) {
                     want += weight * dot(query, key).max(0.);
                 }
                 assert_eq!(got[i].to_bits(), want.to_bits(), "{ni} heads, position {i}");
