@@ -1211,6 +1211,27 @@ plane, 40 to 42 with two, 26.5 to 27.4 with three (21 rows, a token's three at a
 the multi-token kernels take 16), the same order as the steps' 23 to 24. MTP is not a
 default on the CPU; with three planes its passes were not timed.
 
+#### Q4_K and Q5_K decoding on x86-64 (December 21)
+
+On CPUs with AVX-512 BW and VNNI, the GGUF decode kernels for Q4_K and Q5_K
+now multiply 64 weights at a time. They combine each pair of 32-weight groups
+in one register and accumulate scaled products with `vpdpwssd`. The integer sums
+are exact and the float operations keep their order. `wide_k_rows_match_avx2_bit_for_bit`
+checks both formats against AVX2, which remains available with `OXINFER_SIMD=avx2`.
+
+Time per matrix in microseconds on a Threadripper 9970X, with three activation
+planes as in Qwen4. Each figure is the median of five runs of `matvec_bench`
+(`ci` profile, 160 MiB ring, best of five passes per run), alternating the old
+and new builds on a shared machine. These are random GGUF blocks in the shapes
+of Qwen4-35B-A3B projections. Full-model throughput was not measured.
+
+| Projection (outputs × inputs) | Q4_K, 1 thread | Q4_K, 8 threads | Q5_K, 1 thread | Q5_K, 8 threads |
+|---|---:|---:|---:|---:|
+| Expert gate or up (512 × 2048) | 54.8 → 45.5 | 28.4 → 26.1 | 57.1 → 48.7 | 29.3 → 26.3 |
+| Expert down (2048 × 512) | 55.6 → 43.9 | 24.8 → 21.6 | 57.3 → 48.3 | 27.4 → 24.4 |
+| Hyper-connection up (8192 × 256) | 116.9 → 95.3 | 34.5 → 33.4 | 117.9 → 98.0 | 36.7 → 34.9 |
+| Attention output (2048 × 4096) | 406.1 → 320.1 | 120.7 → 113.9 | 428.0 → 353.6 | 138.2 → 121.5 |
+
 ### CUDA in the CPU's planes (December 16)
 
 Why CUDA's texts were not the CPU's: no defect, three roundings, each of which a router turns

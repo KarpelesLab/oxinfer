@@ -254,20 +254,14 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
         Q4_K | Q5_K => {
             let five = kind == Q5_K;
             debug_assert!(b.len() >= if five { 176 } else { 144 });
-            let (d, min) = (f16at(b, 0), f16at(b, 2));
+            let (d, min, sc, mn) = k_factors(p);
             let off: i8 = if five { 16 } else { 8 };
             let (qh, qs) = if five {
                 (_mm256_loadu_si256(p.add(16) as *const __m256i), p.add(48))
             } else {
                 (_mm256_setzero_si256(), p.add(16))
             };
-            // The eight 6-bit scales and mins of `scale_min_k4` at once (bytes 4..16: the low
-            // six bits of the first eight are the first four scales and mins, their high two
-            // bits and the last four bytes' nibbles the others), then the same `d * sc` and
-            // `off * s - min * mn` per 32 weights, each written for both its halves of 16.
-            let w3: [u32; 3] = std::array::from_fn(|i| u32at(b, 4 + 4 * i));
-            let sc = (w3[0] & 0x3F3F_3F3F) as u64 | ((((w3[2] & 0x0F0F_0F0F) | (((w3[0] >> 6) & 0x0303_0303) << 4)) as u64) << 32);
-            let mn = (w3[1] & 0x3F3F_3F3F) as u64 | (((((w3[2] >> 4) & 0x0F0F_0F0F) | (((w3[1] >> 6) & 0x0303_0303) << 4)) as u64) << 32);
+            // d * sc and off * s - min * mn per 32 weights, each written for both halves.
             let f8 = |v: u64| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(v as i64)));
             let s8 = _mm256_mul_ps(_mm256_set1_ps(d), f8(sc));
             let m8 = _mm256_sub_ps(
@@ -727,20 +721,52 @@ unsafe fn hsum_i32(v: __m256i) -> i32 {
 /// `y` covers the outputs written.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows_k<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    if crate::kernels::i8gemm::available() {
+        rows_k_wide::<TC>(m, x, y, ys, r0, r1);
+    } else {
+        rows_k_inner::<TC, false>(m, x, y, ys, r0, r1);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_k_wide<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    rows_k_inner::<TC, true>(m, x, y, ys, r0, r1);
+}
+
+#[inline(always)]
+unsafe fn rows_k_inner<const TC: usize, const WIDE: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     debug_assert!(x.k && q8k_kind(m.kind));
     let five = m.kind == GgmlType::Q5_K;
     for r in r0..r1 {
         let row = m.plain_row(r);
         let row = row.as_ptr();
-        let o = if five {
-            q4k_k::<TC, true>(row, m.n_in, x)
-        } else {
-            q4k_k::<TC, false>(row, m.n_in, x)
+        let o = match (WIDE, five) {
+            (false, false) => q4k_k::<TC, false>(row, m.n_in, x),
+            (false, true) => q4k_k::<TC, true>(row, m.n_in, x),
+            (true, false) => q4k_wide::<TC, false>(row, m.n_in, x),
+            (true, true) => q4k_wide::<TC, true>(row, m.n_in, x),
         };
         for c in 0..TC {
             *y.add(c * ys + r) = o[c];
         }
     }
+}
+
+/// The two f16 multipliers and both sets of eight 6-bit sub-block factors in a Q4_K or
+/// Q5_K header. In each u64 the first factor is the low byte. The low six bits of
+/// bytes 4..12 hold the first four scales and mins. Their high two bits and the
+/// nibbles of the last four bytes hold the rest.
+#[inline(always)]
+unsafe fn k_factors(b: *const u8) -> (f32, f32, u64, u64) {
+    let rd = |i: usize| u32::from_le_bytes(std::ptr::read_unaligned(b.add(i) as *const [u8; 4]));
+    let (d, dmin) = (f16c_to_f32(rd(0) as u16), f16c_to_f32((rd(0) >> 16) as u16));
+    const KM1: u32 = 0x3f3f_3f3f;
+    const KM2: u32 = 0x0f0f_0f0f;
+    const KM3: u32 = 0x0303_0303;
+    let u = [rd(4), rd(8), rd(12)];
+    let sc = (u[0] & KM1) as u64 | ((((u[2] & KM2) | (((u[0] >> 6) & KM3) << 4)) as u64) << 32);
+    let mn = (u[1] & KM1) as u64 | (((((u[2] >> 4) & KM2) | (((u[1] >> 6) & KM3) << 4)) as u64) << 32);
+    (d, dmin, sc, mn)
 }
 
 /// One row of Q4_K (Q5_K with `FIVE`) against TC tokens of [`crate::quant::Q8K`] activations.
@@ -751,14 +777,7 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
     let mut acc = [0f32; TC];
     for sb in 0..n_in / QK_K {
         let b = row.add(sb * tsz);
-        let rd = |i: usize| u32::from_le_bytes(std::ptr::read_unaligned(b.add(i) as *const [u8; 4]));
-        let (d, dmin) = (f16c_to_f32(rd(0) as u16), f16c_to_f32((rd(0) >> 16) as u16));
-        const KM1: u32 = 0x3f3f_3f3f;
-        const KM2: u32 = 0x0f0f_0f0f;
-        const KM3: u32 = 0x0303_0303;
-        let u = [rd(4), rd(8), rd(12)];
-        let sc = (u[0] & KM1) as u64 | ((((u[2] & KM2) | (((u[0] >> 6) & KM3) << 4)) as u64) << 32);
-        let mn = (u[1] & KM1) as u64 | (((((u[2] >> 4) & KM2) | (((u[1] >> 6) & KM3) << 4)) as u64) << 32);
+        let (d, dmin, sc, mn) = k_factors(b);
         // The mins once per 16 activations (each sub-block's twice), for the per-16 sums.
         let mn16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(mn as i64), _mm_cvtsi64_si128(mn as i64));
         let (mlo, mhi) = (_mm256_cvtepu8_epi32(mn16), _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(mn16)));
@@ -801,6 +820,68 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
                 _mm256_mullo_epi32(mlo, _mm256_loadu_si256(kb as *const __m256i)),
                 _mm256_mullo_epi32(mhi, _mm256_loadu_si256(kb.add(8) as *const __m256i)),
             ));
+            let dx = *x.kd.add(c * n_in / QK_K + sb);
+            acc[c] = (si as f32).mul_add(d * dx, acc[c]);
+            acc[c] = (-(sm as f32)).mul_add(dmin * dx, acc[c]);
+        }
+    }
+    acc
+}
+
+/// [`q4k_k`] with AVX-512 VNNI. Each register holds two consecutive sub-blocks of 32
+/// weights. `maddubs` adds pairs of products, then `dpwssd` scales and accumulates them.
+/// These sums fit i32 even for Q5_K (256 * 31 * 127 * 63 * 31). The only floating-point
+/// operations are still the two scaled products per super-block, in the same order.
+#[inline(always)]
+unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
+    let tsz = if FIVE { 176 } else { 144 };
+    let m4 = _mm512_set1_epi8(0x0f);
+    let mut acc = [0f32; TC];
+    for sb in 0..n_in / QK_K {
+        let b = row.add(sb * tsz);
+        let (d, dmin, sc, mn) = k_factors(b);
+        let sc = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(sc as i64));
+        let mn = _mm_cvtsi64_si128(mn as i64);
+        let mins = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(mn, mn));
+        // Low nibbles in the first half, high in the second. Each Q5_K high-bit byte
+        // contributes bit 2j to the first half and bit 2j+1 to the second.
+        let qs = b.add(if FIVE { 48 } else { 16 });
+        let mut w = [_mm512_setzero_si512(); 4];
+        let hb = if FIVE {
+            _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(16).cast()))
+        } else {
+            _mm512_setzero_si512()
+        };
+        for j in 0..4 {
+            let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(qs.add(32 * j).cast()));
+            w[j] = _mm512_and_si512(_mm512_mask_srli_epi16::<4>(v, 0xffff0000, v), m4);
+            if FIVE {
+                let bit = _mm512_mask_blend_epi8(
+                    0xffff_ffff_0000_0000,
+                    _mm512_set1_epi8((1u8 << (2 * j)) as i8),
+                    _mm512_set1_epi8((2u8 << (2 * j)) as i8),
+                );
+                w[j] = _mm512_mask_add_epi8(w[j], _mm512_test_epi8_mask(hb, bit), w[j], _mm512_set1_epi8(16));
+            }
+        }
+        for c in 0..TC {
+            let xq = x.kq.add(c * n_in + sb * QK_K);
+            let ks = x.ks.add(c * n_in / 32 + sb * 8);
+            let f = _mm512_castsi256_si512(_mm256_mullo_epi32(sc, _mm256_loadu_si256(ks.cast())));
+            let mut s = _mm512_setzero_si512();
+            for k in 0..4 {
+                // Factor i is in half-word 2i. Each factor fits i16 (at most 63 * 31).
+                let idx = _mm512_mask_blend_epi16(
+                    0xffff_0000,
+                    _mm512_set1_epi16((4 * k) as i16),
+                    _mm512_set1_epi16((4 * k + 2) as i16),
+                );
+                let p = _mm512_maddubs_epi16(w[k], _mm512_loadu_si512(xq.add(64 * k).cast()));
+                s = _mm512_dpwssd_epi32(s, p, _mm512_permutexvar_epi16(idx, f));
+            }
+            let si = _mm512_reduce_add_epi32(s);
+            let kb = x.kbs.add(c * n_in / 16 + sb * 16);
+            let sm = _mm512_reduce_add_epi32(_mm512_mullo_epi32(mins, _mm512_loadu_si512(kb.cast())));
             let dx = *x.kd.add(c * n_in / QK_K + sb);
             acc[c] = (si as f32).mul_add(d * dx, acc[c]);
             acc[c] = (-(sm as f32)).mul_add(dmin * dx, acc[c]);
@@ -1309,6 +1390,46 @@ mod tests {
                 )*};
             }
             go!(1, 2, 3, 4, 5, 6, 7, 8);
+        }
+    }
+
+    /// Use the same Q8K activations in both kernels. Include the extremes of each
+    /// weight field, activation blocks at full scale and a nonzero first row.
+    #[test]
+    fn wide_k_rows_match_avx2_bit_for_bit() {
+        if !crate::kernels::i8gemm::cpu_has_vnni512() {
+            return;
+        }
+        let mut seed = 72;
+        for kind in [GgmlType::Q4_K, GgmlType::Q5_K] {
+            for n in [512, 3 * QK_K, 2048] {
+                let mut raw = random_blocks(kind, 13 * n / QK_K, &mut seed);
+                let ext = blocks(kind, &mut seed);
+                raw[..ext.len()].copy_from_slice(&ext);
+                let m = GgufMatrix::from_bytes(kind, &raw, 13, n).unwrap();
+                let input: Vec<f32> = (0..9 * n)
+                    .map(|i| match (i / QK_K) % 5 {
+                        0 => 1.0,
+                        1 => -1.0,
+                        2 => 0.0,
+                        _ => (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0,
+                    })
+                    .collect();
+                let xa = crate::quant::quantize_act_with(&input, 9, n, false, true);
+                let act = Act::new(&xa, 1);
+                // SAFETY: the feature checks above cover both kernels. Eight activation
+                // rows remain and the outputs each hold 8 rows of 13 values.
+                unsafe {
+                    let mut want = [0f32; 8 * 13];
+                    let mut got = want;
+                    for c in 0..8 {
+                        rows_k_inner::<1, false>(&m, &act.at(c), want.as_mut_ptr().add(c * 13), 13, 0, 13);
+                    }
+                    rows_k_wide::<3>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
+                    rows_k_wide::<5>(&m, &act.at(3), got.as_mut_ptr().add(3 * 13), 13, 0, 13);
+                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n}");
+                }
+            }
         }
     }
 
