@@ -1846,7 +1846,7 @@ fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRes
     if !c.thinking.is_empty() {
         content.push(json!({ "type": "thinking", "thinking": c.thinking, "signature": api.signer.sign(&c.thinking) }));
     }
-    if !c.text.is_empty() || c.tool_calls.is_empty() {
+    if text_block(&c.text, &c.thinking, c.tool_calls.len()) {
         content.push(json!({ "type": "text", "text": c.text }));
     }
     for t in &c.tool_calls {
@@ -1872,6 +1872,15 @@ fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRes
         (body["prompt_token_ids"], body["token_ids"]) = (json!(prompt), json!(reply));
     }
     Ok(Output::Full(ApiResponse::json(200, &body)))
+}
+
+/// Whether an unstreamed `/v1/messages` reply has a `text` block: its text when there is some,
+/// and an empty one only for a reply with nothing else (as before). Until December 2026 a
+/// reply cut inside its reasoning (`max_tokens`) had an empty `text` block after its
+/// `thinking` block, which the streamed form of the same reply does not have and which a
+/// client cannot send back (an empty text block is refused by Anthropic's API).
+fn text_block(text: &str, thinking: &str, tool_calls: usize) -> bool {
+    !text.is_empty() || (tool_calls == 0 && thinking.is_empty())
 }
 
 fn event(sink: Sink, name: &str, v: &Value) -> bool {
@@ -3106,6 +3115,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sys["messages"][0], json!({"role": "system", "content": "x"}));
+    }
+
+    /// [`text_block`].
+    #[test]
+    fn a_reply_cut_in_its_reasoning_has_no_empty_text_block() {
+        assert!(text_block("Paris.", "", 0));
+        assert!(text_block("Paris.", "The capital.", 0));
+        assert!(text_block("Let me look.", "", 1));
+        assert!(!text_block("", "The user asks", 0), "an empty text block after the thinking block");
+        assert!(!text_block("", "", 1));
+        assert!(!text_block("", "I call the tool.", 1));
+        assert!(text_block("", "", 0), "a reply with nothing keeps its empty text block");
     }
 
     /// Requests for Nemotron-Labs Cascade 3 through both APIs render as its chat template does:
