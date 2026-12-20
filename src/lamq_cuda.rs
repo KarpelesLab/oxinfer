@@ -1555,7 +1555,7 @@ fn lower(
 
 /// Reads cold experts `need` (cache slot, expert, bytes) of layer `layer` into their slots: in
 /// rounds of what the page-locked staging holds, each read in pieces over all threads, then
-/// copied up. On a failed read the round's slots are emptied.
+/// copied up. On failure the caller releases all reserved slots.
 fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need: &[(usize, usize, usize)], c: &mut ColdCache) -> bool {
     let (stage, slot) = (c.stage as usize, c.slot);
     let per = c.stage_bytes / slot.max(1);
@@ -2296,6 +2296,9 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
     let mut ys = vec![0f32; t * h];
     if unsafe { cu.cuMemcpyDtoH_v2(ys.as_mut_ptr() as *mut c_void, at(yo), 4 * t * h) } != 0 {
         return false;
+    }
+    if let Some(c) = cache.as_mut() {
+        c.slots.finish_prompt(lx.layer, core.layers.len(), &by);
     }
     for (o, v) in y[..t * h].iter_mut().zip(&ys) {
         *o += *v;

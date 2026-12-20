@@ -3700,6 +3700,9 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
     }
     // The sums added to y (the shared expert's output already there).
     let ys = unsafe { std::slice::from_raw_parts(base.add(yo) as *const f32, t * h) };
+    if let Some(c) = cache.as_mut() {
+        c.slots.finish_prompt(lx.layer, core.layers.len(), &by);
+    }
     for (o, v) in y[..t * h].iter_mut().zip(ys) {
         *o += *v;
     }

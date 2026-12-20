@@ -10,7 +10,7 @@ pub(crate) struct ExpertSlots {
     map: HashMap<Key, usize>,
     clock: u64,
     stamp: Vec<u64>,
-    /// Oldest first, then lowest slot number. Free slots have stamp zero.
+    /// Free slots (0), prompt scratch space (1), then LRU. Break ties by slot.
     by_use: BTreeSet<(u64, usize)>,
 }
 
@@ -19,7 +19,7 @@ impl ExpertSlots {
         Self {
             owner: vec![None; n],
             map: HashMap::with_capacity(n),
-            clock: 0,
+            clock: 1,
             stamp: vec![0; n],
             by_use: (0..n).map(|s| (0, s)).collect(),
         }
@@ -70,6 +70,34 @@ impl ExpertSlots {
         Some((s, true))
     }
 
+    /// A prompt chunk can visit almost every cold expert, layer by layer.
+    /// Plain LRU then evicts the next chunk's hits just before they are needed.
+    /// Keep each layer's busiest experts at normal priority. Reuse the other
+    /// slots first, leaving room for up to a layer (at most half the cache).
+    /// Nothing is pinned. A decode hit restores normal LRU priority.
+    pub(crate) fn finish_prompt(&mut self, layer: usize, layers: usize, by: &[Vec<(u32, f32)>]) {
+        let scratch = by.len().min(self.len() / 2);
+        let keep = (self.len() - scratch) / layers;
+        if keep == 0 || keep >= by.len() {
+            return;
+        }
+        let mut used: Vec<_> = by
+            .iter()
+            .enumerate()
+            .filter(|(_, rows)| !rows.is_empty())
+            .filter_map(|(e, rows)| {
+                let &s = self.map.get(&(layer as u32, e as u32))?;
+                Some((std::cmp::Reverse(rows.len()), e, s))
+            })
+            .collect();
+        if used.len() > keep {
+            used.select_nth_unstable(keep);
+            for &(_, _, s) in &used[keep..] {
+                self.mark(s, 1);
+            }
+        }
+    }
+
     /// Failed reads or copies must never become cache hits.
     pub(crate) fn discard(&mut self, need: &[(usize, usize, usize)]) {
         for &(s, _, _) in need {
@@ -104,6 +132,36 @@ mod tests {
         // Once the previous pass finishes, its slot is the only victim.
         assert_eq!(c.claim((0, 3), false), Some((3, true)));
         assert_eq!(c.claim((1, 0), false), None);
+    }
+
+    #[test]
+    fn prompts_keep_the_busiest_experts_across_layers() {
+        let mut c = ExpertSlots::new(12);
+        let by = [1, 1, 3, 1, 4, 1].map(|n| vec![(0, 1.0); n]);
+        for layer in 0..3 {
+            c.advance();
+            for e in 0..6 {
+                c.claim((layer, e), false).unwrap();
+            }
+            c.finish_prompt(layer as usize, 3, &by);
+        }
+        // Twelve slots leave six for scratch and two per layer for reuse.
+        for layer in 0..3 {
+            c.advance();
+            c.protect(layer, 0..6);
+            for e in 0..6 {
+                let (_, read) = c.claim((layer as u32, e), false).unwrap();
+                if e == 2 || e == 4 {
+                    assert!(!read);
+                }
+            }
+            c.finish_prompt(layer, 3, &by);
+        }
+        // Normal decode can still take the whole cache.
+        c.advance();
+        for e in 0..12 {
+            assert!(c.claim((4, e), false).unwrap().1);
+        }
     }
 
     #[test]
