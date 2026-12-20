@@ -13305,7 +13305,7 @@ mod tests {
     /// Multi-token matvec times against the one-token kernel's, by format, shape and token count,
     /// over a ring of copies of the matrix larger than the caches, one dispatch after the other
     /// (`cargo test --release --lib decode_mvk_bench -- --ignored --nocapture`;
-    /// `OXINFER_MVK_FMTS=Q4_K,q4a,..` (`q4a`: oxinfer Q4 with MLX affine offsets),
+    /// `OXINFER_MVK_FMTS=Q4_K,NVFP4,q4a,..` (`q4a`: oxinfer Q4 with MLX affine offsets),
     /// `OXINFER_MVK_SHAPES=4096x4096,..`, `OXINFER_MVK_T=1,2,4,8`, `OXINFER_MVK_KS=n`; with
     /// `OXINFER_MVK_ALL=1` every variant, see `vars`).
     #[test]
@@ -13346,6 +13346,7 @@ mod tests {
                 "q8" => (MvFmt::Q8, 0),
                 "q4" => (MvFmt::Q4, 0),
                 "q4a" => (MvFmt::Q4, 2),
+                "NVFP4" => (MvFmt::Gguf(GgmlType::NVFP4), 0),
                 k => (MvFmt::Gguf(GGUF_GPU_TYPES.iter().copied().find(|t| t.name() == k).unwrap()), 0),
             };
             for &(n_out, n_in) in &shapes {
