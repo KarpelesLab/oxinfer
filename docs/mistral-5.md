@@ -645,21 +645,16 @@ past 65,536:
   A single query had smaller gains. At 131,072 positions the median of 31 runs went
   from 0.83 to 0.84 ms for four heads and from 1.14 to 0.88 ms for eight. The
   measurements cover only the indexer.
-- **The scores on the device were tried and are not the default.** A CUDA kernel computes
-  the indexers' scores with the host's bits (`Backend::index_scores`: the eight partial
-  sums of `kernels::dot` in the same order, products and sums not fused; four scores of
-  every call are compared with the host's, and a difference sends the scoring back to the
-  host for good and says so). With it the 65,536-token prompt was read at 78.2 tok/s
-  against 81.0 and 81.7 without, the attention blocks at 7.1 ms a token against 6.6: this
-  kernel is no faster than the host's 20 cores, and where its time goes was not profiled.
-  All three runs give the same bytes (every logit of the
-  prompt's end and of 16 steps, and the 16,384 chosen positions). It is a switch,
-  `OXINFER_MISTRAL5_DEVICE_INDEX=1`
-  (`cuda::tests::index_scores_are_the_hosts_bits`, `tests/cuda_mistral5.rs`). The highest
-  positions are now picked by one pass over the scores after finding the 2048th highest
-  (`mistral5::tests::top_positions_is_the_definition`), with no difference in the rates
-  above. So the cost that grows with the context is still there: it is the host's
-  arithmetic over every key, in an order that must not change for the bits to stay.
+- **CUDA indexer scoring** is available with `OXINFER_MISTRAL5_DEVICE_INDEX=1` on a
+  GPU that can read the host's pages directly. The CPU is still the default. On Nano's
+  65,536-token prompt the first CUDA kernel gave 78.2 tok/s against 81.0 and 81.7 with
+  CPU scoring, with identical logits and chosen positions. At a key width of 128, every
+  thread in a warp read the same shared-memory bank. The kernel now spreads those reads
+  over all 32 banks and schedules adjacent blocks to reuse the same keys. It keeps the
+  CPU's eight partial sums, with separate rounding of each product and addition. The
+  host checks scores in the first and last rows of each call. Any difference sends the
+  indexer back to the CPU (`cuda::tests::index_scores_are_the_hosts_bits` checks every
+  score in several shapes, including a partial block and eight heads).
 - **A session after a long prompt** through the server (`serve --parallel 2`, a document of
   15,575 tokens as the system prompt and one question after another): the first request's
   first token after 163.7 and 165.8 s (two runs, 94 to 95 tok/s), the next two and the first question asked again
@@ -669,6 +664,34 @@ past 65,536:
 - **Not run:** past 131,072 tokens. At the rates above a prompt of 262,144 tokens is more
   than an hour of reading on this machine (the last eighth of 131,072 was read at 59 tok/s)
   and 5.2 GB of session, and the full 1,048,576 was not attempted.
+
+### Timing the indexer separately
+
+Run `cargo test --profile ci --lib mistral5::tests::index_select_bench -- --ignored --nocapture`
+for the CPU. Set `OXINFER_MISTRAL5_DEVICE_INDEX=1` on a DGX Spark to time CUDA as well
+and compare every chosen position. Each measurement includes the host's selection of
+the 2,048 highest scores. The benchmark generates 128-wide keys and queries and measures
+one row or a 512-row chunk ending at the indicated context length.
+
+The table shows median times in milliseconds for 512 rows over five runs on a DGX Spark
+(GB10, 20 CPU threads). To isolate the CUDA change, all runs in this section use the CPU
+code from `f267d289`, before the paired-head and tie-counting changes above.
+
+| Heads | Context length | CPU | Original CUDA | Revised CUDA |
+|---|---:|---:|---:|---:|
+| 4 | 16,384 | 25.8 | 50.6 | 20.3 |
+| 4 | 65,536 | 104.0 | 173.6 | 34.2 |
+| 4 | 131,072 | 200.4 | 329.4 | 52.9 |
+| 8 | 16,384 | 51.2 | 88.1 | 19.8 |
+| 8 | 65,536 | 201.9 | 323.6 | 46.9 |
+| 8 | 131,072 | 392.9 | 630.3 | 80.5 |
+
+A tiny generated checkpoint with four 128-wide indexer heads and `topk=2048` read a
+65,536-token prompt in 512-token chunks in 5.29 to 5.44 seconds with CUDA scoring and
+15.02 to 15.28 seconds with CPU scoring (three runs each). All 4,194,304 prompt hidden
+values, the logits of 16 steps and 280 recorded sets of positions matched byte for byte.
+This checkpoint spends much more of its time in the indexer than Nano. The new kernel
+has yet to be timed on the released weights.
 
 ## On a Mac (Metal)
 
