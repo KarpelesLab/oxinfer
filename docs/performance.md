@@ -4955,7 +4955,34 @@ Where oxinfer is still behind on this machine: **long contexts** (0.69-0.70x of 
 takes 5.4 ms a token where its 134 MB of half rows would take 1.8 ms at 75 GB/s); **short prompts**
 (under about a hundred tokens, as in the section above); **Q6_K and Q3_K** decode on few threads
 (per 32: their per-256 kernels were no faster on aarch64 either). (Long-context attention since:
-[the next section](#x86-64-cpu-long-context-decode-attention-december-2026).)
+[the attention measurements](#x86-64-cpu-long-context-decode-attention-december-2026).)
+
+#### Q6_K decoding on x86-64 (December 21)
+
+Two Q4_K_M GGUFs use Q6_K for the output head and some other projections.
+In a one-thread profile those matrices took 69% of OmniCoder-9B's decode time
+and 48% of Qwopus-GLM-18B-Healed's. On AVX-512 BW and VNNI the decoder now
+multiplies 64 unsigned six-bit weights at a time with `vpdpbusd`. For each group
+of 16 weights, it restores the signed dot product by subtracting 32 times
+the sum of the quantized activations. The scales and floating-point sums
+keep their order.
+`wide_q6_rows_match_portable_bit_for_bit` checks one to three activation rows.
+
+Median decode tokens/s before and after, on a shared Threadripper 9970X
+running Linux. The changes at 32 threads were within run-to-run variation.
+
+| Q4_K_M checkpoint | 1 thread | 8 threads | 16 threads | 32 threads |
+|---|---:|---:|---:|---:|
+| OmniCoder-9B | 2.02 → 3.97 | 7.11 → 8.59 | 8.74 → 9.57 | 9.30 → 9.49 |
+| Qwopus-GLM-18B-Healed | 1.54 → 2.29 | 4.58 → 4.93 | 4.81 → 4.92 | 5.14 → 5.19 |
+
+A local `ci` build from `65894ce3` switched only the Q6_K rows between AVX2
+and VNNI, reversing the order each pair. After a 21-token prompt and one
+warmup pass, each pass started from a copy of the prompt state and timed
+`QwenModel::forward` and greedy token selection on physical cores. Each model
+ran eight pairs of eight steps per thread count, except on one thread,
+where it ran six pairs of four steps. All 248,320 logits at every step
+matched the warmup bit for bit.
 
 #### x86-64 CPU long-context decode attention (December 2026)
 
