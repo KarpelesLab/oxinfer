@@ -623,6 +623,36 @@ fn direction(v: &Value) -> Direction {
     }
 }
 
+/// A checkpoint's BPE tables alongside its tokenizer settings. Keep the large
+/// tables out of JSON unless a caller explicitly requests a tokenizer.json.
+pub(crate) struct BpeSpec<'a> {
+    pub settings: Value,
+    pub vocab: HashMap<String, u32>,
+    pub merges: BpeMerges<'a>,
+}
+
+pub(crate) enum BpeMerges<'a> {
+    Text(Vec<&'a str>),
+    Pairs(Vec<(&'a str, &'a str)>),
+}
+
+impl BpeSpec<'_> {
+    pub fn into_json(mut self) -> Value {
+        let model = &mut self.settings["model"];
+        model["vocab"] = serde_json::json!(self.vocab);
+        model["merges"] = match self.merges {
+            BpeMerges::Text(m) => serde_json::json!(m),
+            BpeMerges::Pairs(m) => serde_json::json!(m),
+        };
+        self.settings
+    }
+
+    pub fn build(self) -> Result<Tokenizer> {
+        let f: FileJson = serde_json::from_value(self.settings).context("tokenizer.json")?;
+        Tokenizer::from_parts(f, |m| Model::from_bpe(m, self.vocab, self.merges))
+    }
+}
+
 impl Tokenizer {
     /// Loads a `tokenizer.json` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
@@ -633,8 +663,12 @@ impl Tokenizer {
     /// Parses the contents of a `tokenizer.json`.
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Tokenizer> {
         let f: FileJson = serde_json::from_slice(bytes.as_ref()).context("tokenizer.json")?;
+        Self::from_parts(f, Model::from_json)
+    }
+
+    fn from_parts(f: FileJson, make_model: impl FnOnce(ModelJson) -> Result<Model>) -> Result<Tokenizer> {
+        let model = make_model(f.model)?;
         let some = |v: Option<Value>| v.filter(|v| !v.is_null());
-        let model = Model::from_json(f.model)?;
         let normalizer = some(f.normalizer).map(|v| Normalizer::from_json(&v)).transpose()?;
         let pre_tokenizer = some(f.pre_tokenizer).map(|v| PreTokenizer::from_json(&v)).transpose()?;
         let post_processor = some(f.post_processor).map(|v| PostProcessor::from_json(&v)).transpose()?;

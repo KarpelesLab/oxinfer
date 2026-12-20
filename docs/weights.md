@@ -281,6 +281,29 @@ On HauhauCS's Qwen3.8-27B Q4_K_P the next-token distribution matches llama.cpp o
 (same top 10, log-probabilities within 0.03, mean 0.013). F32/BF16 GGUFs from llama.cpp's
 converter match transformers to 5e-5. `--save-quantized` does not take GGUF input.
 
+### Building the tokenizer from GGUF metadata
+
+The loader now builds the BPE vocabulary and merge table directly from the
+header. It only creates a full `tokenizer.json` when asked for an export.
+The test `gguf::tests::direct_tokenizer_matches_export` checks the direct
+path against the exported JSON, including merge order, special tokens,
+byte fallback and invalid merges.
+
+These are median times over eight runs per build in fresh processes on a shared
+Threadripper 9970X, alternating build order (`ci` profile, no default features).
+The Qwen4 measurement starts after reading the header. The two model loads
+use `Engine::load` with memory mapping on the CPU, with the files already in
+the OS cache and drafting and prompt caching off. They exclude generation.
+
+| Measurement | Before | Direct |
+|---|---:|---:|
+| Qwen4-35B-A3B UD-Q4_K_M tokenizer | 239 ms | 130 ms |
+| OmniCoder-9B Q4_K_M load | 316 ms | 224 ms |
+| Qwopus-GLM-18B-Healed Q4_K_M load | 338 ms | 232 ms |
+
+For the Qwen4 tokenizer the median peak resident size fell from 146 to 106 MiB.
+The input was the first GGUF part's header, including its real vocabulary.
+
 ### Tensors the loader does not read
 
 A GGUF tensor is read under the name its family's loader gives it. One without such a name used

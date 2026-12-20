@@ -43,6 +43,11 @@ impl<'de> Deserialize<'de> for VocabJson {
 /// A BPE merge: `"a b"` (legacy) or `["a", "b"]`.
 pub struct MergeJson(pub String, pub String);
 
+fn merge_pair(s: &str) -> Option<(&str, &str)> {
+    let (a, b) = s.split_once(' ')?;
+    (!b.contains(' ')).then_some((a, b))
+}
+
 impl<'de> Deserialize<'de> for MergeJson {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         struct V;
@@ -52,11 +57,9 @@ impl<'de> Deserialize<'de> for MergeJson {
                 f.write_str("a merge (\"a b\" or [\"a\", \"b\"])")
             }
             fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<MergeJson, E> {
-                let mut it = s.split(' ');
-                match (it.next(), it.next(), it.next()) {
-                    (Some(a), Some(b), None) => Ok(MergeJson(a.to_string(), b.to_string())),
-                    _ => Err(E::custom(format!("bad merge {s:?}"))),
-                }
+                merge_pair(s)
+                    .map(|(a, b)| MergeJson(a.to_string(), b.to_string()))
+                    .ok_or_else(|| E::custom(format!("bad merge {s:?}")))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> std::result::Result<MergeJson, A::Error> {
                 let a: String = s.next_element()?.ok_or_else(|| de::Error::custom("empty merge"))?;
@@ -108,8 +111,23 @@ pub enum Model {
     WordLevel(WordLevel),
 }
 
+impl ModelJson {
+    fn bpe_options(self) -> BpeOptions {
+        BpeOptions {
+            unk_token: self.unk_token,
+            prefix: self.continuing_subword_prefix.filter(|p| !p.is_empty()),
+            suffix: self.end_of_word_suffix.filter(|p| !p.is_empty()),
+            fuse_unk: self.fuse_unk.unwrap_or(false),
+            byte_fallback: self.byte_fallback.unwrap_or(false),
+            ignore_merges: self.ignore_merges.unwrap_or(false),
+            rank_by_id: self.rank_by_id.unwrap_or(false),
+            dropout: self.dropout.filter(|&p| p > 0.0),
+        }
+    }
+}
+
 impl Model {
-    pub fn from_json(m: ModelJson) -> Result<Model> {
+    pub fn from_json(mut m: ModelJson) -> Result<Model> {
         let ty = match m.ty.as_deref() {
             Some(t) => t.to_string(),
             None => match (&m.vocab, &m.merges) {
@@ -119,7 +137,7 @@ impl Model {
                 _ => "WordLevel".into(),
             },
         };
-        let vocab = m.vocab.ok_or_else(|| anyhow!("model without a vocabulary"))?;
+        let vocab = m.vocab.take().ok_or_else(|| anyhow!("model without a vocabulary"))?;
         let map = |v: VocabJson| -> Result<Vec<(String, u32)>> {
             match v {
                 VocabJson::Map(v) => Ok(v),
@@ -132,20 +150,14 @@ impl Model {
             bail!("BPE dropout {p} is not in [0, 1]");
         }
         Ok(match ty.as_str() {
-            "BPE" => Model::Bpe(Bpe::new(
-                map(vocab)?,
-                m.merges.unwrap_or_default(),
-                BpeOptions {
-                    unk_token: m.unk_token,
-                    prefix: m.continuing_subword_prefix.filter(|p| !p.is_empty()),
-                    suffix: m.end_of_word_suffix.filter(|p| !p.is_empty()),
-                    fuse_unk: m.fuse_unk.unwrap_or(false),
-                    byte_fallback: m.byte_fallback.unwrap_or(false),
-                    ignore_merges: m.ignore_merges.unwrap_or(false),
-                    rank_by_id: m.rank_by_id.unwrap_or(false),
-                    dropout: m.dropout.filter(|&p| p > 0.0),
-                },
-            )?),
+            "BPE" => {
+                let merges = m.merges.take().unwrap_or_default();
+                Model::Bpe(Bpe::new(
+                    Vocab::new(map(vocab)?),
+                    merges.into_iter().map(|MergeJson(a, b)| Ok((a, b))),
+                    m.bpe_options(),
+                )?)
+            }
             "Unigram" => match vocab {
                 VocabJson::List(v) => Model::Unigram(Unigram::new(v, m.unk_id, m.byte_fallback.unwrap_or(false))?),
                 VocabJson::Map(_) => bail!("Unigram model with a map vocabulary"),
@@ -162,6 +174,21 @@ impl Model {
             }),
             t => bail!("unsupported model {t}"),
         })
+    }
+
+    /// The tables come from the checkpoint. The settings are the same as in its JSON export.
+    pub(super) fn from_bpe(m: ModelJson, ids: HashMap<String, u32>, merges: super::BpeMerges<'_>) -> Result<Model> {
+        let tokens = ids.iter().map(|(s, &id)| (id, s.clone())).collect();
+        let vocab = Vocab { ids, tokens };
+        let opts = m.bpe_options();
+        Ok(Model::Bpe(match merges {
+            super::BpeMerges::Text(m) => Bpe::new(
+                vocab,
+                m.into_iter().map(|s| merge_pair(s).ok_or_else(|| anyhow!("bad merge {s:?}"))),
+                opts,
+            )?,
+            super::BpeMerges::Pairs(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
+        }))
     }
 
     /// Appends the ids of `word` (one pre-tokenized piece) to `out`.
@@ -290,14 +317,18 @@ pub struct Bpe {
 }
 
 impl Bpe {
-    fn new(vocab: Vec<(String, u32)>, merges: Vec<MergeJson>, o: BpeOptions) -> Result<Bpe> {
-        let vocab = Vocab::new(vocab);
+    fn new<S: AsRef<str>>(vocab: Vocab, merges: impl ExactSizeIterator<Item = Result<(S, S)>>, o: BpeOptions) -> Result<Bpe> {
         let plen = o.prefix.as_ref().map_or(0, String::len);
         let mut map = HashMap::with_capacity(merges.len());
-        for (rank, MergeJson(a, b)) in merges.into_iter().enumerate() {
-            let ia = vocab.id(&a).ok_or_else(|| anyhow!("merge token {a:?} is not in the vocabulary"))?;
-            let ib = vocab.id(&b).ok_or_else(|| anyhow!("merge token {b:?} is not in the vocabulary"))?;
-            let merged = format!("{a}{}", b.get(plen..).unwrap_or(""));
+        let mut merged = String::new();
+        for (rank, pair) in merges.enumerate() {
+            let (a, b) = pair?;
+            let (a, b) = (a.as_ref(), b.as_ref());
+            let ia = vocab.id(a).ok_or_else(|| anyhow!("merge token {a:?} is not in the vocabulary"))?;
+            let ib = vocab.id(b).ok_or_else(|| anyhow!("merge token {b:?} is not in the vocabulary"))?;
+            merged.clear();
+            merged.push_str(a);
+            merged.push_str(b.get(plen..).unwrap_or(""));
             let im = vocab
                 .id(&merged)
                 .ok_or_else(|| anyhow!("merged token {merged:?} is not in the vocabulary"))?;

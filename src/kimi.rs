@@ -1952,23 +1952,33 @@ pub(crate) fn bpe_json_with(
     pattern: &str,
     whole_words: bool,
 ) -> serde_json::Value {
+    let normal: Vec<_> = normal.iter().map(|(s, id)| (s.as_str(), *id)).collect();
+    ranked_bpe(&normal, added, pattern, whole_words).into_json()
+}
+
+pub(crate) fn ranked_bpe<'a>(
+    normal: &[(&'a str, u32)],
+    added: &[(String, u32, bool)],
+    pattern: &str,
+    whole_words: bool,
+) -> crate::tokenizer::BpeSpec<'a> {
     use serde_json::json;
-    let ids: std::collections::HashSet<&str> = normal.iter().map(|t| t.0.as_str()).collect();
+    let ids: std::collections::HashSet<&str> = normal.iter().map(|t| t.0).collect();
     let mut merges = Vec::new();
     for (s, _) in normal {
         for (i, _) in s.char_indices().skip(1) {
             let (a, b) = s.split_at(i);
             if ids.contains(a) && ids.contains(b) {
-                merges.push(json!([a, b]));
+                merges.push((a, b));
             }
         }
     }
     // (The special tokens are in the model's vocabulary too: an added token that is not would be
     // renumbered after it, which moves it when the ids have a gap.)
-    let vocab: serde_json::Map<String, serde_json::Value> = normal
+    let vocab = normal
         .iter()
-        .map(|(s, id)| (s.clone(), json!(id)))
-        .chain(added.iter().map(|(s, id, _)| (s.clone(), json!(id))))
+        .map(|&(s, id)| (s.to_string(), id))
+        .chain(added.iter().map(|(s, id, _)| (s.clone(), *id)))
         .collect();
     let added: Vec<serde_json::Value> = added
         .iter()
@@ -1977,7 +1987,7 @@ pub(crate) fn bpe_json_with(
         })
         .collect();
     let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-    json!({
+    let settings = json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
@@ -1992,9 +2002,14 @@ pub(crate) fn bpe_json_with(
         "model": {
             "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "",
             "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false, "ignore_merges": whole_words,
-            "rank_by_id": true, "vocab": vocab, "merges": merges,
+            "rank_by_id": true,
         },
-    })
+    });
+    crate::tokenizer::BpeSpec {
+        settings,
+        vocab,
+        merges: crate::tokenizer::BpeMerges::Pairs(merges),
+    }
 }
 
 /// The tokenizer of a Kimi checkpoint folder, which has no `tokenizer.json`: `tiktoken.model`

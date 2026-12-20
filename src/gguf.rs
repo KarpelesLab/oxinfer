@@ -20,6 +20,7 @@
 //! llama3 frequency scaling is not in the metadata: the converter stores the resulting divisor of
 //! each frequency as the `rope_freqs.weight` tensor (loaded as `rope_freqs`).
 
+use crate::tokenizer::{BpeMerges, BpeSpec};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -935,20 +936,24 @@ impl Header {
 
     /// A Hugging Face `tokenizer.json` equivalent to the GGUF vocabulary (byte-level BPE).
     pub fn tokenizer_json(&self) -> Result<Json> {
+        Ok(self.bpe_spec()?.into_json())
+    }
+
+    fn bpe_spec(&self) -> Result<BpeSpec<'_>> {
         let model = self.get("tokenizer.ggml.model").and_then(Value::as_str).unwrap_or("");
         if model == "gemma4" {
-            return self.gemma4_tokenizer_json();
+            return self.gemma4_bpe();
         }
         if model != "gpt2" {
             bail!("GGUF tokenizer model {model:?} is not supported (only byte-level BPE, \"gpt2\")");
         }
         let pre = self.get("tokenizer.ggml.pre").and_then(Value::as_str).unwrap_or("");
         if pre == "kimi-k2" {
-            return self.kimi_tokenizer_json();
+            return self.kimi_bpe();
         }
         // Mistral 5's tekken vocabulary is a tiktoken one too: its ids are the ranks.
         if matches!(self.arch(), "nemochonk" | "mistral5") {
-            return self.tekken_rank_tokenizer_json();
+            return self.tekken_rank_bpe();
         }
         // Llama 3 and Mistral's tekken (as their tokenizer.json): no normalizer, and a word found
         // whole in the vocabulary is one token whatever the merges say (`ignore_merges`).
@@ -1010,7 +1015,7 @@ impl Header {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        let mut vocab = serde_json::Map::new();
+        let mut vocab = std::collections::HashMap::with_capacity(tokens.len());
         let mut added = Vec::new();
         for (id, t) in tokens.iter().enumerate() {
             let s = t.as_str().context("non-string token")?;
@@ -1024,12 +1029,12 @@ impl Header {
                     // 0..3 (MiniCPM5: 0..21): the model vocabulary must hold them too, or the tokenizer renumbers
                     // the added tokens after it.
                     if tekken || deepseek || minicpm5 {
-                        vocab.insert(s.to_string(), json!(id));
+                        vocab.insert(s.to_string(), u32::try_from(id)?);
                     }
                 }
                 5 => {}
                 _ => {
-                    vocab.insert(s.to_string(), json!(id));
+                    vocab.insert(s.to_string(), u32::try_from(id)?);
                 }
             }
         }
@@ -1045,7 +1050,7 @@ impl Header {
         }
         pretok.push(split(regex));
         pretok.push(byte_level.clone());
-        Ok(json!({
+        let settings = json!({
             "version": "1.0",
             "truncation": null,
             "padding": null,
@@ -1057,9 +1062,13 @@ impl Header {
             "model": {
                 "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "",
                 "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false, "ignore_merges": whole_words,
-                "vocab": vocab, "merges": merges,
             },
-        }))
+        });
+        Ok(BpeSpec {
+            settings,
+            vocab,
+            merges: BpeMerges::Text(merges),
+        })
     }
 
     /// Mistral 5 (`tekken-num3` of a `nemochonk` or `mistral5` file): the tekken vocabulary as
@@ -1067,7 +1076,7 @@ impl Header {
     /// [`crate::mistral5::tekken_json`] builds it from `tekken.json` (the file's own merge list
     /// is an approximation of them and is not used). A control token is special; a user-defined
     /// one (`[THINK]`, `[/THINK]`) is kept in decoded text.
-    fn tekken_rank_tokenizer_json(&self) -> Result<Json> {
+    fn tekken_rank_bpe(&self) -> Result<BpeSpec<'_>> {
         let tokens = self
             .get("tokenizer.ggml.tokens")
             .and_then(Value::as_array)
@@ -1082,10 +1091,10 @@ impl Header {
                 // mark every special token as one.)
                 ty @ (3 | 4) => added.push((s.to_string(), id as u32, ty == 3 && !matches!(s, "[THINK]" | "[/THINK]"))),
                 5 => {}
-                _ => normal.push((s.to_string(), id as u32)),
+                _ => normal.push((s, id as u32)),
             }
         }
-        Ok(crate::kimi::bpe_json_with(
+        Ok(crate::kimi::ranked_bpe(
             &normal,
             &added,
             crate::mistral5::tiny::TEKKEN_PATTERN,
@@ -1095,7 +1104,7 @@ impl Header {
 
     /// Kimi K2 / K3 (`kimi-k2`): the tiktoken vocabulary as byte-level BPE whose merges follow
     /// tiktoken's ranks (the file's own merge list is an approximation of them and is not used).
-    fn kimi_tokenizer_json(&self) -> Result<Json> {
+    fn kimi_bpe(&self) -> Result<BpeSpec<'_>> {
         let tokens = self
             .get("tokenizer.ggml.tokens")
             .and_then(Value::as_array)
@@ -1108,40 +1117,37 @@ impl Header {
             match types.and_then(|ty| ty.get(id)).and_then(Value::as_u64).unwrap_or(1) {
                 3 | 4 => added.push((s.to_string(), id as u32, true)),
                 5 => {}
-                _ => normal.push((s.to_string(), id as u32)),
+                _ => normal.push((s, id as u32)),
             }
         }
-        Ok(crate::kimi::bpe_json(&normal, &added))
+        Ok(crate::kimi::ranked_bpe(&normal, &added, crate::kimi::PRETOKENIZER, false))
     }
 
     /// Gemma 4's `tokenizer.json`: SentencePiece-style BPE over `▁`-for-space text with byte
     /// fallback, rebuilt from the GGUF vocabulary and merges (control and user-defined tokens are
     /// the added tokens).
-    fn gemma4_tokenizer_json(&self) -> Result<Json> {
+    fn gemma4_bpe(&self) -> Result<BpeSpec<'_>> {
         let tokens = self
             .get("tokenizer.ggml.tokens")
             .and_then(Value::as_array)
             .context("GGUF has no tokenizer.ggml.tokens")?;
         let types = self.get("tokenizer.ggml.token_type").and_then(Value::as_array);
-        let mut vocab = serde_json::Map::new();
+        let mut vocab = std::collections::HashMap::with_capacity(tokens.len());
         let mut added = Vec::new();
         for (id, t) in tokens.iter().enumerate() {
             let s = t.as_str().context("non-string token")?;
             if let Some(3 | 4) = types.and_then(|ty| ty.get(id)).and_then(Value::as_u64) {
                 added.push(json!({"id": id, "content": s, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}));
             }
-            vocab.insert(s.to_string(), json!(id));
+            vocab.insert(s.to_string(), u32::try_from(id)?);
         }
-        let merges: Vec<Json> = self
+        let merges = self
             .get("tokenizer.ggml.merges")
             .and_then(Value::as_array)
             .context("GGUF has no tokenizer.ggml.merges")?
             .iter()
             .filter_map(Value::as_str)
-            .map(|m| {
-                let (a, b) = m.split_once(' ').unwrap_or((m, ""));
-                json!([a, b])
-            })
+            .map(|m| m.split_once(' ').unwrap_or((m, "")))
             .collect();
         let unk = self
             .get("tokenizer.ggml.unknown_token_id")
@@ -1149,7 +1155,7 @@ impl Header {
             .and_then(|i| tokens.get(i as usize))
             .and_then(Value::as_str)
             .unwrap_or("<unk>");
-        Ok(json!({
+        let settings = json!({
             "version": "1.0",
             "truncation": null,
             "padding": null,
@@ -1165,14 +1171,17 @@ impl Header {
             "model": {
                 "type": "BPE", "dropout": null, "unk_token": unk, "continuing_subword_prefix": null,
                 "end_of_word_suffix": null, "fuse_unk": true, "byte_fallback": true, "ignore_merges": false,
-                "vocab": vocab, "merges": merges,
             },
-        }))
+        });
+        Ok(BpeSpec {
+            settings,
+            vocab,
+            merges: BpeMerges::Pairs(merges),
+        })
     }
 
     pub fn tokenizer(&self) -> Result<crate::tokenizer::Tokenizer> {
-        let j = serde_json::to_vec(&self.tokenizer_json()?)?;
-        crate::tokenizer::Tokenizer::from_bytes(j).map_err(|e| anyhow::anyhow!("GGUF tokenizer: {e}"))
+        self.bpe_spec()?.build().map_err(|e| anyhow::anyhow!("GGUF tokenizer: {e}"))
     }
 }
 
@@ -1912,6 +1921,63 @@ pub fn scalar_metadata(h: &Header) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Loading directly uses the same token numbers, merge priority, added tokens and
+    /// fallbacks as loading a tokenizer.json exported from this header.
+    #[test]
+    fn direct_tokenizer_matches_export() {
+        let words = ["a", "b", "c", "ab", "bc", "<s>", "[THINK]", "<0x78>"];
+        let strings = |words: &[&str]| Value::Array(words.iter().map(|s| Value::Str(s.to_string())).collect());
+        for (arch, model, pre) in [
+            ("qwen4exp", "gpt2", "qwen4"),
+            ("nemochonk", "gpt2", "tekken-num3"),
+            ("kimi", "gpt2", "kimi-k2"),
+            ("gemma4", "gemma4", ""),
+            ("minicpm5", "gpt2", "minicpm5"),
+        ] {
+            let mut h = Header::default();
+            for (k, v) in [
+                ("general.architecture", arch),
+                ("tokenizer.ggml.model", model),
+                ("tokenizer.ggml.pre", pre),
+            ] {
+                h.meta.insert(k.to_string(), Value::Str(v.to_string()));
+            }
+            h.meta.insert("tokenizer.ggml.tokens".into(), strings(&words));
+            h.meta.insert(
+                "tokenizer.ggml.token_type".into(),
+                Value::Array([1, 1, 1, 1, 1, 3, 4, 6].into_iter().map(Value::U).collect()),
+            );
+            // The GGUF ranks bc first, tiktoken ranks ab first by id.
+            h.meta.insert("tokenizer.ggml.merges".into(), strings(&["b c", "a b"]));
+            let direct = h.tokenizer().unwrap();
+            let export = h.tokenizer_json().unwrap();
+            let json = crate::tokenizer::from_value(&export).unwrap();
+            assert_eq!(direct.get_vocab(true), json.get_vocab(true));
+            let ranked = matches!(arch, "nemochonk" | "kimi");
+            assert_eq!(
+                direct.encode("abc", false).unwrap().get_ids(),
+                if ranked { &[3, 2] } else { &[0, 4] }
+            );
+            for text in ["abc", "ab<s>bc[THINK]a", "aabcabc"] {
+                let a = direct.encode(text, false).unwrap();
+                assert_eq!(a.get_ids(), json.encode(text, false).unwrap().get_ids(), "{arch}: {text}");
+                for skip in [true, false] {
+                    assert_eq!(direct.decode(a.get_ids(), skip).unwrap(), json.decode(a.get_ids(), skip).unwrap());
+                }
+            }
+            if arch == "gemma4" {
+                assert_eq!(direct.encode("x", false).unwrap().get_ids(), &[7]);
+            }
+            if arch == "qwen4exp" {
+                for bad in ["a b c", "ab", "a z", "a c"] {
+                    h.meta.insert("tokenizer.ggml.merges".into(), strings(&[bad]));
+                    assert!(h.tokenizer().is_err(), "{bad}");
+                    assert!(crate::tokenizer::from_value(&h.tokenizer_json().unwrap()).is_err(), "{bad}");
+                }
+            }
+        }
+    }
 
     /// A folder's model leaves out the files that go with one, and a folder of nothing but a
     /// multi-token prediction head (`--mtp-from DIR`) is that head.
