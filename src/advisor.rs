@@ -280,6 +280,10 @@ pub struct Model {
     /// Memory the model keeps, in GB, where it is less than the download (0: the download): a
     /// LookAtMyQuant split reads its cold experts and n-gram table from storage as needed.
     pub memory_gb: f64,
+    /// Bytes read per decoded token under `--quant q4`, in GB, where they are not `token_gb`
+    /// times the 4-bit ratio (0: they are): a family that keeps some of its matrices in q8
+    /// there (Nemotron-H: all but the routed experts).
+    pub q4_token_gb: f64,
 }
 
 impl Model {
@@ -296,7 +300,13 @@ impl Model {
             moe: false,
             note: "",
             memory_gb: 0.0,
+            q4_token_gb: 0.0,
         }
+    }
+    /// Bytes per token under `--quant q4` (see [`Model::q4_token_gb`]).
+    const fn q4_reads(mut self, gb: f64) -> Model {
+        self.q4_token_gb = gb;
+        self
     }
     /// Keeps `gb` in memory rather than the whole download (see [`Model::memory_gb`]).
     const fn memory(mut self, gb: f64) -> Model {
@@ -479,11 +489,14 @@ pub const CATALOG: &[Model] = &[
         .note("no MTP, no speculative decoding (Mamba-2 state)"),
     Model::new("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", Kind::Chat, 31.6, 65.8, AGENT)
         .speed(6.44, 52)
+        .q4_reads(2.85)
         .moe()
         .note("not run in this layout (its GGUF and the Transcribe fine-tune were); bytes per token from the parameter count"),
     // Nemotron-Labs Cascade 3: the bf16 release and the Q4_K_M GGUF ran (docs/nemotron.md).
+    // (`--quant q4`: the routed experts in 4 bits, the other matrices in 8: 2.85 GB a token.)
     Model::new("nvidia/Nemotron-Labs-Cascade-3-30B-A3B", Kind::Chat, 31.6, 63.2, AGENT)
         .speed(6.44, 52)
+        .q4_reads(2.85)
         .moe()
         .note("thinking kept across turns by its template; no MTP, no speculative decoding (Mamba-2 state)"),
     Model::new("Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M", Kind::Chat, 31.6, 24.5, AGENT)
@@ -1937,7 +1950,11 @@ fn variants_of(m: &Model) -> Vec<(String, Format, &'static str, f64, f64)> {
                     Format::Q4,
                     "--quant q4",
                     memory(Q4_OF_BF16),
-                    m.token_gb * Q4_OF_BF16,
+                    if m.q4_token_gb > 0.0 {
+                        m.q4_token_gb
+                    } else {
+                        m.token_gb * Q4_OF_BF16
+                    },
                 ),
             ]
         }
@@ -3110,6 +3127,16 @@ mod tests {
         rows.iter().find(|r| r.model.repo == repo).unwrap()
     }
 
+    /// Nemotron-H under `--quant q4` keeps all but its routed experts in q8: the catalog has
+    /// its bytes per token as loaded, not the bf16 ones times the 4-bit ratio.
+    #[test]
+    fn nemotron_q4_reads_what_its_load_reads() {
+        let repo = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B";
+        assert_eq!(decode_of(repo, Some("q4"), 17.8).token_gb, 2.85);
+        assert!((decode_of(repo, Some("q8"), 35.7).token_gb - 6.44 * Q8_OF_BF16).abs() < 1e-9);
+        assert_eq!(decode_of(repo, None, 63.2).token_gb, 6.44);
+    }
+
     #[test]
     fn catalog_is_consistent() {
         for m in CATALOG {
@@ -3135,6 +3162,13 @@ mod tests {
                 m.repo
             );
             assert_eq!(CATALOG.iter().filter(|o| o.repo == m.repo).count(), 1, "{}", m.repo);
+            // (A family's own `--quant q4` reads: between the all-4-bit and the 8-bit ones.)
+            let q4 = m.q4_token_gb;
+            assert!(
+                q4 == 0.0 || (q4 > m.token_gb * Q4_OF_BF16 && q4 < m.token_gb * Q8_OF_BF16),
+                "{}",
+                m.repo
+            );
             // The id is what a request, `--model` and the GUI's download take as it stands: a
             // repository of GGUF files is named with the quant of the file (`org/name:QUANT`).
             let repo = m.repo.split(':').next().unwrap_or(m.repo);
