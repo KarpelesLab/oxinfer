@@ -153,6 +153,63 @@ alone agrees with the recurrence to 4.8e-7 relative, `mamba2_chunked_scan_matche
 greedy continuations stay on the same summary of the prompt, worded differently after a few
 dozen tokens.
 
+### The decode kernels' rounding
+
+Over quantized matrices (`--quant q8` / `q4`, a saved copy, a GGUF file) the CPU's decode
+kernels round each activation to int8 before its products, and CUDA's int8 matvecs do the
+same (Metal's products are float). Until December 20 Nemotron-H did that in one plane, 7 bits
+a value, where the other routed models take three
+([platforms](platforms.md#the-cpus-own-rounding)). On this family one plane is as large an
+error as `q8`'s own rounding of the weights. Nemotron-Labs Cascade 3 on an M3 Ultra's CPU,
+the 161 positions of a text fed one token at a time, against the bf16 reference (mean KL, and
+at how many positions the top token is the reference's):
+
+| | one plane (before) | two | three (now) | float activations (one pass on the exact products) |
+|---|---|---|---|---|
+| the saved q8 copy | 2.8e-2, 138 | 1.40e-2, 141 | 1.41e-2, 142 | 1.41e-2, 142 |
+| the saved q4 copy | 9.8e-2, 131 | 6.7e-2, 140 | 6.5e-2, 141 | 6.5e-2, 141 |
+| Q4_K_M GGUF | 0.115, 128 | 0.105, 131 | 0.105, 129 | 0.105, 129 |
+
+A reply's 24 steps after the thinking prompt, as q8: 8.3e-4 with one plane, 1.3e-4 with two or
+three. [Nemotron-Labs-Image](nemotron-image.md)'s steps, which spread their probability over
+196,560 visual tokens, were 6.5e-3 nats each from Metal's float products with one plane and
+are 0.000000 from them with three (277 steps of an image); on a DGX Spark, where the device
+rounds too, the two roundings were 1.56 nats apart one step after `<s>` and the load's check
+took the device out of use.
+
+So the model's steps take three planes on the CPU and on CUDA (`nemotron::DECODE_PLANES`; two
+for the output head's input, whose rounding moves the logits and nothing after them).
+`OXINFER_NEMOTRON_ACT_PLANES=1` is the rounding before (one digit for every product, or five:
+dense projections, the experts' up, their down, a dense MLP's down, the head). What it costs,
+decode tokens a second of a 256-token essay with one, two and three planes:
+
+| | 1 | 2 | 3 |
+|---|---|---|---|
+| M3 Ultra CPU, the saved q4 copy | 55.0 | 54.8 | 53.4 |
+| M3 Ultra CPU, the saved q8 copy | 46.0 | 45.7 | 45.4 |
+| M3 Ultra CPU, Q4_K_M GGUF | 62.9 | 59.7 | 57.5 |
+| DGX Spark CPU, `--quant q4` | 32.3 | 30.9 | 30.2 |
+| DGX Spark CPU, `--quant q8` | 26.4 | 28.0 | 27.8 |
+| DGX Spark CUDA, `--quant q4` | 57.6 | 59.8 | 57.9 |
+| DGX Spark CUDA, `--quant q8` | 45.5 | 47.7 | 51.6 |
+
+(The Spark's figures move by a few percent between runs: other work shares the machine.)
+On the tiny checkpoint the device's steps are now 0.00000 nats from the CPU's in `q8` and
+`q4` (0.0027 and 0.0014 with one plane), and
+`nemotron::tests::decode_steps_round_activations_in_planes` holds the steps to the float
+products.
+
+**A prompt on the CPU is not changed, and is rounded the same way.** A language model's prompt
+runs on the engine's default GEMM (`fast`: the activations in one int8 plane), and the 161
+positions read as one pass are then 3.0e-2 (140 of 161) as q8, 9.6e-2 (134) as q4 and 0.114
+(132) on the GGUF file, against 1.4e-2, 6.5e-2 and 0.105 with float activations.
+`--prefill-gemm int8x2` (the server's `prefill_gemm`, `OXINFER_PREFILL_GEMM`) gives the float
+pass's figures (1.40e-2 and 142, 6.5e-2 and 140, 0.105 and 131) and reads the 4,616-token
+prompt at 397 tok/s where `fast` reads 560 on the M3 Ultra (`exact`: 252, `int8x3`: 289).
+The generic loader's routed models and Inkling-2 take the precise prompt by default;
+Nemotron-H keeps `fast` (a prompt 29% slower is past what precision is given here without
+being asked). A device's prompt plans are not concerned (float or half-precision activations).
+
 ### Checkpoints
 
 Told apart by their tensor names:
@@ -293,15 +350,21 @@ chat format, the flat distributions of running text). M3 Ultra and a DGX Spark.
 | CPU, bf16, with transformers' time step floor (0.001) | 4.43, 8.8e-2, 15/16 | | 0.21, 120/161 |
 | Metal, bf16 | 0.87, 3.3e-3, 16/16 | 0.68, 3.0e-6, 24/24 | 3.4e-3, 155/161; read one token at a time (the decode plan) 5.0e-10, 161/161 |
 | CUDA, bf16 | 0.31, 1.1e-4, 16/16 | 0.68, 4.4e-6, 24/24 | 4.0e-3, 157/161; one token at a time 4.2e-6, 161/161 |
-| CPU, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.48, 8.7e-4, 24/24 (thinking off: 6.3e-3) | 1.3e-2, 141/161 |
-| CUDA, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.23, 5.8e-3, 24/24 | 1.3e-2, 141/161 |
-| CPU, the saved q8 copy | 1.24, 6.6e-3, 15/16 | 1.62, 4.9e-3, 24/24 | 1.4e-2, 142/161 |
-| CPU, `--quant q4` | 3.31, 3.3e-2, 15/16 | 3.83, 4.1e-3, 24/24 (thinking off: 5.7e-2) | 6.6e-2, 141/161 |
+| CPU, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.55, 5.9e-5, 24/24 | 1.3e-2, 141/161 |
+| CUDA, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.55, 5.9e-5, 24/24 (thinking off: 1.23, 5.8e-3) | 1.3e-2, 141/161; one token at a time 1.3e-2, 142/161 |
+| CPU, the saved q8 copy | 1.24, 6.6e-3, 15/16 | 1.59, 1.3e-4, 24/24 | 1.4e-2, 142/161 |
+| CPU, `--quant q4` | 3.31, 3.3e-2, 15/16 | 4.35, 4.3e-3, 24/24 | 6.6e-2, 141/161 |
 | Metal, `--quant q4` | 3.32, 3.3e-2, 15/16 | 4.40, 3.9e-3, 24/24 (thinking off: 4.1e-2) | 6.6e-2, 139/161 |
 | CUDA, `--quant q4` | 3.31, 3.3e-2, 15/16 | 4.35, 4.3e-3, 24/24 (thinking off: 4.0e-2) | 6.6e-2, 141/161 |
-| CPU, the saved q4 copy | 3.31, 3.3e-2, 15/16 | 3.84, 4.7e-3, 24/24 (thinking off: 4.1e-2) | 6.5e-2, 141/161 |
+| CPU, the saved q4 copy | 3.31, 3.3e-2, 15/16 | 4.05, 5.3e-3, 24/24 | 6.5e-2, 141/161 |
 | CPU, Jpluethe's Q4_K_M GGUF (other weights than the reference's: the file's own rounding) | 4.19, 4.2e-2, 15/16 | 4.81, 4.3e-2, 21/24 | 0.105, 129/161 |
 | Metal, the same GGUF | 4.20, 4.2e-2, 15/16 | 5.39, 4.4e-2, 21/24 | 0.106, 130/161 |
+
+The q8, q4 and GGUF rows on the CPU and on CUDA are with the decode steps' activations in
+three planes ([the decode kernels' rounding](#the-decode-kernels-rounding); with one, the
+q8 steps were 8.7e-4 where they are 5.9e-5), and the CPU and CUDA columns then agree to the
+last digit shown. The tool's prompt passes run on the exact products; a prompt from the
+command line or a server on the CPU is rounded more (the same section).
 
 In bf16 the CPU is the reference to float32 rounding, and the floor rows show that the floor
 of transformers' own Nemotron-H code is not this release's arithmetic: applying it moves the
@@ -311,9 +374,10 @@ every family: [platforms](platforms.md)) are 3e-3 to 4e-3 nats from it on runnin
 CUDA keeps the attention's keys and values in half precision (the 4e-6). From the command
 line (`--temp 0`, the same two questions), the prompt ids are the reference's and so are the
 24 tokens of the reply: in bf16, `--quant q8` and `--quant q4`, on the CPU, on Metal and on
-CUDA, from the saved copies and again loaded by repo id from a cache directory (one
-exception: `--quant q4` on the Spark's CPU parts from them at the twelfth token, a near tie;
-the Q4_K_M GGUF has other weights and parts after 5 to 6).
+CUDA, from the saved copies and again loaded by repo id from a cache directory (with the
+activations in one plane `--quant q4` on the Spark's CPU parted from them at the twelfth
+token, a near tie; the Q4_K_M GGUF has other weights and parts after 5 to 6, on the CPU and
+on Metal alike).
 
 #### What `--quant q4` keeps in q8
 
@@ -406,10 +470,10 @@ A 13,221-token prompt in bf16: 2,292 tok/s, the passphrase found.
 | | prompt | decode | peak |
 |---|---|---|---|
 | bf16 | 254 tok/s | 19 tok/s | 63.9 GB |
-| `--quant q4 --mmap` | 556 | 55 | 19.7 GB |
-| the saved q4 copy | | 56 | 19.3 GB |
+| `--quant q4 --mmap` | 556 | 54 | 19.7 GB |
+| the saved q4 copy | | 54 | 19.3 GB |
 | the saved q8 copy | | 46 | 35.9 GB |
-| Q4_K_M GGUF | 544 | 63 | 25.2 GB |
+| Q4_K_M GGUF | 544 | 57 | 25.2 GB |
 
 `--quant q8|q4` of the 63 GB release needs `--mmap` on a machine of 96 GB (or a saved copy):
 without it the load holds the bf16 file and the quantized matrices together, and a q8 run on
@@ -420,10 +484,10 @@ the CPU was then 3 times slower than it should be (compressed memory).
 | | load | prompt | decode | device memory |
 |---|---|---|---|---|
 | CUDA, bf16 | 0.2 s (the file in the page cache) | 835 tok/s; 1,198 on the 13,221-token prompt | 31 tok/s | 61.0 GB (the machine's available memory falls by as much: the mapped file is page cache) |
-| CUDA, `--quant q8` | 16 s | 200 to 400 between runs (the host's pass, its products on the device; the CPU alone: 268) | 42 to 48 | 34.5 GB, beside 30 GB of q8 matrices on the host |
+| CUDA, `--quant q8` | 16 s | 200 to 400 between runs (the host's pass, its products on the device; the CPU alone: 268) | 46 to 52 | 34.5 GB, beside 30 GB of q8 matrices on the host |
 | CUDA, `--quant q4` | 10.5 s | 260 to 480 between runs (the same; the CPU alone: 352) | 58 | 18.6 GB, beside 19 GB on the host |
 | CPU, bf16 | 0.2 s | 154 | 16 | |
-| CPU, `--quant q4` | 10.5 s | 352 | 34 | |
+| CPU, `--quant q4` | 10.5 s | 352 | 30 | |
 
 Before December 20 the CUDA rows were the CPU's (the plans declined the model).
 
@@ -439,19 +503,25 @@ gets alone: the same in every cell):
 | DGX Spark CUDA, bf16 | 33 | 43 | 56 | 64 |
 | DGX Spark CUDA, `--quant q8` | 48 | 69 | 84 | 93 |
 | DGX Spark CUDA, `--quant q4` | 58 | 80 | 101 | 115 |
-| M3 Ultra CPU, the saved q4 copy | @@CCPUMAC@@ (taking turns: 56 at every width) |
-| M3 Ultra CPU, Q4_K_M GGUF | @@CCPUGGUF@@ |
-| M3 Ultra CPU, bf16 | 31 | 27 | 46 | 50 |
-| DGX Spark CPU, `--quant q4` | @@CCPUSPARK@@ (taking turns: 30 at every width) |
+| M3 Ultra CPU, the saved q4 copy | 53 | 69 | 81 | 85 |
+| M3 Ultra CPU, Q4_K_M GGUF | 57 | 69 | 73 | 70 |
+| M3 Ultra CPU, bf16 | 31 | 37 | 49 | 50 |
+| DGX Spark CPU, `--quant q4` | 28 | 34 | 38 | 41 |
 
 The requests share a step (`TextLm::forward_batch`; until December 20 they took turns, one
-step each, and the total stayed what one request gets). On a device: up to 16 sessions in its
+step each, and the total stayed what one request gets: 56 at every width on the M3 Ultra's
+CPU with the saved q4 copy, 30 on the DGX Spark's). On a device: up to 16 sessions in its
 plan for several conversations, which CUDA did not have for this family. On the CPU: up to 7
-sessions as rows of one pass on the decode kernels, the matrices every token goes through
-read once for all of them, and what is a session's own (its Mamba-2 convolutions and states,
-its attention over its own cache, its routed experts) row by row. Either way each row has
-the bits of its session's step alone (`gpu_nemotron_short` on the devices,
-`nemotron::tests::requests_at_once_read_the_weights_once_on_the_cpu`).
+sessions in bf16, 15 with quantized matrices (q8, q4, GGUF), as rows of one pass on the
+decode kernels, the matrices every token goes through read once for all of them, and what
+is a session's own (its Mamba-2 convolutions and states, its attention over its own cache,
+its routed experts) row by row. Either way each row has the bits of its session's step
+alone (`gpu_nemotron_short` on the devices,
+`nemotron::tests::requests_at_once_read_the_weights_once_on_the_cpu`). The CPU gains less
+than a device, since the routed experts, most of what a step reads, stay a read per request
+(and with three planes of activations a wide pass costs more than with one: 8 requests of
+the saved q4 copy made 105 tokens a second in all before the planes, and the GGUF file's 8
+make no more than its 4).
 
 ### The server
 
@@ -462,17 +532,21 @@ CUDA: the same request twice gives the same reply; streamed replies are the unst
 `thinking` block equal to `/v1/chat/completions`' `reasoning_content`; a second turn after a
 reply with reasoning works; a raw completion returns its text and the log probabilities of
 its tokens (prompt of 6 tokens for 5 of text: `<s>`); and 1, 2, 4 and 8 requests at once each
-get the reply they get alone. One defect of the server showed here and is fixed: a
+get the reply they get alone (the same checks pass on the M3 Ultra's CPU with the saved q4
+copy and with the GGUF file). One defect of the server showed here and is fixed: a
 `/v1/messages` reply cut inside its reasoning by `max_tokens` had an empty `text` block after
 its `thinking` block when unstreamed, and none when streamed.
 
 ### Device self-check
 
 `oxinfer doctor` on Metal: every pass within rounding of the CPU (bf16: at most 0.00009 nats;
-q4 0.014; the GGUF 0.019); on CUDA: bf16 at most 0.00029 nats, q4 0.0053. With
-`OXINFER_METAL_WRONG=1` the load's check catches the device (42.65 nats at the first compared
-position in bf16, 41.42 for the GGUF), with `OXINFER_CUDA_WRONG=1` too (47.80 nats in bf16,
-47.07 as q4); the run goes on on the CPU and gives the CPU's 24 tokens.
+the saved q8 copy 0.0085, the saved q4 copy 0.0099, the GGUF 0.012: a prompt plan's
+half-precision activations); on CUDA: bf16 at most 0.00029 nats, `--quant q8` and `q4`
+0.00000 at every position (the int8 matvecs round the activations as the CPU's kernels do,
+in the same three planes, and such a prompt is the host's pass). With `OXINFER_METAL_WRONG=1`
+the load's check catches the device (42.65 nats at the first compared position in bf16,
+41.42 for the GGUF), with `OXINFER_CUDA_WRONG=1` too (47.80 nats in bf16, 47.85 as q8, 46.88
+as q4); the run goes on on the CPU and gives the CPU's 24 tokens.
 
 ## Speech to text (Nemotron 3.5 Transcribe)
 

@@ -245,11 +245,53 @@ each row with a one-token step of its session: 510 of 510 equal; image 0 of a 4-
 the PNG of a single run with that seed). With guidance (edits, `guidance` / `image_guidance`)
 the prompt and its guidance prompts run once, and every image's sequences (two or three each)
 take each token together, 16 rows a step at most (8 guided images, 5 with image guidance): a
-4-image edit gives the PNGs of 4 single edits with those seeds. The CUDA backend declines these ops and runs
-Nemotron-H on the CPU. Inside the image grid only the visual tokens'
+4-image edit gives the PNGs of 4 single edits with those seeds. Inside the image grid only the visual tokens'
 logits are computed: their 196,560 rows of the head (60% of the 0.94 GB Q8_0 head) are a
 matrix of their own (`NemotronModel::load_head_rows`, borrowed from the GGUF file; on the CPU,
 where the head is interleaved for its kernels, the whole head runs and is sliced).
+
+**On CUDA.** Since December 20 the CUDA backend runs Nemotron-H's one-token steps and the
+batched rows on its decode plans ([Nemotron 3.5](nemotron.md#on-cuda)), where it declined
+them and the model ran on the CPU. On a DGX Spark (GB10, 121 GB unified), the Q4_0 GGUF:
+
+| | sampling | wall |
+|---|---|---|
+| 256x256 (285 tokens), CUDA | 3.3 s (86 tok/s) | 7.4 s |
+| 256x256, CPU | 9.8 s (29 tok/s) | 20 s |
+| 1024x1024 (4,175 tokens), CUDA | 50.7 s (82 tok/s) | 56 s |
+
+`OXINFER_GPU_DECODE_CHECK=1` over a 256x256 image: 273 steps compared with the CPU's, each
+within 7e-8 nats (largest logit difference 2e-3), the same top token at each; a 2-image batch
+the same, its image 0 the single run's PNG. The sampled image is not the CPU's byte for
+byte (nor is Metal's: other float sums, another draw at a near tie).
+
+Getting there showed three defects, fixed with tests:
+
+- **The image and the speech model were loaded without the load's check.** They are loaded by
+  their own pipelines, not by the chat engine, and nothing compared the device with the CPU:
+  `OXINFER_CUDA_WRONG=1` gave an image from a device that computes something else. The loads
+  now run the check the chat engine runs (`NemotronModel::check_at_load`: a prompt, its steps
+  and a batch of rows against the CPU), and a device that fails is put out of use: the fault
+  is caught one step after `<s>` (134 nats on CUDA; on Metal at position 11) and the run
+  writes the CPU's PNG, byte for byte.
+- **CUDA's staged matvec dropped the end of a Q8_0 row** (`mv_staged` in
+  `src/inkling_cuda.cu`, the kernels a unified-memory device such as the Spark takes for
+  block formats): a row of 2688 values is 84 blocks of 32, ten superblocks and a half, and
+  the half was not read, so each logit of the Q8_0 head lacked 128 of its 2688 products
+  (0.3 to 2.3 below the exact 77 or so; the steps 0.25 nats from the CPU's). It concerned
+  any GGUF file with Q8_0 matrices whose width is not a multiple of 256, on such a device
+  (`cuda::tests::staged_matvecs_take_rows_that_end_inside_a_superblock`).
+- **One int8 plane of activations** in the decode steps, on the CPU and in CUDA's int8
+  matvecs ([the decode kernels' rounding](nemotron.md#the-decode-kernels-rounding)): the
+  visual head spreads its probability over 196,560 tokens and the two roundings were 1.56
+  nats apart one step after `<s>` on CUDA, 6.5e-3 a step between Metal and the CPU. With
+  three planes the CPU's steps are 0.000000 nats from Metal's over an image's 277 steps, and
+  CUDA's as above. The CPU's images are therefore not the ones it drew before for a seed.
+
+`oxinfer doctor` on the GGUF file: CUDA agrees with the CPU on every pass (at most 0.029
+nats, on a prompt plan), Metal too (at most 0.14). The M3 Ultra after these changes: 256x256
+in 1.8 s of sampling on Metal (158 tok/s; two images 178 tok/s in all, image 0 the single
+image), 5.9 s on the CPU (49 tok/s).
 
 ## Agreement
 

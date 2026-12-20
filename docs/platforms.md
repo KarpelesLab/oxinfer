@@ -302,7 +302,7 @@ of 1):
 | Gemma | 2.4 to 3.3 | 0.0000 | 10.1 | the same |
 | Inkling-2 | about 1 | 0.0083 (`q4`, the doctor's long prompt) | 4.0 | 4.0 |
 | MiniCPM | about 1 | 0.0007 | 5.2 | 5.4 |
-| Nemotron-H (128 wide: Mamba-2 heads of 64, a state of 64) | about 4 | 0.0000 bf16, 0.0027 `q8`, 0.0014 `q4` (the routed experts in 4 bits, the rest in 8) | 39.5 in its steps (a `q8` / `q4` prompt pass has no plan and is the host's with products on the device: 2.5 / 0.74 there, over the tolerance) | the same |
+| Nemotron-H (128 wide: Mamba-2 heads of 64, a state of 64) | about 4 | 0.0000 in bf16, `q8` and `q4` (the routed experts in 4 bits, the rest in 8; the activations in three planes since December 20: 0.0027 and 0.0014 with one) | 39.6 in its steps (a `q8` / `q4` prompt pass has no plan and is the host's with products on the device: 2.5 / 0.74 there, over the tolerance) | the same |
 | the families compared by their prompt products (Mistral 5, Mistral Large 4, GLM-5.3 and Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and V4.1) | 1 and more | 0.0000 | 1.08 (Kimi), 4.6 to 17.2 | the same |
 | Qwen3 with its output projection and embeddings a hundredth of their size (a flat model made for the test) | about 0.03 | 0.0000 | **0.007 at most: passed by the first criterion at every position** | 5.4: caught |
 | Qwen3.5 streamed, by its prompt products | 0.2 to 0.3 | 0.0000 | **0.05: passed by the first** | 0.88: caught |
@@ -369,7 +369,8 @@ depends on its layers).
 
 The reference is the CPU as a reply computes. On quantized weights (`--quant q8` / `q4`, a
 GGUF file) the CPU's decode kernels round each activation to int8 planes (one, on the Qwen
-and Llama path; two for a dense model of the Gemma family since December 19, below); a
+and Llama path; two for a dense model of the Gemma family since December 19, below; three
+for the routed models); a
 device's float products of the same weights do not. On most models that is inside the
 tolerance (the tables). On CellGemma E4B loaded as `--quant q8` on a DGX Spark with one
 plane it was not: one step after `<bos>` and one more token, the CPU's step was 0.50 nats
@@ -402,6 +403,15 @@ the models and positions where one plane is still what the CPU computes: the Qwe
 path, whose decode plans on a CUDA device round as the CPU's one plane does (its steps are
 0.00003 to 0.005 nats from the exact ones on the four models measured, and moving the CPU
 alone would move the two sides of this check apart; the figures are on the CellGemma page).
+
+Nemotron-H was the one routed family still on one plane; since December 20 its steps take
+three on the CPU and in a CUDA device's int8 matvecs (two for the head's input). One plane
+was as large an error as `q8`'s rounding of the weights on Nemotron-Labs Cascade 3 (2.8e-2
+against 1.4e-2 nats from the bf16 reference over a text fed token by token), and on
+Nemotron-Labs-Image, whose head spreads its probability over 196,560 visual tokens, the
+CPU's and the Spark's roundings were 1.56 nats apart one step after `<s>`
+([Nemotron 3.5](nemotron.md#the-decode-kernels-rounding) has the figures and the cost: 0 to
+3% of a step on the saved copies, 9% on a Q4_K_M GGUF file on an M3 Ultra's CPU).
 
 #### Every family on Metal (December 18)
 
