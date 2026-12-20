@@ -1706,6 +1706,9 @@ impl LamqPlan {
             }
             MISS_B.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(c) = cache.as_mut() {
+            c.slots.decoded(lx.layer, self.layers.len(), &chosen);
+        }
         if let Some(store) = &self.cold {
             store.note_device(hits, misses, bytes);
         }

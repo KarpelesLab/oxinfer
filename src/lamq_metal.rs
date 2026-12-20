@@ -3108,6 +3108,9 @@ impl LamqPlan {
         if !need.is_empty() && !self.read_slots(lx.layer, &need, cache) {
             return false;
         }
+        if let Some(c) = cache.as_mut() {
+            c.slots.decoded(lx.layer, self.layers.len(), &chosen);
+        }
         if let Some(store) = &self.cold {
             store.note_device(hits, misses, bytes);
         }

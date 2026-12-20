@@ -5,40 +5,57 @@ use std::collections::{BTreeSet, HashMap};
 
 type Key = (u32, u32);
 
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    owner: Option<Key>,
+    /// Actual use controls when the GPU can safely give up the slot.
+    used: u64,
+    /// Eviction priority may extend beyond the most recent use.
+    priority: u64,
+}
+
 pub(crate) struct ExpertSlots {
-    owner: Vec<Option<Key>>,
+    slots: Vec<Slot>,
     map: HashMap<Key, usize>,
     clock: u64,
-    stamp: Vec<u64>,
-    /// Free slots (0), prompt scratch space (1), then LRU. Break ties by slot.
+    /// For small caches only, last decode use and recent count by cold
+    /// expert. Entries outlive eviction and are bounded by the pack's experts.
+    recent: HashMap<Key, (u64, u8)>,
+    /// Free slots (0), prompt scratch space (1), then reuse priority.
     by_use: BTreeSet<(u64, usize)>,
 }
 
 impl ExpertSlots {
     pub(crate) fn new(n: usize) -> Self {
         Self {
-            owner: vec![None; n],
+            slots: vec![Slot::default(); n],
             map: HashMap::with_capacity(n),
             clock: 1,
-            stamp: vec![0; n],
+            recent: HashMap::new(),
             by_use: (0..n).map(|s| (0, s)).collect(),
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.owner.len()
+        self.slots.len()
     }
 
     pub(crate) fn advance(&mut self) {
         self.clock += 1;
     }
 
-    fn mark(&mut self, s: usize, time: u64) {
-        if self.stamp[s] != time {
-            self.by_use.remove(&(self.stamp[s], s));
-            self.stamp[s] = time;
-            self.by_use.insert((time, s));
+    fn prioritize(&mut self, s: usize, priority: u64) {
+        let slot = &mut self.slots[s];
+        if slot.priority != priority {
+            self.by_use.remove(&(slot.priority, s));
+            slot.priority = priority;
+            self.by_use.insert((priority, s));
         }
+    }
+
+    fn touch(&mut self, s: usize) {
+        self.slots[s].used = self.clock;
+        self.prioritize(s, self.slots[s].priority.max(self.clock));
     }
 
     /// Mark a whole batch's hits before its first miss. Otherwise a miss can
@@ -46,7 +63,7 @@ impl ExpertSlots {
     pub(crate) fn protect(&mut self, layer: usize, experts: impl Iterator<Item = usize>) {
         for e in experts {
             if let Some(&s) = self.map.get(&(layer as u32, e as u32)) {
-                self.mark(s, self.clock);
+                self.touch(s);
             }
         }
     }
@@ -55,18 +72,17 @@ impl ExpertSlots {
     /// the next advance. Metal prefetch also keeps the previous pass in flight.
     pub(crate) fn claim(&mut self, key: Key, keep_previous: bool) -> Option<(usize, bool)> {
         if let Some(&s) = self.map.get(&key) {
-            self.mark(s, self.clock);
+            self.touch(s);
             return Some((s, false));
         }
-        let &(time, s) = self.by_use.first()?;
-        if time != 0 && time >= self.clock - u64::from(keep_previous) {
-            return None;
-        }
-        if let Some(old) = self.owner[s].replace(key) {
+        let keep = self.clock - u64::from(keep_previous);
+        let &(_, s) = self.by_use.iter().find(|&&(_, s)| self.slots[s].used < keep)?;
+        if let Some(old) = self.slots[s].owner.replace(key) {
             self.map.remove(&old);
         }
         self.map.insert(key, s);
-        self.mark(s, self.clock);
+        self.slots[s].used = self.clock;
+        self.prioritize(s, self.clock);
         Some((s, true))
     }
 
@@ -93,18 +109,40 @@ impl ExpertSlots {
         if used.len() > keep {
             used.select_nth_unstable(keep);
             for &(_, _, s) in &used[keep..] {
-                self.mark(s, 1);
+                self.prioritize(s, 1);
             }
+        }
+    }
+
+    /// A cache smaller than a decode step can cycle through every slot
+    /// before reaching the same layer again. Give a repeated expert an extra
+    /// pass of priority per recent use, up to eight. Halve the count for
+    /// every four passes absent. Only actual routes count, not predictions.
+    pub(crate) fn decoded(&mut self, layer: usize, layers: usize, chosen: &[(u32, f32)]) {
+        if self.len() >= layers * chosen.len() {
+            return;
+        }
+        let pass = layers as u64;
+        for &(e, _) in chosen {
+            let key = (layer as u32, e);
+            let Some(&s) = self.map.get(&key) else { continue };
+            let (last, count) = self.recent.entry(key).or_default();
+            let periods = (self.clock - *last) / (4 * pass);
+            let repeats = *count >> periods.min(7);
+            *last = self.clock;
+            *count = (repeats + 1).min(8);
+            self.prioritize(s, self.clock + pass * u64::from(repeats));
         }
     }
 
     /// Failed reads or copies must never become cache hits.
     pub(crate) fn discard(&mut self, need: &[(usize, usize, usize)]) {
         for &(s, _, _) in need {
-            if let Some(old) = self.owner[s].take() {
+            if let Some(old) = self.slots[s].owner.take() {
                 self.map.remove(&old);
             }
-            self.mark(s, 0);
+            self.slots[s].used = 0;
+            self.prioritize(s, 0);
         }
     }
 }
@@ -162,6 +200,33 @@ mod tests {
         for e in 0..12 {
             assert!(c.claim((4, e), false).unwrap().1);
         }
+    }
+
+    #[test]
+    fn a_small_cache_keeps_frequent_routes_without_overwriting_active_slots() {
+        let mut c = ExpertSlots::new(3);
+        for _ in 0..2 {
+            c.advance();
+            c.claim((0, 0), false).unwrap();
+            c.decoded(0, 4, &[(0, 1.0)]);
+            for layer in 1..4 {
+                c.advance();
+                c.claim((layer, 0), false).unwrap();
+            }
+        }
+        c.advance();
+        assert!(!c.claim((0, 0), false).unwrap().1);
+        // The previous layer and the current one are still protected, even
+        // when their eviction order differs from their actual use.
+        assert!(c.claim((0, 1), true).unwrap().1);
+        assert!(c.claim((0, 2), true).is_none());
+        assert!(c.claim((0, 2), false).unwrap().1);
+        assert!(c.claim((0, 3), false).is_none());
+        for _ in 0..32 {
+            c.advance();
+        }
+        c.decoded(0, 4, &[(0, 1.0)]);
+        assert_eq!(c.recent[&(0, 0)].1, 1);
     }
 
     #[test]
