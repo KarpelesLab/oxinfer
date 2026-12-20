@@ -744,8 +744,14 @@ impl<'a> Loader<'a, '_> {
         load_lin(self.files, full, n_out, n_in, self.quant_of(full))
     }
 
-    /// The precision matrix `full` is loaded in: the model's, or what `OXINFER_NEMOTRON_KEEP`
-    /// says for it (`part:q8,part:bf16`, parts of tensor names; a measuring aid).
+    /// The precision matrix `full` is loaded in. Under `--quant q4` only the routed experts
+    /// are 4-bit: the matrices every token goes through (Mamba-2's two projections, the
+    /// attention's, the shared experts, the head) stay in q8. On Nemotron-Labs Cascade 3,
+    /// 161 positions of text against the bf16 model: KL 0.34 and the same top token at 105
+    /// with everything in q4 (the load until December 2026), 0.066 and 141 this way (q8
+    /// throughout: 0.013 and 141), for 2.85 GB read a token instead of 1.81; the routed
+    /// experts in q8 instead change nothing (0.32). `OXINFER_NEMOTRON_KEEP` overrides it by
+    /// parts of tensor names (`part:q4,part:bf16`; `weight:q4` is the old load).
     fn quant_of(&self, full: &str) -> Quant {
         if let Ok(v) = std::env::var("OXINFER_NEMOTRON_KEEP") {
             for (part, q) in v.split(',').filter_map(|e| e.split_once(':')) {
@@ -756,7 +762,12 @@ impl<'a> Loader<'a, '_> {
                 }
             }
         }
-        self.quant
+        let routed = full.contains(".experts.") || full.ends_with("gate_and_up_projs") || full.ends_with("down_projs");
+        if self.quant == Quant::Q4 && !routed {
+            Quant::Q8
+        } else {
+            self.quant
+        }
     }
 
     /// The matrices `[n_out, n_in]` of the `n` experts under `ep` (`...experts.`), `kind` being
@@ -2400,12 +2411,24 @@ pub(crate) mod tests {
                 std::fs::write(src.join("config.json"), json.to_string()).unwrap();
                 let from = ModelFiles::open(&src, true).unwrap();
                 let loaded = NemotronModel::load(cfg, &from, quant).unwrap();
+                // (`--quant q4`: the routed experts in 4 bits, the matrices every token goes
+                // through in 8, in the copy as at the load.)
+                let dense_and_routed = |m: &NemotronModel| {
+                    let (h, v, mi) = (m.cfg.hidden_size, m.cfg.vocab_size, m.cfg.moe_intermediate_size);
+                    let routed = m.layers.iter().find_map(|l| match &l.mixer {
+                        Mixer::Moe(e) => Some(e.up[0].bytes()),
+                        _ => None,
+                    });
+                    (m.lm_head.bytes() >= v * h, routed.unwrap() >= mi * h)
+                };
+                assert_eq!(dense_and_routed(&loaded), (true, quant == Quant::Q8), "layout {layout}");
                 let out = src.join("saved");
                 crate::engine::save_quantized(&src, &out, &from, quant).unwrap();
                 let files = ModelFiles::open(&out, true).unwrap();
                 assert!(!files.has(NAMES[layout].embed), "the copy holds the embedding as bf16");
                 let saved = NemotronModel::load(NemotronConfig::load(&out).unwrap(), &files, Quant::Bf16).unwrap();
                 assert_eq!(saved.quant, quant);
+                assert_eq!(dense_and_routed(&saved), (true, quant == Quant::Q8), "layout {layout}, saved");
                 // The copy's embedding rows given to both.
                 let h = saved.cfg.hidden_size;
                 let rows: Vec<Vec<f32>> = ids
