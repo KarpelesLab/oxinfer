@@ -1586,6 +1586,30 @@ rounds); after 3,000 tokens 10.3 / 13.5 / 21.3 / 37.4 ms. What an 8-row step spe
 command buffers), the hyper-connections' writes and norms 0.7, the attention 0.3, the keys
 0.1: the weights' kernels, not the ops on the sessions' states.
 
+**Metal update, December 21.** With eight sessions on an M3 Ultra, UD-Q4_K_M rose
+from 233 to 255 tokens/s in aggregate. Two changes keep the order of the sums.
+For 2–8 tokens, the 8192 × 2048 and 4096 × 2048 Q8_0 projections use two
+SIMD-groups per output row. The other two groups only added zeros. The routed
+experts' 512-column down projections use 16 lanes per row, so a SIMD-group
+computes two rows. Both changes target M3-class GPUs.
+
+The table gives milliseconds per step for the whole batch on the released weights.
+Each range covers two runs in opposite build order (`65894ce3` with and without
+these changes, `ci` profile). `rows_bench MODEL.gguf 96 1,2,4,8` starts each session
+with 137 generated prompt IDs, warms up for two steps and averages the next 96.
+
+| Sessions | UD-Q4_K_M before | UD-Q4_K_M after | GSQ-RCO IQ2_S before | GSQ-RCO IQ2_S after |
+|---|---|---|---|---|
+| 1 | 9.73–9.75 | 9.58–9.59 | 9.09–9.24 | 8.95–9.00 |
+| 2 | 12.61–12.64 | 12.26–12.40 | 13.86–13.90 | 13.47–13.50 |
+| 4 | 19.94–20.04 | 18.70–18.75 | 20.95–21.17 | 20.14–20.15 |
+| 8 | 34.33–34.36 | 31.35–31.43 | 35.77–36.02 | 34.09–34.13 |
+
+On each file, `ROWS_CHECK=1 rows_bench MODEL.gguf 14 2,3,4,5,6,7,8` compared
+560 token positions with decoding each session alone. The largest logit
+difference was zero. The prompt's last logits and those of 64 greedy steps
+from `qwen_greedy_dump` matched bit for bit between builds.
+
 **The CPU.** `forward_batch` takes Qwen4 on the CPU too (`QwenModel::exp_forward_rows`):
 the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
 DeltaNet and attention projections, the routers and the experts), and each row's n-gram
