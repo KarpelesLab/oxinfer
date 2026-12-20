@@ -690,7 +690,7 @@ const NAMES: [Names; 4] = [
 
 /// The int8 planes a model's decode kernels round activations to
 /// ([`crate::quant::ActPlanes`]: the CPU's kernels over quantized matrices, q8, q4 and GGUF
-/// blocks, and a device's int8 matvecs, [`crate::gpu_decode::Graph::act_planes`]), and those
+/// blocks, and a device's int8 matvecs, [`crate::gpu::decode::Graph::act_planes`]), and those
 /// of the output head's input: [`DECODE_PLANES`] for every product and [`HEAD_PLANES`] at most
 /// for the head, or `OXINFER_NEMOTRON_ACT_PLANES`: one digit for all (`1`: one plane, the
 /// kernels' rounding before December 20) or five (the dense projections, the experts' up,
