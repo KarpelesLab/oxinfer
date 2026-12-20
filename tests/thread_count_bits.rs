@@ -23,9 +23,10 @@ use oxinfer::generate::Flow;
 use serde_json::json;
 use std::path::Path;
 
-/// The pools compared: one thread, a few, more than a query's key/value heads, more than
+/// The pools compared: one thread, a few (two and four are those of a CI runner and of a
+/// small machine), more than a query's key/value heads, more than
 /// this test's tasks of any region.
-const THREADS: [usize; 7] = [1, 2, 3, 5, 8, 16, 33];
+const THREADS: [usize; 8] = [1, 2, 3, 4, 5, 8, 16, 33];
 
 fn quiet(_: &Delta) -> Flow {
     Flow::Continue
@@ -151,7 +152,7 @@ fn a_reply_does_not_depend_on_the_thread_count() {
         }
     };
     let all = ["bf16", "q8", "q4"];
-    use oxinfer::{cellgemma, deepseek4, glm5, inkling, kimi, longcat, minicpm, mistral4, mistral5, nemotron, qwen, raon, ripple};
+    use oxinfer::{cellgemma, deepseek4, glimmer, glm5, inkling, kimi, longcat, minicpm, mistral4, mistral5, nemotron, qwen, raon, ripple};
 
     // Inkling-2: the family the defect was in. Its own tiny shapes and the wide ones (heads
     // of 128 channels, bf16 matrices).
@@ -194,6 +195,32 @@ fn a_reply_does_not_depend_on_the_thread_count() {
         let dir = base.join("gemma");
         cellgemma::tiny::write_tiny_sharp(&dir, 3).unwrap();
         go("gemma", &dir, &all);
+    }
+    // Muse Glimmer (the Gemma engine with gated attention, a window of six keys and two
+    // query heads a KV head): its bf16 release in every format, the INT4 release's packed
+    // codes, the NVFP4 release (quantized MLP inputs) and bf16 weights with its quantizers.
+    if wanted("glimmer") {
+        let dir = base.join("glimmer");
+        glimmer::tiny::write_engine_model(&dir).unwrap();
+        go("glimmer", &dir, &all);
+    }
+    if wanted("glimmer-int4") {
+        let dir = base.join("glimmer-int4");
+        let config = glimmer::tiny::tiny_config(glimmer::tiny::TINY_VOCAB, json!({}));
+        glimmer::tiny::write_tiny_int4(&dir, &config, 32, 32).unwrap();
+        go("glimmer-int4", &dir, &["bf16"]);
+    }
+    if wanted("glimmer-nvfp4") {
+        let dir = base.join("glimmer-nvfp4");
+        let config = glimmer::tiny::tiny_config(glimmer::tiny::TINY_VOCAB, json!({}));
+        glimmer::tiny::write_tiny_nvfp4(&dir, &config).unwrap();
+        go("glimmer-nvfp4", &dir, &["bf16"]);
+    }
+    if wanted("glimmer-act") {
+        let dir = base.join("glimmer-act");
+        let config = glimmer::tiny::tiny_config(glimmer::tiny::TINY_VOCAB, json!({}));
+        glimmer::tiny::write_tiny_act(&dir, &config).unwrap();
+        go("glimmer-act", &dir, &all);
     }
     if wanted("minicpm") {
         let dir = base.join("minicpm");

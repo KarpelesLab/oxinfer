@@ -1476,7 +1476,11 @@ each of the 20 (Inkling-2 in two shapes, Qwen3.5 dense and MoE, Qwen4, Qwen3, Ll
 MiniCPM, Nemotron, Mistral 5, Mistral Large 4, GLM-5.3 and its Flash, LongCat, Kimi, Ripple,
 Raon, DeepSeek V4 and V4.1) as bf16, `q8` and `q4`, on the CPU with pools of 1, 2, 3, 5, 8,
 16 and 33 threads, prompts of 530 and 700 tokens and a greedy reply of 6 tokens with its
-log-probabilities: 58 runs, the same bits (x86-64, AVX-512; aarch64, a DGX Spark).
+log-probabilities: 58 runs, the same bits (x86-64, AVX-512; aarch64, a DGX Spark). Since
+December 20 a pool of 4 threads is compared too, and Muse Glimmer in four forms (its bf16
+release in the three formats, the tiny forms of its INT4 and NVFP4 releases, and bf16 weights
+with its quantizers in the three formats): 66 runs, the same bits (x86-64, with the AVX-512
+kernels in 62 s and under `OXINFER_SIMD=avx2` in 67 s).
 
 What was found, December 19, each of the same kind: a sum split into as many parts as the
 pool had threads, the parts added in their order, so that the number of parts was in the
