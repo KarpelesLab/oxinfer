@@ -639,7 +639,11 @@ pub(crate) enum BpeMerges<'a> {
 impl BpeSpec<'_> {
     pub fn into_json(mut self) -> Value {
         let model = &mut self.settings["model"];
-        model["vocab"] = serde_json::json!(self.vocab);
+        // Keep exported tokenizers reproducible across processes. The lookup
+        // table has a randomized iteration order.
+        let mut vocab: Vec<_> = self.vocab.into_iter().collect();
+        vocab.sort_unstable_by_key(|(_, id)| *id);
+        model["vocab"] = Value::Object(vocab.into_iter().map(|(s, id)| (s, Value::from(id))).collect());
         model["merges"] = match self.merges {
             BpeMerges::Text(m) => serde_json::json!(m),
             BpeMerges::Pairs(m) => serde_json::json!(m),

@@ -178,7 +178,12 @@ impl Model {
 
     /// The tables come from the checkpoint. The settings are the same as in its JSON export.
     pub(super) fn from_bpe(m: ModelJson, ids: HashMap<String, u32>, merges: super::BpeMerges<'_>) -> Result<Model> {
-        let tokens = ids.iter().map(|(s, &id)| (id, s.clone())).collect();
+        let tokens: HashMap<_, _> = ids.iter().map(|(s, &id)| (id, s.clone())).collect();
+        // GGUF and Tekken assign unique ids. A malformed tiktoken.model can
+        // give two strings the same rank, leaving decoding order-dependent.
+        if tokens.len() != ids.len() {
+            bail!("duplicate BPE token id");
+        }
         let vocab = Vocab { ids, tokens };
         let opts = m.bpe_options();
         Ok(Model::Bpe(match merges {

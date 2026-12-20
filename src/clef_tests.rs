@@ -376,6 +376,9 @@ fn tiktoken_vocabulary() {
     assert_eq!(ids("<|im_start|>a"), [260, b'a' as u32]);
     assert_eq!(ids("x<|reserved_token_261|>"), [b'x' as u32, 261]);
     assert_eq!(ids(" ab12"), [32, 256, b'1' as u32, b'2' as u32]);
+
+    std::fs::write(dir.join(TIKTOKEN_FILE), "YQ== 0\nYg== 0\n").unwrap();
+    assert!(tiktoken_tokenizer(&dir).is_err_and(|e| e.to_string().contains("duplicate BPE token id")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

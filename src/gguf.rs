@@ -1957,6 +1957,7 @@ mod tests {
             h.meta.insert("tokenizer.ggml.merges".into(), strings(&["b c", "a b"]));
             let direct = h.tokenizer().unwrap();
             let export = h.tokenizer_json().unwrap();
+            assert!(export["model"]["vocab"].as_object().unwrap().values().map(Json::as_u64).is_sorted());
             let json = crate::tokenizer::from_value(&export).unwrap();
             assert_eq!(direct.get_vocab(true), json.get_vocab(true));
             let ranked = matches!(arch, "nemochonk" | "kimi");
