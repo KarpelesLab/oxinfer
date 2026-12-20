@@ -975,6 +975,29 @@ inline float wdot(MGen<W> f, thread const WGen& w, uint c, thread const X32& xr)
     for (uint i = 1; i < 8; i++) a = fma(w.v[i], xr.v[i], a);
     return hsum(a);
 }
+// NVFP4 on M3: store the E2M1 codes as half (exact: e2m1x4 converts these very half
+// values to float) and keep the two scales as floats. The tensor's factor need not be
+// a power of two: rounding the scaled weights to half would change a decoded token.
+// Multiply each code by its scale before the product with x, as load(NvfW) and mdot do.
+struct WNvf { half4 v[8]; float d[2]; };
+template <> struct WDec<MGen<NvfW>, 1> { typedef WNvf T; };
+inline void wdec(MGen<NvfW> f, uint row, uint c, thread WNvf& w) {
+    device const uchar* B = f.w.q + (ulong)row * f.w.rb + (c / 2) * 36;
+    for (uint i = 0; i < 2; i++) {
+        uint s = 2 * (c % 2) + i;
+        w.d[i] = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
+        uint a = rd32(B + 4 + 8 * s), b = rd32(B + 8 + 8 * s);
+        w.v[4 * i + 0] = half4(e2m1x4(a));
+        w.v[4 * i + 1] = half4(e2m1x4(b));
+        w.v[4 * i + 2] = half4(e2m1x4(a >> 4));
+        w.v[4 * i + 3] = half4(e2m1x4(b >> 4));
+    }
+}
+inline float wdot(MGen<NvfW> f, thread const WNvf& w, uint c, thread const X32& xr) {
+    float4 a = (float4(w.v[0]) * w.d[0]) * xr.v[0];
+    for (uint i = 1; i < 8; i++) a = fma(float4(w.v[i]) * w.d[i / 4], xr.v[i], a);
+    return hsum(a);
+}
 // The masked nibbles of a word as floats (see nib_acc): low nibbles in `l`, high in `h`.
 template <typename V>
 inline void nib_dec(uint w, thread V& l, thread V& h) {

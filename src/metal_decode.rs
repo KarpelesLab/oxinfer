@@ -27,7 +27,23 @@ pub(crate) const MVK_CLASSES: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 16];
 /// `OXINFER_MVK_G=n` override it.
 pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize, pair: bool) -> (usize, MvkKind, MvkGeo) {
     let long = n_in / fmt.chunk() > 32 * ks;
-    let (nr, kind, g) = if pair {
+    let (nr, kind, g) = if fmt == MvFmt::Gguf(GgmlType::NVFP4) {
+        // NVFP4: keep each chunk's codes as half and scales as float (WNvf). Measured
+        // on the M3 Ultra with Glimmer's 19968 x 6656 pairs and 6656 x 19968 down:
+        // 8 tokens in 1100 / 671 us, formerly 1697 / 999. Four row groups for the
+        // pairs at 5-8 tokens (8 tokens in 1319 us on one). Elsewhere keep WGen.
+        if pair && tt > 8 {
+            (2, MvkKind::Sweeps, 1)
+        } else if tt >= 2 && crate::metal::gpu_class() == crate::metal::GpuClass::M3 {
+            (
+                if pair || tt == 2 { 1 } else { 2 },
+                MvkKind::Half,
+                if pair && tt >= 5 { 4 } else { 1 },
+            )
+        } else {
+            (if pair { 1 } else { 2 }, MvkKind::Float, 1)
+        }
+    } else if pair {
         mvk_pair_table(fmt, long, ks, tt)
     } else {
         let (nr, kind) = mvk_table(fmt, long, n_out >= MVK_TALL, ks, tt);
@@ -1742,8 +1758,15 @@ impl MetalBackend {
         let top = mvk_class(tokens);
         for (i, &tt) in MVK_CLASSES.iter().enumerate() {
             let tt = if i <= top { tt } else { MVK_CLASSES[top] };
-            let (nr, kind, g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair);
-            pipes[i] = (self.mvk_pipe(fmt, nr, ks, tt, kind, g)?, nr * g.g, 32 * ks * g.g);
+            let (nr, kind, mut g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair);
+            let mut pipe = self.mvk_pipe(fmt, nr, ks, tt, kind, g)?;
+            // The larger groups of NVFP4 pairs need 512 threads. The same kernel with
+            // one row group (also compiled for few rows) takes 128 on a smaller device.
+            if g.g > 1 && self.guard.limit(pipe) < 32 * ks * g.g {
+                g.g = 1;
+                pipe = self.mvk_pipe(fmt, nr, ks, tt, kind, g)?;
+            }
+            pipes[i] = (pipe, nr * g.g, 32 * ks * g.g);
         }
         Some(MvkPipe::Exact(pipes))
     }
@@ -11792,8 +11815,12 @@ mod tests {
             (5, 12288, &[2, 8]),
             (29, 256, &[2, 3]),
         ];
+        // Glimmer's row lengths, enough rows to take the larger threadgroups. Leave
+        // a last partial group in both cases.
+        let glimmer: &[(usize, usize, &[usize])] = &[(1025, 6656, &[2, 3, 4, 5, 6, 7, 8, 11]), (1025, 19968, &[2, 4, 8, 16])];
         for &(fmt, gk) in &fmts {
-            for &(n_out, n_in, toks) in shapes {
+            let more = if fmt == MvFmt::Gguf(GgmlType::NVFP4) { glimmer } else { &[] };
+            for &(n_out, n_in, toks) in shapes.iter().chain(more) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let dl = d1.len().next_multiple_of(4096);
@@ -11920,24 +11947,10 @@ mod tests {
                                 continue;
                             }
                             reset();
-                            // Up to 8 tokens through the 8-token kernels, more through the 16-token ones.
-                            let tt = *MVK_TOKENS.iter().find(|&&t| t >= ntok).unwrap();
-                            let (tnr, kind, g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair.is_some());
-                            let tpipe = be.mvk_pipe(fmt, tnr, ks, tt, kind, g).unwrap();
+                            // Take the same kernel as a plan for this many tokens.
+                            let pick = be.mvk_pipes(fmt, n_out, n_in, ks, ntok, pair.is_some()).unwrap().pick(ntok);
                             let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
-                                encode_mvk(
-                                    e,
-                                    (tpipe, tnr * g.g, 32 * ks * g.g),
-                                    &wt(0),
-                                    pair,
-                                    mode,
-                                    ntok,
-                                    (st.x, 0),
-                                    (st.y, 0),
-                                    (st.y, n_out * 4),
-                                    sx,
-                                    sy,
-                                );
+                                encode_mvk(e, pick, &wt(0), pair, mode, ntok, (st.x, 0), (st.y, 0), (st.y, n_out * 4), sx, sy);
                             });
                             assert!(ok);
                             let got = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, y0.len()) };
