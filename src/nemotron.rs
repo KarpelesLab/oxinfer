@@ -741,7 +741,22 @@ impl<'a> Loader<'a, '_> {
             self.files.note_use(full, true, false);
             return Lin::from_gguf(crate::ggml::GgmlType::F32, self.files.bytes(full)?, n_out, n_in);
         }
-        load_lin(self.files, full, n_out, n_in, self.quant)
+        load_lin(self.files, full, n_out, n_in, self.quant_of(full))
+    }
+
+    /// The precision matrix `full` is loaded in: the model's, or what `OXINFER_NEMOTRON_KEEP`
+    /// says for it (`part:q8,part:bf16`, parts of tensor names; a measuring aid).
+    fn quant_of(&self, full: &str) -> Quant {
+        if let Ok(v) = std::env::var("OXINFER_NEMOTRON_KEEP") {
+            for (part, q) in v.split(',').filter_map(|e| e.split_once(':')) {
+                if full.contains(part)
+                    && let Some(q) = Quant::parse(q)
+                {
+                    return q;
+                }
+            }
+        }
+        self.quant
     }
 
     /// The matrices `[n_out, n_in]` of the `n` experts under `ep` (`...experts.`), `kind` being
@@ -768,7 +783,7 @@ impl<'a> Loader<'a, '_> {
                     .map(|b| Lin::from_gguf(crate::ggml::GgmlType::F32, b, n_out, n_in))
                     .collect();
             }
-            return load_lin_experts(self.files, &stacked, n, n_out, n_in, self.quant);
+            return load_lin_experts(self.files, &stacked, n, n_out, n_in, self.quant_of(&stacked));
         }
         if stored(self.files, &format!("{ep}0.{kind}_proj.weight")) {
             return (0..n)
@@ -1838,18 +1853,26 @@ impl NemotronModel<'_> {
     /// of [`Self::load_head_rows`] with `rows`) when `want_logits`, each row what a one-token
     /// step of its session gives. None (nothing changed) when it cannot run that way (no GPU
     /// plan, more sessions than a plan takes, interventions).
-    pub fn gpu_step_batch(&self, sessions: &mut [NemotronSession], toks: &[u32], want_logits: bool, rows: bool) -> Option<Vec<f32>> {
+    pub fn gpu_step_batch<S: std::borrow::BorrowMut<NemotronSession>>(
+        &self,
+        sessions: &mut [S],
+        toks: &[u32],
+        want_logits: bool,
+        rows: bool,
+    ) -> Option<Vec<f32>> {
         let b = sessions.len();
-        if b < 2 || toks.len() != b || !sessions.iter().all(|s| self.gpu_ok(s)) {
+        if b < 2 || toks.len() != b || !sessions.iter().all(|s| self.gpu_ok(s.borrow())) {
             return None;
         }
+        let mut sessions: Vec<&mut NemotronSession> = sessions.iter_mut().map(|s| s.borrow_mut()).collect();
+        let sessions = &mut sessions[..];
         let rows = rows && want_logits && matches!(self.head_rows, Some((_, Some(_))));
         let plan = self.gpu_batch_plan(b, rows)?;
         let n_logits = match (&self.head_rows, rows) {
             (Some((r, Some(_))), true) => r.len(),
             _ => self.cfg.vocab_size,
         };
-        let check = (want_logits && crate::gpu::decode::check()).then(|| sessions.to_vec());
+        let check = (want_logits && crate::gpu::decode::check()).then(|| sessions.iter().map(|s| (**s).clone()).collect::<Vec<_>>());
         let h = self.cfg.hidden_size;
         let mut x = vec![0f32; b * h];
         for (row, &tk) in x.chunks_mut(h).zip(toks) {
@@ -2081,6 +2104,20 @@ impl crate::generate::TextLm for NemotronModel<'_> {
     }
     fn forward(&self, sess: &mut NemotronSession, tokens: &[u32]) -> Vec<f32> {
         NemotronModel::forward(self, sess, tokens)
+    }
+    /// One token of each session in one step of the device's plan for several conversations
+    /// (up to 16 a step; each row the bits of its session's one-token step), one after the
+    /// other where there is none.
+    fn forward_batch(&self, sess: &mut [&mut NemotronSession], tokens: &[u32]) -> Vec<Vec<f32>> {
+        let v = self.cfg.vocab_size;
+        let mut out = Vec::with_capacity(sess.len());
+        for (ss, tt) in sess.chunks_mut(16).zip(tokens.chunks(16)) {
+            match self.gpu_step_batch(ss, tt, true, false) {
+                Some(all) => out.extend(all.chunks(v).map(<[f32]>::to_vec)),
+                None => out.extend(ss.iter_mut().zip(tt).map(|(s, &t)| NemotronModel::forward(self, s, &[t]))),
+            }
+        }
+        out
     }
     fn cuts_prompts(&self, _sess: &NemotronSession) -> bool {
         true

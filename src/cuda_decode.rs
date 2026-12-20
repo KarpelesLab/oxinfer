@@ -2962,11 +2962,10 @@ impl CudaBackend {
                         });
                     }
                     Op::Mamba2(ref m) => {
-                        // One-token plans and prefill plans (a multi-token decode plan would
-                        // have to keep the op's inputs for a rewind inside a step: no model
-                        // with Mamba-2 verifies drafts).
-                        let ok = (!mt || pf)
-                            && m.ns.is_multiple_of(32)
+                        // (A multi-token decode plan runs it for the rows of several
+                        // conversations, a launch each; it keeps no inputs for a rewind inside
+                        // a step, `replay_at`: no model with Mamba-2 verifies drafts.)
+                        let ok = m.ns.is_multiple_of(32)
                             && m.ns <= 256
                             && m.ng > 0
                             && m.nh.is_multiple_of(m.ng)

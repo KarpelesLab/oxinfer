@@ -112,6 +112,40 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) -> bool {
         dev.iter().zip(&host).any(|(a, b)| bits(a) != bits(b)),
         "the steps over the head's rows have the host's bits: they did not run on the device"
     );
+    // Several conversations in one step (requests at once, the image model's batches): each
+    // row is the one-token step of its session, bit for bit, for 2, 3, 8 and 9 of them.
+    let quantized: Vec<NemotronModel> = [oxinfer::model::Quant::Q8, oxinfer::model::Quant::Q4]
+        .into_iter()
+        .map(|q| NemotronModel::load(NemotronConfig::load(dir).unwrap(), &files, q).unwrap())
+        .collect();
+    for (m, n) in [(&m, 2usize), (&m, 3), (&m, 8), (&m, 9), (&quantized[0], 3), (&quantized[1], 3)] {
+        let mut together: Vec<_> = (0..n)
+            .map(|k| {
+                let mut s = m.new_session();
+                m.forward_hidden(&mut s, &toks(3 + 2 * k, k as u32));
+                s
+            })
+            .collect();
+        let mut alone = together.clone();
+        let v = m.cfg.vocab_size;
+        for step in 0..5u32 {
+            let t: Vec<u32> = (0..n as u32).map(|k| (k * 31 + step * 7 + 2) % 256).collect();
+            let all = m
+                .gpu_step_batch(&mut together, &t, true, false)
+                .expect("no plan for several conversations");
+            for (k, s) in alone.iter_mut().enumerate() {
+                let one = m.forward(s, &[t[k]]);
+                assert!(
+                    bits(&one) == bits(&all[k * v..(k + 1) * v]),
+                    "{n} together, step {step}: row {k} is not its step alone"
+                );
+            }
+        }
+        // (And a step alone after steps together reads the states they left.)
+        for (a, b) in together.iter_mut().zip(alone.iter_mut()) {
+            assert!(bits(&m.forward(a, &[9])) == bits(&m.forward(b, &[9])), "{n}: the step after");
+        }
+    }
     true
 }
 
