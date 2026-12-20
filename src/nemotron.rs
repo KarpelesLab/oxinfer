@@ -60,7 +60,6 @@ use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
 use crate::model::{
     LayerCache, Lin, Quant, Table, attention, attention_prefill, linear, linear_grouped, linear_multi, load_lin, load_lin_experts,
-    table_quant,
 };
 use crate::moe::route_sigmoid;
 use crate::prof::{self, Cat};
@@ -975,6 +974,18 @@ fn stored(files: &ModelFiles, name: &str) -> bool {
     files.has(name) || files.has(&format!("{name}.q8")) || files.has(&format!("{name}.q4"))
 }
 
+/// The precision `--save-quantized` stores this family's embedding table in (`None`: not a
+/// Nemotron-H checkpoint). Under `--quant q4` it is q8, as the matrices every token goes
+/// through (`Loader::quant_of`): on Cascade 3 a copy with the table in 4 bits was 0.131 nats
+/// from the bf16 model over 161 positions of text where the load from bf16 (whose table stays
+/// in bf16) is at 0.066, for 0.18 GB of a file of 18. `OXINFER_TABLE_QUANT` overrides it as
+/// for the other families.
+pub fn saved_table_quant(files: &ModelFiles, quant: Quant) -> Option<Quant> {
+    NAMES.iter().find(|n| stored(files, n.embed) && files.has(n.norm))?;
+    let env = std::env::var("OXINFER_TABLE_QUANT").ok().and_then(|v| Quant::parse(&v));
+    Some(env.unwrap_or(if quant == Quant::Q4 { Quant::Q8 } else { quant }))
+}
+
 impl<'a> NemotronModel<'a> {
     pub fn load(cfg: NemotronConfig, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
         let quant = Quant::stored(files).unwrap_or(quant);
@@ -989,7 +1000,7 @@ impl<'a> NemotronModel<'a> {
             exact_f32: files.total_bytes() <= EXACT_F32_BYTES,
         };
         let (h, v) = (cfg.hidden_size, cfg.vocab_size);
-        let embed = Table::load(files, names.embed, v, h, table_quant(quant))?;
+        let embed = Table::load(files, names.embed, v, h, saved_table_quant(files, quant).unwrap_or(quant))?;
         let lm_head = ld.lin(names.head, v, h)?;
         let final_norm = ld.getf(names.norm, h)?;
         let mut layers = Vec::with_capacity(cfg.blocks.len());
@@ -2429,6 +2440,9 @@ pub(crate) mod tests {
                 let saved = NemotronModel::load(NemotronConfig::load(&out).unwrap(), &files, Quant::Bf16).unwrap();
                 assert_eq!(saved.quant, quant);
                 assert_eq!(dense_and_routed(&saved), (true, quant == Quant::Q8), "layout {layout}, saved");
+                // (The copy's table is in q8 for both: one row a token, nothing to save.)
+                assert!(matches!(saved.embed, Table::Q8(_)), "layout {layout}, {quant:?}: the saved table");
+                assert_eq!(saved_table_quant(&from, quant), Some(Quant::Q8));
                 // The copy's embedding rows given to both.
                 let h = saved.cfg.hidden_size;
                 let rows: Vec<Vec<f32>> = ids

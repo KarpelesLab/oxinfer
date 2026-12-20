@@ -6941,7 +6941,8 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     }
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let t0 = Instant::now();
-    let table = crate::model::table_quant(quant);
+    // (What the family's load stores its tables as: Nemotron-H keeps them in q8 under q4.)
+    let table = crate::nemotron::saved_table_quant(files, quant).unwrap_or_else(|| crate::model::table_quant(quant));
     let source = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut meta = vec![
         ("format", "pt"),
