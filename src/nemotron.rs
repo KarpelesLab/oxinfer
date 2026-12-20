@@ -1262,11 +1262,28 @@ impl<'a> NemotronModel<'a> {
     }
 
     /// Most sessions [`Self::host_step_batch`] reads as rows of one pass: what the
-    /// batch-invariant decode kernels take in every format (`kernels::decode_max_tokens`'
-    /// default), so that each row keeps the bits of its one-token pass.
-    const HOST_BATCH: usize = 7;
+    /// batch-invariant decode kernels take, so that each row keeps the bits of its one-token
+    /// pass: 7 rows of bf16 or float32 matrices, 15 of quantized ones (under
+    /// `kernels::decode_max_scope`).
+    fn host_batch_width(&self) -> usize {
+        let float = |l: &Lin| {
+            !matches!(
+                l.as_ref(),
+                crate::gpu::WeightRef::Q8(_) | crate::gpu::WeightRef::Q4(_) | crate::gpu::WeightRef::Gguf(_)
+            )
+        };
+        let mlp = |m: &Mlp| float(&m.up) || float(&m.down);
+        let any = float(&self.lm_head)
+            || self.layers.iter().any(|l| match &l.mixer {
+                Mixer::Mamba(m) => float(&m.in_proj) || float(&m.out_proj),
+                Mixer::Attn(a) => float(&a.q) || float(&a.k) || float(&a.v) || float(&a.o),
+                Mixer::Moe(m) => mlp(&m.shared),
+                Mixer::Mlp(m) => mlp(m),
+            });
+        if any { 7 } else { 15 }
+    }
 
-    /// One token of each of 2 to [`Self::HOST_BATCH`] sessions on the host, the weights read
+    /// One token of each of 2 to [`Self::host_batch_width`] sessions on the host, the weights read
     /// once for all of them: the final-normed hidden states `[sessions, hidden]`, each row the
     /// bits of [`Self::forward_hidden`] of its session's token alone. The matrices every row
     /// goes through (Mamba-2's projections, the attention's, the shared experts, the MLPs)
@@ -1276,9 +1293,12 @@ impl<'a> NemotronModel<'a> {
     /// its own step. None, with nothing run, for sessions with interventions.
     fn host_step_batch(&self, sess: &mut [&mut NemotronSession], toks: &[u32]) -> Option<Vec<f32>> {
         let b = sess.len();
-        if !(2..=Self::HOST_BATCH).contains(&b) || toks.len() != b || sess.iter().any(|s| s.iv.active()) {
+        if !(2..=self.host_batch_width()).contains(&b) || toks.len() != b || sess.iter().any(|s| s.iv.active()) {
             return None;
         }
+        // (Quantized matrices: up to 15 rows on the int8 decode kernels for this thread's
+        // passes, where their default is 7.)
+        let _scope = (b > crate::kernels::decode_max_tokens()).then(|| crate::kernels::decode_max_scope(b));
         let c = &self.cfg;
         let h = c.hidden_size;
         let eps = c.layer_norm_epsilon as f32;
@@ -2104,7 +2124,7 @@ impl NemotronModel<'_> {
     /// [`crate::generate::TextLm::forward_batch`]: one token of each session, the logits after
     /// each, every row the bits of [`Self::forward`] of its session's token alone. On a device,
     /// its plan for several conversations (up to 16 a step); on the host, the weights read
-    /// once for up to [`Self::HOST_BATCH`] of them ([`Self::host_step_batch`]); one after the
+    /// once for up to 7 (bf16) or 15 (quantized) of them ([`Self::host_step_batch`]); one after the
     /// other where neither takes them.
     pub fn forward_batch(&self, sess: &mut [&mut NemotronSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = sess.len();
@@ -2132,11 +2152,12 @@ impl NemotronModel<'_> {
         if crate::gpu::active().is_some() {
             return one_by_one(sess, tokens);
         }
-        // Rows of at most `HOST_BATCH`, split evenly (8 as 4 and 4).
-        let per = b.div_ceil(b.div_ceil(Self::HOST_BATCH));
+        // Rows of at most the kernels' width, split evenly (8 bf16 sessions as 4 and 4).
+        let per = b.div_ceil(b.div_ceil(self.host_batch_width()));
         for (ss, tt) in sess.chunks_mut(per).zip(tokens.chunks(per)) {
             match self.host_step_batch(ss, tt) {
                 Some(hs) => {
+                    let _scope = (ss.len() > crate::kernels::decode_max_tokens()).then(|| crate::kernels::decode_max_scope(ss.len()));
                     let logits = self.logits(&hs, ss.len());
                     out.extend(logits.chunks(v).map(<[f32]>::to_vec));
                     debug_assert_eq!(hs.len(), ss.len() * h);
@@ -2547,10 +2568,11 @@ pub(crate) mod tests {
     }
 
     /// Requests at once on the CPU: one token of each of several sessions read together
-    /// ([`NemotronModel::forward_batch`], the weights once for up to 7 rows) gives each
+    /// ([`NemotronModel::forward_batch`], the weights once for up to 7 rows, 15 of quantized
+    /// matrices) gives each
     /// session the logits of its own step, bit for bit, and leaves it the states of that
     /// step: in float32 (the tiny checkpoint as it is), bf16, q8, q4 and from a GGUF file,
-    /// for 2, 3, 7, 8 and 9 sessions of different lengths.
+    /// for 2 to 16 sessions of different lengths.
     #[test]
     fn requests_at_once_read_the_weights_once_on_the_cpu() {
         crate::pool::init(3);
@@ -2561,7 +2583,7 @@ pub(crate) mod tests {
             "intermediate_size": 64, "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64,
         });
         let check = |what: &str, m: &NemotronModel| {
-            for n in [2usize, 3, 7, 8, 9] {
+            for n in [2usize, 3, 7, 8, 9, 15, 16] {
                 let mut together: Vec<NemotronSession> = (0..n)
                     .map(|k| {
                         let mut s = m.new_session();
