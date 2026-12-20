@@ -750,7 +750,7 @@ impl<'a> Loader<'a, '_> {
     /// / `down_projs`, `[n, n_in, n_out]`).
     fn experts(&self, ep: &str, kind: &str, n: usize, n_out: usize, n_in: usize) -> Result<Vec<Lin<'a>>> {
         let stacked = format!("{ep}{kind}_proj");
-        if self.files.has(&stacked) || self.files.has(&format!("{stacked}.q8")) || self.files.has(&format!("{stacked}.q4")) {
+        if stored(self.files, &stacked) {
             // Stacked float32 experts (a tiny reference checkpoint): exact, one view per expert.
             if let Some(info) = self.files.info(&stacked)
                 && self.exact_f32
@@ -770,7 +770,7 @@ impl<'a> Loader<'a, '_> {
             }
             return load_lin_experts(self.files, &stacked, n, n_out, n_in, self.quant);
         }
-        if self.files.has(&format!("{ep}0.{kind}_proj.weight")) {
+        if stored(self.files, &format!("{ep}0.{kind}_proj.weight")) {
             return (0..n)
                 .map(|e| self.lin(&format!("{ep}{e}.{kind}_proj.weight"), n_out, n_in))
                 .collect();
@@ -943,12 +943,18 @@ fn relu2(x: &mut [f32]) {
     }
 }
 
+/// Whether the checkpoint holds tensor `name`, as released or as `--save-quantized` writes a
+/// matrix (`{name}.q8` / `{name}.q4`).
+fn stored(files: &ModelFiles, name: &str) -> bool {
+    files.has(name) || files.has(&format!("{name}.q8")) || files.has(&format!("{name}.q4"))
+}
+
 impl<'a> NemotronModel<'a> {
     pub fn load(cfg: NemotronConfig, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
         let quant = Quant::stored(files).unwrap_or(quant);
         let names = NAMES
             .iter()
-            .find(|n| files.has(n.embed))
+            .find(|n| stored(files, n.embed))
             .context("cannot find the token embedding (backbone.embeddings.weight, model.embeddings.weight or llm.model.embed_tokens.weight) in the checkpoint")?;
         let ld = Loader {
             files,
@@ -2328,6 +2334,64 @@ pub(crate) mod tests {
     /// history and the attention cache carry over), the three checkpoint layouts load the same
     /// model, an embedding override is the token whose embedding it is, and a steered residual
     /// point changes the logits.
+    /// `--save-quantized`: a checkpoint written with its matrices quantized loads, in the
+    /// three layouts (until December 2026 the copy of a release, one module per expert, did
+    /// not load: "cannot find the token embedding", its embedding and experts being looked
+    /// for under their float names only; nor did the two others' for the embedding), and computes
+    /// what the quantization at load does, bit for bit, from the same embeddings (the copy's
+    /// table is quantized too, which a load from bf16 leaves as it is).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn saved_quantized_checkpoints_load() {
+        crate::pool::init(3);
+        let base = crate::testdir::path("nemotron-saved");
+        let ids: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % 48).collect();
+        let sizes = serde_json::json!({
+            "torch_dtype": "bfloat16", "hidden_size": 64, "head_dim": 16, "mamba_head_dim": 32, "ssm_state_size": 32,
+            "intermediate_size": 64, "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64,
+        });
+        for layout in 0..3 {
+            for quant in [Quant::Q8, Quant::Q4] {
+                let src = base.join(format!("{layout}-{}", quant.as_str()));
+                let (cfg, json) = tiny::write_tiny(&src, layout, tiny::tiny_json(48, sizes.clone()));
+                std::fs::write(src.join("config.json"), json.to_string()).unwrap();
+                let from = ModelFiles::open(&src, true).unwrap();
+                let loaded = NemotronModel::load(cfg, &from, quant).unwrap();
+                let out = src.join("saved");
+                crate::engine::save_quantized(&src, &out, &from, quant).unwrap();
+                let files = ModelFiles::open(&out, true).unwrap();
+                assert!(!files.has(NAMES[layout].embed), "the copy holds the embedding as bf16");
+                let saved = NemotronModel::load(NemotronConfig::load(&out).unwrap(), &files, Quant::Bf16).unwrap();
+                assert_eq!(saved.quant, quant);
+                // The copy's embedding rows given to both.
+                let h = saved.cfg.hidden_size;
+                let rows: Vec<Vec<f32>> = ids
+                    .iter()
+                    .map(|&t| {
+                        let mut e = vec![0f32; h];
+                        saved.embed_row(t, &mut e);
+                        e
+                    })
+                    .collect();
+                let mm: Vec<(usize, &[f32])> = rows.iter().enumerate().map(|(i, e)| (i, &e[..])).collect();
+                let run = |m: &NemotronModel| {
+                    let hs = m.forward_hidden_mm(&mut m.new_session(), &ids, &mm);
+                    m.logits(&hs, ids.len())
+                };
+                let (want, got) = (run(&loaded), run(&saved));
+                assert!(want.iter().all(|x| x.is_finite()));
+                assert!(
+                    want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "layout {layout}, {}: the saved checkpoint computes something else",
+                    quant.as_str()
+                );
+                // And its own rows are the quantized table's: close to the release's.
+                let own = saved.forward(&mut saved.new_session(), &ids);
+                assert!(own.iter().all(|x| x.is_finite()));
+            }
+        }
+    }
+
     #[test]
     fn passes_layouts_and_overrides_agree() {
         crate::pool::init(3);
