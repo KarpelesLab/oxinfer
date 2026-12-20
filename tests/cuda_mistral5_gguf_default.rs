@@ -107,8 +107,9 @@ fn mistral5_gguf_experts_by_default() {
         };
         let scale = reference.iter().fold(0f32, |a, b| a.max(b.abs()));
         let d = diff(&alone, &reference);
-        eprintln!("{kind}: steps within {d:.2e} of the CPU's (states up to {scale:.2}), {locked} bytes locked");
-        assert!(d <= 3e-3 * scale, "{kind}: the steps differ from the CPU's by {d} (up to {scale})");
+        let limit = 3e-3 * scale;
+        eprintln!("{kind}: steps within {d:.2e} of the CPU's (states up to {scale:.2}, limit {limit:.2e}), {locked} bytes locked");
+        assert!(d <= limit, "{kind}: the steps differ from the CPU's by {d} (limit {limit})");
         // The long pass after the steps is the one before them: what the steps locked does
         // not move its experts to the device.
         assert!(bits(&run(40, 80), &whole), "{kind}: a long pass changed once experts were locked");

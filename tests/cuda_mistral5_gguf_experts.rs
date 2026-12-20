@@ -166,28 +166,25 @@ fn mistral5_gguf_experts_on_the_device() {
             })
         };
         let scale = cpu.iter().fold(0f32, |a, b| a.max(b.abs()));
-        let d = diff(&alone, &cpu);
-        eprintln!(
-            "{kind}: steps within {d:.2e} of the CPU's over the same values (states up to {scale:.2}), {n} submissions, {locked} bytes \
-             locked"
-        );
         let quantized = oxinfer::gpu::on_cpu(|| run(1, 21));
+        // With the experts on the host the reference uses its kernels over the format.
+        let reference = if in_place { &cpu } else { &quantized };
+        let format = if in_place { "float32" } else { "quantized" };
+        let d = diff(&alone, reference);
+        let limit = 3e-3 * scale;
+        eprintln!(
+            "{kind}: steps within {d:.2e} of the CPU's ({format} reference, limit {limit:.2e}), \
+             {n} submissions, {locked} bytes locked"
+        );
         eprintln!(
             "{kind}: the CPU's steps over the format are {:.2e} from its steps over the values, {:.2e} from the device's",
             diff(&quantized, &cpu),
             diff(&quantized, &alone)
         );
-        if in_place {
-            assert!(d <= 3e-3 * scale, "{kind}: the steps differ from the CPU's by {d} (up to {scale})");
-        } else {
-            // The experts are the host's (a card with its own memory, a row length the
-            // kernels do not read whole): its kernels over the format, as on the CPU.
-            let d = diff(&quantized, &alone);
-            assert!(
-                d <= 3e-3 * scale,
-                "{kind}: with the experts on the host the steps are {d} from the CPU's (up to {scale})"
-            );
-        }
+        assert!(
+            d <= limit,
+            "{kind}: the steps differ from the CPU's by {d} ({format} reference, limit {limit})"
+        );
         // Passes of up to 7 tokens are their tokens' steps.
         for k in [2usize, 5, 7] {
             assert!(bits(&run(k, 21), &alone), "{kind}: passes of {k} tokens are not their steps' bits");
