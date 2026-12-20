@@ -498,12 +498,12 @@ pub const CATALOG: &[Model] = &[
         .speed(6.44, 52)
         .q4_reads(2.85)
         .moe()
-        .note("thinking kept across turns by its template; no MTP, no speculative decoding (Mamba-2 state)"),
+        .note("calls tools with thinking on (think=on; without it the model answers without calling); thinking kept across turns by its template; no speculative decoding (Mamba-2 state)"),
     Model::new("Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M", Kind::Chat, 31.6, 24.5, AGENT)
         .fixed(Format::GgufQ4, "GGUF Q4_K_M")
         .speed(2.47, 52)
         .moe()
-        .note("Cascade 3 in GGUF; also :Q4_0-experts-Q8_0 (18.9 GB) and mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"),
+        .note("Cascade 3 in GGUF (tools: with think=on); also :Q4_0-experts-Q8_0 (18.9 GB) and mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"),
     Model::new("MiniMaxAI/SynLogic-32B", Kind::Chat, 32.8, 66.0, &[Text]).note("a Qwen2.5 fine-tune"),
     Model::new("Qwen/Qwen3.6-35B-A3B", Kind::Chat, 35.0, 69.0, AGENT)
         .speed(6.0, 40)
