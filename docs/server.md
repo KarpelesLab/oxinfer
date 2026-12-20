@@ -302,7 +302,9 @@ nothing a client sends as thinking reaches the model. Servers that share a key a
 other's blocks, and a set key keeps them valid across restarts.
 `/v1/messages/count_tokens` counts the system prompt, messages and tool definitions with the
 model's tokenizer (loading it if needed), plus four tokens per message for the template: an
-estimate within a few tokens. For DeepSeek V4 / V4.1 it is the
+estimate within a few tokens. For models that render whole conversations, including
+Muse Glimmer and DeepSeek V4 / V4.1, it uses the
+[conversation date](sessions.md) known to the model's pool and returns the
 token count of the prompt `/v1/messages` would feed (equal to that request's `input_tokens`
 plus `cache_read_input_tokens` on a round of tool calling in thinking mode,
 `tests/server.rs` `deepseek_chat_follows_the_encoder`), computed without waiting for a

@@ -5255,6 +5255,57 @@ fn a_noon() -> i64 {
     t - (secs(11..13) * 3600 + secs(14..16) * 60 + secs(17..19)) + 12 * 3600
 }
 
+/// Give the tiny byte tokenizer one whole date as a token. Counting with the
+/// wrong day then differs by nine tokens even though both dates have ten bytes.
+#[test]
+fn count_tokens_uses_the_conversation_date_without_starting_a_turn() {
+    let noon = a_noon();
+    let date = &oxinfer::tools::local_at(noon).0[..10];
+    let dir = oxinfer::testdir::path("server-count-date");
+    oxinfer::glimmer::tiny::write_engine_model(&dir).unwrap();
+    let mut tok = oxinfer::glimmer::tiny::tiny_tokenizer();
+    let id = oxinfer::glimmer::tiny::TINY_VOCAB - 1;
+    tok["model"]["vocab"][date] = json!(id);
+    let mut added = tok["added_tokens"][0].clone();
+    added["id"] = json!(id);
+    added["content"] = json!(date);
+    tok["added_tokens"].as_array_mut().unwrap().push(added);
+    std::fs::write(dir.join("tokenizer.json"), tok.to_string()).unwrap();
+
+    let clock = oxinfer::clock::PromptClock::at(noon);
+    let mut opts = options(&format!("model=g={},device=cpu; listen=127.0.0.1:0; log=0", dir.display())).unwrap();
+    opts.prompt_clock = clock.clone();
+    let s = http::start(Api::new(opts).unwrap()).unwrap();
+    let post = |path, messages: &[Value]| {
+        let body = json!({"model": "g", "messages": messages, "max_tokens": 2, "temperature": 0});
+        let (st, out) = request(s.addr(), "POST", path, &body.to_string());
+        assert_eq!(st, 200, "{out}");
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let count = |messages: &[Value]| post("/v1/messages/count_tokens", messages)["input_tokens"].as_u64().unwrap();
+    let send = |messages: &[Value]| {
+        let v = post("/v1/messages", messages);
+        let usage = &v["usage"];
+        usage["input_tokens"].as_u64().unwrap() + usage["cache_read_input_tokens"].as_u64().unwrap()
+    };
+    let messages = [
+        json!({"role": "user", "content": "Name a library."}),
+        json!({"role": "assistant", "content": "Alexandria."}),
+        json!({"role": "user", "content": "Where is it?"}),
+    ];
+    let opening = &messages[..1];
+    let first = count(opening);
+    assert_eq!(send(opening), first);
+    let next = count(&messages);
+    clock.set(noon + 2 * 86400);
+    // Previewing the same opening as a new chat must leave the original date alone.
+    assert_eq!(count(opening), first + 9);
+    assert_eq!(count(&messages), next);
+    assert_eq!(send(&messages), next);
+    s.stop().unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// A conversation keeps the date of its first turn on both chat endpoints, where the chat
 /// template writes the date itself (Muse Glimmer's `Current date:`, Llama 3's `Today Date:`,
 /// under the request's own system message): its second turn two days later is the prompt of

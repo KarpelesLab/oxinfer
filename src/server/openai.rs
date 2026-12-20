@@ -2005,7 +2005,8 @@ fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
 /// definitions with the model's tokenizer (loading the model if needed), plus a few per message
 /// for the template's markers: an estimate within a few tokens of the formatted prompt.
 ///
-/// For a model whose chat format renders whole conversations (DeepSeek V4 / V4.1) the count is
+/// For a model whose chat format renders whole conversations (including Muse Glimmer and
+/// DeepSeek V4 / V4.1) the count is
 /// exact: the tokens of the prompt `/v1/messages` would feed ([`exact_count`]), the positions
 /// of DeepSeek V4.1's images included.
 pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
@@ -2091,6 +2092,13 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     let mut c = ChatConfig::default();
     configure_chat(&mut c, &spec, req.think, &req.tools, req.params.max_tokens);
     req.configure_effort(fmt, &mut c, &spec);
+    // Follow Engine::chat's date precedence without opening a session or dating a new turn.
+    let started = lease
+        .pool
+        .conversation_time(&c.system, &messages)
+        .or_else(super::activity::conversation_time)
+        .unwrap_or_else(|| api.opts.prompt_clock.now());
+    let _date = crate::clock::prompt_dated(started);
     let ids = crate::engine::conversation_ids_with(fmt, lease.pool.tokenizer(), &c, &messages, &mut |media| {
         lease
             .pool

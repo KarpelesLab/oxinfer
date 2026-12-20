@@ -283,6 +283,8 @@ pub struct EnginePool {
     slots: Arc<Vec<Slot>>,
     tok: Tokenizer,
     fmt: &'static (dyn crate::chat::ChatFormat + Sync),
+    /// Shared with the sessions so a prompt can be counted while they are busy.
+    dates: Arc<Mutex<conversation::ConversationDates>>,
     /// The model's folder and where its vision tower comes from
     /// ([`EnginePool::media_placeholders`]).
     media: (std::path::PathBuf, crate::pixtral::Mmproj),
@@ -527,6 +529,7 @@ impl EnginePool {
             }
         }
         let (tok, fmt) = (engines[0].tok.clone(), engines[0].chat_format());
+        let dates = engines[0].dates.clone();
         let media = (engines[0].info.path.clone(), engines[0].mmproj.clone());
         let slots: Arc<Vec<Slot>> = Arc::new(
             engines
@@ -571,6 +574,7 @@ impl EnginePool {
         Self {
             tok,
             fmt,
+            dates,
             media,
             slots,
             group,
@@ -876,6 +880,14 @@ impl EnginePool {
     /// The model's chat format ([`Engine::chat_format`]).
     pub fn chat_format(&self) -> &'static (dyn crate::chat::ChatFormat + Sync) {
         self.fmt
+    }
+
+    /// The start time kept for this continuation, in seconds since the Unix epoch.
+    /// A first turn or an unknown conversation returns `None`. This lookup takes no
+    /// session and records no new turn. Use it with [`crate::clock::prompt_dated`] when
+    /// counting the tokens of a prompt with [`crate::engine::conversation_ids_with`].
+    pub fn conversation_time(&self, system: &SystemPrompt, messages: &[Message]) -> Option<i64> {
+        conversation::ConversationDates::lookup(&self.dates, system, messages)
     }
 
     /// The placeholders of a message's attachments as the engine writes them in the prompt,

@@ -485,6 +485,12 @@ changed, and no chat format reads the clock itself. What follows:
   forwards (`X-Oxinfer-Conversation-Time`, read on forwarded requests only): a machine that
   never saw the conversation dates it so, and gives the prompt the first machine would have.
 
+For formats that render the whole conversation, `POST /v1/messages/count_tokens` uses the
+date the model's session pool remembers for a continuation. Counting a first turn uses
+today's date and leaves any earlier conversation with the same opening untouched. A count
+takes no session and saves no date. If the pool has no record of the conversation, the
+server uses the forwarded start time when available, then its own clock.
+
 What does not hold: a conversation is dated today when nothing knows it any more (8192 other
 hashes came since, a restart without a prompt cache, a prompt cache directory that was
 replaced), and its prompt is then computed again once; a conversation that moves to another
@@ -494,7 +500,7 @@ date of the latest conversation that opened with the same first messages when th
 (that server knows a conversation by its system prompt and first message, or by its
 `X-Session-Id`, not by its later messages); the date is
 the local one of the machine that renders, so two machines in two time zones may write two days
-for one time; `POST /v1/messages/count_tokens` counts the prompt with today's date; and each new conversation has the date of its day, so the
+for one time. Each new conversation has the date of its day, so the
 stored prefix that conversations share (the system part) is computed once more on each new day.
 
 On the tiny checkpoints of the tests (CPU), the second turn of a conversation two days after

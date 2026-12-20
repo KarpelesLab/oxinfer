@@ -307,6 +307,16 @@ impl ConversationDates {
         keys.iter().rev().find_map(|k| self.kept.get(k)).map(|d| d.0)
     }
 
+    /// Looks up a continuation without recording a turn or changing the eviction order.
+    /// Hash the messages before taking the lock shared by all sessions.
+    pub(super) fn lookup(dates: &std::sync::Mutex<Self>, system: &SystemPrompt, messages: &[Message]) -> Option<i64> {
+        if !Self::opening(messages).1 {
+            return None;
+        }
+        let keys = Self::keys(system, messages);
+        dates.lock().unwrap_or_else(|e| e.into_inner()).find(&keys)
+    }
+
     fn touch(&mut self, key: u64) {
         self.used += 1;
         if let Some(d) = self.kept.get_mut(&key) {
@@ -1195,11 +1205,9 @@ impl Engine {
     /// the one its caller knows it by ([`Engine::set_conversation_time`]), else now
     /// ([`EngineOptions::prompt_clock`]).
     fn conversation_time(&self, messages: &[Message]) -> i64 {
-        let known = ConversationDates::opening(messages).1.then(|| {
-            let keys = ConversationDates::keys(&self.config.system, messages);
-            self.dates.lock().unwrap_or_else(|e| e.into_inner()).find(&keys)
-        });
-        known.flatten().or(self.conversation_time).unwrap_or_else(|| self.clock.now())
+        ConversationDates::lookup(&self.dates, &self.config.system, messages)
+            .or(self.conversation_time)
+            .unwrap_or_else(|| self.clock.now())
     }
 
     /// Dates the prompts rendered on this thread while the guard lives as the conversation of
