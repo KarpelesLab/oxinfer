@@ -6,7 +6,12 @@
 //!
 //! ```text
 //! nemotron_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]
+//! nemotron_check --write-tiny DIR [PATTERN]
 //! ```
+//!
+//! `--write-tiny` writes a tiny random checkpoint in the release's layout (`config.json` and
+//! `model.safetensors`; PATTERN: its blocks as a `hybrid_override_pattern`, default `ME*EM-`),
+//! which `tools/ref_nemotron_h.py`, the numpy reference of the released models, is tried on.
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
 //! token-by-token decode, the largest logit difference, the mean KL divergence and the agreement
@@ -76,6 +81,15 @@ fn main() -> Result<()> {
     let usage = "usage: nemotron_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]";
     let model = args.next().context(usage)?;
     let refp = args.next().context(usage)?;
+    if model == "--write-tiny" {
+        let mut over = serde_json::json!({"torch_dtype": "bfloat16", "conv_kernel": 4, "layer_norm_epsilon": 1e-5});
+        if let Some(pattern) = args.next() {
+            over["hybrid_override_pattern"] = pattern.into();
+        }
+        let (_, config) = oxinfer::nemotron::tiny::write_tiny(Path::new(&refp), 1, oxinfer::nemotron::tiny::tiny_json(300, over));
+        std::fs::write(Path::new(&refp).join("config.json"), config.to_string())?;
+        return Ok(());
+    }
     let (mut chunk, mut cpu, mut mmap) = (None, false, false);
     let mut quant = oxinfer::model::Quant::Bf16;
     let mut dump: Option<String> = None;

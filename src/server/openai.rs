@@ -3108,6 +3108,137 @@ mod tests {
         assert_eq!(sys["messages"][0], json!({"role": "system", "content": "x"}));
     }
 
+    /// Requests for Nemotron-Labs Cascade 3 through both APIs render as its chat template does:
+    /// every conversation of `tests/data/nemotron_chat.json` (`tools/ref_nemotron_chat.py`) as
+    /// an OpenAI request (calls with their arguments as JSON text, results by call id,
+    /// `reasoning_content`, `enable_thinking` and `truncate_history_thinking` under
+    /// `chat_template_kwargs`) and as an Anthropic one (signed thinking blocks, `tool_use` and
+    /// `tool_result` blocks), which merges consecutive user messages into one turn.
+    #[test]
+    fn nemotron_cascade3_requests_render_as_the_template() {
+        let f = &crate::chat::NEMOTRON_CASCADE3;
+        let signer = super::super::sign::ThinkingSigner::new(Some("k"));
+        let fixture: Value = serde_json::from_str(include_str!("../../tests/data/nemotron_chat.json")).unwrap();
+        let render = |body: &Value| -> String {
+            let r = ChatRequest::parse(body).unwrap();
+            let messages: Vec<Message> = r.messages.iter().map(|m| m.to_message(Attachments::default())).collect();
+            let mut c = ChatConfig {
+                system: SystemPrompt::None,
+                think: r.think == Some(true),
+                tools: r.tools.clone(),
+                ..Default::default()
+            };
+            r.configure_effort(f, &mut c, &super::super::ModelSpec::new("x").unwrap());
+            crate::engine::render_conversation(f, &c, &messages, &String::new, &mut |_| Ok(String::new()))
+                .unwrap()
+                .to_string()
+        };
+        let tools = |case: &Value, anthropic: bool| -> Vec<Value> {
+            let all = case["tools"].as_array().unwrap().iter();
+            all.map(|t| match anthropic {
+                true => json!({"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}),
+                false => json!({"type": "function", "function": t}),
+            })
+            .collect()
+        };
+        let (mut openai, mut anthropic) = (0, 0);
+        for case in fixture["cascade3"]["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let want = case["text"].as_str().unwrap();
+            let messages = case["messages"].as_array().unwrap();
+            let kwargs = |mut k: Value| {
+                if let Some(keep) = case["keep"].as_bool() {
+                    k["truncate_history_thinking"] = (!keep).into();
+                }
+                k
+            };
+
+            // OpenAI's.
+            let mut out = Vec::new();
+            let mut ids: Vec<String> = Vec::new();
+            for m in messages {
+                let mut o = json!({"role": m["role"], "content": m["content"]});
+                if let Some(r) = m.get("reasoning_content") {
+                    o["reasoning_content"] = r.clone();
+                }
+                if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                    ids = (0..calls.len()).map(|i| format!("call_{}_{i}", out.len())).collect();
+                    let calls = calls.iter().zip(&ids).map(|(c, id)| {
+                        json!({"id": id, "type": "function", "function": {"name": c["name"], "arguments": c["arguments"].to_string()}})
+                    });
+                    o["tool_calls"] = calls.collect();
+                    ids.reverse();
+                }
+                if m["role"] == "tool" {
+                    o["tool_call_id"] = ids.pop().unwrap().into();
+                }
+                out.push(o);
+            }
+            let mut body =
+                json!({"model": "m", "messages": out, "chat_template_kwargs": kwargs(json!({"enable_thinking": case["think"]}))});
+            if !case["tools"].as_array().unwrap().is_empty() {
+                body["tools"] = tools(case, false).into();
+            }
+            assert_eq!(render(&body), want, "OpenAI: {name}");
+            openai += 1;
+
+            // Anthropic's (one user turn for consecutive user messages: not the template's).
+            if name.contains("consecutive user messages") {
+                continue;
+            }
+            let mut out: Vec<Value> = Vec::new();
+            let mut ids: Vec<String> = Vec::new();
+            let system = messages.first().filter(|m| m["role"] == "system");
+            for m in messages.iter().skip(system.is_some() as usize) {
+                match m["role"].as_str().unwrap() {
+                    "assistant" => {
+                        let mut blocks = Vec::new();
+                        if let Some(r) = m.get("reasoning_content").and_then(Value::as_str) {
+                            blocks.push(json!({"type": "thinking", "thinking": r, "signature": signer.sign(r)}));
+                        }
+                        blocks.push(json!({"type": "text", "text": m["content"]}));
+                        let calls = m.get("tool_calls").and_then(Value::as_array).map(|c| &c[..]).unwrap_or_default();
+                        ids = (0..calls.len()).map(|i| format!("toolu_{}_{i}", out.len())).collect();
+                        for (c, id) in calls.iter().zip(&ids) {
+                            blocks.push(json!({"type": "tool_use", "id": id, "name": c["name"], "input": c["arguments"]}));
+                        }
+                        ids.reverse();
+                        out.push(json!({"role": "assistant", "content": blocks}));
+                    }
+                    "tool" => {
+                        let block = json!({"type": "tool_result", "tool_use_id": ids.pop().unwrap(), "content": m["content"]});
+                        match out
+                            .last_mut()
+                            .filter(|p| p["role"] == "user" && p["content"][0]["type"] == "tool_result")
+                        {
+                            Some(prev) => prev["content"].as_array_mut().unwrap().push(block),
+                            None => out.push(json!({"role": "user", "content": [block]})),
+                        }
+                    }
+                    _ => out.push(json!({"role": m["role"], "content": m["content"]})),
+                }
+            }
+            let mut body = json!({"model": "m", "max_tokens": 8, "messages": out});
+            body["thinking"] = match case["think"] == true {
+                true => json!({"type": "enabled", "budget_tokens": 1024}),
+                false => json!({"type": "disabled"}),
+            };
+            if let Some(s) = system {
+                body["system"] = s["content"].clone();
+            }
+            if let Some(keep) = case["keep"].as_bool() {
+                body["truncate_history_thinking"] = (!keep).into();
+            }
+            if !case["tools"].as_array().unwrap().is_empty() {
+                body["tools"] = tools(case, true).into();
+            }
+            let body = anthropic_to_openai(&body, Some(&signer)).unwrap();
+            assert_eq!(render(&body), want, "Anthropic: {name}");
+            anthropic += 1;
+        }
+        assert_eq!((openai, anthropic), (42, 40));
+    }
+
     #[test]
     fn anthropic_thinking_blocks() {
         let signer = super::super::sign::ThinkingSigner::new(Some("k"));

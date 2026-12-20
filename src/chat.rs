@@ -2755,7 +2755,9 @@ impl NemotronChat {
             }
             // Only a closed block is dropped.
             return match content.rfind("</think>") {
-                Some(end) if content.contains("<think>") => format!("<think></think>{}", &content[end + "</think>".len()..]).trim().to_string(),
+                Some(end) if content.contains("<think>") => {
+                    format!("<think></think>{}", &content[end + "</think>".len()..]).trim().to_string()
+                }
                 _ => content.trim().to_string(),
             };
         }
@@ -3831,11 +3833,21 @@ mod tests {
             arguments: args,
         };
         let reply = f.assistant_text("", std::slice::from_ref(&call));
-        assert_eq!(reply, "\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>\n");
+        assert_eq!(
+            reply,
+            "\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>\n"
+        );
         assert_eq!(f.parse_tool_calls(&reply), vec![call]);
         // The default system prompt of Cascade 2's template, and none for the others.
-        assert!(NEMOTRON_CASCADE2.conversation_start(None, false).starts_with("<|im_start|>system\nYou are a helpful and harmless assistant.\n\n"));
-        assert_eq!(NEMOTRON_CASCADE2.conversation_start(Some(""), false), "<|im_start|>system\n<|im_end|>\n");
+        assert!(
+            NEMOTRON_CASCADE2
+                .conversation_start(None, false)
+                .starts_with("<|im_start|>system\nYou are a helpful and harmless assistant.\n\n")
+        );
+        assert_eq!(
+            NEMOTRON_CASCADE2.conversation_start(Some(""), false),
+            "<|im_start|>system\n<|im_end|>\n"
+        );
         assert_eq!(f.conversation_start(None, false), "<|im_start|>system\n<|im_end|>\n");
     }
 

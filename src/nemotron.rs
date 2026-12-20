@@ -1,6 +1,8 @@
 //! NVIDIA Nemotron-H text models, as transformers' `NemotronHForCausalLM` (`nemotron_h`:
-//! nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 and the earlier Nemotron 3 / Nemotron-H
-//! releases; llama.cpp `nemotron_h` / `nemotron_h_moe`), and the language model of
+//! nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16, nvidia/Nemotron-Labs-Cascade-3-30B-A3B and
+//! the earlier Nemotron 3 / Nemotron-Cascade / Nemotron-H releases, whose own
+//! `modeling_nemotron_h.py` defines the same model; llama.cpp `nemotron_h` / `nemotron_h_moe`),
+//! and the language model of
 //! nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B (`nemo_speechlm`; the audio side is
 //! [`crate::nemotron_asr`]).
 //!
@@ -27,6 +29,14 @@
 //! at `time_step_min` (0.001, the lower end of the range `dt_bias` is initialized in) while its
 //! cached one-token step does not, so its uncached forward and its cached decoding differ
 //! wherever a head's `dt` is below that; [`NemotronSession::dt_min`] reproduces either.
+//!
+//! The heads of a group share `B` and `C`, head `h` being of group `h / (heads / groups)`: the
+//! Mamba kernels (which the releases run on, `use_mamba_kernels`), transformers and the
+//! one-token step of the releases' own `modeling_nemotron_h.py`. The PyTorch fallback of that
+//! file for several tokens, in the version Nemotron-Cascade 2 and Nemotron-Labs Cascade 3
+//! ship, tiles the groups instead (`B.repeat`, head `h` of group `h % groups`; Nemotron 3
+//! Nano's version has `repeat_interleave`): a prompt run through it is another function than
+//! its own cached steps, and is not reproduced here.
 //!
 //! Checkpoints, told apart by their tensor names:
 //!
@@ -2171,6 +2181,52 @@ pub(crate) mod tests {
         );
         // The MTP block after the model's.
         assert_eq!(gguf_name("blk.52.attn_q.weight", &[2688, 4096], 52), None);
+    }
+
+    /// The `config.json` of nvidia/Nemotron-Labs-Cascade-3-30B-A3B (the keys the model is built
+    /// from; Nemotron-Cascade 2 and Nemotron 3 Nano have the same): its blocks, given as a
+    /// pattern, are those Nemotron 3.5 Lightning lists by name, the sizes are Lightning's, and
+    /// the time step is not clamped (the config names no limit; the release's own code takes
+    /// `(0, inf)` then).
+    #[test]
+    fn cascade3_config() {
+        let j = json!({
+            "model_type": "nemotron_h", "hidden_size": 2688, "vocab_size": 131072,
+            "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+            "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128, "mamba_num_heads": 64,
+            "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4, "intermediate_size": 1856,
+            "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "n_routed_experts": 128,
+            "n_shared_experts": 1, "num_experts_per_tok": 6, "n_group": 1, "topk_group": 1, "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5, "layer_norm_epsilon": 1e-05, "mlp_hidden_act": "relu2",
+            "mamba_hidden_act": "silu", "mlp_bias": false, "use_bias": false, "use_conv_bias": true,
+            "mamba_proj_bias": false, "attention_bias": false, "time_step_min": 0.001, "time_step_max": 0.1,
+            "time_step_floor": 0.0001, "chunk_size": 128, "max_position_embeddings": 1048576,
+            "num_hidden_layers": 52,
+        });
+        let c = NemotronConfig::from_json(&j).unwrap();
+        assert_eq!(c.num_hidden_layers(), 52);
+        assert_eq!(c.describe(), "23 Mamba-2, 6 attention, 23 MoE");
+        // NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16's `layers_block_type`.
+        let (m, e, a) = ("mamba", "moe", "attention");
+        let lightning = [
+            m, e, m, e, m, a, e, m, e, m, e, m, a, e, m, e, m, e, m, a, e, m, e, m, e, m, a, e, m, e, m, e, m, a, e, m, e, m, e, m, e, m,
+            a, e, m, e, m, e, m, e, m, e,
+        ];
+        let mut l = j.clone();
+        l.as_object_mut().unwrap().remove("hybrid_override_pattern");
+        l["layers_block_type"] = json!(lightning.to_vec());
+        assert_eq!(NemotronConfig::from_json(&l).unwrap().blocks, c.blocks);
+        assert_eq!((c.hidden_size, c.vocab_size), (2688, 131072));
+        assert_eq!(
+            (c.mamba_num_heads, c.mamba_head_dim, c.n_groups, c.ssm_state_size, c.conv_kernel),
+            (64, 64, 8, 128, 4)
+        );
+        assert_eq!((c.mamba_inner(), c.conv_dim()), (4096, 4096 + 2 * 8 * 128));
+        assert_eq!((c.num_attention_heads, c.num_key_value_heads, c.head_dim), (32, 2, 128));
+        assert_eq!((c.n_routed_experts, c.num_experts_per_tok, c.routed_scaling_factor), (128, 6, 2.5));
+        assert_eq!((c.moe_intermediate_size, c.moe_shared_expert_intermediate_size), (1856, 3712));
+        assert_eq!(c.time_step_limit, (0.0, f64::INFINITY));
+        assert_eq!((c.time_step_min, c.layer_norm_epsilon), (0.001, 1e-5));
     }
 
     /// A tiny random checkpoint with every block type, in one of the layouts ([`tiny::write_tiny`]).

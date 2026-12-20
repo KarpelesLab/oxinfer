@@ -9737,7 +9737,11 @@ mod tests {
                     })
                     .unwrap();
                 assert_eq!((r.thinking.as_str(), r.text.as_str()), want, "{written:?}, thinking {think}");
-                assert_eq!((streamed_thinking.as_str(), streamed.as_str()), want, "{written:?}, thinking {think}: streamed");
+                assert_eq!(
+                    (streamed_thinking.as_str(), streamed.as_str()),
+                    want,
+                    "{written:?}, thinking {think}: streamed"
+                );
             }
         }
 
@@ -9766,7 +9770,11 @@ mod tests {
                 false => e.chat(&time, &mut quiet).unwrap(),
                 true => e.send("Time?", &mut quiet).unwrap(),
             };
-            assert_eq!((r.thinking.as_str(), r.text.as_str()), (" Which zone? ", "\n\nLet me check.\n"), "session {session}");
+            assert_eq!(
+                (r.thinking.as_str(), r.text.as_str()),
+                (" Which zone? ", "\n\nLet me check.\n"),
+                "session {session}"
+            );
             assert_eq!(r.tool_calls.len(), 2);
             assert_eq!(r.tool_calls[0].name, "get_time");
             assert_eq!(r.tool_calls[0].arguments["tz"], "UTC");
@@ -9788,7 +9796,11 @@ mod tests {
                 }
                 true => e.send_tool_results(&results, &mut quiet).unwrap(),
             };
-            assert_eq!((r2.thinking.as_str(), r2.text.as_str()), ("Noon.", "It is noon."), "session {session}");
+            assert_eq!(
+                (r2.thinking.as_str(), r2.text.as_str()),
+                ("Noon.", "It is noon."),
+                "session {session}"
+            );
             let prompt = text(&e, &e.session_tokens()[..e.session_tokens().len() - r2.tokens.len()]);
             let want = format!(
                 "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\nTime?<|im_end|>\n<|im_start|>assistant\n<think>Which zone?</think>Let me check.\n{call}\n{call}\n<|im_end|>\n<|im_start|>tool\n<tool_response>\n12:00\n</tool_response>\n<tool_response>\n12:01\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<think>",
