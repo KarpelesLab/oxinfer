@@ -305,7 +305,12 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
     let kv = per_layer("attention.head_count_kv")?;
     let ff = per_layer("feed_forward_length")?;
     let experts = opt("expert_count").unwrap_or(0);
-    let routed = |l: usize| h.tensors.iter().any(|t| t.name == format!("blk.{l}.ffn_gate_inp.weight"));
+    // A feed-forward block is routed when it has a router; where the header has neither it nor a
+    // dense block's matrix (a split file's first part: the block's tensors are in a later one),
+    // when its width is the experts'.
+    let has = |l: usize, n: &str| h.tensors.iter().any(|t| t.name == format!("blk.{l}.{n}.weight"));
+    let expert_ff = opt("expert_feed_forward_length").unwrap_or(0);
+    let routed = |l: usize| has(l, "ffn_gate_inp") || (experts > 0 && !has(l, "ffn_up") && ff[l] == expert_ff);
     let blocks: Vec<&str> = (0..n)
         .map(|l| match (kv[l] > 0, ff[l] > 0) {
             (true, _) => "attention",
@@ -2298,6 +2303,11 @@ pub(crate) mod tests {
         let stock = crate::gguf::header(&dir.join("four-false.gguf")).unwrap();
         let mut h = crate::gguf::Header::default();
         (h.meta, h.tensors) = (stock.meta.clone(), stock.tensors.clone());
+        // A split file's first part, the later blocks' tensors in another: the same blocks
+        // (synthetic0x's BF16 file has block 38's router in its second part).
+        h.tensors.retain(|t| !t.name.starts_with("blk.") || t.name.starts_with("blk.0."));
+        let c = NemotronConfig::from_json(&gguf_config(&h).unwrap()).unwrap();
+        assert_eq!((c.describe(), &c.blocks), (blocks.clone(), &cfg.blocks));
         h.meta
             .insert("lattice.pad.orig_ne0.blk.0.ssm_in.weight".into(), crate::gguf::Value::U(32));
         let e = gguf_config(&h).unwrap_err().to_string();

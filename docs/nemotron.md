@@ -156,16 +156,65 @@ Told apart by their tensor names:
 
 ### Chat format
 
-The template (the same for Lightning and Transcribe) is ChatML with three particulars. It always
-writes a system turn, empty when there is no system prompt and no tools
-(`<|im_start|>system\n<|im_end|>\n`). Tools are declared in that turn as XML (`<function>`,
-`<name>`, `<parameters>` with one `<parameter>` per property, the keys the template does not
-know as elements of their own) and called as Qwen 3.5 does, `<tool_call><function=NAME>
-<parameter=K>...`, the results returned as `<tool_response>` blocks of a user turn. The reply
-opens with `<think>`: `--think` leaves it open, without it the block is closed at once
-(`<think></think>`), which is also how the template writes a past reply. The renderings with and
-without a system prompt, thinking, tools, a call, its results and a second turn are unit tests
-against transformers' `apply_chat_template` (`chat::tests::nemotron_matches_template`).
+The templates are ChatML with three particulars. They always write a system turn, empty when
+there is no system prompt and no tools (`<|im_start|>system\n<|im_end|>\n`). Tools are declared
+in that turn as XML (`<function>`, `<name>`, `<parameters>` with one `<parameter>` per property,
+the keys the template does not know as elements of their own) and called as Qwen 3.5 does,
+`<tool_call><function=NAME><parameter=K>...`, the results returned as `<tool_response>` blocks.
+The reply opens with `<think>`: `--think` leaves it open, without it the block is closed at once
+(`<think></think>`), which is also how the templates write a past reply without reasoning.
+
+The releases' templates differ in the details, and a checkpoint is rendered as its own template
+does (`chat::NemotronChat::for_template`, told apart by a line each has alone; a checkpoint
+without a template, or with another, as Lightning):
+
+| | 3.5 Lightning, Transcribe | Nemotron 3 Nano | Nemotron-Cascade 2 | Nemotron-Labs Cascade 3 |
+|---|---|---|---|---|
+| the reply's opening with thinking | `<think>\n` | `<think>\n` | `<think>\n` | `<think>` |
+| tool results | a `user` turn | a `user` turn | a `user` turn | a `tool` turn |
+| the system prompt when none is given | none | none | "You are a helpful and harmless assistant." and a line forbidding tools | none |
+| a past reply's reasoning `R` before its text `C` | `<think>\nR</think>C` | `<think>\nR\n</think>\nC` | `<think>\nR\n</think>\nC` | `<think>R</think>C`, both trimmed |
+| reasoning of the replies before the last user message | dropped (`<think></think>`) | dropped | dropped | kept |
+
+The last row is the templates' `truncate_history_thinking`, on by default in all but Cascade 3's:
+`--keep-reasoning` (`ChatConfig::keep_reasoning`, a request's `truncate_history_thinking: false`
+or `drop_thinking: false`) keeps the reasoning for the first three, `--drop-reasoning`
+(`ChatConfig::drop_reasoning`, `truncate_history_thinking: true`) drops it for Cascade 3. A
+dropped reply that called tools keeps its text (Cascade 3's and Nano's trimmed, Lightning's as
+it is).
+
+Every conversation is rendered whole, as the template renders it (not turn by turn: the
+reasoning of a past reply and what is dropped depend on what follows). `tools/ref_nemotron_chat.py`
+renders 42 conversations (system prompts, thinking on and off, tools with every kind of
+parameter, calls with and without text and reasoning, several calls and results, kept and
+dropped reasoning, a reply to continue) through each of the four templates with Jinja;
+`tests/data/nemotron_chat.json` holds the 168 texts, which
+`engine_chat::nemotron_tests::nemotron_conversations_match_the_templates` reproduces, and
+`server::openai::tests::nemotron_cascade3_requests_render_as_the_template` through the bodies of
+`/v1/chat/completions` (42) and `/v1/messages` (40: Anthropic's format has no place for a
+reply's reasoning without a text or call after it).
+
+A reply is split as the release's parser splits it (Cascade 3's
+`scripts/nano_v3_reasoning_parser.py`, vLLM's DeepSeek-R1 parser with one change): with
+thinking, the text up to `</think>` is the reasoning and the rest the answer, neither trimmed,
+and a reply that never closes the block is all reasoning; without thinking, everything is the
+answer. Tool calls are the `<tool_call><function=NAME><parameter=K>` blocks above (the model
+card names vLLM's `qwen3_coder` parser for them).
+
+What differs from the release, on purpose:
+
+- Thinking is off unless asked for (`--think`, `think=on` in a server's model spec, a request's
+  `enable_thinking` or `reasoning_effort`), as for every family here; the templates' own default
+  is on.
+- Cascade 3's template can also return tool results in a `user` turn (`render_tool_as_user`,
+  off by default); that switch is not offered.
+- Cascade 2's `reasoning_budget` (a line appended to the system prompt) is not written.
+- Without thinking, a `</think>` the model writes anyway is left out of the answer; the
+  release's parser would call what precedes it reasoning.
+- A tool given with an empty description is declared without a `<description>` element, as a
+  tool given without one (the templates would write an empty element for the former).
+- The model card's sampling (temperature 1.0, top-p 0.95) is not applied by itself: the
+  defaults are oxinfer's, as for every model.
 
 [Runtime interventions](interventions.md#runtime-interventions-neuron-edits-steering-abliteration-sae-features):
 the residual stream after the embeddings and after each block (there is no point inside a
