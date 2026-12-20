@@ -328,6 +328,19 @@ The two builds produced identical IDs on the benchmark corpus with added
 multilingual and special-token text. Every ID also matched on reverse lookup
 and on decoding with and without special tokens.
 
+### Repeated pieces in long prompts
+
+For deterministic BPE with at least 64 pieces, the encoder reuses the
+output ranges of up to 4,096 different pieces in the same text. The table
+borrows the pieces and disappears when encoding finishes. It is skipped
+for merge dropout, early truncation and whole-word lookup (including Qwen4).
+
+On the same Threadripper, OmniCoder-9B encoded `src/gguf.rs` (36,368 tokens)
+in 9.2 ms, down from 16.6 ms. Sixteen copies of `tools/bench/corpus.txt`
+(77,488 tokens) took 16.7 ms, down from 33.8 ms. These are eight paired
+runs with the tokenizer already loaded. The IDs matched byte for byte.
+The 11-token input and Qwen4 timings showed no consistent gain.
+
 ### Tensors the loader does not read
 
 A GGUF tensor is read under the name its family's loader gives it. One without such a name used

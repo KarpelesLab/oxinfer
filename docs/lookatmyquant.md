@@ -178,6 +178,55 @@ CPU decoding (`tiny_pack_decodes_on_cuda`, `OXINFER_LAMQ_CUDA_TEST=1`, a device 
 slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the DGX Sparks
 (memory shared with the host), the other builds on CUDA.
 
+## GPU expert cache in split packs (December 21)
+
+The pack's hot experts stay resident. On CUDA and Metal, the cache for cold
+experts keeps its existing size. Three changes affect which experts it keeps.
+
+- The cache marks all hits in a batch before assigning slots to misses. An
+  early miss used to evict a later hit in the same batch. A sorted index
+  replaces a scan of every slot on each miss.
+- After processing a prompt chunk, each layer's most frequently selected
+  cold experts keep normal priority. The rest become the first candidates for
+  reuse. The cache allows up to one layer's worth of slots for these transient
+  experts, capped at half its capacity. This helps when consecutive chunks
+  would otherwise cycle through more experts than fit.
+- If the cache holds fewer slots than the number of layers times the route
+  width, repeatedly decoded experts get up to eight extra passes of eviction
+  priority. Counts halve after four passes without a visit. Only actual routes
+  earn that priority. Slots still in use by the device remain protected
+  independently of their priority, including during Metal prefetch.
+
+### M3 Ultra
+
+The measurements use the 3.5-10.6GB split checkpoint, stock router and
+`ci` profile. Reads count cold expert entries fetched into device slots,
+including predictions. The operating system can satisfy them from its file
+cache. The logits after prefill and at each greedy step matched byte for byte.
+
+A 128-token prompt used 4,377 distinct cold experts. With 5,500 MiB
+(4,372 slots), the original cache reread 4,267 / 4,180 / 4,117 / 4,040
+entries on four repeats. Protecting the batch's hits cut that to 200 on
+each repeat. Keeping the busiest experts cut it further to 10 / 8 / 8 / 8.
+Median prompt throughput rose from 110.5 to 127.0 to 128.1 tokens/s.
+
+With eight **different** consecutive 128-token chunks of
+`tools/bench/corpus.txt` and a 4,096 MiB cache, favoring the busiest
+experts cut prompt reads from 31,048 to 13,821 (30.16 to 13.22 GB).
+Prompt throughput rose from 114.1 to 116.0 tokens/s across two run orders.
+At 5,500 MiB the same workload needed slightly more reads, 9,678 to 9,838,
+with similar throughput (116.4 to 116.6 tokens/s in one run).
+
+At the default 256 MiB (203 slots), the next comparison isolates the decode
+priority change with prefetch on. Each session generated 64 greedy tokens.
+The first row uses two model loads with three sessions each per build, the
+second two loads with one session each. The table gives medians.
+
+| Prompt | Decode reads before | With priority | Decode tokens/s before | With priority |
+|---|---:|---:|---:|---:|
+| 128 tokens | 25,353 | 19,039 | 22.71 | 24.84 |
+| 8 × 128 tokens | 24,626 | 19,211 | 24.05 | 25.38 |
+
 ## Agreement with the reference runtime
 
 The reference is `runtime_mlx` (MLX 0.32.5, the repository at `2d6dfc6`, on the M3 Ultra) fed
