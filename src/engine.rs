@@ -5446,11 +5446,10 @@ impl Engine {
             format!("<bos>{prompt}")
         } else if fresh && self.info.family == Family::Glimmer {
             format!("{}{prompt}", chat::GlimmerChat::BOS)
-        } else if fresh && self.info.family == Family::Nemotron && self.tok.encode("<s>", false).is_ok_and(|e| e.get_ids().len() == 1) {
-            // (Plain text as the releases' tokenizer encodes it, `<s>` first, which their chat
-            // templates do not write: what transformers, vLLM and llama.cpp feed a raw
-            // completion. Until December 2026 the text went without it.)
-            format!("<s>{prompt}")
+        } else if fresh {
+            // (Nemotron-H: `<s>`, as its tokenizer encodes plain text; until December 2026 the
+            // text went without it.)
+            format!("{}{prompt}", self.fmt.raw_start(&self.tok))
         } else {
             prompt.to_string()
         }

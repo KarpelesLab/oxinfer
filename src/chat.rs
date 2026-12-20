@@ -307,6 +307,15 @@ pub trait ChatFormat {
     fn think_tokens(&self) -> (&'static str, &'static str);
     fn starts_in_thinking(&self, think: bool) -> bool;
 
+    /// What precedes plain text fed without the chat template to an empty context (a raw
+    /// completion, `--raw`), where the model's tokenizer puts a token there that the template
+    /// does not write: `<s>` for Nemotron-H. "" for the others (Gemma's `<bos>` and Muse
+    /// Glimmer's are their callers').
+    fn raw_start(&self, tok: &crate::tokenizer::Tokenizer) -> &'static str {
+        let _ = tok;
+        ""
+    }
+
     /// The start of a conversation through its first user turn and the generation prompt.
     fn first_turn(&self, system: Option<&str>, think: bool, tools: &[ToolSpec], content: &str) -> String {
         let mut s = self.conversation_start_tools(system, think, tools);
@@ -2829,6 +2838,15 @@ impl NemotronChat {
 impl ChatFormat for NemotronChat {
     fn conversation_start(&self, system: Option<&str>, think: bool) -> String {
         self.conversation_start_tools(system, think, &[])
+    }
+    /// `<s>`, where the vocabulary has it as one token: the releases' tokenizer puts it before
+    /// plain text (its post-processor: what transformers, vLLM and llama.cpp feed a raw
+    /// completion), and no chat template writes it.
+    fn raw_start(&self, tok: &crate::tokenizer::Tokenizer) -> &'static str {
+        match tok.encode("<s>", false) {
+            Ok(e) if e.get_ids().len() == 1 => "<s>",
+            _ => "",
+        }
     }
     fn user_turn(&self, content: &str, think: bool) -> String {
         format!("<|im_start|>user\n{content}<|im_end|>\n{}", self.assistant(think))

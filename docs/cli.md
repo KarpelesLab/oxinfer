@@ -22,7 +22,7 @@ Useful flags:
 | `--drop-reasoning` | Nemotron-Labs Cascade 3: drop the reasoning of the replies before the last user message from the prompt (its template's `truncate_history_thinking`; the template keeps it by default, the earlier Nemotron-H templates drop it by default and `--keep-reasoning` keeps it for them). See [Nemotron-H's chat formats](nemotron.md#chat-format) |
 | `--tools` | let the model call built-in tools: `get_current_datetime` and `calculate` (see [Tool calling](tool-calling.md)) |
 | `--print-prompt` | print the fully formatted prompt and exit |
-| `--raw` | Feed the prompt as-is, without a chat template. Gemma starts with `<bos>`. Use this for base models such as `Qwen/Qwen3.5-4B-Base`. Without `--raw`, a Qwen-family folder with no template in `chat_template.jinja` or `tokenizer_config.json` uses ChatML. |
+| `--raw` | Feed the prompt as-is, without a chat template. Gemma starts with `<bos>`, Nemotron-H with `<s>` (what its tokenizer puts before plain text). Use this for base models such as `Qwen/Qwen3.5-4B-Base`. Without `--raw`, a Qwen-family folder with no template in `chat_template.jinja` or `tokenizer_config.json` uses ChatML. |
 | `--prompt-cache DIR` | Supported chat and raw prompts reuse the [disk cache](sessions.md) by default (`auto`, `~/.cache/oxinfer/prompt-cache`). Give a directory to move it or `none` to disable it. `--prompt-cache-gb F` sets its size budget (20 GB by default). |
 | `--save-session FILE`, `--load-session FILE` | Save after generation or resume an explicit [session snapshot](sessions.md). To continue raw text, specify `--raw` on both commands. |
 | `--systemone FILE` | Run [Clef-2](clef.md) on a SystemOne request, a JSON array or one request per line. Use `-` for stdin. |

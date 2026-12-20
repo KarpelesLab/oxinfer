@@ -362,7 +362,7 @@ fn usage() -> ! {
          \x20                      Cascade 3 that of the replies before the last user message)\n\
          \x20 --drop-reasoning     Nemotron-Labs Cascade 3: drop the reasoning of the replies before the\n\
          \x20                      last user message (its template's truncate_history_thinking)\n\
-         \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma)\n\
+         \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma, <s> for Nemotron-H)\n\
          \x20 --max-tokens N       max new tokens (default 1024)\n\
          \x20 --temp F             temperature, 0 = greedy (default 0)\n\
          \x20 --top-k N            top-k (default 64)\n\
@@ -3275,7 +3275,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         }
     };
     let text = if args.raw {
-        chat::Prompt::template(format!("{mm_text}{prompt}"))
+        chat::Prompt::template(format!("{}{mm_text}{prompt}", fmt.raw_start(tok)))
     } else {
         let content = ordered_content(fmt, args, &mm_text, &prompt)?;
         first_turn_prompt(fmt, args, &tool_specs(args), &content)?
