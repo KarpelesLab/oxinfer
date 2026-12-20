@@ -1223,7 +1223,7 @@ Time per matrix in microseconds on a Threadripper 9970X, with three activation
 planes as in Qwen4. Each figure is the median of five runs of `matvec_bench`
 (`ci` profile, 160 MiB ring, best of five passes per run), alternating the old
 and new builds on a shared machine. These are random GGUF blocks in the shapes
-of Qwen4-35B-A3B projections. Full-model throughput was not measured.
+of Qwen4-35B-A3B projections.
 
 | Projection (outputs × inputs) | Q4_K, 1 thread | Q4_K, 8 threads | Q5_K, 1 thread | Q5_K, 8 threads |
 |---|---:|---:|---:|---:|
@@ -1231,6 +1231,15 @@ of Qwen4-35B-A3B projections. Full-model throughput was not measured.
 | Expert down (2048 × 512) | 55.6 → 43.9 | 24.8 → 21.6 | 57.3 → 48.3 | 27.4 → 24.4 |
 | Hyper-connection up (8192 × 256) | 116.9 → 95.3 | 34.5 → 33.4 | 117.9 → 98.0 | 36.7 → 34.9 |
 | Attention output (2048 × 4096) | 406.1 → 320.1 | 120.7 → 113.9 | 428.0 → 353.6 | 138.2 → 121.5 |
+
+With the first 96 experts from block 10 of Unsloth's Qwen4-35B-A3B UD-Q4_K_M
+(Q4_K gate and up, Q5_K down), a single-token `Experts::forward` call for eight
+experts took 1,399 → 1,159 µs on one thread, 490 → 448 µs on eight and 405 → 391 µs
+on sixteen. At sixteen threads the difference was within run-to-run variation.
+Each run used synthetic activations and fixed routes through twelve groups of eight
+experts, with three activation planes. Times are medians of five alternating runs,
+each taking the median of 40 sweeps after two warmups. The outputs matched bit for
+bit across both builds and all thread counts. Full-model throughput was not measured.
 
 ### CUDA in the CPU's planes (December 16)
 
