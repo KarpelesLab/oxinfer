@@ -2870,6 +2870,26 @@ MVXB_SIG(NAME##_bsum) { threadgroup float red[2]; \
         mv_acc<T, X, CH, 1, 1>(f, f, false, 0, xt + (ulong)s * p.n_in, p.n_in, p.n_out, row, sg, lane, acc, acc2, st[p.ldy + s]); \
     } \
     mv_finish<1, 1>(acc, acc2, y + (ulong)t * b.sy, p.mode, row, p.n_out, sg, lane, red, st); }
+// Short-row expert sums: 16 chunks per row. Each half SIMD-group reduces
+// one row in the order of mvx_*_sum, whose upper 16 lanes hold zeros.
+#define MVXS_SUM(T, X, CH, MAKE, XBASE, YBASE, SEL, ROW) \
+    uint row = (ROW) + lane / 16, c = lane % 16; \
+    float acc[1] = { 0.f }, acc2[1] = { 0.f }; \
+    for (uint s = 0; s < p.ldy; s++) { \
+        EPX e = tab[as_type<uint>((SEL)[s])]; T f = MAKE(e); \
+        mv_acc<T, X, CH, 1, 1>(f, f, false, 0, (XBASE) + (ulong)s * p.n_in, p.n_in, p.n_out, row, 0, c, acc, acc2, (SEL)[p.ldy+s]); \
+    } \
+    float v = acc[0]; \
+    for (uint o = 1; o < 16; o *= 2) v += simd_shuffle_xor(v, o); \
+    if (c == 0) mv_store(v, 0.f, (YBASE), p.mode, row, p.n_out, (SEL));
+#define MVXS(NAME, T, X, CH, MAKE) \
+MVX_SIG(NAME##_sum16) { \
+    MVXS_SUM(T, X, CH, MAKE, x, y, sel, tg.x * 8 + sg * 2) } \
+MVXB_SIG(NAME##_bsum16) { \
+    device const float* st = sel + (ulong)tg.x * b.ssel; \
+    device const float* xt = x + (ulong)tg.x * b.sact; \
+    device float* yt = y + (ulong)tg.x * b.sy; \
+    MVXS_SUM(T, X, CH, MAKE, xt, yt, st, tg.y * 8 + sg * 2) }
 #define MVXTB(NAME, T, X, CH, MAKE, RPS, KS) \
 MVXB_SIG(NAME##_bsum) { threadgroup float red[2 * RPS * KS]; \
     uint t = tg.x, row = tg.y * RPS + lane % RPS; \

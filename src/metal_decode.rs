@@ -584,6 +584,9 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
         let _ = writeln!(s, "MVX(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
         // Several tokens' expert sums in one dispatch (multi-token steps): `mvx_<fmt>_bsum`.
         let _ = writeln!(s, "MVXB(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+        if short_sum_format(f) {
+            let _ = writeln!(s, "MVXS(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+        }
     }
     // The same on tiled copies, of each geometry: `mvxt_<fmt>_<rows>x<groups>_pair` / `_sum`.
     if let Some((t, x, ch, mk)) = f.tiled_kernel_types() {
@@ -1461,6 +1464,12 @@ fn xname(fmt: MvFmt, q: (u32, u32), part: &str, geo: (usize, usize)) -> String {
 fn xb_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_XB").map_or(true, |v| v != "0"))
+}
+
+/// The down projections in Qwen4's UD-Q4_K_M and GSQ-RCO IQ2_S files (32 values a lane).
+fn short_sum_format(fmt: MvFmt) -> bool {
+    use GgmlType::*;
+    matches!(fmt, MvFmt::Gguf(Q4_K | Q5_K | Q6_K | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S))
 }
 
 /// The formats with routed-expert kernels of their own (`mvxd_<fmt>_pair` / `_sum`, DeepSeek
@@ -4121,6 +4130,13 @@ impl MetalBackend {
         })
     }
 
+    /// Two 512-column rows to a SIMD-group, four SIMD-groups to a threadgroup.
+    fn short_sum_pipe(&self, fmt: MvFmt, batched: bool) -> Option<Id> {
+        let part = if batched { "bsum16" } else { "sum16" };
+        let p = self.named_pipeline(&format!("mvx_{}_{part}", fmt.name()))?;
+        (self.max_threads(p) >= 128).then_some(p)
+    }
+
     fn build_plan_mode(&self, g: &Graph, tokens: usize, fast: bool, pf: bool) -> Option<MetalPlan<'_>> {
         let plan = self.build_plan_inner(g, tokens, fast, pf);
         // The checkpoint's experts the plan made tiled copies of (`expert_tables`), given back
@@ -5385,10 +5401,26 @@ impl MetalBackend {
                         None => None,
                     };
                     let (pair, nr_pair) = self.expert_kernel(pf.0, g, "pair", None)?;
-                    let (sum, nr_sum) = self.expert_kernel(pf.1, d, "sum", None)?;
+                    let short = if d.0 & super::GG_TILED == 0
+                        && (ex.h, ex.inter) == (2048, 512)
+                        && short_sum_format(pf.1)
+                        && crate::metal::gpu_class() == crate::metal::GpuClass::M3
+                    {
+                        self.short_sum_pipe(pf.1, false)
+                    } else {
+                        None
+                    };
+                    let (sum, nr_sum) = match short {
+                        Some(p) => (p, (8, 128)),
+                        None => self.expert_kernel(pf.1, d, "sum", None)?,
+                    };
                     // (Every token's sums in one dispatch: of the sums' geometry.)
                     let tb = if mt && lora.is_none() && xb_on() {
-                        self.expert_kernel(pf.1, d, "bsum", Some((nr_sum.0, nr_sum.1 / 32))).map(|k| k.0)
+                        if short.is_some() {
+                            self.short_sum_pipe(pf.1, true)
+                        } else {
+                            self.expert_kernel(pf.1, d, "bsum", Some((nr_sum.0, nr_sum.1 / 32))).map(|k| k.0)
+                        }
                     } else {
                         None
                     };
@@ -11321,7 +11353,7 @@ impl MetalBackend {
         route: &[(usize, f32)],
         tiled: Option<(usize, usize)>,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
-        self.decode_experts_rows(gate, up, down, (h, mi), gelu, x, &[route], tiled, false)
+        self.decode_experts_rows(gate, up, down, (h, mi), gelu, x, &[route], tiled, false, false)
     }
 
     /// [`Self::decode_experts_once`] of several tokens (x rows of `h`, a route each, all of k
@@ -11340,6 +11372,7 @@ impl MetalBackend {
         routes: &[&[(usize, f32)]],
         tiled: Option<(usize, usize)>,
         batched: bool,
+        short: bool,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         use crate::quant::PageVec;
         let nt = routes.len();
@@ -11414,9 +11447,15 @@ impl MetalBackend {
         };
         let (nr, threads) = tiled.map_or((1, 32), |(r, k)| (r, 32 * k));
         let sn = if batched { "bsum" } else { "sum" };
-        let (pair, sum) = (self.named_pipeline(&name(fg, "pair"))?, self.named_pipeline(&name(fd, sn))?);
+        let pair = self.named_pipeline(&name(fg, "pair"))?;
+        let (sum, sum_nr, sum_threads) = if short {
+            assert!(tiled.is_none() && mi == 512 && h.is_multiple_of(8));
+            (self.short_sum_pipe(fd, batched)?, 8, 128)
+        } else {
+            (self.named_pipeline(&name(fd, sn))?, nr, threads)
+        };
         // (A geometry of more threads a threadgroup than the device takes of the kernels.)
-        if self.max_threads(pair) < threads || self.max_threads(sum) < threads {
+        if self.max_threads(pair) < threads || self.max_threads(sum) < sum_threads {
             return None;
         }
         let (tg, tu, td) = (&tabs[0], &tabs[if fused { 0 } else { 1 }], tabs.last().unwrap());
@@ -11460,13 +11499,13 @@ impl MetalBackend {
                 e.buf(yb, 0, 3);
                 e.buf(sb, 0, 5);
                 e.bytes(&xbp, 6);
-                e.dispatch((nt, h / nr), threads);
+                e.dispatch((nt, h / sum_nr), sum_threads);
             } else {
                 for j in 0..nt {
                     e.buf(ab, j * k * mi * 4, 2);
                     e.buf(yb, j * h * 4, 3);
                     e.buf(sb, j * ssel * 4, 5);
-                    e.dispatch((h / nr, 1), threads);
+                    e.dispatch((h / sum_nr, 1), sum_threads);
                 }
             }
             (f.void)(enc, f.s_end);
@@ -11804,6 +11843,50 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Qwen4's expert down projections, including routes shared by some rows. The
+    /// half SIMD-groups must give the old 32-lane sums bit for bit.
+    #[test]
+    fn decode_short_expert_sums() {
+        let Ok(be) = MetalBackend::new() else { return };
+        if super::super::guard::cap().is_some_and(|c| c < 128) {
+            return;
+        }
+        let (h, mi, ne, nt) = (256, 512, 10, 3);
+        let mut seed = 1827;
+        let x: Vec<_> = (0..nt * h).map(|_| lcg(&mut seed)).collect();
+        let routes: Vec<Vec<_>> = (0..nt)
+            .map(|t| (0..8).map(|i| ((i + 3 * t) % ne, (i + 1) as f32 / 36.)).collect())
+            .collect();
+        let rr: Vec<_> = routes.iter().map(Vec::as_slice).collect();
+        for fmt in all_formats().into_iter().filter(|f| short_sum_format(*f)) {
+            let MvFmt::Gguf(kind) = fmt else { unreachable!() };
+            let mut weights = |rows, cols| {
+                (0..ne)
+                    .map(|_| {
+                        let bytes = crate::ggml::random_blocks(kind, rows * cols / kind.block_size(), &mut seed);
+                        GgufMatrix::from_bytes(kind, &bytes, rows, cols).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (gate, down) = (weights(2 * mi, h), weights(h, mi));
+            let gate: Vec<_> = gate.iter().map(WeightRef::Gguf).collect();
+            let down: Vec<_> = down.iter().map(WeightRef::Gguf).collect();
+            for batched in [false, true] {
+                let run = |short| {
+                    be.decode_experts_rows(&gate, None, &down, (h, mi), false, &x, &rr, None, batched, short)
+                        .unwrap()
+                        .1
+                };
+                for (i, (a, b)) in run(false).iter().zip(run(true)).enumerate() {
+                    assert!(
+                        a.is_finite() && a.to_bits() == b.to_bits(),
+                        "{kind:?} batched={batched} at {i}: {a} vs {b}"
+                    );
                 }
             }
         }
