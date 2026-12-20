@@ -1286,6 +1286,22 @@ struct Prelock {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Stop locking ahead if other loads take the room we had when the thread started.
+/// A request can still lock the experts it actually uses, under the device's own limit.
+fn prelock_ranges(
+    ranges: &[(usize, usize)],
+    mut remaining: u64,
+    mut room: impl FnMut() -> Option<u64>,
+    mut lock: impl FnMut(&[(usize, usize)]) -> bool,
+) {
+    for part in ranges.chunks(64) {
+        if room().is_none_or(|h| h / 2 < remaining) || !lock(part) {
+            break;
+        }
+        remaining -= part.iter().map(|r| r.1 as u64).sum::<u64>();
+    }
+}
+
 /// The experts' pages a device locked to read them in place are unlocked and forgotten with
 /// the model: its files are unmapped after it, and another mapping may come at their
 /// address, whose pages the device would then read without a lock (an idle model unloaded
@@ -3475,9 +3491,10 @@ impl<'a> Mistral5Model<'a> {
     /// first use ([`crate::gpu::Backend::lock_inplace`], a few experts a call, in the order of
     /// the file), where a device reads them in place and the system could give twice their
     /// size ([`crate::platform::memory_headroom`]: locked pages are not given back under
-    /// pressure, so the whole is taken ahead only where memory is plentiful; elsewhere, and
-    /// with `OXINFER_MISTRAL5_PRELOCK=0`, each expert is locked at its first use). An expert a request reaches first is locked by that request. The thread
-    /// ends with the model.
+    /// pressure). Check that the remaining experts still fit in half the headroom before
+    /// each group. Elsewhere, and with `OXINFER_MISTRAL5_PRELOCK=0`, each expert is locked
+    /// at its first use. An expert a request reaches first is locked by that request. The
+    /// thread ends with the model.
     fn prelock(&self) {
         self.prelock.get_or_init(|| {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3495,7 +3512,7 @@ impl<'a> Mistral5Model<'a> {
             }
             let ranges = self.expert_mem();
             let bytes: u64 = ranges.iter().map(|r| r.1 as u64).sum();
-            if ranges.is_empty() || crate::platform::memory_headroom().is_some_and(|h| h / 2 < bytes) {
+            if ranges.is_empty() || crate::platform::memory_headroom().is_none_or(|h| h / 2 < bytes) {
                 return None;
             }
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3503,11 +3520,9 @@ impl<'a> Mistral5Model<'a> {
             let thread = std::thread::Builder::new()
                 .name("oxinfer-prelock".into())
                 .spawn(move || {
-                    for part in ranges.chunks(64) {
-                        if flag.load(std::sync::atomic::Ordering::Relaxed) || !be.lock_inplace(part) {
-                            break;
-                        }
-                    }
+                    prelock_ranges(&ranges, bytes, crate::platform::memory_headroom, |part| {
+                        !flag.load(std::sync::atomic::Ordering::Relaxed) && be.lock_inplace(part)
+                    });
                 })
                 .ok()?;
             Some(Prelock {
@@ -4347,6 +4362,32 @@ pub mod tiny;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn prelock_checks_the_remaining_experts_between_groups() {
+        let ranges = vec![(0, 10); 130];
+        let run = |room: &[u64], stop_at: usize| {
+            let mut checks = room.iter().copied();
+            let mut locked = 0;
+            prelock_ranges(
+                &ranges,
+                1300,
+                || checks.next(),
+                |part| {
+                    if locked == stop_at {
+                        return false;
+                    }
+                    locked += part.len();
+                    true
+                },
+            );
+            locked
+        };
+        assert_eq!(run(&[2600, 1320, 40], 130), 130);
+        assert_eq!(run(&[2600, 1319, 2600], 130), 64);
+        assert_eq!(run(&[2600], 130), 64);
+        assert_eq!(run(&[2600, 2600, 2600], 64), 64);
+    }
 
     /// The released models' `params.json` (the keys read), and their block counts.
     #[test]

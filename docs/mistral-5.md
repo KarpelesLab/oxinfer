@@ -499,8 +499,11 @@ which are nearly all of a step's time:
   that stays: a server holds 44.6 GiB locked from its first request on (`VmLck` 46,792,716
   kB), where locking at first use held 24.4 GiB after one request and 39.6 GiB after 106.
   They are unlocked when the model is dropped, an idle unload included. The thread is not
-  started when the experts are more than half of the memory the system could give at the
-  load. `OXINFER_CUDA_LOCK_MAX_GB=N` caps what is locked. Where a lock is not to be had
+  started unless the experts fit in half the available memory after the system reserve.
+  Before each group of 64 ranges the thread checks that the remaining experts still fit
+  in half the current headroom. If memory gets tight or the reading fails, it leaves
+  further locks to requests as they use those experts. `OXINFER_CUDA_LOCK_MAX_GB=N`
+  caps what is locked. Where a lock is not to be had
   (the cap, `RLIMIT_MEMLOCK`, or memory that other processes took since the load:
   `platform::memory_headroom`), nothing fails: from then on every expert is the host's,
   locked or not, so that a reply is not computed half one way and half the other, a line on
@@ -514,8 +517,9 @@ which are nearly all of a step's time:
   (`cuda::tests::packed_mxfp4_rows_match_definition` and
   `inplace_ggml_rows_match_definition` refuse a lock and take it back;
   `tests/cuda_mistral5_gguf_experts.rs` counts the locked bytes while a model lives and
-  after it is dropped.) Not tried: memory that runs out while the thread is locking, on a
-  machine made short of it on purpose.
+  after it is dropped.) `prelock_checks_the_remaining_experts_between_groups` simulates
+  falling memory and missing readings. Memory can still change during a group. No live
+  machine was deliberately pushed into an out-of-memory condition.
 - **A step's time on a DGX Spark**, as stored, once its experts' pages are locked: 53 ms, of which the recurrent blocks 20.0, the
   routed experts 10.7, the dense feed-forwards and shared experts 9.6, the vocabulary 6.4
   and the attention blocks 2.7 (`--profile`).
