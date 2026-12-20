@@ -2107,6 +2107,13 @@ impl Lm {
             _ => return None,
         })
     }
+    /// What the model uses, even if other models in this process use the GPU.
+    fn device_name<'a>(&self, gpu: Option<&'a str>) -> &'a str {
+        match self {
+            Lm::Nemotron { model, .. } if model.host_only => "cpu",
+            _ => gpu.unwrap_or("cpu"),
+        }
+    }
     /// [`Engine::plan_rooms`].
     fn plan_rooms(&self) -> Vec<std::sync::Arc<crate::gpu::decode::PlanRoom>> {
         match self {
@@ -3863,7 +3870,7 @@ impl Engine {
                 None => files.total_bytes(),
             },
             streamed_bytes: streamed,
-            device: gpu.map(|b| b.name().to_string()).unwrap_or_else(|| "cpu".into()),
+            device: lm.device_name(gpu.map(|b| b.name())).to_string(),
             device_check: None,
             threads: pool::threads(),
             mmap,
@@ -4841,7 +4848,7 @@ impl Engine {
 
     /// [`Self::device_check`], or `ids` as decode steps only ([`crate::devcheck::How`]).
     pub(crate) fn device_check_as(&self, ids: &[u32], how: crate::devcheck::How) -> Result<Vec<crate::devcheck::Diff>> {
-        if crate::gpu::active().is_none() {
+        if self.info.device == "cpu" || crate::gpu::active().is_none() {
             return Ok(Vec::new());
         }
         self.tok.validate_ids(ids, self.info.vocab_size)?;
@@ -4904,6 +4911,10 @@ impl Engine {
     /// `OXINFER_GPU_CHECK=warn` it is only said: [`crate::devcheck::at_load`]) and
     /// `info.device` says so. `from_storage`: the weights are streamed from storage.
     fn self_check(&mut self, from_storage: bool) {
+        // A Nemotron-H kept on the CPU has no device passes to check.
+        if self.info.device == "cpu" {
+            return;
+        }
         let Some(b) = crate::gpu::active() else { return };
         let what = self.info.path.display().to_string();
         let kept = crate::devcheck::at_load(&what, || {
@@ -9692,6 +9703,28 @@ mod tests {
             }
             drop(e);
             std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Two Nemotron-H models loaded with the same backend can name different devices in
+    /// ModelInfo (the server's Status view and /v1/cluster).
+    #[test]
+    fn nemotron_reports_the_device_chosen_for_each_model() {
+        let dir = crate::testdir::path("nemotron-device");
+        write_reuse_model("nemotron", &dir);
+        let mut arena = Arena::default();
+        let files = arena.keep(ModelFiles::open(&dir, true).unwrap());
+        for host_only in [false, true] {
+            let cfg = crate::nemotron::NemotronConfig::load(&dir).unwrap();
+            let mut model = NemotronModel::load(cfg, files, Quant::Bf16).unwrap();
+            model.host_only = host_only;
+            let lm = Lm::Nemotron {
+                sess: model.new_session(),
+                model: arena.keep(model),
+            };
+            let gpu = "cuda (sm_121)";
+            assert_eq!(lm.device_name(Some(gpu)), if host_only { "cpu" } else { gpu });
+            assert_eq!(lm.device_name(None), "cpu");
         }
     }
 

@@ -769,7 +769,11 @@ and the load says so:
 ```
 
 The run is then the CPU's (the same transcript, 61 GB left available at the lowest, no
-swap). Cascade 3 and Lightning in bf16 are not concerned (their files are mapped, 56 GB stay
+swap). When loaded for chat, the model reports `cpu` in `Engine::info()`, the server's Status
+view and `/v1/cluster`. The engine skips the device self-check for this model. Other models in
+the same process still have the GPU.
+
+Cascade 3 and Lightning in bf16 are not concerned (their files are mapped, 56 GB stay
 available beside the device's copy), nor is any `--quant`. `OXINFER_NEMOTRON_DEVICE_ROOM=0`
 takes the device whatever the memory.
 
