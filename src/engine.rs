@@ -7353,7 +7353,11 @@ mod tests {
             let after = both();
             for (i, what) in ["a system message", "the default system prompt"].iter().enumerate() {
                 assert_eq!(after[i].0, before[i].0, "{name}, {what}: the prompt of two days later");
-                assert!(after[i].1 == before[i].1, "{name}, {what}: the reply of two days later");
+                assert!(
+                    after[i].1 == before[i].1,
+                    "{name}, {what}: {}",
+                    steps_diff(&after[i].1, &before[i].1)
+                );
             }
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -9553,13 +9557,161 @@ mod tests {
 
     /// Every step of a reply: its token and the bits of its 64 most likely tokens'
     /// log-probabilities.
-    fn steps(r: &Reply) -> Vec<(u32, Vec<(u32, u32)>)> {
+    fn steps(r: &Reply) -> Steps {
         assert_eq!(r.logprobs.len(), r.tokens.len());
         r.tokens
             .iter()
             .zip(&r.logprobs)
             .map(|(&t, l)| (t, l.top.iter().map(|&(k, p)| (k, p.to_bits())).collect()))
             .collect()
+    }
+
+    /// What [`steps`] gives.
+    type Steps = Vec<(u32, Vec<(u32, u32)>)>;
+
+    /// What the steps `got` differ from `want` in: the tokens, the first step that differs
+    /// (step 0 is read from the pass over the prompt's last token, the others from a decoding
+    /// step each) and how far its log-probabilities are.
+    fn steps_diff(got: &Steps, want: &Steps) -> String {
+        use std::fmt::Write as _;
+        if got == want {
+            return "the same steps".to_string();
+        }
+        let toks = |s: &Steps| s.iter().map(|x| x.0).collect::<Vec<_>>();
+        let mut out = format!(
+            "{} steps against {}, tokens {:?} against {:?}",
+            got.len(),
+            want.len(),
+            toks(got),
+            toks(want)
+        );
+        let Some(i) = got.iter().zip(want).position(|(g, w)| g != w) else {
+            return out + ": one is the other's first steps";
+        };
+        let (g, w) = (&got[i], &want[i]);
+        let n = g.1.iter().zip(&w.1).filter(|(a, b)| a != b).count() + g.1.len().abs_diff(w.1.len());
+        let apart = |a: &(u32, u32), b: &(u32, u32)| (f32::from_bits(a.1) - f32::from_bits(b.1)).abs();
+        let far = g.1.iter().zip(&w.1).filter(|(a, b)| a.0 == b.0).map(|(a, b)| apart(a, b));
+        let far = far.fold(0f32, f32::max);
+        let from = if i == 0 { "the prompt's last pass" } else { "a decoding step" };
+        let _ = write!(
+            out,
+            ": step {i} ({from}) is the first that differs, token {} against {}, {n} of its {} log-probabilities, {far:e} apart at most where the tokens are the same",
+            g.0,
+            w.0,
+            w.1.len()
+        );
+        if let Some((a, b)) = g.1.iter().zip(&w.1).find(|(a, b)| a != b) {
+            let _ = write!(out, ", the first of them ({}, {:#010x}) against ({}, {:#010x})", a.0, a.1, b.0, b.1);
+        }
+        let later = got.iter().zip(want).skip(i + 1).filter(|(g, w)| g != w).count();
+        let _ = write!(
+            out,
+            "; {later} of the {} steps after it differ too",
+            got.len().min(want.len()) - i - 1
+        );
+        out
+    }
+
+    /// What decides a reply of `e` to `ms` beside the model, as this thread finds it now:
+    /// the prompt (its length and a hash of its tokens: the date a template or the default
+    /// system prompt writes is part of it), the clock, and what decides the arithmetic of a
+    /// pass (the pool, the kernels selected, the planes of the activations, the device, the
+    /// model's own switches and the environment's). For the message of a reply that is not
+    /// the one expected: the day, or a test of the same process, may have changed one of
+    /// them meanwhile.
+    fn in_force(e: &Engine, ms: &[Message]) -> String {
+        use crate::quant::{ActUse, act_planes};
+        use std::fmt::Write as _;
+        use std::hash::{Hash, Hasher};
+        let ids = ids_of(e, ms);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ids.hash(&mut h);
+        let mut out = format!(
+            "a prompt of {} tokens (hash {:016x}) dated {}, the wall clock at {}, a pool of {} threads",
+            ids.len(),
+            h.finish(),
+            &crate::tools::local_at(crate::clock::prompt_time()).0[..10],
+            crate::tools::now_string(),
+            crate::pool::threads()
+        );
+        #[cfg(target_arch = "x86_64")]
+        let _ = write!(out, ", {} kernels", crate::kernels::simd::level_name());
+        let _ = write!(
+            out,
+            ", prompt GEMM {:?} (kernel {:?}), decode kernels up to {} tokens, activation planes {}/{}/{}/{}, device {}",
+            crate::kernels::prefill_gemm(),
+            crate::kernels::prefill_kernel(),
+            crate::kernels::decode_max_tokens(),
+            act_planes(ActUse::Dense),
+            act_planes(ActUse::ExpertIn),
+            act_planes(ActUse::ExpertDown),
+            act_planes(ActUse::MlpDown),
+            crate::gpu::active().map_or("none", |b| b.name()),
+        );
+        if let Lm::Gemma { model, .. } = &e.lm {
+            let _ = write!(
+                out,
+                ", the model's {} weights, planes {:?} and prompt GEMM {:?}",
+                model.quant.as_str(),
+                model.act_planes,
+                model.prompt_gemm
+            );
+        }
+        let mut env: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_string_lossy())))
+            .filter(|kv| kv.starts_with("OXINFER_"))
+            .collect();
+        env.sort();
+        let _ = write!(out, ", environment {env:?}");
+        out
+    }
+
+    /// Panics when the steps `got` of a reply of `e` to `ms` are not `want`, saying what
+    /// differs ([`steps_diff`]), what was in force ([`in_force`]: now, and `first`, at this
+    /// model's first reply, to its first request), and what the same
+    /// conversation gives again: twice on `e` after a reset (the model as this engine loaded
+    /// it, on a session that holds nothing) and four times on an engine loaded for it
+    /// (`anew`). A reply that came out otherwise once (something else of the process reached
+    /// its pass) is so told from one this engine gives every time (what it loaded, or a
+    /// setting that stayed) and from one every engine gives from now on (a setting of the
+    /// process that changed).
+    fn assert_steps(
+        got: &Steps,
+        want: &Steps,
+        what: &str,
+        e: &mut Engine,
+        ms: &[Message],
+        anew: &dyn Fn(&[Message]) -> Steps,
+        first: &str,
+    ) {
+        if got == want {
+            return;
+        }
+        let diff = steps_diff(got, want);
+        let force = in_force(e, ms);
+        let count = |all: &[Steps]| {
+            let (expected, this) = (all.iter().filter(|m| *m == want).count(), all.iter().filter(|m| *m == got).count());
+            let other = all.iter().find(|m| *m != want && *m != got);
+            format!(
+                "{expected} as expected, {this} as this one, {} otherwise{}",
+                all.len() - expected - this,
+                other.map_or(String::new(), |m| format!(" ({})", steps_diff(m, want)))
+            )
+        };
+        let same: Vec<Steps> = (0..2)
+            .map(|_| {
+                e.reset();
+                steps(&e.chat(ms, &mut quiet).unwrap())
+            })
+            .collect();
+        let new: Vec<Steps> = (0..4).map(|_| anew(ms)).collect();
+        panic!(
+            "{what}: {diff}\n  in force: {force}\n  in force at this model's first reply, to its first request: {first}\n  again on this engine after a reset, twice: {}\n  on an engine loaded for it, 4 times: {}\n  in force after them: {}",
+            count(&same),
+            count(&new),
+            in_force(e, ms)
+        );
     }
 
     /// A reply does not depend on what its session held (`prompt_reuse=exact`, the default): on
@@ -9618,16 +9770,24 @@ mod tests {
                 e.config_mut().logprobs = Some(64);
                 e
             };
+            // (A conversation's reply on a session that held nothing: what a reply that is not
+            // the expected one is compared with again, `assert_steps`.)
+            let anew = |ms: &[Message]| steps(&load("exact").chat(ms, &mut quiet).unwrap());
             let system = "You answer briefly. ".repeat(3);
             let ask = |q: &str| vec![Message::system(system.clone()), Message::user(q)];
             let question = "Name a famous library, and say in a few words why it is famous, please.";
             let request = ask(question);
-            let (alone, len, shared) = {
+            let (alone, len, shared, first) = {
                 let mut e = load("exact");
                 let r = e.chat(&request, &mut quiet).unwrap();
                 assert_eq!(r.stats.cached_tokens, 0);
                 let ids = ids_of(&e, &request);
-                (steps(&r), r.stats.prompt_tokens, e.shared_prefix_len(&request, &ids))
+                (
+                    steps(&r),
+                    r.stats.prompt_tokens,
+                    e.shared_prefix_len(&request, &ids),
+                    in_force(&e, &request),
+                )
             };
             assert!(shared > 8 && shared + 16 < len, "{name}: {shared} of {len}");
             // What the session served before, and what the request keeps of it.
@@ -9688,7 +9848,15 @@ mod tests {
                     ),
                 }
                 assert!(got >= *kept, "{name}, after {what}: {got}");
-                assert!(steps(&r) == alone, "{name}: the reply after {what} is not the one alone");
+                assert_steps(
+                    &steps(&r),
+                    &alone,
+                    &format!("{name}: the reply after {what} is not the one alone"),
+                    &mut e,
+                    &request,
+                    &anew,
+                    &first,
+                );
             }
             // After a raw prompt of the request's first tokens: what is kept is where the
             // passes of the two ended alike from the start (a raw prompt's every 8 tokens and
@@ -9711,16 +9879,29 @@ mod tests {
                     false => alike.last().map_or(0, |p| *p),
                 };
                 assert_eq!(r.stats.cached_tokens, kept, "{name}, after its first {k} tokens");
-                assert!(
-                    steps(&r) == alone,
-                    "{name}: the reply after its first {k} tokens is not the one alone"
+                assert_steps(
+                    &steps(&r),
+                    &alone,
+                    &format!("{name}: the reply after its first {k} tokens is not the one alone"),
+                    &mut e,
+                    &request,
+                    &anew,
+                    &first,
                 );
             }
             // A next turn: on its conversation's session, on a session that held nothing, and
             // on one that served another conversation after the first turn.
             let mut e = load("exact");
             let r1 = e.chat(&request, &mut quiet).unwrap();
-            assert!(steps(&r1) == alone, "{name}");
+            assert_steps(
+                &steps(&r1),
+                &alone,
+                &format!("{name}: the reply of a session that held nothing is not the first one's"),
+                &mut e,
+                &request,
+                &anew,
+                &first,
+            );
             let mut convo = request.clone();
             convo.push(Message::assistant(format!("{}!", r1.text)));
             convo.push(Message::user("And another one, further south?"));
@@ -9736,9 +9917,14 @@ mod tests {
                 len - 1,
                 "{name}: a next turn keeps the turn before's prompt"
             );
-            assert!(
-                steps(&r2) == fresh,
-                "{name}: the next turn is not the one of a session that held nothing"
+            assert_steps(
+                &steps(&r2),
+                &fresh,
+                &format!("{name}: the next turn is not the one of a session that held nothing"),
+                &mut e,
+                &convo,
+                &anew,
+                &first,
             );
             let mut third = convo.clone();
             third.push(Message::assistant(format!("{}?", r2.text)));
@@ -9750,20 +9936,44 @@ mod tests {
                 r2.stats.cached_tokens + r2.stats.prompt_tokens - 1,
                 "{name}"
             );
-            assert!(steps(&r3) == fresh3, "{name}: the third turn");
+            assert_steps(
+                &steps(&r3),
+                &fresh3,
+                &format!("{name}: the third turn"),
+                &mut e,
+                &third,
+                &anew,
+                &first,
+            );
             // (The second turn again, on the session that went on to the third: what it keeps
             // is a cut of both.)
             let again = e.chat(&convo, &mut quiet).unwrap();
             // (A session with checkpoints kept the head's and the last prompt's.)
             let least = if checkpointed { shared } else { len - 1 };
             assert!(again.stats.cached_tokens >= least, "{name}: {}", again.stats.cached_tokens);
-            assert!(steps(&again) == fresh, "{name}: the second turn after the third");
+            assert_steps(
+                &steps(&again),
+                &fresh,
+                &format!("{name}: the second turn after the third"),
+                &mut e,
+                &convo,
+                &anew,
+                &first,
+            );
             let mut e = load("exact");
             e.chat(&request, &mut quiet).unwrap();
             e.chat(&other, &mut quiet).unwrap();
             let r = e.chat(&convo, &mut quiet).unwrap();
             assert_eq!(r.stats.cached_tokens, shared, "{name}: after another conversation");
-            assert!(steps(&r) == fresh, "{name}: the next turn after another conversation");
+            assert_steps(
+                &steps(&r),
+                &fresh,
+                &format!("{name}: the next turn after another conversation"),
+                &mut e,
+                &convo,
+                &anew,
+                &first,
+            );
             // `prompt_reuse=any` keeps the longest prefix, as before.
             let mut e = load("any");
             e.chat(&nearly, &mut quiet).unwrap();
