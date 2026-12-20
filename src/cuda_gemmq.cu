@@ -552,7 +552,9 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
     u32 wm = (warp / WNW) * RPW, wn = (warp % WNW) * (BN / WNW);
     for (u32 kg = kg0; kg < kg1; kg++) {
-        u32 b0 = kg * KS, jn = min((u32)KS, nb - b0);
+        // A GGUF row holds whole superblocks. When one such block is a group, all KS
+        // steps exist even in the last group. Keep the tail check for smaller blocks.
+        u32 b0 = kg * KS, jn = qgroup<K>() == KS ? KS : min((u32)KS, nb - b0);
 #pragma unroll
         for (int i = 0; i < KS / TPA; i++) {
             u32 j = ap + TPA * i;
@@ -621,7 +623,13 @@ __device__ __forceinline__ void gemmqx_body(const W* tab, GemmQ p, const u32* li
     p.rows = d[2];
     const W w = tab[d[0]];
     u32 ng = (p.n_in / 32 + 7) / 8;
-    gemmg_seg<K, 64, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
+    // Short groups and the tails of busy experts often leave half a tile empty. Keep
+    // the same weight loads and order of sums, with one row of MMAs per warp in place
+    // of two. All threads of the block take the same branch.
+    if (p.rows <= 32)
+        gemmg_seg<K, 32, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
+    else
+        gemmg_seg<K, 64, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
 }
 
 // The tiles (`GEMMQ_TILES` in `cuda.rs`): rows x weight rows, threads, warps along the weight

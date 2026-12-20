@@ -1762,6 +1762,30 @@ dp4a sweep already costs the read of the weights:
 [performance](performance.md#dgx-spark-cuda-exact-rows-december-17));
 the looped model and `:IQ2_S` were not measured again; a discrete card was not run.
 
+### Smaller CUDA tiles for lightly used experts (December 21)
+
+For a 512-token prompt, 8 choices per token across 256 experts give 16 rows per expert
+on average. The grouped int8 GEMM (`gemmqx_K`) used to process 64 rows even for an expert
+with a handful of tokens. It now uses a 32-row tile for up to 32 entries, including the last
+entries of a larger group. The two tile sizes read the same weights and sum each row in the
+same order. For GGUF formats with 256-value superblocks, every group of eight 32-value steps
+is complete. The kernels can skip checking how many steps remain.
+
+One DGX Spark (GB10), UD-Q4_K_M, `ci` profile, `parity_bench` with
+`pp=160,512,2048 tg=0 reps=5 device=cuda lookup=0 draft=none mtp=0`.
+Each number is the median of five warm passes in tokens/s. Two rounds ran in opposite orders.
+
+| Prompt tokens | Before (`65894ce3`) | Smaller tiles and whole superblocks |
+|---:|---:|---:|
+| 160 | 1105 / 1116 | 1167 / 1161 |
+| 512 | 1965 / 1981 | 2037 / 2032 |
+| 2048 | 2405 / 2410 | 2460 / 2449 |
+
+With `pf_check` on the same corpus, 32 greedy tokens and their top 20 log probabilities
+matched byte for byte after prompts of 160, 512 and 2100 tokens. The CUDA test
+`ggml_experts_match_definition` also checks a group of 65 identical rows against
+the same rows split into groups of 32 and 33.
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`

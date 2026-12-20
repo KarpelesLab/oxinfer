@@ -7963,9 +7963,9 @@ mod tests {
             let n = 61usize;
             let xin: Vec<f32> = (0..n * h).map(|_| rnd(&mut seed) * 2.0).collect();
             let sain: Vec<f32> = (0..n * inter).map(|_| rnd(&mut seed)).collect();
-            let run = |plan: &dyn DecodePlan, steps: &[usize]| -> Vec<f32> {
+            let run_on = |plan: &dyn DecodePlan, steps: &[usize], xin: &[f32], sain: &[f32]| -> Vec<f32> {
                 let mut slot = Slot(None);
-                let mut hs = vec![0f32; n * h];
+                let mut hs = vec![0f32; xin.len()];
                 let mut pos = 0;
                 for &t in steps {
                     assert!(
@@ -7993,6 +7993,7 @@ mod tests {
                 }
                 hs
             };
+            let run = |plan: &dyn DecodePlan, steps: &[usize]| run_on(plan, steps, &xin, &sain);
             let want: Vec<f32> = (0..n)
                 .flat_map(|i| reference(&xin[i * h..(i + 1) * h], &sain[i * inter..(i + 1) * inter]))
                 .collect();
@@ -8002,6 +8003,16 @@ mod tests {
             // The fast prefill plan: steps of 32 tokens and more group the experts by expert
             // (`gemmhx_K`, f16 operands).
             let fast = decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).expect("fast prefill plan");
+            if kg == Q4_K {
+                // Identical rows go to the same experts. Split the 65 rows (a full tile and
+                // a tail) at the 32-row cutoff for gemmqx_K. Zero the shared expert's input
+                // so only the routed experts contribute to the comparison.
+                let rows = xin[..h].repeat(65);
+                let zeros = vec![0f32; 65 * inter];
+                let together = run_on(&fast, &[65], &rows, &zeros);
+                let split = run_on(&fast, &[32, 33], &rows, &zeros);
+                assert!(together.iter().zip(&split).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
             let r1 = run(&one, &vec![1; n]);
             let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             assert!(scale > 0.1, "{kg} / {kd}: outputs too small to tell ({scale})");
