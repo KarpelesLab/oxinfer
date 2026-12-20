@@ -461,7 +461,66 @@ orders.
 At eight sessions the step took 31% less time. All 829,440 logits matched bit for bit
 across both builds and both runs, and the first session matched its run alone. The
 kernel test `decode_mvk_matches_single_token` also passed with a 128-thread limit.
-Speed on the 52-layer model with its full vocabulary and drafter remains to be measured.
+
+#### Batched steps and draft verification on 52 generated layers
+
+On the same M3 Ultra, verifying an anchor and seven drafts took **33% less time**
+with the revised kernel. The whole round took **25% less time**. These timings
+use generated NVFP4 weights. They measure the cost of a round at a fixed size.
+The released drafter's acceptance rate and resulting throughput remain unmeasured
+with this kernel.
+
+The test expanded two generated layers into 52 separately stored layers by
+rotating their rows and filled the 202,048-row embedding and output head with
+shifted blocks of 512 rows. The five-layer drafter used width 6,656, a 16-token
+block and 16 candidates per position. We assumed the decoder's MLP and attention
+widths, a 2,048-token window at every draft layer, target layers 2, 14, 26, 38
+and 50, two convolution taps in groups of 16 and a rank-256 selector.
+
+We compared `9a16bd49` and `1e338fb3` in the `ci` profile. Both tables show the
+range of two medians in milliseconds, with build order reversed. Each median
+covers 17 steps or rounds after four warmups. Each test started with a 96-token
+prompt.
+
+In `Model::forward_batch` each session continued the same prompt with distinct
+tokens. At eight sessions the model processed 60.6 tokens/s in total, up from
+40.8. The first session matched its run alone at every step. All 3,030,720 logits
+of the final steps matched bit for bit across the four runs.
+
+| Sessions | Whole step before | Whole step after |
+|---:|---:|---:|
+| 1 | 26.69–26.75 | 26.69–26.76 |
+| 2 | 57.66–57.78 | 43.69–43.73 |
+| 4 | 104.72–105.00 | 84.16–84.19 |
+| 8 | 195.92–196.04 | 131.96–131.97 |
+
+We timed `DsparkDecoder::step` with fast verification, prompt lookup off and
+`cost_aware=false` to hold the number of drafts fixed. Rows include the anchor.
+
+| Rows | Verify before | Verify after | Whole round before | Whole round after |
+|---:|---:|---:|---:|---:|
+| 2 | 58.49–58.56 | 44.56–44.69 | 97.83–98.00 | 83.92–84.10 |
+| 4 | 105.62–105.73 | 84.94–84.96 | 152.75–152.98 | 132.02–132.17 |
+| 6 | 152.33–152.44 | 108.15 | 206.85–207.53 | 162.79–162.90 |
+| 8 | 196.51–196.55 | 132.34–132.39 | 257.20–257.47 | 193.24–193.43 |
+| 12 | 270.04–270.15 | 228.67–228.75 | 343.33–343.38 | 302.26–302.27 |
+| 15 | 330.60–330.71 | 279.62–280.21 | 415.76–415.84 | 365.03–365.69 |
+
+All 9,698,304 logits in a separate verification pass with fixed inputs matched
+bit for bit across builds and runs. The generated drafts never matched the
+greedy token, so the next round added only one token of context. A plain step
+took 26.52–26.65 ms after the change. Even before allowing for extra context,
+an eight-row round would have to emit about 7.3 tokens on average to break even.
+The policy's initial probe of up to three drafts still costs 132 ms at full
+size, more than the 106 ms for four plain steps.
+
+To measure the cost of adding every accepted position to the next round's
+context, a test filter forced the target to choose the draft at each proposed
+position and left the bonus token unconstrained. With all seven drafts accepted,
+the eight-row round took 195.76–195.79 ms including the filter, or 24.47 ms
+per emitted token. That saves about 8% over the 26.54–26.60 ms plain step,
+short of the policy's 12% time margin. At four rows, forced acceptance still
+took 133.55–133.83 ms against 106.17–106.42 ms for four plain steps.
 
 ## What was run
 
