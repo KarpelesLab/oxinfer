@@ -543,6 +543,9 @@ unsafe fn dot_row<const TC: usize>(kind: GgmlType, row: &[u8], x: &Act) -> [f32;
 /// The CPU has AVX2, FMA and F16C (`simd::avx2()`); `x` and `y` cover TC activation rows and the outputs written.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    if TC <= 3 && m.kind == GgmlType::Q6_K && crate::kernels::i8gemm::available() {
+        return rows_q6::<TC>(m, x, y, ys, r0, r1);
+    }
     let mut r = r0;
     // Up to three tokens (a token's activation planes, see `quant::ActPlanes`): four rows at a
     // time as one token's ([`rows4`]), each unpacked once for all of them.
@@ -591,6 +594,9 @@ fn t1x4_on() -> bool {
 /// As [`rows`], for one activation row and `y[r]`.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r0: usize, r1: usize) {
+    if m.kind == GgmlType::Q6_K && crate::kernels::i8gemm::available() {
+        return rows_q6::<1>(m, x, y, 0, r0, r1);
+    }
     let mut r = r0;
     if t1x4_on() && r + 4 <= r1 {
         let mut u = LaneRow::four();
@@ -689,6 +695,67 @@ unsafe fn rows4<const TC: usize>(
     }
     for (c, acc) in acc.iter().enumerate() {
         _mm_storeu_ps(y.add(c * ys + r), *acc);
+    }
+}
+
+/// Q6_K has 16 signed 6-bit weights per scale. Keep the weights unsigned for
+/// VNNI and add the activations' precomputed -32 times each group sum. The
+/// floating-point products and additions then follow `dot_row`'s order.
+///
+/// # Safety
+/// As `rows` for plain Q6_K rows. The CPU also has AVX-512 BW and VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let m4 = _mm512_set1_epi8(15);
+    let m2 = _mm512_set1_epi8(48);
+    let n = m.n_in;
+    for r in r0..r1 {
+        let mut acc = [0f32; TC];
+        for (sb, b) in m.row(r).as_chunks::<210>().0.iter().enumerate() {
+            let p = b.as_ptr();
+            let d = _mm512_set1_ps(f16at(b, 208));
+            let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(p.add(192).cast()));
+            let s = _mm512_mul_ps(d, _mm512_cvtepi32_ps(sc));
+            // Each half of 128 weights is 64 low nibbles, then 64 high
+            // nibbles. The top two bits are packed by groups of 32.
+            let mut w = [_mm512_setzero_si512(); 4];
+            for i in 0..2 {
+                let ql = _mm512_loadu_si512(p.add(i * 64).cast());
+                let h = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.add(128 + i * 32).cast()));
+                let qh = _mm512_mask_srli_epi16::<2>(h, 0xffff_0000, h);
+                w[2 * i] = _mm512_or_si512(_mm512_and_si512(ql, m4), _mm512_and_si512(_mm512_slli_epi16::<4>(qh), m2));
+                w[2 * i + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16::<4>(ql), m4), _mm512_and_si512(qh, m2));
+            }
+            for (c, a) in acc.iter_mut().enumerate() {
+                let at = c * n + sb * QK_K;
+                let v: [__m512i; 4] = std::array::from_fn(|i| {
+                    let xq = _mm512_loadu_si512(x.q.add(at + 64 * i).cast());
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[i], xq)
+                });
+                // Horizontal pairs within each 128-bit lane, twice, then
+                // restore group order across the four 64-weight vectors.
+                let pairs = |a, b| {
+                    let (a, b) = (_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
+                    _mm512_add_epi32(
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(a, b)),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0xdd>(a, b)),
+                    )
+                };
+                let t = pairs(pairs(v[0], v[1]), pairs(v[2], v[3]));
+                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+                let sum = _mm512_add_epi32(_mm512_permutexvar_epi32(order, t), off);
+                let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
+                let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+                let mut terms = [0f32; 16];
+                _mm512_storeu_ps(terms.as_mut_ptr(), p);
+                *a += terms.iter().fold(0f32, |s, t| s + t);
+            }
+        }
+        for (c, a) in acc.iter().enumerate() {
+            *y.add(c * ys + r) = *a;
+        }
     }
 }
 
@@ -1390,6 +1457,50 @@ mod tests {
                 )*};
             }
             go!(1, 2, 3, 4, 5, 6, 7, 8);
+        }
+    }
+
+    /// Q6_K subtracts 32 times each 16-value activation sum from an unsigned
+    /// dot product. Exercise both extremes and mixed signs with an odd stride.
+    #[test]
+    fn wide_q6_rows_match_portable_bit_for_bit() {
+        if !crate::kernels::i8gemm::cpu_has_vnni512() {
+            return;
+        }
+        let mut seed = 127;
+        let kind = GgmlType::Q6_K;
+        for n in [QK_K, 3 * QK_K, 4096] {
+            let mut raw = random_blocks(kind, 13 * n / QK_K, &mut seed);
+            let ext = blocks(kind, &mut seed);
+            let len = ext.len().min(raw.len());
+            raw[..len].copy_from_slice(&ext[..len]);
+            let m = GgufMatrix::from_bytes(kind, &raw, 13, n).unwrap();
+            let input: Vec<f32> = (0..7 * n)
+                .map(|i| match (i / 16) % 7 {
+                    0 => 1.0,
+                    1 => -1.0,
+                    2 => 0.0,
+                    _ => (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0,
+                })
+                .collect();
+            let xa = crate::quant::quantize_act_with(&input, 7, n, true, false);
+            let x = Act::new(&xa, 1);
+            let mut want = [0f32; 6 * 15];
+            let mut got = want;
+            // SAFETY: feature check above, six activation rows remain. Each
+            // output has room for all 13 rows with two untouched guard values.
+            unsafe {
+                for r in 0..13 {
+                    for (c, v) in dot_row_generic::<6>(kind, m.row(r), &x).into_iter().enumerate() {
+                        want[c * 15 + r] = v;
+                    }
+                }
+                rows_q6::<1>(&m, &x, got.as_mut_ptr(), 0, 0, 13);
+                rows_q6::<2>(&m, &x.at(1), got.as_mut_ptr().add(15), 15, 0, 13);
+                rows_q6::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 0, 5);
+                rows_q6::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 5, 13);
+            }
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "Q6_K width {n}");
         }
     }
 
