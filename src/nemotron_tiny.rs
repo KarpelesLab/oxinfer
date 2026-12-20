@@ -166,3 +166,102 @@ pub fn write_tiny(dir: &Path, layout: usize, j: Value) -> (NemotronConfig, Value
     std::fs::write(dir.join("model.safetensors"), file).unwrap();
     (c, j)
 }
+
+/// The checkpoint [`write_tiny`] wrote into `dir` in transformers' layout (0) as the GGUF file
+/// `path`, as llama.cpp converts the releases (`nemotron_h_moe`, float32; the metadata the
+/// config is read from, no tokenizer). `four`: every shape with four sizes, ones after the
+/// tensor's own, as some converters write them.
+pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    let files = ModelFiles::open(dir, true)?;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    // (`shape`: PyTorch's order, the reverse of the file's.)
+    let mut put = |to: String, from: &str, shape: &[usize], map: &dyn Fn(f32) -> f32| -> Result<()> {
+        let vals: Vec<f32> = files.f32(from).with_context(|| from.to_string())?.into_iter().map(map).collect();
+        let mut shape = shape.to_vec();
+        while four && shape.len() < 4 {
+            shape.insert(0, 1);
+        }
+        tensors.push((to, shape, vals));
+        Ok(())
+    };
+    let same = |x: f32| x;
+    let (h, v, n) = (c.hidden_size, c.vocab_size, &NAMES[0]);
+    put("token_embd.weight".into(), n.embed, &[v, h], &same)?;
+    put("output.weight".into(), n.head, &[v, h], &same)?;
+    put("output_norm.weight".into(), n.norm, &[h], &same)?;
+    let (mut ff, mut kv) = (Vec::new(), Vec::new());
+    for (l, b) in c.blocks.iter().enumerate() {
+        let (p, g) = (format!("{}{l}.mixer.", n.layers), format!("blk.{l}."));
+        put(format!("{g}attn_norm.weight"), &format!("{}{l}.norm.weight", n.layers), &[h], &same)?;
+        let mut mv = |to: &str, from: &str, shape: &[usize]| put(format!("{g}{to}"), &format!("{p}{from}"), shape, &same);
+        let (f, k) = match b {
+            Block::Mamba => {
+                let (inner, cd, nh) = (c.mamba_inner(), c.conv_dim(), c.mamba_num_heads);
+                mv("ssm_in.weight", "in_proj.weight", &[inner + cd + nh, h])?;
+                mv("ssm_conv1d.weight", "conv1d.weight", &[cd, c.conv_kernel])?;
+                mv("ssm_conv1d.bias", "conv1d.bias", &[cd])?;
+                mv("ssm_dt.bias", "dt_bias", &[nh])?;
+                mv("ssm_d", "D", &[nh, 1])?;
+                mv("ssm_norm.weight", "norm.weight", &[inner])?;
+                mv("ssm_out.weight", "out_proj.weight", &[h, inner])?;
+                put(format!("{g}ssm_a"), &format!("{p}A_log"), &[nh, 1], &|a| -a.exp())?;
+                (0, 0)
+            }
+            Block::Attention => {
+                let (q, kvd) = (c.num_attention_heads * c.head_dim, c.num_key_value_heads * c.head_dim);
+                mv("attn_q.weight", "q_proj.weight", &[q, h])?;
+                mv("attn_k.weight", "k_proj.weight", &[kvd, h])?;
+                mv("attn_v.weight", "v_proj.weight", &[kvd, h])?;
+                mv("attn_output.weight", "o_proj.weight", &[h, q])?;
+                (0, c.num_key_value_heads)
+            }
+            Block::Moe => {
+                let (ne, mi, si) = (c.n_routed_experts, c.moe_intermediate_size, c.moe_shared_expert_intermediate_size);
+                mv("ffn_gate_inp.weight", "gate.weight", &[ne, h])?;
+                mv("exp_probs_b.bias", "gate.e_score_correction_bias", &[ne])?;
+                mv("ffn_up_exps.weight", "experts.up_proj", &[ne, mi, h])?;
+                mv("ffn_down_exps.weight", "experts.down_proj", &[ne, h, mi])?;
+                mv("ffn_up_shexp.weight", "shared_experts.up_proj.weight", &[si, h])?;
+                mv("ffn_down_shexp.weight", "shared_experts.down_proj.weight", &[h, si])?;
+                (mi, 0)
+            }
+            Block::Mlp => {
+                mv("ffn_up.weight", "up_proj.weight", &[c.intermediate_size, h])?;
+                mv("ffn_down.weight", "down_proj.weight", &[h, c.intermediate_size])?;
+                (c.intermediate_size, 0)
+            }
+        };
+        ff.push(f as u32);
+        kv.push(k as u32);
+    }
+    let u = |x: usize| Meta::U32(x as u32);
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("nemotron_h_moe")),
+        ("nemotron_h_moe.block_count", u(c.blocks.len())),
+        ("nemotron_h_moe.embedding_length", u(h)),
+        ("nemotron_h_moe.vocab_size", u(v)),
+        ("nemotron_h_moe.feed_forward_length", Meta::U32s(ff)),
+        ("nemotron_h_moe.attention.head_count", u(c.num_attention_heads)),
+        ("nemotron_h_moe.attention.head_count_kv", Meta::U32s(kv)),
+        ("nemotron_h_moe.attention.key_length", u(c.head_dim)),
+        (
+            "nemotron_h_moe.attention.layer_norm_rms_epsilon",
+            Meta::F32(c.layer_norm_epsilon as f32),
+        ),
+        ("nemotron_h_moe.ssm.conv_kernel", u(c.conv_kernel)),
+        ("nemotron_h_moe.ssm.state_size", u(c.ssm_state_size)),
+        ("nemotron_h_moe.ssm.group_count", u(c.n_groups)),
+        ("nemotron_h_moe.ssm.inner_size", u(c.mamba_inner())),
+        ("nemotron_h_moe.ssm.time_step_rank", u(c.mamba_num_heads)),
+        ("nemotron_h_moe.expert_count", u(c.n_routed_experts)),
+        ("nemotron_h_moe.expert_used_count", u(c.num_experts_per_tok)),
+        ("nemotron_h_moe.expert_feed_forward_length", u(c.moe_intermediate_size)),
+        (
+            "nemotron_h_moe.expert_shared_feed_forward_length",
+            u(c.moe_shared_expert_intermediate_size),
+        ),
+        ("nemotron_h_moe.expert_weights_scale", Meta::F32(c.routed_scaling_factor as f32)),
+    ];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}

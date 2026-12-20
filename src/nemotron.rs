@@ -282,6 +282,14 @@ impl NemotronConfig {
 /// feed-forward width is MoE (a dense MLP when it has no router), the others are Mamba-2.
 pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
     let arch = h.arch();
+    // ShimQuant (a llama.cpp fork's files): rows zero-padded to a multiple of 256 so that the
+    // K- and I-quants take them, the row lengths before it under `lattice.pad.orig_ne0.*`.
+    if let Some(k) = h.meta.keys().find(|k| k.starts_with("lattice.pad.")) {
+        bail!(
+            "this GGUF file is a ShimQuant build ({k}): its weights' rows are padded to a multiple of 256, a layout \
+             of that llama.cpp fork which llama.cpp itself does not load either; not supported, use another quant"
+        );
+    }
     let get = |k: &str| h.get(&format!("{arch}.{k}"));
     let opt = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
     let need = |k: &str| opt(k).with_context(|| format!("GGUF metadata has no {arch}.{k}"));
@@ -341,9 +349,12 @@ pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
 }
 
 /// transformers' name and PyTorch-order shape of a llama.cpp `nemotron_h` tensor (`ne`: ggml's
-/// shape); None for tensors not read (the MTP blocks among them).
+/// shape); None for tensors not read (the MTP blocks among them). Some converters write every
+/// shape with four sizes, ones after the tensor's own (`[2688, 131072, 1, 1]`): those ones are
+/// left out (no tensor of the family ends in a size of one otherwise).
 pub(crate) fn gguf_name(name: &str, ne: &[usize], n_layers: usize) -> Option<(String, Vec<usize>)> {
-    let shape: Vec<usize> = ne.iter().rev().copied().collect();
+    let own = ne.iter().rposition(|&n| n != 1).map_or(1, |i| i + 1).min(ne.len());
+    let shape: Vec<usize> = ne[..own].iter().rev().copied().collect();
     let top = match name {
         "token_embd.weight" => Some("model.embeddings.weight"),
         "output.weight" => Some("lm_head.weight"),
@@ -2181,6 +2192,16 @@ pub(crate) mod tests {
         );
         // The MTP block after the model's.
         assert_eq!(gguf_name("blk.52.attn_q.weight", &[2688, 4096], 52), None);
+        // Shapes written with four sizes (a converter's; synthetic0x's BF16 files).
+        for (name, ne, shape) in [
+            ("output.weight", vec![2688, 131072, 1, 1], vec![131072, 2688]),
+            ("blk.1.ffn_up_exps.weight", vec![2688, 1856, 128, 1], vec![128, 1856, 2688]),
+            ("blk.0.ssm_a", vec![1, 64, 1, 1], vec![64, 1]),
+            ("blk.0.ssm_dt.bias", vec![64, 1, 1, 1], vec![64]),
+            ("blk.0.ssm_dt.bias", vec![1, 1, 1, 1], vec![1]),
+        ] {
+            assert_eq!(gguf_name(name, &ne, 52).map(|x| x.1), Some(shape), "{name} {ne:?}");
+        }
     }
 
     /// The `config.json` of nvidia/Nemotron-Labs-Cascade-3-30B-A3B (the keys the model is built
@@ -2245,6 +2266,42 @@ pub(crate) mod tests {
         write_engine_model(dir);
         let fixture: Value = serde_json::from_str(include_str!("../tests/data/nemotron_chat.json")).unwrap();
         std::fs::write(dir.join("chat_template.jinja"), fixture["cascade3"]["digest"].as_str().unwrap()).unwrap();
+    }
+
+    /// The tiny model as llama.cpp's GGUF file is the model of the checkpoint it was written
+    /// from (the names, the shapes and the config from the metadata), also with every shape
+    /// written with four sizes, as synthetic0x's BF16 files of Nemotron-Labs Cascade 3; a
+    /// ShimQuant file (rows padded for the K-quants, a llama.cpp fork's) is refused by name.
+    #[test]
+    fn gguf_files_are_the_checkpoint() {
+        crate::pool::init(3);
+        let dir = crate::testdir::path("nemotron-gguf");
+        let cfg = tiny(&dir, 0);
+        let ids: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % 48).collect();
+        let run = |path: &Path, cfg: Option<NemotronConfig>| {
+            let cfg = cfg.unwrap_or_else(|| NemotronConfig::load(path).unwrap());
+            let files = ModelFiles::open(path, true).unwrap();
+            let m = NemotronModel::load(cfg, &files, Quant::Bf16).unwrap();
+            let mut s = m.new_session();
+            let hs = m.forward_hidden(&mut s, &ids);
+            (m.cfg.describe(), m.logits(&hs, ids.len()))
+        };
+        let (blocks, want) = run(&dir, Some(cfg.clone()));
+        for four in [false, true] {
+            let path = dir.join(format!("four-{four}.gguf"));
+            super::tiny::write_gguf(&dir, &path, &cfg, four).unwrap();
+            let (b, got) = run(&path, None);
+            assert_eq!(b, blocks);
+            let d = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(d < 2e-4 && got.len() == want.len(), "four sizes {four}: max logit diff {d}");
+        }
+        let stock = crate::gguf::header(&dir.join("four-false.gguf")).unwrap();
+        let mut h = crate::gguf::Header::default();
+        (h.meta, h.tensors) = (stock.meta.clone(), stock.tensors.clone());
+        h.meta
+            .insert("lattice.pad.orig_ne0.blk.0.ssm_in.weight".into(), crate::gguf::Value::U(32));
+        let e = gguf_config(&h).unwrap_err().to_string();
+        assert!(e.contains("ShimQuant") && e.contains("not supported"), "{e}");
     }
 
     /// Without a reference (tools/nemotron_tiny.py has it): on a tiny random model the logits do

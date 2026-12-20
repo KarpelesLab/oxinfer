@@ -126,6 +126,8 @@ answers, `ChatConfig::reasoning_effort` (`chat::ReasoningEffort`) the reasoning 
 a tool result with images, `Message::tool(..).with_parts(..).with_media(..)` (V4.1); in a
 conversation they are `chat::Turn::Reminder`, `Turn::Task`, `Turn::ToolContents`,
 `Conversation::response_format` and `Conversation::keep_reasoning`
+(`ChatConfig::drop_reasoning` / `Conversation::drop_reasoning` is the opposite switch, for
+Nemotron-Labs Cascade 3, whose template keeps past reasoning unless told to drop it)
 (`Conversation::continues` renders messages after a context, the encoders' `context`).
 `Engine::send` and
 `send_tool_results` render the session's messages the same way for these two formats (see
