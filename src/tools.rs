@@ -1694,9 +1694,10 @@ fn zone_string(off: i64, zone: &str) -> String {
 /// and of the C API: where the model runs and the local date, weekday and time zone. Not the
 /// time of day, so that every conversation started on the same day has the same prompt (its
 /// replies can be reproduced, and the cache of its prefix reused); a model that needs the time
-/// asks the `get_current_datetime` tool ([`builtin_specs`]).
+/// asks the `get_current_datetime` tool ([`builtin_specs`]). The date is
+/// [`crate::clock::prompt_time`]'s: today's, unless `OXINFER_PROMPT_TIME` pins it.
 pub fn default_system_prompt(tools: bool) -> String {
-    default_system_prompt_at(tools, crate::clock::unix_time().as_secs() as i64)
+    default_system_prompt_at(tools, crate::clock::prompt_time())
 }
 
 /// [`default_system_prompt`] at `secs` seconds since the Unix epoch.

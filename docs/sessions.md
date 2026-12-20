@@ -435,6 +435,18 @@ next turn finds its cache, and a new conversation the prefix (and the stored sna
 earlier ones. The time of day is what the built-in `get_current_datetime` tool returns (`--tools`,
 `oxinfer::tools::builtin_specs`).
 
+Two chat templates write the date themselves, in every conversation and under any system
+prompt: Llama 3's (`Today Date: 20 Dec 2026`) and Muse Glimmer's (`Current date: 2026-12-20.`).
+Theirs and the default system prompt's are one clock, `oxinfer::clock::prompt_time`: the wall
+clock, or `OXINFER_PROMPT_TIME` (seconds since the Unix epoch, read once when the process
+starts) to give a request the prompt, and so the reply, it had on another day. The tests run
+with it pinned (the library's own to the time of their first prompt, the integration tests and
+the servers they start by `tests/isolate`): on December 20, 2026 a CI run compared, at
+00:00:00 UTC, Muse Glimmer's reply on a new session with the one computed seconds before, on
+December 19, and found another reply, to another prompt. A template's own date is today's at
+every rendering: unlike the default system prompt below, a Llama 3 or Glimmer conversation
+that goes on past midnight is rendered with the new date, and its prompt computed again.
+
 A conversation keeps the prompt of its first turn. `Engine::send` renders it once, at the first
 turn. `Engine::chat`, which renders the whole conversation at every call, remembers the prompt of
 the 64 latest conversations (of an engine and its forks, so of a server model's sessions),

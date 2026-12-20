@@ -7313,6 +7313,52 @@ mod tests {
         }
     }
 
+    /// What a prompt says of the day does not follow the wall clock in a test process
+    /// ([`crate::clock::prompt_time`]): the date Muse Glimmer's and Llama 3's templates write
+    /// in every conversation, and the default system prompt's in any family. Two days later
+    /// by the wall clock, an engine loaded then renders a conversation as one did before and
+    /// gives its reply. (December 20, 2026, 00:00:00 UTC on a CI runner: Glimmer's reply on
+    /// a session that held nothing was not the one of December 19, computed seconds before
+    /// by `a_reply_does_not_depend_on_what_its_session_held`.)
+    #[test]
+    fn a_prompt_keeps_its_date_when_the_day_changes_in_a_test() {
+        let day = |secs: i64| crate::tools::local_at(secs).0[..10].to_string();
+        let today = day(crate::clock::prompt_time());
+        for name in ["glimmer", "llama", "qwen3"] {
+            let dir = crate::testdir::path(&format!("dated-{name}"));
+            write_reuse_model(name, &dir);
+            let with_system = vec![Message::system("You answer briefly."), Message::user("Name a famous library.")];
+            let default = vec![Message::user("Name a famous library.")];
+            // (Each on an engine loaded for it: the text, and the reply's steps.)
+            let both = || {
+                [&with_system, &default].map(|ms| {
+                    let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+                    e.config_mut().max_tokens = 6;
+                    e.config_mut().logprobs = Some(8);
+                    (e.render(ms).unwrap().0, steps(&e.chat(ms, &mut quiet).unwrap()))
+                })
+            };
+            let before = both();
+            // The date is in the prompt: the default system prompt's, and the template's own
+            // under any system prompt.
+            assert!(before[1].0.contains(&today), "{name}: {}", before[1].0);
+            match name {
+                "glimmer" => assert!(before[0].0.contains(&format!("Current date: {today}.")), "{}", before[0].0),
+                "llama" => assert!(before[0].0.contains("Today Date: "), "{}", before[0].0),
+                _ => assert!(!before[0].0.contains(&today), "{}", before[0].0),
+            }
+            // Two days later (a day later is the same date at the end of a day of 25 hours).
+            let _later = crate::clock::later(2 * 86400);
+            assert_ne!(day(crate::clock::unix_time().as_secs() as i64), today);
+            let after = both();
+            for (i, what) in ["a system message", "the default system prompt"].iter().enumerate() {
+                assert_eq!(after[i].0, before[i].0, "{name}, {what}: the prompt of two days later");
+                assert!(after[i].1 == before[i].1, "{name}, {what}: the reply of two days later");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// A 24-bit BMP of `w x h` pixels, a gradient that `seed` shifts.
     #[cfg(feature = "media")]
     fn bmp(path: &Path, w: usize, h: usize, seed: u8) {

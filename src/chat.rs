@@ -1072,9 +1072,10 @@ impl Llama3Chat {
             .is_none_or(|t| t.contains("<|start_header_id|>"))
     }
 
+    /// Today's local date, `25 Oct 2026`: the day of [`crate::clock::prompt_time`].
     fn today() -> String {
         const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        let (t, _, _, _) = crate::tools::local_now();
+        let (t, _, _, _) = crate::tools::local_at(crate::clock::prompt_time());
         let m: usize = t[5..7].parse().unwrap_or(1);
         format!("{} {} {}", &t[8..10], MONTHS[m.clamp(1, 12) - 1], &t[..4])
     }
@@ -2850,9 +2851,10 @@ impl GlimmerChat {
         }
     }
 
-    /// Today's local date, `2026-12-19` (the template's `strftime_now('%Y-%m-%d')`).
+    /// Today's local date, `2026-12-19` (the template's `strftime_now('%Y-%m-%d')`): the
+    /// day of [`crate::clock::prompt_time`].
     fn today() -> String {
-        crate::tools::local_now().0[..10].to_string()
+        crate::tools::local_at(crate::clock::prompt_time()).0[..10].to_string()
     }
 
     /// The system message that opens a conversation, written on `date`.
