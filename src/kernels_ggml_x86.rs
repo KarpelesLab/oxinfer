@@ -1,10 +1,12 @@
-//! AVX2 decode kernels for the GGUF formats. Each block is unpacked to the int8 values and
+//! x86-64 decode kernels for the GGUF formats. Each block is unpacked to the int8 values and
 //! per-16 scales / offsets of `decode_i8` (in registers for the block-of-32 formats, the K-quants
 //! and IQ4_XS; through `decode_i8` itself for the grid-table i-quants), then multiplied with the
 //! int8 activations by `maddubs` / `madd`, 32 elements per instruction. The integer sums per 16
 //! elements are exact and the f32 operations are those of the portable kernel
 //! (`dot_row_generic`) in the same order, so every result is bit-identical to it: the AVX2 path
 //! changes speed only, and multi-token passes stay bit-identical to one-token ones.
+//! Q6_K and Q8_0 can take VNNI dot products in groups of 16 with the same float sums.
+//! Q4_K and Q5_K have separate per-256 activation kernels with and without VNNI.
 //!
 //! Dequantization (prefill) reuses the unpacking for the formats whose reference formula is
 //! `scale * q` (and Q4_K / Q5_K with their mins), bit-identical to `dequantize_row`.
@@ -543,13 +545,17 @@ unsafe fn dot_row<const TC: usize>(kind: GgmlType, row: &[u8], x: &Act) -> [f32;
 /// The CPU has AVX2, FMA and F16C (`simd::avx2()`); `x` and `y` cover TC activation rows and the outputs written.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    if TC <= 3 && m.kind == GgmlType::Q6_K && crate::kernels::i8gemm::available() {
-        return rows_q6::<TC>(m, x, y, ys, r0, r1);
+    if TC <= 3 && m.n_in.is_multiple_of(QK_K) && crate::kernels::i8gemm::available() {
+        match m.kind {
+            GgmlType::Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
+            GgmlType::Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            _ => {}
+        }
     }
     let mut r = r0;
     // Up to three tokens (a token's activation planes, see `quant::ActPlanes`): four rows at a
     // time as one token's ([`rows4`]), each unpacked once for all of them.
-    if t1x4_on() && TC <= rows4_tokens() && r + 4 <= r1 {
+    if t1x4_on() && (TC == 1 || TC <= rows4_tokens()) && r + 4 <= r1 {
         let mut u = LaneRow::four();
         let mut st = [0f32; (LANE_CHUNK / 16 + 16) * 4];
         let mut mt = [0f32; (LANE_CHUNK / 16 + 16) * 4];
@@ -573,45 +579,10 @@ fn rows4_tokens() -> usize {
     *N.get_or_init(|| std::env::var("OXINFER_ROWS4_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
-/// Whether one-token rows go four at a time ([`rows_t1`]; `OXINFER_T1X4=0` keeps a row at a
-/// time, to compare).
+/// Whether the AVX2 fallback takes four rows at a time (`OXINFER_T1X4=0` disables it).
 fn t1x4_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_T1X4").map_or(true, |v| v != "0"))
-}
-
-/// [`rows`] for one token, four rows at a time: the same arithmetic, so the same bits.
-///
-/// A row alone is bound by its additions: a block's 16-weight products are added one after the
-/// other, then its offsets, then the block to the row's sum, each waiting for the one before (32
-/// additions per K-quant super-block). Four rows' chains are independent, so side by side they
-/// take the time of one; and a chunk of each row is unpacked first and multiplied after, which
-/// keeps the unpacker's stores and its dispatch out of the multiply loop. Each row's integer
-/// sums per 16 weights are [`dot32`]'s, and its f32 operations those of [`dot_row`] in the same
-/// order, a row per lane.
-///
-/// # Safety
-/// As [`rows`], for one activation row and `y[r]`.
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn rows_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r0: usize, r1: usize) {
-    if m.kind == GgmlType::Q6_K && crate::kernels::i8gemm::available() {
-        return rows_q6::<1>(m, x, y, 0, r0, r1);
-    }
-    let mut r = r0;
-    if t1x4_on() && r + 4 <= r1 {
-        let mut u = LaneRow::four();
-        // The scales and the offsets of the four rows, a group of 16 weights after the other.
-        let mut st = [0f32; (LANE_CHUNK / 16 + 16) * 4];
-        let mut mt = [0f32; (LANE_CHUNK / 16 + 16) * 4];
-        while r + 4 <= r1 {
-            rows4::<1>(m, x, y, 0, r, &mut u, &mut st, &mut mt);
-            r += 4;
-        }
-    }
-    while r < r1 {
-        *y.add(r) = dot_row::<1>(m.kind, m.row(r), x)[0];
-        r += 1;
-    }
 }
 
 /// `out[4 i + k] = rows[k][i]` for `i` and `k` in 0..4.
@@ -624,8 +595,11 @@ unsafe fn transpose4(rows: [*const f32; 4], out: *mut f32) {
     }
 }
 
-/// Rows `r..r + 4` of [`rows_t1`], against TC activation rows (into `y[c * ys + r]`): each
-/// token's sums are one token's, in the same order.
+/// Four independent rows against TC activation rows, one output row per
+/// SIMD lane. A chunk of each row is unpacked once, outside the multiply
+/// loop. The sums still follow [`dot_row`] exactly, including the order of
+/// the products and offsets that would form a chain of 32 dependent
+/// additions per K-quant super-block on a single row.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn rows4<const TC: usize>(
@@ -698,6 +672,74 @@ unsafe fn rows4<const TC: usize>(
     }
 }
 
+/// Sixteen unsigned × signed dot products, one per group of 16 bytes.
+/// Even the largest Q8_0 sum fits in i32 (16 × 255 × 127).
+/// The caller has AVX-512 VNNI and `xq` points to 256 activation values.
+#[inline(always)]
+unsafe fn dot_16x16(w: [__m512i; 4], xq: *const i8) -> __m512i {
+    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let v: [__m512i; 4] = std::array::from_fn(|i| {
+        let xq = _mm512_loadu_si512(xq.add(64 * i).cast());
+        _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[i], xq)
+    });
+    // Horizontal pairs within each 128-bit lane, twice, then
+    // restore group order across the four 64-weight vectors.
+    let pairs = |a, b| {
+        let (a, b) = (_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
+        _mm512_add_epi32(
+            _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(a, b)),
+            _mm512_castps_si512(_mm512_shuffle_ps::<0xdd>(a, b)),
+        )
+    };
+    let t = pairs(pairs(v[0], v[1]), pairs(v[2], v[3]));
+    _mm512_permutexvar_epi32(order, t)
+}
+
+/// Eight consecutive Q8_0 blocks, keeping both 16-value dot products of
+/// each block separate until after applying the float scale. Flipping the
+/// high bit adds 128 to each signed byte for `vpdpbusd`. `n32h` supplies
+/// a quarter of the corresponding correction.
+///
+/// # Safety
+/// As `rows` for plain Q8_0 with a multiple of 256 columns. The CPU also
+/// has AVX-512 BW and VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_q8<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    let n = m.n_in;
+    for r in r0..r1 {
+        let mut acc = [0f32; TC];
+        for (sb, b) in m.row(r).as_chunks::<{ 8 * 34 }>().0.iter().enumerate() {
+            let p = b.as_ptr();
+            let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
+            let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
+            let w = std::array::from_fn(|i| {
+                let q = p.add(i * 68 + 2);
+                let a = _mm256_loadu_si256(q.cast());
+                let b = _mm256_loadu_si256(q.add(34).cast());
+                let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+                _mm512_xor_si512(v, _mm512_set1_epi8(-128))
+            });
+            for (c, a) in acc.iter_mut().enumerate() {
+                let at = c * n + sb * QK_K;
+                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), _mm512_slli_epi32::<2>(off));
+                let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
+                let scales = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(xs));
+                let p = _mm512_mul_ps(scales, _mm512_cvtepi32_ps(sum));
+                let mut terms = [0f32; 16];
+                _mm512_storeu_ps(terms.as_mut_ptr(), p);
+                for pair in terms.as_chunks::<2>().0 {
+                    *a += pair[0] + pair[1];
+                }
+            }
+        }
+        for (c, a) in acc.iter().enumerate() {
+            *y.add(c * ys + r) = *a;
+        }
+    }
+}
+
 /// Q6_K has 16 signed 6-bit weights per scale. Keep the weights unsigned for
 /// VNNI and add the activations' precomputed -32 times each group sum. The
 /// floating-point products and additions then follow `dot_row`'s order.
@@ -707,7 +749,6 @@ unsafe fn rows4<const TC: usize>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
-    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
     let m4 = _mm512_set1_epi8(15);
     let m2 = _mm512_set1_epi8(48);
     let n = m.n_in;
@@ -730,22 +771,8 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
             }
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
-                let v: [__m512i; 4] = std::array::from_fn(|i| {
-                    let xq = _mm512_loadu_si512(x.q.add(at + 64 * i).cast());
-                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[i], xq)
-                });
-                // Horizontal pairs within each 128-bit lane, twice, then
-                // restore group order across the four 64-weight vectors.
-                let pairs = |a, b| {
-                    let (a, b) = (_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
-                    _mm512_add_epi32(
-                        _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(a, b)),
-                        _mm512_castps_si512(_mm512_shuffle_ps::<0xdd>(a, b)),
-                    )
-                };
-                let t = pairs(pairs(v[0], v[1]), pairs(v[2], v[3]));
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = _mm512_add_epi32(_mm512_permutexvar_epi32(order, t), off);
+                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), off);
                 let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                 let mut terms = [0f32; 16];
@@ -1460,20 +1487,33 @@ mod tests {
         }
     }
 
-    /// Q6_K subtracts 32 times each 16-value activation sum from an unsigned
-    /// dot product. Exercise both extremes and mixed signs with an odd stride.
     #[test]
     fn wide_q6_rows_match_portable_bit_for_bit() {
-        if !crate::kernels::i8gemm::cpu_has_vnni512() {
+        check_wide_rows(GgmlType::Q6_K);
+    }
+
+    #[test]
+    fn wide_q8_rows_match_portable_bit_for_bit() {
+        check_wide_rows(GgmlType::Q8_0);
+    }
+
+    /// Q6_K and Q8_0 subtract 32 or 128 times each 16-value activation sum
+    /// from an unsigned dot product. Exercise both extremes and mixed signs.
+    fn check_wide_rows(kind: GgmlType) {
+        if !crate::kernels::i8gemm::available() {
             return;
         }
         let mut seed = 127;
-        let kind = GgmlType::Q6_K;
         for n in [QK_K, 3 * QK_K, 4096] {
-            let mut raw = random_blocks(kind, 13 * n / QK_K, &mut seed);
+            let mut raw = random_blocks(kind, 13 * n / kind.block_size(), &mut seed);
             let ext = blocks(kind, &mut seed);
             let len = ext.len().min(raw.len());
             raw[..len].copy_from_slice(&ext[..len]);
+            if kind == GgmlType::Q8_0 {
+                // Full-scale signed weights, preserving the f16 scales.
+                raw[2..34].fill(0x80);
+                raw[36..68].fill(0x7f);
+            }
             let m = GgufMatrix::from_bytes(kind, &raw, 13, n).unwrap();
             let input: Vec<f32> = (0..7 * n)
                 .map(|i| match (i / 16) % 7 {
@@ -1495,12 +1535,12 @@ mod tests {
                         want[c * 15 + r] = v;
                     }
                 }
-                rows_q6::<1>(&m, &x, got.as_mut_ptr(), 0, 0, 13);
-                rows_q6::<2>(&m, &x.at(1), got.as_mut_ptr().add(15), 15, 0, 13);
-                rows_q6::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 0, 5);
-                rows_q6::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 5, 13);
+                rows::<1>(&m, &x, got.as_mut_ptr(), 0, 0, 13);
+                rows::<2>(&m, &x.at(1), got.as_mut_ptr().add(15), 15, 0, 13);
+                rows::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 0, 5);
+                rows::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 5, 13);
             }
-            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "Q6_K width {n}");
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n}");
         }
     }
 

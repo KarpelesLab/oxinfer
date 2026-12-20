@@ -1710,13 +1710,7 @@ impl GgufMatrix {
         if crate::kernels::simd::avx2() && !self.x4 {
             // SAFETY: AVX2 was detected; bounds per the caller's contract. Bit-identical to the
             // portable kernel below.
-            unsafe {
-                if TC == 1 {
-                    avx2::rows_t1(self, &x, y, r0, r1)
-                } else {
-                    avx2::rows::<TC>(self, &x, y, ys, r0, r1)
-                }
-            };
+            unsafe { avx2::rows::<TC>(self, &x, y, ys, r0, r1) };
             return;
         }
         for r in r0..r1 {
