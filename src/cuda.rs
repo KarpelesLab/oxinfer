@@ -3488,18 +3488,26 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 #define TP 32
 #define TR 8
-extern "C" __global__ void index_scores(const float* q, const float* w, const float* keys, float* out,
-                                        const u32* counts, u32 d, u32 ni, u32 n, u64 stride) {
-    extern __shared__ float sh[];
+template<bool wide>
+__device__ __forceinline__ void score_tile(const float* q, const float* w, const float* keys, float* out,
+                                            const u32* counts, u32 dim, u32 ni, u32 n, u64 stride, float* sh) {
+    // Make the 16 iterations of the dot product known at compile time on Mistral 5.
+    const u32 d = wide ? 128 : dim;
     float* sk = sh;
     float* sq = sh + TP * d;
-    u32 p0 = blockIdx.x * TP, r0 = blockIdx.y * TR;
+    // Adjacent blocks reuse the same keys across groups of queries. The keys can be much
+    // larger than the cache, the queries of a whole launch fit.
+    const u64 tile = (u64)blockIdx.y * gridDim.x + blockIdx.x;
+    u32 p0 = (tile / gridDim.y) * TP, r0 = (tile % gridDim.y) * TR;
     u32 nr = n - r0 < TR ? n - r0 : TR;
     u32 top = 0;
     for (u32 j = 0; j < nr; j++) top = counts[r0 + j] > top ? counts[r0 + j] : top;
     if (p0 >= top) return;
     u32 np = top - p0 < TP ? top - p0 : TP;
-    for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) sk[i] = keys[(u64)p0 * d + i];
+    // In a warp all 32 threads read the same column of 32 keys. At width 128 these
+    // accesses all hit the same shared memory bank. XOR the column with the key's
+    // number (0 to 31), spreading both writes and reads over all 32 banks.
+    for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) sk[wide ? i ^ (i >> 7) : i] = keys[(u64)p0 * d + i];
     for (u32 i = threadIdx.x; i < nr * ni * d; i += blockDim.x) sq[i] = q[(u64)r0 * ni * d + i];
     __syncthreads();
     u32 j = threadIdx.x / TP, pp = threadIdx.x % TP;
@@ -3511,33 +3519,29 @@ extern "C" __global__ void index_scores(const float* q, const float* w, const fl
     u32 chunks = d / 8;
     for (u32 h = 0; h < ni; h++) {
         const float* qh = sq + (j * ni + h) * d;
-        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+        float a[8] = {};
         for (u32 i = 0; i < chunks; i++) {
-            const float* x = qh + i * 8;
-            const float* y = key + i * 8;
-            a0 = __fadd_rn(a0, __fmul_rn(x[0], y[0]));
-            a1 = __fadd_rn(a1, __fmul_rn(x[1], y[1]));
-            a2 = __fadd_rn(a2, __fmul_rn(x[2], y[2]));
-            a3 = __fadd_rn(a3, __fmul_rn(x[3], y[3]));
-            a4 = __fadd_rn(a4, __fmul_rn(x[4], y[4]));
-            a5 = __fadd_rn(a5, __fmul_rn(x[5], y[5]));
-            a6 = __fadd_rn(a6, __fmul_rn(x[6], y[6]));
-            a7 = __fadd_rn(a7, __fmul_rn(x[7], y[7]));
+            #pragma unroll
+            for (u32 lane = 0; lane < 8; lane++) {
+                u32 col = i * 8 + lane;
+                a[lane] = __fadd_rn(a[lane], __fmul_rn(qh[col], key[wide ? col ^ pp : col]));
+            }
         }
-        float s = __fadd_rn(0.f, a0);
-        s = __fadd_rn(s, a1);
-        s = __fadd_rn(s, a2);
-        s = __fadd_rn(s, a3);
-        s = __fadd_rn(s, a4);
-        s = __fadd_rn(s, a5);
-        s = __fadd_rn(s, a6);
-        s = __fadd_rn(s, a7);
+        float s = 0.f;
+        #pragma unroll
+        for (u32 lane = 0; lane < 8; lane++) s = __fadd_rn(s, a[lane]);
         for (u32 i = chunks * 8; i < d; i++) s = __fadd_rn(s, __fmul_rn(qh[i], key[i]));
         // (`max(s, 0)`: a NaN gives 0, as the host's.)
         float m = s > 0.f ? s : 0.f;
         o = __fadd_rn(o, __fmul_rn(w[r * ni + h], m));
     }
     out[(u64)r * stride + p] = o;
+}
+extern "C" __global__ void index_scores(const float* q, const float* w, const float* keys, float* out,
+                                        const u32* counts, u32 d, u32 ni, u32 n, u64 stride) {
+    extern __shared__ float sh[];
+    if (d == 128) score_tile<true>(q, w, keys, out, counts, d, ni, n, stride, sh);
+    else score_tile<false>(q, w, keys, out, counts, d, ni, n, stride, sh);
 }
 "#;
 
@@ -5905,6 +5909,7 @@ mod tests {
         for (d, ni, positions, counts) in [
             (128usize, 4usize, 3000usize, vec![3000usize]),
             (128, 4, 700, (0..21).map(|r| 100 + 30 * r).collect::<Vec<_>>()),
+            (128, 8, 4097, (0..33).map(|r| 4097 - 17 * r).collect::<Vec<_>>()),
             (20, 3, 1000, vec![1, 33, 1000, 32, 999, 64, 7, 500, 31]),
             (8, 1, 70, vec![70, 69]),
         ] {
