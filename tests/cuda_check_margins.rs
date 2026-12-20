@@ -135,12 +135,6 @@ fn family(name: &str, dir: &Path, quant: &str) -> Option<Measured> {
     if std::env::var_os("OXINFER_TEST_ROWS").is_some() {
         eprintln!("[{name}: a wrong device's rows: {rows:?}]");
     }
-    // (Nemotron-H as `q8` / `q4`: no prompt plan takes its experts in these formats, its
-    // prompt passes are the host's with some of their products on the device, and a wrong
-    // device is 0.7 to 2.5 nats away there on the tiny model: over the tolerance, as
-    // asserted above, not by the margin below, which its steps have.)
-    let host_prompt = name.starts_with("nemotron") && quant != "bf16";
-    let rows: Vec<Diff> = rows.into_iter().filter(|d| !(host_prompt && d.pass == "prompt")).collect();
     let wrong = least(&rows);
     // (Nats away at the reference spread whatever the model: 7 and more.)
     assert!(

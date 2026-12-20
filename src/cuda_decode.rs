@@ -975,6 +975,13 @@ struct PfFuncs {
     norm_rt: F,
 }
 
+/// Whether prefill plans take `--quant q8` / `q4` routed experts (`OXINFER_CUDA_OWN_EXPERTS=0`:
+/// such a plan is declined, as before December 20, and the prompt is the host's pass).
+fn own_experts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_OWN_EXPERTS").map_or(true, |v| v != "0"))
+}
+
 /// Fewest tokens of a prefill step whose routed experts run as GEMMs grouped by expert
 /// ([`CudaPlan::launch_moe`]; `OXINFER_CUDA_MOE_GEMM`: the number, `0` never), each expert's
 /// weights read once per tile of the tokens that chose it instead of once per token.
@@ -3228,6 +3235,91 @@ impl CudaBackend {
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kb.gemmhx, kb.gemmhx),
+                                gq: (std::ptr::null_mut(), std::ptr::null_mut()),
+                                gi: (std::ptr::null_mut(), std::ptr::null_mut()),
+                                dq8t: std::ptr::null_mut(),
+                                dq8p: std::ptr::null_mut(),
+                                n_exp: n as u32,
+                            });
+                            continue;
+                        }
+                        // Prefill plans: `--quant q8` / `q4` experts (not affine Q4) through
+                        // `K_OQ8` / `K_OQ4` ([`super::CudaBackend::quant_wg`]), as the dense
+                        // matrices of such a plan go, on the same kernels and GEMMs grouped by
+                        // expert. (Until December 20 a plan with such experts was declined
+                        // and the prompt was the host's pass; a plan with planes still is:
+                        // the f16 GEMMs are one plane's rounding.)
+                        let own = |ws: &[WeightRef]| {
+                            ws.iter().all(|w| matches!(w, WeightRef::Q8(_)))
+                                || ws.iter().all(|w| matches!(w, WeightRef::Q4(m) if m.offsets.is_none()))
+                        };
+                        if pf
+                            && fast_gemm
+                            && lora.is_none()
+                            && n <= 1024
+                            && planes == 1
+                            && own_experts_on()
+                            && own(&ex.gate)
+                            && own(&ex.down)
+                            && ex
+                                .up
+                                .as_deref()
+                                .is_none_or(|u| own(u) && std::mem::discriminant(&u[0]) == std::mem::discriminant(&ex.gate[0]))
+                        {
+                            let mut groups: Vec<&[WeightRef]> = vec![&ex.gate, &ex.down];
+                            if let Some(u) = &ex.up {
+                                groups.push(u);
+                            }
+                            let (all, r) = self.upload_all(&groups)?;
+                            cached.push(r);
+                            let mut tab = |ws: &[WeightRef], cws: &[CudaWeight], n_in: usize| -> Option<(super::GgKernels, u64)> {
+                                let both: Vec<(super::GgKernels, Wg)> = ws
+                                    .iter()
+                                    .zip(cws)
+                                    .map(|(w, cw)| self.quant_wg(w, cw, n_in))
+                                    .collect::<Option<_>>()?;
+                                let t: Vec<Wg> = both.iter().map(|b| b.1).collect();
+                                let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
+                                owned.push(p);
+                                Some((both[0].0, p))
+                            };
+                            let (kgk, tab_g) = tab(&ex.gate, &all[0], ex.h)?;
+                            let (kdk, tab_d) = tab(&ex.down, &all[1], ex.inter)?;
+                            let tab_u = match (&ex.up, all.get(2)) {
+                                (Some(u), Some(cu)) => tab(u, cu, ex.h)?.1,
+                                _ => tab_g,
+                            };
+                            if kgk.mvx.is_null() || kdk.mvxs.is_null() || kgk.gemmhx.is_null() || kdk.gemmhx.is_null() {
+                                return None;
+                            }
+                            moe_need = (
+                                moe_need.0.max(ex.k),
+                                moe_need.1.max(ex.inter),
+                                moe_need.2.max(ex.h),
+                                moe_need.3.max(n),
+                            );
+                            ops.push(COp::GExperts {
+                                pair: kgk.mvx,
+                                sum: kdk.mvxs,
+                                tab_g,
+                                tab_u,
+                                tab_d,
+                                x: byte(ex.x),
+                                act: byte(ex.act),
+                                y: byte(ex.y),
+                                sel: byte(ex.sel),
+                                h: ex.h as u32,
+                                inter: ex.inter as u32,
+                                k: ex.k as u32,
+                                r2off: if ex.up.is_some() || ex.relu2 { 0 } else { ex.inter as u32 },
+                                gelu: if ex.relu2 { 3 } else { ex.gelu as u32 },
+                                add: ex.add as u32,
+                                gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
+                                qpair: std::ptr::null_mut(),
+                                qsum: std::ptr::null_mut(),
+                                dq8: std::ptr::null_mut(),
+                                lora: None,
+                                gx: (kgk.gemmhx, kdk.gemmhx),
                                 gq: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 gi: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 dq8t: std::ptr::null_mut(),
