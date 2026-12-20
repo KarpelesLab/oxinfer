@@ -11,6 +11,8 @@ mod hf_token;
 mod member;
 #[path = "stall_tests.rs"]
 mod stall;
+#[path = "wake_tests.rs"]
+mod wake;
 
 use super::super::{Api, ServerOptions, http};
 use serde_json::{Value, json};

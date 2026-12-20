@@ -4,13 +4,13 @@
 //! drains and updates ([`tick`]), and each
 //! member keeps the few figures of its load that the others and the GUI are shown.
 
+use super::super::peer::{Cut, Ended, LOOK, Watched};
 use super::super::{Api, ApiRequest, ApiResult, ModelSpec, activity, learn, peer, registry};
 use super::link::Link;
 use super::{Cluster, lock, place};
 use crate::split::TailModel;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ struct TailSlot {
     from: AtomicUsize,
     idle_since: Mutex<Option<Instant>>,
     /// The front's connections, to end them when it is gone.
-    conns: Mutex<Vec<TcpStream>>,
+    conns: Mutex<Vec<Cut>>,
 }
 
 /// A model whose first layers are here and whose last layers a member runs.
@@ -44,14 +44,32 @@ struct Front {
     ending: AtomicU32,
     why: Mutex<Option<String>>,
     created: Instant,
-    conns: Mutex<Vec<TcpStream>>,
+    conns: Mutex<Vec<Cut>>,
     cluster: Weak<Cluster>,
     /// Set up for an engine outside the server's model list ([`external_split`]): it lives
     /// until the process ends.
     external: bool,
 }
 
+impl Front {
+    /// Ends the connections to the member: the requests that wait for its answers end with an
+    /// error, within [`LOOK`] wherever shutting a connection down wakes nobody.
+    fn cut(&self) {
+        for t in lock(&self.conns).drain(..) {
+            t.cut();
+        }
+    }
+}
+
 impl TailSlot {
+    /// Ends the front's connections: the threads that serve them stop waiting for its next
+    /// pass, within [`LOOK`] wherever shutting a connection down wakes nobody.
+    fn cut(&self) {
+        for t in lock(&self.conns).drain(..) {
+            t.cut();
+        }
+    }
+
     /// The layers when they are loaded, without waiting for a load under way (None then).
     fn peek(&self) -> Option<Arc<TailModel>> {
         match self.tail.try_lock() {
@@ -77,12 +95,29 @@ impl crate::split::Dial for Front {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1800);
-        link.tcp().set_read_timeout(Some(Duration::from_secs(secs)))?;
-        link.tcp().set_write_timeout(Some(Duration::from_secs(secs)))?;
-        if let Ok(t) = link.tcp().try_clone() {
-            lock(&self.conns).push(t);
-        }
-        Ok(Box::new(link))
+        let secs = Duration::from_secs(secs);
+        link.tcp().set_write_timeout(Some(secs))?;
+        // The member's answers are waited for `secs` at most, with a look every `LOOK` at
+        // whether the split was ended here ([`Front::cut`]): where the system does not wake a
+        // read on a connection that is shut down, a request went on waiting for a member that
+        // is gone for what was left of `secs`, half an hour as it comes.
+        let Ok(cut) = Cut::of(link.tcp()) else {
+            // (No descriptor for the copy: the connection has its time limit only.)
+            link.tcp().set_read_timeout(Some(secs))?;
+            return Ok(Box::new(link));
+        };
+        link.tcp().set_read_timeout(Some(LOOK))?;
+        let ended = Some(cut.ended());
+        let mut conns = lock(&self.conns);
+        // (Those of sessions that ended are let go: each was a descriptor kept until the
+        // split's end.)
+        conns.retain(Cut::read);
+        conns.push(cut);
+        Ok(Box::new(Watched {
+            wire: link,
+            ended,
+            limit: Some(secs),
+        }))
     }
 
     fn failed(&self, why: &str) {
@@ -270,6 +305,36 @@ impl Auto {
             .iter()
             .find(|f| f.model == id)
             .map_or(0, |f| f.ending.load(Ordering::Relaxed))
+    }
+
+    /// For the tests: a connection to the member of the first split set up here, as the
+    /// split's engine opens one.
+    #[cfg(test)]
+    pub(crate) fn open_front(&self) -> anyhow::Result<Box<dyn crate::split::Stream>> {
+        let f = lock(&self.st).fronts.first().cloned().expect("a split set up here");
+        crate::split::Dial::open(&*f)
+    }
+
+    /// For the tests: ends the connections of the splits whose first layers are here, as
+    /// [`tick`] does when their member is gone.
+    #[cfg(test)]
+    pub(crate) fn cut_fronts(&self) {
+        let fronts = lock(&self.st).fronts.clone();
+        fronts.iter().for_each(|f| f.cut());
+    }
+
+    /// For the tests: ends the connections of the fronts whose last layers are here, as
+    /// [`tick`] does when a front is gone.
+    #[cfg(test)]
+    pub(crate) fn cut_tails(&self) {
+        let tails = lock(&self.st).tails.clone();
+        tails.iter().for_each(|t| t.cut());
+    }
+
+    /// For the tests: the fronts' connections that are served here now.
+    #[cfg(test)]
+    pub(crate) fn tails_active(&self) -> usize {
+        lock(&self.st).tails.iter().map(|t| t.active()).sum()
     }
 
     /// The split of model `id` whose first layers are here: the member that runs the rest.
@@ -703,7 +768,13 @@ pub(crate) fn external_split(
 
 /// A front member's connection: loads the model's last layers if they are not in memory, then
 /// serves the connection as a split worker does.
-pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answer: &mut Value) {
+///
+/// The front's next pass is waited for without a time limit (a front may stay silent for as
+/// long as it lives), with a look every [`LOOK`] at whether the connection was ended here: the
+/// server stops or leaves the cluster (`ended`), or the front is gone ([`TailSlot::cut`]).
+/// Where the system does not wake a read on a connection that is shut down, this thread waited
+/// for ever for a front whose machine went away without a word, and its layers stayed loaded.
+pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answer: &mut Value, ended: &Ended) {
     let refuse = |link: &mut Link, msg: String| {
         let _ = super::write_json_line(link, &json!({"ok": false, "error": msg}));
     };
@@ -821,12 +892,20 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
     if super::write_json_line(&mut link, answer).is_err() {
         return;
     }
-    if let Ok(t) = link.tcp().try_clone() {
+    let mut ended = ended.clone();
+    if let Ok(t) = Cut::of(link.tcp()) {
+        let (server, front) = (ended, t.ended());
+        ended = Arc::new(move || server() || front());
         let mut conns = lock(&slot.conns);
-        conns.retain(|c| c.peer_addr().is_ok());
+        conns.retain(Cut::read);
         conns.push(t);
     }
-    let _ = link.tcp().set_read_timeout(None);
+    let _ = link.tcp().set_read_timeout(Some(LOOK));
+    let link = Watched {
+        wire: link,
+        ended: Some(ended),
+        limit: None,
+    };
     if let Err(e) = tail.serve(Box::new(link), &|| {})
         && api.opts.log
     {
@@ -862,9 +941,7 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
                 );
             }
             // Requests blocked on the member's answers end with an error now.
-            for t in lock(&f.conns).drain(..) {
-                let _ = t.shutdown(Shutdown::Both);
-            }
+            f.cut();
             api.activity.cancel_model(&f.model);
             // The split is this one's until its model is unloaded: a request that takes longer
             // to end than is waited for here (ten seconds, once) keeps the model, and the next
@@ -895,9 +972,7 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
             *lock(&t.idle_since) = None;
             // (Not for one missed poll, and not for a front that connects but cannot be reached.)
             if c.gone(&t.front) && lock(&c.st).members.contains_key(&t.front) {
-                for s in lock(&t.conns).drain(..) {
-                    let _ = s.shutdown(Shutdown::Both);
-                }
+                t.cut();
             }
             continue;
         }

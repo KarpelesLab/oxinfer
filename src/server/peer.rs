@@ -76,7 +76,7 @@ const STALLED: Duration = Duration::from_secs(30);
 /// How often a thread that waits for a peer's answer to a request sent on looks whether the
 /// request was ended here meanwhile ([`Ended`]): how long a cancel, a client that left or the
 /// watch may take to free it when nothing wakes its read.
-const LOOK: Duration = Duration::from_millis(250);
+pub(crate) const LOOK: Duration = Duration::from_millis(250);
 /// Connections to a peer kept open after a forwarded request, and for how long: a request sent
 /// within that time of another's end takes one of them, and does not wait for the peer to
 /// accept a connection (its listener looks for new ones every 25 ms). Not for longer: a peer
@@ -880,43 +880,109 @@ impl Suspect {
 /// Before that, a request cancelled on a Windows front that had sent it on to a peer, and
 /// whose answer is not streamed (the peer does not look at the connection while it computes),
 /// went on for those two minutes, here and on the peer.
-fn cut(s: &TcpStream) {
+pub(crate) fn cut(s: &TcpStream) {
     // (The tests' Windows: nothing wakes the read.)
     #[cfg(test)]
-    if tests::DEAF.with(std::cell::Cell::get) {
+    if DEAF.with(std::cell::Cell::get) {
         return;
     }
     let _ = s.shutdown(Shutdown::Both);
 }
 
-/// Whether the request a connection carries was ended here while its answer is waited for: the
-/// read then ends with an error instead of waiting on ([`Watched`]).
-type Ended = Arc<dyn Fn() -> bool + Send + Sync>;
-
-/// A connection to a peer as its response is read from it: with `ended`, a read that waits
-/// looks every [`LOOK`] (the socket's read timeout, set by [`Peer::exchange`]) whether the
-/// request was ended, and no read begins once it was.
-struct Watched {
-    wire: Wire,
-    ended: Option<Ended>,
+#[cfg(test)]
+thread_local! {
+    /// What this thread ends is ended as on Windows: shutting a connection down wakes no
+    /// read that waits on it ([`cut`]).
+    pub(crate) static DEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl Read for Watched {
+/// Whether the request a connection carries was ended here while its answer is waited for: the
+/// read then ends with an error instead of waiting on ([`Watched`]).
+pub(crate) type Ended = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A connection one thread reads and another may end: a copy of its socket to shut down, and
+/// the flag the reader looks at ([`Watched`], through [`Cut::ended`]) where shutting the socket
+/// down wakes nobody ([`cut`]). For the connections that are not a forwarded request's (which
+/// has its [`Flown`]): those a member opened to this node, and the two ends of a split model.
+pub(crate) struct Cut {
+    tcp: TcpStream,
+    flag: Arc<AtomicBool>,
+}
+
+impl Cut {
+    pub(crate) fn of(tcp: &TcpStream) -> std::io::Result<Cut> {
+        Ok(Cut {
+            tcp: tcp.try_clone()?,
+            flag: Arc::default(),
+        })
+    }
+
+    /// What the thread that reads the connection asks.
+    pub(crate) fn ended(&self) -> Ended {
+        let flag = self.flag.clone();
+        Arc::new(move || flag.load(Ordering::Relaxed))
+    }
+
+    /// Ends the connection: its reader stops within [`LOOK`], at once where the system wakes it.
+    pub(crate) fn cut(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        cut(&self.tcp);
+    }
+
+    /// Whether anything still reads the connection (something holds what [`Cut::ended`] gave):
+    /// one nobody reads is only a descriptor kept open.
+    pub(crate) fn read(&self) -> bool {
+        Arc::strong_count(&self.flag) > 1
+    }
+}
+
+/// A connection as it is read by a thread another may want to stop: with `ended`, a read that
+/// waits looks every [`LOOK`] (the socket's read timeout, which whoever makes this sets)
+/// whether the connection was ended here, and no read begins once it was. `limit`: the longest
+/// one read waits for its first byte, which the socket's read timeout said before it was
+/// [`LOOK`] (None: for as long as it takes). Without `ended` it reads as what it wraps.
+pub(crate) struct Watched<R = Wire> {
+    pub(crate) wire: R,
+    pub(crate) ended: Option<Ended>,
+    pub(crate) limit: Option<Duration>,
+}
+
+impl<R: Read> Read for Watched<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let Some(ended) = &self.ended else {
             return self.wire.read(buf);
         };
+        let began = self.limit.map(|_| Instant::now());
         loop {
             if ended() {
-                return Err(io_err("the request was ended here"));
+                return Err(io_err("the connection was ended here"));
             }
             match self.wire.read(buf) {
                 // (Nothing came within `LOOK`. The TLS wires keep what they had read of a
                 // record: the next read goes on from there.)
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                    if let (Some(limit), Some(began)) = (self.limit, began)
+                        && began.elapsed() >= limit
+                    {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            format!("nothing came within {:.0} s", limit.as_secs_f32()),
+                        ));
+                    }
+                }
                 r => return r,
             }
         }
+    }
+}
+
+impl<R: Write> Write for Watched<R> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.wire.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.wire.flush()
     }
 }
 
@@ -998,7 +1064,14 @@ fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], bo
     let mut out = head.into_bytes();
     out.extend_from_slice(body);
     s.write_all(&out)?;
-    let mut r = BufReader::with_capacity(64 << 10, Watched { wire: s, ended });
+    let mut r = BufReader::with_capacity(
+        64 << 10,
+        Watched {
+            wire: s,
+            ended,
+            limit: None,
+        },
+    );
     let status_line = read_line(&mut r)?;
     let status: u16 = status_line
         .split_whitespace()
@@ -3427,12 +3500,6 @@ pub(crate) fn node_json(api: &Api) -> Value {
 mod tests {
     use super::*;
 
-    thread_local! {
-        /// What this thread ends is ended as on Windows: shutting a connection down wakes no
-        /// read that waits on it ([`cut`]).
-        pub(super) static DEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
     /// Waits for `ok`, thirty seconds at most.
     fn within(what: &str, mut ok: impl FnMut() -> bool) {
         let t0 = Instant::now();
@@ -3515,6 +3582,43 @@ mod tests {
         }
         done.send(()).unwrap();
         peer.join().unwrap();
+    }
+
+    /// A connection one thread reads and another ends ([`Cut`], [`Watched`]): a read keeps
+    /// the time limit it is given, ends when the connection is ended with nothing to wake it,
+    /// and the connection is known to have no reader once its reader is gone.
+    #[test]
+    fn a_watched_read_has_its_limit_and_its_end() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        // (The other side: open, and silent.)
+        let _held = l.accept().unwrap();
+        s.set_read_timeout(Some(LOOK)).unwrap();
+        let cut = Cut::of(&s).unwrap();
+        let mut w = Watched {
+            wire: s,
+            ended: Some(cut.ended()),
+            limit: Some(LOOK * 3),
+        };
+        let t0 = Instant::now();
+        let e = w.read(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        assert!(
+            t0.elapsed() >= LOOK * 3 && t0.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(cut.read());
+        w.limit = None;
+        let reader = std::thread::spawn(move || w.read(&mut [0u8; 1]).unwrap_err().to_string());
+        std::thread::sleep(LOOK * 2);
+        assert!(!reader.is_finished());
+        DEAF.with(|d| d.set(true));
+        cut.cut();
+        DEAF.with(|d| d.set(false));
+        within("the read of a connection that was ended", || reader.is_finished());
+        assert!(reader.join().unwrap().contains("ended here"));
+        assert!(!cut.read());
     }
 
     /// A request sent on to a peer, whose answer is not streamed, is cancelled on a system

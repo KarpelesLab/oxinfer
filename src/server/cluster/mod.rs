@@ -33,7 +33,7 @@ mod tests;
 
 pub use ident::Secret;
 
-use super::peer::{self, Peer, Wire};
+use super::peer::{self, Cut, Ended, LOOK, Peer, Watched, Wire};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output};
 use anyhow::{Context, Result, anyhow, bail};
 use ident::Identity;
@@ -148,6 +148,9 @@ pub struct ClusterOptions {
     /// For tests: how long the cluster port used before is waited for at start.
     #[doc(hidden)]
     pub rebind: Option<Duration>,
+    /// For tests: how long a parked reverse link may be used.
+    #[doc(hidden)]
+    pub park: Option<Duration>,
 }
 
 /// The intervals of the background work.
@@ -521,7 +524,7 @@ struct Inner {
     state_read: bool,
     /// The connections being served (those accepted on the cluster port, and this node's own
     /// reverse links), to end them with the server.
-    accepted: HashMap<u64, TcpStream>,
+    accepted: HashMap<u64, Cut>,
     next_conn: u64,
     /// Counts the changes of cluster (a join, a leave): what was learned over a connection of
     /// the cluster before is not taken into the one after.
@@ -645,13 +648,16 @@ impl Drop for Cluster {
     }
 }
 
-/// A connection being served, in [`Inner::accepted`] until this is dropped.
-struct Tracked<'a>(&'a Cluster, u64);
+/// A connection being served, in [`Inner::accepted`] until this is dropped. With what the
+/// thread that reads it asks while it waits: whether the connection was ended from there (the
+/// server stops, the node leaves its cluster), which wakes no read on Windows ([`peer::cut`]).
+struct Tracked<'a>(&'a Cluster, u64, Ended);
 
 impl Tracked<'_> {
-    /// Leaves the connection noted: its number, to make the guard again later.
-    fn forget(self) -> u64 {
-        let n = self.1;
+    /// Leaves the connection noted: its number and what its reader asks, to make the guard
+    /// again later.
+    fn forget(self) -> (u64, Ended) {
+        let n = (self.1, self.2.clone());
         std::mem::forget(self);
         n
     }
@@ -834,6 +840,7 @@ impl Cluster {
         timing.idle = opts.idle.unwrap_or(timing.idle).max(timing.poll);
         timing.settle = opts.settle.unwrap_or(timing.settle);
         timing.rebind = opts.rebind.unwrap_or(timing.rebind);
+        timing.park = opts.park.unwrap_or(timing.park);
         // The member of a state directory is one process ([`member`]): this one, from here on,
         // or it takes no part. Asked to (`cluster`, `join`), it does not start as anything else;
         // when only the state says so, another server was started beside the member, and
@@ -1425,7 +1432,7 @@ impl Cluster {
         let mut st = lock(&self.st);
         st.enabled = false;
         for (_, t) in st.accepted.drain() {
-            let _ = t.shutdown(std::net::Shutdown::Both);
+            t.cut();
         }
         for m in st.members.values_mut() {
             m.peer.end_flights();
@@ -1872,7 +1879,7 @@ impl Cluster {
     /// member is never without a fresh one), and closed when the member will no longer use it.
     fn reverse_keep(me: Weak<Cluster>, id: String, epoch: u64) {
         let Some(c) = me.upgrade() else { return };
-        let mut link = match c.dial_direct(&id, "reverse", &Value::Null) {
+        let link = match c.dial_direct(&id, "reverse", &Value::Null) {
             Ok((l, _)) => l,
             Err(_) => return c.reverse_release(&id, epoch, true),
         };
@@ -1885,11 +1892,20 @@ impl Cluster {
             }
         }
         let (park, tick) = (c.timing.park, c.timing.tick);
-        let conn = open.forget();
+        let (conn, ended) = open.forget();
         // (Not held while it waits: an idle link does not keep a stopped server's cluster.)
         drop(c);
         let since = Instant::now();
-        let _ = link.tcp().set_read_timeout(Some(park / 2));
+        // Waited for with a look every `LOOK` at whether the link was ended here (the server
+        // stops, the node leaves the cluster): where the system does not wake the read, this
+        // thread waited the rest of `park / 2` and then `park`, a minute and a half as a
+        // server comes.
+        let _ = link.tcp().set_read_timeout(Some(LOOK));
+        let mut link = Watched {
+            wire: link,
+            ended: Some(ended.clone()),
+            limit: Some(park / 2),
+        };
         let mut asked = read_json_line(&mut link);
         let mut held = true;
         let idle = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
@@ -1901,18 +1917,18 @@ impl Cluster {
             c.reverse_fill();
             held = false;
             drop(c);
-            let _ = link.tcp().set_read_timeout(Some(park));
+            link.limit = Some(park);
             asked = read_json_line(&mut link);
         }
         let Some(c) = me.upgrade() else { return };
-        let _open = Tracked(&c, conn);
+        let _open = Tracked(&c, conn, ended.clone());
         let taken = asked.is_ok_and(|v| v.get("take").and_then(Value::as_bool) == Some(true));
         if held {
             c.reverse_release(&id, epoch, !taken && since.elapsed() < tick);
             c.reverse_fill();
         }
         if taken && write_json_line(&mut link, &json!({"ok": true})).is_ok() {
-            c.serve_link(link, epoch, true);
+            c.serve_link(link.wire, epoch, true, &ended);
         }
     }
 
@@ -2081,10 +2097,16 @@ impl Cluster {
         let mut st = lock(&self.st);
         st.next_conn += 1;
         let n = st.next_conn;
-        if let Ok(t) = tcp.try_clone() {
-            st.accepted.insert(n, t);
-        }
-        Tracked(self, n)
+        let ended: Ended = match Cut::of(tcp) {
+            Ok(t) => {
+                let ended = t.ended();
+                st.accepted.insert(n, t);
+                ended
+            }
+            // (No descriptor for the copy: the connection ends with its other side.)
+            Err(_) => Arc::new(|| false),
+        };
+        Tracked(self, n, ended)
     }
 
     /// The server's side of a connection to the cluster port.
@@ -2096,7 +2118,7 @@ impl Cluster {
             }
             (st.ident.clone(), st.epoch)
         };
-        let _open = self.track(&tcp);
+        let open = self.track(&tcp);
         let from = tcp.peer_addr().ok();
         let link = match Link::accept(&ident, tcp) {
             Ok(l) => l,
@@ -2113,13 +2135,14 @@ impl Cluster {
         if link.peer == ident.node_id {
             return;
         }
-        self.serve_link(link, epoch, false);
+        self.serve_link(link, epoch, false, &open.2);
     }
 
     /// Serves an authenticated link whose other end says what it is for: a connection accepted
     /// on the cluster port, or (`reversed`) a reverse link of this node that the member took.
-    /// The member is the one of the link's certificate, whatever its hello says.
-    fn serve_link(self: &Arc<Self>, mut link: Link, epoch: u64, reversed: bool) {
+    /// The member is the one of the link's certificate, whatever its hello says. `ended`:
+    /// whether the connection was ended here ([`Tracked`]), asked by the reads that wait long.
+    fn serve_link(self: &Arc<Self>, mut link: Link, epoch: u64, reversed: bool, ended: &Ended) {
         let from = link.tcp().peer_addr().ok();
         let local = link.tcp().local_addr().ok();
         let _ = link.tcp().set_read_timeout(Some(Duration::from_secs(8)));
@@ -2181,7 +2204,7 @@ impl Cluster {
         match kind.as_str() {
             "http" => {
                 if write_json_line(&mut link, &answer).is_ok() {
-                    self.serve_http(link, from);
+                    self.serve_http(link, from, ended);
                 }
             }
             "bench" => {
@@ -2189,7 +2212,7 @@ impl Cluster {
                     let _ = bench_sink(&mut link);
                 }
             }
-            "split" => auto::serve_split(self, link, &hello, &mut answer),
+            "split" => auto::serve_split(self, link, &hello, &mut answer, ended),
             "reverse" if !reversed && proto >= PROTOCOL_REVERSE => self.park(link, &answer, epoch),
             other => {
                 let _ = write_json_line(
@@ -2270,15 +2293,20 @@ impl Cluster {
     }
 
     /// HTTP requests of a member, handled as the HTTP listener's are (`/v1` only), the member
-    /// taking the place of the API key.
-    fn serve_http(&self, link: Link, from: Option<SocketAddr>) {
+    /// taking the place of the API key. The next request is waited for 120 s, with a look
+    /// every [`LOOK`] at whether the connection was ended here (`ended`): where the system does
+    /// not wake a read on a connection that is shut down, a server that stopped, or left its
+    /// cluster, kept this thread and the connection for what was left of those 120 s.
+    fn serve_http(&self, link: Link, from: Option<SocketAddr>, ended: &Ended) {
         let peer = link.peer.clone();
-        let tcp = link.tcp().try_clone().ok();
+        let _ = link.tcp().set_read_timeout(Some(LOOK));
+        let link = Watched {
+            wire: link,
+            ended: Some(ended.clone()),
+            limit: Some(Duration::from_secs(120)),
+        };
         let mut r = BufReader::with_capacity(64 << 10, link);
         loop {
-            if let Some(t) = &tcp {
-                let _ = t.set_read_timeout(Some(Duration::from_secs(120)));
-            }
             let mut line = String::new();
             match r.by_ref().take(16 << 10).read_line(&mut line) {
                 Ok(n) if n > 0 && line.ends_with('\n') => {}
@@ -2321,9 +2349,6 @@ impl Cluster {
             let mut body = vec![0u8; length];
             if r.read_exact(&mut body).is_err() {
                 return;
-            }
-            if let Some(t) = &tcp {
-                let _ = t.set_read_timeout(None);
             }
             let mut req = ApiRequest::new(&method, &target, ct.as_deref(), body);
             req.cluster = Some(peer.clone());
@@ -3035,7 +3060,7 @@ impl Cluster {
             m.peer.set_gone(true);
         }
         for (_, t) in st.accepted.drain() {
-            let _ = t.shutdown(std::net::Shutdown::Both);
+            t.cut();
         }
         st.seeds.clear();
         st.remembered.clear();
