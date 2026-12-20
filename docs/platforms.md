@@ -302,6 +302,7 @@ of 1):
 | Gemma | 2.4 to 3.3 | 0.0000 | 10.1 | the same |
 | Inkling-2 | about 1 | 0.0083 (`q4`, the doctor's long prompt) | 4.0 | 4.0 |
 | MiniCPM | about 1 | 0.0007 | 5.2 | 5.4 |
+| Nemotron-H (128 wide: Mamba-2 heads of 64, a state of 64) | about 4 | 0.0000 bf16, 0.0027 `q8`, 0.0014 `q4` (the routed experts in 4 bits, the rest in 8) | 39.5 in its steps (a `q8` / `q4` prompt pass has no plan and is the host's with products on the device: 2.5 / 0.74 there, over the tolerance) | the same |
 | the families compared by their prompt products (Mistral 5, Mistral Large 4, GLM-5.3 and Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and V4.1) | 1 and more | 0.0000 | 1.08 (Kimi), 4.6 to 17.2 | the same |
 | Qwen3 with its output projection and embeddings a hundredth of their size (a flat model made for the test) | about 0.03 | 0.0000 | **0.007 at most: passed by the first criterion at every position** | 5.4: caught |
 | Qwen3.5 streamed, by its prompt products | 0.2 to 0.3 | 0.0000 | **0.05: passed by the first** | 0.88: caught |
@@ -1666,8 +1667,9 @@ against 8.1e-3 on UD-IQ3_XXS); with the prompt (about 700
 tokens) on the prefill plan, `qwen_greedy_dump` against the CPU gives 33 of 33 greedy steps on
 UD-IQ3_XXS and 14 of 33 on UD-Q2_K_XL (then a near tie, 0.136 against 0.105). With prompt lookup
 on (multi-token verification plans), all four give the same 128 tokens as plain CUDA decoding.
-Nemotron-H's MoE (`nemotron_h_moe`, squared-ReLU experts) is declined at its Mamba-2 op and decodes
-on the CPU (not run on a real file).
+Nemotron-H (Mamba-2, squared-ReLU experts) has its plans since December 20
+([Nemotron-Labs Cascade 3](nemotron.md#nemotron-labs-cascade-3)); before, it was declined at
+its Mamba-2 op and decoded on the CPU.
 
 Declined (decoding stays on the CPU): interventions, GGUF weights in the ternary / 1-bit formats,
 GGUF experts whose gate and up matrices differ in format, and models whose

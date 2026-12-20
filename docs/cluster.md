@@ -955,8 +955,8 @@ cost = seconds until it can answer + work / speed
   for the model's family and reads its weights' format; elsewhere the GPU takes the prompt's
   matmuls and the tokens are decoded on the CPU, and the model is estimated at the CPU's
   speed (`advisor::family_decodes`, kept with the plan builders): CUDA and Metal decode Llama 3,
-  Qwen3 / 3.5 / 3.6 / 3.8, Qwen4 and Qwen4-Exp, Gemma 3 / 4, Granite 4 and Inkling-2; Metal
-  alone Nemotron-H and DeepSeek V4.1; neither GLM-5.3, Kimi, LongCat, MiniMax, Mistral Large 4,
+  Qwen3 / 3.5 / 3.6 / 3.8, Qwen4 and Qwen4-Exp, Gemma 3 / 4, Granite 4, Inkling-2 and
+  Nemotron-H; Metal alone DeepSeek V4.1; neither GLM-5.3, Kimi, LongCat, MiniMax, Mistral Large 4,
   DeepSeek V4.0, ERNIE, Qwen2 / 2.5-VL, LFM3, Raon, Ripple (Ergo runs on the CPU alone);
   Vulkan decodes none. The family is the checkpoint's `model_type` when a member that has its
   files says it (`arch` of its listed models and of its cache's entries), else read from the

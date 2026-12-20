@@ -131,7 +131,7 @@ optional.
 | [Kimi K3.1 Pro, Kimi K3](docs/kimi.md) | 2.8T MoE with linear and sparse attention, on tiny checkpoints only |
 | [Amazon Ergo](docs/ergo.md) | 1.1T MoE with local and global attention, its 575 GB of MXFP4 experts read in place from disk; on tiny checkpoints only |
 | [LongCat-2.5, LongCat-2.0, LongCat-Flash-Lite-Sparse](docs/longcat.md) | 1.6T MoE with sparse attention and a hashed n-gram embedding; the 69B sibling on its real weights, LongCat-2.5 on tiny checkpoints only |
-| [Nemotron 3.5 Lightning and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid; a 34B speech LM for speech to text |
+| [Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid (Cascade 3 on its real weights against a numpy reference; Metal and CUDA decoding); a 34B speech LM for speech to text |
 | [Inkling-2 Small](docs/inkling.md) | 594B MoE with images (relative-bias attention, short convolutions, attention residual); the decoder on tiny checkpoints only |
 | [MiniCPM5-15B-A2.5B](docs/minicpm.md) | 15B MoE (2.5B active) with gated attention, sigmoid-routed experts; bf16 and GGUF, CUDA decoding |
 | [Raon-1 nano](docs/raon.md) | delta-rule linear attention and gated MLA on four residual streams, per-layer embeddings |

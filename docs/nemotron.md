@@ -1,7 +1,9 @@
-# Nemotron 3.5: Lightning (text) and Transcribe (speech to text)
+# Nemotron-H: Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 (text) and Transcribe (speech to text)
 
-Two checkpoints of NVIDIA's Nemotron 3.5 family run, on the same language model code
-(`src/nemotron.rs`):
+NVIDIA's Nemotron-H models run on one language model code (`src/nemotron.rs`): the chat
+models Nemotron 3.5 Lightning and [Nemotron-Labs Cascade 3](#nemotron-labs-cascade-3) (the
+same architecture; the one run on its released bf16 weights against an independent
+reference, on the CPU, Metal and CUDA), and the speech model Nemotron 3.5 Transcribe:
 
 | | Nemotron 3.5 Lightning (`nemotron_h`) | Nemotron 3.5 Transcribe (`nemo_speechlm`) |
 |---|---|---|
@@ -11,6 +13,7 @@ Two checkpoints of NVIDIA's Nemotron 3.5 family run, on the same language model 
 
 ```sh
 ./target/release/oxinfer --model ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0 --prompt "Why is the sky blue?"
+./target/release/oxinfer --model nvidia/Nemotron-Labs-Cascade-3-30B-A3B --think --prompt "Is 91 a prime number?"
 ./target/release/oxinfer --model nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B --transcribe talk.mp3
 ./target/release/oxinfer --model nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B --quant q8 --transcribe talk.mp3 --format json
 ./target/release/oxinfer --model nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B --transcribe talk.mp3 --translate
@@ -63,7 +66,22 @@ NeMo Automodel's `nemotron_v3/mtp.py` and llama.cpp do, so there is a reference)
 and the MoE latent projection (no released checkpoint uses them), weight streaming (`--stream`),
 and speculative decoding of any kind: verifying a draft means going back to an earlier position
 when it is refuted, which the Mamba state cannot do without snapshots, so prompt-lookup rounds
-are off too. CUDA runs Nemotron-H on the CPU (its plans decline the Mamba-2 ops).
+are off too.
+
+### On CUDA
+
+Since December 20 the CUDA plans take the model (before, they declined it at its first Mamba-2
+op and it computed on the CPU): a one-token step as a whole (`dmamba2_t`: the state update of
+a step's tokens in order, a block per head, with explicit fused multiply-adds; the
+convolution with its bias; the grouped RMSNorm; the squared ReLU of the MLPs and of the routed
+experts), the plan for several conversations in one step (requests at once and the image
+model's batches: each row the bits of its session's one-token step, the Mamba-2 op a launch a
+row), and prompt passes on the prefill plan where the experts' format has a kernel over a
+step's tokens: bf16 and GGUF experts. A `q8` / `q4` prompt pass stays the host's, with its
+matrix products on the device (no grouped expert GEMM over oxinfer's own q8 / q4 layouts on
+CUDA yet: such a prompt is read at 200 to 480 tokens a second on a DGX Spark, twice as fast
+or as slow from one run to the next, where the CPU alone reads 270 to 350 and bf16 on its
+plan 830 to 1,200). Figures on a DGX Spark: [Nemotron-Labs Cascade 3](#speed-and-memory).
 
 ### On Metal
 
@@ -152,7 +170,19 @@ Told apart by their tensor names:
   width and a router is MoE, the others Mamba-2; `ssm_a` holds `-exp(A_log)`. The `pixtral`
   pre-tokenizer is Mistral's tekken split. An MTP block stored after the model's is skipped.
 
-`--quant q8|q4` quantizes the matrices of a bf16 checkpoint at load as for the other families.
+`--quant q8|q4` quantizes the matrices of a bf16 checkpoint at load as for the other families,
+and `--save-quantized DIR` writes the quantized copy. Under `q4` only the routed experts are
+4-bit: the matrices every token goes through (Mamba-2's two projections, the attention's, the
+shared experts, the head) and a saved copy's embedding table are q8, as in ggml-org's Q4_0
+GGUF of Lightning (Q4_0 experts, Q8_0 elsewhere). They are 6% of the parameters and most of
+the error: [the measurements on Cascade 3](#what---quant-q4-keeps-in-q8).
+`OXINFER_NEMOTRON_KEEP=weight:q4` loads everything in 4 bits as before December 20 (parts of
+tensor names with a precision each, `in_proj:bf16,lm_head:q8`, the first that matches).
+
+Until December 20 a saved copy did not load ("cannot find the token embedding": the embedding
+and the release's per-expert matrices were looked for under their float names only);
+`nemotron::tests::saved_quantized_checkpoints_load` saves and reloads the tiny model in the
+three layouts.
 
 ### Chat format
 
@@ -220,6 +250,229 @@ What differs from the release, on purpose:
 the residual stream after the embeddings and after each block (there is no point inside a
 block); neurons are the input of `down_proj` of a dense MLP, of the shared expert and of the
 routed experts. Checked without a reference only.
+
+## Nemotron-Labs Cascade 3
+
+nvidia/Nemotron-Labs-Cascade-3-30B-A3B (13 shards, 63.2 GB in bf16, 31.6B parameters) is
+Lightning's model with other weights: the same 52 blocks in the same order, no MTP head, no
+`time_step_limit` in its config (so no clamp of the Mamba time step, as its own code has
+none), `<|im_end|>` (11) as its end token, positions up to 1,048,576. Its
+`modeling_nemotron_h.py` is Nemotron-Cascade 2's. It loads by repo id or by path, as bf16, with
+`--quant q8|q4`, from a copy written by `--save-quantized`, and from its GGUF conversions:
+
+```sh
+./target/release/oxinfer --model nvidia/Nemotron-Labs-Cascade-3-30B-A3B --think --prompt "Is 91 a prime number?"
+./target/release/oxinfer --model Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M --chat --tools
+./target/release/oxinfer --model nvidia/Nemotron-Labs-Cascade-3-30B-A3B --mmap --quant q8 --save-quantized cascade3-q8
+./target/release/oxinfer serve --model cascade=nvidia/Nemotron-Labs-Cascade-3-30B-A3B,think=on
+```
+
+Its prompts are its template's ([Chat format](#chat-format): `<think>` without a line break,
+tool results in a `tool` turn, past reasoning kept). A raw completion (`--raw`,
+`/v1/completions`) starts with `<s>`: the release's tokenizer puts it before plain text (its
+post-processor; transformers, vLLM and llama.cpp feed plain text that way) and no chat template
+writes it. Until December 20 oxinfer fed plain text without it, to every Nemotron-H; on 152
+tokens of English text the reference gives a mean negative log-likelihood of 2.954 with it
+and 3.009 without.
+
+### Agreement on the real weights
+
+`tools/ref_nemotron_h.py` is a numpy reference written from the model's definition, independent
+of oxinfer and of PyTorch (the release's Python is read, never run): the weights as the shards
+store them, every operation in float32, the recurrence one token after the other. It renders a
+conversation with the release's own template (Jinja) and tokenizer (`tokenizers`), and
+`examples/nemotron_check.rs` compares oxinfer with what it writes. Four inputs: a system
+prompt and a question with thinking on (32 tokens) and off (33), each with the reference's own
+24 greedy tokens fed one by one after it; a question with a tool declared, thinking off (301
+tokens, 40 steps); and 161 tokens of English text after `<s>`, every position compared (no
+chat format, the flat distributions of running text). M3 Ultra and a DGX Spark.
+
+| oxinfer | chat prompts' last 16 positions: largest logit difference, mean KL, same top token | their 24 decode steps | 161 positions of text: mean KL, same top token |
+|---|---|---|---|
+| CPU, bf16 (both machines) | 9.9e-5, 8.5e-11, 16/16 (the tool prompt: 1.0e-4, 3.6e-10, 4/4) | 4.4e-5, 3.7e-12, 24/24 (9.5e-5, 4.7e-11, 40/40) | 1.2e-10, 161/161 |
+| CPU, bf16, with transformers' time step floor (0.001) | 4.43, 8.8e-2, 15/16 | | 0.21, 120/161 |
+| Metal, bf16 | 0.87, 3.3e-3, 16/16 | 0.68, 3.0e-6, 24/24 | 3.4e-3, 155/161; read one token at a time (the decode plan) 5.0e-10, 161/161 |
+| CUDA, bf16 | 0.31, 1.1e-4, 16/16 | 0.68, 4.4e-6, 24/24 | 4.0e-3, 157/161; one token at a time 4.2e-6, 161/161 |
+| CPU, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.48, 8.7e-4, 24/24 (thinking off: 6.3e-3) | 1.3e-2, 141/161 |
+| CUDA, `--quant q8` | 1.28, 6.5e-3, 16/16 | 1.23, 5.8e-3, 24/24 | 1.3e-2, 141/161 |
+| CPU, the saved q8 copy | 1.24, 6.6e-3, 15/16 | 1.62, 4.9e-3, 24/24 | 1.4e-2, 142/161 |
+| CPU, `--quant q4` | 3.31, 3.3e-2, 15/16 | 3.83, 4.1e-3, 24/24 (thinking off: 5.7e-2) | 6.6e-2, 141/161 |
+| Metal, `--quant q4` | 3.32, 3.3e-2, 15/16 | 4.40, 3.9e-3, 24/24 (thinking off: 4.1e-2) | 6.6e-2, 139/161 |
+| CUDA, `--quant q4` | 3.31, 3.3e-2, 15/16 | 4.35, 4.3e-3, 24/24 (thinking off: 4.0e-2) | 6.6e-2, 141/161 |
+| CPU, the saved q4 copy | 3.31, 3.3e-2, 15/16 | 3.84, 4.7e-3, 24/24 (thinking off: 4.1e-2) | 6.5e-2, 141/161 |
+| CPU, Jpluethe's Q4_K_M GGUF (other weights than the reference's: the file's own rounding) | 4.19, 4.2e-2, 15/16 | 4.81, 4.3e-2, 21/24 | 0.105, 129/161 |
+| Metal, the same GGUF | 4.20, 4.2e-2, 15/16 | 5.39, 4.4e-2, 21/24 | 0.106, 130/161 |
+
+In bf16 the CPU is the reference to float32 rounding, and the floor rows show that the floor
+of transformers' own Nemotron-H code is not this release's arithmetic: applying it moves the
+logits by up to 4.4. A device's one-token steps are the reference's too; its prompt plans
+(half-precision activations in their matrix products, on Metal and on CUDA alike, as for
+every family: [platforms](platforms.md)) are 3e-3 to 4e-3 nats from it on running text, and
+CUDA keeps the attention's keys and values in half precision (the 4e-6). From the command
+line (`--temp 0`, the same two questions), the prompt ids are the reference's and so are the
+24 tokens of the reply: in bf16, `--quant q8` and `--quant q4`, on the CPU, on Metal and on
+CUDA, from the saved copies and again loaded by repo id from a cache directory (one
+exception: `--quant q4` on the Spark's CPU parts from them at the twelfth token, a near tie;
+the Q4_K_M GGUF has other weights and parts after 5 to 6).
+
+#### What `--quant q4` keeps in q8
+
+With every matrix in 4 bits (the load until December 20) the model was 0.34 nats from the
+bf16 one over the 161 positions of text, the same top token at 105 of them, and its replies
+parted from bf16's after two tokens. Where the error comes from, each group loaded in q8
+with the rest in q4 (`OXINFER_NEMOTRON_KEEP`), M3 Ultra:
+
+| in q8 | mean KL, same top token of 161 | GB read a token | Metal decode | CPU decode |
+|---|---|---|---|---|
+| nothing (all q4) | 0.340, 105 | 1.81 | 147 tok/s | 74 to 76 |
+| the routed experts only (85% of the parameters) | 0.316, 109 | | | |
+| Mamba-2's output projections and the attention | 0.221, 117 | 2.03 | 144 | 70 |
+| and Mamba-2's input projections | 0.130, 132 | 2.39 | 137 | 62 |
+| and the shared experts | 0.085, 139 | 2.65 | 137 | 58 |
+| and the head: every matrix but the routed experts (the load now) | 0.066, 141 | 2.85 | 133 | 55 |
+| everything (`--quant q8`) | 0.013, 141 | 3.62 | 132 | 46 |
+
+No single group carries it (each alone leaves 0.26 to 0.33); the matrices every token goes
+through carry it together, and the routed experts, most of the file, almost none. So
+`--quant q4` keeps those matrices in q8, as ggml-org's Q4_0 conversion of Lightning does
+(Q4_0 experts, Q8_0 elsewhere): the same top token as q8 as often, 2.85 GB read a token
+instead of 1.81, a file of 18 GB instead of 17. The price is speed where decoding is bound
+by memory bandwidth: 9% on Metal, 25 to 28% on the CPUs and on the Spark's CUDA (58 tok/s
+against 80), still 1.2 to 1.3 times `--quant q8` there. A copy saved with its embedding
+table in 4 bits was at 0.131, 133 (the load from bf16 keeps the table in bf16): saved copies
+store the table in q8 (0.065, 141). `OXINFER_NEMOTRON_KEEP=weight:q4` is the old load.
+
+**What differs from the release's code**, besides the chat format's list above:
+
+- The release's PyTorch fallback for several tokens (no `mamba_ssm` kernel) gives head `h`
+  the `B` and `C` of group `h % 8`; its own cached one-token step, the Mamba kernels, llama.cpp
+  and oxinfer give it group `h // 8`. A prompt run through that fallback is therefore not the
+  model the cached steps continue. oxinfer and the reference follow the kernels.
+- No time step floor (above).
+
+### Tools and reasoning
+
+With thinking on, the model reasons, then calls: asked "What is 17 * 23 + 5? Use the
+calculator." with a `calculate` tool it writes one call (`expression: 17 * 23 + 5`), and after
+the result "The result of 17 * 23 + 5 is **396**.", through `/v1/chat/completions` and
+`/v1/messages`, streamed and not, on Metal and on CUDA, in bf16, q8 and q4. With thinking off
+the same request is answered without a call ("The result of 17 * 23 + 5 is 400." in bf16; a
+weather question with a `get_weather` tool gets an invented forecast; the 4-bit forms write
+a call in a syntax of their own, `<function=calculate>` or `<|tool_calls>`, which is text):
+that is the model, not the prompt. At the first position of the reply the reference's two
+best logits are `<` (24.46) and `The` (24.42), `<tool_call>` has a probability of 0.056, and
+the reference's own greedy reply is a malformed call (`<|tool_call>>`, then the end token).
+The model card runs tools with thinking on: do the same.
+
+### GGUF conversions
+
+The 48 conversions found on the hub on December 20 (13 repositories; headers read, the weights
+left out) were each loaded and run on a prompt: 47 give the checkpoint's 52 blocks and the
+template's 17 prompt tokens. Two things had to be fixed for that: shapes written with four
+sizes (`[1, 1, 131072, 2688]`, as in synthetic0x's two-part BF16 file), and a split
+file whose first part does not hold every block (its later blocks were read as Mamba-2). The
+one that does not load is BoldingBuilds' ShimQuant file: a format of a llama.cpp fork (rows
+padded to a multiple of 256 for the K-quants, the true widths in `lattice.pad.*` keys), which
+llama.cpp itself does not read either; it is refused by name. A GGUF's embedded template
+selects Cascade 3's chat format as the release's does. Jpluethe's Q4_K_M (24.5 GB; 25
+matrices in Q8_0, 110 in Q5_0, the experts in Q4_K) ran on its real weights (the tables above
+and below); `:Q4_0-experts-Q8_0` of the same repository is 18.9 GB (its name ends in `Q8_0`:
+ask for it by its whole tag). llama.cpp itself adds `<s>` before a chat prompt for these files
+(`add_bos_token`), which the release's template and oxinfer do not.
+
+MLX, oMLX and exl3 conversions are not read (no loader for those layouts of this family).
+
+### Speed and memory
+
+Greedy, one run each; "prompt" is a 4,616-token prompt (a text with a passphrase in its
+middle, asked for at the end: every row answers `violet-otter-7391`), "decode" 256 tokens of
+an essay. Peak memory is the process's peak footprint (macOS).
+
+**M3 Ultra (96 GB), Metal**
+
+| | load | prompt | decode | peak |
+|---|---|---|---|---|
+| bf16 | 12.5 s | 2,330 tok/s | 90 tok/s | 66.0 GB |
+| `--quant q8` | 39 s | 2,743 | 132 | 101 GB without `--mmap` (the bf16 file in memory beside the q8 matrices: more than the machine has), 37.9 GB with it |
+| `--quant q4 --mmap` | 4.2 s | 2,820 | 133 | 21.6 GB |
+| the saved q8 copy (33 GB) | 7.1 s | | 133 | 35.6 GB |
+| the saved q4 copy (18 GB) | 1.2 to 2.5 s | | 137 | 21.7 GB |
+| Q4_K_M GGUF | 4.7 s | 2,617 | 135 | 27.2 GB |
+
+A 13,221-token prompt in bf16: 2,292 tok/s, the passphrase found.
+
+**M3 Ultra, CPU (32 threads)**
+
+| | prompt | decode | peak |
+|---|---|---|---|
+| bf16 | 254 tok/s | 19 tok/s | 63.9 GB |
+| `--quant q4 --mmap` | 556 | 55 | 19.7 GB |
+| the saved q4 copy | | 56 | 19.3 GB |
+| the saved q8 copy | | 46 | 35.9 GB |
+| Q4_K_M GGUF | 544 | 63 | 25.2 GB |
+
+`--quant q8|q4` of the 63 GB release needs `--mmap` on a machine of 96 GB (or a saved copy):
+without it the load holds the bf16 file and the quantized matrices together, and a q8 run on
+the CPU was then 3 times slower than it should be (compressed memory).
+
+**DGX Spark (GB10, 121 GB unified, 20 cores), `--mmap`**
+
+| | load | prompt | decode | device memory |
+|---|---|---|---|---|
+| CUDA, bf16 | 0.2 s (the file in the page cache) | 835 tok/s; 1,198 on the 13,221-token prompt | 31 tok/s | 61.0 GB (the machine's available memory falls by as much: the mapped file is page cache) |
+| CUDA, `--quant q8` | 16 s | 200 to 400 between runs (the host's pass, its products on the device; the CPU alone: 268) | 42 to 48 | 34.5 GB, beside 30 GB of q8 matrices on the host |
+| CUDA, `--quant q4` | 10.5 s | 260 to 480 between runs (the same; the CPU alone: 352) | 58 | 18.6 GB, beside 19 GB on the host |
+| CPU, bf16 | 0.2 s | 154 | 16 | |
+| CPU, `--quant q4` | 10.5 s | 352 | 34 | |
+
+Before December 20 the CUDA rows were the CPU's (the plans declined the model).
+
+**Requests at once** (an isolated server, `--parallel 8`, eight different essays of 200
+tokens, greedy; tokens a second in all, and each reply compared with the one its request
+gets alone: the same in every cell):
+
+| | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| M3 Ultra Metal, bf16 | 89 | 131 | 167 | 175 |
+| M3 Ultra Metal, the saved q4 copy | 135 | 189 | 215 | 271 |
+| M3 Ultra Metal, Q4_K_M GGUF | 134 | 144 | 181 | 213 |
+| DGX Spark CUDA, bf16 | 33 | 43 | 56 | 64 |
+| DGX Spark CUDA, `--quant q8` | 48 | 69 | 84 | 93 |
+| DGX Spark CUDA, `--quant q4` | 58 | 80 | 101 | 115 |
+| M3 Ultra CPU, the saved q4 copy | @@CCPUMAC@@ (taking turns: 56 at every width) |
+| M3 Ultra CPU, Q4_K_M GGUF | @@CCPUGGUF@@ |
+| M3 Ultra CPU, bf16 | 31 | 27 | 46 | 50 |
+| DGX Spark CPU, `--quant q4` | @@CCPUSPARK@@ (taking turns: 30 at every width) |
+
+The requests share a step (`TextLm::forward_batch`; until December 20 they took turns, one
+step each, and the total stayed what one request gets). On a device: up to 16 sessions in its
+plan for several conversations, which CUDA did not have for this family. On the CPU: up to 7
+sessions as rows of one pass on the decode kernels, the matrices every token goes through
+read once for all of them, and what is a session's own (its Mamba-2 convolutions and states,
+its attention over its own cache, its routed experts) row by row. Either way each row has
+the bits of its session's step alone (`gpu_nemotron_short` on the devices,
+`nemotron::tests::requests_at_once_read_the_weights_once_on_the_cpu`).
+
+### The server
+
+An isolated `oxinfer serve` (`--parallel 8`, greedy requests), with the bf16 release, the
+saved q4 copy and the Q4_K_M GGUF on Metal, and with bf16, `--quant q8` and `--quant q4` on
+CUDA: the same request twice gives the same reply; streamed replies are the unstreamed ones
+(text, reasoning, tool calls, on both APIs); `/v1/messages` gives the reasoning as a
+`thinking` block equal to `/v1/chat/completions`' `reasoning_content`; a second turn after a
+reply with reasoning works; a raw completion returns its text and the log probabilities of
+its tokens (prompt of 6 tokens for 5 of text: `<s>`); and 1, 2, 4 and 8 requests at once each
+get the reply they get alone. One defect of the server showed here and is fixed: a
+`/v1/messages` reply cut inside its reasoning by `max_tokens` had an empty `text` block after
+its `thinking` block when unstreamed, and none when streamed.
+
+### Device self-check
+
+`oxinfer doctor` on Metal: every pass within rounding of the CPU (bf16: at most 0.00009 nats;
+q4 0.014; the GGUF 0.019); on CUDA: bf16 at most 0.00029 nats, q4 0.0053. With
+`OXINFER_METAL_WRONG=1` the load's check catches the device (42.65 nats at the first compared
+position in bf16, 41.42 for the GGUF), with `OXINFER_CUDA_WRONG=1` too (47.80 nats in bf16,
+47.07 as q4); the run goes on on the CPU and gives the CPU's 24 tokens.
 
 ## Speech to text (Nemotron 3.5 Transcribe)
 
