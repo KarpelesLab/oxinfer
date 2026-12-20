@@ -975,6 +975,14 @@ struct PfFuncs {
     norm_rt: F,
 }
 
+/// The block-per-head Gated DeltaNet recurrence has a specialization for 128 x 128 states.
+pub(super) fn gdn_block_kernel(hdk: usize, hdv: usize) -> &'static str {
+    match (hdk, hdv) {
+        (128, 128) => "dgdn_seqb_128",
+        _ => "dgdn_seqb",
+    }
+}
+
 /// Whether prefill plans take `--quant q8` / `q4` routed experts (`OXINFER_CUDA_OWN_EXPERTS=0`:
 /// such a plan is declined, as before December 20, and the prompt is the host's pass).
 fn own_experts_on() -> bool {
@@ -3063,7 +3071,7 @@ impl CudaBackend {
                             {
                                 gdn_floats = gdn_floats.max(2 * key_dim + 2 * r.nv);
                                 if gdn_block(r) {
-                                    self.func("dgdn_seqb")?
+                                    self.func(gdn_block_kernel(r.hdk, r.hdv))?
                                 } else {
                                     let name = if fast_gemm && gdn_split != "exact" {
                                         "dgdn_seqw"

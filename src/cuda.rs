@@ -6330,7 +6330,7 @@ mod tests {
             if threads <= 512 {
                 let (ds2, do2) = (up(&st0), up(&zeros));
                 assert!(be.launch(
-                    f("dgdn_seqb"),
+                    f(decode::gdn_block_kernel(hdk, hdv)),
                     (nv as u32, 1),
                     threads,
                     &mut args![dc, dsc, do2, ds2, p, tt, csu, ssu, osu]

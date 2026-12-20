@@ -1951,8 +1951,8 @@ DGDN_SEQW(32) DGDN_SEQW(64) DGDN_SEQW(128)
 // Grid (nv), hdk / 32 * hdv threads (up to 512). With many value heads on few SMs it is the
 // fastest of the three (a DGX Spark's 48: `CudaPlan`'s choice, docs/platforms.md).
 __device__ __forceinline__ void dgdn_prefetch(const void* p) { asm volatile("prefetch.global.L1 [%0];" ::"l"(p)); }
-extern "C" __global__ void __launch_bounds__(512) dgdn_seqb(const float* c, const float* sc, float* out, float* state, DGR p,
-                                                            unsigned int nt, unsigned int cs, unsigned int ss, unsigned int os) {
+__device__ __forceinline__ void dgdn_seqb_body(const float* c, const float* sc, float* out, float* state, DGR p,
+                                               unsigned int nt, unsigned int cs, unsigned int ss, unsigned int os) {
     __shared__ float qs[256], ks[256], red[512], redo[512];
     unsigned int hv = blockIdx.x, tid = threadIdx.x;
     unsigned int hdk = p.hdk, hdv = p.hdv, np = hdk / 32;
@@ -2006,6 +2006,17 @@ extern "C" __global__ void __launch_bounds__(512) dgdn_seqb(const float* c, cons
     }
 #pragma unroll
     for (int d = 0; d < 32; d++) S[(size_t)d * hdv] = s[d];
+}
+extern "C" __global__ void __launch_bounds__(512) dgdn_seqb(const float* c, const float* sc, float* out, float* state, DGR p,
+                                                            unsigned int nt, unsigned int cs, unsigned int ss, unsigned int os) {
+    dgdn_seqb_body(c, sc, out, state, p, nt, cs, ss, os);
+}
+// Qwen4 and the larger Qwen3.5 models have 128 x 128 states. Known strides and four
+// partial sums let the compiler unroll both reductions in the loop over tokens.
+extern "C" __global__ void __launch_bounds__(512) dgdn_seqb_128(const float* c, const float* sc, float* out, float* state, DGR p,
+                                                                unsigned int nt, unsigned int cs, unsigned int ss, unsigned int os) {
+    p.hdk = p.hdv = 128;
+    dgdn_seqb_body(c, sc, out, state, p, nt, cs, ss, os);
 }
 extern "C" __global__ void dgdn_out_t(const float* z, float* out, const float* cst, DGR p, unsigned int zs, unsigned int os) {
     __shared__ float red2[32];

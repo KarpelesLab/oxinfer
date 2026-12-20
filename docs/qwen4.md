@@ -1810,6 +1810,32 @@ matched byte for byte after prompts of 160, 512 and 2100 tokens. The CUDA test
 `ggml_experts_match_definition` also checks a group of 65 identical rows against
 the same rows split into groups of 32 and 33.
 
+### CUDA Gated DeltaNet on the DGX Spark (December 21)
+
+The block-per-head recurrence now has a kernel for the 128 × 128 state shape
+(`dgdn_seqb_128`). This lets the compiler unroll the two sums of four partial results
+at each token. Other shapes keep the general kernel. The choice between a block per
+head and a warp per column stays the same.
+
+On the same Spark and UD-Q4_K_M, after the smaller expert tiles, the 30 delta rules
+took 18.9–19.3 ms for 512 prompt tokens and 84.8–86.0 ms for 2048. The specialized
+kernel brought those times down to 15.5–15.8 and 75.7–77.0 ms
+(`OXINFER_CUDA_DECODE_TRACE=2`, three warm passes). Across the whole prompt with
+tracing off, two rounds in opposite orders gave these medians of five warm passes
+in tokens/s.
+
+| Prompt tokens | General kernel | Specialized kernel |
+|---:|---:|---:|
+| 512 | 2036 / 2036 | 2059 / 2065 |
+| 2048 | 2425 / 2448 | 2484 / 2476 |
+
+Qwen3.8-27B UD-Q4_K_M also uses 128 × 128 states, with 48 value heads to Qwen4's 32.
+One round of three warm passes gave 833 to 835 tokens/s at 512 tokens and 841 to 849
+at 2048. The CUDA test `dgdn_rule_split_matches` checks the states and outputs bit
+for bit. On both Qwen4 GGUFs (UD-Q4_K_M and GSQ-RCO IQ2_S) and Qwen3.8-27B,
+`pf_check` matched byte for byte over 32 greedy tokens and their top 20 log probabilities
+after 512 and 2100 prompt tokens.
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`
