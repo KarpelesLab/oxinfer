@@ -227,6 +227,7 @@ impl ChatConfig {
         let mut conv = chat::Conversation::new(turns);
         (conv.system, conv.tools, conv.think, conv.effort) = (system, &self.tools, self.think, self.reasoning_effort);
         conv.keep_reasoning = self.keep_reasoning;
+        conv.drop_reasoning = self.drop_reasoning;
         conv.response_format = match &self.response_format {
             ResponseFormat::JsonSchema(schema) => Some(schema),
             ResponseFormat::JsonObject => Some(&OBJECT),
@@ -1944,6 +1945,59 @@ mod tests {
         let t = chat::DeepSeekChat.assistant_text("", std::slice::from_ref(&call));
         assert_eq!(chat::DeepSeekChat.parse_tool_calls(&t), vec![call]);
         assert_eq!(chat::QWEN.assistant_text("plain", &[]), "plain");
+    }
+}
+
+#[cfg(test)]
+mod nemotron_tests {
+    use super::*;
+
+    /// A conversation of `tests/data/nemotron_chat.json` as a request renders it.
+    fn rendered(fmt: &dyn ChatFormat, case: &serde_json::Value) -> String {
+        let mut c = ChatConfig::default();
+        c.system = SystemPrompt::None;
+        c.think = case["think"].as_bool().unwrap();
+        c.tools = serde_json::from_value(case["tools"].clone()).unwrap();
+        // (The templates' `truncate_history_thinking`, when the case sets it.)
+        c.keep_reasoning = case["keep"] == true;
+        c.drop_reasoning = case["keep"] == false;
+        let messages: Vec<Message> = case["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| Message::from_json(m).unwrap())
+            .collect();
+        render_conversation(fmt, &c, &messages, &|| unreachable!(), &mut |_| Ok(String::new()))
+            .unwrap()
+            .to_string()
+    }
+
+    /// The Nemotron-H formats render every conversation of the fixture as their release's
+    /// `chat_template.jinja` does (`tools/ref_nemotron_chat.py`: jinja2 as transformers sets it
+    /// up), and a template is recognized by the lines that tell the releases apart.
+    #[test]
+    fn nemotron_conversations_match_the_templates() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/data/nemotron_chat.json")).unwrap();
+        let formats = [
+            ("v35", &chat::NEMOTRON_V35),
+            ("nano3", &chat::NEMOTRON_NANO3),
+            ("cascade2", &chat::NEMOTRON_CASCADE2),
+            ("cascade3", &chat::NEMOTRON_CASCADE3),
+        ];
+        for (name, fmt) in formats {
+            let release = &fixture[name];
+            assert!(
+                std::ptr::eq(chat::NemotronChat::for_template(release["digest"].as_str()), fmt),
+                "{name}: its template gives another format"
+            );
+            let cases = release["cases"].as_array().unwrap();
+            assert_eq!(cases.len(), 42, "{name}");
+            for case in cases {
+                let what = format!("{name}, {}", case["name"]);
+                assert_eq!(rendered(fmt, case), case["text"].as_str().unwrap(), "{what}");
+            }
+        }
+        assert!(std::ptr::eq(chat::NemotronChat::for_template(None), &chat::NEMOTRON_V35));
     }
 }
 

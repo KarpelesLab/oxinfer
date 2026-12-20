@@ -98,6 +98,8 @@ struct Args {
     latest_reminder: Option<String>,
     task: Option<chat::Task>,
     keep_reasoning: bool,
+    /// `--drop-reasoning` (Nemotron-Labs Cascade 3).
+    drop_reasoning: bool,
     raw: bool,
     chat: bool,
     max_tokens: usize,
@@ -355,7 +357,10 @@ fn usage() -> ! {
          \x20                      place...) after the system prompt\n\
          \x20 --task NAME          DeepSeek V4 / V4.1: the task the reply is for, whose token ends the\n\
          \x20                      prompt (action, query, authority, domain, title, read_url)\n\
-         \x20 --keep-reasoning     DeepSeek V4 / V4.1: keep the reasoning of past replies in the prompt\n\
+         \x20 --keep-reasoning     DeepSeek V4 / V4.1, Nemotron-H: keep the reasoning of past replies in\n\
+         \x20                      the prompt\n\
+         \x20 --drop-reasoning     Nemotron-Labs Cascade 3: drop the reasoning of the replies before the\n\
+         \x20                      last user message (its template's truncate_history_thinking)\n\
          \x20                      (they drop it without tools)\n\
          \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma)\n\
          \x20 --max-tokens N       max new tokens (default 1024)\n\
@@ -891,6 +896,7 @@ fn parse_args() -> Result<Args> {
         latest_reminder: None,
         task: None,
         keep_reasoning: false,
+        drop_reasoning: false,
         raw: false,
         chat: false,
         max_tokens: 1024,
@@ -1106,6 +1112,7 @@ fn parse_args() -> Result<Args> {
             "--latest-reminder" => a.latest_reminder = Some(val()?),
             "--task" => a.task = Some(val()?.parse().map_err(|e: String| anyhow::anyhow!("--task: {e}"))?),
             "--keep-reasoning" => a.keep_reasoning = true,
+            "--drop-reasoning" => a.drop_reasoning = true,
             "--raw" => a.raw = true,
             "--chat" => a.chat = true,
             "--max-tokens" | "-n" => {
@@ -3531,6 +3538,7 @@ fn chat_config(args: &Args, c: &mut oxinfer::engine::ChatConfig) {
     c.latest_reminder = args.latest_reminder.clone();
     c.task = args.task;
     c.keep_reasoning = args.keep_reasoning;
+    c.drop_reasoning = args.drop_reasoning;
     c.max_tokens = args.max_tokens;
     c.no_repeat_ngram = args.no_repeat_ngram;
 }
@@ -4685,7 +4693,7 @@ fn run_nemotron(args: Args) -> Result<()> {
         *LOOKUP.lock().unwrap() = None;
     }
     let tok = load_tokenizer(&args.model)?;
-    let fmt: &dyn ChatFormat = &chat::NemotronChat;
+    let fmt: &dyn ChatFormat = chat::NemotronChat::for_model(&args.model);
     let eos = chat::with_turn_end(fmt, &tok, eos);
     let c = &model.cfg;
     eprintln!(

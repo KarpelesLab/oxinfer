@@ -1120,8 +1120,8 @@ impl SpeechLm {
                 lm.cfg.hidden_size
             );
         }
-        let fmt = crate::chat::NemotronChat;
-        let stop = crate::chat::with_turn_end(&fmt, &tok, crate::config::load_eos_ids(dir));
+        let fmt = &crate::chat::NEMOTRON_V35;
+        let stop = crate::chat::with_turn_end(fmt, &tok, crate::config::load_eos_ids(dir));
         Ok(Self {
             speech,
             lm,
@@ -1135,9 +1135,9 @@ impl SpeechLm {
     /// the audio token) and the position of the first audio token.
     pub fn prompt_ids(&self, req: &Request, n: usize) -> Result<(Vec<u32>, usize)> {
         use crate::chat::ChatFormat;
-        let fmt = crate::chat::NemotronChat;
+        let fmt = &crate::chat::NEMOTRON_V35;
         // (The rendered text is tokenized in two pieces around the audio token.)
-        crate::chat::expect_text_prompts(&fmt)?;
+        crate::chat::expect_text_prompts(fmt)?;
         // The template's rendering of a text part and an audio part: "<text> <|audio|>".
         let text = fmt.first_turn(
             req.system,

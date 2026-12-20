@@ -89,9 +89,14 @@ struct ChatRequest {
     /// `reasoning_effort`, for the chat formats that write one (DeepSeek V4 / V4.1).
     effort: Option<ReasoningEffort>,
     /// `drop_thinking: false` (DeepSeek's encoders' and chat template's argument, also under
-    /// `chat_template_kwargs`): the reasoning sent back with every past reply stays in the
+    /// `chat_template_kwargs`; `truncate_history_thinking: false` is the same): the reasoning sent back with every past reply stays in the
     /// prompt ([`ChatConfig::keep_reasoning`]).
     keep_reasoning: bool,
+    /// `drop_thinking: true`, or the Nemotron-H templates' `truncate_history_thinking: true`
+    /// (also under `chat_template_kwargs`): the reasoning of the replies before the last user
+    /// message is dropped by a format that keeps it otherwise
+    /// ([`ChatConfig::drop_reasoning`]: Nemotron-Labs Cascade 3).
+    drop_reasoning: bool,
     /// `return_token_ids` (an extension, vLLM's name): a response that is not streamed also
     /// carries the tokens of the prompt the model was fed (`prompt_token_ids`: the rendered
     /// conversation, an attachment's positions as its placeholder token) and of the reply
@@ -646,10 +651,14 @@ impl ChatRequest {
             Some(b) => Some(ReasoningEffort::Budget(b as u8)),
             None => effort.and_then(|e| e.parse().ok()),
         };
-        let keep_reasoning = match boolean(v, "drop_thinking")? {
-            Some(drop) => !drop,
-            None => v.pointer("/chat_template_kwargs/drop_thinking").and_then(Value::as_bool) == Some(false),
-        };
+        // (`truncate_history_thinking`: the Nemotron-H templates' name for the same switch.)
+        let mut drop = None;
+        for key in ["drop_thinking", "truncate_history_thinking"] {
+            drop = drop
+                .or(boolean(v, key)?)
+                .or(v.pointer(&format!("/chat_template_kwargs/{key}")).and_then(Value::as_bool));
+        }
+        let (keep_reasoning, drop_reasoning) = (drop == Some(false), drop == Some(true));
         let (tools, tool_choice, namespaced) = tools(v)?;
         let response_format = match v.get("response_format") {
             None | Some(Value::Null) => ResponseFormat::Text,
@@ -668,6 +677,7 @@ impl ChatRequest {
             think,
             effort,
             keep_reasoning,
+            drop_reasoning,
             return_token_ids: boolean(v, "return_token_ids")?.unwrap_or(false),
             minimal,
             namespaced,
@@ -692,6 +702,7 @@ impl ChatRequest {
     fn configure_effort(&self, fmt: &dyn ChatFormat, c: &mut ChatConfig, spec: &super::ModelSpec) {
         c.response_format = self.response_format.clone();
         c.keep_reasoning = self.keep_reasoning;
+        c.drop_reasoning = self.drop_reasoning;
         if !fmt.takes_reasoning_effort() {
             return;
         }
@@ -1694,6 +1705,7 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
         ("stream", "stream"),
         // (Extensions, as the chat endpoint takes them.)
         ("drop_thinking", "drop_thinking"),
+        ("truncate_history_thinking", "truncate_history_thinking"),
         ("response_format", "response_format"),
         ("return_token_ids", "return_token_ids"),
     ] {

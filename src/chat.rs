@@ -255,6 +255,10 @@ pub struct Conversation<'a> {
     /// off). Off, the default, DeepSeek V4 / V4.1 drop the reasoning of the replies before the
     /// last user message unless tools are declared.
     pub keep_reasoning: bool,
+    /// Drops the reasoning of the replies before the last user message, for a format whose
+    /// template keeps it unless told otherwise (Nemotron-Labs Cascade 3's
+    /// `truncate_history_thinking`). [`Conversation::keep_reasoning`] wins.
+    pub drop_reasoning: bool,
     /// The turns continue a context that already holds the conversation up to them (the
     /// encoders' `context`): no start-of-text token and no system part ([`Conversation::system`],
     /// the tools' schemas and the response format were written when the conversation opened;
@@ -2613,19 +2617,210 @@ impl ChatFormat for GlmChat {
     }
 }
 
-/// Nemotron 3.5 (the `chat_template.jinja` of NVIDIA-Nemotron-3.5-Lightning and of Nemotron 3.5
-/// Transcribe): ChatML turns. The template always writes a system turn, empty when there is no
-/// system prompt and no tools; the tools are declared in it as XML, after the prompt. The reply
-/// opens with `<think>`, closed at once without thinking; calls and results are Qwen 3.5's.
-pub struct NemotronChat;
+/// The Nemotron-H chat templates (the `chat_template.jinja` of the `nemotron_h` releases): ChatML
+/// turns. The template always writes a system turn, empty when there is no system prompt and no
+/// tools; the tools are declared in it as XML, after the prompt. The reply opens with `<think>`,
+/// closed at once without thinking; calls and results are Qwen 3.5's.
+///
+/// The releases' templates differ in a few places, which the fields name; a checkpoint's own
+/// template picks the format ([`NemotronChat::for_template`]):
+///
+/// | | generation prompt with thinking | tool results | a past reply's `reasoning_content` | reasoning before the last user message |
+/// |---|---|---|---|---|
+/// | [`NEMOTRON_V35`]: Nemotron 3.5 Lightning and Transcribe | `<think>\n` | a `user` turn | `<think>\nR</think>C` | dropped |
+/// | [`NEMOTRON_NANO3`]: Nemotron 3 Nano | `<think>\n` | a `user` turn | `<think>\nR\n</think>\nC` | dropped |
+/// | [`NEMOTRON_CASCADE2`]: Nemotron-Cascade 2 (a default system prompt) | `<think>\n` | a `user` turn | `<think>\nR\n</think>\nC` | dropped |
+/// | [`NEMOTRON_CASCADE3`]: Nemotron-Labs Cascade 3 | `<think>` | a `tool` turn | `<think>R</think>C`, both trimmed | kept |
+///
+/// A conversation is rendered as a whole ([`ChatFormat::conversation_prompt`]), as the template
+/// renders it: a past reply's reasoning is written or dropped by where the reply stands, which
+/// the methods that see one turn cannot tell. [`Conversation::keep_reasoning`] is the
+/// templates' `truncate_history_thinking` off and [`Conversation::drop_reasoning`] is it on,
+/// for the template that has it off by default. Not written: `render_tool_as_user` (Cascade 3;
+/// the results stay a `tool` turn) and `reasoning_budget` (Cascade 2).
+pub struct NemotronChat {
+    /// What opens the reasoning in the generation prompt.
+    think_open: &'static str,
+    /// The role of the turn that holds tool results.
+    tool_role: &'static str,
+    /// The system prompt of a conversation that has none.
+    default_system: &'static str,
+    /// The template's `truncate_history_thinking`: the reasoning of the replies before the last
+    /// user message is dropped.
+    truncates: bool,
+    /// What a past reply's `reasoning_content` is written between, before its text.
+    reasoning: (&'static str, &'static str),
+    /// The reasoning and the text of such a reply are trimmed.
+    trims_reasoning: bool,
+    /// The text kept of a reply with calls whose reasoning is dropped is trimmed.
+    trims_kept: bool,
+}
+
+/// Nemotron 3.5 Lightning's and Nemotron 3.5 Transcribe's template.
+pub static NEMOTRON_V35: NemotronChat = NemotronChat::V35;
+
+/// Nemotron 3 Nano's template.
+pub static NEMOTRON_NANO3: NemotronChat = NemotronChat {
+    reasoning: ("<think>\n", "\n</think>\n"),
+    trims_kept: true,
+    ..NemotronChat::V35
+};
+
+/// Nemotron-Cascade 2's template: Nemotron 3 Nano's with a default system prompt.
+pub static NEMOTRON_CASCADE2: NemotronChat = NemotronChat {
+    default_system: "You are a helpful and harmless assistant.\n\nYou are not allowed to use any tools.",
+    reasoning: ("<think>\n", "\n</think>\n"),
+    trims_kept: true,
+    ..NemotronChat::V35
+};
+
+/// Nemotron-Labs Cascade 3's template.
+pub static NEMOTRON_CASCADE3: NemotronChat = NemotronChat {
+    think_open: "<think>",
+    tool_role: "tool",
+    default_system: "",
+    truncates: false,
+    reasoning: ("<think>", "</think>"),
+    trims_reasoning: true,
+    trims_kept: true,
+};
 
 impl NemotronChat {
-    fn assistant(think: bool) -> &'static str {
-        if think {
-            "<|im_start|>assistant\n<think>\n"
-        } else {
-            "<|im_start|>assistant\n<think></think>"
+    const V35: NemotronChat = NemotronChat {
+        think_open: "<think>\n",
+        tool_role: "user",
+        default_system: "",
+        truncates: true,
+        reasoning: ("<think>\n", "</think>"),
+        trims_reasoning: false,
+        trims_kept: false,
+    };
+
+    /// The format of the checkpoint in `dir` (a folder or a GGUF file), from its chat template;
+    /// [`NEMOTRON_V35`] when it has none.
+    pub fn for_model(dir: &std::path::Path) -> &'static NemotronChat {
+        Self::for_template(model_template(dir).as_deref())
+    }
+
+    /// The format matching a chat template's source (None: [`NEMOTRON_V35`]).
+    pub fn for_template(template: Option<&str>) -> &'static NemotronChat {
+        match template {
+            Some(t) if t.contains("render_tool_as_user") => &NEMOTRON_CASCADE3,
+            Some(t) if t.contains("You are not allowed to use any tools.") => &NEMOTRON_CASCADE2,
+            Some(t) if t.contains(r#""\n</think>\n""#) => &NEMOTRON_NANO3,
+            _ => &NEMOTRON_V35,
         }
+    }
+
+    fn assistant(&self, think: bool) -> String {
+        if think {
+            format!("<|im_start|>assistant\n{}", self.think_open)
+        } else {
+            "<|im_start|>assistant\n<think></think>".to_string()
+        }
+    }
+
+    /// The turn that holds the results of a reply's calls.
+    fn results(&self, results: &[ToolResult]) -> String {
+        let mut s = format!("<|im_start|>{}\n", self.tool_role);
+        for r in results {
+            s.push_str("<tool_response>\n");
+            s.push_str(&r.content);
+            s.push_str("\n</tool_response>\n");
+        }
+        s.push_str("<|im_end|>\n");
+        s
+    }
+
+    /// A past reply after `<|im_start|>assistant\n`, as the template writes it. `dropped`: its
+    /// reasoning is (it stands before the last user message of a conversation whose template
+    /// truncates the history's thinking).
+    fn past_reply(&self, content: &str, reasoning: Option<&str>, calls: &[ToolCall], dropped: bool) -> String {
+        let content = match reasoning {
+            Some(r) if !r.trim().is_empty() => {
+                let (open, close) = self.reasoning;
+                if self.trims_reasoning {
+                    format!("{open}{}{close}{}", r.trim(), content.trim())
+                } else {
+                    format!("{open}{r}{close}{content}")
+                }
+            }
+            // (A reply whose text holds no thinking block is given an empty one.)
+            _ if !content.contains("<think>") && !content.contains("</think>") => format!("<think></think>{content}"),
+            _ => content.to_string(),
+        };
+        if calls.is_empty() {
+            if !dropped {
+                return content.trim().to_string();
+            }
+            // Only a closed block is dropped.
+            return match content.rfind("</think>") {
+                Some(end) if content.contains("<think>") => format!("<think></think>{}", &content[end + "</think>".len()..]).trim().to_string(),
+                _ => content.trim().to_string(),
+            };
+        }
+        let mut s = String::new();
+        if content.trim().is_empty() {
+            s.push_str("<think></think>");
+        } else if !dropped {
+            s.push_str(content.trim());
+            s.push('\n');
+        } else {
+            // What follows the last closed block, or what precedes a block left open.
+            let kept = match (content.rfind("</think>"), content.find("<think>")) {
+                (Some(end), _) => &content[end + "</think>".len()..],
+                (None, Some(open)) => &content[..open],
+                (None, None) => &content[..],
+            };
+            s.push_str("<think></think>");
+            s.push_str(if self.trims_kept { kept.trim() } else { kept });
+            s.push('\n');
+        }
+        for c in calls {
+            s.push_str(&crate::tools::nemotron::call(c));
+        }
+        s
+    }
+
+    /// A conversation as the template renders it.
+    fn conversation(&self, c: &Conversation) -> String {
+        let mut s = String::new();
+        let mut turns = c.turns;
+        if !c.continues {
+            // (A system message that opens the conversation is its system prompt.)
+            let system = match turns.first() {
+                Some(Turn::System(text)) => {
+                    turns = &turns[1..];
+                    Some(*text)
+                }
+                _ => c.system,
+            };
+            s.push_str(&self.conversation_start_tools(system, c.think, c.tools));
+        }
+        let last_user = turns.iter().rposition(|t| matches!(t, Turn::User(_)));
+        let truncates = (self.truncates || c.drop_reasoning) && !c.keep_reasoning;
+        for (i, turn) in turns.iter().enumerate() {
+            match turn {
+                Turn::System(text) => s.push_str(&format!("<|im_start|>system\n{text}<|im_end|>\n")),
+                Turn::User(content) => s.push_str(&format!("<|im_start|>user\n{content}<|im_end|>\n")),
+                Turn::Assistant { content, reasoning, calls } => {
+                    let dropped = truncates && last_user.is_some_and(|u| i < u);
+                    s.push_str("<|im_start|>assistant\n");
+                    s.push_str(&self.past_reply(content, *reasoning, calls, dropped));
+                    // (The last message is a reply to continue: left open.)
+                    if i + 1 < turns.len() {
+                        s.push_str("<|im_end|>\n");
+                    }
+                }
+                Turn::ToolResults(results) => s.push_str(&self.results(results)),
+                // (Messages of other formats: nothing this one writes.)
+                _ => {}
+            }
+        }
+        if !matches!(turns.last(), Some(Turn::Assistant { .. })) {
+            s.push_str(&self.assistant(c.think));
+        }
+        s
     }
 }
 
@@ -2634,7 +2829,7 @@ impl ChatFormat for NemotronChat {
         self.conversation_start_tools(system, think, &[])
     }
     fn user_turn(&self, content: &str, think: bool) -> String {
-        format!("<|im_start|>user\n{content}<|im_end|>\n{}", Self::assistant(think))
+        format!("<|im_start|>user\n{content}<|im_end|>\n{}", self.assistant(think))
     }
     fn end_of_model_turn(&self) -> String {
         "<|im_end|>\n".to_string()
@@ -2649,7 +2844,7 @@ impl ChatFormat for NemotronChat {
         think
     }
     fn conversation_start_tools(&self, system: Option<&str>, _think: bool, tools: &[ToolSpec]) -> String {
-        let sys = system.unwrap_or("");
+        let sys = system.unwrap_or(self.default_system);
         let mut s = format!("<|im_start|>system\n{sys}");
         if !tools.is_empty() {
             if !sys.is_empty() {
@@ -2673,29 +2868,25 @@ impl ChatFormat for NemotronChat {
         Some(crate::constrain::ToolSyntax::QwenXml)
     }
     fn tool_results(&self, results: &[ToolResult], think: bool) -> String {
-        // The assistant turn ended (<|im_end|> was sampled, not fed); results come as a user turn.
-        let mut s = String::from("<|im_end|>\n<|im_start|>user\n");
-        for r in results {
-            s.push_str("<tool_response>\n");
-            s.push_str(&r.content);
-            s.push_str("\n</tool_response>\n");
-        }
-        s.push_str("<|im_end|>\n");
-        s.push_str(Self::assistant(think));
-        s
+        // The assistant turn ended (<|im_end|> was sampled, not fed); results come as a turn of
+        // their own.
+        format!("<|im_end|>\n{}{}", self.results(results), self.assistant(think))
     }
+    /// A past reply after a generation prompt without thinking (`<think></think>`): its text,
+    /// then its calls.
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
-        if calls.is_empty() {
-            return content.trim().to_string();
-        }
-        // The template's layout: the text (after the closed `<think>` block) and a newline, then
-        // each call and a newline.
-        let mut s = content.trim().to_string();
-        s.push('\n');
-        for c in calls {
-            s.push_str(&crate::tools::nemotron::call(c));
-        }
-        s
+        let whole = self.past_reply(content, None, calls, false);
+        whole.strip_prefix("<think></think>").unwrap_or(&whole).to_string()
+    }
+    /// After a generation prompt with thinking, the block it opened is closed first; only
+    /// [`ChatFormat::conversation_prompt`] writes a past reply as the template does then
+    /// (an empty block, or the reply's reasoning).
+    fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
+        let text = self.assistant_text(content, calls);
+        if think { format!("</think>{text}") } else { text }
+    }
+    fn conversation_prompt(&self, conversation: &Conversation) -> Option<Prompt> {
+        Some(Prompt::template(self.conversation(conversation)))
     }
 }
 
@@ -3531,7 +3722,7 @@ mod tests {
     /// NVIDIA-Nemotron-3.5-Lightning's and Nemotron 3.5 Transcribe's, which agree).
     #[test]
     fn nemotron_matches_template() {
-        let f = NemotronChat;
+        let f = &NEMOTRON_V35;
         assert_eq!(
             f.first_turn(None, true, &[], "Hi"),
             "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
@@ -3600,8 +3791,52 @@ mod tests {
                 f.end_of_model_turn(),
                 f.user_turn("Thanks", false)
             ),
-            "Noon.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            // (The template trims the reply with its empty thinking block in front: the end.)
+            " Noon.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
+    }
+
+    /// Nemotron-Labs Cascade 3's template a turn at a time (the whole conversations are
+    /// `nemotron_conversations_match_the_templates`): `<think>` without a line break, the
+    /// results in a `tool` turn, and what the methods that see one turn give after a
+    /// generation prompt with thinking.
+    #[test]
+    fn nemotron_cascade3_turns() {
+        let f = &NEMOTRON_CASCADE3;
+        assert_eq!(
+            f.first_turn(None, true, &[], "Hi"),
+            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            f.first_turn(Some("Be brief."), false, &[], "Hi"),
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        let results = [ToolResult::new("get_time", "12:00"), ToolResult::new("get_time", "13:00")];
+        assert_eq!(
+            f.tool_results(&results, true),
+            "<|im_end|>\n<|im_start|>tool\n<tool_response>\n12:00\n</tool_response>\n<tool_response>\n13:00\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            NEMOTRON_V35.tool_results(&results[..1], true),
+            "<|im_end|>\n<|im_start|>user\n<tool_response>\n12:00\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        // A past reply without its reasoning: the block the prompt opened is closed empty, as the
+        // template writes a reply that has no `reasoning_content`.
+        assert_eq!(f.assistant_text_after(" Noon. ", &[], true), "</think> Noon.");
+        assert_eq!(f.assistant_text_after(" Noon. ", &[], false), " Noon.");
+        let mut args = serde_json::Map::new();
+        args.insert("tz".into(), "UTC".into());
+        let call = ToolCall {
+            name: "get_time".into(),
+            arguments: args,
+        };
+        let reply = f.assistant_text("", std::slice::from_ref(&call));
+        assert_eq!(reply, "\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>\n");
+        assert_eq!(f.parse_tool_calls(&reply), vec![call]);
+        // The default system prompt of Cascade 2's template, and none for the others.
+        assert!(NEMOTRON_CASCADE2.conversation_start(None, false).starts_with("<|im_start|>system\nYou are a helpful and harmless assistant.\n\n"));
+        assert_eq!(NEMOTRON_CASCADE2.conversation_start(Some(""), false), "<|im_start|>system\n<|im_end|>\n");
+        assert_eq!(f.conversation_start(None, false), "<|im_start|>system\n<|im_end|>\n");
     }
 
     /// MiniMax-M3.1-Flash's template, as transformers renders it (adaptive thinking).
@@ -4126,12 +4361,13 @@ mod tests {
     #[test]
     fn text_runners_have_text_formats() {
         let minimax = MiniMaxChat::for_template(None);
-        let text: [&dyn ChatFormat; 12] = [
+        let text: [&dyn ChatFormat; 13] = [
             &GemmaChat,
             &GemmaChatLarge,
             &Gemma3Chat,
             &Lfm3Chat,
-            &NemotronChat,
+            &NEMOTRON_V35,
+            &NEMOTRON_CASCADE3,
             &QWEN,
             &QWEN3,
             &Llama3Chat,

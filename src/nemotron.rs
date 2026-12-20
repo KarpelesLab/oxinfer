@@ -2183,6 +2183,14 @@ pub(crate) mod tests {
         super::tiny::write_engine_model(dir, json!({}));
     }
 
+    /// [`write_engine_model`] with the chat template of Nemotron-Labs Cascade 3 (the lines of it
+    /// that tell the releases' templates apart: `tests/data/nemotron_chat.json`).
+    pub(crate) fn write_engine_model_cascade3(dir: &Path) {
+        write_engine_model(dir);
+        let fixture: Value = serde_json::from_str(include_str!("../tests/data/nemotron_chat.json")).unwrap();
+        std::fs::write(dir.join("chat_template.jinja"), fixture["cascade3"]["digest"].as_str().unwrap()).unwrap();
+    }
+
     /// Without a reference (tools/nemotron_tiny.py has it): on a tiny random model the logits do
     /// not depend on how the tokens are split into passes (the Mamba state, the convolution
     /// history and the attention cache carry over), the three checkpoint layouts load the same

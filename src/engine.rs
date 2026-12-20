@@ -1327,6 +1327,11 @@ pub struct ChatConfig {
     /// the replies before the last user message unless tools are declared, in
     /// [`Engine::chat`] and in a stateful session ([`Engine::send`]) alike.
     pub keep_reasoning: bool,
+    /// Drops the reasoning of the replies before the last user message, for a chat format
+    /// whose template keeps it unless told otherwise (Nemotron-Labs Cascade 3: its template's
+    /// `truncate_history_thinking`). The formats that drop it already, and those that never
+    /// write it, ignore this; [`ChatConfig::keep_reasoning`] wins.
+    pub drop_reasoning: bool,
 }
 
 impl Default for ChatConfig {
@@ -1344,6 +1349,7 @@ impl Default for ChatConfig {
             latest_reminder: None,
             task: None,
             keep_reasoning: false,
+            drop_reasoning: false,
         }
     }
 }
@@ -3733,7 +3739,7 @@ impl Engine {
                         model,
                         sess: model.new_session(),
                     },
-                    &chat::NemotronChat as &'static (dyn ChatFormat + Sync),
+                    chat::NemotronChat::for_model(&dir) as &'static (dyn ChatFormat + Sync),
                     model.quant,
                     c.num_hidden_layers(),
                     c.hidden_size,
@@ -9656,15 +9662,16 @@ mod tests {
         drop(e);
         std::fs::remove_dir_all(&dir).ok();
 
-        // Gemma and Qwen3: the same requests.
-        for name in ["gemma", "qwen3"] {
+        // Gemma, Qwen3 and Nemotron-H (the templates of Nemotron 3.5 and of Cascade 3): the same
+        // requests.
+        for name in ["gemma", "qwen3", "nemotron", "nemotron-cascade3"] {
             let (mut e, dir) = load(name);
             let prompt = enc(&e, "Once upon");
             let got = run(&mut e, &bytes(" a time"), &mut |e, d| e.complete_ids_cached(&prompt, d).unwrap());
             assert_eq!(got, (" a time".to_string(), 7), "{name}, complete_ids_cached");
             let got = run(&mut e, &bytes(" a time"), &mut |e, d| e.complete_cached("Once upon", d).unwrap());
             assert_eq!(got, (" a time".to_string(), 7), "{name}, complete_cached");
-            if name == "qwen3" {
+            if name != "gemma" {
                 // Reasoning in a raw continuation: its text is the completion's, and so are its
                 // tokens' log probabilities (the two tags are not content).
                 let forced = enc(&e, "a<think>b</think>c");
@@ -9680,6 +9687,118 @@ mod tests {
             drop(e);
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// Nemotron-Labs Cascade 3 through the engine, on a tiny model with its template: the
+    /// prompt of a conversation is the template's, and a reply is split into reasoning, text
+    /// and calls as the release's parser splits it (`scripts/nano_v3_reasoning_parser.py`, vLLM's
+    /// DeepSeek R1 parser with one change, and vLLM's `qwen3_coder` tool parser, which the
+    /// model card names).
+    #[test]
+    fn nemotron_cascade3_prompts_and_replies() {
+        let dir = crate::testdir::path("nemotron-cascade3-replies");
+        write_reuse_model("nemotron-cascade3", &dir);
+        let mut o = cpu_options();
+        o.set("lookup", "0").unwrap();
+        let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        assert!(std::ptr::addr_eq(e.chat_format(), &chat::NEMOTRON_CASCADE3));
+        e.config_mut().system = SystemPrompt::None;
+        let enc = |e: &Engine, s: &str| e.tokenizer().encode(s, false).unwrap().get_ids().to_vec();
+        let text = |e: &Engine, ids: &[u32]| e.tokenizer().decode(ids, false).unwrap();
+        let hi = [Message::user("Hi")];
+        // The prompt: no start-of-text token, an empty system turn, `<think>` left open or closed.
+        for (think, tail) in [(true, "<think>"), (false, "<think></think>")] {
+            e.config_mut().think = think;
+            let ids = e.chat_prompt_ids(&hi).unwrap();
+            assert_eq!(
+                text(&e, &ids),
+                format!("<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{tail}")
+            );
+        }
+        // (what the model writes, with thinking: reasoning and text; without: reasoning and text)
+        let cases = [
+            ("b</think>c", ("b", "c"), ("", "bc")),
+            ("abc", ("abc", ""), ("", "abc")),
+            ("<think>b</think>c", ("b", "c"), ("b", "c")),
+            ("b</think>", ("b", ""), ("", "b")),
+            ("b\n</think>\n\nc\n", ("b\n", "\n\nc\n"), ("", "b\n\n\nc\n")),
+        ];
+        for (written, thinking, plain) in cases {
+            for (think, want) in [(true, thinking), (false, plain)] {
+                e.config_mut().think = think;
+                let forced = enc(&e, written);
+                e.config_mut().max_tokens = forced.len();
+                e.set_token_hook(Some(Box::new(Forced(forced))));
+                let (mut streamed_thinking, mut streamed) = (String::new(), String::new());
+                let r = e
+                    .chat(&hi, &mut |d: &Delta| {
+                        if d.thinking { &mut streamed_thinking } else { &mut streamed }.push_str(d.text);
+                        Flow::Continue
+                    })
+                    .unwrap();
+                assert_eq!((r.thinking.as_str(), r.text.as_str()), want, "{written:?}, thinking {think}");
+                assert_eq!((streamed_thinking.as_str(), streamed.as_str()), want, "{written:?}, thinking {think}: streamed");
+            }
+        }
+
+        // A reply that ends on calls: the text before them, the calls with their arguments typed
+        // by the tool's schema, and the stop on the call (the model card's `qwen3_coder`).
+        let tool: ToolSpec = serde_json::from_value(serde_json::json!({
+            "name": "get_time",
+            "description": "Current time",
+            "parameters": {"type": "object", "properties": {"tz": {"type": "string"}, "n": {"type": "integer"}}, "required": ["tz"]},
+        }))
+        .unwrap();
+        e.config_mut().tools = vec![tool.clone()];
+        e.config_mut().think = true;
+        let call = "<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>";
+        let written = format!(" Which zone? </think>\n\nLet me check.\n{call}\n{call}");
+        let forced = enc(&e, &written);
+        e.config_mut().max_tokens = forced.len() + 4;
+        let time = [Message::user("Time?")];
+        let mut replies = Vec::new();
+        // (Through a conversation given whole, and through the session.)
+        for session in [false, true] {
+            e.reset();
+            e.config_mut().max_tokens = forced.len() + 4;
+            e.set_token_hook(Some(Box::new(Forced(forced.clone()))));
+            let r = match session {
+                false => e.chat(&time, &mut quiet).unwrap(),
+                true => e.send("Time?", &mut quiet).unwrap(),
+            };
+            assert_eq!((r.thinking.as_str(), r.text.as_str()), (" Which zone? ", "\n\nLet me check.\n"), "session {session}");
+            assert_eq!(r.tool_calls.len(), 2);
+            assert_eq!(r.tool_calls[0].name, "get_time");
+            assert_eq!(r.tool_calls[0].arguments["tz"], "UTC");
+            assert_eq!(r.tool_calls[0].arguments["n"], 3);
+            // The next prompt: the reply as the template writes a past one (its reasoning and its
+            // text trimmed, the calls in the template's layout), the results in a `tool` turn.
+            let answer = enc(&e, "Noon.</think>It is noon.");
+            e.config_mut().max_tokens = answer.len();
+            e.set_token_hook(Some(Box::new(Forced(answer))));
+            let results = [ToolResult::new("get_time", "12:00"), ToolResult::new("get_time", "12:01")];
+            let r2 = match session {
+                false => {
+                    let mut all = time.to_vec();
+                    let mut m = Message::assistant(r.text.clone()).with_tool_calls(r.tool_calls.clone());
+                    m.reasoning = Some(r.thinking.clone());
+                    all.push(m);
+                    all.extend(results.iter().map(|t| Message::tool(t.name.clone(), t.content.clone())));
+                    e.chat(&all, &mut quiet).unwrap()
+                }
+                true => e.send_tool_results(&results, &mut quiet).unwrap(),
+            };
+            assert_eq!((r2.thinking.as_str(), r2.text.as_str()), ("Noon.", "It is noon."), "session {session}");
+            let prompt = text(&e, &e.session_tokens()[..e.session_tokens().len() - r2.tokens.len()]);
+            let want = format!(
+                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\nTime?<|im_end|>\n<|im_start|>assistant\n<think>Which zone?</think>Let me check.\n{call}\n{call}\n<|im_end|>\n<|im_start|>tool\n<tool_response>\n12:00\n</tool_response>\n<tool_response>\n12:01\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<think>",
+                crate::tools::nemotron::tools_block(std::slice::from_ref(&tool))
+            );
+            assert_eq!(prompt, want, "session {session}");
+            replies.push((r.tokens, r2.tokens));
+        }
+        assert_eq!(replies[0], replies[1]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Qwen3.5 (dense and MoE, plain and with MTP): a next turn whose past reply is rendered
@@ -10184,6 +10303,7 @@ mod tests {
             "kimi" => crate::kimi::tiny::write_engine_model(dir),
             "raon" => crate::raon::tiny::write_engine_model(dir),
             "nemotron" => crate::nemotron::tests::write_engine_model(dir),
+            "nemotron-cascade3" => crate::nemotron::tests::write_engine_model_cascade3(dir),
             "mistral5" | "mistral5-mtp" => drop(crate::mistral5::tiny::write_engine_model(dir).unwrap()),
             "glimmer" => crate::glimmer::tiny::write_engine_model(dir).unwrap(),
             "mistral" => drop(crate::mistral4::tiny::write_tiny(dir, serde_json::json!({})).unwrap()),
