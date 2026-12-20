@@ -7525,6 +7525,7 @@ mod tests {
                 let r2 = e.chat(&convo, &mut quiet).unwrap();
                 let unknown = [Message::user("Hello!"), Message::assistant("Hi."), Message::user("And tomorrow?")];
                 let new = e.render(&unknown).unwrap().0;
+                drop(e);
                 std::fs::remove_dir_all(&cache).ok();
                 (text, r2.stats.cached_tokens, steps(&r2), new)
             };

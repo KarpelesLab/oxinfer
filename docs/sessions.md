@@ -497,6 +497,11 @@ the local one of the machine that renders, so two machines in two time zones may
 for one time; `POST /v1/messages/count_tokens` counts the prompt with today's date; and each new conversation has the date of its day, so the
 stored prefix that conversations share (the system part) is computed once more on each new day.
 
+On the tiny checkpoints of the tests (CPU), the second turn of a conversation two days after
+the first reused what it reuses a second after it: 737 of the prompt's 781 tokens for Glimmer
+under a system message (0 of 781 before the change) and 915 of 959 under the default system
+prompt; 273 of 405 and 458 of 590 for Llama 3 (not measured before the change).
+
 `EngineOptions::prompt_clock` (`ServerOptions::prompt_clock`) gives an engine or a server a
 clock of its own for new conversations (`oxinfer::clock::PromptClock`): the tests' change of
 day. Tests on tiny checkpoints on the CPU, each comparing a second turn two days later with the
