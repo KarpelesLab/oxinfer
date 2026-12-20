@@ -623,6 +623,24 @@ past 65,536:
   block and token. At 131,072 tokens the attention blocks take 8.9 ms a token of a prompt
   (6.6 at 65,536, 6.4 at 49,152, 4.5 at 16,384), the routed experts 3.6 and the recurrent
   blocks 1.4.
+- **Scoring two heads together on the CPU** lets both read the same 128 values of a
+  key. Each dot product keeps its eight partial sums in the same order. To break ties at
+  the cutoff, the selector counts equal scores in the top 2048 after partitioning. The
+  final scan still takes tied positions in their original order.
+
+  On a DGX Spark with 20 CPU threads, the table gives milliseconds for scoring and
+  selecting 2048 positions per query for 512 consecutive queries. These are medians
+  of five runs with generated inputs in the `ci` profile. Both implementations chose
+  the same positions for every query.
+
+  | Heads | 16,384 positions, before → after | 65,536 | 131,072 |
+  |---|---:|---:|---:|
+  | 4 | 25.6 → 17.6 | 101.6 → 70.1 | 206.8 → 136.6 |
+  | 8 | 49.1 → 34.0 | 198.6 → 132.5 | 391.1 → 256.4 |
+
+  A single query had smaller gains. At 131,072 positions the median of 31 runs went
+  from 0.83 to 0.84 ms for four heads and from 1.14 to 0.88 ms for eight. The
+  measurements cover only the indexer.
 - **The scores on the device were tried and are not the default.** A CUDA kernel computes
   the indexers' scores with the host's bits (`Backend::index_scores`: the eight partial
   sums of `kernels::dot` in the same order, products and sums not fused; four scores of

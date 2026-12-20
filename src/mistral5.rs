@@ -1912,9 +1912,10 @@ fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
         b ^ ((((b >> 31) as u32) >> 1) as i32)
     };
     let mut keys: Vec<i32> = scores.iter().map(|&x| key(x)).collect();
-    let thr = *keys.select_nth_unstable_by(k - 1, |a, b| b.cmp(a)).1;
-    let above = scores.iter().filter(|&&x| key(x) > thr).count();
-    let mut ties = k - above;
+    // All scores strictly above the threshold are in the first k - 1 entries.
+    // Count the ties there and the pivot itself, then take that many in position order.
+    let (first, &mut thr, _) = keys.select_nth_unstable_by(k - 1, |a, b| b.cmp(a));
+    let mut ties = 1 + first.iter().filter(|&&x| x == thr).count();
     let mut out = Vec::with_capacity(k);
     for (i, &x) in scores.iter().enumerate() {
         let kx = key(x);
@@ -1926,6 +1927,32 @@ fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Score a block of 128-wide keys against two heads at a time. Both products use the
+/// same key loads and keep the eight independent sums and reduction order of [`dot`].
+/// Add each head's contribution in order, including across pairs.
+fn index_pairs(scores: &mut [f32], keys: &[f32], q: &[f32], w: &[f32]) {
+    debug_assert_eq!(keys.len(), scores.len() * 128);
+    debug_assert_eq!(q.len(), w.len() * 128);
+    debug_assert!(w.len().is_multiple_of(2));
+    let queries = q.as_chunks::<128>().0;
+    let keys = keys.as_chunks::<128>().0;
+    for (pair, weights) in queries.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {
+        for (score, key) in scores.iter_mut().zip(keys) {
+            let mut acc = [[0f32; 8]; 2];
+            for i in 0..16 {
+                for h in 0..2 {
+                    for j in 0..8 {
+                        acc[h][j] += pair[h][i * 8 + j] * key[i * 8 + j];
+                    }
+                }
+            }
+            for h in 0..2 {
+                *score += weights[h] * acc[h].iter().sum::<f32>().max(0.0);
+            }
+        }
+    }
 }
 
 /// [`index_select`] on the host's cores.
@@ -1946,6 +1973,15 @@ fn index_select_host(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, co
             for (j, s) in ss.iter_mut().enumerate() {
                 let (r, e) = (r0 + j, b1.min(lo + s.len()));
                 if e <= b0 {
+                    continue;
+                }
+                if d == 128 && ni.is_multiple_of(2) {
+                    index_pairs(
+                        &mut s[b0 - lo..e - lo],
+                        &keys[b0 * d..e * d],
+                        &q[r * ni * d..(r + 1) * ni * d],
+                        &w[r * ni..(r + 1) * ni],
+                    );
                     continue;
                 }
                 for hh in 0..ni {
@@ -4553,6 +4589,34 @@ pub(crate) mod tests {
                     }
                 }
                 assert_eq!(got[r], crate::mistral4::top_positions(&s, topk), "row {r} of {n}, {c} positions");
+            }
+        }
+    }
+
+    /// The 128-wide path must match every score before the top positions are picked.
+    #[test]
+    fn paired_index_scores_match_each_head_in_order() {
+        let mut seed = 113u64;
+        let mut values = |n| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let keys = values(129 * 128);
+        for ni in [2, 4, 8] {
+            let q = values(ni * 128);
+            let w = values(ni);
+            let mut got = vec![0.; 129];
+            index_pairs(&mut got, &keys, &q, &w);
+            for (i, key) in keys.chunks_exact(128).enumerate() {
+                let mut want = 0f32;
+                for (query, weight) in q.chunks_exact(128).zip(&w) {
+                    want += weight * dot(query, key).max(0.);
+                }
+                assert_eq!(got[i].to_bits(), want.to_bits(), "{ni} heads, position {i}");
             }
         }
     }
