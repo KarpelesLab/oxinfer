@@ -688,6 +688,18 @@ const NAMES: [Names; 4] = [
     },
 ];
 
+/// Whether a device that keeps its copy of a model's weights (`device_bytes`) in the host's
+/// own memory has room for it: of the `available` bytes the system can give without swapping
+/// (the mapped checkpoint's pages count: they are given back), an eighth of the machine's
+/// `total` must remain after the copy. Measured on a DGX Spark (131 GB) with Nemotron 3.5
+/// Transcribe in bf16, its transposed experts the host's own memory: the device's 62 GB were
+/// admitted weight by weight by the 2 GB reserve of every upload, the load took 263 s where
+/// the CPU's takes 89, the process reached 118.7 GB and the machine's 15 GB of swap were
+/// full with 1 GB free.
+pub fn unified_room(device_bytes: u64, available: u64, total: u64) -> bool {
+    available.checked_sub(device_bytes).is_some_and(|rest| rest >= total / 8)
+}
+
 /// The int8 planes a model's decode kernels round activations to
 /// ([`crate::quant::ActPlanes`]: the CPU's kernels over quantized matrices, q8, q4 and GGUF
 /// blocks, and a device's int8 matvecs, [`crate::gpu::decode::Graph::act_planes`]), and those
@@ -740,6 +752,12 @@ pub struct NemotronModel<'a> {
     /// The int8 planes the decode kernels round activations to, and those of the output
     /// head's input: [`default_act_planes`] at load.
     pub act_planes: (crate::quant::ActPlanes, usize),
+    /// Every pass on the CPU whatever device is active: set at load on a device that shares
+    /// the host's memory when its copy of the weights does not fit beside the host's
+    /// ([`unified_room`]). NeMo's speech LM export in bf16 is the case: its experts are
+    /// transposed into the host's own memory (63 GB of the machine taken after the load), and a
+    /// DGX Spark's 131 GB do not hold 62 GB more of them for the device.
+    pub host_only: bool,
     /// The GPU decode plan (`crate::gpu::decode`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
 }
@@ -1047,7 +1065,7 @@ impl<'a> NemotronModel<'a> {
         for l in 0..cfg.blocks.len() {
             layers.push(ld.layer(names, l).with_context(|| format!("layer {l}"))?);
         }
-        Ok(Self {
+        let mut model = Self {
             cfg,
             quant,
             embed,
@@ -1057,8 +1075,62 @@ impl<'a> NemotronModel<'a> {
             final_norm,
             layers,
             act_planes: default_act_planes(),
+            host_only: false,
             gpu_plans: Default::default(),
-        })
+        };
+        model.host_only = model.device_lacks_room();
+        Ok(model)
+    }
+
+    /// Bytes of the model's matrices as loaded: about what a device's copy of them takes.
+    pub fn weight_bytes(&self) -> usize {
+        let mut n = self.lm_head.bytes();
+        let all = |ws: &[Lin]| ws.iter().map(Lin::bytes).sum::<usize>();
+        let mlp = |m: &Mlp| m.up.bytes() + m.down.bytes();
+        for l in &self.layers {
+            n += match &l.mixer {
+                Mixer::Mamba(m) => m.in_proj.bytes() + m.out_proj.bytes(),
+                Mixer::Attn(a) => a.q.bytes() + a.k.bytes() + a.v.bytes() + a.o.bytes(),
+                Mixer::Moe(m) => mlp(&m.shared) + all(&m.up) + all(&m.down),
+                Mixer::Mlp(m) => mlp(m),
+            };
+        }
+        n
+    }
+
+    /// Whether the active device is one that keeps its copy of the weights in the host's own
+    /// memory ([`crate::gpu::Backend::prefers_mapped_weights`]: a unified-memory CUDA device)
+    /// and that copy does not fit beside what the host holds now ([`unified_room`]); the model
+    /// then computes on the CPU, and says so once. `OXINFER_NEMOTRON_DEVICE_ROOM=0` skips the
+    /// question (the device is taken whatever the memory).
+    fn device_lacks_room(&self) -> bool {
+        if std::env::var("OXINFER_NEMOTRON_DEVICE_ROOM").is_ok_and(|v| v == "0") {
+            return false;
+        }
+        let Some(be) = crate::gpu::active().filter(|b| b.prefers_mapped_weights()) else {
+            return false;
+        };
+        let (Some(available), Some(total)) = (crate::platform::available_memory(), crate::platform::total_memory()) else {
+            return false;
+        };
+        let bytes = self.weight_bytes() as u64;
+        if unified_room(bytes, available, total) {
+            return false;
+        }
+        eprintln!(
+            "[device: cpu for this model: the {}'s copy of its weights ({:.1} GB) would leave the machine {:.1} GB of its {:.0} GB ({:.1} GB are available beside what the host holds{})]",
+            be.name(),
+            bytes as f64 / 1e9,
+            (available as f64 - bytes as f64) / 1e9,
+            total as f64 / 1e9,
+            available as f64 / 1e9,
+            if self.quant == Quant::Bf16 {
+                "; --quant q8 or q4 takes less of both"
+            } else {
+                ""
+            },
+        );
+        true
     }
 
     pub fn new_session(&self) -> NemotronSession {
@@ -1116,6 +1188,7 @@ impl<'a> NemotronModel<'a> {
 
     /// LM-head logits `[t, vocab]` for final-normed hidden states `[t, hidden]`.
     pub fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let c = &self.cfg;
         let _timer = prof::start(Cat::Head);
         let _planes = self.head_planes();
@@ -1169,6 +1242,7 @@ impl<'a> NemotronModel<'a> {
     /// The logits of the rows of [`Self::load_head_rows`] after running `tokens` (all of them
     /// when none were set).
     pub fn forward_rows(&self, sess: &mut NemotronSession, tokens: &[u32]) -> Vec<f32> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let Some((rows, head)) = &self.head_rows else {
             return self.forward(sess, tokens);
         };
@@ -1197,6 +1271,7 @@ impl<'a> NemotronModel<'a> {
 
     /// Runs `tokens` and returns the logits after the last one.
     pub fn forward(&self, sess: &mut NemotronSession, tokens: &[u32]) -> Vec<f32> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         if let [tok] = tokens
             && let Some((_, Some(logits))) = self.gpu_step(sess, *tok, true)
         {
@@ -1230,6 +1305,7 @@ impl<'a> NemotronModel<'a> {
         layers: &[usize],
         feats: &mut Vec<f32>,
     ) -> Vec<f32> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         if layers.is_empty()
             && let Some(hs) = self.gpu_prefill(sess, tokens, mm)
         {
@@ -2076,6 +2152,7 @@ impl NemotronModel<'_> {
         want_logits: bool,
         rows: bool,
     ) -> Option<Vec<f32>> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let b = sessions.len();
         if b < 2 || toks.len() != b || !sessions.iter().all(|s| self.gpu_ok(s.borrow())) {
             return None;
@@ -2190,6 +2267,7 @@ impl NemotronModel<'_> {
     /// returning other values, an image came out as another image and nothing said so.
     /// `path`: the checkpoint, for the room its steps need on the device.
     pub fn check_at_load(&self, tok: &crate::tokenizer::Tokenizer, path: &Path) -> bool {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let kept = crate::devcheck::at_load(&path.display().to_string(), || {
             let mut ids = tok.encode(crate::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
             if let Some(bos) = tok.token_to_id("<s>") {
@@ -2210,6 +2288,7 @@ impl NemotronModel<'_> {
     /// once for up to 7 (bf16) or 15 (quantized) of them (`host_step_batch`); one after the
     /// other where neither takes them.
     pub fn forward_batch(&self, sess: &mut [&mut NemotronSession], tokens: &[u32]) -> Vec<Vec<f32>> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let b = sess.len();
         assert!(b > 0 && tokens.len() == b, "one token per session");
         let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
@@ -2253,6 +2332,7 @@ impl NemotronModel<'_> {
 
     /// Whether [`Self::forward_rows_batch`] can take `n` sessions (a GPU plan for them builds).
     pub fn can_batch(&self, n: usize) -> bool {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         n > 1
             && crate::gpu::decode_enabled()
             && crate::gpu::active().is_some()
@@ -2264,6 +2344,7 @@ impl NemotronModel<'_> {
     /// [`Self::load_head_rows`] (all of them when none were set). None (nothing changed) when the
     /// batch cannot run on the GPU.
     pub fn forward_rows_batch(&self, sessions: &mut [NemotronSession], toks: &[u32]) -> Option<Vec<Vec<f32>>> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let b = sessions.len();
         let all = self.gpu_step_batch(sessions, toks, true, true)?;
         let n = all.len() / b;
@@ -2281,6 +2362,7 @@ impl NemotronModel<'_> {
     /// wanted, the logits. None (nothing changed) when GPU decoding is off or unavailable.
     /// `OXINFER_GPU_DECODE_CHECK=1` compares each step's logits with the CPU's.
     pub fn gpu_step(&self, sess: &mut NemotronSession, tok: u32, want_logits: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         self.gpu_step_with(sess, tok, want_logits, false)
     }
 
@@ -2402,6 +2484,7 @@ impl crate::generate::TextLm for NemotronModel<'_> {
     }
     /// GPU-sized chunks (1024 and up) take the prefill plan's size (as `QwenModel::prefill_chunk`).
     fn prefill_chunk(&self, chunk: usize) -> usize {
+        let _host = crate::gpu::cpu_scope(self.host_only);
         let plan = chunk >= 1024
             && crate::gpu::decode_enabled()
             && crate::gpu::active().is_some()
@@ -2648,6 +2731,29 @@ pub(crate) mod tests {
             .insert("lattice.pad.orig_ne0.blk.0.ssm_in.weight".into(), crate::gguf::Value::U(32));
         let e = gguf_config(&h).unwrap_err().to_string();
         assert!(e.contains("ShimQuant") && e.contains("not supported"), "{e}");
+    }
+
+    /// A device that shares the host's memory takes a model when its copy leaves an eighth
+    /// of the machine: on a DGX Spark, Cascade 3 in bf16 from its mapped files and Transcribe
+    /// as q8, not Transcribe in bf16 beside its transposed experts.
+    #[test]
+    fn a_unified_device_takes_a_model_its_copy_leaves_room_for() {
+        const GB: u64 = 1_000_000_000;
+        let total = 131 * GB;
+        assert!(unified_room(61 * GB, 117 * GB, total), "Cascade 3, bf16, mapped");
+        assert!(unified_room(35 * GB, 88 * GB, total), "Transcribe, q8");
+        assert!(!unified_room(62 * GB, 67 * GB, total), "Transcribe, bf16");
+        // (The remainder, not the sum, is what counts; and no overflow at the ends.)
+        assert!(unified_room(0, total / 8, total) && !unified_room(1, total / 8, total));
+        assert!(!unified_room(u64::MAX, u64::MAX, total));
+        // (No device active in these tests: a load asks nothing.)
+        let dir = crate::testdir::path("nemotron-room");
+        let cfg = tiny(&dir, 0);
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let m = NemotronModel::load(cfg, &files, Quant::Bf16).unwrap();
+        assert!(!m.host_only && m.weight_bytes() > m.streamed_bytes());
+        drop(m);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The decode kernels' rounding of activations: over quantized matrices (q8, q4, GGUF

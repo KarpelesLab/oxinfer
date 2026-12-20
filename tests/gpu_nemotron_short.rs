@@ -263,6 +263,38 @@ fn a_nemotron_reply_does_not_depend_on_what_its_session_held() {
             );
         }
     }
+    // A model kept off the device (`host_only`: on a device that shares the host's memory,
+    // when its copy of the weights does not fit beside the host's) computes every pass on the
+    // CPU: with the device returning other values, a prompt of 40 tokens, the steps after it
+    // and two conversations at once have the CPU's bits, and no plan is built for it.
+    {
+        use oxinfer::nemotron::{NemotronConfig, NemotronModel};
+        let files = oxinfer::safetensors::ModelFiles::open(&dir, true).unwrap();
+        for q in [oxinfer::model::Quant::Bf16, oxinfer::model::Quant::Q8] {
+            let mut m = NemotronModel::load(NemotronConfig::load(&dir).unwrap(), &files, q).unwrap();
+            assert!(!m.host_only, "the tiny model does not fit beside itself");
+            let prompt: Vec<u32> = (0..40u32).map(|j| (j * 97 + 31) % 256).collect();
+            let run = |m: &NemotronModel| {
+                let mut s = m.new_session();
+                let mut out = m.forward_hidden(&mut s, &prompt);
+                out.extend(m.forward(&mut s, &[7]));
+                out.extend(m.forward(&mut s, &[9]));
+                let mut t = s.clone();
+                for row in m.forward_batch(&mut [&mut s, &mut t], &[11, 12]) {
+                    out.extend(row);
+                }
+                bits(&out)
+            };
+            let cpu = oxinfer::gpu::on_cpu(|| run(&m));
+            m.host_only = true;
+            oxinfer::gpu::inject_wrong(true);
+            let held = run(&m);
+            let batch = m.can_batch(2);
+            oxinfer::gpu::inject_wrong(false);
+            assert!(held == cpu, "{q:?}: a model kept off the device does not have the CPU's bits");
+            assert!(!batch, "{q:?}: a model kept off the device builds a plan for two conversations");
+        }
+    }
     // The pipelines that hold the model themselves (the image model, the speech model)
     // compare the device with the CPU at their load too (`NemotronModel::check_at_load`), and
     // a device returning other values goes out of use. (Last: it is out for the process.)
