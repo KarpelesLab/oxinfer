@@ -61,6 +61,7 @@ mod openai;
 mod peer;
 mod registry;
 mod sign;
+mod socket;
 mod speech;
 mod status;
 mod systemone;

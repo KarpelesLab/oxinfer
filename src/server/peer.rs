@@ -121,7 +121,7 @@ impl Wire {
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Wire::Plain(s) => s.read(buf),
+            Wire::Plain(s) => super::socket::read(s, buf),
             Wire::Https(s) => s.read(buf),
             Wire::Tls(l) => l.read(buf),
         }
@@ -3674,7 +3674,7 @@ mod tests {
         s.set_read_timeout(Some(LOOK)).unwrap();
         let cut = Cut::of(&s).unwrap();
         let mut w = Watched {
-            wire: s,
+            wire: Wire::Plain(s),
             ended: Some(cut.ended()),
             limit: Some(LOOK * 3),
         };

@@ -144,7 +144,7 @@ impl Link {
         // not read as the start of a record of a few kilobytes that never come.
         tcp.set_read_timeout(Some(HANDSHAKE))?;
         let mut first = [0u8; 1];
-        if matches!(tcp.peek(&mut first), Ok(1) if first[0] != 0x16) {
+        if tcp.peek(&mut first)? == 1 && first[0] != 0x16 {
             return Err(other("not a TLS handshake (a plain request to the cluster port)"));
         }
         let conn = Connection::server(&id.server).map_err(|e| other(format!("TLS: {e}")))?;
@@ -186,7 +186,7 @@ impl Read for Link {
             if self.conn.received_close_notify() {
                 return Ok(0);
             }
-            let n = (&self.tcp).read(&mut self.wire_in)?;
+            let n = super::super::socket::read(&self.tcp, &mut self.wire_in)?;
             if n == 0 {
                 return Ok(0);
             }

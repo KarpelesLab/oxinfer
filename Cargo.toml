@@ -148,7 +148,7 @@ web = ["dep:getrandom"]
 capi = []
 # The OpenAI-compatible server (`oxinfer serve`, `oxinfer::server`): request handling for every
 # model kind, and an HTTP(S) listener through httpsd (not on wasm).
-server = ["dep:httpsd", "dep:purecrypto", "purecrypto/kdf", "purecrypto/tls", "purecrypto/embedded-roots", "dep:libc"]
+server = ["dep:httpsd", "dep:purecrypto", "purecrypto/kdf", "purecrypto/tls", "purecrypto/embedded-roots", "dep:libc", "dep:windows-sys"]
 # Experimental, off by default and not in the release binaries: inference over fully homomorphic
 # encryption (docs/fhe.md). The `fhe` module (CKKS, the encrypted circuits, the prototype models);
 # with `server`, the `/v1/fhe` endpoints behind `oxinfer serve --fhe` and the `oxinfer fhe` client.
@@ -215,6 +215,10 @@ getrandom = { version = "0.3", default-features = false, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 httpsd = { version = "0.2.1", default-features = false, features = ["rt-threadpool", "tls"], optional = true }
 memmap2 = "0.9.11"
+
+# WSAPoll lets the HTTP and cluster readers check for cancellation without timing out a recv.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Networking_WinSock"] }
 
 # getrlimit / setrlimit: the server raises its own limit of open descriptors (src/server/fdlimit.rs).
 # Already in the tree through memmap2; the static Linux build (fullrust, not `unix`) has none.

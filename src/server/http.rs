@@ -167,7 +167,7 @@ pub(crate) fn client_left() -> bool {
         if stream.set_read_timeout(Some(STREAM_READ_PROBE)).is_err() {
             return false;
         }
-        let peeked = stream.peek(&mut [0u8; 1]);
+        let peeked = super::socket::receive(stream, || stream.peek(&mut [0u8; 1]));
         let _ = stream.set_read_timeout(before);
         match peeked {
             Ok(n) => n == 0,
@@ -551,7 +551,7 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
 /// a worker ([`Shared::busy`]) it is not waited on beyond `grace`: 0 comes back, as when the
 /// client closes, and the connection ends. A client that kept it open for its next request
 /// opens another, as it does when a server closes an idle connection, and takes its turn.
-fn read_idle(mut stream: &TcpStream, shared: &Shared, buf: &mut [u8], idle: Duration, grace: Duration) -> std::io::Result<usize> {
+fn read_idle(stream: &TcpStream, shared: &Shared, buf: &mut [u8], idle: Duration, grace: Duration) -> std::io::Result<usize> {
     let began = Instant::now();
     let r = loop {
         let left = idle.saturating_sub(began.elapsed());
@@ -559,7 +559,7 @@ fn read_idle(mut stream: &TcpStream, shared: &Shared, buf: &mut [u8], idle: Dura
             break Err(ErrorKind::TimedOut.into());
         }
         stream.set_read_timeout(Some(left.min(BUSY_POLL)))?;
-        match stream.read(buf) {
+        match super::socket::read(stream, buf) {
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
                 if shared.busy() && began.elapsed() >= grace {
                     break Ok(0);
@@ -640,7 +640,7 @@ impl Wake {
 /// for long ([`read_idle`]).
 fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: Duration, shared: &Shared) -> std::io::Result<()> {
     // (Shared from here on: a handler, which runs on this thread, may look at it.)
-    let mut stream: &TcpStream = stream;
+    let stream: &TcpStream = stream;
     let _serving = Serving::of(stream);
     session.set_addrs(stream.peer_addr().ok(), stream.local_addr().ok());
     let wake = Arc::new(Wake::default());
@@ -694,7 +694,7 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
                     probing = true;
                 }
                 probed = Instant::now();
-                match stream.read(&mut buf) {
+                match super::socket::read(stream, &mut buf) {
                     // The client is gone: the stream is dropped, and its producer sees it.
                     Ok(0) => break,
                     Ok(n) => {

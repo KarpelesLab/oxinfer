@@ -342,7 +342,7 @@ impl Read for Https {
             if self.conn.received_close_notify() {
                 return Ok(0);
             }
-            let n = (&self.tcp).read(&mut self.wire_in)?;
+            let n = super::socket::read(&self.tcp, &mut self.wire_in)?;
             if n == 0 {
                 return Ok(0);
             }

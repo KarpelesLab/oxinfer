@@ -2676,14 +2676,13 @@ What the front does:
   at another address. A write that blocks still has its timeout only (30 s, or 1800 s
   by default on a split).
 
-  On the reads that time out: Microsoft's documentation says that a receive that times out
-  leaves a socket in an indeterminate state and may lose data that arrives at that moment.
-  Nothing this server does can lose data by itself (a read that times out returned
-  nothing, and the next one reads into the same buffer; the TLS links keep what they had of
-  a record), and the HTTP listener has relied on such reads since before this (every 100 ms
-  on an idle connection, 1 ms every 50 ms under a stream). Whether Windows itself drops
-  bytes then was not measured: no Windows machine ran these tests. The look at a client's
-  connection is a peek, which takes nothing whatever the system does.
+  On Windows, Winsock documents a connection as indeterminate after a receive times
+  out. Where a wait can expire and the connection stay open, the server waits for
+  readability with `WSAPoll` before it calls `recv`. This includes the HTTP listener's
+  idle and streaming reads, the peek for a client that left, static peers and member links.
+  A poll that times out takes no data. If a receive itself times out after the poll,
+  the connection ends. TLS checks readiness only when it needs more bytes from TCP,
+  so a reader can still take the rest of a buffered record immediately.
 
   The peer's errors come back as
   the peer worded them. The connection to the peer is kept for 2 s after a response and reused
