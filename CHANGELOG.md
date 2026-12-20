@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.45](https://github.com/KarpelesLab/oxinfer/compare/v0.0.44...v0.0.45) - 2026-12-20
+
+### Added
+
+- *(nemotron)* requests at once read the weights once on the CPU too
+- *(nemotron)* requests at once share a device step, on CUDA too
+- *(advisor)* Cascade 3 in the catalog, Nemotron-H as decoding on CUDA
+- *(cuda)* Nemotron-H decodes on CUDA plans
+- *(chat)* Nemotron-H conversations are rendered as each release's template
+
+### Fixed
+
+- *(mistral5)* stop prelocking experts when memory gets tight
+- *(server)* poll before retryable TCP reads on Windows
+- *(cluster)* stop waiting for a missing split worker at load
+- *(split)* release the listener when its worker is dropped
+- *(server)* count prompt tokens with the saved conversation date
+- *(engine)* report CPU for Nemotron-H kept off the GPU
+- *(nemotron)* a unified-memory device takes the model only if it fits
+- *(nemotron)* decode steps round activations in three planes, not one
+- *(cuda)* staged matvecs read a Q8_0 row that ends inside a superblock
+- *(nemotron)* the image and speech models' loads check the device
+- *(advisor)* Nemotron-H's --quant q4 reads 2.85 GB a token, not 1.81
+- *(server)* no empty text block after a /v1/messages thinking block
+- *(nemotron)* a copy saved with --quant q4 keeps its table in q8
+- *(nemotron)* --quant q4 keeps the matrices every token reads in q8
+- *(cli)* --raw on Nemotron-H starts with <s> too
+- *(nemotron)* a raw completion starts with <s>, as the tokenizer has it
+- *(nemotron)* a checkpoint saved with --save-quantized loads
+- *(nemotron)* a split GGUF's later blocks are read as what they are
+- *(nemotron)* GGUF shapes written with four sizes load
+- *(chat)* a conversation keeps the date of its first turn
+- *(chat)* a prompt's date is one clock, pinned where tests run
+- *(cluster)* a request back from a peer is not shown as still there
+- *(cluster)* a client that leaves ends its request sent on to a peer
+- *(server)* a kept connection does not hold a server that stops
+- *(cluster)* the cluster's waiting reads end where no read wakes
+- *(cluster)* a cancel frees a forwarded request where no read wakes
+- *(test)* every wait of the cluster tests has a deadline
+
+### Other
+
+- *(glimmer)* time batched steps and draft verification on M3
+- *(minicpm)* check CUDA q8 and q4 prefill on released weights
+- *(qwen4)* separate CPU kernel gains from full decoder timings
+- *(cuda)* check model unload by allocation ID
+- *(qwen4)* measure routed experts on the Threadripper
+- *(mistral5)* compare the updated indexers on a second Spark
+- *(mistral5)* measure CUDA index selection on a DGX Spark
+- *(glimmer)* record batched Metal timings on two full-width layers
+- *(test)* use fixed-width slices for the indexer reference
+- *(metal)* keep exact NVFP4 codes in half on M3
+- *(metal)* benchmark NVFP4 multi-token matvecs
+- *(cpu)* multiply Q4_K and Q5_K rows with AVX-512 VNNI
+- *(cuda)* show the scaled limit for Mistral 5 GGUF steps
+- *(mistral5)* time long-context index selection on CPU and CUDA
+- *(cuda)* spread Mistral 5 index keys over all shared banks
+- *(mistral5)* score two indexer heads per key on the CPU
+- *(nemotron)* Transcribe and the Q4_K_M GGUF on CUDA, the prompt plan
+- *(cuda)* --quant q8 / q4 routed experts run on the prefill plan
+- *(nemotron)* the decode kernels' rounding, the image model on CUDA
+- *(nemotron)* the planes' doc comment links the graph's field
+- *(nemotron)* Cascade 3, the CUDA plans and requests at once
+- *(nemotron)* up to 15 quantized sessions a pass on the CPU
+- *(advisor)* Cascade 3 calls tools with thinking on
+- *(nemotron)* replies after other requests, as q8 and q4 on the device
+- *(cli)* --keep-reasoning's help reads as one sentence again
+- *(test)* the fixture's chat config is built in one expression
+- *(nemotron)* Cascade 3's config, replies and requests on tiny models
+- *(sessions)* what a turn two days later reuses, measured
+- *(engine)* a reply that is not the expected one says what differs
+- *(threads)* Muse Glimmer's forms and a pool of four threads
+- *(test)* the servers a cluster test started are a struct
+
 ## [0.0.44](https://github.com/KarpelesLab/oxinfer/compare/v0.0.43...v0.0.44) - 2026-12-19
 
 ### Added
