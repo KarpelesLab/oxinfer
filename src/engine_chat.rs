@@ -1954,13 +1954,15 @@ mod nemotron_tests {
 
     /// A conversation of `tests/data/nemotron_chat.json` as a request renders it.
     fn rendered(fmt: &dyn ChatFormat, case: &serde_json::Value) -> String {
-        let mut c = ChatConfig::default();
-        c.system = SystemPrompt::None;
-        c.think = case["think"].as_bool().unwrap();
-        c.tools = serde_json::from_value(case["tools"].clone()).unwrap();
-        // (The templates' `truncate_history_thinking`, when the case sets it.)
-        c.keep_reasoning = case["keep"] == true;
-        c.drop_reasoning = case["keep"] == false;
+        let c = ChatConfig {
+            system: SystemPrompt::None,
+            think: case["think"].as_bool().unwrap(),
+            tools: serde_json::from_value(case["tools"].clone()).unwrap(),
+            // (The templates' `truncate_history_thinking`, when the case sets it.)
+            keep_reasoning: case["keep"] == true,
+            drop_reasoning: case["keep"] == false,
+            ..Default::default()
+        };
         let messages: Vec<Message> = case["messages"]
             .as_array()
             .unwrap()
