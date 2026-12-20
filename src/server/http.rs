@@ -131,6 +131,12 @@ struct Shared {
     /// hold the server: every later connection waits in the queue, unanswered and, each being
     /// a descriptor, until none is left.
     waiting: Arc<AtomicUsize>,
+    /// The server is stopping ([`Running::stop`], the idle shutdown): the requests under way
+    /// are answered, and a connection that is between two requests is closed as when others
+    /// wait for its worker. Otherwise a client that keeps its connection open (a browser, an
+    /// SDK's pool) held its worker, and the server that waits for its workers, for what was
+    /// left of [`IO_TIMEOUT`]: up to 30 s.
+    stopping: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -144,12 +150,14 @@ impl Shared {
             tls,
             cfg,
             waiting: Arc::default(),
+            stopping: Arc::default(),
         }
     }
 
-    /// Whether other connections wait for a worker.
+    /// Whether other connections wait for a worker, or the server is stopping: a connection
+    /// that asks nothing is not waited on.
     fn busy(&self) -> bool {
-        self.waiting.load(Ordering::Relaxed) > 0
+        self.waiting.load(Ordering::Relaxed) > 0 || self.stopping.load(Ordering::Relaxed)
     }
 }
 
@@ -197,8 +205,11 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
     let mut cfg = SessionConfig::new(Arc::new(move |req: &Request| handle(&handler_api, &handler_tls, req)));
     cfg.limits.max_body_bytes = o.listener_body();
     cfg.server_name = Some(format!("oxinfer/{}", env!("CARGO_PKG_VERSION")));
-    let shared = Arc::new(Shared::new(tls.clone(), cfg));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Shared {
+        stopping: shutdown.clone(),
+        ..Shared::new(tls.clone(), cfg)
+    });
     let workers = o.workers.max(2);
     // Accepted connections that wait for a worker: bounded, since each holds a descriptor.
     let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(queue_len(workers));

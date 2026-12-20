@@ -270,6 +270,36 @@ fn streams_and_large_bodies_over_tls() {
     }
 }
 
+/// A server that stops does not wait for a client that keeps its connection open between
+/// two requests: the connection is closed, as when others wait for its worker. (It was read
+/// for what was left of its 30 s without a request, and the server stopped after them.)
+#[test]
+fn a_kept_connection_does_not_hold_a_server_that_stops() {
+    let (_api, running) = server("");
+    let mut s = dial(running.addr()).unwrap();
+    // A request answered in full, on a connection the client keeps.
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            let len: usize = header(head, "content-length").unwrap().parse().unwrap();
+            if body.len() >= len {
+                break;
+            }
+        }
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0, "the connection closed before the answer was whole");
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let t0 = Instant::now();
+    running.stop().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(10), "stopped after {:?}", t0.elapsed());
+    // (Closed by the server: nothing more comes.)
+    assert_eq!(s.read(&mut [0u8; 1]).unwrap_or(0), 0);
+}
+
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
