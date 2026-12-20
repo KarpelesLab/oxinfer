@@ -601,7 +601,10 @@ estimated from the placement's figures ([Where a model goes](#where-a-model-goes
 Those times are compared in steps of 25%; within one step, as before: a member where the
 model is loaded and has a free session, then one that would load it, then one where it is
 loaded and the request would wait; a chat request goes to the member its **conversation**
-last ran on while that member has a session free, as with static peers below. So a model
+last ran on while that member has a session free, as with static peers below (the member the
+client talks to also says when the conversation started, `X-Oxinfer-Conversation-Time`, so that
+a member that takes it over writes the date of its first day in the prompt, as the first member
+did: [sessions.md](sessions.md#the-default-system-prompt)). So a model
 loaded on a slow member with a free session no longer takes a request that a much faster
 member, busy for a moment, answers sooner; and a request that would wait behind others goes
 to a member that loads the model only when that load is the sooner answer. (When the

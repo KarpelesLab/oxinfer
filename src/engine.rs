@@ -400,6 +400,11 @@ pub struct EngineOptions {
     /// Size cap of the prompt cache in GB (default [`crate::snapshot::DEFAULT_CAP_GB`]). Key
     /// `prompt_cache_gb`.
     pub prompt_cache_gb: Option<f64>,
+    /// The clock the engine dates its new conversations with (the date of the default system
+    /// prompt, and the one Llama 3's and Muse Glimmer's templates write): today
+    /// ([`crate::clock::today`]) by default. A conversation keeps the date of its first turn
+    /// ([`SystemPrompt::Default`]). No key.
+    pub prompt_clock: crate::clock::PromptClock,
     /// Shortest conversation (in tokens) the prompt cache stores (default 64). Key
     /// `prompt_cache_min_tokens`.
     pub prompt_cache_min_tokens: Option<usize>,
@@ -692,6 +697,7 @@ impl Default for EngineOptions {
             lookup_fixed: false,
             prompt_cache: crate::snapshot::automatic_dir(),
             prompt_cache_gb: None,
+            prompt_clock: Default::default(),
             prompt_cache_min_tokens: None,
             prompt_checkpoints: None,
             prompt_reuse_exact: None,
@@ -1264,9 +1270,10 @@ impl Default for SamplingParams {
 pub enum SystemPrompt {
     /// A short prompt with the local date, weekday and time zone
     /// ([`crate::tools::default_system_prompt`]); not the time of day. A conversation keeps the
-    /// text of its first turn: [`Engine::send`] renders it once, and [`Engine::chat`] renders a
-    /// conversation that continues one of its latest calls' (or of its forks') with that call's
-    /// text, past midnight too.
+    /// date of its first turn, as it does the date a chat template writes itself (Llama 3,
+    /// Muse Glimmer): [`Engine::send`] renders the first turn once, and [`Engine::chat`] renders
+    /// a conversation that continues one of its latest calls' (or of its forks', or, with a
+    /// prompt cache, of an earlier engine's) with that call's date, past midnight too.
     #[default]
     Default,
     None,
@@ -2663,12 +2670,12 @@ pub struct Engine {
     /// Whether the context holds a `latest_reminder` message the engine wrote (the configured
     /// one or a conversation's own): a turn appended to it brings none.
     reminded: bool,
-    /// The default system prompts of the latest [`Engine::chat`] conversations, of this engine
-    /// and its forks ([`Engine::fork`]), newest last.
-    default_systems: Arc<std::sync::Mutex<Vec<conversation::DefaultSystem>>>,
-    /// The wall clock of the default system prompt, in seconds since the Unix epoch.
-    #[cfg(test)]
-    pub(crate) clock_override: Option<i64>,
+    /// The dates of the latest conversations of this engine and its forks ([`Engine::fork`]).
+    dates: Arc<std::sync::Mutex<conversation::ConversationDates>>,
+    /// The clock new conversations are dated with ([`EngineOptions::prompt_clock`]).
+    pub(crate) clock: crate::clock::PromptClock,
+    /// [`Engine::set_conversation_time`].
+    conversation_time: Option<i64>,
     cancel: Arc<AtomicBool>,
     stats: Stats,
     /// Decision assets ([`Engine::decide`]).
@@ -3894,9 +3901,15 @@ impl Engine {
             session: Default::default(),
             thought: false,
             reminded: false,
-            default_systems: Default::default(),
-            #[cfg(test)]
-            clock_override: None,
+            dates: {
+                let mut dates = conversation::ConversationDates::default();
+                if let Some(pc) = &pcache {
+                    dates.open(pc.dir());
+                }
+                Arc::new(std::sync::Mutex::new(dates))
+            },
+            clock: opts.prompt_clock.clone(),
+            conversation_time: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
             decision,
@@ -3995,9 +4008,9 @@ impl Engine {
             session: Default::default(),
             thought: false,
             reminded: false,
-            default_systems: Default::default(),
-            #[cfg(test)]
-            clock_override: None,
+            dates: Default::default(),
+            clock: Default::default(),
+            conversation_time: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
             decision: None,
@@ -4697,6 +4710,7 @@ impl Engine {
         let mut ids = Vec::with_capacity(prompts.len());
         for p in prompts {
             let prompt = if chat {
+                let _date = self.dated_now();
                 self.fmt.first_turn_prompt(None, self.config.think, &[], &chat::Prompt::literal(p))
             } else {
                 chat::Prompt::template(p)
@@ -5091,6 +5105,7 @@ impl Engine {
     fn user_prompt(&self, content: &chat::Prompt) -> chat::Prompt {
         let (fmt, c) = (self.fmt, &self.config);
         if self.turns == 0 {
+            let _date = self.dated_now();
             let system = match &c.system {
                 SystemPrompt::Default => Some(self.fresh_default_system()),
                 SystemPrompt::None => None,
@@ -7261,7 +7276,7 @@ mod tests {
             let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
             assert_eq!(e.config().system, SystemPrompt::Default, "{name}");
             e.config_mut().max_tokens = 8;
-            e.clock_override = Some(noon);
+            e.clock = crate::clock::PromptClock::at(noon);
             let hi = [Message::user("Hi")];
             let first = e.render(&hi).unwrap().0;
             assert!(e.prompt_text("Hi").contains(&day(noon)), "{name}");
@@ -7271,7 +7286,7 @@ mod tests {
             assert_eq!(r1.stats.cached_tokens, 0, "{name}");
             let len1 = r1.stats.prompt_tokens;
             // A second later: the same prompt for a new conversation, and the cache for this one.
-            e.clock_override = Some(noon + 1);
+            e.clock.set(noon + 1);
             assert_eq!(e.render(&hi).unwrap().0, first, "{name}");
             convo.push(Message::assistant(r1.text.clone()));
             convo.push(Message::user("And tomorrow?"));
@@ -7283,7 +7298,7 @@ mod tests {
             );
             let len2 = r2.stats.cached_tokens + r2.stats.prompt_tokens;
             // The next day: the conversation keeps its first day's prompt, and its cache.
-            e.clock_override = Some(noon + 86400);
+            e.clock.set(noon + 86400);
             convo.push(Message::assistant(r2.text.clone()));
             convo.push(Message::user("And the day after?"));
             let kept = e.render(&convo).unwrap().0;
@@ -7301,12 +7316,17 @@ mod tests {
             // A new conversation, the same first message included: that day's date.
             let new = e.render(&convo[..1]).unwrap().0;
             assert!(new.contains(&day(noon + 86400)) && !new.contains(&day(noon)), "{name}: {new}");
-            e.chat(&convo[..1], &mut quiet).unwrap();
-            let new = e.render(&convo[..3]).unwrap().0;
+            // It opens as the first one did: that one is known by more than its first turn
+            // and keeps its date, and what goes on from the first turn alone has the date of
+            // the latest conversation that opened so.
+            let r = e.chat(&convo[..1], &mut quiet).unwrap();
+            assert_eq!(e.render(&convo).unwrap().0, kept, "{name}");
+            let other = [convo[0].clone(), Message::assistant(format!("{}!", r.text)), Message::user("Why?")];
+            let new = e.render(&other).unwrap().0;
             assert!(new.contains(&day(noon + 86400)) && !new.contains(&day(noon)), "{name}: {new}");
             // Another conversation past its first turn: not the one this engine holds.
             let other = [Message::user("Hello!"), Message::assistant("Hi."), Message::user("And tomorrow?")];
-            e.clock_override = Some(noon + 2 * 86400);
+            e.clock.set(noon + 2 * 86400);
             let text = e.render(&other).unwrap().0;
             assert!(text.contains(&day(noon + 2 * 86400)), "{name}: {text}");
             std::fs::remove_dir_all(&dir).ok();
@@ -7359,6 +7379,166 @@ mod tests {
                     steps_diff(&after[i].1, &before[i].1)
                 );
             }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Local noon of some day, in seconds since the Unix epoch: a second later is the same day.
+    fn a_noon() -> i64 {
+        let t = 1_800_000_000;
+        let (now, _, _, _) = crate::tools::local_at(t);
+        let secs = |r: std::ops::Range<usize>| now[r].parse::<i64>().unwrap();
+        t - (secs(11..13) * 3600 + secs(14..16) * 60 + secs(17..19)) + 12 * 3600
+    }
+
+    /// The date line Muse Glimmer's (`glimmer`) or Llama 3's (`llama`) template writes at `t`.
+    fn template_date(name: &str, t: i64) -> String {
+        let day = crate::tools::local_at(t).0[..10].to_string();
+        if name == "glimmer" {
+            return format!("Current date: {day}.");
+        }
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let month = MONTHS[day[5..7].parse::<usize>().unwrap() - 1];
+        format!("Today Date: {} {month} {}\n", &day[8..10], &day[..4])
+    }
+
+    /// A conversation keeps the date of its first turn where the chat template writes the
+    /// date itself (Muse Glimmer's, Llama 3's: under a system message too, and with the
+    /// default system prompt, which gives the date once more). Two days later its second turn
+    /// is rendered with the first day's date, reuses the cache as the same turn does on the
+    /// same day and gives that turn's reply, bit for bit; a fork of the engine (another
+    /// session of a server's model) renders it so too. A new conversation on the later day
+    /// has the later date, one that opens as the first one did included, and the first one
+    /// then still has its own. ([`Engine::send`], which renders Glimmer's conversation again
+    /// at each turn, keeps the date the same way.)
+    #[test]
+    fn a_conversation_keeps_the_date_its_template_wrote() {
+        let noon = a_noon();
+        let later = noon + 2 * 86400;
+        for name in ["glimmer", "llama"] {
+            let dir = crate::testdir::path(&format!("kept-date-{name}"));
+            write_reuse_model(name, &dir);
+            let (first, second) = (template_date(name, noon), template_date(name, later));
+            assert_ne!(first, second);
+            for system in [true, false] {
+                let what = format!("{name}, {}", if system { "a system message" } else { "the default system prompt" });
+                let open = |text: &str| {
+                    let mut ms = vec![Message::user(text)];
+                    if system {
+                        ms.insert(0, Message::system("You answer briefly."));
+                    }
+                    ms
+                };
+                let load = || {
+                    let mut o = cpu_options();
+                    o.prompt_clock = crate::clock::PromptClock::at(noon);
+                    let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                    e.config_mut().max_tokens = 6;
+                    e.config_mut().logprobs = Some(8);
+                    e
+                };
+                // The second turn `after` seconds after the first: the prompt, what of it
+                // was in the cache, the reply's steps, and the engine.
+                let two_turns = |after: i64| {
+                    let mut e = load();
+                    let mut convo = open("Name a famous library.");
+                    let r1 = e.chat(&convo, &mut quiet).unwrap();
+                    assert_eq!(r1.stats.cached_tokens, 0, "{what}");
+                    e.clock.set(noon + after);
+                    convo.push(Message::assistant(r1.text.clone()));
+                    convo.push(Message::user("And another one?"));
+                    let text = e.render(&convo).unwrap().0;
+                    let r2 = e.chat(&convo, &mut quiet).unwrap();
+                    (text, r2.stats.cached_tokens, steps(&r2), convo, e)
+                };
+                let same_day = two_turns(1);
+                let (text, cached, reply, convo, mut e) = two_turns(2 * 86400);
+                assert!(text.contains(&first) && !text.contains(&second), "{what}: {text}");
+                assert_eq!(text, same_day.0, "{what}");
+                assert!(
+                    cached > 0 && cached == same_day.1,
+                    "{what}: {cached} cached, {} on the same day",
+                    same_day.1
+                );
+                assert!(reply == same_day.2, "{what}: the reply of two days later");
+                assert_eq!(e.fork().unwrap().render(&convo).unwrap().0, text, "{what}");
+                // New conversations on the later day.
+                let new = e.render(&open("Name a famous bridge.")).unwrap().0;
+                assert!(new.contains(&second) && !new.contains(&first), "{what}: {new}");
+                let again = e.render(&convo[..convo.len() - 2]).unwrap().0;
+                assert!(again.contains(&second) && !again.contains(&first), "{what}: {again}");
+                e.chat(&convo[..convo.len() - 2], &mut quiet).unwrap();
+                assert_eq!(e.render(&convo).unwrap().0, text, "{what}");
+                // The engine's own conversation.
+                let mut e = load();
+                e.send("Name a famous library.", &mut quiet).unwrap();
+                e.clock.set(later);
+                let next = e.prompt_text("And another one?");
+                if name == "glimmer" {
+                    assert!(next.contains(&first) && !next.contains(&second), "{what}: {next}");
+                }
+                let r = e.send("And another one?", &mut quiet).unwrap();
+                assert!(r.stats.cached_tokens > 0, "{what}");
+                e.reset();
+                let new = e.prompt_text("Name a famous bridge.");
+                assert!(new.contains(&second) && !new.contains(&first), "{what}: {new}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// With a prompt cache, a conversation keeps its date across a restart: the engine that
+    /// restores its snapshot two days later renders it with the first day's date (read from
+    /// the cache's directory), reuses what an engine restarted on the same day does and gives
+    /// its reply. A conversation that directory does not know has the day's date.
+    #[test]
+    fn a_conversation_keeps_its_date_across_a_restart() {
+        let noon = a_noon();
+        let later = noon + 2 * 86400;
+        for name in ["glimmer", "llama"] {
+            let dir = crate::testdir::path(&format!("kept-date-disk-{name}"));
+            write_reuse_model(name, &dir);
+            let (first, second) = (template_date(name, noon), template_date(name, later));
+            // The second turn on an engine loaded `after` seconds after the first turn's.
+            let restarted = |after: i64| {
+                let cache = crate::testdir::path(&format!("kept-date-disk-{name}-cache-{after}"));
+                let load = |at: i64| {
+                    let mut o = cpu_options();
+                    o.prompt_cache = Some(cache.clone());
+                    o.prompt_cache_min_tokens = Some(1);
+                    o.prompt_clock = crate::clock::PromptClock::at(at);
+                    let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                    e.config_mut().max_tokens = 6;
+                    e.config_mut().logprobs = Some(8);
+                    e
+                };
+                let mut convo = vec![Message::system("You answer briefly."), Message::user("Name a famous library.")];
+                let mut e = load(noon);
+                let r1 = e.chat(&convo, &mut quiet).unwrap();
+                e.flush_prompt_cache().unwrap();
+                drop(e);
+                assert!(cache.join(conversation::ConversationDates::FILE).is_file(), "{name}");
+                convo.push(Message::assistant(r1.text.clone()));
+                convo.push(Message::user("And another one?"));
+                let mut e = load(noon + after);
+                let text = e.render(&convo).unwrap().0;
+                let r2 = e.chat(&convo, &mut quiet).unwrap();
+                let unknown = [Message::user("Hello!"), Message::assistant("Hi."), Message::user("And tomorrow?")];
+                let new = e.render(&unknown).unwrap().0;
+                std::fs::remove_dir_all(&cache).ok();
+                (text, r2.stats.cached_tokens, steps(&r2), new)
+            };
+            let same_day = restarted(1);
+            let (text, cached, reply, new) = restarted(2 * 86400);
+            assert!(text.contains(&first) && !text.contains(&second), "{name}: {text}");
+            assert_eq!(text, same_day.0, "{name}");
+            assert!(
+                cached > 0 && cached == same_day.1,
+                "{name}: {cached} cached, {} on the same day",
+                same_day.1
+            );
+            assert!(reply == same_day.2, "{name}: the reply after the restart");
+            assert!(new.contains(&second) && !new.contains(&first), "{name}: {new}");
             std::fs::remove_dir_all(&dir).ok();
         }
     }

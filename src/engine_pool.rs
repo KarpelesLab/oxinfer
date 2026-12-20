@@ -48,9 +48,9 @@ impl Engine {
             session: Default::default(),
             thought: false,
             reminded: false,
-            default_systems: self.default_systems.clone(),
-            #[cfg(test)]
-            clock_override: self.clock_override,
+            dates: self.dates.clone(),
+            clock: self.clock.clone(),
+            conversation_time: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
             decision: None,

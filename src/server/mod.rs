@@ -411,6 +411,9 @@ pub struct ServerOptions {
     /// The prompt cache's size cap in GB (key `prompt_cache_gb`, default 20; see
     /// [`crate::engine::EngineOptions::prompt_cache_gb`]).
     pub prompt_cache_gb: Option<f64>,
+    /// The clock the models date their new conversations with
+    /// ([`crate::engine::EngineOptions::prompt_clock`]): today by default. No key.
+    pub prompt_clock: crate::clock::PromptClock,
     /// Also serve the web GUI at `/` and its management API under `/api/web/` (key `web`;
     /// `oxinfer web`): browsing the model catalog, downloads with progress, loading and
     /// unloading models (which then join the whitelist), the cache and its disk. See [`web`].
@@ -536,6 +539,7 @@ impl Default for ServerOptions {
             log: true,
             prompt_cache: crate::snapshot::automatic_dir(),
             prompt_cache_gb: None,
+            prompt_clock: Default::default(),
             web: false,
             thinking_key: None,
             update_check: true,
@@ -897,6 +901,11 @@ pub struct ApiRequest {
     /// forwarded a request it was itself forwarded counts one more: the hops bound how often a
     /// request moves from member to member (`peer::MAX_HOPS`).
     pub hops: u8,
+    /// When the conversation of a forwarded chat request started, in seconds since the Unix
+    /// epoch, as the server that forwarded it knows it (the `X-Oxinfer-Conversation-Time`
+    /// header, `peer::STARTED`): the date of its prompt here when this server does not know
+    /// the conversation itself. Only read on a forwarded request.
+    pub conversation_time: Option<i64>,
     /// The request names a client behind the one that connected (`X-Forwarded-For`,
     /// `Forwarded`, `X-Real-IP`, `Via` and the like): a reverse proxy passed it on, so the
     /// connection's address is the proxy's, not the client's. It only ever narrows what the
@@ -923,6 +932,7 @@ impl ApiRequest {
             cluster: None,
             forwarded: None,
             hops: 0,
+            conversation_time: None,
             proxied: false,
             body,
         }
@@ -1183,6 +1193,7 @@ impl Api {
             .or_else(|| crate::platform::total_memory().map(|t| t.saturating_sub(crate::platform::memory_reserve())));
         models.prompt_cache = opts.prompt_cache.clone();
         models.prompt_cache_gb = opts.prompt_cache_gb;
+        models.prompt_clock = opts.prompt_clock.clone();
         models.parallel = opts.parallel;
         models.session_cache = opts.session_cache;
         crate::gpu::decode::set_plan_room_wait(opts.plan_room_wait);
@@ -1695,6 +1706,10 @@ impl Api {
             req.user_agent.clone(),
             req.forwarded.clone(),
         );
+        // (The date of its conversation, for the engine that renders it here.)
+        let started = plan.as_ref().and_then(|p| p.started);
+        reg.task
+            .set_conversation_time(started.or(req.conversation_time.filter(|_| req.forwarded.is_some())));
         let scope = activity::enter(&reg.task);
         let _at = watch::at(format!("running {}", reg.task.id));
         // A panic of the model's code (the other half of a split model gone, say) is the

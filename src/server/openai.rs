@@ -78,6 +78,9 @@ struct ChatRequest {
     profile: Option<String>,
     /// The conversation the client named (`super::learn::session_name`), logged with the episode.
     session: Option<String>,
+    /// When the conversation started, where the server that planned or forwarded the request
+    /// knows (`super::peer::Plan::started`): [`Engine::set_conversation_time`].
+    started: Option<i64>,
     messages: Vec<InMessage>,
     tools: Vec<ToolSpec>,
     tool_choice: ToolChoice,
@@ -657,6 +660,7 @@ impl ChatRequest {
             name: model.to_string(),
             profile: None,
             session: None,
+            started: None,
             messages,
             tools,
             tool_choice,
@@ -676,6 +680,7 @@ impl ChatRequest {
     fn resolved(mut self, api: &Api, session: Option<&str>) -> ApiResult<Self> {
         (self.model, self.profile) = super::learn::resolve(api, &self.name)?;
         self.session = super::learn::session_name(session);
+        self.started = super::activity::conversation_time();
         Ok(self)
     }
 
@@ -1146,6 +1151,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     let engine = &mut *session;
     configure(engine, &spec, req.think, &req.tools, req.params.max_tokens);
     req.configure_effort(engine.chat_format(), engine.config_mut(), &spec);
+    engine.set_conversation_time(req.started);
     let c = engine.config_mut();
     c.tool_choice = req.tool_choice.clone();
     c.logprobs = req.params.logprobs;

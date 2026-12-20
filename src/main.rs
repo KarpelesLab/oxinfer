@@ -2197,6 +2197,10 @@ fn cli() -> Result<()> {
         v.efficiency_threads = args.efficiency_threads;
         v
     });
+    // A run is one conversation: its prompts keep the date it started on, past midnight too
+    // (the default system prompt's, and the one a chat template writes itself), in every loop
+    // below, those that render the conversation again at each turn included.
+    let _date = oxinfer::clock::prompt_dated(oxinfer::clock::today());
     if session {
         return run_session(&args);
     }

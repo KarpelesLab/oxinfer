@@ -237,33 +237,140 @@ impl ChatConfig {
     }
 }
 
-/// The default system prompt [`Engine::chat`] rendered for a conversation
-/// ([`SystemPrompt::Default`] and no system message).
-pub(crate) struct DefaultSystem {
-    text: String,
-    /// Whether tools were declared (the prompt then says to use them).
-    tools: bool,
-    /// The conversation ([`DefaultSystem::opening`]).
-    opening: u64,
+/// The dates of the conversations an engine and its forks rendered ([`Engine::chat`],
+/// [`Engine::send`] for a format that renders whole conversations): the time each started
+/// at, which dates its prompt at every later turn ([`crate::clock::prompt_dated`]: the
+/// default system prompt's date, and the one a chat template writes itself).
+///
+/// Conversations have no identity beyond their messages: one is known by how it starts. A
+/// key names the messages up to some point of a conversation ([`ConversationDates::keys`]);
+/// kept are the first turn of each (the messages before the first reply), its latest
+/// request and that request with its reply. A request past its first turn has the date of
+/// the longest of its starts that is kept; a request at its first turn is a new
+/// conversation, dated now.
+///
+/// With a prompt cache, the dates are also written in its directory
+/// ([`ConversationDates::FILE`]) and read from there by the next engine: a conversation
+/// restored from the cache after a restart is rendered with the date its snapshot was.
+#[derive(Default)]
+pub(crate) struct ConversationDates {
+    /// A key to its time (seconds since the Unix epoch) and when it was last used.
+    kept: std::collections::HashMap<u64, (i64, u64)>,
+    /// Counts the uses.
+    used: u64,
+    /// Where the dates are written as they come (`KEY SECONDS` lines, the latest of a key
+    /// counts).
+    file: Option<std::path::PathBuf>,
+    /// The lines of the file, about: it is written again once it holds several times what
+    /// is kept.
+    lines: usize,
 }
 
-impl DefaultSystem {
-    /// Conversations kept (by an engine and its forks together).
-    const KEPT: usize = 64;
+impl ConversationDates {
+    /// Keys kept (by an engine and its forks together; about three for a conversation).
+    const KEPT: usize = 8192;
+    /// The file of a prompt cache's directory.
+    pub(crate) const FILE: &'static str = "conversation-dates";
 
-    /// What identifies the conversation of `messages`, a hash of its first turn (the messages
-    /// before the first reply), and whether it is past that turn.
-    fn opening(messages: &[Message]) -> (u64, bool) {
-        use std::hash::{Hash, Hasher};
+    /// The key of each start of `messages` (`keys[i]`: of `messages[..=i]`) under the
+    /// configured system prompt `system`: a hash of the roles and the texts, the same in
+    /// every process.
+    fn keys(system: &SystemPrompt, messages: &[Message]) -> Vec<u64> {
+        let base = match system {
+            SystemPrompt::Default => "default\u{0}".to_string(),
+            SystemPrompt::None => "none\u{0}".to_string(),
+            SystemPrompt::Text(t) => format!("text\u{0}{t}"),
+        };
+        let mut h = crate::snapshot::hash_fast(base.as_bytes());
+        messages
+            .iter()
+            .map(|m| {
+                h = crate::snapshot::hash_fast(format!("{h:016x}\u{0}{}\u{0}{}", m.role as u8, m.content).as_bytes());
+                h
+            })
+            .collect()
+    }
+
+    /// How many messages open the conversation of `messages` (those before the first reply),
+    /// and whether it is past them.
+    fn opening(messages: &[Message]) -> (usize, bool) {
         let n = messages
             .iter()
             .position(|m| matches!(m.role, Role::Assistant | Role::Tool))
             .unwrap_or(messages.len());
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for m in &messages[..n] {
-            (m.role as u8, &m.content).hash(&mut h);
+        (n, n < messages.len())
+    }
+
+    /// The date kept for the longest start among `keys`.
+    fn find(&self, keys: &[u64]) -> Option<i64> {
+        keys.iter().rev().find_map(|k| self.kept.get(k)).map(|d| d.0)
+    }
+
+    fn touch(&mut self, key: u64) {
+        self.used += 1;
+        if let Some(d) = self.kept.get_mut(&key) {
+            d.1 = self.used;
         }
-        (h.finish(), n < messages.len())
+    }
+
+    /// Keeps `secs` for `key`, the least recently used key making room.
+    fn keep(&mut self, key: u64, secs: i64) {
+        self.used += 1;
+        let known = self.kept.insert(key, (secs, self.used)).is_some_and(|old| old.0 == secs);
+        if self.kept.len() > Self::KEPT
+            && let Some(oldest) = self.kept.iter().min_by_key(|(_, d)| d.1).map(|(k, _)| *k)
+        {
+            self.kept.remove(&oldest);
+        }
+        if known {
+            return;
+        }
+        let Some(file) = &self.file else { return };
+        use std::io::Write;
+        // (One short line, appended whole: other engines of the directory write theirs.)
+        let line = format!("{key:016x} {secs}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        self.lines += 1;
+        if self.lines > 4 * Self::KEPT {
+            self.rewrite();
+        }
+    }
+
+    /// Reads the dates written in the prompt cache `dir`, and writes there those that come.
+    pub(crate) fn open(&mut self, dir: &std::path::Path) {
+        let file = dir.join(Self::FILE);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for line in text.lines() {
+            self.lines += 1;
+            let Some((key, secs)) = line.split_once(' ') else { continue };
+            let (Ok(key), Ok(secs)) = (u64::from_str_radix(key, 16), secs.parse::<i64>()) else {
+                continue;
+            };
+            self.keep(key, secs);
+        }
+        self.file = Some(file);
+        if self.lines > 2 * Self::KEPT {
+            self.rewrite();
+        }
+    }
+
+    /// Writes the file again with what is kept, oldest first: it grew to several times that.
+    fn rewrite(&mut self) {
+        let Some(file) = &self.file else { return };
+        let mut all: Vec<_> = self.kept.iter().map(|(k, d)| (d.1, *k, d.0)).collect();
+        all.sort_unstable();
+        let text: String = all.iter().map(|(_, k, secs)| format!("{k:016x} {secs}\n")).collect();
+        let written = crate::snapshot::write_atomic(file, |w| {
+            use std::io::Write;
+            Ok(w.write_all(text.as_bytes())?)
+        });
+        if written.is_ok() {
+            self.lines = all.len();
+        }
     }
 }
 
@@ -294,13 +401,14 @@ impl Engine {
     /// take position tables of their own, start over when the reused part has any.
     /// With [`Engine::set_interventions`] active, the full prompt runs on every call.
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        self.keep_default_system(messages);
+        let (secs, _date) = self.date_conversation(messages);
         // (The attachments' placeholder texts of this rendering, for the earlier turns'.)
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let (prompt, feats) = self.render_prompt(messages)?;
         let reply = self.cached_prompt(&prompt, &feats, Some(messages), on_delta);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let reply = reply?;
+        self.date_reply(messages, &reply, secs);
         // (What [`Engine::send`] continues, for a format that renders whole conversations.)
         if self.whole_conversations() {
             let mut held = messages.to_vec();
@@ -371,7 +479,7 @@ impl Engine {
     }
 
     fn run_session(&mut self, s: &mut SessionMessages, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        self.keep_default_system(&s.messages);
+        let (secs, _date) = self.date_conversation(&s.messages);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let (messages, held) = (&s.messages, &mut s.media);
         let (mut feats, mut k) = (Vec::new(), 0);
@@ -392,6 +500,9 @@ impl Engine {
         let ids = self.session_ids(&prompt)?;
         let reply = self.cached_prompt_ids(ids, &feats, Some(messages), on_delta);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        if let Ok(r) = &reply {
+            self.date_reply(messages, r, secs);
+        }
         reply
     }
 
@@ -404,6 +515,7 @@ impl Engine {
         }
         let mut messages = self.session.messages.clone();
         messages.push(Message::user(user));
+        let _date = self.dated(&messages);
         // (The placeholders of the attachments the session's messages brought.)
         let mut held = self.session.media.iter();
         Some(render_conversation(
@@ -1058,62 +1170,105 @@ impl Engine {
         }
     }
 
-    /// [`crate::tools::default_system_prompt`] of now, for the tools declared.
+    /// [`crate::tools::default_system_prompt`] of a conversation that starts now, for the tools
+    /// declared.
     pub(crate) fn fresh_default_system(&self) -> String {
-        #[cfg(test)]
-        if let Some(secs) = self.clock_override {
-            return crate::tools::default_system_prompt_at(!self.config.tools.is_empty(), secs);
-        }
+        let _date = self.dated_now();
         crate::tools::default_system_prompt(!self.config.tools.is_empty())
     }
 
-    /// The default system prompt of `messages`: the one [`Engine::keep_default_system`] kept for
-    /// their conversation when they are past its first turn, else today's.
+    /// The default system prompt of `messages`, with the date of their conversation
+    /// ([`Engine::conversation_time`]).
     fn default_system(&self, messages: &[Message]) -> String {
         // (An earlier turn rendered for its cut: its conversation's.)
         if let Some(text) = &self.media_texts.lock().unwrap_or_else(|e| e.into_inner()).2 {
             return text.clone();
         }
-        let tools = !self.config.tools.is_empty();
-        let (opening, continued) = DefaultSystem::opening(messages);
-        let kept = self.default_systems.lock().unwrap();
-        match kept.iter().find(|d| continued && d.opening == opening && d.tools == tools) {
-            Some(d) => d.text.clone(),
-            None => self.fresh_default_system(),
+        let _date = self.dated(messages);
+        crate::tools::default_system_prompt(!self.config.tools.is_empty())
+    }
+
+    /// The time the conversation of `messages` is dated with: the one kept for it when it is
+    /// past its first turn ([`ConversationDates`]: the time of its first turn, on this engine,
+    /// one of its forks or, with a prompt cache, an earlier engine of the directory), else
+    /// the one its caller knows it by ([`Engine::set_conversation_time`]), else now
+    /// ([`EngineOptions::prompt_clock`]).
+    fn conversation_time(&self, messages: &[Message]) -> i64 {
+        let known = ConversationDates::opening(messages).1.then(|| {
+            let keys = ConversationDates::keys(&self.config.system, messages);
+            self.dates.lock().unwrap_or_else(|e| e.into_inner()).find(&keys)
+        });
+        known.flatten().or(self.conversation_time).unwrap_or_else(|| self.clock.now())
+    }
+
+    /// Dates the prompts rendered on this thread while the guard lives as the conversation of
+    /// `messages` is ([`Engine::conversation_time`]; within a conversation that is dated
+    /// already, as that one).
+    pub(super) fn dated(&self, messages: &[Message]) -> crate::clock::PromptDated {
+        crate::clock::prompt_dated(self.conversation_time(messages))
+    }
+
+    /// Dates the prompts of a conversation that starts now ([`Engine::send`]'s first turn).
+    pub(super) fn dated_now(&self) -> crate::clock::PromptDated {
+        crate::clock::prompt_dated(self.conversation_time.unwrap_or_else(|| self.clock.now()))
+    }
+
+    /// Before a call renders and runs `messages`: [`Engine::dated`], and the date is kept for
+    /// the conversation's next turns ([`ConversationDates`]), so that a conversation has one
+    /// prompt, and its cache, across a change of date. A conversation at its first turn is a
+    /// new one and takes today's date; one that opens as an earlier one did then goes on with
+    /// the date of the latest such first turn, unless more of it is known (its latest request,
+    /// or that request with its reply as the model wrote it).
+    fn date_conversation(&mut self, messages: &[Message]) -> (i64, crate::clock::PromptDated) {
+        let secs = self.conversation_time(messages);
+        let keys = ConversationDates::keys(&self.config.system, messages);
+        let (first, continued) = ConversationDates::opening(messages);
+        let mut dates = self.dates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&opening) = first.checked_sub(1).and_then(|i| keys.get(i)) {
+            // (The first turn of a conversation that goes on keeps the date it has: another
+            // conversation may have opened so since.)
+            if continued && dates.kept.contains_key(&opening) {
+                dates.touch(opening);
+            } else {
+                dates.keep(opening, secs);
+            }
+        }
+        if continued && let Some((&whole, earlier)) = keys.split_last() {
+            // (Its earlier requests are known by this one from now on.)
+            for k in &earlier[first..] {
+                dates.kept.remove(k);
+            }
+            dates.keep(whole, secs);
+        }
+        drop(dates);
+        // (What the caller knew was of this conversation.)
+        self.conversation_time = None;
+        (secs, crate::clock::prompt_dated(secs))
+    }
+
+    /// After the reply to `messages`: the conversation with that reply is known too (a client
+    /// that sends the reply back as it was given tells its conversation from another that
+    /// opened with the same messages on another day).
+    fn date_reply(&mut self, messages: &[Message], reply: &Reply, secs: i64) {
+        let mut all = messages.to_vec();
+        all.push(Message::assistant(reply.text.clone()));
+        if let Some(&key) = ConversationDates::keys(&self.config.system, &all).last() {
+            self.dates.lock().unwrap_or_else(|e| e.into_inner()).keep(key, secs);
         }
     }
 
-    /// Before a call renders `messages`: keeps the default system prompt their conversation was
-    /// first rendered with (by this engine or its forks, for the [`DefaultSystem::KEPT`] latest
-    /// conversations), so that a conversation has one system prompt, and its cache, across a
-    /// change of date. A conversation at its first turn is a new one and takes today's date.
-    /// (Conversations have no identity beyond their messages: a conversation is known by its
-    /// first turn, and one that opens as an earlier one did goes on with the date of the latest
-    /// such first turn.)
-    fn keep_default_system(&mut self, messages: &[Message]) {
-        if self.config.system != SystemPrompt::Default || messages.iter().any(|m| m.role == Role::System) {
-            return;
-        }
-        let tools = !self.config.tools.is_empty();
-        let (opening, continued) = DefaultSystem::opening(messages);
-        let mut kept = self.default_systems.lock().unwrap();
-        let old = kept
-            .iter()
-            .position(|d| d.opening == opening && d.tools == tools)
-            .map(|i| kept.remove(i));
-        let text = match old {
-            Some(d) if continued => d.text,
-            _ => self.fresh_default_system(),
-        };
-        if kept.len() >= DefaultSystem::KEPT {
-            kept.remove(0);
-        }
-        kept.push(DefaultSystem { text, tools, opening });
+    /// The time (seconds since the Unix epoch) the next conversation run ([`Engine::chat`],
+    /// [`Engine::send`]) is dated with when the engine does not know it: what its caller
+    /// knows of when it started (a server that takes a conversation another one began).
+    /// None, the default: now. A conversation the engine knows keeps its own date.
+    pub fn set_conversation_time(&mut self, secs: Option<i64>) {
+        self.conversation_time = secs;
     }
 
     /// The length of the prompt prefix that every conversation with the same system prompt and
     /// tools shares: `ids`' common prefix with the first turn rendered with an empty message.
     pub(super) fn shared_prefix_len(&self, messages: &[Message], ids: &[u32]) -> usize {
+        let _date = self.dated(messages);
         shared_prefix_len(self.fmt, &self.tok, &self.config, messages, &|| self.default_system(messages), ids)
     }
 
@@ -1128,6 +1283,7 @@ impl Engine {
     /// prompt say is marked as such for the formats that tell it from their own tokens) and the
     /// soft tokens of its attachments, in order.
     pub(crate) fn render_prompt(&self, messages: &[Message]) -> Result<(chat::Prompt, Vec<mm::MmFeature>)> {
+        let _date = self.dated(messages);
         if self.whole_conversations() {
             return self.render_conversation(messages);
         }

@@ -31,6 +31,10 @@ pub(crate) const FORWARDED: &str = "X-Oxinfer-Forwarded";
 /// on, this time included ([`ApiRequest::hops`]). A release that does not know it ignores it,
 /// and never sends on a request it was forwarded.
 pub(crate) const HOPS: &str = "X-Oxinfer-Hops";
+/// A forwarded chat request's conversation started then (seconds since the Unix epoch), by the
+/// server that took its first turn from the client ([`Plan::started`]): the machine that runs
+/// it dates its prompt so when it does not know the conversation itself.
+pub(crate) const STARTED: &str = "X-Oxinfer-Conversation-Time";
 
 /// The most times a request is sent on from member to member: the member that took it from
 /// its client sends it on (1), and a member it waits on may move it again while it has moved
@@ -656,6 +660,9 @@ pub(crate) struct Standing {
 #[derive(Default)]
 struct Routes {
     last: HashMap<u64, (usize, u64)>,
+    /// When each conversation started (seconds since the Unix epoch, and the tick of its
+    /// latest request): the time of the request that opened it.
+    started: HashMap<u64, (i64, u64)>,
     /// Requests of each conversation in flight.
     inflight: HashMap<u64, usize>,
     tick: u64,
@@ -695,6 +702,13 @@ pub(crate) struct Plan {
     /// How many times the request was sent on before it came here ([`ApiRequest::hops`]; 1
     /// for one another member forwarded without saying).
     pub hops: u8,
+    /// When the request's conversation started, where this server knows it: it took the
+    /// conversation's first turn from the client ([`Peers::started`]), or the server that
+    /// forwarded the request says so ([`STARTED`]). The machine that runs the request dates a
+    /// conversation it does not know itself with it (the date its chat template or the
+    /// default system prompt writes), so that a conversation that moves to another machine
+    /// keeps its prompt across a change of day.
+    pub started: Option<i64>,
     /// The request counted on the first machine of `order` from the moment it was chosen, so
     /// that requests arriving together do not all see it idle.
     first: Mutex<Option<KeyGuard>>,
@@ -711,6 +725,7 @@ impl Plan {
             auto: false,
             user: self.user,
             hops: self.hops,
+            started: self.started,
             first: Default::default(),
         }
     }
@@ -2468,6 +2483,36 @@ impl Peers {
         })
     }
 
+    /// When the chat request's conversation (`key`) started: `now` for a request at its first
+    /// turn (no reply among its messages: a new conversation, whose date is today's), which
+    /// is remembered for its later turns; None for a conversation whose first turn this
+    /// server did not see (the machine that runs it dates it by what it knows itself).
+    fn started(&self, key: u64, req: &ApiRequest, path: &str, now: i64) -> Option<i64> {
+        if !matches!(path, "/v1/chat/completions" | "/v1/messages") {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&req.body).ok()?;
+        let replied = |m: &Value| matches!(m.get("role").and_then(Value::as_str), Some("assistant" | "tool" | "function"));
+        let continued = v.get("messages")?.as_array()?.iter().any(replied);
+        let mut r = lock(&self.routes);
+        r.tick += 1;
+        let tick = r.tick;
+        if continued {
+            let known = r.started.get_mut(&key)?;
+            known.1 = tick;
+            return Some(known.0);
+        }
+        r.started.insert(key, (now, tick));
+        if r.started.len() > MEMORY {
+            // The older half goes.
+            let mut ticks: Vec<u64> = r.started.values().map(|v| v.1).collect();
+            ticks.sort_unstable();
+            let cut = ticks[ticks.len() / 2];
+            r.started.retain(|_, v| v.1 > cut);
+        }
+        Some(now)
+    }
+
     /// Where a request runs (None: here, as if there were no other machine). `user`: the
     /// request is a user key's, and goes only where the model is loaded or on disk.
     pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str, user: bool) -> Option<Plan> {
@@ -2503,6 +2548,7 @@ impl Peers {
                     auto: false,
                     user,
                     hops: 0,
+                    started: None,
                     first: Default::default(),
                 });
             }
@@ -2531,10 +2577,12 @@ impl Peers {
                 auto: false,
                 user,
                 hops: 0,
+                started: None,
                 first: Default::default(),
             });
         }
         let key = conversation_key(req, path, &model);
+        let started = key.and_then(|k| self.started(k, req, path, api.opts.prompt_clock.now()));
         // One request at a time from here to its count on the machine chosen.
         let _one = lock(&self.planning);
         // A loaded model with a free session first (class 0), then one to load (1), then one
@@ -2672,6 +2720,7 @@ impl Peers {
             auto: false,
             user,
             hops: 0,
+            started,
             first: Mutex::new(first),
         })
     }
@@ -2696,6 +2745,7 @@ impl Peers {
             auto: false,
             user,
             hops,
+            started: req.conversation_time,
             first: Default::default(),
         })
     }
@@ -2800,6 +2850,7 @@ impl Peers {
             auto: true,
             user,
             hops: 0,
+            started: None,
             first: Default::default(),
         })
     }
@@ -3210,6 +3261,10 @@ impl Peers {
         }
         if let Some(s) = &req.session {
             headers.push(("X-Session-Id", s));
+        }
+        let started = plan.started.map(|t| t.to_string());
+        if let Some(t) = &started {
+            headers.push((STARTED, t));
         }
         if let Some(ua) = &req.user_agent {
             headers.push(("User-Agent", ua));

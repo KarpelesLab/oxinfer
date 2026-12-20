@@ -374,6 +374,8 @@ pub(crate) struct Registry {
     /// The server-wide prompt cache of chat models (a model's own `prompt_cache` overrides it).
     pub prompt_cache: Option<PathBuf>,
     pub prompt_cache_gb: Option<f64>,
+    /// [`super::ServerOptions::prompt_clock`].
+    pub prompt_clock: crate::clock::PromptClock,
     /// Sessions of each chat model, the conversations it runs at once (a model's own `parallel`
     /// option overrides it; see [`super::ServerOptions::parallel`]).
     pub parallel: usize,
@@ -569,6 +571,7 @@ impl Registry {
             cache_dir,
             prompt_cache: None,
             prompt_cache_gb: None,
+            prompt_clock: Default::default(),
             parallel: super::DEFAULT_PARALLEL,
             session_cache: None,
             clock: AtomicU64::new(1),
@@ -1510,6 +1513,7 @@ impl Registry {
                     cache_dir: self.cache_dir.clone(),
                     prompt_cache: self.prompt_cache.clone(),
                     prompt_cache_gb: self.prompt_cache_gb,
+                    prompt_clock: self.prompt_clock.clone(),
                     ..Default::default()
                 };
                 for (k, v) in &opts {

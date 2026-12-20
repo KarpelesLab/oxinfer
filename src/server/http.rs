@@ -888,6 +888,7 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
     r.user_agent = h.get("user-agent").map(str::to_string);
     r.session = h.get("x-session-id").or_else(|| h.get("x-opencode-session-id")).map(str::to_string);
     r.forwarded = h.get("x-oxinfer-forwarded").map(str::to_string);
+    r.conversation_time = h.get("x-oxinfer-conversation-time").and_then(|t| t.trim().parse().ok());
     // (What a reverse proxy adds: the connection is then the proxy's, not the client's.)
     r.proxied = PROXY_HEADERS.iter().any(|k| h.get(k).is_some());
     let resp = match api.handle(&r) {

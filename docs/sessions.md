@@ -443,18 +443,72 @@ starts) to give a request the prompt, and so the reply, it had on another day. T
 with it pinned (the library's own to the time of their first prompt, the integration tests and
 the servers they start by `tests/isolate`): on December 20, 2026 a CI run compared, at
 00:00:00 UTC, Muse Glimmer's reply on a new session with the one computed seconds before, on
-December 19, and found another reply, to another prompt. A template's own date is today's at
-every rendering: unlike the default system prompt below, a Llama 3 or Glimmer conversation
-that goes on past midnight is rendered with the new date, and its prompt computed again.
+December 19, and found another reply, to another prompt.
 
-A conversation keeps the prompt of its first turn. `Engine::send` renders it once, at the first
-turn. `Engine::chat`, which renders the whole conversation at every call, remembers the prompt of
-the 64 latest conversations (of an engine and its forks, so of a server model's sessions),
-identified by their first turn (the messages before the first reply): a conversation past its
-first turn gets the text its first turn was rendered with, also on a later day, and a
-conversation at its first turn the date of the day. The memory is the process's: after a restart,
-or once 64 other conversations came, a conversation that goes on on another day is rendered with
-the new date, and its prompt computed again.
+**A conversation keeps the date of its first turn**: the default system prompt's and the
+template's own. Before, a Llama 3 or Glimmer conversation that went on past local midnight was
+rendered with the new date, so its prompt differed from the cached one from the first tokens on
+and the whole conversation was read again, for every open conversation at once.
+
+A conversation has no name: the server gets its whole list of messages at each request. It is
+known by how it starts. The engine keeps, for itself and its forks (so for all the sessions of a
+server's model), the time each conversation started at, under a hash of its messages up to some
+point: its first turn (the messages before the first reply), its latest request, and that
+request with the reply the model gave (8192 hashes, about three a conversation, the least
+recently used ones leaving first). A request with no reply among its messages is a new
+conversation and is dated now. A request past its first turn takes the date kept for the
+longest of its starts, and today's when none is kept. The prompt is then rendered with that
+date (`oxinfer::clock::prompt_dated`, which `prompt_time` reads): nothing else of the rendering
+changed, and no chat format reads the clock itself. What follows:
+
+- The date does not depend on which session takes the request, on what a session holds, or on
+  whether a cache is left: the same request is the same prompt for as long as its conversation
+  is known.
+- Two conversations that open with the same messages on two days are told apart when the
+  client sends a reply back as it was given, or when the earlier one was past its first turn
+  before the later one opened. A conversation known by its first turn alone goes on with the
+  date of the latest conversation that opened so.
+- `Engine::send` renders the first turn once; for a format that renders the whole conversation
+  at each turn (Glimmer, DeepSeek V4 / V4.1) it keeps the date the same way.
+- The command line dates a whole run when it starts: every turn of `--chat` has the date of the
+  first, in each of its decoding loops.
+- With a prompt cache, the dates are also written in its directory (`conversation-dates`, a
+  line of a hash and a time for each; no text of a conversation) and read by the next engine
+  of that directory: a conversation restored from the cache after a restart keeps its date.
+  Without one (`prompt_cache=none`), a restart forgets the dates, and nothing of the
+  conversations is cached either.
+- Between servers ([cluster.md](cluster.md)): a request is rendered by the machine that runs
+  it. The conversation goes to the machine that holds it (the route is keyed by the request's
+  first messages, not by the rendered prompt, so the date does not change it), and that
+  machine knows its date. The server that took a conversation's first turn from the client
+  remembers when (8192 conversations) and says so with every later request of it that it
+  forwards (`X-Oxinfer-Conversation-Time`, read on forwarded requests only): a machine that
+  never saw the conversation dates it so, and gives the prompt the first machine would have.
+
+What does not hold: a conversation is dated today when nothing knows it any more (8192 other
+hashes came since, a restart without a prompt cache, a prompt cache directory that was
+replaced), and its prompt is then computed again once; a conversation that moves to another
+machine is dated today there when the server the client talks to did not see its first turn
+(that server restarted, or the client changed servers) and the day changed since, and with the
+date of the latest conversation that opened with the same first messages when there was one
+(that server knows a conversation by its system prompt and first message, or by its
+`X-Session-Id`, not by its later messages); the date is
+the local one of the machine that renders, so two machines in two time zones may write two days
+for one time; `POST /v1/messages/count_tokens` counts the prompt with today's date; and each new conversation has the date of its day, so the
+stored prefix that conversations share (the system part) is computed once more on each new day.
+
+`EngineOptions::prompt_clock` (`ServerOptions::prompt_clock`) gives an engine or a server a
+clock of its own for new conversations (`oxinfer::clock::PromptClock`): the tests' change of
+day. Tests on tiny checkpoints on the CPU, each comparing a second turn two days later with the
+same turn a second later: `engine::tests::a_conversation_keeps_the_date_its_template_wrote`
+(Glimmer and Llama 3, under a system message and under the default prompt: the same prompt,
+the same count of cached tokens, the same reply with the same log probabilities; a fork;
+`Engine::send`; new conversations), `a_conversation_keeps_its_date_across_a_restart` (from the
+prompt cache), `tests/server.rs` `a_conversation_keeps_its_date_past_midnight` (both endpoints,
+both templates, and a restart) and `tests/cluster.rs`
+`a_conversation_keeps_its_date_on_another_machine` (a front server and two machines with the
+model: the turn after the first machine is gone has the prompt and the reply of one server
+that ran every turn on the first day).
 
 On two tiny checkpoints on the CPU (`default_system_prompt_keeps_a_conversation_cache` in
 `src/engine.rs`), the second turn of a conversation under the default prompt a second after the

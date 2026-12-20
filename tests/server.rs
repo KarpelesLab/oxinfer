@@ -5246,3 +5246,140 @@ fn deepseek41_seeded_replies_repeat_with_a_draft() {
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Local noon of some day, in seconds since the Unix epoch: a second later is the same day.
+fn a_noon() -> i64 {
+    let t = 1_800_000_000;
+    let (now, _, _, _) = oxinfer::tools::local_at(t);
+    let secs = |r: std::ops::Range<usize>| now[r].parse::<i64>().unwrap();
+    t - (secs(11..13) * 3600 + secs(14..16) * 60 + secs(17..19)) + 12 * 3600
+}
+
+/// A conversation keeps the date of its first turn on both chat endpoints, where the chat
+/// template writes the date itself (Muse Glimmer's `Current date:`, Llama 3's `Today Date:`,
+/// under the request's own system message): its second turn two days later is the prompt of
+/// that turn on the same day (`prompt_token_ids`), reuses the cache as it does then and gives
+/// its reply, token for token with the same log probabilities. A new conversation on the later
+/// day has another prompt than on the first day, one that opens as the first one did
+/// included. With a prompt cache, so after a restart: the server started two days later
+/// restores the conversation as one restarted on the same day does.
+#[test]
+fn a_conversation_keeps_its_date_past_midnight() {
+    let noon = a_noon();
+    let base = oxinfer::testdir::path("server-kept-date");
+    let (glimmer, llama) = (base.join("glimmer"), base.join("llama"));
+    oxinfer::glimmer::tiny::write_engine_model(&glimmer).unwrap();
+    oxinfer::qwen::tiny::write_dense(&llama, true).unwrap();
+    let models = format!(
+        "model=glimmer={},device=cpu; model=llama={},device=cpu",
+        glimmer.display(),
+        llama.display()
+    );
+    let serve_at = |opts: &str, clock: &oxinfer::clock::PromptClock| {
+        let mut o = options(opts).unwrap();
+        o.set("listen", "127.0.0.1:0").unwrap();
+        o.set("log", "0").unwrap();
+        o.prompt_clock = clock.clone();
+        http::start(Api::new(o).unwrap()).unwrap()
+    };
+    // One request: (the prompt's tokens, where the endpoint gives them; what the cache held
+    // of the prompt; the reply and its log probabilities; the reply's text).
+    let ask = |s: &http::Running, path: &str, model: &str, convo: &[Value]| {
+        let openai = path == "/v1/chat/completions";
+        let mut req = json!({"model": model, "max_tokens": 6, "temperature": 0});
+        if openai {
+            let mut messages = vec![json!({"role": "system", "content": "You answer briefly."})];
+            messages.extend(convo.iter().cloned());
+            req["messages"] = json!(messages);
+            (req["return_token_ids"], req["logprobs"], req["top_logprobs"]) = (json!(true), json!(true), json!(5));
+        } else {
+            (req["system"], req["messages"]) = (json!("You answer briefly."), json!(convo));
+        }
+        let (st, body) = request(s.addr(), "POST", path, &req.to_string());
+        assert_eq!(st, 200, "{path} {model}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        if openai {
+            let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+            let choice = &v["choices"][0];
+            let text = choice["message"]["content"].as_str().unwrap_or_default().to_string();
+            (
+                v["prompt_token_ids"].clone(),
+                cached,
+                json!([choice["token_ids"], choice["logprobs"]]),
+                text,
+            )
+        } else {
+            let cached = v["usage"]["cache_read_input_tokens"].as_u64().unwrap();
+            let text = v["content"][0]["text"].as_str().unwrap_or_default().to_string();
+            (Value::Null, cached, v["content"].clone(), text)
+        }
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        for model in ["glimmer", "llama"] {
+            let what = format!("{path}, {model}");
+            // The two turns of a conversation, the second `after` seconds after the first,
+            // then two new conversations (the second opens as the first one did).
+            let run = |after: i64| {
+                let clock = oxinfer::clock::PromptClock::at(noon);
+                let s = serve_at(&models, &clock);
+                let mut convo = vec![user("Name a famous library.")];
+                let first = ask(&s, path, model, &convo);
+                assert_eq!(first.1, 0, "{what}");
+                clock.set(noon + after);
+                convo.push(json!({"role": "assistant", "content": first.3}));
+                convo.push(user("And another one?"));
+                let second = ask(&s, path, model, &convo);
+                let new = ask(&s, path, model, &[user("Name a famous bridge.")]);
+                let again = ask(&s, path, model, &convo[..1]);
+                let third = ask(&s, path, model, &convo);
+                s.stop().unwrap();
+                (first, second, new, again, third)
+            };
+            let same_day = run(1);
+            let later = run(2 * 86400);
+            assert!(later.0 == same_day.0, "{what}: the first turn");
+            assert!(later.1.1 > 0, "{what}: nothing of the second turn's prompt was in the cache");
+            assert_eq!(later.1.1, same_day.1.1, "{what}: what the cache held two days later");
+            assert!(later.1 == same_day.1, "{what}: the second turn two days later");
+            if path == "/v1/chat/completions" {
+                // (The date is in the prompt: a conversation that starts on another day has
+                // another one.)
+                assert!(later.2.0 != same_day.2.0, "{what}: a new conversation two days later");
+                assert!(later.3.0 != same_day.3.0, "{what}: the first one's opening, as a new conversation");
+                assert_eq!(later.3.0.as_array().map(Vec::len), same_day.3.0.as_array().map(Vec::len), "{what}");
+            }
+            // (The first conversation is known by more than how it opens: it keeps its date.)
+            assert!(
+                later.4.0 == same_day.4.0 && later.4.2 == same_day.4.2,
+                "{what}: the second turn again"
+            );
+        }
+        // After a restart, from the prompt cache.
+        let restarted = |after: i64| {
+            let cache = base.join(format!("cache-{after}-{}", path.len()));
+            let opts = format!(
+                "model=glimmer={},device=cpu,prompt_cache_min_tokens=1; prompt_cache={}",
+                glimmer.display(),
+                cache.display()
+            );
+            let clock = oxinfer::clock::PromptClock::at(noon);
+            let s = serve_at(&opts, &clock);
+            let mut convo = vec![user("Name a famous library.")];
+            let first = ask(&s, path, "glimmer", &convo);
+            s.stop().unwrap();
+            clock.set(noon + after);
+            let s = serve_at(&opts, &clock);
+            convo.push(json!({"role": "assistant", "content": first.3}));
+            convo.push(user("And another one?"));
+            let second = ask(&s, path, "glimmer", &convo);
+            s.stop().unwrap();
+            second
+        };
+        let (same_day, later) = (restarted(1), restarted(2 * 86400));
+        assert!(later.1 > 0, "{path}: nothing of the conversation came from the prompt cache");
+        assert_eq!(later.1, same_day.1, "{path}: what the prompt cache gave two days later");
+        assert!(later == same_day, "{path}: the second turn after a restart two days later");
+    }
+    std::fs::remove_dir_all(&base).ok();
+}

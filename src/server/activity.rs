@@ -135,9 +135,16 @@ pub(crate) struct Task {
     /// Counts the times the request was taken from the thread that ran it ([`Task::abandon`]):
     /// a thread that entered it before is no longer its thread.
     attempt: AtomicU64,
+    /// When a chat request's conversation started, where the server that planned or forwarded
+    /// it knows (`peer::Plan::started`; seconds since the Unix epoch).
+    conversation_time: Mutex<Option<i64>>,
 }
 
 impl Task {
+    pub fn set_conversation_time(&self, secs: Option<i64>) {
+        *lock(&self.conversation_time) = secs;
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -488,6 +495,7 @@ impl Activity {
             hooks: Mutex::new(Vec::new()),
             total: self.tokens.clone(),
             attempt: AtomicU64::new(0),
+            conversation_time: Mutex::new(None),
         });
         lock(&self.tasks).push(task.clone());
         self.notify();
@@ -649,6 +657,12 @@ fn with_current(f: impl FnOnce(&Task)) {
             f(t)
         }
     })
+}
+
+/// When the conversation of this thread's request started, where the server that planned or
+/// forwarded it knows ([`Task::set_conversation_time`]).
+pub(crate) fn conversation_time() -> Option<i64> {
+    current().and_then(|t| *lock(&t.conversation_time))
 }
 
 /// Whether this thread's request was cancelled, or taken from this thread ([`Task::abandon`]).

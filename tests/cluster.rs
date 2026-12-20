@@ -230,7 +230,13 @@ impl Drop for Node {
 }
 
 fn node_at(listen: &str, opts: &str) -> Node {
+    node_dated(listen, opts, &Default::default())
+}
+
+/// [`node_at`] for a server whose models date their conversations by `clock`.
+fn node_dated(listen: &str, opts: &str, clock: &oxinfer::clock::PromptClock) -> Node {
     let mut o = ServerOptions::from_pairs(opts).unwrap();
+    o.prompt_clock = clock.clone();
     o.set("listen", listen).unwrap();
     o.set("log", "0").unwrap();
     if !opts.contains("learn_dir") {
@@ -1021,5 +1027,115 @@ fn models_on_request_and_profiles() {
     assert!(!la.join("both/p1").exists());
     drop((a, b));
     std::fs::remove_dir_all(&base).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A conversation keeps the date of its first turn on whichever machine runs it (Muse
+/// Glimmer, whose chat template writes the date). A front server without the model sends it to
+/// one of two that have it: two days later the second turn goes to the machine that holds the
+/// conversation, which renders the prompt of that turn on the first day, reuses its cache and
+/// gives that day's reply; that machine gone, the third turn runs on the other one, which
+/// never saw the conversation and dates it as the front server says it started
+/// (`X-Oxinfer-Conversation-Time`): the prompt and the reply of a server that ran all three
+/// turns on the first day. A new conversation on the later day has the later date.
+#[test]
+fn a_conversation_keeps_its_date_on_another_machine() {
+    let _over = watchdog("a_conversation_keeps_its_date_on_another_machine");
+    let dir = oxinfer::testdir::path("cluster-kept-date");
+    oxinfer::glimmer::tiny::write_engine_model(&dir).unwrap();
+    let m = dir.display();
+    let noon = {
+        let t = 1_800_000_000;
+        let (now, _, _, _) = oxinfer::tools::local_at(t);
+        let secs = |r: std::ops::Range<usize>| now[r].parse::<i64>().unwrap();
+        t - (secs(11..13) * 3600 + secs(14..16) * 60 + secs(17..19)) + 12 * 3600
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+    // One request: the prompt's tokens, what the cache held of it, the reply with its log
+    // probabilities, the reply's text.
+    let ask = |addr: SocketAddr, convo: &[Value]| {
+        let mut messages = vec![json!({"role": "system", "content": "You answer briefly."})];
+        messages.extend(convo.iter().cloned());
+        let req = json!({"model": "g", "messages": messages, "max_tokens": 6, "temperature": 0,
+            "return_token_ids": true, "logprobs": true, "top_logprobs": 5});
+        let (st, body) = request(addr, "POST", "/v1/chat/completions", Some("link"), &req.to_string());
+        assert_eq!(st, 200, "{body}");
+        let v = json_of(&body);
+        let choice = &v["choices"][0];
+        (
+            v["prompt_token_ids"].clone(),
+            v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap(),
+            json!([choice["token_ids"], choice["logprobs"]]),
+            choice["message"]["content"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let member = |clock: &oxinfer::clock::PromptClock| {
+        node_dated(
+            "127.0.0.1:0",
+            &format!("api_key=link; local_admin=0; model=g={m},device=cpu"),
+            clock,
+        )
+    };
+    let next = |convo: &mut Vec<Value>, reply: &str, text: &str| {
+        convo.push(json!({"role": "assistant", "content": reply}));
+        convo.push(user(text));
+    };
+
+    // One server, one day: the three turns.
+    let clock = oxinfer::clock::PromptClock::at(noon);
+    let mut alone = member(&clock);
+    let mut convo = vec![user("Name a famous library.")];
+    let first = ask(alone.addr(), &convo);
+    next(&mut convo, &first.3, "And another one?");
+    let second = ask(alone.addr(), &convo);
+    next(&mut convo, &second.3, "And a third?");
+    let mut third = ask(alone.addr(), &convo);
+    assert!(second.1 > 0 && third.1 > 0, "{} {}", second.1, third.1);
+    // (Another conversation on the first day, for the one that opens so on a later day.)
+    let other = ask(alone.addr(), &[user("Name a famous bridge.")]);
+    alone.stop();
+    drop(alone);
+
+    // Three servers, three days.
+    let clock = oxinfer::clock::PromptClock::at(noon);
+    let mut members = [member(&clock), member(&clock)];
+    let front = node_dated(
+        "127.0.0.1:0",
+        &format!(
+            "api_key=link; local_admin=0; peer={},key=link; peer={},key=link",
+            members[0].addr(),
+            members[1].addr()
+        ),
+        &clock,
+    );
+    let forwarded = |i: usize| front.api.status()["peers"][i]["forwarded"].as_u64().unwrap();
+    let mut convo = vec![user("Name a famous library.")];
+    assert!(ask(front.addr(), &convo) == first, "the first turn");
+    let held = (0..2).find(|&i| forwarded(i) == 1).unwrap();
+    clock.set(noon + 2 * 86400);
+    next(&mut convo, &first.3, "And another one?");
+    let before = forwarded(held);
+    assert!(ask(front.addr(), &convo) == second, "the second turn, two days later");
+    assert_eq!(forwarded(held), before + 1, "the second turn did not go where the conversation is");
+    // A new conversation that day, on either machine: the later date.
+    let new = ask(front.addr(), &[user("Name a famous bridge.")]);
+    assert!(new.0 != other.0, "a new conversation two days later has the first day's prompt");
+    assert_eq!(new.0.as_array().map(Vec::len), other.0.as_array().map(Vec::len));
+    // The machine that holds the conversation goes away: the other one takes its third turn.
+    clock.set(noon + 3 * 86400);
+    members[held].stop();
+    next(&mut convo, &second.3, "And a third?");
+    let moved = ask(front.addr(), &convo);
+    assert!(forwarded(1 - held) >= 1, "{}", front.api.status()["peers"]);
+    // (What that machine's cache holds is another conversation's, or nothing.)
+    third.1 = moved.1;
+    assert!(
+        moved.0 == third.0,
+        "the third turn's prompt, on a machine that never saw the conversation"
+    );
+    assert!(
+        moved == third,
+        "the third turn's reply, on a machine that never saw the conversation"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
