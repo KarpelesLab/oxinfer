@@ -196,6 +196,10 @@ impl Model {
         }))
     }
 
+    pub(super) fn cache_pieces(&self) -> bool {
+        matches!(self, Model::Bpe(b) if b.o.dropout.is_none() && !b.o.ignore_merges)
+    }
+
     /// Appends the ids of `word` (one pre-tokenized piece) to `out`.
     pub fn tokenize(&self, word: &str, out: &mut Vec<u32>) -> Result<()> {
         if word.is_empty() {

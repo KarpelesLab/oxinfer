@@ -27,6 +27,28 @@ fn byte_level_bpe_with_added_tokens() {
 }
 
 #[test]
+fn repeated_bpe_pieces_use_their_own_output_ranges() {
+    let spec = r#"{
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "added_tokens": [{"id": 3, "content": "<end>", "special": true, "normalized": false}],
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": ["a b"]}
+    }"#;
+    let t = tok(spec);
+    assert!(t.model.cache_pieces());
+    // A single token, multiple tokens, a piece with no known symbols and an added token.
+    let text = "ab ba xx <end> ".repeat(100);
+    let mut out = vec![57];
+    t.tokenize(&text, None, &mut out).unwrap();
+    assert_eq!(out[0], 57);
+    assert_eq!(out[1..], [2, 1, 0, 3].repeat(100));
+    assert_eq!(t.encode_literal(&text).unwrap(), [2, 1, 0].repeat(100));
+    for setting in [r#""dropout": 0.25"#, r#""ignore_merges": true"#] {
+        let other = tok(&spec.replace(r#""merges":"#, &format!(r#"{setting}, "merges":"#)));
+        assert!(!other.model.cache_pieces());
+    }
+}
+
+#[test]
 fn template_post_processor_and_truncation() {
     let mut t = tok(r#"{
         "pre_tokenizer": {"type": "WhitespaceSplit"},

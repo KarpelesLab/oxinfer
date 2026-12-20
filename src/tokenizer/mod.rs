@@ -1061,13 +1061,12 @@ impl Tokenizer {
         }
     }
 
-    /// The ids of one text (added tokens, normalizer, pre-tokenizer, model). With `limit`, the
-    /// pieces are tokenized from the truncated end only until that many ids are reached (the
-    /// reference's early truncation: later pieces are dropped).
-    fn tokenize(&self, text: &str, limit: Option<(usize, Direction)>, ids: &mut Vec<u32>) -> Result<()> {
-        let mut segs = Vec::new();
-        self.splits(text, false, &mut segs);
-        let Some((max, dir)) = limit else {
+    /// Reuse deterministic BPE results within one long prompt. The entries
+    /// borrow the split text and point into the output, so they neither copy
+    /// strings nor retain prompt content across calls.
+    fn tokenize_pieces(&self, segs: Vec<Seg>, ids: &mut Vec<u32>) -> Result<()> {
+        const MAX_PIECES: usize = 4096;
+        if segs.len() < 64 || !self.model.cache_pieces() {
             for seg in segs {
                 match seg {
                     Seg::Token(id) => ids.push(id),
@@ -1075,6 +1074,35 @@ impl Tokenizer {
                 }
             }
             return Ok(());
+        }
+        let mut seen = HashMap::new();
+        for seg in &segs {
+            match seg {
+                Seg::Token(id) => ids.push(*id),
+                Seg::Text(p) => {
+                    if let Some(&(start, end)) = seen.get(p.s.as_str()) {
+                        ids.extend_from_within(start..end);
+                    } else {
+                        let start = ids.len();
+                        self.model.tokenize(&p.s, ids)?;
+                        if seen.len() < MAX_PIECES {
+                            seen.insert(p.s.as_str(), (start, ids.len()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The ids of one text (added tokens, normalizer, pre-tokenizer, model). With `limit`, the
+    /// pieces are tokenized from the truncated end only until that many ids are reached (the
+    /// reference's early truncation: later pieces are dropped).
+    fn tokenize(&self, text: &str, limit: Option<(usize, Direction)>, ids: &mut Vec<u32>) -> Result<()> {
+        let mut segs = Vec::new();
+        self.splits(text, false, &mut segs);
+        let Some((max, dir)) = limit else {
+            return self.tokenize_pieces(segs, ids);
         };
         let mut parts: Vec<Vec<u32>> = Vec::new();
         let mut total = 0;
@@ -1115,12 +1143,7 @@ impl Tokenizer {
         let mut segs = Vec::new();
         self.splits(text, true, &mut segs);
         let mut ids = Vec::with_capacity(text.len() / 3 + 4);
-        for seg in segs {
-            match seg {
-                Seg::Token(id) => ids.push(id),
-                Seg::Text(p) => self.model.tokenize(&p.s, &mut ids)?,
-            }
-        }
+        self.tokenize_pieces(segs, &mut ids)?;
         Ok(ids)
     }
 
