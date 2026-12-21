@@ -1157,6 +1157,8 @@ pub struct TextStream {
     thinking: bool,
     /// Whether the reply starts inside a thinking block.
     think0: bool,
+    /// No tool call is looked for: a raw continuation is all text ([`TextStream::continuing`]).
+    no_calls: bool,
     tags: Option<Tags>,
     /// The token that opens a message header and those that end it ([`ChatFormat::message_header`]).
     header: Option<(u32, Vec<u32>)>,
@@ -1342,6 +1344,7 @@ impl TextStream {
             call_seen: false,
             thinking: fmt.starts_in_thinking(think),
             think0: fmt.starts_in_thinking(think),
+            no_calls: false,
             tags,
             header: fmt
                 .message_header()
@@ -1385,8 +1388,12 @@ impl TextStream {
     /// that ends inside a message, a reply given to continue) what the model writes is text
     /// from its first token, where it was read as a header that never ended and nothing of it
     /// was shown.
+    ///
+    /// No tool call is looked for: what the model writes after a call's opening token is text
+    /// of the continuation too (it was cut there, its tokens counted and not returned).
     pub fn continuing(fmt: &dyn ChatFormat, tok: &Tokenizer, context: &[u32]) -> Self {
         let mut s = Self::new(fmt, false, tok);
+        (s.call, s.lead, s.no_calls) = (None, None, true);
         if let Some(r) = &mut s.recips {
             let last = context.iter().rposition(|&t| t == r.open || t == r.sep);
             r.start = last.filter(|&i| context[i] == r.open).map(|i| context[i + 1..].to_vec());
@@ -1439,7 +1446,7 @@ impl TextStream {
                         self.thinking = opens;
                         return true;
                     }
-                    t.called |= opens && name == t.calls && !self.thinking;
+                    t.called |= opens && name == t.calls && !self.thinking && !self.no_calls;
                 }
             } else if let Some((_, name)) = &mut t.tag {
                 name.push(id);
@@ -1531,7 +1538,7 @@ impl TextStream {
                         let (opens, name) = tag.take().unwrap_or_default();
                         if name == t.think {
                             thinking = opens;
-                        } else if opens && name == t.calls && !thinking {
+                        } else if opens && name == t.calls && !thinking && !self.no_calls {
                             break;
                         }
                     } else if let Some((_, name)) = &mut tag {
@@ -1676,7 +1683,8 @@ impl TextStream {
             let toggle = if self.thinking { m.m.think_close } else { m.m.think_open };
             let at = |mark: &str| rest.find(mark).filter(|_| !mark.is_empty());
             // (Calls are not looked for inside a thinking block.)
-            let call = if self.thinking { None } else { at(m.m.call) };
+            let calls = !self.thinking && !self.no_calls;
+            let call = if calls { at(m.m.call) } else { None };
             let next = match (at(toggle), call) {
                 (Some(t), Some(c)) if c < t => Some((c, true)),
                 (Some(t), _) => Some((t, false)),
@@ -1688,7 +1696,7 @@ impl TextStream {
                     0
                 } else {
                     let lead = |mark: &str| partial_suffix(rest, &format!("\n{mark}")).max(partial_suffix(rest, mark));
-                    lead(toggle).max(if self.thinking { 0 } else { lead(m.m.call) })
+                    lead(toggle).max(if calls { lead(m.m.call) } else { 0 })
                 };
                 shown.push_str(&rest[..rest.len() - hold]);
                 m.raw += rest.len() - hold;

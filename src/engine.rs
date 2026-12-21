@@ -9791,6 +9791,34 @@ mod tests {
         }
     }
 
+    /// A raw completion is text: what the model writes after a tool call's opening token is
+    /// the completion's too (no chat format reads calls in it), streamed and returned.
+    #[test]
+    fn completions_keep_the_text_after_a_call_token() {
+        let dir = crate::testdir::path("completion-call-token");
+        let _ = std::fs::remove_dir_all(&dir);
+        write_reuse_model("qwen3", &dir);
+        let mut o = cpu_options();
+        o.set("lookup", "0").unwrap();
+        let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        let written = "Hi <tool_call>\n{\"a\": 1}\n</tool_call> bye";
+        let forced = e.tokenizer().encode(written, false).unwrap().get_ids().to_vec();
+        assert!(forced.contains(&e.tokenizer().token_to_id("<tool_call>").unwrap()));
+        e.config_mut().max_tokens = forced.len();
+        e.set_token_hook(Some(Box::new(Forced(forced))));
+        let mut streamed = String::new();
+        let r = e
+            .complete("Say", &mut |d: &Delta| {
+                streamed.push_str(d.text);
+                Flow::Continue
+            })
+            .unwrap();
+        assert!(r.text.ends_with(" bye"), "{:?}", r.text);
+        assert_eq!(streamed, r.text);
+        drop(e);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Two Nemotron-H models loaded with the same backend can name different devices in
     /// ModelInfo (the server's Status view and /v1/cluster).
     #[test]
