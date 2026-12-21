@@ -30,6 +30,8 @@
 //! load to bf16 / `--quant q8` / `q4`) and its llama.cpp GGUF conversions (`nemotron_h_moe` with
 //! the 327,680-row vocabulary), whose tokenizer folder is fetched from NVIDIA's repository.
 
+#[doc(hidden)]
+pub mod tiny;
 pub mod vit;
 
 use crate::clock::Instant;

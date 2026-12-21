@@ -1738,6 +1738,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::fish::tiny::run_tower),
     );
     add(
+        "nemotron-image-vit",
+        &|d| oxinfer::nemotron_image::tiny::write_vit(d).unwrap(),
+        Box::new(oxinfer::nemotron_image::tiny::run_vit),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
@@ -2008,6 +2013,8 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("sd-unet", "config.json", "/cross_attention_dim", json!(3)),
         ("sd-unet", "config.json", "/block_out_channels", json!([])),
         ("sd-unet", "config.json", "/block_out_channels", json!([32])),
+        ("nemotron-image-vit", "config.json", "/layers", json!(1u64 << 20)),
+        ("nemotron-image-vit", "config.json", "/clamp_range/0", json!(3)),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)
