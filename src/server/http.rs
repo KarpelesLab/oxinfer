@@ -191,18 +191,28 @@ thread_local! {
 ///
 /// Not seen on the socket, as by [`client_left`]: a client that sent something more before it
 /// closed (over TLS, the alert that says it closes).
+///
+/// On Windows only the streamed body is watched: a copy of the socket there (a second handle
+/// held by the request's task) made the server's answers end with a reset the clients saw
+/// (os error 10054, `tests/cluster.rs` on the Windows CI job), so an answer that is not
+/// streamed is found out at its write, as before.
 pub(crate) fn client_probe() -> Option<super::activity::ClientProbe> {
     if let Some(tx) = STREAM.with(|s| s.borrow().clone()) {
         return Some(Box::new(move || tx.upgrade().is_none_or(|tx| !tx.is_closed())));
     }
-    let stream = CLIENT.with(|c| c.get().0);
-    if stream.is_null() {
-        return None;
+    #[cfg(windows)]
+    return None;
+    #[cfg(not(windows))]
+    {
+        let stream = CLIENT.with(|c| c.get().0);
+        if stream.is_null() {
+            return None;
+        }
+        // SAFETY: as in `client_left`: set by `serve` on this thread, from a borrow it holds
+        // until its `Serving` clears the pointer.
+        let copy = unsafe { &*stream }.try_clone().ok()?;
+        Some(Box::new(move || still_there(&copy)))
     }
-    // SAFETY: as in `client_left`: set by `serve` on this thread, from a borrow it holds
-    // until its `Serving` clears the pointer.
-    let copy = unsafe { &*stream }.try_clone().ok()?;
-    Some(Box::new(move || still_there(&copy)))
 }
 
 /// Whether the peer of `tcp` has not closed it: a peek that waits for nothing (bytes waiting,
@@ -220,24 +230,6 @@ fn still_there(tcp: &TcpStream) -> bool {
             std::io::Error::last_os_error().kind(),
             ErrorKind::WouldBlock | ErrorKind::Interrupted
         ),
-    }
-}
-
-/// [`still_there`] on Windows: a poll that does not wait, then a peek of what it found.
-#[cfg(windows)]
-fn still_there(tcp: &TcpStream) -> bool {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-    let mut fd = WSAPOLLFD {
-        fd: tcp.as_raw_socket() as usize,
-        events: POLLRDNORM,
-        revents: 0,
-    };
-    // SAFETY: one writable WSAPOLLFD, whose socket is borrowed for the whole call.
-    match unsafe { WSAPoll(&mut fd, 1, 0) } {
-        0 => true,
-        n if n > 0 => tcp.peek(&mut [0u8; 1]).is_ok_and(|n| n > 0),
-        _ => true,
     }
 }
 

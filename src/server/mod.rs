@@ -2818,7 +2818,8 @@ mod tests {
             }
         };
         let tokens = || api.activity.tokens_total();
-        for stream in [true, false] {
+        // (Windows watches only a streamed body: `http::client_probe`.)
+        for stream in [true, false].into_iter().filter(|&s| s || !cfg!(windows)) {
             let base = tokens();
             let mut s = send(stream);
             if stream {
@@ -2836,14 +2837,16 @@ mod tests {
             assert!(after < 100, "stream {stream}: {after} tokens after the client left");
         }
         // One request runs, the next waits for the model and leaves: it is gone at once.
-        let first = send(false);
-        wait("tokens", &|| api.requests().len() == 1 && tokens() > 0, Duration::from_secs(60));
-        let second = send(false);
-        wait("the second request", &|| api.requests().len() == 2, Duration::from_secs(60));
-        drop(second);
-        wait("the second request ends", &|| api.requests().len() == 1, Duration::from_secs(5));
-        drop(first);
-        wait("the first request ends", &|| api.requests().is_empty(), Duration::from_secs(15));
+        if !cfg!(windows) {
+            let first = send(false);
+            wait("tokens", &|| api.requests().len() == 1 && tokens() > 0, Duration::from_secs(60));
+            let second = send(false);
+            wait("the second request", &|| api.requests().len() == 2, Duration::from_secs(60));
+            drop(second);
+            wait("the second request ends", &|| api.requests().len() == 1, Duration::from_secs(5));
+            drop(first);
+            wait("the first request ends", &|| api.requests().is_empty(), Duration::from_secs(15));
+        }
         *watch::lock(&api.hang) = None;
         running.stop().unwrap();
         drop(api);
