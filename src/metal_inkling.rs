@@ -27,7 +27,8 @@
 //! rings have the host's layout.
 
 use super::decode::{
-    FastEnc, Fns, MvFmt, MvMode, MvParams, MvWeight, MvkPipe, begin_enc, encode_mv, end_commit, end_timed, run_concurrent, wait_timed,
+    FastEnc, Fns, MvFmt, MvMode, MvParams, MvWeight, MvkPipe, begin_enc, encode_mv, end_commit, end_timed, mv_short, run_concurrent,
+    wait_timed,
 };
 use super::{GGUF_GPU_TYPES, Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::generate::Chain;
@@ -811,6 +812,10 @@ struct Dw {
     /// Runtime LoRA updates of the matrix (`crate::lora`), applied beside it.
     lora: Vec<LoraDev>,
     one: (Id, usize, usize),
+    /// Passes of one token over rows of at most 16 chunks (the loop's gates' forget / gain rows
+    /// of 64): `mvs_<fmt>_<L>` ([`mv_short`]), `one`'s results (`one` is then a row a
+    /// threadgroup of 32 threads, of which the row's chunks keep a lane or two busy).
+    short: Option<(Id, usize, usize)>,
     /// Passes of one token, where the one-token matvec runs a row per SIMD-group: the same
     /// matvec followed by the convolution after the attention (`ink_mvc_*`).
     mvc: Option<Id>,
@@ -1760,6 +1765,10 @@ impl InkMetal {
             };
             let (nr1, ks1) = if specialized(w.fmt) { (1, ks) } else { (2, 4) };
             let one = (be.mv_pipe(w.fmt, nr1, ks1).context("mv pipeline")?, nr1, ks1);
+            let short = match mv_short(w.fmt, n_in) {
+                Some((nr, ks)) if (nr1, ks1) == (1, 1) => be.mv_pipe(w.fmt, nr, ks).map(|p| (p, nr, ks)),
+                _ => None,
+            };
             let mvc = (specialized(w.fmt) && (nr1, ks1) == (1, 1))
                 .then(|| lib.pipeline(be, &format!("ink_mvc_{}", w.fmt.name())))
                 .flatten();
@@ -1827,6 +1836,7 @@ impl InkMetal {
             }
             Ok(Dw {
                 w,
+                short,
                 mvc,
                 mvs,
                 lora,
@@ -2618,7 +2628,7 @@ impl InkMetal {
     fn mv_base(&self, e: &Pe, c: &Cx, d: &Dw, x: usize, y: usize, t: usize, mode: MvMode) {
         let a = c.a;
         if t == 1 {
-            let (pipe, nr, ks) = d.one;
+            let (pipe, nr, ks) = d.short.unwrap_or(d.one);
             // (The profile's label: the matvec's shape.)
             e.note(((d.w.n_out << 44) | (d.w.n_in << 24) | (pipe as usize & 0xff_ffff)) as Id);
             encode_mv(&e.fe(), pipe, nr, ks, &d.w, None, (a, x * 4), (a, y * 4), mode, (a, 0));
