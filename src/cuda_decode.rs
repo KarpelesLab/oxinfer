@@ -1455,6 +1455,27 @@ impl CudaPlan<'_> {
         if bytes < STAGE_MIN || super::integrated() || !stage_on() {
             return if super::integrated() { be.dtoh(dst, src) } else { direct(dst) };
         }
+        let from = match self.staged(src, bytes) {
+            Some(Some(p)) => p as usize,
+            Some(None) => return false,
+            None => return direct(dst),
+        };
+        let (to, n) = (dst.as_mut_ptr() as usize, dst.len());
+        // 1 MB pieces on the pool's threads (one thread for a few MB is slower than the link).
+        const PIECE: usize = 1 << 18;
+        crate::pool::run(n.div_ceil(PIECE), &|i| {
+            let (a, len) = (i * PIECE, PIECE.min(n - i * PIECE));
+            // SAFETY: disjoint pieces of the staging buffer (written by the copy above) and of `dst`.
+            unsafe { std::ptr::copy_nonoverlapping((from as *const f32).add(a), (to as *mut f32).add(a), len) };
+        });
+        true
+    }
+
+    /// Copies `bytes` from the device at `src` into the plan's page-locked buffer (made larger
+    /// when it is short): its address, valid until the next call; Some(None) when the copy
+    /// failed, None when there is no page-locked memory for it.
+    fn staged(&self, src: u64, bytes: usize) -> Option<Option<*const f32>> {
+        let be = self.be;
         let mut st = self.stage.borrow_mut();
         if st.1 < bytes {
             if !st.0.is_null() {
@@ -1464,22 +1485,14 @@ impl CudaPlan<'_> {
             let want = bytes.next_multiple_of(1 << 20);
             let mut p: *mut c_void = std::ptr::null_mut();
             if unsafe { be.cu.cuMemAllocHost_v2(&mut p, want) } != 0 {
-                return direct(dst);
+                return None;
             }
             *st = (p as *mut u8, want);
         }
         if unsafe { be.cu.cuMemcpyDtoH_v2(st.0 as *mut c_void, src, bytes) } != 0 {
-            return false;
+            return Some(None);
         }
-        let (from, to, n) = (st.0 as usize, dst.as_mut_ptr() as usize, dst.len());
-        // 1 MB pieces on the pool's threads (one thread for a few MB is slower than the link).
-        const PIECE: usize = 1 << 18;
-        crate::pool::run(n.div_ceil(PIECE), &|i| {
-            let (a, len) = (i * PIECE, PIECE.min(n - i * PIECE));
-            // SAFETY: disjoint pieces of the staging buffer (written by the copy above) and of `dst`.
-            unsafe { std::ptr::copy_nonoverlapping((from as *const f32).add(a), (to as *mut f32).add(a), len) };
-        });
-        true
+        Some(Some(st.0 as *const f32))
     }
 
     /// The buffers a one-token launch of the op of recurrent state `i` reads and writes: the
@@ -6876,27 +6889,56 @@ impl CudaPlan<'_> {
         }
         self.ran.store(true, Ordering::Relaxed);
         let ts = std::time::Instant::now();
-        let mut kvo = vec![0f32; self.kvout.1];
-        if !kvo.is_empty() && !dtoh(&mut kvo, self.kvout.0) {
-            return false;
-        }
+        // The new keys and values: into the page-locked buffer (on a discrete card), then from
+        // there into every row's caches in one parallel region (8 rows of Llama-3.2-1B: 0.5
+        // MB, 75 us down into pageable memory and 100 us of appends one after the other
+        // before).
+        let kvb = self.kvout.1 * 4;
+        let pinned = if kvb > 0 && !super::integrated() && stage_on() {
+            match self.staged(self.kvout.0, kvb) {
+                Some(Some(p)) => Some(p),
+                Some(None) => return false,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut kvo_own = Vec::new();
+        let kvo: &[f32] = match pinned {
+            // SAFETY: the page-locked buffer holds the `kvout.1` floats just copied, untouched
+            // until the next copy into it (after this step).
+            Some(p) => unsafe { std::slice::from_raw_parts(p, self.kvout.1) },
+            None => {
+                kvo_own.resize(self.kvout.1, 0f32);
+                if !kvo_own.is_empty() && !dtoh(&mut kvo_own, self.kvout.0) {
+                    return false;
+                }
+                &kvo_own
+            }
+        };
         let tk = std::time::Instant::now();
-        for (j, r) in rows.iter_mut().enumerate() {
-            // SAFETY: as above.
-            let ms = unsafe { &mut *mss[j] };
-            let mut o = 0;
-            for (i, (m, c)) in ms.kv.iter_mut().zip(r.kv.iter_mut()).enumerate() {
-                let row = self.kv[i].0 * self.kv[i].1;
-                let tr = self.tokens * row;
-                c.push(
-                    &kvo[o + j * row..o + (j + 1) * row],
-                    &kvo[o + tr + j * row..o + tr + (j + 1) * row],
-                    1,
-                );
+        {
+            let mut items: Vec<(&mut crate::model::LayerCache, &[f32], &[f32])> = Vec::new();
+            for (j, r) in rows.iter_mut().enumerate() {
+                // SAFETY: as above.
+                let ms = unsafe { &mut *mss[j] };
+                let mut o = 0;
+                for (i, (m, c)) in ms.kv.iter_mut().zip(r.kv.iter_mut()).enumerate() {
+                    let row = self.kv[i].0 * self.kv[i].1;
+                    let tr = self.tokens * row;
+                    items.push((
+                        &mut **c,
+                        &kvo[o + j * row..o + (j + 1) * row],
+                        &kvo[o + tr + j * row..o + tr + (j + 1) * row],
+                    ));
+                    m.synced = r.pos + 1;
+                    o += 2 * tr;
+                }
+            }
+            crate::model::LayerCache::push_all(&mut items, 1);
+            for (c, _, _) in items.iter_mut() {
                 c.kept = c.len;
                 c.kept_k = c.len;
-                m.synced = r.pos + 1;
-                o += 2 * tr;
             }
         }
         if tr {

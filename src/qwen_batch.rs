@@ -312,7 +312,16 @@ impl QwenModel<'_> {
             })
             .collect();
         let mut hidden = crate::kernels::zeros(b * h);
-        let mut logits = crate::kernels::zeros(b * v);
+        // The step's logits: a buffer this thread keeps from step to step (4.1 MB for 8 rows
+        // over a 128k vocabulary: made anew, its pages were touched at every step), split
+        // into the rows' own vectors across the pool.
+        thread_local! {
+            static LOGITS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut logits = LOGITS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        if logits.len() < b * v {
+            logits = crate::kernels::zeros(b * v);
+        }
         type Part<'a> = (
             &'a mut crate::gpu::decode::Slot,
             Vec<&'a mut LayerCache>,
@@ -367,9 +376,9 @@ impl QwenModel<'_> {
             })
             .collect();
         let ok = if aside {
-            plan.step_rows_aside(&mut rows, &mut spares, &mut hidden, Some(&mut logits))
+            plan.step_rows_aside(&mut rows, &mut spares, &mut hidden, Some(&mut logits[..b * v]))
         } else {
-            plan.step_rows(&mut rows, &mut hidden, Some(&mut logits))
+            plan.step_rows(&mut rows, &mut hidden, Some(&mut logits[..b * v]))
         };
         drop(rows);
         drop(parts);
@@ -400,7 +409,9 @@ impl QwenModel<'_> {
             s.rec_span = None;
             s.pos += 1;
         }
-        Some(self.prompt_heads(sess, &hidden, logits.chunks(v).map(<[f32]>::to_vec).collect()))
+        let rows = split_rows(&logits[..b * v], v);
+        LOGITS.with(|l| *l.borrow_mut() = logits);
+        Some(self.prompt_heads(sess, &hidden, rows))
     }
 }
 
