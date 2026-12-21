@@ -4523,7 +4523,11 @@ pub fn fast_exp(x: f32) -> f32 {
     let fx = (x * std::f32::consts::LOG2_E).round();
     let r = (x - fx * 0.693_359_4) - fx * -2.121_944_4e-4;
     let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_888_9)))));
-    f32::from_bits(((fx as i32 + 127) << 23) as u32) * p
+    // `fx as i32` for the integer `fx` (-126 to 127 here) without Rust's saturating conversion,
+    // which the vectorizer leaves as a scalar conversion and two compares per lane: added to
+    // 1.5 * 2^23 it is exact, and its bits less those of 1.5 * 2^23 are the integer.
+    let fi = (fx + 12_582_912.0).to_bits() as i32 - 0x4B40_0000;
+    f32::from_bits(((fi + 127) << 23) as u32) * p
 }
 
 /// GELU with tanh approximation (`gelu_pytorch_tanh`): x * sigmoid(2 * sqrt(2/pi) * (x + 0.044715 x^3)).
@@ -4629,7 +4633,51 @@ pub fn apply_rope_interleaved(v: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-pub fn softmax_inplace(x: &mut [f32]) {
+/// [`softmax_inplace`] on each of `rows` (disjoint rows of `len` values at `ptr`), in the same
+/// bits: the sums, the one serial chain of a row, run up to eight rows side by side (each row's
+/// values still added in its own order), so that the latency of one add is not paid per value.
+///
+/// # Safety
+/// Every row is valid for reads and writes of its length, and no two overlap.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) unsafe fn softmax_rows(rows: &[(*mut f32, usize)]) {
+    const G: usize = 8;
+    for rs in rows.chunks(G) {
+        let mut sums = [0f32; G];
+        // SAFETY: per the contract.
+        let xs: [&mut [f32]; G] = std::array::from_fn(|r| match rs.get(r) {
+            Some(&(p, n)) => unsafe { std::slice::from_raw_parts_mut(p, n) },
+            None => &mut [],
+        });
+        let mut xs = xs;
+        for x in xs.iter_mut() {
+            softmax_exp(x);
+        }
+        let common = xs[..rs.len()].iter().map(|x| x.len()).min().unwrap_or(0);
+        if rs.len() == G {
+            for j in 0..common {
+                for (s, x) in sums.iter_mut().zip(&xs) {
+                    *s += x[j];
+                }
+            }
+        } else {
+            for j in 0..common {
+                for (s, x) in sums.iter_mut().zip(&xs[..rs.len()]) {
+                    *s += x[j];
+                }
+            }
+        }
+        for (s, x) in sums.iter_mut().zip(xs[..rs.len()].iter_mut()) {
+            for v in &x[common..] {
+                *s += *v;
+            }
+            softmax_scale(x, *s);
+        }
+    }
+}
+
+/// The first half of [`softmax_inplace`]: `x[i] = exp(x[i] - max)`.
+fn softmax_exp(x: &mut [f32]) {
     // The maximum over 8 lanes (any order gives the same maximum).
     let (c8, tail) = x.as_chunks::<8>();
     let mut m8 = [f32::NEG_INFINITY; 8];
@@ -4639,7 +4687,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
         }
     }
     let max = m8.iter().chain(tail).copied().fold(f32::NEG_INFINITY, f32::max);
-    // The exponentials at the CPU's vector width, then their sum in order as before.
+    // The exponentials at the CPU's vector width.
     wide(
         #[inline(always)]
         || {
@@ -4648,10 +4696,10 @@ pub fn softmax_inplace(x: &mut [f32]) {
             }
         },
     );
-    let mut sum = 0f32;
-    for v in x.iter() {
-        sum += *v;
-    }
+}
+
+/// The last step of [`softmax_inplace`]: `x` times `1 / sum`.
+fn softmax_scale(x: &mut [f32], sum: f32) {
     let inv = 1.0 / sum;
     wide(
         #[inline(always)]
@@ -4663,9 +4711,83 @@ pub fn softmax_inplace(x: &mut [f32]) {
     );
 }
 
+pub fn softmax_inplace(x: &mut [f32]) {
+    softmax_exp(x);
+    // The exponentials' sum in order.
+    let mut sum = 0f32;
+    for v in x.iter() {
+        sum += *v;
+    }
+    softmax_scale(x, sum);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `softmax_rows` gives every row `softmax_inplace`'s bits: rows of different lengths (empty,
+    /// shorter than the others, past a group of eight) and groups that are not full.
+    #[test]
+    fn softmax_rows_match_softmax_inplace() {
+        let mut seed = 5u64;
+        let mut r = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) % 20001) as f32 / 1000.0 - 10.0
+        };
+        for lens in [
+            vec![300usize; 8],
+            vec![5, 0, 17, 300, 299, 1, 64, 65, 66, 2, 300],
+            vec![9, 3],
+            vec![],
+        ] {
+            let mut rows: Vec<Vec<f32>> = lens.iter().map(|&n| (0..n).map(|_| r()).collect()).collect();
+            let want: Vec<Vec<f32>> = rows
+                .iter()
+                .map(|x| {
+                    let mut x = x.clone();
+                    softmax_inplace(&mut x);
+                    x
+                })
+                .collect();
+            let ptrs: Vec<(*mut f32, usize)> = rows.iter_mut().map(|x| (x.as_mut_ptr(), x.len())).collect();
+            // SAFETY: the rows are separate vectors.
+            unsafe { softmax_rows(&ptrs) };
+            let bits = |v: &[Vec<f32>]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&rows), bits(&want), "lengths {lens:?}");
+        }
+    }
+
+    /// `fast_exp`'s integer step gives the bits of the saturating conversion it replaced, over
+    /// the clamped range and past it (and NaN stays NaN).
+    #[test]
+    fn fast_exp_keeps_its_bits() {
+        let old = |x: f32| {
+            let x = x.clamp(-87.0, 88.0);
+            let fx = (x * std::f32::consts::LOG2_E).round();
+            let r = (x - fx * 0.693_359_4) - fx * -2.121_944_4e-4;
+            let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_888_9)))));
+            f32::from_bits(((fx as i32 + 127) << 23) as u32) * p
+        };
+        let mut xs: Vec<f32> = (-2_000_000..=2_000_000).map(|i| i as f32 * 5e-5).collect();
+        xs.extend([
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            -87.0,
+            88.0,
+            -86.6,
+            87.9,
+            0.0,
+            -0.0,
+        ]);
+        for &x in &xs {
+            assert_eq!(fast_exp(x).to_bits(), old(x).to_bits(), "exp({x})");
+        }
+        assert!(fast_exp(f32::NAN).is_nan());
+        let mut v = xs.clone();
+        wide(|| v.iter_mut().for_each(|x| *x = fast_exp(*x)));
+        assert!(v.iter().zip(&xs).all(|(a, &x)| a.to_bits() == old(x).to_bits()));
+    }
     use crate::quant::{dequantize_rows, dequantize_rows_q4, quantize_act, quantize_bf16, quantize_q4};
 
     /// `sum_squares` is the 16-lane sum it documents (lanes in order, then the tail), and close

@@ -3821,7 +3821,9 @@ fn attention_blocked<T: crate::kernels::KvElem>(
     #[cfg(target_arch = "x86_64")]
     let tiles = crate::kernels::simd::avx512() && hd.is_multiple_of(8) && rep * tb <= TILE_ROWS && attn_tiles();
     crate::pool::run(nblocks * n_kv, &|task| {
-        let (blk, kvh) = (task / n_kv, task % n_kv);
+        // The tasks of one KV head together: the threads at work read the same keys and values,
+        // which then come from the shared cache rather than each its own from memory.
+        let (blk, kvh) = (task % nblocks, task / nblocks);
         let (t0, t1) = (blk * tb, ((blk + 1) * tb).min(t));
         let blo = (t0..t1).map(lo_of).min().unwrap();
         let bhi = (t0..t1).map(hi_of).max().unwrap();
@@ -3884,13 +3886,27 @@ fn attention_blocked<T: crate::kernels::KvElem>(
                 }
                 c0 = c1;
             }
+            // Every row of the block, the rows side by side (`softmax_inplace`'s bits).
+            let scp = sc.as_mut_ptr();
+            const SM_ROWS: usize = 32;
+            let mut rows = [(std::ptr::null_mut(), 0); SM_ROWS];
+            let mut n = 0;
             for ti in t0..t1 {
                 let (lo, hi) = (lo_of(ti), hi_of(ti));
                 for h in 0..rep {
                     let row = ((ti - t0) * rep + h) * width;
-                    softmax_inplace(&mut sc[row + lo - blo..row + hi.max(lo) - blo]);
+                    // SAFETY: the row's scores `lo..hi` are inside its `width`.
+                    rows[n] = (unsafe { scp.add(row + lo - blo) }, hi.max(lo) - lo);
+                    n += 1;
+                    if n == SM_ROWS {
+                        // SAFETY: the rows are disjoint ranges of `sc`.
+                        unsafe { crate::kernels::softmax_rows(&rows[..n]) };
+                        n = 0;
+                    }
                 }
             }
+            // SAFETY: as above.
+            unsafe { crate::kernels::softmax_rows(&rows[..n]) };
             // SAFETY: tasks write disjoint ranges of `out` (the block's tokens, this KV head's
             // query heads).
             let o_of = |ti: usize| unsafe { std::slice::from_raw_parts_mut(op.get().add((ti * nh + kvh * rep) * hd), rep * hd) };

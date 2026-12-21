@@ -236,16 +236,56 @@ pub(crate) unsafe fn transpose_keys16<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k 
     unsafe {
         let z = _mm256_setzero_ps();
         let rows: [*const T; TILE_KEYS] = std::array::from_fn(|k| if k < nk { key(k).as_ptr() } else { std::ptr::null() });
-        for e0 in (0..hd).step_by(8) {
-            // 8 elements of every key, then a 16 x 8 -> 8 x 16 transposition through memory.
-            let mut blk = [[0f32; 8]; TILE_KEYS];
-            for (k, b) in blk.iter_mut().enumerate() {
-                let v = if k < nk { T::ld8(rows[k].add(e0)) } else { z };
-                _mm256_storeu_ps(b.as_mut_ptr(), v);
+        // Lane permutations of the three rounds below (`idx < 16` the first register's lane).
+        const fn idx(round: usize, out: usize) -> [i32; 16] {
+            let mut v = [0i32; 16];
+            let mut l = 0;
+            while l < 16 {
+                v[l] = match round {
+                    // Keys 4m..4m+3, elements 4h..4h+3 (lane = key * 4 + element) from the
+                    // registers of keys 4m, 4m+1 and 4m+2, 4m+3 (lane = key % 2 * 8 + element).
+                    0 => ((l / 4) / 2 * 16 + (l / 4) % 2 * 8 + 4 * out + l % 4) as i32,
+                    // Keys 8n..8n+7, elements 2g, 2g+1 (lane = key * 2 + element).
+                    1 => ((l / 2) / 4 * 16 + (l / 2) % 4 * 4 + 2 * out + l % 2) as i32,
+                    // Keys 0..15 of element `e` (lane = key).
+                    _ => (l / 8 * 16 + l % 8 * 2 + out) as i32,
+                };
+                l += 1;
             }
-            for i in 0..8 {
-                let col: [f32; TILE_KEYS] = std::array::from_fn(|k| blk[k][i]);
-                _mm512_storeu_ps(kt.add((e0 + i) * TILE_KEYS), _mm512_loadu_ps(col.as_ptr()));
+            v
+        }
+        let ld = |i: [i32; 16]| _mm512_loadu_si512(i.as_ptr() as *const __m512i);
+        let (a0, a1, b0, b1, c0, c1) = (
+            ld(idx(0, 0)),
+            ld(idx(0, 1)),
+            ld(idx(1, 0)),
+            ld(idx(1, 1)),
+            ld(idx(2, 0)),
+            ld(idx(2, 1)),
+        );
+        for e0 in (0..hd).step_by(8) {
+            // 8 elements of every key (two keys a register), then a 16 x 8 -> 8 x 16
+            // transposition in three rounds of two-register permutes.
+            let row = |k: usize| if k < nk { T::ld8(rows[k].add(e0)) } else { z };
+            let zk: [__m512; 8] = std::array::from_fn(|k| {
+                let lo = _mm512_castps256_ps512(row(2 * k));
+                _mm512_castpd_ps(_mm512_insertf64x4::<1>(_mm512_castps_pd(lo), _mm256_castps_pd(row(2 * k + 1))))
+            });
+            let y: [[__m512; 2]; 4] = std::array::from_fn(|m| {
+                [
+                    _mm512_permutex2var_ps(zk[2 * m], a0, zk[2 * m + 1]),
+                    _mm512_permutex2var_ps(zk[2 * m], a1, zk[2 * m + 1]),
+                ]
+            });
+            for h in 0..2 {
+                for g in 0..2 {
+                    let (bi, x) = if g == 0 { (b0, 0) } else { (b1, 1) };
+                    let x0 = _mm512_permutex2var_ps(y[0][h], bi, y[1][h]);
+                    let x1 = _mm512_permutex2var_ps(y[2][h], bi, y[3][h]);
+                    let e = e0 + 4 * h + 2 * x;
+                    _mm512_storeu_ps(kt.add(e * TILE_KEYS), _mm512_permutex2var_ps(x0, c0, x1));
+                    _mm512_storeu_ps(kt.add((e + 1) * TILE_KEYS), _mm512_permutex2var_ps(x0, c1, x1));
+                }
             }
         }
     }
