@@ -169,8 +169,8 @@ pub fn write_tiny(dir: &Path, layout: usize, j: Value) -> (NemotronConfig, Value
 
 /// The checkpoint [`write_tiny`] wrote into `dir` in transformers' layout (0) as the GGUF file
 /// `path`, as llama.cpp converts the releases (`nemotron_h_moe`, float32; the metadata the
-/// config is read from, no tokenizer). `four`: every shape with four sizes, ones after the
-/// tensor's own, as some converters write them.
+/// config is read from, and the folder's `tokenizer.json` when it has one). `four`: every
+/// shape with four sizes, ones after the tensor's own, as some converters write them.
 pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Result<()> {
     use crate::deepseek4::tiny::{Meta, gguf_bytes};
     let files = ModelFiles::open(dir, true)?;
@@ -263,5 +263,38 @@ pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Re
         ),
         ("nemotron_h_moe.expert_weights_scale", Meta::F32(c.routed_scaling_factor as f32)),
     ];
+    // The tokenizer, when the folder has one ([`write_engine_model`]'s byte tokenizer): the
+    // model vocabulary by id, the added tokens as control tokens, ids past them unused.
+    let mut meta: Vec<(String, Meta)> = meta.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    if let Ok(b) = std::fs::read(dir.join("tokenizer.json")) {
+        let tok: Value = serde_json::from_slice(&b)?;
+        let mut tokens: Vec<String> = (0..v).map(|i| format!("<unused{i}>")).collect();
+        let mut types = vec![5i32; v];
+        let mut set = |id: &Value, text: &str, ty: i32| -> Result<()> {
+            let id = id.as_u64().context("write_gguf: token id")? as usize;
+            *tokens.get_mut(id).context("write_gguf: a token id past the vocabulary")? = text.to_string();
+            types[id] = ty;
+            Ok(())
+        };
+        for (text, id) in tok["model"]["vocab"].as_object().context("write_gguf: tokenizer vocabulary")? {
+            set(id, text, 1)?;
+        }
+        for t in tok["added_tokens"].as_array().into_iter().flatten() {
+            set(&t["id"], t["content"].as_str().unwrap_or_default(), 3)?;
+        }
+        let id = |text: &str| tokens.iter().position(|t| t == text).map(|i| i as u32);
+        let eos = id("<|im_end|>").or(id("<|endoftext|>")).context("write_gguf: no EOS token")?;
+        meta.push(("tokenizer.ggml.model".into(), Meta::Str("gpt2")));
+        meta.push(("tokenizer.ggml.pre".into(), Meta::Str("llama-bpe")));
+        meta.push(("tokenizer.ggml.tokens".into(), Meta::Strs(tokens)));
+        meta.push(("tokenizer.ggml.token_type".into(), Meta::I32s(types)));
+        meta.push(("tokenizer.ggml.merges".into(), Meta::Strs(Vec::new())));
+        meta.push(("tokenizer.ggml.eos_token_id".into(), Meta::U32(eos)));
+        meta.push(("tokenizer.ggml.add_bos_token".into(), Meta::Bool(false)));
+    }
+    let meta: Vec<(&str, Meta)> = meta
+        .iter_mut()
+        .map(|(k, v)| (k.as_str(), std::mem::replace(v, Meta::Bool(false))))
+        .collect();
     std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }

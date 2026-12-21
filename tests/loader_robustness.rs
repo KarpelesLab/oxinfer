@@ -2224,6 +2224,11 @@ fn gguf_models() -> Vec<(&'static str, PathBuf)> {
         glimmer::tiny::write_engine_model(src).unwrap();
         glimmer::tiny::write_tiny_gguf(src, f).unwrap();
     });
+    add("nemotron", &|src, f| {
+        nemotron::tiny::write_engine_model(src, json!({}));
+        let c = nemotron::NemotronConfig::load(src).unwrap();
+        nemotron::tiny::write_gguf(src, f, &c, false).unwrap();
+    });
     out
 }
 
