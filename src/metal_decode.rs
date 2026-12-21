@@ -88,7 +88,7 @@ pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: 
 
 /// The row counts [`mvk_rows_m3`] tells apart (besides [`MVK_FEW_ROWS`] and [`MVK_TALL`]): the
 /// kernels are compiled for one matrix of each ([`format_kernels_src`]).
-const MVK_M3_ROWS: [usize; 2] = [2048, 4096];
+const MVK_M3_ROWS: [usize; 3] = [256, 2048, 4096];
 
 /// [`mvk_variant`]'s choices on M3-class GPUs for steps of 2 to 8 tokens (the batched rows of
 /// concurrent requests) where they differ from [`mvk_table_m3`] / [`mvk_table`] /
@@ -109,9 +109,11 @@ const MVK_M3_ROWS: [usize; 2] = [2048, 4096];
 ///   82.7; Q4_K rows of one chunk a lane: 2048 rows at 2 tokens 34.0 / 23.9, at 4-5 on four
 ///   packed rows (41.0 / 35.7 at 4); 4096 rows at 2 tokens two packed rows 45.1 / 36.7, at 5
 ///   81.6 / 70.5.
-/// - Q8_0: 256 x 8192 on two half rows from 4 tokens (8 tokens 28.3 / 19.3); rows of 16 chunks
-///   on one SIMD-group (2048 x 512, the shared experts' down rows) two rows from 3 tokens (4
-///   tokens 13.8 / 8.5, 8 tokens 20.8 / 13.2); 2048 to 4096 rows of one chunk a lane at 6-8
+/// - Q8_0: 256 to 1023 rows of several chunks a lane (256 x 8192) on two half rows from 4
+///   tokens (8 tokens 28.3 / 19.3; fewer rows keep one: 4 x 8192 at 8 tokens 12.8, 16.5 on
+///   two); rows of 16 chunks on one SIMD-group (2048 x 512, the shared experts' down rows) two
+///   rows from 3 tokens (4 tokens 13.8 / 8.5, 8 tokens 20.8 / 13.2); 2048 to 4096 rows of one
+///   chunk a lane at 6-8
 ///   tokens four packed rows reduced token by token (2048 x 4096 at 8: 66.1 / 53.2; 4096 x 2048
 ///   on two SIMD-groups 57.5 / 49.3). At 2 tokens the first two cost Qwen4-35B-A3B 2% of its
 ///   2-row steps (`rows_bench`), so they start later.
@@ -132,14 +134,14 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
     let tall = n_out >= MVK_TALL;
     let few = n_out < MVK_FEW_ROWS;
     // (Rows of grouped-query keys and values.)
-    let narrow = !few && n_out < MVK_M3_ROWS[0];
+    let narrow = !few && n_out < MVK_M3_ROWS[1];
     Some(match (fmt, pair) {
         (MvFmt::Gguf(Q4_K), true) if ks == 4 && !long && !few => (1, if tt == 2 { OneH } else { OneP }),
         (MvFmt::Gguf(Q4_K), false) if ks == 4 && !tall && !few => match (long, tt) {
             (true, 2) => (2, Packed),
             (false, _) if narrow => (4, OneH),
-            (false, 2) if n_out >= MVK_M3_ROWS[1] => (2, Packed),
-            (false, 4 | 5) if n_out >= MVK_M3_ROWS[1] => (2, OneP),
+            (false, 2) if n_out >= MVK_M3_ROWS[2] => (2, Packed),
+            (false, 4 | 5) if n_out >= MVK_M3_ROWS[2] => (2, OneP),
             (false, 2) => (1, OneP),
             (false, 4 | 5) => (4, OneP),
             _ => return None,
@@ -153,10 +155,10 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
             _ => return None,
         },
         (MvFmt::Gguf(Q8_0), false) => match (ks, long, tt) {
-            (4, true, 4..) if few => (2, Half),
+            (4, true, 4..) if few && n_out >= MVK_M3_ROWS[0] => (2, Half),
             (1, false, 3..=4) if !few && !tall => (2, Float),
             (1, false, 5..) if !few && !tall => (2, Half),
-            (2 | 4, false, 6..) if (MVK_M3_ROWS[0]..=MVK_M3_ROWS[1]).contains(&n_out) => (4, OneP),
+            (2 | 4, false, 6..) if (MVK_M3_ROWS[1]..=MVK_M3_ROWS[2]).contains(&n_out) => (4, OneP),
             _ => return None,
         },
         _ => return None,
@@ -756,9 +758,11 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
                                     mvk_variant(f, MVK_FEW_ROWS, n_in, ks, tt, pair),
                                     mvk_variant(f, few, n_in, ks, tt, pair),
                                     mvk_variant(f, MVK_TALL, n_in, ks, tt, pair),
+                                    mvk_variant(f, MVK_M3_ROWS[0] - 1, n_in, ks, tt, pair),
                                     mvk_variant(f, MVK_M3_ROWS[0], n_in, ks, tt, pair),
                                     mvk_variant(f, MVK_M3_ROWS[1], n_in, ks, tt, pair),
-                                    mvk_variant(f, 2 * MVK_M3_ROWS[1], n_in, ks, tt, pair),
+                                    mvk_variant(f, MVK_M3_ROWS[2], n_in, ks, tt, pair),
+                                    mvk_variant(f, 2 * MVK_M3_ROWS[2], n_in, ks, tt, pair),
                                 ]
                             })
                         })
@@ -12481,6 +12485,7 @@ mod tests {
             (2049, 2048, &[6, 8]),
             (2049, 4096, &[6, 8]),
             (257, 8192, &[2, 8]),
+            (5, 8192, &[4, 8]),
             (2049, 512, &[2, 4, 5, 8]),
         ];
         let q4k: &[(usize, usize, &[usize])] = &[
