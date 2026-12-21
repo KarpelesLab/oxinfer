@@ -239,10 +239,15 @@ pub mod gemma {
                         self.i += 1;
                         return Some(Value::Array(items));
                     }
+                    let at = self.i;
                     items.push(self.value()?);
                     self.skip_ws();
                     if self.rest().starts_with(',') {
                         self.i += 1;
+                    }
+                    // An unclosed list (a call cut short) or a stray `}`: nothing was read.
+                    if self.i == at {
+                        return None;
                     }
                 }
             }
@@ -2240,6 +2245,31 @@ mod tests {
         assert_eq!(c[0].arguments["days"], json!(3));
         assert_eq!(c[0].arguments["metric"], json!(true));
         assert_eq!(c[0].arguments["tags"], json!(["a", 2]));
+    }
+
+    /// A call cut short inside a list (`max_tokens`), or a list closed by the wrong bracket,
+    /// ends the parse: it used to loop forever, pushing empty strings.
+    #[test]
+    fn gemma_unclosed_lists_end() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let raws = [
+                "<|tool_call>call:f{a:[",
+                "<|tool_call>call:f{a:[1,<|\"|>x<|\"|>",
+                "<|tool_call>call:f{a:[x",
+                "<|tool_call>call:f{a:[}<tool_call|>",
+                "<|tool_call>call:f{a:[1,,2],b:3}<tool_call|>",
+            ];
+            tx.send(raws.map(gemma::parse_calls)).ok();
+        });
+        let c = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("parse does not end");
+        for calls in &c[..4] {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "f");
+            assert!(calls[0].arguments.is_empty());
+        }
+        assert_eq!(c[4][0].arguments["a"], json!([1, "", 2]));
+        assert_eq!(c[4][0].arguments["b"], json!(3));
     }
 
     #[test]
