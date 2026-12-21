@@ -154,17 +154,23 @@ impl I8Act {
             np,
         };
         let p = (P(a.q.as_mut_ptr()), P(a.s.as_mut_ptr()), P(a.f.as_mut_ptr()), P(a.h.as_mut_ptr()));
-        let run = |g: usize| {
+        // Tasks of one group and a range of its blocks (two per thread, of 8 blocks or more): a
+        // short prompt has fewer groups than the pool has threads.
+        let chunks = (2 * crate::pool::threads()).div_ceil(groups).min(nb / 8).max(1);
+        let run = |task: usize| {
             let p = &p;
+            let (g, c) = (task / chunks, task % chunks);
+            let (b0, b1) = (nb * c / chunks, nb * (c + 1) / chunks);
             let (r, n) = rows[g];
-            // SAFETY: the caller of the GEMM checked the CPU features; each group is written by
-            // one task and reads rows inside `x`.
+            // SAFETY: the caller of the GEMM checked the CPU features; each group's blocks
+            // `b0..b1` are written by one task, which reads rows inside `x`.
             unsafe {
                 quantize_group(
                     x.as_ptr().add(r * n_in),
                     n_in,
                     n,
                     np,
+                    b0..b1,
                     p.0.0.add(g * n_in * T * np),
                     p.1.0.add(g * nb * T * np),
                     p.2.0.add(g * nb * T),
@@ -172,10 +178,10 @@ impl I8Act {
                 )
             }
         };
-        if groups == 1 {
+        if groups * chunks == 1 {
             run(0);
         } else {
-            crate::pool::run(groups, &run);
+            crate::pool::run(groups * chunks, &run);
         }
         // SAFETY: `quantize_group` wrote all 16 lanes of every block (and half block) of every
         // group.
@@ -189,32 +195,44 @@ impl I8Act {
     }
 }
 
-/// One group of `tokens` (up to 16) tokens of `n_in` values each at `x` into its `q`, `s`, `f`
-/// and `h` (the lanes past `tokens` as zeros), in `np` planes: per block, plane `p`'s 8 vectors
-/// are at `q + (b * np + p) * 512` and its scales at `s + (b * np + p) * 16`. The first plane's
+/// Blocks `blocks` of one group of `tokens` (up to 16) tokens of `n_in` values each at `x` into
+/// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros), in `np` planes: per block, plane
+/// `p`'s 8 vectors are at `q + (b * np + p) * 512` and its scales at `s + (b * np + p) * 16`. The first plane's
 /// int8 values are `quant::quantize_act`'s: `(v * (127 / amax)).round()`; the others' are the
 /// aarch64 GEMM's (see [`I8Act`]; `kernels::i8_planes_ref` is their scalar form).
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn quantize_group(x: *const f32, n_in: usize, tokens: usize, np: usize, q: *mut u8, s: *mut f32, f: *mut f32, h: *mut f32) {
-    let sign = _mm512_set1_ps(-0.0);
+unsafe fn quantize_group(
+    x: *const f32,
+    n_in: usize,
+    tokens: usize,
+    np: usize,
+    blocks: std::ops::Range<usize>,
+    q: *mut u8,
+    s: *mut f32,
+    f: *mut f32,
+    h: *mut f32,
+) {
+    // (Bit operations as integers: the float forms are AVX-512 DQ, which this function does not
+    // enable, and were calls.)
+    let sign = _mm512_set1_epi32(i32::MIN);
     let half = _mm512_set1_ps(0.5);
-    let one = _mm512_set1_ps(1.0);
+    let one = _mm512_set1_epi32(1f32.to_bits() as i32);
     // Round half away from zero: truncate, then one more where the fraction reaches 0.5.
     let round = |y: __m512| {
         let r = _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(y);
-        let d = _mm512_andnot_ps(sign, _mm512_sub_ps(y, r));
+        let d = _mm512_abs_ps(_mm512_sub_ps(y, r));
         let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(d, half);
-        let step = _mm512_or_ps(one, _mm512_and_ps(y, sign));
+        let step = _mm512_castsi512_ps(_mm512_or_si512(one, _mm512_and_si512(_mm512_castps_si512(y), sign)));
         _mm512_mask_add_ps(r, up, r, step)
     };
     // `[plane][token][8]` quads of one block, then stored as `[plane][8][token]`.
     let mut quads = [[[0u32; 8]; T]; MAX_PLANES];
-    for b in 0..n_in / QBLOCK {
+    for b in blocks {
         for c in 0..tokens {
             let xp = x.add(c * n_in + 32 * b);
             let v = [_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16))];
-            let amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_andnot_ps(sign, v[0]), _mm512_andnot_ps(sign, v[1])));
+            let amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v[0]), _mm512_abs_ps(v[1])));
             let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
             let s1 = amax / 127.0;
             // What the planes so far leave of the values, and this plane's step and its inverse.
@@ -558,22 +576,24 @@ mod tests {
         if !cpu_has_vnni512() {
             return;
         }
-        let (t, n_in) = (19, 96);
-        let mut x = input(t, n_in);
-        // Exact halves and a zero block.
-        x[..32].copy_from_slice(&std::array::from_fn::<f32, 32, _>(|i| (i as f32 - 16.0) / 2.0));
-        x[0] = 127.0;
-        x[32..64].fill(0.0);
-        let want = quantize_act(&x, t, n_in);
-        let got = I8Act::new(&x, t, n_in, 1);
-        for c in 0..t {
-            for i in 0..n_in {
-                let (b, j, e) = (i / 32, (i % 32) / 4, i % 4);
-                let v = got.q[(c / T) * n_in * T + (8 * b + j) * 64 + 4 * (c % T) + e];
-                assert_eq!((v ^ 0x80) as i8, want.q[c * n_in + i], "token {c} input {i}");
-            }
-            for b in 0..n_in / 32 {
-                assert_eq!(got.s[((c / T) * (n_in / 32) + b) * T + c % T], want.scales[c * (n_in / 32) + b]);
+        // (1024 inputs: a group's blocks in several tasks.)
+        for (t, n_in) in [(19, 96), (21, 1024)] {
+            let mut x = input(t, n_in);
+            // Exact halves and a zero block.
+            x[..32].copy_from_slice(&std::array::from_fn::<f32, 32, _>(|i| (i as f32 - 16.0) / 2.0));
+            x[0] = 127.0;
+            x[32..64].fill(0.0);
+            let want = quantize_act(&x, t, n_in);
+            let got = I8Act::new(&x, t, n_in, 1);
+            for c in 0..t {
+                for i in 0..n_in {
+                    let (b, j, e) = (i / 32, (i % 32) / 4, i % 4);
+                    let v = got.q[(c / T) * n_in * T + (8 * b + j) * 64 + 4 * (c % T) + e];
+                    assert_eq!((v ^ 0x80) as i8, want.q[c * n_in + i], "token {c} input {i}");
+                }
+                for b in 0..n_in / 32 {
+                    assert_eq!(got.s[((c / T) * (n_in / 32) + b) * T + c % T], want.scales[c * (n_in / 32) + b]);
+                }
             }
         }
     }

@@ -16,6 +16,8 @@ fn main() -> anyhow::Result<()> {
     let t: usize = args.next().map_or(Ok(512), |t| t.parse())?;
     let rounds: usize = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(7);
     oxinfer::pool::init(threads);
+    // As a prompt pass does: the int8 activations' buffers are kept from one call to the next.
+    let _scope = oxinfer::kernels::ScratchScope::open();
     let wf = || -> Vec<f32> {
         let mut s = 7u64;
         (0..n_out * n_in)
@@ -60,6 +62,7 @@ fn bench<M: QMat>(m: &M, t: usize, rounds: usize) -> [f64; 7] {
     let x: Vec<f32> = (0..t * n_in).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
     let mut y = vec![0f32; t * m.n_out()];
     let mut best = [f64::MAX; 7];
+    let only = std::env::var("GEMMS").ok();
     for _ in 0..rounds {
         for (i, g) in [
             PrefillGemm::Sme,
@@ -73,6 +76,12 @@ fn bench<M: QMat>(m: &M, t: usize, rounds: usize) -> [f64; 7] {
         .into_iter()
         .enumerate()
         {
+            if only
+                .as_ref()
+                .is_some_and(|o| !o.split(',').any(|o| o.eq_ignore_ascii_case(&format!("{g:?}"))))
+            {
+                continue;
+            }
             set_prefill_gemm(g);
             let t0 = Instant::now();
             matmul_quant_multi(&mut [(m, &mut y[..])], &x, t);
