@@ -7662,6 +7662,108 @@ launches a Llama step, with edges now) could go into the attention's and the pai
 norm's. Qwen3.5-0.8B's norms ahead of the bf16 matvecs (49 a step) could go into the matvec's prologue with the
 norm's sum of squares redone per block.
 
+#### RTX 5080, CUDA: rounding in the epilogues, cut draws past 8192 candidates, logits in pieces (December 22)
+
+What the section above left open, then the batched rows and the prompts measured for what is left:
+
+- *The int8 rounding of the attention's output and of the gate / up pair's in their own launches.* The o and down
+  matvecs of a GGUF step took their input to int8 with a `dq8_x` launch each, 32 a Llama-3.2-1B step. The attention's
+  combine (`dattn_combine_q8`, `dattn_combine_tq8` over batched rows; it also rounds where the attention kernel wrote
+  the output itself, unsplit) and the int8 pair (`mvqpq_K`: 32 rows a block of 256 threads, 4 a warp, so that a block
+  holds a block of 32 of its output; its rounded rows into a second buffer, `q8y`, while it reads `q8x`) now round as
+  `dq8_x` does, the same operations (`q8_round32` / `dq8_round32`). A step: 185 -> 153 launches. The pair with 2 rows a
+  warp (512 threads) ran Llama at 807.8 tok/s against 825.8 without the rounding, with 8 (128 threads) 783.7, with 1
+  (1024 threads) 818.7; 4 rows a warp, 835.6. On a DGX Spark the pairs read their rows staged through shared memory
+  (`MV_STAGE`), which 4 rows a warp do not: there the combine rounds and the pairs keep `dq8_x` (Llama chained 280.5
+  tok/s without either, 274.7 with both, 282.3 with the combine alone). `OXINFER_CUDA_EPI_Q8=0`: as before; `=attn` /
+  `=pair`: the combine alone / the pairs too.
+- *A cut draw past `samp_cut`'s 8192 candidates goes on on the device* (`samp_more`). Without top-k, when no top-p cut
+  fell among the first 8192 by rank, the pass left its token to the host and the pass after it ran again: 73 of 300
+  Llama tokens at T 1.0, top-p 0.95 on a DGX Spark, 6 on the RTX 5080 (the replies differ: the Spark's prefill GEMMs
+  are its own, so are the logits). It was not the Spark's shared memory: both take 8192 candidates a block.
+  `samp_cut` now leaves the first 8192's ids and prefix sums in global memory, and one block of `samp_more` goes on
+  round after round: the next 8192 by rank among those after the last taken (a radix select over the logits' order:
+  four passes of 8 bits over the vocabulary, a histogram in shared memory; then those at or above it gathered and
+  ranked), their prefix sums on from the last, one sequential sum in rank order as the host's, until a cut; the draw
+  bisects the sums of every round (they do not decrease: the host's first index at or above `u` times the last). At
+  most 16 rounds (`OXINFER_CUDA_CHAIN_ROUNDS`; 0: as before), then the host's choice as before; also when the ties at
+  a round's threshold would not fit and none is above it.
+- *Every cut draw cheaper, the same results.* `samp_thr` read its 64 bins a thread one by one (52 us): 16 vectors
+  (11 us). The bitonic sort of up to 8192 keys exchanges within a warp's 32 R keys through registers and shuffles
+  (the same compare-exchanges in the same order), only the longer strides through shared memory. The sequential
+  prefix sums make eight, store them, then check the eight for a cut, and stop at the first cut where the cuts are
+  not relative to the top-k set's sum. `OXINFER_SAMP_BENCH=1` (flat logits over 128,256 tokens, the worst case): top-k
+  64 78 -> 36 us a pick, top-p 0.9 275 -> 168 us, T 3 with top-p 0.95 (98,288 candidates before the cut, 12 rounds of
+  `samp_more`) 1176 us; `samp_more` was 450 us a round with a load a thread at a time, 85 with four in flight.
+- *Batched rows' logits in pieces.* At 8 rows a step's logits are 4.1 MB (Llama) to 7.9 MB (Qwen3.5-0.8B): down into
+  page-locked memory, then copied into the rows' buffer on the pool's threads, 0.7 to 0.9 ms of a Qwen3.5-0.8B step of
+  5.5 to 6 (`OXINFER_CUDA_DECODE_TRACE=1`). From 3 MB they now come down in 8 pieces, asynchronous copies with an
+  event after each, each piece copied on while the next come down: 0.37 to 0.69 ms (`OXINFER_CUDA_STAGE_PIPE=0`: as
+  before).
+
+**Results** (RTX 5080, Threadripper 9970X at load averages of 8 to 12; `91c468cf` against this round, both
+`--profile ci`, the two binaries alternated three times; `parity_bench MODEL pp=512 tg=128 reps=3 device=cuda lookup=0
+draft=none mtp=0`, `[OXINFER_AB_SAMPLING=T,K,P,7] dec_ab MODEL 300 1 steps:chain=0 chain:chain=1 -- device=cuda`,
+`rows_bench MODEL 256 2,4,8`; medians of the three, tok/s):
+
+| model | | before | after | |
+|---|---|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | `parity_bench` tg128 | 827.9 | 840.8 | 1.016 |
+| | greedy, one-token steps | 778.6 | 788.1 | 1.012 |
+| | greedy, chained | 825.4 | 836.0 | 1.013 |
+| | 0.7, 64, 0.95, chained | 771.2 | 808.6 | 1.048 |
+| | 1.0, -, - (whole vocabulary), chained | 779.6 | 789.7 | 1.013 |
+| | 0.6, -, 0.9, chained | 773.2 | 811.1 | 1.049 |
+| | 1.0, -, 0.95, chained | 676.8 | 774.9 | 1.145 |
+| | 2 / 4 / 8 rows | 1315.5 / 2182.7 / 3019.1 | 1326.9 / 2171.2 / 3120.3 | 1.009 / 0.995 / 1.034 |
+| | `parity_bench` pp512 | 35729 | 35609 | 0.997 |
+| Qwen3.5-0.8B bf16 | `parity_bench` tg128 | 436.9 | 437.1 | 1.000 |
+| | greedy, one-token steps / chained | 409.4 / 428.9 | 409.6 / 428.7 | 1.000 |
+| | 0.7, 64, 0.95, chained | 412.3 | 419.0 | 1.016 |
+| | 1.0, -, -, chained | 422.3 | 421.9 | 0.999 |
+| | 0.6, -, 0.9, chained | 413.5 | 420.3 | 1.016 |
+| | 1.0, -, 0.95, chained | 406.8 | 417.0 | 1.025 |
+| | 2 / 4 / 8 rows | 643.8 / 955.7 / 1317.1 | 645.1 / 1044.3 / 1359.3 | 1.002 / 1.093 / 1.032 |
+| | `parity_bench` pp512 | 23652 | 23680 | 1.001 |
+
+The rows at this load move by several percent from run to run (Llama 8 rows 2922.7 to 3105.9 before, 2979.8 to 3240.7
+after); with the logits in pieces alone, alternated in one build: Llama 8 rows 3018.4 / 2973.4 / 3008.2 -> 3178.0 /
+3249.0 / 3182.3, Qwen3.5-0.8B 4 rows 951.5 / 967.1 -> 1021.1 / 1047.9 (`OXINFER_CUDA_STAGE_PIPE=0` / `1`). The
+epilogues alone, alternated in one process (`dec_ab ... off:OXINFER_CUDA_EPI_Q8=0 on:OXINFER_CUDA_EPI_Q8=1`, five
+rounds): Llama chained 824.0 -> 832.0 and 826.0 -> 835.6, one-token steps 755.9 -> 767.3. Qwen3.5-0.8B's matvecs are
+bf16 (no int8 rounding): its sampled gains are the cut draws'.
+
+**DGX Spark** (GB10, the same commits built there, `nice 10` with the machine's live server idle, load average 0.3 to
+0.6; `dec_ab` as above, alternated three times, medians, tok/s, Llama-3.2-1B Q4_K_M): greedy one-token steps 273.4 ->
+273.6, chained 282.5 -> 282.0; chained, T 0.7 top-k 64 top-p 0.95 269.5 -> 273.7, the whole vocabulary (a reply of 170
+tokens) 275.3 -> 273.8, T 0.6 top-p 0.9 270.7 -> 274.7, T 1.0 top-p 0.95 222.4 -> 258.9 (the host chose 73 of 300
+tokens before, none after). The same tokens before and after.
+
+**Correctness.** None of this changes a value. `cuda::tests::attn_combine_q8_matches_combine_then_rounding`:
+`dattn_combine_q8` / `dattn_combine_tq8` against `dattn_combine` / `dattn_combine_t` then `quantize_act` (which
+`dq8_x` matches), outputs, bytes and scales bit for bit, split and not, with and without a gate, splits that saw no
+key, head dimensions 64 to 256, rows of very different magnitudes; `ggml_matvec_and_gemm_match_definition` checks
+`mvqpq_K`'s outputs against `mvqp_K`'s and its rounding against `quantize_act` for every int8 format, SiLU and GELU.
+`cuda::decode::chain::tests::sampled_picks_match_host` now runs each case with the kernels' 8192 candidates and with
+64 a round (most cut draws through `samp_more`'s rounds): every token the device chose is `DeviceSampling::pick`'s
+(2503 picks; 425 left to the host, the logits left bit for bit), on both machines. The same 300 tokens before and
+after (one hash per configuration, every row of the tables); `ROWS_CHECK=1 rows_bench MODEL 64 2,4,8`: 0 of 132, 264
+and 528 tokens differ, logits bit for bit (both models). `cuda::` (59 tests, 5 ignored), `cuda::decode::chain` and
+`tests/cuda_chain.rs`, `cuda_rows_split`, `cuda_plain_turn`, `cuda_mtp`, `cuda_qwen4`, `cuda_states_kept`,
+`cuda_streamed_check` and `cuda_kv_room` pass on both machines.
+
+**Tried, not kept.** Qwen3.5-0.8B's 49 norms in the prologue of the bf16 matvec after each (`dmv_*n`: every block
+summing the squares as `dnorm`'s block of 1024 does, the same threads' partial sums in the same order, so the norm's
+bits, checked against `dnorm` then `dmv_bf` bit for bit): 428.4 -> 407.8 tok/s chained with 4 warps a block (each of a
+matvec's 64 to 384 blocks reading the whole row and waiting for its sum before its first weight), 429.1 with 8, 425.3
+with 16; a norm's launch with programmatic edges costs about what its prologue does.
+
+**What is left.** Prompts: Llama-3.2-1B's pp512 (per-op trace, `OXINFER_CUDA_DECODE_TRACE=3`) is the GEMMs: the down
+matrices (2048 x 8192, Q6_K in half the layers of Q4_K_M) 3.4 ms of 13.3, at about 60% of the gate / up pair's rate
+per product; Qwen3.5-0.8B's is the Gated DeltaNet recurrence (`dgdn_seq*`, 5.4 ms of 21, a block or a warp per value
+head's columns through the 512 tokens in order). Batched rows: the kernels (8 rows of Llama: the gate / up pairs 0.62
+ms, the down matrices 0.46, the head 0.27, the attention 0.26 of 1.97).
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend
