@@ -2382,7 +2382,8 @@ grow as in a step (the passes in flight finish first, and the copy keeps the row
   queued pass still runs and its token starts the verification round). Not with sampling, a
   repetition penalty, a grammar or log probabilities (the sampler is not `plain_greedy`), with
   interventions, captures, explicit M-RoPE positions or deepstack inputs, streamed weights,
-  Qwen4-Exp, `OXINFER_GPU_DECODE_CHECK`, or on CUDA (its plans have no chain yet).
+  Qwen4-Exp or `OXINFER_GPU_DECODE_CHECK` (CUDA plans chain too since December 21:
+  [RTX 5080, CUDA: greedy chains](#rtx-5080-cuda-greedy-chains-december-21)).
 - Off switch: `--gpu-chain off`, engine / server / C API key `gpu_chain=0`,
   `oxinfer::gpu::set_decode_chain(Some(false))`, or `OXINFER_GPU_CHAIN=0` (it turns off
   Inkling-2's and DeepSeek V4.1's chains as well). `parity_bench ... chain_ab=1` alternates the
@@ -2438,8 +2439,8 @@ and Qwen3.5-0.8B (with and without prompt lookup).
 - **DSpark's plain rounds** on Qwen3 / Gemma do not chain: they need the draft's features of
   every pass, which the one-token plan does not capture (Inkling's passes copy them into the
   token slot's capture rows). They cost a plain step as before.
-- **CUDA** plans have no chain yet (`DecodePlan::greedy` returns None there; what it would save
-  on an RTX 5080: [RTX 5080, CUDA](#rtx-5080-cuda-november-2026)).
+- **CUDA** plans had no chain (`DecodePlan::greedy` returned None there) until December 21:
+  [RTX 5080, CUDA: greedy chains](#rtx-5080-cuda-greedy-chains-december-21).
 - Three passes in flight: not tried; with one pass queued the GPU never waits on the host (the
   host's work per token, the KV rows and the callback, is far below a pass).
 
@@ -6464,7 +6465,8 @@ kept on).
   token's 1.46 ms, 1.29 are the step's kernels (one graph launch: 73 matvecs, 33 norms and 16
   layers' attention inputs and attention by the per-op trace), 0.07 the logits' copy and 0.10
   the host between steps; the greedy chain Metal has (the next pass queued before the host
-  reads a token) is not on CUDA.
+  reads a token) is not on CUDA (since December 21 it is:
+  [greedy chains](#rtx-5080-cuda-greedy-chains-december-21)).
 - **Long contexts**: attention reads f32 keys and values (8.4 of a 512-token Llama-3.2-1B
   step's 25 ms after 7680 positions; pp8192 is 0.58x llama.cpp's where pp2048 is 0.60x).
 
@@ -6625,6 +6627,85 @@ sum of the inputs for every row and token and reads the 32 inputs from shared me
 2.37 GB at about 450 GB/s (5.3 ms) where a bf16 step reads its 8.41 GB at about 760 (11.1 ms). *The drafts' LM head*: 1.27 GB of a
 bf16 draft step's reads (1.7 of its 2 ms). *Short prompts of the GGUF models* (pp64 0.87x
 llama.cpp's on Llama-3.2-1B Q4_K_M, 0.78x on Q8_0).
+
+#### RTX 5080, CUDA: greedy chains (December 21)
+
+The greedy chain Metal has had since November ([greedy decoding chained on the
+device](#greedy-decoding-chained-on-the-device-november-2026)) on the CUDA plans
+(`CudaPlan::greedy`, `src/cuda_chain.rs`): the next pass is queued before the host reads a
+token. Before, each token of a single request was a step: its embedding row and RoPE rows up,
+the step's graph, then the host waited for the logits (0.5 MB for Llama's 128k vocabulary, 1 MB
+for Qwen3.5's 248k, into pageable memory), took the argmax and looked up the next row, with the
+card idle meanwhile. On Llama-3.2-1B Q4_K_M a token was 1.41 ms: 1.27 of kernels, 0.07 to 0.08
+of results and 0.05 to 0.06 between steps (`OXINFER_CUDA_DECODE_TRACE=1`); on Qwen3.5-0.8B 2.59
+ms: 2.32 of kernels, 0.11 of results, 0.06 between steps.
+
+**What runs now.** Pass k starts with `chain_embed` (the row of the token in slot (k + 1) % 2 of
+the arena, dequantized as the host's `Table::row`), runs the step's graph and ends with
+`chain_amax_part` / `chain_amax_fin` (the host's `sampler::argmax`: the first index of the
+largest value above -inf, NaNs never win) into slot k % 2; its position and RoPE rows go up and
+its token and new keys and values come down through page-locked memory on the same stream, an
+event after them. The host waits for pass k while pass k + 1 is queued, appends pass k's keys
+and values to the host caches and gives its token to the caller. A pass queued past a stop is
+undone: its keys and values are never appended. Gated DeltaNet passes read the recurrent states
+from one of two device copies and write them to the other (`dgdn_conv` / `dgdn_rule` take a
+state in and a state out, the same arithmetic; even passes read the session's buffers, odd ones
+a second set the plan keeps, in two graphs), so an undone pass overwrote nothing a kept pass
+left; the states come down once, at the chain's end. Mamba-2's kernel updates its state in
+place, so its passes copy the states before each pass after the first instead
+(`OXINFER_CUDA_CHAIN_SWAP=0` does that for Gated DeltaNet too: 19 MB a pass for Qwen3.5-0.8B,
+50 MB for Qwen3.5-4B, which held Qwen3.5-4B bf16 at 92.0 -> 92.4 tok/s and Qwen3.5-0.8B at 391
+-> 408).
+
+- The token table is read where the card already holds it: the matrix of a tied head with the
+  same bytes (Llama 3.2, Qwen3.5-0.8B / 2B / 4B in bf16), else a copy of its own when it is at
+  most 64 MB. A larger untied table (Qwen3.5-9B; Qwen3.5-4B with `--quant q4`, whose head is
+  quantized and whose table stays bf16: 1.2 GB) keeps one-token steps unless
+  `OXINFER_CUDA_CHAIN_TABLE=1`. Tables: GGUF F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
+  Q2_K, Q4_K, Q5_K, Q6_K, bf16 and oxinfer's int8 and Q4 (affine offsets included); a
+  second input row (Gemma's per-layer embeddings) too.
+- Where it runs and its switches are Metal's (plain greedy replies, prompt lookup's plain
+  rounds; `gpu_chain=0`, `OXINFER_GPU_CHAIN=0`); not on an integrated device whose plans update
+  the host's recurrent states in place (a DGX Spark with Qwen3.5: those keep steps).
+
+**Results** (RTX 5080, Threadripper 9970X at load averages of 7 to 9, `parity_bench MODEL pp=
+tg=128 reps=5 chain_ab=1 device=cuda lookup=0 draft=none mtp=0`, the chain off and on
+alternated run by run in one process, medians of 5; tok/s):
+
+| model | chain off | chain on | |
+|---|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | 707.8 | 766.2 | 1.083 |
+| Qwen3.5-0.8B bf16 | 392.4 | 421.3 | 1.074 |
+| Qwen3.5-4B bf16 | 91.6 | 93.7 | 1.023 |
+| Qwen3.5-4B `quant=q4`, `OXINFER_CUDA_CHAIN_TABLE=1` | 189.2 | 198.6 | 1.050 |
+
+llama.cpp `2a8bf0f` decoded Llama-3.2-1B Q4_K_M at 771 tok/s on this card (the table of the
+November round above). At load averages of 50 to 72 the steps lose more than the chain does
+(Qwen3.5-0.8B 342.7 off, 416.8 on, seven runs each): the host's wake-up between two steps is
+no longer between two passes. `dec_ab MODEL 300 3 off:chain=0 on:chain=1 -- device=cuda` (300
+greedy tokens of the corpus' prompt, three rounds alternated, load average 38): Llama-3.2-1B
+Q4_K_M 705.0 -> 765.2, Qwen3.5-0.8B 387.2 -> 421.6, the same tokens chained and not (one hash
+per configuration).
+
+**Correctness.** Each chained pass runs the step's kernels on the step's inputs: the input rows
+are the host's bit for bit (`cuda::decode::chain::tests::chain_embed_and_argmax_match_host`
+checks every table kind against `Table::row`, every f16 bit pattern included, and the argmax
+against `sampler::argmax` with ties, NaNs, infinities and partial blocks), so the logits are
+those of a step. `tests/cuda_chain.rs` runs tiny Llama (bf16, int8 and Q4 tables), Gemma 4
+(per-layer embeddings) and Qwen3.5 checkpoints and checks the chain's tokens against host
+steps and the next step's logits bit for bit after a whole chain (300 passes, past the device
+KV copies' first growth), after stops at the 1st, 7th and 8th token (odd and even kept passes),
+`Chain::Last` and limited passes; and Qwen3.5 sessions that go back to prompt checkpoints after
+a chain against fresh ones (dense and MoE). With `OXINFER_CUDA_CHAIN_SWAP=0`,
+`OXINFER_CUDA_GRAPH=0` and `OXINFER_CUDA_PINNED_STATES=0` too. The batched rows' kernels
+(`dgdn_conv_r`, `dgdn_rule_r`) pass the same buffer as state in and out: `cuda::tests`
+(56 tests) as before.
+
+**Not done.** Sampled replies (temperature, top-k / top-p) do not chain on CUDA: Metal's
+`decode_sampled` has no CUDA counterpart yet. The step's 1.27 ms of kernels on Llama-3.2-1B are
+the rest: 33 norms and 16 RoPE launches of 2 to 4 us each, and the 2048-wide matvecs at 370 to
+520 GB/s against 750 to 900 for the head and the gate / up pairs (per-op trace,
+`OXINFER_CUDA_DECODE_TRACE=3`).
 
 #### DGX Spark, CUDA (November 2026)
 

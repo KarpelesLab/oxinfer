@@ -126,6 +126,9 @@ macro_rules! args {
     ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
 }
 
+#[path = "cuda_chain.rs"]
+mod chain;
+
 /// A weight matrix as the kernels take it (`DW`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -841,6 +844,13 @@ pub(super) struct CudaPlan<'b> {
     kv_events: Vec<(*mut c_void, *mut c_void)>,
     /// Per op: the caches it writes last.
     kv_writer: Vec<Vec<usize>>,
+    /// Greedy chains ([`DecodePlan::greedy`], `cuda_chain.rs`): one-token plans whose token
+    /// table the device reads; and their host side, made at the first chain.
+    chain: Option<chain::ChainDev>,
+    chain_rt: std::cell::RefCell<chain::ChainRt>,
+    /// While a chain's pass launches or is recorded: per recurrent state, the buffer its op
+    /// reads and the one it writes ([`CudaPlan::state_io`]; the session's own otherwise).
+    chain_io: std::cell::RefCell<Option<(Vec<u64>, Vec<u64>)>>,
 }
 
 /// Floats of new keys and values from which a step stages them under its kernels (tests: the
@@ -1077,6 +1087,7 @@ impl Drop for CudaPlan<'_> {
                     unsafe { self.be.cu.cuMemFreeHost(p as *mut c_void) };
                 }
             }
+            self.chain_rt.borrow_mut().free(&self.be.cu);
         }
     }
 }
@@ -1410,7 +1421,17 @@ impl CudaPlan<'_> {
     /// Graphs this plan keeps: [`GRAPHS`] of one token, and one of each length of a multi-token
     /// plan's steps.
     fn graphs_kept(&self) -> usize {
-        GRAPHS + self.tokens.min(GRAPH_MAX_T) - 1
+        // (A chain's two passes over recurrent states alternate between two graphs.)
+        GRAPHS + self.tokens.min(GRAPH_MAX_T) - 1 + if self.chain.is_some() && !self.states.is_empty() { 2 } else { 0 }
+    }
+
+    /// The buffers a one-token launch of the op of recurrent state `i` reads and writes: the
+    /// session's, or a chain's pass's ([`CudaPlan::chain_io`]).
+    fn state_io(&self, slot: &CudaSlot, i: usize) -> (u64, u64) {
+        match self.chain_io.borrow().as_ref() {
+            Some((si, so)) => (si[i], so[i]),
+            None => (slot.state(i), slot.state(i)),
+        }
     }
 
     /// Records state `i`'s copy down (as [`Self::queue_state`] queues it) into the graph being
@@ -3624,6 +3645,13 @@ impl CudaBackend {
             )
         });
         let save_off: Vec<usize> = saves.iter().map(|&n| region(n * 4)).collect();
+        // Greedy chains: the two token slots and the argmax's partials (one-token plans).
+        let chain_off = match g.logits {
+            Some((_, vocab)) if !mt && !pf && g.embed.is_some() && g.gate.is_none() => {
+                Some((region(256), region(chain::part_bytes(vocab))))
+            }
+            _ => None,
+        };
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             let (mut free, mut all) = (0usize, 0usize);
             unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
@@ -3717,6 +3745,30 @@ impl CudaBackend {
                 .chain(g.states.iter().copied())
                 .fold(0xcbf29ce484222325u64, |h, v| (h ^ v as u64).wrapping_mul(0x100000001b3));
         let ops_len = ops.len();
+        let chain = match (chain_off, g.logits) {
+            (Some((tok, part)), Some((lv, vocab))) => {
+                let input2 = g.input2.map(|(v, _)| at(v));
+                let c = self.chain_dev(
+                    g,
+                    at(g.input),
+                    input2,
+                    arena + tok as u64,
+                    arena + part as u64,
+                    (at(lv), vocab),
+                    &mut owned,
+                );
+                if c.is_none() {
+                    debug("one-token plan: no greedy chains (its token table is not read on the device)");
+                }
+                c
+            }
+            _ => {
+                if tokens == 1 && !pf {
+                    debug("one-token plan: no greedy chains (no token table or logits)");
+                }
+                None
+            }
+        };
         Some(CudaPlan {
             be: self,
             id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
@@ -3901,6 +3953,9 @@ impl CudaBackend {
                 }
                 (p as *mut f32, if p.is_null() { 0 } else { n })
             },
+            chain,
+            chain_rt: Default::default(),
+            chain_io: Default::default(),
         })
     }
 }
@@ -4390,8 +4445,9 @@ impl CudaPlan<'_> {
                 bias,
                 ..
             } => {
-                let (x, out, st, w, bias) = (x.at(j), out.at(j), slot.state(state), w.a, bias.a);
-                be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc, bias])
+                let (x, out, w, bias) = (x.at(j), out.at(j), w.a, bias.a);
+                let (si, so) = self.state_io(slot, state);
+                be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, si, so, w, dim, kc, bias])
             }
             COp::Mamba2 {
                 f,
@@ -4425,8 +4481,9 @@ impl CudaPlan<'_> {
                 threads,
                 ..
             } => {
-                let (c, z, b, a, out, st, cst) = (c.at(j), z.at(j), b.at(j), a.at(j), out.at(j), slot.state(state), cst.a);
-                be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, cst, p])
+                let (c, z, b, a, out, cst) = (c.at(j), z.at(j), b.at(j), a.at(j), out.at(j), cst.a);
+                let (si, so) = self.state_io(slot, state);
+                be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, si, so, cst, p])
             }
             COp::Glu { f, g, u, out, n, gelu } => {
                 let (g, u, out) = (g.at(j), u.at(j), out.at(j));
@@ -7598,6 +7655,10 @@ impl DecodePlan for CudaPlan<'_> {
         self.snapshots()
     }
 
+    fn greedy(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy) -> Option<usize> {
+        self.greedy_at(slot, g)
+    }
+
     fn replay_recurrent(&self, slot: &mut Slot, states: &mut [&mut [f32]], keep: usize) -> bool {
         let ok = self.replay_at(slot, states, keep);
         if let Some(ms) = slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>()) {
@@ -7704,7 +7765,7 @@ impl CudaPlan<'_> {
                         Some(ok) => ok,
                         None => (0..keep).all(|j| {
                             let (x, out, st, w, bias) = (save.at(j), out.at(j), ms.state(state), w.a, bias.a);
-                            be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc, bias])
+                            be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, st, w, dim, kc, bias])
                         }),
                     }
                 }
@@ -7744,7 +7805,7 @@ impl CudaPlan<'_> {
                         None => (0..keep).all(|j| {
                             let (c, z, b, a) = (save[0].at(j), save[1].at(j), save[2].at(j), save[3].at(j));
                             let (out, st, cst) = (out.at(j), ms.state(state), cst.a);
-                            be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, cst, p])
+                            be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, st, cst, p])
                         }),
                     }
                 }

@@ -1827,6 +1827,9 @@ pub struct CudaBackend {
     /// [`INDEX_SRC`]'s kernel, compiled at its first use (0: it did not compile, or gave
     /// other bits than the host once: [`Backend::index_scores`] declines from then on).
     index: std::sync::OnceLock<usize>,
+    /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
+    /// did not compile).
+    chain: std::sync::OnceLock<Option<[usize; 4]>>,
     index_off: std::sync::atomic::AtomicBool,
     /// bf16, q8, q4
     funcs: [*mut c_void; 3],
@@ -1984,6 +1987,7 @@ impl CudaBackend {
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
             index: std::sync::OnceLock::new(),
+            chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
             func_q4a,
