@@ -3380,6 +3380,90 @@ What is left on this GPU:
   output projection, the second read and write, the MoE block's three); the convolution into the
   rule would be the next (round 4: 0-1%).
 
+#### Metal round 7: batched rows (December 21)
+
+Batched decode steps (`TextLm::forward_batch`, the server's concurrent requests: each row its
+session's one-token step, bit for bit) on the same Mac (a live cluster member, idle), `ci`
+builds under `caffeinate -i`, the two builds alternated three times (`839cce69` before), medians.
+`rows_bench MODEL.gguf 64 1,2,4,8` (sessions of 137 generated prompt ids, two warm-up steps, the
+mean of the next 64), tok/s in all (1 row is a one-token step, the same code in both):
+
+| rows | Qwen3-8B Q4_K_M before | after | Qwen4-35B-A3B UD-Q4_K_M before | after |
+|---|---|---|---|---|
+| 1 | 105.5 | 106.5 | 108.8 | 108.5 |
+| 2 | 106.1 | 122.3 (+15%) | 161.7 | 160.8 |
+| 4 | 139.1 | 149.3 (+7%) | 213.4 | 214.6 |
+| 8 | 166.3 | 188.9 (+14%) | 252.6 | 263.5 (+4%) |
+
+Where the rows did not amortize: the host is not it (`OXINFER_METAL_TRACE`: an 8-row step
+encodes in 0.4-0.9 ms (Qwen3-8B's first steps up to 2.5) while the GPU runs 30.9 ms (Qwen4)
+or 46.7 ms (Qwen3-8B), the GPU starting 0.2 ms after the first commit), nor the ops on the
+sessions' own caches and states (Qwen3-8B's attention of 8 rows: under 0.03 ms a layer in
+`OXINFER_PF_PROFILE`). It is the exact multi-token matvecs, which cost almost as much per token
+as the one-token kernels: Qwen3-8B at 2 rows took 18.7 ms against 9.5 for one. Those kernels
+had M5 Max choices at 2 tokens, for gate / up pairs, LM heads and rows of 1024-2047 on M3-class
+GPUs (`mvk_table_m3` covered single matrices at 3-8 tokens).
+
+- **The batched rows' matvec variants measured on the M3 Ultra** (`mvk_rows_m3` in
+  `metal_decode.rs`, 2-8 tokens; `OXINFER_MVK_ROWS_M3=0` for the old ones,
+  `=Q8_0,Q6_K` without those formats'). `decode_mvk_bench` over every variant at both models'
+  shapes; each variant adds the one-token kernel's products in its order
+  (`decode_mvk_matches_single_token`, with the new shapes: every format and mode, bit for bit).
+  us before / after:
+
+  | | 2 tokens | 4 tokens | 8 tokens |
+  |---|---|---|---|
+  | Q6_K 151936 x 4096 (Qwen3-8B's head) | 1166 / 760 | 1590 / 1489 | 6141 / 2960 |
+  | Q6_K 1024 x 4096 | 31.5 / 12.5 | 20.9 / 15.7 | 40.2 / 23.1 |
+  | Q6_K 4096 x 12288 | 124.5 / 75.0 | | |
+  | Q4_K 12288 x 4096 gate / up pair | 135.5 / 125.2 | 277.1 / 233.2 | 514.6 / 460.2 |
+  | Q4_K 4096 x 12288 | 117.0 / 82.7 | | |
+  | Q4_K 4096 x 4096 | 45.1 / 36.7 | 66.4 / 64.0 | |
+  | Q4_K 1024 x 4096 | 16.2 / 11.9 | 24.7 / 16.4 | 32.2 / 24.3 |
+  | Q8_0 2048 x 4096 | | | 66.1 / 53.2 |
+  | Q8_0 4096 x 2048 (two SIMD-groups a row) | | | 57.5 / 49.3 |
+  | Q8_0 256 x 8192 | | 15.2 / 13.1 | 28.3 / 19.3 |
+  | Q8_0 2048 x 512 (Qwen4's shared experts' down rows) | | 13.8 / 8.5 | 20.8 / 13.2 |
+
+  Qwen4's Q8_0 rows of 256 x 8192 and 2048 x 512 on two rows at 2 tokens cost its 2-row step 2%
+  in `rows_bench` (160.4 -> 157.0 tok/s) though faster alone, so they start at 4 and 3 tokens;
+  matrices of fewer than 256 rows keep one row a threadgroup (4 x 8192 at 8 tokens: 12.8 us,
+  16.5 on two). Measured on an M3 Ultra only; the M1 and M2 GPUs take the same choices (their
+  class).
+
+  Checked: `ROWS_CHECK=1 rows_bench MODEL.gguf 14 2,3,4,5,6,7,8` on both files, 0 of 560 tokens
+  differ from each session's one-token steps, largest logit difference 0; `qwen4_metal_rows`,
+  `gpu_chain` (`batched_rows_match_one_token_steps` and the others), `metal_moe_stages` and the
+  lib tests `decode_mvk_matches_single_token`, `decode_mv_rows_do_not_change_bits` pass.
+
+Measured and dropped:
+
+- **Qwen4's hyper-connection reads and router in one dispatch for all the rows** (a token loop
+  of `mvh_*` in one kernel, the same bits; the router's f32 rows on the exact multi-token
+  kernels instead of one dispatch a token): 265.4-266.6 tok/s at 8 rows against 263.4-266.3
+  without, 160.5-161.0 at 2 against 160.9-163.1 (three alternated runs). `OXINFER_PF_PROFILE` (each op in a command buffer of its
+  own) put the per-token reads at 2 ms of an 8-row step; in a step the concurrent encoder already
+  overlaps a token's dispatches. That profile overstates small ops in general.
+
+Where per-row cost still does not amortize:
+
+- **The exact multi-token matvecs are bound by their instructions, not by the weights.** Each
+  token adds its own products (a float multiply-add per weight, plus the quants unpacked or
+  converted again for each token where they are not kept as floats, which takes registers the
+  kernels need for more rows a threadgroup). Qwen3-8B's Q4_K gate / up pair (12288 x 4096) takes
+  84.7 us for one token in the multi-token kernel and about 54 us for each token more (roughly
+  7 instructions a weight and token at ~14 T instructions/s); every token reading the same x row
+  (`OXINFER_MVK_SX0=1`) changes it by 7%, so x's loads are not the limit either. An 8-row
+  Qwen3-8B step is 42.4 ms, of which the pairs ~16.7 ms, the down projections ~10, the 4096 x
+  4096 matrices ~7.1, the head 3.0 (`OXINFER_PF_PROFILE`). The fast verification kernels
+  (`fv_*`, `batch_fast`) do the same in 1.4 times a one-token step but round otherwise.
+- **Qwen4's routed experts** are read per row: 8 rows choose about 57 distinct experts of 256
+  for 64 slots (if at random), so an 8-row step reads ~4.4 GB of experts (5.5 ms at 800 GB/s)
+  against 0.6 GB for one token; the profile puts them at ~8 ms.
+- **Qwen4's MoE blocks in five stages in the rows plan** (`dec_moe_fuse` is for one-token plans
+  only: three stages there): two barriers a MoE layer, ~0.4 ms of a step at any row count by
+  round 6's ~4.9 us a stage.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
