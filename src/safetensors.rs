@@ -81,6 +81,27 @@ where
     }
 }
 
+/// The length of a safetensors header from its first 8 bytes `n8`, in a file of `file_len`
+/// bytes: an error when the header would not fit in the file.
+fn header_len(n8: [u8; 8], file_len: usize) -> Result<usize> {
+    let n = u64::from_le_bytes(n8);
+    match usize::try_from(n) {
+        Ok(n) if n <= file_len.saturating_sub(8) => Ok(n),
+        _ => bail!("header length {n} exceeds file"),
+    }
+}
+
+/// Bytes per element of a safetensors dtype, for those of a whole number of bytes.
+fn dtype_size(dtype: &str) -> Option<usize> {
+    Some(match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => 1,
+        "U16" | "I16" | "F16" | "BF16" => 2,
+        "U32" | "I32" | "F32" => 4,
+        "U64" | "I64" | "F64" | "C64" => 8,
+        _ => return None,
+    })
+}
+
 enum Storage {
     /// A mapped file, kept open for streaming reads (`crate::stream`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -464,10 +485,7 @@ impl SafeTensors {
         if let Some(hf) = crate::fsx::host_file(path) {
             let mut n8 = [0u8; 8];
             crate::fsx::read_host(hf, 0, &mut n8)?;
-            let n = u64::from_le_bytes(n8) as usize;
-            if 8 + n > hf.len {
-                bail!("{}: header length {} exceeds file", path.display(), n);
-            }
+            let n = header_len(n8, hf.len).with_context(|| path.display().to_string())?;
             let mut head = vec![0u8; n];
             crate::fsx::read_host(hf, 8, &mut head)?;
             return Self::from_header(path, Storage::Host(hf), &head, 8 + n, hf.len);
@@ -535,10 +553,7 @@ impl SafeTensors {
                 folds: None,
             });
         }
-        let n = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
-        if 8 + n > mmap.len() {
-            bail!("{}: header length {} exceeds file", path.display(), n);
-        }
+        let n = header_len(mmap[..8].try_into().unwrap(), mmap.len()).with_context(|| path.display().to_string())?;
         let len = mmap.len();
         let head = mmap[8..8 + n].to_vec();
         Self::from_header(path, mmap, &head, 8 + n, len)
@@ -628,18 +643,29 @@ impl SafeTensors {
                 }
                 continue;
             }
-            let dtype = v["dtype"].as_str().context("dtype")?.to_string();
+            let dtype = v["dtype"].as_str().with_context(|| format!("tensor {name}: no dtype"))?.to_string();
             let shape: Vec<usize> = v["shape"]
                 .as_array()
-                .context("shape")?
-                .iter()
-                .map(|x| x.as_u64().unwrap() as usize)
-                .collect();
-            let offs = v["data_offsets"].as_array().context("data_offsets")?;
-            let start = data_start + offs[0].as_u64().unwrap() as usize;
-            let end = data_start + offs[1].as_u64().unwrap() as usize;
+                .and_then(|s| s.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+                .with_context(|| format!("tensor {name}: bad shape {}", v["shape"]))?;
+            let offs: Vec<usize> = v["data_offsets"]
+                .as_array()
+                .filter(|o| o.len() == 2)
+                .and_then(|o| o.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+                .with_context(|| format!("tensor {name}: bad data_offsets {}", v["data_offsets"]))?;
+            let (Some(start), Some(end)) = (data_start.checked_add(offs[0]), data_start.checked_add(offs[1])) else {
+                bail!("tensor {name} out of bounds");
+            };
             if end > file_len || start > end {
                 bail!("tensor {name} out of bounds");
+            }
+            // The readers size their outputs by the shape: it must be the bytes' (for the dtypes
+            // whose size is known; others are refused by whoever reads them).
+            if let Some(size) = dtype_size(&dtype) {
+                let numel = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+                if numel.and_then(|n| n.checked_mul(size)) != Some(end - start) {
+                    bail!("tensor {name}: shape {shape:?} of {dtype} does not match its {} bytes", end - start);
+                }
             }
             tensors.insert(
                 name.clone(),
@@ -1023,7 +1049,20 @@ impl ModelFiles {
         } else if crate::fsx::exists(&idx) {
             let v: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&idx)?)?;
             let map = v["weight_map"].as_object().context("weight_map")?;
-            let mut names: Vec<String> = map.values().map(|x| x.as_str().unwrap().to_string()).collect();
+            let mut names: Vec<String> = map
+                .values()
+                .map(|x| {
+                    // A shard is a file beside the index: not a path out of the folder.
+                    x.as_str()
+                        .filter(|n| {
+                            Path::new(n)
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+                        })
+                        .map(str::to_string)
+                        .with_context(|| format!("{}: bad shard name {x}", idx.display()))
+                })
+                .collect::<Result<_>>()?;
             names.sort();
             names.dedup();
             files.extend(names.into_iter().map(|n| dir.join(n)));
@@ -1156,17 +1195,34 @@ impl ModelFiles {
             };
             let (bits, group) = overrides.get(base).copied().unwrap_or((bits, group));
             let Some(&i) = self.index.get(&wn) else { continue };
+            // The dequantizers slice the scales and biases by the matrix's rows and groups:
+            // both must be 16-bit words of the matrix's rows by `s_cols`.
+            let part = |n: &str| self.info(n).map(|t| (t.dtype.clone(), t.shape.clone()));
+            let (scales, biases) = (part(&sn), part(&format!("{base}.biases")));
             let Some(w) = self.shards[i].tensors.get_mut(&wn) else { continue };
             if w.dtype != "U32" || !(2..=3).contains(&w.shape.len()) {
                 continue;
             }
+            if !(1..=8).contains(&bits) || group == 0 {
+                bail!("{wn}: MLX quantization of {bits} bits in groups of {group} is not supported");
+            }
             let last = w.shape.len() - 1;
-            let n_in = w.shape[last] * 32 / bits;
-            if s_cols * group != n_in {
+            let n_in = w.shape[last].checked_mul(32).map(|n| n / bits);
+            if n_in.is_none() || s_cols.checked_mul(group) != n_in || (w.shape[last] * 32) % bits != 0 {
                 bail!(
                     "{wn}: {} packed columns at {bits} bits do not match {s_cols} groups of {group}",
                     w.shape[last]
                 );
+            }
+            let n_in = n_in.unwrap_or(0);
+            let rows = &w.shape[..last];
+            let fits = |p: &Option<(String, Vec<usize>)>| {
+                p.as_ref().is_none_or(|(d, s)| {
+                    matches!(d.as_str(), "BF16" | "F16") && s.len() == w.shape.len() && s[..last] == *rows && s[last] == s_cols
+                })
+            };
+            if !fits(&scales) || !fits(&biases) {
+                bail!("{wn}: its MLX scales or biases do not match its {:?} rows of {s_cols} groups", rows);
             }
             w.shape[last] = n_in;
             w.dtype = "BF16".into();

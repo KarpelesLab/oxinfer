@@ -5,8 +5,9 @@
 //! Each test crafts one bad input.
 
 use oxinfer::gguf;
-use oxinfer::safetensors::ModelFiles;
+use oxinfer::safetensors::{ModelFiles, SafeTensors};
 use oxinfer::tokenizer::Tokenizer;
+use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -468,4 +469,186 @@ fn gguf_damaged_metadata_values_are_errors_not_panics() {
     b.drain(dims + 8..dims + 16);
     b.splice(b.len() - 8..b.len() - 8, [0u8; 8]);
     bounded("1-D embedding", b.len(), || use_gguf(&b));
+}
+
+// ---------------------------------------------------------------------------------------------
+// safetensors
+
+fn st_bytes(header: &Value, data: &[u8]) -> Vec<u8> {
+    let h = serde_json::to_vec(header).unwrap();
+    let mut b = (h.len() as u64).to_le_bytes().to_vec();
+    b.extend(h);
+    b.extend(data);
+    b
+}
+
+fn st_valid() -> Vec<u8> {
+    st_bytes(
+        &json!({
+            "__metadata__": {"format": "pt"},
+            "w": {"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, 12]},
+            "n": {"dtype": "F32", "shape": [3], "data_offsets": [12, 24]},
+        }),
+        &[0u8; 24],
+    )
+}
+
+/// Opens safetensors bytes both ways; the error text when one fails (both must agree).
+fn st_open(b: &[u8]) -> Result<(), String> {
+    let dir = scratch("loader-robust-st");
+    let p = dir.join("model.safetensors");
+    std::fs::write(&p, b).unwrap();
+    let mut out = Vec::new();
+    for in_memory in [false, true] {
+        let r = bounded("safetensors", b.len(), || {
+            let r = SafeTensors::open(&p, in_memory).map(|_| ()).map_err(|e| format!("{e:#}"));
+            use_weights(&p, in_memory);
+            r
+        });
+        out.push(r);
+    }
+    assert_eq!(out[0].is_ok(), out[1].is_ok(), "{out:?}");
+    out.pop().unwrap()
+}
+
+#[test]
+fn safetensors_base_fixture_opens() {
+    st_open(&st_valid()).unwrap();
+}
+
+#[test]
+fn safetensors_header_length_past_the_file() {
+    let good = st_valid();
+    for n in [good.len() as u64, u64::MAX, u64::MAX - 7, u64::MAX - 6, 1 << 63, (1 << 32) + 5] {
+        let mut b = good.clone();
+        b[..8].copy_from_slice(&n.to_le_bytes());
+        let e = st_open(&b).unwrap_err();
+        assert!(e.contains("exceeds file"), "{n}: {e}");
+    }
+    for n in 0..8 {
+        assert!(st_open(&good[..n]).is_err());
+    }
+    // A truncated header.
+    for cut in [9, 20, good.len() - 25] {
+        assert!(st_open(&good[..cut]).is_err());
+    }
+}
+
+#[test]
+fn safetensors_bad_entries_are_errors() {
+    let data = [0u8; 24];
+    for (entry, want) in [
+        (json!({"dtype": "BF16", "shape": [-2, 3], "data_offsets": [0, 12]}), "shape"),
+        (json!({"dtype": "BF16", "shape": [2.5, 3], "data_offsets": [0, 12]}), "shape"),
+        (json!({"dtype": "BF16", "shape": ["2", 3], "data_offsets": [0, 12]}), "shape"),
+        (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [0]}), "data_offsets"),
+        (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": []}), "data_offsets"),
+        (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [-1, 12]}), "data_offsets"),
+        (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, "12"]}), "data_offsets"),
+        (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [12, 0]}), "out of bounds"),
+        (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, 25]}), "out of bounds"),
+        (
+            json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [u64::MAX, u64::MAX]}),
+            "out of bounds",
+        ),
+        (
+            json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [u64::MAX - 3, 4]}),
+            "out of bounds",
+        ),
+        // Shape and byte length disagree.
+        (json!({"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 12]}), "bytes"),
+        (json!({"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 12]}), "bytes"),
+        (json!({"dtype": "BF16", "shape": [u64::MAX, 2], "data_offsets": [0, 12]}), "bytes"),
+        (
+            json!({"dtype": "BF16", "shape": [1u64 << 32, 1u64 << 32, 4], "data_offsets": [0, 0]}),
+            "bytes",
+        ),
+        (json!({"dtype": 7, "shape": [2, 3], "data_offsets": [0, 12]}), "dtype"),
+        (json!({"shape": [2, 3], "data_offsets": [0, 12]}), "dtype"),
+        (json!("w"), "dtype"),
+    ] {
+        let b = st_bytes(&json!({ "w": entry }), &data);
+        let e = st_open(&b).unwrap_err();
+        assert!(e.contains(want), "{entry}: {e}");
+    }
+    // Not an object, not JSON, not UTF-8.
+    for h in [&b"[1, 2]"[..], b"{\"w\": ", b"\xff\xfe{}"] {
+        let mut b = (h.len() as u64).to_le_bytes().to_vec();
+        b.extend(h);
+        assert!(st_open(&b).is_err());
+    }
+    // Overlapping tensors (allowed by the format, read in place) and an unknown dtype
+    // (refused by the readers that need to know it, not at open).
+    let b = st_bytes(
+        &json!({
+            "a": {"dtype": "BF16", "shape": [6], "data_offsets": [0, 12]},
+            "b": {"dtype": "BF16", "shape": [6], "data_offsets": [6, 18]},
+            "c": {"dtype": "Q9_WEIRD", "shape": [6], "data_offsets": [0, 5]},
+        }),
+        &data,
+    );
+    st_open(&b).unwrap();
+}
+
+#[test]
+fn safetensors_index_with_bad_shard_names() {
+    let dir = scratch("loader-robust-index");
+    std::fs::write(dir.join("model-00001-of-00001.safetensors"), st_valid()).unwrap();
+    for map in [
+        json!({"w": 3}),
+        json!({"w": null}),
+        json!({"w": "../outside.safetensors"}),
+        json!({"w": "/etc/passwd"}),
+        json!([]),
+    ] {
+        std::fs::write(dir.join("model.safetensors.index.json"), json!({ "weight_map": map }).to_string()).unwrap();
+        let r = bounded("index", 1024, || ModelFiles::open(&dir, false).map(|_| ()));
+        assert!(r.is_err(), "{map}");
+    }
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        json!({"weight_map": {"w": "model-00001-of-00001.safetensors"}}).to_string(),
+    )
+    .unwrap();
+    ModelFiles::open(&dir, false).unwrap();
+}
+
+#[test]
+fn safetensors_mlx_quantization_parts_are_checked() {
+    // An MLX 4-bit matrix [2, 64] (packed [2, 8] u32) with groups of 32: scales / biases [2, 2].
+    let dir = scratch("loader-robust-mlx");
+    let write = |scales: &[usize], biases: &[usize], cfg: Value| {
+        let (ns, nb) = (scales.iter().product::<usize>() * 2, biases.iter().product::<usize>() * 2);
+        let b = st_bytes(
+            &json!({
+                "__metadata__": {"format": "mlx"},
+                "l.weight": {"dtype": "U32", "shape": [2, 8], "data_offsets": [0, 64]},
+                "l.scales": {"dtype": "BF16", "shape": scales, "data_offsets": [64, 64 + ns]},
+                "l.biases": {"dtype": "BF16", "shape": biases, "data_offsets": [64 + ns, 64 + ns + nb]},
+            }),
+            &vec![0u8; 64 + ns + nb],
+        );
+        std::fs::write(dir.join("model.safetensors"), b).unwrap();
+        std::fs::write(dir.join("config.json"), json!({ "quantization": cfg }).to_string()).unwrap();
+        bounded("mlx", 4096, || {
+            let f = ModelFiles::open(&dir, true)?;
+            let w = f.bf16("l.weight")?.len();
+            let _ = f.mlx_q4("l.weight", 2, 64);
+            anyhow::Ok(w)
+        })
+    };
+    let ok = json!({"bits": 4, "group_size": 32});
+    assert_eq!(write(&[2, 2], &[2, 2], ok.clone()).unwrap(), 128);
+    for (s, b, cfg) in [
+        (&[2usize, 2][..], &[2usize, 2][..], json!({"bits": 0, "group_size": 32})),
+        (&[2, 2], &[2, 2], json!({"bits": 4, "group_size": 0})),
+        (&[2, 2], &[2, 2], json!({"bits": 64, "group_size": 1})),
+        (&[2, 2], &[2, 2], json!({"bits": u64::MAX, "group_size": 1})),
+        (&[2, 2], &[2, 2], json!({"bits": 1, "group_size": u64::MAX})),
+        (&[1, 2], &[1, 2], ok.clone()),
+        (&[2, 2], &[1, 2], ok.clone()),
+        (&[2, 2], &[2], ok.clone()),
+    ] {
+        assert!(write(s, b, cfg.clone()).is_err(), "{s:?} {b:?} {cfg}");
+    }
 }
