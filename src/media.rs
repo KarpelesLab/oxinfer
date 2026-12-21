@@ -53,8 +53,11 @@ pub fn register(ctx: &mut RuntimeContext) {
 /// runs under.
 pub const MAX_IMAGE_PIXELS: u64 = 178_956_970;
 
-/// The size an image's header gives (PNG, JPEG, GIF, BMP, WebP) and, for a PNG, the bytes of
-/// its filtered scanlines; None when `b` does not start as one of them or is cut short.
+/// The size an image's header gives (PNG, JPEG, GIF, BMP, WebP) and, for a PNG or a Huffman-coded
+/// JPEG, the fewest bytes of data that can hold it: a PNG's filtered scanlines deflated at the
+/// most (deflate expands at most 1032 times; 1100 here), a JPEG's luma blocks at a bit each (each
+/// codes at least its DC difference); None when `b` does not start as one of them or is cut
+/// short.
 fn header_size(b: &[u8]) -> Option<(u64, u64, Option<u64>)> {
     let be32 = |o: usize| Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as u64);
     let le16 = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as u64);
@@ -71,7 +74,7 @@ fn header_size(b: &[u8]) -> Option<(u64, u64, Option<u64>)> {
         };
         // (Each row: a filter byte and its samples, whole bytes.)
         let row = (w * channels * depth).div_ceil(8) + 1;
-        return Some((w, h, Some(h.saturating_mul(row))));
+        return Some((w, h, Some(h.saturating_mul(row) / 1100)));
     }
     if b.starts_with(b"GIF8") {
         return Some((le16(6)?, le16(8)?, None));
@@ -110,7 +113,9 @@ fn header_size(b: &[u8]) -> Option<(u64, u64, Option<u64>)> {
             if matches!(m, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
                 let h = u16::from_be_bytes(b.get(p + 3..p + 5)?.try_into().ok()?) as u64;
                 let w = u16::from_be_bytes(b.get(p + 5..p + 7)?.try_into().ok()?) as u64;
-                return Some((w, h, None));
+                // (Arithmetic coding, SOF9 and up, can code a block in less than a bit.)
+                let blocks = w.div_ceil(8) * h.div_ceil(8);
+                return Some((w, h, (m < 0xc9).then_some(blocks / 8)));
             }
             p += len;
         }
@@ -118,17 +123,18 @@ fn header_size(b: &[u8]) -> Option<(u64, u64, Option<u64>)> {
     None
 }
 
-/// Refuses an encoded image whose header claims more than [`MAX_IMAGE_PIXELS`], or, for a PNG,
-/// more scanline bytes than its `len` bytes of deflate data can hold (deflate expands at most
-/// 1032 times): decoders size their buffers from the header before they read the data, so a
-/// 70-byte PNG claiming 16383 x 16383 pixels had one allocate a gigabyte.
+/// Refuses an encoded image whose header claims more than [`MAX_IMAGE_PIXELS`], or, for a PNG
+/// or a JPEG, more than its `len` bytes can hold (a PNG's scanlines deflated at the most, a
+/// JPEG's luma blocks at a bit each): decoders size their buffers from the header before they
+/// read the data, so a 70-byte PNG claiming 16383 x 16383 pixels had one allocate a gigabyte,
+/// an 863-byte JPEG claiming 65302 x 254 pixels 224 MB.
 pub fn check_image_header(head: &[u8], len: u64) -> Result<()> {
-    let Some((w, h, filtered)) = header_size(head) else { return Ok(()) };
+    let Some((w, h, least)) = header_size(head) else { return Ok(()) };
     if w.saturating_mul(h) > MAX_IMAGE_PIXELS {
         bail!("image of {w} x {h} pixels: more than {MAX_IMAGE_PIXELS}");
     }
-    if filtered.is_some_and(|f| f > len.saturating_mul(1100).saturating_add(1 << 20)) {
-        bail!("PNG of {w} x {h} pixels in {len} bytes: its data cannot hold them");
+    if least.is_some_and(|n| n > len.saturating_add(1024)) {
+        bail!("image of {w} x {h} pixels in {len} bytes: its data cannot hold them");
     }
     Ok(())
 }

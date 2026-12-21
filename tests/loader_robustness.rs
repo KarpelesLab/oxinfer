@@ -2421,6 +2421,9 @@ fn images_claiming_more_than_their_data_are_refused_before_decoding() {
         ("bmp", "bmp", bmp(20000, -20000)),
         ("webp", "webp", webp_x(16384, 16384)),
         ("jpeg", "jpg", jpeg(65535, 65535)),
+        // (Within the pixel limit, but not in 863 bytes: before the check, 224 MB of buffers;
+        // found by fuzz_loaders.)
+        ("jpeg 65302 x 254", "jpg", jpeg(65302, 254)),
     ] {
         let r = bounded("decode_image", b.len(), || m.decode_image(&b).map(|_| ()));
         assert!(r.is_err(), "{name}");
