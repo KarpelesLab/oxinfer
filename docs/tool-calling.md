@@ -26,3 +26,90 @@ In the browser the model gets `get_datetime` and `run_javascript`, which runs th
 a Web Worker with the network and storage APIs removed and a 5 s limit (hardening, not a security
 boundary). Its system prompt describes where it runs: browser, operating system, language, time
 zone, local time, screen, CPU cores and GPU. Both can be changed under Settings.
+
+## The chat formats against the models' templates
+
+`tools/chat_template_diff.py` checks every chat format that has a Jinja template against the
+checkpoint's own: it downloads the templates of 34 checkpoints (`tokenizer_config.json`,
+`chat_template.jinja`, `chat_template.json` only, no weights), renders 28 conversations with
+jinja2 as transformers' `apply_chat_template` does and compares them with oxinfer's rendering
+of the same messages (the ignored lib test `template_dump::dump_chat_templates`, which the
+script runs):
+
+```sh
+python3 -I tools/chat_template_diff.py download /tmp/oxinfer/templates/hf
+CARGO_TARGET_DIR=... python3 -I tools/chat_template_diff.py run /tmp/oxinfer/templates/hf [--only gemma4,qwen35] [--show]
+```
+
+The conversations: a user message alone, with a system prompt, multi-turn, a past reply with its
+reasoning sent back, tools declared (with and without a system prompt), a call and its result
+(without text, with text, with reasoning), two calls and two results, results followed by a user
+message, a past answer after the results and a new question (with and without reasoning), an
+image; each with thinking off and on (the template's own switch: `enable_thinking`, or its
+`thinking_mode` / `reasoning_effort`). Formats whose encoder is Python code (DeepSeek V4, Kimi K3,
+Mistral 5's mistral-common) are checked against it by their own tests in `src/chat.rs`.
+
+Cases rendered the same, December 2026 (`run`, after the fixes below; the counts leave out the
+cases a format does not take: tool calls for Gemma 3, Qwen2.5-VL and Llama 3, images for text
+models):
+
+| format (checkpoint) | same | what differs |
+|---|---|---|
+| Gemma 4 (`google/gemma-4-E2B-it`) | 26 / 28 | a reply's text before its calls (1) |
+| Gemma 4 12B / 31B / 26B-A4B (`google/gemma-4-26B-A4B-it`, `-31B-it`) | 19 / 28 | (1); without thinking, the generation prompt's empty channel before a past reply (2) |
+| Gemma 3 (`mlx-community/gemma-3-4b-it-4bit`) | 14 / 14 | |
+| Qwen3.5 / 3.6 (`Qwen/Qwen3.5-4B`, `Qwen/Qwen3.6-35B-A3B`) | 18 / 28 | before the last user message, the generation prompt's empty block before a past reply (2) |
+| Qwen3.8 (`Qwen/Qwen3.8-27B`, `-Flash-Next`) | 28 / 28 | |
+| Qwen3 (`Qwen/Qwen3-4B`) | 18 / 26 | without thinking, the generation prompt's empty block before a past reply (2) |
+| Qwen3 without thinking (`taobao-mnn/MNN-Pocket-0.3B`) | 26 / 26 | |
+| Qwen4 (`Qwen/Qwen4-35B-A3B`, `tokenizer-compat/`) | 28 / 28 | |
+| Qwen2.5 (`MiniMaxAI/SynLogic-7B`) | 26 / 26 | |
+| Qwen2.5-VL (`Qwen/Qwen2.5-VL-3B-Instruct`) | 14 / 14 | |
+| LFM3 (`LiquidAI/LFM3-1.7B`) | 28 / 28 | |
+| Llama 3.2 (`unsloth/Llama-3.2-1B-Instruct`) | 8 / 12 | declared tools are not written: oxinfer has no tool calling for Llama 3 |
+| Granite 4.2 (`ibm-granite/granite-4.2-8b`) | 16 / 26 | in thinking mode, the generation prompt's `<think>\n` before a past reply (2); a newline the template keeps after a dropped block only when there was reasoning (3) |
+| Mistral Large 4 (`mistralai/Mistral-Large-4-1T-A52B`) | 28 / 28 | |
+| DeepSeek V4.1 (`deepseek-ai/DeepSeek-V4.1-Flash`) | 26 / 26 | |
+| MiniMax M2.7 (`MiniMaxAI/MiniMax-M2.7`) | 5 / 26 | oxinfer's thinking-off mode (4); in thinking mode the generation prompt's `<think>\n` before a past reply (2) |
+| MiniMax M3 (`MiniMaxAI/MiniMax-M3`) | 20 / 26 | in thinking mode the generation prompt's `<mm:think>` before a past reply (2) |
+| MiniMax M3.1 (`MiniMaxAI/MiniMax-M3.1-Flash`) | 13 / 26 | oxinfer's thinking-off mode (4) |
+| MiniMax-Text-01 / M1 (`MiniMaxAI/MiniMax-Text-01-hf`, `-M1-80k-hf`) | 12 / 26 | the calls of a past reply (5) |
+| GLM-5.3 (`zai-org/GLM-5.3-Flash`) | 13 / 26 | oxinfer's thinking-off mode (4) |
+| Nemotron 3.5, Nemotron-Labs Cascade 3 | 26 / 26 | |
+| Inkling-2 (`thinkingmachines/Inkling-2-Mini`) | 26 / 26 | |
+| Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`) | 28 / 28 | |
+| Raon-1 (`KRAFTON/Raon-1-nano`) | 20 / 26 | in thinking mode the generation prompt's `<think>\n` before a past reply (2) |
+| Ripple, MiniCPM5, Ergo, LongCat-2.5, LongCat-Flash-Lite | 26 / 26 | |
+
+The differences left are deliberate:
+
+1. Gemma 4's template moves a reply's text after the tool responses
+   (`<|tool_call>...<tool_response|>Let me check.`); oxinfer keeps it where the model wrote it,
+   before its calls.
+2. A past reply whose reasoning is not known is rendered after the generation prompt it was
+   generated after, the thinking block that prompt opened closed empty (`<think>\n\n</think>\n\n`
+   for Qwen3.5), where the templates write the reply with no block (or a block of their own
+   spelling) before the last user message. The conversation's earlier prompt then stays a prefix
+   of the next one up to the reply, which a model with recurrent state (Qwen3.5 / 3.6, the
+   hybrid families) could not otherwise keep in its cache: every new user message would read the
+   whole conversation again.
+3. Granite's template leaves `<think></think>\n` before a reply whose reasoning it drops when
+   there was reasoning, `<think></think>` when there was none; oxinfer writes the latter.
+4. MiniMax M2.x, M3.1 and GLM-5.3 have no thinking-off mode in their templates (they always
+   think, or M3.1 decides); oxinfer's off closes the block in the generation prompt
+   (`<think>\n\n</think>\n\n`, `</mm:think>`, `<think></think>`).
+5. MiniMax-Text-01's and M1's templates write only the text parts of an assistant message;
+   oxinfer writes a past reply's calls as the model writes them.
+
+Found and fixed by this check (December 2026): Mistral's `</s>` between tool results and a
+following user message and its call arguments' JSON spacing; Gemma 4's thought channel left open
+after tool results in thinking mode; Inkling-2's and LongCat's end of turn between results and a
+user message; the reasoning a client sends back with a past reply (`reasoning_content`, a signed
+thinking block), written where each template keeps it (the current tool loop: Qwen3.5 / 3.6,
+Qwen3, LFM3, Granite, MiniMax M2, Gemma 4; every past reply: Qwen3.8, Qwen4, MiniMax M3 / M3.1,
+GLM-5.3, Raon, Ripple, MiniCPM5, Ergo, Mistral Large 4, Inkling-2, LongCat-2.5 in thinking mode);
+Qwen3's line between a reply's text and its first call; MiniMax M3's system turn (no
+`<model_id>`) and M3.1's `</mm:think>` before a past reply without reasoning; Muse Glimmer's first
+system message, which is its system part's instructions; Qwen2.5's tools, which were dropped
+without a word. Each has a regression test in `engine_chat.rs` (`template_match`) with the
+template's text.
