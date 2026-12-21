@@ -1972,6 +1972,57 @@ fn released_configs_pass_the_size_checks() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// Released checkpoints of the families whose loaders round 4 checked against their configs
+/// still load: each folder under `LOADER_RELEASED` (hub cache entries or links to them, named
+/// `org--repo`) whose name says which family it is, loaded on the CPU (the weights mapped).
+#[test]
+#[ignore = "needs LOADER_RELEASED=<a folder of released checkpoints>"]
+fn released_media_models_load() {
+    use oxinfer::platform::DevicePref;
+    let root = PathBuf::from(std::env::var("LOADER_RELEASED").expect("LOADER_RELEASED"));
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    let (mut n, mut bad) = (0, Vec::new());
+    for dir in entries {
+        let name = dir.file_name().unwrap().to_string_lossy().to_lowercase();
+        let r: Option<anyhow::Result<()>> = if name.contains("whisper") {
+            let mut o = oxinfer::whisper::TranscriberOptions::default();
+            o.device = DevicePref::Cpu;
+            Some(oxinfer::whisper::Transcriber::load_dir(&dir, &o).map(drop))
+        } else if name.contains("depthpro") && !name.contains("focal") {
+            let mut o = oxinfer::depth_pro::DepthOptions::default();
+            (o.focal, o.device) = (None, DevicePref::Cpu);
+            Some(oxinfer::depth_pro::DepthPro::load(&dir.to_string_lossy(), &o).map(drop))
+        } else if name.contains("snac") {
+            Some(oxinfer::snac::Snac::load(&dir, &Default::default()).map(drop))
+        } else if name.contains("ocria") {
+            let mut o = oxinfer::ocria::OcrOptions::default();
+            o.device = DevicePref::Cpu;
+            Some(oxinfer::ocria::Ocria::load(&dir.to_string_lossy(), &o).map(drop))
+        } else if name.contains("kromoss") || name.contains("moss-image") {
+            let lora = oxinfer::moss_image::lora::LoraSet::default();
+            let t = dir.join("transformer");
+            Some(oxinfer::moss_image::transformer::Transformer::load(&t, oxinfer::model::Quant::Bf16, &lora, false).map(drop))
+        } else if name.contains("sd-turbo") || name.contains("stable-diffusion") || name.contains("xl") {
+            Some(oxinfer::sd::Pipeline::load(&dir).map(drop))
+        } else {
+            None
+        };
+        let Some(r) = r else { continue };
+        n += 1;
+        match r {
+            Ok(()) => eprintln!("{}: loads", dir.display()),
+            Err(e) => {
+                eprintln!("{}: {e:#}", dir.display());
+                bad.push(format!("{}: {e:#}", dir.display()));
+            }
+        }
+    }
+    eprintln!("{n} checkpoints, {} refused", bad.len());
+    assert!(n > 0, "no checkpoint of these families under {}", root.display());
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// Values in the configurations of an image, video or audio family that crashed, hung or
 /// over-allocated at load (or in a short run) before the checks (found by
 /// `sweep_media_configs`): each must be an error now. (A configuration in a safetensors file's
