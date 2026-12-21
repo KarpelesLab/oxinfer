@@ -881,6 +881,9 @@ pub(super) struct CudaPlan<'b> {
     /// Page-locked memory the logits of a step come down through on a discrete card
     /// ([`CudaPlan::logits_down`]), made at the first step that needs it, and its bytes.
     stage: std::cell::RefCell<(*mut u8, usize)>,
+    /// Events after each piece of logits coming down in pieces ([`CudaPlan::logits_piped`]),
+    /// made at the first such step.
+    pipe_ev: std::cell::RefCell<Vec<*mut c_void>>,
 }
 
 /// Floats of new keys and values from which a step stages them under its kernels (tests: the
@@ -1122,6 +1125,9 @@ impl Drop for CudaPlan<'_> {
             if !st.is_null() {
                 unsafe { self.be.cu.cuMemFreeHost(st as *mut c_void) };
             }
+            for e in self.pipe_ev.take() {
+                unsafe { self.be.cu.cuEventDestroy_v2(e) };
+            }
         }
     }
 }
@@ -1139,6 +1145,16 @@ const GRAPHS: usize = 2;
 /// Bytes of logits from which a step brings them down through page-locked memory
 /// ([`CudaPlan::logits_down`]).
 const STAGE_MIN: usize = 1 << 18;
+
+/// Bytes of logits from which they come down in pieces, each copied on into the caller's
+/// buffer while the next ones come down ([`CudaPlan::logits_piped`]; `OXINFER_CUDA_STAGE_PIPE=0`:
+/// all down, then all copied).
+const PIPE_MIN: usize = 3 << 20;
+
+fn pipe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STAGE_PIPE").map_or(true, |v| v != "0"))
+}
 
 /// `OXINFER_CUDA_STAGE=0`: a step's logits come down straight into the caller's buffer.
 fn stage_on() -> bool {
@@ -1482,6 +1498,12 @@ impl CudaPlan<'_> {
         if bytes < STAGE_MIN || super::integrated() || !stage_on() {
             return if super::integrated() { be.dtoh(dst, src) } else { direct(dst) };
         }
+        if bytes >= PIPE_MIN
+            && pipe_on()
+            && let Some(ok) = self.logits_piped(dst, src)
+        {
+            return ok;
+        }
         let from = match self.staged(src, bytes) {
             Some(Some(p)) => p as usize,
             Some(None) => return false,
@@ -1498,10 +1520,9 @@ impl CudaPlan<'_> {
         true
     }
 
-    /// Copies `bytes` from the device at `src` into the plan's page-locked buffer (made larger
-    /// when it is short): its address, valid until the next call; Some(None) when the copy
-    /// failed, None when there is no page-locked memory for it.
-    fn staged(&self, src: u64, bytes: usize) -> Option<Option<*const f32>> {
+    /// The plan's page-locked buffer of at least `bytes` (made larger when it is short), or
+    /// None when there is no page-locked memory for it.
+    fn stage_buf(&self, bytes: usize) -> Option<*mut u8> {
         let be = self.be;
         let mut st = self.stage.borrow_mut();
         if st.1 < bytes {
@@ -1516,10 +1537,69 @@ impl CudaPlan<'_> {
             }
             *st = (p as *mut u8, want);
         }
-        if unsafe { be.cu.cuMemcpyDtoH_v2(st.0 as *mut c_void, src, bytes) } != 0 {
+        Some(st.0)
+    }
+
+    /// Copies `bytes` from the device at `src` into the plan's page-locked buffer
+    /// ([`CudaPlan::stage_buf`]): its address, valid until the next call; Some(None) when the
+    /// copy failed, None when there is no page-locked memory for it.
+    fn staged(&self, src: u64, bytes: usize) -> Option<Option<*const f32>> {
+        let st = self.stage_buf(bytes)?;
+        if unsafe { self.be.cu.cuMemcpyDtoH_v2(st as *mut c_void, src, bytes) } != 0 {
             return Some(None);
         }
-        Some(Some(st.0 as *const f32))
+        Some(Some(st as *const f32))
+    }
+
+    /// [`CudaPlan::logits_down`] of several megabytes (8 rows of a 248k vocabulary: 7.9 MB) in
+    /// pieces: each comes down into the page-locked buffer behind the one before (asynchronous
+    /// copies on the step's stream, an event after each), and is copied on into `dst` on the
+    /// pool's threads while the next ones come down. None where the buffer or the events could
+    /// not be made (nothing done).
+    fn logits_piped(&self, dst: &mut [f32], src: u64) -> Option<bool> {
+        const PIECES: usize = 8;
+        let be = self.be;
+        let bytes = std::mem::size_of_val(dst);
+        let st = self.stage_buf(bytes)? as usize;
+        let mut ev = self.pipe_ev.borrow_mut();
+        while ev.len() < PIECES {
+            let mut e = std::ptr::null_mut();
+            // CU_EVENT_DISABLE_TIMING
+            if unsafe { be.cu.cuEventCreate(&mut e, 2) } != 0 {
+                return None;
+            }
+            ev.push(e);
+        }
+        let n = dst.len();
+        let per = n.div_ceil(PIECES).next_multiple_of(1 << 14);
+        let pieces = n.div_ceil(per);
+        for k in 0..pieces {
+            let (a, len) = (k * per, per.min(n - k * per));
+            let ok = unsafe {
+                be.cu
+                    .cuMemcpyDtoHAsync_v2((st + 4 * a) as *mut c_void, src + 4 * a as u64, 4 * len, std::ptr::null_mut())
+                    == 0
+                    && be.cu.cuEventRecord(ev[k], std::ptr::null_mut()) == 0
+            };
+            if !ok {
+                return Some(false);
+            }
+        }
+        let to = dst.as_mut_ptr() as usize;
+        for k in 0..pieces {
+            if unsafe { be.cu.cuEventSynchronize(ev[k]) } != 0 {
+                return Some(false);
+            }
+            let (a, len) = (k * per, per.min(n - k * per));
+            const SUB: usize = 1 << 16;
+            crate::pool::run(len.div_ceil(SUB), &|i| {
+                let (b, m) = (a + i * SUB, SUB.min(len - i * SUB));
+                // SAFETY: disjoint pieces of the page-locked buffer (this piece's copy has ended:
+                // its event) and of `dst`.
+                unsafe { std::ptr::copy_nonoverlapping((st as *const f32).add(b), (to as *mut f32).add(b), m) };
+            });
+        }
+        Some(true)
     }
 
     /// The buffers a one-token launch of the op of recurrent state `i` reads and writes: the
@@ -4170,6 +4250,7 @@ impl CudaBackend {
             chain_rt: Default::default(),
             chain_io: Default::default(),
             stage: std::cell::RefCell::new((std::ptr::null_mut(), 0)),
+            pipe_ev: Default::default(),
         })
     }
 }
