@@ -604,9 +604,11 @@ unsafe fn dot_row<const TC: usize>(kind: GgmlType, row: &[u8], x: &Act) -> [f32;
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     if TC <= 3 && m.n_in.is_multiple_of(QK_K) && crate::kernels::i8gemm::available() {
+        use GgmlType::*;
         match m.kind {
-            GgmlType::Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
-            GgmlType::Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
+            Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
             _ => {}
         }
     }
@@ -795,6 +797,150 @@ unsafe fn rows_q8<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         for (c, a) in acc.iter().enumerate() {
             *y.add(c * ys + r) = *a;
         }
+    }
+}
+
+/// The formats of [`rows_b32`].
+fn b32_kind(kind: GgmlType) -> bool {
+    use GgmlType::*;
+    matches!(kind, Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL)
+}
+
+/// Whether the VNNI decoders of the blocks of 32 are on (`OXINFER_B32=0`: the AVX2
+/// kernels, to compare; the same bits).
+fn b32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_B32").map_or(true, |v| v != "0"))
+}
+
+/// The weights of two consecutive blocks of Q4_0, Q4_1, Q5_0, Q5_1 or IQ4_NL at `b` (of `ts`
+/// bytes each) as unsigned bytes in order: `decode_i8`'s values plus 8, 16 or 128.
+#[inline(always)]
+unsafe fn b32_pair(kind: GgmlType, b: *const u8, ts: usize) -> __m512i {
+    use GgmlType::*;
+    let qs = match kind {
+        Q4_1 => 4,
+        Q5_0 => 6,
+        Q5_1 => 8,
+        _ => 2,
+    };
+    // [bytes of a | bytes of b] -> [low nibbles of a, high of a, low of b, high of b].
+    let v = _mm256_inserti128_si256::<1>(
+        _mm256_castsi128_si256(_mm_loadu_si128(b.add(qs).cast())),
+        _mm_loadu_si128(b.add(ts + qs).cast()),
+    );
+    let m4 = _mm256_set1_epi8(0x0F);
+    let (lo, hi) = (_mm256_and_si256(v, m4), _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4));
+    let nib = _mm512_permutex2var_epi64(
+        _mm512_castsi256_si512(lo),
+        _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11),
+        _mm512_castsi256_si512(hi),
+    );
+    match kind {
+        Q4_0 | Q4_1 => nib,
+        Q5_0 | Q5_1 => {
+            // Bit `i` of a block's 32 high bits is weight `i`'s fifth bit.
+            let o = if kind == Q5_0 { 2 } else { 4 };
+            let bits = b.add(o).cast::<u32>().read_unaligned() as u64 | (b.add(ts + o).cast::<u32>().read_unaligned() as u64) << 32;
+            _mm512_or_si512(nib, _mm512_maskz_mov_epi8(bits, _mm512_set1_epi8(16)))
+        }
+        _ => {
+            let t = _mm_xor_si128(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()), _mm_set1_epi8(-128));
+            _mm512_shuffle_epi8(_mm512_broadcast_i32x4(t), nib)
+        }
+    }
+}
+
+/// The f16 at byte `o` of each of the 8 blocks of `ts` bytes from `p`, as f32.
+#[inline(always)]
+unsafe fn f16x8(p: *const u8, ts: usize, o: usize) -> __m256 {
+    let h: [u16; 8] = std::array::from_fn(|i| p.add(i * ts + o).cast::<u16>().read_unaligned());
+    _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()))
+}
+
+/// Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL eight blocks (256 weights) at a time: the weights unpacked in
+/// registers as unsigned bytes for `vpdpbusd` ([`dot_16x16`]), and the integer sums of each 16
+/// brought back by the activations' sums ([`Act::n32h`], `-32` times each) times the bias. The
+/// floating-point products and sums are [`dot_row`]'s in its order (with the offsets of Q4_1 /
+/// Q5_1 after each block's two products), two rows side by side so that each one's chain of
+/// additions overlaps the other's.
+///
+/// # Safety
+/// As `rows` for plain rows of these formats with a multiple of 256 columns. The CPU also has
+/// AVX-512 BW and VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    use GgmlType::*;
+    let kind = m.kind;
+    let ts = kind.type_size();
+    let has_min = matches!(kind, Q4_1 | Q5_1);
+    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    let n = m.n_in;
+    // `-bias * sum(x)` from `-32 * sum(x)`: exact shifts of a multiple of 32.
+    let bias = |off: __m512i| match kind {
+        Q4_0 | Q4_1 => _mm512_srai_epi32::<2>(off),
+        Q5_0 | Q5_1 => _mm512_srai_epi32::<1>(off),
+        _ => _mm512_slli_epi32::<2>(off),
+    };
+    let rb = m.row_bytes();
+    // (Rows ahead of the prefetch: an LM head of 151936 x 2560 on one thread, ns per 256 weights:
+    // none 18.5, 2 rows 7.9, 4 rows 7.3, 8 rows 7.2; the AVX2 kernels 11.0.)
+    const PF_ROWS: usize = 4;
+    let mut r = r0;
+    while r < r1 {
+        let rr = (r1 - r).min(2);
+        let mut acc = [[0f32; TC]; 2];
+        for sb in 0..n / QK_K {
+            for (k, acc) in acc.iter_mut().enumerate().take(rr) {
+                let p = m.row(r + k).as_ptr().add(sb * 8 * ts);
+                // The same blocks of the rows two pairs on, fetched ahead: a decode step streams
+                // its weights from memory, two rows at a time here.
+                if r + k + PF_ROWS < m.n_out {
+                    let f = p.add(PF_ROWS * rb);
+                    for l in (0..8 * ts).step_by(64) {
+                        _mm_prefetch::<_MM_HINT_T0>(f.add(l).cast());
+                    }
+                }
+                let w: [__m512i; 4] = std::array::from_fn(|i| b32_pair(kind, p.add(2 * i * ts), ts));
+                let s = f16x8(p, ts, 0);
+                // `decode_i8`'s offsets: the f16 one plus 8 or 16 times the scale (a multiply,
+                // then an add).
+                let mut mn = [0f32; 8];
+                if has_min {
+                    let f = _mm256_set1_ps(if kind == Q4_1 { 8.0 } else { 16.0 });
+                    _mm256_storeu_ps(mn.as_mut_ptr(), _mm256_add_ps(f16x8(p, ts, 2), _mm256_mul_ps(s, f)));
+                }
+                for (c, a) in acc.iter_mut().enumerate() {
+                    let at = c * n + sb * QK_K;
+                    let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+                    let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), bias(off));
+                    let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
+                    let p = _mm512_mul_ps(_mm512_permutexvar_ps(twice, _mm512_castps256_ps512(xs)), _mm512_cvtepi32_ps(sum));
+                    // Each block's two products added (`p0 + p1`, the same bits either way
+                    // round), then (Q4_1 / Q5_1) its offset times each half's activation sum.
+                    let mut t = _mm512_add_ps(p, _mm512_permute_ps::<0b10_11_00_01>(p));
+                    if has_min {
+                        let xh = _mm512_loadu_ps(x.h.add(at / 16));
+                        let mv = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(mn.as_ptr())));
+                        // Lane 2b: the first half's term; the second half's moved there.
+                        let m1 = _mm512_mul_ps(mv, xh);
+                        t = _mm512_add_ps(t, m1);
+                        t = _mm512_add_ps(t, _mm512_permute_ps::<0b10_11_00_01>(m1));
+                    }
+                    let mut terms = [0f32; 16];
+                    _mm512_storeu_ps(terms.as_mut_ptr(), t);
+                    for b in 0..8 {
+                        *a += terms[2 * b];
+                    }
+                }
+            }
+        }
+        for (k, acc) in acc.iter().enumerate().take(rr) {
+            for (c, a) in acc.iter().enumerate() {
+                *y.add(c * ys + r + k) = *a;
+            }
+        }
+        r += rr;
     }
 }
 
@@ -1070,6 +1216,9 @@ pub(super) fn lanes_pair(kind: GgmlType) -> bool {
         // (One thread, 2048 x 2048, ns per 256 weights and token, pairs against lanes: Q8_0
         // 37 / 9.2, Q4_0 38 / 10, Q4_1 41 / 12, Q4_K 18.8 / 12.5, Q5_K 20.6 / 12.6, Q2_K
         // 12.8 / 10.1; Q6_K 9.7 / 9.7, Q3_K 9.6 / 10.0, IQ4_XS 10.4 / 9.6, IQ3_XXS 20.8 / 20.5.)
+        // The blocks of 32 with their VNNI decoder ([`rows_b32`]) take two tokens there (4096 x
+        // 4096: Q4_0 4.8 against 10.6 for the lanes, Q5_1 6.5 against 13.8).
+        None if b32_kind(kind) && crate::kernels::i8gemm::available() && b32_on() => false,
         None => kind.block_size() == QBLOCK || matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q2_K),
     }
 }
@@ -1554,6 +1703,14 @@ mod tests {
     #[test]
     fn wide_q8_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::Q8_0);
+    }
+
+    #[test]
+    fn wide_block32_rows_match_portable_bit_for_bit() {
+        use GgmlType::*;
+        for kind in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL] {
+            check_wide_rows(kind);
+        }
     }
 
     /// Q6_K and Q8_0 subtract 32 or 128 times each 16-value activation sum
