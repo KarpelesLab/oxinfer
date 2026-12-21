@@ -159,6 +159,21 @@ impl<'a> RefinerBlock<'a> {
         vec![&self.qkv, &self.proj, &self.fc1, &self.fc2, &self.ada]
     }
 
+    /// An error unless the block's weights are `d` wide (the connector's width).
+    fn check(&self, name: &str, d: usize) -> Result<()> {
+        if [&self.norm1.0, &self.norm1.1, &self.norm2.0, &self.norm2.1]
+            .iter()
+            .any(|n| n.len() != d)
+        {
+            bail!("{name}: norms not {d} wide");
+        }
+        self.qkv.expect(&format!("{name} qkv"), d, 3 * d)?;
+        self.proj.expect(&format!("{name} proj"), d, d)?;
+        self.fc1.expect(&format!("{name} fc1"), d, self.fc1.n_out)?;
+        self.fc2.expect(&format!("{name} fc2"), self.fc1.n_out, d)?;
+        self.ada.expect(&format!("{name} adaLN"), d, 2 * d)
+    }
+
     /// `x` is `[n, d]` of which the first `valid` rows are tokens (the rest padding: it attends
     /// to token 0 only, as the reference's mask); `sc` is SiLU of the conditioning vector.
     fn forward(&self, x: &mut [f32], n: usize, valid: usize, sc: &[f32], heads: usize) {
@@ -306,6 +321,13 @@ impl Transformer {
             cfg.num_layers = cfg.num_layers.min(d);
             cfg.num_single_layers = cfg.num_single_layers.min(s);
         }
+        let flux = super::super::flux::transformer::Config {
+            heads: cfg.heads,
+            head_dim: cfg.head_dim,
+            axes: cfg.axes.clone(),
+            ..Default::default()
+        };
+        flux.check()?;
         let d = cfg.hidden();
         let top = |n: &str| ld.dense(n, false);
         let connector = Connector::load(&ld, &cfg)?;
@@ -332,6 +354,43 @@ impl Transformer {
         let singles = (0..cfg.num_single_layers)
             .map(|i| SingleBlock::load(&ld, Layout::Diffusers, i, h, hd))
             .collect::<Result<Vec<_>>>()?;
+        // The widths the config gives, against the weights' (the inputs and activations are
+        // sized by the config).
+        let (ci, ch) = (cfg.connector_in, cfg.connector_hidden);
+        let c = &connector;
+        if ch == 0 || cfg.connector_heads == 0 || !ch.is_multiple_of(cfg.connector_heads) {
+            bail!("connector of width {ch} in {} heads", cfg.connector_heads);
+        }
+        c.input_embedder.expect("connector input_embedder", ci, ch)?;
+        c.t_mlp[0].expect("connector t_embedder", 256, ch)?;
+        c.t_mlp[1].expect("connector t_embedder", ch, ch)?;
+        c.c_mlp[0].expect("connector c_embedder", ci, ch)?;
+        c.c_mlp[1].expect("connector c_embedder", ch, ch)?;
+        c.global_proj.expect("connector global_proj_out", ci, cfg.vector_in_dim)?;
+        for (i, b) in c.blocks.iter().enumerate() {
+            b.check(&format!("connector block {i}"), ch)?;
+        }
+        if let Some(m) = &text_map
+            && m.n_out != ch
+        {
+            bail!("text_token_mapping: {} outputs for a connector of {ch}", m.n_out);
+        }
+        time[0].expect("time_embed", cfg.timestep_in_dim, d)?;
+        time[1].expect("time_embed", d, d)?;
+        vec[0].expect("vec_embed", cfg.vector_in_dim, d)?;
+        vec[1].expect("vec_embed", d, d)?;
+        ctx_emb.expect("context_embedder", ch, d)?;
+        x_emb.expect("x_embedder", cfg.in_channels, d)?;
+        proj_out.expect("proj_out", d, cfg.out_channels)?;
+        for l in &norm_out {
+            l.expect("norm_out", d, d)?;
+        }
+        for (i, b) in doubles.iter().enumerate() {
+            b.check(&format!("double block {i}"))?;
+        }
+        for (i, b) in singles.iter().enumerate() {
+            b.check(&format!("single block {i}"))?;
+        }
         let mut t = Self {
             cfg,
             connector,

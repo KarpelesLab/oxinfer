@@ -40,6 +40,8 @@ pub mod rope;
 pub mod sched;
 pub mod spiece;
 pub mod t5;
+#[doc(hidden)]
+pub mod tiny;
 pub mod transformer;
 pub mod vae;
 pub mod weights;

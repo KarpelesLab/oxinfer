@@ -20,6 +20,8 @@
 //! Components load on first use; the 16 GB text encoder is dropped after encoding unless asked
 //! to stay; the transformer can be quantized at load (q8 / q4), mapped, or streamed.
 
+#[doc(hidden)]
+pub mod tiny;
 pub mod transformer;
 
 use crate::clock::Instant;

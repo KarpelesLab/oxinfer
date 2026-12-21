@@ -1710,6 +1710,18 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
             Ok(())
         }),
     );
+    for (name, chroma) in [("flux1-transformer", false), ("chroma-transformer", true)] {
+        add(
+            name,
+            &|d| oxinfer::flux::tiny::write_transformer(d, chroma).unwrap(),
+            Box::new(oxinfer::flux::tiny::run_transformer),
+        );
+    }
+    add(
+        "step1x-transformer",
+        &|d| oxinfer::step1x::tiny::write_transformer(d).unwrap(),
+        Box::new(oxinfer::step1x::tiny::run_transformer),
+    );
     add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
@@ -1965,6 +1977,16 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("depth-pro", "config.json", "/reassembled_blocks/0", json!(1)),
         ("depth-pro", "config.json", "/reassembled_blocks/3", json!(0)),
         ("snac", "config.json", "/vq_strides/1", json!(0)),
+        ("flux1-transformer", "config.json", "/in_channels", json!(3)),
+        ("flux1-transformer", "config.json", "/attention_head_dim", json!(3)),
+        ("flux1-transformer", "config.json", "/num_attention_heads", json!(1)),
+        ("flux1-transformer", "config.json", "/joint_attention_dim", json!(3)),
+        ("flux1-transformer", "config.json", "/pooled_projection_dim", json!(1)),
+        ("flux1-transformer", "config.json", "/axes_dims_rope/0", json!(3)),
+        ("flux1-transformer", "config.json", "/axes_dims_rope/0", json!(-1)),
+        ("chroma-transformer", "config.json", "/approximator_layers", json!(1u64 << 20)),
+        ("step1x-transformer", "config.json", "/timestep_in_dim", json!(3)),
+        ("step1x-transformer", "config.json", "/num_attention_heads", json!(1)),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)

@@ -43,6 +43,28 @@ impl Config {
         self.heads * self.head_dim
     }
 
+    /// An error unless the sizes make a transformer: heads, an even head width whose pairs the
+    /// rotary axes cover (each axis rotates pairs of it).
+    pub fn check(&self) -> Result<()> {
+        let rotary: usize = self.axes.iter().sum();
+        if self.heads == 0 || self.head_dim == 0 || self.axes.iter().any(|a| a % 2 == 1) || rotary != self.head_dim {
+            bail!(
+                "transformer config: {} heads of {} with rotary axes {:?} (even, summing to the head width)",
+                self.heads,
+                self.head_dim,
+                self.axes
+            );
+        }
+        if self.hidden() > 1 << 20 || self.axes.len() > 8 {
+            bail!(
+                "transformer config: implausible width {} or {} rotary axes",
+                self.hidden(),
+                self.axes.len()
+            );
+        }
+        Ok(())
+    }
+
     fn from_json(c: &serde_json::Value) -> Result<Self> {
         let u = |k: &str, d: usize| c[k].as_u64().map(|v| v as usize).unwrap_or(d);
         if u("patch_size", 1) != 1 {
@@ -72,10 +94,13 @@ impl Config {
             joint_dim: u("joint_attention_dim", 4096),
             pooled_dim: u("pooled_projection_dim", 768),
             guidance_embeds: c["guidance_embeds"].as_bool().unwrap_or(false),
-            axes: c["axes_dims_rope"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
-                .unwrap_or_else(|| vec![16, 56, 56]),
+            axes: match c["axes_dims_rope"].as_array() {
+                Some(a) => a
+                    .iter()
+                    .map(|v| v.as_u64().map(|x| x as usize).context("axes_dims_rope: not sizes"))
+                    .collect::<Result<_>>()?,
+                None => vec![16, 56, 56],
+            },
             theta: 10000.0,
             chroma,
         })
@@ -243,6 +268,27 @@ impl<'a> DoubleBlock<'a> {
     /// Bytes of weights held.
     pub fn bytes(&self) -> usize {
         self.lins().iter().map(|l| l.bytes()).sum()
+    }
+
+    /// An error unless the weights are the shapes of a block of `heads` x `head_dim` (what the
+    /// forward pass reads them as): `name` names the block.
+    pub fn check(&self, name: &str) -> Result<()> {
+        let d = self.heads * self.head_dim;
+        for (i, m) in self.img_mod.iter().chain(&self.txt_mod).enumerate() {
+            m.expect(&format!("{name} modulation {i}"), d, 6 * d)?;
+        }
+        for (i, l) in self
+            .img_qkv
+            .iter()
+            .chain(&self.txt_qkv)
+            .chain([&self.img_out, &self.txt_out])
+            .enumerate()
+        {
+            l.expect(&format!("{name} attention {i}"), d, d)?;
+        }
+        check_norms(name, &self.norms, self.head_dim)?;
+        check_mlp(&format!("{name} image MLP"), &self.img_mlp, d, self.act)?;
+        check_mlp(&format!("{name} text MLP"), &self.txt_mlp, d, self.act)
     }
 
     /// The block as the device's whole-pass plans take it; None when a layer has a LoRA update
@@ -459,6 +505,29 @@ impl<'a> SingleBlock<'a> {
         self.lins().iter().map(|l| l.bytes()).sum()
     }
 
+    /// [`DoubleBlock::check`] for a single-stream block.
+    pub fn check(&self, name: &str) -> Result<()> {
+        let d = self.heads * self.head_dim;
+        if let Some(m) = &self.modl {
+            m.expect(&format!("{name} modulation"), d, 3 * d)?;
+        }
+        for (i, l) in self.proj[..3].iter().enumerate() {
+            l.expect(&format!("{name} attention {i}"), d, d)?;
+        }
+        check_norms(name, &self.norms, self.head_dim)?;
+        let mlp = &self.proj[3];
+        match mlp_hidden(mlp.n_out, self.act) {
+            Some(h) if mlp.n_in == d && (self.out.n_in, self.out.n_out) == (d + h, d) => Ok(()),
+            _ => bail!(
+                "{name}: an MLP of {} x {} and an output of {} x {} in a {d}-wide block",
+                mlp.n_out,
+                mlp.n_in,
+                self.out.n_out,
+                self.out.n_in
+            ),
+        }
+    }
+
     /// The block as the device's whole-pass plans take it (see [`DoubleBlock::device_block`]).
     pub(crate) fn device_block(&self) -> Option<crate::gpu::dit::FluxSingle<'_>> {
         Some(crate::gpu::dit::FluxSingle {
@@ -621,6 +690,7 @@ impl FluxTransformer {
             cfg.num_layers = cfg.num_layers.min(d);
             cfg.num_single_layers = cfg.num_single_layers.min(s);
         }
+        cfg.check()?;
         let d = cfg.hidden();
         let bfl = layout == Layout::Bfl;
         let n = |dn: &str, bn: &str| if bfl { bn.to_string() } else { dn.to_string() };
@@ -669,6 +739,26 @@ impl FluxTransformer {
         let singles = (0..cfg.num_single_layers)
             .map(|i| SingleBlock::load_with(&ld, layout, i, heads, hd, flux))
             .collect::<Result<Vec<_>>>()?;
+        // The widths the config gives, against the weights' (the forward pass sizes its inputs
+        // and activations by the config).
+        x_emb.expect("x_embedder", cfg.in_channels, d)?;
+        ctx_emb.expect("context_embedder", cfg.joint_dim, d)?;
+        proj_out.expect("proj_out", d, cfg.out_channels)?;
+        for (name, l, n_in) in [("timestep", &time, 256), ("guidance", &guide, 256), ("text", &text, cfg.pooled_dim)] {
+            if let Some([a, b]) = l {
+                a.expect(&format!("{name} embedder"), n_in, d)?;
+                b.expect(&format!("{name} embedder"), d, d)?;
+            }
+        }
+        for l in norm_out.iter().flatten() {
+            l.expect("norm_out", d, d)?;
+        }
+        for (i, b) in doubles.iter().enumerate() {
+            b.check(&format!("double block {i}"))?;
+        }
+        for (i, b) in singles.iter().enumerate() {
+            b.check(&format!("single block {i}"))?;
+        }
         let weight_bytes = [&x_emb, &ctx_emb, &proj_out]
             .into_iter()
             .chain(time.iter().flatten())
@@ -1322,6 +1412,38 @@ pub(crate) fn mlp(l: &[Dense; 2], x: &[f32], rows: usize) -> Vec<f32> {
 }
 
 /// [`mlp`] with the activation `act`.
+/// The hidden width an MLP whose input layer has `n_out` outputs hands its output layer (SwiGLU
+/// halves it); None when `act` cannot split it.
+fn mlp_hidden(n_out: usize, act: Act) -> Option<usize> {
+    match act {
+        Act::Gelu => Some(n_out),
+        Act::SwiGlu => n_out.is_multiple_of(2).then_some(n_out / 2),
+    }
+}
+
+/// An error unless the MLP `l` maps `d` to `d` through a hidden width its layers agree on.
+fn check_mlp(name: &str, l: &[Dense; 2], d: usize, act: Act) -> Result<()> {
+    let hidden = mlp_hidden(l[0].n_out, act);
+    if l[0].n_in != d || l[1].n_out != d || hidden != Some(l[1].n_in) {
+        bail!(
+            "{name}: an MLP of {} x {} then {} x {} weights in a {d}-wide block",
+            l[0].n_out,
+            l[0].n_in,
+            l[1].n_out,
+            l[1].n_in
+        );
+    }
+    Ok(())
+}
+
+/// An error unless each norm weight of `norms` is one head (`hd`) wide.
+fn check_norms(name: &str, norms: &[Vec<f32>], hd: usize) -> Result<()> {
+    if let Some(n) = norms.iter().find(|n| n.len() != hd) {
+        bail!("{name}: a QK norm of {} values for heads of {hd}", n.len());
+    }
+    Ok(())
+}
+
 pub(crate) fn mlp_act(l: &[Dense; 2], x: &[f32], rows: usize, act: Act) -> Vec<f32> {
     let mut h = l[0].forward(x, rows);
     activate(&mut h, rows, act);

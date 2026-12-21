@@ -122,7 +122,8 @@ impl<'a> Approximator<'a> {
         };
         let in_proj = ld.dense(&format!("{p}.in_proj"), false)?;
         let out_proj = ld.dense(&format!("{p}.out_proj"), false)?;
-        let mut blocks = Vec::with_capacity(cfg.layers);
+        // (Grown as the layers are found: a config's count is not trusted with memory.)
+        let mut blocks = Vec::new();
         for i in 0..cfg.layers {
             blocks.push((
                 ld.f32(&format!("{p}.norms.{i}.{nw}"))?,
