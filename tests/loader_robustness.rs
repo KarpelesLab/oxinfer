@@ -1845,6 +1845,8 @@ fn config_cases(base: &Value) -> Vec<(String, Option<Value>)> {
         .chain(
             ptrs.iter()
                 .chain(&containers)
+                // (A file's top level is not removed: a file that is a list, OCRia's charsets.)
+                .filter(|p| !p.is_empty())
                 .map(|p| (p.clone(), Some(Value::String("<removed>".into())))),
         )
         .collect()
