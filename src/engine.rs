@@ -6586,8 +6586,9 @@ impl PendingTurn {
             Vec::new()
         } else {
             // (Not from the reasoning: a call written there is reasoning.)
-            let raw = new_stream().without_reasoning(tok, &d.tokens).map_err(|e| anyhow!("decode: {e}"))?;
-            fmt.parse_tool_calls_for(&raw, &config.tools)
+            new_stream()
+                .tool_calls(*fmt, tok, &d.tokens, &config.tools)
+                .map_err(|e| anyhow!("decode: {e}"))?
         };
         e.unfed = d.unfed;
         e.stats = st.clone();

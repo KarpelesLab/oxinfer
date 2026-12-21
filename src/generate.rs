@@ -1661,6 +1661,19 @@ impl TextStream {
         tok.decode(&kept, false)
     }
 
+    /// The tool calls of the reply `out` (all its tokens, of a stream that has seen none), read
+    /// from the reply without its reasoning ([`TextStream::without_reasoning`]): the engine's,
+    /// the CLI's and the browser build's rule.
+    pub fn tool_calls(
+        self,
+        fmt: &dyn ChatFormat,
+        tok: &Tokenizer,
+        out: &[u32],
+        tools: &[crate::tools::ToolSpec],
+    ) -> anyhow::Result<Vec<crate::tools::ToolCall>> {
+        Ok(fmt.parse_tool_calls_for(&self.without_reasoning(tok, out)?, tools))
+    }
+
     /// [`TextStream::delta`] for marks in plain text: the marks are not shown, nor the line break
     /// that leads to the closing one or to the tool calls, nor the one after a thinking mark;
     /// nothing is shown from the tool calls on. The text stops at a thinking mark, which is
@@ -1874,6 +1887,44 @@ mod tests {
                 .unwrap();
             let want = if real { vec![call("UTC")] } else { Vec::new() };
             assert_eq!(kimi::parse_calls(&raw), want, "{real}: {raw:?}");
+        }
+    }
+
+    /// [`TextStream::tool_calls`], what the CLI and the browser build read a reply's calls
+    /// with: a call the model writes inside its reasoning is reasoning, one after it is a call.
+    /// (Both read them from the whole decoded reply before: the call in the reasoning was run.)
+    #[test]
+    fn tool_calls_are_read_outside_the_reasoning() {
+        use crate::chat::ChatFormat;
+        let (special, base) = (crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+        let tok = crate::tokenizer::from_value(&crate::inkling::tiny::byte_tokenizer(&special, base)).unwrap();
+        let fmt = &crate::chat::QWEN3;
+        let tool: crate::tools::ToolSpec = serde_json::from_value(serde_json::json!({
+            "name": "get_time",
+            "description": "Current time",
+            "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]},
+        }))
+        .unwrap();
+        let call = |tz: &str| {
+            let mut args = serde_json::Map::new();
+            args.insert("tz".into(), tz.into());
+            crate::tools::ToolCall::new("get_time", args)
+        };
+        let (open, close) = fmt.think_tokens();
+        let open = if fmt.starts_in_thinking(true) { "" } else { open };
+        for real in [false, true] {
+            let tail = if real {
+                fmt.assistant_text("", &[call("UTC")])
+            } else {
+                String::new()
+            };
+            let reply = format!("{open}Maybe {} no{close}Sure.{tail}", fmt.assistant_text("", &[call("Mars")]));
+            let ids = tok.encode(reply.as_str(), false).unwrap().get_ids().to_vec();
+            let calls = TextStream::new(fmt, true, &tok)
+                .tool_calls(fmt, &tok, &ids, std::slice::from_ref(&tool))
+                .unwrap();
+            let want = if real { vec![call("UTC")] } else { Vec::new() };
+            assert_eq!(calls, want, "{reply:?}");
         }
     }
 

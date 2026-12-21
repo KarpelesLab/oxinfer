@@ -2966,6 +2966,25 @@ fn tool_specs(args: &Args) -> Vec<oxinfer::tools::ToolSpec> {
     if args.tools { oxinfer::tools::builtin_specs() } else { Vec::new() }
 }
 
+/// The tool calls of a reply (`out`, after the prompt's `fed` tokens; `think`: as it was
+/// generated), read as the engine reads them: outside the reasoning (a call the model writes
+/// in its reasoning is reasoning, as the printer showed it).
+fn reply_calls(
+    args: &Args,
+    fmt: &dyn ChatFormat,
+    tok: &Tokenizer,
+    think: bool,
+    fed: &[u32],
+    out: &[u32],
+) -> Result<Vec<oxinfer::tools::ToolCall>> {
+    let stream = if RAW.load(std::sync::atomic::Ordering::Relaxed) {
+        TextStream::continuing(fmt, tok, fed)
+    } else {
+        TextStream::new(fmt, think, tok)
+    };
+    stream.tool_calls(fmt, tok, out, &tool_specs(args))
+}
+
 fn run_tools(calls: &[oxinfer::tools::ToolCall]) -> Vec<oxinfer::tools::ToolResult> {
     calls
         .iter()
@@ -2977,8 +2996,9 @@ fn run_tools(calls: &[oxinfer::tools::ToolCall]) -> Vec<oxinfer::tools::ToolResu
         .collect()
 }
 
-/// After a reply, runs the built-in tools it called, feeds the results back and lets the model
-/// continue, for up to 5 rounds. Returns the tokens generated after the last round.
+/// After a reply (generated with `think`, after the prompt's `fed` tokens), runs the built-in
+/// tools it called, feeds the results back and lets the model continue, for up to 5 rounds.
+/// Returns the tokens generated after the last round.
 #[allow(clippy::too_many_arguments)]
 fn continue_with_tools<M: oxinfer::dspark::Target>(
     args: &Args,
@@ -2989,13 +3009,15 @@ fn continue_with_tools<M: oxinfer::dspark::Target>(
     fmt: &dyn ChatFormat,
     sampler: &mut Sampler,
     mut out: Vec<u32>,
+    think: bool,
+    fed: &[u32],
 ) -> Result<Vec<u32>> {
     if !args.tools {
         return Ok(out);
     }
+    let (mut think, mut fed) = (think, fed.to_vec());
     for _ in 0..5 {
-        let raw = tok.decode(&out, false).map_err(|e| anyhow::anyhow!("decode: {e}"))?;
-        let calls = fmt.parse_tool_calls(&raw);
+        let calls = reply_calls(args, fmt, tok, think, &fed, &out)?;
         if calls.is_empty() {
             break;
         }
@@ -3008,7 +3030,7 @@ fn continue_with_tools<M: oxinfer::dspark::Target>(
         let prefill_secs = t0.elapsed().as_secs_f64();
         let (o, n, secs) = generate(model, sess, tok, logits, sampler, eos, args.max_tokens, fmt, args.think, &ids);
         report(ids.len(), prefill_secs, n, secs);
-        out = o;
+        (out, think, fed) = (o, args.think, ids);
     }
     Ok(out)
 }
@@ -3262,7 +3284,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             if args.profile {
                 prof::report(decode_secs, n);
             }
-            continue_with_tools(args, model, &mut sess, tok, eos, fmt, &mut sampler, out)?;
+            continue_with_tools(args, model, &mut sess, tok, eos, fmt, &mut sampler, out, reply_thinks(args), &ids)?;
         }
         return Ok(());
     }
@@ -3349,7 +3371,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         eprintln!("-- decode --");
         prof::report(decode_secs, n);
     }
-    continue_with_tools(args, model, &mut sess, tok, eos, fmt, &mut sampler, out)?;
+    continue_with_tools(args, model, &mut sess, tok, eos, fmt, &mut sampler, out, reply_thinks(args), &ids)?;
     Ok(())
 }
 
@@ -3482,16 +3504,15 @@ fn run_chat_rendered<M: oxinfer::dspark::CheckpointTarget + oxinfer::intervene::
             if args.profile {
                 prof::report(decode_secs, n);
             }
+            let calls = if args.tools {
+                reply_calls(args, fmt, tok, thinks, &ids[keep..], &out)?
+            } else {
+                Vec::new()
+            };
             // (The reply's tokens the model has run: all but the one it stopped on, at least.)
             let ran = model.session_len(&sess).saturating_sub(ids.len()).min(out.len());
             held = ids;
             held.extend_from_slice(&out[..ran]);
-            let calls = if args.tools {
-                let raw = tok.decode(&out, false).map_err(|e| anyhow::anyhow!("decode: {e}"))?;
-                fmt.parse_tool_calls(&raw)
-            } else {
-                Vec::new()
-            };
             // (The reply as the engine holds one: with its reasoning in thinking mode.)
             let mut m = Message::assistant(said.text).with_tool_calls(calls.clone());
             if thinks {
@@ -6013,7 +6034,7 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
             if args.profile {
                 prof::report(decode_secs, n);
             }
-            continue_with_tools(args, model, &mut sess, &tok, &eos, fmt, &mut sampler, out)?;
+            continue_with_tools(args, model, &mut sess, &tok, &eos, fmt, &mut sampler, out, args.think, &ids)?;
         }
         return Ok(());
     }
@@ -6147,7 +6168,7 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
         eprintln!("-- decode --");
         prof::report(decode_secs, n);
     }
-    continue_with_tools(args, model, &mut sess, &tok, &eos, fmt, &mut sampler, out)?;
+    continue_with_tools(args, model, &mut sess, &tok, &eos, fmt, &mut sampler, out, args.think, &ids)?;
     Ok(())
 }
 

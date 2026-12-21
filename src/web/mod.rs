@@ -18,6 +18,7 @@
 mod webgpu;
 
 use crate::chat::{ChatFormat, GemmaChat, QwenChat};
+use crate::generate::TextStream;
 use crate::model::{Model, Quant, Session};
 use crate::qwen::{QwenModel, QwenSession};
 use crate::sampler::Sampler;
@@ -90,8 +91,11 @@ struct Engine {
     text: String,
     /// Tools declared to the model at the start of each conversation (`web_set_tools`).
     tools: Vec<crate::tools::ToolSpec>,
-    /// The token that opens a tool call; reply text is shown up to it.
-    call_token: Option<u32>,
+    /// The reply's text so far ([`Engine::decoded`]): its stream (None until the reply's first
+    /// look), the text it gave, and the tokens it has read.
+    stream: Option<TextStream>,
+    shown: String,
+    streamed: usize,
     /// `web_set_no_repeat_ngram`: no n-gram of this many tokens twice (0: off).
     no_repeat_ngram: usize,
     /// Every token of the conversation (fed and generated), for the n-gram ban.
@@ -251,13 +255,11 @@ fn load(dir: &Path, quant: u32, gpu: bool, prefill_chunk: usize) -> Result<Engin
         think: false,
         text: String::new(),
         tools: Vec::new(),
-        call_token: None,
+        stream: None,
+        shown: String::new(),
+        streamed: 0,
         no_repeat_ngram: 0,
         history: Vec::new(),
-    })
-    .map(|mut e| {
-        e.call_token = e.tok.token_to_id(e.lm.fmt().tool_call_marker());
-        e
     })
 }
 
@@ -292,6 +294,7 @@ pub extern "C" fn web_reset() {
             e.turns = 0;
             e.logits.clear();
             e.out.clear();
+            e.new_reply();
         }
     });
 }
@@ -339,6 +342,7 @@ impl Engine {
         };
         let ids = prompt.encode(&self.tok)?;
         self.out.clear();
+        self.new_reply();
         self.logits.clear();
         self.feed(&ids);
         self.turns += 1;
@@ -366,20 +370,37 @@ impl Engine {
         Some(id)
     }
 
-    /// The visible reply: up to the first tool call, without special tokens.
-    fn decoded(&self) -> String {
-        let end = self
-            .call_token
-            .and_then(|c| self.out.iter().position(|&t| t == c))
-            .unwrap_or(self.out.len());
-        let shown: Vec<u32> = self.out[..end].iter().copied().filter(|t| !self.eos.contains(t)).collect();
-        self.tok.decode(&shown, true).unwrap_or_default()
+    /// The visible reply, its reasoning and its text (as the CLI prints it, without special
+    /// tokens): up to its tool calls, which open outside the reasoning only (a call the model
+    /// writes in its reasoning is reasoning, as the engine reads it).
+    fn decoded(&mut self) -> String {
+        let end = self.out.len() - usize::from(self.out.last().is_some_and(|t| self.eos.contains(t)));
+        let (fmt, think, tok) = (self.lm.fmt(), self.think, &self.tok);
+        let stream = self.stream.get_or_insert_with(|| TextStream::new(fmt, think, tok));
+        while self.streamed < end {
+            self.streamed += 1;
+            stream.on_token(self.out[self.streamed - 1]);
+            self.shown.push_str(&stream.delta(tok, &self.out[..self.streamed], false));
+        }
+        if self.logits.is_empty() {
+            // (The reply ended: what is held for the next token goes out.)
+            self.shown.push_str(&stream.delta(tok, &self.out[..end], true));
+        }
+        self.shown.clone()
     }
 
-    /// Tool calls in the reply that just ended.
+    /// A reply (segment) begins: [`Engine::decoded`] reads it from its start.
+    fn new_reply(&mut self) {
+        (self.stream, self.streamed) = (None, 0);
+        self.shown.clear();
+    }
+
+    /// Tool calls in the reply that just ended (not in its reasoning).
     fn tool_calls(&self) -> Vec<crate::tools::ToolCall> {
-        let raw = self.tok.decode(&self.out, false).unwrap_or_default();
-        self.lm.fmt().parse_tool_calls(&raw)
+        let fmt = self.lm.fmt();
+        TextStream::new(fmt, self.think, &self.tok)
+            .tool_calls(fmt, &self.tok, &self.out, &self.tools)
+            .unwrap_or_default()
     }
 
     /// Feeds tool results after a reply that ended on its calls; generation then continues
@@ -387,6 +408,7 @@ impl Engine {
     fn tool_results(&mut self, results: &[crate::tools::ToolResult]) -> Result<usize> {
         let ids = self.lm.fmt().tool_results_prompt(results, self.think).encode(&self.tok)?;
         self.out.clear();
+        self.new_reply();
         self.logits.clear();
         self.feed(&ids);
         Ok(ids.len())
