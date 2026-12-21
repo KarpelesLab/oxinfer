@@ -3242,6 +3242,9 @@ enum Kind {
     Demucs,
     /// The config of model folder `MODELS[i]`, loaded with its weights and run.
     Model(usize),
+    /// JSON configuration `j` of the image, video or audio folder `MEDIA[i]`, loaded with its
+    /// weights and run.
+    Media(usize, usize),
     /// A session snapshot of `SNAPSHOT_FAMILIES[i]`, restored into its engine: its bytes or its
     /// footer mutated, the checksum computed again most of the time.
     Snapshot(usize),
@@ -3308,6 +3311,15 @@ const SNAPSHOT_FAMILIES: [&str; 7] = ["llama", "qwen35moe", "qwen4", "ds4", "ds4
 
 /// The model folders of the `Kind::Model` seeds.
 static MODELS: std::sync::OnceLock<Vec<(&'static str, PathBuf)>> = std::sync::OnceLock::new();
+
+/// A folder of [`media_dirs`] with its JSON configurations.
+type MediaSeed = (&'static str, PathBuf, MediaRun, Vec<PathBuf>);
+
+thread_local! {
+    /// The image, video and audio folders of the `Kind::Media` seeds (the fuzz run is one
+    /// thread).
+    static MEDIA: std::cell::RefCell<Vec<MediaSeed>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 struct Seed {
     kind: Kind,
@@ -3432,6 +3444,26 @@ fn seeds() -> Vec<Seed> {
                 .unwrap();
             add(Kind::Model(i), format!("model/{name}"), std::fs::read(file).unwrap());
         }
+        // (The families whose folders are small: the video ones take seconds a run.)
+        let skip = ["ltx", "h3-video", "longcat-avatar"];
+        let media: Vec<_> = media_dirs().into_iter().filter(|m| !skip.contains(&m.0)).collect();
+        MEDIA.with_borrow_mut(|m| {
+            *m = media
+                .into_iter()
+                .map(|(name, dir, run)| {
+                    let files = config_files(&dir);
+                    (name, dir, run, files)
+                })
+                .collect()
+        });
+        MEDIA.with_borrow(|m| {
+            for (i, (name, dir, _, files)) in m.iter().enumerate() {
+                for (j, f) in files.iter().enumerate() {
+                    let rel = f.strip_prefix(dir).unwrap().display();
+                    add(Kind::Media(i, j), format!("media/{name}/{rel}"), std::fs::read(f).unwrap());
+                }
+            }
+        });
         for (name, b) in snapshot_seeds() {
             let i = SNAPSHOT_FAMILIES.iter().position(|f| *f == name).unwrap();
             add(Kind::Snapshot(i), format!("snapshot/{name}"), b);
@@ -3520,6 +3552,19 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
                 panic!("{e}");
             }
         }
+        Kind::Media(i, j) => {
+            let r = MEDIA.with_borrow(|m| {
+                let (_, dir, run, files) = &m[i];
+                let keep = std::fs::read(&files[j]).unwrap();
+                std::fs::write(&files[j], b).unwrap();
+                let r = guarded(|| run(dir));
+                std::fs::write(&files[j], keep).unwrap();
+                r
+            });
+            if let Err(e) = r {
+                panic!("{e}");
+            }
+        }
         Kind::Config => {
             for f in ["config.json", "params.json"] {
                 std::fs::write(dir.join(f), b).unwrap();
@@ -3594,7 +3639,10 @@ fn fuzz_loaders() {
     }));
     while Instant::now() < deadline && failures.len() < 20 {
         let s = &seeds[runs % seeds.len()];
-        let json = matches!(s.kind, Kind::TokenizerJson | Kind::Tekken | Kind::Config | Kind::Model(_));
+        let json = matches!(
+            s.kind,
+            Kind::TokenizerJson | Kind::Tekken | Kind::Config | Kind::Model(_) | Kind::Media(..)
+        );
         let entries = matches!(s.kind, Kind::Torch | Kind::Demucs).then(|| zip_read(&s.bytes)).flatten();
         let b = match serde_json::from_slice::<Value>(&s.bytes) {
             _ if entries.is_some() && r.chance(80) => {
@@ -3641,11 +3689,13 @@ fn fuzz_loaders() {
             // (A model's own weights count, not only the config's bytes.)
             Some(())
                 if peak
-                    > budget(b.len()).max(if matches!(s.kind, Kind::Model(_) | Kind::Snapshot(_) | Kind::Demucs) {
-                        512 << 20
-                    } else {
-                        0
-                    }) =>
+                    > budget(b.len()).max(
+                        if matches!(s.kind, Kind::Model(_) | Kind::Snapshot(_) | Kind::Demucs | Kind::Media(..)) {
+                            512 << 20
+                        } else {
+                            0
+                        },
+                    ) =>
             {
                 Some(format!("allocated {peak} bytes"))
             }
