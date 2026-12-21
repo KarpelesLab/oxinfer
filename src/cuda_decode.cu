@@ -552,6 +552,40 @@ extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP
 extern "C" __global__ void dnorm_rt(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots) {
     dnorm_body(x + (size_t)blockIdx.y * xts, out + (size_t)blockIdx.y * ots, w, p);
 }
+// `dnorm` (p.add 0) and the int8 rounding of its row that the next matvec takes (`dq8_x` of the
+// ggml module, operation for operation: both modules are compiled alike) in one launch: grid
+// (blocks of blockDim / 32 rounding blocks of 32, tokens), the block as wide as `dnorm`'s, so that
+// every block sums the squares as `dnorm` does (the same threads, the same order) and has its
+// factor's bits; then a warp per block of 32 writes its values (the norm's bits) to `out` and
+// rounds them to xq / xd (rows of n bytes and n / 32 scale pairs per token).
+extern "C" __global__ void dnorm_q8(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots,
+                                    unsigned char* xq, float2* xd) {
+    __shared__ float red[32];
+    const float* xr = x + (size_t)blockIdx.y * xts;
+    float* o = out + (size_t)blockIdx.y * ots;
+    float s = 0.f;
+    for (unsigned int i = threadIdx.x; i < p.n; i += blockDim.x) { float v = xr[i] * p.pre; s += v * v; }
+    float k = rsqrtf(dblock_sum(s, red) / (float)p.n + p.eps);
+    unsigned int lane = threadIdx.x & 31, nb = p.n / 32;
+    unsigned int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= nb) return;
+    unsigned int i = 32 * b + lane;
+    float v = xr[i] * p.pre * k;
+    if (p.has_w) v *= w[i];
+    o[i] = v;
+    float amax = warp_max(fabsf(v));
+    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    int q = (int)roundf(__fmul_rn(v, inv));
+    int qs = __reduce_add_sync(0xffffffffu, q);
+    unsigned int by = (unsigned int)(q & 255) << (8 * (lane & 3));
+    by |= __shfl_xor_sync(0xffffffffu, by, 1);
+    by |= __shfl_xor_sync(0xffffffffu, by, 2);
+    if ((lane & 3) == 0) ((unsigned int*)(xq + (size_t)blockIdx.y * p.n + 32 * b))[lane >> 2] = by;
+    if (lane == 0) {
+        float d = __fdiv_rn(amax, 127.f);
+        xd[(size_t)blockIdx.y * nb + b] = make_float2(d, __fmul_rn(d, (float)qs));
+    }
+}
 
 // The f16 rows of the fast GEMMs' inputs: v times the GEMM's input scale `sc` (a power of two, 1
 // unless the plan measured that input out of f16's range: `dhalf_t`), clamped to f16's range so

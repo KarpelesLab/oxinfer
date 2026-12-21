@@ -4929,6 +4929,110 @@ mod tests {
         (m, f)
     }
 
+    /// `dnorm_q8` (a decode plan's norm and the int8 rounding of its row for the matvec after
+    /// it, in one launch) against `dnorm` and the rounding `dq8_x` makes (the CPU's
+    /// `quantize_act`, which `gguf_matvec_kernels_match` checks `dq8_x` against): the norm's
+    /// rows and the rounded bytes and scales bit for bit, over the widths the norms take (one
+    /// block of up to 1024 threads, rows longer than it), with and without weights, rows apart,
+    /// rows of very different magnitudes, a row of zeros and one with a single value.
+    #[test]
+    fn norm_q8_matches_norm_then_rounding() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Dnp {
+            n: u32,
+            eps: f32,
+            has_w: u32,
+            add: u32,
+            x_stride: u32,
+            o_stride: u32,
+            pre: f32,
+            ws: u32,
+        }
+        let (fnorm, fq8) = (be.func("dnorm").unwrap(), be.func("dnorm_q8").unwrap());
+        let alloc = |bytes: usize| -> u64 {
+            let mut d = 0u64;
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut d, bytes) }, 0);
+            d
+        };
+        let mut seed = 5u64;
+        for (n, has_w, pre) in [
+            (2048usize, true, 1.0f32),
+            (1024, true, 1.0),
+            (896, false, 1.0),
+            (1536, true, 0.5),
+            (4096, true, 1.0),
+            (64, true, 1.0),
+        ] {
+            let t = 5usize;
+            let (xs, os) = (n + 64, n + 32);
+            let mut x = input(t, xs, &mut seed);
+            x[2 * xs..2 * xs + n].fill(0.0);
+            x[3 * xs..3 * xs + n].fill(0.0);
+            x[3 * xs + 7] = -3.5;
+            let w: Vec<f32> = (0..n).map(|_| 1.0 + rnd(&mut seed)).collect();
+            let threads = n.next_multiple_of(32).min(1024) as u32;
+            let (dx, dw) = (alloc(x.len() * 4), alloc(n * 4));
+            let (o1, o2) = (alloc(t * os * 4), alloc(t * os * 4));
+            let (xq, xd) = (alloc(t * n), alloc(t * n / 32 * 8));
+            assert!(be.htod(dx, &x) && be.htod(dw, &w));
+            let p = Dnp {
+                n: n as u32,
+                eps: 1e-6,
+                has_w: has_w as u32,
+                add: 0,
+                x_stride: 0,
+                o_stride: 0,
+                pre,
+                ws: 0,
+            };
+            for j in 0..t {
+                let (xa, oa) = (dx + (j * xs * 4) as u64, o1 + (j * os * 4) as u64);
+                let mut a = [
+                    &xa as *const _ as *mut c_void,
+                    &oa as *const _ as *mut c_void,
+                    &dw as *const _ as *mut c_void,
+                    &p as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(fnorm, (1, 1), threads, &mut a));
+            }
+            let (xsu, osu) = (xs as u32, os as u32);
+            let mut a = [
+                &dx as *const _ as *mut c_void,
+                &o2 as *const _ as *mut c_void,
+                &dw as *const _ as *mut c_void,
+                &p as *const _ as *mut c_void,
+                &xsu as *const _ as *mut c_void,
+                &osu as *const _ as *mut c_void,
+                &xq as *const _ as *mut c_void,
+                &xd as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(fq8, ((n as u32 / 32).div_ceil(threads / 32), t as u32), threads, &mut a));
+            let (mut y1, mut y2) = (vec![0f32; t * os], vec![0f32; t * os]);
+            assert!(be.dtoh(&mut y1, o1) && be.dtoh(&mut y2, o2));
+            let rows: Vec<f32> = (0..t).flat_map(|j| y1[j * os..j * os + n].iter().copied()).collect();
+            let got: Vec<f32> = (0..t).flat_map(|j| y2[j * os..j * os + n].iter().copied()).collect();
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&rows), "n {n}: dnorm_q8's rows against dnorm's");
+            let qa = crate::quant::quantize_act(&rows, t, n);
+            let nb = n / 32;
+            let mut gq = vec![0i8; t * n];
+            let mut gd = vec![0f32; 2 * t * nb];
+            assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(gq.as_mut_ptr() as *mut c_void, xq, gq.len()) }, 0);
+            assert!(be.dtoh(&mut gd, xd));
+            assert_eq!(gq, qa.q, "n {n}: the rounded bytes");
+            for i in 0..t * nb {
+                assert_eq!(gd[2 * i].to_bits(), qa.scales[i].to_bits(), "n {n}: scale {i}");
+                assert_eq!(gd[2 * i + 1], qa.scales[i] * qa.sums[i] as f32, "n {n}: sum {i}");
+            }
+            for d in [dx, dw, o1, o2, xq, xd] {
+                unsafe { be.cu.cuMemFree_v2(d) };
+            }
+        }
+    }
+
     #[test]
     fn matmul_matches_cpu_and_reference() {
         let Some(be) = backend() else { return };

@@ -791,6 +791,9 @@ pub(super) struct CudaPlan<'b> {
     /// `mvxqp_K`: [`CudaPlan::mvq_on`]). Off for `OXINFER_CUDA_PLANES_MV=f32`, which leaves the
     /// rows of a plan with planes to a prefill plan's int8 GEMMs.
     q8m: bool,
+    /// `dnorm_q8`: a norm and the int8 rounding of its row for the matvec after it in one
+    /// launch ([`CudaPlan::launch_norm_q8`]; null without `q8x` or with `OXINFER_CUDA_NORM_Q8=0`).
+    norm_q8: F,
     /// The planes of the int8 rows ([`act_planes`]), and how far apart the planes of x's rows
     /// are: bytes, and pairs of scales (`dq8_p`).
     planes: u32,
@@ -1878,6 +1881,13 @@ fn qsa_fa_on() -> bool {
 pub(super) fn mvqt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQT").map_or(true, |v| v != "0"))
+}
+
+/// Whether a norm whose row the next matvec rounds to int8 does both in one launch
+/// (`dnorm_q8`; `OXINFER_CUDA_NORM_Q8=0`: the norm, then `dq8_x`, as before). Read as a plan is
+/// built (`dec_ab` sets it per engine).
+fn norm_q8_on() -> bool {
+    std::env::var("OXINFER_CUDA_NORM_Q8").map_or(true, |v| v != "0")
 }
 
 fn trace() -> bool {
@@ -3889,6 +3899,11 @@ impl CudaBackend {
                 (0, 0)
             },
             q8m: q8 && (planes == 1 || !planes_mv_f32()),
+            norm_q8: if q8 && norm_q8_on() {
+                self.func("dnorm_q8").unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            },
             planes: planes as u32,
             pf_i8,
             q8p: ((gemm_in_max * tokens) as u64, (gemm_in_max / 32 * tokens) as u64),
@@ -5694,6 +5709,49 @@ impl CudaPlan<'_> {
         )
     }
 
+    /// A norm (one row per token, nothing added) whose output the next op, a matvec on the
+    /// int8 kernels, rounds with `dq8_x`: both in one launch of `dnorm_q8` (its rows' bits and
+    /// the rounding's), the rounded rows marked as made for that matvec (`q8_last`), so that it
+    /// launches no `dq8_x`. None where that does not apply (the norm then runs alone).
+    fn launch_norm_q8(&self, op: &COp, t: usize) -> Option<bool> {
+        let COp::Norm {
+            x,
+            out,
+            w,
+            p,
+            rows: 1,
+            threads,
+            ..
+        } = *op
+        else {
+            return None;
+        };
+        if self.norm_q8.is_null() || self.pf.is_some() || self.planes != 1 || p.add != 0 || p.n % 32 != 0 || threads % 32 != 0 {
+            return None;
+        }
+        let (n_in, k, xn) = match self.ops.get(self.cur_op.get() + 1)? {
+            COp::Gmv { k, x, n_in, .. } | COp::Gmv3 { k, x, n_in, .. } => (*n_in, *k, *x),
+            _ => return None,
+        };
+        if n_in != p.n || xn != out || !self.mvq_on(&k) {
+            return None;
+        }
+        let tt = t as u32;
+        // The strides the matvec's rows are keyed with (`launch_mvq`, `launch_gmv3`): 1 for one
+        // token, else the rows' own.
+        let (xts, ots) = ((x.ts / 4) as u32, (out.ts / 4) as u32);
+        self.q8_last.set((out.a, if t == 1 { 1 } else { ots }, n_in, tt));
+        self.q8_np.set(self.planes);
+        let (xq, xd) = self.q8x;
+        let (xa, oa, wa, f) = (x.a, out.a, w.a, self.norm_q8);
+        Some(self.be.launch(
+            f,
+            ((p.n / 32).div_ceil(threads / 32), tt),
+            threads,
+            &mut args![xa, oa, wa, p, xts, ots, xq, xd],
+        ))
+    }
+
     /// The planes of this op's dense GEMM and of its grouped experts' in a prefill plan: the
     /// plan's, less with the attribution switches ([`planes_dense_fast`]).
     fn op_planes(&self) -> u32 {
@@ -6010,6 +6068,11 @@ impl CudaPlan<'_> {
                     if !self.copy_rows(src, save[i], lens[i], t) {
                         return false;
                     }
+                }
+            }
+            COp::Norm { rows: 1, .. } => {
+                if let Some(ok) = self.launch_norm_q8(op, t) {
+                    return ok;
                 }
             }
             _ => {}
@@ -6593,7 +6656,9 @@ impl CudaPlan<'_> {
                 break;
             }
             self.before_op(i, end);
+            let fused = if per_row { None } else { self.launch_norm_q8(op, b) };
             let ok = match *op {
+                _ if fused.is_some() => fused == Some(true),
                 // One launch for every row where a kernel takes a row per token (the one-token
                 // kernel's arithmetic on each).
                 COp::Norm {
