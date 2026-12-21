@@ -6,7 +6,9 @@
 //! tokens, and the session after it the host's logits bit for bit: after a whole chain, after
 //! a stop in the middle (the pass queued past it undone), after `Chain::Last`, past the device
 //! KV copies' first growth, and with the passes limited. Then Qwen3.5 sessions that go back to
-//! prompt checkpoints after a chain. Skipped without an NVIDIA GPU unless
+//! prompt checkpoints after a chain. Where the plans update recurrent states in place (an
+//! integrated device: a DGX Spark), Qwen3.5's chains are declined by design and the test checks
+//! that instead. Skipped without an NVIDIA GPU unless
 //! OXINFER_REQUIRE_CUDA=1.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
@@ -447,9 +449,44 @@ fn chained_greedy_matches_host_steps() {
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
     let model = oxinfer::qwen::QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
-    check("qwen3.5", &model, 40);
-    check_sampled("qwen3.5", &model, 40);
+    if oxinfer::cuda::chains_recurrent() {
+        check("qwen3.5", &model, 40);
+        check_sampled("qwen3.5", &model, 40);
+    } else {
+        declined("qwen3.5", &model);
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Where the plans update the host's recurrent states in place (an integrated device: a DGX
+/// Spark), chains over them are declined by design: `None`, greedy and sampled, and the session
+/// and the sampler untouched (the caller's one-token steps then give the reply).
+fn declined<M: TextLm>(name: &str, model: &M) {
+    eprintln!("{name}: chains declined on this device (recurrent states updated in place)");
+    let prompt: Vec<u32> = (0..9u32).map(|i| (i * 211 + 17) % VOCAB as u32).collect();
+    let mut sess = model.new_session();
+    let logits = model.forward(&mut sess, &prompt);
+    let first = oxinfer::sampler::argmax(&logits);
+    assert!(
+        model.decode_greedy(&mut sess, first, 8, &mut |_| Chain::Go).is_none(),
+        "{name}: greedy chain on an in-place device"
+    );
+    assert_eq!(model.session_len(&sess), prompt.len(), "{name}: session after a declined chain");
+    let mut smp = oxinfer::sampler::Sampler::new(1.0, 0, 1.0, 7);
+    let first = smp.sample(&logits);
+    let before = (smp.state(), smp.seen_words().to_vec());
+    let got = oxinfer::generate::decode_chain(model, &mut sess, &mut smp, first, 8, &mut |_| Chain::Go, &|| 0);
+    assert!(got.is_none(), "{name}: sampled chain on an in-place device");
+    assert_eq!(
+        model.session_len(&sess),
+        prompt.len(),
+        "{name}: session after a declined sampled chain"
+    );
+    assert_eq!(
+        (smp.state(), smp.seen_words().to_vec()),
+        before,
+        "{name}: sampler after a declined chain"
+    );
 }
 
 /// Qwen3.5 prompt checkpoints on the device: a session goes back to a checkpoint after a reply
@@ -480,7 +517,15 @@ fn qwen35_checkpoints_on_the_device() {
             last = x;
             Chain::Go
         });
-        assert_eq!(n, Some(12), "no chain");
+        if oxinfer::cuda::chains_recurrent() {
+            assert_eq!(n, Some(12), "no chain");
+        } else {
+            // Declined by design (states updated in place): the same passes as one-token steps.
+            assert_eq!(n, None, "a chain on an in-place device");
+            for _ in 0..12 {
+                last = oxinfer::sampler::argmax(&m.forward(s, &[last]));
+            }
+        }
         out.push(bits(&m.forward(s, &[last])));
         out
     };

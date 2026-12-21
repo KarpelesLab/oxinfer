@@ -444,6 +444,14 @@ pub fn keeps_states() -> bool {
     !integrated() && decode::states_kept_on()
 }
 
+/// Whether greedy and sampled chains (`TextLm::decode_greedy`, `generate::decode_chain`) run
+/// for models with recurrent states (Gated DeltaNet, Mamba-2): not where the plans update the
+/// host's states in place (an integrated device such as a DGX Spark: `host_states`), whose
+/// chains are declined and whose replies keep one-token steps (tests).
+pub fn chains_recurrent() -> bool {
+    !host_states()
+}
+
 pub(crate) fn integrated() -> bool {
     INTEGRATED.load(Ordering::Relaxed)
 }
