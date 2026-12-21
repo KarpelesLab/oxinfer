@@ -832,6 +832,8 @@ pub(super) struct CudaPlan<'b> {
     /// and the pairs' `mvqpq_K` ([`CudaPlan::launch_pair_q8`]).
     combine_q8: F,
     combine_tq8: F,
+    /// [`pair_q8_on`] as the plan was built.
+    pair_q8: bool,
     /// While the attention's combine launches as `combine_q8` ([`CudaPlan::launch_attn_q8`]).
     attn_q8: std::cell::Cell<bool>,
     /// The planes those rows were rounded to (a prefill plan's ops may take fewer than the
@@ -2066,6 +2068,19 @@ fn norm_q8_on() -> bool {
 /// `dq8_x` after them, as before). Read as a plan is built.
 fn epi_q8_on() -> bool {
     std::env::var("OXINFER_CUDA_EPI_Q8").map_or(true, |v| v != "0")
+}
+
+/// Whether the int8 gate / up pairs round their output in their own launch (`mvqpq_K`): on a
+/// discrete card, not on a unified-memory device, whose pairs read their rows staged through
+/// shared memory (`MV_STAGE`), which `mvqpq_K`'s four rows a warp do not (a DGX Spark, Llama-3.2-1B
+/// Q4_K_M chained: 280.5 tok/s without, 274.7 with). `OXINFER_CUDA_EPI_Q8=pair` / `attn`: the
+/// pairs too / the attention's combine alone.
+fn pair_q8_on() -> bool {
+    match std::env::var("OXINFER_CUDA_EPI_Q8").as_deref() {
+        Ok("0") | Ok("attn") => false,
+        Ok("pair") => true,
+        _ => !super::integrated(),
+    }
 }
 
 fn trace() -> bool {
@@ -4118,6 +4133,7 @@ impl CudaBackend {
                 std::ptr::null_mut()
             },
             attn_q8: Default::default(),
+            pair_q8: pair_q8_on(),
             q8_np: Default::default(),
             xh_last: Default::default(),
             xh_next: Default::default(),
@@ -6030,7 +6046,7 @@ impl CudaPlan<'_> {
             COp::Gmv { x, .. } => x.at(j),
             _ => return None,
         };
-        if f.is_null() || self.q8y.0 == 0 || self.combine_q8.is_null() || next_x != y || !self.q8_next(y, 0, n_out, 1) {
+        if f.is_null() || !self.pair_q8 || self.q8y.0 == 0 || self.combine_q8.is_null() || next_x != y || !self.q8_next(y, 0, n_out, 1) {
             return None;
         }
         let key = (x, 1, n_in, 1);
