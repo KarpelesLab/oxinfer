@@ -1923,6 +1923,9 @@ pub fn conversation_ids_with(
 /// model's turn (Gemma 4) or end otherwise (Mistral's `[/TOOL_RESULTS]`, then no generation
 /// prompt): the model's turn is closed there, as after a reply.
 pub(crate) fn results_generation_prompt(fmt: &dyn ChatFormat, think: bool) -> Option<String> {
+    if let Some(g) = fmt.results_reply_prompt(think) {
+        return Some(g);
+    }
     let user = fmt.user_turn("\u{1}", think);
     let results = fmt.tool_results(&[ToolResult::new("t", "\u{2}")], think);
     let n = user
@@ -2616,6 +2619,31 @@ mod template_match {
             "{p}"
         );
         assert_eq!(p.matches("<|start|>system").count(), 1, "{p}");
+    }
+
+    /// LongCat-2.5: a user message right after tool results takes the place of the generation
+    /// prompt their turn ends with (before: the prompt stayed, then `</longcat_s>` closed an
+    /// empty reply), and in thinking mode every past reply keeps its reasoning.
+    #[test]
+    fn longcat_results_then_user_and_reasoning() {
+        let fmt = &crate::longcat_chat::LONGCAT;
+        for (think, mark) in [
+            (false, " /think_off <longcat_assistant><longcat_think>\n\n</longcat_think>\n"),
+            (true, " /think_on <longcat_assistant><longcat_think>"),
+        ] {
+            let p = prompt(fmt, think, &weather(), &results_then_user()).unwrap();
+            let tail = format!("<longcat_tool_response>get_weather\nSunny</longcat_tool_response><longcat_user>U{mark}");
+            assert!(p.ends_with(&tail), "think {think}: {p}");
+        }
+        let [on, off, later] = reasoned(fmt);
+        assert!(
+            on.contains(
+                "<longcat_user>Q /think_on <longcat_assistant><longcat_think>\nR\n</longcat_think>\n<longcat_tool_call>get_weather\n"
+            ),
+            "{on}"
+        );
+        assert!(!off.contains("\nR\n"), "{off}");
+        assert!(later.contains("<longcat_think>\nR\n</longcat_think>\n"), "{later}");
     }
 
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at

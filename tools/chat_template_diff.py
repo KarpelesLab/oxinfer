@@ -70,6 +70,8 @@ THINK_KWARGS = {
     "mistral_large4": lambda t: {"reasoning_effort": "high" if t else "low"},
     "inkling": lambda t: {"reasoning_effort": 0.9 if t else 0},
     "glimmer": lambda t: {"reasoning_effort": "xhigh" if t else "low"},
+    # Not a thinking model: oxinfer renders its template's default (no `enable_thinking`).
+    "longcat_lite": lambda t: {},
 }
 
 # Formats without tool calling in oxinfer (a conversation with calls is refused).

@@ -246,8 +246,17 @@ impl ChatFormat for LongcatChat {
         s.push_str(self.assistant(think));
         s
     }
+    fn results_reply_prompt(&self, think: bool) -> Option<String> {
+        Some(self.assistant(think).to_string())
+    }
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
         format!("{content}{}", self::calls(calls))
+    }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, think: bool) -> Option<String> {
+        // In thinking mode, every reply's (`save_history_reasoning_content`, on by default):
+        // `\nREASONING\n</longcat_think>\n` in the block the generation prompt opened. Without
+        // thinking the template closes the block empty.
+        (self.thinking && think).then(|| format!("\n{reasoning}\n</longcat_think>\n{}", self.assistant_text(content, calls)))
     }
     fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
         // After a generation prompt that left the think block open: it closes empty, as the

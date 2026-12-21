@@ -360,6 +360,15 @@ pub trait ChatFormat {
     /// What to feed after a reply that ended on its tool calls (its stop token was sampled but not
     /// fed): the results, up to where the model continues.
     fn tool_results(&self, results: &[ToolResult], think: bool) -> String;
+    /// The generation prompt tool results end with, for a format whose results turn has no
+    /// end of its own (LongCat: the turn before a reply ends with ` /think_off
+    /// <longcat_assistant>...`, as a user turn does): a user message right after the results
+    /// takes its place. None, the default: found as what the results and a user turn both end
+    /// with after the end-of-turn token (the ChatML formats), if anything.
+    fn results_reply_prompt(&self, think: bool) -> Option<String> {
+        let _ = think;
+        None
+    }
     /// Whether tool results are part of the model's turn, which a user message right after
     /// them (no reply between) first closes with [`ChatFormat::end_of_model_turn`], as after a
     /// reply (Gemma 4: the responses continue the model's turn, `<tool_response|><turn|>`). False
