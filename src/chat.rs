@@ -2623,6 +2623,10 @@ impl ChatFormat for MiniMaxChat {
         // As the template: the text as is, then a newline and the calls block.
         format!("{content}{}", crate::tools::minimax::calls(calls))
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], current: bool, _think: bool) -> Option<String> {
+        // The current tool loop's replies: `<think>\nREASONING\n</think>\n\n`.
+        current.then(|| format!("{reasoning}\n</think>\n\n{}", self.assistant_text(content, calls)))
+    }
 }
 
 /// GLM-5.3 and GLM-5.3-Flash (zai-org; Nex-N2.6 has the same template): `[gMASK]<sop>`, a system

@@ -2456,6 +2456,18 @@ mod template_match {
         assert!(p.contains("<think>\nR\n</think>\nLet me check.\n<tool_call>"), "{p}");
     }
 
+    /// MiniMax M2: a reply of the current tool loop keeps its reasoning,
+    /// `<think>\nR\n</think>\n\n`, then its calls. Before: an empty block.
+    #[test]
+    fn minimax2_keeps_the_tool_loops_reasoning() {
+        let fmt = chat::MiniMaxChat::for_template(None);
+        let reply = "]~b]ai\n<think>\nR\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n</invoke>\n</minimax:tool_call>[e~[";
+        let [on, off, later] = reasoned(&fmt);
+        assert!(on.contains(reply), "{on}");
+        assert!(off.contains(reply), "{off}");
+        assert!(!later.contains("\nR\n"), "{later}");
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
