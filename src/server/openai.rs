@@ -181,6 +181,11 @@ fn boolean(v: &Value, k: &'static str) -> ApiResult<Option<bool>> {
 
 impl Gen {
     fn parse(v: &Value, max_n: usize) -> ApiResult<Self> {
+        Self::parse_with(v, max_n, OPENAI_MAX_STOP)
+    }
+
+    /// [`Gen::parse`] taking up to `max_stop` stop sequences (more for the Messages API).
+    fn parse_with(v: &Value, max_n: usize, max_stop: usize) -> ApiResult<Self> {
         let stop = match v.get("stop") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(s)) => vec![s.clone()],
@@ -191,8 +196,8 @@ impl Gen {
                 .ok_or_else(|| ApiError::bad("stop must be a string or an array of strings").param("stop"))?,
             Some(_) => return Err(ApiError::bad("stop must be a string or an array of strings").param("stop")),
         };
-        if stop.len() > 16 || stop.iter().any(String::is_empty) {
-            return Err(ApiError::bad("stop: at most 16 non-empty sequences").param("stop"));
+        if stop.len() > max_stop || stop.iter().any(String::is_empty) {
+            return Err(ApiError::bad(format!("stop: at most {max_stop} non-empty sequences")).param("stop"));
         }
         let n = count(v, "n")?.unwrap_or(1);
         if !(1..=max_n).contains(&n) {
@@ -544,6 +549,11 @@ fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice, Vec<String>)> {
 
 impl ChatRequest {
     fn parse(v: &Value) -> ApiResult<Self> {
+        Self::parse_with(v, OPENAI_MAX_STOP)
+    }
+
+    /// [`ChatRequest::parse`] taking up to `max_stop` stop sequences.
+    fn parse_with(v: &Value, max_stop: usize) -> ApiResult<Self> {
         let model = string(v, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
         let msgs = v
             .get("messages")
@@ -687,7 +697,7 @@ impl ChatRequest {
             return_token_ids: boolean(v, "return_token_ids")?.unwrap_or(false),
             minimal,
             namespaced,
-            params: Gen::parse(v, 8)?,
+            params: Gen::parse_with(v, 8, max_stop)?,
         })
     }
 
@@ -1821,11 +1831,24 @@ fn thinking_blocks(api: &Api, body: &Value) -> (usize, usize) {
     (ok, dropped)
 }
 
+/// The most `stop` sequences OpenAI's endpoints take.
+const OPENAI_MAX_STOP: usize = 16;
+
+/// The most `stop_sequences` a Messages request takes: Anthropic documents no limit, and a
+/// client written for it may pass more than OpenAI's 16; a bound still keeps a request from
+/// making every streamed token scan an unbounded list.
+const ANTHROPIC_MAX_STOP: usize = 1024;
+
+/// A Messages request as the chat request it is run as.
+fn anthropic_request(body: &Value, signer: Option<&super::sign::ThinkingSigner>) -> ApiResult<ChatRequest> {
+    ChatRequest::parse_with(&anthropic_to_openai(body, signer)?, ANTHROPIC_MAX_STOP)
+}
+
 fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiResult<Output> {
     if body["max_tokens"].is_null() {
         return Err(ApiError::bad("max_tokens is required").param("max_tokens"));
     }
-    let req = ChatRequest::parse(&anthropic_to_openai(body, Some(&api.signer))?)?.resolved(api, session)?;
+    let req = anthropic_request(body, Some(&api.signer))?.resolved(api, session)?;
     api.models.check(&req.model, Kind::Chat)?;
     req.check_images(api)?;
     if api.opts.log {
@@ -2082,7 +2105,9 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 /// tower is not run. Requests with other media, or to a model whose soft tokens need its
 /// encoder, are counted by the estimate.
 fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
-    let Ok(mut req) = ChatRequest::parse(oa) else { return Ok(None) };
+    let Ok(mut req) = ChatRequest::parse_with(oa, ANTHROPIC_MAX_STOP) else {
+        return Ok(None);
+    };
     req.model = super::learn::resolve(api, &req.name)?.0;
     api.models.check(&req.model, Kind::Chat)?;
     let lease = api.models.acquire_chat(&req.model, None)?;
@@ -2595,6 +2620,23 @@ mod tests {
         assert_eq!(f.finish(), "E");
         let none: Vec<String> = Vec::new();
         assert_eq!(StopFilter::new(&none).push("x"), "x");
+    }
+
+    /// Anthropic's Messages API documents no limit on `stop_sequences`: the endpoint takes more
+    /// than OpenAI's 16 `stop` sequences, up to [`ANTHROPIC_MAX_STOP`]; chat completions keeps
+    /// OpenAI's limit.
+    #[test]
+    fn anthropic_takes_more_stop_sequences() {
+        let stops = |n: usize| (0..n).map(|i| format!("S{i}")).collect::<Vec<_>>();
+        let body =
+            |n: usize| json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}], "stop_sequences": stops(n)});
+        let anthropic = |n: usize| anthropic_request(&body(n), None);
+        assert_eq!(anthropic(17).unwrap().params.stop, stops(17));
+        assert_eq!(anthropic(ANTHROPIC_MAX_STOP).unwrap().params.stop.len(), ANTHROPIC_MAX_STOP);
+        assert!(anthropic(ANTHROPIC_MAX_STOP + 1).is_err());
+        let chat = |n: usize| ChatRequest::parse(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stop": stops(n)}));
+        assert!(chat(16).is_ok());
+        assert!(chat(17).is_err());
     }
 
     /// A token whose first characters went out before a stop sequence that starts inside it
