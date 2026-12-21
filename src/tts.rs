@@ -1138,6 +1138,10 @@ pub fn audio_frames(tokens: &[u32]) -> Vec<[u32; 7]> {
     frames
 }
 
+#[doc(hidden)]
+#[path = "tts_tiny.rs"]
+pub mod tiny;
+
 #[cfg(test)]
 mod tests {
     use super::*;

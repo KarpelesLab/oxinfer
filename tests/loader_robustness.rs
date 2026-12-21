@@ -1749,6 +1749,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::moss_image::tiny::run_transformer),
     );
     add(
+        "orpheus",
+        &|d| oxinfer::tts::tiny::write(d).unwrap(),
+        Box::new(oxinfer::tts::tiny::run),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
