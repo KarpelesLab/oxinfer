@@ -836,4 +836,20 @@ fn sha256_of_a_listing() {
     }
 }
 
+/// A listing (or an index) naming a file outside the repository's folder: refused before
+/// anything is written, wherever the name points.
+#[test]
+fn file_names_out_of_the_cache_folder_are_refused() {
+    let (root, dir) = cache("traversal", "org/repo");
+    for name in ["../evil.txt", "a/../../evil.txt", "/tmp/evil.txt", "./x/../../evil.txt"] {
+        let e = fetch_file("org/repo", &dir, name, Some(4), &Source::Inline(b"evil".to_vec()), 1, 1).unwrap_err();
+        assert!(e.to_string().contains("refusing"), "{name}: {e}");
+    }
+    assert!(!root.join("evil.txt").exists() && !root.join("org--repo").join("evil.txt").exists());
+    // A name in a subfolder is a path inside it.
+    fetch_file("org/repo", &dir, "sub/ok.txt", Some(2), &Source::Inline(b"ok".to_vec()), 1, 1).unwrap();
+    assert_eq!(std::fs::read(dir.join("sub/ok.txt")).unwrap(), b"ok");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 mod integrity_tests;

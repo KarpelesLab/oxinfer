@@ -2061,6 +2061,11 @@ fn progress_line(label: &str, done: u64, total: Option<u64>, secs: f64) -> Strin
 /// ([`integrity::same_content`]), is not downloaded: it becomes a hard link to that file.
 fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &Source, index: usize, count: usize) -> Result<()> {
     use std::io::IsTerminal;
+    // The name comes from the hub's listing (or a file of the repository): a file under the
+    // cache folder, never a path out of it.
+    if !Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        bail!("{repo}: refusing the file name {name:?} (not a path inside the repository)");
+    }
     let path = dir.join(name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
