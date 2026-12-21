@@ -4115,6 +4115,8 @@ struct KvMirror {
     /// The positions up to which the passes since the last sync may have written (a ring's rows
     /// of the positions before `hi - ring` hold later ones).
     hi: usize,
+    /// The host cache's [`crate::model::LayerCache::limit`]: no room past it.
+    limit: usize,
     /// Bytes of each buffer.
     bytes: usize,
     /// Half rows (`gpu_kv=f16`, [`MetalPlan::kv_half`]) rather than f32 ones.
@@ -7839,6 +7841,7 @@ impl MetalPlan<'_> {
             if c.len != pos || c.n_kv * c.hd != row {
                 return false;
             }
+            m.limit = c.limit();
             // A ring's rows of the positions before `hi - ring` hold later ones now.
             if m.ring > 0 {
                 m.lo = m.lo.max(m.hi.saturating_sub(m.ring));
@@ -7923,8 +7926,11 @@ impl MetalPlan<'_> {
         // Room for at least one more token (a prompt of a power-of-two length is followed by
         // decoding: no reallocation and copy on its first step), and an eighth more for the
         // decoding after a prompt (not the next power of two: GBs unused at long contexts).
-        // (A ring's `2 ring` rows at most.)
+        // At most the context length (`model::kv_grow`); a ring's `2 ring` rows.
         let mut cap = (need + 1 + need / 8).next_multiple_of(256);
+        if need <= m.limit {
+            cap = cap.min(m.limit);
+        }
         if m.ring > 0 {
             cap = cap.min(2 * m.ring);
         }
@@ -8002,6 +8008,7 @@ impl MetalPlan<'_> {
                         ring,
                         lo: 0,
                         hi: 0,
+                        limit: usize::MAX,
                         bytes: 0,
                         half: false,
                         res: self.be.residency.clone(),

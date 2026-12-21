@@ -1933,12 +1933,19 @@ impl<'a, T> KvView<'a, T> {
 /// more than `room` at least (a cache that decoding fills grows by a constant factor: a
 /// logarithmic number of moves), in multiples of 256. In place of the next power of two, which
 /// held up to twice the positions in use: a 33,000-token prompt took room for 65,536, and the
-/// CUDA copies of the caches, zeroed device memory, as much (docs/performance.md).
-pub(crate) fn kv_grow(room: usize, need: usize) -> usize {
+/// CUDA copies of the caches, zeroed device memory, as much (docs/performance.md). Never more
+/// than `limit` (the model's context length, [`LayerCache::set_limit`]) unless `need` is (then
+/// as without one, no move per position past it): the
+/// eighth reserved up to 12% past the positions a session can reach (a 131,072-position
+/// prompt took room for 147,712).
+pub(crate) fn kv_grow(room: usize, need: usize, limit: usize) -> usize {
     if need < room {
         return room;
     }
-    (need + 1 + need / 8).max(room + room / 4).next_multiple_of(256)
+    (need + 1 + need / 8)
+        .max(room + room / 4)
+        .next_multiple_of(256)
+        .min(if need <= limit { limit } else { usize::MAX })
 }
 
 #[derive(Clone)]
@@ -1965,6 +1972,9 @@ pub struct LayerCache {
     /// positions in between (Qwen4-Exp's pooled indexer keys, rewritten on the host after every
     /// prefill step).
     pub(crate) kept_k: usize,
+    /// Positions a session of the model can hold (its context length; `usize::MAX`: unknown):
+    /// the room [`kv_grow`] takes stops there.
+    limit: usize,
 }
 
 impl LayerCache {
@@ -1982,7 +1992,18 @@ impl LayerCache {
             aux_dim: 0,
             kept: 0,
             kept_k: 0,
+            limit: usize::MAX,
         }
+    }
+    /// Takes room for at most `n` positions in all, but for positions pushed past them (the
+    /// model's context length, [`kv_grow`]).
+    pub(crate) fn set_limit(&mut self, n: usize) {
+        self.limit = n.max(1);
+    }
+    /// [`Self::set_limit`]'s positions.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
     /// An empty cache storing half keys and values (see [`Self::is_half`]) when `half`.
     pub(crate) fn new_with(n_kv: usize, hd: usize, half: bool) -> Self {
@@ -2053,8 +2074,10 @@ impl LayerCache {
     /// for the decode steps after it, not the next power of two.
     pub(crate) fn reserve(&mut self, rows: usize) {
         let room = self.room();
-        if self.len + rows >= room {
-            self.take_room(kv_grow(room, self.len + rows), true);
+        // (Room past the limit is never used: a prompt's ahead stops there.)
+        let need = (self.len + rows).min(self.limit.max(self.len + 1));
+        if need >= room {
+            self.take_room(kv_grow(room, need, self.limit), true);
         }
     }
     /// Room for `t` more positions before they are appended: [`kv_grow`]'s (a quarter more at
@@ -2064,7 +2087,7 @@ impl LayerCache {
     fn grow(&mut self, t: usize) {
         let room = self.room();
         if self.len + t > room {
-            self.take_room(kv_grow(room, self.len + t), false);
+            self.take_room(kv_grow(room, self.len + t, self.limit), false);
         }
     }
     /// Room for `pos` positions in all (on huge pages where the system gives them on request,
@@ -2279,11 +2302,17 @@ mod room_tests {
     /// (a quarter more each), not once per token, and the rows stay what was pushed.
     #[test]
     fn room_is_bounded_and_amortized() {
-        assert_eq!(kv_grow(0, 33_000), 37_376);
-        assert_eq!(kv_grow(0, 4_100), 4_864);
-        assert_eq!(kv_grow(0, 1), 256);
-        assert_eq!(kv_grow(1024, 1000), 1024);
-        assert_eq!(kv_grow(1024, 1024), 1280);
+        let any = usize::MAX;
+        assert_eq!(kv_grow(0, 33_000, any), 37_376);
+        assert_eq!(kv_grow(0, 4_100, any), 4_864);
+        assert_eq!(kv_grow(0, 1, any), 256);
+        assert_eq!(kv_grow(1024, 1000, any), 1024);
+        assert_eq!(kv_grow(1024, 1024, any), 1280);
+        // At most the context length, but for positions past it.
+        assert_eq!(kv_grow(0, 131_072, 131_072), 131_072);
+        assert_eq!(kv_grow(0, 120_000, 131_072), 131_072);
+        assert_eq!(kv_grow(0, 4_100, 131_072), 4_864);
+        assert_eq!(kv_grow(131_072, 131_073, 131_072), 163_840);
         let (n_kv, hd) = (2, 4);
         let row = n_kv * hd;
         let mut c = LayerCache::new(n_kv, hd);
@@ -2311,6 +2340,32 @@ mod room_tests {
         let mut h = LayerCache::new_with(n_kv, hd, true);
         h.reserve(33_000);
         assert_eq!(h.room(), 37_376);
+    }
+
+    /// A cache of a model with a context of 5,000 positions takes no room past it for a prompt
+    /// (and its positions ahead) or for decoding, and still holds positions pushed past it.
+    #[test]
+    fn room_stops_at_the_context_length() {
+        let (n_kv, hd) = (1, 4);
+        let mut c = LayerCache::new(n_kv, hd);
+        c.set_limit(5_000);
+        c.reserve(4_900 + 512);
+        assert_eq!(c.room(), 5_000);
+        let row = vec![1f32; n_kv * hd];
+        for _ in 0..4_999 {
+            c.push(&row, &row, 1);
+        }
+        assert_eq!(c.room(), 5_000);
+        c.push(&row, &row, 1);
+        c.push(&row, &row, 1);
+        assert_eq!(c.len, 5_001);
+        assert_eq!(c.room(), 6_400);
+        let mut d = LayerCache::new(n_kv, hd);
+        d.set_limit(5_000);
+        for _ in 0..4_990 {
+            d.push(&row, &row, 1);
+        }
+        assert!(d.room() <= 5_000, "{}", d.room());
     }
 }
 
@@ -2729,7 +2784,13 @@ impl<'a> Model<'a> {
         let caches = self
             .layers
             .iter()
-            .map(|l| if l.own_kv { Some(LayerCache::new(l.n_kv, l.hd)) } else { None })
+            .map(|l| {
+                l.own_kv.then(|| {
+                    let mut c = LayerCache::new(l.n_kv, l.hd);
+                    c.set_limit(self.cfg.max_position_embeddings);
+                    c
+                })
+            })
             .collect();
         Session {
             caches,

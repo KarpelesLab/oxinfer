@@ -4158,8 +4158,10 @@ fn kv_rings(g: &Graph, tokens: usize) -> Vec<usize> {
 /// the host caches' rule ([`crate::model::kv_grow`]: an eighth more than `need`, a quarter more
 /// than `cap` at least), 256 at least. (It was the next power of two of `need`: a 33,000-token
 /// prompt's copies, zeroed device memory, held 65,536 positions; docs/performance.md.)
-fn kv_least(cap: usize, need: usize) -> usize {
-    crate::model::kv_grow(cap, need).max(256)
+/// At most `limit` (the host caches' [`crate::model::LayerCache::limit`]) unless `need` is.
+fn kv_least(cap: usize, need: usize, limit: usize) -> usize {
+    let g = crate::model::kv_grow(cap, need, limit).max(256);
+    if need <= limit { g.min(limit) } else { g }
 }
 
 impl CudaPlan<'_> {
@@ -4185,7 +4187,8 @@ impl CudaPlan<'_> {
             // length at the first chunk: no growth, each a new arena and a copy of the old one,
             // every few chunks), when the device has the memory; at least the host caches' rule
             // gives (`kv_least`).
-            let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t);
+            let limit = kv.iter().map(|c| c.limit()).min().unwrap_or(usize::MAX);
+            let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t, limit);
             let room = kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least);
             let size_of = |cap: usize| -> (Vec<usize>, usize) {
                 let sizes: Vec<usize> = self
@@ -7213,7 +7216,8 @@ impl CudaPlan<'_> {
             .filter(|m| m.kv_arena != 0)
             .and_then(|m| m.kv.iter().map(|k| k.cap).min())
             .unwrap_or(0);
-        let least = kv_least(cap, pos + t);
+        // (The host caches' limit is not known here: the estimate may be past it.)
+        let least = kv_least(cap, pos + t, usize::MAX);
         let bytes = 2 * self
             .kv
             .iter()
