@@ -2646,6 +2646,32 @@ mod template_match {
         assert!(later.contains("<longcat_think>\nR\n</longcat_think>\n"), "{later}");
     }
 
+    /// Qwen2.5: tools declared after the system prompt, calls and results as its template
+    /// writes them. Before: the tools were dropped without a word, and a conversation with
+    /// calls was refused.
+    #[test]
+    fn qwen25_tools() {
+        let template = r#"{%- if tools %}{{- '<|im_start|>system\n' }}{{- 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.' }}<tools>{%- else %}{{- '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n' }}{%- endif %}"#;
+        let fmt = chat::Qwen2Chat::for_template(template);
+        let m = [
+            Message::user("Q"),
+            Message::assistant("Let me check.").with_tool_calls(vec![call()]),
+            Message::tool("get_weather", "Sunny"),
+        ];
+        let p = prompt(&fmt, false, &weather(), &m).unwrap();
+        let want = concat!(
+            "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n# Tools\n\n",
+            "You may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\n",
+            "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+            "<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\nLet me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call><|im_end|>\n",
+            "<|im_start|>user\n<tool_response>\nSunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(p, want);
+        // Qwen2.5-VL's template declares none.
+        assert!(!chat::Qwen2Chat::for_template("<|im_start|>system").tools);
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it

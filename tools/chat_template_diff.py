@@ -74,8 +74,11 @@ THINK_KWARGS = {
     "longcat_lite": lambda t: {},
 }
 
+# Templates that take a message's content as a list of parts only (MiniMax-Text-01, M1).
+CONTENT_LISTS = {"minimax01", "minimax_m1"}
+
 # Formats without tool calling in oxinfer (a conversation with calls is refused).
-NO_TOOLS = {"gemma3", "qwen25", "qwen25vl", "llama3"}
+NO_TOOLS = {"gemma3", "qwen25vl", "llama3"}
 # Text-only formats: the image case is not compared.
 NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
              "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
@@ -272,7 +275,7 @@ def environment():
     return env
 
 
-def hf_messages(case):
+def hf_messages(case, lists=False):
     out = []
     n = 0
     for m in case["messages"]:
@@ -290,6 +293,11 @@ def hf_messages(case):
             m["tool_calls"] = calls
         if m["role"] == "tool":
             m["tool_call_id"] = f"call_{n - 1}"
+        if lists and isinstance(m["content"], str):
+            part = {"type": "text", "text": m["content"]}
+            if m["role"] == "tool":
+                part["name"] = m["name"]
+            m["content"] = [part]
         out.append(m)
     # A result answers the call of its round with the same name.
     ids = {}
@@ -309,7 +317,7 @@ def render_hf(env, name, d, case):
     kwargs.update(THINK_KWARGS.get(name, lambda t: {"enable_thinking": t})(case["think"]))
     tools = [{"type": "function", "function": t} for t in case["tools"]] or None
     try:
-        text = env.from_string(src).render(messages=hf_messages(case), tools=tools, add_generation_prompt=True, **kwargs)
+        text = env.from_string(src).render(messages=hf_messages(case, name in CONTENT_LISTS), tools=tools, add_generation_prompt=True, **kwargs)
     except Exception as e:  # noqa: BLE001
         return f"ERROR: {e}"
     for pat in IMAGE_MARKUP:

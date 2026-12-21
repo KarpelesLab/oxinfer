@@ -952,10 +952,14 @@ impl QwenChat {
 }
 
 /// Qwen2 / Qwen2.5 ChatML: like Qwen3 without thinking, and the template's default system
-/// prompt when none is given.
+/// prompt when none is given. With a template that declares tools (Qwen2.5's), tools are
+/// declared and called as Qwen3's (JSON in `<tools>` after the system prompt, `<tool_call>`
+/// around a JSON call, results as `<tool_response>` blocks in a user turn).
 #[non_exhaustive]
 pub struct Qwen2Chat {
     pub default_system: Option<String>,
+    /// The template declares tools (Qwen2.5's; not Qwen2.5-VL's).
+    pub tools: bool,
 }
 
 impl Qwen2Chat {
@@ -983,7 +987,10 @@ impl Qwen2Chat {
             let body = &rest[..rest.find("<|im_end|>")?];
             (!body.contains(['{', '}', '\''])).then(|| body.to_string())
         });
-        Qwen2Chat { default_system: inline }
+        Qwen2Chat {
+            default_system: inline,
+            ..fmt
+        }
     }
 
     /// The format of a chat template: its default system prompt is the literal in
@@ -1013,7 +1020,10 @@ impl Qwen2Chat {
             }
             Some(out)
         });
-        Qwen2Chat { default_system }
+        Qwen2Chat {
+            default_system,
+            tools: template.contains("<tools>"),
+        }
     }
 }
 
@@ -1039,17 +1049,60 @@ impl ChatFormat for Qwen2Chat {
     fn starts_in_thinking(&self, _think: bool) -> bool {
         false
     }
-    fn conversation_start_tools(&self, system: Option<&str>, think: bool, _tools: &[ToolSpec]) -> String {
-        self.conversation_start(system, think)
+    fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
+        if tools.is_empty() || !self.tools {
+            return self.conversation_start(system, think);
+        }
+        let system = system.or(self.default_system.as_deref()).unwrap_or("You are a helpful assistant.");
+        format!(
+            "<|im_start|>system\n{system}\n\n{}<|im_end|>\n",
+            crate::tools::qwen::tools_block_json(tools)
+        )
     }
     fn tool_call_marker(&self) -> &'static str {
-        ""
+        if self.tools { "<tool_call>" } else { "" }
     }
-    fn parse_tool_calls(&self, _raw: &str) -> Vec<ToolCall> {
-        Vec::new()
+    fn parse_tool_calls(&self, raw: &str) -> Vec<ToolCall> {
+        if self.tools {
+            crate::tools::qwen::parse_calls(raw)
+        } else {
+            Vec::new()
+        }
     }
-    fn tool_results(&self, _results: &[ToolResult], _think: bool) -> String {
-        String::new()
+    fn parse_tool_calls_for(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        if self.tools {
+            crate::tools::qwen::parse_calls_for(raw, tools)
+        } else {
+            Vec::new()
+        }
+    }
+    fn tool_syntax(&self) -> Option<crate::constrain::ToolSyntax> {
+        self.tools.then_some(crate::constrain::ToolSyntax::QwenJson)
+    }
+    fn tool_results(&self, results: &[ToolResult], _think: bool) -> String {
+        if !self.tools {
+            return String::new();
+        }
+        // The reply ended on `<|im_end|>` (sampled, not fed); the results are a user turn.
+        let mut s = String::from("<|im_end|>\n<|im_start|>user");
+        for r in results {
+            s.push_str("\n<tool_response>\n");
+            s.push_str(&r.content);
+            s.push_str("\n</tool_response>");
+        }
+        s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        s
+    }
+    fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
+        // The template's layout: the text, then each call after a newline.
+        let mut s = content.to_string();
+        for (i, c) in calls.iter().enumerate() {
+            if i > 0 || !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(&crate::tools::qwen::call(c, true));
+        }
+        s
     }
 }
 
