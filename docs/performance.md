@@ -5612,8 +5612,8 @@ in decoding, and the measured gaps were elsewhere:
   AVX2. It now takes the blocked loop of aarch64 (`model::attention_blocked`: 8 tokens of one
   KV head per task, keys and values by chunks that stay in cache, f32 or half caches), the value
   sums continued in place by the AVX2 / AVX-512 value kernel. With AVX-512 each tile of 16 keys
-  is transposed once and scored against every query row of the block (`attn::score_tile16`):
-  lane `j` of `dot`'s eight partial sums is a register of the 16 keys', a multiply then an add
+  is transposed once and scored against every query row of the block (`attn::score_tile16`,
+  since renamed `score_key_tile`): lane `j` of `dot`'s eight partial sums is a register of the 16 keys', a multiply then an add
   per element in order, and the eight lanes are added in order, so every score, and every
   output, keeps the bits of one-token attention (`tile_scores_match_dot_bitwise`,
   `prompt_chunk_attention_has_one_token_bits`; the logits of a 9000-character prompt of Qwen3-4B
@@ -5887,6 +5887,106 @@ Also not kept: eight rows per register in place of four for the formats of `rows
 IQ4_XS, the IQ2 and IQ1 formats; the same bits): Q2_K 9.25 -> 8.60 ns in `kernel_bench`, the others
 1-3%, but Qwen3-4B Q2_K tg64 at 8 threads 23.9 / 23.0 -> 21.7 / 21.4 (eight interleaved row
 streams, as two did for the blocks of 32 before their prefetch).
+
+#### x86-64 CPU: IQ2 / IQ1 grids in registers, IQ3 at 8 tokens; aarch64 key tiles (December 22, second round)
+
+The same machine and method as the section above (Threadripper 9970X, `--profile ci` builds,
+comparisons alternated, every round given; load averages 17 to 50 from other sessions, so the
+whole-model rows below move by 10-20% between rounds). "Before" is `75dbb841`. Models:
+unsloth's Qwen3-4B-Instruct-2507 GGUFs (UD-IQ1_S, UD-IQ2_XXS, UD-IQ2_M, UD-IQ3_XXS; Q4_K_M on
+the Spark).
+
+**IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M.** These went through the AVX2 four-row kernels (IQ2_XXS
+through a VNNI kernel with a 64-bit gather per 8 entries) at 16 to 32 ns per 256 weights for one
+token. Every byte of these grids is one of three values (8, 25, 43; IQ1: -1, 0, 1), so an
+8-value entry is a 16-bit code, stored as two byte planes. With AVX-512 VBMI a VNNI row kernel
+(`rows_grid`) looks up the indices of two rows' super-blocks together: each plane by `vpermi2b`
+(128 entries per register pair, the tables picked by the indices' high bits: 2 for IQ2_XXS, up
+to 16 for IQ1's 2048 entries), one `vpermi2b` putting each entry's code in a 64-bit lane,
+`vpmultishiftqb` moving field `k` to byte `k` and `vpermb` turning the fields into weights (a
+second table where a sign is set, or for IQ1's `- 1` delta), plus 64 so that `vpdpbusd` takes them
+unsigned (taken off again in integers by the activations' sums). The floating-point products and
+sums are `dot_row`'s, so the bits are the one-token kernel's (`wide_grid_rows_match_portable_bit_for_bit`).
+`OXINFER_GRID=0` keeps the AVX2 kernels.
+
+| ns per 256 and token | t1 | t2 | t4 | t8 |
+|---|---|---|---|---|
+| IQ2_XXS | 22.3 -> 10.6 | 9.9 -> 7.7 | 5.6 -> 5.3 | 4.2 -> 3.3 |
+| IQ2_XS | 28.4 -> 11.2 | 11.6 -> 7.6 | 9.9 -> 4.4 | 4.0 -> 2.7 |
+| IQ2_S | 16.1 -> 12.4 | 15.2 -> 7.5 | 9.1 -> 4.2 | 3.5 -> 2.7 |
+| IQ1_S | 23.5 -> 12.5 | 10.3 -> 8.8 | 7.0 -> 4.8 | 3.6 -> 2.9 |
+| IQ1_M | 23.2 -> 12.4 | 13.7 -> 8.6 | 8.4 -> 4.7 | 4.3 -> 2.9 |
+| IQ3_XXS | 13.4 -> 13.4 | 8.3 -> 8.5 | 4.8 -> 4.7 | 4.6 -> 2.7 |
+| IQ3_S | 13.2 -> 13.2 | 7.8 -> 7.9 | 4.6 -> 4.5 | 4.5 -> 2.8 |
+
+(`kernel_bench`, one thread, 4096 x 4096, the second of two rounds.) Two rows read side by side
+defeat the hardware prefetcher, as they did for the blocks of 32: both this kernel and IQ3's now
+fetch the same super-blocks four rows ahead (an LM head of 151936 x 2560 on one thread: IQ2_XS
+13.8 -> 10.9, IQ3_XXS 17.9 -> 13.5 ns; IQ1_S 12.5 either way).
+
+**IQ3 (and the grids) at 8 tokens and more.** The token lanes (`rows_lanes`) unpack each row
+before multiplying it, and IQ3's unpacker was the AVX2 one (eight scalar loads or a gather per 32
+weights). Every grid format and IQ3 now unpacks in registers too (`unpack_grid`, with the
+lookups above and IQ3's `vpermi2b` byte planes; `grid_unpack_matches_decode_i8`), which is what
+moved the t8 column above. With it the lanes overtake the column kernels earlier, so these
+formats now take the lanes from 6 tokens (the others from 8):
+
+| ns per 256 and token, columns / lanes | t4 | t5 | t6 | t7 |
+|---|---|---|---|---|
+| IQ2_XS | 4.4 / 5.1 | 3.9 / 4.2 | 3.5 / 3.5 | 3.5 / 3.0 |
+| IQ1_S | 4.8 / 5.5 | 4.6 / 4.5 | 3.9 / 3.7 | 3.8 / 3.3 |
+| IQ3_XXS | 4.7 / 5.2 | 4.1 / 4.2 | 3.6 / 3.5 | 3.4 / 3.1 |
+
+The int8 prompt GEMM uses the same unpacker; at 16 and 64 tokens it changed nothing measurable
+(the unpacking is shared by all of a job's tokens). IQ1_S / IQ1_M at 16 tokens stay at 9-10 ns
+there against 3.6-3.9 for the IQ2 formats, for a reason not looked into.
+
+`parity_bench`, 8 threads on cores 16-23, median of 5, tok/s, the two builds alternated, two
+rounds:
+
+| | tg64 | pp2 | pp5 | pp7 |
+|---|---|---|---|---|
+| UD-IQ1_S | 22.1 / 22.0 -> 30.0 / 31.2 | 38.4 / 37.3 -> 46.5 / 47.8 | 77.1 / 74.9 -> 94.5 / 95.2 | 100.9 / 101.6 -> 123.0 / 126.3 |
+| UD-IQ2_XXS | 21.1 / 21.1 -> 32.2 / 31.4 | 37.7 / 33.8 -> 50.6 / 50.4 | 79.9 / 72.7 -> 104.0 / 104.0 | 99.4 / 99.9 -> 118.8 / 120.1 |
+| UD-IQ2_M | 19.3 / 20.0 -> 25.0 / 26.3 | 31.5 / 28.6 -> 44.4 / 44.2 | 66.1 / 67.1 -> 85.4 / 102.8 | 87.2 / 88.4 -> 102.2 / 119.4 |
+| UD-IQ3_XXS | 21.5 / 20.0 -> 23.9 / 24.2 | 40.0 / 28.6 -> 47.9 / 40.9 | 85.0 / 75.3 -> 94.9 / 81.9 | 106.0 / 92.7 -> 111.4 / 105.9 |
+
+The logits of all four files (`qwen_greedy_dump`, a one-sentence prompt in one pass and in chunks of
+5 and 8, then 24 greedy tokens) are identical bit for bit with `OXINFER_GRID=0 OXINFER_IQ3=0` and
+with the new kernels.
+
+**Key tiles on aarch64.** The x86-64 prompt attention scores a tile of 16 transposed keys
+against every query row of a block (`attn::score_key_tile`); the Spark kept per-row scores
+(`kernels::dots`). It now has a NEON tile of 4 keys: lane `j` of `dot`'s eight partial sums is
+a register of the 4 keys' (`vmulq_laneq` by the query's element, then an add), the lanes added in
+order, so the scores keep one-token attention's bits with f32 and f16 caches
+(`tile_scores_match_dot_bitwise` and `prompt_chunk_attention_has_one_token_bits` pass there; an
+FMA in their place fails both). Two query rows per pass: three hold 24 of the 32 registers in
+sums and spill (47 against 41 ms below). `model::tests::prompt_attention_bench` (DGX Spark, 8
+threads, median of 15, ms, `OXINFER_ATTN_TILES=0` / `1` in one binary, two rounds, run while the
+live server was idle at load 1-5, `nice 10`; the checksums are the same in both columns):
+
+| chunk | per-row scores | key tiles |
+|---|---|---|
+| 256 tokens after 4096, head size 128 | 49.82 / 50.05 | 41.03 / 41.06 |
+| the same, half cache | 52.89 / 53.19 | 42.25 / 42.13 |
+| the same, head size 64 | 27.21 / 27.20 | 23.31 / 23.40 |
+| 512 tokens from the start | 5.77 / 6.15 | 5.80 / 5.35 |
+| 32 tokens after 1000 | 2.57 / 2.33 | 2.00 / 2.00 |
+| 256 after 2048, 4 KV heads of 8 | 23.06 / 23.00 | 19.70 / 19.88 |
+
+Qwen3-4B Q4_K_M on the Spark, `parity_bench`, default threads, median of 2, two rounds: pp4096
+232.3 / 230.5 -> 254.3 / 252.7 tok/s, with `kv_cache=f16` 197.9 / 215.2 -> 247.6 / 246.4; pp512
+415 / 411 -> 421 / 419. These cores' separate multiplies and adds (no FMA, for the bits) bound
+both kernels: 256 after 4096 does 430 GFLOP/s on 8 threads with tiles.
+
+**The int8 GEMM's activations between CCDs, not tried.** The section above found that the first
+job of each thread pulls the rounded activations from the other CCDs' caches. A job reads every
+token's activations for its rows (512 tokens a job), so only splitting the jobs by tokens could
+keep a CCD on the activations it rounded, at the cost of unpacking and reading every weight row
+once per CCD; rounding a copy per CCD would instead pull the f32 inputs, four times the bytes,
+across the CCDs; and the pool hands out tasks dynamically to unpinned threads, so neither the
+rounding nor the jobs have a CCD to keep to. Nothing cheap was left to try.
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
