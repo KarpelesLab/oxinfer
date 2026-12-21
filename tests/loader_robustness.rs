@@ -1728,6 +1728,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::qwen_image::tiny::run_transformer),
     );
     add(
+        "sd-unet",
+        &|d| oxinfer::sd::tiny::write_unet(d).unwrap(),
+        Box::new(oxinfer::sd::tiny::run_unet),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
@@ -1992,6 +1997,12 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("chroma-transformer", "config.json", "/approximator_layers", json!(1u64 << 20)),
         ("step1x-transformer", "config.json", "/timestep_in_dim", json!(3)),
         ("step1x-transformer", "config.json", "/num_attention_heads", json!(1)),
+        ("sd-unet", "config.json", "/attention_head_dim", json!(3)),
+        ("sd-unet", "config.json", "/attention_head_dim", json!(1u64 << 20)),
+        ("sd-unet", "config.json", "/attention_head_dim", json!(-1)),
+        ("sd-unet", "config.json", "/cross_attention_dim", json!(3)),
+        ("sd-unet", "config.json", "/block_out_channels", json!([])),
+        ("sd-unet", "config.json", "/block_out_channels", json!([32])),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)

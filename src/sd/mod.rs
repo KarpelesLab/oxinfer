@@ -13,6 +13,8 @@ pub mod compel;
 pub mod lora;
 pub mod ops;
 pub mod sched;
+#[doc(hidden)]
+pub mod tiny;
 pub mod unet;
 pub mod vae;
 pub mod xl;

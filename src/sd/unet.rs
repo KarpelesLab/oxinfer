@@ -197,6 +197,36 @@ impl SpatialTransformer {
         })
     }
 
+    /// An error unless the layers chain at the width of `proj_in` with `heads` heads and the
+    /// cross-attention reads contexts `cross_dim` wide (the config's, which the pipeline gives
+    /// it).
+    fn check(&self, p: &str, cross_dim: usize) -> Result<()> {
+        let c = self.proj_in.n_out;
+        let fits = |a: &Attn, kv: usize| {
+            let inner = a.q.n_out;
+            a.heads > 0
+                && inner.is_multiple_of(a.heads)
+                && (a.q.n_in, a.k.n_in, a.v.n_in) == (c, kv, kv)
+                && (a.k.n_out, a.v.n_out, a.o.n_in, a.o.n_out) == (inner, inner, inner, c)
+        };
+        for (i, b) in self.blocks.iter().enumerate() {
+            let inner = b.ff1.n_out / 2;
+            if !fits(&b.a1, c) || !fits(&b.a2, cross_dim) {
+                bail!(
+                    "{p}.transformer_blocks.{i}: attention weights that do not fit {} heads at width {c} with a text context of {cross_dim}",
+                    b.a1.heads
+                );
+            }
+            if b.ff1.n_in != c || b.ff1.n_out % 2 == 1 || (b.ff2.n_in, b.ff2.n_out) != (inner, c) {
+                bail!("{p}.transformer_blocks.{i}: a feed-forward that does not fit the width {c}");
+            }
+        }
+        if self.proj_out.n_in != c {
+            bail!("{p}.proj_out: {} inputs for the width {c}", self.proj_out.n_in);
+        }
+        Ok(())
+    }
+
     fn forward(&self, x: &[f32], n: usize, ctx: TextCtx) -> Vec<f32> {
         let mut h = self.proj_in.forward_pre(x, n, Pre::Group(&self.norm, false));
         for b in &self.blocks {
@@ -293,11 +323,25 @@ impl Unet {
         } else {
             &cfg["num_attention_heads"]
         };
+        if n_blocks == 0 || n_blocks > 8 {
+            bail!("UNet with {n_blocks} blocks");
+        }
+        let head = |v: &serde_json::Value| v.as_u64().filter(|&h| h > 0).map(|h| h as usize).context("UNet head count");
         let heads: Vec<usize> = match heads_cfg {
-            serde_json::Value::Number(n) => vec![n.as_u64().unwrap() as usize; n_blocks],
-            serde_json::Value::Array(a) => a.iter().map(|v| v.as_u64().unwrap_or(8) as usize).collect(),
-            _ => vec![8; n_blocks],
+            serde_json::Value::Array(a) => a.iter().map(head).collect::<Result<_>>()?,
+            serde_json::Value::Null => vec![8; n_blocks],
+            n => vec![head(n)?; n_blocks],
         };
+        if heads.len() != n_blocks {
+            bail!("UNet: {} head counts for {n_blocks} blocks", heads.len());
+        }
+        // (The blocks the weights hold, as many as the config says: the up path takes the down
+        // path's skips in order.)
+        if t.has(&format!("down_blocks.{n_blocks}.resnets.0.conv1.weight"))
+            || !t.has(&format!("down_blocks.{}.resnets.0.conv1.weight", n_blocks - 1))
+        {
+            bail!("UNet: the weights do not have the {n_blocks} blocks of block_out_channels");
+        }
         let eps = cfg["norm_eps"].as_f64().unwrap_or(1e-5) as f32;
         if !cfg["class_embed_type"].is_null() {
             bail!("UNet class_embed_type = {} is not supported", cfg["class_embed_type"]);
@@ -348,6 +392,17 @@ impl Unet {
         }
         let conv_in = Conv::load(&t, "conv_in")?;
         let t1 = Linear::load(&t, "time_embedding.linear_1")?;
+        let cross_dim = cfg["cross_attention_dim"].as_u64().unwrap_or(768) as usize;
+        // The default image is `sample_size * 8` pixels a side.
+        let sample_size = cfg["sample_size"].as_u64().unwrap_or(64) as usize;
+        if !(1..=1024).contains(&sample_size) {
+            bail!("UNet sample_size {sample_size}: 1 to 1024 latent pixels");
+        }
+        let mid_attn = SpatialTransformer::load(&t, "mid_block.attentions.0", heads[n_blocks - 1])?;
+        let attns = downs.iter().flat_map(|b| &b.attns).chain(ups.iter().flat_map(|b| &b.attns));
+        for (i, a) in attns.chain(std::iter::once(&mid_attn)).enumerate() {
+            a.check(&format!("attention {i}"), cross_dim)?;
+        }
         Ok(Self {
             in_channels: conv_in.cin,
             time_dim: t1.n_in,
@@ -356,15 +411,15 @@ impl Unet {
             t2: Linear::load(&t, "time_embedding.linear_2")?,
             downs,
             mid1: Resnet::load(&t, "mid_block.resnets.0", eps)?,
-            mid_attn: SpatialTransformer::load(&t, "mid_block.attentions.0", heads[n_blocks - 1])?,
+            mid_attn,
             mid2: Resnet::load(&t, "mid_block.resnets.1", eps)?,
             ups,
             norm_out: GroupNorm::load(&t, "conv_norm_out", 32, eps)?,
             conv_out: Conv::load(&t, "conv_out")?,
             flip_sin_to_cos: cfg["flip_sin_to_cos"].as_bool().unwrap_or(true),
             freq_shift: cfg["freq_shift"].as_f64().unwrap_or(0.0) as f32,
-            sample_size: cfg["sample_size"].as_u64().unwrap_or(64) as usize,
-            cross_dim: cfg["cross_attention_dim"].as_u64().unwrap_or(768) as usize,
+            sample_size,
+            cross_dim,
             add,
             gpu: std::sync::Mutex::new(None),
             gpu_pass: std::sync::atomic::AtomicBool::new(std::env::var("OXINFER_SD_GPU_PASS").map_or(true, |v| v != "0")),
