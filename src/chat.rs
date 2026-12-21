@@ -1282,6 +1282,24 @@ impl ChatFormat for GraniteChat {
         }
         s
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], current: bool, _think: bool) -> Option<String> {
+        // The current tool loop's replies (`truncate_history_thinking`, on by default):
+        // `<think>\nREASONING\n</think>`, then the text (trimmed) and the calls each after a
+        // newline.
+        if !current {
+            return None;
+        }
+        let mut s = format!("{reasoning}\n</think>");
+        let text = content.trim();
+        if !text.is_empty() {
+            s.push('\n');
+            s.push_str(text);
+        }
+        if !calls.is_empty() {
+            s.push_str(&self.assistant_text("", calls));
+        }
+        Some(s)
+    }
 }
 
 /// Mistral Large 4 (its `chat_template.jinja`): `<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, the

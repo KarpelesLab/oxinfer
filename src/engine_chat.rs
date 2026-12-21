@@ -2440,6 +2440,22 @@ mod template_match {
         assert!(later.contains("<|im_start|>assistant\n<think></think><tool_call>"), "{later}");
     }
 
+    /// Granite 4: a reply of the current tool loop keeps its reasoning,
+    /// `<think>\nR\n</think>\n<tool_call>...`, thinking or not. Before: an empty block.
+    #[test]
+    fn granite_keeps_the_tool_loops_reasoning() {
+        let reply = "<|im_start|>assistant\n<think>\nR\n</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<|im_end|>";
+        let [on, off, later] = reasoned(&chat::GraniteChat);
+        assert!(on.contains(reply), "{on}");
+        assert!(off.contains(reply), "{off}");
+        assert!(!later.contains("\nR\n"), "{later}");
+        // With text: the text after the block, the calls after it.
+        let mut m = reasoned_call();
+        m[1].content = "Let me check.".into();
+        let p = prompt(&chat::GraniteChat, true, &weather(), &m).unwrap();
+        assert!(p.contains("<think>\nR\n</think>\nLet me check.\n<tool_call>"), "{p}");
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
