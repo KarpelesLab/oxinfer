@@ -4031,6 +4031,14 @@ impl CudaBackend {
     }
 }
 
+/// Positions of a session's device KV copies when they must hold `need` and hold `cap` now:
+/// the host caches' rule ([`crate::model::kv_grow`]: an eighth more than `need`, a quarter more
+/// than `cap` at least), 256 at least. (It was the next power of two of `need`: a 33,000-token
+/// prompt's copies, zeroed device memory, held 65,536 positions; docs/performance.md.)
+fn kv_least(cap: usize, need: usize) -> usize {
+    crate::model::kv_grow(cap, need).max(256)
+}
+
 impl CudaPlan<'_> {
     /// Brings the device KV copies in line with the host caches (`pos` positions each) with room
     /// for `t` more.
@@ -4048,8 +4056,9 @@ impl CudaPlan<'_> {
         if slot.kv.iter().any(|m| m.cap < pos + t) {
             // As many positions as the host caches have room for (a prompt reserves its whole
             // length at the first chunk: no growth, each a new arena and a copy of the old one,
-            // every few chunks), when the device has the memory.
-            let least = (pos + t).next_power_of_two().max(256);
+            // every few chunks), when the device has the memory; at least the host caches' rule
+            // gives (`kv_least`).
+            let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t);
             let room = kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least);
             let size_of = |cap: usize| -> (Vec<usize>, usize) {
                 let sizes: Vec<usize> = self.kv.iter().map(|&(n, hd)| (cap * n * hd * 4).next_multiple_of(256)).collect();
@@ -6997,7 +7006,13 @@ impl CudaPlan<'_> {
             return;
         }
         let mut ms = ms;
-        let least = (pos + t).next_power_of_two().max(256);
+        // (As `sync_kv` takes it.)
+        let cap = ms
+            .as_ref()
+            .filter(|m| m.kv_arena != 0)
+            .and_then(|m| m.kv.iter().map(|k| k.cap).min())
+            .unwrap_or(0);
+        let least = kv_least(cap, pos + t);
         let bytes = 2 * self
             .kv
             .iter()

@@ -1928,6 +1928,19 @@ impl<'a, T> KvView<'a, T> {
     }
 }
 
+/// Positions a KV cache that holds room for `room` takes when it must hold `need`: an eighth
+/// more than `need` (the decode steps after a prompt append without moving it) and a quarter
+/// more than `room` at least (a cache that decoding fills grows by a constant factor: a
+/// logarithmic number of moves), in multiples of 256. In place of the next power of two, which
+/// held up to twice the positions in use: a 33,000-token prompt took room for 65,536, and the
+/// CUDA copies of the caches, zeroed device memory, as much (docs/performance.md).
+pub(crate) fn kv_grow(room: usize, need: usize) -> usize {
+    if need < room {
+        return room;
+    }
+    (need + 1 + need / 8).max(room + room / 4).next_multiple_of(256)
+}
+
 #[derive(Clone)]
 pub struct LayerCache {
     k: Vec<f32>,
@@ -2036,38 +2049,53 @@ impl LayerCache {
     /// chunks: one allocation instead of a reallocation per chunk), on huge pages where the
     /// system gives them on request (Linux with transparent huge pages in `madvise` mode: the
     /// first writes then fault a page per 2 MB, not per 4 KB, which took ~10 ms of a 512-token
-    /// Qwen3-8B prompt on CUDA).
+    /// Qwen3-8B prompt on CUDA). As many as [`kv_grow`] gives: an eighth more than the prompt
+    /// for the decode steps after it, not the next power of two.
     pub(crate) fn reserve(&mut self, rows: usize) {
-        let row = self.n_kv * self.hd;
-        // Up to a power of two of positions: the decode steps after the prompt append to it
-        // without moving it (a move of a 512-token prompt's 144 MB took ~20 ms of a step).
-        let want = (self.len + rows + 1).next_power_of_two() * row;
+        let room = self.room();
+        if self.len + rows >= room {
+            self.take_room(kv_grow(room, self.len + rows), true);
+        }
+    }
+    /// Room for `t` more positions before they are appended: [`kv_grow`]'s (a quarter more at
+    /// least, so decode steps move the cache a logarithmic number of times), not the doubling
+    /// `Vec` would make. (Not on huge pages, as before: a decode step's first write to a hinted
+    /// page may wait for memory to be compacted, see `crate::huge_alloc::hinted`.)
+    fn grow(&mut self, t: usize) {
+        let room = self.room();
+        if self.len + t > room {
+            self.take_room(kv_grow(room, self.len + t), false);
+        }
+    }
+    /// Room for `pos` positions in all (on huge pages where the system gives them on request,
+    /// with `huge`).
+    fn take_room(&mut self, pos: usize, huge: bool) {
+        let want = pos * self.n_kv * self.hd;
         if self.half {
             for b in [&mut self.kh, &mut self.vh] {
                 if b.capacity() < want {
                     b.reserve_exact(want - b.len());
-                    advise_huge(b);
+                    if huge {
+                        advise_huge(b);
+                    }
                 }
             }
             return;
         }
         for b in [&mut self.k, &mut self.v] {
-            if b.capacity() >= want {
-                continue;
+            if b.capacity() < want {
+                b.reserve_exact(want - b.len());
+                if huge {
+                    advise_huge(b);
+                }
             }
-            b.reserve_exact(want - b.len());
-            advise_huge(b);
         }
     }
-    /// Positions the cache has room for without moving (0 for an empty row).
-    #[cfg_attr(
-        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
-        allow(dead_code)
-    )]
     /// Whether it is a cache [`LayerCache::new`] of these would be but for what it holds.
     pub(crate) fn same_shape(&self, n_kv: usize, hd: usize) -> bool {
         self.n_kv == n_kv && self.hd == hd && !self.half && self.aux_dim == 0
     }
+    /// Positions the cache has room for without moving (0 for an empty row).
     pub(crate) fn room(&self) -> usize {
         let cap = if self.half {
             self.kh.capacity().min(self.vh.capacity())
@@ -2086,6 +2114,7 @@ impl LayerCache {
         for (c, k, v) in items.iter_mut() {
             assert!(!c.half, "a device step into a half KV cache");
             debug_assert_eq!(k.len(), t * c.n_kv * c.hd);
+            c.grow(t);
             for (dst, src) in [(&mut c.k, *k), (&mut c.v, *v)] {
                 dst.reserve(src.len());
                 let d = dst.spare_capacity_mut().as_mut_ptr() as usize;
@@ -2118,6 +2147,7 @@ impl LayerCache {
     pub(crate) fn stage(&mut self, t: usize) -> (*mut f32, *mut f32) {
         assert!(!self.half, "a device step into a half KV cache");
         let n = t * self.n_kv * self.hd;
+        self.grow(t);
         self.k.reserve(n);
         self.v.reserve(n);
         (
@@ -2146,6 +2176,7 @@ impl LayerCache {
     }
     pub(crate) fn push(&mut self, k: &[f32], v: &[f32], t: usize) {
         debug_assert_eq!(k.len(), t * self.n_kv * self.hd);
+        self.grow(t);
         if self.half {
             extend_half(&mut self.kh, k);
             extend_half(&mut self.vh, v);
@@ -2166,6 +2197,7 @@ impl LayerCache {
     )]
     pub(crate) fn push_f16(&mut self, k: &[half::f16], v: &[half::f16], t: usize) {
         debug_assert_eq!(k.len(), t * self.n_kv * self.hd);
+        self.grow(t);
         if self.half {
             self.kh.extend_from_slice(k);
             self.vh.extend_from_slice(v);
@@ -2235,6 +2267,50 @@ impl LayerCache {
             self.len = len;
         }
         self.aux.truncate(len * self.aux_dim);
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::{LayerCache, kv_grow};
+
+    /// A prompt takes room for an eighth more than its positions, not the next power of two
+    /// (33,000 positions: 37,376, not 65,536); decoding past it moves the cache a few times
+    /// (a quarter more each), not once per token, and the rows stay what was pushed.
+    #[test]
+    fn room_is_bounded_and_amortized() {
+        assert_eq!(kv_grow(0, 33_000), 37_376);
+        assert_eq!(kv_grow(0, 4_100), 4_864);
+        assert_eq!(kv_grow(0, 1), 256);
+        assert_eq!(kv_grow(1024, 1000), 1024);
+        assert_eq!(kv_grow(1024, 1024), 1280);
+        let (n_kv, hd) = (2, 4);
+        let row = n_kv * hd;
+        let mut c = LayerCache::new(n_kv, hd);
+        c.reserve(4_100);
+        assert_eq!(c.room(), 4_864);
+        let mut moves = 0;
+        let mut at = c.k_from(0, 0).as_ptr();
+        for p in 0..20_000usize {
+            let k: Vec<f32> = (0..row).map(|i| (p * row + i) as f32).collect();
+            c.push(&k, &k, 1);
+            let now = c.k_from(0, 0).as_ptr();
+            moves += usize::from(now != at);
+            at = now;
+            assert!(
+                c.room() <= (c.len + c.len / 4 + 256).next_multiple_of(256).max(4_864),
+                "{} for {}",
+                c.room(),
+                c.len
+            );
+        }
+        assert!(moves <= 8, "{moves} moves");
+        for p in [0, 4_863, 4_864, 19_999] {
+            assert_eq!(c.k_at(p, 1)[3], (p * row + 7) as f32);
+        }
+        let mut h = LayerCache::new_with(n_kv, hd, true);
+        h.reserve(33_000);
+        assert_eq!(h.room(), 37_376);
     }
 }
 

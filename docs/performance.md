@@ -785,6 +785,41 @@ of three interleaved runs, the whole reply's time:
 What remains (about 20 us a token at 16k) is the pass over the reply's ids that picks the
 visible ones.
 
+## KV cache room (December 22)
+
+A session's KV caches (`LayerCache`, every engine that uses it: Qwen / Llama, Gemma, Nemotron,
+Mistral 5, Qwen4-Exp...) took room for the next power of two of the positions a prompt brought
+(`LayerCache::reserve`), and decoding past it doubled them (`Vec`'s growth); the CUDA copies of
+the caches took as many positions (`CudaPlan::sync_kv`: the host's room, at least the next power
+of two), in device memory allocated zeroed, so all of it held. A 33,000-token prompt held 65,536
+positions on the card: up to twice the memory in use. Both now take `model::kv_grow`'s: an eighth
+more than the positions needed (the decode steps after a prompt do not move the caches), at
+least a quarter more than the room they had when they grow (a logarithmic number of moves), in
+multiples of 256, as the Metal copies already did (need + 1/8, `grow_mirror`). The host's
+growth during decoding is no longer hinted for huge pages (its first writes are a decode step's;
+`huge_alloc::hinted`). `Session::cache_bytes` (the session pool's budget for idle sessions,
+`prompt_share`) counts the host's room and the device's copy, and drops with them.
+
+RTX 5080 (16 GB, shared machine), Llama-3.2-1B-Instruct Q4_K_M (64 KiB of f32 keys and values a
+position), `oxinfer -m <gguf> --no-system --max-tokens 64 --no-draft --prompt-cache none` with
+`OXINFER_CUDA_DECODE_TRACE=1` (its `KV copies for N positions` line), prompts of exactly these
+lengths on stdin:
+
+| prompt | device KV copies before | after | host peak RSS before / after |
+|---|---|---|---|
+| 4,100 tokens | 8,192 positions, 537 MB | 4,864, 319 MB (-41%) | 1.42 / 1.42 GB |
+| 16,500 tokens | 32,768, 2,148 MB | 18,688, 1,225 MB (-43%) | 2.21 / 2.21 GB |
+| 33,000 tokens | 65,536, 4,295 MB | 37,376, 2,450 MB (-43%) | 3.27 / 3.27 GB |
+
+(The host's room past what it wrote is address space Linux does not back until it is written:
+the peak RSS does not change, `cache_bytes` does: 8.6 -> 4.9 GB at 33,000 tokens.) The same
+text at every length, and for a 52-token prompt followed by 2,926 greedy tokens, whose copies
+grew 9 times (256 to 3,072 positions) instead of 6 (to 4,096): 851.7 / 858.3 tok/s (new / old,
+medians of five interleaved runs, within their spread of 840 to 868). `model::room_tests`
+checks the rule and the moves; `cuda_kv_room`, `cuda_kv_room_models`, `cuda_kv_room_draft`,
+`cuda_chain`, `cuda_rows_split`, `cuda_plan_room`, `cuda_host_fallback` and `gpu_gemma_renew`
+pass. Not measured: the Metal path (its copies already grew so; only its host caches change).
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see
