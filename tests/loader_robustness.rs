@@ -1526,6 +1526,196 @@ fn sweep_model_configs() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Session snapshots (.oxsnap: `--load-session`, the prompt cache)
+
+thread_local! {
+    /// The engines of the snapshot seeds, loaded once per thread.
+    static ENGINES: std::cell::RefCell<Vec<(&'static str, oxinfer::engine::Engine)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The families whose sessions are snapshots, each as a tiny engine (on this thread) and the
+/// snapshot of a short conversation: (name, snapshot bytes).
+fn snapshot_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let dir = scratch("loader-snapshots");
+    let mut out = Vec::new();
+    for (name, model) in model_dirs() {
+        if !SNAPSHOT_FAMILIES.contains(&name) {
+            continue;
+        }
+        let mut o = oxinfer::engine::EngineOptions::default();
+        o.set("device", "cpu").unwrap();
+        o.set("prompt_cache", "off").unwrap();
+        o.set("draft", "none").unwrap();
+        let mut e = oxinfer::engine::Engine::load(model.to_str().unwrap(), &o).unwrap();
+        e.config_mut().max_tokens = 3;
+        e.complete("abc", &mut |_| oxinfer::engine::Flow::Continue).unwrap();
+        let p = dir.join(format!("{name}.oxsnap"));
+        if e.save_session(&p).is_err() {
+            continue;
+        }
+        out.push((name, std::fs::read(&p).unwrap()));
+        ENGINES.with(|en| en.borrow_mut().push((name, e)));
+    }
+    out
+}
+
+/// Restores snapshot `b` into the engine `name` of this thread and, when it restores, runs a
+/// step after it. Whether it restored.
+fn use_snapshot(name: &str, b: &[u8], dir: &Path) -> bool {
+    let p = dir.join("s.oxsnap");
+    std::fs::write(&p, b).unwrap();
+    let _ = oxinfer::snapshot::SnapReader::open(&p).map(|mut r| while r.u32s("tokens", 1 << 20).is_ok() {});
+    let _ = oxinfer::snapshot::PromptCache::open(dir, 1 << 30).map(|c| c.entries().len());
+    ENGINES.with(|en| {
+        let mut en = en.borrow_mut();
+        let e = &mut en.iter_mut().find(|e| e.0 == name).unwrap().1;
+        let ok = e.load_session(&p).is_ok();
+        if ok {
+            e.config_mut().max_tokens = 1;
+            let _ = e.send("d", &mut |_| oxinfer::engine::Flow::Continue);
+        }
+        e.reset();
+        ok
+    })
+}
+
+/// A snapshot's footer (its JSON metadata) and the bytes before it.
+fn snap_split(b: &[u8]) -> (Vec<u8>, Value) {
+    let flen = u64::from_le_bytes(b[b.len() - 24..b.len() - 16].try_into().unwrap()) as usize;
+    let start = b.len() - 24 - flen;
+    (b[..start].to_vec(), serde_json::from_slice(&b[start..b.len() - 24]).unwrap())
+}
+
+/// `data` and footer `meta` as a snapshot, its checksum `sum` (None: computed, as a writer of
+/// hostile files would).
+fn snap_join(data: &[u8], meta: &Value, sum: Option<u64>) -> Vec<u8> {
+    let f = serde_json::to_vec(meta).unwrap();
+    let mut b = data.to_vec();
+    b.extend_from_slice(&f);
+    b.extend_from_slice(&(f.len() as u64).to_le_bytes());
+    let sum = sum.unwrap_or_else(|| oxinfer::snapshot::hash_fast(&b));
+    b.extend_from_slice(&sum.to_le_bytes());
+    b.extend_from_slice(data.get(..8).unwrap_or(b"truncate"));
+    b
+}
+
+/// The variants of snapshot `b` that change its footer or the values of its integer sections,
+/// each with its checksum computed again (`true`: the variant may restore) or left as it was
+/// (`false`: it must not).
+fn snapshot_variants(b: &[u8]) -> Vec<(String, Vec<u8>, bool)> {
+    let (data, meta) = snap_split(b);
+    let sum = u64::from_le_bytes(b[b.len() - 16..b.len() - 8].try_into().unwrap());
+    let mut metas = Vec::new();
+    let values = [
+        json!(0),
+        json!(1),
+        json!(u64::MAX),
+        json!(1u64 << 40),
+        json!(-1),
+        json!("x"),
+        json!(null),
+    ];
+    for v in &values {
+        for k in ["tokens", "turns", "unfed", "version"] {
+            let mut m = meta.clone();
+            m[k] = v.clone();
+            metas.push(m);
+        }
+        for k in ["passes", "pass_keys", "media"] {
+            let mut m = meta.clone();
+            m[k] = json!([[v.clone(), "ffffffffffffffff"], v.clone()]);
+            metas.push(m);
+        }
+        // Each section's count and offset.
+        for i in 0..meta["sections"].as_array().unwrap().len() {
+            for j in [2, 3] {
+                let mut m = meta.clone();
+                m["sections"][i][j] = v.clone();
+                metas.push(m);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for m in metas {
+        out.push((format!("{m}"), snap_join(&data, &m, Some(sum)), false));
+        out.push((format!("{m} (sealed)"), snap_join(&data, &m, None), true));
+    }
+    // The values of the integer sections (positions, lengths, token ids).
+    for s in meta["sections"].as_array().unwrap() {
+        let (name, kind) = (s[0].as_str().unwrap(), s[1].as_str().unwrap());
+        let (off, count) = (s[2].as_u64().unwrap() as usize, s[3].as_u64().unwrap() as usize);
+        let w = match kind {
+            "u64" => 8,
+            "u32" => 4,
+            _ => continue,
+        };
+        for i in 0..count.min(4) {
+            let at = off + i * w;
+            let old = u64::from_le_bytes(
+                data[at..at + w]
+                    .iter()
+                    .copied()
+                    .chain([0; 8])
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap(),
+            );
+            for v in [
+                0,
+                1,
+                u64::MAX,
+                1 << 32,
+                1 << 40,
+                old.wrapping_add(1),
+                old.wrapping_sub(1),
+                old.wrapping_mul(2),
+            ] {
+                let mut d = data.clone();
+                d[at..at + w].copy_from_slice(&v.to_le_bytes()[..w]);
+                out.push((format!("{name}[{i}] = {v}"), snap_join(&d, &meta, None), true));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn snapshot_damaged_sections_and_footers_are_errors() {
+    let seeds = snapshot_seeds();
+    assert!(seeds.len() >= 5, "{}", seeds.len());
+    let dir = scratch("loader-snapshot-use");
+    for (name, b) in &seeds {
+        // (The checksum as the test computes it: that of the writer.)
+        let (data, meta) = snap_split(b);
+        assert_eq!(&snap_join(&data, &meta, None), b, "{name}");
+        assert!(
+            bounded("snapshot", b.len(), || use_snapshot(name, b, &dir)),
+            "{name}: the snapshot restores"
+        );
+        for (what, s, may) in snapshot_variants(b) {
+            if &s == b {
+                continue;
+            }
+            let ok = bounded("snapshot", s.len(), || use_snapshot(name, &s, &dir));
+            assert!(may || !ok, "{name}: {what} restored");
+        }
+        // Every truncation and a flipped byte in each section restore nothing.
+        for cut in (0..b.len()).step_by((b.len() / 97).max(1)) {
+            assert!(
+                !bounded("snapshot", cut, || use_snapshot(name, &b[..cut], &dir)),
+                "{name}: cut at {cut}"
+            );
+        }
+        for at in (8..data.len()).step_by((data.len() / 53).max(1)) {
+            let mut s = b.clone();
+            s[at] ^= 0x40;
+            assert!(!bounded("snapshot", s.len(), || use_snapshot(name, &s, &dir)), "{name}: byte {at}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The fuzzer
 
 /// xorshift64*: a fixed sequence from the seed.
@@ -1722,7 +1912,12 @@ enum Kind {
     Torch,
     /// The config of model folder `MODELS[i]`, loaded with its weights and run.
     Model(usize),
+    /// A session snapshot of `SNAPSHOT_FAMILIES[i]`, restored into its engine: its bytes or its
+    /// footer mutated, the checksum computed again most of the time.
+    Snapshot(usize),
 }
+
+const SNAPSHOT_FAMILIES: [&str; 7] = ["llama", "qwen35moe", "qwen4", "ds4", "ds41", "mistral5", "inkling"];
 
 /// The model folders of the `Kind::Model` seeds.
 static MODELS: std::sync::OnceLock<Vec<(&'static str, PathBuf)>> = std::sync::OnceLock::new();
@@ -1839,6 +2034,10 @@ fn seeds() -> Vec<Seed> {
                 .unwrap();
             add(Kind::Model(i), format!("model/{name}"), std::fs::read(file).unwrap());
         }
+        for (name, b) in snapshot_seeds() {
+            let i = SNAPSHOT_FAMILIES.iter().position(|f| *f == name).unwrap();
+            add(Kind::Snapshot(i), format!("snapshot/{name}"), b);
+        }
     }
     out
 }
@@ -1884,6 +2083,9 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
             if let Ok(t) = oxinfer::kimi::tiktoken_tokenizer(dir) {
                 use_tokenizer(&t);
             }
+        }
+        Kind::Snapshot(i) => {
+            use_snapshot(SNAPSHOT_FAMILIES[i], b, dir);
         }
         Kind::Model(i) => {
             let (name, dir) = &MODELS.get().unwrap()[i];
@@ -1985,6 +2187,21 @@ fn fuzz_loaders() {
                 let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
                 zip_stored(&refs)
             }
+            _ if matches!(s.kind, Kind::Snapshot(_)) => {
+                let (data, meta) = snap_split(&s.bytes);
+                if r.chance(30) {
+                    let mut meta = meta;
+                    mutate_json(&mut r, &mut meta);
+                    snap_join(&data, &meta, None)
+                } else {
+                    let mut d = data;
+                    let hot = d.len();
+                    mutate(&mut r, &mut d, hot);
+                    let seal = r.chance(70);
+                    let sum = u64::from_le_bytes(s.bytes[s.bytes.len() - 16..s.bytes.len() - 8].try_into().unwrap());
+                    snap_join(&d, &meta, (!seal).then_some(sum))
+                }
+            }
             Ok(mut v) if json && r.chance(80) => {
                 mutate_json(&mut r, &mut v);
                 serde_json::to_vec(&v).unwrap()
@@ -2004,7 +2221,14 @@ fn fuzz_loaders() {
         let why = match ok {
             None => Some(format!("panic at {}", LAST.lock().unwrap_or_else(|e| e.into_inner()))),
             // (A model's own weights count, not only the config's bytes.)
-            Some(()) if peak > budget(b.len()).max(if matches!(s.kind, Kind::Model(_)) { 512 << 20 } else { 0 }) => {
+            Some(())
+                if peak
+                    > budget(b.len()).max(if matches!(s.kind, Kind::Model(_) | Kind::Snapshot(_)) {
+                        512 << 20
+                    } else {
+                        0
+                    }) =>
+            {
                 Some(format!("allocated {peak} bytes"))
             }
             Some(()) if took > Duration::from_secs(10) => Some(format!("took {took:?}")),

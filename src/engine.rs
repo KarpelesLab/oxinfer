@@ -4341,6 +4341,10 @@ impl Engine {
         }
         let n = r.meta()["tokens"].as_u64().context("snapshot: no token count")? as usize;
         let turns = r.meta()["turns"].as_u64().unwrap_or(1) as usize;
+        // (Each turn holds tokens: the count is added to and must stay below the tokens'.)
+        if turns > n.saturating_add(1) {
+            bail!("{from}: the snapshot claims {turns} turns of {n} tokens");
+        }
         let unfed = r.meta()["unfed"]
             .as_u64()
             .map(|t| t as u32)
