@@ -608,6 +608,11 @@ enum COp {
         seq: F,
         seq_warp: bool,
         seq_block: bool,
+        /// Fast prefill plans: the rule in chunks (`dgdn_ca_HDK`, `dgdn_cb_HDK_JW` in place of
+        /// `seq`, see `cuda_decode.cu`), `chunk_jw` the state's columns a block of the second
+        /// takes; null without.
+        chunk: [F; 2],
+        chunk_jw: u32,
     },
     Glu {
         f: F,
@@ -1027,6 +1032,23 @@ pub(super) fn gdn_block_kernel(hdk: usize, hdv: usize) -> &'static str {
         (128, 128) => "dgdn_seqb_128",
         _ => "dgdn_seqb",
     }
+}
+
+/// Tokens of a chunk of the chunked Gated DeltaNet rule (`GDN_C` in `cuda_decode.cu`).
+pub(super) const GDN_C: usize = 32;
+
+/// Floats a token of the chunked rule's scratch takes (`dgdn_ca_HDK`): the split rule's (normed
+/// queries and keys, beta and decay), then from a multiple of 4 on W's rows (hdk a value head),
+/// P's (`GDN_C`) and the chunk's sums of log decay (one).
+pub(super) fn gdn_chunk_floats(key_dim: usize, nv: usize, hdk: usize) -> usize {
+    (2 * key_dim + 2 * nv).next_multiple_of(4) + nv * (hdk + GDN_C + 1)
+}
+
+/// Dynamic shared memory of `dgdn_cb_HDK_JW` in bytes: the state's JW columns, W's and Q's rows
+/// and K's (rows of hdk + 4), U / D, P and two vectors of the chunk.
+pub(super) const fn gdn_cb_shmem(hdk: u32, jw: u32) -> u32 {
+    let c = GDN_C as u32;
+    4 * (hdk * jw + 3 * c * (hdk + 4) + c * jw + c * (c + 1) + 2 * c)
 }
 
 /// Whether prefill plans take `--quant q8` / `q4` routed experts (`OXINFER_CUDA_OWN_EXPERTS=0`:
@@ -2379,6 +2401,25 @@ impl CudaBackend {
                     _ => false,
                 }
         };
+        // The chunked rule (`dgdn_ca_HDK` / `dgdn_cb_HDK_JW`) where the recurrence would be a
+        // warp per column (fast plans, the rule split): the state's columns a block takes, so
+        // that the blocks are about as many as the SMs (each holds one: up to 94 KB of shared
+        // memory). `OXINFER_CUDA_GDN_SPLIT=warp` keeps the warps; `OXINFER_CUDA_GDN_JW=16`, `32`
+        // or `64` takes that width.
+        let gdn_jw: Option<u32> = std::env::var("OXINFER_CUDA_GDN_JW").ok().and_then(|v| v.parse().ok());
+        let gdn_chunk = |r: &crate::gpu::decode::GdnRule| -> Option<u32> {
+            if !(pf && fast_gemm && gdn_split.is_empty() && !gdn_block(r) && matches!(r.hdk, 32 | 64 | 128) && r.hdv.is_multiple_of(16)) {
+                return None;
+            }
+            let sms = super::sms().max(1) as usize;
+            let jw = gdn_jw.unwrap_or_else(|| {
+                [16u32, 32]
+                    .into_iter()
+                    .find(|&jw| r.nv * r.hdv.div_ceil(jw as usize) <= sms)
+                    .unwrap_or(64)
+            });
+            (matches!(jw, 16 | 32 | 64) && (jw == 16 || r.hdv.is_multiple_of(jw as usize))).then_some(jw)
+        };
         let mut part_floats = 0usize;
         let mut pair_floats = 0usize;
         // A token's row of the split Gated DeltaNet rule's scratch (prefill plans).
@@ -3384,6 +3425,18 @@ impl CudaBackend {
                             },
                             seq_warp: fast_gemm && gdn_split != "exact" && !gdn_block(r),
                             seq_block: gdn_block(r),
+                            chunk: if let Some(jw) = gdn_chunk(r) {
+                                gdn_floats = gdn_floats.max(gdn_chunk_floats(key_dim, r.nv, r.hdk));
+                                let b = self.func(&format!("dgdn_cb_{}_{jw}", r.hdk))?;
+                                // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+                                if unsafe { self.cu.cuFuncSetAttribute(b, 8, gdn_cb_shmem(r.hdk as u32, jw) as std::ffi::c_int) } != 0 {
+                                    return None;
+                                }
+                                [self.func(&format!("dgdn_ca_{}", r.hdk))?, b]
+                            } else {
+                                [std::ptr::null_mut(); 2]
+                            },
+                            chunk_jw: gdn_chunk(r).unwrap_or(0),
                         });
                     }
                     Op::Route {
@@ -5830,6 +5883,8 @@ impl CudaPlan<'_> {
                 seq,
                 seq_warp,
                 seq_block,
+                chunk,
+                chunk_jw,
                 ..
             } => {
                 let (ca, za, ba, aa, oa, sa, cst) = (c.a, z.a, b.a, a.a, out.a, slot.state(state), cst.a);
@@ -5844,7 +5899,20 @@ impl CudaPlan<'_> {
                                 p.nv.next_multiple_of(32),
                                 &mut args![ba, aa, sc, cst, p, bs, as_, ss],
                             )
-                            && if seq_block {
+                            && if !chunk[0].is_null() {
+                                be.launch(
+                                    chunk[0],
+                                    (tt.div_ceil(GDN_C as u32), p.nv),
+                                    256,
+                                    &mut args![ca, aa, sc, oa, cst, p, tt, cs, as_, ss, os],
+                                ) && be.launch_shm(
+                                    chunk[1],
+                                    (p.hdv.div_ceil(chunk_jw), p.nv, 1),
+                                    8 * chunk_jw,
+                                    gdn_cb_shmem(p.hdk, chunk_jw),
+                                    &mut args![sc, oa, sa, p, tt, ss, os],
+                                )
+                            } else if seq_block {
                                 be.launch(seq, (p.nv, 1), threads, &mut args![ca, sc, oa, sa, p, tt, cs, ss, os])
                             } else if seq_warp {
                                 be.launch(seq, (p.hdv.div_ceil(4), p.nv), 128, &mut args![ca, sc, oa, sa, p, tt, cs, ss, os])
@@ -8425,6 +8493,8 @@ impl CudaPlan<'_> {
                     seq,
                     seq_warp,
                     seq_block,
+                    chunk,
+                    chunk_jw,
                     ..
                 } => {
                     let kept = COp::GdnRule {
@@ -8443,6 +8513,8 @@ impl CudaPlan<'_> {
                         seq,
                         seq_warp,
                         seq_block,
+                        chunk,
+                        chunk_jw,
                     };
                     match (keep > 1).then(|| self.launch_batched(&kept, ms, keep)).flatten() {
                         Some(ok) => ok,

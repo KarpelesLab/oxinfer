@@ -2135,6 +2135,294 @@ extern "C" __global__ void __launch_bounds__(512) dgdn_seqb_128(const float* c, 
     p.hdk = p.hdv = 128;
     dgdn_seqb_body(c, sc, out, state, p, nt, cs, ss, os);
 }
+// ---- The gated delta rule in chunks of GDN_C tokens (fast prefill plans; flash-linear-attention's
+// WY / UT form). With S the head's state (hdk x hdv) before a chunk, a_t a token's decay, G_t the
+// sum of log a over the chunk up to t, g_t = exp(G_t), the rule's token-by-token update
+//   S_t = a_t S_(t-1) + k_t d_t^T,  d_t = beta_t (v_t - a_t S_(t-1)^T k_t),  o_t = S_t^T q_t
+// unrolled over the chunk is
+//   (I + A) D = beta V - diag(beta g) K S,  A[t][i] = beta_t exp(G_t - G_i) k_t . k_i (i < t)
+//   so D = U - W S with U = T V, W = T diag(g) K, T = (I + A)^-1 diag(beta),
+//   O = diag(g) Q S + P D,  P[t][i] = exp(G_t - G_i) q_t . k_i (i <= t),
+//   S' = g_last S + (diag(exp(G_last - G)) K)^T D.
+// Only the last form runs in order (a chunk after the other), as matrix products; the sums go in
+// another order than the token-by-token kernels': the fast plans' outputs to rounding (the exact
+// plans keep `dgdn_seq_HDK`). Every exponent is of a difference G_t - G_i with i <= t (at most 1).
+//  - dgdn_ca_HDK: grid (chunks, nv), 256 threads: A and P from the chunk's normed keys and
+//    queries, then T's rows by forward substitution, a thread per column of W (hdk) and U (hdv),
+//    the column in registers. W, P and G go to the scratch after the token's other floats
+//    (`gdn_chunk_floats` in cuda_decode.rs), U to `out`, where the outputs go after.
+//  - dgdn_cb_HDK_JW: grid (hdv / JW, nv), 8 JW threads, a block per JW columns of a head's
+//    state, which it keeps in shared memory through the chunks: D = U - W S and Q S in one pass
+//    over S, then O = g Q S + P D into `out` and the state update.
+#define GDN_C 32
+__device__ __forceinline__ unsigned int gdn_wbase(DGR p) { return (2 * p.key_dim + 2 * p.nv + 3) & ~3u; }
+template <int HDK>
+__device__ __forceinline__ void dgdn_ca_body(const float* c, const float* a, float* sc, float* out, const float* cst, DGR p, unsigned int nt,
+                                             unsigned int cs, unsigned int as, unsigned int ss, unsigned int os) {
+    __shared__ float ks[GDN_C][HDK + 1], qs[GDN_C][HDK + 1], am[GDN_C][GDN_C + 1], gs[GDN_C], bs[GDN_C];
+    unsigned int ch = blockIdx.x, hv = blockIdx.y, tid = threadIdx.x, hdv = p.hdv;
+    unsigned int t0 = ch * GDN_C, n = min((unsigned int)GDN_C, nt - t0);
+    unsigned int hk = (p.flags & 1u) ? hv % p.nk : hv / (p.nv / p.nk);
+    unsigned int wb = gdn_wbase(p), pb = wb + p.nv * HDK, gb = pb + p.nv * GDN_C;
+    for (unsigned int e = tid; e < GDN_C * HDK; e += blockDim.x) {
+        unsigned int t = e / HDK, d = e % HDK;
+        float kv = 0.f, qv = 0.f;
+        if (t < n) {
+            const float* st = sc + (size_t)(t0 + t) * ss;
+            qv = st[hk * HDK + d];
+            kv = st[p.key_dim + hk * HDK + d];
+        }
+        ks[t][d] = kv;
+        qs[t][d] = qv;
+    }
+    if (tid < GDN_C) {
+        float g = 0.f, beta = 0.f;
+        if (tid < n) {
+            size_t t = t0 + tid;
+            beta = sc[t * ss + 2 * p.key_dim + hv];
+            // dgdn_bd_t's decay before its exponential.
+            float ga = a[t * as + hv] + cst[p.nv + hv];
+            float spl = ga > 20.f ? ga : logf(1.0f + expf(ga));
+            g = cst[hv] * spl;
+        }
+        gs[tid] = g;
+        bs[tid] = beta;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float acc = 0.f;
+        for (int i = 0; i < GDN_C; i++) {
+            acc += gs[i];
+            gs[i] = acc;
+        }
+    }
+    __syncthreads();
+    if (tid < n) sc[(size_t)(t0 + tid) * ss + gb + hv] = gs[tid];
+    // k_t . k_i and q_t . k_i for t in {t0, t0 + 16}, i in {i0, i0 + 16} (256 threads).
+    for (unsigned int e = tid; e < GDN_C * GDN_C / 4; e += blockDim.x) {
+        unsigned int t0_ = e / (GDN_C / 2), i0 = e % (GDN_C / 2);
+        float kk[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, qk[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+#pragma unroll 4
+        for (int d = 0; d < HDK; d++) {
+            float ka = ks[t0_][d], kb = ks[t0_ + GDN_C / 2][d], qa = qs[t0_][d], qb = qs[t0_ + GDN_C / 2][d];
+            float ki = ks[i0][d], kj = ks[i0 + GDN_C / 2][d];
+            kk[0][0] = fmaf(ka, ki, kk[0][0]);
+            kk[0][1] = fmaf(ka, kj, kk[0][1]);
+            kk[1][0] = fmaf(kb, ki, kk[1][0]);
+            kk[1][1] = fmaf(kb, kj, kk[1][1]);
+            qk[0][0] = fmaf(qa, ki, qk[0][0]);
+            qk[0][1] = fmaf(qa, kj, qk[0][1]);
+            qk[1][0] = fmaf(qb, ki, qk[1][0]);
+            qk[1][1] = fmaf(qb, kj, qk[1][1]);
+        }
+#pragma unroll
+        for (int x = 0; x < 2; x++)
+#pragma unroll
+            for (int y = 0; y < 2; y++) {
+                unsigned int t = t0_ + x * (GDN_C / 2), i = i0 + y * (GDN_C / 2);
+                float f = i <= t ? expf(gs[t] - gs[i]) : 0.f;
+                am[t][i] = i < t ? bs[t] * f * kk[x][y] : 0.f;
+                if (t < n) sc[(size_t)(t0 + t) * ss + pb + hv * GDN_C + i] = f * qk[x][y];
+            }
+    }
+    __syncthreads();
+    // T's rows by forward substitution, a column of W or U a thread: x_t = r_t - sum_(i < t)
+    // A[t][i] x_i, the sum in four parts (i modulo 4) so that a row is not one chain of t FMAs.
+    for (unsigned int col = tid; col < HDK + hdv; col += blockDim.x) {
+        bool w = col < HDK;
+        float x[GDN_C];
+#pragma unroll
+        for (int t = 0; t < GDN_C; t++) {
+            float r = 0.f;
+            if (w)
+                r = bs[t] * expf(gs[t]) * ks[t][col];
+            else if (t < n)
+                r = bs[t] * c[(size_t)(t0 + t) * cs + 2 * p.key_dim + hv * hdv + (col - HDK)];
+            float r4[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int i = 0; i < t; i++) r4[i & 3] = fmaf(am[t][i], x[i], r4[i & 3]);
+            x[t] = r - ((r4[0] + r4[1]) + (r4[2] + r4[3]));
+        }
+        if (w) {
+#pragma unroll
+            for (int t = 0; t < GDN_C; t++)
+                if (t < n) sc[(size_t)(t0 + t) * ss + wb + hv * HDK + col] = x[t];
+        } else {
+#pragma unroll
+            for (int t = 0; t < GDN_C; t++)
+                if (t < n) out[(size_t)(t0 + t) * os + hv * hdv + (col - HDK)] = x[t];
+        }
+    }
+}
+#define DGDN_CA(HDK) \
+extern "C" __global__ void __launch_bounds__(256, 2) dgdn_ca_##HDK(const float* c, const float* a, float* sc, float* out, const float* cst, DGR p, \
+                                                                unsigned int nt, unsigned int cs, unsigned int as, unsigned int ss, unsigned int os) { \
+    dgdn_ca_body<HDK>(c, a, sc, out, cst, p, nt, cs, as, ss, os); }
+DGDN_CA(32) DGDN_CA(64) DGDN_CA(128)
+
+// Dynamic shared memory of dgdn_cb_HDK_JW: `gdn_cb_shmem` in cuda_decode.rs.
+// Threads: 8 JW, as 16 groups of rows by JW / 2 pairs of columns; each thread takes rows
+// rg and rg + 16 of D and of Q S, and rows rg HDK / 16 .. of the state, at columns 2 cj and
+// 2 cj + 1. The next chunk's rows come into registers while a chunk's products run.
+template <int HDK, int JW>
+__device__ __forceinline__ void dgdn_cb_body(const float* sc, float* out, float* state, DGR p, unsigned int nt, unsigned int ss, unsigned int os) {
+    constexpr int LD = HDK + 4, NT = 8 * JW, RG = 16, E = HDK / RG;
+    constexpr int N4 = GDN_C * HDK / 4;          // float4s of a chunk's W (or Q, or K)
+    constexpr int PF = (3 * N4 + NT - 1) / NT;   // of W, Q and K a thread
+    constexpr int PP = (GDN_C * GDN_C + NT - 1) / NT, PU = GDN_C * JW / NT;
+    extern __shared__ __align__(16) float cb_sm[];
+    float* Ss = cb_sm;                    // [HDK][JW]
+    float* WQ = Ss + HDK * JW;            // [2 GDN_C][LD]: W's rows, then Q's
+    float* Kc = WQ + 2 * GDN_C * LD;      // [GDN_C][LD]
+    float* D = Kc + GDN_C * LD;           // [GDN_C][JW]: U, then D
+    float* Pm = D + GDN_C * JW;           // [GDN_C][GDN_C + 1]
+    float* Gc = Pm + GDN_C * (GDN_C + 1); // [GDN_C]: exp(G_t)
+    float* Fc = Gc + GDN_C;               // [GDN_C]: exp(G_last - G_t)
+    unsigned int hv = blockIdx.y, j0 = blockIdx.x * JW, tid = threadIdx.x, hdv = p.hdv;
+    unsigned int hk = (p.flags & 1u) ? hv % p.nk : hv / (p.nv / p.nk);
+    unsigned int wb = gdn_wbase(p), pb = wb + p.nv * HDK, gb = pb + p.nv * GDN_C;
+    unsigned int cj = 2 * (tid % (JW / 2)), rg = tid / (JW / 2);
+    bool j0ok = j0 + cj < hdv, j1ok = j0 + cj + 1 < hdv;
+    float* S = state + (size_t)hv * HDK * hdv + j0;
+    for (unsigned int e = tid; e < HDK * JW; e += NT) {
+        unsigned int d = e / JW, j = e % JW;
+        Ss[e] = j0 + j < hdv ? S[(size_t)d * hdv + j] : 0.f;
+    }
+    float4 rw[PF];
+    float rp[PP], ru[PU], rg_ = 0.f, rf = 0.f;
+    auto fetch = [&](unsigned int t0) {
+        unsigned int n = min((unsigned int)GDN_C, nt - t0);
+#pragma unroll
+        for (int k = 0; k < PF; k++) {
+            unsigned int e = tid + NT * k, which = e / N4, r = e % N4, t = r / (HDK / 4), d = 4 * (r % (HDK / 4));
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (e < 3 * N4 && t < n) {
+                const float* st = sc + (size_t)(t0 + t) * ss;
+                v = *(const float4*)(st + (which == 0 ? wb + hv * HDK : which == 1 ? hk * HDK : p.key_dim + hk * HDK) + d);
+            }
+            rw[k] = v;
+        }
+#pragma unroll
+        for (int k = 0; k < PP; k++) {
+            unsigned int e = tid + NT * k, t = e / GDN_C, i = e % GDN_C;
+            rp[k] = e < GDN_C * GDN_C && t < n && i <= t ? sc[(size_t)(t0 + t) * ss + pb + hv * GDN_C + i] : 0.f;
+        }
+#pragma unroll
+        for (int k = 0; k < PU; k++) {
+            unsigned int e = tid + NT * k, t = e / JW, j = e % JW;
+            ru[k] = t < n && j0 + j < hdv ? out[(size_t)(t0 + t) * os + hv * hdv + j0 + j] : 0.f;
+        }
+        if (tid < GDN_C) {
+            float g = tid < n ? sc[(size_t)(t0 + tid) * ss + gb + hv] : 0.f;
+            float gl = sc[(size_t)(t0 + n - 1) * ss + gb + hv];
+            rg_ = expf(g);
+            rf = tid < n ? expf(gl - g) : 0.f;
+        }
+    };
+    if (nt > 0) fetch(0);
+    for (unsigned int t0 = 0; t0 < nt; t0 += GDN_C) {
+        unsigned int n = min((unsigned int)GDN_C, nt - t0);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < PF; k++) {
+            unsigned int e = tid + NT * k, which = e / N4, r = e % N4, t = r / (HDK / 4), d = 4 * (r % (HDK / 4));
+            if (e < 3 * N4) *(float4*)((which == 2 ? Kc : WQ + which * GDN_C * LD) + t * LD + d) = rw[k];
+        }
+#pragma unroll
+        for (int k = 0; k < PP; k++) {
+            unsigned int e = tid + NT * k;
+            if (e < GDN_C * GDN_C) Pm[(e / GDN_C) * (GDN_C + 1) + e % GDN_C] = rp[k];
+        }
+#pragma unroll
+        for (int k = 0; k < PU; k++) D[tid + NT * k] = ru[k];
+        if (tid < GDN_C) {
+            Gc[tid] = rg_;
+            Fc[tid] = rf;
+        }
+        __syncthreads();
+        if (t0 + GDN_C < nt) fetch(t0 + GDN_C);
+        // D = U - W S and Q S at rows rg, rg + 16, columns cj, cj + 1.
+        float aw[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, aq[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+#pragma unroll 4
+        for (int d = 0; d < HDK; d += 4) {
+            float2 s[4];
+#pragma unroll
+            for (int u = 0; u < 4; u++) s[u] = *(const float2*)(Ss + (d + u) * JW + cj);
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                float4 w = *(const float4*)(WQ + (rg + RG * r) * LD + d);
+                float4 q = *(const float4*)(WQ + (GDN_C + rg + RG * r) * LD + d);
+                aw[r][0] = fmaf(w.w, s[3].x, fmaf(w.z, s[2].x, fmaf(w.y, s[1].x, fmaf(w.x, s[0].x, aw[r][0]))));
+                aw[r][1] = fmaf(w.w, s[3].y, fmaf(w.z, s[2].y, fmaf(w.y, s[1].y, fmaf(w.x, s[0].y, aw[r][1]))));
+                aq[r][0] = fmaf(q.w, s[3].x, fmaf(q.z, s[2].x, fmaf(q.y, s[1].x, fmaf(q.x, s[0].x, aq[r][0]))));
+                aq[r][1] = fmaf(q.w, s[3].y, fmaf(q.z, s[2].y, fmaf(q.y, s[1].y, fmaf(q.x, s[0].y, aq[r][1]))));
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            unsigned int t = rg + RG * r;
+            float2 u = *(const float2*)(D + t * JW + cj);
+            *(float2*)(D + t * JW + cj) = make_float2(u.x - aw[r][0], u.y - aw[r][1]);
+        }
+        __syncthreads();
+        // O = g Q S + P D.
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            unsigned int t = rg + RG * r;
+            float g = Gc[t], o0 = aq[r][0] * g, o1 = aq[r][1] * g;
+            for (unsigned int i = 0; i <= t; i++) {
+                float pv = Pm[t * (GDN_C + 1) + i];
+                float2 dv = *(const float2*)(D + i * JW + cj);
+                o0 = fmaf(pv, dv.x, o0);
+                o1 = fmaf(pv, dv.y, o1);
+            }
+            if (t < n) {
+                float* o = out + (size_t)(t0 + t) * os + hv * hdv + j0 + cj;
+                if (j0ok) o[0] = o0;
+                if (j1ok) o[1] = o1;
+            }
+        }
+        // S' = g_last S + K^T diag(exp(G_last - G)) D at rows rg E .. rg E + E - 1.
+        float gl = Gc[n - 1];
+        float2 sn[E];
+#pragma unroll
+        for (int e = 0; e < E; e++) {
+            float2 v = *(const float2*)(Ss + (rg * E + e) * JW + cj);
+            sn[e] = make_float2(v.x * gl, v.y * gl);
+        }
+        for (unsigned int i = 0; i < n; i++) {
+            float f = Fc[i];
+            float2 dv = *(const float2*)(D + i * JW + cj);
+            dv.x *= f;
+            dv.y *= f;
+#pragma unroll
+            for (int e = 0; e < E; e += 4) {
+                float4 k = *(const float4*)(Kc + i * LD + rg * E + e);
+                sn[e].x = fmaf(k.x, dv.x, sn[e].x);
+                sn[e].y = fmaf(k.x, dv.y, sn[e].y);
+                sn[e + 1].x = fmaf(k.y, dv.x, sn[e + 1].x);
+                sn[e + 1].y = fmaf(k.y, dv.y, sn[e + 1].y);
+                sn[e + 2].x = fmaf(k.z, dv.x, sn[e + 2].x);
+                sn[e + 2].y = fmaf(k.z, dv.y, sn[e + 2].y);
+                sn[e + 3].x = fmaf(k.w, dv.x, sn[e + 3].x);
+                sn[e + 3].y = fmaf(k.w, dv.y, sn[e + 3].y);
+            }
+        }
+        // (Every thread read S before the barrier above; each writes only its own entries.)
+#pragma unroll
+        for (int e = 0; e < E; e++) *(float2*)(Ss + (rg * E + e) * JW + cj) = sn[e];
+    }
+    __syncthreads();
+    for (unsigned int e = tid; e < HDK * JW; e += NT) {
+        unsigned int d = e / JW, j = e % JW;
+        if (j0 + j < hdv) S[(size_t)d * hdv + j] = Ss[e];
+    }
+}
+#define DGDN_CB(HDK, JW) \
+extern "C" __global__ void __launch_bounds__(8 * JW) dgdn_cb_##HDK##_##JW(const float* sc, float* out, float* state, DGR p, unsigned int nt, \
+                                                                          unsigned int ss, unsigned int os) { \
+    dgdn_cb_body<HDK, JW>(sc, out, state, p, nt, ss, os); }
+DGDN_CB(32, 16) DGDN_CB(32, 32) DGDN_CB(32, 64) DGDN_CB(64, 16) DGDN_CB(64, 32) DGDN_CB(64, 64) DGDN_CB(128, 16) DGDN_CB(128, 32) DGDN_CB(128, 64)
 extern "C" __global__ void dgdn_out_t(const float* z, float* out, const float* cst, DGR p, unsigned int zs, unsigned int os) {
     __shared__ float red2[32];
     unsigned int hv = blockIdx.x, j = threadIdx.x, hdv = p.hdv;

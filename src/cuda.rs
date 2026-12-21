@@ -1961,12 +1961,15 @@ impl CudaBackend {
         // Compile the kernels for this device with NVRTC.
         // (`DPREFETCH`: the one-token matvecs ask their rows into L2 while they wait for the
         // kernel before them, on a discrete card only: `decode::pdl_kernels`.)
+        let decode_src = include_str!("cuda_decode.cu");
+        // Tests may take the decode kernels from a file (`dgdn_bench`: no rebuild per edit).
+        #[cfg(test)]
+        let decode_src = &std::env::var("OXINFER_DECODE_CU")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| decode_src.to_string());
         let image = nvrtc_image(
-            &format!(
-                "#define DPREFETCH {}\n{KERNEL_SRC}{}",
-                (integrated == 0) as u8,
-                include_str!("cuda_decode.cu")
-            ),
+            &format!("#define DPREFETCH {}\n{KERNEL_SRC}{decode_src}", (integrated == 0) as u8),
             "oxinfer.cu",
             (major, minor),
         )?;
@@ -6758,6 +6761,267 @@ mod tests {
             for ptr in [dc, dz, db, da, dcst, ds0, ds1, ds2, do0, do1, do2, dsc] {
                 unsafe { be.cu.cuMemFree_v2(ptr) };
             }
+        }
+    }
+
+    /// The fast prefill plans' chunked Gated DeltaNet rule (`dgdn_ca_HDK`, `dgdn_cb_HDK_JW`
+    /// between `dgdn_qk_t` / `dgdn_bd_t` and `dgdn_out_t`) against the token-by-token rule
+    /// (`dgdn_rule_t`): outputs and states to f32 rounding, over passes of a chunk and less, at
+    /// a chunk's end and past it, of many chunks, with decays near 1 and far from it, at every
+    /// width of columns a block takes.
+    #[test]
+    fn dgdn_chunks_match_rule() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Dgr {
+            nk: u32,
+            nv: u32,
+            key_dim: u32,
+            flags: u32,
+            eps: f32,
+            qscale: f32,
+            hdk: u32,
+            hdv: u32,
+        }
+        macro_rules! args {
+            ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
+        }
+        let mut seed = 91;
+        for (nk, nv, hdk, hdv, flags, nt, strong) in [
+            (4usize, 4usize, 128usize, 128usize, 0u32, 300usize, false),
+            (4, 4, 128, 128, 0, 1, false),
+            (4, 4, 128, 128, 0, 31, true),
+            (4, 4, 128, 128, 0, 32, false),
+            (4, 4, 128, 128, 0, 33, true),
+            (2, 4, 128, 128, 1, 97, false),
+            (4, 4, 64, 128, 0, 70, true),
+            (2, 4, 64, 96, 1, 65, false),
+            (2, 6, 32, 64, 2, 40, false),
+            (3, 3, 128, 256, 3, 129, true),
+        ] {
+            let key_dim = nk * hdk;
+            let (cn, zn) = (2 * key_dim + nv * hdv, nv * hdv);
+            let (cs, zs, bs, as_, os) = (cn + 16, zn + 16, nv + 16, nv + 32, zn + 48);
+            let ss = decode::gdn_chunk_floats(key_dim, nv, hdk).next_multiple_of(16);
+            let c: Vec<f32> = (0..nt * cs).map(|_| rnd(&mut seed) * 2.0).collect();
+            let z: Vec<f32> = (0..nt * zs).map(|_| rnd(&mut seed) * 3.0).collect();
+            let b: Vec<f32> = (0..nt * bs).map(|_| rnd(&mut seed) * 4.0).collect();
+            let a: Vec<f32> = (0..nt * as_).map(|_| rnd(&mut seed) * 4.0).collect();
+            let st0: Vec<f32> = (0..nv * hdk * hdv).map(|_| rnd(&mut seed)).collect();
+            // Decay coefficients (negative: strong ones make decays near 0), dt bias, norm weights.
+            let k = if strong { 8.0 } else { 0.05 };
+            let mut cst: Vec<f32> = (0..nv).map(|_| -(rnd(&mut seed).abs() + 0.1) * k).collect();
+            cst.extend((0..nv).map(|_| rnd(&mut seed)));
+            cst.extend((0..hdv).map(|_| 1.0 + rnd(&mut seed)));
+            let p = Dgr {
+                nk: nk as u32,
+                nv: nv as u32,
+                key_dim: key_dim as u32,
+                flags,
+                eps: 1e-6,
+                qscale: (hdk as f32).powf(-0.5),
+                hdk: hdk as u32,
+                hdv: hdv as u32,
+            };
+            let up = |v: &[f32]| be.upload_bytes(v.as_ptr() as *const u8, v.len() * 4).unwrap();
+            let down = |d: u64, n: usize| {
+                let mut v = vec![0f32; n];
+                assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(v.as_mut_ptr() as *mut c_void, d, n * 4) }, 0);
+                v
+            };
+            let (dc, dz, db, da, dcst) = (up(&c), up(&z), up(&b), up(&a), up(&cst));
+            let zeros = vec![0f32; nt * os.max(ss)];
+            let (ds0, do0) = (up(&st0), up(&zeros));
+            let (tt, csu, zsu, bsu, asu, osu, ssu) = (nt as u32, cs as u32, zs as u32, bs as u32, as_ as u32, os as u32, ss as u32);
+            let threads = (hdk / 32 * hdv) as u32;
+            let whole = be.func(if threads > 512 { "dgdn_rule_t1k" } else { "dgdn_rule_t" }).unwrap();
+            assert!(be.launch(
+                whole,
+                (nv as u32, 1),
+                threads,
+                &mut args![dc, dz, db, da, do0, ds0, dcst, p, tt, csu, zsu, bsu, asu, osu]
+            ));
+            let (o0, s0) = (down(do0, nt * os), down(ds0, st0.len()));
+            let omax = o0.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let smax = s0.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let f = |n: &str| be.func(n).unwrap();
+            for jw in [16u32, 32, 64] {
+                if !(hdv as u32).is_multiple_of(jw) && jw > 16 {
+                    continue;
+                }
+                let (ds1, do1, dsc) = (up(&st0), up(&zeros), up(&zeros));
+                assert!(be.launch(f("dgdn_qk_t"), (nk as u32, tt), hdk as u32, &mut args![dc, dsc, p, csu, ssu]));
+                assert!(be.launch(
+                    f("dgdn_bd_t"),
+                    (tt, 1),
+                    (nv as u32).next_multiple_of(32),
+                    &mut args![db, da, dsc, dcst, p, bsu, asu, ssu]
+                ));
+                assert!(be.launch(
+                    f(&format!("dgdn_ca_{hdk}")),
+                    (tt.div_ceil(decode::GDN_C as u32), nv as u32),
+                    256,
+                    &mut args![dc, da, dsc, do1, dcst, p, tt, csu, asu, ssu, osu]
+                ));
+                let cb = f(&format!("dgdn_cb_{hdk}_{jw}"));
+                let shm = decode::gdn_cb_shmem(hdk as u32, jw);
+                assert_eq!(unsafe { be.cu.cuFuncSetAttribute(cb, 8, shm as c_int) }, 0);
+                assert!(be.launch_shm(
+                    cb,
+                    ((hdv as u32).div_ceil(jw), nv as u32, 1),
+                    8 * jw,
+                    shm,
+                    &mut args![dsc, do1, ds1, p, tt, ssu, osu]
+                ));
+                assert!(be.launch(f("dgdn_out_t"), (nv as u32, tt), hdv as u32, &mut args![dz, do1, dcst, p, zsu, osu]));
+                let (o1, s1) = (down(do1, nt * os), down(ds1, st0.len()));
+                assert!(
+                    o1.iter().chain(&s1).all(|v| v.is_finite()),
+                    "{hdk} x {hdv}, {nt} tokens, {jw} columns"
+                );
+                let eo = o0.iter().zip(&o1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / omax;
+                let es = s0.iter().zip(&s1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / smax;
+                eprintln!("chunks {hdk} x {hdv}, {nt} tokens, {jw} columns: outputs {eo:e} states {es:e}");
+                assert!(
+                    eo < 2e-5 && es < 2e-5,
+                    "chunks at {hdk} x {hdv}, {nt} tokens, {jw} columns: outputs {eo:e}, states {es:e}"
+                );
+                for ptr in [ds1, do1, dsc] {
+                    unsafe { be.cu.cuMemFree_v2(ptr) };
+                }
+            }
+            for ptr in [dc, dz, db, da, dcst, ds0, do0] {
+                unsafe { be.cu.cuMemFree_v2(ptr) };
+            }
+        }
+    }
+
+    /// Times the prefill plans' Gated DeltaNet rule by kernel at Qwen3.5's shapes
+    /// (`BENCH_GDN=nk,nv,tokens`, default 16,16,512: Qwen3.5-0.8B), us, best of rounds:
+    /// `cargo test --profile ci --lib dgdn_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn dgdn_bench() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Dgr {
+            nk: u32,
+            nv: u32,
+            key_dim: u32,
+            flags: u32,
+            eps: f32,
+            qscale: f32,
+            hdk: u32,
+            hdv: u32,
+        }
+        macro_rules! args {
+            ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
+        }
+        let v: Vec<usize> = std::env::var("BENCH_GDN")
+            .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+            .unwrap_or_else(|_| vec![16, 16, 512]);
+        let (nk, nv, nt, hdk, hdv) = (v[0], v[1], v[2], 128usize, 128usize);
+        let mut seed = 3;
+        let key_dim = nk * hdk;
+        let (cs, zs, bs, as_, os) = (2 * key_dim + nv * hdv, nv * hdv, nv, nv, nv * hdv);
+        let ss = decode::gdn_chunk_floats(key_dim, nv, hdk).next_multiple_of(16);
+        let up = |v: &[f32]| be.upload_bytes(v.as_ptr() as *const u8, v.len() * 4).unwrap();
+        let c: Vec<f32> = (0..nt * cs).map(|_| rnd(&mut seed)).collect();
+        let small: Vec<f32> = (0..nt * zs.max(ss)).map(|_| rnd(&mut seed)).collect();
+        let st0: Vec<f32> = (0..nv * hdk * hdv).map(|_| rnd(&mut seed) * 0.1).collect();
+        let mut cst: Vec<f32> = (0..nv).map(|_| -0.5).collect();
+        cst.extend((0..nv + hdv).map(|_| 1.0));
+        let (dc, dz, db, da, dcst, ds, dout, dsc) = (
+            up(&c),
+            up(&small),
+            up(&small),
+            up(&small),
+            up(&cst),
+            up(&st0),
+            up(&small),
+            up(&small),
+        );
+        let p = Dgr {
+            nk: nk as u32,
+            nv: nv as u32,
+            key_dim: key_dim as u32,
+            flags: 0,
+            eps: 1e-6,
+            qscale: (hdk as f32).powf(-0.5),
+            hdk: hdk as u32,
+            hdv: hdv as u32,
+        };
+        let (tt, csu, zsu, bsu, asu, osu, ssu) = (nt as u32, cs as u32, zs as u32, bs as u32, as_ as u32, os as u32, ss as u32);
+        let f = |n: &str| be.func(n).unwrap();
+        let sync = || assert_eq!(unsafe { be.cu.cuCtxSynchronize() }, 0);
+        let timed = |name: &str, g: &dyn Fn()| {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                sync();
+                let t0 = Instant::now();
+                for _ in 0..5 {
+                    g();
+                }
+                sync();
+                best = best.min(t0.elapsed().as_secs_f64() / 5.0);
+            }
+            eprintln!("{name:>16}: {:8.1} us", best * 1e6);
+        };
+        timed("dgdn_qk_t", &|| {
+            assert!(be.launch(f("dgdn_qk_t"), (nk as u32, tt), hdk as u32, &mut args![dc, dsc, p, csu, ssu]))
+        });
+        timed("dgdn_bd_t", &|| {
+            assert!(be.launch(
+                f("dgdn_bd_t"),
+                (tt, 1),
+                (nv as u32).next_multiple_of(32),
+                &mut args![db, da, dsc, dcst, p, bsu, asu, ssu]
+            ))
+        });
+        timed("dgdn_seqw_128", &|| {
+            assert!(be.launch(
+                f("dgdn_seqw_128"),
+                ((hdv as u32).div_ceil(4), nv as u32),
+                128,
+                &mut args![dc, dsc, dout, ds, p, tt, csu, ssu, osu]
+            ))
+        });
+        timed("dgdn_ca_128", &|| {
+            assert!(be.launch(
+                f("dgdn_ca_128"),
+                (tt.div_ceil(decode::GDN_C as u32), nv as u32),
+                256,
+                &mut args![dc, da, dsc, dout, dcst, p, tt, csu, asu, ssu, osu]
+            ))
+        });
+        for jw in [16u32, 32, 64] {
+            let cb = f(&format!("dgdn_cb_128_{jw}"));
+            let shm = decode::gdn_cb_shmem(128, jw);
+            assert_eq!(unsafe { be.cu.cuFuncSetAttribute(cb, 8, shm as c_int) }, 0);
+            timed(&format!("dgdn_cb_128_{jw}"), &|| {
+                assert!(be.launch_shm(
+                    cb,
+                    ((hdv as u32).div_ceil(jw), nv as u32, 1),
+                    8 * jw,
+                    shm,
+                    &mut args![dsc, dout, ds, p, tt, ssu, osu]
+                ))
+            });
+        }
+        timed("dgdn_out_t", &|| {
+            assert!(be.launch(
+                f("dgdn_out_t"),
+                (nv as u32, tt),
+                hdv as u32,
+                &mut args![dz, dout, dcst, p, zsu, osu]
+            ))
+        });
+        for ptr in [dc, dz, db, da, dcst, ds, dout, dsc] {
+            unsafe { be.cu.cuMemFree_v2(ptr) };
         }
     }
 
