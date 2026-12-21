@@ -30,6 +30,8 @@ pub const CODEC_DIR: &str = "audio_tokenizer";
 pub mod audio;
 pub(crate) mod blocks;
 pub mod codec;
+#[doc(hidden)]
+pub mod tiny;
 pub mod vision;
 pub mod voice;
 
@@ -99,9 +101,12 @@ impl OmniConfig {
         }
         let hidden = int(d, "hidden_size")?;
         let heads = int(d, "num_attention_heads")?;
+        if heads == 0 {
+            bail!("LFM3-Omni depth decoder: no attention heads");
+        }
         let num_codebooks = int(&raw, "num_codebooks")?;
         let schedule: Vec<usize> = serde_json::from_value(raw["maskgit_schedule"].clone()).context("maskgit_schedule")?;
-        if schedule.iter().sum::<usize>() != num_codebooks || schedule.contains(&0) {
+        if schedule.iter().try_fold(0usize, |a, &n| a.checked_add(n)) != Some(num_codebooks) || schedule.contains(&0) {
             bail!("lfm3_omni config: maskgit_schedule {schedule:?} does not cover {num_codebooks} codebooks");
         }
         Ok(Self {

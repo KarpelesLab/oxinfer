@@ -1779,6 +1779,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::omnigen2::tiny::run_transformer),
     );
     add(
+        "lfm3-omni-config",
+        &|d| oxinfer::lfm3_omni::tiny::write_config(d).unwrap(),
+        Box::new(oxinfer::lfm3_omni::tiny::run_config),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
@@ -2060,6 +2065,18 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("arktts-lm", "config.json", "/eos_token_id", json!(1u64 << 20)),
         ("haru-codec", "config.json", "/codec/latent_dim", json!(0)),
         ("omnigen2-transformer", "config.json", "/multiple_of", json!(0)),
+        (
+            "lfm3-omni-config",
+            "config.json",
+            "/audio_encoder_config/text_config/block_multiple_of",
+            json!(0),
+        ),
+        (
+            "lfm3-omni-config",
+            "config.json",
+            "/audio_encoder_config/text_config/num_attention_heads",
+            json!(0),
+        ),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)

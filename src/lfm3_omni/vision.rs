@@ -77,7 +77,11 @@ impl VisionConfig {
             inter: int("intermediate_size")?,
             heads: int("num_attention_heads")?,
             kv_heads: int("num_key_value_heads")?,
-            patch_dim: int("in_channels")? * int("temporal_patch_size")? * patch * patch,
+            patch_dim: [int("in_channels")?, int("temporal_patch_size")?, patch, patch]
+                .into_iter()
+                .try_fold(1usize, usize::checked_mul)
+                .filter(|&n| n <= 1 << 20)
+                .context("vision_config: implausible patch size")?,
             merge,
             eps: v.get("norm_eps").and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
             rope_theta: v["rope_parameters"]["rope_theta"].as_f64().unwrap_or(1_000_000.0),

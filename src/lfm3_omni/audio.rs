@@ -160,6 +160,9 @@ impl EncoderConfig {
             bail!("LFM3-Omni audio encoder: the backbone's width differs from the encoder's");
         }
         let heads = int(t, "num_attention_heads")?;
+        if heads == 0 || !hidden.is_multiple_of(heads) {
+            bail!("LFM3-Omni audio encoder: width {hidden} in {heads} heads");
+        }
         let types: Vec<String> = serde_json::from_value(t["layer_types"].clone()).context("audio encoder layer_types")?;
         // Lfm2MLP: two thirds of the configured width, rounded up to a multiple.
         let mut inter = int(t, "intermediate_size")?;
@@ -169,6 +172,9 @@ impl EncoderConfig {
                 inter = (m * inter as f64) as usize;
             }
             let mult = t.get("block_multiple_of").and_then(|x| x.as_u64()).unwrap_or(256) as usize;
+            if mult == 0 {
+                bail!("LFM3-Omni audio encoder: block_multiple_of 0");
+            }
             inter = mult * inter.div_ceil(mult);
         }
         let theta = t["rope_parameters"]["rope_theta"].as_f64().unwrap_or(1_000_000.0);
