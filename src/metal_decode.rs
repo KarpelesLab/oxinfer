@@ -14520,6 +14520,182 @@ mod tests {
         }
     }
 
+    /// The prefill plans' grouped expert GEMMs (`mmag_<fmt>` with `_l` / `_s`, one grid per tile
+    /// size, tiles as `pf_route` cuts them) at Qwen4-35B-A3B's shapes: `OXINFER_GG_KINDS=Q4_K,..`,
+    /// `OXINFER_GG_SHAPE=n_out x n_in` (512x2048: the gate / up GEMMs; 2048x512: the down ones),
+    /// `OXINFER_GG_T` tokens (512) of `OXINFER_GG_K` experts (8) of `OXINFER_GG_NE` (256), routed
+    /// uniformly at random; `OXINFER_GG_PIPES=mmag,..` kernel prefixes (`name:rows:threads` for
+    /// the 32- and 16-row grids of other geometries; 64 rows of 128 threads by default), each
+    /// timed (best GPU time of a grid set over several rounds) and its outputs compared with the
+    /// first's bit for bit.
+    #[test]
+    #[ignore]
+    fn pf_grouped_bench() {
+        let be = MetalBackend::new().unwrap();
+        if be.mma.is_none() {
+            return;
+        }
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+        let (n_out, n_in) = {
+            let s = env("OXINFER_GG_SHAPE", "512x2048");
+            let (a, b) = s.split_once('x').unwrap();
+            (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())
+        };
+        let t: usize = env("OXINFER_GG_T", "512").parse().unwrap();
+        let k: usize = env("OXINFER_GG_K", "8").parse().unwrap();
+        let ne: usize = env("OXINFER_GG_NE", "256").parse().unwrap();
+        let pipes: Vec<String> = env("OXINFER_GG_PIPES", "mmag").split(',').map(String::from).collect();
+        let gpad = if crate::metal::gpu_class() == crate::metal::GpuClass::M3 {
+            8
+        } else {
+            16
+        };
+        let gtm = 32usize;
+        let mut seed = 9u64;
+        // Rows per expert: k distinct experts per token.
+        let mut cnt = vec![0usize; ne];
+        for _ in 0..t {
+            let mut v: Vec<usize> = Vec::new();
+            while v.len() < k {
+                let e = ((lcg(&mut seed) + 0.5) * ne as f32) as usize % ne;
+                if !v.contains(&e) {
+                    v.push(e);
+                }
+            }
+            v.iter().for_each(|&e| cnt[e] += 1);
+        }
+        // `pf_route`'s tiles: [expert, segment start, segment length, tile start] by class.
+        let mut cls: [Vec<[u32; 4]>; 3] = Default::default();
+        let mut rows = 0usize;
+        for (e, &c) in cnt.iter().enumerate() {
+            let l = c.next_multiple_of(gpad);
+            let tile = |t0: usize| [e as u32, rows as u32, l as u32, t0 as u32];
+            let mut t0 = 0;
+            while t0 + 128 <= l {
+                cls[0].push(tile(t0));
+                t0 += 128;
+            }
+            while t0 < l && (t0 + gtm <= l || l - t0 > 16) {
+                cls[1].push(tile(t0));
+                t0 += gtm;
+            }
+            if t0 < l {
+                cls[2].push(tile(t0));
+            }
+            rows += l;
+        }
+        let ntile = [cls[0].len(), cls[1].len(), cls[2].len()];
+        let tiles: Vec<u32> = cls.concat().into_iter().flatten().collect();
+        let mut tv = PageVec::<u32>::zeroed(tiles.len().next_multiple_of(1024));
+        tv[..tiles.len()].copy_from_slice(&tiles);
+        let tb = be.wrap(tv.as_ptr() as *const u8, tv.len() * 4).unwrap();
+        let mut xh = PageVec::<u16>::zeroed((rows * n_in).next_multiple_of(2048));
+        for v in xh.iter_mut() {
+            *v = half::f16::from_f32(lcg(&mut seed) * 8192.0).to_bits();
+        }
+        let mut rs = PageVec::<f32>::zeroed(rows.next_multiple_of(1024));
+        rs.iter_mut().for_each(|v| *v = 1.0 / 8192.0);
+        let xb = be.wrap(xh.as_ptr() as *const u8, xh.len() * 2).unwrap();
+        let rb = be.wrap(rs.as_ptr() as *const u8, rs.len() * 4).unwrap();
+        let ys: Vec<PageVec<f32>> = (0..2)
+            .map(|_| PageVec::<f32>::zeroed((rows * n_out).next_multiple_of(1024)))
+            .collect();
+        let yb: Vec<_> = ys.iter().map(|y| be.wrap(y.as_ptr() as *const u8, y.len() * 4).unwrap()).collect();
+        println!("t={t} k={k} experts={ne} rows={rows} tiles 128/32/16: {ntile:?}");
+        for kind in env("OXINFER_GG_KINDS", "Q4_K").split(',') {
+            let kt = GGUF_GPU_TYPES.iter().copied().find(|x| x.name() == kind).unwrap();
+            let rbytes = kt.row_bytes(n_in);
+            let esz = (rbytes * n_out).next_multiple_of(4096);
+            let mut w = PageVec::<u8>::zeroed(ne * esz);
+            for e in 0..ne {
+                let v = crate::ggml::random_blocks(kt, n_out * n_in / kt.block_size(), &mut seed);
+                w[e * esz..e * esz + v.len()].copy_from_slice(&v);
+            }
+            let wb = be.wrap(w.as_ptr(), w.len()).unwrap();
+            let base = be.buffer_gpu_address(wb.id) + wb.offset_bytes as u64;
+            let mut ep = PageVec::<u64>::zeroed((2 * ne).next_multiple_of(512));
+            for e in 0..ne {
+                ep[2 * e] = base + (e * esz) as u64;
+                ep[2 * e + 1] = base + (e * esz) as u64;
+            }
+            let eb = be.wrap(ep.as_ptr() as *const u8, ep.len() * 8).unwrap();
+            let mut best = vec![f64::MAX; pipes.len()];
+            let mut same = vec![String::new(); pipes.len()];
+            for _round in 0..5 {
+                for (pi, spec) in pipes.iter().enumerate() {
+                    // name:rows:threads (rows a threadgroup, 64 / 128 by default).
+                    let mut it = spec.split(':');
+                    let pre = it.next().unwrap();
+                    let tr: usize = it.next().map_or(64, |v| v.parse().unwrap());
+                    let tth: usize = it.next().map_or(128, |v| v.parse().unwrap());
+                    let names = [format!("{pre}_{kind}_l"), format!("{pre}_{kind}"), format!("{pre}_{kind}_s")];
+                    let Some(ps) = names.iter().map(|n| be.named_pipeline(n)).collect::<Option<Vec<Id>>>() else {
+                        println!("{pre}: no kernels for {kind}");
+                        continue;
+                    };
+                    let enc = |e: &FastEnc, y: usize| {
+                        e.use_resources(&[wb.id]);
+                        let mut first = 0;
+                        for (c, &pipe) in ps.iter().enumerate() {
+                            if ntile[c] > 0 {
+                                e.pipe(pipe);
+                                e.buf(eb.id, eb.offset_bytes, 0);
+                                e.buf(tb.id, tb.offset_bytes + first * 16, 1);
+                                e.buf(xb.id, xb.offset_bytes, 2);
+                                e.buf(yb[y].id, yb[y].offset_bytes, 3);
+                                e.bytes(
+                                    &crate::metal::MmaParams {
+                                        n_out: n_out as u32,
+                                        n_in: n_in as u32,
+                                        w_off: 0,
+                                        s_off: rbytes as u32,
+                                        rows: rows as u32,
+                                        _p: [0; 3],
+                                    },
+                                    4,
+                                );
+                                e.buf(rb.id, rb.offset_bytes, 5);
+                                if c == 0 {
+                                    e.dispatch((n_out / 64, ntile[c]), 128);
+                                } else {
+                                    e.dispatch((n_out / tr, ntile[c]), tth);
+                                }
+                            }
+                            first += ntile[c];
+                        }
+                    };
+                    let t0 = std::time::Instant::now();
+                    while t0.elapsed().as_millis() < 100 {
+                        timed(&be, |e| enc(e, 1));
+                    }
+                    let reps = 8;
+                    let g = (0..3)
+                        .map(|_| timed(&be, |e| (0..reps).for_each(|_| enc(e, 1))) / reps as f64)
+                        .fold(f64::MAX, f64::min);
+                    best[pi] = best[pi].min(g);
+                    if pi == 0 {
+                        timed(&be, |e| enc(e, 0));
+                    } else if same[pi].is_empty() {
+                        let (a, b) = (&ys[0][..rows * n_out], &ys[1][..rows * n_out]);
+                        let diff = a.iter().zip(b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                        let err = a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                        same[pi] = format!("{diff} of {} differ (max {err:.2e})", a.len());
+                    }
+                }
+            }
+            let flops = 2.0 * (t * k * n_out * n_in) as f64;
+            for (pi, pre) in pipes.iter().enumerate() {
+                println!(
+                    "{kind:>6} {n_out}x{n_in} {pre:>10}: {:7.1} us {:5.1} TFLOP/s {:4.0} GB/s {}",
+                    best[pi] * 1e6,
+                    flops / best[pi] / 1e12,
+                    (ne * rbytes * n_out) as f64 / best[pi] / 1e9,
+                    same[pi]
+                );
+            }
+        }
+    }
+
     /// Matrix-unit GEMM kernel throughput (GPU time, several matrices per command buffer so the
     /// weights come from memory): `OXINFER_GB_SHAPES=n_outxn_in,..`, `OXINFER_GB_T=512,2048`,
     /// `OXINFER_GB_KINDS=Q8_0,Q4_K`, `OXINFER_GB_PIPES=mma:128,mma2:128` (kernel prefix and token

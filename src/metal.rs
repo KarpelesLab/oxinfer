@@ -1538,6 +1538,69 @@ inline void sg_tile(W w, device const half* xh, device const float* rs, device f
         }
     }
 }
+// The grouped GEMMs' tiles of at most 32 tokens (`mmag_*`, `_s`): `sg_tile`'s, with the tile's
+// token rows also staged in threadgroup memory each K step (loaded once by the threadgroup rather
+// than by each of its 4 SIMD-groups; rows SG_LDX halves apart, the fastest of 64 to 80). The same
+// products in the same order: the same results. M3 Ultra, Qwen4-35B-A3B's expert shapes at 512
+// tokens (`pf_grouped_bench`): 512 x 2048 Q4_K 810 -> 709 us, 2048 x 512 736 -> 648 us.
+#define SG_LDX 68
+template <typename W, int TM>
+inline void sg_tile_x(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
+                      uint o0, uint t0, uint tid, threadgroup half* Ws, threadgroup half* Xs) {
+    constexpr int NA = 2, NB = TM / 8;
+    constexpr uint XV = TM * 8;   // 8-half pieces of the token tile's K step
+    uint sg = tid / 32, so = sg * (8 * NA);
+    simdgroup_float8x8 c[NA * NB];
+#pragma unroll
+    for (int i = 0; i < NA * NB; i++) c[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    uint row = tid / 2, blk = tid % 2;   // each thread dequantizes one 32-block of one row
+    threadgroup half4* wd = (threadgroup half4*)(Ws + row * SG_LDW + blk * 32);
+    device const half* xs = xh + (ulong)t0 * n_in;
+    for (uint k0 = 0; k0 < n_in; k0 += MKB) {
+        half4 wv[8];
+        loadh(w, o0 + row, k0 / 32 + blk, wv);
+        for (uint i = 0; i < 8; i++) wd[i] = wv[i];
+#pragma unroll
+        for (uint v = 0; v < (XV + 127) / 128; v++) {
+            uint i = tid + 128 * v;
+            if (i < XV) {
+                device const half4* src = (device const half4*)(xs + (ulong)(i / 8) * n_in + k0 + (i % 8) * 8);
+                threadgroup half4* dst = (threadgroup half4*)(Xs + (i / 8) * SG_LDX + (i % 8) * 8);
+                dst[0] = src[0];
+                dst[1] = src[1];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint k = 0; k < MKB; k += 8) {
+            simdgroup_half8x8 a[NA], b[NB];
+#pragma unroll
+            for (int i = 0; i < NA; i++) simdgroup_load(a[i], Ws + (so + 8 * i) * SG_LDW + k, SG_LDW);
+#pragma unroll
+            for (int j = 0; j < NB; j++) simdgroup_load(b[j], Xs + (8 * j) * SG_LDX + k, SG_LDX, ulong2(0, 0), true);
+#pragma unroll
+            for (int i = 0; i < NA; i++)
+#pragma unroll
+                for (int j = 0; j < NB; j++) simdgroup_multiply_accumulate(c[i * NB + j], a[i], b[j], c[i * NB + j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // (As `sg_tile`'s stores; the grouped GEMMs neither add nor write strided rows.)
+    uint lane = tid % 32;
+    uint fc = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+#pragma unroll
+    for (int j = 0; j < NB; j++) {
+        uint tt = t0 + 8 * j;
+        if (tt >= rows) break;
+        float2 sc = float2(rs[tt + fc], rs[tt + fc + 1]);
+#pragma unroll
+        for (int i = 0; i < NA; i++) {
+            thread float2& e = reinterpret_cast<thread float2&>(c[i * NB + j].thread_elements());
+            e *= sc;
+            simdgroup_store(c[i * NB + j], y + (ulong)tt * n_out + o0 + so + 8 * i, n_out, ulong2(0, 0), true);
+        }
+    }
+}
 // 128-token tiles as two of 64 (32 accumulators per SIMD-group would spill).
 template <typename W, int TM>
 inline void mma_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
@@ -1601,19 +1664,22 @@ kernel void NAME(device const EP* ep [[buffer(0)]], device const GT* tiles [[buf
     GT g = tiles[tg.y]; device const void* qb = ep[g.e].q; device const void* sb = ep[g.e].s;
 #define MMAG_ARGS w, xh + (ulong)g.r0 * p.n_in, rs + g.r0, y + (ulong)g.r0 * p.n_out, p.n_out, p.n_in, g.rows, tg.x * 64, g.t0, tid, Ws
 #if MMA_UNITS
+#define MMAG_XS
 #define MMAG_T32(WT) mma_tile<WT, GTM>(MMAG_ARGS);
 #define MMAG_T16(WT) mma_tile<WT, 16>(MMAG_ARGS);
 #else
 // Segments padded to 8 rows (GPAD): a tile's last rows run as a 24- or 8-token tile (a separate
 // instantiation: products skipped by a runtime test per 8-row block ran 40% slower). M3 Ultra,
-// Qwen4-35B-A3B's experts at 512 tokens: 95 -> 82 ms.
-#define MMAG_T32(WT) if (g.rows - g.t0 <= 24) mma_tile<WT, 24>(MMAG_ARGS); else mma_tile<WT, GTM>(MMAG_ARGS);
-#define MMAG_T16(WT) if (g.rows - g.t0 <= 8) mma_tile<WT, 8>(MMAG_ARGS); else mma_tile<WT, 16>(MMAG_ARGS);
+// Qwen4-35B-A3B's experts at 512 tokens: 95 -> 82 ms. The tiles stage their token rows
+// (`sg_tile_x`, in Xs).
+#define MMAG_XS threadgroup half Xs[GTM * SG_LDX];
+#define MMAG_T32(WT) if (g.rows - g.t0 <= 24) sg_tile_x<WT, 24>(MMAG_ARGS, Xs); else sg_tile_x<WT, GTM>(MMAG_ARGS, Xs);
+#define MMAG_T16(WT) if (g.rows - g.t0 <= 8) sg_tile_x<WT, 8>(MMAG_ARGS, Xs); else sg_tile_x<WT, 16>(MMAG_ARGS, Xs);
 #endif
 #define MMAG(NAME, WT, MAKE) \
-MMAG_SIG(NAME) { MMAG_PRE WT w = MAKE; MMAG_T32(WT) } \
+MMAG_SIG(NAME) { MMAG_XS MMAG_PRE WT w = MAKE; MMAG_T32(WT) } \
 MMAG_SIG(NAME##_l) { MMAG_PRE WT w = MAKE; mma_tile<WT, 128>(MMAG_ARGS); } \
-MMAG_SIG(NAME##_s) { MMAG_PRE WT w = MAKE; MMAG_T16(WT) }
+MMAG_SIG(NAME##_s) { MMAG_XS MMAG_PRE WT w = MAKE; MMAG_T16(WT) }
 MMAD(mma_q8, Q8W, MK_Q8) MMAD(mma_q4, Q4W, MK_Q4)
 #if MMA_UNITS
 // 128-token tiles of hi + lo half inputs (xl at buffer 8; metal_h3.rs `--inputs split`).
