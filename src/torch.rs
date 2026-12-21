@@ -34,7 +34,16 @@ fn u64_at(b: &[u8], o: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(b.get(o..o + 8).context("zip: truncated")?.try_into().unwrap()))
 }
 
-/// The archive's entries: name -> (data offset, size). Only stored (uncompressed) entries.
+/// `a + b`, an error past `usize` (offsets and sizes read from the archive).
+fn add(a: usize, b: u64) -> Result<usize> {
+    usize::try_from(b)
+        .ok()
+        .and_then(|b| a.checked_add(b))
+        .context("zip: offset out of range")
+}
+
+/// The archive's entries: name -> (data offset, size). Only stored (uncompressed) entries:
+/// compressed ones are left out, never inflated.
 fn zip_entries(b: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
     // End of central directory: the last record, followed by a comment of at most 64 KiB.
     let lo = b.len().saturating_sub(22 + 65535);
@@ -49,17 +58,21 @@ fn zip_entries(b: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
         if b[loc..loc + 4] != [0x50, 0x4b, 0x06, 0x07] {
             bail!("zip64: bad locator");
         }
-        let rec = u64_at(b, loc + 8)? as usize;
-        if b.get(rec..rec + 4) != Some(&[0x50, 0x4b, 0x06, 0x06]) {
+        let rec = add(0, u64_at(b, loc + 8)?)?;
+        if rec.checked_add(4).and_then(|e| b.get(rec..e)) != Some(&[0x50, 0x4b, 0x06, 0x06]) {
             bail!("zip64: bad end record");
         }
-        count = u64_at(b, rec + 32)?;
-        cd_off = u64_at(b, rec + 48)?;
+        count = u64_at(b, add(rec, 32)?)?;
+        cd_off = u64_at(b, add(rec, 48)?)?;
+    }
+    // (Each entry takes 46 bytes at least.)
+    if count > (b.len() / 46) as u64 {
+        bail!("zip: {count} entries in {} bytes", b.len());
     }
     let mut out = HashMap::new();
-    let mut p = cd_off as usize;
+    let mut p = add(0, cd_off)?;
     for _ in 0..count {
-        if u32_at(b, p)? != 0x0201_4b50 {
+        if p.checked_add(46).is_none_or(|e| e > b.len()) || u32_at(b, p)? != 0x0201_4b50 {
             bail!("zip: bad central directory entry");
         }
         let method = u16_at(b, p + 10)?;
@@ -76,19 +89,22 @@ fn zip_entries(b: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
         let xend = x + xlen;
         while x + 4 <= xend {
             let (id, sz) = (u16_at(b, x)?, u16_at(b, x + 2)? as usize);
+            let fend = (x + 4 + sz).min(xend);
             if id == 1 {
                 let mut q = x + 4;
-                if usize_ == 0xffff_ffff {
-                    usize_ = u64_at(b, q)?;
-                    q += 8;
-                }
-                if csize == 0xffff_ffff {
-                    csize = u64_at(b, q)?;
-                    q += 8;
-                }
-                if local == 0xffff_ffff {
-                    local = u64_at(b, q)?;
-                }
+                let mut next = |v: &mut u64| -> Result<()> {
+                    if *v == 0xffff_ffff {
+                        if q + 8 > fend {
+                            bail!("zip64: short extra field for {name}");
+                        }
+                        *v = u64_at(b, q)?;
+                        q += 8;
+                    }
+                    Ok(())
+                };
+                next(&mut usize_)?;
+                next(&mut csize)?;
+                next(&mut local)?;
             }
             x += 4 + sz;
         }
@@ -96,12 +112,12 @@ fn zip_entries(b: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
         if method != 0 {
             continue; // compressed: never the case for tensor data written by torch.save
         }
-        let l = local as usize;
-        if u32_at(b, l)? != 0x0403_4b50 {
+        let l = add(0, local)?;
+        if l.checked_add(30).is_none_or(|e| e > b.len()) || u32_at(b, l)? != 0x0403_4b50 {
             bail!("zip: bad local header for {name}");
         }
         let data = l + 30 + u16_at(b, l + 26)? as usize + u16_at(b, l + 28)? as usize;
-        if data + csize as usize > b.len() {
+        if !add(data, csize).is_ok_and(|e| e <= b.len()) {
             bail!("zip: {name} out of bounds");
         }
         let _ = usize_;
@@ -162,23 +178,81 @@ fn dtype_size(d: &str) -> usize {
 
 fn ints(v: &V) -> Option<Vec<usize>> {
     match v {
-        V::Tuple(t) | V::List(t) => t.iter().map(|x| if let V::Int(i) = x { Some(*i as usize) } else { None }).collect(),
+        V::Tuple(t) | V::List(t) => t
+            .iter()
+            .map(|x| if let V::Int(i) = x { usize::try_from(*i).ok() } else { None })
+            .collect(),
         _ => None,
     }
 }
 
+/// How deep values may nest: real checkpoints nest a few levels, and the values are walked
+/// (and dropped) recursively.
+const MAX_DEPTH: u32 = 512;
+
+/// A value of the unpickler's stack, with its nesting depth and its count of values (what a
+/// copy of it costs).
+#[derive(Clone)]
+struct Item {
+    v: V,
+    depth: u32,
+    nodes: u64,
+}
+
+impl Item {
+    fn leaf(v: V) -> Item {
+        Item { v, depth: 0, nodes: 1 }
+    }
+    /// A container of `items`.
+    fn of(items: Vec<Item>, f: impl FnOnce(Vec<V>) -> V) -> Result<Item> {
+        let depth = 1 + items.iter().map(|i| i.depth).max().unwrap_or(0);
+        if depth > MAX_DEPTH {
+            bail!("pickle: values nested too deep");
+        }
+        let nodes = 1 + items.iter().map(|i| i.nodes).sum::<u64>();
+        Ok(Item {
+            v: f(items.into_iter().map(|i| i.v).collect()),
+            depth,
+            nodes,
+        })
+    }
+    /// Counts `child` in this container.
+    fn holds(&mut self, child: &Item) -> Result<()> {
+        self.depth = self.depth.max(child.depth + 1);
+        if self.depth > MAX_DEPTH {
+            bail!("pickle: values nested too deep");
+        }
+        self.nodes += child.nodes;
+        Ok(())
+    }
+}
+
 /// Runs the pickle program and returns the unpickled object.
+///
+/// Memoized values are copied, not shared as Python shares them: the copies are bounded by
+/// the pickle's length (a state dict copies little: storages' ids, a class name), so that a
+/// pickle that appends a value to itself again and again is refused instead of doubling.
 fn unpickle(p: &[u8]) -> Result<V> {
-    let mut stack: Vec<V> = Vec::new();
-    let mut memo: HashMap<u32, V> = HashMap::new();
+    let mut stack: Vec<Item> = Vec::new();
+    let mut memo: HashMap<u32, Item> = HashMap::new();
+    let mut copied = 0u64;
+    let copy_budget = 65536 + p.len() as u64 / 2;
+    let mut copy = |it: &Item| -> Result<Item> {
+        copied += it.nodes;
+        if copied > copy_budget {
+            bail!("pickle: too many copies of memoized values");
+        }
+        Ok(it.clone())
+    };
     let mut i = 0usize;
     let take = |i: &mut usize, n: usize| -> Result<&[u8]> {
-        let s = p.get(*i..*i + n).context("pickle: truncated")?;
+        let s = i.checked_add(n).and_then(|e| p.get(*i..e)).context("pickle: truncated")?;
         *i += n;
         Ok(s)
     };
-    let pop_mark = |stack: &mut Vec<V>| -> Result<Vec<V>> {
-        let m = stack.iter().rposition(|v| matches!(v, V::Mark)).context("pickle: no mark")?;
+    let pop = |stack: &mut Vec<Item>| stack.pop().context("pickle: stack underflow");
+    let pop_mark = |stack: &mut Vec<Item>| -> Result<Vec<Item>> {
+        let m = stack.iter().rposition(|v| matches!(v.v, V::Mark)).context("pickle: no mark")?;
         let items = stack.split_off(m + 1);
         stack.pop();
         Ok(items)
@@ -186,20 +260,25 @@ fn unpickle(p: &[u8]) -> Result<V> {
     loop {
         let op = *p.get(i).context("pickle: no STOP")?;
         i += 1;
+        let leaf = Item::leaf;
         match op {
-            0x80 => i += 1,                                            // PROTO
-            0x95 => i += 8,                                            // FRAME
-            b'.' => return stack.pop().context("pickle: empty stack"), // STOP
-            b'}' => stack.push(V::Dict(Vec::new())),
-            b']' => stack.push(V::List(Vec::new())),
-            b')' => stack.push(V::Tuple(Vec::new())),
-            0x8f => stack.push(V::List(Vec::new())), // EMPTY_SET
-            b'(' => stack.push(V::Mark),
-            b'N' => stack.push(V::None),
-            0x88 | 0x89 => stack.push(V::Bool(op == 0x88)),
-            b'J' => stack.push(V::Int(i32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()) as i64)),
-            b'K' => stack.push(V::Int(take(&mut i, 1)?[0] as i64)),
-            b'M' => stack.push(V::Int(u16::from_le_bytes(take(&mut i, 2)?.try_into().unwrap()) as i64)),
+            0x80 => {
+                take(&mut i, 1)?; // PROTO
+            }
+            0x95 => {
+                take(&mut i, 8)?; // FRAME
+            }
+            b'.' => return Ok(pop(&mut stack)?.v), // STOP
+            b'}' => stack.push(leaf(V::Dict(Vec::new()))),
+            b']' => stack.push(leaf(V::List(Vec::new()))),
+            b')' => stack.push(leaf(V::Tuple(Vec::new()))),
+            0x8f => stack.push(leaf(V::List(Vec::new()))), // EMPTY_SET
+            b'(' => stack.push(leaf(V::Mark)),
+            b'N' => stack.push(leaf(V::None)),
+            0x88 | 0x89 => stack.push(leaf(V::Bool(op == 0x88))),
+            b'J' => stack.push(leaf(V::Int(i32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()) as i64))),
+            b'K' => stack.push(leaf(V::Int(take(&mut i, 1)?[0] as i64))),
+            b'M' => stack.push(leaf(V::Int(u16::from_le_bytes(take(&mut i, 2)?.try_into().unwrap()) as i64))),
             0x8a => {
                 let n = take(&mut i, 1)?[0] as usize;
                 let b = take(&mut i, n)?;
@@ -210,40 +289,37 @@ fn unpickle(p: &[u8]) -> Result<V> {
                 if n > 0 && n < 8 && b[n - 1] & 0x80 != 0 {
                     v -= 1i64 << (8 * n);
                 }
-                stack.push(V::Int(v));
+                stack.push(leaf(V::Int(v)));
             }
             b'G' => {
                 let b: [u8; 8] = take(&mut i, 8)?.try_into().unwrap();
-                stack.push(V::Float(f64::from_be_bytes(b)));
+                stack.push(leaf(V::Float(f64::from_be_bytes(b))));
             }
             b'X' | 0x8d | 0x8c | b'T' | b'U' | b'B' | b'C' | 0x8e => {
                 let n = match op {
-                    b'X' | b'T' | b'B' => u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()) as usize,
-                    0x8d | 0x8e => u64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap()) as usize,
-                    _ => take(&mut i, 1)?[0] as usize,
+                    b'X' | b'T' | b'B' => u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()) as u64,
+                    0x8d | 0x8e => u64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap()),
+                    _ => take(&mut i, 1)?[0] as u64,
                 };
-                let s = take(&mut i, n)?;
-                stack.push(V::Str(String::from_utf8_lossy(s).into_owned()));
+                let s = take(&mut i, usize::try_from(n).unwrap_or(usize::MAX))?;
+                stack.push(leaf(V::Str(String::from_utf8_lossy(s).into_owned())));
             }
-            b'q' => {
-                let k = take(&mut i, 1)?[0] as u32;
-                memo.insert(k, stack.last().context("pickle: empty stack")?.clone());
+            b'q' | b'r' | 0x94 => {
+                let k = match op {
+                    b'q' => take(&mut i, 1)?[0] as u32,
+                    b'r' => u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()),
+                    _ => memo.len() as u32,
+                };
+                let v = copy(stack.last().context("pickle: empty stack")?)?;
+                memo.insert(k, v);
             }
-            b'r' => {
-                let k = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
-                memo.insert(k, stack.last().context("pickle: empty stack")?.clone());
-            }
-            0x94 => {
-                let k = memo.len() as u32;
-                memo.insert(k, stack.last().context("pickle: empty stack")?.clone());
-            }
-            b'h' => {
-                let k = take(&mut i, 1)?[0] as u32;
-                stack.push(memo.get(&k).context("pickle: bad memo")?.clone());
-            }
-            b'j' => {
-                let k = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
-                stack.push(memo.get(&k).context("pickle: bad memo")?.clone());
+            b'h' | b'j' => {
+                let k = match op {
+                    b'h' => take(&mut i, 1)?[0] as u32,
+                    _ => u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()),
+                };
+                let v = copy(memo.get(&k).context("pickle: bad memo")?)?;
+                stack.push(v);
             }
             b'c' => {
                 let rest = &p[i..];
@@ -252,50 +328,67 @@ fn unpickle(p: &[u8]) -> Result<V> {
                 let module = String::from_utf8_lossy(&rest[..a]);
                 let name = String::from_utf8_lossy(&rest[a + 1..a + 1 + b]);
                 i += a + b + 2;
-                stack.push(V::Global(format!("{module}.{name}")));
+                stack.push(leaf(V::Global(format!("{module}.{name}"))));
             }
             0x93 => {
-                let name = stack.pop();
-                let module = stack.pop();
+                let name = stack.pop().map(|i| i.v);
+                let module = stack.pop().map(|i| i.v);
                 match (module, name) {
-                    (Some(V::Str(m)), Some(V::Str(n))) => stack.push(V::Global(format!("{m}.{n}"))),
+                    (Some(V::Str(m)), Some(V::Str(n))) => stack.push(leaf(V::Global(format!("{m}.{n}")))),
                     _ => bail!("pickle: bad STACK_GLOBAL"),
                 }
             }
             b't' => {
                 let items = pop_mark(&mut stack)?;
-                stack.push(V::Tuple(items));
+                stack.push(Item::of(items, V::Tuple)?);
             }
             0x85..=0x87 => {
                 let n = (op - 0x84) as usize;
                 let items = stack.split_off(stack.len().checked_sub(n).context("pickle: stack underflow")?);
-                stack.push(V::Tuple(items));
+                stack.push(Item::of(items, V::Tuple)?);
             }
             b'a' => {
-                let v = stack.pop().context("pickle: stack underflow")?;
-                if let Some(V::List(l)) = stack.last_mut() {
-                    l.push(v);
+                let v = pop(&mut stack)?;
+                if let Some(top @ Item { v: V::List(_), .. }) = stack.last_mut() {
+                    top.holds(&v)?;
+                    if let V::List(l) = &mut top.v {
+                        l.push(v.v);
+                    }
                 }
             }
             b'e' | 0x90 => {
                 let items = pop_mark(&mut stack)?;
-                if let Some(V::List(l)) = stack.last_mut() {
-                    l.extend(items);
+                if let Some(top @ Item { v: V::List(_), .. }) = stack.last_mut() {
+                    for v in &items {
+                        top.holds(v)?;
+                    }
+                    if let V::List(l) = &mut top.v {
+                        l.extend(items.into_iter().map(|i| i.v));
+                    }
                 }
             }
             b's' => {
-                let v = stack.pop().context("pickle: stack underflow")?;
-                let k = stack.pop().context("pickle: stack underflow")?;
-                if let Some(V::Dict(d)) = stack.last_mut() {
-                    d.push((k, v));
+                let v = pop(&mut stack)?;
+                let k = pop(&mut stack)?;
+                if let Some(top @ Item { v: V::Dict(_), .. }) = stack.last_mut() {
+                    top.holds(&k)?;
+                    top.holds(&v)?;
+                    if let V::Dict(d) = &mut top.v {
+                        d.push((k.v, v.v));
+                    }
                 }
             }
             b'u' => {
                 let items = pop_mark(&mut stack)?;
-                if let Some(V::Dict(d)) = stack.last_mut() {
-                    let mut it = items.into_iter();
-                    while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                        d.push((k, v));
+                if let Some(top @ Item { v: V::Dict(_), .. }) = stack.last_mut() {
+                    for v in &items {
+                        top.holds(v)?;
+                    }
+                    if let V::Dict(d) = &mut top.v {
+                        let mut it = items.into_iter().map(|i| i.v);
+                        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                            d.push((k, v));
+                        }
                     }
                 }
             }
@@ -304,7 +397,7 @@ fn unpickle(p: &[u8]) -> Result<V> {
             }
             b'Q' => {
                 // Persistent id: ('storage', StorageClass, key, location, numel).
-                let pid = stack.pop().context("pickle: stack underflow")?;
+                let pid = pop(&mut stack)?.v;
                 let v = match pid {
                     V::Tuple(t) if t.len() >= 3 => match (&t[1], &t[2]) {
                         (V::Global(class), V::Str(key)) => match storage_dtype(class) {
@@ -315,21 +408,22 @@ fn unpickle(p: &[u8]) -> Result<V> {
                     },
                     _ => V::Opaque,
                 };
-                stack.push(v);
+                stack.push(leaf(v));
             }
             b'R' | 0x81 => {
-                let args = stack.pop().context("pickle: stack underflow")?;
-                let f = stack.pop().context("pickle: stack underflow")?;
-                let args = match args {
+                let args = pop(&mut stack)?;
+                let f = pop(&mut stack)?;
+                let (depth, nodes) = (args.depth, args.nodes);
+                let args = match args.v {
                     V::Tuple(a) => a,
                     _ => Vec::new(),
                 };
-                let v = match &f {
+                let v = match &f.v {
                     V::Global(g) if g.ends_with("_rebuild_tensor_v2") || g.ends_with("._rebuild_tensor") => match args.as_slice() {
                         [V::Storage(key, dtype), V::Int(off), size, stride, ..] => V::Tensor {
                             key: key.clone(),
                             dtype,
-                            offset: *off as usize,
+                            offset: usize::try_from(*off).ok().context("pickle: bad tensor offset")?,
                             shape: ints(size).context("pickle: bad tensor size")?,
                             stride: ints(stride).context("pickle: bad tensor stride")?,
                         },
@@ -340,7 +434,13 @@ fn unpickle(p: &[u8]) -> Result<V> {
                     V::Global(g) => V::Call(g.clone(), args),
                     _ => V::Opaque,
                 };
-                stack.push(v);
+                // (A parameter or a call: as deep and as large as its arguments at most.)
+                let it = match &v {
+                    V::Call(..) | V::Tensor { .. } => Item { v, depth, nodes },
+                    V::Dict(_) | V::Opaque => leaf(v),
+                    _ => Item { v, depth, nodes },
+                };
+                stack.push(it);
             }
             other => bail!("pickle: unsupported opcode 0x{other:02x} at {}", i - 1),
         }
@@ -375,10 +475,18 @@ fn locate(
     permuted: bool,
 ) -> Result<TorchTensor> {
     let es = dtype_size(dtype);
+    if shape.len() != stride.len() {
+        bail!("tensor {name}: {} strides for shape {shape:?}", stride.len());
+    }
+    let elems = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d));
+    let Some(bytes) = elems.and_then(|n| n.checked_mul(es)) else {
+        bail!("tensor {name}: shape {shape:?} too large");
+    };
+    // (Below: products of dimensions, bounded by `bytes`.)
     let mut expect = 1usize;
     let row_major = shape.iter().zip(stride).rev().all(|(d, s)| {
         let ok = *d <= 1 || *s == expect;
-        expect *= d;
+        expect = expect.saturating_mul(*d);
         ok
     });
     // A dense permutation: sorted by stride, each is the product of the smaller dims.
@@ -388,7 +496,7 @@ fn locate(
         let mut e = 1usize;
         ds.iter().all(|&(s, d)| {
             let ok = s == e;
-            e *= d;
+            e = e.saturating_mul(d);
             ok
         })
     };
@@ -398,8 +506,10 @@ fn locate(
     let (start, len) = *entries
         .get(&format!("{prefix}data/{key}"))
         .with_context(|| format!("tensor {name}: storage {key} missing"))?;
-    let a = start + offset * es;
-    let b = a + shape.iter().product::<usize>() * es;
+    let a = offset.checked_mul(es).and_then(|o| start.checked_add(o));
+    let Some((a, b)) = a.and_then(|a| Some((a, a.checked_add(bytes)?))) else {
+        bail!("tensor {name} overruns its storage");
+    };
     if b > start + len {
         bail!("tensor {name} overruns its storage");
     }

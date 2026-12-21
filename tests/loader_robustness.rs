@@ -658,6 +658,316 @@ fn safetensors_mlx_quantization_parts_are_checked() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// torch.save archives (zip + pickle)
+
+/// A zip archive of stored entries, as `torch.save` writes them (CRCs left at 0: not checked).
+fn zip_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut out, mut cd) = (Vec::new(), Vec::new());
+    for (name, data) in entries {
+        let local = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&[0; 12]);
+        cd.extend_from_slice(&local.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let off = out.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A pickled int, as pickle writes it (BININT for what fits in 32 bits, else LONG1).
+fn pk_int(v: i64) -> Vec<u8> {
+    if let Ok(v) = i32::try_from(v) {
+        let mut o = vec![b'J'];
+        o.extend_from_slice(&v.to_le_bytes());
+        o
+    } else {
+        let mut o = vec![0x8a, 8];
+        o.extend_from_slice(&v.to_le_bytes());
+        o
+    }
+}
+
+fn pk_str(s: &str) -> Vec<u8> {
+    let mut o = vec![b'X'];
+    o.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    o.extend_from_slice(s.as_bytes());
+    o
+}
+
+fn pk_tuple(v: &[i64]) -> Vec<u8> {
+    let mut o = vec![b'('];
+    for &x in v {
+        o.extend(pk_int(x));
+    }
+    o.push(b't');
+    o
+}
+
+/// A state dict `{"w": tensor}` over storage `0` of `numel` f32 values.
+fn pk_state_dict(numel: i64, offset: i64, shape: &[i64], stride: &[i64]) -> Vec<u8> {
+    let mut p = vec![0x80, 2, b'}', b'('];
+    p.extend(pk_str("w"));
+    p.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n(");
+    p.push(b'(');
+    p.extend(pk_str("storage"));
+    p.extend_from_slice(b"ctorch\nFloatStorage\n");
+    p.extend(pk_str("0"));
+    p.extend(pk_str("cpu"));
+    p.extend(pk_int(numel));
+    p.extend_from_slice(b"tQ");
+    p.extend(pk_int(offset));
+    p.extend(pk_tuple(shape));
+    p.extend(pk_tuple(stride));
+    p.extend_from_slice(&[0x89, b'}', b't', b'R', b'u', b'.']);
+    p
+}
+
+/// The entries of a zip of stored entries (read from its local headers), or None.
+fn zip_read(b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let (mut out, mut p) = (Vec::new(), 0usize);
+    while b.get(p..p + 4)? == 0x0403_4b50u32.to_le_bytes() {
+        let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as usize);
+        let size = u32::from_le_bytes(b.get(p + 18..p + 22)?.try_into().ok()?) as usize;
+        let (nlen, xlen) = (u16_at(p + 26)?, u16_at(p + 28)?);
+        let name = String::from_utf8_lossy(b.get(p + 30..p + 30 + nlen)?).into_owned();
+        let data = p + 30 + nlen + xlen;
+        out.push((name, b.get(data..data + size)?.to_vec()));
+        p = data + size;
+    }
+    out.iter().any(|e| e.0.ends_with("data.pkl")).then_some(out)
+}
+
+fn pt_archive(pickle: &[u8], storage: &[u8]) -> Vec<u8> {
+    zip_stored(&[("m/data.pkl", pickle), ("m/data/0", storage), ("m/version", b"3\n")])
+}
+
+/// Every reader of a torch archive on `b`: none may panic or over-allocate; whether the
+/// tensors read.
+fn torch_all(b: &[u8]) -> [bool; 3] {
+    bounded("torch", b.len(), || {
+        [
+            oxinfer::torch::read_tensors(b).is_ok(),
+            oxinfer::torch::read_tensors_dense(b).is_ok(),
+            oxinfer::torch::read_object(b).is_ok(),
+        ]
+    })
+}
+
+#[test]
+fn torch_base_fixture_reads() {
+    let b = pt_archive(&pk_state_dict(6, 0, &[2, 3], &[3, 1]), &[0; 24]);
+    assert_eq!(torch_all(&b), [true; 3]);
+    let t = oxinfer::torch::read_tensors(&b).unwrap();
+    assert_eq!((t[0].0.as_str(), t[0].1.shape.as_slice()), ("w", &[2usize, 3][..]));
+    // A transposed view: dense in another order.
+    let b = pt_archive(&pk_state_dict(6, 0, &[3, 2], &[1, 3]), &[0; 24]);
+    assert_eq!(torch_all(&b), [false, true, false]);
+}
+
+#[test]
+fn torch_tensor_geometry_that_overflows_is_an_error() {
+    let big = 1i64 << 62;
+    for (offset, shape, stride) in [
+        (-1, vec![2, 3], vec![3, 1]),
+        (big, vec![2, 3], vec![3, 1]),
+        (0, vec![-1], vec![1]),
+        (0, vec![big, 8], vec![8, 1]),
+        (0, vec![big, big], vec![big, 1]),
+        (0, vec![1 << 31, 1 << 31, 1 << 31], vec![1 << 62, 1 << 31, 1]),
+        (0, vec![2, 3], vec![1]),
+        (0, vec![2, 3], vec![3, 1, 1]),
+        (0, vec![2, 3], vec![-3, 1]),
+    ] {
+        let b = pt_archive(&pk_state_dict(6, offset, &shape, &stride), &[0; 24]);
+        assert_eq!(torch_all(&b), [false; 3], "{offset} {shape:?} {stride:?}");
+    }
+}
+
+#[test]
+fn torch_pickle_lengths_past_the_end_are_errors() {
+    for op in [b'X', b'B', b'T', 0x8d, 0x8e, b'U', b'C', 0x8c] {
+        for n in [u64::MAX, u64::MAX - 3, 1 << 40, 0xffff_ffff, 300] {
+            let mut p = vec![0x80, 4, op];
+            let w = match op {
+                0x8d | 0x8e => 8,
+                b'X' | b'B' | b'T' => 4,
+                _ => 1,
+            };
+            p.extend_from_slice(&n.to_le_bytes()[..w]);
+            p.extend_from_slice(b"abc.");
+            assert_eq!(torch_all(&pt_archive(&p, &[])), [false; 3], "{op:#x} {n}");
+        }
+    }
+    // FRAME and PROTO arguments cut short, a LONG1 longer than the pickle.
+    for p in [
+        &[0x95u8, 1, 2][..],
+        &[0x80],
+        &[0x8a, 0xff, 1, 2, 3],
+        &[0x8a, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, b'.'],
+    ] {
+        let _ = torch_all(&pt_archive(p, &[]));
+    }
+}
+
+#[test]
+fn torch_pickle_every_truncation_and_stack_underflow() {
+    let p = pk_state_dict(6, 0, &[2, 3], &[3, 1]);
+    for n in 0..p.len() {
+        assert_eq!(torch_all(&pt_archive(&p[..n], &[0; 24])), [false; 3], "cut at {n}");
+    }
+    // Each opcode alone, on an empty stack, and on a stack of one mark.
+    for op in 0..=255u8 {
+        for pre in [&[][..], b"(", b"N", b"]", b"}", b")"] {
+            let mut q = pre.to_vec();
+            q.extend_from_slice(&[op, 0, 0, 0, 0, 0, 0, 0, 0, b'.']);
+            let _ = torch_all(&pt_archive(&q, &[0; 24]));
+        }
+    }
+}
+
+#[test]
+fn torch_pickle_memo_copies_are_bounded() {
+    // A list memoized, fetched and appended to itself: each round doubles it (Python shares
+    // the object; a reader that copies values would build 2^rounds of them).
+    let mut p = vec![0x80, 2, b']'];
+    // (24 rounds: enough to pass the allocation bound by far, few enough to finish when copied.)
+    for _ in 0..24 {
+        p.extend_from_slice(b"q\x00h\x00a");
+    }
+    p.push(b'.');
+    let start = Instant::now();
+    assert_eq!(torch_all(&pt_archive(&p, &[])), [false; 3]);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    // The same with MEMOIZE and LONG_BINGET.
+    let mut p = vec![0x80, 4, b']'];
+    for i in 0..24u32 {
+        p.push(0x94);
+        p.push(b'j');
+        p.extend_from_slice(&i.to_le_bytes());
+        p.push(b'a');
+    }
+    p.push(b'.');
+    assert_eq!(torch_all(&pt_archive(&p, &[])), [false; 3]);
+}
+
+#[test]
+fn torch_pickle_nesting_is_bounded() {
+    // Lists, dicts and tuples nested 100000 deep: no recursion over them (the drop included)
+    // may run out of stack.
+    let n = 100_000;
+    for (open, close) in [(&b"]"[..], &b"a"[..]), (b"}", b"\x00"), (b"(", b"t")] {
+        let mut p = vec![0x80, 2];
+        match open {
+            b"}" => {
+                // {"k": {"k": ...}}: each SETITEM needs its key under the value.
+                for _ in 0..n {
+                    p.extend_from_slice(b"}X\x01\x00\x00\x00k");
+                }
+                p.push(b'N');
+                p.extend(std::iter::repeat_n(b's', n));
+            }
+            _ => {
+                p.extend(std::iter::repeat_n(open[0], n));
+                p.extend(std::iter::repeat_n(close[0], n - 1));
+            }
+        }
+        p.push(b'.');
+        let b = pt_archive(&p, &[]);
+        let r = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn_scoped(s, || torch_all(&b))
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert_eq!(r, [false; 3], "{}", open[0] as char);
+    }
+}
+
+/// `zip_stored` with its end record replaced by a zip64 one pointing at `cd_off`.
+fn zip64_at(cd_off: u64) -> Vec<u8> {
+    let mut b = zip_stored(&[("m/data.pkl", b"N.")]);
+    let eocd = b.len() - 22;
+    b.truncate(eocd);
+    let rec = b.len() as u64;
+    b.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+    b.extend_from_slice(&44u64.to_le_bytes());
+    b.extend_from_slice(&[0; 20]);
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&cd_off.to_le_bytes());
+    b.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&rec.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&[0xff; 4]);
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&[0xff; 4]);
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b
+}
+
+#[test]
+fn torch_zip_offsets_that_overflow_are_errors() {
+    for off in [u64::MAX, u64::MAX - 3, u64::MAX - 45, 1 << 63] {
+        assert_eq!(torch_all(&zip64_at(off)), [false; 3], "{off}");
+    }
+    // A central directory entry whose zip64 extra field gives a local header offset or a size
+    // near 2^64.
+    let base = zip_stored(&[("m/data.pkl", b"N.")]);
+    let cd = find(&base, &0x0201_4b50u32.to_le_bytes());
+    for (field, v) in [(42usize, u64::MAX - 10), (20, u64::MAX - 10)] {
+        let mut b = base[..cd].to_vec();
+        let mut e = base[cd..cd + 46 + 10].to_vec();
+        e[field..field + 4].copy_from_slice(&[0xff; 4]);
+        e[30..32].copy_from_slice(&28u16.to_le_bytes());
+        // The extra field: id 1, size 24, (size, compressed size, offset) as the entry needs.
+        e.extend_from_slice(&1u16.to_le_bytes());
+        e.extend_from_slice(&24u16.to_le_bytes());
+        for _ in 0..3 {
+            e.extend_from_slice(&v.to_le_bytes());
+        }
+        let cd_off = b.len() as u32;
+        let cd_len = e.len() as u32;
+        b.extend_from_slice(&e);
+        b.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        b.extend_from_slice(&cd_len.to_le_bytes());
+        b.extend_from_slice(&cd_off.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(torch_all(&b), [false; 3], "field {field}");
+    }
+    // Compressed entries are never inflated: a deflated data.pkl is "no data.pkl".
+    let mut b = zip_stored(&[("m/data.pkl", b"N.")]);
+    let cd = find(&b, &0x0201_4b50u32.to_le_bytes());
+    b[cd + 10] = 8;
+    assert_eq!(torch_all(&b), [false; 3]);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tokenizers
 
 fn bpe_json(vocab: Value, merges: Value, added: Value) -> Value {
@@ -1121,6 +1431,8 @@ enum Kind {
     Tekken,
     Tiktoken,
     Config,
+    /// A `torch.save` zip: mutated as bytes, or its pickle mutated and zipped again.
+    Torch,
 }
 
 struct Seed {
@@ -1158,9 +1470,16 @@ fn seeds() -> Vec<Seed> {
     };
     add(Kind::Gguf, "llama".into(), llama_gguf());
     add(Kind::Safetensors, "small".into(), st_valid());
-    // A torch.save zip: opened by the same reader as the safetensors files.
-    let pt = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.pt")).unwrap();
-    add(Kind::Safetensors, "tiny.pt".into(), pt);
+    // torch.save zips: opened by the same reader as the safetensors files.
+    for f in ["tiny.pt", "htdemucs_tiny.th"] {
+        let pt = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(f)).unwrap();
+        add(Kind::Torch, f.into(), pt);
+    }
+    add(
+        Kind::Torch,
+        "state-dict.pt".into(),
+        pt_archive(&pk_state_dict(6, 0, &[2, 3], &[3, 1]), &[0; 24]),
+    );
     let add_dir = |add: &mut dyn FnMut(Kind, String, Vec<u8>), tag: &str, dir: &Path| {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         entries.sort();
@@ -1233,6 +1552,14 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
             std::fs::write(&p, b).unwrap();
             use_weights(&p, true);
             use_weights(&p, false);
+        }
+        Kind::Torch => {
+            let _ = oxinfer::torch::read_tensors(b);
+            let _ = oxinfer::torch::read_tensors_dense(b);
+            let _ = oxinfer::torch::read_object(b);
+            let p = dir.join("pytorch_model.bin");
+            std::fs::write(&p, b).unwrap();
+            use_weights(&p, true);
         }
         Kind::TokenizerJson => {
             if let Ok(t) = Tokenizer::from_bytes(b) {
@@ -1328,7 +1655,16 @@ fn fuzz_loaders() {
     while Instant::now() < deadline && failures.len() < 20 {
         let s = &seeds[runs % seeds.len()];
         let json = matches!(s.kind, Kind::TokenizerJson | Kind::Tekken | Kind::Config);
+        let entries = matches!(s.kind, Kind::Torch).then(|| zip_read(&s.bytes)).flatten();
         let b = match serde_json::from_slice::<Value>(&s.bytes) {
+            _ if entries.is_some() && r.chance(80) => {
+                let mut entries = entries.unwrap();
+                let pkl = entries.iter_mut().find(|e| e.0.ends_with("data.pkl")).unwrap();
+                let hot = pkl.1.len();
+                mutate(&mut r, &mut pkl.1, hot);
+                let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+                zip_stored(&refs)
+            }
             Ok(mut v) if json && r.chance(80) => {
                 mutate_json(&mut r, &mut v);
                 serde_json::to_vec(&v).unwrap()
