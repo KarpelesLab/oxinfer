@@ -1413,9 +1413,9 @@ pub(crate) fn render_turns(
                     .reasoning
                     .as_deref()
                     .filter(|r| !r.trim().is_empty())
-                    .and_then(|r| fmt.reasoning_text(r, current));
+                    .and_then(|r| fmt.assistant_text_reasoned(r, &m.content, &m.tool_calls, current, think));
                 match kept.filter(|_| think || thinking_generation_prompt(fmt, &mut text)) {
-                    Some(r) => text.push_template(&(r + &fmt.assistant_text(&m.content, &m.tool_calls))),
+                    Some(r) => text.push_template(&r),
                     None => text.append(&fmt.assistant_prompt_after(&m.content, &m.tool_calls, think)),
                 }
                 i += 1;
@@ -1943,7 +1943,7 @@ pub(crate) fn results_generation_prompt(fmt: &dyn ChatFormat, think: bool) -> Op
 }
 
 /// Puts the generation prompt of thinking mode in place of the one without thinking that ends
-/// `text` (for a past reply whose reasoning is written: [`ChatFormat::reasoning_text`] follows
+/// `text` (for a past reply whose reasoning is written: [`ChatFormat::assistant_text_reasoned`] follows
 /// the former); whether it could (`text` ends with the latter).
 fn thinking_generation_prompt(fmt: &dyn ChatFormat, text: &mut chat::Prompt) -> bool {
     // (What the user turns' ends differ in, from where they part.)
@@ -1957,12 +1957,14 @@ fn thinking_generation_prompt(fmt: &dyn ChatFormat, text: &mut chat::Prompt) -> 
         .take_while(|(a, b)| a == b)
         .map(|(a, _)| a.len_utf8())
         .sum::<usize>();
-    let (on, off) = (&on[common..], &off[common..]);
-    if !off.is_empty() && !text.strip_suffix(off) {
-        return false;
+    // (From where they part, or earlier when that is inside a control token.)
+    for k in (0..=common).rev().filter(|&k| on.is_char_boundary(k)) {
+        if off[k..].is_empty() || text.strip_suffix(&off[k..]) {
+            text.push_template(&on[k..]);
+            return true;
+        }
     }
-    text.push_template(on);
-    true
+    false
 }
 
 /// What tool results end with in thinking mode beyond what they end with otherwise, when they
@@ -2397,6 +2399,22 @@ mod template_match {
         assert!(p.contains("<|im_start|>assistant\n<think>R</think><tool_call>"), "{p}");
         let p = prompt(&chat::QWEN4, false, &weather(), &m).unwrap();
         assert!(p.contains("<|im_start|>assistant\n<think>R</think><tool_call>"), "{p}");
+    }
+
+    /// Qwen3: a reply's text and its first call are a line apart, as in its template
+    /// (`(loop.first and content)`: `'\n'`). Before: a blank line.
+    #[test]
+    fn qwen3_text_then_call() {
+        let m = [
+            Message::user("Q"),
+            Message::assistant("Let me check.").with_tool_calls(vec![call()]),
+            Message::tool("get_weather", "Sunny"),
+        ];
+        for fmt in [&chat::QWEN3, &chat::QWEN3_PLAIN] {
+            let p = prompt(fmt, true, &weather(), &m).unwrap();
+            let want = "<|im_start|>assistant\nLet me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call><|im_end|>";
+            assert!(p.contains(want), "{p}");
+        }
     }
 
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
