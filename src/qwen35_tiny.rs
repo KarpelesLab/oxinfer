@@ -368,6 +368,65 @@ fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize)
     t.write(dir)
 }
 
+/// Writes a tiny random Liquid LFM3 checkpoint (`crate::lfm3`) into the folder `dir`: width 64,
+/// a gated short convolution of 3 taps, a full-attention layer (4 heads over 2 key / value heads
+/// of 16, each head's output gated), a sliding-attention layer of window 4 and another
+/// convolution; SiLU MLPs of 96, sandwich norms, tied embeddings, [`write()`]'s tokenizer.
+pub fn write_lfm3(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    let (h, heads, kv, hd, inter, k) = (64usize, 4usize, 2usize, 16usize, 96usize, 3usize);
+    let types = ["conv", "full_attention", "sliding_attention", "conv"];
+    let config = json!({
+        "architectures": ["Lfm3ForCausalLM"], "model_type": "lfm3", "hidden_size": h,
+        "intermediate_size": inter, "num_hidden_layers": types.len(), "num_attention_heads": heads,
+        "num_key_value_heads": kv, "head_dim": hd, "vocab_size": VOCAB, "norm_eps": 1e-5,
+        "conv_L_cache": k, "conv_bias": false, "sliding_window": 4, "use_sandwich_norm": true,
+        "layer_types": types, "max_position_embeddings": 4096, "tie_embedding": true,
+        "eos_token_id": SPECIAL_BASE + 2,
+        "rope_parameters": {
+            "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+            "sliding_attention": {"rope_theta": 10000.0},
+        },
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
+    let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    let mut t = Tensors::new(31);
+    let s = |n: usize| 2.0 / (n as f32).sqrt();
+    t.add("model.embed_tokens.weight".into(), &[VOCAB, h], 0.6, 0.0);
+    t.add("model.embedding_norm.weight".into(), &[h], 0.4, 1.0);
+    for (l, ty) in types.iter().enumerate() {
+        let p = format!("model.layers.{l}.");
+        let mut mats: Vec<(String, usize, usize)> = vec![
+            ("feed_forward.w1".into(), inter, h),
+            ("feed_forward.w3".into(), inter, h),
+            ("feed_forward.w2".into(), h, inter),
+        ];
+        if *ty == "conv" {
+            mats.push(("conv.in_proj".into(), 3 * h, h));
+            mats.push(("conv.out_proj".into(), h, h));
+            t.add(format!("{p}conv.conv.weight"), &[h, 1, k], 0.5, 0.0);
+        } else {
+            mats.extend([
+                ("self_attn.q_proj".into(), heads * hd, h),
+                ("self_attn.k_proj".into(), kv * hd, h),
+                ("self_attn.v_proj".into(), kv * hd, h),
+                ("self_attn.o_proj".into(), h, heads * hd),
+                ("self_attn.gate_proj".into(), heads, h),
+            ]);
+            t.add(format!("{p}self_attn.q_norm.weight"), &[hd], 0.4, 1.0);
+            t.add(format!("{p}self_attn.k_norm.weight"), &[hd], 0.4, 1.0);
+        }
+        for (n, o, i) in mats {
+            t.add(format!("{p}{n}.weight"), &[o, i], s(i), 0.0);
+        }
+        for n in ["operator_norm", "ffn_norm", "post_operator_norm", "post_ffn_norm"] {
+            t.add(format!("{p}{n}.weight"), &[h], 0.4, 1.0);
+        }
+    }
+    t.write(dir)
+}
+
 /// Writes a tiny random Qwen3.5 checkpoint for the LoRA trainer's tests (`crate::lora_train`)
 /// into the folder `dir`: width 64, two Gated DeltaNet layers, a gated full-attention layer (4
 /// heads over 2 key / value heads of 16, a quarter of each rotated), a third Gated DeltaNet

@@ -1263,6 +1263,7 @@ fn model_dirs() -> Vec<(&'static str, PathBuf)> {
     add("qwen3", &|d| qwen::tiny::write_dense(d, false).unwrap());
     add("qwen35moe", &|d| qwen::tiny::write(d, true, true).unwrap());
     add("qwen4", &|d| qwen::tiny::write_qwen4(d, false).unwrap());
+    add("lfm3", &|d| qwen::tiny::write_lfm3(d).unwrap());
     add("minicpm", &|d| minicpm::tiny::write(d).unwrap());
     add("mistral5", &|d| drop(mistral5::tiny::write_engine_model(d).unwrap()));
     add("mistral5-vision", &|d| drop(mistral5::tiny::write_engine_model_vision(d).unwrap()));
