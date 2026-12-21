@@ -8,6 +8,8 @@
 //! ([`enter`], [`current`]), so the code it runs reports its stage, tokens and steps, and checks
 //! [`cancelled`] at its stopping points: a request waiting for its model gives up at once, a
 //! generation stops at its next token (or denoising step), a streamed body at its next write.
+//! A client that closes its connection cancels its request the same way ([`Task::watch_client`]),
+//! whether or not anything is being written to it.
 
 use super::ApiError;
 use serde_json::{Value, json};
@@ -138,6 +140,41 @@ pub(crate) struct Task {
     /// When a chat request's conversation started, where the server that planned or forwarded
     /// it knows (`peer::Plan::started`; seconds since the Unix epoch).
     conversation_time: Mutex<Option<i64>>,
+    /// Whether its client is still there, where its connection can tell ([`Task::watch_client`]),
+    /// with the number of the watch that set it.
+    probe: Mutex<Option<(u64, ClientProbe)>>,
+    /// Whether `probe` is set (read at every token without its lock).
+    watched: AtomicBool,
+    /// When `probe` was last asked, in milliseconds since `started` ([`cancelled`]).
+    client_looked: AtomicU64,
+}
+
+/// Whether a request's client is still there (false once it closed its connection): a look
+/// at its connection that waits for nothing.
+pub(crate) type ClientProbe = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// How often [`cancelled`] asks whether the client is still there, at most: a client that
+/// left is found out within this (and the next stopping point) even while nothing is written
+/// to it (a tool call, text held for a stop sequence, a reply that is not streamed).
+const CLIENT_LOOK_MS: u64 = 100;
+
+/// Numbers the watches of clients ([`Task::watch_client`]).
+static WATCHES: AtomicU64 = AtomicU64::new(1);
+
+/// A request's client is watched until dropped ([`Task::watch_client`]).
+pub(crate) struct ClientWatch {
+    task: Arc<Task>,
+    id: u64,
+}
+
+impl Drop for ClientWatch {
+    fn drop(&mut self) {
+        let mut c = lock(&self.task.probe);
+        if c.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *c = None;
+            self.task.watched.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Task {
@@ -147,6 +184,42 @@ impl Task {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Has `probe` tell whether the client is still there, until the watch drops (a later
+    /// watch takes its place): a client that left cancels the request at a stopping point
+    /// ([`cancelled`]). Otherwise a client that left was found out at the next write to it
+    /// only, and a generation that wrote nothing (a tool call, text held for a stop sequence,
+    /// an answer that is not streamed) ran to its end for no one, holding its model's turn.
+    pub(crate) fn watch_client(self: &Arc<Self>, probe: ClientProbe) -> ClientWatch {
+        let id = WATCHES.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.probe) = Some((id, probe));
+        self.watched.store(true, Ordering::Relaxed);
+        ClientWatch { task: self.clone(), id }
+    }
+
+    /// Whether it is time to ask whether the client is still there: once per
+    /// [`CLIENT_LOOK_MS`] at most, never without a watch.
+    fn client_due(&self) -> bool {
+        if !self.watched.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.client_looked.load(Ordering::Relaxed);
+        now >= last + CLIENT_LOOK_MS
+            && self
+                .client_looked
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Whether the client is gone (the request is cancelled then), by its watch.
+    fn client_gone(&self) -> bool {
+        let gone = lock(&self.probe).as_ref().is_some_and(|(_, there)| !there());
+        if gone {
+            self.cancel();
+        }
+        gone
     }
 
     fn state(&self) -> MutexGuard<'_, TaskState> {
@@ -496,6 +569,9 @@ impl Activity {
             total: self.tokens.clone(),
             attempt: AtomicU64::new(0),
             conversation_time: Mutex::new(None),
+            probe: Mutex::new(None),
+            watched: AtomicBool::new(false),
+            client_looked: AtomicU64::new(0),
         });
         lock(&self.tasks).push(task.clone());
         self.notify();
@@ -665,13 +741,19 @@ pub(crate) fn conversation_time() -> Option<i64> {
     current().and_then(|t| *lock(&t.conversation_time))
 }
 
-/// Whether this thread's request was cancelled, or taken from this thread ([`Task::abandon`]).
+/// Whether this thread's request was cancelled, or taken from this thread ([`Task::abandon`]),
+/// or its client left ([`Task::watch_client`]: then it is cancelled).
 pub(crate) fn cancelled() -> bool {
-    CURRENT.with(|c| {
-        c.borrow()
-            .as_ref()
-            .is_some_and(|(t, attempt)| t.cancelled() || t.attempt.load(Ordering::SeqCst) != *attempt)
-    })
+    let due = CURRENT.with(|c| match c.borrow().as_ref() {
+        None => Err(false),
+        Some((t, attempt)) if t.cancelled() || t.attempt.load(Ordering::SeqCst) != *attempt => Err(true),
+        Some((t, _)) => Ok(t.client_due().then(|| t.clone())),
+    });
+    match due {
+        Err(cancelled) => cancelled,
+        // (Asked outside the borrow: a cancel runs the request's hooks.)
+        Ok(due) => due.is_some_and(|t| t.client_gone()),
+    }
 }
 
 pub(crate) fn set_stage(stage: Stage) {
@@ -1028,6 +1110,50 @@ pub(crate) fn gpu_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client watched ([`Task::watch_client`]) is asked once per [`CLIENT_LOOK_MS`] at most
+    /// (not at every check, which comes at every token), and its leaving cancels the request;
+    /// a watch that is dropped asks no more.
+    #[test]
+    fn a_client_that_leaves_cancels_its_request() {
+        let a = Arc::new(Activity::new());
+        let r = a.start("chat", "/v1/chat/completions", Some("m".into()), None, None, None);
+        let _s = enter(&r.task);
+        let (asked, there) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(true)));
+        let probe = |asked: &Arc<AtomicU64>, there: &Arc<AtomicBool>| -> ClientProbe {
+            let (asked, there) = (asked.clone(), there.clone());
+            Box::new(move || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                there.load(Ordering::Relaxed)
+            })
+        };
+        let watch = r.task.watch_client(probe(&asked, &there));
+        let t0 = Instant::now();
+        let mut checks = 0u64;
+        while t0.elapsed().as_millis() < 350 {
+            assert!(!cancelled());
+            checks += 1;
+        }
+        let n = asked.load(Ordering::Relaxed);
+        assert!((1..=4).contains(&n), "asked {n} times in {checks} checks");
+        // Gone: the next look cancels the request.
+        there.store(false, Ordering::Relaxed);
+        while !cancelled() {
+            assert!(t0.elapsed().as_secs() < 10, "not cancelled");
+        }
+        assert!(r.task.cancelled());
+        // A dropped watch is asked no more.
+        let r = a.start("chat", "/v1/chat/completions", Some("m".into()), None, None, None);
+        let _s = enter(&r.task);
+        drop(watch);
+        let (asked, there) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        drop(r.task.watch_client(probe(&asked, &there)));
+        let t0 = Instant::now();
+        while t0.elapsed().as_millis() < 250 {
+            assert!(!cancelled());
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
 
     /// A request waiting for its model's turn says so, and what for.
     #[test]

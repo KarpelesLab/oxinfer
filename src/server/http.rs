@@ -176,6 +176,87 @@ pub(crate) fn client_left() -> bool {
     })
 }
 
+thread_local! {
+    /// The body this thread produces, for as long as it does ([`streamed`]).
+    static STREAM: std::cell::RefCell<Option<std::sync::Weak<httpsd::BodySender>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A look at whether the client of this thread's request is still there, for a request that
+/// runs long and may write nothing to it for a while ([`super::activity::Task::watch_client`]):
+/// on the thread that produces a streamed body, whether the connection still takes it (its
+/// own thread reads the connection, and drops the body when the client closes it); on the
+/// thread that serves the connection, a look at the socket itself (a peek that waits for
+/// nothing, on a copy of the socket: it may be asked from another thread). None on a thread
+/// that serves no client.
+///
+/// Not seen on the socket, as by [`client_left`]: a client that sent something more before it
+/// closed (over TLS, the alert that says it closes).
+pub(crate) fn client_probe() -> Option<super::activity::ClientProbe> {
+    if let Some(tx) = STREAM.with(|s| s.borrow().clone()) {
+        return Some(Box::new(move || tx.upgrade().is_none_or(|tx| !tx.is_closed())));
+    }
+    let stream = CLIENT.with(|c| c.get().0);
+    if stream.is_null() {
+        return None;
+    }
+    // SAFETY: as in `client_left`: set by `serve` on this thread, from a borrow it holds
+    // until its `Serving` clears the pointer.
+    let copy = unsafe { &*stream }.try_clone().ok()?;
+    Some(Box::new(move || still_there(&copy)))
+}
+
+/// Whether the peer of `tcp` has not closed it: a peek that waits for nothing (bytes waiting,
+/// or none yet, say it is there; the end of the connection or an error, that it is not).
+#[cfg(unix)]
+fn still_there(tcp: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = 0u8;
+    // SAFETY: one writable byte; the socket is borrowed for the whole call.
+    let n = unsafe { libc::recv(tcp.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    match n {
+        0 => false,
+        n if n > 0 => true,
+        _ => matches!(
+            std::io::Error::last_os_error().kind(),
+            ErrorKind::WouldBlock | ErrorKind::Interrupted
+        ),
+    }
+}
+
+/// [`still_there`] on Windows: a poll that does not wait, then a peek of what it found.
+#[cfg(windows)]
+fn still_there(tcp: &TcpStream) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut fd = WSAPOLLFD {
+        fd: tcp.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: one writable WSAPOLLFD, whose socket is borrowed for the whole call.
+    match unsafe { WSAPoll(&mut fd, 1, 0) } {
+        0 => true,
+        n if n > 0 => tcp.peek(&mut [0u8; 1]).is_ok_and(|n| n > 0),
+        _ => true,
+    }
+}
+
+/// [`still_there`] elsewhere: a peek that waits [`STREAM_READ_PROBE`] (the socket's timeout
+/// is set back after it).
+#[cfg(not(any(unix, windows)))]
+fn still_there(tcp: &TcpStream) -> bool {
+    let Ok(before) = tcp.read_timeout() else { return true };
+    if tcp.set_read_timeout(Some(STREAM_READ_PROBE)).is_err() {
+        return true;
+    }
+    let peeked = tcp.peek(&mut [0u8; 1]);
+    let _ = tcp.set_read_timeout(before);
+    match peeked {
+        Ok(n) => n > 0,
+        Err(e) => matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted),
+    }
+}
+
 fn answered() -> u64 {
     ANSWERED.with(std::cell::Cell::get)
 }
@@ -919,8 +1000,16 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
 fn streamed(content_type: String, producer: super::Producer) -> Response {
     let (tx, body) = Body::channel();
     std::thread::spawn(move || {
+        // (Shared with the request's look at its client, `client_probe`, which holds it weakly:
+        // the body ends when this thread lets it go.)
+        let tx = Arc::new(tx);
+        STREAM.with(|s| *s.borrow_mut() = Some(Arc::downgrade(&tx)));
         producer(&mut |b: &[u8]| tx.send(b.to_vec()).is_ok());
-        tx.finish();
+        STREAM.with(|s| *s.borrow_mut() = None);
+        // (A look under way holds it a moment longer: the body ends when that look lets it go.)
+        if let Ok(tx) = Arc::try_unwrap(tx) {
+            tx.finish();
+        }
     });
     Response::new(status(200))
         .header("Content-Type", content_type)

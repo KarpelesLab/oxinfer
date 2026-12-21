@@ -1712,12 +1712,15 @@ impl Api {
         reg.task
             .set_conversation_time(started.or(req.conversation_time.filter(|_| req.forwarded.is_some())));
         let scope = activity::enter(&reg.task);
+        // (Its client, looked at while the request runs on the connection's thread or one it
+        // waits for: a streamed answer's producer watches it in its own way.)
+        let client = http::client_probe().map(|p| reg.task.watch_client(p));
         let _at = watch::at(format!("running {}", reg.task.id));
         // A panic of the model's code (the other half of a split model gone, say) is the
         // request's error, not a connection that closes without a word.
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(plan.as_ref(), req, &path)))
             .unwrap_or_else(|p| Err(panic_error(p)));
-        drop(scope);
+        drop((client, scope));
         let (out, guard) = match out {
             Ok((o, g)) => (Ok(o), g),
             Err(e) => (Err(e), None),
@@ -1733,6 +1736,9 @@ impl Api {
                         let _guard = guard;
                         let task = reg.task.clone();
                         let _scope = activity::enter(&task);
+                        // A client that leaves while nothing is written to it (a tool call, text
+                        // held for a stop sequence) cancels the request all the same.
+                        let _client = http::client_probe().map(|p| task.watch_client(p));
                         let _at = watch::at(format!("the stream of {}", task.id));
                         // Once the client has left, suppress even the producer's final events.
                         let mut disconnected = false;
@@ -2757,6 +2763,91 @@ mod tests {
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
         drop(api);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A client that closes its connection while nothing is written to it stops its
+    /// generation within a moment, and frees its model's turn: a streamed reply that is a
+    /// tool call (nothing of it goes out before it is whole), a reply that is not streamed,
+    /// and a request that waits for its model behind another. Before, the client was found
+    /// out at the next write only: the generation ran to its end (1500 tokens here) for no one.
+    #[test]
+    fn a_client_that_leaves_stops_its_generation() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let dir = crate::testdir::path("client-leaves");
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let api = api(&format!(
+            "keys_dir=none; update_check=0; log=0; listen=127.0.0.1:0; model=m={},device=cpu,lookup=0,parallel=1",
+            dir.display()
+        ));
+        let running = http::start(api.clone()).unwrap();
+        // Every token takes 20 ms or more (a wait that does not hear a cancel: the generation
+        // is stopped by its own check, at its next token).
+        *watch::lock(&api.hang) = Some(watch::Hang {
+            at: watch::Point::Token,
+            after: 0,
+            wait: Some(Duration::from_millis(20)),
+            deaf: true,
+            busy: true,
+        });
+        let schema = json!({"type": "object", "properties": {"s": {"const": "x".repeat(1500)}}, "required": ["s"]});
+        let body = |stream: bool| {
+            json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}], "temperature": 0,
+                "max_tokens": 2000, "stream": stream, "tool_choice": "required",
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
+            })
+            .to_string()
+        };
+        let send = |stream: bool| {
+            let mut s = std::net::TcpStream::connect(running.addr()).unwrap();
+            let b = body(stream);
+            write!(
+                s,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            )
+            .unwrap();
+            s
+        };
+        let wait = |what: &str, until: &dyn Fn() -> bool, limit: Duration| {
+            let t0 = Instant::now();
+            while !until() {
+                assert!(t0.elapsed() < limit, "{what}: not within {limit:?} ({:?})", api.requests());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let tokens = || api.activity.tokens_total();
+        for stream in [true, false] {
+            let base = tokens();
+            let mut s = send(stream);
+            if stream {
+                // The stream started (its head went out): the client then reads nothing more.
+                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                let mut head = [0u8; 12];
+                s.read_exact(&mut head).unwrap();
+                assert_eq!(&head, b"HTTP/1.1 200");
+            }
+            wait("tokens", &|| tokens() >= base + 10, Duration::from_secs(60));
+            drop(s);
+            let left = tokens();
+            wait("the request ends", &|| api.requests().is_empty(), Duration::from_secs(15));
+            let after = tokens() - left;
+            assert!(after < 100, "stream {stream}: {after} tokens after the client left");
+        }
+        // One request runs, the next waits for the model and leaves: it is gone at once.
+        let first = send(false);
+        wait("tokens", &|| api.requests().len() == 1 && tokens() > 0, Duration::from_secs(60));
+        let second = send(false);
+        wait("the second request", &|| api.requests().len() == 2, Duration::from_secs(60));
+        drop(second);
+        wait("the second request ends", &|| api.requests().len() == 1, Duration::from_secs(5));
+        drop(first);
+        wait("the first request ends", &|| api.requests().is_empty(), Duration::from_secs(15));
+        *watch::lock(&api.hang) = None;
+        running.stop().unwrap();
+        drop(api);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
