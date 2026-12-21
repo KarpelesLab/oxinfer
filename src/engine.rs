@@ -6015,9 +6015,6 @@ impl PendingTurn {
         };
         let log = sampler.set_guide(filter, config.logprobs);
         let guided = sampler.guided();
-        let call_id = Some(fmt.tool_call_marker())
-            .filter(|m| !m.is_empty())
-            .and_then(|m| tok.token_to_id(m));
 
         // A chat reply starts where its generation prompt ends. A raw continuation starts
         // where its prompt does (in a message's header or not, for the formats that have
@@ -6042,7 +6039,7 @@ impl PendingTurn {
             let delimiter = stream.on_token(id);
             let d = stream.delta(tok, out, false);
             let th = stream.thinking();
-            called |= Some(id) == call_id || stream.called();
+            called |= stream.called();
             if th {
                 thinking.push_str(&d);
             } else {
@@ -6568,9 +6565,14 @@ impl PendingTurn {
         let mut logprobs = std::mem::take(&mut *log.lock().unwrap_or_else(|p| p.into_inner()));
         if !logprobs.is_empty() {
             let (mut ts, mut called) = (new_stream(), false);
-            for (e, &t) in logprobs.iter_mut().zip(&d.tokens) {
+            // (Marks in plain text are read in the decoded text, as the stream read them.)
+            let marks = fmt.text_marks().is_some();
+            for (k, (e, &t)) in logprobs.iter_mut().zip(&d.tokens).enumerate() {
                 let delimiter = ts.on_token(t);
-                called |= Some(t) == call_id || ts.called();
+                if marks {
+                    ts.delta(tok, &d.tokens[..=k], false);
+                }
+                called |= ts.called();
                 e.content = !(delimiter || (ts.thinking() && !is_raw) || called || ts.markup() || stop.contains(&t));
             }
         }
@@ -6583,7 +6585,8 @@ impl PendingTurn {
         let tool_calls = if config.tools.is_empty() || cut_call {
             Vec::new()
         } else {
-            let raw = tok.decode(&d.tokens, false).map_err(|e| anyhow!("decode: {e}"))?;
+            // (Not from the reasoning: a call written there is reasoning.)
+            let raw = new_stream().without_reasoning(tok, &d.tokens).map_err(|e| anyhow!("decode: {e}"))?;
             fmt.parse_tool_calls_for(&raw, &config.tools)
         };
         e.unfed = d.unfed;
@@ -9700,6 +9703,88 @@ mod tests {
                 let r = e.chat(&[Message::user("Hi")], &mut quiet).unwrap();
                 assert_eq!((r.text.as_str(), r.thinking.as_str()), ("ac", "b"), "{name}");
                 assert_eq!(r.logprobs.iter().filter(|l| l.content).count(), 2, "{name}");
+            }
+            drop(e);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A tool call the model writes inside its reasoning is reasoning: it is streamed as
+    /// thinking, the reply goes on after it, and no call is read from it (vLLM and llama.cpp
+    /// read calls only from the text after the reasoning). A call after the reasoning is still
+    /// one. Every family with a tiny model whose format has both, each way it marks reasoning:
+    /// single tokens (Qwen 3, Nemotron Cascade 3, Mistral, DeepSeek V4 whose calls open with a
+    /// lead, Inkling's messages).
+    #[test]
+    fn tool_calls_in_reasoning_are_reasoning() {
+        let tool: ToolSpec = serde_json::from_value(serde_json::json!({
+            "name": "get_time",
+            "description": "Current time",
+            "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]},
+        }))
+        .unwrap();
+        let call = |tz: &str| {
+            let mut args = serde_json::Map::new();
+            args.insert("tz".into(), tz.into());
+            ToolCall::new("get_time", args)
+        };
+        // (The tiny models of Kimi K3 and Ripple have no tag tokens and spell their marks as
+        // special tokens: `generate`'s tests read their tags and marks.)
+        for name in ["qwen3", "nemotron-cascade3", "mistral", "deepseek4", "inkling"] {
+            let dir = crate::testdir::path(&format!("calls-in-reasoning-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            match name {
+                "deepseek4" => drop(crate::deepseek4::tiny::write_chat(&dir, false, serde_json::json!({})).unwrap()),
+                "inkling" => crate::inkling::tiny::write_tiny(&dir, 3).unwrap(),
+                _ => write_reuse_model(name, &dir),
+            }
+            let mut o = cpu_options();
+            o.set("lookup", "0").unwrap();
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            let fmt = e.chat_format();
+            e.config_mut().tools = vec![tool.clone()];
+            e.config_mut().think = true;
+            // What opens (when the reply does not start inside it) and closes the reasoning.
+            let (open, close) = if name == "inkling" {
+                (
+                    "<|message_model|><|content_thinking|>".into(),
+                    "<|end_message|><|message_model|><|content_text|>".into(),
+                )
+            } else {
+                let (o, c) = fmt.think_tokens();
+                (o.to_string(), c.to_string())
+            };
+            let open = if fmt.starts_in_thinking(true) { String::new() } else { open };
+            // (Inkling's call is a message, which would end the reasoning's: its content kind.)
+            let in_reasoning = match name {
+                "inkling" => r#"<|content_invoke_tool_json|>{"name":"get_time","args":{"tz":"Mars"}}"#.to_string(),
+                _ => fmt.assistant_text("", &[call("Mars")]),
+            };
+            let after = fmt.assistant_text("", &[call("UTC")]);
+            for real in [false, true] {
+                let tail = if real { after.as_str() } else { "" };
+                let written = format!("{open}Maybe {in_reasoning} no{close}Sure.{tail}");
+                let forced = e.tokenizer().encode(written.as_str(), false).unwrap().get_ids().to_vec();
+                e.reset();
+                e.config_mut().max_tokens = forced.len();
+                e.set_token_hook(Some(Box::new(Forced(forced))));
+                let (mut streamed_thinking, mut streamed) = (String::new(), String::new());
+                let r = e
+                    .chat(&[Message::user("Time?")], &mut |d: &Delta| {
+                        if d.thinking { &mut streamed_thinking } else { &mut streamed }.push_str(d.text);
+                        Flow::Continue
+                    })
+                    .unwrap();
+                let tag = format!("{name}, real call {real}: {written:?}");
+                assert!(r.thinking.trim_end().ends_with("no"), "{tag}: thinking {:?}", r.thinking);
+                assert!(r.text.contains("Sure."), "{tag}: text {:?}", r.text);
+                assert_eq!(
+                    (streamed_thinking.as_str(), streamed.as_str()),
+                    (r.thinking.as_str(), r.text.as_str()),
+                    "{tag}"
+                );
+                let want = if real { vec![call("UTC")] } else { Vec::new() };
+                assert_eq!(r.tool_calls, want, "{tag}");
             }
             drop(e);
             std::fs::remove_dir_all(&dir).ok();

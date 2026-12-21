@@ -1152,7 +1152,11 @@ pub struct TextStream {
     soc: u32,
     eoc: u32,
     call: Option<u32>,
+    /// The call token came outside a thinking block.
+    call_seen: bool,
     thinking: bool,
+    /// Whether the reply starts inside a thinking block.
+    think0: bool,
     tags: Option<Tags>,
     /// The token that opens a message header and those that end it ([`ChatFormat::message_header`]).
     header: Option<(u32, Vec<u32>)>,
@@ -1322,7 +1326,9 @@ impl TextStream {
             soc,
             eoc,
             call: id(fmt.tool_call_marker()),
+            call_seen: false,
             thinking: fmt.starts_in_thinking(think),
+            think0: fmt.starts_in_thinking(think),
             tags,
             header: fmt
                 .message_header()
@@ -1383,10 +1389,11 @@ impl TextStream {
         self.recips.as_ref().is_some_and(|r| r.markup)
     }
 
-    /// Whether the reply has opened its tool calls (formats with tags; the others open them
-    /// with one token, [`ChatFormat::tool_call_marker`]).
+    /// Whether the reply has opened its tool calls (outside a thinking block: a call the model
+    /// writes in its reasoning is reasoning, as vLLM and llama.cpp read it).
     pub fn called(&self) -> bool {
-        self.tags.as_ref().is_some_and(|t| t.called)
+        self.call_seen
+            || self.tags.as_ref().is_some_and(|t| t.called)
             || self.marks.as_ref().is_some_and(|m| m.called)
             || self.lead.is_some_and(|l| l.2)
             || self.recips.as_ref().is_some_and(|r| r.called)
@@ -1419,7 +1426,7 @@ impl TextStream {
                         self.thinking = opens;
                         return true;
                     }
-                    t.called |= opens && name == t.calls;
+                    t.called |= opens && name == t.calls && !self.thinking;
                 }
             } else if let Some((_, name)) = &mut t.tag {
                 name.push(id);
@@ -1446,8 +1453,9 @@ impl TextStream {
             return self.thinking != was;
         }
         if let Some((token, _, called)) = &mut self.lead {
-            *called |= id == *token;
+            *called |= id == *token && !self.thinking;
         }
+        self.call_seen |= Some(id) == self.call && !self.thinking;
         if id == self.soc {
             self.thinking = true;
         } else if id == self.eoc {
@@ -1465,7 +1473,9 @@ impl TextStream {
             return self.delta_marks(tok, out, final_);
         }
         // Thinking delimiters are rendered as dimming, never as text (some tokenizers keep them).
-        let visible = match self.call.and_then(|c| out.iter().position(|&t| t == c)) {
+        // Nothing is shown from the call token on (outside a thinking block: in one it is
+        // reasoning).
+        let visible = match self.call.and_then(|c| self.outside_thinking(out, c)) {
             Some(i) => &out[..i],
             None => out,
         };
@@ -1473,7 +1483,7 @@ impl TextStream {
         // token on, nor the text that leads to it.
         let led = self
             .lead
-            .and_then(|(token, before, _)| Some((visible.iter().position(|&t| t == token)?, before)));
+            .and_then(|(token, before, _)| Some((self.outside_thinking(visible, token)?, before)));
         let visible = match led {
             Some((i, _)) => &visible[..i],
             None => visible,
@@ -1500,11 +1510,15 @@ impl TextStream {
             // Tags are not text, and nothing is shown from the tag that opens the tool calls.
             (None, Some(t)) => {
                 let (mut shown, mut tag): (Vec<u32>, Option<(bool, Vec<u32>)>) = (Vec::new(), None);
+                let mut thinking = self.think0;
                 for &id in visible {
                     if id == t.open || id == t.close {
                         tag = Some((id == t.open, Vec::new()));
                     } else if id == t.sep && tag.is_some() {
-                        if tag.take().is_some_and(|(opens, name)| opens && name == t.calls) {
+                        let (opens, name) = tag.take().unwrap_or_default();
+                        if name == t.think {
+                            thinking = opens;
+                        } else if opens && name == t.calls && !thinking {
                             break;
                         }
                     } else if let Some((_, name)) = &mut tag {
@@ -1571,6 +1585,67 @@ impl TextStream {
             }
         }
         String::new()
+    }
+
+    /// The position of the first `token` in `out` that is outside a thinking block (formats
+    /// whose blocks open and close with single tokens).
+    fn outside_thinking(&self, out: &[u32], token: u32) -> Option<usize> {
+        let mut thinking = self.think0;
+        out.iter().position(|&t| {
+            if t == self.soc {
+                thinking = true;
+            } else if t == self.eoc {
+                thinking = false;
+            }
+            t == token && !thinking
+        })
+    }
+
+    /// The reply `out` (all its tokens, of a stream that has seen none) decoded with its
+    /// special tokens, without its reasoning: what its tool calls are read from. A call the
+    /// model writes inside its reasoning is reasoning (vLLM and llama.cpp read calls from the
+    /// text after the reasoning only). A reply of addressed messages is all of it: what a
+    /// message is, its header says.
+    pub fn without_reasoning(mut self, tok: &Tokenizer, out: &[u32]) -> anyhow::Result<String> {
+        if let Some(m) = &self.marks {
+            // Marks in plain text: what is between them goes, up to the calls, after which
+            // nothing is looked for (as [`TextStream::delta`] reads them).
+            let raw = tok.decode(out, false)?;
+            let (mut rest, mut kept, mut thinking) = (raw.as_str(), String::new(), self.thinking);
+            loop {
+                let at = |mark: &str| rest.find(mark).filter(|_| !mark.is_empty());
+                if thinking {
+                    let Some(i) = at(m.m.think_close) else { break };
+                    rest = &rest[i + m.m.think_close.len()..];
+                    thinking = false;
+                    continue;
+                }
+                match (at(m.m.think_open), at(m.m.call)) {
+                    (Some(t), c) if c.is_none_or(|c| t < c) => {
+                        kept.push_str(&rest[..t]);
+                        rest = &rest[t + m.m.think_open.len()..];
+                        thinking = true;
+                    }
+                    _ => {
+                        kept.push_str(rest);
+                        break;
+                    }
+                }
+            }
+            return Ok(kept);
+        }
+        if self.recips.is_some() {
+            return tok.decode(out, false);
+        }
+        let mut kept = Vec::with_capacity(out.len());
+        for &id in out {
+            let was = self.thinking;
+            self.on_token(id);
+            if !was && !self.thinking {
+                kept.push(id);
+            }
+        }
+        tok.decode(&kept, false)
     }
 
     /// [`TextStream::delta`] for marks in plain text: the marks are not shown, nor the line break
@@ -1715,6 +1790,86 @@ mod tests {
             }
             text.push_str(&ts.delta(&tok, &ids, true));
             assert_eq!(text, tok.decode(&ids, false).unwrap());
+        }
+    }
+
+    /// Kimi K3's tags: a `tools` block the model opens inside its `think` block is reasoning,
+    /// streamed as such, and no call is read from it; one after the reasoning is a call.
+    #[test]
+    fn kimi_calls_in_reasoning_are_reasoning() {
+        use crate::tools::kimi::{self, close, open};
+        let chars = crate::kimi::byte_chars();
+        let normal: Vec<(String, u32)> = chars.iter().enumerate().map(|(b, c)| (c.to_string(), b as u32)).collect();
+        let added: Vec<(String, u32, bool)> = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.to_string(), 300 + i as u32, i == 3))
+            .collect();
+        let tok = crate::tokenizer::from_value(&crate::kimi::bpe_json(&normal, &added)).unwrap();
+        let call = |tz: &str| {
+            let mut args = serde_json::Map::new();
+            args.insert("tz".into(), tz.into());
+            crate::tools::ToolCall::new("get_time", args)
+        };
+        for real in [false, true] {
+            let tail = if real { kimi::calls(&[call("UTC")]) } else { String::new() };
+            let reply = format!(
+                "hm{} no{}{}Yes.{}{tail}",
+                kimi::calls(&[call("Mars")]),
+                close("think"),
+                open("response", &[]),
+                close("response"),
+            );
+            let ids = tok.encode(reply.as_str(), false).unwrap().get_ids().to_vec();
+            let mut stream = TextStream::new(&crate::chat::KimiChat, true, &tok);
+            let (mut thinking, mut text) = (String::new(), String::new());
+            for n in 1..=ids.len() {
+                stream.on_token(ids[n - 1]);
+                let d = stream.delta(&tok, &ids[..n], n == ids.len());
+                if stream.thinking() { &mut thinking } else { &mut text }.push_str(&d);
+                if stream.thinking() {
+                    assert!(!stream.called(), "{real}: called at {n}");
+                }
+            }
+            assert!(thinking.starts_with("hm") && thinking.ends_with(" no"), "{real}: {thinking:?}");
+            assert_eq!((text.as_str(), stream.called()), ("Yes.", real));
+            let raw = TextStream::new(&crate::chat::KimiChat, true, &tok)
+                .without_reasoning(&tok, &ids)
+                .unwrap();
+            let want = if real { vec![call("UTC")] } else { Vec::new() };
+            assert_eq!(kimi::parse_calls(&raw), want, "{real}: {raw:?}");
+        }
+    }
+
+    /// Ripple's marks in plain text: a call the model writes inside its reasoning is
+    /// reasoning, and no call is read from it; one after the reasoning is a call.
+    #[test]
+    fn ripple_calls_in_reasoning_are_reasoning() {
+        use crate::chat::ChatFormat;
+        // One token per byte.
+        let chars = crate::kimi::byte_chars();
+        let normal: Vec<(String, u32)> = chars.iter().enumerate().map(|(b, c)| (c.to_string(), b as u32)).collect();
+        let tok = crate::tokenizer::from_value(&crate::kimi::bpe_json(&normal, &[])).unwrap();
+        let fmt = crate::chat::RippleChat;
+        let call = |tz: &str| {
+            let mut args = serde_json::Map::new();
+            args.insert("tz".into(), tz.into());
+            crate::tools::ToolCall::new("get_time", args)
+        };
+        for real in [false, true] {
+            let tail = if real {
+                fmt.assistant_text("", &[call("UTC")])
+            } else {
+                String::new()
+            };
+            let reply = format!(
+                "<think>\nMaybe {} no\n</think>\nSure.{tail}",
+                fmt.assistant_text("", &[call("Mars")])
+            );
+            let ids = tok.encode(reply.as_str(), false).unwrap().get_ids().to_vec();
+            let raw = TextStream::new(&fmt, true, &tok).without_reasoning(&tok, &ids).unwrap();
+            let want = if real { vec![call("UTC")] } else { Vec::new() };
+            assert_eq!(fmt.parse_tool_calls(&raw), want, "{real}: {raw:?}");
         }
     }
 
