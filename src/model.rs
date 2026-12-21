@@ -3620,7 +3620,12 @@ fn attention_kv<T: crate::kernels::KvElem>(
     #[cfg(target_arch = "aarch64")]
     if T::F32 && par && group == rep && t >= PREFILL_ATTN_MIN && crate::kernels::attn_neon() && !crate::kernels::attn_unblocked() {
         debug_assert!((0..t).all(|ti| hi_of(ti) <= cache.len));
-        return attention_blocked(q, cache, nh, t, &lo_of, &hi_of, out);
+        return attention_blocked(q, kv, nh, t, &lo_of, &hi_of, out);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if par && group == rep && t >= PREFILL_ATTN_MIN && crate::kernels::simd::avx2() && !crate::kernels::attn_unblocked() {
+        debug_assert!((0..t).all(|ti| hi_of(ti) <= cache.len));
+        return attention_blocked(q, kv, nh, t, &lo_of, &hi_of, out);
     }
     let groups_per_kv = rep / group;
     let ntasks = t * n_kv * groups_per_kv;
@@ -3763,8 +3768,21 @@ pub(crate) fn prefill_attention_gemm(t: usize) -> bool {
 }
 
 /// Queries per task of [`attention_blocked`] (tokens of one KV head's group).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const ATTN_BLOCK_TOKENS: usize = 8;
+
+/// Most query rows (tokens times query heads per KV head) of a block of [`attention_blocked`]
+/// that score through key tiles (x86-64); larger groups keep the per-row scores.
+#[cfg(target_arch = "x86_64")]
+const TILE_ROWS: usize = 64;
+
+/// Whether [`attention_blocked`] scores through key tiles on x86-64 with AVX-512
+/// (`OXINFER_ATTN_TILES=0`: per row with `kernels::dots`, to compare; the same bits).
+#[cfg(target_arch = "x86_64")]
+fn attn_tiles() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OXINFER_ATTN_TILES").map_or(true, |v| v != "0"))
+}
 
 /// The per-(token, KV head) loop of [`attention_ext`] for a prompt chunk, with the same bits:
 /// a task takes the query heads of one KV head for [`ATTN_BLOCK_TOKENS`] tokens and passes the
@@ -3772,10 +3790,10 @@ const ATTN_BLOCK_TOKENS: usize = 8;
 /// token streaming all the keys and values it sees from memory (megabytes per layer at a few
 /// thousand tokens of context). Each score is the same dot product and each output the same
 /// sum in key order.
-#[cfg(target_arch = "aarch64")]
-fn attention_blocked(
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn attention_blocked<T: crate::kernels::KvElem>(
     q: &[f32],
-    cache: &LayerCache,
+    cache: KvView<'_, T>,
     nh: usize,
     t: usize,
     lo_of: &(dyn Fn(usize) -> usize + Sync),
@@ -3786,6 +3804,9 @@ fn attention_blocked(
         // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
         #[allow(clippy::missing_const_for_thread_local)]
         static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        // A tile of transposed keys (x86-64).
+        #[allow(clippy::missing_const_for_thread_local, dead_code)]
+        static KT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let (hd, n_kv) = (cache.hd, cache.n_kv);
     let rep = nh / n_kv;
@@ -3795,6 +3816,10 @@ fn attention_blocked(
     let kc = (8192 / hd.max(1)).max(16);
     let nblocks = t.div_ceil(tb);
     let op = SendPtr(out.as_mut_ptr());
+    // x86-64 with AVX-512: each tile of 16 keys transposed once, then scored against every
+    // query row of the block that sees one of them (`attn::score_tile16`, `dot`'s bits).
+    #[cfg(target_arch = "x86_64")]
+    let tiles = crate::kernels::simd::avx512() && hd.is_multiple_of(8) && rep * tb <= TILE_ROWS && attn_tiles();
     crate::pool::run(nblocks * n_kv, &|task| {
         let (blk, kvh) = (task / n_kv, task % n_kv);
         let (t0, t1) = (blk * tb, ((blk + 1) * tb).min(t));
@@ -3808,7 +3833,41 @@ fn attention_blocked(
                 sc.resize(need, 0.0);
             }
             // Scores: every query of the block against one chunk of keys at a time.
-            let mut c0 = blo;
+            #[cfg(target_arch = "x86_64")]
+            if tiles {
+                use crate::attn::TILE_KEYS;
+                KT.with(|kt| {
+                    let mut kt = kt.borrow_mut();
+                    kt.resize(TILE_KEYS * hd, 0.0);
+                    let (mut qs, mut os) = ([std::ptr::null(); TILE_ROWS], [std::ptr::null_mut(); TILE_ROWS]);
+                    let scp = sc.as_mut_ptr();
+                    let mut j = blo;
+                    while j < bhi {
+                        let nk = (bhi - j).min(TILE_KEYS);
+                        // SAFETY: AVX-512 was detected; the keys `j..j + nk` are in the cache.
+                        unsafe { crate::attn::transpose_keys16(&|k| cache.k_at(j + k, kvh), nk, hd, kt.as_mut_ptr()) };
+                        // The rows of the tokens that see a key of the tile (the others' scores
+                        // there are never read).
+                        let mut n = 0;
+                        for ti in (t0..t1).filter(|&ti| lo_of(ti) < j + nk && hi_of(ti) > j) {
+                            for h in 0..rep {
+                                qs[n] = q[(ti * nh + kvh * rep + h) * hd..].as_ptr();
+                                // SAFETY: the row's `nk` scores from `j` are inside its `width`.
+                                os[n] = unsafe { scp.add(((ti - t0) * rep + h) * width + j - blo) };
+                                n += 1;
+                            }
+                        }
+                        // SAFETY: as above; the query rows are `hd` long.
+                        unsafe { crate::attn::score_tile16(&qs[..n], hd, kt.as_ptr(), nk, &os[..n]) };
+                        j += nk;
+                    }
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            let scored = tiles;
+            #[cfg(not(target_arch = "x86_64"))]
+            let scored = false;
+            let mut c0 = if scored { bhi } else { blo };
             while c0 < bhi {
                 let c1 = (c0 + kc).min(bhi);
                 for ti in t0..t1 {
@@ -4184,6 +4243,92 @@ mod tests {
                 assert!((a - b).abs() <= 1e-5, "start {start} t {t} window {window:?} [{i}]: {a} vs {b}");
             }
         }
+    }
+
+    /// A prompt chunk's attention (the blocked loop where it runs) gives every token the bits
+    /// of its own one-token attention: f32 and half caches, grouped and plain heads, windows,
+    /// chunks after earlier positions, and image spans that see later keys (`ext`).
+    #[test]
+    fn prompt_chunk_attention_has_one_token_bits() {
+        crate::pool::init(4);
+        let mut seed = 41u64;
+        let mut r = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) % 2001) as f32 / 1000.0 - 1.0
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (nh, n_kv, hd, start, t, window, ext, half) in [
+            (8usize, 2usize, 64usize, 0usize, 40usize, None, false, false),
+            (8, 2, 128, 13, 300, None, false, true),
+            (4, 4, 128, 5, 97, Some(64usize), false, false),
+            (6, 2, 72, 200, 33, Some(50), false, true),
+            (16, 2, 256, 3, 70, None, true, false),
+            (4, 1, 20, 0, 129, Some(17), true, true),
+        ] {
+            let mut cache = LayerCache::new_with(n_kv, hd, half);
+            let n = start + t;
+            let k: Vec<f32> = (0..n * n_kv * hd).map(|_| r()).collect();
+            let v: Vec<f32> = (0..n * n_kv * hd).map(|_| r()).collect();
+            cache.push(&k, &v, n);
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| 0.3 * r()).collect();
+            // Tokens 10..30 an image that sees itself whole.
+            let e: Vec<usize> = (0..t).map(|i| if (10..30).contains(&i) { start + 30 } else { 0 }).collect();
+            let ext = ext.then_some(&e[..]);
+            let w = nh * hd;
+            let mut got = vec![f32::NAN; t * w];
+            attention_ext(&q, &cache, nh, t, start, window, true, ext, &mut got);
+            for ti in 0..t {
+                let mut want = vec![f32::NAN; w];
+                let e1 = ext.map(|e| &e[ti..ti + 1]);
+                attention_ext(&q[ti * w..(ti + 1) * w], &cache, nh, 1, start + ti, window, true, e1, &mut want);
+                assert_eq!(
+                    bits(&got[ti * w..(ti + 1) * w]),
+                    bits(&want),
+                    "{nh} heads on {n_kv} of {hd}, token {ti} of {t} after {start}, window {window:?}, half {half}"
+                );
+            }
+        }
+    }
+
+    /// `cargo test --release --lib model::tests::prompt_attention_bench -- --ignored --nocapture`
+    /// (ATTN_START, ATTN_T, ATTN_KV, ATTN_REP, ATTN_HD, ATTN_HALF=1, ATTN_THREADS): a prompt
+    /// chunk's attention after `ATTN_START` positions, the median of 15 runs (`OXINFER_ATTN_UNBLOCKED=1`
+    /// for the loop of a task per token and KV head).
+    #[test]
+    #[ignore]
+    fn prompt_attention_bench() {
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (start, t, n_kv, rep, hd) = (
+            env("ATTN_START", 4096),
+            env("ATTN_T", 256),
+            env("ATTN_KV", 8),
+            env("ATTN_REP", 4),
+            env("ATTN_HD", 128),
+        );
+        crate::pool::init(env("ATTN_THREADS", 8));
+        let nh = n_kv * rep;
+        let n = start + t;
+        let mut cache = LayerCache::new_with(n_kv, hd, env("ATTN_HALF", 0) == 1);
+        let k: Vec<f32> = (0..n * n_kv * hd).map(|i| ((i * 7919) % 1000) as f32 * 1e-3 - 0.5).collect();
+        let v: Vec<f32> = (0..n * n_kv * hd).map(|i| ((i * 104729) % 1000) as f32 * 1e-3 - 0.5).collect();
+        cache.push(&k, &v, n);
+        let q: Vec<f32> = (0..t * nh * hd).map(|i| ((i * 31) % 100) as f32 * 1e-3 - 0.05).collect();
+        let mut out = vec![0f32; t * nh * hd];
+        let mut ts = Vec::new();
+        for _ in 0..15 {
+            let t0 = std::time::Instant::now();
+            attention_ext(&q, &cache, nh, t, start, None, true, None, &mut out);
+            ts.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ts.sort_by(f64::total_cmp);
+        let flops = 4.0 * (t * nh * hd) as f64 * (start as f64 + t as f64 / 2.0);
+        println!(
+            "start {start} t {t} kv {n_kv} rep {rep} hd {hd}: median {:.2} ms ({:.0} GFLOP/s), best {:.2}; checksum {}",
+            ts[7],
+            flops / ts[7] / 1e6,
+            ts[0],
+            out.iter().map(|x| x.to_bits() as u64).sum::<u64>()
+        );
     }
 
     /// A batched decode step's attention gives each sequence the bits of its own one-token

@@ -216,6 +216,94 @@ pub(crate) fn score_rows<'k, T: KvElem>(
     }
 }
 
+/// Keys of one tile of [`score_tile16`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) const TILE_KEYS: usize = 16;
+
+/// The `nk` (up to 16) key rows `key(0..nk)` of `hd` values (a multiple of 8) transposed for
+/// [`score_tile16`]: `kt[e * 16 + k]` is element `e` of key `k`, widened (exactly), and zero for
+/// the keys past `nk`.
+///
+/// # Safety
+/// The CPU has AVX-512F (and so AVX2 and F16C); every key row is `hd` long and `kt` holds
+/// `16 * hd` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,f16c")]
+pub(crate) unsafe fn transpose_keys16<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k [T], nk: usize, hd: usize, kt: *mut f32) {
+    use std::arch::x86_64::*;
+    debug_assert!(nk <= TILE_KEYS && hd.is_multiple_of(8));
+    // SAFETY: per the contract; rows past `nk` are zeros.
+    unsafe {
+        let z = _mm256_setzero_ps();
+        let rows: [*const T; TILE_KEYS] = std::array::from_fn(|k| if k < nk { key(k).as_ptr() } else { std::ptr::null() });
+        for e0 in (0..hd).step_by(8) {
+            // 8 elements of every key, then a 16 x 8 -> 8 x 16 transposition through memory.
+            let mut blk = [[0f32; 8]; TILE_KEYS];
+            for (k, b) in blk.iter_mut().enumerate() {
+                let v = if k < nk { T::ld8(rows[k].add(e0)) } else { z };
+                _mm256_storeu_ps(b.as_mut_ptr(), v);
+            }
+            for i in 0..8 {
+                let col: [f32; TILE_KEYS] = std::array::from_fn(|k| blk[k][i]);
+                _mm512_storeu_ps(kt.add((e0 + i) * TILE_KEYS), _mm512_loadu_ps(col.as_ptr()));
+            }
+        }
+    }
+}
+
+/// `out[r][k] = dot(q[r], key k)` for the `nk` keys of a tile transposed by
+/// [`transpose_keys16`], every row of `q` (`hd` values each), bit for bit [`dot`]: lane `j` of
+/// `dot`'s eight partial sums is a register of the 16 keys' (a multiply then an add for every
+/// element `8 i + j`, in order of `i`), and the eight are added in lane order. Three rows at a
+/// time share each load of the tile.
+///
+/// # Safety
+/// The CPU has AVX-512F; `kt` is a tile of `hd` (a multiple of 8) elements, every `q[r]` covers
+/// `hd` values and every `out[r]` `nk` scores.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,f16c")]
+pub(crate) unsafe fn score_tile16(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
+    use std::arch::x86_64::*;
+    debug_assert!(q.len() == out.len() && hd.is_multiple_of(8) && nk <= TILE_KEYS);
+    #[inline(always)]
+    unsafe fn rows<const R: usize>(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
+        // SAFETY: per [`score_tile16`]'s contract.
+        unsafe {
+            let mut acc = [[_mm512_setzero_ps(); 8]; R];
+            for i in 0..hd / 8 {
+                for j in 0..8 {
+                    let e = 8 * i + j;
+                    let kv = _mm512_loadu_ps(kt.add(e * TILE_KEYS));
+                    for r in 0..R {
+                        acc[r][j] = _mm512_add_ps(acc[r][j], _mm512_mul_ps(_mm512_set1_ps(*q[r].add(e)), kv));
+                    }
+                }
+            }
+            let mask: __mmask16 = if nk >= TILE_KEYS { 0xFFFF } else { (1u16 << nk) - 1 };
+            for r in 0..R {
+                let mut s = acc[r][0];
+                for a in &acc[r][1..] {
+                    s = _mm512_add_ps(s, *a);
+                }
+                _mm512_mask_storeu_ps(out[r], mask, s);
+            }
+        }
+    }
+    let mut r = 0;
+    // SAFETY: per the contract.
+    unsafe {
+        while r + 3 <= q.len() {
+            rows::<3>(&q[r..], hd, kt, nk, &out[r..]);
+            r += 3;
+        }
+        match q.len() - r {
+            2 => rows::<2>(&q[r..], hd, kt, nk, &out[r..]),
+            1 => rows::<1>(&q[r..], hd, kt, nk, &out[r..]),
+            _ => {}
+        }
+    }
+}
+
 /// The whole groups of 16 keys of [`score_rows`] with AVX-512, in the same bits; returns the
 /// keys done (the rest is the caller's). Two keys share a register (8 lanes each, every lane the
 /// multiply then add of [`dot`] in the same order), two heads at a time; the 8 lane sums of 16
@@ -1032,6 +1120,52 @@ mod tests {
             }
         }
         let mut seed = 33;
+        case::<f32>(|x| x, &mut seed);
+        case::<half::f16>(half::f16::from_f32, &mut seed);
+    }
+
+    /// The transposed-tile scores (`score_tile16`) against `dot`, f32 and half keys, bit for
+    /// bit: row counts that leave every remainder of three, whole and partial tiles.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tile_scores_match_dot_bitwise() {
+        if !crate::kernels::simd::avx512() {
+            eprintln!("skipped: no AVX-512");
+            return;
+        }
+        fn case<T: KvElem>(cv: fn(f32) -> T, seed: &mut u64) {
+            for &hd in &[8usize, 64, 72, 128, 256] {
+                for rows in [1usize, 2, 3, 4, 5, 32] {
+                    for nk in [1usize, 7, 15, 16] {
+                        let keys: Vec<Vec<T>> = (0..nk).map(|_| (0..hd).map(|_| cv(lcg(seed))).collect()).collect();
+                        let q: Vec<Vec<f32>> = (0..rows).map(|_| (0..hd).map(|_| lcg(seed)).collect()).collect();
+                        let mut kt = vec![f32::NAN; TILE_KEYS * hd];
+                        let mut out = vec![vec![f32::NAN; TILE_KEYS]; rows];
+                        let qp: Vec<*const f32> = q.iter().map(|v| v.as_ptr()).collect();
+                        let op: Vec<*mut f32> = out.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                        unsafe {
+                            transpose_keys16(&|k| &keys[k][..], nk, hd, kt.as_mut_ptr());
+                            score_tile16(&qp, hd, kt.as_ptr(), nk, &op);
+                        }
+                        for r in 0..rows {
+                            for k in 0..TILE_KEYS {
+                                if k >= nk {
+                                    assert!(out[r][k].is_nan(), "hd {hd} rows {rows} nk {nk}: wrote past the keys");
+                                    continue;
+                                }
+                                let kf: Vec<f32> = keys[k].iter().map(|x| x.f32()).collect();
+                                assert_eq!(
+                                    out[r][k].to_bits(),
+                                    dot(&q[r], &kf).to_bits(),
+                                    "hd {hd} rows {rows} nk {nk} [{r}][{k}]"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut seed = 77;
         case::<f32>(|x| x, &mut seed);
         case::<half::f16>(half::f16::from_f32, &mut seed);
     }

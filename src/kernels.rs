@@ -1767,7 +1767,7 @@ pub fn kernels_summary() -> String {
 
 /// For measurements: `OXINFER_ATTN_UNBLOCKED=1` runs a prompt chunk's attention loop one
 /// (token, KV head) at a time instead of `model::attention_blocked` (the same bits).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn attn_unblocked() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("OXINFER_ATTN_UNBLOCKED").is_some())
@@ -4273,7 +4273,7 @@ pub fn weighted_values<T: KvElem>(w: &[f32], values: &[T], stride: usize, hd: us
     #[cfg(target_arch = "x86_64")]
     if simd::avx2() {
         // SAFETY: AVX2 was detected; the lengths were checked above.
-        done = unsafe { simd::weighted_values(w.as_ptr(), rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr()) };
+        done = unsafe { simd::weighted_values(w.as_ptr(), n, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), false) };
     }
     #[cfg(target_arch = "aarch64")]
     if T::F32 && attn_neon() {
@@ -4319,6 +4319,11 @@ pub fn weighted_values_add<T: KvElem>(w: &[f32], ws: usize, n: usize, values: &[
     assert!(values.len() >= (n - 1) * stride + hd, "values too short");
     #[allow(unused_mut)]
     let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if simd::avx2() {
+        // SAFETY: AVX2 was detected; the lengths were checked above.
+        done = unsafe { simd::weighted_values(w.as_ptr(), ws, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), true) };
+    }
     #[cfg(target_arch = "aarch64")]
     if T::F32 && attn_neon() {
         // SAFETY: T is f32; the lengths were checked above.

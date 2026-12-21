@@ -728,23 +728,27 @@ pub unsafe fn dots_avx2<T: crate::kernels::KvElem>(q: *const f32, hd: usize, key
     }
 }
 
-/// `out[r][c] = sum_j w[r][j] * values[j * stride + c]` for the first columns `c` of `hd`, from
-/// zero in order of `j`, a multiply then an add (the bits of an `axpy` per key into a zeroed
-/// row); returns the number of columns done (the rest is the caller's). The sums of up to four
+/// `out[r][c] = sum_j w[r * ws + j] * values[j * stride + c]` for the first columns `c` of `hd`,
+/// from zero (or, with `add`, from what `out` holds) in order of `j`, a multiply then an add (the
+/// bits of an `axpy` per key into the row); returns the number of columns done (the rest is the
+/// caller's). The sums of up to four
 /// rows over 64 columns stay in registers while the keys pass, so each value is loaded once for
 /// the rows that share it and nothing is stored per key.
 ///
 /// # Safety
-/// [`avx2`] is true; `w` holds `rows` rows of `n` weights (`rows * n`), `values` covers
+/// [`avx2`] is true; `w` holds `rows` rows of `n` weights `ws` apart, `values` covers
 /// `(n - 1) * stride + hd`, `out` is `rows * hd`.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn weighted_values<T: crate::kernels::KvElem>(
     w: *const f32,
+    ws: usize,
     rows: usize,
     n: usize,
     values: *const T,
     stride: usize,
     hd: usize,
     out: *mut f32,
+    add: bool,
 ) -> usize {
     let wide = avx512();
     let mut r = 0;
@@ -759,16 +763,16 @@ pub unsafe fn weighted_values<T: crate::kernels::KvElem>(
                 1
             };
             done = match g {
-                4 => weighted_avx512::<T, 4>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
-                2 => weighted_avx512::<T, 2>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
-                _ => weighted_avx512::<T, 1>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                4 => weighted_avx512::<T, 4>(w.add(r * ws), ws, n, values, stride, hd, out.add(r * hd), add),
+                2 => weighted_avx512::<T, 2>(w.add(r * ws), ws, n, values, stride, hd, out.add(r * hd), add),
+                _ => weighted_avx512::<T, 1>(w.add(r * ws), ws, n, values, stride, hd, out.add(r * hd), add),
             };
             g
         } else {
             let g = if rows - r >= 2 { 2 } else { 1 };
             done = match g {
-                2 => weighted_avx2::<T, 2>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
-                _ => weighted_avx2::<T, 1>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                2 => weighted_avx2::<T, 2>(w.add(r * ws), ws, n, values, stride, hd, out.add(r * hd), add),
+                _ => weighted_avx2::<T, 1>(w.add(r * ws), ws, n, values, stride, hd, out.add(r * hd), add),
             };
             g
         };
@@ -777,24 +781,32 @@ pub unsafe fn weighted_values<T: crate::kernels::KvElem>(
     done
 }
 
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx2,f16c")]
 unsafe fn weighted_avx512<T: crate::kernels::KvElem, const R: usize>(
     w: *const f32,
+    ws: usize,
     n: usize,
     values: *const T,
     stride: usize,
     hd: usize,
     out: *mut f32,
+    add: bool,
 ) -> usize {
     let z = _mm512_setzero_ps();
     let mut c = 0;
     while c + 64 <= hd {
         let mut acc = [[z; 4]; R];
+        if add {
+            for (r, a) in acc.iter_mut().enumerate() {
+                *a = std::array::from_fn(|q| _mm512_loadu_ps(out.add(r * hd + c + 16 * q)));
+            }
+        }
         for j in 0..n {
             let p = values.add(j * stride + c);
             let v = [T::ld16(p), T::ld16(p.add(16)), T::ld16(p.add(32)), T::ld16(p.add(48))];
             for r in 0..R {
-                let x = _mm512_set1_ps(*w.add(r * n + j));
+                let x = _mm512_set1_ps(*w.add(r * ws + j));
                 for q in 0..4 {
                     acc[r][q] = _mm512_add_ps(acc[r][q], _mm512_mul_ps(x, v[q]));
                 }
@@ -809,10 +821,13 @@ unsafe fn weighted_avx512<T: crate::kernels::KvElem, const R: usize>(
     }
     while c + 16 <= hd {
         let mut acc = [z; R];
+        if add {
+            acc = std::array::from_fn(|r| _mm512_loadu_ps(out.add(r * hd + c)));
+        }
         for j in 0..n {
             let v = T::ld16(values.add(j * stride + c));
             for r in 0..R {
-                acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(_mm512_set1_ps(*w.add(r * n + j)), v));
+                acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(_mm512_set1_ps(*w.add(r * ws + j)), v));
             }
         }
         for r in 0..R {
@@ -823,24 +838,32 @@ unsafe fn weighted_avx512<T: crate::kernels::KvElem, const R: usize>(
     c
 }
 
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,f16c")]
 unsafe fn weighted_avx2<T: crate::kernels::KvElem, const R: usize>(
     w: *const f32,
+    ws: usize,
     n: usize,
     values: *const T,
     stride: usize,
     hd: usize,
     out: *mut f32,
+    add: bool,
 ) -> usize {
     let z = _mm256_setzero_ps();
     let mut c = 0;
     while c + 32 <= hd {
         let mut acc = [[z; 4]; R];
+        if add {
+            for (r, a) in acc.iter_mut().enumerate() {
+                *a = std::array::from_fn(|q| _mm256_loadu_ps(out.add(r * hd + c + 8 * q)));
+            }
+        }
         for j in 0..n {
             let p = values.add(j * stride + c);
             let v = [T::ld8(p), T::ld8(p.add(8)), T::ld8(p.add(16)), T::ld8(p.add(24))];
             for r in 0..R {
-                let x = _mm256_set1_ps(*w.add(r * n + j));
+                let x = _mm256_set1_ps(*w.add(r * ws + j));
                 for q in 0..4 {
                     acc[r][q] = _mm256_add_ps(acc[r][q], _mm256_mul_ps(x, v[q]));
                 }
@@ -855,10 +878,13 @@ unsafe fn weighted_avx2<T: crate::kernels::KvElem, const R: usize>(
     }
     while c + 8 <= hd {
         let mut acc = [z; R];
+        if add {
+            acc = std::array::from_fn(|r| _mm256_loadu_ps(out.add(r * hd + c)));
+        }
         for j in 0..n {
             let v = T::ld8(values.add(j * stride + c));
             for r in 0..R {
-                acc[r] = _mm256_add_ps(acc[r], _mm256_mul_ps(_mm256_set1_ps(*w.add(r * n + j)), v));
+                acc[r] = _mm256_add_ps(acc[r], _mm256_mul_ps(_mm256_set1_ps(*w.add(r * ws + j)), v));
             }
         }
         for r in 0..R {
