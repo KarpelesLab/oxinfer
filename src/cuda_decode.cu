@@ -576,6 +576,23 @@ extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP
 extern "C" __global__ void dnorm_rt(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots) {
     dnorm_body(x + (size_t)blockIdx.y * xts, out + (size_t)blockIdx.y * ots, w, p);
 }
+// A warp's 32 values (v, lane `lane`) rounded to int8 for the ggml module's int8 matvecs, as its
+// `dq8_x` rounds a block (operation for operation: both modules are compiled alike): 32 bytes at
+// q, (d, d sum q) at *d.
+__device__ __forceinline__ void dq8_round32(float v, unsigned int lane, unsigned char* q, float2* d) {
+    float amax = warp_max(fabsf(v));
+    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    int qi = (int)roundf(__fmul_rn(v, inv));
+    int qs = __reduce_add_sync(0xffffffffu, qi);
+    unsigned int by = (unsigned int)(qi & 255) << (8 * (lane & 3));
+    by |= __shfl_xor_sync(0xffffffffu, by, 1);
+    by |= __shfl_xor_sync(0xffffffffu, by, 2);
+    if ((lane & 3) == 0) ((unsigned int*)q)[lane >> 2] = by;
+    if (lane == 0) {
+        float dd = __fdiv_rn(amax, 127.f);
+        *d = make_float2(dd, __fmul_rn(dd, (float)qs));
+    }
+}
 // `dnorm` (p.add 0) and the int8 rounding of its row that the next matvec takes (`dq8_x` of the
 // ggml module, operation for operation: both modules are compiled alike) in one launch: grid
 // (blocks of blockDim / 32 rounding blocks of 32, tokens), the block as wide as `dnorm`'s, so that
@@ -599,18 +616,7 @@ extern "C" __global__ void dnorm_q8(const float* x, float* out, const float* w, 
     float v = xr[i] * p.pre * k;
     if (p.has_w) v *= w[i];
     o[i] = v;
-    float amax = warp_max(fabsf(v));
-    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
-    int q = (int)roundf(__fmul_rn(v, inv));
-    int qs = __reduce_add_sync(0xffffffffu, q);
-    unsigned int by = (unsigned int)(q & 255) << (8 * (lane & 3));
-    by |= __shfl_xor_sync(0xffffffffu, by, 1);
-    by |= __shfl_xor_sync(0xffffffffu, by, 2);
-    if ((lane & 3) == 0) ((unsigned int*)(xq + (size_t)blockIdx.y * p.n + 32 * b))[lane >> 2] = by;
-    if (lane == 0) {
-        float d = __fdiv_rn(amax, 127.f);
-        xd[(size_t)blockIdx.y * nb + b] = make_float2(d, __fmul_rn(d, (float)qs));
-    }
+    dq8_round32(v, lane, xq + (size_t)blockIdx.y * p.n + 32 * b, xd + (size_t)blockIdx.y * nb + b);
 }
 
 // The f16 rows of the fast GEMMs' inputs: v times the GEMM's input scale `sc` (a power of two, 1
@@ -1712,10 +1718,20 @@ extern "C" __global__ void dattnr_##D##_##G(const float* q, const unsigned long 
     dattn_body<D, G>(q + t * qs, (const float*)kvt[2 * t], (const float*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
                      part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
 DATTNR(2, 1) DATTNR(2, 2) DATTNR(2, 4) DATTNR(2, 8) DATTNR(4, 1) DATTNR(4, 2) DATTNR(4, 4) DATTNR(8, 1) DATTNR(8, 2) DATTNR(16, 1)
+// Q8: the head's output also rounded to int8 for the int8 matvec after it (`dq8_round32`, hd a
+// multiple of 32 and blockDim of 32: a warp per block of 32), into xq / xd (the step's rows of
+// nh hd bytes and nh hd / 32 scale pairs), also where the attention kernel wrote it (no split).
+template <bool Q8 = false>
 __device__ __forceinline__ void dattn_combine_body(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p,
-                                                   unsigned int hd) {
+                                                   unsigned int hd, unsigned char* xq = nullptr, float2* xd = nullptr) {
     unsigned int len, lo, chunk, nsplit;
     attn_split(sp, p, len, lo, chunk, nsplit);
+    if (Q8 && nsplit <= 1) {
+        for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
+            unsigned int o = blockIdx.x * hd + i;
+            dq8_round32(out[o], threadIdx.x & 31, xq + (o & ~31u), xd + o / 32);
+        }
+    }
     if (nsplit <= 1) return;
     const float NEG = -__uint_as_float(0x7f800000u);
     unsigned int h = blockIdx.x;
@@ -1736,7 +1752,26 @@ __device__ __forceinline__ void dattn_combine_body(const float* part, float* out
         float r = acc / L;
         if (p.has_gate) r *= dsig(gate[h * p.g_stride + i]);
         out[h * hd + i] = r;
+        if constexpr (Q8) {
+            unsigned int o = h * hd + i;
+            dq8_round32(r, threadIdx.x & 31, xq + (o & ~31u), xd + o / 32);
+        }
     }
+}
+// `dattn_combine` and the int8 rounding of the step's attention output for the matvec after it
+// (`dattn_combine_body` with Q8): a launch fewer than the rounding's own (`dq8_x`).
+extern "C" __global__ void dattn_combine_q8(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p,
+                                            unsigned int hd, unsigned char* xq, float2* xd) {
+    PDL_GO();
+    PDL_WAIT();
+    dattn_combine_body<true>(part, out, gate, sp, p, hd, xq, xd);
+}
+// `dattn_combine_t` with the rounding: token t's rows at xq + t n, xd + t n / 32 (n = nh hd).
+extern "C" __global__ void dattn_combine_tq8(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p,
+                                             unsigned int hd, unsigned int os, unsigned int gs, unsigned char* xq, float2* xd) {
+    size_t t = blockIdx.y, n = (size_t)p.nh * hd;
+    dattn_combine_body<true>(part + t * p.nh * 64 * (hd + 2), out + t * os, gate + t * gs, sp + 4 * t, p, hd, xq + t * n,
+                             xd + t * (n / 32));
 }
 extern "C" __global__ void dattn_combine_t(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd,
                                            unsigned int os, unsigned int gs) {

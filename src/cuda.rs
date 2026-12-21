@@ -1179,6 +1179,10 @@ struct GgKernels {
     /// other formats) over x rounded by `dq8_x`.
     pub(crate) mvq: *mut c_void,
     pub(crate) mvqp: *mut c_void,
+    /// `mvqpq_K`: `mvqp_K` (32 rows a block of 256 threads, 4 a warp) that also rounds its
+    /// output for the int8 matvec after it as `dq8_x` would (the same bits, a launch fewer).
+    /// Null where `mvqp` is.
+    pub(crate) mvqpq: *mut c_void,
     /// `mvq3_K`: two or three int8 matvecs over one x in one launch (decode plans' q / k / v).
     pub(crate) mvq3: *mut c_void,
     /// `mvft_K` / `mvpft_K`: `mv` and `mvp` over up to [`MVQT`] tokens in one sweep of the
@@ -2361,7 +2365,13 @@ impl CudaBackend {
                 pdl_mark(
                     &self.cu,
                     module,
-                    &[format!("mvq_{id}"), format!("mvqp_{id}"), format!("mvq3_{id}"), "dq8_x".to_string()],
+                    &[
+                        format!("mvq_{id}"),
+                        format!("mvqp_{id}"),
+                        format!("mvqpq_{id}"),
+                        format!("mvq3_{id}"),
+                        "dq8_x".to_string(),
+                    ],
                 );
                 let get = |name: String| -> Option<*mut c_void> {
                     let c = CString::new(name).ok()?;
@@ -2401,6 +2411,7 @@ impl CudaBackend {
                     }),
                     mvq: q8.then(|| get(format!("mvq_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqp: q8.then(|| get(format!("mvqp_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvqpq: q8.then(|| get(format!("mvqpq_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3: q8.then(|| get(format!("mvq3_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvft: get(format!("mvft_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvj: get(format!("mvj_{id}")).unwrap_or(std::ptr::null_mut()),
@@ -5117,6 +5128,171 @@ mod tests {
         }
     }
 
+    /// `dattn_combine_q8` / `dattn_combine_tq8` (the attention's combine and the int8 rounding
+    /// of its output for the matvec after it) against `dattn_combine` / `dattn_combine_t` then
+    /// `quantize_act` (which `dq8_x` matches): the outputs and the rounded bytes and scales bit
+    /// for bit, split (the combine's sums) and not (the values the attention kernel left), with
+    /// and without a gate, splits that saw no key, head dimensions 64 to 256, rows of very
+    /// different magnitudes.
+    #[test]
+    fn attn_combine_q8_matches_combine_then_rounding() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Dap {
+            nh: u32,
+            nkv: u32,
+            window: u32,
+            has_gate: u32,
+            g_stride: u32,
+            block: u32,
+            scale: f32,
+            _q: u32,
+        }
+        let f = ["dattn_combine", "dattn_combine_q8", "dattn_combine_t", "dattn_combine_tq8"].map(|n| be.func(n).unwrap());
+        let alloc = |bytes: usize| -> u64 {
+            let mut d = 0u64;
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut d, bytes) }, 0);
+            d
+        };
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let mut seed = 11u64;
+        for (hd, nh, pos, has_gate) in [
+            (64usize, 32usize, 1000u32, false),
+            (64, 32, 100, false),
+            (128, 16, 3000, true),
+            (128, 8, 10, true),
+            (256, 4, 700, false),
+        ] {
+            let t = 4usize;
+            let n = nh * hd;
+            let (os, gs) = (n + 32, n + 16);
+            let pl = nh * 64 * (hd + 2);
+            let mut part: Vec<f32> = (0..t * pl).map(|_| rnd(&mut seed)).collect();
+            for j in 0..t {
+                let scale = [1e-3f32, 1.0, 300.0, 2e5][j % 4];
+                for h in 0..nh {
+                    for sl in 0..64 {
+                        let b = j * pl + h * 64 * (hd + 2) + sl * (hd + 2);
+                        for v in &mut part[b..b + hd] {
+                            *v *= scale;
+                        }
+                        part[b + hd] = if (h + sl) % 5 == 3 {
+                            f32::NEG_INFINITY
+                        } else {
+                            rnd(&mut seed) * 8.0
+                        };
+                        part[b + hd + 1] = rnd(&mut seed).abs() + 0.25;
+                    }
+                }
+            }
+            let out0 = input(t, os, &mut seed);
+            let gate: Vec<f32> = (0..t * gs).map(|_| rnd(&mut seed) * 6.0).collect();
+            let sp: Vec<u32> = (0..t as u32).flat_map(|j| [pos + 37 * j, 0, 0, 0]).collect();
+            let (dpart, dgate) = (alloc(part.len() * 4), alloc(gate.len() * 4));
+            let dsp = be.upload_bytes(sp.as_ptr() as *const u8, sp.len() * 4).unwrap();
+            assert!(be.htod(dpart, &part) && be.htod(dgate, &gate));
+            let outs = [alloc(t * os * 4), alloc(t * os * 4), alloc(t * os * 4), alloc(t * os * 4)];
+            let (xq1, xd1, xq3, xd3) = (alloc(t * n), alloc(t * n / 32 * 8), alloc(t * n), alloc(t * n / 32 * 8));
+            for &o in &outs {
+                assert!(be.htod(o, &out0));
+            }
+            let p = Dap {
+                nh: nh as u32,
+                nkv: nh as u32,
+                window: 0,
+                has_gate: has_gate as u32,
+                g_stride: hd as u32,
+                block: 0,
+                scale: 1.0,
+                _q: 0,
+            };
+            let (hdu, osu, gsu) = (hd as u32, os as u32, gs as u32);
+            let ptr = |v: &u64| v as *const _ as *mut c_void;
+            for j in 0..t {
+                let (pa, ga, sa) = (dpart + (j * pl * 4) as u64, dgate + (j * gs * 4) as u64, dsp + (j * 16) as u64);
+                let (o0, o1) = (outs[0] + (j * os * 4) as u64, outs[1] + (j * os * 4) as u64);
+                let (xq, xd) = (xq1 + (j * n) as u64, xd1 + (j * n / 32 * 8) as u64);
+                let mut a = [
+                    ptr(&pa),
+                    ptr(&o0),
+                    ptr(&ga),
+                    ptr(&sa),
+                    &p as *const _ as *mut c_void,
+                    &hdu as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(f[0], (nh as u32, 1), 256, &mut a));
+                let mut a = [
+                    ptr(&pa),
+                    ptr(&o1),
+                    ptr(&ga),
+                    ptr(&sa),
+                    &p as *const _ as *mut c_void,
+                    &hdu as *const _ as *mut c_void,
+                    ptr(&xq),
+                    ptr(&xd),
+                ];
+                assert!(be.launch(f[1], (nh as u32, 1), 256, &mut a));
+            }
+            let (o2, o3) = (outs[2], outs[3]);
+            let mut a = [
+                ptr(&dpart),
+                ptr(&o2),
+                ptr(&dgate),
+                ptr(&dsp),
+                &p as *const _ as *mut c_void,
+                &hdu as *const _ as *mut c_void,
+                &osu as *const _ as *mut c_void,
+                &gsu as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(f[2], (nh as u32, t as u32), 256, &mut a));
+            let mut a = [
+                ptr(&dpart),
+                ptr(&o3),
+                ptr(&dgate),
+                ptr(&dsp),
+                &p as *const _ as *mut c_void,
+                &hdu as *const _ as *mut c_void,
+                &osu as *const _ as *mut c_void,
+                &gsu as *const _ as *mut c_void,
+                ptr(&xq3),
+                ptr(&xd3),
+            ];
+            assert!(be.launch(f[3], (nh as u32, t as u32), 256, &mut a));
+            let got: Vec<Vec<f32>> = outs
+                .iter()
+                .map(|&o| {
+                    let mut y = vec![0f32; t * os];
+                    assert!(be.dtoh(&mut y, o));
+                    (0..t).flat_map(|j| y[j * os..j * os + n].iter().copied()).collect()
+                })
+                .collect();
+            for (i, g) in got.iter().enumerate().skip(1) {
+                assert_eq!(bits(g), bits(&got[0]), "hd {hd} pos {pos}: output {i} against dattn_combine's");
+            }
+            let qa = crate::quant::quantize_act(&got[0], t, n);
+            for (xq, xd, what) in [(xq1, xd1, "dattn_combine_q8"), (xq3, xd3, "dattn_combine_tq8")] {
+                let mut gq = vec![0i8; t * n];
+                let mut gd = vec![0f32; 2 * t * n / 32];
+                assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(gq.as_mut_ptr() as *mut c_void, xq, gq.len()) }, 0);
+                assert!(be.dtoh(&mut gd, xd));
+                assert_eq!(gq, qa.q, "hd {hd} pos {pos}: {what}'s rounded bytes");
+                for i in 0..t * n / 32 {
+                    assert_eq!(gd[2 * i].to_bits(), qa.scales[i].to_bits(), "hd {hd} pos {pos}: {what}'s scale {i}");
+                    assert_eq!(
+                        gd[2 * i + 1],
+                        qa.scales[i] * qa.sums[i] as f32,
+                        "hd {hd} pos {pos}: {what}'s sum {i}"
+                    );
+                }
+            }
+            for d in [dpart, dgate, dsp, xq1, xd1, xq3, xd3].into_iter().chain(outs) {
+                unsafe { be.cu.cuMemFree_v2(d) };
+            }
+        }
+    }
+
     #[test]
     fn matmul_matches_cpu_and_reference() {
         let Some(be) = backend() else { return };
@@ -7671,6 +7847,53 @@ mod tests {
                     ];
                     assert!(be.launch(k.mvqp, (no.div_ceil(rws), t as u32), k.mv_threads, &mut a));
                     assert!(be.dtoh(&mut y, dy));
+                    // The pair that also rounds its output (`mvqpq`, 32 rows a block:
+                    // the first 96 rows): its outputs the pair's bits, and the rounding
+                    // `quantize_act`'s (which `dq8_x` matches) of them.
+                    for (f, threads) in [(k.mvqpq, 256u32)] {
+                        if f.is_null() {
+                            continue;
+                        }
+                        let n32 = n_out / 32 * 32;
+                        let (mut dy2, mut oq, mut od) = (0u64, 0u64, 0u64);
+                        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy2, t * n_out * 4) }, 0);
+                        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut oq, t * n32) }, 0);
+                        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut od, t * n32 / 32 * 8) }, 0);
+                        assert!(be.htod(dy2, &y0));
+                        let no32 = n32 as u32;
+                        let mut a = [
+                            &w as *const _ as *mut c_void,
+                            &wg2 as *const _ as *mut c_void,
+                            &xq as *const _ as *mut c_void,
+                            &xd as *const _ as *mut c_void,
+                            &dy2 as *const _ as *mut c_void,
+                            &ni as *const _ as *mut c_void,
+                            &no32 as *const _ as *mut c_void,
+                            &ysu as *const _ as *mut c_void,
+                            &mode as *const _ as *mut c_void,
+                            &oq as *const _ as *mut c_void,
+                            &od as *const _ as *mut c_void,
+                        ];
+                        assert!(be.launch(f, (no32 / 32, t as u32), threads, &mut a));
+                        let mut y2 = vec![0f32; t * n_out];
+                        assert!(be.dtoh(&mut y2, dy2));
+                        let rows: Vec<f32> = (0..t).flat_map(|j| y[j * n_out..j * n_out + n32].iter().copied()).collect();
+                        let got: Vec<f32> = (0..t).flat_map(|j| y2[j * n_out..j * n_out + n32].iter().copied()).collect();
+                        assert_eq!(bits(&got), bits(&rows), "{kind}: mvqpq ({threads} threads) outputs (mode {mode})");
+                        let qa = crate::quant::quantize_act(&rows, t, n32);
+                        let mut gq = vec![0i8; t * n32];
+                        let mut gd = vec![0f32; 2 * t * n32 / 32];
+                        assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(gq.as_mut_ptr() as *mut c_void, oq, gq.len()) }, 0);
+                        assert!(be.dtoh(&mut gd, od));
+                        assert_eq!(gq, qa.q, "{kind}: mvqpq ({threads} threads) rounded bytes (mode {mode})");
+                        for i in 0..t * n32 / 32 {
+                            assert_eq!(gd[2 * i].to_bits(), qa.scales[i].to_bits(), "{kind}: mvqpq scale {i}");
+                            assert_eq!(gd[2 * i + 1], qa.scales[i] * qa.sums[i] as f32, "{kind}: mvqpq sum {i}");
+                        }
+                        for p in [dy2, oq, od] {
+                            unsafe { be.cu.cuMemFree_v2(p) };
+                        }
+                    }
                     if !k.mvqpt.is_null() {
                         assert!(be.htod(dy, &y0));
                         for j0 in (0..t).step_by(MVQT as usize) {

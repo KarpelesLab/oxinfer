@@ -369,6 +369,24 @@ __device__ __forceinline__ float warp_max(float v) {
 #define PDL_GO()
 #endif
 #endif
+// A warp's 32 values (v, lane `lane`) rounded to int8 as the CPU's decode kernels round a block
+// (q = round(v 127 / amax)): 32 bytes at q, (d, d sum q) at *d (`dq8_x`, and the epilogues that
+// round their outputs for the matvec after them: the same operations).
+__device__ __forceinline__ void q8_round32(float v, u32 lane, u8* q, float2* d) {
+    float amax = warp_max(fabsf(v));
+    // Divisions rounded as the CPU's (the module is compiled with fast math).
+    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    int qi = (int)roundf(__fmul_rn(v, inv));
+    int s = __reduce_add_sync(0xffffffffu, qi);
+    u32 by = (u32)(qi & 255) << (8 * (lane & 3));
+    by |= __shfl_xor_sync(0xffffffffu, by, 1);
+    by |= __shfl_xor_sync(0xffffffffu, by, 2);
+    if ((lane & 3) == 0) ((u32*)q)[lane >> 2] = by;
+    if (lane == 0) {
+        float dd = __fdiv_rn(amax, 127.f);
+        *d = make_float2(dd, __fmul_rn(dd, (float)s));
+    }
+}
 // A warp's rows (`bytes` from p) asked into L2 while its kernel waits for the grids before it
 // (weights: nothing before them writes them).
 __device__ __forceinline__ void pdl_prefetch(const u8* p, u64 bytes, u32 lane) {
@@ -3382,16 +3400,22 @@ __device__ __forceinline__ float mvq_dot(const u8* rp, u32 b, const int* xq, flo
 #ifndef MVQ_ROWS
 #define MVQ_ROWS 1
 #endif
-template <int K, bool PAIR>
+// R: rows a warp (MVQ_ROWS but for the pairs with their output rounded). Q8 (a pair whose output
+// the next matvec rounds, `mvqpq_K`): the block's 32 rows (blockDim / 32 warps of R rows, n_out a
+// multiple of 32) also rounded to int8 as `dq8_x` rounds them, into oq / od (rows of n_out bytes
+// and n_out / 32 scale pairs per grid row); each row's sum as above (the same blocks in the same
+// order), so the same bits.
+template <int K, bool PAIR, int R = MVQ_ROWS, bool Q8 = false>
 __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode,
-                                         u32 bx) {
+                                         u32 bx, u8* oq = nullptr, float2* od = nullptr) {
     if constexpr (has_mvq<K>()) {
         PDL_GO();
+        __shared__ float q8s[Q8 ? 32 : 1];
         u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        u32 r0 = (bx * (blockDim.x >> 5) + warp) * MVQ_ROWS;
+        u32 r0 = (bx * (blockDim.x >> 5) + warp) * R;
         if (r0 >= n_out) return;
         {
-            u64 nr = min((u32)MVQ_ROWS, n_out - r0);
+            u64 nr = min((u32)R, n_out - r0);
             pdl_prefetch(w.q + (u64)r0 * w.rb, nr * w.rb, lane);
             if constexpr (PAIR) pdl_prefetch(w2.q + (u64)r0 * w2.rb, nr * w2.rb, lane);
         }
@@ -3399,14 +3423,14 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
         u32 nb = n_in / 32;
         const int4* xr = (const int4*)(xq + (u64)blockIdx.y * n_in);
         const float2* dr = xd + (u64)blockIdx.y * nb;
-        float a[2][MVQ_ROWS];
+        float a[2][R];
 #pragma unroll
-        for (int i = 0; i < MVQ_ROWS; i++) a[0][i] = a[1][i] = 0.f;
+        for (int i = 0; i < R; i++) a[0][i] = a[1][i] = 0.f;
 #if MV_STAGE
         // (The staged rows take each lane's blocks in the plain loop's order: the same sums.)
         const u8* rps[2] = {w.q + (u64)r0 * w.rb, w2.q + (u64)r0 * w2.rb};
         u32 b = lane;
-        if (MVQ_ROWS == 1 &&
+        if (R == 1 &&
             mv_staged<K, PAIR ? 2 : 1>(rps, nb, lane, warp, [&](const u8* const* sm, u32 bb) {
                 int4 x0 = xr[2 * bb], x1 = xr[2 * bb + 1];
                 const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
@@ -3423,14 +3447,14 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
             const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
             float2 d = dr[b];
 #pragma unroll
-            for (int i = 0; i < MVQ_ROWS; i++) {
+            for (int i = 0; i < R; i++) {
                 u32 row = min(r0 + i, n_out - 1);
                 a[0][i] += mvq_dot<K>(w.q + (u64)row * w.rb, b, xv, d);
                 if constexpr (PAIR) a[1][i] += mvq_dot<K>(w2.q + (u64)row * w2.rb, b, xv, d);
             }
         }
 #pragma unroll
-        for (int i = 0; i < MVQ_ROWS; i++) {
+        for (int i = 0; i < R; i++) {
             float g = warp_sum(a[0][i]) * w.f;
             float u = PAIR ? warp_sum(a[1][i]) * w2.f : 0.f;
             if (lane == 0 && r0 + i < n_out) {
@@ -3443,12 +3467,21 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
                     } else {
                         act = g / (1.0f + expf(-g));
                     }
-                    *o = act * u;
+                    float v = act * u;
+                    *o = v;
+                    if constexpr (Q8) q8s[warp * R + i] = v;
                 } else {
                     // Not fused with the factor's product (the module is compiled with fast
                     // math): `mvqt_body` must give the same bits.
                     *o = mode ? __fadd_rn(*o, g) : g;
                 }
+            }
+        }
+        if constexpr (Q8) {
+            __syncthreads();
+            if (warp == 0) {
+                u64 nb32 = n_out / 32;
+                q8_round32(q8s[lane], lane, oq + (u64)blockIdx.y * n_out + 32 * (u64)bx, od + (u64)blockIdx.y * nb32 + bx);
             }
         }
     }
@@ -3981,20 +4014,7 @@ extern "C" __global__ void __launch_bounds__(256) dq8_x(const float* x, u32 n, u
     u32 lane = threadIdx.x & 31, nb = n / 32;
     u32 b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (b >= nb) return;
-    float v = r[32 * b + lane];
-    float amax = warp_max(fabsf(v));
-    // Divisions rounded as the CPU's (the module is compiled with fast math).
-    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
-    int q = (int)roundf(__fmul_rn(v, inv));
-    int s = __reduce_add_sync(0xffffffffu, q);
-    u32 by = (u32)(q & 255) << (8 * (lane & 3));
-    by |= __shfl_xor_sync(0xffffffffu, by, 1);
-    by |= __shfl_xor_sync(0xffffffffu, by, 2);
-    if ((lane & 3) == 0) ((u32*)(xq + (u64)blockIdx.y * n + 32 * b))[lane >> 2] = by;
-    if (lane == 0) {
-        float d = __fdiv_rn(amax, 127.f);
-        xd[(u64)blockIdx.y * nb + b] = make_float2(d, __fmul_rn(d, (float)s));
-    }
+    q8_round32(r[32 * b + lane], lane, xq + (u64)blockIdx.y * n + 32 * b, xd + (u64)blockIdx.y * nb + b);
 }
 
 template <int K>
@@ -4076,6 +4096,10 @@ struct PkJob {
     extern "C" __global__ void __launch_bounds__(256)                                                                                      \
         mvqp_##K(W w, W w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 gelu) {                           \
         mvq_body<K, true>(w, w2, xq, xd, y, n_in, n_out, ys, gelu, blockIdx.x);                                                            \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvqpq_##K(W w, W w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out,   \
+                                                                u32 ys, u32 gelu, u8* oq, float2* od) {                                    \
+        mvq_body<K, true, 4, true>(w, w2, xq, xd, y, n_in, n_out, ys, gelu, blockIdx.x, oq, od);                                           \
     }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) mvq3_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1,      \
                                                                float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2) {   \

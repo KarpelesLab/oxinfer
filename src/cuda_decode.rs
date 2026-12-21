@@ -818,6 +818,22 @@ pub(super) struct CudaPlan<'b> {
     /// The x those rows hold (address, floats apart, width, tokens), while no op since has
     /// written it: the q / k / v matvecs of a layer round their input once.
     q8_last: std::cell::Cell<(u64, u32, u32, u32)>,
+    /// Whether those rows are in `q8y` rather than `q8x` (a gate / up pair's output rounded in
+    /// its epilogue, [`CudaPlan::launch_pair_q8`]).
+    q8_y: std::cell::Cell<bool>,
+    /// Whether the op launching made `q8_last` itself from its output ([`CudaPlan::after_op`]
+    /// then keeps it).
+    q8_made: std::cell::Cell<bool>,
+    /// A second set of int8 rows (one-token and batched-rows plans; else 0): the gate / up
+    /// pair's output rounded for the down matvec while the pair reads `q8x`.
+    q8y: (u64, u64),
+    /// The int8 rounding of a matvec's input in the epilogue of the op before it (`OXINFER_CUDA_EPI_Q8=0`:
+    /// off): `dattn_combine_q8` / `dattn_combine_tq8` (the attention's output, null when off)
+    /// and the pairs' `mvqpq_K` ([`CudaPlan::launch_pair_q8`]).
+    combine_q8: F,
+    combine_tq8: F,
+    /// While the attention's combine launches as `combine_q8` ([`CudaPlan::launch_attn_q8`]).
+    attn_q8: std::cell::Cell<bool>,
     /// The planes those rows were rounded to (a prefill plan's ops may take fewer than the
     /// plan's: plane 0 is the one-plane rounding).
     q8_np: std::cell::Cell<u32>,
@@ -1923,9 +1939,18 @@ pub(super) fn mvqt_on() -> bool {
 /// one-token steps on a DGX Spark went from 137.7 to 135.4 tok/s with them (129.7 with the
 /// matvecs' prefetch, which such a device does not take: `DPREFETCH`), and level without.
 pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
-    let mut v: Vec<String> = ["dnorm", "dnorm_rt", "dnorm_q8", "dqk_rope", "dattn_combine", "dew", "dglu"]
-        .map(String::from)
-        .to_vec();
+    let mut v: Vec<String> = [
+        "dnorm",
+        "dnorm_rt",
+        "dnorm_q8",
+        "dqk_rope",
+        "dattn_combine",
+        "dattn_combine_q8",
+        "dew",
+        "dglu",
+    ]
+    .map(String::from)
+    .to_vec();
     if !integrated {
         v.extend(
             [
@@ -1954,6 +1979,13 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
 /// built (`dec_ab` sets it per engine).
 fn norm_q8_on() -> bool {
     std::env::var("OXINFER_CUDA_NORM_Q8").map_or(true, |v| v != "0")
+}
+
+/// Whether the attention's combine and the int8 gate / up pairs round their output for the int8
+/// matvec after them in their own launch (`dattn_combine_q8`, `mvqpq_K`; `OXINFER_CUDA_EPI_Q8=0`:
+/// `dq8_x` after them, as before). Read as a plan is built.
+fn epi_q8_on() -> bool {
+    std::env::var("OXINFER_CUDA_EPI_Q8").map_or(true, |v| v != "0")
 }
 
 fn trace() -> bool {
@@ -3773,6 +3805,9 @@ impl CudaBackend {
         let q8x_off = region(if q8 { gemm_in_max * tokens * planes } else { 4 });
         let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens * planes } else { 4 });
         let q8a_off = region((q8a_need * tokens * planes).max(4));
+        let q8y_on = q8 && planes == 1 && !pf;
+        let q8y_off = region(if q8y_on { gemm_in_max * tokens } else { 4 });
+        let q8yd_off = region(if q8y_on { gemm_in_max / 32 * 8 * tokens } else { 4 });
         let q8ad_off = region((q8a_need / 32 * 8 * tokens * planes).max(4));
         let part_off = region(part_floats.max(1) * 4);
         let pair_off = region(pair_floats.max(1) * tokens * 4);
@@ -3985,6 +4020,24 @@ impl CudaBackend {
             q8ap: ((q8a_need * tokens) as u64, (q8a_need / 32 * tokens) as u64),
             q8a: (arena + q8a_off as u64, arena + q8ad_off as u64),
             q8_last: Default::default(),
+            q8_y: Default::default(),
+            q8_made: Default::default(),
+            q8y: if q8 && planes == 1 && !pf {
+                (arena + q8y_off as u64, arena + q8yd_off as u64)
+            } else {
+                (0, 0)
+            },
+            combine_q8: if q8 && epi_q8_on() {
+                self.func("dattn_combine_q8").unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            },
+            combine_tq8: if q8 && epi_q8_on() {
+                self.func("dattn_combine_tq8").unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            },
+            attn_q8: Default::default(),
             q8_np: Default::default(),
             xh_last: Default::default(),
             xh_next: Default::default(),
@@ -4439,6 +4492,11 @@ impl CudaPlan<'_> {
             } => {
                 let (x, y, one) = (x.at(j), y.at(j), 0u32);
                 if self.mvq_on(&k) {
+                    if let Some(w2) = w2
+                        && let Some(ok) = self.launch_pair_q8(&k, w, w2, x, y, n_in, n_out, mode, j)
+                    {
+                        return ok;
+                    }
                     return self.launch_mvq(&k, w, w2, x, 1, y, 0, n_in, n_out, mode, 1);
                 }
                 match w2 {
@@ -4666,7 +4724,7 @@ impl CudaPlan<'_> {
                         256,
                         &mut args![q, m.k, m.v, out, gate, part, sp, p],
                     )
-                }) && be.launch(combine, (p.nh, 1), 256, &mut args![part, out, gate, sp, p, hd])
+                }) && self.launch_combine(combine, part, out, gate, sp, p, hd)
             }
             COp::GdnConv {
                 f,
@@ -4801,6 +4859,8 @@ impl CudaPlan<'_> {
         // x's rounded rows stay for the matvecs after over the same x (`q8_last`: the shared
         // expert's), unless the op writes over that x (`before_op` leaves `q8_last` to this).
         let kept = self.q8_last.replace(Default::default());
+        // (Rows in `q8y`, which these kernels do not read: rounded again.)
+        let kept = if self.q8_y.replace(false) { Default::default() } else { kept };
         // (As a one-token step's matvecs key one row: a stride of 1.)
         let key = (xa, if n == 1 { 1 } else { xs }, h, n);
         let span = |a: u64, s: u32, w: u32| (a, a + 4 * ((n as u64 - 1) * s as u64 + w as u64));
@@ -5785,7 +5845,11 @@ impl CudaPlan<'_> {
         let rows = k.mv_threads / 32;
         let key = (x, xs, n_in, t);
         let fresh = self.q8_last.get() == key && self.q8_np.get() >= self.planes;
+        // (Rows the pair before rounded in its epilogue are in `q8y`.)
+        let in_y = fresh && self.q8_y.get();
+        let (xq, xd) = if in_y { self.q8y } else { (xq, xd) };
         self.q8_last.set(key);
+        self.q8_y.set(in_y);
         self.q8_np.set(self.planes);
         let blocks: u32 = n.iter().map(|&m| m.div_ceil(rows)).sum();
         let ([w0, w1, w2], [y0, y1, y2], [n0, n1, n2], [s0, s1, s2]) = (w, y, n, ys);
@@ -5848,6 +5912,127 @@ impl CudaPlan<'_> {
         )
     }
 
+    /// Whether the op after this one is an int8 matvec (no pair) over `t` rows of `n` floats
+    /// at `x` (`xs` floats apart, any stride for one row) of a one-plane decode plan: the op
+    /// launching may then round its output for it ([`CudaPlan::launch_pair_q8`],
+    /// [`CudaPlan::launch_attn_q8`], [`CudaPlan::combine_t_q8`]).
+    fn q8_next(&self, x: u64, xs: u64, n: u32, t: usize) -> bool {
+        if self.pf.is_some() || self.planes != 1 || !n.is_multiple_of(32) {
+            return false;
+        }
+        match self.ops.get(self.cur_op.get() + 1) {
+            Some(COp::Gmv {
+                k, x: nx, n_in, w2: None, ..
+            }) => nx.a == x && (t == 1 || nx.ts == xs) && *n_in == n && self.mvq_on(k),
+            _ => false,
+        }
+    }
+
+    /// A one-token step's int8 gate / up pair whose output the next op, an int8 matvec, rounds
+    /// with `dq8_x`: `mvqpq_K` writes it and its rounding (into `q8y`, the pair reading `q8x`)
+    /// in one launch, the rows marked as made for that matvec. None where that does not apply.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_pair_q8(
+        &self,
+        k: &super::GgKernels,
+        w: Wg,
+        w2: Wg,
+        x: u64,
+        y: u64,
+        n_in: u32,
+        n_out: u32,
+        mode: u32,
+        j: usize,
+    ) -> Option<bool> {
+        let f = k.mvqpq;
+        let next_x = match self.ops.get(self.cur_op.get() + 1)? {
+            COp::Gmv { x, .. } => x.at(j),
+            _ => return None,
+        };
+        if f.is_null() || self.q8y.0 == 0 || self.combine_q8.is_null() || next_x != y || !self.q8_next(y, 0, n_out, 1) {
+            return None;
+        }
+        let key = (x, 1, n_in, 1);
+        let fresh = self.q8_last.get() == key && self.q8_np.get() >= 1;
+        if fresh && self.q8_y.get() {
+            // (Its input in `q8y`, which it would write.)
+            return None;
+        }
+        let be = self.be;
+        let ((xq, xd), (oq, od), one, zero) = (self.q8x, self.q8y, 1u32, 0u32);
+        if !(fresh || be.launch(k.dq8_x, ((n_in / 32).div_ceil(8), 1), 256, &mut args![x, n_in, one, xq, xd])) {
+            return Some(false);
+        }
+        let ok = be.launch(
+            f,
+            (n_out / 32, 1),
+            256,
+            &mut args![w, w2, xq, xd, y, n_in, n_out, zero, mode, oq, od],
+        );
+        self.q8_last.set((y, 1, n_out, 1));
+        self.q8_y.set(true);
+        self.q8_np.set(1);
+        self.q8_made.set(true);
+        Some(ok)
+    }
+
+    /// A one-token step's attention whose output the next op, an int8 matvec, rounds with
+    /// `dq8_x`: its combine (`dattn_combine_q8`) rounds it, the rows marked as made for that
+    /// matvec. None where that does not apply.
+    fn launch_attn_q8(&self, op: &COp, slot: &CudaSlot) -> Option<bool> {
+        let COp::Attn { out, p, hd, .. } = *op else {
+            return None;
+        };
+        let n = p.nh * hd;
+        if self.combine_q8.is_null() || !hd.is_multiple_of(32) || !self.q8_next(out.at(0), 0, n, 1) {
+            return None;
+        }
+        self.attn_q8.set(true);
+        let ok = self.launch_op(op, slot, 0);
+        self.attn_q8.set(false);
+        self.q8_last.set((out.at(0), 1, n, 1));
+        self.q8_y.set(false);
+        self.q8_np.set(1);
+        Some(ok)
+    }
+
+    /// The one-token attention's combine (`dattn_combine`), or with its output's rounding
+    /// (`dattn_combine_q8`, [`CudaPlan::launch_attn_q8`]).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_combine(&self, f: F, part: u64, out: u64, gate: u64, sp: u64, p: AttnP, hd: u32) -> bool {
+        if self.attn_q8.get() {
+            let (xq, xd) = self.q8x;
+            return self
+                .be
+                .launch(self.combine_q8, (p.nh, 1), 256, &mut args![part, out, gate, sp, p, hd, xq, xd]);
+        }
+        self.be.launch(f, (p.nh, 1), 256, &mut args![part, out, gate, sp, p, hd])
+    }
+
+    /// The combine over `t` rows (`dattn_combine_t`, `f`) of an attention whose output the next
+    /// op, an int8 matvec, rounds: `dattn_combine_tq8` rounds it, the rows marked as made for
+    /// that matvec.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_combine_t(&self, f: F, part: u64, out: P, gate: P, sp: u64, p: AttnP, hd: u32, t: u32) -> bool {
+        let st = |p: P| (p.ts / 4) as u32;
+        let (oa, ga, os, gs) = (out.a, gate.a, st(out), st(gate));
+        let n = p.nh * hd;
+        if self.combine_tq8.is_null() || !hd.is_multiple_of(32) || !self.q8_next(oa, out.ts, n, t as usize) {
+            return self.be.launch(f, (p.nh, t), 256, &mut args![part, oa, ga, sp, p, hd, os, gs]);
+        }
+        let (xq, xd) = self.q8x;
+        let ok = self.be.launch(
+            self.combine_tq8,
+            (p.nh, t),
+            256,
+            &mut args![part, oa, ga, sp, p, hd, os, gs, xq, xd],
+        );
+        self.q8_last.set((oa, if t == 1 { 1 } else { os }, n, t));
+        self.q8_y.set(false);
+        self.q8_np.set(1);
+        ok
+    }
+
     /// A norm (one row per token, nothing added) whose output the next op, a matvec on the
     /// int8 kernels, rounds with `dq8_x`: both in one launch of `dnorm_q8` (its rows' bits and
     /// the rounding's), the rounded rows marked as made for that matvec (`q8_last`), so that it
@@ -5880,6 +6065,7 @@ impl CudaPlan<'_> {
         // token, else the rows' own.
         let (xts, ots) = ((x.ts / 4) as u32, (out.ts / 4) as u32);
         self.q8_last.set((out.a, if t == 1 { 1 } else { ots }, n_in, tt));
+        self.q8_y.set(false);
         self.q8_np.set(self.planes);
         let (xq, xd) = self.q8x;
         let (xa, oa, wa, f) = (x.a, out.a, w.a, self.norm_q8);
@@ -5937,7 +6123,11 @@ impl CudaPlan<'_> {
         let rows = k.mv_threads / 32;
         let key = (x, xs, n_in, t);
         let fresh = self.q8_last.get() == key && self.q8_np.get() >= self.planes;
+        // (Rows the pair before rounded in its epilogue are in `q8y`.)
+        let in_y = fresh && self.q8_y.get();
+        let (xq, xd) = if in_y { self.q8y } else { (xq, xd) };
         self.q8_last.set(key);
+        self.q8_y.set(in_y);
         self.q8_np.set(self.planes);
         if self.planes > 1 {
             // The rows in planes: one sweep of the weights for up to `MVQT` tokens, or a grid
@@ -6214,6 +6404,11 @@ impl CudaPlan<'_> {
                     return ok;
                 }
             }
+            COp::Attn { .. } if t == 1 => {
+                if let Some(ok) = self.launch_attn_q8(op, slot) {
+                    return ok;
+                }
+            }
             _ => {}
         }
         if t > 1
@@ -6403,7 +6598,7 @@ impl CudaPlan<'_> {
                         256,
                         &mut args![qa, m.k, m.v, oa, ga, part, sp, p, qs, os, gs],
                     )
-                }) && be.launch(rf.combine, (p.nh, tt), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
+                }) && self.launch_combine_t(rf.combine, part, out, gate, sp, p, hd, tt)
             }
             COp::GdnConv {
                 x,
@@ -6513,8 +6708,10 @@ impl CudaPlan<'_> {
     /// from the matvec before it hold only across consecutive matvecs.
     fn before_op(&self, i: usize, end: usize) {
         self.cur_op.set(i);
+        self.q8_made.set(false);
         if !matches!(self.ops[i], COp::Gmv { .. } | COp::Gmv3 { .. } | COp::GExperts { .. }) {
             self.q8_last.set(Default::default());
+            self.q8_y.set(false);
             self.xh_last.set(Default::default());
         }
         let i8 = self.pf.as_ref().is_some_and(|pf| pf.qst != 0);
@@ -6534,7 +6731,9 @@ impl CudaPlan<'_> {
         };
         for (y, n_out) in outs.into_iter().filter(|o| o.1 > 0) {
             let y1 = y.a + (t as u64 - 1) * y.ts + 4 * n_out as u64;
-            for c in [&self.q8_last, &self.xh_last] {
+            // (Not the rows this op rounded from its own output.)
+            let made = self.q8_made.get();
+            for c in [&self.q8_last, &self.xh_last].into_iter().skip(made as usize) {
                 let (x0, xs, n, tt) = c.get();
                 let x1 = x0 + 4 * ((tt.max(1) as u64 - 1) * xs as u64 + n as u64);
                 if y.a < x1 && x0 < y1 {
@@ -6868,7 +7067,7 @@ impl CudaPlan<'_> {
                         (p.nh / grp, ATTN_SPLIT as u32, bb),
                         256,
                         &mut args![qa, kvt, oa, ga, part, sp, p, qs, os, gs],
-                    ) && be.launch(rf.combine, (p.nh, bb), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
+                    ) && self.launch_combine_t(rf.combine, part, out, gate, sp, p, hd, bb)
                 }
                 // The recurrent ops: a grid row per row of the step, each on its session's state.
                 COp::GdnConv {
