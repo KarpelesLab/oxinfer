@@ -1348,7 +1348,7 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
 
 /// `(sc16, min32)` of `kind`'s rows for the int8 prefill GEMM (`kernels::I8Layout` as x86-64
 /// reads it: whether the f32 scales differ within a block of 32, and whether the rows have
-/// offsets); None if `kind` has none there (Q2_K: its offsets are per 16 inputs).
+/// offsets, per 16 inputs when both are set: Q2_K); None if `kind` has none there.
 pub(super) fn i8_layout(kind: GgmlType) -> Option<(bool, bool)> {
     use GgmlType::*;
     Some(match kind {
@@ -1357,6 +1357,7 @@ pub(super) fn i8_layout(kind: GgmlType) -> Option<(bool, bool)> {
         }
         Q4_1 | Q5_1 | Q4_K | Q5_K => (false, true),
         Q6_K | Q3_K | IQ2_XS | IQ2_S | IQ1_M | NVFP4 => (true, false),
+        Q2_K => (true, true),
         _ => return None,
     })
 }
@@ -1380,7 +1381,7 @@ pub(super) unsafe fn unpack_cols_i8(kind: GgmlType, blocks: &[u8], q: *mut i8, s
             }
         };
     }
-    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4)
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4)
 }
 
 #[inline(always)]

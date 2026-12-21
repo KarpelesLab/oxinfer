@@ -1970,7 +1970,8 @@ pub trait QMat: Sync {
     /// x86-64: columns `k0..k1` (whole blocks of the format, multiples of 32) of row `r` for the
     /// int8 prefill GEMM: `q` gets the `k1 - k0` int8 values, `s` one f32 scale per 16 inputs
     /// (equal within a block of 32 unless `sc16`) and, with `min32`, `m` one offset per 16
-    /// inputs (equal within a block of 32): input `i` is `s[i / 16] * q[i] + m[i / 16]`.
+    /// inputs (equal within a block of 32 unless `sc16` too): input `i` is
+    /// `s[i / 16] * q[i] + m[i / 16]`.
     unsafe fn unpack_cols_i8(&self, _r: usize, _k0: usize, _k1: usize, _q: *mut i8, _s: *mut f32, _m: *mut f32) {
         unreachable!("no int8 GEMM layout")
     }
@@ -2009,7 +2010,8 @@ pub trait QMat: Sync {
 /// is `ds[b] * sc[i / 16] * q[i]` (`sc = 1` unless `sc16`), and with `min32` the dot product
 /// also subtracts `mn[b]` times the exact f32 sum of the activations of block `b`
 /// ([`QMat::unpack_row_i8`], aarch64). On x86-64 ([`QMat::unpack_cols_i8`]) `sc16` says that the
-/// f32 scales differ within a block of 32 and `min32` that the rows have offsets.
+/// f32 scales differ within a block of 32 and `min32` that the rows have offsets (which differ
+/// within a block too when both are set).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct I8Layout {
     pub sc16: bool,
