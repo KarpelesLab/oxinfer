@@ -2577,6 +2577,17 @@ mod template_match {
         }
     }
 
+    /// Mistral Large 4: every past reply keeps its reasoning, `[THINK]R[/THINK]`, thinking or
+    /// not. Before: the reasoning left out.
+    #[test]
+    fn mistral_keeps_the_reasoning() {
+        let reply = "[INST]Q[/INST][THINK]R[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>";
+        let [on, off, later] = reasoned(&chat::MistralChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it

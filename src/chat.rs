@@ -1379,6 +1379,10 @@ impl ChatFormat for MistralChat {
         s.extend(calls.iter().map(crate::tools::mistral::call));
         s
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's: a leading thinking chunk, `[THINK]REASONING[/THINK]`.
+        Some(format!("[THINK]{reasoning}[/THINK]{}", self.assistant_text(content, calls)))
+    }
 }
 
 /// Mistral 5 (NemoChonk Nano and Flash; mistral-common's `InstructTokenizerV15` and
