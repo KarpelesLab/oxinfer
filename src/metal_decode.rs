@@ -4676,7 +4676,7 @@ impl MetalBackend {
         // it touches (a step's rows, the same columns of each), so a view within one row stands
         // for its columns (views on disjoint columns of the same rows do not overlap, e.g. the
         // query, key and value GEMMs' outputs); a wider one for the buffer. (Multi-token decode
-        // plans: M3 Ultra, Qwen4-35B-A3B UD-Q4_K_M's batched rows 732 -> 511 barriers.)
+        // plans: M3 Ultra, Qwen4-35B-A3B UD-Q4_K_M's 8-row plan 652 -> 511 barriers.)
         let cols = (pf && pf_cols()) || (mt && dec_cols());
         let rng = |v: View, n: usize| {
             if cols {
