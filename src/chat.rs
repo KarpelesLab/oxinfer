@@ -1120,6 +1120,11 @@ impl ChatFormat for Lfm3Chat {
         let calls: Vec<String> = calls.iter().map(|c| crate::tools::qwen::call(c, false)).collect();
         format!("{content}{}", calls.join("\n\n"))
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], current: bool, _think: bool) -> Option<String> {
+        // The current tool loop's replies: `<think>REASONING</think>` (`preserve_thinking`
+        // off, the default).
+        current.then(|| format!("{reasoning}</think>{}", self.assistant_text(content, calls)))
+    }
 }
 
 /// Llama 3.x instruct: header-delimited turns; the template always opens with a system turn

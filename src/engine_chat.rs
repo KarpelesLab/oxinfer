@@ -2417,6 +2417,29 @@ mod template_match {
         }
     }
 
+    /// The prompt of [`reasoned_call`] in `fmt`, thinking and not, and of it with a user message
+    /// after it (thinking).
+    fn reasoned(fmt: &dyn ChatFormat) -> [String; 3] {
+        let mut later = reasoned_call();
+        later.push(Message::user("U"));
+        [
+            prompt(fmt, true, &weather(), &reasoned_call()).unwrap(),
+            prompt(fmt, false, &weather(), &reasoned_call()).unwrap(),
+            prompt(fmt, true, &weather(), &later).unwrap(),
+        ]
+    }
+
+    /// LFM3: a reply of the current tool loop keeps its reasoning, `<think>R</think>`, thinking
+    /// or not; before the last user message the template's empty block. Before: `<think></think>`.
+    #[test]
+    fn lfm3_keeps_the_tool_loops_reasoning() {
+        let reply = "<|im_start|>assistant\n<think>R</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        let [on, off, later] = reasoned(&chat::Lfm3Chat);
+        assert!(on.contains(reply), "{on}");
+        assert!(off.contains(reply), "{off}");
+        assert!(later.contains("<|im_start|>assistant\n<think></think><tool_call>"), "{later}");
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
