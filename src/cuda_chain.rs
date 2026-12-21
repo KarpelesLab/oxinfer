@@ -78,11 +78,15 @@ pub(super) struct ChainFns {
     mark: F,
     w: F,
     draw: F,
+    tau: F,
+    hist: F,
+    thr: F,
+    compact: F,
     cut: F,
 }
 
 /// Most candidates of a cut draw on the device (`CCAP` of `cuda_chain.cu`): past them the pass
-/// sets its flag and the host chooses.
+/// sets its flag, the host chooses and the pass after it is queued again with its token.
 const CCAP: usize = 2048;
 
 /// What a one-token plan needs for chains: the kernels, the input rows' parameters (the
@@ -119,11 +123,25 @@ struct SampBufs {
     w: u64,
     csum: u64,
     stash: [u64; 2],
+    /// A cut draw's: the histogram of 2^16 counts (kept cleared), its scalars, its candidates
+    /// (above the threshold, then at it).
+    hist: u64,
+    sc: u64,
+    cand: u64,
 }
 
 impl SampBufs {
-    fn ptrs(&self) -> [u64; 5] {
-        [self.seen, self.w, self.csum, self.stash[0], self.stash[1]]
+    fn ptrs(&self) -> [u64; 8] {
+        [
+            self.seen,
+            self.w,
+            self.csum,
+            self.stash[0],
+            self.stash[1],
+            self.hist,
+            self.sc,
+            self.cand,
+        ]
     }
 }
 
@@ -182,20 +200,30 @@ impl CudaBackend {
                 get(c"samp_mark")?,
                 get(c"samp_w")?,
                 get(c"samp_draw")?,
+                get(c"samp_tau")?,
+                get(c"samp_hist")?,
+                get(c"samp_thr")?,
+                get(c"samp_compact")?,
                 get(c"samp_cut")?,
             ])
         });
-        v.map(|[embed, part, fin, copy, pen, mark, w, draw, cut]| ChainFns {
-            embed: embed as F,
-            part: part as F,
-            fin: fin as F,
-            copy: copy as F,
-            pen: pen as F,
-            mark: mark as F,
-            w: w as F,
-            draw: draw as F,
-            cut: cut as F,
-        })
+        v.map(
+            |[embed, part, fin, copy, pen, mark, w, draw, tau, hist, thr, compact, cut]| ChainFns {
+                embed: embed as F,
+                part: part as F,
+                fin: fin as F,
+                copy: copy as F,
+                pen: pen as F,
+                mark: mark as F,
+                w: w as F,
+                draw: draw as F,
+                tau: tau as F,
+                hist: hist as F,
+                thr: thr as F,
+                compact: compact as F,
+                cut: cut as F,
+            },
+        )
     }
 
     /// The parameters of `chain_embed` for token table `t` (`n` columns, times `scale`, into
@@ -355,6 +383,9 @@ struct SampArgs {
     w: u64,
     csum: u64,
     stash: u64,
+    hist: u64,
+    sc: u64,
+    cand: u64,
     /// Most candidates of a cut draw on the device (at most [`CCAP`]).
     cap: u32,
 }
@@ -384,6 +415,9 @@ fn samp_launch(be: &CudaBackend, f: &ChainFns, ds: &crate::sampler::DeviceSampli
         w,
         csum,
         stash,
+        hist,
+        sc,
+        cand,
         cap,
     } = *a;
     let n = vocab as u32;
@@ -403,14 +437,19 @@ fn samp_launch(be: &CudaBackend, f: &ChainFns, ds: &crate::sampler::DeviceSampli
                 && if ds.whole(vocab) {
                     be.launch(f.draw, (1, 1), 1024, &mut args![w, n, csum, np, uslot, tok, flag, seen, pen])
                 } else {
-                    be.launch(
-                        f.cut,
-                        (1, 1),
-                        1024,
-                        &mut args![
-                            logits, n, amax, inv_t, kk, top_p, min_p, w, csum, np, uslot, tok, flag, stash, seen, pen, cap
-                        ],
-                    )
+                    let (filt, sel) = if (kk as usize) < vocab { (0u32, kk) } else { (1u32, cap) };
+                    (filt == 0 || be.launch(f.tau, (1, 1), 1024, &mut args![csum, np, n, top_p, min_p, sc]))
+                        && be.launch(f.hist, (np, 1), 256, &mut args![logits, w, n, sc, filt, hist])
+                        && be.launch(f.thr, (1, 1), 1024, &mut args![hist, sel, sc])
+                        && be.launch(f.compact, (np, 1), 256, &mut args![logits, w, n, sc, filt, cand])
+                        && be.launch(
+                            f.cut,
+                            (1, 1),
+                            1024,
+                            &mut args![
+                                logits, n, amax, inv_t, kk, top_p, min_p, sc, cand, uslot, tok, flag, stash, seen, pen, cap
+                            ],
+                        )
                 }
         }
 }
@@ -520,8 +559,17 @@ impl CudaPlan<'_> {
                 for p in rt.samp.take().iter().flat_map(|b| b.ptrs()) {
                     unsafe { cu.cuMemFree_v2(p) };
                 }
-                let ps = [vocab.div_ceil(64) * 8, vocab * 4, vocab.div_ceil(1024) * 4, vocab * 4, vocab * 4]
-                    .map(|n| be.alloc_zeroed(n).unwrap_or(0));
+                let ps = [
+                    vocab.div_ceil(64) * 8,
+                    vocab * 4,
+                    vocab.div_ceil(1024) * 4,
+                    vocab * 4,
+                    vocab * 4,
+                    (1 << 16) * 4,
+                    64,
+                    2 * CCAP * 8,
+                ]
+                .map(|n| be.alloc_zeroed(n).unwrap_or(0));
                 if ps.contains(&0) {
                     for p in ps.into_iter().filter(|&p| p != 0) {
                         unsafe { cu.cuMemFree_v2(p) };
@@ -535,6 +583,9 @@ impl CudaPlan<'_> {
                     w: ps[1],
                     csum: ps[2],
                     stash: [ps[3], ps[4]],
+                    hist: ps[5],
+                    sc: ps[6],
+                    cand: ps[7],
                 });
             }
             let mut seen = vec![0u64; vocab.div_ceil(64)];
@@ -580,8 +631,16 @@ impl CudaPlan<'_> {
         let at = |k: usize, off: usize| (host + (k % 2) * per + off) as *mut u8;
         let np = vocab.div_ceil(1024) as u32;
         // Sampled passes: the kernels' arguments, the uniforms drawn so far.
-        let sb = rt.samp.as_ref().map(|b| (b.seen, b.w, b.csum, b.stash));
+        let sb = rt.samp.as_ref().map(|b| (b.seen, b.w, b.csum, b.stash, [b.hist, b.sc, b.cand]));
         let (mut samp, mut us) = (samp, Vec::<f32>::new());
+        // The tokens seen as the kept passes leave them (a repetition penalty's).
+        let penalized = samp.as_ref().is_some_and(|s| s.0.penalized());
+        let mut seen_host: Vec<u64> = vec![0; if penalized { vocab.div_ceil(64) } else { 0 }];
+        if let Some((ds, _)) = &samp {
+            for (d, &w) in seen_host.iter_mut().zip(&ds.seen) {
+                *d = w;
+            }
+        }
         let end = self.ops.len();
         let tr = trace();
         let t_start = std::time::Instant::now();
@@ -731,7 +790,7 @@ impl CudaPlan<'_> {
                     be.launch(ch.f.part, (np, 1), 256, &mut args![lx, n, part])
                         && be.launch(ch.f.fin, (1, 1), 1024, &mut args![part, np, tok_out])
                 }
-                (Some(ds), Some((seen, w, csum, stash))) => {
+                (Some(ds), Some((seen, w, csum, stash, [hist, sc, cand]))) => {
                     let a = SampArgs {
                         logits: lx,
                         vocab,
@@ -744,6 +803,9 @@ impl CudaPlan<'_> {
                         w,
                         csum,
                         stash: stash[k % 2],
+                        hist,
+                        sc,
+                        cand,
                         cap: cap as u32,
                     };
                     samp_launch(be, &ch.f, ds, &a)
@@ -763,11 +825,17 @@ impl CudaPlan<'_> {
         let mut q: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         let (mut sub, mut kept, mut stopped, mut last, mut ok) = (0usize, 0usize, false, false, true);
         let (mut waited, mut picks) = (0f64, 0usize);
+        // Passes in flight: 2, or 1 for the 16 passes after one whose host chose (a pass queued
+        // behind such a pass ran from no token of the reply's and runs again: on a DGX Spark,
+        // where Llama-3.2-1B's top-p 0.95 at temperature 1 leaves many to the host, a pass lost
+        // each time made the chain slower than one-token steps).
+        let (mut depth, mut calm) = (2usize, 0usize);
         loop {
-            while ok && !stopped && !last && sub < max && q.len() < 2 && room(ms, sub) {
+            while ok && !stopped && !last && sub < max && q.len() < depth && room(ms, sub) {
                 let ds = samp.as_ref().map(|s| s.0);
                 if let Some((ds, draw)) = samp.as_mut()
                     && ds.temperature > 0.0
+                    && us.len() <= sub
                 {
                     us.push(draw(sub));
                 }
@@ -803,10 +871,9 @@ impl CudaPlan<'_> {
             // SAFETY: pass k has completed.
             let mut tok = unsafe { *(at(k, 16) as *const u32) };
             // A sampled pass with more candidates than the device ranks: the host chooses from
-            // the penalized logits it left, and the chain ends there (the pass queued after it
-            // ran from no token of the reply's: undone).
+            // the penalized logits it left (the pass queued after it is queued again below).
             let host_pick = samp.is_some() && unsafe { *(at(k, 24) as *const u32) } != 0;
-            if let (true, Some((ds, _)), Some((_, _, _, stash))) = (host_pick, samp.as_ref(), sb) {
+            if let (true, Some((ds, _)), Some((_, _, _, stash, _))) = (host_pick, samp.as_ref(), sb) {
                 let mut l = vec![0f32; vocab];
                 if !be.dtoh(&mut l, stash[k % 2]) {
                     ok = false;
@@ -835,12 +902,50 @@ impl CudaPlan<'_> {
                 o += 2 * row;
             }
             PASSES.fetch_add(1, Ordering::Relaxed);
+            if penalized {
+                seen_host[tok as usize / 64] |= 1 << (tok % 64);
+            }
             match on(tok) {
                 Chain::Go => {}
                 Chain::Last => last = true,
                 Chain::Stop => stopped = true,
             }
-            stopped |= host_pick;
+            if host_pick {
+                depth = 1;
+                calm = 0;
+            } else if depth == 1 {
+                calm += 1;
+                if calm >= 16 {
+                    depth = 2;
+                }
+            }
+            if host_pick && !stopped {
+                if last && !q.is_empty() {
+                    // (The pass queued after it ran from no token of the reply's: undone.)
+                    stopped = true;
+                } else if !last {
+                    // A pass queued after it ran from no token of the reply's: once it is done,
+                    // it is queued again (its uniform drawn already; Gated DeltaNet's passes
+                    // read the states they read before, Mamba-2's are put back first). The
+                    // host's token goes where the device's would have been, and into the
+                    // tokens seen.
+                    if let Some(k1) = q.pop_front() {
+                        ok &= unsafe { cu.cuEventSynchronize(rt.events[k1 % 2]) } == 0;
+                        ok = ok
+                            && (rt.snap.is_empty()
+                                || swap
+                                || ms.states.iter().zip(&rt.snap).all(|(&(p, n), &d)| {
+                                    let n64 = n as u64;
+                                    be.launch(ch.f.copy, (n.div_ceil(256) as u32, 1), 256, &mut args![d, p, n64])
+                                }));
+                        sub = k1;
+                    }
+                    unsafe { *(at(k, 16) as *mut u32) = tok };
+                    ok = ok
+                        && unsafe { cu.cuMemcpyHtoD_v2(ch.tok + 4 * (k % 2) as u64, at(k, 16) as *const c_void, 4) } == 0
+                        && (!penalized || be.htod(sb.map_or(0, |b| b.0), &seen_host));
+                }
+            }
         }
         ms.last = (self.id, 1);
         if kept > 0 {
@@ -1059,6 +1164,11 @@ mod tests {
         let w = be.alloc_zeroed(vmax * 4).unwrap();
         let csum = be.alloc_zeroed(vmax / 256).unwrap();
         let stash = be.alloc_zeroed(vmax * 4).unwrap();
+        let (thist, tsc, tcand) = (
+            be.alloc_zeroed((1 << 16) * 4).unwrap(),
+            be.alloc_zeroed(64).unwrap(),
+            be.alloc_zeroed(2 * CCAP * 8).unwrap(),
+        );
         let a = |vocab: usize| SampArgs {
             logits: x,
             vocab,
@@ -1071,6 +1181,9 @@ mod tests {
             w,
             csum,
             stash,
+            hist: thist,
+            sc: tsc,
+            cand: tcand,
             cap: CCAP as u32,
         };
         let mut seed = 5u64;
@@ -1173,8 +1286,94 @@ mod tests {
             }
         }
         eprintln!("{} picks on the device, {} left to the host", checked.0, checked.1);
+        // `OXINFER_SAMP_BENCH=1`: the device's time a pick (vocabulary of 128,256).
+        if std::env::var("OXINFER_SAMP_BENCH").is_ok_and(|v| v == "1") {
+            let vocab = 128_256usize;
+            let logits: Vec<f32> = (0..vocab).map(|_| lcg(&mut seed) * 30.0).collect();
+            for (name, ds) in [
+                (
+                    "greedy",
+                    DeviceSampling {
+                        temperature: 0.0,
+                        top_k: 0,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        repetition_penalty: 1.1,
+                        seen: vec![0; vocab / 64],
+                    },
+                ),
+                (
+                    "whole",
+                    DeviceSampling {
+                        temperature: 1.0,
+                        top_k: 0,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        repetition_penalty: 1.0,
+                        seen: Vec::new(),
+                    },
+                ),
+                (
+                    "top-k 64",
+                    DeviceSampling {
+                        temperature: 0.7,
+                        top_k: 64,
+                        top_p: 0.95,
+                        min_p: 0.0,
+                        repetition_penalty: 1.0,
+                        seen: Vec::new(),
+                    },
+                ),
+                (
+                    "top-p 0.9",
+                    DeviceSampling {
+                        temperature: 0.6,
+                        top_k: 0,
+                        top_p: 0.9,
+                        min_p: 0.0,
+                        repetition_penalty: 1.0,
+                        seen: Vec::new(),
+                    },
+                ),
+            ] {
+                assert!(be.htod(x, &logits));
+                assert!(be.htod(slots + 16, &[0.43f32]));
+                assert!(be.htod(seen_d, &vec![0u64; vocab.div_ceil(64)]));
+                let reps = 200;
+                assert!(samp_launch(&be, &f, &ds, &a(vocab)));
+                assert!(unsafe { be.cu.cuCtxSynchronize() } == 0);
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    assert!(samp_launch(&be, &f, &ds, &a(vocab)));
+                }
+                assert!(unsafe { be.cu.cuCtxSynchronize() } == 0);
+                eprintln!("{name}: {:.1} us a pick", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                // Each kernel alone (the inputs as the pick left them).
+                let (n, np) = (vocab as u32, vocab.div_ceil(1024) as u32);
+                let inv_t = 1.0 / ds.temperature.max(1e-3);
+                let pen = 1.0f32;
+                let (amax, uslot, flag, tok) = (slots + 8, slots + 16, slots + 24, slots);
+                let time = |what: &str, k: &dyn Fn() -> bool| {
+                    assert!(k());
+                    assert!(unsafe { be.cu.cuCtxSynchronize() } == 0);
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        assert!(k());
+                    }
+                    assert!(unsafe { be.cu.cuCtxSynchronize() } == 0);
+                    eprintln!("  {what}: {:.1} us", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                };
+                time("argmax", &|| {
+                    be.launch(f.part, (np, 1), 256, &mut args![x, n, part]) && be.launch(f.fin, (1, 1), 1024, &mut args![part, np, amax])
+                });
+                time("weights", &|| be.launch(f.w, (np, 1), 256, &mut args![x, n, amax, inv_t, w, csum]));
+                time("draw", &|| {
+                    be.launch(f.draw, (1, 1), 1024, &mut args![w, n, csum, np, uslot, tok, flag, seen_d, pen])
+                });
+            }
+        }
         assert!(checked.1 > 0 && checked.0 > checked.1);
-        for p in [x, part, slots, seen_d, w, csum, stash] {
+        for p in [x, part, slots, seen_d, w, csum, stash, thist, tsc, tcand] {
             unsafe { be.cu.cuMemFree_v2(p) };
         }
     }

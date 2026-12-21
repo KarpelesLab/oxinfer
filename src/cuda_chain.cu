@@ -603,163 +603,146 @@ __device__ __forceinline__ u64 rkey(float v, u32 i) { return ((u64)ordk(v) << 32
 
 #define CCAP 2048
 // A cut draw (`cut_candidates`, then `draw_prefix`) of the penalized logits `x` (`n`), with
-// `kk` (top-k: `n` for none), `top_p` and `min_p`: with top-k, the `kk` first by rank (a radix
-// select on the keys, the ties by token id); without, the tokens whose weight (`w`, from
-// `samp_w`) is at least `tau`, all of them when they are at most `cap` (at most `CCAP`), else
-// the first `cap` by rank, which serve when a cut (top-p or min-p) falls among them (the
-// prefix sums up to a cut are those of its first tokens alone). Ranked (a bitonic sort), their
-// weights' prefix sums in order, the cuts, the draw from `*uslot`. Otherwise (top-k past
-// `cap`, or no cut among the first `cap`): `*flag` set and the logits copied into `stash`
-// (the host chooses). A block of 1024.
-extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 n, const u32* amax, float inv_t, u32 kk, float top_p, float min_p,
-                                    const float* w, const float* csum, u32 nch, const float* uslot, u32* tok, u32* flag,
-                                    float* stash, u64* seen, float pen, u32 cap) {
+// `kk` (top-k: `n` for none), `top_p` and `min_p`, in five steps over the scalars `sc` ([0] tau,
+// [1] the weights' total as a float, [2] the threshold's 16-bit key, [3] the tokens taken, [4]
+// and [5] the candidates found above the threshold and at it):
+// - `samp_tau` (without top-k): the total of the weights (`samp_w`'s `w` and `csum`) and the
+//   threshold tau: the tokens taken are those whose weight is at least tau;
+// - `samp_hist`: the count of the tokens taken per 16 high bits of their rank key (`hist`);
+// - `samp_thr`: the largest 16-bit key at or above which `sel` of them are (with top-k
+//   `sel` is k; without, `cap`: all of them when they are at most `cap`, else the first
+//   `cap` by rank, which serve when a cut falls among them: the prefix sums up to a cut are
+//   those of its first tokens alone), and `hist` cleared again;
+// - `samp_compact`: those tokens' keys into `cand`, those above the threshold first, those at it
+//   from `cand + CCAP` (at most `CCAP` each);
+// - `samp_cut`: ranked (a bitonic sort), the first `sel`, their weights' prefix sums in order,
+//   the cuts, the draw from `*uslot`. More than `CCAP` candidates: without top-k, those above
+//   the threshold alone (the first by rank still). Otherwise (top-k with more than `CCAP`
+//   candidates, or no cut among the first): `*flag` set and the logits copied into `stash`
+//   (the host chooses).
+extern "C" __global__ void samp_tau(const float* csum, u32 nch, u32 n, float top_p, float min_p, u32* sc) {
+    double t = csum_total(csum, nch);
+    if (threadIdx.x == 0) {
+        float tau = min_p > 0.f ? min_p : 0.f;
+        if (top_p < 1.0f) tau = fmaxf(tau, __double2float_rn(__ddiv_rn(__dmul_rn(__dsub_rn(1.0, (double)top_p), t), (double)(2ull * n))));
+        sc[0] = __float_as_uint(tau);
+        sc[1] = __float_as_uint(__double2float_rn(t));
+    }
+}
+// A block of 256 per 1024 logits; `filt`: only the tokens of weight at least tau.
+extern "C" __global__ void samp_hist(const float* x, const float* w, u32 n, const u32* sc, u32 filt, u32* hist) {
+    float tau = __uint_as_float(sc[0]);
+    u32 lane = threadIdx.x % 32;
+    for (u32 j = 0; j < 4; j++) {
+        u32 i = blockIdx.x * 1024 + j * 256 + threadIdx.x;
+        bool act = i < n && (!filt || w[i] >= tau);
+        u32 bin = act ? ordk(x[i]) >> 16 : 0u;
+        u32 am = __ballot_sync(0xffffffffu, act);
+        if (act) {
+            u32 peers = __match_any_sync(am, bin);
+            if (lane == (u32)(__ffs(peers) - 1)) atomicAdd(&hist[bin], (u32)__popc(peers));
+        }
+    }
+}
+// A block of 1024 (64 bins a thread).
+extern "C" __global__ void __launch_bounds__(1024) samp_thr(u32* hist, u32 sel, u32* sc) {
+    __shared__ u32 ws[32];
+    __shared__ u32 s_tot;
+    u32 tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
+    // Thread t holds bins from the top: 65535 - 64 t down.
+    u32 top = 65535 - 64 * tid, mine = 0;
+    for (u32 k = 0; k < 64; k++) mine += hist[top - k];
+    // Inclusive scan from the top.
+    u32 inc = mine;
+    for (int o = 1; o < 32; o <<= 1) {
+        u32 v = __shfl_up_sync(0xffffffffu, inc, o);
+        if ((int)lane >= o) inc += v;
+    }
+    if (lane == 31) ws[wid] = inc;
+    __syncthreads();
+    if (wid == 0) {
+        u32 v = ws[lane], iv = v;
+        for (int o = 1; o < 32; o <<= 1) {
+            u32 u = __shfl_up_sync(0xffffffffu, iv, o);
+            if ((int)lane >= o) iv += u;
+        }
+        ws[lane] = iv - v;
+        if (lane == 31) s_tot = iv;
+    }
+    __syncthreads();
+    u32 before = ws[wid] + inc - mine, tot = s_tot;
+    if (tot <= sel) {
+        if (tid == 0) sc[2] = 0;
+    } else if (before < sel && before + mine >= sel) {
+        u32 c = before;
+        for (u32 k = 0; k < 64; k++) {
+            c += hist[top - k];
+            if (c >= sel) {
+                sc[2] = top - k;
+                break;
+            }
+        }
+    }
+    if (tid == 0) {
+        sc[3] = tot;
+        sc[4] = 0;
+        sc[5] = 0;
+    }
+    __syncthreads();
+    for (u32 k = 0; k < 64; k++) hist[top - k] = 0;
+}
+// A block of 256 per 1024 logits.
+extern "C" __global__ void samp_compact(const float* x, const float* w, u32 n, u32* sc, u32 filt, u64* cand) {
+    float tau = __uint_as_float(sc[0]);
+    u32 T = sc[2];
+    for (u32 j = 0; j < 4; j++) {
+        u32 i = blockIdx.x * 1024 + j * 256 + threadIdx.x;
+        if (i < n && (!filt || w[i] >= tau)) {
+            float v = x[i];
+            u32 b = ordk(v) >> 16;
+            if (b >= T) {
+                u32 k = atomicAdd(&sc[b > T ? 4 : 5], 1u);
+                if (k < CCAP) cand[(b > T ? 0 : CCAP) + k] = rkey(v, i);
+            }
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 n, const u32* amax, float inv_t, u32 kk, float top_p,
+                                                            float min_p, const u32* sc, const u64* cand, const float* uslot,
+                                                            u32* tok, u32* flag, float* stash, u64* seen, float pen, u32 cap) {
     __shared__ u64 keys[CCAP];
     __shared__ float pw[CCAP];
     __shared__ float ww[CCAP];
-    __shared__ u32 hist[256];
-    __shared__ u32 s_prefix, s_mask, s_need, s_cnt, s_eq, s_over, s_wc[32];
-    __shared__ float s_tw;
-    u32 tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
+    __shared__ u32 s_over;
+    u32 tid = threadIdx.x;
     if (cap > CCAP) cap = CCAP;
     float mx = x[*amax];
-    if (tid == 0) {
-        s_cnt = 0;
-        s_eq = 0;
-        s_over = 0;
-        s_tw = 0.f;
-    }
-    // Without top-k: tau and the count of tokens at or above it.
-    float tau = 0.f;
-    bool filt = false, partial = false;
-    u32 sel = kk;
-    if (kk >= n) {
-        double t = csum_total(csum, nch);
-        tau = min_p > 0.f ? min_p : 0.f;
-        if (top_p < 1.0f) tau = fmaxf(tau, __double2float_rn(__ddiv_rn(__dmul_rn(__dsub_rn(1.0, (double)top_p), t), (double)(2ull * n))));
-        if (tid == 0) s_tw = __double2float_rn(t);
-        u32 c = 0;
-#pragma unroll 8
-        for (u32 i = tid; i < n; i += blockDim.x) c += w[i] >= tau;
-        atomicAdd(&s_cnt, c);
-        __syncthreads();
-        u32 cnt = s_cnt;
-        __syncthreads();
-        if (cnt > cap) {
-            filt = partial = true;
-            sel = cap;
-        } else {
-            if (tid == 0) s_cnt = 0;
-            __syncthreads();
-            for (u32 i = tid; i < n; i += blockDim.x)
-                if (w[i] >= tau) keys[atomicAdd(&s_cnt, 1u)] = rkey(x[i], i);
-            __syncthreads();
-            if (tid == 0 && s_cnt == 0) {
+    u32 taken = sc[3], hi = sc[4], eq = sc[5];
+    bool topk = kk < n;
+    bool partial = !topk && taken > cap;
+    u32 sel = topk ? kk : (partial ? cap : taken);
+    // Those above the threshold alone when all would not fit (they are fewer than `sel`).
+    bool all = hi + eq <= CCAP;
+    if (!all) sel = hi;
+    u32 c = all ? hi + eq : hi;
+    if (tid == 0) s_over = (topk && kk > cap) || (!all && (!partial || hi == 0));
+    __syncthreads();
+    u32 cnt = 0;
+    if (!s_over) {
+        if (taken == 0) {
+            // (No token at or above tau: the most likely.)
+            if (tid == 0) {
                 u32 a = *amax;
                 keys[0] = rkey(x[a], a);
-                s_cnt = 1;
             }
+            c = sel = 1;
+        } else {
+            for (u32 j = tid; j < c; j += blockDim.x) keys[j] = j < hi ? cand[j] : cand[CCAP + j - hi];
         }
-    } else if (kk > cap) {
-        if (tid == 0) s_over = 1;
-    }
-    __syncthreads();
-    if ((kk < n || partial) && !s_over) {
-        // The `sel` first keys of the tokens taken (all, or those at or above tau): a radix
-        // select on the logits' order, 8 bits at a time (warp-aggregated counts), then the
-        // ties of the last key by increasing token id.
-        if (tid == 0) {
-            s_prefix = 0;
-            s_mask = 0;
-            s_need = sel;
-            s_cnt = 0;
-        }
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            for (u32 b = tid; b < 256; b += blockDim.x) hist[b] = 0;
-            __syncthreads();
-            u32 pf = s_prefix, mk = s_mask;
-            // (8 loads in flight a thread: one block's passes over the vocabulary wait on them.)
-            for (u32 base = 0; base < n; base += 8 * blockDim.x) {
-                u32 kv[8];
-                bool av[8];
-#pragma unroll
-                for (u32 j = 0; j < 8; j++) {
-                    u32 i = base + j * blockDim.x + tid;
-                    kv[j] = i < n ? ordk(x[i]) : 0u;
-                    av[j] = i < n && (kv[j] & mk) == pf && (!filt || w[i] >= tau);
-                }
-#pragma unroll
-                for (u32 j = 0; j < 8; j++) {
-                    u32 bin = (kv[j] >> shift) & 255;
-                    u32 am = __ballot_sync(0xffffffffu, av[j]);
-                    if (av[j]) {
-                        u32 peers = __match_any_sync(am, bin);
-                        if (lane == (u32)(__ffs(peers) - 1)) atomicAdd(&hist[bin], (u32)__popc(peers));
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                u32 need = s_need, cum = 0;
-                for (int b = 255; b >= 0; b--) {
-                    if (cum + hist[b] >= need) {
-                        s_need = need - cum;
-                        s_cnt += cum;
-                        s_prefix = pf | ((u32)b << shift);
-                        s_mask = mk | (255u << shift);
-                        break;
-                    }
-                    cum += hist[b];
-                }
-            }
-            __syncthreads();
-        }
-        // s_prefix: the key of the sel-th; s_cnt keys above it, s_need of its ties (the
-        // smallest ids) to take.
-        u32 T = s_prefix, above = s_cnt, need = s_need;
-        __syncthreads();
-        if (tid == 0) {
-            s_cnt = 0;
-            s_eq = 0;
-        }
-        __syncthreads();
-        // The keys above T, and the ties when they are exactly the `need` to take (in any order:
-        // the sort ranks them); the hist's last pass counted the ties.
-        bool all_eq = hist[T & 255] == need;
-#pragma unroll 8
-        for (u32 i = tid; i < n; i += blockDim.x) {
-            float v = x[i];
-            u32 k = ordk(v);
-            if ((k > T || (all_eq && k == T)) && (!filt || w[i] >= tau)) keys[atomicAdd(&s_cnt, 1u)] = rkey(v, i);
-        }
-        __syncthreads();
-        for (u32 base = 0; base < n && !all_eq; base += blockDim.x) {
-            u32 i = base + tid;
-            bool e = i < n && ordk(x[i]) == T && (!filt || w[i] >= tau);
-            u32 bal = __ballot_sync(0xffffffffu, e);
-            if (lane == 0) s_wc[wid] = __popc(bal);
-            __syncthreads();
-            u32 before = s_eq;
-            for (u32 k = 0; k < wid; k++) before += s_wc[k];
-            before += __popc(bal & ((1u << lane) - 1));
-            if (e && before < need) keys[above + before] = rkey(x[i], i);
-            __syncthreads();
-            if (tid == 0) {
-                u32 t = 0;
-                for (u32 k = 0; k < blockDim.x / 32; k++) t += s_wc[k];
-                s_eq += t;
-            }
-            __syncthreads();
-            if (s_eq >= need) break;
-        }
-        if (tid == 0) s_cnt = sel;
-    }
-    __syncthreads();
-    u32 cnt = s_cnt;
-    if (!s_over) {
+        cnt = sel < c ? sel : c;
         u32 P = 1;
-        while (P < cnt) P <<= 1;
-        for (u32 j = cnt + tid; j < P; j += blockDim.x) keys[j] = 0;
+        while (P < c) P <<= 1;
+        for (u32 j = c + tid; j < P; j += blockDim.x) keys[j] = 0;
         __syncthreads();
         // Bitonic sort, decreasing.
         for (u32 k = 2; k <= P; k <<= 1) {
@@ -767,10 +750,10 @@ extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 
                 for (u32 i = tid; i < P; i += blockDim.x) {
                     u32 l = i ^ j;
                     if (l > i) {
-                        u64 a = keys[i], c = keys[l];
+                        u64 a = keys[i], b = keys[l];
                         bool desc = (i & k) == 0;
-                        if (desc ? a < c : a > c) {
-                            keys[i] = c;
+                        if (desc ? a < b : a > b) {
+                            keys[i] = b;
                             keys[l] = a;
                         }
                     }
@@ -793,7 +776,7 @@ extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 
             u32 m = cnt;
             bool cut = false;
             if (top_p < 1.0f) {
-                float d = kk < n ? pw[kk - 1] : s_tw;
+                float d = topk ? pw[kk - 1] : __uint_as_float(sc[1]);
                 float target = __fmul_rn(top_p, d);
                 for (u32 r = 0; r < cnt; r++) {
                     if (pw[r] >= target) {

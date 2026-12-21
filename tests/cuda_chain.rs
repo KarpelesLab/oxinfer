@@ -329,7 +329,8 @@ where
 /// steps with the host's sampler from the same seed: the same tokens, the sampler left as the
 /// host's after the tokens taken (its generator and the tokens seen), and the next step's
 /// logits bit for bit: whole chains, stops in the middle, and with a cap of 16 candidates
-/// (`OXINFER_CUDA_CHAIN_CANDIDATES`) the passes whose host chooses (the chain ends after them).
+/// (`OXINFER_CUDA_CHAIN_CANDIDATES`) the passes whose host chooses (the pass queued after each
+/// runs again from the host's token).
 fn check_sampled<M: TextLm>(name: &str, model: &M, n: usize)
 where
     M::Sess: Clone,
@@ -408,8 +409,9 @@ where
         run(n, Some(1), None);
         run(5, None, None);
         if sname.starts_with("top-p") || sname.starts_with("min-p") {
-            // The host chooses the first pass's token: the chain keeps that pass.
-            assert_eq!(run(n, None, Some("16")), 1, "{name} {sname}: the host's choice ends the chain");
+            // The host chooses most passes' tokens (the pass queued after each queued again).
+            assert_eq!(run(n, None, Some("16")), n, "{name} {sname}: passes the host chose");
+            run(n, Some(5), Some("16"));
         }
     }
 }
