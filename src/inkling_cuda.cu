@@ -358,6 +358,24 @@ __device__ __forceinline__ float warp_max(float v) {
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
+// Programmatic dependent launch (`PDL_FUNCS` in `cuda.rs`): PDL_GO lets the grids after this one
+// launch, PDL_WAIT waits until the grids before it have ended and their writes are seen.
+#ifndef PDL_WAIT
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define PDL_GO() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define PDL_WAIT()
+#define PDL_GO()
+#endif
+#endif
+// A warp's rows (`bytes` from p) asked into L2 while its kernel waits for the grids before it
+// (weights: nothing before them writes them).
+__device__ __forceinline__ void pdl_prefetch(const u8* p, u64 bytes, u32 lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    for (u64 o = (u64)lane * 128; o < bytes; o += 32 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
+}
 
 // What a matvec stores for a row's sum `sm`: sm f, added to what is there in mode 1, the product
 // and the sum each rounded (written out so that every kernel of a format stores the same bits: a
@@ -3368,9 +3386,16 @@ template <int K, bool PAIR>
 __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode,
                                          u32 bx) {
     if constexpr (has_mvq<K>()) {
+        PDL_GO();
         u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         u32 r0 = (bx * (blockDim.x >> 5) + warp) * MVQ_ROWS;
         if (r0 >= n_out) return;
+        {
+            u64 nr = min((u32)MVQ_ROWS, n_out - r0);
+            pdl_prefetch(w.q + (u64)r0 * w.rb, nr * w.rb, lane);
+            if constexpr (PAIR) pdl_prefetch(w2.q + (u64)r0 * w2.rb, nr * w2.rb, lane);
+        }
+        PDL_WAIT();
         u32 nb = n_in / 32;
         const int4* xr = (const int4*)(xq + (u64)blockIdx.y * n_in);
         const float2* dr = xd + (u64)blockIdx.y * nb;
@@ -3950,6 +3975,8 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
 // x's rows (n floats, xs apart; grid (blocks, rows), a warp per block of 32) rounded to int8 for
 // `mvq_K`: rows of n bytes at xq, per block (d, d sum q) at xd (rows of n / 32).
 extern "C" __global__ void __launch_bounds__(256) dq8_x(const float* x, u32 n, u32 xs, u8* xq, float2* xd) {
+    PDL_GO();
+    PDL_WAIT();
     const float* r = x + (u64)blockIdx.y * xs;
     u32 lane = threadIdx.x & 31, nb = n / 32;
     u32 b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;

@@ -718,6 +718,35 @@ impl Memcpy3d {
     }
 }
 
+/// The kernels that wait for the grids before them (`PDL_WAIT`) before they touch memory: in a
+/// recorded graph they follow the node before them by a programmatic edge (programmatic
+/// dependent launch, compute capability 9.0 on), so their blocks are resident and waiting when
+/// the kernel before them lets them start (`PDL_GO`), instead of launching once it has ended.
+static PDL_FUNCS: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether recorded graphs take programmatic edges into the kernels that allow them
+/// ([`PDL_FUNCS`]; `OXINFER_CUDA_PDL=0`: none, every node after the one before it has ended).
+fn pdl_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_PDL").map_or(true, |v| v != "0"))
+}
+
+/// Marks the kernels `names` of `module` as waiting for the grids before them ([`PDL_FUNCS`]).
+fn pdl_mark(cu: &Cu, module: *mut c_void, names: &[String]) {
+    let mut v = PDL_FUNCS.write().unwrap_or_else(|p| p.into_inner());
+    for n in names {
+        let Ok(c) = CString::new(n.as_str()) else { continue };
+        let mut f = std::ptr::null_mut();
+        if unsafe { cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0 && !v.contains(&(f as usize)) {
+            v.push(f as usize);
+        }
+    }
+}
+
+fn pdl_func(f: *mut c_void) -> bool {
+    PDL_FUNCS.read().unwrap_or_else(|p| p.into_inner()).contains(&(f as usize))
+}
+
 std::thread_local! {
     /// While a decode plan records a step as a CUDA graph (`graph_begin`): the graph and its last
     /// node; launches on this thread become nodes after it instead of running.
@@ -787,6 +816,10 @@ dlsym::library! {
             #[optional]
             pub fn cuGraphDestroy(g: *mut c_void) -> c_int;
             #[optional]
+            pub fn cuGraphAddDependencies_v2(
+                g: *mut c_void, from: *const *mut c_void, to: *const *mut c_void, edges: *const [u8; 8], n: usize,
+            ) -> c_int;
+            #[optional]
             pub fn cuGraphAddMemcpyNode(
                 node: *mut *mut c_void, g: *mut c_void, deps: *const *mut c_void, n: usize, p: *const Memcpy3d, ctx: *mut c_void,
             ) -> c_int;
@@ -830,6 +863,17 @@ const NVRTC_CANDIDATES: &[&str] = &[
 /// (`[k][tok]`), then each thread accumulates a 4x4 register tile with float4 shared loads.
 /// The host pads the token count to a multiple of 64.
 const KERNEL_SRC: &str = r#"
+// Programmatic dependent launch (`PDL_FUNCS` in `cuda.rs`): PDL_GO lets the grids after this one
+// launch, PDL_WAIT waits until the grids before it have ended and their writes are seen (a kernel
+// marked as taking a programmatic edge calls it before it touches memory). Nothing before 9.0, and
+// in a launch without such an edge.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define PDL_GO() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define PDL_WAIT()
+#define PDL_GO()
+#endif
 struct Q4W { const unsigned char* q; const unsigned short* s; };
 struct Q8W { const signed char* q; const float* s; };
 struct BfW { const unsigned short* w; };
@@ -1922,6 +1966,8 @@ impl CudaBackend {
             unsafe { cu.cuModuleLoadData(&mut module, image.as_ptr() as *const c_void) },
             "cuModuleLoadData",
         )?;
+        // The decode kernels that wait for the grids before them (`PDL_WAIT` in `cuda_decode.cu`).
+        pdl_mark(&cu, module, &decode::pdl_kernels());
         let mut funcs = [std::ptr::null_mut(); 3];
         for (i, fname) in [c"gemm_bf", c"gemm_q8", c"gemm_q4"].iter().enumerate() {
             check(
@@ -2074,6 +2120,20 @@ impl CudaBackend {
         true
     }
 
+    /// Whether the driver adds programmatic edges to graphs (`cuGraphAddDependencies_v2`, CUDA
+    /// 12.3 on): asked once, with no edge, of graph `g`.
+    fn pdl_edges(&self, g: *mut c_void) -> bool {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: no edges given.
+        *OK.get_or_init(|| {
+            unsafe {
+                self.cu
+                    .cuGraphAddDependencies_v2(g, std::ptr::null(), std::ptr::null(), std::ptr::null(), 0)
+            }
+            .is_some()
+        })
+    }
+
     /// Ends the recording: the graph instantiated (None when nothing was recorded or it failed).
     pub(crate) fn graph_end(&self) -> Option<*mut c_void> {
         let (g, last) = GRAPH_REC.take()?;
@@ -2113,6 +2173,18 @@ impl CudaBackend {
             let p = KernelNodeParams::new(f, grid, block, shmem, params.as_mut_ptr());
             let mut node = std::ptr::null_mut();
             let n = (!last.is_null()) as usize;
+            // A kernel that waits for the grids before it: after the last node by a programmatic
+            // edge (from its programmatic port), so it launches when that one lets it.
+            if n == 1 && self.sm.0 >= 9 && pdl_on() && pdl_func(f) && self.pdl_edges(g) {
+                // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC, to port 0, CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+                let edge: [u8; 8] = [1, 0, 1, 0, 0, 0, 0, 0];
+                let ok = unsafe { self.cu.cuGraphAddKernelNode_v2(&mut node, g, std::ptr::null(), 0, &p) } == Some(0)
+                    && unsafe { self.cu.cuGraphAddDependencies_v2(g, &last, &node, &edge, 1) } == Some(0);
+                if ok {
+                    GRAPH_REC.set(Some((g, node)));
+                }
+                return ok;
+            }
             let ok = unsafe { self.cu.cuGraphAddKernelNode_v2(&mut node, g, &last, n, &p) } == Some(0);
             if ok {
                 GRAPH_REC.set(Some((g, node)));
@@ -2279,6 +2351,12 @@ impl CudaBackend {
         };
         match self.cached_module(&src, &format!("ggml-{{sm}}-{id}{tag}"), "ggml.cu") {
             Ok(module) => {
+                // (`mvq_body` and `dq8_x` wait for the grids before them.)
+                pdl_mark(
+                    &self.cu,
+                    module,
+                    &[format!("mvq_{id}"), format!("mvqp_{id}"), format!("mvq3_{id}"), "dq8_x".to_string()],
+                );
                 let get = |name: String| -> Option<*mut c_void> {
                     let c = CString::new(name).ok()?;
                     let mut f = std::ptr::null_mut();

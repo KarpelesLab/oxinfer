@@ -1883,6 +1883,36 @@ pub(super) fn mvqt_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQT").map_or(true, |v| v != "0"))
 }
 
+/// The kernels of `cuda_decode.cu` that wait for the grids before them before they touch memory
+/// (`PDL_WAIT`): in a recorded step they take a programmatic edge (`PDL_FUNCS` in `cuda.rs`).
+pub(super) fn pdl_kernels() -> Vec<String> {
+    let mut v: Vec<String> = [
+        "dnorm",
+        "dnorm_rt",
+        "dnorm_q8",
+        "dqk_rope",
+        "dattn_combine",
+        "dgdn_conv",
+        "dgdn_conv_r",
+        "dgdn_rule",
+        "dgdn_rule_r",
+        "dew",
+        "dglu",
+        "dmv_bf",
+        "dmv_q8",
+        "dmv_q4",
+        "dmv_q4a",
+        "dmv_f32",
+        "dmv_f32_t",
+    ]
+    .map(String::from)
+    .to_vec();
+    for (d, g) in [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)] {
+        v.push(format!("dattn_{d}_{g}"));
+    }
+    v
+}
+
 /// Whether a norm whose row the next matvec rounds to int8 does both in one launch
 /// (`dnorm_q8`; `OXINFER_CUDA_NORM_Q8=0`: the norm, then `dq8_x`, as before). Read as a plan is
 /// built (`dec_ab` sets it per engine).

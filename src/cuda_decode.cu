@@ -137,6 +137,14 @@ template <int AFF> struct WCQ4 {
 template <> struct WC<2> : WCQ4<0> {};
 template <> struct WC<3> : WCQ4<1> {};
 
+// Bytes from p asked into L2, a 128-byte line per lane at a time (a warp's weight rows while its
+// kernel waits for the grids before it, `PDL_WAIT`).
+__device__ __forceinline__ void dprefetch(const unsigned char* p, size_t bytes, unsigned int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    for (size_t o = (size_t)lane * 128; o < bytes; o += 32 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
+}
+
 template <int F>
 __device__ __forceinline__ void xload(const float* x, unsigned int c, float* v) {
     for (unsigned int i = 0; i < CH<F>::N; i += 8) x8(x, c * CH<F>::N + i, v + i);
@@ -170,8 +178,18 @@ __device__ __forceinline__ void dmv_out(float* y, float a, float b, unsigned int
 template <int F>
 __device__ __forceinline__ void dmv(DW w, DW w2, const float* x, float* y, unsigned int n_out, unsigned int n_in, unsigned int mode,
                                     const float* gate) {
+    PDL_GO();
     unsigned int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * DMV_NR;
     if (r0 >= n_out) return;
+    {
+        // The warp's rows asked into L2 while the grids before this one end (weights: nothing
+        // before them writes them).
+        size_t rb = (size_t)n_in * (F == 4 ? 4 : F == 0 ? 2 : 1) / (F == 2 || F == 3 ? 2 : 1), nr = min((unsigned int)DMV_NR, n_out - r0);
+        bool pair = mode == 2 || mode == 3;
+        dprefetch(w.q + r0 * rb, nr * rb, lane);
+        if (pair) dprefetch(w2.q + r0 * rb, nr * rb, lane);
+    }
+    PDL_WAIT();
     bool pair = mode == 2 || mode == 3;
     float a[DMV_NR], b[DMV_NR];
     for (int r = 0; r < DMV_NR; r++) { a[r] = 0.f; b[r] = 0.f; }
@@ -533,6 +551,8 @@ extern "C" __global__ void dtopk_t(const float* logits, float* sel, unsigned int
 // `ws`: floats between consecutive rows' weights (0: one weight vector for every row).
 struct DNP { unsigned int n; float eps; unsigned int has_w; unsigned int add; unsigned int x_stride; unsigned int o_stride; float pre; unsigned int ws; };
 __device__ __forceinline__ void dnorm_body(const float* x, float* out, const float* w, DNP p) {
+    PDL_GO();
+    PDL_WAIT();
     __shared__ float red[32];
     w += (size_t)blockIdx.x * p.ws;
     const float* xr = x + (size_t)blockIdx.x * p.x_stride;
@@ -560,6 +580,8 @@ extern "C" __global__ void dnorm_rt(const float* x, float* out, const float* w, 
 // rounds them to xq / xd (rows of n bytes and n / 32 scale pairs per token).
 extern "C" __global__ void dnorm_q8(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots,
                                     unsigned char* xq, float2* xd) {
+    PDL_GO();
+    PDL_WAIT();
     __shared__ float red[32];
     const float* xr = x + (size_t)blockIdx.y * xts;
     float* o = out + (size_t)blockIdx.y * ots;
@@ -658,6 +680,8 @@ extern "C" __global__ void dadd_norm_t(const float* y, float* x, float* out, con
 struct DQP { unsigned int nh, nkv, hd, half_rot, q_stride, k_off, v_off, interleaved, has_qn, has_kn, v_norm, v_from_k; float eps; unsigned int _p[3]; };
 extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, float* vc, float* kout, float* vout, const float* qn,
                                     const float* kn, const float* cs, const unsigned int* sp, DQP p) {
+    PDL_GO();
+    PDL_WAIT();
     __shared__ float buf[512];
     __shared__ float red[32];
     unsigned int h = blockIdx.x, i = threadIdx.x, hd = p.hd, pos = sp[0];
@@ -742,6 +766,8 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
 template <int D, int G, bool SEL = false>
 __device__ __forceinline__ void dattn_body(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part,
                                            const unsigned int* sp, DAP p, const unsigned int* idx = nullptr) {
+    PDL_GO();
+    PDL_WAIT();
     constexpr unsigned int HD = D * 32;
     __shared__ float sm[16];
     __shared__ float so[8 * HD];
@@ -1190,6 +1216,8 @@ extern "C" __global__ void dloop_blend_t(const float* a, const float* u, const f
     dloop_blend_body(a + t * as, u + t * us, v + t * vs, out + t * os, coef, n, has_u, eps);
 }
 extern "C" __global__ void dattn_combine(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd) {
+    PDL_GO();
+    PDL_WAIT();
     unsigned int len, lo, chunk, nsplit;
     attn_split(sp, p, len, lo, chunk, nsplit);
     if (nsplit <= 1) return;
@@ -1222,6 +1250,8 @@ extern "C" __global__ void dattn_combine(const float* part, float* out, const fl
 // passes alternate between two copies: `cuda_chain.rs`).
 __device__ __forceinline__ void dgdn_conv_body(const float* x, float* out, const float* si, float* so, const float* w, unsigned int dim,
                                                unsigned int kc, const float* bias) {
+    PDL_GO();
+    PDL_WAIT();
     unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= dim) return;
     float xv = x[ch];
@@ -1301,6 +1331,8 @@ __device__ __forceinline__ float dtg_sum(float v, unsigned int n, float* red) {
 // The state is read from `state` and written to `so` (the same buffer but in greedy chains).
 __device__ __forceinline__ void dgdn_rule_body(const float* c, const float* z, const float* b, const float* a, float* out,
                                                const float* state, float* so, const float* cst, DGR p) {
+    PDL_GO();
+    PDL_WAIT();
     __shared__ float qs[256], ks[256], red[1024], red2[32];
     unsigned int hv = blockIdx.x, tid = threadIdx.x;
     unsigned int hdk = p.hdk, hdv = p.hdv, np = hdk / 32;
@@ -1365,6 +1397,8 @@ extern "C" __global__ void dgdn_rule_r(const float* c, const float* z, const flo
 
 // ---- out = act(g) * u (SiLU, or tanh GELU).
 extern "C" __global__ void dglu(const float* g, const float* u, float* out, unsigned int n, unsigned int gelu) {
+    PDL_GO();
+    PDL_WAIT();
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float a = g[i];
@@ -1443,6 +1477,8 @@ __device__ __forceinline__ void dew_one(const float* a, const float* b, float* o
     else { float u = v * p0; out[i] = u / (1.0f + expf(-u)); }
 }
 extern "C" __global__ void dew(const float* a, const float* b, float* out, unsigned int n, unsigned int kind, float p0, float p1, float p2) {
+    PDL_GO();
+    PDL_WAIT();
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     dew_one(a, b, out, n, kind, p0, p1, p2, i);
