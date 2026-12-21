@@ -606,9 +606,9 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
     if m.n_in.is_multiple_of(QK_K) && crate::kernels::i8gemm::available() {
         use GgmlType::*;
         match m.kind {
-            Q6_K if TC <= 3 => return rows_q6::<TC>(m, x, y, ys, r0, r1),
-            Q8_0 if TC <= 3 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
             // (Any column group: the weights unpacked once for all of its tokens.)
+            Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
+            Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
             _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
             _ => {}
         }
@@ -770,6 +770,9 @@ unsafe fn rows_q8<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
     let n = m.n_in;
     for r in r0..r1 {
         let mut acc = [0f32; TC];
+        // Four tokens or more: their sums side by side ([`add_blocks_by_column`]).
+        let mut accv = _mm256_setzero_ps();
+        let mut tv = [_mm512_setzero_ps(); TC];
         for (sb, b) in m.row(r).as_chunks::<{ 8 * 34 }>().0.iter().enumerate() {
             let p = b.as_ptr();
             let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
@@ -788,16 +791,33 @@ unsafe fn rows_q8<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
                 let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
                 let scales = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(xs));
                 let p = _mm512_mul_ps(scales, _mm512_cvtepi32_ps(sum));
+                if TC >= 4 {
+                    // Lane 2b: block b's `p0 + p1` (the same bits either way round).
+                    tv[c] = _mm512_add_ps(p, _mm512_permute_ps::<0b10_11_00_01>(p));
+                    continue;
+                }
                 let mut terms = [0f32; 16];
                 _mm512_storeu_ps(terms.as_mut_ptr(), p);
                 for pair in terms.as_chunks::<2>().0 {
                     *a += pair[0] + pair[1];
                 }
             }
+            if TC >= 4 {
+                add_blocks_by_column(&tv, &mut accv);
+            }
         }
-        for (c, a) in acc.iter().enumerate() {
-            *y.add(c * ys + r) = *a;
-        }
+        store_cols::<TC>(&acc, accv, y, ys, r);
+    }
+}
+
+/// Row `r`'s outputs for TC tokens into `y[c * ys + r]`: `acc`, or from four tokens on the lanes
+/// of `accv`.
+#[inline(always)]
+unsafe fn store_cols<const TC: usize>(acc: &[f32; TC], accv: __m256, y: *mut f32, ys: usize, r: usize) {
+    let mut v = [0f32; 8];
+    _mm256_storeu_ps(v.as_mut_ptr(), accv);
+    for c in 0..TC {
+        *y.add(c * ys + r) = if TC >= 4 { v[c] } else { acc[c] };
     }
 }
 
@@ -807,15 +827,29 @@ fn b32_kind(kind: GgmlType) -> bool {
     matches!(kind, Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL)
 }
 
-/// Whether `t` tokens (3 or more) of `kind` go through [`rows_b32`] in one column group rather
-/// than side by side in [`rows_lanes`]: up to 7 (`OXINFER_B32_COLS`, to compare). (One thread,
-/// 4096 x 4096, ns per 256 weights and token, column group against lanes: Q4_0 3 tokens 4.4 /
-/// 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3 5.6 / 9.3, 5 4.1 / 5.5, 7 3.9 / 4.0, 8 3.7 /
-/// 3.5.)
-pub(super) fn b32_cols(kind: GgmlType, t: usize) -> bool {
+/// Whether `t` tokens (3 or more) of `kind` go through one column group of the VNNI row kernels
+/// ([`rows_b32`], [`rows_q8`], [`rows_q6`]) rather than side by side in [`rows_lanes`]: up to 7
+/// (`OXINFER_COLS`, to compare). (One thread, 4096 x 4096, ns per 256 weights and token, column
+/// group against lanes: Q4_0 3 tokens 4.4 / 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3
+/// 5.6 / 9.3, 5 4.1 / 5.5, 7 3.9 / 4.0, 8 3.7 / 3.5.)
+pub(super) fn wide_cols(kind: GgmlType, t: usize) -> bool {
+    use GgmlType::*;
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let max = *MAX.get_or_init(|| std::env::var("OXINFER_B32_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(7));
-    t <= max && b32_kind(kind) && crate::kernels::i8gemm::available() && b32_on()
+    let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(7));
+    t <= max && crate::kernels::i8gemm::available() && (matches!(kind, Q6_K | Q8_0) || (b32_kind(kind) && b32_on()))
+}
+
+/// Whether `t` tokens of `kind` go side by side in [`rows_lanes`] (where [`lanes_on`]): two
+/// tokens only per [`lanes_pair`]; three only for MXFP4, the others' four-row kernels ([`rows4`]) or
+/// VNNI row kernels being faster there; four or more unless [`wide_cols`].
+pub(super) fn lanes_for(kind: GgmlType, t: usize) -> bool {
+    match t {
+        0 | 1 => false,
+        2 => lanes_pair(),
+        _ if wide_cols(kind, t) => false,
+        3 => kind == GgmlType::MXFP4 || std::env::var_os("OXINFER_LANES3").is_some(),
+        _ => true,
+    }
 }
 
 /// Whether the VNNI decoders of the blocks of 32 are on (`OXINFER_B32=0`: the AVX2
@@ -1030,6 +1064,9 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
     let n = m.n_in;
     for r in r0..r1 {
         let mut acc = [0f32; TC];
+        // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
+        let mut accv = _mm256_setzero_ps();
+        let mut tv = [_mm512_setzero_ps(); TC];
         for (sb, b) in m.row(r).as_chunks::<210>().0.iter().enumerate() {
             let p = b.as_ptr();
             let d = _mm512_set1_ps(f16at(b, 208));
@@ -1051,15 +1088,68 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
                 let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), off);
                 let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+                if TC >= 4 {
+                    tv[c] = p;
+                    continue;
+                }
                 let mut terms = [0f32; 16];
                 _mm512_storeu_ps(terms.as_mut_ptr(), p);
                 *a += terms.iter().fold(0f32, |s, t| s + t);
             }
+            if TC >= 4 {
+                add_groups_by_column(&tv, &mut accv);
+            }
         }
-        for (c, a) in acc.iter().enumerate() {
-            *y.add(c * ys + r) = *a;
+        store_cols::<TC>(&acc, accv, y, ys, r);
+    }
+}
+
+/// `acc[c] += ((0 + t[c][0]) + t[c][1]) + ... + t[c][15]` for each column `c` (up to 8): the sum
+/// of [`rows_q6`]'s scalar loop in its order, the columns in the lanes of one register (the 8 x
+/// 16 terms transposed: 128-bit lanes by `unpack` and `shuffle`, then their halves).
+#[inline(always)]
+unsafe fn add_groups_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m256) {
+    let col = |c: usize| if c < TC { t[c] } else { _mm512_setzero_ps() };
+    // Per 128-bit lane j, for columns 4h..4h + 4: `e[h][m]` holds element 4j + m of each.
+    let quad = |h: usize| {
+        let (a, b, c, d) = (col(4 * h), col(4 * h + 1), col(4 * h + 2), col(4 * h + 3));
+        let (l0, h0) = (_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
+        let (l1, h1) = (_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
+        [
+            _mm512_shuffle_ps::<0x44>(l0, l1),
+            _mm512_shuffle_ps::<0xEE>(l0, l1),
+            _mm512_shuffle_ps::<0x44>(h0, h1),
+            _mm512_shuffle_ps::<0xEE>(h0, h1),
+        ]
+    };
+    let (e0, e1) = (quad(0), quad(1));
+    // `v[j][m]`: element 4j + m of the eight columns (columns 0-3 from `e0`, 4-7 from `e1`).
+    let mut v = [[_mm256_setzero_ps(); 4]; 4];
+    for m in 0..4 {
+        // [e0 lane 0, e0 lane 1, e1 lane 0, e1 lane 1] -> [e0 l0, e1 l0, e0 l1, e1 l1].
+        let lo = _mm512_shuffle_f32x4::<0b01_00_01_00>(e0[m], e1[m]);
+        let lo = _mm512_shuffle_f32x4::<0b11_01_10_00>(lo, lo);
+        let hi = _mm512_shuffle_f32x4::<0b11_10_11_10>(e0[m], e1[m]);
+        let hi = _mm512_shuffle_f32x4::<0b11_01_10_00>(hi, hi);
+        let half = |x: __m512, h: bool| {
+            _mm256_castsi256_ps(if h {
+                _mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(x))
+            } else {
+                _mm512_castsi512_si256(_mm512_castps_si512(x))
+            })
+        };
+        v[0][m] = half(lo, false);
+        v[1][m] = half(lo, true);
+        v[2][m] = half(hi, false);
+        v[3][m] = half(hi, true);
+    }
+    let mut sum = _mm256_setzero_ps();
+    for vj in &v {
+        for vm in vj {
+            sum = _mm256_add_ps(sum, *vm);
         }
     }
+    *acc = _mm256_add_ps(*acc, sum);
 }
 
 // ---- Q4_K and Q5_K on activations quantized per 256 (`quant::Q8K`) ----------------------------
@@ -1274,25 +1364,14 @@ pub(super) fn lanes_on() -> bool {
     })
 }
 
-/// Whether two tokens of `kind` go side by side too ([`rows_lanes`]) rather than through the
-/// pair kernel ([`rows`] with two tokens): where a pass of the lanes costs less than two
-/// tokens' multiplies after one unpacking. (`OXINFER_LANES2=all` / `none`: every format, none.)
-pub(super) fn lanes_pair(kind: GgmlType) -> bool {
-    static FORCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    match *FORCE.get_or_init(|| match std::env::var("OXINFER_LANES2").as_deref() {
-        Ok("all") => Some(true),
-        Ok("none") => Some(false),
-        _ => None,
-    }) {
-        Some(f) => f,
-        // (One thread, 2048 x 2048, ns per 256 weights and token, pairs against lanes: Q8_0
-        // 37 / 9.2, Q4_0 38 / 10, Q4_1 41 / 12, Q4_K 18.8 / 12.5, Q5_K 20.6 / 12.6, Q2_K
-        // 12.8 / 10.1; Q6_K 9.7 / 9.7, Q3_K 9.6 / 10.0, IQ4_XS 10.4 / 9.6, IQ3_XXS 20.8 / 20.5.)
-        // The blocks of 32 with their VNNI decoder ([`rows_b32`]) take two tokens there (4096 x
-        // 4096: Q4_0 4.8 against 10.6 for the lanes, Q5_1 6.5 against 13.8).
-        None if b32_kind(kind) && crate::kernels::i8gemm::available() && b32_on() => false,
-        None => kind.block_size() == QBLOCK || matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q2_K),
-    }
+/// Whether two tokens go side by side too ([`rows_lanes`]) rather than through the pair
+/// kernels ([`rows`] with two tokens): no (`OXINFER_LANES2=all`: yes, to compare). The pair
+/// kernels are level or ahead for every format. (One thread, 4096 x 4096, ns per 256 weights and
+/// token, pairs against lanes: Q8_0 4.3 / 9.7, Q2_K 7.1 / 10.5, MXFP4 7.8 / 10.6, Q4_0 4.8 /
+/// 10.6; Q6_K, Q3_K, IQ4_XS and the i-quants within 1%.)
+fn lanes_pair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_LANES2").is_ok_and(|v| v == "all"))
 }
 
 /// Rows `r0..r1` of `m` against the tokens of group `gi` of `la`, into `y[c * ys + r]` (`c` the
@@ -1770,11 +1849,13 @@ mod tests {
     #[test]
     fn wide_q6_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::Q6_K);
+        check_wide_groups(GgmlType::Q6_K);
     }
 
     #[test]
     fn wide_q8_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::Q8_0);
+        check_wide_groups(GgmlType::Q8_0);
     }
 
     #[test]
@@ -1782,13 +1863,14 @@ mod tests {
         use GgmlType::*;
         for kind in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL] {
             check_wide_rows(kind);
-            check_b32_groups(kind);
+            check_wide_groups(kind);
         }
     }
 
-    /// [`rows_b32`] on column groups of 4 to 8 tokens (several tokens' decoding).
-    fn check_b32_groups(kind: GgmlType) {
-        if !crate::kernels::i8gemm::available() || !b32_on() {
+    /// The VNNI row kernels ([`rows_b32`], [`rows_q8`], [`rows_q6`]) on column groups of 4 to 8
+    /// tokens (several tokens' decoding).
+    fn check_wide_groups(kind: GgmlType) {
+        if !crate::kernels::i8gemm::available() || (b32_kind(kind) && !b32_on()) {
             return;
         }
         let mut seed = 211;
