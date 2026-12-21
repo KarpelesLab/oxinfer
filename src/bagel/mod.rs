@@ -26,6 +26,8 @@
 
 pub mod llm;
 pub mod siglip;
+#[doc(hidden)]
+pub mod tiny;
 
 use crate::clock::Instant;
 use crate::flux::vae::Vae;

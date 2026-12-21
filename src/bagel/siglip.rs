@@ -104,6 +104,10 @@ pub struct Vit<'a> {
 impl<'a> Vit<'a> {
     pub fn load(cfg: VitConfig, files: &'a ModelFiles, llm_hidden: usize, quant: Quant) -> Result<Self> {
         let (d, inter, p) = (cfg.hidden_size, cfg.intermediate_size, cfg.patch);
+        // (The attention splits the width in heads; the pictures are cut in patches.)
+        if cfg.heads == 0 || !d.is_multiple_of(cfg.heads) || p == 0 {
+            bail!("SigLIP config: width {d} in {} heads, patches of {p}", cfg.heads);
+        }
         let pre = "vit_model.vision_model";
         let lin = |n: &str, o: usize, i: usize| Proj::load(files, n, o, i, quant, true);
         let mut layers = Vec::with_capacity(cfg.layers);
