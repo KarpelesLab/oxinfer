@@ -1368,6 +1368,11 @@ pub(crate) fn render_turns(
         }
         // (The last turn was tool results: their generation prompt ends the text.)
         let results = i > 0 && rest[i - 1].role == Role::Tool;
+        // What opened the reply's thinking after them is taken back: no reply is generated
+        // there, a past one or a user message follows (Gemma 4's `<|channel>thought\n`).
+        if results && let Some(open) = results_thinking_open(fmt, think) {
+            text.strip_suffix(&open);
+        }
         match m.role {
             Role::User => {
                 let mut content = chat::Prompt::new();
@@ -1924,6 +1929,21 @@ pub(crate) fn results_generation_prompt(fmt: &dyn ChatFormat, think: bool) -> Op
     (!g.is_empty()).then(|| g.to_string())
 }
 
+/// What tool results end with in thinking mode beyond what they end with otherwise, when they
+/// end the same way but for it: what opens the reply's thinking (Gemma 4's
+/// `<|channel>thought\n`, its template's generation prompt after results in thinking mode).
+/// None when thinking is off or the format has no such opening.
+pub(crate) fn results_thinking_open(fmt: &dyn ChatFormat, think: bool) -> Option<String> {
+    if !think {
+        return None;
+    }
+    let r = [ToolResult::new("t", "\u{2}")];
+    let (on, off) = (fmt.tool_results(&r, true), fmt.tool_results(&r, false));
+    on.strip_prefix(off.as_str())
+        .filter(|o| !o.is_empty() && !off.is_empty())
+        .map(str::to_string)
+}
+
 /// What a tool result that held only attachments says once `hoist_tool_media` moved them.
 pub(crate) const TOOL_MEDIA_BELOW: &str = "(the result is attached below)";
 
@@ -2279,6 +2299,28 @@ mod template_match {
             Message::tool("get_weather", "Sunny"),
             Message::user("U"),
         ]
+    }
+
+    /// Gemma 4 in thinking mode: what follows tool results when no reply is generated there (a
+    /// user message, a past reply) takes back the thought channel their generation prompt
+    /// opened, as its template writes them. Before: `<tool_response|><|channel>thought\n<turn|>`,
+    /// and a past answer after the results read as its thinking.
+    #[test]
+    fn gemma4_after_results_in_thinking_mode() {
+        let response = "<|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>";
+        for fmt in [&chat::GemmaChat as &dyn ChatFormat, &chat::GemmaChatLarge] {
+            let p = prompt(fmt, true, &weather(), &results_then_user()).unwrap();
+            let tail = format!("{response}<turn|>\n<|turn>user\nU<turn|>\n<|turn>model\n");
+            assert!(p.ends_with(&tail), "{p}");
+            let mut m = results_then_user();
+            m.insert(3, Message::assistant("It is sunny."));
+            let p = prompt(fmt, true, &weather(), &m).unwrap();
+            let tail = format!("{response}It is sunny.<turn|>\n<|turn>user\nU<turn|>\n<|turn>model\n");
+            assert!(p.ends_with(&tail), "{p}");
+            // The generation prompt after results opens it still.
+            let p = prompt(fmt, true, &weather(), &m[..3]).unwrap();
+            assert!(p.ends_with(&format!("{response}<|channel>thought\n")), "{p}");
+        }
     }
 
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
