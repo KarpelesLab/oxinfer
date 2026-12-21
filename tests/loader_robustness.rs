@@ -1957,6 +1957,7 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("whisper", "generation_config.json", "/task_to_id/transcribe", json!(1u64 << 20)),
         ("depth-pro", "config.json", "/reassembled_blocks/0", json!(1)),
         ("depth-pro", "config.json", "/reassembled_blocks/3", json!(0)),
+        ("snac", "config.json", "/vq_strides/1", json!(0)),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)

@@ -89,6 +89,10 @@ impl SnacConfig {
         if cfg.vq_strides.is_empty() || cfg.decoder_rates.is_empty() {
             bail!("SNAC config without codebooks or decoder rates");
         }
+        // (Each codebook's rate divides the frames: 4 2 1 at 24 kHz.)
+        if cfg.vq_strides.contains(&0) {
+            bail!("SNAC config with a vq stride of 0 ({:?})", cfg.vq_strides);
+        }
         Ok(cfg)
     }
     pub fn latent_dim(&self) -> usize {
