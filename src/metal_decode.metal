@@ -708,6 +708,13 @@ inline void mv_store(float a, float b, device float* y, uint mode, uint o, uint 
         float l = gate[0];
         float r = l * precise::tanh(max(a, 0.f) / l);
         y[o] = r * r;
+    } else if (mode == 11) {
+        // The routed experts' sum a and the gated shared expert's raw sum already in y (stored
+        // beside their pair kernel, see `MOp::Experts::side`): AddGated's arithmetic after the sum
+        // stored, y = a + y / (1 + exp(-*gate)).
+        float t = a;
+        t += y[o] / (1.0f + exp(-gate[0]));
+        y[o] = t;
     } else y[o] += a / (1.0f + exp(-gate[0]));
 }
 template <int NR, int KS>
@@ -1128,6 +1135,13 @@ inline void mvk_out(device float* y, uint o, uint mode, float a, float b, device
         float l = gate[0];
         float r = l * precise::tanh(max(a, 0.f) / l);
         y[o] = r * r;
+    } else if (mode == 11) {
+        // The routed experts' sum a and the gated shared expert's raw sum already in y (stored
+        // beside their pair kernel, see `MOp::Experts::side`): AddGated's arithmetic after the sum
+        // stored, y = a + y / (1 + exp(-*gate)).
+        float t = a;
+        t += y[o] / (1.0f + exp(-gate[0]));
+        y[o] = t;
     } else y[o] += a / (1.0f + exp(-gate[0]));
 }
 // K-quants (Q4_K, Q5_K): the chunk's 32 quants as half (exact) and its super-block scale, min and the
@@ -2729,26 +2743,70 @@ kernel void pf_norm_half(device const float* x [[buffer(0)]], device float* out 
 // chosen expert ids (as uint bits) then their weights. Pair kernels: threadgroup (row, slot s)
 // computes act[s] = silu(gate_e x) * (up_e x) (fused gate / up tables: up rows after r2off rows of
 // the same matrix; mode 9, squared ReLU: relu(gate_e x)^2, the second matrix unread); sum kernels: y += sum over slots of weight_s * (down_e act[s]).
+// The sum kernels' gate (mode 11: the shared expert's gate logit, p._p floats from sel).
+#define XGATE(SEL) (p.mode == 11u ? (SEL) + (int)p._p : (SEL))
 struct EPX { device const uchar* q; device const uchar* s; device const uchar* o; device const uchar* _p; };
 #define MVX_SIG(NAME) \
 kernel void NAME(device const EPX* tab [[buffer(0)]], device const EPX* tab2 [[buffer(1)]], device const float* x [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MV& p [[buffer(4)]], device const float* sel [[buffer(5)]], \
                  uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                  uint lane [[thread_index_in_simdgroup]])
-#define MVX(NAME, T, X, CH, MAKE) \
-MVX_SIG(NAME##_pair) { threadgroup float red[2]; \
-    uint s = tg.y; EPX e = tab[as_type<uint>(sel[s])], e2 = tab2[as_type<uint>(sel[s])]; \
+// The pair kernels with the router's top k folded in (`_pairr`, `_pairsr`: one-token plans, see
+// `MOp::Experts::route`): the router's logits at `rl`, `sel` written (by threadgroup (0, 0)'s
+// SIMD-group 0) for the sum kernel after them.
+struct RP { uint n; uint k; uint _p0; uint _p1; };
+#define MVXR_SIG(NAME) \
+kernel void NAME(device const EPX* tab [[buffer(0)]], device const EPX* tab2 [[buffer(1)]], device const float* x [[buffer(2)]], \
+                 device float* y [[buffer(3)]], constant MV& p [[buffer(4)]], device float* sel [[buffer(5)]], \
+                 device const float* rl [[buffer(6)]], constant RP& rp [[buffer(7)]], \
+                 uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]])
+// dec_topk's picks by one SIMD-group (n <= 256 logits, 8 a lane): the largest left, ties to the
+// lower index, in that order (dec_topk's of finite logits), up to slot s, whose expert it
+// returns. The writer picks all k and stores dec_topk's ids and softmax weights (its arithmetic,
+// the chosen logits parked in the weights' places) into `sel`.
+inline uint route_slot(device const float* logits, constant RP& rp, uint s, bool writer, uint lane, device float* sel) {
+    float v[8];
+    for (uint q = 0; q < 8; q++) {
+        uint j = q * 32 + lane;
+        v[q] = j < rp.n ? logits[j] : -INFINITY;
+    }
+    uint last = writer ? rp.k - 1 : s, id = 0;
+    for (uint j = 0; j <= last; j++) {
+        float lm = v[0];
+        for (uint q = 1; q < 8; q++) lm = max(lm, v[q]);
+        float m = simd_max(lm);
+        uint li = 0xffffffffu;
+        for (uint q = 0; q < 8; q++) li = min(li, v[q] == m ? q * 32 + lane : 0xffffffffu);
+        uint idx = simd_min(li);
+        for (uint q = 0; q < 8; q++) if (q * 32 + lane == idx) v[q] = -INFINITY;
+        if (j == s) id = idx;
+        if (writer && lane == 0) { sel[j] = as_type<float>(idx); sel[rp.k + j] = m; }
+    }
+    if (writer && lane == 0) {
+        uint k = rp.k;
+        float m = sel[k], t = 0.f;
+        for (uint j = 0; j < k; j++) { float e = exp(sel[k + j] - m); sel[k + j] = e; t += e; }
+        for (uint j = 0; j < k; j++) sel[k + j] = sel[k + j] / t;
+    }
+    return id;
+}
+#define MVX_PAIR_BODY(T, X, CH, MAKE, EID) { threadgroup float red[2]; \
+    uint s = tg.y, eid = (EID); EPX e = tab[eid], e2 = tab2[eid]; \
     float acc[1] = { 0.f }, acc2[1] = { 0.f }; \
     T f = MAKE(e); T f2 = MAKE(e2); \
     mv_acc<T, X, CH, 1, 1>(f, f2, p.mode != 9u, p._p, x, p.n_in, p.n_out, tg.x, sg, lane, acc, acc2, 1.f); \
-    mv_finish<1, 1>(acc, acc2, y + (ulong)s * p.n_out * (p.mode == 5u ? 2u : 1u), p.mode, tg.x, p.n_out, sg, lane, red, sel + 2 * p.ldy); } \
+    mv_finish<1, 1>(acc, acc2, y + (ulong)s * p.n_out * (p.mode == 5u ? 2u : 1u), p.mode, tg.x, p.n_out, sg, lane, red, sel + 2 * p.ldy); }
+#define MVX(NAME, T, X, CH, MAKE) \
+MVX_SIG(NAME##_pair) MVX_PAIR_BODY(T, X, CH, MAKE, as_type<uint>(sel[tg.y])) \
+MVXR_SIG(NAME##_pairr) MVX_PAIR_BODY(T, X, CH, MAKE, route_slot(rl, rp, tg.y, tg.x == 0 && tg.y == 0, lane, sel)) \
 MVX_SIG(NAME##_sum) { threadgroup float red[2]; \
     float acc[1] = { 0.f }, acc2[1] = { 0.f }; \
     for (uint s = 0; s < p.ldy; s++) { \
         EPX e = tab[as_type<uint>(sel[s])]; T f = MAKE(e); \
         mv_acc<T, X, CH, 1, 1>(f, f, false, 0, x + (ulong)s * p.n_in, p.n_in, p.n_out, tg.x, sg, lane, acc, acc2, sel[p.ldy + s]); \
     } \
-    mv_finish<1, 1>(acc, acc2, y, p.mode, tg.x, p.n_out, sg, lane, red, sel); }
+    mv_finish<1, 1>(acc, acc2, y, p.mode, tg.x, p.n_out, sg, lane, red, XGATE(sel)); }
 // The pair kernel with a SIMD-group per round of the lanes' chunks (`_pairs`, rows of 2 to 4
 // rounds: up to 128 chunks; M3-class GPUs, see `split_pair_threads`): SIMD-group j computes lane
 // l's chunk 32 j + l of both rows, the rounds' values meet in threadgroup memory, and SIMD-group 0
@@ -2757,8 +2815,10 @@ MVX_SIG(NAME##_sum) { threadgroup float red[2]; \
 // Ultra, Qwen4-35B-A3B's 2048-input gate / up rows, `decode_experts_bench`: Q4_K 22.2 -> 20.0 us
 // a layer, Q5_K 24.5 -> 23.4.)
 #define MVXQ(NAME, T, X, CH, MAKE) \
-MVX_SIG(NAME##_pairs) { _Pragma("clang fp contract(off)") threadgroup float red[2]; threadgroup float part[2][4][32]; \
-    uint s = tg.y, row = min(tg.x, p.n_out - 1); EPX e = tab[as_type<uint>(sel[s])], e2 = tab2[as_type<uint>(sel[s])]; \
+MVX_SIG(NAME##_pairs) MVXQ_BODY(T, X, CH, MAKE, as_type<uint>(sel[tg.y])) \
+MVXR_SIG(NAME##_pairsr) MVXQ_BODY(T, X, CH, MAKE, route_slot(rl, rp, tg.y, tg.x == 0 && tg.y == 0 && sg == 0, lane, sel))
+#define MVXQ_BODY(T, X, CH, MAKE, EID) { _Pragma("clang fp contract(off)") threadgroup float red[2]; threadgroup float part[2][4][32]; \
+    uint s = tg.y, row = min(tg.x, p.n_out - 1), eid = (EID); EPX e = tab[eid], e2 = tab2[eid]; \
     T f = MAKE(e); T f2 = MAKE(e2); \
     uint nch = p.n_in / CH, c = sg * 32 + lane; bool pr = p.mode != 9u; \
     float m = 0.f, m2 = 0.f; \
@@ -2865,7 +2925,7 @@ MVX_SIG(NAME##_sum) { threadgroup float red[2 * RPS * KS]; \
         EPX e = tab[as_type<uint>(sel[s])]; T f = MAKE(e); \
         a += sel[p.ldy + s] * xt_run<T, X, CH, RPS, KS>(f, row, x + (ulong)s * p.n_in, p.n_in, sg, lane); \
     } \
-    if (xt_reduce<RPS, KS>(a, b, sg, lane, red)) mv_store(a, b, y, p.mode, row, p.n_out, sel); }
+    if (xt_reduce<RPS, KS>(a, b, sg, lane, red)) mv_store(a, b, y, p.mode, row, p.n_out, XGATE(sel)); }
 // ---- MoE expert sums of several tokens in one dispatch (the rows of a batched decode step, a
 // verification pass): threadgroup (token t, row block) computes token t's weighted sum over its
 // slots with exactly the one-token sum kernel's arithmetic (the same inline bodies), so each token
@@ -2902,7 +2962,7 @@ MVXB_SIG(NAME##_bsum) { threadgroup float red[2]; \
     } \
     float v = acc[0]; \
     for (uint o = 1; o < 16; o *= 2) v += simd_shuffle_xor(v, o); \
-    if (c == 0) mv_store(v, 0.f, (YBASE), p.mode, row, p.n_out, (SEL));
+    if (c == 0) mv_store(v, 0.f, (YBASE), p.mode, row, p.n_out, XGATE(SEL));
 #define MVXS(NAME, T, X, CH, MAKE) \
 MVX_SIG(NAME##_sum16) { \
     MVXS_SUM(T, X, CH, MAKE, x, y, sel, tg.x * 8 + sg * 2) } \

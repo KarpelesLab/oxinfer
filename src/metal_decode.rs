@@ -1261,6 +1261,123 @@ fn dec_hc_post_norm(g: &Graph) -> Vec<u8> {
     v
 }
 
+/// `dec_moe_fuse`'s marks: a Route whose top k the experts' pair kernel takes (the Route emits its
+/// matvec alone), the Experts that take it.
+const MOE_ROUTE: u8 = 1;
+/// The shared expert's down projection run beside the pair kernel (`MOp::Experts::side`): on that
+/// Linear and on the Experts.
+const MOE_SIDE: u8 = 2;
+/// With [`MOE_SIDE`], experts that stored their sum: the down rows store theirs (raw, `Store`) and
+/// the experts' sums add after them (`Add`, or `SumAddGated` for a gated shared expert).
+const MOE_STORE: u8 = 4;
+
+/// One-token plans: a MoE block (`Op::Route`, a shared expert's gate / up pair and its down
+/// projection into the routed experts' `y`, `Op::Experts`) in three stages instead of five: the
+/// router's matvec with the shared pair, the routed pairs (taking the top k: `_pairr` / `_pairsr`)
+/// with the shared down rows, the routed sums. The marks of each op and the order to compile the
+/// ops in (the shared pair before the experts). The same bits: `dec_topk`'s picks and weights, the
+/// matvecs' sums, added into `y` in the same order; where the experts stored and the shared expert
+/// added, the shared expert's raw rows go into `y` first and the sums do AddGated's arithmetic
+/// on them (`MvMode::SumAddGated`: a fused multiply-add here, so a gated value stored first and
+/// added second would round otherwise). `OXINFER_DEC_MOE_FUSE=0`: the separate stages (`route`
+/// / `side`: one of the two).
+fn dec_moe_fuse(g: &Graph) -> (Vec<u8>, Vec<usize>) {
+    let n = g.ops.len();
+    let mut m = vec![0u8; n];
+    let mut order: Vec<usize> = (0..n).collect();
+    let only = std::env::var("OXINFER_DEC_MOE_FUSE").unwrap_or_default();
+    if only == "0" || g.gate.is_some() {
+        return (m, order);
+    }
+    let (route_on, side_on) = (only != "side", only != "route");
+    let end = g.head_from.min(n);
+    for i in 0..end {
+        let Op::Route {
+            x,
+            n_exp,
+            k,
+            logits,
+            sel,
+            expert_scale: None,
+            sigmoid: None,
+            ..
+        } = g.ops[i]
+        else {
+            continue;
+        };
+        if n_exp > 256 || k == 0 || k > 32 {
+            continue;
+        }
+        let Some(j) = (i + 1..(i + 4).min(end)).find(|&j| matches!(&g.ops[j], Op::Experts(ex) if ex.sel == sel)) else {
+            continue;
+        };
+        let Op::Experts(ex) = &g.ops[j] else { continue };
+        if ex.edits.is_some() || ex.lora.is_some() || ex.x != x || ex.relu2 {
+            continue;
+        }
+        // Only matvecs in between, leaving the selection and the logits alone.
+        let lin_ok = |o: &Op| matches!(*o, Op::Linear { x: lx, y, .. } if lx.buf != sel.buf && y.buf != sel.buf && y.buf != logits.buf);
+        if !g.ops[i + 1..j].iter().all(lin_ok) {
+            continue;
+        }
+        if route_on {
+            m[i] |= MOE_ROUTE;
+            m[j] |= MOE_ROUTE;
+        }
+        // The shared expert: its pair p on the experts' input, its down projection d into their y.
+        let pair_out = |p: usize| match g.ops.get(p) {
+            Some(&Op::Linear {
+                w2: Some(_),
+                x: px,
+                y: a,
+                mode: LinMode::SiluPair | LinMode::GeluPair,
+                ..
+            }) if px == x && ![ex.act.buf, sel.buf, logits.buf, ex.y.buf, x.buf].contains(&a.buf) => Some(a),
+            _ => None,
+        };
+        let down_ok = |d: usize, a: View| match g.ops.get(d) {
+            Some(&Op::Linear {
+                w2: None,
+                x: dx,
+                y: dy,
+                mode,
+                ..
+            }) => {
+                let gate_ok = match mode {
+                    LinMode::AddGated(v) => ![ex.y.buf, ex.act.buf, sel.buf].contains(&v.buf),
+                    LinMode::Add => true,
+                    _ => false,
+                };
+                gate_ok && dx == a && dy == ex.y && ![x.buf, ex.act.buf, sel.buf, logits.buf, a.buf].contains(&ex.y.buf)
+            }
+            _ => false,
+        };
+        // (pair, down, whether the experts stored: the down rows then store)
+        let shared = if j == i + 3 && ex.add {
+            // Route, pair, down (adding), experts adding: the down rows still add first.
+            Some((i + 1, i + 2, false))
+        } else if j == i + 1 && !ex.add {
+            // Route, experts storing, pair, down adding.
+            Some((i + 2, i + 3, true))
+        } else if j == i + 2 && !ex.add {
+            Some((i + 1, i + 3, true))
+        } else {
+            None
+        };
+        let Some((p, d, store)) = shared.filter(|_| side_on) else {
+            continue;
+        };
+        if d >= end || !pair_out(p).is_some_and(|a| down_ok(d, a)) {
+            continue;
+        }
+        m[d] |= MOE_SIDE | if store { MOE_STORE } else { 0 };
+        m[j] |= MOE_SIDE | if store { MOE_STORE } else { 0 };
+        // Route, pair, experts, down.
+        order[i..=i + 3].copy_from_slice(&[i, p, j, d]);
+    }
+    (m, order)
+}
+
 /// Norms a prefill plan's fused AddNorms make too (`MOp::AddNormHalf::ex`): for each AddNorm that
 /// takes `pf_add_norm_half` (its next norm feeding the next op's GEMM), up to two later RMSNorms of
 /// its new residual `x` (one row, no add, no pre-scale, the same `n` and `eps`) with only GEMMs,
@@ -1744,6 +1861,10 @@ pub(crate) enum MvMode {
     /// Mistral 5's clamped squared ReLU, `(l tanh(relu(Wx) / l))^2`, the clamp `l` at the gate
     /// buffer (one for every token).
     SqTanhClamp = 10,
+    /// The routed experts' sums (`_sum`, `_sum16`) after a gated shared expert's raw down rows
+    /// stored in y beside their pair kernel (`MOp::Experts::side`): `y = sum + y / (1 +
+    /// exp(-g))`, AddGated's arithmetic, `g` at `MvParams::_p` floats from the selection.
+    SumAddGated = 11,
 }
 
 impl MetalBackend {
@@ -3191,6 +3312,15 @@ enum MOp {
         tb: Option<Id>,
         /// Runtime LoRA updates of the experts (`Experts::lora`).
         lora: Option<Box<XLora>>,
+        /// One-token plans: the router's top k in the pair kernel (`_pairr` / `_pairsr`, which
+        /// write `sel` for the sums): the logits' arena offset, their count and k.
+        route: Option<(usize, u32, u32)>,
+        /// One-token plans: a shared expert's down rows encoded beside the pair kernel, before
+        /// the sums add into the same y (see `dec_moe_fuse`).
+        side: Option<Box<MOp>>,
+        /// With `side` storing a gated shared expert's raw rows: the gate's arena offset (the
+        /// sums then take `MvMode::SumAddGated`).
+        sum_gate: Option<usize>,
     },
     QkRope {
         pipe: Id,
@@ -4441,7 +4571,7 @@ impl MetalBackend {
             }
         };
         // Streaming: the first compiled op of each graph op, and the matvecs of streamed weights.
-        let mut op_mop: Vec<usize> = Vec::with_capacity(g.ops.len());
+        let mut op_mop: Vec<usize> = vec![0; g.ops.len()];
         let mut streamed: Vec<StreamedMv> = Vec::new();
         let mut experts: Vec<StreamedExperts> = Vec::new();
         let mut max_len = usize::MAX;
@@ -4488,8 +4618,17 @@ impl MetalBackend {
         let hc_up = if pf { vec![0u8; g.ops.len()] } else { dec_hc_up(g) };
         // Decode plans: hyper-connection writes with the next read's norms.
         let hc_post = if pf { vec![0u8; g.ops.len()] } else { dec_hc_post_norm(g) };
-        for (i, op) in g.ops.iter().enumerate() {
-            op_mop.push(ops.len());
+        // One-token plans: MoE blocks in three stages (and the order to compile the ops in).
+        let (moe, order) = if mt {
+            (vec![0u8; g.ops.len()], (0..g.ops.len()).collect())
+        } else {
+            dec_moe_fuse(g)
+        };
+        // The routing a marked Route left to its experts: (logits, experts, k).
+        let mut moe_route: Option<(View, usize, usize)> = None;
+        for &i in &order {
+            let op = &g.ops[i];
+            op_mop[i] = ops.len();
             if tail_skip(i) {
                 // (Computed by the layer's `MOp::PfMoeTail`.)
                 continue;
@@ -5189,6 +5328,11 @@ impl MetalBackend {
                         t: mvk,
                         each: (ts(x) * 4, ts(logits) * 4, 0),
                     });
+                    if moe[i] & MOE_ROUTE != 0 {
+                        // (The experts' pair kernel picks the top k: `dec_moe_fuse`.)
+                        moe_route = Some((logits, n_exp, k));
+                        break 'route (vec![rng(x, h)], vec![rng(logits, rows)]);
+                    }
                     emit.push(MOp::Barrier);
                     if pf {
                         emit.push(MOp::PfTopk {
@@ -5460,7 +5604,43 @@ impl MetalBackend {
                     let (pair, nr_pair) = self.expert_kernel(pf.0, g, "pair", None)?;
                     // (The checkpoint's layout: rows of 2 to 4 rounds of chunks a SIMD-group each.)
                     let split = (g.0 & super::GG_TILED == 0).then(|| self.split_pair_pipe(pf.0, ex.h)).flatten();
-                    let (pair, nr_pair) = split.map_or((pair, nr_pair), |(p, t)| (p, (1, t)));
+                    let (mut pair, nr_pair) = split.map_or((pair, nr_pair), |(p, t)| (p, (1, t)));
+                    // The router's top k in the pair kernel (`dec_moe_fuse`), else in a stage of
+                    // its own before it.
+                    let mut route = None;
+                    let mut route_reads = None;
+                    if moe[i] & MOE_ROUTE != 0 {
+                        let (lv, ne, kk) = moe_route.take()?;
+                        let name = if split.is_some() {
+                            Some(format!("mvx_{}_pairsr", pf.0.name()))
+                        } else {
+                            (g.0 & super::GG_TILED == 0).then(|| format!("mvx_{}_pairr", pf.0.name()))
+                        };
+                        match name
+                            .and_then(|n| self.named_pipeline(&n))
+                            .filter(|&p| self.max_threads(p) >= nr_pair.1)
+                        {
+                            Some(p) => {
+                                pair = p;
+                                route = Some((byte(lv), ne as u32, kk as u32));
+                            }
+                            None => {
+                                emit.push(MOp::Topk {
+                                    pipe: self.topk_kernel("dec_topk", ne)?.0,
+                                    logits: byte(lv),
+                                    sel: byte(ex.sel),
+                                    n: ne as u32,
+                                    k: kk as u32,
+                                    sigmoid: false,
+                                    scale: None,
+                                    t: None,
+                                    slow: std::env::var("OXINFER_DEC_TOPK").is_ok_and(|v| v == "0") as u32,
+                                });
+                                emit.push(MOp::Barrier);
+                            }
+                        }
+                        route_reads = Some(rng(lv, ne));
+                    }
                     let short = if d.0 & super::GG_TILED == 0
                         && (ex.h, ex.inter) == (2048, 512)
                         && short_sum_format(pf.1)
@@ -5506,6 +5686,9 @@ impl MetalBackend {
                         edit,
                         t: mt.then(|| [ts(ex.x) * 4, ts(ex.sel) * 4, ts(ex.act) * 4, ts(ex.y) * 4]),
                         lora,
+                        route,
+                        side: None,
+                        sum_gate: None,
                     });
                     let mut r = vec![
                         rng(ex.x, ex.h),
@@ -5517,6 +5700,10 @@ impl MetalBackend {
                         r.push(rng(v, n * crate::intervene::GPU_ENTRY));
                     }
                     let mut w = vec![rng(ex.act, ex.k * ex.inter), rng(ex.y, ex.h)];
+                    if let Some(lr) = route_reads {
+                        r.push(lr);
+                        w.push(rng(ex.sel, 2 * ex.k));
+                    }
                     if let Some(l) = &ex.lora {
                         w.push(rng(l.raw, 2 * ex.k * ex.inter));
                         w.push(rng(
@@ -6642,6 +6829,44 @@ impl MetalBackend {
                 }
             }
             last_qk = matches!(emit.last(), Some(MOp::QkRope { .. })).then(|| (r.clone(), w.clone()));
+            // A shared expert's down rows beside the routed experts' pair kernel, before their
+            // sums (`dec_moe_fuse`): no stage of their own.
+            if moe[i] & MOE_SIDE != 0 && matches!(*op, Op::Linear { .. }) {
+                let store = moe[i] & MOE_STORE != 0;
+                let ok = matches!(
+                    &emit[..],
+                    [MOp::Mv {
+                        mode: MvMode::AddGated | MvMode::Add,
+                        t: None,
+                        ..
+                    }]
+                ) && matches!(ops.last(), Some(MOp::Experts { side: None, .. }));
+                if ok {
+                    let mut mv = emit.pop()?;
+                    // Experts that stored: the down rows store (raw, if gated: the sums gate
+                    // them as AddGated did), the sums add.
+                    let mut gated = None;
+                    if let (MOp::Mv { mode, gate, .. }, true) = (&mut mv, store) {
+                        if *mode == MvMode::AddGated {
+                            gated = Some(*gate);
+                        }
+                        *mode = MvMode::Store;
+                    }
+                    if let Some(MOp::Experts { side, add, sum_gate, .. }) = ops.last_mut() {
+                        *side = Some(Box::new(mv));
+                        *add |= store;
+                        *sum_gate = gated;
+                    }
+                    rd.extend(r);
+                    wr.extend(w);
+                    continue;
+                }
+                // (The experts adding: the down rows must add first. Not reached: a one-token
+                // Linear is one matvec.)
+                if !store {
+                    return None;
+                }
+            }
             // A barrier when this op touches what earlier ones of the stage wrote, or writes what
             // they read.
             if overlaps(&r, &wr) || overlaps(&w, &wr) || overlaps(&w, &rd) {
@@ -6826,7 +7051,13 @@ impl MetalBackend {
                             if w2.is_some() { "(pair)" } else { "" }
                         )
                     }
-                    MOp::Experts { h, inter, k, .. } => format!("experts({k}x{inter}x{h})"),
+                    MOp::Experts {
+                        h, inter, k, route, side, ..
+                    } => format!(
+                        "experts({k}x{inter}x{h}{}{})",
+                        if route.is_some() { "+topk" } else { "" },
+                        if side.is_some() { "+shared down" } else { "" }
+                    ),
                     o => dec_only_kind(o).into(),
                 })
                 .collect();
@@ -9786,6 +10017,9 @@ impl MetalPlan<'_> {
                 edit,
                 lora,
                 relu2,
+                route,
+                side,
+                sum_gate,
                 ..
             } => {
                 if lora.is_some() {
@@ -9817,7 +10051,14 @@ impl MetalPlan<'_> {
                 };
                 e.bytes(&p(*inter, *h, am, *g, if *fused { *inter } else { 0 }), 4);
                 e.buf(arena, *sel, 5);
+                if let Some((logits, n, kk)) = route {
+                    e.buf(arena, *logits, 6);
+                    e.bytes(&[*n, *kk, 0u32, 0u32], 7);
+                }
                 e.dispatch((*inter / nr[0].0, *k), nr[0].1);
+                if let Some(side) = side {
+                    self.encode_one(e, side, kvb, stb, sti, pos, cs);
+                }
                 e.barrier();
                 if let Some((pipe, hot, n)) = edit {
                     e.pipe(*pipe);
@@ -9833,7 +10074,18 @@ impl MetalPlan<'_> {
                 e.buf(tabs[2], 0, 1);
                 e.buf(arena, *act, 2);
                 e.buf(arena, *y, 3);
-                e.bytes(&p(*h, *inter, if *add { MvMode::Add } else { MvMode::Store }, *d, 0), 4);
+                let sp = match sum_gate {
+                    // (The gate as a float offset from the selection: both in the arena.)
+                    Some(gv) => p(
+                        *h,
+                        *inter,
+                        MvMode::SumAddGated,
+                        *d,
+                        ((*gv as isize - *sel as isize) / 4) as i32 as u32 as usize,
+                    ),
+                    None => p(*h, *inter, if *add { MvMode::Add } else { MvMode::Store }, *d, 0),
+                };
+                e.bytes(&sp, 4);
                 e.buf(arena, *sel, 5);
                 e.dispatch((*h / nr[1].0, 1), nr[1].1);
             }
