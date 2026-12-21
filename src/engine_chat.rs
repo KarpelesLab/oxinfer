@@ -1296,105 +1296,14 @@ impl Engine {
         if self.whole_conversations() {
             return self.render_conversation(messages);
         }
-        let (fmt, c) = (self.fmt, &self.config);
-        let think = c.think;
         self.check_format_options()?;
-        if messages.iter().any(|m| m.role == Role::LatestReminder) {
-            bail!("this model's chat format has no latest_reminder message");
-        }
-        if messages.iter().any(|m| m.task.is_some()) {
-            bail!("this model's chat format has no task tokens");
-        }
-        let sys: Vec<&str> = messages
-            .iter()
-            .filter(|m| m.role == Role::System)
-            .map(|m| m.content.as_str())
-            .collect();
-        let system = if sys.is_empty() {
-            match &c.system {
-                SystemPrompt::Default => Some(self.default_system(messages)),
-                SystemPrompt::None => None,
-                SystemPrompt::Text(t) => Some(t.clone()),
-            }
-        } else {
-            Some(sys.join("\n\n"))
-        };
-        let rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
-        let (mut text, mut feats) = (chat::Prompt::new(), Vec::new());
-        let mut started = false;
-        let mut i = 0;
-        while i < rest.len() {
-            let m = rest[i];
-            if m.role != Role::User && !m.media.is_empty() {
-                bail!("attachments go in user messages");
-            }
-            // (The last turn was tool results: their generation prompt ends the text.)
-            let results = i > 0 && rest[i - 1].role == Role::Tool;
-            match m.role {
-                Role::User => {
-                    let mut content = chat::Prompt::new();
-                    while i < rest.len() && rest[i].role == Role::User {
-                        let (mm_text, f) = self.prepare_media(&rest[i].media)?;
-                        feats.extend(f);
-                        if !content.is_empty() {
-                            content.push_literal("\n\n");
-                        }
-                        content.append(&user_content(fmt, rest[i], &mm_text)?);
-                        i += 1;
-                    }
-                    if started {
-                        // After tool results whose turn the generation prompt follows: the new
-                        // turn in its place (no reply came). After a reply: its stop token, then
-                        // the new turn.
-                        let follows = results && results_generation_prompt(fmt, think).is_some_and(|g| text.strip_suffix(&g));
-                        if !follows {
-                            text.append(&fmt.end_of_model_turn_prompt());
-                        }
-                        text.append(&fmt.user_turn_prompt(&content, think));
-                    } else {
-                        text = fmt.first_turn_prompt(system.as_deref(), think, &c.tools, &content);
-                        started = true;
-                    }
-                }
-                Role::Assistant => {
-                    if !started {
-                        bail!("the conversation must start with a user message (after the system messages)");
-                    }
-                    text.append(&fmt.assistant_prompt_after(&m.content, &m.tool_calls, think));
-                    i += 1;
-                }
-                Role::Tool => {
-                    let prev = (i > 0).then(|| rest[i - 1]);
-                    if !prev.is_some_and(|p| p.role == Role::Assistant && !p.tool_calls.is_empty()) {
-                        bail!("tool messages must follow an assistant message with tool calls");
-                    }
-                    let mut results = Vec::new();
-                    while i < rest.len() && rest[i].role == Role::Tool {
-                        let r = rest[i];
-                        let name = r.name.clone().unwrap_or_else(|| {
-                            // Unnamed results answer the calls in order.
-                            let calls = &prev.unwrap().tool_calls;
-                            calls[results.len().min(calls.len() - 1)].name.clone()
-                        });
-                        results.push(ToolResult {
-                            name,
-                            content: r.content.clone(),
-                        });
-                        i += 1;
-                    }
-                    let t = fmt.tool_results_prompt(&results, think);
-                    if t.is_empty() {
-                        bail!("this model's chat format has no tool calling");
-                    }
-                    text.append(&t);
-                }
-                Role::System | Role::LatestReminder => unreachable!(),
-            }
-        }
-        if !started {
-            bail!("the conversation has no user message");
-        }
-        Ok((text, feats))
+        let mut feats = Vec::new();
+        let prompt = render_turns(self.fmt, &self.config, messages, &|| self.default_system(messages), &mut |media| {
+            let (text, f) = self.prepare_media(media)?;
+            feats.extend(f);
+            Ok(text)
+        })?;
+        Ok((prompt, feats))
     }
 
     /// Whether the chat format renders a conversation as a whole
@@ -1414,6 +1323,115 @@ impl Engine {
         })?;
         Ok((prompt, feats))
     }
+}
+
+/// The prompt of a conversation for a format that renders it turn by turn (the methods of
+/// [`ChatFormat`] one after the other): the system messages joined into the system prompt, then
+/// each turn. `default_system`: the default system prompt; `media`: the placeholders of a
+/// message's attachments (called in the order of the prompt).
+pub(crate) fn render_turns(
+    fmt: &dyn ChatFormat,
+    c: &ChatConfig,
+    messages: &[Message],
+    default_system: &dyn Fn() -> String,
+    media: &mut dyn FnMut(&Attachments) -> Result<String>,
+) -> Result<chat::Prompt> {
+    let think = c.think;
+    if messages.iter().any(|m| m.role == Role::LatestReminder) {
+        bail!("this model's chat format has no latest_reminder message");
+    }
+    if messages.iter().any(|m| m.task.is_some()) {
+        bail!("this model's chat format has no task tokens");
+    }
+    let sys: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == Role::System)
+        .map(|m| m.content.as_str())
+        .collect();
+    let system = if sys.is_empty() {
+        match &c.system {
+            SystemPrompt::Default => Some(default_system()),
+            SystemPrompt::None => None,
+            SystemPrompt::Text(t) => Some(t.clone()),
+        }
+    } else {
+        Some(sys.join("\n\n"))
+    };
+    let rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
+    let mut text = chat::Prompt::new();
+    let mut started = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let m = rest[i];
+        if m.role != Role::User && !m.media.is_empty() {
+            bail!("attachments go in user messages");
+        }
+        // (The last turn was tool results: their generation prompt ends the text.)
+        let results = i > 0 && rest[i - 1].role == Role::Tool;
+        match m.role {
+            Role::User => {
+                let mut content = chat::Prompt::new();
+                while i < rest.len() && rest[i].role == Role::User {
+                    let mm_text = media(&rest[i].media)?;
+                    if !content.is_empty() {
+                        content.push_literal("\n\n");
+                    }
+                    content.append(&user_content(fmt, rest[i], &mm_text)?);
+                    i += 1;
+                }
+                if started {
+                    // After tool results whose turn the generation prompt follows: the new
+                    // turn in its place (no reply came). After a reply: its stop token, then
+                    // the new turn.
+                    let follows = results && results_generation_prompt(fmt, think).is_some_and(|g| text.strip_suffix(&g));
+                    if !follows {
+                        text.append(&fmt.end_of_model_turn_prompt());
+                    }
+                    text.append(&fmt.user_turn_prompt(&content, think));
+                } else {
+                    text = fmt.first_turn_prompt(system.as_deref(), think, &c.tools, &content);
+                    started = true;
+                }
+            }
+            Role::Assistant => {
+                if !started {
+                    bail!("the conversation must start with a user message (after the system messages)");
+                }
+                text.append(&fmt.assistant_prompt_after(&m.content, &m.tool_calls, think));
+                i += 1;
+            }
+            Role::Tool => {
+                let prev = (i > 0).then(|| rest[i - 1]);
+                if !prev.is_some_and(|p| p.role == Role::Assistant && !p.tool_calls.is_empty()) {
+                    bail!("tool messages must follow an assistant message with tool calls");
+                }
+                let mut results = Vec::new();
+                while i < rest.len() && rest[i].role == Role::Tool {
+                    let r = rest[i];
+                    let name = r.name.clone().unwrap_or_else(|| {
+                        // Unnamed results answer the calls in order.
+                        let calls = &prev.unwrap().tool_calls;
+                        calls[results.len().min(calls.len() - 1)].name.clone()
+                    });
+                    results.push(ToolResult {
+                        name,
+                        content: r.content.clone(),
+                    });
+                    i += 1;
+                }
+                let t = fmt.tool_results_prompt(&results, think);
+                if t.is_empty() {
+                    bail!("this model's chat format has no tool calling");
+                }
+                text.append(&t);
+            }
+            Role::System | Role::LatestReminder => unreachable!(),
+        }
+    }
+    if !started {
+        bail!("the conversation has no user message");
+    }
+    Ok(text)
 }
 
 /// The prompt of a conversation for a format that renders it as a whole
@@ -2102,5 +2120,121 @@ mod hoist_tests {
             m.iter().map(|x| x.role).collect::<Vec<_>>(),
             [Role::User, Role::Assistant, Role::Tool, Role::User]
         );
+    }
+}
+
+/// The differential check of the chat formats against the models' own chat templates
+/// (`tools/chat_template_diff.py`, which runs this): renders the conversations of
+/// `$OXINFER_TEMPLATE_CASES` (JSON written by the script) in each format and writes the prompts
+/// as JSON to `$OXINFER_TEMPLATE_OUT`. A format whose checkpoint picks it from its template reads
+/// it from `$OXINFER_TEMPLATE_DIRS/<name>/` (the downloaded `tokenizer_config.json` /
+/// `chat_template.jinja`). An image is written `<IMAGE>`; the prompts are dated 2026-01-01.
+#[cfg(test)]
+mod template_dump {
+    use super::*;
+    use crate::tools::ToolCall;
+    use serde_json::Value;
+
+    fn format(name: &str, dir: &std::path::Path) -> Option<&'static (dyn ChatFormat + Sync)> {
+        let d = dir.join(name);
+        Some(match name {
+            "gemma4" | "gemma4_26b" | "gemma4_31b" => chat::GemmaChat::for_model(&d),
+            "gemma3" => &chat::Gemma3Chat,
+            "qwen35" | "qwen38" | "qwen36moe" | "qwen3" | "qwen3pocket" | "qwen4" | "qwen38next" => chat::QwenChat::for_model(&d),
+            "qwen25vl" | "qwen25" => Box::leak(Box::new(chat::Qwen2Chat::for_model(&d))),
+            "lfm3" => &chat::Lfm3Chat,
+            "llama3" => &chat::Llama3Chat,
+            "granite" => &chat::GraniteChat,
+            "mistral_large4" => &chat::MistralChat,
+            "deepseek41" => &chat::DeepSeek41Chat,
+            "minimax_m2" | "minimax_m3" | "minimax_m31" | "minimax01" | "minimax_m1" => chat::minimax_for_model(&d),
+            "glm53" => &chat::GlmChat,
+            "nemotron35" | "cascade3" => chat::NemotronChat::for_model(&d),
+            "inkling" => &chat::InklingChat,
+            "glimmer" => &chat::GlimmerChat,
+            "raon" => &chat::RaonChat,
+            "ripple" => &chat::RippleChat,
+            "minicpm" => &chat::MiniCpmChat,
+            "ergo" => &crate::ergo_chat::ErgoChat,
+            "longcat" | "longcat_lite" => crate::longcat_chat::LongcatChat::for_model(&d).ok()?,
+            _ => return None,
+        })
+    }
+
+    fn message(m: &Value) -> Message {
+        let s = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+        let role = match m["role"].as_str() {
+            Some("system") => Role::System,
+            Some("assistant") => Role::Assistant,
+            Some("tool") => Role::Tool,
+            _ => Role::User,
+        };
+        let mut msg = Message::new(role, s("content"));
+        if let Some(r) = m["reasoning"].as_str() {
+            msg.reasoning = Some(r.to_string());
+        }
+        if let Some(calls) = m["tool_calls"].as_array() {
+            msg.tool_calls = calls
+                .iter()
+                .map(|c| ToolCall::new(c["name"].as_str().unwrap(), c["arguments"].as_object().cloned().unwrap_or_default()))
+                .collect();
+        }
+        if role == Role::Tool {
+            msg.name = m["name"].as_str().map(str::to_string);
+        }
+        if m["image"].as_bool() == Some(true) {
+            msg.media.images.push("image.png".into());
+        }
+        msg
+    }
+
+    /// The prompt of one case in `fmt`, or the error.
+    fn render(fmt: &dyn ChatFormat, case: &Value) -> String {
+        // (The script's templates are dated 2026-01-01.)
+        let _date = crate::clock::prompt_dated(1_767_225_600);
+        let mut c = ChatConfig {
+            think: case["think"].as_bool().unwrap_or(false),
+            ..ChatConfig::default()
+        };
+        c.system = SystemPrompt::None;
+        if let Some(tools) = case["tools"].as_array() {
+            c.tools = tools.iter().map(|t| serde_json::from_value(t.clone()).unwrap()).collect();
+        }
+        let messages: Vec<Message> = case["messages"].as_array().unwrap().iter().map(message).collect();
+        let mut media = |a: &Attachments| {
+            Ok(if a.images.is_empty() {
+                String::new()
+            } else {
+                "<IMAGE>".to_string()
+            })
+        };
+        let none = || String::new();
+        let r = if fmt.conversation_prompt(&chat::Conversation::default()).is_some() {
+            render_conversation(fmt, &c, &messages, &none, &mut media)
+        } else {
+            render_turns(fmt, &c, &messages, &none, &mut media)
+        };
+        match r {
+            Ok(p) => p.to_string(),
+            Err(e) => format!("ERROR: {e:#}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "run by tools/chat_template_diff.py"]
+    fn dump_chat_templates() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let cases: Value = serde_json::from_slice(&std::fs::read(var("OXINFER_TEMPLATE_CASES")).unwrap()).unwrap();
+        let dirs = std::path::PathBuf::from(var("OXINFER_TEMPLATE_DIRS"));
+        let mut out = serde_json::Map::new();
+        for name in cases["formats"].as_array().unwrap().iter().filter_map(Value::as_str) {
+            let Some(fmt) = format(name, &dirs) else { continue };
+            let mut rendered = serde_json::Map::new();
+            for case in cases["cases"].as_array().unwrap() {
+                rendered.insert(case["name"].as_str().unwrap().to_string(), render(fmt, case).into());
+            }
+            out.insert(name.to_string(), rendered.into());
+        }
+        std::fs::write(var("OXINFER_TEMPLATE_OUT"), serde_json::to_vec_pretty(&Value::Object(out)).unwrap()).unwrap();
     }
 }
