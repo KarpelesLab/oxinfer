@@ -2063,6 +2063,58 @@ mod tests {
         }
     }
 
+    /// What the CLI (`--tools`, its `Printer`) and the browser build stream of a reply: the
+    /// stream with the declared tools (the built-in ones) shows the text before a call and
+    /// nothing of the call, streamed a byte a token, for Llama 3 (bare JSON), Qwen and Mistral.
+    /// Without the tools declared, Llama 3's call was shown as text.
+    #[test]
+    fn declared_tools_hide_the_calls_json() {
+        use crate::chat::ChatFormat;
+        let tools = crate::tools::builtin_specs();
+        let mut args = serde_json::Map::new();
+        args.insert("expression".into(), "6 * 7".into());
+        let call = crate::tools::ToolCall::new("calculate", args);
+        let llama = crate::inkling::tiny::byte_tokenizer(&["<|python_tag|>", "<|eot_id|>", "<|eom_id|>"], 256);
+        let qwen = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+        let mistral = crate::inkling::tiny::byte_tokenizer(&crate::mistral4::tiny::SPECIAL, crate::mistral4::tiny::SPECIAL_BASE);
+        let json = r#"{"name": "calculate", "parameters": {"expression": "6 * 7"}}"#;
+        let cases: [(&dyn ChatFormat, serde_json::Value, String); 3] = [
+            (&crate::chat::Llama3Chat, llama, format!("Let me compute.\n\n{json}")),
+            (
+                &crate::chat::QWEN3,
+                qwen,
+                crate::chat::QWEN3.assistant_text("Let me compute.", std::slice::from_ref(&call)),
+            ),
+            (
+                &crate::chat::MistralChat,
+                mistral,
+                crate::chat::MistralChat.assistant_text("Let me compute.", std::slice::from_ref(&call)),
+            ),
+        ];
+        for (fmt, tok, reply) in cases {
+            let tok = crate::tokenizer::from_value(&tok).unwrap();
+            let ids = tok.encode(reply.as_str(), false).unwrap().get_ids().to_vec();
+            let stream = |tools: &[crate::tools::ToolSpec]| {
+                let mut ts = TextStream::new(fmt, false, &tok).with_tools(tools);
+                let mut shown = String::new();
+                for n in 1..=ids.len() {
+                    ts.on_token(ids[n - 1]);
+                    shown.push_str(&ts.delta(&tok, &ids[..n], false));
+                }
+                shown.push_str(&ts.delta(&tok, &ids, true));
+                (shown, ts.called())
+            };
+            let (shown, called) = stream(&tools);
+            assert_eq!((shown.trim_end(), called), ("Let me compute.", true), "{reply:?}");
+            let calls = TextStream::new(fmt, false, &tok).tool_calls(fmt, &tok, &ids, &tools).unwrap();
+            assert_eq!(calls, vec![call.clone()], "{reply:?}");
+            if fmt.json_calls() {
+                // (Without them, as the CLI and the browser build read it before.)
+                assert_eq!(stream(&[]), (reply.clone(), false));
+            }
+        }
+    }
+
     /// Ripple's marks in plain text: a call the model writes inside its reasoning is
     /// reasoning, and no call is read from it; one after the reasoning is a call.
     #[test]

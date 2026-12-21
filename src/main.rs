@@ -1622,7 +1622,9 @@ impl Printer {
             let _ = lock.flush();
         }
         Self {
-            stream: TextStream::new(fmt, think, tok),
+            // (With `--tools` the built-in tools are declared: a format whose calls are bare JSON,
+            // Llama 3's, shows nothing of them, as the engine.)
+            stream: TextStream::new(fmt, think, tok).with_tools(&declared_tools()),
             said: Said::default(),
         }
     }
@@ -2697,6 +2699,7 @@ fn run(mut args: Args) -> Result<()> {
     *LOOKUP.lock().unwrap() = make_lookup(&args, &[], DraftSource::Lookup);
     *NGRAM.lock().unwrap() = (args.no_repeat_ngram, Vec::new());
     RAW.store(args.raw, std::sync::atomic::Ordering::Relaxed);
+    TOOLS.store(args.tools, std::sync::atomic::Ordering::Relaxed);
     // ANEMLL models (meta.yaml + compiled Core ML parts) run on Core ML, not on our kernels.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     if anemll_cli::detect(&args.model) {
@@ -4857,6 +4860,19 @@ static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// The run continues its prompt as it is (`--raw`): a reply is read from where the prompt ends
 /// ([`TextStream::continuing`]), not from a chat template's generation prompt.
 static RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The run declares the built-in tools (`--tools`): replies are read with them
+/// ([`TextStream::with_tools`]).
+static TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The tools a reply's prompt declared ([`TOOLS`]).
+fn declared_tools() -> Vec<oxinfer::tools::ToolSpec> {
+    if TOOLS.load(std::sync::atomic::Ordering::Relaxed) {
+        oxinfer::tools::builtin_specs()
+    } else {
+        Vec::new()
+    }
+}
 
 /// The prompt-lookup drafter of plain decoding (`--lookup`), whose context is the session's
 /// tokens.

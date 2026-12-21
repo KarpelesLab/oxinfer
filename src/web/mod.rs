@@ -375,8 +375,11 @@ impl Engine {
     /// writes in its reasoning is reasoning, as the engine reads it).
     fn decoded(&mut self) -> String {
         let end = self.out.len() - usize::from(self.out.last().is_some_and(|t| self.eos.contains(t)));
-        let (fmt, think, tok) = (self.lm.fmt(), self.think, &self.tok);
-        let stream = self.stream.get_or_insert_with(|| TextStream::new(fmt, think, tok));
+        let (fmt, think, tok, tools) = (self.lm.fmt(), self.think, &self.tok, &self.tools);
+        // (With the declared tools: Llama 3's calls, bare JSON, are not shown, as the engine.)
+        let stream = self
+            .stream
+            .get_or_insert_with(|| TextStream::new(fmt, think, tok).with_tools(tools));
         while self.streamed < end {
             self.streamed += 1;
             stream.on_token(self.out[self.streamed - 1]);
