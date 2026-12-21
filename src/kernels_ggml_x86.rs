@@ -609,6 +609,7 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
             // (Any column group: the weights unpacked once for all of its tokens.)
             Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
             Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => return rows_iq3::<TC>(m, x, y, ys, r0, r1),
             _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
             _ => {}
         }
@@ -828,7 +829,7 @@ fn b32_kind(kind: GgmlType) -> bool {
 }
 
 /// Whether `t` tokens (3 or more) of `kind` go through one column group of the VNNI row kernels
-/// ([`rows_b32`], [`rows_q8`], [`rows_q6`]) rather than side by side in [`rows_lanes`]: up to 7
+/// ([`rows_b32`], [`rows_q8`], [`rows_q6`], [`rows_iq3`]) rather than side by side in [`rows_lanes`]: up to 7
 /// (`OXINFER_COLS`, to compare). (One thread, 4096 x 4096, ns per 256 weights and token, column
 /// group against lanes: Q4_0 3 tokens 4.4 / 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3
 /// 5.6 / 9.3, 5 4.1 / 5.5, 7 3.9 / 4.0, 8 3.7 / 3.5.)
@@ -836,7 +837,9 @@ pub(super) fn wide_cols(kind: GgmlType, t: usize) -> bool {
     use GgmlType::*;
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(7));
-    t <= max && crate::kernels::i8gemm::available() && (matches!(kind, Q6_K | Q8_0) || (b32_kind(kind) && b32_on()))
+    t <= max
+        && crate::kernels::i8gemm::available()
+        && (matches!(kind, Q6_K | Q8_0) || (b32_kind(kind) && b32_on()) || (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()))
 }
 
 /// Whether `t` tokens of `kind` go side by side in [`rows_lanes`] (where [`lanes_on`]): two
@@ -1101,6 +1104,164 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
             }
         }
         store_cols::<TC>(&acc, accv, y, ys, r);
+    }
+}
+
+/// Whether IQ3_XXS and IQ3_S rows take [`rows_iq3`] (`OXINFER_IQ3=0`: the AVX2 kernels, to
+/// compare; the same bits).
+fn iq3_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && std::env::var("OXINFER_IQ3").map_or(true, |v| v != "0"))
+}
+
+/// The IQ3_XXS grid (256 entries) or IQ3_S's (512) by byte: `[k][i]` is byte `k` of entry `i`.
+fn iq3_planes(s: bool) -> &'static [[u8; 512]; 4] {
+    static P: std::sync::OnceLock<[[[u8; 512]; 4]; 2]> = std::sync::OnceLock::new();
+    &P.get_or_init(|| {
+        std::array::from_fn(|t| {
+            let grid: &[u32] = if t == 1 { &IQ3S_GRID } else { &IQ3XXS_GRID };
+            std::array::from_fn(|k| std::array::from_fn(|i| grid.get(i).map_or(0, |e| (e >> (8 * k)) as u8)))
+        })
+    })[s as usize]
+}
+
+/// IQ3_XXS and IQ3_S a super-block at a time: the grid entries of its 64 indices looked up by
+/// byte in registers (`vpermi2b` on each byte of the grid, 128 entries per pair of registers, then
+/// the four bytes interleaved), the signs applied as a byte mask and an offset added (64 for IQ3_XXS's
+/// magnitudes up to 62, 32 for IQ3_S's up to 15) so that `vpdpbusd` takes the weights unsigned
+/// ([`dot_16x16`]); the offset times each 16 activations' sum ([`Act::n32h`]) is then taken off
+/// in integers. The floating-point products and sums are [`dot_row`]'s in its order.
+///
+/// # Safety
+/// As `rows` for plain IQ3_XXS / IQ3_S rows with a multiple of 256 columns. The CPU also has
+/// AVX-512 BW, VNNI and VBMI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vbmi,avx2,fma,f16c")]
+unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    let xxs = m.kind == GgmlType::IQ3_XXS;
+    let ts = m.kind.type_size();
+    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    let n = m.n_in;
+    let (off, planes) = if xxs {
+        (_mm512_set1_epi8(64), iq3_planes(false))
+    } else {
+        (_mm512_set1_epi8(32), iq3_planes(true))
+    };
+    // Byte p = 16L + 4m + e of the reordered indices is index 16m + 4L + e.
+    let order = _mm512_loadu_si512(
+        std::array::from_fn::<u8, 64, _>(|p| (16 * ((p / 4) % 4) + 4 * (p / 16) + p % 4) as u8)
+            .as_ptr()
+            .cast(),
+    );
+    // Two rows side by side: each one's chains of additions overlap the other's.
+    let mut r = r0;
+    while r < r1 {
+        let rr = (r1 - r).min(2);
+        let mut acc = [[0f32; TC]; 2];
+        // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
+        let mut accv = [_mm256_setzero_ps(); 2];
+        let mut tv = [_mm512_setzero_ps(); TC];
+        for sb in 0..n / QK_K {
+            for (k, acc) in acc.iter_mut().enumerate().take(rr) {
+                let b = &m.row(r + k)[sb * ts..(sb + 1) * ts];
+                let p = b.as_ptr();
+                let d = _mm256_set1_ps(f16at(b, 0));
+                // The scales per sub-block (as `unpack`: the same f32 operations) and the signs.
+                let (sc, signs) = if xxs {
+                    // `d * (0.5 + (aux >> 28)) * 0.5`; the signs of each 7-bit field `l` of `aux`:
+                    // `l` and its parity in bit 7 (`KSIGNS_IQ2XS`).
+                    let aux = _mm256_loadu_si256(p.add(66).cast());
+                    let k = _mm256_cvtepi32_ps(_mm256_srli_epi32::<28>(aux));
+                    let sc = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_add_ps(_mm256_set1_ps(0.5), k)), _mm256_set1_ps(0.5));
+                    let m7 = _mm256_set1_epi32(127);
+                    let v = _mm256_or_si256(
+                        _mm256_or_si256(
+                            _mm256_and_si256(aux, m7),
+                            _mm256_slli_epi32::<8>(_mm256_and_si256(_mm256_srli_epi32::<7>(aux), m7)),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_slli_epi32::<16>(_mm256_and_si256(_mm256_srli_epi32::<14>(aux), m7)),
+                            _mm256_slli_epi32::<24>(_mm256_and_si256(_mm256_srli_epi32::<21>(aux), m7)),
+                        ),
+                    );
+                    // Bit 0 of each byte: the parity of its seven bits (folded within the byte).
+                    let mut t = _mm256_xor_si256(v, _mm256_srli_epi32::<4>(v));
+                    t = _mm256_xor_si256(t, _mm256_srli_epi32::<2>(t));
+                    t = _mm256_xor_si256(t, _mm256_srli_epi32::<1>(t));
+                    let par = _mm256_slli_epi32::<7>(_mm256_and_si256(t, _mm256_set1_epi8(1)));
+                    let mut sg = [0u64; 4];
+                    _mm256_storeu_si256(sg.as_mut_ptr().cast(), _mm256_or_si256(v, par));
+                    (sc, sg)
+                } else {
+                    // `d * (1 + 2 * nibble)`: sub-block i's nibble at bit 4i of bytes 106..110.
+                    let w = _mm256_set1_epi32(u32at(b, 106) as i32);
+                    let nib = _mm256_and_si256(
+                        _mm256_srlv_epi32(w, _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)),
+                        _mm256_set1_epi32(15),
+                    );
+                    let k = _mm256_add_epi32(_mm256_add_epi32(nib, nib), _mm256_set1_epi32(1));
+                    let sg: [u64; 4] = std::array::from_fn(|j| p.add(74 + 8 * j).cast::<u64>().read_unaligned());
+                    (_mm256_mul_ps(d, _mm256_cvtepi32_ps(k)), sg)
+                };
+                // The 64 indices, reordered so that the byte interleave below puts the grid
+                // entries in order; for IQ3_S their bits 8 (bit k of sub-block i's `qh` byte for
+                // index 8i + k) as a byte mask in the same order.
+                let idx = _mm512_permutexvar_epi8(order, _mm512_loadu_si512(p.add(2).cast()));
+                let b8 = if xxs {
+                    0
+                } else {
+                    let h = _mm512_movm_epi8(p.add(66).cast::<u64>().read_unaligned());
+                    _mm512_movepi8_mask(_mm512_permutexvar_epi8(order, h))
+                };
+                let b7 = _mm512_movepi8_mask(idx);
+                // Byte `k` of each entry (`planes[k]`, 128 entries per pair of registers).
+                let z: [__m512i; 4] = std::array::from_fn(|k| {
+                    let t = |q: usize| {
+                        let pl = planes[k].as_ptr().add(128 * q);
+                        _mm512_permutex2var_epi8(_mm512_loadu_si512(pl.cast()), idx, _mm512_loadu_si512(pl.add(64).cast()))
+                    };
+                    let lo = _mm512_mask_blend_epi8(b7, t(0), t(1));
+                    if xxs {
+                        lo
+                    } else {
+                        _mm512_mask_blend_epi8(b8, lo, _mm512_mask_blend_epi8(b7, t(2), t(3)))
+                    }
+                });
+                // Lane L of `w[m]`: entries 16m + 4L.. + 4 (bytes 4 x 4 interleaved).
+                let (a0, a1) = (_mm512_unpacklo_epi8(z[0], z[1]), _mm512_unpackhi_epi8(z[0], z[1]));
+                let (c0, c1) = (_mm512_unpacklo_epi8(z[2], z[3]), _mm512_unpackhi_epi8(z[2], z[3]));
+                let g = [
+                    _mm512_unpacklo_epi16(a0, c0),
+                    _mm512_unpackhi_epi16(a0, c0),
+                    _mm512_unpacklo_epi16(a1, c1),
+                    _mm512_unpackhi_epi16(a1, c1),
+                ];
+                // `offset + g` or `offset - g`.
+                let w: [__m512i; 4] = std::array::from_fn(|j| _mm512_mask_sub_epi8(_mm512_add_epi8(off, g[j]), signs[j], off, g[j]));
+                let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(sc));
+                for (c, a) in acc.iter_mut().enumerate() {
+                    let at = c * n + sb * QK_K;
+                    let o = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+                    let o = if xxs { _mm512_slli_epi32::<1>(o) } else { o };
+                    let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), o);
+                    let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
+                    let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+                    if TC >= 4 {
+                        tv[c] = p;
+                        continue;
+                    }
+                    let mut terms = [0f32; 16];
+                    _mm512_storeu_ps(terms.as_mut_ptr(), p);
+                    *a += terms.iter().fold(0f32, |s, t| s + t);
+                }
+                if TC >= 4 {
+                    add_groups_by_column(&tv, &mut accv[k]);
+                }
+            }
+        }
+        for k in 0..rr {
+            store_cols::<TC>(&acc[k], accv[k], y, ys, r + k);
+        }
+        r += rr;
     }
 }
 
@@ -1867,10 +2028,21 @@ mod tests {
         }
     }
 
-    /// The VNNI row kernels ([`rows_b32`], [`rows_q8`], [`rows_q6`]) on column groups of 4 to 8
+    #[test]
+    fn wide_iq3_rows_match_portable_bit_for_bit() {
+        for kind in [GgmlType::IQ3_XXS, GgmlType::IQ3_S] {
+            check_wide_rows(kind);
+            check_wide_groups(kind);
+        }
+    }
+
+    /// The VNNI row kernels ([`rows_b32`], [`rows_q8`], [`rows_q6`], [`rows_iq3`]) on column groups of 4 to 8
     /// tokens (several tokens' decoding).
     fn check_wide_groups(kind: GgmlType) {
-        if !crate::kernels::i8gemm::available() || (b32_kind(kind) && !b32_on()) {
+        if !crate::kernels::i8gemm::available()
+            || (b32_kind(kind) && !b32_on())
+            || (matches!(kind, GgmlType::IQ3_XXS | GgmlType::IQ3_S) && !iq3_on())
+        {
             return;
         }
         let mut seed = 211;

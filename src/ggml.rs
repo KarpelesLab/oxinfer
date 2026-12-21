@@ -1867,6 +1867,19 @@ impl QMat for GgufMatrix {
                 unsafe { self.apply_factor(t, y, n, r0, r1) };
                 return true;
             }
+            // The VNNI row kernels: all the tokens in one group, whatever their activations'
+            // size (each row is unpacked once; 7 tokens of 9728 inputs in two groups cost a third
+            // more).
+            #[cfg(target_arch = "x86_64")]
+            if avx2::wide_cols(self.kind, t) && t <= crate::kernels::COLS_MAX {
+                macro_rules! go {
+                    ($TC:literal) => {
+                        unsafe { self.rows_impl::<$TC>(xa, 0, y, n, r0, r1) }
+                    };
+                }
+                crate::kernels::with_cols!(t, go);
+                return true;
+            }
             crate::kernels::col_tiles(t, self.n_in, r0, r1, self.row_bytes(), |c0, c1, ta, tb| {
                 let yg = unsafe { y.add(c0 * n) };
                 macro_rules! go {
