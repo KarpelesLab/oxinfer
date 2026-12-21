@@ -330,11 +330,11 @@ impl<'a> PixtralTower<'a> {
     /// Loads the tower from `files` (the checkpoint, or an opened mmproj GGUF), producing
     /// `text_hidden`-wide tokens.
     pub fn load(cfg: PixtralConfig, files: &'a ModelFiles, text_hidden: usize) -> Result<Self> {
-        // (Rotary halves of each head's width.)
+        // (Rotary halves of each head's width, each half split between rows and columns.)
         let nh = cfg.num_attention_heads;
         if nh == 0
             || !cfg.hidden_size.is_multiple_of(nh)
-            || !cfg.head_dim().is_multiple_of(2)
+            || !cfg.head_dim().is_multiple_of(4)
             || cfg.patch_size == 0
             || cfg.spatial_merge_size == 0
         {

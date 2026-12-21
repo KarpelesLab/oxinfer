@@ -1338,6 +1338,8 @@ fn family_configs_with_bad_sizes_are_errors() {
         ("mistral5", "/gdp/qk_head_dim", json!(u64::MAX)),
         ("mistral5", "/gdp/num_householder", json!(u64::MAX)),
         ("mistral5-vision", "/vision_encoder/num_attention_heads", json!(3)),
+        // (Heads of 2: no rotary pair for the columns; found by fuzz_loaders.)
+        ("mistral5-vision", "/vision_encoder/num_attention_heads", json!(8)),
         ("ds4", "/o_groups", json!(0)),
         ("ds4", "/swiglu_limit", json!(-1)),
         ("ds4", "/sliding_window", json!(u64::MAX)),
