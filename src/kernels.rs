@@ -3106,6 +3106,18 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
             r = r1;
         }
     }
+    // The int8 GEMM's last wave of row blocks in halves: equal jobs end when their slowest
+    // thread does (a job that started late, or shares its core), and the halves let the others
+    // take the rest. (Which job computes a row does not change its result.)
+    if i8_job.is_some() && blocks.len() > nthreads {
+        for (j, r0, r1) in blocks.split_off(blocks.len() - nthreads) {
+            let mid = (r0 + (r1 - r0) / 2).next_multiple_of(8).min(r1);
+            blocks.push((j, r0, mid));
+            if mid < r1 {
+                blocks.push((j, mid, r1));
+            }
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     let sme_on = gemm && prefill_kernel() == PrefillGemm::Sme && sme::fits(n_in);
     #[cfg(not(target_arch = "aarch64"))]
