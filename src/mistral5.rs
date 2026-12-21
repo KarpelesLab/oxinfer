@@ -4330,6 +4330,11 @@ fn with_tekken<T>(v: &Value, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -
         .context("tekken.json: no default_num_special_tokens")? as usize;
     let size = cfg["default_vocab_size"].as_u64().context("tekken.json: no default_vocab_size")? as usize;
     let vocab = v["vocab"].as_array().context("tekken.json: no vocab")?;
+    // (Mistral's have 1000; the reserved names are made for every one of them.)
+    ensure!(
+        n_special <= 1 << 16,
+        "tekken.json: implausible default_num_special_tokens {n_special}"
+    );
     ensure!(
         size > n_special && size - n_special <= vocab.len(),
         "tekken.json: {size} tokens asked of {}",
@@ -4356,12 +4361,10 @@ fn with_tekken<T>(v: &Value, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -
         let name = t["token_str"].as_str().context("tekken.json: a special token has no name")?;
         added[rank] = (name.to_string(), rank as u32, t["is_control"].as_bool().unwrap_or(true));
     }
-    build(crate::kimi::ranked_bpe(
-        normal.iter().map(|(s, id)| (s.as_str(), *id)),
-        &added,
-        pattern,
-        true,
-    ))
+    build(
+        crate::kimi::ranked_bpe(normal.iter().map(|(s, id)| (s.as_str(), *id)), &added, pattern, true)
+            .map_err(|e| anyhow!("tekken.json: {e}"))?,
+    )
 }
 
 #[path = "mistral5_tiny.rs"]

@@ -1935,7 +1935,9 @@ pub(crate) fn byte_chars() -> [char; 256] {
 
 #[cfg(test)]
 pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) -> serde_json::Value {
-    ranked_bpe(normal.iter().map(|(s, id)| (s.as_str(), *id)), added, PRETOKENIZER, false).into_json()
+    ranked_bpe(normal.iter().map(|(s, id)| (s.as_str(), *id)), added, PRETOKENIZER, false)
+        .unwrap()
+        .into_json()
 }
 
 /// The BPE tables of a tiktoken vocabulary: byte-level BPE over `normal` (token
@@ -1943,13 +1945,23 @@ pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) 
 /// are every split of a token into two tokens, ranked by the id of the token they make
 /// (`rank_by_id`). That is tiktoken's rule: of all adjacent pairs that form a token, merge the
 /// one forming the lowest-ranked token, the leftmost on ties. `added`: the special tokens
-/// (content, id, special).
+/// (content, id, special). An error for a vocabulary whose tokens are so long that looking up
+/// their splits would not end in reasonable time (every split of a token is looked up).
 pub(crate) fn ranked_bpe<'a>(
     normal: impl Iterator<Item = (&'a str, u32)> + Clone,
     added: &[(String, u32, bool)],
     pattern: &str,
     whole_words: bool,
-) -> crate::tokenizer::BpeSpec<'a> {
+) -> Result<crate::tokenizer::BpeSpec<'a>> {
+    // The bytes hashed to find the merges: the square of each token's length, summed. Real
+    // vocabularies (a few hundred thousand tokens of a few bytes) take some ten million.
+    const SPLIT_BUDGET: u64 = 1 << 32;
+    let work = normal
+        .clone()
+        .fold(0u64, |w, (s, _)| w.saturating_add((s.len() as u64).saturating_pow(2)));
+    if work > SPLIT_BUDGET {
+        anyhow::bail!("tiktoken vocabulary: its tokens are implausibly long ({work} bytes to hash for the merges)");
+    }
     use serde_json::json;
     // Only normal tokens can take part in a merge. Insert special tokens after
     // finding the pairs so the vocabulary itself can serve as the lookup table.
@@ -1992,11 +2004,11 @@ pub(crate) fn ranked_bpe<'a>(
             "rank_by_id": true,
         },
     });
-    crate::tokenizer::BpeSpec {
+    Ok(crate::tokenizer::BpeSpec {
         settings,
         vocab,
         merges: crate::tokenizer::BpeMerges::Pairs(merges),
-    }
+    })
 }
 
 /// The tokenizer of a Kimi checkpoint folder, which has no `tokenizer.json`: `tiktoken.model`
@@ -2037,6 +2049,7 @@ pub(crate) fn tiktoken_file(dir: &Path, reserved: usize, pattern: &str, whole_wo
         })
         .collect();
     ranked_bpe(normal.iter().map(|(s, id)| (s.as_str(), *id)), &added, pattern, whole_words)
+        .map_err(|e| anyhow::anyhow!("tiktoken.model: {e}"))?
         .build()
         .map_err(|e| anyhow::anyhow!("tiktoken.model: {e}"))
 }

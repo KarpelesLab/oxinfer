@@ -1150,12 +1150,7 @@ impl Header {
                 _ => normal.push((s, id as u32)),
             }
         }
-        Ok(crate::kimi::ranked_bpe(
-            normal.iter().copied(),
-            &added,
-            crate::mistral5::tiny::TEKKEN_PATTERN,
-            true,
-        ))
+        crate::kimi::ranked_bpe(normal.iter().copied(), &added, crate::mistral5::tiny::TEKKEN_PATTERN, true)
     }
 
     /// Kimi K2 / K3 (`kimi-k2`): the tiktoken vocabulary as byte-level BPE whose merges follow
@@ -1176,12 +1171,7 @@ impl Header {
                 _ => normal.push((s, id as u32)),
             }
         }
-        Ok(crate::kimi::ranked_bpe(
-            normal.iter().copied(),
-            &added,
-            crate::kimi::PRETOKENIZER,
-            false,
-        ))
+        crate::kimi::ranked_bpe(normal.iter().copied(), &added, crate::kimi::PRETOKENIZER, false)
     }
 
     /// Gemma 4's `tokenizer.json`: SentencePiece-style BPE over `▁`-for-space text with byte

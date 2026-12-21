@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------------------------
 // Allocation accounting: the bytes the measuring thread has live, and their peak.
@@ -650,5 +651,210 @@ fn safetensors_mlx_quantization_parts_are_checked() {
         (&[2, 2], &[2], ok.clone()),
     ] {
         assert!(write(s, b, cfg.clone()).is_err(), "{s:?} {b:?} {cfg}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tokenizers
+
+fn bpe_json(vocab: Value, merges: Value, added: Value) -> Value {
+    json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+    })
+}
+
+fn tok(v: &Value) -> Result<Tokenizer, String> {
+    let b = serde_json::to_vec(v).unwrap();
+    bounded("tokenizer", b.len(), || {
+        let t = Tokenizer::from_bytes(&b).map_err(|e| format!("{e:#}"))?;
+        use_tokenizer(&t);
+        Ok(t)
+    })
+}
+
+#[test]
+fn tokenizer_merges_with_unknown_tokens_are_errors() {
+    let v = json!({"a": 0, "b": 1, "ab": 2});
+    tok(&bpe_json(v.clone(), json!(["a b"]), json!([]))).unwrap();
+    for m in [
+        json!(["a c"]),
+        json!(["c b"]),
+        json!(["b a"]),
+        json!(["a"]),
+        json!(["a b c"]),
+        json!([["a"]]),
+        json!([3]),
+    ] {
+        assert!(tok(&bpe_json(v.clone(), m.clone(), json!([]))).is_err(), "{m}");
+    }
+}
+
+#[test]
+fn tokenizer_ids_missing_duplicate_or_huge() {
+    // Gaps, duplicates and ids at the top of the range load and encode without panicking.
+    for v in [
+        json!({"a": 0, "b": 5, "ab": 1000000}),
+        json!({"a": 0, "b": 0, "ab": 0}),
+        json!({"a": u32::MAX, "b": u32::MAX - 1, "ab": 7}),
+    ] {
+        let t = tok(&bpe_json(v.clone(), json!(["a b"]), json!([]))).unwrap();
+        let _ = t.encode("abab", false);
+    }
+    // Added tokens past the top of the id range.
+    let v = json!({"a": u32::MAX});
+    let added = json!([
+        {"id": 0, "content": "<x>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "<y>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    ]);
+    let _ = tok(&bpe_json(v, json!([]), added));
+    // Ids that are not u32.
+    for v in [json!({"a": -1}), json!({"a": 1u64 << 32}), json!({"a": 1.5}), json!({"a": "0"})] {
+        assert!(tok(&bpe_json(v.clone(), json!([]), json!([]))).is_err(), "{v}");
+    }
+}
+
+#[test]
+fn tokenizer_unigram_and_wordpiece_edges() {
+    for model in [
+        json!({"type": "Unigram", "vocab": [["a", 0.0], ["b", f64::MAX]], "unk_id": 5}),
+        json!({"type": "Unigram", "vocab": [], "unk_id": 0}),
+        json!({"type": "Unigram", "vocab": [["", -1.0], ["a", -1e308], ["a", -2.0]], "unk_id": 1, "byte_fallback": true}),
+        json!({"type": "Unigram", "vocab": [["a", -1.0]]}),
+        json!({"type": "WordPiece", "vocab": {"a": 0}, "unk_token": "[UNK]", "max_input_chars_per_word": 0}),
+        json!({"type": "WordPiece", "vocab": {"a": 0, "##": 1}, "continuing_subword_prefix": ""}),
+        json!({"type": "WordLevel", "vocab": {}}),
+        json!({"type": "BPE", "vocab": {"a": 0}, "merges": [], "dropout": 2.0}),
+        json!({"type": "BPE", "vocab": {"a": 0}, "merges": [], "dropout": -1.0}),
+        json!({"type": "Nope", "vocab": {}}),
+    ] {
+        let mut v = bpe_json(json!({}), json!([]), json!([]));
+        v["model"] = model;
+        let _ = tok(&v);
+    }
+}
+
+#[test]
+fn tokenizer_hostile_patterns() {
+    let mut v = bpe_json(json!({"a": 0}), json!([]), json!([]));
+    for p in [
+        "(".repeat(100_000),
+        "a{4294967295}".to_string(),
+        "a{18446744073709551616}".to_string(),
+        "(a*)*b".to_string(),
+        "(?<=a+)b".to_string(),
+        "\\".to_string(),
+        "[".to_string(),
+        "\\p{Nope}".to_string(),
+        "(?(1)a|b|c)".to_string(),
+        "\\k<-99>".to_string(),
+        "(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))".to_string(),
+    ] {
+        v["pre_tokenizer"] = json!({"type": "Split", "pattern": {"Regex": p}, "behavior": "Isolated", "invert": false});
+        let start = Instant::now();
+        let _ = tok(&v);
+        assert!(start.elapsed() < Duration::from_secs(20), "{p:.40}");
+    }
+}
+
+#[test]
+fn tokenizer_json_nesting_is_bounded() {
+    let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    let b = format!(r#"{{"model": {deep}}}"#);
+    let r = bounded("deep json", b.len(), || Tokenizer::from_bytes(b.as_bytes()).is_err());
+    assert!(r);
+}
+
+/// A byte-level tiktoken vocabulary: every byte, then `n` longer tokens of `len` bytes.
+fn tiktoken_model(n: usize, len: usize) -> String {
+    let mut out = String::new();
+    for b in 0..=255u8 {
+        out.push_str(&format!("{} {b}\n", b64(&[b])));
+    }
+    for i in 0..n {
+        let t: Vec<u8> = (0..len).map(|j| b'a' + ((i + j) % 26) as u8).collect();
+        out.push_str(&format!("{} {}\n", b64(&t), 256 + i));
+    }
+    out
+}
+
+/// Standard base64 with padding.
+fn b64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+#[test]
+fn tiktoken_long_tokens_do_not_hang() {
+    let dir = scratch("loader-robust-tiktoken");
+    std::fs::write(dir.join("tiktoken.model"), tiktoken_model(4, 3)).unwrap();
+    let t = oxinfer::kimi::tiktoken_tokenizer(&dir).unwrap();
+    use_tokenizer(&t);
+    // A few tokens of a megabyte each: every split of each is looked up (quadratic).
+    std::fs::write(dir.join("tiktoken.model"), tiktoken_model(4, 1 << 20)).unwrap();
+    let start = Instant::now();
+    let _ = bounded("tiktoken", 8 << 20, || oxinfer::kimi::tiktoken_tokenizer(&dir).map(|_| ()));
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    for bad in [
+        "YQ== -1\n",
+        "YQ==\n",
+        "!!! 0\n",
+        "YQ== 0\nYQ== 1\n",
+        "YQ== 0\nYg== 0\n",
+        "YQ== 4294967296\n",
+    ] {
+        std::fs::write(dir.join("tiktoken.model"), bad).unwrap();
+        let _ = bounded("tiktoken", 64, || oxinfer::kimi::tiktoken_tokenizer(&dir).map(|_| ()));
+    }
+}
+
+#[test]
+fn tekken_bad_files_are_errors() {
+    let good = oxinfer::mistral5::tiny::tiny_tekken();
+    assert!(oxinfer::mistral5::tekken_json(&good).is_ok());
+    let mut cases = Vec::new();
+    for (k, v) in [
+        ("default_num_special_tokens", json!(u64::MAX)),
+        ("default_vocab_size", json!(u64::MAX)),
+        ("default_num_special_tokens", json!(0)),
+        ("default_vocab_size", json!(0)),
+        ("pattern", json!("(")),
+    ] {
+        let mut c = good.clone();
+        c["config"][k] = v;
+        cases.push(c);
+    }
+    // Reserved names made for every special token the config claims.
+    let mut c = good.clone();
+    c["config"]["default_num_special_tokens"] = json!(1u64 << 40);
+    c["config"]["default_vocab_size"] = json!((1u64 << 40) + 1);
+    cases.push(c);
+    let mut c = good.clone();
+    c["special_tokens"] = json!([{"rank": u64::MAX, "token_str": "x"}]);
+    cases.push(c);
+    let mut c = good.clone();
+    c["vocab"][3]["token_bytes"] = json!("!!");
+    cases.push(c);
+    for c in cases {
+        let b = serde_json::to_vec(&c).unwrap().len();
+        bounded("tekken", b, || {
+            if let Ok(j) = oxinfer::mistral5::tekken_json(&c)
+                && let Ok(t) = oxinfer::tokenizer::from_value(&j)
+            {
+                use_tokenizer(&t);
+            }
+        });
     }
 }
