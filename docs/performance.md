@@ -7419,6 +7419,104 @@ is the thread's from step to step and the rows are copied out across the pool (`
 rows 1259.0 -> 1302.0, 4 rows 2031.7 -> 2158.3, 8 rows 2641.7 -> 2968.4. `ROWS_CHECK=1` gives 2
 and 8 rows the logits of one-token steps bit for bit (0 of 260 tokens differ).
 
+#### RTX 5080, CUDA: launches that wait less, and more candidates on the device (December 22)
+
+After the chains, a Llama-3.2-1B Q4_K_M step was 1.27 ms of kernels in 217 launches (`OXINFER_CUDA_DECODE_TRACE=1`,
+one-token steps run as a recorded graph), and the per-op trace (`=3`) gave 33 norms and 16 RoPE launches of 2 to 4
+us each and the 2048-wide matvecs at 370 to 520 GB/s. That trace puts an event after every op and runs the step
+op by op: each op's time there includes a launch, and a matvec over 16 rows of Qwen3.5-0.8B (32 KB) shows as 4.4 us.
+In the graph the cost of a launch is about 1 us: 33 launches fewer saved 33 us of the 1.27 ms (below). What was
+changed:
+
+- *A norm and its matvec's int8 rounding in one launch* (`dnorm_q8`). A norm whose row the next matvec takes on
+  the int8 kernels (the K-quant and Q8_0 matvecs of the GGUF files) ran as `dnorm`, then `dq8_x` inside the
+  matvec's op. `dnorm_q8` has a block as wide as `dnorm`'s (each block sums the squares with the same threads in
+  the same order, so its factor has the same bits), then a warp per block of 32 writes the norm's values and
+  rounds them as `dq8_x` does; the matvec finds its rows made (`q8_last`). One-token steps, chains and batched
+  rows; `OXINFER_CUDA_NORM_Q8=0`: as before.
+- *Programmatic dependent launch in the recorded steps.* A kernel of a graph started only once the one before it
+  had ended. The decode kernels that wait for the grids before them (`griddepcontrol.wait`, `PDL_WAIT`) before
+  they touch memory now follow the node before them by a programmatic edge (`cuGraphAddDependencies_v2`, compute
+  capability 9.0 on, CUDA 12.3 drivers on), and each lets the next one launch at its start (`PDL_GO`): its blocks
+  are resident when the one before ends. The matvecs ask their warp's weight rows into L2 before they wait
+  (weights: nothing before them writes them). Kernels: the norms, RoPE, the attention and its combine, the
+  elementwise ops, `dq8_x` and the int8 matvecs (`mvq_K`, `mvqp_K`, `mvq3_K`), and on a discrete card the
+  one-token f32 / bf16 / q8 / q4 matvecs and the Gated DeltaNet conv and rule (on a DGX Spark those two slowed
+  Qwen3.5-0.8B: 137.7 -> 135.4 tok/s with the edges, 129.7 with the matvecs' prefetch; there they keep plain
+  edges and the module has no prefetch). `OXINFER_CUDA_PDL=0`: plain edges (the int8 matvecs still prefetch,
+  1.5% of a Llama step then: 787 -> 776 tok/s).
+- *8192 candidates of a sampled pass ranked on the device* (`samp_cut`). Past 2048 candidates without a cut among
+  the first, a pass left its token to the host and the pass after it ran again, the next 16 with one pass in
+  flight: Llama at T 1.0, top-p 0.95 left 52 of 300 tokens to the host (`[cuda chain (sampled, N candidates)
+  ...]` now gives the count), 4096 candidates 30, 8192 candidates 6. `samp_cut` now takes 12 bytes a candidate of
+  dynamic shared memory (the keys, then the ranked ids and weights over them, and the prefix sums): 8192 where a
+  block may have 96 KiB (compute capability 8.6, 8.9, 9.x, 12.x), else 4096 or 2048. The same arithmetic in the
+  same order; a top-k above the device's candidates keeps one-token steps as before.
+
+Ops of a step after these (`OXINFER_CUDA_DECODE_TRACE=1`, `OXINFER_GPU_CHAIN=0`): Llama-3.2-1B Q4_K_M 1.27 ->
+1.18 ms, Qwen3.5-0.8B 2.32 -> 2.22 ms.
+
+**Results** (RTX 5080, Threadripper 9970X at load averages of 27 to 40; `54b131f4` against this round, both
+`--profile ci`, the two binaries alternated three times; `parity_bench MODEL pp= tg=128 reps=5 device=cuda
+lookup=0 draft=none mtp=0`, then `[OXINFER_AB_SAMPLING=T,K,P,7] dec_ab MODEL 300 3 steps:chain=0 chain:chain=1
+-- device=cuda`; medians of the three, tok/s):
+
+| model | | before | after | |
+|---|---|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | `parity_bench` tg128 | 766.8 | 827.4 | 1.079 |
+| | greedy, one-token steps | 718.6 | 773.1 | 1.076 |
+| | greedy, chained | 764.6 | 824.8 | 1.079 |
+| | 0.7, 64, 0.95, chained | 717.9 | 770.5 | 1.073 |
+| | 1.0, -, - (whole vocabulary), chained | 725.4 | 778.9 | 1.074 |
+| | 0.6, -, 0.9, chained | 719.5 | 772.6 | 1.074 |
+| | 1.0, -, 0.95, chained | 510.4 | 661.7 | 1.296 |
+| Qwen3.5-0.8B bf16 | `parity_bench` tg128 | 420.5 | 436.9 | 1.039 |
+| | greedy, one-token steps | 397.9 | 408.5 | 1.027 |
+| | greedy, chained | 421.3 | 428.2 | 1.016 |
+| | 0.7, 64, 0.95, chained | 404.5 | 411.4 | 1.017 |
+| | 1.0, -, -, chained | 414.5 | 421.6 | 1.017 |
+| | 0.6, -, 0.9, chained | 406.0 | 413.0 | 1.017 |
+| | 1.0, -, 0.95, chained | 392.8 | 406.2 | 1.034 |
+
+The sampled one-token steps (the host samples) moved between runs by up to 15% at this load either way and are
+not in the table. Each change alone (two rounds alternated, `parity_bench` tg128): the norm and its rounding
+765.1 / 766.5 -> 786.5 / 787.0 (Llama); the programmatic edges 775.6 / 775.6 -> 826.9 / 827.0 (Llama), 414.9 /
+415.2 -> 436.5 / 436.4 (Qwen3.5-0.8B); the candidates (`dec_ab`, T 1.0 top-p 0.95, three processes alternated)
+547.0 / 547.9 / 550.3 -> 673.6 / 673.6 / 674.8 (Llama), 400.7 -> 406.8 (Qwen3.5-0.8B).
+
+**DGX Spark** (GB10, the same commits built there, `nice 10` with the machine's live server idle, load average
+0.2 to 0.8; `dec_ab` as above, medians, tok/s): Llama-3.2-1B Q4_K_M with `OXINFER_CUDA_PDL=0` / `1` 265.9 /
+265.7 -> 276.8 / 276.3 in one-token steps, 269.3 / 268.9 -> 281.6 / 279.8 chained; Qwen3.5-0.8B (no chains
+there) 138.1 -> 138.9; Llama at T 1.0, top-p 0.95 with 2048 / 8192 candidates 215.0 / 215.7 -> 222.1 / 221.8 (the
+host still chose 73 of 300 there).
+
+**Correctness.** None of this changes a value: `cuda::tests::norm_q8_matches_norm_then_rounding` checks
+`dnorm_q8`'s rows against `dnorm`'s and its bytes and scales against `quantize_act` (which `dq8_x` matches) bit
+for bit, over 64 to 4096 values a row, with and without weights, rows apart, of very different magnitudes, of
+zeros and of a single value. With the edges and without, with 2048 candidates and 8192, and against `54b131f4`:
+the same 300 tokens (one hash per configuration, greedy and four samplings, chained and in steps, both models);
+`ROWS_CHECK=1 rows_bench MODEL 64 2,8`: 0 of 132 and 0 of 528 tokens differ, logits bit for bit (both models;
+on the DGX Spark with 32 tokens, 0 of 68 and 0 of 272). `cuda::` (61 tests), `cuda::decode::chain` and `tests/cuda_chain.rs`,
+`cuda_rows_split`, `cuda_plain_turn`, `cuda_mtp`, `cuda_qwen4`, `cuda_states_kept`, `cuda_streamed_check` and
+`cuda_kv_room` pass on both machines. `tests/cuda_chain.rs` now checks, where the plans update recurrent states
+in place (a DGX Spark), that Qwen3.5's greedy and sampled chains are declined and leave the session and the
+sampler as they were (`oxinfer::cuda::chains_recurrent`), instead of failing there.
+
+**Tried, not kept.** Fewer rows per warp for the bf16 matvecs over few rows (`dmv`'s 4 rows a warp against 2 and
+1: each row's sum is the same): Qwen3.5-0.8B's 1024-row matrices, 64 blocks of 16 rows on 84 SMs, were as fast
+with 256 blocks (the per-op trace within 5% either way). The int8 matvecs' threads per block and the staged
+rows (`OXINFER_CUDA_MV_THREADS=64` / `256`, `OXINFER_CUDA_MV_STAGE=1`): 788.4 / 784.0 / 777.3 against 787.9 tok/s.
+A 2048 x 2048 Q4_K matrix is 2.4 MB, 2.6 us at 900 GB/s: a launch and a wave's tail are of its size, which is
+what the edges took. The chain's own kernels (`chain_embed`, the argmax, `samp_*`) with programmatic edges:
+821.7 / 821.3 against 822.3 / 822.6.
+
+**Not done.** RoPE in the q / k / v matvecs' epilogue: the GGUF q / k / v launch (`mvq3_K`) has a warp per row
+and a head's rows in several blocks; the 16 RoPE launches of a Llama step now have programmatic edges, about 1 us
+of the step's 1.18 ms each before. The `dq8_x` of the attention's output and of the gate / up pair's (32
+launches a Llama step, with edges now) could go into the attention's and the pair's epilogues the same way as the
+norm's. Qwen3.5-0.8B's norms ahead of the bf16 matvecs (49 a step) could go into the matvec's prologue with the
+norm's sum of squares redone per block.
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend
