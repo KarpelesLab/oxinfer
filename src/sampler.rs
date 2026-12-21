@@ -551,15 +551,21 @@ impl Sampler {
     /// The token of `dist` (pairs such as `distribution` returns) at the uniform `u` in [0, 1),
     /// as [`Sampler::sample_from`] draws it (the generator untouched).
     pub fn draw_from(dist: &[(u32, f32)], u: f32) -> u32 {
+        // Tokens of probability zero (a guide's mask, in a whole-vocabulary distribution) are
+        // never drawn, at u = 0 or when rounding leaves u past the end ([`draw_weights`]).
         let total: f32 = dist.iter().map(|d| d.1).sum();
         let mut r = u * total;
+        let mut last = dist.first().map_or(0, |d| d.0);
         for &(i, p) in dist {
-            r -= p;
-            if r <= 0.0 {
-                return i;
+            if p > 0.0 {
+                r -= p;
+                last = i;
+                if r <= 0.0 {
+                    return i;
+                }
             }
         }
-        dist.last().map_or(0, |d| d.0)
+        last
     }
 
     /// Draws and commits a token from `logits` (all tokens of the vocabulary).
@@ -1165,6 +1171,31 @@ mod tests {
         }
         fn complete(&self) -> bool {
             self.1 == self.0.len()
+        }
+    }
+
+    /// A guided draw over the whole vocabulary lists the masked tokens with probability zero:
+    /// `draw_from` never returns one, at u = 0 or past the end, and draws what `sample` draws.
+    #[test]
+    fn draws_from_pairs_skip_masked_tokens() {
+        let logits = [2.0f32, 1.0, 0.0, -1.0];
+        let mut s = Sampler::new(1.0, 0, 1.0, 1);
+        s.set_guide(Some(Box::new(Script(vec![vec![1, 2]], 0))), None);
+        let d = s.distribution(&logits);
+        assert_eq!(d.len(), 4);
+        assert_eq!((d[0].1, d[3].1), (0.0, 0.0));
+        for u in [0.0, 0.3, 0.9999999, 1.0, 1.5] {
+            let t = Sampler::draw_from(&d, u);
+            assert!(t == 1 || t == 2, "u = {u}: token {t}");
+        }
+        assert_eq!(Sampler::draw_from(&d, 0.0), 1);
+        assert_eq!(Sampler::draw_from(&d, 1.0), 2);
+        for seed in 1..50 {
+            let mut a = Sampler::new(1.0, 0, 1.0, seed);
+            a.set_guide(Some(Box::new(Script(vec![vec![1, 2]], 0))), None);
+            let u = a.peek_uniform(0);
+            let d = a.distribution(&logits);
+            assert_eq!(Sampler::draw_from(&d, u), a.sample(&logits));
         }
     }
 
