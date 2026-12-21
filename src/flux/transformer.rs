@@ -44,10 +44,12 @@ impl Config {
     }
 
     /// An error unless the sizes make a transformer: heads, an even head width whose pairs the
-    /// rotary axes cover (each axis rotates pairs of it).
+    /// three rotary axes cover (each axis rotates pairs of it; a token's position is
+    /// `[index, row, column]`).
     pub fn check(&self) -> Result<()> {
         let rotary: usize = self.axes.iter().sum();
-        if self.heads == 0 || self.head_dim == 0 || self.axes.iter().any(|a| a % 2 == 1) || rotary != self.head_dim {
+        if self.heads == 0 || self.head_dim == 0 || self.axes.len() != 3 || self.axes.iter().any(|a| a % 2 == 1) || rotary != self.head_dim
+        {
             bail!(
                 "transformer config: {} heads of {} with rotary axes {:?} (even, summing to the head width)",
                 self.heads,
@@ -55,12 +57,8 @@ impl Config {
                 self.axes
             );
         }
-        if self.hidden() > 1 << 20 || self.axes.len() > 8 {
-            bail!(
-                "transformer config: implausible width {} or {} rotary axes",
-                self.hidden(),
-                self.axes.len()
-            );
+        if self.hidden() > 1 << 20 {
+            bail!("transformer config: implausible width {}", self.hidden());
         }
         Ok(())
     }

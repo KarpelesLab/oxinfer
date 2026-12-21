@@ -2096,6 +2096,7 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("flux1-transformer", "config.json", "/pooled_projection_dim", json!(1)),
         ("flux1-transformer", "config.json", "/axes_dims_rope/0", json!(3)),
         ("flux1-transformer", "config.json", "/axes_dims_rope/0", json!(-1)),
+        ("flux1-transformer", "config.json", "/axes_dims_rope", json!([4, 6, 6, 0])),
         ("chroma-transformer", "config.json", "/approximator_layers", json!(1u64 << 20)),
         ("step1x-transformer", "config.json", "/timestep_in_dim", json!(3)),
         ("step1x-transformer", "config.json", "/num_attention_heads", json!(1)),
