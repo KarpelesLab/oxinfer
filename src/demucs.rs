@@ -215,6 +215,10 @@ impl DemucsConfig {
             bail!("t_sin_random_shift != 0 (positions shifted at random on every call) is not implemented");
         }
         let samplerate = u32::try_from(int("samplerate", 44100)?).context("samplerate")?;
+        // (An audio rate: the track is resampled to it. 44.1 kHz in the releases.)
+        if !(1..=192_000).contains(&samplerate) {
+            bail!("samplerate={samplerate}: not an audio rate (1 to 192000)");
+        }
         let (segment, train_len) = match get("segment") {
             Some(v) => segment_of(v, samplerate)?,
             None => (10.0, 10 * samplerate as usize),
@@ -281,6 +285,13 @@ impl DemucsConfig {
         }
         if c.dconv_depth == 0 && c.dconv_mode != 0 {
             bail!("dconv_depth=0");
+        }
+        // (The rewrite convolutions' reach: 1 and 0 in the releases.)
+        if c.context > 64 || c.context_enc > 64 {
+            bail!("context={} / context_enc={}: more than 64", c.context, c.context_enc);
+        }
+        if c.norm_groups == 0 && c.norm_starts < c.depth {
+            bail!("norm_groups=0 with normalized layers");
         }
         Ok(c)
     }
@@ -608,6 +619,15 @@ impl Affine {
             b: st.vec(&format!("{p}.bias"), c)?,
         })
     }
+}
+
+/// A layer's group norms (`norm`: it has them) split its `c` channels in `groups` groups, as
+/// `torch.nn.GroupNorm` requires.
+fn check_groups(p: &str, norm: bool, c: usize, groups: usize) -> Result<()> {
+    if norm && (groups == 0 || !c.is_multiple_of(groups)) {
+        bail!("{p}: {c} channels in {groups} norm groups");
+    }
+    Ok(())
 }
 
 /// `torch.nn.GroupNorm(groups, c)` (eps 1e-5) over rows of `c` channels, where the rows with the
@@ -1015,6 +1035,7 @@ impl Enc {
             bail!("{p}.conv: kernel {} instead of {kernel}", conv.taps.len());
         }
         let c = conv.cout;
+        check_groups(p, norm, c, cfg.norm_groups)?;
         let ctx = cfg.context_enc as isize;
         let rewrite = if cfg.rewrite {
             let r = Conv::load(
@@ -1107,6 +1128,8 @@ impl Dec {
             bail!("{p}.conv_tr: kernel {} instead of {}", conv_tr.k, cfg.kernel_size);
         }
         let chin = conv_tr.lin.n_in;
+        check_groups(p, norm, chin, cfg.norm_groups)?;
+        check_groups(p, norm, conv_tr.cout, cfg.norm_groups)?;
         let ctx = cfg.context as isize;
         let rewrite = if cfg.rewrite {
             let r = Conv::load(

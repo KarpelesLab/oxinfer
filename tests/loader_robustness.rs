@@ -2221,7 +2221,13 @@ fn demucs_values() -> Vec<Value> {
 /// separation) before the checks (found by `sweep_demucs_kwargs`): each must be an error now.
 #[test]
 fn demucs_kwargs_with_bad_values_are_errors() {
-    let cases: &[(&str, Value)] = &[];
+    let cases: &[(&str, Value)] = &[
+        ("context", json!(1u64 << 32)),
+        ("context_enc", json!(1u64 << 32)),
+        ("norm_groups", json!(0)),
+        ("norm_groups", json!(1u64 << 20)),
+        ("samplerate", json!(1u64 << 20)),
+    ];
     let base = demucs_tiny();
     assert_eq!(guarded(|| run_demucs(&base)), Ok(true));
     // (A case that hangs fails the test rather than holding it.)
