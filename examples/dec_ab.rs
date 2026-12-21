@@ -14,6 +14,8 @@
 //! configuration's `opt.KEY=VALUE` pairs are `EngineOptions` keys of its engine alone, and
 //! `chain=0` / `chain=1` turns the device's greedy chain off / on for its runs (the switch is
 //! process-wide: `oxinfer::gpu::set_decode_chain` before each run), e.g. `steps:chain=0`.
+//! `OXINFER_AB_SAMPLING=T,K,P,SEED[,PENALTY[,MIN_P]]` samples instead (temperature, top-k,
+//! top-p, seed, repetition penalty, min-p; the sampler reseeded before each run).
 
 use anyhow::{Context, Result};
 use oxinfer::engine::{Engine, EngineOptions, Flow};
@@ -35,8 +37,23 @@ fn main() -> Result<()> {
         opts.set(k, v)?;
     }
     let corpus = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/bench/corpus.txt"))?;
+    let sampling: Option<Vec<f64>> = match std::env::var("OXINFER_AB_SAMPLING") {
+        Ok(v) => Some(v.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>()?),
+        Err(_) => None,
+    };
     let run = |e: &mut Engine, prompt: &str| -> Result<(usize, f64, u64)> {
         e.reset();
+        if let Some(v) = &sampling {
+            let mut s = e.sampling();
+            let at = |i: usize, d: f64| v.get(i).copied().unwrap_or(d);
+            s.temperature = at(0, 0.0) as f32;
+            s.top_k = at(1, 0.0) as usize;
+            s.top_p = at(2, 1.0) as f32;
+            s.seed = at(3, 42.0) as u64;
+            s.repetition_penalty = at(4, 1.0) as f32;
+            s.min_p = at(5, 0.0) as f32;
+            e.set_sampling(s);
+        }
         e.config_mut().max_tokens = n;
         let r = e.complete(prompt, &mut |_| Flow::Continue)?;
         // FNV-1a of the token ids.

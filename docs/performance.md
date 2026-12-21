@@ -7164,6 +7164,74 @@ both are the callers' (`qwen.rs`, `model.rs`), not the plan's. The 300-token rep
 the chained replies' tokens), and `ROWS_CHECK=1` gives 2 and 8 rows the logits of one-token
 steps bit for bit (0 of 144 tokens differ).
 
+#### RTX 5080, CUDA: sampled chains (December 21)
+
+Sampled replies (a temperature, top-k, top-p, min-p, a repetition penalty: what the server's
+requests and the command line's `--temp` mostly are) ran one-token steps: after each step the
+host took the logits down and sampled (`Sampler::sample`: the weights of the whole vocabulary,
+or the candidates ranked and cut), the card idle meanwhile. They now chain as greedy replies do
+(`DecodePlan::sampled`, `CudaPlan::greedy_at` with a `DeviceSampling`; `TextLm::decode_sampled`
+for the models on the Qwen and Gemma paths): after a pass's logits, the device chooses the token
+as the host's `DeviceSampling::pick` would from the penalized logits and the uniform the host
+drew for that pass (`cuda_chain.cu`, `samp_*`), the same operations in the same order, so the
+same token bit for bit, and the generator and the repetition penalty's tokens are left as the
+host's steps leave them (`generate::chain_sampled`).
+
+- *A draw over the whole vocabulary* (`sample_full`): `samp_w` writes the weights
+  `fast_exp((l - max) / T)` (the host's polynomial, operation for operation) and their sums per
+  1024 in order; `samp_draw` adds those in double precision and subtracts the weights from
+  `u * total` in token order, rounded at each step, until the remainder is at most 0. That
+  subtraction is sequential on the host; on the device one block runs it 8,192 weights at a
+  time: while the remainder stays in one binade each step is an integer count of its ulp (the
+  weight rounded to nearest, a tie to the even result: a two-way function of the parity,
+  composed in a block scan), the same rounded values, and the step that leaves the binade or
+  reaches 0 is done in double precision as it is.
+- *Cut draws* (`cut_candidates`): `samp_cut`, one block: with top-k, the first k by rank (a radix
+  select on the logits' order, ties by token id); without, the tokens whose weight reaches the
+  host's threshold; then a bitonic sort, the weights' prefix sums in order, the top-p and min-p
+  cuts and the draw. Up to 2,048 candidates are ranked; past that (top-p without top-k over a
+  flat distribution) the first 2,048 by rank serve whenever a cut falls among them (the prefix
+  sums up to a cut are those of its first tokens alone). Otherwise the pass sets a flag and
+  leaves its penalized logits: the host picks (the same `pick`) and the chain ends there, the
+  pass queued after it undone (`OXINFER_CUDA_CHAIN_CANDIDATES=N`: a smaller limit, for tests).
+  A top-k above 2,048 keeps one-token steps.
+- Greedy with a repetition penalty: the penalty, the argmax, the token marked as seen.
+
+**Results** (RTX 5080, Threadripper 9970X at load averages of 6 to 28, `OXINFER_AB_SAMPLING=T,K,P,7
+dec_ab MODEL 300 3 off:chain=0 on:chain=1 -- device=cuda`: 300 tokens of the corpus' prompt,
+the sampler reseeded before each run, three rounds alternated, medians; tok/s):
+
+| model | sampling (T, top-k, top-p) | chain off | chain on | |
+|---|---|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | 0.7, 64, 0.95 (the command line's top-k and top-p) | 610.5 | 682.3 | 1.118 |
+| | 1.0, -, - (whole vocabulary) | 528.0 | 726.8 | 1.377 |
+| | 0.6, -, 0.9 (Llama's `generation_config`) | 469.8 | 734.1 | 1.563 |
+| | 1.0, -, 0.95 | 390.0 | 458.0 | 1.174 |
+| Qwen3.5-0.8B bf16 | 0.7, 64, 0.95 | 329.8 | 376.4 | 1.141 |
+| | 1.0, -, - | 286.4 | 416.1 | 1.453 |
+| | 1.0, -, 0.95 | 262.3 | 372.5 | 1.420 |
+
+The reply's tokens are the same with the chain on and off (one hash per configuration). Without
+a chain, the host's sampling was most of the gap between a sampled and a greedy reply (Llama's
+greedy chain: 766 tok/s, 1.31 ms a token; its one-token steps about 1.39 ms): from the rates
+above, the host's choice took 0.5 ms a token over the whole vocabulary and 0.74 ms for top-p
+0.9 (the weights, then a sort of the candidates), the device's 0.07 ms and 0.16 ms (top-k 64). Llama at T 1.0,
+top-p 0.95 is the slowest: more than 2,048 tokens before the top-p cut at many positions, where
+the host chooses and a new chain starts (the first version, which handed every pass with more
+than 2,048 candidates to the host, ran it at 345 tok/s, below the 402 of one-token steps).
+
+**Correctness.** `cuda::decode::chain::tests::sampled_picks_match_host`: the device's choice
+against `DeviceSampling::pick` over vocabularies of 1,500 to 262,144 (not multiples of 1024),
+logits of three spreads, ties, -inf, NaN, -0 and +inf, 13 samplings (whole, top-k 1 to 2000,
+top-p 0.5 to 0.999, min-p, mixes, penalties, greedy with a penalty) and uniforms at 0, just
+below 1 and between: every token the device chose is the host's; where the flag was set, the
+logits left are the penalized ones bit for bit. `tests/cuda_chain.rs` (`check_sampled`): nine
+samplings on tiny Llama (bf16, int8, Q4 tables, 300 passes), Gemma 4 and Qwen3.5 checkpoints
+through `generate::decode_chain`: the host's tokens from the same seed, the sampler's state and
+seen tokens after the chain as after host steps, the next step's logits bit for bit, after
+whole chains, stops after the 1st and 6th token and passes left to the host; also with
+`OXINFER_CUDA_CHAIN_SWAP=0`, `OXINFER_CUDA_GRAPH=0` and `OXINFER_CUDA_PINNED_STATES=0`.
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend

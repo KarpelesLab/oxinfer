@@ -7730,7 +7730,17 @@ impl DecodePlan for CudaPlan<'_> {
     }
 
     fn greedy(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy) -> Option<usize> {
-        self.greedy_at(slot, g)
+        self.greedy_at(slot, g, None)
+    }
+
+    fn sampled(
+        &self,
+        slot: &mut Slot,
+        g: crate::gpu::decode::Greedy,
+        samp: &crate::sampler::DeviceSampling,
+        draw: &mut dyn FnMut(usize) -> f32,
+    ) -> Option<usize> {
+        self.greedy_at(slot, g, Some((samp, draw)))
     }
 
     fn replay_recurrent(&self, slot: &mut Slot, states: &mut [&mut [f32]], keep: usize) -> bool {

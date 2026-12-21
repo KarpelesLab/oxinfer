@@ -965,6 +965,20 @@ pub trait DecodePlan: Send + Sync {
     fn greedy(&self, _slot: &mut Slot, _g: Greedy) -> Option<usize> {
         None
     }
+    /// [`DecodePlan::greedy`] whose passes choose their tokens as `samp` does
+    /// ([`crate::sampler::DeviceSampling::pick`] of the penalized logits, the tokens
+    /// `crate::sampler::Sampler::sample` gives), pass k from the uniform `draw(k)` (asked for in
+    /// order as passes are queued). `on` gets each kept pass's token. None (nothing run) when
+    /// the plan cannot.
+    fn sampled(
+        &self,
+        _slot: &mut Slot,
+        _g: Greedy,
+        _samp: &crate::sampler::DeviceSampling,
+        _draw: &mut dyn FnMut(usize) -> f32,
+    ) -> Option<usize> {
+        None
+    }
     /// Multi-token plans: one token of each of several independent sequences (`rows`, each with
     /// its own slot, caches and position) in one step, the weights read once for all: their
     /// final hidden states (`[rows, hidden]`) and, with `logits`, their logits. Each row gets

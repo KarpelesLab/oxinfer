@@ -1829,7 +1829,7 @@ pub struct CudaBackend {
     index: std::sync::OnceLock<usize>,
     /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
     /// did not compile).
-    chain: std::sync::OnceLock<Option<[usize; 4]>>,
+    chain: std::sync::OnceLock<Option<[usize; 9]>>,
     index_off: std::sync::atomic::AtomicBool,
     /// bf16, q8, q4
     funcs: [*mut c_void; 3],

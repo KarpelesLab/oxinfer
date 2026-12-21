@@ -280,3 +280,563 @@ extern "C" __global__ void chain_copy(const float* src, float* dst, u64 n) {
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
+
+// ---- Sampled chains (`CudaPlan::sampled`) ------------------------------------------------------
+//
+// The token of a pass chosen as the host's `DeviceSampling::pick` chooses it from the logits
+// the repetition penalty was applied to and the uniform the host drew for the pass (what
+// `Sampler::sample` does): the same operations in the same order, so the same token, bit for
+// bit. The temperature draw over the whole vocabulary (`sample_full`): the weights
+// `fast_exp((l - max) * inv_t)` with their sums per 1024 in order (`samp_w`), then the first
+// token at which `u * total` less the weights in token order (in double precision, rounded
+// at each subtraction) is at most 0 (`samp_draw`). A cut draw (top-k, top-p, min-p,
+// `cut_candidates`): the candidates ranked, their weights' prefix sums and the cuts, drawn in
+// rank order (`samp_cut`), or, past `CCAP` candidates, a flag and the logits copied for the
+// host to choose.
+
+#define NEG_INF (-__int_as_float(0x7f800000))
+
+// The host's `crate::kernels::fast_exp`, operation for operation (Rust's `clamp` lets NaN
+// through, `round` is half away from zero, `as i32` gives 0 for NaN).
+__device__ __forceinline__ float fexp(float x) {
+    if (x < -87.0f) x = -87.0f;
+    if (x > 88.0f) x = 88.0f;
+    float fx = roundf(__fmul_rn(x, 1.44269504088896340736f));
+    float r = __fsub_rn(__fsub_rn(x, __fmul_rn(fx, 0.6933594f)), __fmul_rn(fx, -2.1219444e-4f));
+    float p = __fadd_rn(0.008333334f, __fmul_rn(r, 0.0013888889f));
+    p = __fadd_rn(0.041666668f, __fmul_rn(r, p));
+    p = __fadd_rn(0.16666667f, __fmul_rn(r, p));
+    p = __fadd_rn(0.5f, __fmul_rn(r, p));
+    p = __fadd_rn(1.0f, __fmul_rn(r, p));
+    p = __fadd_rn(1.0f, __fmul_rn(r, p));
+    int fi = isnan(fx) ? 0 : (int)fx;
+    return __fmul_rn(__int_as_float((fi + 127) << 23), p);
+}
+
+// The repetition penalty (`apply_repetition_penalty`): a thread per word of the bit set `seen`
+// (`nw` words), its tokens below `n`: positive logits divided by `pen`, negative multiplied.
+extern "C" __global__ void samp_pen(float* x, u32 n, const u64* seen, u32 nw, float pen) {
+    u32 w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= nw) return;
+    u64 b = seen[w];
+    while (b) {
+        u32 t = w * 64 + (u32)(__ffsll((long long)b) - 1);
+        b &= b - 1;
+        if (t < n) {
+            float l = x[t];
+            x[t] = l < 0.f ? __fmul_rn(l, pen) : __fdiv_rn(l, pen);
+        }
+    }
+}
+
+// Marks `*tok` in `seen` and clears the flag (a greedy pass with a repetition penalty).
+extern "C" __global__ void samp_mark(const u32* tok, u64* seen, u32* flag) {
+    u32 t = *tok;
+    atomicOr(&seen[t / 64], 1ull << (t % 64));
+    *flag = 0;
+}
+
+// `full_weights`: each weight into `w` and each 1024's sum, in order, into `csum` (a block of
+// 256 threads per 1024 logits). All zero when the largest logit (at `*amax`) is -inf or NaN.
+extern "C" __global__ void samp_w(const float* x, u32 n, const u32* amax, float inv_t, float* w, float* csum) {
+    __shared__ float sw[1024];
+    float mx = x[*amax];
+    bool live = !(mx == NEG_INF || isnan(mx));
+    u32 base = blockIdx.x * 1024;
+    for (u32 j = 0; j < 4; j++) {
+        u32 o = threadIdx.x + 256 * j, i = base + o;
+        float e = 0.f;
+        if (i < n && live) {
+            float l = x[i];
+            e = l > NEG_INF ? fexp(__fmul_rn(__fsub_rn(l, mx), inv_t)) : 0.f;
+        }
+        sw[o] = e;
+        if (i < n) w[i] = e;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        u32 m = n - base < 1024 ? n - base : 1024;
+        float s = 0.f;
+        for (u32 k = 0; k < m; k++) s = __fadd_rn(s, sw[k]);
+        csum[blockIdx.x] = s;
+    }
+}
+
+// The total of the 1024s' sums `csum` (`nch`) in double precision, in order (`full_weights`):
+// read into shared memory by the block, added by its first thread (a block-wide call).
+__device__ double csum_total(const float* csum, u32 nch) {
+    __shared__ float sc[1024];
+    __shared__ double tot;
+    double t = 0.0;
+    for (u32 c0 = 0; c0 < nch; c0 += 1024) {
+        u32 m = nch - c0 < 1024 ? nch - c0 : 1024;
+        __syncthreads();
+        for (u32 c = threadIdx.x; c < m; c += blockDim.x) sc[c] = csum[c0 + c];
+        __syncthreads();
+        if (threadIdx.x == 0)
+            for (u32 c = 0; c < m; c++) t = __dadd_rn(t, (double)sc[c]);
+    }
+    if (threadIdx.x == 0) tot = t;
+    __syncthreads();
+    t = tot;
+    __syncthreads();
+    return t;
+}
+
+// The first (`last` 0) or last (1) index of a positive value of `w` (`n`), or 0 when none:
+// a block of 1024.
+__device__ u32 pos_index(const float* w, u32 n, int last) {
+    __shared__ u32 best;
+    if (threadIdx.x == 0) best = last ? 0u : 0xffffffffu;
+    __syncthreads();
+    u32 mine = last ? 0u : 0xffffffffu;
+    bool any = false;
+    for (u32 i = threadIdx.x; i < n; i += blockDim.x) {
+        if (w[i] > 0.f) {
+            any = true;
+            if (last) mine = i;
+            else if (i < mine) mine = i;
+        }
+    }
+    if (any) {
+        if (last) atomicMax(&best, mine);
+        else atomicMin(&best, mine);
+    }
+    __syncthreads();
+    u32 r = best == 0xffffffffu ? 0u : best;
+    __syncthreads();
+    return r;
+}
+
+// A step `S -> RN(S - x)` of the draw's double-precision subtraction while `S` stays in one
+// binade (an integer count `V` of its ulp, in [2^52, 2^53)): `V - d`, where `d` is `x` in ulps
+// rounded to nearest, and at an exact half the even result: `d0` when `V` is even, `d1` when
+// odd. Composed in order (`fcomp`: `a` then `b`), saturated past 2^54 (a value that far below
+// the binade ends the run at an earlier step).
+struct Fn2 {
+    u64 d0, d1;
+};
+#define SCAP (1ull << 54)
+__device__ __forceinline__ u64 fsat(u64 a) { return a > SCAP ? SCAP : a; }
+__device__ __forceinline__ Fn2 fcomp(Fn2 a, Fn2 b) {
+    Fn2 c;
+    c.d0 = fsat(a.d0 + ((a.d0 & 1) ? b.d1 : b.d0));
+    c.d1 = fsat(a.d1 + ((a.d1 & 1) ? b.d0 : b.d1));
+    return c;
+}
+// `x` (a weight, 0 when not positive) in ulps of the binade with biased exponent `E`.
+__device__ __forceinline__ Fn2 fstep(float x, u32 E) {
+    Fn2 f = {0, 0};
+    if (!(x > 0.f)) return f;
+    u32 xb = __float_as_uint(x), ex = (xb >> 23) & 0xff;
+    u64 m = xb & 0x7fffffu;
+    int e2 = ex == 0 ? -149 : (int)ex - 150;
+    if (ex != 0) m |= 0x800000u;
+    int s = e2 - (int)E + 1075;
+    if (s >= 0) {
+        u64 y = s >= 30 ? (1ull << 53) : m << s;
+        if (y > (1ull << 53)) y = 1ull << 53;
+        f.d0 = f.d1 = y;
+    } else {
+        int sh = -s;
+        if (sh >= 25) return f;
+        u64 y0 = m >> sh, rem = m & ((1ull << sh) - 1), half = 1ull << (sh - 1);
+        if (rem > half) {
+            f.d0 = f.d1 = y0 + 1;
+        } else if (rem < half) {
+            f.d0 = f.d1 = y0;
+        } else {
+            // V - y0 - 1/2 rounds to the even one of V - y0 and V - y0 - 1.
+            f.d0 = y0 + (y0 & 1);
+            f.d1 = y0 + ((y0 & 1) ^ 1);
+        }
+    }
+    return f;
+}
+__device__ __forceinline__ double fmake(u32 E, long long v) {
+    return __longlong_as_double((long long)(((u64)E << 52) | ((u64)v & ((1ull << 52) - 1))));
+}
+
+#define DITEMS 8
+// `sample_full`'s draw (`draw_weights`): `r = u * total` (the 1024s' sums `csum`, `nch` of
+// them, added in double precision in order), then, over the positive weights of `w` in token
+// order, `r -= w` until `r <= 0`: that token (the last positive weight when `r` stays above 0,
+// 0 when there is none) into `*tok`. A block of 1024 runs the subtractions 8192 at a time:
+// within a binade of `r` they are integer sums of the weights in ulps (`Fn2`, a block scan),
+// exactly the rounded steps; the first step that leaves the binade (or reaches 0) is done in
+// double precision as it is, and the run goes on after it.
+extern "C" __global__ void __launch_bounds__(1024) samp_draw(const float* w, u32 n, const float* csum, u32 nch, const float* uslot, u32* tok,
+                                     u32* flag, u64* seen, float pen) {
+    __shared__ double sS;
+    __shared__ u32 sb, sev, sans;
+    __shared__ int smode, sdone;
+    __shared__ Fn2 wt[32];
+    u32 lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+    double t = csum_total(csum, nch);
+    if (threadIdx.x == 0) {
+        double r = __dmul_rn((double)*uslot, t);
+        sS = r;
+        sb = 0;
+        sdone = 0;
+        smode = isnan(r) ? 2 : (r == 0.0 ? 1 : 0);
+    }
+    __syncthreads();
+    u32 ans = 0;
+    if (smode == 1) {
+        ans = pos_index(w, n, 0);
+    } else if (smode == 2) {
+        ans = pos_index(w, n, 1);
+    } else {
+        // The next run's weights, loaded while this one is scanned (`pb`: their first index).
+        float xn[DITEMS];
+        u32 pb = 0xffffffffu;
+        for (;;) {
+            double S = sS;
+            u32 b = sb;
+            if (b >= n) {
+                ans = pos_index(w, n, 1);
+                break;
+            }
+            u64 Sb = (u64)__double_as_longlong(S);
+            u32 E = (u32)((Sb >> 52) & 0x7ff);
+            long long Sm = (long long)((Sb & ((1ull << 52) - 1)) | (1ull << 52));
+            u32 i0 = b + threadIdx.x * DITEMS;
+            float xv[DITEMS];
+            Fn2 f[DITEMS];
+            Fn2 acc = {0, 0};
+            for (u32 j = 0; j < DITEMS; j++) {
+                u32 i = i0 + j;
+                xv[j] = b == pb ? xn[j] : (i < n ? w[i] : 0.f);
+            }
+            pb = b + blockDim.x * DITEMS;
+            for (u32 j = 0; j < DITEMS; j++) {
+                u32 i = pb + threadIdx.x * DITEMS + j;
+                xn[j] = i < n ? w[i] : 0.f;
+            }
+            for (u32 j = 0; j < DITEMS; j++) {
+                f[j] = fstep(xv[j], E);
+                acc = j == 0 ? f[0] : fcomp(acc, f[j]);
+            }
+            // The block's exclusive scan of `acc`.
+            Fn2 inc = acc;
+            for (int o = 1; o < 32; o <<= 1) {
+                Fn2 g;
+                g.d0 = __shfl_up_sync(0xffffffffu, inc.d0, o);
+                g.d1 = __shfl_up_sync(0xffffffffu, inc.d1, o);
+                if ((int)lane >= o) inc = fcomp(g, inc);
+            }
+            Fn2 exc;
+            exc.d0 = __shfl_up_sync(0xffffffffu, inc.d0, 1);
+            exc.d1 = __shfl_up_sync(0xffffffffu, inc.d1, 1);
+            if (lane == 0) exc.d0 = exc.d1 = 0;
+            if (lane == 31) wt[wid] = inc;
+            if (threadIdx.x == 0) sev = 0xffffffffu;
+            __syncthreads();
+            if (wid == 0) {
+                Fn2 v = wt[lane];
+                for (int o = 1; o < 32; o <<= 1) {
+                    Fn2 g;
+                    g.d0 = __shfl_up_sync(0xffffffffu, v.d0, o);
+                    g.d1 = __shfl_up_sync(0xffffffffu, v.d1, o);
+                    if ((int)lane >= o) v = fcomp(g, v);
+                }
+                Fn2 e;
+                e.d0 = __shfl_up_sync(0xffffffffu, v.d0, 1);
+                e.d1 = __shfl_up_sync(0xffffffffu, v.d1, 1);
+                if (lane == 0) e.d0 = e.d1 = 0;
+                wt[lane] = e;
+            }
+            __syncthreads();
+            Fn2 pre = fcomp(wt[wid], exc);
+            long long V = Sm - (long long)((Sm & 1) ? pre.d1 : pre.d0);
+            int myev = -1;
+            for (u32 j = 0; j < DITEMS; j++) {
+                u64 d = (V & 1) ? f[j].d1 : f[j].d0;
+                long long Vn = V - (long long)d;
+                if (xv[j] > 0.f && Vn < (1ll << 52) + 1) {
+                    myev = (int)j;
+                    break;
+                }
+                V = Vn;
+            }
+            if (myev >= 0) atomicMin(&sev, threadIdx.x * DITEMS + (u32)myev);
+            __syncthreads();
+            u32 ev = sev;
+            if (ev == 0xffffffffu) {
+                if (threadIdx.x == blockDim.x - 1) {
+                    sS = fmake(E, V);
+                    sb = b + blockDim.x * DITEMS;
+                }
+            } else if (myev >= 0 && threadIdx.x * DITEMS + (u32)myev == ev) {
+                // V: the value before the step, exact.
+                double r = __dsub_rn(fmake(E, V), (double)xv[myev]);
+                if (r <= 0.0) {
+                    sans = b + ev;
+                    sdone = 1;
+                } else {
+                    sS = r;
+                    sb = b + ev + 1;
+                }
+            }
+            __syncthreads();
+            if (sdone) {
+                ans = sans;
+                break;
+            }
+        }
+    }
+    if (threadIdx.x == 0) {
+        *tok = ans;
+        *flag = 0;
+        if (pen != 1.0f) atomicOr(&seen[ans / 64], 1ull << (ans % 64));
+    }
+}
+
+// The rank order of a cut draw (`rank_cmp`): decreasing logit (NaN as -inf, `f32::total_cmp`'s
+// order), then increasing token id: the larger key first.
+__device__ __forceinline__ u32 ordk(float v) {
+    if (isnan(v)) v = NEG_INF;
+    u32 b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+__device__ __forceinline__ u64 rkey(float v, u32 i) { return ((u64)ordk(v) << 32) | (u64)(0xffffffffu - i); }
+
+#define CCAP 2048
+// A cut draw (`cut_candidates`, then `draw_prefix`) of the penalized logits `x` (`n`), with
+// `kk` (top-k: `n` for none), `top_p` and `min_p`: with top-k, the `kk` first by rank (a radix
+// select on the keys, the ties by token id); without, the tokens whose weight (`w`, from
+// `samp_w`) is at least `tau`, all of them when they are at most `cap` (at most `CCAP`), else
+// the first `cap` by rank, which serve when a cut (top-p or min-p) falls among them (the
+// prefix sums up to a cut are those of its first tokens alone). Ranked (a bitonic sort), their
+// weights' prefix sums in order, the cuts, the draw from `*uslot`. Otherwise (top-k past
+// `cap`, or no cut among the first `cap`): `*flag` set and the logits copied into `stash`
+// (the host chooses). A block of 1024.
+extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 n, const u32* amax, float inv_t, u32 kk, float top_p, float min_p,
+                                    const float* w, const float* csum, u32 nch, const float* uslot, u32* tok, u32* flag,
+                                    float* stash, u64* seen, float pen, u32 cap) {
+    __shared__ u64 keys[CCAP];
+    __shared__ float pw[CCAP];
+    __shared__ float ww[CCAP];
+    __shared__ u32 hist[256];
+    __shared__ u32 s_prefix, s_mask, s_need, s_cnt, s_eq, s_over, s_wc[32];
+    __shared__ float s_tw;
+    u32 tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
+    if (cap > CCAP) cap = CCAP;
+    float mx = x[*amax];
+    if (tid == 0) {
+        s_cnt = 0;
+        s_eq = 0;
+        s_over = 0;
+        s_tw = 0.f;
+    }
+    // Without top-k: tau and the count of tokens at or above it.
+    float tau = 0.f;
+    bool filt = false, partial = false;
+    u32 sel = kk;
+    if (kk >= n) {
+        double t = csum_total(csum, nch);
+        tau = min_p > 0.f ? min_p : 0.f;
+        if (top_p < 1.0f) tau = fmaxf(tau, __double2float_rn(__ddiv_rn(__dmul_rn(__dsub_rn(1.0, (double)top_p), t), (double)(2ull * n))));
+        if (tid == 0) s_tw = __double2float_rn(t);
+        u32 c = 0;
+#pragma unroll 8
+        for (u32 i = tid; i < n; i += blockDim.x) c += w[i] >= tau;
+        atomicAdd(&s_cnt, c);
+        __syncthreads();
+        u32 cnt = s_cnt;
+        __syncthreads();
+        if (cnt > cap) {
+            filt = partial = true;
+            sel = cap;
+        } else {
+            if (tid == 0) s_cnt = 0;
+            __syncthreads();
+            for (u32 i = tid; i < n; i += blockDim.x)
+                if (w[i] >= tau) keys[atomicAdd(&s_cnt, 1u)] = rkey(x[i], i);
+            __syncthreads();
+            if (tid == 0 && s_cnt == 0) {
+                u32 a = *amax;
+                keys[0] = rkey(x[a], a);
+                s_cnt = 1;
+            }
+        }
+    } else if (kk > cap) {
+        if (tid == 0) s_over = 1;
+    }
+    __syncthreads();
+    if ((kk < n || partial) && !s_over) {
+        // The `sel` first keys of the tokens taken (all, or those at or above tau): a radix
+        // select on the logits' order, 8 bits at a time (warp-aggregated counts), then the
+        // ties of the last key by increasing token id.
+        if (tid == 0) {
+            s_prefix = 0;
+            s_mask = 0;
+            s_need = sel;
+            s_cnt = 0;
+        }
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (u32 b = tid; b < 256; b += blockDim.x) hist[b] = 0;
+            __syncthreads();
+            u32 pf = s_prefix, mk = s_mask;
+            // (8 loads in flight a thread: one block's passes over the vocabulary wait on them.)
+            for (u32 base = 0; base < n; base += 8 * blockDim.x) {
+                u32 kv[8];
+                bool av[8];
+#pragma unroll
+                for (u32 j = 0; j < 8; j++) {
+                    u32 i = base + j * blockDim.x + tid;
+                    kv[j] = i < n ? ordk(x[i]) : 0u;
+                    av[j] = i < n && (kv[j] & mk) == pf && (!filt || w[i] >= tau);
+                }
+#pragma unroll
+                for (u32 j = 0; j < 8; j++) {
+                    u32 bin = (kv[j] >> shift) & 255;
+                    u32 am = __ballot_sync(0xffffffffu, av[j]);
+                    if (av[j]) {
+                        u32 peers = __match_any_sync(am, bin);
+                        if (lane == (u32)(__ffs(peers) - 1)) atomicAdd(&hist[bin], (u32)__popc(peers));
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                u32 need = s_need, cum = 0;
+                for (int b = 255; b >= 0; b--) {
+                    if (cum + hist[b] >= need) {
+                        s_need = need - cum;
+                        s_cnt += cum;
+                        s_prefix = pf | ((u32)b << shift);
+                        s_mask = mk | (255u << shift);
+                        break;
+                    }
+                    cum += hist[b];
+                }
+            }
+            __syncthreads();
+        }
+        // s_prefix: the key of the sel-th; s_cnt keys above it, s_need of its ties (the
+        // smallest ids) to take.
+        u32 T = s_prefix, above = s_cnt, need = s_need;
+        __syncthreads();
+        if (tid == 0) {
+            s_cnt = 0;
+            s_eq = 0;
+        }
+        __syncthreads();
+        // The keys above T, and the ties when they are exactly the `need` to take (in any order:
+        // the sort ranks them); the hist's last pass counted the ties.
+        bool all_eq = hist[T & 255] == need;
+#pragma unroll 8
+        for (u32 i = tid; i < n; i += blockDim.x) {
+            float v = x[i];
+            u32 k = ordk(v);
+            if ((k > T || (all_eq && k == T)) && (!filt || w[i] >= tau)) keys[atomicAdd(&s_cnt, 1u)] = rkey(v, i);
+        }
+        __syncthreads();
+        for (u32 base = 0; base < n && !all_eq; base += blockDim.x) {
+            u32 i = base + tid;
+            bool e = i < n && ordk(x[i]) == T && (!filt || w[i] >= tau);
+            u32 bal = __ballot_sync(0xffffffffu, e);
+            if (lane == 0) s_wc[wid] = __popc(bal);
+            __syncthreads();
+            u32 before = s_eq;
+            for (u32 k = 0; k < wid; k++) before += s_wc[k];
+            before += __popc(bal & ((1u << lane) - 1));
+            if (e && before < need) keys[above + before] = rkey(x[i], i);
+            __syncthreads();
+            if (tid == 0) {
+                u32 t = 0;
+                for (u32 k = 0; k < blockDim.x / 32; k++) t += s_wc[k];
+                s_eq += t;
+            }
+            __syncthreads();
+            if (s_eq >= need) break;
+        }
+        if (tid == 0) s_cnt = sel;
+    }
+    __syncthreads();
+    u32 cnt = s_cnt;
+    if (!s_over) {
+        u32 P = 1;
+        while (P < cnt) P <<= 1;
+        for (u32 j = cnt + tid; j < P; j += blockDim.x) keys[j] = 0;
+        __syncthreads();
+        // Bitonic sort, decreasing.
+        for (u32 k = 2; k <= P; k <<= 1) {
+            for (u32 j = k >> 1; j > 0; j >>= 1) {
+                for (u32 i = tid; i < P; i += blockDim.x) {
+                    u32 l = i ^ j;
+                    if (l > i) {
+                        u64 a = keys[i], c = keys[l];
+                        bool desc = (i & k) == 0;
+                        if (desc ? a < c : a > c) {
+                            keys[i] = c;
+                            keys[l] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (u32 j = tid; j < cnt; j += blockDim.x) {
+            u32 i = 0xffffffffu - (u32)keys[j];
+            float l = x[i];
+            ww[j] = (l > NEG_INF && mx > NEG_INF) ? fexp(__fmul_rn(__fsub_rn(l, mx), inv_t)) : 0.f;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float acc = 0.f;
+            for (u32 j = 0; j < cnt; j++) {
+                acc = __fadd_rn(acc, ww[j]);
+                pw[j] = acc;
+            }
+            u32 m = cnt;
+            bool cut = false;
+            if (top_p < 1.0f) {
+                float d = kk < n ? pw[kk - 1] : s_tw;
+                float target = __fmul_rn(top_p, d);
+                for (u32 r = 0; r < cnt; r++) {
+                    if (pw[r] >= target) {
+                        if (r + 1 < m) m = r + 1;
+                        cut = true;
+                        break;
+                    }
+                }
+            }
+            if (min_p > 0.f) {
+                for (u32 r = 0; r < cnt; r++) {
+                    if (ww[r] < min_p) {
+                        if (r < m) m = r;
+                        cut = true;
+                        break;
+                    }
+                }
+            }
+            if (partial && !cut) {
+                s_over = 1;
+            } else {
+                if (m < 1) m = 1;
+                float rr = __fmul_rn(*uslot, pw[m - 1]);
+                u32 pos = m - 1;
+                for (u32 j = 0; j < m; j++) {
+                    if (pw[j] >= rr) {
+                        pos = j;
+                        break;
+                    }
+                }
+                u32 t = 0xffffffffu - (u32)keys[pos];
+                *tok = t;
+                *flag = 0;
+                if (pen != 1.0f) atomicOr(&seen[t / 64], 1ull << (t % 64));
+            }
+        }
+        __syncthreads();
+    }
+    if (s_over) {
+        for (u32 i = tid; i < n; i += blockDim.x) stash[i] = x[i];
+        if (tid == 0) {
+            *tok = *amax;
+            *flag = 1;
+        }
+    }
+}

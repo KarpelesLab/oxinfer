@@ -1160,6 +1160,31 @@ impl<'a> Model<'a> {
         max: usize,
         on: &mut dyn FnMut(u32) -> crate::generate::Chain,
     ) -> Option<usize> {
+        self.decode_chained(sess, first, max, None, on)
+    }
+
+    /// [`Self::decode_greedy`] for the sampling `samp` ([`crate::generate::TextLm::decode_sampled`]):
+    /// exactly the tokens and caches of one-token GPU steps with the host's sampler.
+    pub fn decode_sampled(
+        &self,
+        sess: &mut Session,
+        first: u32,
+        max: usize,
+        samp: &crate::sampler::DeviceSampling,
+        draw: &mut dyn FnMut(usize) -> f32,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
+        self.decode_chained(sess, first, max, Some((samp, draw)), on)
+    }
+
+    fn decode_chained(
+        &self,
+        sess: &mut Session,
+        first: u32,
+        max: usize,
+        samp: Option<(&crate::sampler::DeviceSampling, &mut dyn FnMut(usize) -> f32)>,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
         if !crate::gpu::decode_chain_enabled()
             || !self.gpu_decode_on()
             || crate::gpu::decode::check()
@@ -1180,19 +1205,20 @@ impl<'a> Model<'a> {
         };
         let mut kv: Vec<&mut LayerCache> = sess.caches.iter_mut().flatten().collect();
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);
-        let n = plan.greedy(
-            &mut sess.gpu,
-            crate::gpu::decode::Greedy {
-                pos: sess.pos,
-                first,
-                max,
-                rope_cs: &rope,
-                kv: &mut kv,
-                states: &mut [],
-                states_kept: false,
-                on,
-            },
-        )?;
+        let g = crate::gpu::decode::Greedy {
+            pos: sess.pos,
+            first,
+            max,
+            rope_cs: &rope,
+            kv: &mut kv,
+            states: &mut [],
+            states_kept: false,
+            on,
+        };
+        let n = match samp {
+            Some((ds, draw)) => plan.sampled(&mut sess.gpu, g, ds, draw),
+            None => plan.greedy(&mut sess.gpu, g),
+        }?;
         sess.pos += n;
         Some(n)
     }

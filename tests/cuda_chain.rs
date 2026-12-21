@@ -325,6 +325,95 @@ where
     oxinfer::gpu::set_decode_chain(None);
 }
 
+/// Sampled chains (`TextLm::decode_sampled` through `generate::decode_chain`) against host
+/// steps with the host's sampler from the same seed: the same tokens, the sampler left as the
+/// host's after the tokens taken (its generator and the tokens seen), and the next step's
+/// logits bit for bit: whole chains, stops in the middle, and with a cap of 16 candidates
+/// (`OXINFER_CUDA_CHAIN_CANDIDATES`) the passes whose host chooses (the chain ends after them).
+fn check_sampled<M: TextLm>(name: &str, model: &M, n: usize)
+where
+    M::Sess: Clone,
+{
+    use oxinfer::sampler::Sampler;
+    let prompt: Vec<u32> = (0..9u32).map(|i| (i * 211 + 17) % VOCAB as u32).collect();
+    let mut base = model.new_session();
+    let logits = model.forward(&mut base, &prompt);
+    type MakeSampler = Box<dyn Fn() -> Sampler>;
+    let samplers: Vec<(&str, MakeSampler)> = vec![
+        ("t 1.0", Box::new(|| Sampler::new(1.0, 0, 1.0, 7))),
+        ("t 0.7", Box::new(|| Sampler::new(0.7, 0, 1.0, 11))),
+        ("t 2.5", Box::new(|| Sampler::new(2.5, 0, 1.0, 12))),
+        ("top-k 20", Box::new(|| Sampler::new(1.0, 20, 1.0, 13))),
+        (
+            "top-k 40 top-p 0.9 pen 1.2",
+            Box::new(|| Sampler::new(0.9, 40, 0.9, 17).with_repetition_penalty(1.2)),
+        ),
+        ("top-p 0.95", Box::new(|| Sampler::new(1.5, 0, 0.95, 19))),
+        ("min-p 0.05", Box::new(|| Sampler::new(1.2, 0, 1.0, 23).with_min_p(0.05))),
+        (
+            "greedy pen 1.5",
+            Box::new(|| Sampler::new(0.0, 0, 1.0, 29).with_repetition_penalty(1.5)),
+        ),
+        (
+            "t 1.0 pen 1.3",
+            Box::new(|| Sampler::new(1.0, 0, 1.0, 31).with_repetition_penalty(1.3)),
+        ),
+    ];
+    for (sname, mk) in &samplers {
+        let mut hs = mk();
+        let first = hs.sample(&logits);
+        let mut host = base.clone();
+        let (mut toks, mut after, mut states) = (vec![first], Vec::new(), vec![(hs.state(), hs.seen_words().to_vec())]);
+        for i in 0..=n {
+            let l = model.forward(&mut host, &[toks[i]]);
+            toks.push(hs.sample(&l));
+            states.push((hs.state(), hs.seen_words().to_vec()));
+            after.push(l);
+        }
+        let distinct = toks.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert!(distinct > 3, "{name} {sname}: degenerate reference ({distinct} distinct tokens)");
+        let run = |max: usize, stop: Option<usize>, cap: Option<&str>| {
+            let mut sess = base.clone();
+            let mut smp = mk();
+            assert_eq!(smp.sample(&logits), first);
+            let mut got: Vec<u32> = Vec::new();
+            let taken = std::cell::Cell::new(0usize);
+            let mut on = |t: u32| {
+                got.push(t);
+                taken.set(got.len());
+                if stop == Some(got.len()) { Chain::Stop } else { Chain::Go }
+            };
+            // SAFETY: one test at a time (`ONE`).
+            if let Some(c) = cap {
+                unsafe { std::env::set_var("OXINFER_CUDA_CHAIN_CANDIDATES", c) };
+            }
+            let kept = oxinfer::generate::decode_chain(model, &mut sess, &mut smp, first, max, &mut on, &|| taken.get());
+            unsafe { std::env::remove_var("OXINFER_CUDA_CHAIN_CANDIDATES") };
+            let kept = kept.unwrap_or_else(|| panic!("{name} {sname}: no chain"));
+            let what = format!("{name} {sname} {max} {stop:?} {cap:?}");
+            assert_eq!(got.len(), kept, "{what}: tokens given");
+            assert_eq!(got[..], toks[1..=kept], "{what}: tokens");
+            assert_eq!(model.session_len(&sess), prompt.len() + kept, "{what}: session length");
+            assert_eq!(
+                (smp.state(), smp.seen_words().to_vec()),
+                states[kept],
+                "{what}: the sampler after the chain"
+            );
+            let l = model.forward(&mut sess, &[got[kept - 1]]);
+            assert_eq!(bits(&l), bits(&after[kept]), "{what}: logits after {kept} passes");
+            kept
+        };
+        assert_eq!(run(n, None, None), n, "{name} {sname}: a whole chain");
+        run(n, Some(6), None);
+        run(n, Some(1), None);
+        run(5, None, None);
+        if sname.starts_with("top-p") || sname.starts_with("min-p") {
+            // The host chooses the first pass's token: the chain keeps that pass.
+            assert_eq!(run(n, None, Some("16")), 1, "{name} {sname}: the host's choice ends the chain");
+        }
+    }
+}
+
 #[test]
 fn chained_greedy_matches_host_steps() {
     let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
@@ -338,6 +427,7 @@ fn chained_greedy_matches_host_steps() {
         let model = oxinfer::qwen::QwenModel::load(cfg, &files, quant).unwrap();
         // Past the device KV copies' first 256 positions.
         check(&format!("llama {quant:?}"), &model, if quant == Quant::Bf16 { 300 } else { 40 });
+        check_sampled(&format!("llama {quant:?}"), &model, if quant == Quant::Bf16 { 300 } else { 40 });
     }
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -347,6 +437,7 @@ fn chained_greedy_matches_host_steps() {
         let cfg = oxinfer::config::TextConfig::load(&dir).unwrap();
         let model = oxinfer::model::Model::load(cfg, &files, quant).unwrap();
         check(&format!("gemma {quant:?}"), &model, 40);
+        check_sampled(&format!("gemma {quant:?}"), &model, 40);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -355,6 +446,7 @@ fn chained_greedy_matches_host_steps() {
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
     let model = oxinfer::qwen::QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
     check("qwen3.5", &model, 40);
+    check_sampled("qwen3.5", &model, 40);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

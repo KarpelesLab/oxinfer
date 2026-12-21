@@ -291,6 +291,17 @@ impl TextLm for Model<'_> {
     fn decode_greedy(&self, sess: &mut Session, first: u32, max: usize, on: &mut dyn FnMut(u32) -> Chain) -> Option<usize> {
         Model::decode_greedy(self, sess, first, max, on)
     }
+    fn decode_sampled(
+        &self,
+        sess: &mut Session,
+        first: u32,
+        max: usize,
+        samp: &DeviceSampling,
+        draw: &mut dyn FnMut(usize) -> f32,
+        on: &mut dyn FnMut(u32) -> Chain,
+    ) -> Option<usize> {
+        Model::decode_sampled(self, sess, first, max, samp, draw, on)
+    }
     fn forward_batch(&self, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
         Model::forward_batch(self, sess, tokens)
     }
@@ -348,6 +359,17 @@ impl TextLm for QwenModel<'_> {
     }
     fn decode_greedy(&self, sess: &mut QwenSession, first: u32, max: usize, on: &mut dyn FnMut(u32) -> Chain) -> Option<usize> {
         QwenModel::decode_greedy(self, sess, first, max, on)
+    }
+    fn decode_sampled(
+        &self,
+        sess: &mut QwenSession,
+        first: u32,
+        max: usize,
+        samp: &DeviceSampling,
+        draw: &mut dyn FnMut(usize) -> f32,
+        on: &mut dyn FnMut(u32) -> Chain,
+    ) -> Option<usize> {
+        QwenModel::decode_sampled(self, sess, first, max, samp, draw, on)
     }
     fn forward_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         QwenModel::forward_batch(self, sess, tokens)
