@@ -216,12 +216,140 @@ pub(crate) fn score_rows<'k, T: KvElem>(
     }
 }
 
-/// Keys of one tile of [`score_tile16`].
+/// Keys of one tile of [`score_key_tile`] (a register of f32 lanes).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const TILE_KEYS: usize = 16;
+/// Keys of one tile of [`score_key_tile`] (a register of f32 lanes).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TILE_KEYS: usize = 4;
+
+/// Whether [`transpose_key_tile`] and [`score_key_tile`] take keys of `T` on this CPU (x86-64:
+/// AVX-512F; aarch64: f32 and f16 keys).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", allow(clippy::extra_unused_type_parameters))]
+pub(crate) fn key_tiles<T: KvElem>() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::kernels::simd::avx512()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon_kv::<T>()
+    }
+}
+
+/// `[key][lane]` to `[lane][key]` (4 x 4).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose4x4(a: [std::arch::aarch64::float32x4_t; 4]) -> [std::arch::aarch64::float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline.
+    unsafe {
+        let (t0, t1) = (vtrn1q_f32(a[0], a[1]), vtrn2q_f32(a[0], a[1]));
+        let (t2, t3) = (vtrn1q_f32(a[2], a[3]), vtrn2q_f32(a[2], a[3]));
+        let d = |x: float32x4_t| vreinterpretq_f64_f32(x);
+        let f = |x: float64x2_t| vreinterpretq_f32_f64(x);
+        [
+            f(vtrn1q_f64(d(t0), d(t2))),
+            f(vtrn1q_f64(d(t1), d(t3))),
+            f(vtrn2q_f64(d(t0), d(t2))),
+            f(vtrn2q_f64(d(t1), d(t3))),
+        ]
+    }
+}
+
+/// The `nk` (up to 4) key rows `key(0..nk)` of `hd` values (a multiple of 8) transposed for
+/// [`score_key_tile`]: `kt[e * 4 + k]` is element `e` of key `k`, widened (exactly), and zero for
+/// the keys past `nk`.
+///
+/// # Safety
+/// [`key_tiles`] holds for `T`; every key row is `hd` long and `kt` holds `4 * hd` values.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn transpose_key_tile<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k [T], nk: usize, hd: usize, kt: *mut f32) {
+    use std::arch::aarch64::*;
+    debug_assert!(nk <= TILE_KEYS && hd.is_multiple_of(8));
+    let rows: [*const T; TILE_KEYS] = std::array::from_fn(|k| if k < nk { key(k).as_ptr() } else { std::ptr::null() });
+    // SAFETY: per the contract; rows past `nk` are zeros.
+    unsafe {
+        for e0 in (0..hd).step_by(4) {
+            let a: [float32x4_t; 4] = std::array::from_fn(|k| if k < nk { ld4(rows[k].add(e0)) } else { vdupq_n_f32(0.0) });
+            for (m, v) in transpose4x4(a).into_iter().enumerate() {
+                vst1q_f32(kt.add((e0 + m) * TILE_KEYS), v);
+            }
+        }
+    }
+}
+
+/// `out[r][k] = dot(q[r], key k)` for the `nk` keys of a tile transposed by
+/// [`transpose_key_tile`], every row of `q` (`hd` values each), bit for bit [`dot`]: lane `j` of
+/// `dot`'s eight partial sums is a register of the 4 keys' (a multiply by the query's element,
+/// then an add, for every element `8 i + j` in order of `i`), and the eight are added in lane
+/// order. Two rows at a time share each load of the tile.
+///
+/// # Safety
+/// `kt` is a tile of `hd` (a multiple of 8) elements, every `q[r]` covers `hd` values and every
+/// `out[r]` `nk` scores.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn score_key_tile(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
+    use std::arch::aarch64::*;
+    debug_assert!(q.len() == out.len() && hd.is_multiple_of(8) && nk <= TILE_KEYS);
+    #[inline(always)]
+    unsafe fn rows<const R: usize>(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
+        // SAFETY: per [`score_key_tile`]'s contract.
+        unsafe {
+            let mut acc = [[vdupq_n_f32(0.0); 8]; R];
+            for i in 0..hd / 8 {
+                let qv: [[float32x4_t; 2]; R] = std::array::from_fn(|r| [vld1q_f32(q[r].add(8 * i)), vld1q_f32(q[r].add(8 * i + 4))]);
+                let k = kt.add(8 * i * TILE_KEYS);
+                macro_rules! lane {
+                    ($j:literal, $h:literal, $l:literal) => {
+                        let kv = vld1q_f32(k.add($j * TILE_KEYS));
+                        for r in 0..R {
+                            acc[r][$j] = vaddq_f32(acc[r][$j], vmulq_laneq_f32::<$l>(kv, qv[r][$h]));
+                        }
+                    };
+                }
+                lane!(0, 0, 0);
+                lane!(1, 0, 1);
+                lane!(2, 0, 2);
+                lane!(3, 0, 3);
+                lane!(4, 1, 0);
+                lane!(5, 1, 1);
+                lane!(6, 1, 2);
+                lane!(7, 1, 3);
+            }
+            for r in 0..R {
+                let mut s = acc[r][0];
+                for a in &acc[r][1..] {
+                    s = vaddq_f32(s, *a);
+                }
+                if nk >= TILE_KEYS {
+                    vst1q_f32(out[r], s);
+                } else {
+                    let mut v = [0f32; TILE_KEYS];
+                    vst1q_f32(v.as_mut_ptr(), s);
+                    std::ptr::copy_nonoverlapping(v.as_ptr(), out[r], nk);
+                }
+            }
+        }
+    }
+    let mut r = 0;
+    // SAFETY: per the contract.
+    unsafe {
+        // (Two rows: three take 24 of the 32 registers for their sums and spill; 256 tokens
+        // after 4096 on a DGX Spark, 8 threads: 47 ms with three, 41 with two.)
+        while r + 2 <= q.len() {
+            rows::<2>(&q[r..], hd, kt, nk, &out[r..]);
+            r += 2;
+        }
+        if r < q.len() {
+            rows::<1>(&q[r..], hd, kt, nk, &out[r..]);
+        }
+    }
+}
 
 /// The `nk` (up to 16) key rows `key(0..nk)` of `hd` values (a multiple of 8) transposed for
-/// [`score_tile16`]: `kt[e * 16 + k]` is element `e` of key `k`, widened (exactly), and zero for
+/// [`score_key_tile`]: `kt[e * 16 + k]` is element `e` of key `k`, widened (exactly), and zero for
 /// the keys past `nk`.
 ///
 /// # Safety
@@ -229,7 +357,7 @@ pub(crate) const TILE_KEYS: usize = 16;
 /// `16 * hd` values.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,f16c")]
-pub(crate) unsafe fn transpose_keys16<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k [T], nk: usize, hd: usize, kt: *mut f32) {
+pub(crate) unsafe fn transpose_key_tile<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k [T], nk: usize, hd: usize, kt: *mut f32) {
     use std::arch::x86_64::*;
     debug_assert!(nk <= TILE_KEYS && hd.is_multiple_of(8));
     // SAFETY: per the contract; rows past `nk` are zeros.
@@ -292,7 +420,7 @@ pub(crate) unsafe fn transpose_keys16<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k 
 }
 
 /// `out[r][k] = dot(q[r], key k)` for the `nk` keys of a tile transposed by
-/// [`transpose_keys16`], every row of `q` (`hd` values each), bit for bit [`dot`]: lane `j` of
+/// [`transpose_key_tile`], every row of `q` (`hd` values each), bit for bit [`dot`]: lane `j` of
 /// `dot`'s eight partial sums is a register of the 16 keys' (a multiply then an add for every
 /// element `8 i + j`, in order of `i`), and the eight are added in lane order. Three rows at a
 /// time share each load of the tile.
@@ -302,12 +430,12 @@ pub(crate) unsafe fn transpose_keys16<'k, T: KvElem>(key: &dyn Fn(usize) -> &'k 
 /// `hd` values and every `out[r]` `nk` scores.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,f16c")]
-pub(crate) unsafe fn score_tile16(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
+pub(crate) unsafe fn score_key_tile(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
     use std::arch::x86_64::*;
     debug_assert!(q.len() == out.len() && hd.is_multiple_of(8) && nk <= TILE_KEYS);
     #[inline(always)]
     unsafe fn rows<const R: usize>(q: &[*const f32], hd: usize, kt: *const f32, nk: usize, out: &[*mut f32]) {
-        // SAFETY: per [`score_tile16`]'s contract.
+        // SAFETY: per [`score_key_tile`]'s contract.
         unsafe {
             let mut acc = [[_mm512_setzero_ps(); 8]; R];
             for i in 0..hd / 8 {
@@ -474,23 +602,6 @@ unsafe fn score_rows_neon<'k, T: KvElem>(
     }
     assert!(q.iter().all(|r| r.len() == hd) && out.len() >= q.len() * len);
     let chunks = hd / 8;
-    /// `[key][lane]` to `[lane][key]`.
-    #[inline(always)]
-    unsafe fn transpose(a: [float32x4_t; 4]) -> [float32x4_t; 4] {
-        // SAFETY: NEON is baseline.
-        unsafe {
-            let (t0, t1) = (vtrn1q_f32(a[0], a[1]), vtrn2q_f32(a[0], a[1]));
-            let (t2, t3) = (vtrn1q_f32(a[2], a[3]), vtrn2q_f32(a[2], a[3]));
-            let d = |x: float32x4_t| vreinterpretq_f64_f32(x);
-            let f = |x: float64x2_t| vreinterpretq_f32_f64(x);
-            [
-                f(vtrn1q_f64(d(t0), d(t2))),
-                f(vtrn1q_f64(d(t1), d(t3))),
-                f(vtrn2q_f64(d(t0), d(t2))),
-                f(vtrn2q_f64(d(t1), d(t3))),
-            ]
-        }
-    }
     // SAFETY: NEON is baseline; T is f32 or f16 (checked); the key rows are checked to be `hd`
     // long, the query rows and `out` above.
     unsafe {
@@ -519,7 +630,7 @@ unsafe fn score_rows_neon<'k, T: KvElem>(
                     }
                 }
                 for g in 0..r {
-                    let (a, b) = (transpose(lo[g]), transpose(hi[g]));
+                    let (a, b) = (transpose4x4(lo[g]), transpose4x4(hi[g]));
                     let mut s = a[0];
                     for x in [a[1], a[2], a[3], b[0], b[1], b[2], b[3]] {
                         s = vaddq_f32(s, x);
@@ -1164,19 +1275,19 @@ mod tests {
         case::<half::f16>(half::f16::from_f32, &mut seed);
     }
 
-    /// The transposed-tile scores (`score_tile16`) against `dot`, f32 and half keys, bit for
+    /// The transposed-tile scores (`score_key_tile`) against `dot`, f32 and half keys, bit for
     /// bit: row counts that leave every remainder of three, whole and partial tiles.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn tile_scores_match_dot_bitwise() {
-        if !crate::kernels::simd::avx512() {
-            eprintln!("skipped: no AVX-512");
-            return;
-        }
         fn case<T: KvElem>(cv: fn(f32) -> T, seed: &mut u64) {
+            if !key_tiles::<T>() {
+                eprintln!("skipped: no key tiles here");
+                return;
+            }
             for &hd in &[8usize, 64, 72, 128, 256] {
                 for rows in [1usize, 2, 3, 4, 5, 32] {
-                    for nk in [1usize, 7, 15, 16] {
+                    for nk in [1, TILE_KEYS / 2 - 1, TILE_KEYS - 1, TILE_KEYS] {
                         let keys: Vec<Vec<T>> = (0..nk).map(|_| (0..hd).map(|_| cv(lcg(seed))).collect()).collect();
                         let q: Vec<Vec<f32>> = (0..rows).map(|_| (0..hd).map(|_| lcg(seed)).collect()).collect();
                         let mut kt = vec![f32::NAN; TILE_KEYS * hd];
@@ -1184,8 +1295,8 @@ mod tests {
                         let qp: Vec<*const f32> = q.iter().map(|v| v.as_ptr()).collect();
                         let op: Vec<*mut f32> = out.iter_mut().map(|v| v.as_mut_ptr()).collect();
                         unsafe {
-                            transpose_keys16(&|k| &keys[k][..], nk, hd, kt.as_mut_ptr());
-                            score_tile16(&qp, hd, kt.as_ptr(), nk, &op);
+                            transpose_key_tile(&|k| &keys[k][..], nk, hd, kt.as_mut_ptr());
+                            score_key_tile(&qp, hd, kt.as_ptr(), nk, &op);
                         }
                         for r in 0..rows {
                             for k in 0..TILE_KEYS {

@@ -3849,13 +3849,14 @@ pub(crate) fn prefill_attention_gemm(t: usize) -> bool {
 const ATTN_BLOCK_TOKENS: usize = 8;
 
 /// Most query rows (tokens times query heads per KV head) of a block of [`attention_blocked`]
-/// that score through key tiles (x86-64); larger groups keep the per-row scores.
-#[cfg(target_arch = "x86_64")]
+/// that score through key tiles; larger groups keep the per-row scores.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const TILE_ROWS: usize = 64;
 
-/// Whether [`attention_blocked`] scores through key tiles on x86-64 with AVX-512
-/// (`OXINFER_ATTN_TILES=0`: per row with `kernels::dots`, to compare; the same bits).
-#[cfg(target_arch = "x86_64")]
+/// Whether [`attention_blocked`] scores through key tiles (x86-64 with AVX-512, aarch64 with f32
+/// or f16 caches; `OXINFER_ATTN_TILES=0`: per row with `kernels::dots`, to compare; the same
+/// bits).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn attn_tiles() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("OXINFER_ATTN_TILES").map_or(true, |v| v != "0"))
@@ -3881,8 +3882,8 @@ fn attention_blocked<T: crate::kernels::KvElem>(
         // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
         #[allow(clippy::missing_const_for_thread_local)]
         static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-        // A tile of transposed keys (x86-64).
-        #[allow(clippy::missing_const_for_thread_local, dead_code)]
+        // A tile of transposed keys.
+        #[allow(clippy::missing_const_for_thread_local)]
         static KT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let (hd, n_kv) = (cache.hd, cache.n_kv);
@@ -3893,10 +3894,9 @@ fn attention_blocked<T: crate::kernels::KvElem>(
     let kc = (8192 / hd.max(1)).max(16);
     let nblocks = t.div_ceil(tb);
     let op = SendPtr(out.as_mut_ptr());
-    // x86-64 with AVX-512: each tile of 16 keys transposed once, then scored against every
-    // query row of the block that sees one of them (`attn::score_tile16`, `dot`'s bits).
-    #[cfg(target_arch = "x86_64")]
-    let tiles = crate::kernels::simd::avx512() && hd.is_multiple_of(8) && rep * tb <= TILE_ROWS && attn_tiles();
+    // Each tile of keys (16 with AVX-512, 4 with NEON) transposed once, then scored against every
+    // query row of the block that sees one of them (`attn::score_key_tile`, `dot`'s bits).
+    let tiles = crate::attn::key_tiles::<T>() && hd.is_multiple_of(8) && rep * tb <= TILE_ROWS && attn_tiles();
     crate::pool::run(nblocks * n_kv, &|task| {
         // The tasks of one KV head together: the threads at work read the same keys and values,
         // which then come from the shared cache rather than each its own from memory.
@@ -3912,7 +3912,6 @@ fn attention_blocked<T: crate::kernels::KvElem>(
                 sc.resize(need, 0.0);
             }
             // Scores: every query of the block against one chunk of keys at a time.
-            #[cfg(target_arch = "x86_64")]
             if tiles {
                 use crate::attn::TILE_KEYS;
                 KT.with(|kt| {
@@ -3923,8 +3922,8 @@ fn attention_blocked<T: crate::kernels::KvElem>(
                     let mut j = blo;
                     while j < bhi {
                         let nk = (bhi - j).min(TILE_KEYS);
-                        // SAFETY: AVX-512 was detected; the keys `j..j + nk` are in the cache.
-                        unsafe { crate::attn::transpose_keys16(&|k| cache.k_at(j + k, kvh), nk, hd, kt.as_mut_ptr()) };
+                        // SAFETY: `key_tiles` holds; the keys `j..j + nk` are in the cache.
+                        unsafe { crate::attn::transpose_key_tile(&|k| cache.k_at(j + k, kvh), nk, hd, kt.as_mut_ptr()) };
                         // The rows of the tokens that see a key of the tile (the others' scores
                         // there are never read).
                         let mut n = 0;
@@ -3937,16 +3936,12 @@ fn attention_blocked<T: crate::kernels::KvElem>(
                             }
                         }
                         // SAFETY: as above; the query rows are `hd` long.
-                        unsafe { crate::attn::score_tile16(&qs[..n], hd, kt.as_ptr(), nk, &os[..n]) };
+                        unsafe { crate::attn::score_key_tile(&qs[..n], hd, kt.as_ptr(), nk, &os[..n]) };
                         j += nk;
                     }
                 });
             }
-            #[cfg(target_arch = "x86_64")]
-            let scored = tiles;
-            #[cfg(not(target_arch = "x86_64"))]
-            let scored = false;
-            let mut c0 = if scored { bhi } else { blo };
+            let mut c0 = if tiles { bhi } else { blo };
             while c0 < bhi {
                 let c1 = (c0 + kc).min(bhi);
                 for ti in t0..t1 {
