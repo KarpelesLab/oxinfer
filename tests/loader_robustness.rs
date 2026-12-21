@@ -1759,6 +1759,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::bagel::tiny::run),
     );
     add(
+        "janus-llm",
+        &|d| oxinfer::janus::tiny::write(d).unwrap(),
+        Box::new(oxinfer::janus::tiny::run),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {

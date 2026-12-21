@@ -82,7 +82,7 @@ pub fn write(dir: &Path) -> Result<()> {
 }
 
 /// `tensors` as one bf16 safetensors file.
-fn write_bf16(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
+pub(crate) fn write_bf16(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
     for (name, shape, vals) in tensors {

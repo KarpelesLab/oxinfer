@@ -21,6 +21,8 @@
 pub mod flow;
 pub mod llm;
 pub mod siglip;
+#[doc(hidden)]
+pub mod tiny;
 pub mod vq;
 
 use crate::clock::Instant;
