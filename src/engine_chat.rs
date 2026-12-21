@@ -2283,13 +2283,14 @@ mod template_match {
 
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
-    /// reply where none was.
+    /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
+    /// (before: `{"city":"Paris"}`).
     #[test]
     fn mistral_user_after_results() {
         for think in [false, true] {
             let p = prompt(&chat::MistralChat, think, &weather(), &results_then_user()).unwrap();
             let tail =
-                "[INST]Q[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>[TOOL_RESULTS]Sunny[/TOOL_RESULTS][INST]U[/INST]";
+                "[INST]Q[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]Sunny[/TOOL_RESULTS][INST]U[/INST]";
             assert!(p.ends_with(tail), "think {think}: {p}");
         }
     }

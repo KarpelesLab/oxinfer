@@ -348,9 +348,11 @@ pub mod mistral {
         calls
     }
 
-    /// A call as the model writes it: `[TOOL_CALLS]NAME[ARGS]{...}`.
+    /// A call as the model writes it: `[TOOL_CALLS]NAME[ARGS]{...}`, the arguments as the
+    /// template's `tojson` writes them (", " and ": " separators, as mistral-common's
+    /// `json.dumps`).
     pub fn call(c: &ToolCall) -> String {
-        format!("[TOOL_CALLS]{}[ARGS]{}", c.name, Value::Object(c.arguments.clone()))
+        format!("[TOOL_CALLS]{}[ARGS]{}", c.name, arguments(c))
     }
 
     /// The arguments of a call as mistral-common writes them from tokenizer v11 on
