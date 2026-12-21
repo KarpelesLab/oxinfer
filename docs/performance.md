@@ -5441,6 +5441,131 @@ to 20. Its epilogue (a conversion, a multiply and a fused multiply-add per row, 
 and block of 32) shares the vector pipes with the `vpdpbusd`s at any blocking, which caps
 the kernel near three quarters of the instruction's peak.
 
+#### x86-64 CPU: int8 GEMM scaling, prompt attention, blocks of 32 (December 21, second round)
+
+The same machine and method as the section above (`--profile ci` builds, each comparison
+alternating two builds or a switch in one binary, every round given; load averages 5 to 48 from
+other sessions). "Before" is `23efa0d7`. Models: OmniCoder-9B Q4_K_M, and unsloth's
+Qwen3-4B-Instruct-2507 Q4_K_M and Q4_0.
+
+**Why the int8 GEMM scaled badly.** With `perf` missing, a small `perf_event_open` wrapper
+counted user-mode events, and the GEMM's jobs were timed one by one (`gemm_bench`, Q4_K 4096 x
+4096 x 512). What it showed:
+
+- Not the clock: a dependent chain of adds on the SMT sibling of a GEMM core reads 5.42 GHz
+  with 1, 8, 16 or 31 GEMM threads (the cycles over task-clock ratio, 5.1 / 4.5 / 3.7 / 2.5 GHz,
+  counts the threads' waits and was misleading).
+- The rounding of the activations before the GEMM took 1.46-1.52 ms on one thread for 512 x 4096
+  values: its float `and` / `andnot` / `or` were AVX-512 DQ intrinsics in a function that enables
+  F / BW only, so each was a call (14 per block). Integer forms of the same bits: 512-520 us. Its
+  tasks (one per group of 16 tokens, 4 for a 64-token chunk) are now split by blocks into up to
+  two per thread.
+- The activations' buffer started 16 bytes off a cache line (the system allocator), so every
+  64-byte load of the micro-kernel spanned two lines; it now starts on one.
+- Per call, the first job of each thread took 1.5-2x the others (8 threads: 340-380 us against
+  215-235; 32 threads: 420-480 against 235-290). Running the jobs twice in one call takes the
+  slowness away from the second run: it is the activations, written by the rounding tasks and
+  read by every job from the other cores' caches (other-CCX fills: 0 on one thread, 0.9-1.0 M
+  lines per ten calls on 8 or 32). Spreading the jobs over different token groups at the start,
+  non-temporal stores of the activations and a prefetch of the next token group did not change
+  it measurably. What remains on many threads is that wave and the tail: a call ends with its
+  slowest thread, and on 32 threads a 4096-row matrix is four waves of 32-row jobs. The last
+  wave now goes in halves of 16 rows.
+- Also measured, not kept: a prefetch of the next row group's weights during the current one
+  (1-5% slower at 1, 8 and 32 threads), rows / tokens per job of 64 / 256, 128 / 128 and 64 / 128
+  (no difference beyond the noise of the shared machine), the activations' 16 x 8 quad
+  transposition in registers (512 -> 490 us of rounding, too little to keep).
+
+gemm_bench (GOP/s, rounds alternated; one thread 512 tokens, the rest as named):
+
+| | before | after |
+|---|---|---|
+| Q4_K 1 thread (rounding fix) | 652 / 652 / 653 | 655 / 665 / 663 |
+| Q4_K 1 thread (alignment, against the rounding fix) | 504 / 608 / 620 | 659 / 649 / 668 |
+| Q8_0 1 thread (alignment, against the rounding fix) | 664 / 666 / 662 | 703 / 703 / 712 |
+| Q6_K 1 thread (the same) | 578 / 573 / 584 | 610 / 613 / 618 |
+| Q4_K 32 threads, 64 tokens (rounding fix) | 6518 / 6448 / 6504 | 9148 / 9381 / 9141 |
+| Q4_K 32 threads, 4096 x 4096 (last wave in halves) | 11046 / 11020 / 11461 / 10942 | 12228 / 12576 / 12504 / 12849 |
+| Q4_K 32 threads, 4096 x 12288 (the same) | 12287 / 11744 / 11323 / 11255 | 13489 / 12682 / 13107 / 13079 |
+| Q4_K 32 threads, 24576 x 4096 (the same) | 15115 / 15302 / 15392 / 15355 | 15557 / 15541 / 15271 / 15361 |
+
+Larger matrices scale better (24576 x 4096 at 15.3 TOP/s against 12.5 for 4096 x 4096 at 32
+threads): the rounding, the first wave and the tail are costs per call.
+
+**Prompt attention.** In the blocked loop of the section above (`model::attention_blocked`,
+x86-64 with AVX-512), timed by phase:
+
+- `fast_exp` left Rust's saturating `fx as i32` to the vectorizer as a scalar conversion and two
+  compares per lane: 0.82 ns per value for a softmax's exponentials, now 0.34 (the integer from
+  the bits of `fx + 1.5 * 2^23`; `fast_exp_keeps_its_bits` checks a sweep of 4 M values and the
+  edges). Every user of `fast_exp` gains.
+- A softmax's sum is one chain of adds per row; `kernels::softmax_rows` runs up to eight rows'
+  chains side by side, each in its own order (`softmax_rows_match_softmax_inplace`).
+- The tasks went token block by token block, so the eight threads read eight KV heads' keys and
+  values (35 MB at 4k positions) from memory; they now go KV head by KV head. A tile's 16 x 8
+  key transposition is done in registers.
+- At that point the scores and values kernels run at about the core's rate for separate 512-bit
+  multiplies and adds (`dot`'s bits need both): the tile kernel scores 32 rows x 16 keys x 128 in
+  698 ns, 17 multiply-adds a cycle. A kernel with two query rows per register and the keys
+  broadcast (bit-exact too, fewer loads) took 1070 ns, and 16-token blocks were not better; not
+  kept.
+
+`model::tests::prompt_attention_bench` (8 threads on cores 16-23, median of 15, ms, two rounds;
+the checksums are the same in both columns):
+
+| chunk | before | after |
+|---|---|---|
+| 256 tokens after 4096, head size 128 | 26.28 / 25.80 | 17.63 / 17.63 |
+| the same, half cache | 21.87 / 21.66 | 16.66 / 16.74 |
+| the same, head size 64 | 13.96 / 13.93 | 9.85 / 9.75 |
+| 512 tokens from the start | 2.64 / 2.63 | 2.09 / 2.10 |
+| 32 tokens after 1000 | 0.66 / 0.65 | 0.52 / 0.52 |
+| 256 after 2048, 4 KV heads of 8 | 10.13 / 10.06 | 7.98 / 7.98 |
+
+Per run of the first case (thread-ms): scores 95 -> 71, softmax 44 -> 16, values 67 -> 53.
+
+**Whole prompts** (`parity_bench` at 32 threads, runs alternated): the GEMM and attention
+changes before the last-wave split (best of 2 per run), then the split alone (median of 3 per
+run):
+
+| | before | GEMM + attention | + last wave in halves |
+|---|---|---|---|
+| OmniCoder-9B pp512 | 629 / 665 | 664 / 670 | 664 / 663 / 645 -> 700 / 710 / 698 |
+| OmniCoder-9B pp4096 | 610 / 597 | 628 / 675 | |
+| Qwen3-4B Q4_K_M pp512 | 983 / 946 | 1041 / 1018 | 945 / 983 / 950 -> 1039 / 1001 / 1008 |
+| Qwen3-4B Q4_K_M pp4096 | 607 / 604 | 684 / 686 | |
+
+**Blocks of 32 in decoding.** Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL rows went through the AVX2
+kernels (unpack to int8 in memory, then `maddubs`) at 10-15 ns per 256 weights against 4.2 for
+Q4_K. With AVX-512 VNNI they now have the treatment of Q8_0 and Q6_K (`rows_b32`): two blocks'
+weights unpacked into one register as unsigned bytes (nibbles by a two-register permute, Q5's
+fifth bits from a 64-bit mask, IQ4_NL's values by a byte shuffle, plus 128), `vpdpbusd` against
+the activations, the bias times each 16 activations' sum taken off in integers, and `dot_row`'s
+floating-point order (with Q4_1 / Q5_1's offsets after each block's products), two rows side by
+side; `wide_block32_rows_match_portable_bit_for_bit` checks one to three activation rows. A
+decode step streams its weights from memory, and two interleaved rows defeated the hardware
+prefetcher on large matrices (an LM head of 151936 x 2560 on one thread: 18.5 ns against 11.0
+for the AVX2 kernels); each pass now prefetches the same blocks four rows on (7.3 ns). Two
+tokens take this kernel too instead of the lanes (Q4_0 4.8 against 10.6 ns per token).
+
+`kernel_bench`, one thread, 4096 x 4096, one token, ns per 256 weights, two rounds:
+
+| | AVX2 | VNNI |
+|---|---|---|
+| Q4_0 | 12.14 / 12.17 | 6.67 / 6.68 |
+| Q4_1 | 13.15 / 13.17 | 7.79 / 7.77 |
+| Q5_0 | 12.12 / 11.98 | 8.49 / 8.62 |
+| Q5_1 | 14.88 / 14.91 | 9.94 / 10.11 |
+| IQ4_NL | 9.97 / 9.95 | 7.18 / 7.17 |
+
+Qwen3-4B Q4_0, `parity_bench tg=64`, `OXINFER_B32=0` / `1` alternated, threads on cores from 16:
+1 thread 4.6 / 4.8 -> 8.6 / 8.6 tok/s, 4 threads 14.7 / 14.3 -> 17.2 / 18.0, 8 threads 18.9 /
+18.7 -> 19.5 / 19.5 (memory-bound there).
+
+Measured and not kept: Q2_K on the same VNNI scheme (two rows side by side) took 17.5 ns
+against 9.3: its 32 dependent additions per super-block and row (16 products, 16 offsets) need
+the four rows per register of the AVX2 kernel. IQ3_S was not touched.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
