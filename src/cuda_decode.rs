@@ -215,7 +215,9 @@ struct QkP {
     v_norm: u32,
     v_from_k: u32,
     eps: f32,
-    _p: [u32; 3],
+    /// Rows of the cache's ring (0: a row per position), [`kv_rings`].
+    ring: u32,
+    _p: [u32; 2],
 }
 
 #[repr(C)]
@@ -229,6 +231,8 @@ struct AttnP {
     block: u32,
     scale: f32,
     _q: u32,
+    /// Rows of the cache's ring (0: a row per position), [`kv_rings`].
+    ring: u32,
 }
 
 #[repr(C)]
@@ -755,6 +759,10 @@ pub(super) struct CudaPlan<'b> {
     capture: Option<(u64, usize, usize)>,
     rope_halves: Vec<usize>,
     kv: Vec<(usize, usize)>,
+    /// Per KV cache: the rows of its device copy's ring (0: a row per position) and the window
+    /// its readers attend over ([`kv_rings`]).
+    ring: Vec<usize>,
+    kv_window: Vec<usize>,
     states: Vec<usize>,
     /// Pinned host memory for the recurrent states on their way down (copies from device memory
     /// to pageable memory run at a fraction of the bus speed), and its size in floats.
@@ -1613,8 +1621,34 @@ impl CudaPlan<'_> {
 struct Mirror {
     k: u64,
     v: u64,
+    /// Positions the copies were made for (all of the copies of a session: one arena); a ring
+    /// ([`Self::ring`]) holds `cap.min(ring)` rows.
     cap: usize,
+    /// Positions `lo .. synced` are the host's (`lo` 0 but for a ring).
     synced: usize,
+    /// Rows of a ring (0: a row per position): position `p` at row `p % ring` (the window of a
+    /// sliding layer and [`ring_slack`] rows more, [`kv_rings`]).
+    ring: usize,
+    lo: usize,
+    /// The positions up to which the steps since the last sync may have written (a ring's rows
+    /// of positions before `hi - ring` hold later ones).
+    hi: usize,
+}
+
+impl Mirror {
+    /// Rows of the copy when made for `cap` positions.
+    fn rows(&self, cap: usize) -> usize {
+        if self.ring > 0 { cap.min(self.ring) } else { cap }
+    }
+    /// Whether a step may write positions up to `end` without a larger copy.
+    fn holds(&self, end: usize) -> bool {
+        self.cap >= end || (self.ring > 0 && self.cap >= self.ring)
+    }
+    /// Whether steps may write positions up to `end` before the next sync (a ring that wraps:
+    /// up to the positions the last sync took room for, [`Self::hi`]).
+    fn writable(&self, end: usize) -> bool {
+        self.cap >= end || (self.ring > 0 && self.cap >= self.ring && end <= self.hi)
+    }
 }
 
 /// Per-session device state: the KV copies and the recurrent states' device buffers (valid: they
@@ -1669,7 +1703,7 @@ pub(super) fn test_allocations(plans: &[&CudaPlan<'_>], slot: &Slot) -> Vec<u64>
 pub(super) fn slot_kv_grows(s: &(dyn std::any::Any + Send + Sync), pos: usize) -> bool {
     // (A session whose copy was freed, or never fit, has it made by a step of its own too.)
     s.downcast_ref::<CudaSlot>()
-        .is_some_and(|m| !m.kv.is_empty() && (m.kv_arena == 0 || m.kv.iter().any(|k| k.cap < pos)))
+        .is_some_and(|m| !m.kv.is_empty() && (m.kv_arena == 0 || m.kv.iter().any(|k| !k.holds(pos))))
 }
 
 /// The bytes of every session's device copy of its KV caches now.
@@ -1758,7 +1792,7 @@ impl CudaSlot {
         self.kv_arena = 0;
         self.kv_bytes = 0;
         for m in &mut self.kv {
-            (m.k, m.v, m.cap, m.synced) = (0, 0, 0, 0);
+            (m.k, m.v, m.cap, m.synced, m.lo, m.hi) = (0, 0, 0, 0, 0, 0);
         }
         KV_RELEASED.fetch_add(1, Ordering::Relaxed);
         debug(&format!("a session's KV copies freed ({} MB)", bytes >> 20));
@@ -2156,6 +2190,7 @@ impl CudaBackend {
             return None;
         }
         let mt = tokens > 1;
+        let ring = kv_rings(g, tokens);
         // The matmuls as GEMMs over the step's tokens: a prefill plan's all, a fast multi-token
         // plan's by format.
         let gemm = pf || fast_mt;
@@ -2666,7 +2701,8 @@ impl CudaBackend {
                                 v_norm: v_norm as u32,
                                 v_from_k: v_from_k as u32,
                                 eps,
-                                _p: [0; 3],
+                                ring: if nkv > 0 { ring[kv] as u32 } else { 0 },
+                                _p: [0; 2],
                             },
                         });
                     }
@@ -2842,6 +2878,7 @@ impl CudaBackend {
                                 block,
                                 scale,
                                 _q: 0,
+                                ring: ring[kv] as u32,
                             },
                             grp: grp as u32,
                             hd: hd as u32,
@@ -2944,6 +2981,7 @@ impl CudaBackend {
                                 block: 4,
                                 scale,
                                 _q: top as u32,
+                                ring: 0,
                             },
                             grp: grp as u32,
                             hd: hd as u32,
@@ -3850,9 +3888,12 @@ impl CudaBackend {
             && kv_writer.iter().map(|w| w.len()).sum::<usize>() == g.kv.len()
             && std::env::var("OXINFER_CUDA_KV_ASYNC").map_or(true, |v| v != "0");
         let at = |v: View| arena + (boff[v.buf] + v.off * 4) as u64;
+        // (Plans whose caches are rings of other sizes keep copies of their own.)
         let layout =
             g.kv.iter()
                 .flat_map(|&(n, hd)| [n, hd])
+                .chain([usize::MAX])
+                .chain(ring.iter().copied())
                 .chain([usize::MAX])
                 .chain(g.states.iter().copied())
                 .fold(0xcbf29ce484222325u64, |h, v| (h ^ v as u64).wrapping_mul(0x100000001b3));
@@ -3903,6 +3944,8 @@ impl CudaBackend {
             capture: g.capture.map(|(v, n)| (at(v), n, tsz[v.buf])),
             rope_halves: g.rope_halves.clone(),
             kv: g.kv.clone(),
+            ring,
+            kv_window: (0..g.kv.len()).map(|i| g.kv_window.get(i).copied().unwrap_or(0)).collect(),
             states: g.states.clone(),
             copy_stream: {
                 let mut st: *mut c_void = std::ptr::null_mut();
@@ -4078,6 +4121,39 @@ impl CudaBackend {
     }
 }
 
+/// Rows a sliding layer's ring holds past its window ([`kv_rings`]): the most tokens of a step
+/// (a prompt's chunk: [`PF_TOKENS_MOE`] at most but with `OXINFER_CUDA_PREFILL_TOKENS`; 1024
+/// for graphs without routed experts, more than their chunks and the 256 positions a greedy
+/// chain takes room for), so that a step's queries never read a row its own keys overwrote. A
+/// cut back of up to this many positions less the step's finds the window's rows still on the
+/// device; a longer one copies them up again from the host (Inkling-2's rings hold 1024 rows
+/// past the window too, `inkling_cuda.rs`). `OXINFER_KV_RING=N`: N rows (tests: small rings
+/// that wrap often), `0`: no rings.
+fn ring_slack(g: &Graph) -> usize {
+    let moe = g.ops.iter().any(|op| matches!(op, Op::Experts(_)));
+    let pf = std::env::var("OXINFER_CUDA_PREFILL_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(0, |n| n.clamp(2, PF_MAX_TOKENS));
+    let set = std::env::var("OXINFER_KV_RING").ok().and_then(|v| v.parse::<usize>().ok());
+    match set {
+        Some(0) => 0,
+        Some(n) => n.max(pf),
+        None => (if moe { PF_TOKENS_MOE } else { 1024 }).max(pf),
+    }
+}
+
+/// Per KV cache of `g`, the rows of its device copy's ring (0: a row per position): for the
+/// caches of sliding layers ([`Graph::kv_window`]) whose every reader attends over that window
+/// (`Op::Attend`, no draft block), the window and [`ring_slack`] rows. The host caches keep
+/// every position (going back to any of them, snapshots, the prompt cache); the device holds
+/// the rows the attention reads (Gemma 3 4B at 32k positions: 29 of its 34 caches hold 2,048
+/// rows, not 32k; docs/sessions.md). None for plans of more than the slack's tokens.
+fn kv_rings(g: &Graph, tokens: usize) -> Vec<usize> {
+    let slack = ring_slack(g);
+    crate::gpu::decode::kv_rings(g, if tokens > slack { 0 } else { slack })
+}
+
 /// Positions of a session's device KV copies when they must hold `need` and hold `cap` now:
 /// the host caches' rule ([`crate::model::kv_grow`]: an eighth more than `need`, a quarter more
 /// than `cap` at least), 256 at least. (It was the next power of two of `need`: a 33,000-token
@@ -4091,6 +4167,10 @@ impl CudaPlan<'_> {
     /// for `t` more.
     fn sync_kv(&self, slot: &mut CudaSlot, kv: &mut [&mut crate::model::LayerCache], pos: usize, t: usize) -> bool {
         let cu = &self.be.cu;
+        // A ring's rows of the positions before `hi - ring` hold later ones now.
+        for m in slot.kv.iter_mut().filter(|m| m.ring > 0) {
+            m.lo = m.lo.max(m.hi.saturating_sub(m.ring));
+        }
         // The positions whose keys the device holds as the host's (values rewritten in place,
         // `LayerCache::set_v`, leave the keys).
         let sks: Vec<usize> = slot
@@ -4100,7 +4180,7 @@ impl CudaPlan<'_> {
             .map(|(m, c)| m.synced.min(c.len).min(c.kept.max(c.kept_k)))
             .collect();
         // Room for pos + t positions in every mirror: one new arena for all of them.
-        if slot.kv.iter().any(|m| m.cap < pos + t) {
+        if slot.kv.iter().any(|m| !m.holds(pos + t)) {
             // As many positions as the host caches have room for (a prompt reserves its whole
             // length at the first chunk: no growth, each a new arena and a copy of the old one,
             // every few chunks), when the device has the memory; at least the host caches' rule
@@ -4108,7 +4188,12 @@ impl CudaPlan<'_> {
             let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t);
             let room = kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least);
             let size_of = |cap: usize| -> (Vec<usize>, usize) {
-                let sizes: Vec<usize> = self.kv.iter().map(|&(n, hd)| (cap * n * hd * 4).next_multiple_of(256)).collect();
+                let sizes: Vec<usize> = self
+                    .kv
+                    .iter()
+                    .zip(&slot.kv)
+                    .map(|(&(n, hd), m)| (m.rows(cap) * n * hd * 4).next_multiple_of(256))
+                    .collect();
                 let bytes = 2 * sizes.iter().sum::<usize>();
                 (sizes, bytes)
             };
@@ -4156,12 +4241,15 @@ impl CudaPlan<'_> {
                 let (k, v) = (at, at + sizes[i] as u64);
                 at += 2 * sizes[i] as u64;
                 let keep = m.synced.min(c.len).min(c.kept);
+                // (A ring that wraps keeps its rows where they are: all of them.)
+                let wraps = m.ring > 0 && m.cap >= m.ring;
+                let (nk, nv) = if wraps { (m.ring, m.ring) } else { (sks[i], keep) };
                 unsafe {
-                    if sks[i] > 0 {
-                        cu.cuMemcpyDtoD_v2(k, m.k, sks[i] * row * 4);
+                    if nk > 0 && m.k != 0 {
+                        cu.cuMemcpyDtoD_v2(k, m.k, nk * row * 4);
                     }
-                    if keep > 0 {
-                        cu.cuMemcpyDtoD_v2(v, m.v, keep * row * 4);
+                    if nv > 0 && m.v != 0 {
+                        cu.cuMemcpyDtoD_v2(v, m.v, nv * row * 4);
                     }
                 }
                 (m.k, m.v, m.cap, m.synced) = (k, v, cap, keep);
@@ -4187,25 +4275,36 @@ impl CudaPlan<'_> {
             }
             // A truncation (rewind) since the last step invalidates the copy from there on; values
             // rewritten in place (`LayerCache::set_v`) only the values.
-            let sk = sks[i];
+            let mut sk = sks[i];
             m.synced = m.synced.min(c.len).min(c.kept);
+            if m.ring > 0 {
+                // A ring needs the window's rows before `pos`: when it lost some (a cut back past
+                // what it holds, positions the host computed), all of them again.
+                let need = pos.saturating_sub(self.kv_window[i]);
+                if m.lo > need || m.synced < need {
+                    (m.lo, m.synced, sk) = (need, need, need);
+                }
+            }
             if m.synced < c.len {
                 let (hk, hv) = c.data();
-                let (rk, rv) = (sk * row..c.len * row, m.synced * row..c.len * row);
-                let (ok, ov) = ((rk.start * 4) as u64, (rv.start * 4) as u64);
                 if trace() {
                     eprintln!(
                         "[cuda decode: KV cache {i}: keys of positions {sk} to {}, values from {} up]",
                         c.len, m.synced
                     );
                 }
-                if (!rk.is_empty() && !self.be.htod(m.k + ok, &hk[rk])) || !self.be.htod(m.v + ov, &hv[rv]) {
-                    return false;
+                for (src, dst, from) in [(hk, m.k, sk), (hv, m.v, m.synced)] {
+                    for (p, r, n) in crate::gpu::decode::ring_runs(from, c.len, m.ring) {
+                        if !self.be.htod(dst + (r * row * 4) as u64, &src[p * row..(p + n) * row]) {
+                            return false;
+                        }
+                    }
                 }
                 m.synced = c.len;
             }
             c.kept = c.len;
             c.kept_k = c.len;
+            m.hi = pos + t;
         }
         true
     }
@@ -4218,12 +4317,17 @@ impl CudaPlan<'_> {
             slot.0 = Some(Box::new(CudaSlot {
                 layout: self.layout,
                 generation: SLOT_ID.fetch_add(1, Ordering::Relaxed),
-                kv: (0..self.kv.len())
-                    .map(|_| Mirror {
+                kv: self
+                    .ring
+                    .iter()
+                    .map(|&ring| Mirror {
                         k: 0,
                         v: 0,
                         cap: 0,
                         synced: 0,
+                        ring,
+                        lo: 0,
+                        hi: 0,
                     })
                     .collect(),
                 kv_arena: 0,
@@ -7098,7 +7202,7 @@ impl CudaPlan<'_> {
             .filter(|m| m.layout == self.layout);
         if ms
             .as_ref()
-            .is_some_and(|m| m.kv_arena != 0 && m.kv.iter().all(|k| k.cap >= pos + t))
+            .is_some_and(|m| m.kv_arena != 0 && m.kv.iter().all(|k| k.holds(pos + t)))
         {
             return;
         }
@@ -7113,7 +7217,8 @@ impl CudaPlan<'_> {
         let bytes = 2 * self
             .kv
             .iter()
-            .map(|&(n, hd)| (least * n * hd * 4).next_multiple_of(256))
+            .zip(&self.ring)
+            .map(|(&(n, hd), &r)| (if r > 0 { least.min(r) } else { least } * n * hd * 4).next_multiple_of(256))
             .sum::<usize>();
         let cu = &self.be.cu;
         // What the request's other slots gave up while it waits ([`crate::gpu::decode::beside`]):

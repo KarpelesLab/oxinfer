@@ -538,6 +538,11 @@ pub struct Graph<'a> {
     pub logits: Option<(View, usize)>,
     /// `(n_kv, hd)` of each KV cache the ops use.
     pub kv: Vec<(usize, usize)>,
+    /// Per KV cache (missing or 0: none), the sliding window every op that reads it attends
+    /// over (`Op::Attend`'s `window`, no `block`): the backends may keep its device copy as a
+    /// ring of the window and a few rows more, the host cache keeping every position
+    /// (docs/sessions.md).
+    pub kv_window: Vec<usize>,
     /// cos / sin entries per position of each RoPE table `QkRope` uses (half the rotated
     /// dimensions).
     pub rope_halves: Vec<usize>,
@@ -659,6 +664,48 @@ pub fn is_streamed(dev: &DeviceWeight) -> bool {
     dev.is::<StreamedWeight>()
 }
 
+/// Per KV cache of `g`, the rows of a ring that may stand for its device copy (0: a row per
+/// position): for the caches of sliding layers ([`Graph::kv_window`]) whose every reader attends
+/// over that window (`Op::Attend`, no draft block; not QSA's), the window and `slack` rows more
+/// (the most tokens of a step, so that a step's queries never read a row its own keys
+/// overwrote). Nothing with a `slack` of 0.
+pub fn kv_rings(g: &Graph, slack: usize) -> Vec<usize> {
+    let mut ring: Vec<usize> = (0..g.kv.len())
+        .map(|i| if slack == 0 { 0 } else { g.kv_window.get(i).copied().unwrap_or(0) })
+        .collect();
+    for op in &g.ops {
+        match *op {
+            Op::Attend { kv, window, block, .. } => {
+                if let Some(r) = ring.get_mut(kv)
+                    && (block.is_some() || window != Some(*r))
+                {
+                    *r = 0;
+                }
+            }
+            Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } => {
+                if let Some(r) = ring.get_mut(kv) {
+                    *r = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    for r in ring.iter_mut().filter(|r| **r > 0) {
+        *r += slack;
+    }
+    ring
+}
+
+/// Up to two runs `(first position, first row, rows)` of a ring of `ring` rows (0: a row per
+/// position) that positions `a .. b` take (`b - a` at most `ring`).
+pub fn ring_runs(a: usize, b: usize, ring: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let (first, n1) = match ring {
+        0 => (a, b - a),
+        r => (a % r, (b - a).min(r - a % r)),
+    };
+    [(a, first, n1), (a + n1, 0, b - a - n1)].into_iter().filter(|x| x.2 > 0)
+}
+
 impl<'a> Graph<'a> {
     pub fn new() -> Self {
         Graph {
@@ -671,6 +718,7 @@ impl<'a> Graph<'a> {
             head_from: 0,
             logits: None,
             kv: Vec::new(),
+            kv_window: Vec::new(),
             rope_halves: Vec::new(),
             input2: None,
             states: Vec::new(),

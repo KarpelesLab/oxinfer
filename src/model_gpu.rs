@@ -276,6 +276,8 @@ impl<'a> Model<'a> {
             if layer.own_kv {
                 slot[l] = g.kv.len();
                 g.kv.push((layer.n_kv, layer.hd));
+                // (The layers sharing it are of its kind: the window is theirs too.)
+                g.kv_window.push(if layer.sliding { cfg.sliding_window } else { 0 });
             }
         }
         let qscale = cfg.query_scale();

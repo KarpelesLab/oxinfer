@@ -837,7 +837,7 @@ impl CudaPlan<'_> {
                         && cu.cuEventRecord(rt.events[k % 2], std::ptr::null_mut()) == 0
                 }
         };
-        let room = |ms: &CudaSlot, k: usize| ms.kv.iter().all(|m| m.cap > pos0 + k);
+        let room = |ms: &CudaSlot, k: usize| ms.kv.iter().all(|m| m.writable(pos0 + k + 1));
         let mut q: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         let (mut sub, mut kept, mut stopped, mut last, mut ok) = (0usize, 0usize, false, false, true);
         let (mut waited, mut picks) = (0f64, 0usize);

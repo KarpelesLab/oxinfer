@@ -681,7 +681,10 @@ extern "C" __global__ void dadd_norm_t(const float* y, float* x, float* out, con
 
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
-struct DQP { unsigned int nh, nkv, hd, half_rot, q_stride, k_off, v_off, interleaved, has_qn, has_kn, v_norm, v_from_k; float eps; unsigned int _p[3]; };
+// ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
+struct DQP { unsigned int nh, nkv, hd, half_rot, q_stride, k_off, v_off, interleaved, has_qn, has_kn, v_norm, v_from_k; float eps; unsigned int ring, _p[2]; };
+// The cache row of position p (`ring` of DQP / DAP).
+__device__ __forceinline__ size_t kv_row(unsigned int p, unsigned int ring) { return ring ? p % ring : p; }
 extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, float* vc, float* kout, float* vout, const float* qn,
                                     const float* kn, const float* cs, const unsigned int* sp, DQP p) {
     PDL_GO();
@@ -702,7 +705,7 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, floa
     }
     size_t row = (size_t)p.nkv * hd;
     if (kind == 2) {
-        vc[(size_t)pos * row + hh * hd + i] = v;
+        vc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
         vout[hh * hd + i] = v;
         return;
     }
@@ -724,7 +727,7 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, floa
     }
     if (kind == 0) qo[hh * hd + i] = v;
     else {
-        kc[(size_t)pos * row + hh * hd + i] = v;
+        kc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
         kout[hh * hd + i] = v;
     }
 }
@@ -739,7 +742,8 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, floa
 // set, and the step's tokens), 2 causal within the block.
 // block 4: QSA (`Op::AttendSel`, Qwen4-Exp): window is the block size r and _q the blocks kept; past
 // _q complete blocks the keys are the len positions listed at idx (`dqsa_topk`), else all.
-struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q; };
+// ring: as DQP's.
+struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q, ring; };
 // Whether the keys are the positions listed (QSA): then len is their count and lo 0.
 __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsigned int& len, unsigned int& lo,
                                            unsigned int& chunk, unsigned int& nsplit) {
@@ -779,7 +783,7 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
     unsigned int len, lo, chunk, nsplit;
     bool listed = attn_split(sp, p, len, lo, chunk, nsplit);
     // The position of key j (of lo .. len).
-    auto at = [&](unsigned int j) -> unsigned int { return SEL && listed ? idx[j] : j; };
+    auto at = [&](unsigned int j) -> size_t { return SEL && listed ? idx[j] : kv_row(j, p.ring); };
     unsigned int split = blockIdx.y;
     if (split >= nsplit) return;
     unsigned int tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
@@ -1654,7 +1658,7 @@ __device__ __forceinline__ void dqk_rope_t_body(const float* qkv, float* qo, flo
         else if (kind == 1) v *= kn[i];
     }
     if (kind == 2) {
-        vc[(size_t)pos * row + hh * hd + i] = v;
+        vc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
         vout[hh * hd + i] = v;
         return;
     }
@@ -1676,7 +1680,7 @@ __device__ __forceinline__ void dqk_rope_t_body(const float* qkv, float* qo, flo
     }
     if (kind == 0) qo[hh * hd + i] = v;
     else {
-        kc[(size_t)pos * row + hh * hd + i] = v;
+        kc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
         kout[hh * hd + i] = v;
     }
 }
@@ -2333,8 +2337,9 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
             float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), vv = kv;
             if (k0 + r <= plast) {
-                kv = *(const float4*)(kc + (size_t)(k0 + r) * rs + kvh * D + c);
-                vv = *(const float4*)(vc + (size_t)(k0 + r) * rs + kvh * D + c);
+                size_t kr = kv_row(k0 + r, p.ring) * rs + kvh * D + c;
+                kv = *(const float4*)(kc + kr);
+                vv = *(const float4*)(vc + kr);
             }
             *(uint2*)&Ks[r * LD + c] = make_uint2(fa_pack(kv.x, kv.y), fa_pack(kv.z, kv.w));
             *(uint2*)&Vs[r * LD + c] = make_uint2(fa_pack(vv.x, vv.y), fa_pack(vv.z, vv.w));
@@ -2567,7 +2572,7 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const float* kc, co
         for (unsigned int i = tid; i < FA_K * D / 4; i += 256) {
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
             bool in = k0 + r <= plast;
-            size_t off = in ? (size_t)(k0 + r) * rs + kvh * D + c : 0;
+            size_t off = in ? kv_row(k0 + r, p.ring) * rs + kvh * D + c : 0;
             fa_cpa16(Kf + r * D + c, kc + off, in ? 16u : 0u);
             fa_cpa16(Vf + r * D + c, vc + off, in ? 16u : 0u);
         }
