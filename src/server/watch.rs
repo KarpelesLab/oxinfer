@@ -377,14 +377,22 @@ fn thread_of(id: &str) -> String {
 /// nothing). The opening that carries no text (a chat completion's first chunk with the role
 /// alone, Anthropic's `message_start`) is held back. The first event that is neither is the
 /// answer's first part: from then on everything goes out as it comes, and the answer cannot be
-/// started again on another machine. Any other stream is the answer from its first byte.
+/// started again on another machine. Any other stream is the answer from its first byte. So is
+/// one that has sent [`GATE_HOLD`] bytes without an answer's part (not an opening any server
+/// writes: the bytes are not held without bound).
 pub(crate) struct Gate {
     events: bool,
     buf: Vec<u8>,
+    /// The bytes of `buf` already searched for an event's end (less the last one, which may be
+    /// the first half of one).
+    scanned: usize,
     held: Vec<u8>,
     /// Part of the answer went out.
     pub committed: bool,
 }
+
+/// The most bytes a [`Gate`] holds back before it takes the stream for the answer.
+pub(crate) const GATE_HOLD: usize = 1 << 20;
 
 /// One event of a server-sent event stream.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -450,6 +458,7 @@ impl Gate {
         Gate {
             events,
             buf: Vec::new(),
+            scanned: 0,
             held: Vec::new(),
             committed: !hold,
         }
@@ -469,21 +478,31 @@ impl Gate {
         }
         self.buf.extend_from_slice(bytes);
         let mut ok = true;
-        while let Some(end) = find(&self.buf, b"\n\n") {
+        // (From where the last search ended: a long event is searched once, not per piece.)
+        while let Some(end) = find(&self.buf[self.scanned..], b"\n\n").map(|i| i + self.scanned) {
+            self.scanned = 0;
             let event: Vec<u8> = self.buf.drain(..end + 2).collect();
             match classify(&event) {
                 Event::Alive => ok &= sink(&event),
                 Event::Opening => self.held.extend_from_slice(&event),
-                Event::Answer => {
-                    self.committed = true;
-                    let mut out = std::mem::take(&mut self.held);
-                    out.extend_from_slice(&event);
-                    out.append(&mut self.buf);
-                    return (ok && sink(&out), true);
-                }
+                Event::Answer => return self.commit(event, ok, sink),
             }
         }
+        self.scanned = self.buf.len().saturating_sub(1);
+        if self.held.len() + self.buf.len() > GATE_HOLD {
+            return self.commit(Vec::new(), ok, sink);
+        }
         (ok, false)
+    }
+
+    /// The answer starts with `event`: what was held goes out before it, and what follows it.
+    fn commit(&mut self, event: Vec<u8>, ok: bool, sink: &mut dyn FnMut(&[u8]) -> bool) -> (bool, bool) {
+        self.committed = true;
+        let mut out = std::mem::take(&mut self.held);
+        out.extend_from_slice(&event);
+        out.append(&mut self.buf);
+        self.scanned = 0;
+        (ok && sink(&out), true)
     }
 
     /// Whether `bytes`, of a committed stream, are only comments and pings.

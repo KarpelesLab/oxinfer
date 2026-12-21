@@ -3576,6 +3576,10 @@ pub(crate) fn node_json(api: &Api) -> Value {
 }
 
 #[cfg(test)]
+#[path = "peer_fuzz_tests.rs"]
+mod fuzz_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

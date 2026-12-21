@@ -751,7 +751,7 @@ fn random_seed() -> [u8; 32] {
 }
 
 /// One line of JSON from a link (the hello and its answer), at most 8 KB.
-fn read_json_line(r: &mut impl Read) -> std::io::Result<Value> {
+pub(crate) fn read_json_line(r: &mut impl Read) -> std::io::Result<Value> {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {
@@ -781,7 +781,7 @@ fn agree(mine: (u32, u32), theirs: (u32, u32)) -> Option<u32> {
     (v >= mine.0 && v >= theirs.0).then_some(v)
 }
 
-fn range_of(v: &Value) -> (u32, u32) {
+pub(crate) fn range_of(v: &Value) -> (u32, u32) {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
     (n("protocol_min"), n("protocol"))
 }
