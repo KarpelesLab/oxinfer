@@ -23,6 +23,8 @@ mod img;
 pub mod layout;
 mod page;
 mod rec;
+#[doc(hidden)]
+pub mod tiny;
 
 use anyhow::{Context, Result, bail};
 use det::Detector;

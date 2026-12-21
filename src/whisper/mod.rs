@@ -48,6 +48,8 @@ mod compress;
 mod decode;
 pub mod mel;
 pub mod model;
+#[doc(hidden)]
+pub mod tiny;
 pub mod tokens;
 
 use crate::clock::Instant;

@@ -1642,6 +1642,68 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         }),
     );
     add(
+        "whisper",
+        &|d| oxinfer::whisper::tiny::write(d, 2).unwrap(),
+        Box::new(|d| {
+            let mut o = oxinfer::whisper::TranscriberOptions::default();
+            o.device = DevicePref::Cpu;
+            let t = oxinfer::whisper::Transcriber::load_dir(d, &o)?;
+            let mut o = oxinfer::whisper::TranscribeOptions::default();
+            o.max_new_tokens = Some(2);
+            t.transcribe(&tone(16000, 16000.0), &o)?;
+            Ok(())
+        }),
+    );
+    add(
+        "depth-pro",
+        &|d| oxinfer::depth_pro::tiny::write(d),
+        Box::new(|d| {
+            let mut o = oxinfer::depth_pro::DepthOptions::default();
+            o.focal = Some(d.join("focal").to_string_lossy().into_owned());
+            o.device = DevicePref::Cpu;
+            let m = oxinfer::depth_pro::DepthPro::load(&d.to_string_lossy(), &o)?;
+            let img = gray(50, 40);
+            m.infer_rgb(&img.rgb, img.width, img.height, None)?;
+            Ok(())
+        }),
+    );
+    add(
+        "snac",
+        &|d| oxinfer::snac::tiny::write(d),
+        Box::new(|d| {
+            let s = oxinfer::snac::Snac::load(d, &oxinfer::snac::SnacOptions::default())?;
+            let codes: [Vec<u32>; 3] = [vec![1, 2], vec![3, 4, 5, 6], (0..8).collect()];
+            s.decode(&[&codes[0], &codes[1], &codes[2]], oxinfer::snac::Noise::Seeded(1))?;
+            Ok(())
+        }),
+    );
+    for (name, causal) in [("voice-isolator", false), ("voice-isolator-rt", true)] {
+        add(
+            name,
+            &|d| oxinfer::voice_isolator::tiny::write(&d.join("model.safetensors"), causal),
+            Box::new(|d| {
+                let mut o = oxinfer::voice_isolator::IsolatorOptions::default();
+                o.device = DevicePref::Cpu;
+                let vi = oxinfer::voice_isolator::VoiceIsolator::load_file(&d.join("model.safetensors"), &o)?;
+                vi.isolate(&tone(1600, 1600.0), 1600, &Default::default())?;
+                Ok(())
+            }),
+        );
+    }
+    add(
+        "ocria",
+        &|d| oxinfer::ocria::tiny::write(d),
+        Box::new(|d| {
+            let mut o = oxinfer::ocria::OcrOptions::default();
+            o.scripts = oxinfer::ocria::parse_scripts("latin")?;
+            o.device = DevicePref::Cpu;
+            let m = oxinfer::ocria::Ocria::load(d.to_str().unwrap(), &o)?;
+            let img = gray(96, 64);
+            m.ocr_rgb(&img.rgb, img.width, img.height, &oxinfer::ocria::OcrRunOptions::plain())?;
+            Ok(())
+        }),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
