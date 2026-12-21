@@ -760,6 +760,31 @@ at 1 / 2 / 4 / 8 requests of UD-Q4_K_M over 300 tokens (13.6 / 21.0 / 37.7 / 63.
 rows that day), every reply the one its request gets alone; UD-Q3_K_XL 16.0 / 29.8 / 51.8 /
 88.1 (15.5 / 19.0 / 34.3 / 59.3).
 
+## Reply text on the host (December 21)
+
+The text a reply streams (`TextStream::delta`) was the decoding of the whole reply again at
+every token: quadratic in the reply's length, 1 to 2 ms a token on the host past 16k tokens,
+beside the model's own step. The stream now keeps the text of the tokens it decoded and decodes
+only the new token with the 16 before it, appended when that window's text is both the end of
+the text so far and the start of the new decoding; otherwise (a character split at the window's
+start, a decoder that changed earlier text) it decodes the whole as before. The text is the same
+at every length (`extended_decoding_is_whole_decoding` checks it for byte-level, byte-fallback
+and Metaspace tokenizers along random ids, invalid UTF-8 included).
+
+Threadripper 9970X (shared, load average 8 to 21), Gemma 4's 262k-token tokenizer (Replace,
+ByteFallback, Fuse decoder), the text of `src/engine.rs` as the reply, `cargo test --release
+--lib text_stream_timing -- --ignored --nocapture` with `OXINFER_TOKENIZER_JSON` set; medians
+of three interleaved runs, the whole reply's time:
+
+| reply | before | after |
+|---|---|---|
+| 1,024 tokens | 69.0 ms | 5.3 ms |
+| 4,096 tokens | 970 ms | 36.3 ms |
+| 16,384 tokens | 16.5 s | 0.35 s |
+
+What remains (about 20 us a token at 16k) is the pass over the reply's ids that picks the
+visible ones.
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see

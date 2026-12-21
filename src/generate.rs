@@ -1147,6 +1147,8 @@ pub fn decode_speculative(
 /// stopping at the first tool call (the host runs the call; its text is not shown).
 pub struct TextStream {
     printed: usize,
+    /// The text of the ids [`TextStream::delta`] decoded last.
+    decoded: TextSoFar,
     soc: u32,
     eoc: u32,
     call: Option<u32>,
@@ -1217,6 +1219,66 @@ struct Marks {
     skip_nl: bool,
 }
 
+/// The decoded text of a reply's ids, extended token by token: [`TextStream::delta`] decoded
+/// the whole reply again at every token (2 ms a token at 16k tokens).
+#[derive(Default)]
+struct TextSoFar {
+    ids: Vec<u32>,
+    skip: bool,
+    text: String,
+}
+
+impl TextSoFar {
+    /// The tokens before the new ones that are decoded again with them, so that a decoder that
+    /// reads its neighbours (byte fallback, a stripped first space, UTF-8 split across tokens)
+    /// sees them.
+    const WINDOW: usize = 16;
+
+    /// `tok.decode(ids, skip)`. When `ids` extend the last ids, only the new ones and the
+    /// window before them are decoded: the window's text must be the end of the text so far
+    /// and the start of its text with the new ones, else (a character split at the window's
+    /// start, a decoder that changed earlier text) the whole is decoded.
+    fn decode(&mut self, tok: &Tokenizer, ids: &[u32], skip: bool) -> anyhow::Result<&str> {
+        let a = self.ids.len();
+        if skip == self.skip
+            && a >= Self::WINDOW
+            && ids.len() >= a
+            && ids[..a] == self.ids[..]
+            && let Some(tail) = self.tail(tok, ids)?
+        {
+            self.text.push_str(&tail);
+            self.ids.extend_from_slice(&ids[a..]);
+            return Ok(&self.text);
+        }
+        self.text = tok.decode(ids, skip)?;
+        self.ids.clear();
+        self.ids.extend_from_slice(ids);
+        self.skip = skip;
+        Ok(&self.text)
+    }
+
+    /// The text `ids` add after the last ids, None when the window cannot tell.
+    fn tail(&self, tok: &Tokenizer, ids: &[u32]) -> anyhow::Result<Option<String>> {
+        let a = self.ids.len();
+        if ids.len() == a {
+            return Ok(Some(String::new()));
+        }
+        // A window that starts inside a character starts with U+FFFD: start a token earlier.
+        for w in (a.saturating_sub(Self::WINDOW + 4)..=a - Self::WINDOW).rev() {
+            let head = tok.decode(&ids[w..a], self.skip)?;
+            if head.is_empty() || head.starts_with('\u{FFFD}') {
+                continue;
+            }
+            if !self.text.ends_with(&head) {
+                return Ok(None);
+            }
+            let all = tok.decode(&ids[w..], self.skip)?;
+            return Ok(all.strip_prefix(head.as_str()).map(str::to_string));
+        }
+        Ok(None)
+    }
+}
+
 /// The length of the longest suffix of `text` that starts `mark` without completing it.
 fn partial_suffix(text: &str, mark: &str) -> usize {
     (1..mark.len().min(text.len() + 1))
@@ -1256,6 +1318,7 @@ impl TextStream {
         });
         Self {
             printed: 0,
+            decoded: TextSoFar::default(),
             soc,
             eoc,
             call: id(fmt.tool_call_marker()),
@@ -1473,27 +1536,27 @@ impl TextStream {
                     .collect()
             }
         };
-        if let Ok(mut text) = tok.decode(&shown, !self.keep_special) {
-            match (led, self.lead) {
+        if let Ok(full) = self.decoded.decode(tok, &shown, !self.keep_special) {
+            let text = match (led, self.lead) {
                 // The calls came: the reply's text ends before what leads to them (the whole
                 // of it, or the part the model wrote).
                 (Some((_, before)), _) => {
                     let cut = (0..before.len())
-                        .find(|&i| before.is_char_boundary(i) && text.ends_with(&before[i..]))
+                        .find(|&i| before.is_char_boundary(i) && full.ends_with(&before[i..]))
                         .map_or(0, |i| before.len() - i);
-                    text.truncate(text.len() - cut);
+                    &full[..full.len() - cut]
                 }
                 // What could lead to them is held back until the next token tells.
                 (None, Some((_, before, _))) if !final_ => {
-                    let held = if text.ends_with(before) {
+                    let held = if full.ends_with(before) {
                         before.len()
                     } else {
-                        partial_suffix(&text, before)
+                        partial_suffix(full, before)
                     };
-                    text.truncate(text.len() - held);
+                    &full[..full.len() - held]
                 }
-                _ => {}
-            }
+                _ => full,
+            };
             let stable = if !final_ && text.ends_with('\u{FFFD}') {
                 text.len().saturating_sub(3)
             } else {
@@ -1513,7 +1576,7 @@ impl TextStream {
     /// applied by the next call (so that [`TextStream::thinking`] says what the returned text
     /// is), and the start of a possible mark is held back until `final_`.
     fn delta_marks(&mut self, tok: &Tokenizer, out: &[u32], final_: bool) -> String {
-        let Ok(text) = tok.decode(out, true) else {
+        let Ok(text) = self.decoded.decode(tok, out, true) else {
             return String::new();
         };
         let stable = if !final_ && text.ends_with('\u{FFFD}') {
@@ -1573,5 +1636,76 @@ impl TextStream {
             }
         }
         shown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text a reply's ids decode to, extended token by token, is the text of the whole at
+    /// every length, also where a character is split across tokens or a token is no UTF-8.
+    #[test]
+    fn extended_decoding_is_whole_decoding() {
+        let fallback = r#"{
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+            "decoder": {"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "ByteFallback"}, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+            "added_tokens": [{"id": 7, "content": "<end>", "special": true, "normalized": false}],
+            "model": {"type": "BPE", "byte_fallback": true, "vocab": {"<unk>": 0, "a": 1, "▁": 2, "▁a": 3, "<0xE2>": 4, "<0x82>": 5, "<0xAC>": 6, "<end>": 7, "<0xFF>": 8}, "merges": [["▁", "a"]]}
+        }"#;
+        let metaspace = r#"{
+            "decoder": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+            "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<unk>", 0.0], ["▁he", -1.0], ["llo", -1.5], ["▁", -3.0], ["é", -4.0]]}
+        }"#;
+        let toks = [
+            Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap(),
+            Tokenizer::from_bytes(fallback).unwrap(),
+            Tokenizer::from_bytes(metaspace).unwrap(),
+        ];
+        for tok in &toks {
+            let n = tok.get_vocab_size(true) as u64;
+            for seed in 1..20u64 {
+                let mut x = seed;
+                let ids: Vec<u32> = (0..120)
+                    .map(|_| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((x >> 33) % n) as u32
+                    })
+                    .collect();
+                for skip in [false, true] {
+                    let mut d = TextSoFar::default();
+                    for k in 0..=ids.len() {
+                        let want = tok.decode(&ids[..k], skip).unwrap();
+                        assert_eq!(d.decode(tok, &ids[..k], skip).unwrap(), want, "seed {seed}, {k} tokens");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The time [`TextStream::delta`] takes along a reply of 1k, 4k and 16k tokens (the text of
+    /// `src/engine.rs`) with the `tokenizer.json` at `$OXINFER_TOKENIZER_JSON`:
+    /// `cargo test --release --lib text_stream_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn text_stream_timing() {
+        let path = std::env::var("OXINFER_TOKENIZER_JSON").expect("OXINFER_TOKENIZER_JSON");
+        let tok = Tokenizer::from_file(&path).unwrap();
+        let src = include_str!("engine.rs");
+        let all = tok.encode(src, false).unwrap().get_ids().to_vec();
+        for n in [1024usize, 4096, 16384].into_iter().filter(|&n| n <= all.len()) {
+            let ids = &all[..n];
+            let t0 = Instant::now();
+            let mut ts = TextStream::new(&crate::chat::GemmaChat, false, &tok);
+            let mut text = String::new();
+            for k in 1..=n {
+                ts.on_token(ids[k - 1]);
+                text.push_str(&ts.delta(&tok, &ids[..k], false));
+            }
+            text.push_str(&ts.delta(&tok, ids, true));
+            let secs = t0.elapsed().as_secs_f64();
+            assert_eq!(text, tok.decode(ids, true).unwrap());
+            eprintln!("{n} tokens: {:.1} ms, {:.1} us a token", secs * 1e3, secs * 1e6 / n as f64);
+        }
     }
 }
