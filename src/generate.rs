@@ -1283,6 +1283,19 @@ impl TextSoFar {
     }
 }
 
+/// How much of `text`, a reply decoded so far, can be shown: all of it when it is `final_`,
+/// else up to the U+FFFD it ends in, which wait for the character to complete. A byte-level
+/// decoder gives one for the incomplete bytes, byte fallback one per byte of the whole run of
+/// byte tokens (the characters it completed before included): holding one character's bytes
+/// printed the others, then skipped the text that replaced them.
+pub fn stable_len(text: &str, final_: bool) -> usize {
+    if final_ {
+        text.len()
+    } else {
+        text.trim_end_matches('\u{FFFD}').len()
+    }
+}
+
 /// The length of the longest suffix of `text` that starts `mark` without completing it.
 fn partial_suffix(text: &str, mark: &str) -> usize {
     (1..mark.len().min(text.len() + 1))
@@ -1571,14 +1584,7 @@ impl TextStream {
                 }
                 _ => full,
             };
-            // Text that ends in U+FFFD waits for the character to complete: a byte-level
-            // decoder gives one for the incomplete bytes, byte fallback one per byte of the
-            // whole run of byte tokens (the characters it completed before included).
-            let stable = if final_ {
-                text.len()
-            } else {
-                text.trim_end_matches('\u{FFFD}').len()
-            };
+            let stable = stable_len(text, final_);
             if stable > self.printed && text.is_char_boundary(stable) {
                 let from = std::mem::replace(&mut self.printed, stable);
                 return text[from..stable].to_string();
@@ -1657,12 +1663,7 @@ impl TextStream {
         let Ok(text) = self.decoded.decode(tok, out, true) else {
             return String::new();
         };
-        // (Held back as in [`TextStream::delta`].)
-        let stable = if final_ {
-            text.len()
-        } else {
-            text.trim_end_matches('\u{FFFD}').len()
-        };
+        let stable = stable_len(text, final_);
         let m = self.marks.as_mut().unwrap();
         let mut shown = String::new();
         while !m.called && m.raw < stable && text.is_char_boundary(stable) {
@@ -1791,6 +1792,33 @@ mod tests {
             text.push_str(&ts.delta(&tok, &ids, true));
             assert_eq!(text, tok.decode(&ids, false).unwrap());
         }
+    }
+
+    /// [`stable_len`] as a caller that decodes the whole reply at every token uses it
+    /// (Unlimited-OCR's command line): a run of byte-fallback tokens that does not end on a
+    /// character shows none of its U+FFFD, and the text is the reply's. Holding back the last
+    /// three bytes printed the U+FFFD of the run's earlier bytes.
+    #[test]
+    fn stable_len_holds_a_whole_byte_run() {
+        let tok = Tokenizer::from_bytes(
+            r#"{
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]},
+            "model": {"type": "BPE", "byte_fallback": true, "vocab": {"<unk>": 0, "a": 1, "<0xE4>": 2, "<0xB8>": 3, "<0xAD>": 4, "<0xE6>": 5, "<0x96>": 6, "<0x87>": 7}, "merges": []}
+        }"#,
+        )
+        .unwrap();
+        // a 中文 a
+        let ids = [1, 2, 3, 4, 5, 6, 7, 1];
+        let (mut printed, mut shown) = (0, String::new());
+        for k in 1..=ids.len() {
+            let text = tok.decode(&ids[..k], false).unwrap();
+            let stable = stable_len(&text, k == ids.len());
+            if stable > printed && text.is_char_boundary(stable) {
+                shown.push_str(&text[printed..stable]);
+                printed = stable;
+            }
+        }
+        assert_eq!(shown, "a中文a");
     }
 
     /// Kimi K3's tags: a `tools` block the model opens inside its `think` block is reasoning,

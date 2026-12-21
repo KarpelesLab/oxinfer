@@ -144,11 +144,7 @@ pub fn run(args: &Args) -> Result<()> {
     let mut show = |out: &[u32], last: bool| {
         // Special tokens kept; an incomplete character waits for its last bytes.
         let Ok(text) = tok.decode(out, false) else { return };
-        let stable = if !last && text.ends_with('\u{FFFD}') {
-            text.len().saturating_sub(3)
-        } else {
-            text.len()
-        };
+        let stable = generate::stable_len(&text, last);
         if stable > printed && text.is_char_boundary(stable) {
             let mut lock = std::io::stdout().lock();
             let _ = lock.write_all(&text.as_bytes()[printed..stable]);
