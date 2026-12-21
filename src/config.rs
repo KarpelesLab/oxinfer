@@ -365,6 +365,10 @@ const SIZE_BOUNDS: &[(&[&str], u64, bool)] = &[
     (&["sliding_window", "sliding_window_size"], 1 << 32, false),
     // Passes over the same layers for each token.
     (&["loop_num_passes"], 256, false),
+    // DeepSeek V4's hyper-connection streams (4 in the releases; their mixing matrices are
+    // streams squared per token) and the Sinkhorn iterations that normalize them (20).
+    (&["hc_mult", "hc_count"], 256, false),
+    (&["hc_sinkhorn_iters"], 1 << 10, false),
 ];
 
 /// Refuses a config (the whole JSON of `config.json` or `params.json`) with a size out of its

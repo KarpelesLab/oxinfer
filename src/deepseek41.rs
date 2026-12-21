@@ -888,11 +888,15 @@ pub(crate) fn gguf_config(hd: &crate::gguf::Header, mut base: serde_json::Value)
         one(&["attention.indexer.candidate_block_size", "attention.candidate_block_size"]).map(Into::into),
     );
     let layers = ints(&["ple.layers", "engram.layer_ids"]).unwrap_or_default();
-    let ngram = one(&["ple.ngram_size", "engram_max_ngram_size"]).unwrap_or(0) as usize;
-    let heads = one(&["ple.heads_per_ngram", "engram_n_heads"]).unwrap_or(0) as usize;
+    // (Negative values are none.)
+    let ngram = one(&["ple.ngram_size", "engram_max_ngram_size"]).map_or(0, |v| usize::try_from(v).unwrap_or(0));
+    let heads = one(&["ple.heads_per_ngram", "engram_n_heads"]).map_or(0, |v| usize::try_from(v).unwrap_or(0));
     if !layers.is_empty() {
         if ngram < 2 || heads == 0 {
             bail!("GGUF deepseek41: engram layers without n-gram settings");
+        }
+        if ngram > 1 << 8 || heads > 1 << 16 {
+            bail!("GGUF deepseek41: implausible n-grams of {ngram} with {heads} heads");
         }
         let (nl, cols) = (layers.len(), (ngram - 1) * heads);
         // A flat array as one row per engram layer.
@@ -923,9 +927,22 @@ pub(crate) fn gguf_config(hd: &crate::gguf::Header, mut base: serde_json::Value)
         let primes = table(&["ple.head_vocab_sizes"], cols)?;
         // llama.cpp's offsets count from the start of the table of all layers.
         if let Some(mut offs) = table(&["ple.head_offsets"], cols)? {
-            for row in &mut offs {
+            for (l, row) in offs.iter_mut().enumerate() {
                 let first = row[0];
-                row.iter_mut().for_each(|v| *v -= first);
+                row.iter_mut().for_each(|v| *v = v.saturating_sub(first));
+                // Each head's rows within the layer's table: after the previous head's.
+                let sizes = primes.as_ref().map(|p| &p[l]);
+                let fits = row.iter().enumerate().all(|(j, &o)| {
+                    o >= 0
+                        && sizes.is_none_or(|p| {
+                            p[j] >= 0
+                                && o.checked_add(p[j])
+                                    .is_some_and(|end| end <= p.iter().fold(0i64, |a, &b| a.saturating_add(b)))
+                        })
+                });
+                if !fits {
+                    bail!("GGUF deepseek41: ple.head_offsets of layer {l} are not within its table");
+                }
             }
             put("engram_offsets", Some(offs.into()));
         }

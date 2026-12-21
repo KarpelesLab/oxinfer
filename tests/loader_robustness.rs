@@ -1999,6 +1999,344 @@ fn sweep_media_configs() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// GGUF models: their metadata values against their tensors
+
+/// A GGUF file split for rewriting its metadata: the pairs (key, type, value bytes), the
+/// tensor table and the data, with the alignment the file was written at.
+struct GgufParts {
+    version: u32,
+    n_tensors: u64,
+    kvs: Vec<(String, u32, Vec<u8>)>,
+    tensors: Vec<u8>,
+    align: usize,
+    data: Vec<u8>,
+}
+
+/// The bytes of a GGUF value of type `t` at `b[*at..]`, advancing `at`.
+fn gguf_skip(b: &[u8], at: &mut usize, t: u32) {
+    let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    match t {
+        0 | 1 | 7 => *at += 1,
+        2 | 3 => *at += 2,
+        4..=6 => *at += 4,
+        10..=12 => *at += 8,
+        8 => *at += 8 + u64_at(*at) as usize,
+        9 => {
+            let et = u32::from_le_bytes(b[*at..*at + 4].try_into().unwrap());
+            let n = u64_at(*at + 4);
+            *at += 12;
+            for _ in 0..n {
+                gguf_skip(b, at, et);
+            }
+        }
+        _ => panic!("type {t}"),
+    }
+}
+
+fn gguf_split(b: &[u8]) -> GgufParts {
+    let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    let n_tensors = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let n_kv = u64::from_le_bytes(b[16..24].try_into().unwrap());
+    let mut at = 24;
+    let mut kvs = Vec::new();
+    let mut align = 32;
+    for _ in 0..n_kv {
+        let n = u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+        let k = String::from_utf8(b[at + 8..at + 8 + n].to_vec()).unwrap();
+        at += 8 + n;
+        let t = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        at += 4;
+        let start = at;
+        gguf_skip(b, &mut at, t);
+        if k == "general.alignment" {
+            align = u32::from_le_bytes(b[start..start + 4].try_into().unwrap()) as usize;
+        }
+        kvs.push((k, t, b[start..at].to_vec()));
+    }
+    let t0 = at;
+    for _ in 0..n_tensors {
+        let n = u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+        at += 8 + n;
+        let nd = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        at += 4 + 8 * nd + 4 + 8;
+    }
+    let tensors = b[t0..at].to_vec();
+    let data = b[at.next_multiple_of(align)..].to_vec();
+    GgufParts {
+        version,
+        n_tensors,
+        kvs,
+        tensors,
+        align,
+        data,
+    }
+}
+
+fn gguf_join(p: &GgufParts) -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(p.version.to_le_bytes());
+    b.extend(p.n_tensors.to_le_bytes());
+    b.extend((p.kvs.len() as u64).to_le_bytes());
+    for (k, t, v) in &p.kvs {
+        put_str(&mut b, k);
+        b.extend(t.to_le_bytes());
+        b.extend(v);
+    }
+    b.extend(&p.tensors);
+    b.resize(b.len().next_multiple_of(p.align), 0);
+    b.extend(&p.data);
+    b
+}
+
+/// A number as a GGUF scalar of type `t` (cut to its width).
+fn gguf_num(t: u32, v: u64) -> Vec<u8> {
+    match t {
+        0 | 1 | 7 => vec![v as u8],
+        2 | 3 => (v as u16).to_le_bytes().to_vec(),
+        4 | 5 => (v as u32).to_le_bytes().to_vec(),
+        6 => (v as f32).to_le_bytes().to_vec(),
+        12 => (v as f64).to_le_bytes().to_vec(),
+        _ => v.to_le_bytes().to_vec(),
+    }
+}
+
+/// A mutation of a metadata pair: what it is, and the pair's new type and value (None removes
+/// it).
+type GgufCase = (String, Option<(u32, Vec<u8>)>);
+
+/// The mutations of one metadata pair.
+fn gguf_cases(t: u32, v: &[u8]) -> Vec<GgufCase> {
+    let mut out: Vec<GgufCase> = vec![("removed".into(), None)];
+    let ints = [0u64, 1, 3, 1 << 20, u64::MAX];
+    match t {
+        0..=5 | 10 | 11 => {
+            out.extend(ints.iter().map(|&n| (format!("{n}"), Some((t, gguf_num(t, n))))));
+            out.push(("u64 2^32".into(), Some((10, (1u64 << 32).to_le_bytes().to_vec()))));
+            out.push(("i64 -1".into(), Some((11, (-1i64).to_le_bytes().to_vec()))));
+        }
+        6 | 12 => {
+            for f in [0.0f64, -1.0, 1e30, f64::NAN, f64::INFINITY] {
+                let b = if t == 6 {
+                    (f as f32).to_le_bytes().to_vec()
+                } else {
+                    f.to_le_bytes().to_vec()
+                };
+                out.push((format!("{f}"), Some((t, b))));
+            }
+        }
+        7 => out.push(("flipped".into(), Some((7, vec![v[0] ^ 1])))),
+        8 => {
+            for s in ["", "x"] {
+                let mut b = Vec::new();
+                put_str(&mut b, s);
+                out.push((format!("{s:?}"), Some((8, b))));
+            }
+        }
+        9 => {
+            let et = u32::from_le_bytes(v[..4].try_into().unwrap());
+            let n = u64::from_le_bytes(v[4..12].try_into().unwrap());
+            let mut empty = v[..4].to_vec();
+            empty.extend(0u64.to_le_bytes());
+            out.push(("emptied".into(), Some((9, empty))));
+            if n > 1 {
+                // The first entry alone.
+                let mut at = 12;
+                gguf_skip(v, &mut at, et);
+                let mut one = v[..4].to_vec();
+                one.extend(1u64.to_le_bytes());
+                one.extend(&v[12..at]);
+                out.push(("first entry only".into(), Some((9, one))));
+                // All but the last.
+                let mut at = 12;
+                for _ in 0..n - 1 {
+                    gguf_skip(v, &mut at, et);
+                }
+                let mut cut = v[..4].to_vec();
+                cut.extend((n - 1).to_le_bytes());
+                cut.extend(&v[12..at]);
+                out.push(("last entry dropped".into(), Some((9, cut))));
+            }
+            // Numbers: the first entry set to edge values.
+            if n > 0 && matches!(et, 0..=6 | 10..=12) {
+                for x in [0u64, 3, 1 << 20, u64::MAX] {
+                    let mut b = v.to_vec();
+                    let w = gguf_num(et, x);
+                    b[12..12 + w.len()].copy_from_slice(&w);
+                    out.push((format!("[0] = {x}"), Some((9, b))));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The tiny GGUF models the engine loads (the families whose GGUF writer gives a whole model,
+/// tokenizer included), each alone in its folder.
+fn gguf_models() -> Vec<(&'static str, PathBuf)> {
+    let root = scratch("loader-gguf-models");
+    let mut out = Vec::new();
+    let mut add = |name: &'static str, write: &dyn Fn(&Path, &Path)| {
+        let src = root.join(format!("{name}-src"));
+        let d = root.join(name);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join(format!("{name}.gguf"));
+        write(&src, &f);
+        out.push((name, f));
+    };
+    use oxinfer::*;
+    for (name, fork) in [("mistral5", false), ("mistral5-fork", true)] {
+        add(name, &|src, f| {
+            let mut p = mistral5::tiny::tiny_params(mistral5::tiny::TINY_VOCAB, json!({}));
+            p["moe"]["experts_fake_quant"] = Value::Null;
+            mistral5::tiny::write_tiny(src, &p).unwrap();
+            mistral5::tiny::write_tiny_gguf(src, f, fork).unwrap();
+        });
+    }
+    add("ds41", &|src, f| {
+        deepseek4::tiny::write_chat(src, true, json!({})).unwrap();
+        deepseek4::tiny::write_gguf(src, f).unwrap();
+    });
+    add("glimmer", &|src, f| {
+        glimmer::tiny::write_engine_model(src).unwrap();
+        glimmer::tiny::write_tiny_gguf(src, f).unwrap();
+    });
+    out
+}
+
+/// Metadata values of a family's GGUF that crashed, hung or over-allocated at load (or in the
+/// first steps) before the checks (found by `sweep_gguf_metadata`): each must be an error now.
+#[test]
+fn gguf_metadata_with_bad_values_are_errors() {
+    // (model, key, the case's name as gguf_cases gives it)
+    let cases: &[(&str, &str, &str)] = &[
+        ("ds41", "deepseek41.hyper_connection.count", "1048576"),
+        ("ds41", "deepseek41.hyper_connection.sinkhorn_iterations", "18446744073709551615"),
+        ("ds41", "deepseek41.ple.ngram_size", "i64 -1"),
+        ("ds41", "deepseek41.ple.heads_per_ngram", "i64 -1"),
+        ("ds41", "deepseek41.ple.head_offsets", "[0] = 1048576"),
+    ];
+    let models = gguf_models();
+    // (A case that hangs fails the test rather than holding it.)
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut current = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(c) if c.is_empty() => return,
+                Ok(c) => current = c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("HANG on {current}");
+                    std::process::exit(3);
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let mut bad = Vec::new();
+    for (n, (name, key, what)) in cases.iter().enumerate() {
+        let (_, f) = models.iter().find(|m| m.0 == *name).unwrap();
+        let base = std::fs::read(f).unwrap();
+        let mut p = gguf_split(&base);
+        let i = p.kvs.iter().position(|kv| kv.0 == *key).unwrap_or_else(|| panic!("{name} {key}"));
+        let (_, m) = gguf_cases(p.kvs[i].1, &p.kvs[i].2)
+            .into_iter()
+            .find(|c| c.0 == *what)
+            .unwrap_or_else(|| panic!("{name} {key} {what}"));
+        match m {
+            Some((t, v)) => (p.kvs[i].1, p.kvs[i].2) = (t, v),
+            None => drop(p.kvs.remove(i)),
+        }
+        // (Under its own name: the headers are cached by path.)
+        let m = f.with_file_name(format!("{name}-case-{n}.gguf"));
+        std::fs::write(&m, gguf_join(&p)).unwrap();
+        tx.send(format!("{name} {key} {what}")).unwrap();
+        let r = load_model(&m, false);
+        let _ = std::fs::remove_file(&m);
+        if r != Ok(false) {
+            bad.push(format!("{name} {key} {what}: {r:?}"));
+        }
+    }
+    tx.send(String::new()).unwrap();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+#[ignore = "every metadata value of the families' tiny GGUF files mutated, the model loaded and run"]
+fn sweep_gguf_metadata() {
+    let only = std::env::var("SWEEP_ONLY").ok();
+    static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some((t, c)) = CASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && t.elapsed() > Duration::from_secs(60)
+            {
+                eprintln!("HANG on {c}");
+                std::process::exit(3);
+            }
+        }
+    });
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var("SWEEP_VERBOSE").is_ok() {
+            eprintln!("  panic at {info}");
+        }
+    }));
+    let (mut failures, mut runs, mut loaded, start) = (Vec::new(), 0usize, 0usize, Instant::now());
+    for (name, f) in gguf_models() {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|o| o == name)) {
+            continue;
+        }
+        let base = std::fs::read(&f).unwrap();
+        let parts = gguf_split(&base);
+        assert_eq!(gguf_join(&parts), base, "{name}: the split does not rebuild the file");
+        match load_model(&f, false) {
+            Ok(true) => {}
+            r => {
+                let mut o = oxinfer::engine::EngineOptions::default();
+                o.set("device", "cpu").unwrap();
+                let e = oxinfer::engine::Engine::load(f.to_str().unwrap(), &o)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                panic!("{name}: the fixture does not load: {r:?} {e:?}")
+            }
+        }
+        for i in 0..parts.kvs.len() {
+            let (key, t, v) = &parts.kvs[i];
+            for (what, m) in gguf_cases(*t, v) {
+                let mut p = gguf_split(&base);
+                match m {
+                    Some((t, v)) => (p.kvs[i].1, p.kvs[i].2) = (t, v),
+                    None => drop(p.kvs.remove(i)),
+                }
+                // (Each under its own name: the headers are cached by path.)
+                let m = f.with_file_name(format!("{name}-{runs}.gguf"));
+                std::fs::write(&m, gguf_join(&p)).unwrap();
+                runs += 1;
+                let case = format!("{name} {key} {what}");
+                if std::env::var("SWEEP_VERBOSE").is_ok() {
+                    eprintln!("case {case}");
+                }
+                *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
+                let r = load_model(&m, false);
+                *CASE.lock().unwrap() = None;
+                let _ = std::fs::remove_file(&m);
+                loaded += usize::from(r == Ok(true));
+                if let Err(e) = r {
+                    eprintln!("FOUND {case}: {e}");
+                    failures.push(format!("{case}: {e}"));
+                }
+            }
+        }
+    }
+    std::panic::set_hook(prev);
+    eprintln!("{runs} loads ({loaded} ran) in {:?}, {} failures", start.elapsed(), failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Images (the decoders behind chat attachments and the image endpoints)
 
 #[cfg(feature = "media")]
