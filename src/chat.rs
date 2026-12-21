@@ -558,6 +558,11 @@ impl ChatFormat for GemmaChat {
         s.extend(calls.iter().map(crate::tools::gemma::call));
         s
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], current: bool, _think: bool) -> Option<String> {
+        // The current tool loop's replies (`preserve_thinking` off, the default): the thought
+        // channel, `<|channel>thought\nREASONING\n<channel|>`.
+        current.then(|| format!("<|channel>thought\n{reasoning}\n<channel|>{}", self.assistant_text(content, calls)))
+    }
 }
 
 impl GemmaChat {
@@ -627,6 +632,9 @@ impl ChatFormat for GemmaChatLarge {
     }
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
         GemmaChat.assistant_text(content, calls)
+    }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], current: bool, think: bool) -> Option<String> {
+        GemmaChat.assistant_text_reasoned(reasoning, content, calls, current, think)
     }
 }
 

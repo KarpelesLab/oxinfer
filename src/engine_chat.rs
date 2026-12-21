@@ -2563,6 +2563,20 @@ mod template_match {
         }
     }
 
+    /// Gemma 4: a reply of the current tool loop keeps its reasoning as a thought channel,
+    /// thinking or not (the 12B / 31B / 26B-A4B format's empty channel of the generation
+    /// prompt without thinking gives way to it). Before: the reasoning left out.
+    #[test]
+    fn gemma4_keeps_the_tool_loops_reasoning() {
+        let reply = "<|turn>user\nQ<turn|>\n<|turn>model\n<|channel>thought\nR\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>";
+        for fmt in [&chat::GemmaChat as &dyn ChatFormat, &chat::GemmaChatLarge] {
+            let [on, off, later] = reasoned(fmt);
+            assert!(on.contains(reply), "{on}");
+            assert!(off.contains(reply), "{off}");
+            assert!(!later.contains("\nR\n"), "{later}");
+        }
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
