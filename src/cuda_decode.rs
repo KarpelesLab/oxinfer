@@ -851,6 +851,9 @@ pub(super) struct CudaPlan<'b> {
     /// While a chain's pass launches or is recorded: per recurrent state, the buffer its op
     /// reads and the one it writes ([`CudaPlan::state_io`]; the session's own otherwise).
     chain_io: std::cell::RefCell<Option<(Vec<u64>, Vec<u64>)>>,
+    /// Page-locked memory the logits of a step come down through on a discrete card
+    /// ([`CudaPlan::logits_down`]), made at the first step that needs it, and its bytes.
+    stage: std::cell::RefCell<(*mut u8, usize)>,
 }
 
 /// Floats of new keys and values from which a step stages them under its kernels (tests: the
@@ -1088,6 +1091,10 @@ impl Drop for CudaPlan<'_> {
                 }
             }
             self.chain_rt.borrow_mut().free(&self.be.cu);
+            let st = self.stage.borrow().0;
+            if !st.is_null() {
+                unsafe { self.be.cu.cuMemFreeHost(st as *mut c_void) };
+            }
         }
     }
 }
@@ -1101,6 +1108,16 @@ fn snap_on() -> bool {
 
 /// Single-token graphs a plan keeps ([`CudaPlan::graph`]).
 const GRAPHS: usize = 2;
+
+/// Bytes of logits from which a step brings them down through page-locked memory
+/// ([`CudaPlan::logits_down`]).
+const STAGE_MIN: usize = 1 << 18;
+
+/// `OXINFER_CUDA_STAGE=0`: a step's logits come down straight into the caller's buffer.
+fn stage_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STAGE").map_or(true, |v| v != "0"))
+}
 
 /// Most tokens of a step recorded as a graph ([`CudaPlan::graph`]; more, a prompt's, launch op
 /// by op: each step a graph of its own would be recorded for one use).
@@ -1423,6 +1440,46 @@ impl CudaPlan<'_> {
     fn graphs_kept(&self) -> usize {
         // (A chain's two passes over recurrent states alternate between two graphs.)
         GRAPHS + self.tokens.min(GRAPH_MAX_T) - 1 + if self.chain.is_some() && !self.states.is_empty() { 2 } else { 0 }
+    }
+
+    /// Copies `dst.len()` floats of a step's logits from the device at `src` into `dst`: on a
+    /// discrete card through the plan's page-locked buffer (the copy engine at the link's
+    /// speed), then into `dst` on the host's threads, from [`STAGE_MIN`] bytes on
+    /// (`OXINFER_CUDA_STAGE=0`: straight into `dst`, pageable memory the driver copies through
+    /// its own buffers: 0.54 ms after the kernels of an 8-row step of Llama-3.2-1B, whose 4.1
+    /// MB of logits were most of it, on an RTX 5080). False when the copy failed.
+    fn logits_down(&self, dst: &mut [f32], src: u64) -> bool {
+        let be = self.be;
+        let bytes = std::mem::size_of_val(dst);
+        let direct = |dst: &mut [f32]| unsafe { be.cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, bytes) == 0 };
+        if bytes < STAGE_MIN || super::integrated() || !stage_on() {
+            return if super::integrated() { be.dtoh(dst, src) } else { direct(dst) };
+        }
+        let mut st = self.stage.borrow_mut();
+        if st.1 < bytes {
+            if !st.0.is_null() {
+                unsafe { be.cu.cuMemFreeHost(st.0 as *mut c_void) };
+                *st = (std::ptr::null_mut(), 0);
+            }
+            let want = bytes.next_multiple_of(1 << 20);
+            let mut p: *mut c_void = std::ptr::null_mut();
+            if unsafe { be.cu.cuMemAllocHost_v2(&mut p, want) } != 0 {
+                return direct(dst);
+            }
+            *st = (p as *mut u8, want);
+        }
+        if unsafe { be.cu.cuMemcpyDtoH_v2(st.0 as *mut c_void, src, bytes) } != 0 {
+            return false;
+        }
+        let (from, to, n) = (st.0 as usize, dst.as_mut_ptr() as usize, dst.len());
+        // 1 MB pieces on the pool's threads (one thread for a few MB is slower than the link).
+        const PIECE: usize = 1 << 18;
+        crate::pool::run(n.div_ceil(PIECE), &|i| {
+            let (a, len) = (i * PIECE, PIECE.min(n - i * PIECE));
+            // SAFETY: disjoint pieces of the staging buffer (written by the copy above) and of `dst`.
+            unsafe { std::ptr::copy_nonoverlapping((from as *const f32).add(a), (to as *mut f32).add(a), len) };
+        });
+        true
     }
 
     /// The buffers a one-token launch of the op of recurrent state `i` reads and writes: the
@@ -3956,6 +4013,7 @@ impl CudaBackend {
             chain,
             chain_rt: Default::default(),
             chain_io: Default::default(),
+            stage: std::cell::RefCell::new((std::ptr::null_mut(), 0)),
         })
     }
 }
@@ -6756,12 +6814,17 @@ impl CudaPlan<'_> {
             return false;
         }
         let t1 = std::time::Instant::now();
-        if let (Some(l), Some(lg)) = (logits, self.logits)
+        if let (Some(l), Some((p, n, ts))) = (logits, self.logits)
             && want_logits
-            && !down(l, lg)
+            && !(if ts == n {
+                self.logits_down(&mut l[..b * n], p)
+            } else {
+                down(l, (p, n, ts))
+            })
         {
             return false;
         }
+        let tl = std::time::Instant::now();
         if let (Some(c), Some(cap)) = (capture, self.capture)
             && !down(c, cap)
         {
@@ -6812,10 +6875,12 @@ impl CudaPlan<'_> {
             }
         }
         self.ran.store(true, Ordering::Relaxed);
+        let ts = std::time::Instant::now();
         let mut kvo = vec![0f32; self.kvout.1];
         if !kvo.is_empty() && !dtoh(&mut kvo, self.kvout.0) {
             return false;
         }
+        let tk = std::time::Instant::now();
         for (j, r) in rows.iter_mut().enumerate() {
             // SAFETY: as above.
             let ms = unsafe { &mut *mss[j] };
@@ -6836,9 +6901,13 @@ impl CudaPlan<'_> {
         }
         if tr {
             eprintln!(
-                "[cuda decode step of {b} rows: ops {:.0} us, the head's rows, states and caches {:.0} us]",
+                "[cuda decode step of {b} rows: ops {:.0} us, the head's rows, states and caches {:.0} us (logits {:.0}, states {:.0}, new keys and values down {:.0} and into the caches {:.0})]",
                 (t1 - t0).as_secs_f64() * 1e6,
-                t1.elapsed().as_secs_f64() * 1e6
+                t1.elapsed().as_secs_f64() * 1e6,
+                (tl - t1).as_secs_f64() * 1e6,
+                (ts - tl).as_secs_f64() * 1e6,
+                (tk - ts).as_secs_f64() * 1e6,
+                tk.elapsed().as_secs_f64() * 1e6
             );
         }
         true
@@ -7388,7 +7457,12 @@ impl CudaPlan<'_> {
             // Callers may take fewer logits per token than the head computes.
             let n2 = n.min(l.len() / t);
             if n2 == n {
-                if !down(l, (p, n, ts)) {
+                let ok = if ts == n || t == 1 {
+                    self.logits_down(&mut l[..t * n], p)
+                } else {
+                    down(l, (p, n, ts))
+                };
+                if !ok {
                     return false;
                 }
             } else {

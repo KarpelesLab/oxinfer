@@ -6707,6 +6707,25 @@ the rest: 33 norms and 16 RoPE launches of 2 to 4 us each, and the 2048-wide mat
 520 GB/s against 750 to 900 for the head and the gate / up pairs (per-op trace,
 `OXINFER_CUDA_DECODE_TRACE=3`).
 
+**Logits through page-locked memory** (the same day). A step's logits came down straight into
+the caller's buffer, pageable memory the driver copies through buffers of its own: 0.07 to 0.08
+ms of a Llama-3.2-1B token (0.5 MB), 0.11 of a Qwen3.5-0.8B one (1 MB). From 256 KB on they now
+come down into page-locked memory the plan keeps and from there into the caller's buffer on the
+host's threads (`CudaPlan::logits_down`; `OXINFER_CUDA_STAGE=0`: as before; not on an
+integrated device). Unchained one-token steps (`OXINFER_GPU_CHAIN=0`, as sampled replies run;
+`parity_bench MODEL pp= tg=128 reps=5`, two rounds alternated, load average 35): Llama-3.2-1B
+Q4_K_M 712.4 / 713.2 -> 717.6 / 726.0 tok/s, Qwen3.5-0.8B 391.6 / 392.8 -> 397.5 / 400.5.
+Batched rows (`rows_bench MODEL.gguf 64 1,2,4,8`, Llama-3.2-1B Q4_K_M, three rounds
+alternated, medians): 1 row 719.9 -> 731.2 tok/s, 2 rows 1245.3 -> 1290.1, 4 rows 1935.1 ->
+2080.5, 8 rows 2750.2 -> 2743.7. At 8 rows the 4.1 MB took 0.34 to 0.39 ms either way
+(`OXINFER_CUDA_DECODE_TRACE=1` now splits the time after a batched step's kernels): what is
+left there is the host writing into a buffer `forward_batch` makes fresh each step (its pages
+touched the first time), then 0.14 ms appending the rows' keys and values to the host caches;
+both are the callers' (`qwen.rs`, `model.rs`), not the plan's. The 300-token replies of
+`dec_ab ... steps:chain=0` are the same tokens with `OXINFER_CUDA_STAGE=0` and without (and
+the chained replies' tokens), and `ROWS_CHECK=1` gives 2 and 8 rows the logits of one-token
+steps bit for bit (0 of 144 tokens differ).
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend
