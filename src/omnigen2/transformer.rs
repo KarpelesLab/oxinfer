@@ -75,6 +75,14 @@ impl TransformerConfig {
                 c.hidden_size
             );
         }
+        // (The feed-forward width is rounded up to a multiple of `multiple_of`.)
+        if c.multiple_of == 0 || c.ffn_dim_multiplier.is_some_and(|m| !(m.is_finite() && m > 0.0)) {
+            bail!(
+                "transformer: multiple_of {} with ffn_dim_multiplier {:?}",
+                c.multiple_of,
+                c.ffn_dim_multiplier
+            );
+        }
         if c.head_dim() != c.axes_dim_rope.iter().sum::<usize>() || c.axes_dim_rope.iter().any(|a| a % 2 != 0) {
             bail!("axes_dim_rope {:?} does not cover the head size {}", c.axes_dim_rope, c.head_dim());
         }
