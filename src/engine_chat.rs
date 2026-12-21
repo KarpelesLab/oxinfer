@@ -1358,6 +1358,8 @@ pub(crate) fn render_turns(
         Some(sys.join("\n\n"))
     };
     let rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
+    // (The replies after it are the current tool loop's.)
+    let last_user = rest.iter().rposition(|m| m.role == Role::User);
     let mut text = chat::Prompt::new();
     let mut started = false;
     let mut i = 0;
@@ -1404,7 +1406,18 @@ pub(crate) fn render_turns(
                 if !started {
                     bail!("the conversation must start with a user message (after the system messages)");
                 }
-                text.append(&fmt.assistant_prompt_after(&m.content, &m.tool_calls, think));
+                // A reasoning the format's template keeps for this reply, after the generation
+                // prompt of thinking mode (in its place when thinking is off).
+                let current = last_user.is_none_or(|u| i > u);
+                let kept = m
+                    .reasoning
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+                    .and_then(|r| fmt.reasoning_text(r, current));
+                match kept.filter(|_| think || thinking_generation_prompt(fmt, &mut text)) {
+                    Some(r) => text.push_template(&(r + &fmt.assistant_text(&m.content, &m.tool_calls))),
+                    None => text.append(&fmt.assistant_prompt_after(&m.content, &m.tool_calls, think)),
+                }
                 i += 1;
             }
             Role::Tool => {
@@ -1929,6 +1942,29 @@ pub(crate) fn results_generation_prompt(fmt: &dyn ChatFormat, think: bool) -> Op
     (!g.is_empty()).then(|| g.to_string())
 }
 
+/// Puts the generation prompt of thinking mode in place of the one without thinking that ends
+/// `text` (for a past reply whose reasoning is written: [`ChatFormat::reasoning_text`] follows
+/// the former); whether it could (`text` ends with the latter).
+fn thinking_generation_prompt(fmt: &dyn ChatFormat, text: &mut chat::Prompt) -> bool {
+    // (What the user turns' ends differ in, from where they part.)
+    let (on, off) = (fmt.user_turn("\u{1}", true), fmt.user_turn("\u{1}", false));
+    let (Some((_, on)), Some((_, off))) = (on.split_once('\u{1}'), off.split_once('\u{1}')) else {
+        return false;
+    };
+    let common = on
+        .chars()
+        .zip(off.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let (on, off) = (&on[common..], &off[common..]);
+    if !off.is_empty() && !text.strip_suffix(off) {
+        return false;
+    }
+    text.push_template(on);
+    true
+}
+
 /// What tool results end with in thinking mode beyond what they end with otherwise, when they
 /// end the same way but for it: what opens the reply's thinking (Gemma 4's
 /// `<|channel>thought\n`, its template's generation prompt after results in thinking mode).
@@ -2321,6 +2357,46 @@ mod template_match {
             let p = prompt(fmt, true, &weather(), &m[..3]).unwrap();
             assert!(p.ends_with(&format!("{response}<|channel>thought\n")), "{p}");
         }
+    }
+
+    /// A call with its reasoning (sent back by the client), its result.
+    fn reasoned_call() -> Vec<Message> {
+        vec![
+            Message::user("Q"),
+            Message::assistant("").with_reasoning("R").with_tool_calls(vec![call()]),
+            Message::tool("get_weather", "Sunny"),
+        ]
+    }
+
+    /// Qwen3.5 / 3.6: a reply of the current tool loop keeps its reasoning, as the template
+    /// writes it (`<think>\nR\n</think>\n\n`, thinking or not); before the last user message
+    /// it is left out. Before: an empty block, `<think>\n\n</think>\n\n`, in the tool loop.
+    #[test]
+    fn qwen35_keeps_the_tool_loops_reasoning() {
+        let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let results = "<|im_end|>\n<|im_start|>user\n<tool_response>\nSunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n";
+        for (think, generation) in [(true, "<think>\n"), (false, "<think>\n\n</think>\n\n")] {
+            let p = prompt(&chat::QWEN, think, &weather(), &reasoned_call()).unwrap();
+            let tail = format!("<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>\nR\n</think>\n\n{call}{results}{generation}");
+            assert!(p.ends_with(&tail), "think {think}: {p}");
+            // A user message later: the reply is before it, its reasoning left out.
+            let mut m = reasoned_call();
+            m.push(Message::user("U"));
+            let p = prompt(&chat::QWEN, think, &weather(), &m).unwrap();
+            assert!(!p.contains("\nR\n"), "think {think}: {p}");
+        }
+        // Qwen3.8 (`preserve_thinking`) keeps it before the last user message too, Qwen4 too.
+        let mut m = reasoned_call();
+        m.push(Message::user("U"));
+        let p = prompt(&chat::QWEN_EFFORT, false, &weather(), &m).unwrap();
+        assert!(
+            p.contains(&format!("<|im_start|>assistant\n<think>\nR\n</think>\n\n{call}<|im_end|>")),
+            "{p}"
+        );
+        let p = prompt(&chat::QWEN4, true, &weather(), &m).unwrap();
+        assert!(p.contains("<|im_start|>assistant\n<think>R</think><tool_call>"), "{p}");
+        let p = prompt(&chat::QWEN4, false, &weather(), &m).unwrap();
+        assert!(p.contains("<|im_start|>assistant\n<think>R</think><tool_call>"), "{p}");
     }
 
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at

@@ -384,6 +384,19 @@ pub trait ChatFormat {
     fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
         thinking_closed(self, think) + &self.assistant_text(content, calls)
     }
+    /// A past reply's reasoning (which a client sends back with it) as the format's template
+    /// writes it, for the replies whose reasoning the template keeps: the text that follows the
+    /// generation prompt of thinking mode ([`ChatFormat::user_turn`] with `think`) up to the
+    /// reply's text and calls ([`ChatFormat::assistant_text`]). `current`: the reply is one of
+    /// the current tool loop (after the last user message), whose reasoning most templates
+    /// keep; some keep every reply's. None, the default: the reasoning is left out there, and
+    /// the reply is rendered as one whose reasoning is not known
+    /// ([`ChatFormat::assistant_text_after`]). Formats that render whole conversations place
+    /// the reasoning themselves.
+    fn reasoning_text(&self, reasoning: &str, current: bool) -> Option<String> {
+        let _ = (reasoning, current);
+        None
+    }
     /// Whether a reply is shown with its special tokens (Unlimited-OCR's table tags are some).
     fn keeps_special_tokens(&self) -> bool {
         false
@@ -859,6 +872,19 @@ impl ChatFormat for QwenChat {
         s.push_str("<|im_end|>\n<|im_start|>assistant\n");
         s.push_str(self.think_tail(think));
         s
+    }
+    fn reasoning_text(&self, reasoning: &str, current: bool) -> Option<String> {
+        // Qwen3.5 / 3.6: the current tool loop's replies, `<think>\nREASONING\n</think>\n\n`
+        // (trimmed); Qwen3.8 (`preserve_thinking` by default): every reply's. Qwen3 the
+        // current loop's, after the generation prompt that leaves the block to the model; Qwen4
+        // every reply's, `<think>REASONING</think>`.
+        let r = reasoning.trim();
+        match (self.no_think, self.qwen3, self.qwen4) {
+            (true, ..) => None,
+            (_, _, true) => Some(format!("{r}</think>")),
+            (_, true, _) => current.then(|| format!("<think>\n{}\n</think>\n\n", reasoning.trim_matches('\n'))),
+            _ => (current || self.reasoning_effort).then(|| format!("{r}\n</think>\n\n")),
+        }
     }
     fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
         if !(self.qwen4 && think) {
