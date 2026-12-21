@@ -43,6 +43,9 @@ pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: 
         } else {
             (if pair { 1 } else { 2 }, MvkKind::Float, 1)
         }
+    } else if let Some((nr, kind)) = mvk_rows_m3(fmt, n_out, long, ks, tt, pair) {
+        // (Its own row counts, few rows included.)
+        (nr, kind, 0)
     } else if pair {
         mvk_pair_table(fmt, long, ks, tt)
     } else {
@@ -50,7 +53,11 @@ pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: 
         (nr, kind, 1)
     };
     // Few rows: a threadgroup each, to spread them over the GPU.
-    let (nr, g) = if n_out < MVK_FEW_ROWS { (1, 1) } else { (nr, g) };
+    let (nr, g) = match g {
+        0 => (nr, 1),
+        _ if n_out < MVK_FEW_ROWS => (1, 1),
+        _ => (nr, g),
+    };
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
     static OVER: std::sync::OnceLock<(Option<usize>, Option<usize>, Option<usize>)> = std::sync::OnceLock::new();
     let (r, h, eg) = *OVER.get_or_init(|| {
@@ -77,6 +84,83 @@ pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: 
         c: if kind.per_token() { c } else { 1 },
     };
     (nr, kind, if geo.valid(nr, ks, tt, kind) { geo } else { MvkGeo::ONE })
+}
+
+/// The row counts [`mvk_rows_m3`] tells apart (besides [`MVK_FEW_ROWS`] and [`MVK_TALL`]): the
+/// kernels are compiled for one matrix of each ([`format_kernels_src`]).
+const MVK_M3_ROWS: [usize; 2] = [2048, 4096];
+
+/// [`mvk_variant`]'s choices on M3-class GPUs for steps of 2 to 8 tokens (the batched rows of
+/// concurrent requests) where they differ from [`mvk_table_m3`] / [`mvk_table`] /
+/// [`mvk_pair_table`], including matrices of fewer than [`MVK_FEW_ROWS`] rows. Measured with
+/// `decode_mvk_bench` over every variant on an M3 Ultra, 2 to 8 tokens, at Qwen3-8B Q4_K_M's
+/// shapes (Q4_K 4096 x 4096, 1024 x 4096, 4096 x 12288 and the 12288 x 4096 pair; Q6_K
+/// 1024 x 4096, 4096 x 12288 and the 151936 x 4096 head) and Qwen4-35B-A3B's Q8_0 ones
+/// (8192 / 4096 / 2048 x 2048, 2048 x 4096, 256 x 8192, 2048 x 512), us before / after:
+/// - Q6_K at 2 tokens, one row (float quants reduced token by token for rows of one chunk a
+///   lane, half quants for longer ones): 1024 x 4096 31.5 / 12.5, 4096 x 12288 124.5 / 75.0,
+///   the head 1166 / 760. Q6_K heads at 6-8 tokens on two half rows: 4640 / 2400 (6),
+///   6141 / 2960 (8).
+/// - Rows of 1024 to 2047 (grouped-query keys and values), Q4_K and Q6_K: four half rows reduced
+///   token by token (Q4_K at 4 tokens 24.7 / 16.4, at 8 32.2 / 24.3; Q6_K 20.9 / 15.7, 40.2 /
+///   23.1).
+/// - Q4_K gate / up pairs on one row reduced token by token (packed quants from 3 tokens): 4
+///   tokens 277 / 233, 8 tokens 515 / 460. Long Q4_K rows at 2 tokens on two packed rows 117 /
+///   82.7; Q4_K rows of one chunk a lane: 2048 rows at 2 tokens 34.0 / 23.9, at 4-5 on four
+///   packed rows (41.0 / 35.7 at 4); 4096 rows at 2 tokens two packed rows 45.1 / 36.7, at 5
+///   81.6 / 70.5.
+/// - Q8_0: 256 x 8192 on two half rows from 4 tokens (8 tokens 28.3 / 19.3); rows of 16 chunks
+///   on one SIMD-group (2048 x 512, the shared experts' down rows) two rows from 3 tokens (4
+///   tokens 13.8 / 8.5, 8 tokens 20.8 / 13.2); 2048 to 4096 rows of one chunk a lane at 6-8
+///   tokens four packed rows reduced token by token (2048 x 4096 at 8: 66.1 / 53.2; 4096 x 2048
+///   on two SIMD-groups 57.5 / 49.3). At 2 tokens the first two cost Qwen4-35B-A3B 2% of its
+///   2-row steps (`rows_bench`), so they start later.
+///
+/// Every variant gives the one-token kernel's bits (`decode_mvk_matches_single_token`).
+/// `OXINFER_MVK_ROWS_M3=0`: none of these; `=Q8_0,Q6_K` (format names): not those formats'.
+fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair: bool) -> Option<(usize, MvkKind)> {
+    use GgmlType::*;
+    use MvkKind::*;
+    if crate::metal::gpu_class() != crate::metal::GpuClass::M3 || !(2..=8).contains(&tt) {
+        return None;
+    }
+    static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let off = OFF.get_or_init(|| std::env::var("OXINFER_MVK_ROWS_M3").unwrap_or_default());
+    if off == "0" || off.contains(&fmt.name()) {
+        return None;
+    }
+    let tall = n_out >= MVK_TALL;
+    let few = n_out < MVK_FEW_ROWS;
+    // (Rows of grouped-query keys and values.)
+    let narrow = !few && n_out < MVK_M3_ROWS[0];
+    Some(match (fmt, pair) {
+        (MvFmt::Gguf(Q4_K), true) if ks == 4 && !long && !few => (1, if tt == 2 { OneH } else { OneP }),
+        (MvFmt::Gguf(Q4_K), false) if ks == 4 && !tall && !few => match (long, tt) {
+            (true, 2) => (2, Packed),
+            (false, _) if narrow => (4, OneH),
+            (false, 2) if n_out >= MVK_M3_ROWS[1] => (2, Packed),
+            (false, 4 | 5) if n_out >= MVK_M3_ROWS[1] => (2, OneP),
+            (false, 2) => (1, OneP),
+            (false, 4 | 5) => (4, OneP),
+            _ => return None,
+        },
+        (MvFmt::Gguf(Q6_K), false) if ks == 4 && !few => match (long, tt) {
+            (false, _) if narrow => (4, OneH),
+            (false, 2) => (1, OneF),
+            (true, 2) if !tall => (1, Half),
+            (false, 4 | 5) if tall => (1, OneH),
+            (false, 6..) if tall => (2, Half),
+            _ => return None,
+        },
+        (MvFmt::Gguf(Q8_0), false) => match (ks, long, tt) {
+            (4, true, 4..) if few => (2, Half),
+            (1, false, 3..=4) if !few && !tall => (2, Float),
+            (1, false, 5..) if !few && !tall => (2, Half),
+            (2 | 4, false, 6..) if (MVK_M3_ROWS[0]..=MVK_M3_ROWS[1]).contains(&n_out) => (4, OneP),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 /// Whether to compile every variant of a format's `tt`-token kernels: with `OXINFER_MVK_ALL`
@@ -672,6 +756,9 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
                                     mvk_variant(f, MVK_FEW_ROWS, n_in, ks, tt, pair),
                                     mvk_variant(f, few, n_in, ks, tt, pair),
                                     mvk_variant(f, MVK_TALL, n_in, ks, tt, pair),
+                                    mvk_variant(f, MVK_M3_ROWS[0], n_in, ks, tt, pair),
+                                    mvk_variant(f, MVK_M3_ROWS[1], n_in, ks, tt, pair),
+                                    mvk_variant(f, 2 * MVK_M3_ROWS[1], n_in, ks, tt, pair),
                                 ]
                             })
                         })
@@ -2165,7 +2252,16 @@ fn op_kind(op: &MOp) -> String {
     match op {
         MOp::Gemm { n_out, n_in, .. } => format!("gemm {n_out}x{n_in}"),
         MOp::GemmF32 { n_out, n_in, .. } => format!("gemm f32 {n_out}x{n_in}"),
-        MOp::Mv { w, w2, .. } => format!("mv {}x{}{}", w.n_out, w.n_in, if w2.is_some() { " pair" } else { "" }),
+        MOp::Mv { w, w2, t, .. } => format!(
+            "mv {}x{}{}{}",
+            w.n_out,
+            w.n_in,
+            if w2.is_some() { " pair" } else { "" },
+            if t.is_none() { " each" } else { "" }
+        ),
+        MOp::Experts { .. } => "experts".into(),
+        MOp::Topk { .. } => "topk".into(),
+        MOp::GdnRule { .. } => "delta rule".into(),
         MOp::Attn { .. } => "attn".into(),
         MOp::XHalf { .. } => "xhalf".into(),
         MOp::Norm { .. } => "norm".into(),
@@ -12378,11 +12474,33 @@ mod tests {
         // a last partial group in both cases.
         let glimmer: &[(usize, usize, &[usize])] = &[(1025, 6656, &[2, 3, 4, 5, 6, 7, 8, 11]), (1025, 19968, &[2, 4, 8, 16])];
         // At ks=4 compare Qwen4's two-group batched kernel with four groups for one token.
-        let qwen: &[(usize, usize, &[usize])] = &[(4097, 2048, &[2, 3, 4, 5, 6, 7, 8])];
+        // With the shapes of `mvk_rows_m3`'s batched-rows choices (M3-class GPUs; elsewhere
+        // the table's).
+        let qwen: &[(usize, usize, &[usize])] = &[
+            (4097, 2048, &[2, 3, 4, 5, 6, 7, 8]),
+            (2049, 2048, &[6, 8]),
+            (2049, 4096, &[6, 8]),
+            (257, 8192, &[2, 8]),
+            (2049, 512, &[2, 4, 5, 8]),
+        ];
+        let q4k: &[(usize, usize, &[usize])] = &[
+            (1025, 4096, &[2, 3, 8]),
+            (2049, 4096, &[2, 4, 5]),
+            (4097, 4096, &[2, 3, 5]),
+            (1025, 12288, &[2]),
+        ];
+        let q6k: &[(usize, usize, &[usize])] = &[
+            (1025, 4096, &[2, 5]),
+            (2049, 4096, &[2]),
+            (1025, 12288, &[2]),
+            (MVK_TALL + 1, 4096, &[2, 4, 6]),
+        ];
         for &(fmt, gk) in &fmts {
             let more = match fmt {
                 MvFmt::Gguf(GgmlType::NVFP4) => glimmer,
                 MvFmt::Gguf(GgmlType::Q8_0) => qwen,
+                MvFmt::Gguf(GgmlType::Q4_K) => q4k,
+                MvFmt::Gguf(GgmlType::Q6_K) => q6k,
                 _ => &[],
             };
             for &(n_out, n_in, toks) in shapes.iter().chain(more) {
