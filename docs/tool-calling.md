@@ -30,8 +30,8 @@ zone, local time, screen, CPU cores and GPU. Both can be changed under Settings.
 ## The chat formats against the models' templates
 
 `tools/chat_template_diff.py` checks every chat format that has a Jinja template against the
-checkpoint's own: it downloads the templates of 34 checkpoints (`tokenizer_config.json`,
-`chat_template.jinja`, `chat_template.json` only, no weights), renders 28 conversations with
+checkpoint's own: it downloads the templates of 37 checkpoints (`tokenizer_config.json`,
+`chat_template.jinja`, `chat_template.json` only, no weights), renders 30 conversations with
 jinja2 as transformers' `apply_chat_template` does and compares them with oxinfer's rendering
 of the same messages (the ignored lib test `template_dump::dump_chat_templates`, which the
 script runs):
@@ -45,30 +45,35 @@ The conversations: a user message alone, with a system prompt, multi-turn, a pas
 reasoning sent back, tools declared (with and without a system prompt), a call and its result
 (without text, with text, with reasoning), two calls and two results, results followed by a user
 message, a past answer after the results and a new question (with and without reasoning), an
-image; each with thinking off and on (the template's own switch: `enable_thinking`, or its
-`thinking_mode` / `reasoning_effort`). Formats whose encoder is Python code (DeepSeek V4, Kimi K3,
+image, two images; each with thinking off and on (the template's own switch: `enable_thinking`,
+or its `thinking_mode` / `reasoning_effort`; Llama 3's date is its `date_string`). For Qwen2.5-VL,
+Qwen3.5 / 3.6 / 3.8, Qwen4 and Gemma 4 an image is compared as the model reads it: the template's
+markup expanded as the model's processor does (`<|vision_start|>` and one `<|image_pad|>` per
+soft token for Qwen's processors, `<|image>`, one `<|image|>` per soft token, `<image|>` for
+`Gemma4Processor`) against what oxinfer's `mm` writes; for the other formats an image is a
+marker on both sides, and only where it goes is compared. The real markup matched for all of
+them, one image or two. Formats whose encoder is Python code (DeepSeek V4, Kimi K3,
 Mistral 5's mistral-common) are checked against it by their own tests in `src/chat.rs`.
 
 Cases rendered the same, December 2026 (`run`, after the fixes below; the counts leave out the
-cases a format does not take: tool calls for Gemma 3, Qwen2.5-VL and Llama 3, images for text
-models):
+cases a format does not take: tool calls for Gemma 3 and Qwen2.5-VL, images for text models):
 
 | format (checkpoint) | same | what differs |
 |---|---|---|
-| Gemma 4 (`google/gemma-4-E2B-it`) | 26 / 28 | a reply's text before its calls (1) |
-| Gemma 4 12B / 31B / 26B-A4B (`google/gemma-4-26B-A4B-it`, `-31B-it`) | 19 / 28 | (1); without thinking, the generation prompt's empty channel before a past reply (2) |
-| Gemma 3 (`mlx-community/gemma-3-4b-it-4bit`) | 14 / 14 | |
-| Qwen3.5 / 3.6 (`Qwen/Qwen3.5-4B`, `Qwen/Qwen3.6-35B-A3B`) | 18 / 28 | before the last user message, the generation prompt's empty block before a past reply (2) |
-| Qwen3.8 (`Qwen/Qwen3.8-27B`, `-Flash-Next`) | 28 / 28 | |
+| Gemma 4 (`google/gemma-4-E2B-it`) | 28 / 30 | a reply's text before its calls (1) |
+| Gemma 4 12B / 31B / 26B-A4B (`google/gemma-4-26B-A4B-it`, `-31B-it`) | 21 / 30 | (1); without thinking, the generation prompt's empty channel before a past reply (2) |
+| Gemma 3 (`mlx-community/gemma-3-4b-it-4bit`) | 16 / 16 | |
+| Qwen3.5 / 3.6 (`Qwen/Qwen3.5-4B`, `Qwen/Qwen3.6-35B-A3B`) | 20 / 30 | before the last user message, the generation prompt's empty block before a past reply (2) |
+| Qwen3.8 (`Qwen/Qwen3.8-27B`, `-Flash-Next`) | 30 / 30 | |
 | Qwen3 (`Qwen/Qwen3-4B`) | 18 / 26 | without thinking, the generation prompt's empty block before a past reply (2) |
 | Qwen3 without thinking (`taobao-mnn/MNN-Pocket-0.3B`) | 26 / 26 | |
-| Qwen4 (`Qwen/Qwen4-35B-A3B`, `tokenizer-compat/`) | 28 / 28 | |
+| Qwen4 (`Qwen/Qwen4-35B-A3B`, `tokenizer-compat/`) | 30 / 30 | |
 | Qwen2.5 (`MiniMaxAI/SynLogic-7B`) | 26 / 26 | |
-| Qwen2.5-VL (`Qwen/Qwen2.5-VL-3B-Instruct`) | 14 / 14 | |
-| LFM3 (`LiquidAI/LFM3-1.7B`) | 28 / 28 | |
-| Llama 3.2 (`unsloth/Llama-3.2-1B-Instruct`) | 8 / 12 | declared tools are not written: oxinfer has no tool calling for Llama 3 |
+| Qwen2.5-VL (`Qwen/Qwen2.5-VL-3B-Instruct`) | 16 / 16 | |
+| LFM3 (`LiquidAI/LFM3-1.7B`) | 30 / 30 | |
+| Llama 3.1 / 3.2 / 3.3 (`unsloth/Llama-3.1-8B-Instruct`, `-3.2-1B-Instruct`, `-3.2-3B-Instruct`, `-3.3-70B-Instruct`) | 24 / 26 | two calls in one reply, which the templates refuse (6) |
 | Granite 4.2 (`ibm-granite/granite-4.2-8b`) | 16 / 26 | in thinking mode, the generation prompt's `<think>\n` before a past reply (2); a newline the template keeps after a dropped block only when there was reasoning (3) |
-| Mistral Large 4 (`mistralai/Mistral-Large-4-1T-A52B`) | 28 / 28 | |
+| Mistral Large 4 (`mistralai/Mistral-Large-4-1T-A52B`) | 30 / 30 | |
 | DeepSeek V4.1 (`deepseek-ai/DeepSeek-V4.1-Flash`) | 26 / 26 | |
 | MiniMax M2.7 (`MiniMaxAI/MiniMax-M2.7`) | 5 / 26 | oxinfer's thinking-off mode (4); in thinking mode the generation prompt's `<think>\n` before a past reply (2) |
 | MiniMax M3 (`MiniMaxAI/MiniMax-M3`) | 20 / 26 | in thinking mode the generation prompt's `<mm:think>` before a past reply (2) |
@@ -77,7 +82,7 @@ models):
 | GLM-5.3 (`zai-org/GLM-5.3-Flash`) | 13 / 26 | oxinfer's thinking-off mode (4) |
 | Nemotron 3.5, Nemotron-Labs Cascade 3 | 26 / 26 | |
 | Inkling-2 (`thinkingmachines/Inkling-2-Mini`) | 26 / 26 | |
-| Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`) | 28 / 28 | |
+| Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`) | 30 / 30 | |
 | Raon-1 (`KRAFTON/Raon-1-nano`) | 20 / 26 | in thinking mode the generation prompt's `<think>\n` before a past reply (2) |
 | Ripple, MiniCPM5, Ergo, LongCat-2.5, LongCat-Flash-Lite | 26 / 26 | |
 
@@ -100,6 +105,8 @@ The differences left are deliberate:
    (`<think>\n\n</think>\n\n`, `</mm:think>`, `<think></think>`).
 5. MiniMax-Text-01's and M1's templates write only the text parts of an assistant message;
    oxinfer writes a past reply's calls as the model writes them.
+6. Llama 3's templates take one call per reply (`This model only supports single tool-calls at
+   once!`); oxinfer writes several apart by `; `, as it reads them.
 
 Found and fixed by this check (December 2026): Mistral's `</s>` between tool results and a
 following user message and its call arguments' JSON spacing; Gemma 4's thought channel left open
@@ -111,5 +118,22 @@ GLM-5.3, Raon, Ripple, MiniCPM5, Ergo, Mistral Large 4, Inkling-2, LongCat-2.5 i
 Qwen3's line between a reply's text and its first call; MiniMax M3's system turn (no
 `<model_id>`) and M3.1's `</mm:think>` before a past reply without reasoning; Muse Glimmer's first
 system message, which is its system part's instructions; Qwen2.5's tools, which were dropped
-without a word. Each has a regression test in `engine_chat.rs` (`template_match`) with the
-template's text.
+without a word; Llama 3's tools, which were dropped too (oxinfer had no tool calling for Llama
+3). Each has a regression test in `engine_chat.rs` (`template_match`) with the template's text.
+
+### Llama 3
+
+Llama 3.1 / 3.2 / 3.3 call tools as their template asks: a bare JSON object,
+`{"name": "get_weather", "parameters": {"city": "Paris"}}`, nothing marking it in the reply
+(Llama 3.1 may open it with `<|python_tag|>` and end it with `<|eom_id|>`, which also ends a
+reply). oxinfer reads as calls: such objects with `parameters` or `arguments` (also as a JSON
+string), several apart by `;` or line breaks, after text on the same line or before it, and after
+`<|python_tag|>` also a built-in tool's `brave_search.call(query="...")`. Outside
+`<|python_tag|>` a call must name a declared tool, so `{"name": "Ada", "age": 3}` stays an answer,
+and only when tools are declared. Streamed, what may be a call's start (a `{`, white space at the
+end) is held until the next tokens tell; nothing is shown from a call on, and if the reply ends
+without calls that parse there, the held text is text after all. `tool_choice` `required` or
+naming a tool constrains the reply to `{"name": NAME, "parameters": {...}}` of the schema.
+The template's date is `date_string`: oxinfer writes today's (3.1's and 3.3's templates default to
+`26 Jul 2024`, 3.2's to `strftime_now`); a reply's text is written as the model wrote it (the
+template trims it), so that a conversation's cache stays a prefix of its next prompt.
