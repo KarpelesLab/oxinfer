@@ -232,7 +232,7 @@ pub struct VideoEncoder {
 impl VideoEncoder {
     /// Loads the encoder of diffusers' layout (`vae/`: `encoder.*`, `quant_conv`).
     pub fn load(dir: &std::path::Path, cfg: &VaeConfig, files: &ModelFiles) -> Result<Self> {
-        Self::load_json(&serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?, cfg, files)
+        Self::load_json(&crate::config::read_config(&dir.join("config.json"))?, cfg, files)
     }
 
     /// [`VideoEncoder::load`] with the parsed `config.json` (or [`VaeConfig::comfy_json`]). The

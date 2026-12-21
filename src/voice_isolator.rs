@@ -2389,7 +2389,9 @@ impl VoiceIsolator {
         let raw = files
             .metadata("config")
             .with_context(|| format!("{}: no `config` metadata (not a voice isolator checkpoint)", path.display()))?;
-        let cfg: IsolatorConfig = serde_json::from_str(raw).with_context(|| format!("{}: config metadata", path.display()))?;
+        let cfg: IsolatorConfig = crate::config::parse_config(raw.as_bytes())
+            .and_then(|v| Ok(serde_json::from_value(v)?))
+            .with_context(|| format!("{}: config metadata", path.display()))?;
         let net = Net::load(&files, cfg, opts.f32_weights).with_context(|| path.display().to_string())?;
         let c = &net.cfg;
         let mode = if c.causal { Mode::Streaming } else { Mode::Offline };

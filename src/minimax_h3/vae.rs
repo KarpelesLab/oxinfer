@@ -46,7 +46,7 @@ pub struct VaeConfig {
 impl VaeConfig {
     /// `vae/config.json` (the release's `MiniMaxH3ImageVAE` keys or diffusers').
     pub fn load(dir: &std::path::Path) -> Result<Self> {
-        Self::from_json(&serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?)
+        Self::from_json(&crate::config::read_config(&dir.join("config.json"))?)
     }
 
     /// The configuration of ComfyUI's single-file video VAE (`minimax_h3_video_vae_fp16.safetensors`),
@@ -56,7 +56,7 @@ impl VaeConfig {
     pub fn comfy_json(files: &ModelFiles) -> Option<Result<serde_json::Value>> {
         let meta = files.metadata("minimax_h3_video_vae")?;
         Some((|| {
-            let m: serde_json::Value = serde_json::from_str(meta).context("the minimax_h3_video_vae header entry")?;
+            let m: serde_json::Value = crate::config::parse_config(meta.as_bytes()).context("the minimax_h3_video_vae header entry")?;
             let src = m.get("source_config").context("minimax_h3_video_vae: no source_config")?;
             let mut c = src.clone();
             let o = c.as_object_mut().context("minimax_h3_video_vae: source_config is not an object")?;
@@ -122,11 +122,15 @@ impl VaeConfig {
             .get("temporal_downsample_factors")
             .and_then(|v| v.as_array())
             .map_or(if video { 4 } else { 1 }, |a| {
-                a.iter().filter_map(|v| v.as_u64()).product::<u64>() as usize
+                // (Checked: a damaged factor gives 0, which `check` refuses for a video.)
+                a.iter()
+                    .filter_map(|v| v.as_u64())
+                    .try_fold(1u64, |p, v| p.checked_mul(v))
+                    .unwrap_or(0) as usize
             });
         let heads = u("decoder_num_attention_heads", "heads", 16);
         let hd = u("decoder_attention_head_dim", "dim_head", 64);
-        Ok(Self {
+        let c = Self {
             latent_channels: u("latent_channels", "latent_channels", 24),
             dim: heads * hd,
             heads,
@@ -144,7 +148,41 @@ impl VaeConfig {
             patch_t: if video { patch_t } else { 1 },
             clip_length: u("clip_length", "clip_length", 17),
             token_drop: u("token_drop", "token_drop", 3),
-        })
+        };
+        c.check(hd)?;
+        Ok(c)
+    }
+
+    /// What the decoder divides by, slices with and loops over (`hd`: the heads' width).
+    fn check(&self, hd: usize) -> Result<()> {
+        if self.heads == 0 || hd == 0 || self.latent_channels == 0 {
+            bail!("VAE config: {} heads of {hd}, {} latent channels", self.heads, self.latent_channels);
+        }
+        crate::config::check_layer_count(self.layers)?;
+        if !(0.0..=1.0).contains(&self.rope_ratio) {
+            bail!("VAE config: a RoPE share of {} of the heads", self.rope_ratio);
+        }
+        if self.latents_mean.len() != self.latent_channels || self.latents_std.len() != self.latent_channels {
+            bail!("VAE config: latents_mean / latents_std are not one per latent channel");
+        }
+        // (The tiles step by their width less the overlap.)
+        if self.tile <= self.overlap {
+            bail!("VAE config: tiles of {} with an overlap of {}", self.tile, self.overlap);
+        }
+        // (A clip spans more latent frames than one, fewer than its pixel frames.)
+        if self.axes == 3
+            && (self.patch_t < 2
+                || !(2..=1 << 10).contains(&self.clip_length)
+                || self.token_drop >= self.clip_length.div_ceil(self.patch_t))
+        {
+            bail!(
+                "VAE config: clips of {} frames, {} per latent frame, {} dropped",
+                self.clip_length,
+                self.patch_t,
+                self.token_drop
+            );
+        }
+        Ok(())
     }
 }
 

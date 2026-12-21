@@ -613,7 +613,7 @@ impl FluxTransformer {
         let layout = if fs.has("img_in.weight") { Layout::Bfl } else { Layout::Diffusers };
         let ld = Loader { files: fs, quant };
         let mut cfg = if !gguf && !path.is_file() && crate::fsx::exists(&path.join("config.json")) {
-            Config::from_json(&serde_json::from_slice(&crate::fsx::read(&path.join("config.json"))?)?)?
+            Config::from_json(&crate::config::read_config(&path.join("config.json"))?)?
         } else {
             Self::infer_config(&ld, layout)?
         };

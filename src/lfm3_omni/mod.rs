@@ -76,7 +76,7 @@ pub struct OmniConfig {
 
 impl OmniConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let raw: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?).context("parse config.json")?;
+        let raw: serde_json::Value = crate::config::read_config_as(&dir.join("config.json")).context("parse config.json")?;
         Self::from_json(raw)
     }
 

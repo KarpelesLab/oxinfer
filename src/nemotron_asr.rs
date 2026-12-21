@@ -113,7 +113,7 @@ pub struct SpeechConfig {
 
 impl SpeechConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let raw: Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let raw: Value = crate::config::read_config(&dir.join("config.json"))?;
         Self::from_json(&raw)
     }
 

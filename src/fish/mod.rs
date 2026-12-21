@@ -603,7 +603,9 @@ impl Drama {
             crate::pool::configure_with(o);
         }
         let raw = crate::fsx::read(&dir.join("config.json")).with_context(|| format!("read {}/config.json", dir.display()))?;
-        let top: TopConfig = serde_json::from_slice(&raw).context("parse the fish_omni config")?;
+        let top: TopConfig = crate::config::parse_config(&raw)
+            .and_then(|v| Ok(serde_json::from_value(v)?))
+            .context("parse the fish_omni config")?;
         if let Some(v) = top.speech_template_version.as_deref()
             && v != "reference-bracket-v1"
         {

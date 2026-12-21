@@ -108,13 +108,18 @@ impl Config {
         if timesteps.is_empty() {
             bail!("no baked_timesteps: only the baked (text-free) ImageSR transformer is supported");
         }
+        let blocks = u("num_visual_blocks", 50);
+        if blocks == 0 {
+            bail!("num_visual_blocks 0: a transformer of no block");
+        }
+        crate::config::check_layer_count(blocks)?;
         Ok(Self {
             in_dim: u("in_visual_dim", 16),
             out_dim: u("out_visual_dim", 16),
             time_dim: u("time_dim", 512),
             model_dim,
             ff_dim: u("ff_dim", 10240),
-            blocks: u("num_visual_blocks", 50),
+            blocks,
             axes: [at, ay, ax],
             timesteps,
             latent_size: u("baked_latent_size", 128),
@@ -193,9 +198,7 @@ impl SrTransformer {
     /// matrices are quantized to `quant` (bf16 keeps them as stored, borrowed from the mapping).
     pub fn load(dir: &Path, quant: Quant) -> Result<Self> {
         let cfg_path = dir.join("config.json");
-        let cfg = Config::from_json(&serde_json::from_slice(
-            &crate::fsx::read(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?,
-        )?)?;
+        let cfg = Config::from_json(&crate::config::read_config(&cfg_path)?)?;
         let files = Box::new(ModelFiles::open(dir, cfg!(target_arch = "wasm32"))?);
         // SAFETY: the box's heap block does not move, and every layer borrowing it is dropped
         // before `_files` (field order).

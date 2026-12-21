@@ -368,7 +368,7 @@ fn weight_file(dir: &Path, name: &str) -> Result<PathBuf> {
     for idx in ["model.safetensors.index.json", "pytorch_model.bin.index.json"] {
         let p = dir.join(idx);
         if crate::fsx::exists(&p) {
-            let v: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&p)?)?;
+            let v: serde_json::Value = crate::config::read_config(&p)?;
             let f = v["weight_map"][name].as_str().with_context(|| format!("{idx}: no {name}"))?;
             return Ok(dir.join(f));
         }
@@ -389,7 +389,7 @@ impl Janus {
     pub fn load(path_or_repo: &str, opts: &JanusOptions) -> Result<Janus> {
         let t0 = Instant::now();
         let dir = crate::engine::resolve_model(path_or_repo, opts.cache_dir.as_deref())?;
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         if cfg["model_type"] != "multi_modality" {
             bail!("{}: not a Janus checkpoint (model_type {})", dir.display(), cfg["model_type"]);
         }

@@ -453,7 +453,7 @@ impl Vae {
             (wp, path.join("config.json"))
         };
         let cfg: serde_json::Value = match crate::fsx::read(&cfg_path) {
-            Ok(b) => serde_json::from_slice(&b)?,
+            Ok(b) => crate::config::parse_config(&b).with_context(|| cfg_path.display().to_string())?,
             Err(_) if path.is_file() => serde_json::Value::Null,
             Err(e) => return Err(e).with_context(|| format!("{}", cfg_path.display())),
         };

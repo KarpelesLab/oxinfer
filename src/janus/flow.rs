@@ -415,7 +415,7 @@ pub(crate) fn load_vae(model_dir: &std::path::Path, opts: &super::JanusOptions) 
         .map(|f| dir.join(f))
         .find(|p| p.is_file())
         .with_context(|| format!("{}: no VAE weights ({})", dir.display(), VAE_WEIGHTS.join(", ")))?;
-    let vcfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+    let vcfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
     let mut t = crate::sd::ops::Tensors::open(&weights)?;
     // The SDXL VAE is sensitive to weight rounding (it does not run in half precision): keep its
     // f32 weights whole (bf16 alone moves the image by 0.6%).

@@ -386,7 +386,7 @@ impl Pipeline {
             .map(|n| dir.join(n))
             .find(|p| crate::fsx::exists(p))
             .context("no VAE weights")?;
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         let levels = cfg["block_out_channels"].as_array().map_or(4, |a| a.len());
         if levels != 4 {
             bail!("a VAE of {levels} levels is not supported (4: 8 pixels a latent pixel)");

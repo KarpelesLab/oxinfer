@@ -432,7 +432,7 @@ impl VideoVae {
     /// encoder (text to video). Every weight (kernels, biases, norm gains) is rounded to bfloat16,
     /// which is what the reference runs this VAE at (activations included; here they stay float32).
     pub fn load(dir: &Path, encoder: bool) -> Result<Self> {
-        let cfg: VaeConfig = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?).context("vae/config.json")?;
+        let cfg: VaeConfig = crate::config::read_config_as(&dir.join("config.json")).context("vae/config.json")?;
         if cfg.latents_mean.len() != cfg.z_dim || cfg.latents_std.len() != cfg.z_dim {
             bail!("vae config: latents_mean / latents_std do not have z_dim values");
         }

@@ -517,13 +517,27 @@ pub(crate) fn speaker_positions(map: &[f32], n_masks: usize, na: usize, humans: 
 impl Dit {
     /// Loads `dir` (`base_model/` or `base_model_int8/`: `config.json` and the weight shards).
     pub fn load(dir: &Path) -> Result<Self> {
-        let cfg: DitConfig = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)
-            .with_context(|| format!("{}/config.json", dir.display()))?;
+        let cfg: DitConfig =
+            crate::config::read_config_as(&dir.join("config.json")).with_context(|| format!("{}/config.json", dir.display()))?;
         if cfg.patch_size[0] != 1 {
             bail!("a temporal patch of {} is not supported", cfg.patch_size[0]);
         }
-        if !cfg.hidden_size.is_multiple_of(cfg.num_heads) || !(cfg.hidden_size / cfg.num_heads).is_multiple_of(8) {
+        if cfg.num_heads == 0
+            || cfg.hidden_size == 0
+            || !cfg.hidden_size.is_multiple_of(cfg.num_heads)
+            || !(cfg.hidden_size / cfg.num_heads).is_multiple_of(8)
+        {
             bail!("hidden size {} with {} heads is not supported", cfg.hidden_size, cfg.num_heads);
+        }
+        crate::config::check_layer_count(cfg.depth)?;
+        // (The text's positions are a table of their own per pass.)
+        if !(1..=1 << 16).contains(&cfg.model_max_length) || cfg.caption_channels == 0 || cfg.patch_size.contains(&0) {
+            bail!(
+                "{} text positions of {} channels, patches of {:?}",
+                cfg.model_max_length,
+                cfg.caption_channels,
+                cfg.patch_size
+            );
         }
         let files = Box::new(Shards::open(dir)?);
         // SAFETY: as in FluxTransformer::load (field order drops the layers first).
@@ -563,20 +577,52 @@ impl Dit {
             });
         }
         let int8 = blocks.first().is_some_and(|b| b.qkv.is_int8());
+        let x_embed = Mat::load(s, "x_embedder.proj")?;
+        let y_proj = [Mat::load(s, "y_embedder.y_proj.0")?, Mat::load(s, "y_embedder.y_proj.2")?];
+        let final_lin = Mat::load(s, "final_layer.linear")?;
+        // The config's widths against the weights' (the passes slice rows of them).
+        let (h, pp) = (cfg.hidden_size, cfg.patch_size[1] * cfg.patch_size[2]);
+        let dims = |m: &Mat, n_in: usize, n_out: usize| (m.n_in, m.n_out) == (n_in, n_out);
+        if !dims(&x_embed, cfg.in_channels * pp, h)
+            || !dims(&final_lin, h, cfg.out_channels * pp)
+            || y_proj[0].n_in != cfg.caption_channels
+            || y_proj[1].n_out != h
+            || blocks.iter().any(|b| !dims(&b.qkv, h, 3 * h) || !dims(&b.attn_proj, h, h))
+        {
+            bail!("{}/config.json: its widths are not the weights'", dir.display());
+        }
+        let t_mlp = [Mat::load(s, "t_embedder.mlp.0")?, Mat::load(s, "t_embedder.mlp.2")?];
+        let audio_proj = [
+            Mat::load(s, "audio_proj.proj1")?,
+            Mat::load(s, "audio_proj.proj1_vf")?,
+            Mat::load(s, "audio_proj.proj2")?,
+            Mat::load(s, "audio_proj.proj3")?,
+        ];
+        let audio_norm = Affine::load(s, "audio_proj.norm")?;
+        // The timestep features and the audio windows the projections read, and the tokens
+        // they give.
+        let (w, entry, vs) = (cfg.audio_window, cfg.audio_block * cfg.audio_channel, cfg.vae_scale);
+        if !cfg.frequency_embedding_size.is_multiple_of(2)
+            || t_mlp[0].n_in != cfg.frequency_embedding_size
+            || w == 0
+            || vs == 0
+            || audio_proj[0].n_in != w * entry
+            || audio_proj[1].n_in != (w - 1 + vs) * entry
+            || audio_proj[3].n_out != cfg.context_tokens * cfg.output_dim
+            || audio_norm.w.len() != cfg.output_dim
+            || cfg.output_dim == 0
+        {
+            bail!("{}/config.json: its timestep and audio sizes are not the weights'", dir.display());
+        }
         Ok(Self {
             blocks,
-            x_embed: Mat::load(s, "x_embedder.proj")?,
-            t_mlp: [Mat::load(s, "t_embedder.mlp.0")?, Mat::load(s, "t_embedder.mlp.2")?],
-            y_proj: [Mat::load(s, "y_embedder.y_proj.0")?, Mat::load(s, "y_embedder.y_proj.2")?],
-            audio_proj: [
-                Mat::load(s, "audio_proj.proj1")?,
-                Mat::load(s, "audio_proj.proj1_vf")?,
-                Mat::load(s, "audio_proj.proj2")?,
-                Mat::load(s, "audio_proj.proj3")?,
-            ],
-            audio_norm: Affine::load(s, "audio_proj.norm")?,
+            x_embed,
+            t_mlp,
+            y_proj,
+            audio_proj,
+            audio_norm,
             final_ada: Mat::load(s, "final_layer.adaLN_modulation.1")?,
-            final_lin: Mat::load(s, "final_layer.linear")?,
+            final_lin,
             int8,
             weight_bytes: files.bytes(),
             device: Default::default(),

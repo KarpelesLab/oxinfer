@@ -83,7 +83,7 @@ pub struct ClipTextProj {
 impl ClipTextProj {
     /// `dir` holds `config.json` and `model.safetensors`.
     pub fn load(dir: &Path) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         let u = |k: &str| cfg[k].as_u64().map(|v| v as usize).with_context(|| format!("CLIP config: {k}"));
         let (hidden, heads, n_layers) = (u("hidden_size")?, u("num_attention_heads")?, u("num_hidden_layers")?);
         let quick_gelu = match cfg["hidden_act"].as_str().unwrap_or("quick_gelu") {
@@ -122,11 +122,34 @@ impl ClipTextProj {
             });
         }
         let projection = ld.dense("text_projection", false)?;
+        let tok = ld.f32(&format!("{p}embeddings.token_embedding.weight"))?;
+        let pos = ld.f32(&format!("{p}embeddings.position_embedding.weight"))?;
+        let final_ln = Norm::load(&ld, &format!("{p}final_layer_norm"))?;
+        // The config's widths against the weights' (the passes slice rows of `hidden`).
+        if heads == 0 || !hidden.is_multiple_of(heads) {
+            bail!("CLIP config: {heads} heads for a width of {hidden}");
+        }
+        let rows = |v: usize| v > 0 && v.is_multiple_of(hidden);
+        let norm = |n: &Norm| n.w.len() == hidden && n.b.len() == hidden;
+        if !rows(tok.len()) || !rows(pos.len()) || !norm(&final_ln) {
+            bail!("CLIP config: hidden_size {hidden} is not the embeddings' width");
+        }
+        for (i, l) in layers.iter().enumerate() {
+            for (n, d) in ["q", "k", "v"].iter().zip(&l.qkv).chain([(&"o", &l.o)]) {
+                d.expect(&format!("layer {i} {n}"), hidden, hidden)?;
+            }
+            l.fc1.expect(&format!("layer {i} fc1"), hidden, l.fc1.n_out)?;
+            l.fc2.expect(&format!("layer {i} fc2"), l.fc1.n_out, hidden)?;
+            if !norm(&l.ln1) || !norm(&l.ln2) {
+                bail!("CLIP layer {i}: norms of another width than {hidden}");
+            }
+        }
+        projection.expect("text_projection", hidden, projection.n_out)?;
         Ok(Self {
-            tok: ld.f32(&format!("{p}embeddings.token_embedding.weight"))?,
-            pos: ld.f32(&format!("{p}embeddings.position_embedding.weight"))?,
+            tok,
+            pos,
             layers,
-            final_ln: Norm::load(&ld, &format!("{p}final_layer_norm"))?,
+            final_ln,
             projection_dim: projection.n_out,
             projection,
             quick_gelu,

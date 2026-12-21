@@ -245,6 +245,7 @@ const SIZE_BOUNDS: &[(&[&str], u64, bool)] = &[
             "d_rel",
             "rel_extent",
             "per_layer_embedding_dim",
+            "hidden_size_per_layer_input",
         ],
         1 << 20,
         false,
@@ -298,11 +299,69 @@ const SIZE_BOUNDS: &[(&[&str], u64, bool)] = &[
         false,
     ),
     (
-        &["vocab_size", "n_vocab", "engram_vocab_size", "unpadded_vocab_size"],
+        &[
+            "vocab_size",
+            "n_vocab",
+            "engram_vocab_size",
+            "unpadded_vocab_size",
+            "vocab_size_per_layer_input",
+        ],
         1 << 24,
         false,
     ),
     (&["unpadded_vocab_size"], 0, true),
+    // Image, video and audio models (diffusers' transformers, UNets and VAEs, CLIP, T5, Whisper,
+    // codecs): widths, and counts of layers, blocks and heads (in an array too, one per block).
+    (
+        &[
+            "in_channels",
+            "out_channels",
+            "latent_channels",
+            "attention_head_dim",
+            "joint_attention_dim",
+            "pooled_projection_dim",
+            "caption_projection_dim",
+            "cross_attention_dim",
+            "block_out_channels",
+            "norm_num_groups",
+            "encoder_ffn_dim",
+            "decoder_ffn_dim",
+            "num_mel_bins",
+            "d_kv",
+            "text_embed_dim",
+            "z_dim",
+            "base_dim",
+        ],
+        1 << 20,
+        false,
+    ),
+    (
+        &[
+            "num_single_layers",
+            "layers_per_block",
+            "encoder_layers",
+            "decoder_layers",
+            "encoder_attention_heads",
+            "decoder_attention_heads",
+            "num_res_blocks",
+            "transformer_layers_per_block",
+            "pos_embed_max_size",
+            "connector_num_layers",
+        ],
+        1 << 16,
+        false,
+    ),
+    (
+        &[
+            "attention_head_dim",
+            "norm_num_groups",
+            "encoder_attention_heads",
+            "decoder_attention_heads",
+            "d_model",
+        ],
+        0,
+        true,
+    ),
     (&["sliding_window", "sliding_window_size"], 1 << 32, false),
     // Passes over the same layers for each token.
     (&["loop_num_passes"], 256, false),
@@ -324,7 +383,10 @@ pub fn check_sizes(v: &serde_json::Value) -> Result<()> {
                     {
                         bail!("config: implausible {k} {f}");
                     }
-                    if let Some(n) = x.as_u64() {
+                    // (A number, or one per block or layer.)
+                    let one = std::slice::from_ref(x);
+                    let all = x.as_array().map_or(one, Vec::as_slice);
+                    for n in all.iter().filter_map(|x| x.as_u64()) {
                         for (keys, max, nonzero) in SIZE_BOUNDS {
                             // (0 refused in a model's own config and its sub-configs only.)
                             let zero = *nonzero && n == 0 && depth <= 1;
@@ -344,6 +406,56 @@ pub fn check_sizes(v: &serde_json::Value) -> Result<()> {
         Ok(())
     }
     walk(v, 0)
+}
+
+/// A JSON configuration (a file's bytes, or the text a weight file's metadata holds) with its
+/// sizes checked ([`check_sizes`]): what the image, video and audio families read theirs with.
+pub fn parse_config(bytes: &[u8]) -> Result<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(bytes)?;
+    check_sizes(&v)?;
+    check_magnitudes(&v)?;
+    Ok(v)
+}
+
+/// The largest number an image, video or audio model's configuration gives (a width, a count, a
+/// kernel, a rate, a token id, a pixel count), but for RoPE bases, seeds and context lengths:
+/// the families multiply and add these as they size their tables, and a damaged one must be an
+/// error, not an overflow. (The product of two stays within 64 bits.) No released configuration
+/// comes near: the largest are video processors' 1.5 x 2^24 pixels.
+pub const MAX_MEDIA_NUMBER: f64 = (1u64 << 31) as f64;
+
+/// The keys whose values may be larger than [`MAX_MEDIA_NUMBER`] (by substring): RoPE bases,
+/// seeds and context lengths.
+const LARGE_KEYS: [&str; 5] = ["theta", "base", "seed", "max_position", "max_length"];
+
+/// Refuses a number past [`MAX_MEDIA_NUMBER`] (either sign) anywhere in `v`, but under the keys
+/// of [`LARGE_KEYS`].
+fn check_magnitudes(v: &serde_json::Value) -> Result<()> {
+    fn walk(v: &serde_json::Value, key: &str, depth: usize) -> Result<()> {
+        match v {
+            serde_json::Value::Number(n) => {
+                let x = n.as_f64().unwrap_or(f64::INFINITY);
+                if (x.is_nan() || x.abs() > MAX_MEDIA_NUMBER) && !LARGE_KEYS.iter().any(|k| key.contains(k)) {
+                    bail!("config: implausible {key} {n}");
+                }
+            }
+            serde_json::Value::Object(m) if depth < 16 => m.iter().try_for_each(|(k, x)| walk(x, k, depth + 1))?,
+            serde_json::Value::Array(a) if depth < 16 => a.iter().try_for_each(|x| walk(x, key, depth + 1))?,
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(v, "", 0)
+}
+
+/// [`parse_config`] of the file at `path` (named in the errors).
+pub fn read_config(path: &Path) -> Result<serde_json::Value> {
+    parse_config(&crate::fsx::read(path)?).with_context(|| path.display().to_string())
+}
+
+/// [`read_config`] into a typed configuration.
+pub fn read_config_as<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    serde_json::from_value(read_config(path)?).with_context(|| path.display().to_string())
 }
 
 impl TextConfig {
@@ -403,6 +515,17 @@ impl TextConfig {
             cfg.sliding_window = cfg.sliding_window / 2 + 1;
         }
         cfg.finalize()?;
+        // Each layer that shares another's K/V has one of its kind before the shared ones.
+        if cfg.num_kv_shared_layers > 0 {
+            let n = cfg.num_hidden_layers;
+            let first = n.checked_sub(cfg.num_kv_shared_layers).filter(|&f| f > 0).unwrap_or(0);
+            if first == 0 || (first..n).any(|l| !(0..first).any(|s| cfg.is_sliding(s) == cfg.is_sliding(l))) {
+                bail!(
+                    "config: {} of {n} layers share K/V with none of their kind",
+                    cfg.num_kv_shared_layers
+                );
+            }
+        }
         Ok(cfg)
     }
 

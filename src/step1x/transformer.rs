@@ -49,7 +49,7 @@ impl Config {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let c: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let c: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         Self::from_json(&c)
     }
 

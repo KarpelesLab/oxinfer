@@ -127,7 +127,11 @@ fn res_blocks(f: &ModelFiles, p: &str, n: usize) -> Result<Vec<Res>> {
 
 impl LatentUpsampler {
     pub fn load(f: &ModelFiles) -> Result<Self> {
-        let c: serde_json::Value = serde_json::from_str(f.metadata("config").context("LTX latent upsampler: no `config` metadata")?)?;
+        let c: serde_json::Value = crate::config::parse_config(
+            f.metadata("config")
+                .context("LTX latent upsampler: no `config` metadata")?
+                .as_bytes(),
+        )?;
         let flag = |k: &str| c.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         let n = c.get("num_blocks_per_stage").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
         if c.get("dims").and_then(|v| v.as_u64()).unwrap_or(3) != 3 {

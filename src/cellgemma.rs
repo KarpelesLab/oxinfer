@@ -127,8 +127,7 @@ impl ExpressionDecoder {
     pub fn load(dir: &Path) -> Result<Self> {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let cfg: DecoderConfig =
-            serde_json::from_slice(&std::fs::read(dir.join("config.json")).with_context(|| format!("{}/config.json", dir.display()))?)
-                .with_context(|| format!("{}/config.json", dir.display()))?;
+            crate::config::read_config_as(&dir.join("config.json")).with_context(|| format!("{}/config.json", dir.display()))?;
         let mean: HashMap<String, f64> = serde_json::from_slice(
             &std::fs::read(dir.join("mean_delta_global.json")).with_context(|| format!("{}/mean_delta_global.json", dir.display()))?,
         )

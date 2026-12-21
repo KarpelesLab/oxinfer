@@ -1283,37 +1283,18 @@ fn load_model(dir: &Path, image: bool) -> Result<bool, String> {
     o.set("device", "cpu").unwrap();
     o.set("prompt_cache", "off").unwrap();
     o.set("draft", "none").unwrap();
-    let start = Instant::now();
-    let (r, peak) = measured(|| {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Ok(mut e) = oxinfer::engine::Engine::load(dir.to_str().unwrap(), &o) else {
-                return false;
-            };
-            e.config_mut().max_tokens = 2;
-            if image {
-                let mut a = oxinfer::engine::Attachments::default();
-                a.images.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jpeg_420.jpg"));
-                let _ = e.send_with_media("ab", &a, &mut |_| oxinfer::engine::Flow::Continue);
-            } else {
-                let _ = e.complete("ab", &mut |_| oxinfer::engine::Flow::Continue);
-            }
-            true
-        }));
-        r.map_err(|p| {
-            p.downcast_ref::<String>()
-                .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default()
-        })
-    });
-    let took = start.elapsed();
-    match r {
-        None => Err("panicked".into()),
-        Some(Err(msg)) => Err(format!("panicked: {msg}")),
-        Some(Ok(_)) if peak > 512 << 20 => Err(format!("allocated {peak} bytes")),
-        Some(Ok(_)) if took > Duration::from_secs(20) => Err(format!("took {took:?}")),
-        Some(Ok(ok)) => Ok(ok),
-    }
+    guarded(|| {
+        let mut e = oxinfer::engine::Engine::load(dir.to_str().unwrap(), &o)?;
+        e.config_mut().max_tokens = 2;
+        if image {
+            let mut a = oxinfer::engine::Attachments::default();
+            a.images.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jpeg_420.jpg"));
+            let _ = e.send_with_media("ab", &a, &mut |_| oxinfer::engine::Flow::Continue);
+        } else {
+            let _ = e.complete("ab", &mut |_| oxinfer::engine::Flow::Continue);
+        }
+        Ok(())
+    })
 }
 
 /// The JSON pointers of the numbers of `v` (`arrays`: of its arrays and objects).
@@ -1440,7 +1421,7 @@ fn sweep_model_configs() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
         if std::env::var("SWEEP_VERBOSE").is_ok() {
-            eprintln!("  panic at {:?}", info.location());
+            eprintln!("  panic at {info}");
         }
     }));
     let mut from = std::env::var("SWEEP_FROM").ok();
@@ -1460,68 +1441,560 @@ fn sweep_model_configs() {
             Ok(true) => {}
             r => panic!("{name}: the fixture does not load: {r:?}"),
         }
-        let (mut ptrs, mut containers) = (Vec::new(), Vec::new());
-        numbers(&base, String::new(), &mut ptrs, &mut containers);
-        let values = [
-            json!(0),
-            json!(1),
-            json!(3),
-            json!(1u64 << 20),
-            json!(1u64 << 32),
-            json!(u64::MAX),
-            json!(-1),
-            json!(1e300),
-        ];
-        // Each number set to each value, each container emptied, each key removed.
-        let cases = ptrs
-            .iter()
-            .flat_map(|p| values.iter().map(move |v| (p.clone(), Some(v.clone()))))
-            .chain(containers.iter().map(|p| (p.clone(), None)))
-            .chain(
-                ptrs.iter()
-                    .chain(&containers)
-                    .map(|p| (p.clone(), Some(Value::String("<removed>".into())))),
-            );
-        for (p, v) in cases {
-            {
-                let mut c = base.clone();
-                match &v {
-                    Some(Value::String(_)) => {
-                        let (parent, key) = p.rsplit_once('/').unwrap();
-                        let parent = if parent.is_empty() { Some(&mut c) } else { c.pointer_mut(parent) };
-                        match parent.unwrap() {
-                            Value::Object(m) => drop(m.remove(&key.replace("~1", "/").replace("~0", "~"))),
-                            Value::Array(a) => drop(a.remove(key.parse::<usize>().unwrap())),
-                            _ => unreachable!(),
-                        }
-                    }
-                    Some(v) => *c.pointer_mut(&p).unwrap() = v.clone(),
-                    None => match c.pointer_mut(&p).unwrap() {
-                        Value::Array(a) => a.clear(),
-                        Value::Object(m) => m.clear(),
-                        _ => unreachable!(),
-                    },
-                }
-                let v = v.map_or("emptied".to_string(), |v| v.to_string());
-                std::fs::write(&file, serde_json::to_vec(&c).unwrap()).unwrap();
-                runs += 1;
-                if std::env::var("SWEEP_VERBOSE").is_ok() {
-                    eprintln!("case {name} {p} = {v}");
-                }
-                *CASE.lock().unwrap() = Some((Instant::now(), format!("{name} {p} = {v}")));
-                let r = load_model(&dir, image);
-                *CASE.lock().unwrap() = None;
-                if let Err(e) = r {
-                    let line = format!("{name} {p} = {v}: {e}");
-                    eprintln!("FOUND {line}");
-                    failures.push(line);
-                }
+        for (p, v) in config_cases(&base) {
+            let c = apply_case(&base, &p, &v);
+            let v = v.map_or("emptied".to_string(), |v| v.to_string());
+            std::fs::write(&file, serde_json::to_vec(&c).unwrap()).unwrap();
+            runs += 1;
+            if std::env::var("SWEEP_VERBOSE").is_ok() {
+                eprintln!("case {name} {p} = {v}");
+            }
+            *CASE.lock().unwrap() = Some((Instant::now(), format!("{name} {p} = {v}")));
+            let r = load_model(&dir, image);
+            *CASE.lock().unwrap() = None;
+            if let Err(e) = r {
+                let line = format!("{name} {p} = {v}: {e}");
+                eprintln!("FOUND {line}");
+                failures.push(line);
             }
         }
         std::fs::write(&file, serde_json::to_vec(&base).unwrap()).unwrap();
     }
     std::panic::set_hook(prev);
     eprintln!("{runs} loads in {:?}, {} failures", start.elapsed(), failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image, video and audio model folders: their JSON files against their weights
+
+/// Runs `f` (a load and a short run) under `catch_unwind` with this thread's allocations
+/// counted: Ok(true) it loaded and ran, Ok(false) it was refused (an error), Err a panic, an
+/// allocation past 512 MB or a run past 20 s.
+fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> Result<bool, String> {
+    let start = Instant::now();
+    let (r, peak) = measured(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f().is_ok())).map_err(|p| {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })
+    });
+    let took = start.elapsed();
+    match r {
+        None => Err("panicked".into()),
+        Some(Err(msg)) => Err(format!("panicked: {msg}")),
+        Some(Ok(_)) if peak > 512 << 20 => Err(format!("allocated {peak} bytes")),
+        Some(Ok(_)) if took > Duration::from_secs(20) => Err(format!("took {took:?}")),
+        Some(Ok(ok)) => Ok(ok),
+    }
+}
+
+type MediaRun = Box<dyn Fn(&Path) -> anyhow::Result<()>>;
+
+fn gray(w: usize, h: usize) -> oxinfer::sd::Image {
+    oxinfer::sd::Image {
+        width: w,
+        height: h,
+        rgb: (0..w * h * 3).map(|i| (i * 37 % 251) as u8).collect(),
+    }
+}
+
+fn tone(n: usize, rate: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / rate).sin())
+        .collect()
+}
+
+/// The tiny folders of the image, video and audio families (written by their `tiny` modules),
+/// each with a load and a short run on the CPU.
+fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
+    use oxinfer::platform::DevicePref;
+    let root = scratch("loader-media");
+    let mut out: Vec<(&'static str, PathBuf, MediaRun)> = Vec::new();
+    let mut add = |name: &'static str, write: &dyn Fn(&Path), run: MediaRun| {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        write(&d);
+        out.push((name, d, run));
+    };
+    add(
+        "sd3",
+        &|d| oxinfer::sd3::tiny::write_tiny_release(d).unwrap(),
+        Box::new(|d| {
+            let mut o = oxinfer::sd3::LoadOptions::default();
+            o.device = DevicePref::Cpu;
+            let p = oxinfer::sd3::Pipeline::load(d.to_str().unwrap(), &o)?;
+            let mut g = oxinfer::sd3::Options::default();
+            g.width = Some(64);
+            g.height = Some(64);
+            g.steps = Some(2);
+            p.generate("a cat", &g, &mut |_, _| true)?;
+            Ok(())
+        }),
+    );
+    for (name, distilled) in [("flux2", true), ("flux2-base", false)] {
+        add(
+            name,
+            &|d| oxinfer::flux2::tiny::write_tiny_release(d, distilled).unwrap(),
+            Box::new(|d| {
+                let mut o = oxinfer::flux2::Options::default();
+                o.device = DevicePref::Cpu;
+                let mut p = oxinfer::flux2::Pipeline::load(d.to_str().unwrap(), o)?;
+                let mut prm = p.params("a cat");
+                (prm.steps, prm.width, prm.height) = (2, 64, 48);
+                p.generate(&prm, &mut |_, _| true)?;
+                Ok(())
+            }),
+        );
+    }
+    add(
+        "kandinsky-sr",
+        &|d| oxinfer::kandinsky_sr::tiny::write_tiny_release(d, true).unwrap(),
+        Box::new(|d| {
+            let mut o = oxinfer::kandinsky_sr::Options::default();
+            o.device = DevicePref::Cpu;
+            let mut p = oxinfer::kandinsky_sr::Pipeline::load(d.to_str().unwrap(), o)?;
+            let img = gray(24, 16);
+            let img = oxinfer::video::RgbImage {
+                width: img.width,
+                height: img.height,
+                data: img.rgb,
+            };
+            let prm = p.params();
+            p.upscale(&img, &prm, &mut |_, _| true)?;
+            Ok(())
+        }),
+    );
+    add(
+        "ltx",
+        &|d| oxinfer::ltx::tiny::write_tiny_release(d).unwrap(),
+        Box::new(|d| {
+            let p = oxinfer::ltx::Pipeline::load(oxinfer::ltx::Paths::resolve(d)?)?;
+            let mut prm = oxinfer::ltx::Params::new("a cat");
+            (prm.width, prm.height, prm.frames, prm.two_stage) = (64, 32, Some(9), false);
+            p.generate(&prm, &mut |_: &str, _, _| {})?;
+            Ok(())
+        }),
+    );
+    add(
+        "h3-image",
+        &|d| oxinfer::minimax_h3::tiny::write_tiny_image_release(d).unwrap(),
+        Box::new(|d| {
+            let mut p = oxinfer::minimax_h3::Pipeline::load(d, &d.join("text_encoder"))?;
+            (p.dit.gpu, p.vae.gpu) = (false, false);
+            let mut prm = oxinfer::minimax_h3::Params::new("a cat");
+            prm.width = 64;
+            prm.height = 64;
+            prm.min_area = 64 * 64;
+            p.generate(&prm, &mut |_, _| {})?;
+            Ok(())
+        }),
+    );
+    add(
+        "h3-video",
+        &|d| oxinfer::minimax_h3::tiny::write_tiny_video_release(d).unwrap(),
+        Box::new(|d| {
+            use oxinfer::minimax_h3::video::{Sources, VideoParams, VideoPipeline};
+            let mut src = Sources::default();
+            src.dir = Some(d.to_path_buf());
+            src.text_encoder = d.join("text_encoder");
+            let p = VideoPipeline::load_from(&src)?;
+            let mut prm = VideoParams::new("a cat");
+            prm.size = Some((64, 64));
+            prm.frames = 9;
+            prm.steps = 2;
+            p.generate(&prm, None, &mut |_, _| {})?;
+            Ok(())
+        }),
+    );
+    add(
+        "longcat-avatar",
+        &|d| drop(oxinfer::longcat_avatar::tiny::write_tiny_release(d).unwrap()),
+        Box::new(|d| {
+            use oxinfer::longcat_avatar::{AvatarParams, AvatarPipeline, Sources};
+            let (avatar, base) = (d.join("LongCat-Video-Avatar-1.6"), d.join("LongCat-Video"));
+            let p = AvatarPipeline::load(&Sources::new(avatar, base, false, oxinfer::model::Quant::Bf16))?;
+            let mut prm = AvatarParams::default();
+            prm.prompt = "a person speaking".into();
+            prm.speech = vec![tone(16000, 16000.0)];
+            prm.size = Some((64, 48));
+            prm.frames = 9;
+            (prm.distill, prm.steps) = (false, 2);
+            p.generate(&prm, &mut |_| {})?;
+            Ok(())
+        }),
+    );
+    add(
+        "cohere-asr",
+        &|d| oxinfer::cohere_asr::tiny::write(d).unwrap(),
+        Box::new(|d| {
+            let mut o = oxinfer::whisper::TranscriberOptions::default();
+            o.device = DevicePref::Cpu;
+            let t = oxinfer::whisper::Transcriber::load_dir(d, &o)?;
+            let mut o = oxinfer::whisper::TranscribeOptions::default();
+            o.max_new_tokens = Some(2);
+            t.transcribe(&tone(16000, 16000.0), &o)?;
+            Ok(())
+        }),
+    );
+    add(
+        "cellgemma",
+        &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
+        Box::new(|d| {
+            let mut o = oxinfer::engine::EngineOptions::default();
+            o.set("device", "cpu")?;
+            o.set("prompt_cache", "off")?;
+            let mut e = oxinfer::engine::Engine::load(d.to_str().unwrap(), &o)?;
+            let mut req = oxinfer::cellgemma::PerturbationRequest::new("tiny", "Gene knockdown: {kg:MYC}");
+            req.max_tokens = 2;
+            e.perturb(&req, &mut |_| oxinfer::engine::Flow::Continue)?;
+            Ok(())
+        }),
+    );
+    out
+}
+
+/// The JSON files of a model folder that hold its configuration (not its tokenizer's
+/// vocabulary or a shard index), recursively.
+fn config_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            if p.is_dir() {
+                stack.push(p);
+            } else if name.ends_with(".json")
+                && !name.starts_with("tokenizer")
+                && !name.ends_with(".index.json")
+                && !["vocab.json", "special_tokens_map.json", "added_tokens.json"].contains(&name.as_str())
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The cases of a config: each number set to each edge value, each container emptied, each key
+/// removed (`None`: emptied; a string: removed).
+fn config_cases(base: &Value) -> Vec<(String, Option<Value>)> {
+    let (mut ptrs, mut containers) = (Vec::new(), Vec::new());
+    numbers(base, String::new(), &mut ptrs, &mut containers);
+    let values = [
+        json!(0),
+        json!(1),
+        json!(3),
+        json!(1u64 << 20),
+        json!(1u64 << 32),
+        json!(u64::MAX),
+        json!(-1),
+        json!(1e300),
+    ];
+    ptrs.iter()
+        .flat_map(|p| values.iter().map(move |v| (p.clone(), Some(v.clone()))))
+        .chain(containers.iter().map(|p| (p.clone(), None)))
+        .chain(
+            ptrs.iter()
+                .chain(&containers)
+                .map(|p| (p.clone(), Some(Value::String("<removed>".into())))),
+        )
+        .collect()
+}
+
+/// `base` with the case applied.
+fn apply_case(base: &Value, p: &str, v: &Option<Value>) -> Value {
+    let mut c = base.clone();
+    match v {
+        Some(Value::String(_)) => {
+            let (parent, key) = p.rsplit_once('/').unwrap();
+            let parent = if parent.is_empty() { Some(&mut c) } else { c.pointer_mut(parent) };
+            match parent.unwrap() {
+                Value::Object(m) => drop(m.remove(&key.replace("~1", "/").replace("~0", "~"))),
+                Value::Array(a) => drop(a.remove(key.parse::<usize>().unwrap())),
+                _ => unreachable!(),
+            }
+        }
+        Some(v) => *c.pointer_mut(p).unwrap() = v.clone(),
+        None => match c.pointer_mut(p).unwrap() {
+            Value::Array(a) => a.clear(),
+            Value::Object(m) => m.clear(),
+            _ => unreachable!(),
+        },
+    }
+    c
+}
+
+/// A configuration of a model folder: a JSON file, or a JSON object a safetensors file's
+/// metadata holds under a key (LTX-2.5's parts carry theirs so).
+struct ConfigDoc(PathBuf, Option<String>);
+
+impl ConfigDoc {
+    fn name(&self, dir: &Path) -> String {
+        let rel = self.0.strip_prefix(dir).unwrap().display().to_string();
+        self.1.as_ref().map_or(rel.clone(), |k| format!("{rel}[{k}]"))
+    }
+
+    fn header(b: &[u8]) -> (Value, usize) {
+        let n = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
+        (serde_json::from_slice(&b[8..8 + n]).unwrap(), 8 + n)
+    }
+
+    fn read(&self) -> Option<Value> {
+        let b = std::fs::read(&self.0).unwrap();
+        match &self.1 {
+            None => serde_json::from_slice(&b).ok(),
+            Some(k) => serde_json::from_str(Self::header(&b).0["__metadata__"][k].as_str()?).ok(),
+        }
+    }
+
+    /// Writes `v` in place of the configuration, the rest as in `raw` (the file's bytes).
+    fn write(&self, raw: &[u8], v: &Value) {
+        let out = match &self.1 {
+            None => serde_json::to_vec(v).unwrap(),
+            Some(k) => {
+                let (mut h, end) = Self::header(raw);
+                h["__metadata__"][k] = v.to_string().into();
+                let h = serde_json::to_vec(&h).unwrap();
+                let mut out = (h.len() as u64).to_le_bytes().to_vec();
+                out.extend(h);
+                out.extend(&raw[end..]);
+                out
+            }
+        };
+        std::fs::write(&self.0, out).unwrap();
+    }
+}
+
+/// The configurations of a model folder: its JSON files ([`config_files`]) and the JSON
+/// objects in its safetensors files' metadata.
+fn config_docs(dir: &Path) -> Vec<ConfigDoc> {
+    let mut out: Vec<ConfigDoc> = config_files(dir).into_iter().map(|f| ConfigDoc(f, None)).collect();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "safetensors") {
+                let b = std::fs::read(&p).unwrap();
+                let Some(meta) = ConfigDoc::header(&b).0.get("__metadata__").cloned() else {
+                    continue;
+                };
+                for (k, v) in meta.as_object().into_iter().flatten() {
+                    if v.as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .is_some_and(|j| j.is_object())
+                    {
+                        out.push(ConfigDoc(p.clone(), Some(k.clone())));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Released models' configurations pass the size checks ([`oxinfer::config::parse_config`]):
+/// every configuration file (`*config*.json`, `params.json`, `model_index.json`; not a
+/// tokenizer's) under `LOADER_CONFIGS` (a folder of downloaded configurations, e.g. a hub cache).
+#[test]
+#[ignore = "needs LOADER_CONFIGS=<a folder of released models' configurations>"]
+fn released_configs_pass_the_size_checks() {
+    let root = PathBuf::from(std::env::var("LOADER_CONFIGS").expect("LOADER_CONFIGS"));
+    let (mut n, mut bad) = (0, Vec::new());
+    for f in config_files(&root) {
+        let name = f.file_name().unwrap().to_string_lossy();
+        if !(name.contains("config") || name == "params.json" || name == "model_index.json") {
+            continue;
+        }
+        let b = std::fs::read(&f).unwrap();
+        if serde_json::from_slice::<Value>(&b).is_err() {
+            continue;
+        }
+        n += 1;
+        // (What the image, video and audio families read theirs with: the sizes and the
+        // magnitudes.)
+        if let Err(e) = oxinfer::config::parse_config(&b) {
+            bad.push(format!("{}: {e}", f.display()));
+        }
+    }
+    eprintln!("{n} configurations, {} refused", bad.len());
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Values in the configurations of an image, video or audio family that crashed, hung or
+/// over-allocated at load (or in a short run) before the checks (found by
+/// `sweep_media_configs`): each must be an error now. (A configuration in a safetensors file's
+/// metadata is named `file[key]`.)
+#[test]
+fn media_configs_with_bad_sizes_are_errors() {
+    const AUDIO_VAE: &str = "vae/ltx-2.5-audio-vae-bf16.safetensors[config]";
+    const GEMMA: &str = "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors[gemma_config]";
+    const AVATAR: &str = "LongCat-Video-Avatar-1.6/base_model/config.json";
+    let cases: &[(&str, &str, &str, Value)] = &[
+        ("sd3", "text_encoder/config.json", "/num_attention_heads", json!(3)),
+        ("sd3", "text_encoder/config.json", "/hidden_size", json!(3)),
+        ("sd3", "text_encoder/config.json", "/num_hidden_layers", json!(1u64 << 20)),
+        ("sd3", "text_encoder_2/config.json", "/hidden_size", json!(1)),
+        ("sd3", "text_encoder_3/config.json", "/d_kv", json!(1)),
+        ("sd3", "text_encoder_3/config.json", "/num_heads", json!(3)),
+        ("sd3", "text_encoder_3/config.json", "/pad_token_id", json!(1u64 << 20)),
+        ("sd3", "transformer/config.json", "/pos_embed_max_size", json!(u64::MAX)),
+        ("flux2", "transformer/config.json", "/timestep_guidance_channels", json!(3)),
+        ("flux2", "transformer/config.json", "/axes_dims_rope/0", json!(u64::MAX)),
+        ("kandinsky-sr", "transformer/config.json", "/num_visual_blocks", json!(0)),
+        ("kandinsky-sr", "transformer/config.json", "/in_visual_dim", json!(u64::MAX)),
+        ("h3-image", "transformer/config.json", "/patch_size/1", json!(0)),
+        ("h3-image", "transformer/config.json", "/rope_freq_dim", json!(1u64 << 32)),
+        ("h3-image", "vae/config.json", "/decoder_rope_dim_ratio", json!(3)),
+        ("h3-image", "vae/config.json", "/decoder_num_layers", json!(1u64 << 20)),
+        ("h3-image", "vae/config.json", "/vae_tile_size", json!(1)),
+        ("h3-video", "scheduler/scheduler_config.json", "/shift", json!(0)),
+        ("h3-video", "vae/config.json", "/clip_length", json!(1)),
+        ("h3-video", "vae/config.json", "/clip_length", json!(3)),
+        ("longcat-avatar", AVATAR, "/out_channels", json!(3)),
+        ("longcat-avatar", AVATAR, "/depth", json!(1u64 << 20)),
+        ("longcat-avatar", AVATAR, "/model_max_length", json!(0)),
+        ("longcat-avatar", AVATAR, "/caption_channels", json!(0)),
+        ("longcat-avatar", AVATAR, "/audio_window", json!(0)),
+        ("longcat-avatar", AVATAR, "/context_tokens", json!(3)),
+        ("longcat-avatar", "LongCat-Video/vae/config.json", "/dim_mult/0", json!(u64::MAX)),
+        ("cohere-asr", "generation_config.json", "/decoder_start_token_id", json!(1u64 << 20)),
+        (
+            "cohere-asr",
+            "processor_config.json",
+            "/feature_extractor/max_audio_clip_s",
+            json!(0),
+        ),
+        ("cellgemma", "config.json", "/vocab_size_per_layer_input", json!(u64::MAX)),
+        ("ltx", AUDIO_VAE, "/audio_vae/model/params/ddconfig/z_channels", json!(0)),
+        ("ltx", AUDIO_VAE, "/audio_vae/model/params/ddconfig/mel_bins", json!(3)),
+        ("ltx", AUDIO_VAE, "/vocoder/vocoder/upsample_rates/1", json!(0)),
+        ("ltx", AUDIO_VAE, "/vocoder/bwe/hop_length", json!(1u64 << 20)),
+        ("ltx", AUDIO_VAE, "/vocoder/bwe/input_sampling_rate", json!(1)),
+        (
+            "ltx",
+            "vae/ltx-2.5-video-vae-conv-bf16.safetensors[config]",
+            "/vae/patch_size",
+            json!(0),
+        ),
+        ("ltx", GEMMA, "/text_config/num_kv_shared_layers", json!(3)),
+        ("ltx", GEMMA, "/text_config/bos_token_id", json!(1u64 << 20)),
+    ];
+    let dirs = media_dirs();
+    // (A case that hangs fails the test rather than holding it.)
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut current = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(120)) {
+                Ok(c) if c.is_empty() => return,
+                Ok(c) => current = c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("HANG on {current}");
+                    std::process::exit(3);
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let mut bad = Vec::new();
+    for (name, file, p, v) in cases {
+        let (_, dir, run) = dirs.iter().find(|m| m.0 == *name).unwrap();
+        let doc = match file.split_once('[') {
+            Some((f, k)) => ConfigDoc(dir.join(f), Some(k.trim_end_matches(']').to_string())),
+            None => ConfigDoc(dir.join(file), None),
+        };
+        let raw = std::fs::read(&doc.0).unwrap();
+        let base = doc.read().unwrap_or_else(|| panic!("{name} {file}"));
+        assert!(base.pointer(p).is_some(), "{name} {file} {p}");
+        doc.write(&raw, &apply_case(&base, p, &Some(v.clone())));
+        tx.send(format!("{name} {file} {p} = {v}")).unwrap();
+        let r = guarded(|| run(dir));
+        std::fs::write(&doc.0, &raw).unwrap();
+        if r != Ok(false) {
+            bad.push(format!("{name} {file} {p} = {v}: {r:?}"));
+        }
+    }
+    tx.send(String::new()).unwrap();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+#[ignore = "every number of the image, video and audio families' tiny JSON files set to edge values, the model loaded and run"]
+fn sweep_media_configs() {
+    let only = std::env::var("SWEEP_ONLY").ok();
+    static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some((t, c)) = CASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && t.elapsed() > Duration::from_secs(60)
+            {
+                eprintln!("HANG on {c}");
+                std::process::exit(3);
+            }
+        }
+    });
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var("SWEEP_VERBOSE").is_ok() {
+            eprintln!("  panic at {info}");
+        }
+    }));
+    let (mut failures, mut runs, mut loaded, start) = (Vec::new(), 0usize, 0usize, Instant::now());
+    for (name, dir, run) in media_dirs() {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|o| o == name)) {
+            continue;
+        }
+        let t = Instant::now();
+        match guarded(|| run(&dir)) {
+            Ok(true) => {}
+            r => {
+                let e = run(&dir).err().map(|e| format!("{e:#}"));
+                panic!("{name}: the fixture does not load: {r:?} {e:?}")
+            }
+        }
+        let docs = config_docs(&dir);
+        eprintln!(
+            "{name}: one run in {:?}; {:?}",
+            t.elapsed(),
+            docs.iter().map(|d| d.name(&dir)).collect::<Vec<_>>()
+        );
+        for doc in docs {
+            let rel = doc.name(&dir);
+            let raw = std::fs::read(&doc.0).unwrap();
+            let Some(base) = doc.read() else {
+                continue;
+            };
+            for (p, v) in config_cases(&base) {
+                doc.write(&raw, &apply_case(&base, &p, &v));
+                let v = v.map_or("emptied".to_string(), |v| v.to_string());
+                runs += 1;
+                let case = format!("{name} {rel} {p} = {v}");
+                if std::env::var("SWEEP_VERBOSE").is_ok() {
+                    eprintln!("case {case}");
+                }
+                *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
+                let r = guarded(|| run(&dir));
+                *CASE.lock().unwrap() = None;
+                loaded += usize::from(r == Ok(true));
+                if let Err(e) = r {
+                    eprintln!("FOUND {case}: {e}");
+                    failures.push(format!("{case}: {e}"));
+                }
+            }
+            std::fs::write(&doc.0, &raw).unwrap();
+        }
+    }
+    std::panic::set_hook(prev);
+    eprintln!("{runs} loads ({loaded} ran) in {:?}, {} failures", start.elapsed(), failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

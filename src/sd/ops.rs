@@ -304,6 +304,19 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// An error unless the layer maps `n_in` inputs to `n_out` outputs (the widths a config
+    /// gives, against the weights').
+    pub fn expect(&self, name: &str, n_in: usize, n_out: usize) -> Result<()> {
+        if (self.n_in, self.n_out) != (n_in, n_out) {
+            bail!(
+                "{name}: {} x {} weights where the config gives {n_out} x {n_in}",
+                self.n_out,
+                self.n_in
+            );
+        }
+        Ok(())
+    }
+
     /// `{prefix}.weight` (`[out, in]` or `[out, in, 1, 1]`) and `{prefix}.bias` if present.
     pub fn load(t: &Tensors, prefix: &str) -> Result<Self> {
         let wn = format!("{prefix}.weight");
@@ -1001,17 +1014,22 @@ pub struct LayerNorm {
 }
 
 impl LayerNorm {
+    /// The width it normalizes.
+    pub fn width(&self) -> usize {
+        self.w.len()
+    }
+
     /// Weight, bias and epsilon.
     pub(crate) fn params(&self) -> (&[f32], &[f32], f32) {
         (&self.w, &self.b, self.eps)
     }
 
     pub fn load(t: &Tensors, prefix: &str, eps: f32) -> Result<Self> {
-        Ok(Self {
-            w: t.f32(&format!("{prefix}.weight"))?,
-            b: t.f32(&format!("{prefix}.bias"))?,
-            eps,
-        })
+        let (w, b) = (t.f32(&format!("{prefix}.weight"))?, t.f32(&format!("{prefix}.bias"))?);
+        if w.len() != b.len() {
+            bail!("{prefix}: a weight of {} and a bias of {}", w.len(), b.len());
+        }
+        Ok(Self { w, b, eps })
     }
 
     pub fn forward(&self, x: &[f32], rows: usize) -> Vec<f32> {

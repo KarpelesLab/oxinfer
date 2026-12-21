@@ -359,9 +359,8 @@ impl Haru {
             #[cfg(not(feature = "hf"))]
             bail!("{model}: not a folder (built without the `hf` feature, so repo ids cannot be fetched)");
         };
-        let raw: RawConfig =
-            serde_json::from_slice(&crate::fsx::read(&dir.join("config.json")).with_context(|| format!("{}: config.json", dir.display()))?)
-                .with_context(|| format!("{}: config.json of a haru model", dir.display()))?;
+        let raw: RawConfig = crate::config::read_config_as(&dir.join("config.json"))
+            .with_context(|| format!("{}: config.json of a haru model", dir.display()))?;
         let lm_cfg: QwenConfig = serde_json::from_value(raw.lm.clone()).context("haru: the lm section of config.json")?;
         if raw.lm["model_type"] != "qwen3_5_text" {
             bail!(

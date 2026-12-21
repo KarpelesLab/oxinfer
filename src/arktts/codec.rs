@@ -402,6 +402,11 @@ pub(crate) struct Conv {
 }
 
 impl Conv {
+    /// Input channels.
+    pub(crate) fn c_in(&self) -> usize {
+        self.c_in
+    }
+
     fn load(f: &ModelFiles, p: &str, stride: usize, dilation: usize) -> Result<Self> {
         let (w, shape) = weight(f, p)?;
         let [co, ci, k] = shape[..] else {

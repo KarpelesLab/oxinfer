@@ -244,7 +244,7 @@ impl Pipeline {
         }
         let tdir = dir.join("transformer");
         let dit_files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&tdir, false)?));
-        let index: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("model_index.json"))?)?;
+        let index: serde_json::Value = crate::config::read_config(&dir.join("model_index.json"))?;
         let heads = index
             .get("_minimax_h3")
             .and_then(|m| m.get("pdd_fused_heads"))
@@ -255,7 +255,7 @@ impl Pipeline {
         let vdir = dir.join("vae");
         let vae_files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&vdir, false)?));
         let vae = VaeDecoder::load(VaeConfig::load(&vdir)?, vae_files)?;
-        let pdd: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("pdd_config.json"))?)?;
+        let pdd: serde_json::Value = crate::config::read_config(&dir.join("pdd_config.json"))?;
         let sigmas: Vec<f32> = pdd
             .get("sigmas")
             .and_then(|s| s.as_array())

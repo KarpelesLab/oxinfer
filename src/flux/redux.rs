@@ -83,8 +83,7 @@ impl Redux {
     /// Loads `dir/image_encoder` and `dir/image_embedder`.
     pub fn load(dir: &Path) -> Result<Self> {
         let enc_dir = dir.join("image_encoder");
-        let cfg: serde_json::Value =
-            serde_json::from_slice(&crate::fsx::read(&enc_dir.join("config.json")).context("image_encoder/config.json")?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&enc_dir.join("config.json")).context("image_encoder/config.json")?;
         // A whole SiglipModel's config nests the tower's.
         let cfg = if cfg["vision_config"].is_object() {
             &cfg["vision_config"]

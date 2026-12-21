@@ -59,6 +59,19 @@ impl Dense<'_> {
     }
 
     /// Bytes held by the weight (borrowed or owned).
+    /// An error unless the layer maps `n_in` inputs to `n_out` outputs (the widths a config
+    /// gives, against the weights').
+    pub fn expect(&self, name: &str, n_in: usize, n_out: usize) -> Result<()> {
+        if (self.n_in, self.n_out) != (n_in, n_out) {
+            anyhow::bail!(
+                "{name}: {} x {} weights where the config gives {n_out} x {n_in}",
+                self.n_out,
+                self.n_in
+            );
+        }
+        Ok(())
+    }
+
     pub fn bytes(&self) -> usize {
         self.w.bytes() + self.b.as_ref().map_or(0, |b| b.len() * 4)
     }

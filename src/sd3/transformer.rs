@@ -353,7 +353,7 @@ impl Sd3Transformer {
         let sai = layout == Layout::Sai;
         let ld = Loader { files: fs, quant };
         let cfg = if !gguf && crate::fsx::exists(&path.join("config.json")) {
-            Config::from_json(&serde_json::from_slice(&crate::fsx::read(&path.join("config.json"))?)?)?
+            Config::from_json(&crate::config::read_config(&path.join("config.json"))?)?
         } else {
             Self::infer_config(&ld, layout)?
         };

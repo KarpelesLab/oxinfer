@@ -64,7 +64,7 @@ pub struct WhisperConfig {
 
 impl WhisperConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let cfg: WhisperConfig = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?).context("parse Whisper config")?;
+        let cfg: WhisperConfig = crate::config::read_config_as(&dir.join("config.json")).context("parse Whisper config")?;
         if cfg.activation_function != "gelu" {
             bail!("activation_function {} is not supported (only gelu)", cfg.activation_function);
         }

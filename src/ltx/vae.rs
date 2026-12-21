@@ -343,7 +343,7 @@ pub struct VaeConfig {
 impl VaeConfig {
     pub fn from_files(f: &ModelFiles) -> Result<Self> {
         let s = f.metadata("config").context("LTX video VAE: no `config` metadata")?;
-        let c: serde_json::Value = serde_json::from_str(s)?;
+        let c: serde_json::Value = crate::config::parse_config(s.as_bytes())?;
         let v = c.get("vae").unwrap_or(&c);
         if v.get("timestep_conditioning").and_then(|x| x.as_bool()) == Some(true) {
             bail!("LTX video VAE: timestep-conditioned decoders are not supported");
@@ -377,9 +377,14 @@ impl VaeConfig {
                 })
                 .collect()
         };
+        let patch = v.get("patch_size").and_then(|x| x.as_u64()).unwrap_or(4) as usize;
+        // (A pixel patch is the square of this, times three channels, in the weights' rows.)
+        if !(1..=64).contains(&patch) {
+            bail!("LTX video VAE: patch_size {patch}");
+        }
         Ok(Self {
             latent_channels: v.get("latent_channels").and_then(|x| x.as_u64()).unwrap_or(128) as usize,
-            patch: v.get("patch_size").and_then(|x| x.as_u64()).unwrap_or(4) as usize,
+            patch,
             causal_decoder: v.get("causal_decoder").and_then(|x| x.as_bool()).unwrap_or(false),
             encoder_blocks: blocks("encoder_blocks")?,
             decoder_blocks: blocks("decoder_blocks")?,

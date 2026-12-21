@@ -60,7 +60,7 @@ pub struct Schedule {
 
 impl Schedule {
     pub fn load(path: &Path) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(path)?)?;
+        let cfg: serde_json::Value = crate::config::read_config(path)?;
         let n = cfg["num_train_timesteps"].as_u64().unwrap_or(1000) as usize;
         let (b0, b1) = (
             cfg["beta_start"].as_f64().unwrap_or(0.00085),

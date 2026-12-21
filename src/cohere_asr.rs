@@ -177,11 +177,11 @@ fn check_act(v: &Value, k: &str, want: &str) -> Result<()> {
 impl CohereConfig {
     /// Reads `config.json`, `processor_config.json` and `generation_config.json` of `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
-        let raw: Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let raw: Value = crate::config::read_config(&dir.join("config.json"))?;
         let read_opt = |name: &str| -> Result<Value> {
             let p = dir.join(name);
             if p.exists() {
-                Ok(serde_json::from_slice(&crate::fsx::read(&p)?).with_context(|| name.to_string())?)
+                Ok(crate::config::read_config_as(&p).with_context(|| name.to_string())?)
             } else {
                 Ok(Value::Null)
             }
@@ -305,8 +305,18 @@ impl CohereConfig {
                 encoder.num_mel_bins
             );
         }
-        if features.win_length > features.n_fft || features.hop_length == 0 || features.sampling_rate == 0 {
+        if features.win_length > features.n_fft
+            || features.n_fft > 1 << 16
+            || features.hop_length == 0
+            || features.sampling_rate == 0
+            || features.sampling_rate > 1 << 20
+        {
             bail!("processor_config.json: bad STFT settings");
+        }
+        // (Long audio is cut in chunks of the clip less the overlap.)
+        let (clip, overlap) = (features.max_audio_clip_s, features.overlap_chunk_second);
+        if !(clip.is_finite() && overlap.is_finite() && 0.0 <= overlap && overlap < clip && clip <= 3600.0) {
+            bail!("processor_config.json: clips of {clip} s overlapping by {overlap} s");
         }
         let slot = |name: &str| processor.get("prompt_slots").and_then(|s| s.get(name));
         let strings = |v: Option<&Value>| -> Vec<String> {
@@ -337,13 +347,20 @@ impl CohereConfig {
                 .or_else(|| raw.get(k).and_then(Value::as_u64))
                 .map_or(default, |x| x as u32)
         };
+        let (start, eos) = (id("decoder_start_token_id", 13764), id("eos_token_id", 3));
+        if start as usize >= decoder.vocab_size || eos as usize >= decoder.vocab_size {
+            bail!(
+                "decoder start / end token {start} / {eos} past the {} of the vocabulary",
+                decoder.vocab_size
+            );
+        }
         Ok(Self {
             encoder,
             decoder,
             alignment,
             features,
-            decoder_start_token_id: id("decoder_start_token_id", 13764),
-            eos_token_id: id("eos_token_id", 3),
+            decoder_start_token_id: start,
+            eos_token_id: eos,
             max_length: generation.get("max_length").and_then(Value::as_u64).map_or(512, |x| x as usize),
             languages,
             transcript_modes,

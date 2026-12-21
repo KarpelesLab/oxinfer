@@ -141,7 +141,7 @@ pub struct DitConfig {
 impl DitConfig {
     /// `config.json` of either layout (the release's `MiniMaxH3DiTModel` keys or diffusers').
     pub fn load(dir: &Path) -> Result<Self> {
-        let c: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let c: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         let u = |keys: &[&str], d: Option<usize>| -> Result<usize> {
             keys.iter()
                 .find_map(|k| c.get(*k).and_then(|v| v.as_u64()))
@@ -158,7 +158,7 @@ impl DitConfig {
         if patch.len() != 3 {
             bail!("DiT patch_size must have 3 entries");
         }
-        Ok(Self {
+        let c = Self {
             hidden: u(&["hidden_size"], None)?,
             layers: u(&["num_layers"], None)?,
             refiner_layers: u(&["num_refiner_layers", "token_refiner_num_layers"], Some(2))?,
@@ -178,7 +178,18 @@ impl DitConfig {
             qk_eps: f(&["qk_norm_eps"], 1e-5) as f32,
             final_eps: f(&["final_norm_eps"], 1e-5) as f32,
             qkv_stacked: false,
-        })
+        };
+        c.check()?;
+        Ok(c)
+    }
+
+    /// The sizes the passes divide by and slice with: none 0.
+    fn check(&self) -> Result<()> {
+        let sizes = [self.hidden, self.heads, self.head_dim, self.ffn, self.in_channels, self.text_dim];
+        if sizes.contains(&0) || self.patch.contains(&0) {
+            bail!("DiT config: a size of 0 ({self:?})");
+        }
+        crate::config::check_layer_count(self.layers.saturating_add(self.refiner_layers))
     }
 
     /// The configuration of a ComfyUI single-file checkpoint, from its tensor shapes
@@ -198,6 +209,9 @@ impl DitConfig {
         let meta = comfy_meta(files);
         let eps = |k: &str| meta.get(k).and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
         let head_dim = dim("blocks.0.attn.q_norm.weight", 0)?;
+        if head_dim == 0 {
+            bail!("blocks.0.attn.q_norm.weight: empty");
+        }
         // The curve form has no time embedder: the AdaLN projections read `k` coordinates.
         let (freq_dim, time_hidden, time_dim) = if files.has("adaln_t_table") {
             (0, 0, dim("adaln_t_table", 1)?)
@@ -209,7 +223,7 @@ impl DitConfig {
             )
         };
         let patch = [1, 2, 2];
-        Ok(Self {
+        let c = Self {
             hidden: dim("video_patch_proj.weight", 0)?,
             layers: count("blocks."),
             refiner_layers: count("token_refiner.blocks."),
@@ -235,7 +249,9 @@ impl DitConfig {
             qk_eps: eps("qk_norm_eps"),
             final_eps: eps("final_norm_eps"),
             qkv_stacked: true,
-        })
+        };
+        c.check()?;
+        Ok(c)
     }
     pub fn inner(&self) -> usize {
         self.heads * self.head_dim
@@ -614,12 +630,12 @@ impl<'a> Dit<'a> {
             None
         };
         let rd = cfg.rope_freq_dim;
+        if rd.saturating_mul(6) > hd {
+            bail!("DiT heads of {hd} are too narrow for the 3-axis RoPE");
+        }
         let inv_freq: Vec<f32> = (0..rd)
             .map(|i| (1.0 / cfg.rope_theta.powf((2 * i) as f64 / (2 * rd) as f64)) as f32)
             .collect();
-        if 6 * rd > hd {
-            bail!("DiT heads of {hd} are too narrow for the 3-axis RoPE");
-        }
         // ComfyUI's files store the frequencies: they must be the ones computed here.
         if files.has("rope.inv_freq") {
             let stored = files.f32("rope.inv_freq")?;

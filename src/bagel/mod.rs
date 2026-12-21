@@ -430,9 +430,8 @@ impl Bagel {
             bail!("{}: not a BAGEL checkpoint", dir.display());
         }
         let read_json = |n: &str| -> Result<serde_json::Value> {
-            Ok(serde_json::from_slice(
-                &crate::fsx::read(&dir.join(n)).with_context(|| format!("{}: no {n}", dir.display()))?,
-            )?)
+            crate::config::parse_config(&crate::fsx::read(&dir.join(n)).with_context(|| format!("{}: no {n}", dir.display()))?)
+                .with_context(|| format!("{}: {n}", dir.display()))
         };
         let cfg = read_json("config.json").unwrap_or_default();
         let lcfg = match read_json("llm_config.json") {

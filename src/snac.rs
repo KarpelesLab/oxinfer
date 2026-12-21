@@ -79,7 +79,7 @@ pub struct SnacConfig {
 
 impl SnacConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let cfg: SnacConfig = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?).context("parse SNAC config")?;
+        let cfg: SnacConfig = crate::config::read_config_as(&dir.join("config.json")).context("parse SNAC config")?;
         if cfg.attn_window_size == Some(0) {
             bail!("SNAC config with attn_window_size 0");
         }

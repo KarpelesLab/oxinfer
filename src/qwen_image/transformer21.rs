@@ -92,7 +92,7 @@ pub fn is_transformer21(dir: &Path) -> bool {
 
 impl Config21 {
     pub fn load(dir: &Path) -> Result<Self> {
-        let c: Self = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?).context("transformer/config.json")?;
+        let c: Self = crate::config::read_config_as(&dir.join("config.json")).context("transformer/config.json")?;
         if c.patch_size != 1 {
             bail!("Qwen-Image-2.1 transformer: patch_size {} is not supported (1)", c.patch_size);
         }

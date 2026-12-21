@@ -58,7 +58,7 @@ pub struct Plan {
 
 impl FlowMatchEuler {
     pub fn load(path: &Path) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(path)?)?;
+        let cfg: serde_json::Value = crate::config::read_config(path)?;
         Self::from_json(&cfg)
     }
 

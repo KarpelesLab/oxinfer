@@ -104,7 +104,7 @@ pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
 fn shards_of(dir: &std::path::Path, folder: &str, index: &str) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
     let p = dir.join(folder).join(index);
-    let v: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&p)?).with_context(|| p.display().to_string())?;
+    let v: serde_json::Value = crate::config::read_config_as(&p).with_context(|| p.display().to_string())?;
     let mut names: Vec<String> = v["weight_map"]
         .as_object()
         .with_context(|| format!("{}: no weight_map", p.display()))?

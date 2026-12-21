@@ -103,8 +103,7 @@ pub fn release_partition(dir: &Path) -> Option<String> {
 /// `video_vae/source/config.json`, `AutoencoderKLLegacy`) in diffusers' keys
 /// (`AutoencoderKLMiniMaxH3`, as `scripts/convert_minimax_h3_to_diffusers.py` maps them).
 pub fn release_vae_json(video_vae: &Path) -> Result<serde_json::Value> {
-    let read =
-        |p: &Path| -> Result<serde_json::Value> { serde_json::from_slice(&crate::fsx::read(p)?).with_context(|| p.display().to_string()) };
+    let read = |p: &Path| -> Result<serde_json::Value> { crate::config::read_config_as(p).with_context(|| p.display().to_string()) };
     let w = read(&video_vae.join("config.json"))?;
     let src = video_vae.join(w.get("source_path").and_then(|v| v.as_str()).unwrap_or("source"));
     let c = read(&src.join("config.json"))?;
@@ -1116,7 +1115,7 @@ impl VideoPipeline {
         }
         let vpath = match (&src.vae, &src.dir) {
             (None, Some(d)) if release => {
-                let w: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&d.join("video_vae/config.json"))?)?;
+                let w: serde_json::Value = crate::config::read_config(&d.join("video_vae/config.json"))?;
                 d.join("video_vae")
                     .join(w.get("source_path").and_then(|v| v.as_str()).unwrap_or("source"))
             }
@@ -1133,7 +1132,7 @@ impl VideoPipeline {
                 )
             })??
         } else {
-            serde_json::from_slice(&crate::fsx::read(&vpath.join("config.json"))?)?
+            crate::config::read_config(&vpath.join("config.json"))?
         };
         let vae = VaeDecoder::load(VaeConfig::from_json(&vae_json)?, vae_files)?;
         if vae.cfg.axes != 3 {
@@ -1168,6 +1167,11 @@ impl VideoPipeline {
                     .map_or_else(|| shift_of(&d.join(sub), default), |s| s as f32)
             })
         };
+        let shifts = (shift("scheduler", "video", 12.0), shift("audio_scheduler", "audio", 3.0));
+        // (A shift of 0 makes every sigma 0, one past a float's range none: no schedule.)
+        if ![shifts.0, shifts.1].iter().all(|s| s.is_finite() && (1e-3..=1e4).contains(s)) {
+            bail!("the schedulers' shifts {shifts:?} are out of range");
+        }
         Ok(Self {
             dir: src
                 .dir
@@ -1183,7 +1187,7 @@ impl VideoPipeline {
             audio_vae_path: apath,
             partition,
             vae_json,
-            shifts: (shift("scheduler", "video", 12.0), shift("audio_scheduler", "audio", 3.0)),
+            shifts,
             corrector: None,
             corrector_settings: CorrectorSettings::default(),
         })

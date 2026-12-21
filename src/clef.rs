@@ -686,7 +686,7 @@ impl HeadConfig {
 
     pub fn load(dir: &Path) -> Result<Self> {
         let p = dir.join(HEAD_CONFIG_FILE);
-        let v: Value = serde_json::from_slice(&crate::fsx::read(&p)?).with_context(|| p.display().to_string())?;
+        let v: Value = crate::config::read_config_as(&p).with_context(|| p.display().to_string())?;
         Self::from_json(&v)
     }
 }

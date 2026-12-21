@@ -100,7 +100,7 @@ impl Vocab {
         if !crate::fsx::exists(&p) {
             return Ok(Self::release(im_end));
         }
-        let m: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&p)?)?;
+        let m: serde_json::Value = crate::config::read_config(&p)?;
         let r = &m["unitron_token_ranges"];
         let id = |v: &serde_json::Value, what: &str| -> Result<u32> {
             v.as_u64()
@@ -562,7 +562,7 @@ impl NemotronImage {
                 cfg.vocab_size
             );
         }
-        let vcfg = VitConfig::from_json(&serde_json::from_slice(&crate::fsx::read(&tdir.join("config.json"))?)?)?;
+        let vcfg = VitConfig::from_json(&crate::config::read_config(&tdir.join("config.json"))?)?;
         if vcfg.n_embed != vocab.codebook_size() {
             bail!(
                 "the tokenizer's codebook ({}) is not the model's visual vocabulary ({})",

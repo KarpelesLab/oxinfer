@@ -57,7 +57,7 @@ impl T5Encoder {
         let cfg: serde_json::Value = if crate::gguf::is_gguf(dir) {
             gguf_config(dir)?
         } else {
-            serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?
+            crate::config::read_config(&dir.join("config.json"))?
         };
         let u = |k: &str| cfg[k].as_u64().map(|v| v as usize).with_context(|| format!("T5 config: {k}"));
         let (d_model, heads, d_kv, n_layers) = (u("d_model")?, u("num_heads")?, u("d_kv")?, u("num_layers")?);
@@ -100,6 +100,37 @@ impl T5Encoder {
         } else {
             vec![ld.f32(&bias_name(0))?]
         };
+        // The config's widths against the weights' (the passes slice rows of them).
+        let inner = heads.checked_mul(d_kv).filter(|&n| n > 0 && d_model > 0);
+        let Some(inner) = inner else {
+            bail!("T5 config: {heads} heads of {d_kv} for a width of {d_model}");
+        };
+        let num_buckets = cfg["relative_attention_num_buckets"].as_u64().unwrap_or(32) as usize;
+        if !(4..=1 << 16).contains(&num_buckets) || rel_bias.iter().any(|b| b.len() != num_buckets * heads) {
+            bail!("T5 config: {num_buckets} position buckets for {heads} heads, against the weights");
+        }
+        let final_ln = ld.f32("encoder.final_layer_norm.weight")?;
+        let vocab = fs.info(embed).map_or(0, |i| i.shape.iter().product::<usize>() / d_model);
+        if final_ln.len() != d_model || fs.info(embed).is_none_or(|i| i.shape.iter().product::<usize>() % d_model != 0) {
+            bail!("T5 config: d_model {d_model} is not the weights' width");
+        }
+        if pad_id as usize >= vocab || eos_id as usize >= vocab {
+            bail!("T5 config: pad / end token {pad_id} / {eos_id} past the {vocab} embeddings");
+        }
+        for (i, b) in blocks.iter().enumerate() {
+            for (n, l) in ["q", "k", "v"].iter().zip(&b.qkv) {
+                l.expect(&format!("T5 block {i} {n}"), d_model, inner)?;
+            }
+            b.o.expect(&format!("T5 block {i} o"), inner, d_model)?;
+            let ff = b.wi[0].n_out;
+            for l in &b.wi {
+                l.expect(&format!("T5 block {i} wi"), d_model, ff)?;
+            }
+            b.wo.expect(&format!("T5 block {i} wo"), ff, d_model)?;
+            if b.ln1.len() != d_model || b.ln2.len() != d_model {
+                bail!("T5 block {i}: norms of another width than {d_model}");
+            }
+        }
         let weight_bytes = blocks
             .iter()
             .flat_map(|b| b.qkv.iter().chain(&b.wi).chain([&b.o, &b.wo]))
@@ -110,10 +141,10 @@ impl T5Encoder {
             heads,
             d_kv,
             eps: cfg["layer_norm_epsilon"].as_f64().unwrap_or(1e-6) as f32,
-            num_buckets: cfg["relative_attention_num_buckets"].as_u64().unwrap_or(32) as usize,
+            num_buckets,
             max_distance: cfg["relative_attention_max_distance"].as_u64().unwrap_or(128) as usize,
             rel_bias,
-            final_ln: ld.f32("encoder.final_layer_norm.weight")?,
+            final_ln,
             blocks,
             tokenizer,
             pad_id,

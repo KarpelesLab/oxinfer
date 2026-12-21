@@ -441,7 +441,7 @@ pub fn resolve(spec: &str, opts: &OcrOptions) -> Result<PathBuf> {
 
 fn load_json(path: &Path) -> Result<serde_json::Value> {
     let b = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&b).with_context(|| path.display().to_string())
+    crate::config::parse_config(&b).with_context(|| path.display().to_string())
 }
 
 fn input(shape: [usize; 4], x: Vec<f32>) -> Vec<(&'static str, crate::onnx::Tensor)> {

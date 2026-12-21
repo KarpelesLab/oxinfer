@@ -166,7 +166,8 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
     pub fn load(f: &ModelFiles) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_str(f.metadata("config").context("LTX audio VAE: no `config` metadata")?)?;
+        let cfg: serde_json::Value =
+            crate::config::parse_config(f.metadata("config").context("LTX audio VAE: no `config` metadata")?.as_bytes())?;
         let dd = cfg
             .pointer("/audio_vae/model/params/ddconfig")
             .context("LTX audio VAE: no audio_vae.model.params.ddconfig")?;

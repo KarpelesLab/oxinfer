@@ -49,7 +49,7 @@ pub struct DiffVaeConfig {
 
 fn config_json(f: &ModelFiles) -> Option<serde_json::Value> {
     let s = f.metadata("config")?;
-    let c: serde_json::Value = serde_json::from_str(s).ok()?;
+    let c: serde_json::Value = crate::config::parse_config(s.as_bytes()).ok()?;
     Some(c.get("vae").cloned().unwrap_or(c))
 }
 

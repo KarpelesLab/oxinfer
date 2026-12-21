@@ -209,7 +209,7 @@ impl Vae {
             .find(|p| crate::fsx::exists(p))
             .with_context(|| format!("no VAE weights in {}", dir.display()))?;
         let decoder = VaeDecoder::load(dir, &wp)?;
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         let factor = 1 << cfg["block_out_channels"].as_array().map_or(3, |a| a.len().saturating_sub(1));
         let encoder = if encoder {
             // f32 checkpoints (Step1X-Edit's) keep their precision: the encoder's latents move

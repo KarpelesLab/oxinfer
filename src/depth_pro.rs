@@ -808,8 +808,8 @@ impl DepthPro {
         }
         let gpu = crate::gpu::ensure(opts.device)?;
         let dir = resolve_dir(spec, opts.cache_dir.as_deref())?;
-        let cfg: DepthConfig = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)
-            .with_context(|| format!("{}: config.json", dir.display()))?;
+        let cfg: DepthConfig =
+            crate::config::read_config_as(&dir.join("config.json")).with_context(|| format!("{}: config.json", dir.display()))?;
         if cfg.reassembled_blocks.len() != 4 || cfg.dims_reassemble.len() != 4 {
             bail!("Depth Pro 2 has four reassembled levels");
         }

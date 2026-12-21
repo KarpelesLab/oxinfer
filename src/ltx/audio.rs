@@ -137,7 +137,8 @@ pub struct AudioDecoder {
 
 impl AudioDecoder {
     pub fn load(f: &ModelFiles) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_str(f.metadata("config").context("LTX audio VAE: no `config` metadata")?)?;
+        let cfg: serde_json::Value =
+            crate::config::parse_config(f.metadata("config").context("LTX audio VAE: no `config` metadata")?.as_bytes())?;
         let dd = cfg
             .pointer("/audio_vae/model/params/ddconfig")
             .context("LTX audio VAE: no audio_vae.model.params.ddconfig")?;
@@ -148,6 +149,11 @@ impl AudioDecoder {
             bail!("LTX audio VAE: only causality along height (time) is supported");
         }
         let p = "audio_vae.decoder";
+        // As many levels as the weights have.
+        let level = |l: usize| format!("{p}.up.{l}.");
+        if n_levels == 0 || f.names().any(|n| n.starts_with(&level(n_levels))) {
+            bail!("LTX audio VAE: ch_mult gives {n_levels} levels, the weights have more");
+        }
         let mut levels = Vec::new();
         for level in (0..n_levels).rev() {
             let lp = format!("{p}.up.{level}");
@@ -166,8 +172,21 @@ impl AudioDecoder {
         let mean = f.f32("audio_vae.per_channel_statistics.mean-of-means")?;
         let std = f.f32("audio_vae.per_channel_statistics.std-of-means")?;
         let mel_bins = u("mel_bins").unwrap_or(64);
+        let conv_in = Conv2::load(f, &format!("{p}.conv_in.conv"))?;
+        // The config's sizes against the weights' (a row is `z` channels of `mean.len() / z`
+        // bins).
+        if z == 0 || conv_in.conv.cin != z || mean.len() != std.len() || !mean.len().is_multiple_of(z) || mean.is_empty() {
+            bail!(
+                "LTX audio VAE: z_channels {z} against {} statistics and a first layer of {}",
+                mean.len(),
+                conv_in.conv.cin
+            );
+        }
+        if !(1..=1 << 12).contains(&mel_bins) {
+            bail!("LTX audio VAE: {mel_bins} mel bins");
+        }
         Ok(Self {
-            conv_in: Conv2::load(f, &format!("{p}.conv_in.conv"))?,
+            conv_in,
             mid: [
                 Res::load(f, &format!("{p}.mid.block_1"))?,
                 Res::load(f, &format!("{p}.mid.block_2"))?,
@@ -302,6 +321,11 @@ impl Generator {
         };
         let rates = list("upsample_rates");
         let kernels = list("resblock_kernel_sizes");
+        // (Each entry a count: none dropped as unreadable.)
+        let given = |k: &str| c.get(k).and_then(|v| v.as_array()).map_or(0, Vec::len);
+        if rates.is_empty() || rates.len() != given("upsample_rates") || kernels.len() != given("resblock_kernel_sizes") {
+            bail!("{p}: upsample_rates / resblock_kernel_sizes are not lists of counts");
+        }
         let dil: Vec<Vec<usize>> = c
             .get("resblock_dilation_sizes")
             .and_then(|v| v.as_array())
@@ -328,12 +352,27 @@ impl Generator {
                     .collect::<Result<_>>()?,
             );
         }
+        let pre = conv1(f, &format!("{p}.conv_pre"), 1)?;
+        let post = conv1(f, &format!("{p}.conv_post"), 1)?;
+        // The upsamplers' channels follow on from the first convolution to the last (a rate the
+        // config lacks would load the wrong ones).
+        let mut c_out = pre.c_out;
+        for (i, u) in ups.iter().enumerate() {
+            let (ci, co) = u.channels();
+            if ci != c_out {
+                bail!("{p}.ups.{i}: {ci} input channels after {c_out}");
+            }
+            c_out = co;
+        }
+        if post.c_in() != c_out {
+            bail!("{p}.conv_post: {} input channels after {c_out}", post.c_in());
+        }
         Ok(Self {
-            pre: conv1(f, &format!("{p}.conv_pre"), 1)?,
+            pre,
             ups,
             amps,
             act_post: Act::load(f, &format!("{p}.act_post"))?,
-            post: conv1(f, &format!("{p}.conv_post"), 1)?,
+            post,
             clamp: c.get("apply_final_activation").and_then(|v| v.as_bool()).unwrap_or(true),
             dev: std::sync::OnceLock::new(),
         })
@@ -465,21 +504,51 @@ pub struct Vocoder {
 
 impl Vocoder {
     pub fn load(f: &ModelFiles) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_str(f.metadata("config").context("LTX audio VAE: no `config` metadata")?)?;
+        let cfg: serde_json::Value =
+            crate::config::parse_config(f.metadata("config").context("LTX audio VAE: no `config` metadata")?.as_bytes())?;
         let v = cfg.pointer("/vocoder/vocoder").context("LTX audio VAE: no vocoder config")?;
         let b = cfg.pointer("/vocoder/bwe").context("LTX audio VAE: no bwe config")?;
         let basis_i = f.info("vocoder.mel_stft.stft_fn.forward_basis").context("missing STFT basis")?;
         let n_fft = *basis_i.shape.last().unwrap_or(&0);
         let hop = b.get("hop_length").and_then(|x| x.as_u64()).unwrap_or(80) as usize;
+        let rate = |k: &str, d: u64| b.get(k).map_or(Some(d), |x| x.as_u64()).filter(|r| (1000..=1 << 20).contains(r));
+        let (Some(input_rate), Some(output_rate)) = (rate("input_sampling_rate", 16000), rate("output_sampling_rate", 48000)) else {
+            bail!("LTX vocoder: sampling rates out of range");
+        };
+        let (vocoder, bwe) = (
+            Generator::load(f, "vocoder.vocoder", v)?,
+            Generator::load(f, "vocoder.bwe_generator", b)?,
+        );
+        let (basis, mel_basis) = (
+            f.f32("vocoder.mel_stft.stft_fn.forward_basis")?,
+            f.f32("vocoder.mel_stft.mel_basis")?,
+        );
+        // The spectrograms' sizes: the decoder's bins (both channels) into the vocoder, the
+        // STFT's into the bandwidth extension.
+        let mel_bins = cfg
+            .pointer("/audio_vae/model/params/ddconfig/mel_bins")
+            .map_or(Some(64), |x| x.as_u64());
+        let n_freq = basis.len().checked_div(2 * n_fft).unwrap_or(0);
+        let mels = mel_basis.len().checked_div(n_freq).unwrap_or(0);
+        if mel_bins.is_none_or(|m| vocoder.pre.c_in() as u64 != 2 * m)
+            || hop == 0
+            || hop > n_fft
+            || n_freq == 0
+            || basis.len() != 2 * n_freq * n_fft
+            || mel_basis.len() != mels * n_freq
+            || bwe.pre.c_in() != 2 * mels
+        {
+            bail!("LTX vocoder: its config's spectrogram sizes are not the weights'");
+        }
         Ok(Self {
-            vocoder: Generator::load(f, "vocoder.vocoder", v)?,
-            bwe: Generator::load(f, "vocoder.bwe_generator", b)?,
-            basis: f.f32("vocoder.mel_stft.stft_fn.forward_basis")?,
+            vocoder,
+            bwe,
+            basis,
             n_fft,
-            mel_basis: f.f32("vocoder.mel_stft.mel_basis")?,
+            mel_basis,
             hop,
-            input_rate: b.get("input_sampling_rate").and_then(|x| x.as_u64()).unwrap_or(16000) as u32,
-            output_rate: b.get("output_sampling_rate").and_then(|x| x.as_u64()).unwrap_or(48000) as u32,
+            input_rate: input_rate as u32,
+            output_rate: output_rate as u32,
         })
     }
 

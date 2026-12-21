@@ -78,7 +78,7 @@ pub struct TransformerConfig {
 
 impl TransformerConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let c: Self = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let c: Self = crate::config::read_config_as(&dir.join("config.json"))?;
         if c.guidance_embeds {
             bail!("Qwen-Image transformer variants with guidance embeddings are not supported");
         }

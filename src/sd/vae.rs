@@ -77,7 +77,7 @@ pub struct VaeDecoder {
 
 impl VaeDecoder {
     pub fn load(dir: &Path, weights: &Path) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         // Older configs (SD 1.x) omit it; diffusers' default is the SD 1/2 VAE's 0.18215.
         Self::from_tensors(
             &Tensors::open(weights)?,

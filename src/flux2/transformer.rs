@@ -195,7 +195,7 @@ impl Flux2Transformer {
         let fs: &'static ModelFiles = unsafe { &*(files.as_ref() as *const ModelFiles) };
         let ld = Loader { files: fs, quant };
         let mut cfg = if crate::fsx::exists(config) {
-            Config::from_json(&serde_json::from_slice(&crate::fsx::read(config)?)?)?
+            Config::from_json(&crate::config::read_config(config)?)?
         } else {
             Self::infer_config(&ld, layout)?
         };
@@ -222,6 +222,14 @@ impl Flux2Transformer {
             top("time_guidance_embed.timestep_embedder.linear_1", "time_in.in_layer", false)?,
             top("time_guidance_embed.timestep_embedder.linear_2", "time_in.out_layer", false)?,
         ];
+        // (The sinusoidal embedding is the first layer's input.)
+        if time[0].n_in != cfg.time_channels || cfg.time_channels % 2 != 0 {
+            bail!(
+                "timestep_guidance_channels {} is not the timestep embedder's input ({})",
+                cfg.time_channels,
+                time[0].n_in
+            );
+        }
         let guide = if cfg.guidance_embeds {
             Some([
                 top("time_guidance_embed.guidance_embedder.linear_1", "guidance_in.in_layer", false)?,

@@ -319,7 +319,7 @@ impl Corrector {
         let meta = files
             .metadata("h3_corrector")
             .with_context(|| format!("{}: not an H3 corrector (no h3_corrector metadata entry)", path.display()))?;
-        let cfg = CorrectorConfig::from_json(&serde_json::from_str(meta).context("h3_corrector entry: not JSON")?)?;
+        let cfg = CorrectorConfig::from_json(&crate::config::parse_config(meta.as_bytes()).context("h3_corrector entry")?)?;
         let (w, c) = (cfg.width, cfg.video_channels);
         let pp = cfg.patch[1] * cfg.patch[2];
         let lin = |n: &str, o: usize, i: usize| DLin::load(files, n, o, i, true).with_context(|| format!("{}: {n}", path.display()));

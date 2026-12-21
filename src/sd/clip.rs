@@ -198,7 +198,7 @@ pub(crate) fn device_passes_default() -> bool {
 impl ClipText {
     /// `dir` holds `config.json`; `t` is the opened weight file (with any LoRA updates attached).
     pub fn load(dir: &Path, t: Tensors) -> Result<Self> {
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         let hidden = cfg["hidden_size"].as_u64().context("hidden_size")? as usize;
         let heads = cfg["num_attention_heads"].as_u64().context("num_attention_heads")? as usize;
         let n_layers = cfg["num_hidden_layers"].as_u64().context("num_hidden_layers")? as usize;
@@ -230,6 +230,36 @@ impl ClipText {
             });
         }
         let final_ln = LayerNorm::load(&t, &format!("{p}final_layer_norm"), eps)?;
+        let proj = if t.has("text_projection.weight") {
+            Some(Linear::load(&t, "text_projection")?)
+        } else {
+            None
+        };
+        // The config's widths against the weights' (the passes slice rows of `hidden`).
+        if heads == 0 || !hidden.is_multiple_of(heads) {
+            bail!("CLIP config: {heads} heads for a width of {hidden}");
+        }
+        let rows = |v: usize| v > 0 && v.is_multiple_of(hidden);
+        let tok_len = match &tok {
+            Table::F16(b) => b.len(),
+            Table::F32(f) => f.len(),
+        };
+        if !rows(tok_len) || !rows(pos.len()) || final_ln.width() != hidden {
+            bail!("CLIP config: hidden_size {hidden} is not the embeddings' width");
+        }
+        for (i, l) in layers.iter().enumerate() {
+            for (n, d) in [("q", &l.q), ("k", &l.k), ("v", &l.v), ("o", &l.o)] {
+                d.expect(&format!("layer {i} {n}"), hidden, hidden)?;
+            }
+            l.fc1.expect(&format!("layer {i} fc1"), hidden, l.fc1.n_out)?;
+            l.fc2.expect(&format!("layer {i} fc2"), l.fc1.n_out, hidden)?;
+            if l.ln1.width() != hidden || l.ln2.width() != hidden {
+                bail!("CLIP layer {i}: norms of another width than {hidden}");
+            }
+        }
+        if let Some(p) = &proj {
+            p.expect("text_projection", hidden, p.n_out)?;
+        }
         Ok(Self {
             tok,
             pos,
@@ -238,11 +268,7 @@ impl ClipText {
             act,
             heads,
             hidden,
-            proj: if t.has("text_projection.weight") {
-                Some(Linear::load(&t, "text_projection")?)
-            } else {
-                None
-            },
+            proj,
             device_passes: std::sync::atomic::AtomicBool::new(device_passes_default()),
             gpu: std::sync::Mutex::new(None),
         })

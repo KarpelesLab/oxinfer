@@ -66,7 +66,7 @@ pub struct TransformerConfig {
 
 impl TransformerConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let c: Self = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let c: Self = crate::config::read_config_as(&dir.join("config.json"))?;
         if !c.hidden_size.is_multiple_of(c.num_attention_heads) || !c.num_attention_heads.is_multiple_of(c.num_kv_heads) {
             bail!(
                 "transformer: {} heads / {} kv heads do not divide {}",

@@ -45,7 +45,7 @@ pub fn gemma_config(files: &ModelFiles) -> Result<serde_json::Value> {
     let s = files
         .metadata("gemma_config")
         .context("LTX text encoder: no `gemma_config` metadata (not an LTX-2.5 text encoder file)")?;
-    serde_json::from_str(s).context("LTX text encoder: `gemma_config` is not JSON")
+    crate::config::parse_config(s.as_bytes()).context("LTX text encoder: `gemma_config`")
 }
 
 impl<'a> TextEncoder<'a> {
@@ -57,6 +57,9 @@ impl<'a> TextEncoder<'a> {
             .and_then(|v| v.as_u64())
             .unwrap_or(2) as u32;
         let cfg = crate::config::TextConfig::from_json(raw)?;
+        if bos as usize >= cfg.vocab_size {
+            bail!("LTX text encoder: bos_token_id {bos} past the {} of the vocabulary", cfg.vocab_size);
+        }
         let (h, nl) = (cfg.hidden_size, cfg.num_hidden_layers);
         let mut model = Model::load(cfg, files, Quant::Bf16)?;
         // On the GPU, ComfyUI's int8 ConvRot layers as Q8 views (the prefill plan's GEMMs take

@@ -45,10 +45,10 @@ pub struct AudioVaeConfig {
 
 impl AudioVaeConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut c: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        let mut c: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
         // The release's own layout keeps the constructor's arguments in metadata.json.
         if let Ok(b) = crate::fsx::read(&dir.join("metadata.json"))
-            && let Ok(m) = serde_json::from_slice::<serde_json::Value>(&b)
+            && let Ok(m) = crate::config::parse_config(&b)
             && let (Some(k), Some(o)) = (m.pointer("/metadata/kwargs").and_then(|k| k.as_object()), c.as_object_mut())
         {
             for (src, dst) in [("decoder_rates", "decoder_rates"), ("sample_rate", "sampling_rate")] {
@@ -78,7 +78,7 @@ impl AudioVaeConfig {
     pub fn comfy_json(files: &ModelFiles) -> Option<Result<serde_json::Value>> {
         let meta = files.metadata("minimax_h3_audio_vae")?;
         Some((|| {
-            let m: serde_json::Value = serde_json::from_str(meta).context("the minimax_h3_audio_vae header entry")?;
+            let m: serde_json::Value = crate::config::parse_config(meta.as_bytes()).context("the minimax_h3_audio_vae header entry")?;
             let mut o = serde_json::Map::new();
             for (to, from) in [
                 ("latents_mean", "latents_mean"),
@@ -190,10 +190,15 @@ pub(crate) struct Up {
 }
 
 impl Up {
+    /// Input and output channels.
+    pub(crate) fn channels(&self) -> (usize, usize) {
+        (self.c_in, self.c_out)
+    }
+
     pub(crate) fn load(f: &ModelFiles, p: &str, stride: usize) -> Result<Self> {
         let (w, shape) = weight(f, p)?;
         let [ci, co, k] = shape3(&shape, p)?;
-        if k < stride || !(k - stride).is_multiple_of(2) {
+        if stride == 0 || k < stride || !(k - stride).is_multiple_of(2) {
             bail!("{p}: kernel {k} with stride {stride} does not upsample by the stride");
         }
         Ok(Self::new(&w, [ci, co, k], &bias(f, p, co)?, stride))

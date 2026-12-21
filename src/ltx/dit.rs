@@ -115,7 +115,7 @@ impl DitConfig {
 
     pub fn from_files(files: &ModelFiles) -> Result<Self> {
         let s = files.metadata("config").context("LTX transformer: no `config` metadata")?;
-        Self::from_json(&serde_json::from_str(s).context("LTX transformer: `config` metadata is not JSON")?)
+        Self::from_json(&crate::config::parse_config(s.as_bytes()).context("LTX transformer: `config` metadata")?)
     }
 }
 

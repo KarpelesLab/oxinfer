@@ -605,7 +605,7 @@ impl Transformer {
         };
         let cfg_path = path.join("config.json");
         let mut cfg = if !gguf && path.is_dir() && crate::fsx::exists(&cfg_path) {
-            Config::from_json(&serde_json::from_slice(&crate::fsx::read(&cfg_path)?)?)
+            Config::from_json(&crate::config::read_config(&cfg_path)?)
         } else {
             Self::infer_config(&rd.ld)?
         };
@@ -721,7 +721,7 @@ impl Transformer {
     pub fn peek_config(path: &Path) -> Result<Config> {
         let cfg_path = path.join("config.json");
         if path.is_dir() && crate::fsx::exists(&cfg_path) {
-            return Ok(Config::from_json(&serde_json::from_slice(&crate::fsx::read(&cfg_path)?)?));
+            return Ok(Config::from_json(&crate::config::read_config(&cfg_path)?));
         }
         let mut files = if !crate::gguf::is_gguf(path) && path.is_file() {
             ModelFiles::open_file(path, false)?

@@ -39,8 +39,7 @@ pub struct CodecConfig {
 
 impl CodecConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let v: serde_json::Value =
-            serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?).context("parse the codec's config.json")?;
+        let v: serde_json::Value = crate::config::read_config_as(&dir.join("config.json")).context("parse the codec's config.json")?;
         if v.get("model_type").and_then(|x| x.as_str()) != Some("liquid_codec") {
             bail!("{}: not a Liquid codec (model_type liquid_codec)", dir.display());
         }

@@ -45,7 +45,7 @@ impl FeatureConfig {
         let Ok(bytes) = crate::fsx::read(&dir.join("processor_config.json")) else {
             return Ok(c);
         };
-        let v: serde_json::Value = serde_json::from_slice(&bytes).context("parse processor_config.json")?;
+        let v: serde_json::Value = crate::config::parse_config(&bytes).context("parse processor_config.json")?;
         let fe = &v["feature_extractor"];
         let int = |k: &str, d: usize| fe.get(k).and_then(|x| x.as_u64()).map_or(d, |x| x as usize);
         let num = |k: &str, d: f32| fe.get(k).and_then(|x| x.as_f64()).map_or(d, |x| x as f32);

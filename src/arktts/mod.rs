@@ -329,9 +329,8 @@ impl Arktts {
             #[cfg(not(feature = "hf"))]
             bail!("{model}: not a folder (built without the `hf` feature, so repo ids cannot be fetched)");
         };
-        let cfg: LmConfig =
-            serde_json::from_slice(&crate::fsx::read(&dir.join("config.json")).with_context(|| format!("{}: config.json", dir.display()))?)
-                .with_context(|| format!("{}: config.json of an arktts model", dir.display()))?;
+        let cfg: LmConfig = crate::config::read_config_as(&dir.join("config.json"))
+            .with_context(|| format!("{}: config.json of an arktts model", dir.display()))?;
         let codec_path = dir.join(&cfg.codec_filename);
         // A repository fetched as a plain checkpoint (`org--name` in the cache) has no codec yet.
         #[cfg(feature = "hf")]
