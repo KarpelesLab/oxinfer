@@ -1557,10 +1557,13 @@ impl TextStream {
                 }
                 _ => full,
             };
-            let stable = if !final_ && text.ends_with('\u{FFFD}') {
-                text.len().saturating_sub(3)
-            } else {
+            // Text that ends in U+FFFD waits for the character to complete: a byte-level
+            // decoder gives one for the incomplete bytes, byte fallback one per byte of the
+            // whole run of byte tokens (the characters it completed before included).
+            let stable = if final_ {
                 text.len()
+            } else {
+                text.trim_end_matches('\u{FFFD}').len()
             };
             if stable > self.printed && text.is_char_boundary(stable) {
                 let from = std::mem::replace(&mut self.printed, stable);
@@ -1579,10 +1582,11 @@ impl TextStream {
         let Ok(text) = self.decoded.decode(tok, out, true) else {
             return String::new();
         };
-        let stable = if !final_ && text.ends_with('\u{FFFD}') {
-            text.len().saturating_sub(3)
-        } else {
+        // (Held back as in [`TextStream::delta`].)
+        let stable = if final_ {
             text.len()
+        } else {
+            text.trim_end_matches('\u{FFFD}').len()
         };
         let m = self.marks.as_mut().unwrap();
         let mut shown = String::new();
@@ -1680,6 +1684,37 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Characters a byte-fallback vocabulary spells in byte tokens (Mistral's and Llama 2's
+    /// CJK): a run of byte tokens that does not end on a character decodes to one U+FFFD per
+    /// byte, the run's whole characters included, so the streamed text is held back until the
+    /// run reads again. Holding three bytes printed the U+FFFDs and then skipped the text that
+    /// replaced them.
+    #[test]
+    fn byte_runs_stream_their_characters() {
+        let tok = Tokenizer::from_bytes(
+            r#"{
+            "decoder": {"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "ByteFallback"}, {"type": "Fuse"}]},
+            "model": {"type": "BPE", "byte_fallback": true, "vocab": {"<unk>": 0, "a": 1, "▁b": 2,
+                "<0xE4>": 3, "<0xB8>": 4, "<0xAD>": 5, "<0xE6>": 6, "<0x96>": 7, "<0x87>": 8, "<0xF0>": 9, "<0x9F>": 10, "<0x98>": 11, "<0x80>": 12},
+                "merges": []}
+        }"#,
+        )
+        .unwrap();
+        // a 中文 b, a 😀 b, 中 alone at the end.
+        for ids in [vec![1, 3, 4, 5, 6, 7, 8, 2], vec![1, 9, 10, 11, 12, 2], vec![1, 3, 4, 5]] {
+            let mut ts = TextStream::new(&crate::chat::GemmaChat, false, &tok);
+            let mut text = String::new();
+            for k in 1..=ids.len() {
+                ts.on_token(ids[k - 1]);
+                let d = ts.delta(&tok, &ids[..k], false);
+                assert!(!d.contains('\u{FFFD}'), "{ids:?} at {k}: {d:?}");
+                text.push_str(&d);
+            }
+            text.push_str(&ts.delta(&tok, &ids, true));
+            assert_eq!(text, tok.decode(&ids, false).unwrap());
         }
     }
 
