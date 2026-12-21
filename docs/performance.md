@@ -3464,6 +3464,91 @@ Where per-row cost still does not amortize:
   only: three stages there): two barriers a MoE layer, ~0.4 ms of a step at any row count by
   round 6's ~4.9 us a stage.
 
+#### Metal round 8: batched rows, fewer stages (December 22)
+
+The same Mac (a live cluster member, idle), `ci` builds under `caffeinate -i`, the two builds
+alternated three times (`3a7696da`, round 7, before), medians of `rows_bench MODEL.gguf 64
+1,2,4,8`, tok/s in all:
+
+| rows | Qwen3-8B Q4_K_M before | after | Qwen4-35B-A3B UD-Q4_K_M before | after |
+|---|---|---|---|---|
+| 1 | 105.2 | 105.2 | 109.3 | 108.2 |
+| 2 | 122.1 | 123.4 (+1%) | 163.7 | 179.4 (+9.6%) |
+| 4 | 148.9 | 148.9 | 214.5 | 233.3 (+8.8%) |
+| 8 | 182.7 | 186.9 | 263.7 | 278.4 (+5.6%) |
+
+(1 row is a one-token step, whose plan neither change touches. Qwen3-8B's 8-row runs are
+bimodal, ~181 or ~187 in both builds.) Barriers of the 8-row plan (`OXINFER_GPU_PLAN_DEBUG=dec`):
+Qwen4 732 -> 511 (its one-token plan has 521), Qwen3-8B 361 -> 289.
+
+- **Qwen4's MoE blocks in three stages in the rows plan** (`dec_moe_fuse` now for exact
+  multi-token plans too: batched rows and verification). Each token's routed pairs pick its top
+  k (`_pairr` / `_pairsr` a dispatch a token, the logits at the token's row), the shared
+  expert's down rows run beside them (the multi-token kernel, storing its raw sums), and every
+  token's routed sums in one `_bsum` dispatch do `SumAddGated` with the token's gate (`XB::gstep`:
+  the gate's row is not the selection's). The shared pair (one dispatch for all the tokens) is
+  encoded before the router's dispatches, which saved ~0.3 ms of an 8-row step's GPU time
+  against after them (`OXINFER_METAL_TRACE`, Qwen4 8 rows: 29.3 against 29.6 ms; one-token
+  plans: the same either way). Alone, against round 7: 2 rows 161.0 -> 164.8, 4 rows 214.9 ->
+  218.2, 8 rows 263.1 -> 265.9 (+1.1-2.4%). Per stage less than a one-token plan saves: round 7's
+  ~0.4 ms estimate did not hold at 8 rows, where the top k each threadgroup of the pairs repeats
+  grows with the rows (8 rows: the router's top k in a stage of its own 29.55 ms of GPU time a
+  step, in the pairs 29.56, with the shared down rows beside the pairs too 29.70, before the
+  dispatch order above).
+- **Barriers by columns in multi-token decode plans** (`OXINFER_DEC_COLS=0`: as before). A
+  multi-token plan took each view as all its token rows, so matvecs into disjoint columns of
+  one buffer (Qwen4's Gated DeltaNet projections, 8192 / 4096 / 32 / 32 x 2048; its attention
+  layers' query, key and value rows; Qwen3-8B's query, key and value) each took a stage. Every
+  op of such a plan covers the same columns of each token row, as prefill plans' ops do, so
+  they now place barriers by columns as prefill plans do. Alone, against the MoE change: Qwen4
+  2 rows 165.1 -> 178.3, 4 rows 219.0 -> 234.0, 8 rows 265.3 -> 277.6. Qwen3-8B gains at 2
+  rows (+1%) but its query, key and value matvecs together cost an 8-row step ~0.45 ms of GPU
+  time (41.4 against 41.8 ms; 6 rows +0.09 ms, 5 rows -0.06, 2 rows -0.17), whichever is
+  encoded first; Qwen4's Q8_0 projections together gain (8 rows: 28.0 against 28.5 ms with a
+  barrier between matvecs of 1024 rows or more).
+
+  Checked: `ROWS_CHECK=1 rows_bench MODEL.gguf 14 2,3,4,5,6,7,8` on both files, 0 of 560
+  tokens differ from each session's one-token steps, largest logit difference 0;
+  `metal_moe_stages` (now also batched rows of three sessions, fused and not, against their
+  one-token steps), `qwen4_metal_rows`, `gpu_chain`, `qwen4_metal`, `gpu_qwen4_reuse`,
+  `metal_families`, `gemma_moe_gpu`, `gpu_draft_plain_bits`, `gpu_nemotron_short`, the Inkling
+  Metal tests, `metal_glimmer`, `metal_mistral5`, `metal_split_attention`,
+  `deepseek41_dspark_metal`, `gpu_gemma_renew`, `metal_products_check` and the `metal` lib
+  tests pass.
+
+Measured and dropped (exact multi-token kernels, `decode_mvk_bench`, Q4_K 12288 x 4096 SiLU
+pair, us at 2 / 4 / 8 tokens; the plans' kernels, one row reduced token by token, take 125
+(half quants) / 234 / 460 (packed quants), the packed one 130 at 2 tokens):
+
+- **Where the time goes.** With the x chunk sums the K-quants' minimums need (`XK::sl`, `sh`)
+  left out (wrong results, for the measure) the plans' kernels take 104 / 222 / 420; with the
+  packed quants reinterpreted instead of converted to floats at each token, - / 189 / 389.
+  The sums and the conversions repeated for every token are thus 9-19% each; the rest is the
+  per-token products and reductions themselves.
+- **The x sums shared by row groups** (2, 4 or 8 groups of a row each a threadgroup, each group
+  computing the sums of some tokens for all, through threadgroup memory): 139-250 / 254-413 /
+  490-763.
+- **The x sums kept for rows in sequence** (a threadgroup takes 2-8 rows one after the other,
+  the first's sums kept in registers): 134-143 / 244-258 / 575-582.
+- **The quants unpacked once for several tokens** (the dequantization shared: each piece of 4
+  values of the chunk converted once, then multiplied into blocks of 2, 4 or 8 tokens'
+  accumulators, each token's sums in the one-token kernel's order): 142 / 269-705 /
+  706-2176; for one 4096 x 4096 matrix 57.6 / 109-262 / 279-638 against 54.3 / 66.5 / 139 for
+  the one packed row (the plans' kernels: 36.1 / 63.0 / 98.0). The accumulators of several
+  tokens take the registers the kernel needs to run many threads (as the float and half kinds
+  of the existing kernels: 741-6684 us at 8 tokens), so the exact kernels stay a token at a
+  time per chunk.
+
+What is left:
+
+- Qwen3-8B's query, key and value matvecs could keep a barrier between them from about 6 rows,
+  which a plan built once for 8 rows can only do at encode time (a barrier that only steps of
+  that many rows encode); ~1% of an 8-row step.
+- The x sums' share (9-17% of a K-quant pair's time) could come from a pass over each x before
+  its matvecs (n_in / 16 floats a token, computed as `xload_k` does: the same bits), one more
+  stage a matvec input, or from the norms that write those inputs (not the down projections',
+  whose input the pair kernel writes a row per threadgroup).
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
