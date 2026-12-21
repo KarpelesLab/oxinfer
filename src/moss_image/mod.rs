@@ -26,6 +26,8 @@
 pub mod convrot;
 pub mod lora;
 pub mod sched;
+#[doc(hidden)]
+pub mod tiny;
 pub mod transformer;
 
 use crate::clock::Instant;

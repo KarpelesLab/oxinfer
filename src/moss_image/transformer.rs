@@ -303,6 +303,12 @@ impl Layer<'_> {
         self.d.n_out
     }
 
+    /// An error unless the layer maps `n_in` inputs to `n_out` outputs (the widths the config
+    /// gives, against the weights').
+    fn expect(&self, name: &str, n_in: usize, n_out: usize) -> Result<()> {
+        self.d.expect(name, n_in, n_out)
+    }
+
     fn dit(&self) -> Option<DitLin<'_>> {
         let mut l = dit_dense(&self.d)?;
         if self.d.w.has_lora() {
@@ -612,6 +618,15 @@ impl Transformer {
         if let Some(n) = layer_limit() {
             cfg.layers = cfg.layers.min(n);
         }
+        // (The rotary tables give each head four axes of `head_dim / 8` frequency pairs.)
+        if cfg.heads == 0 || !cfg.dim.is_multiple_of(cfg.heads) || !cfg.head_dim().is_multiple_of(8) || cfg.freq_dim % 2 == 1 {
+            bail!(
+                "MOSS-Image config: width {} in {} heads (a head width that is a multiple of 8), freq_dim {}",
+                cfg.dim,
+                cfg.heads,
+                cfg.freq_dim
+            );
+        }
         let (d, f, hd) = (cfg.dim, cfg.ffn_dim, cfg.head_dim());
         let fused = fs.has("layers.0.proj.qkv.weight");
         let top = |t: &str| rd.dense(t, t, false);
@@ -655,7 +670,8 @@ impl Transformer {
         }
         let final_norm = rd.norm("final_norm_video", d)?;
         let final_linear = top("final_linear_video")?;
-        let mut blocks = Vec::with_capacity(cfg.layers);
+        // (Grown as the blocks are found: a config's count is not trusted with memory.)
+        let mut blocks = Vec::new();
         for i in 0..cfg.layers {
             let p = format!("layers.{i}");
             let name = |n: &str| format!("{p}.proj.{n}");
@@ -687,6 +703,30 @@ impl Transformer {
                 up_gate,
                 down: rd.dense(&name("ffn_down"), &name("ffn_down"), true)?,
             });
+        }
+        // The widths the config gives, against the weights' (the inputs and activations are
+        // sized by the config).
+        text_proj.expect("text_embedder.proj", cfg.text_dim, d)?;
+        time[0].expect("time_embedding.0", cfg.freq_dim, d)?;
+        time[1].expect("time_embedding.2", d, d)?;
+        shared_mod.expect("shared_block_modulation", d, 6 * d)?;
+        head_mod.expect("video_head_modulation", d, 2 * d)?;
+        final_linear.expect("final_linear_video", d, cfg.latent_channels)?;
+        for (j, b) in text_blocks.iter().enumerate() {
+            let p = format!("text_embedder.blocks.{j}");
+            b.qkv.expect(&format!("{p}.qkv"), d, 3 * d)?;
+            b.proj.expect(&format!("{p}.proj"), d, d)?;
+            b.gate.expect(&format!("{p}.ffn_gate"), d, b.up.n_out())?;
+            b.up.expect(&format!("{p}.ffn_up"), d, b.gate.n_out())?;
+            b.down.expect(&format!("{p}.ffn_down"), b.up.n_out(), d)?;
+        }
+        for (i, b) in blocks.iter().enumerate() {
+            for (n, l) in ["q", "k", "v"].iter().zip(&b.qkv) {
+                l.expect(&format!("layers.{i}.proj.{n}"), d, d)?;
+            }
+            b.o.expect(&format!("layers.{i}.proj.o"), d, d)?;
+            b.up_gate.expect(&format!("layers.{i}.proj.ffn_up_gate"), d, 2 * f)?;
+            b.down.expect(&format!("layers.{i}.proj.ffn_down"), f, d)?;
         }
         let lora_report = lora.finish(cfg.layers < Self::infer_layers(fs))?;
         let mut weight_bytes = [&video_emb, &text_proj, &time[0], &time[1], &shared_mod, &head_mod, &final_linear]
