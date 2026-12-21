@@ -30,6 +30,10 @@ struct GemmQ {
     u32* st;
     u32* flag;
     u32 n_in, n_out, rows, ys, mode, seq;
+    // A pair's outputs also rounded as `dq8_t` rounds them (rows of n_out int8 and n_out / 32
+    // pairs), for the int8 GEMM after it; null: not. Tiles whose warps hold 32 outputs only.
+    u8* oq;
+    float2* od;
 };
 
 template <int K>
@@ -398,18 +402,69 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
             for (int q = 0; q < 4; q++) {
                 u32 rr = m0 + wm + 16 * mt + g8 + 8 * (q >> 1);
                 u32 cc = n0 + (PAIR ? wn / 2 : wn) + 8 * nt + 2 * c4 + (q & 1);
-                if (rr < p.rows && cc < p.n_out) {
-                    float v = acc[mt][nt][q] * w.f;
+                float v = acc[mt][nt][q] * w.f;
+                if constexpr (PAIR) {
+                    // dglu's: SiLU, or the tanh GELU (mode 1). (The output stays in the gate's
+                    // place for the rounding below.)
+                    float act = p.mode ? v / (1.0f + expf(-2.0f * (0.7978845608f * (v + 0.044715f * v * v * v)))) : v / (1.0f + expf(-v));
+                    v = act * (acc[mt][nt + NT / 2][q] * w2.f);
+                    acc[mt][nt][q] = v;
+                    if (rr < p.rows && cc < p.n_out) p.y[(u64)(map ? map[rr] : rr) * p.ys + cc] = v;
+                } else if (rr < p.rows && cc < p.n_out) {
                     float* o = p.y + (u64)(map ? map[rr] : rr) * p.ys + cc;
-                    if constexpr (PAIR) {
-                        // dglu's: SiLU, or the tanh GELU (mode 1).
-                        float act = p.mode ? v / (1.0f + expf(-2.0f * (0.7978845608f * (v + 0.044715f * v * v * v)))) : v / (1.0f + expf(-v));
-                        *o = act * (acc[mt][nt + NT / 2][q] * w2.f);
-                    } else {
-                        *o = p.mode ? *o + v : v;
-                    }
+                    *o = p.mode ? *o + v : v;
                 }
             }
+    if constexpr (PAIR && BN / WNW == 64) {
+        // A warp's outputs of a row are 32 in a row (a block of 32 for the GEMM after): the
+        // quad of lanes g8 holds them, 8 a lane. `dq8_t`'s rounding (max |v|, 127 / max rounded,
+        // q = round(v that), d = max / 127, d sum q), its bits, and its flag for values that are
+        // not finite.
+        if (p.oq) {
+            u32 cb = n0 + wn / 2, nbo = p.n_out / 32;
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int hr = 0; hr < 2; hr++) {
+                    u32 rr = m0 + wm + 16 * mt + g8 + 8 * hr;
+                    float am = 0.f;
+                    u32 top = 0;
+#pragma unroll
+                    for (int nt = 0; nt < NT / 2; nt++)
+#pragma unroll
+                        for (int j = 0; j < 2; j++) {
+                            float v = acc[mt][nt][2 * hr + j];
+                            am = fmaxf(am, fabsf(v));
+                            top = max(top, __float_as_uint(v) & 0x7fffffffu);
+                        }
+                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                    top = max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+                    top = max(top, __shfl_xor_sync(0xffffffffu, top, 2));
+                    float inv = am > 0.f ? __fdiv_rn(127.f, am) : 0.f;
+                    int sq = 0;
+                    u32 by[NT / 2];
+#pragma unroll
+                    for (int nt = 0; nt < NT / 2; nt++) {
+                        int q0 = (int)roundf(__fmul_rn(acc[mt][nt][2 * hr], inv)), q1 = (int)roundf(__fmul_rn(acc[mt][nt][2 * hr + 1], inv));
+                        sq += q0 + q1;
+                        by[nt] = (u32)(q0 & 255) | ((u32)(q1 & 255) << 8);
+                    }
+                    sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+                    sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+                    if (rr < p.rows && cb < p.n_out) {
+                        u8* orow = p.oq + (u64)rr * p.n_out + cb;
+#pragma unroll
+                        for (int nt = 0; nt < NT / 2; nt++) *(u16*)(orow + 8 * nt + 2 * c4) = (u16)by[nt];
+                        if (c4 == 0) {
+                            float d = __fdiv_rn(am, 127.f);
+                            p.od[(u64)rr * nbo + cb / 32] = make_float2(d, __fmul_rn(d, (float)sq));
+                            if (top >= 0x7f800000u) *p.flag = 1u;
+                        }
+                    }
+                }
+        }
+    }
 }
 
 // ---- `gemmq*_K` with a step at a time: steps [kb0, kb1) of the tile at rows m0 and outputs n0.

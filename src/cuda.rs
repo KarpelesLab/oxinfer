@@ -209,6 +209,11 @@ pub(crate) const GEMMQX_SHMEM: u32 = gemmq_shmem(64, 128, 8);
 /// `OXINFER_CUDA_GEMMQ_TILE=RxN` or `=RxNg` (the kernels over groups of steps) takes one tile of
 /// [`GEMMQ_TILES`] always; `OXINFER_CUDA_GEMMQ_STEPS=N` sets the least steps or groups a block.
 fn gemmq_launch(k: &GgKernels, pair: bool, n_out: u32, rows: u32, n_in: u32) -> Option<(*mut c_void, u32, u32, u32)> {
+    gemmq_launch_on(k, pair, gemmq_tile_for(pair, n_out, rows, n_in), n_out, rows, n_in)
+}
+
+/// The tile of [`GEMMQ_TILES`] [`gemmq_launch`] takes.
+pub(crate) fn gemmq_tile_for(pair: bool, n_out: u32, rows: u32, n_in: u32) -> usize {
     static TILE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let forced = *TILE.get_or_init(|| {
         let v = std::env::var("OXINFER_CUDA_GEMMQ_TILE").ok()?;
@@ -218,8 +223,13 @@ fn gemmq_launch(k: &GgKernels, pair: bool, n_out: u32, rows: u32, n_in: u32) -> 
     });
     // The weight rows a launch covers: both matrices' of a pair.
     let wrows = if pair { 2 * n_out } else { n_out };
-    let i = forced.unwrap_or_else(|| gemmq_tile(wrows, rows, n_in, SMS.load(Ordering::Relaxed)));
-    gemmq_launch_on(k, pair, i, n_out, rows, n_in)
+    forced.unwrap_or_else(|| gemmq_tile(wrows, rows, n_in, SMS.load(Ordering::Relaxed)))
+}
+
+/// Whether a gate / up pair on tile `i` of [`GEMMQ_TILES`] can round its outputs for the int8
+/// GEMM after it (`GemmQ::oq`): its warps hold 32 outputs of a row (the tiles a step at a time).
+pub(crate) fn gemmq_pair_rounds(i: usize) -> bool {
+    GEMMQ_TILES[i].4 == 0
 }
 
 /// [`gemmq_launch`] on tile `i` of [`GEMMQ_TILES`].
@@ -1525,6 +1535,10 @@ pub(crate) struct GemmQ {
     pub(crate) ys: u32,
     pub(crate) mode: u32,
     pub(crate) seq: u32,
+    /// A pair's outputs also rounded to int8 rows here (`oq`) and their blocks' scales (`od`), as
+    /// `dq8_t` rounds them, for the int8 GEMM after it; 0: not.
+    pub(crate) oq: u64,
+    pub(crate) od: u64,
 }
 
 /// Rows per routed expert from which a pass's GGUF experts go to the device
@@ -7526,7 +7540,14 @@ mod tests {
             GgmlType::IQ3_XXS,
         ] {
             // (rows, outputs, inputs).
-            for (t, n_out, n_in) in [(9usize, 200usize, 256usize), (64, 1100, 512), (100, 330, 768), (300, 520, 1024)] {
+            // (The last: outputs in whole blocks of 32 but not of 64, for the pairs' rounding.)
+            for (t, n_out, n_in) in [
+                (9usize, 200usize, 256usize),
+                (64, 1100, 512),
+                (100, 330, 768),
+                (300, 520, 1024),
+                (150, 352, 512),
+            ] {
                 let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
                 let bytes2 = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
                 let (m, m2) = (
@@ -7559,7 +7580,18 @@ mod tests {
                     &stw as *const _ as *mut c_void,
                 ];
                 assert!(be.launch(k.dq8_t, ((ni / 32).div_ceil(8), tt), 256, &mut a));
-                let run = |tile: usize, wa: Wg, pair: Option<Wg>, mode: u32| -> Vec<f32> {
+                // The pairs' rounding of their outputs (`GemmQ::oq`), and `dq8_t`'s of the same.
+                let (mut oq, mut od, mut rq, mut rd) = (0u64, 0u64, 0u64, 0u64);
+                for (b, n) in [
+                    (&mut oq, t * n_out),
+                    (&mut od, t * n_out / 4),
+                    (&mut rq, t * n_out),
+                    (&mut rd, t * n_out / 4),
+                ] {
+                    assert_eq!(unsafe { be.cu.cuMemAlloc_v2(b, n.max(4)) }, 0);
+                }
+                let rounds = |tile: usize| n_out.is_multiple_of(32) && gemmq_pair_rounds(tile);
+                let run_q = |tile: usize, wa: Wg, pair: Option<Wg>, mode: u32, q8: bool| -> Vec<f32> {
                     let (f, g, threads, shm) = gemmq_launch_on(&k, pair.is_some(), tile, no, tt, ni).unwrap();
                     let pq = GemmQ {
                         xq,
@@ -7573,6 +7605,8 @@ mod tests {
                         ys: no,
                         mode,
                         seq: gemmq_seq(),
+                        oq: if q8 { oq } else { 0 },
+                        od: if q8 { od } else { 0 },
                     };
                     let wb = pair.unwrap_or(wa);
                     let mut a = [
@@ -7588,6 +7622,7 @@ mod tests {
                     assert!(be.dtoh(&mut y, dy));
                     y
                 };
+                let run = |tile: usize, wa: Wg, pair: Option<Wg>, mode: u32| run_q(tile, wa, pair, mode, false);
                 // x as rounded (d q per block), through the exact GEMM.
                 let mut qb = vec![0f32; t * n_in / 4];
                 let mut db = vec![0f32; t * nb * 2];
@@ -7650,7 +7685,40 @@ mod tests {
                             ps = ps.max(o.abs());
                         }
                         assert!(worst <= 2e-5 * ps, "{what} (pair, gelu {gelu}): {worst:e} of {ps:e}");
+                        if rounds(tile) {
+                            // The same outputs, and their rounding: `dq8_t`'s bytes and scales.
+                            let yq = run_q(tile, w, Some(w2), gelu, true);
+                            assert!(yq.iter().zip(&yp).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: outputs");
+                            let mut a = [
+                                &dy as *const _ as *mut c_void,
+                                &no as *const _ as *mut c_void,
+                                &no as *const _ as *mut c_void,
+                                &rq as *const _ as *mut c_void,
+                                &rd as *const _ as *mut c_void,
+                                &stw as *const _ as *mut c_void,
+                            ];
+                            assert!(be.launch(k.dq8_t, ((no / 32).div_ceil(8), tt), 256, &mut a));
+                            sync();
+                            let get = |d: u64, n: usize| {
+                                let mut v = vec![0f32; n];
+                                assert!(be.dtoh(&mut v, d));
+                                v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()
+                            };
+                            assert_eq!(
+                                get(oq, t * n_out / 4),
+                                get(rq, t * n_out / 4),
+                                "{what} (pair, gelu {gelu}): rounded bytes"
+                            );
+                            assert_eq!(
+                                get(od, t * n_out / 16),
+                                get(rd, t * n_out / 16),
+                                "{what} (pair, gelu {gelu}): rounded scales"
+                            );
+                        }
                     }
+                }
+                for b in [oq, od, rq, rd] {
+                    unsafe { be.cu.cuMemFree_v2(b) };
                 }
                 // In three planes (`dq8_p`, a GEMM per plane, the first storing and the others
                 // adding: the plans of a graph with `act_planes`): the product with x itself,
@@ -7697,6 +7765,7 @@ mod tests {
                                 ys: no,
                                 mode: (pl > 0) as u32,
                                 seq: gemmq_seq(),
+                                ..Default::default()
                             };
                             let mut a = [
                                 &w as *const _ as *mut c_void,
@@ -10125,6 +10194,7 @@ mod tests {
                                 ys: no,
                                 mode: 0,
                                 seq: gemmq_seq(),
+                                ..Default::default()
                             };
                             let mut a = [
                                 &w as *const _ as *mut c_void,
@@ -10181,6 +10251,7 @@ mod tests {
                                     ys: no,
                                     mode: gelu,
                                     seq: gemmq_seq(),
+                                    ..Default::default()
                                 };
                                 let wb = pair.unwrap_or(wa);
                                 let mut a = [

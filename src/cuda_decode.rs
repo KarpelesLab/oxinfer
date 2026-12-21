@@ -3954,7 +3954,8 @@ impl CudaBackend {
         let q8x_off = region(if q8 { gemm_in_max * tokens * planes } else { 4 });
         let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens * planes } else { 4 });
         let q8a_off = region((q8a_need * tokens * planes).max(4));
-        let q8y_on = q8 && planes == 1 && !pf;
+        // (Prefill plans: the int8 pairs' outputs rounded for the GEMM after them.)
+        let q8y_on = q8 && planes == 1 && (!pf || (gemm_i8 && super::gemm_pair() && epi_q8_on()));
         let q8y_off = region(if q8y_on { gemm_in_max * tokens } else { 4 });
         let q8yd_off = region(if q8y_on { gemm_in_max / 32 * 8 * tokens } else { 4 });
         let q8ad_off = region((q8a_need / 32 * 8 * tokens * planes).max(4));
@@ -4171,7 +4172,7 @@ impl CudaBackend {
             q8_last: Default::default(),
             q8_y: Default::default(),
             q8_made: Default::default(),
-            q8y: if q8 && planes == 1 && !pf {
+            q8y: if q8y_on {
                 (arena + q8y_off as u64, arena + q8yd_off as u64)
             } else {
                 (0, 0)
@@ -5292,6 +5293,7 @@ impl CudaPlan<'_> {
                 ys,
                 mode: (pl > 0) as u32,
                 seq: 0,
+                ..Default::default()
             };
             let shm = super::GEMMQX_SHMEM;
             let gu = |tab: u64, y: u64, n_out: u32| {
@@ -5408,14 +5410,45 @@ impl CudaPlan<'_> {
         let be = self.be;
         let (f, g, threads, shm) = super::gemmq_launch(k, w2.is_some(), n_out, tt, n_in)?;
         let (xa, xs, flag, fix) = (x.a, (x.ts / 4) as u32, pf.flag, pf.fix);
-        let (xq, xd) = self.q8x;
         let key = (xa, xs, n_in, tt);
         let (np, (qs, ds)) = (self.dense_planes(), self.q8p);
         let fresh = self.q8_last.get() == key && self.q8_np.get() >= np;
+        // (Rows the pair before rounded in its epilogue are in `q8y`.)
+        let in_y = fresh && self.q8_y.get();
+        let (xq, xd) = if in_y { self.q8y } else { self.q8x };
         self.q8_last.set(key);
+        self.q8_y.set(in_y);
         if !fresh {
             self.q8_np.set(np);
         }
+        // A pair whose output the next op, an int8 GEMM, takes as its input: its outputs rounded
+        // in its epilogue too, into `q8y`, the rows marked as made for that GEMM.
+        let (oq, od) = match (w2, self.ops.get(self.cur_op.get() + 1)) {
+            (
+                Some(_),
+                Some(&COp::Gmv {
+                    k: nk,
+                    x: nx,
+                    n_in: nn,
+                    w2: None,
+                    n_out: no,
+                    ..
+                }),
+            ) if np == 1
+                && !in_y
+                && self.q8y.0 != 0
+                && nx.a == y.a
+                && nx.ts == y.ts
+                && nn == n_out
+                && n_out.is_multiple_of(32)
+                && no > PF_MV_MAX_OUT
+                && nk.i8()
+                && super::gemmq_pair_rounds(super::gemmq_tile_for(true, n_out, tt, n_in)) =>
+            {
+                self.q8y
+            }
+            _ => (0, 0),
+        };
         // Plane `pl` of the rows: the first stores (or adds, as `mode` says), the others add.
         let p = |pl: u32| super::GemmQ {
             xq: xq + pl as u64 * qs,
@@ -5429,6 +5462,8 @@ impl CudaPlan<'_> {
             ys: (y.ts / 4) as u32,
             mode: if pl == 0 { mode } else { 1 },
             seq: super::gemmq_seq(),
+            oq,
+            od,
         };
         let grid = ((n_in / 32).div_ceil(8), tt);
         if np > 1 {
@@ -5445,13 +5480,18 @@ impl CudaPlan<'_> {
             );
         }
         let p = p(0);
-        Some(
-            (fresh || be.launch(k.dq8_t, grid, 256, &mut args![xa, n_in, xs, xq, xd, flag]))
-                && match w2 {
-                    Some(w2) => be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, w2, p, fix]),
-                    None => be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, p, fix]),
-                },
-        )
+        let ok = (fresh || be.launch(k.dq8_t, grid, 256, &mut args![xa, n_in, xs, xq, xd, flag]))
+            && match w2 {
+                Some(w2) => be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, w2, p, fix]),
+                None => be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, p, fix]),
+            };
+        if oq != 0 {
+            self.q8_last.set((y.a, (y.ts / 4) as u32, n_out, tt));
+            self.q8_y.set(true);
+            self.q8_np.set(1);
+            self.q8_made.set(true);
+        }
+        Some(ok)
     }
 
     /// A prefill plan's launch of `op` over the step's `t` tokens at once; None for the ops
