@@ -3617,8 +3617,9 @@ fn attention_kv<T: crate::kernels::KvElem>(
         return;
     }
     let group = if t * n_kv >= threads { rep } else { 1 };
+    // (Half caches too: the NEON kernels widen them as they load.)
     #[cfg(target_arch = "aarch64")]
-    if T::F32 && par && group == rep && t >= PREFILL_ATTN_MIN && crate::kernels::attn_neon() && !crate::kernels::attn_unblocked() {
+    if par && group == rep && t >= PREFILL_ATTN_MIN && crate::kernels::attn_neon() && !crate::kernels::attn_unblocked() {
         debug_assert!((0..t).all(|ti| hi_of(ti) <= cache.len));
         return attention_blocked(q, kv, nh, t, &lo_of, &hi_of, out);
     }

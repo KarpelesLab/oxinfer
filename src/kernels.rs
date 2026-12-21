@@ -1602,9 +1602,9 @@ pub mod simd {
     ///
     /// # Safety
     /// `q` covers `hd` values, `keys` `(n - 1) * stride + hd`, `out` `n`.
-    pub unsafe fn dots_neon(q: *const f32, hd: usize, keys: *const f32, stride: usize, n: usize, out: *mut f32) {
+    pub unsafe fn dots_neon<T: super::KvElem>(q: *const f32, hd: usize, keys: *const T, stride: usize, n: usize, out: *mut f32) {
         #[inline(always)]
-        unsafe fn pass<const K: usize>(q: *const f32, hd: usize, keys: *const f32, stride: usize, out: *mut f32) {
+        unsafe fn pass<T: super::KvElem, const K: usize>(q: *const f32, hd: usize, keys: *const T, stride: usize, out: *mut f32) {
             unsafe {
                 let chunks = hd / 8;
                 let z = vdupq_n_f32(0.0);
@@ -1613,8 +1613,8 @@ pub mod simd {
                     let (q0, q1) = (vld1q_f32(q.add(8 * i)), vld1q_f32(q.add(8 * i + 4)));
                     for (k, a) in acc.iter_mut().enumerate() {
                         let p = keys.add(k * stride + 8 * i);
-                        a[0] = vaddq_f32(a[0], vmulq_f32(q0, vld1q_f32(p)));
-                        a[1] = vaddq_f32(a[1], vmulq_f32(q1, vld1q_f32(p.add(4))));
+                        a[0] = vaddq_f32(a[0], vmulq_f32(q0, T::ld4(p)));
+                        a[1] = vaddq_f32(a[1], vmulq_f32(q1, T::ld4(p.add(4))));
                     }
                 }
                 for (k, acc) in acc.iter().enumerate() {
@@ -1623,7 +1623,7 @@ pub mod simd {
                     vst1q_f32(a.as_mut_ptr().add(4), acc[1]);
                     let mut s = a.iter().sum::<f32>();
                     for i in chunks * 8..hd {
-                        s += *q.add(i) * *keys.add(k * stride + i);
+                        s += *q.add(i) * (*keys.add(k * stride + i)).f32();
                     }
                     *out.add(k) = s;
                 }
@@ -1632,15 +1632,15 @@ pub mod simd {
         unsafe {
             let mut j = 0;
             while j + 8 <= n {
-                pass::<8>(q, hd, keys.add(j * stride), stride, out.add(j));
+                pass::<T, 8>(q, hd, keys.add(j * stride), stride, out.add(j));
                 j += 8;
             }
             if j + 4 <= n {
-                pass::<4>(q, hd, keys.add(j * stride), stride, out.add(j));
+                pass::<T, 4>(q, hd, keys.add(j * stride), stride, out.add(j));
                 j += 4;
             }
             while j < n {
-                pass::<1>(q, hd, keys.add(j * stride), stride, out.add(j));
+                pass::<T, 1>(q, hd, keys.add(j * stride), stride, out.add(j));
                 j += 1;
             }
         }
@@ -1658,12 +1658,12 @@ pub mod simd {
     /// `w` holds `rows` rows of `n` weights `ws` apart, `values` covers `(n - 1) * stride + hd`,
     /// `out` is `rows * hd`.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn weighted_values_neon(
+    pub unsafe fn weighted_values_neon<T: super::KvElem>(
         w: *const f32,
         ws: usize,
         rows: usize,
         n: usize,
-        values: *const f32,
+        values: *const T,
         stride: usize,
         hd: usize,
         out: *mut f32,
@@ -1671,11 +1671,11 @@ pub mod simd {
     ) -> usize {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn pass<const R: usize, const Q: usize>(
+        unsafe fn pass<T: super::KvElem, const R: usize, const Q: usize>(
             w: *const f32,
             ws: usize,
             n: usize,
-            values: *const f32,
+            values: *const T,
             stride: usize,
             hd: usize,
             out: *mut f32,
@@ -1693,7 +1693,7 @@ pub mod simd {
                 }
                 for j in 0..n {
                     let p = values.add(j * stride);
-                    let v: [float32x4_t; Q] = std::array::from_fn(|q| vld1q_f32(p.add(4 * q)));
+                    let v: [float32x4_t; Q] = std::array::from_fn(|q| T::ld4(p.add(4 * q)));
                     for (r, a) in acc.iter_mut().enumerate() {
                         let x = vld1q_dup_f32(w.add(r * ws + j));
                         for q in 0..Q {
@@ -1723,17 +1723,17 @@ pub mod simd {
                 let mut c = 0;
                 while c + 16 <= hd {
                     match g {
-                        4 => pass::<4, 4>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
-                        2 => pass::<2, 4>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
-                        _ => pass::<1, 4>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
+                        4 => pass::<T, 4, 4>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
+                        2 => pass::<T, 2, 4>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
+                        _ => pass::<T, 1, 4>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
                     }
                     c += 16;
                 }
                 while c + 4 <= hd {
                     match g {
-                        4 => pass::<4, 1>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
-                        2 => pass::<2, 1>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
-                        _ => pass::<1, 1>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
+                        4 => pass::<T, 4, 1>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
+                        2 => pass::<T, 2, 1>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
+                        _ => pass::<T, 1, 1>(wr, ws, n, values.add(c), stride, hd, or.add(c), add),
                     }
                     c += 4;
                 }
@@ -4175,6 +4175,12 @@ pub trait KvElem: Copy + Send + Sync + 'static {
     /// AVX-512F (inlined into such functions only); `p` covers 16 values.
     #[cfg(target_arch = "x86_64")]
     unsafe fn ld16(p: *const Self) -> std::arch::x86_64::__m512;
+    /// 4 values from `p`, widened.
+    ///
+    /// # Safety
+    /// `p` covers 4 values.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn ld4(p: *const Self) -> std::arch::aarch64::float32x4_t;
 }
 
 impl KvElem for f32 {
@@ -4194,6 +4200,12 @@ impl KvElem for f32 {
     unsafe fn ld16(p: *const f32) -> std::arch::x86_64::__m512 {
         // SAFETY: per the contract.
         unsafe { std::arch::x86_64::_mm512_loadu_ps(p) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn ld4(p: *const f32) -> std::arch::aarch64::float32x4_t {
+        // SAFETY: per the contract.
+        unsafe { std::arch::aarch64::vld1q_f32(p) }
     }
 }
 
@@ -4216,6 +4228,12 @@ impl KvElem for half::f16 {
         use std::arch::x86_64::*;
         // SAFETY: per the contract.
         unsafe { _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i)) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn ld4(p: *const half::f16) -> std::arch::aarch64::float32x4_t {
+        // SAFETY: per the contract (FCVTL widens each half exactly, as `to_f32`).
+        unsafe { simd::f16x4_to_f32(p as *const u16) }
     }
 }
 
@@ -4254,9 +4272,9 @@ pub fn dots<T: KvElem>(q: &[f32], keys: &[T], stride: usize, out: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if T::F32 && attn_neon() {
-        // SAFETY: T is f32; the lengths were checked above.
-        unsafe { simd::dots_neon(q.as_ptr(), hd, keys.as_ptr() as *const f32, stride, n, out.as_mut_ptr()) };
+    if attn_neon() {
+        // SAFETY: the lengths were checked above.
+        unsafe { simd::dots_neon(q.as_ptr(), hd, keys.as_ptr(), stride, n, out.as_mut_ptr()) };
         return;
     }
     for (j, o) in out.iter_mut().enumerate() {
@@ -4288,21 +4306,9 @@ pub fn weighted_values<T: KvElem>(w: &[f32], values: &[T], stride: usize, hd: us
         done = unsafe { simd::weighted_values(w.as_ptr(), n, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), false) };
     }
     #[cfg(target_arch = "aarch64")]
-    if T::F32 && attn_neon() {
-        // SAFETY: T is f32; the lengths were checked above.
-        done = unsafe {
-            simd::weighted_values_neon(
-                w.as_ptr(),
-                n,
-                rows,
-                n,
-                values.as_ptr() as *const f32,
-                stride,
-                hd,
-                out.as_mut_ptr(),
-                false,
-            )
-        };
+    if attn_neon() {
+        // SAFETY: the lengths were checked above.
+        done = unsafe { simd::weighted_values_neon(w.as_ptr(), n, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), false) };
     }
     if done == hd {
         return;
@@ -4337,21 +4343,9 @@ pub fn weighted_values_add<T: KvElem>(w: &[f32], ws: usize, n: usize, values: &[
         done = unsafe { simd::weighted_values(w.as_ptr(), ws, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), true) };
     }
     #[cfg(target_arch = "aarch64")]
-    if T::F32 && attn_neon() {
-        // SAFETY: T is f32; the lengths were checked above.
-        done = unsafe {
-            simd::weighted_values_neon(
-                w.as_ptr(),
-                ws,
-                rows,
-                n,
-                values.as_ptr() as *const f32,
-                stride,
-                hd,
-                out.as_mut_ptr(),
-                true,
-            )
-        };
+    if attn_neon() {
+        // SAFETY: the lengths were checked above.
+        done = unsafe { simd::weighted_values_neon(w.as_ptr(), ws, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), true) };
     }
     for r in 0..rows {
         let o = &mut out[r * hd + done..(r + 1) * hd];
