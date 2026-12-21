@@ -1723,6 +1723,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::step1x::tiny::run_transformer),
     );
     add(
+        "qwen-image-transformer",
+        &|d| oxinfer::qwen_image::tiny::write_transformer(d).unwrap(),
+        Box::new(oxinfer::qwen_image::tiny::run_transformer),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {

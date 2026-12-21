@@ -39,6 +39,8 @@
 pub mod caption;
 pub mod controlnet;
 pub mod sched;
+#[doc(hidden)]
+pub mod tiny;
 pub mod transformer;
 pub mod transformer21;
 mod v21;
