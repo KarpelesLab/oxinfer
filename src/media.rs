@@ -48,6 +48,103 @@ pub fn register(ctx: &mut RuntimeContext) {
     oxideav_webp::register(ctx);
 }
 
+/// The most pixels an image may have: Pillow's limit (`Image.MAX_IMAGE_PIXELS` twice, past
+/// which it raises `DecompressionBombError`), which the vision models' reference preprocessing
+/// runs under.
+pub const MAX_IMAGE_PIXELS: u64 = 178_956_970;
+
+/// The size an image's header gives (PNG, JPEG, GIF, BMP, WebP) and, for a PNG, the bytes of
+/// its filtered scanlines; None when `b` does not start as one of them or is cut short.
+fn header_size(b: &[u8]) -> Option<(u64, u64, Option<u64>)> {
+    let be32 = |o: usize| Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as u64);
+    let le16 = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as u64);
+    let le24 = |o: usize| Some(le16(o)? | (*b.get(o + 2)? as u64) << 16);
+    let le32 = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") && b.get(12..16) == Some(b"IHDR") {
+        let (w, h) = (be32(16)?, be32(20)?);
+        let (depth, color) = (*b.get(24)? as u64, *b.get(25)?);
+        let channels = match color {
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 1,
+        };
+        // (Each row: a filter byte and its samples, whole bytes.)
+        let row = (w * channels * depth).div_ceil(8) + 1;
+        return Some((w, h, Some(h.saturating_mul(row))));
+    }
+    if b.starts_with(b"GIF8") {
+        return Some((le16(6)?, le16(8)?, None));
+    }
+    if b.starts_with(b"BM") {
+        let (w, h) = (le32(18)? as i32, le32(22)? as i32);
+        return Some((w.unsigned_abs() as u64, h.unsigned_abs() as u64, None));
+    }
+    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        return match b.get(12..16)? {
+            b"VP8X" => Some((le24(24)? + 1, le24(27)? + 1, None)),
+            b"VP8L" => {
+                let bits = le32(21)? as u64;
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, None))
+            }
+            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff, None)),
+            _ => None,
+        };
+    }
+    if b.starts_with(&[0xff, 0xd8]) {
+        // The markers' segments, to the first start of frame.
+        let mut p = 2;
+        loop {
+            while *b.get(p)? != 0xff {
+                p += 1;
+            }
+            while *b.get(p)? == 0xff {
+                p += 1;
+            }
+            let m = *b.get(p)?;
+            p += 1;
+            if matches!(m, 0xd0..=0xd9 | 0x01) {
+                continue;
+            }
+            let len = u16::from_be_bytes(b.get(p..p + 2)?.try_into().ok()?) as usize;
+            if matches!(m, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                let h = u16::from_be_bytes(b.get(p + 3..p + 5)?.try_into().ok()?) as u64;
+                let w = u16::from_be_bytes(b.get(p + 5..p + 7)?.try_into().ok()?) as u64;
+                return Some((w, h, None));
+            }
+            p += len;
+        }
+    }
+    None
+}
+
+/// Refuses an encoded image whose header claims more than [`MAX_IMAGE_PIXELS`], or, for a PNG,
+/// more scanline bytes than its `len` bytes of deflate data can hold (deflate expands at most
+/// 1032 times): decoders size their buffers from the header before they read the data, so a
+/// 70-byte PNG claiming 16383 x 16383 pixels had one allocate a gigabyte.
+pub fn check_image_header(head: &[u8], len: u64) -> Result<()> {
+    let Some((w, h, filtered)) = header_size(head) else { return Ok(()) };
+    if w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+        bail!("image of {w} x {h} pixels: more than {MAX_IMAGE_PIXELS}");
+    }
+    if filtered.is_some_and(|f| f > len.saturating_mul(1100).saturating_add(1 << 20)) {
+        bail!("PNG of {w} x {h} pixels in {len} bytes: its data cannot hold them");
+    }
+    Ok(())
+}
+
+/// [`check_image_header`] of a file.
+fn check_image_file(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = f.metadata()?.len();
+    // (A JPEG's frame header can follow its EXIF and ICC segments: what is not in the first
+    // 256 KiB is left to the decoder's own limits.)
+    let mut head = Vec::new();
+    f.by_ref().take(256 << 10).read_to_end(&mut head)?;
+    check_image_header(&head, len).with_context(|| format!("decode image {}", path.display()))
+}
+
 /// Interleaved RGBA8 over the color `bg`, as RGB8 (Pillow's `BLEND` of `Paste.c`).
 fn over(rgba: &[u8], bg: [u8; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
@@ -109,6 +206,7 @@ impl Media {
     }
 
     pub fn load_image(&self, path: &Path) -> Result<RgbImage> {
+        check_image_file(path)?;
         if let Some(img) = jpeg_file(path)? {
             return Ok(img);
         }
@@ -126,6 +224,7 @@ impl Media {
     /// transparency: as it is), as Pillow's `Image.paste` with the alpha channel as its mask
     /// does: `(bg * (255 - a) + c * a) / 255`, rounded.
     pub fn load_image_over(&self, path: &Path, bg: [u8; 3]) -> Result<RgbImage> {
+        check_image_file(path)?;
         if let Some(img) = jpeg_file(path)? {
             return Ok(img);
         }
@@ -146,6 +245,7 @@ impl Media {
 
     /// [`Media::load_image`] for an encoded image in memory (PNG, JPEG, WebP, GIF, BMP).
     pub fn decode_image(&self, bytes: &[u8]) -> Result<RgbImage> {
+        check_image_header(bytes, bytes.len() as u64).context("decode image")?;
         if let Some(img) = jpeg_as_libjpeg(bytes) {
             return Ok(img);
         }

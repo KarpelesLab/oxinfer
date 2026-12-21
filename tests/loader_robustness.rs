@@ -1526,6 +1526,111 @@ fn sweep_model_configs() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Images (the decoders behind chat attachments and the image endpoints)
+
+#[cfg(feature = "media")]
+fn png_chunk(o: &mut Vec<u8>, t: &[u8], d: &[u8]) {
+    let crc = |b: &[u8]| {
+        let mut c = 0xffff_ffffu32;
+        for &x in b {
+            c ^= x as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    o.extend_from_slice(&(d.len() as u32).to_be_bytes());
+    let mut x = t.to_vec();
+    x.extend_from_slice(d);
+    o.extend_from_slice(&x);
+    o.extend_from_slice(&crc(&x).to_be_bytes());
+}
+
+/// An RGBA PNG whose header says `w` x `h`, with a few bytes of data.
+#[cfg(feature = "media")]
+fn png_claiming(w: u32, h: u32) -> Vec<u8> {
+    let mut o = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ih = w.to_be_bytes().to_vec();
+    ih.extend_from_slice(&h.to_be_bytes());
+    ih.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut o, b"IHDR", &ih);
+    png_chunk(&mut o, b"IDAT", &[0x78, 0x9c, 0x63, 0, 0, 0, 1, 0, 1]);
+    png_chunk(&mut o, b"IEND", &[]);
+    o
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn images_claiming_more_than_their_data_are_refused_before_decoding() {
+    let m = oxinfer::media::Media::new();
+    let dir = scratch("loader-images");
+    let gif = |w: u16, h: u16| {
+        let mut o = b"GIF89a".to_vec();
+        o.extend_from_slice(&w.to_le_bytes());
+        o.extend_from_slice(&h.to_le_bytes());
+        o.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2c, 0, 0, 0, 0]);
+        o.extend_from_slice(&w.to_le_bytes());
+        o.extend_from_slice(&h.to_le_bytes());
+        o.extend_from_slice(&[0, 2, 2, 0x44, 0x01, 0, 0x3b]);
+        o
+    };
+    let bmp = |w: i32, h: i32| {
+        let mut o = b"BM".to_vec();
+        o.extend_from_slice(&70u32.to_le_bytes());
+        o.extend_from_slice(&[0; 4]);
+        o.extend_from_slice(&54u32.to_le_bytes());
+        o.extend_from_slice(&40u32.to_le_bytes());
+        o.extend_from_slice(&w.to_le_bytes());
+        o.extend_from_slice(&h.to_le_bytes());
+        o.extend_from_slice(&[1, 0, 24, 0]);
+        o.extend_from_slice(&[0; 40]);
+        o
+    };
+    let webp_x = |w: u32, h: u32| {
+        let mut o = b"RIFF\x2e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        o.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+        o.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+        o.extend_from_slice(b"VP8L\x0a\x00\x00\x00\x2f\x0f\xc0\x03\x00\x00\x00\x00\x00\x00");
+        o
+    };
+    let jpeg = |w: u16, h: u16| {
+        let mut b = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jpeg_420.jpg")).unwrap();
+        let i = b.windows(2).position(|x| x == [0xff, 0xc0] || x == [0xff, 0xc2]).unwrap();
+        b[i + 5..i + 7].copy_from_slice(&h.to_be_bytes());
+        b[i + 7..i + 9].copy_from_slice(&w.to_be_bytes());
+        b
+    };
+    for (name, ext, b) in [
+        // (Before the check: a 1 GB buffer for the filtered scanlines, then "zlib stream ends".)
+        ("png 16383^2", "png", png_claiming(16383, 16383)),
+        ("png 8000^2", "png", png_claiming(8000, 8000)),
+        ("png 2^31^2", "png", png_claiming(1 << 31, 1 << 31)),
+        ("gif", "gif", gif(65535, 65535)),
+        ("bmp", "bmp", bmp(20000, -20000)),
+        ("webp", "webp", webp_x(16384, 16384)),
+        ("jpeg", "jpg", jpeg(65535, 65535)),
+    ] {
+        let r = bounded("decode_image", b.len(), || m.decode_image(&b).map(|_| ()));
+        assert!(r.is_err(), "{name}");
+        let p = dir.join(format!("i.{ext}"));
+        std::fs::write(&p, &b).unwrap();
+        assert!(bounded("load_image", b.len(), || m.load_image(&p).map(|_| ())).is_err(), "{name}");
+        assert!(
+            bounded("load_image_over", b.len(), || m.load_image_over(&p, [0; 3]).map(|_| ())).is_err(),
+            "{name}"
+        );
+    }
+    // The real pictures still decode, and a PNG as large as its data allows.
+    for f in ["jpeg_420.jpg", "jpeg_422_progressive.jpg"] {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(f);
+        m.load_image(&p).unwrap();
+        m.decode_image(&std::fs::read(&p).unwrap()).unwrap();
+    }
+    assert!(oxinfer::media::check_image_header(&png_claiming(4000, 4000), 64 << 10).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
 // Session snapshots (.oxsnap: `--load-session`, the prompt cache)
 
 thread_local! {
@@ -1915,6 +2020,63 @@ enum Kind {
     /// A session snapshot of `SNAPSHOT_FAMILIES[i]`, restored into its engine: its bytes or its
     /// footer mutated, the checksum computed again most of the time.
     Snapshot(usize),
+    /// An encoded image (PNG, JPEG), decoded from memory and from a file.
+    #[cfg(feature = "media")]
+    Image(&'static str),
+    /// An audio file (WAV), decoded.
+    #[cfg(feature = "media")]
+    Audio(&'static str),
+}
+
+/// A valid `w` x `h` RGBA PNG (its deflate stream of stored blocks).
+#[cfg(feature = "media")]
+fn png_valid(w: u32, h: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for y in 0..h {
+        raw.push(0);
+        raw.extend((0..w * 4).map(|x| (x * 7 + y * 13) as u8));
+    }
+    let mut z = vec![0x78, 0x01];
+    for (i, c) in raw.chunks(65535).enumerate() {
+        z.push((i + 1 == raw.len().div_ceil(65535)) as u8);
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut o = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ih = w.to_be_bytes().to_vec();
+    ih.extend_from_slice(&h.to_be_bytes());
+    ih.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut o, b"IHDR", &ih);
+    png_chunk(&mut o, b"IDAT", &z);
+    png_chunk(&mut o, b"IEND", &[]);
+    o
+}
+
+/// A 16-bit PCM WAV of `n` samples of `ch` channels at `rate`.
+#[cfg(feature = "media")]
+fn wav(n: usize, ch: u16, rate: u32) -> Vec<u8> {
+    let data: Vec<u8> = (0..n * ch as usize)
+        .flat_map(|i| (((i * 37) % 2000) as i16 - 1000).to_le_bytes())
+        .collect();
+    let mut o = b"RIFF".to_vec();
+    o.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    o.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00");
+    o.extend_from_slice(&ch.to_le_bytes());
+    o.extend_from_slice(&rate.to_le_bytes());
+    o.extend_from_slice(&(rate * 2 * ch as u32).to_le_bytes());
+    o.extend_from_slice(&(2 * ch).to_le_bytes());
+    o.extend_from_slice(&16u16.to_le_bytes());
+    o.extend_from_slice(b"data");
+    o.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    o.extend_from_slice(&data);
+    o
 }
 
 const SNAPSHOT_FAMILIES: [&str; 7] = ["llama", "qwen35moe", "qwen4", "ds4", "ds41", "mistral5", "inkling"];
@@ -2022,6 +2184,16 @@ fn seeds() -> Vec<Seed> {
     oxinfer::kimi::tiny::write_engine_model(&km);
     add_dir(&mut add, "kimi", &km);
     add(Kind::Tiktoken, "tiktoken".into(), tiktoken_model(40, 3).into_bytes());
+    #[cfg(feature = "media")]
+    {
+        for f in ["jpeg_420.jpg", "jpeg_422_progressive.jpg"] {
+            let b = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(f)).unwrap();
+            add(Kind::Image("jpg"), f.into(), b);
+        }
+        add(Kind::Image("png"), "rgba.png".into(), png_valid(13, 7));
+        add(Kind::Audio("wav"), "mono.wav".into(), wav(400, 1, 16000));
+        add(Kind::Audio("wav"), "stereo.wav".into(), wav(300, 2, 44100));
+    }
     // (Loading a model takes longer than parsing a header: the folders are seeds of their own,
     // where `LOADER_FUZZ_MODELS` is not 0.)
     if std::env::var("LOADER_FUZZ_MODELS").as_deref() != Ok("0") {
@@ -2083,6 +2255,21 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
             if let Ok(t) = oxinfer::kimi::tiktoken_tokenizer(dir) {
                 use_tokenizer(&t);
             }
+        }
+        #[cfg(feature = "media")]
+        Kind::Image(ext) => {
+            let m = oxinfer::media::Media::new();
+            let _ = m.decode_image(b);
+            let p = dir.join(format!("i.{ext}"));
+            std::fs::write(&p, b).unwrap();
+            let _ = m.load_image(&p);
+            let _ = m.load_image_over(&p, [1, 2, 3]);
+        }
+        #[cfg(feature = "media")]
+        Kind::Audio(ext) => {
+            let p = dir.join(format!("a.{ext}"));
+            std::fs::write(&p, b).unwrap();
+            let _ = oxinfer::media::Media::new().load_audio(&p, 16000);
         }
         Kind::Snapshot(i) => {
             use_snapshot(SNAPSHOT_FAMILIES[i], b, dir);
@@ -2248,4 +2435,26 @@ fn fuzz_loaders() {
     let _ = std::panic::take_hook();
     eprintln!("{runs} runs in {secs} s, {} failures", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn audio_headers_out_of_range_do_not_crash() {
+    let m = oxinfer::media::Media::new();
+    let dir = scratch("loader-audio");
+    let p = dir.join("a.wav");
+    let base = wav(64, 1, 16000);
+    std::fs::write(&p, &base).unwrap();
+    assert!(m.load_audio(&p, 16000).is_ok());
+    // fmt fields (channels, rate, byte rate, block align, bits) and the data size.
+    for (at, w) in [(22usize, 2usize), (24, 4), (28, 4), (32, 2), (34, 2), (40, 4), (4, 4), (16, 4)] {
+        for v in [0u64, 1, 3, 0xffff, 0xffff_ffff, 0x7fff_ffff] {
+            let mut b = base.clone();
+            b[at..at + w].copy_from_slice(&v.to_le_bytes()[..w]);
+            std::fs::write(&p, &b).unwrap();
+            let start = Instant::now();
+            let _ = bounded("load_audio", b.len(), || m.load_audio(&p, 16000).map(|s| s.len()));
+            assert!(start.elapsed() < Duration::from_secs(20), "{at} = {v}");
+        }
+    }
 }
