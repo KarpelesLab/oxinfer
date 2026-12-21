@@ -1950,6 +1950,11 @@ fn media_configs_with_bad_sizes_are_errors() {
         ),
         ("ltx", GEMMA, "/text_config/num_kv_shared_layers", json!(3)),
         ("ltx", GEMMA, "/text_config/bos_token_id", json!(1u64 << 20)),
+        ("whisper", "generation_config.json", "/decoder_start_token_id", json!(1u64 << 20)),
+        ("whisper", "generation_config.json", "/no_timestamps_token_id", json!(0)),
+        ("whisper", "generation_config.json", "/no_timestamps_token_id", json!(1u64 << 32)),
+        ("whisper", "generation_config.json", "/lang_to_id/<|en|>", json!(u64::MAX)),
+        ("whisper", "generation_config.json", "/task_to_id/transcribe", json!(1u64 << 20)),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)

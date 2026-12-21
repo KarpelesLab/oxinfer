@@ -189,8 +189,9 @@ impl Special {
                 .filter(|v| !v.is_null())
                 .or_else(|| cfg.get(k).filter(|v| !v.is_null()))
         };
-        let id =
-            |k: &str, token: &str| -> Option<u32> { get(k).and_then(|v| v.as_u64()).map(|v| v as u32).or_else(|| tok.token_to_id(token)) };
+        // (An id past 32 bits is kept past the vocabulary, refused below, not truncated.)
+        let id32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let id = |k: &str, token: &str| -> Option<u32> { get(k).and_then(|v| v.as_u64()).map(id32).or_else(|| tok.token_to_id(token)) };
         let eot = id("eos_token_id", "<|endoftext|>").context("no <|endoftext|> token")?;
         let sot = id("decoder_start_token_id", "<|startoftranscript|>").context("no <|startoftranscript|> token")?;
         let no_timestamps = id("no_timestamps_token_id", "<|notimestamps|>").context("no <|notimestamps|> token")?;
@@ -200,7 +201,7 @@ impl Special {
             task_to_id
                 .and_then(|t| t.get(name))
                 .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
+                .map(id32)
                 .or_else(|| tok.token_to_id(&format!("<|{name}|>")))
         };
         let mut languages: Vec<(String, u32)> = match get("lang_to_id").and_then(|v| v.as_object()) {
@@ -208,7 +209,7 @@ impl Special {
                 .iter()
                 .filter_map(|(k, v)| {
                     let code = k.strip_prefix("<|")?.strip_suffix("|>")?;
-                    Some((code.to_string(), v.as_u64()? as u32))
+                    Some((code.to_string(), id32(v.as_u64()?)))
                 })
                 .collect(),
             None => LANGUAGES
@@ -231,6 +232,29 @@ impl Special {
             .and_then(|v| v.as_u64())
             .map_or(max_target, |v| v as usize)
             .min(max_target);
+        // Each special token must be one of the vocabulary's: the decoder reads their rows and
+        // logits, and the timestamps follow `<|notimestamps|>` (`<|nospeech|>` before it).
+        let named = [
+            ("eos_token_id", Some(eot)),
+            ("decoder_start_token_id", Some(sot)),
+            ("prev_sot_token_id", sot_prev),
+        ];
+        for (k, v) in named
+            .into_iter()
+            .chain([("task_to_id", task("transcribe")), ("task_to_id", task("translate"))])
+        {
+            if let Some(v) = v
+                && v as usize >= vocab_size
+            {
+                bail!("generation config: {k} {v} is past the vocabulary of {vocab_size}");
+            }
+        }
+        if no_timestamps == 0 || no_timestamps as usize >= vocab_size {
+            bail!("generation config: no_timestamps_token_id {no_timestamps} is not within the vocabulary of {vocab_size}");
+        }
+        if let Some((c, v)) = languages.iter().find(|l| l.1 as usize >= vocab_size) {
+            bail!("generation config: the token of language {c} ({v}) is past the vocabulary of {vocab_size}");
+        }
         let s = Self {
             eot,
             sot,
