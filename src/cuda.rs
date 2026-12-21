@@ -1955,8 +1955,14 @@ impl CudaBackend {
         check(&cu, unsafe { cu.cuCtxSetCurrent(ctx) }, "cuCtxSetCurrent")?;
 
         // Compile the kernels for this device with NVRTC.
+        // (`DPREFETCH`: the one-token matvecs ask their rows into L2 while they wait for the
+        // kernel before them, on a discrete card only: `decode::pdl_kernels`.)
         let image = nvrtc_image(
-            &format!("{KERNEL_SRC}{}", include_str!("cuda_decode.cu")),
+            &format!(
+                "#define DPREFETCH {}\n{KERNEL_SRC}{}",
+                (integrated == 0) as u8,
+                include_str!("cuda_decode.cu")
+            ),
             "oxinfer.cu",
             (major, minor),
         )?;
@@ -1967,7 +1973,7 @@ impl CudaBackend {
             "cuModuleLoadData",
         )?;
         // The decode kernels that wait for the grids before them (`PDL_WAIT` in `cuda_decode.cu`).
-        pdl_mark(&cu, module, &decode::pdl_kernels());
+        pdl_mark(&cu, module, &decode::pdl_kernels(integrated != 0));
         let mut funcs = [std::ptr::null_mut(); 3];
         for (i, fname) in [c"gemm_bf", c"gemm_q8", c"gemm_q4"].iter().enumerate() {
             check(

@@ -139,8 +139,12 @@ template <> struct WC<3> : WCQ4<1> {};
 
 // Bytes from p asked into L2, a 128-byte line per lane at a time (a warp's weight rows while its
 // kernel waits for the grids before it, `PDL_WAIT`).
+// (`DPREFETCH` 0, an integrated device's module: nothing; see `pdl_kernels` in `cuda_decode.rs`.)
+#ifndef DPREFETCH
+#define DPREFETCH 1
+#endif
 __device__ __forceinline__ void dprefetch(const unsigned char* p, size_t bytes, unsigned int lane) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && DPREFETCH
     for (size_t o = (size_t)lane * 128; o < bytes; o += 32 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
 #endif
 }

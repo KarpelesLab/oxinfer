@@ -1885,28 +1885,30 @@ pub(super) fn mvqt_on() -> bool {
 
 /// The kernels of `cuda_decode.cu` that wait for the grids before them before they touch memory
 /// (`PDL_WAIT`): in a recorded step they take a programmatic edge (`PDL_FUNCS` in `cuda.rs`).
-pub(super) fn pdl_kernels() -> Vec<String> {
-    let mut v: Vec<String> = [
-        "dnorm",
-        "dnorm_rt",
-        "dnorm_q8",
-        "dqk_rope",
-        "dattn_combine",
-        "dgdn_conv",
-        "dgdn_conv_r",
-        "dgdn_rule",
-        "dgdn_rule_r",
-        "dew",
-        "dglu",
-        "dmv_bf",
-        "dmv_q8",
-        "dmv_q4",
-        "dmv_q4a",
-        "dmv_f32",
-        "dmv_f32_t",
-    ]
-    .map(String::from)
-    .to_vec();
+/// Not the matvecs and the Gated DeltaNet kernels on an integrated device: Qwen3.5-0.8B's
+/// one-token steps on a DGX Spark went from 137.7 to 135.4 tok/s with them (129.7 with the
+/// matvecs' prefetch, which such a device does not take: `DPREFETCH`), and level without.
+pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
+    let mut v: Vec<String> = ["dnorm", "dnorm_rt", "dnorm_q8", "dqk_rope", "dattn_combine", "dew", "dglu"]
+        .map(String::from)
+        .to_vec();
+    if !integrated {
+        v.extend(
+            [
+                "dgdn_conv",
+                "dgdn_conv_r",
+                "dgdn_rule",
+                "dgdn_rule_r",
+                "dmv_bf",
+                "dmv_q8",
+                "dmv_q4",
+                "dmv_q4a",
+                "dmv_f32",
+                "dmv_f32_t",
+            ]
+            .map(String::from),
+        );
+    }
     for (d, g) in [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)] {
         v.push(format!("dattn_{d}_{g}"));
     }
