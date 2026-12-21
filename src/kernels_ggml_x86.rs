@@ -13,7 +13,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use super::{Act, GgmlType, GgufMatrix, QK_K, decode_i8, e8m0_half, iq4xs_scale, q3k_scales, scale_min_k4, u32at, ue4m3_half_table};
-use crate::ggml::tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL, KVALUES_MXFP4};
+use crate::ggml::tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL, KVALUES_MXFP4,
+};
 use crate::kernels::simd::f16c_to_f32;
 use crate::quant::QBLOCK;
 use std::arch::x86_64::*;
@@ -65,7 +67,9 @@ unsafe fn signed(mag: __m256i, signs: u32) -> __m256i {
 /// Four 8-value grid entries (the IQ2 grids: one byte per value, lowest first) in element order.
 #[inline(always)]
 unsafe fn grid4x8(g: [u64; 4]) -> __m256i {
-    _mm256_loadu_si256(g.as_ptr() as *const __m256i)
+    // (Built in registers: a 32-byte load of four 8-byte stores still in flight cannot be
+    // forwarded from them.)
+    _mm256_set_epi64x(g[3] as i64, g[2] as i64, g[1] as i64, g[0] as i64)
 }
 
 /// The four sign bytes of a sub-block of IQ2_XXS / IQ3_XXS: 7-bit indices `l` of `aux` into the
@@ -342,10 +346,17 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
                 let sc = b[66 + ib];
                 s[2 * ib] = d * (0.5 + (sc & 0xF) as f32) * 0.25;
                 s[2 * ib + 1] = d * (0.5 + (sc >> 4) as f32) * 0.25;
-                let v = [0, 1, 2, 3].map(|l| super::u16at(b, 2 + 2 * (4 * ib + l)));
-                let g = v.map(|v| IQ2XS_GRID[(v & 511) as usize]);
-                let k = v.map(|v| KSIGNS_IQ2XS[(v >> 9) as usize]);
-                st(q, 32 * ib, signed(grid4x8(g), u32::from_le_bytes(k)));
+                // The four 16-bit codes in one load (an array `map` here was not inlined).
+                let w = p.add(2 + 8 * ib).cast::<u64>().read_unaligned();
+                let v = |l: u32| (w >> (16 * l)) as u32 & 0xFFFF;
+                let g = [
+                    IQ2XS_GRID[(v(0) & 511) as usize],
+                    IQ2XS_GRID[(v(1) & 511) as usize],
+                    IQ2XS_GRID[(v(2) & 511) as usize],
+                    IQ2XS_GRID[(v(3) & 511) as usize],
+                ];
+                let k = |l: u32| (KSIGNS_IQ2XS[(v(l) >> 9) as usize] as u32) << (8 * l);
+                st(q, 32 * ib, signed(grid4x8(g), k(0) | k(1) | k(2) | k(3)));
             }
             false
         }
@@ -357,7 +368,10 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
                 s[2 * ib] = d * (0.5 + (sc & 0xF) as f32) * 0.25;
                 s[2 * ib + 1] = d * (0.5 + (sc >> 4) as f32) * 0.25;
                 let h = b[66 + ib] as usize;
-                let g = [0, 1, 2, 3].map(|l| IQ2S_GRID[b[2 + 4 * ib + l] as usize | ((h << (8 - 2 * l)) & 0x300)]);
+                let lo = u32at(b, 2 + 4 * ib) as usize;
+                // (Spelled out: an array `map` here was not inlined.)
+                let i = |l: usize| ((lo >> (8 * l)) & 255) | ((h << (8 - 2 * l)) & 0x300);
+                let g = [IQ2S_GRID[i(0)], IQ2S_GRID[i(1)], IQ2S_GRID[i(2)], IQ2S_GRID[i(3)]];
                 st(q, 32 * ib, signed(grid4x8(g), u32at(b, 34 + 4 * ib)));
             }
             false
@@ -369,8 +383,10 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
                 let aux = u32at(b, 66 + 4 * ib);
                 s[2 * ib] = d * (0.5 + (aux >> 28) as f32) * 0.5;
                 s[2 * ib + 1] = s[2 * ib];
-                let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.add(2 + 8 * ib) as *const __m128i));
-                let g = _mm256_i32gather_epi32::<4>(IQ3XXS_GRID.as_ptr() as *const i32, idx);
+                // Eight scalar loads: a gather of eight took longer.
+                let w = p.add(2 + 8 * ib).cast::<u64>().read_unaligned();
+                let e = |l: u32| IQ3XXS_GRID[((w >> (8 * l)) & 255) as usize] as i32;
+                let g = _mm256_setr_epi32(e(0), e(1), e(2), e(3), e(4), e(5), e(6), e(7));
                 st(q, 32 * ib, signed(g, ksigns4(aux)));
             }
             false
@@ -389,6 +405,48 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
                 let hi = _mm256_and_si256(_mm256_cmpeq_epi32(h, hbit), _mm256_set1_epi32(256));
                 let g = _mm256_i32gather_epi32::<4>(IQ3S_GRID.as_ptr() as *const i32, _mm256_or_si256(lo, hi));
                 st(q, 32 * ib, signed(g, u32at(b, 74 + 4 * ib)));
+            }
+            false
+        }
+        // `8 * grid + delta` (grid bytes -1, 0 or 1; delta +-1 per 8 or 32 values): the bytes
+        // times 8 by a 16-bit shift whose spill into the next byte the mask drops.
+        IQ1_S => {
+            debug_assert!(b.len() >= 50);
+            let d = f16at(b, 0);
+            for ib in 0..8 {
+                let qh = super::u16at(b, 34 + 2 * ib) as usize;
+                s[2 * ib] = d * (2 * ((qh >> 12) & 7) + 1) as f32 * 0.125;
+                s[2 * ib + 1] = s[2 * ib];
+                let lo = u32at(b, 2 + 4 * ib) as usize;
+                let i = |l: usize| ((lo >> (8 * l)) & 255) | (((qh >> (3 * l)) & 7) << 8);
+                let g = grid4x8([IQ1S_GRID[i(0)], IQ1S_GRID[i(1)], IQ1S_GRID[i(2)], IQ1S_GRID[i(3)]]);
+                let delta = _mm256_set1_epi8(if qh & 0x8000 != 0 { -1 } else { 1 });
+                let g8 = _mm256_and_si256(_mm256_slli_epi16::<3>(g), _mm256_set1_epi8(-8));
+                st(q, 32 * ib, _mm256_add_epi8(g8, delta));
+            }
+            false
+        }
+        IQ1_M => {
+            debug_assert!(b.len() >= 56);
+            let sc = [super::u16at(b, 48), super::u16at(b, 50), super::u16at(b, 52), super::u16at(b, 54)];
+            let d = f16c_to_f32((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+            for ib in 0..8 {
+                let sv = sc[ib / 2] >> (6 * (ib % 2));
+                s[2 * ib] = d * (2 * (sv & 7) + 1) as f32 * 0.125;
+                s[2 * ib + 1] = d * (2 * ((sv >> 3) & 7) + 1) as f32 * 0.125;
+                let (h0, h1) = (b[32 + 2 * ib] as usize, b[32 + 2 * ib + 1] as usize);
+                let lo = u32at(b, 4 * ib) as usize;
+                let g = grid4x8([
+                    IQ1S_GRID[(lo & 255) | ((h0 << 8) & 0x700)],
+                    IQ1S_GRID[((lo >> 8) & 255) | ((h0 << 4) & 0x700)],
+                    IQ1S_GRID[((lo >> 16) & 255) | ((h1 << 8) & 0x700)],
+                    IQ1S_GRID[((lo >> 24) & 255) | ((h1 << 4) & 0x700)],
+                ]);
+                // -1 or +1 in every byte of an 8-value group.
+                let dm = |h: usize, bit: usize| if h & bit != 0 { -1i64 } else { 0x0101_0101_0101_0101 };
+                let delta = _mm256_set_epi64x(dm(h1, 0x80), dm(h1, 0x08), dm(h0, 0x80), dm(h0, 0x08));
+                let g8 = _mm256_and_si256(_mm256_slli_epi16::<3>(g), _mm256_set1_epi8(-8));
+                st(q, 32 * ib, _mm256_add_epi8(g8, delta));
             }
             false
         }
@@ -1108,7 +1166,7 @@ unsafe fn unpack_blocks(kind: GgmlType, blocks: &[u8], u: &mut LaneRow, starts: 
             }
         };
     }
-    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL)
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4)
 }
 
 #[inline(always)]
@@ -1322,7 +1380,7 @@ pub(super) unsafe fn unpack_cols_i8(kind: GgmlType, blocks: &[u8], q: *mut i8, s
             }
         };
     }
-    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL)
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4)
 }
 
 #[inline(always)]
