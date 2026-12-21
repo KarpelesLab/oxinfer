@@ -1668,6 +1668,10 @@ struct QP { uint nh; uint nkv; uint hd; uint half_rot; uint q_stride; uint k_off
 // A cache entry of type KT (the general plans' caches are f32, or half rows with `gpu_kv=f16`:
 // clamped to half's range).
 template <typename KT> inline KT kv_store(float v) { return KT(v); }
+// A ring cache's twin row (`QP::_p1`: the ring's rows r, of a buffer of 2r rows; rows s and s + r
+// hold the same position, so that the window before any position is consecutive rows; 0: none):
+// the row a key or value written at row s goes to too.
+inline uint kv_twin(uint s, uint r) { return s >= r ? s - r : s + r; }
 template <> inline half kv_store<half>(float v) { return half(clamp(v, -65504.f, 65504.f)); }
 template <typename CS, typename KT = float>
 inline void qk_rope_body(device const float* qkv, device float* qo, device KT* kc, device KT* vc, device const float* qn,
@@ -1761,6 +1765,7 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
             }
             if (kind == 2) {
                 vc[((ulong)pos * p.nkv + hh) * hd + d] = kv_store<KT>(v);
+                if (p._p1 != 0) vc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + d] = kv_store<KT>(v);
                 if (p._p0 != 0) vh[((ulong)pos * p.nkv + hh) * hd + d] = half(clamp(v, -65504.f, 65504.f));
             } else {
                 buf[d] = v;
@@ -1787,6 +1792,7 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
             if (kind == 0) qo[hh * hd + d] = v;
             else {
                 kc[((ulong)pos * p.nkv + hh) * hd + d] = kv_store<KT>(v);
+                if (p._p1 != 0) kc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + d] = kv_store<KT>(v);
                 if (p._p0 != 0) kh[((ulong)pos * p.nkv + hh) * hd + d] = half(clamp(v, -65504.f, 65504.f));
             }
         }
@@ -1808,6 +1814,7 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
     }
     if (kind == 2) {
         vc[((ulong)pos * p.nkv + hh) * hd + i] = kv_store<KT>(v);
+                if (p._p1 != 0) vc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + i] = kv_store<KT>(v);
         if (p._p0 != 0) vh[((ulong)pos * p.nkv + hh) * hd + i] = half(clamp(v, -65504.f, 65504.f));
         return;
     }
@@ -1830,6 +1837,7 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
     if (kind == 0) qo[hh * hd + i] = v;
     else {
         kc[((ulong)pos * p.nkv + hh) * hd + i] = kv_store<KT>(v);
+                if (p._p1 != 0) kc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + i] = kv_store<KT>(v);
         if (p._p0 != 0) kh[((ulong)pos * p.nkv + hh) * hd + i] = half(clamp(v, -65504.f, 65504.f));
     }
 }
@@ -2057,6 +2065,7 @@ inline void attnr_prep(device const float* qkv, device float* qo, device KT* kc,
             KT st = kv_store<KT>(o);
             vnew[i] = float(st);
             if (writer) vc[((ulong)rp.pos * rp.nkv + kvh) * HD + i] = st;
+            if (writer && rp._p1 != 0) vc[((ulong)kv_twin(rp.pos, rp._p1) * rp.nkv + kvh) * HD + i] = st;
             continue;
         }
         threadgroup const float* b = buf + r * HD;
@@ -2080,6 +2089,7 @@ inline void attnr_prep(device const float* qkv, device float* qo, device KT* kc,
             KT st = kv_store<KT>(o);
             knew[i] = float(st);
             if (writer) kc[((ulong)rp.pos * rp.nkv + kvh) * HD + i] = st;
+            if (writer && rp._p1 != 0) kc[((ulong)kv_twin(rp.pos, rp._p1) * rp.nkv + kvh) * HD + i] = st;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -4015,6 +4015,10 @@ pub(crate) struct MetalPlan<'b> {
     /// Caches the device holds as half rows (`gpu_kv=f16`): those read only by attention the
     /// half kernels cover (not QSA's), with matrix units for the prefill plans' attention.
     kv_half: Vec<bool>,
+    /// Per KV cache: the positions of its device copy's ring (0: a row per position; see
+    /// `KvMirror::ring`) and the window its readers attend over.
+    ring: Vec<usize>,
+    kv_window: Vec<usize>,
     rope_halves: Vec<usize>,
     input2: Option<(usize, usize)>,
     states: Vec<usize>,
@@ -4080,13 +4084,37 @@ impl Drop for MetalPlan<'_> {
     }
 }
 
+/// Positions a sliding layer's ring holds past its window (`KvMirror::ring`): 1024 (as
+/// Inkling-2's), at least a step's tokens (`tokens`), so that a step's queries never read a row
+/// its own keys overwrote; a cut back of up to this many positions less the step's finds the
+/// window's rows still on the device, a longer one copies them again from the host.
+/// `OXINFER_KV_RING=N`: N (tests: rings that wrap often), `0`: no rings.
+fn ring_slack(tokens: usize) -> usize {
+    match std::env::var("OXINFER_KV_RING").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(n) => n.max(tokens),
+        None => tokens.max(1024),
+    }
+}
+
 /// Device copies of a session's KV caches.
 struct KvMirror {
     k: Id,
     v: Id,
-    /// Positions the buffers hold, and how many match the host cache.
+    /// Rows the buffers hold, and how many positions match the host cache (`lo .. synced`, `lo`
+    /// 0 but for a ring).
     cap: usize,
     synced: usize,
+    /// A sliding layer's ring ([`MetalPlan::ring`]; 0: a row per position): `ring` positions in
+    /// buffers of `2 ring` rows once they wrap ([`Self::full`]), position `p` at rows `p % ring`
+    /// and `p % ring + ring`, so that the rows of any `ring` consecutive positions are
+    /// consecutive from row `p % ring` (the kernels see positions less [`MetalPlan::kv_shift`]).
+    /// Until then (`cap` below `2 ring`) a row per position.
+    ring: usize,
+    lo: usize,
+    /// The positions up to which the passes since the last sync may have written (a ring's rows
+    /// of the positions before `hi - ring` hold later ones).
+    hi: usize,
     /// Bytes of each buffer.
     bytes: usize,
     /// Half rows (`gpu_kv=f16`, [`MetalPlan::kv_half`]) rather than f32 ones.
@@ -4098,13 +4126,38 @@ struct KvMirror {
     release: (MsgVoid, Sel),
 }
 
+/// A session's device copy of a KV cache as the kernels take it: the key and value buffers and
+/// the rows of its ring when it wraps ([`KvMirror::full`], 0 otherwise).
+type KvB = (Id, Id, u32);
+
 impl KvMirror {
-    /// Appends rows `from .. from + n` (of `row` values) of the keys and values to the host
+    /// Whether the copy is a ring that wraps (its `2 ring` rows).
+    fn full(&self) -> bool {
+        self.ring > 0 && self.cap >= 2 * self.ring
+    }
+
+    fn kvb(&self) -> KvB {
+        (self.k, self.v, if self.full() { self.ring as u32 } else { 0 })
+    }
+
+    /// The runs `(first position, first row, rows)` positions `from .. from + n` take.
+    fn runs(&self, from: usize, n: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+        crate::gpu::decode::ring_runs(from, from + n, if self.full() { self.ring } else { 0 })
+    }
+
+    /// Appends the keys and values of positions `from .. from + n` (of `row` values) to the host
     /// cache `c` (converted to f32 from half rows).
     ///
     /// # Safety
     /// The rows are in the buffers and no pass in flight writes them.
     unsafe fn push_to(&self, f: &Fns, c: &mut crate::model::LayerCache, from: usize, n: usize, row: usize) {
+        for (_, r, k) in self.runs(from, n) {
+            unsafe { self.push_rows(f, c, r, k, row) };
+        }
+    }
+
+    /// [`Self::push_to`] of rows `from .. from + n` of the buffers.
+    unsafe fn push_rows(&self, f: &Fns, c: &mut crate::model::LayerCache, from: usize, n: usize, row: usize) {
         let r = from * row..(from + n) * row;
         if self.half {
             let (k, v) = unsafe {
@@ -4125,12 +4178,23 @@ impl KvMirror {
         }
     }
 
-    /// Writes host rows from row `from` on (`row` values each) into the keys (`v` false) or
-    /// values.
+    /// Writes the host rows of positions `from` on (`row` values each) into the keys (`v` false)
+    /// or values: a ring's twice ([`Self::ring`]).
     ///
     /// # Safety
     /// The buffers hold the rows and no pass in flight uses them.
     unsafe fn store(&self, f: &Fns, v: bool, from: usize, row: usize, src: &[f32]) {
+        for (p, r, n) in self.runs(from, src.len() / row) {
+            let rows = &src[(p - from) * row..(p - from + n) * row];
+            unsafe { self.store_rows(f, v, r, row, rows) };
+            if self.full() {
+                unsafe { self.store_rows(f, v, r + self.ring, row, rows) };
+            }
+        }
+    }
+
+    /// [`Self::store`] into rows `from` on of the buffers.
+    unsafe fn store_rows(&self, f: &Fns, v: bool, from: usize, row: usize, src: &[f32]) {
         let b = if v { self.v } else { self.k };
         if self.half {
             let d = unsafe { std::slice::from_raw_parts_mut((f.contents(b) as *mut half::f16).add(from * row), src.len()) };
@@ -7335,6 +7399,8 @@ impl MetalBackend {
             capture: g.capture.map(|(v, n)| (byte(v), n)),
             kv: g.kv.clone(),
             kv_half,
+            ring: crate::gpu::decode::kv_rings(g, ring_slack(tokens)),
+            kv_window: (0..g.kv.len()).map(|i| g.kv_window.get(i).copied().unwrap_or(0)).collect(),
             rope_halves: g.rope_halves.clone(),
             input2: g.input2.map(|(v, n)| (byte(v), n)),
             states: g.states.clone(),
@@ -7767,10 +7833,15 @@ impl MetalPlan<'_> {
     /// Brings the device KV copies in line with the host caches (`pos` positions each) and makes
     /// room for `t` more positions.
     fn sync_kv(&self, slot: &mut MetalSlot, kv: &mut [&mut crate::model::LayerCache], pos: usize, t: usize) -> bool {
+        let mut grew = false;
         for (i, (m, c)) in slot.kv.iter_mut().zip(kv.iter_mut()).enumerate() {
             let row = self.kv[i].0 * self.kv[i].1;
             if c.len != pos || c.n_kv * c.hd != row {
                 return false;
+            }
+            // A ring's rows of the positions before `hi - ring` hold later ones now.
+            if m.ring > 0 {
+                m.lo = m.lo.max(m.hi.saturating_sub(m.ring));
             }
             // A truncation (rewind) since the last step invalidates the copy from there on, even
             // if the host cache has grown back past it.
@@ -7784,8 +7855,26 @@ impl MetalPlan<'_> {
                 }
                 m.half = self.kv_half[i];
             }
-            if m.cap < pos + t && !self.grow_mirror(m, row, m.synced, pos + t) {
-                return false;
+            // A ring's rows: a row per position while the window before the step starts in
+            // its first `ring` rows and the step ends in its `2 ring` (no shift), else all.
+            let need_rows = match m.ring {
+                0 => pos + t,
+                r if pos.saturating_sub(self.kv_window[i]) < r && pos + t <= 2 * r => pos + t,
+                r => 2 * r,
+            };
+            if m.cap < need_rows {
+                if !self.grow_mirror(m, row, m.synced, need_rows) {
+                    return false;
+                }
+                grew = true;
+            }
+            if m.ring > 0 {
+                // The window's rows before `pos`: when the copy lost some (a cut back past what
+                // the ring holds, positions the host computed), all of them again.
+                let need = pos.saturating_sub(self.kv_window[i]);
+                if m.lo > need || m.synced < need {
+                    (m.lo, m.synced) = (need, need);
+                }
             }
             if m.synced < c.len {
                 let (hk, hv) = c.data();
@@ -7797,12 +7886,27 @@ impl MetalPlan<'_> {
                 m.synced = c.len;
             }
             c.kept = c.len;
+            m.hi = pos + t;
+        }
+        if grew && trace() {
+            let bytes: usize = slot.kv.iter().map(|m| 2 * m.bytes).sum();
+            eprintln!("[metal decode: KV copies of {} MB for {} positions]", bytes >> 20, pos + t);
         }
         true
     }
 }
 
 impl MetalPlan<'_> {
+    /// What the kernels of a pass from position `p0` take from the positions of cache `kv` (a
+    /// ring that wraps, `b.2` rows: the multiple of them before the window of `p0`, whose
+    /// positions less it are rows of the buffers, `KvMirror::ring`; 0 for the others).
+    fn kv_shift(&self, kv: usize, b: &KvB, p0: usize) -> usize {
+        match b.2 as usize {
+            0 => 0,
+            r => p0.saturating_sub(self.kv_window[kv]) / r * r,
+        }
+    }
+
     /// Makes room for `need` positions in a device KV copy (rows of `row` floats), keeping its
     /// first `valid` rows.
     fn grow_mirror(&self, m: &mut KvMirror, row: usize, valid: usize, need: usize) -> bool {
@@ -7819,7 +7923,11 @@ impl MetalPlan<'_> {
         // Room for at least one more token (a prompt of a power-of-two length is followed by
         // decoding: no reallocation and copy on its first step), and an eighth more for the
         // decoding after a prompt (not the next power of two: GBs unused at long contexts).
-        let cap = (need + 1 + need / 8).next_multiple_of(256);
+        // (A ring's `2 ring` rows at most.)
+        let mut cap = (need + 1 + need / 8).next_multiple_of(256);
+        if m.ring > 0 {
+            cap = cap.min(2 * m.ring);
+        }
         let bytes = cap * row * if half { 2 } else { 4 };
         let (k, v, resident) = kv_pool_take(bytes, m.res.as_ref()).unwrap_or_else(|| unsafe {
             (
@@ -7837,11 +7945,26 @@ impl MetalPlan<'_> {
             return false;
         }
         if valid > 0 {
-            unsafe {
-                // (Rows of half values: row is even, nkv * hd with hd a multiple of 32.)
-                let n = valid * row / if half { 2 } else { 1 };
-                super::par_copy(self.f.contents(k) as *mut f32, self.f.contents(m.k) as *const f32, n);
-                super::par_copy(self.f.contents(v) as *mut f32, self.f.contents(m.v) as *const f32, n);
+            // (Rows of half values: row is even, nkv * hd with hd a multiple of 32.)
+            let fl = row / if half { 2 } else { 1 };
+            let copy = |from: usize, to: usize, n: usize| unsafe {
+                for (d, s) in [(k, m.k), (v, m.v)] {
+                    let (d, s) = (self.f.contents(d) as *mut f32, self.f.contents(s) as *const f32);
+                    super::par_copy(d.add(to * fl), s.add(from * fl), n * fl);
+                }
+            };
+            copy(0, 0, valid);
+            // A ring that comes to wrap (its old rows a row per position): rows `s` and `s +
+            // ring` both hold the later of positions `s` and `s + ring` the old rows have.
+            let r = m.ring;
+            if r > 0 && cap >= 2 * r {
+                let a = valid.saturating_sub(r);
+                if valid.min(r) > a {
+                    copy(a, a + r, valid.min(r) - a);
+                }
+                if valid > r {
+                    copy(r, 0, valid - r);
+                }
             }
         }
         if let Some(r) = &m.res {
@@ -7868,12 +7991,17 @@ impl MetalPlan<'_> {
             let release = (self.f.void, self.f.s_release);
             slot.0 = Some(Box::new(MetalSlot {
                 plan: self.id,
-                kv: (0..self.kv.len())
-                    .map(|_| KvMirror {
+                kv: self
+                    .ring
+                    .iter()
+                    .map(|&ring| KvMirror {
                         k: std::ptr::null_mut(),
                         v: std::ptr::null_mut(),
                         cap: 0,
                         synced: 0,
+                        ring,
+                        lo: 0,
+                        hi: 0,
                         bytes: 0,
                         half: false,
                         res: self.be.residency.clone(),
@@ -7970,7 +8098,7 @@ impl MetalPlan<'_> {
 
     /// Encodes one op of a multi-token plan for `t` tokens at positions `pos..`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_multi(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvb: &[(Id, Id)], stb: &[(Id, usize)], pos: usize, t: usize) {
+    fn encode_multi(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvb: &[KvB], stb: &[(Id, usize)], pos: usize, t: usize) {
         match op {
             MOp::Barrier => e.barrier(),
             MOp::HcPostNorm { .. } => Self::encode_hc_post(e, op, arena, consts, t),
@@ -8283,7 +8411,8 @@ impl MetalPlan<'_> {
             } => {
                 let (pipe, sq, so, cs) = tk.expect("multi-token rope");
                 let mut p = *p;
-                p.pos = pos as u32;
+                p.pos = (pos - self.kv_shift(*kv, &kvb[*kv], pos)) as u32;
+                p._p[1] = kvb[*kv].2;
                 let half = half.filter(|h| pos + t <= h.2);
                 p._p[0] = half.is_some() as u32;
                 e.pipe(pipe);
@@ -8429,6 +8558,7 @@ impl MetalPlan<'_> {
                 ..
             } => {
                 let (sq, so, sg) = tk.expect("multi-token attention");
+                let shift = self.kv_shift(*kv, &kvb[*kv], pos);
                 for j in 0..t {
                     let list = qsa_list(sel, pos + j);
                     // Token j attends to the positions up to its own, split as a single-token
@@ -8445,8 +8575,8 @@ impl MetalPlan<'_> {
                         ),
                     };
                     let mut p = *p;
-                    p.len = len as u32;
-                    p.lo = lo as u32;
+                    p.len = (len - shift) as u32;
+                    p.lo = (lo - shift) as u32;
                     let mut pipe = *pipe;
                     if let (Some(sl), Some(s)) = (list, sel) {
                         (pipe, p.len, p.lo) = (sl.0, sl.2 as u32, 0);
@@ -8891,7 +9021,7 @@ impl MetalPlan<'_> {
         op: &MOp,
         arena: Id,
         consts: Id,
-        kvb: &[(Id, Id)],
+        kvb: &[KvB],
         stb: &[(Id, usize)],
         pos: usize,
         t: usize,
@@ -9515,7 +9645,7 @@ impl MetalPlan<'_> {
                 cache_half,
             } => {
                 let mut a = *a;
-                a[0] = pos as u32;
+                a[0] = (pos - self.kv_shift(*kv, &kvb[*kv], pos)) as u32;
                 a[1] = t as u32;
                 let mma = half.filter(|h| pos + t <= h.2);
                 let (pipe, qt, threads) = if mma.is_some() || *cache_half {
@@ -9550,12 +9680,13 @@ impl MetalPlan<'_> {
             } => {
                 let lo = if *window > 0 { pos.saturating_sub(*window) } else { 0 };
                 if pos > lo && pos + t <= *cap {
+                    let shift = self.kv_shift(*kv, &kvb[*kv], pos);
                     e.pipe(*pipe);
                     e.buf(kvb[*kv].0, 0, 0);
                     e.buf(kvb[*kv].1, 0, 1);
                     e.buf(arena, *kh, 2);
                     e.buf(arena, *vh, 3);
-                    e.bytes(&[*n4, lo as u32], 4);
+                    e.bytes(&[*n4, (lo - shift) as u32], 4);
                     e.dispatch_flat(*n4 as usize, pos - lo, 256);
                 }
             }
@@ -9571,7 +9702,7 @@ impl MetalPlan<'_> {
                 a,
             } => {
                 let mut a = *a;
-                a[0] = pos as u32;
+                a[0] = (pos - self.kv_shift(*kv, &kvb[*kv], pos)) as u32;
                 e.pipe(*pipe);
                 e.buf(arena, *q, 0);
                 e.buf(kvb[*kv].0, 0, 1);
@@ -10085,7 +10216,7 @@ impl MetalPlan<'_> {
     /// The recurrent states are read from `sti` and written to `stb` (the same but in greedy
     /// chains).
     #[allow(clippy::too_many_arguments)]
-    fn encode_one(&self, e: &FastEnc, op: &MOp, kvb: &[(Id, Id)], stb: &[(Id, usize)], sti: &[(Id, usize)], pos: usize, cs: &[f32]) {
+    fn encode_one(&self, e: &FastEnc, op: &MOp, kvb: &[KvB], stb: &[(Id, usize)], sti: &[(Id, usize)], pos: usize, cs: &[f32]) {
         let (arena, consts) = (self.arena, self.consts);
         match op {
             MOp::Barrier => e.barrier(),
@@ -10255,7 +10386,8 @@ impl MetalPlan<'_> {
                 ..
             } => {
                 let mut p = *p;
-                p.pos = pos as u32;
+                p.pos = (pos - self.kv_shift(*kv, &kvb[*kv], pos)) as u32;
+                p._p[1] = kvb[*kv].2;
                 e.pipe(*pipe);
                 e.buf(arena, *qkv, 0);
                 e.buf(arena, *qo, 1);
@@ -10512,9 +10644,10 @@ impl MetalPlan<'_> {
                 v,
                 ..
             } => {
+                let shift = self.kv_shift(*kv, &kvb[*kv], pos);
                 let mut p = *p;
-                p.len = (pos + 1) as u32;
-                p.lo = window.map_or(0, |w| (pos + 1).saturating_sub(w)) as u32;
+                p.len = (pos + 1 - shift) as u32;
+                p.lo = (window.map_or(0, |w| (pos + 1).saturating_sub(w)) - shift) as u32;
                 let mut pipe = *pipe;
                 if let Some(sl) = qsa_list(sel, pos) {
                     (pipe, p.len, p.lo) = (sl.0, sl.2 as u32, 0);
@@ -10534,7 +10667,8 @@ impl MetalPlan<'_> {
                 if let Some(r) = rope {
                     (pipe, grp) = attn_narrow(r.pipe, grp, &r.narrow, n);
                     let mut rp = r.p;
-                    rp.pos = pos as u32;
+                    rp.pos = (pos - shift) as u32;
+                    rp._p[1] = kvb[*kv].2;
                     // (Without rotated dimensions the table is empty and the kernel reads
                     // none of it: a word of zeros then, a declared buffer must be bound.)
                     match &cs[r.cs..r.cs + 2 * rp.half_rot as usize] {
@@ -10706,10 +10840,7 @@ impl MetalPlan<'_> {
         load();
         let want_logits = logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
-        let kvbs: Vec<Vec<(Id, Id)>> = mss
-            .iter()
-            .map(|&m| unsafe { &*m }.kv.iter().map(|k| (k.k, k.v)).collect())
-            .collect();
+        let kvbs: Vec<Vec<KvB>> = mss.iter().map(|&m| unsafe { &*m }.kv.iter().map(KvMirror::kvb).collect()).collect();
         let poss: Vec<usize> = rows.iter().map(|r| r.pos).collect();
         let consts = self.consts;
         let indirect = if self.be.residency.is_some() { &[][..] } else { &self.indirect[..] };
@@ -10908,7 +11039,7 @@ impl MetalPlan<'_> {
     /// row of the block's first position); the rows past the budget score their blocks into
     /// rows of the score region (as many at a time as it holds, each as long as the longest)
     /// and select from them after a barrier.
-    fn encode_rows_qsa(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvbs: &[Vec<(Id, Id)>], poss: &[usize]) {
+    fn encode_rows_qsa(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvbs: &[Vec<KvB>], poss: &[usize]) {
         match op {
             MOp::QsaKey {
                 pipe, k, kv, w, p, t: tk, ..
@@ -10980,7 +11111,7 @@ impl MetalPlan<'_> {
     /// An op of [`Self::step_rows_impl`] that touches a KV cache, for row `j` alone: its caches
     /// `kvb`, its position `pos`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_row(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvb: &[(Id, Id)], pos: usize, j: usize) {
+    fn encode_row(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvb: &[KvB], pos: usize, j: usize) {
         match op {
             MOp::QkRope {
                 qkv,
@@ -10994,8 +11125,9 @@ impl MetalPlan<'_> {
             } => {
                 let (pipe, sq, so, cs) = tk.expect("multi-token rope");
                 let mut p = *p;
-                p.pos = pos as u32;
+                p.pos = (pos - self.kv_shift(*kv, &kvb[*kv], pos)) as u32;
                 p._p[0] = 0;
+                p._p[1] = kvb[*kv].2;
                 e.pipe(pipe);
                 e.buf(arena, *qkv + j * sq as usize * 4, 0);
                 e.buf(arena, *qo + j * so as usize * 4, 1);
@@ -11036,9 +11168,10 @@ impl MetalPlan<'_> {
                 let list = qsa_list(sel, pos);
                 let len = pos + 1;
                 let lo = window.map_or(0, |w| len.saturating_sub(w));
+                let shift = self.kv_shift(*kv, &kvb[*kv], pos);
                 let mut p = *p;
-                p.len = len as u32;
-                p.lo = lo as u32;
+                p.len = (len - shift) as u32;
+                p.lo = (lo - shift) as u32;
                 let mut pipe = *pipe;
                 if let (Some(sl), Some(s)) = (list, sel) {
                     (pipe, p.len, p.lo) = (sl.0, sl.2 as u32, 0);
@@ -11266,7 +11399,7 @@ impl MetalPlan<'_> {
         load();
         let want_logits = s.logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
-        let kvb: Vec<(Id, Id)> = ms.kv.iter().map(|m| (m.k, m.v)).collect();
+        let kvb: Vec<KvB> = ms.kv.iter().map(KvMirror::kvb).collect();
         let consts = self.consts;
         let cs = s.rope_cs;
         // The first part is small, so the GPU starts while the rest is encoded.
@@ -11619,7 +11752,7 @@ impl MetalPlan<'_> {
         let retain: Msg0 = be.o.msg_send();
         let s_retain = be.o.sel(c"retain");
         let (vocab, lx) = (ch.logits.1, ch.logits.0);
-        let submit = |k: usize, kvb: &[(Id, Id)]| -> Vec<Id> {
+        let submit = |k: usize, kvb: &[KvB]| -> Vec<Id> {
             let pos = pos0 + k;
             let cs = rope_cs(pos);
             // Pass k reads copy k % 3 of the recurrent states and writes the next.
@@ -11691,22 +11824,26 @@ impl MetalPlan<'_> {
                 unsafe { (f.void)(cb, f.s_release) };
             }
         };
-        let mut kvb: Vec<(Id, Id)> = ms.kv.iter().map(|m| (m.k, m.v)).collect();
+        let mut kvb: Vec<KvB> = ms.kv.iter().map(KvMirror::kvb).collect();
         type Queue = std::collections::VecDeque<(usize, Vec<Id>)>;
         // Queues pass k, growing the device KV copies first if they are full (the passes in
         // flight finish first: the copy takes the rows they wrote).
-        let push = |q: &mut Queue, k: usize, ms: &mut MetalSlot, kvb: &mut Vec<(Id, Id)>, ok: &mut bool| {
+        let push = |q: &mut Queue, k: usize, ms: &mut MetalSlot, kvb: &mut Vec<KvB>, ok: &mut bool| {
             let need = pos0 + k + 1;
-            if ms.kv.iter().any(|m| m.cap < need) {
+            // (A ring's rows of positions before `need - ring` are written over.)
+            for m in ms.kv.iter_mut() {
+                m.hi = m.hi.max(need);
+            }
+            if ms.kv.iter().any(|m| m.cap < need && !m.full()) {
                 for (_, cbs) in q.iter() {
                     *ok &= wait(cbs);
                 }
                 for (i, m) in ms.kv.iter_mut().enumerate() {
-                    if m.cap < need {
+                    if m.cap < need && !m.full() {
                         *ok &= self.grow_mirror(m, self.kv[i].0 * self.kv[i].1, pos0 + k, need + CHAIN_ROOM);
                     }
                 }
-                *kvb = ms.kv.iter().map(|m| (m.k, m.v)).collect();
+                *kvb = ms.kv.iter().map(KvMirror::kvb).collect();
             }
             q.push_back((k, submit(k, kvb)));
         };
