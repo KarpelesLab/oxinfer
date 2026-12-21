@@ -1043,7 +1043,8 @@ const REPLICAS_FAST: Replicas = Replicas {
 /// at once, and how many of them wait.
 fn holding(raw: &Value, id: &str) -> Option<(usize, usize, usize)> {
     let m = model_entry(raw, id).filter(|m| m.get("loaded").and_then(Value::as_bool) == Some(true))?;
-    let n = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+    // (Another machine's counts: bounded, as they are added to.)
+    let n = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as usize;
     Some((n("requests"), n("parallel").max(1), n("queued")))
 }
 

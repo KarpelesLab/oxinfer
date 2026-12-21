@@ -1509,3 +1509,73 @@ fn the_spark_as_the_slower_side_of_a_move() {
     assert!(migrate_pick(&m, pair(&shiro, &spark, [true, true]), &MIGRATE, work).is_none());
     assert!(migrate_pick(&m, pair(&shiro, &spark, [true, true]), &MIGRATE, 1e6).is_none());
 }
+
+/// The JSON pointers of the scalars of `v`.
+fn leaves(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(m) => m.iter().for_each(|(k, v)| leaves(v, format!("{at}/{k}"), out)),
+        serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, v)| leaves(v, format!("{at}/{i}"), out)),
+        _ => out.push(at),
+    }
+}
+
+/// A member's state is another machine's word: any value of any field of it, its models' rows
+/// and its links (the largest numbers, 0, negative ones, the wrong types) is read and ranked
+/// without a panic (a debug build checks the arithmetic).
+#[test]
+fn hostile_member_states_are_read_and_ranked() {
+    let mut states = real_states();
+    for (_, s) in &mut states {
+        s["models"] = json!([{
+            "id": "Qwen/Qwen3-32B", "loaded": true, "requests": 0, "memory": 30 * GB, "vram": 30 * GB,
+            "need": 30 * GB, "idle_secs": 5.0, "state": "loaded", "arch": "qwen3", "split": {"worker": "b2"},
+        }]);
+        s["load"]["models"] = json!({"Qwen/Qwen3-32B": {"peak_tokens_per_sec": 30.0}});
+        s["links"] = json!([{"id": "b2", "rtt_us": 300, "bytes_per_sec": 1_000_000_000u64, "reverse": false}]);
+        s["cache"] = json!({"free": 100 * GB});
+    }
+    let values = [
+        json!(u64::MAX),
+        json!(0),
+        json!(-1),
+        json!(i64::MIN),
+        json!(1e308),
+        json!(-1e308),
+        json!("x"),
+        json!(null),
+        json!(true),
+    ];
+    let m = dense_32b_q8();
+    let mut leaves_of = Vec::new();
+    leaves(&states[0].1, String::new(), &mut leaves_of);
+    let mut bad = Vec::new();
+    for p in &leaves_of {
+        for v in &values {
+            let mut st = states.clone();
+            // The same value on every member: sums over the members too.
+            for (_, s) in &mut st {
+                if let Some(x) = s.pointer_mut(p) {
+                    *x = v.clone();
+                }
+            }
+            let r = std::panic::catch_unwind(|| {
+                let mut nodes: Vec<Node> = st
+                    .iter()
+                    .map(|(id, raw)| real(id, raw).with_entry(raw["models"].get(0), raw, "Qwen/Qwen3-32B"))
+                    .collect();
+                for x in &mut nodes {
+                    x.files = Some(66 * GB);
+                }
+                for purpose in [Purpose::Request, Purpose::Load] {
+                    let opts = rank(&m, &nodes, 0, purpose, &POLICY);
+                    let _ = line(&m, &opts, &nodes, &POLICY);
+                }
+                let _ = arch_in(&st[0].1, "Qwen/Qwen3-32B", "Qwen/Qwen3-32B");
+            });
+            if r.is_err() {
+                bad.push(format!("{p} = {v}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} panics: {}", bad.len(), bad.join(", "));
+}

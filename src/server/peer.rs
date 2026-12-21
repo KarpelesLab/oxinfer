@@ -2126,9 +2126,10 @@ fn parse_info(v: &Value) -> Option<Info> {
             Some(PeerModel {
                 id: m.get("id")?.as_str()?.to_string(),
                 loaded: m.get("loaded").and_then(Value::as_bool).unwrap_or(false),
-                requests: m.get("requests").and_then(Value::as_u64).unwrap_or(0) as usize,
+                // (Another machine's counts, added to here: bounded where they are read.)
+                requests: m.get("requests").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as usize,
                 others: 0,
-                parallel: m.get("parallel").and_then(Value::as_u64).unwrap_or(1).max(1) as usize,
+                parallel: m.get("parallel").and_then(Value::as_u64).unwrap_or(1).clamp(1, u32::MAX as u64) as usize,
                 profiles: m
                     .get("profiles")
                     .and_then(Value::as_array)

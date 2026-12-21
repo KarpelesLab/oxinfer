@@ -427,7 +427,8 @@ impl Node {
                 .pointer("/speed/hub_bps")
                 .and_then(Value::as_f64)
                 .filter(|b| b.is_finite() && *b > 0.0),
-            requests: u("/load/requests").unwrap_or(0) as usize,
+            // (Counts another machine gives are added to: bounded where they are read.)
+            requests: u("/load/requests").unwrap_or(0).min(u32::MAX as u64) as usize,
             disk_free: u("/cache/free"),
             links,
             ..Node::default()
