@@ -1,10 +1,11 @@
-//! One-token Metal decode steps with each MoE block in three stages (`dec_moe_fuse` in
-//! `metal_decode.rs`, the default: the router's top k in the routed experts' pair kernel, the
-//! shared expert's pair beside the router and its down rows beside the routed pairs) against the
-//! separate stages (`OXINFER_DEC_MOE_FUSE=0`), on the tiny random checkpoints of Qwen3.5 (the
-//! routed experts adding after the shared expert) and Qwen4 (the routed experts storing, the
-//! gated shared expert adding after them): the logits of a prompt and of greedy steps bit for
-//! bit, with bf16, Q8 and Q4 weights.
+//! Metal decode steps with each MoE block in three stages (`dec_moe_fuse` in `metal_decode.rs`,
+//! the default: the router's top k in the routed experts' pair kernel, the shared expert's pair
+//! beside the router and its down rows beside the routed pairs) against the separate stages
+//! (`OXINFER_DEC_MOE_FUSE=0`), on the tiny random checkpoints of Qwen3.5 (the routed experts
+//! adding after the shared expert) and Qwen4 (the routed experts storing, the gated shared expert
+//! adding after them): the logits of a prompt and of greedy steps bit for bit, with bf16, Q8 and
+//! Q4 weights; and batched steps of three sessions (`QwenModel::forward_batch`, the multi-token
+//! plan's rows) both ways, bit for bit each other and the sessions' one-token steps.
 //!
 //! Its own test binary: it installs the process-wide GPU backend and sets the switch, which each
 //! model's plans read as they are built.
@@ -59,6 +60,45 @@ fn moe_stages_keep_the_bits() {
             for (i, (a, b)) in apart.iter().zip(&fused).enumerate() {
                 assert!(a.iter().all(|v| v.is_finite()), "{what} {quant:?}, row {i}: finite logits");
                 assert_eq!(bits(b), bits(a), "{what} {quant:?}, row {i}: logits");
+            }
+            // Three sessions as the rows of batched steps (each step's logits, session by
+            // session), and with `alone` the same sessions' one-token steps.
+            let rows = |fuse: &str, alone: bool| {
+                let m = load(fuse);
+                let mut ss: Vec<_> = (0..3).map(|_| m.new_session()).collect();
+                let mut toks: Vec<u32> = ss
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, s)| argmax(&m.forward(s, &prompt[..9 + 7 * i])))
+                    .collect();
+                let before = QwenModel::gpu_row_steps();
+                let mut out = Vec::new();
+                for _ in 0..12 {
+                    let got: Vec<Vec<f32>> = if alone {
+                        ss.iter_mut().zip(&toks).map(|(s, &t)| m.forward(s, &[t])).collect()
+                    } else {
+                        let mut refs: Vec<_> = ss.iter_mut().collect();
+                        m.forward_batch(&mut refs, &toks)
+                    };
+                    toks = got.iter().map(|l| argmax(l)).collect();
+                    out.push(got);
+                }
+                if !alone {
+                    assert_eq!(
+                        QwenModel::gpu_row_steps() - before,
+                        12,
+                        "{what} {quant:?} {fuse}: steps taken as rows"
+                    );
+                }
+                out
+            };
+            let one = rows("1", true);
+            for fuse in ["0", "1"] {
+                for (i, (a, b)) in one.iter().zip(&rows(fuse, false)).enumerate() {
+                    for (j, (a, b)) in a.iter().zip(b).enumerate() {
+                        assert_eq!(bits(b), bits(a), "{what} {quant:?} {fuse}, rows step {i}, session {j}: logits");
+                    }
+                }
             }
         }
         unsafe { std::env::remove_var("OXINFER_DEC_MOE_FUSE") };

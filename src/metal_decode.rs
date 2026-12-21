@@ -1362,8 +1362,10 @@ const MOE_SIDE: u8 = 2;
 /// the experts' sums add after them (`Add`, or `SumAddGated` for a gated shared expert).
 const MOE_STORE: u8 = 4;
 
-/// One-token plans: a MoE block (`Op::Route`, a shared expert's gate / up pair and its down
-/// projection into the routed experts' `y`, `Op::Experts`) in three stages instead of five: the
+/// Decode plans (one-token and exact multi-token, `mt`: each token's experts with the one-token
+/// kernels, the rows of a batched step get their one-token steps' bits): a MoE block
+/// (`Op::Route`, a shared expert's gate / up pair and its down projection into the routed
+/// experts' `y`, `Op::Experts`) in three stages instead of five: the
 /// router's matvec with the shared pair, the routed pairs (taking the top k: `_pairr` / `_pairsr`)
 /// with the shared down rows, the routed sums. The marks of each op and the order to compile the
 /// ops in (the shared pair before the experts). The same bits: `dec_topk`'s picks and weights, the
@@ -1372,7 +1374,7 @@ const MOE_STORE: u8 = 4;
 /// on them (`MvMode::SumAddGated`: a fused multiply-add here, so a gated value stored first and
 /// added second would round otherwise). `OXINFER_DEC_MOE_FUSE=0`: the separate stages (`route`
 /// / `side`: one of the two).
-fn dec_moe_fuse(g: &Graph) -> (Vec<u8>, Vec<usize>) {
+fn dec_moe_fuse(g: &Graph, mt: bool) -> (Vec<u8>, Vec<usize>) {
     let n = g.ops.len();
     let mut m = vec![0u8; n];
     let mut order: Vec<usize> = (0..n).collect();
@@ -1464,7 +1466,14 @@ fn dec_moe_fuse(g: &Graph) -> (Vec<u8>, Vec<usize>) {
         m[d] |= MOE_SIDE | if store { MOE_STORE } else { 0 };
         m[j] |= MOE_SIDE | if store { MOE_STORE } else { 0 };
         // Route, pair, experts, down.
-        order[i..=i + 3].copy_from_slice(&[i, p, j, d]);
+        // (Multi-token plans: the shared pair's one dispatch for all the tokens first, then the
+        // router's dispatch a token: M3 Ultra, Qwen4-35B-A3B, 8 rows ~0.3 ms a step less GPU
+        // time than the other way round; one-token plans the same either way.)
+        if mt {
+            order[i..=i + 3].copy_from_slice(&[p, i, j, d]);
+        } else {
+            order[i..=i + 3].copy_from_slice(&[i, p, j, d]);
+        }
     }
     (m, order)
 }
@@ -3412,15 +3421,17 @@ enum MOp {
         tb: Option<Id>,
         /// Runtime LoRA updates of the experts (`Experts::lora`).
         lora: Option<Box<XLora>>,
-        /// One-token plans: the router's top k in the pair kernel (`_pairr` / `_pairsr`, which
-        /// write `sel` for the sums): the logits' arena offset, their count and k.
-        route: Option<(usize, u32, u32)>,
-        /// One-token plans: a shared expert's down rows encoded beside the pair kernel, before
-        /// the sums add into the same y (see `dec_moe_fuse`).
+        /// Decode plans: the router's top k in the pair kernel (`_pairr` / `_pairsr`, which
+        /// write `sel` for the sums): the logits' arena offset, their count, k and (multi-token
+        /// plans) the logits' token stride in bytes.
+        route: Option<(usize, u32, u32, usize)>,
+        /// Decode plans: a shared expert's down rows encoded beside the pair kernel, before the
+        /// sums add into the same y (see `dec_moe_fuse`).
         side: Option<Box<MOp>>,
-        /// With `side` storing a gated shared expert's raw rows: the gate's arena offset (the
-        /// sums then take `MvMode::SumAddGated`).
-        sum_gate: Option<usize>,
+        /// With `side` storing a gated shared expert's raw rows: the gate's arena offset and
+        /// (multi-token plans) its token stride in bytes (the sums then take
+        /// `MvMode::SumAddGated`).
+        sum_gate: Option<(usize, usize)>,
     },
     QkRope {
         pipe: Id,
@@ -4718,11 +4729,12 @@ impl MetalBackend {
         let hc_up = if pf { vec![0u8; g.ops.len()] } else { dec_hc_up(g) };
         // Decode plans: hyper-connection writes with the next read's norms.
         let hc_post = if pf { vec![0u8; g.ops.len()] } else { dec_hc_post_norm(g) };
-        // One-token plans: MoE blocks in three stages (and the order to compile the ops in).
-        let (moe, order) = if mt {
+        // Decode plans (but fast verification's): MoE blocks in three stages (and the order to
+        // compile the ops in).
+        let (moe, order) = if pf || fast {
             (vec![0u8; g.ops.len()], (0..g.ops.len()).collect())
         } else {
-            dec_moe_fuse(g)
+            dec_moe_fuse(g, mt)
         };
         // The routing a marked Route left to its experts: (logits, experts, k).
         let mut moe_route: Option<(View, usize, usize)> = None;
@@ -5722,7 +5734,7 @@ impl MetalBackend {
                         {
                             Some(p) => {
                                 pair = p;
-                                route = Some((byte(lv), ne as u32, kk as u32));
+                                route = Some((byte(lv), ne as u32, kk as u32, if mt { ts(lv) * 4 } else { 0 }));
                             }
                             None => {
                                 emit.push(MOp::Topk {
@@ -5733,7 +5745,7 @@ impl MetalBackend {
                                     k: kk as u32,
                                     sigmoid: false,
                                     scale: None,
-                                    t: None,
+                                    t: mt.then(|| (ts(lv) * 4, ts(ex.sel) * 4)),
                                     slow: std::env::var("OXINFER_DEC_TOPK").is_ok_and(|v| v == "0") as u32,
                                 });
                                 emit.push(MOp::Barrier);
@@ -6933,22 +6945,28 @@ impl MetalBackend {
             // sums (`dec_moe_fuse`): no stage of their own.
             if moe[i] & MOE_SIDE != 0 && matches!(*op, Op::Linear { .. }) {
                 let store = moe[i] & MOE_STORE != 0;
+                // (A one-token matvec, or in a multi-token plan any: `encode_multi` takes it.)
                 let ok = matches!(
                     &emit[..],
                     [MOp::Mv {
                         mode: MvMode::AddGated | MvMode::Add,
-                        t: None,
+                        t,
                         ..
-                    }]
+                    }] if mt || t.is_none()
                 ) && matches!(ops.last(), Some(MOp::Experts { side: None, .. }));
                 if ok {
                     let mut mv = emit.pop()?;
                     // Experts that stored: the down rows store (raw, if gated: the sums gate
                     // them as AddGated did), the sums add.
                     let mut gated = None;
-                    if let (MOp::Mv { mode, gate, .. }, true) = (&mut mv, store) {
+                    if let (MOp::Mv { mode, gate, t, each, .. }, true) = (&mut mv, store) {
                         if *mode == MvMode::AddGated {
-                            gated = Some(*gate);
+                            // (The gate's token stride in bytes.)
+                            let gs = match t {
+                                Some((.., sg)) => *sg as usize * 4,
+                                None => each.2,
+                            };
+                            gated = Some((*gate, gs));
                         }
                         *mode = MvMode::Store;
                     }
@@ -8098,9 +8116,14 @@ impl MetalPlan<'_> {
                 tb,
                 lora,
                 relu2,
+                route,
+                side,
+                sum_gate,
                 ..
             } => {
-                // Every token's gate / up pairs, then every token's down projections.
+                // Every token's gate / up pairs (each picking its token's top k with `route`,
+                // the shared expert's down rows beside them with `side`), then every token's down
+                // projections.
                 let [sx, ssel, sact, sy] = tk.expect("multi-token experts");
                 if lora.is_some() {
                     return self.encode_xlora(e, op, arena, consts, t, [sx, ssel, sact, sy]);
@@ -8127,16 +8150,35 @@ impl MetalPlan<'_> {
                     MvMode::SiluPair
                 };
                 e.bytes(&p(*inter, *h, am, *g, if *fused { *inter } else { 0 }), 4);
+                if let Some((_, n, kk, _)) = route {
+                    e.bytes(&[*n, *kk, 0u32, 0u32], 7);
+                }
                 for j in 0..t {
                     e.buf(arena, *x + j * sx, 2);
                     e.buf(arena, *act + j * sact, 3);
                     e.buf(arena, *sel + j * ssel, 5);
+                    if let Some((logits, _, _, sl)) = route {
+                        e.buf(arena, *logits + j * sl, 6);
+                    }
                     e.dispatch((*inter / nr[0].0, *k), nr[0].1);
+                }
+                if let Some(side) = side {
+                    self.encode_multi(e, side, arena, consts, kvb, stb, pos, t);
                 }
                 e.barrier();
                 e.buf(tabs[2], 0, 0);
                 e.buf(tabs[2], 0, 1);
-                e.bytes(&p(*h, *inter, if *add { MvMode::Add } else { MvMode::Store }, *d, 0), 4);
+                // SumAddGated's gate as a float offset from the selection (token 0's; the
+                // others' `gs - ssel` floats further each, `XB::_p0`).
+                let (sum_mode, goff, gstep) = match sum_gate {
+                    Some((gv, gs)) => (
+                        MvMode::SumAddGated,
+                        ((*gv as isize - *sel as isize) / 4) as i32 as u32 as usize,
+                        ((*gs as isize - ssel as isize) / 4) as i32,
+                    ),
+                    None => (if *add { MvMode::Add } else { MvMode::Store }, 0, 0),
+                };
+                e.bytes(&p(*h, *inter, sum_mode, *d, goff), 4);
                 match tb.filter(|_| t > 1) {
                     Some(bsum) => {
                         // Every token's sums in one dispatch (`MVXB` in the shader).
@@ -8146,7 +8188,7 @@ impl MetalPlan<'_> {
                             (ssel / 4) as u32,
                             (sact / 4) as u32,
                             (sy / 4) as u32,
-                            0,
+                            gstep as u32,
                             0,
                             0,
                         ];
@@ -8160,6 +8202,10 @@ impl MetalPlan<'_> {
                     None => {
                         e.pipe(*sum);
                         for j in 0..t {
+                            if j > 0 && sum_gate.is_some() {
+                                let o = (goff as u32 as i32 + j as i32 * gstep) as u32 as usize;
+                                e.bytes(&p(*h, *inter, sum_mode, *d, o), 4);
+                            }
                             e.buf(arena, *act + j * sact, 2);
                             e.buf(arena, *y + j * sy, 3);
                             e.buf(arena, *sel + j * ssel, 5);
@@ -10151,7 +10197,7 @@ impl MetalPlan<'_> {
                 };
                 e.bytes(&p(*inter, *h, am, *g, if *fused { *inter } else { 0 }), 4);
                 e.buf(arena, *sel, 5);
-                if let Some((logits, n, kk)) = route {
+                if let Some((logits, n, kk, _)) = route {
                     e.buf(arena, *logits, 6);
                     e.bytes(&[*n, *kk, 0u32, 0u32], 7);
                 }
@@ -10176,7 +10222,7 @@ impl MetalPlan<'_> {
                 e.buf(arena, *y, 3);
                 let sp = match sum_gate {
                     // (The gate as a float offset from the selection: both in the arena.)
-                    Some(gv) => p(
+                    Some((gv, _)) => p(
                         *h,
                         *inter,
                         MvMode::SumAddGated,

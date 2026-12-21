@@ -2933,8 +2933,10 @@ MVX_SIG(NAME##_sum) { threadgroup float red[2 * RPS * KS]; \
 // expert rows they share come from memory once, then from the caches. (Gate / up pairs of several
 // tokens in one dispatch, and an expert's tokens in one threadgroup, measured slower than a
 // dispatch per token: Gemma 4 26B-A4B, 8 rows, 31-38 ms a step against 29.) `XB`: the tokens and
-// the x, selection, activation and y strides in floats.
-struct XB { uint ntok; uint sx; uint ssel; uint sact; uint sy; uint _p0; uint _p1; uint _p2; };
+// the x, selection, activation and y strides in floats; with mode 11 (`XGATEB`) token t's gate
+// is `gstep` floats further from its selection than token t - 1's.
+struct XB { uint ntok; uint sx; uint ssel; uint sact; uint sy; int gstep; uint _p1; uint _p2; };
+#define XGATEB(ST, T) (p.mode == 11u ? (ST) + (int)p._p + (int)(T) * b.gstep : (ST))
 #define MVXB_SIG(NAME) \
 kernel void NAME(device const EPX* tab [[buffer(0)]], device const EPX* tab2 [[buffer(1)]], device const float* x [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MV& p [[buffer(4)]], device const float* sel [[buffer(5)]], \
@@ -2950,10 +2952,10 @@ MVXB_SIG(NAME##_bsum) { threadgroup float red[2]; \
         EPX e = tab[as_type<uint>(st[s])]; T f = MAKE(e); \
         mv_acc<T, X, CH, 1, 1>(f, f, false, 0, xt + (ulong)s * p.n_in, p.n_in, p.n_out, row, sg, lane, acc, acc2, st[p.ldy + s]); \
     } \
-    mv_finish<1, 1>(acc, acc2, y + (ulong)t * b.sy, p.mode, row, p.n_out, sg, lane, red, st); }
+    mv_finish<1, 1>(acc, acc2, y + (ulong)t * b.sy, p.mode, row, p.n_out, sg, lane, red, XGATEB(st, t)); }
 // Short-row expert sums: 16 chunks per row. Each half SIMD-group reduces
 // one row in the order of mvx_*_sum, whose upper 16 lanes hold zeros.
-#define MVXS_SUM(T, X, CH, MAKE, XBASE, YBASE, SEL, ROW) \
+#define MVXS_SUM(T, X, CH, MAKE, XBASE, YBASE, SEL, ROW, GATE) \
     uint row = (ROW) + lane / 16, c = lane % 16; \
     float acc[1] = { 0.f }, acc2[1] = { 0.f }; \
     for (uint s = 0; s < p.ldy; s++) { \
@@ -2962,15 +2964,15 @@ MVXB_SIG(NAME##_bsum) { threadgroup float red[2]; \
     } \
     float v = acc[0]; \
     for (uint o = 1; o < 16; o *= 2) v += simd_shuffle_xor(v, o); \
-    if (c == 0) mv_store(v, 0.f, (YBASE), p.mode, row, p.n_out, XGATE(SEL));
+    if (c == 0) mv_store(v, 0.f, (YBASE), p.mode, row, p.n_out, (GATE));
 #define MVXS(NAME, T, X, CH, MAKE) \
 MVX_SIG(NAME##_sum16) { \
-    MVXS_SUM(T, X, CH, MAKE, x, y, sel, tg.x * 8 + sg * 2) } \
+    MVXS_SUM(T, X, CH, MAKE, x, y, sel, tg.x * 8 + sg * 2, XGATE(sel)) } \
 MVXB_SIG(NAME##_bsum16) { \
     device const float* st = sel + (ulong)tg.x * b.ssel; \
     device const float* xt = x + (ulong)tg.x * b.sact; \
     device float* yt = y + (ulong)tg.x * b.sy; \
-    MVXS_SUM(T, X, CH, MAKE, xt, yt, st, tg.y * 8 + sg * 2) }
+    MVXS_SUM(T, X, CH, MAKE, xt, yt, st, tg.y * 8 + sg * 2, XGATEB(st, tg.x)) }
 #define MVXTB(NAME, T, X, CH, MAKE, RPS, KS) \
 MVXB_SIG(NAME##_bsum) { threadgroup float red[2 * RPS * KS]; \
     uint t = tg.x, row = tg.y * RPS + lane % RPS; \
@@ -2981,7 +2983,7 @@ MVXB_SIG(NAME##_bsum) { threadgroup float red[2 * RPS * KS]; \
         EPX e = tab[as_type<uint>(st[s])]; T f = MAKE(e); \
         a += st[p.ldy + s] * xt_run<T, X, CH, RPS, KS>(f, row, xt + (ulong)s * p.n_in, p.n_in, sg, lane); \
     } \
-    if (xt_reduce<RPS, KS>(a, bb, sg, lane, red)) mv_store(a, bb, y + (ulong)t * b.sy, p.mode, row, p.n_out, st); }
+    if (xt_reduce<RPS, KS>(a, bb, sg, lane, red)) mv_store(a, bb, y + (ulong)t * b.sy, p.mode, row, p.n_out, XGATEB(st, t)); }
 #define MK_RAWX(T) T{ e.q, p.gpr }
 #define MKX_Q8(e) MQ8{ (device const char*)(e).q, (device const float*)(e).s, p.n_in }
 #define MKX_Q4(e) MQ4{ (e).q, (device const half*)(e).s, p.n_in, (device const ushort*)(e).o, p.gpr, p.gk }
