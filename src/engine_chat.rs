@@ -2468,6 +2468,47 @@ mod template_match {
         assert!(!later.contains("\nR\n"), "{later}");
     }
 
+    /// MiniMax M3: its template's system turn ends with the thinking instructions; M3.1's adds
+    /// the model's id. Before: the id for both.
+    #[test]
+    fn minimax3_model_id() {
+        let m3 = chat::MiniMax3Chat::for_template("{%- if thinking_mode is defined -%} <mm:think>");
+        let p = prompt(&m3, false, &[], &[Message::user("Hi")]).unwrap();
+        assert!(
+            p.contains(
+                "Do not output any thinking process.\n</thinking_instructions>[e~[\n]~b]developer\nYou are a helpful assistant.[e~[\n"
+            ),
+            "{p}"
+        );
+        let m31 = chat::MiniMax3Chat::for_template("<mm:think> {{- '\\n\\n<model_id>8bb8149fe</model_id>' }}");
+        let p = prompt(&m31, true, &[], &[Message::user("Hi")]).unwrap();
+        assert!(
+            p.contains("</thinking_instructions>\n\n<model_id>8bb8149fe</model_id>[e~[\n]~b]developer\n"),
+            "{p}"
+        );
+    }
+
+    /// MiniMax M3 / M3.1: every past reply keeps its reasoning,
+    /// `<mm:think>R</mm:think>`, and with M3.1's adaptive thinking one without reasoning opens
+    /// with `</mm:think>`, as their templates write them. Before: the reasoning left out, and
+    /// M3.1's reply without `</mm:think>`.
+    #[test]
+    fn minimax3_past_replies() {
+        let calls = "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+        let m3 = chat::MiniMax3Chat::for_template("{%- if thinking_mode is defined -%} <mm:think>");
+        let m31 = chat::MiniMax3Chat::for_template("<mm:think> <model_id>");
+        for fmt in [&m3, &m31] {
+            let [on, off, later] = reasoned(fmt);
+            let reply = format!("]~b]ai\n<mm:think>R</mm:think>{calls}[e~[");
+            assert!(on.contains(&reply), "{on}");
+            assert!(off.contains(&reply), "{off}");
+            assert!(later.contains(&reply), "{later}");
+        }
+        let m = [Message::user("Hi"), Message::assistant("Hello!"), Message::user("U")];
+        let p = prompt(&m31, true, &[], &m).unwrap();
+        assert!(p.contains("]~b]ai\n</mm:think>Hello![e~[\n]~b]user\nU"), "{p}");
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it

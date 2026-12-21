@@ -2324,6 +2324,9 @@ pub struct MiniMax3Chat {
     pub identity: String,
     /// The template takes `thinking_mode` (M3).
     pub modes: bool,
+    /// The system turn ends with the model's id, `<model_id>8bb8149fe</model_id>` (M3.1; M3's
+    /// template has none).
+    pub model_id: bool,
 }
 
 impl MiniMax3Chat {
@@ -2344,6 +2347,7 @@ impl MiniMax3Chat {
         MiniMax3Chat {
             identity,
             modes: t.contains("thinking_mode"),
+            model_id: t.contains("<model_id>"),
         }
     }
 
@@ -2387,9 +2391,10 @@ impl ChatFormat for MiniMax3Chat {
     }
     fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
         let mut s = format!(
-            "]~!b[]~b]system\n{}\n\n<thinking_instructions>\nYou have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.\n{}</thinking_instructions>\n\n<model_id>8bb8149fe</model_id>[e~[\n]~b]developer\n",
+            "]~!b[]~b]system\n{}\n\n<thinking_instructions>\nYou have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.\n{}</thinking_instructions>{}[e~[\n]~b]developer\n",
             self.identity,
-            self.mode(think)
+            self.mode(think),
+            if self.model_id { "\n\n<model_id>8bb8149fe</model_id>" } else { "" }
         );
         s.push_str(system.filter(|s| !s.is_empty()).unwrap_or("You are a helpful assistant."));
         if !tools.is_empty() {
@@ -2418,6 +2423,19 @@ impl ChatFormat for MiniMax3Chat {
             return content.to_string();
         }
         format!("{content}{}", crate::tools::minimax3::calls(calls))
+    }
+    fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
+        // M3.1's adaptive thinking: the generation prompt leaves the choice to the model, and
+        // the template writes a past reply without reasoning after `</mm:think>`.
+        let closed = think && !self.modes && !content.contains("</mm:think>");
+        let close = if closed { "</mm:think>" } else { "" };
+        close.to_string() + &thinking_closed(self, think) + &self.assistant_text(content, calls)
+    }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's (the template's "all-turn visible"): `<mm:think>REASONING</mm:think>`,
+        // after the generation prompt's `<mm:think>` for M3.
+        let open = if self.modes { "" } else { "<mm:think>" };
+        Some(format!("{open}{reasoning}</mm:think>{}", self.assistant_text(content, calls)))
     }
 }
 
@@ -3655,6 +3673,7 @@ mod tests {
         let minimax3 = MiniMax3Chat {
             identity: M27.into(),
             modes: true,
+            model_id: true,
         };
         let formats: [(&str, &dyn ChatFormat, bool); 14] = [
             ("qwen3.5", &QWEN, true),
@@ -4009,7 +4028,7 @@ mod tests {
     #[test]
     fn minimax3_matches_template() {
         let id = "Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.";
-        let f = MiniMax3Chat::for_template(&format!("{{{{- '{id}' }}}} <mm:think>"));
+        let f = MiniMax3Chat::for_template(&format!("{{{{- '{id}' }}}} <mm:think> <model_id>"));
         assert!(!f.modes);
         let sys = format!(
             "]~!b[]~b]system\n{id}\n\n<thinking_instructions>\nYou have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.\nCurrent thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.\n</thinking_instructions>\n\n<model_id>8bb8149fe</model_id>[e~[\n]~b]developer\nYou are a helpful assistant."
