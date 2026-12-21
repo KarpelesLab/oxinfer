@@ -35,6 +35,8 @@ pub mod codec;
 pub(crate) mod file;
 pub mod lm;
 pub mod speaker;
+#[doc(hidden)]
+pub mod tiny;
 
 use crate::clock::Instant;
 use crate::engine::{CancelHandle, Flow, StopReason};

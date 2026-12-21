@@ -2600,7 +2600,17 @@ fn gguf_models() -> Vec<(&'static str, PathBuf)> {
         let c = nemotron::NemotronConfig::load(src).unwrap();
         nemotron::tiny::write_gguf(src, f, &c, false).unwrap();
     });
+    add("zonos-lm", &|_, f| zonos::tiny::write_lm(f).unwrap());
     out
+}
+
+/// Loads and runs the GGUF file `f` of the family `name` of [`gguf_models`]: in the engine, or
+/// (a family the engine does not load) with its own loader. As [`load_model`].
+fn run_gguf(name: &str, f: &Path) -> Result<bool, String> {
+    match name {
+        "zonos-lm" => guarded(|| oxinfer::zonos::tiny::run_lm(f)),
+        _ => load_model(f, false),
+    }
 }
 
 /// Metadata values of a family's GGUF that crashed, hung or over-allocated at load (or in the
@@ -2614,6 +2624,7 @@ fn gguf_metadata_with_bad_values_are_errors() {
         ("ds41", "deepseek41.ple.ngram_size", "i64 -1"),
         ("ds41", "deepseek41.ple.heads_per_ngram", "i64 -1"),
         ("ds41", "deepseek41.ple.head_offsets", "[0] = 1048576"),
+        ("zonos-lm", "zonos3.condition.count", "u64 2^32"),
     ];
     let models = gguf_models();
     // (A case that hangs fails the test rather than holding it.)
@@ -2650,7 +2661,7 @@ fn gguf_metadata_with_bad_values_are_errors() {
         let m = f.with_file_name(format!("{name}-case-{n}.gguf"));
         std::fs::write(&m, gguf_join(&p)).unwrap();
         tx.send(format!("{name} {key} {what}")).unwrap();
-        let r = load_model(&m, false);
+        let r = run_gguf(name, &m);
         let _ = std::fs::remove_file(&m);
         if r != Ok(false) {
             bad.push(format!("{name} {key} {what}: {r:?}"));
@@ -2690,7 +2701,7 @@ fn sweep_gguf_metadata() {
         let base = std::fs::read(&f).unwrap();
         let parts = gguf_split(&base);
         assert_eq!(gguf_join(&parts), base, "{name}: the split does not rebuild the file");
-        match load_model(&f, false) {
+        match run_gguf(name, &f) {
             Ok(true) => {}
             r => {
                 let mut o = oxinfer::engine::EngineOptions::default();
@@ -2718,7 +2729,7 @@ fn sweep_gguf_metadata() {
                     eprintln!("case {case}");
                 }
                 *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
-                let r = load_model(&m, false);
+                let r = run_gguf(name, &m);
                 *CASE.lock().unwrap() = None;
                 let _ = std::fs::remove_file(&m);
                 loaded += usize::from(r == Ok(true));

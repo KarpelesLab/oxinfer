@@ -265,7 +265,12 @@ impl Lm {
             condition_buckets: if g.has_meta("condition.bucket_counts") {
                 g.usizes("condition.bucket_counts")?
             } else {
-                vec![10; g.usize("condition.count")?]
+                // (One per named condition: checked before it is allocated.)
+                let n = g.usize("condition.count")?;
+                if n != names.len() {
+                    bail!("{}: {n} conditions for {} names", g.path.display(), names.len());
+                }
+                vec![10; n]
             },
             condition_edges: names
                 .iter()
