@@ -8,7 +8,7 @@ pub(crate) const SRC: &str = include_str!("metal_decode.metal");
 const QSA_SRC: &str = include_str!("metal_qsa.metal");
 
 /// (rows per threadgroup, SIMD-groups splitting each row) variants compiled for each format.
-pub(crate) const MV_VARIANTS: [(usize, usize); 4] = [(1, 1), (1, 2), (1, 4), (2, 4)];
+pub(crate) const MV_VARIANTS: [(usize, usize); 5] = [(1, 1), (1, 2), (1, 4), (2, 4), (4, 4)];
 
 /// Token capacities of the multi-token matvec kernels (a plan of up to N tokens uses the
 /// smallest that holds N).
@@ -2830,6 +2830,39 @@ pub(crate) fn mv_variant(fmt: MvFmt, n_in: usize) -> (usize, usize) {
     (1, (nch / 16).clamp(1, 4).next_power_of_two().min(4))
 }
 
+/// Rows a threadgroup of a one-token matvec on M3-class GPUs where more than one is faster
+/// (`mv_<fmt>_<rows>_4`; None: [`mv_variant`]'s one row). Each row's sums are those of the
+/// one-row kernel whatever the rows (the same chunks a lane, in the same order, the same
+/// reductions), so this changes no bits (`decode_mv_rows_do_not_change_bits`); a lane loads
+/// each chunk of x once for its rows. Single matrices (not gate / up pairs, which read x for
+/// two rows already) of at least 4096 x 4096 split over four SIMD-groups, measured with
+/// `decode_mv_bench` on an M3 Ultra (GB/s, one row / the rows chosen): Q4_K 4096 x 12288
+/// 480 / 572, 12288 x 4096 488 / 581, 128256 x 4096 555 / 726 (4 rows); Q5_K 4096 x 12288
+/// 532 / 596; q4 4096 x 12288 384 / 523; Q4_0 and Q8_0 2-5% faster; IQ4_XS 4 rows from 48M
+/// weights (12288 x 4096 521 / 587); Q6_K, bf16 and F16 are fastest with one row.
+/// `OXINFER_MV_ROWS=0`: one row everywhere.
+pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bool) -> Option<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("OXINFER_MV_ROWS").map_or(true, |v| v != "0"))
+        || pair
+        || ks != 4
+        || !fmt.specialized()
+        || crate::metal::gpu_class() != crate::metal::GpuClass::M3
+        || n_out < 4096
+        || n_in < 4096
+    {
+        return None;
+    }
+    use GgmlType::*;
+    let head = n_out >= 32768;
+    match fmt {
+        MvFmt::Gguf(Q4_K | Q5_K) => Some(if head { 4 } else { 2 }),
+        MvFmt::Q4 | MvFmt::Gguf(Q4_0 | Q8_0) => Some(2),
+        MvFmt::Gguf(IQ4_XS) if n_out * n_in >= 48 << 20 => Some(4),
+        _ => None,
+    }
+}
+
 /// Parameters of `dec_rms_norm` (`NP` in the shader).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -4875,6 +4908,7 @@ impl MetalBackend {
                         return None;
                     }
                     let (nr, ks) = mv_variant(mw.fmt, n_in);
+                    let nr = mv_rows(mw.fmt, n_out, n_in, ks, mw2.is_some()).unwrap_or(nr);
                     let fv = if fast && n_in.is_multiple_of(32) && mode != MvMode::Relu2 {
                         self.fv_pipe(&mw, tt)
                     } else {
@@ -11610,6 +11644,93 @@ mod tests {
         crate::model::nvfp4_blocks(&packed, &sc, 0.013 + lcg(seed).abs() * 0.01, n_out, n_in).unwrap()
     }
 
+    /// The one-token matvecs of 1, 2 and 4 rows a threadgroup (four SIMD-groups a row, as
+    /// [`mv_rows`] picks them) give the same bits, in the store, add and SiLU pair modes, with
+    /// rows that leave partial threadgroups and rows of one and of 1.5 chunks a lane.
+    #[test]
+    fn decode_mv_rows_do_not_change_bits() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let f = Fns::new(&be);
+        let mut seed = 19u64;
+        let fmts = [
+            MvFmt::Bf16,
+            MvFmt::Q8,
+            MvFmt::Q4,
+            MvFmt::Gguf(GgmlType::F16),
+            MvFmt::Gguf(GgmlType::Q4_0),
+            MvFmt::Gguf(GgmlType::Q8_0),
+            MvFmt::Gguf(GgmlType::Q4_K),
+            MvFmt::Gguf(GgmlType::Q5_K),
+            MvFmt::Gguf(GgmlType::Q6_K),
+            MvFmt::Gguf(GgmlType::IQ4_XS),
+        ];
+        for fmt in fmts {
+            for (n_out, n_in) in [(37, 4096), (70, 6144)] {
+                let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
+                let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
+                let dl = d1.len().next_multiple_of(4096);
+                let sl = s1.len().next_multiple_of(4096);
+                let mut data = PageVec::<u8>::zeroed(2 * dl);
+                let mut sc = PageVec::<u8>::zeroed(2 * sl);
+                data[..d1.len()].copy_from_slice(&d1);
+                data[dl..dl + d2.len()].copy_from_slice(&d2);
+                sc[..s1.len()].copy_from_slice(&s1);
+                sc[sl..sl + s2.len()].copy_from_slice(&s2);
+                let db = be.wrap(data.as_ptr(), data.len()).unwrap();
+                let sb = be.wrap(sc.as_ptr(), sc.len()).unwrap();
+                let wt = |i: usize| MvWeight {
+                    fmt,
+                    n_out,
+                    n_in,
+                    data: db.id,
+                    data_off: (db.offset_bytes + i * dl) as u64,
+                    scales: sb.id,
+                    scales_off: (sb.offset_bytes + i * sl) as u64,
+                    offs: db.id,
+                    offs_off: 0,
+                    gpr: match fmt {
+                        MvFmt::Gguf(k) => k.row_bytes(n_in) as u32,
+                        MvFmt::Bf16 => (n_in * 2) as u32,
+                        _ => 0,
+                    },
+                    gk: 0,
+                };
+                let x: Vec<f32> = (0..n_in).map(|_| lcg(&mut seed)).collect();
+                let y0: Vec<f32> = (0..n_out).map(|_| lcg(&mut seed)).collect();
+                let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
+                let st = &mut *st;
+                assert!(be.ensure_staging(st, n_in * 4, n_out * 4));
+                assert_eq!(mv_variant(fmt, n_in).1, 4, "{fmt:?} {n_in}");
+                for mode in [MvMode::Store, MvMode::Add, MvMode::SiluPair] {
+                    let mut want: Option<Vec<u32>> = None;
+                    for nr in [1, 2, 4] {
+                        let pipe = be.mv_pipe(fmt, nr, 4).unwrap();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(x.as_ptr(), f.contents(st.x) as *mut f32, n_in);
+                            std::ptr::copy_nonoverlapping(y0.as_ptr(), f.contents(st.y) as *mut f32, n_out);
+                        }
+                        let up = wt(1);
+                        let pair = (mode == MvMode::SiluPair).then_some(&up);
+                        let (ok, _) = run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| {
+                            encode_mv(e, pipe, nr, 4, &wt(0), pair, (st.x, 0), (st.y, 0), mode, (st.x, 0))
+                        });
+                        assert!(ok);
+                        let y = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, n_out) };
+                        let bits: Vec<u32> = y.iter().map(|v| v.to_bits()).collect();
+                        assert!(bits.iter().all(|&b| f32::from_bits(b).is_finite()), "{fmt:?} {nr} {mode:?}");
+                        match &want {
+                            None => want = Some(bits),
+                            Some(w) => assert!(*w == bits, "{fmt:?} {n_out}x{n_in} {mode:?}: {nr} rows differ from one"),
+                        }
+                    }
+                }
+                for b in [db.id, sb.id] {
+                    unsafe { (f.void)(b, f.s_release) };
+                }
+            }
+        }
+    }
+
     /// Every matvec kernel variant against an exact (f64) product, in the store, add and SiLU
     /// pair modes, with a row count that leaves a partial threadgroup.
     #[test]
@@ -13795,7 +13916,8 @@ mod tests {
     }
 
     /// The MoE expert kernels of one token (`mvx_<fmt>_pair` / `_sum`, and DeepSeek V4.1's
-    /// [`MetalBackend::expert_pipe`]) at DeepSeek V4.1 Flash's shapes: 6 of `OXINFER_XB_NE` (default 48) experts a "layer", 43 layers a command buffer
+    /// [`MetalBackend::expert_pipe`]) at DeepSeek V4.1 Flash's shapes (or `OXINFER_XB_SHAPE`'s):
+    /// 6 of `OXINFER_XB_NE` (default 48, at most 128) experts a "layer", 43 layers a command buffer
     /// (each its own experts, so the weights come from memory), gate / up `[2304, 5120]` and down
     /// `[5120, 2304]` of each format of `OXINFER_XB_FMTS`. GPU time of the pair dispatches, the
     /// sum dispatches, and both (a barrier between), and the outputs' largest difference from the
@@ -13806,7 +13928,12 @@ mod tests {
         use crate::ggml::random_blocks;
         let be = MetalBackend::new().unwrap();
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
-        let (h, inter, k, layers) = (5120usize, 2304usize, 6usize, 43usize);
+        // (`OXINFER_XB_SHAPE=h,inter,k`: other shapes, e.g. Qwen4-35B-A3B's 2048,512,8.)
+        let shape: Vec<usize> = env("OXINFER_XB_SHAPE", "5120,2304,6")
+            .split(',')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let (h, inter, k, layers) = (shape[0], shape[1], shape[2], 43usize);
         let ne: usize = env("OXINFER_XB_NE", "48").parse().unwrap();
         let mut seed = 5u64;
         for fname in env("OXINFER_XB_FMTS", "IQ1_S,IQ1_M,IQ2_XXS,IQ2_S").split(',') {
@@ -13838,14 +13965,15 @@ mod tests {
                 }
             }
             let tb = be.wrap(tabs.as_ptr() as *const u8, tabs.len() * 8).unwrap();
-            // Per layer: k ids, k weights, the clamp limit (16 floats).
-            let mut sel = PageVec::<f32>::zeroed(layers * 16);
+            // Per layer: k ids, k weights, the clamp limit (`ss` floats).
+            let ss = (2 * k + 1).next_multiple_of(16);
+            let mut sel = PageVec::<f32>::zeroed(layers * ss);
             for l in 0..layers {
                 for s in 0..k {
-                    sel[l * 16 + s] = f32::from_bits(((l * k + s) % ne) as u32);
-                    sel[l * 16 + k + s] = 0.3 + 0.1 * s as f32;
+                    sel[l * ss + s] = f32::from_bits(((l * k + s) % ne) as u32);
+                    sel[l * ss + k + s] = 0.3 + 0.1 * s as f32;
                 }
-                sel[l * 16 + 2 * k] = 7.0;
+                sel[l * ss + 2 * k] = 7.0;
             }
             let sb = be.wrap(sel.as_ptr() as *const u8, sel.len() * 4).unwrap();
             let mut x = PageVec::<f32>::zeroed(h);
@@ -13885,8 +14013,8 @@ mod tests {
             // Rounds over the variants (the GPU's clock varies with load and heat): the best time
             // of each.
             // `OXINFER_XB_KERNELS`: "mvx" (the generic expert kernels, one row a threadgroup),
-            // "new" ([`MetalBackend::expert_pipe`]'s), or NAME/ROWS (kernels `NAME_<fmt>_pair` /
-            // `_sum` at that many rows a threadgroup of 32 threads).
+            // "new" ([`MetalBackend::expert_pipe`]'s), "sum16" (below), or NAME/ROWS (kernels
+            // `NAME_<fmt>_pair` / `_sum` at that many rows a threadgroup of 32 threads).
             let specs: Vec<String> = env("OXINFER_XB_KERNELS", "mvx,new").split(',').map(String::from).collect();
             let rounds: usize = env("OXINFER_XB_ROUNDS", "3").parse().unwrap();
             let mut res = vec![[f64::MAX; 5]; specs.len()];
@@ -13894,7 +14022,16 @@ mod tests {
                 let mut it = spec.split('/');
                 let v = it.next().unwrap();
                 let geo: Vec<usize> = it.map(|a| a.parse().unwrap()).collect();
+                // "sum16": the pairs of `mvx_<fmt>_pair` with the short sums (`_sum16`, 8 rows
+                // of 128 threads), as Qwen4-35B-A3B's plans run them on M3-class GPUs.
+                let mut threads = (32, 32);
                 let pipes = match (v, &geo[..]) {
+                    ("sum16", _) => {
+                        threads = (32, 128);
+                        be.named_pipeline(&format!("mvx_{fname}_pair"))
+                            .zip(be.named_pipeline(&format!("mvx_{fname}_sum16")))
+                            .map(|(p, s)| ((p, 1), (s, 8)))
+                    }
                     ("new", _) => be.expert_pipe(fmt, false).zip(be.expert_pipe(fmt, true)),
                     (_, &[r]) => be
                         .named_pipeline(&format!("{v}_{fname}_pair"))
@@ -13909,11 +14046,11 @@ mod tests {
                     println!("{v}: no kernels for {fname}");
                     continue;
                 };
-                let (gp, gs) = (((inter.div_ceil(rp), k), 32), ((h.div_ceil(rs), 1), 32));
+                let (gp, gs) = (((inter.div_ceil(rp), k), threads.0), ((h.div_ceil(rs), 1), threads.1));
                 let enc = |e: &FastEnc, do_pair: bool, do_sum: bool| {
                     e.use_resources(&[wb.id]);
                     for l in 0..layers {
-                        let so = sb.offset_bytes + l * 64;
+                        let so = sb.offset_bytes + l * ss * 4;
                         if do_pair {
                             let p = MvParams {
                                 n_out: inter as u32,
