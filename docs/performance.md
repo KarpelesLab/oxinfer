@@ -3236,6 +3236,81 @@ What is left on this GPU:
 - Inkling's matvecs of 2304 inputs take one SIMD-group a row (as tuned on an M5 Max); four would
   read faster here but add their sums in another order, which the verification kernels follow.
 
+#### Metal round 5 on the M3 Ultra (December 21): routed experts
+
+The same Mac (a live cluster member, idle), `ci` builds under `caffeinate -i`, each pair of builds
+alternated three times (the first figure before, `e8912c2`, the second after). No bits change: each
+kernel adds the same products in the same order.
+
+| | before | after |
+|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M pp512 / pp2048 (`parity_bench M lookup=0 draft=none mtp=0 pp=512,2048 tg=128`) | 2065-2067 / 2430-2431 | 2138-2143 / 2477-2478 |
+| the same, tg128 (medians) | 102.9-104.9 | 104.3-106.2 |
+| the same, a one-token step's GPU time (`OXINFER_METAL_TRACE`, median of 396 steps, two rounds) | 9162, 8884 us | 9033, 8701 us |
+| Inkling-2-Mini AD-Q4_K pp512 / pp2048 (`inkling2_bench -p 512,2048 -n 0 -r 3`) | 1176-1177 / 1105-1106 | 1209-1210 / 1135-1137 |
+
+- **Grouped GEMM tiles stage their token rows** (`sg_tile_x` in `metal.rs`, GPUs without matrix
+  units). The routed experts' tiles of at most 32 tokens (`mmag_<fmt>`, `_s`: four SIMD-groups of
+  16 outputs by all the tile's tokens) read the token rows from device memory in each of the
+  four SIMD-groups; the threadgroup now copies them to threadgroup memory once a K step, rows 68
+  halves apart (64: 708 us, 72: 729, 76 / 80: 727 on the Q4_K row below). `pf_grouped_bench`
+  (512 tokens of 8 of 256 experts at random, segments padded to 8 rows: 4984 rows), us, outputs
+  compared bit for bit:
+
+  | | Q4_K | Q5_K | Q6_K | IQ4_XS | Q8_0 | Q4_0 |
+  |---|---|---|---|---|---|---|
+  | 512 x 2048 (gate, up) | 810 / 712 | 844 / 741 | 956 / 862 | 831 / 733 | 887 / 805 | 780 / 685 |
+  | 2048 x 512 (down) | 736 / 657 | 755 / 676 | 843 / 775 | 736 / 664 | 798 / 736 | 703 / 628 |
+
+  Qwen4's 512-token step op by op (`OXINFER_PF_PROFILE`): the gate / up GEMMs 55.3 -> 49.4-50.6
+  ms, the down GEMMs 27.1 -> 24.7-25.1; the whole step's GPU time 242.7 -> 234.3 ms
+  (`OXINFER_METAL_TRACE`). Inkling's prompt passes take the same kernels.
+- **The routed experts' gate / up rows over a SIMD-group per round of chunks**
+  (`mvx_<fmt>_pairs`, M3-class GPUs, rows of 2 to 4 rounds of 32 chunks: Qwen4's 2048 inputs are
+  two). The one-token pair kernel ran a row per threadgroup of 32 lanes, each lane taking its
+  chunks in turn; SIMD-group j now computes lane l's chunk 32 j + l and SIMD-group 0 adds each
+  lane's rounds from threadgroup memory in `mv_acc`'s order (lib test
+  `decode_split_expert_pairs`: `_pair`'s bits for every GGUF format, fused and separate gate / up,
+  SiLU and GELU). `decode_experts_bench` at Qwen4's shapes (`OXINFER_XB_SHAPE=2048,512,8
+  OXINFER_XB_NE=128`), us a layer: Q4_K 22.4 -> 19.8, Q5_K 23.7 -> 22.6, Q6_K 25.1 -> 24.1.
+
+Measured and dropped:
+
+- **Why the one-token expert kernels stay at 420-550 GB/s**: a fixed cost per dispatch, not the
+  memory. Qwen4's Q4_K pair kernel with 256 / 512 / 1024 / 2048 rows an expert: 13.5 / 22.1 /
+  34.3 / 57.1 us (each 512 rows more add ~11 us, 820 GB/s; ~11 us remain at none); with 8 experts
+  for all 43 layers (in the system cache) 21.4 us against 22.1 cold; a kernel of the same 4096
+  threadgroups that reads only the routing and the experts' addresses takes 7.4 us (2048: 5.1,
+  8192: 12.7), one that also reads the rows without arithmetic 16.6 us. The sums kernel
+  (`_sum16`, Q5_K) takes 15.6 us for 5.8 MB; one of its 256 threadgroups that reads only the
+  routing 4.5 us.
+- Every chunk of a lane (pair) or all 8 slots (sum) loaded before any product: 50.3 / 64.3 us
+  against 22.8 / 15.4 (registers). One row a SIMD-group with 2 to 16 SIMD-groups a threadgroup,
+  for the pairs and the sums: within 3% either way. The sums with a SIMD-group per slot (the
+  products added in slot order from threadgroup memory: the same bits): 14.8 against 15.4 us
+  (Q4_K), no gain on Q5_K; with the slots' activations staged in threadgroup memory: 15.1-19.7
+  against 15.1-15.8; two slots an iteration: 15.5-17.9.
+- Grouped GEMM variants on the Q4_K 512 x 2048 row above: weights and tokens double buffered (one
+  barrier a K step) 1031 us; the next K step's loads into registers before the products 720 (as
+  staging alone); 32 outputs a SIMD-group 950-1255; the weights straight into the matrices'
+  registers (each lane dequantizing its own pairs of values, no threadgroup copy) 792, 681-744
+  with the tokens staged (and 662 against 648 on the down shape): not kept, it needs a partial
+  dequantization per format. The dequantization's share: 628 us without it (wrong values) against
+  715.
+- The token rows staged in 64-token tiles too (the dense GEMMs, the experts' 128-row tiles):
+  2-15% slower (`mma_gemm_bench`, Qwen4's dense shapes, Q4_K to Q8_0).
+- Inkling's `_rpair` (9 rounds a lane on 2304 Q4_K inputs) with its rounds over 4 SIMD-groups:
+  2366-2444 us a pass against 2471-2485, within the runs' spread.
+
+What is left on this GPU:
+
+- **One-token expert kernels**: their fixed cost (Qwen4: ~11 us a pair dispatch, ~8 us a sum one,
+  of the ~35 us a layer); only fewer stages remove it (the top-k into the pair kernel, the shared
+  expert's down rows beside the routed sums).
+- **Qwen4 prefill**: the routed experts' grouped GEMMs 75 ms of the 512-token step (gate / up 50,
+  down 25) at ~13 TFLOP/s: 18% of their rows are padding (segments of 8 rows: 4984 rows for 4096
+  at 512 tokens), the dequantization ~12% of a tile.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
