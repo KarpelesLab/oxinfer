@@ -251,9 +251,11 @@ fn gemmq_launch_on(k: &GgKernels, pair: bool, i: usize, n_out: u32, rows: u32, n
     } else {
         // A whole tile to each block (no parts through the scratch, which cost a block about
         // what 8 groups do) unless shares of the tiles' groups over every SM are shorter by
-        // more than that.
+        // more than that; by 4 for a matrix of one tile's width (`gemmq_tile`: a few outputs
+        // over many rows, 128 outputs by 2560 over 2048 rows 38 -> 23 us on an RTX 5080).
         let ng = nb.div_ceil(ks as u64);
-        if tiles < cap && ng * (cap - tiles) > min.unwrap_or(8) * cap {
+        let margin = min.unwrap_or(if wrows <= bn { 4 } else { 8 });
+        if tiles < cap && ng * (cap - tiles) > margin * cap {
             cap.min(tiles * ng / 2)
         } else {
             cap.min(tiles)
@@ -268,9 +270,13 @@ fn gemmq_launch_on(k: &GgKernels, pair: bool, i: usize, n_out: u32, rows: u32, n
 /// past that a step at a time, 256 x 128 where a block's share is long (64 steps of those
 /// tiles and more) and 128 x 128 where it is shorter (most blocks then leave a part of a tile
 /// in the scratch, and the smaller tile is less to write and read back).
+///
+/// A matrix of at most 128 weight rows (Qwen3.5's beta and decay projections: 32 outputs) takes
+/// the 64-row tile whatever the rows: its tiles of 128 or 256 rows are few, each split over many
+/// blocks (RTX 5080, Q8_0 32 x 2560 over 512 rows 26 -> 14 us, over 2048 25 -> 20).
 fn gemmq_tile(wrows: u32, rows: u32, n_in: u32, sms: u32) -> usize {
     let steps = (wrows.div_ceil(128) * rows.div_ceil(256)) as u64 * (n_in / 32) as u64;
-    if rows <= 64 {
+    if rows <= 64 || wrows <= 128 {
         2
     } else if rows > 128 && steps >= 64 * sms as u64 {
         0
@@ -7524,6 +7530,7 @@ mod tests {
         assert_eq!(gemmq_tile(520, 300, 1024, 84), 1);
         assert_eq!(gemmq_tile(330, 100, 768, 84), 1);
         assert_eq!(gemmq_tile(16384, 64, 2048, 84), 2);
+        assert_eq!(gemmq_tile(32, 2048, 2560, 84), 2);
         let mut fix = 0u64;
         assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut fix, gemmq_fix_floats() * 4) }, 0);
         let words = vec![0u32; 1 + 2 * sms];
