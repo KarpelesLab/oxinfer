@@ -405,63 +405,16 @@ impl<'a> Tower<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qwen::batch::tests::write_safetensors;
 
-    /// A random tower (3 codebooks of 16 entries, 2 shared layers, width 16) in a temporary file.
+    /// The random tower of [`crate::fish::tiny::write_tower`] in a temporary folder.
     fn tiny_tower(tag: &str) -> (TowerConfig, std::path::PathBuf) {
-        let cfg: TowerConfig = serde_json::from_value(serde_json::json!({
-            "dim": 16, "intermediate_size": 32, "n_head": 4, "n_local_heads": 2, "head_dim": 8, "norm_eps": 1e-6,
-            "rope_base": 10000.0, "rotary_percent": 0.5, "vocab_size": 16, "num_codebooks": 3,
-            "shared_enrichment_layers": 2, "vq_backbone_codebooks": 1,
-        }))
-        .unwrap();
-        let mut seed = 11u64;
-        let mut rnd = |shape: &[usize]| -> Vec<f32> {
-            (0..shape.iter().product())
-                .map(|_| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    ((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-                })
-                .collect()
-        };
-        let mut t: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
-        let mut add = |n: String, shape: &[usize]| {
-            let v = rnd(shape);
-            t.push((n, shape.to_vec(), v));
-        };
-        let (d, mi, hd, v) = (cfg.dim, cfg.intermediate_size, cfg.head_dim, cfg.vocab_size);
-        add("audio_decoder.codebook_embeddings.weight".into(), &[v * cfg.num_codebooks, d]);
-        let layers = (0..cfg.shared_enrichment_layers)
-            .map(|i| (format!("audio_decoder_mtp_shared.layers.{i}"), "semantic_embedding"))
-            .chain((0..cfg.num_codebooks - 1).map(|i| (format!("audio_decoder_mtp.layers.{i}"), "codebook_embedding")));
-        for (p, e) in layers {
-            add(format!("{p}.{e}.weight"), &[v, d]);
-            add(format!("{p}.eh_proj.weight"), &[d, 2 * d]);
-            for n in [
-                "enorm",
-                "hnorm",
-                "final_layernorm",
-                "transformer_layer.attention_norm",
-                "transformer_layer.ffn_norm",
-            ] {
-                add(format!("{p}.{n}.weight"), &[d]);
-            }
-            let a = format!("{p}.transformer_layer.attention");
-            add(format!("{a}.q_norm.weight"), &[hd]);
-            add(format!("{a}.k_norm.weight"), &[hd]);
-            add(format!("{a}.wqkv.weight"), &[2 * cfg.n_head * hd + 2 * cfg.n_local_heads * hd, d]);
-            add(format!("{a}.wo.weight"), &[d, cfg.n_head * hd]);
-            let f = format!("{p}.transformer_layer.feed_forward");
-            add(format!("{f}.w1.weight"), &[mi, d]);
-            add(format!("{f}.w3.weight"), &[mi, d]);
-            add(format!("{f}.w2.weight"), &[d, mi]);
-        }
-        for i in 0..cfg.num_codebooks - 1 {
-            add(format!("audio_decoder_mtp.heads.{i}.weight"), &[v, d]);
-        }
-        let path = crate::testdir::path(&format!("tiny-fish-tower-{tag}.safetensors"));
-        write_safetensors(&path, &t);
-        (cfg, path)
+        let dir = crate::testdir::path(&format!("tiny-fish-tower-{tag}"));
+        crate::fish::tiny::write_tower(&dir).unwrap();
+        let j = crate::config::read_config(&dir.join("config.json")).unwrap();
+        (
+            serde_json::from_value(j["audio_decoder_config"].clone()).unwrap(),
+            dir.join("model.safetensors"),
+        )
     }
 
     /// Rows teacher-forced in one pass, one at a time, or by decoding steps whose codes are

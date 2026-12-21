@@ -38,6 +38,8 @@
 //! ```
 
 pub mod codec;
+#[doc(hidden)]
+pub mod tiny;
 pub mod tower;
 
 use crate::clock::Instant;
