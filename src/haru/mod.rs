@@ -32,6 +32,8 @@
 
 pub mod codec;
 pub mod head;
+#[doc(hidden)]
+pub mod tiny;
 pub mod turn;
 
 use crate::config::QwenConfig;

@@ -1769,6 +1769,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::arktts::tiny::run),
     );
     add(
+        "haru-codec",
+        &|d| oxinfer::haru::tiny::write_codec(d).unwrap(),
+        Box::new(oxinfer::haru::tiny::run_codec),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
@@ -2048,6 +2053,7 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("arktts-lm", "config.json", "/semantic_begin_id", json!(1u64 << 20)),
         ("arktts-lm", "config.json", "/semantic_end_id", json!(3)),
         ("arktts-lm", "config.json", "/eos_token_id", json!(1u64 << 20)),
+        ("haru-codec", "config.json", "/codec/latent_dim", json!(0)),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)

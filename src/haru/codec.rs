@@ -353,6 +353,23 @@ impl Codec {
         if cfg.encoder_depths.len() != n + 1 || cfg.decoder_depths.len() != n + 1 {
             bail!("haru codec: {n} ratios need {} stages in each direction", n + 1);
         }
+        // (Each stage doubles the channels: `base << n` must stay a width; a frame is the
+        // ratios' product of samples.)
+        let frame_samples = cfg
+            .ratios
+            .iter()
+            .try_fold(1usize, |a, &r| a.checked_mul(r).filter(|&p| p > 0 && p <= 1 << 20));
+        let widest = cfg
+            .base_channels
+            .checked_shl(n as u32)
+            .filter(|&w| n < 16 && w >> n == cfg.base_channels);
+        let (Some(frame_samples), Some(_)) = (frame_samples, widest) else {
+            bail!(
+                "haru codec: ratios {:?} on {} base channels are not a codec's",
+                cfg.ratios,
+                cfg.base_channels
+            );
+        };
         let (c, eps) = (cfg.base_channels, cfg.norm_eps);
         let mut encoder = vec![Layer::Conv(Conv::load(f, "codec.encoder.stem", 1)?)];
         for (i, &depth) in cfg.encoder_depths.iter().enumerate() {
@@ -384,6 +401,15 @@ impl Codec {
             }
         }
         decoder.push(Layer::Conv(Conv::load(f, "codec.decoder.head", 1)?));
+        // The latents are the encoder's output and the decoder's input: as wide as the config
+        // says (what the model sizes them by).
+        let width = |l: &Layer, out: bool| match l {
+            Layer::Conv(c) => Some(if out { c.c_out } else { c.c_in }),
+            _ => None,
+        };
+        if encoder.last().and_then(|l| width(l, true)) != Some(cfg.latent_dim) || width(&decoder[0], false) != Some(cfg.latent_dim) {
+            bail!("haru codec: latents of {} where the weights' are not", cfg.latent_dim);
+        }
         let weight_bytes = f
             .names()
             .filter(|n| n.starts_with("codec."))
@@ -392,7 +418,7 @@ impl Codec {
             .sum();
         Ok(Self {
             latent_dim: cfg.latent_dim,
-            frame_samples: cfg.ratios.iter().product(),
+            frame_samples,
             latent_std: cfg.latent_std,
             weight_bytes,
             encoder,
