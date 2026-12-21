@@ -1907,8 +1907,13 @@ fn media_configs_with_bad_sizes_are_errors() {
         }
     });
     let mut bad = Vec::new();
-    for (name, file, p, v) in cases {
-        let (_, dir, run) = dirs.iter().find(|m| m.0 == *name).unwrap();
+    for (i, (name, file, p, v)) in cases.iter().enumerate() {
+        let (_, orig, run) = dirs.iter().find(|m| m.0 == *name).unwrap();
+        // Each case changes a copy of the folder: a model loaded from the folder may keep its
+        // files mapped a while, and Windows refuses to rewrite a mapped file (os error 1224).
+        let copy = orig.with_file_name(format!("{name}-case{i}"));
+        copy_dir(orig, &copy);
+        let dir = &copy;
         let doc = match file.split_once('[') {
             Some((f, k)) => ConfigDoc(dir.join(f), Some(k.trim_end_matches(']').to_string())),
             None => ConfigDoc(dir.join(file), None),
@@ -1919,13 +1924,28 @@ fn media_configs_with_bad_sizes_are_errors() {
         doc.write(&raw, &apply_case(&base, p, &Some(v.clone())));
         tx.send(format!("{name} {file} {p} = {v}")).unwrap();
         let r = guarded(|| run(dir));
-        std::fs::write(&doc.0, &raw).unwrap();
+        // (A file still mapped on Windows stays behind until the scratch folder goes.)
+        std::fs::remove_dir_all(&copy).ok();
         if r != Ok(false) {
             bad.push(format!("{name} {file} {p} = {v}: {r:?}"));
         }
     }
     tx.send(String::new()).unwrap();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Copies the folder `from` to `to` (created), files and subfolders.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if src.is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
 }
 
 #[test]
