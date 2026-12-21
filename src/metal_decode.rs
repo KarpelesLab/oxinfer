@@ -582,6 +582,7 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
     if f != nvfp4 {
         let _ = writeln!(s, "#define MKX_{n}(e) {mk}");
         let _ = writeln!(s, "MVX(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
+        let _ = writeln!(s, "MVXQ(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
         // Several tokens' expert sums in one dispatch (multi-token steps): `mvx_<fmt>_bsum`.
         let _ = writeln!(s, "MVXB(mvx_{n}, {t}, {x}, {ch}, MKX_{n})");
         if short_sum_format(f) {
@@ -1470,6 +1471,20 @@ fn xb_on() -> bool {
 fn short_sum_format(fmt: MvFmt) -> bool {
     use GgmlType::*;
     matches!(fmt, MvFmt::Gguf(Q4_K | Q5_K | Q6_K | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S))
+}
+
+/// The threads a threadgroup of the split gate / up pair kernel (`mvx_<fmt>_pairs`: a
+/// SIMD-group per round of 32 chunks, `_pair`'s results) for rows of `n_in` inputs: rows of 2
+/// to 4 rounds, on M3-class GPUs (where it was measured); None elsewhere (`mvx_<fmt>_pair`).
+fn split_pair_threads(fmt: MvFmt, n_in: usize) -> Option<usize> {
+    let rounds = pair_rounds(fmt, n_in);
+    ((2..=4).contains(&rounds) && crate::metal::gpu_class() == crate::metal::GpuClass::M3).then_some(32 * rounds)
+}
+
+/// The rounds of 32 chunks of a row of `n_in` inputs of `fmt` (a lane's chunks in the expert
+/// kernels).
+fn pair_rounds(fmt: MvFmt, n_in: usize) -> usize {
+    (n_in / fmt.kernel_types().2).div_ceil(32)
 }
 
 /// The formats with routed-expert kernels of their own (`mvxd_<fmt>_pair` / `_sum`, DeepSeek
@@ -4163,6 +4178,14 @@ impl MetalBackend {
         })
     }
 
+    /// The split pair kernel of `fmt` for rows of `n_in` inputs and its threads (see
+    /// [`split_pair_threads`]), where it applies and the device takes them.
+    fn split_pair_pipe(&self, fmt: MvFmt, n_in: usize) -> Option<(Id, usize)> {
+        let t = split_pair_threads(fmt, n_in)?;
+        let p = self.named_pipeline(&format!("mvx_{}_pairs", fmt.name()))?;
+        (self.max_threads(p) >= t).then_some((p, t))
+    }
+
     /// Two 512-column rows to a SIMD-group, four SIMD-groups to a threadgroup.
     fn short_sum_pipe(&self, fmt: MvFmt, batched: bool) -> Option<Id> {
         let part = if batched { "bsum16" } else { "sum16" };
@@ -5435,6 +5458,9 @@ impl MetalBackend {
                         None => None,
                     };
                     let (pair, nr_pair) = self.expert_kernel(pf.0, g, "pair", None)?;
+                    // (The checkpoint's layout: rows of 2 to 4 rounds of chunks a SIMD-group each.)
+                    let split = (g.0 & super::GG_TILED == 0).then(|| self.split_pair_pipe(pf.0, ex.h)).flatten();
+                    let (pair, nr_pair) = split.map_or((pair, nr_pair), |(p, t)| (p, (1, t)));
                     let short = if d.0 & super::GG_TILED == 0
                         && (ex.h, ex.inter) == (2048, 512)
                         && short_sum_format(pf.1)
@@ -11387,7 +11413,7 @@ impl MetalBackend {
         route: &[(usize, f32)],
         tiled: Option<(usize, usize)>,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
-        self.decode_experts_rows(gate, up, down, (h, mi), gelu, x, &[route], tiled, false, false)
+        self.decode_experts_rows(gate, up, down, (h, mi), gelu, x, &[route], tiled, false, false, false)
     }
 
     /// [`Self::decode_experts_once`] of several tokens (x rows of `h`, a route each, all of k
@@ -11407,6 +11433,7 @@ impl MetalBackend {
         tiled: Option<(usize, usize)>,
         batched: bool,
         short: bool,
+        split: bool,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         use crate::quant::PageVec;
         let nt = routes.len();
@@ -11481,7 +11508,14 @@ impl MetalBackend {
         };
         let (nr, threads) = tiled.map_or((1, 32), |(r, k)| (r, 32 * k));
         let sn = if batched { "bsum" } else { "sum" };
-        let pair = self.named_pipeline(&name(fg, "pair"))?;
+        // (`split`: the split pair kernel, `_pairs`, whatever the GPU.)
+        let (pair, pair_threads) = if split {
+            let r = pair_rounds(fg, h);
+            assert!(tiled.is_none() && r <= 4);
+            (self.named_pipeline(&format!("mvx_{}_pairs", fg.name()))?, 32 * r)
+        } else {
+            (self.named_pipeline(&name(fg, "pair"))?, threads)
+        };
         let (sum, sum_nr, sum_threads) = if short {
             assert!(tiled.is_none() && mi == 512 && h.is_multiple_of(8));
             (self.short_sum_pipe(fd, batched)?, 8, 128)
@@ -11489,7 +11523,7 @@ impl MetalBackend {
             (self.named_pipeline(&name(fd, sn))?, nr, threads)
         };
         // (A geometry of more threads a threadgroup than the device takes of the kernels.)
-        if self.max_threads(pair) < threads || self.max_threads(sum) < sum_threads {
+        if self.max_threads(pair) < pair_threads || self.max_threads(sum) < sum_threads {
             return None;
         }
         let (tg, tu, td) = (&tabs[0], &tabs[if fused { 0 } else { 1 }], tabs.last().unwrap());
@@ -11521,7 +11555,7 @@ impl MetalBackend {
                 e.buf(xb, j * h * 4, 2);
                 e.buf(ab, j * k * mi * 4, 3);
                 e.buf(sb, j * ssel * 4, 5);
-                e.dispatch((mi / nr, k), threads);
+                e.dispatch((mi / nr, k), pair_threads);
             }
             e.barrier();
             e.pipe(sum);
@@ -11999,7 +12033,7 @@ mod tests {
             let down: Vec<_> = down.iter().map(WeightRef::Gguf).collect();
             for batched in [false, true] {
                 let run = |short| {
-                    be.decode_experts_rows(&gate, None, &down, (h, mi), false, &x, &rr, None, batched, short)
+                    be.decode_experts_rows(&gate, None, &down, (h, mi), false, &x, &rr, None, batched, short, false)
                         .unwrap()
                         .1
                 };
@@ -12008,6 +12042,59 @@ mod tests {
                         a.is_finite() && a.to_bits() == b.to_bits(),
                         "{kind:?} batched={batched} at {i}: {a} vs {b}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The split gate / up pair kernel (`mvx_<fmt>_pairs`) gives `mvx_<fmt>_pair`'s activations
+    /// bit for bit, for every GGUF format of the expert kernels, rows of 2 to 4 rounds of chunks
+    /// (and a short last round), fused and separate gate / up tensors, SiLU and GELU.
+    #[test]
+    fn decode_split_expert_pairs() {
+        let Ok(be) = MetalBackend::new() else { return };
+        if super::super::guard::cap().is_some_and(|c| c < 128) {
+            return;
+        }
+        let (mi, ne, nt) = (256, 6, 2);
+        let mut seed = 4211;
+        for fmt in all_formats() {
+            let MvFmt::Gguf(kind) = fmt else { continue };
+            for h in [2048usize, 2816, 4096] {
+                if !h.is_multiple_of(kind.block_size()) || !(2..=4).contains(&pair_rounds(fmt, h)) {
+                    continue;
+                }
+                let x: Vec<_> = (0..nt * h).map(|_| lcg(&mut seed)).collect();
+                let routes: Vec<Vec<_>> = (0..nt)
+                    .map(|t| (0..4).map(|i| ((i + 2 * t) % ne, (i + 1) as f32 / 10.)).collect())
+                    .collect();
+                let rr: Vec<_> = routes.iter().map(Vec::as_slice).collect();
+                let mut weights = |rows, cols| {
+                    (0..ne)
+                        .map(|_| {
+                            let bytes = crate::ggml::random_blocks(kind, rows * cols / kind.block_size(), &mut seed);
+                            GgufMatrix::from_bytes(kind, &bytes, rows, cols).unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (gate, up, down) = (weights(2 * mi, h), weights(mi, h), weights(h, mi));
+                let gate: Vec<_> = gate.iter().map(WeightRef::Gguf).collect();
+                let up: Vec<_> = up.iter().map(WeightRef::Gguf).collect();
+                let down: Vec<_> = down.iter().map(WeightRef::Gguf).collect();
+                for (fused, gelu) in [(true, false), (false, false), (true, true)] {
+                    let u = (!fused).then_some(&up[..]);
+                    let g = if fused { &gate[..] } else { &gate[..ne] };
+                    let run = |split| {
+                        be.decode_experts_rows(g, u, &down, (h, mi), gelu, &x, &rr, None, false, false, split)
+                            .unwrap()
+                    };
+                    let (a, b) = (run(false), run(true));
+                    for (i, (p, q)) in a.0.iter().zip(&b.0).chain(a.1.iter().zip(&b.1)).enumerate() {
+                        assert!(
+                            p.is_finite() && p.to_bits() == q.to_bits(),
+                            "{kind:?} h {h} fused {fused} gelu {gelu} at {i}: {p} vs {q}"
+                        );
+                    }
                 }
             }
         }
@@ -14013,7 +14100,7 @@ mod tests {
             // Rounds over the variants (the GPU's clock varies with load and heat): the best time
             // of each.
             // `OXINFER_XB_KERNELS`: "mvx" (the generic expert kernels, one row a threadgroup),
-            // "new" ([`MetalBackend::expert_pipe`]'s), "sum16" (below), or NAME/ROWS (kernels
+            // "new" ([`MetalBackend::expert_pipe`]'s), "sum16" / "pairs" (below), or NAME/ROWS (kernels
             // `NAME_<fmt>_pair` / `_sum` at that many rows a threadgroup of 32 threads).
             let specs: Vec<String> = env("OXINFER_XB_KERNELS", "mvx,new").split(',').map(String::from).collect();
             let rounds: usize = env("OXINFER_XB_ROUNDS", "3").parse().unwrap();
@@ -14029,6 +14116,13 @@ mod tests {
                     ("sum16", _) => {
                         threads = (32, 128);
                         be.named_pipeline(&format!("mvx_{fname}_pair"))
+                            .zip(be.named_pipeline(&format!("mvx_{fname}_sum16")))
+                            .map(|(p, s)| ((p, 1), (s, 8)))
+                    }
+                    // "pairs": the split pairs (`_pairs`) with the short sums.
+                    ("pairs", _) => {
+                        threads = (32 * pair_rounds(fmt, h), 128);
+                        be.named_pipeline(&format!("mvx_{fname}_pairs"))
                             .zip(be.named_pipeline(&format!("mvx_{fname}_sum16")))
                             .map(|(p, s)| ((p, 1), (s, 8)))
                     }

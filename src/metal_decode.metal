@@ -2749,6 +2749,27 @@ MVX_SIG(NAME##_sum) { threadgroup float red[2]; \
         mv_acc<T, X, CH, 1, 1>(f, f, false, 0, x + (ulong)s * p.n_in, p.n_in, p.n_out, tg.x, sg, lane, acc, acc2, sel[p.ldy + s]); \
     } \
     mv_finish<1, 1>(acc, acc2, y, p.mode, tg.x, p.n_out, sg, lane, red, sel); }
+// The pair kernel with a SIMD-group per round of the lanes' chunks (`_pairs`, rows of 2 to 4
+// rounds: up to 128 chunks; M3-class GPUs, see `split_pair_threads`): SIMD-group j computes lane
+// l's chunk 32 j + l of both rows, the rounds' values meet in threadgroup memory, and SIMD-group 0
+// adds each lane's rounds in `mv_acc`'s order before `mv_finish`: `_pair`'s results bit for bit,
+// each row's loads spread over 2 to 4 SIMD-groups instead of one lane's rounds in turn. (M3
+// Ultra, Qwen4-35B-A3B's 2048-input gate / up rows, `decode_experts_bench`: Q4_K 22.2 -> 20.0 us
+// a layer, Q5_K 24.5 -> 23.4.)
+#define MVXQ(NAME, T, X, CH, MAKE) \
+MVX_SIG(NAME##_pairs) { _Pragma("clang fp contract(off)") threadgroup float red[2]; threadgroup float part[2][4][32]; \
+    uint s = tg.y, row = min(tg.x, p.n_out - 1); EPX e = tab[as_type<uint>(sel[s])], e2 = tab2[as_type<uint>(sel[s])]; \
+    T f = MAKE(e); T f2 = MAKE(e2); \
+    uint nch = p.n_in / CH, c = sg * 32 + lane; bool pr = p.mode != 9u; \
+    float m = 0.f, m2 = 0.f; \
+    if (c < nch) { X xr; xload(x, c, xr); m = mdot(f, row, c, xr); if (pr) m2 = mdot(f2, row + p._p, c, xr); } \
+    part[0][sg][lane] = m; part[1][sg][lane] = m2; \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    if (sg != 0) return; \
+    float a = 0.f, b = 0.f; \
+    for (uint i = 0; i < 4 && i * 32 + lane < nch; i++) { a += part[0][i][lane]; if (pr) b += part[1][i][lane]; } \
+    float acc[1] = { 0.f + 1.f * a }, acc2[1] = { 0.f + 1.f * b }; \
+    mv_finish<1, 1>(acc, acc2, y + (ulong)s * p.n_out * (p.mode == 5u ? 2u : 1u), p.mode, tg.x, p.n_out, 0, lane, red, sel + 2 * p.ldy); }
 // DeepSeek V4.1's routed experts on their own dots (`mvxd_<fmt>`, see `MetalBackend::expert_pipe`),
 // one SIMD-group a threadgroup. The pair kernel takes NRP rows of gate and up a SIMD-group (each x
 // chunk loaded once for them). The sum kernel takes NRS rows; its lanes go over the (slot, chunk)

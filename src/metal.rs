@@ -6338,11 +6338,11 @@ mod tests {
                 let rr: Vec<&[(usize, f32)]> = rts.iter().map(|r| &r[..]).collect();
                 let xs = &x[..nt * h];
                 for geo in std::iter::once(None).chain(super::decode::XT_GEOS.map(Some)) {
-                    let Some(one) = be.decode_experts_rows(&gw, up, &dw, (h, mi), gelu, xs, &rr, geo, false, false) else {
+                    let Some(one) = be.decode_experts_rows(&gw, up, &dw, (h, mi), gelu, xs, &rr, geo, false, false, false) else {
                         continue;
                     };
                     let all = be
-                        .decode_experts_rows(&gw, up, &dw, (h, mi), gelu, xs, &rr, geo, true, false)
+                        .decode_experts_rows(&gw, up, &dw, (h, mi), gelu, xs, &rr, geo, true, false, false)
                         .unwrap();
                     let (ea, ey) = (row_err(&all.0, &one.0, mi), row_err(&all.1, &one.1, h));
                     assert!(ea < 1e-5 && ey < 1e-5, "{kind:?}: {nt} tokens' experts {geo:?} off by {ea} / {ey}");
