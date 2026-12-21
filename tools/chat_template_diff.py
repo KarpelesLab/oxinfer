@@ -9,7 +9,9 @@
 renders them in oxinfer (the ignored lib test `template_dump::dump_chat_templates`, with
 CARGO_TARGET_DIR / TMPDIR taken from the environment) and with jinja2 the way transformers'
 `apply_chat_template` does, then prints one line per format and case: `same`, or where the two
-first differ. `--show` prints both texts of each difference. An image is `<IMAGE>` on both sides
+first differ. `--show` prints both texts of each difference. An image is the real markup for
+the vision formats of REAL_IMAGES (the template's, expanded to 3 soft tokens as the model's
+processor does, against what oxinfer's `mm` writes); for the others it is `<IMAGE>` on both sides
 (each template's image markup is replaced by it), so only where it goes is compared.
 
 Formats whose encoder is Python code rather than a template (DeepSeek V4, Kimi K3, Mistral 5's
@@ -93,7 +95,36 @@ NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "llama32_3b", "llama31"
              # placeholders only (checked by its own tests).
              "inkling"}
 
-# Each template's markup of one image, replaced by `<IMAGE>`.
+# The soft tokens of an image (oxinfer's dump writes as many: `IMAGE_TOKENS`).
+IMAGE_TOKENS = 3
+
+
+def qwen_image(text):
+    # Qwen2VLProcessor, Qwen2_5_VLProcessor, Qwen3VLProcessor: each `<|image_pad|>` becomes one
+    # per soft token (the template writes `<|vision_start|><|image_pad|><|vision_end|>`).
+    return text.replace("<|image_pad|>", "<|image_pad|>" * IMAGE_TOKENS)
+
+
+def gemma4_image(text):
+    # Gemma4Processor.replace_image_token: `{boi}{image_token * n}{eoi}` for each `<|image|>`.
+    return text.replace("<|image|>", "<|image>" + "<|image|>" * IMAGE_TOKENS + "<image|>")
+
+
+# Vision formats whose image markup is compared as it is: the template's output as the
+# processor expands it.
+REAL_IMAGES = {
+    "qwen35": qwen_image,
+    "qwen36moe": qwen_image,
+    "qwen38": qwen_image,
+    "qwen38next": qwen_image,
+    "qwen4": qwen_image,
+    "qwen25vl": qwen_image,
+    "gemma4": gemma4_image,
+    "gemma4_26b": gemma4_image,
+    "gemma4_31b": gemma4_image,
+}
+
+# Each template's markup of one image, replaced by `<IMAGE>` (the other formats).
 IMAGE_MARKUP = [
     r"<\|vision_start\|>(<\|image_pad\|>|<\|image\|>)<\|vision_end\|>",
     r"<\|image\|>",
@@ -197,7 +228,8 @@ def cases():
                 u("And tomorrow?"),
             ],
         ),
-        ("image", None, [], [u("What is in this picture?", image=True)]),
+        ("image", None, [], [u("What is in this picture?", image=1)]),
+        ("two_images", SYS, [], [u("What differs?", image=2)]),
     ]
     out = []
     for name, system, tools, messages in base:
@@ -287,8 +319,8 @@ def hf_messages(case, lists=False):
     for m in case["messages"]:
         m = dict(m)
         if m.get("image"):
-            del m["image"]
-            m["content"] = [{"type": "image"}, {"type": "text", "text": m["content"]}]
+            n = m.pop("image")
+            m["content"] = [{"type": "image"}] * n + [{"type": "text", "text": m["content"]}]
         if "reasoning" in m:
             m["reasoning_content"] = m.pop("reasoning")
         if "tool_calls" in m:
@@ -328,6 +360,8 @@ def render_hf(env, name, d, case):
         text = env.from_string(src).render(messages=hf_messages(case, name in CONTENT_LISTS), tools=tools, add_generation_prompt=True, **kwargs)
     except Exception as e:  # noqa: BLE001
         return f"ERROR: {e}"
+    if name in REAL_IMAGES:
+        return REAL_IMAGES[name](text)
     for pat in IMAGE_MARKUP:
         text = re.sub(pat, "<IMAGE>", text)
     return text

@@ -2193,7 +2193,9 @@ mod hoist_tests {
 /// `$OXINFER_TEMPLATE_CASES` (JSON written by the script) in each format and writes the prompts
 /// as JSON to `$OXINFER_TEMPLATE_OUT`. A format whose checkpoint picks it from its template reads
 /// it from `$OXINFER_TEMPLATE_DIRS/<name>/` (the downloaded `tokenizer_config.json` /
-/// `chat_template.jinja`). An image is written `<IMAGE>`; the prompts are dated 2026-01-01.
+/// `chat_template.jinja`). An image is written as `crate::mm` writes it for the vision formats
+/// the script compares it for (`image_markup`), `<IMAGE>` for the others; the prompts are dated
+/// 2026-01-01.
 #[cfg(test)]
 mod template_dump {
     use super::*;
@@ -2247,8 +2249,8 @@ mod template_dump {
         if role == Role::Tool {
             msg.name = m["name"].as_str().map(str::to_string);
         }
-        if m["image"].as_bool() == Some(true) {
-            msg.media.images.push("image.png".into());
+        for i in 0..m["image"].as_u64().unwrap_or(0) {
+            msg.media.images.push(format!("image{i}.png").into());
         }
         msg
     }
@@ -2256,6 +2258,29 @@ mod template_dump {
     /// The prompt of `messages` in `fmt` (thinking or not, the tools declared, no system prompt
     /// but the messages'), or the error; an image is `<IMAGE>`, the date 2026-01-01.
     pub(super) fn prompt(fmt: &dyn ChatFormat, think: bool, tools: &[ToolSpec], messages: &[Message]) -> Result<String> {
+        prompt_with(fmt, think, tools, messages, "<IMAGE>")
+    }
+
+    /// The soft tokens of an image in [`image_markup`].
+    const IMAGE_TOKENS: usize = 3;
+
+    /// The text `crate::mm` writes for an image of [`IMAGE_TOKENS`] soft tokens in the format
+    /// `name`, for the formats the script compares it for (with the template's own markup as
+    /// the model's processor expands it); `<IMAGE>` for the others.
+    fn image_markup(name: &str) -> String {
+        let n = IMAGE_TOKENS;
+        match name {
+            "qwen35" | "qwen36moe" | "qwen38" | "qwen38next" | "qwen4" | "qwen25vl" => {
+                let [start, pad, end] = crate::qwen_vision::QWEN_MARKERS;
+                format!("{start}{}{end}", pad.repeat(n))
+            }
+            "gemma4" | "gemma4_26b" | "gemma4_31b" => format!("<|image>{}<image|>", "<|image|>".repeat(n)),
+            _ => "<IMAGE>".to_string(),
+        }
+    }
+
+    /// [`prompt`] with an image written `image`.
+    fn prompt_with(fmt: &dyn ChatFormat, think: bool, tools: &[ToolSpec], messages: &[Message], image: &str) -> Result<String> {
         // (The script's templates are dated 2026-01-01.)
         let _date = crate::clock::prompt_dated(1_767_225_600);
         let mut c = ChatConfig {
@@ -2264,13 +2289,7 @@ mod template_dump {
             ..ChatConfig::default()
         };
         c.system = SystemPrompt::None;
-        let mut media = |a: &Attachments| {
-            Ok(if a.images.is_empty() {
-                String::new()
-            } else {
-                "<IMAGE>".to_string()
-            })
-        };
+        let mut media = |a: &Attachments| Ok(image.repeat(a.images.len()));
         let none = || String::new();
         let p = if fmt.conversation_prompt(&chat::Conversation::default()).is_some() {
             render_conversation(fmt, &c, messages, &none, &mut media)
@@ -2281,13 +2300,13 @@ mod template_dump {
     }
 
     /// The prompt of one case in `fmt`, or the error.
-    fn render(fmt: &dyn ChatFormat, case: &Value) -> String {
+    fn render(fmt: &dyn ChatFormat, case: &Value, image: &str) -> String {
         let tools: Vec<ToolSpec> = case["tools"]
             .as_array()
             .map(|t| t.iter().map(|t| serde_json::from_value(t.clone()).unwrap()).collect())
             .unwrap_or_default();
         let messages: Vec<Message> = case["messages"].as_array().unwrap().iter().map(message).collect();
-        match prompt(fmt, case["think"].as_bool().unwrap_or(false), &tools, &messages) {
+        match prompt_with(fmt, case["think"].as_bool().unwrap_or(false), &tools, &messages, image) {
             Ok(p) => p,
             Err(e) => format!("ERROR: {e:#}"),
         }
@@ -2304,7 +2323,10 @@ mod template_dump {
             let Some(fmt) = format(name, &dirs) else { continue };
             let mut rendered = serde_json::Map::new();
             for case in cases["cases"].as_array().unwrap() {
-                rendered.insert(case["name"].as_str().unwrap().to_string(), render(fmt, case).into());
+                rendered.insert(
+                    case["name"].as_str().unwrap().to_string(),
+                    render(fmt, case, &image_markup(name)).into(),
+                );
             }
             out.insert(name.to_string(), rendered.into());
         }
