@@ -603,11 +603,12 @@ unsafe fn dot_row<const TC: usize>(kind: GgmlType, row: &[u8], x: &Act) -> [f32;
 /// The CPU has AVX2, FMA and F16C (`simd::avx2()`); `x` and `y` cover TC activation rows and the outputs written.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    if TC <= 3 && m.n_in.is_multiple_of(QK_K) && crate::kernels::i8gemm::available() {
+    if m.n_in.is_multiple_of(QK_K) && crate::kernels::i8gemm::available() {
         use GgmlType::*;
         match m.kind {
-            Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
-            Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            Q6_K if TC <= 3 => return rows_q6::<TC>(m, x, y, ys, r0, r1),
+            Q8_0 if TC <= 3 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            // (Any column group: the weights unpacked once for all of its tokens.)
             _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
             _ => {}
         }
@@ -806,6 +807,17 @@ fn b32_kind(kind: GgmlType) -> bool {
     matches!(kind, Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL)
 }
 
+/// Whether `t` tokens (3 or more) of `kind` go through [`rows_b32`] in one column group rather
+/// than side by side in [`rows_lanes`]: up to 7 (`OXINFER_B32_COLS`, to compare). (One thread,
+/// 4096 x 4096, ns per 256 weights and token, column group against lanes: Q4_0 3 tokens 4.4 /
+/// 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3 5.6 / 9.3, 5 4.1 / 5.5, 7 3.9 / 4.0, 8 3.7 /
+/// 3.5.)
+pub(super) fn b32_cols(kind: GgmlType, t: usize) -> bool {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| std::env::var("OXINFER_B32_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(7));
+    t <= max && b32_kind(kind) && crate::kernels::i8gemm::available() && b32_on()
+}
+
 /// Whether the VNNI decoders of the blocks of 32 are on (`OXINFER_B32=0`: the AVX2
 /// kernels, to compare; the same bits).
 fn b32_on() -> bool {
@@ -890,6 +902,9 @@ unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
     while r < r1 {
         let rr = (r1 - r).min(2);
         let mut acc = [[0f32; TC]; 2];
+        // Four tokens or more: the blocks' sums of all of them added side by side.
+        let mut accv = [_mm256_setzero_ps(); 2];
+        let mut tv = [_mm512_setzero_ps(); TC];
         for sb in 0..n / QK_K {
             for (k, acc) in acc.iter_mut().enumerate().take(rr) {
                 let p = m.row(r + k).as_ptr().add(sb * 8 * ts);
@@ -927,20 +942,77 @@ unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                         t = _mm512_add_ps(t, m1);
                         t = _mm512_add_ps(t, _mm512_permute_ps::<0b10_11_00_01>(m1));
                     }
+                    if TC >= 4 {
+                        tv[c] = t;
+                        continue;
+                    }
                     let mut terms = [0f32; 16];
                     _mm512_storeu_ps(terms.as_mut_ptr(), t);
                     for b in 0..8 {
                         *a += terms[2 * b];
                     }
                 }
+                if TC >= 4 {
+                    add_blocks_by_column(&tv, &mut accv[k]);
+                }
             }
         }
-        for (k, acc) in acc.iter().enumerate().take(rr) {
-            for (c, a) in acc.iter().enumerate() {
-                *y.add(c * ys + r + k) = *a;
+        if TC >= 4 {
+            for (k, a) in accv.iter().enumerate().take(rr) {
+                let mut v = [0f32; 8];
+                _mm256_storeu_ps(v.as_mut_ptr(), *a);
+                for (c, v) in v.iter().enumerate().take(TC) {
+                    *y.add(c * ys + r + k) = *v;
+                }
+            }
+        } else {
+            for (k, acc) in acc.iter().enumerate().take(rr) {
+                for (c, a) in acc.iter().enumerate() {
+                    *y.add(c * ys + r + k) = *a;
+                }
             }
         }
         r += rr;
+    }
+}
+
+/// `acc[c] += t[c][0]`, then `+= t[c][2]`, ..., `+= t[c][14]` for each column `c` (up to 8; lane
+/// `2b` of `t[c]` is block `b`'s sum), the eight additions of [`rows_b32`]'s scalar loop in its
+/// order, the columns in the lanes of one register: the blocks' sums of each pair of columns are
+/// interleaved (the odd column's lane `2b` moved to `2b + 1`), then transposed by 64-bit pairs.
+#[inline(always)]
+unsafe fn add_blocks_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m256) {
+    let col = |c: usize| if c < TC { t[c] } else { _mm512_setzero_ps() };
+    // Lanes (2b, 2b + 1): block b of columns (2k, 2k + 1).
+    let b: [__m512i; 4] =
+        std::array::from_fn(|k| _mm512_castps_si512(_mm512_mask_permute_ps::<0b10_11_00_01>(col(2 * k), 0xAAAA, col(2 * k + 1))));
+    // 128-bit lane j of `lo01`: block 2j of columns 0-3 with `lo23`'s of columns 4-7; `hi*`: 2j + 1.
+    let (lo01, hi01) = (_mm512_unpacklo_epi64(b[0], b[1]), _mm512_unpackhi_epi64(b[0], b[1]));
+    let (lo23, hi23) = (_mm512_unpacklo_epi64(b[2], b[3]), _mm512_unpackhi_epi64(b[2], b[3]));
+    let (i0, i1) = (
+        _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11),
+        _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15),
+    );
+    // Blocks (0, 2), (1, 3), (4, 6), (5, 7) in the halves of each.
+    let q = [
+        _mm512_permutex2var_epi64(lo01, i0, lo23),
+        _mm512_permutex2var_epi64(hi01, i0, hi23),
+        _mm512_permutex2var_epi64(lo01, i1, lo23),
+        _mm512_permutex2var_epi64(hi01, i1, hi23),
+    ];
+    // (The upper halves by AVX-512 F's 64-bit extract: this function has no DQ.)
+    let half = |v: __m512i, hi: bool| {
+        _mm256_castsi256_ps(if hi {
+            _mm512_extracti64x4_epi64::<1>(v)
+        } else {
+            _mm512_castsi512_si256(v)
+        })
+    };
+    for h in [0, 2] {
+        for hi in [false, true] {
+            *acc = _mm256_add_ps(*acc, half(q[h], hi));
+            *acc = _mm256_add_ps(*acc, half(q[h + 1], hi));
+        }
     }
 }
 
@@ -1710,7 +1782,59 @@ mod tests {
         use GgmlType::*;
         for kind in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL] {
             check_wide_rows(kind);
+            check_b32_groups(kind);
         }
+    }
+
+    /// [`rows_b32`] on column groups of 4 to 8 tokens (several tokens' decoding).
+    fn check_b32_groups(kind: GgmlType) {
+        if !crate::kernels::i8gemm::available() || !b32_on() {
+            return;
+        }
+        let mut seed = 211;
+        let n = 3 * QK_K;
+        let raw = random_blocks(kind, 11 * n / kind.block_size(), &mut seed);
+        let m = GgufMatrix::from_bytes(kind, &raw, 11, n).unwrap();
+        let input: Vec<f32> = (0..9 * n)
+            .map(|i| match (i / 16) % 5 {
+                0 => 1.0,
+                1 => -1.0,
+                _ => (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0,
+            })
+            .collect();
+        let xa = crate::quant::quantize_act_with(&input, 9, n, true, false);
+        let x = Act::new(&xa, 1);
+        let mut want = [0f32; 8 * 11];
+        // SAFETY: feature check above; eight activation rows from row 1 of nine.
+        unsafe {
+            for r in 0..11 {
+                for (c, v) in dot_row_generic::<8>(kind, m.row(r), &x).into_iter().enumerate() {
+                    want[c * 11 + r] = v;
+                }
+            }
+        }
+        macro_rules! check {
+            ($TC:literal) => {{
+                let mut got = [f32::NAN; 8 * 11];
+                // SAFETY: as above; `got` holds TC rows of 11 outputs.
+                unsafe {
+                    rows::<$TC>(&m, &x, got.as_mut_ptr(), 11, 0, 5);
+                    rows::<$TC>(&m, &x, got.as_mut_ptr(), 11, 5, 11);
+                }
+                let k = $TC * 11;
+                assert_eq!(
+                    got[..k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want[..k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{kind} x {}",
+                    $TC
+                );
+            }};
+        }
+        check!(4);
+        check!(5);
+        check!(6);
+        check!(7);
+        check!(8);
     }
 
     /// Q6_K and Q8_0 subtract 32 or 128 times each 16-value activation sum

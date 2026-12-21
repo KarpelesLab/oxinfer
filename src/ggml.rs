@@ -1808,7 +1808,7 @@ impl QMat for GgufMatrix {
         !self.x4
             && !self.kind.is_float()
             && avx2::lanes_on()
-            && (t >= 3 || (t == 2 && avx2::lanes_pair(self.kind)))
+            && ((t >= 3 && !avx2::b32_cols(self.kind, t)) || (t == 2 && avx2::lanes_pair(self.kind)))
             && !(self.q8k() && crate::quant::want_q8k(self.n_in))
     }
     fn multi(&self, t: usize) -> Option<bool> {
