@@ -452,11 +452,35 @@ those caches would change, beside `LayerCache`:
   passes, CPU, Metal and CUDA).
 
 That is the attention functions of three backends, the prompt cache's prefix semantics and the
-chat engine's go-back rule, not a change of the cache alone: left for a decision. A smaller step
-that keeps every behavior: dropping the sliding layers' rows beyond the window from the device
-copies only (the host keeps them for going back), which cuts the CUDA copies (on a 16 GB card,
-the limit of a long Gemma context) by the table's share, at the cost of the device kernels'
-indexing and a device resync after a cut back past the window.
+chat engine's go-back rule, not a change of the cache alone: left for a decision.
+
+**Done: the device copies as rings** (the smaller step, every behavior kept). The host caches
+keep every position; the CUDA and Metal copies of a sliding layer's cache hold its window and
+1,024 positions more (more when a plan's step is longer: 2,048 for a prompt chunk of a model with
+routed experts on CUDA), the full layers' copies every position as before
+(`Graph::kv_window`, `gpu::decode::kv_rings`; `OXINFER_KV_RING=0` turns them off, `=N` takes
+N spare positions). The window's positions before any step are on the device whatever the step
+reads, so outputs are the same bits (`tests/gpu_gemma_ring.rs`: a long session cut back past
+what the rings hold, and within it, then verification and greedy steps, against a new session
+and against copies of every position, CUDA and Metal):
+
+- **CUDA**: position `p` at row `p % ring`; the kernels that write and read the caches
+  (`dqk_rope*`, `dattn*`, `dfattn*`, `dfattn2_*`; the batched rows and the greedy chains run
+  them) take the ring in their parameters. A ring holds `min(ring, positions)` rows, so a short
+  session takes no more than before.
+- **Metal**: rows `p % ring` and `p % ring + ring` both hold position `p` once the ring wraps
+  (2 x ring rows), so the window before any step is consecutive rows and the kernels (the
+  tiled prefill attention, `pfm_*`'s half rows included) read it unchanged: a step's positions
+  are given to them less a multiple of the ring (`MetalPlan::kv_shift`), and the RoPE kernels
+  write each key and value twice. Before it wraps, a row per position.
+- **Going back** (the prompt cache's common prefix, an edited message, a rejected draft, a
+  snapshot restored): a cut back within the spare positions finds the window on the device; one
+  past them copies the window's rows from the host at the next step (`sync_kv`), as positions the
+  host computed are.
+
+Gemma 4 E4B (window 512: 20 of its 24 caches) at a 38,730-token prompt on an RTX 5080: the
+copies hold 1,560 MB instead of 5,021 (docs/performance.md, "Sliding-window rings on the
+device").
 
 ## Measuring the default disk cache
 

@@ -820,6 +820,51 @@ checks the rule and the moves; `cuda_kv_room`, `cuda_kv_room_models`, `cuda_kv_r
 `cuda_chain`, `cuda_rows_split`, `cuda_plan_room`, `cuda_host_fallback` and `gpu_gemma_renew`
 pass. Not measured: the Metal path (its copies already grew so; only its host caches change).
 
+A cache's room stops at the model's context length (`LayerCache::set_limit`, set by the Gemma
+engine's sessions from `max_position_embeddings`; the CUDA copies take the host caches' limit,
+the Metal copies too): the eighth `kv_grow` adds reserved up to 12% past it (a 131,072-position
+prompt took room for 147,712). Positions pushed past the limit still grow the cache, as before.
+`model::room_tests::room_stops_at_the_context_length` checks it.
+
+## Sliding-window rings on the device (December 22)
+
+The device copies of the Gemma engine's sliding-window caches (Gemma 3, Gemma 4, CellGemma,
+Muse Glimmer) are rings of the window and 1,024 positions more (2,048 on CUDA for a model with
+routed experts, whose prompt chunks are that long); the host caches keep every position, so going
+back anywhere, the prompt cache, snapshots, drafts and batched rows are unchanged
+(docs/sessions.md, "Sliding-window layers keep every position"). `OXINFER_KV_RING=0` gives the
+copies of every position again (the "before" columns below).
+
+RTX 5080 (16 GB, shared machine), Gemma 4 E4B-it Q4_K_M (20 sliding caches with a window of 512,
+4 full ones), `oxinfer -m <gguf> --no-system --max-tokens 64 --no-draft --prompt-cache none`
+with `OXINFER_CUDA_DECODE_TRACE=1` (its last `KV copies for N positions` line), documentation
+text on stdin:
+
+| prompt | device KV copies before | with rings | prefill tok/s before / after | decode tok/s before / after |
+|---|---|---|---|---|
+| 9,531 tokens | 1,233 MB | 478 MB (-61%) | 2,951 / 3,367 (medians of 3, interleaved) | 119 / 114 |
+| 38,730 tokens | 5,021 MB | 1,560 MB (-69%) | 3,486 / 3,366 (means of 2) | 60 / 66 |
+
+Mac Studio M3 Ultra (Metal), Gemma 4 26B-A4B-it Q4_0 (25 sliding caches, window 1,024; its
+prompt plan's chunks of 2,048 tokens make rings of 3,072 positions, held as 6,144 rows: Metal's
+rings keep each row twice so that the tiled attention kernels read any window as consecutive
+rows), the same command with `OXINFER_METAL_TRACE=1` (its `KV copies of N MB` line):
+
+| prompt | device KV copies before | with rings | prefill tok/s before / after | decode tok/s before / after |
+|---|---|---|---|---|
+| 9,535 tokens | 4,620 MB | 2,820 MB (-39%) | 1,904 / 2,171, 1,921 / 2,186 | 107 / 107 |
+| 38,734 tokens | 17,930 MB | 4,030 MB (-78%) | 1,214 / 1,564 | 82 / 81 |
+
+(The Metal prompts were faster with rings in these runs, not investigated further: the copies
+that grow the buffers are smaller.) The same text with and without rings in every run. `tests/gpu_gemma_ring.rs` cuts a long session of
+a tiny Gemma 4 with KV-sharing layers back past what its rings hold (rings of 80 rows), and within
+them, after prompts, greedy steps and a device chain of 300 passes, and checks the logits after
+it bit for bit against a new session and against copies of every position (CUDA and Metal;
+breaking the copy-up after a cut back fails it on both). `cuda_kv_room`, `cuda_kv_room_models`,
+`cuda_kv_room_draft`, `cuda_chain`, `cuda_rows_split`, `cuda_plan_room`, `cuda_host_fallback`,
+`gpu_gemma_renew` pass on the RTX 5080; `gpu_gemma_renew`, `gemma_moe_gpu`, `gpu_chain` and
+`metal_families` on the Mac.
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see
