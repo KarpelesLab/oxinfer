@@ -153,3 +153,30 @@ fn config_tokens_missing_from_the_file_are_added() {
     // No listing at all.
     assert_eq!(t.add_config_tokens(&Value::Null), 0);
 }
+
+/// Added tokens that read the same once normalized (`<X>` and `<x>` under a lowercasing
+/// normalizer): the text is the one listed first, specials before the others, as HF
+/// tokenizers' trie of the added tokens takes the first of equal patterns. It was the one the
+/// hash order of the added tokens put last, which changed from one load to the next.
+#[test]
+fn added_tokens_that_read_the_same_take_the_first() {
+    for (first, second, want) in [(false, false, 5), (true, true, 5), (false, true, 6)] {
+        let spec = format!(
+            r#"{{
+            "normalizer": {{"type": "Lowercase"}},
+            "added_tokens": [
+                {{"id": 5, "content": "<X>", "special": {first}, "normalized": true}},
+                {{"id": 6, "content": "<x>", "special": {second}, "normalized": true}}],
+            "model": {{"type": "BPE", "vocab": {{"a": 0, "<": 1, ">": 2, "x": 3, "X": 4}}, "merges": []}}
+        }}"#
+        );
+        for _ in 0..32 {
+            let t = tok(&spec);
+            assert_eq!(
+                t.encode("a<X>a<x>", false).unwrap().get_ids(),
+                [0, want, 0, want],
+                "{first} {second}"
+            );
+        }
+    }
+}

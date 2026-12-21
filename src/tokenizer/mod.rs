@@ -542,7 +542,8 @@ impl Matcher {
                     }
                 };
             }
-            m.end.insert(n, id);
+            // (The first of equal words is the one matched.)
+            m.end.entry(n).or_insert(id);
         }
         m
     }
@@ -591,6 +592,9 @@ pub struct Tokenizer {
     post_processor: Option<PostProcessor>,
     decoder: Option<Decoder>,
     added: HashMap<u32, AddedToken>,
+    /// The ids of `added` in the order they were first added (which of two that read the same
+    /// is matched: [`Tokenizer::build_matchers`]).
+    added_order: Vec<u32>,
     added_ids: HashMap<String, u32>,
     /// Normalized forms of normalized added tokens (when they differ from the content).
     normalized_cache: HashMap<u32, String>,
@@ -707,6 +711,7 @@ impl Tokenizer {
             post_processor,
             decoder,
             added: HashMap::new(),
+            added_order: Vec::new(),
             added_ids: HashMap::new(),
             normalized_cache: HashMap::new(),
             special: HashSet::new(),
@@ -758,26 +763,34 @@ impl Tokenizer {
                 t.special.insert(tok.content.clone());
             }
             t.added_ids.insert(tok.content.clone(), id);
-            t.added.insert(id, tok);
+            t.insert_added(id, tok);
         }
         t.build_matchers();
         Ok(t)
     }
 
-    /// The matchers of the added tokens (raw and normalized text).
+    /// Adds (or replaces) the added token `id`.
+    fn insert_added(&mut self, id: u32, tok: AddedToken) {
+        if self.added.insert(id, tok).is_none() {
+            self.added_order.push(id);
+        }
+    }
+
+    /// The matchers of the added tokens (raw and normalized text). Of tokens that read the
+    /// same (normalized ones whose normalized forms are equal), the first one added is matched,
+    /// specials first: HF tokenizers builds its trie of the special tokens then the others, in
+    /// the order they were added, and takes the first of equal patterns.
     fn build_matchers(&mut self) {
-        self.raw_matcher = Matcher::new(
-            self.added
-                .iter()
-                .filter(|(_, a)| !a.normalized)
-                .map(|(&id, a)| (a.content.as_str(), id)),
-        );
-        self.norm_matcher = Matcher::new(
-            self.added
-                .iter()
+        let mut order = self.added_order.clone();
+        order.sort_by_key(|id| !self.added[id].special);
+        let tokens = || order.iter().map(|id| (*id, &self.added[id]));
+        let raw = Matcher::new(tokens().filter(|(_, a)| !a.normalized).map(|(id, a)| (a.content.as_str(), id)));
+        let norm = Matcher::new(
+            tokens()
                 .filter(|(_, a)| a.normalized)
-                .map(|(&id, a)| (self.normalized_cache.get(&id).map(String::as_str).unwrap_or(a.content.as_str()), id)),
+                .map(|(id, a)| (self.normalized_cache.get(&id).map(String::as_str).unwrap_or(a.content.as_str()), id)),
         );
+        (self.raw_matcher, self.norm_matcher) = (raw, norm);
     }
 
     /// Adds special tokens (matched on the raw text, never split) at the given ids: what
@@ -795,7 +808,7 @@ impl Tokenizer {
             }
             self.special.insert(content.to_string());
             self.added_ids.insert(content.to_string(), id);
-            self.added.insert(
+            self.insert_added(
                 id,
                 AddedToken {
                     content: content.to_string(),
@@ -859,7 +872,7 @@ impl Tokenizer {
                 self.special.insert(tok.content.clone());
             }
             self.added_ids.insert(tok.content.clone(), id);
-            self.added.insert(id, tok);
+            self.insert_added(id, tok);
             added += 1;
         }
         if added > 0 {
