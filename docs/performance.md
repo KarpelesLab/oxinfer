@@ -5207,6 +5207,95 @@ member ran on it meanwhile), ms a step (median of 40), builds alternated, 3 to 4
 
 The checksums are equal in every build (each column's sum keeps its key order).
 
+#### x86-64 CPU: i-quant unpacking, Q2_K prompts, prompt attention (December 21)
+
+The same machine (Threadripper 9970X, 32 cores / 64 threads, AVX-512 with VNNI), `device=cpu`,
+shared with other sessions' builds and models (load averages 7 to 95 during these runs, which
+is why every comparison below alternates the builds or switches in one binary, and gives each
+round). Builds with `--profile ci`. "Before" is `4c45f13` (v0.0.46). The models are unsloth's
+GGUFs of Qwen3-4B-Instruct-2507 (UD-IQ1_S, UD-IQ2_XXS, UD-IQ2_M, Q2_K) and the OmniCoder-9B
+Q4_K_M of the sections above.
+
+Where the time went first (`--profile`, 32 threads): OmniCoder-9B decoding at 8 threads draws 46
+GB/s for its matmuls (the machine reads 52 GB/s on 8 threads), and a 1780-token prompt spends
+1.3 of 1.8 ms a token in the int8 GEMM, at about 12 TFLOP/s; the int8 GEMM alone does 660 GOP/s
+on one core (`vpdpbusd` peaks at 1290 here: 10 G a second, 2 a cycle, latency 4) and 350 to 480
+per core on 16 to 32 threads of this loaded machine. So the dense K-quant files have little left
+in decoding, and the measured gaps were elsewhere:
+
+- **The grid i-quants and IQ1 decode in registers.** `kernel_bench` (one thread, 4096 x 4096,
+  ns per 256 weights and token) put IQ1_S at 98.6, IQ1_M 103.4, IQ2_S 59.3 and IQ2_XS 48.1
+  against 4.2 for Q4_K. IQ2_XS and IQ2_S built their grid indices through array `map` closures
+  that LLVM left out of line (a call, with `vzeroupper`, per 32 weights); IQ1_S / IQ1_M had no
+  vector unpacker (the scalar `decode_i8`); and the grid i-quants, IQ1 and MXFP4 took a
+  per-block match on the format in the four-row decode loop and in the int8 GEMM's row
+  unpacking. Now: IQ1_S 16.0, IQ1_M 23.1, IQ2_S 15.8, IQ2_XS 19.1, IQ2_XXS 24.5 -> 19.0,
+  IQ3_XXS 29.7 -> 22.9 (eight scalar loads instead of a gather; IQ3_S keeps its gather, which
+  was faster there), MXFP4 20.6 -> 10.9. Every unpacker gives `decode_i8`'s bits
+  (`avx2_unpack_matches_decode_i8`), so greedy text is unchanged (checked on the three IQ
+  files). Qwen3-4B, `parity_bench tg=64 pp=64`, 8 threads, two rounds in turn:
+
+| | tg64 before | after | pp64 before | after |
+|---|---|---|---|---|
+| UD-IQ1_S | 6.2 / 6.2 | 22.4 / 22.3 | 209 / 211 | 319 / 343 |
+| UD-IQ2_XXS | 16.5 / 16.4 | 21.3 / 21.7 | 351 / 317 | 361 / 320 |
+| UD-IQ2_M | 9.8 / 9.7 | 20.9 / 20.8 | 259 / 253 | 314 / 326 |
+
+  `matvec_bench` at 8 threads, 4096 x 4096 from a ring larger than the caches: IQ2_XS 521-565
+  -> 272-301 us, IQ1_S 1019-1058 -> 201-226, MXFP4 397-398 -> 304-318, IQ3_XXS 395-407 ->
+  310-319. The int8 GEMM at 64 tokens (one thread, 2048 x 2048, GOP/s): IQ1_S 218 -> 512,
+  IQ1_M 204 -> 423, IQ2_S 289 -> 440, IQ2_XS 310 -> 427, MXFP4 452 -> 530.
+- **Q2_K in the int8 prompt GEMM.** Q2_K was the one K-quant left on the f32 GEMM (offsets per
+  16 inputs). The int8 activations now also carry exact f32 sums per half block, and rows with
+  scales and offsets per 16 add each half's offset term (`I8Layout { sc16, min32 }` both set,
+  on x86-64), so Q2_K's dense and grouped expert matrices take the VNNI kernel: within 2e-5 of
+  the decode kernels with one plane, 1e-4 and 3e-6 of the float product with two and three
+  (`gguf_matches_decode_kernels`, 26 formats now). `gemm_bench`, one thread, 2048 x 2048 x
+  512: Q2_K 229-238 -> 470-481 GOP/s. Qwen3-4B Q2_K, pp512 at 32 threads, three rounds: 604 /
+  604 / 620 -> 890 / 900 / 886 tok/s. Against the float prompt GEMM
+  (`OXINFER_PREFILL_GEMM=exact`, `qwen_greedy_dump`, three prompts of 1500 characters) the
+  last prompt position is 2.8e-4 to 1.2e-3 away in KL, the size of the other formats' int8
+  rounding above; the 32 greedy tokens after it are the same on one prompt and part after 29
+  and 18 on the others.
+- **Prompt attention: blocked, and key tiles.** On a 4761-token prompt of Qwen3-4B the
+  attention took 2.2 ms a token against 0.8 for the matmuls. A prompt chunk ran one task per
+  (token, KV head), each reading every key and value it sees and scoring 8 keys at a time with
+  AVX2. It now takes the blocked loop of aarch64 (`model::attention_blocked`: 8 tokens of one
+  KV head per task, keys and values by chunks that stay in cache, f32 or half caches), the value
+  sums continued in place by the AVX2 / AVX-512 value kernel. With AVX-512 each tile of 16 keys
+  is transposed once and scored against every query row of the block (`attn::score_tile16`):
+  lane `j` of `dot`'s eight partial sums is a register of the 16 keys', a multiply then an add
+  per element in order, and the eight lanes are added in order, so every score, and every
+  output, keeps the bits of one-token attention (`tile_scores_match_dot_bitwise`,
+  `prompt_chunk_attention_has_one_token_bits`; the logits of a 9000-character prompt of Qwen3-4B
+  are identical to the old loop's). `OXINFER_ATTN_UNBLOCKED=1` and `OXINFER_ATTN_TILES=0` give
+  the old loop and the blocked loop without tiles. `model::tests::prompt_attention_bench`
+  (ignored; 8 threads on cores 16-23, 8 KV heads of 4 query heads, median of 15, ms):
+
+| chunk | old loop | blocked | blocked, key tiles |
+|---|---|---|---|
+| 256 tokens after 4096, head size 128 (three rounds) | 80.1 / 81.1 / 81.3 | 37.3 / 37.4 / 37.7 | 25.6 / 25.6 / 26.4 |
+| the same, half cache | 48.8 / 44.8 | 35.3 / 34.0 | 22.4 / 22.2 |
+| the same, head size 64 | 31.6 / 31.7 | 23.7 / 21.2 | 14.3 / 16.4 |
+| 512 tokens from the start | 4.23 / 4.18 | 4.88 / 4.24 | 3.02 / 2.64 |
+| 32 tokens after 1000 | 1.33 / 1.29 | 1.05 / 1.27 | 0.66 / 0.66 |
+| 256 after 2048, 4 KV heads of 8 | 30.1 / 30.4 | 16.4 / 16.2 | 10.1 / 10.1 |
+
+  The output checksums are the same in every column. In the tiled build the scores take about
+  half of the remaining time, the values a third and the softmax a fifth (each phase skipped in
+  turn; they overlap). Whole prompts,
+  `parity_bench` at 32 threads, the old loop and the new one alternated in one binary, two
+  rounds: Qwen3-4B Q2_K pp4096 416 / 420 -> 588 / 568 tok/s (pp512 850 to 900 with both);
+  OmniCoder-9B (8 attention layers of 32) pp4096 363 / 325 -> 394 / 342.
+
+Measured and not kept: the int8 GEMM's micro-kernel on two groups of 16 tokens at once (each
+broadcast weight quad feeding two `vpdpbusd`s, sixteen chains, the f32 sums in memory): one
+thread 2048 x 2048 x 512, Q8_0 and Q4_0 660 -> 710-720 GOP/s, Q4_K and Q6_K level or 5% slower
+(the scales per 16 spill), and nothing measurable on 8 or 32 threads of this machine at load 15
+to 20. Its epilogue (a conversion, a multiply and a fused multiply-add per row, token group
+and block of 32) shares the vector pipes with the `vpdpbusd`s at any blocking, which caps
+the kernel near three quarters of the instruction's peak.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
