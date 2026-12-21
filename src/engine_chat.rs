@@ -2531,6 +2531,38 @@ mod template_match {
         }
     }
 
+    /// Ripple: every past reply keeps its reasoning, `<think>\nR\n</think>\n` before its text,
+    /// its calls each after a newline. Before: the reasoning left out.
+    #[test]
+    fn ripple_keeps_the_reasoning() {
+        let reply = "<|im_start|>assistant\n<think>\nR\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call><|im_end|>";
+        let [on, off, later] = reasoned(&chat::RippleChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
+    /// MiniCPM5: every past reply keeps its reasoning, `<think>\nR\n</think>\n\n`. Before: an
+    /// empty block.
+    #[test]
+    fn minicpm_keeps_the_reasoning() {
+        let reply = "<|im_start|>assistant\n<think>\nR\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Paris</param></function><|im_end|>";
+        let [on, off, later] = reasoned(&chat::MiniCpmChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
+    /// Ergo: every past reply keeps its reasoning, `<ctrl1>R<ctrl2>`. Before: `<ctrl1><ctrl2>`.
+    #[test]
+    fn ergo_keeps_the_reasoning() {
+        let reply = "Assistant<ctrl0><ctrl1>R<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}<ctrl4>";
+        let [on, off, later] = reasoned(&crate::ergo_chat::ErgoChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it

@@ -3566,6 +3566,12 @@ impl ChatFormat for RippleChat {
         }
         s
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's (`clear_thinking` off, the default): the text is
+        // `<think>\nREASONING\n</think>\n` and the reply's, each call after a newline.
+        let block = format!("<think>\n{reasoning}\n</think>\n{content}");
+        Some(self.assistant_text(&block, calls))
+    }
 }
 
 /// MiniCPM5 (`crate::minicpm`): `<s>`, then ChatML turns written as they are (nothing trimmed).
@@ -3651,6 +3657,12 @@ impl ChatFormat for MiniCpmChat {
             s.push_str(&crate::tools::minicpm::call(c));
         }
         s
+    }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's: `<think>\nREASONING\n</think>\n\n` (its newlines stripped), the text
+        // without leading newlines.
+        let body = self.assistant_text(content.trim_start_matches('\n'), calls);
+        Some(format!("{}\n</think>\n\n{body}", reasoning.trim_matches('\n')))
     }
 }
 

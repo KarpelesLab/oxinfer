@@ -136,6 +136,10 @@ impl ChatFormat for ErgoChat {
         }
         s
     }
+    /// Every reply keeps its reasoning: `<ctrl1>REASONING<ctrl2>`, then the text and calls.
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        Some(reasoning.to_string() + &self.assistant_text_after(content, calls, true))
+    }
 }
 
 #[cfg(test)]
