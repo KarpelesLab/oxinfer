@@ -1381,9 +1381,11 @@ pub(crate) fn render_turns(
                 }
                 if started {
                     // After tool results whose turn the generation prompt follows: the new
-                    // turn in its place (no reply came). After a reply: its stop token, then
-                    // the new turn.
-                    let follows = results && results_generation_prompt(fmt, think).is_some_and(|g| text.strip_suffix(&g));
+                    // turn in its place (no reply came); after results that are a message of
+                    // their own, the new turn. After a reply (or results in the model's turn):
+                    // its stop token, then the new turn.
+                    let follows = results
+                        && (!fmt.results_in_model_turn() || results_generation_prompt(fmt, think).is_some_and(|g| text.strip_suffix(&g)));
                     if !follows {
                         text.append(&fmt.end_of_model_turn_prompt());
                     }
@@ -2188,19 +2190,17 @@ mod template_dump {
         msg
     }
 
-    /// The prompt of one case in `fmt`, or the error.
-    fn render(fmt: &dyn ChatFormat, case: &Value) -> String {
+    /// The prompt of `messages` in `fmt` (thinking or not, the tools declared, no system prompt
+    /// but the messages'), or the error; an image is `<IMAGE>`, the date 2026-01-01.
+    pub(super) fn prompt(fmt: &dyn ChatFormat, think: bool, tools: &[ToolSpec], messages: &[Message]) -> Result<String> {
         // (The script's templates are dated 2026-01-01.)
         let _date = crate::clock::prompt_dated(1_767_225_600);
         let mut c = ChatConfig {
-            think: case["think"].as_bool().unwrap_or(false),
+            think,
+            tools: tools.to_vec(),
             ..ChatConfig::default()
         };
         c.system = SystemPrompt::None;
-        if let Some(tools) = case["tools"].as_array() {
-            c.tools = tools.iter().map(|t| serde_json::from_value(t.clone()).unwrap()).collect();
-        }
-        let messages: Vec<Message> = case["messages"].as_array().unwrap().iter().map(message).collect();
         let mut media = |a: &Attachments| {
             Ok(if a.images.is_empty() {
                 String::new()
@@ -2209,13 +2209,23 @@ mod template_dump {
             })
         };
         let none = || String::new();
-        let r = if fmt.conversation_prompt(&chat::Conversation::default()).is_some() {
-            render_conversation(fmt, &c, &messages, &none, &mut media)
+        let p = if fmt.conversation_prompt(&chat::Conversation::default()).is_some() {
+            render_conversation(fmt, &c, messages, &none, &mut media)
         } else {
-            render_turns(fmt, &c, &messages, &none, &mut media)
-        };
-        match r {
-            Ok(p) => p.to_string(),
+            render_turns(fmt, &c, messages, &none, &mut media)
+        }?;
+        Ok(p.to_string())
+    }
+
+    /// The prompt of one case in `fmt`, or the error.
+    fn render(fmt: &dyn ChatFormat, case: &Value) -> String {
+        let tools: Vec<ToolSpec> = case["tools"]
+            .as_array()
+            .map(|t| t.iter().map(|t| serde_json::from_value(t.clone()).unwrap()).collect())
+            .unwrap_or_default();
+        let messages: Vec<Message> = case["messages"].as_array().unwrap().iter().map(message).collect();
+        match prompt(fmt, case["think"].as_bool().unwrap_or(false), &tools, &messages) {
+            Ok(p) => p,
             Err(e) => format!("ERROR: {e:#}"),
         }
     }
@@ -2236,5 +2246,51 @@ mod template_dump {
             out.insert(name.to_string(), rendered.into());
         }
         std::fs::write(var("OXINFER_TEMPLATE_OUT"), serde_json::to_vec_pretty(&Value::Object(out)).unwrap()).unwrap();
+    }
+}
+
+/// The chat formats' renderings of the conversations where they differed from the models' own
+/// templates (`tools/chat_template_diff.py`), as the templates render them.
+#[cfg(test)]
+mod template_match {
+    use super::template_dump::prompt;
+    use super::*;
+    use crate::tools::ToolCall;
+
+    fn weather() -> Vec<ToolSpec> {
+        vec![ToolSpec::new(
+            "get_weather",
+            "Get the current weather in a city.",
+            serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+        )]
+    }
+
+    fn call() -> ToolCall {
+        let mut args = serde_json::Map::new();
+        args.insert("city".into(), "Paris".into());
+        ToolCall::new("get_weather", args)
+    }
+
+    /// A call, its result, then a user message (`results_then_user`).
+    fn results_then_user() -> Vec<Message> {
+        vec![
+            Message::user("Q"),
+            Message::assistant("").with_tool_calls(vec![call()]),
+            Message::tool("get_weather", "Sunny"),
+            Message::user("U"),
+        ]
+    }
+
+    /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
+    /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
+    /// reply where none was.
+    #[test]
+    fn mistral_user_after_results() {
+        for think in [false, true] {
+            let p = prompt(&chat::MistralChat, think, &weather(), &results_then_user()).unwrap();
+            let tail =
+                "[INST]Q[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>[TOOL_RESULTS]Sunny[/TOOL_RESULTS][INST]U[/INST]";
+            assert!(p.ends_with(tail), "think {think}: {p}");
+        }
     }
 }

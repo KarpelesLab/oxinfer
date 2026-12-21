@@ -360,6 +360,15 @@ pub trait ChatFormat {
     /// What to feed after a reply that ended on its tool calls (its stop token was sampled but not
     /// fed): the results, up to where the model continues.
     fn tool_results(&self, results: &[ToolResult], think: bool) -> String;
+    /// Whether tool results are part of the model's turn, which a user message right after
+    /// them (no reply between) first closes with [`ChatFormat::end_of_model_turn`], as after a
+    /// reply (Gemma 4: the responses continue the model's turn, `<tool_response|><turn|>`). False
+    /// for a format whose results are a message of their own that the next one simply follows
+    /// (Mistral: `[/TOOL_RESULTS][INST]`, no `</s>`, which ends a reply). The formats whose
+    /// results end with the generation prompt (a ChatML turn of results) take it back instead.
+    fn results_in_model_turn(&self) -> bool {
+        true
+    }
     /// A past reply as the model wrote it after the generation prompt, up to (not including) the
     /// token it stopped on: its text, then its tool calls (when it made any). Rendering a whole
     /// conversation again ([`crate::engine::Engine::chat`]) gives the same text as the turns that
@@ -1302,6 +1311,9 @@ impl ChatFormat for MistralChat {
         let mut s = String::from("</s>");
         s.extend(results.iter().map(crate::tools::mistral::response));
         s
+    }
+    fn results_in_model_turn(&self) -> bool {
+        false
     }
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
         let mut s = content.to_string();
