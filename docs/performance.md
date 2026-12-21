@@ -3140,6 +3140,76 @@ on Metal (`spec_cost::fast_verify_for`), `fast_verify=0` for plain decoding's bi
 rounds for the Qwen and generic graphs under a DSpark decoder, worth the 2% to 3% above to
 both modes.
 
+#### Metal round 4 on the M3 Ultra (December 21)
+
+The same Mac (a live cluster member, idle), `ci` builds under `caffeinate -i`, each pair of
+builds or settings alternated three times (the first figure before, the second after). No bits
+change: each change keeps every row's sums in the same order.
+
+| | before | after |
+|---|---|---|
+| Qwen3-8B Q4_K_M, tg128 (`parity_bench`) | 107.7-107.9 | 110.8-111.1 (+3.0%) |
+| Inkling-2-Mini AD-Q4_K, tg64 chained (`inkling2_bench -p 0 -n 64 -r 3 --chain`) | 84.6-85.2 | 90.9-92.9 (+7.5%) |
+| Qwen4-35B-A3B UD-Q4_K_M, tg128 | 115.8-117.8 | 115.6-117.1 (unchanged) |
+
+- **Large matrices two rows a threadgroup** (`metal::decode::mv_rows`, M3-class GPUs only,
+  `OXINFER_MV_ROWS=0` to compare). A plan's one-token matvec ran one row a threadgroup of four
+  SIMD-groups; a single matrix (not a gate / up pair) of at least 4096 x 4096 now takes two rows,
+  so a lane loads each chunk of x once for both. Q4_K is bound by its unpacking, not by memory,
+  and gains most. `decode_mv_bench`, GB/s one row / two rows (four for the heads):
+
+  | | Q4_K | Q5_K | q4 | Q4_0 | Q8_0 | Q6_K |
+  |---|---|---|---|---|---|---|
+  | 4096 x 4096 | 392 / 415 | 424 / 439 | 358 / 381 | 509 / 514 | 632 / 636 | 573 / 540 |
+  | 4096 x 12288 | 480 / 572 | 532 / 596 | 384 / 523 | 625 / 630 | 699 / 714 | 654 / 627 |
+  | 12288 x 4096 | 488 / 581 | 537 / 593 | 500 / 572 | 651 / 687 | 726 / 740 | 676 / 652 |
+  | 128256 x 4096 | 555 / 726 | 613 / 759 | 564 / 696 | 745 / 787 | 777 / 794 | |
+
+  Q6_K, bf16 and F16 stay at one row (slower with two), and so do gate / up pairs (within 2%
+  either way) and rows narrower than 4096 (Qwen4's Q8_0 matrices of 2048 inputs). IQ4_XS takes
+  four rows from 48M weights (12288 x 4096: 521 -> 587). Lib test
+  `decode_mv_rows_do_not_change_bits`: 1, 2 and 4 rows give the same bits on ten formats in three
+  modes; Qwen3-8B's logits of a prompt and 64 greedy steps are byte for byte the same.
+- **Inkling's short gate rows on the short-row matvec.** The loop gates' forget / gain matrices
+  (2304 rows of 64 inputs, 96 a token) ran the one-row kernel: a threadgroup of 32 threads a row,
+  of which two lanes had chunks. They now run `mvs_<fmt>_<L>` (`mv_short`, as the decode plans'
+  rows of up to 16 chunks), whose sums are the one-row kernel's. Profile stage time
+  (`OXINFER_INKLING_PROFILE`) 23.1 -> 7.4 us a stage, 12.2 -> 11.4 ms a pass. `inkling2_bench
+  --exact 2,4,8` after 64 and 200 tokens: 0 logits differ from the one-token passes; a 200-token
+  greedy reply is the same text.
+
+Measured and dropped:
+
+- **The routed experts' pair kernel with more rows a threadgroup** (`mvx_<fmt>_pair` with 2 to 8
+  rows over 1 to 4 SIMD-groups, `decode_experts_bench` at Qwen4's shapes, `OXINFER_XB_SHAPE=2048,
+  512,8`): Q4_K 22.4 -> 20.5 us a layer at best, 1% of a step.
+- **Reading the chosen experts' down rows ahead** beside the gate / up kernel (a kernel that
+  touches a word of every 128-byte line of the 8 experts' down rows, 8 to 128 threadgroups):
+  within the noise after 1024 tokens; 102 -> 121-124 tok/s after 256 tokens with 32 threadgroups
+  alone, and nothing with 24, 40 or 48, so not kept.
+- **Inkling's expert down rows two row groups a lane** (`_dconv` loading each chunk of the
+  activations once for two rows): half the threadgroups, 91 -> 82 tok/s.
+- **Qwen4's stages.** A one-token step is 601 stages (`OXINFER_GPU_PLAN_DEBUG=dec`: 15 a layer:
+  two hyper-connection reads of three stages, the projections, the Gated DeltaNet convolution and
+  rule, the router, its top-k, the experts' pairs, their sums with the shared expert's gate / up,
+  the shared expert's down rows). Dropping the barrier before one kind of stage on every layer
+  (wrong results, timing only) gained 0-2% each: the top-k before the experts 1.5-2%, the shared
+  expert's down rows 0-2%, the convolution's 0-1%, a norm's 0-1.5%; so each fusion of two of
+  them would be worth about 1%. Qwen4's decoding also depends on the text: 127-133 tok/s on the
+  bench's short prompt (whose greedy reply routes to experts it has just read), 102-110 after 256
+  to 1024 tokens of the corpus.
+
+What is left on this GPU:
+
+- **The experts' kernels on the GPUs of M1 to M3** (cold experts, Qwen4's shapes): the gate / up
+  pairs at 420-550 GB/s, the down sums at 300-430 (dense matrices of the same size reach 550-650):
+  1.4-1.6 ms of a 9.5 ms step after 1024 tokens. Inkling's are the same (`ink_x_Q4_K_rpair` 464
+  GB/s, `ink_x_Q5_0_dconv` 304 GB/s, 42% of a pass).
+- **Qwen4 prefill** (512 tokens, 253 ms op by op): the routed experts' grouped GEMMs 82 ms (55
+  gate / up, 27 down) at 12 TFLOP/s against 21 for the dense GEMMs, the Gated DeltaNet rule 15 ms.
+- Inkling's matvecs of 2304 inputs take one SIMD-group a row (as tuned on an M5 Max); four would
+  read faster here but add their sums in another order, which the verification kernels follow.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
