@@ -220,19 +220,20 @@ struct QkP {
     _p: [u32; 2],
 }
 
+/// `DAP` of `cuda_decode.cu` (the attention kernels' parameters; the kernel tests build it too).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct AttnP {
-    nh: u32,
-    nkv: u32,
-    window: u32,
-    has_gate: u32,
-    g_stride: u32,
-    block: u32,
-    scale: f32,
-    _q: u32,
+pub(super) struct AttnP {
+    pub(super) nh: u32,
+    pub(super) nkv: u32,
+    pub(super) window: u32,
+    pub(super) has_gate: u32,
+    pub(super) g_stride: u32,
+    pub(super) block: u32,
+    pub(super) scale: f32,
+    pub(super) _q: u32,
     /// Rows of the cache's ring (0: a row per position), [`kv_rings`].
-    ring: u32,
+    pub(super) ring: u32,
 }
 
 #[repr(C)]

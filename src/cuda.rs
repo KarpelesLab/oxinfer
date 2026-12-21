@@ -5138,18 +5138,7 @@ mod tests {
     fn attn_combine_q8_matches_combine_then_rounding() {
         let Some(be) = backend() else { return };
         assert!(be.bind());
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Dap {
-            nh: u32,
-            nkv: u32,
-            window: u32,
-            has_gate: u32,
-            g_stride: u32,
-            block: u32,
-            scale: f32,
-            _q: u32,
-        }
+        use super::decode::AttnP as Dap;
         let f = ["dattn_combine", "dattn_combine_q8", "dattn_combine_t", "dattn_combine_tq8"].map(|n| be.func(n).unwrap());
         let alloc = |bytes: usize| -> u64 {
             let mut d = 0u64;
@@ -5207,6 +5196,7 @@ mod tests {
                 block: 0,
                 scale: 1.0,
                 _q: 0,
+                ring: 0,
             };
             let (hdu, osu, gsu) = (hd as u32, os as u32, gs as u32);
             let ptr = |v: &u64| v as *const _ as *mut c_void;
@@ -6523,18 +6513,7 @@ mod tests {
     fn fattn_bench() {
         let Some(be) = backend() else { return };
         assert!(be.bind());
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Dap {
-            nh: u32,
-            nkv: u32,
-            window: u32,
-            has_gate: u32,
-            g_stride: u32,
-            block: u32,
-            scale: f32,
-            _q: u32,
-        }
+        use super::decode::AttnP as Dap;
         let shapes = std::env::var("FATTN_SHAPES").unwrap_or("128:32:8:512:0,128:32:8:512:1536,128:32:8:64:448".into());
         let kernels = std::env::var("FATTN_KERNELS").unwrap_or("dfattn".into());
         let mut seed = 9;
@@ -6559,6 +6538,7 @@ mod tests {
                 block: 0,
                 scale: 1.0 / (d as f32).sqrt(),
                 _q: 0,
+                ring: 0,
             };
             let (tt, qs, os, gs) = (t as u32, (nh * d) as u32, (nh * d) as u32, 0u32);
             for kn in kernels.split(',') {
@@ -6813,23 +6793,13 @@ mod tests {
 
     /// The prefill plans' tensor-core attention (`dfattn_D`): queries of a step after cached
     /// positions, causal, with and without a window and an output gate, grouped heads, a partial
-    /// last tile of queries, against the f64 definition (to f16's rounding of the operands).
+    /// last tile of queries, a sliding window's cache as a ring that wrapped, against the f64
+    /// definition (to f16's rounding of the operands).
     #[test]
     fn prefill_flash_attention_matches_definition() {
         let Some(be) = backend() else { return };
         assert!(be.bind());
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Dap {
-            nh: u32,
-            nkv: u32,
-            window: u32,
-            has_gate: u32,
-            g_stride: u32,
-            block: u32,
-            scale: f32,
-            _q: u32,
-        }
+        use super::decode::AttnP as Dap;
         let mut seed = 5;
         for (kn, d, nh, nkv) in [
             ("dfattn", 64usize, 4usize, 2usize),
@@ -6846,17 +6816,16 @@ mod tests {
             ("dfattn2", 64, 3, 3),
             ("dfattn2", 128, 16, 2),
         ] {
-            let (t, pos0) = (300usize, 37usize);
-            let len = pos0 + t;
+            let t = 300usize;
+            // Positions of the longest case (keys of every case: their first positions).
+            let most = 500 + t;
             let (qs, gs) = (nh * d + 16, nh * d);
-            let k: Vec<f32> = (0..len * nkv * d).map(|_| rnd(&mut seed) * 2.0).collect();
-            let v: Vec<f32> = (0..len * nkv * d).map(|_| rnd(&mut seed) * 2.0).collect();
+            let k: Vec<f32> = (0..most * nkv * d).map(|_| rnd(&mut seed) * 2.0).collect();
+            let v: Vec<f32> = (0..most * nkv * d).map(|_| rnd(&mut seed) * 2.0).collect();
             let q: Vec<f32> = (0..t * qs).map(|_| rnd(&mut seed) * 2.0).collect();
             let gate: Vec<f32> = (0..t * gs).map(|_| rnd(&mut seed) * 4.0).collect();
-            let sp: Vec<u32> = (0..t).flat_map(|j| [(pos0 + j) as u32, pos0 as u32, t as u32, j as u32]).collect();
             let up = |v: &[f32]| be.upload_bytes(v.as_ptr() as *const u8, v.len() * 4).unwrap();
-            let (dk, dv, dq, dg) = (up(&k), up(&v), up(&q), up(&gate));
-            let dsp = be.upload_bytes(sp.as_ptr() as *const u8, sp.len() * 4).unwrap();
+            let (dq, dg) = (up(&q), up(&gate));
             let mut dout = 0u64;
             assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dout, t * nh * d * 4) }, 0);
             let f = be.func(&format!("{kn}_{d}")).unwrap();
@@ -6866,7 +6835,33 @@ mod tests {
                 assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn2_shmem(d) as c_int) }, 0);
             }
             let scale = 1.0 / (d as f32).sqrt();
-            for (window, has_gate) in [(0u32, 0u32), (50, 0), (0, 1), (130, 1)] {
+            // (first position, window, gate, ring): the rings (`kv_rings`: a sliding layer's
+            // device copy, position p at row p % ring) as small as the step allows, wrapped
+            // (past positions overwritten by later ones) before and within the step.
+            for (pos0, window, has_gate, ring) in [
+                (37usize, 0u32, 0u32, 0u32),
+                (37, 50, 0, 0),
+                (37, 0, 1, 0),
+                (37, 130, 1, 0),
+                (500, 50, 0, 50 + t as u32 - 1),
+                (500, 130, 1, 130 + t as u32 - 1),
+            ] {
+                let len = pos0 + t;
+                let sp: Vec<u32> = (0..t).flat_map(|j| [(pos0 + j) as u32, pos0 as u32, t as u32, j as u32]).collect();
+                let rows = |x: &[f32]| -> Vec<f32> {
+                    let row = nkv * d;
+                    if ring == 0 {
+                        return x[..len * row].to_vec();
+                    }
+                    let mut r = vec![0f32; ring as usize * row];
+                    for p in 0..len {
+                        let at = p % ring as usize * row;
+                        r[at..at + row].copy_from_slice(&x[p * row..(p + 1) * row]);
+                    }
+                    r
+                };
+                let (dk, dv) = (up(&rows(&k)), up(&rows(&v)));
+                let dsp = be.upload_bytes(sp.as_ptr() as *const u8, sp.len() * 4).unwrap();
                 let p = Dap {
                     nh: nh as u32,
                     nkv: nkv as u32,
@@ -6876,6 +6871,7 @@ mod tests {
                     block: 0,
                     scale,
                     _q: 0,
+                    ring,
                 };
                 let (tt, qsu, os, gsu) = (t as u32, qs as u32, (nh * d) as u32, gs as u32);
                 let mut args = [
@@ -6943,10 +6939,14 @@ mod tests {
                 // f16 operands: ~1e-4 measured, values up to 1 in magnitude.
                 assert!(
                     worst < 1e-3,
-                    "{kn}_{d} heads {nh}/{nkv} window {window} gate {has_gate}: error {worst:.2e}"
+                    "{kn}_{d} heads {nh}/{nkv} after {pos0} window {window} gate {has_gate} ring {ring}: \
+                     error {worst:.2e}"
                 );
+                for ptr in [dk, dv, dsp] {
+                    unsafe { be.cu.cuMemFree_v2(ptr) };
+                }
             }
-            for ptr in [dk, dv, dq, dg, dsp, dout] {
+            for ptr in [dq, dg, dout] {
                 unsafe { be.cu.cuMemFree_v2(ptr) };
             }
         }
@@ -6960,18 +6960,7 @@ mod tests {
     fn prefill_sparse_flash_attention_matches_definition() {
         let Some(be) = backend() else { return };
         assert!(be.bind());
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Dap {
-            nh: u32,
-            nkv: u32,
-            window: u32,
-            has_gate: u32,
-            g_stride: u32,
-            block: u32,
-            scale: f32,
-            _q: u32,
-        }
+        use super::decode::AttnP as Dap;
         let mut seed = 11;
         let (r, top) = (4usize, 9usize);
         for (d, nh, nkv) in [(64usize, 4usize, 2usize), (128, 4, 2), (256, 8, 2)] {
@@ -7027,6 +7016,7 @@ mod tests {
                 block: 0,
                 scale,
                 _q: 0,
+                ring: 0,
             };
             let (tt, qsu, os, gsu) = (t as u32, qs as u32, (nh * d) as u32, gs as u32);
             let (topu, rsh, selsu) = (top as u32, r.trailing_zeros(), sels as u32);
