@@ -9820,6 +9820,53 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A user message right after tool results (a client that moves a tool's picture into one,
+    /// [`hoist_tool_media`] doing the same, a user who speaks before the model answers the
+    /// results) follows the results' turn: no empty reply between them. Before, the results'
+    /// generation prompt stayed and was closed as a reply, `<|im_start|>assistant\n<think>\n
+    /// <|im_end|>`, an open thinking block in it. Qwen3.5's format, thinking and not.
+    #[test]
+    fn a_user_message_after_tool_results_follows_them() {
+        let dir = crate::testdir::path("user-after-results");
+        let _ = std::fs::remove_dir_all(&dir);
+        write_reuse_model("qwen3", &dir);
+        let mut o = cpu_options();
+        o.set("lookup", "0").unwrap();
+        let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        e.config_mut().system = SystemPrompt::None;
+        let mut args = serde_json::Map::new();
+        args.insert("x".into(), "1".into());
+        let messages = [
+            Message::user("Q"),
+            Message::assistant("").with_tool_calls(vec![ToolCall::new("t", args)]),
+            Message::tool("t", "r"),
+            Message::user("U"),
+        ];
+        for think in [false, true] {
+            e.config_mut().think = think;
+            let ids = e.chat_prompt_ids(&messages).unwrap();
+            let text = e.tokenizer().decode(&ids, false).unwrap();
+            let tail = if think { "<think>\n" } else { "<think>\n\n</think>\n\n" };
+            let want = format!("</tool_response><|im_end|>\n<|im_start|>user\nU<|im_end|>\n<|im_start|>assistant\n{tail}");
+            assert!(text.ends_with(&want), "think {think}: {text:?}");
+            assert_eq!(text.matches("<|im_start|>assistant").count(), 2, "think {think}: {text:?}");
+        }
+        // What other formats' results end with: a turn that the generation prompt follows, or
+        // results that stay in the model's turn (Gemma 4) or end otherwise (Mistral).
+        use conversation::results_generation_prompt as generation;
+        assert_eq!(generation(&chat::QWEN, true).as_deref(), Some("<|im_start|>assistant\n<think>\n"));
+        assert_eq!(generation(&chat::QWEN3, true).as_deref(), Some("<|im_start|>assistant\n"));
+        assert_eq!(
+            generation(&chat::QWEN4, false).as_deref(),
+            Some("<|im_start|>assistant\n<think></think>")
+        );
+        assert_eq!(generation(&chat::GlmChat, true).as_deref(), Some("<|assistant|><think>"));
+        assert_eq!(generation(&chat::GemmaChat, false), None);
+        assert_eq!(generation(&chat::MistralChat, false), None);
+        drop(e);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Two Nemotron-H models loaded with the same backend can name different devices in
     /// ModelInfo (the server's Status view and /v1/cluster).
     #[test]

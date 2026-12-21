@@ -1328,6 +1328,8 @@ impl Engine {
             if m.role != Role::User && !m.media.is_empty() {
                 bail!("attachments go in user messages");
             }
+            // (The last turn was tool results: their generation prompt ends the text.)
+            let results = i > 0 && rest[i - 1].role == Role::Tool;
             match m.role {
                 Role::User => {
                     let mut content = chat::Prompt::new();
@@ -1341,8 +1343,13 @@ impl Engine {
                         i += 1;
                     }
                     if started {
-                        // After a reply: its stop token, then the new turn.
-                        text.append(&fmt.end_of_model_turn_prompt());
+                        // After tool results whose turn the generation prompt follows: the new
+                        // turn in its place (no reply came). After a reply: its stop token, then
+                        // the new turn.
+                        let follows = results && results_generation_prompt(fmt, think).is_some_and(|g| text.strip_suffix(&g));
+                        if !follows {
+                            text.append(&fmt.end_of_model_turn_prompt());
+                        }
                         text.append(&fmt.user_turn_prompt(&content, think));
                     } else {
                         text = fmt.first_turn_prompt(system.as_deref(), think, &c.tools, &content);
@@ -1868,6 +1875,33 @@ pub fn conversation_ids_with(
         false => media(a),
     })?;
     prompt.encode(tok).map(Some)
+}
+
+/// The generation prompt `fmt` writes after tool results (in thinking mode or not), for a
+/// format whose results are a turn of their own that the generation prompt follows (ChatML's
+/// user or tool turn of results, GLM's observation): what the results and a user turn both
+/// end with, after the token that ends a turn. A user message right after the results
+/// ([`Engine::render_prompt`]) takes its place. None for a format whose results stay in the
+/// model's turn (Gemma 4) or end otherwise (Mistral's `[/TOOL_RESULTS]`, then no generation
+/// prompt): the model's turn is closed there, as after a reply.
+pub(crate) fn results_generation_prompt(fmt: &dyn ChatFormat, think: bool) -> Option<String> {
+    let user = fmt.user_turn("\u{1}", think);
+    let results = fmt.tool_results(&[ToolResult::new("t", "\u{2}")], think);
+    let n = user
+        .chars()
+        .rev()
+        .zip(results.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let common = &results[results.len() - n..];
+    let end = fmt.end_of_model_turn();
+    let g = if end.is_empty() {
+        Some(common)
+    } else {
+        common.strip_prefix(end.as_str())
+    }?;
+    (!g.is_empty()).then(|| g.to_string())
 }
 
 /// What a tool result that held only attachments says once `hoist_tool_media` moved them.

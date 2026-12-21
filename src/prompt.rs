@@ -186,6 +186,41 @@ impl Prompt {
         self.parts.is_empty()
     }
 
+    /// Removes `text` from the end of the prompt when the prompt ends with it, and not in the
+    /// middle of a control token; whether it did.
+    pub fn strip_suffix(&mut self, text: &str) -> bool {
+        let mut left = text.len();
+        let mut keep = self.parts.len();
+        // (Checked before anything is removed.)
+        while left > 0 {
+            let Some(k) = keep.checked_sub(1) else { return false };
+            let (kind, part) = &self.parts[k];
+            let n = part.len().min(left);
+            let (ends, whole) = (text[..left].ends_with(&part[part.len() - n..]), n == part.len());
+            if !ends || (!whole && *kind == Kind::Control) || !text.is_char_boundary(left - n) {
+                return false;
+            }
+            left -= n;
+            if whole {
+                keep = k;
+            } else {
+                break;
+            }
+        }
+        let cut = self.parts.iter().map(|p| p.1.len()).sum::<usize>() - text.len();
+        let mut at = 0;
+        self.parts.retain_mut(|(_, part)| {
+            let start = at;
+            at += part.len();
+            if start >= cut {
+                return false;
+            }
+            part.truncate((cut - start).min(part.len()));
+            true
+        });
+        true
+    }
+
     /// The control tokens as byte ranges of the text (`to_string()`), in order.
     pub fn control_spans(&self) -> Vec<std::ops::Range<usize>> {
         let mut at = 0;
@@ -274,6 +309,30 @@ impl std::fmt::Display for Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Prompt::strip_suffix`]: across parts and inside a text part, not inside a control
+    /// token, nor a text the prompt does not end with.
+    #[test]
+    fn a_suffix_is_stripped() {
+        let mut p = Prompt::new();
+        p.push_literal("Hi");
+        p.push_control("<e>");
+        p.push_template("more text");
+        let mut q = p.clone();
+        assert!(q.strip_suffix("text"));
+        assert_eq!(q.to_string(), "Hi<e>more ");
+        let mut q = p.clone();
+        assert!(q.strip_suffix("<e>more text"));
+        assert_eq!((q.to_string(), q.control_spans().len()), ("Hi".to_string(), 0));
+        assert!(q.strip_suffix(""));
+        assert_eq!(q.to_string(), "Hi");
+        for no in ["e>more text", "texts", "Hx<e>more text", "aHi<e>more text"] {
+            let mut q = p.clone();
+            assert!(!q.strip_suffix(no), "{no}");
+            assert_eq!(q, p, "{no}");
+        }
+        assert!(p.strip_suffix("Hi<e>more text") && p.is_empty());
+    }
 
     /// [`Prompt::after`]: the rest of a prompt after a text that ends where a control token
     /// starts (or where the prompt ends), and nothing after one that ends elsewhere or is not
