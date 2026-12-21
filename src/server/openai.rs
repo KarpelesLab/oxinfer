@@ -237,6 +237,12 @@ impl Gen {
         if min_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
             return Err(ApiError::bad("min_p must be between 0 and 1").param("min_p"));
         }
+        // (Logits are divided by it: 0 sent them to infinity and the draw to NaN, a negative
+        // value favored the tokens seen.)
+        let repetition_penalty = num(v, "repetition_penalty")?;
+        if repetition_penalty.is_some_and(|p| p <= 0.0) {
+            return Err(ApiError::bad("repetition_penalty must be greater than 0").param("repetition_penalty"));
+        }
         let no_repeat_ngram = count(v, "no_repeat_ngram_size")?;
         if no_repeat_ngram.is_some_and(|n| n > 1_000_000) {
             return Err(ApiError::bad("no_repeat_ngram_size must be at most 1000000").param("no_repeat_ngram_size"));
@@ -246,7 +252,7 @@ impl Gen {
             top_p: top_p.map(|p| p as f32),
             top_k: count(v, "top_k")?,
             min_p: min_p.map(|p| p as f32),
-            repetition_penalty: num(v, "repetition_penalty")?.map(|p| p as f32),
+            repetition_penalty: repetition_penalty.map(|p| p as f32),
             seed: match v.get("seed") {
                 None | Some(Value::Null) => None,
                 Some(n) => Some(
@@ -2641,6 +2647,12 @@ mod tests {
             bad(json!({"model": "m", "messages": [{"role": "user", "content": "x"}], "temperature": 3})).param,
             Some("temperature")
         );
+        for p in [0.0, -1.2] {
+            assert_eq!(
+                bad(json!({"model": "m", "messages": [{"role": "user", "content": "x"}], "repetition_penalty": p})).param,
+                Some("repetition_penalty")
+            );
+        }
         assert_eq!(
             bad(json!({"model": "m", "messages": [{"role": "assistant", "content": [{"type": "image_url", "image_url": "x"}]}]})).param,
             Some("messages")
