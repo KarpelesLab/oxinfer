@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.47](https://github.com/KarpelesLab/oxinfer/compare/v0.0.46...v0.0.47) - 2026-12-21
+
+### Fixed
+
+- *(hf)* refuse hub file names that leave the repository's cache folder
+- *(config)* refuse implausible layer counts and an overflowing engram size
+- *(tokenizer)* bound tiktoken / Tekken vocabularies that would not finish loading
+- *(safetensors)* check header lengths, entries, shard names and MLX parts
+- *(gguf)* refuse damaged headers instead of panicking or over-allocating
+- *(server)* watch only streamed bodies for a client that left on Windows
+- *(metal)* keep matrices under 256 rows on one row in the batched rows
+- *(chat)* render a user message after tool results without an empty reply
+- *(chat)* close the thinking block before a past reply in thinking mode
+- *(chat)* read the CLI's and the browser build's tool calls outside the reasoning
+- *(server)* cancel a generation when its client leaves, written to or not
+- *(generate)* keep a raw completion's text after a call token
+- *(ocr)* hold streamed text until a byte run reads again
+- *(server)* take more than 16 stop_sequences on /v1/messages
+- *(tokenizer)* match the first of added tokens that read the same
+- *(server)* report the logprob of a token a stop sequence cuts
+- *(chat)* read tool calls only outside the reasoning
+- *(generate)* hold streamed text until a byte run reads again
+- *(server)* reject a repetition penalty that is not positive
+- *(sampler)* never draw a zero-probability token from pairs
+- *(tools)* end Gemma call parsing at an unclosed list
+
+### Other
+
+- a bounded loader fuzzer over the families' tiny fixtures
+- *(performance)* measure several-token passes, IQ3 / IQ2_XXS rows and aarch64 half caches
+- *(cpu)* half KV caches in the aarch64 NEON prompt attention
+- *(cpu)* IQ2_XXS rows with VNNI
+- *(cpu)* IQ3_XXS and IQ3_S rows with VNNI, grid entries looked up in registers
+- *(cpu)* Q8_0 and Q6_K row kernels on 3 to 7 tokens, pairs for every format
+- *(cpu)* decode 3 to 7 tokens of blocks of 32 with the VNNI row kernel
+- *(cuda)* less host time after batched steps
+- *(cuda)* faster sampled picks, keep chains through host picks
+- *(cuda)* chain sampled replies on the device
+- *(metal)* correct the barrier count in the column ranges' comment
+- *(performance)* record Metal round 8 (batched rows, fewer stages)
+- *(metal)* place multi-token decode plans' barriers by columns
+- *(metal)* run the batched rows' MoE blocks in three stages
+- *(performance)* record Metal round 7 (batched rows) on the M3 Ultra
+- *(metal)* pick the batched rows' matvec kernels measured on the M3 Ultra
+- *(performance)* measure x86-64 int8 GEMM scaling, prompt attention and blocks of 32
+- *(cpu)* decode blocks of 32 with VNNI on x86-64
+- *(cpu)* split the int8 GEMM's last wave of row blocks in halves
+- *(cpu)* vector exp, side-by-side softmax sums and KV-head order in prompt attention
+- *(cpu)* align the int8 GEMM's activations to cache lines
+- *(cpu)* round the int8 GEMM's activations inline and in more tasks
+- *(performance)* record Metal round 6 (fewer stages) on the M3 Ultra
+- *(metal)* check the three-stage MoE blocks against the separate stages
+- *(metal)* run a MoE block's routing and shared expert in three one-token stages
+- *(performance)* record Metal round 5 (routed experts) on the M3 Ultra
+- *(metal)* spread the routed experts' gate / up rows over a SIMD-group per chunk round
+- *(metal)* stage the grouped GEMM tiles' token rows in threadgroup memory
+- *(cuda)* bring step logits down through page-locked memory
+- *(cuda)* chain greedy decoding passes on the device
+- *(performance)* measure x86-64 i-quant decoding, Q2_K prompts and prompt attention
+- *(cpu)* block prompt attention and score key tiles on x86-64
+- *(cpu)* take Q2_K rows into the int8 prefill GEMM on x86-64
+- *(cpu)* unpack the grid i-quants and IQ1 in registers on x86-64
+- *(generate)* decode only the new tokens of a streamed reply
+- *(performance)* record Metal round 4 on the M3 Ultra
+- *(metal)* run Inkling's short gate rows on the short-row matvec
+- *(metal)* read large Q4_K and Q5_K matrices two rows a threadgroup on M3
+
 ## [0.0.46](https://github.com/KarpelesLab/oxinfer/compare/v0.0.45...v0.0.46) - 2026-12-20
 
 ### Fixed
