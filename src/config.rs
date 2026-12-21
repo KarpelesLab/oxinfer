@@ -177,6 +177,18 @@ fn per_layer_overrides(o: &mut serde_json::Map<String, serde_json::Value>) -> Re
     Ok(())
 }
 
+/// The most layers a config may have: the loaders build per-layer tables before they look at
+/// the weights, so a damaged `num_hidden_layers` must not reach them.
+pub const MAX_LAYERS: usize = 1 << 16;
+
+/// An error for a layer count no model has (see [`MAX_LAYERS`]).
+pub fn check_layer_count(n: usize) -> Result<()> {
+    if n > MAX_LAYERS {
+        bail!("config: implausible layer count {n}");
+    }
+    Ok(())
+}
+
 impl TextConfig {
     pub fn load(dir: &Path) -> Result<Self> {
         let raw: serde_json::Value = if crate::gguf::is_gguf(dir) {
@@ -213,6 +225,7 @@ impl TextConfig {
             if o.get("layer_types").is_none_or(|x| x.is_null()) {
                 let k = o.get("sliding_window_pattern").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
                 let n = o["num_hidden_layers"].as_u64().unwrap_or(0) as usize;
+                check_layer_count(n)?;
                 let lt: Vec<&str> = (0..n)
                     .map(|i| if (i + 1) % k == 0 { "full_attention" } else { "sliding_attention" })
                     .collect();
@@ -223,6 +236,7 @@ impl TextConfig {
             per_layer_overrides(o)?;
         }
         let mut cfg: TextConfig = serde_json::from_value(text).context("parse text config")?;
+        check_layer_count(cfg.num_hidden_layers)?;
         cfg.gemma3 = gemma3;
         cfg.glimmer = glimmer;
         if cfg.bidirectional() && (gemma3 || cfg.use_bidirectional_attention.as_ref().is_some_and(|v| v == "all")) {
@@ -886,6 +900,8 @@ impl QwenConfig {
             None
         };
         let mut cfg: QwenConfig = serde_json::from_value(text).context("parse qwen text config")?;
+        check_layer_count(cfg.num_hidden_layers)?;
+        check_layer_count(cfg.mtp_num_hidden_layers)?;
         if let Some(m) = &minicpm5 {
             m.configure(&mut cfg);
         }
@@ -1260,6 +1276,7 @@ impl Mistral4Config {
         };
         let text = raw.get("text_config").cloned().unwrap_or(raw);
         let mut c: Mistral4Config = serde_json::from_value(text.clone()).context("parse mistral_large4 text config")?;
+        check_layer_count(c.num_hidden_layers)?;
         let n = c.num_hidden_layers;
         if c.no_rope_layers.is_none() {
             let k = c.no_rope_layer_interval.max(1);
@@ -1590,6 +1607,7 @@ impl Ernie5Config {
     }
 
     fn check(&self, c: &DeepSeek4Config) -> Result<()> {
+        check_layer_count(self.mtp_layers)?;
         let n = c.num_hidden_layers + self.mtp_layers;
         if self.mla_layers.len() < n {
             bail!("ernie5_5_moe: {} compress_ratios for {n} layers", self.mla_layers.len());
@@ -1663,6 +1681,7 @@ impl DeepSeek4Config {
             raw = Ernie5Config::rewrite(raw)?;
         }
         let c: DeepSeek4Config = serde_json::from_value(raw).context("parse deepseek_v4 config")?;
+        check_layer_count(c.num_hidden_layers)?;
         let n = c.num_hidden_layers;
         if let Some(e) = &c.ernie {
             e.check(&c)?;
@@ -1721,7 +1740,9 @@ impl DeepSeek4Config {
             if self.engram_layer_ids.iter().any(|&l| l >= n) {
                 bail!("deepseek_v41: engram layer out of range");
             }
-            let cols = (self.engram_max_ngram_size - 1) * self.engram_n_heads;
+            let Some(cols) = (self.engram_max_ngram_size - 1).checked_mul(self.engram_n_heads) else {
+                bail!("deepseek_v41: bad engram settings");
+            };
             let ok = |v: &Option<Vec<Vec<i64>>>, w: usize| v.as_ref().is_none_or(|v| v.len() == ne && v.iter().all(|r| r.len() == w));
             if !ok(&self.engram_multipliers, self.engram_max_ngram_size)
                 || !ok(&self.engram_primes, cols)

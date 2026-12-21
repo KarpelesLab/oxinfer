@@ -858,3 +858,69 @@ fn tekken_bad_files_are_errors() {
         });
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// config.json
+
+/// Loads `config` with every config parser: none may panic, hang or allocate per claimed layer.
+fn load_configs(config: &Value) -> Vec<bool> {
+    let dir = scratch("loader-robust-config");
+    let b = serde_json::to_vec(config).unwrap();
+    std::fs::write(dir.join("config.json"), &b).unwrap();
+    let start = Instant::now();
+    let r = bounded("config", b.len(), || {
+        vec![
+            oxinfer::config::TextConfig::load(&dir).is_ok(),
+            oxinfer::config::QwenConfig::load(&dir).is_ok(),
+            oxinfer::config::Mistral4Config::load(&dir).is_ok(),
+            oxinfer::config::DeepSeek4Config::load(&dir).is_ok(),
+            oxinfer::kimi::KimiConfig::load(&dir).is_ok(),
+        ]
+    });
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    r
+}
+
+#[test]
+fn config_layer_counts_are_bounded() {
+    let llama = json!({
+        "model_type": "llama", "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 263,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 4096,
+    });
+    assert!(load_configs(&llama)[1], "the base config loads");
+    for n in [1u64 << 32, u64::MAX, (1 << 16) + 1] {
+        for mut c in [
+            llama.clone(),
+            json!({"model_type": "gemma3_text"}),
+            json!({"model_type": "mistral_large4_text"}),
+            json!({"model_type": "deepseek_v4"}),
+            json!({"model_type": "kimi_k31"}),
+        ] {
+            c["num_hidden_layers"] = n.into();
+            assert!(!load_configs(&c).contains(&true), "{c}");
+        }
+    }
+    // MTP layers past the bound.
+    let mut c = llama.clone();
+    c["model_type"] = "qwen3".into();
+    c["mtp_num_hidden_layers"] = u64::MAX.into();
+    assert!(!load_configs(&c)[1]);
+}
+
+#[test]
+fn config_engram_sizes_that_overflow() {
+    let dir = scratch("loader-robust-ds41");
+    oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
+    let base: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+    assert!(load_configs(&base)[3], "the base config loads");
+    let mut c = base.clone();
+    let t = if c.get("text_config").is_some() {
+        &mut c["text_config"]
+    } else {
+        &mut c
+    };
+    t["engram_max_ngram_size"] = (1u64 << 40).into();
+    t["engram_n_heads"] = (1u64 << 40).into();
+    assert!(!load_configs(&c)[3]);
+}

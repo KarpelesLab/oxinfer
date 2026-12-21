@@ -182,6 +182,7 @@ impl KimiConfig {
     pub fn from_json(raw: serde_json::Value) -> Result<Self> {
         let text = raw.get("text_config").cloned().unwrap_or(raw);
         let c: KimiConfig = serde_json::from_value(text).context("parse the Kimi text config")?;
+        crate::config::check_layer_count(c.num_hidden_layers)?;
         let n = c.num_hidden_layers;
         let la = &c.linear_attn_config;
         let mut kinds = vec![0u8; n];
