@@ -294,6 +294,23 @@ pub fn expect_text_prompts(fmt: &dyn ChatFormat) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a past reply rendered again after a generation prompt that opened a thinking block
+/// (thinking mode, [`ChatFormat::starts_in_thinking`]) writes first, its reasoning not being in
+/// its content: what the generation prompt without thinking writes after the one with it (an
+/// empty block, `\n</think>\n\n` for Qwen3.5: the reply then reads as one of a turn without
+/// thinking), else the token that closes the block. Nothing when no block is open. Without it
+/// the conversation held a block that never closed, the reply's text read as reasoning.
+pub fn thinking_closed<F: ChatFormat + ?Sized>(f: &F, think: bool) -> String {
+    if !think || !f.starts_in_thinking(true) {
+        return String::new();
+    }
+    let (on, off) = (f.user_turn("", true), f.user_turn("", false));
+    match off.strip_prefix(on.as_str()) {
+        Some(rest) if !rest.is_empty() => rest.to_string(),
+        _ => f.think_tokens().1.to_string(),
+    }
+}
+
 /// Chat formatting for a model family.
 pub trait ChatFormat {
     fn conversation_start(&self, system: Option<&str>, think: bool) -> String;
@@ -352,10 +369,11 @@ pub trait ChatFormat {
         content.to_string()
     }
     /// [`ChatFormat::assistant_text`] for formats whose reply depends on the generation prompt
-    /// before it (`think`: it opened a thinking block).
+    /// before it (`think`: thinking mode). After a generation prompt that opened a thinking
+    /// block ([`ChatFormat::starts_in_thinking`]) a past reply, whose reasoning is not in its
+    /// content, first closes that block ([`thinking_closed`]).
     fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
-        let _ = think;
-        self.assistant_text(content, calls)
+        thinking_closed(self, think) + &self.assistant_text(content, calls)
     }
     /// Whether a reply is shown with its special tokens (Unlimited-OCR's table tags are some).
     fn keeps_special_tokens(&self) -> bool {
@@ -835,7 +853,7 @@ impl ChatFormat for QwenChat {
     }
     fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
         if !(self.qwen4 && think) {
-            return self.assistant_text(content, calls);
+            return thinking_closed(self, think) + &self.assistant_text(content, calls);
         }
         // After `<think>`: the reasoning the reply kept (none: an empty block, as Qwen4's encoder
         // writes a turn without `reasoning_content`), `</think>`, then the text and calls.
@@ -3556,6 +3574,57 @@ mod tests {
     use super::*;
 
     const M27: &str = "You are a helpful assistant. Your name is MiniMax-M2.7 and is built by MiniMax.";
+
+    /// In thinking mode, a past reply rendered again after a generation prompt that opened a
+    /// thinking block (its reasoning is not in its content) closes that block before its text:
+    /// otherwise the conversation holds a block that never closes, the reply's text read as
+    /// reasoning. For the formats whose generation prompt without thinking is an empty block,
+    /// the reply then reads as the reply of a turn without thinking. Before, Qwen3.5, LFM3,
+    /// Granite, MiniMax M2 and M3, GLM and MiniCPM wrote `<think>\nSunny.` (no `</think>`).
+    #[test]
+    fn a_past_reply_closes_the_thinking_block() {
+        let call = ToolCall::new("get_time", serde_json::Map::new());
+        let minimax = MiniMaxChat { identity: M27.into() };
+        let minimax3 = MiniMax3Chat {
+            identity: M27.into(),
+            modes: true,
+        };
+        let formats: [(&str, &dyn ChatFormat, bool); 14] = [
+            ("qwen3.5", &QWEN, true),
+            ("qwen3.8", &QWEN_EFFORT, true),
+            ("qwen4", &QWEN4, false),
+            ("lfm3", &Lfm3Chat, true),
+            ("granite", &GraniteChat, false),
+            ("minimax", &minimax, true),
+            ("minimax3", &minimax3, false),
+            ("glm", &GlmChat, true),
+            ("minicpm", &MiniCpmChat, true),
+            ("raon", &RaonChat, false),
+            ("nemotron", &NEMOTRON_V35, false),
+            ("deepseek", &DeepSeekChat, false),
+            ("deepseek41", &DeepSeek41Chat, false),
+            ("qwen3", &QWEN3, false),
+        ];
+        for (name, f, empty_block) in formats {
+            let close = f.think_tokens().1;
+            for calls in [&[][..], std::slice::from_ref(&call)] {
+                let past = f.assistant_text_after("Sunny.", calls, true);
+                let text = past.find("Sunny.").unwrap_or_else(|| panic!("{name}: {past:?}"));
+                if f.starts_in_thinking(true) {
+                    assert!(past[..text].contains(close), "{name}: {past:?}");
+                } else {
+                    assert!(!past.contains(close), "{name}: {past:?}");
+                }
+                if empty_block {
+                    assert_eq!(
+                        f.user_turn("Hi", true) + &past,
+                        f.user_turn("Hi", false) + &f.assistant_text_after("Sunny.", calls, false),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
 
     /// A Qwen3 template without a thinking block (MNN-Pocket-0.3B's): nothing after the header.
     #[test]
