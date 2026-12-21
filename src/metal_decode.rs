@@ -1015,6 +1015,12 @@ fn pf_cols() -> bool {
     std::env::var("OXINFER_PF_COLS").map_or(true, |v| v != "0")
 }
 
+/// Whether multi-token decode plans place their barriers by columns as prefill plans do (see
+/// `cols` in `build_plan_inner`; `OXINFER_DEC_COLS=0`: every view for all its token rows).
+fn dec_cols() -> bool {
+    std::env::var("OXINFER_DEC_COLS").map_or(true, |v| v != "0")
+}
+
 /// Whether prefill plans fuse Gemma 4's MoE layer tails (`MOp::PfMoeTail`; `OXINFER_PF_MOE_TAIL=0`:
 /// the combine, the two post norms and the residual step apart).
 fn pf_moe_tail() -> bool {
@@ -4666,10 +4672,12 @@ impl MetalBackend {
         let (mut rd, mut wr): (Vec<Range>, Vec<Range>) = (Vec::new(), Vec::new());
         // The reads and writes of the last QkRope emitted (folded into the Attn after it).
         let mut last_qk: Option<(Vec<Range>, Vec<Range>)> = None;
-        // Prefill plans: every op covers all the token rows of the views it touches, so a view
-        // within one row stands for its columns (views on disjoint columns of the same rows do
-        // not overlap, e.g. the query, key and value GEMMs' outputs); a wider one for the buffer.
-        let cols = pf && pf_cols();
+        // Prefill and multi-token decode plans: every op covers all the token rows of the views
+        // it touches (a step's rows, the same columns of each), so a view within one row stands
+        // for its columns (views on disjoint columns of the same rows do not overlap, e.g. the
+        // query, key and value GEMMs' outputs); a wider one for the buffer. (Multi-token decode
+        // plans: M3 Ultra, Qwen4-35B-A3B UD-Q4_K_M's batched rows 732 -> 511 barriers.)
+        let cols = (pf && pf_cols()) || (mt && dec_cols());
         let rng = |v: View, n: usize| {
             if cols {
                 if v.off + n <= tsz[v.buf] {
