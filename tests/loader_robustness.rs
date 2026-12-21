@@ -2,7 +2,10 @@
 //! error, never a panic, an out-of-bounds read, an allocation the file's own size does not
 //! account for, or a hang.
 //!
-//! Each test crafts one bad input.
+//! The targeted tests craft one bad input each. `fuzz_loaders` (ignored: run it with
+//! `--ignored`, `LOADER_FUZZ_SECS` seconds, 60 by default) mutates the tiny fixtures of the
+//! families' tests with a fixed seed and runs every parser on each mutant, under
+//! `catch_unwind`, with the allocations of the thread counted (this binary's allocator).
 
 use oxinfer::gguf;
 use oxinfer::safetensors::{ModelFiles, SafeTensors};
@@ -923,4 +926,443 @@ fn config_engram_sizes_that_overflow() {
     t["engram_max_ngram_size"] = (1u64 << 40).into();
     t["engram_n_heads"] = (1u64 << 40).into();
     assert!(!load_configs(&c)[3]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fuzzer
+
+/// xorshift64*: a fixed sequence from the seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+    }
+    fn chance(&mut self, p: u32) -> bool {
+        self.below(100) < p as usize
+    }
+}
+
+const INTERESTING: [u64; 16] = [
+    0,
+    1,
+    2,
+    3,
+    7,
+    0x7f,
+    0x80,
+    0xff,
+    0xffff,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    1 << 32,
+    1 << 40,
+    i64::MAX as u64,
+    u64::MAX,
+];
+
+/// Mutates `b` in place, mostly within its first `hot` bytes (the header).
+fn mutate(r: &mut Rng, b: &mut Vec<u8>, hot: usize) {
+    for _ in 0..1 + r.below(4) {
+        let len = b.len();
+        if len == 0 {
+            b.push(r.next() as u8);
+            continue;
+        }
+        let at = if r.chance(85) { r.below(hot.clamp(1, len)) } else { r.below(len) };
+        match r.below(9) {
+            0 => b[at] ^= 1 << r.below(8),
+            1 => b[at] = INTERESTING[r.below(8)] as u8,
+            2 | 3 => {
+                let w = [4, 8][r.below(2)];
+                if at + w <= len {
+                    let v = if r.chance(70) {
+                        INTERESTING[r.below(INTERESTING.len())]
+                    } else {
+                        let old = u64::from_le_bytes(
+                            b[at..at + 8.min(len - at)]
+                                .iter()
+                                .copied()
+                                .chain([0; 8])
+                                .take(8)
+                                .collect::<Vec<_>>()
+                                .try_into()
+                                .unwrap(),
+                        );
+                        old.wrapping_add((r.below(65) as u64).wrapping_sub(32))
+                    };
+                    b[at..at + w].copy_from_slice(&v.to_le_bytes()[..w]);
+                }
+            }
+            4 => b.truncate(at),
+            5 => {
+                let n = r.below(64).min(len - at);
+                b.drain(at..at + n);
+            }
+            6 => {
+                let n = 1 + r.below(16);
+                let ins: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
+                b.splice(at..at, ins);
+            }
+            7 => {
+                let n = (1 + r.below(64)).min(len - at);
+                let chunk = b[at..at + n].to_vec();
+                let to = r.below(len);
+                b.splice(to..to, chunk);
+            }
+            _ => {
+                let to = r.below(len);
+                b.swap(at, to);
+            }
+        }
+    }
+}
+
+fn interesting_json(r: &mut Rng) -> Value {
+    match r.below(14) {
+        0 => json!(0),
+        1 => json!(-1),
+        2 => json!(u64::MAX),
+        3 => json!(i64::MIN),
+        4 => json!(1e308),
+        5 => json!(0.5),
+        6 => json!(""),
+        7 => json!("\u{0}\u{fffd}"),
+        8 => Value::Null,
+        9 => json!([]),
+        10 => json!({}),
+        11 => json!(true),
+        12 => json!(1u64 << 32),
+        _ => json!("x".repeat(r.below(300))),
+    }
+}
+
+/// Every node of `v`, as JSON pointers.
+fn pointers(v: &Value, at: String, out: &mut Vec<String>) {
+    out.push(at.clone());
+    match v {
+        Value::Object(o) => {
+            for (k, c) in o {
+                pointers(c, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out);
+            }
+        }
+        Value::Array(a) => {
+            for (i, c) in a.iter().enumerate().take(64) {
+                pointers(c, format!("{at}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A structural mutation of a JSON document: a node replaced, removed, duplicated or swapped.
+fn mutate_json(r: &mut Rng, v: &mut Value) {
+    for _ in 0..1 + r.below(3) {
+        let mut ps = Vec::new();
+        pointers(v, String::new(), &mut ps);
+        let p = ps[r.below(ps.len())].clone();
+        let other = ps[r.below(ps.len())].clone();
+        let other_v = v.pointer(&other).cloned().unwrap_or(Value::Null);
+        let Some(node) = v.pointer_mut(&p) else { continue };
+        match r.below(6) {
+            0 | 1 => *node = interesting_json(r),
+            2 => *node = other_v,
+            3 => match node {
+                Value::Array(a) if !a.is_empty() => {
+                    let i = r.below(a.len());
+                    a.remove(i);
+                }
+                Value::Object(o) if !o.is_empty() => {
+                    let k = o.keys().nth(r.below(o.len())).unwrap().clone();
+                    o.remove(&k);
+                }
+                _ => *node = interesting_json(r),
+            },
+            4 => match node {
+                Value::Array(a) if !a.is_empty() => {
+                    let i = r.below(a.len());
+                    let x = a[i].clone();
+                    a.insert(r.below(a.len()), x);
+                }
+                Value::Number(n) => {
+                    *node = json!(n.as_i64().map_or(-1, |n| n.wrapping_add(r.below(5) as i64 - 2)));
+                }
+                _ => *node = interesting_json(r),
+            },
+            _ => match node {
+                Value::Array(a) if a.len() > 1 => {
+                    let (i, j) = (r.below(a.len()), r.below(a.len()));
+                    a.swap(i, j);
+                }
+                Value::String(s) => {
+                    let mut b = s.clone().into_bytes();
+                    let n = b.len();
+                    mutate(r, &mut b, n);
+                    *s = String::from_utf8_lossy(&b).into_owned();
+                }
+                _ => *node = interesting_json(r),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Gguf,
+    Safetensors,
+    TokenizerJson,
+    Tekken,
+    Tiktoken,
+    Config,
+}
+
+struct Seed {
+    kind: Kind,
+    name: String,
+    bytes: Vec<u8>,
+    /// The header's length: where most mutations go.
+    hot: usize,
+}
+
+fn gguf_hot(b: &[u8]) -> usize {
+    gguf::parse_header(b, b.len())
+        .ok()
+        .and_then(|h| h.tensors.iter().map(|t| t.start).min())
+        .unwrap_or(b.len())
+}
+
+fn st_hot(b: &[u8]) -> usize {
+    8 + b
+        .get(..8)
+        .map_or(0, |n| u64::from_le_bytes(n.try_into().unwrap()) as usize)
+        .min(b.len())
+}
+
+/// The fixtures of the families' tests, written once.
+fn seeds() -> Vec<Seed> {
+    let mut out = Vec::new();
+    let mut add = |kind: Kind, name: String, bytes: Vec<u8>| {
+        let hot = match kind {
+            Kind::Gguf => gguf_hot(&bytes),
+            Kind::Safetensors => st_hot(&bytes),
+            _ => bytes.len(),
+        };
+        out.push(Seed { kind, name, bytes, hot });
+    };
+    add(Kind::Gguf, "llama".into(), llama_gguf());
+    add(Kind::Safetensors, "small".into(), st_valid());
+    // A torch.save zip: opened by the same reader as the safetensors files.
+    let pt = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.pt")).unwrap();
+    add(Kind::Safetensors, "tiny.pt".into(), pt);
+    let add_dir = |add: &mut dyn FnMut(Kind, String, Vec<u8>), tag: &str, dir: &Path| {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            let kind = match name.as_str() {
+                n if n.ends_with(".gguf") => Kind::Gguf,
+                n if n.ends_with(".safetensors") => Kind::Safetensors,
+                "tokenizer.json" => Kind::TokenizerJson,
+                "tekken.json" => Kind::Tekken,
+                "config.json" | "params.json" => Kind::Config,
+                _ => continue,
+            };
+            let bytes = std::fs::read(&p).unwrap();
+            // (Large weight files would spend the run copying data: the tiny ones only.)
+            if bytes.len() > 8 << 20 {
+                continue;
+            }
+            add(kind, format!("{tag}/{name}"), bytes);
+        }
+    };
+    let root = scratch("loader-fuzz-seeds");
+    let m5 = root.join("mistral5");
+    std::fs::create_dir_all(&m5).unwrap();
+    let mut p = oxinfer::mistral5::tiny::tiny_params(oxinfer::mistral5::tiny::TINY_VOCAB, json!({}));
+    // (The float experts the GGUF writer reads, as the family's GGUF test writes them.)
+    p["moe"]["experts_fake_quant"] = Value::Null;
+    oxinfer::mistral5::tiny::write_tiny(&m5, &p).unwrap();
+    oxinfer::mistral5::tiny::write_tiny_gguf(&m5, &m5.join("pr.gguf"), false).unwrap();
+    oxinfer::mistral5::tiny::write_tiny_gguf(&m5, &m5.join("fork.gguf"), true).unwrap();
+    add_dir(&mut add, "mistral5", &m5);
+    let ds = root.join("ds41");
+    oxinfer::deepseek4::tiny::write_chat(&ds, true, json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_gguf(&ds, &ds.join("v41.gguf")).unwrap();
+    add_dir(&mut add, "ds41", &ds);
+    let gl = root.join("glimmer");
+    std::fs::create_dir_all(&gl).unwrap();
+    oxinfer::glimmer::tiny::write_engine_model(&gl).unwrap();
+    oxinfer::glimmer::tiny::write_tiny_gguf(&gl, &gl.join("g.gguf")).unwrap();
+    add_dir(&mut add, "glimmer", &gl);
+    let qm = root.join("qwen35moe");
+    oxinfer::qwen::tiny::write(&qm, true, true).unwrap();
+    add_dir(&mut add, "qwen35moe", &qm);
+    let ll = root.join("llama");
+    oxinfer::qwen::tiny::write_dense(&ll, true).unwrap();
+    add_dir(&mut add, "llama", &ll);
+    let nm = root.join("nemotron");
+    std::fs::create_dir_all(&nm).unwrap();
+    oxinfer::nemotron::tiny::write_engine_model(&nm, json!({}));
+    add_dir(&mut add, "nemotron", &nm);
+    let km = root.join("kimi");
+    std::fs::create_dir_all(&km).unwrap();
+    oxinfer::kimi::tiny::write_engine_model(&km);
+    add_dir(&mut add, "kimi", &km);
+    add(Kind::Tiktoken, "tiktoken".into(), tiktoken_model(40, 3).into_bytes());
+    out
+}
+
+/// Runs every parser of `kind` on `b` (written under `dir` when the parser takes a path).
+fn exercise(kind: Kind, b: &[u8], dir: &Path) {
+    match kind {
+        Kind::Gguf => {
+            use_gguf(b);
+            let p = dir.join("m.gguf");
+            std::fs::write(&p, b).unwrap();
+            use_weights(&p, true);
+        }
+        Kind::Safetensors => {
+            let p = dir.join("model.safetensors");
+            std::fs::write(&p, b).unwrap();
+            use_weights(&p, true);
+            use_weights(&p, false);
+        }
+        Kind::TokenizerJson => {
+            if let Ok(t) = Tokenizer::from_bytes(b) {
+                use_tokenizer(&t);
+            }
+        }
+        Kind::Tekken => {
+            if let Ok(v) = serde_json::from_slice::<Value>(b)
+                && let Ok(j) = oxinfer::mistral5::tekken_json(&v)
+                && let Ok(t) = oxinfer::tokenizer::from_value(&j)
+            {
+                use_tokenizer(&t);
+            }
+        }
+        Kind::Tiktoken => {
+            std::fs::write(dir.join("tiktoken.model"), b).unwrap();
+            if let Ok(t) = oxinfer::kimi::tiktoken_tokenizer(dir) {
+                use_tokenizer(&t);
+            }
+        }
+        Kind::Config => {
+            for f in ["config.json", "params.json"] {
+                std::fs::write(dir.join(f), b).unwrap();
+            }
+            let _ = oxinfer::config::model_type(dir);
+            let _ = oxinfer::config::load_eos_ids(dir);
+            let _ = oxinfer::config::TextConfig::load(dir);
+            let _ = oxinfer::config::QwenConfig::load(dir);
+            let _ = oxinfer::config::Mistral4Config::load(dir);
+            let _ = oxinfer::config::DeepSeek4Config::load(dir);
+            let _ = oxinfer::mistral5::Mistral5Config::load(dir);
+            let _ = oxinfer::nemotron::NemotronConfig::load(dir);
+            let _ = oxinfer::kimi::KimiConfig::load(dir);
+            for f in ["config.json", "params.json"] {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "a bounded fuzz run: cargo test --test loader_robustness -- --ignored"]
+fn fuzz_loaders() {
+    let secs: u64 = std::env::var("LOADER_FUZZ_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let seed: u64 = std::env::var("LOADER_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x5eed_1234_abcd_ef01);
+    let seeds = seeds();
+    eprintln!(
+        "{} seeds: {}",
+        seeds.len(),
+        seeds.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+    );
+    let work = scratch("loader-fuzz-work");
+    let found = scratch("loader-fuzz-found");
+    let mut r = Rng(seed);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    // A watchdog for inputs that hang: it keeps the input and ends the process.
+    type Current = Option<(Instant, String, Vec<u8>)>;
+    static CURRENT: std::sync::Mutex<Current> = std::sync::Mutex::new(None);
+    {
+        let keep = std::env::temp_dir().join("loader-fuzz-found");
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = c.as_ref()
+                    && c.0.elapsed() > Duration::from_secs(60)
+                {
+                    std::fs::create_dir_all(&keep).ok();
+                    let f = keep.join(format!("hang-{}.bin", c.1));
+                    std::fs::write(&f, &c.2).ok();
+                    eprintln!("HANG on {} (kept as {})", c.1, f.display());
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
+    let (mut runs, mut failures) = (0usize, Vec::new());
+    // Panics are expected to be caught and reported: keep the output to the summary.
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = format!("{at}: {msg}");
+    }));
+    while Instant::now() < deadline && failures.len() < 20 {
+        let s = &seeds[runs % seeds.len()];
+        let json = matches!(s.kind, Kind::TokenizerJson | Kind::Tekken | Kind::Config);
+        let b = match serde_json::from_slice::<Value>(&s.bytes) {
+            Ok(mut v) if json && r.chance(80) => {
+                mutate_json(&mut r, &mut v);
+                serde_json::to_vec(&v).unwrap()
+            }
+            _ => {
+                let mut b = s.bytes.clone();
+                mutate(&mut r, &mut b, s.hot);
+                b
+            }
+        };
+        runs += 1;
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), format!("{}-{runs}", s.name.replace('/', "_")), b.clone()));
+        let start = Instant::now();
+        let (ok, peak) = measured(|| exercise(s.kind, &b, &work));
+        let took = start.elapsed();
+        let why = match ok {
+            None => Some(format!("panic at {}", LAST.lock().unwrap_or_else(|e| e.into_inner()))),
+            Some(()) if peak > budget(b.len()) => Some(format!("allocated {peak} bytes")),
+            Some(()) if took > Duration::from_secs(10) => Some(format!("took {took:?}")),
+            _ => None,
+        };
+        if let Some(why) = why {
+            let f = found.join(format!("{runs}-{:?}.bin", s.kind));
+            std::fs::write(&f, &b).unwrap();
+            let keep = std::env::temp_dir().join("loader-fuzz-found");
+            std::fs::create_dir_all(&keep).ok();
+            std::fs::write(keep.join(format!("{runs}-{:?}.bin", s.kind)), &b).ok();
+            let line = format!("{} ({:?}, {} bytes): {why}", s.name, s.kind, b.len());
+            eprintln!("FOUND {line}");
+            failures.push(line);
+        }
+    }
+    let _ = std::panic::take_hook();
+    eprintln!("{runs} runs in {secs} s, {} failures", failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
