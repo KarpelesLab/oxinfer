@@ -1920,17 +1920,30 @@ fn event(sink: Sink, name: &str, v: &Value) -> bool {
 /// deltas (a thinking block ends with its `signature_delta`), a `tool_use` block per call (its
 /// input in one `input_json_delta`), `message_delta` with the stop reason and `message_stop`;
 /// `ping` while the model loads or reads the prompt.
+///
+/// `message_start` carries the prompt's usage, as Anthropic's API does (clients such as Claude
+/// Code and the SDKs' message accumulators take `input_tokens` and `cache_read_input_tokens`
+/// from it; the final counts come again in `message_delta`): it goes out once the prompt is
+/// rendered and matched against the cache, before it is read ([`crate::generate::with_prompt_known`]),
+/// after the pings of a model that loads or a request that waits. A request that fails
+/// before then gets it with zeros, then its error.
 fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": id, "type": "message", "role": "assistant", "model": req.name, "content": [],
-            "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 0, "output_tokens": 0 },
-        },
-    });
-    if !event(sink, "message_start", &start) {
-        return;
-    }
+    let started = std::cell::Cell::new(false);
+    // `message_start` with the prompt's usage, once.
+    let open = |s: &mut dyn FnMut(&[u8]) -> bool, input: usize, cached: usize| -> bool {
+        if started.replace(true) {
+            return true;
+        }
+        let start = json!({
+            "type": "message_start",
+            "message": {
+                "id": id, "type": "message", "role": "assistant", "model": req.name, "content": [],
+                "stop_reason": null, "stop_sequence": null,
+                "usage": { "input_tokens": input, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": 0 },
+            },
+        });
+        event(s, "message_start", &start)
+    };
     let out = std::cell::RefCell::new(&mut *sink);
     // The open block: its index and whether it is thinking.
     let mut block: Option<(usize, bool)> = None;
@@ -1948,57 +1961,69 @@ fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
     };
     let mut next = 0usize;
     let mut last_ping: Option<std::time::Instant> = None;
-    let r = run_chat(
-        api,
-        req,
-        id,
-        &mut |_, text, thinking, _| {
-            let mut s = out.borrow_mut();
-            if block.is_some_and(|(_, t)| t != thinking) && !close(&mut **s, block.take().unwrap()) {
-                return false;
-            }
-            if block.is_none() {
-                let cb = if thinking {
-                    json!({ "type": "thinking", "thinking": "", "signature": "" })
-                } else {
-                    json!({ "type": "text", "text": "" })
-                };
-                if !event(
-                    &mut **s,
-                    "content_block_start",
-                    &json!({ "type": "content_block_start", "index": next, "content_block": cb }),
-                ) {
+    let mut known = |total: usize, cached: usize| {
+        let mut s = out.borrow_mut();
+        open(&mut **s, total.saturating_sub(cached), cached);
+    };
+    let r = crate::generate::with_prompt_known(&mut known, || {
+        run_chat(
+            api,
+            req,
+            id,
+            &mut |_, text, thinking, _| {
+                let mut s = out.borrow_mut();
+                if !open(&mut **s, 0, 0) {
                     return false;
                 }
-                block = Some((next, thinking));
-                next += 1;
-            }
-            let delta = if thinking {
-                thought.borrow_mut().push_str(text);
-                json!({ "type": "thinking_delta", "thinking": text })
-            } else {
-                json!({ "type": "text_delta", "text": text })
-            };
-            let i = block.unwrap().0;
-            event(
-                &mut **s,
-                "content_block_delta",
-                &json!({ "type": "content_block_delta", "index": i, "delta": delta }),
-            )
-        },
-        // At most one ping a second.
-        Some(&mut |_| {
-            if last_ping.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
-                return true;
-            }
-            last_ping = Some(std::time::Instant::now());
-            (out.borrow_mut())(b"event: ping\ndata: {\"type\": \"ping\"}\n\n")
-        }),
-    );
+                if block.is_some_and(|(_, t)| t != thinking) && !close(&mut **s, block.take().unwrap()) {
+                    return false;
+                }
+                if block.is_none() {
+                    let cb = if thinking {
+                        json!({ "type": "thinking", "thinking": "", "signature": "" })
+                    } else {
+                        json!({ "type": "text", "text": "" })
+                    };
+                    if !event(
+                        &mut **s,
+                        "content_block_start",
+                        &json!({ "type": "content_block_start", "index": next, "content_block": cb }),
+                    ) {
+                        return false;
+                    }
+                    block = Some((next, thinking));
+                    next += 1;
+                }
+                let delta = if thinking {
+                    thought.borrow_mut().push_str(text);
+                    json!({ "type": "thinking_delta", "thinking": text })
+                } else {
+                    json!({ "type": "text_delta", "text": text })
+                };
+                let i = block.unwrap().0;
+                event(
+                    &mut **s,
+                    "content_block_delta",
+                    &json!({ "type": "content_block_delta", "index": i, "delta": delta }),
+                )
+            },
+            // At most one ping a second.
+            Some(&mut |_| {
+                if last_ping.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+                    return true;
+                }
+                last_ping = Some(std::time::Instant::now());
+                (out.borrow_mut())(b"event: ping\ndata: {\"type\": \"ping\"}\n\n")
+            }),
+        )
+    });
     let sink = out.into_inner();
     match r {
         Ok(choices) => {
             let Some(c) = choices.first() else { return };
+            if !open(sink, c.prompt_tokens - c.cached_tokens, c.cached_tokens) {
+                return;
+            }
             if let Some(b) = block.take() {
                 close(sink, b);
             }
@@ -2025,7 +2050,9 @@ fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
             event(sink, "message_stop", &json!({ "type": "message_stop" }));
         }
         Err(e) => {
-            event(sink, "error", &anthropic_error(&e));
+            if open(sink, 0, 0) {
+                event(sink, "error", &anthropic_error(&e));
+            }
         }
     }
 }

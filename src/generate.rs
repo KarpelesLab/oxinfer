@@ -503,6 +503,37 @@ pub fn with_prefill_progress<T>(hook: &mut PrefillHook<'_>, f: impl FnOnce() -> 
     f()
 }
 
+thread_local! {
+    static PROMPT_HOOK: std::cell::Cell<Option<*mut PrefillHook<'static>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` on this thread with `hook` told the size of each chat prompt inside it once it is
+/// known, before it is read: `(tokens of the prompt, tokens of it taken from the cache)` (the
+/// usage a streamed answer can report before its first token: Anthropic's `message_start`).
+pub fn with_prompt_known<T>(hook: &mut PrefillHook<'_>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<*mut PrefillHook<'static>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROMPT_HOOK.with(|h| h.set(self.0));
+        }
+    }
+    let p: *mut PrefillHook<'_> = hook;
+    // SAFETY: as `with_prefill_progress`'s: dereferenced on this thread only while `hook` is
+    // borrowed; the guard removes it before this returns, also when unwinding.
+    let p: *mut PrefillHook<'static> = unsafe { std::mem::transmute(p) };
+    let _restore = Restore(PROMPT_HOOK.with(|h| h.replace(Some(p))));
+    f()
+}
+
+/// Tells [`with_prompt_known`]'s hook the size of the prompt about to be read.
+pub(crate) fn report_prompt_known(total: usize, cached: usize) {
+    if let Some(h) = PROMPT_HOOK.with(|c| c.take()) {
+        // SAFETY: see `with_prompt_known`.
+        unsafe { (*h)(total, cached) };
+        PROMPT_HOOK.with(|c| c.set(Some(h)));
+    }
+}
+
 fn report_prefill(done: usize, total: usize) {
     // Taken while called, so the hook is never re-entered.
     if let Some(h) = PREFILL_HOOK.with(|c| c.take()) {

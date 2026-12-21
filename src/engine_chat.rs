@@ -759,6 +759,7 @@ impl Engine {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
             self.start_over();
+            generate::report_prompt_known(ids.len(), 0);
             let mut turn = self.turn_prepared(ids, media, think)?;
             if raw {
                 turn = turn.raw(Vec::new());
@@ -972,6 +973,7 @@ impl Engine {
         // prompt's passes are then the prompt's own (`PromptCuts::from`), and what the next
         // prompt keeps of them is what it would compute.
         let (cached, mut pre_secs) = (skip, 0.0);
+        generate::report_prompt_known(ids.len(), cached);
         let cut = self.lm.checkpoints();
         let checkpoints = self.checkpoints > 0 && cut;
         let in_parts = exact || cut;

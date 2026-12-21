@@ -863,6 +863,11 @@ fn forced_tool_blocks_and_finish_events() {
     );
     assert_eq!(events[4]["delta"]["stop_reason"], "tool_use");
     assert!(events[4]["usage"]["output_tokens"].as_u64() > Some(0));
+    // `message_start` has the prompt's usage, as the final counts have it (before: zeros).
+    let (start, end) = (&events[0]["message"]["usage"], &events[4]["usage"]);
+    assert!(start["input_tokens"].as_u64() > Some(0), "{body}");
+    assert_eq!(start["input_tokens"], end["input_tokens"], "{body}");
+    assert_eq!(start["cache_read_input_tokens"], end["cache_read_input_tokens"], "{body}");
     assert!(!body.contains("[DONE]"));
     s.stop().unwrap();
 }
