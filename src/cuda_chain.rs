@@ -83,11 +83,15 @@ pub(super) struct ChainFns {
     thr: F,
     compact: F,
     cut: F,
+    /// The candidates `samp_cut` ranks (`CCAP` of its module).
+    ccap: u32,
 }
 
-/// Most candidates of a cut draw on the device (`CCAP` of `cuda_chain.cu`): past them the pass
-/// sets its flag, the host chooses and the pass after it is queued again with its token.
-const CCAP: usize = 2048;
+/// Most candidates of a cut draw on the device (`CCAP` of `cuda_chain.cu`, [`ChainFns::ccap`]:
+/// this or 4096 or 2048, as the device's shared memory per block allows `samp_cut`'s 12 bytes a
+/// candidate): past them the pass sets its flag, the host chooses and the pass after it is
+/// queued again with its token.
+const CCAP: usize = 8192;
 
 /// What a one-token plan needs for chains: the kernels, the input rows' parameters (the
 /// token table of the input, and of the second input), the two token slots (`tok`, `tok + 4`)
@@ -183,9 +187,18 @@ impl CudaBackend {
     /// The chain's kernels, compiled at their first use (None where they do not compile).
     pub(super) fn chain_fns(&self) -> Option<ChainFns> {
         let v = self.chain.get_or_init(|| {
-            let Ok(module) = self.cached_module_as(CHAIN_SRC, "chain-{sm}", "chain.cu", false) else {
-                return None;
-            };
+            // The most candidates whose 12 bytes each `samp_cut`'s block may have in shared memory
+            // (CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: 96 KiB at 8192, up to 99 KiB a block
+            // on compute capability 8.6, 8.9 and 12.x).
+            let (module, ccap) = [CCAP, 4096, 2048].into_iter().find_map(|c| {
+                let src = format!("#define CCAP {c}\n{CHAIN_SRC}");
+                let module = self.cached_module_as(&src, &format!("chain-{{sm}}-c{c}"), "chain.cu", false).ok()?;
+                let mut f = std::ptr::null_mut();
+                // SAFETY: a module of this context, a name of its source.
+                (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c"samp_cut".as_ptr()) } == 0
+                    && (12 * c <= 48 * 1024 || unsafe { self.cu.cuFuncSetAttribute(f, 8, (12 * c) as std::ffi::c_int) } == 0))
+                    .then_some((module, c))
+            })?;
             let get = |name: &std::ffi::CStr| {
                 let mut f = std::ptr::null_mut();
                 // SAFETY: a module of this context, a name of its source.
@@ -205,10 +218,11 @@ impl CudaBackend {
                 get(c"samp_thr")?,
                 get(c"samp_compact")?,
                 get(c"samp_cut")?,
+                ccap,
             ])
         });
         v.map(
-            |[embed, part, fin, copy, pen, mark, w, draw, tau, hist, thr, compact, cut]| ChainFns {
+            |[embed, part, fin, copy, pen, mark, w, draw, tau, hist, thr, compact, cut, ccap]| ChainFns {
                 embed: embed as F,
                 part: part as F,
                 fin: fin as F,
@@ -222,6 +236,7 @@ impl CudaBackend {
                 thr: thr as F,
                 compact: compact as F,
                 cut: cut as F,
+                ccap: ccap as u32,
             },
         )
     }
@@ -386,17 +401,17 @@ struct SampArgs {
     hist: u64,
     sc: u64,
     cand: u64,
-    /// Most candidates of a cut draw on the device (at most [`CCAP`]).
+    /// Most candidates of a cut draw on the device (at most [`ChainFns::ccap`]).
     cap: u32,
 }
 
-/// Most candidates of a cut draw a sampled chain ranks on the device: [`CCAP`], or fewer with
-/// `OXINFER_CUDA_CHAIN_CANDIDATES` (tests of the passes whose host chooses).
-fn cand_cap() -> usize {
+/// Most candidates of a cut draw a sampled chain ranks on the device: `ccap` (the kernels'),
+/// or fewer with `OXINFER_CUDA_CHAIN_CANDIDATES` (tests of the passes whose host chooses).
+fn cand_cap(ccap: u32) -> usize {
     std::env::var("OXINFER_CUDA_CHAIN_CANDIDATES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .map_or(CCAP, |c| c.min(CCAP))
+        .map_or(ccap as usize, |c| c.min(ccap as usize))
 }
 
 /// Queues the choice of a sampled pass's token (`samp_*` of `cuda_chain.cu`) as `ds` chooses
@@ -442,10 +457,11 @@ fn samp_launch(be: &CudaBackend, f: &ChainFns, ds: &crate::sampler::DeviceSampli
                         && be.launch(f.hist, (np, 1), 256, &mut args![logits, w, n, sc, filt, hist])
                         && be.launch(f.thr, (1, 1), 1024, &mut args![hist, sel, sc])
                         && be.launch(f.compact, (np, 1), 256, &mut args![logits, w, n, sc, filt, cand])
-                        && be.launch(
+                        && be.launch_shm(
                             f.cut,
-                            (1, 1),
+                            (1, 1, 1),
                             1024,
+                            12 * f.ccap,
                             &mut args![
                                 logits, n, amax, inv_t, kk, top_p, min_p, sc, cand, uslot, tok, flag, stash, seen, pen, cap
                             ],
@@ -548,7 +564,7 @@ impl CudaPlan<'_> {
         let (lx, vocab) = ch.logits;
         // A sampled chain: the device's memory for it, the bit set of the tokens seen.
         let samp = samp.filter(|(ds, _)| !ds.plain_greedy());
-        let cap = cand_cap();
+        let cap = cand_cap(ch.f.ccap);
         if let Some((ds, _)) = &samp {
             let kk = if ds.top_k == 0 { vocab } else { ds.top_k.min(vocab) };
             if ds.temperature > 0.0 && kk < vocab && kk > cap {
@@ -979,10 +995,18 @@ impl CudaPlan<'_> {
         if tr {
             eprintln!(
                 "[cuda chain{}: {kept} passes kept of {sub}, {:.0} us a pass, {:.0} us of it waiting{}]",
-                if samp.is_some() { " (sampled)" } else { "" },
+                if samp.is_some() {
+                    format!(" (sampled, {cap} candidates)")
+                } else {
+                    String::new()
+                },
                 t_start.elapsed().as_secs_f64() * 1e6 / sub.max(1) as f64,
                 waited * 1e6 / sub.max(1) as f64,
-                if picks > 0 { ", the host chose one" } else { "" }
+                if picks > 0 {
+                    format!(", the host chose {picks}")
+                } else {
+                    String::new()
+                }
             );
         }
         if !ok && kept == 0 {
@@ -1184,7 +1208,7 @@ mod tests {
             hist: thist,
             sc: tsc,
             cand: tcand,
-            cap: CCAP as u32,
+            cap: f.ccap,
         };
         let mut seed = 5u64;
         let mut checked = (0usize, 0usize);

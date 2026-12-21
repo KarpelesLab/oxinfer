@@ -601,7 +601,11 @@ __device__ __forceinline__ u32 ordk(float v) {
 }
 __device__ __forceinline__ u64 rkey(float v, u32 i) { return ((u64)ordk(v) << 32) | (u64)(0xffffffffu - i); }
 
+// (`cuda_chain.rs` defines it before the source: 8192, 4096 or 2048, as the device's shared
+// memory per block allows `samp_cut`'s 12 bytes a candidate.)
+#ifndef CCAP
 #define CCAP 2048
+#endif
 // A cut draw (`cut_candidates`, then `draw_prefix`) of the penalized logits `x` (`n`), with
 // `kk` (top-k: `n` for none), `top_p` and `min_p`, in five steps over the scalars `sc` ([0] tau,
 // [1] the weights' total as a float, [2] the threshold's 16-bit key, [3] the tokens taken, [4]
@@ -710,9 +714,14 @@ extern "C" __global__ void samp_compact(const float* x, const float* w, u32 n, u
 extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 n, const u32* amax, float inv_t, u32 kk, float top_p,
                                                             float min_p, const u32* sc, const u64* cand, const float* uslot,
                                                             u32* tok, u32* flag, float* stash, u64* seen, float pen, u32 cap) {
-    __shared__ u64 keys[CCAP];
-    __shared__ float pw[CCAP];
-    __shared__ float ww[CCAP];
+    // Dynamic shared memory, 12 CCAP bytes: the keys, then the prefix sums. Once ranked, the
+    // first `cnt` keys give way to their token ids (the first 4 CCAP bytes) and weights (the
+    // next 4 CCAP).
+    extern __shared__ __align__(16) unsigned char samp_sm[];
+    u64* keys = (u64*)samp_sm;
+    u32* ids = (u32*)samp_sm;
+    float* ww = (float*)(samp_sm + 4 * CCAP);
+    float* pw = (float*)(samp_sm + 8 * CCAP);
     __shared__ u32 s_over;
     u32 tid = threadIdx.x;
     if (cap > CCAP) cap = CCAP;
@@ -761,10 +770,23 @@ extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 
                 __syncthreads();
             }
         }
-        for (u32 j = tid; j < cnt; j += blockDim.x) {
-            u32 i = 0xffffffffu - (u32)keys[j];
-            float l = x[i];
-            ww[j] = (l > NEG_INF && mx > NEG_INF) ? fexp(__fmul_rn(__fsub_rn(l, mx), inv_t)) : 0.f;
+        // (Each thread's ids read before any is written over: CCAP / 1024 of them at most.)
+        u32 mine[CCAP / 1024];
+#pragma unroll
+        for (u32 r = 0; r < CCAP / 1024; r++) {
+            u32 j = tid + r * blockDim.x;
+            mine[r] = j < cnt ? 0xffffffffu - (u32)keys[j] : 0u;
+        }
+        __syncthreads();
+#pragma unroll
+        for (u32 r = 0; r < CCAP / 1024; r++) {
+            u32 j = tid + r * blockDim.x;
+            if (j < cnt) {
+                u32 i = mine[r];
+                float l = x[i];
+                ids[j] = i;
+                ww[j] = (l > NEG_INF && mx > NEG_INF) ? fexp(__fmul_rn(__fsub_rn(l, mx), inv_t)) : 0.f;
+            }
         }
         __syncthreads();
         if (tid == 0) {
@@ -807,7 +829,7 @@ extern "C" __global__ void __launch_bounds__(1024) samp_cut(const float* x, u32 
                         break;
                     }
                 }
-                u32 t = 0xffffffffu - (u32)keys[pos];
+                u32 t = ids[pos];
                 *tok = t;
                 *flag = 0;
                 if (pen != 1.0f) atomicOr(&seen[t / 64], 1ull << (t % 64));
