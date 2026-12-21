@@ -2208,7 +2208,7 @@ mod template_dump {
             "qwen35" | "qwen38" | "qwen36moe" | "qwen3" | "qwen3pocket" | "qwen4" | "qwen38next" => chat::QwenChat::for_model(&d),
             "qwen25vl" | "qwen25" => Box::leak(Box::new(chat::Qwen2Chat::for_model(&d))),
             "lfm3" => &chat::Lfm3Chat,
-            "llama3" => &chat::Llama3Chat,
+            "llama3" | "llama32_3b" | "llama31" | "llama33" => &chat::Llama3Chat,
             "granite" => &chat::GraniteChat,
             "mistral_large4" => &chat::MistralChat,
             "deepseek41" => &chat::DeepSeek41Chat,
@@ -2364,6 +2364,30 @@ mod template_match {
             let p = prompt(fmt, true, &weather(), &m[..3]).unwrap();
             assert!(p.ends_with(&format!("{response}<|channel>thought\n")), "{p}");
         }
+    }
+
+    /// Llama 3.1 / 3.2 / 3.3: the tools at the start of the first user message, a call as bare
+    /// JSON, its result an `ipython` turn of a JSON string, as their template writes them
+    /// (`tools/chat_template_diff.py`: the same for every case but two calls in one reply, which
+    /// the template refuses). Before: the tools were left out and a call was refused.
+    #[test]
+    fn llama3_tools_as_the_template() {
+        let want = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nEnvironment: ipython\nCutting Knowledge Date: December 2023\nToday Date: 01 Jan 2026\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nGiven the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n{\n    \"type\": \"function\",\n    \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the current weather in a city.\",\n        \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n                \"city\": {\n                    \"type\": \"string\"\n                }\n            },\n            \"required\": [\n                \"city\"\n            ]\n        }\n    }\n}\n\nQ<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}<|eot_id|><|start_header_id|>ipython<|end_header_id|>\n\n\"Sunny\"<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nU<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+        assert_eq!(prompt(&chat::Llama3Chat, false, &weather(), &results_then_user()).unwrap(), want);
+        // The reply's text before its call is left out, as the template does; the generation
+        // prompt after the results is the template's.
+        let mut m = results_then_user();
+        m[1].content = "Let me check.".into();
+        m.pop();
+        let p = prompt(&chat::Llama3Chat, false, &weather(), &m).unwrap();
+        let cut = want.find("<|start_header_id|>user<|end_header_id|>\n\nU").unwrap();
+        assert_eq!(p, format!("{}<|start_header_id|>assistant<|end_header_id|>\n\n", &want[..cut]));
+        // Without tools: no `Environment: ipython`, the user message alone.
+        let p = prompt(&chat::Llama3Chat, false, &[], &[Message::user(" Q\n")]).unwrap();
+        assert_eq!(
+            p,
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 01 Jan 2026\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nQ<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
     }
 
     /// A call with its reasoning (sent back by the client), its result.

@@ -319,6 +319,10 @@ pub trait ChatFormat {
     fn end_of_model_turn(&self) -> String;
     /// The special token that closes a model turn (generation stops on it).
     fn end_of_turn_token(&self) -> &'static str;
+    /// Other special tokens a reply stops on ([`with_turn_end`]): Llama 3's `<|eom_id|>`.
+    fn other_turn_ends(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Tokens that open / close a thinking block in generated text ("" if none), and whether
     /// generation starts inside one when thinking is enabled.
     fn think_tokens(&self) -> (&'static str, &'static str);
@@ -344,6 +348,12 @@ pub trait ChatFormat {
     fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String;
     /// The text (a special token for Gemma) that opens a tool call in generated output.
     fn tool_call_marker(&self) -> &'static str;
+    /// Whether tool calls are also bare JSON objects in the reply's text, which only their shape
+    /// tells from text (Llama 3: `{"name": ..., "parameters": ...}`): the text stream looks for
+    /// them when tools are declared ([`crate::generate::TextStream::with_tools`]).
+    fn json_calls(&self) -> bool {
+        false
+    }
     /// Tool calls in a reply decoded with its special tokens.
     fn parse_tool_calls(&self, raw: &str) -> Vec<ToolCall>;
     /// [`ChatFormat::parse_tool_calls`] knowing the declared tools: formats that write string
@@ -1197,8 +1207,13 @@ impl ChatFormat for Lfm3Chat {
     }
 }
 
-/// Llama 3.x instruct: header-delimited turns; the template always opens with a system turn
-/// carrying the knowledge cutoff and today's date ("25 Oct 2026", as `strftime_now("%d %b %Y")`).
+/// Llama 3.x instruct (the `chat_template` of Llama 3.1 / 3.2 / 3.3's `tokenizer_config.json`):
+/// header-delimited turns; the template always opens with a system turn carrying the knowledge
+/// cutoff and today's date ("25 Oct 2026", as `strftime_now("%d %b %Y")`; 3.1's and 3.3's
+/// templates take it as `date_string`). With tools the system turn starts with `Environment:
+/// ipython`, the tools go at the start of the first user message ([`crate::tools::llama`]), a
+/// call is a bare JSON object (`{"name": ..., "parameters": ...}`, or after `<|python_tag|>`)
+/// and each result an `ipython` turn.
 pub struct Llama3Chat;
 impl Llama3Chat {
     /// Whether the model's chat template is this format: always for safetensors folders (the
@@ -1222,14 +1237,20 @@ impl Llama3Chat {
         let m: usize = t[5..7].parse().unwrap_or(1);
         format!("{} {} {}", &t[8..10], MONTHS[m.clamp(1, 12) - 1], &t[..4])
     }
-}
-impl ChatFormat for Llama3Chat {
-    fn conversation_start(&self, system: Option<&str>, _think: bool) -> String {
+
+    /// The system turn; `tools`: tools are declared.
+    fn system_turn(system: Option<&str>, tools: bool) -> String {
         format!(
-            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: {}\n\n{}<|eot_id|>",
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{}Cutting Knowledge Date: December 2023\nToday Date: {}\n\n{}<|eot_id|>",
+            if tools { "Environment: ipython\n" } else { "" },
             Self::today(),
             system.map(str::trim).unwrap_or("")
         )
+    }
+}
+impl ChatFormat for Llama3Chat {
+    fn conversation_start(&self, system: Option<&str>, _think: bool) -> String {
+        Self::system_turn(system, false)
     }
     fn user_turn(&self, content: &str, _think: bool) -> String {
         format!(
@@ -1237,11 +1258,29 @@ impl ChatFormat for Llama3Chat {
             content.trim()
         )
     }
+    fn first_turn(&self, system: Option<&str>, think: bool, tools: &[ToolSpec], content: &str) -> String {
+        // The tools open the first user message (`tools_in_user_message`).
+        let mut s = self.conversation_start_tools(system, think, tools);
+        if tools.is_empty() {
+            s.push_str(&self.user_turn(content, think));
+        } else {
+            s.push_str(&format!(
+                "<|start_header_id|>user<|end_header_id|>\n\n{}{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+                crate::tools::llama::tools_block(tools),
+                content.trim()
+            ));
+        }
+        s
+    }
     fn end_of_model_turn(&self) -> String {
         "<|eot_id|>".to_string()
     }
     fn end_of_turn_token(&self) -> &'static str {
         "<|eot_id|>"
+    }
+    fn other_turn_ends(&self) -> &'static [&'static str] {
+        // (A call after `<|python_tag|>` ends with it: "end of message", the tool runs.)
+        &["<|eom_id|>"]
     }
     fn think_tokens(&self) -> (&'static str, &'static str) {
         ("", "")
@@ -1249,17 +1288,45 @@ impl ChatFormat for Llama3Chat {
     fn starts_in_thinking(&self, _think: bool) -> bool {
         false
     }
-    fn conversation_start_tools(&self, system: Option<&str>, think: bool, _tools: &[ToolSpec]) -> String {
-        self.conversation_start(system, think)
+    fn conversation_start_tools(&self, system: Option<&str>, _think: bool, tools: &[ToolSpec]) -> String {
+        Self::system_turn(system, !tools.is_empty())
     }
     fn tool_call_marker(&self) -> &'static str {
-        ""
+        crate::tools::llama::PYTHON_TAG
     }
-    fn parse_tool_calls(&self, _raw: &str) -> Vec<ToolCall> {
-        Vec::new()
+    fn json_calls(&self) -> bool {
+        true
     }
-    fn tool_results(&self, _results: &[ToolResult], _think: bool) -> String {
-        String::new()
+    fn parse_tool_calls(&self, raw: &str) -> Vec<ToolCall> {
+        crate::tools::llama::parse_calls(raw)
+    }
+    fn parse_tool_calls_for(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        crate::tools::llama::parse_calls_for(raw, tools)
+    }
+    fn tool_syntax(&self) -> Option<crate::constrain::ToolSyntax> {
+        Some(crate::constrain::ToolSyntax::LlamaJson)
+    }
+    fn tool_results(&self, results: &[ToolResult], _think: bool) -> String {
+        // The reply ended on its stop token (sampled, not fed): the template ends a call with
+        // `<|eot_id|>` (`<|eom_id|>` only with its built-in tools), then each result's turn.
+        let mut s = String::from("<|eot_id|>");
+        for r in results {
+            s.push_str("<|start_header_id|>ipython<|end_header_id|>\n\n");
+            s.push_str(&crate::tools::llama::response(r));
+            s.push_str("<|eot_id|>");
+        }
+        s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        s
+    }
+    fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
+        // The template writes a reply with calls as its calls only (one; several apart by
+        // `; `, as the model writes them). (It trims a reply's text, which is kept as the model
+        // wrote it here: the conversation's cache stays a prefix of the next prompt.)
+        if calls.is_empty() {
+            content.to_string()
+        } else {
+            calls.iter().map(crate::tools::llama::call).collect::<Vec<_>>().join("; ")
+        }
     }
 }
 
@@ -3761,12 +3828,15 @@ impl ChatFormat for MiniCpmChat {
     }
 }
 
-/// `eos` plus the chat format's end-of-turn token, looked up in the tokenizer.
+/// `eos` plus the chat format's end-of-turn token (and its other turn ends), looked up in the
+/// tokenizer.
 pub fn with_turn_end(fmt: &dyn ChatFormat, tok: &crate::tokenizer::Tokenizer, mut eos: Vec<u32>) -> Vec<u32> {
-    if let Some(id) = tok.token_to_id(fmt.end_of_turn_token())
-        && !eos.contains(&id)
-    {
-        eos.push(id);
+    for t in std::iter::once(fmt.end_of_turn_token()).chain(fmt.other_turn_ends().iter().copied()) {
+        if let Some(id) = tok.token_to_id(t)
+            && !eos.contains(&id)
+        {
+            eos.push(id);
+        }
     }
     eos
 }
@@ -4558,6 +4628,73 @@ mod tests {
             for content in ["Sunny.\n\n", "a\n\n<b", "1 <", "ok"] {
                 let ids = tok.encode(content, false).unwrap().get_ids().to_vec();
                 assert_eq!(stream(f, &ids, false), (content.to_string(), String::new(), false));
+            }
+        }
+    }
+
+    /// Llama 3's calls are JSON in the text: streamed a byte a token (every split), the text
+    /// shown is never more than the reply's text without its calls (what may start one is held
+    /// until the next bytes tell), at the end it is that text, and the calls read from the
+    /// reply are the parser's. Without declared tools, or of a name that is not declared, or
+    /// cut short, JSON is text.
+    #[test]
+    fn llama3_calls_stream_at_every_byte() {
+        let json = crate::inkling::tiny::byte_tokenizer(&["<|python_tag|>", "<|eot_id|>", "<|eom_id|>"], 256);
+        let tok = crate::tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+        let tools = [
+            ToolSpec::new("get_weather", "", serde_json::json!({"type": "object"})),
+            ToolSpec::new("get_time", "", serde_json::json!({"type": "object"})),
+        ];
+        let f = &Llama3Chat;
+        let w = r#"{"name": "get_weather", "parameters": {"city": "Paris"}}"#;
+        let t = r#"{"name": "get_time", "arguments": {"city": "Tōkyō"}}"#;
+        // (The reply; its text; its calls' names.)
+        let cases: Vec<(String, &str, Vec<&str>)> = vec![
+            (w.into(), "", vec!["get_weather"]),
+            (format!("Let me check.\n\n{w}"), "Let me check.", vec!["get_weather"]),
+            (format!("Sure: {w}; {t}"), "Sure:", vec!["get_weather", "get_time"]),
+            (format!("{w}\n{t}"), "", vec!["get_weather", "get_time"]),
+            (format!("<|python_tag|>{w}"), "", vec!["get_weather"]),
+            (format!("Hm. <|python_tag|>{t}"), "Hm. ", vec!["get_time"]),
+            (r#"{"name": "Ada", "age": 3}"#.into(), r#"{"name": "Ada", "age": 3}"#, vec![]),
+            (format!(r#"{{"name": "Ada"}} é {w}"#), r#"{"name": "Ada"} é"#, vec!["get_weather"]),
+            ("Use {braces} { \"na".into(), "Use {braces} { \"na", vec![]),
+            (
+                r#"{"name": "get_weather", "parameters": {"#.into(),
+                r#"{"name": "get_weather", "parameters": {"#,
+                vec![],
+            ),
+            ("Thé answer\n\n".into(), "Thé answer\n\n", vec![]),
+        ];
+        for declared in [true, false] {
+            for (reply, text, names) in &cases {
+                let ids = tok.encode(reply.as_str(), false).unwrap().get_ids().to_vec();
+                let tools: &[ToolSpec] = if declared { &tools } else { &[] };
+                let mut ts = crate::generate::TextStream::new(f, false, &tok).with_tools(tools);
+                let (want, names): (&str, &[&str]) = match declared || reply.contains("<|python_tag|>") {
+                    true => (text, names),
+                    // (Without tools JSON is text; `<|python_tag|>` opens calls still.)
+                    false => (reply, &[]),
+                };
+                let mut shown = String::new();
+                for n in 1..=ids.len() {
+                    ts.on_token(ids[n - 1]);
+                    shown.push_str(&ts.delta(&tok, &ids[..n], false));
+                    assert!(want.starts_with(&shown), "{reply:?}, {n} tokens: {shown:?}");
+                }
+                shown.push_str(&ts.delta(&tok, &ids, true));
+                assert_eq!(shown, want, "{reply:?}");
+                assert_eq!(ts.called(), !names.is_empty(), "{reply:?}");
+                if !declared && names.is_empty() {
+                    // (No tools: the engine reads no calls.)
+                    continue;
+                }
+                let calls = crate::generate::TextStream::new(f, false, &tok)
+                    .with_tools(tools)
+                    .tool_calls(f, &tok, &ids, tools)
+                    .unwrap();
+                let got: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(got, names, "{reply:?}");
             }
         }
     }

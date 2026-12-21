@@ -5439,3 +5439,86 @@ fn a_conversation_keeps_its_date_past_midnight() {
     }
     std::fs::remove_dir_all(&base).ok();
 }
+
+/// Llama 3's tool calls, which are bare JSON in its replies, on both chat endpoints with a tiny
+/// random Llama model (whose replies are calls only when forced): `tool_choice` required or
+/// naming the tool gives a call of the declared schema, the same streamed (no text of the call
+/// shown) and not; `none` declares no tools; the call and its result sent back render (the
+/// template's `ipython` turn) and the model answers.
+#[test]
+fn llama3_tool_calls() {
+    let dir = oxinfer::testdir::path("server-llama3-tools");
+    oxinfer::qwen::tiny::write_dense(&dir, true).unwrap();
+    let s = serve(&format!("model=llama={},device=cpu", dir.display()));
+    let params = json!({"type": "object", "properties": {"city": {"type": "string", "enum": ["Paris", "Lisbon"]}}, "required": ["city"], "additionalProperties": false});
+    let tools = json!([
+        {"type": "function", "function": {"name": "get_weather", "description": "Weather of a city.", "parameters": params}},
+        {"type": "function", "function": {"name": "get_time", "description": "Time in a city.", "parameters": params}},
+    ]);
+    let user = json!({"role": "user", "content": "Weather in Paris?"});
+    let named = json!({"type": "function", "function": {"name": "get_time"}});
+    for (choice, want) in [(json!("required"), None), (named, Some("get_time"))] {
+        for seed in [0u64, 3] {
+            let mut req = json!({"model": "llama", "messages": [user], "tools": tools, "tool_choice": choice,
+                "temperature": 1, "seed": seed, "max_tokens": 200});
+            let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+            assert_eq!(st, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let c = &v["choices"][0];
+            assert_eq!(c["finish_reason"], "tool_calls", "{body}");
+            assert!(c["message"]["content"].as_str().unwrap_or_default().is_empty(), "{body}");
+            let calls = c["message"]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1, "{body}");
+            let f = &calls[0]["function"];
+            let name = f["name"].as_str().unwrap();
+            assert!(
+                want.is_none_or(|w| w == name) && ["get_weather", "get_time"].contains(&name),
+                "{body}"
+            );
+            let args: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+            assert!(args["city"] == "Paris" || args["city"] == "Lisbon", "{body}");
+            // Streamed: no text, the same call.
+            req["stream"] = json!(true);
+            let (st, out) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+            assert_eq!(st, 200, "{out}");
+            let events = sse_events(&out);
+            let text: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+            assert!(text.is_empty(), "{out}");
+            let streamed: Vec<&Value> = events
+                .iter()
+                .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            let sname: String = streamed.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+            let sargs: String = streamed.iter().filter_map(|t| t["function"]["arguments"].as_str()).collect();
+            assert_eq!(sname, name, "{out}");
+            assert_eq!(serde_json::from_str::<Value>(&sargs).unwrap(), args, "{out}");
+            assert!(out.contains("\"finish_reason\":\"tool_calls\""), "{out}");
+
+            // The call and its result back: the model answers after the `ipython` turn.
+            let back = json!({"model": "llama", "tools": tools, "temperature": 0, "max_tokens": 4,
+                "messages": [user, c["message"].clone(), {"role": "tool", "tool_call_id": calls[0]["id"], "content": "Sunny"}]});
+            let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &back.to_string());
+            assert_eq!(st, 200, "{body}");
+        }
+    }
+    // Anthropic's `any`: a tool_use block.
+    let anthropic = json!([{"name": "get_weather", "description": "Weather of a city.", "input_schema": params}]);
+    let req = json!({"model": "llama", "max_tokens": 200, "temperature": 0, "tools": anthropic, "tool_choice": {"type": "any"},
+        "messages": [user]});
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["stop_reason"], "tool_use", "{body}");
+    let blocks = v["content"].as_array().unwrap();
+    assert!(blocks.iter().all(|b| b["type"] == "tool_use"), "{body}");
+    assert_eq!(blocks[0]["name"], "get_weather", "{body}");
+    // `none`: no tools, so no call.
+    let req = json!({"model": "llama", "messages": [user], "tools": tools, "tool_choice": "none", "temperature": 0, "max_tokens": 8});
+    let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["choices"][0]["message"]["tool_calls"].is_null(), "{body}");
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

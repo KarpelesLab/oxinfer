@@ -39,7 +39,11 @@ REPOS = {
     "qwen25vl": ("Qwen/Qwen2.5-VL-3B-Instruct", ""),
     "qwen25": ("MiniMaxAI/SynLogic-7B", ""),
     "lfm3": ("LiquidAI/LFM3-1.7B", ""),
+    # (Meta's repositories are gated: their copies, the same files.)
     "llama3": ("unsloth/Llama-3.2-1B-Instruct", ""),
+    "llama32_3b": ("unsloth/Llama-3.2-3B-Instruct", ""),
+    "llama31": ("unsloth/Llama-3.1-8B-Instruct", ""),
+    "llama33": ("unsloth/Llama-3.3-70B-Instruct", ""),
     "granite": ("ibm-granite/granite-4.2-8b", ""),
     "mistral_large4": ("mistralai/Mistral-Large-4-1T-A52B", ""),
     "deepseek41": ("deepseek-ai/DeepSeek-V4.1-Flash", ""),
@@ -78,9 +82,11 @@ THINK_KWARGS = {
 CONTENT_LISTS = {"minimax01", "minimax_m1"}
 
 # Formats without tool calling in oxinfer (a conversation with calls is refused).
-NO_TOOLS = {"gemma3", "qwen25vl", "llama3"}
+NO_TOOLS = {"gemma3", "qwen25vl"}
+# Llama 3's templates: the date is `date_string` (3.1's and 3.3's have no `strftime_now`).
+LLAMA3 = {"llama3", "llama32_3b", "llama31", "llama33"}
 # Text-only formats: the image case is not compared.
-NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
+NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "llama32_3b", "llama31", "llama33", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
              "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
              "longcat", "longcat_lite", "deepseek41",
              # Inkling-2's images are messages of their own, which its format makes of the real
@@ -315,6 +321,8 @@ def render_hf(env, name, d, case):
         return None
     kwargs = dict(special_tokens(d))
     kwargs.update(THINK_KWARGS.get(name, lambda t: {"enable_thinking": t})(case["think"]))
+    if name in LLAMA3:
+        kwargs["date_string"] = datetime(2026, 1, 1).strftime("%d %b %Y")
     tools = [{"type": "function", "function": t} for t in case["tools"]] or None
     try:
         text = env.from_string(src).render(messages=hf_messages(case, name in CONTENT_LISTS), tools=tools, add_generation_prompt=True, **kwargs)

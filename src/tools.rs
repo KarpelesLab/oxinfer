@@ -1261,6 +1261,240 @@ pub mod qwen {
     }
 }
 
+// ---- Llama 3.x ----------------------------------------------------------------------------------
+
+/// Llama 3.1 / 3.2 / 3.3 (the `chat_template` of their `tokenizer_config.json`): the tools as JSON
+/// (`{"type": "function", "function": {...}}`, indented by 4) after instructions at the start of
+/// the first user message (`tools_in_user_message`, true by default); a call is a bare JSON
+/// object, `{"name": NAME, "parameters": {...}}`; a result is an `ipython` turn of its content as
+/// a JSON string. The model may open its calls with `<|python_tag|>` (then also a built-in tool's
+/// `brave_search.call(query="...")`), write `"arguments"` for `"parameters"`, or write several
+/// calls apart by `;` or line breaks.
+pub mod llama {
+    use super::*;
+
+    /// The special token a call may open with (Llama 3.1's built-in tools and code).
+    pub const PYTHON_TAG: &str = "<|python_tag|>";
+
+    /// JSON as Python's `json.dumps(v, indent=4, ensure_ascii=False)` writes it (the template's
+    /// `tojson(indent=4)`).
+    pub fn json_indented(v: &Value) -> String {
+        let mut out = Vec::new();
+        let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
+        // (A `Value` always serializes, to UTF-8.)
+        let _ = v.serialize(&mut ser);
+        String::from_utf8(out).unwrap_or_default()
+    }
+
+    /// What the template puts before the first user message's text when tools are declared.
+    pub fn tools_block(tools: &[ToolSpec]) -> String {
+        let mut s = String::from(
+            "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n",
+        );
+        for t in tools {
+            let v = json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } });
+            s.push_str(&json_indented(&v));
+            s.push_str("\n\n");
+        }
+        s
+    }
+
+    /// A call as the template writes a past one: `{"name": "NAME", "parameters": {...}}`.
+    pub fn call(c: &ToolCall) -> String {
+        format!(
+            "{{\"name\": \"{}\", \"parameters\": {}}}",
+            c.name,
+            qwen::py_json(&Value::Object(c.arguments.clone()))
+        )
+    }
+
+    /// A result as the template writes it: its content as a JSON string (a string is iterable
+    /// to Jinja, so `tojson` takes it).
+    pub fn response(r: &ToolResult) -> String {
+        Value::String(r.content.clone()).to_string()
+    }
+
+    /// Where a reply's text holds the start of its calls ([`call_start`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CallStart {
+        /// A call starts at this byte: `{"name": "NAME"` with a name that is declared.
+        At(usize),
+        /// What starts at this byte may start a call (the text ends before it can tell).
+        Maybe(usize),
+    }
+
+    /// The first JSON object of `text` that opens as a call, `{"name": "NAME"`, of one of
+    /// `names` (any name when None), or the one the text ends in before it can tell. Its start
+    /// may be anywhere: after text on the same line too.
+    pub fn call_start(text: &str, names: Option<&[String]>) -> Option<CallStart> {
+        for (i, _) in text.match_indices('{') {
+            match head(&text[i..], names) {
+                Some(true) => return Some(CallStart::At(i)),
+                None => return Some(CallStart::Maybe(i)),
+                Some(false) => {}
+            }
+        }
+        None
+    }
+
+    /// Whether `s` (from a `{`) opens a call: Some(true) or Some(false), None while it cannot tell.
+    fn head(s: &str, names: Option<&[String]>) -> Option<bool> {
+        let b = s.as_bytes();
+        let mut i = 1;
+        let ws = |i: &mut usize| {
+            while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\t' | b'\r') {
+                *i += 1;
+            }
+        };
+        ws(&mut i);
+        for &c in b"\"name\"" {
+            if i == b.len() {
+                return None;
+            }
+            if b[i] != c {
+                return Some(false);
+            }
+            i += 1;
+        }
+        for &c in b":\"" {
+            ws(&mut i);
+            if i == b.len() {
+                return None;
+            }
+            if b[i] != c {
+                return Some(false);
+            }
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && b[i] != b'"' {
+            if b[i] == b'\\' {
+                return Some(false);
+            }
+            i += 1;
+        }
+        let name = &s[start..i];
+        let declared = |f: &dyn Fn(&String) -> bool| names.is_none_or(|n| n.iter().any(f));
+        if i == b.len() {
+            return if declared(&|t| t.starts_with(name)) { None } else { Some(false) };
+        }
+        Some(!name.is_empty() && declared(&|t| t == name))
+    }
+
+    /// The calls of a reply (decoded with its special tokens): from `<|python_tag|>`, or from
+    /// the first JSON object that opens as a call ([`call_start`]), whichever comes first. Any
+    /// tool name is taken.
+    pub fn parse_calls(raw: &str) -> Vec<ToolCall> {
+        parse_with(raw, None)
+    }
+
+    /// [`parse_calls`] where a call outside `<|python_tag|>` must start with a declared tool's
+    /// name (a JSON answer such as `{"name": "Ada"}` is text). No tools: any name.
+    pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        parse_with(raw, (!names.is_empty()).then_some(&names[..]))
+    }
+
+    fn parse_with(raw: &str, names: Option<&[String]>) -> Vec<ToolCall> {
+        let tag = raw.find(PYTHON_TAG);
+        let json = match call_start(raw, names) {
+            Some(CallStart::At(i)) => Some(i),
+            _ => None,
+        };
+        match (tag, json) {
+            (Some(t), j) if j.is_none_or(|j| t < j) => calls_from(&raw[t + PYTHON_TAG.len()..], true),
+            (_, Some(j)) => calls_from(&raw[j..], false),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The calls `s` starts with, one after the other (apart by `;`, white space or another
+    /// `<|python_tag|>`); with `tagged` (after `<|python_tag|>`) also built-in tools' calls.
+    pub fn calls_from(mut s: &str, tagged: bool) -> Vec<ToolCall> {
+        let mut calls = Vec::new();
+        loop {
+            s = s.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+            if let Some(rest) = s.strip_prefix(PYTHON_TAG) {
+                s = rest;
+                continue;
+            }
+            if s.starts_with('{') {
+                let mut values = serde_json::Deserializer::from_str(s).into_iter::<Value>();
+                let Some(Ok(Value::Object(o))) = values.next() else { break };
+                s = &s[values.byte_offset()..];
+                let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
+                let arguments = match o.get("parameters").or_else(|| o.get("arguments")) {
+                    Some(Value::Object(a)) => a.clone(),
+                    // (Arguments written as a JSON string.)
+                    Some(Value::String(a)) => serde_json::from_str(a).unwrap_or_default(),
+                    _ => Map::new(),
+                };
+                if !name.is_empty() {
+                    calls.push(ToolCall::new(name, arguments));
+                }
+            } else if let Some((call, rest)) = tagged.then(|| builtin(s)).flatten() {
+                calls.push(call);
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        calls
+    }
+
+    /// A built-in tool's call, `NAME.call(KEY="VALUE", ...)` (Llama 3.1's `brave_search`,
+    /// `wolfram_alpha`), and the text after it.
+    fn builtin(s: &str) -> Option<(ToolCall, &str)> {
+        let ident = |s: &str| {
+            let n = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(s.len());
+            (n > 0 && !s.as_bytes()[0].is_ascii_digit()).then_some(n)
+        };
+        let n = ident(s)?;
+        let name = &s[..n];
+        let mut rest = s[n..].strip_prefix(".call(")?;
+        let mut arguments = Map::new();
+        loop {
+            rest = rest.trim_start_matches([' ', ',', '\n']);
+            if let Some(r) = rest.strip_prefix(')') {
+                return Some((ToolCall::new(name, arguments), r));
+            }
+            let k = ident(rest)?;
+            let key = rest[..k].to_string();
+            rest = rest[k..].trim_start().strip_prefix('=')?.trim_start();
+            let value;
+            if let Some(q) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                // A quoted string, up to the same quote not escaped.
+                let body = &rest[1..];
+                let mut end = None;
+                let mut escaped = false;
+                for (i, c) in body.char_indices() {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == q {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                let end = end?;
+                let text = &body[..end];
+                value = serde_json::from_str::<Value>(&format!("\"{text}\""))
+                    .ok()
+                    .filter(Value::is_string)
+                    .unwrap_or_else(|| Value::String(text.to_string()));
+                rest = &body[end + 1..];
+            } else {
+                let end = rest.find([',', ')']).unwrap_or(rest.len());
+                let text = rest[..end].trim();
+                value = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
+                rest = &rest[end..];
+            }
+            arguments.insert(key, value);
+        }
+    }
+}
+
 // ---- MiniCPM5 -----------------------------------------------------------------------------------
 
 /// MiniCPM5: JSON signatures inside `<tools>` in the system turn; calls as
@@ -2191,6 +2425,73 @@ pub mod calc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Llama 3's calls: bare JSON (`parameters` or `arguments`, also as a JSON string), several
+    /// apart by `;` or line breaks, after text on their line or before, after `<|python_tag|>`
+    /// (built-in tools' `NAME.call(...)` too); a JSON object of an undeclared name is text, and
+    /// a call's start inside text that goes on after it (`{"name": "x"}` in prose) is a call.
+    #[test]
+    fn llama_calls() {
+        let args = |v: Value| v.as_object().unwrap().clone();
+        let weather = ToolCall::new("get_weather", args(json!({"city": "Paris"})));
+        let time = ToolCall::new("get_time", args(json!({"city": "Tokyo", "utc": true})));
+        let tools = [
+            ToolSpec::new("get_weather", "", json!({"type": "object"})),
+            ToolSpec::new("get_time", "", json!({"type": "object"})),
+        ];
+        let w = r#"{"name": "get_weather", "parameters": {"city": "Paris"}}"#;
+        let t = r#"{"name":"get_time","arguments":{"city":"Tokyo","utc":true}}"#;
+        let cases: Vec<(String, Vec<ToolCall>)> = vec![
+            (w.to_string(), vec![weather.clone()]),
+            (format!("Let me check.\n\n{w}"), vec![weather.clone()]),
+            (format!("Sure: {w}; {t}"), vec![weather.clone(), time.clone()]),
+            (format!("{w}\n{t}\n"), vec![weather.clone(), time.clone()]),
+            (format!("<|python_tag|>{w}"), vec![weather.clone()]),
+            (format!("<|python_tag|>{w};<|python_tag|>{t}"), vec![weather.clone(), time.clone()]),
+            (
+                r#"{"name": "get_weather", "parameters": "{\"city\": \"Paris\"}"}"#.to_string(),
+                vec![weather.clone()],
+            ),
+            (
+                "{ \"name\" :\n \"get_weather\", \"parameters\": {\"city\": \"Paris\"}} and more".to_string(),
+                vec![weather.clone()],
+            ),
+            (
+                "<|python_tag|>brave_search.call(query=\"weather in \\\"Paris\\\"\", n=3)".to_string(),
+                vec![ToolCall::new(
+                    "brave_search",
+                    args(json!({"query": "weather in \"Paris\"", "n": 3})),
+                )],
+            ),
+            (r#"{"name": "Ada", "age": 3}"#.to_string(), vec![]),
+            (format!(r#"{{"name": "Ada"}} then {w}"#), vec![weather.clone()]),
+            (r#"Use {braces} and {"name": "get_weather""#.to_string(), vec![]),
+            ("No call.".to_string(), vec![]),
+        ];
+        for (raw, want) in &cases {
+            assert_eq!(&llama::parse_calls_for(raw, &tools), want, "{raw}");
+        }
+        // Without declared tools any name is a call.
+        assert_eq!(
+            llama::parse_calls(r#"{"name": "Ada", "age": 3}"#),
+            vec![ToolCall::new("Ada", Map::new())]
+        );
+        // What the template writes for a past call parses back to it.
+        for c in [&weather, &time] {
+            assert_eq!(llama::parse_calls_for(&llama::call(c), &tools), vec![c.clone()]);
+        }
+        use llama::CallStart::*;
+        let names = ["get_weather".to_string()];
+        let at = |s: &str| llama::call_start(s, Some(&names));
+        assert_eq!(at("a {"), Some(Maybe(2)));
+        assert_eq!(at("a { \"na"), Some(Maybe(2)));
+        assert_eq!(at("{\"name\": \"get_w"), Some(Maybe(0)));
+        assert_eq!(at("{\"name\": \"get_x"), None);
+        assert_eq!(at("{\"age\": 1} {\"name\": \"get_weather\""), Some(At(11)));
+        assert_eq!(at("{}"), None);
+        // A result is its content as a JSON string.
+        assert_eq!(llama::response(&ToolResult::new("t", "a \"b\"\n")), r#""a \"b\"\n""#);
+    }
 
     /// The default system prompt has the local date, weekday and zone, and no time of day: the
     /// same text a second later, another one the next day.

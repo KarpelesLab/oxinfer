@@ -6027,7 +6027,7 @@ impl PendingTurn {
         });
         let new_stream = || match &raw {
             Some(context) => TextStream::continuing(*fmt, tok, context),
-            None => TextStream::new(*fmt, think, tok),
+            None => TextStream::new(*fmt, think, tok).with_tools(&config.tools),
         };
         let is_raw = raw.is_some();
         let mut stream = new_stream();
@@ -6565,8 +6565,9 @@ impl PendingTurn {
         let mut logprobs = std::mem::take(&mut *log.lock().unwrap_or_else(|p| p.into_inner()));
         if !logprobs.is_empty() {
             let (mut ts, mut called) = (new_stream(), false);
-            // (Marks in plain text are read in the decoded text, as the stream read them.)
-            let marks = fmt.text_marks().is_some();
+            // (Marks in plain text and calls as JSON are read in the decoded text, as the stream
+            // read them.)
+            let marks = ts.reads_text();
             for (k, (e, &t)) in logprobs.iter_mut().zip(&d.tokens).enumerate() {
                 let delimiter = ts.on_token(t);
                 if marks {

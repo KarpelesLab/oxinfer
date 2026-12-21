@@ -111,6 +111,8 @@ pub enum ToolSyntax {
     Dsml,
     /// DeepSeek V4.1: the same with tag names that start with a space (`<｜DSML｜ calls>`).
     Dsml41,
+    /// Llama 3: `{"name": NAME, "parameters": {...}}`, bare in the reply.
+    LlamaJson,
     /// Muse Glimmer: a message to the tool, ` to=NAME<|message|><atem:function_calls>` with
     /// an `<atem:invoke name="NAME">` of `<atem:parameter name="KEY">VALUE</atem:parameter>`
     /// lines (strings bare, other values as JSON). A reply is messages with a header: a
@@ -540,6 +542,14 @@ impl Builder<'_> {
                 s.extend(self.text(", \"arguments\": "));
                 s.push(Sym::Rule(object(self, &Dialect::Json)?));
                 s.extend(self.text("}\n</tool_call>"));
+                s
+            }
+            ToolSyntax::LlamaJson => {
+                let mut s = self.text("{\"name\": ");
+                s.extend(self.g.lit(Value::String(name.clone()).to_string().as_bytes()));
+                s.extend(self.text(", \"parameters\": "));
+                s.push(Sym::Rule(object(self, &Dialect::Json)?));
+                s.extend(self.text("}"));
                 s
             }
             ToolSyntax::Mistral => {

@@ -388,8 +388,9 @@ fn forced_calls_are_what_each_format_writes_and_parses() {
         name: "now".into(),
         arguments: Map::new(),
     };
-    let formats: [(&dyn ChatFormat, ToolSyntax); 7] = [
+    let formats: [(&dyn ChatFormat, ToolSyntax); 8] = [
         (&chat::QWEN3, ToolSyntax::QwenJson),
+        (&chat::Llama3Chat, ToolSyntax::LlamaJson),
         (&chat::QWEN, ToolSyntax::QwenXml),
         (&chat::GemmaChat, ToolSyntax::Gemma),
         (&chat::MistralChat, ToolSyntax::Mistral),
@@ -495,6 +496,7 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
     }];
     for syntax in [
         ToolSyntax::QwenJson,
+        ToolSyntax::LlamaJson,
         ToolSyntax::QwenXml,
         ToolSyntax::Gemma,
         ToolSyntax::Mistral,
@@ -533,6 +535,7 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
         };
         let fmt: &dyn ChatFormat = match syntax {
             ToolSyntax::QwenJson => &chat::QWEN3,
+            ToolSyntax::LlamaJson => &chat::Llama3Chat,
             ToolSyntax::QwenXml => &chat::QWEN,
             ToolSyntax::Gemma => &chat::GemmaChat,
             ToolSyntax::Mistral => &chat::MistralChat,

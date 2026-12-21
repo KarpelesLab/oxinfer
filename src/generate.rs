@@ -1222,6 +1222,19 @@ pub struct TextStream {
     /// them ([`ChatFormat::tool_call_lead`]), and whether the token came.
     lead: Option<(u32, &'static str, bool)>,
     recips: Option<Recips>,
+    /// The format's calls are also bare JSON objects in the text ([`ChatFormat::json_calls`]).
+    json_fmt: bool,
+    /// Where those are looked for: the tools are declared ([`TextStream::with_tools`]).
+    json: Option<JsonCalls>,
+}
+
+/// The calls of a format whose calls are JSON objects in the text (Llama 3), while a reply is
+/// read: the declared tools' names, how far the text is known to hold no call's start, and
+/// where the calls start once found.
+struct JsonCalls {
+    names: Vec<String>,
+    from: usize,
+    at: Option<usize>,
 }
 
 /// The token ids of a format whose reply is messages addressed to a recipient
@@ -1351,6 +1364,45 @@ pub fn stable_len(text: &str, final_: bool) -> usize {
     }
 }
 
+impl JsonCalls {
+    /// How much of `text` (the reply's text so far, decoded without special tokens) is text:
+    /// up to the calls (the white space before them left out), and before the end of the reply
+    /// (not `final_`) up to what may start one and to white space at the end. At the end, calls
+    /// that do not parse are text. Inside reasoning (`thinking`) nothing is looked for.
+    fn cut(&mut self, text: &str, thinking: bool, final_: bool) -> usize {
+        // (Only the text whose characters are complete is read.)
+        let stable = stable_len(text, false);
+        if thinking {
+            self.from = self.from.max(stable);
+            return text.len();
+        }
+        let from = self.from.min(stable);
+        let mut maybe = None;
+        if self.at.is_none() && text.is_char_boundary(from) && text.is_char_boundary(stable) {
+            match crate::tools::llama::call_start(&text[from..stable], Some(&self.names)) {
+                Some(crate::tools::llama::CallStart::At(i)) => self.at = Some(from + i),
+                Some(crate::tools::llama::CallStart::Maybe(i)) => {
+                    self.from = from + i;
+                    maybe = Some(from + i);
+                }
+                None => self.from = stable,
+            }
+        }
+        if final_
+            && let Some(a) = self.at
+            && crate::tools::llama::calls_from(&text[a..], false).is_empty()
+        {
+            self.at = None;
+        }
+        match (self.at, maybe) {
+            (Some(a), _) => text[..a].trim_end().len(),
+            _ if final_ => text.len(),
+            (None, Some(m)) => text[..m].trim_end().len(),
+            (None, None) => text.trim_end().len(),
+        }
+    }
+}
+
 /// The length of the longest suffix of `text` that starts `mark` without completing it.
 fn partial_suffix(text: &str, mark: &str) -> usize {
     (1..mark.len().min(text.len() + 1))
@@ -1428,7 +1480,32 @@ impl TextStream {
                     markup: false,
                 })
             }),
+            json_fmt: fmt.json_calls(),
+            json: None,
         }
+    }
+
+    /// Declares the turn's tools. A format whose calls are also bare JSON objects in the text,
+    /// which only their shape tells from text ([`ChatFormat::json_calls`]: Llama 3's `{"name":
+    /// NAME, "parameters": {...}}`), has them looked for only then, and only for these names: a
+    /// JSON answer such as `{"name": "Ada"}` is text. From where one starts nothing is shown,
+    /// and what may be its start (a `{`, white space) is held until the next tokens tell; if
+    /// the reply ends without calls that parse there, it is text after all.
+    pub fn with_tools(mut self, tools: &[crate::tools::ToolSpec]) -> Self {
+        if self.json_fmt && !self.no_calls && !tools.is_empty() {
+            self.json = Some(JsonCalls {
+                names: tools.iter().map(|t| t.name.clone()).collect(),
+                from: 0,
+                at: None,
+            });
+        }
+        self
+    }
+
+    /// Whether what the reply is (its reasoning, its calls) is read in its decoded text (marks
+    /// in plain text, calls as JSON), which [`TextStream::delta`] then reads at every token.
+    pub fn reads_text(&self) -> bool {
+        self.marks.is_some() || self.json.is_some()
     }
 
     /// The stream of a raw continuation of `context` (the tokens the model continues, no chat
@@ -1446,7 +1523,7 @@ impl TextStream {
     /// of the continuation too (it was cut there, its tokens counted and not returned).
     pub fn continuing(fmt: &dyn ChatFormat, tok: &Tokenizer, context: &[u32]) -> Self {
         let mut s = Self::new(fmt, false, tok);
-        (s.call, s.lead, s.no_calls) = (None, None, true);
+        (s.call, s.lead, s.no_calls, s.json) = (None, None, true, None);
         if let Some(r) = &mut s.recips {
             let last = context.iter().rposition(|&t| t == r.open || t == r.sep);
             r.start = last.filter(|&i| context[i] == r.open).map(|i| context[i + 1..].to_vec());
@@ -1470,6 +1547,7 @@ impl TextStream {
             || self.marks.as_ref().is_some_and(|m| m.called)
             || self.lead.is_some_and(|l| l.2)
             || self.recips.as_ref().is_some_and(|r| r.called)
+            || self.json.as_ref().is_some_and(|j| j.at.is_some())
     }
 
     /// The token ids that open and close a thinking block (`u32::MAX` if none).
@@ -1643,6 +1721,10 @@ impl TextStream {
                     &full[..full.len() - held]
                 }
                 _ => full,
+            };
+            let text = match &mut self.json {
+                Some(j) => &text[..j.cut(text, self.thinking, final_)],
+                None => text,
             };
             let stable = stable_len(text, final_);
             if stable > self.printed && text.is_char_boundary(stable) {
