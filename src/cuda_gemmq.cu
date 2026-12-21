@@ -428,16 +428,31 @@ __device__ __forceinline__ void gemmq_seg(const W& w, const W& w2, const GemmQ& 
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     u32 nb = p.n_in / 32;
     auto load_a = [&](u32 b, u32 st) {
+        if constexpr (!PAIR) {
+            // A row's 32 bytes by two neighbouring threads: a warp's copy is 16 whole sectors,
+            // where a thread's two copies of 16 bytes were each half of 32 sectors. (Measured
+            // per kernel: the pairs ran slower so, 4096 x 12288 Q4_K 709 -> 781 us.)
+#pragma unroll
+            for (int i = 0; i < 2 * AR; i++) {
+                u32 e = tid + NTH * i, r = e >> 1, hf = e & 1;
+                if (BM < NTH && r >= BM) break;
+                bool ok = m0 + r < p.rows;
+                u64 row = min(m0 + r, p.rows - 1);
+                cp16(Aq + (st * BM + r) * QLD + 16 * hf, p.xq + row * p.n_in + 32 * b + 16 * hf, ok);
+            }
+        }
 #pragma unroll
         for (int i = 0; i < AR; i++) {
             u32 r = tid + NTH * i;
             if (BM < NTH && r >= BM) break;
             bool ok = m0 + r < p.rows;
             u64 row = min(m0 + r, p.rows - 1);
-            const u8* s = p.xq + row * p.n_in + 32 * b;
-            u8* d = Aq + (st * BM + r) * QLD;
-            cp16(d, s, ok);
-            cp16(d + 16, s + 16, ok);
+            if constexpr (PAIR) {
+                const u8* s = p.xq + row * p.n_in + 32 * b;
+                u8* d = Aq + (st * BM + r) * QLD;
+                cp16(d, s, ok);
+                cp16(d + 16, s + 16, ok);
+            }
             gq_cp(Ax + st * BM + ((r & ~15u) | ((r & 7) << 1) | ((r >> 3) & 1)), p.xd + row * nb + b, ok);
         }
         asm volatile("cp.async.commit_group;");
