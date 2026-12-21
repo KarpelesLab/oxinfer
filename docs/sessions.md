@@ -394,6 +394,70 @@ Snapshots hold f32 caches: about 0.3 MB per token for Qwen3-8B, 0.09 MB for Qwen
 of its layers have a KV cache), 0.7 MB for Gemma 4 12B, whose sliding-window layers keep every
 position.
 
+## Sliding-window layers keep every position (design note, December 22)
+
+The Gemma engine (`model.rs`: Gemma 3, Gemma 4, CellGemma, Muse Glimmer) keeps
+every position in the caches of its sliding-window layers, though their attention reads the last
+`sliding_window` of them only. Inkling-2 (rings of window + 64 rows, prompt checkpoints, see
+[inkling.md](inkling.md)) and DeepSeek V4 (above) do not. What the positions beyond the window
+hold, f32 keys and values (the host's caches; a CUDA or Metal session holds a device copy of the
+same rows beside them), from the models' `config.json`:
+
+| model | layers with a cache: sliding (bytes per position) + full | window | at 32,768 positions: all / beyond the window | at the context limit |
+|---|---|---|---|---|
+| Gemma 3 1B | 22 (2 KiB) + 4 | 512 | 1.74 / 1.45 GB (83%) | 32k: the same |
+| Gemma 3 4B | 29 (8 KiB) + 5 | 1024 | 9.1 / 7.5 GB (83%) | 128k: 36.5 / 30.9 GB |
+| Gemma 3 12B | 40 (16 KiB) + 8 | 1024 | 25.8 / 20.8 GB (81%) | 128k: 103 / 85 GB |
+| Gemma 3 27B | 52 (16 KiB) + 10 | 1024 | 33.3 / 27.0 GB (81%) | 128k: 133 / 111 GB |
+| Gemma 4 E2B | 12 (2 KiB) + 3 (20 more share them) | 512 | 1.21 / 0.79 GB (66%) | 128k: 4.8 / 3.2 GB |
+| Gemma 4 E4B | 20 (4 KiB) + 4 (18 more share them) | 512 | 3.8 / 2.6 GB (70%) | 128k: 15.0 / 10.7 GB |
+| Gemma 4 12B | 40 (16 KiB) + 8 | 1024 | 22.6 / 20.8 GB (92%) | 256k: 180 / 171 GB |
+| Gemma 4 26B-A4B | 25 (16 KiB) + 5 | 1024 | 14.8 / 13.0 GB (88%) | 256k: 118 / 107 GB |
+| Gemma 4 31B | 50 (32 KiB) + 10 | 1024 | 59 / 52 GB (88%) | 256k: 472 / 428 GB |
+| Muse Glimmer 1.5 | 39 (2 KiB) + 13 | 2048 | 3.5 / 2.45 GB (70%) | 128k: 14.0 / 10.3 GB |
+
+(Full layers with keys reused as values counted with both. A ring of window + 1024 rows per
+sliding layer, as Inkling-2's checkpoints take, would hold 38 MB for E2B to 3.4 GB for 31B
+whatever the context.) The snapshots of the prompt cache hold the same rows: 0.7 MB per token
+for Gemma 4 12B, 32 KB of it the full layers'.
+
+**Not done: what depends on a sliding cache that holds every position.** Rings in place of
+those caches would change, beside `LayerCache`:
+
+- **The attention code reads positions by index**: the CPU's `attention_ext`,
+  `attention_prefill`, `attention_rows` (batched rows of several sessions), the KV-sharing layers
+  of E2B / E4B, the Gemma 4 assistant drafter (`drafter.rs`, cross-attention to the target's
+  sliding caches), the CUDA and Metal decode, verification, chain and prompt plans (their
+  device copies sync from the host by position, `kept` / `synced`, and their kernels index
+  `pos - window..pos`), and the image soft tokens of `vision_bidirectional` models, which on
+  sliding layers see their whole image ahead of them.
+- **Going back.** `Lm::truncatable` is true for Gemma: the engine cuts a session back to any
+  earlier position. The prompt cache and `Engine::chat` cut it to the common prefix of the next
+  conversation (an edited earlier message, a regenerated reply: anywhere), and snapshots are
+  restored at a prefix of their tokens. With rings a session goes back only as far as its spare
+  rows (Inkling-2: 64), and further only to a checkpoint taken while the prompt was read (the
+  shared prefix, each prompt but its last token), which keeps its window of every sliding layer
+  (Gemma 4 26B-A4B: 0.4 GB a checkpoint at 1024 rows; 31B 1.6 GB). A conversation whose common
+  prefix ends between checkpoints would be read again from the last checkpoint before it:
+  the replies stay the same, more of the prompt is read.
+- **Speculative decoding** (DSpark drafts, the assistant drafter, prompt lookup) rejects up to
+  a draft block (a few to 16 tokens) and cuts the session back: spare rows of 64 cover it.
+- **Snapshots** would write the window (constant size) and the full layers' rows (per token),
+  and a restore at a prefix earlier than the window's start would need a checkpoint in the
+  snapshot: the prompt cache's prefix matching changes with it.
+- **Bit identity**: the attention reads the same rows in the same order from a ring (the window
+  never wraps inside one query's range if the ring holds window + spare rows and the chunk is no
+  longer than the spare rows, or the prompt's chunks are split at the ring's size), so outputs
+  can stay bit for bit; Inkling-2 shows the pattern (`cut_to` gives a session that ran the same
+  passes, CPU, Metal and CUDA).
+
+That is the attention functions of three backends, the prompt cache's prefix semantics and the
+chat engine's go-back rule, not a change of the cache alone: left for a decision. A smaller step
+that keeps every behavior: dropping the sliding layers' rows beyond the window from the device
+copies only (the host keeps them for going back), which cuts the CUDA copies (on a 16 GB card,
+the limit of a long Gemma context) by the table's share, at the cost of the device kernels'
+indexing and a device resync after a cut back past the window.
+
 ## Measuring the default disk cache
 
 Use a local model and run the benchmark from the repository root. Adjust the binary path
