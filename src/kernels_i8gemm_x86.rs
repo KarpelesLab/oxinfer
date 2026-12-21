@@ -56,7 +56,9 @@ const T: usize = 16;
 /// `x ~ s1 q1 + s1 / 254 q2 + s1 / 254 / 254 q3`, errors below `amax / 254` with one plane,
 /// `amax / 64516` with two (about 16 bits) and `amax / 1.6e7` with three (a float32's own).
 pub(crate) struct I8Act {
+    /// The bytes from `qo` on (a multiple of 64 bytes in memory: whole cache lines per load).
     q: Vec<u8>,
+    qo: usize,
     s: Vec<f32>,
     f: Vec<f32>,
     /// The exact f32 sums per group, block and half block of 16 (`[group][block][2][16]`),
@@ -140,12 +142,14 @@ impl I8Act {
         s.clear();
         f.clear();
         h.clear();
-        q.reserve(groups * n_in * T * np);
+        q.reserve(groups * n_in * T * np + 63);
+        let qo = q.as_ptr().align_offset(64);
         s.reserve(groups * nb * T * np);
         f.reserve(groups * nb * T);
         h.reserve(groups * nb * 2 * T);
         let mut a = Self {
             q,
+            qo,
             s,
             f,
             h,
@@ -153,7 +157,12 @@ impl I8Act {
             n_in,
             np,
         };
-        let p = (P(a.q.as_mut_ptr()), P(a.s.as_mut_ptr()), P(a.f.as_mut_ptr()), P(a.h.as_mut_ptr()));
+        let p = (
+            P(a.q.as_mut_ptr().wrapping_add(qo)),
+            P(a.s.as_mut_ptr()),
+            P(a.f.as_mut_ptr()),
+            P(a.h.as_mut_ptr()),
+        );
         // Tasks of one group and a range of its blocks (two per thread, of 8 blocks or more): a
         // short prompt has fewer groups than the pool has threads.
         let chunks = (2 * crate::pool::threads()).div_ceil(groups).min(nb / 8).max(1);
@@ -183,10 +192,11 @@ impl I8Act {
         } else {
             crate::pool::run(groups * chunks, &run);
         }
+
         // SAFETY: `quantize_group` wrote all 16 lanes of every block (and half block) of every
         // group.
         unsafe {
-            a.q.set_len(groups * n_in * T * np);
+            a.q.set_len(qo + groups * n_in * T * np);
             a.s.set_len(groups * nb * T * np);
             a.f.set_len(groups * nb * T);
             a.h.set_len(groups * nb * 2 * T);
@@ -509,7 +519,7 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
             for rg in 0..nrg {
                 tl.fill(m, r0 + R * rg, r1, k0, kn);
                 for g in 0..ng {
-                    let xq = xa.q.as_ptr().add(((g0 + g) * n_in + k0) * T * np);
+                    let xq = xa.q.as_ptr().add(xa.qo + ((g0 + g) * n_in + k0) * T * np);
                     let xs = xa.s.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * T * np);
                     let xf = xa.f.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * T);
                     let xh = xa.h.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * 2 * T);
@@ -588,7 +598,7 @@ mod tests {
             for c in 0..t {
                 for i in 0..n_in {
                     let (b, j, e) = (i / 32, (i % 32) / 4, i % 4);
-                    let v = got.q[(c / T) * n_in * T + (8 * b + j) * 64 + 4 * (c % T) + e];
+                    let v = got.q[got.qo + (c / T) * n_in * T + (8 * b + j) * 64 + 4 * (c % T) + e];
                     assert_eq!((v ^ 0x80) as i8, want.q[c * n_in + i], "token {c} input {i}");
                 }
                 for b in 0..n_in / 32 {
@@ -612,13 +622,16 @@ mod tests {
         let nb = n_in / 32;
         for np in 1..=MAX_PLANES {
             let got = I8Act::new(&x, t, n_in, np);
-            assert_eq!((got.q.len(), got.s.len(), got.f.len()), (32 * n_in * np, 32 * nb * np, 32 * nb));
+            assert_eq!(
+                (got.q.len() - got.qo, got.s.len(), got.f.len()),
+                (32 * n_in * np, 32 * nb * np, 32 * nb)
+            );
             for c in 0..t {
                 for b in 0..nb {
                     let want = crate::kernels::i8_planes_ref(x[c * n_in + 32 * b..][..32].try_into().unwrap(), np);
                     for (p, (s, q)) in want.iter().enumerate() {
                         for (i, &q) in q.iter().enumerate() {
-                            let v = got.q[(c / T) * n_in * T * np + ((b * np + p) * 8 + i / 4) * 64 + 4 * (c % T) + i % 4];
+                            let v = got.q[got.qo + (c / T) * n_in * T * np + ((b * np + p) * 8 + i / 4) * 64 + 4 * (c % T) + i % 4];
                             assert_eq!((v ^ 0x80) as i8, q, "{np} planes: plane {p} token {c} input {}", 32 * b + i);
                         }
                         assert_eq!(got.s[((c / T) * nb + b) * T * np + p * T + c % T], *s, "{np} planes: scale {p}");
