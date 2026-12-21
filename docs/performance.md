@@ -3311,6 +3311,75 @@ What is left on this GPU:
   down 25) at ~13 TFLOP/s: 18% of their rows are padding (segments of 8 rows: 4984 rows for 4096
   at 512 tokens), the dequantization ~12% of a tile.
 
+#### Metal round 6 on the M3 Ultra (December 21): fewer stages
+
+The same Mac (a live cluster member, idle), `ci` builds under `caffeinate -i`, each pair of builds
+alternated three times (the first figure before, `241d9b4` (round 5), the second after). No bits
+change (below).
+
+| | before | after |
+|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M tg128 (`parity_bench M lookup=0 draft=none mtp=0 pp=512,2048 tg=128`, medians) | 104.0-106.2 | 108.5-108.7 |
+| the same in one process, configurations alternated run by run (`dec_ab M 128 5`, medians) | 104.3 | 109.3 (+4.8%) |
+| a one-token step's GPU time (`OXINFER_METAL_TRACE`, median of 392 steps) | 9091, 9143, 9185 us | 8748, 8747, 8757 us |
+| barriers a one-token step (`OXINFER_GPU_PLAN_DEBUG=dec`) | 601 | 521 |
+| pp512 / pp2048 | 2140-2143 / 2477-2481 | 2140-2145 / 2475-2477 (unchanged) |
+
+- **Round 5's lower Qwen4 decode rate (102.9-106.2 against round 4's 115.8-117.8) was prompt
+  lookup, not a regression.** Round 4's Qwen4 row was measured with `parity_bench`'s defaults
+  (prompt lookup on: the greedy reply after the bench's 16-token prompt repeats itself and
+  drafts are accepted), round 5's with `lookup=0 draft=none mtp=0`. Both bases, tg128 medians of
+  two alternated rounds (`pp=` empty), `7ef771e0~1` (round 4's base) / `e8912c2` (round 5's):
+
+  | options | 7ef771e0~1 | e8912c2 |
+  |---|---|---|
+  | (defaults) | 118.0, 117.4 | 116.6, 118.4 |
+  | `draft=none` | 117.0, 116.5 | 116.4, 117.9 |
+  | `lookup=0` | 103.5, 103.2 | 104.6, 104.4 |
+  | `lookup=0 draft=none mtp=0` | 103.4, 104.9 | 103.9, 109.0 |
+
+  Running pp512 and pp2048 first changes nothing (e8912c2: 103.3 and 105.1 after them, 103.7 and
+  102.8 without), and the Mac was idle (no thermal or performance warning in `pmset -g therm`,
+  95% of the memory free). The table rows of round 4 to compare with round 5 and this round are
+  thus 103-105 tok/s (`lookup=0`).
+- **A MoE block in three stages** (one-token plans, `dec_moe_fuse` in `metal_decode.rs`;
+  `OXINFER_DEC_MOE_FUSE=0` for the five, `=route` / `=side` for one of the two changes). A
+  block was the router's matvec, its top k, the routed experts' gate / up pairs, their sums
+  beside the shared expert's gate / up pair, and the shared expert's down rows; now the router's
+  matvec beside the shared pair, the routed pairs beside the shared down rows, the routed sums:
+  - the routed pair kernels pick the top k themselves (`mvx_<fmt>_pairr` / `_pairsr`, up to 256
+    logits: each SIMD-group takes `dec_topk`'s picks, the largest left, ties to the lower index,
+    up to its slot; threadgroup (0, 0) writes the ids and `dec_topk`'s softmax weights for the
+    sums). The redundant picks cost less than the stage: 104.3 -> 106.7 tok/s alone (`dec_ab`).
+  - the shared expert's down rows run beside the routed pairs, before the sums. Qwen4-Exp's
+    routed sums stored and the gated down rows added after them: the down rows now store their
+    raw sums and the routed sums do AddGated's arithmetic on them (`MvMode::SumAddGated`). A
+    gated value stored first and the sum added to it is not the same: the compiler fuses
+    AddGated's divide and add into a multiply-add (logits differed at the first step).
+    Qwen3.5's routed experts add after the shared expert, which still adds first.
+
+  Checked: `tests/metal_moe_stages.rs` (tiny Qwen3.5 and Qwen4, bf16 / Q8 / Q4, a prompt
+  and 24 greedy steps against `OXINFER_DEC_MOE_FUSE=0`: the logits bit for bit), and Qwen4-35B-A3B
+  UD-Q4_K_M's logits of a prompt and 96 greedy steps (`qwen_greedy_dump`) byte for byte the same
+  with and without; `qwen4_metal_rows` (one-token steps against batched rows, bit for bit),
+  `qwen4_metal`, `gpu_qwen4_reuse`, `metal_families`, the Inkling Metal tests and the `metal` lib
+  tests pass. Removing 80 stages saved ~390 us a step, ~4.9 us a stage.
+
+Not done:
+
+- **Qwen4 prefill padding.** The grouped GEMMs' segments are padded to 8 rows (`GPAD`) because
+  the tiles' products are 8 x 8 SIMD-group matrices: an expert of 13 rows takes 16 rows of
+  products whatever the tile's height, and the last tiles of a segment are already 24- or 8-row
+  tiles (`MMAG_T32`). Less padding would need the remainders of up to 7 rows outside the matrix
+  products (reading the expert's weights again), so it was not tried.
+
+What is left on this GPU:
+
+- Qwen4's one-token step is 13 stages a Gated DeltaNet layer (the hyper-connection write with the
+  next read's norms, the read's two projections, the projections, the convolution, the rule, the
+  output projection, the second read and write, the MoE block's three); the convolution into the
+  rule would be the next (round 4: 0-1%).
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
