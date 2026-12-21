@@ -819,6 +819,10 @@ impl DepthPro {
         if cfg.reassembled_blocks.iter().any(|&b| b >= vit.shape.depth) {
             bail!("reassembled block beyond the backbone's {} blocks", vit.shape.depth);
         }
+        // (Each tapped once, in the backbone's order: a level for each.)
+        if !cfg.reassembled_blocks.is_sorted_by(|a, b| a < b) {
+            bail!("reassembled blocks {:?}: four different blocks, in order", cfg.reassembled_blocks);
+        }
         let mut reassemble = Vec::new();
         for i in 0..4 {
             let p = format!("encoder.reassemble.{i}");
