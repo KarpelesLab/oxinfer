@@ -5735,6 +5735,124 @@ Measured and not kept: Q2_K on the same VNNI scheme (two rows side by side) took
 against 9.3: its 32 dependent additions per super-block and row (16 products, 16 offsets) need
 the four rows per register of the AVX2 kernel. IQ3_S was not touched.
 
+#### x86-64 CPU: several tokens per pass, IQ3 / IQ2_XXS grids in registers, half caches on aarch64 (December 22)
+
+The same machine and method as the sections above (Threadripper 9970X, `--profile ci` builds,
+each comparison alternating two builds or a switch in one binary, every round given; load
+averages 5 to 12 from other sessions). "Before" is `bd11d965`. Models: unsloth's
+Qwen3-4B-Instruct-2507 GGUFs (Q4_0, Q8_0, Q2_K, UD-IQ3_XXS, UD-IQ2_XXS, and Q4_K_M on the Spark)
+and OmniCoder-9B Q4_K_M. Every kernel change below keeps the bits of the one-token kernel
+(`dot_row`'s order), so a pass of 2 to 7 tokens (several rows of a batch, a speculative
+verification) still reproduces one-token decoding bit for bit.
+
+**Several tokens per pass.** From three tokens on, every format went side by side in the token
+lanes (`rows_lanes`), from two for Q8_0, Q2_K, MXFP4 and the blocks of 32. Measured per token
+count (`kernel_bench`, one thread, 4096 x 4096, ns per 256 weights and token), the VNNI row
+kernels, which unpack each row once for all the tokens of a group, are faster up to 7 tokens:
+
+- `rows_b32` (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL), `rows_q8` and `rows_q6` take any column group;
+  from four tokens on, the eight (Q8_0, blocks of 32) or sixteen (Q6_K) additions of a
+  super-block's sums into each token's total run with the tokens in the lanes of one register
+  (the sums transposed), in the scalar loop's order. Up to 7 tokens go to them
+  (`OXINFER_COLS`), in one group whatever the activations' size (7 tokens of 9728 inputs had
+  been two groups, each unpacking every row).
+- Three tokens take the lanes only for MXFP4; the others' four-row kernels or VNNI kernels are
+  faster there. Two tokens never take them (`OXINFER_LANES2=all` to compare).
+
+| tokens | 2 | 3 | 4 | 5 | 7 |
+|---|---|---|---|---|---|
+| Q4_0, before / after | 4.82 | 7.00 -> 4.39 | 5.46 -> 3.25 | 4.45 -> 3.00 | 3.23 -> 2.88 |
+| Q5_1 | 6.76 | 9.30 -> 5.55 | 6.81 -> 4.44 | 5.51 -> 4.09 | 4.01 -> 3.94 |
+| Q8_0 | 9.68 -> 4.28 | 6.69 -> 4.31 | 5.11 -> 2.59 | 4.14 -> 2.35 | 2.93 -> 2.10 |
+| Q6_K | 5.06 | 6.60 -> 4.65 | 5.16 -> 2.98 | 4.06 -> 2.70 | 3.05 -> 2.22 |
+| Q2_K | 10.59 -> 7.18 | 7.41 -> 6.50 | 5.62 | 4.55 | 3.19 |
+| Q3_K / IQ4_XS | 7.06 / 6.77 | 7.37 -> 6.32 / 7.05 -> 6.29 | 5.6 / 5.4 | | |
+
+At 8 tokens the lanes are level or ahead (Q4_0 2.77 against 2.83). On 8 threads and a matrix
+streamed from memory (151936 x 2560) Q4_0 goes 0.92 -> 0.73 at 4 tokens and 0.52 -> 0.42 at 7.
+Passes of 2 to 7 tokens (`parity_bench pp=N`, 8 threads on cores 16-23, median of 5, tok/s, two
+rounds):
+
+| | pp2 | pp3 | pp5 | pp7 |
+|---|---|---|---|---|
+| Qwen3-4B Q4_0 | (two tokens already took `rows_b32`) | 45.8 / 45.7 -> 59.7 / 58.4 | 75.2 / 75.1 -> 98.0 / 95.5 | 103.4 / 103.2 -> 124.8 / 122.8 |
+| Qwen3-4B Q8_0 | 18.6 / 18.9 -> 23.9 / 22.3 | 30.3 / 27.8 -> 34.4 / 32.8 | 50.5 / 46.1 -> 57.3 / 53.0 | 67.4 / 63.7 -> 76.1 / 70.4 |
+| Qwen3-4B Q2_K | 34.2 / 35.2 -> 42.0 / 42.9 | 44.6 / 49.2 -> 46.6 / 52.7 | 73.5 / 81.0 -> 73.4 / 80.0 | |
+| OmniCoder-9B Q4_K_M | 18.4 / 18.3 -> 18.4 / 18.9 | 25.1 / 25.7 -> 27.7 / 27.8 | 40.5 / 41.7 -> 43.8 / 44.5 | 52.6 / 55.5 -> 57.4 / 57.7 |
+
+(The Q4_0 row: `OXINFER_B32_COLS=2` / `7` in one binary, the first commit's switch, since
+renamed `OXINFER_COLS`; the others: the builds before and after the second commit.)
+
+**IQ3_XXS, IQ3_S and IQ2_XXS.** These went through the AVX2 kernels, each block unpacked to int8
+in memory (IQ3_S's grid entries by an 8-wide gather), at 19 to 24 ns per 256 weights. With
+AVX-512 VNNI and VBMI they take row kernels of the Q6_K kind (`rows_iq3`, `rows_iq2xxs`): the
+signs (IQ*_XXS: each 7-bit field and its parity, computed eight words at a time) applied as a
+byte mask with an offset that makes the weights unsigned for `vpdpbusd`, taken off again in
+integers. For IQ3 the 64 grid indices of a super-block look up each byte of the grid with
+`vpermi2b` (the grid stored by byte, 128 entries per register pair; IQ3_S's ninth bit picks one
+of two halves), and the four byte planes are interleaved back into entries in order: 13 ns,
+where a 16-wide gather in its place took 20 and sixteen scalar loads 23. IQ2_XXS (8-byte entries)
+takes one 64-bit gather per 64 weights. `OXINFER_IQ3=0` keeps the AVX2 kernels;
+`wide_iq3_rows_match_portable_bit_for_bit` checks 1 to 8 tokens.
+
+| ns per 256 and token | t1 | t2 | t3 | t4 | t7 |
+|---|---|---|---|---|---|
+| IQ3_XXS | 22.68 -> 13.25 | 13.45 -> 8.23 | 10.68 -> 7.12 | 8.85 -> 4.69 | 5.26 -> 3.49 |
+| IQ3_S | 23.70 -> 13.04 | 13.99 -> 7.62 | 10.97 -> 6.75 | 8.62 -> 4.54 | 5.02 -> 3.30 |
+| IQ2_XXS | 18.85 -> 15.75 | 11.44 -> 9.58 | 9.27 -> 7.98 | 7.91 -> 5.56 | 4.61 -> 3.84 |
+
+`parity_bench`, 8 threads on cores 16-23, median of 5, tok/s, `OXINFER_IQ3=0` / `1`, two rounds:
+Qwen3-4B UD-IQ3_XXS (IQ3_XXS and IQ3_S, IQ2_S / IQ2_XS for q and k) tg64 18.6 / 18.5 -> 21.9 /
+21.9, pp2 32.6 -> 40.4, pp3 42.2 -> 52.0, pp5 64.5 -> 83.4, pp7 89.5 -> 91.5 (pp7 moves within
+87-94 with any of these switches: something other than these matrices bounds it); Qwen3-4B
+UD-IQ2_XXS tg64 19.6 / 20.0 -> 21.5 / 20.5, pp5 68.7 / 66.0 -> 81.2 / 83.7, pp7 94.3 / 96.1 ->
+104.5 / 102.1.
+
+**Half caches on aarch64.** The prompt attention changes of the section above (`fast_exp`'s
+integer step, `softmax_rows`, KV-head task order) are portable code, so the Spark had them
+already: `model::tests::prompt_attention_bench` (DGX Spark, 8 threads, median of 15, ms, the
+build before them / after, two rounds) 256 tokens after 4096 50.95 / 50.99 -> 49.65 / 49.46,
+half cache 324.7 / 326.1 -> 292.3 / 293.4, head size 64 28.12 / 27.97 -> 27.21 / 27.34; 512
+from the start, 32 after 1000 and 4 KV heads of 8 level. The half-cache case showed the gap:
+the NEON kernels of `kernels::dots` and `weighted_values` took f32 caches only, so a half cache
+went to the per-(token, KV head) loop with the scalar `dot_kv`. They now load through
+`KvElem::ld4` (f16: the FCVTL widening of the decode attention, exact) and half caches take the
+blocked loop too; `half_cache_matches_f32_cache_of_rounded_values` and the other attention
+tests pass on the Spark. Same bench, before / after, two rounds:
+
+| chunk, half cache | before | after |
+|---|---|---|
+| 256 tokens after 4096, head size 128 | 290.8 / 292.5 | 52.9 / 53.3 |
+| the same, head size 64 | 152.4 / 152.5 | 30.3 / 30.5 |
+| 512 tokens from the start | 35.65 / 35.67 | 6.45 / 6.51 |
+| 32 tokens after 1000 | 8.76 / 8.80 | 2.96 / 2.97 |
+| (f32 cache, 256 after 4096) | 50.20 / 50.34 | 50.41 / 50.43 |
+
+Qwen3-4B Q4_K_M on the Spark, `parity_bench kv_cache=f16`, default threads, median of 2, two
+rounds: pp512 264.0 / 260.0 -> 404.6 / 407.8, pp4096 64.8 / 64.8 -> 216.7 / 216.8 tok/s (an f32
+cache: 234.2 -> 233.5). The Spark's live server holds `~/oxinfer-work/heavy.lock` there, so these
+ran beside it (idle, load 1-4) rather than under the lock.
+
+**Small matrices in the int8 prompt GEMM, measured and not kept.** In OmniCoder-9B's pp512 at 32
+threads (timers around each call), the activations' rounding takes 180-190 us per call of 512
+x 4096 and 520-580 us for 512 x 12288 (7% of the GEMMs' time, 1.3-6.8 ms a call): its 64 tasks
+take a median of 74 us each against about 8 us of arithmetic, and in `gemm_bench` 36-43 us at 32
+threads against 15 for twice the work on one, 17.6 us on 8 threads of one CCD against 28 on 8
+threads spread over the four. The GEMM itself shows the same: 8 threads on one CCD 5310 GOP/s
+(the single thread's 664 times 8), spread over four 4670; 16 threads on two CCDs 8150. So the
+cost is data moving between the CCDs. Not changed by: a software prefetch of the rounding's
+next blocks (4 and 16 ahead), non-temporal stores of the rounded activations (in the model;
+in `gemm_bench` 77 -> 32 us on two CCDs but 43 -> 48 on four), or running the rounding tasks
+first in the GEMM's own pool region, each GEMM job waiting only for the blocks it reads
+(`gemm_bench` 4096 x 4096 x 512 at 32 threads 12.7-12.9 TOP/s either way; OmniCoder pp512 701 /
+693 / 707 against 678 / 697 / 694). The q / k / v and gate / up matmuls already share one
+rounding (one call with several jobs).
+
+Also not kept: eight rows per register in place of four for the formats of `rows4` (Q2_K, Q3_K,
+IQ4_XS, the IQ2 and IQ1 formats; the same bits): Q2_K 9.25 -> 8.60 ns in `kernel_bench`, the others
+1-3%, but Qwen3-4B Q2_K tg64 at 8 threads 23.9 / 23.0 -> 21.7 / 21.4 (eight interleaved row
+streams, as two did for the blocks of 32 before their prefetch).
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
