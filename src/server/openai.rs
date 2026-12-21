@@ -985,18 +985,18 @@ impl LogCollector {
         }
     }
 
-    /// Release only whole tokens. A stop prefix can span multiple tokens, or begin
-    /// inside a token whose first characters have already gone out.
+    /// The entries of the tokens whose text has started to go out: those not wholly inside
+    /// the last `held_bytes` of the text, which a stop sequence may still cut. A token a stop
+    /// sequence starts inside of, after its first characters went out, is part of the answer
+    /// (OpenAI gives an entry for each token of the returned text).
     fn take(&mut self, mut held_bytes: usize) -> Vec<LogEntry> {
         let mut ready = std::mem::take(&mut self.pending);
-        if held_bytes > 0 {
-            let mut end = ready.len();
-            while end > 0 && held_bytes > 0 {
-                end -= 1;
-                held_bytes = held_bytes.saturating_sub(ready[end].bytes.len());
-            }
-            self.pending = ready.split_off(end);
+        let mut end = ready.len();
+        while end > 0 && held_bytes >= ready[end - 1].bytes.len() && held_bytes > 0 {
+            end -= 1;
+            held_bytes -= ready[end].bytes.len();
         }
+        self.pending = ready.split_off(end);
         self.all.extend(ready.iter().cloned());
         ready
     }
@@ -2595,6 +2595,55 @@ mod tests {
         assert_eq!(f.finish(), "E");
         let none: Vec<String> = Vec::new();
         assert_eq!(StopFilter::new(&none).push("x"), "x");
+    }
+
+    /// A token whose first characters went out before a stop sequence that starts inside it
+    /// is part of the answer: its log probability is reported (OpenAI reports one entry per
+    /// token of the returned text). Tokens wholly inside the stop sequence are not.
+    #[test]
+    fn logprobs_keep_a_token_cut_by_a_stop_sequence() {
+        let entry = |t: &str| LogEntry {
+            token: t.to_string(),
+            bytes: t.as_bytes().to_vec(),
+            logprob: -1.0,
+            top: Vec::new(),
+        };
+        let stops = vec!["XYZ".to_string()];
+        // (tokens, the text released, the tokens reported)
+        let cases: [(&[&str], &str, &[&str]); 4] = [
+            (&["a", "bX", "Y", "Z", "c"], "ab", &["a", "bX"]),
+            (&["a", "bXYZc"], "ab", &["a", "bXYZc"]),
+            (&["a", "X", "YZ"], "a", &["a"]),
+            (&["ab", "XY", "c"], "abXYc", &["ab", "XY", "c"]),
+        ];
+        for (tokens, want_text, want_logs) in cases {
+            let mut f = StopFilter::new(&stops);
+            let mut logs = LogCollector {
+                vocab: None,
+                all: Vec::new(),
+                pending: Vec::new(),
+            };
+            let (mut text, mut streamed) = (String::new(), Vec::new());
+            for t in tokens {
+                logs.pending.push(entry(t));
+                let out = f.push(t);
+                text.push_str(&out);
+                if !out.is_empty() {
+                    streamed.extend(logs.take(f.held.len()));
+                }
+                if f.hit {
+                    break;
+                }
+            }
+            text.push_str(&f.finish());
+            let (_, last) = logs.finish(f.hit);
+            streamed.extend(last);
+            let got: Vec<&str> = logs_all(&streamed);
+            assert_eq!((text.as_str(), got.as_slice()), (want_text, want_logs), "{tokens:?}");
+        }
+        fn logs_all(e: &[LogEntry]) -> Vec<&str> {
+            e.iter().map(|e| e.token.as_str()).collect()
+        }
     }
 
     #[test]
