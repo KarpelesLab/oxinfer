@@ -68,6 +68,8 @@ THINK_KWARGS = {
     "deepseek41": lambda t: {"thinking_mode": "thinking" if t else "chat"},
     "minimax_m3": lambda t: {"thinking_mode": "enabled" if t else "disabled"},
     "mistral_large4": lambda t: {"reasoning_effort": "high" if t else "low"},
+    "inkling": lambda t: {"reasoning_effort": 0.9 if t else 0},
+    "glimmer": lambda t: {"reasoning_effort": "xhigh" if t else "low"},
 }
 
 # Formats without tool calling in oxinfer (a conversation with calls is refused).
@@ -75,7 +77,10 @@ NO_TOOLS = {"gemma3", "qwen25", "qwen25vl", "llama3"}
 # Text-only formats: the image case is not compared.
 NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
              "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
-             "longcat", "longcat_lite", "deepseek41"}
+             "longcat", "longcat_lite", "deepseek41",
+             # Inkling-2's images are messages of their own, which its format makes of the real
+             # placeholders only (checked by its own tests).
+             "inkling"}
 
 # Each template's markup of one image, replaced by `<IMAGE>`.
 IMAGE_MARKUP = [
@@ -85,6 +90,7 @@ IMAGE_MARKUP = [
     r"\[IMG\]",
     r"<image>",
     r"<\|image_start\|>.*?<\|image_end\|>",
+    r"<\|patch\|>",
 ]
 
 WEATHER = {

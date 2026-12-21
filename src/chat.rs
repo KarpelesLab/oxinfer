@@ -3123,6 +3123,10 @@ impl ChatFormat for InklingChat {
         }
         s
     }
+    fn results_in_model_turn(&self) -> bool {
+        // (The results are tool messages; a user message follows them as it is.)
+        false
+    }
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
         let mut s = String::new();
         if !content.is_empty() || calls.is_empty() {
@@ -3130,6 +3134,16 @@ impl ChatFormat for InklingChat {
         }
         s.push_str(&crate::tools::inkling::calls(calls));
         s
+    }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's: a thinking message, `<|message_model|><|content_thinking|>REASONING
+        // <|end_message|>`, before its text (none without text when it has calls) and calls.
+        let mut s = format!("<|message_model|><|content_thinking|>{reasoning}{}", Self::END);
+        if !content.is_empty() {
+            s.push_str(&format!("<|message_model|><|content_text|>{content}{}", Self::END));
+        }
+        s.push_str(&crate::tools::inkling::calls(calls));
+        Some(s)
     }
 }
 
@@ -3283,12 +3297,19 @@ impl GlimmerChat {
     pub fn conversation_on(date: &str, c: &Conversation) -> String {
         use crate::tools::glimmer as g;
         let mut s = String::new();
+        let mut turns = c.turns;
         if !c.continues {
             s.push_str(Self::BOS);
             let schema = c.response_format.filter(|_| !c.json_object);
-            s.push_str(&Self::system_on(date, c.system, c.tools, Self::strength(c.think, c.effort), schema));
+            // A system message that opens the conversation is the system part's instructions,
+            // as in the template (later ones are messages where they stand).
+            let mut system = c.system;
+            if let (None, Some(Turn::System(text))) = (system, turns.first()) {
+                system = Some(*text);
+                turns = &turns[1..];
+            }
+            s.push_str(&Self::system_on(date, system, c.tools, Self::strength(c.think, c.effort), schema));
         }
-        let turns = c.turns;
         for (i, turn) in turns.iter().enumerate() {
             match turn {
                 Turn::System(text) => s.push_str(&format!("{}system{}{}{}", Self::START, Self::MESSAGE, g::esc(text), Self::EOT)),

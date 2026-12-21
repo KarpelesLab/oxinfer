@@ -2588,6 +2588,36 @@ mod template_match {
         }
     }
 
+    /// Inkling-2: a user message right after tool results follows them as it is (before: the
+    /// end-of-turn token `<|content_model_end_sampling|>` between them), and every past reply
+    /// keeps its reasoning as a thinking message (before: left out).
+    #[test]
+    fn inkling_results_then_user_and_reasoning() {
+        for think in [false, true] {
+            let p = prompt(&chat::InklingChat, think, &weather(), &results_then_user()).unwrap();
+            let tail = "<|message_tool|>get_weather<|content_text|>Sunny<|end_message|><|message_user|><|content_text|>U<|end_message|>";
+            assert!(p.ends_with(tail), "think {think}: {p}");
+        }
+        let reply = "<|message_model|><|content_thinking|>R<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|>";
+        let [on, off, later] = reasoned(&chat::InklingChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
+    /// Muse Glimmer: a system message that opens the conversation is the instructions of the
+    /// system part, as in its template. Before: a system message of its own after it.
+    #[test]
+    fn glimmer_system_message() {
+        let m = [Message::system("Be brief."), Message::user("Hi")];
+        let p = prompt(&chat::GlimmerChat, false, &[], &m).unwrap();
+        assert!(
+            p.contains("Current date: 2026-01-01.\n\nBe brief.\n\nReasoning strength: 8.\n\n"),
+            "{p}"
+        );
+        assert_eq!(p.matches("<|start|>system").count(), 1, "{p}");
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
