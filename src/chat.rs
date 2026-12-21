@@ -2727,6 +2727,11 @@ impl ChatFormat for GlmChat {
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
         format!("{content}{}", crate::tools::glm::calls(calls))
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's (`clear_thinking` off, the default): `<think>REASONING</think>`, then
+        // the text stripped.
+        Some(format!("{reasoning}</think>{}", self.assistant_text(content.trim(), calls)))
+    }
 }
 
 /// The Nemotron-H chat templates (the `chat_template.jinja` of the `nemotron_h` releases): ChatML

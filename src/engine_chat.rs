@@ -2509,6 +2509,17 @@ mod template_match {
         assert!(p.contains("]~b]ai\n</mm:think>Hello![e~[\n]~b]user\nU"), "{p}");
     }
 
+    /// GLM-5.3: every past reply keeps its reasoning, `<think>R</think>`, thinking or not.
+    /// Before: `<think></think>`.
+    #[test]
+    fn glm_keeps_the_reasoning() {
+        let reply = "<|assistant|><think>R</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+        let [on, off, later] = reasoned(&chat::GlmChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
