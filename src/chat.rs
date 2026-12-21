@@ -3482,6 +3482,11 @@ impl ChatFormat for RaonChat {
         let body = self.assistant_text(content, calls);
         if think { format!("\n</think>\n\n{body}") } else { body }
     }
+    fn assistant_text_reasoned(&self, reasoning: &str, content: &str, calls: &[ToolCall], _current: bool, _think: bool) -> Option<String> {
+        // Every reply's (`truncate_history_thinking` off, the default):
+        // `<think>\nREASONING\n</think>\n\n` (trimmed).
+        Some(format!("{}\n</think>\n\n{}", reasoning.trim(), self.assistant_text(content, calls)))
+    }
 }
 
 /// Ripple (Ricursive): ChatML turns written as they are (nothing trimmed) and a generation prompt

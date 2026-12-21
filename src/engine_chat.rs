@@ -2520,6 +2520,17 @@ mod template_match {
         }
     }
 
+    /// Raon: every past reply keeps its reasoning, `<think>\nR\n</think>\n\n`, thinking or
+    /// not. Before: an empty block.
+    #[test]
+    fn raon_keeps_the_reasoning() {
+        let reply = "<|im_start|>assistant\n<think>\nR\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let [on, off, later] = reasoned(&chat::RaonChat);
+        for p in [on, off, later] {
+            assert!(p.contains(reply), "{p}");
+        }
+    }
+
     /// Mistral Large 4: a user message right after tool results follows `[/TOOL_RESULTS]` at
     /// once, as in its template. Before: `[/TOOL_RESULTS]</s>[INST]`, the `</s>` that ends a
     /// reply where none was. A call's arguments are JSON as the template's `tojson` writes it
