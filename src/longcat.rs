@@ -184,6 +184,7 @@ impl LongcatConfig {
     }
 
     pub fn from_json(t: &Value) -> Result<Self> {
+        crate::config::check_sizes(t)?;
         let need = |k: &str| -> Result<usize> {
             t.get(k)
                 .and_then(Value::as_u64)
@@ -278,8 +279,12 @@ impl LongcatConfig {
                 let split = opt("oe_split_num")
                     .or_else(|| opt("emb_split_num"))
                     .context("config.json: missing oe_split_num")?;
-                if neighbors < 2 || split == 0 {
+                if neighbors < 2 || split == 0 || neighbors > 1 << 16 || split > 1 << 16 {
                     bail!("oe_neighbor_num {neighbors} / oe_split_num {split}");
+                }
+                // (The tables' rows: within the vocabulary's bound.)
+                if !(r > 0.0 && vocab_size as f64 * r <= (1u64 << 32) as f64) {
+                    bail!("oe_vocab_size_ratio {r}");
                 }
                 if t.get("embP").is_some_and(|v| !v.is_null()) {
                     bail!("embP (padded n-gram tables) is not supported");

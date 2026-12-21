@@ -342,6 +342,7 @@ impl QwenMmConfig {
     /// None when `config.json` has no Qwen-style `vision_config`.
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         let raw: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+        crate::config::check_sizes(&raw)?;
         if raw.get("model_type").and_then(|v| v.as_str()) == Some("minimax_m3_vl") {
             return Self::minimax_m3(&raw);
         }

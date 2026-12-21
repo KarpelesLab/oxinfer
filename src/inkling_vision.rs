@@ -54,6 +54,7 @@ impl Inkling2VisionConfig {
             return Ok(None);
         };
         let raw: Value = serde_json::from_slice(&bytes)?;
+        crate::config::check_sizes(&raw)?;
         if !matches!(raw.get("model_type").and_then(Value::as_str), Some("inkling2" | "inkling2_loop")) {
             return Ok(None);
         }

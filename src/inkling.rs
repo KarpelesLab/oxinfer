@@ -180,6 +180,7 @@ impl Inkling2Config {
     }
 
     pub fn from_json(raw: &Value) -> Result<Self> {
+        crate::config::check_sizes(raw)?;
         let mt = raw.get("model_type").and_then(Value::as_str).unwrap_or("");
         if !is_model_type(mt) {
             bail!("model_type {mt:?} is not an Inkling-2 model");

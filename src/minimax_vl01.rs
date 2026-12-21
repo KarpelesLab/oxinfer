@@ -48,6 +48,7 @@ impl Vl01Config {
             return Ok(None);
         };
         let raw: serde_json::Value = serde_json::from_slice(&b)?;
+        crate::config::check_sizes(&raw)?;
         if raw.get("model_type").and_then(|v| v.as_str()) != Some("minimax_vl_01") {
             return Ok(None);
         }

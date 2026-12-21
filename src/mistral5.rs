@@ -342,6 +342,7 @@ impl Mistral5Config {
 
     /// From `params.json` (with `"gguf": true`: tensors named and laid out as in a GGUF file).
     pub fn from_json(p: &Value) -> Result<Self> {
+        crate::config::check_sizes(p)?;
         let u = |v: &Value, k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("mistral_large5: no {k}"));
         let gguf = p["gguf"].as_bool().unwrap_or(false);
         let pattern = p["hybrid_layer_pattern"]

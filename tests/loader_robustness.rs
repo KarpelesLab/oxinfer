@@ -1239,6 +1239,293 @@ fn config_engram_sizes_that_overflow() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Model folders: a family's config.json against its weights
+
+/// The tiny model folders the engine loads, one per family (and form) with a fixture.
+fn model_dirs() -> Vec<(&'static str, PathBuf)> {
+    let root = scratch("loader-models");
+    let mut out = Vec::new();
+    let mut add = |name: &'static str, write: &dyn Fn(&Path)| {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        write(&d);
+        out.push((name, d));
+    };
+    use oxinfer::*;
+    add("llama", &|d| qwen::tiny::write_dense(d, true).unwrap());
+    add("qwen3", &|d| qwen::tiny::write_dense(d, false).unwrap());
+    add("qwen35moe", &|d| qwen::tiny::write(d, true, true).unwrap());
+    add("qwen4", &|d| qwen::tiny::write_qwen4(d, false).unwrap());
+    add("minicpm", &|d| minicpm::tiny::write(d).unwrap());
+    add("mistral5", &|d| drop(mistral5::tiny::write_engine_model(d).unwrap()));
+    add("mistral5-vision", &|d| drop(mistral5::tiny::write_engine_model_vision(d).unwrap()));
+    add("mistral4", &|d| drop(mistral4::tiny::write_tiny(d, json!({})).unwrap()));
+    add("ds4", &|d| drop(deepseek4::tiny::write_chat(d, false, json!({})).unwrap()));
+    add("ds41", &|d| drop(deepseek4::tiny::write_chat(d, true, json!({})).unwrap()));
+    add("ds4-vision", &|d| drop(deepseek4::tiny::write_chat_vision(d, json!({})).unwrap()));
+    add("glimmer", &|d| glimmer::tiny::write_engine_model(d).unwrap());
+    add("nemotron", &|d| nemotron::tiny::write_engine_model(d, json!({})));
+    add("kimi", &|d| kimi::tiny::write_engine_model(d));
+    add("inkling", &|d| inkling::tiny::write_tiny(d, 3).unwrap());
+    add("inkling-vision", &|d| inkling::tiny::write_tiny_vision(d, 3).unwrap());
+    add("glm5", &|d| drop(glm5::tiny::write_engine_model_with(d, false, json!({}))));
+    add("longcat", &|d| longcat::tiny::write_engine_model_with(d, json!({})));
+    add("raon", &|d| raon::tiny::write_engine_model(d));
+    add("ripple", &|d| ripple::tiny::write_engine_model(d));
+    out
+}
+
+/// Loads the model folder `dir` on the CPU and, when it loads, runs two steps of a completion.
+/// Ok(true): loaded and ran; Ok(false): refused; Err: a panic, an allocation past the bound or
+/// a hang.
+fn load_model(dir: &Path, image: bool) -> Result<bool, String> {
+    let mut o = oxinfer::engine::EngineOptions::default();
+    o.set("device", "cpu").unwrap();
+    o.set("prompt_cache", "off").unwrap();
+    o.set("draft", "none").unwrap();
+    let start = Instant::now();
+    let (r, peak) = measured(|| {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Ok(mut e) = oxinfer::engine::Engine::load(dir.to_str().unwrap(), &o) else {
+                return false;
+            };
+            e.config_mut().max_tokens = 2;
+            if image {
+                let mut a = oxinfer::engine::Attachments::default();
+                a.images.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jpeg_420.jpg"));
+                let _ = e.send_with_media("ab", &a, &mut |_| oxinfer::engine::Flow::Continue);
+            } else {
+                let _ = e.complete("ab", &mut |_| oxinfer::engine::Flow::Continue);
+            }
+            true
+        }));
+        r.map_err(|p| {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })
+    });
+    let took = start.elapsed();
+    match r {
+        None => Err("panicked".into()),
+        Some(Err(msg)) => Err(format!("panicked: {msg}")),
+        Some(Ok(_)) if peak > 512 << 20 => Err(format!("allocated {peak} bytes")),
+        Some(Ok(_)) if took > Duration::from_secs(20) => Err(format!("took {took:?}")),
+        Some(Ok(ok)) => Ok(ok),
+    }
+}
+
+/// The JSON pointers of the numbers of `v` (`arrays`: of its arrays and objects).
+fn numbers(v: &Value, at: String, out: &mut Vec<String>, arrays: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            if !at.is_empty() {
+                arrays.push(at.clone());
+            }
+            m.iter()
+                .for_each(|(k, v)| numbers(v, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out, arrays))
+        }
+        Value::Array(a) => {
+            arrays.push(at.clone());
+            // (Long arrays: their first entries.)
+            a.iter()
+                .take(4)
+                .enumerate()
+                .for_each(|(i, v)| numbers(v, format!("{at}/{i}"), out, arrays))
+        }
+        Value::Number(_) => out.push(at),
+        _ => {}
+    }
+}
+
+/// Values of a family's config that crashed, hung or over-allocated at load (or in the first
+/// steps) before the checks (found by `sweep_model_configs`): each must be an error now.
+#[test]
+fn family_configs_with_bad_sizes_are_errors() {
+    let cases: &[(&str, &str, Value)] = &[
+        ("llama", "/hidden_size", json!(u64::MAX)),
+        ("llama", "/vocab_size", json!(u64::MAX)),
+        ("qwen35moe", "/rope_parameters/partial_rotary_factor", json!(3)),
+        ("qwen35moe", "/linear_num_value_heads", json!(u64::MAX)),
+        ("qwen4", "/text_config/indexer_compress_ratio", json!(0)),
+        ("qwen4", "/text_config/ngram_size", json!(1)),
+        ("qwen4", "/text_config/heads_per_ngram", json!(0)),
+        ("qwen4", "/text_config/hc_count", json!(u64::MAX)),
+        ("qwen4", "/text_config/rope_parameters/mrope_section/1", json!(u64::MAX)),
+        ("minicpm", "/num_hidden_layers", json!(1u64 << 32)),
+        ("mistral5", "/gdp/qk_head_dim", json!(u64::MAX)),
+        ("mistral5", "/gdp/num_householder", json!(u64::MAX)),
+        ("mistral5-vision", "/vision_encoder/num_attention_heads", json!(3)),
+        ("ds4", "/o_groups", json!(0)),
+        ("ds4", "/swiglu_limit", json!(-1)),
+        ("ds4", "/sliding_window", json!(u64::MAX)),
+        ("ds4", "/compress_ratios/2", json!(u64::MAX)),
+        ("ds41", "/text_config/engram_n_heads", json!(1u64 << 20)),
+        ("ds4-vision", "/text_config/num_experts_per_tok", json!(0)),
+        ("ds4-vision", "/vision_config/downsample_ratio", json!(1u64 << 32)),
+        ("nemotron", "/ssm_state_size", json!(u64::MAX)),
+        ("nemotron", "/mamba_head_dim", json!(u64::MAX)),
+        ("kimi", "/text_config/num_experts_per_token", json!(0)),
+        ("kimi", "/text_config/dsa_config/index_num_heads", json!(u64::MAX)),
+        ("inkling", "/text_config/unpadded_vocab_size", json!(0)),
+        ("inkling", "/text_config/loop_num_passes", json!(1u64 << 20)),
+        ("inkling", "/text_config/rel_extent", json!(u64::MAX)),
+        ("inkling-vision", "/vision_config/posemb_grid_size", json!(1u64 << 32)),
+        ("longcat", "/oe_vocab_size_ratio", json!(1e300)),
+        ("longcat", "/zero_expert_num", json!(u64::MAX)),
+        ("raon", "/raon_mhc_streams", json!(1u64 << 32)),
+        ("ripple", "/ffn_clamp_threshold", json!(-1)),
+    ];
+    let models = model_dirs();
+    // (A case that hangs fails the test rather than holding it.)
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut current = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(c) if c.is_empty() => return,
+                Ok(c) => current = c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("HANG on {current}");
+                    std::process::exit(3);
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let mut bad = Vec::new();
+    for (name, p, v) in cases {
+        let (_, dir) = models.iter().find(|m| m.0 == *name).unwrap();
+        let file = ["config.json", "params.json"]
+            .into_iter()
+            .map(|f| dir.join(f))
+            .find(|p| p.exists())
+            .unwrap();
+        let base = std::fs::read(&file).unwrap();
+        let mut c: Value = serde_json::from_slice(&base).unwrap();
+        *c.pointer_mut(p).unwrap_or_else(|| panic!("{name} {p}")) = v.clone();
+        std::fs::write(&file, serde_json::to_vec(&c).unwrap()).unwrap();
+        tx.send(format!("{name} {p} = {v}")).unwrap();
+        let r = load_model(dir, name.ends_with("vision"));
+        std::fs::write(&file, &base).unwrap();
+        // (A vision tower loads with its first image: its error is the reply's, after the load.)
+        if r != Ok(false) && !(name.ends_with("vision") && r.is_ok()) {
+            bad.push(format!("{name} {p} = {v}: {r:?}"));
+        }
+    }
+    tx.send(String::new()).unwrap();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+#[ignore = "every number of every family's tiny config.json set to edge values, the model loaded and run"]
+fn sweep_model_configs() {
+    let only = std::env::var("SWEEP_ONLY").ok();
+    // A case that hangs ends the process, named.
+    static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some((t, c)) = CASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && t.elapsed() > Duration::from_secs(60)
+            {
+                eprintln!("HANG on {c}");
+                std::process::exit(3);
+            }
+        }
+    });
+    let mut failures = Vec::new();
+    let (mut runs, start) = (0usize, Instant::now());
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var("SWEEP_VERBOSE").is_ok() {
+            eprintln!("  panic at {:?}", info.location());
+        }
+    }));
+    let mut from = std::env::var("SWEEP_FROM").ok();
+    for (name, dir) in model_dirs() {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|o| o == name)) || from.as_deref().is_some_and(|f| f != name) {
+            continue;
+        }
+        from = None;
+        let file = ["config.json", "params.json"]
+            .into_iter()
+            .map(|f| dir.join(f))
+            .find(|p| p.exists())
+            .unwrap();
+        let base: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let image = name.ends_with("vision");
+        match load_model(&dir, image) {
+            Ok(true) => {}
+            r => panic!("{name}: the fixture does not load: {r:?}"),
+        }
+        let (mut ptrs, mut containers) = (Vec::new(), Vec::new());
+        numbers(&base, String::new(), &mut ptrs, &mut containers);
+        let values = [
+            json!(0),
+            json!(1),
+            json!(3),
+            json!(1u64 << 20),
+            json!(1u64 << 32),
+            json!(u64::MAX),
+            json!(-1),
+            json!(1e300),
+        ];
+        // Each number set to each value, each container emptied, each key removed.
+        let cases = ptrs
+            .iter()
+            .flat_map(|p| values.iter().map(move |v| (p.clone(), Some(v.clone()))))
+            .chain(containers.iter().map(|p| (p.clone(), None)))
+            .chain(
+                ptrs.iter()
+                    .chain(&containers)
+                    .map(|p| (p.clone(), Some(Value::String("<removed>".into())))),
+            );
+        for (p, v) in cases {
+            {
+                let mut c = base.clone();
+                match &v {
+                    Some(Value::String(_)) => {
+                        let (parent, key) = p.rsplit_once('/').unwrap();
+                        let parent = if parent.is_empty() { Some(&mut c) } else { c.pointer_mut(parent) };
+                        match parent.unwrap() {
+                            Value::Object(m) => drop(m.remove(&key.replace("~1", "/").replace("~0", "~"))),
+                            Value::Array(a) => drop(a.remove(key.parse::<usize>().unwrap())),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Some(v) => *c.pointer_mut(&p).unwrap() = v.clone(),
+                    None => match c.pointer_mut(&p).unwrap() {
+                        Value::Array(a) => a.clear(),
+                        Value::Object(m) => m.clear(),
+                        _ => unreachable!(),
+                    },
+                }
+                let v = v.map_or("emptied".to_string(), |v| v.to_string());
+                std::fs::write(&file, serde_json::to_vec(&c).unwrap()).unwrap();
+                runs += 1;
+                if std::env::var("SWEEP_VERBOSE").is_ok() {
+                    eprintln!("case {name} {p} = {v}");
+                }
+                *CASE.lock().unwrap() = Some((Instant::now(), format!("{name} {p} = {v}")));
+                let r = load_model(&dir, image);
+                *CASE.lock().unwrap() = None;
+                if let Err(e) = r {
+                    let line = format!("{name} {p} = {v}: {e}");
+                    eprintln!("FOUND {line}");
+                    failures.push(line);
+                }
+            }
+        }
+        std::fs::write(&file, serde_json::to_vec(&base).unwrap()).unwrap();
+    }
+    std::panic::set_hook(prev);
+    eprintln!("{runs} loads in {:?}, {} failures", start.elapsed(), failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
 // The fuzzer
 
 /// xorshift64*: a fixed sequence from the seed.
@@ -1433,7 +1720,12 @@ enum Kind {
     Config,
     /// A `torch.save` zip: mutated as bytes, or its pickle mutated and zipped again.
     Torch,
+    /// The config of model folder `MODELS[i]`, loaded with its weights and run.
+    Model(usize),
 }
+
+/// The model folders of the `Kind::Model` seeds.
+static MODELS: std::sync::OnceLock<Vec<(&'static str, PathBuf)>> = std::sync::OnceLock::new();
 
 struct Seed {
     kind: Kind,
@@ -1535,6 +1827,19 @@ fn seeds() -> Vec<Seed> {
     oxinfer::kimi::tiny::write_engine_model(&km);
     add_dir(&mut add, "kimi", &km);
     add(Kind::Tiktoken, "tiktoken".into(), tiktoken_model(40, 3).into_bytes());
+    // (Loading a model takes longer than parsing a header: the folders are seeds of their own,
+    // where `LOADER_FUZZ_MODELS` is not 0.)
+    if std::env::var("LOADER_FUZZ_MODELS").as_deref() != Ok("0") {
+        let models = MODELS.get_or_init(model_dirs);
+        for (i, (name, dir)) in models.iter().enumerate() {
+            let file = ["config.json", "params.json"]
+                .into_iter()
+                .map(|f| dir.join(f))
+                .find(|p| p.exists())
+                .unwrap();
+            add(Kind::Model(i), format!("model/{name}"), std::fs::read(file).unwrap());
+        }
+    }
     out
 }
 
@@ -1578,6 +1883,21 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
             std::fs::write(dir.join("tiktoken.model"), b).unwrap();
             if let Ok(t) = oxinfer::kimi::tiktoken_tokenizer(dir) {
                 use_tokenizer(&t);
+            }
+        }
+        Kind::Model(i) => {
+            let (name, dir) = &MODELS.get().unwrap()[i];
+            let file = ["config.json", "params.json"]
+                .into_iter()
+                .map(|f| dir.join(f))
+                .find(|p| p.exists())
+                .unwrap();
+            let keep = std::fs::read(&file).unwrap();
+            std::fs::write(&file, b).unwrap();
+            let r = load_model(dir, name.ends_with("vision"));
+            std::fs::write(&file, keep).unwrap();
+            if let Err(e) = r {
+                panic!("{e}");
             }
         }
         Kind::Config => {
@@ -1654,7 +1974,7 @@ fn fuzz_loaders() {
     }));
     while Instant::now() < deadline && failures.len() < 20 {
         let s = &seeds[runs % seeds.len()];
-        let json = matches!(s.kind, Kind::TokenizerJson | Kind::Tekken | Kind::Config);
+        let json = matches!(s.kind, Kind::TokenizerJson | Kind::Tekken | Kind::Config | Kind::Model(_));
         let entries = matches!(s.kind, Kind::Torch).then(|| zip_read(&s.bytes)).flatten();
         let b = match serde_json::from_slice::<Value>(&s.bytes) {
             _ if entries.is_some() && r.chance(80) => {
@@ -1683,7 +2003,10 @@ fn fuzz_loaders() {
         let took = start.elapsed();
         let why = match ok {
             None => Some(format!("panic at {}", LAST.lock().unwrap_or_else(|e| e.into_inner()))),
-            Some(()) if peak > budget(b.len()) => Some(format!("allocated {peak} bytes")),
+            // (A model's own weights count, not only the config's bytes.)
+            Some(()) if peak > budget(b.len()).max(if matches!(s.kind, Kind::Model(_)) { 512 << 20 } else { 0 }) => {
+                Some(format!("allocated {peak} bytes"))
+            }
             Some(()) if took > Duration::from_secs(10) => Some(format!("took {took:?}")),
             _ => None,
         };

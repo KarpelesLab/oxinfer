@@ -129,6 +129,7 @@ impl Glm5Config {
     }
 
     pub fn from_json(raw: &Value) -> Result<Self> {
+        crate::config::check_sizes(raw)?;
         let t = raw.get("text_config").filter(|v| v.is_object()).unwrap_or(raw);
         let mt = t
             .get("model_type")

@@ -52,6 +52,7 @@ pub fn load(dir: &Path) -> Result<Option<(Ds41VisionConfig, u32)>> {
         return Ok(None);
     };
     let raw: Value = serde_json::from_slice(&bytes)?;
+    crate::config::check_sizes(&raw)?;
     if raw.get("model_type").and_then(Value::as_str) != Some("deepseek_v41") {
         return Ok(None);
     }

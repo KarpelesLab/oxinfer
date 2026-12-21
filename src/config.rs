@@ -189,6 +189,163 @@ pub fn check_layer_count(n: usize) -> Result<()> {
     Ok(())
 }
 
+/// The sizes a config may give, by key, wherever the key is (the root, `text_config`,
+/// `vision_config`, ...): (keys, the largest value, whether 0 is refused). The loaders size
+/// tables and products of these before the weights are read, and divide by some: a damaged
+/// value must be an error, not an overflow, a division by zero or an allocation of terabytes.
+/// The bounds are far above every released model (the widest hidden size is ~2^15, the largest
+/// vocabulary ~2^18, the most experts 2^10), and keep a product of three sizes within 64 bits.
+const SIZE_BOUNDS: &[(&[&str], u64, bool)] = &[
+    // (Not `head_dim`: GLM-5.3-Flash's config gives 0, its heads' widths being `qk_head_dim`.)
+    (&["hidden_size", "vocab_size", "num_attention_heads"], 0, true),
+    (
+        &[
+            "hidden_size",
+            "intermediate_size",
+            "moe_intermediate_size",
+            "shared_expert_intermediate_size",
+            "head_dim",
+            "kv_lora_rank",
+            "q_lora_rank",
+            "qk_rope_head_dim",
+            "qk_nope_head_dim",
+            "v_head_dim",
+            "linear_key_head_dim",
+            "linear_value_head_dim",
+            "linear_conv_kernel_dim",
+            "index_head_dim",
+            "o_lora_rank",
+            "dim",
+            "hidden_dim",
+            "d_model",
+            "n_embd",
+            "ffn_dim",
+            "d_ff",
+            "ffn_hidden_size",
+            "moe_inter_dim",
+            "inter_dim",
+            "embed_dim",
+            "projection_dim",
+            "patch_size",
+            "spatial_merge_size",
+            "image_size",
+            "num_channels",
+            "out_hidden_size",
+            "indexer_head_dim",
+            "ple_embed_dim",
+            "ple_conv_kernel_size",
+            "qk_head_dim",
+            "conv_kernel_size",
+            "engram_head_dim",
+            "mamba_head_dim",
+            "ssm_state_size",
+            "moe_shared_expert_intermediate_size",
+            "short_conv_kernel_size",
+            "swa_head_dim",
+            "d_rel",
+            "rel_extent",
+            "per_layer_embedding_dim",
+        ],
+        1 << 20,
+        false,
+    ),
+    (
+        &[
+            "num_attention_heads",
+            "num_key_value_heads",
+            "num_heads",
+            "num_kv_heads",
+            "n_heads",
+            "n_kv_heads",
+            "n_head",
+            "linear_num_key_heads",
+            "linear_num_value_heads",
+            "index_n_heads",
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "n_experts",
+            "num_experts_per_tok",
+            "n_shared_experts",
+            "num_shared_experts",
+            "moe_topk",
+            "n_group",
+            "topk_group",
+            "n_activated_experts",
+            "hc_count",
+            "hc_lowrank",
+            "indexer_n_heads",
+            "ngram_size",
+            "heads_per_ngram",
+            "num_hidden_layers",
+            "num_layers",
+            "n_layers",
+            "n_layer",
+            "mtp_num_hidden_layers",
+            "num_nextn_predict_layers",
+            "num_householder",
+            "engram_n_heads",
+            "engram_max_ngram_size",
+            "o_groups",
+            "num_experts_per_token",
+            "index_num_heads",
+            "zero_expert_num",
+            "raon_mhc_streams",
+            "downsample_ratio",
+            "posemb_grid_size",
+        ],
+        1 << 16,
+        false,
+    ),
+    (
+        &["vocab_size", "n_vocab", "engram_vocab_size", "unpadded_vocab_size"],
+        1 << 24,
+        false,
+    ),
+    (&["unpadded_vocab_size"], 0, true),
+    (&["sliding_window", "sliding_window_size"], 1 << 32, false),
+    // Passes over the same layers for each token.
+    (&["loop_num_passes"], 256, false),
+];
+
+/// Refuses a config (the whole JSON of `config.json` or `params.json`) with a size out of its
+/// bounds, wherever it is: widths up to 2^20, head, expert and layer counts up to 2^16,
+/// vocabularies up to 2^24, windows up to 2^32; a hidden size, vocabulary or head count of 0;
+/// a `partial_rotary_factor` outside 0 to 1.
+pub fn check_sizes(v: &serde_json::Value) -> Result<()> {
+    fn walk(v: &serde_json::Value, depth: usize) -> Result<()> {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    // A fraction of the head's dimensions.
+                    if k == "partial_rotary_factor"
+                        && let Some(f) = x.as_f64()
+                        && !(0.0..=1.0).contains(&f)
+                    {
+                        bail!("config: implausible {k} {f}");
+                    }
+                    if let Some(n) = x.as_u64() {
+                        for (keys, max, nonzero) in SIZE_BOUNDS {
+                            // (0 refused in a model's own config and its sub-configs only.)
+                            let zero = *nonzero && n == 0 && depth <= 1;
+                            if keys.contains(&k.as_str()) && (zero || (*max > 0 && n > *max)) {
+                                bail!("config: implausible {k} {n}");
+                            }
+                        }
+                    }
+                    if depth < 8 {
+                        walk(x, depth + 1)?;
+                    }
+                }
+            }
+            serde_json::Value::Array(a) if depth < 8 => a.iter().try_for_each(|x| walk(x, depth + 1))?,
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(v, 0)
+}
+
 impl TextConfig {
     pub fn load(dir: &Path) -> Result<Self> {
         let raw: serde_json::Value = if crate::gguf::is_gguf(dir) {
@@ -201,6 +358,7 @@ impl TextConfig {
 
     /// From a `config.json` object (its `text_config` when it has one).
     pub fn from_json(raw: serde_json::Value) -> Result<Self> {
+        check_sizes(&raw)?;
         let mt = raw.get("model_type").and_then(|v| v.as_str()).unwrap_or_default();
         let gemma3 = mt == "gemma3" || mt == "gemma3_text";
         let glimmer = crate::glimmer::is_model_type(mt);
@@ -868,6 +1026,7 @@ impl QwenConfig {
     /// The configuration from the contents of a `config.json` (`gguf`: built from a GGUF header,
     /// whose tensors follow llama.cpp's conventions).
     pub(crate) fn from_json(raw: serde_json::Value, gguf: bool) -> Result<Self> {
+        check_sizes(&raw)?;
         let mt = raw.get("model_type").and_then(|v| v.as_str());
         let granite = mt == Some("granite");
         let llama = mt == Some("llama") || granite;
@@ -1016,7 +1175,31 @@ impl QwenConfig {
         if cfg.layer_types.as_ref().unwrap().len() != cfg.num_hidden_layers {
             bail!("layer_types length mismatch");
         }
+        cfg.check()?;
         Ok(cfg)
+    }
+
+    /// The values the model divides by or indexes with, checked once parsed.
+    fn check(&self) -> Result<()> {
+        // (Three axes: time, height, width.)
+        if let Some(s) = self.mrope_section()
+            && (s.len() < 3 || s.iter().any(|&x| x > 1 << 20))
+        {
+            bail!("config: bad mrope_section {s:?}");
+        }
+        if self.is_exp() {
+            if self.indexer_budget > 0 && self.indexer_compress_ratio == 0 {
+                bail!("config: indexer_compress_ratio 0");
+            }
+            if !self.ple_layer_ids.is_empty() && (self.ngram_size < 2 || self.heads_per_ngram == 0) {
+                bail!(
+                    "config: ngram_size {} with {} heads per n-gram",
+                    self.ngram_size,
+                    self.heads_per_ngram
+                );
+            }
+        }
+        Ok(())
     }
     pub fn is_full(&self, l: usize) -> bool {
         matches!(
@@ -1274,6 +1457,7 @@ impl Mistral4Config {
         } else {
             serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?
         };
+        check_sizes(&raw)?;
         let text = raw.get("text_config").cloned().unwrap_or(raw);
         let mut c: Mistral4Config = serde_json::from_value(text.clone()).context("parse mistral_large4 text config")?;
         check_layer_count(c.num_hidden_layers)?;
@@ -1665,6 +1849,7 @@ impl DeepSeek4Config {
     }
 
     pub fn from_json(mut raw: serde_json::Value) -> Result<Self> {
+        check_sizes(&raw)?;
         // DeepSeek V4.1: the text model's keys are in `text_config`.
         if raw.get("model_type").and_then(|v| v.as_str()) == Some("deepseek_v41") {
             let mut text = raw.get("text_config").cloned().unwrap_or_else(|| raw.clone());
@@ -1700,6 +1885,13 @@ impl DeepSeek4Config {
         }
         if c.hc_mult == 0 || !c.qk_rope_head_dim.is_multiple_of(2) {
             bail!("deepseek_v4: bad hyper-connection or rotary settings");
+        }
+        // (Divided by, a clamp's bounds, multiplied by positions.)
+        if c.o_groups == 0 || c.swiglu_limit < 0.0 || c.compress_ratios.iter().any(|&r| r > 1 << 16) {
+            bail!("deepseek_v4: bad output groups, SwiGLU limit or compression rates");
+        }
+        if c.num_experts_per_tok == 0 || c.num_experts_per_tok > c.n_routed_experts {
+            bail!("deepseek_v4: {} experts per token of {}", c.num_experts_per_tok, c.n_routed_experts);
         }
         Ok(c)
     }

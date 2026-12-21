@@ -97,6 +97,7 @@ impl RippleConfig {
     }
 
     pub fn from_json(raw: serde_json::Value) -> Result<Self> {
+        crate::config::check_sizes(&raw)?;
         let c: RippleConfig = serde_json::from_value(raw).context("parse the Ripple config")?;
         if let Some(lt) = &c.layer_types {
             if lt.len() != c.num_hidden_layers {
@@ -105,6 +106,9 @@ impl RippleConfig {
             if let Some(bad) = lt.iter().find(|t| !matches!(t.as_str(), "sliding_attention" | "full_attention")) {
                 bail!("ripple: layer type {bad:?} is not supported");
             }
+        }
+        if c.ffn_clamp_threshold.is_some_and(|t| t < 0.0) {
+            bail!("ripple: negative ffn_clamp_threshold");
         }
         // (The modeling code has SiLU only, whatever `hidden_act` says.)
         if c.hidden_act != "silu" {

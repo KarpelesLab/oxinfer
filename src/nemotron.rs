@@ -132,6 +132,7 @@ impl NemotronConfig {
     }
 
     pub fn from_json(raw: &Value) -> Result<Self> {
+        crate::config::check_sizes(raw)?;
         // A speech LM keeps the language model's config under `text_config` (transformers) and
         // `llm_config` (NeMo).
         let t = ["text_config", "llm_config"]

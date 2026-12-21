@@ -2864,6 +2864,13 @@ impl Engine {
             bail!("{}: an embedding model; use oxinfer::embed::Embedder", dir.display());
         }
         let model_type = config::model_type(&dir)?;
+        // (Each family's parser checks its config too; this covers those that read sizes from
+        // config.json on their own.)
+        if let Ok(b) = crate::fsx::read(&dir.join("config.json"))
+            && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&b)
+        {
+            config::check_sizes(&raw).with_context(|| dir.join("config.json").display().to_string())?;
+        }
         let family = match model_type.as_str() {
             "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Family::Gemma4,
             "gemma3" | "gemma3_text" => Family::Gemma3,

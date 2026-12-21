@@ -83,6 +83,7 @@ impl PixtralConfig {
             return Ok(None);
         };
         let c: serde_json::Value = serde_json::from_slice(&b)?;
+        crate::config::check_sizes(&c)?;
         let v = &c["vision_config"];
         if v.get("model_type").and_then(|t| t.as_str()) != Some("pixtral") {
             return Ok(None);
@@ -127,6 +128,7 @@ impl PixtralConfig {
     /// None without one.
     fn from_params(dir: &Path) -> Result<Option<Self>> {
         let c: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("params.json"))?)?;
+        crate::config::check_sizes(&c)?;
         let v = &c["vision_encoder"];
         if !v.is_object() {
             return Ok(None);
@@ -328,6 +330,16 @@ impl<'a> PixtralTower<'a> {
     /// Loads the tower from `files` (the checkpoint, or an opened mmproj GGUF), producing
     /// `text_hidden`-wide tokens.
     pub fn load(cfg: PixtralConfig, files: &'a ModelFiles, text_hidden: usize) -> Result<Self> {
+        // (Rotary halves of each head's width.)
+        let nh = cfg.num_attention_heads;
+        if nh == 0
+            || !cfg.hidden_size.is_multiple_of(nh)
+            || !cfg.head_dim().is_multiple_of(2)
+            || cfg.patch_size == 0
+            || cfg.spatial_merge_size == 0
+        {
+            bail!("Pixtral vision: bad head, patch or merge sizes");
+        }
         let gguf = files.has("v.patch_embd.weight");
         let (h, p, inter) = (cfg.hidden_size, cfg.patch_size, cfg.intermediate_size);
         let mm = cfg.spatial_merge_size * cfg.spatial_merge_size;

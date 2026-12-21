@@ -123,6 +123,7 @@ impl RaonConfig {
     }
 
     pub fn from_json(raw: serde_json::Value) -> Result<Self> {
+        crate::config::check_sizes(&raw)?;
         let c: RaonConfig = serde_json::from_value(raw).context("parse the Raon-1 config")?;
         let n = c.num_hidden_layers;
         let r = &c.rda_config;

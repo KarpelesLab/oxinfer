@@ -180,6 +180,7 @@ impl KimiConfig {
     }
 
     pub fn from_json(raw: serde_json::Value) -> Result<Self> {
+        crate::config::check_sizes(&raw)?;
         let text = raw.get("text_config").cloned().unwrap_or(raw);
         let c: KimiConfig = serde_json::from_value(text).context("parse the Kimi text config")?;
         crate::config::check_layer_count(c.num_hidden_layers)?;
@@ -223,6 +224,9 @@ impl KimiConfig {
             }
             if c.num_experts_per_token.is_none() || c.moe_intermediate_size.is_none() {
                 bail!("kimi: num_experts without num_experts_per_token / moe_intermediate_size");
+            }
+            if c.num_experts_per_token.is_some_and(|k| k == 0 || Some(k) > c.num_experts) {
+                bail!("kimi: num_experts_per_token must be 1 to num_experts");
             }
         }
         if let Some(d) = &c.dsa_config {
