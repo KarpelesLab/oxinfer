@@ -83,14 +83,16 @@ pub(super) struct ChainFns {
     thr: F,
     compact: F,
     cut: F,
+    more: F,
     /// The candidates `samp_cut` ranks (`CCAP` of its module).
     ccap: u32,
 }
 
-/// Most candidates of a cut draw on the device (`CCAP` of `cuda_chain.cu`, [`ChainFns::ccap`]:
-/// this or 4096 or 2048, as the device's shared memory per block allows `samp_cut`'s 12 bytes a
-/// candidate): past them the pass sets its flag, the host chooses and the pass after it is
-/// queued again with its token.
+/// Most candidates of a cut draw on the device at a time (`CCAP` of `cuda_chain.cu`,
+/// [`ChainFns::ccap`]: this or 4096 or 2048, as the device's shared memory per block allows
+/// `samp_cut`'s 12 bytes a candidate): past them without top-k `samp_more` ranks the next ones
+/// round after round (at most [`more_rounds`]); with top-k, or past those rounds, the pass sets
+/// its flag, the host chooses and the pass after it is queued again with its token.
 const CCAP: usize = 8192;
 
 /// What a one-token plan needs for chains: the kernels, the input rows' parameters (the
@@ -128,14 +130,17 @@ struct SampBufs {
     csum: u64,
     stash: [u64; 2],
     /// A cut draw's: the histogram of 2^16 counts (kept cleared), its scalars, its candidates
-    /// (above the threshold, then at it).
+    /// (above the threshold, then at it), and past `samp_cut`'s candidates their ids and prefix
+    /// sums in rank order (`samp_more`).
     hist: u64,
     sc: u64,
     cand: u64,
+    gid: u64,
+    gpw: u64,
 }
 
 impl SampBufs {
-    fn ptrs(&self) -> [u64; 8] {
+    fn ptrs(&self) -> [u64; 10] {
         [
             self.seen,
             self.w,
@@ -145,6 +150,8 @@ impl SampBufs {
             self.hist,
             self.sc,
             self.cand,
+            self.gid,
+            self.gpw,
         ]
     }
 }
@@ -195,9 +202,14 @@ impl CudaBackend {
                 let module = self.cached_module_as(&src, &format!("chain-{{sm}}-c{c}"), "chain.cu", false).ok()?;
                 let mut f = std::ptr::null_mut();
                 // SAFETY: a module of this context, a name of its source.
+                let shm =
+                    |f: *mut c_void| 12 * c <= 48 * 1024 || unsafe { self.cu.cuFuncSetAttribute(f, 8, (12 * c) as std::ffi::c_int) } == 0;
+                let mut f2 = std::ptr::null_mut();
                 (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c"samp_cut".as_ptr()) } == 0
-                    && (12 * c <= 48 * 1024 || unsafe { self.cu.cuFuncSetAttribute(f, 8, (12 * c) as std::ffi::c_int) } == 0))
-                    .then_some((module, c))
+                    && shm(f)
+                    && unsafe { self.cu.cuModuleGetFunction(&mut f2, module, c"samp_more".as_ptr()) } == 0
+                    && shm(f2))
+                .then_some((module, c))
             })?;
             let get = |name: &std::ffi::CStr| {
                 let mut f = std::ptr::null_mut();
@@ -218,11 +230,12 @@ impl CudaBackend {
                 get(c"samp_thr")?,
                 get(c"samp_compact")?,
                 get(c"samp_cut")?,
+                get(c"samp_more")?,
                 ccap,
             ])
         });
         v.map(
-            |[embed, part, fin, copy, pen, mark, w, draw, tau, hist, thr, compact, cut, ccap]| ChainFns {
+            |[embed, part, fin, copy, pen, mark, w, draw, tau, hist, thr, compact, cut, more, ccap]| ChainFns {
                 embed: embed as F,
                 part: part as F,
                 fin: fin as F,
@@ -236,6 +249,7 @@ impl CudaBackend {
                 thr: thr as F,
                 compact: compact as F,
                 cut: cut as F,
+                more: more as F,
                 ccap: ccap as u32,
             },
         )
@@ -401,7 +415,9 @@ struct SampArgs {
     hist: u64,
     sc: u64,
     cand: u64,
-    /// Most candidates of a cut draw on the device (at most [`ChainFns::ccap`]).
+    gid: u64,
+    gpw: u64,
+    /// Most candidates of a cut draw on the device at a time (at most [`ChainFns::ccap`]).
     cap: u32,
 }
 
@@ -412,6 +428,19 @@ fn cand_cap(ccap: u32) -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(ccap as usize, |c| c.min(ccap as usize))
+}
+
+/// Most rounds of `samp_more` (the next candidates of a cut draw past `samp_cut`'s, `cap` a
+/// round, each a few passes over the vocabulary by one block) before the host chooses
+/// (`OXINFER_CUDA_CHAIN_ROUNDS`; 0: none, the host chooses past `samp_cut`'s candidates).
+fn more_rounds() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_CHAIN_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+    })
 }
 
 /// Queues the choice of a sampled pass's token (`samp_*` of `cuda_chain.cu`) as `ds` chooses
@@ -433,6 +462,8 @@ fn samp_launch(be: &CudaBackend, f: &ChainFns, ds: &crate::sampler::DeviceSampli
         hist,
         sc,
         cand,
+        gid,
+        gpw,
         cap,
     } = *a;
     let n = vocab as u32;
@@ -453,6 +484,9 @@ fn samp_launch(be: &CudaBackend, f: &ChainFns, ds: &crate::sampler::DeviceSampli
                     be.launch(f.draw, (1, 1), 1024, &mut args![w, n, csum, np, uslot, tok, flag, seen, pen])
                 } else {
                     let (filt, sel) = if (kk as usize) < vocab { (0u32, kk) } else { (1u32, cap) };
+                    // (Without top-k: past `cap` candidates with no cut, `samp_more` goes on.)
+                    let rounds = more_rounds();
+                    let more = (filt == 1 && rounds > 0) as u32;
                     (filt == 0 || be.launch(f.tau, (1, 1), 1024, &mut args![csum, np, n, top_p, min_p, sc]))
                         && be.launch(f.hist, (np, 1), 256, &mut args![logits, w, n, sc, filt, hist])
                         && be.launch(f.thr, (1, 1), 1024, &mut args![hist, sel, sc])
@@ -463,9 +497,19 @@ fn samp_launch(be: &CudaBackend, f: &ChainFns, ds: &crate::sampler::DeviceSampli
                             1024,
                             12 * f.ccap,
                             &mut args![
-                                logits, n, amax, inv_t, kk, top_p, min_p, sc, cand, uslot, tok, flag, stash, seen, pen, cap
+                                logits, n, amax, inv_t, kk, top_p, min_p, sc, cand, uslot, tok, flag, stash, seen, pen, cap, gid, gpw, more
                             ],
                         )
+                        && (more == 0
+                            || be.launch_shm(
+                                f.more,
+                                (1, 1, 1),
+                                1024,
+                                12 * f.ccap,
+                                &mut args![
+                                    logits, n, amax, inv_t, top_p, min_p, sc, w, uslot, tok, flag, stash, seen, pen, cap, gid, gpw, rounds
+                                ],
+                            ))
                 }
         }
 }
@@ -584,6 +628,8 @@ impl CudaPlan<'_> {
                     (1 << 16) * 4,
                     64,
                     2 * CCAP * 8,
+                    vocab * 4,
+                    vocab * 4,
                 ]
                 .map(|n| be.alloc_zeroed(n).unwrap_or(0));
                 if ps.contains(&0) {
@@ -602,6 +648,8 @@ impl CudaPlan<'_> {
                     hist: ps[5],
                     sc: ps[6],
                     cand: ps[7],
+                    gid: ps[8],
+                    gpw: ps[9],
                 });
             }
             let mut seen = vec![0u64; vocab.div_ceil(64)];
@@ -647,7 +695,10 @@ impl CudaPlan<'_> {
         let at = |k: usize, off: usize| (host + (k % 2) * per + off) as *mut u8;
         let np = vocab.div_ceil(1024) as u32;
         // Sampled passes: the kernels' arguments, the uniforms drawn so far.
-        let sb = rt.samp.as_ref().map(|b| (b.seen, b.w, b.csum, b.stash, [b.hist, b.sc, b.cand]));
+        let sb = rt
+            .samp
+            .as_ref()
+            .map(|b| (b.seen, b.w, b.csum, b.stash, [b.hist, b.sc, b.cand, b.gid, b.gpw]));
         let (mut samp, mut us) = (samp, Vec::<f32>::new());
         // The tokens seen as the kept passes leave them (a repetition penalty's).
         let penalized = samp.as_ref().is_some_and(|s| s.0.penalized());
@@ -806,7 +857,7 @@ impl CudaPlan<'_> {
                     be.launch(ch.f.part, (np, 1), 256, &mut args![lx, n, part])
                         && be.launch(ch.f.fin, (1, 1), 1024, &mut args![part, np, tok_out])
                 }
-                (Some(ds), Some((seen, w, csum, stash, [hist, sc, cand]))) => {
+                (Some(ds), Some((seen, w, csum, stash, [hist, sc, cand, gid, gpw]))) => {
                     let a = SampArgs {
                         logits: lx,
                         vocab,
@@ -822,6 +873,8 @@ impl CudaPlan<'_> {
                         hist,
                         sc,
                         cand,
+                        gid,
+                        gpw,
                         cap: cap as u32,
                     };
                     samp_launch(be, &ch.f, ds, &a)
@@ -1193,7 +1246,8 @@ mod tests {
             be.alloc_zeroed(64).unwrap(),
             be.alloc_zeroed(2 * CCAP * 8).unwrap(),
         );
-        let a = |vocab: usize| SampArgs {
+        let (tgid, tgpw) = (be.alloc_zeroed(vmax * 4).unwrap(), be.alloc_zeroed(vmax * 4).unwrap());
+        let a = |vocab: usize, cap: u32| SampArgs {
             logits: x,
             vocab,
             part,
@@ -1208,11 +1262,17 @@ mod tests {
             hist: thist,
             sc: tsc,
             cand: tcand,
-            cap: f.ccap,
+            gid: tgid,
+            gpw: tgpw,
+            cap,
         };
         let mut seed = 5u64;
         let mut checked = (0usize, 0usize);
-        for vocab in [1500usize, 32_000, 151_936, 262_144] {
+        // (The kernels' candidates, and 64: most cut draws past them, `samp_more`'s rounds.)
+        for (vocab, cap) in [1500usize, 32_000, 151_936, 262_144]
+            .into_iter()
+            .flat_map(|v| [(v, f.ccap), (v, 64)])
+        {
             let mut cases: Vec<(String, Vec<f32>)> = Vec::new();
             for spread in [3.0f32, 12.0, 40.0] {
                 cases.push((format!("spread {spread}"), (0..vocab).map(|_| lcg(&mut seed) * spread).collect()));
@@ -1283,11 +1343,12 @@ mod tests {
                         assert!(be.htod(x, logits));
                         assert!(be.htod(seen_d, &seen));
                         assert!(be.htod(slots + 16, &[u]));
-                        assert!(samp_launch(&be, &f, &ds, &a(vocab)));
+                        assert!(samp_launch(&be, &f, &ds, &a(vocab, cap)));
                         let mut got = [0u32; 8];
                         assert!(unsafe { be.cu.cuMemcpyDtoH_v2(got.as_mut_ptr() as *mut c_void, slots, 32) } == 0);
                         let want = ds.pick(&pl, u);
-                        let what = format!("vocab {vocab}, {name}, t {temperature} k {top_k} p {top_p} min-p {min_p} pen {pen}, u {u}");
+                        let what =
+                            format!("vocab {vocab} cap {cap}, {name}, t {temperature} k {top_k} p {top_p} min-p {min_p} pen {pen}, u {u}");
                         if got[6] != 0 {
                             let mut st = vec![0f32; vocab];
                             assert!(be.dtoh(&mut st, stash));
@@ -1359,19 +1420,36 @@ mod tests {
                         seen: Vec::new(),
                     },
                 ),
+                (
+                    "T 3, top-p 0.95 (past the kernels' candidates: samp_more)",
+                    DeviceSampling {
+                        temperature: 3.0,
+                        top_k: 0,
+                        top_p: 0.95,
+                        min_p: 0.0,
+                        repetition_penalty: 1.0,
+                        seen: Vec::new(),
+                    },
+                ),
             ] {
                 assert!(be.htod(x, &logits));
                 assert!(be.htod(slots + 16, &[0.43f32]));
                 assert!(be.htod(seen_d, &vec![0u64; vocab.div_ceil(64)]));
                 let reps = 200;
-                assert!(samp_launch(&be, &f, &ds, &a(vocab)));
+                assert!(samp_launch(&be, &f, &ds, &a(vocab, f.ccap)));
                 assert!(unsafe { be.cu.cuCtxSynchronize() } == 0);
                 let t = std::time::Instant::now();
                 for _ in 0..reps {
-                    assert!(samp_launch(&be, &f, &ds, &a(vocab)));
+                    assert!(samp_launch(&be, &f, &ds, &a(vocab, f.ccap)));
                 }
                 assert!(unsafe { be.cu.cuCtxSynchronize() } == 0);
-                eprintln!("{name}: {:.1} us a pick", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                let mut got = [0u32; 8];
+                assert!(unsafe { be.cu.cuMemcpyDtoH_v2(got.as_mut_ptr() as *mut c_void, slots, 32) } == 0);
+                eprintln!(
+                    "{name}: {:.1} us a pick{}",
+                    t.elapsed().as_secs_f64() * 1e6 / reps as f64,
+                    if got[6] != 0 { " (left to the host)" } else { "" }
+                );
                 // Each kernel alone (the inputs as the pick left them).
                 let (n, np) = (vocab as u32, vocab.div_ceil(1024) as u32);
                 let inv_t = 1.0 / ds.temperature.max(1e-3);
@@ -1394,10 +1472,58 @@ mod tests {
                 time("draw", &|| {
                     be.launch(f.draw, (1, 1), 1024, &mut args![w, n, csum, np, uslot, tok, flag, seen_d, pen])
                 });
+                if ds.top_k == 0 && ds.top_p < 1.0 {
+                    // The cut draw's kernels, each with those before it.
+                    let (top_p, min_p, cap, kk, one, rounds) = (ds.top_p, ds.min_p, f.ccap, n, 1u32, more_rounds());
+                    let (sc, hist, cand) = (tsc, thist, tcand);
+                    let k = |upto: usize| {
+                        let steps: [&dyn Fn() -> bool; 6] = [
+                            &|| be.launch(f.tau, (1, 1), 1024, &mut args![csum, np, n, top_p, min_p, sc]),
+                            &|| be.launch(f.hist, (np, 1), 256, &mut args![x, w, n, sc, one, hist]),
+                            &|| be.launch(f.thr, (1, 1), 1024, &mut args![hist, cap, sc]),
+                            &|| be.launch(f.compact, (np, 1), 256, &mut args![x, w, n, sc, one, cand]),
+                            &|| {
+                                be.launch_shm(
+                                    f.cut,
+                                    (1, 1, 1),
+                                    1024,
+                                    12 * f.ccap,
+                                    &mut args![
+                                        x, n, amax, inv_t, kk, top_p, min_p, sc, cand, uslot, tok, flag, stash, seen_d, pen, cap, tgid,
+                                        tgpw, one
+                                    ],
+                                )
+                            },
+                            &|| {
+                                be.launch_shm(
+                                    f.more,
+                                    (1, 1, 1),
+                                    1024,
+                                    12 * f.ccap,
+                                    &mut args![
+                                        x, n, amax, inv_t, top_p, min_p, sc, w, uslot, tok, flag, stash, seen_d, pen, cap, tgid, tgpw,
+                                        rounds
+                                    ],
+                                )
+                            },
+                        ];
+                        steps[..upto].iter().all(|s| s())
+                    };
+                    for (upto, what) in [
+                        (1, "tau"),
+                        (2, "+ hist"),
+                        (3, "+ thr"),
+                        (4, "+ compact"),
+                        (5, "+ cut"),
+                        (6, "+ more"),
+                    ] {
+                        time(what, &|| k(upto));
+                    }
+                }
             }
         }
         assert!(checked.1 > 0 && checked.0 > checked.1);
-        for p in [x, part, slots, seen_d, w, csum, stash, thist, tsc, tcand] {
+        for p in [x, part, slots, seen_d, w, csum, stash, thist, tsc, tcand, tgid, tgpw] {
             unsafe { be.cu.cuMemFree_v2(p) };
         }
     }
