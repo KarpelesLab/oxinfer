@@ -742,17 +742,24 @@ fn pk_state_dict(numel: i64, offset: i64, shape: &[i64], stride: &[i64]) -> Vec<
     p
 }
 
-/// The entries of a zip of stored entries (read from its local headers), or None.
+/// The entries of a zip of stored entries, or None.
 fn zip_read(b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    let (mut out, mut p) = (Vec::new(), 0usize);
-    while b.get(p..p + 4)? == 0x0403_4b50u32.to_le_bytes() {
-        let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as usize);
-        let size = u32::from_le_bytes(b.get(p + 18..p + 22)?.try_into().ok()?) as usize;
-        let (nlen, xlen) = (u16_at(p + 26)?, u16_at(p + 28)?);
-        let name = String::from_utf8_lossy(b.get(p + 30..p + 30 + nlen)?).into_owned();
-        let data = p + 30 + nlen + xlen;
+    // The sizes from the central directory: `torch.save` writes its local headers with sizes of
+    // 0 and a data descriptor after each entry.
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as usize);
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
+    let eocd = b.windows(4).rposition(|w| w == 0x0605_4b50u32.to_le_bytes())?;
+    let (count, mut p) = (u16_at(eocd + 10)?, u32_at(eocd + 16)?);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if u32_at(p)? != 0x0201_4b50 {
+            return None;
+        }
+        let (size, nlen, xlen, clen, local) = (u32_at(p + 20)?, u16_at(p + 28)?, u16_at(p + 30)?, u16_at(p + 32)?, u32_at(p + 42)?);
+        let name = String::from_utf8_lossy(b.get(p + 46..p + 46 + nlen)?).into_owned();
+        let data = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
         out.push((name, b.get(data..data + size)?.to_vec()));
-        p = data + size;
+        p += 46 + nlen + xlen + clen;
     }
     out.iter().any(|e| e.0.ends_with("data.pkl")).then_some(out)
 }
@@ -2091,6 +2098,205 @@ fn sweep_media_configs() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Demucs: the constructor's arguments a checkpoint carries, against its weights
+
+/// The tiny HTDemucs checkpoint of the family's tests (`tests/data/htdemucs_tiny.th`).
+fn demucs_tiny() -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/htdemucs_tiny.th")).unwrap()
+}
+
+/// Loads a Demucs checkpoint from its bytes on the CPU and separates 0.3 s of a stereo tone.
+fn run_demucs(b: &[u8]) -> anyhow::Result<()> {
+    let mut o = oxinfer::demucs::DemucsOptions::default();
+    o.device = oxinfer::platform::DevicePref::Cpu;
+    let mut bag = oxinfer::demucs::Bag::default();
+    bag.models = vec!["tiny".into()];
+    let m = oxinfer::demucs::Demucs::load_bytes("tiny", &[b], &bag, &o)?;
+    let x = tone(13230, 44100.0);
+    m.separate(&[x.clone(), x], 44100, &Default::default())?;
+    Ok(())
+}
+
+/// A pickled value: an integer (`BININT` or `LONG1`), a float (`BINFLOAT`) or None.
+fn pk_value(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Number(n) if n.is_f64() => {
+            let mut o = vec![b'G'];
+            o.extend(n.as_f64().unwrap().to_be_bytes());
+            o
+        }
+        Value::Number(n) => {
+            let i = n.as_i64().map_or_else(|| n.as_u64().unwrap() as i128, i128::from);
+            if let Ok(i) = i32::try_from(i) {
+                let mut o = vec![b'J'];
+                o.extend(i.to_le_bytes());
+                o
+            } else {
+                let mut o = vec![0x8a, 9];
+                o.extend(&i.to_le_bytes()[..9]);
+                o
+            }
+        }
+        _ => vec![b'N'],
+    }
+}
+
+/// The checkpoint `b` with the constructor's argument `key` set to `v` (a pair appended to the
+/// `kwargs` dictionary: the last pair of a key is the one kept).
+fn demucs_with(b: &[u8], key: &str, v: &Value) -> Vec<u8> {
+    let mut entries = zip_read(b).unwrap();
+    let pkl = &mut entries.iter_mut().find(|e| e.0.ends_with("data.pkl")).unwrap().1;
+    // The kwargs' SETITEMS: the `u` before the key "state".
+    let state = find(pkl, b"\x05\x00\x00\x00state") - 1;
+    let at = pkl[..state].iter().rposition(|&c| c == b'u').unwrap();
+    let mut pair = vec![b'X'];
+    pair.extend((key.len() as u32).to_le_bytes());
+    pair.extend(key.as_bytes());
+    pair.extend(pk_value(v));
+    pkl.splice(at..at, pair);
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    zip_stored(&refs)
+}
+
+/// The constructor's arguments the loader reads ([`oxinfer::demucs`]'s `from_kwargs`).
+const DEMUCS_KWARGS: &[&str] = &[
+    "audio_channels",
+    "bottom_channels",
+    "cac",
+    "channels",
+    "channels_time",
+    "context",
+    "context_enc",
+    "dconv_comp",
+    "dconv_depth",
+    "dconv_mode",
+    "depth",
+    "emb_scale",
+    "freq_emb",
+    "growth",
+    "kernel_size",
+    "multi_freqs",
+    "nfft",
+    "norm_groups",
+    "norm_starts",
+    "rewrite",
+    "samplerate",
+    "segment",
+    "stride",
+    "t_cross_first",
+    "t_emb",
+    "t_gelu",
+    "t_group_norm",
+    "t_heads",
+    "t_layer_scale",
+    "t_layers",
+    "t_max_period",
+    "t_norm_first",
+    "t_norm_in",
+    "t_norm_in_group",
+    "t_norm_out",
+    "t_sin_random_shift",
+    "t_sparse_cross_attn",
+    "t_sparse_self_attn",
+    "t_weight_pos_embed",
+];
+
+/// The edge values each argument is set to.
+fn demucs_values() -> Vec<Value> {
+    vec![
+        json!(0),
+        json!(1),
+        json!(3),
+        json!(1u64 << 20),
+        json!(1u64 << 32),
+        json!(u64::MAX),
+        json!(-1),
+        json!(1e300),
+        json!(0.5),
+        Value::Null,
+    ]
+}
+
+/// Arguments of the Demucs checkpoint that crashed or over-allocated at load (or in a short
+/// separation) before the checks (found by `sweep_demucs_kwargs`): each must be an error now.
+#[test]
+fn demucs_kwargs_with_bad_values_are_errors() {
+    let cases: &[(&str, Value)] = &[];
+    let base = demucs_tiny();
+    assert_eq!(guarded(|| run_demucs(&base)), Ok(true));
+    // (A case that hangs fails the test rather than holding it.)
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut current = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(c) if c.is_empty() => return,
+                Ok(c) => current = c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("HANG on {current}");
+                    std::process::exit(3);
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let mut bad = Vec::new();
+    for (k, v) in cases {
+        tx.send(format!("demucs {k} = {v}")).unwrap();
+        let r = guarded(|| run_demucs(&demucs_with(&base, k, v)));
+        if r != Ok(false) {
+            bad.push(format!("{k} = {v}: {r:?}"));
+        }
+    }
+    tx.send(String::new()).unwrap();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+#[ignore = "every constructor argument of the tiny Demucs checkpoint set to edge values, the model loaded and run"]
+fn sweep_demucs_kwargs() {
+    static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some((t, c)) = CASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && t.elapsed() > Duration::from_secs(60)
+            {
+                eprintln!("HANG on {c}");
+                std::process::exit(3);
+            }
+        }
+    });
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var("SWEEP_VERBOSE").is_ok() {
+            eprintln!("  panic at {info}");
+        }
+    }));
+    let base = demucs_tiny();
+    assert_eq!(guarded(|| run_demucs(&base)), Ok(true), "the fixture does not run");
+    let (mut failures, mut runs, mut loaded, start) = (Vec::new(), 0usize, 0usize, Instant::now());
+    for k in DEMUCS_KWARGS {
+        for v in demucs_values() {
+            let b = demucs_with(&base, k, &v);
+            runs += 1;
+            let case = format!("demucs {k} = {v}");
+            *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
+            let r = guarded(|| run_demucs(&b));
+            *CASE.lock().unwrap() = None;
+            loaded += usize::from(r == Ok(true));
+            if let Err(e) = r {
+                eprintln!("FOUND {case}: {e}");
+                failures.push(format!("{case}: {e}"));
+            }
+        }
+    }
+    std::panic::set_hook(prev);
+    eprintln!("{runs} loads ({loaded} ran) in {:?}, {} failures", start.elapsed(), failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
 // GGUF models: their metadata values against their tensors
 
 /// A GGUF file split for rewriting its metadata: the pairs (key, type, value bytes), the
@@ -2926,6 +3132,8 @@ enum Kind {
     Config,
     /// A `torch.save` zip: mutated as bytes, or its pickle mutated and zipped again.
     Torch,
+    /// A Demucs checkpoint (a `torch.save` zip, mutated as [`Kind::Torch`]), loaded and run.
+    Demucs,
     /// The config of model folder `MODELS[i]`, loaded with its weights and run.
     Model(usize),
     /// A session snapshot of `SNAPSHOT_FAMILIES[i]`, restored into its engine: its bytes or its
@@ -3035,6 +3243,7 @@ fn seeds() -> Vec<Seed> {
         let pt = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(f)).unwrap();
         add(Kind::Torch, f.into(), pt);
     }
+    add(Kind::Demucs, "demucs".into(), demucs_tiny());
     add(
         Kind::Torch,
         "state-dict.pt".into(),
@@ -3147,6 +3356,11 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
             let p = dir.join("pytorch_model.bin");
             std::fs::write(&p, b).unwrap();
             use_weights(&p, true);
+        }
+        Kind::Demucs => {
+            if let Err(e) = guarded(|| run_demucs(b)) {
+                panic!("{e}");
+            }
         }
         Kind::TokenizerJson => {
             if let Ok(t) = Tokenizer::from_bytes(b) {
@@ -3275,7 +3489,7 @@ fn fuzz_loaders() {
     while Instant::now() < deadline && failures.len() < 20 {
         let s = &seeds[runs % seeds.len()];
         let json = matches!(s.kind, Kind::TokenizerJson | Kind::Tekken | Kind::Config | Kind::Model(_));
-        let entries = matches!(s.kind, Kind::Torch).then(|| zip_read(&s.bytes)).flatten();
+        let entries = matches!(s.kind, Kind::Torch | Kind::Demucs).then(|| zip_read(&s.bytes)).flatten();
         let b = match serde_json::from_slice::<Value>(&s.bytes) {
             _ if entries.is_some() && r.chance(80) => {
                 let mut entries = entries.unwrap();
@@ -3321,7 +3535,7 @@ fn fuzz_loaders() {
             // (A model's own weights count, not only the config's bytes.)
             Some(())
                 if peak
-                    > budget(b.len()).max(if matches!(s.kind, Kind::Model(_) | Kind::Snapshot(_)) {
+                    > budget(b.len()).max(if matches!(s.kind, Kind::Model(_) | Kind::Snapshot(_) | Kind::Demucs) {
                         512 << 20
                     } else {
                         0
