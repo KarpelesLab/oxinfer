@@ -327,6 +327,58 @@ fn gate_case(r: &mut Rng, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// A whole answer from a peer is held up to what the endpoint may answer ([`answer_cap`]), not
+/// 1 GB whatever the endpoint: a chat answer that says it has 300 MiB is refused at its head
+/// (before: read to the peer's close, "its response ended early"), one of 2 MiB passes.
+#[test]
+fn a_whole_answer_is_held_up_to_what_its_endpoint_may_answer() {
+    const MIB: usize = 1 << 20;
+    assert_eq!(answer_cap("/v1/chat/completions", b"{}"), 256 * MIB);
+    assert_eq!(answer_cap("/v1/embeddings", b"{}"), 512 * MIB);
+    assert_eq!(answer_cap("/v1/audio/transcriptions", b"--x"), 64 * MIB);
+    assert_eq!(answer_cap("/v1/images/generations", br#"{"n": 2}"#), 2 * 72 * MIB + MIB);
+    assert_eq!(answer_cap("/v1/images/generations", br#"{"n": 1000}"#), 10 * 72 * MIB + MIB);
+    assert_eq!(answer_cap("/v1/images/edits", b"--multipart"), 10 * 72 * MIB + MIB);
+    assert_eq!(answer_cap("/v1/audio/isolations", b"--x"), 1024 * MIB);
+
+    let fake = Fake::start();
+    *lock(&fake.node) = node_seed().to_string().into_bytes();
+    let opts = format!(
+        "listen=127.0.0.1:0; keys_dir=none; learn_dir=none; prompt_cache=none; log=0; peer={},key=k",
+        fake.addr
+    );
+    let api = Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+    for p in api.peers.peers() {
+        let goal = p.kick();
+        p.wait(goal, Instant::now() + Duration::from_secs(5));
+    }
+    let ask = || {
+        let body = json!({"model": "far", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+        api.handle(&ApiRequest::post_json("/v1/chat/completions", &body)).collect()
+    };
+    *lock(&fake.reply) = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{{}}",
+        300 * MIB
+    )
+    .into_bytes();
+    let out = ask();
+    let msg = String::from_utf8_lossy(&out.body).into_owned();
+    assert!(
+        out.status == 502 && msg.contains("larger than 268435456 bytes"),
+        "{} {msg}",
+        out.status
+    );
+    let text = "x".repeat(2 * MIB);
+    let answer = json!({"object": "chat.completion", "choices": [{"message": {"role": "assistant", "content": text}}]}).to_string();
+    *lock(&fake.reply) = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+        answer.len()
+    )
+    .into_bytes();
+    let out = ask();
+    assert_eq!((out.status, out.body.len()), (200, answer.len()));
+}
+
 /// A long stream of events without an end of event: each piece is looked at once, not the whole
 /// of what is held each time.
 #[test]

@@ -1181,13 +1181,50 @@ impl Reply {
     }
 
     fn read_all(&mut self, cap: usize) -> std::io::Result<Vec<u8>> {
+        let large = || std::io::Error::new(ErrorKind::FileTooLarge, format!("the peer's response is larger than {cap} bytes"));
+        if matches!(self.framing, Framing::Length(n) if n > cap) {
+            return Err(large());
+        }
         let mut out = Vec::new();
         while self.read(&mut out)? {
             if out.len() > cap {
-                return Err(io_err("the peer's response is too large"));
+                return Err(large());
             }
         }
         Ok(out)
+    }
+}
+
+/// The most bytes a whole (not streamed) answer to a request for `path` with the body `body`
+/// may have, a peer's as this server's own: the largest answer the endpoint gives within the
+/// server's limits, with room to spare. A peer that sends more is broken or hostile, and what
+/// it sent is not held.
+///
+/// * Images (`/v1/images/generations`, `/v1/images/edits`): `n` (1 to 10; 10 when the body is
+///   not JSON) PNG files in base64 of 4096 x 4096 pixels at the most, 72 MiB each: an RGB PNG
+///   of that size is 48 MiB stored without compression (64 MiB in base64), and one of noise
+///   does not compress (a generated 1024 x 1024 picture is 1.5 MB, 2 MB in base64).
+/// * Depth, speech and voice isolation (an answer as large as the image or the audio it was
+///   asked for, which the request does not bound): 1 GiB, 93 minutes of 48 kHz float32 audio
+///   or the depth of a 90-megapixel image with the float32 depth included.
+/// * Embeddings: 512 MiB, the 2048 inputs a request may have of 8192 dimensions in JSON
+///   (about 20 bytes a number: 335 MB).
+/// * Chat and completions: 256 MiB, 100,000 tokens with the 20 most likely tokens of each
+///   (about 2.3 KB a token in JSON).
+/// * Anything else (transcripts, OCR, decisions, perturbations, errors): 64 MiB.
+pub(crate) fn answer_cap(path: &str, body: &[u8]) -> usize {
+    const MIB: usize = 1 << 20;
+    match path {
+        "/v1/images/generations" | "/v1/images/edits" => {
+            let n = serde_json::from_slice::<Value>(body)
+                .ok()
+                .map_or(10, |v| v.get("n").and_then(Value::as_u64).unwrap_or(1).clamp(1, 10) as usize);
+            n * 72 * MIB + MIB
+        }
+        "/v1/images/depth" | "/v1/audio/speech" | "/v1/audio/isolations" => 1024 * MIB,
+        "/v1/embeddings" => 512 * MIB,
+        "/v1/chat/completions" | "/v1/messages" | "/v1/completions" => 256 * MIB,
+        _ => 64 * MIB,
     }
 }
 
@@ -3351,10 +3388,17 @@ impl Peers {
         }
         let streamed = reply.status == 200 && !matches!(reply.framing, Framing::Length(_));
         if !streamed {
-            let body = match reply.read_all(1 << 30) {
+            let cap = answer_cap(path, &req.body);
+            let body = match reply.read_all(cap) {
                 Ok(b) => b,
                 Err(_) if cancelled() => return Err(Lost::Failed(activity::cancelled_error())),
                 Err(_) if left.load(Ordering::Relaxed) => return Err(Lost::Failed(gone())),
+                // (It answered: another machine would answer the same.)
+                Err(e) if e.kind() == ErrorKind::FileTooLarge => {
+                    return Err(Lost::Failed(
+                        ApiError::new(502, format!("{label}: {e}, the most an answer to {path} may be")).code("peer_unavailable"),
+                    ));
+                }
                 Err(e) => {
                     return Err(match flown.ended() {
                         Some(_) => silent(&flown, &e),
