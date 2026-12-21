@@ -1,0 +1,471 @@
+//! Malformed, truncated or hostile weight, tokenizer and config files: every one must give an
+//! error, never a panic, an out-of-bounds read, an allocation the file's own size does not
+//! account for, or a hang.
+//!
+//! Each test crafts one bad input.
+
+use oxinfer::gguf;
+use oxinfer::safetensors::ModelFiles;
+use oxinfer::tokenizer::Tokenizer;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------------------------------------
+// Allocation accounting: the bytes the measuring thread has live, and their peak.
+
+struct Counting;
+
+thread_local! {
+    static TRACK: Cell<bool> = const { Cell::new(false) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn note(delta: isize) {
+    let _ = TRACK.try_with(|t| {
+        if t.get() {
+            let _ = LIVE.try_with(|l| {
+                let v = l.get() + delta;
+                l.set(v);
+                let _ = PEAK.try_with(|p| p.set(p.get().max(v)));
+            });
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        note(l.size() as isize);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        note(l.size() as isize);
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        note(-(l.size() as isize));
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        note(new as isize - l.size() as isize);
+        unsafe { System.realloc(p, l, new) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// Runs `f`, returning its result (None when it panicked) and the peak of the bytes this thread
+/// allocated meanwhile.
+fn measured<T>(f: impl FnOnce() -> T) -> (Option<T>, usize) {
+    LIVE.with(|l| l.set(0));
+    PEAK.with(|p| p.set(0));
+    TRACK.with(|t| t.set(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    TRACK.with(|t| t.set(false));
+    (r.ok(), PEAK.with(|p| p.get()).max(0) as usize)
+}
+
+/// The most a parser may allocate for an input of `len` bytes.
+fn budget(len: usize) -> usize {
+    (64 << 20) + 64 * len
+}
+
+/// Asserts that `f` does not panic and stays within the allocation budget of `len` input bytes;
+/// returns its result.
+#[track_caller]
+fn bounded<T>(what: &str, len: usize, f: impl FnOnce() -> T) -> T {
+    let (r, peak) = measured(f);
+    let r = r.unwrap_or_else(|| panic!("{what}: panicked"));
+    assert!(peak <= budget(len), "{what}: allocated {peak} bytes for {len} input bytes");
+    r
+}
+
+fn scratch(name: &str) -> PathBuf {
+    // (Unique per call: the tests run in parallel and each path goes when its thread ends.)
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = oxinfer::testdir::path(&format!("{name}-{n}"));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+// ---------------------------------------------------------------------------------------------
+// GGUF
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    b.extend((s.len() as u64).to_le_bytes());
+    b.extend(s.as_bytes());
+}
+
+/// A small valid Llama GGUF with a byte-level BPE vocabulary: the targeted tests' base and one
+/// of the fuzzer's seeds.
+fn llama_gguf() -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(3u64.to_le_bytes()); // tensors
+    b.extend(11u64.to_le_bytes()); // kv
+    put_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    put_str(&mut b, "llama");
+    for (k, v) in [
+        ("block_count", 1u32),
+        ("embedding_length", 64),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+    ] {
+        put_str(&mut b, &format!("llama.{k}"));
+        b.extend(4u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    put_str(&mut b, "llama.rope.freq_base");
+    b.extend(6u32.to_le_bytes());
+    b.extend(500000f32.to_le_bytes());
+    put_str(&mut b, "tokenizer.ggml.model");
+    b.extend(8u32.to_le_bytes());
+    put_str(&mut b, "gpt2");
+    put_str(&mut b, "tokenizer.ggml.pre");
+    b.extend(8u32.to_le_bytes());
+    put_str(&mut b, "llama-bpe");
+    let tokens = ["a", "b", "c", "ab", "abc", "Ġ", "<|eot|>", "x", "y", "z"];
+    put_str(&mut b, "tokenizer.ggml.tokens");
+    b.extend(9u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend((tokens.len() as u64).to_le_bytes());
+    for t in tokens {
+        put_str(&mut b, t);
+    }
+    put_str(&mut b, "tokenizer.ggml.token_type");
+    b.extend(9u32.to_le_bytes());
+    b.extend(5u32.to_le_bytes());
+    b.extend((tokens.len() as u64).to_le_bytes());
+    for t in tokens {
+        b.extend((if t.starts_with("<|") { 3i32 } else { 1 }).to_le_bytes());
+    }
+    put_str(&mut b, "tokenizer.ggml.merges");
+    b.extend(9u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    put_str(&mut b, "a b");
+    put_str(&mut b, "ab c");
+    for (name, ne, off) in [
+        ("rope_freqs.weight", vec![8u64], 0u64),
+        ("token_embd.weight", vec![64, 10], 32),
+        ("blk.0.ffn_norm.weight", vec![64], 32 + 640 * 4),
+    ] {
+        put_str(&mut b, name);
+        b.extend((ne.len() as u32).to_le_bytes());
+        for d in ne {
+            b.extend(d.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b.extend(off.to_le_bytes());
+    }
+    let len = b.len().next_multiple_of(32) + 32 + 640 * 4 + 64 * 4;
+    b.resize(len, 0);
+    b
+}
+
+/// Everything a loader reads of a GGUF header; errors are fine.
+fn use_gguf(b: &[u8]) {
+    let _ = gguf::parse_meta_prefix(b);
+    let Ok(h) = gguf::parse_header(b, b.len()) else { return };
+    let _ = h.model_type();
+    let _ = h.n_layers();
+    let _ = h.config_json();
+    let _ = h.eos_ids();
+    let _ = h.chat_template();
+    let _ = gguf::scalar_metadata(&h);
+    let _ = gguf::hf_tensors(&h);
+    if let Ok(t) = h.tokenizer() {
+        use_tokenizer(&t);
+    }
+}
+
+/// Opens `path` as a checkpoint file and reads every tensor every way that applies.
+fn use_weights(path: &Path, in_memory: bool) {
+    let Ok(f) = ModelFiles::open_file(path, in_memory) else { return };
+    let mut names: Vec<String> = f.names().cloned().collect();
+    names.sort();
+    for n in names {
+        let _ = f.info(&n).map(|i| (i.dtype.clone(), i.shape.clone()));
+        let _ = f.bytes(&n);
+        let _ = f.f32(&n);
+        let _ = f.bf16(&n);
+    }
+}
+
+/// Encodes and decodes with a tokenizer that loaded.
+fn use_tokenizer(t: &Tokenizer) {
+    for s in [
+        "",
+        "abc abc",
+        "héllo wörld 123456 <|eot|> [INST] \u{2581}x",
+        "\u{0}\u{ffff}\u{10ffff}",
+    ] {
+        if let Ok(e) = t.encode(s, true) {
+            let _ = t.decode(e.get_ids(), false);
+            let _ = t.decode(e.get_ids(), true);
+        }
+    }
+    let n = t.get_vocab_size(true) as u32;
+    let ids: Vec<u32> = (0..n.min(4096) + 3).chain([u32::MAX, u32::MAX - 1]).collect();
+    let _ = t.decode(&ids, false);
+    let mut s = t.decode_stream(false);
+    for &id in &ids {
+        let _ = s.step(id);
+    }
+}
+
+fn gguf_err(b: &[u8]) -> String {
+    let r = bounded("parse_header", b.len(), || gguf::parse_header(b, b.len()));
+    match r {
+        Ok(_) => panic!("a damaged header parsed"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// The offset of the `n_tensors` / `n_kv` counts and of the first key.
+const COUNTS: usize = 8;
+
+#[test]
+fn gguf_base_fixture_parses() {
+    let b = llama_gguf();
+    let h = gguf::parse_header(&b[..], b.len()).unwrap();
+    assert_eq!(h.tensors.len(), 3);
+    let t = h.tokenizer().unwrap();
+    assert_eq!(t.encode("abc", false).unwrap().get_ids(), [4]);
+}
+
+#[test]
+fn gguf_truncated_anywhere_is_an_error() {
+    let b = llama_gguf();
+    let header_end = gguf::parse_header(&b[..], b.len())
+        .unwrap()
+        .tensors
+        .iter()
+        .map(|t| t.start)
+        .min()
+        .unwrap();
+    for n in 0..header_end {
+        let cut = &b[..n];
+        bounded("truncated header", n, || {
+            assert!(gguf::parse_header(cut, cut.len()).is_err(), "cut at {n}");
+            let _ = gguf::parse_meta_prefix(cut);
+        });
+    }
+    // Whole header, data cut short: the tensors past the end are refused.
+    let e = gguf_err(&b[..b.len() - 1]);
+    assert!(e.contains("past the end"), "{e}");
+}
+
+#[test]
+fn gguf_huge_counts_do_not_allocate() {
+    for (at, what) in [(COUNTS, "tensors"), (COUNTS + 8, "kv")] {
+        for n in [1u64 << 32, (1 << 32) - 1, 1 << 31, u64::MAX] {
+            let mut b = llama_gguf();
+            b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+            let e = gguf_err(&b);
+            assert!(!e.is_empty(), "{what} {n}");
+        }
+    }
+}
+
+#[test]
+fn gguf_huge_string_lengths_do_not_allocate() {
+    // The first key's length, then the architecture string's.
+    let first_key = COUNTS + 16;
+    let arch_len = first_key + 8 + "general.architecture".len() + 4;
+    for at in [first_key, arch_len] {
+        for n in [1u64 << 32, (1 << 32) - 1, 1 << 31, 1 << 30] {
+            let mut b = llama_gguf();
+            b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+            let e = gguf_err(&b);
+            assert!(e.contains("truncated") || e.contains("implausible"), "{e}");
+            bounded("meta prefix", b.len(), || gguf::parse_meta_prefix(&b).map(|_| ()).unwrap_or(()));
+        }
+    }
+}
+
+/// A file with one metadata value (`kv`: key, type, encoded value) and no tensors.
+fn meta_only(kv: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend((kv.len() as u64).to_le_bytes());
+    for (k, t, v) in kv {
+        put_str(&mut b, k);
+        b.extend(t.to_le_bytes());
+        b.extend(v);
+    }
+    b
+}
+
+#[test]
+fn gguf_nested_arrays_are_bounded() {
+    // Arrays of arrays a million deep: one stack frame each before the fix.
+    let depth = 1_000_000;
+    let mut v = Vec::with_capacity(depth * 12);
+    for _ in 0..depth {
+        v.extend(9u32.to_le_bytes());
+        v.extend(1u64.to_le_bytes());
+    }
+    v.extend(4u32.to_le_bytes());
+    v.extend(0u64.to_le_bytes());
+    let b = meta_only(&[("deep", 9, v)]);
+    let e = gguf_err(&b);
+    assert!(e.contains("nested"), "{e}");
+    // A shallow nesting (two levels) still parses.
+    let mut v = Vec::new();
+    v.extend(9u32.to_le_bytes());
+    v.extend(1u64.to_le_bytes());
+    v.extend(4u32.to_le_bytes());
+    v.extend(2u64.to_le_bytes());
+    v.extend(7u32.to_le_bytes());
+    v.extend(8u32.to_le_bytes());
+    let b = meta_only(&[("shallow", 9, v)]);
+    assert!(gguf::parse_header(&b[..], b.len()).is_ok());
+}
+
+#[test]
+fn gguf_unknown_types_are_errors() {
+    let e = gguf_err(&meta_only(&[("x", 13, vec![0; 8])]));
+    assert!(e.contains("unknown value type"), "{e}");
+    let e = gguf_err(&meta_only(&[("x", u32::MAX, vec![0; 8])]));
+    assert!(e.contains("unknown value type"), "{e}");
+    // An unknown ggml tensor type.
+    let mut b = llama_gguf();
+    let h = gguf::parse_header(&b[..], b.len()).unwrap();
+    let _ = h;
+    let at = find(&b, b"rope_freqs.weight") + "rope_freqs.weight".len() + 4 + 8;
+    b[at..at + 4].copy_from_slice(&77u32.to_le_bytes());
+    let e = gguf_err(&b);
+    assert!(e.contains("unknown ggml type"), "{e}");
+    // Non-UTF-8 names and strings are read lossily, not refused or panicked on.
+    let b = meta_only(&[("\u{0}k", 8, {
+        let mut v = 3u64.to_le_bytes().to_vec();
+        v.extend([0xff, 0xfe, 0x80]);
+        v
+    })]);
+    let h = gguf::parse_header(&b[..], b.len()).unwrap();
+    assert_eq!(h.get("\u{0}k").and_then(gguf::Value::as_str), Some("\u{fffd}\u{fffd}\u{fffd}"));
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).position(|w| w == needle).unwrap()
+}
+
+/// The table entry of tensor `name`: (offset of its first dimension, its dimension count).
+fn tensor_entry(b: &[u8], name: &str) -> (usize, usize) {
+    let at = find(b, name.as_bytes()) + name.len();
+    let nd = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    (at + 4, nd)
+}
+
+#[test]
+fn gguf_offsets_and_sizes_that_overflow_are_errors() {
+    let base = llama_gguf();
+    let (dims, nd) = tensor_entry(&base, "token_embd.weight");
+    let off_at = dims + 8 * nd + 4;
+    // Offsets past the end, and offsets that overflow the data start.
+    for off in [base.len() as u64, u64::MAX, u64::MAX - 31, 1 << 63, (1 << 32) * 32] {
+        let mut b = base.clone();
+        b[off_at..off_at + 8].copy_from_slice(&off.to_le_bytes());
+        let e = gguf_err(&b);
+        assert!(e.contains("past the end") || e.contains("out of range"), "{off}: {e}");
+    }
+    // Dimensions whose product overflows (each one is in range on its own).
+    for (d0, d1) in [(1u64 << 32, 1u64 << 32), ((1 << 32) - 1, (1 << 32) - 1), (1 << 32, 1 << 31)] {
+        let mut b = base.clone();
+        b[dims..dims + 8].copy_from_slice(&d0.to_le_bytes());
+        b[dims + 8..dims + 16].copy_from_slice(&d1.to_le_bytes());
+        let e = gguf_err(&b);
+        assert!(e.contains("overflow") || e.contains("past the end"), "{d0} x {d1}: {e}");
+    }
+    // Too many dimensions, and an implausible one.
+    let mut b = base.clone();
+    b[dims - 4..dims].copy_from_slice(&9u32.to_le_bytes());
+    assert!(gguf_err(&b).contains("dimensions"));
+    let mut b = base.clone();
+    b[dims..dims + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(gguf_err(&b).contains("implausible"));
+}
+
+#[test]
+fn gguf_alignment_is_checked() {
+    let mut kv = Vec::new();
+    for a in [0u64, 1, 7, 32, 1 << 40, u64::MAX] {
+        kv.clear();
+        kv.push(("general.alignment", 10u32, a.to_le_bytes().to_vec()));
+        let b = meta_only(&kv);
+        let r = bounded("alignment", b.len(), || gguf::parse_header(&b[..], b.len()));
+        assert_eq!(r.is_ok(), a <= 1 << 30, "alignment {a}");
+    }
+}
+
+#[test]
+fn gguf_overlapping_and_misaligned_tensors_stay_in_the_file() {
+    // Two tensors over the same bytes, one off the alignment: both read in place, inside the file.
+    let base = llama_gguf();
+    let (dims, nd) = tensor_entry(&base, "blk.0.ffn_norm.weight");
+    let mut b = base.clone();
+    b[dims + 8 * nd + 4..dims + 8 * nd + 12].copy_from_slice(&36u64.to_le_bytes());
+    let h = gguf::parse_header(&b[..], b.len()).unwrap();
+    for t in &h.tensors {
+        assert!(t.start <= t.end && t.end <= b.len(), "{}", t.name);
+    }
+    let dir = scratch("loader-robust-overlap");
+    let p = dir.join("m.gguf");
+    std::fs::write(&p, &b).unwrap();
+    for in_memory in [false, true] {
+        let f = ModelFiles::open_file(&p, in_memory).unwrap();
+        let w = f.f32("model.layers.0.post_attention_layernorm.weight").unwrap();
+        assert_eq!(w.len(), 64);
+        assert_eq!(f.f32("model.embed_tokens.weight").unwrap().len(), 640);
+        bounded("overlapping tensors", b.len(), || use_weights(&p, in_memory));
+    }
+}
+
+#[test]
+fn gguf_damaged_metadata_values_are_errors_not_panics() {
+    // Header values the configs divide by, index with or size tables by.
+    let base = llama_gguf();
+    let patch = |key: &str, v: u32| {
+        let mut b = base.clone();
+        let at = find(&b, key.as_bytes()) + key.len() + 4;
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    for (key, v) in [
+        ("llama.attention.head_count", 0u32),
+        ("llama.block_count", u32::MAX),
+        ("llama.embedding_length", 0),
+        ("llama.attention.head_count_kv", 0),
+    ] {
+        let b = patch(key, v);
+        bounded(key, b.len(), || use_gguf(&b));
+    }
+    // More MTP layers than blocks.
+    let mut b = meta_only(&[
+        ("general.architecture", 8, {
+            let mut v = 6u64.to_le_bytes().to_vec();
+            v.extend(b"qwen35");
+            v
+        }),
+        ("qwen35.block_count", 4, 1u32.to_le_bytes().to_vec()),
+        ("qwen35.nextn_predict_layers", 4, 5u32.to_le_bytes().to_vec()),
+    ]);
+    b.resize(b.len() + 64, 0);
+    let h = gguf::parse_header(&b[..], b.len()).unwrap();
+    assert_eq!(bounded("n_layers", b.len(), || h.n_layers()), 0);
+    bounded("config", b.len(), || use_gguf(&b));
+    // A token embedding of one dimension.
+    let (dims, _) = tensor_entry(&base, "token_embd.weight");
+    let mut b = base.clone();
+    b[dims - 4..dims].copy_from_slice(&1u32.to_le_bytes());
+    // (The rest of the entry moves up by 8 bytes: rebuild it there.)
+    b.drain(dims + 8..dims + 16);
+    b.splice(b.len() - 8..b.len() - 8, [0u8; 8]);
+    bounded("1-D embedding", b.len(), || use_gguf(&b));
+}

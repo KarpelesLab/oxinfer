@@ -384,7 +384,7 @@ impl QwenMmConfig {
             .tensors
             .iter()
             .find(|t| t.name == "mm.1.weight")
-            .map(|t| t.ne[1] as u64)
+            .and_then(|t| t.ne.get(1).map(|&n| n as u64))
             .unwrap_or(out);
         let raw = serde_json::json!({
             "model_type": "minimax_m3_vl",

@@ -149,6 +149,16 @@ pub fn check_magic(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The most layers (`<arch>.block_count`) a file may say it has.
+const MAX_LAYERS: u64 = 1 << 16;
+
+/// How deep metadata arrays may nest (llama.cpp writes none nested).
+const MAX_ARRAY_DEPTH: usize = 8;
+
+/// The smallest a tensor's entry in the table can be: an empty name's length, a dimension
+/// count, a type and an offset.
+const MIN_TENSOR_ENTRY: usize = 8 + 4 + 4 + 8;
+
 struct Reader<R> {
     r: R,
     pos: usize,
@@ -177,12 +187,22 @@ impl<R: Read> Reader<R> {
     }
     fn string(&mut self) -> Result<String> {
         let n = self.len()?;
-        let mut b = vec![0u8; n];
-        self.r.read_exact(&mut b).context("GGUF header truncated")?;
+        // Read as far as the file goes rather than allocating the length the file claims: a
+        // damaged length on a short file then costs only the bytes that are there.
+        let mut b = Vec::with_capacity(n.min(1 << 16));
+        (&mut self.r).take(n as u64).read_to_end(&mut b).context("GGUF header truncated")?;
+        if b.len() != n {
+            bail!("GGUF header truncated");
+        }
         self.pos += n;
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
     fn value(&mut self, t: u32) -> Result<Value> {
+        self.value_at(t, 0)
+    }
+    /// A value of type `t`, `depth` arrays deep (nested arrays are bounded: each level is a
+    /// stack frame).
+    fn value_at(&mut self, t: u32, depth: usize) -> Result<Value> {
         Ok(match t {
             0 => Value::U(self.bytes::<1>()?[0] as u64),
             1 => Value::I(self.bytes::<1>()?[0] as i8 as i64),
@@ -195,9 +215,12 @@ impl<R: Read> Reader<R> {
             8 => Value::Str(self.string()?),
             9 => {
                 let (et, n) = (self.u32()?, self.len()?);
-                let mut v = Vec::with_capacity(n.min(1 << 20));
+                if et == 9 && depth >= MAX_ARRAY_DEPTH {
+                    bail!("GGUF metadata: arrays nested more than {MAX_ARRAY_DEPTH} deep");
+                }
+                let mut v = Vec::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
-                    v.push(self.value(et)?);
+                    v.push(self.value_at(et, depth + 1)?);
                 }
                 Value::Array(v)
             }
@@ -220,13 +243,23 @@ pub fn parse_header(r: impl Read, file_len: usize) -> Result<Header> {
         bail!("GGUF version {version} is not supported");
     }
     let (n_tensors, n_kv) = (r.len()?, r.len()?);
+    if n_tensors.saturating_mul(MIN_TENSOR_ENTRY) > file_len {
+        bail!("GGUF header: {n_tensors} tensors do not fit in a file of {file_len} bytes");
+    }
     let mut meta = BTreeMap::new();
     for _ in 0..n_kv {
         let k = r.string()?;
         let t = r.u32()?;
         meta.insert(k, r.value(t)?);
     }
-    let mut raw = Vec::with_capacity(n_tensors);
+    // The configs size per-layer tables by the block count: bounded before anything trusts it.
+    let arch = meta.get("general.architecture").and_then(Value::as_str).unwrap_or("");
+    if let Some(n) = meta.get(&format!("{arch}.block_count")).and_then(Value::as_u64)
+        && n > MAX_LAYERS
+    {
+        bail!("GGUF metadata: implausible {arch}.block_count {n}");
+    }
+    let mut raw = Vec::with_capacity(n_tensors.min(1 << 16));
     for _ in 0..n_tensors {
         let name = r.string()?;
         let nd = r.u32()? as usize;
@@ -234,23 +267,35 @@ pub fn parse_header(r: impl Read, file_len: usize) -> Result<Header> {
             bail!("GGUF tensor {name}: {nd} dimensions");
         }
         let ne = (0..nd).map(|_| r.len()).collect::<Result<Vec<_>>>()?;
-        let (t, off) = (r.u32()?, r.u64()? as usize);
+        let (t, off) = (r.u32()?, r.u64()?);
+        let off = usize::try_from(off).with_context(|| format!("GGUF tensor {name}: offset {off} is out of range"))?;
         raw.push((name, ne, t, off));
     }
-    let align = meta.get("general.alignment").and_then(Value::as_u64).unwrap_or(32) as usize;
-    let data_start = r.pos.next_multiple_of(align.max(1));
+    let align = match meta.get("general.alignment") {
+        None => 32,
+        Some(v) => match v.as_u64() {
+            // (llama.cpp refuses 0; it is read as no alignment.)
+            Some(a) if a <= 1 << 30 => (a as usize).max(1),
+            _ => bail!("GGUF header: implausible alignment {v:?}"),
+        },
+    };
+    let data_start = r.pos.next_multiple_of(align);
     let mut tensors = Vec::with_capacity(raw.len());
     for (name, ne, t, off) in raw {
         let (blk, bytes) = type_size(t).with_context(|| format!("GGUF tensor {name}: unknown ggml type {t}"))?;
-        let n: usize = ne.iter().product();
+        let n = ne
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .with_context(|| format!("GGUF tensor {name}: {ne:?} elements overflow"))?;
         if ne.first().is_some_and(|&r| r % blk != 0) {
             bail!("GGUF tensor {name}: row length {} is not a multiple of the block size {blk}", ne[0]);
         }
-        let start = data_start + off;
-        let end = start + n / blk * bytes;
-        if end > file_len {
+        let end = data_start
+            .checked_add(off)
+            .and_then(|start| Some((start, start.checked_add((n / blk).checked_mul(bytes)?)?)));
+        let Some((start, end)) = end.filter(|&(_, end)| end <= file_len) else {
             bail!("GGUF tensor {name} extends past the end of the file");
-        }
+        };
         tensors.push(Tensor {
             name,
             ne,
@@ -380,7 +425,8 @@ impl Header {
 
     /// Transformer layers, not counting the MTP (NextN) layers stored after them.
     pub fn n_layers(&self) -> usize {
-        self.arch_u64("block_count").unwrap_or(0) - self.arch_u64("nextn_predict_layers").unwrap_or(0)
+        // (Saturating: a damaged file may claim more MTP layers than blocks.)
+        (self.arch_u64("block_count").unwrap_or(0)).saturating_sub(self.arch_u64("nextn_predict_layers").unwrap_or(0))
     }
 
     /// The Hugging Face `config.json` this file was converted from (the fields the loaders read).
@@ -432,13 +478,23 @@ impl Header {
                 .with_context(|| format!("GGUF metadata has no {}.{k}", self.arch()))
         };
         let h = need("embedding_length")?;
-        let head_dim = self.arch_u64("attention.key_length").unwrap_or(h / need("attention.head_count")?);
+        // (Counts a size is divided by: zero in a damaged file.)
+        let positive = |k: &str| -> Result<usize> {
+            let n = need(k)?;
+            if n == 0 {
+                bail!("GGUF metadata: {}.{k} is 0", self.arch());
+            }
+            Ok(n)
+        };
+        let head_dim = self
+            .arch_u64("attention.key_length")
+            .unwrap_or(h / positive("attention.head_count")?);
         // A split file's first part may hold only metadata: the vocabulary's size then.
         let vocab = self
             .tensors
             .iter()
             .find(|t| t.name == "token_embd.weight")
-            .map(|t| t.ne[1])
+            .and_then(|t| t.ne.get(1).copied())
             .or_else(|| self.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()))
             .context("GGUF has no token_embd.weight")?;
         let mut c = json!({
@@ -517,7 +573,7 @@ impl Header {
                 }
             }
         } else if !matches!(mt, "qwen3" | "qwen2") {
-            let (nk, nv) = (need("ssm.group_count")?, need("ssm.time_step_rank")?);
+            let (nk, nv) = (need("ssm.group_count")?, positive("ssm.time_step_rank")?);
             let o = c.as_object_mut().unwrap();
             o.insert(
                 "full_attention_interval".into(),
@@ -635,7 +691,7 @@ impl Header {
             .tensors
             .iter()
             .find(|t| t.name == "token_embd.weight")
-            .map(|t| t.ne[1])
+            .and_then(|t| t.ne.get(1).copied())
             .or_else(|| self.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()))
             .context("GGUF has no token_embd.weight")?;
         Ok(json!({
@@ -672,7 +728,7 @@ impl Header {
             .tensors
             .iter()
             .find(|t| t.name == "token_embd.weight")
-            .map(|t| t.ne[1])
+            .and_then(|t| t.ne.get(1).copied())
             .context("GGUF has no token_embd.weight")?;
         let sliding: Vec<bool> = match self.arch_per_layer("attention.sliding_window_pattern") {
             Some(v) => v.iter().map(|x| matches!(x, Value::Bool(true))).collect(),
@@ -755,7 +811,7 @@ impl Header {
             .tensors
             .iter()
             .find(|t| t.name == "token_embd.weight")
-            .map(|t| t.ne[1])
+            .and_then(|t| t.ne.get(1).copied())
             .or_else(|| self.arch_u64("vocab_size"))
             .or_else(|| self.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()))
             .context("GGUF has no token_embd.weight")?;
@@ -848,7 +904,7 @@ impl Header {
             .tensors
             .iter()
             .find(|t| t.name == "token_embd.weight")
-            .map(|t| t.ne[1])
+            .and_then(|t| t.ne.get(1).copied())
             .or_else(|| self.arch_u64("vocab_size"))
             .or_else(|| self.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()))
             .context("GGUF has no token_embd.weight")?;
@@ -1402,7 +1458,7 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
                 (_, "ssm_dt") if suffix == "bias" => "linear_attn.dt_bias",
                 (_, "ssm_conv1d") => {
                     // ggml {K, C} -> HF Conv1d [C, 1, K].
-                    shape = vec![t.ne[1], 1, t.ne[0]];
+                    shape = vec![*t.ne.get(1)?, 1, t.ne[0]];
                     "linear_attn.conv1d.weight"
                 }
                 (_, "ffn_gate") => "mlp.gate_proj.weight",
@@ -1417,7 +1473,7 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
                 (_, "ffn_up_shexp") => "mlp.shared_expert.up_proj.weight",
                 (_, "ffn_down_shexp") => "mlp.shared_expert.down_proj.weight",
                 (_, "ffn_gate_inp_shexp") => {
-                    shape = vec![1, t.ne[0]];
+                    shape = vec![1, *t.ne.first()?];
                     "mlp.shared_expert_gate.weight"
                 }
                 _ => return None,
@@ -1538,7 +1594,7 @@ fn qwen4exp_name(base: &str, suffix: &str, shape: &mut Vec<usize>, ne: &[usize])
         "ple_norm_conv" => "ple.norm_conv.weight",
         "ple_conv1d" => {
             // ggml {K, C} -> HF Conv1d [C, 1, K].
-            *shape = vec![ne[1], 1, ne[0]];
+            *shape = vec![*ne.get(1)?, 1, ne[0]];
             "ple.conv1d.weight"
         }
         "nextn.hc_head_norm" => "/mtp.hyper_connection_mixer.hc_norm.weight",

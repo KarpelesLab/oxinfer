@@ -218,7 +218,7 @@ pub fn parse(h: &Header) -> Result<Option<Spec>> {
             let mut off = 0usize;
             for w in widths {
                 let w = usize::try_from(w).ok().filter(|w| *w > 0 && w.is_multiple_of(block));
-                let Some(w) = w.filter(|w| off + w <= values.len()) else {
+                let Some(w) = w.filter(|&w| w <= values.len() - off) else {
                     bail!("invalid prism.hadamard sign width");
                 };
                 let v = &values[off..off + w];

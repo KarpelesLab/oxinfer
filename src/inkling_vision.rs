@@ -97,7 +97,7 @@ impl Inkling2VisionConfig {
             .tensors
             .iter()
             .find(|t| t.name == "mm.1.weight")
-            .map(|t| t.ne[1])
+            .and_then(|t| t.ne.get(1).copied())
             .context("mmproj: no mm.1.weight")?;
         let v = serde_json::json!({
             "hidden_size": int("embedding_length")?,

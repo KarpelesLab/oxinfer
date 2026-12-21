@@ -121,7 +121,10 @@ pub fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
     let need = |k: &str| u(k).ok_or_else(|| anyhow::anyhow!("GGUF metadata has no {a}.{k}"));
     let n = need("block_count")? as usize;
     let vocab = match h.tensors.iter().find(|t| t.name == "token_embd.weight") {
-        Some(t) => t.ne[1],
+        Some(t) => *t
+            .ne
+            .get(1)
+            .ok_or_else(|| anyhow::anyhow!("GGUF token_embd.weight is not a matrix"))?,
         None => bail!("GGUF has no token_embd.weight"),
     };
     let sliding: Vec<bool> = match h.get(&format!("{a}.attention.sliding_window_pattern")) {
