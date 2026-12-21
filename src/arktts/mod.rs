@@ -27,6 +27,8 @@
 
 pub mod codec;
 pub mod lm;
+#[doc(hidden)]
+pub mod tiny;
 
 use crate::clock::Instant;
 use crate::engine::{CancelHandle, Flow, StopReason};

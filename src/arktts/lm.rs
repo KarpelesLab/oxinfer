@@ -198,8 +198,22 @@ impl Lm {
         {
             bail!("arktts: inconsistent attention shape in config.json");
         }
-        if c.semantic_end_id + 1 - c.semantic_begin_id != c.codebook_size as u32 || c.num_codebooks == 0 {
+        let span = c.semantic_end_id.checked_sub(c.semantic_begin_id).and_then(|n| n.checked_add(1));
+        if span != u32::try_from(c.codebook_size).ok() || c.num_codebooks == 0 {
             bail!("arktts: the semantic tokens do not span one codebook");
+        }
+        // (Their rows of the embedding are the semantic logits' weights; so is the end token's.)
+        if c.semantic_end_id as usize >= c.vocab_size || c.eos_token_id as usize >= c.vocab_size {
+            bail!(
+                "arktts: semantic tokens up to {} or the end token {} past the vocabulary of {}",
+                c.semantic_end_id,
+                c.eos_token_id,
+                c.vocab_size
+            );
+        }
+        // (The rotary table holds every position.)
+        if c.max_seq_len > 1 << 18 {
+            bail!("arktts: max_seq_len {} is past 262144", c.max_seq_len);
         }
         let mut bytes = 0usize;
         let mut mat = |name: &str, rows: usize, cols: usize| -> Result<Vec<u16>> {

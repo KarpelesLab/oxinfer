@@ -1764,6 +1764,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::janus::tiny::run),
     );
     add(
+        "arktts-lm",
+        &|d| oxinfer::arktts::tiny::write(d).unwrap(),
+        Box::new(oxinfer::arktts::tiny::run),
+    );
+    add(
         "cellgemma",
         &|d| oxinfer::cellgemma::tiny::write_tiny(d, 1).unwrap(),
         Box::new(|d| {
@@ -2040,6 +2045,9 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("moss-transformer", "config.json", "/num_heads", json!(0)),
         ("moss-transformer", "config.json", "/text_dim", json!(3)),
         ("bagel", "vit_config.json", "/num_attention_heads", json!(-1)),
+        ("arktts-lm", "config.json", "/semantic_begin_id", json!(1u64 << 20)),
+        ("arktts-lm", "config.json", "/semantic_end_id", json!(3)),
+        ("arktts-lm", "config.json", "/eos_token_id", json!(1u64 << 20)),
     ];
     let dirs = media_dirs();
     // (A case that hangs fails the test rather than holding it.)
