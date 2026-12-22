@@ -138,12 +138,13 @@ causal mask and into the sliding ones' before their window), so an image's token
 pass whatever the prefill chunk. With an accelerator the tower's MLP width (4304) is zero-padded
 to whole tiles so that its matmuls run there. On CUDA the 27 layers run as whole passes with the
 activations on the device (the UNet sessions' ViT encoder, `gpu::unet::Session::vit`: the split
-bf16 GEMM, the flash attention with the heads of 72 padded to 128); the patch embedding, the
+bf16 GEMM, the flash attention with the heads of 72 padded to 96); the patch embedding, the
 pooling, the norm and the projection stay on the host. A message's images (and their crops) go
 through the tower together, 4 a device pass (`Gemma3Vision::encode_many`), each getting the soft
 tokens it gets alone (`gemma3_tiny::tests::images_together_are_the_images_alone`,
 `cuda::flux::unet::tests::vit_matches_reference`, `gemma3_vision_check --time`). Metal runs the
-tower layer by layer.
+tower layer by layer, its attention on the flash kernel of 128-wide heads with the heads of 72
+zero-padded.
 
 **Pan-and-scan** (`--pan-and-scan`; `pan_and_scan` in the engine's `Attachments`, the C API's
 attachments JSON): the release processor's `do_pan_and_scan` with its defaults. An image whose
@@ -233,9 +234,9 @@ Tower time, one 896x896 image (the second pass; `gemma3_vision_check --time`):
 
 | Machine | CPU | GPU layer by layer | GPU, whole passes (December 23) |
 |---|---|---|---|
-| shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 to 2.4 s | 0.14 s (4 images in one call: 0.55 s) |
-| mizuki (RTX 5080) | | 3.2 to 3.5 s | 0.34 to 0.37 s (4 images: 1.41 s) |
-| M3 Ultra | 6.3 s | 1.65 s | |
+| shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 to 2.4 s | 0.13 to 0.14 s (4 images in one call: 0.52 to 0.53 s) |
+| mizuki (RTX 5080) | | 3.2 to 3.5 s | 0.29 s (4 images: 1.13 to 1.20 s) |
+| M3 Ultra | 6.3 s | 1.0 to 1.05 s (1.75 s before the padded flash attention; 4 images: 3.7 s) | |
 
 The 332-token chat prompt with the image then takes 0.48 s on CUDA (0.42 s on Metal), and the
 reply decodes at 132 tok/s in bf16 and 275 tok/s in Q4_K_M on the RTX PRO 6000 (85 and 169 on

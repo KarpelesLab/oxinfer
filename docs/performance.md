@@ -12069,6 +12069,49 @@ does not cut the time an image (the pass is bound by the device), but every imag
 it gets alone. The soft tokens are 9.4e-4 from transformers' float32 ones (layer by layer:
 1.6e-3); Metal keeps its layer-by-layer path (1.65 s on the M3 Ultra).
 
+### Gemma 3's tower: heads of 72 padded to 96 on CUDA, to 128 on Metal (December 23)
+
+**CUDA.** The flash kernel (`flash_body` of `minimax_h3/cuda.cu`) took heads of 64 and 128 only,
+so the tower's heads of 72 ran as 128: 44% of the score and value products were zeros. It now
+takes any multiple of 32 in blocks of 64 queries (`u_attn96` in `cuda_unet.cu`: the query tile
+read 4 words at a time, the value rows shared out over all 256 threads, 3 output tiles a warp;
+64 and 128 compile to the code they did), and the UNet sessions pad heads of 65 to 96 to 96.
+The extra channels are zeros either way, which add exactly nothing to the scores (each 32-wide
+step's products are summed on their own, then added) or to the outputs kept: the soft tokens
+are the same values. `gemma3_vision_check --time` (the bee, 896x896, gemma-3-4b-it bf16; the
+second and third passes, then 4 copies in one call), each machine alternating the two paddings
+in one build (3 runs each):
+
+| Machine | Heads padded to 128 | to 96 | 4 images in one call (128 / 96) |
+|---|---|---|---|
+| RTX 5080 (mizuki, another agent's jobs beside) | 0.329-0.337 s | 0.285-0.293 s | 1.28-1.35 / 1.13-1.20 s |
+| RTX PRO 6000 (shiro) | 0.150-0.157 s | 0.132-0.141 s | 0.58-0.60 / 0.52-0.53 s |
+
+On the RTX 5080 with `OXINFER_GPU_PROFILE=1` the attention went from 283 to 201 ms of a profiled
+pass (GEMMs 210 / 206 ms). Against transformers in float32 (`tools/ref_gemma3_vision.py`, the bee,
+`--last 8 --gen 24`) the soft tokens are 9.441e-4 from its values either way, the prompt's KL
+5.7e-6, 24/24 greedy tokens; `cuda::flux::unet::tests::vit_matches_reference` (heads of 72) rel L2
+2.6e-7 against float32 as before, and the FLUX.1 / SD3 / UNet flash tests (64, 128) as before.
+What is left in the attention: 72 of 96 channels used. Heads of 80 would need the products in
+16-wide steps and 10 output tiles over 4 warps: not done.
+
+**Metal.** The tower runs layer by layer there, its attention `Backend::attention`, which took the
+flash kernel for heads of 64 and 128 only: heads of 72 went through per-head GEMMs (the scores of
+a head as a 4096 x 4096 matrix, the operands packed per head on the host). Heads of 65 to 127 now
+take the f32 flash kernel of 128 with zeros past their width (the scale their own). M3 Ultra,
+the same command alternating (a switch of a test build), 3 runs each:
+
+| | Per-head GEMMs | Flash, padded to 128 |
+|---|---|---|
+| tower, one image (passes 2, 3) | 1.743-1.757 s | 0.995-1.047 s |
+| 4 images in one call | 6.53-6.54 s | 3.68-3.71 s |
+
+Against the reference: the soft tokens 1.5e-1 from it before, 2.1e-1 now (the tower on Metal was
+already that far, from something other than its attention, whose kernels are float32 either
+way and within 4e-7 of the definition; the CPU's tower is 1.3e-3: not looked into here), the prompt's KL 2.9e-5 -> 1.1e-5, 24/24 greedy tokens both. The backend's
+attention against the definition in float64 (`tests/metal_families.rs`, 96 x 96, 2 heads of
+72): 3.0e-7 through the GEMMs, 3.6e-7 through the padded flash.
+
 ## Quantization quality
 
 Q8 and Q4 are both measured against the bf16 output distribution (itself within 1e-4 of the
