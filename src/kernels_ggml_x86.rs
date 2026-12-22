@@ -1743,9 +1743,9 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
     let n = m.n_in;
     let planes = grid_codes(K).as_ptr();
     let luts = grid_luts::<K>(64);
-    // Fewer than four tokens: each chain's products of up to 8 super-blocks, summed together
-    // ([`Folds`]; every row leaves them empty: set up once).
-    let mut folds = [[Folds::new(); TC]; 2];
+    // Fewer than four tokens: one per token for both rows of a pair ([`PairFolds`]; every row
+    // pair leaves them empty: set up once).
+    let mut folds = [PairFolds::new(); TC];
     let mut r = r0;
     while r < r1 {
         let rr = (r1 - r).min(2);
@@ -1760,8 +1760,8 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
             let pb = m.row(r + rr - 1).as_ptr().add(sb * ts);
             prefetch_rows_ahead(m, r, rr, pa, ts);
             let (w, s) = grid_vals::<K>(pa, pb, planes, luts);
-            for (k, acc) in acc.iter_mut().enumerate().take(rr) {
-                for (c, a) in acc.iter_mut().enumerate() {
+            for k in 0..rr {
+                for (c, f) in folds.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let o = _mm512_slli_epi32::<1>(_mm512_loadu_si512(x.n32h.add(at / 16).cast()));
                     let sum = _mm512_add_epi32(dot_16x16(w[k], x.q.add(at)), o);
@@ -1771,10 +1771,17 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
                         tv[c] = p;
                         continue;
                     }
-                    folds[k][c].push(p, a, sb + 1 == nsb);
+                    f.put(k, p);
                 }
                 if TC >= 4 {
                     add_groups_by_column(&tv, &mut accv[k]);
+                }
+            }
+            // Fewer than four tokens: both rows' sums together, 8 super-blocks at a time.
+            if TC < 4 {
+                let [a0, a1] = &mut acc;
+                for (c, f) in folds.iter_mut().enumerate() {
+                    f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
                 }
             }
         }
@@ -1892,7 +1899,11 @@ impl Folds {
 /// of 10 super-blocks: 3 per row pair instead of 4); plain decoding of UD-IQ3_XXS on a
 /// Threadripper 9970X 5% faster at 8 threads and 18% at 2, where a [`Folds`] per row had made the
 /// 8-thread decode 3% slower than the scalar sums (December 22, fifth round in
-/// docs/performance.md).
+/// docs/performance.md). The grid formats' rows likewise: Qwen3-4B UD-IQ2_XXS, UD-IQ2_M and
+/// UD-IQ1_S 5-7% faster at 2 threads, level to 5% at 8 (sixth round).
+///
+/// Not Q6_K: its rows go one at a time, the matrix read as one sequential stream; two rows side
+/// by side (to share a [`PairFolds`]) decoded Qwen3-4B Q6_K at 2 threads at half the speed.
 #[derive(Clone, Copy)]
 struct PairFolds {
     /// Super-block `j`'s products of row `k` at `2 j + k`.
