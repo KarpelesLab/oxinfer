@@ -1901,7 +1901,12 @@ plan's ops beyond the GEMMs, as they are now:
   decode kernel's (4e-7 of the largest value on random inputs); with `gpu_exact=1` a thread per
   column in the decode kernel's order (`dgdn_seq_HDK`: the same states and outputs bit for bit,
   `cuda::tests::dgdn_rule_split_matches`). `OXINFER_CUDA_GDN_SPLIT=0` gives the one kernel back
-  (a block per value head, nine barriers a token), `=exact` the exact order on fast plans.
+  (a block per value head, nine barriers a token), `=exact` the exact order on fast plans. Since
+  December 22 a discrete card's fast plans run the recurrence in chunks of 32 tokens instead of
+  the warps (`dgdn_ca_HDK`, `dgdn_cb_HDK_JW`: flash-linear-attention's WY form, the chunks'
+  matrices built at once and only the state carried in order; `=warp` keeps the warps, `=chunk`
+  takes the chunks on a unified-memory device too; [the
+  measurements](performance.md#rtx-5080-cuda-prompts-in-chunks-of-the-delta-rule-the-down-gemms-input-december-22)).
 - **The Gated DeltaNet convolution** with a block row per token (`dgdn_conv_p`: a token's output
   takes the kc - 1 inputs before it and its own; the same products in the same order, logits
   byte for byte; `OXINFER_CUDA_GDN_CONV=0`).

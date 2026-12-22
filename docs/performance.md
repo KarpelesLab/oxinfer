@@ -7764,6 +7764,115 @@ per product; Qwen3.5-0.8B's is the Gated DeltaNet recurrence (`dgdn_seq*`, 5.4 m
 head's columns through the 512 tokens in order). Batched rows: the kernels (8 rows of Llama: the gate / up pairs 0.62
 ms, the down matrices 0.46, the head 0.27, the attention 0.26 of 1.97).
 
+#### RTX 5080, CUDA: prompts in chunks of the delta rule, the down GEMMs' input (December 22)
+
+The prompt hot spots the section above left: Qwen3.5's Gated DeltaNet recurrence, a token after
+the other through a pass, and Llama-3.2-1B's down matrices at about 60% of the gate / up pairs'
+rate per product.
+
+**What the prompt passes promise.** A fast prefill plan (the default) is not a one-token step's
+bits: its GEMMs round to f16 or int8 rows by tiles the pass's rows choose, its attention is the
+tensor cores', and the delta rule's recurrence already summed in another order than the decode
+kernel (`dgdn_seqw_HDK`, 4e-7 of the largest value; platforms.md). What is kept is that the
+passes over a prompt follow from the prompt alone ([what a prompt keeps of its
+session](#what-a-prompt-keeps-of-its-session-december-17)), which any kernel whose results depend
+only on the pass keeps; and `gpu_exact=1` plans keep the decode kernel's order (`dgdn_seq_HDK`,
+`dgdn_rule_split_matches` bit for bit). So a chunked form of the rule, which changes the
+rounding, can be the fast plans' default, and the exact plans keep theirs.
+
+- *The delta rule in chunks of 32 tokens* (flash-linear-attention's WY form). Over a chunk with
+  S the state before it, the token-by-token update unrolls into D = U - W S, the outputs g Q S +
+  P D and the next state g_last S + K~^T D, where W, U (T = (I + A)^-1 diag(beta) by forward
+  substitution) and P depend on the chunk's keys, values and decays only. `dgdn_ca_HDK` builds W,
+  U and P for every chunk and head at once (U where the outputs go after); `dgdn_cb_HDK_JW` walks
+  the chunks in order, a block per JW columns of a head's state held in shared memory, the next
+  chunk's rows coming into registers while a chunk's products run. Every exponent is of a
+  difference G_t - G_i with i <= t (at most 1). Fast plans on a discrete card; a unified-memory
+  device keeps the warps (not measured there: `OXINFER_CUDA_GDN_SPLIT=chunk` takes it),
+  `OXINFER_CUDA_GDN_SPLIT=warp` the warps, `OXINFER_CUDA_GDN_JW=16 / 32 / 64` a width (by default
+  the blocks about as many as the SMs: 32 columns for Qwen3.5-0.8B's 16 value heads, 64 for the
+  4B's 32). The rule of a 512-token step by kernel (`dgdn_bench`, us a layer): Qwen3.5-0.8B's
+  shapes 278 -> 134 (the recurrence 260 -> 38 + 78), the 4B's 472 -> 207 (449 -> 63 + 121).
+- *A gate / up pair rounds its output for the down GEMM.* A prompt's int8 pair (`gemmqp_K`)
+  wrote its f32 output, then the down GEMM's `dq8_t` read it again and rounded it (512 x 8192
+  floats a Llama layer). Where the op after the pair is the int8 GEMM over its output, the pair's
+  epilogue rounds it too (a warp holds a row's 32 outputs, a lane 8 of them: `dq8_t`'s
+  operations, its bits and its flag) into a second set of rows (`q8y`, as the one-token steps'
+  `mvqpq_K` does), and the down GEMM takes them: 16 launches fewer a Llama step. Tiles a step at
+  a time only (the 64-row tile over groups has 16 outputs a warp); `OXINFER_CUDA_EPI_Q8=0`: as
+  before.
+- *The single int8 GEMMs' activation rows a sector at a time.* A row's 32 bytes of a step were
+  two 16-byte copies by one thread (a warp's copy half of 32 sectors); two neighbouring threads
+  now copy a row. `ggml_bench` at 512 rows, us: Q4_K 2048 x 8192 136 -> 132, Q6_K 2048 x 8192 187
+  -> 176, Q6_K 4096 x 12288 509 -> 475. The pairs ran slower so (Q4_K 4096 x 12288 709 -> 781)
+  and keep the old copies.
+- *Matrices of at most 128 outputs on the 64-row tile.* Qwen3.5's beta and decay projections (Q8_0,
+  32 outputs by 2560 on the 4B) took the 128- or 256-row tiles, two to eight tiles each split over
+  many blocks: Q8_0 32 x 2560 over 512 rows 26 -> 14 us, over 2048 25 -> 20 (and shares of the
+  groups split past a margin of 4 groups there, 8 elsewhere).
+
+**Results** (RTX 5080, Threadripper 9970X at load averages of 7 to 10; `99f28a4f` against this
+round, both `--profile ci`, the two binaries alternated three times; `parity_bench MODEL
+pp=512,2048 tg=0 reps=5 device=cuda lookup=0 draft=none mtp=0`, medians of the three runs'
+medians, tok/s; the step's device time from `OXINFER_CUDA_DECODE_TRACE=1`, two runs of five
+steps alternated, ms):
+
+| model | pp512 before | after | | ops of a 512-token step | launches |
+|---|---:|---:|---:|---|---|
+| Llama-3.2-1B Q4_K_M | 36026 | 36721 | 1.019 | 12.1 / 12.5 -> 12.0 / 12.2 | 225 -> 209 |
+| Qwen3.5-0.8B bf16 | 23874 | 26693 | 1.118 | 18.5 / 18.5 -> 15.9 / 15.6 | 553 -> 571 |
+| Qwen3.5-4B Q4_K_M | 8702 | 10019 | 1.151 | 50.5 / 51.1 -> 42.9 / 42.7 | 569 -> 561 |
+| Qwen3-8B Q4_K_M | 7101 | 7260 | 1.022 | 67.1 / 67.8 -> 66.9 / 66.2 | 505 -> 469 |
+
+At 2048 tokens a pass is four steps of 512 whose new keys and values go to the session's caches
+in host memory between them (`[cuda decode: 33.6 MB of new keys and values staged: 7 to 9 ms
+waiting for them to land, 3 to 5 ms copying them ...]` on Llama), and that part moved with the
+machine's other jobs: Llama pp2048 ran at 37.5k tok/s at the start of the day and at 9.2k to
+12.4k during these runs, with either binary. pp2048 medians all the same: Llama 12267 -> 10401,
+Qwen3.5-0.8B 15332 -> 15136, Qwen3.5-4B 9036 -> 10474, Qwen3-8B 2718 -> 2930 (runs of a
+binary 0.65 to 1.4 times apart).
+
+**Correctness.** `cuda::tests::dgdn_chunks_match_rule`: the chunked rule against `dgdn_rule_t`
+(outputs after the norm and gate, and states) within 1.6e-6 of the largest value, over passes of
+1, 31, 32, 33, 65 to 300 tokens, head dimensions 32 to 128 by 64 to 256, grouped and tiled heads,
+decays near 1 and near 0, at every width of columns. On the models (`pf_check`, 64 greedy
+tokens, first-step KL over the 20 largest log-probabilities): Qwen3.5-0.8B at 512 and 2000
+tokens, the same 64 tokens as the warp kernel, KL 7e-6 / 2e-6 (the warp kernel against the exact
+order: 5e-6 / 2e-6); Qwen3.5-4B Q4_K_M against the CPU, at 300 / 700 / 1500 / 2000 tokens:
+chunks 7.8e-4 / 7.8e-6 / 6.0e-5 / 7.1e-4, warps 1.1e-4 / 2.6e-6 / 1.7e-4 / 6.3e-4, the exact
+order 9.9e-4 / 3.4e-6 / 3.2e-4 / 6.0e-4 (the fast GEMMs' spread; greedy prefixes 11, 32, 32 and
+32 of 32 with chunks). The pair's rounding changes no bit: Llama's logits the same with and
+without it (`pf_check --require-same`, 512 and 1500 tokens), and
+`ggml_int8_gemm_matches_exact_over_rounded_rows` checks the pairs' bytes and scales against
+`dq8_t` of their outputs bit for bit (every int8 format, SiLU and GELU). `cuda::` (59 pass;
+`prefill_flash_attention_matches_definition` fails as on master, its fix is elsewhere),
+`cuda_chain`, `cuda_rows_split`, `cuda_plain_turn`, `cuda_qwen4`, `cuda_mtp` and
+`cuda_states_kept` pass.
+
+**Tried, not kept** (the int8 GEMM, `ggml_bench` at 512 rows, Q4_K / Q6_K 2048 x 8192: 136 /
+187 us). The down shapes have 32 tiles of 256 steps over 84 SMs, so stream-K splits most of them;
+other tiles and shares (`OXINFER_CUDA_GEMMQ_TILE`, `_STEPS` 4 to 32) were slower or the same:
+128 x 128 148 / 211, 64 x 128 over groups 158 / 241. Without the scaling of the sums (a wrong
+result, for the bound) 110 / 164, without the MMAs at all 108 / 127, without the activations'
+loads 115 / 157, without the weights' 127 / 153: the time is spread, no one part. An int8 MMA sum to float by an integer add
+and a subtraction (the same bits as I2F) 142 / 196; three stages of activations, the weights
+two steps ahead 141 / 195; 128 x 128 tiles two blocks an SM 170 / 286; the scratch of stream-K
+in the threads' order (coalesced) 140 / 181 (the Q4_K pairs 489 -> 541); Q6_K's two halves
+summed by their int8 scales in integers before one conversion 191. The delta rule's
+substitution in four partial sums gained nothing alone; at two blocks an SM (`__launch_bounds__
+(256, 2)`) `dgdn_ca_128` 50 -> 38 us.
+
+**What is left.** Prompts of Qwen3.5 GGUF models: the recurrent states go up before a pass and
+come down after it (`states up 2135 us ... states down 1721 us` of a 4B pass of 44 ms; 0.9 and
+0.6 ms of Qwen3.5-0.8B's 16 ms). The chunked recurrence's second kernel is half of the rule
+(121 of 207 us on the 4B); computing the chunks' states first and the outputs after over every
+chunk at once (FLA's two kernels) would take the output products out of the sequential part.
+Qwen3.5-0.8B (bf16): its gate and up matrices are two f16 GEMMs and a pass (3.4 ms of 16.4; the
+int8 formats have one launch for both), the 16-output beta and decay products 0.66 ms in 36
+launches. Llama's and Qwen3-8B's steps are their GEMMs (Qwen3-8B: gate / up 27.9 ms, down 16.3,
+of 68), the int8 GEMM at about 45% of what its MMAs with their scaling give (277 TFLOP/s, see
+[The int8 prefill GEMM](platforms.md#the-int8-prefill-gemm)).
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend
