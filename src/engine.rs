@@ -4375,6 +4375,13 @@ impl Engine {
                 bail!("snapshot: token count mismatch");
             }
             self.lm.read_state(&mut r)?;
+            // Half rows into f32 caches: not the rows this session computes (widening does not
+            // give back what rounding took), so not its state. f32 rows into half caches are
+            // (rounded as the devices round them: the rows the device reads either way; a
+            // prompt-cache entry of a build whose GPU sessions kept f32 host caches).
+            if r.kv_widened() > 0 {
+                bail!("snapshot: its KV caches are half precision, this session's f32");
+            }
             if self.lm.context_len() != n {
                 bail!("snapshot: the state holds {} positions, not {n}", self.lm.context_len());
             }
@@ -9218,6 +9225,98 @@ mod tests {
         assert_ne!(text, changed);
         std::fs::write(config, changed).unwrap();
         assert_ne!(key, load(&opts).prompt_cache_fingerprint());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A snapshot's footer says the precision of its KV caches; an entry of f32 caches (a
+    /// build whose GPU sessions kept f32 host caches wrote it under the same key) loads into
+    /// a session of half caches as the f32 rows rounded as the devices round them, and an
+    /// entry of half caches is refused by a session of f32 ones (widened, they are not the
+    /// rows it computes).
+    #[test]
+    fn snapshot_kv_precision_recorded_f32_rounded_half_refused() {
+        use crate::snapshot::SnapReader;
+        let dir = crate::testdir::path("snapshot-kv-precision");
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let load = |o: &EngineOptions| {
+            let mut e = Engine::load(dir.to_str().unwrap(), o).unwrap();
+            e.config_mut().max_tokens = 3;
+            e
+        };
+        let full = cpu_options();
+        let mut halfo = cpu_options();
+        halfo.set("kv_cache", "f16").unwrap();
+        let input = [Message::system("Be brief."), Message::user("Hello there.")];
+        let mut a = load(&full);
+        a.chat(&input, &mut quiet).unwrap();
+        let mut b = load(&halfo);
+        assert_ne!(a.fingerprint, b.fingerprint, "the cache precision is an option of the key");
+        // (As an older build's entry: f32 caches under the key of a session with half ones.)
+        a.fingerprint = b.fingerprint.clone();
+        let (p32, p16) = (dir.join("f32.oxsnap"), dir.join("f16.oxsnap"));
+        a.save_session(&p32).unwrap();
+        assert_eq!(SnapReader::open(&p32).unwrap().kv_precision(), Some("f32"));
+        let n = b.load_session(&p32).unwrap();
+        assert!(n > 0);
+        b.save_session(&p16).unwrap();
+        assert_eq!(SnapReader::open(&p16).unwrap().kv_precision(), Some("f16"));
+        // Every section of one in the other, the keys and values rounded.
+        let sections = |p: &Path| {
+            let mut r = SnapReader::open(p).unwrap();
+            let secs: Vec<(String, String, usize)> = r.meta()["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    (
+                        s[0].as_str().unwrap().to_string(),
+                        s[1].as_str().unwrap().to_string(),
+                        s[3].as_u64().unwrap() as usize,
+                    )
+                })
+                .collect();
+            let mut out = std::collections::BTreeMap::new();
+            for (name, kind, n) in secs {
+                let bits: Vec<u32> = match kind.as_str() {
+                    "f32" => r.f32s(&name, n).unwrap().iter().map(|v| v.to_bits()).collect(),
+                    "u32" => r.u32s(&name, n).unwrap(),
+                    "u64" => r
+                        .u64s(&name, n)
+                        .unwrap()
+                        .iter()
+                        .flat_map(|&v| [v as u32, (v >> 32) as u32])
+                        .collect(),
+                    "u16" => r.u16s(&name, n).unwrap().iter().map(|&v| v as u32).collect(),
+                    _ => r.i8s(&name, n).unwrap().iter().map(|&v| v as u8 as u32).collect(),
+                };
+                out.insert(name, bits);
+            }
+            r.finish().unwrap();
+            out
+        };
+        let (s32, s16) = (sections(&p32), sections(&p16));
+        let mut kv = 0;
+        for (name, v) in &s32 {
+            if let Some(base) = name.strip_suffix(".k").or_else(|| name.strip_suffix(".v")) {
+                let h = &s16[&format!("{name}h")];
+                let f: Vec<f32> = v.iter().map(|&b| f32::from_bits(b)).collect();
+                let mut r = vec![half::f16::ZERO; f.len()];
+                crate::model::round_half(&mut r, &f);
+                assert_eq!(h, &r.iter().map(|x| x.to_bits() as u32).collect::<Vec<_>>(), "{base}");
+                kv += 1;
+            } else {
+                assert_eq!(Some(v), s16.get(name), "{name}");
+            }
+        }
+        assert!(kv > 0);
+        // The session of half caches goes on from the rounded rows.
+        let more = [Message::user("And then?")];
+        assert!(b.chat(&more, &mut quiet).is_ok());
+        // Half rows into the f32 caches: refused, the session starts over.
+        let err = format!("{:#}", a.load_session(&p16).unwrap_err());
+        assert!(err.contains("half precision"), "{err}");
+        assert_eq!(a.context_len(), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
