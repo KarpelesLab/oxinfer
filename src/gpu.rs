@@ -854,10 +854,13 @@ pub fn decode_chain_enabled() -> bool {
 
 /// Keeps the device's copies of the attention caches as half-precision rows (`true`, the default)
 /// or f32 ones (`false`), where whole-pass GPU plans run (Metal with matrix units: decoding,
-/// verification and prefill plans; QSA caches stay f32). Half rows halve the attention's memory
-/// traffic at long contexts, as llama.cpp's f16 cache; the host's caches stay f32 (filled from
-/// the device's rows). Process-wide, read when a model builds its plans. None restores the
-/// default (on, or `OXINFER_GPU_KV=f32|f16`).
+/// verification and prefill plans; CUDA: every decode, batched-rows, chain, verification and
+/// prefill plan, not with [`exact_attention`] or [`exact`]; QSA caches stay f32 on both). Half
+/// rows halve the device's memory for the caches and the attention's memory traffic at long
+/// contexts, as llama.cpp's f16 cache; the host's caches stay f32 (CUDA: the f32 rows the
+/// kernels round; Metal: filled from the device's rows). Within either setting, batched rows,
+/// chains and multi-token passes give the one-token steps' bits. Process-wide, read when a
+/// model builds its plans. None restores the default (on, or `OXINFER_GPU_KV=f32|f16`).
 pub fn set_kv_half(on: Option<bool>) {
     KV_HALF.store(
         match on {

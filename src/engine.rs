@@ -242,7 +242,8 @@ pub struct EngineOptions {
     /// values (f32 sums) unless this is `true`, which gives the split-half GEMM (within ~1e-6 of
     /// f32; 1.3-1.6x slower prompts); their decode plans round the activations of Q4_K, Q6_K and
     /// Q8_0 matvecs to int8 per block of 32 as the CPU's decode kernels do unless this is `true`
-    /// (f32 activations). Key `gpu_exact`.
+    /// (f32 activations), and keep their KV copies as half rows ([`Self::gpu_kv`]) unless this
+    /// is `true` (f32 rows). Key `gpu_exact`.
     pub gpu_exact: Option<bool>,
     /// CPU prefill matmuls ([`crate::kernels::PrefillGemm`]): `auto` (default: `fast`, with
     /// llama.cpp's int8 activation rounding), `exact` (the opt-out: `sme` where the CPU has SME,
@@ -288,8 +289,9 @@ pub struct EngineOptions {
     /// the current setting (default on; [`crate::gpu::set_decode_chain`]). Key `gpu_chain`.
     pub gpu_chain: Option<bool>,
     /// How the device holds its copies of the attention caches where whole-pass GPU plans run
-    /// (Metal with matrix units): half-precision rows (`Some(true)`, the default: half the
-    /// attention's memory traffic at long contexts, as llama.cpp's f16 cache) or f32 ones.
+    /// (Metal with matrix units, CUDA): half-precision rows (`Some(true)`, the default: half the
+    /// device memory and the attention's memory traffic at long contexts, as llama.cpp's f16
+    /// cache) or f32 ones.
     /// Process-wide, applied on load (read as a model builds its plans); None leaves the current
     /// setting ([`crate::gpu::set_kv_half`]). Key `gpu_kv` (`f16`, `f32` or `auto`).
     pub gpu_kv: Option<bool>,

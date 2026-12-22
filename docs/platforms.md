@@ -1588,7 +1588,11 @@ carries the time), same machine:
 
 `OXINFER_GPU_DECODE_CHECK=1` (every GPU step also on the CPU): KL 1e-11 on bf16, also after a
 3,700-token prompt (split attention); 1.5e-3 to 3.6e-3 on the quantized formats, whose CPU
-kernels quantize the activations to int8 while the GPU keeps them f32.
+kernels quantize the activations to int8 while the GPU keeps them f32. (Those figures are with
+the f32 copies of the caches the plans kept then. Since December 22 the device's copies are half
+rows by default, as on Metal: half the device memory, the next-token distributions 2.4e-4 to 3.0e-4
+nats from the f32 rows' on Qwen3-8B, `--gpu-kv f32` or `gpu_exact` for the f32 rows; see
+[Half KV copies on CUDA](performance.md#half-kv-copies-on-cuda-december-22).)
 
 Speculative verification runs as multi-token plans: their matvecs read each weight once for all
 the tokens, each token's sum taken exactly as the single-token kernel takes it (the test

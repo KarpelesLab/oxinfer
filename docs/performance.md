@@ -887,9 +887,115 @@ caches only on GPUs with matrix units (their prefill plans attend over half rows
 a prefill plan. On the M3 Ultra (no matrix units) the half rows' logits differ from the f32
 rows' (so the half kernels ran) and every check passes: nothing to fix. On the RTX 5080 (CUDA)
 every check passes too, Bf16 and Q8, each of the 100 batched steps of a case a step of three
-rows of one device plan (800 in the run). CUDA has no half copies (`gpu_kv` is Metal's; its
-copies are f32 rows): its `gpu_kv=f16` pass is the f32 one again, which the test now asserts (the
-same logits and the same 2,424,832 bytes of rings for a 381-position session).
+rows of one device plan (800 in the run). CUDA had no half copies then (`gpu_kv` was Metal's):
+its `gpu_kv=f16` pass was the f32 one again (the same logits and the same 2,424,832 bytes of
+rings for a 381-position session). Since [Half KV copies on CUDA](#half-kv-copies-on-cuda-december-22)
+the test makes the Metal check on CUDA too: the half rows' logits differ from the f32 rows', every
+check passes within each, and the half rings take 1,212,416 bytes.
+
+## Half KV copies on CUDA (December 22)
+
+The CUDA plans' device copies of the attention caches (the session's arena, `CudaPlan::sync_kv`)
+were f32 rows whatever `gpu_kv` said (the setting was Metal's). They now hold half-precision rows
+by default, as Metal's (with matrix units) and llama.cpp's f16 cache: `gpu_kv=f16` (default);
+`gpu_kv=f32`, `--gpu-kv f32` or `OXINFER_GPU_KV=f32` for the f32 rows of before. f32 rows also
+with `gpu_exact` (`gpu::exact_attention`), and for the caches QSA reads (Qwen4-Exp's), as on Metal
+(`cuda_decode::kv_half_caches`). Inkling-2's and LookAtMyQuant's CUDA engines keep their own
+caches, unchanged.
+
+- **Writes.** The RoPE kernels (`dqk_rope`, `dqk_rope_t`, `dqk_rope_r`: one token, a step's
+  tokens, batched rows) round each key and value to nearest, clamped to half's finite range (as
+  Metal's `kv_store`), as they write the cache (`DQP::kvh`). The rows that go down to the host are
+  the f32 ones as before (prefill steps, chains, rows): the host's caches hold what they held, and
+  nothing is converted on the way down.
+- **Reads.** `dattnh_*`, `dattnth_*`, `dattnrh_*` (one token, a step's tokens, batched rows; the
+  greedy and sampled chains, the CUDA graphs and verification / MTP steps run them) widen the half
+  rows exactly, 8 key values a load and a lane's values at once. The prefill plans' tensor-core
+  kernels took f32 rows and rounded them into f16 tiles; `dfattnh_D` / `dfattnxh_D` copy the half
+  rows into the tiles as they are, `dfattn2h_D` by `cp.async` into two tile buffers taken in turn
+  (no f32 staging buffer, no rounding pass). Each half kernel gives its f32 kernel's bits over f32
+  rows holding the same half values (`cuda::tests::half_cache_attention_matches_f32_rows_of_its_values`:
+  head dimensions 64 to 512, every grouping, split over chunks and not, windows, a ring, a step's
+  tokens): prompt attention over the cache is the same arithmetic as before (its tiles were f16
+  already), and decode attention differs from the f32 rows' by the rounding of the keys and values
+  alone.
+- **Uploads** (a session's first device step, a cut back past a ring, a copy freed for another
+  session and made again) round the host's f32 rows on the host as the kernels do (`kv_to_half`,
+  by all threads), so a session copied up holds the bits a session that ran the steps wrote; a half
+  host cache would go up as it is (no Qwen-family session has one with a GPU backend: `kv_cache=f16`
+  is the CPU's). The plans' layout key holds the half flags, so plans that decide differently keep
+  copies of their own.
+
+Within either setting the contracts hold: batched rows, chains and multi-token passes give the
+one-token steps' bits (`tests/gpu_gemma_ring.rs` with rings wrapping inside a step, a 300-pass
+chain, cut backs; `cuda_chain`, `cuda_rows_split`, `cuda_qwen4`, `cuda_states_kept`, `cuda_mtp`,
+`cuda_plain_turn`, `cargo test --release --lib cuda::` pass with the half rows), and `gpu_exact`
+plans keep f32 rows.
+
+**Memory.** Qwen3-8B (36 layers of 8 KV heads of 128: 288 KiB of f32 keys and values a
+position), the `KV copies for N positions` line of `OXINFER_CUDA_DECODE_TRACE=1`, one session:
+
+| prompt | positions of room | f32 rows | half rows |
+|---|---|---|---|
+| 16,384 tokens | 18,688 | 5,511 MB | 2,756 MB |
+| 32,768 tokens | 37,120 | 10,947 MB | 5,474 MB |
+
+**Speed.** Qwen3-8B Q4_K_M, `parity_bench MODEL ... gpu_kv=f32|f16 lookup=0 draft=none mtp=0`,
+the two settings run by run alternated, tok/s (medians of the repetitions; one figure per run).
+RTX 5080 (16 GB, 1.9 GB of it held by other processes; a shared machine at load averages 38-80):
+
+| | f32 rows | half rows |
+|---|---|---|
+| pp512 (`reps=5`, 3 runs) | 7416, 7437, 7359 | 7480, 7198, 7479 |
+| tg128 after a short prompt (`reps=5`, 2 runs) | 150.7, 150.6 | 153.0, 153.1 |
+| tg64 after 16,384 tokens (`depth=16384 reps=3`, 2 runs) | 62.5, 59.0 | 76.2, 66.9 |
+| tg64 after 32,768 tokens (`depth=32768`) | does not fit: see below | 49.0 (best 59.7) |
+| pp32768 (`reps=2`, best / median) | 303 / 192, partly on the host | 1506 / 1466 |
+
+The f32 copies of a 32,768-token session (10.9 GB) do not fit beside the 5 GB of weights on the
+16 GB card: the prompt's copy was made, freed for room and copied up again chunk after chunk, and
+then the request went on the host (`no memory for the copy of the session's KV caches (8928 MB for
+31744 positions)`); the decode run had not finished its prompt after 240 s. The half copies fit.
+
+DGX Spark (GB10, unified memory; the live cluster server and another agent's build on the CPU
+beside, load averages 3-5), the same commands, `reps=3` and `depth=32768 reps=2`, 2 runs each:
+
+| | f32 rows | half rows |
+|---|---|---|
+| pp512 | 2778, 3081 | 3180, 3196 |
+| tg128 after a short prompt | 48.0, 50.3 | 50.6, 50.7 |
+| tg64 after 32,768 tokens | 11.6, 11.6 | 20.6, 20.6 |
+
+(Making the 32k copy, zeroed: 322-361 ms as f32 rows, 166-237 ms as half rows.) At 32k a GB10
+step reads 9.4 GB of f32 keys and values against 4.7 of the weights: 1.78x the steps with half
+rows. Decode attention is still far from the bandwidth there (the f32 rows' 9.4 GB a step would
+take 34 ms at 273 GB/s; the steps take 86 ms): a kernel of its own for long contexts is left.
+
+**Accuracy.** `examples/kv_half_check MODEL TEXT P 256 --gpu` (new: both runs on the GPU backend,
+the device copies as f32 and as half rows; the text `docs/performance.md`, `docs/qwen.md` and
+`docs/sessions.md` concatenated): a P-token prompt, then 256 tokens of the text fed one at a time,
+the KL divergence of the half rows' next-token distribution from the f32 rows' at each of the 257
+positions, the argmax, and 256 greedy tokens from the prompt with each:
+
+| Qwen3-8B Q4_K_M | prompt | KL mean / median / max | argmax agrees | greedy tokens before the first difference |
+|---|---|---|---|---|
+| RTX 5080 | 512 | 2.9e-4 / 4.4e-5 / 8.7e-3 | 255 / 257 | 25 / 256 |
+| RTX 5080 | 16,384 | 3.0e-4 / 2.3e-4 / 1.8e-3 | 254 / 257 | 52 / 256 |
+| GB10 | 512 | 2.4e-4 / 3.6e-5 / 4.7e-3 | 256 / 257 | 185 / 256 |
+| GB10 | 16,384 | 2.5e-4 / 1.9e-4 / 1.8e-3 | 253 / 257 | 256 / 256 |
+
+That is the CPU's half caches' effect ([x86-64 CPU decoding](#x86-64-cpu-decoding-the-k-quants-per-256-half-kv-caches-december-2026):
+KL 2.5e-4 to 7.7e-4) and the size of the int8 activations' own; it does not grow with the
+context. The choice: half rows by default on CUDA as on Metal. They halve the copies (on a 16 GB
+card the difference between a 32k context on the device and one on the host), decode a little
+faster from short contexts on (1.01-1.05x) and much faster at long ones (1.13-1.22x at 16k on the
+RTX 5080, 1.78x at 32k on the GB10), prompts are level, and the distributions move by the CPU's
+half caches' amount. The CPU keeps f32 caches by default: there the caches' bytes beside the weights'
+matter at long contexts only, and its sessions are not bounded by a card's memory.
+
+(Not done: half host caches beside half device copies, which would halve the host's memory too:
+the Qwen engine's `kv_cache=f16` is refused with a GPU backend, and the CUDA prefill steps' host
+copies are written as f32 rows. NVRTC now compiles 40 more kernels at backend start.)
 
 ## Comparison with llama.cpp
 

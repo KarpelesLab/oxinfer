@@ -401,7 +401,9 @@ every position in the caches of its sliding-window layers, though their attentio
 `sliding_window` of them only. Inkling-2 (rings of window + 64 rows, prompt checkpoints, see
 [inkling.md](inkling.md)) and DeepSeek V4 (above) do not. What the positions beyond the window
 hold, f32 keys and values (the host's caches; a CUDA or Metal session holds a device copy of the
-same rows beside them), from the models' `config.json`:
+same rows beside them, as half rows by default, `gpu_kv=f16`: half these bytes, see
+[Half KV copies on CUDA](performance.md#half-kv-copies-on-cuda-december-22)), from the models'
+`config.json`:
 
 | model | layers with a cache: sliding (bytes per position) + full | window | at 32,768 positions: all / beyond the window | at the context limit |
 |---|---|---|---|---|
@@ -465,9 +467,9 @@ what the rings hold, and within it, then verification and greedy steps, against 
 and against copies of every position, CUDA and Metal):
 
 - **CUDA**: position `p` at row `p % ring`; the kernels that write and read the caches
-  (`dqk_rope*`, `dattn*`, `dfattn*`, `dfattn2_*`; the batched rows and the greedy chains run
-  them) take the ring in their parameters. A ring holds `min(ring, positions)` rows, so a short
-  session takes no more than before.
+  (`dqk_rope*`, `dattn*`, `dfattn*`, `dfattn2_*`, and their half rows' `h` variants; the batched
+  rows and the greedy chains run them) take the ring in their parameters. A ring holds
+  `min(ring, positions)` rows, so a short session takes no more than before.
 - **Metal**: rows `p % ring` and `p % ring + ring` both hold position `p` once the ring wraps
   (2 x ring rows), so the window before any step is consecutive rows and the kernels (the
   tiled prefill attention, `pfm_*`'s half rows included) read it unchanged: a step's positions
