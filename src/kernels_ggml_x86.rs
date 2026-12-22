@@ -1943,12 +1943,19 @@ impl PairFolds {
 /// `acc[c] += ((0 + t[c][0]) + t[c][1]) + ... + t[c][15]` for each column `c` (up to 8): the sum
 /// of [`rows_q6`]'s scalar loop in its order, the columns in the lanes of one register (the 8 x
 /// 16 terms transposed: 128-bit lanes by `unpack` and `shuffle`, then their halves).
+/// (No closures: one that LLVM does not inline is compiled without the caller's target features
+/// and takes its registers through memory. [`rows_grid`] with a [`PairFolds`] got such a call per
+/// transposition, and one-token decoding of Qwen3-4B UD-IQ1_S went from 35 to 20 tok/s.)
 #[inline(always)]
 unsafe fn add_groups_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m256) {
-    let col = |c: usize| if c < TC { t[c] } else { _mm512_setzero_ps() };
+    #[inline(always)]
+    unsafe fn col<const TC: usize>(t: &[__m512; TC], c: usize) -> __m512 {
+        if c < TC { t[c] } else { _mm512_setzero_ps() }
+    }
     // Per 128-bit lane j, for columns 4h..4h + 4: `e[h][m]` holds element 4j + m of each.
-    let quad = |h: usize| {
-        let (a, b, c, d) = (col(4 * h), col(4 * h + 1), col(4 * h + 2), col(4 * h + 3));
+    #[inline(always)]
+    unsafe fn quad<const TC: usize>(t: &[__m512; TC], h: usize) -> [__m512; 4] {
+        let (a, b, c, d) = (col(t, 4 * h), col(t, 4 * h + 1), col(t, 4 * h + 2), col(t, 4 * h + 3));
         let (l0, h0) = (_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
         let (l1, h1) = (_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
         [
@@ -1957,8 +1964,16 @@ unsafe fn add_groups_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
             _mm512_shuffle_ps::<0x44>(h0, h1),
             _mm512_shuffle_ps::<0xEE>(h0, h1),
         ]
-    };
-    let (e0, e1) = (quad(0), quad(1));
+    }
+    #[inline(always)]
+    unsafe fn half(x: __m512, h: bool) -> __m256 {
+        _mm256_castsi256_ps(if h {
+            _mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(x))
+        } else {
+            _mm512_castsi512_si256(_mm512_castps_si512(x))
+        })
+    }
+    let (e0, e1) = (quad(t, 0), quad(t, 1));
     // `v[j][m]`: element 4j + m of the eight columns (columns 0-3 from `e0`, 4-7 from `e1`).
     let mut v = [[_mm256_setzero_ps(); 4]; 4];
     for m in 0..4 {
@@ -1967,13 +1982,6 @@ unsafe fn add_groups_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
         let lo = _mm512_shuffle_f32x4::<0b11_01_10_00>(lo, lo);
         let hi = _mm512_shuffle_f32x4::<0b11_10_11_10>(e0[m], e1[m]);
         let hi = _mm512_shuffle_f32x4::<0b11_01_10_00>(hi, hi);
-        let half = |x: __m512, h: bool| {
-            _mm256_castsi256_ps(if h {
-                _mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(x))
-            } else {
-                _mm512_castsi512_si256(_mm512_castps_si512(x))
-            })
-        };
         v[0][m] = half(lo, false);
         v[1][m] = half(lo, true);
         v[2][m] = half(hi, false);
