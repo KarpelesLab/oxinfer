@@ -376,7 +376,12 @@ impl<'a> Aligner<'a> {
         let a = cfg.alignment.as_ref().context("the config has no alignment_head_config")?;
         let mut raw: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&tokenizer_dir.join("tokenizer.json"))?)?;
         // The regular-expression steps run here (`alignment_normalize`); the rest stays.
-        if let Some(list) = raw["normalizer"]["normalizers"].as_array_mut() {
+        // (`get_mut`: indexing a value that is not an object panics.)
+        if let Some(list) = raw
+            .get_mut("normalizer")
+            .and_then(|n| n.get_mut("normalizers"))
+            .and_then(|l| l.as_array_mut())
+        {
             list.retain(|n| {
                 let ty = n["type"].as_str().unwrap_or_default();
                 !(ty == "Strip" || (ty == "Replace" && n["pattern"].get("Regex").is_some()))
