@@ -48,6 +48,30 @@ impl Resnet {
         })
     }
 
+    /// The block's layers against each other and against `cin` input channels and (when it
+    /// has a projection for one) a time embedding `temb` wide: their sizes come from the
+    /// weights, and the pass slices and adds by them. Its output channels.
+    pub(crate) fn check(&self, p: &str, cin: usize, temb: usize) -> Result<usize> {
+        let c = self.cout;
+        let same = |k: &Conv, i: usize, o: usize| k.cin == i && k.cout == o && !k.k.is_multiple_of(2);
+        let short = match &self.short {
+            Some(s) => (s.n_in, s.n_out) == (cin, c),
+            None => cin == c,
+        };
+        let temb_ok = self.temb.as_ref().is_none_or(|l| (l.n_in, l.n_out) == (temb, c));
+        if c == 0
+            || self.n1.channels() != cin
+            || !same(&self.c1, cin, c)
+            || self.n2.channels() != c
+            || !same(&self.c2, c, c)
+            || !short
+            || !temb_ok
+        {
+            bail!("{p}: a ResNet block whose layers do not chain from {cin} to {c} channels");
+        }
+        Ok(c)
+    }
+
     /// `x` is `[h*w, cin]`; `temb` is the (already SiLU-activated) time embedding.
     pub fn forward(&self, x: &[f32], h: usize, w: usize, temb: Option<&[f32]>) -> Vec<f32> {
         let n = h * w;
@@ -223,6 +247,15 @@ impl SpatialTransformer {
         }
         if self.proj_out.n_in != c {
             bail!("{p}.proj_out: {} inputs for the width {c}", self.proj_out.n_in);
+        }
+        // (The output is added to the block's input.)
+        if self.norm.channels() != self.proj_in.n_in || self.proj_out.n_out != self.proj_in.n_in {
+            bail!(
+                "{p}: a norm of {} and an output of {} for an input of {}",
+                self.norm.channels(),
+                self.proj_out.n_out,
+                self.proj_in.n_in
+            );
         }
         Ok(())
     }
@@ -403,19 +436,80 @@ impl Unet {
         for (i, a) in attns.chain(std::iter::once(&mid_attn)).enumerate() {
             a.check(&format!("attention {i}"), cross_dim)?;
         }
+        let t2 = Linear::load(&t, "time_embedding.linear_2")?;
+        let mid1 = Resnet::load(&t, "mid_block.resnets.0", eps)?;
+        let mid2 = Resnet::load(&t, "mid_block.resnets.1", eps)?;
+        let norm_out = GroupNorm::load(&t, "conv_norm_out", 32, eps)?;
+        let conv_out = Conv::load(&t, "conv_out")?;
+        // The layers against each other along the pass (their sizes come from the weights):
+        // each block's input the channels before it, the up path's the skips it takes.
+        {
+            let temb = t2.n_out;
+            if t2.n_in != t1.n_out || add.as_ref().map(|a| a.width()).transpose()?.is_some_and(|w| w != temb) {
+                bail!("UNet: time embedding layers of {} / {} inputs", t1.n_out, t2.n_in);
+            }
+            let odd = |k: &Conv| !k.k.is_multiple_of(2);
+            if !odd(&conv_in) || conv_in.cout == 0 {
+                bail!("UNet conv_in: a {0}x{0} kernel", conv_in.k);
+            }
+            let mut c = conv_in.cout;
+            let mut skips = vec![c];
+            for (i, b) in downs.iter().enumerate() {
+                for (j, r) in b.resnets.iter().enumerate() {
+                    c = r.check(&format!("down_blocks.{i}.resnets.{j}"), c, temb)?;
+                    if b.attns.get(j).is_some_and(|a| a.proj_in.n_in != c) {
+                        bail!("down_blocks.{i}.attentions.{j}: not {c} channels wide");
+                    }
+                    skips.push(c);
+                }
+                if let Some(d) = &b.down {
+                    if (d.cin, d.cout) != (c, c) || !odd(d) {
+                        bail!("down_blocks.{i}.downsamplers.0: not a {c}-channel convolution");
+                    }
+                    skips.push(c);
+                }
+            }
+            for (n, r) in [("mid_block.resnets.0", &mid1), ("mid_block.resnets.1", &mid2)] {
+                if r.check(n, c, temb)? != c {
+                    bail!("{n}: not {c} channels out");
+                }
+            }
+            if mid_attn.proj_in.n_in != c {
+                bail!("mid_block.attentions.0: not {c} channels wide");
+            }
+            for (i, b) in ups.iter().enumerate() {
+                for (j, r) in b.resnets.iter().enumerate() {
+                    let s = skips
+                        .pop()
+                        .with_context(|| format!("up_blocks.{i}.resnets.{j}: no skip connection left for it"))?;
+                    c = r.check(&format!("up_blocks.{i}.resnets.{j}"), c + s, temb)?;
+                    if b.attns.get(j).is_some_and(|a| a.proj_in.n_in != c) {
+                        bail!("up_blocks.{i}.attentions.{j}: not {c} channels wide");
+                    }
+                }
+                if let Some(u) = &b.up
+                    && ((u.cin, u.cout) != (c, c) || !odd(u))
+                {
+                    bail!("up_blocks.{i}.upsamplers.0: not a {c}-channel convolution");
+                }
+            }
+            if norm_out.channels() != c || conv_out.cin != c || !odd(&conv_out) {
+                bail!("UNet conv_norm_out / conv_out: not {c} channels in");
+            }
+        }
         Ok(Self {
             in_channels: conv_in.cin,
             time_dim: t1.n_in,
             conv_in,
             t1,
-            t2: Linear::load(&t, "time_embedding.linear_2")?,
+            t2,
             downs,
-            mid1: Resnet::load(&t, "mid_block.resnets.0", eps)?,
+            mid1,
             mid_attn,
-            mid2: Resnet::load(&t, "mid_block.resnets.1", eps)?,
+            mid2,
             ups,
-            norm_out: GroupNorm::load(&t, "conv_norm_out", 32, eps)?,
-            conv_out: Conv::load(&t, "conv_out")?,
+            norm_out,
+            conv_out,
             flip_sin_to_cos: cfg["flip_sin_to_cos"].as_bool().unwrap_or(true),
             freq_shift: cfg["freq_shift"].as_f64().unwrap_or(0.0) as f32,
             sample_size,

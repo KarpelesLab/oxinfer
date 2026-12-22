@@ -932,10 +932,15 @@ impl GroupNorm {
     pub fn load(t: &Tensors, prefix: &str, groups: usize, eps: f32) -> Result<Self> {
         let w = t.f32(&format!("{prefix}.weight"))?;
         let b = t.f32(&format!("{prefix}.bias"))?;
-        if !w.len().is_multiple_of(groups) || b.len() != w.len() {
+        if w.is_empty() || !w.len().is_multiple_of(groups) || b.len() != w.len() {
             bail!("{prefix}: {} channels do not split into {groups} groups", w.len());
         }
         Ok(Self { w, b, groups, eps })
+    }
+
+    /// The channels it normalizes.
+    pub fn channels(&self) -> usize {
+        self.w.len()
     }
 
     pub fn apply(&self, x: &mut [f32], n: usize, silu_after: bool) {

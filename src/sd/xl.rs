@@ -78,6 +78,15 @@ impl AddEmbed {
         })
     }
 
+    /// The width of the embedding it adds to the time embedding (an error unless its two
+    /// layers chain).
+    pub fn width(&self) -> Result<usize> {
+        if self.l2.n_in != self.l1.n_out || self.time_dim == 0 {
+            bail!("add_embedding: layers of {} and {} inputs", self.l1.n_out, self.l2.n_in);
+        }
+        Ok(self.l2.n_out)
+    }
+
     /// Width of the pooled text embedding this UNet expects with `n_ids` time ids.
     pub fn pooled_dim(&self, n_ids: usize) -> Option<usize> {
         self.l1.n_in.checked_sub(n_ids * self.time_dim)
