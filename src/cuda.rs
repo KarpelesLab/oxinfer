@@ -6678,6 +6678,203 @@ mod tests {
         }
     }
 
+    /// The one-token decode attention (`dattn_*`, `dattnh_*`) at long lengths, on both sides of
+    /// its paths' thresholds (`DATTN_LONG_*`: keys a lane each, keys a row of lanes each) and of
+    /// the chunk sizes (256 keys up to 16,384, 512 after): within a few 1e-6 of an f64 reference
+    /// over the same values; and a step's tokens (`dattnt*`) and batched rows (`dattnr*`) at
+    /// positions on both sides of the thresholds give each position's one-token bits. Every
+    /// head dimension, groupings of 1 to 8, a window, a ring wrapped many times.
+    #[test]
+    fn decode_attention_long_matches_reference() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        use super::decode::AttnP as Dap;
+        let up = |v: &[u8]| be.upload_bytes(v.as_ptr(), v.len()).unwrap();
+        let f32b = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let alloc0 = |bytes: usize| -> u64 { up(&vec![0u8; bytes]) };
+        let down = |d: u64, n: usize| {
+            let mut y = vec![0f32; n];
+            assert!(be.dtoh(&mut y, d));
+            y
+        };
+        let ptr = |v: &u64| v as *const _ as *mut c_void;
+        let mut seed = 21u64;
+        // (head dimension, query heads, KV heads, positions with the last token's, window, ring
+        // rows, half rows)
+        let mut cases = Vec::new();
+        for half in [false, true] {
+            for len in [255usize, 1025, 2049, 8193, 16384, 16385, 33000] {
+                cases.push((128usize, 32usize, 8usize, len, 0u32, 0u32, half));
+            }
+            cases.push((64, 8, 1, 9000, 0, 0, half));
+            cases.push((256, 8, 2, 9000, 0, 0, half));
+            cases.push((512, 4, 1, 5000, 0, 0, half));
+            cases.push((128, 16, 2, 20000, 9000, 0, half));
+            cases.push((128, 16, 2, 20000, 4000, 4096, half));
+            cases.push((128, 16, 2, 20000, 0, 0, half));
+        }
+        for (hd, nh, nkv, len, window, ring, half) in cases {
+            let d = hd / 32;
+            let rep = nh / nkv;
+            let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
+            let rows = if ring > 0 { ring as usize } else { len };
+            let n = rows * nkv * hd;
+            // Keys and values (a few larger keys), as half values when half.
+            let mut kv: Vec<f32> = (0..2 * n)
+                .map(|i| rnd(&mut seed) * if i % 97 == 0 && i < n { 24.0 } else { 3.0 })
+                .collect();
+            if half {
+                kv.iter_mut().for_each(|x| *x = half::f16::from_f32(*x).to_f32());
+            }
+            let bytes: Vec<u8> = if half {
+                kv.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect()
+            } else {
+                f32b(&kv)
+            };
+            let es = if half { 2 } else { 4 };
+            let (dk, dv) = (up(&bytes[..n * es]), up(&bytes[n * es..]));
+            let t = 4usize;
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd(&mut seed)).collect();
+            let dq = up(&f32b(&q));
+            let scale = 1.0 / (hd as f32).sqrt();
+            let p = Dap {
+                nh: nh as u32,
+                nkv: nkv as u32,
+                window,
+                has_gate: 0,
+                g_stride: 0,
+                block: 0,
+                scale,
+                _q: 0,
+                ring,
+            };
+            let h = if half { "h" } else { "" };
+            let what = format!("hd {hd}, heads {nh}/{nkv}, {len} positions, window {window}, ring {ring}, half {half}");
+            // The last t tokens' positions, one launch each.
+            let pos0 = len - t;
+            let (out, part) = (alloc0(nh * hd * 4), alloc0(nh * 64 * (hd + 2) * 4));
+            let f1 = be.func(&format!("dattn{h}_{d}_{grp}")).unwrap();
+            let comb = be.func("dattn_combine").unwrap();
+            let hdu = hd as u32;
+            let mut one = Vec::new();
+            for j in 0..t {
+                let sp = [(pos0 + j) as u32, (pos0 + j) as u32, 1, 0];
+                let dsp = up(&sp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+                let qj = dq + (j * nh * hd * 4) as u64;
+                let mut a = [
+                    ptr(&qj),
+                    ptr(&dk),
+                    ptr(&dv),
+                    ptr(&out),
+                    ptr(&qj),
+                    ptr(&part),
+                    ptr(&dsp),
+                    &p as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(f1, ((nh / grp) as u32, 64), 256, &mut a), "{what}: launch");
+                let mut c = [
+                    ptr(&part),
+                    ptr(&out),
+                    ptr(&qj),
+                    ptr(&dsp),
+                    &p as *const _ as *mut c_void,
+                    &hdu as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(comb, (nh as u32, 1), 256, &mut c), "{what}: combine");
+                unsafe { be.cu.cuCtxSynchronize() };
+                one.push(down(out, nh * hd));
+                unsafe { be.cu.cuMemFree_v2(dsp) };
+            }
+            // The f64 reference.
+            let (kf, vf) = kv.split_at(n);
+            for (j, got) in one.iter().enumerate() {
+                let pos = pos0 + j;
+                let lo = if window > 0 && pos + 1 > window as usize {
+                    pos + 1 - window as usize
+                } else {
+                    0
+                };
+                let row = |i: usize| if ring > 0 { i % ring as usize } else { i };
+                let mut worst = 0f64;
+                for hh in 0..nh {
+                    let kh = hh / rep;
+                    let qh = &q[(j * nh + hh) * hd..][..hd];
+                    let sc: Vec<f64> = (lo..=pos)
+                        .map(|i| {
+                            let kr = &kf[(row(i) * nkv + kh) * hd..][..hd];
+                            qh.iter().zip(kr).map(|(&a, &b)| (a * scale) as f64 * b as f64).sum::<f64>()
+                        })
+                        .collect();
+                    let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                    let w: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                    let l: f64 = w.iter().sum();
+                    for c in 0..hd {
+                        let r: f64 = (lo..=pos)
+                            .zip(&w)
+                            .map(|(i, w)| w * vf[(row(i) * nkv + kh) * hd + c] as f64)
+                            .sum::<f64>()
+                            / l;
+                        worst = worst.max((got[hh * hd + c] as f64 - r).abs());
+                    }
+                }
+                // (Values up to 1.5: f32 sums over up to 33,000 keys, `--use_fast_math`'s expf.)
+                assert!(worst < 2e-5, "{what}: position {pos} off the reference by {worst:e}");
+            }
+            // A step's tokens and batched rows (each on this cache): the one-token bits.
+            let sp: Vec<u32> = (0..t).flat_map(|j| [(pos0 + j) as u32, pos0 as u32, t as u32, j as u32]).collect();
+            let dsp = up(&sp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            let kvt: Vec<u64> = (0..t).flat_map(|_| [dk, dv]).collect();
+            let dkvt = up(&kvt.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            let (qs, os, gs) = ((nh * hd) as u32, (nh * hd) as u32, 0u32);
+            let comb_t = be.func("dattn_combine_t").unwrap();
+            for kind in ["t", "r"] {
+                let f = be.func(&format!("dattn{kind}{h}_{d}_{grp}")).unwrap();
+                let (out, part) = (alloc0(t * nh * hd * 4), alloc0(t * nh * 64 * (hd + 2) * 4));
+                let mut a: Vec<*mut c_void> = if kind == "t" {
+                    vec![ptr(&dq), ptr(&dk), ptr(&dv), ptr(&out), ptr(&dq), ptr(&part), ptr(&dsp)]
+                } else {
+                    vec![ptr(&dq), ptr(&dkvt), ptr(&out), ptr(&dq), ptr(&part), ptr(&dsp)]
+                };
+                a.push(&p as *const _ as *mut c_void);
+                a.extend([
+                    &qs as *const _ as *mut c_void,
+                    &os as *const _ as *mut c_void,
+                    &gs as *const _ as *mut c_void,
+                ]);
+                assert!(
+                    be.launch3(f, ((nh / grp) as u32, 64, t as u32), 256, &mut a),
+                    "{what}: {kind} launch"
+                );
+                let mut c = [
+                    ptr(&part),
+                    ptr(&out),
+                    ptr(&dq),
+                    ptr(&dsp),
+                    &p as *const _ as *mut c_void,
+                    &hdu as *const _ as *mut c_void,
+                    &os as *const _ as *mut c_void,
+                    &gs as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(comb_t, (nh as u32, t as u32), 256, &mut c), "{what}: {kind} combine");
+                unsafe { be.cu.cuCtxSynchronize() };
+                let got = down(out, t * nh * hd);
+                for (j, o) in one.iter().enumerate() {
+                    let g = &got[j * nh * hd..][..nh * hd];
+                    assert!(
+                        g.iter().zip(o).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{what}: dattn{kind}{h} token {j} differs from the one-token step's"
+                    );
+                }
+                for d in [out, part] {
+                    unsafe { be.cu.cuMemFree_v2(d) };
+                }
+            }
+            for d in [dk, dv, dq, out, part, dsp, dkvt] {
+                unsafe { be.cu.cuMemFree_v2(d) };
+            }
+        }
+    }
+
     /// Timing of the prefill attention kernels (`FATTN_SHAPES=d:nh:nkv:t:pos0,...`, default
     /// Qwen3-8B's heads at 512 tokens after 0 and 1536 cached; `FATTN_KERNELS=dfattn,...`):
     /// best of 15 rounds of 20 launches each.
@@ -6759,6 +6956,117 @@ mod tests {
                 println!("{kn:>10} d {d} heads {nh}/{nkv} t {t} after {pos0}: {:8.1} us", best * 1e6);
             }
             for ptr in [dk, dv, dq, dsp, dout] {
+                unsafe { be.cu.cuMemFree_v2(ptr) };
+            }
+        }
+    }
+
+    /// Timing of the one-token decode attention (`DATTN_SHAPES=d:nh:nkv:len,...`, default
+    /// Qwen3-8B's heads after 4k, 8k, 16k and 32k positions; `DATTN_KERNELS=dattn,dattnh`): the
+    /// attention and its combine over a few layers' caches taken in turn (beyond the L2), best
+    /// of 10 rounds of 36 launches, and the cache bytes read per second.
+    /// `cargo test --release --lib cuda::tests::dattn_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dattn_bench() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        use super::decode::AttnP as Dap;
+        let shapes = std::env::var("DATTN_SHAPES").unwrap_or("128:32:8:4096,128:32:8:8192,128:32:8:16384,128:32:8:32768".into());
+        let kernels = std::env::var("DATTN_KERNELS").unwrap_or("dattn,dattnh".into());
+        let mut seed = 11;
+        for sh in shapes.split(',') {
+            let v: Vec<usize> = sh.split(':').map(|x| x.parse().unwrap()).collect();
+            let (hd, nh, nkv, len) = (v[0], v[1], v[2], v[3]);
+            let d = hd / 32;
+            let rep = nh / nkv;
+            let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
+            // (`DATTN_GRP`, `DATTN_SPLIT`: other groupings and chunk counts, for kernels being
+            // tried with `OXINFER_DECODE_CU`.)
+            let grp: usize = std::env::var("DATTN_GRP").ok().map_or(grp, |v| v.parse().unwrap());
+            let nsplit: u32 = std::env::var("DATTN_SPLIT").ok().map_or(64, |v| v.parse().unwrap());
+            let q: Vec<f32> = (0..nh * hd).map(|_| rnd(&mut seed)).collect();
+            let sp = [(len - 1) as u32, (len - 1) as u32, 1, 0];
+            let dq = be.upload_bytes(q.as_ptr() as *const u8, q.len() * 4).unwrap();
+            let dsp = be.upload_bytes(sp.as_ptr() as *const u8, 16).unwrap();
+            let mut dout = 0u64;
+            let mut part = 0u64;
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dout, nh * hd * 4) }, 0);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut part, nh * nsplit as usize * (hd + 2) * 4) }, 0);
+            let p = Dap {
+                nh: nh as u32,
+                nkv: nkv as u32,
+                window: 0,
+                has_gate: 0,
+                g_stride: 0,
+                block: 0,
+                scale: 1.0 / (hd as f32).sqrt(),
+                _q: 0,
+                ring: 0,
+            };
+            let hdu = hd as u32;
+            for kn in kernels.split(',') {
+                let es = if kn.ends_with('h') { 2 } else { 4 };
+                let bytes = len * nkv * hd * es;
+                // Enough layers to pass the L2 (1 GB, 2 layers at least, 64 at most).
+                let nl = (1usize << 30).div_ceil(2 * bytes).clamp(2, 64);
+                let caches: Vec<(u64, u64)> = (0..nl)
+                    .map(|_| {
+                        let mut k = 0u64;
+                        let mut v = 0u64;
+                        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut k, bytes) }, 0);
+                        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut v, bytes) }, 0);
+                        // (Zeros: half zeros and f32 zeros read the same.)
+                        assert_eq!(unsafe { be.cu.cuMemsetD8_v2(k, 0, bytes) }, 0);
+                        assert_eq!(unsafe { be.cu.cuMemsetD8_v2(v, 0, bytes) }, 0);
+                        (k, v)
+                    })
+                    .collect();
+                let f = be.func(&format!("{kn}_{d}_{grp}")).unwrap();
+                let comb = be.func("dattn_combine").unwrap();
+                let mut best = f64::MAX;
+                for _ in 0..10 {
+                    unsafe { be.cu.cuCtxSynchronize() };
+                    let t0 = std::time::Instant::now();
+                    for i in 0..36 {
+                        let (kc, vc) = caches[i % nl];
+                        let mut a = [
+                            &dq as *const _ as *mut c_void,
+                            &kc as *const _ as *mut c_void,
+                            &vc as *const _ as *mut c_void,
+                            &dout as *const _ as *mut c_void,
+                            &dq as *const _ as *mut c_void,
+                            &part as *const _ as *mut c_void,
+                            &dsp as *const _ as *mut c_void,
+                            &p as *const _ as *mut c_void,
+                        ];
+                        assert!(be.launch(f, ((nh / grp) as u32, nsplit), 256, &mut a));
+                        let mut c = [
+                            &part as *const _ as *mut c_void,
+                            &dout as *const _ as *mut c_void,
+                            &dq as *const _ as *mut c_void,
+                            &dsp as *const _ as *mut c_void,
+                            &p as *const _ as *mut c_void,
+                            &hdu as *const _ as *mut c_void,
+                        ];
+                        assert!(be.launch(comb, (nh as u32, 1), 256, &mut c));
+                    }
+                    unsafe { be.cu.cuCtxSynchronize() };
+                    best = best.min(t0.elapsed().as_secs_f64() / 36.0);
+                }
+                println!(
+                    "{kn:>8} hd {hd} heads {nh}/{nkv} len {len:6}: {:8.1} us a layer, {:6.1} GB/s",
+                    best * 1e6,
+                    2.0 * bytes as f64 / best / 1e9
+                );
+                for (k, v) in caches {
+                    unsafe {
+                        be.cu.cuMemFree_v2(k);
+                        be.cu.cuMemFree_v2(v);
+                    }
+                }
+            }
+            for ptr in [dq, dsp, dout, part] {
                 unsafe { be.cu.cuMemFree_v2(ptr) };
             }
         }

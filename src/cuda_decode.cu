@@ -721,9 +721,17 @@ __device__ __forceinline__ float4 kv_ld4(const unsigned short* c) {
 }
 // The two halves of a word, widened.
 __device__ __forceinline__ float2 kv_h2(unsigned int u) { return make_float2(kv_h2f((unsigned short)(u & 0xffffu)), kv_h2f((unsigned short)(u >> 16))); }
-// N consecutive values from c (N 2, 4 or a multiple of 8; aligned to N values), widened.
+// N consecutive values from c (N 2, 4 or a multiple of 8; aligned to N values, to 4 for f32 rows
+// of 4 or more), widened.
 template <int N> __device__ __forceinline__ void kv_ldn(const float* c, float* v) {
-    for (int d = 0; d < N; d++) v[d] = c[d];
+    if constexpr (N % 4 == 0) {
+        for (int i = 0; i < N / 4; i++) {
+            float4 f = ((const float4*)c)[i];
+            v[4 * i] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
+        }
+    } else {
+        for (int d = 0; d < N; d++) v[d] = c[d];
+    }
 }
 template <int N> __device__ __forceinline__ void kv_ldn(const unsigned short* c, float* v) {
     if constexpr (N % 8 == 0) {
@@ -796,7 +804,7 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, void* kc, void*
 
 // ---- Attention of one query per head over cache positions lo .. len - 1 (len = sp[0] + 1, lo from
 // the window). A block of 8 warps per (G query heads sharing a KV head, chunk of keys); warp w
-// takes blocks of 32 keys, lane t scoring key t, each lane then owning D = hd / 32 dimensions.
+// takes blocks of 32 keys (`dattn_body`).
 // Long contexts split over up to 64 chunks (partials combined by dattn_combine); the split is
 // derived from len on the device, so the launch does not depend on the position.
 // sp = [position, first position of the step, tokens of the step, index in the step]. block: 1 a
@@ -832,13 +840,45 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
     nsplit = (n + chunk - 1) / chunk;
     return listed;
 }
+// From how many keys (len - lo) a block scores its keys a row of lanes each (`dattn_body`'s long
+// path: whole rows read at once) rather than a lane each: fixed per row type and device, so the
+// path is a function of the position alone and a step's tokens, batched rows and chains take a
+// one-token step's (measured: Qwen3-8B's heads, RTX 5080 and GB10, `cuda::tests::dattn_bench`).
+#if DPREFETCH
+#ifndef DATTN_LONG_F32
+#define DATTN_LONG_F32 2048u
+#endif
+#ifndef DATTN_LONG_F16
+#define DATTN_LONG_F16 8192u
+#endif
+#else
+// (An integrated device's module, `DPREFETCH` 0: the GB10.)
+#ifndef DATTN_LONG_F32
+#define DATTN_LONG_F32 1024u
+#endif
+#ifndef DATTN_LONG_F16
+#define DATTN_LONG_F16 1024u
+#endif
+#endif
 // SEL: QSA's list of positions `idx` (block 4 of `DAP`). KT: the caches' rows (`kv_ld`).
+//
+// Each warp takes blocks of 32 keys. Scores: short ranges (fewer than DATTN_LONG_* keys) have lane
+// t score key t over the whole row (no exchange between lanes; each load instruction reads 32
+// rows, which the L1 then serves piece by piece); long ones read the rows whole, LK lanes a key
+// (DK dimensions a lane, R keys a round), the partial dots summed by shuffles and handed to lane t
+// for key t. That keeps a long range's reads at the memory's rate (the lane-a-key reads reached
+// 165 of the GB10's 240 GB/s and 545 of the RTX 5080's 870 at 32k f32 rows; the rounds stay a
+// loop: unrolled, the code alone slowed the short path by 10-20%). Values: S keys an instruction
+// (2 at head dimension 128: 16-byte loads of half rows), lane l of each of the S sub-warps owning
+// DL dimensions, the sub-warps' sums added at the end.
 template <int D, int G, bool SEL = false, typename KT = float>
 __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part,
                                            const unsigned int* sp, DAP p, const unsigned int* idx = nullptr) {
     PDL_GO();
     PDL_WAIT();
     constexpr unsigned int HD = D * 32;
+    constexpr int S = D == 4 ? 2 : 1, DL = D * S;
+    constexpr unsigned int DK = HD / 32 > 8 ? HD / 32 : 8, LK = HD / DK, R = 32 / LK;
     __shared__ float sm[16];
     __shared__ float so[8 * HD];
     __shared__ __align__(16) float qs[G * HD];
@@ -848,16 +888,18 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
     auto at = [&](unsigned int j) -> size_t { return SEL && listed ? idx[j] : kv_row(j, p.ring); };
     unsigned int split = blockIdx.y;
     if (split >= nsplit) return;
+    bool rows = len - lo >= (sizeof(KT) == 2 ? DATTN_LONG_F16 : DATTN_LONG_F32);
     unsigned int tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    unsigned int sub = lane / (32 / S), li = lane % (32 / S), kg = lane / LK, kl = lane % LK;
     unsigned int h0 = blockIdx.x * G, kvh = h0 / (p.nh / p.nkv);
     const float NEG = -__uint_as_float(0x7f800000u);
     for (unsigned int i = tid; i < G * HD; i += 256) qs[i] = q[h0 * HD + i] * p.scale;
     __syncthreads();
-    float o[G][D], m[G], l[G];
+    float o[G][DL], m[G], l[G];
     for (int g = 0; g < G; g++) {
         m[g] = NEG;
         l[g] = 0.f;
-        for (int d = 0; d < D; d++) o[g][d] = 0.f;
+        for (int d = 0; d < DL; d++) o[g][d] = 0.f;
     }
     size_t rs = (size_t)p.nkv * HD;
     unsigned int j0 = lo + split * chunk, j1 = min(len, j0 + chunk);
@@ -865,7 +907,35 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
         unsigned int j = base + lane;
         float s[G];
         for (int g = 0; g < G; g++) s[g] = NEG;
-        if (j < j1) {
+        if (rows) {
+#pragma unroll 1
+            for (unsigned int r = 0; r < 32 / R; r++) {
+                unsigned int jr = base + r * R + kg;
+                float pg[G];
+                for (int g = 0; g < G; g++) pg[g] = 0.f;
+                if (jr < j1) {
+                    const KT* kr = kc + (size_t)at(jr) * rs + (size_t)kvh * HD + kl * DK;
+                    float kk[DK];
+                    kv_ldn<DK>(kr, kk);
+                    for (int g = 0; g < G; g++) {
+                        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+                        for (unsigned int i = 0; i < DK / 4; i++) {
+                            float4 q4 = ((const float4*)(qs + g * HD + kl * DK))[i];
+                            acc.x = fmaf(kk[4 * i], q4.x, acc.x); acc.y = fmaf(kk[4 * i + 1], q4.y, acc.y);
+                            acc.z = fmaf(kk[4 * i + 2], q4.z, acc.z); acc.w = fmaf(kk[4 * i + 3], q4.w, acc.w);
+                        }
+                        pg[g] = (acc.x + acc.y) + (acc.z + acc.w);
+                    }
+                }
+                // Lane t takes key t's score: round t / R, the lanes of group t % R.
+                for (int g = 0; g < G; g++) {
+                    float x = pg[g];
+                    for (unsigned int w = LK / 2; w >= 1; w >>= 1) x += __shfl_xor_sync(0xffffffffu, x, w);
+                    x = __shfl_sync(0xffffffffu, x, (lane % R) * LK);
+                    if (lane / R == r && j < j1) s[g] = x;
+                }
+            }
+        } else if (j < j1) {
             const KT* kr = kc + (size_t)at(j) * rs + (size_t)kvh * HD;
             float4 acc[G];
             for (int g = 0; g < G; g++) acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -897,25 +967,36 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
             float a = expf(m[g] - mn);
             e[g] = j < j1 ? expf(s[g] - mn) : 0.f;
             l[g] = l[g] * a + warp_sum(e[g]);
-            for (int d = 0; d < D; d++) o[g][d] *= a;
+            for (int d = 0; d < DL; d++) o[g][d] *= a;
             m[g] = mn;
         }
         unsigned int nb = min(32u, j1 - base);
-        const KT* vb = vc + (size_t)kvh * HD + lane * D;
-        for (unsigned int t = 0; t < nb; t++) {
-            const KT* vr = vb + (size_t)at(base + t) * rs;
-            float v[D];
-            kv_ldn<D>(vr, v);
+        const KT* vb = vc + (size_t)kvh * HD + li * DL;
+#pragma unroll 4
+        for (unsigned int t0 = 0; t0 < nb; t0 += S) {
+            unsigned int t = t0 + sub;
+            float v[DL];
+            if (t < nb) {
+                kv_ldn<DL>(vb + (size_t)at(base + t) * rs, v);
+            } else {
+                for (int d = 0; d < DL; d++) v[d] = 0.f;
+            }
             for (int g = 0; g < G; g++) {
                 float et = __shfl_sync(0xffffffffu, e[g], t);
-                for (int d = 0; d < D; d++) o[g][d] = fmaf(et, v[d], o[g][d]);
+                for (int d = 0; d < DL; d++) o[g][d] = fmaf(et, v[d], o[g][d]);
             }
         }
+    }
+    if constexpr (S > 1) {
+        for (int g = 0; g < G; g++)
+            for (int d = 0; d < DL; d++)
+                for (int w = 16; w >= 32 / S; w >>= 1) o[g][d] += __shfl_xor_sync(0xffffffffu, o[g][d], w);
     }
     for (int g = 0; g < G; g++) {
         unsigned int h = h0 + g;
         if (lane == 0) { sm[sg] = m[g]; sm[8 + sg] = l[g]; }
-        for (int d = 0; d < D; d++) so[sg * HD + lane * D + d] = o[g][d];
+        if (sub == 0)
+            for (int d = 0; d < DL; d++) so[sg * HD + li * DL + d] = o[g][d];
         __syncthreads();
         float M = sm[0];
         for (unsigned int s = 1; s < 8; s++) M = fmaxf(M, sm[s]);
