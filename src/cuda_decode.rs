@@ -1967,6 +1967,8 @@ const KV_MARGIN: usize = 256 << 20;
 /// lone steps that waited for such room ([`CudaPlan::await_kv_room`]), in this process.
 static KV_RELEASED: AtomicU64 = AtomicU64::new(0);
 static KV_WAITS: AtomicU64 = AtomicU64::new(0);
+/// KV copies grown in their old one's place ([`CudaPlan::sync_kv`]: no room beside it).
+static KV_REGROWN: AtomicU64 = AtomicU64::new(0);
 /// The bytes of every session's KV copy now ([`CudaSlot::kv_bytes`]).
 static KV_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2014,6 +2016,11 @@ static KV_FAILED: AtomicU64 = AtomicU64::new(0);
 /// left to the CPU.
 pub(super) fn kv_copy_failures() -> u64 {
     KV_FAILED.load(Ordering::Relaxed)
+}
+
+/// How many times a session's KV copies grew in their old one's place ([`KV_REGROWN`]).
+pub(super) fn kv_regrown() -> u64 {
+    KV_REGROWN.load(Ordering::Relaxed)
 }
 
 /// How many times a session's device copy of its KV caches was freed to make room for
@@ -4567,7 +4574,7 @@ impl CudaPlan<'_> {
         }
         // The positions whose keys the device holds as the host's (values rewritten in place,
         // `LayerCache::set_v`, leave the keys).
-        let sks: Vec<usize> = slot
+        let mut sks: Vec<usize> = slot
             .kv
             .iter()
             .zip(kv.iter())
@@ -4582,12 +4589,14 @@ impl CudaPlan<'_> {
             let limit = kv.iter().map(|c| c.limit()).min().unwrap_or(usize::MAX);
             let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t, limit);
             let room = kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least);
+            // (Each mirror's shape: its rows and bytes a value do not change with its copy.)
+            let shape: Vec<(usize, usize)> = slot.kv.iter().map(|m| (m.rows(usize::MAX), m.esz())).collect();
             let size_of = |cap: usize| -> (Vec<usize>, usize) {
                 let sizes: Vec<usize> = self
                     .kv
                     .iter()
-                    .zip(&slot.kv)
-                    .map(|(&(n, hd), m)| (m.rows(cap) * n * hd * m.esz()).next_multiple_of(256))
+                    .zip(&shape)
+                    .map(|(&(n, hd), &(most, es))| (cap.min(most) * n * hd * es).next_multiple_of(256))
                     .collect();
                 let bytes = 2 * sizes.iter().sum::<usize>();
                 (sizes, bytes)
@@ -4614,6 +4623,31 @@ impl CudaPlan<'_> {
                 cap = least;
                 (sizes, bytes) = size_of(cap);
                 arena = alloc(bytes);
+            }
+            // No memory for it beside the old copy: the new one in the old one's place, and the
+            // rows up again from the host's caches (the session's truth: the bits the copy
+            // held, rounded as the kernels round them when the host's are f32), so that growing
+            // takes the new size and not both (near a full card, the old and the new one did
+            // not fit where the new one alone did: the step ran on the CPU). A request's own
+            // step let go of its copy before (`await_kv_room`); batched rows did not.
+            if arena.is_none() && slot.kv_arena != 0 {
+                unsafe { cu.cuMemFree_v2(slot.kv_arena) };
+                KV_HELD.fetch_sub(slot.kv_bytes, Ordering::Relaxed);
+                (slot.kv_arena, slot.kv_bytes) = (0, 0);
+                for m in slot.kv.iter_mut() {
+                    (m.k, m.v, m.cap, m.synced, m.lo) = (0, 0, 0, 0, 0);
+                }
+                sks.iter_mut().for_each(|s| *s = 0);
+                KV_REGROWN.fetch_add(1, Ordering::Relaxed);
+                debug(&format!("KV copies made again in the old ones' place ({} MB)", bytes >> 20));
+                cap = room;
+                (sizes, bytes) = size_of(cap);
+                arena = alloc(bytes);
+                if arena.is_none() && cap > least {
+                    cap = least;
+                    (sizes, bytes) = size_of(cap);
+                    arena = alloc(bytes);
+                }
             }
             // No memory for it: the copies idle sessions hold go first (the host has their
             // caches; `gpu::decode::add_room_hook`). Before, the step ran on the CPU, and

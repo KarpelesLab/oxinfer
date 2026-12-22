@@ -387,6 +387,13 @@ pub fn kv_copy_failures() -> u64 {
     decode::kv_copy_failures()
 }
 
+/// How many times a session's device copy of its KV caches grew in the old copy's place (no
+/// memory for the new one beside it: the old one freed, the rows sent up again from the host's
+/// caches), in this process (tests).
+pub fn kv_copies_regrown() -> u64 {
+    decode::kv_regrown()
+}
+
 /// A card with `bytes` for its sessions' KV copies in all, from now on (None: the card's own
 /// memory), as `OXINFER_CUDA_KV_BUDGET` and whatever it says (tests).
 pub fn set_kv_budget(bytes: Option<usize>) {
