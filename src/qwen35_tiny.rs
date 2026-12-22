@@ -792,6 +792,34 @@ mod tests {
             .collect()
     }
 
+    /// A Qwen session's KV caches take no room past the configuration's context (the tiny
+    /// dense checkpoint's `max_position_embeddings` of 4,096) for a prompt's positions ahead,
+    /// and the hybrid checkpoint, which gives none, none.
+    #[test]
+    fn kv_room_stops_at_the_context_length() {
+        let dir = crate::testdir::path("q35-tiny-context");
+        super::write_dense(&dir, false).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let cfg = QwenConfig::load(&dir).unwrap();
+        assert_eq!(cfg.context_length, Some(4096));
+        {
+            let m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+            let mut s = m.new_session();
+            m.forward(&mut s, &toks(40, 1));
+            for c in s.kv.iter_mut().flatten() {
+                assert_eq!(c.limit(), 4096);
+                c.reserve(5000);
+                assert_eq!(c.room(), 4096);
+            }
+        }
+        drop(files);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (m, _) = load("context-hybrid", false, false);
+        assert_eq!(m.cfg.context_length, None);
+        let s = m.new_session();
+        assert!(s.kv.iter().flatten().all(|c| c.limit() == usize::MAX));
+    }
+
     /// A session gone back to a checkpoint (after a reply ran past it) gives the logits of a
     /// fresh session that ran the same passes, bit for bit: dense and MoE, to the prompt but its
     /// last token and to the shared prefix; checkpoints past the position gone back to go.

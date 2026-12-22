@@ -462,10 +462,48 @@ pub fn read_config_as<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> 
     serde_json::from_value(read_config(path)?).with_context(|| path.display().to_string())
 }
 
+/// A GGUF file's configuration ([`crate::gguf::Header::config_json`]) with the context it was
+/// trained for (llama.cpp's `<arch>.context_length`) as `max_position_embeddings` where the
+/// conversion gives none.
+pub(crate) fn gguf_config(dir: &Path) -> Result<serde_json::Value> {
+    let h = crate::gguf::header(dir)?;
+    let mut raw = h.config_json()?;
+    if let Some(n) = h
+        .get(&format!("{}.context_length", h.arch()))
+        .and_then(crate::gguf::Value::as_u64)
+        .filter(|&n| n > 0)
+        && let Some(o) = raw.as_object_mut()
+    {
+        o.entry("max_position_embeddings").or_insert(n.into());
+    }
+    Ok(raw)
+}
+
+/// The positions a session of the model is made to hold, from a text configuration: its
+/// `max_position_embeddings`, or the context a RoPE scaling stretches the original one to
+/// (`factor` times `original_max_position_embeddings`: Qwen3's YaRN, 32,768 x 4) where that is
+/// more. None when the configuration gives none. Used to stop the KV caches' room there
+/// ([`crate::model::kv_grow`]); a session may still go past it.
+fn context_of(text: &serde_json::Value) -> Option<usize> {
+    let n = text.get("max_position_embeddings")?.as_u64().filter(|&n| n > 0)?;
+    let scaled = ["rope_scaling", "rope_parameters"]
+        .iter()
+        .filter_map(|k| text.get(k))
+        .filter_map(|r| {
+            let f = r.get("factor")?.as_f64().filter(|f| f.is_finite() && *f > 1.0)?;
+            let o = r.get("original_max_position_embeddings").and_then(|v| v.as_u64()).unwrap_or(n);
+            Some((o as f64 * f) as u64)
+        })
+        .max()
+        .unwrap_or(0);
+    // (Past 2^30 positions: not a context any session holds.)
+    usize::try_from(n.max(scaled).min(1 << 30)).ok()
+}
+
 impl TextConfig {
     pub fn load(dir: &Path) -> Result<Self> {
         let raw: serde_json::Value = if crate::gguf::is_gguf(dir) {
-            crate::gguf::header(dir)?.config_json()?
+            gguf_config(dir)?
         } else {
             serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?
         };
@@ -1109,6 +1147,12 @@ pub struct QwenConfig {
     pub residual_multiplier: Option<f64>,
     #[serde(default)]
     pub logits_scaling: Option<f64>,
+    /// The positions a session is made to hold (`max_position_embeddings`, or more where a RoPE
+    /// scaling stretches it; a GGUF's `context_length`): the KV caches take no more room than
+    /// that (`LayerCache::set_limit`) until a session goes past it. None: not
+    /// given.
+    #[serde(skip)]
+    pub context_length: Option<usize>,
 }
 
 /// `sparse_attention_config` of MiniMax M3's release.
@@ -1143,7 +1187,7 @@ impl QwenConfig {
     pub fn load(dir: &Path) -> Result<Self> {
         let gguf = crate::gguf::is_gguf(dir);
         let raw: serde_json::Value = if gguf {
-            crate::gguf::header(dir)?.config_json()?
+            gguf_config(dir)?
         } else {
             serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?
         };
@@ -1185,7 +1229,9 @@ impl QwenConfig {
         } else {
             None
         };
+        let context = context_of(&text);
         let mut cfg: QwenConfig = serde_json::from_value(text).context("parse qwen text config")?;
+        cfg.context_length = context;
         check_layer_count(cfg.num_hidden_layers)?;
         check_layer_count(cfg.mtp_num_hidden_layers)?;
         if let Some(m) = &minicpm5 {
@@ -2176,6 +2222,42 @@ impl YarnParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The context a Qwen-family configuration gives: `max_position_embeddings`, or YaRN's
+    /// stretch of the original context where that is more (Qwen3 with `rope_scaling` as its card
+    /// sets it), Llama 3.1's own (its llama3 scaling stretches 8,192 to less), none.
+    #[test]
+    fn qwen_context_length() {
+        let base = serde_json::json!({
+            "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 300,
+        });
+        let with = |extra: serde_json::Value| {
+            let mut c = base.clone();
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            QwenConfig::from_json(c, false).unwrap().context_length
+        };
+        assert_eq!(with(serde_json::json!({})), None);
+        assert_eq!(with(serde_json::json!({"max_position_embeddings": 40960})), Some(40960));
+        assert_eq!(
+            with(serde_json::json!({"max_position_embeddings": 40960, "rope_scaling":
+                {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}})),
+            Some(131_072)
+        );
+        assert_eq!(
+            with(
+                serde_json::json!({"model_type": "llama", "max_position_embeddings": 131072, "rope_scaling":
+                {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+                 "original_max_position_embeddings": 8192}})
+            ),
+            Some(131_072)
+        );
+        // A text_config's, as Qwen3.5's releases nest it.
+        let nested = serde_json::json!({"model_type": "qwen3_5", "text_config": {
+            "hidden_size": 64, "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "vocab_size": 300, "max_position_embeddings": 262144}});
+        assert_eq!(QwenConfig::from_json(nested, false).unwrap().context_length, Some(262_144));
+    }
 
     /// Gemma 4 26B-A4B as transformers 5.20 saves it: `per_layer_config` for the global layers,
     /// `"vision"` bidirectional attention, a MoE block.

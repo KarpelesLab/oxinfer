@@ -118,13 +118,17 @@ pub struct NemotronConfig {
     /// The lower end of the range `dt_bias` was initialized in, which transformers' scan uses
     /// as a floor of the time step.
     pub time_step_min: f64,
+    /// The positions a session is made to hold (`max_position_embeddings`, a GGUF's
+    /// `context_length`): the attention blocks' caches take no more room than that
+    /// (`LayerCache::set_limit`) until a session goes past it. None: not given.
+    pub context_length: Option<usize>,
 }
 
 impl NemotronConfig {
     /// The config of a checkpoint folder (`config.json`) or GGUF file.
     pub fn load(dir: &Path) -> Result<Self> {
         let raw: Value = if crate::gguf::is_gguf(dir) {
-            crate::gguf::header(dir)?.config_json()?
+            crate::config::gguf_config(dir)?
         } else {
             serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?
         };
@@ -225,6 +229,7 @@ impl NemotronConfig {
             layer_norm_epsilon: float("layer_norm_epsilon").unwrap_or(1e-5),
             time_step_limit: (bound(0, 0.0), bound(1, f64::INFINITY)),
             time_step_min: float("time_step_min").or(float("mamba_dt_min")).unwrap_or(0.001),
+            context_length: num("max_position_embeddings").filter(|&n| n > 0).map(|n| n.min(1 << 30)),
             blocks,
         };
         if has(Block::Attention) && (c.num_key_value_heads == 0 || !c.num_attention_heads.is_multiple_of(c.num_key_value_heads)) {
@@ -1145,7 +1150,13 @@ impl<'a> NemotronModel<'a> {
                         conv: PageVec::zeroed((c.conv_kernel - 1) * c.conv_dim()),
                         ssm: PageVec::zeroed(c.mamba_inner() * c.ssm_state_size),
                     },
-                    Mixer::Attn(_) => LayerState::Attn(LayerCache::new(c.num_key_value_heads, c.head_dim)),
+                    Mixer::Attn(_) => {
+                        let mut kv = LayerCache::new(c.num_key_value_heads, c.head_dim);
+                        if let Some(n) = c.context_length {
+                            kv.set_limit(n);
+                        }
+                        LayerState::Attn(kv)
+                    }
                     _ => LayerState::None,
                 })
                 .collect(),
@@ -2667,6 +2678,7 @@ pub(crate) mod tests {
         assert_eq!((c.moe_intermediate_size, c.moe_shared_expert_intermediate_size), (1856, 3712));
         assert_eq!(c.time_step_limit, (0.0, f64::INFINITY));
         assert_eq!((c.time_step_min, c.layer_norm_epsilon), (0.001, 1e-5));
+        assert_eq!(c.context_length, Some(1_048_576));
     }
 
     /// A tiny random checkpoint with every block type, in one of the layouts ([`tiny::write_tiny`]).
@@ -2717,6 +2729,9 @@ pub(crate) mod tests {
             super::tiny::write_gguf(&dir, &path, &cfg, four).unwrap();
             let (b, got) = run(&path, None);
             assert_eq!(b, blocks);
+            // The file's `context_length` as the context.
+            let ctx = NemotronConfig::load(&path).unwrap().context_length;
+            assert_eq!(ctx, Some(cfg.context_length.unwrap_or(8192)));
             let d = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             assert!(d < 2e-4 && got.len() == want.len(), "four sizes {four}: max logit diff {d}");
         }

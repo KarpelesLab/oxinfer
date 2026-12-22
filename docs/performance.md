@@ -826,6 +826,18 @@ the Metal copies too): the eighth `kv_grow` adds reserved up to 12% past it (a 1
 prompt took room for 147,712). Positions pushed past the limit still grow the cache, as before.
 `model::room_tests::room_stops_at_the_context_length` checks it.
 
+The Qwen engine's sessions (Qwen2 / 2.5 / 3 / 3.5 and their VL models, Llama, Granite, MiniMax,
+LFM3, MiniCPM5) take the same limit from `max_position_embeddings`, or from what a RoPE scaling
+with a `factor` stretches its original context to where that is more (Qwen3's YaRN as its card
+sets it: 32,768 x 4 = 131,072 against 40,960; Llama 3.1's llama3 scaling gives 65,536, less than
+its 131,072); Mistral 5 from its `max_position_embeddings`, Nemotron-H's attention caches from
+theirs. A GGUF file's `<arch>.context_length` (the context llama.cpp records as trained) stands
+for `max_position_embeddings` for the Gemma, Qwen and Nemotron-H engines. A configuration that
+gives none leaves the room unbounded, as before; a limit that is too small only costs a move of
+the cache when a session goes past it. `config::tests::qwen_context_length`,
+`qwen::tiny::tests::kv_room_stops_at_the_context_length` and
+`nemotron::tests::gguf_files_are_the_checkpoint` check it.
+
 ## Sliding-window rings on the device (December 22)
 
 The device copies of the Gemma engine's sliding-window caches (Gemma 3, Gemma 4, CellGemma,

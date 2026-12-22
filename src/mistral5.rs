@@ -2348,7 +2348,11 @@ impl<'a> Mistral5Model<'a> {
                         conv: PageVec::zeroed((c.gdp.kernel - 1) * c.gdp.channels()),
                         state: PageVec::zeroed(c.gdp.state()),
                     },
-                    Mixer::Attn(_) => BlockState::Attn(LayerCache::new(c.n_kv_heads, c.head_dim)),
+                    Mixer::Attn(_) => {
+                        let mut kv = LayerCache::new(c.n_kv_heads, c.head_dim);
+                        kv.set_limit(c.context);
+                        BlockState::Attn(kv)
+                    }
                 })
                 .collect(),
             pos: 0,

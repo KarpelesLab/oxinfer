@@ -239,6 +239,7 @@ pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Re
     let meta: Vec<(&str, Meta)> = vec![
         ("general.architecture", Meta::Str("nemotron_h_moe")),
         ("nemotron_h_moe.block_count", u(c.blocks.len())),
+        ("nemotron_h_moe.context_length", u(c.context_length.unwrap_or(8192))),
         ("nemotron_h_moe.embedding_length", u(h)),
         ("nemotron_h_moe.vocab_size", u(v)),
         ("nemotron_h_moe.feed_forward_length", Meta::U32s(ff)),

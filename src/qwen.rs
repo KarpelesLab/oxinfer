@@ -1868,7 +1868,11 @@ impl<'a> QwenModel<'a> {
         };
         for &l in &slots {
             if cfg.is_full(l) {
-                kv.push(Some(LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, self.kv_half)));
+                let mut c = LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, self.kv_half);
+                if let Some(n) = cfg.context_length {
+                    c.set_limit(n);
+                }
+                kv.push(Some(c));
                 gdn.push(None);
             } else if let Some(lf) = &cfg.lfm3 {
                 // The last `kernel - 1` conv inputs, no delta-rule state.
