@@ -365,8 +365,8 @@ impl Model<'_> {
             };
             eprintln!(
                 "[hybrid prompt of {t} tokens: host layers 0..{from} {:.0} ms, device {:.0} ms{back}]",
-                (t1 - t0).as_secs_f64() * 1e3,
-                (t2 - t1).as_secs_f64() * 1e3
+                t1.duration_since(t0).as_secs_f64() * 1e3,
+                t2.duration_since(t1).as_secs_f64() * 1e3
             );
         }
         Some(hidden)
