@@ -3688,6 +3688,36 @@ The second item (the x sums from a pass before the matvecs) was not attempted: e
 multi-token kernel kind (`mvk_one`, `mvk_part`, `mvk_sweeps`) would read the sums from a new
 buffer, against one more stage per matvec input.
 
+#### Metal round 10: Qwen3-30B-A3B in `rows_bench`, the x sums read from memory (December 22)
+
+`rows_bench` printed no rows for Qwen3-30B-A3B (`~/models/Qwen3-30B-A3B-Q4_K_M.gguf` on the
+M3 Ultra) because the file does not load: the run stops at the config with `GGUF architecture
+"qwen3moe" is not supported` (on stderr, a panic of the bench's `unwrap`). Neither the GGUF
+loader nor the configuration knows Qwen3 MoE (`qwen3moe` / `qwen3_moe`), so it has no rows plan to
+refuse; not a bench or plan bug. Its numbers need the model added (`gguf.rs`' architecture
+table, `QwenConfig::from_json`, and a check of its routed-only MoE against a reference).
+
+The x sums of the K-quant matvecs (the second item left by round 8), bounded before building
+it: the kernels' `xload_k` reading each chunk's two sums from a buffer (`float2`, coalesced) in
+place of the two sums of 16 values it computes, the pass that would fill the buffer left out
+(garbage sums, timings only). `decode_mvk_bench` on the M3 Ultra, the plans' kernels, the two
+builds alternated three times, medians, us at 1 / 2 / 4 / 8 tokens (the "one" column: the
+one-token kernel):
+
+| Q4_K | one | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 12288 x 4096 SiLU pair, computed / read | 58.4 / 54.0 | 125.3 / 122.7 | 233.6 / 233.5 | 459.3 / 444.2 |
+| 4096 x 4096 | 39.4 / 36.5 (bimodal) | 36.1 / 34.7 | 64.2 / 64.9 | 97.7 / 99.7 |
+| 4096 x 12288 | 59.2 / 52.5 | 83.0 / 84.8 | 143.2 / 147.5 | 250.0 / 263.2 |
+
+Q5_K: the pair at 8 tokens 743 -> 664 us, the 4096 x 12288 rows 417 -> 472. In the multi-token
+kernels the read sums lose on single matrices and long rows what they gain on the pairs: per
+Qwen3-8B Q4_K_M layer at 8 rows about -4 us of ~1,100 before the pass that computes them (one
+more stage per matvec input, or the norms writing them for two of the four inputs). Not built.
+The one-token kernel gains more (long Q4_K rows -11%, the pair -7%), a lead for one-token steps
+if the norms write the sums of the query / key / value and gate / up inputs without a stage of
+their own; the attention's and the pair's outputs (the other two inputs) would need one.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
