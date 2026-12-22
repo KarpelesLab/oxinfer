@@ -250,6 +250,22 @@ impl Flux2Transformer {
             if bfl { [b, a] } else { [a, b] }
         };
         let proj_out = top("proj_out", "final_layer.linear", false)?;
+        // The layers around the blocks at the transformer's width `d` (the passes chunk the
+        // modulations by it).
+        let fits = |l: &Dense, o: usize, i: usize| (l.n_out, l.n_in) == (o, i);
+        let t = time[0].n_out;
+        if ctx_emb.n_out != d
+            || !fits(&time[1], d, t)
+            || guide
+                .as_ref()
+                .is_some_and(|g| !fits(&g[0], t, cfg.time_channels) || !fits(&g[1], d, t))
+            || !fits(&mod_img, 6 * d, d)
+            || !fits(&mod_txt, 6 * d, d)
+            || !fits(&mod_single, 3 * d, d)
+            || !fits(&proj_out, cfg.out_channels, d)
+        {
+            bail!("the embedders, modulations or output layer do not fit the width {d}");
+        }
         let (heads, hd) = (cfg.heads, cfg.head_dim);
         let doubles = (0..cfg.num_layers)
             .map(|i| DoubleBlock::load_flux2(&ld, layout, i, heads, hd))
@@ -257,6 +273,13 @@ impl Flux2Transformer {
         let singles = (0..cfg.num_single_layers)
             .map(|i| SingleBlock::load_flux2(&ld, layout, i, heads, hd))
             .collect::<Result<Vec<_>>>()?;
+        // (Each block's weights at the shapes the passes read them as.)
+        for (i, b) in doubles.iter().enumerate() {
+            b.check(&format!("double block {i}"))?;
+        }
+        for (i, b) in singles.iter().enumerate() {
+            b.check(&format!("single block {i}"))?;
+        }
         let weight_bytes = [&x_emb, &ctx_emb, &proj_out, &mod_img, &mod_txt, &mod_single]
             .into_iter()
             .chain(&time)
