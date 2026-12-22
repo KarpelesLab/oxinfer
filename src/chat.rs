@@ -330,8 +330,9 @@ pub trait ChatFormat {
 
     /// What precedes plain text fed without the chat template to an empty context (a raw
     /// completion, `--raw`), where the model's tokenizer puts a token there that the template
-    /// does not write: `<s>` for Nemotron-H. "" for the others (Gemma's `<bos>` and Muse
-    /// Glimmer's are their callers').
+    /// does not write: `<s>` for Nemotron-H, `<bos>` for Gemma 3. "" for the others (Gemma 4's
+    /// `<bos>` and Muse Glimmer's are their callers'; the engine's completions write Gemma 3's
+    /// itself).
     fn raw_start(&self, tok: &crate::tokenizer::Tokenizer) -> &'static str {
         let _ = tok;
         ""
@@ -663,6 +664,12 @@ pub struct Gemma3Chat;
 impl ChatFormat for Gemma3Chat {
     fn conversation_start(&self, _system: Option<&str>, _think: bool) -> String {
         "<bos>".into()
+    }
+    /// (The command line's plain runner, `--raw` with `--prompt-cache none` or `--dump-logits`:
+    /// until December 2026 it fed the text without the `<bos>` the tokenizer puts first and
+    /// the engine's completions write.)
+    fn raw_start(&self, _tok: &crate::tokenizer::Tokenizer) -> &'static str {
+        "<bos>"
     }
     fn user_turn(&self, content: &str, _think: bool) -> String {
         format!("<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n", content.trim())

@@ -2434,6 +2434,10 @@ impl<'a> Model<'a> {
             |n: &str| files.has(n) || files.has(&format!("{n}.q8")) || files.has(&format!("{n}.q4")) || files.has(&format!("{n}_packed"));
         let prefix = if has("model.language_model.embed_tokens.weight") {
             "model.language_model."
+        } else if has("language_model.model.embed_tokens.weight") {
+            // (transformers before 4.52 saved Gemma 3's multimodal checkpoints so: Google's
+            // gemma-3-4b-it / 12b / 27b and their copies.)
+            "language_model.model."
         } else if has("model.embed_tokens.weight") {
             "model."
         } else if has("embed_tokens.weight") {
