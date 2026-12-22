@@ -1,4 +1,4 @@
-//! Antialiased bicubic (and Lanczos) resizing of 8-bit RGB exactly as the Hugging Face processors run it:
+//! Antialiased bicubic (and Lanczos, bilinear) resizing of 8-bit RGB exactly as the Hugging Face processors run it:
 //! Pillow's `Image.resize(size, Image.BICUBIC)` (the image processors' PIL backend) and
 //! torchvision's uint8 `resize(..., BICUBIC, antialias=True)` (the video processors, and the
 //! image processors' torchvision backend).
@@ -34,11 +34,13 @@ fn sinc(x: f64) -> f64 {
     x.sin() / x
 }
 
-/// The resampling kernel: Keys bicubic (support 2) or Lanczos-3 (Pillow's `lanczos_filter`).
+/// The resampling kernel: Keys bicubic (support 2), Lanczos-3 (Pillow's `lanczos_filter`) or
+/// the triangle (Pillow's `bilinear_filter`, support 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Filter {
     Bicubic,
     Lanczos,
+    Bilinear,
 }
 
 impl Filter {
@@ -46,11 +48,13 @@ impl Filter {
         match self {
             Filter::Bicubic => 2.0,
             Filter::Lanczos => 3.0,
+            Filter::Bilinear => 1.0,
         }
     }
     fn eval(self, x: f64) -> f64 {
         match self {
             Filter::Bicubic => bicubic(x),
+            Filter::Bilinear => (1.0 - x.abs()).max(0.0),
             Filter::Lanczos if (-3.0..3.0).contains(&x) => sinc(x) * sinc(x / 3.0),
             Filter::Lanczos => 0.0,
         }
@@ -119,6 +123,13 @@ pub fn resize_bicubic_rgb8(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize)
 pub fn resize_lanczos_rgb8(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<u8> {
     let (dh, dw) = (h as i64 - th as i64, w as i64 - tw as i64);
     resize(rgb, w, h, tw, th, dh > 0 && dh > dw * 2, false, Filter::Lanczos)
+}
+
+/// Resizes interleaved RGB8 `w`x`h` to `tw`x`th` like Pillow's BILINEAR (antialiased when
+/// downscaling: Gemma 3's image processor). Returns RGB8.
+pub fn resize_bilinear_rgb8(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<u8> {
+    let (dh, dw) = (h as i64 - th as i64, w as i64 - tw as i64);
+    resize(rgb, w, h, tw, th, dh > 0 && dh > dw * 2, false, Filter::Bilinear)
 }
 
 /// Resizes interleaved RGB8 `w`x`h` to `tw`x`th` like torchvision's uint8 antialiased bicubic.
@@ -410,6 +421,31 @@ mod tests {
             .flat_map(|y| (0..80u32).flat_map(move |x| [((x * 7 + y * 3) % 256) as u8, ((x * y) % 256) as u8, ((x + 2 * y) % 256) as u8]))
             .collect();
         assert_eq!(checksum(&resize_lanczos_rgb8(&q, 80, 60, 37, 28)), 598100134);
+    }
+
+    #[test]
+    fn bilinear_matches_pillow() {
+        // Pillow 13: Image.resize(..., Image.BILINEAR) for the same inputs.
+        let a: Vec<u8> = (0..4 * 5)
+            .flat_map(|i| {
+                let v = (i * 13 % 256) as u8;
+                [v, 255 - v, v / 2]
+            })
+            .collect();
+        let want = [52, 203, 26, 72, 183, 36, 92, 163, 46, 155, 100, 77, 175, 80, 87, 195, 60, 97];
+        assert_eq!(resize_bilinear_rgb8(&a, 5, 4, 3, 2), want);
+        let r = resize_bilinear_rgb8(&pattern(), 13, 9, 17, 5);
+        let head = [
+            110, 90, 77, 63, 78, 66, 45, 101, 51, 63, 137, 41, 91, 109, 49, 119, 94, 132, 147, 122, 176, 176, 152, 195,
+        ];
+        assert_eq!(&r[..24], &head);
+        assert_eq!(checksum(&r), 4319167);
+        let q: Vec<u8> = (0..60u32)
+            .flat_map(|y| (0..80u32).flat_map(move |x| [((x * 7 + y * 3) % 256) as u8, ((x * y) % 256) as u8, ((x + 2 * y) % 256) as u8]))
+            .collect();
+        assert_eq!(checksum(&resize_bilinear_rgb8(&q, 80, 60, 37, 28)), 598092684);
+        // (Up to Gemma 3's 896 x 896.)
+        assert_eq!(checksum(&resize_bilinear_rgb8(&q, 80, 60, 896, 896)), 358549117787883);
     }
 
     #[test]
