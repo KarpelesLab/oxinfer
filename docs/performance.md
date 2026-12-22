@@ -1410,6 +1410,74 @@ the split the measured room gives too, the fixed margin's differs by a layer at 
 prompts are mostly the host's layers, whose times follow the machine's load: the rounds differ
 by more than the builds.)
 
+## Models larger than the card: a split that finds room (December 23)
+
+A Gemma 4 31B run beside another process holding part of the 16 GB card ended with no split
+("no room for the decode plan") and ran on the host for its whole life. Reproduced with a
+ballast (a process holding 12.8 GB of the card for the first 45 s of `parity_bench`, 1.0 GB
+free at the decision): no layer fit, the decision fell back to the whole model's plans, which
+never fit, and nothing looked again; pp512 40.6 to 43.1 and tg64 4.1 to 4.2 tok/s for the run
+(two runs) although the card was free after 45 s. A decision whose plans then found no room gave
+a few layers more to the host four times, and after that no split either.
+
+- **No room is a state, not a verdict** (`gpu::decode::Split::NoRoom`, `HybridCell`). A model
+  too large for the card without room for a useful split (one layer in sixteen at least,
+  `hybrid_min_layers`) runs on the host meanwhile (`[device: ... has no room for a split now:
+  the host runs it until there is]`, its passes under `cpu_scope`; the whole model's plans are
+  not tried, which sent weights up until the card was full) and is decided again at a look
+  every 10 s at most, once the card has 512 MB more free than after the decision. The same
+  run: layers 28..60 and 24..60 on the card once the ballast was gone, tg64 7.8 and 9.0.
+- **Plans without room give back what they lacked** (`hybrid_build`, `hybrid_shrink`): the
+  allocation that failed says how many bytes it lacked (`alloc_failed_short`: what it asked
+  for and the reserve beside it, less what was free), the layers that count at least as much go
+  to the host and the plans are built again, until they fit or the device would keep fewer
+  than the minimum; no fixed number of tries. Before the first build and after a failure the
+  card's free memory is looked at again (another process took memory since the decision).
+- **Weights the device holds are not counted twice** (`Lin::resident_bytes`, `hybrid_less`).
+  A model keeps a weight on the device once sent: the room's probe leaves the last layer's and
+  the head's there (Gemma 4 31B: about 1.1 GB), an earlier split or a failed build others. The
+  free memory has them counted already, so the decision, the looks of a build and those of a
+  growing split take them off the layers' bytes (a look after the probe without this took
+  three layers fewer for Gemma 4 31B, one for Qwen3-30B-A3B).
+- **The probe is not held back** (`release_uploads` before it): a weight that found no room
+  earlier held every upload back while the card had less than 512 MB more free than then, the
+  probe built nothing, and the split took the fixed 1.5 GiB margin.
+- **A split grows when room returns**: a running split is looked at once the card has 512 MB
+  more free than after it was built (as after a build without room). A look while its
+  sessions' KV copies were still small took the room left for them as room for more layers.
+  A growing split's plans that find no room give back layers as a first split's do, as long
+  as clearly more layers than now remain on the card.
+
+Checked: `tests/cuda_hybrid_room.rs` (new), on a card the test sets (`cuda::set_card`: a card of
+N bytes whose used part is this process's weights, plans' buffers and KV copies, so that what
+other processes hold of the real card does not move the decisions; `hidden`: memory another
+process takes at the next allocation), the tiny Qwen3 at 16 layers: the card sizes that give 15
+and 4 device layers found by bisection (621 and 559 MB in one run); the 4-layer split grows to
+15 once the card has 600 MB more; 62 MB taken between the decision and the build give the
+4-layer split of the smaller card; a card of 16 MB gives no split, the CPU's logits bit for bit
+over a prompt and 4 steps, then a split once the card has room; within each split the prompt
+pass gives the same bits twice and a 5-token verification and batched rows of 4 sessions each
+token its one-token step's bits. Unit tests: `hybrid_tests::plans_without_room_give_what_they_lacked_to_the_host`
+(two builds, no fixed count; no room past the minimum; a growing split), resident weights in
+`hybrid_split`. `cuda_hybrid`, `cuda_kv_grow`, `cuda_plan_room`, `cuda_plan_room_wait`,
+`cuda_kv_room`, `cuda_host_fallback`, `gpu_qwen3_moe`, `gpu_gemma_ring`, `gpu_nemotron_short` pass.
+
+Nothing moves where there is room: RTX 5080 (other processes holding 1.3 to 1.6 GB), with and
+without a ballast of 3 GB, `OXINFER_GPU_PLAN_DEBUG=1 parity_bench MODEL pp=512 tg=64 reps=2
+draft=none lookup=0 mtp=0 mmap=1`, old (`6dab12ab`) and new alternated, two rounds (loads 16 to
+31), each run's median, tok/s:
+
+| | split old / new | pp512 old | pp512 new | tg64 old | tg64 new |
+|---|---|---|---|---|---|
+| Gemma 4 31B Q4_K_M | 23..60 / 23..60 | 66.0, 295.9 | 246.2, 278.7 | 9.5, 8.7 | 9.4, 8.8 |
+| the same, 3 GB ballast | 33..60 / 33..60 | 199.9, 190.2 | 214.6, 189.5 | 6.8, 7.2 | 6.8, 7.2 |
+| Qwen3-30B-A3B Q4_K_M | 15..48 / 15..48 | 1084.6, 1159.1 | 1155.4, 1032.8 | 81.6, 81.8 | 81.8, 81.7 |
+| the same, 3 GB ballast | 24..48 / 24..48 | 526.2, 461.0 | 751.7, 673.0 | 60.3, 56.4 | 54.1, 53.9 |
+
+(The Qwen3-30B-A3B rows with the ballast again, three rounds alternated, `reps=3`, loads 12 to 23:
+pp512 745.5, 775.8, 733.1 new / 739.5, 731.0, 744.9 old, tg64 60.4, 60.3, 60.6 / 60.4, 60.4,
+60.0. The prompts are mostly the host's layers, whose times follow the machine's load.)
+
 ## Decode attention at long contexts on CUDA (December 22)
 
 The one-token attention kernel (`dattn_body` in `cuda_decode.cu`: `dattn*_D_G`, and with it the
