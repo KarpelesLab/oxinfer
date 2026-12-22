@@ -259,6 +259,9 @@ pub struct QwenModel<'a> {
     gpu_plans: crate::gpu::decode::PlanCache,
     /// Streamed with on-demand experts: GPU or CPU decoding, measured (see `DeviceChoice`).
     stream_choice: crate::gpu::decode::DeviceChoice,
+    /// A model too large for the card: its first layers on the host, the rest on the device
+    /// ([`Hybrid`]), decided at the first plan asked for.
+    hybrid: std::sync::OnceLock<Option<Hybrid>>,
     /// Qwen4-Exp (hyper-connections, n-gram embedding, QSA; see `crate::qwen4exp`).
     pub(crate) exp: Option<Box<crate::qwen4exp::Exp<'a>>>,
     /// LoRA modules of the MTP layer, kept until it loads (see [`QwenModel::mtp_loras`]).
@@ -1615,6 +1618,7 @@ impl<'a> QwenModel<'a> {
             stream: None,
             gpu_plans: Default::default(),
             stream_choice: Default::default(),
+            hybrid: Default::default(),
             exp,
             mtp_loras: Default::default(),
             part,
@@ -2049,16 +2053,20 @@ impl<'a> QwenModel<'a> {
         lay: Option<&crate::intervene::GpuLayout>,
         multi: Option<&[usize]>,
     ) -> Option<crate::gpu::decode::Graph<'s>> {
-        self.gpu_graph_mode(lay, multi, false)
+        self.gpu_graph_mode(lay, multi, false, 0)
     }
 
     /// [`Self::gpu_graph_with`]; `prefill`: for a prefill plan (`Backend::decode_plan_prefill`):
-    /// no LM head, and the Gated DeltaNet layers share their buffers (no replays).
+    /// no LM head, and the Gated DeltaNet layers share their buffers (no replays). `from`: the
+    /// first layer the graph runs (0: all of them); past 0 the input is the residual stream
+    /// entering that layer, and the caches and states the graph reads are those of the layers
+    /// from there ([`Hybrid`]).
     fn gpu_graph_mode<'s>(
         &'s self,
         lay: Option<&crate::intervene::GpuLayout>,
         multi: Option<&[usize]>,
         prefill: bool,
+        from: usize,
     ) -> Option<crate::gpu::decode::Graph<'s>> {
         use crate::gpu::decode::{Graph, LinMode, Op};
         use crate::intervene::GpuNeurons;
@@ -2073,6 +2081,10 @@ impl<'a> QwenModel<'a> {
         let cfg = &self.cfg;
         // Granite 3's embedding / residual / logit scales are applied on the CPU path only.
         cfg.granite_scales().is_none().then_some(())?;
+        // (Part of the layers: no interventions, captures or split sides.)
+        if from > 0 && (from >= self.layers.len() || lay.is_some() || multi.is_some_and(|m| !m.is_empty()) || self.is_front()) {
+            return None;
+        }
         let h = cfg.hidden_size;
         let eps = cfg.rms_norm_eps as f32;
         let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
@@ -2126,7 +2138,8 @@ impl<'a> QwenModel<'a> {
         g.input = x;
         g.hidden = hidden;
         g.n_hidden = h;
-        g.embed = Some((&self.embed, 1.0));
+        // (A graph of the last layers starts from the residual stream: no greedy chains.)
+        g.embed = (from == 0).then_some((&self.embed, 1.0));
         g.rope_halves = vec![self.inv_freq.len()];
         // Interventions: parameter buffers, then a hook op per residual point that has one.
         let (hot, cold) = (
@@ -2398,7 +2411,7 @@ impl<'a> QwenModel<'a> {
                 }
             }
         };
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (li, layer) in self.layers.iter().enumerate().skip(from) {
             g.units.push((g.ops.len(), li));
             // Multi-token plans keep each recurrent layer's inputs in its own buffers.
             let (gproj, gconv) = if multi.is_some() && !prefill && matches!(layer.mixer, Mixer::Gdn(_)) {
@@ -2559,7 +2572,7 @@ impl<'a> QwenModel<'a> {
     fn gpu_plan_for(&self, lay: Option<&crate::intervene::GpuLayout>) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         // (Not under `gpu::on_cpu`: the cache would keep its None.)
         let be = crate::gpu::active()?;
-        if !self.gpu_decode_on() {
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         self.gpu_plans.get(lay.map_or(0, |l| l.signature()), || {
@@ -2701,24 +2714,33 @@ impl<'a> QwenModel<'a> {
         }
         let ivc = sess.iv.iv.clone();
         let data = ivc.as_ref().and_then(|c| c.gpu_data());
-        let plan = self.gpu_plan_for(data.map(|d| &d.layout))?;
+        // A model too large for the card: its host layers, then the device's from their
+        // residual stream ([`Hybrid`]).
+        let hy = (row.is_none() && data.is_none() && Self::hybrid_session(sess))
+            .then(|| self.hybrid())
+            .flatten();
+        let (plan, from) = match hy {
+            Some(hy) => (hy.step.clone(), hy.from),
+            None => (self.gpu_plan_for(data.map(|d| &d.layout))?, 0),
+        };
+        let start = sess.pos;
         let hot = sess.iv.gpu_hot(sess.pos);
-        let _timer = prof::start(Cat::Matmul);
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let mut x = vec![0f32; h];
         match row {
             Some(r) => x.copy_from_slice(r),
+            None if from > 0 => x = self.host_front(sess, &[tok], &[], from),
             None => self.embed.row(tok as usize, &mut x),
         }
+        let _timer = prof::start(Cat::Matmul);
         let (mut cs, sin) = self.rope_cs(&sess.spans, sess.pos, 1);
         cs.extend_from_slice(&sin);
         let mut hidden = vec![0f32; h];
         let mut logits = (want_logits && !self.is_front()).then(|| vec![0f32; cfg.vocab_size]);
         let kept = sess.gpu_states_kept;
-        let mut kv: Vec<&mut LayerCache> = sess.kv.iter_mut().flatten().collect();
-        let mut states: Vec<&mut [f32]> = sess
-            .gdn
+        let mut kv: Vec<&mut LayerCache> = sess.kv[from..].iter_mut().flatten().collect();
+        let mut states: Vec<&mut [f32]> = sess.gdn[from..]
             .iter_mut()
             .flatten()
             .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
@@ -2751,7 +2773,7 @@ impl<'a> QwenModel<'a> {
         };
         drop(states);
         if ok && aside {
-            for (i, g) in sess.gdn.iter_mut().flatten().enumerate() {
+            for (i, g) in sess.gdn[from..].iter_mut().flatten().enumerate() {
                 sess.states_spare.swap(2 * i, &mut g.s);
                 sess.states_spare.swap(2 * i + 1, &mut g.conv);
             }
@@ -2759,6 +2781,10 @@ impl<'a> QwenModel<'a> {
         sess.gpu_states_kept = ok;
         if !ok {
             sess.gpu_pass_failed();
+            // (The host layers' keys and values of the token go too: the host runs it again.)
+            for c in sess.kv[..from].iter_mut().flatten() {
+                c.truncate(start);
+            }
             return None;
         }
         sess.rec_span = None;
@@ -2782,6 +2808,165 @@ impl<'a> QwenModel<'a> {
         (t <= MULTI_TOKENS).then(|| self.gpu_multi_plan(&[], n, fast))?
     }
 
+    /// The host's layers `0..upto` of a pass over `tokens` on the CPU alone ([`Hybrid`]): the
+    /// residual stream entering layer `upto`, `[t, hidden]`. Their keys and values are in the
+    /// session's caches; the session's position is left where it was, for the device's layers.
+    fn host_front(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])], upto: usize) -> Vec<f32> {
+        let start = sess.pos;
+        HOST_UPTO.with(|u| u.set(Some(upto)));
+        // (Taken by the pass at once; reset should it not start.)
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HOST_UPTO.with(|u| u.set(None));
+            }
+        }
+        let _reset = Reset;
+        let x = self.forward_impl(sess, tokens, mm, false, false);
+        sess.pos = start;
+        sess.rec_span = None;
+        x
+    }
+
+    /// The layers a model too large for its CUDA card runs there (the others on the host's
+    /// CPU, each pass crossing once), once a plan was asked for; None while the whole model's
+    /// passes are the device's or the host's.
+    pub fn device_layers(&self) -> Option<std::ops::Range<usize>> {
+        self.hybrid.get()?.as_ref().map(|h| h.from..self.layers.len())
+    }
+
+    /// Whether a session's passes may take a hybrid model's plans: no interventions, captures,
+    /// explicit positions or DeepStack features.
+    fn hybrid_session(sess: &QwenSession) -> bool {
+        !sess.iv.active() && sess.capture.is_empty() && sess.positions.is_none() && sess.deepstack.is_none()
+    }
+
+    /// Whether the model was found too large for the card and runs [`Hybrid`] (false until
+    /// that was decided).
+    fn hybrid_set(&self) -> bool {
+        self.hybrid.get().is_some_and(Option::is_some)
+    }
+
+    /// The model's hybrid plans when its device weights do not fit the card ([`Hybrid`]),
+    /// decided the first time a plan is asked for; None when the whole model's plans are for
+    /// the device (or for none).
+    fn hybrid(&self) -> Option<&Hybrid> {
+        if !self.gpu_decode_on() {
+            return None;
+        }
+        let be = crate::gpu::active()?;
+        self.hybrid.get_or_init(|| self.build_hybrid(be)).as_ref()
+    }
+
+    /// [`Self::hybrid`]'s decision. The device's bytes of each layer (attention, every expert)
+    /// and of the head are counted against the card: a model that fits an empty card keeps its
+    /// whole plans (a card that other sessions or processes hold for now has them wait or
+    /// decode on the host, as before). One that does not gets the last layers that fit the
+    /// card's free memory less [`HYBRID_MARGIN`] and the keys and values of
+    /// [`HYBRID_KV_TOKENS`] positions; a plan that still finds no room gives a few more layers
+    /// to the host, up to four times. `OXINFER_GPU_SPLIT=N`: N layers on the device (0: no
+    /// hybrid plans, the host's passes as before them).
+    fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> Option<Hybrid> {
+        let nl = self.layers.len();
+        let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
+        if forced == Some(0)
+            || nl < 2
+            || self.exp.is_some()
+            || self.stream.is_some()
+            || self.lamq_head.is_some()
+            || !matches!(self.part, Part::Whole)
+            || be.prefers_mapped_weights()
+            // (Recurrent layers would need their states put back when the device fails a pass.)
+            || self.layers.iter().any(|l| !matches!(l.mixer, Mixer::Attn(_)))
+        {
+            return None;
+        }
+        let (free, total) = be.device_memory()?;
+        let cfg = &self.cfg;
+        let kv_row = 2 * cfg.num_key_value_heads * cfg.head_dim * if crate::gpu::kv_half_enabled() { 2 } else { 4 };
+        let layer: Vec<u64> = self
+            .layers
+            .iter()
+            .map(|l| {
+                let mix = match &l.mixer {
+                    Mixer::Attn(a) => a.bytes(),
+                    _ => 0,
+                };
+                (mix + l.ffn.lins().iter().map(|w| w.bytes()).sum::<usize>() + HYBRID_KV_TOKENS * kv_row) as u64
+            })
+            .collect();
+        let head = self.lm_head.bytes() as u64;
+        let whole = layer.iter().sum::<u64>() + head;
+        let from = match forced {
+            Some(n) => nl.saturating_sub(n),
+            None => {
+                if whole + HYBRID_MARGIN <= total {
+                    return None;
+                }
+                let mut room = free.saturating_sub(HYBRID_MARGIN + head);
+                let mut from = nl;
+                while from > 0 && layer[from - 1] <= room {
+                    room -= layer[from - 1];
+                    from -= 1;
+                }
+                from
+            }
+        };
+        let debug = std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some();
+        let step = (nl / 16).max(1);
+        let mut from = from.max(1);
+        for _ in 0..4 {
+            if from >= nl {
+                break;
+            }
+            let t0 = crate::clock::Instant::now();
+            let _ = crate::gpu::decode::take_alloc_failed();
+            let built = self
+                .gpu_graph_mode(None, None, false, from)
+                .and_then(|g| be.decode_plan(&g))
+                .map(|s| {
+                    let p = self
+                        .gpu_graph_mode(None, None, true, from)
+                        .and_then(|g| be.decode_plan_prefill(&g, prefill_plan_tokens()));
+                    (s, p)
+                });
+            let short = crate::gpu::decode::take_alloc_failed().is_some();
+            if debug {
+                eprintln!(
+                    "[hybrid plans from layer {from}: {} in {:.2}s]",
+                    match &built {
+                        Some((_, Some(_))) => "built",
+                        Some((_, None)) => "a step plan only",
+                        None => "none",
+                    },
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            match built {
+                // (A prompt plan without room: more layers to the host, as for the steps.)
+                Some((_, None)) | None if short => {
+                    crate::gpu::decode::release_uploads();
+                    from += step;
+                }
+                None => return None,
+                Some((s, p)) => {
+                    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+                    let why = match forced {
+                        Some(_) => "OXINFER_GPU_SPLIT".to_string(),
+                        None => format!("the model's {:.1} GiB do not fit the card ({:.1} GiB)", gb(whole), gb(total)),
+                    };
+                    eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
+                    return Some(Hybrid {
+                        from,
+                        step: std::sync::Arc::from(s),
+                        prefill: p.map(std::sync::Arc::from),
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// The GPU prefill plan (see `Backend::decode_plan_prefill`), compiled on first use; None
     /// when unavailable.
     pub(crate) fn gpu_prefill_plan(&self) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
@@ -2792,7 +2977,7 @@ impl<'a> QwenModel<'a> {
     /// sorted): the features a speculative draft reads ([`crate::dspark::Target::forward_feats`]).
     fn gpu_prefill_plan_cap(&self, cap: &[usize]) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         crate::gpu::active()?;
-        if !self.gpu_decode_on() {
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         let tokens = prefill_plan_tokens();
@@ -2800,7 +2985,7 @@ impl<'a> QwenModel<'a> {
             let be = crate::gpu::active()?;
             let t0 = crate::clock::Instant::now();
             let plan = self
-                .gpu_graph_mode(None, Some(cap), true)
+                .gpu_graph_mode(None, Some(cap), true, 0)
                 .and_then(|g| be.decode_plan_prefill(&g, tokens));
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!(
@@ -2833,15 +3018,27 @@ impl<'a> QwenModel<'a> {
         if sess.iv.active() || !sess.capture.is_empty() || self.stream.is_some() || sess.positions.is_some() {
             return None;
         }
-        let plan = self.gpu_prefill_plan_cap(cap)?;
+        // A model too large for the card: the host's layers over the whole prompt, then the
+        // device's from their residual stream ([`Hybrid`]).
+        let hy = (cap.is_empty() && Self::hybrid_session(sess)).then(|| self.hybrid()).flatten();
+        let (plan, from) = match hy {
+            Some(hy) => (hy.prefill.clone()?, hy.from),
+            None => (self.gpu_prefill_plan_cap(cap)?, 0),
+        };
+        let start = sess.pos;
         let nc = cap.len();
         let n = plan.tokens();
         let h = self.cfg.hidden_size;
-        let mut x = crate::kernels::zeros(t * h);
-        for_chunks(&mut x, h, t > 1, |ti, row| self.embed.row(tokens[ti] as usize, row));
-        for &(i, emb) in mm {
-            x[i * h..(i + 1) * h].copy_from_slice(emb);
-        }
+        let x = if from > 0 {
+            self.host_front(sess, tokens, mm, from)
+        } else {
+            let mut x = crate::kernels::zeros(t * h);
+            for_chunks(&mut x, h, t > 1, |ti, row| self.embed.row(tokens[ti] as usize, row));
+            for &(i, emb) in mm {
+                x[i * h..(i + 1) * h].copy_from_slice(emb);
+            }
+            x
+        };
         let half = self.inv_freq.len();
         let mut hidden = crate::kernels::zeros(t * h);
         // The prompt's keys and values come down chunk by chunk: room for all of them at once.
@@ -2893,9 +3090,8 @@ impl<'a> QwenModel<'a> {
             }
             let ok = {
                 let _timer = prof::start(Cat::Matmul);
-                let mut kv: Vec<&mut LayerCache> = sess.kv.iter_mut().flatten().collect();
-                let mut states: Vec<&mut [f32]> = sess
-                    .gdn
+                let mut kv: Vec<&mut LayerCache> = sess.kv[from..].iter_mut().flatten().collect();
+                let mut states: Vec<&mut [f32]> = sess.gdn[from..]
                     .iter_mut()
                     .flatten()
                     .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
@@ -2966,6 +3162,11 @@ impl<'a> QwenModel<'a> {
         // Every chunk on the device: its states are the session's (CUDA keeps them there for
         // the next step instead of copying them up again).
         sess.gpu_states_kept = c == t;
+        // (A hybrid pass the device did not finish: the host layers' keys and values past the
+        // device's go, and the host runs those tokens again through every layer.)
+        for kv in sess.kv[..from].iter_mut().flatten() {
+            kv.truncate(start + c);
+        }
         if c == 0 {
             return None;
         }
@@ -3001,9 +3202,25 @@ impl<'a> QwenModel<'a> {
         if plan { chunk.max(prefill_plan_tokens()) } else { chunk }
     }
 
+    /// The multi-token plan of a hybrid model's device layers (from `from`), `tokens` rows
+    /// ([`Hybrid`]; `fast` as for [`Self::gpu_multi_plan`]), compiled on first use.
+    fn hybrid_multi_plan(&self, from: usize, tokens: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        let fast = fast && tokens > 1;
+        let key = (1u64 << 58) | ((fast as u64) << 57) | ((from as u64) << 16) | tokens as u64;
+        self.gpu_plans.get(key, || {
+            let be = crate::gpu::active()?;
+            let g = self.gpu_graph_mode(None, Some(&[]), false, from)?;
+            if fast {
+                be.decode_plan_multi_fast(&g, tokens)
+            } else {
+                be.decode_plan_multi(&g, tokens)
+            }
+        })
+    }
+
     fn gpu_multi_plan(&self, layers: &[usize], tokens: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         crate::gpu::active()?;
-        if !self.gpu_decode_on() {
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         let fast = fast && tokens > 1;
@@ -3080,10 +3297,19 @@ impl<'a> QwenModel<'a> {
         // a round without drafts, runs the single-token kernels as plain decoding does).
         // One token without captures (a speculative round without drafts): the decode plan plain
         // steps run on (a plan of its own took 6% longer a step on an RTX 5080, Qwen3.5-9B q4).
-        let plan = if t == 1 && cap.is_empty() {
-            self.gpu_plan()?
-        } else {
-            self.gpu_multi_plan(
+        // A model too large for the card ([`Hybrid`]): the host's layers as a short pass on the
+        // CPU's decode kernels (their columns the bits of one-token steps, up to
+        // `batch_width`), then the device's rows. Longer passes and captures: the host's.
+        let hy = self.hybrid();
+        if hy.is_some() && (!cap.is_empty() || !Self::hybrid_session(sess) || t > self.batch_width()) {
+            return None;
+        }
+        let from = hy.map_or(0, |hy| hy.from);
+        let plan = match hy {
+            Some(hy) if t == 1 => hy.step.clone(),
+            Some(hy) => self.hybrid_multi_plan(hy.from, if t <= 8 { 8 } else { MULTI_TOKENS }, fast)?,
+            None if t == 1 && cap.is_empty() => self.gpu_plan()?,
+            None => self.gpu_multi_plan(
                 &cap,
                 if t == 1 {
                     1
@@ -3093,15 +3319,21 @@ impl<'a> QwenModel<'a> {
                     MULTI_TOKENS
                 },
                 fast,
-            )?
+            )?,
         };
-        let _timer = prof::start(Cat::Matmul);
+        let start = sess.pos;
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
-        let mut x = crate::kernels::zeros(t * h);
-        for (j, &tok) in tokens.iter().enumerate() {
-            self.embed.row(tok as usize, &mut x[j * h..(j + 1) * h]);
-        }
+        let x = if from > 0 {
+            self.host_front(sess, tokens, &[], from)
+        } else {
+            let mut x = crate::kernels::zeros(t * h);
+            for (j, &tok) in tokens.iter().enumerate() {
+                self.embed.row(tok as usize, &mut x[j * h..(j + 1) * h]);
+            }
+            x
+        };
+        let _timer = prof::start(Cat::Matmul);
         let half = self.inv_freq.len();
         let (cos, sin) = self.rope_cs(&sess.spans, sess.pos, t);
         let mut cs = Vec::with_capacity(2 * t * half);
@@ -3146,9 +3378,8 @@ impl<'a> QwenModel<'a> {
         // (Whether the pass is being run a second time.)
         let mut again = false;
         loop {
-            let mut kv: Vec<&mut LayerCache> = sess.kv.iter_mut().flatten().collect();
-            let mut states: Vec<&mut [f32]> = sess
-                .gdn
+            let mut kv: Vec<&mut LayerCache> = sess.kv[from..].iter_mut().flatten().collect();
+            let mut states: Vec<&mut [f32]> = sess.gdn[from..]
                 .iter_mut()
                 .flatten()
                 .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
@@ -3218,6 +3449,10 @@ impl<'a> QwenModel<'a> {
             }
             if back {
                 crate::gpu::pass_lost("a verification pass failed a second time when run again (the session is as before it)");
+            }
+            // (A hybrid pass: the host layers' keys and values of its tokens go too.)
+            for c in sess.kv[..from].iter_mut().flatten() {
+                c.truncate(start);
             }
             return None;
         }
@@ -3416,6 +3651,9 @@ impl<'a> QwenModel<'a> {
     pub(crate) fn forward_impl(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])], record: bool, gpu: bool) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        // The host layers of a hybrid pass ([`Self::host_front`]): those before `upto` alone.
+        let upto = HOST_UPTO.with(|u| u.take()).unwrap_or(self.layers.len());
+        let gpu = gpu && upto == self.layers.len();
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         // (The pass's snapshot buffers stay for the next one.)
@@ -3485,6 +3723,9 @@ impl<'a> QwenModel<'a> {
         {
             return hs;
         }
+        // A hybrid model's passes that its plans did not take are the host's alone: a product
+        // sent to the device would copy a host layer's weights into the room its layers need.
+        let _host = crate::gpu::cpu_scope(upto < self.layers.len() || self.hybrid_set());
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let eps = cfg.rms_norm_eps as f32;
@@ -3529,7 +3770,7 @@ impl<'a> QwenModel<'a> {
         let mut y = crate::kernels::zeros(t * h);
         // Each layer's large temporaries are handed to the next one.
         let _scratch = crate::kernels::ScratchScope::open();
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter().enumerate().take(upto) {
             let _unit = crate::stream::enter(&self.stream, l);
             rmsnorm_f32w_rows(&x, h, &layer.ln_in, eps, &mut hn);
             match &layer.mixer {
@@ -3626,8 +3867,9 @@ impl<'a> QwenModel<'a> {
                 s.prefetch_parts(l + 1, &m.predict(&x, t, h, &next.ln_post, eps));
             }
         }
-        // (The first layers of a split model end with the residual stream.)
-        if !self.is_front() {
+        // (The first layers of a split model end with the residual stream, as do a hybrid
+        // model's host layers.)
+        if !self.is_front() && upto == self.layers.len() {
             rmsnorm_f32w_rows(&x.clone(), h, &self.final_norm, eps, &mut x);
         }
         sess.rec_span = if record { Some((start, t)) } else { None };
@@ -4651,6 +4893,32 @@ impl Moe<'_> {
 /// attention on the GPU when there is one, where the host runs the pass (the prefill plan
 /// takes a pass of any length: `crate::model::small_prompt_gpu`).
 pub(crate) const PREFILL_GPU_MIN: usize = 32;
+
+/// A model whose device weights do not fit the card (a discrete one): its first `from`
+/// layers run on the host's CPU kernels, the others and the head on the device, each pass
+/// once across (the residual stream of its tokens), where the whole model's plans could not
+/// be built and every pass ran on the host. Decode steps take `step` (the host's layers as a
+/// one-token step on the CPU), prompts `prefill` (the host's layers as a prompt pass over
+/// all of its tokens); a batched step is its rows' steps one after the other, and passes
+/// these do not take (speculative verification, short passes, sessions with interventions)
+/// are the host's alone. Models without recurrent layers.
+pub(crate) struct Hybrid {
+    from: usize,
+    step: std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
+    prefill: Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>>,
+}
+
+/// What [`QwenModel::hybrid`] leaves free on the card besides its layers' weights and caches
+/// (the prompt plan's buffers, the backend's reserve): 1.5 GiB.
+const HYBRID_MARGIN: u64 = 3 << 29;
+
+/// The positions whose keys and values [`QwenModel::hybrid`] leaves room for on the card.
+const HYBRID_KV_TOKENS: usize = 8192;
+
+thread_local! {
+    /// The layers a host pass runs, when only the first ones ([`QwenModel::host_front`]).
+    static HOST_UPTO: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// Tokens per step of the Qwen4-Exp GPU prefill plan (`OXINFER_PREFILL_TOKENS`, default 2048:
 /// 9-20% faster than 1024 at 4.5k tokens for ~1.5 GB more device memory).

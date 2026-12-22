@@ -1485,6 +1485,12 @@ pub(crate) fn hold_uploads(free_mb: usize) {
     UPLOADS_HELD.store(until.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Weights are sent to the device again at once ([`hold_uploads`] undone): a caller that
+/// asks for less of the device after a build found no room (`crate::qwen`'s hybrid plans).
+pub(crate) fn release_uploads() {
+    UPLOADS_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether weights are not sent to the device just now ([`hold_uploads`]); told as an
 /// allocation that failed, which it stands for.
 pub(crate) fn upload_held() -> bool {
