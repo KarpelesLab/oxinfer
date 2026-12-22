@@ -2053,7 +2053,7 @@ impl NemotronModel<'_> {
 
     /// The GPU decode plan, compiled on first use; None when unavailable.
     fn gpu_plan(&self, rows: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
-        if self.hybrid().is_some() {
+        if self.hybrid_whole_off() {
             return None;
         }
         self.gpu_plans.get(rows as u64, || {
@@ -2078,7 +2078,7 @@ impl NemotronModel<'_> {
     /// device for the whole chunk), compiled on first use; None when unavailable.
     fn gpu_prefill_plan(&self) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         let tokens = crate::qwen::prefill_plan_tokens();
-        if self.hybrid().is_some() {
+        if self.hybrid_whole_off() {
             return None;
         }
         self.gpu_plans.get((1 << 61) | tokens as u64, || {
@@ -2214,7 +2214,7 @@ impl NemotronModel<'_> {
     fn gpu_batch_plan(&self, tokens: usize, rows: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         let tokens = *[8usize, 16].iter().find(|&&n| n >= tokens)?;
         // (A split model: its rows as one-token steps, one after the other.)
-        if self.hybrid().is_some() {
+        if self.hybrid_whole_off() {
             return None;
         }
         self.gpu_plans.get((1 << 62) | ((rows as u64) << 32) | tokens as u64, || {

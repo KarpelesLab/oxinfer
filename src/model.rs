@@ -850,6 +850,15 @@ impl<'a> Lin<'a> {
     pub fn bytes(&self) -> usize {
         self.as_ref().bytes()
     }
+    /// [`Self::bytes`] when the model keeps a device copy of this weight (sent up once, kept
+    /// for the model's life), else 0.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        if self.dev.get().is_some_and(Option::is_some) {
+            self.bytes()
+        } else {
+            0
+        }
+    }
     /// The memory this weight reads, as `(address, length)` spans (for weight streaming).
     pub fn mem_ranges(&self) -> Vec<(usize, usize)> {
         fn span<T>(v: &[T]) -> (usize, usize) {

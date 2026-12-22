@@ -690,7 +690,7 @@ impl<'a> Model<'a> {
     /// The plan for an intervention layout (None: without interventions).
     fn gpu_plan_for(&self, lay: Option<&crate::intervene::GpuLayout>) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         // (A model split between host and device has no plan of all of its layers.)
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         self.gpu_plans.get(lay.map_or(0, |l| l.signature()), || {
@@ -704,7 +704,7 @@ impl<'a> Model<'a> {
     /// (`fast`: on the batched fast-verification kernels, see
     /// [`crate::gpu::Backend::decode_plan_multi_fast`]).
     fn gpu_multi_plan(&self, layers: &[usize], tokens: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         let fast = fast && tokens > 1;
@@ -733,7 +733,7 @@ impl<'a> Model<'a> {
     /// The plan copies out the residual after each of `cap` (layer indices, sorted): the
     /// features a speculative draft reads ([`crate::dspark::Target::forward_feats`]).
     fn gpu_prefill_plan(&self, cap: &[usize]) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         // MLPs that read quantized inputs, on Metal, asked for float32 products or none
@@ -885,7 +885,7 @@ impl<'a> Model<'a> {
         std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
         std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
     )> {
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         let tokens = crate::qwen::prefill_plan_tokens();

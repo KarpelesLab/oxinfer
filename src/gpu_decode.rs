@@ -1444,6 +1444,8 @@ thread_local! {
     /// The device memory free, in MB, when an allocation of a plan being built on this thread
     /// failed ([`alloc_failed`]).
     static ALLOC_FAILED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The most bytes those allocations lacked since [`take_alloc_short`] (0: not told).
+    static ALLOC_SHORT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The device memory free, in MB, when the last decode plan found none for itself, while no
@@ -1456,6 +1458,25 @@ static NO_ROOM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// a plan is built or a weight it reads is sent to the device: [`PlanCache::get`]).
 pub(crate) fn alloc_failed(free_mb: usize) {
     ALLOC_FAILED.with(|f| f.set(Some(free_mb)));
+}
+
+/// [`alloc_failed`], the allocation lacking `short` bytes (what it asked for and the reserve
+/// kept beside it, less what was free): what a split between host and device gives back to
+/// the host before it tries again ([`hybrid_shrink`]).
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn alloc_failed_short(free_mb: usize, short: u64) {
+    alloc_failed(free_mb);
+    ALLOC_SHORT.with(|s| s.set(s.get().max(short)));
+}
+
+/// Takes what [`alloc_failed`] left on this thread: None when no allocation failed, else the
+/// most bytes one lacked as [`alloc_failed_short`] told it (0: not told).
+pub(crate) fn take_alloc_short() -> Option<u64> {
+    let short = ALLOC_SHORT.with(|s| s.take());
+    take_alloc_failed().map(|_| short)
 }
 
 /// Whether an allocation of this thread failed for want of memory since its last plan was
@@ -2101,13 +2122,16 @@ pub(crate) fn hybrid_window_rows(window: usize, moe: bool) -> usize {
 /// (no split); else the first of its device layers on a card with `free` bytes free, and that
 /// room. `probe` measures the room ([`HybridRoom::measure`] on the plans of the last layer),
 /// only for a model that does not fit the card with room to spare for any plan's keys and
-/// values (`rows[l]`: the floats of layer `l`'s key row) and [`HYBRID_MARGIN`].
+/// values (`rows[l]`: the floats of layer `l`'s key row) and [`HYBRID_MARGIN`]. `resident`:
+/// the bytes of each layer's weights and of the head's that the device holds already
+/// ([`hybrid_less`]), which `free` has counted.
 pub(crate) fn hybrid_split(
     free: u64,
     total: u64,
     layer: &[u64],
     head: u64,
     rows: &[usize],
+    resident: &(Vec<u64>, u64),
     probe: impl FnOnce() -> HybridRoom,
 ) -> Option<(usize, HybridRoom)> {
     let whole = layer.iter().sum::<u64>() + head;
@@ -2115,13 +2139,21 @@ pub(crate) fn hybrid_split(
     if whole + most_kv_out + HYBRID_MARGIN <= total {
         return None;
     }
+    // (Weights held back after an earlier failure would fail the probe's plans: the fixed
+    // margin then.)
+    release_uploads();
     let room = probe();
     let _ = take_alloc_failed();
     let counted = room.with_layers(layer);
     if counted.iter().sum::<u64>() + head + room.margin <= total {
         return None;
     }
-    let from = hybrid_from(&counted, counted.len(), free.saturating_sub(room.margin + head));
+    // (Weights the device holds already need no room: the free memory has them counted.)
+    let from = hybrid_from(
+        &hybrid_less(&counted, &resident.0),
+        counted.len(),
+        (free + resident.1).saturating_sub(room.margin + head),
+    );
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         // (What the fixed margin gave, for comparison.)
         let fixed = hybrid_from(layer, layer.len(), free.saturating_sub(HYBRID_MARGIN + head));
@@ -2162,6 +2194,137 @@ pub(crate) fn hybrid_better(from: usize, better: usize, n: usize) -> bool {
     better < from && from - better >= (n / 12).max(2)
 }
 
+/// The fewest of a model's `n` layers that a split between host and device puts on the
+/// device (one in sixteen, one at least): fewer cost a crossing of every pass and plans'
+/// buffers for little of the model, and the model waits on the host for more room instead
+/// ([`HybridCell::get`]).
+pub(crate) fn hybrid_min_layers(n: usize) -> usize {
+    (n / 16).max(1)
+}
+
+/// The first device layer of a split whose plans from `from` lacked `short` bytes
+/// ([`alloc_failed_short`]; 0: not told): the layers from `from` on that free at least as
+/// much (`layer[l]`: what [`hybrid_split`] counted for layer `l`), one at least, go to the
+/// host. A fixed step gave a few layers four times, then no split at all: a model whose
+/// estimate was off by more (another process taking memory meanwhile, say) ran on the host
+/// for good.
+pub(crate) fn hybrid_shrink(layer: &[u64], from: usize, short: u64) -> usize {
+    let mut f = from;
+    let mut freed = 0u64;
+    while f < layer.len() {
+        freed += layer[f];
+        f += 1;
+        if freed >= short {
+            break;
+        }
+    }
+    f
+}
+
+/// What building a split's plans came to ([`hybrid_build`]'s `build`).
+pub(crate) enum Build<P> {
+    /// Built.
+    Plans(P),
+    /// An allocation found no room, lacking these bytes (0: not told).
+    Short(u64),
+    /// No plans for other reasons.
+    Never,
+}
+
+/// A model's first split ([`HybridCell`]) or a look at it again while it waits.
+pub(crate) enum Split<H> {
+    /// Not split: the model's plans are all of its layers (or none).
+    Whole,
+    /// Split.
+    Built(H),
+    /// Too large for the card, which has no room for a useful split now: the host runs the
+    /// model while it waits, looked at again as [`HybridCell::get`] says.
+    NoRoom,
+}
+
+/// The last first device layer of a split [`hybrid_build`] takes: of a first split, the
+/// device keeping [`hybrid_min_layers`] of the model's `n` at least; of a split that grows
+/// from `cur`, one [`hybrid_better`] than it.
+pub(crate) fn hybrid_last(n: usize, cur: Option<usize>) -> Option<usize> {
+    match cur {
+        None => n.checked_sub(hybrid_min_layers(n)),
+        Some(from) => from.checked_sub((n / 12).max(2)),
+    }
+}
+
+/// `layer[l]` (what a split counts for layer `l`) less `resident[l]`, the bytes of its weights
+/// the device holds already (the model keeps a weight on the device once sent: the room's
+/// probe, an earlier split, a build that failed).
+pub(crate) fn hybrid_less(layer: &[u64], resident: &[u64]) -> Vec<u64> {
+    layer
+        .iter()
+        .zip(resident.iter().chain(std::iter::repeat(&0)))
+        .map(|(a, r)| a.saturating_sub(*r))
+        .collect()
+}
+
+/// How [`hybrid_build`] looks at the card's free memory again: the first of the layers
+/// before `upto` whose counted bytes the free memory holds besides `beside` bytes
+/// ([`hybrid_from`]), less what the device holds of them already (`resident`: per layer and
+/// the head's, [`hybrid_less`]; the head's counted in `beside` when `head`).
+pub(crate) struct HybridFit<'a> {
+    pub be: &'a dyn crate::gpu::Backend,
+    pub upto: usize,
+    pub beside: u64,
+    pub resident: &'a dyn Fn() -> (Vec<u64>, u64),
+    pub head: bool,
+}
+
+impl HybridFit<'_> {
+    fn from(&self, layer: &[u64]) -> usize {
+        let free = self.be.device_memory().map_or(0, |(f, _)| f);
+        let (r, h) = (self.resident)();
+        let credit = if self.head { h } else { 0 };
+        hybrid_from(&hybrid_less(layer, &r), self.upto, (free + credit).saturating_sub(self.beside))
+    }
+}
+
+/// Builds a split's plans from layer `from` of the model's `layer.len()` (`layer[l]`: what
+/// [`hybrid_split`] counted for layer `l`), as long as the first device layer is `last` at
+/// most ([`hybrid_last`]). Before the first build the card's free memory is looked at again
+/// (`fit`: another process took memory since the decision, say); when a build finds no
+/// room, the layers the failing allocation's shortfall stands for go to the host
+/// ([`hybrid_shrink`]), or as many as the free memory now leaves no room for, and the plans
+/// are built again. `build` gives the plans from a layer; the first device layer and the
+/// plans, [`Split::NoRoom`] past `last`, [`Split::Whole`] when plans cannot be built for
+/// other reasons.
+pub(crate) fn hybrid_build<P>(
+    layer: &[u64],
+    from: usize,
+    last: Option<usize>,
+    fit: Option<HybridFit>,
+    mut build: impl FnMut(usize) -> Build<P>,
+) -> Split<(usize, P)> {
+    let fits = || fit.as_ref().map_or(0, |f| f.from(layer));
+    let mut from = from.max(1).max(fits());
+    while last.is_some_and(|l| from <= l) {
+        // (Weights held back after an earlier failure would fail this build at once.)
+        release_uploads();
+        match build(from) {
+            Build::Plans(p) => return Split::Built((from, p)),
+            Build::Never => return Split::Whole,
+            Build::Short(short) => {
+                release_uploads();
+                let (shrunk, fits) = (hybrid_shrink(layer, from, short), fits());
+                let next = shrunk.max(fits);
+                if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                    eprintln!(
+                        "[hybrid plans from layer {from}: {} MB short (layers from {shrunk}), the free memory now layers from {fits}: layers {from}..{next} to the host]",
+                        short >> 20
+                    );
+                }
+                from = next;
+            }
+        }
+    }
+    Split::NoRoom
+}
+
 /// What a look at a split between host and device came to ([`HybridCell::get`]).
 pub(crate) enum Relook<H> {
     /// The split stays.
@@ -2176,11 +2339,17 @@ pub(crate) enum Relook<H> {
 /// The plans of a model too large for its card, which runs its first layers on the host
 /// and the others on the device (`crate::qwen`'s and `crate::model`'s hybrid plans): decided
 /// at the first plan asked for, from the card's free memory then, and looked at again
-/// every [`HYBRID_LOOK`] at most while the model runs: when the card has room for clearly
-/// more of its layers ([`hybrid_better`]: another process or model gave memory back), the
-/// plans of a new split are built beside the old and replace them. Passes take the plans of
-/// one split from start to end (each its [`std::sync::Arc`]); host caches and states are the
-/// sessions' truth, which the device's copies of a new split are made from.
+/// every [`HYBRID_LOOK`] at most while the model runs, once the card has [`ROOM_GROWTH_MB`]
+/// more free than after the split was built: when it has room for clearly more of its layers
+/// ([`hybrid_better`]: another process or model gave memory back), the plans of a new split
+/// are built beside the old and replace them. (Without the growth rule, a split looked at
+/// while its sessions' KV copies were still small took the room it had left them for more
+/// layers.) A model too large for
+/// the card that found no room for a useful split ([`Split::NoRoom`]) runs on the host
+/// meanwhile and is decided again at such a look, once the card has [`ROOM_GROWTH_MB`] more
+/// free than after the split found none (it ran on the host for good). Passes take the
+/// plans of one split from start to end (each its [`std::sync::Arc`]); host caches and
+/// states are the sessions' truth, which the device's copies of a new split are made from.
 pub(crate) struct HybridCell<H> {
     state: std::sync::Mutex<HybridState<H>>,
     /// Held while a split is decided or built (one at a time).
@@ -2190,9 +2359,12 @@ pub(crate) struct HybridCell<H> {
 struct HybridState<H> {
     decided: bool,
     cur: Option<std::sync::Arc<H>>,
+    /// Too large for the card, without a split for now ([`Split::NoRoom`]).
+    waiting: bool,
     /// When the split was last looked at.
     looked: Option<std::time::Instant>,
-    /// The card's free MB when a new split last found no room.
+    /// The card's free MB when a split was last built, or found no room: it is looked at
+    /// again once the card has [`ROOM_GROWTH_MB`] more.
     missed: Option<usize>,
 }
 
@@ -2202,6 +2374,7 @@ impl<H> Default for HybridCell<H> {
             state: std::sync::Mutex::new(HybridState {
                 decided: false,
                 cur: None,
+                waiting: false,
                 looked: None,
                 missed: None,
             }),
@@ -2216,20 +2389,26 @@ impl<H> HybridCell<H> {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).cur.clone()
     }
 
-    /// Whether the model was found too large for the card (false until decided).
+    /// Whether the model was found too large for the card (false until decided): split, or
+    /// on the host until there is room for a split. Either way the whole model's plans are
+    /// not built, and the host's passes send no weights to the device.
     pub(crate) fn is_split(&self) -> bool {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).cur.is_some()
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.cur.is_some() || s.waiting
     }
 
-    /// The plans: `first` decides the split the first time (None: the model is not split);
-    /// afterwards, every [`HYBRID_LOOK`] at most and while the card's free memory (MB, as
-    /// given to it) has grown since a build without room, `again` looks whether a split with
-    /// more layers on the device is due ([`Relook`]).
-    pub(crate) fn get(&self, first: impl FnOnce() -> Option<H>, again: impl FnOnce(&H, usize) -> Relook<H>) -> Option<std::sync::Arc<H>> {
+    /// The plans: `first` decides the split the first time (None: the model is not split, or
+    /// waits for room: [`Split`]), and again every [`HYBRID_LOOK`] at most while it waits and
+    /// the card has [`ROOM_GROWTH_MB`] more free than when it found none; while split, as
+    /// often and while the card's free memory (MB, as given to it) has grown since a build
+    /// without room, `again` looks whether a split with more layers on the device is due
+    /// ([`Relook`]).
+    pub(crate) fn get(&self, first: impl FnOnce() -> Split<H>, again: impl FnOnce(&H, usize) -> Relook<H>) -> Option<std::sync::Arc<H>> {
         let st = || self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let due = |s: &HybridState<H>| s.looked.is_none_or(|t| t.elapsed() >= look_every());
         {
             let s = st();
-            if s.decided && (s.cur.is_none() || s.looked.is_some_and(|t| t.elapsed() < HYBRID_LOOK)) {
+            if s.decided && ((s.cur.is_none() && !s.waiting) || !due(&s)) {
                 return s.cur.clone();
             }
         }
@@ -2241,19 +2420,34 @@ impl<H> HybridCell<H> {
             Err(std::sync::TryLockError::WouldBlock) => self.building.lock().unwrap_or_else(|p| p.into_inner()),
         };
         let mut s = st();
-        if !s.decided {
+        if s.decided && !due(&s) {
+            return s.cur.clone();
+        }
+        if !s.decided || s.waiting {
+            if s.decided {
+                s.looked = Some(std::time::Instant::now());
+                let free = free_mb_now();
+                if free.is_none() || s.missed.is_some_and(|m| free < Some(m.saturating_add(ROOM_GROWTH_MB))) {
+                    return None;
+                }
+            }
             drop(s);
-            let h = first().map(std::sync::Arc::new);
+            let d = first();
             let mut s = st();
             s.decided = true;
-            s.cur = h;
+            (s.cur, s.waiting) = match d {
+                Split::Whole => (None, false),
+                Split::Built(h) => (Some(std::sync::Arc::new(h)), false),
+                Split::NoRoom => (None, true),
+            };
+            // (Split or waiting: looked at again once the card has more free than now. A split
+            // sees its own sessions' KV copies, which grow into the room it left them, as
+            // room for more layers otherwise.)
+            s.missed = if s.waiting || s.cur.is_some() { free_mb_now() } else { None };
             s.looked = Some(std::time::Instant::now());
             return s.cur.clone();
         }
         let cur = s.cur.clone()?;
-        if s.looked.is_some_and(|t| t.elapsed() < HYBRID_LOOK) {
-            return Some(cur);
-        }
         s.looked = Some(std::time::Instant::now());
         let Some(free) = free_mb_now() else {
             return Some(cur);
@@ -2268,13 +2462,33 @@ impl<H> HybridCell<H> {
             Relook::Keep => {}
             Relook::NoRoom => s.missed = free_mb_now(),
             Relook::Built(h) => {
-                s.missed = None;
                 s.cur = Some(std::sync::Arc::new(h));
+                // (Once the old split's plans are gone.)
+                drop(cur);
+                s.missed = free_mb_now();
             }
         }
         s.looked = Some(std::time::Instant::now());
         s.cur.clone()
     }
+}
+
+/// [`set_hybrid_look`]'s, in ms (`u64::MAX`: [`HYBRID_LOOK`]).
+static HYBRID_LOOK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// How often at most a split model, or one waiting for room for a split, is looked at again
+/// ([`HYBRID_LOOK`] unless [`set_hybrid_look`] said otherwise).
+fn look_every() -> std::time::Duration {
+    match HYBRID_LOOK_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => HYBRID_LOOK,
+        ms => std::time::Duration::from_millis(ms),
+    }
+}
+
+/// Looks at splits between host and device (and models waiting for one) every `every` at
+/// most from now on, instead of every 10 s (tests).
+pub fn set_hybrid_look(every: std::time::Duration) {
+    HYBRID_LOOK_MS.store((every.as_millis() as u64).min(u64::MAX - 1), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Where a streamed model with on-demand experts decodes when left to decide
@@ -2391,6 +2605,48 @@ mod hybrid_tests {
         assert!(hybrid_better(3, 1, 4));
     }
 
+    #[test]
+    fn plans_without_room_give_what_they_lacked_to_the_host() {
+        let layer = [10u64; 16];
+        // What an allocation lacked, in layers, one at least.
+        assert_eq!(hybrid_shrink(&layer, 4, 0), 5);
+        assert_eq!(hybrid_shrink(&layer, 4, 10), 5);
+        assert_eq!(hybrid_shrink(&layer, 4, 11), 6);
+        assert_eq!(hybrid_shrink(&layer, 4, 1000), 16);
+        assert_eq!(hybrid_last(16, None), Some(15));
+        assert_eq!(hybrid_last(64, None), Some(60));
+        assert_eq!(hybrid_last(48, Some(14)), Some(10));
+        assert_eq!(hybrid_last(48, Some(3)), None);
+        // A card whose room ends at layer 9 (55 bytes short from layer 4): two builds, no fixed
+        // number of tries.
+        let mut tried = Vec::new();
+        let mut build = |from: usize| {
+            tried.push(from);
+            match from {
+                9.. => Build::Plans(from),
+                _ => Build::Short((9 - from as u64) * 10 + 5),
+            }
+        };
+        assert!(matches!(
+            hybrid_build(&layer, 4, hybrid_last(16, None), None, &mut build),
+            Split::Built((10, 10))
+        ));
+        assert_eq!(tried, [4, 10]);
+        // Short by more than the device may give up: no room (the model waits), not the
+        // whole model's plans.
+        let short = |_| Build::<()>::Short(10);
+        assert!(matches!(hybrid_build(&layer, 1, hybrid_last(16, None), None, short), Split::NoRoom));
+        assert!(matches!(
+            hybrid_build(&layer, 1, hybrid_last(16, None), None, |_| Build::<()>::Never),
+            Split::Whole
+        ));
+        // A split that grows takes clearly more layers or none.
+        assert!(matches!(
+            hybrid_build(&layer, 2, hybrid_last(16, Some(5)), None, short),
+            Split::NoRoom
+        ));
+    }
+
     /// A plan that says what it takes (`arena`, of it `kv` bytes of keys and values).
     struct Sized {
         arena: usize,
@@ -2441,13 +2697,19 @@ mod hybrid_tests {
         let gb = 1u64 << 30;
         let layer = [gb; 4];
         // Room to spare for any plan: whole plans, no probe.
-        assert!(hybrid_split(16 * gb, 16 * gb, &layer, gb, &rows, || unreachable!()).is_none());
+        let none_held = (vec![0; 4], 0);
+        assert!(hybrid_split(16 * gb, 16 * gb, &layer, gb, &rows, &none_held, || unreachable!()).is_none());
         // Without: the probe's room decides (4.5 GB free: the last three layers but the room
         // and the head, with their keys and values).
         let probe = || HybridRoom::measure(Some(&step), Some(&prompt), &rows);
-        let (from, r) = hybrid_split(4 * gb + gb / 2, 5 * gb, &layer, gb / 4, &rows, probe).unwrap();
+        let (from, r) = hybrid_split(4 * gb + gb / 2, 5 * gb, &layer, gb / 4, &rows, &none_held, probe).unwrap();
         let free = 4 * gb + gb / 2 - r.margin - gb / 4;
         assert_eq!(from, hybrid_from(&r.with_layers(&layer), 4, free));
+        assert_eq!(from, 1);
+        // The weights of the last layer and the head on the device already (an earlier probe,
+        // a split before): 1.25 GB less free, the same split.
+        let held = (vec![0, 0, 0, gb], gb / 4);
+        let (from, _) = hybrid_split(3 * gb + gb / 4, 5 * gb, &layer, gb / 4, &rows, &held, probe).unwrap();
         assert_eq!(from, 1);
     }
 }

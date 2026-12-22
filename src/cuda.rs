@@ -415,6 +415,82 @@ pub(crate) fn plan_room_denied() -> bool {
     PLAN_ROOM_DENIED.load(Ordering::Relaxed)
 }
 
+/// [`set_card`]'s card: its bytes (0: the device's own memory), those another process
+/// holds that its free memory does not show yet, and those it shows since an allocation
+/// found them taken.
+static CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CARD_HIDDEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CARD_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The device allocations made while [`set_card`] stands (weights, plans' buffers, KV copies),
+/// by address, and their bytes in all.
+static CARD_ALLOCS: Mutex<Option<std::collections::HashMap<u64, usize>>> = Mutex::new(None);
+static CARD_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A card of `bytes` from now on (tests; None: the device's own memory): its free memory is
+/// `bytes` less what this process allocated for weights, plans' buffers and KV copies since
+/// (the device's free memory at most), so that a test's split decisions do not depend on what
+/// other processes hold of the real card. `hidden` of those bytes are another process's that
+/// the free memory a decision reads does not show, taken at this process's next allocation
+/// (a process that took memory between the look and the build).
+pub fn set_card(bytes: Option<u64>, hidden: u64) {
+    let mut a = CARD_ALLOCS.lock().unwrap_or_else(|p| p.into_inner());
+    if bytes.is_some() && a.is_none() {
+        *a = Some(Default::default());
+    }
+    CARD_HIDDEN.store(hidden, Ordering::Relaxed);
+    CARD_TAKEN.store(0, Ordering::Relaxed);
+    CARD.store(bytes.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The bytes of the device allocations [`set_card`]'s card counts now (tests).
+pub fn card_held() -> u64 {
+    CARD_HELD.load(Ordering::Relaxed)
+}
+
+/// What [`set_card`]'s card has free: as a decision sees it and as allocations find it.
+fn card_free() -> Option<(u64, u64)> {
+    let card = CARD.load(Ordering::Relaxed);
+    (card != 0).then(|| {
+        let seen = card.saturating_sub(CARD_HELD.load(Ordering::Relaxed) + CARD_TAKEN.load(Ordering::Relaxed));
+        (seen, seen.saturating_sub(CARD_HIDDEN.load(Ordering::Relaxed)))
+    })
+}
+
+/// An allocation is made on [`set_card`]'s card: the memory another process took meanwhile
+/// is taken, and shown, from now on.
+fn card_taken() {
+    CARD_TAKEN.fetch_add(CARD_HIDDEN.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// An allocation of `bytes` at `p` made: counted against [`set_card`]'s card.
+pub(crate) fn card_alloc(p: u64, bytes: usize) {
+    if CARD.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    card_taken();
+    if let Some(m) = CARD_ALLOCS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        m.insert(p, bytes);
+        CARD_HELD.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// Whether [`set_card`]'s card has no room for an allocation of `bytes`.
+pub(crate) fn card_short(bytes: usize) -> bool {
+    let short = card_free().is_some_and(|(_, room)| room < bytes as u64);
+    card_taken();
+    short
+}
+
+/// Frees the device allocation `p` (and takes it off [`set_card`]'s count).
+pub(crate) fn mem_free(cu: &Cu, p: u64) {
+    if let Some(m) = CARD_ALLOCS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
+        && let Some(b) = m.remove(&p)
+    {
+        CARD_HELD.fetch_sub(b as u64, Ordering::Relaxed);
+    }
+    unsafe { cu.cuMemFree_v2(p) };
+}
+
 /// The bytes of every session's device copy of its KV caches now (tests).
 pub fn kv_copies_bytes() -> usize {
     decode::kv_copies_bytes()
@@ -644,6 +720,9 @@ const HOST_ROWS_MAX: usize = 1 << 16;
 pub(crate) fn usable_free(free: usize, total: usize) -> usize {
     if plan_room_denied() {
         return 0;
+    }
+    if let Some((_, room)) = card_free() {
+        return free.min(room as usize);
     }
     if !INTEGRATED.load(Ordering::Relaxed) {
         return free;
@@ -1813,7 +1892,7 @@ impl Drop for MoeDev {
             for cw in self.gu.iter().chain(self.up.iter().flatten()).chain(&self.down) {
                 for p in [cw.data, cw.scales, cw.offsets] {
                     if p != 0 {
-                        cu.cuMemFree_v2(p);
+                        mem_free(cu, p);
                     }
                 }
             }
@@ -1852,7 +1931,7 @@ unsafe impl Sync for DevBlock {}
 impl Drop for DevBlock {
     fn drop(&mut self) {
         if unsafe { self.cu.cuCtxSetCurrent(self.ctx) } == 0 {
-            unsafe { self.cu.cuMemFree_v2(self.ptr) };
+            mem_free(&self.cu, self.ptr);
         }
     }
 }
@@ -1884,7 +1963,7 @@ impl Drop for CacheRefs {
                 if current && block.is_none() {
                     for p in [cw.data, cw.scales, cw.offsets] {
                         if p != 0 {
-                            unsafe { self.cu.cuMemFree_v2(p) };
+                            mem_free(&self.cu, p);
                         }
                     }
                 }
@@ -2109,20 +2188,24 @@ impl CudaBackend {
     fn upload_bytes(&self, ptr: *const u8, bytes: usize) -> Option<u64> {
         let (mut free, mut total) = (0usize, 0usize);
         unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) };
-        if plan_room_denied() || usable_free(free, total) < bytes + VRAM_RESERVE {
-            crate::gpu::decode::alloc_failed(usable_free(free, total) >> 20);
+        let room = usable_free(free, total);
+        let short = (bytes + VRAM_RESERVE).saturating_sub(room) as u64;
+        card_taken();
+        if plan_room_denied() || short > 0 {
+            crate::gpu::decode::alloc_failed_short(room >> 20, short);
             return None;
         }
         let mut d = 0u64;
         if unsafe { self.cu.cuMemAlloc_v2(&mut d, bytes) } != 0 {
-            crate::gpu::decode::alloc_failed(usable_free(free, total) >> 20);
+            crate::gpu::decode::alloc_failed_short(room >> 20, bytes as u64);
             return None;
         }
+        card_alloc(d, bytes);
         if integrated() && bytes >= (1 << 20) {
             touch_pages(ptr, bytes);
         }
         if unsafe { self.cu.cuMemcpyHtoD_v2(d, ptr as *const c_void, bytes) } != 0 {
-            unsafe { self.cu.cuMemFree_v2(d) };
+            mem_free(&self.cu, d);
             return None;
         }
         Some(d)
@@ -2134,7 +2217,7 @@ impl CudaBackend {
             return true;
         }
         if b.0 != 0 {
-            unsafe { self.cu.cuMemFree_v2(b.0) };
+            mem_free(&self.cu, b.0);
             *b = (0, 0);
         }
         let cap = need.max(256) * 2;
@@ -2543,7 +2626,7 @@ impl CudaBackend {
                 let scales = match self.upload_bytes(m.scales.as_ptr() as *const u8, m.scales.len() * 4) {
                     Some(s) => s,
                     None => {
-                        unsafe { self.cu.cuMemFree_v2(data) };
+                        mem_free(&self.cu, data);
                         return None;
                     }
                 };
@@ -2561,7 +2644,7 @@ impl CudaBackend {
                 let scales = match self.upload_bytes(m.scales.as_ptr() as *const u8, m.scales.len() * 2) {
                     Some(s) => s,
                     None => {
-                        unsafe { self.cu.cuMemFree_v2(data) };
+                        mem_free(&self.cu, data);
                         return None;
                     }
                 };
@@ -2570,10 +2653,8 @@ impl CudaBackend {
                     offsets = match self.upload_bytes(o.v.as_ptr() as *const u8, o.v.len() * 2) {
                         Some(p) => p,
                         None => {
-                            unsafe {
-                                self.cu.cuMemFree_v2(data);
-                                self.cu.cuMemFree_v2(scales);
-                            }
+                            mem_free(&self.cu, data);
+                            mem_free(&self.cu, scales);
                             return None;
                         }
                     };
@@ -2694,6 +2775,7 @@ impl CudaBackend {
         if unsafe { self.cu.cuMemAlloc_v2(&mut base, total) } != 0 {
             return;
         }
+        card_alloc(base, total);
         let block = std::sync::Arc::new(DevBlock {
             cu: self.cu.clone(),
             ctx: self.ctx,
@@ -3095,7 +3177,7 @@ impl CudaBackend {
     fn free_weight(&self, cw: &CudaWeight) {
         for p in [cw.data, cw.scales, cw.offsets] {
             if p != 0 {
-                unsafe { self.cu.cuMemFree_v2(p) };
+                mem_free(&self.cu, p);
             }
         }
     }
@@ -3168,7 +3250,7 @@ impl CudaBackend {
                 return true;
             }
             if *ptr != 0 {
-                unsafe { self.cu.cuMemFree_v2(*ptr) };
+                mem_free(&self.cu, *ptr);
                 *ptr = 0;
                 *cap = 0;
             }
@@ -3434,7 +3516,7 @@ impl Drop for CudaWeightBox {
         }
         for p in [self.0.data, self.0.scales, self.0.offsets] {
             if p != 0 {
-                unsafe { self.1.cuMemFree_v2(p) };
+                mem_free(&self.1, p);
             }
         }
     }
@@ -3985,7 +4067,14 @@ impl Backend for CudaBackend {
             return None;
         }
         let (mut free, mut total) = (0usize, 0usize);
-        (unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) } == 0).then(|| (usable_free(free, total) as u64, total as u64))
+        if unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) } != 0 {
+            return None;
+        }
+        // (A test's card: what it shows free, not what allocations find.)
+        if let Some((seen, _)) = card_free().filter(|_| !plan_room_denied()) {
+            return Some((seen.min(free as u64), CARD.load(Ordering::Relaxed)));
+        }
+        Some((usable_free(free, total) as u64, total as u64))
     }
 
     fn diagnostics(&self) -> Vec<String> {
@@ -4050,7 +4139,7 @@ impl Backend for CudaBackend {
                 return None;
             }
             if self.cu.cuMemAlloc_v2(&mut b, bytes) != 0 {
-                self.cu.cuMemFree_v2(a);
+                mem_free(&self.cu, a);
                 return None;
             }
             const REPS: usize = 16;
@@ -4074,8 +4163,8 @@ impl Backend for CudaBackend {
                     best = best.max(2.0 * (bytes * REPS) as f64 / s / 1e9);
                 }
             }
-            self.cu.cuMemFree_v2(a);
-            self.cu.cuMemFree_v2(b);
+            mem_free(&self.cu, a);
+            mem_free(&self.cu, b);
             (best > 0.0).then_some(best)
         }
     }

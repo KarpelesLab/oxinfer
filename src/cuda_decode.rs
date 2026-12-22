@@ -1249,7 +1249,7 @@ impl Drop for CudaPlan<'_> {
                 self.be.graph_free(exec);
             }
             for &p in &self.owned {
-                unsafe { self.be.cu.cuMemFree_v2(p) };
+                super::mem_free(&self.be.cu, p);
             }
             for p in [self.pinned.0, self.kv_pinned] {
                 if !p.is_null() {
@@ -1837,14 +1837,14 @@ impl CudaPlan<'_> {
                 return false;
             }
             for &p in &ms.snap {
-                unsafe { be.cu.cuMemFree_v2(p) };
+                super::mem_free(&be.cu, p);
             }
             ms.snap.clear();
             for &(_, n) in &ms.states {
                 let mut d = 0u64;
                 if unsafe { be.cu.cuMemAlloc_v2(&mut d, (n * 4).max(256)) } != 0 {
                     for &p in &ms.snap {
-                        unsafe { be.cu.cuMemFree_v2(p) };
+                        super::mem_free(&be.cu, p);
                     }
                     ms.snap.clear();
                     return false;
@@ -2133,7 +2133,7 @@ impl CudaSlot {
             return 0;
         }
         let bytes = self.kv_bytes;
-        unsafe { self.cu.cuMemFree_v2(self.kv_arena) };
+        super::mem_free(&self.cu, self.kv_arena);
         KV_HELD.fetch_sub(bytes, Ordering::Relaxed);
         self.kv_arena = 0;
         self.kv_bytes = 0;
@@ -2181,12 +2181,12 @@ impl Drop for CudaSlot {
                 self.cu.cuEventDestroy_v2(e);
             }
             if self.kv_arena != 0 {
-                self.cu.cuMemFree_v2(self.kv_arena);
+                super::mem_free(&self.cu, self.kv_arena);
                 KV_HELD.fetch_sub(self.kv_bytes, Ordering::Relaxed);
             }
             for &p in self.states.iter().map(|(p, _)| p).chain(&self.snap) {
                 if p != 0 {
-                    self.cu.cuMemFree_v2(p);
+                    super::mem_free(&self.cu, p);
                 }
             }
         }
@@ -2485,22 +2485,31 @@ impl CudaBackend {
         })
     }
 
-    /// An allocation found no memory: told to the plan being built
-    /// ([`crate::gpu::decode::PlanCache::get`]).
-    fn alloc_failed(&self) {
+    /// An allocation of `bytes` found no memory: told to the plan being built
+    /// ([`crate::gpu::decode::PlanCache::get`]), and the bytes it lacked
+    /// ([`crate::gpu::decode::alloc_failed_short`]).
+    fn alloc_failed_for(&self, bytes: usize) {
         let (mut free, mut all) = (0usize, 0usize);
         unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
-        crate::gpu::decode::alloc_failed(super::usable_free(free, all) >> 20);
+        let room = super::usable_free(free, all);
+        // (An allocation the driver refused with the room seemingly there: all of it.)
+        let short = match bytes.saturating_sub(room) {
+            0 => bytes,
+            s => s,
+        };
+        crate::gpu::decode::alloc_failed_short(room >> 20, short as u64);
     }
 
     /// Device allocation of `bytes` (zeroed), or None.
     fn alloc_zeroed(&self, bytes: usize) -> Option<u64> {
         let mut d = 0u64;
-        if super::plan_room_denied() || unsafe { self.cu.cuMemAlloc_v2(&mut d, bytes.max(256)) } != 0 {
-            self.alloc_failed();
+        let n = bytes.max(256);
+        if super::plan_room_denied() || super::card_short(n) || unsafe { self.cu.cuMemAlloc_v2(&mut d, n) } != 0 {
+            self.alloc_failed_for(n);
             return None;
         }
-        unsafe { self.cu.cuMemsetD8_v2(d, 0, bytes.max(256)) };
+        super::card_alloc(d, n);
+        unsafe { self.cu.cuMemsetD8_v2(d, 0, n) };
         Some(d)
     }
 
@@ -2721,7 +2730,7 @@ impl CudaBackend {
         let mut cached: Vec<super::CacheRefs> = Vec::new();
         let free = |owned: &[u64]| {
             for &p in owned {
-                unsafe { self.cu.cuMemFree_v2(p) };
+                super::mem_free(&self.cu, p);
             }
         };
         let mut ops: Vec<COp> = Vec::new();
@@ -4741,7 +4750,7 @@ impl CudaPlan<'_> {
             // not fit where the new one alone did: the step ran on the CPU). A request's own
             // step let go of its copy before (`await_kv_room`); batched rows did not.
             if arena.is_none() && slot.kv_arena != 0 {
-                unsafe { cu.cuMemFree_v2(slot.kv_arena) };
+                super::mem_free(cu, slot.kv_arena);
                 KV_HELD.fetch_sub(slot.kv_bytes, Ordering::Relaxed);
                 (slot.kv_arena, slot.kv_bytes) = (0, 0);
                 for m in slot.kv.iter_mut() {
@@ -4794,7 +4803,7 @@ impl CudaPlan<'_> {
                 (m.k, m.v, m.cap, m.synced) = (k, v, cap, keep);
             }
             if slot.kv_arena != 0 {
-                unsafe { cu.cuMemFree_v2(slot.kv_arena) };
+                super::mem_free(cu, slot.kv_arena);
                 KV_HELD.fetch_sub(slot.kv_bytes, Ordering::Relaxed);
             }
             KV_HELD.fetch_add(bytes, Ordering::Relaxed);
@@ -4933,7 +4942,7 @@ impl CudaPlan<'_> {
             debug("no VRAM for the recurrent states");
             for &(p, _) in &ms.states {
                 if p != 0 {
-                    unsafe { be.cu.cuMemFree_v2(p) };
+                    super::mem_free(&be.cu, p);
                 }
             }
             ms.states.clear();
@@ -4946,7 +4955,7 @@ impl CudaPlan<'_> {
                 debug("no VRAM for the recurrent states' snapshot");
                 for &p in &ms.snap {
                     if p != 0 {
-                        unsafe { be.cu.cuMemFree_v2(p) };
+                        super::mem_free(&be.cu, p);
                     }
                 }
                 ms.snap.clear();

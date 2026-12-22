@@ -180,10 +180,10 @@ impl ChainRt {
                 }
             }
             for &p in &self.snap {
-                cu.cuMemFree_v2(p);
+                crate::cuda::mem_free(cu, p);
             }
             for p in self.samp.iter().flat_map(|b| b.ptrs()) {
-                cu.cuMemFree_v2(p);
+                crate::cuda::mem_free(cu, p);
             }
         }
         *self = Self::default();
@@ -591,14 +591,14 @@ impl CudaPlan<'_> {
         }
         if !self.states.is_empty() && rt.snap.len() != self.states.len() {
             for &p in &rt.snap {
-                unsafe { cu.cuMemFree_v2(p) };
+                crate::cuda::mem_free(cu, p);
             }
             rt.snap = self.states.iter().map(|&n| be.alloc_zeroed(n * 4).unwrap_or(0)).collect();
             if rt.snap.contains(&0) {
                 debug("greedy chain: no VRAM for the recurrent states' copy");
                 for &p in &rt.snap {
                     if p != 0 {
-                        unsafe { cu.cuMemFree_v2(p) };
+                        crate::cuda::mem_free(cu, p);
                     }
                 }
                 rt.snap.clear();
@@ -617,7 +617,7 @@ impl CudaPlan<'_> {
             }
             if rt.samp.as_ref().is_none_or(|b| b.vocab != vocab) {
                 for p in rt.samp.take().iter().flat_map(|b| b.ptrs()) {
-                    unsafe { cu.cuMemFree_v2(p) };
+                    crate::cuda::mem_free(cu, p);
                 }
                 let ps = [
                     vocab.div_ceil(64) * 8,
@@ -634,7 +634,7 @@ impl CudaPlan<'_> {
                 .map(|n| be.alloc_zeroed(n).unwrap_or(0));
                 if ps.contains(&0) {
                     for p in ps.into_iter().filter(|&p| p != 0) {
-                        unsafe { cu.cuMemFree_v2(p) };
+                        crate::cuda::mem_free(cu, p);
                     }
                     debug("sampled chain: no VRAM for its buffers");
                     return None;

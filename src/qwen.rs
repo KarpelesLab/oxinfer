@@ -2594,7 +2594,7 @@ impl<'a> QwenModel<'a> {
     fn gpu_plan_for(&self, lay: Option<&crate::intervene::GpuLayout>) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         // (Not under `gpu::on_cpu`: the cache would keep its None.)
         let be = crate::gpu::active()?;
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         self.gpu_plans.get(lay.map_or(0, |l| l.signature()), || {
@@ -2886,10 +2886,16 @@ impl<'a> QwenModel<'a> {
         !sess.iv.active() && sess.capture.is_empty() && sess.positions.is_none() && sess.deepstack.is_none()
     }
 
-    /// Whether the model was found too large for the card and runs [`Hybrid`] (false until
-    /// that was decided).
+    /// Whether the model was found too large for the card and runs [`Hybrid`], or the host's
+    /// passes while it waits for room for one (false until that was decided).
     fn hybrid_set(&self) -> bool {
         self.hybrid.is_split()
+    }
+
+    /// Whether the plans of all of the model's layers are not for the device: it is split, or
+    /// too large for the card and waiting for room for a split.
+    fn hybrid_whole_off(&self) -> bool {
+        self.hybrid().is_some() || self.hybrid_set()
     }
 
     /// The model's hybrid plans when its device weights do not fit the card ([`Hybrid`]),
@@ -2909,21 +2915,47 @@ impl<'a> QwenModel<'a> {
     fn hybrid_layer_bytes(&self) -> Vec<u64> {
         let cfg = &self.cfg;
         let kv_row = 2 * cfg.num_key_value_heads * cfg.head_dim * if crate::gpu::kv_half_enabled() { 2 } else { 4 };
+        let w = self.hybrid_weights(&|w: &Lin| w.bytes());
+        self.layers
+            .iter()
+            .zip(w)
+            .map(|(l, w)| {
+                let more = match &l.mixer {
+                    Mixer::Attn(_) => crate::gpu::decode::HYBRID_KV_TOKENS * kv_row,
+                    Mixer::Gdn(g) => {
+                        let conv = g.conv_w.len() / cfg.linear_conv_kernel_dim.max(1) * cfg.linear_conv_kernel_dim.saturating_sub(1);
+                        let st = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+                        2 * 4 * (st + conv)
+                    }
+                    _ => 0,
+                };
+                w + more as u64
+            })
+            .collect()
+    }
+
+    /// The bytes `w` gives each layer's weights (attention or Gated DeltaNet, every expert).
+    fn hybrid_weights(&self, w: &dyn Fn(&Lin) -> usize) -> Vec<u64> {
         self.layers
             .iter()
             .map(|l| {
                 let mix = match &l.mixer {
-                    Mixer::Attn(a) => a.bytes() + crate::gpu::decode::HYBRID_KV_TOKENS * kv_row,
-                    Mixer::Gdn(g) => {
-                        let conv = g.conv_w.len() / cfg.linear_conv_kernel_dim.max(1) * cfg.linear_conv_kernel_dim.saturating_sub(1);
-                        let st = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
-                        [&g.qkv, &g.z, &g.b, &g.a, &g.out].iter().map(|w| w.bytes()).sum::<usize>() + 2 * 4 * (st + conv)
-                    }
+                    Mixer::Attn(a) => a.lins().iter().map(|x| w(x)).sum(),
+                    Mixer::Gdn(g) => [&g.qkv, &g.z, &g.b, &g.a, &g.out].iter().map(|x| w(x)).sum(),
                     _ => 0,
                 };
-                (mix + l.ffn.lins().iter().map(|w| w.bytes()).sum::<usize>()) as u64
+                (mix + l.ffn.lins().iter().map(|x| w(x)).sum::<usize>()) as u64
             })
             .collect()
+    }
+
+    /// The bytes of each layer's weights and of the head that the device holds already
+    /// ([`Lin::resident_bytes`]), which a split needs no room for.
+    fn hybrid_resident(&self) -> (Vec<u64>, u64) {
+        (
+            self.hybrid_weights(&|w: &Lin| w.resident_bytes()),
+            self.lm_head.resident_bytes() as u64,
+        )
     }
 
     /// Per layer, the floats of its key row (0 for a recurrent layer).
@@ -2946,8 +2978,9 @@ impl<'a> QwenModel<'a> {
         crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
     }
 
-    /// The step and prompt plans of a hybrid split whose device layers start at `from`, and
-    /// whether a build found no room on the device.
+    /// The step and prompt plans of a hybrid split whose device layers start at `from`, and,
+    /// when a build found no room on the device, the most bytes an allocation lacked
+    /// ([`crate::gpu::decode::take_alloc_short`]).
     #[allow(clippy::type_complexity)]
     fn hybrid_plans(
         &self,
@@ -2958,10 +2991,10 @@ impl<'a> QwenModel<'a> {
             Box<dyn crate::gpu::decode::DecodePlan>,
             Option<Box<dyn crate::gpu::decode::DecodePlan>>,
         )>,
-        bool,
+        Option<u64>,
     ) {
         let t0 = crate::clock::Instant::now();
-        let _ = crate::gpu::decode::take_alloc_failed();
+        let _ = crate::gpu::decode::take_alloc_short();
         let built = self
             .gpu_graph_mode(None, None, false, from)
             .and_then(|g| be.decode_plan(&g))
@@ -2971,7 +3004,7 @@ impl<'a> QwenModel<'a> {
                     .and_then(|g| be.decode_plan_prefill(&g, prefill_plan_tokens()));
                 (s, p)
             });
-        let short = crate::gpu::decode::take_alloc_failed().is_some();
+        let short = crate::gpu::decode::take_alloc_short();
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
                 "[hybrid plans from layer {from}: {} in {:.2}s]",
@@ -2990,14 +3023,14 @@ impl<'a> QwenModel<'a> {
     /// card, room for clearly more of the layers there ([`crate::gpu::decode::hybrid_better`])
     /// builds the plans of the new split beside the old ones.
     fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
-        use crate::gpu::decode::{Relook, hybrid_better, hybrid_from};
+        use crate::gpu::decode::{Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_last, hybrid_less};
         if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
             return Relook::Keep;
         }
         let nl = self.layers.len();
         let layer = cur.room.with_layers(&self.hybrid_layer_bytes());
         let from = hybrid_from(
-            &layer,
+            &hybrid_less(&layer, &self.hybrid_resident().0),
             cur.from,
             ((free as u64) << 20).saturating_sub(cur.room.margin_beside(cur.from)),
         )
@@ -3005,8 +3038,24 @@ impl<'a> QwenModel<'a> {
         if !hybrid_better(cur.from, from, nl) {
             return Relook::Keep;
         }
-        match self.hybrid_plans(be, from) {
-            (Some((s, Some(p))), _) => {
+        // (Plans that find no room: fewer of the layers, as long as clearly more than now.)
+        let resident = || self.hybrid_resident();
+        let fit = HybridFit {
+            be,
+            upto: cur.from,
+            beside: cur.room.margin_beside(cur.from),
+            resident: &resident,
+            head: false,
+        };
+        let built = hybrid_build(&layer, from, hybrid_last(nl, Some(cur.from)), Some(fit), |from| {
+            match self.hybrid_plans(be, from) {
+                (Some((s, Some(p))), _) => Build::Plans((s, p)),
+                (_, Some(short)) => Build::Short(short),
+                _ => Build::Never,
+            }
+        });
+        match built {
+            Split::Built((from, (s, p))) => {
                 eprintln!(
                     "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
                     cur.from
@@ -3032,10 +3081,12 @@ impl<'a> QwenModel<'a> {
     /// whole plans (a card that other sessions or processes hold for now has them wait or
     /// decode on the host, as before). One that does not gets the last layers that fit the
     /// card's free memory less what the plans take ([`crate::gpu::decode::hybrid_split`]) and the
-    /// keys and values of [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions; a plan that still finds no room gives a few more layers
-    /// to the host, up to four times. `OXINFER_GPU_SPLIT=N`: N layers on the device (0: no
-    /// hybrid plans, the host's passes as before them).
-    fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> Option<Hybrid> {
+    /// keys and values of [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions; fewer when a plan
+    /// still finds no room, by what its allocation lacked ([`crate::gpu::decode::hybrid_build`]),
+    /// or it waits on the host for room for a useful split. `OXINFER_GPU_SPLIT=N`: N layers on
+    /// the device (0: no hybrid plans, the host's passes as before them).
+    fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::Split<Hybrid> {
+        use crate::gpu::decode::{Build, HybridFit, HybridRoom, Split, hybrid_build, hybrid_last, hybrid_split};
         let nl = self.layers.len();
         let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
         if forced == Some(0)
@@ -3048,49 +3099,60 @@ impl<'a> QwenModel<'a> {
             // (Recurrent layers other than Gated DeltaNet's: no hybrid plans.)
             || self.layers.iter().any(|l| !matches!(l.mixer, Mixer::Attn(_) | Mixer::Gdn(_)))
         {
-            return None;
+            return Split::Whole;
         }
-        use crate::gpu::decode::{HybridRoom, hybrid_split};
-        let (free, total) = be.device_memory()?;
+        let Some((free, total)) = be.device_memory() else {
+            return Split::Whole;
+        };
         let layer = self.hybrid_layer_bytes();
         let head = self.lm_head.bytes() as u64;
         let whole = layer.iter().sum::<u64>() + head;
         let rows = self.hybrid_kv_rows();
         let (from, room) = match forced {
             Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
-            None => hybrid_split(free, total, &layer, head, &rows, || self.hybrid_room(be))?,
+            None => match hybrid_split(free, total, &layer, head, &rows, &self.hybrid_resident(), || self.hybrid_room(be)) {
+                Some(s) => s,
+                None => return Split::Whole,
+            },
         };
-        let step = (nl / 16).max(1);
-        let mut from = from.max(1);
-        for _ in 0..4 {
-            if from >= nl {
-                break;
-            }
-            let (built, short) = self.hybrid_plans(be, from);
-            match built {
+        let counted = room.with_layers(&layer);
+        let resident = || self.hybrid_resident();
+        let fit = HybridFit {
+            be,
+            upto: nl,
+            beside: room.margin + head,
+            resident: &resident,
+            head: true,
+        };
+        let built = hybrid_build(&counted, from, hybrid_last(nl, None), Some(fit), |from| {
+            match self.hybrid_plans(be, from) {
                 // (A prompt plan without room: more layers to the host, as for the steps.)
-                Some((_, None)) | None if short => {
-                    crate::gpu::decode::release_uploads();
-                    from += step;
-                }
-                None => return None,
-                Some((s, p)) => {
-                    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-                    let why = match forced {
-                        Some(_) => "OXINFER_GPU_SPLIT".to_string(),
-                        None => format!("the model's {:.1} GiB do not fit the card ({:.1} GiB)", gb(whole), gb(total)),
-                    };
-                    eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
-                    return Some(Hybrid {
-                        from,
-                        step: std::sync::Arc::from(s),
-                        prefill: p.map(std::sync::Arc::from),
-                        room,
-                    });
-                }
+                (Some((_, None)) | None, Some(short)) => Build::Short(short),
+                (None, None) => Build::Never,
+                (Some(p), _) => Build::Plans(p),
             }
+        });
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let why = match forced {
+            Some(_) => "OXINFER_GPU_SPLIT".to_string(),
+            None => format!("the model's {:.1} GiB do not fit the card ({:.1} GiB)", gb(whole), gb(total)),
+        };
+        match built {
+            Split::Built((from, (s, p))) => {
+                eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
+                Split::Built(Hybrid {
+                    from,
+                    step: std::sync::Arc::from(s),
+                    prefill: p.map(std::sync::Arc::from),
+                    room,
+                })
+            }
+            Split::NoRoom => {
+                eprintln!("[device: {why}, and has no room for a split now: the host runs it until there is]");
+                Split::NoRoom
+            }
+            Split::Whole => Split::Whole,
         }
-        None
     }
 
     /// The GPU prefill plan (see `Backend::decode_plan_prefill`), compiled on first use; None
@@ -3103,7 +3165,7 @@ impl<'a> QwenModel<'a> {
     /// sorted): the features a speculative draft reads ([`crate::dspark::Target::forward_feats`]).
     fn gpu_prefill_plan_cap(&self, cap: &[usize]) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         crate::gpu::active()?;
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         let tokens = prefill_plan_tokens();
@@ -3357,7 +3419,7 @@ impl<'a> QwenModel<'a> {
 
     fn gpu_multi_plan(&self, layers: &[usize], tokens: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         crate::gpu::active()?;
-        if !self.gpu_decode_on() || self.hybrid().is_some() {
+        if !self.gpu_decode_on() || self.hybrid_whole_off() {
             return None;
         }
         let fast = fast && tokens > 1;
