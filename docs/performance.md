@@ -11970,6 +11970,30 @@ it before taking NVIDIA's; harmless.
 **The DGX Spark, rechecked.** The Spark's numbers above (65-66 s `--cpu`, 60 s beside CUDA) are
 1 to 4% below round 4's (67.5 / 67.8 and 60.6 / 61.2 s), on this round's build.
 
+### Gemma 3's tower as whole passes on CUDA (December 23)
+
+Gemma 3's SigLIP tower (27 layers of 1152 over 4096 patches of 14 pixels) ran layer by layer on
+CUDA: each matmul went up and came back through host memory, and the attention
+(`Backend::attention`) packed its per-head operands on the host. It now runs as one device pass
+(`gpu::unet::Session::vit`, `cuda_unet.rs`): the split bf16 GEMM of the UNet plans, the flash
+attention over pairs of halves with the heads of 72 padded to 128, LayerNorm and a GELU-tanh
+kernel between them; the patch embedding, the 4x4 pooling, the norm and the projection stay on
+the host. `gemma3_vision_check --time` (the bee, 896x896, gemma-3-4b-it bf16; the second and
+third passes, then 4 copies in one call; `OXINFER_SD_UNET_GPU=0` the layer-by-layer path in the
+same process):
+
+| Machine | Layer by layer | Whole passes | 4 images in one call |
+|---|---|---|---|
+| RTX PRO 6000 (shiro) | 2.38 / 2.40 s | 0.139 / 0.144 s | 0.55 s |
+| RTX 5080 (mizuki, a test suite running beside) | 3.18 / 3.46 s | 0.34 / 0.37 s | 1.41 s |
+
+On the RTX 5080 with `OXINFER_GPU_PROFILE=1` (each stage waits for the device) a pass's device
+time goes 43% to the attention, 37% to the GEMMs and 12% to the bias / residual / GELU
+kernels; the attention's padding (72 of 128 channels used) is what is left to take. Batching
+does not cut the time an image (the pass is bound by the device), but every image gets the bits
+it gets alone. The soft tokens are 9.4e-4 from transformers' float32 ones (layer by layer:
+1.6e-3); Metal keeps its layer-by-layer path (1.65 s on the M3 Ultra).
+
 ## Quantization quality
 
 Q8 and Q4 are both measured against the bf16 output distribution (itself within 1e-4 of the

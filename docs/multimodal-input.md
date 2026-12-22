@@ -114,6 +114,7 @@ column has the linear layers and attention on the GPU):
 ```sh
 ./target/release/oxinfer --model unsloth/gemma-3-4b-it --image photo.png -p "Describe this image."
 ./target/release/oxinfer --model ggml-org/gemma-3-4b-it-GGUF:Q4_K_M --image photo.png -p "Describe this image."
+./target/release/oxinfer --model ggml-org/gemma-3-12b-it-GGUF:Q4_K_M --image wide.jpg --pan-and-scan -p "Describe this image."
 ```
 
 The 4B, 12B and 27B releases (`Gemma3ForConditionalGeneration`) take images, from their
@@ -123,8 +124,8 @@ MLX copies (mlx-vlm's: the tower as stored, its patch embedding channels last) a
 model with llama.cpp's `gemma3` `mmproj` file beside it ([Gemma 3 GGUF](weights.md#gemma-3-gguf)).
 The 1B is text only. As the release's processor (`Gemma3ImageProcessor`, its Pillow backend,
 `Gemma3ImageProcessorPil` in transformers 5): each image resized to 896x896 with Pillow's
-bilinear filter whatever its shape (pan-and-scan, off by default there, is not done; images are
-not batched through the tower), scaled to 0..1, normalized with mean and deviation 0.5; a SigLIP
+bilinear filter whatever its shape (pan-and-scan, off by default there, with `--pan-and-scan`:
+below), scaled to 0..1, normalized with mean and deviation 0.5; a SigLIP
 so400m tower (27 pre-norm layers of 1152, GELU in its tanh form) over the 64x64 patches of 14
 pixels, its last LayerNorm, then `Gemma3MultiModalProjector`: 4x4 patches averaged into each of
 256 soft tokens, Gemma's RMS norm (`1 + weight`) and `mm_input_projection_weight`. In the prompt
@@ -135,7 +136,35 @@ part; the processor adds the rest): `tools/chat_template_diff.py` gives the temp
 soft tokens on every layer (transformers' `token_type_ids` mask: OR-ed into the global layers'
 causal mask and into the sliding ones' before their window), so an image's tokens are read in one
 pass whatever the prefill chunk. With an accelerator the tower's MLP width (4304) is zero-padded
-to whole tiles so that its matmuls run there.
+to whole tiles so that its matmuls run there. On CUDA the 27 layers run as whole passes with the
+activations on the device (the UNet sessions' ViT encoder, `gpu::unet::Session::vit`: the split
+bf16 GEMM, the flash attention with the heads of 72 padded to 128); the patch embedding, the
+pooling, the norm and the projection stay on the host. A message's images (and their crops) go
+through the tower together, 4 a device pass (`Gemma3Vision::encode_many`), each getting the soft
+tokens it gets alone (`gemma3_tiny::tests::images_together_are_the_images_alone`,
+`cuda::flux::unet::tests::vit_matches_reference`, `gemma3_vision_check --time`). Metal runs the
+tower layer by layer.
+
+**Pan-and-scan** (`--pan-and-scan`; `pan_and_scan` in the engine's `Attachments`, the C API's
+attachments JSON): the release processor's `do_pan_and_scan` with its defaults. An image whose
+long side is 1.2 times its short side or more is cut into 2 to 4 crops along it (about one per
+square, rounded half up; each `ceil(side / n)` long, the last cut at the edge, at least 256
+pixels a side: `gemma3_vision::pan_and_scan_crops`), each resized to 896x896 as the image is; the
+prompt has the processor's words around them, `Here is the original image` + the image + ` and
+here are some crops to help you see better ` + the crops joined by spaces, each with its blank
+lines (256 soft tokens an image and a crop: the bee takes 768, a 1100x3456 strip 1024). Against
+transformers 5.27.1 (`tools/ref_gemma3_vision.py --pan-and-scan`, gemma-3-4b-it bf16 on CUDA,
+the reference in float32 on the CPU):
+
+| Image (crops) | Pixels, max diff | Prompt ids | Soft tokens, max diff | Prompt, mean KL | Greedy steps, mean KL | Same top token (8 + 24) |
+|---|---|---|---|---|---|---|
+| bee 5184x3456 (2) | 1.2e-7 | the same (811) | 1.7e-3 | 8.6e-7 | 1.8e-7 | 32/32 |
+| Pallas's cat 960x686 (2) | 1.2e-7 | the same (811) | 6.8e-3 | 4.2e-7 | 5.5e-7 | 32/32 |
+| 1100x3456 strip of the bee (3, portrait) | 1.2e-7 | the same (1072) | 1.0e-3 | 5.8e-7 | 2.1e-7 | 32/32 |
+
+(The reference script's ids start with two `<bos>`, the template's and the tokenizer's; the
+prompts compare equal past it.) `gemma3_vision::tests` hold the crops and the prompt's text to the
+processor's for landscape, portrait, cut and refused images.
 
 Agreement with transformers 5.27.1 (float32, eager attention, the Pillow processor;
 `tools/ref_gemma3_vision.py` and `examples/gemma3_vision_check`), gemma-3-4b-it from unsloth's
@@ -149,6 +178,7 @@ of the last 8, then of 24 greedy tokens fed one at a time. The pixels are the re
 | bf16, CPU (shiro, 192 threads) | 1.3e-3 / 2.5e-2 | 4.8e-9 / 1.4e-9 | 4.6e-10 / 2.1e-8 | 32/32 both |
 | bf16, CPU (M3 Ultra; cat) | 2.7e-2 | 1.9e-9 | 2.3e-8 | 32/32 |
 | bf16, CUDA (RTX PRO 6000) | 1.6e-3 / 2.1e-2 | 5.6e-9 / 1.8e-9 | 3.4e-8 / 1.4e-7 | 32/32 both |
+| bf16, CUDA (RTX PRO 6000), the tower as whole passes (December 23; bee) | 9.4e-4 | 5.7e-6 | 1.6e-8 | 32/32 |
 | bf16, Metal (M3 Ultra; half-precision matmul inputs) | 0.15 / 0.15 | 2.9e-5 / 1.9e-5 | 2.9e-6 / 9.0e-5 | 32/32 both |
 | ggml-org Q4_K_M + mmproj-model-f16, CPU and CUDA | 1.0e-3 / 2.2e-2 | 0.41 / 0.17 | 0.05 / 0.22 | 30/32 / 28/32 |
 | the same, Metal | 0.15 / 0.15 | 0.41 / 0.17 | 0.05 / 0.22 | 29/32 / 28/32 |
@@ -172,12 +202,33 @@ soft tokens 7.2e-7, prompt logits 3.3e-6 (KL 2.3e-13, 34/34 top tokens), greedy 
 while transformers' causal mask is 1.76 away (`gemma3_tiny::tests`; the mask test fails with a
 causal mask, or with Gemma 4's sliding-only one).
 
-Tower time, one 896x896 image (the second pass; `gemma3_vision_check`):
+(The prompt's KL of 5.7e-6 on CUDA is the text model's prefill there now: layer by layer the
+tower gives the same, 5.7e-6, and the CPU 4.8e-9.)
 
-| Machine | CPU | GPU |
-|---|---|---|
-| shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 s |
-| M3 Ultra | 6.3 s | 1.65 s |
+The 12B and 27B (unsloth's bf16 copies of the releases; ggml-org's Q4_K_M GGUF files with their
+`mmproj-model-f16`), the Pallas's cat, against transformers 5.27.1 in float32 on the CPU, on the
+RTX PRO 6000 (the GGUF 27B's queries scaled by `1 / sqrt(hidden / heads)`, the release's
+`query_pre_attn_scalar` 168: `gguf::gemma3_config`):
+
+| Model | Soft tokens, max diff | Prompt, mean KL | Greedy steps, mean KL | Same top token (8 + 24) |
+|---|---|---|---|---|
+| gemma-3-12b-it bf16 | 5.5e-3 | 6.1e-6 | 5.8e-8 | 32/32 |
+| gemma-3-12b-it Q4_K_M + mmproj | 7.2e-3 | 0.32 | 0.017 | 30/32 |
+| gemma-3-27b-it bf16 | 6.4e-3 | 1.7e-6 | 6.0e-8 | 32/32 |
+| gemma-3-27b-it Q4_K_M + mmproj | 8.6e-3 | 0.47 | 0.0094 | 30/32 |
+
+Asked "Describe this image." the Q4_K_M 12B answers "It appears to be a Manul (also known as a
+Pallas's cat)" and the 27B "The image shows a Pallas's cat (also known as a manul) walking in the
+snow."; given the bee and the cat with `--pan-and-scan` (1678 prompt tokens) and asked what is in
+each, both name the bee on the pink cosmos and the Pallas's cat in the snow.
+
+Tower time, one 896x896 image (the second pass; `gemma3_vision_check --time`):
+
+| Machine | CPU | GPU layer by layer | GPU, whole passes (December 23) |
+|---|---|---|---|
+| shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 to 2.4 s | 0.14 s (4 images in one call: 0.55 s) |
+| mizuki (RTX 5080) | | 3.2 to 3.5 s | 0.34 to 0.37 s (4 images: 1.41 s) |
+| M3 Ultra | 6.3 s | 1.65 s | |
 
 The 332-token chat prompt with the image then takes 0.48 s on CUDA (0.42 s on Metal), and the
 reply decodes at 132 tok/s in bf16 and 275 tok/s in Q4_K_M on the RTX PRO 6000 (85 and 169 on
