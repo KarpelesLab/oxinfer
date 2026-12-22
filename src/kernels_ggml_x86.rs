@@ -1073,6 +1073,8 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
+        let mut folds = [Folds::new(); TC];
+        let nsb = n / QK_K;
         for (sb, b) in m.row(r).as_chunks::<210>().0.iter().enumerate() {
             let p = b.as_ptr();
             let d = _mm512_set1_ps(f16at(b, 208));
@@ -1098,9 +1100,7 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
                     tv[c] = p;
                     continue;
                 }
-                let mut terms = [0f32; 16];
-                _mm512_storeu_ps(terms.as_mut_ptr(), p);
-                *a += terms.iter().fold(0f32, |s, t| s + t);
+                folds[c].push(p, a, sb + 1 == nsb);
             }
             if TC >= 4 {
                 add_groups_by_column(&tv, &mut accv);
@@ -1266,7 +1266,9 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = [_mm256_setzero_ps(); 2];
         let mut tv = [_mm512_setzero_ps(); TC];
-        for sb in 0..n / QK_K {
+        let mut folds = [[Folds::new(); TC]; 2];
+        let nsb = n / QK_K;
+        for sb in 0..nsb {
             prefetch_rows_ahead(m, r, rr, m.row(r).as_ptr().add(sb * ts), ts);
             for (k, acc) in acc.iter_mut().enumerate().take(rr) {
                 let (w, sc) = iq3_block(xxs, &m.row(r + k)[sb * ts..(sb + 1) * ts], planes, order, off);
@@ -1282,9 +1284,7 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                         tv[c] = p;
                         continue;
                     }
-                    let mut terms = [0f32; 16];
-                    _mm512_storeu_ps(terms.as_mut_ptr(), p);
-                    *a += terms.iter().fold(0f32, |s, t| s + t);
+                    folds[k][c].push(p, a, sb + 1 == nsb);
                 }
                 if TC >= 4 {
                     add_groups_by_column(&tv, &mut accv[k]);
@@ -1749,7 +1749,11 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = [_mm256_setzero_ps(); 2];
         let mut tv = [_mm512_setzero_ps(); TC];
-        for sb in 0..n / QK_K {
+        // Fewer than four tokens: each chain's products of up to 8 super-blocks, summed together
+        // ([`Folds`]).
+        let mut folds = [[Folds::new(); TC]; 2];
+        let nsb = n / QK_K;
+        for sb in 0..nsb {
             let pa = m.row(r).as_ptr().add(sb * ts);
             // (One row left: its block twice.)
             let pb = m.row(r + rr - 1).as_ptr().add(sb * ts);
@@ -1766,13 +1770,7 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
                         tv[c] = p;
                         continue;
                     }
-                    let mut terms = [0f32; 16];
-                    _mm512_storeu_ps(terms.as_mut_ptr(), p);
-                    let mut t = 0f32;
-                    for v in terms {
-                        t += v;
-                    }
-                    *a += t;
+                    folds[k][c].push(p, a, sb + 1 == nsb);
                 }
                 if TC >= 4 {
                     add_groups_by_column(&tv, &mut accv[k]);
@@ -1840,6 +1838,45 @@ unsafe fn unpack_grid_of<const K: u8>(blocks: &[u8], q: *mut i8, s: *mut f32) {
             _mm512_storeu_ps(s.add(16 * bh), sc[h]);
         }
         b += 2;
+    }
+}
+
+/// One chain's 16 products per super-block (`a += ((0 + t[0]) + t[1]) + ... + t[15]` per
+/// super-block, in order), kept for up to 8 super-blocks and then summed together: each
+/// super-block's sum in a lane ([`add_groups_by_column`], its additions in the same order), then
+/// added to `a` super-block by super-block. The same bits as the scalar loop, without its chain
+/// of 16 dependent additions per super-block.
+#[derive(Clone, Copy)]
+struct Folds {
+    t: [__m512; 8],
+    n: usize,
+}
+
+impl Folds {
+    #[inline(always)]
+    unsafe fn new() -> Self {
+        Folds {
+            t: [_mm512_setzero_ps(); 8],
+            n: 0,
+        }
+    }
+
+    /// Takes a super-block's 16 products; with 8 of them waiting or `last`, adds their sums to `a`.
+    #[inline(always)]
+    unsafe fn push(&mut self, p: __m512, a: &mut f32, last: bool) {
+        self.t[self.n] = p;
+        self.n += 1;
+        if self.n == 8 || last {
+            // `0 + sum` is `sum`: a sum from +0 is never -0.
+            let mut v = _mm256_setzero_ps();
+            add_groups_by_column::<8>(&self.t, &mut v);
+            let mut s = [0f32; 8];
+            _mm256_storeu_ps(s.as_mut_ptr(), v);
+            for s in &s[..self.n] {
+                *a += s;
+            }
+            self.n = 0;
+        }
     }
 }
 
@@ -2737,7 +2774,7 @@ mod tests {
             return;
         }
         let mut seed = 127;
-        for n in [QK_K, 3 * QK_K, 4096] {
+        for n in [QK_K, 3 * QK_K, 10 * QK_K, 4096] {
             let mut raw = random_blocks(kind, 13 * n / kind.block_size(), &mut seed);
             let ext = blocks(kind, &mut seed);
             let len = ext.len().min(raw.len());
