@@ -160,6 +160,10 @@ pub fn t5_tokenizer_json(m: &SpModel, extra_ids: usize) -> Result<Value> {
     if m.model_type != 1 {
         bail!("SentencePiece model type {} is not supported (unigram is)", m.model_type);
     }
+    // (T5's: 100; each is a token of the vocabulary built here.)
+    if extra_ids > 1 << 16 {
+        bail!("{extra_ids} sentinel tokens (extra_ids)");
+    }
     let special = |id: usize, content: &str| {
         json!({"id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false,
                "normalized": false, "special": true})
