@@ -276,6 +276,12 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     if let Some((gc, side)) = crate::glimmer_vision::GlimmerVisionConfig::load_with(args.model, &args.mmproj)? {
         return prepare_glimmer(src, files, text_hidden, gc, side);
     }
+    if let Some((gc, side)) = crate::gemma3_vision::Gemma3VisionConfig::load_with(args.model, &args.mmproj)? {
+        return prepare_gemma3(src, files, text_hidden, gc, side);
+    }
+    if crate::gguf::is_gguf(args.model) && crate::config::model_type(args.model).is_ok_and(|m| m == "gemma3_text") {
+        bail!("no gemma3 mmproj file beside the GGUF model (give one with --mmproj)");
+    }
     if let Some((vc, token_id, side)) = crate::deepseek41_vision::load_with(args.model, &args.mmproj)? {
         return prepare_deepseek41(src, files, text_hidden, vc, token_id, side);
     }
@@ -614,6 +620,66 @@ fn prepare_glimmer(
         text.push_str(GlimmerChat::IMAGE_START);
         text.push_str(&GlimmerChat::IMAGE_TOKEN.repeat(n));
         text.push_str(GlimmerChat::IMAGE_END);
+        feats.push(MmFeature {
+            token_id: tower.cfg.image_token_id,
+            emb,
+            n,
+            grids: Vec::new(),
+        });
+    }
+    Ok((text, feats))
+}
+
+/// Gemma 3 images: each `<start_of_image>`, its 256 placeholders and `<end_of_image>` in front
+/// of the message's text (the chat format puts the blank lines around them,
+/// [`crate::chat::Gemma3Chat`]). Every image is resized to the tower's square.
+fn prepare_gemma3(
+    src: &Sources,
+    files: &ModelFiles,
+    text_hidden: usize,
+    gc: crate::gemma3_vision::Gemma3VisionConfig,
+    side: Option<PathBuf>,
+) -> Result<(String, Vec<MmFeature>)> {
+    let args = src.req;
+    if src.n_videos() > 0 || src.n_audios() > 0 {
+        bail!("this model takes images only (no video or audio)");
+    }
+    if side.is_none() && crate::gguf::is_gguf(args.model) {
+        bail!("no mmproj file beside the GGUF model (give one with --mmproj)");
+    }
+    if args.max_soft_tokens > 0 && args.max_soft_tokens != gc.mm_tokens_per_image {
+        bail!(
+            "--max-soft-tokens: this model's images are {} tokens each (pan-and-scan is not implemented)",
+            gc.mm_tokens_per_image
+        );
+    }
+    let t = Instant::now();
+    // A GGUF model's tower: the mmproj file, under the checkpoint's names.
+    let side = side.map(|p| crate::gemma3_vision::open_mmproj(&p)).transpose()?;
+    let tower = crate::gemma3_vision::Gemma3Vision::load(gc, side.as_ref().unwrap_or(files), text_hidden)?;
+    let loaded = t.elapsed().as_secs_f64();
+    if loaded > 0.5 {
+        eprintln!("[vision tower read in {loaded:.2}s]");
+    }
+    let (mut text, mut feats) = (String::new(), Vec::new());
+    for i in 0..src.n_images() {
+        let t = Instant::now();
+        let (what, img) = src.image(i)?;
+        let px = tower.preprocess(&img.data, img.width, img.height)?;
+        let emb = tower.encode(&px);
+        let n = emb.len() / text_hidden;
+        let s = tower.cfg.image_size;
+        eprintln!(
+            "[image {what}: {}x{} -> {s}x{s} -> {n} soft tokens, {:.2}s]",
+            img.width,
+            img.height,
+            t.elapsed().as_secs_f64()
+        );
+        if let (Some(prefix), 0) = (args.dump_mm, i) {
+            dump(&format!("{}_pixels.bin", prefix.display()), &px.patches)?;
+            dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+        }
+        text.push_str(&tower.cfg.placeholder());
         feats.push(MmFeature {
             token_id: tower.cfg.image_token_id,
             emb,

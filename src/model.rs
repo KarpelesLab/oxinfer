@@ -3296,9 +3296,9 @@ impl<'a> Model<'a> {
         let positions: Vec<usize> = (start..start + t).collect();
         let rope_s = rope_tables(&positions, &self.inv_freq_sliding);
         let rope_f = rope_tables(&positions, &self.inv_freq_full);
-        // `vision_bidirectional`: each run of consecutive soft tokens (one image) is a block whose
-        // tokens see the whole block; the others stay causal.
-        let ext: Option<Vec<usize>> = (cfg.vision_bidirectional() && !mm.is_empty()).then(|| {
+        // `vision_bidirectional` (Gemma 3: `image_blocks`): each run of consecutive soft tokens
+        // (one image) is a block whose tokens see the whole block; the others stay causal.
+        let ext: Option<Vec<usize>> = (cfg.image_blocks().is_some() && !mm.is_empty()).then(|| {
             let mut e: Vec<usize> = (0..t).map(|i| start + i + 1).collect();
             let mut pos: Vec<usize> = mm.iter().map(|m| m.0).collect();
             pos.sort_unstable();
@@ -3424,8 +3424,13 @@ impl<'a> Model<'a> {
         let cache = sess.caches[layer.kv_src].as_ref().expect("kv source cache");
         let window = if layer.sliding { Some(cfg.sliding_window) } else { None };
         let mut att = vec![0f32; t * nh * hd];
-        // Image soft tokens see their whole image on sliding layers (`vision_bidirectional`).
-        let ext = if layer.sliding { ext } else { None };
+        // Image soft tokens see their whole image on sliding layers (`vision_bidirectional`), on
+        // every layer for Gemma 3 (`image_blocks`).
+        let ext = if layer.sliding || cfg.image_blocks() == Some(true) {
+            ext
+        } else {
+            None
+        };
         if !cfg.bidirectional() && t >= PREFILL_ATTN_MIN {
             attention_prefill(&q, cache, nh, t, start, window, ext, &mut att);
         } else {

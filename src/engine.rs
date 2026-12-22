@@ -5386,6 +5386,12 @@ impl Engine {
                 )
             }
             Family::Glimmer => bail!("this checkpoint has no vision tower (text only)"),
+            Family::Gemma3 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
+            Family::Gemma3 if crate::gemma3_vision::Gemma3VisionConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
+            Family::Gemma3 if crate::gguf::is_gguf(&self.info.path) => {
+                bail!("this checkpoint has no vision tower (for a GGUF model: no gemma3 mmproj file beside it; set the mmproj option)")
+            }
+            Family::Gemma3 => bail!("this checkpoint has no vision tower (text only: gemma-3-1b, or a text-only copy)"),
             Family::Inkling2 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
             Family::Inkling2 if crate::inkling_vision::Inkling2VisionConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
             Family::Inkling2 if crate::gguf::is_gguf(&self.info.path) => {
@@ -7919,6 +7925,104 @@ mod tests {
         assert!(!none.accepts_images());
         assert!(none.chat(&convo(0), &mut quiet).is_err());
         for d in [dir, gdir, fdir] {
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    /// Gemma 3 takes images through its SigLIP tower: a picture becomes `<start_of_image>`, its
+    /// soft tokens and `<end_of_image>` with a blank line on each side, in front of the user's
+    /// trimmed text (the release's processor's expansion of the template's `<start_of_image>`);
+    /// the reply depends on the picture and not on how the prompt is cut into passes (an image's
+    /// tokens go in one); both checkpoint layouts and the GGUF file with the tower's `mmproj`
+    /// beside it give the same prompt, soft tokens and reply; without a tower images are refused.
+    #[cfg(feature = "media")]
+    #[test]
+    fn gemma3_chat_with_images() {
+        use crate::gemma3_tiny as tiny;
+        let dir = crate::testdir::path("g3-engine-vision");
+        tiny::write_mm(&dir, &tiny::config_mm(serde_json::json!({})), tiny::Layout::Google).unwrap();
+        let pics: Vec<PathBuf> = [(10, 6, 1u8), (40, 20, 90)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h, seed))| {
+                let p = dir.join(format!("pic{i}.bmp"));
+                bmp(&p, w, h, seed);
+                p
+            })
+            .collect();
+        let pic = |i: usize| Attachments {
+            images: vec![pics[i].clone()],
+            ..Default::default()
+        };
+        let convo = |i: usize| {
+            vec![
+                Message::system("You look at pictures."),
+                Message::user("  What is in the picture? ").with_media(pic(i)),
+            ]
+        };
+        let load = |model: &Path, chunk: &str| {
+            let mut o = cpu_options();
+            o.set("prefill_chunk", chunk).unwrap();
+            o.set("lookup", "0").unwrap();
+            let mut e = Engine::load(model.to_str().unwrap(), &o).unwrap();
+            e.config_mut().max_tokens = 8;
+            e.config_mut().logprobs = Some(64);
+            e
+        };
+        let mut e = load(&dir, "256");
+        assert!(e.accepts_images());
+        let (text, feats) = e.render(&convo(0)).unwrap();
+        let image = format!("<start_of_image>{}<end_of_image>", "<image_soft_token>".repeat(tiny::IMAGE_TOKENS));
+        assert_eq!(
+            text,
+            format!(
+                "<bos><start_of_turn>user\nYou look at pictures.\n\n\n\n{image}\n\nWhat is in the picture?<end_of_turn>\n<start_of_turn>model\n"
+            )
+        );
+        assert_eq!(
+            (feats.len(), feats[0].n, feats[0].token_id),
+            (1, tiny::IMAGE_TOKENS, tiny::IMAGE_TOKEN)
+        );
+        let (p, _) = e.render_prompt(&convo(0)).unwrap();
+        let ids = p.encode(&e.tok).unwrap();
+        assert_eq!(ids.iter().filter(|&&t| t == tiny::IMAGE_TOKEN).count(), tiny::IMAGE_TOKENS);
+        assert_eq!(ids.iter().filter(|&&t| t == tiny::BOI || t == tiny::EOI).count(), 2);
+        let first = e.chat(&convo(0), &mut quiet).unwrap();
+        assert_eq!(first.stats.prompt_tokens, ids.len());
+        let other = load(&dir, "256").chat(&convo(1), &mut quiet).unwrap();
+        assert!(steps(&first) != steps(&other), "the reply does not depend on the picture");
+        let chunked = load(&dir, "5").chat(&convo(0), &mut quiet).unwrap();
+        assert_eq!(chunked.tokens, first.tokens);
+        // transformers' layout of 4.52 and later.
+        let hf = crate::testdir::path("g3-engine-vision-hf");
+        tiny::write_mm(&hf, &tiny::config_mm(serde_json::json!({})), tiny::Layout::Hf).unwrap();
+        assert_eq!(steps(&load(&hf, "256").chat(&convo(0), &mut quiet).unwrap()), steps(&first));
+        // The GGUF conversion with the tower's mmproj file beside it.
+        let gdir = crate::testdir::path("g3-engine-vision-gguf");
+        std::fs::create_dir_all(&gdir).unwrap();
+        let gguf = gdir.join("tiny-BF16.gguf");
+        tiny::write_gguf(&dir, &gguf, &|_, _| None).unwrap();
+        let mut g = load(&gguf, "256");
+        assert!(!g.accepts_images(), "no mmproj file yet");
+        assert!(g.chat(&convo(0), &mut quiet).is_err());
+        tiny::write_mmproj(&dir, &gdir.join("mmproj-tiny.gguf")).unwrap();
+        let mut g = load(&gguf, "256");
+        assert!(g.accepts_images());
+        let (gt, gf) = g.render(&convo(0)).unwrap();
+        // (The file has no `<image_soft_token>`: its last `<unusedN>` stands in for it.)
+        assert_eq!(gt, text.replace("<image_soft_token>", "<unused1499>"));
+        assert_eq!(gf[0].token_id, tiny::GGUF_IMAGE_TOKEN);
+        // (The file's projection is float16, as llama.cpp's converter writes it.)
+        let d = gf[0].emb.iter().zip(&feats[0].emb).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(d < 1e-4, "soft tokens of the mmproj file: {d}");
+        assert_eq!(g.chat(&convo(0), &mut quiet).unwrap().tokens, first.tokens);
+        // No tower: refused.
+        let mut o = cpu_options();
+        o.set("mmproj", "none").unwrap();
+        let mut none = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+        assert!(!none.accepts_images());
+        assert!(none.chat(&convo(0), &mut quiet).is_err());
+        for d in [dir, hf, gdir] {
             std::fs::remove_dir_all(&d).ok();
         }
     }

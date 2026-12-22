@@ -3,6 +3,11 @@
 //! and the same model as llama.cpp's converter writes a `gemma3` GGUF file ([`write_gguf`]), for
 //! tests that check the GGUF path against the safetensors one without a real model.
 //!
+//! [`config_mm`] / [`write_mm`]: the same text model in `Gemma3ForConditionalGeneration` with a
+//! SigLIP tower ([`vision_config`]: two layers of 32 over 8 x 8 patches of 4 pixels, pooled to
+//! [`IMAGE_TOKENS`] soft tokens) in either checkpoint layout ([`Layout`]), and the tower as
+//! llama.cpp's `gemma3` `mmproj` file ([`write_mmproj`]).
+//!
 //! [`config`]: seven layers of [`HIDDEN`] (five sliding ones with a window of [`WINDOW`], a global
 //! one, a sliding one: the release's pattern), 2 query heads of 256 on 1 key / value head, an MLP
 //! of 512, a vocabulary of [`VOCAB`], the 4B's linear RoPE scaling of the global layers (8) and
@@ -16,6 +21,20 @@ pub const HIDDEN: usize = 256;
 pub const VOCAB: usize = 1500;
 pub const WINDOW: usize = 16;
 const HEAD_DIM: usize = 256;
+/// The multimodal model's image tokens: `<start_of_image>`, `<end_of_image>` (control tokens of
+/// the vocabulary, `vocab`) and `<image_soft_token>`, an added token after the vocabulary's
+/// pieces, inside the embedding's rows (the text model has [`MM_VOCAB`], as the release has
+/// 262,208 rows for 262,144 pieces and the token). The GGUF file, whose embedding is cut to the
+/// pieces, has no such token: its stand-in is the last `<unusedN>` piece,
+/// [`GGUF_IMAGE_TOKEN`].
+pub const BOI: u32 = 7;
+pub const EOI: u32 = 8;
+pub const IMAGE_TOKEN: u32 = VOCAB as u32;
+pub const GGUF_IMAGE_TOKEN: u32 = VOCAB as u32 - 1;
+pub const MM_VOCAB: usize = VOCAB + 4;
+/// Soft tokens per image, and the side of the square images are resized to.
+pub const IMAGE_TOKENS: usize = 16;
+pub const IMAGE_SIZE: usize = 32;
 
 /// `config.json` of the tiny model, as the release writes its text config; `over`: keys
 /// replaced.
@@ -36,6 +55,99 @@ pub fn config(over: Value) -> Value {
         c[k] = v.clone();
     }
     c
+}
+
+/// The tiny SigLIP tower's `vision_config`.
+pub fn vision_config() -> Value {
+    json!({
+        "model_type": "siglip_vision_model", "hidden_size": 32, "intermediate_size": 64,
+        "num_hidden_layers": 2, "num_attention_heads": 2, "num_channels": 3,
+        "image_size": IMAGE_SIZE, "patch_size": 4, "layer_norm_eps": 1e-6,
+        "hidden_act": "gelu_pytorch_tanh", "attention_dropout": 0.0, "vision_use_head": false,
+    })
+}
+
+/// `config.json` of the multimodal model (`Gemma3ForConditionalGeneration`): the text config of
+/// [`config`] with `text_over`, [`vision_config`], the image tokens.
+pub fn config_mm(text_over: Value) -> Value {
+    let mut over = json!({"vocab_size": MM_VOCAB});
+    for (k, v) in text_over.as_object().into_iter().flatten() {
+        over[k] = v.clone();
+    }
+    let mut text = config(over);
+    let o = text.as_object_mut().unwrap();
+    for k in ["architectures", "bos_token_id", "eos_token_id", "pad_token_id"] {
+        o.remove(k);
+    }
+    json!({
+        "architectures": ["Gemma3ForConditionalGeneration"],
+        "model_type": "gemma3", "text_config": text, "vision_config": vision_config(),
+        "mm_tokens_per_image": IMAGE_TOKENS, "boi_token_index": BOI, "eoi_token_index": EOI,
+        "image_token_index": IMAGE_TOKEN, "bos_token_id": 2, "eos_token_id": [1, 106], "pad_token_id": 0,
+        "torch_dtype": "bfloat16",
+    })
+}
+
+/// The tensor names of a multimodal checkpoint: transformers before 4.52 and Google's release
+/// (`language_model.model.*`, `vision_tower.vision_model.*`, `multi_modal_projector.*`), or
+/// after (`model.language_model.*`, `model.vision_tower.vision_model.*`,
+/// `model.multi_modal_projector.*`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    Google,
+    Hf,
+}
+
+/// The tower's and projector's tensors of the multimodal `config` under `tower` and `proj`.
+fn vision_tensors(c: &Value, tower: &str, proj: &str) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+    let v = &c["vision_config"];
+    let n = |k: &str| v[k].as_u64().unwrap() as usize;
+    let (h, inter, p, side) = (
+        n("hidden_size"),
+        n("intermediate_size"),
+        n("patch_size"),
+        n("image_size") / n("patch_size"),
+    );
+    let text = c["text_config"]["hidden_size"].as_u64().unwrap() as usize;
+    let mut s = 0x51e1u64;
+    let mut out = Vec::new();
+    let bf = |x: f32| half::bf16::from_f32(x).to_f32();
+    // (`base` + `scale` noise: norm gains near 1.)
+    let mut add = |name: String, shape: &[usize], base: f32, scale: f32| {
+        let len: usize = shape.iter().product();
+        out.push((name, shape.to_vec(), (0..len).map(|_| bf(base + scale * lcg(&mut s))).collect()));
+    };
+    let e = format!("{tower}embeddings.");
+    add(
+        format!("{e}patch_embedding.weight"),
+        &[h, 3, p, p],
+        0.0,
+        2.0 / ((3 * p * p) as f32).sqrt(),
+    );
+    add(format!("{e}patch_embedding.bias"), &[h], 0.0, 0.2);
+    add(format!("{e}position_embedding.weight"), &[side * side, h], 0.0, 0.5);
+    let si = 2.0 / (h as f32).sqrt();
+    for l in 0..n("num_hidden_layers") {
+        let b = format!("{tower}encoder.layers.{l}.");
+        for nm in ["layer_norm1", "layer_norm2"] {
+            add(format!("{b}{nm}.weight"), &[h], 1.0, 0.4);
+            add(format!("{b}{nm}.bias"), &[h], 0.0, 0.2);
+        }
+        for nm in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            add(format!("{b}self_attn.{nm}.weight"), &[h, h], 0.0, si);
+            add(format!("{b}self_attn.{nm}.bias"), &[h], 0.0, 0.2);
+        }
+        add(format!("{b}mlp.fc1.weight"), &[inter, h], 0.0, si);
+        add(format!("{b}mlp.fc1.bias"), &[inter], 0.0, 0.2);
+        add(format!("{b}mlp.fc2.weight"), &[h, inter], 0.0, 2.0 / (inter as f32).sqrt());
+        add(format!("{b}mlp.fc2.bias"), &[h], 0.0, 0.2);
+    }
+    add(format!("{tower}post_layernorm.weight"), &[h], 1.0, 0.4);
+    add(format!("{tower}post_layernorm.bias"), &[h], 0.0, 0.2);
+    // (`x @ W`: `[vision, text]`.)
+    add(format!("{proj}mm_input_projection_weight"), &[h, text], 0.0, si);
+    add(format!("{proj}mm_soft_emb_norm.weight"), &[h], 0.0, 0.6);
+    out
 }
 
 fn lcg(s: &mut u64) -> f32 {
@@ -91,11 +203,48 @@ fn tensors(c: &Value) -> Vec<(String, Vec<usize>, Vec<f32>)> {
 /// Writes the checkpoint of `config` ([`config`]) into `dir`: `config.json` and a bf16
 /// `model.safetensors`.
 pub fn write(dir: &Path, config: &Value) -> Result<()> {
+    write_tensors(dir, config, tensors(config))
+}
+
+/// Writes the multimodal checkpoint of `config` ([`config_mm`]) into `dir` with the tensor
+/// names of `layout`, and the tokenizer of the GGUF file ([`write_gguf`]: its vocabulary as
+/// transformers converts it) as `tokenizer.json`, for the engine.
+pub fn write_mm(dir: &Path, config: &Value, layout: Layout) -> Result<()> {
+    let (text, tower, proj) = match layout {
+        Layout::Google => ("language_model.model.", "vision_tower.vision_model.", "multi_modal_projector."),
+        Layout::Hf => (
+            "model.language_model.",
+            "model.vision_tower.vision_model.",
+            "model.multi_modal_projector.",
+        ),
+    };
+    let mut t: Vec<_> = tensors(&config["text_config"])
+        .into_iter()
+        .map(|(n, s, v)| (format!("{text}{}", n.strip_prefix("model.").unwrap_or(&n)), s, v))
+        .collect();
+    t.extend(vision_tensors(config, tower, proj));
+    write_tensors(dir, config, t)?;
+    let side = dir.join("gguf-tokenizer");
+    std::fs::create_dir_all(&side)?;
+    let g = side.join("tok.gguf");
+    write_gguf(dir, &g, &|_, _| None)?;
+    let mut tok = crate::gguf::header(&g)?.tokenizer_json()?;
+    std::fs::remove_dir_all(&side)?;
+    // (The release's added `<image_soft_token>`, after the pieces.)
+    tok["added_tokens"].as_array_mut().context("tokenizer: added tokens")?.push(json!({
+        "id": IMAGE_TOKEN, "content": crate::gemma3_vision::IMAGE_TOKEN, "single_word": false,
+        "lstrip": false, "rstrip": false, "normalized": false, "special": true,
+    }));
+    std::fs::write(dir.join("tokenizer.json"), tok.to_string())?;
+    Ok(())
+}
+
+fn write_tensors(dir: &Path, config: &Value, tensors: Vec<(String, Vec<usize>, Vec<f32>)>) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("config.json"), config.to_string())?;
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
-    for (name, shape, vals) in tensors(config) {
+    for (name, shape, vals) in tensors {
         let start = data.len();
         data.extend(vals.iter().flat_map(|&x| half::bf16::from_f32(x).to_le_bytes()));
         header.insert(name, json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, data.len()]}));
@@ -122,7 +271,12 @@ fn vocab(n: usize) -> (Vec<String>, Vec<f32>, Vec<i32>) {
     t.push(("[multimodal]".into(), -1000.0, 4));
     while t.len() < 105 {
         let i = t.len();
-        t.push((format!("<unused{i}>"), -1000.0, 3));
+        let name = match i as u32 {
+            BOI => "<start_of_image>".to_string(),
+            EOI => "<end_of_image>".to_string(),
+            _ => format!("<unused{i}>"),
+        };
+        t.push((name, -1000.0, 3));
     }
     t.push(("<start_of_turn>".into(), -1000.0, 3));
     t.push(("<end_of_turn>".into(), -1000.0, 3));
@@ -175,7 +329,11 @@ pub const CHAT_TEMPLATE: &str = "{{ bos_token }}\n{%- if messages[0]['role'] == 
 /// always F32).
 pub fn write_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>) -> Result<()> {
     use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
-    let c: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let mut c: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    // (A multimodal checkpoint: its text model, as the converter reads it.)
+    if c.get("text_config").is_some() {
+        c = c["text_config"].clone();
+    }
     let n = |k: &str| c[k].as_u64().with_context(|| format!("config: {k}")).map(|v| v as usize);
     let (h, v, nl, inter, hd) = (
         n("hidden_size")?,
@@ -186,10 +344,22 @@ pub fn write_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Opti
     );
     let (nh, nkv) = (n("num_attention_heads")?, n("num_key_value_heads")?);
     let files = crate::safetensors::ModelFiles::open(dir, true)?;
-    let get = |name: &str| files.f32(name).with_context(|| name.to_string());
+    let prefix = ["model.", "language_model.model.", "model.language_model."]
+        .into_iter()
+        .find(|p| files.has(&format!("{p}embed_tokens.weight")))
+        .context("no text model")?;
+    let get = |name: &str| {
+        let name = format!("{prefix}{}", name.strip_prefix("model.").unwrap_or(name));
+        files.f32(&name).with_context(|| name.clone())
+    };
     let plus1 = |name: &str| -> Result<Vec<f32>> { Ok(get(name)?.into_iter().map(|w| w + 1.0).collect()) };
+    // (The embedding cut to the tokenizer's pieces, as the converter does: [`MM_VOCAB`] rows
+    // of the multimodal model to [`VOCAB`].)
+    let v = v.min(VOCAB);
+    let mut embed = get("model.embed_tokens.weight")?;
+    embed.truncate(v * h);
     let mut t: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
-        ("token_embd.weight".into(), vec![v, h], get("model.embed_tokens.weight")?),
+        ("token_embd.weight".into(), vec![v, h], embed),
         ("output_norm.weight".into(), vec![h], plus1("model.norm.weight")?),
     ];
     for l in 0..nl {
@@ -267,6 +437,121 @@ pub fn write_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Opti
     std::fs::write(path, gguf_bytes_as(&meta, &t, &kind)).with_context(|| path.display().to_string())
 }
 
+/// Writes the tower of the multimodal checkpoint in `dir` ([`write_mm`]) as llama.cpp's
+/// converter writes Gemma 3's `mmproj` file (`Gemma3VisionModel`): its tensor names, the patch
+/// and position embeddings in float32 and the projection in float16 (its
+/// `tensor_force_quant`), the rest BF16 as stored, the soft-token norm with its `1 +` added,
+/// the `clip.vision.*` keys (the pooling factor only when it is not 4).
+pub fn write_mmproj(dir: &Path, path: &Path) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
+    use crate::ggml::GgmlType;
+    let c: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let v = &c["vision_config"];
+    let n = |k: &str| v[k].as_u64().with_context(|| format!("vision_config: {k}")).map(|x| x as usize);
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let (tower, proj) = if files.has("model.vision_tower.vision_model.post_layernorm.weight") {
+        ("model.vision_tower.vision_model.", "model.multi_modal_projector.")
+    } else {
+        ("vision_tower.vision_model.", "multi_modal_projector.")
+    };
+    let mut t: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    for name in files.names() {
+        let (gguf, plus1) = if let Some(r) = name.strip_prefix(tower) {
+            let ours = (0..n("num_hidden_layers")?)
+                .flat_map(|l| {
+                    [
+                        "layer_norm1",
+                        "layer_norm2",
+                        "mlp.fc1",
+                        "mlp.fc2",
+                        "self_attn.q_proj",
+                        "self_attn.k_proj",
+                        "self_attn.v_proj",
+                        "self_attn.out_proj",
+                    ]
+                    .into_iter()
+                    .map(move |m| (l, m))
+                })
+                .chain(std::iter::once((usize::MAX, "")))
+                .find_map(|(l, m)| {
+                    let base = format!("encoder.layers.{l}.{m}.");
+                    let gg = match m {
+                        "layer_norm1" => "ln1",
+                        "layer_norm2" => "ln2",
+                        "mlp.fc1" => "ffn_up",
+                        "mlp.fc2" => "ffn_down",
+                        "self_attn.q_proj" => "attn_q",
+                        "self_attn.k_proj" => "attn_k",
+                        "self_attn.v_proj" => "attn_v",
+                        _ => "attn_out",
+                    };
+                    r.strip_prefix(&base).map(|sfx| format!("v.blk.{l}.{gg}.{sfx}"))
+                });
+            let top = match r {
+                "embeddings.patch_embedding.weight" => Some("v.patch_embd.weight".to_string()),
+                "embeddings.patch_embedding.bias" => Some("v.patch_embd.bias".into()),
+                "embeddings.position_embedding.weight" => Some("v.position_embd.weight".into()),
+                "post_layernorm.weight" => Some("v.post_ln.weight".into()),
+                "post_layernorm.bias" => Some("v.post_ln.bias".into()),
+                _ => ours,
+            };
+            (top.with_context(|| format!("tower tensor {name}"))?, false)
+        } else if let Some(r) = name.strip_prefix(proj) {
+            match r {
+                "mm_input_projection_weight" => ("mm.input_projection.weight".to_string(), false),
+                "mm_soft_emb_norm.weight" => ("mm.soft_emb_norm.weight".to_string(), true),
+                _ => anyhow::bail!("projector tensor {name}"),
+            }
+        } else {
+            continue;
+        };
+        let mut vals = files.f32(name)?;
+        if plus1 {
+            vals.iter_mut().for_each(|w| *w += 1.0);
+        }
+        t.push((gguf, files.info(name).unwrap().shape.clone(), vals));
+    }
+    t.sort_by(|a, b| a.0.cmp(&b.0));
+    let image_size = n("image_size")?;
+    let patch = n("patch_size")?;
+    let per_side = (c["mm_tokens_per_image"].as_u64().context("mm_tokens_per_image")? as usize).isqrt();
+    let mut meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("clip")),
+        ("general.type", Meta::Str("clip-vision")),
+        ("clip.projector_type", Meta::Str(crate::gemma3_vision::PROJECTOR)),
+        ("clip.has_vision_encoder", Meta::Bool(true)),
+        ("clip.vision.image_size", Meta::U32(image_size as u32)),
+        ("clip.vision.patch_size", Meta::U32(patch as u32)),
+        ("clip.vision.embedding_length", Meta::U32(n("hidden_size")? as u32)),
+        ("clip.vision.feed_forward_length", Meta::U32(n("intermediate_size")? as u32)),
+        (
+            "clip.vision.projection_dim",
+            Meta::U32(c["text_config"]["hidden_size"].as_u64().unwrap_or(0) as u32),
+        ),
+        ("clip.vision.block_count", Meta::U32(n("num_hidden_layers")? as u32)),
+        ("clip.vision.attention.head_count", Meta::U32(n("num_attention_heads")? as u32)),
+        (
+            "clip.vision.attention.layer_norm_epsilon",
+            Meta::F32(v["layer_norm_eps"].as_f64().unwrap_or(1e-6) as f32),
+        ),
+        ("clip.vision.image_mean", Meta::F32s(vec![0.5; 3])),
+        ("clip.vision.image_std", Meta::F32s(vec![0.5; 3])),
+        ("clip.use_gelu", Meta::Bool(true)),
+    ];
+    // (The pooling, only when not 4: the release's 64 patches a side into 16.)
+    let factor = image_size / patch / per_side.max(1);
+    if factor != 4 {
+        meta.push(("clip.vision.projector.scale_factor", Meta::U32(factor as u32)));
+    }
+    let kind = |name: &str, shape: &[usize]| match name {
+        "v.patch_embd.weight" | "v.position_embd.weight" => None,
+        "mm.input_projection.weight" => Some(GgmlType::F16),
+        _ if shape.len() >= 2 => Some(GgmlType::BF16),
+        _ => None,
+    };
+    std::fs::write(path, gguf_bytes_as(&meta, &t, &kind)).with_context(|| path.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +612,132 @@ mod tests {
         let worst = want.iter().zip(&got).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         assert!(worst < 0.05 * top, "Q8_0 GGUF: {worst} of {top}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The 45 x 30 picture of the reference run (a PNG of these pixels).
+    fn picture() -> Vec<u8> {
+        (0..30usize)
+            .flat_map(|y| {
+                (0..45usize).flat_map(move |x| [((x * 7 + y * 3) % 256) as u8, ((x * y) % 256) as u8, ((x + 10 * y) % 256) as u8])
+            })
+            .collect()
+    }
+
+    /// The reference run's prompt: a few tokens, the image as the processor expands it (a blank
+    /// line, `<start_of_image>`, the placeholders, `<end_of_image>`, a blank line), a few more.
+    fn image_prompt(image: u32) -> Vec<u32> {
+        let mut ids = vec![2, 105, 300, 301, 107, 108, BOI];
+        ids.extend([image; IMAGE_TOKENS]);
+        ids.extend([EOI, 108, 310, 320, 330, 340, 350, 106, 107, 105, 360]);
+        ids
+    }
+
+    /// The soft tokens of [`picture`] and the logits `[t, vocab]` of [`image_prompt`] with them
+    /// (`edit`: changes them, to see what depends on them), the tower from `tower`; the logits
+    /// of the first [`VOCAB`] ids.
+    fn image_logits(model: &Path, tower: &Path, edit: &dyn Fn(&mut [f32])) -> (Vec<f32>, Vec<f32>) {
+        use crate::gemma3_vision::{Gemma3Vision, Gemma3VisionConfig, open_mmproj};
+        let files = ModelFiles::open(model, true).unwrap();
+        let cfg = crate::config::TextConfig::load(model).unwrap();
+        let (h, vocab) = (cfg.hidden_size, cfg.vocab_size);
+        let m = Model::load(cfg, &files, Quant::Bf16).unwrap();
+        let (vc, side) = match tower.extension().is_some_and(|e| e == "gguf") {
+            true => (
+                Gemma3VisionConfig::from_mmproj(tower, model).unwrap(),
+                Some(open_mmproj(tower).unwrap()),
+            ),
+            false => (Gemma3VisionConfig::load(tower).unwrap().unwrap(), None),
+        };
+        let gguf = model.extension().is_some_and(|e| e == "gguf");
+        assert_eq!(vc.image_token_id, if gguf { GGUF_IMAGE_TOKEN } else { IMAGE_TOKEN });
+        let v = Gemma3Vision::load(vc, side.as_ref().unwrap_or(&files), h).unwrap();
+        let mut soft = v.encode(&v.preprocess(&picture(), 45, 30).unwrap());
+        edit(&mut soft);
+        let ids = image_prompt(v.cfg.image_token_id);
+        let mm: Vec<(usize, &[f32])> = (0..IMAGE_TOKENS).map(|k| (7 + k, &soft[k * h..(k + 1) * h])).collect();
+        let hs = m.forward_hidden_mm(&mut m.new_session(), &ids, &mm);
+        let logits = m.logits(&hs, ids.len());
+        let logits = logits.chunks(vocab).flat_map(|r| r[..VOCAB].to_vec()).collect();
+        (soft, logits)
+    }
+
+    /// transformers' `Gemma3ForConditionalGeneration` in float32 on the tiny checkpoint and
+    /// the picture (`tools/ref_gemma3_vision.py`, transformers 5.27.1, Pillow 13): its soft
+    /// tokens and logits, from either checkpoint layout and from the GGUF file with the
+    /// `mmproj` file (its projection in float16). The logits of the image's tokens are those of
+    /// the image blocks' bidirectional attention: the plain causal mask gives others (the
+    /// image's first token's, 0.68 away).
+    #[test]
+    fn matches_transformers_with_an_image() {
+        let base = crate::testdir::path("gemma3-tiny-vision-ref");
+        let (google, hf, gdir) = (base.join("google"), base.join("hf"), base.join("gguf"));
+        write_mm(&google, &config_mm(json!({})), Layout::Google).unwrap();
+        write_mm(&hf, &config_mm(json!({})), Layout::Hf).unwrap();
+        std::fs::create_dir_all(&gdir).unwrap();
+        let (gguf, mmproj) = (gdir.join("tiny-BF16.gguf"), gdir.join("mmproj-tiny.gguf"));
+        write_gguf(&google, &gguf, &|_, _| None).unwrap();
+        write_mmproj(&google, &mmproj).unwrap();
+        // (Positions: `<start_of_image>`, the first and last soft tokens, `<end_of_image>`, the
+        // blank line after it, the last token; vocabulary ids 0, 105, 300, 1310, 1499.)
+        let want: [(usize, [f32; 5]); 6] = [
+            (6, [0.056355, -0.77766, 0.928896, -0.292966, -0.293272]),
+            (7, [0.267535, -0.201485, 0.09192, 0.225618, 0.290547]),
+            (22, [-0.023468, 0.066822, 0.093871, 0.04573, 0.716058]),
+            (23, [-0.414966, 0.18421, -0.035338, 0.588787, 0.636868]),
+            (24, [-0.433745, 0.588969, 0.580728, 1.12366, 0.412198]),
+            (33, [-0.06848, -0.266029, 0.66183, 1.647161, 0.592615]),
+        ];
+        let causal_7 = [-0.280363, -0.310792, 0.098258, 0.904096, -0.332944];
+        let soft_head = [-0.215226, -1.099763, 1.08466, -0.390108];
+        let soft_tail = [0.17061, 0.845665, -0.890927, 0.197569];
+        for (model, tower) in [(&google, &google), (&hf, &hf), (&gguf, &mmproj)] {
+            let (soft, logits) = image_logits(model, tower, &|_| {});
+            let close = |a: &[f32], b: &[f32], tol: f32| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol);
+            assert!(
+                close(&soft[..4], &soft_head, 2e-6),
+                "{}: soft tokens {:?}",
+                model.display(),
+                &soft[..4]
+            );
+            assert!(close(&soft[soft.len() - 4..], &soft_tail, 2e-6), "{}: soft tokens", model.display());
+            for (p, w) in &want {
+                let got: Vec<f32> = [0, 105, 300, 1310, 1499].iter().map(|&i| logits[p * VOCAB + i]).collect();
+                assert!(close(&got, w, 1e-5), "{}: position {p}: {got:?} for {w:?}", model.display());
+            }
+            let first: Vec<f32> = [0, 105, 300, 1310, 1499].iter().map(|&i| logits[7 * VOCAB + i]).collect();
+            assert!(!close(&first, &causal_7, 0.1), "the causal mask's logits");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// An image's soft tokens see the whole image on the global layers and on the sliding ones
+    /// (Gemma 3's mask, unlike Gemma 4's sliding-only one): changing the last soft token changes
+    /// what the first one gives, and nothing before the image.
+    #[test]
+    fn image_tokens_see_each_other_on_every_layer() {
+        for kind in ["full_attention", "sliding_attention"] {
+            let dir = crate::testdir::path(&format!("gemma3-tiny-vision-mask-{kind}"));
+            write_mm(
+                &dir,
+                &config_mm(json!({"num_hidden_layers": 2, "layer_types": [kind, kind]})),
+                Layout::Google,
+            )
+            .unwrap();
+            let (_, a) = image_logits(&dir, &dir, &|_| {});
+            let (_, b) = image_logits(&dir, &dir, &|s| {
+                let n = s.len();
+                s[n - HIDDEN..].iter_mut().for_each(|v| *v = -*v);
+            });
+            let row = |l: &[f32], p: usize| l[p * VOCAB..(p + 1) * VOCAB].to_vec();
+            let moved = |p: usize| row(&a, p).iter().zip(row(&b, p)).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(moved(6) == 0.0, "{kind}: a token before the image moved by {}", moved(6));
+            assert!(
+                moved(7) > 1e-3,
+                "{kind}: the first soft token does not see the last one ({})",
+                moved(7)
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The vocabulary as transformers converts the SentencePiece model: user-defined tokens

@@ -283,7 +283,7 @@ impl TextLm for Model<'_> {
         Model::logits(self, hidden, t)
     }
     fn mm_runs_whole(&self) -> bool {
-        self.cfg.vision_bidirectional()
+        self.cfg.image_blocks().is_some()
     }
     fn forward(&self, sess: &mut Session, tokens: &[u32]) -> Vec<f32> {
         Model::forward(self, sess, tokens)

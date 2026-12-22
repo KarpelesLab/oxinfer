@@ -587,6 +587,21 @@ impl TextConfig {
         matches!(&self.use_bidirectional_attention, Some(serde_json::Value::String(s)) if s == "vision")
     }
 
+    /// Whether an image's soft tokens attend to each other both ways, and then on which layers:
+    /// Some(false) on the sliding layers only (Gemma 4's `vision_bidirectional`), Some(true) on
+    /// every layer (Gemma 3's `token_type_ids` mask: transformers' `create_masks_for_vision_model`
+    /// ORs the image blocks into the global layers' causal mask and into the sliding ones' before
+    /// their window), None for neither.
+    pub fn image_blocks(&self) -> Option<bool> {
+        if self.vision_bidirectional() {
+            Some(false)
+        } else if self.gemma3 && !self.bidirectional() {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     /// Gemma 4 MoE layers (26B-A4B): a router and routed experts beside the dense MLP.
     pub fn moe(&self) -> Option<(usize, usize, usize)> {
         if !self.enable_moe_block {

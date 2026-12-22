@@ -659,8 +659,29 @@ impl ChatFormat for GemmaChatLarge {
 }
 
 /// Gemma 3: `<start_of_turn>` turns, no system role (the system prompt opens the first user
-/// turn), no thinking and no tool tokens.
+/// turn), no thinking and no tool tokens. An image (as [`crate::mm`] writes it,
+/// `<start_of_image>`, the soft tokens' placeholders, `<end_of_image>`) gets a blank line on
+/// each side after the message is trimmed, as the release's processor expands the template's
+/// `<start_of_image>` (`full_image_sequence`).
 pub struct Gemma3Chat;
+
+impl Gemma3Chat {
+    /// A user message trimmed as the template does (each text part of it: the text after an
+    /// image too), the blank lines around its images added.
+    fn content(content: &str) -> String {
+        use crate::gemma3_vision::{IMAGE_END, IMAGE_START};
+        let mut out = String::with_capacity(content.len() + 8);
+        for (i, part) in content.trim().split(IMAGE_END).enumerate() {
+            if i > 0 {
+                out.push_str(IMAGE_END);
+                out.push_str("\n\n");
+            }
+            out.push_str(if i > 0 { part.trim_start() } else { part });
+        }
+        out.replace(IMAGE_START, &format!("\n\n{IMAGE_START}"))
+    }
+}
+
 impl ChatFormat for Gemma3Chat {
     fn conversation_start(&self, _system: Option<&str>, _think: bool) -> String {
         "<bos>".into()
@@ -672,13 +693,16 @@ impl ChatFormat for Gemma3Chat {
         "<bos>"
     }
     fn user_turn(&self, content: &str, _think: bool) -> String {
-        format!("<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n", content.trim())
+        format!(
+            "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
+            Self::content(content)
+        )
     }
     fn first_turn(&self, system: Option<&str>, _think: bool, _tools: &[ToolSpec], content: &str) -> String {
         let prefix = system.map(|s| format!("{s}\n\n")).unwrap_or_default();
         format!(
             "<bos><start_of_turn>user\n{prefix}{}<end_of_turn>\n<start_of_turn>model\n",
-            content.trim()
+            Self::content(content)
         )
     }
     fn end_of_model_turn(&self) -> String {
