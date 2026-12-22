@@ -2208,6 +2208,13 @@ fn media_configs_with_bad_sizes_are_errors() {
         ),
         ("nemotron-image-vit", "config.json", "/layers", json!(1u64 << 20)),
         ("nemotron-image-vit", "config.json", "/clamp_range/0", json!(3)),
+        // (A vision tower's blocks sized by the config before its weights were read.)
+        (
+            "qwen-image-edit",
+            "text_encoder/config.json",
+            "/vision_config/depth",
+            json!(1u64 << 20),
+        ),
         ("moss-transformer", "config.json", "/freq_dim", json!(3)),
         ("moss-transformer", "config.json", "/num_heads", json!(0)),
         ("moss-transformer", "config.json", "/text_dim", json!(3)),
@@ -3819,6 +3826,12 @@ fn tensor_shapes_that_crashed_are_errors() {
             "one row short",
         ),
         (
+            "longcat-avatar",
+            "LongCat-Video/vae/diffusion_pytorch_model.safetensors",
+            "quant_conv.weight",
+            "flattened",
+        ),
+        (
             "sd-unet",
             "diffusion_pytorch_model.safetensors",
             "down_blocks.0.resnets.0.conv1.weight",
@@ -4694,8 +4707,9 @@ fn seeds() -> Vec<Seed> {
                 .unwrap();
             add(Kind::Model(i), format!("model/{name}"), std::fs::read(file).unwrap());
         }
-        // (The families whose folders are small: the video ones take seconds a run.)
-        let skip = ["ltx", "h3-video", "longcat-avatar"];
+        // (The families whose folders are small: the video ones take seconds a run, as do
+        // Qwen-Image-Edit's VAE at its fixed 1024 x 1024 area and LFM3-Omni's 75 MB codec.)
+        let skip = ["ltx", "h3-video", "longcat-avatar", "qwen-image-edit", "lfm3-omni-codec"];
         let media: Vec<_> = media_dirs().into_iter().filter(|m| !skip.contains(&m.0)).collect();
         MEDIA.with_borrow_mut(|m| {
             *m = media
