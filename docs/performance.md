@@ -6416,10 +6416,53 @@ before ahead by 2-3% in calm periods (load 14-16, seven rounds: 25.8 / 25.6 / 25
 24.4), so it is not the IQ2_S / IQ2_XS rows. Not the cause (switches in the after build, same
 rounds): the old scalar sums in place of `Folds` (24.6 / 24.4 / 24.2), prefetching 8 rows ahead
 instead of 4 (24.8 / 24.8 / 24.1).
-Left open: bisecting the round's commits (`6d4ee517`, `ac8df297`, `b7845c7c`) under the same calm
-conditions; the machine stayed at load 110-150 for the rest of this round. In a memory-bound
+Left open (found in the fifth round below: `bd08756e`'s `Folds` in the IQ3 rows): bisecting the
+round's commits (`6d4ee517`, `ac8df297`, `b7845c7c`) under the same calm conditions; the machine stayed at load 110-150 for the rest of this round. In a memory-bound
 pass a 2-3% gap points at the order or timing of the weight loads (`ac8df297` reads both rows'
 IQ3 blocks before their products) rather than at instruction counts, which all went down.
+
+#### x86-64 CPU: the UD-IQ3_XXS decode loss of the third round found (December 22, fifth round)
+
+The Threadripper 9970X of the sections above, `--profile ci` builds of each commit, `parity_bench
+MODEL pp= tg=64 reps=5 threads=8 device=cpu lookup=0 draft=none` under `taskset -c 16-23`
+(`-c 16-17` and `threads=2` for the 2-thread rows), unsloth's Qwen3-4B-Instruct-2507 UD-IQ3_XXS
+(its LM head is the tied Q5_K embedding, whose kernel the round did not change). Builds
+alternated run by run, a round only started at load below 10 (others' jobs; ours adds about 8);
+the figures are the median over rounds of each run's median of 5.
+
+**Bisect** (six rounds, tok/s): `eb882981` (before the round) 26.0; `bd08756e` (`Folds`) 25.3;
+`6d4ee517` 25.4; `ac8df297` (IQ3's two rows unpacked first) 25.2; `b7845c7c` 24.6; `e71fa9e1`
+24.6; `196799e2` 25.1. The step is `bd08756e`, the eight-super-block sums, not `ac8df297`.
+`Folds` in `rows_iq3` only: the third round's check ("the old scalar sums in place of `Folds`")
+had been made in the noisier rounds at load 14-16. Measured on the round's kernels (`65d9d772`):
+
+| `rows_iq3` sums | 8 threads, tok/s | 1 thread `kernel_bench` IQ3_XXS t1, 4096 x 4096 |
+|---|---|---|
+| scalar (before the round, all its other changes kept) | 25.1 (25.8-26.2 in the calm rounds) | |
+| a `Folds` per row, 8 super-blocks (the round) | 24.4-25.2 | 6.78 |
+| a `Folds` per row, 4 super-blocks | the same (three rounds) | |
+| both rows in one transposition, 4 super-blocks | 25.6 (two sets) | 7.70 |
+| both rows, 8 super-blocks in two transpositions (kept) | 25.6-25.8 | 6.89 |
+
+Speed in the kernel alone does not predict the 8-thread decode: the build before the round took
+13.5 ns at t1 and decoded faster than the round's 6.8. Kept: `PairFolds`, both rows' products of
+up to 8 super-blocks, summed four super-blocks of both rows per `add_groups_by_column` (a row of
+10 super-blocks, the gate / up shape, takes 3 transpositions per row pair instead of 4); every
+chain adds in the same order, so the bits are the same (`wide_iq3_rows_match_portable_bit_for_bit`;
+`qwen_greedy_dump` logits in one pass and in chunks of 2, 3, 5 and 8, 24 greedy tokens, identical).
+The other formats keep `Folds`.
+
+| tok/s | before the round | the round (`65d9d772`) | this |
+|---|---|---|---|
+| 8 threads, seven rounds | 25.5 | 24.4 | 25.6 |
+| 8 threads, another seven rounds | 25.2 | 24.9 | 25.8 |
+| 2 threads, five rounds | | 11.4 | 13.4 |
+
+`kernel_bench`, one thread, ns per 256 weights, the round -> this, three rounds: 4096 x 4096
+IQ3_XXS t1 6.78 -> 6.89, t2 5.40 -> 5.05, t3 5.21 -> 5.07, t4 and t8 level (4.0, 2.6); IQ3_S t1
+8.54 -> 9.03, t2 6.34 -> 6.20, t3 6.02 -> 5.61; IQ3_XXS 9728 x 2560 t1 7.44 -> 7.30, 2560 x 9728
+6.94 -> 7.10. The 2-thread decode gains far more (18%) than these shapes show in a loop of one
+matrix; not explained further.
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 

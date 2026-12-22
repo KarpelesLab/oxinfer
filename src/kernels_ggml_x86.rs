@@ -1889,9 +1889,10 @@ impl Folds {
 /// as [`Folds`]: each chain's additions in the same order.
 ///
 /// IQ3 rows take this rather than a [`Folds`] per row: one transposition for both rows (a row
-/// of 10 super-blocks: 3 per row pair instead of 4), and plain decoding of UD-IQ3_XXS at 8
-/// threads on a Threadripper 9970X 3% faster, where the [`Folds`] per row had made it 3% slower
-/// than the scalar sums (December 22, fifth round in docs/performance.md).
+/// of 10 super-blocks: 3 per row pair instead of 4); plain decoding of UD-IQ3_XXS on a
+/// Threadripper 9970X 5% faster at 8 threads and 18% at 2, where a [`Folds`] per row had made the
+/// 8-thread decode 3% slower than the scalar sums (December 22, fifth round in
+/// docs/performance.md).
 #[derive(Clone, Copy)]
 struct PairFolds {
     /// Super-block `j`'s products of row `k` at `2 j + k`.
