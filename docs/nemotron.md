@@ -89,6 +89,14 @@ declines it as before. A process that asks for a precise prompt (`--prefill-gemm
 grouped GEMMs are half precision, one plane's rounding. Figures on a DGX Spark:
 [Nemotron-Labs Cascade 3](#speed-and-memory).
 
+A model too large for a discrete card (since December 22) is split between host and device:
+its first blocks on the CPU, the others and the head on the card, each block's Mamba-2 states
+and keys and values on the side that runs it (`NemotronModel::device_layers`; before, every
+pass was the host's). NVIDIA-Nemotron-3.5-Lightning-30B-A3B Q4_0 (18.9 GB) on a 16 GB RTX 5080,
+blocks 15..52 on the card: pp512 about 400 tok/s, pp2048 460 to 510, tg64 48 to 54, where the
+host alone gives 150 to 320, 160 to 230 and 18 (figures and conditions in
+[performance](performance.md#models-larger-than-the-card-long-prompts-nemotron-h-december-22)).
+
 ### On Metal
 
 One-token steps run as a whole on Metal (the decode plan of
