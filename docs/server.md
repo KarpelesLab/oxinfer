@@ -790,9 +790,11 @@ requantized, 57.6 -> 50.7 ms in Q3_K; Gemma 4 26B-A4B Q4_0 decodes at 72.5 tok/s
 [performance](performance.md#routed-experts-in-q2_k-q3_k-iq4_nl-and-q4_0-december-17)).
 Not measured on a discrete card.
 
-Not run: Qwen3 MoE (a GGUF of Qwen3-30B-A3B does not load: `GGUF
-architecture "qwen3moe" is not supported`, and its safetensors were not fetched); a dense
-Gemma 4 (E4B was not fetched in time); GLM-5.3-Flash (its Q4_K file is 181 GB, more than the
+Qwen3 MoE has loaded since December 22 (Qwen3-30B-A3B Q4_K_M, an RTX PRO 6000, not this
+machine: `rows_bench`, its steps as rows, every row its one-token step's bits, 308 / 466 /
+709 / 1003 tok/s at 1 / 2 / 4 / 8; four requests through a test server, each reply the
+request's alone; see [Qwen3 MoE](qwen.md#qwen3-moe-qwen3-30b-a3b-qwen3-235b-a22b-qwen3-coder-30b-a3b)).
+Not run: a dense Gemma 4 (E4B was not fetched in time); GLM-5.3-Flash (its Q4_K file is 181 GB, more than the
 machine's 121 GB); more than 8 requests. A discrete card: the next section, with the models
 that fit 16 GB.
 

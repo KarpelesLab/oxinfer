@@ -31,6 +31,58 @@ otherwise the generation prompt closes the think block.
 
 Text, images, video and audio are supported (E2B/E4B have both towers).
 
+## Qwen3 MoE (Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder-30B-A3B)
+
+`qwen3_moe` checkpoints and llama.cpp's `qwen3moe` GGUF files: Qwen3-30B-A3B, Qwen3-235B-A22B,
+Qwen3-Coder-30B-A3B and their Instruct-2507 / Thinking-2507 releases. The attention is dense
+Qwen3's (GQA, per-head query / key RMSNorm, RoPE base 1e6, plain RMSNorm); every MLP is a
+mixture of SiLU experts (128 of 768 for the 30B models, 8 per token): a softmax over all the
+router's logits, the top k, their weights renormalized to sum to 1 (`norm_topk_prob`), no shared
+expert. A layer of `mlp_only_layers`, or off every `decoder_sparse_step`-th, has a dense MLP of
+`intermediate_size` (none in the releases). A config with `norm_topk_prob` false or missing
+(transformers' default, no release) is refused rather than run with renormalized weights.
+Experts load from one module each (the releases), transformers 5's fused 3D tensors or the
+GGUF's stacked `ffn_{gate,up,down}_exps`.
+
+Every backend runs it: the CPU, and whole decode steps, prompt passes, batched rows (the
+server's concurrent requests) and greedy chains on CUDA and Metal (the routing as Qwen3.5 MoE's
+without the shared expert; [platforms](platforms.md)); the chat format is Qwen3's
+(thinking with `--think` or `chat_template_kwargs.enable_thinking`, tool calls), the prompt cache
+and session snapshots as for dense Qwen3. No MTP layer or DSpark draft is published for it;
+prompt lookup works.
+
+Checked:
+
+- a tiny random checkpoint against transformers 5.27.1 in float32 on the CPU
+  (`tools/minimax_tiny.py OUT --arch qwen3moe`: 4 layers, layer 1 dense, 16 experts, 4 per
+  token; `qwen4exp_check OUT --cpu`): max logit difference 1.7e-6 over the 40-token prompt and
+  12 greedy steps (2.1e-6 with the prompt in passes of 7), the same top-1 at 13 of 13;
+- `oxinfer::qwen::tiny::write_qwen3_moe` and its `qwen3moe` GGUF (`write_qwen3_moe_gguf`): the
+  same config, the same greedy tokens, logits within rounding of the folder's
+  (`qwen3_moe_gguf_matches_folder`); on CUDA (RTX 5080) and Metal (M3 Ultra)
+  `tests/gpu_qwen3_moe.rs` (bf16 and Q4_K experts): the CPU's greedy tokens, batched rows and
+  chains the one-token steps' bits; `tests/metal_families.rs` on the M3 Ultra; the loader sweeps
+  (`sweep_model_configs`, `sweep_gguf_metadata`: 148 and 133 mutated loads, no panic);
+- Qwen3-30B-A3B Q4_K_M (Qwen's GGUF): the CPU, CUDA (RTX PRO 6000) and Metal (M3 Ultra) answer
+  "Write a haiku about autumn, then say what 17*23 is." with a haiku and 391 (the CPU and CUDA
+  the same text, Metal one word apart in the haiku). One token at a time against the same 256
+  tokens of text in passes on the exact f32 GEMM (`decode_kl --gpu`, the last token of each 8):
+  Metal's steps at KL 4.1e-4 mean (1.6e-3 at most), the same argmax at 31 of 32; CUDA's at
+  4.4e-3 (2.5e-2), 29 of 32, as far as the CPU's decode kernels (2.6e-3 to 5.2e-3, 29-30 of
+  32); llama.cpp 5780 (CPU, `tools/llama_pass_logits.cpp`, one token a pass) at 9.4e-3, 26 of
+  32. Batched rows equal one-token steps bit for bit on both GPUs (`ROWS_CHECK=1 rows_bench`, 2
+  to 8 rows: 0 of 560 tokens differ); a test server (`oxinfer serve`, RTX PRO 6000) gave a tool
+  call (`get_weather {"city":"Paris"}`), the answer after the tool's result (180 of 231 prompt
+  tokens from the session), a thinking reply, and four concurrent requests each its reply alone;
+  the prompt cache restored 835 of 836 tokens for the same reply (UD-IQ2_XXS, RTX 5080).
+
+Speed ([performance](performance.md#qwen3-30b-a3b-on-the-m3-ultra-december-22)): M3 Ultra
+pp512 2570, tg128 152 tok/s (llama.cpp 5780: 1523, 72); RTX PRO 6000 pp512 14650, tg128 308,
+8 rows 1003 tok/s in all; RTX 5080 (16 GB) UD-IQ2_XXS tg128 264, 8 rows 741; Q4_K_M does not
+fit 16 GB and decodes on the host (18.5 tok/s); Threadripper 9970X CPU tg128 25. Not run:
+Qwen3-235B-A22B and the Coder / 2507 files (the same architecture and tensor names), the
+safetensors releases on real weights (only the tiny checkpoints).
+
 ## Qwen3.5-4B and Qwen3.5-4B-Base
 
 `Qwen/Qwen3.5-4B` and `Qwen/Qwen3.5-4B-Base` are the same architecture and the same file layout:

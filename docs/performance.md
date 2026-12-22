@@ -652,7 +652,8 @@ the kernels that day: [inkling.md](inkling.md#where-a-pass-of-rows-spent-its-tim
 the rows that chose it: 178.7 -> 76.2 ms for a step of 8 rows on the release) and
 [qwen4.md](qwen4.md#a-batched-step-per-op-and-as-a-graph-december-16-later) (a decode plan's
 batched step is a CUDA graph and its Gated DeltaNet ops one launch: 60.1 -> 53.4 ms at 8
-rows, 27.0 -> 23.0 at 2). Not run: Qwen3 MoE, a dense Gemma 4, GLM.
+rows, 27.0 -> 23.0 at 2). Not run: a dense Gemma 4, GLM. Qwen3 MoE, which did not load then, is
+in [Qwen3 MoE](qwen.md#qwen3-moe-qwen3-30b-a3b-qwen3-235b-a22b-qwen3-coder-30b-a3b) (December 22).
 
 ### CUDA on a discrete card: 1, 2, 4 and 8 requests on an RTX 5080 (December 17)
 
@@ -2969,7 +2970,8 @@ need the half-row GEMMs, which existed only for the matrix units.
 
 Methodology. llama.cpp is the Homebrew build 5780 (`caf5681f`, July 2025), which loads neither
 Qwen3.5 (`qwen35`) nor Gemma 4 GGUFs, so those rows have no llama.cpp column; oxinfer does not
-load `qwen3moe` GGUFs (Qwen3-30B-A3B), so there is no MoE row with both. `llama-bench -p 512,2048
+load `qwen3moe` GGUFs (Qwen3-30B-A3B) then, so there is no MoE row with both (it has since
+December 22: [the M3 Ultra row](#qwen3-30b-a3b-on-the-m3-ultra-december-22) below). `llama-bench -p 512,2048
 -n 128 -r 3` and `parity_bench` (`draft=none lookup=0 mtp=0`, best of 3 after a warm-up pass of
 each size) on the same files, the engines alternated run by run, both under `nice -n 19` and
 **both under `caffeinate -d -i -u`**: with the display asleep (this machine runs headless) macOS
@@ -3120,6 +3122,38 @@ Round 2 (December 9, [qwen4.md](qwen4.md#metal)): the multi-token matvecs are ch
 (`metal::GpuClass`; the M3's figures from `decode_mvk_bench`, the M5 Max's choices unchanged), so a
 4-token verification pass takes 22 ms instead of 30: `--mtp` 83.6 -> 102-108 tok/s,
 `--mtp --mtp-fixed` 94.6 -> 124 (code prompt, UD-Q4_K_M), plain decoding 99.
+
+#### Qwen3-30B-A3B on the M3 Ultra (December 22)
+
+Qwen3 MoE (`qwen3moe`, [qwen.md](qwen.md#qwen3-moe-qwen3-30b-a3b-qwen3-235b-a22b-qwen3-coder-30b-a3b)),
+the day it first loaded: Qwen's Qwen3-30B-A3B Q4_K_M (18.6 GB) on the same Mac (a live cluster
+member, idle; load averages about 2), Homebrew llama.cpp 5780 (`caf5681f`) `llama-bench -p
+512,2048 -n 128 -r 3` and `parity_bench pp=512,2048 tg=128 reps=3 draft=none lookup=0 mtp=0`,
+both under `caffeinate -d -i -u`, alternated twice (both rounds' figures; oxinfer's are the
+medians of 3). tok/s:
+
+| | pp512 | pp2048 | tg128 |
+|---|---:|---:|---:|
+| llama.cpp (Metal) | 1522-1524 | 1444 | 71.7-72.2 |
+| oxinfer (Metal) | 2569-2570 | 2741-2745 | 151.3-152.1 |
+
+Batched rows (`rows_bench MODEL.gguf 32 1,2,3,4,5,6,7,8`, under `caffeinate -d -i -u`), tok/s
+in all: 140.5 / 170.6 / 198.1 / 216.1 / 220.8 / 250.0 / 257.0 / 265.5; `ROWS_CHECK=1` at 2 to
+8 rows: 0 of 560 tokens differ, largest logit difference 0. A step of 8 rows takes 30 ms
+against 7 for one: the rows' experts are mostly different ones (8 of 128 each), so the bytes
+read grow with the rows.
+
+The same file elsewhere (plain decoding, `parity_bench` as above, medians of 3, two runs):
+
+| machine | pp512 | pp2048 | tg128 | `rows_bench` 1 / 2 / 4 / 8 rows |
+|---|---:|---:|---:|---|
+| RTX PRO 6000 (shiro, its live server busy at times: GPU 37-89% before and after) | 14648-14670 | 18510-18574 | 307.6-309.6 | 308.1 / 466.2 / 708.7 / 1003.4 |
+| RTX 5080, 16 GB (Threadripper 9970X, load 29-88): Q4_K_M does not fit, the steps are the host's, the prompts' products the device's | 160 | 315 | 18.5 | - |
+| RTX 5080: unsloth's UD-IQ2_XXS (10.4 GB) | 5654 | 3193 | 264.2 | 263.4 / 420.7 / 575.7 / 740.9 |
+| Threadripper 9970X CPU (`device=cpu mmap=1`, 32 threads, load averages 60-88) | 307 | - | 25.1 | - |
+
+`ROWS_CHECK=1` on the RTX PRO 6000 (Q4_K_M, 2 to 8 rows) and the RTX 5080 (UD-IQ2_XXS, 2, 4,
+8): 0 tokens of 560 and of 224 differ, largest logit difference 0.
 
 #### Metal round 2 on the M3 Ultra (December 9)
 

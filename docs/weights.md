@@ -247,7 +247,8 @@ a later load completes it. Offline, or when the hub does not answer, a projector
 the cache is not asked for. A load does not know whether images will be sent, so a text-only use
 of such a repository still fetches the projector the first time; `--mmproj none` avoids that.
 Architectures: `qwen35`
-(Qwen3.5 / 3.6 / 3.8), `qwen35moe`, `qwen3`, `llama` (Llama 3.x, and Orpheus TTS, see
+(Qwen3.5 / 3.6 / 3.8), `qwen35moe`, `qwen3`, `qwen3moe` (Qwen3 MoE, see
+[Qwen3 MoE](qwen.md#qwen3-moe-qwen3-30b-a3b-qwen3-235b-a22b-qwen3-coder-30b-a3b)), `llama` (Llama 3.x, and Orpheus TTS, see
 [below](#llama-3-gguf)), `gemma4` (Gemma 4 text models, dense and 26B-A4B; see
 [Gemma 4 26B-A4B](gemma-4-26b.md#gemma-4-26b-a4b-moe)), `mistral-large4` (see
 [Mistral Large 4](mistral-large-4.md#mistral-large-4-1t-a52b), whose Pixtral `mmproj` file is read too), `deepseek4` and `deepseek41`
