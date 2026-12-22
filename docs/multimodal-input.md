@@ -144,7 +144,19 @@ through the tower together, 4 a device pass (`Gemma3Vision::encode_many`), each 
 tokens it gets alone (`gemma3_tiny::tests::images_together_are_the_images_alone`,
 `cuda::flux::unet::tests::vit_matches_reference`, `gemma3_vision_check --time`). Metal runs the
 tower layer by layer, its attention on the flash kernel of 128-wide heads with the heads of 72
-zero-padded.
+zero-padded, its products in float32 on a GPU without matrix units (M1 to M4;
+`OXINFER_GEMMA3_TOWER_EXACT=0` gives the half-precision operands back, `=1` asks for float32
+anywhere). With half-precision operands the residual's rounding grows layer after layer (the
+27th layer's values run up to 3510): `gemma3_vision_check --layers` on the bee (M3 Ultra,
+December 23), each hidden state against the CPU's, 4.5e-3 after the first layer, 8.6e-2 after
+the 15th, 1.0 after the 18th, 65 after the last, 0.21 in the soft tokens; with float32
+operands 1.4e-5, 2.3e-4, 4.1e-3, 0.37 and 4.2e-4. The patch embedding, the norms, the GELU and
+the projector are the host's code either way, the attention the float32 flash kernel's. Float32
+costs 8% of the tower's time there: 0.94 s an image with half-precision operands, 1.01 s with
+float32 ones (the medians of the steady passes of three alternated runs of
+`gemma3_vision_check --time`; 4 images in one call 0.84 and 0.86 s an image).
+`gpu_gemma3_tower` holds each layer of a tiny tower on the device to the CPU's. On a GPU with
+matrix units (M5) the half kernels stay the default; nothing was measured there.
 
 **Pan-and-scan** (`--pan-and-scan`; `pan_and_scan` in the engine's `Attachments`, the C API's
 attachments JSON): the release processor's `do_pan_and_scan` with its defaults. An image whose
@@ -181,10 +193,12 @@ of the last 8, then of 24 greedy tokens fed one at a time. The pixels are the re
 | bf16, CUDA (RTX PRO 6000) | 1.6e-3 / 2.1e-2 | 5.6e-9 / 1.8e-9 | 3.4e-8 / 1.4e-7 | 32/32 both |
 | bf16, CUDA (RTX PRO 6000), the tower as whole passes, half KV copies (the default; December 23; bee) | 9.4e-4 | 5.7e-6 | 1.6e-8 | 32/32 |
 | the same, `gpu_kv=f32` (`OXINFER_GPU_KV=f32`; bee) | 9.4e-4 | 2.1e-9 | 2.1e-10 | 32/32 |
-| bf16, Metal (M3 Ultra; half-precision matmul inputs) | 0.15 / 0.15 | 2.9e-5 / 1.9e-5 | 2.9e-6 / 9.0e-5 | 32/32 both |
+| bf16, Metal (M3 Ultra; half-precision matmul inputs, the tower's too: `OXINFER_GEMMA3_TOWER_EXACT=0`) | 0.15 / 0.15 | 2.9e-5 / 1.9e-5 | 2.9e-6 / 9.0e-5 | 32/32 both |
+| bf16, Metal (M3 Ultra; the tower's attention on the padded flash kernel, its products in half precision: `OXINFER_GEMMA3_TOWER_EXACT=0`; December 23; bee) | 0.21 | 1.1e-5 | 1.7e-6 | 32/32 |
+| the same, the tower's products in float32 (the default) | 1.3e-3 | 5.1e-6 | 2.8e-8 | 32/32 |
 | ggml-org Q4_K_M + mmproj-model-f16, CPU and CUDA | 1.0e-3 / 2.2e-2 | 0.41 / 0.17 | 0.05 / 0.22 | 30/32 / 28/32 |
-| the same, Metal | 0.15 / 0.15 | 0.41 / 0.17 | 0.05 / 0.22 | 29/32 / 28/32 |
-| mlx-community 4-bit, Metal | 0.15 / 0.15 | 1.07 / 0.59 | 0.03 / 0.25 | 28/32 / 26/32 |
+| the same, Metal (the tower's operands in half precision) | 0.15 / 0.15 | 0.41 / 0.17 | 0.05 / 0.22 | 29/32 / 28/32 |
+| mlx-community 4-bit, Metal (the same) | 0.15 / 0.15 | 1.07 / 0.59 | 0.03 / 0.25 | 28/32 / 26/32 |
 | bf16, CPU, against transformers with the plain causal mask | | 0.07 / 0.13 | | 7/8 / 7/8 (prompt) |
 
 The 4-bit forms are as far from the bf16 reference as their text weights make them (the
@@ -236,7 +250,7 @@ Tower time, one 896x896 image (the second pass; `gemma3_vision_check --time`):
 |---|---|---|---|
 | shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 to 2.4 s | 0.13 to 0.14 s (4 images in one call: 0.52 to 0.53 s) |
 | mizuki (RTX 5080) | | 3.2 to 3.5 s | 0.29 s (4 images: 1.13 to 1.20 s) |
-| M3 Ultra | 6.3 s | 1.0 to 1.05 s (1.75 s before the padded flash attention; 4 images: 3.7 s) | |
+| M3 Ultra | 6.3 s | 0.99 to 1.08 s with float32 products (0.92 to 0.94 s with half-precision ones, 1.75 s before the padded flash attention; 4 images: 3.45 s) | |
 
 The 332-token chat prompt with the image then takes 0.48 s on CUDA (0.42 s on Metal), and the
 reply decodes at 132 tok/s in bf16 and 275 tok/s in Q4_K_M on the RTX PRO 6000 (85 and 169 on

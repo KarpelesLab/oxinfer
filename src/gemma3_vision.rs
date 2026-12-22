@@ -608,7 +608,10 @@ impl<'a> Gemma3Vision<'a> {
             let xs: Vec<Vec<f32>> = group.iter().map(|img| self.embed(img)).collect();
             let ys = match self.tower_device(&xs) {
                 Some(ys) => ys,
-                None => self.tower_host(xs, n, &mut |_, _| {}),
+                None => {
+                    let _exact = crate::gpu::exact_scope(tower_exact());
+                    self.tower_host(xs, n, &mut |_, _| {})
+                }
             };
             out.extend(ys.iter().map(|y| self.project(y, eps)));
         }
@@ -698,6 +701,7 @@ impl<'a> Gemma3Vision<'a> {
         let n = c.patches_per_side() * c.patches_per_side();
         let x = self.embed(img);
         let mut states = vec![x.clone()];
+        let _exact = crate::gpu::exact_scope(tower_exact());
         let y = self.tower_host(vec![x], n, &mut |_, s| states.push(s.to_vec())).pop().unwrap();
         states.push(y.clone());
         states.push(self.project(&y, c.layer_norm_eps as f32));
@@ -779,6 +783,18 @@ impl<'a> Gemma3Vision<'a> {
         linear(&self.proj, self.text_hidden, h, &pooled, nt, &mut out);
         out
     }
+}
+
+/// Whether the tower's products run in float32 where it runs layer by layer on a device
+/// ([`crate::gpu::exact_here`]): by default on a Metal GPU without matrix units (M1 to M4),
+/// whose half-precision operands put the soft tokens 0.15 from the CPU's (the 27 layers'
+/// residual runs up to 3500 in the last; float32 ones: 3e-4) at no cost in time there
+/// (docs/multimodal-input.md, "Gemma 3 images"). `OXINFER_GEMMA3_TOWER_EXACT=0` keeps the half
+/// operands, `=1` asks for float32 ones anywhere.
+fn tower_exact() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::env::var("OXINFER_GEMMA3_TOWER_EXACT").ok().map(|v| v.trim() != "0"))
+        .unwrap_or_else(crate::gpu::metal_half_gemms_without_units)
 }
 
 /// Images a whole tower pass takes at most (the release's tower: about 0.4 GB of device

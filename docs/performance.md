@@ -12132,7 +12132,8 @@ the same command alternating (a switch of a test build), 3 runs each:
 
 Against the reference: the soft tokens 1.5e-1 from it before, 2.1e-1 now (the tower on Metal was
 already that far, from something other than its attention, whose kernels are float32 either
-way and within 4e-7 of the definition; the CPU's tower is 1.3e-3: not looked into here), the prompt's KL 2.9e-5 -> 1.1e-5, 24/24 greedy tokens both. The backend's
+way and within 4e-7 of the definition; the CPU's tower is 1.3e-3: its products' half-precision operands, now float32 on M1 to M4,
+[Gemma 3 images](multimodal-input.md#gemma-3-images)), the prompt's KL 2.9e-5 -> 1.1e-5, 24/24 greedy tokens both. The backend's
 attention against the definition in float64 (`tests/metal_families.rs`, 96 x 96, 2 heads of
 72): 3.0e-7 through the GEMMs, 3.6e-7 through the padded flash.
 
