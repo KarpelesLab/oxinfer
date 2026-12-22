@@ -587,6 +587,14 @@ impl NemotronImage {
             );
         }
         let vcfg = VitConfig::from_json(&crate::config::read_config(&tdir.join("config.json"))?)?;
+        // (A visual token is a 16-pixel square of the image: the size header, the grid and
+        // the decoded image are sized by it.)
+        if vcfg.patch != PATCH {
+            bail!(
+                "the tokenizer's patches are {0}x{0} pixels, the model's visual tokens {PATCH}x{PATCH}",
+                vcfg.patch
+            );
+        }
         if vcfg.n_embed != vocab.codebook_size() {
             bail!(
                 "the tokenizer's codebook ({}) is not the model's visual vocabulary ({})",
