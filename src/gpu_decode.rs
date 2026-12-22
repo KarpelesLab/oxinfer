@@ -2301,6 +2301,26 @@ pub(crate) fn hybrid_release<'b, 'c: 'b>(lins: impl IntoIterator<Item = &'b crat
     freed
 }
 
+/// The bytes of this process's sessions' device copies of their keys and values now (CUDA;
+/// 0 elsewhere).
+pub(crate) fn kv_copies_held() -> u64 {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    return crate::cuda::kv_copies_bytes() as u64;
+    #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+    0
+}
+
+/// What the device copies of the keys and values of a split's device layers still take as
+/// their sessions grow, which a split that grows leaves room for besides its new layers:
+/// `planned`, what the split counted for those copies ([`HYBRID_KV_TOKENS`] positions a
+/// layer), less what sessions' copies hold now (`held`, [`kv_copies_held`]), and a quarter of
+/// those at least (the next growth of a copy: a quarter more at least). The free memory a
+/// look sees has the copies as they are now: without this, a split looked at while its
+/// sessions were short took the room left for their copies for more layers.
+pub(crate) fn hybrid_kv_need(planned: u64, held: u64) -> u64 {
+    planned.saturating_sub(held).max(held / 4)
+}
+
 /// How [`hybrid_build`] looks at the card's free memory again: the first of the layers
 /// before `upto` whose counted bytes the free memory holds besides `beside` bytes
 /// ([`hybrid_from`]), less what the device holds of them already (`resident`: per layer and
@@ -2625,6 +2645,16 @@ pub fn report(pos: usize, cpu: &[f32], gpu: &[f32]) {
 #[cfg(test)]
 mod hybrid_tests {
     use super::*;
+
+    /// A growing split's room for its device layers' KV copies: what was planned less what
+    /// the copies hold, a quarter of those at least.
+    #[test]
+    fn a_growing_split_leaves_its_copies_their_room() {
+        assert_eq!(hybrid_kv_need(48 << 20, 0), 48 << 20);
+        assert_eq!(hybrid_kv_need(48 << 20, 16 << 20), 32 << 20);
+        assert_eq!(hybrid_kv_need(48 << 20, 40 << 20), 10 << 20);
+        assert_eq!(hybrid_kv_need(48 << 20, 80 << 20), 20 << 20);
+    }
 
     #[test]
     fn the_last_layers_that_fit_and_a_clear_gain_only() {

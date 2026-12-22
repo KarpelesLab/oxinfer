@@ -2914,14 +2914,14 @@ impl<'a> QwenModel<'a> {
     /// states (two sets: a step writes the new ones beside the old).
     fn hybrid_layer_bytes(&self) -> Vec<u64> {
         let cfg = &self.cfg;
-        let kv_row = 2 * cfg.num_key_value_heads * cfg.head_dim * if crate::gpu::kv_half_enabled() { 2 } else { 4 };
         let w = self.hybrid_weights(&|w: &Lin| w.bytes());
         self.layers
             .iter()
             .zip(w)
-            .map(|(l, w)| {
+            .zip(self.hybrid_kv_bytes())
+            .map(|((l, w), kv)| {
                 let more = match &l.mixer {
-                    Mixer::Attn(_) => crate::gpu::decode::HYBRID_KV_TOKENS * kv_row,
+                    Mixer::Attn(_) => kv as usize,
                     Mixer::Gdn(g) => {
                         let conv = g.conv_w.len() / cfg.linear_conv_kernel_dim.max(1) * cfg.linear_conv_kernel_dim.saturating_sub(1);
                         let st = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
@@ -2930,6 +2930,20 @@ impl<'a> QwenModel<'a> {
                     _ => 0,
                 };
                 w + more as u64
+            })
+            .collect()
+    }
+
+    /// The bytes of each layer's device copy of its keys and values over
+    /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions (0 for a recurrent layer).
+    fn hybrid_kv_bytes(&self) -> Vec<u64> {
+        let cfg = &self.cfg;
+        let kv_row = 2 * cfg.num_key_value_heads * cfg.head_dim * if crate::gpu::kv_half_enabled() { 2 } else { 4 };
+        self.layers
+            .iter()
+            .map(|l| match l.mixer {
+                Mixer::Attn(_) => (crate::gpu::decode::HYBRID_KV_TOKENS * kv_row) as u64,
+                _ => 0,
             })
             .collect()
     }
@@ -3033,18 +3047,30 @@ impl<'a> QwenModel<'a> {
     /// card, room for clearly more of the layers there ([`crate::gpu::decode::hybrid_better`])
     /// builds the plans of the new split beside the old ones.
     fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
-        use crate::gpu::decode::{Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_last, hybrid_less};
+        use crate::gpu::decode::{
+            Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_kv_need, hybrid_last, hybrid_less,
+            kv_copies_held,
+        };
         if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
             return Relook::Keep;
         }
         let nl = self.layers.len();
         let layer = cur.room.with_layers(&self.hybrid_layer_bytes());
+        // (Besides the new plans' buffers, the room the device layers' KV copies still take.)
+        let kv = hybrid_kv_need(self.hybrid_kv_bytes()[cur.from..].iter().sum(), kv_copies_held());
+        let beside = cur.room.margin_beside(cur.from) + kv;
         let from = hybrid_from(
             &hybrid_less(&layer, &self.hybrid_resident().0),
             cur.from,
-            ((free as u64) << 20).saturating_sub(cur.room.margin_beside(cur.from)),
+            ((free as u64) << 20).saturating_sub(beside),
         )
         .max(1);
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid look: {free} MB free, {} MB of it for the device layers' KV copies to come: layers from {from}]",
+                kv >> 20
+            );
+        }
         if !hybrid_better(cur.from, from, nl) {
             return Relook::Keep;
         }
@@ -3053,7 +3079,7 @@ impl<'a> QwenModel<'a> {
         let fit = HybridFit {
             be,
             upto: cur.from,
-            beside: cur.room.margin_beside(cur.from),
+            beside,
             resident: &resident,
             head: false,
         };

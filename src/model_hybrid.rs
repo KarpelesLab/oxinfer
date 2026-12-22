@@ -262,18 +262,30 @@ impl Model<'_> {
     /// room for clearly more of the layers there builds the plans of the new split beside the
     /// old ones.
     fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
-        use crate::gpu::decode::{Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_last, hybrid_less};
+        use crate::gpu::decode::{
+            Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_kv_need, hybrid_last, hybrid_less,
+            kv_copies_held,
+        };
         if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
             return Relook::Keep;
         }
         let nl = self.cfg.num_hidden_layers;
         let layer = cur.room.with_layers(&self.hybrid_layer_bytes());
+        // (Besides the new plans' buffers, the room the device layers' KV copies still take.)
+        let kv = hybrid_kv_need(self.hybrid_kv_bytes()[cur.from..].iter().sum(), kv_copies_held());
+        let beside = cur.room.margin_beside(cur.from) + kv;
         let from = hybrid_from(
             &hybrid_less(&layer, &self.hybrid_resident().0),
             cur.from,
-            ((free as u64) << 20).saturating_sub(cur.room.margin_beside(cur.from)),
+            ((free as u64) << 20).saturating_sub(beside),
         )
         .max(1);
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid look: {free} MB free, {} MB of it for the device layers' KV copies to come: layers from {from}]",
+                kv >> 20
+            );
+        }
         if !hybrid_better(cur.from, from, nl) {
             return Relook::Keep;
         }
@@ -282,7 +294,7 @@ impl Model<'_> {
         let fit = HybridFit {
             be,
             upto: cur.from,
-            beside: cur.room.margin_beside(cur.from),
+            beside,
             resident: &resident,
             head: false,
         };
