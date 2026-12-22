@@ -2260,7 +2260,10 @@ impl LayerCache {
         (&self.k, &self.v)
     }
     /// All cached keys and values (`[len, n_kv, hd]` each), of a half cache.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
     pub(crate) fn data_half(&self) -> (&[half::f16], &[half::f16]) {
         assert!(self.half, "an f32 KV cache read as half");
         (&self.kh, &self.vh)
