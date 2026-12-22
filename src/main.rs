@@ -2872,6 +2872,7 @@ fn run(mut args: Args) -> Result<()> {
     ) || matches!(
         model_type.as_str(),
         "qwen3"
+            | "qwen3_moe"
             | "qwen3_5"
             | "qwen3_5_text"
             | "qwen3_5_moe"
@@ -2914,8 +2915,8 @@ fn run(mut args: Args) -> Result<()> {
         "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" | "gemma3" | "gemma3_text" => generate(args, run_gemma),
         // Muse Glimmer: the Gemma decoder with Glimmer's attention gate and norms.
         mt if oxinfer::glimmer::is_model_type(mt) => generate(args, run_gemma),
-        "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
-        | "qwen3_vl" | "lfm3" | "lfm3_omni" => generate(args, run_qwen),
+        "qwen3" | "qwen3_moe" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2"
+        | "qwen2_5_vl" | "qwen3_vl" | "lfm3" | "lfm3_omni" => generate(args, run_qwen),
         // Qwen4-Exp and Qwen4.
         mt if oxinfer::qwen4exp::is_model_type(mt) => run_qwen(args),
         // The CLI also accepts base models without the chat template the engine requires.

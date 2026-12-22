@@ -2877,8 +2877,8 @@ impl Engine {
             "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Family::Gemma4,
             "gemma3" | "gemma3_text" => Family::Gemma3,
             m if crate::glimmer::is_model_type(m) => Family::Glimmer,
-            "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
-            | "qwen3_vl" | "lfm3" | "lfm3_omni" => Family::Qwen,
+            "qwen3" | "qwen3_moe" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2"
+            | "qwen2_5_vl" | "qwen3_vl" | "lfm3" | "lfm3_omni" => Family::Qwen,
             // Qwen4-Exp and Qwen4.
             m if crate::qwen4exp::is_model_type(m) => Family::Qwen,
             "llama" => Family::Llama,

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tiny random MiniMax checkpoints + transformers reference outputs (float32, CPU, eager).
 
-usage: minimax_tiny.py OUT_DIR [--arch m2|m3|01|qwen2|qwen3vl] [--release] [--gen N] [--seed S] [--fp8]
+usage: minimax_tiny.py OUT_DIR [--arch m2|m3|01|qwen2|qwen3vl|qwen3moe] [--release] [--gen N] [--seed S] [--fp8]
 
 --arch m2: MiniMax-M2 / M2.1 / M2.5 / M2.7 (`minimax_m2`): full attention with query / key norms
   over all heads, partial RoPE, sigmoid-routed experts with a selection bias, no shared expert.
 --arch m3: MiniMax-M3 / M3.1 (text): a dense leading layer, then MoE layers with a shared expert,
   clamped swigluoai and the MSA lightning indexer (blocks of 4, top 3: sparse past 12 positions).
+--arch qwen3moe: Qwen3 MoE (`qwen3_moe`): Qwen3 attention, softmax-routed experts renormalized
+  over the top k, no shared expert, one dense layer (`mlp_only_layers`).
 --release (m3): the tensors and config.json as MiniMax's release lays them out.
 --fp8: M2: the projections as float8_e4m3fn with one `weight_scale_inv` per 32 x 32 block; M3
   --release: MXFP8 projections (E8M0 per 32) and NVFP4 experts (compressed-tensors), as
@@ -154,6 +156,20 @@ elif arch == "qwen3vl":
     )
     cfg.text_config._attn_implementation = "eager"
     Model = Qwen3VLForConditionalGeneration
+elif arch == "qwen3moe":
+    # Qwen3 MoE (Qwen3-30B-A3B / 235B-A22B / Coder-30B-A3B): Qwen3's attention, softmax-routed
+    # experts renormalized over the top k, no shared expert; layer 1 dense (`mlp_only_layers`).
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    cfg = Qwen3MoeConfig(
+        vocab_size=V, hidden_size=128, intermediate_size=192, moe_intermediate_size=64,
+        num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        num_experts=16, num_experts_per_tok=int(os.environ.get("TOPK", "4")), norm_topk_prob=True,
+        decoder_sparse_step=1, mlp_only_layers=[1], rope_theta=1000000.0, rms_norm_eps=1e-6,
+        tie_word_embeddings=False, initializer_range=0.08, eos_token_id=EOS, bos_token_id=EOS,
+        max_position_embeddings=4096,
+    )
+    Model = Qwen3MoeForCausalLM
 elif arch == "qwen2":
     # MiniMax's SynLogic models are Qwen2.5 fine-tunes: biased q / k / v, no query / key norms.
     from transformers import Qwen2Config, Qwen2ForCausalLM

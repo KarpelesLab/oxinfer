@@ -1269,6 +1269,7 @@ fn model_dirs() -> Vec<(&'static str, PathBuf)> {
     add("llama", &|d| qwen::tiny::write_dense(d, true).unwrap());
     add("qwen3", &|d| qwen::tiny::write_dense(d, false).unwrap());
     add("qwen35moe", &|d| qwen::tiny::write(d, true, true).unwrap());
+    add("qwen3moe", &|d| qwen::tiny::write_qwen3_moe(d).unwrap());
     add("qwen4", &|d| qwen::tiny::write_qwen4(d, false).unwrap());
     add("lfm3", &|d| qwen::tiny::write_lfm3(d).unwrap());
     add("minicpm", &|d| minicpm::tiny::write(d).unwrap());
@@ -2820,6 +2821,10 @@ fn gguf_models() -> Vec<(&'static str, PathBuf)> {
         nemotron::tiny::write_engine_model(src, json!({}));
         let c = nemotron::NemotronConfig::load(src).unwrap();
         nemotron::tiny::write_gguf(src, f, &c, false).unwrap();
+    });
+    add("qwen3moe", &|src, f| {
+        qwen::tiny::write_qwen3_moe(src).unwrap();
+        qwen::tiny::write_qwen3_moe_gguf(src, f, &|_, _| None).unwrap();
     });
     add("zonos-lm", &|_, f| zonos::tiny::write_lm(f).unwrap());
     add("zonos-codec", &|_, f| zonos::tiny::write_codec(f).unwrap());

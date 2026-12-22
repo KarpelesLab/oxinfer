@@ -1065,6 +1065,16 @@ pub struct QwenConfig {
     pub mlp_layer_types: Option<Vec<String>>,
     #[serde(default)]
     pub moe_layer_freq: Option<Vec<u8>>,
+    /// Qwen3 MoE (`qwen3_moe`): the routed weights are renormalized over the chosen experts
+    /// (every release sets it; transformers' default is false, which the loaders refuse).
+    #[serde(default)]
+    pub norm_topk_prob: Option<bool>,
+    /// Qwen3 MoE: every `decoder_sparse_step`-th layer is a MoE, the others (and those of
+    /// `mlp_only_layers`) dense MLPs of `intermediate_size`.
+    #[serde(default)]
+    pub decoder_sparse_step: Option<usize>,
+    #[serde(default)]
+    pub mlp_only_layers: Option<Vec<usize>>,
     /// "swigluoai" (MiniMax M3: see [`crate::moe::Act::SwigluOai`]); SiLU otherwise.
     #[serde(default)]
     pub hidden_act: Option<String>,
@@ -1209,8 +1219,10 @@ impl QwenConfig {
         let minimax_01 = matches!(mt, Some("minimax" | "minimax_text_01" | "minimax_m1" | "minimax_vl_01"));
         let minimax_hf = mt == Some("minimax");
         let minimax_m2 = mt == Some("minimax_m2") || minimax_m3;
+        // Qwen3 MoE: Qwen3's attention, softmax-routed experts without a shared expert.
+        let qwen3_moe = mt == Some("qwen3_moe");
         // Qwen3-VL's text model is a dense Qwen3 (with M-RoPE, plain for text).
-        let dense = matches!(mt, Some("qwen3" | "qwen3_vl" | "qwen3_vl_text")) || llama || qwen2 || minimax_m2;
+        let dense = matches!(mt, Some("qwen3" | "qwen3_vl" | "qwen3_vl_text")) || qwen3_moe || llama || qwen2 || minimax_m2;
         let image_token = raw.get("image_token_id").and_then(|v| v.as_u64());
         let lfm3 = matches!(mt, Some("lfm3" | "lfm3_omni"));
         let suppress_tokens = crate::lfm3_omni::text_suppressed(&raw);
@@ -1302,6 +1314,43 @@ impl QwenConfig {
                 // transformers rewrites "swigluoai" to "silu" on save, keeping alpha / limit.
                 cfg.hidden_act = Some("swigluoai".to_string());
             }
+        }
+        if qwen3_moe {
+            // transformers' `Qwen3MoeDecoderLayer`: a layer is sparse unless it is listed in
+            // `mlp_only_layers`, when `(layer + 1) % decoder_sparse_step == 0`.
+            let step = cfg.decoder_sparse_step.unwrap_or(1);
+            if step == 0 {
+                bail!("config: decoder_sparse_step 0");
+            }
+            if cfg.num_experts == Some(0) {
+                cfg.num_experts = None;
+            }
+            if cfg.num_experts.is_some() {
+                if cfg.norm_topk_prob != Some(true) {
+                    bail!("Qwen3 MoE: routing weights that are not renormalized (norm_topk_prob false) are not supported");
+                }
+                if cfg.moe_intermediate_size == 0 {
+                    bail!("config: moe_intermediate_size 0");
+                }
+                let dense: Vec<usize> = cfg.mlp_only_layers.clone().unwrap_or_default();
+                let types: Vec<String> = (0..cfg.num_hidden_layers)
+                    .map(|l| {
+                        if !dense.contains(&l) && (l + 1) % step == 0 {
+                            "sparse"
+                        } else {
+                            "dense"
+                        }
+                        .to_string()
+                    })
+                    .collect();
+                if types.iter().any(|t| t == "dense") && cfg.intermediate_size == 0 {
+                    bail!("config: dense layers with intermediate_size 0");
+                }
+                cfg.dense_intermediate_size = cfg.intermediate_size;
+                cfg.mlp_layer_types = Some(types);
+            }
+            // (No shared expert.)
+            cfg.shared_expert_intermediate_size = 0;
         }
         if minimax_01 {
             // Lightning attention plus softmax attention every few layers (no query / key norms,

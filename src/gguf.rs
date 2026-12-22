@@ -3,6 +3,7 @@
 //! tokenizer and chat template that GGUF files carry in their metadata.
 //!
 //! Supported architectures: `qwen35` (Qwen3.5 / 3.6 / 3.8 dense hybrids), `qwen35moe`, `qwen3`,
+//! `qwen3moe` (Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder-30B-A3B),
 //! `llama` (Llama 3) and `gemma4` (Gemma 4 text models, dense and 26B-A4B MoE; the vision tower
 //! of the `mmproj` files is not read).
 //! llama.cpp's converter changes some tensors on the way; the loaders undo that where needed:
@@ -395,6 +396,7 @@ impl Header {
             "qwen35moe" => "qwen3_5_moe_text",
             "qwen4exp" => "qwen4_exp_text",
             "qwen3" => "qwen3",
+            "qwen3moe" => "qwen3_moe",
             // Qwen3-VL's language model is a dense Qwen3 (its M-RoPE is plain RoPE on text); the
             // vision tower is in a separate `mmproj` file.
             "qwen3vl" => "qwen3",
@@ -418,7 +420,7 @@ impl Header {
             "inkling2_loop" => "inkling2_loop",
             "muse-glimmer" => crate::glimmer::MODEL_TYPE,
             a => bail!(
-                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are)"
+                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3moe, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are)"
             ),
         })
     }
@@ -571,6 +573,21 @@ impl Header {
                         o.insert(k.into(), json!(v));
                     }
                 }
+            }
+        } else if mt == "qwen3_moe" {
+            // Qwen3 MoE: softmax-routed experts renormalized over the chosen ones (llama.cpp's
+            // `qwen3moe` always renormalizes), no shared expert. A layer with a dense MLP in
+            // place of the router (none in the releases) is one of `mlp_only_layers`.
+            let o = c.as_object_mut().unwrap();
+            o.insert("num_experts".into(), json!(need("expert_count")?));
+            o.insert("num_experts_per_tok".into(), json!(need("expert_used_count")?));
+            o.insert("moe_intermediate_size".into(), json!(need("expert_feed_forward_length")?));
+            o.insert("norm_topk_prob".into(), json!(true));
+            let dense: Vec<usize> = (0..self.n_layers())
+                .filter(|l| self.has(&format!("blk.{l}.ffn_up.weight")) && !self.has(&format!("blk.{l}.ffn_gate_inp.weight")))
+                .collect();
+            if !dense.is_empty() {
+                o.insert("mlp_only_layers".into(), json!(dense));
             }
         } else if !matches!(mt, "qwen3" | "qwen2") {
             let (nk, nv) = (need("ssm.group_count")?, positive("ssm.time_step_rank")?);
@@ -1415,9 +1432,10 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
                     return Some((format!("model.layers.{l}.{n}"), shape));
                 }
                 (_, "attn_norm") => "input_layernorm.weight",
-                ("qwen3" | "qwen3vl" | "qwen2" | "llama" | "granite" | "minimax-m2" | "minimax-m3" | "minicpm5_moe", "ffn_norm") => {
-                    "post_attention_layernorm.weight"
-                }
+                (
+                    "qwen3" | "qwen3moe" | "qwen3vl" | "qwen2" | "llama" | "granite" | "minimax-m2" | "minimax-m3" | "minicpm5_moe",
+                    "ffn_norm",
+                ) => "post_attention_layernorm.weight",
                 // Qwen2's query / key / value biases.
                 (_, "attn_q") if suffix == "bias" => "self_attn.q_proj.bias",
                 (_, "attn_k") if suffix == "bias" => "self_attn.k_proj.bias",

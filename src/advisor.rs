@@ -2514,6 +2514,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
             "llama"
             | "granite"
             | "qwen3"
+            | "qwen3_moe"
             | "qwen3_5"
             | "qwen3_5_text"
             | "qwen3_5_moe"

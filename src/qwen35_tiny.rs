@@ -440,6 +440,181 @@ fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize)
     t.write(dir)
 }
 
+/// Writes a tiny random Qwen3 MoE checkpoint (`qwen3_moe`: Qwen3-30B-A3B's layer at small
+/// sizes) into the folder `dir`: width 256, 4 query heads over 2 key / value heads of 128 with
+/// query / key norms, three layers of which the middle one is dense (`mlp_only_layers`, an MLP of
+/// 512) and the others 16 softmax-routed SiLU experts of 128, 4 per token, renormalized, no shared
+/// expert; one module per expert (the releases' layout), [`write()`]'s tokenizer.
+pub fn write_qwen3_moe(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    let (h, heads, kv, hd, inter, layers) = (H, 4usize, 2usize, 128usize, 512usize, 3usize);
+    let (ne, k, mi) = (16usize, 4usize, 128usize);
+    let config = json!({
+        "architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe",
+        "hidden_size": h, "intermediate_size": inter, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "vocab_size": VOCAB,
+        "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "hidden_act": "silu", "attention_bias": false,
+        "max_position_embeddings": 4096, "tie_word_embeddings": false, "eos_token_id": SPECIAL_BASE + 2,
+        "num_experts": ne, "num_experts_per_tok": k, "moe_intermediate_size": mi, "norm_topk_prob": true,
+        "decoder_sparse_step": 1, "mlp_only_layers": [1],
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
+    let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    let mut t = Tensors::new(13);
+    let s = |n: usize| 2.0 / (n as f32).sqrt();
+    t.add("model.embed_tokens.weight".into(), &[VOCAB, h], 0.6, 0.0);
+    t.add("lm_head.weight".into(), &[VOCAB, h], s(h), 0.0);
+    t.add("model.norm.weight".into(), &[h], 0.4, 1.0);
+    for l in 0..layers {
+        let p = format!("model.layers.{l}.");
+        for (n, o, i) in [
+            ("self_attn.q_proj", heads * hd, h),
+            ("self_attn.k_proj", kv * hd, h),
+            ("self_attn.v_proj", kv * hd, h),
+            ("self_attn.o_proj", h, heads * hd),
+        ] {
+            t.add(format!("{p}{n}.weight"), &[o, i], s(i), 0.0);
+        }
+        t.add(format!("{p}self_attn.q_norm.weight"), &[hd], 0.4, 1.0);
+        t.add(format!("{p}self_attn.k_norm.weight"), &[hd], 0.4, 1.0);
+        let mlp = |t: &mut Tensors, p: &str, inter: usize| {
+            for (n, o, i) in [("gate", inter, h), ("up", inter, h), ("down", h, inter)] {
+                t.add(format!("{p}{n}_proj.weight"), &[o, i], s(i), 0.0);
+            }
+        };
+        if l == 1 {
+            mlp(&mut t, &format!("{p}mlp."), inter);
+        } else {
+            // (Wide enough that the choice of experts changes from token to token.)
+            t.add(format!("{p}mlp.gate.weight"), &[ne, h], 4.0 * s(h), 0.0);
+            for e in 0..ne {
+                mlp(&mut t, &format!("{p}mlp.experts.{e}."), mi);
+            }
+        }
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            t.add(format!("{p}{n}.weight"), &[h], 0.4, 1.0);
+        }
+    }
+    t.write(dir)
+}
+
+/// The checkpoint [`write_qwen3_moe`] wrote into `dir` as the GGUF file `path`, as llama.cpp's
+/// converter lays out a `qwen3moe` file (the experts stacked per layer, the dense layer's MLP
+/// as `ffn_gate` / `ffn_up` / `ffn_down`), with the folder's tokenizer; the tensors `kind`
+/// names a ggml format for (by GGUF name and shape) quantized to it, the others float32.
+pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
+    let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let n = |k: &str| c[k].as_u64().with_context(|| format!("config: {k}")).map(|v| v as usize);
+    let (h, nl, inter, hd, nh, nkv) = (
+        n("hidden_size")?,
+        n("num_hidden_layers")?,
+        n("intermediate_size")?,
+        n("head_dim")?,
+        n("num_attention_heads")?,
+        n("num_key_value_heads")?,
+    );
+    let (ne, mi, v) = (n("num_experts")?, n("moe_intermediate_size")?, n("vocab_size")?);
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let get = |name: &str| files.f32(name).with_context(|| name.to_string());
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        ("token_embd.weight".into(), vec![v, h], get("model.embed_tokens.weight")?),
+        ("output.weight".into(), vec![v, h], get("lm_head.weight")?),
+        ("output_norm.weight".into(), vec![h], get("model.norm.weight")?),
+    ];
+    for l in 0..nl {
+        let (b, p) = (format!("blk.{l}."), format!("model.layers.{l}."));
+        for (to, from, shape) in [
+            ("attn_norm", "input_layernorm", vec![h]),
+            ("ffn_norm", "post_attention_layernorm", vec![h]),
+            ("attn_q", "self_attn.q_proj", vec![nh * hd, h]),
+            ("attn_k", "self_attn.k_proj", vec![nkv * hd, h]),
+            ("attn_v", "self_attn.v_proj", vec![nkv * hd, h]),
+            ("attn_output", "self_attn.o_proj", vec![h, nh * hd]),
+            ("attn_q_norm", "self_attn.q_norm", vec![hd]),
+            ("attn_k_norm", "self_attn.k_norm", vec![hd]),
+        ] {
+            tensors.push((format!("{b}{to}.weight"), shape, get(&format!("{p}{from}.weight"))?));
+        }
+        if files.has(&format!("{p}mlp.gate.weight")) {
+            tensors.push((format!("{b}ffn_gate_inp.weight"), vec![ne, h], get(&format!("{p}mlp.gate.weight"))?));
+            for (to, from, shape) in [
+                ("ffn_gate_exps", "gate_proj", vec![ne, mi, h]),
+                ("ffn_up_exps", "up_proj", vec![ne, mi, h]),
+                ("ffn_down_exps", "down_proj", vec![ne, h, mi]),
+            ] {
+                let mut all = Vec::new();
+                for e in 0..ne {
+                    all.extend(get(&format!("{p}mlp.experts.{e}.{from}.weight"))?);
+                }
+                tensors.push((format!("{b}{to}.weight"), shape, all));
+            }
+        } else {
+            for (to, from, shape) in [
+                ("ffn_gate", "gate_proj", vec![inter, h]),
+                ("ffn_up", "up_proj", vec![inter, h]),
+                ("ffn_down", "down_proj", vec![h, inter]),
+            ] {
+                tensors.push((format!("{b}{to}.weight"), shape, get(&format!("{p}mlp.{from}.weight"))?));
+            }
+        }
+    }
+    let a = "qwen3moe";
+    let u = |x: usize| Meta::U32(x as u32);
+    let mut meta: Vec<(String, Meta)> = vec![
+        ("general.architecture".into(), Meta::Str(a)),
+        (format!("{a}.block_count"), u(nl)),
+        (format!("{a}.context_length"), u(n("max_position_embeddings")?)),
+        (format!("{a}.embedding_length"), u(h)),
+        (format!("{a}.feed_forward_length"), u(inter)),
+        (format!("{a}.attention.head_count"), u(nh)),
+        (format!("{a}.attention.head_count_kv"), u(nkv)),
+        (format!("{a}.attention.key_length"), u(hd)),
+        (format!("{a}.attention.value_length"), u(hd)),
+        (
+            format!("{a}.rope.freq_base"),
+            Meta::F32(c["rope_theta"].as_f64().unwrap_or(1e6) as f32),
+        ),
+        (
+            format!("{a}.attention.layer_norm_rms_epsilon"),
+            Meta::F32(c["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32),
+        ),
+        (format!("{a}.expert_count"), u(ne)),
+        (format!("{a}.expert_used_count"), u(n("num_experts_per_tok")?)),
+        (format!("{a}.expert_feed_forward_length"), u(mi)),
+    ];
+    // The tokenizer: the model vocabulary by id, the added tokens as control tokens.
+    let tok: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json"))?)?;
+    let mut tokens: Vec<String> = (0..v).map(|i| format!("<unused{i}>")).collect();
+    let mut types = vec![5i32; v];
+    let mut set = |id: &serde_json::Value, text: &str, ty: i32| -> Result<()> {
+        let id = id.as_u64().context("token id")? as usize;
+        *tokens.get_mut(id).context("a token id past the vocabulary")? = text.to_string();
+        types[id] = ty;
+        Ok(())
+    };
+    for (text, id) in tok["model"]["vocab"].as_object().context("tokenizer vocabulary")? {
+        set(id, text, 1)?;
+    }
+    for t in tok["added_tokens"].as_array().into_iter().flatten() {
+        set(&t["id"], t["content"].as_str().unwrap_or_default(), 3)?;
+    }
+    let eos = tokens.iter().position(|t| t == "<|im_end|>").context("no <|im_end|>")? as u32;
+    meta.push(("tokenizer.ggml.model".into(), Meta::Str("gpt2")));
+    meta.push(("tokenizer.ggml.pre".into(), Meta::Str("qwen2")));
+    meta.push(("tokenizer.ggml.tokens".into(), Meta::Strs(tokens)));
+    meta.push(("tokenizer.ggml.token_type".into(), Meta::I32s(types)));
+    meta.push(("tokenizer.ggml.merges".into(), Meta::Strs(Vec::new())));
+    meta.push(("tokenizer.ggml.eos_token_id".into(), Meta::U32(eos)));
+    meta.push(("tokenizer.ggml.add_bos_token".into(), Meta::Bool(false)));
+    let meta: Vec<(&str, Meta)> = meta
+        .iter_mut()
+        .map(|(k, v)| (k.as_str(), std::mem::replace(v, Meta::Bool(false))))
+        .collect();
+    std::fs::write(path, gguf_bytes_as(&meta, &tensors, kind)).with_context(|| path.display().to_string())
+}
+
 /// Writes a tiny random Liquid LFM3 checkpoint (`crate::lfm3`) into the folder `dir`: width 64,
 /// a gated short convolution of 3 taps, a full-attention layer (4 heads over 2 key / value heads
 /// of 16, each head's output gated), a sliding-attention layer of window 4 and another
@@ -1813,6 +1988,97 @@ mod tests {
             out.extend(d.step(&mut g, plain.len() - out.len()));
         }
         assert_eq!(out, plain);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Qwen3 MoE's config: Qwen3's attention (full, ungated, plain norms), the layers of
+    /// `mlp_only_layers` and off the `decoder_sparse_step` dense, the others routed experts
+    /// without a shared expert; what no release has (unnormalized routing, a step of 0) refused.
+    #[test]
+    fn qwen3_moe_config() {
+        let dir = crate::testdir::path("q3moe-config");
+        super::write_qwen3_moe(&dir).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let c = QwenConfig::from_json(raw.clone(), false).unwrap();
+        assert_eq!((c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size), (Some(16), 4, 128));
+        assert_eq!((c.shared_expert_intermediate_size, c.dense_intermediate_size), (0, 512));
+        assert!((0..3).all(|l| c.is_full(l) && c.is_dense_mlp(l) == (l == 1)));
+        assert!(!c.attn_output_gate && !c.zero_centered_norm && c.qk_norm && c.rotary_dim() == 128);
+        assert_eq!(c.rope_theta(), 1e6);
+        let with = |k: &str, v: serde_json::Value| {
+            let mut r = raw.clone();
+            r[k] = v;
+            QwenConfig::from_json(r, false)
+        };
+        // (Layer 1, the only odd one, is in `mlp_only_layers` too.)
+        let c = with("decoder_sparse_step", serde_json::json!(2)).unwrap();
+        assert!((0..3).all(|l| c.is_dense_mlp(l)), "{:?}", c.mlp_layer_types);
+        let mut r = raw.clone();
+        (r["decoder_sparse_step"], r["mlp_only_layers"]) = (serde_json::json!(2), serde_json::json!([]));
+        let c = QwenConfig::from_json(r, false).unwrap();
+        assert!((0..3).all(|l| c.is_dense_mlp(l) == (l != 1)), "{:?}", c.mlp_layer_types);
+        let c = with("mlp_only_layers", serde_json::json!([])).unwrap();
+        assert!((0..3).all(|l| !c.is_dense_mlp(l)));
+        assert!(with("num_experts", serde_json::json!(0)).unwrap().num_experts.is_none());
+        for (k, v) in [
+            ("norm_topk_prob", serde_json::json!(false)),
+            ("norm_topk_prob", serde_json::Value::Null),
+            ("decoder_sparse_step", serde_json::json!(0)),
+            ("moe_intermediate_size", serde_json::json!(0)),
+        ] {
+            assert!(with(k, v.clone()).is_err(), "{k} = {v}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The tiny Qwen3 MoE as llama.cpp's `qwen3moe` GGUF (float32, its values the folder's
+    /// bf16 ones) loads as the same model: the same config, and logits within float rounding
+    /// of the folder's after a prompt pass and steps; prompt passes split anywhere and one-token
+    /// steps give one pass's logits.
+    #[test]
+    fn qwen3_moe_gguf_matches_folder() {
+        let dir = crate::testdir::path("q3moe-gguf");
+        super::write_qwen3_moe(&dir).unwrap();
+        let gdir = dir.join("tiny-qwen3moe.gguf");
+        super::write_qwen3_moe_gguf(&dir, &gdir, &|_, _| None).unwrap();
+        let st = ModelFiles::open(&dir, true).unwrap();
+        let a = QwenModel::load(QwenConfig::load(&dir).unwrap(), &st, Quant::Bf16).unwrap();
+        let gg = ModelFiles::open(&gdir, true).unwrap();
+        let gc = QwenConfig::load(&gdir).unwrap();
+        assert_eq!(crate::config::model_type(&gdir).unwrap(), "qwen3_moe");
+        assert_eq!(
+            (gc.num_experts, gc.num_experts_per_tok, gc.moe_intermediate_size),
+            (Some(16), 4, 128)
+        );
+        assert!((0..3).all(|l| gc.is_dense_mlp(l) == (l == 1)), "{:?}", gc.mlp_layer_types);
+        let b = QwenModel::load(gc, &gg, Quant::Bf16).unwrap();
+        let p = toks(23, 4);
+        let (mut sa, mut sb) = (a.new_session(), b.new_session());
+        let (mut la, mut lb) = (a.forward(&mut sa, &p), b.forward(&mut sb, &p));
+        for i in 0..8 {
+            let scale = la.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let diff = la.iter().zip(&lb).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(diff <= 2e-2 * scale.max(1.0), "step {i}: {diff} of {scale}");
+            assert_eq!(argmax(&la), argmax(&lb), "step {i}");
+            let t = argmax(&la);
+            (la, lb) = (a.forward(&mut sa, &[t]), b.forward(&mut sb, &[t]));
+        }
+        // A pass split in two, and one-token steps, give the whole pass's logits.
+        let whole = a.forward(&mut a.new_session(), &p);
+        let mut s = a.new_session();
+        a.forward(&mut s, &p[..9]);
+        let split = a.forward(&mut s, &p[9..]);
+        let mut s = a.new_session();
+        let mut one = Vec::new();
+        for &t in &p {
+            one = a.forward(&mut s, &[t]);
+        }
+        for (what, l) in [("split", &split), ("steps", &one)] {
+            let diff = whole.iter().zip(l).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(diff <= 1e-3, "{what}: {diff}");
+        }
+        drop((a, b));
+        drop((st, gg));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

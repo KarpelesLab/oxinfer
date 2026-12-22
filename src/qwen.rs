@@ -2297,13 +2297,17 @@ impl<'a> QwenModel<'a> {
             if m.experts.act != crate::moe::Act::Silu || m.experts.down.iter().any(off) {
                 return None;
             }
-            // The plan routes by softmax and adds a gated shared expert (Qwen), or by sigmoid
-            // scores with a selection bias and adds an ungated one (MiniCPM5). MiniMax (sigmoid
-            // routing without a shared expert): CPU for now.
-            let shared = m.shared.as_ref()?;
+            // The plan routes by softmax and adds a gated shared expert (Qwen3.5), or none
+            // (Qwen3 MoE), or by sigmoid scores with a selection bias and adds an ungated one
+            // (MiniCPM5). MiniMax (sigmoid routing without a shared expert): CPU for now.
             let ne = m.experts.down.len();
+            match (&m.shared, &m.shared_gate, &m.route_bias) {
+                (None, None, None) if de.is_none() => {}
+                (Some(_), Some(_), None) | (Some(_), None, Some(_)) => {}
+                _ => return None,
+            }
             match (&m.shared_gate, &m.route_bias) {
-                (Some(_), Some(_)) | (None, None) => return None,
+                (Some(_), Some(_)) => return None,
                 (gate, bias) => g.ops.push(Op::Route {
                     x: hn,
                     router: &m.router,
@@ -2317,12 +2321,14 @@ impl<'a> QwenModel<'a> {
                     sigmoid: bias.as_ref().map(|(b, s)| (&b[..], *s)),
                 }),
             }
-            let shared_mode = if m.shared_gate.is_some() {
-                LinMode::AddGated(rlogits.at(ne))
-            } else {
-                LinMode::Add
-            };
-            mlp(g, shared, shared_mode, de)?;
+            if let Some(shared) = &m.shared {
+                let shared_mode = if m.shared_gate.is_some() {
+                    LinMode::AddGated(rlogits.at(ne))
+                } else {
+                    LinMode::Add
+                };
+                mlp(g, shared, shared_mode, de)?;
+            }
             let mut gate = Vec::with_capacity(ne);
             let mut up = Vec::with_capacity(ne);
             for gu in &m.experts.gate_up {
