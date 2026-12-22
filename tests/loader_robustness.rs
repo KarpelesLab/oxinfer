@@ -3784,20 +3784,56 @@ fn safetensors_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The tensors of a safetensors file the sweep mutates: all of them, or (a big file) 48 spread
-/// over it, its first and last included.
-fn shape_tensors(raw: &[u8]) -> Vec<String> {
+/// The tensors of a safetensors file the sweep mutates, each with the cases of [`shape_cases`]
+/// it gets: all of them (None) for every tensor of a small file and for 48 tensors spread over a
+/// big one (`SHAPE_TENSORS`; its first and last included), and one case (Some(k): the k-th,
+/// modulo their count) for each other tensor of a big file: every tensor is reshaped in a run.
+/// Which case a tensor gets turns with its place in the file and with `SHAPE_ROTATION` (0 by
+/// default), so that runs with other rotations try the other cases.
+fn shape_tensors(raw: &[u8]) -> Vec<(String, Option<usize>)> {
     let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
     let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + n]).unwrap();
-    let mut names: Vec<String> = header.keys().filter(|k| *k != "__metadata__").cloned().collect();
-    names.sort();
+    let names: Vec<String> = header.keys().filter(|k| *k != "__metadata__").cloned().collect();
     let max = std::env::var("SHAPE_TENSORS").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
-    if names.len() > max {
-        let k = names.len();
-        names = (0..max).map(|i| names[i * (k - 1) / (max - 1)].clone()).collect();
-        names.dedup();
+    let rotation = std::env::var("SHAPE_ROTATION").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    shape_plan(names, max, rotation)
+}
+
+/// [`shape_tensors`] of the tensors `names`, `max` of them swept whole.
+fn shape_plan(mut names: Vec<String>, max: usize, rotation: usize) -> Vec<(String, Option<usize>)> {
+    names.sort();
+    let k = names.len();
+    if k <= max {
+        return names.into_iter().map(|n| (n, None)).collect();
     }
+    let whole: std::collections::BTreeSet<usize> = (0..max).map(|i| i * (k - 1) / (max - 1).max(1)).collect();
     names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (n, (!whole.contains(&i)).then_some(i + rotation)))
+        .collect()
+}
+
+/// Every tensor of a big file is in [`shape_plan`]: the sampled ones with all their cases, the
+/// others with one, the cases turning along the file and with the rotation.
+#[test]
+fn shape_sweep_covers_every_tensor() {
+    let names: Vec<String> = (0..500).map(|i| format!("t.{i:03}")).collect();
+    let plan = shape_plan(names.clone(), 48, 0);
+    assert_eq!(plan.iter().map(|p| p.0.clone()).collect::<Vec<_>>(), names);
+    assert_eq!(plan.iter().filter(|p| p.1.is_none()).count(), 48);
+    assert!(plan[0].1.is_none() && plan[499].1.is_none());
+    // (Neighbours get different cases; another rotation gives each tensor another one.)
+    assert_ne!(plan[1].1.map(|k| k % 7), plan[2].1.map(|k| k % 7));
+    let turned = shape_plan(names.clone(), 48, 1);
+    assert!(plan.iter().zip(&turned).all(|(a, b)| a.1.is_none() == b.1.is_none()));
+    assert!(
+        plan.iter()
+            .zip(&turned)
+            .all(|(a, b)| a.1.is_none() || a.1.map(|k| k % 7) != b.1.map(|k| k % 7))
+    );
+    let small = shape_plan(names[..40].to_vec(), 48, 3);
+    assert!(small.len() == 40 && small.iter().all(|p| p.1.is_none()));
 }
 
 /// Tensors of a family's tiny files that crashed, hung or segfaulted the load or the first run
@@ -3972,7 +4008,7 @@ fn tensor_shapes_that_crashed_are_errors() {
 }
 
 #[test]
-#[ignore = "every tensor (48 of a big file) of the families' tiny safetensors files reshaped, the model loaded and run"]
+#[ignore = "every tensor of the families' tiny safetensors files reshaped (every way, or one way for most of a big file's), the model loaded and run"]
 fn sweep_tensor_shapes() {
     let only = std::env::var("SWEEP_ONLY").ok();
     static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
@@ -4004,12 +4040,23 @@ fn sweep_tensor_shapes() {
         let r = run(&dir);
         assert_eq!(r, Ok(true), "{name}: the fixture does not load");
         let files = safetensors_files(&dir);
-        eprintln!("{name}: one run in {:?}; {} files", t.elapsed(), files.len());
-        for f in files {
+        let plans: Vec<_> = files.iter().map(|f| shape_tensors(&std::fs::read(f).unwrap())).collect();
+        eprintln!(
+            "{name}: one run in {:?}; {} files, {} tensors ({} with every case)",
+            t.elapsed(),
+            files.len(),
+            plans.iter().map(Vec::len).sum::<usize>(),
+            plans.iter().flatten().filter(|p| p.1.is_none()).count()
+        );
+        for (f, plan) in files.into_iter().zip(plans) {
             let rel = f.strip_prefix(&dir).unwrap().display().to_string();
             let raw = std::fs::read(&f).unwrap();
-            for tensor in shape_tensors(&raw) {
-                for (what, b) in shape_cases(&raw, &tensor) {
+            for (tensor, pick) in plan {
+                let mut cases = shape_cases(&raw, &tensor);
+                if let Some(k) = pick {
+                    cases = vec![cases.swap_remove(k % cases.len())];
+                }
+                for (what, b) in cases {
                     let case = format!("{name} {rel} {tensor} {what}");
                     if std::env::var("SWEEP_CASE").is_ok_and(|c| !case.contains(&c)) {
                         continue;
