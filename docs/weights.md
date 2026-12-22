@@ -249,7 +249,7 @@ of such a repository still fetches the projector the first time; `--mmproj none`
 Architectures: `qwen35`
 (Qwen3.5 / 3.6 / 3.8), `qwen35moe`, `qwen3`, `qwen3moe` (Qwen3 MoE, see
 [Qwen3 MoE](qwen.md#qwen3-moe-qwen3-30b-a3b-qwen3-235b-a22b-qwen3-coder-30b-a3b)), `llama` (Llama 3.x, and Orpheus TTS, see
-[below](#llama-3-gguf)), `gemma4` (Gemma 4 text models, dense and 26B-A4B; see
+[below](#llama-3-gguf)), `gemma3` (Gemma 3 text models; see [below](#gemma-3-gguf)), `gemma4` (Gemma 4 text models, dense and 26B-A4B; see
 [Gemma 4 26B-A4B](gemma-4-26b.md#gemma-4-26b-a4b-moe)), `mistral-large4` (see
 [Mistral Large 4](mistral-large-4.md#mistral-large-4-1t-a52b), whose Pixtral `mmproj` file is read too), `deepseek4` and `deepseek41`
 (see [DeepSeek V4](deepseek-v4.md#deepseek-v4-flash)), `glm5-next` and `glm-dsa` (see
@@ -257,7 +257,8 @@ Architectures: `qwen35`
 [Kimi K3.1](kimi.md)), and `nemotron_h` and `nemotron_h_moe` (see
 [Nemotron 3.5](nemotron.md#the-language-model-nemotron-h)). The tokenizer and chat template come from the
 GGUF metadata (the rebuilt tokenizer matches Qwen3.8's `tokenizer.json` on 305 test texts, and
-Gemma 4's, a SentencePiece-style BPE with byte fallback, on this README and multilingual text), and
+Gemma 4's, a SentencePiece-style BPE with byte fallback, on this README and multilingual text;
+Gemma 3's is rebuilt from the SentencePiece scores, see [below](#gemma-3-gguf)), and
 llama.cpp's conversions are undone at load (`gguf.rs`): norms with the 1 folded in, `ssm_a`, the
 tiled Gated DeltaNet value-head order, separate 3D expert tensors, Llama's permuted query / key
 rows, Gemma 4's proportional RoPE stored as per-frequency divisors (`rope_freqs`). The `mmproj`
@@ -531,6 +532,71 @@ llama.cpp by more than the F16 file, but against the exact float32 forward pass 
 dequantized weights oxinfer is the closer of the two, so the gap comes from how the engines round
 intermediate values (both quantize activations to int8 for the integer dot products), not from a
 different reading of the weights.
+
+### Gemma 3 GGUF
+
+```sh
+./target/release/oxinfer --model ggml-org/gemma-3-4b-it-GGUF:Q4_K_M -p "Why is the sky blue?" --mmproj none
+```
+
+llama.cpp's `gemma3` files run on the Gemma 3 code path of the safetensors checkpoints
+(`Gemma3Model` in llama.cpp's `conversion/gemma.py` and `src/models/gemma3.cpp` read side by side
+with `gguf.rs`): the tensors are Gemma 4's dense names; every norm weight (the four per layer, the
+query and key norms, the final one) is stored with Gemma's `1 +` already added in float32 (read as
+stored, `gemma3_gguf`); the embedding is cut to the tokenizer's 262,144 rows (the 4B release has
+262,208) and tied to the head. From the metadata: sliding layers only where
+`attention.sliding_window` is there and positive, in the pattern of
+`attention.sliding_window_pattern` (default 6: five local layers, then a global one); the local
+layers' RoPE base `rope.freq_base_swa` (default 10,000) unscaled, the global layers'
+`rope.freq_base` (1,000,000) with the linear `rope.scaling.factor` (8 on 4B and up, none on 1B);
+queries scaled by `1 / sqrt(head_dim)`, by `1 / sqrt(hidden / heads)` on the 62-layer 27B (llama.cpp's
+rule, the release's `query_pre_attn_scalar` of 168); no final logit soft cap unless the file has
+one. The end tokens are `<eos>` and `<end_of_turn>` whichever the file names (ggml-org's files name
+`<eos>`, unsloth's `<end_of_turn>`).
+
+The tokenizer is stored as llama.cpp keeps SentencePiece models (`tokenizer.ggml.model` "llama":
+pieces, scores and types, no merges) and is rebuilt as transformers converts the release's model:
+the user-defined tokens with `▁` for the spaces the converter wrote, the added tokens' scores back
+to SentencePiece's 0 (the converter writes -1000), the merges every split of a piece into two
+pieces ordered by score, then longer left and right parts (transformers' `generate_merges`), and
+special tokens as the release marks them (control tokens but `<mask>` and `<unusedN>`). On the
+release's vocabulary this is its `tokenizer.json`: the same 262,144 pieces and the same 514,906
+merges in the same order, and the same ids as the safetensors checkpoint's tokenizer on a
+1,504-token text of whitespace runs, tabs, newlines, CJK, emoji, HTML tags and the turn tokens.
+The files' `tokenizer.chat_template` is the release's `chat_template.jinja` byte for byte (16/16
+conversations of `tools/chat_template_diff.py` rendered by it as oxinfer renders them), and the
+chat prompts (with and without a system prompt) are the safetensors checkpoint's, token for token.
+
+The vision tower is a separate `mmproj` file (SigLIP, projector `gemma3`); Gemma 3's tower is not
+implemented for any format here (the safetensors checkpoints run text only too), so the file is
+not read and image input is refused. A repository with one beside the model fetches it all the
+same (as for every GGUF repository; `--mmproj none` skips it).
+
+Agreement, December 2026 (google/gemma-3-1b-it and -4b-it: ggml-org's Q4_K_M files, unsloth's
+1B BF16 file, unsloth's bf16 safetensors copies of the releases; raw prompts of the first 300,
+1,500, 3,000 and 6,000 bytes of `docs/sessions.md`, 71 to 1,467 tokens after `<bos>`, past the
+1B's 512-token and the 4B's 1,024-token window; the last prompt token's distribution and 32 greedy
+tokens; Threadripper 9970X CPU and RTX 5080; llama.cpp built from master with float32 KV caches,
+`tools/llama_logits_dump.cpp`):
+
+| Check | Result |
+|---|---|
+| 1B BF16 GGUF vs the bf16 safetensors, oxinfer both, CPU | logits bit-identical (4/4), 32/32 greedy tokens |
+| 1B BF16 GGUF, oxinfer vs llama.cpp | KL 3e-5 to 7e-4, same top 10, top-10 log-probabilities within 0.054; 32/32 greedy tokens in 4/4 |
+| 1B Q4_K_M vs bf16 safetensors | KL 0.057 to 0.13 on the CPU, 0.026 to 0.15 with CUDA (llama.cpp on the same file: 0.044 to 0.23); same top 1 in 4/4 (llama.cpp 3/4) |
+| 1B Q4_K_M, oxinfer vs llama.cpp (same file) | top-10 log-probabilities 0.06 to 0.36 apart on average (0.19 to 0.95 at most; each is 0.32 to 0.52 from bf16 on average), same top 1 in 3/4 (the 4th the one where llama.cpp alone leaves bf16's top 1), CPU and CUDA alike |
+| 4B Q4_K_M vs bf16 safetensors | KL 0.006 to 0.17 on the CPU, 0.005 to 0.15 with CUDA (llama.cpp: 0.005 to 0.23); greedy tokens split from the bf16 ones where llama.cpp's split, in 4/4 |
+| 4B Q4_K_M, oxinfer vs llama.cpp | KL 3e-4 to 0.022 on the CPU, 2e-4 to 0.03 with CUDA; 32/32, 32/32, 19/32 and 7/32 greedy tokens the same on the CPU, with CUDA the same but 0/32 on the longest prompt (the near tie below) |
+| bf16 safetensors, CUDA vs CPU | 1B: KL below 5e-11; 4B: KL 1e-7 to 2.4e-6 (1,467 tokens, across the window); 32/32 greedy tokens in 8/8 |
+| Q4_K_M, CUDA vs CPU | 4B: the same 32 greedy tokens in 3/4 (the 4th a near tie, 0.26 / 0.25 against 0.27 / 0.24) |
+| M3 Ultra, Metal vs CPU | 1B bf16: KL 3e-7 to 2.3e-6, 32/32 greedy tokens in 4/4; Q4_K_M (1B, 4B): same top 1 in 7/8, top-10 log-probabilities within 0.02 to 0.4 on average |
+| M3 Ultra, Metal: multi-token passes vs one-token steps | not bit-identical once a global layer attends to more than 256 keys (any Gemma 3 checkpoint, not only GGUF): the one-token step's attention fused with the RoPE (`dec_attvr_*`) sums otherwise than the multi-token plan's; `OXINFER_DEC_ATTN_ROPE=0` gives the same bits; not fixed yet (`tests/gpu_gemma_ring.rs` runs Gemma 3 on CUDA only for now) |
+
+A tiny random checkpoint (`gemma3_tiny.rs`: the 5:1 pattern with a window of 16, linear scaling 8)
+and the GGUF file llama.cpp's converter would write of it give the same logits bit for bit with
+BF16 weights and within 5% with Q8_0 (`gemma3_tiny::tests`); in Q4_K_M's formats on CUDA its
+sliding-window rings, greedy chains on the device, verification passes and batched rows give the
+one-token steps' logits bit for bit (`tests/gpu_gemma_ring.rs`; on Metal see the table).
 
 ### GGUF LoRA adapters
 
