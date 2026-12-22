@@ -2369,6 +2369,8 @@ fn dequant_kind(kind: GgmlType) -> bool {
             | IQ2_S
             | IQ3_XXS
             | IQ3_S
+            | IQ1_S
+            | IQ1_M
             | Q1_0
             | Q2_0
             | PQ2_0
@@ -2389,10 +2391,24 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
         return false;
     }
     let (bs, ts) = (kind.block_size(), kind.type_size());
+    debug_assert_eq!(row.len(), n / bs * ts);
+    if grid_unpack(kind) {
+        // Eight super-blocks at a time unpacked in registers ([`unpack_grid`]: `decode_i8`'s
+        // values and scales), then scaled as below.
+        let mut q = [0i8; 8 * QK_K];
+        let mut s = [0f32; 8 * 16];
+        for (ci, chunk) in row.chunks(8 * ts).enumerate() {
+            unpack_grid(kind, chunk, q.as_mut_ptr(), s.as_mut_ptr());
+            let o = out.add(ci * 8 * QK_K);
+            for g in 0..chunk.len() / ts * 16 {
+                st16(o.add(16 * g), q.as_ptr().add(16 * g), _mm256_set1_ps(s[g]));
+            }
+        }
+        return true;
+    }
     let mut q = Q([0i8; QK_K]);
     let mut s = [0f32; 16];
     let mut m = [0f32; 16];
-    debug_assert_eq!(row.len(), n / bs * ts);
     for (bi, blk) in row.chunks_exact(ts).enumerate() {
         unpack(kind, blk, &mut q.0, &mut s, &mut m);
         let o = out.add(bi * bs);

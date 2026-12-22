@@ -2943,6 +2943,8 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: *const u8, n: usize, out: 
         GgmlType::IQ2_S => deq_sb16::<Iq2S>(row, n, out),
         GgmlType::IQ3_XXS => deq_sb16::<Iq3Xxs>(row, n, out),
         GgmlType::IQ3_S => deq_sb16::<Iq3S>(row, n, out),
+        GgmlType::IQ1_S => deq_sb16::<Iq1S>(row, n, out),
+        GgmlType::IQ1_M => deq_sb16::<Iq1M>(row, n, out),
         GgmlType::IQ4_XS => deq_iq4xs(row, n, out),
         GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::IQ4_NL => deq_b32(kind, row, n, out),
         _ => return false,
@@ -3089,6 +3091,30 @@ impl Sb16Exact for Iq3S {
             let db = d * (1 + 2 * ((*b.add(106 + ib / 2) >> (4 * (ib % 2))) & 0xF) as i32) as f32;
             s[2 * ib] = db;
             s[2 * ib + 1] = db;
+        }
+    }
+}
+
+// IQ1: `dl * (g +- 1/8)` with `dl = d * (2 s + 1)` is `(dl / 8) * (8 g +- 1)` in one rounding
+// (`dl` is exact: an f16 times an odd number below 16), so the unpacked values times these.
+impl Sb16Exact for Iq1S {
+    unsafe fn exact_scales(b: *const u8, s: &mut [f32; 16]) {
+        let d = f16p(b);
+        for ib in 0..8 {
+            let qh = rd16(b.add(34 + 2 * ib));
+            s[2 * ib] = d * (2 * ((qh >> 12) & 7) + 1) as f32 * 0.125;
+            s[2 * ib + 1] = s[2 * ib];
+        }
+    }
+}
+impl Sb16Exact for Iq1M {
+    unsafe fn exact_scales(b: *const u8, s: &mut [f32; 16]) {
+        let sc = [rd16(b.add(48)), rd16(b.add(50)), rd16(b.add(52)), rd16(b.add(54))];
+        let d = f16_to_f32((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+        for ib in 0..8 {
+            let sv = sc[ib / 2] >> (6 * (ib % 2));
+            s[2 * ib] = d * (2 * (sv & 7) + 1) as f32 * 0.125;
+            s[2 * ib + 1] = d * (2 * ((sv >> 3) & 7) + 1) as f32 * 0.125;
         }
     }
 }
