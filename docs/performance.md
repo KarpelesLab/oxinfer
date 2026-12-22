@@ -923,8 +923,8 @@ caches, unchanged.
 - **Uploads** (a session's first device step, a cut back past a ring, a copy freed for another
   session and made again) round the host's f32 rows on the host as the kernels do (`kv_to_half`,
   by all threads), so a session copied up holds the bits a session that ran the steps wrote; a half
-  host cache would go up as it is (no Qwen-family session has one with a GPU backend: `kv_cache=f16`
-  is the CPU's). The plans' layout key holds the half flags, so plans that decide differently keep
+  host cache goes up as it is (since [Half host caches](#half-host-caches-beside-half-device-copies-december-22),
+  the default). The plans' layout key holds the half flags, so plans that decide differently keep
   copies of their own.
 
 Within either setting the contracts hold: batched rows, chains and multi-token passes give the
@@ -995,9 +995,95 @@ RTX 5080, 1.78x at 32k on the GB10), prompts are level, and the distributions mo
 half caches' amount. The CPU keeps f32 caches by default: there the caches' bytes beside the weights'
 matter at long contexts only, and its sessions are not bounded by a card's memory.
 
-(Not done: half host caches beside half device copies, which would halve the host's memory too:
-the Qwen engine's `kv_cache=f16` is refused with a GPU backend, and the CUDA prefill steps' host
-copies are written as f32 rows. NVRTC now compiles 40 more kernels at backend start.)
+(Then not done: half host caches beside half device copies, see the next section. NVRTC now
+compiles 40 more kernels at backend start.)
+
+## Half host caches beside half device copies (December 22)
+
+With the device's KV copies half, the host's caches kept f32 rows: a long GPU session held twice
+the host memory its keys and values needed (Qwen3-8B at 16k: 5.5 GB on the host beside 2.8 GB on
+the card), every upload converted them, and the Qwen engine refused `kv_cache=f16` with a GPU
+backend. The host's caches of Qwen, Llama, Gemma and Nemotron-H sessions are now half by default
+where the device's copies are (`gpu::host_kv_half`: CUDA, and Metal on GPUs with matrix units, with
+`gpu_kv=f16`, the default); `kv_cache=f32|f16` decides when set (no longer refused with a GPU, and
+Gemma takes it too); `gpu_exact` and `gpu_kv=f32` keep f32 on both sides.
+
+- **It loses nothing the device kept.** The kernels round every key and value to half as they
+  write their copy (`kv_f2h`, Metal's `kv_store`), and the decode, verification, chain and prompt
+  passes read those. The host now rounds the step's f32 rows alike (`model::round_half`: to
+  nearest even, clamped to half's range, a NaN to its lower end, as `fmaxf` / `fminf` do), so its
+  rows are the device's bits: on the device, f32 and half host caches give the same logits bit for
+  bit (below). What changes is a pass the host runs over the caches (a fallback, the host layers of
+  a split, a short pass): it reads the rounded rows, as the device does, instead of the unrounded
+  ones only the host had.
+- **Copies.** Up: half rows as they are (CUDA's path existed; Metal's `KvMirror::store` copies
+  them into a half copy, widens them into an f32 one). Down: Metal's half rows as they are; CUDA's
+  steps bring the f32 rows down as before and the host rounds them as they go into the cache (the
+  prefill stager thread, `LayerCache::push_all`), the bits the device wrote. f32-only readers widen
+  the rows they take (`LayerCache::rows_f32`: LookAtMyQuant's engines, the per-op GPU prompt
+  attention).
+- **Snapshots** (saved sessions, the prompt cache, the states a server's requests share in memory,
+  `prompt_share`; a cluster's peers send no KV caches) write a half
+  cache's rows as half sections (`name.kh` / `name.vh`, half the bytes); f32 sections, older
+  snapshots', load into either kind (into a half cache rounded as the device rounds them).
+
+**Memory** (Qwen3-8B Q4_K_M on the RTX 5080, `examples/kv_half_check ... --host`: the host caches
+after the prompt, `QwenSession::cache_bytes`):
+
+| prompt | positions of room | f32 host rows | half host rows |
+|---|---|---|---|
+| 512 tokens | | 226.5 MB | 113.2 MB |
+| 16,384 tokens | 18,688 | 5,511.3 MB | 2,755.7 MB |
+| 32,768 tokens | 37,120 | 10,947 MB (288 KiB a position) | 5,474 MB |
+
+(32k by the room's size: the f32 run is past this machine's share of memory.)
+
+**Bits on the device.** `kv_half_check MODEL TEXT P 256 --host` (new: half device copies both
+runs, the host's caches f32 and half; the text of `docs/performance.md`, `docs/qwen.md` and
+`docs/sessions.md`): the logits at every one of the 257 positions (P = 512) and 129 (P = 16,384, 128
+tokens) the same bits, and the 256 / 128 greedy tokens the same.
+
+**A fallback's continuation.** `--fallback`: the prompt on the device, then the fed and greedy
+tokens on the host (`gpu::on_cpu`), with f32 and with half host caches; and each against the
+device's own continuation (its first 128 fed tokens):
+
+| | KL half vs f32 host (mean / median / max) | argmax agrees | greedy before the first difference | KL to the device's continuation: f32 host / half host |
+|---|---|---|---|---|
+| 512-token prompt, 256 tokens | 2.3e-4 / 5.4e-5 / 2.3e-3 | 256 / 257 | 57 / 256 | 1.32e-4 / 0.99e-4 |
+| 16,384-token prompt, 128 tokens | 2.3e-4 / 1.6e-4 / 1.8e-3 | 128 / 129 | 128 / 128 | 2.18e-4 / 2.35e-4 |
+
+The half caches' effect on the CPU (2.5e-4 to 7.7e-4 at x86-64 CPU decoding) and no further from
+what the device would have given than the f32 rows: equivalent. Hence the default. (`kv_cache=f32`
+for a host fallback over the unrounded rows; within either setting the contracts hold: rows,
+chains and verification give the one-token steps' bits.)
+
+**Speed** (`parity_bench MODEL pp=512,2048,16384 tg=128 reps=3 lookup=0 draft=none mtp=0 mmap=1
+kv_cache=f32|f16`, the two alternated, medians of 2 runs each):
+
+| | f32 host | half host |
+|---|---|---|
+| pp512 | 7482, 7459 | 7438, 7467 |
+| pp2048 | 7085, 7091 | 6995, 7194 |
+| pp16384 | 2126, 2042 | 3420, 3581 |
+| tg128 | 152.9, 154.3 | 154.3, 154.5 |
+
+A 16k prompt reads 1.6-1.7x faster: the host writes 2.8 GB of new rows instead of 5.5 (the first
+write of each page a fault), under the chunks' kernels. Prompts to 2k and decoding are level.
+
+Verified: `tests/cuda_host_half.rs` (new: on the device the same bits with both host precisions,
+half the host bytes, a half session saved and read back decodes on with the same bits, host steps
+between device steps within 1.1e-3 log-probability of an f32 host session's), `cuda_hybrid` (the
+host-only reference with the caches the device implies: the full-card fallback still the CPU's
+bits), `cargo test --release --lib cuda::`, `cuda_chain`, `cuda_rows_split`, `cuda_qwen4`,
+`cuda_states_kept`, `cuda_mtp`, `cuda_plain_turn`, `gpu_gemma_ring`, `gpu_qwen3_moe`,
+`cuda_host_fallback`, `cuda_plan_room`, `cuda_kv_room`, the `server::` and `snapshot::` tests.
+Metal: the M3 Ultra has no matrix units, so its copies stay f32 and so its host caches by default
+(`gpu_chain`, `gpu_draft_plain_bits`, `metal_families`, `gpu_gemma_ring` pass); with
+`OXINFER_GPU_KV_ANY=1` (half copies, half host caches) `gpu_chain`, `gpu_draft_plain_bits` and
+`gpu_gemma_ring` pass (`metal_families` does not with that variable, before this change too). There
+the prompts run without prefill plans (their half attention is the matrix units'), so the host
+reads the caches for them and f32 and half host caches do not give the same bits as they do on
+CUDA. Not measured on an M5.
 
 ## Models larger than the card (December 22)
 

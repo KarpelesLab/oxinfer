@@ -4,9 +4,14 @@
 //! next-token distribution from the f32 run's (the whole vocabulary) and whether their argmax
 //! agrees. Then both generate greedily from the prompt: how many tokens agree before the first
 //! difference. `cargo run --release --example kv_half_check -- MODEL TEXT_FILE [PROMPT_TOKENS]
-//! [TOKENS] [q8|q4] [--gpu]` (a Qwen-family or Llama GGUF / checkpoint; defaults 2048 and 256).
+//! [TOKENS] [q8|q4] [--gpu|--host|--fallback]` (a Qwen-family or Llama GGUF / checkpoint;
+//! defaults 2048 and 256).
 //! With `--gpu`, both runs on the GPU backend, its device copies of the caches as f32 rows and
 //! as half ones (`gpu_kv`, [`oxinfer::gpu::set_kv_half`]; the host's caches f32 in both).
+//! With `--host`, both runs on the GPU backend with half device copies, the host's caches f32
+//! and half (`kv_cache`); with `--fallback`, the same, but the prompt alone on the GPU and the fed
+//! and greedy tokens on the host (a host fallback's continuation, [`oxinfer::gpu::on_cpu`]).
+//! Also prints the host caches' bytes after the prompt.
 
 use oxinfer::model::Quant;
 use oxinfer::qwen::QwenModel;
@@ -32,12 +37,21 @@ fn argmax(v: &[f32]) -> u32 {
     v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32
 }
 
-/// The logits after the prompt and after each fed token, and the greedy continuation.
-fn run(m: &QwenModel, prompt: &[u32], feed: &[u32]) -> (Vec<Vec<f32>>, Vec<u32>) {
+/// The logits after the prompt and after each fed token, and the greedy continuation (the
+/// steps after the prompt on the CPU with `host`).
+fn run(m: &QwenModel, prompt: &[u32], feed: &[u32], host: bool) -> (Vec<Vec<f32>>, Vec<u32>) {
+    let step = |s: &mut oxinfer::qwen::QwenSession, t: u32| {
+        if host {
+            oxinfer::gpu::on_cpu(|| m.forward(s, &[t]))
+        } else {
+            m.forward(s, &[t])
+        }
+    };
     let mut s = m.new_session();
     let mut rows = vec![m.forward(&mut s, prompt)];
+    println!("host caches after the prompt: {:.1} MB", s.cache_bytes() as f64 / 1e6);
     for &t in feed {
-        rows.push(m.forward(&mut s, &[t]));
+        rows.push(step(&mut s, t));
     }
     // (One session's caches at a time: a GPU's copies of two long ones may not fit.)
     drop(s);
@@ -47,16 +61,17 @@ fn run(m: &QwenModel, prompt: &[u32], feed: &[u32]) -> (Vec<Vec<f32>>, Vec<u32>)
     for _ in 0..feed.len() {
         let t = argmax(&l);
         out.push(t);
-        l = m.forward(&mut s, &[t]);
+        l = step(&mut s, t);
     }
     (rows, out)
 }
 
 fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1);
-    let usage = "usage: kv_half_check MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS] [q8|q4] [--gpu]";
-    let gpu = std::env::args().any(|a| a == "--gpu");
-    let mut args = args.filter(|a| a != "--gpu");
+    let usage = "usage: kv_half_check MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS] [q8|q4] [--gpu|--host|--fallback]";
+    let flag = |f: &str| std::env::args().any(|a| a == f);
+    let (gpu, host, fallback) = (flag("--gpu"), flag("--host"), flag("--fallback"));
+    let mut args = args.filter(|a| !a.starts_with("--"));
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
     let np: usize = args.next().map_or(Ok(2048), |s| s.parse())?;
@@ -79,15 +94,46 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(oxinfer::gpu::active().is_some(), "no GPU backend");
         // (The plans read the setting when they are made: a model of its own each.)
         oxinfer::gpu::set_kv_half(Some(false));
-        (full, gf) = run(&load()?, prompt, feed);
+        let mut m = load()?;
+        m.set_kv_half(false)?;
+        (full, gf) = run(&m, prompt, feed, false);
+        drop(m);
         oxinfer::gpu::set_kv_half(Some(true));
-        (half, gh) = run(&load()?, prompt, feed);
+        let mut m = load()?;
+        m.set_kv_half(false)?;
+        (half, gh) = run(&m, prompt, feed, false);
+    } else if host || fallback {
+        oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
+        anyhow::ensure!(oxinfer::gpu::active().is_some(), "no GPU backend");
+        oxinfer::gpu::set_kv_half(Some(true));
+        let mut m = load()?;
+        m.set_kv_half(false)?;
+        (full, gf) = run(&m, prompt, feed, fallback);
+        m.set_kv_half(true)?;
+        (half, gh) = run(&m, prompt, feed, fallback);
+        if fallback {
+            // Each fallback against the device's own continuation (half copies, half host).
+            let (dev, _) = run(&m, prompt, &feed[..feed.len().min(128)], false);
+            for (what, rows) in [("f32", &full), ("half", &half)] {
+                let k: Vec<f64> = dev.iter().zip(rows.iter()).map(|(p, q)| kl(p, q)).collect();
+                println!(
+                    "fallback with {what} host caches against the device's continuation ({} positions): KL mean {:.2e}",
+                    k.len(),
+                    k.iter().sum::<f64>() / k.len() as f64
+                );
+            }
+        }
     } else {
         let mut m = load()?;
-        (full, gf) = run(&m, prompt, feed);
+        (full, gf) = run(&m, prompt, feed, false);
         m.set_kv_half(true)?;
-        (half, gh) = run(&m, prompt, feed);
+        (half, gh) = run(&m, prompt, feed, false);
     }
+    let bitwise = full
+        .iter()
+        .zip(&half)
+        .all(|(p, q)| p.iter().map(|x| x.to_bits()).eq(q.iter().map(|x| x.to_bits())));
+    println!("logits the same bits at every position: {bitwise}");
     let k: Vec<f64> = full.iter().zip(&half).map(|(p, q)| kl(p, q)).collect();
     let agree = full.iter().zip(&half).filter(|(p, q)| argmax(p) == argmax(q)).count();
     let mut s = k.clone();
