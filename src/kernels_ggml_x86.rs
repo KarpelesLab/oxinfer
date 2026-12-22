@@ -1249,7 +1249,21 @@ const PF_ROWS: usize = 4;
 /// AVX-512 BW, VNNI and VBMI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vbmi,avx2,fma,f16c")]
 unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    let xxs = m.kind == GgmlType::IQ3_XXS;
+    if m.kind == GgmlType::IQ3_XXS {
+        rows_iq3_of::<TC, true>(m, x, y, ys, r0, r1)
+    } else {
+        rows_iq3_of::<TC, false>(m, x, y, ys, r0, r1)
+    }
+}
+
+/// [`rows_iq3`] for IQ3_XXS (`XXS`) or IQ3_S, compiled for each format rather than testing it at
+/// run time. kernel_bench, one thread, 4096 x 4096, ns per 256 weights, before -> after: IQ3_XXS
+/// t1 6.9 -> 6.0, t2 5.5 -> 4.5; IQ3_S t1 9.1 -> 8.5 (the fifth round's [`PairFolds`] had taken
+/// it from 8.5 to 9.0), t2 6.6 -> 5.8. (A [`Folds`] per row for IQ3_S instead: t1 8.35, t2 6.2,
+/// and the same whole-model speeds; December 22, sixth round in docs/performance.md.)
+#[inline(always)]
+unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    let xxs = XXS;
     let ts = m.kind.type_size();
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let n = m.n_in;
