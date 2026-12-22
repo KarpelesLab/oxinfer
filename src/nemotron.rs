@@ -768,7 +768,7 @@ pub struct NemotronModel<'a> {
     /// DGX Spark's 131 GB do not hold 62 GB more of them for the device.
     pub host_only: bool,
     /// New sessions' attention caches store half keys and values (`kv_cache=f16`; None: half
-    /// where the device's copies are, [`crate::gpu::host_kv_half`], unless [`Self::host_only`]).
+    /// where the device's copies are, [`crate::gpu::session_kv_half`], unless [`Self::host_only`]).
     pub kv_half: Option<bool>,
     /// The GPU decode plan (`crate::gpu::decode`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
@@ -1163,9 +1163,11 @@ impl<'a> NemotronModel<'a> {
                         ssm: PageVec::zeroed(c.mamba_inner() * c.ssm_state_size),
                     },
                     Mixer::Attn(_) => {
-                        // (Half where the device's copies are, `crate::gpu::host_kv_half`; not
-                        // for a model kept off the device, whose passes are the CPU's.)
-                        let half = self.kv_half.unwrap_or_else(|| !self.host_only && crate::gpu::host_kv_half());
+                        // (Half where the device's copies are, `crate::gpu::session_kv_half`;
+                        // not for a model kept off the device, whose passes are the CPU's.)
+                        let half = self
+                            .kv_half
+                            .unwrap_or_else(|| !self.host_only && crate::gpu::session_kv_half(|| !self.gpu_plans.never(0)));
                         let mut kv = LayerCache::new_with(c.num_key_value_heads, c.head_dim, half);
                         if let Some(n) = c.context_length {
                             kv.set_limit(n);

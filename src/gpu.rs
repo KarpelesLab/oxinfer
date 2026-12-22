@@ -953,12 +953,26 @@ static DEFER_EXPERT_RELEASE: AtomicU8 = AtomicU8::new(0);
 /// device's bits (rounded alike: to nearest even, clamped to half's range) in half the memory;
 /// they go up to a half copy as they are, and come down as they are (Metal) or as the step's
 /// f32 rows rounded on the host (CUDA). f32 with [`exact_attention`] or `gpu_kv=f32`, without
-/// device decoding ([`decode_enabled`]: no copies) and without a GPU.
+/// device decoding ([`decode_enabled`]: no copies) and without a GPU; a model's sessions ask
+/// [`session_kv_half`], f32 too where that model's steps stay on the host.
 /// Inside [`on_cpu_alike`]: the device's answer, taken as the scope began.
 pub fn host_kv_half() -> bool {
     KV_HALF_HERE
         .with(|c| c.get())
         .unwrap_or_else(|| decode_enabled() && active().is_some_and(|b| b.kv_half_copies()))
+}
+
+/// [`host_kv_half`] for a new session of a model whose attention has device copies only where
+/// `device` says so (its steps decode on the device: not a streamed model decoding on the CPU,
+/// nor one kept on the host, nor one whose decode plan cannot be built). Without them the
+/// host's rows are the attention's only ones and stay f32: the CPU's steps of half caches
+/// round every key and value for nothing the device reads. Inside [`on_cpu_alike`]: the
+/// scope's answer, `device` not asked (the comparison's other half had the device's copies).
+pub fn session_kv_half(device: impl FnOnce() -> bool) -> bool {
+    match KV_HALF_HERE.with(|c| c.get()) {
+        Some(half) => half,
+        None => host_kv_half() && device(),
+    }
 }
 
 thread_local! {

@@ -664,6 +664,18 @@ impl<'a> Model<'a> {
             && self.layers.iter().any(|l| l.moe.is_some())
     }
 
+    /// Whether new sessions' attention will have device copies ([`crate::gpu::session_kv_half`]):
+    /// the model decodes on the device (not streamed with device decoding off, nor streamed
+    /// with on-demand experts measured faster on the CPU), and its plan was not found
+    /// impossible (a plan not asked for yet is taken to be possible; one without room is asked
+    /// for again).
+    pub(super) fn device_kv(&self) -> bool {
+        let settled_cpu = self.choosing_device() && !self.stream_choice.measuring() && !self.stream_choice.want_gpu();
+        // (A model split between host and device asks for no plan of all of its layers: its
+        // device layers have copies.)
+        self.gpu_decode_on() && !settled_cpu && !self.gpu_plans.never(0)
+    }
+
     /// Whether the model's decode plans have room on the device ([`crate::gpu::decode::PlanRoom`]).
     pub(crate) fn plan_room(&self) -> std::sync::Arc<crate::gpu::decode::PlanRoom> {
         self.gpu_plans.room()

@@ -1685,7 +1685,7 @@ pub struct Model<'a> {
     /// the LM head (see [`Model::stream_units`]).
     stream: Option<crate::stream::StreamHook>,
     /// New sessions' attention caches store half keys and values ([`Model::set_kv_half`];
-    /// None: [`crate::gpu::host_kv_half`] decides, as each session is made).
+    /// None: [`crate::gpu::session_kv_half`] decides, as each session is made).
     kv_half: Option<bool>,
     /// Single-token decoding on the GPU (see `model_gpu.rs`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
@@ -2908,8 +2908,8 @@ impl<'a> Model<'a> {
     /// (`kv_cache=f16`) rather than f32: half the memory and half the bytes a decode step reads
     /// per cached position, the scores and outputs computed in f32 from the rounded values. On
     /// the CPU, and with a GPU backend, whose device copies of half caches take the rows as
-    /// they are (the default there when the device's copies are half,
-    /// [`crate::gpu::host_kv_half`]). Not for bidirectional encoders.
+    /// they are (the default there when the device's copies are half and the model decodes on
+    /// the device, [`crate::gpu::session_kv_half`]). Not for bidirectional encoders.
     pub fn set_kv_half(&mut self, on: bool) -> Result<()> {
         if on && self.cfg.bidirectional() {
             bail!("kv_cache=f16 is not supported for this model");
@@ -2921,7 +2921,7 @@ impl<'a> Model<'a> {
     /// Whether a session made now has half attention caches ([`Self::set_kv_half`]).
     pub fn kv_half(&self) -> bool {
         self.kv_half
-            .unwrap_or_else(|| crate::gpu::host_kv_half() && !self.cfg.bidirectional())
+            .unwrap_or_else(|| !self.cfg.bidirectional() && crate::gpu::session_kv_half(|| self.device_kv()))
     }
 
     pub fn new_session(&self) -> Session {

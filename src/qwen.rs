@@ -269,7 +269,7 @@ pub struct QwenModel<'a> {
     /// The whole model, or one side of a model split across two machines ([`crate::split`]).
     pub(crate) part: Part,
     /// New sessions' attention caches store half keys and values ([`Self::set_kv_half`]; None:
-    /// [`crate::gpu::host_kv_half`] decides, as each session is made).
+    /// [`crate::gpu::session_kv_half`] decides, as each session is made).
     kv_half: Option<bool>,
     /// A LookAtMyQuant pack's output head (row buckets of different formats), which computes the
     /// logits in place of `lm_head` (then empty; see [`crate::lamq`]).
@@ -1659,8 +1659,8 @@ impl<'a> QwenModel<'a> {
     /// (`kv_cache=f16`) rather than f32: half the memory and half the bytes a decode step reads
     /// per cached position, the scores and outputs computed in f32 from the rounded values. On
     /// the CPU, and with a GPU backend, whose device copies of half caches take the rows as
-    /// they are (the default there when the device's copies are half,
-    /// [`crate::gpu::host_kv_half`]). Not for the models whose attention reads the cache other
+    /// they are (the default there when the device's copies are half and the model decodes on
+    /// the device, [`crate::gpu::session_kv_half`]). Not for the models whose attention reads the cache other
     /// ways (Qwen4-Exp, MiniMax M3's indexer, bidirectional encoders).
     pub fn set_kv_half(&mut self, on: bool) -> Result<()> {
         if on && !self.kv_half_fits() {
@@ -1681,7 +1681,8 @@ impl<'a> QwenModel<'a> {
 
     /// Whether a session made now has half attention caches ([`Self::set_kv_half`]).
     pub fn kv_half(&self) -> bool {
-        self.kv_half.unwrap_or_else(|| crate::gpu::host_kv_half() && self.kv_half_fits())
+        self.kv_half
+            .unwrap_or_else(|| self.kv_half_fits() && crate::gpu::session_kv_half(|| self.device_kv()))
     }
 
     /// The `mtp.*` modules of the attached LoRA adapters, for the MTP layer
@@ -2560,6 +2561,16 @@ impl<'a> QwenModel<'a> {
     /// any) may be decoded there ([`crate::gpu::stream_decode_enabled`]).
     fn gpu_decode_on(&self) -> bool {
         crate::gpu::decode_enabled() && !self.cfg.bidirectional && (self.stream.is_none() || crate::gpu::stream_decode_enabled())
+    }
+
+    /// Whether new sessions' attention will have device copies ([`crate::gpu::session_kv_half`]):
+    /// the model decodes on the device (not streamed with device decoding off, nor streamed
+    /// with on-demand experts measured faster on the CPU), and its plan was not found
+    /// impossible (a plan not asked for yet is taken to be possible; one without room is asked
+    /// for again; a model split between host and device asks for none of all of its layers).
+    fn device_kv(&self) -> bool {
+        let settled_cpu = self.choosing_device() && !self.stream_choice.measuring() && !self.stream_choice.want_gpu();
+        self.gpu_decode_on() && !settled_cpu && !self.gpu_plans.never(0)
     }
 
     /// Whether the model's decode plans have room on the device ([`crate::gpu::decode::PlanRoom`]).

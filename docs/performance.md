@@ -1008,7 +1008,16 @@ where the device's copies are (`gpu::host_kv_half`: CUDA, and Metal on GPUs with
 `gpu_kv=f16`, the default); `kv_cache=f32|f16` decides when set (no longer refused with a GPU, and
 Gemma takes it too); `gpu_exact` and `gpu_kv=f32` keep f32 on both sides, and the host's caches
 are f32 without device decoding (`gpu_decode=0`: no copies) and for a Nemotron-H model kept off
-the device (`host_only`).
+the device (`host_only`). Since December 23 a model's sessions are also f32 where that model's
+steps stay on the host (`gpu::session_kv_half`): streamed from storage with device decoding off
+(`OXINFER_STREAM_GPU=0`) or measured faster on the CPU (streamed MoE models choosing their
+device), and once its decode plan was found impossible to build (a plan that found no room is
+asked for again, so its sessions stay half; a model's first session is made before its plan is
+first asked for and stays half; a model split between host and device keeps half rows, its device
+layers having copies). The tiny Qwen3 streamed on CUDA, whose plan declines the streamed
+matrices: f32 with device decoding off, half until the first prompt asks for the plan, f32 after
+(`tests/cuda_host_half.rs`). Inside `gpu::on_cpu_alike` (a comparison's CPU half) the device's
+precision holds whatever the model.
 
 - **It loses nothing the device kept.** The kernels round every key and value to half as they
   write their copy (`kv_f2h`, Metal's `kv_store`), and the decode, verification, chain and prompt

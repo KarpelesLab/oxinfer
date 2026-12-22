@@ -121,7 +121,8 @@ pub struct EngineOptions {
     /// [`crate::inkling::KvCache::auto`]. Qwen, Llama and Gemma models: `f32` or `f16` (see
     /// [`crate::qwen::QwenModel::set_kv_half`], [`crate::model::Model::set_kv_half`]); by
     /// default f16 where a GPU's plans keep half device copies (`gpu_kv`, not `gpu_exact`), whose
-    /// kernels round the keys and values alike, else f32 ([`crate::gpu::host_kv_half`]).
+    /// kernels round the keys and values alike, and the model decodes there, else f32
+    /// ([`crate::gpu::session_kv_half`]).
     pub kv_cache: Option<crate::inkling::KvCache>,
     /// Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token prediction layer
     /// (greedy and sampled; the tokens of plain decoding, also from a seed). Also on, unless `draft` is set

@@ -1922,6 +1922,13 @@ impl PlanCache {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(k, _)| *k == key)
     }
 
+    /// Whether the plan for `key` was asked for and cannot be built (not for want of room on
+    /// the device, which is tried again): the model's steps are the host's for good.
+    pub fn never(&self, key: u64) -> bool {
+        let v = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        v.iter().any(|(k, p)| *k == key && p.is_none()) && !self.2.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(k, _)| *k == key)
+    }
+
     /// How long a plan that found no room on the device stays None before it is built again
     /// (at the soonest: once the device also has [`ROOM_GROWTH_MB`] more free).
     pub const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2442,5 +2449,19 @@ mod hybrid_tests {
         let free = 4 * gb + gb / 2 - r.margin - gb / 4;
         assert_eq!(from, hybrid_from(&r.with_layers(&layer), 4, free));
         assert_eq!(from, 1);
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_that_cannot_be_built_is_never() {
+        let c = PlanCache::default();
+        // (Not asked for yet: taken to be possible.)
+        assert!(!c.never(0));
+        assert!(c.get(0, || None).is_none());
+        assert!(c.never(0) && !c.never(1));
     }
 }

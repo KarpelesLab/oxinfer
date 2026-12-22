@@ -9,7 +9,10 @@
 //!   one decodes on with the same bits, its rows going up as they are;
 //! - steps on the host (`gpu::on_cpu`, a host fallback) over the half caches continue, and the
 //!   device takes the session back after them: the logits stay within rounding of an f32 host
-//!   session that did the same.
+//!   session that did the same;
+//! - a model streamed from storage that decodes on the CPU (`gpu::set_stream_decode(false)`:
+//!   no device copies) keeps f32 host caches, as one whose decode plan cannot be built; half
+//!   ones where it decodes on the device (`gpu::session_kv_half`).
 //!
 //! Skipped without an NVIDIA GPU unless OXINFER_REQUIRE_CUDA=1. Its own test binary: it
 //! installs the process-wide GPU backend.
@@ -146,4 +149,60 @@ fn half_host_caches_keep_the_device_bits_save_and_fall_back() {
         assert!(worst < 2e-2, "{name}: {worst}");
     }
     std::fs::remove_dir_all(&tmp).ok();
+}
+
+#[test]
+fn host_caches_stay_f32_where_the_steps_are_the_hosts() {
+    let plat = oxinfer::platform::detect();
+    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
+    let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+        assert!(
+            !std::env::var("OXINFER_REQUIRE_CUDA").is_ok_and(|v| v == "1"),
+            "the CUDA release check requires a working NVIDIA device"
+        );
+        eprintln!("no CUDA device: skipped");
+        return;
+    };
+    if !oxinfer::gpu::host_kv_half() {
+        eprintln!("the device's KV copies are f32 here (gpu_kv=f32 or exact attention): skipped");
+        return;
+    }
+    let dir = oxinfer::testdir::path("cuda-host-half-streamed");
+    oxinfer::qwen::tiny::write_dense_device(&dir, false).unwrap();
+    // (Mapped: streaming reads the files' pages.)
+    let files = ModelFiles::open(&dir, false).unwrap();
+    let mut m = QwenModel::load(oxinfer::config::QwenConfig::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();
+    let _s = oxinfer::stream::attach_qwen(&mut m, None, &[&files], 0, oxinfer::stream::StreamOptions::default()).unwrap();
+    let prompt: Vec<u32> = (0..40u32).map(|j| (j * 97 + 5) % 256).collect();
+    // Decoding on the CPU (`gpu::set_stream_decode(false)`): no device copies, so f32 rows
+    // (the host's attention reads them as they are).
+    oxinfer::gpu::set_stream_decode(Some(false));
+    let host = m.kv_half();
+    let mut f = m.new_session();
+    let rows = m.forward(&mut f, &prompt);
+    let f32_bytes = f.cache_bytes();
+    // (Like-for-like with a device that decodes: `on_cpu_alike` keeps the device's half.)
+    let alike = oxinfer::gpu::on_cpu_alike(|| m.kv_half());
+    oxinfer::gpu::set_stream_decode(None);
+    assert!(!host, "a streamed model decoding on the CPU: f32 host caches");
+    assert!(alike, "inside on_cpu_alike: the device's precision");
+    assert!(rows.iter().all(|x| x.is_finite()));
+    // Decoding on the device (the default): half while its plan is not known to be
+    // impossible, then as the plan was built. (CUDA's plans decline this tiny model's
+    // streamed matrices, December 2026: its steps are the host's, and so f32 again.)
+    assert!(m.kv_half(), "a streamed model to decode on the device: half host caches");
+    let mut h = m.new_session();
+    m.forward(&mut h, &prompt);
+    assert!(h.cache_bytes() * 10 <= f32_bytes * 6, "{} vs {f32_bytes}", h.cache_bytes());
+    let plan = m.gpu_decode_available();
+    eprintln!("streamed tiny Qwen3: a decode plan on the device: {plan}");
+    assert_eq!(
+        m.kv_half(),
+        plan,
+        "half host caches where the plan is, f32 where it cannot be built"
+    );
+    drop((h, f));
+    m.set_stream(None);
+    drop(m);
+    std::fs::remove_dir_all(&dir).ok();
 }
