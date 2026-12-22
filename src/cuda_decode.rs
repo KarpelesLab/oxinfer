@@ -2491,8 +2491,9 @@ impl CudaBackend {
         // The recurrence with a block per value head (`dgdn_seqb`, in `dgdn_seq`'s order): on a
         // unified-memory device from 32 value heads on, where a warp per state column leaves
         // its few SMs many more blocks than they hold (DGX Spark, the rule of a 512-token step:
-        // Qwen3.5-9B's 32 heads and Qwen3.8-27B's 48, docs/platforms.md; Qwen3.5-0.8B's 16 are
-        // level and keep the warps). `OXINFER_CUDA_GDN_SPLIT=block` / `warp` takes one always.
+        // Qwen3.5-9B's 32 heads and Qwen3.8-27B's 48, docs/platforms.md; Qwen3.5-0.8B's 16 were
+        // level and take the chunks below). `OXINFER_CUDA_GDN_SPLIT=block` / `warp` takes one
+        // always.
         let gdn_block = |r: &crate::gpu::decode::GdnRule| {
             r.hdk / 32 * r.hdv <= 512
                 && r.hdk <= 256
@@ -2503,18 +2504,16 @@ impl CudaBackend {
                 }
         };
         // The chunked rule (`dgdn_ca_HDK` / `dgdn_cb_HDK_JW`) where the recurrence would be a
-        // warp per column (fast plans, the rule split), on a discrete card (not measured on a
-        // unified-memory device: `OXINFER_CUDA_GDN_SPLIT=chunk` takes it there too): the
-        // state's columns a block takes, so that the blocks are about as many as the SMs (each
-        // holds one: up to 94 KB of shared memory). `OXINFER_CUDA_GDN_SPLIT=warp` keeps the
-        // warps; `OXINFER_CUDA_GDN_JW=16`, `32` or `64` takes that width.
+        // warp per column (fast plans, the rule split; a unified-memory device's heads of 32
+        // and more keep the block per head, which `OXINFER_CUDA_GDN_SPLIT=chunk` overrides):
+        // the state's columns a block takes, so that the blocks are about as many as the SMs
+        // (each holds one: up to 94 KB of shared memory). On a DGX Spark, a 512-token step of
+        // Qwen3.5-0.8B 11.2k -> 12.3k tok/s against the warps, Qwen3.5-4B Q4_K_M 4.41k with the
+        // block per head against 4.35k (docs/performance.md). `OXINFER_CUDA_GDN_SPLIT=warp`
+        // keeps the warps; `OXINFER_CUDA_GDN_JW=16`, `32` or `64` takes that width.
         let gdn_jw: Option<u32> = std::env::var("OXINFER_CUDA_GDN_JW").ok().and_then(|v| v.parse().ok());
         let gdn_chunk = |r: &crate::gpu::decode::GdnRule| -> Option<u32> {
-            let on = match gdn_split.as_str() {
-                "" => !super::integrated(),
-                "chunk" => true,
-                _ => false,
-            };
+            let on = matches!(gdn_split.as_str(), "" | "chunk");
             if !(pf && fast_gemm && on && !gdn_block(r) && matches!(r.hdk, 32 | 64 | 128) && r.hdv.is_multiple_of(16)) {
                 return None;
             }
