@@ -353,6 +353,7 @@ impl Pipeline {
                 cfg.num_hidden_layers
             );
         }
+        crate::tokenizer::check_ids(&ids, cfg.vocab_size, "the text encoder")?;
         let model = crate::qwen::QwenModel::load(cfg, &files, Quant::Bf16)?;
         let mut sess = model.new_session();
         sess.capture = vec![49];

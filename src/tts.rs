@@ -793,7 +793,9 @@ impl Speaker {
             Some(hd) => Some(hd),
             None => gguf_audio_head(fr, &head_name, model.cfg.vocab_size, h)?,
         };
-        let tok = crate::engine::load_tokenizer(dir)?;
+        let mut tok = crate::engine::load_tokenizer(dir)?;
+        // (Ids past the language model's embedding table are refused.)
+        tok.set_id_limit(Some(model.cfg.vocab_size));
         let snac = Snac::load(
             snac_dir,
             &SnacOptions {

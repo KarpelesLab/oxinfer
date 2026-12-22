@@ -180,3 +180,27 @@ fn added_tokens_that_read_the_same_take_the_first() {
         }
     }
 }
+
+#[test]
+fn ids_past_the_limit_are_refused() {
+    let mut t = tok(r#"{
+        "added_tokens": [{"id": 4, "content": "<|end|>", "special": true, "normalized": false}],
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3}, "merges": ["a b"]}
+    }"#);
+    assert_eq!(t.encode("ab<|end|>", false).unwrap().get_ids(), [3, 4]);
+    t.set_id_limit(Some(4));
+    assert_eq!(t.encode("ab", false).unwrap().get_ids(), [3]);
+    assert!(t.encode_ids(vec![3, 4]).is_err());
+    assert!(t.encode_literal("ab").is_ok());
+    assert_eq!(t.token_to_id("<|end|>"), None);
+    assert_eq!(t.added_token_to_id("<|end|>"), None);
+    assert_eq!(t.token_to_id("ab"), Some(3));
+    t.set_id_limit(Some(3));
+    assert!(t.encode_literal("ab").is_err());
+    assert!(t.encode("ab", false).is_err());
+    t.set_id_limit(None);
+    assert_eq!(t.token_to_id("<|end|>"), Some(4));
+    assert!(check_ids(&[0, 5], 6, "x").is_ok());
+    assert!(check_ids(&[6], 6, "x").is_err());
+}

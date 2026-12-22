@@ -583,6 +583,7 @@ impl Pipeline {
     pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<f32>> {
         let te = self.text.as_ref().context("text encoder not loaded")?;
         let (ids, real) = self.prompt_ids(prompt)?;
+        crate::tokenizer::check_ids(&ids, te.model.cfg.vocab_size, "the text encoder")?;
         let t = ids.len();
         let mut sess = te.model.new_session();
         sess.capture = TEXT_LAYERS.iter().map(|k| k - 1).collect();

@@ -608,6 +608,8 @@ pub struct Tokenizer {
     /// Whether pieces need to know if they start at the input's start through the normalizer
     /// (Metaspace `prepend_scheme: first`).
     track_start: bool,
+    /// Encoding refuses an id at or past this ([`Tokenizer::set_id_limit`]).
+    id_limit: Option<u32>,
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -721,6 +723,7 @@ impl Tokenizer {
             padding,
             encode_special_tokens: false,
             track_start: false,
+            id_limit: None,
         };
         t.track_start = t.pre_tokenizer.as_ref().is_some_and(PreTokenizer::uses_first);
         // Ids as the reference assigns them (the file's ids are not used): a token in the
@@ -942,8 +945,14 @@ impl Tokenizer {
     }
 
     /// The id of a token (added tokens first, then the model vocabulary).
+    /// (None for a token past the limit of [`Tokenizer::set_id_limit`]: the model has no row
+    /// for it.)
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.added_ids.get(token).copied().or_else(|| self.model.token_to_id(token))
+        self.added_ids
+            .get(token)
+            .copied()
+            .or_else(|| self.model.token_to_id(token))
+            .filter(|&id| self.id_limit.is_none_or(|n| id < n))
     }
 
     /// The text of a token id (an added token's normalized form when it has one).
@@ -1157,13 +1166,39 @@ impl Tokenizer {
         self.splits(text, true, &mut segs);
         let mut ids = Vec::with_capacity(text.len() / 3 + 4);
         self.tokenize_pieces(segs, &mut ids)?;
+        self.check_limit(&ids)?;
         Ok(ids)
+    }
+
+    /// Makes encoding refuse an id at or past `n` (None: any id): the rows of the embedding
+    /// table the ids index, so that a vocabulary whose ids go past the model's (a damaged or
+    /// mismatched `tokenizer.json`) gives an error instead of an index past the table.
+    pub fn set_id_limit(&mut self, n: Option<usize>) {
+        self.id_limit = n.map(|n| n.min(u32::MAX as usize) as u32);
+    }
+
+    /// The limit [`Tokenizer::set_id_limit`] set.
+    pub fn id_limit(&self) -> Option<usize> {
+        self.id_limit.map(|n| n as usize)
+    }
+
+    fn check_limit(&self, ids: &[u32]) -> Result<()> {
+        if let Some(n) = self.id_limit
+            && let Some(&bad) = ids.iter().find(|&&id| id >= n)
+        {
+            let t = self.token_str(bad).map(|t| format!(" ({t:?})")).unwrap_or_default();
+            bail!("token id {bad}{t} is past the model's vocabulary of {n}");
+        }
+        Ok(())
     }
 
     /// The id of an added token (`<|im_end|>`, ...) by its content; None for a token of the
     /// model's vocabulary only and for text that is no token.
     pub fn added_token_to_id(&self, token: &str) -> Option<u32> {
-        self.added_ids.get(token).copied()
+        self.added_ids
+            .get(token)
+            .copied()
+            .filter(|&id| self.id_limit.is_none_or(|n| id < n))
     }
 
     fn encode_sequence(&self, seq: &InputSequence, type_id: u32) -> Result<Encoding> {
@@ -1228,6 +1263,10 @@ impl Tokenizer {
         if let Some(p) = &self.padding {
             pad_encodings(std::slice::from_mut(&mut encoding), p);
         }
+        self.check_limit(&encoding.ids)?;
+        for o in &encoding.overflowing {
+            self.check_limit(&o.ids)?;
+        }
         Ok(encoding)
     }
 
@@ -1269,6 +1308,9 @@ impl Tokenizer {
         };
         if let Some(p) = &self.padding {
             pad_encodings(&mut out, p);
+            for e in &out {
+                self.check_limit(&e.ids)?;
+            }
         }
         Ok(out)
     }
@@ -1355,6 +1397,16 @@ impl std::str::FromStr for Tokenizer {
     fn from_str(s: &str) -> Result<Tokenizer> {
         Tokenizer::from_bytes(s.as_bytes())
     }
+}
+
+/// Refuses ids at or past `vocab`, the rows of the embedding table of `what` (a text encoder)
+/// they are to index: a damaged or mismatched tokenizer's ids give an error, not a read past
+/// the table.
+pub fn check_ids(ids: &[u32], vocab: usize, what: &str) -> Result<()> {
+    if let Some(&bad) = ids.iter().find(|&&id| id as usize >= vocab) {
+        bail!("token id {bad} is past the vocabulary of {what} ({vocab})");
+    }
+    Ok(())
 }
 
 /// Builds a tokenizer from a JSON value (as the GGUF and vocabulary converters produce).

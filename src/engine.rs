@@ -3888,6 +3888,9 @@ impl Engine {
         };
         arena.streamer = streamer;
         let sampling = SamplingParams::default();
+        // (A tokenizer whose ids go past the embedding table: refused at encoding.)
+        let mut tok = tok;
+        tok.set_id_limit(Some(vocab));
         Ok(Engine {
             lm,
             tok,

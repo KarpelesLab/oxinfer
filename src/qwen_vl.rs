@@ -333,6 +333,7 @@ impl QwenVl {
         if ids.is_empty() {
             bail!("empty prompt");
         }
+        crate::tokenizer::check_ids(&ids, self.model.cfg.vocab_size, "the language model")?;
         let h = self.hidden_size();
         let feats: Vec<crate::mm::MmFeature> = match &self.mm {
             Some(mm) => images
@@ -381,6 +382,7 @@ impl QwenVl {
         if ids.is_empty() {
             bail!("empty prompt");
         }
+        crate::tokenizer::check_ids(&ids, self.model.cfg.vocab_size, "the language model")?;
         let h = self.hidden_size();
         let feats: Vec<crate::mm::MmFeature> = match &self.mm {
             Some(mm) => images

@@ -402,7 +402,9 @@ impl Janus {
         // SAFETY: the box's heap block does not move, and `Janus` drops `parts` (every borrow of
         // it) before `_files`.
         let fs: &'static ModelFiles = unsafe { &*(files.as_ref() as *const ModelFiles) };
-        let tok = crate::engine::load_tokenizer(&dir)?;
+        let mut tok = crate::engine::load_tokenizer(&dir)?;
+        // (Ids past the language model's embedding table are refused.)
+        tok.set_id_limit(Some(lcfg.vocab_size));
         let variant = if cfg.get("vision_gen_enc_config").is_some() {
             Variant::Flow
         } else {
