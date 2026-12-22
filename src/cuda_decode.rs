@@ -45,6 +45,7 @@
 use super::{Cu, CudaBackend, CudaWeight, CudaWeightBox, GemmP, Wg};
 use crate::gpu::WeightRef;
 use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
+use crate::model::KvFmt;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -219,7 +220,7 @@ struct QkP {
     eps: f32,
     /// Rows of the cache's ring (0: a row per position), [`kv_rings`].
     ring: u32,
-    /// 1: the cache holds half rows ([`kv_half_caches`]).
+    /// 1: the cache holds half rows, 2: q8 ones ([`kv_fmts`]).
     kvh: u32,
     _p: u32,
 }
@@ -788,8 +789,8 @@ pub(super) struct CudaPlan<'b> {
     /// Per KV cache: the rows of its device copy's ring (0: a row per position) and the window
     /// its readers attend over ([`kv_rings`]).
     ring: Vec<usize>,
-    /// Per KV cache: whether its device copy holds half rows ([`kv_half_caches`]).
-    kv_half: Vec<bool>,
+    /// Per KV cache: how its device copy holds its rows ([`kv_fmts`]).
+    kv_half: Vec<KvFmt>,
     kv_window: Vec<usize>,
     states: Vec<usize>,
     /// Pinned host memory for the recurrent states on their way down (copies from device memory
@@ -941,6 +942,10 @@ enum StageKind {
     Round,
     /// Half rows from the device's half copy (the bits it wrote) into a half cache as they are.
     Half,
+    /// The step's f32 rows into a q8 cache, quantized as the device quantizes its copy.
+    Quant,
+    /// q8 head rows from the device's q8 copy (the bytes it wrote) into a q8 cache as they are.
+    Q8,
 }
 
 /// A cache's new rows for [`KvStager`]: landed event, source keys, source values, destination
@@ -955,9 +960,18 @@ struct StageJob {
     dv: usize,
     n: usize,
     kind: StageKind,
+    /// Head dimension (q8 rows: their bytes are [`crate::kv_q8::row_bytes`] per `hd` values).
+    hd: usize,
 }
 
 impl StageJob {
+    /// Values a part of the job starts at a multiple of (whole head rows for q8 caches).
+    fn align(&self) -> usize {
+        match self.kind {
+            StageKind::Quant | StageKind::Q8 => 4096usize.next_multiple_of(self.hd),
+            _ => 4096,
+        }
+    }
     /// Values `a .. a + len` of the keys and of the values into the host cache.
     ///
     /// # Safety
@@ -973,18 +987,38 @@ impl StageJob {
                         std::slice::from_raw_parts_mut((d as *mut half::f16).add(a), len),
                         std::slice::from_raw_parts((s as *const f32).add(a), len),
                     ),
+                    StageKind::Quant => {
+                        let rb = crate::kv_q8::row_bytes(self.hd);
+                        crate::kv_q8::quant_rows(
+                            std::slice::from_raw_parts_mut((d as *mut u8).add(a / self.hd * rb), len / self.hd * rb),
+                            std::slice::from_raw_parts((s as *const f32).add(a), len),
+                            self.hd,
+                        )
+                    }
+                    StageKind::Q8 => {
+                        let rb = crate::kv_q8::row_bytes(self.hd);
+                        std::ptr::copy_nonoverlapping(
+                            (s as *const u8).add(a / self.hd * rb),
+                            (d as *mut u8).add(a / self.hd * rb),
+                            len / self.hd * rb,
+                        )
+                    }
                 }
             }
         }
     }
     /// Bytes it brings down.
     fn bytes(&self) -> usize {
-        2 * self.n * if self.kind == StageKind::Half { 2 } else { 4 }
+        match self.kind {
+            StageKind::Half => 2 * self.n * 2,
+            StageKind::Q8 => 2 * self.n / self.hd * crate::kv_q8::row_bytes(self.hd),
+            _ => 2 * self.n * 4,
+        }
     }
 }
 
-/// `OXINFER_CUDA_KV_DOWN_HALF=0`: a prompt step's keys and values for half host caches come
-/// down as the step's f32 rows and are rounded on the host (the same bits), as before.
+/// `OXINFER_CUDA_KV_DOWN_HALF=0`: a prompt step's keys and values for half (q8) host caches come
+/// down as the step's f32 rows and are rounded (quantized) on the host (the same bits), as before.
 fn kv_down_half() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_KV_DOWN_HALF").map_or(true, |v| v != "0"))
@@ -1041,7 +1075,7 @@ impl KvStager {
                             let t0 = std::time::Instant::now();
                             ok &= unsafe { cu.cuEventSynchronize(j.ev as *mut c_void) } == 0;
                             let t1 = std::time::Instant::now();
-                            let per = j.n.div_ceil(parts).next_multiple_of(4096);
+                            let per = j.n.div_ceil(parts).next_multiple_of(j.align());
                             let a = part * per;
                             if ok && a < j.n {
                                 // SAFETY: landed (the event), staged room of n values each.
@@ -2109,14 +2143,14 @@ struct Mirror {
     /// The positions up to which the steps since the last sync may have written (a ring's rows
     /// of positions before `hi - ring` hold later ones).
     hi: usize,
-    /// Half rows rather than f32 ones ([`kv_half_caches`]).
-    half: bool,
+    /// How it holds its rows ([`kv_fmts`]).
+    fmt: KvFmt,
 }
 
 impl Mirror {
-    /// Bytes of a value.
-    fn esz(&self) -> usize {
-        if self.half { 2 } else { 4 }
+    /// Bytes of a position's keys (or values) of `n` heads of `hd`.
+    fn rb(&self, n: usize, hd: usize) -> usize {
+        crate::model::kv_row_bytes(self.fmt, n, hd)
     }
     /// Rows of the copy when made for `cap` positions.
     fn rows(&self, cap: usize) -> usize {
@@ -2444,6 +2478,7 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
     for (d, g) in [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)] {
         v.push(format!("dattn_{d}_{g}"));
         v.push(format!("dattnh_{d}_{g}"));
+        v.push(format!("dattnq_{d}_{g}"));
     }
     v
 }
@@ -2746,7 +2781,7 @@ impl CudaBackend {
         }
         let mt = tokens > 1;
         let ring = kv_rings(g, tokens);
-        let kv_half = kv_half_caches(g);
+        let kv_half = kv_fmts(g);
         // The matmuls as GEMMs over the step's tokens: a prefill plan's all, a fast multi-token
         // plan's by format.
         let gemm = pf || fast_mt;
@@ -3314,7 +3349,15 @@ impl CudaBackend {
                                 v_from_k: v_from_k as u32,
                                 eps,
                                 ring: if nkv > 0 { ring[kv] as u32 } else { 0 },
-                                kvh: (nkv > 0 && kv_half[kv]) as u32,
+                                kvh: if nkv == 0 {
+                                    0
+                                } else {
+                                    match kv_half[kv] {
+                                        KvFmt::F16 => 1,
+                                        KvFmt::Q8 => 2,
+                                        _ => 0,
+                                    }
+                                },
                                 _p: 0,
                             },
                         });
@@ -3445,8 +3488,12 @@ impl CudaBackend {
                             Some((causal, w)) => (w, 1 | (causal as u32) << 1),
                             None => (window.unwrap_or(0), 0),
                         };
-                        // (`dattnh_*` and the others' `h` variants: over half rows.)
-                        let h = if kv_half[kv] { "h" } else { "" };
+                        // (`dattnh_*` and the others' `h` variants: over half rows; `q`: q8 rows.)
+                        let h = match kv_half[kv] {
+                            KvFmt::F16 => "h",
+                            KvFmt::Q8 => "q",
+                            _ => "",
+                        };
                         ops.push(COp::Attn {
                             f: self.func(&format!("dattn{h}_{d}_{grp}"))?,
                             ft: if mt {
@@ -4892,22 +4939,35 @@ fn kv_rings(g: &Graph, tokens: usize) -> Vec<usize> {
     crate::gpu::decode::kv_rings(g, if tokens > slack { 0 } else { slack })
 }
 
-/// Per KV cache of `g`, whether its device copy holds half rows rather than f32 ones
-/// (`gpu_kv=f16`, [`crate::gpu::set_kv_half`]): every plan of a model decides alike (the
+/// Per KV cache of `g`, how its device copy holds its rows: half (`gpu_kv=f16`,
+/// [`crate::gpu::set_kv_half`]), q8 (`gpu_kv=q8`, [`crate::gpu::set_kv_fmt`]: head rows of whole
+/// blocks of 32, others half; `crate::kv_q8`) or f32: every plan of a model decides alike (the
 /// plans share a session's copies, [`CudaPlan::layout`]). Not with [`crate::gpu::exact_attention`]
 /// (nor so [`crate::gpu::exact`]), and not the caches QSA reads (`Op::QsaKey`, `Op::QsaSelect`,
 /// `Op::AttendSel`: their kernels read f32 rows), as on Metal.
-fn kv_half_caches(g: &Graph) -> Vec<bool> {
-    let on = crate::gpu::kv_half_enabled() && !crate::gpu::exact_attention();
-    let mut h = vec![on; g.kv.len()];
+fn kv_fmts(g: &Graph) -> Vec<KvFmt> {
+    let fmt = if crate::gpu::exact_attention() {
+        KvFmt::F32
+    } else {
+        crate::gpu::kv_fmt()
+    };
+    let mut h: Vec<KvFmt> = g.kv.iter().map(|&(_, hd)| crate::model::kv_fmt_for(fmt, hd)).collect();
     for op in &g.ops {
         if let Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } = *op
             && let Some(x) = h.get_mut(kv)
         {
-            *x = false;
+            *x = KvFmt::F32;
         }
     }
     h
+}
+
+/// `src` (f32 rows of head rows of `hd`) as q8 head rows into `dst` (replacing what it held),
+/// as the kernels' `kv_q8_put` writes them ([`crate::kv_q8::quant_rows`]). By all threads when
+/// long.
+fn kv_to_q8(src: &[f32], hd: usize, dst: &mut Vec<u8>) {
+    dst.clear();
+    crate::kv_q8::extend(dst, src, hd);
 }
 
 /// `src` rounded to half rows into `dst` (replacing what it held) as the kernels' `kv_f2h`
@@ -4970,15 +5030,15 @@ impl CudaPlan<'_> {
             let limit = kv.iter().map(|c| c.limit()).min().unwrap_or(usize::MAX);
             let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t, limit);
             let room = kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least);
-            // (Each mirror's shape: its rows and bytes a value do not change with its copy.)
-            let shape: Vec<(usize, usize)> = slot.kv.iter().map(|m| (m.rows(usize::MAX), m.esz())).collect();
+            // (Each mirror's shape: its rows and bytes a position do not change with its copy.)
+            let shape: Vec<(usize, usize)> = slot
+                .kv
+                .iter()
+                .zip(&self.kv)
+                .map(|(m, &(n, hd))| (m.rows(usize::MAX), m.rb(n, hd)))
+                .collect();
             let size_of = |cap: usize| -> (Vec<usize>, usize) {
-                let sizes: Vec<usize> = self
-                    .kv
-                    .iter()
-                    .zip(&shape)
-                    .map(|(&(n, hd), &(most, es))| (cap.min(most) * n * hd * es).next_multiple_of(256))
-                    .collect();
+                let sizes: Vec<usize> = shape.iter().map(|&(most, rb)| (cap.min(most) * rb).next_multiple_of(256)).collect();
                 let bytes = 2 * sizes.iter().sum::<usize>();
                 (sizes, bytes)
             };
@@ -5047,7 +5107,7 @@ impl CudaPlan<'_> {
             };
             let mut at = arena;
             for (i, (m, c)) in slot.kv.iter_mut().zip(kv.iter()).enumerate() {
-                let row = self.kv[i].0 * self.kv[i].1;
+                let rb = m.rb(self.kv[i].0, self.kv[i].1);
                 let (k, v) = (at, at + sizes[i] as u64);
                 at += 2 * sizes[i] as u64;
                 let keep = m.synced.min(c.len).min(c.kept);
@@ -5056,10 +5116,10 @@ impl CudaPlan<'_> {
                 let (nk, nv) = if wraps { (m.ring, m.ring) } else { (sks[i], keep) };
                 unsafe {
                     if nk > 0 && m.k != 0 {
-                        cu.cuMemcpyDtoD_v2(k, m.k, nk * row * m.esz());
+                        cu.cuMemcpyDtoD_v2(k, m.k, nk * rb);
                     }
                     if nv > 0 && m.v != 0 {
-                        cu.cuMemcpyDtoD_v2(v, m.v, nv * row * m.esz());
+                        cu.cuMemcpyDtoD_v2(v, m.v, nv * rb);
                     }
                 }
                 (m.k, m.v, m.cap, m.synced) = (k, v, cap, keep);
@@ -5102,39 +5162,61 @@ impl CudaPlan<'_> {
                         c.len, m.synced
                     );
                 }
-                let es = m.esz();
+                let (n_kv, hd) = self.kv[i];
+                let rb = m.rb(n_kv, hd);
                 let runs = [(m.k, sk), (m.v, m.synced)].map(|(dst, from)| (dst, crate::gpu::decode::ring_runs(from, c.len, m.ring)));
-                // (Half rows from a half cache as they are; from an f32 one rounded as the
-                // kernels round them, `kv_to_half`.)
-                let ok = match (m.half, c.is_half()) {
-                    (false, false) => {
+                // (Rows of the copy's format as they are; f32 ones rounded as the kernels round
+                // them, `kv_to_half` / `kv_to_q8`; others widened first.)
+                let ok = match (m.fmt, c.fmt()) {
+                    (KvFmt::F32, KvFmt::F32) => {
                         let (hk, hv) = c.data();
                         runs.into_iter().zip([hk, hv]).all(|((dst, mut rr), src)| {
-                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[p * row..(p + n) * row]))
+                            rr.all(|(p, r, n)| self.be.htod(dst + (r * rb) as u64, &src[p * row..(p + n) * row]))
                         })
                     }
-                    (true, true) => {
+                    (KvFmt::F16, KvFmt::F16) => {
                         let (hk, hv) = c.data_half();
                         runs.into_iter().zip([hk, hv]).all(|((dst, mut rr), src)| {
-                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[p * row..(p + n) * row]))
+                            rr.all(|(p, r, n)| self.be.htod(dst + (r * rb) as u64, &src[p * row..(p + n) * row]))
                         })
                     }
-                    (true, false) => {
+                    (KvFmt::Q8, KvFmt::Q8) => {
+                        let (hk, hv) = c.data_q8();
+                        runs.into_iter()
+                            .zip([hk, hv])
+                            .all(|((dst, mut rr), src)| rr.all(|(p, r, n)| self.be.htod(dst + (r * rb) as u64, &src[p * rb..(p + n) * rb])))
+                    }
+                    (KvFmt::F16, KvFmt::F32) => {
                         let (hk, hv) = c.data();
                         let mut tmp = Vec::new();
                         runs.into_iter().zip([hk, hv]).all(|((dst, mut rr), src)| {
                             rr.all(|(p, r, n)| {
                                 kv_to_half(&src[p * row..(p + n) * row], &mut tmp);
-                                self.be.htod(dst + (r * row * es) as u64, &tmp)
+                                self.be.htod(dst + (r * rb) as u64, &tmp)
                             })
                         })
                     }
-                    (false, true) => {
+                    (dev, _) => {
                         // (Widened from the first position either sends.)
                         let lo = sk.min(m.synced);
                         let (hk, hv) = c.rows_f32(lo, c.len);
+                        let (mut th, mut tq) = (Vec::new(), Vec::new());
                         runs.into_iter().zip([&*hk, &*hv]).all(|((dst, mut rr), src)| {
-                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[(p - lo) * row..(p - lo + n) * row]))
+                            rr.all(|(p, r, n)| {
+                                let rows = &src[(p - lo) * row..(p - lo + n) * row];
+                                let at = dst + (r * rb) as u64;
+                                match dev {
+                                    KvFmt::F16 => {
+                                        kv_to_half(rows, &mut th);
+                                        self.be.htod(at, &th)
+                                    }
+                                    KvFmt::Q8 => {
+                                        kv_to_q8(rows, hd, &mut tq);
+                                        self.be.htod(at, &tq)
+                                    }
+                                    _ => self.be.htod(at, rows),
+                                }
+                            })
                         })
                     }
                 };
@@ -5162,7 +5244,7 @@ impl CudaPlan<'_> {
                     .ring
                     .iter()
                     .zip(&self.kv_half)
-                    .map(|(&ring, &half)| Mirror {
+                    .map(|(&ring, &fmt)| Mirror {
                         k: 0,
                         v: 0,
                         cap: 0,
@@ -5170,7 +5252,7 @@ impl CudaPlan<'_> {
                         ring,
                         lo: 0,
                         hi: 0,
-                        half,
+                        fmt,
                     })
                     .collect(),
                 kv_arena: 0,
@@ -8270,7 +8352,9 @@ impl CudaPlan<'_> {
             .iter()
             .zip(&self.ring)
             .zip(&self.kv_half)
-            .map(|((&(n, hd), &r), &h)| (if r > 0 { least.min(r) } else { least } * n * hd * if h { 2 } else { 4 }).next_multiple_of(256))
+            .map(|((&(n, hd), &r), &f)| {
+                (if r > 0 { least.min(r) } else { least } * crate::model::kv_row_bytes(f, n, hd)).next_multiple_of(256)
+            })
             .sum::<usize>();
         let cu = &self.be.cu;
         // What the request's other slots gave up while it waits ([`crate::gpu::decode::beside`]):
@@ -8513,12 +8597,15 @@ impl CudaPlan<'_> {
                     let (dk, dv) = c.stage(t);
                     // SAFETY: offsets within the `kvout.1` floats of the pinned buffer.
                     let (sk, sv) = unsafe { (self.kv_pinned.add(o), self.kv_pinned.add(o + tr)) };
-                    // (A half cache beside a half device copy takes that copy's rows: half the
-                    // bytes down and nothing to round, the bits the kernels wrote.)
-                    let kind = match (c.is_half(), ms.kv.get(i).is_some_and(|m| m.half && m.k != 0) && kv_down_half()) {
-                        (false, _) => StageKind::F32,
-                        (true, false) => StageKind::Round,
-                        (true, true) => StageKind::Half,
+                    // (A half or q8 cache beside a copy of its format takes that copy's rows:
+                    // fewer bytes down and nothing to round, the bits the kernels wrote.)
+                    let same = ms.kv.get(i).is_some_and(|m| m.fmt == c.fmt() && m.k != 0) && kv_down_half();
+                    let kind = match (c.fmt(), same) {
+                        (KvFmt::F16, false) => StageKind::Round,
+                        (KvFmt::F16, true) => StageKind::Half,
+                        (KvFmt::Q8, false) => StageKind::Quant,
+                        (KvFmt::Q8, true) => StageKind::Q8,
+                        _ => StageKind::F32,
                     };
                     jobs.push(StageJob {
                         ev: self.kv_events[i].1 as usize,
@@ -8528,6 +8615,7 @@ impl CudaPlan<'_> {
                         dv: dv as usize,
                         n: t * row,
                         kind,
+                        hd: self.kv[i].1,
                     });
                     o += 2 * tr;
                 }
@@ -8637,7 +8725,8 @@ impl CudaPlan<'_> {
                     let row = self.kv[c].0 * self.kv[c].1;
                     let (o, tr, (ev, done)) = (kv_offsets[c], self.tokens * row, self.kv_events[c]);
                     let src = self.kvout.0 + 4 * o as u64;
-                    let half = sg.kind(c) == Some(StageKind::Half);
+                    let kind = sg.kind(c);
+                    let half = matches!(kind, Some(StageKind::Half | StageKind::Q8));
                     // SAFETY: the pinned buffer holds `kvout.1` floats (the half rows of the
                     // device's copy, of positions `pos .. pos + t` from its ring's rows, in the
                     // first half of each cache's room); the stager waits for `done`.
@@ -8646,7 +8735,7 @@ impl CudaPlan<'_> {
                             && cu.cuStreamWaitEvent(self.kv_stream, ev, 0) == 0
                             && if half {
                                 let m = &ms.kv[c];
-                                let rb = row * 2;
+                                let rb = m.rb(self.kv[c].0, self.kv[c].1);
                                 [(m.k, o), (m.v, o + tr)].into_iter().all(|(d, at)| {
                                     let pin = self.kv_pinned.add(at) as *mut u8;
                                     crate::gpu::decode::ring_runs(pos, pos + t, m.ring).all(|(p, r, n)| {

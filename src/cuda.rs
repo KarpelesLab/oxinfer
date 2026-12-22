@@ -4173,6 +4173,10 @@ impl Backend for CudaBackend {
         // (As `cuda_decode::kv_half_caches` decides.)
         crate::gpu::kv_half_enabled() && !crate::gpu::exact_attention()
     }
+    fn kv_q8_copies(&self) -> bool {
+        // (As `cuda_decode::kv_fmts` decides.)
+        crate::gpu::kv_q8_enabled() && !crate::gpu::exact_attention()
+    }
     fn preload(&self, groups: &[&[WeightRef]]) {
         if self.bind() {
             self.upload_new_gguf(groups);
@@ -6771,9 +6775,10 @@ mod tests {
     }
 
     /// The attention kernels over caches of half rows (`gpu_kv=f16`: `dattnh_*`, `dattnth_*`,
-    /// `dfattnh_D`, `dfattnxh_D`, `dfattn2h_D`) give their f32 kernels' bits over f32 rows that
-    /// hold the same half values: one token (split over chunks and not), a step's tokens,
-    /// rings, windows, every head dimension and grouping the plans take.
+    /// `dfattnh_D`, `dfattnxh_D`, `dfattn2h_D`) and of q8 rows (`gpu_kv=q8`: the `q` kernels)
+    /// give their f32 kernels' bits over f32 rows that hold the same (widened) values: one token
+    /// (split over chunks and not), a step's tokens, rings, windows, every head dimension and
+    /// grouping the plans take.
     #[test]
     fn half_cache_attention_matches_f32_rows_of_its_values() {
         let Some(be) = backend() else { return };
@@ -6794,32 +6799,43 @@ mod tests {
         let mut seed = 5u64;
         // (head dimension, query heads, KV heads, cached positions with the step's, step's
         // tokens, window, ring rows)
-        for (hd, nh, nkv, len, t, window, ring) in [
-            (64usize, 8usize, 2usize, 200usize, 1usize, 0u32, 0u32),
-            (128, 32, 8, 1500, 1, 0, 0),
-            (128, 16, 2, 900, 1, 300, 400),
-            (256, 8, 1, 700, 1, 0, 0),
-            (256, 2, 1, 333, 1, 0, 0),
-            (512, 4, 1, 300, 1, 0, 0),
-            (64, 8, 1, 300, 5, 0, 0),
-            (128, 32, 8, 640, 130, 0, 0),
-            (128, 8, 2, 700, 100, 128, 0),
-            (256, 8, 2, 400, 70, 0, 0),
-            (512, 4, 1, 200, 33, 0, 0),
-        ] {
+        for (q8, (hd, nh, nkv, len, t, window, ring)) in [false, true].into_iter().flat_map(|q8| {
+            [
+                (64usize, 8usize, 2usize, 200usize, 1usize, 0u32, 0u32),
+                (128, 32, 8, 1500, 1, 0, 0),
+                (128, 16, 2, 900, 1, 300, 400),
+                (256, 8, 1, 700, 1, 0, 0),
+                (256, 2, 1, 333, 1, 0, 0),
+                (512, 4, 1, 300, 1, 0, 0),
+                (64, 8, 1, 300, 5, 0, 0),
+                (128, 32, 8, 640, 130, 0, 0),
+                (128, 8, 2, 700, 100, 128, 0),
+                (256, 8, 2, 400, 70, 0, 0),
+                (512, 4, 1, 200, 33, 0, 0),
+            ]
+            .map(|c| (q8, c))
+        }) {
             let d = hd / 32;
             let rep = nh / nkv;
             let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
             let rows = if ring > 0 { ring as usize } else { len };
             let n = rows * nkv * hd;
-            // Half values (a few larger ones), and the f32 rows holding them.
-            let kh: Vec<half::f16> = (0..2 * n)
-                .map(|i| half::f16::from_f32(rnd(&mut seed) * if i % 97 == 0 { 40.0 } else { 3.0 }))
-                .collect();
-            let kf: Vec<f32> = kh.iter().map(|h| h.to_f32()).collect();
-            let hb: Vec<u8> = kh.iter().flat_map(|h| h.to_le_bytes()).collect();
+            // Half values (a few larger ones), or q8 rows of such values, and the f32 rows
+            // holding them.
+            let raw: Vec<f32> = (0..2 * n).map(|i| rnd(&mut seed) * if i % 97 == 0 { 40.0 } else { 3.0 }).collect();
+            let (kf, hb): (Vec<f32>, Vec<u8>) = if q8 {
+                let mut b = vec![0u8; 2 * n / hd * crate::kv_q8::row_bytes(hd)];
+                crate::kv_q8::quant_rows(&mut b, &raw, hd);
+                (crate::kv_q8::dequant_rows(&b, hd), b)
+            } else {
+                let kh: Vec<half::f16> = raw.iter().map(|&x| half::f16::from_f32(x)).collect();
+                (
+                    kh.iter().map(|h| h.to_f32()).collect(),
+                    kh.iter().flat_map(|h| h.to_le_bytes()).collect(),
+                )
+            };
             let (dkf, dvf) = (up(&f32b(&kf[..n])), up(&f32b(&kf[n..])));
-            let (dkh, dvh) = (up(&hb[..2 * n]), up(&hb[2 * n..]));
+            let (dkh, dvh) = (up(&hb[..hb.len() / 2]), up(&hb[hb.len() / 2..]));
             let (qs, os, gs) = (nh * hd + 64, nh * hd + 32, nh * hd);
             let q: Vec<f32> = (0..t * qs).map(|_| rnd(&mut seed)).collect();
             let gate: Vec<f32> = (0..t * gs).map(|_| rnd(&mut seed) * 4.0).collect();
@@ -6841,16 +6857,17 @@ mod tests {
             let pl = t * nh * 64 * (hd + 2);
             let (tt, qsu, osu, gsu) = (t as u32, qs as u32, os as u32, gs as u32);
             // Per kind: (f32 kernel, half kernel) over the f32 rows, over the half rows.
+            let h = if q8 { "q" } else { "h" };
             let mut kinds: Vec<(String, String)> = vec![if t == 1 {
-                (format!("dattn_{d}_{grp}"), format!("dattnh_{d}_{grp}"))
+                (format!("dattn_{d}_{grp}"), format!("dattn{h}_{d}_{grp}"))
             } else {
-                (format!("dattnt_{d}_{grp}"), format!("dattnth_{d}_{grp}"))
+                (format!("dattnt_{d}_{grp}"), format!("dattnt{h}_{d}_{grp}"))
             }];
             if t > 1 && ring == 0 {
-                kinds.push((format!("dfattn_{hd}"), format!("dfattnh_{hd}")));
-                kinds.push((format!("dfattnx_{hd}"), format!("dfattnxh_{hd}")));
+                kinds.push((format!("dfattn_{hd}"), format!("dfattn{h}_{hd}")));
+                kinds.push((format!("dfattnx_{hd}"), format!("dfattnx{h}_{hd}")));
                 if matches!(hd, 64 | 128) {
-                    kinds.push((format!("dfattn2_{hd}"), format!("dfattn2h_{hd}")));
+                    kinds.push((format!("dfattn2_{hd}"), format!("dfattn2{h}_{hd}")));
                 }
             }
             for (kf_name, kh_name) in &kinds {
@@ -6942,8 +6959,9 @@ mod tests {
         let mut seed = 21u64;
         // (head dimension, query heads, KV heads, positions with the last token's, window, ring
         // rows, half rows)
+        // (`half`: 0 f32 rows, 1 half rows, 2 q8 rows.)
         let mut cases = Vec::new();
-        for half in [false, true] {
+        for half in [0u8, 1, 2] {
             for len in [255usize, 1025, 2049, 8193, 16384, 16385, 33000] {
                 cases.push((128usize, 32usize, 8usize, len, 0u32, 0u32, half));
             }
@@ -6964,16 +6982,20 @@ mod tests {
             let mut kv: Vec<f32> = (0..2 * n)
                 .map(|i| rnd(&mut seed) * if i % 97 == 0 && i < n { 24.0 } else { 3.0 })
                 .collect();
-            if half {
-                kv.iter_mut().for_each(|x| *x = half::f16::from_f32(*x).to_f32());
-            }
-            let bytes: Vec<u8> = if half {
-                kv.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect()
-            } else {
-                f32b(&kv)
+            let bytes: Vec<u8> = match half {
+                1 => {
+                    kv.iter_mut().for_each(|x| *x = half::f16::from_f32(*x).to_f32());
+                    kv.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect()
+                }
+                2 => {
+                    let mut b = vec![0u8; 2 * n / hd * crate::kv_q8::row_bytes(hd)];
+                    crate::kv_q8::quant_rows(&mut b, &kv, hd);
+                    kv = crate::kv_q8::dequant_rows(&b, hd);
+                    b
+                }
+                _ => f32b(&kv),
             };
-            let es = if half { 2 } else { 4 };
-            let (dk, dv) = (up(&bytes[..n * es]), up(&bytes[n * es..]));
+            let (dk, dv) = (up(&bytes[..bytes.len() / 2]), up(&bytes[bytes.len() / 2..]));
             let t = 4usize;
             let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd(&mut seed)).collect();
             let dq = up(&f32b(&q));
@@ -6989,8 +7011,8 @@ mod tests {
                 _q: 0,
                 ring,
             };
-            let h = if half { "h" } else { "" };
-            let what = format!("hd {hd}, heads {nh}/{nkv}, {len} positions, window {window}, ring {ring}, half {half}");
+            let h = ["", "h", "q"][half as usize];
+            let what = format!("hd {hd}, heads {nh}/{nkv}, {len} positions, window {window}, ring {ring}, rows {h:?}");
             // The last t tokens' positions, one launch each.
             let pos0 = len - t;
             let (out, part) = (alloc0(nh * hd * 4), alloc0(nh * 64 * (hd + 2) * 4));
@@ -7214,7 +7236,7 @@ mod tests {
         assert!(be.bind());
         use super::decode::AttnP as Dap;
         let shapes = std::env::var("DATTN_SHAPES").unwrap_or("128:32:8:4096,128:32:8:8192,128:32:8:16384,128:32:8:32768".into());
-        let kernels = std::env::var("DATTN_KERNELS").unwrap_or("dattn,dattnh".into());
+        let kernels = std::env::var("DATTN_KERNELS").unwrap_or("dattn,dattnh,dattnq".into());
         let mut seed = 11;
         for sh in shapes.split(',') {
             let v: Vec<usize> = sh.split(':').map(|x| x.parse().unwrap()).collect();
@@ -7247,8 +7269,11 @@ mod tests {
             };
             let hdu = hd as u32;
             for kn in kernels.split(',') {
-                let es = if kn.ends_with('h') { 2 } else { 4 };
-                let bytes = len * nkv * hd * es;
+                let bytes = match kn.chars().last() {
+                    Some('h') => len * nkv * hd * 2,
+                    Some('q') => len * nkv * crate::kv_q8::row_bytes(hd),
+                    _ => len * nkv * hd * 4,
+                };
                 // Enough layers to pass the L2 (1 GB, 2 layers at least, 64 at most).
                 let nl = (1usize << 30).div_ceil(2 * bytes).clamp(2, 64);
                 let caches: Vec<(u64, u64)> = (0..nl)
@@ -7257,7 +7282,7 @@ mod tests {
                         let mut v = 0u64;
                         assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut k, bytes) }, 0);
                         assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut v, bytes) }, 0);
-                        // (Zeros: half zeros and f32 zeros read the same.)
+                        // (Zeros: half, q8 and f32 zeros read the same.)
                         assert_eq!(unsafe { be.cu.cuMemsetD8_v2(k, 0, bytes) }, 0);
                         assert_eq!(unsafe { be.cu.cuMemsetD8_v2(v, 0, bytes) }, 0);
                         (k, v)
