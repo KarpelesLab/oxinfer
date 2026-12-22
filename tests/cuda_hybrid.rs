@@ -421,7 +421,11 @@ fn hybrid_layers_on_host_and_device() {
         })
         .collect();
     let nemo = tiny_nemotron(&dir);
-    let host_n = host(&load_nemotron(&nemo), &pq);
+    let host_n = {
+        let mut m = load_nemotron(&nemo);
+        m.kv_half = Some(half);
+        host(&m, &pq)
+    };
     let plat = oxinfer::platform::detect();
     let Ok(Some(be)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
         eprintln!("[no GPU backend: skipped]");
