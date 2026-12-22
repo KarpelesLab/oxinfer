@@ -998,6 +998,62 @@ matter at long contexts only, and its sessions are not bounded by a card's memor
 the Qwen engine's `kv_cache=f16` is refused with a GPU backend, and the CUDA prefill steps' host
 copies are written as f32 rows. NVRTC now compiles 40 more kernels at backend start.)
 
+## Models larger than the card (December 22)
+
+A Qwen-path model whose weights do not fit a discrete CUDA card had no plan there: the decode
+plan's build sent the weights up until the card was full, failed and freed them (Qwen3-30B-A3B
+Q4_K_M: 13 GB of experts in 0.8 s), tried again every 2 s while decoding and before every
+prompt pass, and the passes ran on the host with some of their products on the card. Prompts and
+steps were slower than the CPU alone.
+
+Now the first plan a model asks for counts the device bytes of each layer (attention, every
+expert, the keys and values of 8,192 positions) and of the head. A model that would not fit the
+empty card is split (`QwenModel::device_layers`): its last layers and the head as plans of the
+card, as many as its free memory holds less 1.5 GiB (the prompt plan's buffers, the backend's
+reserve), the first ones on the host's CPU kernels, each pass crossing once with the residual
+stream. A decode step is the host's layers as a one-token step, then the card's step plan; a
+prompt the host's layers over all its tokens (the CPU's prompt GEMMs), then the card's prefill
+plan; a verification of drafts of up to `batch_width` tokens the host's layers on the decode
+kernels, then the card's multi-token plan; batched rows are their one-token steps one after the
+other. Other passes (a short prompt under 32 tokens, longer verifications, sessions with
+interventions or captures) are the host's alone, under `gpu::cpu_scope`, so that no host
+layer's weights go to the card. A plan that still finds no room gives a few more layers to the
+host (four tries). `OXINFER_GPU_SPLIT=N` puts N layers on the card (0: no split, the behaviour of
+before). Not split: models with recurrent layers (Gated DeltaNet), streamed models, the sides of
+a split across machines, Qwen4-Exp; the Gemma path and the other families keep their whole plans
+or the host.
+
+The split is decided once, from the free memory of that moment: with 10.5 GB of the card held by
+another process, Qwen3-30B-A3B took 6 layers (42..48) instead of 34.
+
+RTX 5080 (16 GB, 0.7 GB of it held by other processes), Threadripper 9970X (32 threads), `parity_bench
+MODEL pp=512 tg=64 reps=3 draft=none lookup=0 mtp=0` (`device=cpu` for the CPU), old (`000f97ed`),
+new and CPU run after each other three times (load averages 12-33), medians of the repetitions,
+tok/s:
+
+| | split | pp512 old / new / CPU | tg64 old / new / CPU |
+|---|---|---|---|
+| Qwen3-30B-A3B Q4_K_M (18.6 GB) | layers 14..48 on the card | 230 255 235 / **1217 1125 1138** / 432 417 422 | 21.5 22.3 21.4 / **84.2 83.4 82.9** / 29.4 30.2 30.5 |
+| Qwen3-32B Q4_K_M (19.8 GB, dense) | layers 24..64 on the card | 178 180 176 / **421 418 427** / 180 179 187 | 3.9 3.8 4.0 / **9.1 9.1 9.2** / 3.9 3.9 3.6 |
+
+The prompt's time is now mostly the host's layers:
+for Qwen3-30B-A3B 14 of 48 layers on the CPU take about 0.35 s of the 0.45 s of a 512-token
+prompt. Sending those layers' weights over PCIe for a long prompt (5.2 GB) would cost less than
+computing them on the CPU from about 512 tokens on; not done.
+
+Checked: `tests/cuda_hybrid.rs` (the tiny Qwen3 MoE in bf16 and as a Q4_K GGUF, two layers on the
+card by `OXINFER_GPU_SPLIT=2`): the CPU's greedy tokens over 16 steps after a 45-token prompt,
+logits within the rounding of the whole model's plans (`tests/gpu_qwen3_moe.rs`), the prompt
+pass the same bits twice, a 5-token verification and batched rows of 5 sessions each token its
+one-token step's bits, a short pass on the host continued by steps on the card. `gpu_qwen3_moe`,
+`cuda_host_fallback`, `cuda_plan_room`, `cuda_plan_room_wait` and `cuda_kv_room` pass unchanged
+(their models fit the card: no split). Qwen3-30B-A3B Q4_K_M, `decode_kl MODEL tools/bench/corpus.txt
+256 --gpu` (one token at a time against passes of 8 on the exact f32 GEMM, the last token of each;
+run while another process held 10.5 GB of the card, so split 42 host layers / 6 device layers):
+the split's steps at KL 1.00e-2 mean (median 4.1e-3, max 0.16), the same argmax at 28 of 32, where
+the CPU's decode kernels give 9.9e-3 (29 of 32); the split against the CPU's steps 3.4e-4 mean,
+31 of 32.
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see
@@ -3149,6 +3205,7 @@ The same file elsewhere (plain decoding, `parity_bench` as above, medians of 3, 
 |---|---:|---:|---:|---|
 | RTX PRO 6000 (shiro, its live server busy at times: GPU 37-89% before and after) | 14648-14670 | 18510-18574 | 307.6-309.6 | 308.1 / 466.2 / 708.7 / 1003.4 |
 | RTX 5080, 16 GB (Threadripper 9970X, load 29-88): Q4_K_M does not fit, the steps are the host's, the prompts' products the device's | 160 | 315 | 18.5 | - |
+| RTX 5080, 16 GB, since the split of [models larger than the card](#models-larger-than-the-card-december-22) (14 layers on the host, 34 on the card; load 12-33, `tg=64`) | 1125-1217 | - | 82.9-84.2 (tg64) | - |
 | RTX 5080: unsloth's UD-IQ2_XXS (10.4 GB) | 5654 | 3193 | 264.2 | 263.4 / 420.7 / 575.7 / 740.9 |
 | Threadripper 9970X CPU (`device=cpu mmap=1`, 32 threads, load averages 60-88) | 307 | - | 25.1 | - |
 

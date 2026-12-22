@@ -97,7 +97,9 @@ Checked:
 Speed ([performance](performance.md#qwen3-30b-a3b-on-the-m3-ultra-december-22)): M3 Ultra
 pp512 2570, tg128 152 tok/s (llama.cpp 5780: 1523, 72); RTX PRO 6000 pp512 14650, tg128 308,
 8 rows 1003 tok/s in all; RTX 5080 (16 GB) UD-IQ2_XXS tg128 264, 8 rows 741; Q4_K_M does not
-fit 16 GB and decodes on the host (18.5 tok/s); Threadripper 9970X CPU tg128 25. Not run:
+fit 16 GB and is split, 14 layers on the host and 34 on the card (pp512 1125, tg64 83 tok/s;
+before the split 240 and 21.5: [models larger than the card](performance.md#models-larger-than-the-card-december-22));
+Threadripper 9970X CPU pp512 420, tg64 30. Not run:
 Qwen3-235B-A22B (the same architecture and tensor names, 94 layers).
 
 ## Qwen3.5-4B and Qwen3.5-4B-Base
