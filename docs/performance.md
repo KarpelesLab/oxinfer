@@ -970,7 +970,8 @@ beside, load averages 3-5), the same commands, `reps=3` and `depth=32768 reps=2`
 (Making the 32k copy, zeroed: 322-361 ms as f32 rows, 166-237 ms as half rows.) At 32k a GB10
 step reads 9.4 GB of f32 keys and values against 4.7 of the weights: 1.78x the steps with half
 rows. Decode attention is still far from the bandwidth there (the f32 rows' 9.4 GB a step would
-take 34 ms at 273 GB/s; the steps take 86 ms): a kernel of its own for long contexts is left.
+take 34 ms at 273 GB/s; the steps take 86 ms): see [Decode attention at long contexts on
+CUDA](#decode-attention-at-long-contexts-on-cuda-december-22).
 
 **Accuracy.** `examples/kv_half_check MODEL TEXT P 256 --gpu` (new: both runs on the GPU backend,
 the device copies as f32 and as half rows; the text `docs/performance.md`, `docs/qwen.md` and
@@ -1053,6 +1054,88 @@ run while another process held 10.5 GB of the card, so split 42 host layers / 6 
 the split's steps at KL 1.00e-2 mean (median 4.1e-3, max 0.16), the same argmax at 28 of 32, where
 the CPU's decode kernels give 9.9e-3 (29 of 32); the split against the CPU's steps 3.4e-4 mean,
 31 of 32.
+
+## Decode attention at long contexts on CUDA (December 22)
+
+The one-token attention kernel (`dattn_body` in `cuda_decode.cu`: `dattn*_D_G`, and with it the
+step's tokens `dattnt*`, batched rows `dattnr*`, QSA's `dattns*`) already split a long context
+over up to 64 chunks of keys, a block of 8 warps per (KV head, chunk) with every query head of
+the group in the block, and combined the chunks' partial softmax sums (`dattn_combine`). What kept
+it from the memory's rate was how a warp read the keys: lane t scored key t over the whole row,
+so each load instruction read 16 bytes from 32 rows 4 KB apart, and the L1 served the rest of each
+line to the later instructions as long as it kept it. Timed alone over 32k positions
+(`cuda::tests::dattn_bench`, below), the kernel read 165 GB/s on the GB10 and 545 on the RTX 5080
+(f32 rows), where a kernel that only reads the same rows 16 bytes a lane reaches 240 and 870, and
+the half rows' values were read 8 bytes a lane.
+
+- **Keys a row of lanes each** for long ranges: LK = hd / 8 lanes a key (8 dimensions a lane,
+  16 at head dimension 512), 32 / LK keys a round, each round's partial dots summed by shuffles
+  and handed to lane t for key t, so a load instruction reads whole rows. The softmax and the
+  combine are as before.
+- **Values two keys an instruction** at head dimension 128 (each half-warp owning 8 dimensions:
+  16-byte loads of half rows), the two halves' sums added at the end; other head dimensions as
+  before (two keys an instruction measured slower at 64).
+- **By length.** Short ranges keep lane t scoring key t (no shuffles: faster while the rows of a
+  few chunks fit the L1). The long path starts at `DATTN_LONG_F32` / `DATTN_LONG_F16` keys
+  (len - lo): 2048 / 8192 on a discrete card, 1024 / 1024 on the GB10 (`DPREFETCH` 0), where
+  each became the faster in the timings. The choice depends on the token's own range of keys, as
+  the split does, never on the launch: a step's tokens, batched rows and chains take a one-token
+  step's path and bits, and the launches (grid, chunk count) are unchanged.
+- **GQA.** Unchanged grouping (G query heads a block, G hd / 32 <= 16). Eight heads a block for
+  64 query heads over 8 KV heads (one block a KV head) measured 3-12% slower than two blocks of
+  four, which read the head's rows once from memory and once from the L2.
+
+Kernel time a layer, Qwen3-8B's heads (32 query heads, 8 KV heads of 128), the attention and its
+combine over enough layers' caches taken in turn to pass the L2 (1 GB),
+`cargo test --release --lib cuda::tests::dattn_bench -- --ignored --nocapture`, µs before ->
+after (at 32k, the cache's GB/s):
+
+| positions | RTX 5080 f32 rows | RTX 5080 half rows | GB10 f32 rows | GB10 half rows |
+|---|---|---|---|---|
+| 512 | 19.0 -> 15.5 | 15.6 -> 14.7 | 34.3 -> 33.9 | 24.7 -> 24.5 |
+| 2,048 | 26.2 -> 24.0 | 17.1 -> 16.5 | 110.5 -> 76.8 | 57.3 -> 47.0 |
+| 4,096 | 55.8 -> 42.9 | 25.8 -> 25.5 | 217.1 -> 147.4 | 104.8 -> 83.3 |
+| 8,192 | 113.5 -> 82.1 | 72.8 -> 50.7 | 446.3 -> 286.3 | 203.3 -> 150.1 |
+| 16,384 | 249.8 -> 172.8 | 131.1 -> 101.8 | 855.6 -> 568.9 | 404.4 -> 295.4 |
+| 32,768 | 493.4 -> 335.5 (544 -> 800 GB/s) | 284.1 -> 192.3 (472 -> 698) | 1678.5 -> 1105.9 (160 -> 243) | 792.6 -> 572.7 (169 -> 234) |
+
+(On the RTX 5080 the half rows below 8,192 positions take the lane-a-key path, with the new
+value reads.) On the GB10 both row types now read at the rate of the plain read (240 GB/s); a
+32k step's attention is 20.6 ms of half rows (36 layers), the weights' 4.7 GB about 17 ms more.
+
+**Decoding.** Qwen3-8B Q4_K_M, `parity_bench MODEL tg=64 depth=4096,16384,32768 reps=3 lookup=0
+draft=none mtp=0` and `pp=512 tg=128 reps=5` (default `gpu_kv=f16`), the build before and after
+run by run alternated, 3 runs each, tok/s (the median of each run's repetitions):
+
+| | RTX 5080 before | RTX 5080 after | GB10 before | GB10 after |
+|---|---|---|---|---|
+| tg64 after 4,096 | 119.4, 138.4, 139.9 | 140.9, 142.0, 142.2 | 43.7, 43.4, 42.8 | 45.2, 45.2, 45.2 |
+| tg64 after 16,384 | 71.5, 83.1, 84.1 | 86.7, 103.8, 104.0 | 29.7, 29.6, 29.3 | 33.8, 33.6, 33.7 |
+| tg64 after 32,768 | 55.4, 59.4, 57.2 (best 63.8) | 61.6, 71.6, 63.3 (best 72.7) | 20.6, 20.7, 20.6 | 24.7, 24.3, 24.7 |
+| tg128 after a short prompt | 152.3, 152.6, 151.8 | 146.2, 153.2, 152.0 | 50.5, 50.6, 50.6 | 50.6, 50.6, 50.7 |
+
+With `gpu_kv=f32` on the GB10 (`depth=16384,32768 reps=2`, 2 runs each): 16k 18.8, 18.8 -> 24.6,
+24.6; 32k 11.9, 12.0 -> 16.4 (best of both runs; a timing of the kernel ran beside one repetition
+of the second), the 32k step 84 -> 61 ms. The RTX 5080 was shared (another agent's runs on the
+card, builds on the CPU): its first runs and the 32k repetitions spread; the GB10's did not.
+Prompts are unchanged (the prefill plans' tensor-core attention is another kernel; pp512 level on
+the GB10, noise on the RTX 5080).
+
+**Exactness.** `cuda::tests::decode_attention_long_matches_reference` (new): f32 and half rows,
+head dimensions 64 to 512, groupings 1 to 8, a window, a ring wrapped many times, 255 to 33,000
+positions with the last four tokens' on both sides of each threshold and of the chunk size's
+change at 16,384: each one-token output within 2e-5 of an f64 reference over the same values, and
+`dattnt*` / `dattnr*` over the four tokens give each token's one-token bits (a decision that
+looked at the batch fails it; so does a wrong lane in the shuffles). `cargo test --release --lib
+cuda::` passes (the half rows' kernels still give the f32 kernels' bits over the same values:
+that test's lengths sit below the thresholds, and on the GB10 both thresholds are equal), and
+`cuda_chain`, `cuda_rows_split`, `cuda_qwen4`, `cuda_states_kept`, `cuda_mtp`,
+`cuda_plain_turn`, `gpu_gemma_ring`, `gpu_qwen3_moe` pass on the RTX 5080 as built and on the
+GB10 with both thresholds at 0 (every attention on the long path).
+
+(Left: the f16 rows at 64 query heads over 8 KV heads read 534 GB/s at 32k on the RTX 5080
+against 698 at 32 heads: twice the arithmetic per byte. Past the GB10's rate, a step's attention
+shrinks only with fewer bytes: 8-bit KV rows.)
 
 ## Comparison with llama.cpp
 
