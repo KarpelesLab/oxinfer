@@ -7962,6 +7962,98 @@ launches. Llama's and Qwen3-8B's steps are their GEMMs (Qwen3-8B: gate / up 27.9
 of 68), the int8 GEMM at about 45% of what its MMAs with their scaling give (277 TFLOP/s, see
 [The int8 prefill GEMM](platforms.md#the-int8-prefill-gemm)).
 
+#### RTX 5080 and DGX Spark, CUDA: prompts' recurrent states, the chunked rule on the GB10 (December 22, second round)
+
+The hot spots the section above left, in its order: the recurrent states of Qwen3.5 GGUF prompt
+passes going up and down around every pass, the chunked rule's sequential kernel, Qwen3.5-0.8B's
+gate / up pair and few-output products, the chunked rule on a unified-memory device, and the
+keys and values of a 2048-token prompt reaching the session's host caches.
+
+- *The states up under the first kernels, down straight into the host's.* A prompt step on
+  page-locked states (`PageVec`s on a discrete card) sends each state up on the copy stream, the
+  op that first reads it waiting for its copy (`ms.pend`, as a rewind's copies down are waited
+  for): the later layers' states arrive under the first layers' kernels. They come down straight
+  into the host's states as their last writer finishes; before, a prefill plan copied them into
+  its pinned buffer and then the 50 MB of the 4B into the host's states on the CPU, after the
+  step's check, because a step the check declines must leave the host's states as they were. A
+  snapshot of the states on the device (the slot's `snap` buffers, 52.7 MB for the 4B, taken
+  behind the copies up) now gives them back when a step is declined. And Qwen3.5 marks the
+  states of a prompt that ran wholly on the device as kept (`qwen.rs`, one line), so the first
+  step after it does not send them up again. Qwen3.5-4B Q4_K_M, a 512-token step
+  (`OXINFER_CUDA_DECODE_TRACE=1`): `states up 2140 us` -> `146 us`, `states down 1800 us` ->
+  `3 us`. `OXINFER_CUDA_STATES_UP_ASYNC=0` and `OXINFER_CUDA_PF_STATES_DIRECT=0`: as before. (A
+  unified-memory device's steps run on the host's states in place: no copies to save there.)
+- *The chunked rule on a unified-memory device.* `OXINFER_CUDA_GDN_SPLIT=chunk` against the
+  defaults on a DGX Spark (`parity_bench MODEL pp=512 tg=0 reps=5 device=cuda lookup=0
+  draft=none mtp=0`, this round's build there, alternated three times, medians of five, tok/s;
+  the machine's live server idle):
+
+  | model (value heads) | default before | chunks |
+  |---|---|---|
+  | Qwen3.5-0.8B bf16 (16) | warps: 11233 / 11215 / 11137 | 12328 / 12337 / 12081 |
+  | Qwen3.5-4B Q4_K_M (32) | block per head: 4431 / 4415 / 4400 | 4347 / 4373 / 4323 |
+  | Qwen3.5-9B Q4_K_M (32) | block per head: 2844 / 2826 / 2862 | 2825 / 2821 / 2814 |
+
+  So the chunks replace the warps there too, and heads of 32 and more keep the block per head.
+  The default width (64 columns, 32 blocks for the 0.8B's 16 heads on the GB10's 48 SMs) beat
+  `OXINFER_CUDA_GDN_JW=32` (12442 / 12250 against 12479 / 12474) and `=16` (11978 against
+  12295).
+
+**Results** (RTX 5080, Threadripper 9970X shared with other jobs, the card too at times: the
+runs' slowest repetitions fell to a fraction; `b2b0b3fb` against this round, both `--profile
+ci`, alternated three times; `parity_bench MODEL pp=512 tg=0 reps=5 device=cuda lookup=0
+draft=none mtp=0`, the three runs' medians, tok/s):
+
+| model | pp512 before | after |
+|---|---|---|
+| Qwen3.5-4B Q4_K_M | 9766 / 9893 / 9324, later 9814 / 9806 / 9815 | 10573 / 10526 / 10532, later 9909 / 10268 / 10116 |
+| Qwen3.5-0.8B bf16 | 25997 / 26102 / 26117 | 27022 / 26895 / 27447 |
+| Llama-3.2-1B Q4_K_M (no recurrent states) | 37595 / 36349 / 35799 | 37654 / 37178 / 36906 |
+
+**Correctness.** Nothing here changes a value. `cuda::tests::ggml_plans_match_single_token_steps`
+now also runs the fast prefill plan on page-locked states, against ordinary memory's hidden
+states, keys, values and states bit for bit, and declines steps (a non-finite input) after a
+step that kept its states on the device and after one that sent them up again: the host's states
+and caches are as before each (without the snapshot put back the check fails). `pf_check`
+Qwen3.5-4B Q4_K_M at 512 and 1500 tokens: the same 64 tokens and first-step log-probabilities as
+before (`--require-same`). On the GB10, `dgdn_chunks_match_rule` and `dgdn_rule_split_matches`
+pass, and `pf_check` Qwen3.5-0.8B at 512 / 2000 tokens gives the warps' 64 tokens with the
+chunks, first-step KL 5.6e-6 / 1.4e-6 (the exact order against the warps: 4.2e-6 / 1.9e-6).
+`cuda::` (60 pass), `cuda_chain`, `cuda_rows_split`, `cuda_qwen4`, `cuda_states_kept`, `cuda_mtp`
+and `cuda_plain_turn` pass.
+
+**Tried, not kept.**
+- *The chunked rule in FLA's two kernels* (`dgdn_bench`, us a layer, Qwen3.5-4B's shapes / the
+  0.8B's at 512 tokens): the chunks' states first (D = U - W S and the update only, each chunk's
+  state from before it written out), then the outputs of every chunk, head and column at once,
+  the same sums in the same order (bit for bit against `dgdn_cb`). The first kernel took 95 / 53
+  for the one kernel's 121 / 78, but the second 99 / 53 with a block per 32 columns and 45 / 28
+  with a thread per column reading its column of the states once: the states written and read
+  again (32 MB a layer of the 4B at 512 tokens, 128 MB at 2048) cost more than the products they
+  take out of the sequential part. In all 140 / 81 against 121 / 78.
+- *Fewer threads a block in the sequential kernel* (four rows of D and of Q S a thread instead
+  of two, so that each column of S read from shared memory serves twice the products; the same
+  bits): 121 -> 113 at 64 columns on the 4B's shapes, slower at 16 and 32 (762 / 183, the
+  registers a thread spilled), the 0.8B's best width 78 -> 93. Not worth a second kernel set.
+- *Few-output matrices over windows of 8 tokens in one launch* (the multi-token matvec with a
+  grid row per window instead of a grid row per token, for Qwen3.5-0.8B's 16-output beta and
+  decay products): 663 -> 590 us over the step's 36 by the per-op trace, the step's device time
+  16.84 against 16.85 ms (the trace's events add more to such small ops than they take).
+
+**What is left.** The keys and values of a 2048-token prompt: each 512-token step's 33.6 MB go
+from the pinned buffer into the session's caches on the stager's thread while the step's kernels
+run, and on this host that copy took 11 to 150 ms for 33.6 MB (`compact_stall` of `/proc/vmstat`
+rising by 520 to 690 over two passes, with or without `OXINFER_HUGE_PAGES=0`: the memory's first
+writes waited for the system, which other jobs were filling) where the kernels take 44 ms;
+copying it on eight threads did not change that. Prefaulting the caches' room before the pass,
+or keeping the copy behind the next step's kernels (the next step's room must not move under it:
+`LayerCache::stage` reserves), are the ways left; both are outside the CUDA files. Qwen3.5-0.8B
+(bf16): its GEMMs run near the card's f16 rate with f32 sums (52 to 60 TFLOP/s); the gate / up
+pair as one launch would save its GLU pass (about 0.25 ms of 16.8), but on the f16 GEMM's
+stream-K tiles the activation needs the split tiles' sums first (the int8 pair's waiting blocks,
+`gemmq_K`, or a pass after). The chunked rule's sequential kernel: 64 blocks for the 4B's
+shapes on 84 SMs, each chunk about 7.5 us of mostly shared-memory traffic.
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend

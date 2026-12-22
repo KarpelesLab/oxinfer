@@ -1907,11 +1907,16 @@ plan's ops beyond the GEMMs, as they are now:
   matrices built at once and only the state carried in order; `=warp` keeps the warps, `=chunk`
   takes the chunks on a unified-memory device too; [the
   measurements](performance.md#rtx-5080-cuda-prompts-in-chunks-of-the-delta-rule-the-down-gemms-input-december-22)).
+  Since the second round that day a unified-memory device takes the chunks too where it took
+  the warps (fewer than 32 value heads; from 32 on the block per head stays ahead: [the
+  measurements](performance.md#rtx-5080-and-dgx-spark-cuda-prompts-recurrent-states-the-chunked-rule-on-the-gb10-december-22-second-round)).
 - **The Gated DeltaNet convolution** with a block row per token (`dgdn_conv_p`: a token's output
   takes the kc - 1 inputs before it and its own; the same products in the same order, logits
   byte for byte; `OXINFER_CUDA_GDN_CONV=0`).
 - **Recurrent states** go up for a pass's first chunk only (the later chunks find what the chunk
-  before left on the device), and the **KV caches**, host and device, take room for the whole
+  before left on the device; since December 22 on the copy stream, each state's first reader
+  waiting for its copy, and down straight into the host's page-locked states, with a snapshot on
+  the device for a declined step), and the **KV caches**, host and device, take room for the whole
   prompt at its first chunk (`generate::prompt_ahead`) instead of doubling every few chunks.
 
 **Concurrent requests** (`oxinfer serve --parallel N`). The plain decode steps of the requests
