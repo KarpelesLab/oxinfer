@@ -379,8 +379,9 @@ fn usage() -> ! {
          \x20 --mmap               map weights from disk instead of copying into RAM\n\
          \x20 --quant bf16|q8|q4   weight precision for streamed matmuls (default bf16)\n\
          \x20 --kv-cache f32|f16|q8|auto  how the attention caches store keys and values: Inkling-2 (default auto: f16 on\n\
-         \x20                      Metal, else f32), and Qwen / Llama / Gemma models (f32 or f16; default f16 where\n\
-         \x20                      a GPU keeps half device copies, --gpu-kv, else f32)\n\
+         \x20                      Metal, else f32), and Qwen / Llama / Gemma models (f32, f16 or q8: int8 with a\n\
+         \x20                      half scale per 32 values, which also sets --gpu-kv q8 unless given; default f16\n\
+         \x20                      where a GPU keeps half device copies, --gpu-kv, else f32)\n\
          \x20 --preload            with --mmap, touch all weight pages before starting\n\
          \x20 --profile            print per-operation timing breakdown\n\
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\
@@ -741,8 +742,9 @@ fn usage() -> ! {
          \x20 --gpu-chain M        on (default) | off: greedy decoding chained on the device (the argmax and\n\
          \x20                      the next token's embedding on the GPU, the next pass queued before the\n\
          \x20                      host reads a token; the same tokens)\n\
-         \x20 --gpu-kv T           f16 (default) | f32: the device's copies of the attention caches\n\
-         \x20                      (Metal whole-pass plans; f16 halves their traffic at long contexts)\n\
+         \x20 --gpu-kv T           f16 (default) | f32 | q8: the device's copies of the attention caches\n\
+         \x20                      (Metal and CUDA whole-pass plans; f16 halves their traffic at long contexts;\n\
+         \x20                      q8, CUDA only: int8 with a half scale per 32 values, 47% fewer bytes again)\n\
          \x20 --gpu-expert-tiles M auto (default) | on | off: tiled copies of a GGUF checkpoint's routed\n\
          \x20                      experts for the GPU (faster MoE prefill; decoding reads them too, in\n\
          \x20                      the checkpoint's place: no extra memory; auto: GPUs with matrix units)\n\
@@ -1393,11 +1395,12 @@ fn parse_args() -> Result<Args> {
             }
             "--gpu-kv" => {
                 let v = val()?;
-                oxinfer::gpu::set_kv_half(match v.as_str() {
-                    "f16" | "half" => Some(true),
-                    "f32" => Some(false),
+                oxinfer::gpu::set_kv_fmt(match v.as_str() {
+                    "f16" | "half" => Some(oxinfer::inkling::KvCache::F16),
+                    "f32" => Some(oxinfer::inkling::KvCache::F32),
+                    "q8" | "q8_0" => Some(oxinfer::inkling::KvCache::Q8),
                     "auto" => None,
-                    _ => bail!("--gpu-kv expects f16|f32, got {v}"),
+                    _ => bail!("--gpu-kv expects f16|f32|q8, got {v}"),
                 });
             }
             "--gpu-decode" => {
@@ -3707,10 +3710,11 @@ fn run_qwen(mut args: Args) -> Result<()> {
     let mut files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     oxinfer::lamq::configure(&mut files, args.router_mode.as_deref(), args.cold_cache_mb)?;
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
-    match args.kv_cache {
-        Some(oxinfer::inkling::KvCache::Q8) => bail!("--kv-cache q8 is for Inkling-2 only (f32 or f16 here)"),
-        Some(kv) => model.set_kv_half(kv == oxinfer::inkling::KvCache::F16)?,
-        None => {}
+    if let Some(kv) = args.kv_cache {
+        if kv == oxinfer::inkling::KvCache::Q8 && !oxinfer::gpu::kv_fmt_explicit() {
+            oxinfer::gpu::set_kv_fmt(Some(kv));
+        }
+        model.set_kv_cache(kv)?;
     }
     attach_loras(&args, &mut model)?;
     if let Some(l) = &args.loop_adapter {

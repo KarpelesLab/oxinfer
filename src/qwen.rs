@@ -268,9 +268,9 @@ pub struct QwenModel<'a> {
     mtp_loras: std::sync::Mutex<Vec<crate::lora::LoraAdapter>>,
     /// The whole model, or one side of a model split across two machines ([`crate::split`]).
     pub(crate) part: Part,
-    /// New sessions' attention caches store half keys and values ([`Self::set_kv_half`]; None:
-    /// [`crate::gpu::session_kv_half`] decides, as each session is made).
-    kv_half: Option<bool>,
+    /// How new sessions' attention caches store keys and values ([`Self::set_kv_cache`]; None:
+    /// [`crate::gpu::session_kv_fmt`] decides, as each session is made).
+    kv_half: Option<crate::model::KvFmt>,
     /// A LookAtMyQuant pack's output head (row buckets of different formats), which computes the
     /// logits in place of `lm_head` (then empty; see [`crate::lamq`]).
     pub(crate) lamq_head: Option<crate::lamq::Head<'a>>,
@@ -1663,10 +1663,17 @@ impl<'a> QwenModel<'a> {
     /// the device, [`crate::gpu::session_kv_half`]). Not for the models whose attention reads the cache other
     /// ways (Qwen4-Exp, MiniMax M3's indexer, bidirectional encoders).
     pub fn set_kv_half(&mut self, on: bool) -> Result<()> {
-        if on && !self.kv_half_fits() {
-            bail!("kv_cache=f16 is not supported for this model");
+        self.set_kv_cache(if on { crate::model::KvFmt::F16 } else { crate::model::KvFmt::F32 })
+    }
+
+    /// [`Self::set_kv_half`] with a format: f32, f16, or q8 (`kv_cache=q8`: int8 head rows with
+    /// a half scale per 32 values, `crate::kv_q8`; head rows that are not whole blocks of 32
+    /// stay half).
+    pub fn set_kv_cache(&mut self, fmt: crate::model::KvFmt) -> Result<()> {
+        if fmt != crate::model::KvFmt::F32 && !self.kv_half_fits() {
+            bail!("kv_cache={} is not supported for this model", fmt.name());
         }
-        self.kv_half = Some(on);
+        self.kv_half = Some(fmt);
         Ok(())
     }
 
@@ -1681,8 +1688,18 @@ impl<'a> QwenModel<'a> {
 
     /// Whether a session made now has half attention caches ([`Self::set_kv_half`]).
     pub fn kv_half(&self) -> bool {
-        self.kv_half
-            .unwrap_or_else(|| self.kv_half_fits() && crate::gpu::session_kv_half(|| self.device_kv()))
+        self.kv_fmt() == crate::model::KvFmt::F16
+    }
+
+    /// How a session made now stores its attention caches ([`Self::set_kv_cache`]).
+    pub fn kv_fmt(&self) -> crate::model::KvFmt {
+        self.kv_half.unwrap_or_else(|| {
+            if self.kv_half_fits() {
+                crate::gpu::session_kv_fmt(|| self.device_kv())
+            } else {
+                crate::model::KvFmt::F32
+            }
+        })
     }
 
     /// The `mtp.*` modules of the attached LoRA adapters, for the MTP layer
@@ -1884,10 +1901,10 @@ impl<'a> QwenModel<'a> {
             Some(e) => e.slot_layers(),
             None => (0..cfg.num_hidden_layers).collect(),
         };
-        let half = self.kv_half();
+        let fmt = self.kv_fmt();
         for &l in &slots {
             if cfg.is_full(l) {
-                let mut c = LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, half);
+                let mut c = LayerCache::new_fmt(cfg.num_key_value_heads, cfg.head_dim, fmt);
                 if let Some(n) = cfg.context_length {
                     c.set_limit(n);
                 }
@@ -1965,8 +1982,8 @@ impl<'a> QwenModel<'a> {
     /// the other precision ([`Self::kv_half`]), the front of a split model's and one of another
     /// model are made anew.
     pub fn renew_session(&self, sess: &mut QwenSession) {
-        let half = self.kv_half();
-        let big = |c: &LayerCache| c.room() > Self::RENEW_ROOM || c.is_half() != half;
+        let fmt = crate::model::kv_fmt_for(self.kv_fmt(), self.cfg.head_dim);
+        let big = |c: &LayerCache| c.room() > Self::RENEW_ROOM || c.fmt() != fmt;
         let shapes = sess.kv.len() == sess.gdn.len()
             && sess.kv.len() == sess.rec.len()
             && sess.exp.is_some() == self.exp.is_some()
@@ -2938,7 +2955,7 @@ impl<'a> QwenModel<'a> {
     /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions (0 for a recurrent layer).
     fn hybrid_kv_bytes(&self) -> Vec<u64> {
         let cfg = &self.cfg;
-        let kv_row = 2 * cfg.num_key_value_heads * cfg.head_dim * if crate::gpu::kv_half_enabled() { 2 } else { 4 };
+        let kv_row = 2 * crate::gpu::kv_copy_row_bytes(cfg.num_key_value_heads, cfg.head_dim);
         self.layers
             .iter()
             .map(|l| match l.mixer {
@@ -4344,7 +4361,7 @@ impl<'a> QwenModel<'a> {
         // long pass when the attention is plain causal.
         let dense = at.window.is_none() && ix_sel.is_none() && !cfg.bidirectional;
         let on_gpu = !each
-            && !cache.is_half()
+            && cache.is_f32()
             && (prefill_gpu_exp(cfg, t, "attn") || (draft && dense && prefill_gpu(t, "attn")))
             && crate::gpu::active().is_some_and(|be| {
                 let (kc, vc) = cache.data();
@@ -4388,7 +4405,7 @@ impl<'a> QwenModel<'a> {
             }
             Some(sel) if sel.iter().any(|s| s.is_some()) => crate::qwen4exp::attention_sel(&q, cache, nh, t, start, sel, &mut att),
             _ if cfg.bidirectional => crate::model::attention_masked(&q, cache, nh, t, start, None, false, &mut att),
-            _ if !cache.is_half() && crate::model::prefill_attention_gemm(t) => {
+            _ if cache.is_f32() && crate::model::prefill_attention_gemm(t) => {
                 crate::model::attention_prefill(&q, cache, nh, t, start, at.window, None, &mut att)
             }
             _ => attention(&q, cache, nh, t, start, at.window, &mut att),

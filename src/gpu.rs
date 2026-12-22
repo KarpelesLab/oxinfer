@@ -216,6 +216,13 @@ pub trait Backend: Send + Sync {
     fn kv_half_copies(&self) -> bool {
         false
     }
+    /// Whether the whole-pass plans built now keep q8 head rows (`crate::kv_q8`) in the device's
+    /// KV copies ([`set_kv_fmt`] with q8; the caches whose head rows are not whole blocks of 32
+    /// keep half rows): the host caches are then q8 too unless set otherwise
+    /// ([`host_kv_fmt`]). Implies [`Self::kv_half_copies`].
+    fn kv_q8_copies(&self) -> bool {
+        false
+    }
     /// Whether this backend should run a matmul of these dimensions. Dispatch has a fixed cost
     /// (~0.15 ms on Metal), so small ops and single-token decode stay on the CPU.
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool;
@@ -866,7 +873,8 @@ pub fn decode_chain_enabled() -> bool {
 /// contexts, as llama.cpp's f16 cache; the host's caches are then half too unless `kv_cache`
 /// says otherwise ([`host_kv_half`]: the same rounded rows). Within either setting, batched rows,
 /// chains and multi-token passes give the one-token steps' bits. Process-wide, read when a
-/// model builds its plans. None restores the default (on, or `OXINFER_GPU_KV=f32|f16`).
+/// model builds its plans. None restores the default (on, or `OXINFER_GPU_KV=f32|f16|q8`).
+/// [`set_kv_fmt`] also takes q8.
 pub fn set_kv_half(on: Option<bool>) {
     KV_HALF.store(
         match on {
@@ -876,6 +884,45 @@ pub fn set_kv_half(on: Option<bool>) {
         },
         Ordering::Relaxed,
     );
+}
+
+/// [`set_kv_half`] with a format: f32, f16, or q8 (`gpu_kv=q8`: CUDA's copies hold q8 head rows,
+/// int8 codes with a half scale per 32 values, `crate::kv_q8`, a little over half the bytes of
+/// half rows; caches of head rows that are not whole blocks of 32 keep half rows, and backends
+/// without q8 kernels, Metal, half ones). Opt-in: see docs/performance.md. None restores the
+/// default (f16, or `OXINFER_GPU_KV`).
+pub fn set_kv_fmt(fmt: Option<crate::inkling::KvCache>) {
+    KV_HALF.store(
+        match fmt {
+            Some(crate::inkling::KvCache::F32) => 2,
+            Some(crate::inkling::KvCache::Q8) => 3,
+            Some(_) => 1,
+            None => 0,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether the device copies' format was asked for ([`set_kv_fmt`], [`set_kv_half`] or
+/// `OXINFER_GPU_KV`) rather than left to its default.
+pub fn kv_fmt_explicit() -> bool {
+    KV_HALF.load(Ordering::Relaxed) != 0 || std::env::var_os("OXINFER_GPU_KV").is_some()
+}
+
+/// The device copies' format [`set_kv_fmt`] asks for (before a backend's own limits).
+pub fn kv_fmt() -> crate::inkling::KvCache {
+    use crate::inkling::KvCache;
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    match KV_HALF.load(Ordering::Relaxed) {
+        1 => KvCache::F16,
+        2 => KvCache::F32,
+        3 => KvCache::Q8,
+        _ => match ENV.get_or_init(|| std::env::var("OXINFER_GPU_KV").ok()).as_deref() {
+            Some("f32") => KvCache::F32,
+            Some("q8") | Some("q8_0") => KvCache::Q8,
+            _ => KvCache::F16,
+        },
+    }
 }
 
 /// Copies the routed experts of quantized GGUF checkpoints into a tiled layout for the GPU
@@ -955,11 +1002,25 @@ static DEFER_EXPERT_RELEASE: AtomicU8 = AtomicU8::new(0);
 /// f32 rows rounded on the host (CUDA). f32 with [`exact_attention`] or `gpu_kv=f32`, without
 /// device decoding ([`decode_enabled`]: no copies) and without a GPU; a model's sessions ask
 /// [`session_kv_half`], f32 too where that model's steps stay on the host.
-/// Inside [`on_cpu_alike`]: the device's answer, taken as the scope began.
+/// Inside [`on_cpu_alike`]: the device's answer, taken as the scope began. (True too where the
+/// copies are q8: see [`host_kv_fmt`].)
 pub fn host_kv_half() -> bool {
-    KV_HALF_HERE
-        .with(|c| c.get())
-        .unwrap_or_else(|| decode_enabled() && active().is_some_and(|b| b.kv_half_copies()))
+    host_kv_fmt() != crate::inkling::KvCache::F32
+}
+
+/// [`host_kv_half`] as a format: q8 where the device's copies are q8
+/// ([`Backend::kv_q8_copies`]: the host quantizes the steps' f32 rows as the kernels do, so it
+/// holds the device's bits), else f16 or f32 as [`host_kv_half`] says.
+pub fn host_kv_fmt() -> crate::inkling::KvCache {
+    use crate::inkling::KvCache;
+    KV_HALF_HERE.with(|c| c.get()).unwrap_or_else(|| {
+        let be = if decode_enabled() { active() } else { None };
+        match be {
+            Some(b) if b.kv_q8_copies() => KvCache::Q8,
+            Some(b) if b.kv_half_copies() => KvCache::F16,
+            _ => KvCache::F32,
+        }
+    })
 }
 
 /// [`host_kv_half`] for a new session of a model whose attention has device copies only where
@@ -969,40 +1030,64 @@ pub fn host_kv_half() -> bool {
 /// round every key and value for nothing the device reads. Inside [`on_cpu_alike`]: the
 /// scope's answer, `device` not asked (the comparison's other half had the device's copies).
 pub fn session_kv_half(device: impl FnOnce() -> bool) -> bool {
+    session_kv_fmt(device) != crate::inkling::KvCache::F32
+}
+
+/// [`session_kv_half`] as a format ([`host_kv_fmt`]'s, or f32).
+pub fn session_kv_fmt(device: impl FnOnce() -> bool) -> crate::inkling::KvCache {
     match KV_HALF_HERE.with(|c| c.get()) {
-        Some(half) => half,
-        None => host_kv_half() && device(),
+        Some(f) => f,
+        None => match host_kv_fmt() {
+            crate::inkling::KvCache::F32 => crate::inkling::KvCache::F32,
+            f if device() => f,
+            _ => crate::inkling::KvCache::F32,
+        },
     }
 }
 
 thread_local! {
-    /// [`host_kv_half`] for this thread's new sessions, set by [`on_cpu_alike`].
-    static KV_HALF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`host_kv_fmt`] for this thread's new sessions, set by [`on_cpu_alike`].
+    static KV_HALF_HERE: std::cell::Cell<Option<crate::inkling::KvCache>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`on_cpu`] whose new sessions keep the caches' precision the device's would have
-/// ([`host_kv_half`] as it is outside): the CPU's half of a comparison with the device
+/// ([`host_kv_fmt`] as it is outside): the CPU's half of a comparison with the device
 /// (`crate::devcheck`). Half caches round every key and value, so that sessions of the two
 /// precisions differ by that rounding, and a routed model's choice of experts or a quantizer
 /// of activations turns it into other experts or codes: a sound device's one-token steps of the
 /// tiny MiniCPM-5 MoE were 0.38 nats from f32 caches' on an RTX 5080, beyond the check's
 /// tolerance, and the doctor said the device computed the model wrong.
 pub fn on_cpu_alike<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
+    struct Reset(Option<crate::inkling::KvCache>);
     impl Drop for Reset {
         fn drop(&mut self) {
             KV_HALF_HERE.with(|c| c.set(self.0));
         }
     }
-    let half = host_kv_half();
-    let _reset = Reset(KV_HALF_HERE.with(|c| c.replace(Some(half))));
+    let fmt = host_kv_fmt();
+    let _reset = Reset(KV_HALF_HERE.with(|c| c.replace(Some(fmt))));
     on_cpu(f)
 }
 
 /// See [`set_kv_half`].
 pub fn kv_half_enabled() -> bool {
-    static ENV: OnceLock<Option<String>> = OnceLock::new();
-    switch(&KV_HALF, &ENV, "OXINFER_GPU_KV", |v| v != "f32", true)
+    kv_fmt() != crate::inkling::KvCache::F32
+}
+
+/// Bytes of a position's keys (or values) of `n_kv` heads of `hd` in the device copies the plans
+/// built now keep ([`kv_fmt`]; q8 only on a backend with q8 copies, else half rows).
+pub(crate) fn kv_copy_row_bytes(n_kv: usize, hd: usize) -> usize {
+    use crate::inkling::KvCache;
+    let fmt = match kv_fmt() {
+        KvCache::Q8 if !active().is_some_and(|b| b.kv_q8_copies()) => KvCache::F16,
+        f => f,
+    };
+    crate::model::kv_row_bytes(fmt, n_kv, hd)
+}
+
+/// Whether `gpu_kv=q8` ([`set_kv_fmt`]) asks for q8 device copies.
+pub fn kv_q8_enabled() -> bool {
+    kv_fmt() == crate::inkling::KvCache::Q8
 }
 
 /// Decodes on the device also when the weights stream from storage (`crate::stream`): the

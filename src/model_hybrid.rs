@@ -106,7 +106,6 @@ impl Model<'_> {
     /// The bytes of each layer's device copy of its keys and values over
     /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions.
     fn hybrid_kv_bytes(&self) -> Vec<u64> {
-        let half = crate::gpu::kv_half_enabled();
         let moe = self.layers.iter().any(|l| l.moe.is_some());
         self.layers
             .iter()
@@ -119,7 +118,7 @@ impl Model<'_> {
                 } else {
                     crate::gpu::decode::HYBRID_KV_TOKENS
                 };
-                (n * 2 * l.n_kv * l.hd * if half { 2 } else { 4 }) as u64
+                (n * 2 * crate::gpu::kv_copy_row_bytes(l.n_kv, l.hd)) as u64
             })
             .collect()
     }

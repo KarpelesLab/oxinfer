@@ -1165,10 +1165,14 @@ impl<'a> NemotronModel<'a> {
                     Mixer::Attn(_) => {
                         // (Half where the device's copies are, `crate::gpu::session_kv_half`;
                         // not for a model kept off the device, whose passes are the CPU's.)
-                        let half = self
-                            .kv_half
-                            .unwrap_or_else(|| !self.host_only && crate::gpu::session_kv_half(|| !self.gpu_plans.never(0)));
-                        let mut kv = LayerCache::new_with(c.num_key_value_heads, c.head_dim, half);
+                        // (q8 where the device's are, `gpu_kv=q8`.)
+                        let fmt = match self.kv_half {
+                            Some(true) => crate::model::KvFmt::F16,
+                            Some(false) => crate::model::KvFmt::F32,
+                            None if self.host_only => crate::model::KvFmt::F32,
+                            None => crate::gpu::session_kv_fmt(|| !self.gpu_plans.never(0)),
+                        };
+                        let mut kv = LayerCache::new_fmt(c.num_key_value_heads, c.head_dim, fmt);
                         if let Some(n) = c.context_length {
                             kv.set_limit(n);
                         }

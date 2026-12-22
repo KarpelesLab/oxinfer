@@ -80,7 +80,7 @@ impl NemotronModel<'_> {
     /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions (0 but for attention blocks).
     fn hybrid_kv_bytes(&self) -> Vec<u64> {
         let c = &self.cfg;
-        let kv_row = 2 * c.num_key_value_heads * c.head_dim * if crate::gpu::kv_half_enabled() { 2 } else { 4 };
+        let kv_row = 2 * crate::gpu::kv_copy_row_bytes(c.num_key_value_heads, c.head_dim);
         self.layers
             .iter()
             .map(|l| match l.mixer {

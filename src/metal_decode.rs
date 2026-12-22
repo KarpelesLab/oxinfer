@@ -7977,6 +7977,13 @@ impl MetalPlan<'_> {
                         m.store(&self.f, false, m.synced, row, KvRows::Half(&hk[r.clone()]));
                         m.store(&self.f, true, m.synced, row, KvRows::Half(&hv[r]));
                     }
+                } else if c.is_q8() {
+                    // (q8 host rows, `kv_cache=q8`: Metal has no q8 copies, they go up widened.)
+                    let (hk, hv) = c.rows_f32(m.synced, c.len);
+                    unsafe {
+                        m.store(&self.f, false, m.synced, row, KvRows::F32(&hk));
+                        m.store(&self.f, true, m.synced, row, KvRows::F32(&hv));
+                    }
                 } else {
                     let (hk, hv) = c.data();
                     unsafe {

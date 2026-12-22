@@ -118,11 +118,13 @@ pub struct EngineOptions {
     pub max_context: Option<usize>,
     /// How the attention caches store keys and values. Key `kv_cache` (`f32`, `f16`, `q8`,
     /// `auto`). Inkling-2: default (None, `auto`) f16 on Metal, else f32 (exact); see
-    /// [`crate::inkling::KvCache::auto`]. Qwen, Llama and Gemma models: `f32` or `f16` (see
-    /// [`crate::qwen::QwenModel::set_kv_half`], [`crate::model::Model::set_kv_half`]); by
-    /// default f16 where a GPU's plans keep half device copies (`gpu_kv`, not `gpu_exact`), whose
-    /// kernels round the keys and values alike, and the model decodes there, else f32
-    /// ([`crate::gpu::session_kv_half`]).
+    /// [`crate::inkling::KvCache::auto`]. Qwen, Llama and Gemma models: `f32`, `f16` or `q8` (int8
+    /// head rows with a half scale per 32 values; see [`crate::qwen::QwenModel::set_kv_cache`],
+    /// [`crate::model::Model::set_kv_cache`]; `q8` also asks the device for q8 copies unless
+    /// `gpu_kv` is set, [`Self::gpu_kv_q8`]); by default f16 where a GPU's plans keep half device
+    /// copies (`gpu_kv`, not `gpu_exact`; q8 where they keep q8 ones), whose kernels round the
+    /// keys and values alike, and the model decodes there, else f32
+    /// ([`crate::gpu::session_kv_fmt`]).
     pub kv_cache: Option<crate::inkling::KvCache>,
     /// Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token prediction layer
     /// (greedy and sampled; the tokens of plain decoding, also from a seed). Also on, unless `draft` is set
@@ -296,8 +298,15 @@ pub struct EngineOptions {
     /// device memory and the attention's memory traffic at long contexts, as llama.cpp's f16
     /// cache) or f32 ones.
     /// Process-wide, applied on load (read as a model builds its plans); None leaves the current
-    /// setting ([`crate::gpu::set_kv_half`]). Key `gpu_kv` (`f16`, `f32` or `auto`).
+    /// setting ([`crate::gpu::set_kv_half`]). Key `gpu_kv` (`f16`, `f32`, `q8` or `auto`; `q8`
+    /// sets [`Self::gpu_kv_q8`]).
     pub gpu_kv: Option<bool>,
+    /// `gpu_kv=q8`: CUDA's copies of the attention caches as q8 head rows (int8 codes with a half
+    /// scale per 32 values, a little over half the bytes of half rows; the host's caches then q8
+    /// too unless `kv_cache` says otherwise; Metal keeps half rows). Opt-in; set also by
+    /// `kv_cache=q8` when `gpu_kv` is not set. Process-wide, applied on load
+    /// ([`crate::gpu::set_kv_fmt`]).
+    pub gpu_kv_q8: bool,
     /// Tiled copies of a GGUF checkpoint's routed experts for the GPU (Metal: each band of 64
     /// rows stored block column by block column, so that each K step of a grouped GEMM tile reads
     /// one run of memory; the same results, 3-7% faster MoE prefill passes on an M5 Max). Decoding
@@ -685,6 +694,7 @@ impl Default for EngineOptions {
             gpu_decode: None,
             gpu_chain: None,
             gpu_kv: None,
+            gpu_kv_q8: false,
             gpu_expert_tiles: None,
             gpu_defer_expert_release: None,
             stream_gpu: None,
@@ -988,11 +998,12 @@ impl EngineOptions {
             "gpu_decode" => self.gpu_decode = Some(parse_bool(key, value)?),
             "gpu_chain" => self.gpu_chain = Some(parse_bool(key, value)?),
             "gpu_kv" => {
-                self.gpu_kv = match value.trim() {
-                    "f16" | "half" => Some(true),
-                    "f32" => Some(false),
-                    "" | "auto" => None,
-                    v => bail!("gpu_kv: expected f16, f32 or auto, got {v:?}"),
+                (self.gpu_kv, self.gpu_kv_q8) = match value.trim() {
+                    "f16" | "half" => (Some(true), false),
+                    "f32" => (Some(false), false),
+                    "q8" | "q8_0" => (Some(true), true),
+                    "" | "auto" => (None, false),
+                    v => bail!("gpu_kv: expected f16, f32, q8 or auto, got {v:?}"),
                 }
             }
             "gpu_expert_tiles" => {
@@ -2568,7 +2579,12 @@ fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions, arena: &Arena) -> 
         opts.gpu_kv,
         opts.gpu_expert_tiles,
     );
-    format!("oxinfer-snapshot-2|{model:?}|{draft:?}|{numerics:?}|{:?}", arena.snapshot_assets)
+    // (`gpu_kv=q8` only when set: the keys of entries made without it stay what they were.)
+    let q8 = if opts.gpu_kv_q8 { "|gpu_kv=q8" } else { "" };
+    format!(
+        "oxinfer-snapshot-2|{model:?}|{draft:?}|{numerics:?}{q8}|{:?}",
+        arena.snapshot_assets
+    )
 }
 
 /// The fingerprint of a loaded model for snapshots: [`fingerprint_source`] and the LoRA
@@ -2848,7 +2864,16 @@ impl Engine {
         if let Some(on) = opts.gpu_chain {
             crate::gpu::set_decode_chain(Some(on));
         }
-        if let Some(on) = opts.gpu_kv {
+        // (`kv_cache=q8` asks the device for q8 copies too, unless `gpu_kv` says otherwise or
+        // there is no device.)
+        if opts.gpu_kv_q8
+            || (opts.gpu_kv.is_none()
+                && opts.kv_cache == Some(crate::inkling::KvCache::Q8)
+                && opts.device != DevicePref::Cpu
+                && !crate::gpu::kv_fmt_explicit())
+        {
+            crate::gpu::set_kv_fmt(Some(crate::inkling::KvCache::Q8));
+        } else if let Some(on) = opts.gpu_kv {
             crate::gpu::set_kv_half(Some(on));
         }
         if let Some(on) = opts.gpu_expert_tiles {
@@ -3100,10 +3125,8 @@ impl Engine {
         let (lm, fmt, quant, layers, hidden, vocab, streamed): (Lm, &'static (dyn ChatFormat + Sync), _, _, _, _, _) = match family {
             Family::Gemma4 | Family::Gemma3 | Family::Glimmer => {
                 let mut model = Model::load(config::TextConfig::load(&dir)?, files, opts.quant)?;
-                match opts.kv_cache {
-                    Some(crate::inkling::KvCache::Q8) => bail!("kv_cache=q8 is for Inkling-2 only (f32 or f16 here)"),
-                    Some(kv) => model.set_kv_half(kv == crate::inkling::KvCache::F16)?,
-                    None => {}
+                if let Some(kv) = opts.kv_cache {
+                    model.set_kv_cache(kv)?;
                 }
                 let c = &model.cfg;
                 let base = BaseCheck {
@@ -3183,10 +3206,8 @@ impl Engine {
                     }
                     None => QwenModel::load(config::QwenConfig::load(&dir)?, files, opts.quant)?,
                 };
-                match opts.kv_cache {
-                    Some(crate::inkling::KvCache::Q8) => bail!("kv_cache=q8 is for Inkling-2 only (f32 or f16 here)"),
-                    Some(kv) => model.set_kv_half(kv == crate::inkling::KvCache::F16)?,
-                    None => {}
+                if let Some(kv) = opts.kv_cache {
+                    model.set_kv_cache(kv)?;
                 }
                 let c = &model.cfg;
                 let base = BaseCheck {
@@ -4376,12 +4397,16 @@ impl Engine {
                 bail!("snapshot: token count mismatch");
             }
             self.lm.read_state(&mut r)?;
-            // Half rows into f32 caches: not the rows this session computes (widening does not
-            // give back what rounding took), so not its state. f32 rows into half caches are
+            // Half or q8 rows into caches of another kind: not the rows this session computes
+            // (widening does not give back what rounding took; rounding rounded rows again is
+            // not rounding the rows), so not its state. f32 rows into half or q8 caches are
             // (rounded as the devices round them: the rows the device reads either way; a
             // prompt-cache entry of a build whose GPU sessions kept f32 host caches).
             if r.kv_widened() > 0 {
-                bail!("snapshot: its KV caches are half precision, this session's f32");
+                bail!(
+                    "snapshot: its KV caches are {}, not this session's precision",
+                    r.kv_precision().unwrap_or("of another precision")
+                );
             }
             if self.lm.context_len() != n {
                 bail!("snapshot: the state holds {} positions, not {n}", self.lm.context_len());
@@ -7172,7 +7197,11 @@ mod tests {
         o.set("gpu_defer_expert_release", "auto").unwrap();
         assert_eq!(o.gpu_defer_expert_release, None);
         assert!(o.set("gpu_defer_expert_release", "x").is_err());
-        assert!(o.set("gpu_kv", "q8").is_err());
+        o.set("gpu_kv", "q8").unwrap();
+        assert_eq!((o.gpu_kv, o.gpu_kv_q8), (Some(true), true));
+        o.set("gpu_kv", "f16").unwrap();
+        assert_eq!((o.gpu_kv, o.gpu_kv_q8), (Some(true), false));
+        assert!(o.set("gpu_kv", "q4").is_err());
         for u in [CoreMlUnits::Ane, CoreMlUnits::All, CoreMlUnits::Gpu, CoreMlUnits::Cpu] {
             assert_eq!(CoreMlUnits::parse(u.as_str()), Some(u));
         }
@@ -9316,8 +9345,67 @@ mod tests {
         assert!(b.chat(&more, &mut quiet).is_ok());
         // Half rows into the f32 caches: refused, the session starts over.
         let err = format!("{:#}", a.load_session(&p16).unwrap_err());
-        assert!(err.contains("half precision"), "{err}");
+        assert!(err.contains("are f16, not this session's"), "{err}");
         assert_eq!(a.context_len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// q8 caches (`kv_cache=q8`, heads of 64): the footer says `q8`; a saved session goes on
+    /// with the same tokens as the one it was saved from; an f32 entry loads quantized (the
+    /// rows a q8 session computes), and q8 entries are refused by f16 and f32 sessions, f16
+    /// ones by q8 sessions.
+    #[test]
+    fn snapshot_kv_q8_recorded_quantized_mismatches_refused() {
+        use crate::snapshot::SnapReader;
+        let dir = crate::testdir::path("snapshot-kv-q8");
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::qwen::tiny::write_dense_device(&dir, false).unwrap();
+        let load = |kv: &str| {
+            let mut o = cpu_options();
+            o.set("kv_cache", kv).unwrap();
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            e.config_mut().max_tokens = 6;
+            e
+        };
+        let input = [Message::system("Be brief."), Message::user("Hello there.")];
+        let more = [Message::user("And then?")];
+        let (mut q, mut h, mut f) = (load("q8"), load("f16"), load("f32"));
+        assert!(q.fingerprint != h.fingerprint && q.fingerprint != f.fingerprint);
+        q.chat(&input, &mut quiet).unwrap();
+        let (pq, p16, p32) = (dir.join("q8.oxsnap"), dir.join("f16.oxsnap"), dir.join("f32.oxsnap"));
+        q.save_session(&pq).unwrap();
+        assert_eq!(SnapReader::open(&pq).unwrap().kv_precision(), Some("q8"));
+        let next = q.chat(&more, &mut quiet).unwrap().text;
+        let mut q2 = load("q8");
+        assert!(q2.load_session(&pq).unwrap() > 0);
+        assert_eq!(
+            q2.chat(&more, &mut quiet).unwrap().text,
+            next,
+            "a restored q8 session goes on alike"
+        );
+        h.chat(&input, &mut quiet).unwrap();
+        h.save_session(&p16).unwrap();
+        f.chat(&input, &mut quiet).unwrap();
+        f.save_session(&p32).unwrap();
+        // (As entries of another build under this session's key.)
+        let mut q3 = load("q8");
+        h.fingerprint = q3.fingerprint.clone();
+        f.fingerprint = q3.fingerprint.clone();
+        h.save_session(&p16).unwrap();
+        f.save_session(&p32).unwrap();
+        assert!(q3.load_session(&p32).unwrap() > 0);
+        let err = format!("{:#}", q3.load_session(&p16).unwrap_err());
+        assert!(err.contains("are f16, not this session's"), "{err}");
+        for kv in ["f16", "f32"] {
+            let mut o = load(kv);
+            let pq2 = dir.join(format!("q8-{kv}.oxsnap"));
+            let mut src = load("q8");
+            src.chat(&input, &mut quiet).unwrap();
+            src.fingerprint = o.fingerprint.clone();
+            src.save_session(&pq2).unwrap();
+            let err = format!("{:#}", o.load_session(&pq2).unwrap_err());
+            assert!(err.contains("are q8, not this session's"), "{kv}: {err}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

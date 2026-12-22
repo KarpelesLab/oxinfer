@@ -915,7 +915,9 @@ pub enum KvCache {
     /// IEEE half precision (keys are clipped to an L2 norm of 22.6 and values RMS-normed, so
     /// both fit easily).
     F16,
-    /// int8 with one float32 scale per 32 values (as ggml's Q8_0, a quarter of float32).
+    /// int8 with one scale per 32 values (as ggml's Q8_0): a float32 scale in Inkling-2's
+    /// caches (a quarter of float32 and an eighth), a half one in the other engines' attention
+    /// caches (`crate::kv_q8`: 1.0625 bytes a value; `kv_cache=q8`, `gpu_kv=q8`).
     Q8,
 }
 
@@ -945,6 +947,14 @@ impl KvCache {
             "q8" | "q8_0" | "int8" => KvCache::Q8,
             o => bail!("kv cache {o:?}: f32, f16 or q8"),
         })
+    }
+    /// Its name as `kv_cache` takes it (`f32`, `f16`, `q8`).
+    pub fn name(self) -> &'static str {
+        match self {
+            KvCache::F32 => "f32",
+            KvCache::F16 => "f16",
+            KvCache::Q8 => "q8",
+        }
     }
     /// Bytes per stored value.
     pub fn bytes_per_value(self) -> f64 {

@@ -280,8 +280,8 @@ pub struct SnapWriter<W: Write> {
     off: u64,
     sum: Checksum,
     sections: Vec<Section>,
-    /// KV caches written by [`write_kv`]: half ones, f32 ones (the footer's `kv`).
-    kv: (usize, usize),
+    /// KV caches written by [`write_kv`]: half ones, f32 ones, q8 ones (the footer's `kv`).
+    kv: (usize, usize, usize),
 }
 
 impl<W: Write> SnapWriter<W> {
@@ -294,7 +294,7 @@ impl<W: Write> SnapWriter<W> {
             off: MAGIC.len() as u64,
             sum,
             sections: Vec::new(),
-            kv: (0, 0),
+            kv: (0, 0, 0),
         })
     }
 
@@ -458,7 +458,7 @@ impl SnapReader {
         })
     }
 
-    /// The precision of the KV caches' rows the snapshot holds: `"f16"`, `"f32"` or `"mixed"`
+    /// The precision of the KV caches' rows the snapshot holds: `"f16"`, `"f32"`, `"q8"` or `"mixed"`
     /// (from the footer's `kv`, or before it was written the sections' names); None without
     /// KV caches.
     pub fn kv_precision(&self) -> Option<&str> {
@@ -466,11 +466,12 @@ impl SnapReader {
             return Some(kv);
         }
         let has = |suffix: &str| self.sections.iter().filter(|s| s.name.ends_with(suffix)).count();
-        kv_precision((has(".kh"), has(".k")))
+        kv_precision((has(".kh"), has(".k"), has(".kq")))
     }
 
-    /// KV caches read so far whose half rows went into f32 caches ([`read_kv`]): the rows
-    /// widened, not the ones a session of f32 caches computes.
+    /// KV caches read so far whose rows are not the ones a session of their caches' kind computes
+    /// ([`read_kv`]: half or q8 rows widened into f32 caches, half rows rounded into q8 ones, q8
+    /// rows widened into half ones).
     pub(crate) fn kv_widened(&self) -> usize {
         self.widened
     }
@@ -580,27 +581,40 @@ pub trait SessionState {
     }
 }
 
-/// The footer's `kv` of a snapshot with `half` caches of half rows and `full` of f32 ones.
-fn kv_precision((half, full): (usize, usize)) -> Option<&'static str> {
-    match (half, full) {
-        (0, 0) => None,
-        (_, 0) => Some("f16"),
-        (0, _) => Some("f32"),
+/// The footer's `kv` of a snapshot with `half` caches of half rows, `full` of f32 ones and `q8`
+/// of q8 head rows.
+fn kv_precision((half, full, q8): (usize, usize, usize)) -> Option<&'static str> {
+    match (half, full, q8) {
+        (0, 0, 0) => None,
+        (_, 0, 0) => Some("f16"),
+        (0, _, 0) => Some("f32"),
+        (0, 0, _) => Some("q8"),
         _ => Some("mixed"),
     }
 }
 
 /// Writes a KV cache as the sections `name.k` and `name.v` (its `len` positions, f32), or for a
 /// half cache ([`crate::model::LayerCache::is_half`]) `name.kh` and `name.vh` (their bits, half
-/// the bytes). The footer's `kv` says the precision of all of them (`"f16"`, `"f32"`, `"mixed"`).
+/// the bytes), or for a q8 one ([`crate::model::LayerCache::is_q8`]) `name.kq` and `name.vq`
+/// (its head rows' bytes, `crate::kv_q8`). The footer's `kv` says the precision of all of
+/// them (`"f16"`, `"f32"`, `"q8"`, `"mixed"`).
 pub(crate) fn write_kv<W: Write>(w: &mut SnapWriter<W>, name: &str, c: &crate::model::LayerCache) -> Result<()> {
     let n = c.len * c.n_kv * c.hd;
     if c.is_half() {
         w.kv.0 += 1;
+    } else if c.is_q8() {
+        w.kv.2 += 1;
     } else {
         w.kv.1 += 1;
     }
-    if c.is_half() {
+    if c.is_q8() {
+        let (k, v) = c.data_q8();
+        let nb = c.len * c.n_kv * crate::kv_q8::row_bytes(c.hd);
+        // SAFETY: bytes as int8, the same size and alignment.
+        let i8s = |b: &[u8]| -> &[i8] { unsafe { std::slice::from_raw_parts(b.as_ptr() as *const i8, nb) } };
+        w.i8s(&format!("{name}.kq"), i8s(&k[..nb]))?;
+        w.i8s(&format!("{name}.vq"), i8s(&v[..nb]))?;
+    } else if c.is_half() {
         let (k, v) = c.data_half();
         w.u16s(&format!("{name}.kh"), half::slice::HalfFloatSliceExt::reinterpret_cast(&k[..n]))?;
         w.u16s(&format!("{name}.vh"), half::slice::HalfFloatSliceExt::reinterpret_cast(&v[..n]))?;
@@ -616,14 +630,31 @@ pub(crate) fn write_kv<W: Write>(w: &mut SnapWriter<W>, name: &str, c: &crate::m
     Ok(())
 }
 
-/// Reads a KV cache written by [`write_kv`] into the fresh cache `c`, of `len` positions: f32
-/// rows or half ones into either kind of cache (f32 rows into a half cache rounded as the
-/// devices round them, [`crate::model::round_half`]; half ones into an f32 cache widened,
-/// counted in [`SnapReader::kv_widened`]: the engine refuses those).
+/// Reads a KV cache written by [`write_kv`] into the fresh cache `c`, of `len` positions: rows
+/// of any precision into any kind of cache (f32 rows into a half or q8 cache rounded as the
+/// devices round them, [`crate::model::round_half`], [`crate::kv_q8::quant_rows`]: the rows a
+/// session of that kind computes). Rows that are not the ones a session of the cache's kind
+/// would hold (half ones into an f32 or q8 cache, q8 ones into an f32 or half one: widened,
+/// or rounded twice) are counted in [`SnapReader::kv_widened`]: the engine refuses those.
 pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::LayerCache, len: usize) -> Result<()> {
     let n = len.checked_mul(c.n_kv * c.hd).context("snapshot: KV size")?;
     c.truncate(0);
-    if r.next_is(&format!("{name}.kh")) {
+    if r.next_is(&format!("{name}.kq")) {
+        let nb = len
+            .checked_mul(c.n_kv * crate::kv_q8::row_bytes(c.hd))
+            .context("snapshot: KV size")?;
+        if !crate::kv_q8::fits(c.hd) {
+            bail!("snapshot: q8 rows of {name} for heads of {}", c.hd);
+        }
+        let k = r.i8s(&format!("{name}.kq"), nb)?;
+        let v = r.i8s(&format!("{name}.vq"), nb)?;
+        if !c.is_q8() {
+            r.widened += 1;
+        }
+        // SAFETY: int8 as bytes, the same size and alignment.
+        let u8s = |b: &[i8]| -> &[u8] { unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len()) } };
+        c.push_q8(u8s(&k), u8s(&v), len);
+    } else if r.next_is(&format!("{name}.kh")) {
         let k = r.u16s(&format!("{name}.kh"), n)?;
         let v = r.u16s(&format!("{name}.vh"), n)?;
         if !c.is_half() {
