@@ -91,13 +91,14 @@ pub fn run_tower(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes a tiny codec decoder into the file `path` (safetensors in `codec.pth`'s naming): its
+/// Writes a tiny codec into the file `path` (safetensors in `codec.pth`'s naming): its
 /// fixed parts at their fixed sizes (the 1024-wide latent and the transposed convolutions and
 /// ConvNeXt blocks at that width, 64-wide heads, rates 8, 8, 4, 2 and 2, 2, dilations 1, 3, 9,
 /// 7-tap kernels) and the rest small: a semantic codebook of 32 entries and two residual ones
 /// of 16, entries of 8, one post-module layer with a feed-forward of 64, ConvNeXt MLPs of 64,
-/// a DAC decoder from 32 channels. About 18 MB in bf16. The decoder only: [`run_codec`]
-/// decodes.
+/// a DAC decoder from 32 channels; and the encoder, a DAC encoder from 2 channels with the
+/// quantizer's downsampling and one pre-module layer at the fixed width. About 35 MB in bf16:
+/// [`run_codec`] decodes and encodes.
 pub fn write_codec(path: &Path) -> Result<()> {
     let (l, ffn, mlp) = (1024usize, 64usize, 64usize);
     let mut t = crate::flux::tiny::Tensors::new(0xf15);
@@ -159,15 +160,65 @@ pub fn write_codec(path: &Path) -> Result<()> {
     }
     t.add("decoder.model.5.alpha", &[1, c, 1], 0.2, 1.0);
     w(&mut t, "decoder.model.6.conv", &[1, c, 7], 1);
+    // The encoder: from 2 channels doubling at each block (rates 2, 4, 8, 8) to the latent,
+    // the quantizer's downsampling and its pre-module (one layer).
+    let mut c = 2usize;
+    w(&mut t, "encoder.block.0.conv", &[c, 1, 7], c);
+    for (i, s) in [2usize, 4, 8, 8].into_iter().enumerate() {
+        let p = format!("encoder.block.{}.block", i + 1);
+        for j in 0..3 {
+            let r = format!("{p}.{j}.block");
+            t.add(&format!("{r}.0.alpha"), &[1, c, 1], 0.2, 1.0);
+            w(&mut t, &format!("{r}.1.conv"), &[c, c, 7], c);
+            t.add(&format!("{r}.2.alpha"), &[1, c, 1], 0.2, 1.0);
+            w(&mut t, &format!("{r}.3.conv"), &[c, c, 1], c);
+        }
+        t.add(&format!("{p}.3.alpha"), &[1, c, 1], 0.2, 1.0);
+        w(&mut t, &format!("{p}.4.conv"), &[2 * c, c, 2 * s], 2 * c);
+        c *= 2;
+    }
+    t.add("encoder.block.5.alpha", &[1, c, 1], 0.2, 1.0);
+    w(&mut t, "encoder.block.6.conv", &[l, c, 3], l);
+    for i in 0..2 {
+        let p = format!("quantizer.downsample.{i}");
+        w(&mut t, &format!("{p}.0.conv"), &[l, l, 2], l);
+        let c = format!("{p}.1");
+        w(&mut t, &format!("{c}.dwconv.conv"), &[l, 1, 7], l);
+        t.add(&format!("{c}.norm.weight"), &[l], 0.2, 1.0);
+        t.add(&format!("{c}.norm.bias"), &[l], 0.1, 0.0);
+        w(&mut t, &format!("{c}.pwconv1"), &[mlp, l], mlp);
+        w(&mut t, &format!("{c}.pwconv2"), &[l, mlp], l);
+        t.add(&format!("{c}.gamma"), &[l], 0.2, 0.3);
+    }
+    let pm = "quantizer.pre_module";
+    t.add(&format!("{pm}.norm.weight"), &[l], 0.2, 1.0);
+    let lp = format!("{pm}.layers.0");
+    for n in ["attention_norm.weight", "ffn_norm.weight"] {
+        t.add(&format!("{lp}.{n}"), &[l], 0.2, 1.0);
+    }
+    for n in ["attention_layer_scale.gamma", "ffn_layer_scale.gamma"] {
+        t.add(&format!("{lp}.{n}"), &[l], 0.2, 0.3);
+    }
+    m(&mut t, &format!("{lp}.attention.wqkv.weight"), 3 * l, l);
+    m(&mut t, &format!("{lp}.attention.wo.weight"), l, l);
+    m(&mut t, &format!("{lp}.feed_forward.w1.weight"), ffn, l);
+    m(&mut t, &format!("{lp}.feed_forward.w3.weight"), ffn, l);
+    m(&mut t, &format!("{lp}.feed_forward.w2.weight"), l, ffn);
     crate::bagel::tiny::write_bf16(path, &t.list)
 }
 
-/// Loads [`write_codec`]'s file `path` on the CPU and decodes three frames.
+/// Loads [`write_codec`]'s file `path` on the CPU, decodes three frames and encodes a frame
+/// and a half of a tone.
 pub fn run_codec(path: &Path) -> Result<()> {
     let c = super::codec::Codec::load(path)?;
     let n = c.n_codebooks();
     let codes: Vec<u32> = (0..3 * n).map(|i| (i * 7 % 16) as u32).collect();
     crate::gpu::on_cpu(|| c.decode(&codes))?;
+    let tone: Vec<f32> = (0..3072).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect();
+    let codes = crate::gpu::on_cpu(|| c.encode(&tone))?;
+    if codes.len() != 2 * n {
+        anyhow::bail!("{} codes for two frames of {n}", codes.len());
+    }
     Ok(())
 }
 

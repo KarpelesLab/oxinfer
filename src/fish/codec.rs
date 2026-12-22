@@ -886,6 +886,28 @@ impl Codec {
                     .collect::<Result<Vec<_>>>()?,
                 pre: Transformer::load(f, "quantizer.pre_module", LATENT, 128)?,
             };
+            // The convolutions against the channels around them (their sizes come from the
+            // weights; the passes index by them), from one channel of audio to the latent.
+            {
+                let mut ok = enc.conv_in.c_in == 1;
+                let mut c = enc.conv_in.c_out;
+                for b in &enc.blocks {
+                    ok &= b
+                        .res
+                        .iter()
+                        .all(|r| (r.conv7.c_in, r.conv7.c_out, r.conv1.c_in, r.conv1.c_out) == (c, c, c, c));
+                    ok &= (b.down.c_in, b.down.c_out) == (c, 2 * c);
+                    c *= 2;
+                }
+                ok &= (enc.conv_out.c_in, enc.conv_out.c_out) == (c, LATENT) && c > 0;
+                ok &= enc.down.iter().all(|(d, _)| (d.c_in, d.c_out) == (LATENT, LATENT));
+                if !ok {
+                    bail!(
+                        "{}: the encoder's layers do not chain from one channel to {LATENT}",
+                        self.path.display()
+                    );
+                }
+            }
             let _ = self.encoder.set(enc);
         }
         Ok(self.encoder.get().expect("just set"))

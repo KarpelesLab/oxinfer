@@ -1105,7 +1105,7 @@ impl Encoder {
         for i in 0..n_codebooks - 1 {
             quantizers.push(Vq::load(f, &format!("quantizer.quantizer.quantizers.{i}"), latent, true)?);
         }
-        Ok(Self {
+        let e = Self {
             conv_in: Conv::load(f, "encoder.block.0.conv", 1, 1)?,
             blocks,
             snake: Snake::load(f, "encoder.block.5.alpha")?,
@@ -1113,7 +1113,47 @@ impl Encoder {
             down,
             pre: Transformer::load(f, "quantizer.pre_module", 128)?,
             quantizers,
-        })
+        };
+        e.check(latent)?;
+        Ok(e)
+    }
+
+    /// The layers against each other along the encoder (their sizes come from the weights: the
+    /// passes index and add by them), from one channel of audio to the latent.
+    fn check(&self, latent: usize) -> Result<()> {
+        let bad = |what: &str, got: usize, want: usize| -> Result<()> {
+            if got != want || got == 0 {
+                bail!("{what} of {got} channels, expected {want}");
+            }
+            Ok(())
+        };
+        bad("the input convolution's input", self.conv_in.c_in, 1)?;
+        let mut c = self.conv_in.c_out;
+        for (i, b) in self.blocks.iter().enumerate() {
+            for (j, r) in b.res.iter().enumerate() {
+                let what = format!("block {} residual unit {j}", i + 1);
+                bad(&what, r.s1.channels(), c)?;
+                bad(&what, r.c1.c_in, c)?;
+                bad(&what, r.s2.channels(), r.c1.c_out)?;
+                bad(&what, r.c2.c_in, r.c1.c_out)?;
+                bad(&what, r.c2.c_out, c)?;
+            }
+            bad(&format!("block {}'s snake", i + 1), b.snake.channels(), c)?;
+            bad(&format!("block {}'s downsampler", i + 1), b.down.c_in, c)?;
+            c = b.down.c_out;
+            if let Some(t) = &b.transformer {
+                bad(&format!("block {}'s transformer", i + 1), t.dim, c)?;
+            }
+        }
+        bad("the last snake", self.snake.channels(), c)?;
+        bad("the output convolution", self.conv_out.c_in, c)?;
+        bad("the latent", self.conv_out.c_out, latent)?;
+        for (i, (conv, next)) in self.down.iter().enumerate() {
+            bad(&format!("downsample {i}"), conv.c_in, latent)?;
+            bad(&format!("downsample {i}"), conv.c_out, latent)?;
+            bad(&format!("downsample {i}'s ConvNeXt"), next.c, latent)?;
+        }
+        bad("the pre-module", self.pre.dim, latent)
     }
 
     /// Whole frames of audio to `[frames, n_codebooks]`.

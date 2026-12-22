@@ -3920,6 +3920,19 @@ fn tensor_shapes_that_crashed_are_errors() {
             "quantizer.upsample.1.0.conv.weight",
             "one row short",
         ),
+        (
+            "arktts-codec",
+            "codec.safetensors",
+            "encoder.block.1.block.0.block.0.alpha",
+            "one row short",
+        ),
+        ("arktts-codec", "codec.safetensors", "encoder.block.2.block.3.alpha", "no rows"),
+        (
+            "arktts-codec",
+            "codec.safetensors",
+            "encoder.block.4.block.1.block.2.alpha",
+            "no rows",
+        ),
     ];
     let dirs = run_dirs();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
