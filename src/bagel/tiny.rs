@@ -20,7 +20,13 @@ const GRID: usize = 4;
 /// heads) with its understanding expert and head, a two-layer SigLIP tower of width 24 (two
 /// heads, 2-pixel patches) and the connector.
 pub fn write(dir: &Path) -> Result<()> {
-    let (h, inter, layers, nh, nkv, vocab) = (32, 48, 2, 4, 2, 64);
+    write_with(dir, 64, false)
+}
+
+/// [`write`] with a vocabulary of `vocab` tokens and (`gen_`) the generation expert, the time
+/// and latent embeddings and the latent projections.
+fn write_with(dir: &Path, vocab: usize, gen_: bool) -> Result<()> {
+    let (h, inter, layers, nh, nkv) = (32, 48, 2, 4, 2);
     let hd = h / nh;
     let (vd, vinter, vlayers, vheads, p) = (24, 40, 2, 2, 2);
     let llm = json!({
@@ -52,6 +58,29 @@ pub fn write(dir: &Path) -> Result<()> {
         w(&mut t, &format!("{p}.mlp.gate_proj"), inter, h);
         w(&mut t, &format!("{p}.mlp.up_proj"), inter, h);
         w(&mut t, &format!("{p}.mlp.down_proj"), h, inter);
+        if gen_ {
+            let g = "_moe_gen";
+            norm(&mut t, &format!("{p}.input_layernorm{g}"), h);
+            norm(&mut t, &format!("{p}.post_attention_layernorm{g}"), h);
+            for (n, o) in [("q_proj", nh * hd), ("k_proj", nkv * hd), ("v_proj", nkv * hd)] {
+                t.linear(&format!("{p}.self_attn.{n}{g}"), o, h);
+            }
+            w(&mut t, &format!("{p}.self_attn.o_proj{g}"), h, nh * hd);
+            norm(&mut t, &format!("{p}.self_attn.q_norm{g}"), hd);
+            norm(&mut t, &format!("{p}.self_attn.k_norm{g}"), hd);
+            w(&mut t, &format!("{p}.mlp{g}.gate_proj"), inter, h);
+            w(&mut t, &format!("{p}.mlp{g}.up_proj"), inter, h);
+            w(&mut t, &format!("{p}.mlp{g}.down_proj"), h, inter);
+        }
+    }
+    if gen_ {
+        norm(&mut t, "language_model.model.norm_moe_gen", h);
+        let pd = LATENT_PATCH * LATENT_PATCH * crate::sd3::tiny::LATENT;
+        t.linear("time_embedder.mlp.0", h, 256);
+        t.linear("time_embedder.mlp.2", h, h);
+        t.linear("vae2llm", h, pd);
+        t.linear("llm2vae", pd, h);
+        t.add("latent_pos_embed.pos_embed", &[MAX_LATENT * MAX_LATENT, h], 0.2, 0.0);
     }
     let pre = "vit_model.vision_model";
     for i in 0..vlayers {
@@ -79,6 +108,105 @@ pub fn write(dir: &Path) -> Result<()> {
     // (`vit_pos_embed` is read as bf16 rows: the file is bf16 throughout.)
     let list: Vec<_> = t.list.iter().map(|(n, s, v)| (n.clone(), s.clone(), v.clone())).collect();
     write_bf16(&dir.join("model.safetensors"), &list)
+}
+
+/// Latent patches per side of a latent token, and the most latent tokens per side.
+const LATENT_PATCH: usize = 2;
+const MAX_LATENT: usize = 4;
+
+/// The tokens of [`write_pipeline`]'s tokenizer after the 256 bytes and Qwen's chat tokens.
+const VISION: [&str; 2] = ["<|vision_start|>", "<|vision_end|>"];
+
+/// A diffusers `AutoencoderKL` tensor name of a VAE with `levels` levels in Black Forest Labs'
+/// layout (`ae.safetensors`): what `flux::vae::open_bfl` maps back.
+fn diffusers_to_bfl(n: &str, levels: usize) -> String {
+    let (part, rest) = n.split_once('.').unwrap();
+    let block = |s: &str| {
+        s.replace("conv_shortcut", "nin_shortcut")
+            .replacen("resnets.", "block.", 1)
+            .replacen("downsamplers.0.", "downsample.", 1)
+            .replacen("upsamplers.0.", "upsample.", 1)
+    };
+    let mapped = if let Some(r) = rest.strip_prefix("down_blocks.") {
+        format!("down.{}", block(r))
+    } else if let Some(r) = rest.strip_prefix("up_blocks.") {
+        let (i, tail) = r.split_once('.').unwrap();
+        format!("up.{}.{}", levels - 1 - i.parse::<usize>().unwrap(), block(tail))
+    } else if let Some(r) = rest.strip_prefix("mid_block.resnets.0.") {
+        format!("mid.block_1.{r}")
+    } else if let Some(r) = rest.strip_prefix("mid_block.resnets.1.") {
+        format!("mid.block_2.{r}")
+    } else if let Some(r) = rest.strip_prefix("mid_block.attentions.0.") {
+        let (l, tail) = r.split_once('.').unwrap();
+        let l = match l {
+            "group_norm" => "norm",
+            "to_q" => "q",
+            "to_k" => "k",
+            "to_v" => "v",
+            _ => "proj_out",
+        };
+        format!("mid.attn_1.{l}.{}", tail.trim_start_matches("0."))
+    } else if let Some(r) = rest.strip_prefix("conv_norm_out.") {
+        format!("norm_out.{r}")
+    } else {
+        rest.to_string()
+    };
+    format!("{part}.{mapped}")
+}
+
+/// Writes a whole tiny BAGEL checkpoint into `dir`: [`write`]'s decoder and SigLIP tower with
+/// the generation expert and the latent parts, `config.json`, a byte-level `tokenizer.json`
+/// with Qwen's chat tokens and the vision markers, and `ae.safetensors`: the tiny SD 3.5's
+/// 16-channel VAE (8x, `sd3::tiny`) in Black Forest Labs' layout, as FLUX.1's.
+pub fn write_pipeline(dir: &Path) -> Result<()> {
+    let mut special: Vec<&str> = crate::qwen::tiny::SPECIAL.to_vec();
+    special.extend(VISION);
+    write_with(dir, crate::qwen::tiny::SPECIAL_BASE as usize + special.len(), true)?;
+    let tok = crate::inkling::tiny::byte_tokenizer(&special, crate::qwen::tiny::SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    let cfg = json!({
+        "model_type": "bagel", "latent_patch_size": LATENT_PATCH, "max_latent_size": MAX_LATENT,
+        "vae_config": {"z_channels": crate::sd3::tiny::LATENT, "downsample": 8},
+    });
+    std::fs::write(dir.join("config.json"), cfg.to_string())?;
+    let vdir = dir.join("vae-diffusers");
+    crate::sd3::tiny::vae(&vdir, 0xba9e)?;
+    let st = crate::safetensors::ModelFiles::open_file(&vdir.join("diffusion_pytorch_model.safetensors"), true)?;
+    let levels = 4;
+    let mut names: Vec<String> = st.names().cloned().collect();
+    names.sort();
+    let tensors = names
+        .iter()
+        .map(|n| {
+            let shape = st.info(n).map(|i| i.shape.clone()).unwrap_or_default();
+            Ok((diffusers_to_bfl(n, levels), shape, st.f32(n)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    std::fs::remove_dir_all(&vdir)?;
+    crate::cellgemma::tiny::write_safetensors(&dir.join("ae.safetensors"), &tensors)
+}
+
+/// Loads [`write_pipeline`]'s checkpoint on the CPU, answers a question about a picture,
+/// generates a 32 x 32 image in two steps and edits the picture.
+pub fn run_pipeline(dir: &Path) -> Result<()> {
+    let o = super::LoadOptions {
+        device: crate::platform::DevicePref::Cpu,
+        ..Default::default()
+    };
+    let b = super::Bagel::load(dir.to_str().unwrap_or_default(), &o)?;
+    let pic = crate::video::RgbImage {
+        width: 24,
+        height: 16,
+        data: (0..24 * 16 * 3).map(|i| (i * 37 % 251) as u8).collect(),
+    };
+    let mut t = super::TextOptions::default();
+    (t.max_tokens, t.max_image_size, t.min_image_size) = (3, 32, 16);
+    b.understand(Some(&pic), "what?", &t, &mut |_| crate::generate::Flow::Continue)?;
+    let mut g = super::ImageOptions::default();
+    (g.steps, g.width, g.height, g.max_image_size, g.min_image_size) = (2, Some(32), Some(32), 32, 16);
+    b.generate("a cat", &g, &mut |_, _| true)?;
+    b.edit(&pic, "redder", &g, &mut |_, _| true)?;
+    Ok(())
 }
 
 /// `tensors` as one bf16 safetensors file.
@@ -144,4 +272,15 @@ pub fn run(dir: &Path) -> Result<()> {
         llm.logits(&x, x.len() / h)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The whole tiny checkpoint loads, answers, generates and edits.
+    #[test]
+    fn tiny_pipeline_runs() {
+        let dir = crate::testdir::path("bagel-pipeline");
+        super::write_pipeline(&dir).unwrap();
+        super::run_pipeline(&dir).unwrap();
+    }
 }

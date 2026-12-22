@@ -446,7 +446,9 @@ impl Bagel {
         // SAFETY: the box's heap block does not move, and `Bagel` drops `parts` (every borrow of
         // it) before `_files`.
         let fs: &'static ModelFiles = unsafe { &*(files.as_ref() as *const ModelFiles) };
-        let tok = crate::engine::load_tokenizer(&dir)?;
+        let mut tok = crate::engine::load_tokenizer(&dir)?;
+        // (Ids past the language model's embedding table are refused.)
+        tok.set_id_limit(Some(lcfg.vocab_size));
         let id = |t: &str| tok.token_to_id(t).with_context(|| format!("tokenizer: no {t}"));
         let special = Special {
             im_start: id("<|im_start|>")?,
