@@ -2549,6 +2549,7 @@ fn lower(
             sel,
             expert_scale: None,
             sigmoid: None,
+            renorm: true,
         } => {
             if *n_exp > 1024 || *k > 32 || router.len() != n_exp * h {
                 return None;

@@ -1066,7 +1066,9 @@ pub struct QwenConfig {
     #[serde(default)]
     pub moe_layer_freq: Option<Vec<u8>>,
     /// Qwen3 MoE (`qwen3_moe`): the routed weights are renormalized over the chosen experts
-    /// (every release sets it; transformers' default is false, which the loaders refuse).
+    /// (every release sets it; transformers' default is false: the top k's softmax weights over
+    /// all the experts as they are). None for the other families (see
+    /// [`QwenConfig::routes_renormalized`]).
     #[serde(default)]
     pub norm_topk_prob: Option<bool>,
     /// Qwen3 MoE: every `decoder_sparse_step`-th layer is a MoE, the others (and those of
@@ -1326,9 +1328,8 @@ impl QwenConfig {
                 cfg.num_experts = None;
             }
             if cfg.num_experts.is_some() {
-                if cfg.norm_topk_prob != Some(true) {
-                    bail!("Qwen3 MoE: routing weights that are not renormalized (norm_topk_prob false) are not supported");
-                }
+                // transformers' default (no release leaves it out) is false.
+                cfg.norm_topk_prob = Some(cfg.norm_topk_prob == Some(true));
                 if cfg.moe_intermediate_size == 0 {
                     bail!("config: moe_intermediate_size 0");
                 }
@@ -1351,6 +1352,9 @@ impl QwenConfig {
             }
             // (No shared expert.)
             cfg.shared_expert_intermediate_size = 0;
+        } else {
+            // The other families renormalize whatever the key says.
+            cfg.norm_topk_prob = None;
         }
         if minimax_01 {
             // Lightning attention plus softmax attention every few layers (no query / key norms,
@@ -1570,6 +1574,12 @@ impl QwenConfig {
     /// by their sigmoid scores renormalized over the chosen ones (times `routed_scaling_factor`).
     pub fn router_sigmoid(&self) -> bool {
         self.scoring_func.as_deref() == Some("sigmoid")
+    }
+    /// Softmax MoE routing: the chosen experts' weights renormalized to sum to 1 (every family
+    /// but Qwen3 MoE with `norm_topk_prob` false or missing, whose top k keep their softmax
+    /// weights over all the experts).
+    pub fn routes_renormalized(&self) -> bool {
+        self.norm_topk_prob != Some(false)
     }
 }
 

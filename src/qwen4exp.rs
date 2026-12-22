@@ -1641,6 +1641,7 @@ impl<'s> ExpGb<'s, '_> {
             sel: b.sel,
             expert_scale: None,
             sigmoid: None,
+            renorm: true,
         });
         let mut gw = Vec::with_capacity(ne);
         let mut uw = Vec::with_capacity(ne);
@@ -1735,6 +1736,7 @@ impl<'s> ExpGb<'s, '_> {
             sel: b.sel,
             expert_scale: None,
             sigmoid: None,
+            renorm: true,
         });
         self.put(g, &sh.gate, sh.inter, h, b.hn, b.act2, LinMode::Store)?;
         self.put(g, &sh.up, sh.inter, h, b.hn, b.act, LinMode::Store)?;

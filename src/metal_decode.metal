@@ -3007,9 +3007,18 @@ inline void route_sigmoid_weights(device const float* logits, device float* sel,
     for (uint j = 0; j < k; j++) { float e = 1.0f / (1.0f + exp(-logits[as_type<uint>(sel[j])])); chosen[j] = e; s += e; }
     for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * scale[n];
 }
+// Softmax routing over all the experts (dec_topk and pf_topk's mode plus 4: Qwen3 MoE's
+// norm_topk_prob false): the denominator, the n logits' exp(logit - m) in index order (the CPU's).
+inline float softmax_sum(device const float* logits, uint n, float m) {
+#pragma clang fp reassociate(off)
+    float s = 0.f;
+    for (uint i = 0; i < n; i++) s += exp(logits[i] - m);
+    return s;
+}
 // Top k of n router logits (ties to the lower index), softmax over the chosen: ids (as uint bits)
 // then weights into `sel`. One threadgroup, one logit per thread (n <= 1024).
-// p.z != 0: the weights are then multiplied by scale[id].
+// p.z & 3 == 1: the weights are then multiplied by scale[id]; 2: sigmoid routing; plus 4: the
+// softmax over all the logits (`softmax_sum`), not renormalized over the k.
 kernel void dec_topk(device const float* logits [[buffer(0)]], device float* sel [[buffer(1)]], constant uint4& p [[buffer(2)]],
                      device const float* scale [[buffer(3)]],
                      uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
@@ -3020,7 +3029,7 @@ kernel void dec_topk(device const float* logits [[buffer(0)]], device float* sel
     uint n = p.x, k = p.y;
     float v = tid < n ? logits[tid] : -INFINITY;
     // Sigmoid routing (p.z == 2): chosen by sigmoid(logit) + bias (`scale[0 .. n]`).
-    if (p.z == 2 && tid < n) v = 1.0f / (1.0f + exp(-v)) + scale[tid];
+    if ((p.z & 3u) == 2u && tid < n) v = 1.0f / (1.0f + exp(-v)) + scale[tid];
     uint nsg = (nt + 31) / 32;
     if (p.w == 0 && k <= 32 && nsg * k <= 128) {
         // Each SIMD-group's own top k (no threadgroup barrier), then SIMD-group 0 picks the k
@@ -3068,12 +3077,13 @@ kernel void dec_topk(device const float* logits [[buffer(0)]], device float* sel
         if (tid == 0) { sel[j] = as_type<float>(bidx); chosen[j] = best; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0 && p.z == 2) {
+    if (tid == 0 && (p.z & 3u) == 2u) {
         route_sigmoid_weights(logits, sel, k, n, scale, chosen);
     } else if (tid == 0) {
         float m = chosen[0], s = 0.f;
         for (uint j = 0; j < k; j++) { float e = exp(chosen[j] - m); chosen[j] = e; s += e; }
-        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (p.z != 0 ? scale[as_type<uint>(sel[j])] : 1.f);
+        if ((p.z & 4u) != 0u) s = softmax_sum(logits, n, m);
+        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * ((p.z & 3u) != 0u ? scale[as_type<uint>(sel[j])] : 1.f);
     }
 }
 

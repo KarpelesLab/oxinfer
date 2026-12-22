@@ -386,7 +386,8 @@ enum COp {
         k: u32,
         scale: P,
         /// 0 softmax, 1 softmax times `scale[id]`, 2 sigmoid routing (`scale`: the selection
-        /// bias, then the factor on the weights).
+        /// bias, then the factor on the weights); plus 4: the softmax over all `n` logits, not
+        /// renormalized over the `k`.
         mode: u32,
     },
     Experts {
@@ -3571,11 +3572,13 @@ impl CudaBackend {
                         sel,
                         expert_scale,
                         sigmoid,
+                        renorm,
                     } => {
                         if router.len() != n_exp * h
                             || gate.is_some_and(|g| g.len() != h)
                             || expert_scale.is_some_and(|s| s.len() != n_exp)
                             || sigmoid.is_some_and(|(b, _)| b.len() != n_exp || expert_scale.is_some())
+                            || (!renorm && (sigmoid.is_some() || expert_scale.is_some()))
                             || n_exp > 1024
                             || k == 0
                             || k > 64
@@ -3614,7 +3617,8 @@ impl CudaBackend {
                                 (Some((b, sc)), _) => cst(&[b, &[sc][..]].concat()),
                                 (None, s) => s.map_or(P::default(), &mut cst),
                             },
-                            mode: if sigmoid.is_some() { 2 } else { expert_scale.is_some() as u32 },
+                            // (Plus 4: the softmax over all the logits.)
+                            mode: if sigmoid.is_some() { 2 } else { expert_scale.is_some() as u32 } | (!renorm as u32) << 2,
                         });
                     }
                     Op::Experts(ref ex) => {

@@ -179,6 +179,10 @@ pub enum Op<'a> {
         /// (ties to the lower index), weighted by their `sigmoid(logit)` renormalized over the
         /// `k`, times the scale, instead of the softmax. `(bias, scale)`.
         sigmoid: Option<(&'a [f32], f32)>,
+        /// The softmax over the chosen `k` (true), or over all `n_exp` logits, the chosen
+        /// weights then summing to less than 1 (Qwen3 MoE's `norm_topk_prob` false; softmax
+        /// routing without `expert_scale` only).
+        renorm: bool,
     },
     /// The routed experts chosen in `sel` (see [`Op::Route`]): `act[s] = silu(gate_e x) *
     /// (up_e x)` for each slot, then `y += sum of weight_s * down_e act[s]`.

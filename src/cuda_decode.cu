@@ -508,9 +508,12 @@ DMVX(dmvx_bf, 0) DMVX(dmvx_q8, 1) DMVX(dmvx_q4, 2) DMVX(dmvx_q4a, 3)
 // ---- Top k of n router logits (ties to the lower index), softmax over the chosen, times
 // scale[id] if `has_scale` is 1: ids (uint bits) then weights into `sel`. One block, a thread per
 // logit. has_scale 2: sigmoid routing, the k largest sigmoid(logit) + scale[id] (the selection
-// bias), weighted by their sigmoid(logit) renormalized over the k, times scale[n].
-__device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int has_scale,
+// bias), weighted by their sigmoid(logit) renormalized over the k, times scale[n]. Plus 4 (softmax
+// routing): the softmax over all n logits, not renormalized over the k (Qwen3 MoE's
+// norm_topk_prob false; the sum in index order, as the CPU's `route_softmax`).
+__device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int mode,
                                            const float* scale) {
+    unsigned int has_scale = mode & 3u;
     __shared__ float bv[32];
     __shared__ unsigned int bi[32];
     __shared__ float chosen[64];
@@ -537,6 +540,10 @@ __device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsi
     } else if (tid == 0) {
         float m = chosen[0], s = 0.f;
         for (unsigned int j = 0; j < k; j++) { float e = expf(chosen[j] - m); chosen[j] = e; s += e; }
+        if (mode & 4u) {
+            s = 0.f;
+            for (unsigned int i = 0; i < n; i++) s += expf(logits[i] - m);
+        }
         for (unsigned int j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (has_scale ? scale[__float_as_uint(sel[j])] : 1.f);
     }
 }

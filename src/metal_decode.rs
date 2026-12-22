@@ -1374,6 +1374,12 @@ fn dec_hc_post_norm(g: &Graph) -> Vec<u8> {
     v
 }
 
+/// `dec_topk` / `pf_topk`'s mode (`p.z`): 0 softmax, 1 softmax times the per-expert scales, 2
+/// sigmoid routing; plus 4: the softmax over all the logits (not renormalized over the k).
+fn topk_mode(sigmoid: bool, scale: bool, all: bool) -> u32 {
+    (if sigmoid { 2 } else { scale as u32 }) | (all as u32) << 2
+}
+
 /// `dec_moe_fuse`'s marks: a Route whose top k the experts' pair kernel takes (the Route emits its
 /// matvec alone), the Experts that take it.
 const MOE_ROUTE: u8 = 1;
@@ -1415,6 +1421,8 @@ fn dec_moe_fuse(g: &Graph, mt: bool) -> (Vec<u8>, Vec<usize>) {
             sel,
             expert_scale: None,
             sigmoid: None,
+            // (`route_slot` renormalizes over the k.)
+            renorm: true,
             ..
         } = g.ops[i]
         else {
@@ -3407,6 +3415,9 @@ enum MOp {
         scale: Option<usize>,
         /// Sigmoid routing: `scale` holds the selection bias then the scale.
         sigmoid: bool,
+        /// Softmax routing over all `n` logits, not renormalized over the `k` (`Op::Route`'s
+        /// `renorm` false).
+        all: bool,
         /// Multi-token plans: the logits and selection strides in bytes (one dispatch per token).
         t: Option<(usize, usize)>,
         /// 1: the k rounds over the whole threadgroup (`OXINFER_DEC_TOPK=0`), not the SIMD-groups'
@@ -3807,6 +3818,8 @@ enum MOp {
         ts: [u32; 4],
         /// Sigmoid routing (`scale`: the selection bias then the scale, as `MOp::Topk`'s).
         sigmoid: bool,
+        /// As `MOp::Topk`'s.
+        all: bool,
     },
     /// Prefill plans: routed experts as grouped matrix-unit GEMMs over the tokens of each expert;
     /// the step reads the routing back first (index into `MetalPlan::pf`'s experts). The second
@@ -5428,9 +5441,14 @@ impl MetalBackend {
                     sel,
                     expert_scale,
                     sigmoid,
+                    renorm,
                 } => 'route: {
                     // Multi-token plans route each token with the single-token kernels.
                     if expert_scale.is_some_and(|s| s.len() != n_exp) {
+                        return None;
+                    }
+                    // (The softmax over all the logits: plain softmax routing only.)
+                    if !renorm && (sigmoid.is_some() || expert_scale.is_some()) {
                         return None;
                     }
                     // Sigmoid routing: the selection bias then the scale where `dec_topk` /
@@ -5513,6 +5531,7 @@ impl MetalBackend {
                             },
                             ts: [n_exp as u32, ts(sel) as u32, 0, 0],
                             sigmoid: sig_cst.is_some(),
+                            all: !renorm,
                         });
                         break 'route (
                             vec![rng(x, h), rng(logits, rows), (PF_RES + 3, 0, usize::MAX)],
@@ -5557,6 +5576,7 @@ impl MetalBackend {
                             },
                             ts: [ts(logits) as u32, ts(sel) as u32, 0, 0],
                             sigmoid: sig_cst.is_some(),
+                            all: !renorm,
                         });
                     } else {
                         emit.push(MOp::Topk {
@@ -5566,6 +5586,7 @@ impl MetalBackend {
                             n: n_exp as u32,
                             k: k as u32,
                             sigmoid: sig_cst.is_some(),
+                            all: !renorm,
                             scale: match &sig_cst {
                                 Some(v) => Some(cst(v)),
                                 None => expert_scale.map(&mut cst),
@@ -5842,6 +5863,8 @@ impl MetalBackend {
                                     n: ne as u32,
                                     k: kk as u32,
                                     sigmoid: false,
+                                    // (`dec_moe_fuse` takes renormalized routing only.)
+                                    all: false,
                                     scale: None,
                                     t: mt.then(|| (ts(lv) * 4, ts(ex.sel) * 4)),
                                     slow: std::env::var("OXINFER_DEC_TOPK").is_ok_and(|v| v == "0") as u32,
@@ -8266,11 +8289,11 @@ impl MetalPlan<'_> {
                 t: tk,
                 slow,
                 sigmoid,
-                ..
+                all,
             } => {
                 let (sl, ss) = tk.expect("multi-token top-k");
                 e.pipe(*pipe);
-                e.bytes(&[*n, *k, if *sigmoid { 2 } else { scale.is_some() as u32 }, *slow], 2);
+                e.bytes(&[*n, *k, topk_mode(*sigmoid, scale.is_some(), *all), *slow], 2);
                 e.buf(consts, scale.unwrap_or(0), 3);
                 for j in 0..t {
                     e.buf(arena, *logits + j * sl, 0);
@@ -9337,11 +9360,12 @@ impl MetalPlan<'_> {
                 scale,
                 ts,
                 sigmoid,
+                all,
             } => {
                 e.pipe(*pipe);
                 e.buf(arena, *logits, 0);
                 e.buf(arena, *sel, 1);
-                e.bytes(&[*n, *k, if *sigmoid { 2 } else { scale.is_some() as u32 }, 0], 2);
+                e.bytes(&[*n, *k, topk_mode(*sigmoid, scale.is_some(), *all), 0], 2);
                 e.buf(consts, scale.unwrap_or(0), 3);
                 e.bytes(ts, 4);
                 e.dispatch((t, 1), e.fit((*n as usize).next_multiple_of(32), 32));
@@ -10323,12 +10347,13 @@ impl MetalPlan<'_> {
                 scale,
                 slow,
                 sigmoid,
+                all,
                 ..
             } => {
                 e.pipe(*pipe);
                 e.buf(arena, *logits, 0);
                 e.buf(arena, *sel, 1);
-                e.bytes(&[*n, *k, if *sigmoid { 2 } else { scale.is_some() as u32 }, *slow], 2);
+                e.bytes(&[*n, *k, topk_mode(*sigmoid, scale.is_some(), *all), *slow], 2);
                 e.buf(consts, scale.unwrap_or(0), 3);
                 e.dispatch((1, 1), e.fit((*n as usize).next_multiple_of(32), 32));
             }

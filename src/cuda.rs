@@ -8794,6 +8794,7 @@ mod tests {
                 sel,
                 expert_scale: None,
                 sigmoid: None,
+                renorm: true,
             });
             g.ops.push(Op::Experts(Experts {
                 gate: gate.iter().map(WeightRef::Gguf).collect(),

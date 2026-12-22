@@ -259,6 +259,15 @@ pub(crate) fn router_logits(router: &[f32], x: &[f32], h: usize, t: usize, logit
 /// top k, divided by their sum: the same as a softmax over the k largest logits). Ties go to the
 /// lower index.
 pub(crate) fn route_top_k(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    route_softmax(logits, k, true)
+}
+
+/// The top-k experts of one token (ties to the lower index) and their softmax weights: over
+/// the k (`renorm`: [`route_top_k`]), or over all the experts, the k weights then summing to
+/// less than 1 (Qwen3 MoE's `norm_topk_prob` false). The GPU kernels' arithmetic: the
+/// exponentials of the differences from the largest logit, summed in order (the chosen ones'
+/// in their order; all of them in index order).
+pub(crate) fn route_softmax(logits: &[f32], k: usize, renorm: bool) -> Vec<(usize, f32)> {
     let mut idx: Vec<usize> = (0..logits.len()).collect();
     // A strict total order: the k first after a selection, then sorted, are the full sort's.
     let ord = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b));
@@ -269,7 +278,11 @@ pub(crate) fn route_top_k(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     idx.sort_by(ord);
     let m = logits[idx[0]];
     let e: Vec<f32> = idx.iter().map(|&i| (logits[i] - m).exp()).collect();
-    let s: f32 = e.iter().sum();
+    let s: f32 = if renorm {
+        e.iter().sum()
+    } else {
+        logits.iter().map(|&l| (l - m).exp()).sum()
+    };
     idx.into_iter().zip(e).map(|(i, v)| (i, v / s)).collect()
 }
 
@@ -1122,6 +1135,29 @@ mod tests {
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    }
+
+    /// Softmax routing picks the same experts either way; renormalized, their weights are the
+    /// softmax over the k; not, the softmax over all the logits (in float64 here), summing to
+    /// less than 1.
+    #[test]
+    fn route_softmax_without_renormalization() {
+        let mut seed = 7u64;
+        for (n, k) in [(16, 4), (128, 8), (5, 5)] {
+            let l: Vec<f32> = (0..n).map(|_| 4.0 * lcg(&mut seed)).collect();
+            let (a, b) = (route_softmax(&l, k, true), route_softmax(&l, k, false));
+            assert_eq!(a.iter().map(|r| r.0).collect::<Vec<_>>(), b.iter().map(|r| r.0).collect::<Vec<_>>());
+            assert_eq!(a, route_top_k(&l, k));
+            let all: f64 = l.iter().map(|&v| (v as f64).exp()).sum();
+            let top: f64 = a.iter().map(|r| (l[r.0] as f64).exp()).sum();
+            for (&(i, wa), &(_, wb)) in a.iter().zip(&b) {
+                let e = (l[i] as f64).exp();
+                assert!((wa as f64 - e / top).abs() < 1e-6);
+                assert!((wb as f64 - e / all).abs() < 1e-6);
+            }
+            let sum: f32 = b.iter().map(|r| r.1).sum();
+            assert!(if k == n { (sum - 1.0).abs() < 1e-6 } else { sum < 1.0 }, "{sum}");
+        }
     }
 
     /// Serializes the tests that switch the batched kernels off (a process-wide setting).

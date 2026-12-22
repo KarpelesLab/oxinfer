@@ -299,7 +299,7 @@ kernel void pf_topk(device const float* logits [[buffer(0)]], device float* sel 
     uint n = p.x, k = p.y;
     float v = tid < n ? logits[tid] : -INFINITY;
     // Sigmoid routing (p.z == 2, as dec_topk): chosen by sigmoid(logit) + bias (`scale[0 .. n]`).
-    if (p.z == 2 && tid < n) v = 1.0f / (1.0f + exp(-v)) + scale[tid];
+    if ((p.z & 3u) == 2u && tid < n) v = 1.0f / (1.0f + exp(-v)) + scale[tid];
     uint nsg = (nt + 31) / 32;
     for (uint j = 0; j < k; j++) {
         float m = simd_max(v);
@@ -313,12 +313,13 @@ kernel void pf_topk(device const float* logits [[buffer(0)]], device float* sel 
         if (tid == 0) { sel[j] = as_type<float>(bidx); chosen[j] = best; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0 && p.z == 2) {
+    if (tid == 0 && (p.z & 3u) == 2u) {
         route_sigmoid_weights(logits, sel, k, n, scale, chosen);
     } else if (tid == 0) {
         float m = chosen[0], s = 0.f;
         for (uint j = 0; j < k; j++) { float e = exp(chosen[j] - m); chosen[j] = e; s += e; }
-        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (p.z != 0 ? scale[as_type<uint>(sel[j])] : 1.f);
+        if ((p.z & 4u) != 0u) s = softmax_sum(logits, n, m);
+        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * ((p.z & 3u) != 0u ? scale[as_type<uint>(sel[j])] : 1.f);
     }
 }
 
@@ -334,7 +335,7 @@ inline void topk_small_body(device const float* logits, device float* sel, const
     for (uint c = 0; c < 8; c++) {
         uint i = tid + c * nt;
         float a = i < n ? logits[i] : -INFINITY;
-        if (p.z == 2 && i < n) a = 1.0f / (1.0f + exp(-a)) + scale[i];
+        if ((p.z & 3u) == 2u && i < n) a = 1.0f / (1.0f + exp(-a)) + scale[i];
         v[c] = a;
     }
     uint nsg = (nt + 31) / 32;
@@ -353,12 +354,13 @@ inline void topk_small_body(device const float* logits, device float* sel, const
         if (tid == 0) { sel[j] = as_type<float>(bidx); chosen[j] = best; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0 && p.z == 2) {
+    if (tid == 0 && (p.z & 3u) == 2u) {
         route_sigmoid_weights(logits, sel, k, n, scale, chosen);
     } else if (tid == 0) {
         float m = chosen[0], s = 0.f;
         for (uint j = 0; j < k; j++) { float e = exp(chosen[j] - m); chosen[j] = e; s += e; }
-        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (p.z != 0 ? scale[as_type<uint>(sel[j])] : 1.f);
+        if ((p.z & 4u) != 0u) s = softmax_sum(logits, n, m);
+        for (uint j = 0; j < k; j++) sel[k + j] = chosen[j] / s * ((p.z & 3u) != 0u ? scale[as_type<uint>(sel[j])] : 1.f);
     }
 }
 kernel void dec_topk_s(device const float* logits [[buffer(0)]], device float* sel [[buffer(1)]], constant uint4& p [[buffer(2)]],

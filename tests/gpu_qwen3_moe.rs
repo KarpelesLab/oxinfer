@@ -1,6 +1,7 @@
 //! Qwen3 MoE (`qwen3_moe`: Qwen3's attention, softmax-routed experts without a shared expert)
 //! decoding on the GPU (CUDA or Metal), on the tiny random checkpoint
-//! (`oxinfer::qwen::tiny::write_qwen3_moe`, a dense middle layer) in bf16, and as a `qwen3moe`
+//! (`oxinfer::qwen::tiny::write_qwen3_moe`, a dense middle layer; also with `norm_topk_prob`
+//! false, the top k's weights not renormalized) in bf16, and as a `qwen3moe`
 //! GGUF with Q4_K experts (their down projections Q8_0) and Q8_0 attention
 //! (`write_qwen3_moe_gguf`):
 //!
@@ -41,9 +42,25 @@ fn prompt(n: usize, seed: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The two forms of the tiny model: (name, the path the loader opens).
+/// The two forms of the tiny model, its top k renormalized (the releases) and not
+/// (`norm_topk_prob` false): (name, the path the loader opens).
 fn models(dir: &Path) -> Vec<(&'static str, PathBuf)> {
-    oxinfer::qwen::tiny::write_qwen3_moe(dir).unwrap();
+    let mut v = Vec::new();
+    for (norm, names) in [
+        (true, ["bf16", "gguf q4_k"]),
+        (false, ["bf16 unnormalized", "gguf q4_k unnormalized"]),
+    ] {
+        let d = dir.join(if norm { "renorm" } else { "all" });
+        let gguf = form(&d, norm);
+        v.push((names[0], d));
+        v.push((names[1], gguf));
+    }
+    v
+}
+
+/// Writes the tiny model into `dir` and its GGUF form, whose path it returns.
+fn form(dir: &Path, norm: bool) -> PathBuf {
+    oxinfer::qwen::tiny::write_qwen3_moe_routed(dir, norm).unwrap();
     let gguf = dir.join("tiny-qwen3moe-q4k.gguf");
     oxinfer::qwen::tiny::write_qwen3_moe_gguf(dir, &gguf, &|name, _| {
         // (The experts' down rows are 128 long: not whole Q4_K blocks.)
@@ -56,7 +73,7 @@ fn models(dir: &Path) -> Vec<(&'static str, PathBuf)> {
         }
     })
     .unwrap();
-    vec![("bf16", dir.to_path_buf()), ("gguf q4_k", gguf)]
+    gguf
 }
 
 fn load(path: &Path) -> (&'static ModelFiles, QwenModel<'static>) {
@@ -104,7 +121,7 @@ fn qwen3_moe_on_the_device() {
         // int8, which Metal's do not: a few percent of the logits on this random model.)
         let (toks, got) = greedy(&m, &p, 16);
         assert_eq!(&toks, want_toks, "{name}: greedy tokens");
-        let tol = if *name == "bf16" { 2e-2 } else { 0.15 };
+        let tol = if name.starts_with("bf16") { 2e-2 } else { 0.15 };
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             let scale = w.iter().fold(1f32, |a, b| a.max(b.abs()));
             let d = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));

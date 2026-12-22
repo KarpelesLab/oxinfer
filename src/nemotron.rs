@@ -1934,6 +1934,7 @@ impl NemotronModel<'_> {
                         sel,
                         expert_scale: None,
                         sigmoid: Some((&m.bias, c.routed_scaling_factor as f32)),
+                        renorm: true,
                     });
                     g.ops.push(lin(&m.shared.up, m.shared.inter, h, hn, sact, LinMode::Relu2)?);
                     g.ops.push(lin(&m.shared.down, h, m.shared.inter, sact, x, LinMode::Add)?);

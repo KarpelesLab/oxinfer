@@ -446,6 +446,12 @@ fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize)
 /// 512) and the others 16 softmax-routed SiLU experts of 128, 4 per token, renormalized, no shared
 /// expert; one module per expert (the releases' layout), [`write()`]'s tokenizer.
 pub fn write_qwen3_moe(dir: &Path) -> Result<()> {
+    write_qwen3_moe_routed(dir, true)
+}
+
+/// [`write_qwen3_moe`] with `norm_topk_prob` as given: false, the chosen experts keep their
+/// softmax weights over all the experts (transformers' default).
+pub fn write_qwen3_moe_routed(dir: &Path, norm_topk_prob: bool) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
     let (h, heads, kv, hd, inter, layers) = (H, 4usize, 2usize, 128usize, 512usize, 3usize);
     let (ne, k, mi) = (16usize, 4usize, 128usize);
@@ -455,8 +461,8 @@ pub fn write_qwen3_moe(dir: &Path) -> Result<()> {
         "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "vocab_size": VOCAB,
         "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "hidden_act": "silu", "attention_bias": false,
         "max_position_embeddings": 4096, "tie_word_embeddings": false, "eos_token_id": SPECIAL_BASE + 2,
-        "num_experts": ne, "num_experts_per_tok": k, "moe_intermediate_size": mi, "norm_topk_prob": true,
-        "decoder_sparse_step": 1, "mlp_only_layers": [1],
+        "num_experts": ne, "num_experts_per_tok": k, "moe_intermediate_size": mi,
+        "norm_topk_prob": norm_topk_prob, "decoder_sparse_step": 1, "mlp_only_layers": [1],
     });
     std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
     let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, SPECIAL_BASE);
@@ -501,7 +507,8 @@ pub fn write_qwen3_moe(dir: &Path) -> Result<()> {
 
 /// The checkpoint [`write_qwen3_moe`] wrote into `dir` as the GGUF file `path`, as llama.cpp's
 /// converter lays out a `qwen3moe` file (the experts stacked per layer, the dense layer's MLP
-/// as `ffn_gate` / `ffn_up` / `ffn_down`), with the folder's tokenizer; the tensors `kind`
+/// as `ffn_gate` / `ffn_up` / `ffn_down`; `expert_weights_norm` false where the config's
+/// `norm_topk_prob` is not true), with the folder's tokenizer; the tensors `kind`
 /// names a ggml format for (by GGUF name and shape) quantized to it, the others float32.
 pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>) -> Result<()> {
     use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
@@ -584,6 +591,10 @@ pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize
         (format!("{a}.expert_used_count"), u(n("num_experts_per_tok")?)),
         (format!("{a}.expert_feed_forward_length"), u(mi)),
     ];
+    // (llama.cpp's converter writes no such key for the releases, which renormalize.)
+    if c["norm_topk_prob"].as_bool() != Some(true) {
+        meta.push((format!("{a}.expert_weights_norm"), Meta::Bool(false)));
+    }
     // The tokenizer: the model vocabulary by id, the added tokens as control tokens.
     let tok: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json"))?)?;
     let mut tokens: Vec<String> = (0..v).map(|i| format!("<unused{i}>")).collect();
@@ -1993,7 +2004,8 @@ mod tests {
 
     /// Qwen3 MoE's config: Qwen3's attention (full, ungated, plain norms), the layers of
     /// `mlp_only_layers` and off the `decoder_sparse_step` dense, the others routed experts
-    /// without a shared expert; what no release has (unnormalized routing, a step of 0) refused.
+    /// without a shared expert, the top k renormalized unless `norm_topk_prob` is true (missing:
+    /// transformers' false); a step of 0 refused.
     #[test]
     fn qwen3_moe_config() {
         let dir = crate::testdir::path("q3moe-config");
@@ -2020,9 +2032,14 @@ mod tests {
         let c = with("mlp_only_layers", serde_json::json!([])).unwrap();
         assert!((0..3).all(|l| !c.is_dense_mlp(l)));
         assert!(with("num_experts", serde_json::json!(0)).unwrap().num_experts.is_none());
+        assert!(c.routes_renormalized());
+        for v in [serde_json::json!(false), serde_json::Value::Null] {
+            assert!(!with("norm_topk_prob", v).unwrap().routes_renormalized());
+        }
+        let mut r = raw.clone();
+        r.as_object_mut().unwrap().remove("norm_topk_prob");
+        assert!(!QwenConfig::from_json(r, false).unwrap().routes_renormalized());
         for (k, v) in [
-            ("norm_topk_prob", serde_json::json!(false)),
-            ("norm_topk_prob", serde_json::Value::Null),
             ("decoder_sparse_step", serde_json::json!(0)),
             ("moe_intermediate_size", serde_json::json!(0)),
         ] {
@@ -2037,14 +2054,44 @@ mod tests {
     /// steps give one pass's logits.
     #[test]
     fn qwen3_moe_gguf_matches_folder() {
-        let dir = crate::testdir::path("q3moe-gguf");
-        super::write_qwen3_moe(&dir).unwrap();
+        qwen3_moe_gguf_matches(true);
+    }
+
+    /// The same with `norm_topk_prob` false: the GGUF says so (`expert_weights_norm` false) and
+    /// loads as the same model, whose top k keep their softmax weights over all the experts:
+    /// other logits than the renormalized model's from the same weights.
+    #[test]
+    fn qwen3_moe_unnormalized_gguf_matches_folder() {
+        qwen3_moe_gguf_matches(false);
+    }
+
+    fn qwen3_moe_gguf_matches(norm: bool) {
+        let dir = crate::testdir::path(if norm { "q3moe-gguf" } else { "q3moe-gguf-nonorm" });
+        super::write_qwen3_moe_routed(&dir, norm).unwrap();
         let gdir = dir.join("tiny-qwen3moe.gguf");
         super::write_qwen3_moe_gguf(&dir, &gdir, &|_, _| None).unwrap();
+        if !norm {
+            let rdir = crate::testdir::path("q3moe-gguf-renorm");
+            super::write_qwen3_moe(&rdir).unwrap();
+            let rst = ModelFiles::open(&rdir, true).unwrap();
+            let rm = QwenModel::load(QwenConfig::load(&rdir).unwrap(), &rst, Quant::Bf16).unwrap();
+            let st = ModelFiles::open(&dir, true).unwrap();
+            let c = QwenConfig::load(&dir).unwrap();
+            assert!(!c.routes_renormalized());
+            let m = QwenModel::load(c, &st, Quant::Bf16).unwrap();
+            let p = toks(23, 4);
+            let (a, b) = (rm.forward(&mut rm.new_session(), &p), m.forward(&mut m.new_session(), &p));
+            let diff = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(diff > 1e-2, "the routing weights made no difference: {diff}");
+            drop((rm, m));
+            drop((rst, st));
+            std::fs::remove_dir_all(&rdir).ok();
+        }
         let st = ModelFiles::open(&dir, true).unwrap();
         let a = QwenModel::load(QwenConfig::load(&dir).unwrap(), &st, Quant::Bf16).unwrap();
         let gg = ModelFiles::open(&gdir, true).unwrap();
         let gc = QwenConfig::load(&gdir).unwrap();
+        assert_eq!(gc.routes_renormalized(), norm);
         assert_eq!(crate::config::model_type(&gdir).unwrap(), "qwen3_moe");
         assert_eq!(
             (gc.num_experts, gc.num_experts_per_tok, gc.moe_intermediate_size),

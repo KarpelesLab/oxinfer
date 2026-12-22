@@ -480,6 +480,7 @@ impl<'a> Model<'a> {
                     sel,
                     expert_scale: Some(&m.per_expert_scale),
                     sigmoid: None,
+                    renorm: true,
                 };
                 if prefill || std::env::var("OXINFER_DEC_MOE_ORDER").is_ok_and(|v| v == "0") {
                     g.ops.push(one(ob, ob, Some(&m.ln_post_dense), false));

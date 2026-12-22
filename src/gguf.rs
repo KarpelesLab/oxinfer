@@ -575,14 +575,16 @@ impl Header {
                 }
             }
         } else if mt == "qwen3_moe" {
-            // Qwen3 MoE: softmax-routed experts renormalized over the chosen ones (llama.cpp's
-            // `qwen3moe` always renormalizes), no shared expert. A layer with a dense MLP in
-            // place of the router (none in the releases) is one of `mlp_only_layers`.
+            // Qwen3 MoE: softmax-routed experts renormalized over the chosen ones unless
+            // `expert_weights_norm` is false (llama.cpp's `qwen3moe` renormalizes when the key
+            // is missing: the releases), no shared expert. A layer with a dense MLP in place of
+            // the router (none in the releases) is one of `mlp_only_layers`.
+            let norm = !matches!(self.get(&format!("{}.expert_weights_norm", self.arch())), Some(Value::Bool(false)));
             let o = c.as_object_mut().unwrap();
             o.insert("num_experts".into(), json!(need("expert_count")?));
             o.insert("num_experts_per_tok".into(), json!(need("expert_used_count")?));
             o.insert("moe_intermediate_size".into(), json!(need("expert_feed_forward_length")?));
-            o.insert("norm_topk_prob".into(), json!(true));
+            o.insert("norm_topk_prob".into(), json!(norm));
             let dense: Vec<usize> = (0..self.n_layers())
                 .filter(|l| self.has(&format!("blk.{l}.ffn_up.weight")) && !self.has(&format!("blk.{l}.ffn_gate_inp.weight")))
                 .collect();

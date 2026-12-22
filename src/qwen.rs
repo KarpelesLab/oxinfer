@@ -11,7 +11,7 @@ use crate::config::QwenConfig;
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
 use crate::model::{LayerCache, Lin, Quant, Table, attention, linear, linear_multi, load_lin, table_quant};
-use crate::moe::{Act, Experts, route_top_k};
+use crate::moe::{Act, Experts};
 use crate::pool;
 use crate::prof::{self, Cat};
 use crate::safetensors::ModelFiles;
@@ -116,6 +116,9 @@ pub(crate) struct Moe<'a> {
     /// Sigmoid routing (MiniMax): the per-expert selection bias (`e_score_correction_bias`) and
     /// the factor on the weights. None: softmax routing.
     pub(crate) route_bias: Option<(Vec<f32>, f32)>,
+    /// Softmax routing: the chosen experts' weights renormalized over them (false: the softmax
+    /// over every expert as is, Qwen3 MoE's `norm_topk_prob` false).
+    pub(crate) renorm: bool,
     /// Qwen4-Exp: prefill passes take the router logits from the matmul path (on the GPU when
     /// there is one), through this f32 copy of `router` made on first use.
     pub(crate) router_mm: Option<std::sync::OnceLock<Lin<'static>>>,
@@ -1278,6 +1281,7 @@ impl<'a> Loader<'a, '_> {
                 shared: Some(self.mlp(&format!("{mp}shared_expert."), cfg.shared_expert_intermediate_size)?),
                 shared_gate: Some(self.getf(&gate_name, &[1, h])?),
                 route_bias: None,
+                renorm: cfg.routes_renormalized(),
                 router_mm: None,
                 lamq: Some(Box::new(ex)),
             }));
@@ -1326,6 +1330,7 @@ impl<'a> Loader<'a, '_> {
                 None
             },
             route_bias,
+            renorm: cfg.routes_renormalized(),
             router_mm: cfg.is_exp().then(std::sync::OnceLock::new),
             lamq: None,
         }))
@@ -2319,6 +2324,7 @@ impl<'a> QwenModel<'a> {
                     sel,
                     expert_scale: None,
                     sigmoid: bias.as_ref().map(|(b, s)| (&b[..], *s)),
+                    renorm: m.renorm,
                 }),
             }
             if let Some(shared) = &m.shared {
@@ -4563,7 +4569,7 @@ impl Moe<'_> {
         let k = self.lamq.as_ref().map_or(self.experts.top_k, |l| l.top_k);
         match &self.route_bias {
             Some((bias, scale)) => crate::moe::route_sigmoid(logits, bias, k, *scale),
-            None => route_top_k(logits, k),
+            None => crate::moe::route_softmax(logits, k, self.renorm),
         }
     }
 
