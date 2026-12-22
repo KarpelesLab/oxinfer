@@ -6180,7 +6180,9 @@ to 15, best of 5) 26.2 / 26.3 / 26.2 against 25.6 / 25.5 / 24.8 with all the cha
 `OXINFER_GRID=0` (its IQ2_S / IQ2_XS q and k on the AVX2 kernels) both builds give 24.2 to 24.7,
 so the difference is in those rows; yet `kernel_bench` on their shapes (1024 and 4096 x 2560, 8
 threads) and on IQ3_XXS streamed from memory (77824 x 2560, 20480 x 9728) has every kernel faster
-(IQ2_S 2.43 -> 1.98 and 1.73 -> 1.30 ns, IQ3_XXS 1.73 -> 1.50). Not explained.
+(IQ2_S 2.43 -> 1.98 and 1.73 -> 1.30 ns, IQ3_XXS 1.73 -> 1.50). Not explained (see the fourth
+round below: with drafting the after build is ahead; plain decoding stays 2-3% behind, with the
+grid switch off too).
 
 **IQ1 "at 9-10 ns in the prompt GEMM" was the f32 GEMM.** `kernel_bench`'s 16-token column
 runs the exact f32 prompt GEMM, not the int8 one; there IQ1_S and IQ1_M had no AVX2 or NEON
@@ -6205,6 +6207,79 @@ the weights with each group of 16 across the four `vpdpbusd` registers would dro
 `dot_16x16`'s reduction (an upper bound of 5-15% at one token, measured without the rest), but it
 needs the activations transposed per token and the sign masks laid out again per block, which
 cost about what it saves at one token.
+
+#### aarch64 NEON: IQ3 / IQ2_XS / IQ2_S rows; the x86-64 IQ3_XXS decode re-measured (December 22, fourth round)
+
+Machines: a DGX Spark (GB10; one X925 core is cores 5-9 / 15-19, `taskset`), and the
+Threadripper 9970X of the sections above. "Before" is `d26ad64c`. Models: unsloth's
+Qwen3-4B-Instruct-2507 UD-IQ3_XXS (IQ3_XXS, IQ3_S, IQ2_S / IQ2_XS q and k) and UD-IQ2_M (mostly
+IQ2_S, IQ3_S).
+
+**One-token rows on NEON.** IQ3_XXS, IQ3_S, IQ2_XS and IQ2_S took the generic one-row `sb16`
+kernel (unpack 16 vectors, sums per 16). They now have row kernels of the IQ2_XXS kind: the
+activation vectors loaded once for two rows, one SDOT chain per 32 (IQ3: one scale per 32) or one
+per 16 with its scale by a table lookup (IQ2_XS, IQ2_S), IQ3_S / IQ2_S grid indices formed as
+vectors and read back four to a 64-bit word, and the signs as +1 / -1 bytes loaded from a table
+and multiplied. The ideas of the x86 round mostly did not carry over: the NEON kernels already
+sum in f32 lanes (two dependent FMAs per super-block, no chain of 16 to cut), and sign parity
+computed in vectors (`CNT`) lost to the table. Measured on the X925 (removing parts of the kernel
+one at a time): the kernels run near 9 instructions a cycle and are bound by the vector pipes,
+so whatever moves work to loads wins and whatever moves it to vector operations loses:
+
+| IQ3_XXS t1, ns per 256 | |
+|---|---|
+| `sb16` | 12.5 |
+| two rows, sign masks from parity bits computed with `CNT` | 11.5 |
+| the same, signs from the `KSIGNS_PM` table (kept) | 10.9 |
+| grid entries put in lanes with `LD1` lane loads | 11.7 |
+| grid entries through a stack buffer and one vector load | 13.5 |
+| signs folded into a 16 KB table of signed entries (integer side) | 16.1 |
+| (no grid lookups at all, for scale: 8.2) | |
+
+IQ3_S keeps one row at a time (two spill: 17.8 against 15.3 ns); computing its 9-bit indices one
+by one took 19.2. The integer sums per 32 and the float steps are `sb16`'s, so every row keeps
+its bits (`row_group_kernels_match_one_row_kernels` covers the four formats; `OXINFER_IQ_ROWS=0`
+keeps `sb16`). The multi-token unpackers take the same changes where they won (IQ3_S's vector
+indices in `unpack`, table signs for IQ2_S / IQ2_XS, IQ2_S / IQ2_XS their own `half`, which the
+SMMLA kernels of 4 tokens and more take) and keep the old code where they lost (IQ3_S's `half`
+with vector indices: t4 5.5 -> 6.8).
+
+`kernel_bench`, one X925 core, 4096 x 4096, ns per 256 weights and token ("auto"), before ->
+after, two alternated rounds (the second given):
+
+| | t1 | t2 | t3 | t4 | t8 |
+|---|---|---|---|---|---|
+| IQ3_XXS | 12.52 -> 10.96 | 7.75 -> 7.72 | 6.48 -> 6.47 | 4.11 -> 3.91 | 2.80 -> 2.74 |
+| IQ3_S | 20.53 -> 15.05 | 12.22 -> 10.88 | 9.06 -> 8.19 | 5.71 -> 5.72 | 3.53 -> 3.54 |
+| IQ2_XS | 10.26 -> 8.75 | 6.85 -> 6.94 | 5.59 -> 5.52 | 5.85 -> 3.82 | 3.64 -> 2.62 |
+| IQ2_S | 11.66 -> 10.24 | 7.81 -> 7.57 | 6.13 -> 5.87 | 5.35 -> 4.23 | 3.32 -> 2.81 |
+
+`parity_bench` on the Spark, 4 threads on X925 cores 5-8, best of 5, tok/s, alternated:
+
+| | tg64, `lookup=0 draft=none` (`OXINFER_IQ_ROWS=0` / `1`, three rounds) | tg64 (drafting) | pp2 | pp5 |
+|---|---|---|---|---|
+| UD-IQ3_XXS | 16.8 / 16.9 / 17.1 -> 19.3 / 19.4 / 19.4 | 46.7 / 48.1 -> 49.2 / 48.9 | 30.3 / 30.4 -> 30.8 / 30.7 | 57.3 / 57.5 -> 59.8 / 59.6 |
+| UD-IQ2_M | 17.0 / 17.0 / 17.0 -> 19.8 / 19.8 / 19.8 | 27.1 / 27.1 -> 28.7 / 28.5 | 28.3 / 28.4 -> 29.7 / 29.5 | 49.9 / 49.8 -> 55.7 / 55.1 |
+
+(The last three columns: the builds before and after, two rounds.) At 20 threads decoding is
+memory bound (110-112 tok/s either way). `qwen_greedy_dump` logits of both files, in one pass and
+in chunks of 5 and 8, are identical before and after.
+
+**The UD-IQ3_XXS 8-thread "regression" of the third round on x86-64.** `parity_bench` with its
+default n-gram drafting, alternated before (`eb882981`) / after (`d26ad64c`), 8 threads on cores
+16-23, best of 3: in calm periods (load 20-35, nine rounds) after is ahead, median 75.5 against
+70.3 tok/s (with `OXINFER_GRID=0` 72.1 against 67.3); under load 75-100 single runs move between
+10 and 50 tok/s and after wins 7 of 10 pairs. Plain one-token decoding (`lookup=0 draft=none`,
+the third round's setting, about 25 tok/s: memory bound at about 42 GB/s on one CCD) does show
+before ahead by 2-3% in calm periods (load 14-16, seven rounds: 25.8 / 25.6 / 25.6 / 24.4 against
+25.2 / 25.0 / 24.8 / 24.0), and with `OXINFER_GRID=0` too (25.0 / 24.2 / 24.7 against 24.5 / 23.7 /
+24.4), so it is not the IQ2_S / IQ2_XS rows. Not the cause (switches in the after build, same
+rounds): the old scalar sums in place of `Folds` (24.6 / 24.4 / 24.2), prefetching 8 rows ahead
+instead of 4 (24.8 / 24.8 / 24.1).
+Left open: bisecting the round's commits (`6d4ee517`, `ac8df297`, `b7845c7c`) under the same calm
+conditions; the machine stayed at load 110-150 for the rest of this round. In a memory-bound
+pass a 2-3% gap points at the order or timing of the weight loads (`ac8df297` reads both rows'
+IQ3 blocks before their products) rather than at instruction counts, which all went down.
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
