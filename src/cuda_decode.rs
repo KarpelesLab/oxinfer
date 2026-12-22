@@ -37,9 +37,10 @@
 //!
 //! Declined (the model then decodes on the CPU): interventions, GGUF weights in the ternary /
 //! 1-bit formats, GGUF experts whose gate and up matrices differ in format or with runtime LoRA
-//! updates, graphs with streamed weights (layers outside a streamed model's resident set: no
-//! streamed units here, see `build_plan_kind`), and graphs whose weights do not all fit in VRAM
-//! (`OXINFER_GPU_PLAN_DEBUG=1` says which op).
+//! updates, graphs with streamed weights (layers outside a streamed model's resident set) but on
+//! a device that reads the host's pages in place (a DGX Spark's GB10: streamed units, read where
+//! the mapping has them, see `build_plan_kind` and `UnitRun`), and graphs whose weights do not
+//! all fit in VRAM (`OXINFER_GPU_PLAN_DEBUG=1` says which op).
 
 use super::{Cu, CudaBackend, CudaWeight, CudaWeightBox, GemmP, Wg};
 use crate::gpu::WeightRef;
@@ -915,8 +916,14 @@ pub(super) struct CudaPlan<'b> {
     pipe_ev: std::cell::RefCell<Vec<*mut c_void>>,
     /// Weight streaming ([`super::stream_units`], `Graph::units`): the streamer, the units in
     /// op order, and the events after streamed units ([`UnitRun`]). None / empty when every
-    /// weight is the device's.
-    gate: Option<std::sync::Arc<dyn crate::gpu::decode::UnitGate>>,
+    /// weight is the device's. The streamer is held weakly ([`UnitGate::weak`]): a plan a
+    /// session keeps past its model (a verification's, for a rewind) must not keep the reader
+    /// running while the files are unmapped (a crash at the exit of a streamed run with prompt
+    /// lookup on a DGX Spark). Once it is gone, steps run without entering units: the
+    /// matrices are read in place all the same while the model, and so its mapping, is there.
+    ///
+    /// [`UnitGate::weak`]: crate::gpu::decode::UnitGate::weak
+    gate: Option<crate::gpu::decode::WeakGate>,
     units: Vec<PlanUnit>,
     unit_events: Vec<*mut c_void>,
 }
@@ -1307,7 +1314,7 @@ struct PlanUnit {
 /// run ends or is dropped (a step that failed half-way: after the device finished).
 struct UnitRun<'p> {
     be: &'p CudaBackend,
-    gate: &'p dyn crate::gpu::decode::UnitGate,
+    gate: std::sync::Arc<dyn crate::gpu::decode::UnitGate>,
     units: &'p [PlanUnit],
     events: &'p [*mut c_void],
     /// The next unit to enter, the one whose ops are launching, and the streamed units
@@ -1323,8 +1330,9 @@ impl<'p> UnitRun<'p> {
     /// Streamed units in flight at most (as Metal's).
     const DEPTH: usize = 2;
 
+    /// None without streamed units, or once the streamer is gone.
     fn new(plan: &'p CudaPlan<'_>) -> Option<Self> {
-        let gate = plan.gate.as_deref()?;
+        let gate = (plan.gate.as_ref()?)()?;
         Some(UnitRun {
             be: plan.be,
             gate,
@@ -4831,7 +4839,13 @@ impl CudaBackend {
             chain_io: Default::default(),
             stage: std::cell::RefCell::new((std::ptr::null_mut(), 0)),
             pipe_ev: Default::default(),
-            gate: if units.is_empty() { None } else { g.gate.clone() },
+            gate: match &g.gate {
+                Some(gt) if !units.is_empty() => Some(gt.weak().unwrap_or_else(|| {
+                    let gt = gt.clone();
+                    Box::new(move || Some(gt.clone()))
+                })),
+                _ => None,
+            },
             unit_events,
             units,
         })

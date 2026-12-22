@@ -1,7 +1,10 @@
 //! The load's device self-check of a checkpoint streamed from storage on CUDA, for the
 //! families that have a decode plan there when their weights are held in memory (Qwen3,
-//! Llama, Qwen3.5, Gemma, MiniCPM, Inkling-2). Streamed, such a model has no decode plan: its steps
-//! are the host's, and the device takes the matrix products of its prompt passes.
+//! Llama, Qwen3.5, Gemma, MiniCPM, Inkling-2). Streamed, such a model has no decode plan on a
+//! card with memory of its own: its steps are the host's, and the device takes the matrix
+//! products of its prompt passes. (On a device that reads the host's pages in place, a DGX
+//! Spark's GB10, `oxinfer::cuda::stream_units`, those whose streamed matrices its kernels can
+//! read where they lie decode on the device, and the check compares a decode step too.)
 //!
 //! - By default the check is left out, and the load says so (`ModelInfo::device_check`):
 //!   a device whose products come back wrong is then not found out.
@@ -78,7 +81,9 @@ fn family(name: &str, dir: &Path, quant: &str, pinned: bool) -> Option<(f64, f64
     }
     assert!(products() > before, "{name}: the check ran no product on the device");
     assert!(
-        rows.len() == 1 && rows[0].pass == "prefill" && rows[0].ok(),
+        rows[0].pass == "prefill"
+            && rows.iter().all(|r| r.ok())
+            && (rows.len() == 1 || (oxinfer::cuda::stream_units() && rows.len() == 2 && rows[1].pass == "step")),
         "{name}: the comparison's rows: {rows:?}"
     );
     assert_eq!(
@@ -124,7 +129,7 @@ fn family(name: &str, dir: &Path, quant: &str, pinned: bool) -> Option<(f64, f64
     oxinfer::gpu::inject_wrong(true);
     let mut e = load(dir, quant, true);
     let rows = devcheck::last_rows();
-    assert!(rows.len() == 1 && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
+    assert!(!rows.is_empty() && !rows[0].ok(), "{name}: a wrong device's rows: {rows:?}");
     let (far, far_scaled, far_logits) = (rows[0].kl, rows[0].scaled, rows[0].logits);
     if pinned {
         // The distribution is where it was, by both of its criteria, and the logits are

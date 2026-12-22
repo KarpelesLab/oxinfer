@@ -635,9 +635,35 @@ impl Drop for UnitGuard<'_> {
     }
 }
 
+/// A [`StreamHook`] that does not keep its streamer alive ([`StreamHook::downgrade`]).
+#[derive(Clone)]
+pub struct WeakHook {
+    s: std::sync::Weak<Streamer>,
+    base: usize,
+}
+
+impl WeakHook {
+    /// The hook, while its streamer is alive.
+    pub fn upgrade(&self) -> Option<StreamHook> {
+        Some(StreamHook {
+            s: self.s.upgrade()?,
+            base: self.base,
+        })
+    }
+}
+
 impl StreamHook {
     pub fn new(s: Arc<Streamer>, base: usize) -> Self {
         Self { s, base }
+    }
+    /// This hook without keeping the streamer alive: for what may outlive the model (a CUDA
+    /// decode plan a session keeps for a rewind), which must not keep the reader running while
+    /// the files are unmapped.
+    pub fn downgrade(&self) -> WeakHook {
+        WeakHook {
+            s: Arc::downgrade(&self.s),
+            base: self.base,
+        }
     }
     /// Waits until the model's unit `i` is in memory; it stays in use until the guard drops.
     pub fn enter(&self, i: usize) -> UnitGuard<'_> {

@@ -619,7 +619,15 @@ pub trait UnitGate: Send + Sync {
     fn device_state(&self) -> Option<&std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>> {
         None
     }
+    /// This gate without keeping the streamer alive, for a plan that may outlive its model
+    /// (None: the plan keeps the gate itself).
+    fn weak(&self) -> Option<WeakGate> {
+        None
+    }
 }
+
+/// A [`UnitGate`] as [`UnitGate::weak`] gives it: the gate while its streamer is alive.
+pub type WeakGate = Box<dyn Fn() -> Option<std::sync::Arc<dyn UnitGate>> + Send + Sync>;
 
 impl UnitGate for crate::stream::StreamHook {
     fn begin(&self, u: usize) {
@@ -651,6 +659,12 @@ impl UnitGate for crate::stream::StreamHook {
     }
     fn device_state(&self) -> Option<&std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>> {
         Some(crate::stream::StreamHook::device_state(self))
+    }
+    fn weak(&self) -> Option<WeakGate> {
+        let w = self.downgrade();
+        Some(Box::new(move || {
+            w.upgrade().map(|h| std::sync::Arc::new(h) as std::sync::Arc<dyn UnitGate>)
+        }))
     }
 }
 
