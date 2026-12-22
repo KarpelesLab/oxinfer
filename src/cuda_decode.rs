@@ -2402,13 +2402,19 @@ impl CudaBackend {
                 }
         };
         // The chunked rule (`dgdn_ca_HDK` / `dgdn_cb_HDK_JW`) where the recurrence would be a
-        // warp per column (fast plans, the rule split): the state's columns a block takes, so
-        // that the blocks are about as many as the SMs (each holds one: up to 94 KB of shared
-        // memory). `OXINFER_CUDA_GDN_SPLIT=warp` keeps the warps; `OXINFER_CUDA_GDN_JW=16`, `32`
-        // or `64` takes that width.
+        // warp per column (fast plans, the rule split), on a discrete card (not measured on a
+        // unified-memory device: `OXINFER_CUDA_GDN_SPLIT=chunk` takes it there too): the
+        // state's columns a block takes, so that the blocks are about as many as the SMs (each
+        // holds one: up to 94 KB of shared memory). `OXINFER_CUDA_GDN_SPLIT=warp` keeps the
+        // warps; `OXINFER_CUDA_GDN_JW=16`, `32` or `64` takes that width.
         let gdn_jw: Option<u32> = std::env::var("OXINFER_CUDA_GDN_JW").ok().and_then(|v| v.parse().ok());
         let gdn_chunk = |r: &crate::gpu::decode::GdnRule| -> Option<u32> {
-            if !(pf && fast_gemm && gdn_split.is_empty() && !gdn_block(r) && matches!(r.hdk, 32 | 64 | 128) && r.hdv.is_multiple_of(16)) {
+            let on = match gdn_split.as_str() {
+                "" => !super::integrated(),
+                "chunk" => true,
+                _ => false,
+            };
+            if !(pf && fast_gemm && on && !gdn_block(r) && matches!(r.hdk, 32 | 64 | 128) && r.hdv.is_multiple_of(16)) {
                 return None;
             }
             let sms = super::sms().max(1) as usize;
