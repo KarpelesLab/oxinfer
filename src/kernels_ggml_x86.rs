@@ -1327,9 +1327,9 @@ unsafe fn ksigns8(aux: __m256i) -> __m256i {
 // byte planes; the indices of two super-blocks (two rows side by side, or two blocks of one row)
 // look up each plane with `vpermi2b` (128 entries per pair of registers, the tables picked by the
 // index's higher bits), `vpermi2b` puts each entry's two code bytes in its 64-bit lane,
-// `vpmultishiftqb` moves field `k` to byte `k` and `vpermb` turns the fields into the weights
-// (from one of two tables: the negated weights where a sign is set, or IQ1's `- 1` delta in place
-// of `+ 1`), with an offset that makes them unsigned for `vpdpbusd` or none for the unpackers.
+// `vpmultishiftqb` moves field `k` to byte `k` and `vpermb` turns the fields into the weights,
+// with an offset that makes them unsigned for `vpdpbusd` or none for the unpackers; a masked
+// subtraction then negates them where a sign is set (or gives IQ1's `- 1` delta in place of `+ 1`).
 
 /// The formats of [`rows_grid`] (its `K`).
 const G_IQ2XXS: u8 = 0;
@@ -1655,25 +1655,19 @@ unsafe fn grid_plane<const NT: usize>(pl: *const u8, idx: __m512i, hm: &[u64; 4]
     t[0]
 }
 
-/// The lookup tables of [`grid_vals`] for format `K` with `off` added: the weights of each 2-bit
-/// code, and the second table (signs set: the negated weights; IQ1: the `- 1` delta in place of
-/// `+ 1`), repeated over the 64 bytes (`vpermb` reads bits 2..6 of the index too).
+/// The lookup table of [`grid_vals`] for format `K` with `off` added: the weights of each 2-bit
+/// code, repeated over the 64 bytes (`vpermb` reads bits 2..6 of the index too); and what turns
+/// them into the second set (signs set: `2 off - t`, the negated weights plus `off`; IQ1: `t - 2`,
+/// the `- 1` delta in place of `+ 1`).
 #[inline(always)]
 unsafe fn grid_luts<const K: u8>(off: u8) -> (__m512i, __m512i) {
-    let (a, b): ([i8; 3], [i8; 3]) = if K >= G_IQ1S {
-        ([-7, 1, 9], [-9, -1, 7])
-    } else {
-        ([8, 25, 43], [-8, -25, -43])
-    };
-    let mut t = [0i32; 2];
-    for (t, v) in t.iter_mut().zip([a, b]) {
-        let mut w = [0u8; 4];
-        for i in 0..3 {
-            w[i] = off.wrapping_add(v[i] as u8);
-        }
-        *t = i32::from_le_bytes(w);
+    let a: [i8; 3] = if K >= G_IQ1S { [-7, 1, 9] } else { [8, 25, 43] };
+    let mut w = [0u8; 4];
+    for i in 0..3 {
+        w[i] = off.wrapping_add(a[i] as u8);
     }
-    (_mm512_set1_epi32(t[0]), _mm512_set1_epi32(t[1]))
+    let second = if K >= G_IQ1S { 2 } else { off.wrapping_mul(2) };
+    (_mm512_set1_epi32(i32::from_le_bytes(w)), _mm512_set1_epi8(second as i8))
 }
 
 /// The weights (plus the offset of `luts`) of two super-blocks of format `K` at `pa` and `pb`, 64
@@ -1709,7 +1703,12 @@ unsafe fn grid_vals<const K: u8>(
             // Lane l: entry 8j + l of block h, its low code byte then its high one.
             let sel = _mm512_loadu_si512(GRID_IDX.sel[h][j].as_ptr().cast());
             let c = _mm512_multishift_epi64_epi8(ctrl, _mm512_permutex2var_epi8(pl[0], sel, pl[1]));
-            w[h][j] = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(c, luts.0), neg[j], c, luts.1);
+            let t = _mm512_permutexvar_epi8(c, luts.0);
+            w[h][j] = if K >= G_IQ1S {
+                _mm512_mask_sub_epi8(t, neg[j], t, luts.1)
+            } else {
+                _mm512_mask_sub_epi8(t, neg[j], luts.1, t)
+            };
         }
     }
     (w, [a.s, b.s])
