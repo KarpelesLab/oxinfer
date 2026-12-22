@@ -46,7 +46,10 @@ reasoning sent back, tools declared (with and without a system prompt), a call a
 (without text, with text, with reasoning), two calls and two results, results followed by a user
 message, a past answer after the results and a new question (with and without reasoning), an
 image, two images; each with thinking off and on (the template's own switch: `enable_thinking`,
-or its `thinking_mode` / `reasoning_effort`; Llama 3's date is its `date_string`). For Qwen2.5-VL,
+or its `thinking_mode` / `reasoning_effort`; Llama 3's date is the template's default, see
+below). A reply with two calls is given to Llama 3's templates as two replies of one call
+each, the only form they take; MiniMax-Text-01's results are `function` messages, as its
+template reads them. For Qwen2.5-VL,
 Qwen3.5 / 3.6 / 3.8, Qwen4 and Gemma 4 an image is compared as the model reads it: the template's
 markup expanded as the model's processor does (`<|vision_start|>` and one `<|image_pad|>` per
 soft token for Qwen's processors, `<|image>`, one `<|image|>` per soft token, `<image|>` for
@@ -56,7 +59,9 @@ them, one image or two. Formats whose encoder is Python code (DeepSeek V4, Kimi 
 Mistral 5's mistral-common) are checked against it by their own tests in `src/chat.rs`.
 
 Cases rendered the same, December 2026 (`run`, after the fixes below; the counts leave out the
-cases a format does not take: tool calls for Gemma 3 and Qwen2.5-VL, images for text models):
+cases a format does not take: tool calls for Gemma 3 and Qwen2.5-VL, images for text models).
+23 of the 37 checkpoints render every case as their template does; the other 14 differ only
+where the notes under the table say, on purpose:
 
 | format (checkpoint) | same | what differs |
 |---|---|---|
@@ -71,14 +76,14 @@ cases a format does not take: tool calls for Gemma 3 and Qwen2.5-VL, images for 
 | Qwen2.5 (`MiniMaxAI/SynLogic-7B`) | 26 / 26 | |
 | Qwen2.5-VL (`Qwen/Qwen2.5-VL-3B-Instruct`) | 16 / 16 | |
 | LFM3 (`LiquidAI/LFM3-1.7B`) | 30 / 30 | |
-| Llama 3.1 / 3.2 / 3.3 (`unsloth/Llama-3.1-8B-Instruct`, `-3.2-1B-Instruct`, `-3.2-3B-Instruct`, `-3.3-70B-Instruct`) | 24 / 26 | two calls in one reply, which the templates refuse (6) |
+| Llama 3.1 / 3.2 / 3.3 (`unsloth/Llama-3.1-8B-Instruct`, `-3.2-1B-Instruct`, `-3.2-3B-Instruct`, `-3.3-70B-Instruct`) | 26 / 26 | |
 | Granite 4.2 (`ibm-granite/granite-4.2-8b`) | 16 / 26 | in thinking mode, the generation prompt's `<think>\n` before a past reply (2); a newline the template keeps after a dropped block only when there was reasoning (3) |
 | Mistral Large 4 (`mistralai/Mistral-Large-4-1T-A52B`) | 30 / 30 | |
 | DeepSeek V4.1 (`deepseek-ai/DeepSeek-V4.1-Flash`) | 26 / 26 | |
 | MiniMax M2.7 (`MiniMaxAI/MiniMax-M2.7`) | 5 / 26 | oxinfer's thinking-off mode (4); in thinking mode the generation prompt's `<think>\n` before a past reply (2) |
 | MiniMax M3 (`MiniMaxAI/MiniMax-M3`) | 20 / 26 | in thinking mode the generation prompt's `<mm:think>` before a past reply (2) |
 | MiniMax M3.1 (`MiniMaxAI/MiniMax-M3.1-Flash`) | 13 / 26 | oxinfer's thinking-off mode (4) |
-| MiniMax-Text-01 / M1 (`MiniMaxAI/MiniMax-Text-01-hf`, `-M1-80k-hf`) | 12 / 26 | the calls of a past reply (5) |
+| MiniMax-Text-01 / M1 (`MiniMaxAI/MiniMax-Text-01-hf`, `-M1-80k-hf`) | 12 / 26 | the calls of a past reply (5); Text-01: where the tools are declared after the first turn (6) |
 | GLM-5.3 (`zai-org/GLM-5.3-Flash`) | 13 / 26 | oxinfer's thinking-off mode (4) |
 | Nemotron 3.5, Nemotron-Labs Cascade 3 | 26 / 26 | |
 | Inkling-2 (`thinkingmachines/Inkling-2-Mini`) | 26 / 26 | |
@@ -97,16 +102,21 @@ The differences left are deliberate:
    spelling) before the last user message. The conversation's earlier prompt then stays a prefix
    of the next one up to the reply, which a model with recurrent state (Qwen3.5 / 3.6, the
    hybrid families) could not otherwise keep in its cache: every new user message would read the
-   whole conversation again.
+   whole conversation again. In thinking mode too: the generation prompt ends in the open block
+   (`<think>\n`), and the state cached at its end is reused only when the next prompt has it.
 3. Granite's template leaves `<think></think>\n` before a reply whose reasoning it drops when
-   there was reasoning, `<think></think>` when there was none; oxinfer writes the latter.
+   there was reasoning, `<think></think>` when there was none; oxinfer writes the latter for
+   both. A reply's past reasoning dropping out changes nothing else in the prompt.
 4. MiniMax M2.x, M3.1 and GLM-5.3 have no thinking-off mode in their templates (they always
    think, or M3.1 decides); oxinfer's off closes the block in the generation prompt
    (`<think>\n\n</think>\n\n`, `</mm:think>`, `<think></think>`).
 5. MiniMax-Text-01's and M1's templates write only the text parts of an assistant message;
    oxinfer writes a past reply's calls as the model writes them.
-6. Llama 3's templates take one call per reply (`This model only supports single tool-calls at
-   once!`); oxinfer writes several apart by `; `, as it reads them.
+6. MiniMax-Text-01's template declares the tools after the whole conversation, just before the
+   generation prompt, so they move at every turn; oxinfer declares them after the first user
+   turn (where the template has them in a conversation's first prompt) and leaves them there,
+   so that a conversation's prompt stays a prefix of its next one. Its results are `function`
+   messages; a `tool` message, which oxinfer's API takes, is dropped by the template.
 
 Found and fixed by this check (December 2026): Mistral's `</s>` between tool results and a
 following user message and its call arguments' JSON spacing; Gemma 4's thought channel left open
@@ -116,7 +126,9 @@ thinking block), written where each template keeps it (the current tool loop: Qw
 Qwen3, LFM3, Granite, MiniMax M2, Gemma 4; every past reply: Qwen3.8, Qwen4, MiniMax M3 / M3.1,
 GLM-5.3, Raon, Ripple, MiniCPM5, Ergo, Mistral Large 4, Inkling-2, LongCat-2.5 in thinking mode);
 Qwen3's line between a reply's text and its first call; MiniMax M3's system turn (no
-`<model_id>`) and M3.1's `</mm:think>` before a past reply without reasoning; Muse Glimmer's first
+`<model_id>`) and M3.1's `</mm:think>` before a past reply without reasoning; MiniMax-M1's results
+(a turn per result, not one for all); Llama 3.1's and 3.3's date (the templates' `26 Jul 2024`)
+and two calls in one Llama 3 reply (two one-call replies); Muse Glimmer's first
 system message, which is its system part's instructions; Qwen2.5's tools, which were dropped
 without a word; Llama 3's tools, which were dropped too (oxinfer had no tool calling for Llama
 3). Each has a regression test in `engine_chat.rs` (`template_match`) with the template's text.
@@ -134,6 +146,21 @@ and only when tools are declared. Streamed, what may be a call's start (a `{`, w
 end) is held until the next tokens tell; nothing is shown from a call on, and if the reply ends
 without calls that parse there, the held text is text after all. `tool_choice` `required` or
 naming a tool constrains the reply to `{"name": NAME, "parameters": {...}}` of the schema.
-The template's date is `date_string`: oxinfer writes today's (3.1's and 3.3's templates default to
-`26 Jul 2024`, 3.2's to `strftime_now`); a reply's text is written as the model wrote it (the
-template trims it), so that a conversation's cache stays a prefix of its next prompt.
+The model may write several calls in one reply (apart by `; ` or on lines of their own), and
+oxinfer returns them all. The templates take one call per assistant message (they raise
+`This model only supports single tool-calls at once!` on more), so a past reply with several
+calls is written back the only way they render it: one reply per call, in order, each
+`<|start_header_id|>assistant<|end_header_id|>\n\n{call}<|eot_id|>`, then the results' `ipython`
+turns. (The prompt then parts from what was generated after the first call, which costs the
+re-reading of the calls after it.)
+
+The date in the system turn (`Today Date: ...`) is the template's `date_string`, which the
+request cannot set; oxinfer uses the template's default, as `transformers`' `apply_chat_template`
+and vLLM do without one: Llama 3.2's template calls `strftime_now("%d %b %Y")`, so it is the
+local date when the conversation started (`25 Oct 2026`); Llama 3.1's and 3.3's set the fixed
+`26 Jul 2024`, which oxinfer writes too; a template that sets another date gets its date, and a
+model without a template (or with one that sets none) today's. "Today" is the date of the
+conversation's first turn: a conversation that goes on past midnight keeps it, so its prompt
+stays a prefix of the next one (`OXINFER_PROMPT_TIME` pins it). A reply's text is written as the
+model wrote it (the template trims it), so that a conversation's cache stays a prefix of its next
+prompt.
