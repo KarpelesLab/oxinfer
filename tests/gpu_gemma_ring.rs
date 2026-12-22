@@ -336,12 +336,19 @@ fn cut_back_across_the_rings_is_a_new_session() {
             Model::load(cfg, &files, quant).unwrap()
         };
         for &quant in quants {
-            // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`): the
-            // logits of the wrapping steps of each.
+            // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`), and on
+            // CUDA as q8 rows (`gpu_kv=q8`; Metal has no q8 copies): the logits of the wrapping
+            // steps of each.
             let (mut by_kv, mut bytes_by_kv) = (Vec::new(), Vec::new());
-            for half in [false, true] {
-                oxinfer::gpu::set_kv_half(Some(half));
-                let kv = if half { "f16" } else { "f32" };
+            use oxinfer::inkling::KvCache;
+            let fmts: &[KvCache] = if cfg!(any(target_os = "macos", target_os = "ios")) {
+                &[KvCache::F32, KvCache::F16]
+            } else {
+                &[KvCache::F32, KvCache::F16, KvCache::Q8]
+            };
+            for &fmt in fmts {
+                oxinfer::gpu::set_kv_fmt(Some(fmt));
+                let kv = fmt.name();
                 // Rings (the plans read the environment when they are made: a model of its own each).
                 let model = load(quant);
                 let (ring, ring_chain) = scenarios(&model);
@@ -378,9 +385,20 @@ fn cut_back_across_the_rings_is_a_new_session() {
             oxinfer::gpu::set_kv_half(None);
             // The half rows round the keys and values: other logits, so the half kernels ran (and
             // within each mode the checks above held: rows, chains, verification and cut-backs give
-            // the one-token steps' bits). On CUDA the half copies take half the bytes.
+            // the one-token steps' bits). On CUDA the half copies take half the bytes, the q8 ones
+            // a little over a quarter.
             assert!(by_kv[0] != by_kv[1], "{quant:?}: the half caches gave the f32 ones' logits");
-            if let [Some(f), Some(h)] = bytes_by_kv[..] {
+            if by_kv.len() > 2 {
+                assert!(by_kv[2] != by_kv[1], "{quant:?}: the q8 caches gave the half ones' logits");
+                if let [Some(f), _, Some(q)] = bytes_by_kv[..] {
+                    eprintln!("{quant:?}: device copies of a 381-position session in rings: {q} bytes as q8 rows");
+                    assert!(
+                        10 * q <= 3 * f + 10 * 256 * 10,
+                        "{quant:?}: q8 copies of {q} bytes against {f} of f32"
+                    );
+                }
+            }
+            if let [Some(f), Some(h), ..] = bytes_by_kv[..] {
                 eprintln!("{quant:?}: device copies of a 381-position session in rings: {f} bytes as f32 rows, {h} as half rows");
                 assert!(
                     2 * h <= f + 2 * 256 * 10,

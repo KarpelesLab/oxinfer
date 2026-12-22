@@ -109,6 +109,9 @@ fn mtp_on_the_device_gives_plain_greedy_decoding() {
     oxinfer::qwen_mtp::set_device_check(false);
     assert_eq!(out, plain, "adapted MTP layer: the plain greedy tokens");
     assert!(rows >= n / 2, "adapted MTP layer: {rows} rows ran on the device");
-    assert!(worst <= 1e-3, "adapted MTP layer: device rows differ from the CPU's by {worst:.2e}");
+    // (The CPU's rows attend over the MTP layer's host cache, f32 rows; the device's over its
+    // copy's: half rows by default, q8 ones with `gpu_kv=q8`, which round more.)
+    let tol = if oxinfer::gpu::kv_q8_enabled() { 1e-2 } else { 1e-3 };
+    assert!(worst <= tol, "adapted MTP layer: device rows differ from the CPU's by {worst:.2e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
