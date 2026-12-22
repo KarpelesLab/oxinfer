@@ -1068,12 +1068,13 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
     let m4 = _mm512_set1_epi8(15);
     let m2 = _mm512_set1_epi8(48);
     let n = m.n_in;
+    // (Every row leaves them empty: set up once.)
+    let mut folds = [Folds::new(); TC];
     for r in r0..r1 {
         let mut acc = [0f32; TC];
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
-        let mut folds = [Folds::new(); TC];
         let nsb = n / QK_K;
         for (sb, b) in m.row(r).as_chunks::<210>().0.iter().enumerate() {
             let p = b.as_ptr();
@@ -1258,6 +1259,8 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
         (_mm512_set1_epi8(32), iq3_planes(true))
     };
     let order = iq3_order();
+    // (Every row leaves them empty: set up once.)
+    let mut folds = [[Folds::new(); TC]; 2];
     // Two rows side by side: each one's chains of additions overlap the other's.
     let mut r = r0;
     while r < r1 {
@@ -1266,7 +1269,6 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = [_mm256_setzero_ps(); 2];
         let mut tv = [_mm512_setzero_ps(); TC];
-        let mut folds = [[Folds::new(); TC]; 2];
         let nsb = n / QK_K;
         for sb in 0..nsb {
             prefetch_rows_ahead(m, r, rr, m.row(r).as_ptr().add(sb * ts), ts);
@@ -1294,8 +1296,10 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                 }
             }
         }
-        for k in 0..rr {
-            store_cols::<TC>(&acc[k], accv[k], y, ys, r + k);
+        // (Not a loop: LLVM made one a `memcpy` call, then reloaded every constant.)
+        store_cols::<TC>(&acc[0], accv[0], y, ys, r);
+        if rr == 2 {
+            store_cols::<TC>(&acc[1], accv[1], y, ys, r + 1);
         }
         r += rr;
     }
@@ -1732,6 +1736,9 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
     let n = m.n_in;
     let planes = grid_codes(K).as_ptr();
     let luts = grid_luts::<K>(64);
+    // Fewer than four tokens: each chain's products of up to 8 super-blocks, summed together
+    // ([`Folds`]; every row leaves them empty: set up once).
+    let mut folds = [[Folds::new(); TC]; 2];
     let mut r = r0;
     while r < r1 {
         let rr = (r1 - r).min(2);
@@ -1739,9 +1746,6 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = [_mm256_setzero_ps(); 2];
         let mut tv = [_mm512_setzero_ps(); TC];
-        // Fewer than four tokens: each chain's products of up to 8 super-blocks, summed together
-        // ([`Folds`]).
-        let mut folds = [[Folds::new(); TC]; 2];
         let nsb = n / QK_K;
         for sb in 0..nsb {
             let pa = m.row(r).as_ptr().add(sb * ts);
@@ -1767,8 +1771,10 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
                 }
             }
         }
-        for k in 0..rr {
-            store_cols::<TC>(&acc[k], accv[k], y, ys, r + k);
+        // (Not a loop: LLVM made one a `memcpy` call, then reloaded every constant.)
+        store_cols::<TC>(&acc[0], accv[0], y, ys, r);
+        if rr == 2 {
+            store_cols::<TC>(&acc[1], accv[1], y, ys, r + 1);
         }
         r += rr;
     }
