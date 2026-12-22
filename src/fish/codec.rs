@@ -349,7 +349,10 @@ impl ConvNext {
         let hidden = files
             .info(&format!("{p}.pwconv1.bias"))
             .with_context(|| format!("missing tensor {p}.pwconv1.bias"))?
-            .shape[0];
+            .shape
+            .first()
+            .copied()
+            .with_context(|| format!("{p}.pwconv1.bias: a scalar"))?;
         Ok(Self {
             dw,
             dw_b: vector(files, &format!("{p}.dwconv.conv.bias"), c)?,
@@ -604,11 +607,16 @@ struct Codebook {
 impl Codebook {
     fn load(files: &ModelFiles, p: &str) -> Result<Self> {
         let cb = files.f32(&format!("{p}.codebook.weight"))?;
-        let dim = files
+        let shape = &files
             .info(&format!("{p}.codebook.weight"))
             .with_context(|| format!("missing tensor {p}.codebook.weight"))?
-            .shape[1];
-        let size = cb.len() / dim;
+            .shape;
+        let &[size, dim] = &shape[..] else {
+            bail!("{p}.codebook.weight: shape {shape:?}, expected [entries, dim]");
+        };
+        if size == 0 || dim == 0 {
+            bail!("{p}.codebook.weight: an empty codebook");
+        }
         let (wo, so) = wn(files, &format!("{p}.out_proj"))?;
         let (wi, si) = wn(files, &format!("{p}.in_proj"))?;
         if so != [LATENT, dim, 1] || si != [dim, LATENT, 1] {
@@ -907,6 +915,25 @@ impl Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A codebook of one dimension, or of none, is an error, not an index past its shape or a
+    /// division by zero.
+    #[test]
+    fn codebooks_of_other_shapes_are_errors() {
+        let dir = crate::testdir::path("fish-codec-codebook");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, shape) in [vec![16usize], vec![4, 0], vec![0, 8], vec![2, 2, 2]].into_iter().enumerate() {
+            let n = shape.iter().product::<usize>();
+            let f = dir.join(format!("codec{i}.pth"));
+            let t = vec![(
+                "quantizer.semantic_quantizer.quantizers.0.codebook.weight".to_string(),
+                shape,
+                vec![0.5f32; n],
+            )];
+            crate::cellgemma::tiny::write_safetensors(&f, &t).unwrap();
+            assert!(Codec::load(&f).is_err(), "{i}");
+        }
+    }
 
     fn noise(n: usize, seed: &mut u64) -> Vec<f32> {
         (0..n)

@@ -457,9 +457,15 @@ impl Bagel {
         let h = lcfg.hidden_size;
         let llm = Llm::load(lcfg, fs, opts.quant, opts.generation, opts.text)?;
         let grid_side = |name: &str| -> Result<usize> {
-            let rows = fs.info(name).with_context(|| format!("missing tensor {name}"))?.shape[0];
+            let rows = fs
+                .info(name)
+                .with_context(|| format!("missing tensor {name}"))?
+                .shape
+                .first()
+                .copied()
+                .unwrap_or(0);
             let s = (rows as f64).sqrt().round() as usize;
-            if s * s != rows {
+            if s == 0 || s * s != rows {
                 bail!("{name}: {rows} rows is not a square grid");
             }
             Ok(s)
