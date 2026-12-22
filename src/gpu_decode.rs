@@ -2485,7 +2485,7 @@ impl<H> HybridCell<H> {
             if s.decided {
                 s.looked = Some(std::time::Instant::now());
                 let free = free_mb_now();
-                if free.is_none() || s.missed.is_some_and(|m| free < Some(m.saturating_add(ROOM_GROWTH_MB))) {
+                if free.is_none() || s.missed.is_some_and(|m| free < Some(m.saturating_add(hybrid_growth_mb()))) {
                     return None;
                 }
             }
@@ -2510,7 +2510,7 @@ impl<H> HybridCell<H> {
         let Some(free) = free_mb_now() else {
             return Some(cur);
         };
-        if s.missed.is_some_and(|m| free < m.saturating_add(ROOM_GROWTH_MB)) {
+        if s.missed.is_some_and(|m| free < m.saturating_add(hybrid_growth_mb())) {
             return Some(cur);
         }
         drop(s);
@@ -2547,6 +2547,25 @@ fn look_every() -> std::time::Duration {
 /// most from now on, instead of every 10 s (tests).
 pub fn set_hybrid_look(every: std::time::Duration) {
     HYBRID_LOOK_MS.store((every.as_millis() as u64).min(u64::MAX - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_hybrid_growth`]'s MB (`usize::MAX`: [`ROOM_GROWTH_MB`]).
+static HYBRID_GROWTH_MB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// How many MB more free than after a split was built (or found no room) a look at it waits
+/// for ([`HybridCell::get`]): [`ROOM_GROWTH_MB`] unless [`set_hybrid_growth`] said otherwise.
+fn hybrid_growth_mb() -> usize {
+    match HYBRID_GROWTH_MB.load(std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => ROOM_GROWTH_MB,
+        mb => mb,
+    }
+}
+
+/// Looks at splits between host and device (and models waiting for one) once the card has
+/// `mb` MB more free than after the split was built, instead of 512 (tests: a card whose room
+/// returns by less than that, to see where a growing split stops).
+pub fn set_hybrid_growth(mb: usize) {
+    HYBRID_GROWTH_MB.store(mb.min(usize::MAX - 1), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Where a streamed model with on-demand experts decodes when left to decide

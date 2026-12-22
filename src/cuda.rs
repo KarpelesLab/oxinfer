@@ -425,6 +425,12 @@ static CARD_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// by address, and their bytes in all.
 static CARD_ALLOCS: Mutex<Option<std::collections::HashMap<u64, usize>>> = Mutex::new(None);
 static CARD_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The bytes of the device allocations made since [`set_card`] (freed or not).
+static CARD_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`card_spike`]: the bytes this process allocates before it (`u64::MAX`: none), and the
+/// bytes another process holds during it.
+static SPIKE_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static SPIKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A card of `bytes` from now on (tests; None: the device's own memory): its free memory is
 /// `bytes` less what this process allocated for weights, plans' buffers and KV copies since
@@ -439,7 +445,25 @@ pub fn set_card(bytes: Option<u64>, hidden: u64) {
     }
     CARD_HIDDEN.store(hidden, Ordering::Relaxed);
     CARD_TAKEN.store(0, Ordering::Relaxed);
+    CARD_MADE.store(0, Ordering::Relaxed);
+    SPIKE_AFTER.store(u64::MAX, Ordering::Relaxed);
+    SPIKE.store(0, Ordering::Relaxed);
     CARD.store(bytes.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Another process's passing use of [`set_card`]'s card (tests): once this process has
+/// allocated `after` bytes more, it holds all of the card's free memory but the reserve a
+/// weight's upload leaves beside it (so that weights find no room), until an allocation of
+/// this process finds none; then it gives it back. A build of a split's plans that sent up
+/// some of its weights and then found no room, where the room returns at the next look.
+pub fn card_spike(after: u64) {
+    SPIKE.store(0, Ordering::Relaxed);
+    SPIKE_AFTER.store(after, Ordering::Relaxed);
+}
+
+/// The bytes of the device allocations made since [`set_card`], freed or not (tests).
+pub fn card_made() -> u64 {
+    CARD_MADE.load(Ordering::Relaxed)
 }
 
 /// The bytes of the device allocations [`set_card`]'s card counts now (tests).
@@ -451,7 +475,8 @@ pub fn card_held() -> u64 {
 fn card_free() -> Option<(u64, u64)> {
     let card = CARD.load(Ordering::Relaxed);
     (card != 0).then(|| {
-        let seen = card.saturating_sub(CARD_HELD.load(Ordering::Relaxed) + CARD_TAKEN.load(Ordering::Relaxed));
+        let seen =
+            card.saturating_sub(CARD_HELD.load(Ordering::Relaxed) + CARD_TAKEN.load(Ordering::Relaxed) + SPIKE.load(Ordering::Relaxed));
         (seen, seen.saturating_sub(CARD_HIDDEN.load(Ordering::Relaxed)))
     })
 }
@@ -472,12 +497,32 @@ pub(crate) fn card_alloc(p: u64, bytes: usize) {
         m.insert(p, bytes);
         CARD_HELD.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+    CARD_MADE.fetch_add(bytes as u64, Ordering::Relaxed);
+    let after = SPIKE_AFTER.load(Ordering::Relaxed);
+    if after != u64::MAX {
+        let left = after.saturating_sub(bytes as u64);
+        SPIKE_AFTER.store(if left == 0 { u64::MAX } else { left }, Ordering::Relaxed);
+        if left == 0
+            && let Some((seen, _)) = card_free()
+        {
+            SPIKE.store(seen.saturating_sub(VRAM_RESERVE as u64), Ordering::Relaxed);
+        }
+    }
+}
+
+/// An allocation found no room on [`set_card`]'s card: [`card_spike`]'s process gives its
+/// memory back.
+fn card_spike_end() {
+    SPIKE.store(0, Ordering::Relaxed);
 }
 
 /// Whether [`set_card`]'s card has no room for an allocation of `bytes`.
 pub(crate) fn card_short(bytes: usize) -> bool {
     let short = card_free().is_some_and(|(_, room)| room < bytes as u64);
     card_taken();
+    if short {
+        card_spike_end();
+    }
     short
 }
 
@@ -2206,6 +2251,7 @@ impl CudaBackend {
         let short = (bytes + VRAM_RESERVE).saturating_sub(room) as u64;
         card_taken();
         if plan_room_denied() || short > 0 {
+            card_spike_end();
             crate::gpu::decode::alloc_failed_short(room >> 20, short);
             return None;
         }
