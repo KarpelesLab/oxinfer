@@ -89,3 +89,23 @@ pub fn run_vit(dir: &Path) -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    /// A manifest whose visual range ends before it starts, or holds a framing token, is an
+    /// error, not an underflow sizing the codebook.
+    #[test]
+    fn manifests_with_bad_ranges_are_errors() {
+        let dir = crate::testdir::path("nemotron-image-manifest");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (start, end, row) in [(200u32, 100u32, 50u32), (100, 100, 50), (100, 200, 150)] {
+            let m = serde_json::json!({"unitron_token_ranges": {
+                "framing": {"<|img_start|>": 48, "<|img_end|>": 49, "<|vis_row|>": row},
+                "vision": {"start_id": start, "end_id": end},
+            }});
+            std::fs::write(dir.join("unitron_extension_manifest.json"), m.to_string()).unwrap();
+            let v = super::super::Vocab::from_manifest(&dir, 2);
+            assert!(v.is_err(), "{start}..{end} row {row}: {v:?}");
+        }
+    }
+}

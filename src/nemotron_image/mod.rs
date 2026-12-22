@@ -109,14 +109,36 @@ impl Vocab {
                 .map(|x| x as u32)
                 .with_context(|| format!("unitron_extension_manifest.json: no {what}"))
         };
-        Ok(Self {
+        let v = Self {
             img_start: id(&r["framing"]["<|img_start|>"], "<|img_start|>")?,
             img_end: id(&r["framing"]["<|img_end|>"], "<|img_end|>")?,
             vis_row: id(&r["framing"]["<|vis_row|>"], "<|vis_row|>")?,
             vis_start: id(&r["vision"]["start_id"], "vision start_id")?,
             vis_end: id(&r["vision"]["end_id"], "vision end_id")?,
             im_end,
-        })
+        };
+        // (A codebook of at least one token, the framing tokens outside it.)
+        if v.vis_end <= v.vis_start || [v.img_start, v.img_end, v.vis_row].iter().any(|&t| v.is_visual(t)) {
+            bail!(
+                "unitron_extension_manifest.json: visual tokens {}..{} with framing tokens {}, {}, {}",
+                v.vis_start,
+                v.vis_end,
+                v.img_start,
+                v.img_end,
+                v.vis_row
+            );
+        }
+        Ok(v)
+    }
+
+    /// The highest id of this vocabulary, plus one.
+    fn end(&self) -> usize {
+        [self.img_start, self.img_end, self.vis_row, self.im_end]
+            .iter()
+            .map(|&t| t as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(self.vis_end as usize)
     }
 
     pub fn is_visual(&self, id: u32) -> bool {
@@ -557,10 +579,10 @@ impl NemotronImage {
         } else {
             Vocab::from_manifest(&dir, im_end)?
         };
-        if (vocab.vis_end as usize) > cfg.vocab_size {
+        if vocab.end() > cfg.vocab_size {
             bail!(
                 "the visual vocabulary (ids up to {}) is past the model's {} rows",
-                vocab.vis_end,
+                vocab.end(),
                 cfg.vocab_size
             );
         }
