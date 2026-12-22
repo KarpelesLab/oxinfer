@@ -1302,25 +1302,19 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
 }
 
 /// [`ksigns4`] of each of eight words: byte `l` of word `i` is `KSIGNS_IQ2XS` of bits `7 l..7 l +
-/// 7` of `aux[i]`, that is those seven bits and their parity in bit 7.
+/// 7` of `aux[i]`, that is those seven bits and their parity in bit 7. (`vpmultishiftqb` moves
+/// each field to its byte, `vpermi2b` looks it up, reading the low 7 bits of each byte.)
 #[inline(always)]
 unsafe fn ksigns8(aux: __m256i) -> __m256i {
-    let m7 = _mm256_set1_epi32(127);
-    let v = _mm256_or_si256(
-        _mm256_or_si256(
-            _mm256_and_si256(aux, m7),
-            _mm256_slli_epi32::<8>(_mm256_and_si256(_mm256_srli_epi32::<7>(aux), m7)),
-        ),
-        _mm256_or_si256(
-            _mm256_slli_epi32::<16>(_mm256_and_si256(_mm256_srli_epi32::<14>(aux), m7)),
-            _mm256_slli_epi32::<24>(_mm256_and_si256(_mm256_srli_epi32::<21>(aux), m7)),
-        ),
-    );
-    // Bit 0 of each byte: the parity of its seven bits (folded within the byte).
-    let mut t = _mm256_xor_si256(v, _mm256_srli_epi32::<4>(v));
-    t = _mm256_xor_si256(t, _mm256_srli_epi32::<2>(t));
-    t = _mm256_xor_si256(t, _mm256_srli_epi32::<1>(t));
-    _mm256_or_si256(v, _mm256_slli_epi32::<7>(_mm256_and_si256(t, _mm256_set1_epi8(1))))
+    let ctrl = _mm512_set1_epi64(i64::from_le_bytes([0, 7, 14, 21, 32, 39, 46, 53]));
+    _mm512_castsi512_si256(ksigns_lut(_mm512_multishift_epi64_epi8(ctrl, _mm512_castsi256_si512(aux))))
+}
+
+/// `KSIGNS_IQ2XS` of the low 7 bits of each byte of `f`.
+#[inline(always)]
+unsafe fn ksigns_lut(f: __m512i) -> __m512i {
+    let t = KSIGNS_IQ2XS.as_ptr();
+    _mm512_permutex2var_epi8(_mm512_loadu_si512(t.cast()), f, _mm512_loadu_si512(t.add(64).cast()))
 }
 
 // ---- IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M: grid entries looked up in registers ----------
@@ -1428,14 +1422,8 @@ struct GridBlock {
 /// `e` of the result for the 16-bit code `e` of `v`.
 #[inline(always)]
 unsafe fn ksigns_xs(v: __m512i) -> __m256i {
-    let s7 = _mm512_srli_epi16::<9>(v);
-    let mut t = _mm512_xor_si512(s7, _mm512_srli_epi16::<4>(s7));
-    t = _mm512_xor_si512(t, _mm512_srli_epi16::<2>(t));
-    t = _mm512_xor_si512(t, _mm512_srli_epi16::<1>(t));
-    _mm512_cvtepi16_epi8(_mm512_or_si512(
-        s7,
-        _mm512_slli_epi16::<7>(_mm512_and_si512(t, _mm512_set1_epi16(1))),
-    ))
+    let f = _mm512_cvtepi16_epi8(_mm512_srli_epi16::<9>(v));
+    _mm512_castsi512_si256(ksigns_lut(_mm512_castsi256_si512(f)))
 }
 
 /// `d * (0.5 + nibble) * 0.25` for the 16 nibbles of the 8 bytes at `q` (low nibble first).
