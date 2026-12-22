@@ -475,7 +475,11 @@ impl Janus {
             if vq.codes != codes || vq.dim != code_dim {
                 bail!("VQ codebook {}x{} does not match gen_vision_config", vq.codes, vq.dim);
             }
+            // (The 384-pixel image of the releases: a grid of 24 tokens a side.)
             let grid = 384 / vq.scale();
+            if grid == 0 || grid * vq.scale() != 384 {
+                bail!("a VQ decoder that upsamples {} times does not give 384-pixel images", vq.scale());
+            }
             Some(GenParts {
                 head0: Dense::load_quant(fs, "gen_head.output_mlp_projector", te, h, opts.quant)?,
                 head1: Dense::load_quant(fs, "gen_head.vision_head", codes, te, opts.quant)?,

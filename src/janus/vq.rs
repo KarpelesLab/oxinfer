@@ -126,7 +126,8 @@ impl VqDecoder {
 
     /// The upsampling factor (16 for VQ-16).
     pub fn scale(&self) -> usize {
-        1 << self.levels.iter().filter(|l| l.up.is_some()).count()
+        let ups = self.levels.iter().filter(|l| l.up.is_some()).count();
+        1usize.checked_shl(ups as u32).filter(|&s| s <= 1 << 16).unwrap_or(1 << 16)
     }
 
     /// Image tokens (row-major `gh` x `gw` grid) to RGB in [-1, 1], channels-last

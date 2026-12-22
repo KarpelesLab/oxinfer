@@ -1756,6 +1756,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::zonos::tiny::run_release),
     );
     add(
+        "janus-pro",
+        &|d| oxinfer::janus::tiny::write_pro(d).unwrap(),
+        Box::new(oxinfer::janus::tiny::run_pro),
+    );
+    add(
         "fish-tower",
         &|d| oxinfer::fish::tiny::write_tower(d).unwrap(),
         Box::new(oxinfer::fish::tiny::run_tower),
