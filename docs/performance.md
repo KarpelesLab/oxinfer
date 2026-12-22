@@ -1055,6 +1055,72 @@ the split's steps at KL 1.00e-2 mean (median 4.1e-3, max 0.16), the same argmax 
 the CPU's decode kernels give 9.9e-3 (29 of 32); the split against the CPU's steps 3.4e-4 mean,
 31 of 32.
 
+## Models larger than the card: the Gemma path, recurrent layers, a split that moves (December 22)
+
+The split above was the Qwen path's alone, for models without recurrent layers, decided once.
+Now:
+
+- **No retry storm.** Any plan that finds no room (every family with decode plans: the Gemma
+  path, Nemotron-H, the Qwen MTP drafts, drafters' plans) and any weight that finds none is
+  tried again only once 2 s have passed *and* the card has 512 MB more free than right after
+  the failure (`gpu::decode::ROOM_GROWTH_MB`); a look that finds less waits 2 s again. A model
+  larger than the card no longer uploads and frees gigabytes every 2 s and before every prompt
+  pass. Metal is not concerned: its builds never report a missing room (`device_memory` is
+  unknown there, unified memory), so a plan is built or found impossible once.
+- **The Gemma path is split** (`crate::model::Model`'s models: Gemma 4 dense and with routed
+  experts measured, Gemma 3 the same code; `Model::device_layers`, `src/model_hybrid.rs`), as
+  the Qwen path is: the device's plans carry their own layers' caches only (`gpu_graph_mode`'s
+  `hybrid`), steps and prompt passes cross once, verification up to the CPU decode kernels'
+  width is the host's columns then the device's rows. Not split: per-layer embeddings or KV-sharing layers (Gemma 4 E2B / E4B, small
+  enough for any card), streamed or bidirectional models.
+- **Recurrent layers are split** (Qwen3.5 / 3.8, Gated DeltaNet): each layer's states stay on
+  the side that runs it. A pass the device fails no longer runs every layer again on the host
+  (which would add its tokens twice to the host layers' states): its layers run on the host from
+  the residual stream the host's layers gave (a failed CUDA pass leaves their caches and states
+  as before it). Drafts of a recurrent split are verified on the host (rounds of one token take
+  the split). Nemotron-H's Mamba layers are not split.
+- **The split moves.** Every 10 s at most a running split model looks at the card's free memory;
+  when it now holds clearly more of the layers (one in twelve, two at least), the plans of the new
+  split are built beside the old ones and passes take them from then on (`[device: room for more
+  of the model: ...]`). A build that finds no room is not tried again before 512 MB more are
+  free. Qwen3.5-27B started beside another process holding 9 GB of the card: layers 53..64 on the
+  card, then 14..64 once that process ended.
+
+RTX 5080 (16 GB, 0.8 GB held by other processes), Threadripper 9970X, load averages 11 to 36
+(other jobs on the machine), `parity_bench MODEL pp=512 tg=64 reps=3 draft=none lookup=0 mtp=0
+mmap=1` (`device=cpu` for the CPU), old (`589f4294`), new and CPU alternated three times,
+the median of the three rounds' medians, tok/s:
+
+| | split | pp512 old / new / CPU | tg64 old / new / CPU |
+|---|---|---|---|
+| Gemma 4 26B-A4B UD-Q4_K_M (16.9 GB, MoE) | layers 8..30 on the card | 142 / **692** / 200 | 12.0 / **56.1** / 17.4 |
+| Gemma 4 31B Q4_K_M (18.3 GB, dense) | layers 19..60 on the card | 51 / **278** / 36 | 4.2 / **11.0** / 4.1 |
+| Qwen3.5-27B Q4_K_M (16.7 GB, Gated DeltaNet) | layers 12..64 on the card | 209 / **766** / 218 | 4.6 / **17.7** / 4.5 |
+
+(Gemma 4 31B's prompts varied most: 55 / 278 / 279 new, 34 / 36 / 71 on the CPU, its 18 GB file
+read through the page cache beside other jobs.)
+
+Prompts are now mostly the host's layers (`OXINFER_GPU_PLAN_DEBUG=1` says each split prompt's
+two parts), warm, 512 tokens: Gemma 4 31B 1.57 to 1.60 s on the CPU's 19 layers, 0.19 s on the
+card's 41 (and the head); Gemma 4 26B-A4B 0.62 to 0.71 s for 8 layers, 0.06 s for 22. Running
+the next chunk's host layers while the card runs this one would save the card's share at most
+(10%): not done. Sending the host layers' weights to the card layer by layer for a long prompt
+would cost about what PCIe moves (Gemma 4 31B: 5.9 GB, a few tenths of a second) against 1.6 s
+of CPU at 512 tokens, but CUDA plans read resident weights only (Metal's streamed units have no
+CUDA side yet): not done. At 2048 tokens Gemma 4 31B's split took 13 to 18 s on the host and 3.7
+to 4.8 s on the card (pp2048 32 tok/s, where 26B-A4B gives 762), more than four times its 512
+tokens on both sides; not looked into further.
+
+Checked: `tests/cuda_hybrid.rs` now splits the tiny Qwen3 MoE (bf16, Q4_K GGUF), the tiny
+Qwen3.5 (two Gated DeltaNet layers on each side) and a tiny Gemma 4, dense and with 8 routed
+experts, two layers on the card: the CPU's greedy tokens over 16 steps after a 45-token prompt,
+the prompt pass the same bits twice, verification (5 drafts; Qwen3.5 one token) and batched
+rows of 5 sessions each token its one-token step's bits, a short host pass continued on the
+card, and with the card full (`cuda::set_plan_room(false)`) a new session's failed device
+passes finished on the host with the CPU's logits bit for bit. `gpu_gemma_ring`,
+`gpu_qwen3_moe`, `cuda_host_fallback`, `cuda_plan_room`, `cuda_plan_room_wait`, `cuda_kv_room`
+pass.
+
 ## Decode attention at long contexts on CUDA (December 22)
 
 The one-token attention kernel (`dattn_body` in `cuda_decode.cu`: `dattn*_D_G`, and with it the
