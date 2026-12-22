@@ -171,6 +171,30 @@ fn main() -> Result<()> {
     }
     let (d, top) = max_diff(&ours_px, &refpx);
     println!("pixels: {s}x{s}, max diff {d:.3e} (of {top:.2})");
+    // The tower alone on the same pixels, twice (the first pass reads and places the weights).
+    {
+        use oxinfer::gemma3_vision::{Gemma3Image, Gemma3Vision, open_mmproj};
+        let side = match &req.mmproj {
+            oxinfer::pixtral::Mmproj::File(p) => Some(open_mmproj(p)?),
+            _ if oxinfer::gguf::is_gguf(&model) => Some(open_mmproj(&oxinfer::pixtral::mmproj_for(&model).context("no mmproj")?)?),
+            _ => None,
+        };
+        let tower = Gemma3Vision::load(vc.clone(), side.as_ref().unwrap_or(&files), h)?;
+        let img = Gemma3Image { patches: patches.clone() };
+        let times: Vec<String> = (0..2)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                tower.encode(&img);
+                format!("{:.3}s", t.elapsed().as_secs_f64())
+            })
+            .collect();
+        println!(
+            "tower: {} passes of {} patches: {}",
+            times.len(),
+            vc.patches_per_side().pow(2),
+            times.join(", ")
+        );
+    }
     let soft = f32s(&st, "soft")?;
     let (d, top) = max_diff(&feats[0].emb, &soft);
     println!("soft tokens: {} of {}, max diff {d:.3e} (values up to {top:.3})", feats[0].n, h);

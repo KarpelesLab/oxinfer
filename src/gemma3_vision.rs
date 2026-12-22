@@ -300,6 +300,8 @@ pub struct Gemma3Vision<'a> {
     /// The projection `[text hidden, hidden]` (the stored matrix transposed), float32.
     proj: Lin<'a>,
     text_hidden: usize,
+    /// The MLP's width as its matrices are held (padded for an accelerator).
+    inter_p: usize,
 }
 
 /// A preprocessed image: `[patches, 3 * p * p]` normalized values (channel, row, column), the
@@ -319,6 +321,46 @@ fn layer_norm_rows(x: &[f32], n: usize, wb: &(Vec<f32>, Vec<f32>), eps: f32, y: 
             *o = (v - mean) * inv * w + b;
         }
     });
+}
+
+/// The matrix `full` (`[n_out, n_in]`) zero-padded to `[po, pi]`, in its own memory: bf16 as
+/// stored, a float16 one (an `mmproj` file's) in float16, anything else in float32.
+fn padded<'a>(files: &ModelFiles, full: &str, n_out: usize, n_in: usize, po: usize, pi: usize) -> Result<Lin<'a>> {
+    use crate::ggml::{GgmlType, GgufMatrix};
+    let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
+    if info.shape != [n_out, n_in] {
+        bail!("tensor {full} has shape {:?}, expected [{n_out}, {n_in}]", info.shape);
+    }
+    let dtype = info.dtype.clone();
+    let vals = files.f32(full)?;
+    let rows = || {
+        vals.chunks(n_in)
+            .flat_map(|r| r.iter().copied().chain(std::iter::repeat_n(0.0, pi - n_in)))
+    };
+    let fill = po * pi;
+    Ok(match dtype.as_str() {
+        "BF16" => {
+            let mut w = crate::quant::PageVec::<u16>::zeroed(fill);
+            for (o, v) in w.iter_mut().zip(rows()) {
+                *o = half::bf16::from_f32(v).to_bits();
+            }
+            Lin::bf16_owned(w)
+        }
+        "F16" => {
+            let mut w = crate::quant::PageVec::<u8>::zeroed(fill * 2);
+            for (o, v) in w.as_chunks_mut::<2>().0.iter_mut().zip(rows()) {
+                *o = half::f16::from_f32(v).to_le_bytes();
+            }
+            Lin::gguf(GgufMatrix::new(GgmlType::F16, w.into(), po, pi)?)
+        }
+        _ => {
+            let mut w = crate::quant::PageVec::<u8>::zeroed(fill * 4);
+            for (o, v) in w.as_chunks_mut::<4>().0.iter_mut().zip(rows()) {
+                *o = v.to_le_bytes();
+            }
+            Lin::gguf(GgufMatrix::new(GgmlType::F32, w.into(), po, pi)?)
+        }
+    })
 }
 
 /// The tower's prefix in `files` (`model.vision_tower.vision_model.` or
@@ -351,11 +393,39 @@ impl<'a> Gemma3Vision<'a> {
                 b: getf(&format!("{tp}{name}.bias"), n_out)?,
             })
         };
+        // With an accelerator, the MLP's width (4304: not a whole number of its tiles) is
+        // zero-padded so that its matmuls run there (copies of those matrices, 0.5 GB for the
+        // release's tower). The padded outputs are GELU(0) = 0 and meet zero weights.
+        let inter_p = match crate::gpu::active() {
+            Some(_) => inter.next_multiple_of(64),
+            None => inter,
+        };
+        let mlp_affine = |name: &str, n_out: usize, n_in: usize| -> Result<Affine<'a>> {
+            let (po, pi) = (
+                if n_out == inter { inter_p } else { n_out },
+                if n_in == inter { inter_p } else { n_in },
+            );
+            if (po, pi) == (n_out, n_in) {
+                return affine(name, n_out, n_in);
+            }
+            let mut b = getf(&format!("{tp}{name}.bias"), n_out)?;
+            b.resize(po, 0.0);
+            Ok(Affine {
+                w: padded(files, &format!("{tp}{name}.weight"), n_out, n_in, po, pi)?,
+                b,
+            })
+        };
         let norm = |name: &str| -> Result<(Vec<f32>, Vec<f32>)> {
             Ok((getf(&format!("{tp}{name}.weight"), h)?, getf(&format!("{tp}{name}.bias"), h)?))
         };
         let d = 3 * cfg.patch_size * cfg.patch_size;
         let n = cfg.patches_per_side() * cfg.patches_per_side();
+        // (The first mmproj files, of llama.cpp's `gemma3_convert_encoder_to_gguf.py`, name the
+        // MLP's matrices the other way round, as its llava converters did: `ffn_down` the first,
+        // `[intermediate, hidden]`.)
+        let fc1 = format!("{tp}encoder.layers.0.mlp.fc1.weight");
+        let swapped = files.info(&fc1).is_some_and(|i| i.shape == [h, inter] && h != inter);
+        let mlp = if swapped { ("fc2", "fc1") } else { ("fc1", "fc2") };
         let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let p = format!("encoder.layers.{l}.");
@@ -366,8 +436,8 @@ impl<'a> Gemma3Vision<'a> {
                 k: affine(&format!("{p}self_attn.k_proj"), h, h)?,
                 v: affine(&format!("{p}self_attn.v_proj"), h, h)?,
                 o: affine(&format!("{p}self_attn.out_proj"), h, h)?,
-                fc1: affine(&format!("{p}mlp.fc1"), inter, h)?,
-                fc2: affine(&format!("{p}mlp.fc2"), h, inter)?,
+                fc1: mlp_affine(&format!("{p}mlp.{}", mlp.0), inter, h)?,
+                fc2: mlp_affine(&format!("{p}mlp.{}", mlp.1), h, inter)?,
             });
         }
         // The soft-token norm: Gemma's `1 + weight` (an mmproj file stores the sum).
@@ -408,6 +478,7 @@ impl<'a> Gemma3Vision<'a> {
             norm: norm_w,
             proj,
             text_hidden,
+            inter_p,
             cfg,
         })
     }
@@ -461,7 +532,7 @@ impl<'a> Gemma3Vision<'a> {
             add_inplace(row, &self.position[i * h..(i + 1) * h]);
         });
 
-        let inter = c.intermediate_size;
+        let inter = self.inter_p;
         let mut hn = vec![0f32; n * h];
         let mut y = vec![0f32; n * h];
         let (mut q, mut k, mut v) = (vec![0f32; n * h], vec![0f32; n * h], vec![0f32; n * h]);

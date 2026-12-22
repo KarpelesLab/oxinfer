@@ -443,6 +443,13 @@ pub fn write_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Opti
 /// `tensor_force_quant`), the rest BF16 as stored, the soft-token norm with its `1 +` added,
 /// the `clip.vision.*` keys (the pooling factor only when it is not 4).
 pub fn write_mmproj(dir: &Path, path: &Path) -> Result<()> {
+    write_mmproj_with(dir, path, false)
+}
+
+/// [`write_mmproj`]; `legacy`: the MLP's matrices named as llama.cpp's first converter of
+/// these files (`gemma3_convert_encoder_to_gguf.py`, ggml-org's files) names them, `ffn_down`
+/// the first and `ffn_up` the second.
+pub fn write_mmproj_with(dir: &Path, path: &Path, legacy: bool) -> Result<()> {
     use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
     use crate::ggml::GgmlType;
     let c: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
@@ -478,6 +485,8 @@ pub fn write_mmproj(dir: &Path, path: &Path) -> Result<()> {
                     let gg = match m {
                         "layer_norm1" => "ln1",
                         "layer_norm2" => "ln2",
+                        "mlp.fc1" if legacy => "ffn_down",
+                        "mlp.fc2" if legacy => "ffn_up",
                         "mlp.fc1" => "ffn_up",
                         "mlp.fc2" => "ffn_down",
                         "self_attn.q_proj" => "attn_q",
@@ -677,6 +686,12 @@ mod tests {
         let (gguf, mmproj) = (gdir.join("tiny-BF16.gguf"), gdir.join("mmproj-tiny.gguf"));
         write_gguf(&google, &gguf, &|_, _| None).unwrap();
         write_mmproj(&google, &mmproj).unwrap();
+        // (The first files' names of the MLP's matrices, in a folder of its own.)
+        let ldir = base.join("legacy");
+        std::fs::create_dir_all(&ldir).unwrap();
+        let (lgguf, legacy) = (ldir.join("tiny-BF16.gguf"), ldir.join("mmproj-legacy.gguf"));
+        std::fs::copy(&gguf, &lgguf).unwrap();
+        write_mmproj_with(&google, &legacy, true).unwrap();
         // (Positions: `<start_of_image>`, the first and last soft tokens, `<end_of_image>`, the
         // blank line after it, the last token; vocabulary ids 0, 105, 300, 1310, 1499.)
         let want: [(usize, [f32; 5]); 6] = [
@@ -690,7 +705,7 @@ mod tests {
         let causal_7 = [-0.280363, -0.310792, 0.098258, 0.904096, -0.332944];
         let soft_head = [-0.215226, -1.099763, 1.08466, -0.390108];
         let soft_tail = [0.17061, 0.845665, -0.890927, 0.197569];
-        for (model, tower) in [(&google, &google), (&hf, &hf), (&gguf, &mmproj)] {
+        for (model, tower) in [(&google, &google), (&hf, &hf), (&gguf, &mmproj), (&lgguf, &legacy)] {
             let (soft, logits) = image_logits(model, tower, &|_| {});
             let close = |a: &[f32], b: &[f32], tol: f32| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol);
             assert!(

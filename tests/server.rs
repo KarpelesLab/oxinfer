@@ -1756,6 +1756,71 @@ fn client_image_shapes() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Gemma 3 with images on both APIs: a tiny random `Gemma3ForConditionalGeneration` served as its
+/// safetensors checkpoint and as llama.cpp's GGUF file with the tower's `mmproj` beside it.
+/// OpenAI's `image_url` and Anthropic's `image` block give the same prompt (its image's 16 soft
+/// tokens and the markers around them) and reply, the GGUF model the checkpoint's; `/v1/models`
+/// says both take images.
+#[test]
+fn gemma3_images_on_both_endpoints() {
+    use oxinfer::gemma3_tiny as tiny;
+    let dir = oxinfer::testdir::path("server-gemma3-vision");
+    let (st_dir, gdir) = (dir.join("st"), dir.join("gguf"));
+    tiny::write_mm(&st_dir, &tiny::config_mm(json!({})), tiny::Layout::Google).unwrap();
+    std::fs::create_dir_all(&gdir).unwrap();
+    let gguf = gdir.join("tiny-BF16.gguf");
+    tiny::write_gguf(&st_dir, &gguf, &|_, _| None).unwrap();
+    tiny::write_mmproj(&st_dir, &gdir.join("mmproj-tiny.gguf")).unwrap();
+    let s = serve(&format!(
+        "model=st={},device=cpu; model=gg={},device=cpu",
+        st_dir.display(),
+        gguf.display()
+    ));
+    let b64 = b64_encode(&bmp(24, 16, 40));
+    let url = format!("data:image/bmp;base64,{b64}");
+    let chat = |model: &str, content: Value| {
+        let req = json!({"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": 6});
+        let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+        assert_eq!(st, 200, "{model}: {body}");
+        json_of(&body)
+    };
+    let text = chat("st", json!("What is this?"));
+    let seen = chat(
+        "st",
+        json!([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What is this?"}]),
+    );
+    let (a, b) = (
+        text["usage"]["prompt_tokens"].as_u64().unwrap(),
+        seen["usage"]["prompt_tokens"].as_u64().unwrap(),
+    );
+    // (`<start_of_image>`, the soft tokens, `<end_of_image>`, and the blank lines around them.)
+    assert!(
+        b >= a + tiny::IMAGE_TOKENS as u64 + 2,
+        "the picture is in the prompt: {seen} {text}"
+    );
+    let other = chat(
+        "gg",
+        json!([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What is this?"}]),
+    );
+    assert_eq!(other["choices"][0]["message"], seen["choices"][0]["message"], "GGUF + mmproj");
+    assert_eq!(other["usage"]["prompt_tokens"], seen["usage"]["prompt_tokens"]);
+    let req = json!({"model": "st", "max_tokens": 6, "temperature": 0, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": b64}},
+        {"type": "text", "text": "What is this?"}]}]});
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let v = json_of(&body);
+    assert_eq!(v["content"][0]["text"], seen["choices"][0]["message"]["content"], "{v}");
+    // (Loaded models list what they take.)
+    let (st, body) = request(s.addr(), "GET", "/v1/models", "");
+    assert_eq!(st, 200, "{body}");
+    for m in json_of(&body)["data"].as_array().unwrap() {
+        assert_eq!(m["modalities"]["input"], json!(["text", "image"]), "{m}");
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A model without image input says so by name: a tiny text-only Qwen3 answers a request with
 /// an image 400 `image_input_unsupported`, on both APIs, and a streamed request too once the
 /// model has been loaded (before that the stream has started: the error is its event).
