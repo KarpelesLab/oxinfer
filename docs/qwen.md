@@ -49,7 +49,15 @@ server's concurrent requests) and greedy chains on CUDA and Metal (the routing a
 without the shared expert; [platforms](platforms.md)); the chat format is Qwen3's
 (thinking with `--think` or `chat_template_kwargs.enable_thinking`, tool calls), the prompt cache
 and session snapshots as for dense Qwen3. No MTP layer or DSpark draft is published for it;
-prompt lookup works.
+prompt lookup works. The releases' chat templates differ: Instruct-2507 has no think block
+(Qwen3's format without it); Thinking-2507 always reasons, so its generation prompt opens the
+block whatever the request asks (also with unsloth's GGUF files, whose template leaves the
+`<think>` out); Qwen3-Coder takes Qwen3.5's XML calls with its own XML tool descriptions and no
+think block (`tools/chat_template_diff.py`: Coder and Instruct-2507 26 of 26 cases as the
+templates render them). On the real Q4_K_M files through a test server, Coder and Thinking-2507
+each called the tool and answered from its result, Thinking-2507's reasoning in
+`reasoning_content`; Instruct-2507's safetensors (bf16, 61 GB, RTX PRO 6000: 140 tok/s, 167
+with `--quant q4`; decode KL 5.8e-4 against the exact f32 pass, rows bit for bit) likewise.
 
 Checked:
 
@@ -80,8 +88,7 @@ Speed ([performance](performance.md#qwen3-30b-a3b-on-the-m3-ultra-december-22)):
 pp512 2570, tg128 152 tok/s (llama.cpp 5780: 1523, 72); RTX PRO 6000 pp512 14650, tg128 308,
 8 rows 1003 tok/s in all; RTX 5080 (16 GB) UD-IQ2_XXS tg128 264, 8 rows 741; Q4_K_M does not
 fit 16 GB and decodes on the host (18.5 tok/s); Threadripper 9970X CPU tg128 25. Not run:
-Qwen3-235B-A22B and the Coder / 2507 files (the same architecture and tensor names), the
-safetensors releases on real weights (only the tiny checkpoints).
+Qwen3-235B-A22B (the same architecture and tensor names, 94 layers).
 
 ## Qwen3.5-4B and Qwen3.5-4B-Base
 
