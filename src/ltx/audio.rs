@@ -104,6 +104,20 @@ impl Res {
         })
     }
 
+    /// The block's layers against each other and `cin` input channels (their sizes come from
+    /// the weights); its output channels.
+    pub(super) fn check(&self, p: &str, cin: usize) -> Result<usize> {
+        let (mid, out) = (self.c1.cout, self.c2.cout);
+        let skip = match &self.nin {
+            Some(n) => n.conv.cin == cin && n.cout == out,
+            None => cin == out,
+        };
+        if self.c1.conv.cin != cin || mid == 0 || self.c2.conv.cin != mid || out == 0 || !skip {
+            bail!("{p}: a block whose layers do not chain from {cin} channels");
+        }
+        Ok(out)
+    }
+
     pub(super) fn forward(&self, x: &[f32], t: usize, m: usize) -> Vec<f32> {
         let cin = x.len() / (t * m);
         let h = self.c1.forward(&pixel_norm_silu(x, cin), t, m);
@@ -185,14 +199,40 @@ impl AudioDecoder {
         if !(1..=1 << 12).contains(&mel_bins) {
             bail!("LTX audio VAE: {mel_bins} mel bins");
         }
+        let mid = [
+            Res::load(f, &format!("{p}.mid.block_1"))?,
+            Res::load(f, &format!("{p}.mid.block_2"))?,
+        ];
+        let conv_out = Conv2::load(f, &format!("{p}.conv_out.conv"))?;
+        // The layers against each other along the pass, to the two spectrogram channels the
+        // vocoder takes.
+        let mut c = conv_in.cout;
+        for (i, r) in mid.iter().enumerate() {
+            c = r.check(&format!("{p}.mid.block_{}", i + 1), c)?;
+        }
+        for (k, l) in levels.iter().enumerate() {
+            for (i, b) in l.blocks.iter().enumerate() {
+                c = b.check(&format!("{p}.up.{}.block.{i}", n_levels - 1 - k), c)?;
+            }
+            if let Some(u) = &l.up {
+                if u.conv.cin != c || u.cout == 0 {
+                    bail!("{p}.up.{}.upsample: {} channels in, expected {c}", n_levels - 1 - k, u.conv.cin);
+                }
+                c = u.cout;
+            }
+        }
+        if conv_out.conv.cin != c || conv_out.cout != 2 {
+            bail!(
+                "{p}.conv_out: {} channels to {}, expected {c} to 2",
+                conv_out.conv.cin,
+                conv_out.cout
+            );
+        }
         Ok(Self {
             conv_in,
-            mid: [
-                Res::load(f, &format!("{p}.mid.block_1"))?,
-                Res::load(f, &format!("{p}.mid.block_2"))?,
-            ],
+            mid,
             levels,
-            conv_out: Conv2::load(f, &format!("{p}.conv_out.conv"))?,
+            conv_out,
             mean,
             std,
             z_channels: z,

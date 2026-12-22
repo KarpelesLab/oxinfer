@@ -410,6 +410,25 @@ impl Codec {
         if encoder.last().and_then(|l| width(l, true)) != Some(cfg.latent_dim) || width(&decoder[0], false) != Some(cfg.latent_dim) {
             bail!("haru codec: latents of {} where the weights' are not", cfg.latent_dim);
         }
+        // Each layer's input the channels of the one before (their sizes come from the
+        // weights), mono audio at both ends.
+        for (what, layers, cin) in [("encoder", &encoder, 1), ("decoder", &decoder, cfg.latent_dim)] {
+            let mut c = cin;
+            for (i, l) in layers.iter().enumerate() {
+                let (i_c, o_c) = match l {
+                    Layer::Conv(k) => (k.c_in, k.c_out),
+                    Layer::Up(k) => (k.c_in, k.c_out),
+                    Layer::Block(b) => (b.c, b.c),
+                };
+                if i_c != c || o_c == 0 {
+                    bail!("haru codec: {what} layer {i} takes {i_c} channels, the one before gives {c}");
+                }
+                c = o_c;
+            }
+            if what == "decoder" && c != 1 {
+                bail!("haru codec: the decoder gives {c} channels, not mono audio");
+            }
+        }
         let weight_bytes = f
             .names()
             .filter(|n| n.starts_with("codec."))
