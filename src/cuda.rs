@@ -632,7 +632,12 @@ const HOST_ROWS_MAX: usize = 1 << 16;
 /// Spark), which leaves out the page cache the kernel gives back on demand: the files a model was
 /// just read from would count against it. There the figure is what the system can give without
 /// swapping, less the reserve every load leaves it ([`crate::platform::memory_headroom`]).
+/// Nothing while [`set_plan_room`] stands for a full card (the figure a plan without room
+/// waits to see grow: `gpu::decode`).
 pub(crate) fn usable_free(free: usize, total: usize) -> usize {
+    if plan_room_denied() {
+        return 0;
+    }
     if !INTEGRATED.load(Ordering::Relaxed) {
         return free;
     }

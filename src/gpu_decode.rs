@@ -1366,8 +1366,9 @@ impl Clone for Slot {
 pub struct PlanCache(
     std::sync::Mutex<Vec<(u64, SharedPlan)>>,
     std::sync::Mutex<Vec<(u64, std::sync::Arc<std::sync::Mutex<()>>)>>,
-    /// The keys whose plan found no room on the device ([`PlanCache::get`]), and when.
-    std::sync::Mutex<Vec<(u64, std::time::Instant)>>,
+    /// The keys whose plan found no room on the device ([`PlanCache::get`]), when and with
+    /// how much memory free.
+    std::sync::Mutex<Vec<(u64, Miss)>>,
     /// Whether the model decodes on the host for that just now ([`PlanCache::room`]).
     std::sync::Arc<PlanRoom>,
 );
@@ -1485,6 +1486,51 @@ pub(crate) fn hold_uploads(free_mb: usize) {
     UPLOADS_HELD.store(until.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// MB by which the device's free memory must grow before a plan, or a weight, that found no
+/// room there is tried again ([`PlanCache::RETRY`] after it at the soonest; a backend that does
+/// not tell its free memory, a unified-memory GPU's, tries again then). A model larger than
+/// the card built its plan every 2 s and before every prompt pass, each time sending
+/// gigabytes of weights to the device to free them again (Qwen3-30B-A3B on a 16 GB card:
+/// 13 GB, 0.8 s).
+pub const ROOM_GROWTH_MB: usize = 512;
+
+/// The device's free memory now, MB; None where the backend does not say.
+fn free_mb_now() -> Option<usize> {
+    crate::gpu::active()?.device_memory().map(|(f, _)| (f >> 20) as usize)
+}
+
+/// A build that found no room on the device: when, and the device's free MB right after.
+#[derive(Clone, Copy, Debug)]
+struct Miss {
+    at: std::time::Instant,
+    free: Option<usize>,
+}
+
+impl Miss {
+    fn now() -> Self {
+        Miss {
+            at: std::time::Instant::now(),
+            free: free_mb_now(),
+        }
+    }
+
+    /// Whether the build is due again: [`PlanCache::RETRY`] since, and [`ROOM_GROWTH_MB`] more
+    /// free on the device (where it says). A look that found too little waits
+    /// [`PlanCache::RETRY`] again before the next (the device is asked that often at most).
+    fn due(&mut self) -> bool {
+        if self.at.elapsed() < PlanCache::RETRY {
+            return false;
+        }
+        match (self.free, free_mb_now()) {
+            (Some(f0), Some(f)) if f < f0.saturating_add(ROOM_GROWTH_MB) => {
+                self.at = std::time::Instant::now();
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Weights are sent to the device again at once ([`hold_uploads`] undone): a caller that
 /// asks for less of the device after a build found no room (`crate::qwen`'s hybrid plans).
 pub(crate) fn release_uploads() {
@@ -1492,10 +1538,23 @@ pub(crate) fn release_uploads() {
 }
 
 /// Whether weights are not sent to the device just now ([`hold_uploads`]); told as an
-/// allocation that failed, which it stands for.
+/// allocation that failed, which it stands for. Past the hold, they are held again while
+/// the device has no more memory free than when the weight found none ([`ROOM_GROWTH_MB`]):
+/// a model larger than the card tried a weight every [`PlanCache::RETRY`], each prepared on
+/// the host and refused again.
 pub(crate) fn upload_held() -> bool {
-    let until = UPLOADS_HELD.load(std::sync::atomic::Ordering::Relaxed);
-    let held = until != 0 && (epoch().elapsed().as_millis() as u64) < until;
+    use std::sync::atomic::Ordering::Relaxed;
+    let until = UPLOADS_HELD.load(Relaxed);
+    if until == 0 {
+        return false;
+    }
+    let now = epoch().elapsed().as_millis() as u64;
+    let mut held = now < until;
+    if !held && free_mb_now().is_some_and(|f| f < UPLOADS_HELD_FREE.load(Relaxed).saturating_add(ROOM_GROWTH_MB)) {
+        let again = (now + PlanCache::RETRY.as_millis() as u64).max(1);
+        // (Unless room was made meanwhile: `make_room` cleared the hold.)
+        held = UPLOADS_HELD.compare_exchange(until, again, Relaxed, Relaxed).is_ok();
+    }
     if held {
         alloc_failed(UPLOADS_HELD_FREE.load(std::sync::atomic::Ordering::Relaxed));
     }
@@ -1612,8 +1671,7 @@ fn told_no_room(free: usize) {
     crate::batch::on_host(&format!("no room for the decode plan ({free} MB free)"));
     if NO_ROOM.swap(free, Relaxed) == usize::MAX {
         eprintln!(
-            "[device: no room for the decode plan ({free} MB free): decoding on the host until there is (tried again every {} s)]",
-            PlanCache::RETRY.as_secs()
+            "[device: no room for the decode plan ({free} MB free): decoding on the host until there is (tried again once {ROOM_GROWTH_MB} MB more are free)]"
         );
     }
 }
@@ -1752,8 +1810,8 @@ fn trace_room() -> bool {
 pub struct RoomCell<T> {
     cell: std::sync::OnceLock<Option<T>>,
     lock: std::sync::Mutex<()>,
-    /// When the last build found no room.
-    miss: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When the last build found no room, and with how much free.
+    miss: std::sync::Mutex<Option<Miss>>,
     room: std::sync::Arc<PlanRoom>,
 }
 
@@ -1776,14 +1834,9 @@ impl<T> RoomCell<T> {
     }
 
     /// Whether [`Self::get`] would build now: nothing is kept, and the last build without
-    /// room, if any, is [`PlanCache::RETRY`] ago.
+    /// room, if any, is [`PlanCache::RETRY`] ago with [`ROOM_GROWTH_MB`] more free since.
     pub fn due(&self) -> bool {
-        self.cell.get().is_none()
-            && self
-                .miss
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_none_or(|t| t.elapsed() >= PlanCache::RETRY)
+        self.cell.get().is_none() && self.miss.lock().unwrap_or_else(|p| p.into_inner()).as_mut().is_none_or(Miss::due)
     }
 
     /// Whether the model runs on the host for want of room just now ([`PlanRoom`]).
@@ -1813,8 +1866,8 @@ impl<T> RoomCell<T> {
             if self.cell.get().is_some() {
                 return Some(());
             }
-            let m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
-            let missed = m.is_some_and(|t| t.elapsed() < PlanCache::RETRY);
+            let mut m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
+            let missed = m.as_mut().is_some_and(|t| !t.due());
             if missed && let Some(free) = self.room.no_room() {
                 crate::batch::on_host(&format!("no room for what the model builds on the device ({free} MB free)"));
             }
@@ -1824,7 +1877,7 @@ impl<T> RoomCell<T> {
             let mut m = self.miss.lock().unwrap_or_else(|p| p.into_inner());
             match b {
                 Built::NoRoom(free) => {
-                    *m = Some(std::time::Instant::now());
+                    *m = Some(Miss::now());
                     self.room.set(Some(free));
                 }
                 b => {
@@ -1855,7 +1908,8 @@ impl PlanCache {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(k, _)| *k == key)
     }
 
-    /// How long a plan that found no room on the device stays None before it is built again.
+    /// How long a plan that found no room on the device stays None before it is built again
+    /// (at the soonest: once the device also has [`ROOM_GROWTH_MB`] more free).
     pub const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// Whether the model's steps run on the host for want of room on the device just now
@@ -1872,9 +1926,10 @@ impl PlanCache {
             let v = self.0.lock().unwrap_or_else(|p| p.into_inner());
             let p = v.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())?;
             if p.is_none() {
-                // (No room when it was built: again once that is a while ago.)
-                let m = self.2.lock().unwrap_or_else(|p| p.into_inner());
-                if m.iter().any(|(k, t)| *k == key && t.elapsed() >= Self::RETRY) {
+                // (No room when it was built: again once that is a while ago and the device
+                // has more room.)
+                let mut m = self.2.lock().unwrap_or_else(|p| p.into_inner());
+                if m.iter_mut().any(|(k, t)| *k == key && t.due()) {
                     return None;
                 }
             }
@@ -1914,7 +1969,7 @@ impl PlanCache {
                 let mut m = self.2.lock().unwrap_or_else(|p| p.into_inner());
                 m.retain(|(k, _)| *k != key);
                 if miss.is_some() {
-                    m.push((key, std::time::Instant::now()));
+                    m.push((key, Miss::now()));
                 }
                 // (The model's state: what the plan asked for last found.)
                 match (miss, &p) {
@@ -2025,3 +2080,4 @@ pub fn report(pos: usize, cpu: &[f32], gpu: &[f32]) {
         argmax(gpu)
     );
 }
+
