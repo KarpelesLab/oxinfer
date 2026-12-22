@@ -2418,6 +2418,18 @@ oxinfer's and changes nothing; `VK_LOADER_DRIVERS_DISABLE='*freedreno*'` removes
   arrived); none in 48 runs since. `inkling::cuda::tests::small_ops_match_cpu`, reported flaky
   on x86-64 (about 1 run in 16), uploads its inputs the same way; it did not fail in any run
   here, before or after.
+- *Streamed weights read in place* (December 2026). The GB10 also reports
+  `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES`: its kernels read the
+  host's pageable memory where it lies. A model streamed from storage (`--stream`) therefore
+  decodes on the GPU here (`cuda::stream_units`): the layers outside the resident set are read
+  from the mapped file's pages by the decode kernels, each layer entered before its kernels
+  launch and left once they ran, as Metal does; a discrete card declines such plans (each
+  streamed layer would cross the bus every token) and decodes on the host. Matrices must be
+  16-byte aligned (GGUF files are); routed experts in a streamed layer keep the host's steps;
+  `OXINFER_CUDA_STREAM_UNITS=0` turns it off. Qwen3.8-27B Q4_K_M streamed: 6.0 -> 8.3 tok/s with
+  0.44 GB to read per token, level with the host where a gigabyte and more is read
+  ([streaming](streaming.md#gpu-decoding-with-streamed-weights-mixed-gpu--cpu),
+  [numbers](performance.md#streamed-units-on-a-dgx-spark-december-23)).
 - *Vulkan devices one at a time*, see [Vulkan](#vulkan): the suite hung in 2 of 9 runs before,
   in none of 22 since.
 - Nothing else needed a change: `libcuda.so.1` and `libnvrtc.so` are found by name through

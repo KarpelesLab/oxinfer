@@ -179,8 +179,10 @@ wrapped without copying) a 1138-token prompt on Q4_K_P at 6 GB / 2 GB/s took 13.
 With Metal, streamed Qwen3.5 / 3.8 models (dense, MoE and Qwen3.8-Flash-Next) and Gemma 4 / Gemma 3
 (dense, E2B / E4B with their per-layer embedding projection as a unit, 26B-A4B with its routed
 experts) decode on the GPU too, single tokens and multi-token MTP / DSpark verification alike (`--stream-gpu auto|on|off`, engine and
-C API key `stream_gpu`, `gpu::set_stream_decode`). CUDA's decode plans have no streamed units: a
-model whose decoder layers stream decodes on the host there
+C API key `stream_gpu`, `gpu::set_stream_decode`). With CUDA, dense streamed models decode on
+the GPU where it reads the host's pageable memory in place (a DGX Spark's GB10,
+`cuda::stream_units`; see "CUDA (DGX Spark)" below); on a card with memory of its own a model
+whose decoder layers stream decodes on the host
 ([why](performance.md#streamed-weights-and-cuda-decode-plans-december-23)). On Metal:
 
 - The resident set is chosen as for the CPU (the units a round uses most first: the MTP layer,
@@ -227,6 +229,43 @@ a second after its last use), so the evictor checks that a drop worked and tries
 units the GPU reads, since the GPU maps them itself (touching cost the reader ~60 ms per GB: 0.69
 to 0.89 tok/s on Q2_K_P at 8 GB / 3 GB/s). Because of the release lag, the page cache briefly holds
 up to ~0.25 s of reads (750 MB at 3 GB/s) beyond the budget.
+
+**CUDA (DGX Spark).** On a unified-memory device whose GPU walks the host's page tables
+(`CU_DEVICE_ATTRIBUTE_INTEGRATED` and `PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES`: the GB10),
+CUDA's decode plans take a streamed model's layers as Metal's do, with nothing to wrap: the kernels
+read a streamed matrix where the mapping has it (`CudaBackend::host_weight`, no copy), and the
+resident layers keep their device copies as without streaming. A step enters each unit before its
+first kernel launches (waiting for the reader if needed); a resident unit is left once its kernels
+are launched, a streamed one once an event after its last kernel completed, at most two in
+flight, so the evictor can drop its pages while the GPU runs the next units. One-token and
+multi-token (verification) decode plans; no CUDA graphs and no greedy chains for such plans (the
+units are entered between launches); prompts keep their host passes with the device's products.
+A plan holds the streamer weakly (`UnitGate::weak`): a verification plan a session keeps past its
+model must not keep the reader running while the files are unmapped (that crashed the exit of a
+streamed run with prompt lookup). Declined, the steps then being the host's
+(`OXINFER_GPU_PLAN_DEBUG=1` says why): a card with memory of its own (each streamed layer would
+cross the bus every token), `OXINFER_CUDA_STREAM_UNITS=0`, matrices not 16-byte aligned (the
+kernels' loads: GGUF data is 32-byte aligned; a safetensors file whose header leaves its data 8
+bytes off is not), routed experts in a streamed layer (streamed MoE models keep the host's
+steps). The one-token steps are the bits of the same model held in memory
+(`tests/cuda_streamed_units.rs`: the same kernels over the same bytes).
+
+Qwen3.8-27B UD-Q4_K_M (16.6 GB) on a DGX Spark, 48 greedy tokens after a 91-token prompt,
+`--stream --cache-budget-gb B --stream-threads 8 --no-lookup`, `--stream-gpu off` and `on`
+alternated three times (medians; the runs in
+[performance](performance.md#streamed-units-on-a-dgx-spark-december-23)):
+
+| budget | streamed per pass | CPU steps | GPU steps |
+|---|---|---|---|
+| 14 GB | 2.44 GB | 35.71 s, 1.34 tok/s | 35.50 s, 1.35 tok/s |
+| 15 GB | 1.32 GB | 21.08 s, 2.28 tok/s | 20.07 s, 2.39 tok/s |
+| 16 GB | 0.44 GB | 8.00 s, 6.0 tok/s | 5.76 s, 8.3 tok/s |
+
+The reader brings 3.2-3.3 GB/s there, so with a gigabyte and more to read per token both wait
+for it (the GPU's steps 95% stalled); with little to read the GPU's compute shows. At 16 GB the
+GPU's runs also read less: a streamed unit is left only once the GPU ran it, by when the reader
+has often taken it up again for the next pass, and the evictor then leaves it cached (7.6-9.5 GB
+read over the 48 tokens against 20.3-20.8 GB).
 
 Which device runs a step: dense models decode on the GPU. A MoE step waits for its routing once per
 layer (40 round trips per token on Qwen3.5-35B-A3B, ~1 ms each with the GPU work they wait for),

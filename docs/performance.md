@@ -1115,10 +1115,55 @@ units, hence the test's expectation (half caches until the first prompt asks for
 after). It applies to every streamed model whose decoder layers stream; routed experts read on
 demand are another path (`Backend::upload_moe_transient`) and do not stop a plan.
 
-Not built: CUDA streamed units. On a card of its own (PCIe) each streamed layer would go up
-every token, behind the storage reads that bound a streamed model already; on a DGX Spark
-(unified memory) the device could read the pages where they lie, as Metal does, and that is
-where they would pay.
+On a card of its own (PCIe) each streamed layer would go up every token, behind the storage
+reads that bound a streamed model already: there the decline stays. On a DGX Spark (unified
+memory) the device reads the pages where they lie, as Metal does: streamed units are built there
+since (below; the message on other cards is now `streamed weights: no streamed units on a card
+with memory of its own`).
+
+### Streamed units on a DGX Spark (December 23)
+
+`cuda::stream_units`: on a device that reports `CU_DEVICE_ATTRIBUTE_INTEGRATED` and
+`PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES` (the GB10), a streamed matrix's kernels read it in
+the mapped file (`CudaBackend::host_weight`: the device-copy descriptor over the host's
+addresses), each unit is entered before its first kernel launches and a streamed unit left once
+an event after its last kernel completed (`UnitRun`, two in flight at most), as Metal's streamed
+units do ([streaming](streaming.md#gpu-decoding-with-streamed-weights-mixed-gpu--cpu)). Such plans
+take no CUDA graphs and no greedy chains (the units are entered between launches); prompt plans
+and fast multi-token plans still decline. Discrete cards are unchanged (the RTX 5080 declines
+all the streamed tiny models of `tests/cuda_streamed_units.rs`).
+
+Exactness: the tiny Qwen3 as Q8_0, Q4_K and BF16 GGUF files, streamed with no resident layer and
+with half of them resident: every one-token step (24 prompt tokens one at a time, then 8 greedy)
+is the logits of the same file held in memory, bit for bit (the same kernels over the same
+bytes). Qwen3.8-27B below: the 48-token greedy replies of the 30 runs (host and device steps,
+every budget, the file held whole) are one text.
+
+Qwen3.8-27B UD-Q4_K_M (16.6 GB, 15.48 GB of it streamable), DGX Spark (its live server idle),
+48 greedy tokens after a 91-token prompt; `oxinfer --model
+Qwen3.8-27B-UD-Q4_K_M.gguf --prompt ... --temp 0 --max-tokens 48 --no-draft --prompt-cache none
+--no-lookup --stream --cache-budget-gb B --stream-threads 8 --stream-gpu off|on`, the two
+alternated three times (decode seconds; reads over the 48 tokens):
+
+| budget | streamed per pass | `--stream-gpu off` (host steps) | `--stream-gpu on` (streamed units) |
+|---|---|---|---|
+| 14 GB | 2.44 GB | 35.71 / 35.71 / 35.94 s (1.34 tok/s), 117.2 GB read | 35.55 / 35.50 / 35.49 s (1.35 tok/s), 117.2 GB read |
+| 15 GB | 1.32 GB | 21.08 / 21.26 / 21.03 s (2.28 tok/s), 63.4 GB read | 19.96 / 20.13 / 20.07 s (2.39 tok/s), 63.4 GB read |
+| 16 GB | 0.44 GB | 7.99 / 8.00 / 8.06 s (6.0 tok/s), 20.3-20.8 GB read | 5.66 / 6.00 / 5.76 s (8.3 tok/s), 7.6-9.5 GB read |
+
+With 8 reader threads (`pread`) the storage gives 3.2-3.3 GB/s; with 2 (the default off Apple)
+1.2 GB/s, and 0.5 tok/s either way at 14 GB. Where a gigabyte and more streams per token both wait
+for the reader (stalled 64% of the time on the host, 95% on the device at 15 GB): the device's
+steps gain 1% and 5%. At 16 GB the device's compute shows (the host's steps waited for the
+reader 12% of the time in a 32-token run), and its runs read less: a streamed unit is left once the device ran it, by when the reader
+has often taken it up again for the next pass, so the evictor leaves it cached. The same file
+held whole (the budget's resident set covering it, nothing streamed: 16 GB with `--prefetch-mb
+256`) decodes at 14.9 tok/s on the device and 7.2 on the host.
+
+A plan holds the streamer weakly (`UnitGate::weak`, `stream::WeakHook`): a verification plan a
+session keeps for its rewind (`GpuRec`) outlived the model at the exit of a run with prompt
+lookup, and its streamer's reader then read the files while they were unmapped (a segfault in
+`Inner::load_spans`). Once the streamer is gone a plan's steps run without entering units.
 
 ## Models larger than the card (December 22)
 
