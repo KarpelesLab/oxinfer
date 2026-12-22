@@ -1122,6 +1122,42 @@ impl From<anyhow::Error> for ApiError {
 
 pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
+/// The writes an [`Api`] does on threads of its own after a response (a conversation's
+/// prompt-cache snapshot, [`Api::flush_prompt_cache_later`]) and has not finished: a server
+/// that stops waits for them ([`http::Running::stop`]), so that a server started after it on
+/// the same prompt cache finds what its last requests left there.
+#[derive(Default)]
+pub(crate) struct Writes {
+    running: std::sync::Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+/// One of the [`Writes`], until dropped.
+pub(crate) struct Writing(Arc<Writes>);
+
+impl Writes {
+    fn begin(self: &Arc<Self>) -> Writing {
+        *self.running.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        Writing(self.clone())
+    }
+
+    /// Blocks until none is running.
+    pub(crate) fn wait(&self) {
+        let n = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        drop(self.done.wait_while(n, |n| *n > 0).unwrap_or_else(|p| p.into_inner()));
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut n = self.0.running.lock().unwrap_or_else(|p| p.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
 /// The request handler: the whitelist, the loaded models and the endpoints.
 pub struct Api {
     opts: ServerOptions,
@@ -1145,6 +1181,8 @@ pub struct Api {
     /// Background writes share this lock. A clear takes it exclusively so it cannot
     /// miss a session that is busy publishing a snapshot after its response.
     cache_maintenance: std::sync::RwLock<()>,
+    /// The background writes not finished yet, which [`http::Running::stop`] waits for.
+    writes: Arc<Writes>,
     /// The profiles' logs and adapters ([`ServerOptions::learn_dir`]).
     learn: learn::Learn,
     /// The FHE endpoints' state, when [`ServerOptions::fhe`].
@@ -1232,6 +1270,7 @@ impl Api {
             activity: Arc::new(activity::Activity::new()),
             snap_index: Default::default(),
             cache_maintenance: Default::default(),
+            writes: Default::default(),
             loopback,
         });
         // A request that finds no memory on the device for its plan, the weights it reads or
@@ -1355,11 +1394,19 @@ impl Api {
     pub(crate) fn flush_prompt_cache_later(self: &Arc<Self>, id: &str) {
         let api = self.clone();
         let id = id.to_string();
+        // (Counted before the response goes out: a server stopped after it waits for the file.)
+        let writing = self.writes.begin();
         let _ = std::thread::Builder::new().name("oxinfer-prompt-cache".into()).spawn(move || {
+            let _writing = writing;
             let _maintenance = api.cache_maintenance.read().unwrap_or_else(|p| p.into_inner());
             api.models.flush_prompt_cache(&id);
             api.models.trim_sessions();
         });
+    }
+
+    /// The background writes of this API ([`Api::flush_prompt_cache_later`]).
+    pub(crate) fn writes(&self) -> &Arc<Writes> {
+        &self.writes
     }
 
     /// Unloads every idle model.
@@ -2761,6 +2808,44 @@ mod tests {
         // Once the flush has started the clear must see and remove its file.
         assert_eq!(api.clear_prompt_cache(Some("m")).unwrap().entries, 1);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        drop(api);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A server stopped right after a response waits for the prompt-cache snapshot the
+    /// response left to write: a server started on the same cache after it finds it.
+    #[test]
+    fn stopping_waits_for_the_prompt_cache_writes() {
+        let dir = crate::testdir::path("stop-flush");
+        let cache = dir.join("cache");
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let api = api(&format!(
+            "listen=127.0.0.1:0; log=0; keys_dir=none; model=m={},device=cpu,parallel=1; prompt_cache={}",
+            dir.display(),
+            cache.display()
+        ));
+        let running = http::start(api.clone()).unwrap();
+        {
+            let lease = api.models.acquire_chat("m", None).unwrap();
+            let mut engine = lease.engine(&[], None, None).unwrap();
+            engine.config_mut().max_tokens = 1;
+            engine
+                .complete_cached(&"abc".repeat(40), &mut |_| crate::engine::Flow::Continue)
+                .unwrap();
+        }
+        // The write starts, and waits here until the server is stopping.
+        let held = api.cache_maintenance.write().unwrap();
+        api.flush_prompt_cache_later("m");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(running.stop().is_ok()).unwrap());
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "the server stopped before its prompt-cache write"
+        );
+        drop(held);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap());
+        let files = std::fs::read_dir(&cache).map_or(0, |d| d.count());
+        assert!(files > 0, "no snapshot in the prompt cache");
         drop(api);
         std::fs::remove_dir_all(dir).unwrap();
     }

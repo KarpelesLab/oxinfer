@@ -48,6 +48,8 @@ pub struct Running {
     tls: Arc<Tls>,
     shutdown: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// The API's writes after its responses, waited for once the threads have ended.
+    writes: Arc<super::Writes>,
 }
 
 impl Running {
@@ -78,12 +80,14 @@ impl Running {
         &self.tls
     }
 
-    /// Blocks until the server stops ([`Running::stop`] from another handle).
+    /// Blocks until the server stops ([`Running::stop`] from another handle) and the writes
+    /// its requests left to do in the background (their prompt-cache snapshots) are done.
     pub fn wait(mut self) -> Result<()> {
         let mut panicked = false;
         for t in self.threads.drain(..) {
             panicked |= t.join().is_err();
         }
+        self.writes.wait();
         if panicked {
             bail!("a server thread panicked");
         }
@@ -96,7 +100,8 @@ impl Running {
         self.threads.iter().all(|t| t.is_finished())
     }
 
-    /// Stops accepting connections, lets the requests in flight finish and returns.
+    /// Stops accepting connections, lets the requests in flight finish, waits for the writes
+    /// they left to do in the background (their prompt-cache snapshots) and returns.
     pub fn stop(self) -> Result<()> {
         self.shutdown.store(true, Ordering::SeqCst);
         self.wait()
@@ -385,6 +390,7 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
         tls,
         shutdown,
         threads: vec![ender],
+        writes: api.writes().clone(),
     })
 }
 
