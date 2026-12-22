@@ -954,8 +954,35 @@ static DEFER_EXPERT_RELEASE: AtomicU8 = AtomicU8::new(0);
 /// they go up to a half copy as they are, and come down as they are (Metal) or as the step's
 /// f32 rows rounded on the host (CUDA). f32 with [`exact_attention`] or `gpu_kv=f32`, without
 /// device decoding ([`decode_enabled`]: no copies) and without a GPU.
+/// Inside [`on_cpu_alike`]: the device's answer, taken as the scope began.
 pub fn host_kv_half() -> bool {
-    decode_enabled() && active().is_some_and(|b| b.kv_half_copies())
+    KV_HALF_HERE
+        .with(|c| c.get())
+        .unwrap_or_else(|| decode_enabled() && active().is_some_and(|b| b.kv_half_copies()))
+}
+
+thread_local! {
+    /// [`host_kv_half`] for this thread's new sessions, set by [`on_cpu_alike`].
+    static KV_HALF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`on_cpu`] whose new sessions keep the caches' precision the device's would have
+/// ([`host_kv_half`] as it is outside): the CPU's half of a comparison with the device
+/// (`crate::devcheck`). Half caches round every key and value, so that sessions of the two
+/// precisions differ by that rounding, and a routed model's choice of experts or a quantizer
+/// of activations turns it into other experts or codes: a sound device's one-token steps of the
+/// tiny MiniCPM-5 MoE were 0.38 nats from f32 caches' on an RTX 5080, beyond the check's
+/// tolerance, and the doctor said the device computed the model wrong.
+pub fn on_cpu_alike<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KV_HALF_HERE.with(|c| c.set(self.0));
+        }
+    }
+    let half = host_kv_half();
+    let _reset = Reset(KV_HALF_HERE.with(|c| c.replace(Some(half))));
+    on_cpu(f)
 }
 
 /// See [`set_kv_half`].

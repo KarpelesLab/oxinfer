@@ -450,7 +450,7 @@ pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::ti
             return out;
         }
         let since = *since.get_or_insert_with(std::time::Instant::now);
-        let c = crate::gpu::on_cpu(|| {
+        let c = crate::gpu::on_cpu_alike(|| {
             let sess = cpu.get_or_insert_with(|| model.new_session());
             let hs = model.forward_hidden_mm(sess, &[t], &[]);
             model.logits(&hs[hs.len() - h..], 1)
@@ -459,7 +459,7 @@ pub fn compare_steps<M: TextLm + ?Sized>(model: &M, ids: &[u32], budget: std::ti
         if !out[i].ok() || exact.is_some() {
             // Against the CPU's exact products before the device is blamed ([`exactly`]).
             let e = exactly(|| {
-                crate::gpu::on_cpu(|| {
+                crate::gpu::on_cpu_alike(|| {
                     let fed = exact.is_some();
                     let sess = exact.get_or_insert_with(|| model.new_session());
                     let mut hs = Vec::new();
@@ -703,7 +703,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
         }
         return products(model, ids, chunk, extras, &took);
     }
-    let ((cpu, csess), tc) = timed(|| crate::gpu::on_cpu(trace));
+    let ((cpu, csess), tc) = timed(|| crate::gpu::on_cpu_alike(trace));
     took("prompt and steps", td, tc);
     let cpu_took = std::time::Duration::from_secs_f64(tc);
     let first = ids.len() - (dev.len().max(1) - 1) - 1;
@@ -718,7 +718,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
     if out.iter().any(|d| !d.ok()) {
         // Against the CPU's exact products before the device is blamed ([`exactly`]): the
         // positions that differ from the CPU's default ones alone are the CPU's rounding.
-        let (again, _) = exactly(|| crate::gpu::on_cpu(|| trace_on(model, ids, chunk, steps, metal)));
+        let (again, _) = exactly(|| crate::gpu::on_cpu_alike(|| trace_on(model, ids, chunk, steps, metal)));
         for (i, (d, e)) in dev.iter().zip(&again).enumerate() {
             let row = diff(out[i].pass, out[i].pos, d, e);
             if row.ok() && !out[i].ok() {
@@ -780,7 +780,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
             kind("rows", || model.forward_batch(&mut [&mut a, &mut b], &[ids[0], ids[1]]))
         });
         let (want, tc) = timed(|| {
-            crate::gpu::on_cpu(|| {
+            crate::gpu::on_cpu_alike(|| {
                 let mut s = model.new_session();
                 [model.forward(&mut s, &[ids[0]]), model.forward(&mut s, &[ids[1]])]
             })
@@ -805,7 +805,7 @@ pub fn compare_with<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, st
             model.logits(&hs[hs.len() - h..], 1)
         };
         let (d, td) = timed(|| kind("prefill", pass));
-        let (c, tc) = timed(|| crate::gpu::on_cpu(pass));
+        let (c, tc) = timed(|| crate::gpu::on_cpu_alike(pass));
         took("prefill", td, tc);
         out.push(diff("prefill", long.len() - 1, &d, &c));
     }
@@ -994,7 +994,7 @@ fn products<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, extras: Ex
         })
     };
     let row = |n: usize, d: &[f32], td: f64| {
-        let ((c, _), tc) = timed(|| crate::gpu::on_cpu(|| pass(&sentence(n))));
+        let ((c, _), tc) = timed(|| crate::gpu::on_cpu_alike(|| pass(&sentence(n))));
         took("prefill", td, tc);
         // (Float products on the device against the host's exact ones: the logits
         // themselves are held too, [`LOGITS_TOLERANCE`]. On CUDA, where that was measured.)
@@ -1074,7 +1074,7 @@ fn step_products<M: TextLm + ?Sized>(model: &M, ids: &[u32], took: &dyn Fn(&'sta
     if product_work() == before {
         return None;
     }
-    let (c, tc) = timed(|| crate::gpu::on_cpu(steps));
+    let (c, tc) = timed(|| crate::gpu::on_cpu_alike(steps));
     took("step", td, tc);
     Some(diff("step", n - 1, &d, &c))
 }
@@ -1881,7 +1881,7 @@ pub mod probe {
         let ran = crate::gpu::metal_passes() > ran;
         let report = super::report(&sound).unwrap();
         assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
-        let want = crate::gpu::on_cpu(|| load().next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap());
+        let want = crate::gpu::on_cpu_alike(|| load().next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap());
         // (By the device's own count, or by other bits than the CPU's: a family whose
         // products on the device are the float32 ones gives the CPU's bits from a device
         // that ran, Mistral 5 on a GPU without matrix units.)
@@ -2010,7 +2010,7 @@ pub mod probe {
             kinds.push((k, !of.is_empty(), of.iter().any(|d| !d.ok()), (far * 100.0).round() / 100.0));
         }
         let logits = || model.forward(&mut model.new_session(), ids);
-        let want = crate::gpu::on_cpu(logits);
+        let want = crate::gpu::on_cpu_alike(logits);
         assert!(
             logits() != want,
             "{name}: the device's logits are the CPU's bit for bit: did it run?"
