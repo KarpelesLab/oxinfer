@@ -1270,8 +1270,11 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
         let nsb = n / QK_K;
         for sb in 0..nsb {
             prefetch_rows_ahead(m, r, rr, m.row(r).as_ptr().add(sb * ts), ts);
+            // Both rows' weights first (one row left: its block twice).
+            let w0 = iq3_block(xxs, &m.row(r)[sb * ts..(sb + 1) * ts], planes, order, off);
+            let wb = [w0, iq3_block(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, order, off)];
             for (k, acc) in acc.iter_mut().enumerate().take(rr) {
-                let (w, sc) = iq3_block(xxs, &m.row(r + k)[sb * ts..(sb + 1) * ts], planes, order, off);
+                let (w, sc) = wb[k];
                 let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(sc));
                 for (c, a) in acc.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
