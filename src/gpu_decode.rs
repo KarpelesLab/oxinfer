@@ -1903,6 +1903,13 @@ impl PlanCache {
     /// Plans kept besides the plain model's (the least recently built go first).
     const KEEP: usize = 4;
 
+    /// Drops the plans (and what is remembered of their builds) whose key `gone` says: plans
+    /// of a split between host and device that another split replaced ([`HybridCell`]).
+    pub(crate) fn forget(&self, gone: impl Fn(u64) -> bool) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, _)| !gone(*k));
+        self.2.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, _)| !gone(*k));
+    }
+
     /// Whether the plan for `key` was built (or found impossible) already.
     pub fn has(&self, key: u64) -> bool {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(k, _)| *k == key)
@@ -1985,6 +1992,152 @@ impl PlanCache {
             v.push((key, p.clone()));
             p
         })
+    }
+}
+
+/// What [`hybrid_from`] leaves free on the card besides the device layers' weights and caches
+/// (the prompt plan's buffers, the backend's reserve): 1.5 GiB.
+pub(crate) const HYBRID_MARGIN: u64 = 3 << 29;
+
+/// The positions whose keys and values [`hybrid_from`] leaves room for on the card, per layer.
+pub(crate) const HYBRID_KV_TOKENS: usize = 8192;
+
+/// How often at most a model split between host and device looks whether the card now has
+/// room for more of its layers ([`HybridCell::get`]).
+pub(crate) const HYBRID_LOOK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The first of the layers before `upto` that a card with `room` bytes to spare takes, the
+/// last ones first (`layer[i]`: the device bytes of layer `i`, weights and caches): `upto`
+/// when it takes none.
+pub(crate) fn hybrid_from(layer: &[u64], upto: usize, mut room: u64) -> usize {
+    let mut from = upto;
+    while from > 0 && layer[from - 1] <= room {
+        room -= layer[from - 1];
+        from -= 1;
+    }
+    from
+}
+
+/// Whether a split whose device layers start at `from` should take the card's layers from
+/// `better` instead: [`HYBRID_LOOK`]'s look found room for clearly more of them (at least
+/// one in twelve of the model's `n` layers, two at least), not a layer or two that a
+/// passing allocation of another process gives and takes back.
+pub(crate) fn hybrid_better(from: usize, better: usize, n: usize) -> bool {
+    better < from && from - better >= (n / 12).max(2)
+}
+
+/// What a look at a split between host and device came to ([`HybridCell::get`]).
+pub(crate) enum Relook<H> {
+    /// The split stays.
+    Keep,
+    /// Plans with more of the layers on the device, built.
+    Built(H),
+    /// Plans with more of them found no room after all: not tried again before the card
+    /// has [`ROOM_GROWTH_MB`] more free.
+    NoRoom,
+}
+
+/// The plans of a model too large for its card, which runs its first layers on the host
+/// and the others on the device (`crate::qwen`'s and `crate::model`'s hybrid plans): decided
+/// at the first plan asked for, from the card's free memory then, and looked at again
+/// every [`HYBRID_LOOK`] at most while the model runs: when the card has room for clearly
+/// more of its layers ([`hybrid_better`]: another process or model gave memory back), the
+/// plans of a new split are built beside the old and replace them. Passes take the plans of
+/// one split from start to end (each its [`std::sync::Arc`]); host caches and states are the
+/// sessions' truth, which the device's copies of a new split are made from.
+pub(crate) struct HybridCell<H> {
+    state: std::sync::Mutex<HybridState<H>>,
+    /// Held while a split is decided or built (one at a time).
+    building: std::sync::Mutex<()>,
+}
+
+struct HybridState<H> {
+    decided: bool,
+    cur: Option<std::sync::Arc<H>>,
+    /// When the split was last looked at.
+    looked: Option<std::time::Instant>,
+    /// The card's free MB when a new split last found no room.
+    missed: Option<usize>,
+}
+
+impl<H> Default for HybridCell<H> {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(HybridState {
+                decided: false,
+                cur: None,
+                looked: None,
+                missed: None,
+            }),
+            building: Default::default(),
+        }
+    }
+}
+
+impl<H> HybridCell<H> {
+    /// The plans in use, without deciding or looking (None: undecided, or not split).
+    pub(crate) fn current(&self) -> Option<std::sync::Arc<H>> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).cur.clone()
+    }
+
+    /// Whether the model was found too large for the card (false until decided).
+    pub(crate) fn is_split(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).cur.is_some()
+    }
+
+    /// The plans: `first` decides the split the first time (None: the model is not split);
+    /// afterwards, every [`HYBRID_LOOK`] at most and while the card's free memory (MB, as
+    /// given to it) has grown since a build without room, `again` looks whether a split with
+    /// more layers on the device is due ([`Relook`]).
+    pub(crate) fn get(&self, first: impl FnOnce() -> Option<H>, again: impl FnOnce(&H, usize) -> Relook<H>) -> Option<std::sync::Arc<H>> {
+        let st = || self.state.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let s = st();
+            if s.decided && (s.cur.is_none() || s.looked.is_some_and(|t| t.elapsed() < HYBRID_LOOK)) {
+                return s.cur.clone();
+            }
+        }
+        // (A look another request is at: this one goes on with the plans in use.)
+        let _b = match self.building.try_lock() {
+            Ok(b) => b,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if st().decided => return st().cur.clone(),
+            Err(std::sync::TryLockError::WouldBlock) => self.building.lock().unwrap_or_else(|p| p.into_inner()),
+        };
+        let mut s = st();
+        if !s.decided {
+            drop(s);
+            let h = first().map(std::sync::Arc::new);
+            let mut s = st();
+            s.decided = true;
+            s.cur = h;
+            s.looked = Some(std::time::Instant::now());
+            return s.cur.clone();
+        }
+        let cur = s.cur.clone()?;
+        if s.looked.is_some_and(|t| t.elapsed() < HYBRID_LOOK) {
+            return Some(cur);
+        }
+        s.looked = Some(std::time::Instant::now());
+        let Some(free) = free_mb_now() else {
+            return Some(cur);
+        };
+        if s.missed.is_some_and(|m| free < m.saturating_add(ROOM_GROWTH_MB)) {
+            return Some(cur);
+        }
+        drop(s);
+        let r = again(&cur, free);
+        let mut s = st();
+        match r {
+            Relook::Keep => {}
+            Relook::NoRoom => s.missed = free_mb_now(),
+            Relook::Built(h) => {
+                s.missed = None;
+                s.cur = Some(std::sync::Arc::new(h));
+            }
+        }
+        s.looked = Some(std::time::Instant::now());
+        s.cur.clone()
     }
 }
 
@@ -2081,3 +2234,24 @@ pub fn report(pos: usize, cpu: &[f32], gpu: &[f32]) {
     );
 }
 
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_layers_that_fit_and_a_clear_gain_only() {
+        let layer = [10u64, 20, 30, 40];
+        assert_eq!(hybrid_from(&layer, 4, 0), 4);
+        assert_eq!(hybrid_from(&layer, 4, 39), 4);
+        assert_eq!(hybrid_from(&layer, 4, 75), 2);
+        assert_eq!(hybrid_from(&layer, 4, 1000), 0);
+        // From a split at 3: the room of the layers before it.
+        assert_eq!(hybrid_from(&layer, 3, 55), 1);
+        // A layer or two of 48 is not worth plans of its own; four (one in twelve) is.
+        assert!(!hybrid_better(14, 13, 48));
+        assert!(!hybrid_better(14, 11, 48));
+        assert!(hybrid_better(14, 10, 48));
+        assert!(!hybrid_better(10, 14, 48));
+        assert!(hybrid_better(3, 1, 4));
+    }
+}
