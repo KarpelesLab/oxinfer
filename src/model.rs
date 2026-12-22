@@ -2460,8 +2460,9 @@ impl<'a> Model<'a> {
 
         // Tied: lookups and the LM head read the same tensor (one copy in a pre-quantized file).
         let embed = Table::load(files, &format!("{prefix}embed_tokens.weight"), cfg.vocab_size, h, head_quant)?;
-        // (Muse Glimmer: a head of its own, beside the model.)
-        let head = if cfg.glimmer {
+        // (Muse Glimmer: a head of its own, beside the model; a Gemma 3 GGUF file may carry
+        // one, `output.weight`.)
+        let head = if cfg.glimmer || (cfg.gemma3_gguf && files.has("lm_head.weight")) {
             load_lin(files, "lm_head.weight", cfg.vocab_size, h, head_quant)?
         } else {
             lin_with("embed_tokens.weight", cfg.vocab_size, h, head_quant)?

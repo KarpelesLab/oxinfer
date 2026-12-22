@@ -116,6 +116,9 @@ pub struct TextConfig {
     /// are stored with their `1 +` and the query norm's with `qk_scale_factor`.
     #[serde(default)]
     pub glimmer_gguf: bool,
+    /// Gemma 3 GGUF files (llama.cpp's `gemma3`): the norm gains are stored with their `1 +`.
+    #[serde(default)]
+    pub gemma3_gguf: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -601,10 +604,10 @@ impl TextConfig {
         self.query_pre_attn_scalar.map_or(1.0, |s| s.powf(-0.5) as f32)
     }
 
-    /// RMSNorm weight offset: Gemma 3 and Muse Glimmer scale by `1 + weight` (a Glimmer GGUF
-    /// file stores the sum).
+    /// RMSNorm weight offset: Gemma 3 and Muse Glimmer scale by `1 + weight` (a GGUF file of
+    /// either stores the sum).
     pub fn norm_offset(&self) -> f32 {
-        if self.gemma3 || (self.glimmer && !self.glimmer_gguf) {
+        if (self.gemma3 && !self.gemma3_gguf) || (self.glimmer && !self.glimmer_gguf) {
             1.0
         } else {
             0.0

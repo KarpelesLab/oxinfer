@@ -86,6 +86,7 @@ pub mod fish;
 pub mod flux;
 pub mod flux2;
 pub mod fsx;
+pub mod gemma3_tiny;
 pub mod generate;
 pub mod ggml;
 pub mod ggml_quant;

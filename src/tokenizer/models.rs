@@ -193,6 +193,7 @@ impl Model {
                 opts,
             )?,
             super::BpeMerges::Pairs(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
+            super::BpeMerges::Cows(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
         }))
     }
 

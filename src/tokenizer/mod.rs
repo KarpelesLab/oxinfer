@@ -640,6 +640,9 @@ pub(crate) struct BpeSpec<'a> {
 pub(crate) enum BpeMerges<'a> {
     Text(Vec<&'a str>),
     Pairs(Vec<(&'a str, &'a str)>),
+    /// Pairs some of which are not in the source as they are (Gemma 3 GGUF's user-defined
+    /// tokens, stored with spaces for `▁`).
+    Cows(Vec<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>),
 }
 
 impl BpeSpec<'_> {
@@ -653,6 +656,7 @@ impl BpeSpec<'_> {
         model["merges"] = match self.merges {
             BpeMerges::Text(m) => serde_json::json!(m),
             BpeMerges::Pairs(m) => serde_json::json!(m),
+            BpeMerges::Cows(m) => serde_json::json!(m),
         };
         self.settings
     }

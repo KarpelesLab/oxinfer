@@ -4,8 +4,9 @@
 //!
 //! Supported architectures: `qwen35` (Qwen3.5 / 3.6 / 3.8 dense hybrids), `qwen35moe`, `qwen3`,
 //! `qwen3moe` (Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder-30B-A3B),
-//! `llama` (Llama 3) and `gemma4` (Gemma 4 text models, dense and 26B-A4B MoE; the vision tower
-//! of the `mmproj` files is not read).
+//! `llama` (Llama 3), `gemma3` (Gemma 3 text models: norms stored with their `1 +`, a SentencePiece
+//! vocabulary without merges) and `gemma4` (Gemma 4 text models, dense and 26B-A4B MoE; the vision
+//! tower of the `mmproj` files is not read for either).
 //! llama.cpp's converter changes some tensors on the way; the loaders undo that where needed:
 //! RMSNorm weights already include the `+1` of Qwen3.5's zero-centred norms, `ssm_a` holds
 //! `-exp(A_log)`, and when there are fewer key heads than value heads the Gated DeltaNet value
@@ -404,6 +405,7 @@ impl Header {
             "llama" => "llama",
             "granite" => "granite",
             "gemma4" => "gemma4_text",
+            "gemma3" => "gemma3_text",
             "mistral-large4" => "mistral_large4_text",
             "deepseek4" => "deepseek_v4",
             "deepseek41" => "deepseek_v41",
@@ -420,7 +422,7 @@ impl Header {
             "inkling2_loop" => "inkling2_loop",
             "muse-glimmer" => crate::glimmer::MODEL_TYPE,
             a => bail!(
-                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3moe, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are)"
+                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3moe, qwen3vl, llama, granite, gemma3, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are)"
             ),
         })
     }
@@ -436,6 +438,9 @@ impl Header {
         let mt = self.model_type()?;
         if mt == "gemma4_text" {
             return self.gemma4_config();
+        }
+        if mt == "gemma3_text" {
+            return self.gemma3_config();
         }
         if mt == "mistral_large4_text" {
             return self.mistral4_config();
@@ -737,6 +742,89 @@ impl Header {
         }))
     }
 
+    /// The Gemma 3 text config (`Gemma3TextConfig` fields) as llama.cpp reads a `gemma3` file
+    /// (`src/models/gemma3.cpp`): sliding layers only when `attention.sliding_window` is there
+    /// and positive, in the pattern of `attention.sliding_window_pattern` (per layer, or every
+    /// n-th layer global; default 6: five local layers, then a global one); the local layers'
+    /// RoPE base `rope.freq_base_swa` (default 10k) unscaled, the global ones' `rope.freq_base`
+    /// with the linear `rope.scaling.factor` (8 on 4B and up); queries scaled by
+    /// `1 / sqrt(head_dim)`, by `1 / sqrt(hidden / heads)` on the 27B (62 layers, llama.cpp's
+    /// test, which is the release's `query_pre_attn_scalar` 168). The converter adds Gemma's
+    /// `1 +` to every norm weight (`gemma3_gguf`). The vision tower is in a separate `mmproj`
+    /// file and is not read.
+    fn gemma3_config(&self) -> Result<Json> {
+        let need = |k: &str| {
+            self.arch_u64(k)
+                .with_context(|| format!("GGUF metadata has no {}.{k}", self.arch()))
+        };
+        let n = self.n_layers();
+        crate::config::check_layer_count(n)?;
+        let h = need("embedding_length")?;
+        let heads = need("attention.head_count")?;
+        if heads == 0 {
+            bail!("GGUF metadata: {}.attention.head_count is 0", self.arch());
+        }
+        let hd = self.arch_u64("attention.key_length").unwrap_or(256);
+        if let Some(v) = self.arch_u64("attention.value_length")
+            && v != hd
+        {
+            bail!("Gemma 3 GGUF with values of {v} and keys of {hd} is not supported");
+        }
+        let vocab = self
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .and_then(|t| t.ne.get(1).copied())
+            .or_else(|| self.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()))
+            .context("GGUF has no token_embd.weight")?;
+        let window = self.arch_u64("attention.sliding_window").unwrap_or(0);
+        let pattern = self.get(&format!("{}.attention.sliding_window_pattern", self.arch()));
+        let sliding: Vec<bool> = match pattern {
+            _ if window == 0 => vec![false; n],
+            Some(Value::Array(v)) if v.len() == n => v.iter().map(|x| matches!(x, Value::Bool(true))).collect(),
+            Some(Value::Array(v)) => bail!(
+                "{}.attention.sliding_window_pattern has {} entries, expected {n}",
+                self.arch(),
+                v.len()
+            ),
+            // (llama.cpp: 0 makes every layer a sliding one.)
+            p => {
+                let k = p.and_then(Value::as_u64).unwrap_or(6) as usize;
+                (0..n).map(|i| k == 0 || i % k < k - 1).collect()
+            }
+        };
+        let rope_scaling = match self.get(&format!("{}.rope.scaling.type", self.arch())).and_then(Value::as_str) {
+            None | Some("none") => Json::Null,
+            Some("linear") => match self.arch_f64("rope.scaling.factor").filter(|f| *f != 0.0 && *f != 1.0) {
+                Some(f) if f.is_finite() && f > 0.0 => json!({"rope_type": "linear", "factor": f}),
+                Some(f) => bail!("GGUF RoPE scaling factor {f} is not supported"),
+                None => Json::Null,
+            },
+            Some(t) => bail!("Gemma 3 GGUF RoPE scaling {t:?} is not supported (linear is)"),
+        };
+        let scalar = if n == 62 { h / heads } else { hd };
+        Ok(json!({
+            "model_type": "gemma3_text",
+            "gemma3_gguf": true,
+            "hidden_size": h,
+            "intermediate_size": need("feed_forward_length")?,
+            "num_hidden_layers": n,
+            "num_attention_heads": heads,
+            "num_key_value_heads": self.arch_u64("attention.head_count_kv").unwrap_or(heads),
+            "head_dim": hd,
+            "query_pre_attn_scalar": scalar,
+            "rms_norm_eps": self.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            "vocab_size": vocab,
+            "sliding_window": if window > 0 { window } else { 4096 },
+            "layer_types": sliding.iter().map(|&s| if s { "sliding_attention" } else { "full_attention" }).collect::<Vec<_>>(),
+            "rope_theta": self.arch_f64("rope.freq_base").unwrap_or(1_000_000.0),
+            "rope_local_base_freq": self.arch_f64("rope.freq_base_swa").unwrap_or(10_000.0),
+            "rope_scaling": rope_scaling,
+            "final_logit_softcapping": self.arch_f64("final_logit_softcapping").filter(|&c| c != 0.0),
+            "tie_word_embeddings": !self.has("output.weight"),
+        }))
+    }
+
     fn gemma4_config(&self) -> Result<Json> {
         let need = |k: &str| {
             self.arch_u64(k)
@@ -1002,6 +1090,20 @@ impl Header {
             .filter_map(|k| self.get(k).and_then(Value::as_u64).map(|x| x as u32))
             .collect();
         v.dedup();
+        // Gemma 3: the release's `generation_config.json` ends on `<eos>` and `<end_of_turn>`
+        // (llama.cpp finds the latter by its text; ggml-org's files give `<eos>`, unsloth's
+        // `<end_of_turn>`).
+        if self.arch() == "gemma3"
+            && let Some(tokens) = self.get("tokenizer.ggml.tokens").and_then(Value::as_array)
+        {
+            for name in ["<eos>", "<end_of_turn>"] {
+                if let Some(id) = tokens.iter().position(|t| t.as_str() == Some(name))
+                    && !v.contains(&(id as u32))
+                {
+                    v.push(id as u32);
+                }
+            }
+        }
         v
     }
 
@@ -1018,6 +1120,9 @@ impl Header {
         let model = self.get("tokenizer.ggml.model").and_then(Value::as_str).unwrap_or("");
         if model == "gemma4" {
             return self.gemma4_bpe();
+        }
+        if model == "llama" && self.arch() == "gemma3" {
+            return self.gemma3_spm();
         }
         if model != "gpt2" {
             bail!("GGUF tokenizer model {model:?} is not supported (only byte-level BPE, \"gpt2\")");
@@ -1193,6 +1298,135 @@ impl Header {
         crate::kimi::ranked_bpe(normal.iter().copied(), &added, crate::kimi::PRETOKENIZER, false)
     }
 
+    /// Gemma 3's `tokenizer.json` (as transformers converts the release's SentencePiece model)
+    /// from llama.cpp's copy of that model: `tokenizer.ggml.model` "llama", the pieces with
+    /// their scores and types and no merges. The converter wrote the added tokens (control and
+    /// user-defined) with a score of -1000 and the user-defined ones with spaces for `▁`; the
+    /// SentencePiece model has 0 for those scores and the `▁`. The merges are transformers'
+    /// (`generate_merges`): every split of a piece into two pieces, by the scores of the pieces
+    /// split, longer left then right parts first, then by piece and part ids. On the release's
+    /// vocabulary this gives its `tokenizer.json`'s 514,906 merges in order and its vocabulary.
+    /// The added tokens are special as there: the control tokens other than `<mask>` and the
+    /// `<unusedN>` ones.
+    fn gemma3_spm(&self) -> Result<BpeSpec<'_>> {
+        use std::borrow::Cow;
+        let tokens = self
+            .get("tokenizer.ggml.tokens")
+            .and_then(Value::as_array)
+            .context("GGUF has no tokenizer.ggml.tokens")?;
+        let types = self
+            .get("tokenizer.ggml.token_type")
+            .and_then(Value::as_array)
+            .context("GGUF has no tokenizer.ggml.token_type")?;
+        let scores = self
+            .get("tokenizer.ggml.scores")
+            .and_then(Value::as_array)
+            .context("GGUF has no tokenizer.ggml.scores")?;
+        if types.len() != tokens.len() || scores.len() != tokens.len() {
+            bail!(
+                "GGUF vocabulary: {} tokens, {} types, {} scores",
+                tokens.len(),
+                types.len(),
+                scores.len()
+            );
+        }
+        let added_kind = |i: usize| matches!(types[i].as_u64(), Some(3 | 4));
+        let mut pieces: Vec<Cow<'_, str>> = Vec::with_capacity(tokens.len());
+        for (i, t) in tokens.iter().enumerate() {
+            let s = t.as_str().context("non-string token")?;
+            pieces.push(if types[i].as_u64() == Some(4) && s.contains(' ') {
+                Cow::Owned(s.replace(' ', "\u{2581}"))
+            } else {
+                Cow::Borrowed(s)
+            });
+        }
+        let mut vocab = std::collections::HashMap::with_capacity(pieces.len());
+        let mut added = Vec::new();
+        for (id, p) in pieces.iter().enumerate() {
+            if vocab.insert(p.to_string(), u32::try_from(id)?).is_some() {
+                bail!("GGUF vocabulary has {p:?} twice");
+            }
+            if added_kind(id) {
+                let unused = p
+                    .strip_prefix("<unused")
+                    .and_then(|r| r.strip_suffix('>'))
+                    .is_some_and(|n| n.parse::<u32>().is_ok());
+                let special = types[id].as_u64() == Some(3) && !unused && p != "<mask>";
+                added.push(json!({"id": id, "content": p, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}));
+            }
+        }
+        let score = |i: usize| if added_kind(i) { 0.0 } else { scores[i].as_f64().unwrap_or(0.0) };
+        // (Left and right parts, the score of the piece split, the parts' lengths in characters.)
+        type Merge<'a> = (Cow<'a, str>, Cow<'a, str>, f64, usize, usize);
+        let mut merges: Vec<Merge<'_>> = Vec::new();
+        let mut local = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            local.clear();
+            for (k, _) in p.char_indices().skip(1) {
+                if let (Some(&l), Some(&r)) = (vocab.get(&p[..k]), vocab.get(&p[k..])) {
+                    local.push((l, r, k));
+                }
+            }
+            local.sort_unstable();
+            for &(_, _, k) in &local {
+                let (l, r) = match p {
+                    Cow::Borrowed(s) => (Cow::Borrowed(&s[..k]), Cow::Borrowed(&s[k..])),
+                    Cow::Owned(s) => (Cow::Owned(s[..k].to_string()), Cow::Owned(s[k..].to_string())),
+                };
+                let (nl, nr) = (l.chars().count(), r.chars().count());
+                merges.push((l, r, score(i), nl, nr));
+            }
+        }
+        // (Stable: equal keys keep the order above, as Python's sort.)
+        merges.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.3.cmp(&a.3)).then(b.4.cmp(&a.4)));
+        let merges = merges.into_iter().map(|(l, r, ..)| (l, r)).collect();
+        let unk = self
+            .get("tokenizer.ggml.unknown_token_id")
+            .and_then(Value::as_u64)
+            .and_then(|i| pieces.get(i as usize))
+            .map_or("<unk>".to_string(), |p| p.to_string());
+        let bos = self
+            .get("tokenizer.ggml.bos_token_id")
+            .and_then(Value::as_u64)
+            .and_then(|i| pieces.get(i as usize).map(|p| (i, p.to_string())));
+        let add_bos = !matches!(self.get("tokenizer.ggml.add_bos_token"), Some(Value::Bool(false)));
+        let post = match bos {
+            Some((id, b)) if add_bos => json!({
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": b, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+                "pair": [
+                    {"SpecialToken": {"id": b, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": b, "type_id": 1}}, {"Sequence": {"id": "B", "type_id": 1}},
+                ],
+                "special_tokens": {b.clone(): {"id": b, "ids": [id], "tokens": [b]}},
+            }),
+            _ => Json::Null,
+        };
+        let settings = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+            "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false},
+            "post_processor": post,
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+            ]},
+            "model": {
+                "type": "BPE", "dropout": null, "unk_token": unk, "continuing_subword_prefix": null,
+                "end_of_word_suffix": null, "fuse_unk": true, "byte_fallback": true, "ignore_merges": false,
+            },
+        });
+        Ok(BpeSpec {
+            settings,
+            vocab,
+            merges: BpeMerges::Cows(merges),
+        })
+    }
+
     /// Gemma 4's `tokenizer.json`: SentencePiece-style BPE over `▁`-for-space text with byte
     /// fallback, rebuilt from the GGUF vocabulary and merges (control and user-defined tokens are
     /// the added tokens).
@@ -1357,7 +1591,8 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
                 ));
             }
             let hf = match (arch, base) {
-                ("gemma4", _) => {
+                // Gemma 3 has the dense subset of Gemma 4's names.
+                ("gemma4" | "gemma3", _) => {
                     let n = match (base, suffix) {
                         ("ffn_norm", _) => "pre_feedforward_layernorm.weight",
                         ("post_ffw_norm", _) => "post_feedforward_layernorm.weight",
