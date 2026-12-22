@@ -15018,6 +15018,220 @@ mod tests {
         }
     }
 
+    /// A one-token step's attention fused with its RoPE (`dec_attvr_*`, `dec_attnr_*`) against
+    /// the unfused kernels a multi-token plan's token at the same position runs (`dec_qk_rope*`,
+    /// then `dec_attv_*` or `dec_attn_*` and its combine): the same bits (outputs, roped
+    /// queries, the new key and value rows), at every length and window the plans split
+    /// otherwise (across 256, 512, 1024 and 2048 keys, and windows of 512, 1024 and 4096), with
+    /// the cache's rows from the token's position on as a buffer from the pool may hold them
+    /// (NaNs: the fused kernels must not read the token's row from the cache).
+    #[test]
+    fn dec_attn_rope_matches_unfused() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let mut seed = 23u64;
+        let combine = be.named_pipeline("dec_attn_combine").unwrap();
+        // (len, window): positions len - 1 attending to len keys, or the window's.
+        let mut cases: Vec<(usize, usize)> = [1, 37, 255, 256, 257, 300, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 3000]
+            .into_iter()
+            .map(|n| (n, 0))
+            .collect();
+        cases.extend([(700, 512), (1500, 1024), (5000, 4096), (513, 512), (1025, 1024)]);
+        // Gemma 3 1B / 4B / 12B's heads, Qwen3 8B's, a head of 512 (Gemma 4's global layers).
+        for (nh, nkv, hd) in [
+            (4usize, 1usize, 256usize),
+            (8, 4, 256),
+            (16, 8, 256),
+            (2, 1, 256),
+            (32, 8, 128),
+            (8, 1, 128),
+            (2, 1, 512),
+        ] {
+            let d = hd / 32;
+            for half in [false, true] {
+                let kt = if half { "h_" } else { "" };
+                let fit = if half { 64 } else { 16 };
+                let grp = [8, 4, 2, 1]
+                    .into_iter()
+                    .find(|&g| (nh / nkv).is_multiple_of(g) && g * d <= fit && (g < 8 || d <= 2))
+                    .unwrap_or(1);
+                let pipe = |s: &str, n: usize| be.named_pipeline(&format!("{s}_{kt}{d}_{n}"));
+                let narrow = [1, 2].map(|n| (n < grp).then(|| pipe("dec_attn", n)).flatten());
+                let narrow_r = [1, 2].map(|n| (n < grp).then(|| pipe("dec_attnr", n)).flatten());
+                let (old, old_r) = (pipe("dec_attn", grp).unwrap(), pipe("dec_attnr", grp).unwrap());
+                let mut av = Attv::new(&be, kt, d, grp, &narrow);
+                let av_r = av.as_mut().and_then(|a| a.with_rope(&be, kt, d, grp));
+                let qk = be.named_pipeline(if half { "dec_qk_rope_h" } else { "dec_qk_rope" }).unwrap();
+                for &(len, window) in &cases {
+                    let pos = len - 1;
+                    let lo = if window > 0 { len.saturating_sub(window) } else { 0 };
+                    let n = len - lo;
+                    let rows = (len + 1).next_multiple_of(256) + 256;
+                    let rnd = |n: usize, amp: f32, seed: &mut u64| {
+                        let mut v = PageVec::<f32>::zeroed(n);
+                        v.iter_mut().for_each(|x| *x = lcg(seed) * amp);
+                        v
+                    };
+                    let row = nkv * hd;
+                    // The caches: random rows before the token's position, NaNs from it on (f16
+                    // bits two to a float in half caches).
+                    let cache = |amp: f32, seed: &mut u64| {
+                        let v: Vec<f32> = (0..rows * row)
+                            .map(|i| if i < pos * row { lcg(seed) * amp } else { f32::NAN })
+                            .collect();
+                        let mut o = PageVec::<f32>::zeroed(if half { (rows * row).div_ceil(2) } else { rows * row });
+                        if half {
+                            for (i, w) in o.iter_mut().enumerate() {
+                                let b = |x: f32| half::f16::from_f32(x).to_bits() as u32;
+                                *w = f32::from_bits(b(v[2 * i]) | b(v[2 * i + 1]) << 16);
+                            }
+                        } else {
+                            o.copy_from_slice(&v);
+                        }
+                        o
+                    };
+                    let (kc, vc) = (cache(4.0, &mut seed), cache(2.0, &mut seed));
+                    let caches: Vec<(PageVec<f32>, PageVec<f32>)> = (0..2)
+                        .map(|_| {
+                            let mut k = PageVec::<f32>::zeroed(kc.len());
+                            let mut v = PageVec::<f32>::zeroed(vc.len());
+                            k.copy_from_slice(&kc);
+                            v.copy_from_slice(&vc);
+                            (k, v)
+                        })
+                        .collect();
+                    let qkv = rnd((nh + 2 * nkv) * hd, 3.0, &mut seed);
+                    let norms = rnd(2 * hd, 0.5, &mut seed);
+                    let half_rot = hd / 4;
+                    let cs: Vec<f32> = (0..half_rot)
+                        .map(|j| (pos as f32 * 0.37f32.powi(j as i32)).cos())
+                        .chain((0..half_rot).map(|j| (pos as f32 * 0.37f32.powi(j as i32)).sin()))
+                        .collect();
+                    let outs: Vec<PageVec<f32>> = (0..4).map(|_| PageVec::<f32>::zeroed(nh * hd)).collect();
+                    let pfl = nh * ATTN_MAX_SPLIT * (hd + 2);
+                    let part = PageVec::<f32>::zeroed(pfl + ATTV_CNT);
+                    let w32 = |v: &PageVec<f32>| be.wrap(v.as_ptr() as *const u8, v.len() * 4).unwrap();
+                    let (wqkv, wn, wp) = (w32(&qkv), w32(&norms), w32(&part));
+                    let wo: Vec<_> = outs.iter().map(&w32).collect();
+                    let wc: Vec<_> = caches.iter().map(|(k, v)| (w32(k), w32(v))).collect();
+                    let qp = QkParams {
+                        nh: nh as u32,
+                        nkv: nkv as u32,
+                        hd: hd as u32,
+                        half_rot: half_rot as u32,
+                        q_stride: hd as u32,
+                        k_off: (nh * hd) as u32,
+                        v_off: ((nh + nkv) * hd) as u32,
+                        pos: pos as u32,
+                        interleaved: 0,
+                        has_qn: 1,
+                        has_kn: 1,
+                        eps: 1e-6,
+                        v_norm: 1,
+                        v_from_k: 0,
+                        _p: [0; 2],
+                    };
+                    let chunk = n.div_ceil(ATTN_MAX_SPLIT).next_multiple_of(256).max(256);
+                    let p = AttnParams {
+                        nh: nh as u32,
+                        nkv: nkv as u32,
+                        len: len as u32,
+                        lo: lo as u32,
+                        scale: 1.0 / (hd as f32).sqrt(),
+                        has_gate: 0,
+                        g_stride: 0,
+                        g_off: 0,
+                        nsplit: n.div_ceil(chunk) as u32,
+                        chunk: chunk as u32,
+                        _p: [0; 2],
+                    };
+                    let line = format!("{nh}x{hd} kv {nkv} {kt}len {len} lo {lo}");
+                    // As `encode_one` / `encode_multi` choose them.
+                    let ch = av.as_deref().and_then(|a| a.choose(grp, n, false, nh));
+                    let ch_r = av_r.and(av.as_deref()).and_then(|a| a.choose(grp, n, true, nh));
+                    assert_eq!(ch.is_some(), ch_r.is_some(), "{line}: dec_attv without dec_attvr");
+                    let cnt = |e: &FastEnc, at: usize| e.buf(wp.id, wp.offset_bytes + pfl * 4, at);
+                    // 0: fused; 1: dec_qk_rope then the attention. (Outputs 0 / 1, roped queries
+                    // 2 / 3.)
+                    let enc = |e: &FastEnc, which: usize| {
+                        let (k, v) = &wc[which];
+                        let mut p = p;
+                        if which == 1 {
+                            e.pipe(qk);
+                            e.buf(wqkv.id, wqkv.offset_bytes, 0);
+                            e.buf(wo[3].id, wo[3].offset_bytes, 1);
+                            e.buf(k.id, k.offset_bytes, 2);
+                            e.buf(v.id, v.offset_bytes, 3);
+                            e.buf(wn.id, wn.offset_bytes, 4);
+                            e.buf(wn.id, wn.offset_bytes + hd * 4, 5);
+                            e.bytes(&qp, 6);
+                            e.bytes_slice(&cs, 7);
+                            e.dispatch((nh + 2 * nkv, 1), hd);
+                            e.barrier();
+                        }
+                        let (pipe, g) = match (which, ch, ch_r) {
+                            (0, _, Some((pp, g, chunk, ns))) | (1, Some((pp, g, chunk, ns)), _) => {
+                                (p.chunk, p.nsplit) = (chunk as u32, ns as u32);
+                                cnt(e, if which == 0 { 12 } else { 7 });
+                                (pp, g)
+                            }
+                            (0, _, None) => attn_narrow(old_r, grp, &narrow_r, n),
+                            _ => attn_narrow(old, grp, &narrow, n),
+                        };
+                        e.pipe(pipe);
+                        if which == 0 {
+                            e.buf(wqkv.id, wqkv.offset_bytes, 0);
+                            e.bytes_slice(&cs, 7);
+                            e.bytes(&qp, 8);
+                            e.buf(wn.id, wn.offset_bytes, 9);
+                            e.buf(wn.id, wn.offset_bytes + hd * 4, 10);
+                            e.buf(wo[2].id, wo[2].offset_bytes, 11);
+                        } else {
+                            e.buf(wo[3].id, wo[3].offset_bytes, 0);
+                        }
+                        e.buf(k.id, k.offset_bytes, 1);
+                        e.buf(v.id, v.offset_bytes, 2);
+                        e.buf(wo[which].id, wo[which].offset_bytes, 3);
+                        e.buf(wqkv.id, wqkv.offset_bytes, 4);
+                        e.bytes(&p, 5);
+                        e.buf(wp.id, wp.offset_bytes, 6);
+                        e.dispatch((nh / g, p.nsplit as usize), 256);
+                        e.barrier();
+                        if ch.is_none() && p.nsplit > 1 {
+                            e.pipe(combine);
+                            e.buf(wp.id, wp.offset_bytes, 0);
+                            e.buf(wo[which].id, wo[which].offset_bytes, 1);
+                            e.buf(wqkv.id, wqkv.offset_bytes, 2);
+                            e.bytes(&p, 3);
+                            e.bytes(&(hd as u32), 4);
+                            e.dispatch((nh, 1), e.fit(256, 32));
+                            e.barrier();
+                        }
+                    };
+                    for which in 0..2 {
+                        timed_conc(&be, |e| enc(e, which));
+                    }
+                    let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    let kind = match ch {
+                        Some((_, g, c, ns)) => format!("dec_attv grp {g} chunk {c} x{ns}"),
+                        None => "dec_attn".into(),
+                    };
+                    assert!(outs[1].iter().all(|x| x.is_finite()), "{line} ({kind}): unfused output not finite");
+                    assert!(b(&outs[2]) == b(&outs[3]), "{line} ({kind}): roped queries differ");
+                    assert!(b(&caches[0].0) == b(&caches[1].0), "{line} ({kind}): key caches differ");
+                    assert!(b(&caches[0].1) == b(&caches[1].1), "{line} ({kind}): value caches differ");
+                    let diff = outs[0]
+                        .iter()
+                        .zip(outs[1].iter())
+                        .filter(|(x, y)| x.to_bits() != y.to_bits())
+                        .count();
+                    let first = outs[0].iter().zip(outs[1].iter()).find(|(x, y)| x.to_bits() != y.to_bits());
+                    assert!(diff == 0, "{line} ({kind}): {diff} of {} outputs differ, first {first:?}", nh * hd);
+                    assert!(part[pfl..].iter().all(|&c| c.to_bits() == 0), "{line}: counters left set");
+                }
+            }
+        }
+    }
+
     /// Decode attention kernels (`MOp::Attn`'s, split over key chunks as a step splits them, and
     /// the combine): GPU time of one token's attention over `n` cached positions and the cache
     /// bytes read per second, outputs checked against the first kernel. `OXINFER_AB_SHAPES=nh:nkv:hd,..`,

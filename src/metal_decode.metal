@@ -2209,10 +2209,12 @@ inline void attv_body(thread AvRows<D>& rw, device const float* q, device const 
     device const KT* vb = vc + (ulong)kvh * HD + lane * D;
     uint j0 = p.lo + split * p.chunk, j1 = min(p.len, j0 + p.chunk);
     for (uint base = j0 + sg; base < j1; base += OX_SG * KB) {
-        // (The token's own row as the threadgroup made it.)
+        // (The token's own row as the threadgroup made it; also where `attv_load` clamped a key
+        // past the chunk to it, the last: its score is masked, but the cache's row may still be
+        // what a pooled buffer held, NaNs, and 0 x NaN would reach the sums.)
         if (R && jn - base < uint(OX_SG * KB))
             for (int u = 0; u < KB; u++)
-                if (base + OX_SG * u == jn)
+                if (min(base + OX_SG * u, j1 - 1) == jn)
                     for (int d = 0; d < D4; d++) {
                         rw.k[u][d] = ((threadgroup const float4*)(kn + lane * D))[d];
                         rw.v[u][d] = ((threadgroup const float4*)(vn + lane * D))[d];
