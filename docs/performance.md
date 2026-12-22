@@ -1523,6 +1523,47 @@ draft=none lookup=0 mtp=0 mmap=1`, old (`6dab12ab`) and new alternated, two roun
 pp512 745.5, 775.8, 733.1 new / 739.5, 731.0, 744.9 old, tg64 60.4, 60.3, 60.6 / 60.4, 60.4,
 60.0. The prompts are mostly the host's layers, whose times follow the machine's load.)
 
+## Models larger than the card: what a split gives back, the room its copies keep (December 23)
+
+- **A layer that goes to the host frees its weights on the card** (`model::DevSlot`,
+  `Lin::release_device`, `gpu::decode::hybrid_release`). A model kept a weight's device copy
+  once sent, for its life: a build of a split's plans that sent up some of its layers'
+  weights and then found no room gave those layers to the host and still held their weights
+  on the card, as did the room's probe (the last layer) for a model then waiting for room for
+  a split, and a growing split's build that found no room. The copy is now a slot that can be
+  emptied: once a split's plans are built (or found no room), the weights of the layers it
+  runs on the host are freed (no plan reads them: a split's plans are of its device layers,
+  a growing split's are of more of them than the old one's, and the host's passes of a split
+  run under `cpu_scope`). The same code for the Qwen path, the Gemma path and Nemotron-H
+  (`hybrid_lins` of each: a layer's weights, every expert).
+- **A split that grows leaves its KV copies their room** (`gpu::decode::hybrid_kv_need`). A
+  split counts the keys and values of 8,192 positions for each device layer; a look while its
+  sessions were short saw the room their copies would take as free and took it for more
+  layers. A look now leaves, besides the new plans' buffers, what the device layers' copies
+  still take: the planned bytes less what this process's sessions' copies hold now
+  (`kv_copies_held`), a quarter of those at least (a copy's next growth).
+  `OXINFER_GPU_PLAN_DEBUG=1` says it at each look (`[hybrid look: ... MB of it for the device
+  layers' KV copies to come ...]`).
+
+Checked: `tests/cuda_hybrid_release.rs` (new), on a test's card (`cuda::set_card`; new:
+`cuda::card_spike`, another process holding the card's memory but the reserve for a while,
+from an allocation on, until one of this process finds no room; `card_made`, the bytes
+allocated in all), the tiny Qwen3 at 16 layers:
+
+| | before | now |
+|---|---|---|
+| a model waiting for room for a split (a card of 1 MB less than one layer needs) | 1,314,304 bytes held (the probe's last layer and the head) | 134,656 (the head) |
+| a build that sent up a weight, then found no room (a card of 619 MB): 14 layers | 46,905,096 bytes held | 46,774,024, what 14 layers decided on a card of 614 MB hold |
+| a split of 12 layers (a card of 602 MB) looked at again on that card, the 512 MB rule off (`gpu::decode::set_hybrid_growth(0)`, new) | 15 layers at the first look: its copies' 48 MB taken for 3 layers more | 12 |
+| the same on a card where a new model takes 14 (614 MB) | | 12 (572 MB free, 48 MB of it for the copies; 534 MB for the new plans beside the old) |
+
+and on a card with room for the copies too (683 MB) the split grows to 15 layers. (The 512 MB
+rule hid most of this: a split is looked at once the card has 512 MB more free than after it
+was built, which a few layers' copies seldom are; a large model's are a few hundred MB to a
+GB, about what another process giving memory back returns.) Unit tests:
+`model::dev_slot_tests` (a copy kept, freed by a reset, made again, freed with the slot),
+`hybrid_tests::a_growing_split_leaves_its_copies_their_room`.
+
 ## Decode attention at long contexts on CUDA (December 22)
 
 The one-token attention kernel (`dattn_body` in `cuda_decode.cu`: `dattn*_D_G`, and with it the
