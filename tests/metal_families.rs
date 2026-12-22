@@ -389,15 +389,16 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
         // a round without its draft then rounds otherwise.)
         let exact = name.starts_with("inkling") || matches!(name, "qwen35" | "qwen35+mtp" | "qwen35moe" | "nemotron");
         // How far a reply's log-probabilities are from the CPU's of the same tokens (the
-        // conversations of a run, each closed by a step without a token).
-        let cpu = std::cell::RefCell::new(oxinfer::gpu::on_cpu(|| load(&f)));
+        // conversations of a run, each closed by a step without a token), whose sessions keep
+        // the device's cache precision (`gpu::on_cpu_alike`).
+        let cpu = std::cell::RefCell::new(oxinfer::gpu::on_cpu_alike(|| load(&f)));
         let valid = |s: &Steps| -> f32 {
             let mut far = 0f32;
             for (i, reply) in s.split(|x| x.0 == u32::MAX).filter(|r| !r.is_empty()).enumerate() {
                 let seqs: Vec<Vec<u32>> = (0..reply.len())
                     .map(|k| prompt(i).into_iter().chain(reply[..k].iter().map(|x| x.0)).collect())
                     .collect();
-                let rows = oxinfer::gpu::on_cpu(|| cpu.borrow_mut().next_logits_any_ids(&seqs).unwrap());
+                let rows = oxinfer::gpu::on_cpu_alike(|| cpu.borrow_mut().next_logits_any_ids(&seqs).unwrap());
                 for (step, row) in reply.iter().zip(&rows) {
                     if step.1.first().is_none_or(|top| top.0 != step.0) {
                         return f32::INFINITY;

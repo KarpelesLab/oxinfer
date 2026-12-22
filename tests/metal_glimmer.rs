@@ -61,6 +61,11 @@ fn glimmer_plans_on_the_device() {
     );
 
     // The NVFP4 layout's steps: the device's plan, then (its matvec kernels declined) the host's.
+    // On f32 device copies of the caches, the CPU's sessions on the same (`gpu::on_cpu_alike`),
+    // as `glimmer_device` holds the checkpoint: half rows round keys and values near a
+    // boundary otherwise on each side, which the quantizer turns into other codes (where the
+    // copies are half: GPUs with matrix units).
+    oxinfer::gpu::set_kv_half(Some(false));
     use oxinfer::generate::TextLm;
     let dir = oxinfer::testdir::path("metal-glimmer").join("nvfp4");
     let files = oxinfer::safetensors::ModelFiles::open(&dir, true).unwrap();
@@ -80,7 +85,7 @@ fn glimmer_plans_on_the_device() {
         (l, oxinfer::gpu::metal_passes() - before, short)
     };
     let far = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    let (cpu, _, _) = oxinfer::gpu::on_cpu(steps);
+    let (cpu, _, _) = oxinfer::gpu::on_cpu_alike(steps);
     let (dev, ran, short) = steps();
     eprintln!(
         "nvfp4, 8 steps: {ran} passes on the device ({short} for a prompt of 12 tokens), within {:.2e} of the CPU's",

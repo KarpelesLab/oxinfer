@@ -959,13 +959,14 @@ fn tiny_pack_gpu_check(dev: &str) {
             }
             (out, fed, on)
         };
-        if gpu { go() } else { crate::gpu::on_cpu(go) }
+        // (The CPU's sessions on the device's cache precision: `gpu::on_cpu_alike`.)
+        if gpu { go() } else { crate::gpu::on_cpu_alike(go) }
     };
     let (cpu, toks, _) = run(false, &[]);
     let (gpu, _, on) = run(true, &toks);
     // (How far the CPU path moves with its own other summation order: the same positions in
     // one pass.)
-    let batch = crate::gpu::on_cpu(|| {
+    let batch = crate::gpu::on_cpu_alike(|| {
         let mut files = ModelFiles::open(&split, true).unwrap();
         configure(&mut files, None, Some(1)).unwrap();
         let cfg = crate::config::QwenConfig::load(&split).unwrap();
