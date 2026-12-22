@@ -279,6 +279,19 @@ impl Dense {
         Self::new(&w, b, n_out, n_in).with_context(|| p.to_string())
     }
 
+    /// Refuses a layer of another size than `n_out x n_in` (or a bias of another length).
+    fn expect(&self, p: &str, n_out: usize, n_in: usize) -> Result<()> {
+        if (self.n_out, self.n_in) != (n_out, n_in) || self.b.as_ref().is_some_and(|b| b.len() != n_out) {
+            bail!(
+                "{p}: a {}x{} layer (bias of {:?}), expected {n_out}x{n_in}",
+                self.n_out,
+                self.n_in,
+                self.b.as_ref().map(Vec::len)
+            );
+        }
+        Ok(())
+    }
+
     fn fwd(&self, x: &[f32], t: usize) -> Vec<f32> {
         let mut y = vec![0f32; t * self.n_out];
         if t == 0 {
@@ -306,12 +319,13 @@ struct Norm {
 }
 
 impl Norm {
-    fn load(t: &Tensors, p: &str, eps: f32) -> Result<Self> {
-        Ok(Self {
-            w: t.f32(&format!("{p}.weight"))?,
-            b: t.f32(&format!("{p}.bias"))?,
-            eps,
-        })
+    /// A LayerNorm over `dim` channels.
+    fn load(t: &Tensors, p: &str, eps: f32, dim: usize) -> Result<Self> {
+        let (w, b) = (t.f32(&format!("{p}.weight"))?, t.f32(&format!("{p}.bias"))?);
+        if dim == 0 || w.len() != dim || b.len() != dim {
+            bail!("{p}: a norm of {} weights and {} biases, expected {dim}", w.len(), b.len());
+        }
+        Ok(Self { w, b, eps })
     }
 
     fn fwd(&self, x: &[f32]) -> Vec<f32> {
@@ -452,10 +466,15 @@ struct VitBlock {
 }
 
 impl VitBlock {
-    fn load(t: &Tensors, p: &str, eps: f32) -> Result<Self> {
+    /// A block of width `dim` (every layer's size checked against it: the passes slice by it).
+    fn load(t: &Tensors, p: &str, eps: f32, dim: usize) -> Result<Self> {
         let g = |n: &str| -> Result<Option<Vec<f32>>> {
             let k = format!("{p}.{n}");
-            Ok(if t.has(&k) { Some(t.f32(&k)?) } else { None })
+            let v = if t.has(&k) { Some(t.f32(&k)?) } else { None };
+            if v.as_ref().is_some_and(|v| v.len() != dim) {
+                bail!("{k}: expected {dim} values");
+            }
+            Ok(v)
         };
         let mlp = if t.has(&format!("{p}.mlp.fc1_g.weight")) {
             Mlp::SwiGlu(
@@ -469,12 +488,29 @@ impl VitBlock {
                 Box::new(Dense::load(t, &format!("{p}.mlp.fc2"), true)?),
             )
         };
+        match &mlp {
+            Mlp::Gelu(f1, f2) => {
+                f1.expect(&format!("{p}.mlp.fc1"), f1.n_out, dim)?;
+                f2.expect(&format!("{p}.mlp.fc2"), dim, f1.n_out)?;
+            }
+            Mlp::SwiGlu(g1, x1, f2) => {
+                g1.expect(&format!("{p}.mlp.fc1_g"), g1.n_out, dim)?;
+                x1.expect(&format!("{p}.mlp.fc1_x"), g1.n_out, dim)?;
+                f2.expect(&format!("{p}.mlp.fc2"), dim, g1.n_out)?;
+            }
+        }
+        let (qkv, proj) = (
+            Dense::load(t, &format!("{p}.attn.qkv"), true)?,
+            Dense::load(t, &format!("{p}.attn.proj"), true)?,
+        );
+        qkv.expect(&format!("{p}.attn.qkv"), 3 * dim, dim)?;
+        proj.expect(&format!("{p}.attn.proj"), dim, dim)?;
         Ok(Self {
-            norm1: Norm::load(t, &format!("{p}.norm1"), eps)?,
-            qkv: Dense::load(t, &format!("{p}.attn.qkv"), true)?,
-            proj: Dense::load(t, &format!("{p}.attn.proj"), true)?,
+            norm1: Norm::load(t, &format!("{p}.norm1"), eps, dim)?,
+            qkv,
+            proj,
             gamma1: g("gamma_1")?,
-            norm2: Norm::load(t, &format!("{p}.norm2"), eps)?,
+            norm2: Norm::load(t, &format!("{p}.norm2"), eps, dim)?,
             mlp,
             gamma2: g("gamma_2")?,
         })
@@ -652,17 +688,26 @@ impl Vit {
                 shape.dim
             );
         }
+        // (Heads of an even width, the rotary positions' pairs.)
+        if shape.heads == 0 || !shape.dim.is_multiple_of(2 * shape.heads) {
+            bail!("{p}: {} heads for a width of {}", shape.heads, shape.dim);
+        }
         let pw = t.f32(&format!("{p}.patch_embed.proj.weight"))?;
         let pb = t.f32(&format!("{p}.patch_embed.proj.bias"))?;
         let patch = Dense::new(&pw, Some(pb), shape.dim, 3 * PATCH * PATCH)?;
+        patch.expect(&format!("{p}.patch_embed.proj"), shape.dim, 3 * PATCH * PATCH)?;
         let blocks = (0..shape.depth)
-            .map(|i| VitBlock::load(t, &format!("{p}.blocks.{i}"), 1e-5))
+            .map(|i| VitBlock::load(t, &format!("{p}.blocks.{i}"), 1e-5, shape.dim))
             .collect::<Result<Vec<_>>>()?;
+        let reg = t.f32(&format!("{p}.reg_token"))?;
+        if !reg.len().is_multiple_of(shape.dim) {
+            bail!("{p}.reg_token: {} values, not tokens of {}", reg.len(), shape.dim);
+        }
         Ok(Self {
             shape,
             patch,
             cls,
-            reg: t.f32(&format!("{p}.reg_token"))?,
+            reg,
             blocks,
         })
     }
@@ -728,6 +773,110 @@ enum Reassemble {
     Up(Box<Dense>, Box<Deconv>),
     Same(Box<Dense>),
     Down(Box<Dense>, Box<Conv>),
+}
+
+/// The decoder's layers against each other (their sizes come from the weights): each one's
+/// input the channels the one before gives, the residual branches back to their input's
+/// width, odd kernels for the same-size convolutions, and upsampling factors that bring the
+/// four levels (4, 2, 1 and 1/2 times the patch grid) onto each other and the head back to the input's size.
+fn check_decoder(
+    dim: usize,
+    reassemble: &[Reassemble],
+    convs: &[Conv],
+    fusions: &[Fusion],
+    head: &(Conv, Deconv, Conv, Dense),
+) -> Result<()> {
+    let same = |c: &Conv, what: &str, cin: usize| -> Result<usize> {
+        if c.cin != cin || c.k.is_multiple_of(2) || c.cout == 0 {
+            bail!(
+                "depth decoder {what}: a {}x{} convolution of {} channels, expected {cin} in and an odd kernel",
+                c.k,
+                c.k,
+                c.cin
+            );
+        }
+        Ok(c.cout)
+    };
+    let deconv = |d: &Deconv, what: &str, cin: usize| -> Result<(usize, usize)> {
+        if d.lin.n_in != cin || d.k == 0 || d.cout == 0 {
+            bail!(
+                "depth decoder {what}: a transposed convolution of {} channels, expected {cin}",
+                d.lin.n_in
+            );
+        }
+        Ok((d.cout, d.k))
+    };
+    let dense = |l: &Dense, what: &str, cin: usize| -> Result<usize> {
+        l.expect(what, l.n_out, cin)?;
+        if l.n_out == 0 {
+            bail!("depth decoder {what}: no outputs");
+        }
+        Ok(l.n_out)
+    };
+    // Each level's channels and its scale against the patch grid (a numerator over 2).
+    let mut levels = Vec::new();
+    for (i, r) in reassemble.iter().enumerate() {
+        let what = format!("reassemble {i}");
+        levels.push(match r {
+            Reassemble::Up(a, d) => {
+                let (c, k) = deconv(d, &what, dense(a, &what, dim)?)?;
+                (c, 2 * k)
+            }
+            Reassemble::Same(a) => (dense(a, &what, dim)?, 2),
+            Reassemble::Down(a, c) => (same(c, &what, dense(a, &what, dim)?)?, 1),
+        });
+    }
+    let enc = levels
+        .iter()
+        .zip(convs)
+        .enumerate()
+        .map(|(i, ((c, s), conv))| Ok((same(conv, &format!("conv {i}"), *c)?, *s)))
+        .collect::<Result<Vec<_>>>()?;
+    let fusion = |i: usize, x: usize, skip: Option<usize>| -> Result<(usize, usize)> {
+        let f = &fusions[i];
+        let what = format!("fusion {i}");
+        let res = |r: &(Conv, Conv), c: usize| -> Result<()> {
+            let mid = same(&r.0, &what, c)?;
+            if same(&r.1, &what, mid)? != c {
+                bail!("depth decoder {what}: a residual branch that does not give back {c} channels");
+            }
+            Ok(())
+        };
+        match (&f.resnet1, skip) {
+            (Some(r), Some(c)) if c == x => res(r, c)?,
+            (Some(_), Some(c)) => bail!("depth decoder {what}: a skip of {c} channels onto {x}"),
+            _ => {}
+        }
+        res(&f.resnet2, x)?;
+        let (c, k) = deconv(&f.deconv, &what, x)?;
+        Ok((dense(&f.out_conv, &what, c)?, k))
+    };
+    let mut x = fusion(3, enc[3].0, None)?;
+    let mut scale = enc[3].1 * x.1;
+    for i in (0..3).rev() {
+        if scale != enc[i].1 {
+            bail!(
+                "depth decoder: fusion {} gives the scale {scale}/2, level {i} is at {}/2",
+                i + 1,
+                enc[i].1
+            );
+        }
+        x = fusion(i, x.0, Some(enc[i].0))?;
+        scale = enc[i].1 * x.1;
+    }
+    let (c0, d1, c2, c4) = head;
+    let c = same(c0, "head 0", x.0)?;
+    let (c, k) = deconv(d1, "head 1", c)?;
+    let c = same(c2, "head 2", c)?;
+    c4.expect("head 4", 1, c)?;
+    // (Back to 16 pixels per patch.)
+    if scale * k != 2 * PATCH {
+        bail!(
+            "depth decoder: the head upsamples to {}/2 of the patch grid, not {PATCH}",
+            scale * k
+        );
+    }
+    Ok(())
 }
 
 /// A loaded Depth Pro 2 size, with its focal length estimator when given.
@@ -855,6 +1004,7 @@ impl DepthPro {
             conv(&t, "head.2")?,
             Dense::load(&t, "head.4", true)?,
         );
+        check_decoder(vit.shape.dim, &reassemble, &convs, &fusions, &head)?;
         let params = t.names().filter_map(|n| t.shape(n).ok()).map(|s| s.iter().product::<usize>()).sum();
         let (fov, fov_path) = match &opts.focal {
             None => (None, None),
@@ -1687,25 +1837,51 @@ impl FovEstimator {
                 ""
             },
         )?;
+        let dim = vit.shape.dim;
+        // (Four taps, the last after block 11.)
+        if vit.shape.depth <= FOV_TAPS[3] {
+            bail!(
+                "the focal length estimator's trunk has {} blocks, at least 12 needed",
+                vit.shape.depth
+            );
+        }
         let tap_norms = (0..4)
-            .map(|i| Norm::load(&t, &format!("head.tap_norms.{i}"), 1e-5))
+            .map(|i| Norm::load(&t, &format!("head.tap_norms.{i}"), 1e-5, dim))
             .collect::<Result<Vec<_>>>()?;
+        let proj = Dense::load(&t, "head.proj", true)?;
+        proj.expect("head.proj", proj.n_out, 4 * dim)?;
+        // The head's width: 4 heads, a sin-cos code of 4 parts.
+        let (d, heads) = (proj.n_out, 4);
+        if d == 0 || !d.is_multiple_of(2 * heads) || !d.is_multiple_of(4) {
+            bail!("head.proj: a width of {d} for {heads} heads");
+        }
         let mut blocks = Vec::new();
         let mut i = 0;
         while t.has(&format!("head.blocks.{i}.norm1.weight")) {
-            blocks.push(FovBlock(VitBlock::load(&t, &format!("head.blocks.{i}"), 1e-6)?));
+            blocks.push(FovBlock(VitBlock::load(&t, &format!("head.blocks.{i}"), 1e-6, d)?));
             i += 1;
         }
+        let (query, prefix_embed) = (t.f32("head.query")?, t.f32("head.prefix_embed")?);
+        if query.len() != d || prefix_embed.len() != vit.prefix() * d {
+            bail!(
+                "head.query / head.prefix_embed: {} / {} values, expected {d} / {}",
+                query.len(),
+                prefix_embed.len(),
+                vit.prefix() * d
+            );
+        }
+        let out = Dense::load(&t, "head.out", true)?;
+        out.expect("head.out", 2, d)?;
         Ok(Self {
             vit,
             tap_norms,
-            proj: Dense::load(&t, "head.proj", true)?,
-            query: t.f32("head.query")?,
-            prefix_embed: t.f32("head.prefix_embed")?,
+            proj,
+            query,
+            prefix_embed,
             blocks,
-            norm: Norm::load(&t, "head.norm", 1e-5)?,
-            out: Dense::load(&t, "head.out", true)?,
-            heads: 4,
+            norm: Norm::load(&t, "head.norm", 1e-5, d)?,
+            out,
+            heads,
         })
     }
 
