@@ -1746,6 +1746,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         );
     }
     add(
+        "qwen-image-pipeline",
+        &|d| oxinfer::qwen_image::tiny::write_pipeline(d).unwrap(),
+        Box::new(oxinfer::qwen_image::tiny::run_pipeline),
+    );
+    add(
         "fish-tower",
         &|d| oxinfer::fish::tiny::write_tower(d).unwrap(),
         Box::new(oxinfer::fish::tiny::run_tower),

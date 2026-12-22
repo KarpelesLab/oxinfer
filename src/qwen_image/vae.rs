@@ -346,6 +346,15 @@ impl Vae {
         if !cfg.attn_scales.is_empty() {
             bail!("vae attn_scales are not supported");
         }
+        // (One level at least, each a width; the release has four.)
+        if cfg.dim_mult.is_empty() || cfg.dim_mult.len() > 8 || cfg.dim_mult.contains(&0) || cfg.base_dim == 0 || cfg.z_dim == 0 {
+            bail!(
+                "vae config: base_dim {} with dim_mult {:?}, z_dim {}",
+                cfg.base_dim,
+                cfg.dim_mult,
+                cfg.z_dim
+            );
+        }
         let file = ["diffusion_pytorch_model.safetensors", "diffusion_pytorch_model.fp16.safetensors"]
             .iter()
             .map(|f| dir.join(f))
