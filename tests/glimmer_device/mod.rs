@@ -25,7 +25,9 @@ pub enum Plans {
 /// CPU (`oxinfer::gpu::on_cpu`). The logits must agree within `tol` of their largest and
 /// (`GLIMMER_DEVICE_REPORT=1`: the figures are printed and nothing is asserted)
 /// every position's best token must be the same where `tol` is below 1e-3. `plans`: for bf16, the scales, NVFP4.
-/// `before(i)` runs ahead of checkpoint `i`'s load (a device's switches).
+/// `before(i)` runs ahead of checkpoint `i`'s load (a device's switches). The checkpoints
+/// held below 1e-3 run on f32 device copies of the attention caches (`gpu_kv=f32`), the CPU on
+/// caches of the device's precision.
 pub fn run(name: &str, plans: [Plans; 3], tol: [f32; 3], before: &dyn Fn(usize)) {
     let base = oxinfer::testdir::path(name);
     let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
@@ -36,9 +38,24 @@ pub fn run(name: &str, plans: [Plans; 3], tol: [f32; 3], before: &dyn Fn(usize))
     let ids: Vec<u32> = (0..104u32).map(|i| (i * 37 + 5) % 250).collect();
     for (i, ((dir, plans), tol)) in dirs.iter().zip(plans).zip(tol).enumerate() {
         before(i);
+        // A checkpoint held to the CPU's logits (`tol` below 1e-3) runs on f32 device copies of
+        // its caches (`gpu_kv=f32`): half rows (the default) round each key and value to
+        // nearest, so a difference of 1e-6 between two computations of a row becomes one of a
+        // half's step (5e-4 of it) where the row lies near a rounding boundary, and the
+        // quantizer of the MLPs' inputs (not continuous) turns those into other codes. On the
+        // tiny random models the CPU's own passes of 1 and of 96 tokens are then 0.33 (scales)
+        // and 1.0 (NVFP4) of 4 apart with half caches, 8e-6 and 1.1e-5 with f32 ones (RTX 5080,
+        // December 2026): no bound below that holds between two devices. bf16 runs on the
+        // default copies, half on CUDA.
+        oxinfer::gpu::set_kv_half((tol < 1e-3).then_some(false));
         let what = dir.file_name().unwrap().to_str().unwrap();
         let files = ModelFiles::open(dir, true).unwrap();
-        let m = Model::load(oxinfer::config::TextConfig::load(dir).unwrap(), &files, Quant::Bf16).unwrap();
+        let mut m = Model::load(oxinfer::config::TextConfig::load(dir).unwrap(), &files, Quant::Bf16).unwrap();
+        // The CPU's sessions take the device's cache precision (half where its copies are half,
+        // `gpu::host_kv_half`, which does not hold inside `gpu::on_cpu`): the same rounding of
+        // every key and value on both sides.
+        let half = m.kv_half();
+        m.set_kv_half(half).unwrap();
         let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size);
         let pass = |chunk: usize| {
             let mut s = m.new_session();
@@ -64,8 +81,9 @@ pub fn run(name: &str, plans: [Plans; 3], tol: [f32; 3], before: &dyn Fn(usize))
             let top = |x: &[f32]| -> Vec<u32> { x.chunks(v).map(oxinfer::sampler::argmax).collect() };
             let same = top(&dev).iter().zip(top(&cpu)).filter(|(a, b)| *a == b).count();
             eprintln!(
-                "{what}, passes of {chunk}: logits within {worst:.2e} of the CPU's (the steps' within {steps:.2e}; up to {scale:.1}), {same}/{} best tokens, {ran:?} plan passes on the device",
-                dev.len() / v
+                "{what}, passes of {chunk}: logits within {worst:.2e} of the CPU's (the steps' within {steps:.2e}; up to {scale:.1}), {same}/{} best tokens, {ran:?} plan passes on the device, {} caches",
+                dev.len() / v,
+                if half { "half" } else { "f32" }
             );
             if std::env::var_os("GLIMMER_DEVICE_REPORT").is_some() {
                 continue;
@@ -85,5 +103,6 @@ pub fn run(name: &str, plans: [Plans; 3], tol: [f32; 3], before: &dyn Fn(usize))
                 assert!(n > 0, "{what}, passes of {chunk}: no pass ran as a plan on the device");
             }
         }
+        oxinfer::gpu::set_kv_half(None);
     }
 }

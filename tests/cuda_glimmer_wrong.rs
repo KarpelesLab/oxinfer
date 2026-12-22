@@ -27,6 +27,11 @@ fn a_wrong_cuda_device_is_caught_at_a_glimmer_load() {
         eprintln!("no CUDA device: skipped");
         return;
     };
+    // (f32 device copies of the caches, `gpu_kv=f32`: the default half rows round each key
+    // and value, and a row near a rounding boundary rounds another way on the CPU, which the
+    // quantizer turns into other codes: 0.66 of 3.9 from the CPU's logits below, where the CPU's
+    // own passes of other lengths are as far apart on half caches. `tests/glimmer_device`.)
+    oxinfer::gpu::set_kv_half(Some(false));
     let dir = oxinfer::testdir::path("cuda-glimmer-wrong");
     tiny::write_tiny_nvfp4(&dir, &tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}))).unwrap();
     let load = |device: &str| {

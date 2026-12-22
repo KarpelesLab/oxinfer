@@ -7,7 +7,10 @@
 //! prompt's rounding, 2.3e-2 of 4.5 on a DGX Spark). The default prompt plan is the fast one: on these tiny
 //! random models with a quantizer its rounding becomes other codes (logits 1.8 away, 63 of
 //! 104 best tokens), on the real NVFP4 weights it is within the model's own sensitivity to
-//! rounding (docs/muse-glimmer.md).
+//! rounding (docs/muse-glimmer.md). The two held to 1e-4 run on f32 device copies of the
+//! attention caches: the default half rows are 0.67 to 1.7 away for the same reason (a row's
+//! rounding to half turns 1e-6 into another code; the CPU's own passes of 1 and 96 tokens on
+//! half caches are 0.33 and 1.0 apart), `tests/glimmer_device`.
 //!
 //! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU
 //! backend.
