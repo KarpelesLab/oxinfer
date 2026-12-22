@@ -1,5 +1,5 @@
 //! Memory bandwidth and matmul-kernel microbenchmark.
-//! usage: membench [GB]   (default 4 GB buffer)
+//! usage: `membench [GB]`   (default 4 GB buffer)
 // The tile macros expand `r + $R <= rows` with `$R` = 1 in one instance.
 #![allow(clippy::int_plus_one)]
 
