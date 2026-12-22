@@ -69,6 +69,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
 
+#[path = "nemotron_hybrid.rs"]
+mod gpu_hybrid;
+
 /// Whether `model_type` is a Nemotron-H language model, alone or behind NeMo's speech front end.
 pub fn is_model_type(mt: &str) -> bool {
     matches!(mt, "nemotron_h" | SPEECHLM)
@@ -506,11 +509,11 @@ struct Checkpoint {
 }
 
 impl NemotronSession {
-    /// A copy of the Mamba-2 states (each layer's convolution window, then its state), for
-    /// [`Self::put_mamba_states`].
-    fn mamba_states(&self) -> Vec<Vec<f32>> {
+    /// A copy of the Mamba-2 states of the layers from `first` (each layer's convolution
+    /// window, then its state), for [`Self::put_mamba_states`].
+    fn mamba_states(&self, first: usize) -> Vec<Vec<f32>> {
         let mut out = Vec::new();
-        for l in &self.layers {
+        for l in &self.layers[first..] {
             if let LayerState::Mamba { conv, ssm } = l {
                 out.push(conv.to_vec());
                 out.push(ssm.to_vec());
@@ -519,10 +522,10 @@ impl NemotronSession {
         out
     }
 
-    /// Puts back the states [`Self::mamba_states`] copied.
-    fn put_mamba_states(&mut self, from: &[Vec<f32>]) {
+    /// Puts back the states [`Self::mamba_states`] copied of the layers from `first`.
+    fn put_mamba_states(&mut self, first: usize, from: &[Vec<f32>]) {
         let mut from = from.iter();
-        for l in self.layers.iter_mut() {
+        for l in self.layers[first..].iter_mut() {
             if let LayerState::Mamba { conv, ssm } = l {
                 for d in [&mut conv[..], &mut ssm[..]] {
                     if let Some(s) = from.next().filter(|s| s.len() == d.len()) {
@@ -534,10 +537,10 @@ impl NemotronSession {
         self.gpu_kept = false;
     }
 
-    /// The sizes of the Mamba-2 states in the plan's order (each block's convolution inputs,
-    /// then its state).
-    fn mamba_sizes(&self) -> Vec<usize> {
-        self.layers
+    /// The sizes of the Mamba-2 states of the layers from `first` in the plan's order (each
+    /// block's convolution inputs, then its state).
+    fn mamba_sizes(&self, first: usize) -> Vec<usize> {
+        self.layers[first..]
             .iter()
             .flat_map(|l| match l {
                 LayerState::Mamba { conv, ssm } => vec![conv.len(), ssm.len()],
@@ -546,11 +549,11 @@ impl NemotronSession {
             .collect()
     }
 
-    /// After a device step that wrote the new Mamba-2 states to the spare set
-    /// ([`crate::gpu::decode::DecodePlan::step_aside`]): the two sets change places.
-    fn swap_spare(&mut self) {
+    /// After a device step that wrote the new Mamba-2 states of the layers from `first` to the
+    /// spare set ([`crate::gpu::decode::DecodePlan::step_aside`]): the two sets change places.
+    fn swap_spare(&mut self, first: usize) {
         let mut i = 0;
-        for l in self.layers.iter_mut() {
+        for l in self.layers[first..].iter_mut() {
             if let LayerState::Mamba { conv, ssm } = l {
                 self.spare.swap(i, conv);
                 self.spare.swap(i + 1, ssm);
@@ -766,6 +769,10 @@ pub struct NemotronModel<'a> {
     pub host_only: bool,
     /// The GPU decode plan (`crate::gpu::decode`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
+    /// The split between host and device of a model too large for its CUDA card
+    /// (`gpu_hybrid::Hybrid`), decided at the first plan asked for and looked at again while it
+    /// runs.
+    hybrid: crate::gpu::decode::HybridCell<gpu_hybrid::Hybrid>,
 }
 
 struct Loader<'a, 'c> {
@@ -1083,6 +1090,7 @@ impl<'a> NemotronModel<'a> {
             act_planes: default_act_planes(),
             host_only: false,
             gpu_plans: Default::default(),
+            hybrid: Default::default(),
         };
         model.host_only = model.device_lacks_room();
         Ok(model)
@@ -1248,6 +1256,7 @@ impl<'a> NemotronModel<'a> {
         self.head_rows = Some((rows, lin));
         // Plans compiled before have no such head.
         self.gpu_plans = Default::default();
+        self.hybrid = Default::default();
         Ok(())
     }
 
@@ -1345,23 +1354,52 @@ impl<'a> NemotronModel<'a> {
         layers: &[usize],
         feats: &mut Vec<f32>,
     ) -> Vec<f32> {
+        self.forward_host_part(sess, tokens, mm, layers, feats, None, self.layers.len())
+    }
+
+    /// [`Self::forward_capture_host`] of part of the layers, those of a split between host and
+    /// device (`gpu_hybrid`): with `back` (the first layer and the residual stream entering
+    /// it, `[t, hidden]`) from there instead of the embeddings; up to layer `upto`, whose
+    /// entering residual stream it then gives (no final norm, the session's position where it
+    /// was, the device's states as they were).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_host_part(
+        &self,
+        sess: &mut NemotronSession,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+        back: Option<(usize, Vec<f32>)>,
+        upto: usize,
+    ) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        // (A split model's host passes: no product on the device, which would copy a host
+        // layer's weights into the room its device layers need.)
+        let _cpu = crate::gpu::cpu_scope(self.hybrid.is_split());
         let _planes = self.planes();
         let c = &self.cfg;
         let h = c.hidden_size;
         let eps = c.layer_norm_epsilon as f32;
         let start = sess.pos;
         let timer = prof::start(Cat::Embed);
-        let mut x = vec![0f32; t * h];
-        // A token past the vocabulary (the audio locator, replaced below) reads row 0.
-        for_chunks(&mut x, h, t > 1, |ti, row| {
-            let tk = tokens[ti] as usize;
-            self.embed.row(if tk < c.vocab_size { tk } else { 0 }, row);
-        });
-        for (p, e) in mm {
-            x[p * h..(p + 1) * h].copy_from_slice(e);
-        }
+        let from = back.as_ref().map_or(0, |b| b.0);
+        let mut x = match back {
+            Some((_, x)) => x,
+            None => {
+                let mut x = vec![0f32; t * h];
+                // A token past the vocabulary (the audio locator, replaced below) reads row 0.
+                for_chunks(&mut x, h, t > 1, |ti, row| {
+                    let tk = tokens[ti] as usize;
+                    self.embed.row(if tk < c.vocab_size { tk } else { 0 }, row);
+                });
+                for (p, e) in mm {
+                    x[p * h..(p + 1) * h].copy_from_slice(e);
+                }
+                x
+            }
+        };
         drop(timer);
         let iv = sess.iv.active().then(|| sess.iv.clone());
         let point = |p: usize, x: &mut [f32]| {
@@ -1381,10 +1419,13 @@ impl<'a> NemotronModel<'a> {
             }
         };
         let dt_limit = (sess.dt_min, sess.dt_max);
-        sess.gpu_kept = false;
+        // (The host layers of a split pass leave the device's states alone.)
+        if upto == self.layers.len() {
+            sess.gpu_kept = false;
+        }
         let mut hn = vec![0f32; t * h];
         let mut o = vec![0f32; t * h];
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
             capture(l, &x);
             rmsnorm_f32w_rows(&x, h, &layer.norm, eps, &mut hn);
             o.fill(0.0);
@@ -1398,6 +1439,9 @@ impl<'a> NemotronModel<'a> {
             }
             add_inplace(&mut x, &o);
             point(2 * l + 2, &mut x);
+        }
+        if upto < self.layers.len() {
+            return x;
         }
         capture(self.layers.len(), &x);
         rmsnorm_f32w_rows_inplace(&mut x, h, &self.final_norm, eps);
@@ -1764,6 +1808,16 @@ impl NemotronModel<'_> {
     /// squared-ReLU experts and their shared expert, dense MLPs, the head. None when a weight
     /// cannot go to the device.
     fn gpu_graph<'s>(&'s self, rows: bool, head: bool) -> Option<crate::gpu::decode::Graph<'s>> {
+        self.gpu_graph_from(rows, head, 0)
+    }
+
+    /// [`Self::gpu_graph`] of the layers from `from` (and the head): with `from > 0` the last
+    /// layers of a split between host and device (`gpu_hybrid`), whose input is the residual
+    /// stream entering layer `from` and whose caches and states are those of its own layers.
+    fn gpu_graph_from<'s>(&'s self, rows: bool, head: bool, from: usize) -> Option<crate::gpu::decode::Graph<'s>> {
+        if from > 0 && from >= self.layers.len() {
+            return None;
+        }
         use crate::gpu::decode::{Experts, Graph, LinMode, Mamba2, Op};
         use std::borrow::Cow;
         let c = &self.cfg;
@@ -1820,7 +1874,7 @@ impl NemotronModel<'_> {
         g.input = x;
         g.hidden = hidden;
         g.n_hidden = h;
-        g.embed = Some((&self.embed, 1.0));
+        g.embed = (from == 0).then_some((&self.embed, 1.0));
         g.rope_halves = vec![0];
         let lin = |l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<Op<'s>> {
             Some(Op::Linear {
@@ -1834,7 +1888,7 @@ impl NemotronModel<'_> {
                 mode,
             })
         };
-        for layer in &self.layers {
+        for layer in &self.layers[from..] {
             g.ops.push(Op::norm(x, hn, &layer.norm, h, eps));
             match &layer.mixer {
                 Mixer::Mamba(m) => {
@@ -1990,6 +2044,9 @@ impl NemotronModel<'_> {
 
     /// The GPU decode plan, compiled on first use; None when unavailable.
     fn gpu_plan(&self, rows: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        if self.hybrid().is_some() {
+            return None;
+        }
         self.gpu_plans.get(rows as u64, || {
             let be = crate::gpu::active()?;
             let g = self.gpu_graph(rows, true);
@@ -2012,6 +2069,9 @@ impl NemotronModel<'_> {
     /// device for the whole chunk), compiled on first use; None when unavailable.
     fn gpu_prefill_plan(&self) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         let tokens = crate::qwen::prefill_plan_tokens();
+        if self.hybrid().is_some() {
+            return None;
+        }
         self.gpu_plans.get((1 << 61) | tokens as u64, || {
             let be = crate::gpu::active()?;
             let t0 = crate::clock::Instant::now();
@@ -2043,6 +2103,10 @@ impl NemotronModel<'_> {
         if !crate::qwen::prefill_gpu(if small { min } else { t }, "plan") || !self.gpu_ok(sess) {
             return None;
         }
+        // A model too large for the card: the host's blocks, then the device's (`gpu_hybrid`).
+        if let Some(hy) = self.hybrid() {
+            return self.hybrid_prefill(&hy, sess, tokens, mm);
+        }
         let plan = self.gpu_prefill_plan()?;
         let (c, h) = (&self.cfg, self.cfg.hidden_size);
         let n = plan.tokens();
@@ -2067,7 +2131,7 @@ impl NemotronModel<'_> {
             let m = n.min(t - done);
             // (The states from before the chunk: the device updates them in place, and a
             // chunk it fails part of the way must leave them as they were.)
-            let before = sess.mamba_states();
+            let before = sess.mamba_states(0);
             let ok = {
                 let _timer = prof::start(Cat::Matmul);
                 let mut kv: Vec<&mut LayerCache> = Vec::new();
@@ -2109,7 +2173,7 @@ impl NemotronModel<'_> {
                     // The states from before the chunk, and the chunk again on the device,
                     // once: the chunk that did not fail, bit for bit (the host's pass of it
                     // rounds otherwise); failing a second time, the request ends.
-                    sess.put_mamba_states(&before);
+                    sess.put_mamba_states(0, &before);
                     if !again {
                         again = true;
                         continue;
@@ -2140,6 +2204,10 @@ impl NemotronModel<'_> {
     /// [`Self::load_head_rows`].
     fn gpu_batch_plan(&self, tokens: usize, rows: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         let tokens = *[8usize, 16].iter().find(|&&n| n >= tokens)?;
+        // (A split model: its rows as one-token steps, one after the other.)
+        if self.hybrid().is_some() {
+            return None;
+        }
         self.gpu_plans.get((1 << 62) | ((rows as u64) << 32) | tokens as u64, || {
             let be = crate::gpu::active()?;
             let p = self.gpu_graph(rows, true).and_then(|g| be.decode_plan_multi(&g, tokens));
@@ -2198,7 +2266,7 @@ impl NemotronModel<'_> {
             let mut kv: Vec<&mut LayerCache> = Vec::new();
             let mut st: Vec<&mut [f32]> = Vec::new();
             if aside {
-                let sizes = s.mamba_sizes();
+                let sizes = s.mamba_sizes(0);
                 spares.push(s.spare.slices(&sizes));
             }
             for l in s.layers.iter_mut() {
@@ -2243,7 +2311,7 @@ impl NemotronModel<'_> {
         drop(spares);
         if ok && aside {
             for s in sessions.iter_mut() {
-                s.swap_spare();
+                s.swap_spare(0);
             }
         }
         drop(_timer);
@@ -2386,6 +2454,10 @@ impl NemotronModel<'_> {
         }
         // The full head's plan for a pass that wants no logits (either plan would do).
         let rows = rows && want_logits;
+        // A model too large for the card: the host's blocks, then the device's (`gpu_hybrid`).
+        if let Some(hy) = self.hybrid() {
+            return self.hybrid_step(&hy, sess, tok, want_logits, rows);
+        }
         let plan = self.gpu_plan(rows)?;
         let n_logits = match (&self.head_rows, rows) {
             (Some((r, Some(_))), true) => r.len(),
@@ -2439,7 +2511,7 @@ impl NemotronModel<'_> {
         drop(states);
         drop(kv);
         if ok && aside {
-            sess.swap_spare();
+            sess.swap_spare(0);
         }
         drop(_timer);
         sess.gpu_kept = ok;

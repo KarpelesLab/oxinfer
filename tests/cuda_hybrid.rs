@@ -8,7 +8,10 @@
 //! - the tiny Qwen3.5 (`oxinfer::qwen::tiny::write`: three Gated DeltaNet layers, then an
 //!   attention one), whose recurrent layers keep their states on the side that runs them;
 //! - a tiny Gemma 4, dense and with routed experts beside the dense MLP (26B-A4B's layout),
-//!   sliding and full attention layers on both sides.
+//!   sliding and full attention layers on both sides;
+//! - the tiny Nemotron-H (`oxinfer::nemotron::tiny`, blocks `ME*-M*`: Mamba-2, routed experts,
+//!   attention, a dense MLP), a Mamba-2 block and an attention block on each side, each
+//!   block's states and cache on the side that runs it.
 //!
 //! For each:
 //!
@@ -18,7 +21,8 @@
 //! - a short pass, which the hybrid plans do not take, is the host's and continues the same
 //!   conversation on the device;
 //! - a verification pass of drafts and batched rows give each token its one-token step's bits
-//!   (Qwen3.5: rounds of one token, the others' drafts being the host's);
+//!   (Qwen3.5: rounds of one token, the others' drafts being the host's; Nemotron-H, which
+//!   verifies no drafts: batched rows);
 //! - with the card full (`cuda::set_plan_room(false)`), a new session's passes fail on the
 //!   device, whose layers then run on the host from the host layers' output: the CPU's tokens
 //!   and logits, bit for bit.
@@ -32,6 +36,7 @@ mod isolate;
 use oxinfer::generate::TextLm;
 use oxinfer::ggml::GgmlType;
 use oxinfer::model::{Model, Quant};
+use oxinfer::nemotron::NemotronModel;
 use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
 use oxinfer::sampler::argmax;
@@ -77,6 +82,18 @@ impl Hy for Model<'_> {
     }
 }
 
+impl Hy for NemotronModel<'_> {
+    fn verify(&self, _: &mut Self::Sess, _: &[u32]) -> Option<Vec<f32>> {
+        None
+    }
+    fn device_layers(&self) -> Option<std::ops::Range<usize>> {
+        NemotronModel::device_layers(self)
+    }
+    fn vocab(&self) -> usize {
+        self.cfg.vocab_size
+    }
+}
+
 fn leak(path: &Path) -> &'static ModelFiles {
     Box::leak(Box::new(ModelFiles::open(path, true).unwrap()))
 }
@@ -89,6 +106,30 @@ fn load_qwen(path: &Path) -> QwenModel<'static> {
 fn load_gemma(path: &Path) -> Model<'static> {
     let cfg = oxinfer::config::TextConfig::load(path).unwrap();
     Model::load(cfg, leak(path), Quant::Bf16).unwrap()
+}
+
+fn load_nemotron(path: &Path) -> NemotronModel<'static> {
+    let cfg = oxinfer::nemotron::NemotronConfig::load(path).unwrap();
+    NemotronModel::load(cfg, leak(path), Quant::Bf16).unwrap()
+}
+
+/// The tiny Nemotron-H at sizes the device's kernels take (heads of 64 for the attention and
+/// Mamba-2, 128 wide, as `tests/gpu_nemotron_short.rs`), in bf16 as the release, its blocks
+/// `ME*-M*`: with the last two on the device, a Mamba-2 block and an attention block there and
+/// on the host.
+fn tiny_nemotron(dir: &Path) -> PathBuf {
+    let dir = dir.join("nemotron");
+    std::fs::create_dir_all(&dir).unwrap();
+    oxinfer::nemotron::tiny::write_engine_model(
+        &dir,
+        serde_json::json!({
+            "torch_dtype": "bfloat16", "hybrid_override_pattern": "ME*-M*",
+            "hidden_size": 128, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+            "mamba_num_heads": 4, "mamba_head_dim": 64, "n_groups": 2, "ssm_state_size": 64,
+            "intermediate_size": 128, "moe_intermediate_size": 64, "moe_shared_expert_intermediate_size": 64,
+        }),
+    );
+    dir
 }
 
 fn lcg(s: &mut u64) -> f32 {
@@ -249,7 +290,8 @@ fn host<M: Hy>(m: &M, p: &[u32]) -> Host {
     }
 }
 
-/// `k`: the drafts a verification pass takes (one token for models with recurrent layers).
+/// `k`: the drafts a verification pass takes (one token for models with recurrent layers, none
+/// for a model that verifies none).
 fn check<M: Hy>(name: &str, m: &M, p: &[u32], host: &Host, tol: f32, k: usize) {
     let (want_toks, want) = &host.greedy;
     let (toks, got) = greedy(m, p, 16);
@@ -259,6 +301,12 @@ fn check<M: Hy>(name: &str, m: &M, p: &[u32], host: &Host, tol: f32, k: usize) {
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         close(name, &format!("step {i}"), g, w, tol);
     }
+    // (The device's kernels round otherwise than the CPU's: passes that all fell back to the
+    // host would give the CPU's bits.)
+    assert!(
+        got.iter().zip(want).any(|(g, w)| bits(g) != bits(w)),
+        "{name}: every pass has the CPU's bits: none ran on the device"
+    );
     // With the card full, a new session's passes fail on the device (no room for its copies):
     // its layers on the host, from the host layers' output, as the CPU computes them.
     oxinfer::cuda::set_plan_room(false);
@@ -272,14 +320,16 @@ fn check<M: Hy>(name: &str, m: &M, p: &[u32], host: &Host, tol: f32, k: usize) {
     assert_eq!(bits(&again), bits(&got[0]), "{name}: the prompt pass again");
     // Verification of drafts: the host's layers as columns of the CPU's decode kernels, the
     // device's as rows of its multi-token plan, each token its step's bits.
-    let mut sv = m.new_session();
-    m.forward(&mut sv, p);
-    let mut ss = sv.clone();
-    let lv = m.verify(&mut sv, &toks[..k]).expect("a hybrid verification pass");
-    let v = m.vocab();
-    for j in 0..k {
-        let l = m.forward(&mut ss, &[toks[j]]);
-        assert_eq!(bits(&lv[j * v..(j + 1) * v]), bits(&l), "{name}: verified token {j}");
+    if k > 0 {
+        let mut sv = m.new_session();
+        m.forward(&mut sv, p);
+        let mut ss = sv.clone();
+        let lv = m.verify(&mut sv, &toks[..k]).expect("a hybrid verification pass");
+        let v = m.vocab();
+        for j in 0..k {
+            let l = m.forward(&mut ss, &[toks[j]]);
+            assert_eq!(bits(&lv[j * v..(j + 1) * v]), bits(&l), "{name}: verified token {j}");
+        }
     }
     // A short pass (the host's) and a step after it (the device's again).
     let mut s = m.new_session();
@@ -353,6 +403,8 @@ fn hybrid_layers_on_host_and_device() {
     let pg = prompt(45, 3, GEMMA_VOCAB as u32);
     let host_q: Vec<Host> = qwens.iter().map(|(_, path, ..)| host(&load_qwen(path), &pq)).collect();
     let host_g: Vec<Host> = gemmas.iter().map(|(_, path, ..)| host(&load_gemma(path), &pg)).collect();
+    let nemo = tiny_nemotron(&dir);
+    let host_n = host(&load_nemotron(&nemo), &pq);
     let plat = oxinfer::platform::detect();
     let Ok(Some(be)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
         eprintln!("[no GPU backend: skipped]");
@@ -368,5 +420,6 @@ fn hybrid_layers_on_host_and_device() {
     for ((name, path, tol, k), want) in gemmas.iter().zip(&host_g) {
         check(name, &load_gemma(path), &pg, want, *tol, *k);
     }
+    check("nemotron-h", &load_nemotron(&nemo), &pq, &host_n, 2e-2, 0);
     std::fs::remove_dir_all(&dir).ok();
 }
