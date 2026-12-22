@@ -2259,6 +2259,12 @@ impl LayerCache {
         assert!(!self.half, "a half KV cache read as f32");
         (&self.k, &self.v)
     }
+    /// All cached keys and values (`[len, n_kv, hd]` each), of a half cache.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn data_half(&self) -> (&[half::f16], &[half::f16]) {
+        assert!(self.half, "an f32 KV cache read as half");
+        (&self.kh, &self.vh)
+    }
     /// All cached keys and values as f32 (widened from a half cache).
     pub(crate) fn data_f32(&self) -> (std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>) {
         if !self.half {

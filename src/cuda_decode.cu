@@ -688,10 +688,59 @@ extern "C" __global__ void dadd_norm_t(const float* y, float* x, float* out, con
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
 // ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
-struct DQP { unsigned int nh, nkv, hd, half_rot, q_stride, k_off, v_off, interleaved, has_qn, has_kn, v_norm, v_from_k; float eps; unsigned int ring, _p[2]; };
+// kvh: the caches hold half rows (`gpu_kv=f16`), else f32 ones.
+struct DQP { unsigned int nh, nkv, hd, half_rot, q_stride, k_off, v_off, interleaved, has_qn, has_kn, v_norm, v_from_k; float eps; unsigned int ring, kvh, _p; };
 // The cache row of position p (`ring` of DQP / DAP).
 __device__ __forceinline__ size_t kv_row(unsigned int p, unsigned int ring) { return ring ? p % ring : p; }
-extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, float* vc, float* kout, float* vout, const float* qn,
+// ---- The caches' rows as f32 (`float`) or half (`unsigned short`, `gpu_kv=f16`): a value is
+// written rounded to nearest (clamped to half's finite range, as Metal's `kv_store`; the host's
+// uploads round alike, `kv_to_half` in `cuda_decode.rs`) and read widened exactly.
+__device__ __forceinline__ float kv_h2f(unsigned short h) {
+    float r;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+__device__ __forceinline__ unsigned short kv_f2h(float v) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(fminf(fmaxf(v, -65504.f), 65504.f)));
+    return h;
+}
+// Four consecutive values from c (16-byte aligned for f32 rows, 8 for half ones).
+__device__ __forceinline__ float4 kv_ld4(const float* c) { return *(const float4*)c; }
+__device__ __forceinline__ float4 kv_ld4(const unsigned short* c) {
+    uint2 u = *(const uint2*)c;
+    return make_float4(kv_h2f((unsigned short)(u.x & 0xffffu)), kv_h2f((unsigned short)(u.x >> 16)),
+                       kv_h2f((unsigned short)(u.y & 0xffffu)), kv_h2f((unsigned short)(u.y >> 16)));
+}
+// The two halves of a word, widened.
+__device__ __forceinline__ float2 kv_h2(unsigned int u) { return make_float2(kv_h2f((unsigned short)(u & 0xffffu)), kv_h2f((unsigned short)(u >> 16))); }
+// N consecutive values from c (N 2, 4 or a multiple of 8; aligned to N values), widened.
+template <int N> __device__ __forceinline__ void kv_ldn(const float* c, float* v) {
+    for (int d = 0; d < N; d++) v[d] = c[d];
+}
+template <int N> __device__ __forceinline__ void kv_ldn(const unsigned short* c, float* v) {
+    if constexpr (N % 8 == 0) {
+        for (int i = 0; i < N / 8; i++) {
+            uint4 u = ((const uint4*)c)[i];
+            float2 a = kv_h2(u.x), b = kv_h2(u.y), e = kv_h2(u.z), f = kv_h2(u.w);
+            v[8 * i] = a.x; v[8 * i + 1] = a.y; v[8 * i + 2] = b.x; v[8 * i + 3] = b.y;
+            v[8 * i + 4] = e.x; v[8 * i + 5] = e.y; v[8 * i + 6] = f.x; v[8 * i + 7] = f.y;
+        }
+    } else if constexpr (N == 4) {
+        uint2 u = *(const uint2*)c;
+        float2 a = kv_h2(u.x), b = kv_h2(u.y);
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    } else {
+        float2 a = kv_h2(*(const unsigned int*)c);
+        v[0] = a.x; v[1] = a.y;
+    }
+}
+// A value into a cache of f32 rows, or of half rows when h.
+__device__ __forceinline__ void kv_put(void* c, size_t i, float v, unsigned int h) {
+    if (h) ((unsigned short*)c)[i] = kv_f2h(v);
+    else ((float*)c)[i] = v;
+}
+extern "C" __global__ void dqk_rope(const float* qkv, float* qo, void* kc, void* vc, float* kout, float* vout, const float* qn,
                                     const float* kn, const float* cs, const unsigned int* sp, DQP p) {
     PDL_GO();
     PDL_WAIT();
@@ -711,7 +760,7 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, floa
     }
     size_t row = (size_t)p.nkv * hd;
     if (kind == 2) {
-        vc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
+        kv_put(vc, kv_row(pos, p.ring) * row + hh * hd + i, v, p.kvh);
         vout[hh * hd + i] = v;
         return;
     }
@@ -733,7 +782,7 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, floa
     }
     if (kind == 0) qo[hh * hd + i] = v;
     else {
-        kc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
+        kv_put(kc, kv_row(pos, p.ring) * row + hh * hd + i, v, p.kvh);
         kout[hh * hd + i] = v;
     }
 }
@@ -776,9 +825,9 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
     nsplit = (n + chunk - 1) / chunk;
     return listed;
 }
-// SEL: QSA's list of positions `idx` (block 4 of `DAP`).
-template <int D, int G, bool SEL = false>
-__device__ __forceinline__ void dattn_body(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part,
+// SEL: QSA's list of positions `idx` (block 4 of `DAP`). KT: the caches' rows (`kv_ld`).
+template <int D, int G, bool SEL = false, typename KT = float>
+__device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part,
                                            const unsigned int* sp, DAP p, const unsigned int* idx = nullptr) {
     PDL_GO();
     PDL_WAIT();
@@ -810,15 +859,27 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
         float s[G];
         for (int g = 0; g < G; g++) s[g] = NEG;
         if (j < j1) {
-            const float4* kr = (const float4*)(kc + (size_t)at(j) * rs + (size_t)kvh * HD);
+            const KT* kr = kc + (size_t)at(j) * rs + (size_t)kvh * HD;
             float4 acc[G];
             for (int g = 0; g < G; g++) acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
-            for (unsigned int d = 0; d < HD / 4; d++) {
-                float4 k4 = kr[d];
-                for (int g = 0; g < G; g++) {
-                    float4 q4 = ((const float4*)(qs + g * HD))[d];
-                    acc[g].x = fmaf(k4.x, q4.x, acc[g].x); acc[g].y = fmaf(k4.y, q4.y, acc[g].y);
-                    acc[g].z = fmaf(k4.z, q4.z, acc[g].z); acc[g].w = fmaf(k4.w, q4.w, acc[g].w);
+            // (Half rows: 8 values a load, taken 4 at a time in the f32 rows' order.)
+            constexpr unsigned int KS = sizeof(KT) == 2 ? 8 : 4;
+            for (unsigned int d0 = 0; d0 < HD / KS; d0++) {
+                float kk[KS];
+                if constexpr (KS == 8) {
+                    kv_ldn<8>(kr + 8 * d0, kk);
+                } else {
+                    float4 k4 = kv_ld4(kr + 4 * d0);
+                    kk[0] = k4.x; kk[1] = k4.y; kk[2] = k4.z; kk[3] = k4.w;
+                }
+                for (unsigned int e = 0; e < KS / 4; e++) {
+                    unsigned int d = d0 * (KS / 4) + e;
+                    float4 k4 = make_float4(kk[4 * e], kk[4 * e + 1], kk[4 * e + 2], kk[4 * e + 3]);
+                    for (int g = 0; g < G; g++) {
+                        float4 q4 = ((const float4*)(qs + g * HD))[d];
+                        acc[g].x = fmaf(k4.x, q4.x, acc[g].x); acc[g].y = fmaf(k4.y, q4.y, acc[g].y);
+                        acc[g].z = fmaf(k4.z, q4.z, acc[g].z); acc[g].w = fmaf(k4.w, q4.w, acc[g].w);
+                    }
                 }
             }
             for (int g = 0; g < G; g++) s[g] = (acc[g].x + acc[g].y) + (acc[g].z + acc[g].w);
@@ -833,11 +894,11 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
             m[g] = mn;
         }
         unsigned int nb = min(32u, j1 - base);
-        const float* vb = vc + (size_t)kvh * HD + lane * D;
+        const KT* vb = vc + (size_t)kvh * HD + lane * D;
         for (unsigned int t = 0; t < nb; t++) {
-            const float* vr = vb + (size_t)at(base + t) * rs;
+            const KT* vr = vb + (size_t)at(base + t) * rs;
             float v[D];
-            for (int d = 0; d < D; d++) v[d] = vr[d];
+            kv_ldn<D>(vr, v);
             for (int g = 0; g < G; g++) {
                 float et = __shfl_sync(0xffffffffu, e[g], t);
                 for (int d = 0; d < D; d++) o[g][d] = fmaf(et, v[d], o[g][d]);
@@ -869,9 +930,11 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
         __syncthreads();
     }
 }
-#define DATTN(D, G) \
-extern "C" __global__ void dattn_##D##_##G(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part, \
-                                           const unsigned int* sp, DAP p) { dattn_body<D, G>(q, kc, vc, out, gate, part, sp, p); }
+// (`dattnh_*`, `dattnth_*`, `dattnrh_*`: the same over caches of half rows, `gpu_kv=f16`.)
+#define DATTN_K(NAME, KT, D, G) \
+extern "C" __global__ void NAME##_##D##_##G(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part, \
+                                            const unsigned int* sp, DAP p) { dattn_body<D, G, false, KT>(q, kc, vc, out, gate, part, sp, p); }
+#define DATTN(D, G) DATTN_K(dattn, float, D, G) DATTN_K(dattnh, unsigned short, D, G)
 DATTN(2, 1) DATTN(2, 2) DATTN(2, 4) DATTN(2, 8) DATTN(4, 1) DATTN(4, 2) DATTN(4, 4) DATTN(8, 1) DATTN(8, 2) DATTN(16, 1)
 // QSA's attention (`Op::AttendSel`): over the positions `dqsa_topk` listed at idx, or all of them
 // while every block fits the budget.
@@ -1639,7 +1702,7 @@ extern "C" __global__ void dew_t(const float* a, const float* b, float* out, uns
 
 // `dqk_rope` per token: grid (nh + 2 nkv, tokens). Token j is at position sp[4 j]; its RoPE row
 // is 2 half_rot floats after the previous one's, its kout / vout rows nkv hd.
-__device__ __forceinline__ void dqk_rope_t_body(const float* qkv, float* qo, float* kc, float* vc, float* kout, float* vout,
+__device__ __forceinline__ void dqk_rope_t_body(const float* qkv, float* qo, void* kc, void* vc, float* kout, float* vout,
                                                 const float* qn, const float* kn, const float* cs, const unsigned int* sp, DQP p,
                                                 unsigned int qs, unsigned int os) {
     __shared__ float buf[512];
@@ -1664,7 +1727,7 @@ __device__ __forceinline__ void dqk_rope_t_body(const float* qkv, float* qo, flo
         else if (kind == 1) v *= kn[i];
     }
     if (kind == 2) {
-        vc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
+        kv_put(vc, kv_row(pos, p.ring) * row + hh * hd + i, v, p.kvh);
         vout[hh * hd + i] = v;
         return;
     }
@@ -1686,11 +1749,11 @@ __device__ __forceinline__ void dqk_rope_t_body(const float* qkv, float* qo, flo
     }
     if (kind == 0) qo[hh * hd + i] = v;
     else {
-        kc[kv_row(pos, p.ring) * row + hh * hd + i] = v;
+        kv_put(kc, kv_row(pos, p.ring) * row + hh * hd + i, v, p.kvh);
         kout[hh * hd + i] = v;
     }
 }
-extern "C" __global__ void dqk_rope_t(const float* qkv, float* qo, float* kc, float* vc, float* kout, float* vout, const float* qn,
+extern "C" __global__ void dqk_rope_t(const float* qkv, float* qo, void* kc, void* vc, float* kout, float* vout, const float* qn,
                                       const float* kn, const float* cs, const unsigned int* sp, DQP p, unsigned int qs, unsigned int os) {
     dqk_rope_t_body(qkv, qo, kc, vc, kout, vout, qn, kn, cs, sp, p, qs, os);
 }
@@ -1698,25 +1761,27 @@ extern "C" __global__ void dqk_rope_t(const float* qkv, float* qo, float* kc, fl
 // token, the device addresses of its keys and of its values).
 extern "C" __global__ void dqk_rope_r(const float* qkv, float* qo, const unsigned long long* kvt, float* kout, float* vout, const float* qn,
                                       const float* kn, const float* cs, const unsigned int* sp, DQP p, unsigned int qs, unsigned int os) {
-    dqk_rope_t_body(qkv, qo, (float*)kvt[2 * blockIdx.y], (float*)kvt[2 * blockIdx.y + 1], kout, vout, qn, kn, cs, sp, p, qs, os);
+    dqk_rope_t_body(qkv, qo, (void*)kvt[2 * blockIdx.y], (void*)kvt[2 * blockIdx.y + 1], kout, vout, qn, kn, cs, sp, p, qs, os);
 }
 
 // `dattn_*` for a batch of tokens: grid (head groups, 64 chunks, tokens of the batch); q, out,
 // gate and sp point at the batch's first token, `part` holds nh * 64 * (hd + 2) floats per token
 // of the batch.
-#define DATTNT(D, G) \
-extern "C" __global__ void dattnt_##D##_##G(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part, \
+#define DATTNT_K(NAME, KT, D, G) \
+extern "C" __global__ void NAME##_##D##_##G(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part, \
                                             const unsigned int* sp, DAP p, unsigned int qs, unsigned int os, unsigned int gs) { \
     size_t t = blockIdx.z; \
-    dattn_body<D, G>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
+    dattn_body<D, G, false, KT>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
+#define DATTNT(D, G) DATTNT_K(dattnt, float, D, G) DATTNT_K(dattnth, unsigned short, D, G)
 DATTNT(2, 1) DATTNT(2, 2) DATTNT(2, 4) DATTNT(2, 8) DATTNT(4, 1) DATTNT(4, 2) DATTNT(4, 4) DATTNT(8, 1) DATTNT(8, 2) DATTNT(16, 1)
 // The same over batched rows: token j attends over its own cache (`kvt` as dqk_rope_r's).
-#define DATTNR(D, G) \
-extern "C" __global__ void dattnr_##D##_##G(const float* q, const unsigned long long* kvt, float* out, const float* gate, float* part, \
+#define DATTNR_K(NAME, KT, D, G) \
+extern "C" __global__ void NAME##_##D##_##G(const float* q, const unsigned long long* kvt, float* out, const float* gate, float* part, \
                                             const unsigned int* sp, DAP p, unsigned int qs, unsigned int os, unsigned int gs) { \
     size_t t = blockIdx.z; \
-    dattn_body<D, G>(q + t * qs, (const float*)kvt[2 * t], (const float*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
-                     part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
+    dattn_body<D, G, false, KT>(q + t * qs, (const KT*)kvt[2 * t], (const KT*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
+                                part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
+#define DATTNR(D, G) DATTNR_K(dattnr, float, D, G) DATTNR_K(dattnrh, unsigned short, D, G)
 DATTNR(2, 1) DATTNR(2, 2) DATTNR(2, 4) DATTNR(2, 8) DATTNR(4, 1) DATTNR(4, 2) DATTNR(4, 4) DATTNR(8, 1) DATTNR(8, 2) DATTNR(16, 1)
 // Q8: the head's output also rounded to int8 for the int8 matvec after it (`dq8_round32`, hd a
 // multiple of 32 and blockDim of 32: a warp per block of 32), into xq / xd (the step's rows of
@@ -2587,8 +2652,10 @@ __device__ __forceinline__ float fa_lo(float a) {
     asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
     return a - r;
 }
-template <int D, int KT, bool SEL = false, bool SPLIT = false>
-__device__ __forceinline__ void dfattn_body(const float* q, const float* kc, const float* vc, float* out, const float* gate,
+// CT: the caches' rows (`kv_ld4`; half rows go to the tiles as they are, the f16 values the f32
+// rows round to).
+template <int D, int KT, bool SEL = false, bool SPLIT = false, typename CT = float>
+__device__ __forceinline__ void dfattn_body(const float* q, const CT* kc, const CT* vc, float* out, const float* gate,
                                             const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, unsigned int gs,
                                             const unsigned int* msk = nullptr, unsigned int mw = 0, unsigned int rsh = 0) {
     constexpr unsigned int LD = D + 8; // halves per shared row (ldmatrix rows on distinct banks)
@@ -2658,11 +2725,22 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
         // The tile's keys and values (rows past plast as zeros) as f16.
         for (unsigned int i = tid; i < KT * D / 4; i += 128) {
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
+            if constexpr (sizeof(CT) == 2 && !SPLIT) {
+                uint2 ku = make_uint2(0u, 0u), vu = ku;
+                if (k0 + r <= plast) {
+                    size_t kr = kv_row(k0 + r, p.ring) * rs + kvh * D + c;
+                    ku = *(const uint2*)(kc + kr);
+                    vu = *(const uint2*)(vc + kr);
+                }
+                *(uint2*)&Ks[r * LD + c] = ku;
+                *(uint2*)&Vs[r * LD + c] = vu;
+                continue;
+            }
             float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), vv = kv;
             if (k0 + r <= plast) {
                 size_t kr = kv_row(k0 + r, p.ring) * rs + kvh * D + c;
-                kv = *(const float4*)(kc + kr);
-                vv = *(const float4*)(vc + kr);
+                kv = kv_ld4(kc + kr);
+                vv = kv_ld4(vc + kr);
             }
             *(uint2*)&Ks[r * LD + c] = make_uint2(fa_pack(kv.x, kv.y), fa_pack(kv.z, kv.w));
             *(uint2*)&Vs[r * LD + c] = make_uint2(fa_pack(vv.x, vv.y), fa_pack(vv.z, vv.w));
@@ -2786,16 +2864,15 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
             }
         }
 }
-#define DFATTN(D, KT) \
-extern "C" __global__ void __launch_bounds__(128) dfattn_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
+// (`dfattnh_D`, `dfattnxh_D`: the same over caches of half rows, `gpu_kv=f16`.)
+#define DFATTN_K(NAME, CT, D, KT, SPLIT) \
+extern "C" __global__ void __launch_bounds__(128) NAME##_##D(const float* q, const CT* kc, const CT* vc, float* out, const float* gate, \
                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
-                                                             unsigned int gs) { dfattn_body<D, KT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
+                                                             unsigned int gs) { dfattn_body<D, KT, false, SPLIT, CT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
+#define DFATTN(D, KT) DFATTN_K(dfattn, float, D, KT, false) DFATTN_K(dfattnh, unsigned short, D, KT, false)
 DFATTN(64, 64) DFATTN(128, 64) DFATTN(256, 32) DFATTN(512, 16)
 // (`fax_kt` in `cuda_decode.rs`: the split kernels' key tiles.)
-#define DFATTNX(D, KT) \
-extern "C" __global__ void __launch_bounds__(128) dfattnx_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
-                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
-                                                              unsigned int gs) { dfattn_body<D, KT, false, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
+#define DFATTNX(D, KT) DFATTN_K(dfattnx, float, D, KT, true) DFATTN_K(dfattnxh, unsigned short, D, KT, true)
 DFATTNX(64, 64) DFATTNX(128, 32) DFATTNX(256, 16) DFATTNX(512, 16)
 // QSA's sparse attention over a step's tokens on the tensor cores (`Op::AttendSel`, fast prefill
 // plans): `dfattn_D` with each row's blocks from `dqsa_mask_t`.
@@ -2849,15 +2926,18 @@ __device__ __forceinline__ void fa_cpa16(void* dst, const void* src, unsigned in
     unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(n));
 }
-template <int D>
-__device__ __forceinline__ void dfattn2_body(const float* q, const float* kc, const float* vc, float* out, const float* gate,
+// CT unsigned short (`dfattn2h_D`, caches of half rows, `gpu_kv=f16`): the tiles arrive as they
+// are into two f16 buffers taken in turn (no staging nor rounding; within DFA2_SHM(D)).
+template <int D, typename CT = float>
+__device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const CT* vc, float* out, const float* gate,
                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os,
                                              unsigned int gs, unsigned int hb) {
     constexpr unsigned int LD = D + 8;
+    constexpr bool H = sizeof(CT) == 2;
     extern __shared__ __align__(16) unsigned char fa2_smem[];
     float* Kf = (float*)fa2_smem;
     float* Vf = Kf + FA_K * D;
-    unsigned short* Ks = (unsigned short*)(Vf + FA_K * D);
+    unsigned short* Ks = H ? (unsigned short*)fa2_smem : (unsigned short*)(Vf + FA_K * D);
     unsigned short* Vs = Ks + FA_K * LD;
     unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
     unsigned int tq = 128 / hb, wph = 8 / hb; // queries per block, warps per head
@@ -2892,6 +2972,20 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const float* kc, co
     klo = klo / FA_K * FA_K;
     // Tile k0's f32 keys and values into the staging buffers (rows past plast as zeros).
     auto fetch = [&](unsigned int k0) {
+        if constexpr (H) {
+            // (Into the buffer pair the MMAs do not read.)
+            unsigned short* kd = Ks == (unsigned short*)fa2_smem ? Vs + FA_K * LD : (unsigned short*)fa2_smem;
+            unsigned short* vd = kd + FA_K * LD;
+            for (unsigned int i = tid; i < FA_K * D / 8; i += 256) {
+                unsigned int r = i / (D / 8), c = 8 * (i % (D / 8));
+                bool in = k0 + r <= plast;
+                size_t off = in ? kv_row(k0 + r, p.ring) * rs + kvh * D + c : 0;
+                fa_cpa16(kd + r * LD + c, kc + off, in ? 16u : 0u);
+                fa_cpa16(vd + r * LD + c, vc + off, in ? 16u : 0u);
+            }
+            asm volatile("cp.async.commit_group;");
+            return;
+        }
         for (unsigned int i = tid; i < FA_K * D / 4; i += 256) {
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
             bool in = k0 + r <= plast;
@@ -2902,6 +2996,12 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const float* kc, co
         asm volatile("cp.async.commit_group;");
     };
     auto convert = [&]() {
+        if constexpr (H) {
+            // (The other buffer pair, now in, is the one the MMAs read.)
+            Ks = Ks == (unsigned short*)fa2_smem ? Vs + FA_K * LD : (unsigned short*)fa2_smem;
+            Vs = Ks + FA_K * LD;
+            return;
+        }
         for (unsigned int i = tid; i < FA_K * D / 4; i += 256) {
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
             float4 kv = *(const float4*)(Kf + r * D + c), vv = *(const float4*)(Vf + r * D + c);
@@ -3020,8 +3120,9 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const float* kc, co
             }
         }
 }
-#define DFATTN2(D) \
-extern "C" __global__ void __launch_bounds__(256) dfattn2_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
+#define DFATTN2_K(NAME, CT, D) \
+extern "C" __global__ void __launch_bounds__(256) NAME##_##D(const float* q, const CT* kc, const CT* vc, float* out, const float* gate, \
                                                               const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
-                                                              unsigned int gs, unsigned int hb) { dfattn2_body<D>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, hb); }
+                                                              unsigned int gs, unsigned int hb) { dfattn2_body<D, CT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, hb); }
+#define DFATTN2(D) DFATTN2_K(dfattn2, float, D) DFATTN2_K(dfattn2h, unsigned short, D)
 DFATTN2(64) DFATTN2(128)

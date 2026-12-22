@@ -310,8 +310,8 @@ fn cut_back_across_the_rings_is_a_new_session() {
         Model::load(cfg, &files, quant).unwrap()
     };
     for quant in [Quant::Bf16, Quant::Q8] {
-        // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`, Metal;
-        // CUDA keeps f32 rows): the logits of the wrapping steps of each.
+        // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`): the
+        // logits of the wrapping steps of each.
         let (mut by_kv, mut bytes_by_kv) = (Vec::new(), Vec::new());
         for half in [false, true] {
             oxinfer::gpu::set_kv_half(Some(half));
@@ -350,14 +350,16 @@ fn cut_back_across_the_rings_is_a_new_session() {
             bytes_by_kv.push(ring_bytes);
         }
         oxinfer::gpu::set_kv_half(None);
-        // On Metal the half rows round the keys and values: other logits, so the half kernels
-        // ran. CUDA has no half copies (`gpu_kv` is Metal's): f32 rows either way, the same
-        // logits and bytes; a CUDA build that keeps half rows must make this the Metal check.
-        if cfg!(any(target_os = "macos", target_os = "ios")) {
-            assert!(by_kv[0] != by_kv[1], "{quant:?}: the half caches gave the f32 ones' logits");
-        } else {
-            assert!(by_kv[0] == by_kv[1], "{quant:?}: gpu_kv=f16 changed CUDA's logits");
-            assert!(bytes_by_kv[0] == bytes_by_kv[1], "{quant:?}: gpu_kv=f16 changed CUDA's copies");
+        // The half rows round the keys and values: other logits, so the half kernels ran (and
+        // within each mode the checks above held: rows, chains, verification and cut-backs give
+        // the one-token steps' bits). On CUDA the half copies take half the bytes.
+        assert!(by_kv[0] != by_kv[1], "{quant:?}: the half caches gave the f32 ones' logits");
+        if let [Some(f), Some(h)] = bytes_by_kv[..] {
+            eprintln!("{quant:?}: device copies of a 381-position session in rings: {f} bytes as f32 rows, {h} as half rows");
+            assert!(
+                2 * h <= f + 2 * 256 * 10,
+                "{quant:?}: the half copies are not half the f32 ones ({h} against {f})"
+            );
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();

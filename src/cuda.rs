@@ -6529,6 +6529,155 @@ mod tests {
         assert!(!be.matvec_rows(&x, 1, 128, &mut jobs), "affine Q4 has no matvec_rows kernel");
     }
 
+    /// The attention kernels over caches of half rows (`gpu_kv=f16`: `dattnh_*`, `dattnth_*`,
+    /// `dfattnh_D`, `dfattnxh_D`, `dfattn2h_D`) give their f32 kernels' bits over f32 rows that
+    /// hold the same half values: one token (split over chunks and not), a step's tokens,
+    /// rings, windows, every head dimension and grouping the plans take.
+    #[test]
+    fn half_cache_attention_matches_f32_rows_of_its_values() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        use super::decode::AttnP as Dap;
+        let up = |v: &[u8]| be.upload_bytes(v.as_ptr(), v.len()).unwrap();
+        let f32b = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let alloc0 = |bytes: usize| -> u64 {
+            let z = vec![0u8; bytes];
+            up(&z)
+        };
+        let down = |d: u64, n: usize| {
+            let mut y = vec![0f32; n];
+            assert!(be.dtoh(&mut y, d));
+            y.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()
+        };
+        let ptr = |v: &u64| v as *const _ as *mut c_void;
+        let mut seed = 5u64;
+        // (head dimension, query heads, KV heads, cached positions with the step's, step's
+        // tokens, window, ring rows)
+        for (hd, nh, nkv, len, t, window, ring) in [
+            (64usize, 8usize, 2usize, 200usize, 1usize, 0u32, 0u32),
+            (128, 32, 8, 1500, 1, 0, 0),
+            (128, 16, 2, 900, 1, 300, 400),
+            (256, 8, 1, 700, 1, 0, 0),
+            (256, 2, 1, 333, 1, 0, 0),
+            (512, 4, 1, 300, 1, 0, 0),
+            (64, 8, 1, 300, 5, 0, 0),
+            (128, 32, 8, 640, 130, 0, 0),
+            (128, 8, 2, 700, 100, 128, 0),
+            (256, 8, 2, 400, 70, 0, 0),
+            (512, 4, 1, 200, 33, 0, 0),
+        ] {
+            let d = hd / 32;
+            let rep = nh / nkv;
+            let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
+            let rows = if ring > 0 { ring as usize } else { len };
+            let n = rows * nkv * hd;
+            // Half values (a few larger ones), and the f32 rows holding them.
+            let kh: Vec<half::f16> = (0..2 * n)
+                .map(|i| half::f16::from_f32(rnd(&mut seed) * if i % 97 == 0 { 40.0 } else { 3.0 }))
+                .collect();
+            let kf: Vec<f32> = kh.iter().map(|h| h.to_f32()).collect();
+            let hb: Vec<u8> = kh.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let (dkf, dvf) = (up(&f32b(&kf[..n])), up(&f32b(&kf[n..])));
+            let (dkh, dvh) = (up(&hb[..2 * n]), up(&hb[2 * n..]));
+            let (qs, os, gs) = (nh * hd + 64, nh * hd + 32, nh * hd);
+            let q: Vec<f32> = (0..t * qs).map(|_| rnd(&mut seed)).collect();
+            let gate: Vec<f32> = (0..t * gs).map(|_| rnd(&mut seed) * 4.0).collect();
+            let (dq, dg) = (up(&f32b(&q)), up(&f32b(&gate)));
+            let pos0 = len - t;
+            let sp: Vec<u32> = (0..t).flat_map(|j| [(pos0 + j) as u32, pos0 as u32, t as u32, j as u32]).collect();
+            let dsp = up(&sp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            let p = Dap {
+                nh: nh as u32,
+                nkv: nkv as u32,
+                window,
+                has_gate: (t % 2) as u32,
+                g_stride: hd as u32,
+                block: 0,
+                scale: 1.0 / (hd as f32).sqrt(),
+                _q: 0,
+                ring,
+            };
+            let pl = t * nh * 64 * (hd + 2);
+            let (tt, qsu, osu, gsu) = (t as u32, qs as u32, os as u32, gs as u32);
+            // Per kind: (f32 kernel, half kernel) over the f32 rows, over the half rows.
+            let mut kinds: Vec<(String, String)> = vec![if t == 1 {
+                (format!("dattn_{d}_{grp}"), format!("dattnh_{d}_{grp}"))
+            } else {
+                (format!("dattnt_{d}_{grp}"), format!("dattnth_{d}_{grp}"))
+            }];
+            if t > 1 && ring == 0 {
+                kinds.push((format!("dfattn_{hd}"), format!("dfattnh_{hd}")));
+                kinds.push((format!("dfattnx_{hd}"), format!("dfattnxh_{hd}")));
+                if matches!(hd, 64 | 128) {
+                    kinds.push((format!("dfattn2_{hd}"), format!("dfattn2h_{hd}")));
+                }
+            }
+            for (kf_name, kh_name) in &kinds {
+                let mut outs = Vec::new();
+                for (name, kc, vc) in [(kf_name, dkf, dvf), (kh_name, dkh, dvh)] {
+                    let f = be.func(name).unwrap();
+                    let (out, part) = (alloc0(t * os * 4), alloc0(pl * 4));
+                    let ok = if name.starts_with("dattn") {
+                        let mut a = vec![ptr(&dq), ptr(&kc), ptr(&vc), ptr(&out), ptr(&dg), ptr(&part), ptr(&dsp)];
+                        a.push(&p as *const _ as *mut c_void);
+                        if t > 1 {
+                            a.extend([
+                                &qsu as *const _ as *mut c_void,
+                                &osu as *const _ as *mut c_void,
+                                &gsu as *const _ as *mut c_void,
+                            ]);
+                            let grid = ((nh / grp) as u32, 64, t as u32);
+                            be.launch3(f, grid, 256, &mut a)
+                        } else {
+                            be.launch(f, ((nh / grp) as u32, 64), 256, &mut a)
+                        }
+                    } else {
+                        let hbk = dfattn2_heads(nh, nkv);
+                        let mut a = [
+                            ptr(&dq),
+                            ptr(&kc),
+                            ptr(&vc),
+                            ptr(&out),
+                            ptr(&dg),
+                            ptr(&dsp),
+                            &p as *const _ as *mut c_void,
+                            &tt as *const _ as *mut c_void,
+                            &qsu as *const _ as *mut c_void,
+                            &osu as *const _ as *mut c_void,
+                            &gsu as *const _ as *mut c_void,
+                            &hbk as *const _ as *mut c_void,
+                        ];
+                        if name.starts_with("dfattn2") {
+                            assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn2_shmem(hd) as c_int) }, 0);
+                            let grid = ((t as u32).div_ceil(128 / hbk), nh as u32 / hbk, 1);
+                            be.launch_shm(f, grid, 256, dfattn2_shmem(hd), &mut a)
+                        } else if dfattn_shmem(hd) != 0 {
+                            assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn_shmem(hd) as c_int) }, 0);
+                            let grid = ((t as u32).div_ceil(64), nh as u32, 1);
+                            be.launch_shm(f, grid, 128, dfattn_shmem(hd), &mut a[..11])
+                        } else {
+                            be.launch(f, ((t as u32).div_ceil(64), nh as u32), 128, &mut a[..11])
+                        }
+                    };
+                    assert!(ok, "{name}: launch");
+                    unsafe { be.cu.cuCtxSynchronize() };
+                    outs.push((down(out, t * os), down(part, pl)));
+                    for d in [out, part] {
+                        unsafe { be.cu.cuMemFree_v2(d) };
+                    }
+                }
+                let what = format!("{kh_name} (hd {hd}, heads {nh}/{nkv}, {len} positions, {t} tokens, window {window}, ring {ring})");
+                // (Split over chunks, the partials only.)
+                assert!(outs[0].0.iter().chain(&outs[0].1).any(|&b| b != 0), "{what}: no output");
+                assert!(outs[0].0 == outs[1].0, "{what}: outputs differ from the f32 kernel's");
+                assert!(outs[0].1 == outs[1].1, "{what}: partials differ from the f32 kernel's");
+            }
+            for ptr in [dkf, dvf, dkh, dvh, dq, dg, dsp] {
+                unsafe { be.cu.cuMemFree_v2(ptr) };
+            }
+        }
+    }
+
     /// Timing of the prefill attention kernels (`FATTN_SHAPES=d:nh:nkv:t:pos0,...`, default
     /// Qwen3-8B's heads at 512 tokens after 0 and 1536 cached; `FATTN_KERNELS=dfattn,...`):
     /// best of 15 rounds of 20 launches each.

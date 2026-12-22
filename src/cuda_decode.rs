@@ -217,7 +217,9 @@ struct QkP {
     eps: f32,
     /// Rows of the cache's ring (0: a row per position), [`kv_rings`].
     ring: u32,
-    _p: [u32; 2],
+    /// 1: the cache holds half rows ([`kv_half_caches`]).
+    kvh: u32,
+    _p: u32,
 }
 
 /// `DAP` of `cuda_decode.cu` (the attention kernels' parameters; the kernel tests build it too).
@@ -768,6 +770,8 @@ pub(super) struct CudaPlan<'b> {
     /// Per KV cache: the rows of its device copy's ring (0: a row per position) and the window
     /// its readers attend over ([`kv_rings`]).
     ring: Vec<usize>,
+    /// Per KV cache: whether its device copy holds half rows ([`kv_half_caches`]).
+    kv_half: Vec<bool>,
     kv_window: Vec<usize>,
     states: Vec<usize>,
     /// Pinned host memory for the recurrent states on their way down (copies from device memory
@@ -1855,9 +1859,15 @@ struct Mirror {
     /// The positions up to which the steps since the last sync may have written (a ring's rows
     /// of positions before `hi - ring` hold later ones).
     hi: usize,
+    /// Half rows rather than f32 ones ([`kv_half_caches`]).
+    half: bool,
 }
 
 impl Mirror {
+    /// Bytes of a value.
+    fn esz(&self) -> usize {
+        if self.half { 2 } else { 4 }
+    }
     /// Rows of the copy when made for `cap` positions.
     fn rows(&self, cap: usize) -> usize {
         if self.ring > 0 { cap.min(self.ring) } else { cap }
@@ -2176,6 +2186,7 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
     }
     for (d, g) in [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)] {
         v.push(format!("dattn_{d}_{g}"));
+        v.push(format!("dattnh_{d}_{g}"));
     }
     v
 }
@@ -2442,6 +2453,7 @@ impl CudaBackend {
         }
         let mt = tokens > 1;
         let ring = kv_rings(g, tokens);
+        let kv_half = kv_half_caches(g);
         // The matmuls as GEMMs over the step's tokens: a prefill plan's all, a fast multi-token
         // plan's by format.
         let gemm = pf || fast_mt;
@@ -2977,7 +2989,8 @@ impl CudaBackend {
                                 v_from_k: v_from_k as u32,
                                 eps,
                                 ring: if nkv > 0 { ring[kv] as u32 } else { 0 },
-                                _p: [0; 2],
+                                kvh: (nkv > 0 && kv_half[kv]) as u32,
+                                _p: 0,
                             },
                         });
                     }
@@ -3107,20 +3120,22 @@ impl CudaBackend {
                             Some((causal, w)) => (w, 1 | (causal as u32) << 1),
                             None => (window.unwrap_or(0), 0),
                         };
+                        // (`dattnh_*` and the others' `h` variants: over half rows.)
+                        let h = if kv_half[kv] { "h" } else { "" };
                         ops.push(COp::Attn {
-                            f: self.func(&format!("dattn_{d}_{grp}"))?,
+                            f: self.func(&format!("dattn{h}_{d}_{grp}"))?,
                             ft: if mt {
-                                self.func(&format!("dattnt_{d}_{grp}"))?
+                                self.func(&format!("dattnt{h}_{d}_{grp}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fr: if mt && !pf {
-                                self.func(&format!("dattnr_{d}_{grp}"))?
+                                self.func(&format!("dattnr{h}_{d}_{grp}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fa: if (fast_attn || split_attn) && (matches!(hd, 64 | 128 | 256) || (hd == 512 && fattn_512())) {
-                                let f = self.func(&format!("{fa_name}_{hd}"))?;
+                                let f = self.func(&format!("{fa_name}{h}_{hd}"))?;
                                 // (Head dimension 512: its tiles are dynamic shared memory.)
                                 let shm = crate::cuda::dfattn_shmem(hd) as std::ffi::c_int;
                                 (shm == 0 || unsafe { self.cu.cuFuncSetAttribute(f, 8, shm) } == 0).then_some(f)?
@@ -3129,7 +3144,7 @@ impl CudaBackend {
                             },
                             fa2_from: fattn2_from(hd),
                             fa2: if fast_attn && matches!(hd, 64 | 128) {
-                                let f = self.func(&format!("dfattn2_{hd}"))?;
+                                let f = self.func(&format!("dfattn2{h}_{hd}"))?;
                                 // Its tiles take more than the 48 KB of shared memory a block
                                 // gets by default.
                                 let shm = crate::cuda::dfattn2_shmem(hd) as std::ffi::c_int;
@@ -4186,6 +4201,8 @@ impl CudaBackend {
                 .chain([usize::MAX])
                 .chain(ring.iter().copied())
                 .chain([usize::MAX])
+                .chain(kv_half.iter().map(|&h| h as usize))
+                .chain([usize::MAX])
                 .chain(g.states.iter().copied())
                 .fold(0xcbf29ce484222325u64, |h, v| (h ^ v as u64).wrapping_mul(0x100000001b3));
         let ops_len = ops.len();
@@ -4236,6 +4253,7 @@ impl CudaBackend {
             rope_halves: g.rope_halves.clone(),
             kv: g.kv.clone(),
             ring,
+            kv_half,
             kv_window: (0..g.kv.len()).map(|i| g.kv_window.get(i).copied().unwrap_or(0)).collect(),
             states: g.states.clone(),
             copy_stream: {
@@ -4465,6 +4483,50 @@ fn kv_rings(g: &Graph, tokens: usize) -> Vec<usize> {
     crate::gpu::decode::kv_rings(g, if tokens > slack { 0 } else { slack })
 }
 
+/// Per KV cache of `g`, whether its device copy holds half rows rather than f32 ones
+/// (`gpu_kv=f16`, [`crate::gpu::set_kv_half`]): every plan of a model decides alike (the
+/// plans share a session's copies, [`CudaPlan::layout`]). Not with [`crate::gpu::exact_attention`]
+/// (nor so [`crate::gpu::exact`]), and not the caches QSA reads (`Op::QsaKey`, `Op::QsaSelect`,
+/// `Op::AttendSel`: their kernels read f32 rows), as on Metal.
+fn kv_half_caches(g: &Graph) -> Vec<bool> {
+    let on = crate::gpu::kv_half_enabled() && !crate::gpu::exact_attention();
+    let mut h = vec![on; g.kv.len()];
+    for op in &g.ops {
+        if let Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } = *op
+            && let Some(x) = h.get_mut(kv)
+        {
+            *x = false;
+        }
+    }
+    h
+}
+
+/// `src` rounded to half rows into `dst` (replacing what it held) as the kernels' `kv_f2h`
+/// rounds them: to nearest even, clamped to half's finite range. By all threads when long.
+fn kv_to_half(src: &[f32], dst: &mut Vec<half::f16>) {
+    const CHUNK: usize = 1 << 15;
+    dst.clear();
+    dst.resize(src.len(), half::f16::ZERO);
+    let d = dst.as_mut_ptr() as usize;
+    let n = src.len();
+    let job = |i: usize| {
+        let a = i * CHUNK;
+        let len = CHUNK.min(n - a);
+        // SAFETY: chunk `i` of `dst`, written by this job only.
+        let out = unsafe { std::slice::from_raw_parts_mut((d as *mut half::f16).add(a), len) };
+        for (o, &v) in out.iter_mut().zip(&src[a..a + len]) {
+            *o = half::f16::from_f32(v.clamp(-65504.0, 65504.0));
+        }
+    };
+    if n <= CHUNK {
+        if n > 0 {
+            job(0);
+        }
+    } else {
+        crate::pool::run(n.div_ceil(CHUNK), &job);
+    }
+}
+
 /// Positions of a session's device KV copies when they must hold `need` and hold `cap` now:
 /// the host caches' rule ([`crate::model::kv_grow`]: an eighth more than `need`, a quarter more
 /// than `cap` at least), 256 at least. (It was the next power of two of `need`: a 33,000-token
@@ -4506,7 +4568,7 @@ impl CudaPlan<'_> {
                     .kv
                     .iter()
                     .zip(&slot.kv)
-                    .map(|(&(n, hd), m)| (m.rows(cap) * n * hd * 4).next_multiple_of(256))
+                    .map(|(&(n, hd), m)| (m.rows(cap) * n * hd * m.esz()).next_multiple_of(256))
                     .collect();
                 let bytes = 2 * sizes.iter().sum::<usize>();
                 (sizes, bytes)
@@ -4560,10 +4622,10 @@ impl CudaPlan<'_> {
                 let (nk, nv) = if wraps { (m.ring, m.ring) } else { (sks[i], keep) };
                 unsafe {
                     if nk > 0 && m.k != 0 {
-                        cu.cuMemcpyDtoD_v2(k, m.k, nk * row * 4);
+                        cu.cuMemcpyDtoD_v2(k, m.k, nk * row * m.esz());
                     }
                     if nv > 0 && m.v != 0 {
-                        cu.cuMemcpyDtoD_v2(v, m.v, nv * row * 4);
+                        cu.cuMemcpyDtoD_v2(v, m.v, nv * row * m.esz());
                     }
                 }
                 (m.k, m.v, m.cap, m.synced) = (k, v, cap, keep);
@@ -4600,19 +4662,48 @@ impl CudaPlan<'_> {
                 }
             }
             if m.synced < c.len {
-                let (hk, hv) = c.data();
                 if trace() {
                     eprintln!(
                         "[cuda decode: KV cache {i}: keys of positions {sk} to {}, values from {} up]",
                         c.len, m.synced
                     );
                 }
-                for (src, dst, from) in [(hk, m.k, sk), (hv, m.v, m.synced)] {
-                    for (p, r, n) in crate::gpu::decode::ring_runs(from, c.len, m.ring) {
-                        if !self.be.htod(dst + (r * row * 4) as u64, &src[p * row..(p + n) * row]) {
-                            return false;
-                        }
+                let es = m.esz();
+                let runs = [(m.k, sk), (m.v, m.synced)].map(|(dst, from)| (dst, crate::gpu::decode::ring_runs(from, c.len, m.ring)));
+                // (Half rows from a half cache as they are; from an f32 one rounded as the
+                // kernels round them, `kv_to_half`.)
+                let ok = match (m.half, c.is_half()) {
+                    (false, false) => {
+                        let (hk, hv) = c.data();
+                        runs.into_iter().zip([hk, hv]).all(|((dst, mut rr), src)| {
+                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[p * row..(p + n) * row]))
+                        })
                     }
+                    (true, true) => {
+                        let (hk, hv) = c.data_half();
+                        runs.into_iter().zip([hk, hv]).all(|((dst, mut rr), src)| {
+                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[p * row..(p + n) * row]))
+                        })
+                    }
+                    (true, false) => {
+                        let (hk, hv) = c.data();
+                        let mut tmp = Vec::new();
+                        runs.into_iter().zip([hk, hv]).all(|((dst, mut rr), src)| {
+                            rr.all(|(p, r, n)| {
+                                kv_to_half(&src[p * row..(p + n) * row], &mut tmp);
+                                self.be.htod(dst + (r * row * es) as u64, &tmp)
+                            })
+                        })
+                    }
+                    (false, true) => {
+                        let (hk, hv) = c.data_f32();
+                        runs.into_iter().zip([&*hk, &*hv]).all(|((dst, mut rr), src)| {
+                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[p * row..(p + n) * row]))
+                        })
+                    }
+                };
+                if !ok {
+                    return false;
                 }
                 m.synced = c.len;
             }
@@ -4634,7 +4725,8 @@ impl CudaPlan<'_> {
                 kv: self
                     .ring
                     .iter()
-                    .map(|&ring| Mirror {
+                    .zip(&self.kv_half)
+                    .map(|(&ring, &half)| Mirror {
                         k: 0,
                         v: 0,
                         cap: 0,
@@ -4642,6 +4734,7 @@ impl CudaPlan<'_> {
                         ring,
                         lo: 0,
                         hi: 0,
+                        half,
                     })
                     .collect(),
                 kv_arena: 0,
@@ -7733,7 +7826,8 @@ impl CudaPlan<'_> {
             .kv
             .iter()
             .zip(&self.ring)
-            .map(|(&(n, hd), &r)| (if r > 0 { least.min(r) } else { least } * n * hd * 4).next_multiple_of(256))
+            .zip(&self.kv_half)
+            .map(|((&(n, hd), &r), &h)| (if r > 0 { least.min(r) } else { least } * n * hd * if h { 2 } else { 4 }).next_multiple_of(256))
             .sum::<usize>();
         let cu = &self.be.cu;
         // What the request's other slots gave up while it waits ([`crate::gpu::decode::beside`]):
