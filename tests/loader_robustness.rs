@@ -6,6 +6,13 @@
 //! `--ignored`, `LOADER_FUZZ_SECS` seconds, 60 by default) mutates the tiny fixtures of the
 //! families' tests with a fixed seed and runs every parser on each mutant, under
 //! `catch_unwind`, with the allocations of the thread counted (this binary's allocator).
+//!
+//! The ignored `sweep_*` tests load and run each family's tiny folder once per mutation of one
+//! kind: config numbers (`sweep_model_configs`, `sweep_media_configs`), GGUF metadata
+//! (`sweep_gguf_metadata`), Demucs's constructor arguments (`sweep_demucs_kwargs`), tokenizer
+//! and vocabulary files (`sweep_tokenizer_files`) and tensor shapes (`sweep_tensor_shapes`).
+//! `SWEEP_ONLY=<family,...>`, `SWEEP_FROM=<family>`, `SWEEP_CASE=<substring>` (the last two
+//! where supported) and `SWEEP_VERBOSE=1` narrow and trace them.
 
 use oxinfer::gguf;
 use oxinfer::safetensors::{ModelFiles, SafeTensors};
@@ -1771,6 +1778,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::nemotron_image::tiny::run_vit),
     );
     add(
+        "nemotron-image",
+        &|d| oxinfer::nemotron_image::tiny::write_pipeline(d).unwrap(),
+        Box::new(oxinfer::nemotron_image::tiny::run_pipeline),
+    );
+    add(
         "moss-transformer",
         &|d| oxinfer::moss_image::tiny::write_transformer(d).unwrap(),
         Box::new(oxinfer::moss_image::tiny::run_transformer),
@@ -1784,6 +1796,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         "bagel",
         &|d| oxinfer::bagel::tiny::write(d).unwrap(),
         Box::new(oxinfer::bagel::tiny::run),
+    );
+    add(
+        "bagel-pipeline",
+        &|d| oxinfer::bagel::tiny::write_pipeline(d).unwrap(),
+        Box::new(oxinfer::bagel::tiny::run_pipeline),
     );
     add(
         "janus-llm",
@@ -2653,6 +2670,16 @@ fn gguf_cases(t: u32, v: &[u8]) -> Vec<GgufCase> {
                 put_str(&mut b, s);
                 out.push((format!("{s:?}"), Some((8, b))));
             }
+            // A tokenizer.json carried as a string (Zonos's backbone): its ids, tokens and merges.
+            if let Ok(j) = serde_json::from_slice::<Value>(&v[8..])
+                && j.get("model").is_some()
+            {
+                for (what, m) in tokenizer_json_cases(&j) {
+                    let mut b = Vec::new();
+                    put_str(&mut b, &m.to_string());
+                    out.push((format!("tokenizer {what}"), Some((8, b))));
+                }
+            }
         }
         9 => {
             let et = u32::from_le_bytes(v[..4].try_into().unwrap());
@@ -2677,6 +2704,26 @@ fn gguf_cases(t: u32, v: &[u8]) -> Vec<GgufCase> {
                 cut.extend((n - 1).to_le_bytes());
                 cut.extend(&v[12..at]);
                 out.push(("last entry dropped".into(), Some((9, cut))));
+            }
+            // Strings (a vocabulary's tokens, its merges): the first entry emptied, huge, made
+            // the second's (a duplicate token) or a merge of unknown tokens.
+            if n > 1 && et == 8 {
+                let mut at = 12;
+                gguf_skip(v, &mut at, 8);
+                let (first_end, mut second_end) = (at, at);
+                gguf_skip(v, &mut second_end, 8);
+                let second = String::from_utf8_lossy(&v[first_end + 8..second_end]).to_string();
+                for (what, s) in [
+                    ("\"\"", String::new()),
+                    ("huge", huge_str()),
+                    ("the second", second),
+                    ("\"zz qq\"", "zz qq".into()),
+                ] {
+                    let mut b = v[..12].to_vec();
+                    put_str(&mut b, &s);
+                    b.extend(&v[first_end..]);
+                    out.push((format!("[0] = {what}"), Some((9, b))));
+                }
             }
             // Numbers: the first entry set to edge values.
             if n > 0 && matches!(et, 0..=6 | 10..=12) {
@@ -2882,6 +2929,781 @@ fn sweep_gguf_metadata() {
                     failures.push(format!("{case}: {e}"));
                 }
             }
+        }
+    }
+    std::panic::set_hook(prev);
+    eprintln!("{runs} loads ({loaded} ran) in {:?}, {} failures", start.elapsed(), failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tokenizer and vocabulary files: their ids, tokens and merges against the tables they index
+
+/// Whether `p` is a tokenizer or vocabulary file (`tokenizer.json` and its config, CLIP's
+/// `vocab.json` + `merges.txt`, WordPiece's `vocab.txt`, Tekken, tiktoken, SentencePiece).
+fn is_tokenizer_file(p: &Path) -> bool {
+    let name = p.file_name().unwrap().to_string_lossy();
+    [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "vocab.txt",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "tekken.json",
+        "tiktoken.model",
+        "spiece.model",
+        "tokenizer.model",
+    ]
+    .contains(&name.as_ref())
+        || name.ends_with(".tiktoken")
+}
+
+/// The tokenizer files of a model folder ([`is_tokenizer_file`]), recursively.
+fn tokenizer_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if is_tokenizer_file(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A string past any token's length (a merge, a token, a template of 64 KiB).
+fn huge_str() -> String {
+    "ab".repeat(1 << 15)
+}
+
+/// The mutations of a tokenizer JSON file: each id set past the vocabulary, negative, past u32
+/// or to another type; each token emptied, made huge or unknown; each list emptied or with its
+/// first entry twice; each key removed. Long lists and maps (vocabularies, merges, added
+/// tokens): their first two entries and their last.
+fn tokenizer_json_cases(base: &Value) -> Vec<(String, Value)> {
+    fn walk(v: &Value, at: String, out: &mut Vec<(String, Option<Value>)>) {
+        let numbers = [
+            json!(0),
+            json!(-1),
+            json!(1u64 << 20),
+            json!(u32::MAX),
+            json!(1u64 << 32),
+            json!(1.5),
+            json!("0"),
+            Value::Null,
+        ];
+        let strings = [
+            json!(""),
+            json!(huge_str()),
+            json!("<nope> zz"),
+            json!("{{ x"),
+            json!(5),
+            Value::Null,
+        ];
+        let mut set = |vals: &[Value]| out.extend(vals.iter().map(|x| (at.clone(), Some(x.clone()))));
+        match v {
+            Value::Number(_) => set(&numbers),
+            Value::String(_) => set(&strings),
+            Value::Bool(b) => set(&[json!(!b), json!("true")]),
+            Value::Null => set(&[json!(0), json!(""), json!([]), json!({})]),
+            Value::Array(a) => {
+                set(&[json!([]), json!(5), json!({})]);
+                if let Some(first) = a.first() {
+                    let mut twice = a.clone();
+                    twice.insert(1, first.clone());
+                    out.push((format!("{at} (first twice)"), Some(Value::Array(twice))));
+                }
+                let n = a.len();
+                for i in [0, 1, n.saturating_sub(1)]
+                    .into_iter()
+                    .filter(|&i| i < n)
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    walk(&a[i], format!("{at}/{i}"), out);
+                }
+            }
+            Value::Object(m) => {
+                set(&[json!({}), json!(5), json!([])]);
+                let n = m.len();
+                // (A vocabulary: its first two entries, its last, the prompts' letters and the
+                // first few markup tokens the chat templates write.)
+                let mut markup = 0;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    let used = ["a", "b", "\u{120}", "\u{2581}"].contains(&k.as_str())
+                        || (k.starts_with('<') && k.len() > 2 && {
+                            markup += 1;
+                            markup <= 4
+                        });
+                    if n > 16 && i >= 2 && i + 1 < n && !used {
+                        continue;
+                    }
+                    let p = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                    out.push((p.clone(), None));
+                    walk(v, p, out);
+                }
+            }
+        }
+    }
+    let mut cases = Vec::new();
+    walk(base, String::new(), &mut cases);
+    cases
+        .into_iter()
+        .filter(|(p, _)| !p.is_empty())
+        .map(|(p, v)| {
+            let mut c = base.clone();
+            let what = match &v {
+                None => format!("{p} removed"),
+                Some(x) => {
+                    let s = x.to_string();
+                    format!(
+                        "{p} = {}",
+                        if s.len() > 40 {
+                            format!("{}.. ({} bytes)", &s[..20], s.len())
+                        } else {
+                            s
+                        }
+                    )
+                }
+            };
+            let p = p.trim_end_matches(" (first twice)");
+            match v {
+                None => {
+                    let (parent, key) = p.rsplit_once('/').unwrap();
+                    let parent = if parent.is_empty() { Some(&mut c) } else { c.pointer_mut(parent) };
+                    if let Some(Value::Object(m)) = parent {
+                        m.remove(&key.replace("~1", "/").replace("~0", "~"));
+                    }
+                }
+                Some(x) => *c.pointer_mut(p).unwrap() = x,
+            }
+            (what, c)
+        })
+        .collect()
+}
+
+/// The mutations of a line-based vocabulary (`merges.txt`, `vocab.txt`, tiktoken's `<base64>
+/// <rank>` lines): the file emptied, cut or not UTF-8, its first lines and last removed,
+/// doubled, emptied or replaced, the ranks past the table or negative.
+fn tokenizer_text_cases(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let text = String::from_utf8_lossy(raw);
+    let lines: Vec<&str> = text.lines().collect();
+    let join = |l: &[String]| (l.join("\n") + "\n").into_bytes();
+    let mut out: Vec<(String, Vec<u8>)> = vec![
+        ("emptied".into(), Vec::new()),
+        ("cut in half".into(), raw[..raw.len() / 2].to_vec()),
+        ("not UTF-8".into(), [raw, b"\xff\xfe\n"].concat()),
+        ("every line 64 times".into(), raw.repeat(64)),
+    ];
+    let n = lines.len();
+    for i in [0, 1, n.saturating_sub(1)]
+        .into_iter()
+        .filter(|&i| i < n)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let mut with = |what: &str, f: &dyn Fn(&mut Vec<String>)| {
+            let mut l: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+            f(&mut l);
+            out.push((format!("line {i} {what}"), join(&l)));
+        };
+        with("removed", &|l| drop(l.remove(i)));
+        with("doubled", &|l| l.insert(i, l[i].clone()));
+        for r in ["", "a", "zz qq", "a b c", "\u{0} \u{0}", "YQ== -1", "YQ== 4294967296", "!!! 0"] {
+            with(&format!("= {r:?}"), &|l| l[i] = r.to_string());
+        }
+        with("huge", &|l| l[i] = format!("{} b", huge_str()));
+        // A rank (`<token> <rank>`) set to edge values.
+        if let Some((tok, rank)) = lines[i].rsplit_once(' ')
+            && rank.parse::<u64>().is_ok()
+        {
+            for r in ["0", "1048576", "4294967295", "4294967296", "-1", "18446744073709551616"] {
+                with(&format!("rank {r}"), &|l| l[i] = format!("{tok} {r}"));
+            }
+        }
+    }
+    out
+}
+
+/// A protobuf varint.
+fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// The fields of a protobuf message: (field number, wire type, the field's bytes: key and
+/// payload, the payload's start in them).
+type PbField = (u64, u8, Vec<u8>, usize);
+
+fn pb_fields(b: &[u8]) -> Option<Vec<PbField>> {
+    let varint = |at: &mut usize| -> Option<u64> {
+        let mut v = 0u64;
+        for s in (0..64).step_by(7) {
+            let x = *b.get(*at)?;
+            *at += 1;
+            v |= ((x & 0x7f) as u64) << s;
+            if x & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        let start = at;
+        let key = varint(&mut at)?;
+        let payload = at - start;
+        match key & 7 {
+            0 => drop(varint(&mut at)?),
+            1 => at += 8,
+            2 => {
+                let n = varint(&mut at)? as usize;
+                at += n;
+            }
+            5 => at += 4,
+            _ => return None,
+        }
+        out.push((key >> 3, (key & 7) as u8, b.get(start..at)?.to_vec(), payload));
+    }
+    Some(out)
+}
+
+/// A length-delimited protobuf field.
+fn pb_bytes(field: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_varint(field << 3 | 2, &mut out);
+    pb_varint(payload.len() as u64, &mut out);
+    out.extend(payload);
+    out
+}
+
+/// The mutations of a SentencePiece model (a protobuf): the file cut; its first messages and
+/// last removed, doubled or with a length past the end; in them each number set to edge values
+/// (piece types, unknown id, model type), each string emptied or not UTF-8, each score NaN.
+fn tokenizer_proto_cases(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = vec![
+        ("emptied".into(), Vec::new()),
+        ("cut in half".into(), raw[..raw.len() / 2].to_vec()),
+        ("last byte cut".into(), raw[..raw.len() - 1].to_vec()),
+    ];
+    let Some(fields) = pb_fields(raw) else { return out };
+    let n = fields.len();
+    let rebuild = |i: usize, f: Option<Vec<u8>>, extra: Option<Vec<u8>>| {
+        let mut b = Vec::new();
+        for (j, (_, _, bytes, _)) in fields.iter().enumerate() {
+            if j == i {
+                b.extend(f.iter().flatten());
+                b.extend(extra.iter().flatten());
+            } else {
+                b.extend(bytes);
+            }
+        }
+        b
+    };
+    // Each kind of top-level field: its first two and its last.
+    let mut picked = Vec::new();
+    for num in fields.iter().map(|f| f.0).collect::<std::collections::BTreeSet<_>>() {
+        let of: Vec<usize> = (0..n).filter(|&i| fields[i].0 == num).collect();
+        picked.extend([of[0], of[of.len().min(2) - 1], of[of.len() - 1]]);
+    }
+    picked.sort();
+    picked.dedup();
+    for i in picked {
+        let (num, wire, bytes, at) = &fields[i];
+        out.push((format!("field {i} ({num}) removed"), rebuild(i, None, None)));
+        out.push((
+            format!("field {i} ({num}) doubled"),
+            rebuild(i, Some(bytes.clone()), Some(bytes.clone())),
+        ));
+        if *wire != 2 {
+            continue;
+        }
+        let mut long = Vec::new();
+        pb_varint(num << 3 | 2, &mut long);
+        pb_varint(u32::MAX as u64, &mut long);
+        long.extend(
+            &bytes[at + {
+                let mut k = *at;
+                while bytes[k] & 0x80 != 0 {
+                    k += 1;
+                }
+                k + 1 - at
+            }..],
+        );
+        out.push((format!("field {i} ({num}) length past the end"), rebuild(i, Some(long), None)));
+        // Inside: the payload's own fields.
+        let mut k = *at;
+        while bytes[k] & 0x80 != 0 {
+            k += 1;
+        }
+        let payload = &bytes[k + 1..];
+        let Some(inner) = pb_fields(payload) else { continue };
+        for (j, (inum, iwire, ibytes, iat)) in inner.iter().enumerate() {
+            let mut variants: Vec<(String, Vec<u8>)> = vec![("removed".into(), Vec::new())];
+            let key = &ibytes[..*iat];
+            match iwire {
+                0 => {
+                    for v in [0u64, 7, 99, 1 << 20, u32::MAX as u64, 1 << 40, u64::MAX] {
+                        let mut b = key.to_vec();
+                        pb_varint(v, &mut b);
+                        variants.push((format!("= {v}"), b));
+                    }
+                }
+                5 => {
+                    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+                        variants.push((format!("= {v}"), [key, &v.to_le_bytes()[..]].concat()));
+                    }
+                }
+                2 => {
+                    for (w, s) in [("\"\"", &b""[..]), ("not UTF-8", &b"\xff\xfe"[..]), ("huge", huge_str().as_bytes())] {
+                        variants.push((format!("= {w}"), pb_bytes(*inum, s)));
+                    }
+                }
+                _ => {}
+            }
+            for (w, f) in variants {
+                let mut p = Vec::new();
+                for (jj, (_, _, b, _)) in inner.iter().enumerate() {
+                    p.extend(if jj == j { &f } else { b });
+                }
+                out.push((
+                    format!("field {i} ({num}) / {j} ({inum}) {w}"),
+                    rebuild(i, Some(pb_bytes(*num, &p)), None),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The mutations of a tokenizer file, by its kind.
+fn tokenizer_file_cases(p: &Path, raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let name = p.file_name().unwrap().to_string_lossy();
+    if name.ends_with(".json") {
+        let Ok(base) = serde_json::from_slice::<Value>(raw) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Vec<u8>)> = tokenizer_json_cases(&base)
+            .into_iter()
+            .map(|(w, v)| (w, serde_json::to_vec(&v).unwrap()))
+            .collect();
+        out.push(("emptied".into(), Vec::new()));
+        out.push(("cut in half".into(), raw[..raw.len() / 2].to_vec()));
+        out
+    } else if name.ends_with("spiece.model") || (name == "tokenizer.model" && pb_fields(raw).is_some()) {
+        tokenizer_proto_cases(raw)
+    } else {
+        tokenizer_text_cases(raw)
+    }
+}
+
+/// The pieces of a Unigram `tokenizer.json` (T5's) as a SentencePiece model: the control pieces
+/// those its added tokens name, `<extra_id_N>` dropped (the loader adds them back).
+fn spiece_from(tok: &Value) -> Vec<u8> {
+    let special: Vec<&str> = tok["added_tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["content"].as_str().unwrap())
+        .collect();
+    let mut out = Vec::new();
+    for p in tok["model"]["vocab"].as_array().unwrap() {
+        let text = p[0].as_str().unwrap();
+        if text.starts_with("<extra_id_") {
+            continue;
+        }
+        let mut m = Vec::new();
+        m.extend(pb_bytes(1, text.as_bytes()));
+        m.push(2 << 3 | 5);
+        m.extend((p[1].as_f64().unwrap() as f32).to_le_bytes());
+        m.push(3 << 3);
+        pb_varint(
+            if text == "<unk>" {
+                2
+            } else if special.contains(&text) {
+                3
+            } else {
+                1
+            },
+            &mut m,
+        );
+        out.extend(pb_bytes(1, &m));
+    }
+    let mut trainer = vec![3 << 3, 1];
+    pb_varint(40 << 3, &mut trainer);
+    pb_varint(tok["model"]["unk_id"].as_u64().unwrap_or(0), &mut trainer);
+    out.extend(pb_bytes(2, &trainer));
+    out
+}
+
+/// The folders whose tokenizer files the sweep mutates: the engine's ([`model_dirs`]), the media
+/// families' that carry a tokenizer ([`media_dirs`]), Chroma's pipeline with a SentencePiece
+/// model in place of its T5 `tokenizer.json`, and tiktoken and Tekken folders.
+type TokRun = Box<dyn Fn(&Path) -> Result<bool, String>>;
+
+fn tokenizer_dirs() -> Vec<(String, PathBuf, TokRun)> {
+    run_dirs().into_iter().filter(|d| !tokenizer_files(&d.1).is_empty()).collect()
+}
+
+/// Every tiny folder the sweeps run: the engine's, the media families', and the tokenizer
+/// variants of [`tokenizer_dirs`].
+fn run_dirs() -> Vec<(String, PathBuf, TokRun)> {
+    let mut out: Vec<(String, PathBuf, TokRun)> = Vec::new();
+    for (name, d) in model_dirs() {
+        let image = name.ends_with("vision");
+        out.push((name.to_string(), d, Box::new(move |d| load_model(d, image))));
+    }
+    for (name, d, run) in media_dirs() {
+        if name == "chroma-pipeline" {
+            let s = d.with_file_name("chroma-pipeline-spiece");
+            copy_dir(&d, &s);
+            let tj = s.join("tokenizer/tokenizer.json");
+            let tok: Value = serde_json::from_slice(&std::fs::read(&tj).unwrap()).unwrap();
+            std::fs::write(s.join("tokenizer/spiece.model"), spiece_from(&tok)).unwrap();
+            let extra = tok["model"]["vocab"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p[0].as_str().unwrap().starts_with("<extra_id_"))
+                .count();
+            std::fs::write(
+                s.join("tokenizer/tokenizer_config.json"),
+                json!({"extra_ids": extra, "eos_token": "</s>", "unk_token": "<unk>", "pad_token": "<pad>"}).to_string(),
+            )
+            .unwrap();
+            std::fs::remove_file(&tj).unwrap();
+            out.push((
+                "chroma-pipeline-spiece".into(),
+                s,
+                Box::new(|d| guarded(|| oxinfer::flux::tiny::run_pipeline(d))),
+            ));
+        }
+        out.push((name.to_string(), d, Box::new(move |d| guarded(|| run(d)))));
+    }
+    // Kimi's tiktoken folder: `tiktoken.model` and its `tokenizer_config.json`.
+    let d = scratch("loader-tiktoken");
+    std::fs::write(d.join("tiktoken.model"), tiktoken_model(8, 3)).unwrap();
+    std::fs::write(
+        d.join("tokenizer_config.json"),
+        serde_json::to_vec(&json!({
+            "added_tokens_decoder": {
+                "264": {"content": "[BOS]", "special": true},
+                "265": {"content": "[EOS]", "special": true},
+            },
+            "bos_token": "[BOS]", "eos_token": "[EOS]",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    out.push((
+        "tiktoken".into(),
+        d,
+        Box::new(|d| {
+            guarded(|| {
+                let t = oxinfer::kimi::tiktoken_tokenizer(d)?;
+                use_tokenizer(&t);
+                Ok(())
+            })
+        }),
+    ));
+    out
+}
+
+/// Mutations of a family's tokenizer files that crashed, hung or over-allocated at load (or in
+/// the first steps) before the checks (found by `sweep_tokenizer_files`), named as the sweep
+/// names them: each must load and run or be refused now.
+#[test]
+fn tokenizer_files_with_bad_values_are_errors() {
+    let cases: &[(&str, &str, &str)] = &[
+        // Ids past the embedding table (a token of the prompt, the template's, BOS).
+        ("llama", "tokenizer.json", "/model/vocab/a = 1048576"),
+        (
+            "ds4-vision",
+            "tokenizer.json",
+            "/model/vocab/<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}> = 1048576",
+        ),
+        ("flux2", "tokenizer/tokenizer.json", "/model/vocab/<~1think> = 1048576"),
+        ("h3-image", "tokenizer/tokenizer.json", "/model/vocab/\u{120} = 1048576"),
+        ("janus-pro", "tokenizer.json", "/model/vocab/a = 1048576"),
+        ("orpheus", "tokenizer.json", "/model/vocab/\u{120} = 1048576"),
+        ("bagel-pipeline", "tokenizer.json", "/model/vocab/a = 1048576"),
+        // A normalizer that is not an object.
+        ("cohere-asr", "alignment_tokenizer/tokenizer.json", "/normalizer = 5"),
+        ("cohere-asr", "alignment_tokenizer/tokenizer.json", "/normalizer = []"),
+        // Sentinel tokens a T5 vocabulary is built with.
+        (
+            "chroma-pipeline-spiece",
+            "tokenizer/tokenizer_config.json",
+            "/extra_ids = 4294967295",
+        ),
+    ];
+    let dirs = tokenizer_dirs();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut current = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(c) if c.is_empty() => return,
+                Ok(c) => current = c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("HANG on {current}");
+                    std::process::exit(3);
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let mut bad = Vec::new();
+    for (name, rel, what) in cases {
+        let (_, dir, run) = dirs.iter().find(|d| d.0 == *name).unwrap_or_else(|| panic!("{name}"));
+        let f = dir.join(rel);
+        let raw = std::fs::read(&f).unwrap();
+        let (_, b) = tokenizer_file_cases(&f, &raw)
+            .into_iter()
+            .find(|c| c.0 == *what)
+            .unwrap_or_else(|| panic!("{name} {rel}: no case {what}"));
+        std::fs::write(&f, &b).unwrap();
+        tx.send(format!("{name} {rel} {what}")).unwrap();
+        let r = run(dir);
+        std::fs::write(&f, &raw).unwrap();
+        if let Err(e) = r {
+            bad.push(format!("{name} {rel} {what}: {e}"));
+        }
+    }
+    tx.send(String::new()).unwrap();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+#[ignore = "every tokenizer and vocabulary file of the families' tiny folders mutated, the model loaded and run"]
+fn sweep_tokenizer_files() {
+    let only = std::env::var("SWEEP_ONLY").ok();
+    static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some((t, c)) = CASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && t.elapsed() > Duration::from_secs(60)
+            {
+                eprintln!("HANG on {c}");
+                std::process::exit(3);
+            }
+        }
+    });
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var("SWEEP_VERBOSE").is_ok() {
+            eprintln!("  panic at {info}");
+        }
+    }));
+    let (mut failures, mut runs, mut loaded, start) = (Vec::new(), 0usize, 0usize, Instant::now());
+    let mut from = std::env::var("SWEEP_FROM").ok();
+    for (name, dir, run) in tokenizer_dirs() {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|o| o == name)) || from.as_deref().is_some_and(|f| f != name) {
+            continue;
+        }
+        from = None;
+        let t = Instant::now();
+        let r = run(&dir);
+        assert_eq!(r, Ok(true), "{name}: the fixture does not load");
+        let files = tokenizer_files(&dir);
+        eprintln!(
+            "{name}: one run in {:?}; {:?}",
+            t.elapsed(),
+            files
+                .iter()
+                .map(|f| f.strip_prefix(&dir).unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        );
+        for f in files {
+            let rel = f.strip_prefix(&dir).unwrap().display().to_string();
+            let raw = std::fs::read(&f).unwrap();
+            for (what, b) in tokenizer_file_cases(&f, &raw) {
+                let case = format!("{name} {rel} {what}");
+                if std::env::var("SWEEP_CASE").is_ok_and(|c| !case.contains(&c)) {
+                    continue;
+                }
+                std::fs::write(&f, &b).unwrap();
+                runs += 1;
+                if std::env::var("SWEEP_VERBOSE").is_ok() {
+                    eprintln!("case {case}");
+                }
+                *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
+                let r = run(&dir);
+                *CASE.lock().unwrap() = None;
+                loaded += usize::from(r == Ok(true));
+                if let Err(e) = r {
+                    eprintln!("FOUND {case}: {e}");
+                    failures.push(format!("{case}: {e}"));
+                }
+            }
+            std::fs::write(&f, &raw).unwrap();
+        }
+    }
+    std::panic::set_hook(prev);
+    eprintln!("{runs} loads ({loaded} ran) in {:?}, {} failures", start.elapsed(), failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weight shapes: each tensor of the tiny folders' safetensors files reshaped, against the sizes
+// the loaders expect
+
+/// The mutations of a safetensors file's tensor `name` (the header only, the data stays):
+/// removed, one row short, no rows, transposed, flattened, with a dimension added, or 16-bit
+/// values read as half as many f32.
+fn shape_cases(raw: &[u8], name: &str) -> Vec<(String, Vec<u8>)> {
+    let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+    let data = &raw[8 + n..];
+    let e = &header[name];
+    let shape: Vec<u64> = e["shape"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    let dtype = e["dtype"].as_str().unwrap().to_string();
+    let [start, end] = [0, 1].map(|i| e["data_offsets"][i].as_u64().unwrap());
+    let with = |entry: Option<Value>| {
+        let mut h = header.clone();
+        match entry {
+            Some(v) => drop(h.insert(name.to_string(), v)),
+            None => drop(h.remove(name)),
+        }
+        st_bytes(&Value::Object(h), data)
+    };
+    let entry = |dtype: &str, shape: &[u64], end: u64| json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]});
+    let mut out = vec![("removed".to_string(), with(None))];
+    if let Some(&rows) = shape.first() {
+        let row = (end - start).checked_div(rows).unwrap_or(0);
+        let mut s = shape.clone();
+        if rows > 0 {
+            s[0] = rows - 1;
+            out.push(("one row short".into(), with(Some(entry(&dtype, &s, end - row)))));
+        }
+        s[0] = 0;
+        out.push(("no rows".into(), with(Some(entry(&dtype, &s, start)))));
+    }
+    if shape.len() >= 2 {
+        let mut t = shape.clone();
+        t.reverse();
+        if t != shape {
+            out.push(("transposed".into(), with(Some(entry(&dtype, &t, end)))));
+        }
+        out.push(("flattened".into(), with(Some(entry(&dtype, &[shape.iter().product()], end)))));
+    }
+    let mut s = shape.clone();
+    s.push(1);
+    out.push(("a dimension added".into(), with(Some(entry(&dtype, &s, end)))));
+    if matches!(dtype.as_str(), "BF16" | "F16")
+        && let Some(&last) = shape.last()
+        && last % 2 == 0
+    {
+        let mut s = shape.clone();
+        *s.last_mut().unwrap() = last / 2;
+        out.push(("read as f32".into(), with(Some(entry("F32", &s, end)))));
+    }
+    out
+}
+
+/// The safetensors files of a folder, recursively.
+fn safetensors_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "safetensors") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The tensors of a safetensors file the sweep mutates: all of them, or (a big file) 48 spread
+/// over it, its first and last included.
+fn shape_tensors(raw: &[u8]) -> Vec<String> {
+    let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+    let mut names: Vec<String> = header.keys().filter(|k| *k != "__metadata__").cloned().collect();
+    names.sort();
+    let max = std::env::var("SHAPE_TENSORS").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+    if names.len() > max {
+        let k = names.len();
+        names = (0..max).map(|i| names[i * (k - 1) / (max - 1)].clone()).collect();
+        names.dedup();
+    }
+    names
+}
+
+#[test]
+#[ignore = "every tensor (48 of a big file) of the families' tiny safetensors files reshaped, the model loaded and run"]
+fn sweep_tensor_shapes() {
+    let only = std::env::var("SWEEP_ONLY").ok();
+    static CASE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some((t, c)) = CASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && t.elapsed() > Duration::from_secs(60)
+            {
+                eprintln!("HANG on {c}");
+                std::process::exit(3);
+            }
+        }
+    });
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var("SWEEP_VERBOSE").is_ok() {
+            eprintln!("  panic at {info}");
+        }
+    }));
+    let (mut failures, mut runs, mut loaded, start) = (Vec::new(), 0usize, 0usize, Instant::now());
+    let mut from = std::env::var("SWEEP_FROM").ok();
+    for (name, dir, run) in run_dirs() {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|o| o == name)) || from.as_deref().is_some_and(|f| f != name) {
+            continue;
+        }
+        from = None;
+        let t = Instant::now();
+        let r = run(&dir);
+        assert_eq!(r, Ok(true), "{name}: the fixture does not load");
+        let files = safetensors_files(&dir);
+        eprintln!("{name}: one run in {:?}; {} files", t.elapsed(), files.len());
+        for f in files {
+            let rel = f.strip_prefix(&dir).unwrap().display().to_string();
+            let raw = std::fs::read(&f).unwrap();
+            for tensor in shape_tensors(&raw) {
+                for (what, b) in shape_cases(&raw, &tensor) {
+                    let case = format!("{name} {rel} {tensor} {what}");
+                    if std::env::var("SWEEP_CASE").is_ok_and(|c| !case.contains(&c)) {
+                        continue;
+                    }
+                    std::fs::write(&f, &b).unwrap();
+                    runs += 1;
+                    if std::env::var("SWEEP_VERBOSE").is_ok() {
+                        eprintln!("case {case}");
+                    }
+                    *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
+                    let r = run(&dir);
+                    *CASE.lock().unwrap() = None;
+                    loaded += usize::from(r == Ok(true));
+                    if let Err(e) = r {
+                        eprintln!("FOUND {case}: {e}");
+                        failures.push(format!("{case}: {e}"));
+                    }
+                }
+            }
+            std::fs::write(&f, &raw).unwrap();
         }
     }
     std::panic::set_hook(prev);
