@@ -65,6 +65,20 @@ impl VisionConfig {
         }
         let patch = int("patch_size")?;
         let merge = int("spatial_merge_size")?;
+        let (hidden, heads, kv_heads) = (int("hidden_size")?, int("num_attention_heads")?, int("num_key_value_heads")?);
+        // The heads split the width, the key / value heads the heads; axial RoPE rotates a
+        // quarter of each head per axis (rotating pairs).
+        if heads == 0
+            || kv_heads == 0
+            || !hidden.is_multiple_of(heads)
+            || !heads.is_multiple_of(kv_heads)
+            || !(hidden / heads).is_multiple_of(2)
+        {
+            bail!("LFM3 vision tower: width {hidden} in {heads} heads over {kv_heads}");
+        }
+        if !(1..=16).contains(&merge) {
+            bail!("LFM3 vision tower: a spatial merge of {merge}");
+        }
         if root
             .get("downsample_factor")
             .and_then(|x| x.as_u64())
@@ -73,10 +87,10 @@ impl VisionConfig {
             bail!("LFM3 vision projector: downsample_factor differs from the tower's merge size");
         }
         Ok(Self {
-            hidden: int("hidden_size")?,
+            hidden,
             inter: int("intermediate_size")?,
-            heads: int("num_attention_heads")?,
-            kv_heads: int("num_key_value_heads")?,
+            heads,
+            kv_heads,
             patch_dim: [int("in_channels")?, int("temporal_patch_size")?, patch, patch]
                 .into_iter()
                 .try_fold(1usize, usize::checked_mul)

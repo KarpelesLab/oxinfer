@@ -1239,6 +1239,10 @@ impl QwenConfig {
         }
         if let Some(raw) = &lfm3 {
             crate::lfm3::configure(&mut cfg, raw)?;
+            // (Each indexes a row of logits.)
+            if let Some(t) = suppress_tokens.iter().find(|&&t| t as usize >= cfg.vocab_size) {
+                bail!("config: placeholder token {t} past the vocabulary of {}", cfg.vocab_size);
+            }
             cfg.suppress_tokens = suppress_tokens;
         }
         if cfg.image_token_id.is_none() {

@@ -64,6 +64,30 @@ impl CodecConfig {
         if int("stft_win_length", c.n_fft) != c.n_fft {
             bail!("Liquid codec: a window shorter than the FFT is not supported");
         }
+        // What decoding divides by and sizes with: FSQ levels of 2 or more (a digit is the code
+        // modulo each), a codebook whose size fits a code, frames of at least one step, an
+        // inverse STFT whose window covers its hop (the release: levels 8, 7, 6, 6, 12
+        // quantizers, a 1280-point FFT every 320 samples, 6 steps a frame, 24 kHz).
+        let size = c.levels.iter().try_fold(1usize, |a, &l| a.checked_mul(l)).filter(|&n| n <= 1 << 24);
+        if c.levels.is_empty() || c.levels.iter().any(|&l| l < 2) || size.is_none() {
+            bail!("Liquid codec: fsq_levels {:?}", c.levels);
+        }
+        if !(1..=64).contains(&c.n_q)
+            || !(1..=64).contains(&c.frame_stack)
+            || c.hop == 0
+            || c.n_fft < c.hop
+            || c.n_fft > 1 << 16
+            || !(1000..=192_000).contains(&c.sample_rate)
+        {
+            bail!(
+                "Liquid codec: {} quantizers, {} steps a frame, a {}-point FFT every {} samples at {} Hz",
+                c.n_q,
+                c.frame_stack,
+                c.n_fft,
+                c.hop,
+                c.sample_rate
+            );
+        }
         Ok(c)
     }
 

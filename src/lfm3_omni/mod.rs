@@ -106,8 +106,17 @@ impl OmniConfig {
         }
         let num_codebooks = int(&raw, "num_codebooks")?;
         let schedule: Vec<usize> = serde_json::from_value(raw["maskgit_schedule"].clone()).context("maskgit_schedule")?;
-        if schedule.iter().try_fold(0usize, |a, &n| a.checked_add(n)) != Some(num_codebooks) || schedule.contains(&0) {
+        if schedule.iter().try_fold(0usize, |a, &n| a.checked_add(n)) != Some(num_codebooks) || schedule.contains(&0) || num_codebooks == 0
+        {
             bail!("lfm3_omni config: maskgit_schedule {schedule:?} does not cover {num_codebooks} codebooks");
+        }
+        // (Every codebook's logits are sampled; the end code is one of them.)
+        let codebook_size = int(&raw, "codebook_size")?;
+        if codebook_size == 0 || int(&raw, "audio_eos_code")? >= codebook_size {
+            bail!(
+                "lfm3_omni config: an end code {} in codebooks of {codebook_size}",
+                raw["audio_eos_code"]
+            );
         }
         Ok(Self {
             audio_token_id: id("audio_token_id")?,
@@ -118,7 +127,7 @@ impl OmniConfig {
             mixed_start_token_id: id("mixed_start_token_id")?,
             text_end_token_id: id("text_end_token_id")?,
             num_codebooks,
-            codebook_size: int(&raw, "codebook_size")?,
+            codebook_size,
             audio_eos_code: id("audio_eos_code")?,
             interleaved_n_text: int(&raw, "interleaved_n_text")?,
             interleaved_n_audio: int(&raw, "interleaved_n_audio")?,

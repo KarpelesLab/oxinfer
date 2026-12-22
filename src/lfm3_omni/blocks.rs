@@ -104,6 +104,14 @@ impl<'a> Stack<'a> {
     /// Loads the stack under `p` (`...lfm.` / `...model.`: `layers.N.` and `embedding_norm`).
     pub(crate) fn load(files: &'a ModelFiles, p: &str, cfg: StackConfig) -> Result<Self> {
         let (h, hd) = (cfg.hidden, cfg.head_dim);
+        // What the passes divide by and slice with: key / value heads that share the query heads
+        // out, heads of an even width (RoPE's pairs), a convolution of at least one tap.
+        if cfg.heads == 0 || cfg.kv_heads == 0 || !cfg.heads.is_multiple_of(cfg.kv_heads) || hd == 0 || !hd.is_multiple_of(2) {
+            bail!("{p}: {} heads of {hd} over {} key / value heads", cfg.heads, cfg.kv_heads);
+        }
+        if cfg.conv.contains(&true) && !(1..=64).contains(&cfg.kernel) {
+            bail!("{p}: a convolution of {} taps", cfg.kernel);
+        }
         let lin = |n: &str, o: usize, i: usize| load_lin(files, n, o, i, Quant::Bf16);
         let mut layers = Vec::with_capacity(cfg.conv.len());
         for (l, &conv) in cfg.conv.iter().enumerate() {

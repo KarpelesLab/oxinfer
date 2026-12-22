@@ -1811,9 +1811,9 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::omnigen2::tiny::run_transformer),
     );
     add(
-        "lfm3-omni-config",
-        &|d| oxinfer::lfm3_omni::tiny::write_config(d).unwrap(),
-        Box::new(oxinfer::lfm3_omni::tiny::run_config),
+        "lfm3-omni",
+        &|d| oxinfer::lfm3_omni::tiny::write_parts(d).unwrap(),
+        Box::new(oxinfer::lfm3_omni::tiny::run_parts),
     );
     add(
         "cellgemma",
@@ -2165,14 +2165,20 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("haru-codec", "config.json", "/codec/latent_dim", json!(0)),
         ("haru-head", "config.json", "/head/num_steps", json!(1u64 << 20)),
         ("omnigen2-transformer", "config.json", "/multiple_of", json!(0)),
+        ("lfm3-omni", "config.json", "/audio_eos_code", json!(17)),
+        ("lfm3-omni", "config.json", "/audio_token_id", json!(1u64 << 20)),
+        ("lfm3-omni", "audio_tokenizer/config.json", "/fsq_levels/0", json!(0)),
+        ("lfm3-omni", "audio_tokenizer/config.json", "/stft_frame_stack", json!(0)),
+        ("lfm3-omni", "audio_tokenizer/config.json", "/stft_hop_length", json!(0)),
+        ("lfm3-omni", "audio_tokenizer/config.json", "/sampling_rate", json!(0)),
         (
-            "lfm3-omni-config",
+            "lfm3-omni",
             "config.json",
             "/audio_encoder_config/text_config/block_multiple_of",
             json!(0),
         ),
         (
-            "lfm3-omni-config",
+            "lfm3-omni",
             "config.json",
             "/audio_encoder_config/text_config/num_attention_heads",
             json!(0),
