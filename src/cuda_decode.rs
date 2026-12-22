@@ -903,79 +903,172 @@ pub(super) struct CudaPlan<'b> {
 /// small models of `cuda::tests` too).
 const KV_ASYNC_MIN: usize = if cfg!(test) { 1 << 11 } else { 1 << 17 };
 
-/// The host thread of a prefill step that copies each cache's new rows from the pinned buffer
-/// into the host cache's staged room once its transfer has landed (caches sent in order by the
-/// step); dropping it waits for every copy.
+/// How a staged cache's new rows go into its host cache ([`KvStager`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StageKind {
+    /// The step's f32 rows into an f32 cache.
+    F32,
+    /// The step's f32 rows into a half cache, rounded as the device rounds its copy.
+    Round,
+    /// Half rows from the device's half copy (the bits it wrote) into a half cache as they are.
+    Half,
+}
+
+/// A cache's new rows for [`KvStager`]: landed event, source keys, source values, destination
+/// keys, destination values (addresses as integers: the buffers outlive the stager, which the
+/// step joins before returning), values each, and how they go.
+#[derive(Clone, Copy)]
+struct StageJob {
+    ev: usize,
+    sk: usize,
+    sv: usize,
+    dk: usize,
+    dv: usize,
+    n: usize,
+    kind: StageKind,
+}
+
+impl StageJob {
+    /// Values `a .. a + len` of the keys and of the values into the host cache.
+    ///
+    /// # Safety
+    /// The rows landed in the pinned buffer (the event) and the staged room holds `n` values.
+    unsafe fn copy(&self, a: usize, len: usize) {
+        for (s, d) in [(self.sk, self.dk), (self.sv, self.dv)] {
+            // SAFETY: as the caller promises; each part of a job is copied by one thread.
+            unsafe {
+                match self.kind {
+                    StageKind::F32 => std::ptr::copy_nonoverlapping((s as *const f32).add(a), (d as *mut f32).add(a), len),
+                    StageKind::Half => std::ptr::copy_nonoverlapping((s as *const u16).add(a), (d as *mut u16).add(a), len),
+                    StageKind::Round => crate::model::round_half(
+                        std::slice::from_raw_parts_mut((d as *mut half::f16).add(a), len),
+                        std::slice::from_raw_parts((s as *const f32).add(a), len),
+                    ),
+                }
+            }
+        }
+    }
+    /// Bytes it brings down.
+    fn bytes(&self) -> usize {
+        2 * self.n * if self.kind == StageKind::Half { 2 } else { 4 }
+    }
+}
+
+/// `OXINFER_CUDA_KV_DOWN_HALF=0`: a prompt step's keys and values for half host caches come
+/// down as the step's f32 rows and are rounded on the host (the same bits), as before.
+fn kv_down_half() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_KV_DOWN_HALF").map_or(true, |v| v != "0"))
+}
+
+/// Threads of a [`KvStager`]: `OXINFER_CUDA_KV_STAGERS=N`, else a quarter of the pool's, 1 to 8.
+/// (One thread copied Gemma 4 31B's 596 MB of a 512-token step at 4 to 6 GB/s: about 0.1 s,
+/// of which what the last layers wrote after their kernels; docs/performance.md.)
+fn stage_workers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(
+        || match std::env::var("OXINFER_CUDA_KV_STAGERS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => n.clamp(1, 64),
+            None => (crate::pool::threads() / 4).clamp(1, 8),
+        },
+    )
+}
+
+/// The host threads of a prefill step that copy each cache's new rows from the pinned buffer
+/// into the host cache's staged room once their transfer has landed (caches sent in order by
+/// the step, each in a part per thread: [`stage_workers`]); dropping it waits for every copy.
 struct KvStager {
-    tx: Option<std::sync::mpsc::Sender<usize>>,
-    handle: Option<std::thread::JoinHandle<bool>>,
+    tx: Option<std::sync::mpsc::Sender<(usize, usize)>>,
+    handles: Vec<std::thread::JoinHandle<(bool, f64, f64)>>,
+    parts: usize,
+    bytes: usize,
+    jobs: Arc<Vec<StageJob>>,
 }
 
 impl KvStager {
-    /// `jobs[c]`: (landed event, source keys, source values, destination keys, destination
-    /// values, values each, whether the destinations are a half cache's), addresses as integers
-    /// (the buffers outlive the stager: the step joins it before returning).
-    fn new(be: &CudaBackend, jobs: Vec<(usize, usize, usize, usize, usize, usize, bool)>) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<usize>();
-        let cu = be.cu.clone();
-        let ctx = be.ctx as usize;
-        let handle = std::thread::spawn(move || {
-            if unsafe { cu.cuCtxSetCurrent(ctx as *mut c_void) } != 0 {
-                return false;
-            }
-            let mut ok = true;
-            let (mut waited, mut copied, mut floats) = (0f64, 0f64, 0usize);
-            for c in rx {
-                let (ev, sk, sv, dk, dv, n, half) = jobs[c];
-                let t0 = std::time::Instant::now();
-                ok &= unsafe { cu.cuEventSynchronize(ev as *mut c_void) } == 0;
-                let t1 = std::time::Instant::now();
-                if ok {
-                    // SAFETY: pinned rows landed (the event), staged room of n values each.
-                    unsafe {
-                        if half {
-                            // (A half cache: rounded as the device rounds its copy.)
-                            for (s, d) in [(sk, dk), (sv, dv)] {
-                                crate::model::round_half(
-                                    std::slice::from_raw_parts_mut(d as *mut half::f16, n),
-                                    std::slice::from_raw_parts(s as *const f32, n),
-                                );
-                            }
-                        } else {
-                            std::ptr::copy_nonoverlapping(sk as *const f32, dk as *mut f32, n);
-                            std::ptr::copy_nonoverlapping(sv as *const f32, dv as *mut f32, n);
+    /// `jobs[c]`: cache `c`'s rows ([`StageJob`]).
+    fn new(be: &CudaBackend, jobs: Vec<StageJob>) -> Self {
+        let parts = stage_workers();
+        let bytes = jobs.iter().map(StageJob::bytes).sum();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+        let rx = Arc::new(Mutex::new(rx));
+        let jobs = Arc::new(jobs);
+        let handles = (0..parts)
+            .filter_map(|_| {
+                let (cu, ctx, rx, jobs) = (be.cu.clone(), be.ctx as usize, rx.clone(), jobs.clone());
+                std::thread::Builder::new()
+                    .name("oxinfer-kv-stage".into())
+                    .spawn(move || {
+                        if unsafe { cu.cuCtxSetCurrent(ctx as *mut c_void) } != 0 {
+                            // (Its parts are left for the others; `finish` sees the failure.)
+                            return (false, 0.0, 0.0);
                         }
-                    }
-                }
-                waited += (t1 - t0).as_secs_f64();
-                copied += t1.elapsed().as_secs_f64();
-                floats += 2 * n;
-            }
-            if trace() {
-                // (A prompt's time on the host past its kernels: `docs/gemma-4-26b.md`.)
-                eprintln!(
-                    "[cuda decode: {:.1} MB of new keys and values staged: {:.0} us waiting for them to land, {:.0} us copying them into the session's caches]",
-                    floats as f64 * 4.0 / 1e6,
-                    waited * 1e6,
-                    copied * 1e6
-                );
-            }
-            ok
-        });
+                        let mut ok = true;
+                        let (mut waited, mut copied) = (0f64, 0f64);
+                        loop {
+                            let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                            let Ok((c, part)) = next else { break };
+                            let j = jobs[c];
+                            let t0 = std::time::Instant::now();
+                            ok &= unsafe { cu.cuEventSynchronize(j.ev as *mut c_void) } == 0;
+                            let t1 = std::time::Instant::now();
+                            let per = j.n.div_ceil(parts).next_multiple_of(4096);
+                            let a = part * per;
+                            if ok && a < j.n {
+                                // SAFETY: landed (the event), staged room of n values each.
+                                unsafe { j.copy(a, per.min(j.n - a)) };
+                            }
+                            waited += (t1 - t0).as_secs_f64();
+                            copied += t1.elapsed().as_secs_f64();
+                        }
+                        (ok, waited, copied)
+                    })
+                    .ok()
+            })
+            .collect::<Vec<_>>();
         Self {
             tx: Some(tx),
-            handle: Some(handle),
+            parts: handles.len(),
+            handles,
+            bytes,
+            jobs,
         }
+    }
+    /// How cache `c`'s rows go.
+    fn kind(&self, c: usize) -> Option<StageKind> {
+        self.jobs.get(c).map(|j| j.kind)
     }
     fn send(&self, c: usize) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(c);
+            for part in 0..self.parts {
+                let _ = tx.send((c, part));
+            }
         }
     }
     /// Waits for every copy: whether all landed and were made.
     fn finish(&mut self) -> bool {
         self.tx = None;
-        self.handle.take().is_some_and(|h| h.join().unwrap_or(false))
+        if self.handles.is_empty() {
+            return self.parts > 0 || self.bytes == 0;
+        }
+        let (mut ok, mut waited, mut copied) = (self.handles.len() == self.parts, 0f64, 0f64);
+        for h in self.handles.drain(..) {
+            let (o, w, c) = h.join().unwrap_or((false, 0.0, 0.0));
+            ok &= o;
+            waited += w;
+            copied += c;
+        }
+        if trace() {
+            // (A prompt's time on the host past its kernels: `docs/gemma-4-26b.md`.)
+            eprintln!(
+                "[cuda decode: {:.1} MB of new keys and values staged by {} threads: {:.0} us waiting for them to land, {:.0} us copying them into the session's caches (summed over the threads)]",
+                self.bytes as f64 / 1e6,
+                self.parts,
+                waited * 1e6,
+                copied * 1e6
+            );
+        }
+        ok
     }
 }
 
@@ -8125,15 +8218,22 @@ impl CudaPlan<'_> {
                     let (dk, dv) = c.stage(t);
                     // SAFETY: offsets within the `kvout.1` floats of the pinned buffer.
                     let (sk, sv) = unsafe { (self.kv_pinned.add(o), self.kv_pinned.add(o + tr)) };
-                    jobs.push((
-                        self.kv_events[i].1 as usize,
-                        sk as usize,
-                        sv as usize,
-                        dk as usize,
-                        dv as usize,
-                        t * row,
-                        c.is_half(),
-                    ));
+                    // (A half cache beside a half device copy takes that copy's rows: half the
+                    // bytes down and nothing to round, the bits the kernels wrote.)
+                    let kind = match (c.is_half(), ms.kv.get(i).is_some_and(|m| m.half && m.k != 0) && kv_down_half()) {
+                        (false, _) => StageKind::F32,
+                        (true, false) => StageKind::Round,
+                        (true, true) => StageKind::Half,
+                    };
+                    jobs.push(StageJob {
+                        ev: self.kv_events[i].1 as usize,
+                        sk: sk as usize,
+                        sv: sv as usize,
+                        dk: dk as usize,
+                        dv: dv as usize,
+                        n: t * row,
+                        kind,
+                    });
                     o += 2 * tr;
                 }
                 KvStager::new(be, jobs)
@@ -8238,17 +8338,36 @@ impl CudaPlan<'_> {
                     let row = self.kv[c].0 * self.kv[c].1;
                     let (o, tr, (ev, done)) = (kv_offsets[c], self.tokens * row, self.kv_events[c]);
                     let src = self.kvout.0 + 4 * o as u64;
-                    // SAFETY: the pinned buffer holds `kvout.1` floats; the stager waits for `done`.
+                    let half = sg.kind(c) == Some(StageKind::Half);
+                    // SAFETY: the pinned buffer holds `kvout.1` floats (the half rows of the
+                    // device's copy, of positions `pos .. pos + t` from its ring's rows, in the
+                    // first half of each cache's room); the stager waits for `done`.
                     let ok = unsafe {
                         cu.cuEventRecord(ev, std::ptr::null_mut()) == 0
                             && cu.cuStreamWaitEvent(self.kv_stream, ev, 0) == 0
-                            && cu.cuMemcpyDtoHAsync_v2(self.kv_pinned.add(o) as *mut c_void, src, t * row * 4, self.kv_stream) == 0
-                            && cu.cuMemcpyDtoHAsync_v2(
-                                self.kv_pinned.add(o + tr) as *mut c_void,
-                                src + 4 * tr as u64,
-                                t * row * 4,
-                                self.kv_stream,
-                            ) == 0
+                            && if half {
+                                let m = &ms.kv[c];
+                                let rb = row * 2;
+                                [(m.k, o), (m.v, o + tr)].into_iter().all(|(d, at)| {
+                                    let pin = self.kv_pinned.add(at) as *mut u8;
+                                    crate::gpu::decode::ring_runs(pos, pos + t, m.ring).all(|(p, r, n)| {
+                                        cu.cuMemcpyDtoHAsync_v2(
+                                            pin.add((p - pos) * rb) as *mut c_void,
+                                            d + (r * rb) as u64,
+                                            n * rb,
+                                            self.kv_stream,
+                                        ) == 0
+                                    })
+                                })
+                            } else {
+                                cu.cuMemcpyDtoHAsync_v2(self.kv_pinned.add(o) as *mut c_void, src, t * row * 4, self.kv_stream) == 0
+                                    && cu.cuMemcpyDtoHAsync_v2(
+                                        self.kv_pinned.add(o + tr) as *mut c_void,
+                                        src + 4 * tr as u64,
+                                        t * row * 4,
+                                        self.kv_stream,
+                                    ) == 0
+                            }
                             && cu.cuEventRecord(done, self.kv_stream) == 0
                     };
                     if !ok {
