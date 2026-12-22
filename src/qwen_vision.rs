@@ -856,6 +856,7 @@ impl<'a> Qwen35Tower<'a> {
         if pos_embed.len() != cfg.num_position_embeddings * h || patch_b.len() != h {
             bail!("vision tower: unexpected patch / position embedding sizes");
         }
+        crate::config::check_layer_count(cfg.depth)?;
         let mut blocks = Vec::with_capacity(cfg.depth);
         for l in 0..cfg.depth {
             let b = format!("blocks.{l}.");

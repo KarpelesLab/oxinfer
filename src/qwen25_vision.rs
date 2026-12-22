@@ -70,6 +70,7 @@ impl<'a> Qwen25Tower<'a> {
             Ok(w)
         };
         let patch_w = Lin::bf16(files.bf16_conv(&format!("{pre}patch_embed.proj.weight"), &[h, c, t, p, p])?);
+        crate::config::check_layer_count(cfg.depth)?;
         let mut blocks = Vec::with_capacity(cfg.depth);
         for l in 0..cfg.depth {
             let b = format!("blocks.{l}.");

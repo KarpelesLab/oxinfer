@@ -71,6 +71,7 @@ impl<'a> MiniMaxM3Tower<'a> {
         let patch_w = Lin::bf16(files.bf16_conv(&pw, &[h, c, t, p, p])?);
         let dense = |n: &str, o: usize, i: usize| VLin::load(files, n, (o, i), (o, i));
         let inter = cfg.intermediate_size;
+        crate::config::check_layer_count(cfg.depth)?;
         let mut blocks = Vec::with_capacity(cfg.depth);
         for l in 0..cfg.depth {
             let b = format!("{pre}encoder.layers.{l}.");
@@ -157,6 +158,7 @@ impl<'a> MiniMaxM3Tower<'a> {
         let perm: Vec<usize> = (0..nh).flat_map(|n| head_perm.iter().map(move |&r| n * hd + r)).collect();
         let dense = |n: &str, o: usize, i: usize| VLin::load(files, n, (o, i), (o, i));
         let inter = cfg.intermediate_size;
+        crate::config::check_layer_count(cfg.depth)?;
         let mut blocks = Vec::with_capacity(cfg.depth);
         for l in 0..cfg.depth {
             let b = format!("v.blk.{l}.");
