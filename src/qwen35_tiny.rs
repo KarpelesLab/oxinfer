@@ -316,7 +316,7 @@ fn write_draft_of(dir: &Path, seed: u64, hd: usize) -> Result<()> {
 /// tied embeddings, [`write()`]'s tokenizer. The models the LoRA trainer's tests run
 /// (`crate::lora_train`).
 pub fn write_dense(dir: &Path, llama: bool) -> Result<()> {
-    write_dense_sized(dir, llama, 64, 16, 128)
+    write_dense_sized(dir, llama, 64, 16, 128, 3)
 }
 
 /// The vision markers of [`write_dense_vl`]'s tokenizer, after [`SPECIAL`].
@@ -327,7 +327,7 @@ pub const VL_SPECIAL: [&str; 4] = ["<|vision_start|>", "<|vision_end|>", "<|imag
 /// Qwen2.5-VL vision tower (`visual.*`: 2 blocks of 32, 2 heads, window attention in the first,
 /// 14-pixel patches merged 2 x 2 into the model's 64).
 pub fn write_dense_vl(dir: &Path) -> Result<()> {
-    write_dense_sized(dir, false, 64, 16, 128)?;
+    write_dense_sized(dir, false, 64, 16, 128, 3)?;
     let mut special: Vec<&str> = SPECIAL.to_vec();
     special.extend(VL_SPECIAL);
     let vocab = SPECIAL_BASE as usize + special.len();
@@ -394,13 +394,18 @@ pub fn write_dense_vl(dir: &Path) -> Result<()> {
 /// [`write_dense`] at sizes a GPU backend has decode kernels for: width 256, heads of 64,
 /// MLPs of 512.
 pub fn write_dense_device(dir: &Path, llama: bool) -> Result<()> {
-    write_dense_sized(dir, llama, 256, 64, 512)
+    write_dense_sized(dir, llama, 256, 64, 512, 3)
 }
 
-/// [`write_dense`] of width `h` with heads of `hd` and MLPs of `inter`.
-fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize) -> Result<()> {
+/// [`write_dense_device`] (the Qwen3 layout) with `layers` layers.
+pub fn write_dense_device_layers(dir: &Path, layers: usize) -> Result<()> {
+    write_dense_sized(dir, false, 256, 64, 512, layers)
+}
+
+/// [`write_dense`] of width `h` with heads of `hd`, MLPs of `inter` and `layers` layers.
+fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize, layers: usize) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    let (heads, kv, layers) = (4usize, 2usize, 3usize);
+    let (heads, kv) = (4usize, 2usize);
     let config = json!({
         "architectures": [if llama { "LlamaForCausalLM" } else { "Qwen3ForCausalLM" }],
         "model_type": if llama { "llama" } else { "qwen3" },
