@@ -241,18 +241,30 @@ impl SrTransformer {
                     }
                     Modulation::Layer(Box::new(l))
                 };
+                let qkv = [
+                    ld.dense(&format!("{p}.self_attention.to_query"), true)?,
+                    ld.dense(&format!("{p}.self_attention.to_key"), true)?,
+                    ld.dense(&format!("{p}.self_attention.to_value"), true)?,
+                ];
+                let out = ld.dense(&format!("{p}.self_attention.out_layer"), true)?;
+                let ff = [
+                    ld.dense(&format!("{p}.feed_forward.in_layer"), true)?,
+                    ld.dense(&format!("{p}.feed_forward.out_layer"), true)?,
+                ];
+                // (The block's layers at its width: the passes slice by it.)
+                let f = ff[0].n_out;
+                if qkv.iter().chain([&out]).any(|l| (l.n_out, l.n_in) != (d, d))
+                    || f == 0
+                    || ff[0].n_in != d
+                    || (ff[1].n_out, ff[1].n_in) != (d, f)
+                {
+                    bail!("{p}: attention or feed-forward layers that are not {d} wide");
+                }
                 Ok(Block {
-                    qkv: [
-                        ld.dense(&format!("{p}.self_attention.to_query"), true)?,
-                        ld.dense(&format!("{p}.self_attention.to_key"), true)?,
-                        ld.dense(&format!("{p}.self_attention.to_value"), true)?,
-                    ],
+                    qkv,
                     norms: [norm("query_norm")?, norm("key_norm")?],
-                    out: ld.dense(&format!("{p}.self_attention.out_layer"), true)?,
-                    ff: [
-                        ld.dense(&format!("{p}.feed_forward.in_layer"), true)?,
-                        ld.dense(&format!("{p}.feed_forward.out_layer"), true)?,
-                    ],
+                    out,
+                    ff,
                     modulation,
                     xattn: table(&format!("{p}.xattn_bias_table"), d)?,
                 })
