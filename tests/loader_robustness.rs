@@ -1745,6 +1745,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         &|d| oxinfer::sd::tiny::write_pipeline(d).unwrap(),
         Box::new(oxinfer::sd::tiny::run_pipeline),
     );
+    add(
+        "sdxl-pipeline",
+        &|d| oxinfer::sd::tiny::write_xl_pipeline(d).unwrap(),
+        Box::new(oxinfer::sd::tiny::run_pipeline),
+    );
     for (name, chroma) in [("flux1-pipeline", false), ("chroma-pipeline", true)] {
         add(
             name,
@@ -1758,6 +1763,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::qwen_image::tiny::run_pipeline),
     );
     add(
+        "qwen-image-edit",
+        &|d| oxinfer::qwen_image::tiny::write_edit_pipeline(d).unwrap(),
+        Box::new(oxinfer::qwen_image::tiny::run_edit_pipeline),
+    );
+    add(
         "zonos",
         &|d| oxinfer::zonos::tiny::write_release(d).unwrap(),
         Box::new(oxinfer::zonos::tiny::run_release),
@@ -1766,6 +1776,34 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         "janus-pro",
         &|d| oxinfer::janus::tiny::write_pro(d).unwrap(),
         Box::new(oxinfer::janus::tiny::run_pro),
+    );
+    add(
+        "janus-pro-und",
+        &|d| oxinfer::janus::tiny::write_pro_und(d).unwrap(),
+        Box::new(oxinfer::janus::tiny::run_pro_und),
+    );
+    add(
+        "fish-codec",
+        &|d| oxinfer::fish::tiny::write_codec(&d.join("codec.safetensors")).unwrap(),
+        Box::new(|d| oxinfer::fish::tiny::run_codec(&d.join("codec.safetensors"))),
+    );
+    add(
+        "arktts-codec",
+        &|d| oxinfer::arktts::tiny::write_codec(&d.join("codec.safetensors"), 3).unwrap(),
+        Box::new(|d| oxinfer::arktts::tiny::run_codec(&d.join("codec.safetensors"))),
+    );
+    add(
+        "lfm3-omni-codec",
+        &|d| {
+            oxinfer::lfm3_omni::tiny::write_config(d).unwrap();
+            oxinfer::lfm3_omni::tiny::write_codec(d).unwrap();
+        },
+        Box::new(oxinfer::lfm3_omni::tiny::run_codec),
+    );
+    add(
+        "janus-flow",
+        &|d| oxinfer::janus::tiny::write_flow(d).unwrap(),
+        Box::new(oxinfer::janus::tiny::run_flow),
     );
     add(
         "fish-tower",
@@ -3643,6 +3681,151 @@ fn shape_tensors(raw: &[u8]) -> Vec<String> {
         names.dedup();
     }
     names
+}
+
+/// Tensors of a family's tiny files that crashed, hung or segfaulted the load or the first run
+/// once reshaped, before the checks (found by `sweep_tensor_shapes`), named as the sweep names
+/// them: each must load and run or be refused now.
+#[test]
+fn tensor_shapes_that_crashed_are_errors() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("depth-pro", "focal/model.safetensors", "trunk.blocks.4.gamma_2", "no rows"),
+        (
+            "depth-pro",
+            "focal/model.safetensors",
+            "trunk.blocks.0.attn.qkv.weight",
+            "transposed",
+        ),
+        ("depth-pro", "model.safetensors", "decoder.fusions.1.deconv.weight", "transposed"),
+        ("depth-pro", "model.safetensors", "head.4.weight", "one row short"),
+        ("depth-pro", "model.safetensors", "decoder.convs.0.weight", "one row short"),
+        (
+            "kandinsky-sr",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "visual_transformer_blocks.0.feed_forward.out_layer.weight",
+            "one row short",
+        ),
+        (
+            "ltx",
+            "vae/ltx-2.5-audio-vae-bf16.safetensors",
+            "audio_vae.decoder.up.0.block.0.conv1.conv.weight",
+            "no rows",
+        ),
+        (
+            "longcat-avatar",
+            "LongCat-Video/vae/diffusion_pytorch_model.safetensors",
+            "decoder.mid_block.attentions.0.to_qkv.weight",
+            "one row short",
+        ),
+        (
+            "sd-unet",
+            "diffusion_pytorch_model.safetensors",
+            "down_blocks.0.resnets.0.conv1.weight",
+            "removed",
+        ),
+        (
+            "qwen-image-pipeline",
+            "vae/diffusion_pytorch_model.safetensors",
+            "decoder.up_blocks.0.resnets.0.conv1.weight",
+            "no rows",
+        ),
+        (
+            "qwen-image-pipeline",
+            "vae/diffusion_pytorch_model.safetensors",
+            "quant_conv.weight",
+            "one row short",
+        ),
+        (
+            "janus-pro",
+            "model.safetensors",
+            "gen_vision_model.decoder.conv_blocks.1.res.0.conv1.weight",
+            "removed",
+        ),
+        ("haru-codec", "model.safetensors", "codec.decoder.up.0.weight", "no rows"),
+        (
+            "flux2",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "double_stream_modulation_txt.linear.weight",
+            "one row short",
+        ),
+        (
+            "flux2",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "context_embedder.weight",
+            "one row short",
+        ),
+        (
+            "flux2",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "transformer_blocks.1.attn.to_add_out.weight",
+            "one row short",
+        ),
+        (
+            "longcat-avatar",
+            "LongCat-Video-Avatar-1.6/base_model/diffusion_pytorch_model.safetensors",
+            "final_layer.adaLN_modulation.1.weight",
+            "read as f32",
+        ),
+        (
+            "arktts-codec",
+            "codec.safetensors",
+            "decoder.model.1.block.0.alpha",
+            "one row short",
+        ),
+        (
+            "arktts-codec",
+            "codec.safetensors",
+            "decoder.model.3.block.1.conv.weight",
+            "one row short",
+        ),
+        (
+            "arktts-codec",
+            "codec.safetensors",
+            "quantizer.post_module.layers.0.feed_forward.w1.weight",
+            "transposed",
+        ),
+        (
+            "arktts-codec",
+            "codec.safetensors",
+            "quantizer.upsample.0.1.pwconv2.weight",
+            "one row short",
+        ),
+    ];
+    let dirs = run_dirs();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut current = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(c) if c.is_empty() => return,
+                Ok(c) => current = c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("HANG on {current}");
+                    std::process::exit(3);
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let mut bad = Vec::new();
+    for (name, rel, tensor, what) in cases {
+        let (_, dir, run) = dirs.iter().find(|d| d.0 == *name).unwrap_or_else(|| panic!("{name}"));
+        let f = dir.join(rel);
+        let raw = std::fs::read(&f).unwrap();
+        let (_, b) = shape_cases(&raw, tensor)
+            .into_iter()
+            .find(|c| c.0 == *what)
+            .unwrap_or_else(|| panic!("{name} {rel} {tensor}: no case {what}"));
+        std::fs::write(&f, &b).unwrap();
+        tx.send(format!("{name} {rel} {tensor} {what}")).unwrap();
+        let r = run(dir);
+        std::fs::write(&f, &raw).unwrap();
+        if let Err(e) = r {
+            bad.push(format!("{name} {rel} {tensor} {what}: {e}"));
+        }
+    }
+    tx.send(String::new()).unwrap();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 #[test]
