@@ -524,8 +524,9 @@ earlier ones. The time of day is what the built-in `get_current_datetime` tool r
 `oxinfer::tools::builtin_specs`).
 
 Two chat templates write the date themselves, in every conversation and under any system
-prompt: Llama 3's (`Today Date: 20 Dec 2026`) and Muse Glimmer's (`Current date: 2026-12-20.`).
-Theirs and the default system prompt's are one clock, `oxinfer::clock::prompt_time`: the wall
+prompt: Llama 3.2's (`Today Date: 20 Dec 2026`) and Muse Glimmer's (`Current date: 2026-12-20.`).
+(Llama 3.1's and 3.3's templates write a fixed `26 Jul 2024`, and so does oxinfer:
+[tool-calling.md](tool-calling.md#llama-3).) Theirs and the default system prompt's are one clock, `oxinfer::clock::prompt_time`: the wall
 clock, or `OXINFER_PROMPT_TIME` (seconds since the Unix epoch, read once when the process
 starts) to give a request the prompt, and so the reply, it had on another day. The tests run
 with it pinned (the library's own to the time of their first prompt, the integration tests and
