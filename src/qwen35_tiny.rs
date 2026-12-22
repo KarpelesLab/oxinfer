@@ -516,6 +516,15 @@ pub fn write_qwen3_moe_routed(dir: &Path, norm_topk_prob: bool) -> Result<()> {
 /// `norm_topk_prob` is not true), with the folder's tokenizer; the tensors `kind`
 /// names a ggml format for (by GGUF name and shape) quantized to it, the others float32.
 pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>) -> Result<()> {
+    write_qwen3_gguf(dir, path, kind)
+}
+
+/// The checkpoint [`write_dense_device`] (Qwen3, not Llama) or [`write_qwen3_moe`] wrote into
+/// `dir` as the GGUF file `path`: a dense one as a `qwen3` file (the embedding tied, as the
+/// folder's), a MoE one as [`write_qwen3_moe_gguf`] says. GGUF data is aligned (32 bytes): the
+/// matrices of a streamed file are read in place by a device whose kernels load 16 bytes at a
+/// time (`cuda::stream_units`).
+pub fn write_qwen3_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>) -> Result<()> {
     use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
     let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
     let n = |k: &str| c[k].as_u64().with_context(|| format!("config: {k}")).map(|v| v as usize);
@@ -527,14 +536,20 @@ pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize
         n("num_attention_heads")?,
         n("num_key_value_heads")?,
     );
-    let (ne, mi, v) = (n("num_experts")?, n("moe_intermediate_size")?, n("vocab_size")?);
+    let moe = c.get("num_experts").is_some();
+    let (ne, mi, v) = if moe {
+        (n("num_experts")?, n("moe_intermediate_size")?, n("vocab_size")?)
+    } else {
+        (0, 0, n("vocab_size")?)
+    };
     let files = crate::safetensors::ModelFiles::open(dir, true)?;
     let get = |name: &str| files.f32(name).with_context(|| name.to_string());
-    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
-        ("token_embd.weight".into(), vec![v, h], get("model.embed_tokens.weight")?),
-        ("output.weight".into(), vec![v, h], get("lm_head.weight")?),
-        ("output_norm.weight".into(), vec![h], get("model.norm.weight")?),
-    ];
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> =
+        vec![("token_embd.weight".into(), vec![v, h], get("model.embed_tokens.weight")?)];
+    if files.has("lm_head.weight") {
+        tensors.push(("output.weight".into(), vec![v, h], get("lm_head.weight")?));
+    }
+    tensors.push(("output_norm.weight".into(), vec![h], get("model.norm.weight")?));
     for l in 0..nl {
         let (b, p) = (format!("blk.{l}."), format!("model.layers.{l}."));
         for (to, from, shape) in [
@@ -572,7 +587,7 @@ pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize
             }
         }
     }
-    let a = "qwen3moe";
+    let a = if moe { "qwen3moe" } else { "qwen3" };
     let u = |x: usize| Meta::U32(x as u32);
     let mut meta: Vec<(String, Meta)> = vec![
         ("general.architecture".into(), Meta::Str(a)),
@@ -592,12 +607,14 @@ pub fn write_qwen3_moe_gguf(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize
             format!("{a}.attention.layer_norm_rms_epsilon"),
             Meta::F32(c["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32),
         ),
-        (format!("{a}.expert_count"), u(ne)),
-        (format!("{a}.expert_used_count"), u(n("num_experts_per_tok")?)),
-        (format!("{a}.expert_feed_forward_length"), u(mi)),
     ];
+    if moe {
+        meta.push((format!("{a}.expert_count"), u(ne)));
+        meta.push((format!("{a}.expert_used_count"), u(n("num_experts_per_tok")?)));
+        meta.push((format!("{a}.expert_feed_forward_length"), u(mi)));
+    }
     // (llama.cpp's converter writes no such key for the releases, which renormalize.)
-    if c["norm_topk_prob"].as_bool() != Some(true) {
+    if moe && c["norm_topk_prob"].as_bool() != Some(true) {
         meta.push((format!("{a}.expert_weights_norm"), Meta::Bool(false)));
     }
     // The tokenizer: the model vocabulary by id, the added tokens as control tokens.
