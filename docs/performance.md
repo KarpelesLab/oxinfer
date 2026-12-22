@@ -3117,6 +3117,18 @@ What changed:
   failed, outputs 0.09-0.26 off a CPU reference at 600-3000 keys, and Qwen3-8B's greedy tokens
   after a 1797-token prompt left the CPU's at the third step); Inkling-2's `ink_attv` merge
   likewise (`tests/metal_split_attention.rs`).
+  Keys past a chunk's end are loaded as its last one, their scores masked. With the RoPE fused
+  (`dec_attvr_*`) the last key at the end of the keys is the token's own, taken from
+  threadgroup memory, but until December 22 2026 the masked copies of it were still read from
+  the cache, where a pooled KV buffer may hold NaNs before the step writes the row: 0 x NaN made
+  the one-token step's logits NaN where the multi-token plan's were not (the tiny Gemma 3 of
+  `gpu_gemma_ring` at position 256, as its caches grew to 512 rows, on the M3 Ultra). Those
+  copies take the token's row too now; `dec_attn_rope_matches_unfused` checks the fused kernels
+  against `dec_qk_rope` then `dec_attv_*` / `dec_attn_*` bit for bit with NaNs in the cache from
+  the token's position on (1-3000 keys, windows of 512-4096). Decode is unchanged (M3 Ultra,
+  `dec_ab M 512 1` with `draft=none lookup=0 mtp=0`, builds alternated three rounds, medians
+  before / after): Gemma 3 1B 246.4 / 246.0, Gemma 3 4B 84.4 / 84.4, Qwen3-8B Q4_K_M 108.7 /
+  108.8, Llama 3.2 1B Q4_K_M 433.3 / 432.3 tok/s (heads of 64: no `dec_attv_*`).
 
 Where it went (`OXINFER_METAL_TRACE=1`, median us per chained pass of two 128-token runs): Gemma
 4 26B-A4B Q4_0 whole pass 6172 / 6228 -> 6074 / 6092 (two alternations); the attention with
