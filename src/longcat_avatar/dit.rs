@@ -614,6 +614,46 @@ impl Dit {
         {
             bail!("{}/config.json: its timestep and audio sizes are not the weights'", dir.display());
         }
+        let final_ada = Mat::load(s, "final_layer.adaLN_modulation.1")?;
+        // Every other layer's widths (the passes slice and chunk by them): the time embedding
+        // into each modulation, the attentions at `h`, the cross-attentions' keys and
+        // values from the text (`h` after `y_embedder`) and the audio tokens, the feed-forward
+        // through its own width.
+        let hd = h / cfg.num_heads;
+        let affine = |a: &Affine, n: usize| a.w.len() == n && a.b.len() == n;
+        let ffn = blocks.first().map_or(0, |b| b.w1.n_out);
+        let te = t_mlp[1].n_out;
+        let layers_fit = blocks.iter().all(|b| {
+            dims(&b.ada, te, 6 * h)
+                && dims(&b.audio_ada, te, 3 * h)
+                && [&b.q_norm, &b.k_norm, &b.cq_norm, &b.ck_norm, &b.aq_norm, &b.ak_norm]
+                    .iter()
+                    .all(|v| v.len() == hd)
+                && affine(&b.pre_crs, h)
+                && affine(&b.pre_video, h)
+                && b.pre_audio.as_ref().is_none_or(|a| affine(a, cfg.output_dim))
+                && dims(&b.cq, h, h)
+                && dims(&b.ckv, h, 2 * h)
+                && dims(&b.cproj, h, h)
+                && dims(&b.aq, h, h)
+                && dims(&b.akv, cfg.output_dim, 2 * h)
+                && dims(&b.aproj, h, h)
+                && dims(&b.w1, h, ffn)
+                && dims(&b.w3, h, ffn)
+                && dims(&b.w2, ffn, h)
+        });
+        if !layers_fit
+            || ffn == 0
+            || t_mlp[0].n_out != t_mlp[1].n_in
+            || te == 0
+            || y_proj[0].n_out != y_proj[1].n_in
+            || audio_proj[2].n_in != audio_proj[0].n_out
+            || audio_proj[1].n_out != audio_proj[0].n_out
+            || audio_proj[3].n_in != audio_proj[2].n_out
+            || !dims(&final_ada, te, 2 * h)
+        {
+            bail!("{}: layers whose widths do not chain at the hidden size {h}", dir.display());
+        }
         Ok(Self {
             blocks,
             x_embed,
@@ -621,7 +661,7 @@ impl Dit {
             y_proj,
             audio_proj,
             audio_norm,
-            final_ada: Mat::load(s, "final_layer.adaLN_modulation.1")?,
+            final_ada,
             final_lin,
             int8,
             weight_bytes: files.bytes(),

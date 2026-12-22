@@ -391,6 +391,102 @@ struct Stack {
     conv_out: CConv,
 }
 
+/// `k` against a 2D convolution that keeps the frame's size (odd kernel) from `cin` channels;
+/// its output channels.
+fn same2d(k: &Conv, what: &str, cin: usize) -> Result<usize> {
+    if k.cin != cin || k.k.is_multiple_of(2) || k.cout == 0 {
+        bail!(
+            "video vae {what}: a {0}x{0} convolution of {1} channels, expected {cin} and an odd kernel",
+            k.k,
+            k.cin
+        );
+    }
+    Ok(k.cout)
+}
+
+impl CConv {
+    /// `self` against a causal convolution over frames of `cin` channels whose temporal kernel
+    /// is one of `kts` (what the caches and the frame counts assume); its output channels.
+    fn check(&self, what: &str, cin: usize, kts: &[usize]) -> Result<usize> {
+        if self.cin != cin || !kts.contains(&self.kt) || self.conv.cin != self.kt * cin {
+            bail!(
+                "video vae {what}: a time convolution of {} frames of {} channels, expected {cin}",
+                self.kt,
+                self.cin
+            );
+        }
+        same2d(&self.conv, what, self.kt * cin)
+    }
+}
+
+impl Layer {
+    /// The layer's sizes against each other and `c` input channels (they come from the
+    /// weights); its output channels.
+    fn check(&self, what: &str, c: usize) -> Result<usize> {
+        let norm = |n: &Rms, c: usize| -> Result<()> {
+            if n.g.len() != c {
+                bail!("video vae {what}: a norm of {} channels on {c}", n.g.len());
+            }
+            Ok(())
+        };
+        Ok(match self {
+            Layer::Res(r) => {
+                norm(&r.norm1, c)?;
+                let mid = r.conv1.check(what, c, &[1, 3])?;
+                norm(&r.norm2, mid)?;
+                let out = r.conv2.check(what, mid, &[1, 3])?;
+                match &r.shortcut {
+                    Some(sc) if sc.check(what, c, &[1])? == out => {}
+                    None if out == c => {}
+                    _ => bail!("video vae {what}: a shortcut that does not give the block's {out} channels"),
+                }
+                out
+            }
+            Layer::Attn(a) => {
+                norm(&a.norm, c)?;
+                if a.c != c || same2d(&a.qkv, what, c)? != 3 * c || same2d(&a.proj, what, c)? != c {
+                    bail!("video vae {what}: attention layers of another width than {c}");
+                }
+                c
+            }
+            Layer::Down(k, time) => {
+                // (A 3x3 kernel after the (0, 1) pad: half the size.)
+                if k.k != 3 || k.cin != c || k.cout == 0 {
+                    bail!("video vae {what}: a downsampler that is not a 3x3 convolution of {c} channels");
+                }
+                match time {
+                    Some(t) if t.check(what, k.cout, &[3])? != k.cout => {
+                        bail!("video vae {what}: a time downsampler that changes the channels")
+                    }
+                    _ => k.cout,
+                }
+            }
+            Layer::Up(k, time) => {
+                if let Some(t) = time
+                    && t.check(what, c, &[1, 3])? != 2 * c
+                {
+                    bail!("video vae {what}: a time upsampler that does not give two frames of {c} channels");
+                }
+                same2d(k, what, c)?
+            }
+        })
+    }
+}
+
+impl Stack {
+    /// The stack's layers against each other from `cin` input channels; its output channels.
+    fn check(&self, what: &str, cin: usize) -> Result<usize> {
+        let mut c = self.conv_in.check(what, cin, &[1, 3])?;
+        for (i, l) in self.layers.iter().enumerate() {
+            c = l.check(&format!("{what} layer {i}"), c)?;
+        }
+        if self.norm_out.g.len() != c {
+            bail!("video vae {what}: an output norm of {} channels on {c}", self.norm_out.g.len());
+        }
+        self.conv_out.check(what, c, &[1, 3])
+    }
+}
+
 impl Stack {
     /// One chunk of frames through the stack.
     fn forward(&self, x: &[Frame], st: &mut State, h: usize, w: usize) -> (Vec<Frame>, usize, usize) {
@@ -526,16 +622,31 @@ impl VideoVae {
             }
             last = cout;
         }
+        let dec = Stack {
+            conv_in: CConv::load(&t, "decoder.conv_in", 2, 1)?,
+            layers,
+            norm_out: Rms::load(&t, "decoder.norm_out", last)?,
+            conv_out: CConv::load(&t, "decoder.conv_out", 2, 1)?,
+        };
+        let post_quant = conv111(&t, "post_quant_conv")?;
+        // The layers' sizes against each other: the frames' channels to the latent's moments
+        // (mean and log-variance of `z_dim` each) and back.
+        let z = cfg.z_dim;
+        if let (Some(e), Some(q)) = (&enc, &quant) {
+            let m = e.check("encoder", e.conv_in.cin)?;
+            if same2d(q, "quant_conv", m)? != 2 * z {
+                bail!("video vae: the encoder gives {} values a latent pixel, expected {}", q.cout, 2 * z);
+            }
+        }
+        let image = dec.check("decoder", same2d(&post_quant, "post_quant_conv", z)?)?;
+        if enc.as_ref().is_some_and(|e| e.conv_in.cin != image) {
+            bail!("video vae: the encoder takes other frames than the decoder gives ({image} channels)");
+        }
         Ok(Self {
             enc,
             quant,
-            dec: Stack {
-                conv_in: CConv::load(&t, "decoder.conv_in", 2, 1)?,
-                layers,
-                norm_out: Rms::load(&t, "decoder.norm_out", last)?,
-                conv_out: CConv::load(&t, "decoder.conv_out", 2, 1)?,
-            },
-            post_quant: conv111(&t, "post_quant_conv")?,
+            dec,
+            post_quant,
             cfg,
             device: Device::default(),
         })
