@@ -50,24 +50,40 @@ impl Model<'_> {
     }
 
     /// The device bytes of each layer: its weights (every expert), the keys and values of
-    /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions (a sliding layer's window at most).
+    /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions (a sliding layer's ring at most,
+    /// [`crate::gpu::decode::hybrid_window_rows`]).
     fn hybrid_layer_bytes(&self) -> Vec<u64> {
-        let half = crate::gpu::kv_half_enabled();
+        let kv = self.hybrid_kv_bytes();
         self.layers
             .iter()
-            .map(|l| {
+            .zip(kv)
+            .map(|(l, kv)| {
                 let mut b: usize = l.dense_lins().iter().map(|w| w.bytes()).sum();
                 if let Some(m) = &l.moe {
                     b += m.experts.lins().iter().flatten().map(|w| w.bytes()).sum::<usize>() + 4 * m.router.len();
                 }
-                if l.own_kv {
-                    let mut n = crate::gpu::decode::HYBRID_KV_TOKENS;
-                    if l.sliding {
-                        n = n.min(self.cfg.sliding_window.max(1));
-                    }
-                    b += n * 2 * l.n_kv * l.hd * if half { 2 } else { 4 };
+                b as u64 + kv
+            })
+            .collect()
+    }
+
+    /// The bytes of each layer's device copy of its keys and values over
+    /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions.
+    fn hybrid_kv_bytes(&self) -> Vec<u64> {
+        let half = crate::gpu::kv_half_enabled();
+        let moe = self.layers.iter().any(|l| l.moe.is_some());
+        self.layers
+            .iter()
+            .map(|l| {
+                if !l.own_kv {
+                    return 0;
                 }
-                b as u64
+                let n = if l.sliding {
+                    crate::gpu::decode::hybrid_window_rows(self.cfg.sliding_window, moe)
+                } else {
+                    crate::gpu::decode::HYBRID_KV_TOKENS
+                };
+                (n * 2 * l.n_kv * l.hd * if half { 2 } else { 4 }) as u64
             })
             .collect()
     }
@@ -329,17 +345,29 @@ impl Model<'_> {
             sess.pos += m;
             c += m;
         }
-        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
-            eprintln!(
-                "[hybrid prompt of {t} tokens: host layers 0..{from} {:.0} ms, device {:.0} ms]",
-                (t1 - t0).as_secs_f64() * 1e3,
-                t1.elapsed().as_secs_f64() * 1e3
-            );
-        }
+        let t2 = crate::clock::Instant::now();
+        // (A pass the device did not finish, its copy of the caches finding no room say: its
+        // layers on the host for the rest, from the host layers' output.)
         if c < t {
             let hs = self.host_back(sess, &tokens[c..], x[c * h..].to_vec(), from);
             hidden.truncate(c * h);
             hidden.extend_from_slice(&hs);
+        }
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            let back = if c < t {
+                format!(
+                    ", then the host for layers {from}.. over the last {} tokens {:.0} ms",
+                    t - c,
+                    t2.elapsed().as_secs_f64() * 1e3
+                )
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "[hybrid prompt of {t} tokens: host layers 0..{from} {:.0} ms, device {:.0} ms{back}]",
+                (t1 - t0).as_secs_f64() * 1e3,
+                (t2 - t1).as_secs_f64() * 1e3
+            );
         }
         Some(hidden)
     }

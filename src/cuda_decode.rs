@@ -4472,8 +4472,15 @@ fn ring_slack(g: &Graph) -> usize {
     match set {
         Some(0) => 0,
         Some(n) => n.max(pf),
-        None => (if moe { PF_TOKENS_MOE } else { 1024 }).max(pf),
+        None => ring_slack_default(moe).max(pf),
     }
+}
+
+/// [`ring_slack`] as set by nothing: a prompt plan's longest step ([`PF_TOKENS_MOE`] for
+/// graphs with routed experts), 1024 rows otherwise. What a split between host and device
+/// counts for a sliding layer's copy (`crate::gpu::decode::hybrid_window_rows`).
+pub(super) fn ring_slack_default(moe: bool) -> usize {
+    if moe { PF_TOKENS_MOE } else { 1024 }
 }
 
 /// Per KV cache of `g`, the rows of its device copy's ring (0: a row per position): for the

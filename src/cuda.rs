@@ -4942,6 +4942,22 @@ mod tests {
     use crate::kernels;
     use crate::quant::{Q4Matrix, QMatrix, dequantize_rows_q4, f16_to_f32, from_mlx_q4, mlx_dequant_row, quantize_bf16, quantize_q4};
 
+    /// A split between host and device counts, for a sliding layer's device copy of its keys
+    /// and values, every row of its ring (window and slack), up to the positions it counts for
+    /// the others: counting the window alone left Gemma 4 31B's split no room for the keys of a
+    /// 2048-token prompt, whose device layers then ran on the CPU.
+    #[test]
+    fn hybrid_split_counts_the_rings_rows() {
+        use crate::gpu::decode::{HYBRID_KV_TOKENS, hybrid_window_rows};
+        for moe in [false, true] {
+            for w in [1usize, 24, 512, 1024, 4096, 16384] {
+                let ring = (w + decode::ring_slack_default(moe)).min(HYBRID_KV_TOKENS);
+                assert!(hybrid_window_rows(w, moe) >= ring, "window {w}, experts {moe}");
+                assert!(hybrid_window_rows(w, moe) <= HYBRID_KV_TOKENS);
+            }
+        }
+    }
+
     /// The backend, or None without an NVIDIA GPU. With one, only a missing NVRTC (a driver without
     /// the toolkit) may skip: a kernel that fails to compile or load must fail the tests, since
     /// the backend would otherwise never run anywhere.

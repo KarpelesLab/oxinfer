@@ -2002,6 +2002,16 @@ pub(crate) const HYBRID_MARGIN: u64 = 3 << 29;
 /// The positions whose keys and values [`hybrid_from`] leaves room for on the card, per layer.
 pub(crate) const HYBRID_KV_TOKENS: usize = 8192;
 
+/// The rows of a sliding layer's device copy of its keys and values that a split counts
+/// ([`HYBRID_KV_TOKENS`] at most): its window and the rows a CUDA ring holds past it (the most
+/// tokens of a prompt plan's step: 2048 with routed experts, 1024 without), not the window
+/// alone. Counting the window alone, Gemma 4 31B's split (34 sliding layers of 41 on the card)
+/// left room for the keys of about 2,000 positions, not 8,192: a 2048-token prompt's copy
+/// (1.23 GB) found no room in its last chunk, whose 41 device layers then ran on the CPU.
+pub(crate) fn hybrid_window_rows(window: usize, moe: bool) -> usize {
+    HYBRID_KV_TOKENS.min(window.max(1) + if moe { 2048 } else { 1024 })
+}
+
 /// How often at most a model split between host and device looks whether the card now has
 /// room for more of its layers ([`HybridCell::get`]).
 pub(crate) const HYBRID_LOOK: std::time::Duration = std::time::Duration::from_secs(10);
