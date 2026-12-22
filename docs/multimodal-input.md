@@ -178,7 +178,8 @@ of the last 8, then of 24 greedy tokens fed one at a time. The pixels are the re
 | bf16, CPU (shiro, 192 threads) | 1.3e-3 / 2.5e-2 | 4.8e-9 / 1.4e-9 | 4.6e-10 / 2.1e-8 | 32/32 both |
 | bf16, CPU (M3 Ultra; cat) | 2.7e-2 | 1.9e-9 | 2.3e-8 | 32/32 |
 | bf16, CUDA (RTX PRO 6000) | 1.6e-3 / 2.1e-2 | 5.6e-9 / 1.8e-9 | 3.4e-8 / 1.4e-7 | 32/32 both |
-| bf16, CUDA (RTX PRO 6000), the tower as whole passes (December 23; bee) | 9.4e-4 | 5.7e-6 | 1.6e-8 | 32/32 |
+| bf16, CUDA (RTX PRO 6000), the tower as whole passes, half KV copies (the default; December 23; bee) | 9.4e-4 | 5.7e-6 | 1.6e-8 | 32/32 |
+| the same, `gpu_kv=f32` (`OXINFER_GPU_KV=f32`; bee) | 9.4e-4 | 2.1e-9 | 2.1e-10 | 32/32 |
 | bf16, Metal (M3 Ultra; half-precision matmul inputs) | 0.15 / 0.15 | 2.9e-5 / 1.9e-5 | 2.9e-6 / 9.0e-5 | 32/32 both |
 | ggml-org Q4_K_M + mmproj-model-f16, CPU and CUDA | 1.0e-3 / 2.2e-2 | 0.41 / 0.17 | 0.05 / 0.22 | 30/32 / 28/32 |
 | the same, Metal | 0.15 / 0.15 | 0.41 / 0.17 | 0.05 / 0.22 | 29/32 / 28/32 |
@@ -202,8 +203,14 @@ soft tokens 7.2e-7, prompt logits 3.3e-6 (KL 2.3e-13, 34/34 top tokens), greedy 
 while transformers' causal mask is 1.76 away (`gemma3_tiny::tests`; the mask test fails with a
 causal mask, or with Gemma 4's sliding-only one).
 
-(The prompt's KL of 5.7e-6 on CUDA is the text model's prefill there now: layer by layer the
-tower gives the same, 5.7e-6, and the CPU 4.8e-9.)
+(The prompt's KL of 5.7e-6 on CUDA, where the CUDA rows above had 5.6e-9, is the device's
+half copies of the attention caches, CUDA's default since December 22 (`gpu_kv`, [Half KV
+copies on CUDA](performance.md#half-kv-copies-on-cuda-december-22)): every key and value is
+rounded to half, the host's caches half beside them, and the prompt's attention reads the
+rounded rows too. With `gpu_kv=f32` the same build gives 2.1e-9 on the prompt and 2.1e-10 on
+the greedy steps, its soft tokens the same (9.4e-4); the CPU gives 4.8e-9 and 4.6e-10 (shiro,
+the bee, December 23, `gemma3_vision_check` against the same reference). The 12B and 27B
+below ran on the default half copies.)
 
 The 12B and 27B (unsloth's bf16 copies of the releases; ggml-org's Q4_K_M GGUF files with their
 `mmproj-model-f16`), the Pallas's cat, against transformers 5.27.1 in float32 on the CPU, on the
