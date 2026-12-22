@@ -121,6 +121,12 @@ def gemma4_image(text):
     return text.replace("<|image|>", "<|image>" + "<|image|>" * IMAGE_TOKENS + "<image|>")
 
 
+def gemma3_image(text):
+    # Gemma3Processor's `full_image_sequence` for each `<start_of_image>`: a blank line, the
+    # image's tokens, a blank line.
+    return text.replace("<start_of_image>", "\n\n<start_of_image>" + "<image_soft_token>" * IMAGE_TOKENS + "<end_of_image>\n\n")
+
+
 # Vision formats whose image markup is compared as it is: the template's output as the
 # processor expands it.
 REAL_IMAGES = {
@@ -133,6 +139,7 @@ REAL_IMAGES = {
     "gemma4": gemma4_image,
     "gemma4_26b": gemma4_image,
     "gemma4_31b": gemma4_image,
+    "gemma3": gemma3_image,
 }
 
 # Each template's markup of one image, replaced by `<IMAGE>` (the other formats).
