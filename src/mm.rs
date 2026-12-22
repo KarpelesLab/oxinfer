@@ -31,6 +31,10 @@ pub struct MmRequest<'a> {
     /// Mistral Large 4 / Qwen3.5-family: where the vision tower comes from (default: the
     /// checkpoint, or the `mmproj` file beside a GGUF model).
     pub mmproj: crate::pixtral::Mmproj,
+    /// Gemma 3: pan-and-scan (the release's processor's `do_pan_and_scan`, off by default
+    /// there): an elongated image goes in with up to 4 crops of it besides
+    /// ([`crate::gemma3_vision::pan_and_scan_crops`]).
+    pub pan_and_scan: bool,
 }
 
 impl<'a> MmRequest<'a> {
@@ -45,6 +49,7 @@ impl<'a> MmRequest<'a> {
             max_soft_tokens: 0,
             dump_mm: None,
             mmproj: Default::default(),
+            pan_and_scan: false,
         }
     }
 
@@ -278,6 +283,9 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     }
     if let Some((gc, side)) = crate::gemma3_vision::Gemma3VisionConfig::load_with(args.model, &args.mmproj)? {
         return prepare_gemma3(src, files, text_hidden, gc, side);
+    }
+    if args.pan_and_scan && src.n_images() > 0 {
+        bail!("pan-and-scan is Gemma 3's (its processor's do_pan_and_scan), not this model's");
     }
     if crate::gguf::is_gguf(args.model) && crate::config::model_type(args.model).is_ok_and(|m| m == "gemma3_text") {
         bail!("no gemma3 mmproj file beside the GGUF model (give one with --mmproj)");
@@ -632,7 +640,10 @@ fn prepare_glimmer(
 
 /// Gemma 3 images: each `<start_of_image>`, its 256 placeholders and `<end_of_image>` in front
 /// of the message's text (the chat format puts the blank lines around them,
-/// [`crate::chat::Gemma3Chat`]). Every image is resized to the tower's square.
+/// [`crate::chat::Gemma3Chat`]). Every image is resized to the tower's square. With
+/// pan-and-scan an elongated image is followed by its crops, each resized so too, in the
+/// processor's words ([`crate::gemma3_vision::Gemma3VisionConfig::placeholder_with_crops`]):
+/// one feature for the image and its crops.
 fn prepare_gemma3(
     src: &Sources,
     files: &ModelFiles,
@@ -649,7 +660,7 @@ fn prepare_gemma3(
     }
     if args.max_soft_tokens > 0 && args.max_soft_tokens != gc.mm_tokens_per_image {
         bail!(
-            "--max-soft-tokens: this model's images are {} tokens each (pan-and-scan is not implemented)",
+            "--max-soft-tokens: this model's images are {} tokens each (and as many for each pan-and-scan crop, --pan-and-scan)",
             gc.mm_tokens_per_image
         );
     }
@@ -661,36 +672,50 @@ fn prepare_gemma3(
     if loaded > 0.5 {
         eprintln!("[vision tower read in {loaded:.2}s]");
     }
-    // Every image preprocessed, then through the tower together (`Gemma3Vision::encode_many`).
+    // Every image (and its crops) preprocessed, then through the tower together
+    // (`Gemma3Vision::encode_many`).
     let t = Instant::now();
     let mut imgs = Vec::with_capacity(src.n_images());
     let mut pxs = Vec::new();
     for i in 0..src.n_images() {
         let (what, img) = src.image(i)?;
+        let crops = match args.pan_and_scan {
+            true => crate::gemma3_vision::pan_and_scan_crops(img.width, img.height),
+            false => Vec::new(),
+        };
         pxs.push(tower.preprocess(&img.data, img.width, img.height)?);
-        imgs.push((what, img.width, img.height));
+        for &c in &crops {
+            pxs.push(tower.preprocess(&crate::gemma3_vision::crop_rgb(&img.data, img.width, c), c.2, c.3)?);
+        }
+        imgs.push((what, img.width, img.height, crops.len()));
     }
     let mut embs = tower.encode_many(&pxs.iter().collect::<Vec<_>>()).into_iter();
     let secs = t.elapsed().as_secs_f64();
     let total = pxs.len();
     let mut pxs = pxs.into_iter();
     let (mut text, mut feats) = (String::new(), Vec::new());
-    for (i, (what, w, h)) in imgs.into_iter().enumerate() {
-        let (emb, px) = (embs.next().unwrap_or_default(), pxs.next().map(|p| p.patches).unwrap_or_default());
+    for (i, (what, w, h, crops)) in imgs.into_iter().enumerate() {
+        let emb: Vec<f32> = embs.by_ref().take(1 + crops).flatten().collect();
+        let px: Vec<f32> = pxs.by_ref().take(1 + crops).flat_map(|p| p.patches).collect();
         let n = emb.len() / text_hidden;
         let s = tower.cfg.image_size;
         if i == 0 && total > 1 {
             eprintln!("[{total} images through the tower together, {secs:.2}s]");
         }
         eprintln!(
-            "[image {what}: {w}x{h} -> {s}x{s} -> {n} soft tokens{}]",
+            "[image {what}: {w}x{h} -> {s}x{s}{} -> {n} soft tokens{}]",
+            if crops > 0 {
+                format!(" and {crops} pan-and-scan crops")
+            } else {
+                String::new()
+            },
             if total > 1 { String::new() } else { format!(", {secs:.2}s") }
         );
         if let (Some(prefix), 0) = (args.dump_mm, i) {
             dump(&format!("{}_pixels.bin", prefix.display()), &px)?;
             dump(&format!("{}_image.bin", prefix.display()), &emb)?;
         }
-        text.push_str(&tower.cfg.placeholder());
+        text.push_str(&tower.cfg.placeholder_with_crops(crops));
         feats.push(MmFeature {
             token_id: tower.cfg.image_token_id,
             emb,

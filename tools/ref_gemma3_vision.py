@@ -4,10 +4,12 @@
 # `examples/gemma3_vision_check.rs`.
 #
 # usage: ref_gemma3_vision.py MODEL_DIR IMAGE OUT.safetensors [--prompt TEXT] [--last N] [--gen N]
+#                             [--pan-and-scan]
 #
 # A release folder (with its processor files): the chat template with the image then TEXT
 # (default "Describe this image."), the Pillow image processor (`Gemma3ImageProcessorPil` in
-# transformers 5, the slow `Gemma3ImageProcessor` before: Pillow's bilinear filter).
+# transformers 5, the slow `Gemma3ImageProcessor` before: Pillow's bilinear filter); with
+# --pan-and-scan its `do_pan_and_scan` (the image and its crops: `pixels` [1 + crops, 3, s, s]).
 # A tiny checkpoint of `oxinfer::gemma3_tiny` (no processor files): its ids written out (bos,
 # `<start_of_turn>`, a few tokens, the image as the processor expands it, a few tokens) and the
 # image processor built from its vision config.
@@ -36,6 +38,7 @@ ap.add_argument("out")
 ap.add_argument("--prompt", default="Describe this image.")
 ap.add_argument("--last", type=int, default=0)
 ap.add_argument("--gen", type=int, default=0)
+ap.add_argument("--pan-and-scan", action="store_true")
 a = ap.parse_args()
 
 torch.manual_seed(0)
@@ -54,7 +57,7 @@ if os.path.exists(os.path.join(a.model, "preprocessor_config.json")):
     print(type(proc.image_processor).__name__, file=sys.stderr)
     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": a.prompt}]}]
     text = proc.apply_chat_template(messages, add_generation_prompt=True)
-    inputs = proc(text=text, images=[image], return_tensors="pt")
+    inputs = proc(text=text, images=[image], return_tensors="pt", do_pan_and_scan=a.pan_and_scan)
     ids, pixels, tti = inputs["input_ids"], inputs["pixel_values"], inputs["token_type_ids"]
     print(repr(text[:200]), file=sys.stderr)
 else:

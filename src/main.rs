@@ -172,6 +172,7 @@ struct Args {
     video: oxinfer::video::VideoOptions,
     dump_mm: Option<PathBuf>,
     max_soft_tokens: usize,
+    pan_and_scan: bool,
     cache_dir: Option<PathBuf>,
     download_only: bool,
     /// `--verify`: check the model's cached files against the hub's hashes and exit.
@@ -501,6 +502,8 @@ fn usage() -> ! {
          \x20                      Qwen: merged tokens of 32x32 pixels (default 16384)\n\
          \x20                      DeepSeek V4.1: positions of an image's span (default 1024)\n\
          \x20                      Muse Glimmer: tokens of 28x28 pixels (default and most 4096)\n\
+         \x20 --pan-and-scan       Gemma 3: an elongated image goes in with 2 to 4 crops of it besides\n\
+         \x20                      (the processor's do_pan_and_scan, off by default)\n\
          \x20 --dump-mm PREFIX     write multimodal soft tokens / patches as f32 files (for reference checks)\n\
          \x20 --mmproj FILE|none   Mistral Large 4, Mistral 5, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1,\n\
          \x20                      Muse Glimmer: the vision tower\n\
@@ -962,6 +965,7 @@ fn parse_args() -> Result<Args> {
         video: Default::default(),
         dump_mm: None,
         max_soft_tokens: 0,
+        pan_and_scan: false,
         cache_dir: None,
         download_only: false,
         verify: false,
@@ -1260,6 +1264,7 @@ fn parse_args() -> Result<Args> {
             "--frames-fps" => a.video.frames_fps = Some(val()?.parse()?),
             "--dump-mm" => a.dump_mm = Some(PathBuf::from(val()?)),
             "--max-soft-tokens" => a.max_soft_tokens = val()?.parse()?,
+            "--pan-and-scan" => a.pan_and_scan = true,
             "--cache-dir" => a.cache_dir = Some(PathBuf::from(val()?)),
             "--download-only" => a.download_only = true,
             "--verify" => a.verify = true,
@@ -1595,6 +1600,7 @@ fn mm_request(args: &Args) -> oxinfer::mm::MmRequest<'_> {
         v.videos = &args.videos;
         v.video = args.video.clone();
         v.max_soft_tokens = args.max_soft_tokens;
+        v.pan_and_scan = args.pan_and_scan;
         v.dump_mm = args.dump_mm.as_deref();
         v.mmproj = args.mmproj.clone();
         v
@@ -3577,6 +3583,7 @@ fn attachments(args: &Args) -> oxinfer::engine::Attachments {
     media.videos = args.videos.clone();
     media.video = args.video.clone();
     media.max_soft_tokens = args.max_soft_tokens;
+    media.pan_and_scan = args.pan_and_scan;
     media
 }
 

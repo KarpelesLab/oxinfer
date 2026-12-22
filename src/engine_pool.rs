@@ -424,7 +424,12 @@ const MIN_PARTIAL: usize = 256;
 /// Whether two sets of attachments are the same: equal, or of the same content under other
 /// paths ([`Attachments::identity`]: a server's temporary files).
 fn same_media(a: &Attachments, b: &Attachments) -> bool {
-    a == b || (a.identity.is_some() && a.identity == b.identity && a.video == b.video && a.max_soft_tokens == b.max_soft_tokens)
+    a == b
+        || (a.identity.is_some()
+            && a.identity == b.identity
+            && a.video == b.video
+            && a.max_soft_tokens == b.max_soft_tokens
+            && a.pan_and_scan == b.pan_and_scan)
 }
 
 /// Whether two messages differ by the paths of their attachments only.
@@ -899,6 +904,7 @@ impl EnginePool {
         let mut req = crate::mm::MmRequest::new(&self.media.0, &media.images, &media.audios);
         req.videos = &media.videos;
         req.max_soft_tokens = media.max_soft_tokens;
+        req.pan_and_scan = media.pan_and_scan;
         req.mmproj = self.media.1.clone();
         crate::mm::deepseek41_placeholders(&req)
     }

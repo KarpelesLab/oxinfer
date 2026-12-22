@@ -1149,6 +1149,8 @@ pub struct Attachments {
     pub video: crate::video::VideoOptions,
     /// Image token budget, 0 for the model's default (see [`mm::MmRequest::max_soft_tokens`]).
     pub max_soft_tokens: usize,
+    /// Gemma 3: pan-and-scan crops besides elongated images ([`mm::MmRequest::pan_and_scan`]).
+    pub pan_and_scan: bool,
     /// What the files hold, when their paths do not tell: a server writes the attachments of
     /// each request to new temporary files, so the same picture sent again has another path. A
     /// hash of the content (or of what names it); attachments with the same one and the same
@@ -1207,8 +1209,8 @@ impl Attachments {
     }
 
     /// Parses `{"images": [path...], "audios": [...], "videos": [...], "video_fps": F,
-    /// "video_max_frames": N, "frames_fps": F, "max_soft_tokens": N}` (every key optional; the
-    /// C API's format).
+    /// "video_max_frames": N, "frames_fps": F, "max_soft_tokens": N, "pan_and_scan": bool}`
+    /// (every key optional; the C API's format).
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let obj = v.as_object().context("attachments: expected a JSON object")?;
         let mut a = Attachments::default();
@@ -1233,6 +1235,7 @@ impl Attachments {
                 "video_max_frames" => a.video.max_frames = Some(num()? as usize),
                 "frames_fps" => a.video.frames_fps = Some(num()?),
                 "max_soft_tokens" => a.max_soft_tokens = num()? as usize,
+                "pan_and_scan" => a.pan_and_scan = val.as_bool().context("attachments: pan_and_scan must be true or false")?,
                 _ => bail!("attachments: unknown key {k:?}"),
             }
         }
@@ -5450,6 +5453,7 @@ impl Engine {
                 max_soft_tokens: media.max_soft_tokens,
                 dump_mm: None,
                 mmproj: self.mmproj.clone(),
+                pan_and_scan: media.pan_and_scan,
             };
             let _run = run_lock();
             #[cfg(feature = "oxideav")]

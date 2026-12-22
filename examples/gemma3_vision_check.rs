@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! gemma3_vision_check MODEL REF.safetensors IMAGE [--mmproj FILE] [--quant bf16|q8|q4] [--cpu]
+//!                     [--pan-and-scan] [--prompt TEXT]
 //! gemma3_vision_check --write-tiny DIR [--layout google|hf] [--gguf FILE] [--mmproj FILE]
 //! gemma3_vision_check --time MODEL IMAGE [--mmproj FILE] [--cpu]
 //! ```
@@ -12,7 +13,9 @@
 //! and soft-token differences, then for the prompt's logits the largest difference, the mean KL
 //! divergence and the agreement of the top token against the reference and against its causal
 //! variant (which a reader without the image blocks' bidirectional attention would match), and
-//! the same for the greedy tokens fed one at a time. `--write-tiny` writes the tiny random
+//! the same for the greedy tokens fed one at a time. Our prompt (the chat format's first turn with
+//! the image's placeholders and TEXT, "Describe this image." by default) is compared with the
+//! reference's ids. `--pan-and-scan` as the reference script's: the image and its crops. `--write-tiny` writes the tiny random
 //! multimodal checkpoint of `oxinfer::gemma3_tiny` in either layout, its text model as a GGUF
 //! file and its tower as an `mmproj` file. `--time` times the tower alone: one image three
 //! times, then 1, 2 and 4 copies of it in one call (`encode_many`), each copy against the image
@@ -188,8 +191,11 @@ fn main() -> Result<()> {
     let st = SafeTensors::open(Path::new(&args.next().context("REF.safetensors")?), true)?;
     let image = PathBuf::from(args.next().context("IMAGE")?);
     let (mut mmproj, mut quant, mut cpu) = (oxinfer::pixtral::Mmproj::Auto, oxinfer::model::Quant::Bf16, false);
+    let (mut pas, mut prompt) = (false, "Describe this image.".to_string());
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--pan-and-scan" => pas = true,
+            "--prompt" => prompt = args.next().context("--prompt TEXT")?,
             "--mmproj" => mmproj = oxinfer::pixtral::Mmproj::File(args.next().context("--mmproj FILE")?.into()),
             "--cpu" => cpu = true,
             "--quant" => quant = oxinfer::model::Quant::parse(&args.next().context("--quant")?).context("--quant")?,
@@ -210,6 +216,7 @@ fn main() -> Result<()> {
     let images = [image];
     let mut req = oxinfer::mm::MmRequest::new(&model, &images, &[]);
     req.mmproj = mmproj;
+    req.pan_and_scan = pas;
     let dump = std::env::temp_dir().join(format!("gemma3-vision-check-{}", std::process::id()));
     req.dump_mm = Some(&dump);
     let t = std::time::Instant::now();
@@ -287,6 +294,30 @@ fn main() -> Result<()> {
         let secs = t.elapsed().as_secs_f64();
         let same = many.iter().all(|m| *m == alone);
         println!("tower: 4 images in one call {secs:.3}s, each the image alone: {same}");
+    }
+    // Our prompt's ids against the reference's.
+    {
+        use oxinfer::chat::ChatFormat;
+        let tok = oxinfer::engine::load_tokenizer(&model)?;
+        let text = oxinfer::chat::Gemma3Chat.first_turn(None, false, &[], &format!("{text}{prompt}"));
+        let ours = tok.encode(&text, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+        let (mut theirs, img) = (i64s(&st, "ids")?, i64s(&st, "image_token")?[0]);
+        // (The reference script's processor call adds a `<bos>` before the template's own.)
+        if theirs.len() > 1 && theirs[0] == theirs[1] && Some(theirs[0]) == ours.first().copied() {
+            theirs.remove(0);
+            println!("(the reference's ids start with two <bos>: the template's and its tokenizer's)");
+        }
+        let ph = feats[0].token_id;
+        let same = ours.len() == theirs.len() && ours.iter().zip(&theirs).all(|(&a, &b)| a == b || (a == ph && b == img));
+        println!(
+            "prompt: {} ids, the reference's {}: {}",
+            ours.len(),
+            theirs.len(),
+            if same { "the same" } else { "DIFFERENT" }
+        );
+        if !same {
+            println!("  ours   {ours:?}\n  theirs {theirs:?}");
+        }
     }
     let soft = f32s(&st, "soft")?;
     let (d, top) = max_diff(&feats[0].emb, &soft);

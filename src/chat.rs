@@ -666,16 +666,19 @@ pub struct Gemma3Chat;
 
 impl Gemma3Chat {
     /// A user message trimmed as the template does (each text part of it: the text after an
-    /// image too), the blank lines around its images added.
+    /// image too), the blank lines around its images added. The processor's words between an
+    /// image and its pan-and-scan crops, and the spaces between the crops, are kept as it
+    /// writes them ([`crate::gemma3_vision::Gemma3VisionConfig::placeholder_with_crops`]).
     fn content(content: &str) -> String {
-        use crate::gemma3_vision::{IMAGE_END, IMAGE_START};
+        use crate::gemma3_vision::{IMAGE_END, IMAGE_START, PAS_BETWEEN};
         let mut out = String::with_capacity(content.len() + 8);
         for (i, part) in content.trim().split(IMAGE_END).enumerate() {
             if i > 0 {
                 out.push_str(IMAGE_END);
                 out.push_str("\n\n");
             }
-            out.push_str(if i > 0 { part.trim_start() } else { part });
+            let crops = part.starts_with(PAS_BETWEEN) || part.strip_prefix(' ').is_some_and(|p| p.starts_with(IMAGE_START));
+            out.push_str(if i > 0 && !crops { part.trim_start() } else { part });
         }
         out.replace(IMAGE_START, &format!("\n\n{IMAGE_START}"))
     }

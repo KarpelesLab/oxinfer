@@ -197,6 +197,76 @@ impl Gemma3VisionConfig {
     pub fn placeholder(&self) -> String {
         format!("{IMAGE_START}{}{IMAGE_END}", self.image_token.repeat(self.mm_tokens_per_image))
     }
+
+    /// The placeholder text of an image and its `crops` pan-and-scan crops, as the release's
+    /// processor writes them (`Gemma3Processor.replace_image_token`; the blank lines around
+    /// each image are [`crate::chat::Gemma3Chat`]'s): the image alone without crops.
+    pub fn placeholder_with_crops(&self, crops: usize) -> String {
+        let one = self.placeholder();
+        if crops == 0 {
+            return one;
+        }
+        format!("{PAS_BEFORE}{one}{PAS_BETWEEN}{}", vec![one.as_str(); crops].join(" "))
+    }
+}
+
+/// What the release's processor writes before an image with pan-and-scan crops, and between it
+/// and its crops ([`Gemma3VisionConfig::placeholder_with_crops`]).
+pub const PAS_BEFORE: &str = "Here is the original image ";
+pub const PAS_BETWEEN: &str = " and here are some crops to help you see better ";
+
+/// The crops pan-and-scan takes of a `w` x `h` image (the release's processor with
+/// `do_pan_and_scan`, its defaults: crops of 256 pixels at least, 4 at most, an aspect ratio
+/// of 1.2 at least): `(x, y, width, height)` in raster order, none when the image is not
+/// elongated enough or its crops would be too small. As `Gemma3ImageProcessor.pan_and_scan`:
+/// about one crop per square of the long side (rounded half up, 2 to 4), each `ceil(side / n)`
+/// long, the last one cut at the image's edge.
+pub fn pan_and_scan_crops(w: usize, h: usize) -> Vec<(usize, usize, usize, usize)> {
+    const MIN_CROP: usize = 256;
+    const MAX_CROPS: usize = 4;
+    const MIN_RATIO: f64 = 1.2;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let crops = |long: usize, short: usize| -> Option<usize> {
+        let ratio = long as f64 / short as f64;
+        if ratio < MIN_RATIO {
+            return None;
+        }
+        Some(((ratio + 0.5).floor() as usize).min(long / MIN_CROP).clamp(2, MAX_CROPS))
+    };
+    let (nw, nh) = if w >= h {
+        match crops(w, h) {
+            Some(n) => (n, 1),
+            None => return Vec::new(),
+        }
+    } else {
+        match crops(h, w) {
+            Some(n) => (1, n),
+            None => return Vec::new(),
+        }
+    };
+    let (cw, ch) = (w.div_ceil(nw), h.div_ceil(nh));
+    if cw.min(ch) < MIN_CROP {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(nw * nh);
+    for j in 0..nh {
+        for i in 0..nw {
+            let (x, y) = (i * cw, j * ch);
+            out.push((x, y, cw.min(w - x), ch.min(h - y)));
+        }
+    }
+    out
+}
+
+/// The `cw` x `ch` pixels at `(x, y)` of an RGB image `w` pixels wide.
+pub fn crop_rgb(rgb: &[u8], w: usize, (x, y, cw, ch): (usize, usize, usize, usize)) -> Vec<u8> {
+    let mut out = Vec::with_capacity(cw * ch * 3);
+    for r in y..y + ch {
+        out.extend_from_slice(&rgb[(r * w + x) * 3..(r * w + x + cw) * 3]);
+    }
+    out
 }
 
 /// The soft tokens' placeholder in the vocabulary of GGUF model `model`, and its id:
@@ -716,5 +786,68 @@ mod tests {
         assert_eq!(n("mm.input_projection.weight"), "multi_modal_projector.mm_input_projection_weight");
         assert_eq!(n("mm.soft_emb_norm.weight"), "multi_modal_projector.mm_soft_emb_norm.weight");
         assert!(mmproj_name("v.class_embd").is_none());
+    }
+
+    /// The crops of transformers' `Gemma3ImageProcessor.pan_and_scan` (5.27.1, its defaults) for
+    /// landscape, portrait and square images, and its refusals.
+    #[test]
+    fn pan_and_scan_crops_as_the_processor() {
+        // (The documentation's bee, 5184 x 3456; its Pallas's cat, 960 x 686; a 1100-wide strip
+        // of the bee: 3 crops cut from its 3456 rows.)
+        assert_eq!(pan_and_scan_crops(5184, 3456), [(0, 0, 2592, 3456), (2592, 0, 2592, 3456)]);
+        assert_eq!(pan_and_scan_crops(960, 686), [(0, 0, 480, 686), (480, 0, 480, 686)]);
+        assert_eq!(
+            pan_and_scan_crops(1100, 3456),
+            [(0, 0, 1100, 1152), (0, 1152, 1100, 1152), (0, 2304, 1100, 1152)]
+        );
+        // The last crop cut at the edge (ceil(1000 / 3) = 334), at most 4 crops, the count
+        // bounded by crops of 256 (1100 / 256: 4) and rounded half up (2.5: 3).
+        assert_eq!(
+            pan_and_scan_crops(1000, 300),
+            [(0, 0, 334, 300), (334, 0, 334, 300), (668, 0, 332, 300)]
+        );
+        assert_eq!(pan_and_scan_crops(4000, 500).len(), 4);
+        assert_eq!(pan_and_scan_crops(1100, 200).len(), 0);
+        assert_eq!(pan_and_scan_crops(1250, 500).len(), 3);
+        // Not elongated enough (below 1.2), crops narrower than 256, squares.
+        assert!(pan_and_scan_crops(1190, 1000).is_empty());
+        assert!(pan_and_scan_crops(1000, 1190).is_empty());
+        assert!(pan_and_scan_crops(500, 300).is_empty());
+        assert!(pan_and_scan_crops(200, 1000).is_empty());
+        assert!(pan_and_scan_crops(896, 896).is_empty());
+        assert!(pan_and_scan_crops(0, 0).is_empty());
+    }
+
+    /// An image with its crops in a user message: the text of transformers' processor
+    /// (`replace_image_token`, each image as `full_image_sequence`) after the template.
+    #[test]
+    fn pan_and_scan_prompt_as_the_processor() {
+        use crate::chat::ChatFormat;
+        let c = Gemma3VisionConfig {
+            hidden_size: 32,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            intermediate_size: 64,
+            patch_size: 2,
+            image_size: 8,
+            layer_norm_eps: 1e-6,
+            mm_tokens_per_image: 4,
+            image_token: IMAGE_TOKEN.into(),
+            image_token_id: 262_144,
+        };
+        let full = format!("\n\n{}\n\n", c.placeholder());
+        let text = format!("{}Describe this image.", c.placeholder_with_crops(2));
+        let ours = crate::chat::Gemma3Chat.first_turn(None, false, &[], &text);
+        // The template's `<start_of_image>Describe this image.`, the processor's expansion.
+        let theirs = format!(
+            "<bos><start_of_turn>user\nHere is the original image {full} and here are some crops to help you see better {full} {full}Describe this image.<end_of_turn>\n<start_of_turn>model\n"
+        );
+        assert_eq!(ours, theirs);
+        // Two images, the second with crops: the first's blank lines, then the processor's words.
+        let text = format!("{}{} what?", c.placeholder(), c.placeholder_with_crops(1));
+        let theirs = format!(
+            "<bos><start_of_turn>user\n{full}Here is the original image {full} and here are some crops to help you see better {full}what?<end_of_turn>\n<start_of_turn>model\n"
+        );
+        assert_eq!(crate::chat::Gemma3Chat.first_turn(None, false, &[], &text), theirs);
     }
 }
