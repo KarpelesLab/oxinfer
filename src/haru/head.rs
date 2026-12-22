@@ -185,8 +185,13 @@ impl Head {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if cfg.num_steps == 0 {
-            bail!("haru head: num_steps is 0");
+        // (Every frame runs the steps; the release takes 1.)
+        if !(1..=1000).contains(&cfg.num_steps) {
+            bail!("haru head: num_steps {}", cfg.num_steps);
+        }
+        // (The feed-forward's width, from a ratio: a finite, positive one.)
+        if !(cfg.ffn_ratio.is_finite() && cfg.ffn_ratio > 0.0 && ffn > 0) {
+            bail!("haru head: ffn_ratio {}", cfg.ffn_ratio);
         }
         let weight_bytes = f
             .names()

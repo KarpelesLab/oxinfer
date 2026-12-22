@@ -1801,6 +1801,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::haru::tiny::run_codec),
     );
     add(
+        "haru-head",
+        &|d| oxinfer::haru::tiny::write_head(d).unwrap(),
+        Box::new(oxinfer::haru::tiny::run_head),
+    );
+    add(
         "omnigen2-transformer",
         &|d| oxinfer::omnigen2::tiny::write_transformer(d).unwrap(),
         Box::new(oxinfer::omnigen2::tiny::run_transformer),
@@ -2158,6 +2163,7 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("arktts-lm", "config.json", "/codec_sample_rate", json!(0)),
         ("arktts-lm", "config.json", "/codec_sample_rate", json!(1u64 << 31)),
         ("haru-codec", "config.json", "/codec/latent_dim", json!(0)),
+        ("haru-head", "config.json", "/head/num_steps", json!(1u64 << 20)),
         ("omnigen2-transformer", "config.json", "/multiple_of", json!(0)),
         (
             "lfm3-omni-config",

@@ -1,7 +1,8 @@
 //! A tiny random Haru audio codec (uniform noise from a fixed-seed generator: deterministic,
 //! meaningless) for the tests of the loaders without a released checkpoint: [`write_codec`]
 //! writes `config.json` (its `codec` section) and the weights, [`run_codec`] loads them on the
-//! CPU, encodes a clip and decodes latents of the config's width.
+//! CPU, encodes a clip and decodes latents of the config's width; [`write_head`] and
+//! [`run_head`] do the same for the latent head (a frame sampled from a hidden state).
 
 use super::codec::{Codec, CodecConfig};
 use crate::flux::tiny::Tensors;
@@ -75,5 +76,52 @@ pub fn run_codec(dir: &Path) -> Result<()> {
         codec.encode(&audio);
         codec.decode(&vec![0.1; 2 * cfg.latent_dim]);
     });
+    Ok(())
+}
+
+/// Writes the latent head into the folder `dir`: width 16, latents of 6, two layers, a
+/// feed-forward of 1.5 times the width, 4 flow steps.
+pub fn write_head(dir: &Path) -> Result<()> {
+    let (h, d, layers, ffn) = (16usize, 6usize, 2usize, 24usize);
+    let cfg = json!({
+        "head": {
+            "hidden_size": h, "latent_dim": d, "num_layers": layers, "ffn_ratio": 1.5, "norm_eps": 1e-5,
+            "interval_embed": 7.0, "num_steps": 4, "guidance_scale": 1.5, "guidance_range": [1.0, 2.0],
+        },
+    });
+    let mut t = Tensors::new(0x4b);
+    let w = |t: &mut Tensors, n: &str, o: usize, i: usize| t.add(n, &[o, i], 2.0 / (i as f32).sqrt(), 0.0);
+    for l in 0..layers {
+        let p = format!("head.layers.{l}");
+        t.add(&format!("{p}.norm.weight"), &[h], 0.2, 1.0);
+        w(&mut t, &format!("{p}.ada.weight"), 3 * h, h);
+        w(&mut t, &format!("{p}.ffn.gate_proj.weight"), ffn, h);
+        w(&mut t, &format!("{p}.ffn.up_proj.weight"), ffn, h);
+        w(&mut t, &format!("{p}.ffn.down_proj.weight"), h, ffn);
+    }
+    w(&mut t, "head.latent_proj.weight", h, d);
+    w(&mut t, "head.cond_proj.weight", h, h);
+    for e in ["t_embed", "dt_embed", "h_embed", "omega_embed"] {
+        w(&mut t, &format!("head.{e}.fc1.weight"), h, 256);
+        w(&mut t, &format!("head.{e}.fc2.weight"), h, h);
+    }
+    w(&mut t, "head.final.ada.weight", 2 * h, h);
+    w(&mut t, "head.final.proj.weight", d, h);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), cfg.to_string())?;
+    crate::bagel::tiny::write_bf16(&dir.join("model.safetensors"), &t.list)
+}
+
+/// Loads [`write_head`]'s folder `dir` on the CPU (the config as the model reads it) and samples
+/// a latent with guidance.
+pub fn run_head(dir: &Path) -> Result<()> {
+    let raw = crate::config::read_config(&dir.join("config.json"))?;
+    let cfg: super::head::HeadConfig = serde_json::from_value(raw["head"].clone())?;
+    let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true)?));
+    let head = super::head::Head::load(files, cfg)?;
+    let c = &head.cfg;
+    let hidden: Vec<f32> = (0..c.hidden_size).map(|i| (i % 5) as f32 * 0.2).collect();
+    let noise: Vec<f32> = (0..c.latent_dim).map(|i| (i % 3) as f32 - 1.0).collect();
+    crate::gpu::on_cpu(|| head.sample(&hidden, &noise, c.guidance_scale));
     Ok(())
 }
