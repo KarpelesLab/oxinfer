@@ -42,6 +42,8 @@ pub struct T5Encoder {
     pub eos_id: u32,
     embed: &'static str,
     embed_dtype: String,
+    /// Rows of the token embedding.
+    vocab: usize,
     pub weight_bytes: usize,
     /// Whole encoder passes on the device (see [`Self::set_device_passes`]).
     device_passes: std::sync::atomic::AtomicBool,
@@ -151,6 +153,7 @@ impl T5Encoder {
             eos_id,
             embed,
             embed_dtype,
+            vocab,
             weight_bytes,
             device_passes: std::sync::atomic::AtomicBool::new(device_passes_default()),
             gpu: std::sync::Mutex::new(None),
@@ -171,6 +174,9 @@ impl T5Encoder {
             .tokenizer
             .encode(text, true)
             .map_err(|e| anyhow::anyhow!("T5 tokenizer: {e}"))?;
+        if len == 0 {
+            bail!("T5: a sequence length of 0");
+        }
         let mut ids = enc.get_ids().to_vec();
         if ids.len() > len {
             ids.truncate(len - 1);
@@ -185,6 +191,10 @@ impl T5Encoder {
         let d = self.d_model;
         let b = self.files.bytes(self.embed)?;
         let id = id as usize;
+        // (The tokenizer's ids are its file's: no more than the embedding's rows.)
+        if id >= self.vocab {
+            bail!("T5: token {id} past the {} embeddings", self.vocab);
+        }
         if let Some(g) = self.files.ggml(self.embed) {
             let (kind, b) = g?;
             let rb = kind.row_bytes(d);

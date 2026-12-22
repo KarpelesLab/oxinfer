@@ -18,10 +18,10 @@ const HEAD_DIM: usize = 32;
 const LAYERS: usize = 3;
 const POS_MAX: usize = 32;
 /// CLIP-L / CLIP-G widths (also their projection widths) and T5's width (the joint width).
-const CLIP_L: usize = 32;
+pub(crate) const CLIP_L: usize = 32;
 const CLIP_G: usize = 64;
-const JOINT: usize = 128;
-const LATENT: usize = 16;
+pub(crate) const JOINT: usize = 128;
+pub(crate) const LATENT: usize = 16;
 const VAE_CH: usize = 32;
 const VAE_LEVELS: usize = 4;
 
@@ -229,7 +229,7 @@ fn t5_pieces() -> Vec<(String, f64)> {
 }
 
 /// T5 (`T5EncoderModel`, gated-gelu) `JOINT` wide, and its Unigram tokenizer.
-fn t5(dir: &Path, tok_dir: &Path, seed: u64) -> Result<()> {
+pub(crate) fn t5(dir: &Path, tok_dir: &Path, seed: u64) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::create_dir_all(tok_dir)?;
     let pieces = t5_pieces();
@@ -390,7 +390,7 @@ fn transformer(dir: &Path, seed: u64) -> Result<()> {
 
 /// The 16-channel `AutoencoderKL`, `VAE_CH` channels at every level, one resnet per encoder
 /// level (two per decoder level, as diffusers' `layers_per_block + 1`).
-fn vae(dir: &Path, seed: u64) -> Result<()> {
+pub(crate) fn vae(dir: &Path, seed: u64) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let c = VAE_CH;
     write_json(

@@ -1738,6 +1738,13 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         &|d| oxinfer::sd::tiny::write_pipeline(d).unwrap(),
         Box::new(oxinfer::sd::tiny::run_pipeline),
     );
+    for (name, chroma) in [("flux1-pipeline", false), ("chroma-pipeline", true)] {
+        add(
+            name,
+            &|d| oxinfer::flux::tiny::write_pipeline(d, chroma).unwrap(),
+            Box::new(oxinfer::flux::tiny::run_pipeline),
+        );
+    }
     add(
         "fish-tower",
         &|d| oxinfer::fish::tiny::write_tower(d).unwrap(),
@@ -2118,6 +2125,12 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("sd-pipeline", "tokenizer/tokenizer_config.json", "/model_max_length", json!(16)),
         ("sd-pipeline", "tokenizer/vocab.json", "/a<~1w>", json!(1u64 << 20)),
         ("sd3", "tokenizer_2/vocab.json", "/<|endoftext|>", json!(4000)),
+        (
+            "flux1-pipeline",
+            "tokenizer_2/tokenizer.json",
+            "/post_processor/special_tokens/<~1s>/ids/0",
+            json!(5000),
+        ),
         ("nemotron-image-vit", "config.json", "/layers", json!(1u64 << 20)),
         ("nemotron-image-vit", "config.json", "/clamp_range/0", json!(3)),
         ("moss-transformer", "config.json", "/freq_dim", json!(3)),
