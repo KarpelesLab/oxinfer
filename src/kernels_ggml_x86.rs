@@ -1259,8 +1259,9 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
         (_mm512_set1_epi8(32), iq3_planes(true))
     };
     let order = iq3_order();
-    // (Every row leaves them empty: set up once.)
-    let mut folds = [[Folds::new(); TC]; 2];
+    // One per token (fewer than four), for both rows of a pair. (Every row pair leaves them
+    // empty: set up once.)
+    let mut folds = [PairFolds::new(); TC];
     // Two rows side by side: each one's chains of additions overlap the other's.
     let mut r = r0;
     while r < r1 {
@@ -1275,10 +1276,9 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
             // Both rows' weights first (one row left: its block twice).
             let w0 = iq3_block(xxs, &m.row(r)[sb * ts..(sb + 1) * ts], planes, order, off);
             let wb = [w0, iq3_block(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, order, off)];
-            for (k, acc) in acc.iter_mut().enumerate().take(rr) {
-                let (w, sc) = wb[k];
+            for (k, &(w, sc)) in wb.iter().enumerate().take(rr) {
                 let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(sc));
-                for (c, a) in acc.iter_mut().enumerate() {
+                for (c, f) in folds.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let o = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
                     let o = if xxs { _mm512_slli_epi32::<1>(o) } else { o };
@@ -1289,10 +1289,17 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                         tv[c] = p;
                         continue;
                     }
-                    folds[k][c].push(p, a, sb + 1 == nsb);
+                    f.put(k, p);
                 }
                 if TC >= 4 {
                     add_groups_by_column(&tv, &mut accv[k]);
+                }
+            }
+            // Fewer than four tokens: both rows' sums together, 8 super-blocks at a time.
+            if TC < 4 {
+                let [a0, a1] = &mut acc;
+                for (c, f) in folds.iter_mut().enumerate() {
+                    f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
                 }
             }
         }
@@ -1870,6 +1877,62 @@ impl Folds {
             _mm256_storeu_ps(s.as_mut_ptr(), v);
             for s in &s[..self.n] {
                 *a += s;
+            }
+            self.n = 0;
+        }
+    }
+}
+
+/// [`Folds`] for a row pair's two chains (one token each): both rows' products of up to 8
+/// super-blocks, then summed four super-blocks of both rows per [`add_groups_by_column`] and
+/// added to each row's total super-block by super-block. The same bits as the scalar loop, and
+/// as [`Folds`]: each chain's additions in the same order.
+///
+/// IQ3 rows take this rather than a [`Folds`] per row: one transposition for both rows (a row
+/// of 10 super-blocks: 3 per row pair instead of 4), and plain decoding of UD-IQ3_XXS at 8
+/// threads on a Threadripper 9970X 3% faster, where the [`Folds`] per row had made it 3% slower
+/// than the scalar sums (December 22, fifth round in docs/performance.md).
+#[derive(Clone, Copy)]
+struct PairFolds {
+    /// Super-block `j`'s products of row `k` at `2 j + k`.
+    t: [__m512; 16],
+    n: usize,
+}
+
+impl PairFolds {
+    #[inline(always)]
+    unsafe fn new() -> Self {
+        PairFolds {
+            t: [_mm512_setzero_ps(); 16],
+            n: 0,
+        }
+    }
+
+    /// Row `k`'s 16 products of the current super-block.
+    #[inline(always)]
+    unsafe fn put(&mut self, k: usize, p: __m512) {
+        self.t[2 * self.n + k] = p;
+    }
+
+    /// Ends the super-block; with 8 of them waiting or `last`, adds their sums to `a0` and `a1`.
+    /// (One row left, its partner's lanes are stale and summed but not read: lanes do not mix.)
+    #[inline(always)]
+    unsafe fn advance(&mut self, a0: &mut f32, a1: &mut f32, last: bool) {
+        self.n += 1;
+        if self.n == 8 || last {
+            let (h, _) = self.t.as_chunks::<8>();
+            let mut s = [0f32; 16];
+            let mut v = _mm256_setzero_ps();
+            add_groups_by_column::<8>(&h[0], &mut v);
+            _mm256_storeu_ps(s.as_mut_ptr(), v);
+            if self.n > 4 {
+                let mut v = _mm256_setzero_ps();
+                add_groups_by_column::<8>(&h[1], &mut v);
+                _mm256_storeu_ps(s.as_mut_ptr().add(8), v);
+            }
+            for j in 0..self.n {
+                *a0 += s[2 * j];
+                *a1 += s[2 * j + 1];
             }
             self.n = 0;
         }
