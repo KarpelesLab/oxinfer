@@ -2822,6 +2822,10 @@ fn gguf_models() -> Vec<(&'static str, PathBuf)> {
         let c = nemotron::NemotronConfig::load(src).unwrap();
         nemotron::tiny::write_gguf(src, f, &c, false).unwrap();
     });
+    add("gemma3", &|src, f| {
+        gemma3_tiny::write(src, &gemma3_tiny::config(json!({}))).unwrap();
+        gemma3_tiny::write_gguf(src, f, &|_, _| None).unwrap();
+    });
     add("qwen3moe", &|src, f| {
         qwen::tiny::write_qwen3_moe(src).unwrap();
         qwen::tiny::write_qwen3_moe_gguf(src, f, &|_, _| None).unwrap();

@@ -4,7 +4,9 @@
 //! an edited message, a rejected draft) must go on bit for bit as a new session that ran the
 //! same passes, and as the same passes over copies of every position. A tiny random Gemma 4
 //! with a window of 16, rings of 16 + 64 rows (`OXINFER_KV_RING=64`), per-layer embeddings and
-//! KV-sharing layers (a sliding one and a full one read the caches of earlier layers).
+//! KV-sharing layers (a sliding one and a full one read the caches of earlier layers); and a tiny
+//! random Gemma 3 as llama.cpp's `gemma3` GGUF file in Q4_K_M's formats (`gemma3_tiny`: the 5:1
+//! pattern, a window of 16).
 //!
 //! Its own test binary: it installs the process-wide GPU backend and sets the environment.
 
@@ -134,6 +136,27 @@ fn tiny_gemma() -> PathBuf {
     }
     write_safetensors(&dir.join("model.safetensors"), &t);
     dir
+}
+
+/// The tiny Gemma 3 of `gemma3_tiny` as a GGUF file with Q4_K_M's formats: Q6_K embedding and
+/// down projections, Q8_0 values, Q4_K the rest.
+fn tiny_gemma3_gguf() -> PathBuf {
+    use oxinfer::ggml::GgmlType;
+    let dir = oxinfer::testdir::path("gemma3-gguf-ring");
+    oxinfer::gemma3_tiny::write(&dir, &oxinfer::gemma3_tiny::config(serde_json::json!({}))).unwrap();
+    let f = dir.join("gguf").join("tiny-Q4_K_M.gguf");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    oxinfer::gemma3_tiny::write_gguf(&dir, &f, &|name, _| {
+        Some(if name == "token_embd.weight" || name.ends_with("ffn_down.weight") {
+            GgmlType::Q6_K
+        } else if name.ends_with("attn_v.weight") {
+            GgmlType::Q8_0
+        } else {
+            GgmlType::Q4_K
+        })
+    })
+    .unwrap();
+    f
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -303,64 +326,69 @@ fn cut_back_across_the_rings_is_a_new_session() {
         eprintln!("no GPU: skipped");
         return;
     };
-    let dir = tiny_gemma();
-    let files = ModelFiles::open(&dir, true).unwrap();
-    let load = |quant| {
-        let cfg = oxinfer::config::TextConfig::load(&dir).unwrap();
-        Model::load(cfg, &files, quant).unwrap()
-    };
-    for quant in [Quant::Bf16, Quant::Q8] {
-        // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`): the
-        // logits of the wrapping steps of each.
-        let (mut by_kv, mut bytes_by_kv) = (Vec::new(), Vec::new());
-        for half in [false, true] {
-            oxinfer::gpu::set_kv_half(Some(half));
-            let kv = if half { "f16" } else { "f32" };
-            // Rings (the plans read the environment when they are made: a model of its own each).
-            let model = load(quant);
-            let (ring, ring_chain) = scenarios(&model);
-            let ring_wraps = wraps(&model);
-            let ring_bytes = long_session_copies(&model);
-            drop(model);
-            // Copies of every position.
-            unsafe { std::env::set_var("OXINFER_KV_RING", "0") };
-            let model = load(quant);
-            let (flat, flat_chain) = scenarios(&model);
-            let flat_wraps = wraps(&model);
-            let flat_bytes = long_session_copies(&model);
-            drop(model);
-            unsafe { std::env::set_var("OXINFER_KV_RING", "64") };
-            assert!(ring_chain == flat_chain, "{quant:?} {kv}: the chains differ");
-            let distinct = ring[0].1.iter().collect::<std::collections::BTreeSet<_>>().len();
-            assert!(distinct > 5, "{quant:?} {kv}: degenerate reference");
-            for ((name, r), (_, f)) in ring.iter().zip(&flat) {
-                assert!(r == f, "{quant:?} {kv}, {name}: rings and copies of every position differ");
-                assert!(r == &ring[0].1, "{quant:?} {kv}, {name}: not the new session's logits");
+    let (gemma4, gemma3) = (tiny_gemma(), tiny_gemma3_gguf());
+    // (A GGUF file's matrices are read in their formats whatever the quantization asked for.)
+    for (dir, quants) in [(&gemma4, &[Quant::Bf16, Quant::Q8][..]), (&gemma3, &[Quant::Bf16][..])] {
+        eprintln!("{}", dir.display());
+        let files = ModelFiles::open(dir, true).unwrap();
+        let load = |quant| {
+            let cfg = oxinfer::config::TextConfig::load(dir).unwrap();
+            Model::load(cfg, &files, quant).unwrap()
+        };
+        for &quant in quants {
+            // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`): the
+            // logits of the wrapping steps of each.
+            let (mut by_kv, mut bytes_by_kv) = (Vec::new(), Vec::new());
+            for half in [false, true] {
+                oxinfer::gpu::set_kv_half(Some(half));
+                let kv = if half { "f16" } else { "f32" };
+                // Rings (the plans read the environment when they are made: a model of its own each).
+                let model = load(quant);
+                let (ring, ring_chain) = scenarios(&model);
+                let ring_wraps = wraps(&model);
+                let ring_bytes = long_session_copies(&model);
+                drop(model);
+                // Copies of every position.
+                unsafe { std::env::set_var("OXINFER_KV_RING", "0") };
+                let model = load(quant);
+                let (flat, flat_chain) = scenarios(&model);
+                let flat_wraps = wraps(&model);
+                let flat_bytes = long_session_copies(&model);
+                drop(model);
+                unsafe { std::env::set_var("OXINFER_KV_RING", "64") };
+                assert!(ring_chain == flat_chain, "{quant:?} {kv}: the chains differ");
+                let distinct = ring[0].1.iter().collect::<std::collections::BTreeSet<_>>().len();
+                assert!(distinct > 5, "{quant:?} {kv}: degenerate reference");
+                for ((name, r), (_, f)) in ring.iter().zip(&flat) {
+                    assert!(r == f, "{quant:?} {kv}, {name}: rings and copies of every position differ");
+                    assert!(r == &ring[0].1, "{quant:?} {kv}, {name}: not the new session's logits");
+                }
+                assert!(
+                    ring_wraps == flat_wraps,
+                    "{quant:?} {kv}: steps across the wrap differ between rings and copies of every position"
+                );
+                if let (Some(r), Some(f)) = (ring_bytes, flat_bytes) {
+                    eprintln!("{quant:?}: device copies of a 381-position session: {r} bytes in rings, {f} with every position");
+                    assert!(r > 0, "{quant:?}: the device ran none of the passes");
+                    assert!(r < f, "{quant:?}: the rings hold every position");
+                }
+                by_kv.push(ring_wraps);
+                bytes_by_kv.push(ring_bytes);
             }
-            assert!(
-                ring_wraps == flat_wraps,
-                "{quant:?} {kv}: steps across the wrap differ between rings and copies of every position"
-            );
-            if let (Some(r), Some(f)) = (ring_bytes, flat_bytes) {
-                eprintln!("{quant:?}: device copies of a 381-position session: {r} bytes in rings, {f} with every position");
-                assert!(r > 0, "{quant:?}: the device ran none of the passes");
-                assert!(r < f, "{quant:?}: the rings hold every position");
+            oxinfer::gpu::set_kv_half(None);
+            // The half rows round the keys and values: other logits, so the half kernels ran (and
+            // within each mode the checks above held: rows, chains, verification and cut-backs give
+            // the one-token steps' bits). On CUDA the half copies take half the bytes.
+            assert!(by_kv[0] != by_kv[1], "{quant:?}: the half caches gave the f32 ones' logits");
+            if let [Some(f), Some(h)] = bytes_by_kv[..] {
+                eprintln!("{quant:?}: device copies of a 381-position session in rings: {f} bytes as f32 rows, {h} as half rows");
+                assert!(
+                    2 * h <= f + 2 * 256 * 10,
+                    "{quant:?}: the half copies are not half the f32 ones ({h} against {f})"
+                );
             }
-            by_kv.push(ring_wraps);
-            bytes_by_kv.push(ring_bytes);
-        }
-        oxinfer::gpu::set_kv_half(None);
-        // The half rows round the keys and values: other logits, so the half kernels ran (and
-        // within each mode the checks above held: rows, chains, verification and cut-backs give
-        // the one-token steps' bits). On CUDA the half copies take half the bytes.
-        assert!(by_kv[0] != by_kv[1], "{quant:?}: the half caches gave the f32 ones' logits");
-        if let [Some(f), Some(h)] = bytes_by_kv[..] {
-            eprintln!("{quant:?}: device copies of a 381-position session in rings: {f} bytes as f32 rows, {h} as half rows");
-            assert!(
-                2 * h <= f + 2 * 256 * 10,
-                "{quant:?}: the half copies are not half the f32 ones ({h} against {f})"
-            );
         }
     }
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&gemma4).unwrap();
+    std::fs::remove_dir_all(gemma3.parent().unwrap().parent().unwrap()).unwrap();
 }
