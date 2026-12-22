@@ -328,17 +328,7 @@ fn cut_back_across_the_rings_is_a_new_session() {
     };
     let (gemma4, gemma3) = (tiny_gemma(), tiny_gemma3_gguf());
     // (A GGUF file's matrices are read in their formats whatever the quantization asked for.)
-    let mut models = vec![(&gemma4, &[Quant::Bf16, Quant::Q8][..]), (&gemma3, &[Quant::Bf16][..])];
-    // Metal (M3 Ultra, December 2026): the Gemma 3 model's verification row at position 256 (the
-    // first with 257 keys in its global layers' attention) is not the one-token step's bits, the
-    // safetensors checkpoint's alike: the one-token step's attention fused with the RoPE
-    // (`dec_attvr_*`) sums otherwise than the multi-token plan's (`dec_attv_*`) past 256 keys
-    // (`OXINFER_DEC_ATTN_ROPE=0`, `OXINFER_DEC_ATTV=0` and `OXINFER_DEC_ATTV_MAX=256` each give
-    // the same bits). Not yet fixed: run there for Gemma 4 only.
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        models.pop();
-    }
-    for (dir, quants) in models {
+    for (dir, quants) in [(&gemma4, &[Quant::Bf16, Quant::Q8][..]), (&gemma3, &[Quant::Bf16][..])] {
         eprintln!("{}", dir.display());
         let files = ModelFiles::open(dir, true).unwrap();
         let load = |quant| {
