@@ -6122,6 +6122,90 @@ once per CCD; rounding a copy per CCD would instead pull the f32 inputs, four ti
 across the CCDs; and the pool hands out tasks dynamically to unpinned threads, so neither the
 rounding nor the jobs have a CCD to keep to. Nothing cheap was left to try.
 
+#### x86-64 CPU: one to three tokens of the i-quants, IQ1 in the f32 GEMM (December 22, third round)
+
+The same machine and method as the sections above (Threadripper 9970X, `--profile ci` builds,
+comparisons alternated, every round given; load averages 10 to 120 from other sessions, which
+moved the 8-thread rows below by up to 20% between rounds). "Before" is `b2b0b3fb`. Models:
+unsloth's Qwen3-4B-Instruct-2507 GGUFs UD-IQ1_S, UD-IQ2_XXS and UD-IQ3_XXS (whose attention q / k
+are IQ2_S and IQ2_XS); a DGX Spark for aarch64.
+
+**Where one token's time went.** After the round above, the VBMI row kernels took 11 to 14 ns per
+256 weights for one token against 6.2 for Q6_K. A user-mode `perf_event_open` count gave 2.9
+instructions a cycle on IQ2_XXS, and `llvm-mca` spread the loop's work over all four vector
+pipes, so it was the instruction count, not one unit. Three costs were not the lookups:
+
+- **The sum of each super-block's 16 products** (`dot_row`'s order: `a += ((0 + t0) + t1) + ... +
+  t15`) was a scalar chain of 16 dependent additions per super-block and row. `Folds` keeps a
+  chain's products for up to 8 super-blocks and sums them with the super-blocks in the lanes
+  (`add_groups_by_column`, the same order in each lane), then adds the 8 sums in order: the same
+  bits, one dependent addition per super-block (grid formats, IQ3 and Q6_K, fewer than four tokens).
+- **IQ2_XXS / IQ2_XS / IQ3_XXS signs.** The parity bit of each 7-bit sign field
+  (`KSIGNS_IQ2XS`) was computed (shifts, masks and three xor-folds per field, about twenty
+  operations per super-block); `vpmultishiftqb` (or a shift and a narrowing for IQ2_XS) now puts
+  each field in a byte and `vpermi2b` looks the 128-byte table up.
+- **Smaller ones:** the negated weights by a masked byte subtraction instead of a second `vpermb`;
+  IQ3's two rows of a pair unpacked before their products (as the grid kernel does); a row pair's
+  outputs stored without the `memcpy` call LLVM made of the loop (with `vzeroupper`, then every
+  constant reloaded); the `Folds` set up once per call.
+
+`kernel_bench`, one thread, 4096 x 4096, ns per 256 weights and token, best of three alternated
+runs (the build before the last of these changes, which is worth 1-5% on rows of 2560):
+
+| | t1 | t2 | t3 | t4 | t8 |
+|---|---|---|---|---|---|
+| IQ2_XXS | 10.83 -> 6.12 | 7.67 -> 5.01 | 7.13 -> 4.85 | 4.35 -> 3.93 | 2.69 -> 2.57 |
+| IQ2_XS | 10.78 -> 6.89 | 7.55 -> 5.40 | 6.41 -> 5.03 | 4.35 -> 4.01 | 2.68 -> 2.66 |
+| IQ2_S | 10.77 -> 6.97 | 7.41 -> 5.79 | 6.34 -> 5.12 | 4.26 -> 4.15 | 2.66 -> 2.66 |
+| IQ1_S | 12.27 -> 9.27 | 8.87 -> 6.66 | 7.47 -> 6.22 | 4.76 -> 4.71 | 2.87 -> 2.84 |
+| IQ1_M | 12.28 -> 9.56 | 8.91 -> 6.79 | 7.33 -> 6.06 | 4.72 -> 4.72 | 2.89 -> 2.87 |
+| IQ3_XXS | 13.56 -> 6.98 | 8.41 -> 5.60 | 7.12 -> 5.26 | 4.62 -> 4.03 | 2.73 -> 2.60 |
+| IQ3_S | 13.49 -> 8.62 | 7.81 -> 6.49 | 6.71 -> 6.10 | 4.52 -> 4.55 | 2.83 -> 2.84 |
+| Q6_K | 6.21 -> 6.03 | 5.06 -> 3.43 | 4.61 -> 3.72 | 2.96 -> 2.97 | 2.63 -> 2.62 |
+
+The logits of the three files (`qwen_greedy_dump`, a one-sentence prompt in one pass and in
+chunks of 5 and 8, then 24 greedy tokens) are identical bit for bit before and after, and
+`wide_*_rows_match_portable_bit_for_bit` now also run rows of 10 super-blocks (one flush of 8
+and a remainder). `parity_bench`, threads on cores from 16, median of 5, tok/s, the two builds
+alternated, three rounds:
+
+| | 2 threads tg64 | pp2 | pp3 | 8 threads tg64 | pp2 | pp3 |
+|---|---|---|---|---|---|---|
+| UD-IQ1_S | 10.3 / 8.6 / 10.2 -> 12.2 / 9.5 / 12.8 | 14.9 / 13.8 / 15.0 -> 17.7 / 13.7 / 17.8 | 17.8 / 17.2 / 17.8 -> 20.1 / 15.7 / 19.5 | 31.0 / 31.1 / 31.5 -> 35.2 / 35.4 / 35.6 | 47.6 / 48.0 / 48.3 -> 55.7 / 55.2 / 56.1 | 61.4 / 62.0 / 62.3 -> 67.8 / 69.2 / 66.3 |
+| UD-IQ2_XXS | 11.1 / 10.4 / 10.2 -> 16.4 / 14.3 / 16.7 | 16.3 / 15.4 / 14.9 -> 19.1 / 17.4 / 16.9 | 18.4 / 17.4 / 17.5 -> 20.4 / 18.7 / 18.5 | 32.9 / 32.5 / 33.0 -> 35.5 / 35.1 / 36.1 | 51.2 / 51.8 / 51.8 -> 58.5 / 59.8 / 66.6 | 61.2 / 61.5 / 61.6 -> 67.5 / 75.6 / 76.8 |
+| UD-IQ3_XXS | 9.1 / 8.1 / 9.1 -> 10.6 / 9.9 / 11.3 | 15.1 / 13.9 / 15.2 -> 17.7 / 15.4 / 18.1 | 17.3 / 16.3 / 17.4 -> 20.8 / 18.3 / 21.1 | 26.4 / 25.6 / 26.4 -> 24.5 / 24.5 / 25.3 | 48.3 / 47.4 / 48.3 -> 44.7 / 49.9 / 51.0 | 58.5 / 57.5 / 58.3 -> 64.1 / 66.2 / 66.5 |
+
+UD-IQ3_XXS decoding at 8 threads is the one row that did not gain: in the calmer runs (load 13
+to 15, best of 5) 26.2 / 26.3 / 26.2 against 25.6 / 25.5 / 24.8 with all the changes. With
+`OXINFER_GRID=0` (its IQ2_S / IQ2_XS q and k on the AVX2 kernels) both builds give 24.2 to 24.7,
+so the difference is in those rows; yet `kernel_bench` on their shapes (1024 and 4096 x 2560, 8
+threads) and on IQ3_XXS streamed from memory (77824 x 2560, 20480 x 9728) has every kernel faster
+(IQ2_S 2.43 -> 1.98 and 1.73 -> 1.30 ns, IQ3_XXS 1.73 -> 1.50). Not explained.
+
+**IQ1 "at 9-10 ns in the prompt GEMM" was the f32 GEMM.** `kernel_bench`'s 16-token column
+runs the exact f32 prompt GEMM, not the int8 one; there IQ1_S and IQ1_M had no AVX2 or NEON
+dequantization and went through the scalar `dequantize_row`. In the int8 GEMM (what a language
+model's prompt takes) IQ1 was already level with the IQ2 formats (`gemm_bench` 2048 x 2048 x 64,
+one thread: IQ1_S 565, IQ1_M 500, IQ2_XS 521 GOP/s, the same after). IQ1 now dequantizes as the
+others: `dl * (g +- 1/8)` is `(dl / 8) * (8 g +- 1)` in one rounding (`dl`, an f16 times an odd
+number below 16, is exact), so the unpacked int8 values times the scale per 16 give
+`dequantize_row`'s bits (`avx2_dequantization_matches_reference`,
+`row_dequantization_paths_agree` on x86-64 and the Spark). With VBMI the grid formats and IQ3
+also unpack eight super-blocks at a time in registers for it. `kernel_bench` t16 (f32 GEMM),
+best of three: IQ1_S 9.14 -> 3.42, IQ1_M 10.52 -> 3.43, IQ2_XXS 3.84 -> 3.28, IQ3_XXS 4.07 ->
+3.30; on the Spark (one X925 core) IQ1_S 8.13 / 8.14 -> 4.85 / 4.83, IQ1_M 8.34 / 8.34 -> 4.98
+/ 4.97. The Spark's NEON decode kernels were not changed (IQ1_S, IQ1_M, IQ2_XXS and IQ3_XXS t1
+level: 7.1, 8.5-8.7, 7.2, 12.2 ns on an X925 core).
+
+Measured and not kept: the next super-block's lookups issued a loop iteration ahead (software
+pipelining, -3% to +5% by format); each token's offsets and scales taken once for both rows of a
+pair (no change: LLVM already shared them); a 64-bit gather per 8 IQ1 entries in place of its 16
+`vpermi2b` tables (0.9 cycles per element measured, about twice the lookups' cost). A layout of
+the weights with each group of 16 across the four `vpdpbusd` registers would drop
+`dot_16x16`'s reduction (an upper bound of 5-15% at one token, measured without the rest), but it
+needs the activations transposed per token and the sign masks laid out again per block, which
+cost about what it saves at one token.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
