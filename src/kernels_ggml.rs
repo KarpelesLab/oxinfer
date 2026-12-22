@@ -120,13 +120,32 @@ unsafe fn rows_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r0: usize, r1: usize) ->
             }
         }};
     }
+    macro_rules! go1 {
+        ($f:ident) => {{
+            for r in r0..r1 {
+                *y.add(r) = $f::<1>([p(r)], n, x)[0];
+            }
+        }};
+    }
     match m.kind {
         GgmlType::IQ1_S => go!(iq1s_rows),
         GgmlType::IQ1_M => go!(iq1m_rows),
         GgmlType::IQ2_XXS => go!(iq2xxs_rows),
+        GgmlType::IQ3_XXS if iq_rows_on() => go!(iq3xxs_rows),
+        GgmlType::IQ2_XS if iq_rows_on() => go!(iq2xs_rows),
+        GgmlType::IQ2_S if iq_rows_on() => go!(iq2s_rows),
+        // (One row at a time: two take more registers than there are, 15.3 against 17.8 ns.)
+        GgmlType::IQ3_S if iq_rows_on() => go1!(iq3s_rows),
         _ => return false,
     }
     true
+}
+
+/// Whether the IQ3 / IQ2_XS / IQ2_S one-token rows take their several-row kernels
+/// (`OXINFER_IQ_ROWS=0`: the one-row `sb16` kernels, the same bits).
+fn iq_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_IQ_ROWS").map_or(true, |v| v != "0"))
 }
 
 #[inline(always)]
@@ -946,6 +965,336 @@ unsafe fn iq2xxs_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act
             let sc0 = vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32::<1>(vshrq_n_u32::<28>(w.0.1)), one));
             let sc1 = vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32::<1>(vshrq_n_u32::<28>(w.1.1)), one));
             let (a0, a1) = (vmulq_s32(g0, sc0), vmulq_s32(g1, sc1));
+            let d = vdupq_n_f32(f16p(b[r]) * 0.125);
+            let v = vfmaq_f32(acc[r], vcvtq_f32_s32(a0), vmulq_f32(d, xs0));
+            acc[r] = vfmaq_f32(v, vcvtq_f32_s32(a1), vmulq_f32(d, xs1));
+        }
+    }
+    finish(acc)
+}
+
+/// Lane patterns of [`sign_sel`]: pattern `e` repeats byte `2 e` over lanes 0..8 and byte `2 e + 1`
+/// over lanes 8..16.
+static SIGN_SEL: [[u8; 16]; 8] = {
+    let mut t = [[0u8; 16]; 8];
+    let mut e = 0;
+    while e < 8 {
+        let mut l = 0;
+        while l < 16 {
+            t[e][l] = (2 * e + l / 8) as u8;
+            l += 1;
+        }
+        e += 1;
+    }
+    t
+};
+
+/// The masks (0 / 0xFF) of 16 weights whose sign bits are bytes `2 e` and `2 e + 1` of `s` (bit
+/// `j` of a byte: its `j`-th weight of 8).
+#[inline(always)]
+unsafe fn sign_sel(s: uint8x16_t, e: usize) -> uint8x16_t {
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    vtstq_u8(vqtbl1q_u8(s, vld1q_u8(SIGN_SEL[e].as_ptr())), vld1q_u8(BITS.as_ptr()))
+}
+
+/// Each sign byte's 8 weights as bytes of +1 / -1 (bit `j`: byte `j` negative).
+static SIGNS_PM8: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut j = 0;
+        while j < 8 {
+            t[i] |= (if i & (1 << j) != 0 { 0xFFu64 } else { 1 }) << (8 * j);
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// Two 8-byte table entries loaded into one vector.
+#[inline(always)]
+unsafe fn grid2_ld(a: *const u64, b: *const u64) -> uint8x16_t {
+    vreinterpretq_u8_u64(vcombine_u64(vld1_u64(a), vld1_u64(b)))
+}
+
+/// `v` times the +1 / -1 bytes of the 8-byte entries at `a` and `b`.
+#[inline(always)]
+unsafe fn signs_pm(v: uint8x16_t, a: *const u64, b: *const u64) -> int8x16_t {
+    vmulq_s8(vreinterpretq_s8_u8(v), vreinterpretq_s8_u8(grid2_ld(a, b)))
+}
+
+// The one-token row kernels of IQ3_XXS, IQ3_S, IQ2_XS and IQ2_S below give each row bit for bit
+// its `sb16::<1, _>` result: the integer sums per 32 are `sums16`'s (exact, so in any order) and
+// the float steps are the same. On the X925 these kernels are bound by the vector pipes, not by
+// the instruction count (about 9 a cycle) or the loads: the signs as +1 / -1 bytes loaded from a
+// table and multiplied (`KSIGNS_PM`, `SIGNS_PM8`) cost fewer vector operations than masks formed
+// from the sign bits in registers (IQ3_XXS 10.9 against 11.5 ns, IQ2_XS 8.8 against 10.1, IQ2_S
+// 9.9 against 10.8), and a sign folded into a 16 KB table of IQ3_XXS entries, which moves the
+// work to the integer side, took 16.1.
+
+/// One-token IQ3_XXS rows, `R` at a time. The scale is per 32, so each 32 takes one SDOT chain
+/// and its scale once; the activation vectors are loaded once for the `R` rows.
+#[inline(always)]
+unsafe fn iq3xxs_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) -> [f32; R] {
+    use super::tables::IQ3XXS_GRID as G;
+    let gp = G.as_ptr();
+    let kp = KSIGNS_PM.as_ptr();
+    let mut acc = [vdupq_n_f32(0.0); R];
+    let zero = vdupq_n_s32(0);
+    let one = vdupq_n_u32(1);
+    for sb in 0..n_in / QK_K {
+        let xq = x.q.add(sb * QK_K);
+        let mut b = [std::ptr::null::<u8>(); R];
+        let mut sc = [[zero; 2]; R];
+        for r in 0..R {
+            b[r] = rows[r].add(sb * 98);
+            for h in 0..2 {
+                let a = vld1q_u32(b[r].add(66 + 16 * h) as *const u32);
+                // Scales 2 (aux >> 28) + 1 of four blocks.
+                sc[r][h] = vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32::<1>(vshrq_n_u32::<28>(a)), one));
+            }
+        }
+        let mut s = [[zero; 8]; R];
+        unroll8!(ib, {
+            let (x0, x1) = (vld1q_s8(xq.add(32 * ib)), vld1q_s8(xq.add(32 * ib + 16)));
+            for r in 0..R {
+                let q = rd64(b[r].add(2 + 8 * ib)) as usize;
+                let g = |i: usize| *gp.add((q >> (8 * i)) & 255);
+                // Each 8 weights' signs: `KSIGNS_IQ2XS` of a 7-bit field as bytes of +1 / -1.
+                let aux = rd32(b[r].add(66 + 4 * ib)) as usize;
+                let k = |i: usize| kp.add((aux >> (7 * i)) & 127);
+                let w0 = signs_pm(grid4(g(0), g(1), g(2), g(3)), k(0), k(1));
+                let w1 = signs_pm(grid4(g(4), g(5), g(6), g(7)), k(2), k(3));
+                s[r][ib] = sdot(sdot(zero, w0, x0), w1, x1);
+            }
+        });
+        let xs = x.s.add(sb * 8);
+        let (xs0, xs1) = (vld1q_f32(xs), vld1q_f32(xs.add(4)));
+        for r in 0..R {
+            let a = &s[r];
+            let g0 = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+            let g1 = vpaddq_s32(vpaddq_s32(a[4], a[5]), vpaddq_s32(a[6], a[7]));
+            let (a0, a1) = (vmulq_s32(g0, sc[r][0]), vmulq_s32(g1, sc[r][1]));
+            let d = vdupq_n_f32(f16p(b[r]) * 0.25);
+            let v = vfmaq_f32(acc[r], vcvtq_f32_s32(a0), vmulq_f32(d, xs0));
+            acc[r] = vfmaq_f32(v, vcvtq_f32_s32(a1), vmulq_f32(d, xs1));
+        }
+    }
+    finish(acc)
+}
+
+/// One-token IQ3_S rows, `R` at a time (scales per 32 as [`iq3xxs_rows`]). The 9-bit grid
+/// indices of two blocks are formed as vectors (the low bytes zipped with their high bits, spread
+/// from the `qh` bytes by a table lookup) and read back four to a 64-bit word, so that each grid
+/// entry costs one field extraction and its load (computed one by one: 19.2 ns against 15.3).
+#[inline(always)]
+unsafe fn iq3s_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) -> [f32; R] {
+    use super::tables::IQ3S_GRID as G;
+    let gp = G.as_ptr();
+    let mut acc = [vdupq_n_f32(0.0); R];
+    let zero = vdupq_n_s32(0);
+    let (m4, b1) = (vdup_n_u8(0x0F), vdupq_n_u8(1));
+    for sb in 0..n_in / QK_K {
+        let xq = x.q.add(sb * QK_K);
+        let mut b = [std::ptr::null::<u8>(); R];
+        let mut sg = [[vdupq_n_u8(0); 2]; R];
+        let mut sc = [[zero; 2]; R];
+        for r in 0..R {
+            let br = rows[r].add(sb * 110);
+            b[r] = br;
+            sg[r] = [vld1q_u8(br.add(74)), vld1q_u8(br.add(90))];
+            // Scales 1 + 2 nibble of the eight blocks (low nibble first).
+            let v = vcreate_u8(rd32(br.add(106)) as u64);
+            let z = vzip1_u8(vand_u8(v, m4), vshr_n_u8::<4>(v));
+            let z = vmovl_u8(vorr_u8(vshl_n_u8::<1>(z), vdup_n_u8(1)));
+            sc[r] = [
+                vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(z))),
+                vreinterpretq_s32_u32(vmovl_high_u16(z)),
+            ];
+        }
+        let mut s = [[zero; 8]; R];
+        unroll4!(p, 0, {
+            let xv = [
+                vld1q_s8(xq.add(64 * p)),
+                vld1q_s8(xq.add(64 * p + 16)),
+                vld1q_s8(xq.add(64 * p + 32)),
+                vld1q_s8(xq.add(64 * p + 48)),
+            ];
+            for r in 0..R {
+                // The indices of the entries of blocks 2 p and 2 p + 1.
+                let lo = vld1q_u8(b[r].add(2 + 16 * p));
+                let hb = vandq_u8(sign_sel(vld1q_u8(b[r].add(66)), p), b1);
+                let o = [vreinterpretq_u64_u8(vzip1q_u8(lo, hb)), vreinterpretq_u64_u8(vzip2q_u8(lo, hb))];
+                for h in 0..2 {
+                    let ib = 2 * p + h;
+                    let (e0, e1) = (vgetq_lane_u64::<0>(o[h]), vgetq_lane_u64::<1>(o[h]));
+                    let g = |e: u64, i: usize| *gp.add(((e >> (16 * i)) & 0xFFFF) as usize);
+                    let v0 = grid4(g(e0, 0), g(e0, 1), g(e0, 2), g(e0, 3));
+                    let v1 = grid4(g(e1, 0), g(e1, 1), g(e1, 2), g(e1, 3));
+                    // (Table signs as in IQ2_S: no faster here, 15.0-15.3.)
+                    let k = sg[r][ib / 4];
+                    let w0 = apply_signs(v0, sign_sel(k, 2 * (ib % 4)));
+                    let w1 = apply_signs(v1, sign_sel(k, 2 * (ib % 4) + 1));
+                    s[r][ib] = sdot(sdot(zero, w0, xv[2 * h]), w1, xv[2 * h + 1]);
+                }
+            }
+        });
+        let xs = x.s.add(sb * 8);
+        let (xs0, xs1) = (vld1q_f32(xs), vld1q_f32(xs.add(4)));
+        for r in 0..R {
+            let a = &s[r];
+            let g0 = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+            let g1 = vpaddq_s32(vpaddq_s32(a[4], a[5]), vpaddq_s32(a[6], a[7]));
+            let (a0, a1) = (vmulq_s32(g0, sc[r][0]), vmulq_s32(g1, sc[r][1]));
+            let d = vdupq_n_f32(f16p(b[r]));
+            let v = vfmaq_f32(acc[r], vcvtq_f32_s32(a0), vmulq_f32(d, xs0));
+            acc[r] = vfmaq_f32(v, vcvtq_f32_s32(a1), vmulq_f32(d, xs1));
+        }
+    }
+    finish(acc)
+}
+
+/// Lane patterns of [`scale_pairs`]: pattern `b` takes byte `2 b` into lanes 0 and 1 and byte `2 b +
+/// 1` into lanes 2 and 3, as 32-bit integers (the other bytes out of range: zero).
+static SCALE_SEL: [[u8; 16]; 8] = {
+    let mut t = [[0xFFu8; 16]; 8];
+    let mut b = 0;
+    while b < 8 {
+        let mut l = 0;
+        while l < 4 {
+            t[b][4 * l] = (2 * b + l / 2) as u8;
+            l += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// The integer scales of block `b`'s two sub-blocks of 16 (bytes `2 b` and `2 b + 1` of `sc`) as
+/// `[s0, s0, s1, s1]`: times `vpaddq_s32` of the two sub-blocks' SDOT sums, the four lanes add up
+/// to the block's scaled sum.
+#[inline(always)]
+unsafe fn scale_pairs(sc: uint8x16_t, b: usize) -> int32x4_t {
+    vreinterpretq_s32_u8(vqtbl1q_u8(sc, vld1q_u8(SCALE_SEL[b].as_ptr())))
+}
+
+/// The scales `2 s + 1` of IQ2_XS / IQ2_S's sub-blocks of 16 from the 8 bytes at `p` (low nibble
+/// first), in order.
+#[inline(always)]
+unsafe fn nibble_scales(p: *const u8) -> uint8x16_t {
+    let v = vld1_u8(p);
+    let (lo, hi) = (vand_u8(v, vdup_n_u8(0x0F)), vshr_n_u8::<4>(v));
+    let z = vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi));
+    vorrq_u8(vshlq_n_u8::<1>(z), vdupq_n_u8(1))
+}
+
+/// One-token IQ2_XS rows, `R` at a time. Each sub-block of 16 takes one SDOT and its scale
+/// ([`scale_pairs`]); the grid entries and the signs are loaded into the vectors directly.
+#[inline(always)]
+unsafe fn iq2xs_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) -> [f32; R] {
+    use super::tables::IQ2XS_GRID as G;
+    let gp = G.as_ptr();
+    let kp = KSIGNS_PM.as_ptr();
+    let mut acc = [vdupq_n_f32(0.0); R];
+    let zero = vdupq_n_s32(0);
+    for sb in 0..n_in / QK_K {
+        let xq = x.q.add(sb * QK_K);
+        let mut b = [std::ptr::null::<u8>(); R];
+        let mut sc = [vdupq_n_u8(0); R];
+        for r in 0..R {
+            b[r] = rows[r].add(sb * 74);
+            sc[r] = nibble_scales(b[r].add(66));
+        }
+        let mut s = [[zero; 8]; R];
+        unroll8!(ib, {
+            let (x0, x1) = (vld1q_s8(xq.add(32 * ib)), vld1q_s8(xq.add(32 * ib + 16)));
+            for r in 0..R {
+                let q = rd64(b[r].add(2 + 8 * ib)) as usize;
+                let g = |i: usize| gp.add((q >> (16 * i)) & 511);
+                // Each 8 weights' signs: `KSIGNS_IQ2XS` of a word's top 7 bits as bytes of +1 / -1.
+                let k = |i: usize| kp.add((q >> (16 * i + 9)) & 127);
+                let w0 = signs_pm(grid2_ld(g(0), g(1)), k(0), k(1));
+                let w1 = signs_pm(grid2_ld(g(2), g(3)), k(2), k(3));
+                let p = vpaddq_s32(sdot(zero, w0, x0), sdot(zero, w1, x1));
+                s[r][ib] = vmulq_s32(p, scale_pairs(sc[r], ib));
+            }
+        });
+        let xs = x.s.add(sb * 8);
+        let (xs0, xs1) = (vld1q_f32(xs), vld1q_f32(xs.add(4)));
+        for r in 0..R {
+            let a = &s[r];
+            let a0 = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+            let a1 = vpaddq_s32(vpaddq_s32(a[4], a[5]), vpaddq_s32(a[6], a[7]));
+            let d = vdupq_n_f32(f16p(b[r]) * 0.125);
+            let v = vfmaq_f32(acc[r], vcvtq_f32_s32(a0), vmulq_f32(d, xs0));
+            acc[r] = vfmaq_f32(v, vcvtq_f32_s32(a1), vmulq_f32(d, xs1));
+        }
+    }
+    finish(acc)
+}
+
+/// One-token IQ2_S rows, `R` at a time (scales per 16 as [`iq2xs_rows`]). The 10-bit grid indices
+/// of four blocks are formed as vectors (the low bytes zipped with their two high bits, spread
+/// from the `qh` bytes by a table lookup and shifts) and read back four to a 64-bit word.
+#[inline(always)]
+unsafe fn iq2s_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) -> [f32; R] {
+    use super::tables::IQ2S_GRID as G;
+    // Byte `l` of each block's four: its `qh` byte, shifted down by `2 l`.
+    const QH_SEL: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+    const QH_SH: [i8; 16] = [0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6];
+    let gp = G.as_ptr();
+    let mut acc = [vdupq_n_f32(0.0); R];
+    let zero = vdupq_n_s32(0);
+    let (sel, sh, m3) = (vld1q_u8(QH_SEL.as_ptr()), vld1q_s8(QH_SH.as_ptr()), vdupq_n_u8(3));
+    for sb in 0..n_in / QK_K {
+        let xq = x.q.add(sb * QK_K);
+        let mut b = [std::ptr::null::<u8>(); R];
+        let mut sc = [vdupq_n_u8(0); R];
+        for r in 0..R {
+            b[r] = rows[r].add(sb * 82);
+            sc[r] = nibble_scales(b[r].add(74));
+        }
+        let mut s = [[zero; 8]; R];
+        unroll4!(p, 0, {
+            let xv = [
+                vld1q_s8(xq.add(64 * p)),
+                vld1q_s8(xq.add(64 * p + 16)),
+                vld1q_s8(xq.add(64 * p + 32)),
+                vld1q_s8(xq.add(64 * p + 48)),
+            ];
+            for r in 0..R {
+                // The indices of the entries of blocks 2 p and 2 p + 1: of the four blocks from
+                // 4 (p / 2), the low bytes and the two bits of each in its block's `qh` byte.
+                let qh = vcombine_u8(vld1_u8(b[r].add(66)), vdup_n_u8(0));
+                let sel = vaddq_u8(sel, vdupq_n_u8(4 * (p / 2) as u8));
+                let hb = vandq_u8(vshlq_u8(vqtbl1q_u8(qh, sel), sh), m3);
+                let lo = vld1q_u8(b[r].add(2 + 16 * (p / 2)));
+                let o = vreinterpretq_u64_u8(if p.is_multiple_of(2) {
+                    vzip1q_u8(lo, hb)
+                } else {
+                    vzip2q_u8(lo, hb)
+                });
+                for h in 0..2 {
+                    let ib = 2 * p + h;
+                    let e = if h == 0 { vgetq_lane_u64::<0>(o) } else { vgetq_lane_u64::<1>(o) };
+                    let g = |i: usize| gp.add(((e >> (16 * i)) & 1023) as usize);
+                    // Each sign byte as bytes of +1 / -1.
+                    let sw = rd32(b[r].add(34 + 4 * ib)) as usize;
+                    let k = |j: usize| SIGNS_PM8.as_ptr().add((sw >> (8 * j)) & 255);
+                    let w0 = signs_pm(grid2_ld(g(0), g(1)), k(0), k(1));
+                    let w1 = signs_pm(grid2_ld(g(2), g(3)), k(2), k(3));
+                    let pp = vpaddq_s32(sdot(zero, w0, xv[2 * h]), sdot(zero, w1, xv[2 * h + 1]));
+                    s[r][ib] = vmulq_s32(pp, scale_pairs(sc[r], ib));
+                }
+            }
+        });
+        let xs = x.s.add(sb * 8);
+        let (xs0, xs1) = (vld1q_f32(xs), vld1q_f32(xs.add(4)));
+        for r in 0..R {
+            let a = &s[r];
+            let a0 = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+            let a1 = vpaddq_s32(vpaddq_s32(a[4], a[5]), vpaddq_s32(a[6], a[7]));
             let d = vdupq_n_f32(f16p(b[r]) * 0.125);
             let v = vfmaq_f32(acc[r], vcvtq_f32_s32(a0), vmulq_f32(d, xs0));
             acc[r] = vfmaq_f32(v, vcvtq_f32_s32(a1), vmulq_f32(d, xs1));
@@ -3314,7 +3663,15 @@ mod tests {
     /// every parity, and agree with the portable scalar dot product.
     #[test]
     fn row_group_kernels_match_one_row_kernels() {
-        for kind in [GgmlType::IQ1_S, GgmlType::IQ1_M, GgmlType::IQ2_XXS] {
+        for kind in [
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+        ] {
             let (n_out, n_in) = (11usize, 3 * QK_K);
             let mut seed = 101 + kind.id() as u64;
             let m = GgufMatrix::from_bytes(kind, &random_blocks(kind, n_out * n_in / QK_K, &mut seed), n_out, n_in).unwrap();
@@ -3324,6 +3681,10 @@ mod tests {
             let one: RowFn<1> = match kind {
                 GgmlType::IQ1_S => iq1s::<1>,
                 GgmlType::IQ1_M => sb16::<1, Iq1M>,
+                GgmlType::IQ3_XXS => sb16::<1, Iq3Xxs>,
+                GgmlType::IQ3_S => sb16::<1, Iq3S>,
+                GgmlType::IQ2_XS => sb16::<1, Iq2Xs>,
+                GgmlType::IQ2_S => sb16::<1, Iq2S>,
                 _ => sb16::<1, Iq2Xxs>,
             };
             let want: Vec<u32> = (0..n_out)
