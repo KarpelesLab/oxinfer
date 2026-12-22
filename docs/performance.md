@@ -3915,6 +3915,47 @@ The one-token kernel gains more (long Q4_K rows -11%, the pair -7%), a lead for 
 if the norms write the sums of the query / key / value and gate / up inputs without a stage of
 their own; the attention's and the pair's outputs (the other two inputs) would need one.
 
+#### Metal round 11: the norms write the x sums of one-token steps (December 22)
+
+Round 10's lead, built and measured: in one-token plans, the RMSNorm that feeds Q4_K / Q5_K
+matvecs (`dec_rms_norm_xs`) also wrote the two 16-value sums of every chunk of its output, and
+those matvecs (`mv_<fmt>_<nr>_<ks>_xs`) read them (a `float2` per chunk) instead of computing
+them. The norm took them as an XOR butterfly over the 16 lanes holding a group (lanes 4, 8, 1,
+2 apart: `xload_k`'s additions in its order, each partner's the same addition with its operands
+swapped), so the sums, the rows and the tokens were the same bits as before (a kernel test of
+both formats, every one-token variant, alone and paired; the same token hashes in every run
+below). Not landed: no model decodes faster.
+
+The kernels alone (`decode_mvk_bench` with an `xs` column, the plans' variants, M3 Ultra, us,
+computed / read): Q4_K 4096 x 4096 39.9 / 36.5, 12288 x 4096 58.6 / 54.7, 4096 x 12288 59.3 /
+53.7; Q5_K 4096 x 4096 26.7 / 25.5, 4096 x 12288 66.0 / 61.6. As SiLU pairs (both matrices on one
+x) much less: Q4_K 12288 x 4096 81.2 / 79.9, 8192 x 2048 31.3 / 30.2, 8192 x 3072 44.1 / 42.8;
+Q5_K 12288 x 4096 92.0 / 92.0. (Round 10's "pair" row was the one-token kernel on a single
+12288 x 4096 matrix: the bench's `one` column is never a pair.) The norm with the sums: -0.2
+to +0.7 us a dispatch over 6.5-8 us (64 dependent norms of 2048-4096 values, noisy).
+
+Where the sums come free, the gains are small: the norms feed the query / key / value matvecs
+(the query 4096 x 4096 the one that gains, beside the key and value matrices in the same stage)
+and the gate / up pair; the matrices that gain most alone (the attention output, the down
+projection) read the attention's and the pair's outputs, which no norm makes. `dec_ab`, M3
+Ultra, 128 tokens, rounds alternated, median tok/s, sums computed / read by every such matvec /
+read by the pairs only:
+
+| | rounds | computed | read | pairs only |
+|---|---|---|---|---|
+| Qwen3-8B Q4_K_M | 8 | 110.6 | 110.1 | 110.2 |
+| Qwen3-8B Q4_K_M | 10 | 110.7 | 110.2 | |
+| Llama-3.2-3B Q4_K_M | 8 | 209.3 | 208.4 | 208.0 |
+| Llama-3.2-1B Q4_K_M | 8 | 443.1 | 436.6 | 440.1 |
+| Qwen3.5-9B Q4_K_M | 8 | 104.3 | 103.6 | 104.2 |
+| Qwen3-30B-A3B Q4_K_M (attention only: the experts' kernels compute theirs) | 10 | 148.1 | 145.8 | |
+
+The code is on the local branch `metal11-xs-experiment` (switch `OXINFER_DEC_XS`, the kernel
+test `decode_norm_xs_matches`, `decode_norm_xs_bench`). What is left of the lead: the attention
+output and down projection inputs (4096 x 4096 -3.4 us, 4096 x 12288 -5.6 us alone on Q4_K), whose
+sums would need their producers (the attention kernels, the pair kernel's rows spread over
+threadgroups) or a stage of their own (a dispatch and a barrier, about what they would save).
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
