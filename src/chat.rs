@@ -757,7 +757,8 @@ pub static QWEN3_PLAIN: QwenChat = QwenChat {
 };
 /// Qwen3's Thinking-2507 releases (Qwen3-30B-A3B-Thinking-2507, Qwen3-235B-A22B-Thinking-2507):
 /// Qwen3's format whose generation prompt always opens the think block (`<think>\n`), thinking
-/// on or off: the model always reasons first.
+/// on or off: the model always reasons first. Picked by a Qwen3 template with a thinking block
+/// but no `enable_thinking` switch.
 pub static QWEN3_THINKING: QwenChat = QwenChat {
     reasoning_effort: false,
     qwen3: true,
@@ -808,9 +809,13 @@ impl QwenChat {
             Some(t) if t.contains("'Reasoning effort is set to ' + effort") || t.contains("Qwen4 Jinja chat template") => &QWEN4,
             Some(t) if t.contains("reasoning_effort") => &QWEN_EFFORT,
             Some(t) if t.contains("<function-name>") && !t.contains("<think>") => &QWEN3_PLAIN,
-            Some(t) if t.contains("<function-name>") && t.contains(r"'<|im_start|>assistant\n<think>\n'") => &QWEN3_THINKING,
+            // (Thinking-2507's template has no `enable_thinking` switch; unsloth's GGUF files leave
+            // the `<think>\n` out of its generation prompt, which the model reasons after all the
+            // same.)
+            Some(t) if t.contains("<function-name>") && !t.contains("enable_thinking") => &QWEN3_THINKING,
             Some(t) if t.contains("<function-name>") => &QWEN3,
-            Some(t) if t.contains("<parameter=") && t.contains("render_extra_keys") && !t.contains("<think>") => &QWEN3_CODER,
+            // (Qwen's, and unsloth's older one in its GGUF files.)
+            Some(t) if t.contains("<parameter=") && !t.contains("<think>") => &QWEN3_CODER,
             _ => &QWEN,
         }
     }
@@ -4011,6 +4016,11 @@ mod tests {
     #[test]
     fn qwen3_release_templates() {
         let thinking = "{\"name\": <function-name>} <think> {{- '<|im_start|>assistant\\n<think>\\n' }}";
+        // unsloth's GGUF files of it: the generation prompt without `<think>\n`.
+        let unsloth = "{\"name\": <function-name>} {%- if '</think>' in content %} .split('<think>') {{- '<|im_start|>assistant\\n' }}";
+        assert!(std::ptr::eq(QwenChat::for_template(Some(unsloth)), &QWEN3_THINKING));
+        let original = "{\"name\": <function-name>} <think> {%- if enable_thinking is defined and enable_thinking is false %}";
+        assert!(std::ptr::eq(QwenChat::for_template(Some(original)), &QWEN3));
         let coder = "{% macro render_extra_keys(json_dict, handled_keys) %} <tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>";
         let f = QwenChat::for_template(Some(thinking));
         assert!(std::ptr::eq(f, &QWEN3_THINKING));
@@ -4020,6 +4030,9 @@ mod tests {
         }
         let f = QwenChat::for_template(Some(coder));
         assert!(std::ptr::eq(f, &QWEN3_CODER));
+        // unsloth's GGUF files of it carry an older template.
+        let unsloth = "{% macro render_item_list(item_list, tag_name='required') %} <function=example_function_name>\\n<parameter=example_parameter_1>";
+        assert!(std::ptr::eq(QwenChat::for_template(Some(unsloth)), &QWEN3_CODER));
         let tool = ToolSpec::new(
             "get_weather",
             "Weather. ",
