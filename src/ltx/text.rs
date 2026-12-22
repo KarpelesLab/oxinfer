@@ -60,7 +60,7 @@ impl<'a> TextEncoder<'a> {
         if bos as usize >= cfg.vocab_size {
             bail!("LTX text encoder: bos_token_id {bos} past the {} of the vocabulary", cfg.vocab_size);
         }
-        let (h, nl) = (cfg.hidden_size, cfg.num_hidden_layers);
+        let (h, nl, vocab) = (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size);
         let mut model = Model::load(cfg, files, Quant::Bf16)?;
         // On the GPU, ComfyUI's int8 ConvRot layers as Q8 views (the prefill plan's GEMMs take
         // those, after its Hadamard transform of their input).
@@ -69,8 +69,10 @@ impl<'a> TextEncoder<'a> {
         } else {
             Vec::new()
         };
-        let tok = crate::tokenizer::Tokenizer::from_bytes(files.bytes("tokenizer_json").context("LTX text encoder: no tokenizer")?)
+        let mut tok = crate::tokenizer::Tokenizer::from_bytes(files.bytes("tokenizer_json").context("LTX text encoder: no tokenizer")?)
             .map_err(|e| anyhow::anyhow!("LTX text encoder tokenizer: {e}"))?;
+        // (Ids past the embedding table are refused.)
+        tok.set_id_limit(Some(vocab));
         let flat = h * (nl + 1);
         let out = |name: &str| -> Result<usize> {
             let i = files
