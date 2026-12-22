@@ -239,6 +239,43 @@ impl Decoder {
         let (in_dim, out_dim, d_model) = (g.usizes("stage.in_dim")?, g.usizes("stage.out_dim")?, g.usizes("stage.d_model")?);
         let (n_head, n_ff, context) = (g.usizes("stage.n_head")?, g.usizes("stage.n_ff")?, g.usizes("stage.context")?);
         let (n_layer, patch) = (g.usizes("stage.n_layer")?, g.usizes("stage.patch")?);
+        // The stages' values against each other: one of each per stage, widths that run into
+        // the next stage (a patch splits a frame's channels into `patch` frames), head counts
+        // that split their widths.
+        let bad = |what: String| anyhow::anyhow!("{}: {what}", g.path.display());
+        if n_cb == 0 || n_cb > 1 << 10 || size == 0 {
+            return Err(bad(format!("{n_cb} codebooks of {size} codes")));
+        }
+        let ns = d_model.len();
+        if ns == 0
+            || [&in_dim, &out_dim, &n_head, &n_ff, &context, &n_layer, &patch]
+                .iter()
+                .any(|v| v.len() != ns)
+        {
+            return Err(bad("the stage.* arrays are not one value per stage".into()));
+        }
+        let mut width = latent;
+        for s in 0..ns {
+            let wide = if out_dim[s] > 0 { out_dim[s] } else { d_model[s] };
+            if in_dim[s] != width
+                || n_head[s] == 0
+                || !d_model[s].is_multiple_of(n_head[s])
+                || !(1..=64).contains(&patch[s])
+                || !wide.is_multiple_of(patch[s])
+            {
+                return Err(bad(format!(
+                    "stage {s}: {} wide in for {width}, {} heads of a width of {}, patches of {}",
+                    in_dim[s], n_head[s], d_model[s], patch[s]
+                )));
+            }
+            width = wide / patch[s];
+        }
+        if width != d_model[ns - 1] {
+            return Err(bad(format!(
+                "the head takes {} channels, the last stage gives {width}",
+                d_model[ns - 1]
+            )));
+        }
         let mut stages = Vec::new();
         for s in 0..d_model.len() {
             let (d, p) = (d_model[s], format!("stage.{s}"));
@@ -281,6 +318,14 @@ impl Decoder {
             .collect::<Result<Vec<_>>>()?;
         let n_ffts = g.usizes("head.n_fft")?;
         let taps = g.usize("head.fir_kernel")?;
+        let head_hop = g.usize("head.hop")?;
+        // (The synthesis matrix is n_fft by about 2 n_fft; the overlap-add needs half a window per
+        // hop. The releases: 736 and 2208 every 184.)
+        if n_ffts.is_empty() || taps == 0 || head_hop == 0 || n_ffts.iter().any(|&n| n < 2 * head_hop || n > 1 << 12) {
+            return Err(bad(format!(
+                "inverse STFTs of {n_ffts:?} points every {head_hop}, mixed by {taps} taps"
+            )));
+        }
         let mut branches = Vec::new();
         for (i, &n) in n_ffts.iter().enumerate() {
             let window = g.f32(&format!("head.window.{i}"), &[n])?;
@@ -316,17 +361,21 @@ impl Decoder {
             })
             .collect::<Result<Vec<_>>>()?;
         let sem_out = g.mat("sem_head.out.weight", latent, sem_dim)?;
-        let head_hop = g.usize("head.hop")?;
         let hop = g.usize("hop")?;
-        let up: usize = stages.iter().map(|s| s.patch).product();
-        if up * head_hop * rs_new != hop * rs_orig || stages.is_empty() {
+        let up = stages.iter().try_fold(1usize, |a, s| a.checked_mul(s.patch));
+        let sample_rate = g.usize("sample_rate")?;
+        if rs_orig == 0 || rs_new == 0 || !(1..=1 << 20).contains(&sample_rate) {
+            return Err(bad(format!("resampling {rs_orig} to {rs_new} samples, a rate of {sample_rate}")));
+        }
+        let frame = up.and_then(|u| u.checked_mul(head_hop)?.checked_mul(rs_new));
+        if frame.is_none() || frame != hop.checked_mul(rs_orig) || hop == 0 {
             bail!(
-                "{}: frame of {hop} samples does not match {up} head frames of {head_hop}",
+                "{}: frame of {hop} samples does not match {up:?} head frames of {head_hop}",
                 g.path.display()
             );
         }
         Ok(Self {
-            sample_rate: g.usize("sample_rate")? as u32,
+            sample_rate: sample_rate as u32,
             hop,
             n_codebooks: n_cb,
             codebook_size: size,

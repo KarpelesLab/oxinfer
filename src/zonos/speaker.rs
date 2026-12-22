@@ -334,6 +334,30 @@ impl SpeakerEncoder {
         }
         let n_experts = g.usize("n_experts")?;
         let pos_k = g.usize("pos_kernel")?;
+        let (sample_rate, max_seconds, frame_shift, heads) = (
+            g.usize("sample_rate")?,
+            g.usize("max_seconds")?,
+            g.usize("frame_shift")?,
+            g.usize("n_heads")?,
+        );
+        // What the front end divides by and sizes its buffers with (the release: 16 kHz, 60 s,
+        // 400-sample frames every 160, a 512-point FFT, 4 heads of 16). Every frame is a row of
+        // 2560 values through each block: at most 200 frames a second, 120 seconds.
+        if !(1000..=192_000).contains(&sample_rate)
+            || !(1..=120).contains(&max_seconds)
+            || frame_shift.saturating_mul(200) < sample_rate
+            || frame_length == 0
+            || frame_length > n_fft
+            || !n_fft.is_power_of_two()
+            || n_fft > 1 << 16
+            || heads == 0
+            || !hidden.is_multiple_of(heads)
+        {
+            bail!(
+                "{}: speaker encoder front end of {sample_rate} Hz, {max_seconds} s, frames of {frame_length} every {frame_shift}, {n_fft}-point FFT, {heads} heads",
+                g.path.display()
+            );
+        }
         let lin = |p: &str, n_out: usize, n_in: usize| -> Result<(Mat, Vec<f32>)> {
             // 1x1 convolutions are stored with their kernel dimensions.
             let name = format!("{p}.weight");
@@ -391,6 +415,19 @@ impl SpeakerEncoder {
                     });
                 }
                 let c_out = c_in * stride.0;
+                // (The block adds its units' output to its input: a first unit that changes the
+                // channels or strides needs its shortcut, and the block's output must come back
+                // to `c_out` channels.)
+                let first_changes = c_in != oc || stride != (1, 1);
+                if cnn.is_empty() || (first_changes && cnn[0].sc.is_none()) {
+                    bail!("{}: {p}: residual units without the shortcuts their widths need", g.path.display());
+                }
+                if g.has(&format!("{p}.reduce.weight")) != (oc != c_out) {
+                    bail!(
+                        "{}: {p}: a reduction of {oc} channels to {c_out} where the widths say otherwise",
+                        g.path.display()
+                    );
+                }
                 let reduce = if g.has(&format!("{p}.reduce.weight")) {
                     Some((
                         lin(&format!("{p}.reduce"), c_out, oc)?,
@@ -428,19 +465,19 @@ impl SpeakerEncoder {
         }
         let dim = g.usize("embedding_length")?;
         Ok(Self {
-            sample_rate: g.usize("sample_rate")? as u32,
-            max_seconds: g.usize("max_seconds")?,
+            sample_rate: sample_rate as u32,
+            max_seconds,
             dim,
             n_mels,
             frame_length,
-            frame_shift: g.usize("frame_shift")?,
+            frame_shift,
             n_fft,
             preemphasis: g.f64("preemphasis")? as f32,
             scale: g.f64("waveform_scale")? as f32,
             log_floor: g.f64("log_floor")? as f32,
             ln_eps: g.f64("ln_eps")? as f32,
             var_floor: g.f64("pool_var_floor")? as f32,
-            heads: g.usize("n_heads")?,
+            heads,
             n_experts,
             pos_k,
             window: g.f32("frontend.window", &[frame_length])?,

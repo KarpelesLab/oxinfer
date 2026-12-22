@@ -1751,6 +1751,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::qwen_image::tiny::run_pipeline),
     );
     add(
+        "zonos",
+        &|d| oxinfer::zonos::tiny::write_release(d).unwrap(),
+        Box::new(oxinfer::zonos::tiny::run_release),
+    );
+    add(
         "fish-tower",
         &|d| oxinfer::fish::tiny::write_tower(d).unwrap(),
         Box::new(oxinfer::fish::tiny::run_tower),
@@ -2706,6 +2711,8 @@ fn gguf_models() -> Vec<(&'static str, PathBuf)> {
         nemotron::tiny::write_gguf(src, f, &c, false).unwrap();
     });
     add("zonos-lm", &|_, f| zonos::tiny::write_lm(f).unwrap());
+    add("zonos-codec", &|_, f| zonos::tiny::write_codec(f).unwrap());
+    add("zonos-speaker", &|_, f| zonos::tiny::write_speaker(f).unwrap());
     out
 }
 
@@ -2714,6 +2721,8 @@ fn gguf_models() -> Vec<(&'static str, PathBuf)> {
 fn run_gguf(name: &str, f: &Path) -> Result<bool, String> {
     match name {
         "zonos-lm" => guarded(|| oxinfer::zonos::tiny::run_lm(f)),
+        "zonos-codec" => guarded(|| oxinfer::zonos::tiny::run_codec(f)),
+        "zonos-speaker" => guarded(|| oxinfer::zonos::tiny::run_speaker(f)),
         _ => load_model(f, false),
     }
 }
@@ -2730,6 +2739,17 @@ fn gguf_metadata_with_bad_values_are_errors() {
         ("ds41", "deepseek41.ple.heads_per_ngram", "i64 -1"),
         ("ds41", "deepseek41.ple.head_offsets", "[0] = 1048576"),
         ("zonos-lm", "zonos3.condition.count", "u64 2^32"),
+        ("zonos-codec", "mossdual_istft.n_codebooks", "0"),
+        ("zonos-codec", "mossdual_istft.stage.in_dim", "emptied"),
+        ("zonos-codec", "mossdual_istft.stage.n_head", "last entry dropped"),
+        ("zonos-codec", "mossdual_istft.stage.n_head", "[0] = 0"),
+        ("zonos-codec", "mossdual_istft.stage.n_head", "[0] = 1048576"),
+        ("zonos-codec", "mossdual_istft.stage.patch", "first entry only"),
+        ("zonos-speaker", "mect_spk.frame_shift", "0"),
+        ("zonos-speaker", "mect_spk.frame_shift", "1"),
+        ("zonos-speaker", "mect_spk.frame_shift", "3"),
+        ("zonos-speaker", "mect_spk.sample_rate", "0"),
+        ("zonos-speaker", "mect_spk.sample_rate", "1048576"),
     ];
     let models = gguf_models();
     // (A case that hangs fails the test rather than holding it.)

@@ -398,7 +398,7 @@ pub fn read_npy(path: &Path) -> Result<(Vec<usize>, Vec<f64>)> {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().parse::<usize>().map_err(|_| bad()))
         .collect::<Result<_>>()?;
-    let n: usize = shape.iter().product();
+    let n = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or_else(bad)?;
     let data = &b[start + hlen..];
     let (size, conv): (usize, fn(&[u8]) -> f64) = match descr {
         "<f4" => (4, |c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64),
@@ -409,7 +409,7 @@ pub fn read_npy(path: &Path) -> Result<(Vec<usize>, Vec<f64>)> {
         "<i2" => (2, |c| i16::from_le_bytes([c[0], c[1]]) as f64),
         _ => bail!("{}: .npy element type {descr} is not supported", path.display()),
     };
-    if data.len() < n * size {
+    if data.len() / size < n {
         return Err(bad());
     }
     Ok((shape, data[..n * size].chunks(size).map(conv).collect()))
