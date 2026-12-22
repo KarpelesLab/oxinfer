@@ -1311,6 +1311,72 @@ one alone would fit; a split's margin is fixed (1.5 GiB) where a large dense mod
 plan takes 1 GB of it; the CPU's 4 kB page faults in the stager's copy (about 0.1 s a 512-token
 chunk of Gemma 4 31B) are on one thread.
 
+## Models larger than the card: the room plans take, growing copies, KV rows down (December 23)
+
+- **The split's room is measured** (`gpu::decode::HybridRoom`, `hybrid_split`). It left a fixed
+  1.5 GiB beside the device layers' weights and KV copies for the prompt plan's buffers and the
+  backend's reserve, whatever the model: Gemma 4 31B's prompt plan took 1,011 MB of it, and a
+  prompt plan holds the keys and values of a step for every device layer, so its buffers grow
+  with the split. A model that does not fit now has the one-token and prompt plans of its last
+  layer and head built first (`DecodePlan::device_bytes`: the arena, and of it the keys and
+  values a step brings down); the split counts per layer its keys and values in the prompt and
+  verification plans' buffers (8 bytes a float of its rows a token) and, besides the layers,
+  the plans' other buffers and 512 MiB (`HYBRID_RESERVE`). `OXINFER_GPU_PLAN_DEBUG=1` says both
+  and the split the fixed margin gave. On the RTX 5080 (other processes holding 0.8 GB):
+  Gemma 4 31B Q4_K_M 1,005 MB besides the layers and 893 MB of keys and values for its 60
+  layers (580 MB for the 39 on the card: the prompt plan's 1,011 MB is 443 + 568), the same
+  split as before (21..60); Qwen3-30B-A3B Q4_K_M 1,076 MB and 385 MB, one layer more on the
+  card (13..48 where the fixed margin gave 14..48). A model that fits with any plan's keys and
+  values and the fixed margin to spare is not probed.
+- **A copy that grows takes its new size, not both** (`CudaPlan::sync_kv`). A session's larger
+  KV copy was made beside the old one: near a full card the step found no memory where the new
+  copy alone fit, and ran on the CPU. A request's own step let go of its copy first
+  (`await_kv_room`); batched rows did not. Now, without room beside it, the old copy is freed
+  and the rows go up again from the host's caches (the copy's bits). `tests/cuda_kv_grow.rs`:
+  two sessions' batched rows on a budget of 4.5 first copies, a copy grown in place, every
+  step on the device and the logits bit for bit those with room.
+- **Prompt steps' keys and values come down as half rows** for half host caches beside half
+  device copies (the default): straight from the device's copy (its ring's rows of the step's
+  positions), not as the step's f32 rows rounded on the host. The same bits (the kernels write
+  the rounded rows to the copy), half the bytes over PCIe, nothing to round
+  (`OXINFER_CUDA_KV_DOWN_HALF=0`: as before). Decode steps, chains and rows still bring their
+  few f32 rows down and round them.
+- **They go into the host caches on several threads** (`KvStager`: a quarter of the pool's,
+  1 to 8; `OXINFER_CUDA_KV_STAGERS=N`), each cache's rows in a part per thread.
+
+Gemma 4 31B Q4_K_M, split 21..60, `OXINFER_CUDA_DECODE_TRACE=1 parity_bench MODEL pp=512,2048
+tg=0 reps=2 draft=none lookup=0 mtp=0 mmap=1`, a 512-token step of the card's part:
+
+| | brought down | copying into the host caches | after the step's kernels |
+|---|---|---|---|
+| before (`OXINFER_CUDA_KV_STAGERS=1 OXINFER_CUDA_KV_DOWN_HALF=0`) | 470 MB (f32) | 74-80 ms, one thread | 42-91 us |
+| now | 243 MB (half) | 99-115 ms summed over 8 threads | 209-246 us |
+
+The copying was under the step's kernels already (135-146 ms for the card's 39 layers): what the
+host did after them was a few tenths of a millisecond either way, so the prompts' times do not
+move with it. The 0.1 s a chunk of one thread is the host's work beside the card, now half the
+bytes from PCIe and spread over threads (the threads' sum is higher: a machine at load averages
+30-45, the first writes to the caches' pages). It counts where the kernels are faster than the
+copy (a larger card, a model whose layers all fit).
+
+End to end, RTX 5080, Threadripper 9970X, load averages 12-45 (other agents' builds, and their
+processes holding up to 2.5 GB of the card at times), `OXINFER_GPU_PLAN_DEBUG=1 parity_bench MODEL
+pp=512,2048 tg=64 reps=2 draft=none lookup=0 mtp=0 mmap=1`, the build before these changes'
+staging (`OXINFER_CUDA_KV_STAGERS=1 OXINFER_CUDA_KV_DOWN_HALF=0`) and the new one alternated,
+three rounds, medians of each round, tok/s:
+
+| | split | pp512 | pp2048 | tg64 |
+|---|---|---|---|---|
+| Gemma 4 31B, before | 21..60, 23..60, 21..60 | 57.5, 56.2, 57.2 | 103.6\*, 65.2\*, 133.1 | 9.8, 9.6, 10.0 |
+| Gemma 4 31B, now | 21..60 | 70.9, 58.6, 86.7 | 226.9, 175.2, 145.1 | 9.1, 9.4, 10.3 |
+| Qwen3-30B-A3B, before | 13..48, 14..48, 14..48 | 1003, 1202, 1000 | 999, 1421, 1134 | 75.7, 84.7, 77.7 |
+| Qwen3-30B-A3B, now | 13..48, 13..48, 14..48 | 1056, 671, 1146 | 1227, 1340, 1135 | 86.5, 88.2, 83.1 |
+
+(\* a KV copy found no room in a chunk: its device layers ran on the host. The before runs take
+the split the measured room gives too, the fixed margin's differs by a layer at most here. The
+prompts are mostly the host's layers, whose times follow the machine's load: the rounds differ
+by more than the builds.)
+
 ## Decode attention at long contexts on CUDA (December 22)
 
 The one-token attention kernel (`dattn_body` in `cuda_decode.cu`: `dattn*_D_G`, and with it the
