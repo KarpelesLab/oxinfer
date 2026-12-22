@@ -2155,6 +2155,8 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("arktts-lm", "config.json", "/semantic_begin_id", json!(1u64 << 20)),
         ("arktts-lm", "config.json", "/semantic_end_id", json!(3)),
         ("arktts-lm", "config.json", "/eos_token_id", json!(1u64 << 20)),
+        ("arktts-lm", "config.json", "/codec_sample_rate", json!(0)),
+        ("arktts-lm", "config.json", "/codec_sample_rate", json!(1u64 << 31)),
         ("haru-codec", "config.json", "/codec/latent_dim", json!(0)),
         ("omnigen2-transformer", "config.json", "/multiple_of", json!(0)),
         (

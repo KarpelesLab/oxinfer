@@ -211,6 +211,21 @@ impl Lm {
                 c.vocab_size
             );
         }
+        // The codec's settings: the rate reference clips are resampled to (the release: 44.1
+        // kHz, frames of 2048), and a file beside the config.
+        let name = std::path::Path::new(&c.codec_filename);
+        if !(1000..=192_000).contains(&c.codec_sample_rate)
+            || c.codec_frame_size == 0
+            || name.components().count() != 1
+            || !matches!(name.components().next(), Some(std::path::Component::Normal(_)))
+        {
+            bail!(
+                "arktts: a codec {:?} at {} Hz in frames of {}",
+                c.codec_filename,
+                c.codec_sample_rate,
+                c.codec_frame_size
+            );
+        }
         // (The rotary table holds every position.)
         if c.max_seq_len > 1 << 18 {
             bail!("arktts: max_seq_len {} is past 262144", c.max_seq_len);

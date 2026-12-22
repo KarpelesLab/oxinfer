@@ -20,7 +20,8 @@ pub fn write(dir: &Path) -> Result<()> {
         "attention_qkv_bias": true, "codebook_size": cs, "num_codebooks": nc, "semantic_begin_id": 40,
         "semantic_end_id": 40 + cs - 1, "n_fast_layer": 1, "fast_dim": d, "fast_n_head": nh,
         "fast_n_local_heads": nkv, "fast_head_dim": hd, "fast_intermediate_size": inter,
-        "fast_attention_qkv_bias": false, "eos_token_id": 2,
+        "fast_attention_qkv_bias": false, "eos_token_id": 2, "codec_filename": "codec.pth",
+        "codec_sample_rate": 44100, "codec_frame_size": 2048,
     });
     let mut t = Tensors::new(0xa7);
     let w = |t: &mut Tensors, n: &str, o: usize, i: usize| t.add(n, &[o, i], 2.0 / (i as f32).sqrt(), 0.0);
@@ -71,4 +72,24 @@ pub fn run(dir: &Path) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A codec named by a path that leaves the model's folder is refused (the sweeps cannot set
+    /// strings).
+    #[test]
+    fn codec_paths_outside_the_folder_are_errors() {
+        let dir = crate::testdir::path("arktts-codec-name");
+        write(&dir).unwrap();
+        let base: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        for name in ["../codec.pth", "/etc/passwd", "voices/../../codec.pth", ""] {
+            let mut cfg = base.clone();
+            cfg["codec_filename"] = json!(name);
+            std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+            assert!(run(&dir).is_err(), "{name:?}");
+        }
+    }
 }
