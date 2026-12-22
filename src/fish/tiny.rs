@@ -1,6 +1,7 @@
 //! A tiny random Fish Audio tower (uniform noise from a fixed-seed generator: deterministic,
 //! meaningless) for the tests of the tower and the loaders without a released one
-//! ([`write_tower`], [`run_tower`]).
+//! ([`write_tower`], [`run_tower`]), and a codec decoder at the codec's fixed width
+//! ([`write_codec`], [`run_codec`]).
 
 use super::tower::{Tower, TowerConfig};
 use crate::model::Quant;
@@ -88,4 +89,97 @@ pub fn run_tower(dir: &Path) -> Result<()> {
         tower.step(&mut st, &hidden[3 * c.dim..], None, Some(0), &mut |_, _| 0);
     });
     Ok(())
+}
+
+/// Writes a tiny codec decoder into the file `path` (safetensors in `codec.pth`'s naming): its
+/// fixed parts at their fixed sizes (the 1024-wide latent and the transposed convolutions and
+/// ConvNeXt blocks at that width, 64-wide heads, rates 8, 8, 4, 2 and 2, 2, dilations 1, 3, 9,
+/// 7-tap kernels) and the rest small: a semantic codebook of 32 entries and two residual ones
+/// of 16, entries of 8, one post-module layer with a feed-forward of 64, ConvNeXt MLPs of 64,
+/// a DAC decoder from 32 channels. About 18 MB in bf16. The decoder only: [`run_codec`]
+/// decodes.
+pub fn write_codec(path: &Path) -> Result<()> {
+    let (l, ffn, mlp) = (1024usize, 64usize, 64usize);
+    let mut t = crate::flux::tiny::Tensors::new(0xf15);
+    let w = |t: &mut crate::flux::tiny::Tensors, n: &str, shape: &[usize], bias: usize| {
+        let fan: usize = shape[1..].iter().product();
+        t.add(&format!("{n}.weight"), shape, 2.0 / (fan as f32).sqrt(), 0.0);
+        t.add(&format!("{n}.bias"), &[bias], 0.1, 0.0);
+    };
+    let cb = |t: &mut crate::flux::tiny::Tensors, p: &str, n: usize| {
+        t.add(&format!("{p}.codebook.weight"), &[n, 8], 1.0, 0.0);
+        w(t, &format!("{p}.out_proj"), &[l, 8, 1], l);
+        w(t, &format!("{p}.in_proj"), &[8, l, 1], 8);
+    };
+    cb(&mut t, "quantizer.semantic_quantizer.quantizers.0", 32);
+    for i in 0..2 {
+        cb(&mut t, &format!("quantizer.quantizer.quantizers.{i}"), 16);
+    }
+    let pm = "quantizer.post_module";
+    t.add(&format!("{pm}.norm.weight"), &[l], 0.2, 1.0);
+    let lp = format!("{pm}.layers.0");
+    let m = |t: &mut crate::flux::tiny::Tensors, n: &str, o: usize, i: usize| t.add(n, &[o, i], 2.0 / (i as f32).sqrt(), 0.0);
+    for n in ["attention_norm.weight", "ffn_norm.weight"] {
+        t.add(&format!("{lp}.{n}"), &[l], 0.2, 1.0);
+    }
+    for n in ["attention_layer_scale.gamma", "ffn_layer_scale.gamma"] {
+        t.add(&format!("{lp}.{n}"), &[l], 0.2, 0.3);
+    }
+    m(&mut t, &format!("{lp}.attention.wqkv.weight"), 3 * l, l);
+    m(&mut t, &format!("{lp}.attention.wo.weight"), l, l);
+    m(&mut t, &format!("{lp}.feed_forward.w1.weight"), ffn, l);
+    m(&mut t, &format!("{lp}.feed_forward.w3.weight"), ffn, l);
+    m(&mut t, &format!("{lp}.feed_forward.w2.weight"), l, ffn);
+    for i in 0..2 {
+        let p = format!("quantizer.upsample.{i}");
+        w(&mut t, &format!("{p}.0.conv"), &[l, l, 2], l);
+        let c = format!("{p}.1");
+        w(&mut t, &format!("{c}.dwconv.conv"), &[l, 1, 7], l);
+        t.add(&format!("{c}.norm.weight"), &[l], 0.2, 1.0);
+        t.add(&format!("{c}.norm.bias"), &[l], 0.1, 0.0);
+        w(&mut t, &format!("{c}.pwconv1"), &[mlp, l], mlp);
+        w(&mut t, &format!("{c}.pwconv2"), &[l, mlp], l);
+        t.add(&format!("{c}.gamma"), &[l], 0.2, 0.3);
+    }
+    let mut c = 32usize;
+    w(&mut t, "decoder.model.0.conv", &[c, l, 7], c);
+    for (i, s) in [8usize, 8, 4, 2].into_iter().enumerate() {
+        let p = format!("decoder.model.{}.block", i + 1);
+        t.add(&format!("{p}.0.alpha"), &[1, c, 1], 0.2, 1.0);
+        // (A transposed kernel: `[in, out, k]`, the bias per output.)
+        w(&mut t, &format!("{p}.1.conv"), &[c, c / 2, 2 * s], c / 2);
+        c /= 2;
+        for j in 0..3 {
+            let r = format!("{p}.{}.block", j + 2);
+            t.add(&format!("{r}.0.alpha"), &[1, c, 1], 0.2, 1.0);
+            w(&mut t, &format!("{r}.1.conv"), &[c, c, 7], c);
+            t.add(&format!("{r}.2.alpha"), &[1, c, 1], 0.2, 1.0);
+            w(&mut t, &format!("{r}.3.conv"), &[c, c, 1], c);
+        }
+    }
+    t.add("decoder.model.5.alpha", &[1, c, 1], 0.2, 1.0);
+    w(&mut t, "decoder.model.6.conv", &[1, c, 7], 1);
+    crate::bagel::tiny::write_bf16(path, &t.list)
+}
+
+/// Loads [`write_codec`]'s file `path` on the CPU and decodes three frames.
+pub fn run_codec(path: &Path) -> Result<()> {
+    let c = super::codec::Codec::load(path)?;
+    let n = c.n_codebooks();
+    let codes: Vec<u32> = (0..3 * n).map(|i| (i * 7 % 16) as u32).collect();
+    crate::gpu::on_cpu(|| c.decode(&codes))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// The codec's decoder at its fixed width loads and decodes.
+    #[test]
+    fn tiny_codec_decodes() {
+        let dir = crate::testdir::path("fish-codec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("codec.safetensors");
+        super::write_codec(&p).unwrap();
+        super::run_codec(&p).unwrap();
+    }
 }

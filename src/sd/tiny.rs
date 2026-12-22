@@ -2,7 +2,9 @@
 //! generator: deterministic, meaningless) for the tests of the loaders without a released one:
 //! [`write_unet`] writes a `unet/` folder, [`run_unet`] loads it on the CPU and runs one pass;
 //! [`write_pipeline`] writes a whole pipeline around it (CLIP text encoder and tokenizer, VAE,
-//! scheduler), [`run_pipeline`] loads it and generates and edits a 64 x 64 image.
+//! scheduler), [`run_pipeline`] loads it and generates and edits a 64 x 64 image;
+//! [`write_xl_pipeline`] writes an SDXL one (a second text encoder, the added conditioning),
+//! which [`run_pipeline`] runs too.
 
 use super::ops::Tensors;
 use super::unet::Unet;
@@ -37,14 +39,14 @@ fn resnet(t: &mut Writer, p: &str, cin: usize, cout: usize, temb: usize) {
     }
 }
 
-fn transformer(t: &mut Writer, p: &str, c: usize) {
+fn transformer(t: &mut Writer, p: &str, c: usize, cross: usize) {
     norm(t, &format!("{p}.norm"), c);
     conv(t, &format!("{p}.proj_in"), c, c, 1);
     let b = format!("{p}.transformer_blocks.0");
     for n in ["norm1", "norm2", "norm3"] {
         norm(t, &format!("{b}.{n}"), c);
     }
-    for (a, kv) in [("attn1", c), ("attn2", CROSS)] {
+    for (a, kv) in [("attn1", c), ("attn2", cross)] {
         t.add(&format!("{b}.{a}.to_q.weight"), &[c, c], 0.3, 0.0);
         t.add(&format!("{b}.{a}.to_k.weight"), &[c, kv], 0.3, 0.0);
         t.add(&format!("{b}.{a}.to_v.weight"), &[c, kv], 0.3, 0.0);
@@ -59,11 +61,17 @@ fn transformer(t: &mut Writer, p: &str, c: usize) {
 /// 32 and 64 channels, one ResNet each, cross-attention (two heads) in the first block and the
 /// middle, 4 latent channels.
 pub fn write_unet(dir: &Path) -> Result<()> {
+    write_unet_with(dir, CROSS, None)
+}
+
+/// [`write_unet`] with a cross-attention width of `cross` and (`add`: the pooled embedding's
+/// width and a time id's) SDXL's added conditioning.
+fn write_unet_with(dir: &Path, cross: usize, add: Option<(usize, usize)>) -> Result<()> {
     let (c0, c1, temb) = (32, 64, 128);
-    let cfg = json!({
+    let mut cfg = json!({
         "_class_name": "UNet2DConditionModel", "sample_size": 8, "in_channels": 4, "out_channels": 4,
         "block_out_channels": [c0, c1], "layers_per_block": 1, "attention_head_dim": 2,
-        "cross_attention_dim": CROSS, "norm_eps": 1e-5, "flip_sin_to_cos": true, "freq_shift": 0,
+        "cross_attention_dim": cross, "norm_eps": 1e-5, "flip_sin_to_cos": true, "freq_shift": 0,
         "down_block_types": ["CrossAttnDownBlock2D", "DownBlock2D"],
         "up_block_types": ["UpBlock2D", "CrossAttnUpBlock2D"],
     });
@@ -71,6 +79,14 @@ pub fn write_unet(dir: &Path) -> Result<()> {
     conv(&mut t, "conv_in", c0, 4, 3);
     t.linear("time_embedding.linear_1", temb, c0);
     t.linear("time_embedding.linear_2", temb, temb);
+    if let Some((pooled, time_dim)) = add {
+        cfg["addition_embed_type"] = json!("text_time");
+        cfg["addition_time_embed_dim"] = json!(time_dim);
+        cfg["projection_class_embeddings_input_dim"] = json!(pooled + 6 * time_dim);
+        t.linear("add_embedding.linear_1", temb, pooled + 6 * time_dim);
+        t.linear("add_embedding.linear_2", temb, temb);
+    }
+    let transformer = |t: &mut Writer, p: &str, c: usize| transformer(t, p, c, cross);
     resnet(&mut t, "down_blocks.0.resnets.0", c0, c0, temb);
     transformer(&mut t, "down_blocks.0.attentions.0", c0);
     conv(&mut t, "down_blocks.0.downsamplers.0.conv", c0, c0, 3);
@@ -122,10 +138,16 @@ fn clip_vocab() -> Vec<String> {
 /// Writes a tiny CLIP text encoder (`config.json`, `model.safetensors`, width [`CROSS`], two
 /// heads, one layer, 8 positions) into `dir` and its tokenizer into `tok`.
 pub fn write_clip(dir: &Path, tok: &Path) -> Result<()> {
-    let (h, ff, pos) = (CROSS, 48, 8);
+    write_clip_with(dir, tok, CROSS, None)
+}
+
+/// [`write_clip`] of width `h` and (`proj`) a `text_projection` to that many values, as SDXL's
+/// second encoder (`CLIPTextModelWithProjection`).
+fn write_clip_with(dir: &Path, tok: &Path, h: usize, proj: Option<usize>) -> Result<()> {
+    let (ff, pos) = (48, 8);
     let vocab = clip_vocab();
     let cfg = json!({
-        "architectures": ["CLIPTextModel"], "hidden_size": h, "intermediate_size": ff,
+        "architectures": [if proj.is_some() { "CLIPTextModelWithProjection" } else { "CLIPTextModel" }], "hidden_size": h, "intermediate_size": ff,
         "num_attention_heads": 2, "num_hidden_layers": 1, "max_position_embeddings": pos,
         "vocab_size": vocab.len(), "hidden_act": "quick_gelu", "layer_norm_eps": 1e-5,
     });
@@ -142,6 +164,9 @@ pub fn write_clip(dir: &Path, tok: &Path) -> Result<()> {
     t.linear(&format!("{l}.mlp.fc1"), ff, h);
     t.linear(&format!("{l}.mlp.fc2"), h, ff);
     norm(&mut t, &format!("{p}.final_layer_norm"), h);
+    if let Some(n) = proj {
+        t.add("text_projection.weight", &[n, h], 0.3, 0.0);
+    }
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
     t.write(&dir.join("model.safetensors"))?;
@@ -231,6 +256,25 @@ pub fn write_pipeline(dir: &Path) -> Result<()> {
     )?)
 }
 
+/// Writes a whole tiny SDXL pipeline folder: [`write_pipeline`]'s with a second text encoder
+/// (width 16, a 12-wide projection: the pooled embedding) and its tokenizer, and a UNet whose
+/// cross-attention takes both encoders' states (24 + 16) and whose added conditioning takes
+/// the pooled embedding and six size ids of 8.
+pub fn write_xl_pipeline(dir: &Path) -> Result<()> {
+    let (h2, pooled, time_dim) = (16, 12, 8);
+    write_pipeline(dir)?;
+    let index = json!({
+        "_class_name": "StableDiffusionXLPipeline", "_diffusers_version": "0.30.0",
+        "text_encoder": ["transformers", "CLIPTextModel"], "tokenizer": ["transformers", "CLIPTokenizer"],
+        "text_encoder_2": ["transformers", "CLIPTextModelWithProjection"], "tokenizer_2": ["transformers", "CLIPTokenizer"],
+        "unet": ["diffusers", "UNet2DConditionModel"], "vae": ["diffusers", "AutoencoderKL"],
+        "scheduler": ["diffusers", "EulerDiscreteScheduler"], "force_zeros_for_empty_prompt": true,
+    });
+    std::fs::write(dir.join("model_index.json"), serde_json::to_vec(&index)?)?;
+    write_clip_with(&dir.join("text_encoder_2"), &dir.join("tokenizer_2"), h2, Some(pooled))?;
+    write_unet_with(&dir.join("unet"), CROSS + h2, Some((pooled, time_dim)))
+}
+
 /// Loads the pipeline folder `dir` on the CPU, generates a 64 x 64 image in two steps (with
 /// guidance) and edits it (image-to-image, the VAE's encoder).
 pub fn run_pipeline(dir: &Path) -> Result<()> {
@@ -248,4 +292,16 @@ pub fn run_pipeline(dir: &Path) -> Result<()> {
         p.img2img(&prm, &img, 0.5, &mut |_, _| {})?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The SDXL pipeline (both text encoders, the added conditioning) loads, generates and
+    /// edits.
+    #[test]
+    fn tiny_xl_pipeline_runs() {
+        let dir = crate::testdir::path("sdxl-pipeline");
+        super::write_xl_pipeline(&dir).unwrap();
+        super::run_pipeline(&dir).unwrap();
+    }
 }

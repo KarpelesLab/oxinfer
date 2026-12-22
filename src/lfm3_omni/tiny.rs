@@ -3,9 +3,9 @@
 //! [`run_config`] reads it as the model's loaders do (the model, the depth decoder, the audio
 //! encoder and the vision tower's settings, the codec's); [`write_parts`] adds random weights
 //! (uniform noise from a fixed-seed generator) for the audio encoder, the vision tower and the
-//! speech head, and [`run_parts`] loads them on the CPU and runs each once. (The codec's
-//! backbone has fixed released sizes, 512 wide: its config is read, its weights are not
-//! written.)
+//! speech head, and [`run_parts`] loads them on the CPU and runs each once; [`write_codec`]
+//! writes the codec's decoder at its backbone's fixed released sizes (512 wide), [`run_codec`]
+//! decodes with it.
 
 use super::OmniConfig;
 use super::audio::EncoderConfig;
@@ -117,6 +117,41 @@ fn stack(t: &mut Tensors, p: &str, conv: &[bool], h: usize, heads: usize, kv: us
     t.add(&format!("{p}embedding_norm.weight"), &[h], 0.2, 1.0);
 }
 
+/// Writes the codec's decoder weights into [`write_config`]'s folder `dir`
+/// (`audio_tokenizer/model.safetensors`, bf16) at the sizes its backbone has fixed in code
+/// (eight LFM3 layers of 512, attention in layers 2, 4 and 6 with 8 heads of 64 over 2,
+/// feed-forwards of 2304, 7-tap convolutions; about 75 MB) and the config's for the rest (4
+/// quantizers of FSQ levels 8, 7, 6, 6 into 256, a 1280-point inverse STFT).
+pub fn write_codec(dir: &Path) -> Result<()> {
+    let (d, qd, eff, bins) = (512usize, 256usize, 16usize, 641usize);
+    let mut t = Tensors::new(0x14);
+    let conv: Vec<bool> = (0..8).map(|i| !matches!(i, 2 | 4 | 6)).collect();
+    stack(&mut t, "decoder.lfm.", &conv, d, 8, 2, 64, 2304, 7, true);
+    for l in 0..8 {
+        for n in ["post_operator_norm", "post_ffn_norm"] {
+            t.add(&format!("decoder.lfm.layers.{l}.{n}.weight"), &[d], 0.2, 1.0);
+        }
+    }
+    t.linear("quantizer.project_out", qd, eff);
+    t.linear("from_quantizer", d, qd);
+    t.linear("decoder.lin", 2 * bins, d);
+    let window: Vec<f32> = (0..1280)
+        .map(|i| (std::f32::consts::PI * i as f32 / 1280.0).sin().powi(2))
+        .collect();
+    t.list.push(("decoder.istft.window".into(), vec![1280], window));
+    crate::bagel::tiny::write_bf16(&dir.join(super::CODEC_DIR).join("model.safetensors"), &t.list)
+}
+
+/// Loads [`write_codec`]'s decoder on the CPU and decodes two frames of codes.
+pub fn run_codec(dir: &Path) -> Result<()> {
+    let cdir = dir.join(super::CODEC_DIR);
+    let files = ModelFiles::open(&cdir, true)?;
+    let c = super::codec::CodecDecoder::load(super::codec::CodecConfig::load(&cdir)?, &files)?;
+    let codes: Vec<u32> = (0..8).map(|i| (i * 211 % 2016) as u32).collect();
+    crate::gpu::on_cpu(|| c.decode(&codes, 2))?;
+    Ok(())
+}
+
 /// Writes [`write_config`]'s folder `dir` with `model.safetensors` (bf16): the audio encoder and
 /// its projector, the vision tower and its projector, and the speech head (the depth decoder
 /// and the frames' embeddings), at the config's sizes.
@@ -221,4 +256,16 @@ pub fn run_parts(dir: &Path) -> Result<()> {
         speech.frame_embedding(&codes);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The codec's decoder at its fixed sizes loads and decodes.
+    #[test]
+    fn tiny_codec_decodes() {
+        let dir = crate::testdir::path("lfm3-omni-codec");
+        super::write_config(&dir).unwrap();
+        super::write_codec(&dir).unwrap();
+        super::run_codec(&dir).unwrap();
+    }
 }

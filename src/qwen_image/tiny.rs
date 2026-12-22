@@ -206,6 +206,42 @@ pub fn write_pipeline(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes a whole tiny Qwen-Image-Edit-2509 pipeline folder (`QwenImageEditPlusPipeline`):
+/// [`write_pipeline`]'s with a vision-language text encoder (`qwen::tiny::write_dense_vl`: a
+/// Qwen2.5-VL tower) whose tokenizer has the vision markers.
+pub fn write_edit_pipeline(dir: &Path) -> Result<()> {
+    write_pipeline(dir)?;
+    let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model_index.json"))?)?;
+    index["_class_name"] = json!("QwenImageEditPlusPipeline");
+    std::fs::write(dir.join("model_index.json"), serde_json::to_vec(&index)?)?;
+    let te = dir.join("text_encoder");
+    std::fs::remove_dir_all(&te)?;
+    crate::qwen::tiny::write_dense_vl(&te)?;
+    std::fs::copy(te.join("tokenizer.json"), dir.join("tokenizer/tokenizer.json"))?;
+    Ok(())
+}
+
+/// Loads [`write_edit_pipeline`]'s folder on the CPU and edits a 40 x 28 picture (through the
+/// vision tower, and the VAE at the pipeline's fixed 1024 x 1024 area) in two guided steps.
+pub fn run_edit_pipeline(dir: &Path) -> Result<()> {
+    let o = super::Options {
+        device: crate::platform::DevicePref::Cpu,
+        ..Default::default()
+    };
+    crate::gpu::on_cpu(|| {
+        let mut p = super::Pipeline::load(&dir.to_string_lossy(), o)?;
+        let pic = |w: usize, h: usize| crate::video::RgbImage {
+            width: w,
+            height: h,
+            data: (0..w * h * 3).map(|i| (i * 37 % 251) as u8).collect(),
+        };
+        let mut prm = super::Params::new("redder");
+        (prm.steps, prm.width, prm.height) = (2, Some(32), Some(32));
+        p.edit(&[pic(40, 28)], &prm, &mut |_, _| {})?;
+        Ok(())
+    })
+}
+
 /// Loads the pipeline folder `dir` on the CPU, generates a 32 x 48 image in two guided steps and
 /// edits it (image to image, the VAE's encoder).
 pub fn run_pipeline(dir: &Path) -> Result<()> {
@@ -233,6 +269,14 @@ pub fn run_pipeline(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The edit pipeline (the text encoder's vision tower) loads and edits.
+    #[test]
+    fn tiny_edit_pipeline_runs() {
+        let dir = crate::testdir::path("qwen-image-edit-pipeline");
+        write_edit_pipeline(&dir).unwrap();
+        run_edit_pipeline(&dir).unwrap();
+    }
 
     /// A VAE config with no levels (and a base width its middle blocks' weights fit) is an
     /// error, not an index past the empty `dim_mult`.

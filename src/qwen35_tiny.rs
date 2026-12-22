@@ -319,6 +319,78 @@ pub fn write_dense(dir: &Path, llama: bool) -> Result<()> {
     write_dense_sized(dir, llama, 64, 16, 128)
 }
 
+/// The vision markers of [`write_dense_vl`]'s tokenizer, after [`SPECIAL`].
+pub const VL_SPECIAL: [&str; 4] = ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"];
+
+/// [`write_dense`] (Qwen3, not Llama) as a vision-language model, as Qwen-Image-Edit's text
+/// encoder is one: the tokenizer and vocabulary with [`VL_SPECIAL`] after [`SPECIAL`], and a
+/// Qwen2.5-VL vision tower (`visual.*`: 2 blocks of 32, 2 heads, window attention in the first,
+/// 14-pixel patches merged 2 x 2 into the model's 64).
+pub fn write_dense_vl(dir: &Path) -> Result<()> {
+    write_dense_sized(dir, false, 64, 16, 128)?;
+    let mut special: Vec<&str> = SPECIAL.to_vec();
+    special.extend(VL_SPECIAL);
+    let vocab = SPECIAL_BASE as usize + special.len();
+    let tok = crate::inkling::tiny::byte_tokenizer(&special, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    let (vh, vinter, depth, heads, patch, merge, tp, out) = (32usize, 48usize, 2usize, 2usize, 14usize, 2usize, 2usize, 64usize);
+    let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    cfg["vocab_size"] = json!(vocab);
+    let id = |t: &str| SPECIAL_BASE as usize + special.iter().position(|s| *s == t).unwrap();
+    cfg["vision_start_token_id"] = json!(id("<|vision_start|>"));
+    cfg["vision_end_token_id"] = json!(id("<|vision_end|>"));
+    cfg["image_token_id"] = json!(id("<|image_pad|>"));
+    cfg["video_token_id"] = json!(id("<|video_pad|>"));
+    cfg["vision_config"] = json!({
+        "depth": depth, "hidden_size": vh, "hidden_act": "silu", "intermediate_size": vinter, "num_heads": heads,
+        "in_channels": 3, "patch_size": patch, "spatial_merge_size": merge, "temporal_patch_size": tp,
+        "out_hidden_size": out, "window_size": 112, "fullatt_block_indexes": [1], "tokens_per_second": 2,
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
+    // The language model's tensors again, with the larger vocabulary, and the tower's.
+    let st = crate::safetensors::ModelFiles::open(dir, true)?;
+    let mut names: Vec<String> = st.names().cloned().collect();
+    names.sort();
+    let mut t = Tensors::new(12);
+    for n in &names {
+        let info = st.info(n).context("tensor")?;
+        let (mut shape, mut v) = (info.shape.clone(), st.f32(n)?);
+        if n == "model.embed_tokens.weight" {
+            let h = shape[1];
+            v.extend((0..(vocab - shape[0]) * h).map(|i| ((i * 7919) % 97) as f32 / 97.0 - 0.5));
+            shape[0] = vocab;
+        }
+        t.list.push((n.clone(), shape, v));
+    }
+    drop(st);
+    let s = |n: usize| 2.0 / (n as f32).sqrt();
+    let lin = |t: &mut Tensors, n: &str, o: usize, i: usize| {
+        t.add(format!("visual.{n}.weight"), &[o, i], s(i), 0.0);
+        t.add(format!("visual.{n}.bias"), &[o], 0.1, 0.0);
+    };
+    t.add(
+        "visual.patch_embed.proj.weight".into(),
+        &[vh, 3, tp, patch, patch],
+        s(3 * tp * patch * patch),
+        0.0,
+    );
+    for l in 0..depth {
+        let b = format!("blocks.{l}");
+        t.add(format!("visual.{b}.norm1.weight"), &[vh], 0.4, 1.0);
+        t.add(format!("visual.{b}.norm2.weight"), &[vh], 0.4, 1.0);
+        lin(&mut t, &format!("{b}.attn.qkv"), 3 * vh, vh);
+        lin(&mut t, &format!("{b}.attn.proj"), vh, vh);
+        lin(&mut t, &format!("{b}.mlp.gate_proj"), vinter, vh);
+        lin(&mut t, &format!("{b}.mlp.up_proj"), vinter, vh);
+        lin(&mut t, &format!("{b}.mlp.down_proj"), vh, vinter);
+    }
+    let mh = vh * merge * merge;
+    t.add("visual.merger.ln_q.weight".into(), &[vh], 0.4, 1.0);
+    lin(&mut t, "merger.mlp.0", mh, mh);
+    lin(&mut t, "merger.mlp.2", out, mh);
+    t.write(dir)
+}
+
 /// [`write_dense`] at sizes a GPU backend has decode kernels for: width 256, heads of 64,
 /// MLPs of 512.
 pub fn write_dense_device(dir: &Path, llama: bool) -> Result<()> {
