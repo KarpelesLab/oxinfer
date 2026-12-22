@@ -5,12 +5,16 @@
 //! The targeted tests craft one bad input each. `fuzz_loaders` (ignored: run it with
 //! `--ignored`, `LOADER_FUZZ_SECS` seconds, 60 by default) mutates the tiny fixtures of the
 //! families' tests with a fixed seed and runs every parser on each mutant, under
-//! `catch_unwind`, with the allocations of the thread counted (this binary's allocator).
+//! `catch_unwind`, with the allocations of the thread counted (this binary's allocator). A
+//! mutant is too slow against its seed's own run, measured at the time (`too_slow`), so that
+//! the slow families are fuzzed and a loaded machine does not make a finding.
 //!
 //! The ignored `sweep_*` tests load and run each family's tiny folder once per mutation of one
 //! kind: config numbers (`sweep_model_configs`, `sweep_media_configs`), GGUF metadata
 //! (`sweep_gguf_metadata`), Demucs's constructor arguments (`sweep_demucs_kwargs`), tokenizer
-//! and vocabulary files (`sweep_tokenizer_files`) and tensor shapes (`sweep_tensor_shapes`).
+//! and vocabulary files (`sweep_tokenizer_files`) and tensor shapes (`sweep_tensor_shapes`:
+//! every tensor, every way but in a big file, where `SHAPE_TENSORS` of them are and the others
+//! get one way each, turned by `SHAPE_ROTATION`).
 //! `SWEEP_ONLY=<family,...>`, `SWEEP_FROM=<family>`, `SWEEP_CASE=<substring>` (the last two
 //! where supported) and `SWEEP_VERBOSE=1` narrow and trace them.
 
@@ -1490,6 +1494,11 @@ fn sweep_model_configs() {
 /// counted: Ok(true) it loaded and ran, Ok(false) it was refused (an error), Err a panic, an
 /// allocation past 512 MB or a run past 20 s.
 fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> Result<bool, String> {
+    guarded_within(Duration::from_secs(20), f)
+}
+
+/// [`guarded`] with a run past `limit` an Err.
+fn guarded_within(limit: Duration, f: impl FnOnce() -> anyhow::Result<()>) -> Result<bool, String> {
     let start = Instant::now();
     let (r, peak) = measured(|| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f().is_ok())).map_err(|p| {
@@ -1504,7 +1513,7 @@ fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> Result<bool, String> {
         None => Err("panicked".into()),
         Some(Err(msg)) => Err(format!("panicked: {msg}")),
         Some(Ok(_)) if peak > 512 << 20 => Err(format!("allocated {peak} bytes")),
-        Some(Ok(_)) if took > Duration::from_secs(20) => Err(format!("took {took:?}")),
+        Some(Ok(_)) if took > limit => Err(format!("took {took:?}")),
         Some(Ok(ok)) => Ok(ok),
     }
 }
@@ -4783,10 +4792,7 @@ fn seeds() -> Vec<Seed> {
                 .unwrap();
             add(Kind::Model(i), format!("model/{name}"), std::fs::read(file).unwrap());
         }
-        // (The families whose folders are small: the video ones take seconds a run, as do
-        // Qwen-Image-Edit's VAE at its fixed 1024 x 1024 area and LFM3-Omni's 75 MB codec.)
-        let skip = ["ltx", "h3-video", "longcat-avatar", "qwen-image-edit", "lfm3-omni-codec"];
-        let media: Vec<_> = media_dirs().into_iter().filter(|m| !skip.contains(&m.0)).collect();
+        let media: Vec<_> = media_dirs().into_iter().filter(|m| !FUZZ_SKIP.contains(&m.0)).collect();
         MEDIA.with_borrow_mut(|m| {
             *m = media
                 .into_iter()
@@ -4810,6 +4816,35 @@ fn seeds() -> Vec<Seed> {
         }
     }
     out
+}
+
+/// The media folders the fuzzer leaves out: the video families, whose runs take seconds even
+/// unmutated. (Others whose runs are slow, Qwen-Image-Edit's VAE at its fixed 1024 x 1024 area
+/// and LFM3-Omni's 75 MB codec, are fuzzed: a run is too slow against the seed's own,
+/// [`too_slow`].)
+const FUZZ_SKIP: [&str; 3] = ["ltx", "h3-video", "longcat-avatar"];
+
+/// Whether a fuzz run that took `took` did too much work, `unit` being what a run of its seed
+/// unmutated takes now (measured again when needed, under the machine's load of the moment): 10
+/// s at least, and four times the seed's own run. (The fuzzer runs a slow input twice.)
+fn too_slow(took: Duration, unit: impl FnOnce() -> Duration) -> bool {
+    took > Duration::from_secs(10) && took > 4 * unit()
+}
+
+/// A seed's runs as the fuzzer bounds them: Qwen-Image-Edit and the LFM3-Omni codec, whose
+/// unmutated runs alone take seconds in a debug build and many more on a loaded machine, are
+/// fuzzed, and a run is slow against its seed's own run, not against a fixed time.
+#[test]
+fn fuzz_runs_are_bounded_by_their_seeds_work() {
+    for name in ["qwen-image-edit", "lfm3-omni-codec"] {
+        assert!(!FUZZ_SKIP.contains(&name), "{name} is not fuzzed");
+    }
+    let s = Duration::from_secs;
+    assert!(!too_slow(s(9), || s(1)));
+    assert!(too_slow(s(11), || s(1)));
+    // (A seed that takes 8 s alone, on a machine that makes it 25 s: not the input's doing.)
+    assert!(!too_slow(s(25), || s(8)));
+    assert!(too_slow(s(40), || s(8)));
 }
 
 /// Runs every parser of `kind` on `b` (written under `dir` when the parser takes a path).
@@ -4897,7 +4932,8 @@ fn exercise(kind: Kind, b: &[u8], dir: &Path) {
                 let (_, dir, run, files) = &m[i];
                 let keep = std::fs::read(&files[j]).unwrap();
                 std::fs::write(&files[j], b).unwrap();
-                let r = guarded(|| run(dir));
+                // (The fuzz loop bounds the time, against the seed's own run.)
+                let r = guarded_within(Duration::MAX, || run(dir));
                 std::fs::write(&files[j], keep).unwrap();
                 r
             });
@@ -4943,8 +4979,9 @@ fn fuzz_loaders() {
     let found = scratch("loader-fuzz-found");
     let mut r = Rng(seed);
     let deadline = Instant::now() + Duration::from_secs(secs);
-    // A watchdog for inputs that hang: it keeps the input and ends the process.
-    type Current = Option<(Instant, String, Vec<u8>)>;
+    // A watchdog for inputs that hang (past 60 s, and 15 times their seed's own run when it was
+    // measured): it keeps the input and ends the process.
+    type Current = Option<(Instant, String, Vec<u8>, Duration)>;
     static CURRENT: std::sync::Mutex<Current> = std::sync::Mutex::new(None);
     {
         let keep = std::env::temp_dir().join("loader-fuzz-found");
@@ -4953,7 +4990,7 @@ fn fuzz_loaders() {
                 std::thread::sleep(Duration::from_secs(1));
                 let c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(c) = c.as_ref()
-                    && c.0.elapsed() > Duration::from_secs(60)
+                    && c.0.elapsed() > c.3
                 {
                     std::fs::create_dir_all(&keep).ok();
                     let f = keep.join(format!("hang-{}.bin", c.1));
@@ -4965,6 +5002,8 @@ fn fuzz_loaders() {
         });
     }
     let (mut runs, mut failures) = (0usize, Vec::new());
+    // The seeds' own runs, as last measured ([`too_slow`]).
+    let mut units: std::collections::HashMap<String, Duration> = Default::default();
     // Panics are expected to be caught and reported: keep the output to the summary.
     static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     std::panic::set_hook(Box::new(|info| {
@@ -5019,11 +5058,29 @@ fn fuzz_loaders() {
             }
         };
         runs += 1;
+        let hang = units
+            .get(&s.name)
+            .map_or(Duration::from_secs(60), |u: &Duration| (15 * *u).max(Duration::from_secs(60)));
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((Instant::now(), format!("{}-{runs}", s.name.replace('/', "_")), b.clone()));
+            Some((Instant::now(), format!("{}-{runs}", s.name.replace('/', "_")), b.clone(), hang));
         let start = Instant::now();
         let (ok, peak) = measured(|| exercise(s.kind, &b, &work));
         let took = start.elapsed();
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // A run of `bytes`, timed.
+        let timed = |bytes: &[u8]| {
+            let t = Instant::now();
+            let _ = measured(|| exercise(s.kind, bytes, &work));
+            t.elapsed()
+        };
+        // A run too slow against its seed's (run now, under the machine's load of the moment) is
+        // run again: slow again against the seed's run of that moment, the input did it, not a
+        // stall of a loaded machine.
+        let mut seed = None;
+        let slow = |took: Duration, seed: &mut Option<Duration>| {
+            let mut unit = || *seed.insert(timed(&s.bytes));
+            too_slow(took, &mut unit) && too_slow(timed(&b), &mut unit)
+        };
         let why = match ok {
             None => Some(format!("panic at {}", LAST.lock().unwrap_or_else(|e| e.into_inner()))),
             // (A model's own weights count, not only the config's bytes.)
@@ -5039,9 +5096,12 @@ fn fuzz_loaders() {
             {
                 Some(format!("allocated {peak} bytes"))
             }
-            Some(()) if took > Duration::from_secs(10) => Some(format!("took {took:?}")),
+            Some(()) if slow(took, &mut seed) => Some(format!("took {took:?} (and again), its seed {seed:?}")),
             _ => None,
         };
+        if let Some(u) = seed {
+            units.insert(s.name.clone(), u);
+        }
         if let Some(why) = why {
             let f = found.join(format!("{runs}-{:?}.bin", s.kind));
             std::fs::write(&f, &b).unwrap();
