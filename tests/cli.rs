@@ -69,6 +69,55 @@ fn download_only_resolves_deferred_files() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A raw prompt of the plain runner (`--prompt-cache none`) starts with the token the
+/// engine's completions write first (`--prompt-cache` on): Gemma 3's `<bos>` and Muse
+/// Glimmer's `<|begin_of_text|>`, which the plain runner left out until December 2026.
+#[test]
+fn raw_prompts_start_as_the_engine_does() {
+    let dir = temp("raw-start");
+    oxinfer::gemma3_tiny::write_mm(
+        &dir.join("gemma3"),
+        &oxinfer::gemma3_tiny::config_mm(serde_json::json!({})),
+        oxinfer::gemma3_tiny::Layout::Hf,
+    )
+    .unwrap();
+    oxinfer::glimmer::tiny::write_engine_model(&dir.join("glimmer")).unwrap();
+    for (model, bos) in [("gemma3", "<bos>"), ("glimmer", "<|begin_of_text|>")] {
+        let ask = |cache: &str| {
+            let args = [
+                "--model",
+                model,
+                "--device",
+                "cpu",
+                "--threads",
+                "2",
+                "--show-tokens",
+                "--max-tokens",
+                "1",
+                "--raw",
+                "--prompt-cache",
+                cache,
+                "-p",
+                "abc",
+            ];
+            let log = run(&dir, &args, true);
+            let line = |what: &str| {
+                log.lines()
+                    .find(|l| l.starts_with(what))
+                    .unwrap_or_else(|| panic!("{what}: {log}"))
+                    .to_string()
+            };
+            (line("[prompt ids"), line("[output ids"))
+        };
+        let plain = ask("none");
+        assert_eq!(plain, ask("pc"), "{model}");
+        let tok = oxinfer::tokenizer::Tokenizer::from_file(dir.join(model).join("tokenizer.json")).unwrap();
+        let id = tok.token_to_id(bos).unwrap();
+        assert!(plain.0.contains(&format!("[{id}, ")), "{model}: {}", plain.0);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn persistence_preserves_inputs() {
     let dir = temp("session");

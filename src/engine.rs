@@ -5482,13 +5482,12 @@ impl Engine {
     }
 
     fn completion_text(&self, prompt: &str, fresh: bool) -> String {
-        if fresh && matches!(self.info.family, Family::Gemma4 | Family::Gemma3) {
+        if fresh && self.info.family == Family::Gemma4 {
             format!("<bos>{prompt}")
-        } else if fresh && self.info.family == Family::Glimmer {
-            format!("{}{prompt}", chat::GlimmerChat::BOS)
         } else if fresh {
             // (Nemotron-H: `<s>`, as its tokenizer encodes plain text; until December 2026 the
-            // text went without it.)
+            // text went without it. Gemma 3's `<bos>`, Muse Glimmer's `<|begin_of_text|>`: the
+            // command line's plain runner writes the same.)
             format!("{}{prompt}", self.fmt.raw_start(&self.tok))
         } else {
             prompt.to_string()
