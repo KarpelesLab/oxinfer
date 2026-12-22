@@ -885,7 +885,11 @@ one-token step, all bit for bit between rings and copies of every position. Meta
 caches only on GPUs with matrix units (their prefill plans attend over half rows on them);
 `OXINFER_GPU_KV_ANY=1` keeps them on others too, for such tests, the prompts then running without
 a prefill plan. On the M3 Ultra (no matrix units) the half rows' logits differ from the f32
-rows' (so the half kernels ran) and every check passes: nothing to fix.
+rows' (so the half kernels ran) and every check passes: nothing to fix. On the RTX 5080 (CUDA)
+every check passes too, Bf16 and Q8, each of the 100 batched steps of a case a step of three
+rows of one device plan (800 in the run). CUDA has no half copies (`gpu_kv` is Metal's; its
+copies are f32 rows): its `gpu_kv=f16` pass is the f32 one again, which the test now asserts (the
+same logits and the same 2,424,832 bytes of rings for a 381-position session).
 
 ## Comparison with llama.cpp
 
