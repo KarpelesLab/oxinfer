@@ -1029,6 +1029,14 @@ fn dec_cols() -> bool {
     std::env::var("OXINFER_DEC_COLS").map_or(true, |v| v != "0")
 }
 
+/// Multi-token decode plans: an attention's query, key and value matvecs (the Linears before a
+/// QkRope, which read the same input and would share a stage), when K-quants, take a barrier
+/// between them in steps of at least this many tokens (`OXINFER_DEC_KBAR=N`, 0: never).
+fn dec_kbar() -> usize {
+    // (Read as each plan is built.)
+    std::env::var("OXINFER_DEC_KBAR").ok().and_then(|v| v.parse().ok()).unwrap_or(6)
+}
+
 /// Whether prefill plans fuse Gemma 4's MoE layer tails (`MOp::PfMoeTail`; `OXINFER_PF_MOE_TAIL=0`:
 /// the combine, the two post norms and the residual step apart).
 fn pf_moe_tail() -> bool {
@@ -3006,7 +3014,7 @@ struct GdnRuleParams {
 /// The kind of an op for `OXINFER_DEC_ONLY` (timing experiments).
 fn dec_only_kind(op: &MOp) -> &'static str {
     match op {
-        MOp::Barrier => "barrier",
+        MOp::Barrier | MOp::BarrierFrom(_) => "barrier",
         MOp::Norm { .. } | MOp::HcPostNorm { .. } => "norm",
         MOp::Mv { .. } => "mv",
         MOp::Topk { .. } | MOp::Experts { .. } => "moe",
@@ -3338,6 +3346,9 @@ fn qsa_list(sel: &Option<(Id, usize, usize, usize, usize)>, pos: usize) -> Optio
 #[derive(Clone)]
 enum MOp {
     Barrier,
+    /// Multi-token decode plans: a barrier in steps of at least this many tokens only (see
+    /// [`dec_kbar`]).
+    BarrierFrom(usize),
     /// A hyper-connection write and the per-stream norms after it (`dec_hc_post_norm`): x, y, inj
     /// and out arena offsets, the norms' weights (each stream's row) in the constants, the
     /// write's `dec_ew` parameters, and (multi-token plans) the x, y, inj, out token strides in
@@ -4821,6 +4832,10 @@ impl MetalBackend {
         };
         // The routing a marked Route left to its experts: (logits, experts, k).
         let mut moe_route: Option<(View, usize, usize)> = None;
+        // Multi-token decode plans (not fast verification's): conditional barriers between
+        // K-quant matvecs, and whether the last op emitted was one.
+        let kbar = if mt && !pf && !fast { dec_kbar() } else { 0 };
+        let mut last_kmv = false;
         for &i in &order {
             let op = &g.ops[i];
             op_mop[i] = ops.len();
@@ -7070,11 +7085,23 @@ impl MetalBackend {
             }
             // A barrier when this op touches what earlier ones of the stage wrote, or writes what
             // they read.
+            // A K-quant matvec of a multi-token decode plan among an attention's query, key and
+            // value projections (the Linears right before a QkRope; see `dec_kbar`).
+            let kmv = kbar > 0
+                && matches!(emit[..], [MOp::Mv { t: Some(_), .. }])
+                && matches!(*op, Op::Linear { ref w, .. } if matches!(
+                    MvFmt::of(w),
+                    Some(MvFmt::Gguf(GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K))
+                ))
+                && matches!(g.ops[i..].iter().find(|o| !matches!(o, Op::Linear { .. })), Some(Op::QkRope { .. }));
             if overlaps(&r, &wr) || overlaps(&w, &wr) || overlaps(&w, &rd) {
                 ops.push(MOp::Barrier);
                 rd.clear();
                 wr.clear();
+            } else if kmv && last_kmv {
+                ops.push(MOp::BarrierFrom(kbar));
             }
+            last_kmv = kmv;
             if let Some((b, o, n)) = xh_of
                 && overlaps(&w, &[rng(View { buf: b, off: o }, n)])
             {
@@ -8117,6 +8144,11 @@ impl MetalPlan<'_> {
     fn encode_multi(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvb: &[KvB], stb: &[(Id, usize)], pos: usize, t: usize) {
         match op {
             MOp::Barrier => e.barrier(),
+            MOp::BarrierFrom(n) => {
+                if t >= *n {
+                    e.barrier()
+                }
+            }
             MOp::HcPostNorm { .. } => Self::encode_hc_post(e, op, arena, consts, t),
             MOp::Mamba2 {
                 xbc,
@@ -10236,6 +10268,8 @@ impl MetalPlan<'_> {
         let (arena, consts) = (self.arena, self.consts);
         match op {
             MOp::Barrier => e.barrier(),
+            // (Multi-token plans only.)
+            MOp::BarrierFrom(_) => {}
             MOp::HcPostNorm { .. } => Self::encode_hc_post(e, op, arena, consts, 1),
             MOp::XHalf { .. }
             | MOp::Gemm { .. }

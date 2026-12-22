@@ -3651,6 +3651,39 @@ What is left:
   stage a matvec input, or from the norms that write those inputs (not the down projections',
   whose input the pair kernel writes a row per threadgroup).
 
+#### Metal round 9: a barrier between Qwen3-8B's query, key and value rows (December 22)
+
+The first item left above. Multi-token decode plans now encode a conditional barrier
+(`MOp::BarrierFrom`) between an attention's query, key and value matvecs (the Linears before a
+QkRope) when they are K-quants: steps of 6 rows or more take it, smaller ones run the three in one
+stage as before (`OXINFER_DEC_KBAR=N` moves the threshold, 0 drops the barrier). A barrier orders
+the dispatches only: the same results (`ROWS_CHECK=1 rows_bench Qwen3-8B-Q4_K_M.gguf 14
+6,7,8`: 0 of 336 tokens differ from one-token steps, largest logit difference 0; `gpu_chain`,
+`gpu_draft_plain_bits`, `gpu_gemma_ring`, `metal_families`, `metal_moe_stages` and
+`qwen4_metal_rows` pass).
+
+Same Mac (a live cluster member, idle), `caffeinate -i rows_bench MODEL.gguf 64 6,7,8`, the
+threshold 0 and 6 alternated in one build, tok/s in all, medians of 6 runs each (Qwen3-8B, two
+builds of three pairs each) or 3 (the others):
+
+| model | rows | before | after |
+|---|---|---|---|
+| Qwen3-8B Q4_K_M | 6 | 173.0 | 177.6 (bimodal: 170-178 before, 173.5-178 after) |
+| | 7 | 179.2 | 180.8 (+0.9%) |
+| | 8 | 183.6 | 185.6 (+1.1%) |
+| Qwen3.5-9B Q4_K_M | 6 / 7 / 8 | 145.7 / 146.8 / 148.4 | 145.6 / 146.8 / 148.4 |
+| Qwen4-35B-A3B UD-Q4_K_M | 6 / 7 / 8 | 259.2 / 266.9 / 276.1 | 257.9 / 267.0 / 277.2 |
+| Llama-3.2-1B Q4_K_M | 6 / 7 / 8 | 798.0 / 808.7 / 848.0 | 798.9 / 816.0 / 853.7 |
+
+Every Qwen3-8B pair was as fast or faster with the barrier; the others within their noise. A first
+form with the barrier between any two K-quant matvecs that would share a stage was dropped: it also
+split Qwen3.5-9B's Gated DeltaNet projections, 1.2-1.6% slower at 6 to 8 rows (145.7 -> 143.3,
+148.3 -> 146.5, every run), Qwen4 0.5% and Llama-3.2-1B ~2% at 8 rows.
+
+The second item (the x sums from a pass before the matvecs) was not attempted: every K-quant
+multi-token kernel kind (`mvk_one`, `mvk_part`, `mvk_sweeps`) would read the sums from a new
+buffer, against one more stage per matvec input.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
