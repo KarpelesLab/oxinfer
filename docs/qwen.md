@@ -37,10 +37,13 @@ Text, images, video and audio are supported (E2B/E4B have both towers).
 Qwen3-Coder-30B-A3B and their Instruct-2507 / Thinking-2507 releases. The attention is dense
 Qwen3's (GQA, per-head query / key RMSNorm, RoPE base 1e6, plain RMSNorm); every MLP is a
 mixture of SiLU experts (128 of 768 for the 30B models, 8 per token): a softmax over all the
-router's logits, the top k, their weights renormalized to sum to 1 (`norm_topk_prob`), no shared
-expert. A layer of `mlp_only_layers`, or off every `decoder_sparse_step`-th, has a dense MLP of
-`intermediate_size` (none in the releases). A config with `norm_topk_prob` false or missing
-(transformers' default, no release) is refused rather than run with renormalized weights.
+router's logits, the top k, their weights renormalized to sum to 1 (`norm_topk_prob`, every
+release), no shared expert. With `norm_topk_prob` false or missing (transformers' default) the
+top k keep their softmax weights over all the experts, on every backend; a GGUF says so with
+`qwen3moe.expert_weights_norm` false (llama.cpp's converter writes no such key: missing, the
+weights are renormalized, as llama.cpp does). A layer of `mlp_only_layers`, or off every
+`decoder_sparse_step`-th, has a dense MLP of `intermediate_size` (none in the releases); a step of
+0 is refused.
 Experts load from one module each (the releases), transformers 5's fused 3D tensors or the
 GGUF's stacked `ffn_{gate,up,down}_exps`.
 
@@ -64,12 +67,19 @@ Checked:
 - a tiny random checkpoint against transformers 5.27.1 in float32 on the CPU
   (`tools/minimax_tiny.py OUT --arch qwen3moe`: 4 layers, layer 1 dense, 16 experts, 4 per
   token; `qwen4exp_check OUT --cpu`): max logit difference 1.7e-6 over the 40-token prompt and
-  12 greedy steps (2.1e-6 with the prompt in passes of 7), the same top-1 at 13 of 13;
+  12 greedy steps (2.1e-6 with the prompt in passes of 7), the same top-1 at 13 of 13. Against
+  transformers 5.27.1 likewise, the same script's variants: `NORM_TOPK=0` (no renormalization)
+  2.1e-6, `SPARSE_STEP=2 MLP_ONLY=` (layers 1 and 3 routed, 0 and 2 dense) 2.2e-6,
+  `SPARSE_STEP=2 MLP_ONLY=3 NORM_TOPK=0` (layer 1 alone routed) 2.5e-6, 13 of 13 each; the
+  `NORM_TOPK=0` checkpoint run with renormalized routing instead is 0.71 off (10 of 13);
 - `oxinfer::qwen::tiny::write_qwen3_moe` and its `qwen3moe` GGUF (`write_qwen3_moe_gguf`): the
   same config, the same greedy tokens, logits within rounding of the folder's
-  (`qwen3_moe_gguf_matches_folder`); on CUDA (RTX 5080) and Metal (M3 Ultra)
-  `tests/gpu_qwen3_moe.rs` (bf16 and Q4_K experts): the CPU's greedy tokens, batched rows and
-  chains the one-token steps' bits; `tests/metal_families.rs` on the M3 Ultra; the loader sweeps
+  (`qwen3_moe_gguf_matches_folder`; `norm_topk_prob` false through `expert_weights_norm`:
+  `qwen3_moe_unnormalized_gguf_matches_folder`); on CUDA (RTX 5080) and Metal (M3 Ultra)
+  `tests/gpu_qwen3_moe.rs` (bf16 and Q4_K experts, renormalized or not): the CPU's greedy
+  tokens, batched rows and chains the one-token steps' bits (without renormalization Metal's
+  decode steps take the top k in a kernel of their own, not in the experts' pair kernel);
+  `tests/metal_families.rs` on the M3 Ultra; the loader sweeps
   (`sweep_model_configs`, `sweep_gguf_metadata`: 148 and 133 mutated loads, no panic);
 - Qwen3-30B-A3B Q4_K_M (Qwen's GGUF): the CPU, CUDA (RTX PRO 6000) and Metal (M3 Ultra) answer
   "Write a haiku about autumn, then say what 17*23 is." with a haiku and 391 (the CPU and CUDA

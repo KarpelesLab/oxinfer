@@ -8,7 +8,9 @@ usage: minimax_tiny.py OUT_DIR [--arch m2|m3|01|qwen2|qwen3vl|qwen3moe] [--relea
 --arch m3: MiniMax-M3 / M3.1 (text): a dense leading layer, then MoE layers with a shared expert,
   clamped swigluoai and the MSA lightning indexer (blocks of 4, top 3: sparse past 12 positions).
 --arch qwen3moe: Qwen3 MoE (`qwen3_moe`): Qwen3 attention, softmax-routed experts renormalized
-  over the top k, no shared expert, one dense layer (`mlp_only_layers`).
+  over the top k, no shared expert, one dense layer (`mlp_only_layers`). NORM_TOPK=0: the top k's
+  softmax weights over all experts as they are (`norm_topk_prob` false); SPARSE_STEP=N
+  (`decoder_sparse_step`) and MLP_ONLY=1,2 (`mlp_only_layers`, empty: none) pick the dense layers.
 --release (m3): the tensors and config.json as MiniMax's release lays them out.
 --fp8: M2: the projections as float8_e4m3fn with one `weight_scale_inv` per 32 x 32 block; M3
   --release: MXFP8 projections (E8M0 per 32) and NVFP4 experts (compressed-tensors), as
@@ -164,8 +166,11 @@ elif arch == "qwen3moe":
     cfg = Qwen3MoeConfig(
         vocab_size=V, hidden_size=128, intermediate_size=192, moe_intermediate_size=64,
         num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
-        num_experts=16, num_experts_per_tok=int(os.environ.get("TOPK", "4")), norm_topk_prob=True,
-        decoder_sparse_step=1, mlp_only_layers=[1], rope_theta=1000000.0, rms_norm_eps=1e-6,
+        num_experts=16, num_experts_per_tok=int(os.environ.get("TOPK", "4")),
+        norm_topk_prob=os.environ.get("NORM_TOPK", "1") != "0",
+        decoder_sparse_step=int(os.environ.get("SPARSE_STEP", "1")),
+        mlp_only_layers=[int(v) for v in os.environ.get("MLP_ONLY", "1").split(",") if v],
+        rope_theta=1000000.0, rms_norm_eps=1e-6,
         tie_word_embeddings=False, initializer_range=0.08, eos_token_id=EOS, bos_token_id=EOS,
         max_position_embeddings=4096,
     )
