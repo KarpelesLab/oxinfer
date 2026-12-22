@@ -3754,7 +3754,7 @@ fn run_qwen(mut args: Args) -> Result<()> {
         if !args.raw && !chat::Llama3Chat::matches_model(&args.model) {
             eprintln!("[warning: the model's chat template is not Llama 3's; prompts use the Llama 3 format anyway]");
         }
-        &chat::Llama3Chat
+        chat::Llama3Chat::for_model(&args.model)
     };
     let eos = chat::with_turn_end(fmt, &tok, eos);
     eprintln!(

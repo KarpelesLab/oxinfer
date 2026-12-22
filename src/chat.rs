@@ -1209,13 +1209,44 @@ impl ChatFormat for Lfm3Chat {
 
 /// Llama 3.x instruct (the `chat_template` of Llama 3.1 / 3.2 / 3.3's `tokenizer_config.json`):
 /// header-delimited turns; the template always opens with a system turn carrying the knowledge
-/// cutoff and today's date ("25 Oct 2026", as `strftime_now("%d %b %Y")`; 3.1's and 3.3's
-/// templates take it as `date_string`). With tools the system turn starts with `Environment:
+/// cutoff and a date, its `date_string`, whose default is the template's: 3.2's is today's
+/// (`strftime_now("%d %b %Y")`, "25 Oct 2026"), 3.1's and 3.3's a fixed `26 Jul 2024`
+/// ([`Llama3Chat::for_template`]). With tools the system turn starts with `Environment:
 /// ipython`, the tools go at the start of the first user message ([`crate::tools::llama`]), a
 /// call is a bare JSON object (`{"name": ..., "parameters": ...}`, or after `<|python_tag|>`)
 /// and each result an `ipython` turn.
-pub struct Llama3Chat;
+pub struct Llama3Chat {
+    /// The system turn's date: None for today's ([`crate::clock::prompt_time`]).
+    date: Option<&'static str>,
+}
 impl Llama3Chat {
+    /// Dated today, as Llama 3.2's template (and a model without a template).
+    pub const TODAY: Llama3Chat = Llama3Chat { date: None };
+    /// Dated `26 Jul 2024`, Llama 3.1's and 3.3's template's default.
+    pub const JUL_2024: Llama3Chat = Llama3Chat { date: Some("26 Jul 2024") };
+
+    /// The format of a Llama 3 chat template, by the date its system turn has when the caller
+    /// gives no `date_string` (transformers' `apply_chat_template`, vLLM, which define
+    /// `strftime_now`): today's when it calls `strftime_now` (3.2) or sets no date of its own
+    /// (or there is no template), else the one it sets (`26 Jul 2024` for 3.1 and 3.3).
+    pub fn for_template(template: Option<&str>) -> &'static Llama3Chat {
+        let set = template
+            .filter(|t| !t.contains("strftime_now"))
+            .and_then(|t| t.split_once("set date_string = \"")?.1.split_once('"').map(|(d, _)| d));
+        match set {
+            None => &Self::TODAY,
+            Some(d) if Some(d) == Self::JUL_2024.date => &Self::JUL_2024,
+            Some(d) => Box::leak(Box::new(Llama3Chat {
+                date: Some(Box::leak(d.to_string().into_boxed_str())),
+            })),
+        }
+    }
+
+    /// [`Llama3Chat::for_template`] of the model in `dir` (a folder or a GGUF file).
+    pub fn for_model(dir: &std::path::Path) -> &'static Llama3Chat {
+        Self::for_template(model_template(dir).as_deref())
+    }
+
     /// Whether the model's chat template is this format: always for safetensors folders (the
     /// family is Llama 3), and for GGUF files whose `tokenizer.chat_template` has no template or
     /// Llama 3's header tokens (other Llama-architecture models, such as SmolLM or Mistral, use
@@ -1239,18 +1270,18 @@ impl Llama3Chat {
     }
 
     /// The system turn; `tools`: tools are declared.
-    fn system_turn(system: Option<&str>, tools: bool) -> String {
+    fn system_turn(&self, system: Option<&str>, tools: bool) -> String {
         format!(
             "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{}Cutting Knowledge Date: December 2023\nToday Date: {}\n\n{}<|eot_id|>",
             if tools { "Environment: ipython\n" } else { "" },
-            Self::today(),
+            self.date.map_or_else(Self::today, str::to_string),
             system.map(str::trim).unwrap_or("")
         )
     }
 }
 impl ChatFormat for Llama3Chat {
     fn conversation_start(&self, system: Option<&str>, _think: bool) -> String {
-        Self::system_turn(system, false)
+        self.system_turn(system, false)
     }
     fn user_turn(&self, content: &str, _think: bool) -> String {
         format!(
@@ -1289,7 +1320,7 @@ impl ChatFormat for Llama3Chat {
         false
     }
     fn conversation_start_tools(&self, system: Option<&str>, _think: bool, tools: &[ToolSpec]) -> String {
-        Self::system_turn(system, !tools.is_empty())
+        self.system_turn(system, !tools.is_empty())
     }
     fn tool_call_marker(&self) -> &'static str {
         crate::tools::llama::PYTHON_TAG
@@ -1319,13 +1350,19 @@ impl ChatFormat for Llama3Chat {
         s
     }
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
-        // The template writes a reply with calls as its calls only (one; several apart by
-        // `; `, as the model writes them). (It trims a reply's text, which is kept as the model
-        // wrote it here: the conversation's cache stays a prefix of the next prompt.)
+        // The template writes a reply with calls as its call only, and takes one call a message
+        // ("This model only supports single tool-calls at once!"): several calls (which the
+        // model may write, apart by `; `) are written as the replies of one call each that it
+        // takes for them, one after the other. (It trims a reply's text, which is kept as the
+        // model wrote it here: the conversation's cache stays a prefix of the next prompt.)
         if calls.is_empty() {
             content.to_string()
         } else {
-            calls.iter().map(crate::tools::llama::call).collect::<Vec<_>>().join("; ")
+            calls
+                .iter()
+                .map(crate::tools::llama::call)
+                .collect::<Vec<_>>()
+                .join("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
         }
     }
 }
@@ -4645,7 +4682,7 @@ mod tests {
             ToolSpec::new("get_weather", "", serde_json::json!({"type": "object"})),
             ToolSpec::new("get_time", "", serde_json::json!({"type": "object"})),
         ];
-        let f = &Llama3Chat;
+        let f = &Llama3Chat::TODAY;
         let w = r#"{"name": "get_weather", "parameters": {"city": "Paris"}}"#;
         let t = r#"{"name": "get_time", "arguments": {"city": "Tōkyō"}}"#;
         // (The reply; its text; its calls' names.)
@@ -4809,7 +4846,7 @@ mod tests {
             &NEMOTRON_CASCADE3,
             &QWEN,
             &QWEN3,
-            &Llama3Chat,
+            &Llama3Chat::TODAY,
             &MistralChat,
             &DeepSeekChat,
             &KimiChat,

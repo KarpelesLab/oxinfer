@@ -2079,7 +2079,7 @@ mod tests {
         let mistral = crate::inkling::tiny::byte_tokenizer(&crate::mistral4::tiny::SPECIAL, crate::mistral4::tiny::SPECIAL_BASE);
         let json = r#"{"name": "calculate", "parameters": {"expression": "6 * 7"}}"#;
         let cases: [(&dyn ChatFormat, serde_json::Value, String); 3] = [
-            (&crate::chat::Llama3Chat, llama, format!("Let me compute.\n\n{json}")),
+            (&crate::chat::Llama3Chat::TODAY, llama, format!("Let me compute.\n\n{json}")),
             (
                 &crate::chat::QWEN3,
                 qwen,

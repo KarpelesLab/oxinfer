@@ -2210,7 +2210,7 @@ mod template_dump {
             "qwen35" | "qwen38" | "qwen36moe" | "qwen3" | "qwen3pocket" | "qwen4" | "qwen38next" => chat::QwenChat::for_model(&d),
             "qwen25vl" | "qwen25" => Box::leak(Box::new(chat::Qwen2Chat::for_model(&d))),
             "lfm3" => &chat::Lfm3Chat,
-            "llama3" | "llama32_3b" | "llama31" | "llama33" => &chat::Llama3Chat,
+            "llama3" | "llama32_3b" | "llama31" | "llama33" => chat::Llama3Chat::for_model(&d),
             "granite" => &chat::GraniteChat,
             "mistral_large4" => &chat::MistralChat,
             "deepseek41" => &chat::DeepSeek41Chat,
@@ -2395,21 +2395,68 @@ mod template_match {
     #[test]
     fn llama3_tools_as_the_template() {
         let want = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nEnvironment: ipython\nCutting Knowledge Date: December 2023\nToday Date: 01 Jan 2026\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nGiven the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n{\n    \"type\": \"function\",\n    \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the current weather in a city.\",\n        \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n                \"city\": {\n                    \"type\": \"string\"\n                }\n            },\n            \"required\": [\n                \"city\"\n            ]\n        }\n    }\n}\n\nQ<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}<|eot_id|><|start_header_id|>ipython<|end_header_id|>\n\n\"Sunny\"<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nU<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
-        assert_eq!(prompt(&chat::Llama3Chat, false, &weather(), &results_then_user()).unwrap(), want);
+        assert_eq!(
+            prompt(&chat::Llama3Chat::TODAY, false, &weather(), &results_then_user()).unwrap(),
+            want
+        );
         // The reply's text before its call is left out, as the template does; the generation
         // prompt after the results is the template's.
         let mut m = results_then_user();
         m[1].content = "Let me check.".into();
         m.pop();
-        let p = prompt(&chat::Llama3Chat, false, &weather(), &m).unwrap();
+        let p = prompt(&chat::Llama3Chat::TODAY, false, &weather(), &m).unwrap();
         let cut = want.find("<|start_header_id|>user<|end_header_id|>\n\nU").unwrap();
         assert_eq!(p, format!("{}<|start_header_id|>assistant<|end_header_id|>\n\n", &want[..cut]));
         // Without tools: no `Environment: ipython`, the user message alone.
-        let p = prompt(&chat::Llama3Chat, false, &[], &[Message::user(" Q\n")]).unwrap();
+        let p = prompt(&chat::Llama3Chat::TODAY, false, &[], &[Message::user(" Q\n")]).unwrap();
         assert_eq!(
             p,
             "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 01 Jan 2026\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nQ<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
         );
+    }
+
+    /// Llama 3.1 / 3.2 / 3.3: two calls in one reply (which the model writes apart by `; `)
+    /// are written as the template writes the two replies of one call each it takes for them
+    /// (it raises on a reply with two, "This model only supports single tool-calls at once!"),
+    /// then the two results. Before: `{...}; {...}` in one reply, which no template renders.
+    #[test]
+    fn llama3_two_calls_as_two_replies() {
+        let mut time = serde_json::Map::new();
+        time.insert("city".into(), "Tokyo".into());
+        let time = ToolCall::new("get_time", time);
+        let raw = r#"{"name": "get_weather", "parameters": {"city": "Paris"}}; {"name": "get_time", "parameters": {"city": "Tokyo"}}"#;
+        let fmt = &chat::Llama3Chat::TODAY;
+        assert_eq!(fmt.parse_tool_calls(raw), vec![call(), time.clone()]);
+        let m = vec![
+            Message::user("Q"),
+            Message::assistant("").with_tool_calls(vec![call(), time]),
+            Message::tool("get_weather", "Sunny"),
+            Message::tool("get_time", "09:00"),
+        ];
+        let p = prompt(fmt, false, &weather(), &m).unwrap();
+        let tail = "Q<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"get_time\", \"parameters\": {\"city\": \"Tokyo\"}}<|eot_id|><|start_header_id|>ipython<|end_header_id|>\n\n\"Sunny\"<|eot_id|><|start_header_id|>ipython<|end_header_id|>\n\n\"09:00\"<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+        assert!(p.ends_with(tail), "{p}");
+    }
+
+    /// Llama 3's date when the request gives none, its template's default `date_string`: 3.1's
+    /// and 3.3's `26 Jul 2024`, 3.2's `strftime_now` (today: the conversation's date), today
+    /// without a template. Before: today's for all three.
+    #[test]
+    fn llama3_dates_as_the_template() {
+        let llama31 = "{%- if not date_string is defined %}\n    {%- set date_string = \"26 Jul 2024\" %}\n{%- endif %}<|start_header_id|>";
+        let llama32 = "{%- if not date_string is defined %}\n    {%- if strftime_now is defined %}\n        {%- set date_string = strftime_now(\"%d %b %Y\") %}\n    {%- else %}\n        {%- set date_string = \"26 Jul 2024\" %}\n    {%- endif %}\n{%- endif %}<|start_header_id|>";
+        let other = "{%- set date_string = \"01 Apr 2025\" %}<|start_header_id|>";
+        for (template, date) in [
+            (Some(llama31), "26 Jul 2024"),
+            (Some(llama32), "01 Jan 2026"),
+            (None, "01 Jan 2026"),
+            (Some("<|start_header_id|>"), "01 Jan 2026"),
+            (Some(other), "01 Apr 2025"),
+        ] {
+            let fmt = chat::Llama3Chat::for_template(template);
+            let p = prompt(fmt, false, &[], &[Message::user("Q")]).unwrap();
+            assert!(p.contains(&format!("\nToday Date: {date}\n\n<|eot_id|>")), "{template:?}: {p}");
+        }
     }
 
     /// A call with its reasoning (sent back by the client), its result.

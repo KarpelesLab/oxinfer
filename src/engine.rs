@@ -3192,7 +3192,7 @@ impl Engine {
                     loop_depth = model.loop_adapter().map(|l| l.depth);
                 }
                 let fmt: &'static (dyn ChatFormat + Sync) = if family == Family::Llama {
-                    &chat::Llama3Chat
+                    chat::Llama3Chat::for_model(&dir)
                 } else if model_type == "granite" {
                     &chat::GraniteChat
                 } else if model_type.starts_with("minimax") {

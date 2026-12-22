@@ -82,11 +82,18 @@ THINK_KWARGS = {
 
 # Templates that take a message's content as a list of parts only (MiniMax-Text-01, M1).
 CONTENT_LISTS = {"minimax01", "minimax_m1"}
+# Templates whose tool results are `function` messages (MiniMax-Text-01's: a `tool` one is
+# left out).
+FUNCTION_ROLE = {"minimax01"}
 
 # Formats without tool calling in oxinfer (a conversation with calls is refused).
 NO_TOOLS = {"gemma3", "qwen25vl"}
-# Llama 3's templates: the date is `date_string` (3.1's and 3.3's have no `strftime_now`).
+# Llama 3's templates. (Their date is their default: `strftime_now`'s for 3.2, `26 Jul 2024`
+# for 3.1 and 3.3, which have no `strftime_now`.)
 LLAMA3 = {"llama3", "llama32_3b", "llama31", "llama33"}
+# Templates that take one call per assistant message (Llama 3's raise on more): a reply with
+# several is given to them as one message a call, in order, the form they accept.
+ONE_CALL_A_MESSAGE = LLAMA3
 # Text-only formats: the image case is not compared.
 NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "llama32_3b", "llama31", "llama33", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
              "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
@@ -313,7 +320,7 @@ def environment():
     return env
 
 
-def hf_messages(case, lists=False):
+def hf_messages(case, lists=False, function_role=False, one_call=False):
     out = []
     n = 0
     for m in case["messages"]:
@@ -336,6 +343,12 @@ def hf_messages(case, lists=False):
             if m["role"] == "tool":
                 part["name"] = m["name"]
             m["content"] = [part]
+        if one_call and len(m.get("tool_calls", [])) > 1:
+            # (The text and the reasoning with the first call.)
+            first, *rest = m["tool_calls"]
+            out.append({**m, "tool_calls": [first]})
+            out.extend({"role": "assistant", "content": "", "tool_calls": [c]} for c in rest)
+            continue
         out.append(m)
     # A result answers the call of its round with the same name.
     ids = {}
@@ -344,6 +357,8 @@ def hf_messages(case, lists=False):
             ids[c["function"]["name"]] = c["id"]
         if m["role"] == "tool":
             m["tool_call_id"] = ids.get(m.get("name"), m["tool_call_id"])
+            if function_role:
+                m["role"] = "function"
     return out
 
 
@@ -353,11 +368,9 @@ def render_hf(env, name, d, case):
         return None
     kwargs = dict(special_tokens(d))
     kwargs.update(THINK_KWARGS.get(name, lambda t: {"enable_thinking": t})(case["think"]))
-    if name in LLAMA3:
-        kwargs["date_string"] = datetime(2026, 1, 1).strftime("%d %b %Y")
     tools = [{"type": "function", "function": t} for t in case["tools"]] or None
     try:
-        text = env.from_string(src).render(messages=hf_messages(case, name in CONTENT_LISTS), tools=tools, add_generation_prompt=True, **kwargs)
+        text = env.from_string(src).render(messages=hf_messages(case, name in CONTENT_LISTS, name in FUNCTION_ROLE, name in ONE_CALL_A_MESSAGE), tools=tools, add_generation_prompt=True, **kwargs)
     except Exception as e:  # noqa: BLE001
         return f"ERROR: {e}"
     if name in REAL_IMAGES:

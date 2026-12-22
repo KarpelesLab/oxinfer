@@ -724,7 +724,7 @@ impl Meta {
         let tpl = jinja.as_deref().or(cfg["chat_template"].as_str()).unwrap_or("");
         let arch = format!("{} {}", self.architecture, self.model_prefix).to_lowercase();
         Ok(if tpl.contains("<|start_header_id|>") {
-            &chat::Llama3Chat
+            chat::Llama3Chat::for_template(Some(tpl))
         } else if tpl.contains("<|turn>") || (tpl.is_empty() && arch.contains("gemma4")) {
             &chat::GemmaChat
         } else if tpl.contains("<start_of_turn>") || arch.contains("gemma3") {
