@@ -601,31 +601,14 @@ impl<'a> Gemma3Vision<'a> {
     /// alone.
     pub fn encode_many(&self, imgs: &[&Gemma3Image]) -> Vec<Vec<f32>> {
         let c = &self.cfg;
-        let h = c.hidden_size;
-        let side = c.patches_per_side();
-        let n = side * side;
-        let d = 3 * c.patch_size * c.patch_size;
+        let n = c.patches_per_side() * c.patches_per_side();
         let eps = c.layer_norm_eps as f32;
         let mut out = Vec::with_capacity(imgs.len());
         for group in imgs.chunks(MAX_BATCH) {
-            let xs: Vec<Vec<f32>> = group
-                .iter()
-                .map(|img| {
-                    assert_eq!(img.patches.len(), n * d, "image of another size");
-                    let mut x = vec![0f32; n * h];
-                    for_chunks(&mut x, h, true, |i, row| {
-                        let px = &img.patches[i * d..(i + 1) * d];
-                        for ((o, w), b) in row.iter_mut().zip(self.patch.chunks(d)).zip(&self.patch_bias) {
-                            *o = dot(w, px) + b;
-                        }
-                        add_inplace(row, &self.position[i * h..(i + 1) * h]);
-                    });
-                    x
-                })
-                .collect();
+            let xs: Vec<Vec<f32>> = group.iter().map(|img| self.embed(img)).collect();
             let ys = match self.tower_device(&xs) {
                 Some(ys) => ys,
-                None => self.tower_host(xs, n),
+                None => self.tower_host(xs, n, &mut |_, _| {}),
             };
             out.extend(ys.iter().map(|y| self.project(y, eps)));
         }
@@ -688,8 +671,42 @@ impl<'a> Gemma3Vision<'a> {
         sess.as_mut()?.vit(&m, &refs, &mut out).then_some(out)
     }
 
-    /// The layers and the last norm over each image's patch rows (`n` each) layer by layer.
-    fn tower_host(&self, xs: Vec<Vec<f32>>, n: usize) -> Vec<Vec<f32>> {
+    /// An image's patch rows embedded, `[patches, hidden]`: the patch embedding (a convolution
+    /// of stride `patch_size`, as a product over each patch's pixels) and the positions.
+    fn embed(&self, img: &Gemma3Image) -> Vec<f32> {
+        let c = &self.cfg;
+        let (h, d) = (c.hidden_size, 3 * c.patch_size * c.patch_size);
+        let n = c.patches_per_side() * c.patches_per_side();
+        assert_eq!(img.patches.len(), n * d, "image of another size");
+        let mut x = vec![0f32; n * h];
+        for_chunks(&mut x, h, true, |i, row| {
+            let px = &img.patches[i * d..(i + 1) * d];
+            for ((o, w), b) in row.iter_mut().zip(self.patch.chunks(d)).zip(&self.patch_bias) {
+                *o = dot(w, px) + b;
+            }
+            add_inplace(row, &self.position[i * h..(i + 1) * h]);
+        });
+        x
+    }
+
+    /// The hidden states of one image through the tower layer by layer (the path Metal and the
+    /// CPU take): after the patch and position embeddings, after each layer, after the last
+    /// norm, then the soft tokens. Tests and measurements (`gemma3_vision_check --layers`).
+    #[doc(hidden)]
+    pub fn trace(&self, img: &Gemma3Image) -> Vec<Vec<f32>> {
+        let c = &self.cfg;
+        let n = c.patches_per_side() * c.patches_per_side();
+        let x = self.embed(img);
+        let mut states = vec![x.clone()];
+        let y = self.tower_host(vec![x], n, &mut |_, s| states.push(s.to_vec())).pop().unwrap();
+        states.push(y.clone());
+        states.push(self.project(&y, c.layer_norm_eps as f32));
+        states
+    }
+
+    /// The layers and the last norm over each image's patch rows (`n` each) layer by layer,
+    /// `seen` given each layer's index and output (all the images' rows).
+    fn tower_host(&self, xs: Vec<Vec<f32>>, n: usize, seen: &mut dyn FnMut(usize, &[f32])) -> Vec<Vec<f32>> {
         let c = &self.cfg;
         let (h, nh, hd) = (c.hidden_size, c.num_attention_heads, c.head_dim());
         let eps = c.layer_norm_eps as f32;
@@ -702,7 +719,7 @@ impl<'a> Gemma3Vision<'a> {
         let (mut q, mut k, mut v) = (vec![0f32; rows * h], vec![0f32; rows * h], vec![0f32; rows * h]);
         let mut att = vec![0f32; rows * h];
         let mut a = vec![0f32; rows * inter];
-        for b in &self.blocks {
+        for (l, b) in self.blocks.iter().enumerate() {
             layer_norm_rows(&x, h, &b.ln1, eps, &mut hn);
             linear_multi(
                 &mut [(&b.q.w, h, &mut q[..]), (&b.k.w, h, &mut k[..]), (&b.v.w, h, &mut v[..])],
@@ -728,6 +745,7 @@ impl<'a> Gemma3Vision<'a> {
             linear(&b.fc2.w, h, inter, &a, rows, &mut y);
             b.fc2.add_bias(&mut y);
             add_inplace(&mut x, &y);
+            seen(l, &x);
         }
         layer_norm_rows(&x, h, &self.post_ln, eps, &mut y);
         y.chunks(n * h).map(<[f32]>::to_vec).collect()

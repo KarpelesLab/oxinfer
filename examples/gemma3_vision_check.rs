@@ -7,6 +7,7 @@
 //!                     [--pan-and-scan] [--prompt TEXT]
 //! gemma3_vision_check --write-tiny DIR [--layout google|hf] [--gguf FILE] [--mmproj FILE]
 //! gemma3_vision_check --time MODEL IMAGE [--mmproj FILE] [--cpu]
+//! gemma3_vision_check --layers MODEL IMAGE [--mmproj FILE]
 //! ```
 //!
 //! MODEL: a release folder or a GGUF file (its `mmproj` beside it or given). Prints the pixel
@@ -20,7 +21,9 @@
 //! file and its tower as an `mmproj` file. `--time` times the tower alone: one image three
 //! times, then 1, 2 and 4 copies of it in one call (`encode_many`), each copy against the image
 //! alone, and the soft tokens' largest difference from the tower layer by layer
-//! (`OXINFER_SD_UNET_GPU=0`: that path for all).
+//! (`OXINFER_SD_UNET_GPU=0`: that path for all). `--layers` compares the tower's hidden states
+//! layer by layer (`Gemma3Vision::trace`) on the device, with its default products and with
+//! float32 ones, against the CPU's.
 
 use anyhow::{Context, Result};
 use oxinfer::safetensors::{ModelFiles, SafeTensors};
@@ -178,6 +181,47 @@ fn time_tower(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+/// The tower's hidden states layer by layer on the device (its default products, then float32
+/// ones) against the CPU's.
+fn layers(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use oxinfer::gemma3_vision::{Gemma3Vision, Gemma3VisionConfig, open_mmproj};
+    let model = oxinfer::engine::resolve_model(&args.next().context("--layers MODEL")?, None)?;
+    let image = PathBuf::from(args.next().context("IMAGE")?);
+    let mut mmproj = oxinfer::pixtral::Mmproj::Auto;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--mmproj" => mmproj = oxinfer::pixtral::Mmproj::File(args.next().context("--mmproj FILE")?.into()),
+            o => anyhow::bail!("unknown argument {o}"),
+        }
+    }
+    let be = oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
+    println!("device: {}", be.map_or("none", |b| b.name()));
+    let (vc, side) = Gemma3VisionConfig::load_with(&model, &mmproj)?.context("no Gemma 3 tower")?;
+    let side = side.map(|p| open_mmproj(&p)).transpose()?;
+    let files = ModelFiles::open(&model, true)?;
+    let h = oxinfer::config::TextConfig::load(&model)?.hidden_size;
+    let tower = Gemma3Vision::load(vc, side.as_ref().unwrap_or(&files), h)?;
+    let img = oxinfer::media::Media::new().load_image(&image)?;
+    let px = tower.preprocess(&img.data, img.width, img.height)?;
+    let cpu = oxinfer::gpu::on_cpu(|| tower.trace(&px));
+    let dev = tower.trace(&px);
+    let exact = oxinfer::gpu::exact_here(|| tower.trace(&px));
+    let last = cpu.len() - 1;
+    println!("state | values up to | device: max diff | float32 products: max diff");
+    for (i, c) in cpu.iter().enumerate() {
+        let name = match i {
+            0 => "embeddings".to_string(),
+            i if i == last => "soft tokens".to_string(),
+            i if i == last - 1 => "last norm".to_string(),
+            i => format!("layer {}", i - 1),
+        };
+        let (d, top) = max_diff(&dev[i], c);
+        let (e, _) = max_diff(&exact[i], c);
+        println!("{name} | {top:.3} | {d:.3e} | {e:.3e}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next().context("usage: see the source")?;
@@ -186,6 +230,9 @@ fn main() -> Result<()> {
     }
     if first == "--time" {
         return time_tower(args);
+    }
+    if first == "--layers" {
+        return layers(args);
     }
     let model = oxinfer::engine::resolve_model(&first, None)?;
     let st = SafeTensors::open(Path::new(&args.next().context("REF.safetensors")?), true)?;
