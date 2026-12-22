@@ -3323,6 +3323,50 @@ fn tokenizer_proto_cases(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The safetensors file `raw` with the bytes of tensor `name` replaced by `b` (the other
+/// tensors moved after it, the metadata kept).
+fn st_replace_tensor(raw: &[u8], name: &str, b: &[u8]) -> Vec<u8> {
+    let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+    let data = &raw[8 + n..];
+    let mut entries: Vec<(String, Value)> = header.into_iter().collect();
+    entries.sort_by_key(|(_, e)| e["data_offsets"][0].as_u64().unwrap_or(0));
+    let (mut out_h, mut out_d) = (serde_json::Map::new(), Vec::new());
+    for (k, mut e) in entries {
+        if k == "__metadata__" {
+            out_h.insert(k, e);
+            continue;
+        }
+        let [s0, s1] = [0, 1].map(|i| e["data_offsets"][i].as_u64().unwrap() as usize);
+        let bytes = if k == name { b } else { &data[s0..s1] };
+        let start = out_d.len();
+        out_d.extend_from_slice(bytes);
+        if k == name {
+            e["shape"] = json!([b.len()]);
+        }
+        e["data_offsets"] = json!([start, out_d.len()]);
+        out_h.insert(k, e);
+    }
+    st_bytes(&Value::Object(out_h), &out_d)
+}
+
+/// The tokenizers a folder's safetensors files carry as a byte tensor (`tokenizer_json`, LTX's
+/// text encoder): the file and the tensor's name.
+fn embedded_tokenizers(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for f in safetensors_files(dir) {
+        let raw = std::fs::read(&f).unwrap();
+        let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+        for (k, e) in &header {
+            if k.starts_with("tokenizer") && e["dtype"] == "U8" {
+                out.push((f.clone(), k.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// The mutations of a tokenizer file, by its kind.
 fn tokenizer_file_cases(p: &Path, raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     let name = p.file_name().unwrap().to_string_lossy();
@@ -3389,7 +3433,10 @@ fn spiece_from(tok: &Value) -> Vec<u8> {
 type TokRun = Box<dyn Fn(&Path) -> Result<bool, String>>;
 
 fn tokenizer_dirs() -> Vec<(String, PathBuf, TokRun)> {
-    run_dirs().into_iter().filter(|d| !tokenizer_files(&d.1).is_empty()).collect()
+    run_dirs()
+        .into_iter()
+        .filter(|d| !tokenizer_files(&d.1).is_empty() || !embedded_tokenizers(&d.1).is_empty())
+        .collect()
 }
 
 /// Every tiny folder the sweeps run: the engine's, the media families', and the tokenizer
@@ -3477,6 +3524,12 @@ fn tokenizer_files_with_bad_values_are_errors() {
         // A normalizer that is not an object.
         ("cohere-asr", "alignment_tokenizer/tokenizer.json", "/normalizer = 5"),
         ("cohere-asr", "alignment_tokenizer/tokenizer.json", "/normalizer = []"),
+        // A tokenizer inside a weights file (LTX's text encoder), its ids past the table.
+        (
+            "ltx",
+            "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors[tokenizer_json]",
+            "/model/vocab/a = 1048576",
+        ),
         // Sentinel tokens a T5 vocabulary is built with.
         (
             "chroma-pipeline-spiece",
@@ -3503,9 +3556,27 @@ fn tokenizer_files_with_bad_values_are_errors() {
     let mut bad = Vec::new();
     for (name, rel, what) in cases {
         let (_, dir, run) = dirs.iter().find(|d| d.0 == *name).unwrap_or_else(|| panic!("{name}"));
-        let f = dir.join(rel);
+        // (`file[tensor]`: a tokenizer carried as a byte tensor of a weights file.)
+        let (file, tensor) = match rel.split_once('[') {
+            Some((f, t)) => (f, Some(t.trim_end_matches(']'))),
+            None => (*rel, None),
+        };
+        let f = dir.join(file);
         let raw = std::fs::read(&f).unwrap();
-        let (_, b) = tokenizer_file_cases(&f, &raw)
+        let cases = match tensor {
+            None => tokenizer_file_cases(&f, &raw),
+            Some(t) => {
+                let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+                let header: Value = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+                let [s0, s1] = [0, 1].map(|i| header[t]["data_offsets"][i].as_u64().unwrap() as usize);
+                let base: Value = serde_json::from_slice(&raw[8 + n + s0..8 + n + s1]).unwrap();
+                tokenizer_json_cases(&base)
+                    .into_iter()
+                    .map(|(w, v)| (w, st_replace_tensor(&raw, t, &serde_json::to_vec(&v).unwrap())))
+                    .collect()
+            }
+        };
+        let (_, b) = cases
             .into_iter()
             .find(|c| c.0 == *what)
             .unwrap_or_else(|| panic!("{name} {rel}: no case {what}"));
@@ -3571,6 +3642,36 @@ fn sweep_tokenizer_files() {
                     continue;
                 }
                 std::fs::write(&f, &b).unwrap();
+                runs += 1;
+                if std::env::var("SWEEP_VERBOSE").is_ok() {
+                    eprintln!("case {case}");
+                }
+                *CASE.lock().unwrap() = Some((Instant::now(), case.clone()));
+                let r = run(&dir);
+                *CASE.lock().unwrap() = None;
+                loaded += usize::from(r == Ok(true));
+                if let Err(e) = r {
+                    eprintln!("FOUND {case}: {e}");
+                    failures.push(format!("{case}: {e}"));
+                }
+            }
+            std::fs::write(&f, &raw).unwrap();
+        }
+        // Tokenizers carried inside a weights file.
+        for (f, tensor) in embedded_tokenizers(&dir) {
+            let rel = f.strip_prefix(&dir).unwrap().display().to_string();
+            let raw = std::fs::read(&f).unwrap();
+            let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+            let header: Value = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+            let [s0, s1] = [0, 1].map(|i| header[&tensor]["data_offsets"][i].as_u64().unwrap() as usize);
+            let tj = &raw[8 + n + s0..8 + n + s1];
+            let Ok(base) = serde_json::from_slice::<Value>(tj) else { continue };
+            for (what, v) in tokenizer_json_cases(&base) {
+                let case = format!("{name} {rel}[{tensor}] {what}");
+                if std::env::var("SWEEP_CASE").is_ok_and(|c| !case.contains(&c)) {
+                    continue;
+                }
+                std::fs::write(&f, st_replace_tensor(&raw, &tensor, &serde_json::to_vec(&v).unwrap())).unwrap();
                 runs += 1;
                 if std::env::var("SWEEP_VERBOSE").is_ok() {
                     eprintln!("case {case}");
