@@ -674,6 +674,19 @@ struct CxLora {
 }
 
 impl COp {
+    /// The addresses of the matrices the op reads (0: none), for streamed units: each must lie
+    /// in the memory of the unit whose ops the op is among.
+    fn weight_addrs(&self) -> Vec<u64> {
+        let wg = |w: &Wg| [w.q, w.s, w.ef];
+        let v: Vec<u64> = match self {
+            COp::Mv { w, w2, .. } => vec![w.q, w.s, w.o, w2.q, w2.s, w2.o],
+            COp::Gmv { w, w2, .. } => wg(w).into_iter().chain(w2.iter().flat_map(wg)).collect(),
+            COp::Gmv3 { w, .. } => w.iter().flat_map(wg).collect(),
+            _ => Vec::new(),
+        };
+        v.into_iter().filter(|&a| a != 0).collect()
+    }
+
     /// Every address of the op, to resolve the region tags once the arena exists.
     fn ptrs(&mut self) -> Vec<&mut u64> {
         match self {
@@ -900,6 +913,12 @@ pub(super) struct CudaPlan<'b> {
     /// Events after each piece of logits coming down in pieces ([`CudaPlan::logits_piped`]),
     /// made at the first such step.
     pipe_ev: std::cell::RefCell<Vec<*mut c_void>>,
+    /// Weight streaming ([`super::stream_units`], `Graph::units`): the streamer, the units in
+    /// op order, and the events after streamed units ([`UnitRun`]). None / empty when every
+    /// weight is the device's.
+    gate: Option<std::sync::Arc<dyn crate::gpu::decode::UnitGate>>,
+    units: Vec<PlanUnit>,
+    unit_events: Vec<*mut c_void>,
 }
 
 /// Floats of new keys and values from which a step stages them under its kernels (tests: the
@@ -1264,6 +1283,122 @@ impl Drop for CudaPlan<'_> {
             for e in self.pipe_ev.take() {
                 unsafe { self.be.cu.cuEventDestroy_v2(e) };
             }
+            for &e in &self.unit_events {
+                unsafe { self.be.cu.cuEventDestroy_v2(e) };
+            }
+        }
+    }
+}
+
+/// A streaming unit of a plan (see `Graph::units`): where its ops start, the streamer's unit,
+/// and for a unit that is not resident its memory (page-aligned spans), which the plan's
+/// matrices of that unit read in place.
+struct PlanUnit {
+    start: usize,
+    unit: usize,
+    spans: Option<Vec<(usize, usize)>>,
+}
+
+/// The streaming units of one step of a plan ([`CudaPlan::units`]): each is entered (the
+/// streamer has its pages in memory, and keeps them) before its first op launches. A resident
+/// unit is left once its ops are launched; a streamed one once the device ran them (an event
+/// after its last op), at most [`UnitRun::DEPTH`] of them in flight, so that the streamer can
+/// drop their pages while the device runs the next units. Everything entered is left when the
+/// run ends or is dropped (a step that failed half-way: after the device finished).
+struct UnitRun<'p> {
+    be: &'p CudaBackend,
+    gate: &'p dyn crate::gpu::decode::UnitGate,
+    units: &'p [PlanUnit],
+    events: &'p [*mut c_void],
+    /// The next unit to enter, the one whose ops are launching, and the streamed units
+    /// launched and not yet left (with their events), oldest first.
+    next: usize,
+    cur: Option<usize>,
+    flights: std::collections::VecDeque<(usize, *mut c_void)>,
+    ev: usize,
+    ok: bool,
+}
+
+impl<'p> UnitRun<'p> {
+    /// Streamed units in flight at most (as Metal's).
+    const DEPTH: usize = 2;
+
+    fn new(plan: &'p CudaPlan<'_>) -> Option<Self> {
+        let gate = plan.gate.as_deref()?;
+        Some(UnitRun {
+            be: plan.be,
+            gate,
+            units: &plan.units,
+            events: &plan.unit_events,
+            next: 0,
+            cur: None,
+            flights: Default::default(),
+            ev: 0,
+            ok: true,
+        })
+    }
+
+    /// Before op `i` launches: enters the units that start there (leaving the one before).
+    fn at(&mut self, i: usize) -> bool {
+        while self.ok && self.units.get(self.next).is_some_and(|u| u.start <= i) {
+            self.close();
+            self.gate.begin(self.units[self.next].unit);
+            self.cur = Some(self.next);
+            self.next += 1;
+        }
+        self.ok
+    }
+
+    /// The ops of the unit launching are all launched.
+    fn close(&mut self) {
+        let Some(k) = self.cur.take() else { return };
+        let u = &self.units[k];
+        if u.spans.is_none() {
+            self.gate.end(u.unit);
+            return;
+        }
+        while self.flights.len() >= Self::DEPTH {
+            self.land();
+        }
+        let e = self.events[self.ev % self.events.len()];
+        self.ev += 1;
+        // SAFETY: an event of the plan's context, not in flight (`events` holds `DEPTH + 1`).
+        if unsafe { self.be.cu.cuEventRecord(e, std::ptr::null_mut()) } != 0 {
+            self.ok = false;
+            unsafe { self.be.cu.cuCtxSynchronize() };
+            self.gate.end(u.unit);
+            return;
+        }
+        self.flights.push_back((u.unit, e));
+    }
+
+    /// Waits for the oldest streamed unit in flight and leaves it.
+    fn land(&mut self) {
+        let Some((u, e)) = self.flights.pop_front() else { return };
+        // SAFETY: a recorded event of the plan's context.
+        if unsafe { self.be.cu.cuEventSynchronize(e) } != 0 {
+            self.ok = false;
+            unsafe { self.be.cu.cuCtxSynchronize() };
+        }
+        self.gate.end(u);
+    }
+
+    /// Leaves every unit once the device ran their ops; whether every event worked.
+    fn finish(&mut self) -> bool {
+        self.close();
+        while !self.flights.is_empty() {
+            self.land();
+        }
+        self.ok
+    }
+}
+
+impl Drop for UnitRun<'_> {
+    fn drop(&mut self) {
+        if self.cur.is_some() || !self.flights.is_empty() {
+            // (A step that ended early: nothing it launched may still read the pages.)
+            unsafe { self.be.cu.cuCtxSynchronize() };
+            self.finish();
         }
     }
 }
@@ -2575,17 +2710,31 @@ impl CudaBackend {
             return None;
         }
         // Streamed weights (the linear layers of units outside the resident set, which carry
-        // `streamed_weight`): a CUDA plan's matrices are device copies made before its steps,
-        // and it has no units that bring a layer's memory to the device per step (Metal wraps
-        // the mapped pages, `metal_decode.rs`). Such a model's steps are the host's
-        // (docs/performance.md, "Streamed weights and CUDA decode plans").
+        // `streamed_weight`): on a unified-memory device whose GPU walks the host's page tables
+        // ([`super::stream_units`]) the plan reads their matrices in place from the mapped
+        // pages, each unit entered before its kernels launch and left once they ran
+        // ([`UnitRun`]), one-token and multi-token decode plans alike. Elsewhere, and for prompt
+        // plans and fast multi-token plans, such graphs are declined: their steps are the
+        // host's (docs/performance.md, "Streamed weights and CUDA decode plans").
         let streamed = |d: &crate::gpu::DeviceWeight| crate::gpu::decode::is_streamed(d);
-        if g.ops
+        let streams = g
+            .ops
             .iter()
-            .any(|op| matches!(op, Op::Linear { dev, w2, .. } if streamed(dev) || w2.as_ref().is_some_and(|(_, d)| streamed(d))))
-        {
-            debug("streamed weights: no streamed units on CUDA");
-            return None;
+            .any(|op| matches!(op, Op::Linear { dev, w2, .. } if streamed(dev) || w2.as_ref().is_some_and(|(_, d)| streamed(d))));
+        if streams {
+            let why = if !super::stream_units() {
+                Some("streamed weights: no streamed units on a card with memory of its own")
+            } else if pf || fast_mt {
+                Some("streamed weights: not in prompt or fast multi-token plans")
+            } else if g.gate.is_none() {
+                Some("streamed weights without a streamer")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                debug(why);
+                return None;
+            }
         }
         let mt = tokens > 1;
         let ring = kv_rings(g, tokens);
@@ -2756,11 +2905,43 @@ impl CudaBackend {
                 self.upload_new_gguf(&groups);
             }
         }
+        // A matrix as the kernels take it: the device copy, or a streamed one's pages in place.
+        let host_addrs: std::cell::RefCell<Vec<u64>> = Default::default();
+        let cw_of = |w: &WeightRef, dev: &crate::gpu::DeviceWeight| -> Option<CudaWeight> {
+            if streamed(dev) {
+                let Some(cw) = self.host_weight(w) else {
+                    debug(&format!(
+                        "streamed weights: no kernels over a {} matrix in place at {:#x}",
+                        fmt(w).unwrap_or("?"),
+                        match w {
+                            WeightRef::Bf16(v) => v.as_ptr() as usize,
+                            WeightRef::Q8(m) => m.q.as_ptr() as usize,
+                            WeightRef::Q4(m) => m.q.as_ptr() as usize,
+                            WeightRef::Gguf(m) => m.data.as_ptr() as usize,
+                        }
+                    ));
+                    return None;
+                };
+                host_addrs
+                    .borrow_mut()
+                    .extend([cw.data, cw.scales, cw.offsets].into_iter().filter(|&a| a != 0));
+                Some(cw)
+            } else {
+                dev.downcast_ref::<CudaWeightBox>().map(|b| b.0)
+            }
+        };
+        // Streaming units: where each starts among the plan's ops (see `Graph::units`).
+        let mut unit_at: Vec<(usize, usize)> = Vec::new();
         let built: Option<()> = (|| {
             for (i, op) in g.ops.iter().enumerate() {
                 failed = format!("{i} ({})", op_name(op));
                 if i == g.head_from {
                     head_from = ops.len();
+                }
+                if streams {
+                    for &(_, u) in g.units.iter().filter(|x| x.0 == i) {
+                        unit_at.push((ops.len(), u));
+                    }
                 }
                 match *op {
                     Op::Norm {
@@ -2863,7 +3044,7 @@ impl CudaBackend {
                         if !n_in.is_multiple_of(32) {
                             return None;
                         }
-                        let cw = &dev.downcast_ref::<CudaWeightBox>()?.0;
+                        let cw = &cw_of(w, dev)?;
                         // Prefill plans read bf16 matrices as the ggml BF16 format (the same
                         // rows of bf16 values), through its GEMM.
                         let as_gg = |w: &WeightRef, cw: &CudaWeight| -> Option<Option<(super::GgKernels, Wg)>> {
@@ -2972,7 +3153,7 @@ impl CudaBackend {
                                     });
                                 }
                                 (LinMode::SiluPair | LinMode::GeluPair, Some((w2, d2))) => {
-                                    let (k2, wg2) = as_gg(w2, &d2.downcast_ref::<CudaWeightBox>()?.0)??;
+                                    let (k2, wg2) = as_gg(w2, &cw_of(w2, d2)?)??;
                                     // One format: one launch for both and the activation (a
                                     // prefill plan's int8 GEMM over the pair, `gemmqp_K`).
                                     if k.mvp == k2.mvp && (!gemm_k(&k) || (gemm_i8 && super::gemm_pair() && k.i8() && planes == 1)) {
@@ -3033,7 +3214,7 @@ impl CudaBackend {
                                 if fmt(w2)? != name || !crate::gpu::decode::pairable(w, w2) {
                                     return None;
                                 }
-                                Some(Dw::of(&d2.downcast_ref::<CudaWeightBox>()?.0))
+                                Some(Dw::of(&cw_of(w2, d2)?))
                             }
                             None => None,
                         };
@@ -4200,6 +4381,57 @@ impl CudaBackend {
         if head_from == usize::MAX {
             head_from = ops.len();
         }
+        // Streaming units: in op order, and every streamed matrix inside the memory of the unit
+        // its op runs in, a unit that is not resident (else a kernel would read pages nobody
+        // holds); no routed experts in one (they would be copies of the whole layer's).
+        let units: Vec<PlanUnit> = match (streams, g.gate.as_ref()) {
+            (true, Some(gate)) => {
+                let units: Vec<PlanUnit> = unit_at
+                    .iter()
+                    .map(|&(start, unit)| PlanUnit {
+                        start,
+                        unit,
+                        spans: (!gate.resident(unit)).then(|| gate.spans(unit)),
+                    })
+                    .collect();
+                let unit_of = |j: usize| units.partition_point(|u| u.start <= j).checked_sub(1);
+                let inside = |a: u64, sp: &[(usize, usize)]| sp.iter().any(|&(s, l)| a as usize >= s && (a as usize) < s + l);
+                // (A streamed matrix outside every streamed unit's memory is a copy the model
+                // holds in memory, as a tied LM head converted at the load: read in place.)
+                let host: std::collections::HashSet<u64> = host_addrs
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .filter(|&a| units.iter().any(|u| u.spans.as_deref().is_some_and(|sp| inside(a, sp))))
+                    .collect();
+                let bad = if units.windows(2).any(|w| w[0].start > w[1].start) {
+                    Some("units out of order".to_string())
+                } else {
+                    ops.iter().enumerate().find_map(|(j, op)| {
+                        let own = unit_of(j).and_then(|k| units[k].spans.as_deref());
+                        if own.is_some() && matches!(op, COp::Experts { .. } | COp::GExperts { .. }) {
+                            return Some(format!("op {j} ({}): routed experts in a streamed unit", op.describe()));
+                        }
+                        let out = op
+                            .weight_addrs()
+                            .into_iter()
+                            .find(|&a| host.contains(&a) && !own.is_some_and(|sp| inside(a, sp)))?;
+                        Some(format!(
+                            "op {j} ({}): a matrix at {out:#x} outside the memory of its unit ({:?})",
+                            op.describe(),
+                            unit_of(j).map(|k| (units[k].unit, units[k].spans.as_ref().map(|s| s.len())))
+                        ))
+                    })
+                };
+                if let Some(why) = bad {
+                    debug(&format!("streamed weights: {why}"));
+                    free(&owned);
+                    return None;
+                }
+                units
+            }
+            _ => Vec::new(),
+        };
         // The flag, then a word per block of an int8 GEMM's launch (a block per SM at most).
         let flag_off = region(4 * (1 + super::sms() as usize));
         // The fast prefill GEMM's f16 input rows.
@@ -4369,6 +4601,18 @@ impl CudaBackend {
                 None
             }
         };
+        let mut unit_events: Vec<*mut c_void> = Vec::new();
+        if !units.is_empty() {
+            for _ in 0..=UnitRun::DEPTH {
+                let mut e: *mut c_void = std::ptr::null_mut();
+                // CU_EVENT_DISABLE_TIMING
+                if unsafe { self.cu.cuEventCreate(&mut e, 2) } != 0 {
+                    free(&owned);
+                    return None;
+                }
+                unit_events.push(e);
+            }
+        }
         Some(CudaPlan {
             be: self,
             id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
@@ -4462,7 +4706,8 @@ impl CudaBackend {
             rescaled: Default::default(),
             graph: Default::default(),
             graph_seen: Default::default(),
-            graph_off: std::cell::Cell::new(std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0")),
+            // (Streamed units are entered between their launches: no graphs.)
+            graph_off: std::cell::Cell::new(!units.is_empty() || std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0")),
             ran: AtomicBool::new(false),
             kv_stream: {
                 let mut st: *mut c_void = std::ptr::null_mut();
@@ -4586,6 +4831,9 @@ impl CudaBackend {
             chain_io: Default::default(),
             stage: std::cell::RefCell::new((std::ptr::null_mut(), 0)),
             pipe_ev: Default::default(),
+            gate: if units.is_empty() { None } else { g.gate.clone() },
+            unit_events,
+            units,
         })
     }
 }
@@ -7568,9 +7816,13 @@ impl CudaPlan<'_> {
             self.graph_off.set(true);
         };
         let mut states_queued = 0;
+        let mut units = UnitRun::new(self);
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
+            }
+            if units.as_mut().is_some_and(|u| !u.at(i)) {
+                return false;
             }
             self.before_op(i, end);
             let fused = if per_row { None } else { self.launch_norm_q8(op, b) };
@@ -7735,6 +7987,9 @@ impl CudaPlan<'_> {
                     states_queued += 1;
                 }
             }
+        }
+        if units.as_mut().is_some_and(|u| !u.finish()) {
+            return false;
         }
         if replayed && directs.is_some() {
             // (The graph's copy nodes, recorded as above.)
@@ -8325,9 +8580,13 @@ impl CudaPlan<'_> {
                 }
             });
         let recording = second && be.graph_begin();
+        let mut units = UnitRun::new(self);
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
+            }
+            if units.as_mut().is_some_and(|u| !u.at(i)) {
+                return false;
             }
             self.before_op(i, end);
             if ms.pend_on {
@@ -8421,6 +8680,9 @@ impl CudaPlan<'_> {
                     queued += 1;
                 }
             }
+        }
+        if units.as_mut().is_some_and(|u| !u.finish()) {
+            return false;
         }
         if replayed && queue {
             // (The graph's copy nodes, recorded as above.)

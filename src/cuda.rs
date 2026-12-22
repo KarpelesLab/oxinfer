@@ -566,6 +566,20 @@ pub(crate) fn host_states() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
+/// Whether decode plans take the layers of a streamed model that are not resident as streamed
+/// units (`crate::gpu::decode::Graph::units`): their matrices read in place from the mapped
+/// file's pages, each unit entered before its kernels launch and left once they ran, as Metal
+/// does. On a unified-memory device whose GPU walks the host's page tables (a DGX Spark's GB10):
+/// a card with memory of its own would copy every streamed layer over the bus each token, and
+/// its plans decline such graphs (the model's steps stay the host's). `OXINFER_CUDA_STREAM_UNITS=0`
+/// declines them here too.
+pub fn stream_units() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    integrated()
+        && HOST_PAGES.load(Ordering::Relaxed)
+        && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STREAM_UNITS").map_or(true, |v| v != "0"))
+}
+
 /// The system's page size.
 fn page_size() -> usize {
     #[cfg(unix)]
@@ -2663,6 +2677,66 @@ impl CudaBackend {
                 CudaWeight {
                     data,
                     scales,
+                    offsets,
+                    gpr,
+                    gk,
+                    gg: None,
+                }
+            }
+        })
+    }
+
+    /// A weight matrix as [`Self::upload_weight`] describes it, but over the host's own memory
+    /// (no copy): for streamed units ([`stream_units`]), whose kernels read the mapped file's
+    /// pages through the host's page tables. None for what has no device kernels, as there, and
+    /// for data the kernels' vector loads could not take (not 16-byte aligned).
+    fn host_weight(&self, w: &WeightRef) -> Option<CudaWeight> {
+        let at = |p: *const u8| -> Option<u64> { (p as usize).is_multiple_of(16).then_some(p as u64) };
+        Some(match w {
+            WeightRef::Gguf(m) => {
+                let f = match &m.block_scales {
+                    None => 1.0,
+                    Some(bs) if !m.kind.is_float() && bs.rows >= m.n_out && bs.cols >= m.n_in => bs.s[0],
+                    Some(_) => return None,
+                };
+                if !m.n_in.is_multiple_of(32) {
+                    return None;
+                }
+                let k = self.gg_kernels(m.kind)?;
+                CudaWeight {
+                    data: at(m.data.as_ptr())?,
+                    scales: 0,
+                    offsets: 0,
+                    gpr: 0,
+                    gk: 0,
+                    gg: Some((k, m.row_bytes() as u64, f)),
+                }
+            }
+            WeightRef::Bf16(w) => CudaWeight {
+                data: at(w.as_ptr() as *const u8)?,
+                scales: 0,
+                offsets: 0,
+                gpr: 0,
+                gk: 0,
+                gg: None,
+            },
+            WeightRef::Q8(m) => CudaWeight {
+                data: at(m.q.as_ptr() as *const u8)?,
+                scales: at(m.scales.as_ptr() as *const u8)?,
+                offsets: 0,
+                gpr: 0,
+                gk: 0,
+                gg: None,
+            },
+            WeightRef::Q4(m) => {
+                let (mut offsets, mut gpr, mut gk) = (0, 0, 0);
+                if let Some(o) = &m.offsets {
+                    offsets = at(o.v.as_ptr() as *const u8)?;
+                    (gpr, gk) = ((m.n_in / o.group) as u32, (o.group / 32) as u32);
+                }
+                CudaWeight {
+                    data: at(m.q.as_ptr())?,
+                    scales: at(m.scales.as_ptr() as *const u8)?,
                     offsets,
                     gpr,
                     gk,

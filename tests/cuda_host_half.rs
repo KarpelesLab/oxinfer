@@ -11,8 +11,9 @@
 //!   device takes the session back after them: the logits stay within rounding of an f32 host
 //!   session that did the same;
 //! - a model streamed from storage that decodes on the CPU (`gpu::set_stream_decode(false)`:
-//!   no device copies) keeps f32 host caches, as one whose decode plan cannot be built; half
-//!   ones where it decodes on the device (`gpu::session_kv_half`).
+//!   no device copies) keeps f32 host caches, as one whose decode plan cannot be built (on a
+//!   card with memory of its own, streamed weights); half ones where it decodes on the device
+//!   (`gpu::session_kv_half`: a GB10's streamed units, `cuda::stream_units`).
 //!
 //! Skipped without an NVIDIA GPU unless OXINFER_REQUIRE_CUDA=1. Its own test binary: it
 //! installs the process-wide GPU backend.
@@ -188,11 +189,13 @@ fn host_caches_stay_f32_where_the_steps_are_the_hosts() {
     assert!(alike, "inside on_cpu_alike: the device's precision");
     assert!(rows.iter().all(|x| x.is_finite()));
     // Decoding on the device (the default): half while its plan is not known to be
-    // impossible, then as the plan was built. (CUDA's plans decline graphs with streamed
-    // weights: they have no streamed units, their matrices are device copies made when the
-    // plan is built; docs/performance.md, "Streamed weights and CUDA decode plans". This
-    // model, streamed with no resident layer, is all streamed units: its steps are the
-    // host's, and so f32 again.)
+    // impossible, then as the plan was built. (On a card with memory of its own CUDA's plans
+    // decline graphs with streamed weights: a streamed layer would cross the bus every token;
+    // docs/performance.md, "Streamed weights and CUDA decode plans". This model, streamed with
+    // no resident layer, is all streamed units: its steps are the host's, and so f32 again.
+    // On a DGX Spark's GB10, whose GPU reads the host's pages in place, the plans take
+    // streamed units (`cuda::stream_units`) where the matrices are aligned for the kernels'
+    // 16-byte loads: the GGUF form below.)
     assert!(m.kv_half(), "a streamed model to decode on the device: half host caches");
     let mut h = m.new_session();
     m.forward(&mut h, &prompt);
@@ -204,7 +207,34 @@ fn host_caches_stay_f32_where_the_steps_are_the_hosts() {
         plan,
         "half host caches where the plan is, f32 where it cannot be built"
     );
+    if !oxinfer::cuda::stream_units() {
+        assert!(!plan, "a card with memory of its own: no streamed units");
+    }
     drop((h, f));
+    m.set_stream(None);
+    drop(m);
+
+    // The same model as a GGUF file (its data 32-byte aligned), streamed: on a GB10 a decode
+    // plan with streamed units and half host caches; elsewhere declined, f32.
+    let gguf = dir.join("tiny-qwen3-q8_0.gguf");
+    oxinfer::qwen::tiny::write_qwen3_gguf(&dir, &gguf, &|t, _| {
+        (t.starts_with("blk.") && !t.contains("norm")).then_some(oxinfer::ggml::GgmlType::Q8_0)
+    })
+    .unwrap();
+    let files = ModelFiles::open(&gguf, false).unwrap();
+    let mut m = QwenModel::load(oxinfer::config::QwenConfig::load(&gguf).unwrap(), &files, Quant::Bf16).unwrap();
+    let _s = oxinfer::stream::attach_qwen(&mut m, None, &[&files], 0, oxinfer::stream::StreamOptions::default()).unwrap();
+    let mut h = m.new_session();
+    m.forward(&mut h, &prompt);
+    let plan = m.gpu_decode_available();
+    eprintln!("streamed tiny Qwen3 GGUF: a decode plan on the device: {plan}");
+    assert_eq!(
+        plan,
+        oxinfer::cuda::stream_units(),
+        "streamed units where the device reads the host's pages"
+    );
+    assert_eq!(m.kv_half(), plan, "half host caches where the plan is");
+    drop(h);
     m.set_stream(None);
     drop(m);
     std::fs::remove_dir_all(&dir).ok();
