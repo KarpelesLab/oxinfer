@@ -4,7 +4,9 @@
 //! next-token distribution from the f32 run's (the whole vocabulary) and whether their argmax
 //! agrees. Then both generate greedily from the prompt: how many tokens agree before the first
 //! difference. `cargo run --release --example kv_half_check -- MODEL TEXT_FILE [PROMPT_TOKENS]
-//! [TOKENS] [q8|q4]` (a Qwen-family or Llama GGUF / checkpoint; defaults 2048 and 256).
+//! [TOKENS] [q8|q4] [--gpu]` (a Qwen-family or Llama GGUF / checkpoint; defaults 2048 and 256).
+//! With `--gpu`, both runs on the GPU backend, its device copies of the caches as f32 rows and
+//! as half ones (`gpu_kv`, [`oxinfer::gpu::set_kv_half`]; the host's caches f32 in both).
 
 use oxinfer::model::Quant;
 use oxinfer::qwen::QwenModel;
@@ -37,6 +39,8 @@ fn run(m: &QwenModel, prompt: &[u32], feed: &[u32]) -> (Vec<Vec<f32>>, Vec<u32>)
     for &t in feed {
         rows.push(m.forward(&mut s, &[t]));
     }
+    // (One session's caches at a time: a GPU's copies of two long ones may not fit.)
+    drop(s);
     let mut s = m.new_session();
     let mut l = m.forward(&mut s, prompt);
     let mut out = Vec::with_capacity(feed.len());
@@ -49,8 +53,10 @@ fn run(m: &QwenModel, prompt: &[u32], feed: &[u32]) -> (Vec<Vec<f32>>, Vec<u32>)
 }
 
 fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let usage = "usage: kv_half_check MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS] [q8|q4]";
+    let args = std::env::args().skip(1);
+    let usage = "usage: kv_half_check MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS] [q8|q4] [--gpu]";
+    let gpu = std::env::args().any(|a| a == "--gpu");
+    let mut args = args.filter(|a| a != "--gpu");
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
     let np: usize = args.next().map_or(Ok(2048), |s| s.parse())?;
@@ -66,10 +72,22 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(ids.len() >= np + n, "the text has {} tokens, fewer than {}", ids.len(), np + n);
     let (prompt, feed) = (&ids[..np], &ids[np..np + n]);
     let files = ModelFiles::open(&path, true)?;
-    let mut m = QwenModel::load(oxinfer::config::QwenConfig::load(&path)?, &files, quant)?;
-    let (full, gf) = run(&m, prompt, feed);
-    m.set_kv_half(true)?;
-    let (half, gh) = run(&m, prompt, feed);
+    let load = || QwenModel::load(oxinfer::config::QwenConfig::load(&path)?, &files, quant);
+    let (full, gf, half, gh);
+    if gpu {
+        oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
+        anyhow::ensure!(oxinfer::gpu::active().is_some(), "no GPU backend");
+        // (The plans read the setting when they are made: a model of its own each.)
+        oxinfer::gpu::set_kv_half(Some(false));
+        (full, gf) = run(&load()?, prompt, feed);
+        oxinfer::gpu::set_kv_half(Some(true));
+        (half, gh) = run(&load()?, prompt, feed);
+    } else {
+        let mut m = load()?;
+        (full, gf) = run(&m, prompt, feed);
+        m.set_kv_half(true)?;
+        (half, gh) = run(&m, prompt, feed);
+    }
     let k: Vec<f64> = full.iter().zip(&half).map(|(p, q)| kl(p, q)).collect();
     let agree = full.iter().zip(&half).filter(|(p, q)| argmax(p) == argmax(q)).count();
     let mut s = k.clone();
