@@ -78,18 +78,28 @@ impl NemotronModel<'_> {
 
     /// The bytes `w` gives each block's weights (every expert).
     fn hybrid_weights(&self, w: &dyn Fn(&crate::model::Lin) -> usize) -> Vec<u64> {
-        let mlp = |m: &super::Mlp| w(&m.up) + w(&m.down);
-        self.layers
-            .iter()
-            .map(|l| {
-                (match &l.mixer {
-                    Mixer::Mamba(m) => w(&m.in_proj) + w(&m.out_proj),
-                    Mixer::Attn(a) => w(&a.q) + w(&a.k) + w(&a.v) + w(&a.o),
-                    Mixer::Moe(m) => mlp(&m.shared) + m.up.iter().chain(&m.down).map(w).sum::<usize>(),
-                    Mixer::Mlp(m) => mlp(m),
-                }) as u64
-            })
+        (0..self.layers.len())
+            .map(|l| self.hybrid_lins(l).iter().map(|x| w(x) as u64).sum())
             .collect()
+    }
+
+    /// Block `l`'s weights a split's plans read (every expert).
+    fn hybrid_lins(&self, l: usize) -> Vec<&crate::model::Lin<'_>> {
+        match &self.layers[l].mixer {
+            Mixer::Mamba(m) => vec![&m.in_proj, &m.out_proj],
+            Mixer::Attn(a) => vec![&a.q, &a.k, &a.v, &a.o],
+            Mixer::Moe(m) => [&m.shared.up, &m.shared.down]
+                .into_iter()
+                .chain(m.up.iter().chain(&m.down))
+                .collect(),
+            Mixer::Mlp(m) => vec![&m.up, &m.down],
+        }
+    }
+
+    /// Frees the device copies of the weights of blocks `0..upto`, the host's side of the
+    /// split in use (`crate::gpu::decode::hybrid_release`).
+    fn hybrid_release(&self, upto: usize) {
+        crate::gpu::decode::hybrid_release((0..upto.min(self.layers.len())).flat_map(|l| self.hybrid_lins(l)));
     }
 
     /// The bytes of each block's weights and of the head that the device holds already
@@ -205,6 +215,7 @@ impl NemotronModel<'_> {
         };
         match built {
             Split::Built((from, (s, p))) => {
+                self.hybrid_release(from);
                 eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
                 Split::Built(Hybrid {
                     from,
@@ -214,6 +225,7 @@ impl NemotronModel<'_> {
                 })
             }
             Split::NoRoom => {
+                self.hybrid_release(nl);
                 eprintln!("[device: {why}, and has no room for a split now: the host runs it until there is]");
                 Split::NoRoom
             }
@@ -258,6 +270,7 @@ impl NemotronModel<'_> {
         });
         match built {
             Split::Built((from, (s, p))) => {
+                self.hybrid_release(from);
                 eprintln!(
                     "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
                     cur.from
@@ -272,6 +285,7 @@ impl NemotronModel<'_> {
                 })
             }
             _ => {
+                self.hybrid_release(cur.from);
                 crate::gpu::decode::release_uploads();
                 Relook::NoRoom
             }

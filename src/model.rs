@@ -732,11 +732,70 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
         .collect())
 }
 
+/// A weight's device copy ([`Lin`]): sent up the first time it is asked for and kept, as a
+/// `OnceLock` would, until [`Self::reset`] frees it (a split between host and device whose
+/// layer went to the host: the copy held the card's memory for the model's life). The first
+/// of two threads uploading at once keeps its copy, the other's is freed.
+#[derive(Default)]
+pub(crate) struct DevSlot(std::sync::atomic::AtomicPtr<Option<crate::gpu::DeviceWeight>>);
+
+impl DevSlot {
+    /// The copy, once asked for (`Some(None)`: the device took none).
+    pub(crate) fn get(&self) -> Option<&Option<crate::gpu::DeviceWeight>> {
+        let p = self.0.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: a non-null pointer is a box this slot owns, freed only by `reset` (whose
+        // caller holds no reference from here) or drop.
+        (!p.is_null()).then(|| unsafe { &*p })
+    }
+
+    /// The copy, `w` when the slot had none (else `w` is dropped).
+    pub(crate) fn get_or_init(&self, w: Option<crate::gpu::DeviceWeight>) -> &Option<crate::gpu::DeviceWeight> {
+        use std::sync::atomic::Ordering;
+        let b = Box::into_raw(Box::new(w));
+        match self
+            .0
+            .compare_exchange(std::ptr::null_mut(), b, Ordering::AcqRel, Ordering::Acquire)
+        {
+            // SAFETY: as in `get`.
+            Ok(_) => unsafe { &*b },
+            Err(cur) => {
+                // SAFETY: `b` was never shared.
+                drop(unsafe { Box::from_raw(b) });
+                // SAFETY: as in `get`.
+                unsafe { &*cur }
+            }
+        }
+    }
+
+    /// Frees the copy (the next ask sends the weight up again): whether there was one.
+    ///
+    /// # Safety
+    ///
+    /// No reference [`Self::get`] or [`Self::get_or_init`] gave may be in use, nor anything
+    /// made from it that reads the device memory (a decode plan built on it).
+    pub(crate) unsafe fn reset(&self) -> bool {
+        let p = self.0.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if p.is_null() {
+            return false;
+        }
+        // SAFETY: the slot owned it; the caller holds no reference to it.
+        let w = unsafe { Box::from_raw(p) };
+        w.is_some()
+    }
+}
+
+impl Drop for DevSlot {
+    fn drop(&mut self) {
+        // SAFETY: `&mut self`: no reference from the slot is alive.
+        unsafe { self.reset() };
+    }
+}
+
 /// A linear layer's weight `[n_out, n_in]`: bf16 (borrowed from the checkpoint or owned) or
 /// quantized, plus lazily created device-side state when an accelerator backend is active.
 pub struct Lin<'a> {
     pub w: Weight<'a>,
-    dev: std::sync::OnceLock<Option<crate::gpu::DeviceWeight>>,
+    dev: DevSlot,
     /// Device state is created per call and dropped right after (see `set_transient_device`).
     transient: std::sync::atomic::AtomicBool,
     /// A runtime LoRA update added to the output while its adapter is switched on.
@@ -791,7 +850,7 @@ impl<'a> Lin<'a> {
         // SAFETY: the PhantomData ties the borrow to 'a, so `w` outlives this Lin.
         Self {
             w: Weight::Bf16(unsafe { crate::quant::QBuf::borrowed(w) }, std::marker::PhantomData),
-            dev: std::sync::OnceLock::new(),
+            dev: DevSlot::default(),
             transient: std::sync::atomic::AtomicBool::new(false),
             lora: None,
             fold: None,
@@ -801,7 +860,7 @@ impl<'a> Lin<'a> {
     pub fn bf16_owned(w: crate::quant::PageVec<u16>) -> Self {
         Self {
             w: Weight::Bf16(w.into(), std::marker::PhantomData),
-            dev: std::sync::OnceLock::new(),
+            dev: DevSlot::default(),
             transient: std::sync::atomic::AtomicBool::new(false),
             lora: None,
             fold: None,
@@ -810,7 +869,7 @@ impl<'a> Lin<'a> {
     pub fn q8(m: QMatrix) -> Self {
         Self {
             w: Weight::Q8(m),
-            dev: std::sync::OnceLock::new(),
+            dev: DevSlot::default(),
             transient: std::sync::atomic::AtomicBool::new(false),
             lora: None,
             fold: None,
@@ -819,7 +878,7 @@ impl<'a> Lin<'a> {
     pub fn q4(m: Q4Matrix) -> Self {
         Self {
             w: Weight::Q4(m),
-            dev: std::sync::OnceLock::new(),
+            dev: DevSlot::default(),
             transient: std::sync::atomic::AtomicBool::new(false),
             lora: None,
             fold: None,
@@ -829,7 +888,7 @@ impl<'a> Lin<'a> {
     pub fn gguf(m: GgufMatrix) -> Self {
         Self {
             w: Weight::Gguf(m),
-            dev: std::sync::OnceLock::new(),
+            dev: DevSlot::default(),
             transient: std::sync::atomic::AtomicBool::new(false),
             lora: None,
             fold: None,
@@ -858,6 +917,18 @@ impl<'a> Lin<'a> {
         } else {
             0
         }
+    }
+    /// Frees the device copy of this weight (a split between host and device whose layer
+    /// went to the host, [`crate::gpu::decode::hybrid_build`]): the next ask sends it up
+    /// again. Whether there was one.
+    ///
+    /// # Safety
+    ///
+    /// No reference [`Self::device_weight`] (or its kin) gave may be in use, nor a decode
+    /// plan built on it.
+    pub(crate) unsafe fn release_device(&self) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.dev.reset() }
     }
     /// The memory this weight reads, as `(address, length)` spans (for weight streaming).
     pub fn mem_ranges(&self) -> Vec<(usize, usize)> {
@@ -912,7 +983,7 @@ impl<'a> Lin<'a> {
                 None
             }
             // (Two threads at once: the first one's stays, the other's is freed.)
-            w => self.dev.get_or_init(|| w).as_ref(),
+            w => self.dev.get_or_init(w).as_ref(),
         }
     }
     /// Device-side state for this layer on the active accelerator, whatever the op size (callers
@@ -1031,7 +1102,7 @@ impl<'a> Lin<'a> {
             }
             Weight::Gguf(_) => Weight::Q8(crate::quant::quantize_f32(&w, n_out, n_in)),
         };
-        self.dev = std::sync::OnceLock::new();
+        self.dev = DevSlot::default();
         Ok(true)
     }
     /// The runtime LoRA update attached, on or off (accelerator engines copy it).
@@ -2346,6 +2417,45 @@ impl LayerCache {
             self.len = len;
         }
         self.aux.truncate(len * self.aux_dim);
+    }
+}
+
+#[cfg(test)]
+mod dev_slot_tests {
+    use super::DevSlot;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A weight's device copy: kept once made (a second one freed), freed by a reset, made
+    /// again after it, freed with the slot.
+    #[test]
+    fn a_device_copy_is_kept_until_released() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let copy = || Some(Box::new(Counted(freed.clone())) as crate::gpu::DeviceWeight);
+        let s = DevSlot::default();
+        assert!(s.get().is_none());
+        assert!(s.get_or_init(copy()).is_some());
+        assert!(s.get_or_init(copy()).is_some());
+        assert_eq!(freed.load(Ordering::Relaxed), 1, "the second copy");
+        // SAFETY: no reference from the slot is in use.
+        assert!(unsafe { s.reset() });
+        assert_eq!(freed.load(Ordering::Relaxed), 2, "the copy reset");
+        assert!(s.get().is_none());
+        // SAFETY: as above.
+        assert!(!unsafe { s.reset() });
+        assert!(s.get_or_init(None).is_none());
+        // SAFETY: as above.
+        assert!(!unsafe { s.reset() }, "a slot that took no copy frees none");
+        assert!(s.get_or_init(copy()).is_some());
+        drop(s);
+        assert_eq!(freed.load(Ordering::Relaxed), 3, "the copy, with its slot");
     }
 }
 

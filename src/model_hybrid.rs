@@ -73,16 +73,25 @@ impl Model<'_> {
 
     /// The bytes `w` gives each layer's weights (every expert).
     fn hybrid_weights(&self, w: &dyn Fn(&crate::model::Lin) -> usize) -> Vec<u64> {
-        self.layers
-            .iter()
-            .map(|l| {
-                let mut b: usize = l.dense_lins().iter().map(|x| w(x)).sum();
-                if let Some(m) = &l.moe {
-                    b += m.experts.lins().iter().flatten().map(|x| w(x)).sum::<usize>();
-                }
-                b as u64
-            })
+        (0..self.layers.len())
+            .map(|l| self.hybrid_lins(l).iter().map(|x| w(x) as u64).sum())
             .collect()
+    }
+
+    /// Layer `l`'s weights a split's plans read (every expert).
+    fn hybrid_lins(&self, l: usize) -> Vec<&crate::model::Lin<'_>> {
+        let l = &self.layers[l];
+        let mut v = l.dense_lins();
+        if let Some(m) = &l.moe {
+            v.extend(m.experts.lins().into_iter().flatten());
+        }
+        v
+    }
+
+    /// Frees the device copies of the weights of layers `0..upto`, the host's side of the
+    /// split in use (`crate::gpu::decode::hybrid_release`).
+    fn hybrid_release(&self, upto: usize) {
+        crate::gpu::decode::hybrid_release((0..upto.min(self.layers.len())).flat_map(|l| self.hybrid_lins(l)));
     }
 
     /// The bytes of each layer's weights and of the head that the device holds already
@@ -231,6 +240,7 @@ impl Model<'_> {
         };
         match built {
             Split::Built((from, (s, p))) => {
+                self.hybrid_release(from);
                 eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
                 Split::Built(Hybrid {
                     from,
@@ -240,6 +250,7 @@ impl Model<'_> {
                 })
             }
             Split::NoRoom => {
+                self.hybrid_release(nl);
                 eprintln!("[device: {why}, and has no room for a split now: the host runs it until there is]");
                 Split::NoRoom
             }
@@ -284,6 +295,7 @@ impl Model<'_> {
         });
         match built {
             Split::Built((from, (s, p))) => {
+                self.hybrid_release(from);
                 eprintln!(
                     "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
                     cur.from
@@ -298,6 +310,7 @@ impl Model<'_> {
                 })
             }
             _ => {
+                self.hybrid_release(cur.from);
                 crate::gpu::decode::release_uploads();
                 Relook::NoRoom
             }

@@ -2277,6 +2277,30 @@ pub(crate) fn hybrid_less(layer: &[u64], resident: &[u64]) -> Vec<u64> {
         .collect()
 }
 
+/// Frees the device copies of `lins`, the weights of the layers a split between host and
+/// device runs on the host ([`hybrid_build`]'s result; all of them while the model waits for
+/// room): a build that found no room, a split that grew or the room's probe sent them up, and
+/// the model kept them for its life, so that a split that gave layers back to the host still
+/// held their weights on the card. The bytes freed.
+///
+/// Only for those layers, once the split's plans are built (or found no room): no plan reads
+/// them (a split's plans are of its device layers; a split that grows keeps the old one's,
+/// and the new one has more), and the split's host passes run under
+/// [`crate::gpu::cpu_scope`], sending no weight to the device.
+pub(crate) fn hybrid_release<'b, 'c: 'b>(lins: impl IntoIterator<Item = &'b crate::model::Lin<'c>>) -> u64 {
+    let mut freed = 0u64;
+    for l in lins {
+        // SAFETY: see above: no reference to the copy, nor a plan built on it, is in use.
+        if unsafe { l.release_device() } {
+            freed += l.bytes() as u64;
+        }
+    }
+    if freed > 0 && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!("[hybrid: {} MB of the host layers' weights freed on the device]", freed >> 20);
+    }
+    freed
+}
+
 /// How [`hybrid_build`] looks at the card's free memory again: the first of the layers
 /// before `upto` whose counted bytes the free memory holds besides `beside` bytes
 /// ([`hybrid_from`]), less what the device holds of them already (`resident`: per layer and

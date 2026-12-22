@@ -2936,17 +2936,27 @@ impl<'a> QwenModel<'a> {
 
     /// The bytes `w` gives each layer's weights (attention or Gated DeltaNet, every expert).
     fn hybrid_weights(&self, w: &dyn Fn(&Lin) -> usize) -> Vec<u64> {
-        self.layers
-            .iter()
-            .map(|l| {
-                let mix = match &l.mixer {
-                    Mixer::Attn(a) => a.lins().iter().map(|x| w(x)).sum(),
-                    Mixer::Gdn(g) => [&g.qkv, &g.z, &g.b, &g.a, &g.out].iter().map(|x| w(x)).sum(),
-                    _ => 0,
-                };
-                (mix + l.ffn.lins().iter().map(|x| w(x)).sum::<usize>()) as u64
-            })
+        (0..self.layers.len())
+            .map(|l| self.hybrid_lins(l).iter().map(|x| w(x) as u64).sum())
             .collect()
+    }
+
+    /// Layer `l`'s weights a split's plans read (attention or Gated DeltaNet, every expert).
+    fn hybrid_lins(&self, l: usize) -> Vec<&Lin<'a>> {
+        let l = &self.layers[l];
+        let mut v = match &l.mixer {
+            Mixer::Attn(a) => a.lins(),
+            Mixer::Gdn(g) => vec![&g.qkv, &g.z, &g.b, &g.a, &g.out],
+            _ => Vec::new(),
+        };
+        v.extend(l.ffn.lins());
+        v
+    }
+
+    /// Frees the device copies of the weights of layers `0..upto`, the host's side of the
+    /// split in use (`crate::gpu::decode::hybrid_release`).
+    fn hybrid_release(&self, upto: usize) {
+        crate::gpu::decode::hybrid_release((0..upto.min(self.layers.len())).flat_map(|l| self.hybrid_lins(l)));
     }
 
     /// The bytes of each layer's weights and of the head that the device holds already
@@ -3056,6 +3066,7 @@ impl<'a> QwenModel<'a> {
         });
         match built {
             Split::Built((from, (s, p))) => {
+                self.hybrid_release(from);
                 eprintln!(
                     "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
                     cur.from
@@ -3070,6 +3081,7 @@ impl<'a> QwenModel<'a> {
                 })
             }
             _ => {
+                self.hybrid_release(cur.from);
                 crate::gpu::decode::release_uploads();
                 Relook::NoRoom
             }
@@ -3139,6 +3151,7 @@ impl<'a> QwenModel<'a> {
         };
         match built {
             Split::Built((from, (s, p))) => {
+                self.hybrid_release(from);
                 eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
                 Split::Built(Hybrid {
                     from,
@@ -3148,6 +3161,7 @@ impl<'a> QwenModel<'a> {
                 })
             }
             Split::NoRoom => {
+                self.hybrid_release(nl);
                 eprintln!("[device: {why}, and has no room for a split now: the host runs it until there is]");
                 Split::NoRoom
             }
