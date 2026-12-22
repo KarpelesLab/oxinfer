@@ -2698,11 +2698,15 @@ impl ChatFormat for MiniMax01Chat {
     fn tool_results(&self, results: &[ToolResult], _think: bool) -> String {
         let mut s = format!("{}\n", Self::EOS);
         if self.m1 {
-            s.push_str("<beginning_of_sentence>tool name=tools\n");
+            // A turn a result, as the template writes a `tool` message each.
             for r in results {
-                s.push_str(&format!("tool name: {}\ntool result: {}\n\n", r.name, r.content));
+                s.push_str(&format!(
+                    "<beginning_of_sentence>tool name=tools\ntool name: {}\ntool result: {}\n\n{}\n",
+                    r.name,
+                    r.content,
+                    Self::EOS
+                ));
             }
-            s.push_str(&format!("{}\n", Self::EOS));
         } else {
             for r in results {
                 s.push_str(&format!(

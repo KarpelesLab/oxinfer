@@ -2459,6 +2459,18 @@ mod template_match {
         }
     }
 
+    /// MiniMax-M1: each result a `tool` turn of its own, as its template writes a `tool` message
+    /// each. Before: the results of a round in one turn.
+    #[test]
+    fn minimax_m1_a_turn_a_result() {
+        let fmt = chat::MiniMax01Chat::for_template("{{ '<begin_of_document>' }}<beginning_of_sentence>");
+        let results = [ToolResult::new("get_weather", "Sunny"), ToolResult::new("get_time", "09:00")];
+        assert_eq!(
+            fmt.tool_results(&results, false),
+            "<end_of_sentence>\n<beginning_of_sentence>tool name=tools\ntool name: get_weather\ntool result: Sunny\n\n<end_of_sentence>\n<beginning_of_sentence>tool name=tools\ntool name: get_time\ntool result: 09:00\n\n<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+        );
+    }
+
     /// A call with its reasoning (sent back by the client), its result.
     fn reasoned_call() -> Vec<Message> {
         vec![
