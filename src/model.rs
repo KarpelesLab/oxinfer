@@ -12,6 +12,8 @@ use anyhow::{Context, Result, bail};
 
 #[path = "model_gpu.rs"]
 mod gpu_dec;
+#[path = "model_hybrid.rs"]
+mod gpu_hybrid;
 
 /// Weight precision for the streamed (linear) weights.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1684,6 +1686,10 @@ pub struct Model<'a> {
     stream: Option<crate::stream::StreamHook>,
     /// Single-token decoding on the GPU (see `model_gpu.rs`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
+    /// A model too large for the card: its first layers on the host, the rest on the device
+    /// (`gpu_hybrid::Hybrid`), decided at the first plan asked for and looked at again while it
+    /// runs.
+    hybrid: crate::gpu::decode::HybridCell<gpu_hybrid::Hybrid>,
     /// Streamed with on-demand experts: GPU or CPU decoding, measured (see `DeviceChoice`).
     stream_choice: crate::gpu::decode::DeviceChoice,
     /// The int8 planes the CPU's decode kernels round this model's activations to
@@ -2657,6 +2663,7 @@ impl<'a> Model<'a> {
             inv_freq_full,
             stream: None,
             gpu_plans: Default::default(),
+            hybrid: Default::default(),
             stream_choice: Default::default(),
             act_planes,
             prompt_gemm,
@@ -2667,6 +2674,7 @@ impl<'a> Model<'a> {
     /// attached adapters changed, since the plans hold their side paths.
     pub(crate) fn reset_gpu_plans(&mut self) {
         self.gpu_plans = Default::default();
+        self.hybrid = Default::default();
     }
 
     /// Attaches the modules of a runtime LoRA adapter (see `crate::lora`) to the attention and
@@ -3058,16 +3066,34 @@ impl<'a> Model<'a> {
     }
 
     fn forward_hidden_cpu(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        self.forward_cpu_part(sess, tokens, mm, None, self.cfg.num_hidden_layers)
+    }
+
+    /// [`Self::forward_hidden_cpu`] of part of the layers, those of a hybrid pass
+    /// (`gpu_hybrid`): with `back` (the first layer and the residual stream entering it,
+    /// `[t, hidden]`), from that layer; before `upto` alone, the residual stream after them
+    /// (not normed, the session's position unchanged).
+    pub(crate) fn forward_cpu_part(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        back: Option<(usize, Vec<f32>)>,
+        upto: usize,
+    ) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        let whole = back.is_none() && upto == self.cfg.num_hidden_layers;
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         // MLPs that read quantized inputs, on Metal ([`QuantizedProducts`]): float32 products
         // (`gpu::exact`) or none where asked, else the device's half-precision ones.
         let products = self.metal_quantized_products();
-        let _cpu = crate::gpu::cpu_scope(products == Some(QuantizedProducts::Cpu));
+        // (A hybrid model's host passes: no product on the device, which would copy a host
+        // layer's weights into the room its device layers need.)
+        let _cpu = crate::gpu::cpu_scope(products == Some(QuantizedProducts::Cpu) || !whole || self.hybrid.is_split());
         let _exact = crate::gpu::exact_scope(products == Some(QuantizedProducts::Float32));
-        if t > 1 {
+        if t > 1 && whole {
             let _ = self.gpu_plan();
         }
         let cfg = &self.cfg;
@@ -3088,26 +3114,33 @@ impl<'a> Model<'a> {
             s.need_ranges(&rows);
         }
         // Token embeddings, scaled by sqrt(hidden) (Muse Glimmer: as stored, normed below).
-        let mut x = vec![0f32; t * h];
+        let from = back.as_ref().map_or(0, |b| b.0);
+        let mut x = match back {
+            Some((_, x)) => x,
+            None => vec![0f32; t * h],
+        };
         let scale = if cfg.glimmer { 1.0 } else { (h as f32).sqrt() };
-        for_chunks(&mut x, h, par, |ti, row| {
-            self.embed.row(tokens[ti] as usize, row);
-            if scale != 1.0 {
-                row.iter_mut().for_each(|v| *v *= scale);
-            }
-        });
-        // Multimodal soft tokens replace the placeholder embeddings; PLE uses the pad token there.
         let mut ple_tokens: Vec<u32> = tokens.to_vec();
-        for &(i, emb) in mm {
-            debug_assert!(i < t && emb.len() == h);
-            x[i * h..(i + 1) * h].copy_from_slice(emb);
-            ple_tokens[i] = 0;
+        if from == 0 {
+            for_chunks(&mut x, h, par, |ti, row| {
+                self.embed.row(tokens[ti] as usize, row);
+                if scale != 1.0 {
+                    row.iter_mut().for_each(|v| *v *= scale);
+                }
+            });
+            // Multimodal soft tokens replace the placeholder embeddings; PLE uses the pad token
+            // there.
+            for &(i, emb) in mm {
+                debug_assert!(i < t && emb.len() == h);
+                x[i * h..(i + 1) * h].copy_from_slice(emb);
+                ple_tokens[i] = 0;
+            }
+            self.embed_in(&mut x);
         }
-        self.embed_in(&mut x);
         let tokens = &ple_tokens[..];
 
-        // Per-layer embeddings: [t, nl, p]
-        let pli: Option<Vec<f32>> = self.ple.as_ref().map(|ple| {
+        // Per-layer embeddings: [t, nl, p] (a hybrid model has none).
+        let pli: Option<Vec<f32>> = self.ple.as_ref().filter(|_| from == 0).map(|ple| {
             let p = cfg.hidden_size_per_layer_input;
             let mut proj = vec![0f32; t * nl * p];
             let unit = crate::stream::enter(&self.stream, 0);
@@ -3161,7 +3194,7 @@ impl<'a> Model<'a> {
         if let Some(iv) = &iv {
             iv.point(0, &mut x, h, start);
         }
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
             let _unit = crate::stream::enter(&self.stream, self.layer_unit(l));
             let rope = if layer.sliding { &rope_s } else { &rope_f };
             self.layer_forward(l, layer, &mut x, t, start, pli.as_deref(), sess, rope, ext.as_deref(), iv.as_ref());
@@ -3173,7 +3206,10 @@ impl<'a> Model<'a> {
             }
         }
 
-        // Final norm.
+        // Final norm (not after a hybrid pass's host layers).
+        if upto < nl {
+            return x;
+        }
         rmsnorm_f32w_rows_inplace(&mut x, h, &self.final_norm, eps);
         sess.pos += t;
         x

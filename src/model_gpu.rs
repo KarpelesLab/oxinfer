@@ -21,7 +21,7 @@ impl<'a> Model<'a> {
     /// [`Self::gpu_graph`], plus for multi-token plans (`multi`: layers whose outputs to capture)
     /// the copies of those layers' outputs.
     fn gpu_graph_with<'s>(&'s self, lay: Option<&crate::intervene::GpuLayout>, multi: Option<&[usize]>) -> Option<Graph<'s>> {
-        self.gpu_graph_mode(lay, multi, false, 0..self.cfg.num_hidden_layers)
+        self.gpu_graph_mode(lay, multi, false, 0..self.cfg.num_hidden_layers, false)
     }
 
     /// [`Self::gpu_graph_with`]; `prefill`: for a prefill plan (`Backend::decode_plan_prefill`):
@@ -29,18 +29,26 @@ impl<'a> Model<'a> {
     /// - the first ones (a prefill plan): the hidden output is the residual after the last;
     /// - the last ones: the input is that residual followed by the scaled token embedding (the
     ///   per-layer embeddings' projection reads it), and the second input the token's PLE row.
-    fn gpu_graph_mode<'s>(
+    ///
+    /// `hybrid`: the last layers of a model split between host and device (`gpu_hybrid`): the
+    /// input is the residual alone (no per-layer embeddings), and the caches are those of
+    /// these layers only (none of them reads an earlier layer's).
+    pub(super) fn gpu_graph_mode<'s>(
         &'s self,
         lay: Option<&crate::intervene::GpuLayout>,
         multi: Option<&[usize]>,
         prefill: bool,
         layers: std::ops::Range<usize>,
+        hybrid: bool,
     ) -> Option<Graph<'s>> {
         let cfg = &self.cfg;
         if cfg.bidirectional() {
             return None;
         }
         let (from, upto) = (layers.start, layers.end);
+        if hybrid && (from == 0 || upto < cfg.num_hidden_layers || self.ple.is_some()) {
+            return None;
+        }
         let part = from > 0 || upto < cfg.num_hidden_layers;
         if part && (lay.is_some() || multi.is_some_and(|m| !m.is_empty()) || from >= upto || (from > 0) == (upto < cfg.num_hidden_layers)) {
             return None;
@@ -160,13 +168,17 @@ impl<'a> Model<'a> {
             g.gate = Some(std::sync::Arc::new(s.clone()));
         }
         // (The last layers: the residual, then the token embedding.)
-        let x = g.buf(if from > 0 { 2 * h } else { h });
-        let emb_in = if from > 0 { x.at(h) } else { x };
-        if from > 0 {
+        let x = g.buf(if from > 0 && !hybrid { 2 * h } else { h });
+        let emb_in = if from > 0 && !hybrid { x.at(h) } else { x };
+        if from > 0 && !hybrid {
             g.n_input = 2 * h;
         }
-        // Plans of every part of the model share slots.
-        g.layout_key = Some(self.final_norm.as_ptr() as usize);
+        // Plans of every part of the model share slots (a hybrid split's those of its own).
+        g.layout_key = Some(if hybrid {
+            self.layers[from].ln_in.as_ptr() as usize
+        } else {
+            self.final_norm.as_ptr() as usize
+        });
         let hn = g.buf(h);
         let qkv = g.buf(nh * max_hd + 2 * max_kv * max_hd);
         let qo = g.buf(nh * max_hd);
@@ -273,7 +285,7 @@ impl<'a> Model<'a> {
         // KV cache slots: the layers that own a cache, in layer order (as `Session::caches`).
         let mut slot = vec![usize::MAX; nl];
         for (l, layer) in self.layers.iter().enumerate() {
-            if layer.own_kv {
+            if layer.own_kv && (!hybrid || l >= from) {
                 slot[l] = g.kv.len();
                 g.kv.push((layer.n_kv, layer.hd));
                 // (The layers sharing it are of its kind: the window is theirs too.)
@@ -637,7 +649,7 @@ impl<'a> Model<'a> {
 
     /// Whether decode steps may run on the device: GPU decoding is on, and streamed weights (if
     /// any) may be decoded there ([`crate::gpu::stream_decode_enabled`]).
-    fn gpu_decode_on(&self) -> bool {
+    pub(super) fn gpu_decode_on(&self) -> bool {
         // (Not under `gpu::on_cpu` nor on a device that failed its check: a plan built before
         // would run there all the same, and the device check's CPU reference was the device.)
         crate::gpu::decode_enabled() && !crate::gpu::withheld() && (self.stream.is_none() || crate::gpu::stream_decode_enabled())
@@ -665,7 +677,8 @@ impl<'a> Model<'a> {
 
     /// The plan for an intervention layout (None: without interventions).
     fn gpu_plan_for(&self, lay: Option<&crate::intervene::GpuLayout>) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
-        if !self.gpu_decode_on() {
+        // (A model split between host and device has no plan of all of its layers.)
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         self.gpu_plans.get(lay.map_or(0, |l| l.signature()), || {
@@ -679,7 +692,7 @@ impl<'a> Model<'a> {
     /// (`fast`: on the batched fast-verification kernels, see
     /// [`crate::gpu::Backend::decode_plan_multi_fast`]).
     fn gpu_multi_plan(&self, layers: &[usize], tokens: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
-        if !self.gpu_decode_on() {
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         let fast = fast && tokens > 1;
@@ -708,7 +721,7 @@ impl<'a> Model<'a> {
     /// The plan copies out the residual after each of `cap` (layer indices, sorted): the
     /// features a speculative draft reads ([`crate::dspark::Target::forward_feats`]).
     fn gpu_prefill_plan(&self, cap: &[usize]) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
-        if !self.gpu_decode_on() {
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         // MLPs that read quantized inputs, on Metal, asked for float32 products or none
@@ -723,7 +736,7 @@ impl<'a> Model<'a> {
         self.gpu_plans.get(key, || {
             let be = crate::gpu::active()?;
             let plan = self
-                .gpu_graph_mode(None, Some(cap), true, 0..self.cfg.num_hidden_layers)
+                .gpu_graph_mode(None, Some(cap), true, 0..self.cfg.num_hidden_layers, false)
                 .and_then(|g| be.decode_plan_prefill(&g, tokens));
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!("[gpu prefill plan: {}]", if plan.is_some() { "built" } else { "none" });
@@ -743,6 +756,10 @@ impl<'a> Model<'a> {
         let t = tokens.len();
         if sess.iv.active() || !sess.capture.is_empty() || self.stream.is_some() || self.cfg.bidirectional() {
             return None;
+        }
+        // A model too large for the card: the host's layers, then the device's (`gpu_hybrid`).
+        if let Some(hy) = self.hybrid() {
+            return cap.is_empty().then(|| self.hybrid_prefill(&hy, sess, tokens))?;
         }
         let plan = self.gpu_prefill_plan(cap)?;
         let n = plan.tokens();
@@ -856,18 +873,18 @@ impl<'a> Model<'a> {
         std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
         std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
     )> {
-        if !self.gpu_decode_on() {
+        if !self.gpu_decode_on() || self.hybrid().is_some() {
             return None;
         }
         let tokens = crate::qwen::prefill_plan_tokens();
         let nl = self.cfg.num_hidden_layers;
         let first = self.gpu_plans.get((1u64 << 60) | ((split as u64) << 32) | tokens as u64, || {
             let be = crate::gpu::active()?;
-            be.decode_plan_prefill(&self.gpu_graph_mode(None, Some(&[]), true, 0..split)?, tokens)
+            be.decode_plan_prefill(&self.gpu_graph_mode(None, Some(&[]), true, 0..split, false)?, tokens)
         })?;
         let rest = self.gpu_plans.get((1u64 << 59) | split as u64, || {
             let be = crate::gpu::active()?;
-            be.decode_plan(&self.gpu_graph_mode(None, None, false, split..nl)?)
+            be.decode_plan(&self.gpu_graph_mode(None, None, false, split..nl, false)?)
         })?;
         Some((first, rest))
     }
@@ -1002,7 +1019,7 @@ impl<'a> Model<'a> {
 
     /// RoPE cos / sin rows of `m` positions from `pos`, per table (sliding, full), as the GPU
     /// plans read them.
-    fn rope_rows(&self, pos: usize, m: usize) -> Vec<f32> {
+    pub(super) fn rope_rows(&self, pos: usize, m: usize) -> Vec<f32> {
         let positions: Vec<usize> = (pos..pos + m).collect();
         let mut cs = Vec::new();
         for f in [&self.inv_freq_sliding, &self.inv_freq_full] {
@@ -1074,6 +1091,9 @@ impl<'a> Model<'a> {
         let t = tokens.len();
         if t == 0 || t > 16 || sess.iv.active() || layers.contains(&0) || self.cfg.bidirectional() {
             return None;
+        }
+        if let Some(hy) = self.hybrid() {
+            return layers.is_empty().then(|| self.hybrid_verify(&hy, sess, tokens, fast))?;
         }
         let mut cap: Vec<usize> = layers.iter().map(|&l| l - 1).collect();
         cap.sort_unstable();
@@ -1241,6 +1261,10 @@ impl<'a> Model<'a> {
         }
         let ivc = sess.iv.iv.clone();
         let data = ivc.as_ref().and_then(|c| c.gpu_data());
+        // A model too large for the card: the host's layers, then the device's (`gpu_hybrid`).
+        if let Some(hy) = self.hybrid() {
+            return (data.is_none() && Self::hybrid_session(sess)).then(|| self.hybrid_step(&hy, sess, tok, want_logits))?;
+        }
         let plan = self.gpu_plan_for(data.map(|d| &d.layout))?;
         let hot = sess.iv.gpu_hot(sess.pos);
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);

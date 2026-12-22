@@ -1,0 +1,371 @@
+//! Gemma 4 / Gemma 3 models too large for their CUDA card (`crate::gpu::decode::HybridCell`):
+//! the first layers on the host's CPU kernels, the others and the head as device plans, each
+//! pass crossing once with the residual stream, where the plans of the whole model found no
+//! room and every pass ran on the host (as `crate::qwen`'s hybrid plans do for its models).
+//!
+//! Decode steps take the device's one-token plan after the host's layers as a one-token pass;
+//! prompts the device's prefill plan after the host's layers over the whole prompt;
+//! speculative verification up to the CPU decode kernels' width the device's multi-token plan
+//! after the host's layers as columns of those kernels (each token its one-token step's bits);
+//! batched rows run as one-token steps one after the other. Other passes (short prompts,
+//! interventions, captures) are the host's alone, under `gpu::cpu_scope` so that no host
+//! layer's weights are sent to the card. A pass the device fails finishes its layers on the
+//! host from the residual stream the host's layers gave.
+
+use super::{LayerCache, Model, Session};
+use crate::gpu::decode::{DecodePlan, Step};
+use std::sync::Arc;
+
+/// The plans of a split: the device's layers from `from`, one-token and prompt plans.
+pub(crate) struct Hybrid {
+    from: usize,
+    step: Arc<dyn DecodePlan>,
+    prefill: Option<Arc<dyn DecodePlan>>,
+}
+
+impl Model<'_> {
+    /// The layers a model too large for its CUDA card runs there (the others on the host's
+    /// CPU, each pass crossing once), once a plan was asked for; None while the whole model's
+    /// passes are the device's or the host's.
+    pub fn device_layers(&self) -> Option<std::ops::Range<usize>> {
+        self.hybrid.current().map(|h| h.from..self.cfg.num_hidden_layers)
+    }
+
+    /// Whether a session's passes may take a hybrid model's plans: no interventions or
+    /// captures.
+    pub(super) fn hybrid_session(sess: &Session) -> bool {
+        !sess.iv.active() && sess.capture.is_empty()
+    }
+
+    /// The model's hybrid plans when its device weights do not fit the card, decided the first
+    /// time a plan is asked for and looked at again while it runs
+    /// ([`crate::gpu::decode::HybridCell`]); None when the whole model's plans are for the
+    /// device (or for none).
+    pub(super) fn hybrid(&self) -> Option<Arc<Hybrid>> {
+        if !self.gpu_decode_on() {
+            return None;
+        }
+        let be = crate::gpu::active()?;
+        self.hybrid.get(|| self.build_hybrid(be), |cur, free| self.rehybrid(be, cur, free))
+    }
+
+    /// The device bytes of each layer: its weights (every expert), the keys and values of
+    /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions (a sliding layer's window at most).
+    fn hybrid_layer_bytes(&self) -> Vec<u64> {
+        let half = crate::gpu::kv_half_enabled();
+        self.layers
+            .iter()
+            .map(|l| {
+                let mut b: usize = l.dense_lins().iter().map(|w| w.bytes()).sum();
+                if let Some(m) = &l.moe {
+                    b += m.experts.lins().iter().flatten().map(|w| w.bytes()).sum::<usize>() + 4 * m.router.len();
+                }
+                if l.own_kv {
+                    let mut n = crate::gpu::decode::HYBRID_KV_TOKENS;
+                    if l.sliding {
+                        n = n.min(self.cfg.sliding_window.max(1));
+                    }
+                    b += n * 2 * l.n_kv * l.hd * if half { 2 } else { 4 };
+                }
+                b as u64
+            })
+            .collect()
+    }
+
+    /// The step and prompt plans of a split whose device layers start at `from`, and whether a
+    /// build found no room on the device.
+    #[allow(clippy::type_complexity)]
+    fn hybrid_plans(
+        &self,
+        be: &'static dyn crate::gpu::Backend,
+        from: usize,
+    ) -> (Option<(Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>)>, bool) {
+        let nl = self.cfg.num_hidden_layers;
+        let t0 = crate::clock::Instant::now();
+        let _ = crate::gpu::decode::take_alloc_failed();
+        let built = self
+            .gpu_graph_mode(None, None, false, from..nl, true)
+            .and_then(|g| be.decode_plan(&g))
+            .map(|s| {
+                let p = self
+                    .gpu_graph_mode(None, Some(&[]), true, from..nl, true)
+                    .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()));
+                (s, p)
+            });
+        let short = crate::gpu::decode::take_alloc_failed().is_some();
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid plans from layer {from}: {} in {:.2}s]",
+                match &built {
+                    Some((_, Some(_))) => "built",
+                    Some((_, None)) => "a step plan only",
+                    None => "none",
+                },
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        (built, short)
+    }
+
+    /// [`Self::hybrid`]'s decision, as `QwenModel`'s: a model whose device bytes fit an empty
+    /// card keeps its whole plans; one that does not gets the last layers that fit the card's
+    /// free memory less [`crate::gpu::decode::HYBRID_MARGIN`] and the head, a few more to the
+    /// host when a plan still finds no room (up to four times). `OXINFER_GPU_SPLIT=N`: N
+    /// layers on the device (0: no hybrid plans). Not for models with per-layer embeddings or
+    /// layers that read another layer's cache (Gemma 4 E2B / E4B, small enough for any card),
+    /// streamed or bidirectional ones.
+    fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> Option<Hybrid> {
+        use crate::gpu::decode::{HYBRID_MARGIN, hybrid_from};
+        let cfg = &self.cfg;
+        let nl = cfg.num_hidden_layers;
+        let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
+        if forced == Some(0)
+            || nl < 2
+            || self.stream.is_some()
+            || self.ple.is_some()
+            || cfg.bidirectional()
+            || cfg.num_kv_shared_layers > 0
+            || self.layers.iter().enumerate().any(|(l, y)| y.kv_src != l)
+            || be.prefers_mapped_weights()
+        {
+            return None;
+        }
+        let (free, total) = be.device_memory()?;
+        let layer = self.hybrid_layer_bytes();
+        let head = self.head.bytes() as u64;
+        let whole = layer.iter().sum::<u64>() + head;
+        let from = match forced {
+            Some(n) => nl.saturating_sub(n),
+            None => {
+                if whole + HYBRID_MARGIN <= total {
+                    return None;
+                }
+                hybrid_from(&layer, nl, free.saturating_sub(HYBRID_MARGIN + head))
+            }
+        };
+        let step = (nl / 16).max(1);
+        let mut from = from.max(1);
+        for _ in 0..4 {
+            if from >= nl {
+                break;
+            }
+            match self.hybrid_plans(be, from) {
+                // (A prompt plan without room: more layers to the host, as for the steps.)
+                (Some((_, None)) | None, true) => {
+                    crate::gpu::decode::release_uploads();
+                    from += step;
+                }
+                (None, false) => return None,
+                (Some((s, p)), _) => {
+                    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+                    let why = match forced {
+                        Some(_) => "OXINFER_GPU_SPLIT".to_string(),
+                        None => format!("the model's {:.1} GiB do not fit the card ({:.1} GiB)", gb(whole), gb(total)),
+                    };
+                    eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
+                    return Some(Hybrid {
+                        from,
+                        step: Arc::from(s),
+                        prefill: p.map(Arc::from),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// [`Self::hybrid`]'s look at a split while the model runs (`free` MB free on the card):
+    /// room for clearly more of the layers there builds the plans of the new split beside the
+    /// old ones.
+    fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
+        use crate::gpu::decode::{HYBRID_MARGIN, Relook, hybrid_better, hybrid_from};
+        if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
+            return Relook::Keep;
+        }
+        let nl = self.cfg.num_hidden_layers;
+        let layer = self.hybrid_layer_bytes();
+        let from = hybrid_from(&layer, cur.from, ((free as u64) << 20).saturating_sub(HYBRID_MARGIN)).max(1);
+        if !hybrid_better(cur.from, from, nl) {
+            return Relook::Keep;
+        }
+        match self.hybrid_plans(be, from) {
+            (Some((s, Some(p))), _) => {
+                eprintln!(
+                    "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
+                    cur.from
+                );
+                let old = cur.from as u64;
+                self.gpu_plans.forget(|k| k >> 58 == 1 && (k >> 16) & 0xffff == old);
+                Relook::Built(Hybrid {
+                    from,
+                    step: Arc::from(s),
+                    prefill: Some(Arc::from(p)),
+                })
+            }
+            _ => {
+                crate::gpu::decode::release_uploads();
+                Relook::NoRoom
+            }
+        }
+    }
+
+    /// The multi-token plan of the device's layers from `from`, `tokens` rows (`fast`: on the
+    /// batched fast-verification kernels), compiled on first use.
+    fn hybrid_multi_plan(&self, from: usize, tokens: usize, fast: bool) -> Option<Arc<dyn DecodePlan>> {
+        let fast = fast && tokens > 1;
+        let key = (1u64 << 58) | ((fast as u64) << 57) | ((from as u64) << 16) | tokens as u64;
+        self.gpu_plans.get(key, || {
+            let be = crate::gpu::active()?;
+            let g = self.gpu_graph_mode(None, Some(&[]), false, from..self.cfg.num_hidden_layers, true)?;
+            if fast {
+                be.decode_plan_multi_fast(&g, tokens)
+            } else {
+                be.decode_plan_multi(&g, tokens)
+            }
+        })
+    }
+
+    /// Most tokens of a hybrid verification pass: what the CPU's decode kernels take as columns
+    /// with the bits of one-token passes (7 for bf16 weights).
+    fn hybrid_cols(&self) -> usize {
+        let bf16 = self
+            .layers
+            .first()
+            .is_some_and(|l| matches!(l.q.as_ref(), crate::gpu::WeightRef::Bf16(_)));
+        if bf16 { 7 } else { crate::kernels::decode_max_tokens() }
+    }
+
+    /// The host's layers `0..upto` of a pass over `tokens`: the residual stream entering layer
+    /// `upto`, `[t, hidden]`, their keys and values in the session's caches, its position where
+    /// it was.
+    fn host_front(&self, sess: &mut Session, tokens: &[u32], upto: usize) -> Vec<f32> {
+        let start = sess.pos;
+        let x = self.forward_cpu_part(sess, tokens, &[], None, upto);
+        sess.pos = start;
+        x
+    }
+
+    /// The device's layers `from..` of a pass it failed, on the host from the residual stream
+    /// `x` its host layers gave: the final-normed hidden states, the session past the tokens.
+    fn host_back(&self, sess: &mut Session, tokens: &[u32], x: Vec<f32>, from: usize) -> Vec<f32> {
+        self.forward_cpu_part(sess, tokens, &[], Some((from, x)), self.cfg.num_hidden_layers)
+    }
+
+    /// One pass of `plan` (the device's layers from `from`) over `t` tokens whose residual
+    /// stream entering them is `x`: whether the device ran it.
+    #[allow(clippy::too_many_arguments)]
+    fn hybrid_run(
+        &self,
+        plan: &dyn DecodePlan,
+        sess: &mut Session,
+        from: usize,
+        t: usize,
+        x: &[f32],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+    ) -> bool {
+        let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+        let cs = self.rope_rows(sess.pos, t);
+        let Session { caches, gpu, pos, .. } = sess;
+        let mut kv: Vec<&mut LayerCache> = caches[from..].iter_mut().flatten().collect();
+        plan.step(
+            gpu,
+            Step {
+                pos: *pos,
+                t,
+                rope_cs: &cs,
+                x,
+                x2: &[],
+                kv: &mut kv,
+                states: &mut [],
+                hidden,
+                logits,
+                params: None,
+                capture: None,
+                scratch: false,
+                states_kept: false,
+            },
+        )
+    }
+
+    /// A decode step of a split model: the final-normed hidden state and, if wanted, the
+    /// (softcapped) logits.
+    pub(super) fn hybrid_step(&self, hy: &Hybrid, sess: &mut Session, tok: u32, want_logits: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        let cfg = &self.cfg;
+        let x = self.host_front(sess, &[tok], hy.from);
+        let mut hidden = vec![0f32; cfg.hidden_size];
+        let mut logits = want_logits.then(|| vec![0f32; cfg.vocab_size]);
+        if !self.hybrid_run(&*hy.step, sess, hy.from, 1, &x, &mut hidden, logits.as_deref_mut()) {
+            let hs = self.host_back(sess, &[tok], x, hy.from);
+            let l = want_logits.then(|| self.logits(&hs, 1));
+            return Some((hs, l));
+        }
+        sess.pos += 1;
+        Some((hidden, logits))
+    }
+
+    /// A prompt pass of a split model: the host's layers over all of `tokens`, then the
+    /// device's prefill plan chunk by chunk; the final-normed hidden states. None (nothing
+    /// changed) without a prompt plan.
+    pub(super) fn hybrid_prefill(&self, hy: &Hybrid, sess: &mut Session, tokens: &[u32]) -> Option<Vec<f32>> {
+        let plan = hy.prefill.clone()?;
+        let (t, h, from) = (tokens.len(), self.cfg.hidden_size, hy.from);
+        let n = plan.tokens();
+        // The prompt's keys and values come down chunk by chunk: room for all of them at once.
+        let ahead = crate::generate::prompt_ahead();
+        for c in sess.caches.iter_mut().flatten() {
+            c.reserve(t + ahead);
+        }
+        let t0 = crate::clock::Instant::now();
+        let x = self.host_front(sess, tokens, from);
+        let t1 = crate::clock::Instant::now();
+        let mut hidden = vec![0f32; t * h];
+        let mut c = 0;
+        while c < t {
+            let m = n.min(t - c);
+            if !self.hybrid_run(&*plan, sess, from, m, &x[c * h..(c + m) * h], &mut hidden[c * h..(c + m) * h], None) {
+                break;
+            }
+            sess.pos += m;
+            c += m;
+        }
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid prompt of {t} tokens: host layers 0..{from} {:.0} ms, device {:.0} ms]",
+                (t1 - t0).as_secs_f64() * 1e3,
+                t1.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if c < t {
+            let hs = self.host_back(sess, &tokens[c..], x[c * h..].to_vec(), from);
+            hidden.truncate(c * h);
+            hidden.extend_from_slice(&hs);
+        }
+        Some(hidden)
+    }
+
+    /// A verification pass of a split model (up to [`Self::hybrid_cols`] tokens): the
+    /// final-normed hidden states and the (softcapped) logits of every token, each its
+    /// one-token step's bits. None (nothing changed) for longer passes.
+    pub(super) fn hybrid_verify(&self, hy: &Hybrid, sess: &mut Session, tokens: &[u32], fast: bool) -> Option<(Vec<f32>, Vec<f32>)> {
+        let t = tokens.len();
+        if t > self.hybrid_cols() || !Self::hybrid_session(sess) {
+            return None;
+        }
+        let plan = match t {
+            1 => hy.step.clone(),
+            _ => self.hybrid_multi_plan(hy.from, if t <= 8 { 8 } else { 16 }, fast)?,
+        };
+        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        let x = self.host_front(sess, tokens, hy.from);
+        let mut hidden = vec![0f32; t * h];
+        let mut logits = vec![0f32; t * v];
+        if !self.hybrid_run(&*plan, sess, hy.from, t, &x, &mut hidden, Some(&mut logits)) {
+            let hs = self.host_back(sess, tokens, x, hy.from);
+            let l = self.logits(&hs, t);
+            return Some((hs, l));
+        }
+        sess.pos += t;
+        Some((hidden, logits))
+    }
+}
