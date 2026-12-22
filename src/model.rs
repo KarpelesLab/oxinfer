@@ -1805,30 +1805,21 @@ pub const DENSE_DECODE_PLANES: usize = 2;
 /// Most planes of the output head's input by default (it feeds nothing back).
 pub const HEAD_PLANES: usize = 2;
 
-/// `dst.extend_from_slice(src)` with the copy spread over the thread pool.
 /// Asks for the spare capacity of `b` on transparent huge pages (Linux; a hint, ignored where
-/// the system has none or for small buffers).
+/// the system has none or for small buffers), as [`crate::huge_alloc::advise`] gives it: taken
+/// back, and none given for a while, when the first huge page's write waits for memory to be
+/// compacted. (A plain `madvise` hinted every reserved cache: on a machine with few free
+/// blocks of 2 MB, a 512-token prompt's keys and values of Gemma 4 31B's 39 device layers,
+/// 596 MB, took 1.2 to 2.3 s to land in the host caches, 2,608 compaction stalls in a run.)
 fn advise_huge<T>(b: &mut Vec<T>) {
-    #[cfg(target_os = "linux")]
-    {
-        const HUGE: usize = 2 << 20;
-        unsafe extern "C" {
-            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-        }
-        const MADV_HUGEPAGE: i32 = 14;
-        let sz = std::mem::size_of::<T>();
-        let start = b.as_mut_ptr() as usize + b.len() * sz;
-        let end = b.as_mut_ptr() as usize + b.capacity() * sz;
-        let (a, z) = (start.next_multiple_of(HUGE), end / HUGE * HUGE);
-        if z > a {
-            // SAFETY: advice on whole pages of memory this Vec owns; it does not change contents.
-            unsafe { madvise(a as *mut std::ffi::c_void, z - a, MADV_HUGEPAGE) };
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = b;
+    let sz = std::mem::size_of::<T>();
+    let spare = (b.capacity() - b.len()) * sz;
+    // SAFETY: the spare capacity is this Vec's own memory, which nothing reads or writes yet.
+    let start = unsafe { b.as_mut_ptr().add(b.len()) } as *mut u8;
+    crate::huge_alloc::advise(start, spare);
 }
 
+/// `dst.extend_from_slice(src)` with the copy spread over the thread pool.
 fn par_extend(dst: &mut Vec<f32>, src: &[f32]) {
     const CHUNK: usize = 1 << 16;
     dst.reserve(src.len());
