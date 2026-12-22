@@ -893,6 +893,14 @@ fn pf_flash() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_PF_FLASH").map_or(true, |v| v != "0"))
 }
+/// Half caches (`gpu_kv=f16`) also on GPUs without matrix units (`OXINFER_GPU_KV_ANY=1`), for
+/// tests of the half rows' paths there: the decode, rows and verification plans read them with
+/// the SIMD-group kernels (`dec_attn_h_*`), but the prefill plans' attention over half caches
+/// runs on the matrix units only, so that their prefill plans are not built (the prompts run as
+/// without a prefill plan). Read as each plan is built.
+fn kv_half_any() -> bool {
+    std::env::var("OXINFER_GPU_KV_ANY").is_ok_and(|v| v == "1")
+}
 /// Whether prefill plans attend on the matrix units (`pfm_*`, reading the chunk's keys and
 /// values as half rows; `OXINFER_PF_MMA_ATTN=0`: the f32 SIMD-group kernels `pff_*`).
 fn pf_mma_attn() -> bool {
@@ -4629,7 +4637,8 @@ impl MetalBackend {
         // Caches held as half rows (`gpu_kv=f16`): every plan of the model decides alike (the
         // graph's ops, the device), so they share the slot's copies.
         let kv_half: Vec<bool> = {
-            let on = crate::gpu::kv_half_enabled() && pf_flash() && pf_mma_attn() && self.mma().is_some_and(|m| m.units);
+            let on =
+                crate::gpu::kv_half_enabled() && ((pf_flash() && pf_mma_attn() && self.mma().is_some_and(|m| m.units)) || kv_half_any());
             let mut h = vec![on; g.kv.len()];
             for op in &g.ops {
                 if let Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } = *op {

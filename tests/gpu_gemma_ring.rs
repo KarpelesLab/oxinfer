@@ -226,6 +226,52 @@ fn scenarios(model: &Model) -> (Runs, Vec<u32>) {
     (all, chained)
 }
 
+/// Steps that cross the rings' wrap (every 80 positions: the window of 16 and 64 rows more)
+/// within one step's rows: verification passes of 7 tokens from position 150 (rows 157-163,
+/// 234-240, 318-324 straddle a wrap), each the logits one-token steps of a twin session give;
+/// and batched steps of three sessions (`Model::forward_batch`, rows of one plan step) at
+/// positions 150, 155 and 158 for 100 steps, each row the logits of its session's one-token
+/// steps. Every pass's logits.
+fn wraps(model: &Model) -> Vec<Vec<u32>> {
+    let p1 = toks(150, 211, 17);
+    let mut out = Vec::new();
+    let (mut v, mut one) = (model.new_session(), model.new_session());
+    model.forward(&mut v, &p1);
+    model.forward(&mut one, &p1);
+    for (i, chunk) in toks(196, 29, 7).chunks(7).enumerate() {
+        let at = v.pos;
+        let (_, logits) = model.verify_hidden(&mut v, chunk);
+        assert_eq!(v.pos, at + chunk.len());
+        for (j, &t) in chunk.iter().enumerate() {
+            let l = bits(&model.forward(&mut one, &[t]));
+            let r = bits(&logits[j * VOCAB..(j + 1) * VOCAB]);
+            assert!(r == l, "verification pass {i} at {at}, row {j}: not the one-token step's logits");
+            out.push(r);
+        }
+    }
+    let starts = [150, 155, 158];
+    let mut rows: Vec<Session> = starts.iter().map(|_| model.new_session()).collect();
+    let mut alone: Vec<Session> = starts.iter().map(|_| model.new_session()).collect();
+    let mut next = Vec::new();
+    for ((r, a), &n) in rows.iter_mut().zip(&mut alone).zip(&starts) {
+        let p = toks(n, 113, n as u32);
+        let l = model.forward(r, &p);
+        model.forward(a, &p);
+        next.push(oxinfer::sampler::argmax(&l));
+    }
+    for step in 0..100 {
+        let mut refs: Vec<&mut Session> = rows.iter_mut().collect();
+        let batch = model.forward_batch(&mut refs, &next);
+        for (k, (a, l)) in alone.iter_mut().zip(&batch).enumerate() {
+            let want = bits(&model.forward(a, &[next[k]]));
+            assert!(bits(l) == want, "batched step {step}, session {k}: not its one-token step's logits");
+            out.push(want);
+        }
+        next = batch.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+    }
+    out
+}
+
 /// The bytes of the sessions' device copies of their caches (CUDA).
 fn device_copies() -> Option<usize> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -248,6 +294,9 @@ fn cut_back_across_the_rings_is_a_new_session() {
     unsafe {
         std::env::set_var("OXINFER_PREFILL_TOKENS", "64");
         std::env::set_var("OXINFER_KV_RING", "64");
+        // Half caches also on GPUs without matrix units (Metal: their decode, rows and
+        // verification plans; no prefill plan then).
+        std::env::set_var("OXINFER_GPU_KV_ANY", "1");
     }
     let plat = oxinfer::platform::detect();
     let Ok(Some(_)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
@@ -261,29 +310,49 @@ fn cut_back_across_the_rings_is_a_new_session() {
         Model::load(cfg, &files, quant).unwrap()
     };
     for quant in [Quant::Bf16, Quant::Q8] {
-        // Rings (the plans read the environment when they are made: a model of its own each).
-        let model = load(quant);
-        let (ring, ring_chain) = scenarios(&model);
-        let ring_bytes = long_session_copies(&model);
-        drop(model);
-        // Copies of every position.
-        unsafe { std::env::set_var("OXINFER_KV_RING", "0") };
-        let model = load(quant);
-        let (flat, flat_chain) = scenarios(&model);
-        let flat_bytes = long_session_copies(&model);
-        drop(model);
-        unsafe { std::env::set_var("OXINFER_KV_RING", "64") };
-        assert!(ring_chain == flat_chain, "{quant:?}: the chains differ");
-        let distinct = ring[0].1.iter().collect::<std::collections::BTreeSet<_>>().len();
-        assert!(distinct > 5, "{quant:?}: degenerate reference");
-        for ((name, r), (_, f)) in ring.iter().zip(&flat) {
-            assert!(r == f, "{quant:?}, {name}: rings and copies of every position differ");
-            assert!(r == &ring[0].1, "{quant:?}, {name}: not the new session's logits");
+        // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`, Metal):
+        // the logits of the wrapping steps of each.
+        let mut by_kv = Vec::new();
+        for half in [false, true] {
+            oxinfer::gpu::set_kv_half(Some(half));
+            let kv = if half { "f16" } else { "f32" };
+            // Rings (the plans read the environment when they are made: a model of its own each).
+            let model = load(quant);
+            let (ring, ring_chain) = scenarios(&model);
+            let ring_wraps = wraps(&model);
+            let ring_bytes = long_session_copies(&model);
+            drop(model);
+            // Copies of every position.
+            unsafe { std::env::set_var("OXINFER_KV_RING", "0") };
+            let model = load(quant);
+            let (flat, flat_chain) = scenarios(&model);
+            let flat_wraps = wraps(&model);
+            let flat_bytes = long_session_copies(&model);
+            drop(model);
+            unsafe { std::env::set_var("OXINFER_KV_RING", "64") };
+            assert!(ring_chain == flat_chain, "{quant:?} {kv}: the chains differ");
+            let distinct = ring[0].1.iter().collect::<std::collections::BTreeSet<_>>().len();
+            assert!(distinct > 5, "{quant:?} {kv}: degenerate reference");
+            for ((name, r), (_, f)) in ring.iter().zip(&flat) {
+                assert!(r == f, "{quant:?} {kv}, {name}: rings and copies of every position differ");
+                assert!(r == &ring[0].1, "{quant:?} {kv}, {name}: not the new session's logits");
+            }
+            assert!(
+                ring_wraps == flat_wraps,
+                "{quant:?} {kv}: steps across the wrap differ between rings and copies of every position"
+            );
+            if let (Some(r), Some(f)) = (ring_bytes, flat_bytes) {
+                eprintln!("{quant:?}: device copies of a 381-position session: {r} bytes in rings, {f} with every position");
+                assert!(r > 0, "{quant:?}: the device ran none of the passes");
+                assert!(r < f, "{quant:?}: the rings hold every position");
+            }
+            by_kv.push(ring_wraps);
         }
-        if let (Some(r), Some(f)) = (ring_bytes, flat_bytes) {
-            eprintln!("{quant:?}: device copies of a 381-position session: {r} bytes in rings, {f} with every position");
-            assert!(r > 0, "{quant:?}: the device ran none of the passes");
-            assert!(r < f, "{quant:?}: the rings hold every position");
+        oxinfer::gpu::set_kv_half(None);
+        // On Metal the half rows round the keys and values: other logits, so the half kernels
+        // ran (CUDA keeps f32 copies either way).
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            assert!(by_kv[0] != by_kv[1], "{quant:?}: the half caches gave the f32 ones' logits");
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();

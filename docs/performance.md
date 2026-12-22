@@ -865,6 +865,16 @@ breaking the copy-up after a cut back fails it on both). `cuda_kv_room`, `cuda_k
 `gpu_gemma_renew` pass on the RTX 5080; `gpu_gemma_renew`, `gemma_moe_gpu`, `gpu_chain` and
 `metal_families` on the Mac.
 
+The test runs each case with the device's copies as f32 rows and as half rows (`gpu_kv=f16`),
+and also checks steps whose rows straddle a wrap: verification passes of 7 tokens across
+positions 160, 240 and 320, each row the logits of a twin session's one-token steps, and 100
+batched steps of three sessions (`forward_batch`) through the same wraps, each row its session's
+one-token step, all bit for bit between rings and copies of every position. Metal keeps half
+caches only on GPUs with matrix units (their prefill plans attend over half rows on them);
+`OXINFER_GPU_KV_ANY=1` keeps them on others too, for such tests, the prompts then running without
+a prefill plan. On the M3 Ultra (no matrix units) the half rows' logits differ from the f32
+rows' (so the half kernels ran) and every check passes: nothing to fix.
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see
