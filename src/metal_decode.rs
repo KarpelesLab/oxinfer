@@ -837,6 +837,12 @@ fn fv_types(f: MvFmt) -> (String, String) {
 }
 
 impl MetalBackend {
+    /// Whether the plans built now keep half rows in the device's KV copies (`gpu_kv=f16`, the
+    /// default, on GPUs with matrix units, or [`kv_half_any`]; QSA caches stay f32).
+    pub(super) fn kv_half_on(&self) -> bool {
+        crate::gpu::kv_half_enabled() && ((pf_flash() && pf_mma_attn() && self.mma().is_some_and(|m| m.units)) || kv_half_any())
+    }
+
     /// The fast matmul of a weight for up to `tt` tokens (one of [`MVK_TOKENS`]), and its rows
     /// per threadgroup.
     fn fv_pipe(&self, w: &MvWeight, tt: usize) -> Option<(Id, usize)> {
@@ -4217,9 +4223,9 @@ impl KvMirror {
     ///
     /// # Safety
     /// The buffers hold the rows and no pass in flight uses them.
-    unsafe fn store(&self, f: &Fns, v: bool, from: usize, row: usize, src: &[f32]) {
+    unsafe fn store(&self, f: &Fns, v: bool, from: usize, row: usize, src: KvRows) {
         for (p, r, n) in self.runs(from, src.len() / row) {
-            let rows = &src[(p - from) * row..(p - from + n) * row];
+            let rows = src.range((p - from) * row..(p - from + n) * row);
             unsafe { self.store_rows(f, v, r, row, rows) };
             if self.full() {
                 unsafe { self.store_rows(f, v, r + self.ring, row, rows) };
@@ -4228,29 +4234,54 @@ impl KvMirror {
     }
 
     /// [`Self::store`] into rows `from` on of the buffers.
-    unsafe fn store_rows(&self, f: &Fns, v: bool, from: usize, row: usize, src: &[f32]) {
+    unsafe fn store_rows(&self, f: &Fns, v: bool, from: usize, row: usize, src: KvRows) {
         let b = if v { self.v } else { self.k };
-        if self.half {
-            let d = unsafe { std::slice::from_raw_parts_mut((f.contents(b) as *mut half::f16).add(from * row), src.len()) };
-            // Clamped to half's range, as the kernels store them.
-            let conv = |o: &mut [half::f16], s: &[f32]| {
-                for (o, &x) in o.iter_mut().zip(s) {
-                    *o = half::f16::from_f32(x.clamp(-65504.0, 65504.0));
+        match (self.half, src) {
+            (true, KvRows::F32(src)) => {
+                let d = unsafe { std::slice::from_raw_parts_mut((f.contents(b) as *mut half::f16).add(from * row), src.len()) };
+                // Rounded as the kernels store them (`crate::model::round_half`).
+                if src.len() <= 1 << 20 {
+                    crate::model::round_half(d, src);
+                } else {
+                    // (Eight threads: about as fast as the memory.)
+                    let chunk = src.len().div_ceil(8);
+                    std::thread::scope(|sc| {
+                        for (o, s) in d.chunks_mut(chunk).zip(src.chunks(chunk)) {
+                            sc.spawn(move || crate::model::round_half(o, s));
+                        }
+                    });
                 }
-            };
-            if src.len() <= 1 << 20 {
-                conv(d, src);
-            } else {
-                // (Eight threads: about as fast as the memory.)
-                let chunk = src.len().div_ceil(8);
-                std::thread::scope(|sc| {
-                    for (o, s) in d.chunks_mut(chunk).zip(src.chunks(chunk)) {
-                        sc.spawn(move || conv(o, s));
-                    }
-                });
             }
-        } else {
-            unsafe { super::par_copy((f.contents(b) as *mut f32).add(from * row), src.as_ptr(), src.len()) };
+            (true, KvRows::Half(src)) => unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), (f.contents(b) as *mut half::f16).add(from * row), src.len())
+            },
+            (false, KvRows::F32(src)) => unsafe { super::par_copy((f.contents(b) as *mut f32).add(from * row), src.as_ptr(), src.len()) },
+            (false, KvRows::Half(src)) => {
+                let d = unsafe { std::slice::from_raw_parts_mut((f.contents(b) as *mut f32).add(from * row), src.len()) };
+                half::slice::HalfFloatSliceExt::convert_to_f32_slice(src, d);
+            }
+        }
+    }
+}
+
+/// Host rows of a KV cache: f32, or a half cache's.
+#[derive(Clone, Copy)]
+enum KvRows<'a> {
+    F32(&'a [f32]),
+    Half(&'a [half::f16]),
+}
+
+impl<'a> KvRows<'a> {
+    fn len(&self) -> usize {
+        match self {
+            KvRows::F32(s) => s.len(),
+            KvRows::Half(s) => s.len(),
+        }
+    }
+    fn range(&self, r: std::ops::Range<usize>) -> KvRows<'a> {
+        match *self {
+            KvRows::F32(s) => KvRows::F32(&s[r]),
+            KvRows::Half(s) => KvRows::Half(&s[r]),
         }
     }
 }
@@ -4661,8 +4692,7 @@ impl MetalBackend {
         // Caches held as half rows (`gpu_kv=f16`): every plan of the model decides alike (the
         // graph's ops, the device), so they share the slot's copies.
         let kv_half: Vec<bool> = {
-            let on =
-                crate::gpu::kv_half_enabled() && ((pf_flash() && pf_mma_attn() && self.mma().is_some_and(|m| m.units)) || kv_half_any());
+            let on = self.kv_half_on();
             let mut h = vec![on; g.kv.len()];
             for op in &g.ops {
                 if let Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } = *op {
@@ -7939,11 +7969,20 @@ impl MetalPlan<'_> {
                 }
             }
             if m.synced < c.len {
-                let (hk, hv) = c.data();
                 let r = m.synced * row..c.len * row;
-                unsafe {
-                    m.store(&self.f, false, m.synced, row, &hk[r.clone()]);
-                    m.store(&self.f, true, m.synced, row, &hv[r]);
+                if c.is_half() {
+                    // (Half rows as they are into a half copy, widened into an f32 one.)
+                    let (hk, hv) = c.data_half();
+                    unsafe {
+                        m.store(&self.f, false, m.synced, row, KvRows::Half(&hk[r.clone()]));
+                        m.store(&self.f, true, m.synced, row, KvRows::Half(&hv[r]));
+                    }
+                } else {
+                    let (hk, hv) = c.data();
+                    unsafe {
+                        m.store(&self.f, false, m.synced, row, KvRows::F32(&hk[r.clone()]));
+                        m.store(&self.f, true, m.synced, row, KvRows::F32(&hv[r]));
+                    }
                 }
                 m.synced = c.len;
             }

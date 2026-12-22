@@ -378,7 +378,8 @@ fn usage() -> ! {
          \x20 --mmap               map weights from disk instead of copying into RAM\n\
          \x20 --quant bf16|q8|q4   weight precision for streamed matmuls (default bf16)\n\
          \x20 --kv-cache f32|f16|q8|auto  how the attention caches store keys and values: Inkling-2 (default auto: f16 on\n\
-         \x20                      Metal, else f32), and Qwen / Llama models on the CPU (f32 or f16; default f32)\n\
+         \x20                      Metal, else f32), and Qwen / Llama / Gemma models (f32 or f16; default f16 where\n\
+         \x20                      a GPU keeps half device copies, --gpu-kv, else f32)\n\
          \x20 --preload            with --mmap, touch all weight pages before starting\n\
          \x20 --profile            print per-operation timing breakdown\n\
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\

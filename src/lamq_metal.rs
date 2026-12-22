@@ -2734,7 +2734,7 @@ impl LamqPlan {
         }
         for (i, (m, c)) in st.kv.iter_mut().zip(kv.iter_mut()).enumerate() {
             let row = self.kv[i].0 * self.kv[i].1;
-            if c.len != pos || c.n_kv * c.hd != row || c.is_half() {
+            if c.len != pos || c.n_kv * c.hd != row {
                 return false;
             }
             m.synced = m.synced.min(c.len).min(c.kept);
@@ -2754,11 +2754,12 @@ impl LamqPlan {
                 (m.k, m.v, m.cap) = (k, v, cap);
             }
             if m.synced < c.len {
-                let (hk, hv) = c.data();
-                let r = m.synced * row..c.len * row;
+                // (A half cache's rows widened: the copy holds f32 ones.)
+                let (hk, hv) = c.rows_f32(m.synced, c.len);
+                let at = m.synced * row;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(hk[r.clone()].as_ptr(), (self.f.contents(m.k) as *mut f32).add(r.start), r.len());
-                    std::ptr::copy_nonoverlapping(hv[r.clone()].as_ptr(), (self.f.contents(m.v) as *mut f32).add(r.start), r.len());
+                    std::ptr::copy_nonoverlapping(hk.as_ptr(), (self.f.contents(m.k) as *mut f32).add(at), hk.len());
+                    std::ptr::copy_nonoverlapping(hv.as_ptr(), (self.f.contents(m.v) as *mut f32).add(at), hv.len());
                 }
                 m.synced = c.len;
             }

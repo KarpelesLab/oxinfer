@@ -913,9 +913,9 @@ struct KvStager {
 
 impl KvStager {
     /// `jobs[c]`: (landed event, source keys, source values, destination keys, destination
-    /// values, floats each), addresses as integers (the buffers outlive the stager: the step
-    /// joins it before returning).
-    fn new(be: &CudaBackend, jobs: Vec<(usize, usize, usize, usize, usize, usize)>) -> Self {
+    /// values, values each, whether the destinations are a half cache's), addresses as integers
+    /// (the buffers outlive the stager: the step joins it before returning).
+    fn new(be: &CudaBackend, jobs: Vec<(usize, usize, usize, usize, usize, usize, bool)>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<usize>();
         let cu = be.cu.clone();
         let ctx = be.ctx as usize;
@@ -926,15 +926,25 @@ impl KvStager {
             let mut ok = true;
             let (mut waited, mut copied, mut floats) = (0f64, 0f64, 0usize);
             for c in rx {
-                let (ev, sk, sv, dk, dv, n) = jobs[c];
+                let (ev, sk, sv, dk, dv, n, half) = jobs[c];
                 let t0 = std::time::Instant::now();
                 ok &= unsafe { cu.cuEventSynchronize(ev as *mut c_void) } == 0;
                 let t1 = std::time::Instant::now();
                 if ok {
-                    // SAFETY: pinned rows landed (the event), staged room of n floats each.
+                    // SAFETY: pinned rows landed (the event), staged room of n values each.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(sk as *const f32, dk as *mut f32, n);
-                        std::ptr::copy_nonoverlapping(sv as *const f32, dv as *mut f32, n);
+                        if half {
+                            // (A half cache: rounded as the device rounds its copy.)
+                            for (s, d) in [(sk, dk), (sv, dv)] {
+                                crate::model::round_half(
+                                    std::slice::from_raw_parts_mut(d as *mut half::f16, n),
+                                    std::slice::from_raw_parts(s as *const f32, n),
+                                );
+                            }
+                        } else {
+                            std::ptr::copy_nonoverlapping(sk as *const f32, dk as *mut f32, n);
+                            std::ptr::copy_nonoverlapping(sv as *const f32, dv as *mut f32, n);
+                        }
                     }
                 }
                 waited += (t1 - t0).as_secs_f64();
@@ -4525,9 +4535,7 @@ fn kv_to_half(src: &[f32], dst: &mut Vec<half::f16>) {
         let len = CHUNK.min(n - a);
         // SAFETY: chunk `i` of `dst`, written by this job only.
         let out = unsafe { std::slice::from_raw_parts_mut((d as *mut half::f16).add(a), len) };
-        for (o, &v) in out.iter_mut().zip(&src[a..a + len]) {
-            *o = half::f16::from_f32(v.clamp(-65504.0, 65504.0));
-        }
+        crate::model::round_half(out, &src[a..a + len]);
     };
     if n <= CHUNK {
         if n > 0 {
@@ -4707,9 +4715,11 @@ impl CudaPlan<'_> {
                         })
                     }
                     (false, true) => {
-                        let (hk, hv) = c.data_f32();
+                        // (Widened from the first position either sends.)
+                        let lo = sk.min(m.synced);
+                        let (hk, hv) = c.rows_f32(lo, c.len);
                         runs.into_iter().zip([&*hk, &*hv]).all(|((dst, mut rr), src)| {
-                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[p * row..(p + n) * row]))
+                            rr.all(|(p, r, n)| self.be.htod(dst + (r * row * es) as u64, &src[(p - lo) * row..(p - lo + n) * row]))
                         })
                     }
                 };
@@ -8088,6 +8098,7 @@ impl CudaPlan<'_> {
                         dk as usize,
                         dv as usize,
                         t * row,
+                        c.is_half(),
                     ));
                     o += 2 * tr;
                 }

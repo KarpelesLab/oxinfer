@@ -268,8 +268,9 @@ pub struct QwenModel<'a> {
     mtp_loras: std::sync::Mutex<Vec<crate::lora::LoraAdapter>>,
     /// The whole model, or one side of a model split across two machines ([`crate::split`]).
     pub(crate) part: Part,
-    /// New sessions' attention caches store half keys and values ([`Self::set_kv_half`]).
-    kv_half: bool,
+    /// New sessions' attention caches store half keys and values ([`Self::set_kv_half`]; None:
+    /// [`crate::gpu::host_kv_half`] decides, as each session is made).
+    kv_half: Option<bool>,
     /// A LookAtMyQuant pack's output head (row buckets of different formats), which computes the
     /// logits in place of `lm_head` (then empty; see [`crate::lamq`]).
     pub(crate) lamq_head: Option<crate::lamq::Head<'a>>,
@@ -1622,7 +1623,7 @@ impl<'a> QwenModel<'a> {
             exp,
             mtp_loras: Default::default(),
             part,
-            kv_half: false,
+            kv_half: None,
             lamq_head,
             act_planes,
             prompt_gemm,
@@ -1655,25 +1656,32 @@ impl<'a> QwenModel<'a> {
     }
 
     /// Whether the attention caches of new sessions store keys and values as IEEE half
-    /// (`kv_cache=f16`) rather than f32: half the bytes a decode step reads per cached position,
-    /// the scores and outputs computed in f32 from the rounded values. CPU passes only (no GPU
-    /// backend active), and not for the models whose attention reads the cache other ways
-    /// (Qwen4-Exp, MiniMax M3's indexer, bidirectional encoders).
+    /// (`kv_cache=f16`) rather than f32: half the memory and half the bytes a decode step reads
+    /// per cached position, the scores and outputs computed in f32 from the rounded values. On
+    /// the CPU, and with a GPU backend, whose device copies of half caches take the rows as
+    /// they are (the default there when the device's copies are half,
+    /// [`crate::gpu::host_kv_half`]). Not for the models whose attention reads the cache other
+    /// ways (Qwen4-Exp, MiniMax M3's indexer, bidirectional encoders).
     pub fn set_kv_half(&mut self, on: bool) -> Result<()> {
-        if on {
-            if crate::gpu::active().is_some() {
-                bail!("kv_cache=f16: Qwen-family models keep half caches on the CPU only (device=cpu)");
-            }
-            let indexed = self
-                .layers
-                .iter()
-                .any(|l| matches!(&l.mixer, Mixer::Attn(a) if a.indexer.is_some()));
-            if self.exp.is_some() || indexed || self.cfg.bidirectional {
-                bail!("kv_cache=f16 is not supported for this model");
-            }
+        if on && !self.kv_half_fits() {
+            bail!("kv_cache=f16 is not supported for this model");
         }
-        self.kv_half = on;
+        self.kv_half = Some(on);
         Ok(())
+    }
+
+    /// Whether its attention caches may be half ([`Self::set_kv_half`]).
+    fn kv_half_fits(&self) -> bool {
+        let indexed = self
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mixer, Mixer::Attn(a) if a.indexer.is_some()));
+        self.exp.is_none() && !indexed && !self.cfg.bidirectional
+    }
+
+    /// Whether a session made now has half attention caches ([`Self::set_kv_half`]).
+    pub fn kv_half(&self) -> bool {
+        self.kv_half.unwrap_or_else(|| crate::gpu::host_kv_half() && self.kv_half_fits())
     }
 
     /// The `mtp.*` modules of the attached LoRA adapters, for the MTP layer
@@ -1875,9 +1883,10 @@ impl<'a> QwenModel<'a> {
             Some(e) => e.slot_layers(),
             None => (0..cfg.num_hidden_layers).collect(),
         };
+        let half = self.kv_half();
         for &l in &slots {
             if cfg.is_full(l) {
-                let mut c = LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, self.kv_half);
+                let mut c = LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, half);
                 if let Some(n) = cfg.context_length {
                     c.set_limit(n);
                 }
@@ -1951,10 +1960,12 @@ impl<'a> QwenModel<'a> {
     /// states changed, and its copies of the caches sync from the start at the next pass.
     /// The logits after it are a new session's, bit for bit.
     ///
-    /// A session whose caches hold room for more than `RENEW_ROOM` (4096) positions, the
-    /// front of a split model's and one of another model are made anew.
+    /// A session whose caches hold room for more than `RENEW_ROOM` (4096) positions or are of
+    /// the other precision ([`Self::kv_half`]), the front of a split model's and one of another
+    /// model are made anew.
     pub fn renew_session(&self, sess: &mut QwenSession) {
-        let big = |c: &LayerCache| c.room() > Self::RENEW_ROOM;
+        let half = self.kv_half();
+        let big = |c: &LayerCache| c.room() > Self::RENEW_ROOM || c.is_half() != half;
         let shapes = sess.kv.len() == sess.gdn.len()
             && sess.kv.len() == sess.rec.len()
             && sess.exp.is_some() == self.exp.is_some()

@@ -3960,6 +3960,10 @@ impl Backend for CudaBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn kv_half_copies(&self) -> bool {
+        // (As `cuda_decode::kv_half_caches` decides.)
+        crate::gpu::kv_half_enabled() && !crate::gpu::exact_attention()
+    }
     fn preload(&self, groups: &[&[WeightRef]]) {
         if self.bind() {
             self.upload_new_gguf(groups);

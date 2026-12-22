@@ -1840,7 +1840,7 @@ impl DecodePlan for LamqPlan {
         }
         for (i, (m, c)) in st.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
             let row = self.kv[i].0 * self.kv[i].1;
-            if c.len != s.pos || c.n_kv * c.hd != row || c.is_half() {
+            if c.len != s.pos || c.n_kv * c.hd != row {
                 return false;
             }
             m.3 = m.3.min(c.len).min(c.kept);
@@ -1861,11 +1861,12 @@ impl DecodePlan for LamqPlan {
                 (m.0, m.1, m.2) = (k, v, cap);
             }
             if m.3 < c.len {
-                let (hk, hv) = c.data();
-                let r = m.3 * row..c.len * row;
+                // (A half cache's rows widened: the copy holds f32 ones.)
+                let (hk, hv) = c.rows_f32(m.3, c.len);
+                let at = 4 * (m.3 * row) as u64;
                 unsafe {
-                    cu.cuMemcpyHtoD_v2(m.0 + 4 * r.start as u64, hk[r.clone()].as_ptr() as *const c_void, 4 * r.len());
-                    cu.cuMemcpyHtoD_v2(m.1 + 4 * r.start as u64, hv[r.clone()].as_ptr() as *const c_void, 4 * r.len());
+                    cu.cuMemcpyHtoD_v2(m.0 + at, hk.as_ptr() as *const c_void, 4 * hk.len());
+                    cu.cuMemcpyHtoD_v2(m.1 + at, hv.as_ptr() as *const c_void, 4 * hv.len());
                 }
                 m.3 = c.len;
             }

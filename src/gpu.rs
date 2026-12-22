@@ -210,6 +210,12 @@ pub struct NormSpec<'a> {
 
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
+    /// Whether the whole-pass plans built now keep half rows in the device's KV copies
+    /// ([`set_kv_half`]): the host caches are then half too unless set otherwise
+    /// ([`host_kv_half`]).
+    fn kv_half_copies(&self) -> bool {
+        false
+    }
     /// Whether this backend should run a matmul of these dimensions. Dispatch has a fixed cost
     /// (~0.15 ms on Metal), so small ops and single-token decode stay on the CPU.
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool;
@@ -940,6 +946,17 @@ pub fn defer_expert_release() -> Option<bool> {
 }
 
 static DEFER_EXPERT_RELEASE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the host's attention caches of a new session are half by default (no `kv_cache`
+/// set): when the active backend's device copies are half ([`Backend::kv_half_copies`]), whose
+/// kernels round every key and value to half as they write them. The host's rows then hold the
+/// device's bits (rounded alike: to nearest even, clamped to half's range) in half the memory;
+/// they go up to a half copy as they are, and come down as they are (Metal) or as the step's
+/// f32 rows rounded on the host (CUDA). f32 with [`exact_attention`] or `gpu_kv=f32`, and
+/// without a GPU.
+pub fn host_kv_half() -> bool {
+    active().is_some_and(|b| b.kv_half_copies())
+}
 
 /// See [`set_kv_half`].
 pub fn kv_half_enabled() -> bool {

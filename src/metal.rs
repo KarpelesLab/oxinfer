@@ -4719,6 +4719,9 @@ impl Backend for MetalBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn kv_half_copies(&self) -> bool {
+        self.kv_half_on()
+    }
     fn name(&self) -> &str {
         "metal"
     }
