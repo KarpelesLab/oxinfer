@@ -368,3 +368,112 @@ fn pass_matches_reference() {
         assert!(e < 2e-5, "image {b}: rel L2 {e:.2e}");
     }
 }
+
+/// A ViT encoder of two layers (heads of 72, padded to 128; an MLP of 96 with 32 zero-padded
+/// rows) for three images in one pass, against float32; and each image alone.
+#[test]
+fn vit_matches_reference() {
+    use crate::gpu::unet::{Attn, Vit, VitLayer};
+    let Some(be) = cuda() else { return };
+    let mut sess = CudaUnet::new(be).unwrap();
+    let mut seed = 11u64;
+    let (c, heads, inner, pad, n, nb) = (288, 4, 96, 32, 100, 3);
+    struct L {
+        ln: [NormW; 2],
+        a: [W; 4],
+        fc1: W,
+        fc2: W,
+    }
+    let mut layers = Vec::new();
+    for _ in 0..2 {
+        let ln = [NormW::new(c, &mut seed), NormW::new(c, &mut seed)];
+        let a = [0, 1, 2, 3].map(|_| W::new(be, c, c, 0.15, &mut seed));
+        // fc1's padded rows and their biases are zero, as fc2's padded columns.
+        let mut w1 = vec![0u16; (inner + pad) * c];
+        for v in w1[..inner * c].iter_mut() {
+            *v = bf(rnd(&mut seed) * 0.15);
+        }
+        let mut b1: Vec<f32> = (0..inner).map(|_| rnd(&mut seed) * 0.2).collect();
+        b1.resize(inner + pad, 0.0);
+        let mut w2 = vec![0u16; c * (inner + pad)];
+        for row in w2.chunks_mut(inner + pad) {
+            for v in row[..inner].iter_mut() {
+                *v = bf(rnd(&mut seed) * 0.15);
+            }
+        }
+        let b2 = (0..c).map(|_| rnd(&mut seed) * 0.2).collect();
+        let up = |w: &Vec<u16>, o: usize, i: usize| be.upload(&WeightRef::Bf16(w), o, i).unwrap();
+        let (d1, d2) = (up(&w1, inner + pad, c), up(&w2, c, inner + pad));
+        layers.push(L {
+            ln,
+            a,
+            fc1: W {
+                w: w1,
+                dev: d1,
+                b: b1,
+                n_out: inner + pad,
+                n_in: c,
+            },
+            fc2: W {
+                w: w2,
+                dev: d2,
+                b: b2,
+                n_out: c,
+                n_in: inner + pad,
+            },
+        });
+    }
+    let fin = NormW::new(c, &mut seed);
+    let m = Vit {
+        dim: c,
+        layers: layers
+            .iter()
+            .map(|l| VitLayer {
+                ln1: l.ln[0].norm(0),
+                attn: Attn {
+                    q: l.a[0].lin(),
+                    k: l.a[1].lin(),
+                    v: l.a[2].lin(),
+                    o: l.a[3].lin(),
+                    heads,
+                },
+                ln2: l.ln[1].norm(0),
+                fc1: l.fc1.lin(),
+                fc2: l.fc2.lin(),
+            })
+            .collect(),
+        final_norm: fin.norm(0),
+    };
+    let xs: Vec<Vec<f32>> = (0..nb).map(|_| (0..n * c).map(|_| rnd(&mut seed) * 2.0).collect()).collect();
+    let refs: Vec<&[f32]> = xs.iter().map(|x| &x[..]).collect();
+    let mut out = vec![Vec::new(); nb];
+    assert!(sess.vit(&m, &refs, &mut out), "the session declined");
+    for (b, x) in xs.iter().enumerate() {
+        let mut hs = x.clone();
+        for l in &layers {
+            let hn = l.ln[0].apply(&hs, c, 0, false);
+            let o = attention(
+                &l.a[0].apply(&hn, true),
+                &l.a[1].apply(&hn, true),
+                &l.a[2].apply(&hn, true),
+                heads,
+                c,
+            );
+            add(&mut hs, &l.a[3].apply(&o, true));
+            let g: Vec<f32> = l
+                .fc1
+                .apply(&l.ln[1].apply(&hs, c, 0, false), true)
+                .into_iter()
+                .map(crate::kernels::gelu_tanh)
+                .collect();
+            add(&mut hs, &l.fc2.apply(&g, true));
+        }
+        let want = fin.apply(&hs, c, 0, false);
+        let e = rel(&out[b], &want);
+        eprintln!("image {b}: rel L2 {e:.2e}");
+        assert!(e < 2e-5, "image {b}: rel L2 {e:.2e}");
+        let mut one = vec![Vec::new()];
+        assert!(sess.vit(&m, &[&x[..]], &mut one));
+        assert_eq!(one[0], out[b], "image {b} alone");
+    }
+}

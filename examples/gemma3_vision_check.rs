@@ -5,6 +5,7 @@
 //! ```text
 //! gemma3_vision_check MODEL REF.safetensors IMAGE [--mmproj FILE] [--quant bf16|q8|q4] [--cpu]
 //! gemma3_vision_check --write-tiny DIR [--layout google|hf] [--gguf FILE] [--mmproj FILE]
+//! gemma3_vision_check --time MODEL IMAGE [--mmproj FILE] [--cpu]
 //! ```
 //!
 //! MODEL: a release folder or a GGUF file (its `mmproj` beside it or given). Prints the pixel
@@ -13,7 +14,10 @@
 //! variant (which a reader without the image blocks' bidirectional attention would match), and
 //! the same for the greedy tokens fed one at a time. `--write-tiny` writes the tiny random
 //! multimodal checkpoint of `oxinfer::gemma3_tiny` in either layout, its text model as a GGUF
-//! file and its tower as an `mmproj` file.
+//! file and its tower as an `mmproj` file. `--time` times the tower alone: one image three
+//! times, then 1, 2 and 4 copies of it in one call (`encode_many`), each copy against the image
+//! alone, and the soft tokens' largest difference from the tower layer by layer
+//! (`OXINFER_SD_UNET_GPU=0`: that path for all).
 
 use anyhow::{Context, Result};
 use oxinfer::safetensors::{ModelFiles, SafeTensors};
@@ -108,11 +112,77 @@ fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+fn time_tower(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use oxinfer::gemma3_vision::{Gemma3Vision, Gemma3VisionConfig, open_mmproj};
+    let model = oxinfer::engine::resolve_model(&args.next().context("--time MODEL")?, None)?;
+    let image = PathBuf::from(args.next().context("IMAGE")?);
+    let (mut mmproj, mut cpu) = (oxinfer::pixtral::Mmproj::Auto, false);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--mmproj" => mmproj = oxinfer::pixtral::Mmproj::File(args.next().context("--mmproj FILE")?.into()),
+            "--cpu" => cpu = true,
+            o => anyhow::bail!("unknown argument {o}"),
+        }
+    }
+    let dev = if cpu {
+        oxinfer::platform::DevicePref::Cpu
+    } else {
+        oxinfer::platform::DevicePref::Auto
+    };
+    oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    let (vc, side) = Gemma3VisionConfig::load_with(&model, &mmproj)?.context("no Gemma 3 tower")?;
+    let side = side.map(|p| open_mmproj(&p)).transpose()?;
+    let files = ModelFiles::open(&model, true)?;
+    let h = oxinfer::config::TextConfig::load(&model)?.hidden_size;
+    let tower = Gemma3Vision::load(vc, side.as_ref().unwrap_or(&files), h)?;
+    let img = oxinfer::media::Media::new().load_image(&image)?;
+    let px = tower.preprocess(&img.data, img.width, img.height)?;
+    let mut alone = Vec::new();
+    for i in 0..3 {
+        let t = std::time::Instant::now();
+        alone = tower.encode(&px);
+        println!("tower, pass {}: {:.3}s", i + 1, t.elapsed().as_secs_f64());
+    }
+    for k in [1, 2, 4] {
+        let imgs = vec![&px; k];
+        let t = std::time::Instant::now();
+        let many = tower.encode_many(&imgs);
+        let secs = t.elapsed().as_secs_f64();
+        let same = many.iter().all(|m| *m == alone);
+        println!(
+            "tower, {k} images in one call: {secs:.3}s ({:.3}s an image), each the image alone: {same}",
+            secs / k as f64
+        );
+    }
+    // SAFETY (of the test's own process): the variable is read when a session is made, by the
+    // tower loaded below.
+    unsafe { std::env::set_var("OXINFER_SD_UNET_GPU", "0") };
+    let host = Gemma3Vision::load(tower.cfg.clone(), side.as_ref().unwrap_or(&files), h)?;
+    let t = std::time::Instant::now();
+    let per_op = host.encode(&px);
+    let secs = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    host.encode(&px);
+    let (d, top) = max_diff(&alone, &per_op);
+    println!(
+        "layer by layer: {secs:.3}s, then {:.3}s; soft tokens' largest difference {d:.3e} (values up to {top:.3})",
+        t.elapsed().as_secs_f64()
+    );
+    // (With OXINFER_GPU_PROFILE=1: the device time of each stage of a whole pass.)
+    if let Some(s) = oxinfer::gpu::active().and_then(|b| b.stats()) {
+        println!("{s}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next().context("usage: see the source")?;
     if first == "--write-tiny" {
         return write_tiny(args);
+    }
+    if first == "--time" {
+        return time_tower(args);
     }
     let model = oxinfer::engine::resolve_model(&first, None)?;
     let st = SafeTensors::open(Path::new(&args.next().context("REF.safetensors")?), true)?;
@@ -152,25 +222,33 @@ fn main() -> Result<()> {
     };
     let patches = read(format!("{}_pixels.bin", dump.display()))?;
     read(format!("{}_image.bin", dump.display()))?;
-    // The reference's pixels `[1, 3, s, s]` against the patches (channel, row, column).
+    // The reference's pixels `[images, 3, s, s]` (the image and its pan-and-scan crops) against
+    // the patches (channel, row, column).
     let refpx = f32s(&st, "pixels")?;
-    let s = (refpx.len() as f64 / 3.0).sqrt() as usize;
     let (vc, _) = oxinfer::gemma3_vision::Gemma3VisionConfig::load_with(&model, &req.mmproj)?.context("no Gemma 3 tower")?;
     let (side, pp) = (vc.patches_per_side(), vc.patch_size);
-    anyhow::ensure!(side * pp == s, "the reference's pixels are {s} a side, the tower's {}", side * pp);
+    let s = side * pp;
+    let k = refpx.len() / (3 * s * s);
+    anyhow::ensure!(
+        k * 3 * s * s == refpx.len() && patches.len() == refpx.len(),
+        "the reference has {} pixel values, ours {} ({s} a side)",
+        refpx.len(),
+        patches.len()
+    );
     let mut ours_px = vec![0f32; refpx.len()];
     for (i, patch) in patches.chunks(3 * pp * pp).enumerate() {
+        let (img, i) = (i / (side * side), i % (side * side));
         let (r, c) = (i / side, i % side);
         for ch in 0..3 {
             for y in 0..pp {
                 for x in 0..pp {
-                    ours_px[(ch * s + r * pp + y) * s + c * pp + x] = patch[(ch * pp + y) * pp + x];
+                    ours_px[img * 3 * s * s + (ch * s + r * pp + y) * s + c * pp + x] = patch[(ch * pp + y) * pp + x];
                 }
             }
         }
     }
     let (d, top) = max_diff(&ours_px, &refpx);
-    println!("pixels: {s}x{s}, max diff {d:.3e} (of {top:.2})");
+    println!("pixels: {k} images of {s}x{s}, max diff {d:.3e} (of {top:.2})");
     // The tower alone on the same pixels, twice (the first pass reads and places the weights).
     {
         use oxinfer::gemma3_vision::{Gemma3Image, Gemma3Vision, open_mmproj};
@@ -180,7 +258,10 @@ fn main() -> Result<()> {
             _ => None,
         };
         let tower = Gemma3Vision::load(vc.clone(), side.as_ref().unwrap_or(&files), h)?;
-        let img = Gemma3Image { patches: patches.clone() };
+        let one = patches.len() / k;
+        let img = Gemma3Image {
+            patches: patches[..one].to_vec(),
+        };
         let times: Vec<String> = (0..2)
             .map(|_| {
                 let t = std::time::Instant::now();
@@ -194,6 +275,18 @@ fn main() -> Result<()> {
             vc.patches_per_side().pow(2),
             times.join(", ")
         );
+        // Four images in one call (`encode_many`), each against the image alone.
+        let alone = tower.encode(&img);
+        let imgs: Vec<Gemma3Image> = (0..4)
+            .map(|_| Gemma3Image {
+                patches: img.patches.clone(),
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let many = tower.encode_many(&imgs.iter().collect::<Vec<_>>());
+        let secs = t.elapsed().as_secs_f64();
+        let same = many.iter().all(|m| *m == alone);
+        println!("tower: 4 images in one call {secs:.3}s, each the image alone: {same}");
     }
     let soft = f32s(&st, "soft")?;
     let (d, top) = max_diff(&feats[0].emb, &soft);

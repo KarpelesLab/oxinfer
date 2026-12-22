@@ -302,6 +302,9 @@ pub struct Gemma3Vision<'a> {
     text_hidden: usize,
     /// The MLP's width as its matrices are held (padded for an accelerator).
     inter_p: usize,
+    /// The device session of whole tower passes ([`crate::gpu::unet::Session::vit`]), made by
+    /// the first encode on an accelerator that has one.
+    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::unet::Session>>>,
 }
 
 /// A preprocessed image: `[patches, 3 * p * p]` normalized values (channel, row, column), the
@@ -479,6 +482,7 @@ impl<'a> Gemma3Vision<'a> {
             proj,
             text_hidden,
             inter_p,
+            gpu: std::sync::Mutex::new(None),
             cfg,
         })
     }
@@ -516,53 +520,155 @@ impl<'a> Gemma3Vision<'a> {
 
     /// The soft tokens of an image, `[mm_tokens_per_image, text hidden]`.
     pub fn encode(&self, img: &Gemma3Image) -> Vec<f32> {
+        self.encode_many(&[img]).pop().unwrap()
+    }
+
+    /// The soft tokens of several images (`[mm_tokens_per_image, text hidden]` each), their
+    /// patches through the tower together: on CUDA, whole tower passes
+    /// ([`crate::gpu::unet::Session::vit`]) run every layer with the activations on the device,
+    /// [`MAX_BATCH`] images a pass; else layer by layer, the linear layers over all the images'
+    /// patches at once, the attention within each image. An image gets the values it gets
+    /// alone.
+    pub fn encode_many(&self, imgs: &[&Gemma3Image]) -> Vec<Vec<f32>> {
         let c = &self.cfg;
-        let (h, nh, hd) = (c.hidden_size, c.num_attention_heads, c.head_dim());
+        let h = c.hidden_size;
         let side = c.patches_per_side();
         let n = side * side;
         let d = 3 * c.patch_size * c.patch_size;
         let eps = c.layer_norm_eps as f32;
-        assert_eq!(img.patches.len(), n * d, "image of another size");
-        let mut x = vec![0f32; n * h];
-        for_chunks(&mut x, h, true, |i, row| {
-            let px = &img.patches[i * d..(i + 1) * d];
-            for ((o, w), b) in row.iter_mut().zip(self.patch.chunks(d)).zip(&self.patch_bias) {
-                *o = dot(w, px) + b;
-            }
-            add_inplace(row, &self.position[i * h..(i + 1) * h]);
-        });
+        let mut out = Vec::with_capacity(imgs.len());
+        for group in imgs.chunks(MAX_BATCH) {
+            let xs: Vec<Vec<f32>> = group
+                .iter()
+                .map(|img| {
+                    assert_eq!(img.patches.len(), n * d, "image of another size");
+                    let mut x = vec![0f32; n * h];
+                    for_chunks(&mut x, h, true, |i, row| {
+                        let px = &img.patches[i * d..(i + 1) * d];
+                        for ((o, w), b) in row.iter_mut().zip(self.patch.chunks(d)).zip(&self.patch_bias) {
+                            *o = dot(w, px) + b;
+                        }
+                        add_inplace(row, &self.position[i * h..(i + 1) * h]);
+                    });
+                    x
+                })
+                .collect();
+            let ys = match self.tower_device(&xs) {
+                Some(ys) => ys,
+                None => self.tower_host(xs, n),
+            };
+            out.extend(ys.iter().map(|y| self.project(y, eps)));
+        }
+        out
+    }
 
+    /// The layers and the last norm over each image's patch rows on the device, None when it
+    /// has no whole tower passes or declines.
+    fn tower_device(&self, xs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        use crate::gpu::unet::{Attn, Lin, Norm, Vit, VitLayer};
+        // (CUDA's sessions run them; Metal's run its UNets only, and its tower runs layer by
+        // layer: no session is made there for nothing.)
+        let be = crate::gpu::active().filter(|b| b.name().starts_with("cuda"))?;
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.unet_session()?);
+        }
+        let c = &self.cfg;
+        let (h, eps) = (c.hidden_size, c.layer_norm_eps as f32);
+        fn lin<'s>(a: &'s Affine, n_out: usize, n_in: usize) -> Option<Lin<'s>> {
+            Some(Lin {
+                w: a.w.as_ref(),
+                dev: a.w.device_weight(n_out, n_in)?,
+                n_out,
+                n_in,
+                bias: Some(&a.b),
+            })
+        }
+        fn norm(wb: &(Vec<f32>, Vec<f32>), eps: f32) -> Norm<'_> {
+            Norm {
+                gamma: &wb.0,
+                beta: &wb.1,
+                eps,
+                groups: 0,
+            }
+        }
+        let mut layers = Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            layers.push(VitLayer {
+                ln1: norm(&b.ln1, eps),
+                attn: Attn {
+                    q: lin(&b.q, h, h)?,
+                    k: lin(&b.k, h, h)?,
+                    v: lin(&b.v, h, h)?,
+                    o: lin(&b.o, h, h)?,
+                    heads: c.num_attention_heads,
+                },
+                ln2: norm(&b.ln2, eps),
+                fc1: lin(&b.fc1, self.inter_p, h)?,
+                fc2: lin(&b.fc2, h, self.inter_p)?,
+            });
+        }
+        let m = Vit {
+            dim: h,
+            layers,
+            final_norm: norm(&self.post_ln, eps),
+        };
+        let refs: Vec<&[f32]> = xs.iter().map(|x| &x[..]).collect();
+        let mut out = vec![Vec::new(); xs.len()];
+        sess.as_mut()?.vit(&m, &refs, &mut out).then_some(out)
+    }
+
+    /// The layers and the last norm over each image's patch rows (`n` each) layer by layer.
+    fn tower_host(&self, xs: Vec<Vec<f32>>, n: usize) -> Vec<Vec<f32>> {
+        let c = &self.cfg;
+        let (h, nh, hd) = (c.hidden_size, c.num_attention_heads, c.head_dim());
+        let eps = c.layer_norm_eps as f32;
+        let nb = xs.len();
+        let rows = nb * n;
+        let mut x: Vec<f32> = xs.into_iter().flatten().collect();
         let inter = self.inter_p;
-        let mut hn = vec![0f32; n * h];
-        let mut y = vec![0f32; n * h];
-        let (mut q, mut k, mut v) = (vec![0f32; n * h], vec![0f32; n * h], vec![0f32; n * h]);
-        let mut a = vec![0f32; n * inter];
+        let mut hn = vec![0f32; rows * h];
+        let mut y = vec![0f32; rows * h];
+        let (mut q, mut k, mut v) = (vec![0f32; rows * h], vec![0f32; rows * h], vec![0f32; rows * h]);
+        let mut att = vec![0f32; rows * h];
+        let mut a = vec![0f32; rows * inter];
         for b in &self.blocks {
             layer_norm_rows(&x, h, &b.ln1, eps, &mut hn);
             linear_multi(
                 &mut [(&b.q.w, h, &mut q[..]), (&b.k.w, h, &mut k[..]), (&b.v.w, h, &mut v[..])],
                 h,
                 &hn,
-                n,
+                rows,
             );
             b.q.add_bias(&mut q);
             b.k.add_bias(&mut k);
             b.v.add_bias(&mut v);
-            let att = crate::sd::ops::attention(&q, &k, &v, n, n, nh, hd, false);
-            linear(&b.o.w, h, h, &att, n, &mut y);
+            for i in 0..nb {
+                let r = i * n * h..(i + 1) * n * h;
+                let o = crate::sd::ops::attention(&q[r.clone()], &k[r.clone()], &v[r.clone()], n, n, nh, hd, false);
+                att[r].copy_from_slice(&o);
+            }
+            linear(&b.o.w, h, h, &att, rows, &mut y);
             b.o.add_bias(&mut y);
             add_inplace(&mut x, &y);
             layer_norm_rows(&x, h, &b.ln2, eps, &mut hn);
-            linear(&b.fc1.w, inter, h, &hn, n, &mut a);
+            linear(&b.fc1.w, inter, h, &hn, rows, &mut a);
             b.fc1.add_bias(&mut a);
             for_chunks(&mut a, inter, true, |_, r| r.iter_mut().for_each(|v| *v = gelu_tanh(*v)));
-            linear(&b.fc2.w, h, inter, &a, n, &mut y);
+            linear(&b.fc2.w, h, inter, &a, rows, &mut y);
             b.fc2.add_bias(&mut y);
             add_inplace(&mut x, &y);
         }
         layer_norm_rows(&x, h, &self.post_ln, eps, &mut y);
+        y.chunks(n * h).map(<[f32]>::to_vec).collect()
+    }
 
-        // Squares of `k` x `k` patches averaged (`AvgPool2d`), Gemma's RMS norm, the projection.
+    /// The soft tokens of one image's tower output `y` (`[patches, hidden]`): squares of `k` x
+    /// `k` patches averaged (`AvgPool2d`), Gemma's RMS norm, the projection.
+    fn project(&self, y: &[f32], eps: f32) -> Vec<f32> {
+        let c = &self.cfg;
+        let h = c.hidden_size;
+        let side = c.patches_per_side();
         let ts = c.tokens_per_side();
         let kk = side / ts;
         let nt = ts * ts;
@@ -586,6 +692,10 @@ impl<'a> Gemma3Vision<'a> {
         out
     }
 }
+
+/// Images a whole tower pass takes at most (the release's tower: about 0.4 GB of device
+/// activations an image).
+pub const MAX_BATCH: usize = 4;
 
 #[cfg(test)]
 mod tests {

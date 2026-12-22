@@ -135,6 +135,18 @@ extern "C" __global__ void __launch_bounds__(256) u_geglu(const float* g, const 
     out[(u64)r * n + j] = y;
 }
 
+// ---- out[r][j] = gelu(g[r][j] + b[j]) in its tanh form (`kernels::gelu_tanh`: x / (1 + e^(-2u)),
+// u = sqrt(2 / pi) (x + 0.044715 x^3)), rows of n. Grid (ceil(n / 256), rows).
+extern "C" __global__ void __launch_bounds__(256) u_gelu_tanh(const float* g, const float* bias, u32 n, float* out, u32* flag) {
+    u32 r = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
+    if (j >= n) return;
+    float x = g[(u64)r * n + j] + (bias ? bias[j] : 0.f);
+    float u = 2.f * 0.7978846f * (x + 0.044715f * x * x * x);
+    float y = x / (1.f + expf(-u));
+    u_check(y, flag);
+    out[(u64)r * n + j] = y;
+}
+
 // ---- queries or keys as pairs of half planes: rows of src (xs floats apart, nr rows per image
 // of nb), head h's dh values (plus `bias`) at [(b heads + h) ps + row][hd / 2] of the planes,
 // zero from dh to hd. One warp per (row, head).

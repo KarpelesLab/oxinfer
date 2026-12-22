@@ -33,6 +33,10 @@ name = "longcat_avatar_check"
 required-features = ["media"]
 
 [[example]]
+name = "gemma3_vision_check"
+required-features = ["media"]
+
+[[example]]
 name = "whisper_enc_bench"
 required-features = ["hf", "media"]
 

@@ -2,7 +2,8 @@
 //! `crate::sd::unet`): the model describes one pass as a graph of ops over image tensors
 //! ([`Graph`]), the backend runs it for a batch of images (the guidance branches of a step) in a
 //! few submissions with the activations kept on the device, and only the outputs come back
-//! ([`Session::forward`]).
+//! ([`Session::forward`]). The same sessions run pre-LayerNorm ViT encoders (Gemma 3's SigLIP
+//! tower, [`Vit`]) over a batch of images ([`Session::vit`]).
 
 use super::{DeviceWeight, WeightRef};
 use std::borrow::Cow;
@@ -97,6 +98,25 @@ pub struct Graph<'a> {
     pub ctx_dim: usize,
 }
 
+/// A pre-LayerNorm ViT layer (SigLIP's): `x += o(attention(ln1(x)))`, then
+/// `x += fc2(gelu_tanh(fc1(ln2(x))))`; the attention over all the tokens of an image, scaled by
+/// `head_dim^-0.5`, every linear layer with its bias (`fc1`'s outputs may be padded with zero
+/// rows, `fc2`'s inputs with zero columns to match).
+pub struct VitLayer<'a> {
+    pub ln1: Norm<'a>,
+    pub attn: Attn<'a>,
+    pub ln2: Norm<'a>,
+    pub fc1: Lin<'a>,
+    pub fc2: Lin<'a>,
+}
+
+/// A ViT encoder's layers over `dim`-wide tokens, then a last layer norm.
+pub struct Vit<'a> {
+    pub dim: usize,
+    pub layers: Vec<VitLayer<'a>>,
+    pub final_norm: Norm<'a>,
+}
+
 /// One image of a batch: its input latents (`[h w, channels]`) and text context (`[ctx_len,
 /// ctx_dim]`).
 pub struct Item<'a> {
@@ -110,4 +130,10 @@ pub trait Session: Send {
     /// Runs `g` for every item of the batch into `out` (one `[h w, channels]` of the output tensor
     /// per item). False when the device declined or failed (the caller runs the CPU path).
     fn forward(&mut self, g: &Graph, items: &[Item], out: &mut [Vec<f32>]) -> bool;
+    /// Runs the encoder `m` over the tokens of each image of `xs` (`[n, dim]`, the same `n` for
+    /// all) into `out` (one `[n, dim]` each, after the last norm); every image gets the values
+    /// it gets alone. False when the device declined or failed (the caller runs the per-op path).
+    fn vit(&mut self, _m: &Vit, _xs: &[&[f32]], _out: &mut [Vec<f32>]) -> bool {
+        false
+    }
 }

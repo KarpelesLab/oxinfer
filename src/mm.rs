@@ -661,22 +661,33 @@ fn prepare_gemma3(
     if loaded > 0.5 {
         eprintln!("[vision tower read in {loaded:.2}s]");
     }
-    let (mut text, mut feats) = (String::new(), Vec::new());
+    // Every image preprocessed, then through the tower together (`Gemma3Vision::encode_many`).
+    let t = Instant::now();
+    let mut imgs = Vec::with_capacity(src.n_images());
+    let mut pxs = Vec::new();
     for i in 0..src.n_images() {
-        let t = Instant::now();
         let (what, img) = src.image(i)?;
-        let px = tower.preprocess(&img.data, img.width, img.height)?;
-        let emb = tower.encode(&px);
+        pxs.push(tower.preprocess(&img.data, img.width, img.height)?);
+        imgs.push((what, img.width, img.height));
+    }
+    let mut embs = tower.encode_many(&pxs.iter().collect::<Vec<_>>()).into_iter();
+    let secs = t.elapsed().as_secs_f64();
+    let total = pxs.len();
+    let mut pxs = pxs.into_iter();
+    let (mut text, mut feats) = (String::new(), Vec::new());
+    for (i, (what, w, h)) in imgs.into_iter().enumerate() {
+        let (emb, px) = (embs.next().unwrap_or_default(), pxs.next().map(|p| p.patches).unwrap_or_default());
         let n = emb.len() / text_hidden;
         let s = tower.cfg.image_size;
+        if i == 0 && total > 1 {
+            eprintln!("[{total} images through the tower together, {secs:.2}s]");
+        }
         eprintln!(
-            "[image {what}: {}x{} -> {s}x{s} -> {n} soft tokens, {:.2}s]",
-            img.width,
-            img.height,
-            t.elapsed().as_secs_f64()
+            "[image {what}: {w}x{h} -> {s}x{s} -> {n} soft tokens{}]",
+            if total > 1 { String::new() } else { format!(", {secs:.2}s") }
         );
         if let (Some(prefix), 0) = (args.dump_mm, i) {
-            dump(&format!("{}_pixels.bin", prefix.display()), &px.patches)?;
+            dump(&format!("{}_pixels.bin", prefix.display()), &px)?;
             dump(&format!("{}_image.bin", prefix.display()), &emb)?;
         }
         text.push_str(&tower.cfg.placeholder());

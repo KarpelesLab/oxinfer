@@ -795,4 +795,26 @@ mod tests {
         assert_eq!(tok.encode("a", true).unwrap().get_ids()[0], 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Several images through the tower in one call get the soft tokens each gets alone.
+    #[test]
+    fn images_together_are_the_images_alone() {
+        use crate::gemma3_vision::{Gemma3Vision, Gemma3VisionConfig};
+        let dir = crate::testdir::path("gemma3-tiny-vision-many");
+        write_mm(&dir, &config_mm(json!({})), Layout::Hf).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let h = crate::config::TextConfig::load(&dir).unwrap().hidden_size;
+        let v = Gemma3Vision::load(Gemma3VisionConfig::load(&dir).unwrap().unwrap(), &files, h).unwrap();
+        let pic = picture();
+        let flipped: Vec<u8> = pic.iter().rev().copied().collect();
+        let imgs = [
+            v.preprocess(&pic, 45, 30).unwrap(),
+            v.preprocess(&flipped, 45, 30).unwrap(),
+            v.preprocess(&pic, 30, 45).unwrap(),
+        ];
+        let alone: Vec<Vec<f32>> = imgs.iter().map(|i| v.encode(i)).collect();
+        assert_ne!(alone[0], alone[1]);
+        assert_eq!(v.encode_many(&imgs.iter().collect::<Vec<_>>()), alone);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

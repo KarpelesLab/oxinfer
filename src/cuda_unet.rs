@@ -21,7 +21,7 @@
 
 use super::{AttP, F, MAX_DYNAMIC_SHARED, flash_smem, weight_kernels};
 use crate::cuda::{CudaBackend, GemmP, GgKernels, Wg};
-use crate::gpu::unet::{Attn, Graph, Item, Lin, Norm, Op, Session};
+use crate::gpu::unet::{Attn, Graph, Item, Lin, Norm, Op, Session, Vit};
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -33,6 +33,9 @@ macro_rules! args {
 
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static PASS_NS: AtomicU64 = AtomicU64::new(0);
+/// The ViT encoder passes ([`Session::vit`]).
+static VIT_PASSES: AtomicU64 = AtomicU64::new(0);
+static VIT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The stages of a pass's profile.
 const STAGES: [&str; 5] = ["upload / download", "gemm", "attention", "norms / taps", "bias / residual / glu"];
@@ -41,12 +44,20 @@ static STAGE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// The passes run so far for `--profile`: their count and time, and with
 /// [`crate::gpu::profiling`] the device time per stage (each stage then waits for the device).
 pub(in crate::cuda) fn report() -> Option<String> {
-    let n = PASSES.load(Relaxed);
-    if n == 0 {
+    let (n, nv) = (PASSES.load(Relaxed), VIT_PASSES.load(Relaxed));
+    if n + nv == 0 {
         return None;
     }
     let ms = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e6;
-    let mut s = format!("unet: {n} whole passes, {:.1} ms each", ms(&PASS_NS) / n as f64);
+    let mut lines = Vec::new();
+    if n > 0 {
+        lines.push(format!("unet: {n} whole passes, {:.1} ms each", ms(&PASS_NS) / n as f64));
+    }
+    if nv > 0 {
+        lines.push(format!("vit encoder: {nv} whole passes, {:.1} ms each", ms(&VIT_NS) / nv as f64));
+    }
+    let mut s = lines.join("\n");
+    let n = n + nv;
     if STAGE_NS.iter().any(|a| a.load(Relaxed) != 0) {
         for (name, a) in STAGES.iter().zip(&STAGE_NS) {
             s.push_str(&format!("\n    {name:22} {:9.1} ms a pass", ms(a) / n as f64));
@@ -91,6 +102,7 @@ struct Funcs {
     concat: F,
     ln: F,
     geglu: F,
+    gelu_tanh: F,
     qk: F,
     vscale: F,
     v: F,
@@ -259,6 +271,7 @@ impl CudaUnet {
             concat: get("u_concat")?,
             ln: get("u_ln")?,
             geglu: get("u_geglu")?,
+            gelu_tanh: get("u_gelu_tanh")?,
             qk: get("u_qk")?,
             vscale: get("u_vscale")?,
             v: get("u_v")?,
@@ -890,6 +903,205 @@ impl CudaUnet {
         Ok(())
     }
 
+    /// [`Session::vit`]: the residual stream of every image in `S::H`, each layer's norms into
+    /// `S::Hn`, the attention as the transformers' self-attention (`Self::attend`), the MLP's
+    /// hidden rows in `S::G` / `S::Gi`, the last norm into `S::Hn`.
+    fn run_vit(&mut self, m: &Vit, xs: &[&[f32]], out: &mut [Vec<f32>]) -> Result<(), String> {
+        let be = self.be;
+        let (nb, ch) = (xs.len(), m.dim);
+        if crate::gpu::exact() || crate::sd::ops::gpu_check::on() {
+            return Err(String::new());
+        }
+        if nb == 0 || out.len() != nb || ch == 0 || !ch.is_multiple_of(32) || !xs[0].len().is_multiple_of(ch) {
+            return Err("unexpected input sizes".into());
+        }
+        let n = xs[0].len() / ch;
+        if n == 0 || xs.iter().any(|x| x.len() != n * ch) {
+            return Err("images of different sizes".into());
+        }
+        if !be.bind() {
+            return Err("no device context".into());
+        }
+        let rows = nb * n;
+        let mut c = Consts::default();
+        let mut need = [0usize; S::N as usize];
+        let mut at_least = |s: S, bytes: usize| need[s as usize] = need[s as usize].max(bytes);
+        let shape = || "unexpected layer shapes".to_string();
+        let no = || "a layer has no device copy in a format the GEMM takes".to_string();
+        let norm = |nm: &Norm, c: &mut Consts| -> Result<(usize, usize, f32), String> {
+            if nm.groups != 0 || nm.gamma.len() != ch || nm.beta.len() != ch {
+                return Err(shape());
+            }
+            Ok((c.put(nm.gamma), c.put(nm.beta), nm.eps))
+        };
+        struct Layer {
+            n: [(usize, usize, f32); 2],
+            a: At2,
+            w: [WL; 4],
+            ob: Option<usize>,
+            fc1: WL,
+            fc2: WL,
+            fb: [Option<usize>; 2],
+        }
+        let mut layers = Vec::with_capacity(m.layers.len());
+        for l in &m.layers {
+            let a = &l.attn;
+            let dh = ch / a.heads.max(1);
+            let hd = head_pad(dh).ok_or_else(|| format!("heads of {dh}"))?;
+            let [Some(q), Some(k), Some(v), Some(o), Some(fc1), Some(fc2)] = [&a.q, &a.k, &a.v, &a.o, &l.fc1, &l.fc2].map(|l| self.wl(l))
+            else {
+                return Err(no());
+            };
+            if a.heads * dh != ch
+                || [q, k, v, o].iter().any(|w| (w.n_in, w.n_out) != (ch, ch))
+                || (fc1.n_in, fc2.n_out, fc2.n_in) != (ch, ch, fc1.n_out)
+            {
+                return Err(shape());
+            }
+            let inner = fc1.n_out;
+            let plane = nb * a.heads * n * hd / 2 * 4;
+            for s in [S::Qp, S::QpL, S::Kp, S::KpL] {
+                at_least(s, plane);
+            }
+            let nk = n.next_multiple_of(64);
+            at_least(S::Vp, nb * a.heads * hd * nk / 2 * 4);
+            at_least(S::VpL, nb * a.heads * hd * nk / 2 * 4);
+            at_least(S::Vs, nb * a.heads * 4);
+            at_least(S::A, rows * a.heads * hd * 4);
+            at_least(S::G, rows * inner * 4);
+            at_least(S::Gi, rows * inner * 4);
+            let bias = |l: &Lin, c: &mut Consts| l.bias.map(|b| c.put(b));
+            let at = |b: Option<usize>| b.map_or(0, |o| o as u64);
+            layers.push(Layer {
+                n: [norm(&l.ln1, &mut c)?, norm(&l.ln2, &mut c)?],
+                // (Offsets for now: addresses once the constants have their buffer.)
+                a: At2 {
+                    heads: a.heads,
+                    dh,
+                    hd,
+                    bq: at(bias(&a.q, &mut c)),
+                    bk: at(bias(&a.k, &mut c)),
+                    bv: at(bias(&a.v, &mut c)),
+                },
+                w: [q, k, v, o],
+                ob: bias(&a.o, &mut c),
+                fc1,
+                fc2,
+                fb: [bias(&l.fc1, &mut c), bias(&l.fc2, &mut c)],
+            });
+            if [&a.q, &a.k, &a.v].iter().any(|l| l.bias.is_none()) {
+                return Err("an attention without biases".into());
+            }
+        }
+        let fin = norm(&m.final_norm, &mut c)?;
+        for s in [S::H, S::Hn, S::Q, S::K, S::V, S::Au] {
+            at_least(s, rows * ch * 4);
+        }
+        at_least(S::Flag, 4);
+        at_least(S::Const, c.v.len() * 4);
+        let total: usize = need.iter().sum();
+        for (i, &bytes) in need.iter().enumerate() {
+            if !self.ensure(i, bytes) {
+                return Err(format!("no device memory for the activations of {nb} images ({} MB)", total >> 20));
+            }
+        }
+        let t0 = Instant::now();
+        let prof = Prof {
+            be,
+            on: crate::gpu::profiling(),
+            t: std::cell::Cell::new(t0),
+        };
+        let (flag, cst) = (self.sc(S::Flag), self.sc(S::Const));
+        let cf = |o: usize| cst + 4 * o as u64;
+        let (hb, hn) = (self.sc(S::H), self.sc(S::Hn));
+        let x: Vec<f32> = xs.iter().flat_map(|x| x.iter().copied()).collect();
+        let fail = || "a kernel launch or a copy failed".to_string();
+        if !(be.htod(cst, &c.v) && be.htod(hb, &x) && be.htod(flag, &[0u32])) {
+            return Err(fail());
+        }
+        prof.mark(0);
+        let f = self.f;
+        let ew = |n: usize| n.div_ceil(256) as u32;
+        let (cu, ru) = (ch as u32, rows as u32);
+        let ln = |src: u64, nm: &(usize, usize, f32), dst: u64| {
+            let ok = be.launch(f.ln, (ru, 1), 256, &mut args![src, cu, cf(nm.0), cf(nm.1), nm.2, dst, flag]);
+            prof.mark(3);
+            ok
+        };
+        // y += bias over the rows of `w`, in place.
+        let bias_add = |y: u64, b: Option<usize>, w: usize| {
+            let Some(b) = b else { return true };
+            let (wu, z) = (w as u32, 0u32);
+            let ok = be.launch(f.epi, (ew(w), ru), 256, &mut args![y, wu, wu, z, cf(b), z, 0u64, y]);
+            prof.mark(4);
+            ok
+        };
+        let mut ok = true;
+        for l in &layers {
+            if !ok {
+                break;
+            }
+            let [q, k, v, o] = &l.w;
+            ok &= ln(hb, &l.n[0], hn);
+            let (qb, kb, vb) = (self.sc(S::Q), self.sc(S::K), self.sc(S::V));
+            ok &= self.gemm(q, hn, ch, rows, qb, ch, false)
+                && self.gemm(k, hn, ch, rows, kb, ch, false)
+                && self.gemm(v, hn, ch, rows, vb, ch, false);
+            prof.mark(1);
+            let a = At2 {
+                bq: cf(l.a.bq as usize),
+                bk: cf(l.a.bk as usize),
+                bv: cf(l.a.bv as usize),
+                ..l.a
+            };
+            ok &= self.attend(&a, qb, kb, vb, nb, n, n, ch);
+            prof.mark(2);
+            let src = if a.dh != a.hd {
+                let (hu, du, hdu) = (a.heads as u32, a.dh as u32, a.hd as u32);
+                ok &= be.launch(f.unpad, (ew(ch), ru), 256, &mut args![self.sc(S::A), hu, du, hdu, self.sc(S::Au)]);
+                prof.mark(4);
+                self.sc(S::Au)
+            } else {
+                self.sc(S::A)
+            };
+            ok &= self.gemm(o, src, ch, rows, hb, ch, true);
+            prof.mark(1);
+            ok &= bias_add(hb, l.ob, ch);
+            ok &= ln(hb, &l.n[1], hn);
+            let inner = l.fc1.n_out;
+            let (gb, gi) = (self.sc(S::G), self.sc(S::Gi));
+            ok &= self.gemm(&l.fc1, hn, ch, rows, gb, inner, false);
+            prof.mark(1);
+            let (iu, b1) = (inner as u32, l.fb[0].map_or(0, cf));
+            ok &= be.launch(f.gelu_tanh, (ew(inner), ru), 256, &mut args![gb, b1, iu, gi, flag]);
+            prof.mark(4);
+            ok &= self.gemm(&l.fc2, gi, inner, rows, hb, ch, true);
+            prof.mark(1);
+            ok &= bias_add(hb, l.fb[1], ch);
+        }
+        ok &= ln(hb, &fin, hn);
+        if !ok {
+            unsafe { be.cu.cuCtxSynchronize() };
+            return Err(fail());
+        }
+        let mut all = vec![0f32; rows * ch];
+        let mut over = [0u32];
+        if !be.dtoh(&mut all, hn) || unsafe { be.cu.cuMemcpyDtoH_v2(over.as_mut_ptr() as *mut c_void, flag, 4) } != 0 {
+            return Err(fail());
+        }
+        prof.mark(0);
+        if over[0] != 0 {
+            return Err("an activation is outside float16's range".into());
+        }
+        for (o, chunk) in out.iter_mut().zip(all.chunks(n * ch)) {
+            o.clear();
+            o.extend_from_slice(chunk);
+        }
+        VIT_PASSES.fetch_add(1, Relaxed);
+        VIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        Ok(())
+    }
+
     /// The attention of `a` over the f32 rows `q` (`n` per image), `k` and `v` (`kr` per image),
     /// all `ch` wide, into S::A (rows of `heads * hd`).
     #[allow(clippy::too_many_arguments)]
@@ -977,6 +1189,7 @@ impl CudaUnet {
 }
 
 /// What [`CudaUnet::attend`] reads of an attention: its heads and the biases of q, k, v.
+#[derive(Clone, Copy)]
 struct At2 {
     heads: usize,
     dh: usize,
@@ -989,6 +1202,18 @@ struct At2 {
 impl Session for CudaUnet {
     fn forward(&mut self, g: &Graph, items: &[Item], out: &mut [Vec<f32>]) -> bool {
         match self.run(g, items, out) {
+            Ok(()) => true,
+            Err(why) => {
+                if !why.is_empty() {
+                    note(&why);
+                }
+                false
+            }
+        }
+    }
+
+    fn vit(&mut self, m: &Vit, xs: &[&[f32]], out: &mut [Vec<f32>]) -> bool {
+        match self.run_vit(m, xs, out) {
             Ok(()) => true,
             Err(why) => {
                 if !why.is_empty() {
