@@ -34,6 +34,10 @@ Unlimited-SVG, on the same encoder, redraws one image as SVG: see [Unlimited-SVG
 - **Gemma 4 audio**: 128-bin log-mel features (20 ms frames, 10 ms hop), two stride-2 conv layers,
   a 12-layer conformer with chunked local attention and relative position bias, then the audio
   embedder: 40 ms of audio per soft token (750 max, i.e. 30 s).
+- **Gemma 3 vision** (gemma-3-4b / 12b / 27b-it; see [below](#gemma-3-images)): every image
+  resized to 896x896 with Pillow's bilinear filter, 14x14 patches, a 27-layer SigLIP (hidden
+  1152), the 64x64 grid averaged to 16x16 = 256 soft tokens, an RMS norm and the projection;
+  written `<start_of_image>` + soft tokens + `<end_of_image>` with a blank line on each side.
 - **Qwen vision** (`qwen_vision.rs`, as `Qwen2VLImageProcessorFast` and `Qwen3_5VisionModel`):
   each side resized to a multiple of 32 pixels within the checkpoint's pixel budget (65536 to
   16.7M pixels; `--max-soft-tokens N` caps it at N tokens of 32x32 pixels), 16x16 patches with
@@ -50,8 +54,9 @@ Unlimited-SVG, on the same encoder, redraws one image as SVG: see [Unlimited-SVG
   prompt.
 
 Soft tokens replace the placeholder embeddings inside the text model (for Gemma, the
-per-layer-embedding lookup uses the pad token there, as in the reference). All attention stays
-causal, matching the configurations. The resize reproduces torchvision's uint8 antialiased
+per-layer-embedding lookup uses the pad token there, as in the reference). Attention stays
+causal but among an image's soft tokens where the model's mask says so: Gemma 3 on every layer,
+Gemma 4 (`use_bidirectional_attention: vision`) on its sliding layers. The resize reproduces torchvision's uint8 antialiased
 bicubic exactly (what the reference processors run by default; `resample.rs` also has Pillow's,
 the PIL backend's), so the pixels fed to the towers are bit-identical to transformers'.
 
@@ -103,6 +108,80 @@ column has the linear layers and attention on the GPU):
 | Qwen3.5-9B / Qwen3.8-27B (27 layers, hidden 1152), 1024x1024 image | 6.5 s | 1.6 s |
 | Gemma 4 E2B, 1024x1024 image at 1120 soft tokens (9801 patches) | 12.4 s | 2.3 s |
 | Gemma 4 E2B, 32 video frames of 480x320 (1920 soft tokens) | 8.0 s | 2.5 s |
+
+## Gemma 3 images
+
+```sh
+./target/release/oxinfer --model unsloth/gemma-3-4b-it --image photo.png -p "Describe this image."
+./target/release/oxinfer --model ggml-org/gemma-3-4b-it-GGUF:Q4_K_M --image photo.png -p "Describe this image."
+```
+
+The 4B, 12B and 27B releases (`Gemma3ForConditionalGeneration`) take images, from their
+safetensors checkpoints in both layouts (Google's and transformers' before 4.52:
+`vision_tower.vision_model.*`, `multi_modal_projector.*`; after: `model.vision_tower.*`), from
+MLX copies (mlx-vlm's: the tower as stored, its patch embedding channels last) and from a GGUF
+model with llama.cpp's `gemma3` `mmproj` file beside it ([Gemma 3 GGUF](weights.md#gemma-3-gguf)).
+The 1B is text only. As the release's processor (`Gemma3ImageProcessor`, its Pillow backend,
+`Gemma3ImageProcessorPil` in transformers 5): each image resized to 896x896 with Pillow's
+bilinear filter whatever its shape (pan-and-scan, off by default there, is not done; images are
+not batched through the tower), scaled to 0..1, normalized with mean and deviation 0.5; a SigLIP
+so400m tower (27 pre-norm layers of 1152, GELU in its tanh form) over the 64x64 patches of 14
+pixels, its last LayerNorm, then `Gemma3MultiModalProjector`: 4x4 patches averaged into each of
+256 soft tokens, Gemma's RMS norm (`1 + weight`) and `mm_input_projection_weight`. In the prompt
+an image is `<start_of_image>`, 256 placeholders and `<end_of_image>` with a blank line on each
+side, in front of the message's text (the template writes `<start_of_image>` and trims each text
+part; the processor adds the rest): `tools/chat_template_diff.py` gives the template's text for
+16/16 conversations, the image ones included. The text model attends both ways among an image's
+soft tokens on every layer (transformers' `token_type_ids` mask: OR-ed into the global layers'
+causal mask and into the sliding ones' before their window), so an image's tokens are read in one
+pass whatever the prefill chunk. With an accelerator the tower's MLP width (4304) is zero-padded
+to whole tiles so that its matmuls run there.
+
+Agreement with transformers 5.27.1 (float32, eager attention, the Pillow processor;
+`tools/ref_gemma3_vision.py` and `examples/gemma3_vision_check`), gemma-3-4b-it from unsloth's
+bf16 copy of the release, two pictures of transformers' documentation images (a 5184x3456 bee
+on a flower, a 960x686 Pallas's cat) under "Describe this image.": 273 prompt tokens, the logits
+of the last 8, then of 24 greedy tokens fed one at a time. The pixels are the reference's to
+1.2e-7; soft tokens up to 34.
+
+| Form, device (bee / cat) | Soft tokens, max diff | Prompt, mean KL | Greedy steps, mean KL | Same top token (8 + 24) |
+|---|---|---|---|---|
+| bf16, CPU (shiro, 192 threads) | 1.3e-3 / 2.5e-2 | 4.8e-9 / 1.4e-9 | 4.6e-10 / 2.1e-8 | 32/32 both |
+| bf16, CPU (M3 Ultra; cat) | 2.7e-2 | 1.9e-9 | 2.3e-8 | 32/32 |
+| bf16, CUDA (RTX PRO 6000) | 1.6e-3 / 2.1e-2 | 5.6e-9 / 1.8e-9 | 3.4e-8 / 1.4e-7 | 32/32 both |
+| bf16, Metal (M3 Ultra; half-precision matmul inputs) | 0.15 / 0.15 | 2.9e-5 / 1.9e-5 | 2.9e-6 / 9.0e-5 | 32/32 both |
+| ggml-org Q4_K_M + mmproj-model-f16, CPU and CUDA | 1.0e-3 / 2.2e-2 | 0.41 / 0.17 | 0.05 / 0.22 | 30/32 / 28/32 |
+| the same, Metal | 0.15 / 0.15 | 0.41 / 0.17 | 0.05 / 0.22 | 29/32 / 28/32 |
+| mlx-community 4-bit, Metal | 0.15 / 0.15 | 1.07 / 0.59 | 0.03 / 0.25 | 28/32 / 26/32 |
+| bf16, CPU, against transformers with the plain causal mask | | 0.07 / 0.13 | | 7/8 / 7/8 (prompt) |
+
+The 4-bit forms are as far from the bf16 reference as their text weights make them (the
+Q4_K_M text model alone: KL 0.006 to 0.17, [Gemma 3 GGUF](weights.md#gemma-3-gguf)); their
+towers' soft tokens are the bf16 tower's to rounding. With the chat template and its default
+system prompt, bf16 on CUDA and Metal begins "The image shows a close-up of a vibrant pink cosmos
+flower in a garden setting. A fuzzy, black and yellow bumblebee is actively feeding on the
+flower." and "The image shows a **Pallas's Cat** (also known as Manul) in a snowy outdoor
+setting."; Q4_K_M sees the bee too and calls the cat a snow leopard cub (asked what animal it is
+in one sentence through the server, it answers "This is a Pallas's cat, also known as the Manul,
+a wild cat native to Central Asia.", on the OpenAI and the Anthropic endpoint alike).
+
+A tiny random `Gemma3ForConditionalGeneration` (`gemma3_tiny::config_mm`: two SigLIP layers of
+32 over 8x8 patches pooled to 16 tokens, the text model of seven layers with the 5:1 pattern)
+in both layouts and as GGUF + `mmproj` against the same reference in float32: pixels 1.2e-7,
+soft tokens 7.2e-7, prompt logits 3.3e-6 (KL 2.3e-13, 34/34 top tokens), greedy steps 2.5e-6,
+while transformers' causal mask is 1.76 away (`gemma3_tiny::tests`; the mask test fails with a
+causal mask, or with Gemma 4's sliding-only one).
+
+Tower time, one 896x896 image (the second pass; `gemma3_vision_check`):
+
+| Machine | CPU | GPU |
+|---|---|---|
+| shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 s |
+| M3 Ultra | 6.3 s | 1.65 s |
+
+The 332-token chat prompt with the image then takes 0.48 s on CUDA (0.42 s on Metal), and the
+reply decodes at 132 tok/s in bf16 and 275 tok/s in Q4_K_M on the RTX PRO 6000 (85 and 169 on
+the M3 Ultra).
 
 ## Qwen2.5-VL
 

@@ -567,10 +567,16 @@ The files' `tokenizer.chat_template` is the release's `chat_template.jinja` byte
 conversations of `tools/chat_template_diff.py` rendered by it as oxinfer renders them), and the
 chat prompts (with and without a system prompt) are the safetensors checkpoint's, token for token.
 
-The vision tower is a separate `mmproj` file (SigLIP, projector `gemma3`); Gemma 3's tower is not
-implemented for any format here (the safetensors checkpoints run text only too), so the file is
-not read and image input is refused. A repository with one beside the model fetches it all the
-same (as for every GGUF repository; `--mmproj none` skips it).
+The vision tower is a separate `mmproj` file (SigLIP, projector `gemma3`), fetched with the model
+and read for images ([Gemma 3 images](multimodal-input.md#gemma-3-images); `--mmproj none` skips
+it and turns images off). Its tensors are read as stored (the patch and position embeddings
+float32, the projection float16, the rest as converted), the soft-token norm with the `1 +` the
+converter added; ggml-org's file, of llama.cpp's first converter of these files, names the MLP's
+two matrices the other way round (`ffn_down` the first), which is told by their shapes. The
+converter keeps the 262,144 pieces of `tokenizer.model`, not the release's added
+`<image_soft_token>` (and the embedding's rows past them): the last `<unusedN>` piece stands in
+for it as the soft tokens' placeholder, whose embedding is replaced as the release's is, so the
+prompt's other ids are the release's.
 
 Agreement, December 2026 (google/gemma-3-1b-it and -4b-it: ggml-org's Q4_K_M files, unsloth's
 1B BF16 file, unsloth's bf16 safetensors copies of the releases; raw prompts of the first 300,

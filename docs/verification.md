@@ -29,6 +29,19 @@ cargo run --release --example qwen_tower_dump -- $M fox.png ours --cpu
 ./venv/bin/python tools/ref_vl.py $M --image fox.png --tower --ours ours
 ```
 
+Gemma 3 with an image is compared with `Gemma3ForConditionalGeneration` (transformers' Pillow
+image processor; pixels, soft tokens, the last prompt logits, greedy steps, and the logits of
+the plain causal mask that the image blocks' bidirectional attention must not give; see
+[Gemma 3 images](multimodal-input.md#gemma-3-images)):
+
+```sh
+M=~/.cache/oxinfer/hub/unsloth--gemma-3-4b-it
+./venv/bin/python -I tools/ref_gemma3_vision.py $M fox.png ref.safetensors --last 8 --gen 24
+cargo run --release --example gemma3_vision_check -- $M ref.safetensors fox.png --cpu
+cargo run --release --example gemma3_vision_check -- gemma-3-4b-it-Q4_K_M.gguf ref.safetensors fox.png
+cargo run --release --example gemma3_vision_check -- --write-tiny tiny --gguf tiny.gguf --mmproj mmproj-tiny.gguf
+```
+
 Unlimited-OCR-2 is compared with the code in its checkpoint (`tools/ref_unlimited_ocr.py`: token
 ids, pixel values, encoder features, packed embeddings, logits and the greedy reply; see
 [Unlimited-OCR-2](ocr.md#agreement-with-the-reference)):
