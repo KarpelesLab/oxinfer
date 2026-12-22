@@ -1015,7 +1015,7 @@ device), and once its decode plan was found impossible to build (a plan that fou
 asked for again, so its sessions stay half; a model's first session is made before its plan is
 first asked for and stays half; a model split between host and device keeps half rows, its device
 layers having copies). The tiny Qwen3 streamed on CUDA, whose plan declines the streamed
-matrices: f32 with device decoding off, half until the first prompt asks for the plan, f32 after
+matrices (CUDA plans have no streamed units: [below](#streamed-weights-and-cuda-decode-plans-december-23)): f32 with device decoding off, half until the first prompt asks for the plan, f32 after
 (`tests/cuda_host_half.rs`). Inside `gpu::on_cpu_alike` (a comparison's CPU half) the device's
 precision holds whatever the model.
 
@@ -1095,6 +1095,30 @@ Metal: the M3 Ultra has no matrix units, so its copies stay f32 and so its host 
 the prompts run without prefill plans (their half attention is the matrix units'), so the host
 reads the caches for them and f32 and half host caches do not give the same bits as they do on
 CUDA. Not measured on an M5.
+
+## Streamed weights and CUDA decode plans (December 23)
+
+Why `tests/cuda_host_half.rs`'s streamed tiny Qwen3 gets no decode plan on CUDA: a capability
+gap, not a size heuristic or a fault. A streamed model's layers outside the resident set carry
+`gpu::decode::streamed_weight` in its graph (`Graph::units`): their memory is brought in by the
+streamer per step, and a plan has to take it from there each step. Metal's plans do (a streamed
+unit wraps the unit's mapped pages as no-copy buffers, encodes the layer, lets go once the GPU
+read it: [streaming](streaming.md#gpu-decoding-with-streamed-weights-mixed-gpu--cpu)). CUDA's
+plans have no such units: their matrices are device copies made when the plan is built
+(`CudaWeightBox`), so a graph with a streamed weight could not be built, and failed only when
+the op's device copy turned out not to be one. `build_plan_kind` now declines such graphs up
+front, decode, multi-token and prompt plans alike (`OXINFER_GPU_PLAN_DEBUG=1`: `[cuda decode:
+streamed weights: no streamed units on CUDA]`); the plan cache remembers the decline
+(`PlanCache::never`), the model's steps are the host's (the path streaming was built for) and
+its sessions' host caches f32. The tiny Qwen3 streamed with no resident layer is all streamed
+units, hence the test's expectation (half caches until the first prompt asks for the plan, f32
+after). It applies to every streamed model whose decoder layers stream; routed experts read on
+demand are another path (`Backend::upload_moe_transient`) and do not stop a plan.
+
+Not built: CUDA streamed units. On a card of its own (PCIe) each streamed layer would go up
+every token, behind the storage reads that bound a streamed model already; on a DGX Spark
+(unified memory) the device could read the pages where they lie, as Metal does, and that is
+where they would pay.
 
 ## Models larger than the card (December 22)
 

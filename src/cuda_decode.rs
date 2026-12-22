@@ -37,8 +37,9 @@
 //!
 //! Declined (the model then decodes on the CPU): interventions, GGUF weights in the ternary /
 //! 1-bit formats, GGUF experts whose gate and up matrices differ in format or with runtime LoRA
-//! updates, and graphs whose weights do not all fit in VRAM (`OXINFER_GPU_PLAN_DEBUG=1` says
-//! which op).
+//! updates, graphs with streamed weights (layers outside a streamed model's resident set: no
+//! streamed units here, see `build_plan_kind`), and graphs whose weights do not all fit in VRAM
+//! (`OXINFER_GPU_PLAN_DEBUG=1` says which op).
 
 use super::{Cu, CudaBackend, CudaWeight, CudaWeightBox, GemmP, Wg};
 use crate::gpu::WeightRef;
@@ -2562,6 +2563,19 @@ impl CudaBackend {
     /// `pf`: a prefill plan; `fast_mt`: a fast multi-token plan (never both).
     fn build_plan_kind(&self, g: &Graph, tokens: usize, pf: bool, fast_mt: bool) -> Option<CudaPlan<'_>> {
         if !self.bind() || g.params.is_some() || tokens == 0 || (!pf && tokens > MAX_TOKENS) {
+            return None;
+        }
+        // Streamed weights (the linear layers of units outside the resident set, which carry
+        // `streamed_weight`): a CUDA plan's matrices are device copies made before its steps,
+        // and it has no units that bring a layer's memory to the device per step (Metal wraps
+        // the mapped pages, `metal_decode.rs`). Such a model's steps are the host's
+        // (docs/performance.md, "Streamed weights and CUDA decode plans").
+        let streamed = |d: &crate::gpu::DeviceWeight| crate::gpu::decode::is_streamed(d);
+        if g.ops
+            .iter()
+            .any(|op| matches!(op, Op::Linear { dev, w2, .. } if streamed(dev) || w2.as_ref().is_some_and(|(_, d)| streamed(d))))
+        {
+            debug("streamed weights: no streamed units on CUDA");
             return None;
         }
         let mt = tokens > 1;

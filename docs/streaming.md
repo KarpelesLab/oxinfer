@@ -179,7 +179,9 @@ wrapped without copying) a 1138-token prompt on Q4_K_P at 6 GB / 2 GB/s took 13.
 With Metal, streamed Qwen3.5 / 3.8 models (dense, MoE and Qwen3.8-Flash-Next) and Gemma 4 / Gemma 3
 (dense, E2B / E4B with their per-layer embedding projection as a unit, 26B-A4B with its routed
 experts) decode on the GPU too, single tokens and multi-token MTP / DSpark verification alike (`--stream-gpu auto|on|off`, engine and
-C API key `stream_gpu`, `gpu::set_stream_decode`):
+C API key `stream_gpu`, `gpu::set_stream_decode`). CUDA's decode plans have no streamed units: a
+model whose decoder layers stream decodes on the host there
+([why](performance.md#streamed-weights-and-cuda-decode-plans-december-23)). On Metal:
 
 - The resident set is chosen as for the CPU (the units a round uses most first: the MTP layer,
   the LM head when drafts share it; then whole decoder layers evenly spaced, so the reader works

@@ -188,8 +188,11 @@ fn host_caches_stay_f32_where_the_steps_are_the_hosts() {
     assert!(alike, "inside on_cpu_alike: the device's precision");
     assert!(rows.iter().all(|x| x.is_finite()));
     // Decoding on the device (the default): half while its plan is not known to be
-    // impossible, then as the plan was built. (CUDA's plans decline this tiny model's
-    // streamed matrices, December 2026: its steps are the host's, and so f32 again.)
+    // impossible, then as the plan was built. (CUDA's plans decline graphs with streamed
+    // weights: they have no streamed units, their matrices are device copies made when the
+    // plan is built; docs/performance.md, "Streamed weights and CUDA decode plans". This
+    // model, streamed with no resident layer, is all streamed units: its steps are the
+    // host's, and so f32 again.)
     assert!(m.kv_half(), "a streamed model to decode on the device: half host caches");
     let mut h = m.new_session();
     m.forward(&mut h, &prompt);
