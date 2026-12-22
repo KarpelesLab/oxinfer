@@ -3823,7 +3823,10 @@ impl MetalBackend {
     /// three plain copies.
     #[allow(clippy::too_many_arguments)]
     fn flash_attention(&self, q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, out: &mut [f32]) -> bool {
-        let d = heads * dh;
+        // Heads of 64 or 128 as they are, of 65 to 127 zero-padded to 128 (the zeros add
+        // nothing to a score or an output; the scale stays the heads' own).
+        let hp = if dh <= 64 { 64 } else { 128 };
+        let d = heads * hp;
         let tqp = tq.next_multiple_of(32);
         let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
@@ -3839,10 +3842,26 @@ impl MetalBackend {
         // SAFETY: the staging buffers hold at least the sizes grown above.
         unsafe {
             let qp = self.contents(aq) as *mut f32;
-            par_copy(qp, q.as_ptr(), tq * d);
+            if hp == dh {
+                par_copy(qp, q.as_ptr(), tq * d);
+                par_copy(self.contents(ak) as *mut f32, k.as_ptr(), tk * d);
+                par_copy(self.contents(av) as *mut f32, v.as_ptr(), tk * d);
+            } else {
+                for (dst, src, rows) in [
+                    (qp, q, tq),
+                    (self.contents(ak) as *mut f32, k, tk),
+                    (self.contents(av) as *mut f32, v, tk),
+                ] {
+                    let dst = std::slice::from_raw_parts_mut(dst, rows * d);
+                    crate::kernels::for_chunks(dst, d, true, |r, row| {
+                        for (o, i) in row.chunks_mut(hp).zip(src[r * heads * dh..(r + 1) * heads * dh].chunks(dh)) {
+                            o[..dh].copy_from_slice(i);
+                            o[dh..].fill(0.0);
+                        }
+                    });
+                }
+            }
             std::ptr::write_bytes(qp.add(tq * d), 0, (tqp - tq) * d);
-            par_copy(self.contents(ak) as *mut f32, k.as_ptr(), tk * d);
-            par_copy(self.contents(av) as *mut f32, v.as_ptr(), tk * d);
         }
         #[repr(C)]
         struct Fa {
@@ -3857,7 +3876,7 @@ impl MetalBackend {
             d: d as u32,
             scale: 1.0 / (dh as f32).sqrt(),
         };
-        let pipe = if dh == 128 { self.flash128 } else { self.flash64 };
+        let pipe = if hp == 128 { self.flash128 } else { self.flash64 };
         let mut out = out;
         self.submit(
             t0,
@@ -3872,7 +3891,18 @@ impl MetalBackend {
                 e.dispatch((tqp / 32, heads), 128);
             },
             // SAFETY: `ao` holds tqp >= tq rows of d floats.
-            |out| unsafe { par_copy(out.as_mut_ptr(), self.contents(ao) as *const f32, tq * d) },
+            |out| unsafe {
+                if hp == dh {
+                    par_copy(out.as_mut_ptr(), self.contents(ao) as *const f32, tq * d)
+                } else {
+                    let src = std::slice::from_raw_parts(self.contents(ao) as *const f32, tq * d);
+                    crate::kernels::for_chunks(&mut out[..tq * heads * dh], heads * dh, true, |r, row| {
+                        for (o, i) in row.chunks_mut(dh).zip(src[r * d..(r + 1) * d].chunks(hp)) {
+                            o.copy_from_slice(&i[..dh]);
+                        }
+                    });
+                }
+            },
         )
     }
 
@@ -5026,7 +5056,9 @@ impl Backend for MetalBackend {
             if dh == 128 && !causal && self.mma().is_some_and(|m| m.units) {
                 return self.flash_attention_mma(q, k, v, tq, tk, heads, !crate::gpu::exact_attention(), out);
             }
-            if (dh == 64 || dh == 128) && !causal {
+            // (Heads of 65 to 127 zero-padded to 128: Gemma 3's SigLIP tower, heads of 72, 1.03
+            // s an image on the M3 Ultra against 1.75 through the per-head GEMMs below.)
+            if (dh == 64 || (65..=128).contains(&dh)) && !causal {
                 return self.flash_attention(q, k, v, tq, tk, heads, dh, out);
             }
             // GEMM tiling: out rows (keys, value dims) in multiples of 64, K in multiples of 32.

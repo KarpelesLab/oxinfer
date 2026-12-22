@@ -533,7 +533,9 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
         );
     }
     if only.is_none() {
-        generic_attention();
+        // Heads of 64 as they are, of 72 (Gemma 3's SigLIP tower) zero-padded to 128.
+        generic_attention(64);
+        generic_attention(72);
     }
     std::fs::remove_dir_all(&base).ok();
 }
@@ -545,9 +547,9 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
 /// between two such calls, so there is no state to be left half written); and the injected
 /// wrong device reaches it. Nothing compares these models' outputs at load: they have no
 /// logits, and what a wrong device gives is a picture or a sound to look at or listen to.
-fn generic_attention() {
+fn generic_attention(dh: usize) {
     let be = oxinfer::gpu::active().expect("Metal");
-    let (tq, tk, heads, dh) = (96usize, 96usize, 2usize, 64usize);
+    let (tq, tk, heads) = (96usize, 96usize, 2usize);
     let d = heads * dh;
     let gen_ = |n: usize, salt: u32| -> Vec<f32> {
         (0..n as u32)
