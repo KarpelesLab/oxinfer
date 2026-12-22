@@ -24,6 +24,8 @@ pub(crate) struct Hybrid {
     from: usize,
     step: Arc<dyn DecodePlan>,
     prefill: Option<Arc<dyn DecodePlan>>,
+    /// What its plans take besides the blocks ([`crate::gpu::decode::HybridRoom`]).
+    room: crate::gpu::decode::HybridRoom,
 }
 
 impl NemotronModel<'_> {
@@ -67,6 +69,26 @@ impl NemotronModel<'_> {
             .collect()
     }
 
+    /// Per block, the floats of its key row (0 but for attention blocks).
+    fn hybrid_kv_rows(&self) -> Vec<usize> {
+        let row = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        self.layers
+            .iter()
+            .map(|l| if matches!(l.mixer, Mixer::Attn(_)) { row } else { 0 })
+            .collect()
+    }
+
+    /// What a split's plans take besides its blocks, measured on the plans of the last block
+    /// and the head ([`crate::gpu::decode::HybridRoom::measure`]).
+    fn hybrid_room(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::HybridRoom {
+        let last = self.layers.len() - 1;
+        let step = self.gpu_graph_from(false, true, last).and_then(|g| be.decode_plan(&g));
+        let prompt = self
+            .gpu_graph_from(false, false, last)
+            .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()));
+        crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
+    }
+
     /// The step and prompt plans of a split whose device blocks start at `from`, and whether a
     /// build found no room on the device.
     #[allow(clippy::type_complexity)]
@@ -100,12 +122,12 @@ impl NemotronModel<'_> {
 
     /// [`Self::hybrid`]'s decision, as `QwenModel`'s: a model whose device bytes fit an empty
     /// card keeps its whole plans; one that does not gets the last blocks that fit the card's
-    /// free memory less [`crate::gpu::decode::HYBRID_MARGIN`] and the head, a few more to the
-    /// host when a plan still finds no room (up to four times). `OXINFER_GPU_SPLIT=N`: N
-    /// blocks on the device (0: no hybrid plans). Not on a device that maps the host's
+    /// free memory less what the plans take ([`crate::gpu::decode::hybrid_split`]) and the head,
+    /// a few more to the host when a plan still finds no room (up to four times).
+    /// `OXINFER_GPU_SPLIT=N`: N blocks on the device (0: no hybrid plans). Not on a device that maps the host's
     /// weights (unified memory: [`Self::host_only`] decides there).
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> Option<Hybrid> {
-        use crate::gpu::decode::{HYBRID_MARGIN, hybrid_from};
+        use crate::gpu::decode::{HybridRoom, hybrid_split};
         let nl = self.layers.len();
         let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
         if forced == Some(0) || nl < 2 || be.prefers_mapped_weights() {
@@ -115,14 +137,10 @@ impl NemotronModel<'_> {
         let layer = self.hybrid_layer_bytes();
         let head = self.lm_head.bytes() as u64;
         let whole = layer.iter().sum::<u64>() + head;
-        let from = match forced {
-            Some(n) => nl.saturating_sub(n),
-            None => {
-                if whole + HYBRID_MARGIN <= total {
-                    return None;
-                }
-                hybrid_from(&layer, nl, free.saturating_sub(HYBRID_MARGIN + head))
-            }
+        let rows = self.hybrid_kv_rows();
+        let (from, room) = match forced {
+            Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
+            None => hybrid_split(free, total, &layer, head, &rows, || self.hybrid_room(be))?,
         };
         let step = (nl / 16).max(1);
         let mut from = from.max(1);
@@ -148,6 +166,7 @@ impl NemotronModel<'_> {
                         from,
                         step: Arc::from(s),
                         prefill: p.map(Arc::from),
+                        room,
                     });
                 }
             }
@@ -159,13 +178,18 @@ impl NemotronModel<'_> {
     /// room for clearly more of the blocks there builds the plans of the new split beside the
     /// old ones.
     fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
-        use crate::gpu::decode::{HYBRID_MARGIN, Relook, hybrid_better, hybrid_from};
+        use crate::gpu::decode::{Relook, hybrid_better, hybrid_from};
         if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
             return Relook::Keep;
         }
         let nl = self.layers.len();
-        let layer = self.hybrid_layer_bytes();
-        let from = hybrid_from(&layer, cur.from, ((free as u64) << 20).saturating_sub(HYBRID_MARGIN)).max(1);
+        let layer = cur.room.with_layers(&self.hybrid_layer_bytes());
+        let from = hybrid_from(
+            &layer,
+            cur.from,
+            ((free as u64) << 20).saturating_sub(cur.room.margin_beside(cur.from)),
+        )
+        .max(1);
         if !hybrid_better(cur.from, from, nl) {
             return Relook::Keep;
         }
@@ -181,6 +205,7 @@ impl NemotronModel<'_> {
                     from,
                     step: Arc::from(s),
                     prefill: Some(Arc::from(p)),
+                    room: cur.room.clone(),
                 })
             }
             _ => {

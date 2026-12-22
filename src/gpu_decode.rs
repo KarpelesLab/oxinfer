@@ -993,6 +993,13 @@ pub trait DecodePlan: Send + Sync {
     fn tokens(&self) -> usize {
         1
     }
+    /// The device bytes of the plan's own buffers (its activations: what a plan of the same
+    /// graph needs again beside its weights, which plans share) and, of them, the keys and values
+    /// a step brings down (what a split between host and device counts for its plans); None
+    /// where the backend does not say.
+    fn device_bytes(&self) -> Option<(usize, usize)> {
+        None
+    }
     /// Multi-token plans: runs the recurrent-state ops (Gated DeltaNet conv and rule) of the last
     /// step again over its first `keep` tokens, from `states` the caller put back as they were
     /// before that step (the inputs those ops read are kept in per-layer buffers), so a rewind
@@ -1996,8 +2003,78 @@ impl PlanCache {
 }
 
 /// What [`hybrid_from`] leaves free on the card besides the device layers' weights and caches
-/// (the prompt plan's buffers, the backend's reserve): 1.5 GiB.
+/// where the backend does not say what its plans take ([`DecodePlan::device_bytes`]): 1.5 GiB.
 pub(crate) const HYBRID_MARGIN: u64 = 3 << 29;
+
+/// What [`HybridRoom`] leaves free on the card besides the plans' buffers: the backend's
+/// reserve (a session's buffers beside its KV copies, CUDA graphs, the allocator's rounding):
+/// 512 MiB.
+pub(crate) const HYBRID_RESERVE: u64 = 1 << 29;
+
+/// Most tokens of a split's verification plans that [`HybridRoom`] counts (the CPU decode
+/// kernels' columns it takes are 8 at most).
+const HYBRID_VERIFY_TOKENS: usize = 8;
+
+/// What a split between host and device leaves the card besides its layers' weights and KV
+/// copies, measured on the plans of its last layer and the head ([`DecodePlan::device_bytes`]):
+/// the prompt plan's buffers at its step's tokens, the one-token plan's and a verification
+/// plan's, and [`HYBRID_RESERVE`]. The keys and values a step brings down are buffers of the
+/// plan's for every layer it holds: per layer here, counted with the layer's bytes. (It was
+/// [`HYBRID_MARGIN`] whatever the model: Gemma 4 31B's prompt plan took 1 GB of it, 0.65 GB of
+/// that its 41 device layers' keys and values of a 512-token step.)
+#[derive(Clone, Debug)]
+pub(crate) struct HybridRoom {
+    /// The plans' buffers but the layers' keys and values, and the reserve.
+    pub margin: u64,
+    /// Per layer, its keys and values in the plans' buffers (0 without a cache).
+    pub kv_out: Vec<u64>,
+}
+
+impl HybridRoom {
+    /// From the one-token plan (`step`) and the prompt plan (`prompt`) of the model's last layer
+    /// and head, `rows[l]` the floats of layer `l`'s key row (and of its value row; 0 for a
+    /// layer without a cache). [`HYBRID_MARGIN`] and nothing per layer when the backend does
+    /// not say what the plans take.
+    pub fn measure(step: Option<&dyn DecodePlan>, prompt: Option<&dyn DecodePlan>, rows: &[usize]) -> Self {
+        let fixed = Self {
+            margin: HYBRID_MARGIN,
+            kv_out: vec![0; rows.len()],
+        };
+        let Some((sa, sk)) = step.and_then(|p| p.device_bytes()) else {
+            return fixed;
+        };
+        let (pa, pk, pt) = match prompt {
+            Some(p) => match p.device_bytes() {
+                Some((a, k)) => (a, k, p.tokens()),
+                None => return fixed,
+            },
+            None => (0, 0, 0),
+        };
+        // (Keys and values come down as f32 rows: 8 bytes a float of a layer's rows a token.)
+        let tokens = pt + HYBRID_VERIFY_TOKENS;
+        let own = |a: usize, k: usize| a.saturating_sub(k) as u64;
+        Self {
+            margin: HYBRID_RESERVE + own(pa, pk) + own(sa, sk) * (1 + HYBRID_VERIFY_TOKENS as u64),
+            kv_out: rows.iter().map(|&r| (8 * r * tokens) as u64).collect(),
+        }
+    }
+
+    /// `layer[l]` (a layer's weights and KV copies) and its keys and values in the plans'
+    /// buffers.
+    pub fn with_layers(&self, layer: &[u64]) -> Vec<u64> {
+        layer
+            .iter()
+            .zip(self.kv_out.iter().chain(std::iter::repeat(&0)))
+            .map(|(a, b)| a + b)
+            .collect()
+    }
+
+    /// What a new split's plans need beside those of a split whose device layers start at
+    /// `from` (built beside them: the margin and the keys and values of the layers from there).
+    pub fn margin_beside(&self, from: usize) -> u64 {
+        self.margin + self.kv_out.get(from..).map_or(0, |k| k.iter().sum())
+    }
+}
 
 /// The positions whose keys and values [`hybrid_from`] leaves room for on the card, per layer.
 pub(crate) const HYBRID_KV_TOKENS: usize = 8192;
@@ -2011,6 +2088,48 @@ pub(crate) const HYBRID_KV_TOKENS: usize = 8192;
 pub(crate) fn hybrid_window_rows(window: usize, moe: bool) -> usize {
     HYBRID_KV_TOKENS.min(window.max(1) + if moe { 2048 } else { 1024 })
 }
+
+/// A model's first split ([`HybridCell`]): None when its device bytes (`layer[l]`, a layer's
+/// weights and KV copies; `head`) fit an empty card of `total` bytes with what its plans take
+/// (no split); else the first of its device layers on a card with `free` bytes free, and that
+/// room. `probe` measures the room ([`HybridRoom::measure`] on the plans of the last layer),
+/// only for a model that does not fit the card with room to spare for any plan's keys and
+/// values (`rows[l]`: the floats of layer `l`'s key row) and [`HYBRID_MARGIN`].
+pub(crate) fn hybrid_split(
+    free: u64,
+    total: u64,
+    layer: &[u64],
+    head: u64,
+    rows: &[usize],
+    probe: impl FnOnce() -> HybridRoom,
+) -> Option<(usize, HybridRoom)> {
+    let whole = layer.iter().sum::<u64>() + head;
+    let most_kv_out: u64 = rows.iter().map(|&r| (8 * r * (PF_MAX_STEP + HYBRID_VERIFY_TOKENS)) as u64).sum();
+    if whole + most_kv_out + HYBRID_MARGIN <= total {
+        return None;
+    }
+    let room = probe();
+    let _ = take_alloc_failed();
+    let counted = room.with_layers(layer);
+    if counted.iter().sum::<u64>() + head + room.margin <= total {
+        return None;
+    }
+    let from = hybrid_from(&counted, counted.len(), free.saturating_sub(room.margin + head));
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        // (What the fixed margin gave, for comparison.)
+        let fixed = hybrid_from(layer, layer.len(), free.saturating_sub(HYBRID_MARGIN + head));
+        eprintln!(
+            "[hybrid room: {} MB besides the layers, {} MB of keys and values in the plans' buffers; layers {from}.. on the device ({fixed}.. with the fixed margin)]",
+            room.margin >> 20,
+            room.kv_out.iter().sum::<u64>() >> 20
+        );
+    }
+    Some((from, room))
+}
+
+/// The most tokens of a prompt plan's step on any backend (CUDA's `PF_TOKENS_MOE`), for
+/// [`hybrid_split`]'s bound.
+const PF_MAX_STEP: usize = 2048;
 
 /// How often at most a model split between host and device looks whether the card now has
 /// room for more of its layers ([`HybridCell::get`]).
@@ -2263,5 +2382,65 @@ mod hybrid_tests {
         assert!(hybrid_better(14, 10, 48));
         assert!(!hybrid_better(10, 14, 48));
         assert!(hybrid_better(3, 1, 4));
+    }
+
+    /// A plan that says what it takes (`arena`, of it `kv` bytes of keys and values).
+    struct Sized {
+        arena: usize,
+        kv: usize,
+        tokens: usize,
+    }
+
+    impl DecodePlan for Sized {
+        fn step(&self, _: &mut Slot, _: Step) -> bool {
+            false
+        }
+        fn tokens(&self) -> usize {
+            self.tokens
+        }
+        fn device_bytes(&self) -> Option<(usize, usize)> {
+            Some((self.arena, self.kv))
+        }
+    }
+
+    /// The room a split leaves is the plans' buffers but their keys and values, the reserve,
+    /// and per layer with a cache its keys and values in the prompt and verification plans'
+    /// buffers (measured on the last layer's plans); the fixed margin where the backend does
+    /// not say; a model that fits with room to spare is not probed.
+    #[test]
+    fn the_room_a_split_leaves_follows_the_plans() {
+        const MB: usize = 1 << 20;
+        let rows = [0usize, 1024, 0, 512];
+        let step = Sized {
+            arena: 10 * MB + 8 * 512,
+            kv: 8 * 512,
+            tokens: 1,
+        };
+        let prompt = Sized {
+            arena: 300 * MB + 8 * 512 * 512,
+            kv: 8 * 512 * 512,
+            tokens: 512,
+        };
+        let room = HybridRoom::measure(Some(&step), Some(&prompt), &rows);
+        let fixed = (300 * MB + 10 * MB * (1 + HYBRID_VERIFY_TOKENS)) as u64;
+        assert_eq!(room.margin, HYBRID_RESERVE + fixed);
+        let per = |r: usize| (8 * r * (512 + HYBRID_VERIFY_TOKENS)) as u64;
+        assert_eq!(room.kv_out, vec![0, per(1024), 0, per(512)]);
+        assert_eq!(room.with_layers(&[1, 2, 3, 4]), vec![1, 2 + per(1024), 3, 4 + per(512)]);
+        assert_eq!(room.margin_beside(2), room.margin + per(512));
+        let none = HybridRoom::measure(None, Some(&prompt), &rows);
+        assert_eq!((none.margin, none.kv_out), (HYBRID_MARGIN, vec![0; 4]));
+
+        let gb = 1u64 << 30;
+        let layer = [gb; 4];
+        // Room to spare for any plan: whole plans, no probe.
+        assert!(hybrid_split(16 * gb, 16 * gb, &layer, gb, &rows, || unreachable!()).is_none());
+        // Without: the probe's room decides (4.5 GB free: the last three layers but the room
+        // and the head, with their keys and values).
+        let probe = || HybridRoom::measure(Some(&step), Some(&prompt), &rows);
+        let (from, r) = hybrid_split(4 * gb + gb / 2, 5 * gb, &layer, gb / 4, &rows, probe).unwrap();
+        let free = 4 * gb + gb / 2 - r.margin - gb / 4;
+        assert_eq!(from, hybrid_from(&r.with_layers(&layer), 4, free));
+        assert_eq!(from, 1);
     }
 }

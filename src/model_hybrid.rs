@@ -21,6 +21,8 @@ pub(crate) struct Hybrid {
     from: usize,
     step: Arc<dyn DecodePlan>,
     prefill: Option<Arc<dyn DecodePlan>>,
+    /// What its plans take besides the layers ([`crate::gpu::decode::HybridRoom`]).
+    room: crate::gpu::decode::HybridRoom,
 }
 
 impl Model<'_> {
@@ -88,6 +90,24 @@ impl Model<'_> {
             .collect()
     }
 
+    /// Per layer, the floats of its key row (0 without a cache of its own).
+    fn hybrid_kv_rows(&self) -> Vec<usize> {
+        self.layers.iter().map(|l| if l.own_kv { l.n_kv * l.hd } else { 0 }).collect()
+    }
+
+    /// What a split's plans take besides its layers, measured on the plans of the last layer
+    /// and the head ([`crate::gpu::decode::HybridRoom::measure`]).
+    fn hybrid_room(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::HybridRoom {
+        let nl = self.cfg.num_hidden_layers;
+        let step = self
+            .gpu_graph_mode(None, None, false, nl - 1..nl, true)
+            .and_then(|g| be.decode_plan(&g));
+        let prompt = self
+            .gpu_graph_mode(None, Some(&[]), true, nl - 1..nl, true)
+            .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()));
+        crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
+    }
+
     /// The step and prompt plans of a split whose device layers start at `from`, and whether a
     /// build found no room on the device.
     #[allow(clippy::type_complexity)]
@@ -125,13 +145,13 @@ impl Model<'_> {
 
     /// [`Self::hybrid`]'s decision, as `QwenModel`'s: a model whose device bytes fit an empty
     /// card keeps its whole plans; one that does not gets the last layers that fit the card's
-    /// free memory less [`crate::gpu::decode::HYBRID_MARGIN`] and the head, a few more to the
-    /// host when a plan still finds no room (up to four times). `OXINFER_GPU_SPLIT=N`: N
+    /// free memory less what the plans take ([`crate::gpu::decode::hybrid_split`]) and the head,
+    /// a few more to the host when a plan still finds no room (up to four times). `OXINFER_GPU_SPLIT=N`: N
     /// layers on the device (0: no hybrid plans). Not for models with per-layer embeddings or
     /// layers that read another layer's cache (Gemma 4 E2B / E4B, small enough for any card),
     /// streamed or bidirectional ones.
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> Option<Hybrid> {
-        use crate::gpu::decode::{HYBRID_MARGIN, hybrid_from};
+        use crate::gpu::decode::{HybridRoom, hybrid_split};
         let cfg = &self.cfg;
         let nl = cfg.num_hidden_layers;
         let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
@@ -150,14 +170,10 @@ impl Model<'_> {
         let layer = self.hybrid_layer_bytes();
         let head = self.head.bytes() as u64;
         let whole = layer.iter().sum::<u64>() + head;
-        let from = match forced {
-            Some(n) => nl.saturating_sub(n),
-            None => {
-                if whole + HYBRID_MARGIN <= total {
-                    return None;
-                }
-                hybrid_from(&layer, nl, free.saturating_sub(HYBRID_MARGIN + head))
-            }
+        let rows = self.hybrid_kv_rows();
+        let (from, room) = match forced {
+            Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
+            None => hybrid_split(free, total, &layer, head, &rows, || self.hybrid_room(be))?,
         };
         let step = (nl / 16).max(1);
         let mut from = from.max(1);
@@ -183,6 +199,7 @@ impl Model<'_> {
                         from,
                         step: Arc::from(s),
                         prefill: p.map(Arc::from),
+                        room,
                     });
                 }
             }
@@ -194,13 +211,18 @@ impl Model<'_> {
     /// room for clearly more of the layers there builds the plans of the new split beside the
     /// old ones.
     fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
-        use crate::gpu::decode::{HYBRID_MARGIN, Relook, hybrid_better, hybrid_from};
+        use crate::gpu::decode::{Relook, hybrid_better, hybrid_from};
         if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
             return Relook::Keep;
         }
         let nl = self.cfg.num_hidden_layers;
-        let layer = self.hybrid_layer_bytes();
-        let from = hybrid_from(&layer, cur.from, ((free as u64) << 20).saturating_sub(HYBRID_MARGIN)).max(1);
+        let layer = cur.room.with_layers(&self.hybrid_layer_bytes());
+        let from = hybrid_from(
+            &layer,
+            cur.from,
+            ((free as u64) << 20).saturating_sub(cur.room.margin_beside(cur.from)),
+        )
+        .max(1);
         if !hybrid_better(cur.from, from, nl) {
             return Relook::Keep;
         }
@@ -216,6 +238,7 @@ impl Model<'_> {
                     from,
                     step: Arc::from(s),
                     prefill: Some(Arc::from(p)),
+                    room: cur.room.clone(),
                 })
             }
             _ => {

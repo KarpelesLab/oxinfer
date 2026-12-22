@@ -754,6 +754,8 @@ pub(super) struct CudaPlan<'b> {
     sp: u64,
     cs: u64,
     kvout: (u64, usize),
+    /// Bytes of the activation arena (the buffers above among them).
+    arena_bytes: usize,
     part: u64,
     /// Bytes at `part`.
     part_bytes: usize,
@@ -4354,6 +4356,7 @@ impl CudaBackend {
             sp: arena + sp_off as u64,
             cs: arena + cs_off as u64,
             kvout: (arena + kvout_off as u64, kvout_len),
+            arena_bytes: total,
             part: arena + part_off as u64,
             part_bytes: part_floats.max(1) * 4,
             copy_rows: self.func("dcopy_rows")?,
@@ -8725,6 +8728,10 @@ impl CudaPlan<'_> {
 impl DecodePlan for CudaPlan<'_> {
     fn tokens(&self) -> usize {
         self.tokens
+    }
+
+    fn device_bytes(&self) -> Option<(usize, usize)> {
+        Some((self.arena_bytes, self.kvout.1 * 4))
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {

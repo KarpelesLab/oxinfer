@@ -2915,6 +2915,26 @@ impl<'a> QwenModel<'a> {
             .collect()
     }
 
+    /// Per layer, the floats of its key row (0 for a recurrent layer).
+    fn hybrid_kv_rows(&self) -> Vec<usize> {
+        let row = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        self.layers
+            .iter()
+            .map(|l| if matches!(l.mixer, Mixer::Attn(_)) { row } else { 0 })
+            .collect()
+    }
+
+    /// What a split's plans take besides its layers, measured on the plans of the last layer
+    /// and the head ([`crate::gpu::decode::HybridRoom::measure`]).
+    fn hybrid_room(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::HybridRoom {
+        let last = self.layers.len() - 1;
+        let step = self.gpu_graph_mode(None, None, false, last).and_then(|g| be.decode_plan(&g));
+        let prompt = self
+            .gpu_graph_mode(None, None, true, last)
+            .and_then(|g| be.decode_plan_prefill(&g, prefill_plan_tokens()));
+        crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
+    }
+
     /// The step and prompt plans of a hybrid split whose device layers start at `from`, and
     /// whether a build found no room on the device.
     #[allow(clippy::type_complexity)]
@@ -2959,13 +2979,18 @@ impl<'a> QwenModel<'a> {
     /// card, room for clearly more of the layers there ([`crate::gpu::decode::hybrid_better`])
     /// builds the plans of the new split beside the old ones.
     fn rehybrid(&self, be: &'static dyn crate::gpu::Backend, cur: &Hybrid, free: usize) -> crate::gpu::decode::Relook<Hybrid> {
-        use crate::gpu::decode::{HYBRID_MARGIN, Relook, hybrid_better, hybrid_from};
+        use crate::gpu::decode::{Relook, hybrid_better, hybrid_from};
         if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
             return Relook::Keep;
         }
         let nl = self.layers.len();
-        let layer = self.hybrid_layer_bytes();
-        let from = hybrid_from(&layer, cur.from, ((free as u64) << 20).saturating_sub(HYBRID_MARGIN)).max(1);
+        let layer = cur.room.with_layers(&self.hybrid_layer_bytes());
+        let from = hybrid_from(
+            &layer,
+            cur.from,
+            ((free as u64) << 20).saturating_sub(cur.room.margin_beside(cur.from)),
+        )
+        .max(1);
         if !hybrid_better(cur.from, from, nl) {
             return Relook::Keep;
         }
@@ -2981,6 +3006,7 @@ impl<'a> QwenModel<'a> {
                     from,
                     step: std::sync::Arc::from(s),
                     prefill: Some(std::sync::Arc::from(p)),
+                    room: cur.room.clone(),
                 })
             }
             _ => {
@@ -2994,8 +3020,8 @@ impl<'a> QwenModel<'a> {
     /// and of the head are counted against the card: a model that fits an empty card keeps its
     /// whole plans (a card that other sessions or processes hold for now has them wait or
     /// decode on the host, as before). One that does not gets the last layers that fit the
-    /// card's free memory less [`crate::gpu::decode::HYBRID_MARGIN`] and the keys and values of
-    /// [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions; a plan that still finds no room gives a few more layers
+    /// card's free memory less what the plans take ([`crate::gpu::decode::hybrid_split`]) and the
+    /// keys and values of [`crate::gpu::decode::HYBRID_KV_TOKENS`] positions; a plan that still finds no room gives a few more layers
     /// to the host, up to four times. `OXINFER_GPU_SPLIT=N`: N layers on the device (0: no
     /// hybrid plans, the host's passes as before them).
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> Option<Hybrid> {
@@ -3013,19 +3039,15 @@ impl<'a> QwenModel<'a> {
         {
             return None;
         }
-        use crate::gpu::decode::{HYBRID_MARGIN, hybrid_from};
+        use crate::gpu::decode::{HybridRoom, hybrid_split};
         let (free, total) = be.device_memory()?;
         let layer = self.hybrid_layer_bytes();
         let head = self.lm_head.bytes() as u64;
         let whole = layer.iter().sum::<u64>() + head;
-        let from = match forced {
-            Some(n) => nl.saturating_sub(n),
-            None => {
-                if whole + HYBRID_MARGIN <= total {
-                    return None;
-                }
-                hybrid_from(&layer, nl, free.saturating_sub(HYBRID_MARGIN + head))
-            }
+        let rows = self.hybrid_kv_rows();
+        let (from, room) = match forced {
+            Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
+            None => hybrid_split(free, total, &layer, head, &rows, || self.hybrid_room(be))?,
         };
         let step = (nl / 16).max(1);
         let mut from = from.max(1);
@@ -3052,6 +3074,7 @@ impl<'a> QwenModel<'a> {
                         from,
                         step: std::sync::Arc::from(s),
                         prefill: p.map(std::sync::Arc::from),
+                        room,
                     });
                 }
             }
@@ -5026,6 +5049,8 @@ pub(crate) struct Hybrid {
     from: usize,
     step: std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
     prefill: Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>>,
+    /// What its plans take besides the layers ([`crate::gpu::decode::HybridRoom`]).
+    room: crate::gpu::decode::HybridRoom,
 }
 
 thread_local! {
