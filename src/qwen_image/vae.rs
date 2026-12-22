@@ -309,6 +309,99 @@ struct Stack {
     conv_out: Conv,
 }
 
+/// `c` against a convolution that keeps the image's size (odd kernel) and takes `cin`
+/// channels; its output channels.
+fn same(c: &Conv, what: &str, cin: usize) -> Result<usize> {
+    if c.cin != cin || c.k.is_multiple_of(2) || c.cout == 0 {
+        bail!(
+            "vae {what}: a {0}x{0} convolution of {1} channels, expected {cin} and an odd kernel",
+            c.k,
+            c.cin
+        );
+    }
+    Ok(c.cout)
+}
+
+impl Layer {
+    /// The layer's sizes against each other and against `c` input channels (they come from the
+    /// weights: the passes slice and index by them); its output channels.
+    fn check(&self, what: &str, c: usize) -> Result<usize> {
+        let norm = |n: &Rms, c: usize| -> Result<()> {
+            if n.g.len() != c {
+                bail!("vae {what}: a norm of {} channels on {c}", n.g.len());
+            }
+            Ok(())
+        };
+        Ok(match self {
+            Layer::Res(r) => {
+                norm(&r.norm1, c)?;
+                let mid = same(&r.conv1, what, c)?;
+                norm(&r.norm2, mid)?;
+                let out = same(&r.conv2, what, mid)?;
+                match &r.shortcut {
+                    Some(sc) if same(sc, what, c)? == out => {}
+                    None if out == c => {}
+                    _ => bail!("vae {what}: a shortcut that does not give the block's {out} channels"),
+                }
+                out
+            }
+            Layer::Attn(a) => {
+                norm(&a.norm, c)?;
+                if a.c != c || same(&a.qkv, what, c)? != 3 * c || same(&a.proj, what, c)? != c {
+                    bail!("vae {what}: attention layers of another width than {c}");
+                }
+                c
+            }
+            // (A 3x3 kernel after the (0, 1) pad: half the size.)
+            Layer::Down(k) if k.k == 3 && k.cin == c && k.cout > 0 => k.cout,
+            Layer::Down(_) => bail!("vae {what}: a downsampler that is not a 3x3 convolution of {c} channels"),
+            Layer::Up(k) => same(k, what, c)?,
+            Layer::Group(layers, sc) => {
+                let mut out = c;
+                for l in layers {
+                    out = l.check(what, out)?;
+                }
+                let (scin, scout, ok) = match *sc {
+                    Shortcut::AvgDown { cin, cout, fs, .. } => {
+                        let downs = layers.iter().filter(|l| matches!(l, Layer::Down(_))).count();
+                        (
+                            cin,
+                            cout,
+                            (cin * sc.factor()).is_multiple_of(cout) && cin * sc.factor() >= cout && (1 << downs) == fs,
+                        )
+                    }
+                    Shortcut::DupUp { cin, cout, .. } => {
+                        let ups = layers.iter().filter(|l| matches!(l, Layer::Up(_))).count();
+                        (
+                            cin,
+                            cout,
+                            (cout * sc.factor()).is_multiple_of(cin) && cout * sc.factor() >= cin && ups == 1,
+                        )
+                    }
+                };
+                if (scin, scout) != (c, out) || !ok {
+                    bail!("vae {what}: a residual group of {c} to {out} channels with a shortcut of {scin} to {scout}");
+                }
+                out
+            }
+        })
+    }
+}
+
+impl Stack {
+    /// The stack's layers against each other from `cin` input channels; its output channels.
+    fn check(&self, what: &str, cin: usize) -> Result<usize> {
+        let mut c = same(&self.conv_in, what, cin)?;
+        for (i, l) in self.layers.iter().enumerate() {
+            c = l.check(&format!("{what} layer {i}"), c)?;
+        }
+        if self.norm_out.g.len() != c {
+            bail!("vae {what}: an output norm of {} channels on {c}", self.norm_out.g.len());
+        }
+        same(&self.conv_out, what, c)
+    }
+}
+
 impl Stack {
     fn forward(&self, x: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
         let (mut x, mut h, mut w) = self.conv_in.forward(x, h, w, 1);
@@ -466,10 +559,29 @@ impl Vae {
             norm_out: Rms::load(&t, "decoder.norm_out", *ddims.last().unwrap())?,
             conv_out: conv(&t, "decoder.conv_out")?,
         };
+        let quant = if encoder { Some(conv(&t, "quant_conv")?) } else { None };
+        let post_quant = conv(&t, "post_quant_conv")?;
+        // The layers' sizes against each other: the image's channels to the latent's moments
+        // (mean and log-variance of `z_dim` each) and back.
+        let z = cfg.z_dim;
+        if let (Some(e), Some(q)) = (&enc, &quant) {
+            let m = e.check("encoder", e.conv_in.cin)?;
+            if same(q, "quant_conv", m)? != 2 * z {
+                bail!("vae: the encoder gives {} values a latent pixel, expected {}", q.cout, 2 * z);
+            }
+        }
+        let c = same(&post_quant, "post_quant_conv", z)?;
+        let image = dec.check("decoder", c)?;
+        if enc.as_ref().is_some_and(|e| e.conv_in.cin != image) {
+            bail!(
+                "vae: the encoder takes {} channels, the decoder gives {image}",
+                enc.as_ref().map_or(0, |e| e.conv_in.cin)
+            );
+        }
         Ok(Self {
             enc,
-            quant: if encoder { Some(conv(&t, "quant_conv")?) } else { None },
-            post_quant: conv(&t, "post_quant_conv")?,
+            quant,
+            post_quant,
             dec,
             cfg,
             device: Device::default(),
