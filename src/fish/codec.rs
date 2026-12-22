@@ -756,6 +756,26 @@ impl Codec {
         let n = DECODER_RATES.len();
         let snake = Snake::load(f, &format!("decoder.model.{}.alpha", n + 1), c)?;
         let conv_out = Conv::load(f, &format!("decoder.model.{}.conv", n + 2), 1, 1)?;
+        // The transposed convolutions and the residual units against the channels around them
+        // (their sizes come from the weights; the passes index by them), to one channel.
+        {
+            let mut ok = up.iter().all(|(t, _)| (t.c_in, t.c_out) == (LATENT, LATENT));
+            let mut c = conv_in.c_out;
+            for b in &blocks {
+                ok &= (b.up.c_in, b.up.c_out) == (c, c / 2) && c / 2 > 0;
+                c /= 2;
+                ok &= b
+                    .res
+                    .iter()
+                    .all(|r| (r.conv7.c_in, r.conv7.c_out, r.conv1.c_in, r.conv1.c_out) == (c, c, c, c));
+            }
+            if !ok || (conv_out.c_in, conv_out.c_out) != (c, 1) {
+                bail!(
+                    "{}: the decoder's layers do not chain from {LATENT} channels to one",
+                    path.display()
+                );
+            }
+        }
         let weight_bytes = codebooks.iter().map(|c| c.table.len() * 4).sum::<usize>()
             + post.bytes()
             + up.iter().map(|(t, n)| t.bytes() + n.bytes()).sum::<usize>()
