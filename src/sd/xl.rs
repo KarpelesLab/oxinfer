@@ -124,9 +124,12 @@ impl TextXl {
     /// `dir` is the pipeline folder; `t` the opened `text_encoder_2` weights (with any LoRA
     /// updates attached).
     pub fn load(dir: &Path, index: &serde_json::Value, t: Tensors) -> Result<Self> {
+        let tokenizer = ClipTokenizer::load(&dir.join("tokenizer_2")).context("tokenizer_2")?;
+        let text = ClipText::load(&dir.join("text_encoder_2"), t).context("text_encoder_2")?;
+        text.check_tokenizer(&tokenizer).context("text_encoder_2")?;
         Ok(Self {
-            tokenizer: ClipTokenizer::load(&dir.join("tokenizer_2")).context("tokenizer_2")?,
-            text: ClipText::load(&dir.join("text_encoder_2"), t).context("text_encoder_2")?,
+            tokenizer,
+            text,
             force_zeros: index["force_zeros_for_empty_prompt"].as_bool().unwrap_or(true),
         })
     }

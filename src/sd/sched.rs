@@ -62,6 +62,10 @@ impl Schedule {
     pub fn load(path: &Path) -> Result<Self> {
         let cfg: serde_json::Value = crate::config::read_config(path)?;
         let n = cfg["num_train_timesteps"].as_u64().unwrap_or(1000) as usize;
+        // (The spacings divide by n - 1; one sigma each, 1000 in every release.)
+        if !(2..=1 << 20).contains(&n) {
+            bail!("scheduler config: num_train_timesteps {n} is not from 2 to 2^20");
+        }
         let (b0, b1) = (
             cfg["beta_start"].as_f64().unwrap_or(0.00085),
             cfg["beta_end"].as_f64().unwrap_or(0.012),

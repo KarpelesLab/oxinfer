@@ -1,6 +1,8 @@
 //! A tiny random Stable Diffusion 1.x UNet in diffusers' layout (uniform noise from a fixed-seed
 //! generator: deterministic, meaningless) for the tests of the loaders without a released one:
-//! [`write_unet`] writes a `unet/` folder, [`run_unet`] loads it on the CPU and runs one pass.
+//! [`write_unet`] writes a `unet/` folder, [`run_unet`] loads it on the CPU and runs one pass;
+//! [`write_pipeline`] writes a whole pipeline around it (CLIP text encoder and tokenizer, VAE,
+//! scheduler), [`run_pipeline`] loads it and generates and edits a 64 x 64 image.
 
 use super::ops::Tensors;
 use super::unet::Unet;
@@ -25,7 +27,9 @@ fn norm(t: &mut Writer, p: &str, c: usize) {
 fn resnet(t: &mut Writer, p: &str, cin: usize, cout: usize, temb: usize) {
     norm(t, &format!("{p}.norm1"), cin);
     conv(t, &format!("{p}.conv1"), cout, cin, 3);
-    t.linear(&format!("{p}.time_emb_proj"), cout, temb);
+    if temb > 0 {
+        t.linear(&format!("{p}.time_emb_proj"), cout, temb);
+    }
     norm(t, &format!("{p}.norm2"), cout);
     conv(t, &format!("{p}.conv2"), cout, cout, 3);
     if cin != cout {
@@ -101,4 +105,147 @@ pub fn run_unet(dir: &Path) -> Result<()> {
     let ctx: Vec<f32> = (0..3 * u.cross_dim).map(|i| (i % 5) as f32 * 0.1).collect();
     crate::gpu::on_cpu(|| u.forward(&latent, h, w, 500.0, &ctx, 3));
     Ok(())
+}
+
+/// The tiny CLIP text encoder's vocabulary: the start and end markers, then each lowercase letter
+/// alone and ending a word.
+fn clip_vocab() -> Vec<String> {
+    let mut v = vec!["<|startoftext|>".to_string(), "<|endoftext|>".to_string()];
+    for c in 'a'..='z' {
+        v.push(c.to_string());
+        v.push(format!("{c}</w>"));
+    }
+    v.push("ca".into());
+    v
+}
+
+/// Writes a tiny CLIP text encoder (`config.json`, `model.safetensors`, width [`CROSS`], two
+/// heads, one layer, 8 positions) into `dir` and its tokenizer into `tok`.
+pub fn write_clip(dir: &Path, tok: &Path) -> Result<()> {
+    let (h, ff, pos) = (CROSS, 48, 8);
+    let vocab = clip_vocab();
+    let cfg = json!({
+        "architectures": ["CLIPTextModel"], "hidden_size": h, "intermediate_size": ff,
+        "num_attention_heads": 2, "num_hidden_layers": 1, "max_position_embeddings": pos,
+        "vocab_size": vocab.len(), "hidden_act": "quick_gelu", "layer_norm_eps": 1e-5,
+    });
+    let mut t = Writer::new(0xc1);
+    let p = "text_model";
+    t.add(&format!("{p}.embeddings.token_embedding.weight"), &[vocab.len(), h], 0.5, 0.0);
+    t.add(&format!("{p}.embeddings.position_embedding.weight"), &[pos, h], 0.2, 0.0);
+    let l = format!("{p}.encoder.layers.0");
+    norm(&mut t, &format!("{l}.layer_norm1"), h);
+    for n in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+        t.linear(&format!("{l}.self_attn.{n}"), h, h);
+    }
+    norm(&mut t, &format!("{l}.layer_norm2"), h);
+    t.linear(&format!("{l}.mlp.fc1"), ff, h);
+    t.linear(&format!("{l}.mlp.fc2"), h, ff);
+    norm(&mut t, &format!("{p}.final_layer_norm"), h);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
+    t.write(&dir.join("model.safetensors"))?;
+    std::fs::create_dir_all(tok)?;
+    let ids: serde_json::Map<String, serde_json::Value> = vocab.iter().enumerate().map(|(i, s)| (s.clone(), json!(i))).collect();
+    std::fs::write(tok.join("vocab.json"), serde_json::to_vec(&ids)?)?;
+    std::fs::write(tok.join("merges.txt"), "#version: 0.2\nc a\n")?;
+    let tc = json!({
+        "model_max_length": pos, "bos_token": "<|startoftext|>", "eos_token": "<|endoftext|>",
+        "pad_token": "<|endoftext|>",
+    });
+    Ok(std::fs::write(tok.join("tokenizer_config.json"), serde_json::to_vec(&tc)?)?)
+}
+
+fn mid_attn(t: &mut Writer, p: &str, c: usize) {
+    norm(t, &format!("{p}.group_norm"), c);
+    for n in ["to_q", "to_k", "to_v", "to_out.0"] {
+        t.linear(&format!("{p}.{n}"), c, c);
+    }
+}
+
+/// Writes a tiny `AutoencoderKL` (`config.json`, `diffusion_pytorch_model.safetensors`): 32
+/// channels throughout, four blocks each way (three resamplings: 8 x), 4 latent channels, the
+/// encoder included.
+pub fn write_vae(dir: &Path) -> Result<()> {
+    let (c, lc) = (32, 4);
+    let cfg = json!({
+        "_class_name": "AutoencoderKL", "in_channels": 3, "out_channels": 3, "latent_channels": lc,
+        "block_out_channels": [c, c, c, c], "layers_per_block": 1, "norm_num_groups": 32,
+        "sample_size": 64, "scaling_factor": 0.18215,
+        "down_block_types": ["DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D"],
+        "up_block_types": ["UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D"],
+    });
+    let mut t = Writer::new(0x7a);
+    conv(&mut t, "encoder.conv_in", c, 3, 3);
+    for b in 0..4 {
+        resnet(&mut t, &format!("encoder.down_blocks.{b}.resnets.0"), c, c, 0);
+        if b < 3 {
+            conv(&mut t, &format!("encoder.down_blocks.{b}.downsamplers.0.conv"), c, c, 3);
+        }
+    }
+    for (p, cout) in [("encoder", 2 * lc), ("decoder", 3)] {
+        resnet(&mut t, &format!("{p}.mid_block.resnets.0"), c, c, 0);
+        mid_attn(&mut t, &format!("{p}.mid_block.attentions.0"), c);
+        resnet(&mut t, &format!("{p}.mid_block.resnets.1"), c, c, 0);
+        norm(&mut t, &format!("{p}.conv_norm_out"), c);
+        conv(&mut t, &format!("{p}.conv_out"), cout, c, 3);
+    }
+    conv(&mut t, "quant_conv", 2 * lc, 2 * lc, 1);
+    conv(&mut t, "post_quant_conv", lc, lc, 1);
+    conv(&mut t, "decoder.conv_in", c, lc, 3);
+    for b in 0..4 {
+        resnet(&mut t, &format!("decoder.up_blocks.{b}.resnets.0"), c, c, 0);
+        if b < 3 {
+            conv(&mut t, &format!("decoder.up_blocks.{b}.upsamplers.0.conv"), c, c, 3);
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
+    t.write(&dir.join("diffusion_pytorch_model.safetensors"))
+}
+
+/// Writes a whole tiny SD 1.x pipeline folder: `model_index.json`, the text encoder and its
+/// tokenizer ([`write_clip`]), the UNet ([`write_unet`]), the VAE ([`write_vae`]) and an Euler
+/// scheduler.
+pub fn write_pipeline(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let index = json!({
+        "_class_name": "StableDiffusionPipeline", "_diffusers_version": "0.30.0",
+        "text_encoder": ["transformers", "CLIPTextModel"], "tokenizer": ["transformers", "CLIPTokenizer"],
+        "unet": ["diffusers", "UNet2DConditionModel"], "vae": ["diffusers", "AutoencoderKL"],
+        "scheduler": ["diffusers", "EulerDiscreteScheduler"],
+    });
+    std::fs::write(dir.join("model_index.json"), serde_json::to_vec(&index)?)?;
+    write_clip(&dir.join("text_encoder"), &dir.join("tokenizer"))?;
+    write_unet(&dir.join("unet"))?;
+    write_vae(&dir.join("vae"))?;
+    let sched = json!({
+        "_class_name": "EulerDiscreteScheduler", "num_train_timesteps": 1000, "beta_start": 0.00085,
+        "beta_end": 0.012, "beta_schedule": "scaled_linear", "prediction_type": "epsilon",
+        "timestep_spacing": "leading", "steps_offset": 1,
+    });
+    std::fs::create_dir_all(dir.join("scheduler"))?;
+    Ok(std::fs::write(
+        dir.join("scheduler/scheduler_config.json"),
+        serde_json::to_vec(&sched)?,
+    )?)
+}
+
+/// Loads the pipeline folder `dir` on the CPU, generates a 64 x 64 image in two steps (with
+/// guidance) and edits it (image-to-image, the VAE's encoder).
+pub fn run_pipeline(dir: &Path) -> Result<()> {
+    crate::gpu::on_cpu(|| {
+        let p = super::Pipeline::load(dir)?;
+        let mut prm = p.params("a cat");
+        (prm.steps, prm.width, prm.height) = (2, 64, 64);
+        let (img, _) = p.generate(&prm, &mut |_, _| {})?;
+        let img = crate::video::RgbImage {
+            width: img.width,
+            height: img.height,
+            data: img.rgb,
+        };
+        prm.steps = 4;
+        p.img2img(&prm, &img, 0.5, &mut |_, _| {})?;
+        Ok(())
+    })
 }

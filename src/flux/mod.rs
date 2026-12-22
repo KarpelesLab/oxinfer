@@ -661,7 +661,9 @@ impl Pipeline {
                 .context("no text_encoder/model.safetensors")?;
             let clip = crate::sd::clip::ClipText::load(&te, crate::sd::ops::Tensors::open(&te_w)?)?;
             clip.set_device_passes(opts.device_passes && opts.text_device_passes && crate::sd::clip::device_passes_default());
-            (Some(clip), Some(crate::sd::clip::ClipTokenizer::load(&dir.join("tokenizer"))?))
+            let tok = crate::sd::clip::ClipTokenizer::load(&dir.join("tokenizer"))?;
+            clip.check_tokenizer(&tok)?;
+            (Some(clip), Some(tok))
         };
         let vae = match &opts.vae {
             None => vae::Vae::load(&dir.join("vae"), opts.vae_encoder)?,

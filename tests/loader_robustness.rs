@@ -1734,6 +1734,11 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         Box::new(oxinfer::sd::tiny::run_unet),
     );
     add(
+        "sd-pipeline",
+        &|d| oxinfer::sd::tiny::write_pipeline(d).unwrap(),
+        Box::new(oxinfer::sd::tiny::run_pipeline),
+    );
+    add(
         "fish-tower",
         &|d| oxinfer::fish::tiny::write_tower(d).unwrap(),
         Box::new(oxinfer::fish::tiny::run_tower),
@@ -2108,6 +2113,11 @@ fn media_configs_with_bad_sizes_are_errors() {
         ("sd-unet", "config.json", "/cross_attention_dim", json!(3)),
         ("sd-unet", "config.json", "/block_out_channels", json!([])),
         ("sd-unet", "config.json", "/block_out_channels", json!([32])),
+        ("sd-pipeline", "scheduler/scheduler_config.json", "/num_train_timesteps", json!(0)),
+        ("sd-pipeline", "tokenizer/tokenizer_config.json", "/model_max_length", json!(0)),
+        ("sd-pipeline", "tokenizer/tokenizer_config.json", "/model_max_length", json!(16)),
+        ("sd-pipeline", "tokenizer/vocab.json", "/a<~1w>", json!(1u64 << 20)),
+        ("sd3", "tokenizer_2/vocab.json", "/<|endoftext|>", json!(4000)),
         ("nemotron-image-vit", "config.json", "/layers", json!(1u64 << 20)),
         ("nemotron-image-vit", "config.json", "/clamp_range/0", json!(3)),
         ("moss-transformer", "config.json", "/freq_dim", json!(3)),

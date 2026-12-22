@@ -209,8 +209,10 @@ impl Pipeline {
         }
         // Distilled single-step models are named as such (folder, or the name recorded at export).
         let name = format!("{} {}", dir.to_string_lossy(), index["_name_or_path"].as_str().unwrap_or("")).to_lowercase();
+        let tokenizer = clip::ClipTokenizer::load(&dir.join("tokenizer"))?;
+        text.check_tokenizer(&tokenizer)?;
         Ok(Self {
-            tokenizer: clip::ClipTokenizer::load(&dir.join("tokenizer"))?,
+            tokenizer,
             text,
             unet,
             vae,

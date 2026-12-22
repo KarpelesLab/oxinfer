@@ -69,8 +69,16 @@ impl ClipTokenizer {
             Some(p) => id(&p)?,
             None => eos,
         };
-        let max_len = cfg["model_max_length"].as_u64().filter(|&n| n <= 1024).unwrap_or(77) as usize;
-        let mut rev = vec![String::new(); vocab.values().max().map_or(0, |&m| m as usize + 1)];
+        // (Room for the start and end markers.)
+        let max_len = cfg["model_max_length"].as_u64().filter(|&n| (2..=1024).contains(&n)).unwrap_or(77) as usize;
+        // The ids index a table of names here and the encoder's embedding rows: no more than
+        // there are tokens.
+        if let Some(&m) = vocab.values().max()
+            && m as usize >= vocab.len()
+        {
+            bail!("vocab.json: token id {m} for a vocabulary of {}", vocab.len());
+        }
+        let mut rev = vec![String::new(); vocab.len()];
         for (t, &i) in &vocab {
             rev[i as usize] = t.clone();
         }
@@ -118,6 +126,21 @@ impl ClipTokenizer {
             word = merged;
         }
         word
+    }
+
+    /// Refuses this tokenizer for an encoder of `rows` token embeddings and `positions`
+    /// position embeddings when its ids or its length go past them.
+    pub fn check_tables(&self, rows: usize, positions: usize) -> Result<()> {
+        if self.rev.len() > rows {
+            bail!("the CLIP tokenizer has {} tokens, its text encoder embeds {rows}", self.rev.len());
+        }
+        if self.max_len > positions {
+            bail!(
+                "the CLIP tokenizer's model_max_length {} is past the text encoder's {positions} positions",
+                self.max_len
+            );
+        }
+        Ok(())
     }
 
     /// Token ids for `text` without the start / end markers, truncation or padding (what
@@ -272,6 +295,16 @@ impl ClipText {
             device_passes: std::sync::atomic::AtomicBool::new(device_passes_default()),
             gpu: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Refuses a tokenizer whose ids or length this encoder has no embedding for (the token
+    /// table's rows, the position table's).
+    pub fn check_tokenizer(&self, tok: &ClipTokenizer) -> Result<()> {
+        let rows = match &self.tok {
+            Table::F16(b) => b.len(),
+            Table::F32(f) => f.len(),
+        };
+        tok.check_tables(rows / self.hidden, self.pos.len() / self.hidden)
     }
 
     /// Last hidden state (after the final layer norm) for `ids`: `[ids.len(), hidden]`.

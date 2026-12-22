@@ -374,12 +374,16 @@ impl Pipeline {
             .iter()
             .chain(tr_spec.iter().map(|s| s.as_str()).collect::<Vec<_>>().iter())
             .any(|s| s.to_lowercase().contains("turbo"));
+        let tokenizer_l = ClipTokenizer::load(&dir.join("tokenizer"))?;
+        let tokenizer_g = ClipTokenizer::load(&dir.join("tokenizer_2"))?;
+        clip_l.check_tokenizer(&tokenizer_l).context("text_encoder")?;
+        clip_g.check_tokenizer(&tokenizer_g).context("text_encoder_2")?;
         Ok(Self {
             transformer,
             clip_l,
             clip_g,
-            tokenizer_l: ClipTokenizer::load(&dir.join("tokenizer"))?,
-            tokenizer_g: ClipTokenizer::load(&dir.join("tokenizer_2"))?,
+            tokenizer_l,
+            tokenizer_g,
             t5,
             vae,
             scheduler,

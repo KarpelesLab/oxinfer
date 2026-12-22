@@ -81,6 +81,11 @@ pub struct ClipTextProj {
 }
 
 impl ClipTextProj {
+    /// Refuses a tokenizer whose ids or length this encoder has no embedding for.
+    pub fn check_tokenizer(&self, tok: &crate::sd::clip::ClipTokenizer) -> Result<()> {
+        tok.check_tables(self.tok.len() / self.hidden, self.pos.len() / self.hidden)
+    }
+
     /// `dir` holds `config.json` and `model.safetensors`.
     pub fn load(dir: &Path) -> Result<Self> {
         let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
