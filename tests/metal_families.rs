@@ -129,6 +129,8 @@ fn families(base: &Path) -> Vec<Family> {
     add("qwen4", &no_draft, &["rows"], false);
     qwen::tiny::write_dense_device(&dir("qwen3"), false).unwrap();
     add("qwen3", &[], &["chain", "rows"], false);
+    qwen::tiny::write_qwen3_moe(&dir("qwen3moe")).unwrap();
+    add("qwen3moe", &[], &["chain", "rows"], false);
     qwen::tiny::write_dense_device(&dir("llama"), true).unwrap();
     add("llama", &[], &["chain", "rows"], false);
     cellgemma::tiny::write_tiny_sharp(&dir("gemma"), 3).unwrap();
