@@ -8,8 +8,10 @@
 //! back off to parking as if no work came.
 
 use crate::clock::Instant;
-use std::sync::Arc;
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
@@ -18,11 +20,49 @@ type JobFn<'a> = &'a (dyn Fn(usize) + Sync);
 /// One parallel-for, living on the caller's stack for the duration of `run`. The claim counter
 /// has a cache line of its own (128 bytes: Apple's lines), so that the claims do not take the
 /// job's line away from the threads about to read it.
+///
+/// A block that panics on a worker does not take the worker down (the caller would wait on its
+/// `busy` flag forever): the worker keeps the first payload here, stops the region's claims and
+/// goes back to waiting; the caller re-raises it once every worker has left the region.
 #[repr(C, align(128))]
 struct Region {
     f: JobFn<'static>,
     n: usize,
     next: Padded<AtomicUsize>,
+    panicked: AtomicBool,
+    payload: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl Region {
+    /// Runs blocks until none is left, as the thread `in_job` says it is. A panic ends the
+    /// thread's share: the payload is returned and no further block is claimed by anyone.
+    #[inline]
+    fn work(&self) -> Result<(), Box<dyn Any + Send>> {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let i = self.next.fetch_add(1, Relaxed);
+                if i >= self.n {
+                    break;
+                }
+                (self.f)(i);
+            }
+        }));
+        if r.is_err() {
+            // The others' next claims fail (each claim adds one, so this cannot wrap).
+            self.next.store(self.n, Relaxed);
+        }
+        r
+    }
+
+    /// Keeps a worker's panic for the caller (the first one; later ones are dropped).
+    #[cold]
+    fn keep(&self, p: Box<dyn Any + Send>) {
+        let mut slot = self.payload.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(p);
+        }
+        self.panicked.store(true, Release);
+    }
 }
 
 /// A value alone on its cache line.
@@ -229,12 +269,17 @@ thread_local! {
     static IN_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with this thread marked as inside a job.
+/// Runs `f` with this thread marked as inside a job (until `f` returns or unwinds).
 #[inline]
-fn in_job(f: impl FnOnce()) {
-    let prev = IN_JOB.with(|c| c.replace(true));
-    f();
-    IN_JOB.with(|c| c.set(prev));
+fn in_job<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_JOB.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_JOB.with(|c| c.replace(true)));
+    f()
 }
 
 /// Claims and runs blocks of the current region, if any. Returns false if no region was published.
@@ -251,15 +296,9 @@ fn participate(shared: &Shared, id: usize) -> bool {
     // seen every `busy` flag clear, and this one was set before the pointer was loaded (both
     // sequentially consistent: either the publisher sees the flag or we see the null).
     let region = unsafe { &*rp };
-    in_job(|| {
-        loop {
-            let i = region.next.fetch_add(1, Relaxed);
-            if i >= region.n {
-                break;
-            }
-            (region.f)(i);
-        }
-    });
+    if let Err(p) = in_job(|| region.work()) {
+        region.keep(p);
+    }
     busy.store(false, Release);
     true
 }
@@ -357,6 +396,9 @@ impl Pool {
 
     /// Runs `f(i)` for every `i in 0..n` across the pool, returning when all are done.
     /// From inside a job it runs serially on the calling thread.
+    ///
+    /// If `f` panics, on any thread, the panic is raised again on the calling thread once no
+    /// thread runs `f` any more (blocks not yet claimed are skipped); the pool stays usable.
     pub fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
         if n == 0 {
             return;
@@ -390,6 +432,8 @@ impl Pool {
             f: unsafe { std::mem::transmute::<JobFn<'_>, JobFn<'static>>(f) },
             n,
             next: Padded(AtomicUsize::new(0)),
+            panicked: AtomicBool::new(false),
+            payload: Mutex::new(None),
         };
         // (Any value of `workers` a worker reads is safe: whoever joins is waited for below.)
         s.workers.store(workers, Relaxed);
@@ -400,21 +444,21 @@ impl Pool {
                 h.unpark();
             }
         }
-        in_job(|| {
-            loop {
-                let i = region.next.fetch_add(1, Relaxed);
-                if i >= n {
-                    break;
-                }
-                f(i);
-            }
-        });
+        // The caller's own panic too waits for the workers: they still read `region`.
+        let mine = in_job(|| region.work());
         s.region.store(std::ptr::null_mut(), SeqCst);
         // Every worker, of this region's or not, that may have loaded the pointer has left.
         for b in &s.busy[..self.workers] {
             while b.load(SeqCst) {
                 std::hint::spin_loop();
             }
+        }
+        if let Err(p) = mine {
+            resume_unwind(p);
+        }
+        if region.panicked.load(Acquire) {
+            let p = region.payload.lock().unwrap_or_else(|e| e.into_inner()).take();
+            resume_unwind(p.unwrap_or_else(|| Box::new("a pool worker panicked")));
         }
     }
 
@@ -596,6 +640,127 @@ pub fn threads() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::Duration;
+
+    fn on_worker() -> bool {
+        std::thread::current().name().is_some_and(|n| n.starts_with("oxinfer-"))
+    }
+
+    /// Runs `job` on `pool` from another thread, giving its panic message (None: no panic);
+    /// fails the test if it has not returned within 20 s.
+    fn run_bounded(pool: &Arc<super::Pool>, job: fn(&super::Pool)) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = pool.clone();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&p)));
+            let msg = r.err().map(|e| {
+                e.downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.downcast_ref::<String>().cloned())
+                    .unwrap_or_default()
+            });
+            let _ = tx.send(msg);
+        });
+        rx.recv_timeout(Duration::from_secs(20)).expect("the pool hung")
+    }
+
+    /// Every block runs once, and some of them on the workers: the pool still works.
+    fn assert_works(pool: &Arc<super::Pool>) {
+        let r = run_bounded(pool, |p| {
+            let sum = AtomicUsize::new(0);
+            let on_workers = AtomicUsize::new(0);
+            p.run(64, &|i| {
+                std::thread::sleep(Duration::from_millis(1));
+                sum.fetch_add(i, Relaxed);
+                on_workers.fetch_add(on_worker() as usize, Relaxed);
+            });
+            assert_eq!(sum.load(Relaxed), 64 * 63 / 2);
+            assert!(on_workers.load(Relaxed) > 0, "no block ran on a worker");
+        });
+        assert_eq!(r, None);
+    }
+
+    /// A block that panics on a worker raises the panic on the caller, promptly, and the
+    /// workers live on.
+    #[test]
+    fn a_worker_panic_reaches_the_caller_and_the_pool_still_works() {
+        let pool = Arc::new(super::Pool::new(4));
+        for _ in 0..3 {
+            let r = run_bounded(&pool, |p| {
+                p.run(64, &|_| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    if on_worker() {
+                        panic!("worker boom");
+                    }
+                })
+            });
+            assert_eq!(r.as_deref(), Some("worker boom"));
+            assert_works(&pool);
+        }
+        pool.shutdown();
+    }
+
+    /// The caller's own share panics too (every block does): its panic is raised once the
+    /// workers have left the region, and the pool still works.
+    #[test]
+    fn a_panic_on_every_thread_reaches_the_caller() {
+        let pool = Arc::new(super::Pool::new(4));
+        for _ in 0..3 {
+            let r = run_bounded(&pool, |p| {
+                p.run(64, &|_| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    panic!("boom");
+                })
+            });
+            assert_eq!(r.as_deref(), Some("boom"));
+            let r = run_bounded(&pool, |p| {
+                p.run(64, &|_| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    if !on_worker() {
+                        panic!("caller boom");
+                    }
+                })
+            });
+            assert_eq!(r.as_deref(), Some("caller boom"));
+            assert_works(&pool);
+        }
+        pool.shutdown();
+    }
+
+    /// A panic in a nested run (inline inside a job) reaches the outer caller; the thread is
+    /// not left marked as inside a job (its next run uses the workers).
+    #[test]
+    fn a_panic_in_a_nested_run_reaches_the_caller() {
+        let pool = Arc::new(super::Pool::new(4));
+        let r = run_bounded(&pool, |p| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.run(16, &|i| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    p.run(4, &|j| {
+                        if i == 7 && j == 2 {
+                            panic!("nested boom");
+                        }
+                    });
+                })
+            }));
+            assert!(r.is_err());
+            assert!(!super::IN_JOB.with(|c| c.get()));
+            // Same thread, the pool's workers still take blocks.
+            let on_workers = AtomicUsize::new(0);
+            p.run(64, &|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                on_workers.fetch_add(on_worker() as usize, Relaxed);
+            });
+            assert!(on_workers.load(Relaxed) > 0);
+            std::panic::resume_unwind(r.unwrap_err());
+        });
+        assert_eq!(r.as_deref(), Some("nested boom"));
+        assert_works(&pool);
+        pool.shutdown();
+    }
+
     /// The default is at least one thread and at most the logical CPUs (one per core with SMT).
     #[test]
     fn default_threads_is_within_the_logical_cpus() {
