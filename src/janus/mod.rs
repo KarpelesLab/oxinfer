@@ -477,9 +477,10 @@ impl Janus {
             if vq.codes != codes || vq.dim != code_dim {
                 bail!("VQ codebook {}x{} does not match gen_vision_config", vq.codes, vq.dim);
             }
-            // (The 384-pixel image of the releases: a grid of 24 tokens a side.)
+            // (The 384-pixel image of the releases: a grid of 24 tokens a side, at most: each
+            // token is a step of the language model.)
             let grid = 384 / vq.scale();
-            if grid == 0 || grid * vq.scale() != 384 {
+            if grid == 0 || grid > 24 || grid * vq.scale() != 384 {
                 bail!("a VQ decoder that upsamples {} times does not give 384-pixel images", vq.scale());
             }
             Some(GenParts {

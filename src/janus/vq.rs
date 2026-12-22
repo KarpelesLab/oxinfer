@@ -27,6 +27,19 @@ impl AttnBlock {
         })
     }
 
+    /// An error unless it works on `c` channels.
+    fn check(&self, p: &str, c: usize) -> Result<()> {
+        let inner = self.q.n_out;
+        if self.norm.channels() != c
+            || inner == 0
+            || [&self.q, &self.k, &self.v].iter().any(|l| (l.n_out, l.n_in) != (inner, c))
+            || (self.proj.n_out, self.proj.n_in) != (c, inner)
+        {
+            bail!("{p}: an attention block that does not work on {c} channels");
+        }
+        Ok(())
+    }
+
     fn forward(&self, x: &mut [f32], n: usize) {
         let pre = Pre::Group(&self.norm, false);
         let (q, k, v) = if self.q.on_device(n) {
@@ -107,20 +120,54 @@ impl VqDecoder {
         if post_quant.n_in != dim {
             bail!("{p}.post_quant_conv takes {} channels, the codebook has {dim}", post_quant.n_in);
         }
+        let conv_in = Conv::load(t, &format!("{d}.conv_in"))?;
+        let mid = (
+            Resnet::load(t, &format!("{d}.mid.0"), 1e-6)?,
+            AttnBlock::load(t, &format!("{d}.mid.1"))?,
+            Resnet::load(t, &format!("{d}.mid.2"), 1e-6)?,
+        );
+        let norm_out = GroupNorm::load(t, &format!("{d}.norm_out"), 32, 1e-6)?;
+        let conv_out = Conv::load(t, &format!("{d}.conv_out"))?;
+        // The layers against each other along the pass (their sizes come from the weights).
+        let same = |k: &Conv, what: &str, c: usize| -> Result<usize> {
+            if k.cin != c || k.k.is_multiple_of(2) || k.cout == 0 {
+                bail!(
+                    "{what}: a {0}x{0} convolution of {1} channels, expected {c} and an odd kernel",
+                    k.k,
+                    k.cin
+                );
+            }
+            Ok(k.cout)
+        };
+        let mut c = same(&conv_in, &format!("{d}.conv_in"), post_quant.n_out)?;
+        c = mid.0.check(&format!("{d}.mid.0"), c, 0)?;
+        mid.1.check(&format!("{d}.mid.1"), c)?;
+        c = mid.2.check(&format!("{d}.mid.2"), c, 0)?;
+        for (i, l) in levels.iter().enumerate() {
+            let b = format!("{d}.conv_blocks.{i}");
+            for (j, r) in l.res.iter().enumerate() {
+                c = r.check(&format!("{b}.res.{j}"), c, 0)?;
+                if let Some(a) = l.attn.get(j) {
+                    a.check(&format!("{b}.attn.{j}"), c)?;
+                }
+            }
+            if let Some(u) = &l.up {
+                c = same(u, &format!("{b}.upsample.conv"), c)?;
+            }
+        }
+        if norm_out.channels() != c || same(&conv_out, &format!("{d}.conv_out"), c)? != 3 {
+            bail!("{d}: an output of {} channels from {c}, expected RGB", conv_out.cout);
+        }
         Ok(Self {
             codebook,
             codes,
             dim,
             post_quant,
-            conv_in: Conv::load(t, &format!("{d}.conv_in"))?,
-            mid: (
-                Resnet::load(t, &format!("{d}.mid.0"), 1e-6)?,
-                AttnBlock::load(t, &format!("{d}.mid.1"))?,
-                Resnet::load(t, &format!("{d}.mid.2"), 1e-6)?,
-            ),
+            conv_in,
+            mid,
             levels,
-            norm_out: GroupNorm::load(t, &format!("{d}.norm_out"), 32, 1e-6)?,
-            conv_out: Conv::load(t, &format!("{d}.conv_out"))?,
+            norm_out,
+            conv_out,
         })
     }
 
