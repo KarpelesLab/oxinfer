@@ -628,6 +628,11 @@ impl Snake {
         Ok(Self { alpha, inv })
     }
 
+    /// The channels it acts on.
+    pub(crate) fn channels(&self) -> usize {
+        self.alpha.len()
+    }
+
     /// `alpha` and `inv` per channel.
     pub(crate) fn params(&self) -> (&[f32], &[f32]) {
         (&self.alpha, &self.inv)
@@ -707,7 +712,7 @@ impl ConvNext {
         let [c, 1, 7] = shape[..] else {
             bail!("{name}: expected a depthwise kernel [c, 1, 7], got {shape:?}")
         };
-        Ok(Self {
+        let n = Self {
             c,
             dw: f.f32(&name)?,
             dw_b: vector(f, &format!("{p}.dwconv.conv.bias"), c)?,
@@ -718,7 +723,12 @@ impl ConvNext {
             pw2: matrix(f, &format!("{p}.pwconv2.weight"))?,
             pw2_b: vector(f, &format!("{p}.pwconv2.bias"), c)?,
             gamma: vector(f, &format!("{p}.gamma"), c)?,
-        })
+        };
+        // (Four times the width inside, as its biases.)
+        if (n.pw1.n_out, n.pw1.n_in, n.pw2.n_out, n.pw2.n_in) != (4 * c, c, c, 4 * c) {
+            bail!("{p}: pointwise layers that do not fit the width {c}");
+        }
+        Ok(n)
     }
 
     fn forward(&self, x: &mut [f32], t: usize) {
@@ -827,6 +837,19 @@ impl Transformer {
         }
         if layers.is_empty() {
             bail!("{p}: no transformer layers");
+        }
+        // (The passes slice by these widths.)
+        for (i, l) in layers.iter().enumerate() {
+            let inter = l.w1.n_out;
+            let fits = |m: &Mat, o: usize, i: usize| (m.n_out, m.n_in) == (o, i);
+            if inter == 0
+                || !fits(&l.wo, dim, heads * HEAD_DIM)
+                || !fits(&l.w1, inter, dim)
+                || !fits(&l.w3, inter, dim)
+                || !fits(&l.w2, dim, inter)
+            {
+                bail!("{p}.layers.{i}: matrices that do not fit the width {dim}");
+            }
         }
         Ok(Self {
             dim,
@@ -1186,6 +1209,41 @@ impl Codec {
         let post = Transformer::load(&f, "quantizer.post_module", 128)?;
         let snake = Snake::load(&f, "decoder.model.5.alpha")?;
         let conv_out = Conv::load(&f, "decoder.model.6.conv", 1, 1)?;
+        // The layers against each other along the decoder (their sizes come from the weights:
+        // the passes index and add by them), from the latent to one channel of audio.
+        {
+            let bad = |what: &str, got: usize, want: usize| -> Result<()> {
+                if got != want || got == 0 {
+                    bail!("{}: {what} of {got} channels, expected {want}", path.display());
+                }
+                Ok(())
+            };
+            bad("the post-module", post.dim, latent)?;
+            let mut c = latent;
+            for (i, (t, n)) in up.iter().enumerate() {
+                bad(&format!("upsample {i}"), t.c_in, c)?;
+                c = t.c_out;
+                bad(&format!("upsample {i}'s ConvNeXt"), n.c, c)?;
+            }
+            bad("the decoder's input", latent, c)?;
+            c = conv_in.c_out;
+            for (i, b) in blocks.iter().enumerate() {
+                bad(&format!("block {}'s snake", i + 1), b.snake.channels(), c)?;
+                bad(&format!("block {}'s upsampler", i + 1), b.up.c_in, c)?;
+                c = b.up.c_out;
+                for (j, r) in b.res.iter().enumerate() {
+                    let what = format!("block {} residual unit {j}", i + 1);
+                    bad(&what, r.s1.channels(), c)?;
+                    bad(&what, r.c1.c_in, c)?;
+                    bad(&what, r.s2.channels(), r.c1.c_out)?;
+                    bad(&what, r.c2.c_in, r.c1.c_out)?;
+                    bad(&what, r.c2.c_out, c)?;
+                }
+            }
+            bad("the last snake", snake.channels(), c)?;
+            bad("the output convolution", conv_out.c_in, c)?;
+            bad("the audio", conv_out.c_out, 1)?;
+        }
         let weight_bytes = f
             .names()
             .filter(|n| n.starts_with("decoder.") || n.starts_with("quantizer.post_module") || n.starts_with("quantizer.upsample"))

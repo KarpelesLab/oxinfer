@@ -74,9 +74,105 @@ pub fn run(dir: &Path) -> Result<()> {
     })
 }
 
+/// Writes a tiny codec into the file `path` (a safetensors file in `codec.pth`'s naming): the
+/// codec's fixed parts at their fixed sizes (64-wide heads, strides 2, 4, 8 and 8, dilations 1,
+/// 3 and 9, 7-tap kernels, 8-wide codes) and the rest small: a latent of 64 (one head), one
+/// post-module layer, `codebooks` codebooks of 16 codes, a decoder from 32 channels halving at
+/// each block. The decoder only: [`run_codec`] decodes.
+pub fn write_codec(path: &Path, codebooks: usize) -> Result<()> {
+    let (d, inter, codes) = (64usize, 96usize, 16usize);
+    let mut t = Tensors::new(0xc0de);
+    let w = |t: &mut Tensors, n: &str, shape: &[usize]| {
+        let fan: usize = shape[1..].iter().product();
+        t.add(&format!("{n}.weight"), shape, 2.0 / (fan as f32).sqrt(), 0.0);
+        t.add(&format!("{n}.bias"), &[shape[0]], 0.1, 0.0);
+    };
+    let vq = |t: &mut Tensors, p: &str| {
+        t.add(&format!("{p}.codebook.weight"), &[codes, 8], 1.0, 0.0);
+        w(t, &format!("{p}.out_proj"), &[d, 8, 1]);
+    };
+    vq(&mut t, "quantizer.semantic_quantizer.quantizers.0");
+    for i in 0..codebooks - 1 {
+        vq(&mut t, &format!("quantizer.quantizer.quantizers.{i}"));
+    }
+    let pm = "quantizer.post_module";
+    t.add(&format!("{pm}.norm.weight"), &[d], 0.2, 1.0);
+    let l = format!("{pm}.layers.0");
+    for n in ["attention_norm.weight", "ffn_norm.weight"] {
+        t.add(&format!("{l}.{n}"), &[d], 0.2, 1.0);
+    }
+    for n in ["attention_layer_scale.gamma", "ffn_layer_scale.gamma"] {
+        t.add(&format!("{l}.{n}"), &[d], 0.2, 0.5);
+    }
+    let m = |t: &mut Tensors, n: &str, o: usize, i: usize| t.add(n, &[o, i], 2.0 / (i as f32).sqrt(), 0.0);
+    m(&mut t, &format!("{l}.attention.wqkv.weight"), 3 * d, d);
+    m(&mut t, &format!("{l}.attention.wo.weight"), d, d);
+    m(&mut t, &format!("{l}.feed_forward.w1.weight"), inter, d);
+    m(&mut t, &format!("{l}.feed_forward.w3.weight"), inter, d);
+    m(&mut t, &format!("{l}.feed_forward.w2.weight"), d, inter);
+    for i in 0..2 {
+        let p = format!("quantizer.upsample.{i}");
+        w(&mut t, &format!("{p}.0.conv"), &[d, d, 2]);
+        let c = format!("{p}.1");
+        w(&mut t, &format!("{c}.dwconv.conv"), &[d, 1, 7]);
+        t.add(&format!("{c}.norm.weight"), &[d], 0.2, 1.0);
+        t.add(&format!("{c}.norm.bias"), &[d], 0.1, 0.0);
+        w(&mut t, &format!("{c}.pwconv1"), &[4 * d, d]);
+        w(&mut t, &format!("{c}.pwconv2"), &[d, 4 * d]);
+        t.add(&format!("{c}.gamma"), &[d], 0.2, 0.5);
+    }
+    let mut c = 32usize;
+    w(&mut t, "decoder.model.0.conv", &[c, d, 7]);
+    for (i, s) in [8usize, 8, 4, 2].into_iter().enumerate() {
+        let p = format!("decoder.model.{}.block", i + 1);
+        t.add(&format!("{p}.0.alpha"), &[1, c, 1], 0.2, 1.0);
+        // (A transposed kernel: `[in, out, k]`, the bias per output.)
+        t.add(
+            &format!("{p}.1.conv.weight"),
+            &[c, c / 2, 2 * s],
+            2.0 / ((c * s) as f32).sqrt(),
+            0.0,
+        );
+        t.add(&format!("{p}.1.conv.bias"), &[c / 2], 0.1, 0.0);
+        c /= 2;
+        for j in 0..3 {
+            let r = format!("{p}.{}.block", j + 2);
+            t.add(&format!("{r}.0.alpha"), &[1, c, 1], 0.2, 1.0);
+            w(&mut t, &format!("{r}.1.conv"), &[c, c, 7]);
+            t.add(&format!("{r}.2.alpha"), &[1, c, 1], 0.2, 1.0);
+            w(&mut t, &format!("{r}.3.conv"), &[c, c, 1]);
+        }
+    }
+    t.add("decoder.model.5.alpha", &[1, c, 1], 0.2, 1.0);
+    w(&mut t, "decoder.model.6.conv", &[1, c, 7]);
+    t.write(path)
+}
+
+/// Loads [`write_codec`]'s file `path` (3 codebooks) on the CPU and decodes three frames,
+/// whole and in windows.
+pub fn run_codec(path: &Path) -> Result<()> {
+    crate::gpu::on_cpu(|| -> Result<()> {
+        let c = super::codec::Codec::load(path, 3, 44100, 2048)?;
+        let codes: Vec<u32> = (0..9).map(|i| (i * 7 % 16) as u32).collect();
+        c.decode(&codes, 3)?;
+        c.decode_windows(&codes, 3, 1, 4)?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tiny codec loads and decodes.
+    #[test]
+    fn tiny_codec_decodes() {
+        let dir = crate::testdir::path("arktts-codec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("codec.safetensors");
+        write_codec(&p, 3).unwrap();
+        run_codec(&p).unwrap();
+    }
 
     /// A codec named by a path that leaves the model's folder is refused (the sweeps cannot set
     /// strings).
