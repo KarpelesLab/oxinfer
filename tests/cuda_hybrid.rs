@@ -25,7 +25,8 @@
 //!   verifies no drafts: batched rows);
 //! - with the card full (`cuda::set_plan_room(false)`), a new session's passes fail on the
 //!   device, whose layers then run on the host from the host layers' output: the CPU's tokens
-//!   and logits, bit for bit.
+//!   and logits, bit for bit (the CPU's with half caches where the device's KV copies are half,
+//!   as the host's caches then are: `gpu::host_kv_half`).
 //!
 //! Skipped without a CUDA device. Its own test binary: it installs the process-wide backend.
 
@@ -401,8 +402,24 @@ fn hybrid_layers_on_host_and_device() {
     // (Past the prompt plan's 32 tokens: the device's prefill plan takes it.)
     let pq = prompt(45, 3, qv);
     let pg = prompt(45, 3, GEMMA_VOCAB as u32);
-    let host_q: Vec<Host> = qwens.iter().map(|(_, path, ..)| host(&load_qwen(path), &pq)).collect();
-    let host_g: Vec<Host> = gemmas.iter().map(|(_, path, ..)| host(&load_gemma(path), &pg)).collect();
+    // (The host's caches as the device's copies will be: half unless `OXINFER_GPU_KV=f32`.)
+    let half = std::env::var("OXINFER_GPU_KV").map_or(true, |v| v != "f32");
+    let host_q: Vec<Host> = qwens
+        .iter()
+        .map(|(_, path, ..)| {
+            let mut m = load_qwen(path);
+            m.set_kv_half(half).unwrap();
+            host(&m, &pq)
+        })
+        .collect();
+    let host_g: Vec<Host> = gemmas
+        .iter()
+        .map(|(_, path, ..)| {
+            let mut m = load_gemma(path);
+            m.set_kv_half(half).unwrap();
+            host(&m, &pg)
+        })
+        .collect();
     let nemo = tiny_nemotron(&dir);
     let host_n = host(&load_nemotron(&nemo), &pq);
     let plat = oxinfer::platform::detect();
@@ -414,6 +431,7 @@ fn hybrid_layers_on_host_and_device() {
         eprintln!("[not a CUDA device: skipped]");
         return;
     }
+    assert_eq!(oxinfer::gpu::host_kv_half(), half, "the host's caches as the device's copies");
     for ((name, path, tol, k), want) in qwens.iter().zip(&host_q) {
         check(name, &load_qwen(path), &pq, want, *tol, *k);
     }
