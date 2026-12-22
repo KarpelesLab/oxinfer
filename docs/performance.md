@@ -6697,7 +6697,7 @@ up to 8 super-blocks, summed four super-blocks of both rows per `add_groups_by_c
 10 super-blocks, the gate / up shape, takes 3 transpositions per row pair instead of 4); every
 chain adds in the same order, so the bits are the same (`wide_iq3_rows_match_portable_bit_for_bit`;
 `qwen_greedy_dump` logits in one pass and in chunks of 2, 3, 5 and 8, 24 greedy tokens, identical).
-The other formats keep `Folds`.
+The other formats keep `Folds` (the grid formats' rows changed in the sixth round below).
 
 | tok/s | before the round | the round (`65d9d772`) | this |
 |---|---|---|---|
@@ -6710,6 +6710,66 @@ IQ3_XXS t1 6.78 -> 6.89, t2 5.40 -> 5.05, t3 5.21 -> 5.07, t4 and t8 level (4.0,
 8.54 -> 9.03, t2 6.34 -> 6.20, t3 6.02 -> 5.61; IQ3_XXS 9728 x 2560 t1 7.44 -> 7.30, 2560 x 9728
 6.94 -> 7.10. The 2-thread decode gains far more (18%) than these shapes show in a loop of one
 matrix; not explained further.
+
+#### x86-64 CPU: `PairFolds` in the grid i-quants, not in Q6_K (December 22, sixth round)
+
+The machine, builds and command of the fifth round, on unsloth's Qwen3-4B-Instruct-2507 UD-IQ2_XXS,
+UD-IQ2_M, UD-IQ1_S, UD-IQ3_XXS and Q6_K: `parity_bench MODEL pp= tg=64 reps=5 device=cpu` with
+`threads=8 lookup=0 draft=none` under `taskset -c 16-23`, `threads=2 lookup=0 draft=none` under
+`-c 16-17`, and default drafting (`threads=8`, `-c 16-23`). Builds alternated run by run, five
+rounds, each model and setting started only at load below 10; the figures are the median over
+rounds of each run's median of 5. None of the IQ models has a Q6_K tensor (their LM head is the
+tied Q5_K embedding); UD-IQ2_M has IQ3_S in `attn_output`, `attn_v` and six `ffn_down`, UD-IQ2_XXS
+and UD-IQ1_S five `ffn_down` each.
+
+**Grid formats** (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M): `rows_grid` already unpacked two rows per
+step; their sums now share a `PairFolds` as `rows_iq3`'s do. The first build of it got
+`add_groups_by_column`'s `half` closure as an out-of-line call per transposition (a closure is
+compiled without its caller's target features, so its zmm registers went through memory):
+UD-IQ1_S at 8 threads 35.4 -> 20.5 tok/s, kernel_bench IQ1_S t1 9.2 -> 21.5 ns. Nested
+`#[inline(always)]` functions in place of the closures (no call left in any row kernel):
+
+| tok/s, before -> this | 2 threads | 8 threads | default drafting |
+|---|---|---|---|
+| UD-IQ2_XXS | 17.0 -> 18.1 | 35.4 -> 35.5 | 60.0 -> 62.3 |
+| UD-IQ2_M | 13.9 -> 14.8 | 28.0 -> 28.0 | 49.5 -> 50.8 |
+| UD-IQ1_S | 13.2 -> 14.0 | 35.4 -> 37.1 | 62.0 -> 64.6 |
+
+kernel_bench, one thread, 4096 x 4096, ns per 256 weights, t1 / t2 / t3: IQ2_XXS 6.38 / 4.99 /
+4.84 -> 6.07 / 4.19 / 3.85, IQ1_S 9.39 / 6.89 / 7.11 -> 8.63 / 5.84 / 5.14, IQ2_S 7.04 / 5.61 /
+6.00 -> 6.26 / 4.59 / 4.13.
+
+**IQ3**: `rows_iq3` compiled once per format (a const parameter instead of the run-time test of
+`m.kind`) wins back IQ3_S's one-token loss of the fifth round. kernel_bench as above, three rounds,
+t1 / t2 / t3: IQ3_XXS 6.9 / 5.5 / 5.6 -> 6.0 / 4.5 / 5.0, IQ3_S 9.1 / 6.6 / 7.1 -> 8.5 / 5.8 /
+6.6. A `Folds` per row for IQ3_S on top of it (its own sums, as before the fifth round) gave t1 8.35
+but t2 6.2, and the same whole-model speeds, so not kept:
+
+| tok/s | grid change only | + IQ3 per format, IQ3_S `Folds` per row | + IQ3 per format (kept) |
+|---|---|---|---|
+| UD-IQ3_XXS, 2 threads | 13.6 | 14.3 | 14.7 |
+| UD-IQ3_XXS, 8 threads | 25.8 | 25.8 | 25.8 |
+| UD-IQ3_XXS, drafting | 77.2 | 78.2 | 77.8 |
+| UD-IQ2_M, 2 threads | 14.9 | 15.3 | 15.4 |
+| UD-IQ2_M, 8 threads | 28.2 | 28.7 | 28.3 |
+| UD-IQ2_M, drafting | 51.1 | 51.7 | 51.9 |
+
+**Q6_K keeps a `Folds` per row.** Its rows go one at a time, so the matrix is read as one
+sequential stream; two Q6_K rows side by side to share a `PairFolds` (as `rows_iq3`) took
+Qwen3-4B Q6_K from 13.8 to 7.1 tok/s at 2 threads and 15.1 to 13.8 at 8 (default drafting 48.7 ->
+40.9), one round; without the prefetch of `prefetch_rows_ahead` 7.8, with every cache line of both
+rows' blocks prefetched 11.1 (13.3 one row at a time, same conditions). kernel_bench at 2 threads
+shows it only on a matrix larger than the caches: 151936 x 2560 t1 4.22 ns one row at a time, 9.94
+in pairs, while 9728 x 2560 went 3.44 -> 2.78. The scalar sums of before the third round in place
+of `Folds` (two rounds; the machine was too busy for more): 2 threads 13.6 (`Folds`) and 12.6, 8
+threads 14.9 and 14.6, drafting 46.8 and 46.0; kernel_bench 151936 x 2560, 2 threads, t1 / t2 / t3
+4.12 / 2.10 / 2.14 (`Folds`) and 4.43 / 2.48 / 2.25.
+
+Bits: `qwen_greedy_dump` logits of UD-IQ2_XXS, UD-IQ2_M, UD-IQ1_S and UD-IQ3_XXS in one pass
+and in chunks of 2, 3, 5 and 8 (24 greedy tokens) identical to the build before this round, and
+of Q6_K with the closure change; `wide_grid_rows_match_portable_bit_for_bit`,
+`wide_iq3_rows_match_portable_bit_for_bit`, `wide_q6_rows_match_portable_bit_for_bit` and the other
+ggml tests pass.
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
