@@ -7,6 +7,124 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.48](https://github.com/KarpelesLab/oxinfer/compare/v0.0.47...v0.0.48) - 2026-12-22
+
+### Added
+
+- *(model)* cap KV room at the context of Qwen, Mistral 5 and Nemotron-H
+- *(metal)* sliding-window caches' device copies as rings
+- *(cuda)* sliding-window caches' device copies as rings
+- *(chat)* Llama 3.x tool calling, as Meta's chat template writes it
+
+### Fixed
+
+- *(nemotron_image)* refuse a visual vocabulary that ends before it starts
+- *(fish)* read a codebook's and a ConvNeXt's sizes from shapes of their rank
+- *(lfm3_omni)* check the speech codes, placeholders and codec settings
+- *(haru)* bound the latent head's flow steps
+- *(arktts)* check the codec's rate and file name in config.json
+- *(janus)* refuse a VQ decoder that does not give 384-pixel images
+- *(zonos)* check the codec's stages and the speaker encoder's front end
+- *(qwen_image)* refuse a VAE config without levels
+- *(flux)* refuse T5 token ids past its embedding
+- *(sd)* bound the scheduler's timesteps and the CLIP tokenizer against its encoder
+- *(chat)* MiniMax-M1 writes each tool result as its own turn
+- *(chat)* Llama 3's template date and two calls in one reply
+- *(cuda)* the chunked Gated DeltaNet rule on discrete cards by default
+- *(flux)* require three rotary axes
+- *(lfm3_omni)* refuse head counts, roundings and sizes that divide by zero
+- *(omnigen2)* refuse a feed-forward rounding of 0
+- *(zonos)* check the condition count before allocating its buckets
+- *(haru)* check the codec's latent width and ratios against its weights
+- *(arktts)* keep the semantic and end tokens within the vocabulary
+- *(bagel)* refuse a SigLIP head count that does not split its width
+- *(moss_image)* check the transformer's config against its weights
+- *(nemotron_image)* bound the tokenizer's layer count and clamp range
+- *(sd)* check the UNet's config against its weights
+- *(flux)* check FLUX.1, Chroma and Step1X-Edit transformers against their configs
+- *(demucs)* bound the checkpoint's context, norm groups and sample rate
+- *(snac)* refuse a codebook stride of 0
+- *(depth_pro)* tap four different blocks, in order
+- *(whisper)* refuse special tokens past the vocabulary
+- *(cluster)* hold a peer's whole answer up to what its endpoint may answer
+- *(config)* a Pixtral tower's heads split in four for its 2-D RoPE
+- *(media)* refuse a JPEG whose header claims more than its data holds
+- *(cluster)* search a held answer's events once, and hold at most 1 MB
+- *(gguf)* bound DeepSeek V4.1's hyper-connection and engram metadata
+- *(media)* check the image, video and audio families' configs against their weights
+- *(cli)* read Llama 3 replies with the declared tools, on the command line and in the browser
+- *(cluster)* bound the request counts read from a member's state
+- *(media)* refuse images whose header claims more than their data holds
+- *(snapshot)* refuse a turn count past the snapshot's tokens
+- *(config)* bound the families' sizes and check what they divide by
+- *(torch)* bound pickle copies and nesting, check zip and tensor arithmetic
+- *(server)* report the prompt's usage in Anthropic's message_start
+- *(chat)* declare and call tools with Qwen2.5 as its template does
+- *(chat)* LongCat's results before a user message, and its kept reasoning
+- *(chat)* Inkling-2's results before a user message, its and Glimmer's past turns
+- *(chat)* keep Mistral Large 4's reasoning in past replies
+- *(chat)* keep Gemma 4's reasoning in the current tool loop
+- *(chat)* keep Ripple's, MiniCPM5's and Ergo's reasoning in past replies
+- *(chat)* keep Raon's reasoning in past replies
+- *(chat)* keep GLM-5.3's reasoning in past replies
+- *(chat)* MiniMax M3 / M3.1 system turn and past replies as their templates
+- *(chat)* keep MiniMax M2's reasoning in the current tool loop
+- *(chat)* keep Granite 4's reasoning in the current tool loop
+- *(chat)* keep LFM3's reasoning in the current tool loop
+- *(chat)* a line break between Qwen3's reply text and its first call
+- *(chat)* write a past reply's reasoning where Qwen's templates keep it
+- *(chat)* take back Gemma 4's open thought channel after tool results
+- *(chat)* write Mistral's past tool call arguments as its template does
+- *(chat)* no </s> between Mistral's tool results and a following user message
+
+### Other
+
+- *(metal)* barrier between K-quant q/k/v matvecs in steps of 6+ rows
+- *(metal)* sliding-window rings with half KV copies, steps across the wrap
+- *(sessions)* Llama 3.1 and 3.3 keep their template's fixed date
+- *(tool-calling)* Llama 3 date and calls, the differences left
+- *(performance)* RTX 5080 prompts, chunked delta rule and the down GEMMs' input
+- *(cuda)* int8 GEMMs of 128 outputs and fewer take the 64-row tile
+- *(cuda)* prompt gate / up pairs round their output for the down GEMM
+- *(cuda)* the int8 GEMM's activation rows copied a sector at a time
+- *(cuda)* the prompt's Gated DeltaNet rule in chunks of 32 tokens
+- *(membench)* usage line in code so rustdoc does not read a link
+- *(loaders)* do not remove a configuration file's top level
+- *(loaders)* load released checkpoints of the families checked against their configs
+- *(loaders)* fuzz the image, video and audio folders' configs too
+- *(loaders)* sweep the Janus language model's config
+- *(loaders)* sweep the Orpheus speech model's configs
+- *(loaders)* sweep the LFM3 config
+- *(loaders)* sweep the Fish Audio tower's config
+- *(loaders)* sweep the Qwen-Image transformer's config
+- *(loaders)* sweep the Demucs checkpoint's constructor arguments
+- *(loaders)* sweep Whisper, Depth Pro, SNAC, the voice isolator and OCRia
+- *(gguf)* sweep the Nemotron GGUF's metadata, its tokenizer included
+- *(cuda)* attention kernel tests pass the ring in their parameters
+- *(performance)* RTX 5080 rounding in the epilogues, cut draws past 8192 candidates
+- *(cuda)* no gate / up pair rounding its output on unified memory
+- *(cuda)* batched rows' logits come down in pieces, copied on meanwhile
+- *(cuda)* rank a cut draw's candidates past the first 8192 on the device
+- *(cuda)* round the attention's and the gate / up pair's outputs in their own launches
+- device rings for sliding-window caches, KV room at the context limit
+- *(kv)* no KV room past the context length
+- *(loaders)* change a copy of the media folder for each bad-size case
+- *(performance)* IQ2 / IQ1 grids in registers, IQ3 at 8 tokens, aarch64 key tiles
+- *(cpu)* score key tiles in the aarch64 prompt attention
+- *(cpu)* IQ2 and IQ1 rows with grid codes looked up in registers
+- *(performance)* RTX 5080 launches that wait less, 8192 candidates
+- *(cuda)* no programmatic edges into matvecs and GDN kernels on unified memory
+- *(cuda)* rank up to 8192 candidates of a sampled pass on the device
+- *(cuda)* programmatic dependent launch in recorded decode steps
+- *(cuda)* a norm and its matvec's int8 rounding in one launch
+- *(cuda)* expect declined Qwen3.5 chains where states update in place
+- *(tool-calling)* Llama 3's calls, and the template table with images
+- *(chat)* compare images' real markup with the templates'
+- the chat formats against the models' templates, message_start's usage
+- *(chat)* a differential check of the chat formats against the models' templates
+- *(sessions)* sliding-window caches keep every position, a design note
+- *(kv)* grow KV caches by an eighth, not to the next power of two
+
 ## [0.0.47](https://github.com/KarpelesLab/oxinfer/compare/v0.0.46...v0.0.47) - 2026-12-21
 
 ### Fixed
