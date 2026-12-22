@@ -548,15 +548,25 @@ impl Sb16 for Iq2Xs {
             for h in 0..2 {
                 let q0 = rd16(b.add(2 + 2 * (4 * ib + 2 * h)));
                 let q1 = rd16(b.add(4 + 2 * (4 * ib + 2 * h)));
-                let g = grid2(*G.get_unchecked((q0 & 511) as usize), *G.get_unchecked((q1 & 511) as usize));
-                let m = grid2(
-                    *KSIGNS64.get_unchecked((q0 >> 9) as usize),
-                    *KSIGNS64.get_unchecked((q1 >> 9) as usize),
-                );
-                w[2 * ib + h] = apply_signs(g, m);
+                let g = grid2_ld(G.as_ptr().add((q0 & 511) as usize), G.as_ptr().add((q1 & 511) as usize));
+                let kp = KSIGNS_PM.as_ptr();
+                w[2 * ib + h] = signs_pm(g, kp.add((q0 >> 9) as usize), kp.add((q1 >> 9) as usize));
             }
         });
         f16p(b) * 0.125
+    }
+    #[inline(always)]
+    unsafe fn half<const H: usize>(b: *const u8, w: &mut [int8x16_t; 8]) {
+        use super::tables::IQ2XS_GRID as G;
+        unroll4!(ib, 4 * H, {
+            for h in 0..2 {
+                let q0 = rd16(b.add(2 + 2 * (4 * ib + 2 * h)));
+                let q1 = rd16(b.add(4 + 2 * (4 * ib + 2 * h)));
+                let g = grid2_ld(G.as_ptr().add((q0 & 511) as usize), G.as_ptr().add((q1 & 511) as usize));
+                let kp = KSIGNS_PM.as_ptr();
+                w[2 * (ib - 4 * H) + h] = signs_pm(g, kp.add((q0 >> 9) as usize), kp.add((q1 >> 9) as usize));
+            }
+        });
     }
 }
 
@@ -574,11 +584,27 @@ impl Sb16 for Iq2S {
             let qh = *b.add(66 + ib) as usize;
             let q4 = rd32(b.add(2 + 4 * ib)) as usize;
             let idx = |l: usize| ((q4 >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300);
-            let (m0, m1) = sign_masks(rd32(b.add(34 + 4 * ib)));
-            w[2 * ib] = apply_signs(grid2(*G.get_unchecked(idx(0)), *G.get_unchecked(idx(1))), m0);
-            w[2 * ib + 1] = apply_signs(grid2(*G.get_unchecked(idx(2)), *G.get_unchecked(idx(3))), m1);
+            let sw = rd32(b.add(34 + 4 * ib)) as usize;
+            let k = |j: usize| SIGNS_PM8.as_ptr().add((sw >> (8 * j)) & 255);
+            let g = |l: usize| G.as_ptr().add(idx(l));
+            w[2 * ib] = signs_pm(grid2_ld(g(0), g(1)), k(0), k(1));
+            w[2 * ib + 1] = signs_pm(grid2_ld(g(2), g(3)), k(2), k(3));
         });
         f16p(b) * 0.125
+    }
+    /// (Sign masks here: the SMMLA kernels of 4 tokens and more that take these halves ran 20%
+    /// slower with the table signs of `unpack`.)
+    #[inline(always)]
+    unsafe fn half<const H: usize>(b: *const u8, w: &mut [int8x16_t; 8]) {
+        use super::tables::IQ2S_GRID as G;
+        unroll4!(ib, 4 * H, {
+            let qh = *b.add(66 + ib) as usize;
+            let q4 = rd32(b.add(2 + 4 * ib)) as usize;
+            let idx = |l: usize| ((q4 >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300);
+            let (m0, m1) = sign_masks(rd32(b.add(34 + 4 * ib)));
+            w[2 * (ib - 4 * H)] = apply_signs(grid2(*G.get_unchecked(idx(0)), *G.get_unchecked(idx(1))), m0);
+            w[2 * (ib - 4 * H) + 1] = apply_signs(grid2(*G.get_unchecked(idx(2)), *G.get_unchecked(idx(3))), m1);
+        });
     }
 }
 
@@ -598,6 +624,8 @@ impl Sb16 for Iq3Xxs {
             let g = |i: usize| *G.get_unchecked((q8 >> (8 * i)) & 255);
             for h in 0..2 {
                 let v = grid4(g(4 * h), g(4 * h + 1), g(4 * h + 2), g(4 * h + 3));
+                // (Masks here, table signs in `half`: 7.4 against 7.75 ns at two tokens, and the
+                // other way round from three.)
                 let m = grid2(
                     *KSIGNS64.get_unchecked(((aux >> (14 * h)) & 127) as usize),
                     *KSIGNS64.get_unchecked(((aux >> (14 * h + 7)) & 127) as usize),
@@ -625,11 +653,8 @@ impl Sb16 for Iq3Xxs {
             let g = |i: usize| *G.get_unchecked((q8 >> (8 * i)) & 255);
             for h in 0..2 {
                 let v = grid4(g(4 * h), g(4 * h + 1), g(4 * h + 2), g(4 * h + 3));
-                let m = grid2(
-                    *KSIGNS64.get_unchecked(((aux >> (14 * h)) & 127) as usize),
-                    *KSIGNS64.get_unchecked(((aux >> (14 * h + 7)) & 127) as usize),
-                );
-                w[2 * (ib - 4 * H) + h] = apply_signs(v, m);
+                let k = |i: usize| KSIGNS_PM.as_ptr().add(((aux >> i) & 127) as usize);
+                w[2 * (ib - 4 * H) + h] = signs_pm(v, k(14 * h), k(14 * h + 7));
             }
         });
     }
@@ -641,17 +666,20 @@ impl Sb16 for Iq3S {
     const TSZ: usize = 110;
     #[inline(always)]
     unsafe fn unpack(b: *const u8, w: &mut [int8x16_t; 16], sc: &mut [i8; 16]) -> f32 {
-        use super::tables::IQ3S_GRID as G;
         unroll8!(ib, {
             let s = (1 + 2 * ((*b.add(106 + ib / 2) >> (4 * (ib % 2))) & 0xF)) as i8;
             sc[2 * ib] = s;
             sc[2 * ib + 1] = s;
-            let qh = *b.add(66 + ib) as usize;
-            let q8 = rd64(b.add(2 + 8 * ib)) as usize;
-            let g = |l: usize, k: usize| *G.get_unchecked(((q8 >> (16 * l + 8 * k)) & 255) | ((qh << (8 - 2 * l - k)) & 256));
-            let (m0, m1) = sign_masks(rd32(b.add(74 + 4 * ib)));
-            w[2 * ib] = apply_signs(grid4(g(0, 0), g(0, 1), g(1, 0), g(1, 1)), m0);
-            w[2 * ib + 1] = apply_signs(grid4(g(2, 0), g(2, 1), g(3, 0), g(3, 1)), m1);
+        });
+        unroll4!(p, 0, {
+            let o = iq3s_indices(b, p);
+            for h in 0..2 {
+                let ib = 2 * p + h;
+                let (v0, v1) = iq3s_entries(o[h]);
+                let (m0, m1) = sign_masks(rd32(b.add(74 + 4 * ib)));
+                w[2 * ib] = apply_signs(v0, m0);
+                w[2 * ib + 1] = apply_signs(v1, m1);
+            }
         });
         f16p(b)
     }
@@ -666,6 +694,8 @@ impl Sb16 for Iq3S {
     }
     #[inline(always)]
     unsafe fn half<const H: usize>(b: *const u8, w: &mut [int8x16_t; 8]) {
+        // (The indices one by one here: the SMMLA kernels of 4 tokens and more that take these
+        // halves ran 20% slower with `iq3s_indices`.)
         use super::tables::IQ3S_GRID as G;
         unroll4!(ib, 4 * H, {
             let qh = *b.add(66 + ib) as usize;
@@ -1084,17 +1114,37 @@ unsafe fn iq3xxs_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act
     finish(acc)
 }
 
-/// One-token IQ3_S rows, `R` at a time (scales per 32 as [`iq3xxs_rows`]). The 9-bit grid
-/// indices of two blocks are formed as vectors (the low bytes zipped with their high bits, spread
-/// from the `qh` bytes by a table lookup) and read back four to a 64-bit word, so that each grid
-/// entry costs one field extraction and its load (computed one by one: 19.2 ns against 15.3).
+/// The 9-bit grid indices of IQ3_S block `b`'s blocks `2 p` and `2 p + 1`, a block's eight per
+/// vector, formed as vectors (the low bytes zipped with their high bits, spread from the `qh`
+/// bytes by a table lookup): read back four to a 64-bit word ([`iq3s_entries`]), each grid entry
+/// costs one field extraction and its load (the indices computed one by one: 19.2 ns against
+/// 15.3 in [`iq3s_rows`]).
+#[inline(always)]
+unsafe fn iq3s_indices(b: *const u8, p: usize) -> [uint64x2_t; 2] {
+    let lo = vld1q_u8(b.add(2 + 16 * p));
+    let hb = vandq_u8(sign_sel(vld1q_u8(b.add(66)), p), vdupq_n_u8(1));
+    [vreinterpretq_u64_u8(vzip1q_u8(lo, hb)), vreinterpretq_u64_u8(vzip2q_u8(lo, hb))]
+}
+
+/// The IQ3_S grid entries of a block's eight indices ([`iq3s_indices`]), four per vector.
+#[inline(always)]
+unsafe fn iq3s_entries(o: uint64x2_t) -> (uint8x16_t, uint8x16_t) {
+    let gp = super::tables::IQ3S_GRID.as_ptr();
+    let (e0, e1) = (vgetq_lane_u64::<0>(o), vgetq_lane_u64::<1>(o));
+    let g = |e: u64, i: usize| *gp.add(((e >> (16 * i)) & 0xFFFF) as usize);
+    (
+        grid4(g(e0, 0), g(e0, 1), g(e0, 2), g(e0, 3)),
+        grid4(g(e1, 0), g(e1, 1), g(e1, 2), g(e1, 3)),
+    )
+}
+
+/// One-token IQ3_S rows, `R` at a time (scales per 32 as [`iq3xxs_rows`], grid entries as
+/// [`iq3s_entries`]).
 #[inline(always)]
 unsafe fn iq3s_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) -> [f32; R] {
-    use super::tables::IQ3S_GRID as G;
-    let gp = G.as_ptr();
     let mut acc = [vdupq_n_f32(0.0); R];
     let zero = vdupq_n_s32(0);
-    let (m4, b1) = (vdup_n_u8(0x0F), vdupq_n_u8(1));
+    let m4 = vdup_n_u8(0x0F);
     for sb in 0..n_in / QK_K {
         let xq = x.q.add(sb * QK_K);
         let mut b = [std::ptr::null::<u8>(); R];
@@ -1122,16 +1172,10 @@ unsafe fn iq3s_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) 
                 vld1q_s8(xq.add(64 * p + 48)),
             ];
             for r in 0..R {
-                // The indices of the entries of blocks 2 p and 2 p + 1.
-                let lo = vld1q_u8(b[r].add(2 + 16 * p));
-                let hb = vandq_u8(sign_sel(vld1q_u8(b[r].add(66)), p), b1);
-                let o = [vreinterpretq_u64_u8(vzip1q_u8(lo, hb)), vreinterpretq_u64_u8(vzip2q_u8(lo, hb))];
+                let o = iq3s_indices(b[r], p);
                 for h in 0..2 {
                     let ib = 2 * p + h;
-                    let (e0, e1) = (vgetq_lane_u64::<0>(o[h]), vgetq_lane_u64::<1>(o[h]));
-                    let g = |e: u64, i: usize| *gp.add(((e >> (16 * i)) & 0xFFFF) as usize);
-                    let v0 = grid4(g(e0, 0), g(e0, 1), g(e0, 2), g(e0, 3));
-                    let v1 = grid4(g(e1, 0), g(e1, 1), g(e1, 2), g(e1, 3));
+                    let (v0, v1) = iq3s_entries(o[h]);
                     // (Table signs as in IQ2_S: no faster here, 15.0-15.3.)
                     let k = sg[r][ib / 4];
                     let w0 = apply_signs(v0, sign_sel(k, 2 * (ib % 4)));
