@@ -952,10 +952,10 @@ static DEFER_EXPERT_RELEASE: AtomicU8 = AtomicU8::new(0);
 /// kernels round every key and value to half as they write them. The host's rows then hold the
 /// device's bits (rounded alike: to nearest even, clamped to half's range) in half the memory;
 /// they go up to a half copy as they are, and come down as they are (Metal) or as the step's
-/// f32 rows rounded on the host (CUDA). f32 with [`exact_attention`] or `gpu_kv=f32`, and
-/// without a GPU.
+/// f32 rows rounded on the host (CUDA). f32 with [`exact_attention`] or `gpu_kv=f32`, without
+/// device decoding ([`decode_enabled`]: no copies) and without a GPU.
 pub fn host_kv_half() -> bool {
-    active().is_some_and(|b| b.kv_half_copies())
+    decode_enabled() && active().is_some_and(|b| b.kv_half_copies())
 }
 
 /// See [`set_kv_half`].

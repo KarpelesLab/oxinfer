@@ -1159,8 +1159,10 @@ impl<'a> NemotronModel<'a> {
                         ssm: PageVec::zeroed(c.mamba_inner() * c.ssm_state_size),
                     },
                     Mixer::Attn(_) => {
-                        // (Half where the device's copies are: `crate::gpu::host_kv_half`.)
-                        let mut kv = LayerCache::new_with(c.num_key_value_heads, c.head_dim, crate::gpu::host_kv_half());
+                        // (Half where the device's copies are, `crate::gpu::host_kv_half`; not
+                        // for a model kept off the device, whose passes are the CPU's.)
+                        let half = !self.host_only && crate::gpu::host_kv_half();
+                        let mut kv = LayerCache::new_with(c.num_key_value_heads, c.head_dim, half);
                         if let Some(n) = c.context_length {
                             kv.set_limit(n);
                         }

@@ -1006,7 +1006,9 @@ the card), every upload converted them, and the Qwen engine refused `kv_cache=f1
 backend. The host's caches of Qwen, Llama, Gemma and Nemotron-H sessions are now half by default
 where the device's copies are (`gpu::host_kv_half`: CUDA, and Metal on GPUs with matrix units, with
 `gpu_kv=f16`, the default); `kv_cache=f32|f16` decides when set (no longer refused with a GPU, and
-Gemma takes it too); `gpu_exact` and `gpu_kv=f32` keep f32 on both sides.
+Gemma takes it too); `gpu_exact` and `gpu_kv=f32` keep f32 on both sides, and the host's caches
+are f32 without device decoding (`gpu_decode=0`: no copies) and for a Nemotron-H model kept off
+the device (`host_only`).
 
 - **It loses nothing the device kept.** The kernels round every key and value to half as they
   write their copy (`kv_f2h`, Metal's `kv_store`), and the decode, verification, chain and prompt
