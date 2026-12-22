@@ -2207,7 +2207,17 @@ mod template_dump {
         Some(match name {
             "gemma4" | "gemma4_26b" | "gemma4_31b" => chat::GemmaChat::for_model(&d),
             "gemma3" => &chat::Gemma3Chat,
-            "qwen35" | "qwen38" | "qwen36moe" | "qwen3" | "qwen3pocket" | "qwen4" | "qwen38next" => chat::QwenChat::for_model(&d),
+            "qwen35"
+            | "qwen38"
+            | "qwen36moe"
+            | "qwen3"
+            | "qwen3pocket"
+            | "qwen4"
+            | "qwen38next"
+            | "qwen3moe"
+            | "qwen3moe_instruct2507"
+            | "qwen3moe_thinking2507"
+            | "qwen3coder" => chat::QwenChat::for_model(&d),
             "qwen25vl" | "qwen25" => Box::leak(Box::new(chat::Qwen2Chat::for_model(&d))),
             "lfm3" => &chat::Lfm3Chat,
             "llama3" | "llama32_3b" | "llama31" | "llama33" => chat::Llama3Chat::for_model(&d),

@@ -1108,6 +1108,63 @@ pub mod qwen {
         }
     }
 
+    /// How the Qwen3.5 and Qwen3-Coder templates ask for calls, after their `<tools>` block.
+    const CALL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+    /// Qwen3-Coder's system prompt when tools are given without one.
+    pub const CODER_SYSTEM: &str = "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.";
+
+    /// Qwen3-Coder's tools block: each tool in XML (`<function>`, its `<name>`, `<description>`,
+    /// `<parameters>` with a `<parameter>` per property, the schema's other keys as `<KEY>`
+    /// elements), then the call format of [`tools_block`].
+    pub fn tools_block_coder(tools: &[ToolSpec]) -> String {
+        // The template's `render_extra_keys`: objects and arrays as JSON, other values as Python
+        // prints them.
+        fn extra(s: &mut String, v: &Value, handled: &[&str]) {
+            let Some(o) = v.as_object() else { return };
+            for (k, v) in o.iter().filter(|(k, _)| !handled.contains(&k.as_str())) {
+                s.push_str(&format!("\n<{k}>{}</{k}>", py_str(v)));
+            }
+        }
+        let mut s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            s.push_str(&format!("\n<function>\n<name>{}</name>", t.name));
+            s.push_str(&format!("\n<description>{}</description>", t.description.trim()));
+            s.push_str("\n<parameters>");
+            if let Some(props) = t.parameters.get("properties").and_then(Value::as_object) {
+                for (name, f) in props {
+                    s.push_str(&format!("\n<parameter>\n<name>{name}</name>"));
+                    if let Some(ty) = f.get("type") {
+                        s.push_str(&format!("\n<type>{}</type>", py_str(ty)));
+                    }
+                    if let Some(d) = f.get("description") {
+                        s.push_str(&format!("\n<description>{}</description>", py_str(d).trim()));
+                    }
+                    extra(&mut s, f, &["name", "type", "description"]);
+                    s.push_str("\n</parameter>");
+                }
+            }
+            extra(&mut s, &t.parameters, &["type", "properties"]);
+            s.push_str("\n</parameters>");
+            s.push_str("\n</function>");
+        }
+        s.push_str("\n</tools>");
+        s.push_str(CALL_FORMAT);
+        s
+    }
+
+    /// A value as the templates' `| string` (Python's `str`) writes it, objects and arrays as
+    /// their `tojson`.
+    fn py_str(v: &Value) -> String {
+        match v {
+            Value::String(t) => t.clone(),
+            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+            Value::Null => "None".to_string(),
+            Value::Number(n) => n.to_string(),
+            other => py_json(other),
+        }
+    }
+
     /// The system-prompt block the Qwen template inserts when tools are given.
     pub fn tools_block(tools: &[ToolSpec]) -> String {
         tools_block_as(tools, true)
@@ -1128,9 +1185,7 @@ pub mod qwen {
             s.push_str(&py_json(&v));
         }
         s.push_str("\n</tools>");
-        s.push_str(
-            "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
-        );
+        s.push_str(CALL_FORMAT);
         s
     }
 

@@ -37,6 +37,10 @@ REPOS = {
     "qwen38next": ("Qwen/Qwen3.8-Flash-Next", ""),
     "qwen3": ("Qwen/Qwen3-4B", ""),
     "qwen3pocket": ("taobao-mnn/MNN-Pocket-0.3B", ""),
+    "qwen3moe": ("Qwen/Qwen3-30B-A3B", ""),
+    "qwen3moe_instruct2507": ("Qwen/Qwen3-30B-A3B-Instruct-2507", ""),
+    "qwen3moe_thinking2507": ("Qwen/Qwen3-30B-A3B-Thinking-2507", ""),
+    "qwen3coder": ("Qwen/Qwen3-Coder-30B-A3B-Instruct", ""),
     "qwen4": ("Qwen/Qwen4-35B-A3B", "tokenizer-compat/"),
     "qwen25vl": ("Qwen/Qwen2.5-VL-3B-Instruct", ""),
     "qwen25": ("MiniMaxAI/SynLogic-7B", ""),
@@ -95,7 +99,7 @@ LLAMA3 = {"llama3", "llama32_3b", "llama31", "llama33"}
 # several is given to them as one message a call, in order, the form they accept.
 ONE_CALL_A_MESSAGE = LLAMA3
 # Text-only formats: the image case is not compared.
-NO_IMAGES = {"qwen3", "qwen3pocket", "qwen25", "llama3", "llama32_3b", "llama31", "llama33", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
+NO_IMAGES = {"qwen3", "qwen3pocket", "qwen3moe", "qwen3moe_instruct2507", "qwen3moe_thinking2507", "qwen3coder", "qwen25", "llama3", "llama32_3b", "llama31", "llama33", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
              "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
              "longcat", "longcat_lite", "deepseek41",
              # Inkling-2's images are messages of their own, which its format makes of the real

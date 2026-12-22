@@ -714,6 +714,11 @@ pub struct QwenChat {
     pub no_think: bool,
     /// Qwen4 (`encoding_qwen4.py`, and the template of `tokenizer-compat/`): see [`QWEN4`].
     pub qwen4: bool,
+    /// The generation prompt opens the think block whatever the thinking mode (Qwen3's
+    /// Thinking-2507 releases): see [`QWEN3_THINKING`].
+    pub always_think: bool,
+    /// Qwen3-Coder's template: see [`QWEN3_CODER`].
+    pub coder: bool,
 }
 
 /// Qwen3.5, Qwen3.8 (with the reasoning-effort instruction) and Qwen3 formats.
@@ -722,18 +727,24 @@ pub static QWEN: QwenChat = QwenChat {
     qwen3: false,
     no_think: false,
     qwen4: false,
+    always_think: false,
+    coder: false,
 };
 pub static QWEN_EFFORT: QwenChat = QwenChat {
     reasoning_effort: true,
     qwen3: false,
     no_think: false,
     qwen4: false,
+    always_think: false,
+    coder: false,
 };
 pub static QWEN3: QwenChat = QwenChat {
     reasoning_effort: false,
     qwen3: true,
     no_think: false,
     qwen4: false,
+    always_think: false,
+    coder: false,
 };
 /// Qwen3's format without its thinking block.
 pub static QWEN3_PLAIN: QwenChat = QwenChat {
@@ -741,6 +752,32 @@ pub static QWEN3_PLAIN: QwenChat = QwenChat {
     qwen3: true,
     no_think: true,
     qwen4: false,
+    always_think: false,
+    coder: false,
+};
+/// Qwen3's Thinking-2507 releases (Qwen3-30B-A3B-Thinking-2507, Qwen3-235B-A22B-Thinking-2507):
+/// Qwen3's format whose generation prompt always opens the think block (`<think>\n`), thinking
+/// on or off: the model always reasons first.
+pub static QWEN3_THINKING: QwenChat = QwenChat {
+    reasoning_effort: false,
+    qwen3: true,
+    no_think: false,
+    qwen4: false,
+    always_think: true,
+    coder: false,
+};
+/// Qwen3-Coder (Qwen3-Coder-30B-A3B-Instruct, 480B-A35B): no thinking block; the system prompt
+/// (by default, with tools, `You are Qwen, a helpful AI assistant that can interact with a
+/// computer to solve tasks.`) then the tools, each described in XML (`<function><name>...`), called
+/// as Qwen3.5 calls them (`<tool_call><function=NAME><parameter=K>`); the text of the turns as
+/// given, and a line break after the last tool result.
+pub static QWEN3_CODER: QwenChat = QwenChat {
+    reasoning_effort: false,
+    qwen3: false,
+    no_think: true,
+    qwen4: false,
+    always_think: false,
+    coder: true,
 };
 /// Qwen4: every conversation opens with a system turn of its own, `Reasoning effort is set to
 /// high.` (`off` without thinking), which also holds the tools; a system prompt is a second system
@@ -754,6 +791,8 @@ pub static QWEN4: QwenChat = QwenChat {
     qwen3: false,
     no_think: false,
     qwen4: true,
+    always_think: false,
+    coder: false,
 };
 
 impl QwenChat {
@@ -769,7 +808,9 @@ impl QwenChat {
             Some(t) if t.contains("'Reasoning effort is set to ' + effort") || t.contains("Qwen4 Jinja chat template") => &QWEN4,
             Some(t) if t.contains("reasoning_effort") => &QWEN_EFFORT,
             Some(t) if t.contains("<function-name>") && !t.contains("<think>") => &QWEN3_PLAIN,
+            Some(t) if t.contains("<function-name>") && t.contains(r"'<|im_start|>assistant\n<think>\n'") => &QWEN3_THINKING,
             Some(t) if t.contains("<function-name>") => &QWEN3,
+            Some(t) if t.contains("<parameter=") && t.contains("render_extra_keys") && !t.contains("<think>") => &QWEN3_CODER,
             _ => &QWEN,
         }
     }
@@ -808,14 +849,18 @@ impl ChatFormat for QwenChat {
         match (self.effort(think), system) {
             (Some(e), Some(sys)) => s.push_str(&format!("<|im_start|>system\n{e}\n\n{}<|im_end|>\n", sys.trim())),
             (Some(e), None) => s.push_str(&format!("<|im_start|>system\n{e}<|im_end|>\n")),
-            (None, Some(sys)) if self.qwen3 => s.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n")),
+            (None, Some(sys)) if self.qwen3 || self.coder => s.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n")),
             (None, Some(sys)) => s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", sys.trim())),
             (None, None) => {}
         }
         s
     }
     fn user_turn(&self, content: &str, think: bool) -> String {
-        let content = if self.qwen3 || self.qwen4 { content } else { content.trim() };
+        let content = if self.qwen3 || self.qwen4 || self.coder {
+            content
+        } else {
+            content.trim()
+        };
         format!(
             "<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n{}",
             self.think_tail(think)
@@ -831,7 +876,7 @@ impl ChatFormat for QwenChat {
         if self.no_think { ("", "") } else { ("<think>", "</think>") }
     }
     fn starts_in_thinking(&self, think: bool) -> bool {
-        think && !self.qwen3
+        !self.no_think && (self.always_think || (think && !self.qwen3))
     }
     fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
         if self.qwen4 {
@@ -841,6 +886,13 @@ impl ChatFormat for QwenChat {
             return self.conversation_start(system, think);
         }
         let mut s = String::from("<|im_start|>system\n");
+        if self.coder {
+            s.push_str(system.unwrap_or(crate::tools::qwen::CODER_SYSTEM));
+            s.push_str("\n\n");
+            s.push_str(&crate::tools::qwen::tools_block_coder(tools));
+            s.push_str("<|im_end|>\n");
+            return s;
+        }
         if self.qwen3 {
             if let Some(sys) = system {
                 s.push_str(sys);
@@ -896,6 +948,9 @@ impl ChatFormat for QwenChat {
             s.push_str(&r.content);
             s.push_str("\n</tool_response>");
         }
+        if self.coder {
+            s.push('\n');
+        }
         s.push_str("<|im_end|>\n<|im_start|>assistant\n");
         s.push_str(self.think_tail(think));
         s
@@ -908,6 +963,8 @@ impl ChatFormat for QwenChat {
         let r = reasoning.trim();
         let block = match (self.no_think, self.qwen3, self.qwen4) {
             (true, ..) => None,
+            // (After the generation prompt's `<think>\n`.)
+            _ if self.always_think => current.then(|| format!("{}\n</think>\n\n", reasoning.trim_matches('\n'))),
             (_, _, true) => Some(format!("{r}</think>")),
             (_, true, _) => current.then(|| format!("<think>\n{}\n</think>\n\n", reasoning.trim_matches('\n'))),
             _ => (current || self.reasoning_effort).then(|| format!("{r}\n</think>\n\n")),
@@ -915,6 +972,10 @@ impl ChatFormat for QwenChat {
         Some(block + &self.assistant_text(content, calls))
     }
     fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
+        if self.always_think {
+            // The block the generation prompt opened, closed as the template closes an empty one.
+            return "\n</think>\n\n".to_string() + &self.assistant_text(content, calls);
+        }
         if !(self.qwen4 && think) {
             return thinking_closed(self, think) + &self.assistant_text(content, calls);
         }
@@ -952,6 +1013,7 @@ impl QwenChat {
     fn think_tail(&self, think: bool) -> &'static str {
         match (think, self.qwen3) {
             _ if self.no_think => "",
+            _ if self.always_think => "<think>\n",
             (false, _) if self.qwen4 => "<think></think>",
             (true, _) if self.qwen4 => "<think>",
             (false, _) => "<think>\n\n</think>\n\n",
@@ -3903,7 +3965,7 @@ mod tests {
             modes: true,
             model_id: true,
         };
-        let formats: [(&str, &dyn ChatFormat, bool); 14] = [
+        let formats: [(&str, &dyn ChatFormat, bool); 15] = [
             ("qwen3.5", &QWEN, true),
             ("qwen3.8", &QWEN_EFFORT, true),
             ("qwen4", &QWEN4, false),
@@ -3918,6 +3980,7 @@ mod tests {
             ("deepseek", &DeepSeekChat, false),
             ("deepseek41", &DeepSeek41Chat, false),
             ("qwen3", &QWEN3, false),
+            ("qwen3-thinking-2507", &QWEN3_THINKING, true),
         ];
         for (name, f, empty_block) in formats {
             let close = f.think_tokens().1;
@@ -3938,6 +4001,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The templates of Qwen3's 2507 and Coder releases (their markers): Thinking-2507's
+    /// generation prompt opens the think block in both modes; Qwen3-Coder has none, writes the
+    /// system prompt (a default one with tools) before its XML tool descriptions, and a line
+    /// break after the last tool result. (`tools/chat_template_diff.py` compares them with the
+    /// real templates: 26 of 26 cases the same for Coder and Instruct-2507.)
+    #[test]
+    fn qwen3_release_templates() {
+        let thinking = "{\"name\": <function-name>} <think> {{- '<|im_start|>assistant\\n<think>\\n' }}";
+        let coder = "{% macro render_extra_keys(json_dict, handled_keys) %} <tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>";
+        let f = QwenChat::for_template(Some(thinking));
+        assert!(std::ptr::eq(f, &QWEN3_THINKING));
+        for think in [false, true] {
+            assert!(f.first_turn(None, think, &[], "Hi").ends_with("<|im_start|>assistant\n<think>\n"));
+            assert!(f.starts_in_thinking(think));
+        }
+        let f = QwenChat::for_template(Some(coder));
+        assert!(std::ptr::eq(f, &QWEN3_CODER));
+        let tool = ToolSpec::new(
+            "get_weather",
+            "Weather. ",
+            serde_json::json!({"type": "object", "properties": {"city": {"type": "string", "description": "A city"}}, "required": ["city"]}),
+        );
+        for think in [false, true] {
+            assert_eq!(
+                f.first_turn(None, think, &[], " Hi"),
+                "<|im_start|>user\n Hi<|im_end|>\n<|im_start|>assistant\n"
+            );
+            assert!(!f.starts_in_thinking(think));
+            let p = f.first_turn(None, think, std::slice::from_ref(&tool), "Hi");
+            assert!(p.starts_with(&format!(
+                "<|im_start|>system\n{}\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>get_weather</name>\n<description>Weather.</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>A city</description>\n</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>\n</tools>\n\nIf you choose",
+                crate::tools::qwen::CODER_SYSTEM
+            )), "{p}");
+        }
+        let results = [ToolResult {
+            name: "get_weather".into(),
+            content: "21".into(),
+        }];
+        assert_eq!(
+            f.tool_results(&results, false),
+            "<|im_end|>\n<|im_start|>user\n<tool_response>\n21\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
+        );
     }
 
     /// A Qwen3 template without a thinking block (MNN-Pocket-0.3B's): nothing after the header.
