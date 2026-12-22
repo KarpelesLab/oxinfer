@@ -519,7 +519,10 @@ pub struct VideoVae {
 fn conv111(t: &Tensors, name: &str) -> Result<Conv> {
     let wn = format!("{name}.weight");
     let shape = t.shape(&wn)?;
-    let (cout, cin) = (shape[0], shape[1]);
+    let (cout, cin) = match shape[..] {
+        [o, i, ref rest @ ..] if rest.iter().all(|&d| d == 1) => (o, i),
+        _ => bail!("{wn}: expected a 1x1x1 kernel, got {shape:?}"),
+    };
     Conv::from_kernel(&t.f32(&wn)?, cout, cin, 1, rounded(t, &format!("{name}.bias")).ok()).with_context(|| name.to_string())
 }
 
