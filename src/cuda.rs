@@ -807,6 +807,8 @@ dlsym::library! {
             pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
             #[optional]
             pub fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
             pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> c_int;
             pub fn cuLaunchKernel(
                 f: *mut c_void, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
@@ -9590,6 +9592,96 @@ mod tests {
             );
             assert!(!ok, "a step with a non-finite activation must be declined");
             assert!(cache.len == 0 && s0.iter().chain(&s1).all(|&v| v == 0.0));
+        }
+        // Page-locked states (a prompt step's go up on the copy stream under its first kernels
+        // and come down straight into the host's, `CudaPlan::states_up` and `pf_snapshot`): the
+        // bits of ordinary memory's; and on a plan of its own (a decline can change its
+        // inputs' scales), steps declined after one that kept its states on the device and
+        // after one that sent them up again (their copies down already in the host's states)
+        // leave the states from before them.
+        {
+            use crate::quant::PageVec;
+            let steps = [40usize, 60, 4, 3];
+            let want = run(&pf_fast, &steps);
+            let pf_decl =
+                decode::with_pf_i8(false, || decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048))).expect("fast prefill plan");
+            // (Its first step is not straight into the host's states: one first.)
+            let _ = run(&pf_decl, &steps);
+            for (plan, decline) in [(&pf_fast, false), (&pf_decl, true)] {
+                let mut slot = Slot(None);
+                let mut cache = LayerCache::new(nkv, hd);
+                let mut s0 = PageVec::<f32>::zeroed_pinned(nv * hdk * hdv);
+                let mut s1 = PageVec::<f32>::zeroed_pinned((kc - 1) * conv_dim);
+                let mut hs = vec![0f32; n * h];
+                let mut pos = 0;
+                for (i, &t) in steps.iter().enumerate() {
+                    let mut step = |x: &[f32], hs: &mut [f32], s0: &mut PageVec<f32>, s1: &mut PageVec<f32>, cache: &mut LayerCache| {
+                        let mut kv = [cache];
+                        let mut states: [&mut [f32]; 2] = [&mut s0[..], &mut s1[..]];
+                        plan.step(
+                            &mut slot,
+                            Step {
+                                pos,
+                                t,
+                                rope_cs: &cs[pos * hd..(pos + t) * hd],
+                                x,
+                                x2: &[],
+                                kv: &mut kv,
+                                states: &mut states,
+                                hidden: hs,
+                                logits: None,
+                                params: None,
+                                capture: None,
+                                scratch: false,
+                                states_kept: pos > 0,
+                            },
+                        )
+                    };
+                    for _ in 0..if decline && i == 1 { 2 } else { 0 } {
+                        let before: Vec<u32> = s0.iter().chain(s1.iter()).map(|v| v.to_bits()).collect();
+                        let mut bad = xin[pos * h..(pos + t) * h].to_vec();
+                        bad[7 * h + 3] = f32::NAN;
+                        let mut scratch = vec![0f32; t * h];
+                        assert!(
+                            !step(&bad, &mut scratch, &mut s0, &mut s1, &mut cache),
+                            "a non-finite activation must decline"
+                        );
+                        let after: Vec<u32> = s0.iter().chain(s1.iter()).map(|v| v.to_bits()).collect();
+                        assert!(before.iter().any(|&b| b != 0), "the states before the declined step are empty");
+                        assert!(
+                            before == after && cache.len == pos,
+                            "a declined step changed the host's states or caches"
+                        );
+                    }
+                    assert!(
+                        step(
+                            &xin[pos * h..(pos + t) * h],
+                            &mut hs[pos * h..(pos + t) * h],
+                            &mut s0,
+                            &mut s1,
+                            &mut cache
+                        ),
+                        "page-locked states: step of {t} tokens at {pos}"
+                    );
+                    pos += t;
+                }
+                if decline {
+                    continue;
+                }
+                let (k, v) = cache.data();
+                let st: Vec<f32> = s0.iter().chain(s1.iter()).copied().collect();
+                for (what, a, b) in [
+                    ("hidden", &want.0, &hs),
+                    ("keys", &want.1, &k.to_vec()),
+                    ("values", &want.2, &v.to_vec()),
+                    ("states", &want.3, &st),
+                ] {
+                    assert!(
+                        a.iter().zip(b.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
+                        "page-locked states: {what} differ from ordinary memory's"
+                    );
+                }
+            }
         }
     }
 

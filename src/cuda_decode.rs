@@ -1389,6 +1389,21 @@ fn lazy_rewind_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_LAZY_REWIND").map_or(true, |v| v != "0"))
 }
 
+/// `OXINFER_CUDA_PF_STATES_DIRECT=0`: a prompt step's states come down through the pinned buffer
+/// and a host copy after its check, as before (otherwise straight into the host's page-locked
+/// states under the later layers, with a snapshot on the device to put back if it declines).
+fn pf_direct_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_PF_STATES_DIRECT").map_or(true, |v| v != "0"))
+}
+
+/// `OXINFER_CUDA_STATES_UP_ASYNC=0`: a prompt step's states go up before its kernels, one copy
+/// after the other ([`CudaPlan::states_up`]).
+fn states_up_async_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STATES_UP_ASYNC").map_or(true, |v| v != "0"))
+}
+
 /// A session's recurrent states left on the device by a step ([`states_kept_on`]): the host's
 /// page-locked copies are stale until [`settle_host`] brings them down.
 struct Kept {
@@ -1646,6 +1661,92 @@ impl CudaPlan<'_> {
             None => unsafe { self.pinned.0.add(o) as *mut c_void },
         };
         self.be.graph_dtoh(dst, dev[i].0, dev[i].1 * 4)
+    }
+
+    /// Copies the host's states up to the session's device buffers. Where they are page-locked,
+    /// on the copy stream without waiting (a prompt step of more than one token, no snapshot
+    /// taken before it): the op that first reads each one waits for its copy (`ms.pend`), the
+    /// copies of the later layers' states under the first layers' kernels (52.7 MB of
+    /// Qwen3.5-4B's states, 2.1 ms in front of a 512-token step on an RTX 5080);
+    /// `OXINFER_CUDA_STATES_UP_ASYNC=0`: one after the other in front of the step, as before.
+    fn states_up(&self, ms: &mut CudaSlot, host: &[&mut [f32]]) -> bool {
+        let be = self.be;
+        let pinned = (self.tokens > 1 && !self.snapshots() && !ms.pend_on && !self.copy_stream.is_null() && states_up_async_on())
+            .then(|| self.pinned_states(host))
+            .flatten();
+        if pinned.is_some() && ms.pend.len() != ms.states.len() {
+            for &e in &ms.pend {
+                unsafe { be.cu.cuEventDestroy_v2(e) };
+            }
+            ms.pend = ms
+                .states
+                .iter()
+                .map_while(|_| {
+                    let mut e: *mut c_void = std::ptr::null_mut();
+                    // CU_EVENT_DISABLE_TIMING
+                    (unsafe { be.cu.cuEventCreate(&mut e, 2) } == 0).then_some(e)
+                })
+                .collect();
+        }
+        if let Some(h) = pinned
+            && ms.pend.len() == ms.states.len()
+        {
+            let cu = &be.cu;
+            for (i, &(p, n)) in ms.states.iter().enumerate() {
+                // SAFETY: the host's page-locked state of `n` floats, which the step holds until
+                // its kernels (each behind its state's event) are done; the device buffer of as
+                // many.
+                let ok = unsafe {
+                    cu.cuMemcpyHtoDAsync_v2(p, h[i] as *const c_void, n * 4, self.copy_stream) == Some(0)
+                        && cu.cuEventRecord(ms.pend[i], self.copy_stream) == 0
+                };
+                if !ok {
+                    // (The ones queued land before the copies below, which wait for them.)
+                    unsafe { cu.cuStreamSynchronize(self.copy_stream) };
+                    break;
+                }
+                if i + 1 == ms.states.len() {
+                    ms.pend_on = true;
+                    return true;
+                }
+            }
+        }
+        ms.states.iter().zip(host).all(|(&(p, _), st)| be.htod(p, st))
+    }
+
+    /// A prefill plan's states from before a step into the slot's `snap` buffers (made on first
+    /// use), so that a step its check declines can give the host's back after their copies
+    /// down went straight into them: on the copy stream behind the states' copies up when they
+    /// are in flight (`ms.pend`, recorded again after), else on the default stream. False (no
+    /// snapshot) without the room or the driver's call.
+    fn pf_snapshot(&self, ms: &mut CudaSlot) -> bool {
+        let be = self.be;
+        if ms.snap.len() != ms.states.len() {
+            if super::plan_room_denied() {
+                return false;
+            }
+            for &p in &ms.snap {
+                unsafe { be.cu.cuMemFree_v2(p) };
+            }
+            ms.snap.clear();
+            for &(_, n) in &ms.states {
+                let mut d = 0u64;
+                if unsafe { be.cu.cuMemAlloc_v2(&mut d, (n * 4).max(256)) } != 0 {
+                    for &p in &ms.snap {
+                        unsafe { be.cu.cuMemFree_v2(p) };
+                    }
+                    ms.snap.clear();
+                    return false;
+                }
+                ms.snap.push(d);
+            }
+        }
+        let cu = &be.cu;
+        let on_copy = ms.pend_on && ms.pend.len() == ms.states.len();
+        let stream = if on_copy { self.copy_stream } else { std::ptr::null_mut() };
+        ms.states.iter().zip(&ms.snap).enumerate().all(|(i, (&(p, n), &d))| unsafe {
+            cu.cuMemcpyDtoDAsync_v2(d, p, n * 4, stream) == Some(0) && (!on_copy || cu.cuEventRecord(ms.pend[i], stream) == 0)
+        })
     }
 
     /// Whether states go down through the pinned buffer on the copy stream.
@@ -7759,10 +7860,8 @@ impl CudaPlan<'_> {
         } else if !(s.states_kept && ms.states_valid) {
             // (What a batched step left on the device only comes down first.)
             kept_down(ms.generation);
-            for (&(p, _), st) in ms.states.iter().zip(s.states.iter()) {
-                if !be.htod(p, st) {
-                    return false;
-                }
+            if !self.states_up(ms, s.states) {
+                return false;
             }
         }
         // Until this step has written its states back.
@@ -7828,11 +7927,18 @@ impl CudaPlan<'_> {
         // it decoded at 109 tok/s, against 121 with the states going down on the copy stream.)
         let queue = !in_place && self.async_states();
         // Straight into page-locked host states only where a failed step cannot leave them
-        // half written: not on prefill plans (which may decline a step after its kernels), and
-        // once this plan has run a step (an op that cannot launch shows at the first).
-        let direct = (self.pf.is_none() && (ms.last.0 == self.id || self.ran.load(Ordering::Relaxed)))
-            .then(|| self.pinned_states(s.states))
-            .flatten();
+        // half written: once this plan has run a step (an op that cannot launch shows at the
+        // first), and on prefill plans (which may decline a step after its kernels) with the
+        // states from before the step kept on the device to put back ([`Self::pf_snapshot`]).
+        let ran = ms.last.0 == self.id || self.ran.load(Ordering::Relaxed);
+        let direct = if self.pf.is_none() {
+            ran.then(|| self.pinned_states(s.states)).flatten()
+        } else if ran && queue && pf_direct_on() {
+            self.pinned_states(s.states).filter(|_| self.pf_snapshot(ms))
+        } else {
+            None
+        };
+        let restore = self.pf.is_some() && direct.is_some();
         let mut queued = 0;
         let trace_level = std::env::var("OXINFER_CUDA_DECODE_TRACE").ok();
         let per_op = tr && matches!(trace_level.as_deref(), Some("2" | "3"));
@@ -8094,6 +8200,19 @@ impl CudaPlan<'_> {
                 // Copies queued for the states must not land in the pinned buffer later.
                 if !self.copy_stream.is_null() {
                     unsafe { be.cu.cuStreamSynchronize(self.copy_stream) };
+                }
+                if restore {
+                    // The host's states as they were before the step.
+                    let ok = unsafe { be.cu.cuCtxSynchronize() } == 0
+                        && ms
+                            .snap
+                            .iter()
+                            .zip(s.states.iter_mut())
+                            .all(|(&d, st)| unsafe { be.cu.cuMemcpyDtoH_v2(st.as_mut_ptr() as *mut c_void, d, st.len() * 4) == 0 });
+                    assert!(
+                        ok,
+                        "CUDA: the recurrent states from before a declined prompt step could not be read back"
+                    );
                 }
                 return false;
             }

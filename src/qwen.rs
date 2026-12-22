@@ -2951,7 +2951,9 @@ impl<'a> QwenModel<'a> {
             c += m;
         }
         sess.rec_span = None;
-        sess.gpu_states_kept = false;
+        // Every chunk on the device: its states are the session's (CUDA keeps them there for
+        // the next step instead of copying them up again).
+        sess.gpu_states_kept = c == t;
         if c == 0 {
             return None;
         }
