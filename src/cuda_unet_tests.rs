@@ -369,7 +369,7 @@ fn pass_matches_reference() {
     }
 }
 
-/// A ViT encoder of two layers (heads of 72, padded to 128; an MLP of 96 with 32 zero-padded
+/// A ViT encoder of two layers (heads of 72, padded to 96; an MLP of 96 with 32 zero-padded
 /// rows) for three images in one pass, against float32; and each image alone.
 #[test]
 fn vit_matches_reference() {

@@ -640,25 +640,44 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     u32 head = blockIdx.y, q0 = qlo + blockIdx.x * FQ;
     if (q0 >= qhi) return;
     u32 nq = min((u32)FQ, qhi - q0);
-    // A thread's part of a 64-row tile of HD halves: a quarter of a row.
+    // HD 64 or 128, or (FQ 64) another multiple of 32: 96 for heads of 65 to 96 values, the
+    // reads below then in other shares.
+    static_assert(HD % 32 == 0 && (FQ == 64 || HD % 64 == 0), "flash_body: HD");
+    // A thread's part of a 64-row tile of HD halves: a quarter of a row (8 words a read, or
+    // with HD 96 4).
+    constexpr u32 QR = (HW / 4) % 8 == 0 ? 8 : 4;
     u32 tr = tid >> 2, to = (HW / 4) * (tid & 3);
 #pragma unroll
-    for (u32 i = 0; i < HW / 4; i += 8) {
+    for (u32 i = 0; i < HW / 4; i += QR) {
+        u32* qd = Qh + tr * QLD + to + i;
+        u32* qe = Ql + tr * QLD + to + i;
         if (tr < nq) {
             u64 at = ((u64)head * p.n + q0 + tr) * HW + to + i;
-            put8(Qh + tr * QLD + to + i, p.qh + at);
-            if constexpr (NP == 3) put8(Ql + tr * QLD + to + i, p.ql + at);
+            if constexpr (QR == 8) {
+                put8(qd, p.qh + at);
+                if constexpr (NP == 3) put8(qe, p.ql + at);
+            } else {
+                store4(qd, *(const uint4*)(p.qh + at));
+                if constexpr (NP == 3) store4(qe, *(const uint4*)(p.ql + at));
+            }
+        } else if constexpr (QR == 8) {
+            zero8(qd);
+            if constexpr (NP == 3) zero8(qe);
         } else {
-            zero8(Qh + tr * QLD + to + i);
-            if constexpr (NP == 3) zero8(Ql + tr * QLD + to + i);
+            store4(qd, make_uint4(0u, 0u, 0u, 0u));
+            if constexpr (NP == 3) store4(qe, make_uint4(0u, 0u, 0u, 0u));
         }
     }
     // Its part of a step's 64 keys: 4 FQ / 64 threads per key.
     const u32 TPK = 4 * FQ / FK;
     u32 tk = tid / TPK, tko = (HW / TPK) * (tid % TPK);
-    // Its part of the HD rows of 64 values: 4 FQ / HD threads per row.
-    const u32 TPR = 4 * FQ / HD;
+    // Its part of the HD rows of 64 values: 4 FQ / HD threads per row (words vo + 4 i of row
+    // vr), or when HD does not divide 4 FQ the 4 words vo of rows vr + 4 FQ / 8 i.
+    constexpr bool VG = (4 * FQ) % HD != 0;
+    const u32 TPR = VG ? 8 : 4 * FQ / HD;
     u32 vr = tid / TPR, vo = (32 / TPR) * (tid % TPR);
+    auto vrow = [&](int i) -> u32 { return VG ? vr + (4 * FQ / 8) * i : vr; };
+    auto vcol = [&](int i) -> u32 { return VG ? vo : vo + 4 * i; };
     // This warp's 32 queries, its 16 keys of a step, its HD / 4 output channels.
     u32 wm = (warp >> 2) * 32, kw = warp & 3, wn = kw * 16, cn = kw * (HD / 4);
     u32 g = lane >> 2, c4 = lane & 3;
@@ -677,7 +696,7 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     u32 half_nk = p.nk / 2;
     // A step's keys and values are read from the device's memory into registers one phase ahead
     // (while the products before them run), then stored to shared memory.
-    const int KN = HW / (4 * TPK), VN = 8 / TPR;
+    const int KN = HW / (4 * TPK), VN = VG ? HD * 8 / (4 * FQ) : 8 / TPR;
     uint4 kr[2][KN], vq[2][VN];
     auto read_keys = [&](u32 k0) {
 #pragma unroll
@@ -701,9 +720,9 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < VN; i++) {
-            u32 w0 = k0 / 2 + vo + 4 * i;
+            u32 w0 = k0 / 2 + vcol(i);
             if (w0 < half_nk) {
-                u64 at = ((u64)head * HD + vr) * half_nk + w0;
+                u64 at = ((u64)head * HD + vrow(i)) * half_nk + w0;
                 vq[0][i] = *(const uint4*)(p.vh + at);
                 if constexpr (NP == 3) vq[1][i] = *(const uint4*)(p.vl + at);
             } else {
@@ -748,8 +767,8 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
         // Every warp has its scores: the keys' place takes the values of the step's keys.
 #pragma unroll
         for (int i = 0; i < VN; i++) {
-            store4(Bh + vr * PLD + vo + 4 * i, vq[0][i]);
-            if constexpr (NP == 3) store4(Bl + vr * PLD + vo + 4 * i, vq[1][i]);
+            store4(Bh + vrow(i) * PLD + vcol(i), vq[0][i]);
+            if constexpr (NP == 3) store4(Bl + vrow(i) * PLD + vcol(i), vq[1][i]);
         }
         float alpha[2][2];
 #pragma unroll

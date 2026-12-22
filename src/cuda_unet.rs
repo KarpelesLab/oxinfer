@@ -10,7 +10,7 @@
 //! FLUX.1 plan); a convolution is that GEMM over rows of its taps
 //! (`u_im2col`, which folds the group norm, the SiLU and the 2x nearest upsampling in front of it
 //! into the rows it writes). The attention is FLUX.1's flash kernel over pairs of halves, heads
-//! padded with zeros to 64 or 128 channels; its queries and keys as pairs of halves, its values
+//! padded with zeros to 64, 96 or 128 channels; its queries and keys as pairs of halves, its values
 //! scaled per head into float16's range. What sits between (`cuda_unet.cu`): layer norms, GEGLU,
 //! biases and residuals, concatenations. Group-norm statistics are summed in float64.
 //!
@@ -106,8 +106,8 @@ struct Funcs {
     qk: F,
     vscale: F,
     v: F,
-    /// Heads of 64, of 128.
-    attn: [F; 2],
+    /// Heads of 64, of 96, of 128.
+    attn: [F; 3],
     unpad: F,
 }
 
@@ -199,11 +199,12 @@ impl Consts {
     }
 }
 
-/// The widest head a pass pads to (64 or 128).
+/// The widest head a pass pads to (64, 96 or 128).
 fn head_pad(dh: usize) -> Option<usize> {
     match dh {
         1..=64 => Some(64),
-        65..=128 => Some(128),
+        65..=96 => Some(96),
+        97..=128 => Some(128),
         _ => None,
     }
 }
@@ -275,7 +276,7 @@ impl CudaUnet {
             qk: get("u_qk")?,
             vscale: get("u_vscale")?,
             v: get("u_v")?,
-            attn: [attn("u_attn64", 64), attn("u_attn128", 128)],
+            attn: [attn("u_attn64", 64), attn("u_attn96", 96), attn("u_attn128", 128)],
             unpad: get("u_unpad")?,
         };
         Some(Self {
@@ -1109,7 +1110,7 @@ impl CudaUnet {
         let be = self.be;
         let f = &self.f;
         let (heads, dh, hd) = (a.heads, a.dh, a.hd);
-        let fa = f.attn[(hd == 128) as usize];
+        let fa = f.attn[hd / 32 - 2];
         if fa.is_null() {
             return false;
         }

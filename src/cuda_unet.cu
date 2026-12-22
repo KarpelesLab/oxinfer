@@ -199,6 +199,7 @@ extern "C" __global__ void __launch_bounds__(256) u_v(const float* src, u32 xs, 
 // ---- the attention of queries 0..nq against keys 0..nkeys (operands as pairs of halves; p.n is
 // the planes' rows per head, at least both).
 extern "C" __global__ void __launch_bounds__(256) u_attn64(AttP p, u32 nq, u32 nkeys) { flash_body<64, 3>(p, 0, nq, 0, nkeys); }
+extern "C" __global__ void __launch_bounds__(256) u_attn96(AttP p, u32 nq, u32 nkeys) { flash_body<96, 3>(p, 0, nq, 0, nkeys); }
 extern "C" __global__ void __launch_bounds__(256) u_attn128(AttP p, u32 nq, u32 nkeys) { flash_body<128, 3>(p, 0, nq, 0, nkeys); }
 
 // ---- rows of heads * hd (heads padded to hd) to rows of heads * dh. Grid (ceil(heads dh / 256), rows).
