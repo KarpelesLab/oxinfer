@@ -343,6 +343,12 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
         eprintln!("[no GPU backend: skipped]");
         return;
     };
+    if oxinfer::gpu::host_kv_fmt() == oxinfer::inkling::KvCache::F16 && oxinfer::gpu::metal_half_gemms_without_units() {
+        // (Half copies on a GPU without matrix units, `OXINFER_GPU_KV_ANY=1`: no prefill plan
+        // attends over them there, and the families' prompts, the host's, have the CPU's bits.)
+        eprintln!("[half KV copies without matrix units: no prefill plans: skipped]");
+        return;
+    }
     let base = oxinfer::testdir::path("metal-families");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
