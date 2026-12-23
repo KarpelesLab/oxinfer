@@ -369,8 +369,9 @@ fn pass_matches_reference() {
     }
 }
 
-/// A ViT encoder of two layers (heads of 72, padded to 96; an MLP of 96 with 32 zero-padded
-/// rows) for three images in one pass, against float32; and each image alone.
+/// A ViT encoder of two layers (heads of 72, padded to 80; an MLP of 96 with 32 zero-padded
+/// rows) for three images in one pass, against float32; each image alone; and the heads padded
+/// to 96, the same bits.
 #[test]
 fn vit_matches_reference() {
     use crate::gpu::unet::{Attn, Vit, VitLayer};
@@ -476,4 +477,8 @@ fn vit_matches_reference() {
         assert!(sess.vit(&m, &[&x[..]], &mut one));
         assert_eq!(one[0], out[b], "image {b} alone");
     }
+    sess.no80 = true;
+    let mut wide = vec![Vec::new(); nb];
+    assert!(sess.vit(&m, &refs, &mut wide));
+    assert!(wide == out, "heads padded to 96, not 80: other bits");
 }

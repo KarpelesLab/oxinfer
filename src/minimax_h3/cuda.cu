@@ -461,13 +461,14 @@ extern "C" __global__ void __launch_bounds__(256) softmax_split(float* s, u32 co
     if (tid == 0) prs[r] = vs[0] * (1.f / 16384.f);
 }
 
-// ---- attention without the score matrix (heads of HD = 64 or 128): one 256-thread block per
-// (64 queries, head) walks the keys 64 at a time. Per step: the scores of 64 x 64 (three
-// tensor-core products of the query and key planes) stay in the accumulators; each row's running
-// maximum m and sum l are updated, the sums so far rescaled by exp(m_old - m_new); exp(s - m) 2^14
-// goes to shared memory as half planes and is multiplied with the 64 keys' value planes (three
-// products). out[q][c] = O / l vs[head] 2^-14. Shared memory: dynamic, see `flash_smem` in
-// cuda.rs. q, k: planes [head][n][HD / 2 words]; v: planes [head][HD][nk / 2 words].
+// ---- attention without the score matrix (heads of HD = 64 or 128; flash_body takes others):
+// one 256-thread block per (64 queries, head) walks the keys 64 at a time. Per step: the scores
+// of 64 x 64 (three tensor-core products of the query and key planes) stay in the accumulators;
+// each row's running maximum m and sum l are updated, the sums so far rescaled by
+// exp(m_old - m_new); exp(s - m) 2^14 goes to shared memory as half planes and is multiplied with
+// the 64 keys' value planes (three products). out[q][c] = O / l vs[head] 2^-14. Shared memory:
+// dynamic, see `flash_smem` in cuda.rs. q, k: planes [head][n][HD / 2 words]; v: planes
+// [head][HD][nk / 2 words].
 
 #define FK 64
 #define PLD 36 // words per shared row of 64 halves
@@ -519,8 +520,10 @@ __device__ __forceinline__ void ldmatrix4(u32* r, const u32* at) {
 // read by `ldmatrix` (NT even). FRESH: the step's products are summed in accumulators of their
 // own and added to `acc` in float32; else the tensor cores accumulate in `acc`, whose additions
 // truncate: for sums of a few steps only (the scores), not for one that runs over every key.
-template <int NT, int NP = 3, bool FRESH = true>
-__device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, const u32* al, u32 ald, const u32* bh, const u32* bl, u32 bld, u32 a0, u32 b0, u32 g, u32 c4, u32 k0) {
+// KK 1: a 16-wide step (8 words) only. ntu (NP 3, the same for the whole warp): the first ntu of
+// the NT tiles only.
+template <int NT, int NP = 3, bool FRESH = true, int KK = 2>
+__device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, const u32* al, u32 ald, const u32* bh, const u32* bl, u32 bld, u32 a0, u32 b0, u32 g, u32 c4, u32 k0, u32 ntu = NT) {
     if constexpr (NP == 1) {
         float st1[2][NT][4];
         if constexpr (FRESH) {
@@ -535,7 +538,7 @@ __device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, c
         const u32* la = ah + (a0 + (lane & 15)) * ald + k0 + 4 * (lane >> 4);
         const u32* lb = bh + (b0 + (lane & 7) + 8 * (lane >> 4)) * bld + k0 + 4 * ((lane >> 3) & 1);
 #pragma unroll
-        for (int kk = 0; kk < 2; kk++) {
+        for (int kk = 0; kk < KK; kk++) {
             u32 af[2][4], bf[NT][2];
 #pragma unroll
             for (int mt = 0; mt < 2; mt++) ldmatrix4(af[mt], la + 16 * mt * ald + 8 * kk);
@@ -568,7 +571,7 @@ __device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, c
 #pragma unroll
             for (int c = 0; c < 4; c++) st[a][b][c] = stl[a][b][c] = 0.f;
 #pragma unroll
-    for (int kk = 0; kk < 2; kk++) {
+    for (int kk = 0; kk < KK; kk++) {
         u32 kb = k0 + 8 * kk;
         u32 af[2][4], alo[2][4], bf[NT][2], blo[NT][2];
 #pragma unroll
@@ -579,6 +582,7 @@ __device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, c
         }
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) {
+            if (nt >= ntu) break;
             u32 cb = (b0 + 8 * nt + g) * bld + kb + c4;
             bf[nt][0] = bh[cb], bf[nt][1] = bh[cb + 4];
             blo[nt][0] = bl[cb], blo[nt][1] = bl[cb + 4];
@@ -587,6 +591,7 @@ __device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, c
         for (int mt = 0; mt < 2; mt++)
 #pragma unroll
             for (int nt = 0; nt < NT; nt++) {
+                if (nt >= ntu) break;
                 mma16816(st[mt][nt], af[mt], bf[nt]);
                 if constexpr (NP == 3) mma16816(stl[mt][nt], alo[mt], bf[nt]);
             }
@@ -594,7 +599,8 @@ __device__ __forceinline__ void flash_step(float acc[2][NT][4], const u32* ah, c
 #pragma unroll
             for (int mt = 0; mt < 2; mt++)
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++) mma16816(stl[mt][nt], af[mt], blo[nt]);
+                for (int nt = 0; nt < NT; nt++)
+                    if (nt < ntu) mma16816(stl[mt][nt], af[mt], blo[nt]);
         }
     }
 #pragma unroll
@@ -625,7 +631,9 @@ template <int HD, int NP = 3, int FQ = 64>
 __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 klo, u32 khi) {
     const u32 HW = HD / 2, QLD = HW + 4;
     const u32 BW = FK * QLD > HD * PLD ? FK * QLD : HD * PLD;
-    const int NO = HD / 32; // 8-wide output tiles per warp (a quarter of the head's channels)
+    // 8-wide output tiles per warp (a quarter of the head's channels; with HD not a multiple of
+    // 32 the first (HD / 8) % 4 warps of a row take one more than the others).
+    const int NO = (HD / 8 + 3) / 4;
     extern __shared__ __align__(16) u32 sm[];
     u32* Qh = sm;
     const u32 L2 = NP == 1 ? 0 : 1;
@@ -640,13 +648,30 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     u32 head = blockIdx.y, q0 = qlo + blockIdx.x * FQ;
     if (q0 >= qhi) return;
     u32 nq = min((u32)FQ, qhi - q0);
-    // HD 64 or 128, or (FQ 64) another multiple of 32: 96 for heads of 65 to 96 values, the
-    // reads below then in other shares.
-    static_assert(HD % 32 == 0 && (FQ == 64 || HD % 64 == 0), "flash_body: HD");
+    // HD 64 or 128, or (FQ 64) another multiple of 32 (96 for heads of 81 to 96 values, the
+    // reads below then in other shares) or of 16 (80: the scores' last step 16 wide, the reads
+    // of queries and keys as 16-byte pieces dealt over all threads).
+    static_assert(FQ == 64 ? HD % 16 == 0 : HD % 64 == 0, "flash_body: HD");
+    constexpr bool KG = HD % 32 != 0;
+    constexpr u32 KU = HW / 4; // 16-byte pieces of a row of queries or keys
     // A thread's part of a 64-row tile of HD halves: a quarter of a row (8 words a read, or
     // with HD 96 4).
     constexpr u32 QR = (HW / 4) % 8 == 0 ? 8 : 4;
     u32 tr = tid >> 2, to = (HW / 4) * (tid & 3);
+    if constexpr (KG) {
+#pragma unroll
+        for (u32 j = tid; j < FQ * KU; j += 4 * FQ) {
+            u32 r = j / KU, c = 4 * (j % KU);
+            uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
+            if (r < nq) {
+                u64 at = ((u64)head * p.n + q0 + r) * HW + c;
+                a = *(const uint4*)(p.qh + at);
+                if constexpr (NP == 3) b = *(const uint4*)(p.ql + at);
+            }
+            store4(Qh + r * QLD + c, a);
+            if constexpr (NP == 3) store4(Ql + r * QLD + c, b);
+        }
+    } else
 #pragma unroll
     for (u32 i = 0; i < HW / 4; i += QR) {
         u32* qd = Qh + tr * QLD + to + i;
@@ -669,17 +694,26 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
         }
     }
     // Its part of a step's 64 keys: 4 FQ / 64 threads per key.
+    // (KG: piece tid + 4 FQ i of the step's FK KU.)
     const u32 TPK = 4 * FQ / FK;
     u32 tk = tid / TPK, tko = (HW / TPK) * (tid % TPK);
+    auto krow = [&](int i) -> u32 { return KG ? (tid + 4 * FQ * i) / KU : tk; };
+    auto kcol = [&](int i) -> u32 { return KG ? 4 * ((tid + 4 * FQ * i) % KU) : tko + 4 * i; };
+    auto kin = [&](int i) -> bool { return !KG || tid + 4 * FQ * i < FK * KU; };
     // Its part of the HD rows of 64 values: 4 FQ / HD threads per row (words vo + 4 i of row
     // vr), or when HD does not divide 4 FQ the 4 words vo of rows vr + 4 FQ / 8 i.
     constexpr bool VG = (4 * FQ) % HD != 0;
     const u32 TPR = VG ? 8 : 4 * FQ / HD;
     u32 vr = tid / TPR, vo = (32 / TPR) * (tid % TPR);
     auto vrow = [&](int i) -> u32 { return VG ? vr + (4 * FQ / 8) * i : vr; };
+    // (Rows past HD when HD 8 is not a multiple of 4 FQ: none.)
+    auto vin = [&](int i) -> bool { return (HD * 8) % (4 * FQ) == 0 || vrow(i) < HD; };
     auto vcol = [&](int i) -> u32 { return VG ? vo : vo + 4 * i; };
-    // This warp's 32 queries, its 16 keys of a step, its HD / 4 output channels.
-    u32 wm = (warp >> 2) * 32, kw = warp & 3, wn = kw * 16, cn = kw * (HD / 4);
+    // This warp's 32 queries, its 16 keys of a step, its HD / 4 output channels (ntu tiles from
+    // channel cn).
+    constexpr u32 XT = (HD / 8) % 4; // warps of a row with NO tiles, the others NO - 1 (XT 0: all NO)
+    u32 wm = (warp >> 2) * 32, kw = warp & 3, wn = kw * 16;
+    u32 cn = XT == 0 ? kw * (HD / 4) : 8 * (kw * (NO - 1) + min(kw, XT)), ntu = XT == 0 || kw < XT ? NO : NO - 1;
     u32 g = lane >> 2, c4 = lane & 3;
     const float ninf = -__int_as_float(0x7f800000);
     // Per thread: 4 rows (mt, q >> 1).
@@ -696,13 +730,14 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     u32 half_nk = p.nk / 2;
     // A step's keys and values are read from the device's memory into registers one phase ahead
     // (while the products before them run), then stored to shared memory.
-    const int KN = HW / (4 * TPK), VN = VG ? HD * 8 / (4 * FQ) : 8 / TPR;
+    const int KN = KG ? (FK * KU + 4 * FQ - 1) / (4 * FQ) : HW / (4 * TPK), VN = VG ? (HD * 8 + 4 * FQ - 1) / (4 * FQ) : 8 / TPR;
     uint4 kr[2][KN], vq[2][VN];
     auto read_keys = [&](u32 k0) {
 #pragma unroll
         for (int i = 0; i < KN; i++) {
-            if (k0 + tk < p.n) {
-                u64 at = ((u64)head * p.n + k0 + tk) * HW + tko + 4 * i;
+            if (!kin(i)) break;
+            if (k0 + krow(i) < p.n) {
+                u64 at = ((u64)head * p.n + k0 + krow(i)) * HW + kcol(i);
                 kr[0][i] = *(const uint4*)(p.kh + at);
                 if constexpr (NP == 3) kr[1][i] = *(const uint4*)(p.kl + at);
             } else {
@@ -714,12 +749,14 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     for (u32 k0 = klo / FK * FK; k0 < khi; k0 += FK) {
 #pragma unroll
         for (int i = 0; i < KN; i++) {
-            store4(Bh + tk * QLD + tko + 4 * i, kr[0][i]);
-            if constexpr (NP == 3) store4(Bl + tk * QLD + tko + 4 * i, kr[1][i]);
+            if (!kin(i)) break;
+            store4(Bh + krow(i) * QLD + kcol(i), kr[0][i]);
+            if constexpr (NP == 3) store4(Bl + krow(i) * QLD + kcol(i), kr[1][i]);
         }
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < VN; i++) {
+            if (!vin(i)) break;
             u32 w0 = k0 / 2 + vcol(i);
             if (w0 < half_nk) {
                 u64 at = ((u64)head * HD + vrow(i)) * half_nk + w0;
@@ -737,7 +774,10 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
 #pragma unroll
                 for (int c = 0; c < 4; c++) s[a][b][c] = 0.f;
 #pragma unroll
-        for (u32 k = 0; k < HW; k += 16) flash_step<2, NP, NP != 1>(s, Qh, Ql, QLD, Bh, Bl, QLD, wm, wn, g, c4, k);
+        for (u32 k = 0; k < HW - HW % 16; k += 16) flash_step<2, NP, NP != 1>(s, Qh, Ql, QLD, Bh, Bl, QLD, wm, wn, g, c4, k);
+        // (HD 80: the channels 64 to 79; the 32-wide step of 96 adds those of 80 to 95 to the
+        // same accumulators, zeros there, which leave them as they are.)
+        if constexpr (HW % 16 != 0) flash_step<2, NP, NP != 1, 1>(s, Qh, Ql, QLD, Bh, Bl, QLD, wm, wn, g, c4, HW - 8);
         // The scaled scores (keys past n: -inf) and each row's maximum over this warp's keys.
 #pragma unroll
         for (int mt = 0; mt < 2; mt++) {
@@ -767,6 +807,7 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
         // Every warp has its scores: the keys' place takes the values of the step's keys.
 #pragma unroll
         for (int i = 0; i < VN; i++) {
+            if (!vin(i)) break;
             store4(Bh + vrow(i) * PLD + vcol(i), vq[0][i]);
             if constexpr (NP == 3) store4(Bl + vrow(i) * PLD + vcol(i), vq[1][i]);
         }
@@ -819,8 +860,8 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
                     for (int q = 0; q < 4; q++) o[mt][nt][q] *= alpha[mt][q >> 1];
             }
         }
-        flash_step<NO, NP>(o, Ph, Pl, PLD, Bh, Bl, PLD, wm, cn, g, c4, 0);
-        flash_step<NO, NP>(o, Ph, Pl, PLD, Bh, Bl, PLD, wm, cn, g, c4, 16);
+        flash_step<NO, NP>(o, Ph, Pl, PLD, Bh, Bl, PLD, wm, cn, g, c4, 0, ntu);
+        flash_step<NO, NP>(o, Ph, Pl, PLD, Bh, Bl, PLD, wm, cn, g, c4, 16, ntu);
         __syncthreads();
     }
     float f = p.vs[head] * (1.f / 16384.f);
@@ -831,7 +872,7 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 u32 rr = wm + 16 * mt + g + 8 * (q >> 1), cc = cn + 8 * nt + 2 * c4 + (q & 1);
-                if (rr < nq) p.out[(u64)(q0 + rr) * p.os + (u64)head * HD + cc] = o[mt][nt][q] * (f / l[mt][q >> 1]);
+                if (rr < nq && nt < ntu) p.out[(u64)(q0 + rr) * p.os + (u64)head * HD + cc] = o[mt][nt][q] * (f / l[mt][q >> 1]);
             }
 }
 
