@@ -843,6 +843,15 @@ impl MetalBackend {
         crate::gpu::kv_half_enabled() && ((pf_flash() && pf_mma_attn() && self.mma().is_some_and(|m| m.units)) || kv_half_any())
     }
 
+    /// Whether the plans built now keep q8 head rows in the device's KV copies (`gpu_kv=q8`,
+    /// opt-in; on every GPU: the prefill plans attend over them with the SIMD-group kernels
+    /// `pff_q_*` / `pffs_q_*`, which need no matrix units; not with
+    /// [`crate::gpu::exact_attention`], and not QSA caches nor caches of head rows that are not
+    /// whole blocks of 32, [`MetalPlan::kv_q8`]).
+    pub(super) fn kv_q8_on(&self) -> bool {
+        crate::gpu::kv_q8_enabled() && !crate::gpu::exact_attention()
+    }
+
     /// The fast matmul of a weight for up to `tt` tokens (one of [`MVK_TOKENS`]), and its rows
     /// per threadgroup.
     fn fv_pipe(&self, w: &MvWeight, tt: usize) -> Option<(Id, usize)> {
@@ -899,6 +908,17 @@ fn pf_flash() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_PF_FLASH").map_or(true, |v| v != "0"))
 }
+/// The infix of the decode attention kernels over a cache of these rows: `dec_attn_h_*` over
+/// half rows, `dec_attn_q_*` over q8 ones, `dec_attn_*` over f32 ones (and the same for
+/// `dec_attnr_*`, `dec_attv_*`, `dec_attvr_*`).
+fn kv_kt(half: bool, q8: bool) -> &'static str {
+    match (half, q8) {
+        (_, true) => "q_",
+        (true, _) => "h_",
+        _ => "",
+    }
+}
+
 /// Half caches (`gpu_kv=f16`) also on GPUs without matrix units (`OXINFER_GPU_KV_ANY=1`), for
 /// tests of the half rows' paths there: the decode, rows and verification plans read them with
 /// the SIMD-group kernels (`dec_attn_h_*`), but the prefill plans' attention over half caches
@@ -2994,6 +3014,7 @@ impl MetalBackend {
 // ---- Decode plans -------------------------------------------------------------------------------
 
 use crate::gpu::decode::{DecodePlan, Graph, LinMode, Op, Slot, Step, View};
+use crate::model::KvFmt;
 
 /// `M2P` of `dec_mamba2`.
 #[repr(C)]
@@ -4053,6 +4074,9 @@ pub(crate) struct MetalPlan<'b> {
     /// Caches the device holds as half rows (`gpu_kv=f16`): those read only by attention the
     /// half kernels cover (not QSA's), with matrix units for the prefill plans' attention.
     kv_half: Vec<bool>,
+    /// Caches the device holds as q8 rows (`gpu_kv=q8`, [`MetalBackend::kv_q8_on`]): those of
+    /// whole blocks of 32 not read by QSA (no half rows then).
+    kv_q8: Vec<bool>,
     /// Per KV cache: the positions of its device copy's ring (0: a row per position; see
     /// `KvMirror::ring`) and the window its readers attend over.
     ring: Vec<usize>,
@@ -4159,8 +4183,11 @@ struct KvMirror {
     limit: usize,
     /// Bytes of each buffer.
     bytes: usize,
-    /// Half rows (`gpu_kv=f16`, [`MetalPlan::kv_half`]) rather than f32 ones.
-    half: bool,
+    /// How it holds its rows: half (`gpu_kv=f16`, [`MetalPlan::kv_half`]), q8 (`gpu_kv=q8`,
+    /// [`MetalPlan::kv_q8`]: `crate::kv_q8`'s head rows, the host's layout) or f32.
+    fmt: KvFmt,
+    /// The head dimension (q8 rows: [`crate::kv_q8::row_bytes`] bytes a head).
+    hd: usize,
     /// The queue's residency set, which holds the buffers: bound per submission instead, a
     /// buffer is made resident again by every command buffer, at a cost that grows with its
     /// size (GBs at long contexts: ~7 ms a decode step of Qwen3-8B at 32k positions).
@@ -4201,7 +4228,18 @@ impl KvMirror {
     /// [`Self::push_to`] of rows `from .. from + n` of the buffers.
     unsafe fn push_rows(&self, f: &Fns, c: &mut crate::model::LayerCache, from: usize, n: usize, row: usize) {
         let r = from * row..(from + n) * row;
-        if self.half {
+        if self.fmt == KvFmt::Q8 {
+            // (The rows' bytes as they are: the host's layout.)
+            let pb = self.pos_bytes(row);
+            let r = from * pb..(from + n) * pb;
+            let (k, v) = unsafe {
+                (
+                    std::slice::from_raw_parts(f.contents(self.k) as *const u8, r.end),
+                    std::slice::from_raw_parts(f.contents(self.v) as *const u8, r.end),
+                )
+            };
+            c.push_q8(&k[r.clone()], &v[r], n);
+        } else if self.fmt == KvFmt::F16 {
             let (k, v) = unsafe {
                 (
                     std::slice::from_raw_parts(f.contents(self.k) as *const half::f16, r.end),
@@ -4235,11 +4273,57 @@ impl KvMirror {
         }
     }
 
+    /// Bytes of a position's rows of `row` values (`row / hd` heads).
+    fn pos_bytes(&self, row: usize) -> usize {
+        match self.fmt {
+            KvFmt::Q8 => row / self.hd * crate::kv_q8::row_bytes(self.hd),
+            KvFmt::F16 => row * 2,
+            _ => row * 4,
+        }
+    }
+
     /// [`Self::store`] into rows `from` on of the buffers.
     unsafe fn store_rows(&self, f: &Fns, v: bool, from: usize, row: usize, src: KvRows) {
         let b = if v { self.v } else { self.k };
-        match (self.half, src) {
-            (true, KvRows::F32(src)) => {
+        let hd = self.hd;
+        match (self.fmt, src) {
+            (KvFmt::Q8, KvRows::Q8(src, _)) => unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), f.contents(b).add(from * self.pos_bytes(row)), src.len())
+            },
+            (KvFmt::Q8, src) => {
+                // Quantized as the kernels store them (`kv_put`, `crate::kv_q8::quant_rows`);
+                // half rows widened first.
+                let wide;
+                let src = match src {
+                    KvRows::F32(s) => s,
+                    KvRows::Half(h) => {
+                        let mut o = vec![0f32; h.len()];
+                        half::slice::HalfFloatSliceExt::convert_to_f32_slice(h, &mut o);
+                        wide = o;
+                        &wide[..]
+                    }
+                    KvRows::Q8(..) => unreachable!(),
+                };
+                let rb = crate::kv_q8::row_bytes(hd);
+                let d = unsafe { std::slice::from_raw_parts_mut(f.contents(b).add(from * self.pos_bytes(row)), src.len() / hd * rb) };
+                if src.len() <= 1 << 18 {
+                    crate::kv_q8::quant_rows(d, src, hd);
+                } else {
+                    // (Eight threads, whole head rows each.)
+                    let heads = (src.len() / hd).div_ceil(8);
+                    std::thread::scope(|sc| {
+                        for (o, s) in d.chunks_mut(heads * rb).zip(src.chunks(heads * hd)) {
+                            sc.spawn(move || crate::kv_q8::quant_rows(o, s, hd));
+                        }
+                    });
+                }
+            }
+            (_, KvRows::Q8(src, _)) => {
+                // (q8 rows into a copy of another precision: widened, exactly, first.)
+                let wide = crate::kv_q8::dequant_rows(src, hd);
+                unsafe { self.store_rows(f, v, from, row, KvRows::F32(&wide)) };
+            }
+            (KvFmt::F16, KvRows::F32(src)) => {
                 let d = unsafe { std::slice::from_raw_parts_mut((f.contents(b) as *mut half::f16).add(from * row), src.len()) };
                 // Rounded as the kernels store them (`crate::model::round_half`).
                 if src.len() <= 1 << 20 {
@@ -4254,11 +4338,11 @@ impl KvMirror {
                     });
                 }
             }
-            (true, KvRows::Half(src)) => unsafe {
+            (KvFmt::F16, KvRows::Half(src)) => unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), (f.contents(b) as *mut half::f16).add(from * row), src.len())
             },
-            (false, KvRows::F32(src)) => unsafe { super::par_copy((f.contents(b) as *mut f32).add(from * row), src.as_ptr(), src.len()) },
-            (false, KvRows::Half(src)) => {
+            (_, KvRows::F32(src)) => unsafe { super::par_copy((f.contents(b) as *mut f32).add(from * row), src.as_ptr(), src.len()) },
+            (_, KvRows::Half(src)) => {
                 let d = unsafe { std::slice::from_raw_parts_mut((f.contents(b) as *mut f32).add(from * row), src.len()) };
                 half::slice::HalfFloatSliceExt::convert_to_f32_slice(src, d);
             }
@@ -4266,11 +4350,13 @@ impl KvMirror {
     }
 }
 
-/// Host rows of a KV cache: f32, or a half cache's.
+/// Host rows of a KV cache: f32, or a half cache's, or a q8 cache's (its bytes, and the head
+/// dimension: lengths and ranges count values, whole head rows).
 #[derive(Clone, Copy)]
 enum KvRows<'a> {
     F32(&'a [f32]),
     Half(&'a [half::f16]),
+    Q8(&'a [u8], usize),
 }
 
 impl<'a> KvRows<'a> {
@@ -4278,12 +4364,17 @@ impl<'a> KvRows<'a> {
         match self {
             KvRows::F32(s) => s.len(),
             KvRows::Half(s) => s.len(),
+            KvRows::Q8(s, hd) => s.len() / crate::kv_q8::row_bytes(*hd) * hd,
         }
     }
     fn range(&self, r: std::ops::Range<usize>) -> KvRows<'a> {
         match *self {
             KvRows::F32(s) => KvRows::F32(&s[r]),
             KvRows::Half(s) => KvRows::Half(&s[r]),
+            KvRows::Q8(s, hd) => {
+                let rb = crate::kv_q8::row_bytes(hd);
+                KvRows::Q8(&s[r.start / hd * rb..r.end / hd * rb], hd)
+            }
         }
     }
 }
@@ -4693,9 +4784,21 @@ impl MetalBackend {
         // share a slot. (arena offset of the keys, of the values, positions) per cache.
         // Caches held as half rows (`gpu_kv=f16`): every plan of the model decides alike (the
         // graph's ops, the device), so they share the slot's copies.
+        // Caches held as q8 rows (`gpu_kv=q8`, [`MetalBackend::kv_q8_on`]): those of whole blocks
+        // of 32 not read by QSA; those then hold no half rows.
+        let kv_q8: Vec<bool> = {
+            let on = self.kv_q8_on();
+            let mut h: Vec<bool> = g.kv.iter().map(|&(_, hd)| on && crate::kv_q8::fits(hd)).collect();
+            for op in &g.ops {
+                if let Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } = *op {
+                    h[kv] = false;
+                }
+            }
+            h
+        };
         let kv_half: Vec<bool> = {
             let on = self.kv_half_on();
-            let mut h = vec![on; g.kv.len()];
+            let mut h: Vec<bool> = kv_q8.iter().map(|&q| on && !q).collect();
             for op in &g.ops {
                 if let Op::QsaKey { kv, .. } | Op::QsaSelect { kv, .. } | Op::AttendSel { kv, .. } = *op {
                     h[kv] = false;
@@ -4744,7 +4847,7 @@ impl MetalBackend {
             // Slots: (last reader, bytes).
             let mut slots: Vec<(usize, usize)> = Vec::new();
             let mut order: Vec<usize> = (0..g.kv.len())
-                .filter(|&k| life[k].1 == 1 && life[k].3 && life[k].2 > life[k].0 && !kv_half[k])
+                .filter(|&k| life[k].1 == 1 && life[k].3 && life[k].2 > life[k].0 && !kv_half[k] && !kv_q8[k])
                 .collect();
             order.sort_by_key(|&k| life[k].0);
             let mut assigned: Vec<Option<usize>> = vec![None; g.kv.len()];
@@ -5413,8 +5516,14 @@ impl MetalBackend {
                         });
                     }
                     let kh = nkv > 0 && kv_half[kv];
+                    // (`_q`: into q8 caches.)
+                    let kq = nkv > 0 && kv_q8[kv];
                     emit.push(MOp::QkRope {
-                        pipe: self.named_pipeline(if kh { "dec_qk_rope_h" } else { "dec_qk_rope" })?,
+                        pipe: self.named_pipeline(match (kh, kq) {
+                            (_, true) => "dec_qk_rope_q",
+                            (true, _) => "dec_qk_rope_h",
+                            _ => "dec_qk_rope",
+                        })?,
                         qkv: byte(qkv),
                         qo: byte(q_out),
                         kv,
@@ -5441,7 +5550,11 @@ impl MetalBackend {
                         cs: g.rope_halves[..rope].iter().map(|h| 2 * h).sum(),
                         t: if mt {
                             Some((
-                                self.named_pipeline(if kh { "dec_qk_rope_t_h" } else { "dec_qk_rope_t" })?,
+                                self.named_pipeline(match (kh, kq) {
+                                    (_, true) => "dec_qk_rope_t_q",
+                                    (true, _) => "dec_qk_rope_t_h",
+                                    _ => "dec_qk_rope_t",
+                                })?,
                                 ts(qkv) as u32,
                                 ts(q_out) as u32,
                                 rope_table(rope),
@@ -6861,10 +6974,12 @@ impl MetalBackend {
                     // Heads of 256 and 512 split their dimensions over SIMD-groups (`pffs_*`);
                     // on the matrix units (`pfm_*`), queries and threads per threadgroup as the
                     // kernels' instances.
+                    // (`pff_q_*`, `pffs_q_*`: over q8 caches, on any GPU.)
+                    let kq = if kv_q8[kv] { "q_" } else { "" };
                     let (alt, aqt, athreads) = match hd {
-                        256 => ("pffs_256".to_string(), 32, 256),
-                        512 => ("pffs_512".to_string(), 16, 256),
-                        _ => (format!("pff_{hd}"), 32, 128),
+                        256 => (format!("pffs_{kq}256"), 32, 256),
+                        512 => (format!("pffs_{kq}512"), 16, 256),
+                        _ => (format!("pff_{kq}{hd}"), 32, 128),
                     };
                     let alt = (self.named_pipeline(&alt)?, aqt, athreads);
                     let mut half = kvh[kv];
@@ -6886,7 +7001,7 @@ impl MetalBackend {
                         (256, true) => Some(("pfmq_256", 16, 128)),
                         _ => None,
                     }
-                    .filter(|_| half.is_some() || cache_half)
+                    .filter(|_| (half.is_some() || cache_half) && !kv_q8[kv])
                     .and_then(|(n, q, th)| Some((self.named_pipeline(n)?, q, th)))
                     // (`pfm_512` on 256 threads: where the device takes them of it.)
                     .filter(|&(p, _, th)| self.max_threads(p) >= th);
@@ -6962,12 +7077,12 @@ impl MetalBackend {
                     // threadgroups reading the same rows, `dec_attn_bench` 16 x 512 with 2 key
                     // heads at 32k positions 1159 -> 620 us, 16 x 256 with 4 358 -> 308 us).
                     let rep = nh / nkv;
-                    let fit = if kv_half[kv] { 64 } else { 16 };
+                    let fit = if kv_half[kv] || kv_q8[kv] { 64 } else { 16 };
                     let grp = [8, 4, 2, 1]
                         .into_iter()
                         .find(|&g| rep.is_multiple_of(g) && g * d <= fit && (g < 8 || d <= 2))
                         .unwrap_or(1);
-                    let kt = if kv_half[kv] { "h_" } else { "" };
+                    let kt = kv_kt(kv_half[kv], kv_q8[kv]);
                     let narrow = [1, 2].map(|n| (n < grp).then(|| self.named_pipeline(&format!("dec_attn_{kt}{d}_{n}"))).flatten());
                     let v = Attv::new(self, kt, d, grp, &narrow);
                     if v.is_some() {
@@ -7056,7 +7171,7 @@ impl MetalBackend {
                 && let Some((qk_r, qk_w)) = last_qk.take()
             {
                 let d = *hd / 32;
-                let kt = if kv_half[*kv] { "h_" } else { "" };
+                let kt = kv_kt(kv_half[*kv], kv_q8[*kv]);
                 let fused = (|| -> Option<AttnRope> {
                     let nw = [1, 2].map(|n| {
                         if n < *grp {
@@ -7492,6 +7607,7 @@ impl MetalBackend {
             capture: g.capture.map(|(v, n)| (byte(v), n)),
             kv: g.kv.clone(),
             kv_half,
+            kv_q8,
             ring: crate::gpu::decode::kv_rings(g, ring_slack(tokens)),
             kv_window: (0..g.kv.len()).map(|i| g.kv_window.get(i).copied().unwrap_or(0)).collect(),
             rope_halves: g.rope_halves.clone(),
@@ -7947,12 +8063,14 @@ impl MetalPlan<'_> {
             m.synced = m.synced.min(c.len).min(c.kept);
             // A copy of the other precision (a plan of the same slot built with the other
             // `gpu_kv`) starts over from the host cache.
-            if m.half != self.kv_half[i] {
+            let fmt = self.kv_fmt(i);
+            if m.fmt != fmt || m.hd != self.kv[i].1 {
                 m.synced = 0;
-                if m.cap > 0 && !self.grow_mirror_as(m, row, 0, m.cap, self.kv_half[i]) {
+                m.hd = self.kv[i].1;
+                if m.cap > 0 && !self.grow_mirror_as(m, row, 0, m.cap, fmt) {
                     return false;
                 }
-                m.half = self.kv_half[i];
+                m.fmt = fmt;
             }
             // A ring's rows: a row per position while the window before the step starts in
             // its first `ring` rows and the step ends in its `2 ring` (no shift), else all.
@@ -7984,8 +8102,17 @@ impl MetalPlan<'_> {
                         m.store(&self.f, false, m.synced, row, KvRows::Half(&hk[r.clone()]));
                         m.store(&self.f, true, m.synced, row, KvRows::Half(&hv[r]));
                     }
+                } else if c.is_q8() && m.fmt == KvFmt::Q8 {
+                    // (q8 host rows as they are into a q8 copy: the host's layout.)
+                    let pb = c.n_kv * crate::kv_q8::row_bytes(c.hd);
+                    let (hk, hv) = c.data_q8();
+                    let r = m.synced * pb..c.len * pb;
+                    unsafe {
+                        m.store(&self.f, false, m.synced, row, KvRows::Q8(&hk[r.clone()], c.hd));
+                        m.store(&self.f, true, m.synced, row, KvRows::Q8(&hv[r], c.hd));
+                    }
                 } else if c.is_q8() {
-                    // (q8 host rows, `kv_cache=q8`: Metal has no q8 copies, they go up widened.)
+                    // (q8 host rows into a copy of another precision: widened.)
                     let (hk, hv) = c.rows_f32(m.synced, c.len);
                     unsafe {
                         m.store(&self.f, false, m.synced, row, KvRows::F32(&hk));
@@ -8025,16 +8152,27 @@ impl MetalPlan<'_> {
     /// Makes room for `need` positions in a device KV copy (rows of `row` floats), keeping its
     /// first `valid` rows.
     fn grow_mirror(&self, m: &mut KvMirror, row: usize, valid: usize, need: usize) -> bool {
-        let half = m.half;
-        self.grow_mirror_as(m, row, valid, need, half)
+        let fmt = m.fmt;
+        self.grow_mirror_as(m, row, valid, need, fmt)
     }
 
-    /// [`Self::grow_mirror`] into buffers of half rows or f32 ones (`valid` rows are kept only
-    /// when that does not change).
-    fn grow_mirror_as(&self, m: &mut KvMirror, row: usize, valid: usize, need: usize, half: bool) -> bool {
+    /// How the device holds cache `i`'s rows ([`Self::kv_half`], [`Self::kv_q8`]).
+    fn kv_fmt(&self, i: usize) -> KvFmt {
+        match (self.kv_half[i], self.kv_q8[i]) {
+            (_, true) => KvFmt::Q8,
+            (true, _) => KvFmt::F16,
+            _ => KvFmt::F32,
+        }
+    }
+
+    /// [`Self::grow_mirror`] into buffers of rows of `fmt` (`valid` rows are kept only when that
+    /// does not change).
+    fn grow_mirror_as(&self, m: &mut KvMirror, row: usize, valid: usize, need: usize, fmt: KvFmt) -> bool {
         let be = self.be;
         let new_len: MsgNewBufLen = be.o.msg_send();
-        let valid = if half == m.half { valid } else { 0 };
+        let valid = if fmt == m.fmt { valid } else { 0 };
+        // (Bytes a position: f32, half or q8 rows, a multiple of 4.)
+        let pb = crate::model::kv_row_bytes(fmt, row / m.hd.max(1), m.hd.max(1));
         // Room for at least one more token (a prompt of a power-of-two length is followed by
         // decoding: no reallocation and copy on its first step), and an eighth more for the
         // decoding after a prompt (not the next power of two: GBs unused at long contexts).
@@ -8046,7 +8184,7 @@ impl MetalPlan<'_> {
         if m.ring > 0 {
             cap = cap.min(2 * m.ring);
         }
-        let bytes = cap * row * if half { 2 } else { 4 };
+        let bytes = cap * pb;
         let (k, v, resident) = kv_pool_take(bytes, m.res.as_ref()).unwrap_or_else(|| unsafe {
             (
                 new_len(be.device, be.sels.new_buffer_len, bytes, 0),
@@ -8063,8 +8201,9 @@ impl MetalPlan<'_> {
             return false;
         }
         if valid > 0 {
-            // (Rows of half values: row is even, nkv * hd with hd a multiple of 32.)
-            let fl = row / if half { 2 } else { 1 };
+            // (Floats a position: half rows of nkv * hd values, hd a multiple of 32, and q8 rows
+            // of multiples of 8 bytes are whole floats.)
+            let fl = pb / 4;
             let copy = |from: usize, to: usize, n: usize| unsafe {
                 for (d, s) in [(k, m.k), (v, m.v)] {
                     let (d, s) = (self.f.contents(d) as *mut f32, self.f.contents(s) as *const f32);
@@ -8098,7 +8237,7 @@ impl MetalPlan<'_> {
                 unsafe { (self.f.void)(b, self.f.s_release) };
             }
         }
-        (m.k, m.v, m.cap, m.bytes, m.half) = (k, v, cap, bytes, half);
+        (m.k, m.v, m.cap, m.bytes, m.fmt) = (k, v, cap, bytes, fmt);
         true
     }
 
@@ -8112,7 +8251,8 @@ impl MetalPlan<'_> {
                 kv: self
                     .ring
                     .iter()
-                    .map(|&ring| KvMirror {
+                    .zip(&self.kv)
+                    .map(|(&ring, &(_, hd))| KvMirror {
                         k: std::ptr::null_mut(),
                         v: std::ptr::null_mut(),
                         cap: 0,
@@ -8122,7 +8262,8 @@ impl MetalPlan<'_> {
                         hi: 0,
                         limit: usize::MAX,
                         bytes: 0,
-                        half: false,
+                        fmt: KvFmt::F32,
+                        hd,
                         res: self.be.residency.clone(),
                         release,
                     })
@@ -14953,9 +15094,11 @@ mod tests {
             let v: Vec<usize> = shape.split(':').map(|x| x.parse().unwrap()).collect();
             let (nh, nkv, hd) = (v[0], v[1], v[2]);
             let d = hd / 32;
-            for half in [true, false] {
-                let kt = if half { "h_" } else { "" };
-                let fit = if half { 64 } else { 16 };
+            // (Rows: half, f32, q8.)
+            for fmt in [1usize, 0, 2] {
+                let (half, q8) = (fmt == 1, fmt == 2);
+                let kt = ["", "h_", "q_"][fmt];
+                let fit = if fmt > 0 { 64 } else { 16 };
                 let grp = [8, 4, 2, 1]
                     .into_iter()
                     .find(|&g| (nh / nkv).is_multiple_of(g) && g * d <= fit && (g < 8 || d <= 2))
@@ -14984,10 +15127,26 @@ mod tests {
                         o
                     };
                     let q = rnd(nh * hd, 4.0, &mut seed);
+                    // q8 caches as their rows' bytes, four to a float.
+                    let pack_q8 = |c: &PageVec<f32>| {
+                        let mut b = vec![0u8; c.len() / hd * crate::kv_q8::row_bytes(hd)];
+                        crate::kv_q8::quant_rows(&mut b, c, hd);
+                        let mut o = PageVec::<f32>::zeroed(b.len() / 4);
+                        for (w, c) in o.iter_mut().zip(b.as_chunks::<4>().0) {
+                            *w = f32::from_bits(u32::from_le_bytes(*c));
+                        }
+                        o
+                    };
                     let caches: Vec<(PageVec<f32>, PageVec<f32>)> = (0..layers)
                         .map(|_| {
                             let (k, v) = (rnd(n * nkv * hd, 4.0, &mut seed), rnd(n * nkv * hd, 2.0, &mut seed));
-                            if half { (pack(&k), pack(&v)) } else { (k, v) }
+                            if half {
+                                (pack(&k), pack(&v))
+                            } else if q8 {
+                                (pack_q8(&k), pack_q8(&v))
+                            } else {
+                                (k, v)
+                            }
                         })
                         .collect();
                     let w32 = |v: &PageVec<f32>| be.wrap(v.as_ptr() as *const u8, v.len() * 4).unwrap();
@@ -15105,9 +15264,11 @@ mod tests {
             (2, 1, 512),
         ] {
             let d = hd / 32;
-            for half in [false, true] {
-                let kt = if half { "h_" } else { "" };
-                let fit = if half { 64 } else { 16 };
+            // (Rows: f32, half, q8.)
+            for fmt in 0..3 {
+                let (half, q8) = (fmt == 1, fmt == 2);
+                let kt = ["", "h_", "q_"][fmt];
+                let fit = if fmt > 0 { 64 } else { 16 };
                 let grp = [8, 4, 2, 1]
                     .into_iter()
                     .find(|&g| (nh / nkv).is_multiple_of(g) && g * d <= fit && (g < 8 || d <= 2))
@@ -15118,7 +15279,7 @@ mod tests {
                 let (old, old_r) = (pipe("dec_attn", grp).unwrap(), pipe("dec_attnr", grp).unwrap());
                 let mut av = Attv::new(&be, kt, d, grp, &narrow);
                 let av_r = av.as_mut().and_then(|a| a.with_rope(&be, kt, d, grp));
-                let qk = be.named_pipeline(if half { "dec_qk_rope_h" } else { "dec_qk_rope" }).unwrap();
+                let qk = be.named_pipeline(["dec_qk_rope", "dec_qk_rope_h", "dec_qk_rope_q"][fmt]).unwrap();
                 for &(len, window) in &cases {
                     let pos = len - 1;
                     let lo = if window > 0 { len.saturating_sub(window) } else { 0 };
@@ -15131,13 +15292,25 @@ mod tests {
                     };
                     let row = nkv * hd;
                     // The caches: random rows before the token's position, NaNs from it on (f16
-                    // bits two to a float in half caches).
+                    // bits two to a float in half caches; q8 rows' bytes four to a float, NaN
+                    // scales).
                     let cache = |amp: f32, seed: &mut u64| {
                         let v: Vec<f32> = (0..rows * row)
                             .map(|i| if i < pos * row { lcg(seed) * amp } else { f32::NAN })
                             .collect();
-                        let mut o = PageVec::<f32>::zeroed(if half { (rows * row).div_ceil(2) } else { rows * row });
-                        if half {
+                        let rb = crate::kv_q8::row_bytes(hd);
+                        let mut o = PageVec::<f32>::zeroed(match fmt {
+                            1 => (rows * row).div_ceil(2),
+                            2 => rows * nkv * rb / 4,
+                            _ => rows * row,
+                        });
+                        if q8 {
+                            let mut b = vec![0xffu8; rows * nkv * rb];
+                            crate::kv_q8::quant_rows(&mut b[..pos * nkv * rb], &v[..pos * row], hd);
+                            for (w, c) in o.iter_mut().zip(b.as_chunks::<4>().0) {
+                                *w = f32::from_bits(u32::from_le_bytes(*c));
+                            }
+                        } else if half {
                             for (i, w) in o.iter_mut().enumerate() {
                                 let b = |x: f32| half::f16::from_f32(x).to_bits() as u32;
                                 *w = f32::from_bits(b(v[2 * i]) | b(v[2 * i + 1]) << 16);
@@ -15290,11 +15463,279 @@ mod tests {
         }
     }
 
+    /// q8 caches (`gpu_kv=q8`): `dec_qk_rope_q` and `dec_qk_rope_t_q` write the bytes the host's
+    /// `kv_q8::quant_rows` makes of the rows the f32 kernels write (a ring's twin row too, the
+    /// padding zeros over a pooled buffer's garbage), and the attention kernels over q8 rows
+    /// (`dec_attn_q_*`, `pff_q_*`, `pffs_q_*`) give their f32 kernels' bits over f32 rows of the
+    /// widened values: one token at the plans' query heads per threadgroup, split over chunks
+    /// and not, windows; a prompt chunk's queries over its keys and the earlier ones.
+    #[test]
+    fn q8_kernels_match_the_host_and_f32_rows() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let mut seed = 31u64;
+        let w32 = |v: &PageVec<f32>| be.wrap(v.as_ptr() as *const u8, v.len() * 4).unwrap();
+        let w8 = |v: &PageVec<u8>| be.wrap(v.as_ptr(), v.len()).unwrap();
+        let rnd = |n: usize, amp: f32, seed: &mut u64| {
+            let mut v = PageVec::<f32>::zeroed(n);
+            // (A few larger values: blocks of other scales.)
+            v.iter_mut()
+                .enumerate()
+                .for_each(|(i, x)| *x = lcg(seed) * if i % 97 == 0 { 40.0 } else { amp });
+            v
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // The writers: positions 5 (one token) and 5 .. 8 (three), a ring of 4 rows (twins at
+        // rows 1 .. 4).
+        for hd in [64usize, 128, 256, 512] {
+            let (nh, nkv, rows, pos, t) = (4usize, 2usize, 8usize, 5usize, 3usize);
+            let rb = crate::kv_q8::row_bytes(hd);
+            for multi in [false, true] {
+                let tt = if multi { t } else { 1 };
+                let qkv = rnd(tt * (nh + 2 * nkv) * hd, 3.0, &mut seed);
+                let norms = rnd(2 * hd, 0.5, &mut seed);
+                let half_rot = hd / 4;
+                let cs: Vec<f32> = (0..tt)
+                    .flat_map(|j| {
+                        let p = (pos + j) as f32;
+                        (0..half_rot)
+                            .map(move |i| (p * 0.37f32.powi(i as i32)).cos())
+                            .chain((0..half_rot).map(move |i| (p * 0.37f32.powi(i as i32)).sin()))
+                    })
+                    .collect();
+                let mut csb = PageVec::<f32>::zeroed(cs.len());
+                csb.copy_from_slice(&cs);
+                let (kf, vf) = (PageVec::<f32>::zeroed(rows * nkv * hd), PageVec::<f32>::zeroed(rows * nkv * hd));
+                let mut kq = PageVec::<u8>::zeroed(rows * nkv * rb);
+                let mut vq = PageVec::<u8>::zeroed(rows * nkv * rb);
+                kq.iter_mut().for_each(|b| *b = 0xab);
+                vq.iter_mut().for_each(|b| *b = 0xab);
+                let qo = PageVec::<f32>::zeroed(tt * nh * hd);
+                let (wqkv, wn, wcs, wqo) = (w32(&qkv), w32(&norms), w32(&csb), w32(&qo));
+                let (wkf, wvf, wkq, wvq) = (w32(&kf), w32(&vf), w8(&kq), w8(&vq));
+                let qp = QkParams {
+                    nh: nh as u32,
+                    nkv: nkv as u32,
+                    hd: hd as u32,
+                    half_rot: half_rot as u32,
+                    q_stride: hd as u32,
+                    k_off: (nh * hd) as u32,
+                    v_off: ((nh + nkv) * hd) as u32,
+                    pos: pos as u32,
+                    interleaved: 0,
+                    has_qn: 1,
+                    has_kn: 1,
+                    eps: 1e-6,
+                    v_norm: 1,
+                    v_from_k: 0,
+                    _p: [0, 4],
+                };
+                let st = ((nh + 2 * nkv) * hd) as u32;
+                for (name, k, v) in [("dec_qk_rope", &wkf, &wvf), ("dec_qk_rope_q", &wkq, &wvq)] {
+                    let name = if multi { name.replace("rope", "rope_t") } else { name.to_string() };
+                    let pipe = be.named_pipeline(&name).unwrap();
+                    timed_conc(&be, |e| {
+                        e.pipe(pipe);
+                        e.buf(wqkv.id, wqkv.offset_bytes, 0);
+                        e.buf(wqo.id, wqo.offset_bytes, 1);
+                        e.buf(k.id, k.offset_bytes, 2);
+                        e.buf(v.id, v.offset_bytes, 3);
+                        e.buf(wn.id, wn.offset_bytes, 4);
+                        e.buf(wn.id, wn.offset_bytes + hd * 4, 5);
+                        e.bytes(&qp, 6);
+                        if multi {
+                            e.buf(wcs.id, wcs.offset_bytes, 7);
+                            e.bytes(&[st, (nh * hd) as u32, 2 * half_rot as u32, 0u32], 8);
+                            e.buf(wqo.id, wqo.offset_bytes, 9);
+                            e.buf(wqo.id, wqo.offset_bytes, 10);
+                        } else {
+                            e.bytes_slice(&cs, 7);
+                        }
+                        e.dispatch((nh + 2 * nkv, tt), hd);
+                    });
+                }
+                for (f, q, what) in [(&kf, &kq, "keys"), (&vf, &vq, "values")] {
+                    for p in pos..pos + tt {
+                        // (Position p at row p, and at its twin p - 4 for p >= 4.)
+                        for r in [p, p - 4] {
+                            let mut want = vec![0u8; nkv * rb];
+                            crate::kv_q8::quant_rows(&mut want, &f[p * nkv * hd..(p + 1) * nkv * hd], hd);
+                            assert!(
+                                q[r * nkv * rb..(r + 1) * nkv * rb] == want[..],
+                                "hd {hd} multi {multi}: q8 {what} of position {p} at row {r} are not the host's bytes"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // One token: `dec_attn_q_*` (the plans' query heads per threadgroup over q8 rows) against
+        // `dec_attn_*` over the widened rows.
+        let combine = be.named_pipeline("dec_attn_combine").unwrap();
+        for (nh, nkv, hd) in [
+            (32usize, 8usize, 128usize),
+            (16, 2, 64),
+            (16, 8, 256),
+            (8, 1, 256),
+            (4, 1, 512),
+            (8, 2, 128),
+        ] {
+            let d = hd / 32;
+            let rep = nh / nkv;
+            let pick = |fit: usize| {
+                [8, 4, 2, 1]
+                    .into_iter()
+                    .find(|&g| rep.is_multiple_of(g) && g * d <= fit && (g < 8 || d <= 2))
+                    .unwrap_or(1)
+            };
+            let (gq, gf) = (pick(64), pick(16));
+            let rb = crate::kv_q8::row_bytes(hd);
+            for (len, window) in [(1usize, 0usize), (37, 0), (300, 0), (1500, 0), (5000, 0), (1500, 512)] {
+                let lo = if window > 0 { len - window } else { 0 };
+                let n = len - lo;
+                let raw = rnd(2 * len * nkv * hd, 3.0, &mut seed);
+                let mut qb = PageVec::<u8>::zeroed(2 * len * nkv * rb);
+                crate::kv_q8::quant_rows(&mut qb, &raw, hd);
+                let wide = crate::kv_q8::dequant_rows(&qb, hd);
+                let mut fb = PageVec::<f32>::zeroed(wide.len());
+                fb.copy_from_slice(&wide);
+                let half = len * nkv;
+                let q = rnd(nh * hd, 2.0, &mut seed);
+                let outs: Vec<PageVec<f32>> = (0..2).map(|_| PageVec::<f32>::zeroed(nh * hd)).collect();
+                let part = PageVec::<f32>::zeroed(nh * ATTN_MAX_SPLIT * (hd + 2));
+                let (wq, wp, wf, wb) = (w32(&q), w32(&part), w32(&fb), w8(&qb));
+                let wo: Vec<_> = outs.iter().map(&w32).collect();
+                let chunk = n.div_ceil(ATTN_MAX_SPLIT).next_multiple_of(256).max(256);
+                let p = AttnParams {
+                    nh: nh as u32,
+                    nkv: nkv as u32,
+                    len: len as u32,
+                    lo: lo as u32,
+                    scale: 1.0 / (hd as f32).sqrt(),
+                    has_gate: 0,
+                    g_stride: 0,
+                    g_off: 0,
+                    nsplit: n.div_ceil(chunk) as u32,
+                    chunk: chunk as u32,
+                    _p: [0; 2],
+                };
+                for which in 0..2 {
+                    let (name, g, (b, kb, vb)) = if which == 0 {
+                        (format!("dec_attn_{d}_{gf}"), gf, (&wf, 0, half * hd * 4))
+                    } else {
+                        (format!("dec_attn_q_{d}_{gq}"), gq, (&wb, 0, half * rb))
+                    };
+                    let pipe = be.named_pipeline(&name).unwrap();
+                    timed_conc(&be, |e| {
+                        e.pipe(pipe);
+                        e.buf(wq.id, wq.offset_bytes, 0);
+                        e.buf(b.id, b.offset_bytes + kb, 1);
+                        e.buf(b.id, b.offset_bytes + vb, 2);
+                        e.buf(wo[which].id, wo[which].offset_bytes, 3);
+                        e.buf(wq.id, wq.offset_bytes, 4);
+                        e.bytes(&p, 5);
+                        e.buf(wp.id, wp.offset_bytes, 6);
+                        e.dispatch((nh / g, p.nsplit as usize), 256);
+                        if p.nsplit > 1 {
+                            e.barrier();
+                            e.pipe(combine);
+                            e.buf(wp.id, wp.offset_bytes, 0);
+                            e.buf(wo[which].id, wo[which].offset_bytes, 1);
+                            e.buf(wq.id, wq.offset_bytes, 2);
+                            e.bytes(&p, 3);
+                            e.bytes(&(hd as u32), 4);
+                            e.dispatch((nh, 1), e.fit(256, 32));
+                        }
+                    });
+                }
+                let line = format!("{nh}x{hd} kv {nkv} len {len} lo {lo} (grp {gq} / {gf})");
+                assert!(
+                    outs[0].iter().all(|x| x.is_finite()) && outs[0].iter().any(|&x| x != 0.0),
+                    "{line}: degenerate"
+                );
+                let diff = outs[0]
+                    .iter()
+                    .zip(outs[1].iter())
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                assert!(diff == 0, "{line}: {diff} of {} outputs differ", nh * hd);
+            }
+        }
+        // A prompt chunk: `pff_q_*` / `pffs_q_*` against `pff_*` / `pffs_*` over the widened rows.
+        for (nh, nkv, hd) in [(32usize, 8usize, 128usize), (16, 2, 64), (8, 4, 256), (4, 1, 512)] {
+            let rb = crate::kv_q8::row_bytes(hd);
+            let (kern, qt, threads) = match hd {
+                256 => ("pffs_%256".to_string(), 32, 256),
+                512 => ("pffs_%512".to_string(), 16, 256),
+                _ => (format!("pff_%{hd}"), 32, 128),
+            };
+            for (start, t, window) in [(0usize, 5usize, 0usize), (0, 100, 0), (300, 77, 0), (300, 128, 64)] {
+                // (A device without the f32 kernel has no q8 one either.)
+                if be.named_pipeline(&kern.replace('%', "")).is_none() {
+                    assert!(be.named_pipeline(&kern.replace('%', "q_")).is_none());
+                    continue;
+                }
+                // (Rows of room past the chunk: the f32 kernels read a short chunk's last block
+                // as 8 keys, as a plan's copy has the room.)
+                let len = start + t + 8;
+                let raw = rnd(2 * len * nkv * hd, 3.0, &mut seed);
+                let mut qb = PageVec::<u8>::zeroed(2 * len * nkv * rb);
+                crate::kv_q8::quant_rows(&mut qb, &raw, hd);
+                let wide = crate::kv_q8::dequant_rows(&qb, hd);
+                let mut fb = PageVec::<f32>::zeroed(wide.len());
+                fb.copy_from_slice(&wide);
+                let half = len * nkv;
+                let q = rnd(t * nh * hd, 2.0, &mut seed);
+                let outs: Vec<PageVec<f32>> = (0..2).map(|_| PageVec::<f32>::zeroed(t * nh * hd)).collect();
+                let (wq, wf, wb) = (w32(&q), w32(&fb), w8(&qb));
+                let wo: Vec<_> = outs.iter().map(&w32).collect();
+                let a: [u32; 12] = [
+                    start as u32,
+                    t as u32,
+                    nh as u32,
+                    nkv as u32,
+                    (1.0 / (hd as f32).sqrt()).to_bits(),
+                    window as u32,
+                    (nh * hd) as u32,
+                    (nh * hd) as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                for which in 0..2 {
+                    let (name, (b, vb)) = if which == 0 {
+                        (kern.replace('%', ""), (&wf, half * hd * 4))
+                    } else {
+                        (kern.replace('%', "q_"), (&wb, half * rb))
+                    };
+                    let pipe = be.named_pipeline(&name).unwrap_or_else(|| panic!("{name} missing"));
+                    timed_conc(&be, |e| {
+                        e.pipe(pipe);
+                        e.buf(wq.id, wq.offset_bytes, 0);
+                        e.buf(b.id, b.offset_bytes, 1);
+                        e.buf(b.id, b.offset_bytes + vb, 2);
+                        e.buf(wo[which].id, wo[which].offset_bytes, 3);
+                        e.buf(wq.id, wq.offset_bytes, 4);
+                        e.bytes(&a, 5);
+                        e.dispatch((t.div_ceil(qt), nh), threads);
+                    });
+                }
+                let line = format!("{kern} {nh}x{hd} kv {nkv}: {t} queries from {start}, window {window}");
+                assert!(
+                    outs[0].iter().all(|x| x.is_finite()) && outs[0].iter().any(|&x| x != 0.0),
+                    "{line}: degenerate"
+                );
+                assert!(bits(&outs[0]) == bits(&outs[1]), "{line}: other bits over q8 rows");
+            }
+        }
+    }
+
     /// Decode attention kernels (`MOp::Attn`'s, split over key chunks as a step splits them, and
     /// the combine): GPU time of one token's attention over `n` cached positions and the cache
     /// bytes read per second, outputs checked against the first kernel. `OXINFER_AB_SHAPES=nh:nkv:hd,..`,
     /// `OXINFER_AB_N=8192,32768`, `OXINFER_AB_PIPES=dec_attn_%d_%g:4,dec_attn_h_%d_%g:2` (kernel and
-    /// bytes per cached value; `%d` / `%g` are the kernel's D and G).
+    /// bytes per cached value, 1 for q8 rows, e.g. `dec_attn_q_%d_%g:1:4`; `%d` / `%g` are the
+    /// kernel's D and G).
     #[test]
     #[ignore]
     fn dec_attn_bench() {
@@ -15328,6 +15769,15 @@ mod tests {
                 // pass does: none of them stays in the caches), timed per layer.
                 let layers: usize = env("OXINFER_AB_LAYERS", "1").parse().unwrap();
                 let half: Vec<(PageVec<u16>, PageVec<u16>)> = (0..layers).map(|_| (h16(&kc), h16(&vc))).collect();
+                let rb = crate::kv_q8::row_bytes(hd);
+                let q8 = |c: &PageVec<f32>| {
+                    let mut b = PageVec::<u8>::zeroed(c.len() / hd * rb);
+                    crate::kv_q8::quant_rows(&mut b, c, hd);
+                    b
+                };
+                let qrows: Vec<(PageVec<u8>, PageVec<u8>)> = (0..layers).map(|_| (q8(&kc), q8(&vc))).collect();
+                let w8 = |v: &PageVec<u8>| be.wrap(v.as_ptr(), v.len()).unwrap();
+                let wqr: Vec<_> = qrows.iter().map(|(k, v)| (w8(k), w8(v))).collect();
                 let w32 = |v: &PageVec<f32>| be.wrap(v.as_ptr() as *const u8, v.len() * 4).unwrap();
                 let w16 = |v: &PageVec<u16>| be.wrap(v.as_ptr() as *const u8, v.len() * 2).unwrap();
                 let (wq, wk, wv) = (w32(&q), w32(&kc), w32(&vc));
@@ -15367,9 +15817,13 @@ mod tests {
                         let _ = write!(line, " {name}: missing");
                         continue;
                     };
-                    let nl = if bpv == 2 { layers } else { 1 };
+                    let nl = if bpv <= 2 { layers } else { 1 };
                     let enc1 = |e: &FastEnc, li: usize| {
-                        let (k, v) = if bpv == 2 { (&wh[li].0, &wh[li].1) } else { (&wk, &wv) };
+                        let (k, v) = match bpv {
+                            2 => (&wh[li].0, &wh[li].1),
+                            1 => (&wqr[li].0, &wqr[li].1),
+                            _ => (&wk, &wv),
+                        };
                         e.pipe(pipe);
                         e.buf(wq.id, wq.offset_bytes, 0);
                         e.buf(k.id, k.offset_bytes, 1);
@@ -15404,7 +15858,7 @@ mod tests {
                         }
                         err = format!(" (d {:.1e})", dd / m);
                     }
-                    let bytes = (2 * n * nkv * hd * bpv) as f64;
+                    let bytes = (2 * n * nkv * if bpv == 1 { rb } else { hd * bpv }) as f64;
                     let _ = write!(line, " | {name}: {:.1} us {:.0} GB/s{err}", best * 1e6, bytes / best / 1e9);
                 }
                 println!("{line}");

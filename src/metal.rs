@@ -4750,7 +4750,11 @@ impl Backend for MetalBackend {
         Some(self)
     }
     fn kv_half_copies(&self) -> bool {
-        self.kv_half_on()
+        self.kv_half_on() || self.kv_q8_on()
+    }
+    fn kv_q8_copies(&self) -> bool {
+        // (As `MetalPlan::kv_q8` decides.)
+        self.kv_q8_on()
     }
     fn name(&self) -> &str {
         "metal"

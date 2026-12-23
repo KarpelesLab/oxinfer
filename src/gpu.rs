@@ -886,11 +886,11 @@ pub fn set_kv_half(on: Option<bool>) {
     );
 }
 
-/// [`set_kv_half`] with a format: f32, f16, or q8 (`gpu_kv=q8`: CUDA's copies hold q8 head rows,
-/// int8 codes with a half scale per 32 values, `crate::kv_q8`, a little over half the bytes of
-/// half rows; caches of head rows that are not whole blocks of 32 keep half rows, and backends
-/// without q8 kernels, Metal, half ones). Opt-in: see docs/performance.md. None restores the
-/// default (f16, or `OXINFER_GPU_KV`).
+/// [`set_kv_half`] with a format: f32, f16, or q8 (`gpu_kv=q8`: CUDA's and Metal's copies hold q8
+/// head rows, int8 codes with a half scale per 32 values, `crate::kv_q8`, a little over half the
+/// bytes of half rows, on Metal also on GPUs without matrix units; caches of head rows that are
+/// not whole blocks of 32 keep half rows, f32 ones on Metal without matrix units). Opt-in: see
+/// docs/performance.md. None restores the default (f16, or `OXINFER_GPU_KV`).
 pub fn set_kv_fmt(fmt: Option<crate::inkling::KvCache>) {
     KV_HALF.store(
         match fmt {

@@ -1673,6 +1673,59 @@ template <typename KT> inline KT kv_store(float v) { return KT(v); }
 // the row a key or value written at row s goes to too.
 inline uint kv_twin(uint s, uint r) { return s >= r ? s - r : s + r; }
 template <> inline half kv_store<half>(float v) { return half(clamp(v, -65504.f, 65504.f)); }
+// ---- q8 rows (`gpu_kv=q8`, kv_q8.rs): a head row (a position's values of one KV head) is hd int8
+// codes, then hd / 32 half scales, then zeros up to a multiple of 8 bytes (`kv_qb`); the host's q8
+// caches hold the same bytes. A block of 32 values has the scale d = half(amax / 127) (clamped to
+// half's range) and the codes rint(x / d) clamped to +-127 (zeros where d is not positive), both
+// divisions IEEE (`precise::divide`), as the host's `kv_q8::quant_rows`: a row the host quantizes
+// from a step's f32 rows holds the device's bits. A value reads back as code * d, exact in f32.
+// `kq8`: the element type of such a cache (its bytes); the accessors below take f32, half and q8
+// caches alike.
+struct kq8 { uchar b; };
+inline uint kv_qb(uint hd) { return (hd + hd / 16 + 7) / 8 * 8; }
+// Head row `hr` (position * nkv + KV head) of a cache of head rows of hd values.
+template <typename KT> inline device const KT* kv_hrow(device const KT* c, ulong hr, uint hd) { return c + hr * hd; }
+inline device const kq8* kv_hrow(device const kq8* c, ulong hr, uint hd) { return c + hr * kv_qb(hd); }
+// Values 4 d4 .. 4 d4 + 3 of a head row, widened.
+template <typename KT> inline float4 kv_ld4(device const KT* r, uint d4, uint hd) { return float4(((device const vec<KT, 4>*)r)[d4]); }
+inline float4 kv_ld4(device const kq8* r, uint d4, uint hd) {
+    device const uchar* b = (device const uchar*)r;
+    return float4(*(device const char4*)(b + 4 * d4)) * float(((device const half*)(b + hd))[d4 / 8]);
+}
+// N values of a head row from c0 (within a block of 32 for q8 rows), widened.
+template <int N, typename KT> inline void kv_ldn(device const KT* r, uint c0, uint hd, thread float* v) {
+    for (int d = 0; d < N; d++) v[d] = float(r[c0 + d]);
+}
+template <int N> inline void kv_ldn(device const kq8* r, uint c0, uint hd, thread float* v) {
+    device const uchar* b = (device const uchar*)r;
+    float s = float(((device const half*)(b + hd))[c0 / 32]);
+    device const char* q = (device const char*)(b + c0);
+    for (int d = 0; d < N; d++) v[d] = float(q[d]) * s;
+}
+// Value d of head row `hr` (position * nkv + KV head) of a cache: f32 and half rows as `kv_store`
+// stores them; q8 rows quantized per block of 32, the block's 32 dimensions across the lanes of
+// one SIMD-group (every lane calling, with the same `hr`: the block's largest magnitude by
+// `simd_max`). Returns the value as the cache holds it; stores it only when `put`.
+template <typename KT> inline float kv_put(device KT* c, ulong hr, uint hd, uint d, float v, bool put = true) {
+    KT st = kv_store<KT>(v);
+    if (put) c[hr * hd + d] = st;
+    return float(st);
+}
+inline float kv_put(device kq8* c, ulong hr, uint hd, uint d, float v, bool put = true) {
+    float a = simd_max(abs(v));
+    half dh = half(clamp(precise::divide(a, 127.f), -65504.f, 65504.f));
+    float df = float(dh);
+    float q = df > 0.f ? clamp(rint(precise::divide(v, df)), -127.f, 127.f) : 0.f;
+    if (put) {
+        device uchar* row = (device uchar*)c + hr * kv_qb(hd);
+        row[d] = as_type<uchar>(char(q));
+        if ((d & 31u) == 0) ((device half*)(row + hd))[d >> 5] = dh;
+        // (The padding past the scales zeros, as the host's rows: a pooled buffer's may not be.)
+        if (d == 0)
+            for (uint i = hd + hd / 16; i < kv_qb(hd); i++) row[i] = 0;
+    }
+    return q * df;
+}
 template <typename CS, typename KT = float>
 inline void qk_rope_body(device const float* qkv, device float* qo, device KT* kc, device KT* vc, device const float* qn,
                          device const float* kn, constant QP& p, uint pos, CS cs, uint h, uint i, uint sg, uint lane,
@@ -1727,6 +1780,29 @@ kernel void dec_qk_rope_t_h(device const float* qkv [[buffer(0)]], device float*
     qk_rope_body(qkv + (ulong)t * ts.x, qo + (ulong)t * ts.y, kc, vc, qn, kn, p, p.pos + t, cs + (ulong)t * ts.z, tg.x, i, sg, lane, buf, red,
                  nullptr, nullptr, nt.x);
 }
+// The same over q8 caches (`gpu_kv=q8`).
+kernel void dec_qk_rope_q(device const float* qkv [[buffer(0)]], device float* qo [[buffer(1)]], device kq8* kc [[buffer(2)]],
+                          device kq8* vc [[buffer(3)]], device const float* qn [[buffer(4)]], device const float* kn [[buffer(5)]],
+                          constant QP& p [[buffer(6)]], constant float* cs [[buffer(7)]],
+                          uint h [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint nt [[threads_per_threadgroup]]) {
+    threadgroup float buf[512];
+    threadgroup float red[16];
+    qk_rope_body(qkv, qo, kc, vc, qn, kn, p, p.pos, cs, h, i, sg, lane, buf, red, nullptr, nullptr, nt);
+}
+kernel void dec_qk_rope_t_q(device const float* qkv [[buffer(0)]], device float* qo [[buffer(1)]], device kq8* kc [[buffer(2)]],
+                            device kq8* vc [[buffer(3)]], device const float* qn [[buffer(4)]], device const float* kn [[buffer(5)]],
+                            constant QP& p [[buffer(6)]], device const float* cs [[buffer(7)]], constant uint4& ts [[buffer(8)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint2 nt [[threads_per_threadgroup]]) {
+    threadgroup float buf[512];
+    threadgroup float red[16];
+    uint t = tg.y;
+    qk_rope_body(qkv + (ulong)t * ts.x, qo + (ulong)t * ts.y, kc, vc, qn, kn, p, p.pos + t, cs + (ulong)t * ts.z, tg.x, i, sg, lane, buf, red,
+                 nullptr, nullptr, nt.x);
+}
 template <typename CS, typename KT>
 inline void qk_rope_body(device const float* qkv, device float* qo, device KT* kc, device KT* vc, device const float* qn,
                          device const float* kn, constant QP& p, uint pos, CS cs, uint h, uint i, uint sg, uint lane,
@@ -1764,8 +1840,8 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
                 else if (kind == 1) v *= kn[d];
             }
             if (kind == 2) {
-                vc[((ulong)pos * p.nkv + hh) * hd + d] = kv_store<KT>(v);
-                if (p._p1 != 0) vc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + d] = kv_store<KT>(v);
+                kv_put(vc, (ulong)pos * p.nkv + hh, hd, d, v);
+                if (p._p1 != 0) kv_put(vc, (ulong)kv_twin(pos, p._p1) * p.nkv + hh, hd, d, v);
                 if (p._p0 != 0) vh[((ulong)pos * p.nkv + hh) * hd + d] = half(clamp(v, -65504.f, 65504.f));
             } else {
                 buf[d] = v;
@@ -1791,8 +1867,8 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
             }
             if (kind == 0) qo[hh * hd + d] = v;
             else {
-                kc[((ulong)pos * p.nkv + hh) * hd + d] = kv_store<KT>(v);
-                if (p._p1 != 0) kc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + d] = kv_store<KT>(v);
+                kv_put(kc, (ulong)pos * p.nkv + hh, hd, d, v);
+                if (p._p1 != 0) kv_put(kc, (ulong)kv_twin(pos, p._p1) * p.nkv + hh, hd, d, v);
                 if (p._p0 != 0) kh[((ulong)pos * p.nkv + hh) * hd + d] = half(clamp(v, -65504.f, 65504.f));
             }
         }
@@ -1813,8 +1889,8 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
         else if (kind == 1) v *= kn[i];
     }
     if (kind == 2) {
-        vc[((ulong)pos * p.nkv + hh) * hd + i] = kv_store<KT>(v);
-                if (p._p1 != 0) vc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + i] = kv_store<KT>(v);
+        kv_put(vc, (ulong)pos * p.nkv + hh, hd, i, v);
+                if (p._p1 != 0) kv_put(vc, (ulong)kv_twin(pos, p._p1) * p.nkv + hh, hd, i, v);
         if (p._p0 != 0) vh[((ulong)pos * p.nkv + hh) * hd + i] = half(clamp(v, -65504.f, 65504.f));
         return;
     }
@@ -1836,8 +1912,8 @@ inline void qk_rope_body(device const float* qkv, device float* qo, device KT* k
     }
     if (kind == 0) qo[hh * hd + i] = v;
     else {
-        kc[((ulong)pos * p.nkv + hh) * hd + i] = kv_store<KT>(v);
-                if (p._p1 != 0) kc[((ulong)kv_twin(pos, p._p1) * p.nkv + hh) * hd + i] = kv_store<KT>(v);
+        kv_put(kc, (ulong)pos * p.nkv + hh, hd, i, v);
+                if (p._p1 != 0) kv_put(kc, (ulong)kv_twin(pos, p._p1) * p.nkv + hh, hd, i, v);
         if (p._p0 != 0) kh[((ulong)pos * p.nkv + hh) * hd + i] = half(clamp(v, -65504.f, 65504.f));
     }
 }
@@ -1886,7 +1962,6 @@ inline void attn_body(device const float* q, device const KT* kc, device const K
         l[g] = 0.f;
         for (int d = 0; d < D; d++) o[g][d] = 0.f;
     }
-    ulong rs = (ulong)p.nkv * HD; // floats per cache position
     // SIMD-group sg takes blocks of 32 keys (j0 + 32 (sg + 8 i)): lane t scores key t of the block
     // (its whole row, so the 32 rows load in parallel), the block's softmax update is a few SIMD
     // reductions, then the values are accumulated with each lane owning D dimensions.
@@ -1905,11 +1980,11 @@ inline void attn_body(device const float* q, device const KT* kc, device const K
             }
             for (int g = 0; g < G; g++) s[g] = (acc[g].x + acc[g].y) + (acc[g].z + acc[g].w);
         } else if (j < j1) {
-            device const vec<KT, 4>* kr = (device const vec<KT, 4>*)(kc + (ulong)(SEL ? idx[j] : j) * rs + (ulong)kvh * HD);
+            device const KT* kr = kv_hrow(kc, (ulong)(SEL ? idx[j] : j) * p.nkv + kvh, HD);
             float4 acc[G];
             for (int g = 0; g < G; g++) acc[g] = 0.f;
             for (uint d = 0; d < HD / 4; d++) {
-                float4 k4 = float4(kr[d]);
+                float4 k4 = kv_ld4(kr, d, HD);
                 for (int g = 0; g < G; g++) acc[g] = fma(k4, ((threadgroup const float4*)(qs + g * HD))[d], acc[g]);
             }
             for (int g = 0; g < G; g++) s[g] = (acc[g].x + acc[g].y) + (acc[g].z + acc[g].w);
@@ -1924,7 +1999,6 @@ inline void attn_body(device const float* q, device const KT* kc, device const K
             m[g] = mn;
         }
         uint nb = min(32u, j1 - base);
-        device const KT* vb = vc + (ulong)base * rs + (ulong)kvh * HD + lane * D;
         uint t0 = 0;
         if (!SEL) {
             // Whole groups of VB keys: their value rows are loaded together (one memory latency
@@ -1934,7 +2008,7 @@ inline void attn_body(device const float* q, device const KT* kc, device const K
             for (; t0 + VB <= nb; t0 += VB) {
                 float v8[VB][D];
                 for (int u = 0; u < VB; u++)
-                    for (int d = 0; d < D; d++) v8[u][d] = float(vb[(t0 + u) * rs + d]);
+                    kv_ldn<D>(kv_hrow(vc, (ulong)(base + t0 + u) * p.nkv + kvh, HD), lane * D, HD, v8[u]);
                 if (R && jn - base - t0 < uint(VB))
                     for (int u = 0; u < VB; u++)
                         if (base + t0 + u == jn)
@@ -1947,9 +2021,8 @@ inline void attn_body(device const float* q, device const KT* kc, device const K
             }
         }
         for (uint t = t0; t < nb; t++) {
-            device const KT* vr = SEL ? vc + (ulong)idx[base + t] * rs + (ulong)kvh * HD + lane * D : vb + t * rs;
             float v[D];
-            for (int d = 0; d < D; d++) v[d] = float(vr[d]);
+            kv_ldn<D>(kv_hrow(vc, (ulong)(SEL ? idx[base + t] : base + t) * p.nkv + kvh, HD), lane * D, HD, v);
             if (R && base + t == jn)
                 for (int d = 0; d < D; d++) v[d] = vn[lane * D + d];
             for (int g = 0; g < G; g++) {
@@ -2006,6 +2079,17 @@ kernel void dec_attn_h_##D##_##G(device const float* q [[buffer(0)]], device con
     attn_body<D, G, false, constant AP&, half>(q, kc, vc, out, gate, part, p, tg.x, tg.y, tid, sg, lane, sm, so, qs); }
 ATTN_H(2, 1) ATTN_H(2, 2) ATTN_H(2, 4) ATTN_H(2, 8) ATTN_H(4, 1) ATTN_H(4, 2) ATTN_H(4, 4) ATTN_H(8, 1) ATTN_H(8, 2) ATTN_H(8, 4)
 ATTN_H(16, 1) ATTN_H(16, 2) ATTN_H(16, 4)
+// Over q8 caches (`gpu_kv=q8`; the half caches' query heads per threadgroup).
+#define ATTN_Q(D, G) \
+kernel void dec_attn_q_##D##_##G(device const float* q [[buffer(0)]], device const kq8* kc [[buffer(1)]], device const kq8* vc [[buffer(2)]], \
+                         device float* out [[buffer(3)]], device const float* gate [[buffer(4)]], constant AP& p [[buffer(5)]], \
+                         device float* part [[buffer(6)]], \
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float sm[16]; threadgroup float so[8 * D * 32]; threadgroup float qs[G * D * 32]; \
+    attn_body<D, G, false, constant AP&, kq8>(q, kc, vc, out, gate, part, p, tg.x, tg.y, tid, sg, lane, sm, so, qs); }
+ATTN_Q(2, 1) ATTN_Q(2, 2) ATTN_Q(2, 4) ATTN_Q(2, 8) ATTN_Q(4, 1) ATTN_Q(4, 2) ATTN_Q(4, 4) ATTN_Q(8, 1) ATTN_Q(8, 2) ATTN_Q(8, 4)
+ATTN_Q(16, 1) ATTN_Q(16, 2) ATTN_Q(16, 4)
 // ---- One-token attention with the token's RoPE fused (`dec_attnr_*`: dec_qk_rope's op folded in,
 // a dispatch and a barrier fewer per layer). Every threadgroup prepares its G query heads and,
 // when the layer writes keys and values (`rp.nkv` > 0), its key head's new key and value row,
@@ -2062,10 +2146,9 @@ inline void attnr_prep(device const float* qkv, device float* qo, device KT* kc,
         uint kind = r < G ? 0 : (r == G ? 1 : 2);
         float o = v[k];
         if (kind == 2) {
-            KT st = kv_store<KT>(o);
-            vnew[i] = float(st);
-            if (writer) vc[((ulong)rp.pos * rp.nkv + kvh) * HD + i] = st;
-            if (writer && rp._p1 != 0) vc[((ulong)kv_twin(rp.pos, rp._p1) * rp.nkv + kvh) * HD + i] = st;
+            // (`kv_put`: as the cache holds it; q8 rows by the SIMD-group's block, uniform here.)
+            vnew[i] = kv_put(vc, (ulong)rp.pos * rp.nkv + kvh, HD, i, o, writer);
+            if (rp._p1 != 0) kv_put(vc, (ulong)kv_twin(rp.pos, rp._p1) * rp.nkv + kvh, HD, i, o, writer);
             continue;
         }
         threadgroup const float* b = buf + r * HD;
@@ -2086,10 +2169,8 @@ inline void attnr_prep(device const float* qkv, device float* qo, device KT* kc,
             qs[r * HD + i] = o * p.scale;
             if (split == 0) qo[(h0 + r) * HD + i] = o;
         } else {
-            KT st = kv_store<KT>(o);
-            knew[i] = float(st);
-            if (writer) kc[((ulong)rp.pos * rp.nkv + kvh) * HD + i] = st;
-            if (writer && rp._p1 != 0) kc[((ulong)kv_twin(rp.pos, rp._p1) * rp.nkv + kvh) * HD + i] = st;
+            knew[i] = kv_put(kc, (ulong)rp.pos * rp.nkv + kvh, HD, i, o, writer);
+            if (rp._p1 != 0) kv_put(kc, (ulong)kv_twin(rp.pos, rp._p1) * rp.nkv + kvh, HD, i, o, writer);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2113,6 +2194,10 @@ ATTNR(dec_attnr_h_2_1, 2, 1, half) ATTNR(dec_attnr_h_2_2, 2, 2, half) ATTNR(dec_
 ATTNR(dec_attnr_h_4_1, 4, 1, half) ATTNR(dec_attnr_h_4_2, 4, 2, half) ATTNR(dec_attnr_h_4_4, 4, 4, half)
 ATTNR(dec_attnr_h_8_1, 8, 1, half) ATTNR(dec_attnr_h_8_2, 8, 2, half) ATTNR(dec_attnr_h_8_4, 8, 4, half)
 ATTNR(dec_attnr_h_16_1, 16, 1, half) ATTNR(dec_attnr_h_16_2, 16, 2, half) ATTNR(dec_attnr_h_16_4, 16, 4, half)
+ATTNR(dec_attnr_q_2_1, 2, 1, kq8) ATTNR(dec_attnr_q_2_2, 2, 2, kq8) ATTNR(dec_attnr_q_2_4, 2, 4, kq8) ATTNR(dec_attnr_q_2_8, 2, 8, kq8)
+ATTNR(dec_attnr_q_4_1, 4, 1, kq8) ATTNR(dec_attnr_q_4_2, 4, 2, kq8) ATTNR(dec_attnr_q_4_4, 4, 4, kq8)
+ATTNR(dec_attnr_q_8_1, 8, 1, kq8) ATTNR(dec_attnr_q_8_2, 8, 2, kq8) ATTNR(dec_attnr_q_8_4, 8, 4, kq8)
+ATTNR(dec_attnr_q_16_1, 16, 1, kq8) ATTNR(dec_attnr_q_16_2, 16, 2, kq8) ATTNR(dec_attnr_q_16_4, 16, 4, kq8)
 kernel void dec_attn_combine(device const float* part [[buffer(0)]], device float* out [[buffer(1)]], device const float* gate [[buffer(2)]],
                              constant AP& p [[buffer(3)]], constant uint& hd [[buffer(4)]],
                              uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -2158,15 +2243,17 @@ template <int D> struct AvRows {
     static constexpr constant int KB = D <= 4 ? 4 : D == 8 ? 2 : 1;
     float4 k[KB][D / 4], v[KB][D / 4];
 };
+// (Lane `lane`'s D dimensions of KV head kvh's rows: f32, half or q8 rows, `kv_ld4`.)
 template <int D, typename KT>
-inline void attv_load(thread AvRows<D>& r, device const KT* kb, device const KT* vb, ulong rs, uint base, uint j1) {
+inline void attv_load(thread AvRows<D>& r, device const KT* kc, device const KT* vc, uint nkv, uint kvh, uint lane, uint base, uint j1) {
+    constexpr uint HD = D * 32;
     for (int u = 0; u < AvRows<D>::KB; u++) {
         uint j = min(base + OX_SG * u, j1 - 1);
-        device const vec<KT, 4>* kr = (device const vec<KT, 4>*)(kb + (ulong)j * rs);
-        device const vec<KT, 4>* vr = (device const vec<KT, 4>*)(vb + (ulong)j * rs);
+        device const KT* kr = kv_hrow(kc, (ulong)j * nkv + kvh, HD);
+        device const KT* vr = kv_hrow(vc, (ulong)j * nkv + kvh, HD);
         for (int d = 0; d < D / 4; d++) {
-            r.k[u][d] = float4(kr[d]);
-            r.v[u][d] = float4(vr[d]);
+            r.k[u][d] = kv_ld4(kr, lane * (D / 4) + d, HD);
+            r.v[u][d] = kv_ld4(vr, lane * (D / 4) + d, HD);
         }
     }
 }
@@ -2177,9 +2264,8 @@ inline void attv_first(thread AvRows<D>& r, device const KT* kc, device const KT
                        uint sg, uint lane) {
     constexpr uint HD = D * 32;
     uint kvh = hg * G / (p.nh / p.nkv);
-    ulong rs = (ulong)p.nkv * HD;
     uint j0 = p.lo + split * p.chunk, j1 = min(p.len, j0 + p.chunk);
-    attv_load<D, KT>(r, kc + (ulong)kvh * HD + lane * D, vc + (ulong)kvh * HD + lane * D, rs, j0 + sg, j1);
+    attv_load<D, KT>(r, kc, vc, p.nkv, kvh, lane, j0 + sg, j1);
 }
 template <int D, int G, typename KT, bool R>
 inline void attv_body(thread AvRows<D>& rw, device const float* q, device const KT* kc, device const KT* vc, device float* out,
@@ -2204,9 +2290,6 @@ inline void attv_body(thread AvRows<D>& rw, device const float* q, device const 
             o[g][d] = 0.f;
         }
     }
-    ulong rs = (ulong)p.nkv * HD;
-    device const KT* kb = kc + (ulong)kvh * HD + lane * D;
-    device const KT* vb = vc + (ulong)kvh * HD + lane * D;
     uint j0 = p.lo + split * p.chunk, j1 = min(p.len, j0 + p.chunk);
     for (uint base = j0 + sg; base < j1; base += OX_SG * KB) {
         // (The token's own row as the threadgroup made it; also where `attv_load` clamped a key
@@ -2240,7 +2323,7 @@ inline void attv_body(thread AvRows<D>& rw, device const float* q, device const 
             l[g] = ls;
             m[g] = mx;
         }
-        if (base + OX_SG * KB < j1) attv_load<D, KT>(rw, kb, vb, rs, base + OX_SG * KB, j1);
+        if (base + OX_SG * KB < j1) attv_load<D, KT>(rw, kc, vc, p.nkv, kvh, lane, base + OX_SG * KB, j1);
     }
     // The SIMD-groups combined, one head at a time: the output, or the chunk's partial result.
     for (int g = 0; g < G; g++) {
@@ -2324,6 +2407,13 @@ kernel void NAME(device const float* qkv [[buffer(0)]], device KT* kc [[buffer(1
 // (Heads of 128 and more: a lane's dimensions are whole float4s.)
 ATTV_ALL(4, 1) ATTV_ALL(4, 2) ATTV_ALL(4, 4)
 ATTV_ALL(8, 1) ATTV_ALL(8, 2) ATTV_ALL(8, 4) ATTV_ALL(16, 1) ATTV_ALL(16, 2)
+// (Over q8 caches, `gpu_kv=q8`.)
+ATTV(dec_attv_q_4_1, 4, 1, kq8) ATTV(dec_attv_q_4_2, 4, 2, kq8) ATTV(dec_attv_q_4_4, 4, 4, kq8)
+ATTV(dec_attv_q_8_1, 8, 1, kq8) ATTV(dec_attv_q_8_2, 8, 2, kq8) ATTV(dec_attv_q_8_4, 8, 4, kq8)
+ATTV(dec_attv_q_16_1, 16, 1, kq8) ATTV(dec_attv_q_16_2, 16, 2, kq8)
+ATTVR(dec_attvr_q_4_1, 4, 1, kq8) ATTVR(dec_attvr_q_4_2, 4, 2, kq8) ATTVR(dec_attvr_q_4_4, 4, 4, kq8)
+ATTVR(dec_attvr_q_8_1, 8, 1, kq8) ATTVR(dec_attvr_q_8_2, 8, 2, kq8) ATTVR(dec_attvr_q_8_4, 8, 4, kq8)
+ATTVR(dec_attvr_q_16_1, 16, 1, kq8) ATTVR(dec_attvr_q_16_2, 16, 2, kq8)
 
 // ---- Gated DeltaNet ------------------------------------------------------------------------------
 // Causal depthwise conv (kernel kc) with SiLU, one thread per channel; the state [kc-1][dim] holds
