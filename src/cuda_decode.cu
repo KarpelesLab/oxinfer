@@ -3374,6 +3374,11 @@ __device__ __forceinline__ void fa_cpa16(void* dst, const void* src, unsigned in
     unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(n));
 }
+// 4 bytes (n of them read, the rest zeros), through the L1.
+__device__ __forceinline__ void fa_cpa4(void* dst, const void* src, unsigned int n) {
+    unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(a), "l"(src), "r"(n));
+}
 // 8 bytes (n of them read, the rest zeros), through the L1.
 __device__ __forceinline__ void fa_cpa8(void* dst, const void* src, unsigned int n) {
     unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
@@ -3381,20 +3386,32 @@ __device__ __forceinline__ void fa_cpa8(void* dst, const void* src, unsigned int
 }
 // CT unsigned short (`dfattn2h_D`, caches of half rows, `gpu_kv=f16`): the tiles arrive as they
 // are into two f16 buffers taken in turn (no staging nor rounding; within DFA2_SHM(D)).
+// Two q8 codes of word w (bytes picked by `sel`, 0x4140 the low two, 0x4342 the high two) times
+// the scale d (half bits, twice), as the f16 pair `fa_pack` makes of the f32 products: a code
+// is exact in f16 (1024 + (code + 128) less 1152, both exact) and the f16 product is the exact
+// product rounded once, as the f32 one (exact) rounded to f16.
+__device__ __forceinline__ unsigned int q8_h2(unsigned int w, unsigned int sel, unsigned int d) {
+    unsigned int h = __byte_perm(w ^ 0x80808080u, 0x64646464u, sel), r;
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(h), "r"(0x64806480u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(h), "r"(d));
+    return r;
+}
 template <int D, typename CT = float>
 __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const CT* vc, float* out, const float* gate,
                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os,
                                              unsigned int gs, unsigned int hb) {
     constexpr unsigned int LD = D + 8;
     constexpr bool H = sizeof(CT) == 2, Q = sizeof(CT) == 1;
-    constexpr unsigned int QB = kv_qb(D);
     extern __shared__ __align__(16) unsigned char fa2_smem[];
     float* Kf = (float*)fa2_smem;
     float* Vf = Kf + FA_K * D;
-    // (q8 rows' staging: FA_K head rows of keys, then of values, in the f32 buffers' room.)
-    unsigned char* kq = fa2_smem;
-    unsigned char* vq = kq + FA_K * QB;
-    unsigned short* Ks = H ? (unsigned short*)fa2_smem : (unsigned short*)(Vf + FA_K * D);
+    // (q8 rows: two f16 buffer pairs taken in turn, `qb(0)` and `qb(1)` (keys, then values),
+    // then the next tile's codes (keys', then values') and, per thread, the scales of its 8
+    // values a pass (keys' and values' pairs, 4 bytes each).)
+    auto qb = [&](unsigned int i) { return (unsigned short*)fa2_smem + i * 2 * FA_K * LD; };
+    unsigned char* cq = (unsigned char*)qb(2);
+    unsigned int* scq = (unsigned int*)(cq + 2 * FA_K * D);
+    unsigned short* Ks = H || Q ? (unsigned short*)fa2_smem : (unsigned short*)(Vf + FA_K * D);
     unsigned short* Vs = Ks + FA_K * LD;
     unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
     unsigned int tq = 128 / hb, wph = 8 / hb; // queries per block, warps per head
@@ -3444,14 +3461,19 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
             return;
         }
         if constexpr (Q) {
-            // (q8 rows: their bytes as they are into the staging buffers, 8 a copy, rows past
-            // plast as zeros; `convert` widens them and rounds to f16 as f32 rows.)
-            for (unsigned int i = tid; i < FA_K * (QB / 8); i += 256) {
-                unsigned int r = i / (QB / 8), c = 8 * (i % (QB / 8));
+            // (q8 rows: 8 codes a copy and the pair of scales holding theirs, each by the thread
+            // that is to widen them (`convert`): no barrier between its copies and its reads;
+            // rows past plast as zeros.)
+            for (unsigned int i = tid; i < FA_K * D / 8; i += 256) {
+                unsigned int r = i / (D / 8), c = 8 * (i % (D / 8));
                 bool in = k0 + r <= plast;
                 size_t row = in ? kv_row(k0 + r, p.ring) : 0;
-                fa_cpa8(kq + r * QB + c, (const unsigned char*)kv_head(kc, row, p.nkv, kvh, D) + c, in ? 8u : 0u);
-                fa_cpa8(vq + r * QB + c, (const unsigned char*)kv_head(vc, row, p.nkv, kvh, D) + c, in ? 8u : 0u);
+                const unsigned char* kr = (const unsigned char*)kv_head(kc, row, p.nkv, kvh, D);
+                const unsigned char* vr = (const unsigned char*)kv_head(vc, row, p.nkv, kvh, D);
+                fa_cpa8(cq + r * D + c, kr + c, in ? 8u : 0u);
+                fa_cpa8(cq + (FA_K + r) * D + c, vr + c, in ? 8u : 0u);
+                fa_cpa4(scq + 2 * i - tid, kr + D + 4 * (c >> 6), in ? 4u : 0u);
+                fa_cpa4(scq + 2 * i - tid + 256, vr + D + 4 * (c >> 6), in ? 4u : 0u);
             }
             asm volatile("cp.async.commit_group;");
             return;
@@ -3465,6 +3487,7 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
         }
         asm volatile("cp.async.commit_group;");
     };
+    unsigned int qdst = 0;
     auto convert = [&]() {
         if constexpr (H) {
             // (The other buffer pair, now in, is the one the MMAs read.)
@@ -3473,14 +3496,21 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
             return;
         }
         if constexpr (Q) {
-            // (8 values a thread: a load of their codes and one of their scale.)
+            // (The thread's staged values widened into buffer pair `qdst`: 8 a pass, code times
+            // scale rounded to f16 as f32 rows are.)
+            unsigned short* kd = qb(qdst);
+            unsigned short* vd = kd + FA_K * LD;
             for (unsigned int i = tid; i < FA_K * D / 8; i += 256) {
                 unsigned int r = i / (D / 8), c = 8 * (i % (D / 8));
-                float a[8], b[8];
-                kv_ldr<8>(kq + r * QB, c, D, a);
-                kv_ldr<8>(vq + r * QB, c, D, b);
-                *(uint4*)&Ks[r * LD + c] = make_uint4(fa_pack(a[0], a[1]), fa_pack(a[2], a[3]), fa_pack(a[4], a[5]), fa_pack(a[6], a[7]));
-                *(uint4*)&Vs[r * LD + c] = make_uint4(fa_pack(b[0], b[1]), fa_pack(b[2], b[3]), fa_pack(b[4], b[5]), fa_pack(b[6], b[7]));
+                uint2 ku = *(const uint2*)(cq + r * D + c), vu = *(const uint2*)(cq + (FA_K + r) * D + c);
+                unsigned int sh = (c & 32u) >> 1;
+                unsigned int dk = (scq[2 * i - tid] >> sh) & 0xffffu, dv = (scq[2 * i - tid + 256] >> sh) & 0xffffu;
+                dk |= dk << 16;
+                dv |= dv << 16;
+                *(uint4*)&kd[r * LD + c] = make_uint4(q8_h2(ku.x, 0x4140u, dk), q8_h2(ku.x, 0x4342u, dk), q8_h2(ku.y, 0x4140u, dk),
+                                                      q8_h2(ku.y, 0x4342u, dk));
+                *(uint4*)&vd[r * LD + c] = make_uint4(q8_h2(vu.x, 0x4140u, dv), q8_h2(vu.x, 0x4342u, dv), q8_h2(vu.y, 0x4140u, dv),
+                                                      q8_h2(vu.y, 0x4342u, dv));
             }
             return;
         }
@@ -3498,11 +3528,20 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
     for (int i = 0; i < D / 8; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     fetch(klo);
     asm volatile("cp.async.wait_group 0;");
-    __syncthreads();
+    if constexpr (!Q) __syncthreads();
     convert();
-    __syncthreads();
+    if constexpr (!Q) __syncthreads();
     if (klo + FA_K <= plast) fetch(klo + FA_K);
     for (unsigned int k0 = klo; k0 <= plast; k0 += FA_K) {
+        if constexpr (Q) {
+            // Tile i is in pair i & 1 once every thread is past this barrier, which also sees
+            // every warp done with tile i - 1's MMAs (the other pair). After its own MMAs of tile
+            // i, a thread widens its part of tile i + 1 into the other pair and copies its part of
+            // tile i + 2: a barrier a tile, as half rows, and warps widening beside others' MMAs.
+            __syncthreads();
+            Ks = qb(((k0 - klo) / FA_K) & 1);
+            Vs = Ks + FA_K * LD;
+        }
         if (k0 <= wlast && k0 + FA_K > wlo) {
             float s[FA_K / 8][4];
 #pragma unroll
@@ -3576,7 +3615,13 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
                     fa_mma(o[2 * dp + 1], pa[kk], b4 + 2);
                 }
         }
-        if (k0 + FA_K <= plast) {
+        if (Q && k0 + FA_K <= plast) {
+            asm volatile("cp.async.wait_group 0;");
+            qdst = (((k0 - klo) / FA_K) + 1) & 1;
+            convert();
+            if (k0 + 2 * FA_K <= plast) fetch(k0 + 2 * FA_K);
+        }
+        if (!Q && k0 + FA_K <= plast) {
             asm volatile("cp.async.wait_group 0;");
             __syncthreads(); // the staged tile is in, and every warp is done with the f16 one
             convert();
