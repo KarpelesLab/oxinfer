@@ -13,7 +13,18 @@
 //! their selector scores and the greedy chain.
 //!
 //! With `-` for `REF.safetensors` the model is only loaded (with `--mmap`: a release's layout
-//! from sparse files holding its headers, `tools/ergo_headers.py`).
+//! from sparse files holding its headers, `tools/ergo_headers.py`); `--steps N` then runs a
+//! 16-token prompt and N greedy steps from it, to see what the passes keep in memory (the peak
+//! resident set, and the routed experts repacked when routed to: RadixArk's MXFP4 and NVFP4
+//! releases).
+//!
+//! `--stream GB` streams the weights (mapped, a page-cache budget of GB) as `oxinfer --stream
+//! --cache-budget-gb GB` does.
+//!
+//! `--ppl TEXT_FILE N_CTX N_CHUNKS` with `-` for REF: the perplexity of the model on the text
+//! (tokenized by the checkpoint's `tokenizer.json`, no special token), teacher-forced: cut into
+//! chunks of N_CTX tokens, each run in one pass from an empty context, the second half of each
+//! scored. Each line: the chunk, the perplexity so far, the chunk's own, its seconds.
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
 //! token-by-token decode, the largest logit difference, the mean KL divergence and the agreement
@@ -75,16 +86,96 @@ fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
     );
 }
 
+fn argmax(v: &[f32]) -> u32 {
+    v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |x| x.0 as u32)
+}
+
+/// The process's peak and current resident set (Linux), and the lazily repacked experts.
+fn memory(m: &Glm5Model) -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next()?.parse::<f64>().ok())
+            .map_or(f64::NAN, |v| v / 1e6)
+    };
+    let lazy = m.lazy_stats().map_or("experts read as stored".to_string(), |s| {
+        format!(
+            "experts repacked when routed to: {:.2} GB now, {:.2} GB at most, of {:.1} GB (capacity {}), {} repacked, {} given back",
+            s.used as f64 / 1e9,
+            s.peak as f64 / 1e9,
+            s.total as f64 / 1e9,
+            if s.cap == u64::MAX {
+                "none".to_string()
+            } else {
+                format!("{:.2} GB", s.cap as f64 / 1e9)
+            },
+            s.repacked,
+            s.dropped
+        )
+    });
+    format!("resident {:.2} GB (peak {:.2} GB); {lazy}", kb("VmRSS:"), kb("VmHWM:"))
+}
+
+/// Teacher-forced perplexity on `text` (see the module docs).
+fn perplexity(m: &Glm5Model, dir: &Path, text: &str, n_ctx: usize, n_chunks: usize) -> Result<()> {
+    let tok = oxinfer::tokenizer::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+    let enc = tok
+        .encode(std::fs::read_to_string(text)?.as_str(), false)
+        .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+    let ids = enc.get_ids();
+    let n_chunks = n_chunks.min(ids.len() / n_ctx);
+    println!("perplexity: {} tokens, {n_chunks} chunks of {n_ctx}", ids.len());
+    let (h, vocab) = (m.cfg.hidden_size, m.cfg.vocab_size);
+    let first = n_ctx / 2;
+    let (mut nll, mut count) = (0f64, 0usize);
+    for ci in 0..n_chunks {
+        let t0 = std::time::Instant::now();
+        let chunk = &ids[ci * n_ctx..(ci + 1) * n_ctx];
+        let mut sess = m.new_session();
+        let hs = m.forward_hidden(&mut sess, chunk);
+        let (mut cn, mut cc) = (0f64, 0usize);
+        let all = m.logits(&hs[first * h..(n_ctx - 1) * h], n_ctx - 1 - first);
+        for p in first..n_ctx - 1 {
+            let lg = &all[(p - first) * vocab..(p - first + 1) * vocab];
+            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = mx + lg.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln();
+            cn += lse - lg[chunk[p + 1] as usize] as f64;
+            cc += 1;
+        }
+        nll += cn;
+        count += cc;
+        println!(
+            "[{}] {:.4} (chunk {:.4}) {:.1}s",
+            ci + 1,
+            (nll / count as f64).exp(),
+            (cn / cc as f64).exp(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: glm5_check MODEL REF.safetensors [--chunk N] [--layers] [--dump FILE] [--cpu] [--mmap]";
+    let usage = "usage: glm5_check MODEL REF.safetensors|- [--chunk N] [--layers] [--dump FILE] [--cpu] [--mmap] [--stream GB] [--steps N] [--ppl TEXT N_CTX N_CHUNKS]";
     let model = args.next().context(usage)?;
     let refp = args.next().context(usage)?;
     let (mut chunk, mut cpu, mut mmap, mut layers) = (None, false, false, false);
     let mut dump: Option<String> = None;
     let mut draft: Option<(String, String)> = None;
+    let (mut stream, mut steps, mut ppl) = (None::<f64>, None::<usize>, None::<(String, usize, usize)>);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--stream" => stream = Some(args.next().context("--stream GB")?.parse()?),
+            "--steps" => steps = Some(args.next().context("--steps N")?.parse()?),
+            "--ppl" => {
+                let f = args.next().context("--ppl TEXT N_CTX N_CHUNKS")?;
+                let n = args.next().context("--ppl TEXT N_CTX N_CHUNKS")?.parse()?;
+                let c = args.next().context("--ppl TEXT N_CTX N_CHUNKS")?.parse()?;
+                ppl = Some((f, n, c));
+            }
             "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
             "--cpu" => cpu = true,
             "--mmap" => mmap = true,
@@ -102,21 +193,55 @@ fn main() -> Result<()> {
     oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
     let dir = oxinfer::engine::resolve_model(&model, None)?;
     let cfg = oxinfer::glm5::Glm5Config::load(&dir)?;
-    let files = ModelFiles::open(&dir, !mmap)?;
+    let files = ModelFiles::open(&dir, !mmap && stream.is_none())?;
     let t0 = std::time::Instant::now();
     let mut m = Glm5Model::load(cfg, &files, oxinfer::model::Quant::Bf16)?;
     if Glm5Model::has_mtp_weights(&files, &m.cfg) {
         m.load_mtp(&files)?;
     }
+    let streamer = match stream {
+        Some(gb) => {
+            let mut so = oxinfer::glm5::default_stream();
+            so.cache_budget = Some((gb * 1e9) as u64);
+            Some(oxinfer::stream::attach_glm5(&mut m, &files, so)?)
+        }
+        None => None,
+    };
     // `-` for REF: the load alone (a release's layout, from its headers: `tools/ergo_headers.py`).
     if refp == "-" {
         println!(
-            "loaded in {:.1}s: {} layers ({} run per token), {:.2} GB of weights read per decoded token",
+            "loaded in {:.1}s: {} layers ({} run per token), {:.2} GB of weights read per decoded token; {}",
             t0.elapsed().as_secs_f64(),
             m.cfg.num_hidden_layers,
             m.cfg.slots(),
-            m.streamed_bytes() as f64 / 1e9
+            m.streamed_bytes() as f64 / 1e9,
+            memory(&m)
         );
+        if let Some(n) = steps {
+            let mut sess = m.new_session();
+            let ids: Vec<u32> = (0..16).map(|i| 1000 + 37 * i).collect();
+            let t0 = std::time::Instant::now();
+            let mut next = argmax(&m.forward(&mut sess, &ids));
+            println!("prompt of {}: {:.1}s; {}", ids.len(), t0.elapsed().as_secs_f64(), memory(&m));
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                next = argmax(&m.forward(&mut sess, &[next]));
+            }
+            println!(
+                "{n} steps: {:.2}s a token; {}",
+                t0.elapsed().as_secs_f64() / n.max(1) as f64,
+                memory(&m)
+            );
+        }
+        if let Some((text, n_ctx, n_chunks)) = &ppl {
+            perplexity(&m, &dir, text, *n_ctx, *n_chunks)?;
+        }
+        if let Some(s) = &streamer {
+            println!("stream: {:?}", s.stats());
+        }
+        m.set_stream(None);
+        drop(m);
+        drop(streamer);
         return Ok(());
     }
     let st = SafeTensors::open(Path::new(&refp), true)?;
