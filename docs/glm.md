@@ -215,3 +215,105 @@ value with the safetensors release (`A_log`, `dt_bias`, a convolution, the hyper
 weights, the indexer's pool bias and norm, the router bias, one head of `kv_b_proj`): identical
 in the layouts above. GLM-5.3 itself (`glm-dsa`) was not run with real weights: its smallest
 quantization is 180 GB.
+
+## GLM-5.4
+
+zai-org/GLM-5.4 (`glm_loop`, `GlmLoopForConditionalGeneration`; 754B parameters) is GLM-5.3's
+decoder run as a loop transformer, with a vision tower and an MTP layer. `glm5.rs` runs it
+(`glm_loop.rs`, `glm5_mtp.rs`, `glm_loop_vision.rs`), as transformers' implementation of the
+model (the `glm_loop` branch of transformers pull request 52355) and vLLM's (`GlmLoopMTP`) run
+it:
+
+- The 78 layers are a prelude of 26, a looped region of 28 run twice and a coda of 24: 106
+  layers run per token ("slots"). Every slot has a latent cache of its own.
+- Entering cycle `c` the residual stream `x` gives `beta = sigmoid(w_c . rmsnorm(x) + b_c)` per
+  token (a norm without weight and with PyTorch's default epsilon for the checkpoint's dtype,
+  2^-7 for bf16; the gates are `loop_region_gate_1_{c}` in the releases); leaving it, `x <- x +
+  beta (y - x)`.
+- The second cycle runs no indexer: each layer attends with the first cycle's top-k choice of
+  the same layer over the first cycle's cache of that layer, plus its own keys of the last 128
+  positions (the query's included), in one softmax (a position in both is counted twice, as in
+  the reference). The coda goes on from the choice the first cycle's last layer left.
+- Otherwise GLM-5.3's layers, with three differences: the RMS norms of the query LoRA and of
+  the latent use the config's epsilon (1e-5), the indexer rotates its queries and keys with a
+  Hadamard transform before the dot products (orthonormal: the scores do not change, only
+  their rounding; not done here), and the rotary positions are MRoPE (sections 8, 12, 12 of
+  the 32 pairs, the axes taken in turn: time, height, width, ...), which for text are plain
+  positions.
+- Images (`model.visual.*`, 24 blocks of 1024): GLM-OCR's tower (RMS norms, q / k norms per
+  head, 2-D rotary positions, biased SwiGLU, a 2 x 2 `Conv2d` downsample) and a merger to
+  6144. The image processor (`Glm5NextImageProcessor`) scales the picture without stretching
+  it into a canvas of whole 28-pixel cells for 16 to 8000 tokens, the rest black; each 2 x 2
+  block of patches is a token, written `<|begin_of_image|>`, `<|image|>` per token,
+  `<|end_of_image|>`, and placed with MRoPE (the text after an image goes on from `max(rows,
+  columns)` positions later). The loop's window counts sequence positions.
+- The MTP layer (`layers.78`, with an indexer of its own), with `mtp=1`: vLLM's DeepSeek-V3.2
+  predictor (`eh_proj([enorm(embed(next token)), hnorm(final-normed hidden state)])`, the
+  embedding zeroed at position 0, a decoder layer, `shared_head.norm`, the model's LM head),
+  drafting 3 tokens a round; draft steps after the first reuse the first one's top-k
+  (`index_share_for_mtp_iteration`). The same code takes GLM-5.3's MTP layer, which was not
+  checked.
+
+The chat template is GLM-5.3's with images (`<|begin_of_image|><|image|><|end_of_image|>` for
+an image item) and the same tool calls: the template diff (`tools/chat_template_diff.py`)
+renders GLM-5.4's conversations, images included, as it renders GLM-5.3's. Videos are not
+taken (the release's processor writes each pair of frames as an image with its timestamp;
+not done), and llama.cpp has no `glm_loop` architecture, so there is no GGUF.
+
+### Checkpoints
+
+| repository | experts | other matrices | size | here |
+|---|---|---|---|---|
+| zai-org/GLM-5.4 | MXFP8 (E4M3, an E8M0 scale per 32) | MXFP8, `kv_b_proj` read back as bf16 | 780 GB | loads from its headers: 56.9 GB read per decoded token, 6.3 GB resident at load |
+| zai-org/GLM-5.4-BF16 | bf16 | bf16 | 1508 GB | loads from its headers: 108.8 GB a token, 3.1 GB at load |
+| RadixArk/GLM-5.4-INT8 | int8 rows, an F32 scale per row (compressed-tensors) | the same | 758 GB | loads from its headers: 56.9 GB a token, 7.4 GB at load; activations stay float (the release's W8A8 quantizes them per token) |
+| RadixArk/GLM-5.4-MXFP4-FP8 | MXFP4 codes in a U8 `.weight` | FP8 with a scale per row | 412 GB | every expert matrix has the dtype and shape the loader reads (headers); not loaded: its experts are repacked in memory |
+| RadixArk/GLM-5.4-NVFP4 | NVFP4 (ModelOpt) | bf16 | 466 GB | the same as MXFP4-FP8 |
+
+Inferact/GLM-5.4-DFlash2 (a DFlash-2 draft trained for GLM-5.4) is not used: GLM-5.4 takes no
+draft model here (its MTP layer, `mtp=1`).
+
+A model split across two machines (`split=HOST:PORT`) cuts outside the looped region (a cut
+inside it is refused; the planner does not know the region, so give the cut), and takes no
+images and no MTP layer.
+
+### Agreement
+
+transformers (the pull request's branch, 5.28.0.dev0) in float32 on CPU, eager attention, on
+tiny random checkpoints (`tools/glm_loop_tiny.py`, compared by `examples/glm5_check.rs`): 7
+layers of 64 (a prelude of 2, 3 looped layers, a coda of 2), "full" and "shared" indexers in
+every region, a dense layer and MoE layers, damp gates of random weights, a window of 8 and an
+`index_topk` of 24 (so most queries are sparse), bf16-representable weights.
+
+| check | max logit diff / mean KL | top-1 |
+|---|---|---|
+| 150 tokens, 2 cycles, one pass | 4.3e-6 / 2.0e-13 | 150/150 |
+| the same in passes of 1, 7, 64 | 5.2e-6, 5.2e-6, 4.3e-6 | 150/150 |
+| 16 greedy decode steps | 4.9e-6 | 16/16, the reference's tokens |
+| 3 cycles, a window of 16, `index_topk` 12 | 3.9e-6 to 5.0e-6 (passes of 150, 1, 7); decode 2.9e-6 to 3.0e-6 | 150/150, 16/16 |
+| 600 tokens, a window of 128, `index_topk` 64 | 8.2e-6 to 9.6e-6 (passes of 600, 1, 64); decode 4.0e-6 to 5.5e-6 | 600/600, 16/16 |
+| the MTP layer at each of 150 positions (the predictor run from transformers' modules) | 3.7e-6 / 1.2e-13 (whole), 3.9e-6 (by 7) | 150/150 |
+| an image (77 x 100 scaled up to a 112 x 140 canvas, 20 tokens) in a 62-token prompt | pixels identical; features 1.9e-6 (rms 0.27); logits 1.9e-5 / 9.6e-13 (whole and by 7) | 62/62 |
+| a 517 x 300 image scaled down to 40 tokens, 82-token prompt | pixels identical; features 1.7e-6; logits 1.2e-5 / 5.9e-13 | 82/82 |
+
+With 8 indexer heads instead of 16, the 600-token check diverged (0.77 at worst, 597/600): some
+queries had fewer than 64 keys of positive score and several of score exactly 0 (all heads
+negative), which `torch.topk` orders among themselves as it likes and oxinfer by position. The
+real model's 32 heads and top 2048 make such ties unlikely.
+
+The vision tower on its real weights (`tools/glm_loop_vision_real.py` fetches the 1.3 GB of
+`model.visual.*` from zai-org/GLM-5.4-BF16, `examples/glm_loop_vision_check.rs`): a 500 x 333
+picture, 24 x 36 patches, 216 tokens: pixels identical to the processor's, features within a
+relative L2 of 2.6e-5 of transformers' (max 1.6e-4 for values of rms 0.131), 0.59 s on 64 x86
+cores.
+
+Unit tests (`glm5::tests`): a tiny loop with an MTP layer gives the same logits in passes of 1,
+5 and 23 tokens, greedy decoding through 3-token MTP drafts gives the plain greedy tokens, and a
+session that verified drafts and went back drafts as a fresh one; a split loop model matches
+the whole one bit for bit.
+
+The decoder was not run on the real weights: the smallest release is 412 GB and the machine
+these checks ran on has 125 GB of RAM and 230 GB of free disk. Running it needs a machine that
+holds a release (the MXFP8 one streams from flash on one with about 128 GB of RAM and 800 GB
+of storage, reading 56.9 GB a token) or two machines with `split`; the chat, tool calls,
+images and MTP acceptance on real weights are left to such a run.
