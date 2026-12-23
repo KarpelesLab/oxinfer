@@ -34,7 +34,7 @@ __device__ __forceinline__ float dblock_sum(float v, float* red) {
 // ---- Matrix-vector products. Weight formats: 0 bf16, 1 Q8 (f32 scale per 32), 2 Q4 (f16 scale per
 // 32, value (q - 8) * d), 3 affine Q4 (plus a bf16 offset per group of gk blocks), 4 f32. A row is
 // read in 16-byte chunks (8, 16 or 32 values; f32: 32 bytes, 8 values); rows are 16-byte aligned
-// (n_in % 32 == 0). Every kernel sums a chunk with `WC::dot` and adds the chunks of a lane in order
+// (n_in % 32 == 0), bf16 ones 8-byte aligned at least. Every kernel sums a chunk with `WC::dot` and adds the chunks of a lane in order
 // with explicit roundings, so the single- and multi-token kernels give the same bits.
 struct DW { const unsigned char* q; const unsigned char* s; const unsigned short* o; unsigned int gpr; unsigned int gk; };
 
@@ -56,8 +56,17 @@ template <int F> struct CH { static constexpr unsigned int N = F == 0 || F == 4 
 template <int F> struct WC;
 template <> struct WC<0> {
     uint4 u;
+    // (A matrix 8 bytes off 16, a streamed safetensors file's read in place where its header
+    // leaves the data so: the same 16 bytes as two 8-byte loads. Every row of a matrix lies as
+    // its start, n_in % 32 == 0, so a warp takes one side.)
     __device__ __forceinline__ void load(DW w, unsigned int row, unsigned int c, unsigned int n_in) {
-        u = ((const uint4*)(w.q + (size_t)row * n_in * 2))[c];
+        const unsigned char* p = w.q + (size_t)row * n_in * 2 + (size_t)c * 16;
+        if ((((size_t)w.q) & 15) == 0) {
+            u = *(const uint4*)p;
+        } else {
+            uint2 a = ((const uint2*)p)[0], b = ((const uint2*)p)[1];
+            u = make_uint4(a.x, a.y, b.x, b.y);
+        }
     }
     __device__ __forceinline__ float dot(const float* v) const {
         return bfl(u.x) * v[0] + bfh(u.x) * v[1] + bfl(u.y) * v[2] + bfh(u.y) * v[3] + bfl(u.z) * v[4] + bfh(u.z) * v[5] +

@@ -2735,9 +2735,12 @@ impl CudaBackend {
     /// A weight matrix as [`Self::upload_weight`] describes it, but over the host's own memory
     /// (no copy): for streamed units ([`stream_units`]), whose kernels read the mapped file's
     /// pages through the host's page tables. None for what has no device kernels, as there, and
-    /// for data the kernels' vector loads could not take (not 16-byte aligned).
+    /// for data the kernels' vector loads could not take (not 16-byte aligned; bf16 rows 8-byte
+    /// aligned, which their kernels read in 8-byte halves: a safetensors file whose header leaves
+    /// its data 8 bytes off).
     fn host_weight(&self, w: &WeightRef) -> Option<CudaWeight> {
         let at = |p: *const u8| -> Option<u64> { (p as usize).is_multiple_of(16).then_some(p as u64) };
+        let at8 = |p: *const u8| -> Option<u64> { (p as usize).is_multiple_of(8).then_some(p as u64) };
         Some(match w {
             WeightRef::Gguf(m) => {
                 let f = match &m.block_scales {
@@ -2759,7 +2762,7 @@ impl CudaBackend {
                 }
             }
             WeightRef::Bf16(w) => CudaWeight {
-                data: at(w.as_ptr() as *const u8)?,
+                data: at8(w.as_ptr() as *const u8)?,
                 scales: 0,
                 offsets: 0,
                 gpr: 0,
