@@ -977,6 +977,11 @@ template <int D> struct Q8R {
 };
 // (Two blocks an SM: their rings fill 91 of the 100 KB of shared memory an SM has. Heads of 512 keep
 // `dattn_body_x`, as many blocks as their registers allow.)
+// (`DQ8_L2PF`: `dattnq_body` asks its rows' lines into L2 whole before copying them; on the
+// GB10, whose module is `DPREFETCH` 0: on the RTX 5080 it cost 0.5-1%.)
+#ifndef DQ8_L2PF
+#define DQ8_L2PF (!DPREFETCH)
+#endif
 #define DQ8LB_2 __launch_bounds__(256, 2)
 #define DQ8LB_4 __launch_bounds__(256, 2)
 #define DQ8LB_8 __launch_bounds__(256, 2)
@@ -1019,6 +1024,26 @@ __device__ __forceinline__ void dattnq_body(const float* q, const unsigned char*
             const unsigned char* c = kring && w < PPB ? kc : vc;
             unsigned int pc = kring && w >= PPB ? w - PPB : w;
             unsigned char* dst = wr + (s % NP) * SLOT;
+#if DQ8_L2PF
+            // The whole 128-byte lines of the piece's rows asked into L2 before their copies (NL a
+            // row at most; a line holding any byte of the row, so never past its allocation). A
+            // head row is 136 of every 1088 bytes at heads of 128 and 8 KV heads: its first and
+            // last lines are shared with the next KV heads' blocks, and the GB10's L2 filled such
+            // lines from memory a part at a time, 193 GB/s at 32k positions with the ring's copies
+            // alone (rows of 128 bytes, or each block's rows contiguous: 231). Asked whole first,
+            // the kernel reads 226 GB/s (the half rows' kernel: 235). Asking further ahead (the
+            // next pieces' lines) or after the copies, or the split's rows by a block a slice,
+            // was slower.
+            {
+                constexpr unsigned int NL = (RB + 127) / 128 + 1;
+                static_assert(P * NL <= 32, "a lane a line");
+                unsigned int r = lane / NL, j = base + pc * P + r;
+                if (r < P && j < j1) {
+                    size_t ra = (size_t)kv_head(c, kv_row(j, p.ring), p.nkv, kvh, HD), la = (ra & ~(size_t)127) + 128 * (lane % NL);
+                    if (la < ra + RB) asm volatile("prefetch.global.L2 [%0];" ::"l"(la));
+                }
+            }
+#endif
             for (unsigned int u = lane; u < P * U; u += 32) {
                 unsigned int r = u / U, x = u % U, j = base + pc * P + r;
                 if (j < j1) {
