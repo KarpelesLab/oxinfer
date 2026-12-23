@@ -64,6 +64,44 @@ GLM-5.3 and GLM-5.4 keep only latent and indexer caches by position, so their co
 back to any position without a checkpoint (since December 24 in the engine too: a next turn or
 a regenerated reply keeps all of the cache it shares with the previous one).
 
+### Sessions and the prompt cache
+
+Since December 24 GLM sessions have snapshots ([sessions.md](sessions.md)): `--save-session`,
+`--load-session` and the prompt cache take GLM-5.3, GLM-5.3-Flash and GLM-5.4, with the MTP
+layer and with a DFlash-2 draft (`glm5_snap.rs`). A snapshot holds the position, GLM-5.4's
+image spans (their MRoPE positions) and, per layer slot (GLM-5.4: 106, its looped layers once
+per cycle), the slot's state: a KDA layer's recurrent state and convolution history, an MLA
+layer's latents and rotary keys, its indexer's keys where the slot runs one (not a "shared"
+layer, not the second cycle) and, pooled (GLM-5.3-Flash), the incomplete pool's keys and gate
+logits; then the MTP layer's latent cache, indexer keys and the final-normed hidden states its
+next rows read; with a draft, the draft's context cache and waiting features. The
+hyper-connection copies of GLM-5.3-Flash live within a pass and keep nothing between two.
+Everything is f32 (the footer's `kv` is `f32`). By the configs, a token costs about 0.19 MB
+for GLM-5.3 (78 latents of 512 and rotary keys of 64, 21 indexer keys of 128), 0.25 to 0.28 MB
+for GLM-5.4 (106 slots), 27 KB more with the MTP layer (its latent, its key and a hidden state
+of 6144), and 24 KB for GLM-5.3-Flash (11 MLA layers without rotary keys, pooled keys) on top of
+153 MB of KDA states whatever the length.
+
+The prompt cache restores any common prefix of GLM-5.3 and GLM-5.4 (cut back after the
+restore) and, for GLM-5.3-Flash, whose KDA states do not go back, a whole snapshot the prompt
+starts with (the shared prefix and the prompt but its last token, as for Qwen3.5). A model
+split across two machines takes no snapshot (the worker holds its layers' caches) and gets no
+prompt cache.
+
+Tests on the tiny models: `glm5::snap::tests::snapshot_round_trip` (GLM-5.3, GLM-5.3 with its
+MTP layer, GLM-5.3-Flash, GLM-5.4 with its MTP layer: 41 positions read in passes of 7 so that
+a pool is incomplete, written, read into a fresh session; the logits of passes of 1 and 7
+tokens after it, of a pass after going back, and the MTP layer's draft logits are the
+original's bit for bit; another model's session refuses the file),
+`flash_restored_session_takes_checkpoints` (a restored GLM-5.3-Flash session takes a checkpoint
+and goes back to it as the original does), `engine::tests::glm_prompt_cache_and_sessions_restore`
+(through the engine: the reply from the prompt cache in a new engine, all of the prompt but its
+last token restored, is the first engine's and that of an engine without a cache, the next turn
+too; `save_session` after a turn and `load_session` in another engine give the same next
+reply) and `drafts_prompt_cache_restores`, which now runs GLM-5.4 with a DFlash-2 draft
+(restored, the same reply, drafts made). Not run on real weights (no machine here holds a
+release).
+
 ## Checkpoints
 
 - The safetensors releases (zai-org/GLM-5.3-Flash and nex-agi/Nex-N2.6, 328 GB; zai-org/GLM-5.3,

@@ -2,8 +2,9 @@
 
 A session (the KV caches, the Gated DeltaNet recurrent and convolution states, Inkling-2's
 convolution rings and sliding-window caches, DeepSeek V4's windows, compressed keys and
-compressors' rows, positions and vision spans, the DSpark draft's
-context cache and pending features, the MTP layer's cache and pending rows, and the tokens) can
+compressors' rows, GLM's latent caches per layer slot, indexer keys and pools, positions and
+vision spans, the DSpark draft's context cache and pending features, the MTP layer's cache and
+pending rows, and the tokens) can
 be written to a file and read back bit for bit (`snapshot.rs`):
 
 ```sh
@@ -40,8 +41,9 @@ fingerprint (checkpoint, precision, format, device, speculative decoding and its
 token prefix, with a size cap (`prompt_cache_gb`, default 20; least recently used first).
 `Engine::chat` restores the snapshot that saves the most of the prompt: for models without
 recurrent state (Gemma, Qwen3, Llama, with their drafts) any common prefix (the restored caches
-are cut back), for Qwen3.5 / 3.6 / 3.8, Inkling-2 and DeepSeek V4 / V4.1 (recurrent, convolution or
-compressor state cannot be cut back) a whole snapshot the prompt starts with. For the models
+are cut back; GLM-5.3 and GLM-5.4 too), for Qwen3.5 / 3.6 / 3.8, Inkling-2, DeepSeek V4 / V4.1 and
+GLM-5.3-Flash (recurrent, convolution or compressor state cannot be cut back) a whole snapshot
+the prompt starts with. For the models
 without recurrent state it stores each conversation after its reply (left pending so the reply is
 not delayed: the server writes it on another thread once the response is sent; the next request,
 an explicit `Engine::flush_prompt_cache` or the engine's drop also write it), which replaces the
@@ -384,7 +386,13 @@ V4 / V4.1 and ERNIE 5.5 (V4 and V4.1 with or without their DSpark draft; CPU and
 `deepseek4_tiny.rs` `write_draft`), Mistral 5 (the attention caches, the recurrent blocks'
 states, the session's checkpoints and, with `--mtp`, the head's state: `src/mistral5.rs`
 tests `mtp_head`, `checkpoint_cut_back_matches_fresh`; on the released Nano a 3687-token
-prompt is a 117 MB snapshot restored in 13 ms). Not (yet): Mistral Large 4, Qwen3.8-Flash-Next (Qwen4-Exp: n-gram and indexer state), Core ML
+prompt is a 117 MB snapshot restored in 13 ms), GLM-5.3, GLM-5.3-Flash and GLM-5.4 (since
+December 24: the latent cache of each layer slot, GLM-5.4's 106 with its looped layers once per
+cycle, the indexers' keys and incomplete pools, GLM-5.3-Flash's KDA states, the MTP layer's
+state and a DFlash-2 draft's; CPU; not a split model: `src/glm5_snap.rs` tests
+`snapshot_round_trip`, `flash_restored_session_takes_checkpoints`, `engine.rs`
+`glm_prompt_cache_and_sessions_restore`, `drafts_prompt_cache_restores`; see
+[glm.md](glm.md#sessions-and-the-prompt-cache)). Not (yet): Mistral Large 4, Qwen3.8-Flash-Next (Qwen4-Exp: n-gram and indexer state), Core ML
 models.
 
 Checks (M5 Max, Metal; the machine was shared with other jobs at load 30-95, which slowed the
