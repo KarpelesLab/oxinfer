@@ -8,7 +8,9 @@
 //! - the tiny Qwen3 MoE in bf16 and as a `qwen3moe` GGUF with Q4_K experts;
 //! - the tiny Qwen3.5 (Gated DeltaNet layers, their states on the side that runs them);
 //! - a tiny Gemma 4, dense and with routed experts beside the dense MLP, sliding and full
-//!   attention layers on both sides.
+//!   attention layers on both sides;
+//! - the tiny Nemotron-H (blocks `ME*-M*`: Mamba-2, routed experts, attention, a dense MLP), a
+//!   Mamba-2 block and an attention block on each side.
 //!
 //! For each: the prompt's logits are the whole model's prompt plan's (the model unsplit, every
 //! weight a device copy) bit for bit, the same bits twice; within the rounding of the split's
@@ -26,10 +28,11 @@
 mod hybrid_models;
 mod isolate;
 
-use hybrid_models::{GEMMA_VOCAB, tiny_gemma};
+use hybrid_models::{GEMMA_VOCAB, tiny_gemma, tiny_nemotron};
 use oxinfer::generate::TextLm;
 use oxinfer::ggml::GgmlType;
 use oxinfer::model::{Model, Quant};
+use oxinfer::nemotron::NemotronModel;
 use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
 use oxinfer::sampler::argmax;
@@ -83,6 +86,20 @@ impl Split for Model<'static> {
     }
     fn device_layers(&self) -> Option<std::ops::Range<usize>> {
         Model::device_layers(self)
+    }
+}
+
+impl Split for NemotronModel<'static> {
+    fn load(path: &Path) -> Self {
+        let cfg = oxinfer::nemotron::NemotronConfig::load(path).unwrap();
+        let files = Box::leak(Box::new(ModelFiles::open(path, true).unwrap()));
+        NemotronModel::load(cfg, files, Quant::Bf16).unwrap()
+    }
+    fn kv_half(&mut self, on: bool) {
+        self.kv_half = Some(on);
+    }
+    fn device_layers(&self) -> Option<std::ops::Range<usize>> {
+        NemotronModel::device_layers(self)
     }
 }
 
@@ -196,6 +213,8 @@ fn host_layers_streamed_to_the_card() {
     let pg = prompt(100, 3, GEMMA_VOCAB as u32);
     let host_q = host::<QwenModel>(&qwens, &pq);
     let host_g = host::<Model>(&gemmas, &pg);
+    let nemos = [("nemotron-h", tiny_nemotron(&dir, "nemotron", "ME*-M*"), 2e-2)];
+    let host_n = host::<NemotronModel>(&nemos, &pq);
     let plat = oxinfer::platform::detect();
     let Ok(Some(be)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
         eprintln!("[no GPU backend: skipped]");
@@ -208,10 +227,12 @@ fn host_layers_streamed_to_the_card() {
     // The whole model's plans (the tiny models fit the card).
     let whole_q = whole::<QwenModel>(&qwens, &pq);
     let whole_g = whole::<Model>(&gemmas, &pg);
+    let whole_n = whole::<NemotronModel>(&nemos, &pq);
     // SAFETY: no other thread of the test reads the environment now.
     unsafe { std::env::set_var("OXINFER_GPU_SPLIT", "2") };
     check::<QwenModel>(&qwens, &pq, &whole_q, &host_q);
     check::<Model>(&gemmas, &pg, &whole_g, &host_g);
+    check::<NemotronModel>(&nemos, &pq, &whole_n, &host_n);
 
     // A split the room decides, the card plan counted.
     // SAFETY: as above.

@@ -1828,9 +1828,28 @@ impl NemotronModel<'_> {
     /// layers of a split between host and device (`gpu_hybrid`), whose input is the residual
     /// stream entering layer `from` and whose caches and states are those of its own layers.
     fn gpu_graph_from<'s>(&'s self, rows: bool, head: bool, from: usize) -> Option<crate::gpu::decode::Graph<'s>> {
+        self.gpu_graph_part(rows, head, from..self.layers.len())
+    }
+
+    /// [`Self::gpu_graph_from`] of `layers`: the first ones up to `layers.end` end with the
+    /// residual stream entering that layer, no head (a prefill plan of a split's host layers,
+    /// [`crate::gpu::decode::card_front`]: built under [`crate::gpu::decode::card_scope`], the
+    /// weights the card's at each step, each layer a unit of `Graph::units`).
+    pub(super) fn gpu_graph_part<'s>(
+        &'s self,
+        rows: bool,
+        head: bool,
+        layers: std::ops::Range<usize>,
+    ) -> Option<crate::gpu::decode::Graph<'s>> {
+        let (from, upto) = (layers.start, layers.end.min(self.layers.len()));
         if from > 0 && from >= self.layers.len() {
             return None;
         }
+        let first = upto < self.layers.len();
+        if first && (from > 0 || upto == 0 || head) {
+            return None;
+        }
+        let card = crate::gpu::decode::card_graph();
         use crate::gpu::decode::{Experts, Graph, LinMode, Mamba2, Op};
         use std::borrow::Cow;
         let c = &self.cfg;
@@ -1842,6 +1861,9 @@ impl NemotronModel<'_> {
         let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
             if l.fold.is_some() || l.is_transient() || l.has_lora() {
                 return None;
+            }
+            if card {
+                return Some(crate::gpu::decode::card_weight());
             }
             l.device_weight(n_out, n_in)
         };
@@ -1901,7 +1923,10 @@ impl NemotronModel<'_> {
                 mode,
             })
         };
-        for layer in &self.layers[from..] {
+        for (li, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
+            if card {
+                g.units.push((g.ops.len(), li));
+            }
             g.ops.push(Op::norm(x, hn, &layer.norm, h, eps));
             match &layer.mixer {
                 Mixer::Mamba(m) => {
@@ -2031,6 +2056,12 @@ impl NemotronModel<'_> {
                     g.ops.push(lin(&m.down, h, m.inter, sact, x, LinMode::Add)?);
                 }
             }
+        }
+        if first {
+            // (A split's host layers: the residual out.)
+            g.hidden = x;
+            g.head_from = g.ops.len();
+            return Some(g);
         }
         g.ops.push(Op::norm(x, hidden, &self.final_norm, h, eps));
         g.head_from = g.ops.len();

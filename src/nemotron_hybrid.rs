@@ -24,9 +24,16 @@ pub(crate) struct Hybrid {
     from: usize,
     step: Arc<dyn DecodePlan>,
     prefill: Option<Arc<dyn DecodePlan>>,
+    /// The host blocks' prompt plan whose weights go to the card at each step
+    /// ([`crate::gpu::decode::card_front`]): long prompts run every block on the device.
+    front: Option<Arc<dyn DecodePlan>>,
     /// What its plans take besides the blocks ([`crate::gpu::decode::HybridRoom`]).
     room: crate::gpu::decode::HybridRoom,
 }
+
+/// What a split's build makes ([`NemotronModel::hybrid_plans`]): the device blocks' one-token
+/// and prompt plans, the host blocks' card plan.
+type HybridPlans = (Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>, Option<Box<dyn DecodePlan>>);
 
 impl NemotronModel<'_> {
     /// The blocks a model too large for its CUDA card runs there (the others on the host's
@@ -159,12 +166,7 @@ impl NemotronModel<'_> {
     /// The step and prompt plans of a split whose device blocks start at `from`, and, when a
     /// build found no room on the device, the most bytes an allocation lacked
     /// ([`crate::gpu::decode::take_alloc_short`]).
-    #[allow(clippy::type_complexity)]
-    fn hybrid_plans(
-        &self,
-        be: &'static dyn crate::gpu::Backend,
-        from: usize,
-    ) -> (Option<(Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>)>, Option<u64>) {
+    fn hybrid_plans(&self, be: &'static dyn crate::gpu::Backend, from: usize, card: bool) -> (Option<HybridPlans>, Option<u64>) {
         let t0 = crate::clock::Instant::now();
         let _ = crate::gpu::decode::take_alloc_short();
         let built = self.gpu_graph_from(false, true, from).and_then(|g| be.decode_plan(&g)).map(|s| {
@@ -174,18 +176,57 @@ impl NemotronModel<'_> {
             (s, p)
         });
         let short = crate::gpu::decode::take_alloc_short();
+        // (The host blocks' card plan, once the device's plans are built: one that finds no
+        // room leaves the split's long prompts to the host as before.)
+        let built = built.map(|(s, p)| {
+            let f = p.as_ref().filter(|_| card).and_then(|_| self.hybrid_card_plan(be, from));
+            let _ = crate::gpu::decode::take_alloc_short();
+            (s, p, f)
+        });
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
                 "[nemotron hybrid plans from layer {from}: {} in {:.2}s]",
                 match &built {
-                    Some((_, Some(_))) => "built",
-                    Some((_, None)) => "a step plan only",
+                    Some((_, Some(_), Some(_))) => "built, and the host blocks' card plan",
+                    Some((_, Some(_), None)) => "built",
+                    Some((_, None, _)) => "a step plan only",
                     None => "none",
                 },
                 t0.elapsed().as_secs_f64()
             );
         }
         (built, short)
+    }
+
+    /// The prompt plan of the host blocks `0..upto` of a split whose weights go to the card at
+    /// each step ([`crate::gpu::decode::card_front`]); None with `OXINFER_GPU_CARD=0`, or
+    /// where it cannot be built (a format without device kernels, no room).
+    fn hybrid_card_plan(&self, be: &'static dyn crate::gpu::Backend, upto: usize) -> Option<Box<dyn DecodePlan>> {
+        if !crate::gpu::decode::card_on() || upto == 0 {
+            return None;
+        }
+        let p = crate::gpu::decode::card_scope(|| {
+            self.gpu_graph_part(false, false, 0..upto)
+                .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()))
+        });
+        if p.is_none() && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!("[nemotron hybrid: no card plan of blocks 0..{upto}: long prompts run them on the host]");
+        }
+        p
+    }
+
+    /// The bytes of a card plan's slot ([`Self::hybrid_card_plan`]): the largest block's
+    /// weights, each matrix 256-byte aligned.
+    fn hybrid_slot(&self) -> u64 {
+        (0..self.layers.len())
+            .map(|l| {
+                self.hybrid_lins(l)
+                    .iter()
+                    .map(|x| (x.bytes() as u64).next_multiple_of(256) + 512)
+                    .sum::<u64>()
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// [`Self::hybrid`]'s decision, as `QwenModel`'s: a model whose device bytes fit an empty
@@ -209,6 +250,8 @@ impl NemotronModel<'_> {
         let head = self.lm_head.bytes() as u64;
         let whole = layer.iter().sum::<u64>() + head;
         let rows = self.hybrid_kv_rows();
+        // (What the device holds before the room's probes, as `free` was read.)
+        let resident0 = self.hybrid_resident();
         let (from, room) = match forced {
             Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
             None => match hybrid_split(
@@ -217,13 +260,25 @@ impl NemotronModel<'_> {
                 &layer,
                 head,
                 &rows,
-                &self.hybrid_resident(),
+                &resident0,
                 || self.hybrid_room(be),
                 || self.hybrid_whole_plans(be),
             ) {
                 Some(s) => s,
                 None => return Split::Whole,
             },
+        };
+        // (The host blocks' card plan and its slots, counted beside the plans; a split forced
+        // by `OXINFER_GPU_SPLIT` counts nothing, and builds one.)
+        let (from, room) = match forced {
+            Some(_) => (
+                from,
+                HybridRoom {
+                    card: crate::gpu::decode::card_on(),
+                    ..room
+                },
+            ),
+            None => crate::gpu::decode::hybrid_with_card((from, room), free, &layer, head, &resident0, self.hybrid_slot()),
         };
         let counted = room.with_layers(&layer);
         let resident = || self.hybrid_resident();
@@ -234,10 +289,14 @@ impl NemotronModel<'_> {
             resident: &resident,
             head: true,
         };
+        // (The host blocks' weights the room's probes sent up, freed before the build looks at
+        // the free memory again: a split counting the card plan has host blocks where the
+        // whole model's plans, measured, had sent up every block's.)
+        self.hybrid_release(from);
         let built = hybrid_build(&counted, from, hybrid_last(nl, None), Some(fit), |from| {
-            match self.hybrid_plans(be, from) {
+            match self.hybrid_plans(be, from, room.card) {
                 // (A prompt plan without room: more blocks to the host, as for the steps.)
-                (Some((_, None)) | None, Some(short)) => Build::Short(short),
+                (Some((_, None, _)) | None, Some(short)) => Build::Short(short),
                 (None, None) => Build::Never,
                 (Some(p), _) => Build::Plans(p),
             }
@@ -248,13 +307,14 @@ impl NemotronModel<'_> {
             None => format!("the model's {:.1} GiB do not fit the card ({:.1} GiB)", gb(whole), gb(total)),
         };
         match built {
-            Split::Built((from, (s, p))) => {
+            Split::Built((from, (s, p, f))) => {
                 self.hybrid_release(from);
                 eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
                 Split::Built(Hybrid {
                     from,
                     step: Arc::from(s),
                     prefill: p.map(Arc::from),
+                    front: f.map(Arc::from),
                     room,
                 })
             }
@@ -308,14 +368,14 @@ impl NemotronModel<'_> {
             head: false,
         };
         let built = hybrid_build(&layer, from, hybrid_last(nl, Some(cur.from)), Some(fit), |from| {
-            match self.hybrid_plans(be, from) {
-                (Some((s, Some(p))), _) => Build::Plans((s, p)),
+            match self.hybrid_plans(be, from, cur.room.card) {
+                (Some((s, Some(p), f)), _) => Build::Plans((s, p, f)),
                 (_, Some(short)) => Build::Short(short),
                 _ => Build::Never,
             }
         });
         match built {
-            Split::Built((from, (s, p))) => {
+            Split::Built((from, (s, p, f))) => {
                 self.hybrid_release(from);
                 eprintln!(
                     "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
@@ -327,6 +387,7 @@ impl NemotronModel<'_> {
                     from,
                     step: Arc::from(s),
                     prefill: Some(Arc::from(p)),
+                    front: f.map(Arc::from),
                     room: cur.room.clone(),
                 })
             }
@@ -353,6 +414,42 @@ impl NemotronModel<'_> {
     /// was.
     fn host_front(&self, sess: &mut NemotronSession, tokens: &[u32], mm: &[(usize, &[f32])], upto: usize) -> Vec<f32> {
         self.forward_host_part(sess, tokens, mm, &[], &mut Vec::new(), None, upto)
+    }
+
+    /// [`Self::host_front`] on the device: the host blocks' card plan `front`
+    /// ([`crate::gpu::decode::card_front`], their weights sent to the card at each step), the
+    /// rest of the tokens on the host should a chunk fail there.
+    fn card_front(
+        &self,
+        front: &dyn DecodePlan,
+        sess: &mut NemotronSession,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        upto: usize,
+    ) -> Vec<f32> {
+        let (t, h) = (tokens.len(), self.cfg.hidden_size);
+        let start = sess.pos;
+        let mut x0 = crate::kernels::zeros(t * h);
+        for (row, &tok) in x0.chunks_mut(h).zip(tokens) {
+            self.embed.row(tok as usize, row);
+        }
+        for &(i, emb) in mm {
+            x0[i * h..(i + 1) * h].copy_from_slice(emb);
+        }
+        let (mut x, c) = {
+            let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+            let NemotronSession { layers, gpu, .. } = &mut *sess;
+            let (mut kv, mut states) = Self::device_side(&mut layers[..upto]);
+            crate::gpu::decode::card_front(front, start, &x0, h, h, &|_, _| Vec::new(), &mut kv, &mut states, gpu)
+        };
+        if c < t {
+            // (The rest on the host, from where the device stopped.)
+            sess.pos = start + c;
+            let rest: Vec<(usize, &[f32])> = mm.iter().filter(|m| m.0 >= c).map(|&(i, e)| (i - c, e)).collect();
+            x.extend_from_slice(&self.host_front(sess, &tokens[c..], &rest, upto));
+        }
+        sess.pos = start;
+        x
     }
 
     /// The device's blocks `from..` of a pass it failed, on the host from the residual stream
@@ -475,7 +572,11 @@ impl NemotronModel<'_> {
             }
         }
         let t0 = crate::clock::Instant::now();
-        let x = self.host_front(sess, tokens, mm, from);
+        // (A long prompt: the host blocks on the device too, their weights sent to it.)
+        let x = match hy.front.as_deref().filter(|_| t >= crate::gpu::decode::card_min()) {
+            Some(f) => self.card_front(f, sess, tokens, mm, from),
+            None => self.host_front(sess, tokens, mm, from),
+        };
         let t1 = crate::clock::Instant::now();
         let mut hidden = crate::kernels::zeros(t * h);
         let mut c = 0;
