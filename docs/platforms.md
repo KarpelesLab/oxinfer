@@ -2425,9 +2425,12 @@ oxinfer's and changes nothing; `VK_LOADER_DRIVERS_DISABLE='*freedreno*'` removes
   from the mapped file's pages by the decode kernels, each layer entered before its kernels
   launch and left once they ran, as Metal does; a discrete card declines such plans (each
   streamed layer would cross the bus every token) and decodes on the host. Matrices must be
-  16-byte aligned (GGUF files are); routed experts in a streamed layer keep the host's steps;
-  `OXINFER_CUDA_STREAM_UNITS=0` turns it off. Qwen3.8-27B Q4_K_M streamed: 6.0 -> 8.3 tok/s with
-  0.44 GB to read per token, level with the host where a gigabyte and more is read
+  16-byte aligned (GGUF files are), bf16 ones 8-byte aligned (a safetensors file whose header
+  leaves its data 8 bytes off: read in 8-byte halves); routed experts are entered as their tokens
+  choose them (the routing read back once per layer); a streamed model's batched rows are one
+  step of the exact multi-token plan; `OXINFER_CUDA_STREAM_UNITS=0` turns it off. Qwen3.8-27B
+  Q4_K_M streamed: 6.0 -> 8.3 tok/s with 0.44 GB to read per token, level with the host where a
+  gigabyte and more is read; Qwen3-30B-A3B Q4_K_M at a 14 GB budget 36.2 -> 50.0 tok/s
   ([streaming](streaming.md#gpu-decoding-with-streamed-weights-mixed-gpu--cpu),
   [numbers](performance.md#streamed-units-on-a-dgx-spark-december-23)).
 - *Vulkan devices one at a time*, see [Vulkan](#vulkan): the suite hung in 2 of 9 runs before,
