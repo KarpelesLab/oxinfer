@@ -1338,6 +1338,18 @@ struct PlanUnit {
     start: usize,
     unit: usize,
     spans: Option<Vec<(usize, usize)>>,
+    /// The unit's ops over routed experts that are its on-demand parts, read in place: before
+    /// each launches, the step reads its tokens' routing back and enters the parts it chose
+    /// (`UnitGate::need_parts`). A unit with such ops is left once the device ran them, as a
+    /// streamed one (its parts stay in use until then).
+    parts: Vec<usize>,
+}
+
+impl PlanUnit {
+    /// Whether the device reads memory of the unit the streamer may drop once it is left.
+    fn streamed(&self) -> bool {
+        self.spans.is_some() || !self.parts.is_empty()
+    }
 }
 
 /// The streaming units of one step of a plan ([`CudaPlan::units`]): each is entered (the
@@ -1350,6 +1362,7 @@ struct UnitRun<'p> {
     be: &'p CudaBackend,
     gate: std::sync::Arc<dyn crate::gpu::decode::UnitGate>,
     units: &'p [PlanUnit],
+    ops: &'p [COp],
     events: &'p [*mut c_void],
     /// The next unit to enter, the one whose ops are launching, and the streamed units
     /// launched and not yet left (with their events), oldest first.
@@ -1371,6 +1384,7 @@ impl<'p> UnitRun<'p> {
             be: plan.be,
             gate,
             units: &plan.units,
+            ops: &plan.ops,
             events: &plan.unit_events,
             next: 0,
             cur: None,
@@ -1380,22 +1394,62 @@ impl<'p> UnitRun<'p> {
         })
     }
 
-    /// Before op `i` launches: enters the units that start there (leaving the one before).
-    fn at(&mut self, i: usize) -> bool {
+    /// Before op `i` of a step of `t` tokens launches: enters the units that start there
+    /// (leaving the one before), and for routed experts read in place the parts the tokens
+    /// chose ([`PlanUnit::parts`]).
+    fn at(&mut self, i: usize, t: usize) -> bool {
         while self.ok && self.units.get(self.next).is_some_and(|u| u.start <= i) {
             self.close();
             self.gate.begin(self.units[self.next].unit);
             self.cur = Some(self.next);
             self.next += 1;
         }
+        if self.ok
+            && let Some(k) = self.cur
+            && self.units[k].parts.contains(&i)
+        {
+            self.ok = self.parts(self.units[k].unit, &self.ops[i], t);
+        }
         self.ok
+    }
+
+    /// The routing of the `t` tokens of expert op `op` (the ids in the first `k` floats of
+    /// each token's row of `sel`), read back once the device wrote it, and its experts entered
+    /// as parts of unit `unit`: the host learns the choice as its own steps do, after the
+    /// router (one wait for the device per routed layer).
+    fn parts(&self, unit: usize, op: &COp, t: usize) -> bool {
+        let (COp::Experts { sel, k, .. } | COp::GExperts { sel, k, .. }) = *op else {
+            return false;
+        };
+        let k = k as usize;
+        let mut ids: Vec<usize> = Vec::with_capacity(t * k);
+        let mut row = vec![0u32; k];
+        for j in 0..t {
+            // SAFETY: `k` ids of the plan's arena; the copy waits for the kernels before it on
+            // the default stream (the router's).
+            if unsafe { self.be.cu.cuMemcpyDtoH_v2(row.as_mut_ptr() as *mut c_void, sel.at(j), k * 4) } != 0 {
+                return false;
+            }
+            for &e in &row {
+                if !ids.contains(&(e as usize)) {
+                    ids.push(e as usize);
+                }
+            }
+        }
+        let n = self.gate.part_count(unit);
+        if ids.iter().any(|&e| e >= n) {
+            debug(&format!("streamed experts: an expert id outside the {n} of unit {unit}"));
+            return false;
+        }
+        self.gate.need_parts(unit, &ids);
+        true
     }
 
     /// The ops of the unit launching are all launched.
     fn close(&mut self) {
         let Some(k) = self.cur.take() else { return };
         let u = &self.units[k];
-        if u.spans.is_none() {
+        if !u.streamed() {
             self.gate.end(u.unit);
             return;
         }
@@ -2743,6 +2797,52 @@ impl CudaBackend {
         self.build_plan_kind(g, tokens, false, true)
     }
 
+    /// The matrices of routed experts that are on-demand parts of streamed unit `u` (expert
+    /// `e` its part `e`), as the kernels take them over the mapped file's pages
+    /// ([`super::CudaBackend::host_weight`], no copy): `groups` the gate, down and up matrices
+    /// of every expert. None (with the reason under `OXINFER_GPU_PLAN_DEBUG`) where one has no
+    /// kernels in place or lies outside its part's memory (the step would read pages the
+    /// streamer does not hold for it).
+    fn part_weights(&self, gate: &dyn crate::gpu::decode::UnitGate, u: usize, groups: &[&[WeightRef]]) -> Option<Vec<Vec<CudaWeight>>> {
+        let n = gate.part_count(u);
+        let spans: Vec<Vec<(usize, usize)>> = (0..n).map(|e| gate.part_spans(u, e)).collect();
+        let mut out = Vec::with_capacity(groups.len());
+        for ws in groups {
+            if ws.len() != n {
+                debug(&format!("streamed experts: {} matrices for the {n} parts of unit {u}", ws.len()));
+                return None;
+            }
+            let mut v = Vec::with_capacity(n);
+            for (e, w) in ws.iter().enumerate() {
+                let Some(cw) = self.host_weight(w) else {
+                    debug(&format!(
+                        "streamed experts: no kernels in place over expert {e} of unit {u} ({:?})",
+                        fmt(w)
+                    ));
+                    return None;
+                };
+                let (lo, len) = match w {
+                    WeightRef::Bf16(v) => (v.as_ptr() as usize, v.len() * 2),
+                    WeightRef::Q8(m) => (m.q.as_ptr() as usize, m.q.len()),
+                    WeightRef::Q4(m) => (m.q.as_ptr() as usize, m.q.len()),
+                    WeightRef::Gguf(m) => (m.data.as_ptr() as usize, m.data.len()),
+                };
+                let inside = |a: usize, l: usize| spans[e].iter().any(|&(s, sl)| a >= s && a + l <= s + sl);
+                let side = [cw.scales, cw.offsets]
+                    .into_iter()
+                    .filter(|&a| a != 0)
+                    .all(|a| inside(a as usize, 1));
+                if !inside(lo, len.max(1)) || !side {
+                    debug(&format!("streamed experts: expert {e} of unit {u} outside its part's memory"));
+                    return None;
+                }
+                v.push(cw);
+            }
+            out.push(v);
+        }
+        Some(out)
+    }
+
     fn build_plan_mode(&self, g: &Graph, tokens: usize, pf: bool) -> Option<CudaPlan<'_>> {
         self.build_plan_kind(g, tokens, pf, false)
     }
@@ -2760,10 +2860,20 @@ impl CudaBackend {
         // plans and fast multi-token plans, such graphs are declined: their steps are the
         // host's (docs/performance.md, "Streamed weights and CUDA decode plans").
         let streamed = |d: &crate::gpu::DeviceWeight| crate::gpu::decode::is_streamed(d);
-        let streams = g
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Linear { dev, w2, .. } if streamed(dev) || w2.as_ref().is_some_and(|(_, d)| streamed(d))));
+        // Routed experts that are on-demand parts of their unit (`UnitGate::part_count`, one a
+        // expert): read in place too, each step entering the parts its tokens route to (the
+        // routing read back before the op, see `UnitRun::at`), never copied to the device (the
+        // copy would read every expert of the model).
+        let parts_of = |i: usize| -> Option<usize> {
+            let gate = g.gate.as_ref()?;
+            let Op::Experts(ex) = &g.ops[i] else { return None };
+            let u = g.units.iter().take_while(|u| u.0 <= i).last()?.1;
+            (super::stream_units() && gate.part_count(u) > 0 && gate.part_count(u) == ex.gate.len()).then_some(u)
+        };
+        let streams = g.ops.iter().enumerate().any(|(i, op)| {
+            matches!(op, Op::Linear { dev, w2, .. } if streamed(dev) || w2.as_ref().is_some_and(|(_, d)| streamed(d)))
+                || parts_of(i).is_some()
+        });
         if streams {
             let why = if !super::stream_units() {
                 Some("streamed weights: no streamed units on a card with memory of its own")
@@ -2938,8 +3048,9 @@ impl CudaBackend {
             let groups: Vec<&[WeightRef]> = g
                 .ops
                 .iter()
-                .filter_map(|op| match op {
-                    Op::Experts(ex) => Some(ex),
+                .enumerate()
+                .filter_map(|(i, op)| match op {
+                    Op::Experts(ex) if parts_of(i).is_none() => Some(ex),
                     _ => None,
                 })
                 .flat_map(|ex| [Some(&ex.gate[..]), ex.up.as_deref(), Some(&ex.down[..])].into_iter().flatten())
@@ -2975,6 +3086,8 @@ impl CudaBackend {
         };
         // Streaming units: where each starts among the plan's ops (see `Graph::units`).
         let mut unit_at: Vec<(usize, usize)> = Vec::new();
+        // The plan's ops over routed experts read in place (`parts_of`).
+        let mut part_ops: Vec<usize> = Vec::new();
         let built: Option<()> = (|| {
             for (i, op) in g.ops.iter().enumerate() {
                 failed = format!("{i} ({})", op_name(op));
@@ -4215,8 +4328,17 @@ impl CudaBackend {
                             if let Some(u) = &ex.up {
                                 groups.push(u);
                             }
-                            let (all, r) = self.upload_all(&groups)?;
-                            cached.push(r);
+                            let all = match parts_of(i) {
+                                Some(u) => {
+                                    part_ops.push(ops.len());
+                                    self.part_weights(g.gate.as_deref()?, u, &groups)?
+                                }
+                                None => {
+                                    let (all, r) = self.upload_all(&groups)?;
+                                    cached.push(r);
+                                    all
+                                }
+                            };
                             let mut tab = |ws: &[CudaWeight]| -> Option<(super::GgKernels, u64)> {
                                 let t: Vec<Wg> = ws.iter().map(|cw| Wg::of(cw).map(|(_, w)| w)).collect::<Option<_>>()?;
                                 let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
@@ -4343,8 +4465,17 @@ impl CudaBackend {
                         if let Some(u) = &ex.up {
                             groups.push(u);
                         }
-                        let (all, r) = self.upload_all(&groups)?;
-                        cached.push(r);
+                        let all = match parts_of(i) {
+                            Some(u) => {
+                                part_ops.push(ops.len());
+                                self.part_weights(g.gate.as_deref()?, u, &groups)?
+                            }
+                            None => {
+                                let (all, r) = self.upload_all(&groups)?;
+                                cached.push(r);
+                                all
+                            }
+                        };
                         let mut tab = |ws: &[CudaWeight]| -> Option<u64> {
                             let t: Vec<Dw> = ws.iter().map(Dw::of).collect();
                             let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
@@ -4438,17 +4569,32 @@ impl CudaBackend {
         }
         // Streaming units: in op order, and every streamed matrix inside the memory of the unit
         // its op runs in, a unit that is not resident (else a kernel would read pages nobody
-        // holds); no routed experts in one (they would be copies of the whole layer's).
+        // holds); routed experts in one only as its parts, read in place (copies would be the
+        // whole layer's).
         let units: Vec<PlanUnit> = match (streams, g.gate.as_ref()) {
             (true, Some(gate)) => {
-                let units: Vec<PlanUnit> = unit_at
+                let mut units: Vec<PlanUnit> = unit_at
                     .iter()
                     .map(|&(start, unit)| PlanUnit {
                         start,
                         unit,
                         spans: (!gate.resident(unit)).then(|| gate.spans(unit)),
+                        parts: Vec::new(),
                     })
                     .collect();
+                for &j in &part_ops {
+                    match units.partition_point(|u| u.start <= j).checked_sub(1) {
+                        Some(k) => units[k].parts.push(j),
+                        None => {
+                            debug(&format!(
+                                "streamed weights: op {j} ({}): routed experts outside every unit",
+                                ops[j].describe()
+                            ));
+                            free(&owned);
+                            return None;
+                        }
+                    }
+                }
                 let unit_of = |j: usize| units.partition_point(|u| u.start <= j).checked_sub(1);
                 let inside = |a: u64, sp: &[(usize, usize)]| sp.iter().any(|&(s, l)| a as usize >= s && (a as usize) < s + l);
                 // (A streamed matrix outside every streamed unit's memory is a copy the model
@@ -4464,8 +4610,11 @@ impl CudaBackend {
                 } else {
                     ops.iter().enumerate().find_map(|(j, op)| {
                         let own = unit_of(j).and_then(|k| units[k].spans.as_deref());
-                        if own.is_some() && matches!(op, COp::Experts { .. } | COp::GExperts { .. }) {
-                            return Some(format!("op {j} ({}): routed experts in a streamed unit", op.describe()));
+                        if own.is_some() && matches!(op, COp::Experts { .. } | COp::GExperts { .. }) && !part_ops.contains(&j) {
+                            return Some(format!(
+                                "op {j} ({}): routed experts in a streamed unit, not as its parts",
+                                op.describe()
+                            ));
                         }
                         let out = op
                             .weight_addrs()
@@ -7917,7 +8066,7 @@ impl CudaPlan<'_> {
             if replayed {
                 break;
             }
-            if units.as_mut().is_some_and(|u| !u.at(i)) {
+            if units.as_mut().is_some_and(|u| !u.at(i, b)) {
                 return false;
             }
             self.before_op(i, end);
@@ -8687,7 +8836,7 @@ impl CudaPlan<'_> {
             if replayed {
                 break;
             }
-            if units.as_mut().is_some_and(|u| !u.at(i)) {
+            if units.as_mut().is_some_and(|u| !u.at(i, t)) {
                 return false;
             }
             self.before_op(i, end);
