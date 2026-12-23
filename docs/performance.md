@@ -1891,12 +1891,12 @@ over enough layers' caches to pass the L2), µs a layer (GB/s of the rows read):
 
 | positions | RTX 5080 half rows | RTX 5080 q8 rows | GB10 half rows | GB10 q8 rows |
 |---|---|---|---|---|
-| 512 | 12.9 | 10.1 (first version 11.1) | 24.5 | 18.5 (22.6) |
-| 2,048 | 16.5 | 12.8 (15.7) | 46.5 | 33.6 (36.0) |
-| 4,096 | 25.3 | 19.1 (21.4) | 83.1 | 54.5 (64.2) |
-| 8,192 | 50.5 | 35.2 (43.9) | 149.7 | 97.8 (104.6) |
-| 16,384 | 100.7 | 59.5 (83.5) | 295.5 | 187.6 (204.8) |
-| 32,768 | 192.3 (698 GB/s) | 101.0, 706 GB/s (150.7, 473 GB/s) | 571.9 (235 GB/s) | 381.7, 187 GB/s (393.8, 181 GB/s) |
+| 512 | 12.9 | 10.1 (first version 11.1) | 24.5 | 17.2 (ring alone 18.5, first version 22.6) |
+| 2,048 | 16.5 | 12.8 (15.7) | 46.5 | 30.7 (33.6, 36.0) |
+| 4,096 | 25.3 | 19.1 (21.4) | 83.1 | 50.1 (54.5, 64.2) |
+| 8,192 | 50.5 | 35.2 (43.9) | 149.7 | 85.9 (97.8, 104.6) |
+| 16,384 | 100.7 | 59.5 (83.5) | 295.5 | 165.2 (187.6, 204.8) |
+| 32,768 | 192.3 (698 GB/s) | 101.0, 706 GB/s (150.7, 473 GB/s) | 571.9 (235 GB/s) | 315.3, 226 GB/s (381.7, 187 GB/s; 393.8, 181 GB/s) |
 
 (f32 rows at 32k: 335.3 µs on the RTX 5080, 1,102.4 on the GB10.) The first version ran the half
 kernel's lanes and rounds over half the bytes: on the long path a warp had one round's row pieces
@@ -1913,13 +1913,30 @@ length (`half_cache_attention_matches_f32_rows_of_its_values`, now with a 2,100-
 of 256 (Gemma 3 4B's 8/4) at 32k on the RTX 5080: 136.0 -> 112.6 µs. Heads of 512 keep the first
 kernel (the ring of 2-row pieces was slower there).
 
-On the RTX 5080 the q8 kernel reads at the half one's rate now. On the GB10 it gains less (3% at
-32k, 6-18% below) and stays at 187 GB/s against the half rows' 235. It is not the occupancy (the
-GB10 has the RTX 5080's 100 KB of shared memory an SM, two blocks fit), not the arithmetic (by a
-count of its instructions, about 45 µs of issue at 32k) and not the rows' 136-byte stride: Gemma 3's rows of 272 bytes, 16-byte
-aligned, read at 194 GB/s, and 16-byte copies of them (`cp.async.cg`) were slower (421 against
-367 µs a layer). With one KV head (contiguous rows, `128:4:1:131072`) q8 rows read at 204 GB/s
-against 220.
+On the RTX 5080 the q8 kernel reads at the half one's rate. On the GB10 the ring alone gained less
+(3% at 32k, 6-18% below) and stayed at 187 GB/s against the half rows' 235: not the occupancy (two
+blocks an SM fit), not the arithmetic (the ring's copies alone, no arithmetic, read 193 GB/s),
+not the depth of the ring or the copies' width (8, 4 or 16-byte `cp.async`, 4 or 5 pieces: the
+same or slower). It was where the rows lie: a head row of keys is 136 of every 1,088 bytes (8 KV
+heads of 128), so the first and last 128-byte lines of each row are shared with the next KV head's
+block, and the GB10's L2 filled such lines from memory a part at a time (`ncu`: 2.07 sectors an L2
+request, against 3.95 for whole lines; the sectors filled were the data's, no more). The same
+copies over rows of 128 bytes read 231 GB/s (`dattn_bench` with the row size changed), over each
+block's rows laid end to end 231 too, over whole positions (all 8 heads' rows a warp) 224 with an
+eighth of the blocks. So on the GB10 (`DQ8_L2PF`, the integrated device's module) each warp now asks
+the whole lines of a piece's rows into L2 (`prefetch.global.L2`, a lane a line) just before the
+piece's copies: 32k 381.7 -> 315.3 µs a layer (226 GB/s), 16k 187.6 -> 165.2, 4k 54.5 -> 50.1;
+heads of 256 (8/4) at 32k 367 -> 325, heads of 64 (32/8) 221 -> 177. Slower: the lines of the
+pieces 4, 8 or 16 ahead (340, 366, 381 µs at 32k), the lines asked after the copies (378), the
+split's whole run of rows asked into L2 by its blocks a slice each (344, and 394 at heads of 256,
+whose splits outgrow the L2), `cp.async`'s `L2::64B` / `L2::128B` / `L2::256B` hints (no change).
+On the RTX 5080 the prefetch cost 0.5-1% (32k 101.0 -> 101.8 µs), so its module keeps the kernel
+without it. Heads of 512 keep `dattn_body_x`: the prefetch slowed it there (32k, 8/1: 302 -> 381
+µs), and so did the ring (436-459), and two query heads a block (`dattnq_16_2`: 311); its q8 rows
+read 118 GB/s at 32k against the half rows' 161 (302 against 418 µs a layer). The prompt kernel
+`dfattn2q_D` reads its tiles many times over from L2 and gains nothing from it on the GB10 either
+(`fattn_bench`, 2,048 queries after 14,336: 8,058 / 8,076 -> 8,363 / 8,390 µs; `dfattn2h_128`
+6,968 / 6,991).
 
 **Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
 lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f16|q8`, the two run by run alternated, medians of each
@@ -1927,9 +1944,9 @@ run; tg128 after a short prompt `pp=512 tg=128`, `reps=5` on the RTX 5080, 3 on 
 
 | | RTX 5080 half | RTX 5080 q8 | GB10 half | GB10 q8 |
 |---|---|---|---|---|
-| tg64 after 4,096 | 141.9, 141.3 | 146.6, 146.0 (first kernel 145.6, 146.2) | 45.0, 45.1 | 47.2, 47.2 (46.3, 46.3) |
-| tg64 after 16,384 | 106.5, 106.4 | 120.6, 121.2 (113.3, 113.5) | 33.3, 33.8 | 37.6, 37.5 (37.4, 37.3) |
-| tg64 after 32,768 | 74.9, 74.4 | 99.3, 99.6 (84.6, 84.7) | 24.6, 24.6 | 30.0, 30.0 (30.0, 30.2) |
+| tg64 after 4,096 | 141.9, 141.3 | 146.6, 146.0 (first kernel 145.6, 146.2) | 45.0, 45.1 | 47.2, 47.2 (46.3, 46.3); lines asked whole 46.4, 46.4 |
+| tg64 after 16,384 | 106.5, 106.4 | 120.6, 121.2 (113.3, 113.5) | 33.3, 33.8 | 37.6, 37.5 (37.4, 37.3); lines asked whole 38.7, 39.0 |
+| tg64 after 32,768 | 74.9, 74.4 | 99.3, 99.6 (84.6, 84.7) | 24.6, 24.6 | 30.0, 30.0 (30.0, 30.2); lines asked whole 31.7, 32.2 |
 | tg128 after a short prompt | 154.3, 154.8 | 156.5, 157.4 | 50.4, 50.4 | 51.2, 51.2 |
 | pp512 | 7438, 7461 | 7175, 7381 | 3183, 3151 | 3224, 3197 |
 | pp2048 | 6994, 7298 | 7044, 7095 | 3193, 3198 | 3220, 3239 |
@@ -1943,6 +1960,13 @@ kernel's numbers in parentheses, from the runs before.) 32k decoding 1.33x faste
 (1.13x with the first kernel), 1.22x on the GB10 (16k 1.14x / 1.12x, 4k 1.03x / 1.05x), where a
 step reads 5.5 GB of half rows against 4.7 of weights. (RTX 5080 shared with other agents' jobs,
 load averages 7-25; GB10 beside the live cluster server, load average below 1.)
+
+GB10, the decode kernel asking its rows' lines into L2 whole (December 24, later; `pp=512 tg=64
+depth=4096,16384,32768 reps=3 gpu_kv=q8`, the kernel before and after run by run alternated, then
+one `gpu_kv=f16` run; load averages 3-8 from other agents' jobs beside the live server): before
+46.9, 46.4 / 37.3, 37.0 / 29.4, 29.4 tok/s after 4k / 16k / 32k, after 46.4, 46.4 / 38.7, 39.0 /
+31.7, 32.2; half rows 44.3 / 33.3 / 24.5 that day. 32k decoding 1.30x the half rows' (was 1.20x
+that day, 1.22x above), 16k 1.17x.
 
 **Prompts:** the prefill plans' attention over q8 rows widens each tile into shared memory before the
 tensor cores (f16 operands as before), which costs more than taking half rows as they are. It
