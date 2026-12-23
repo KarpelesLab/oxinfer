@@ -3971,6 +3971,7 @@ impl Engine {
         };
         let speculative = match &lm {
             Lm::QwenMtp { .. } => Speculative::Mtp,
+            Lm::Glm5 { model, .. } if model.mtp_depth() > 0 => Speculative::Mtp,
             Lm::Gemma { drafter: Some(_), .. } => Speculative::Drafter,
             Lm::Mistral4Dspark { .. }
             | Lm::Glm5Dspark { .. }

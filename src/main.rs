@@ -2912,8 +2912,10 @@ fn run(mut args: Args) -> Result<()> {
     // Gemma 3 and Muse Glimmer read attachments and decode with a draft in the engine only
     // (their own runner is the plain text loop): those runs take the engine's path with
     // `--prompt-cache none` too, which then keeps no cache (`run_session` passes the option on).
-    let engine_only = (model_type.starts_with("gemma3") || oxinfer::glimmer::is_model_type(&model_type))
-        && (args.draft.is_some() || !mm_request(&args).is_empty());
+    let engine_only = ((model_type.starts_with("gemma3") || oxinfer::glimmer::is_model_type(&model_type))
+        && (args.draft.is_some() || !mm_request(&args).is_empty()))
+        // GLM-5.4's MTP layer and images are the engine's (its own runner is the text loop).
+        || (oxinfer::glm5::is_model_type(&model_type) && (args.mtp || !mm_request(&args).is_empty()));
     let generate = |args: Args, uncached: fn(Args) -> Result<()>| {
         if (args.prompt_cache.is_none() || engine_only) && validate_session(&args).is_ok() {
             run_session(&args)
@@ -2941,7 +2943,7 @@ fn run(mut args: Args) -> Result<()> {
         }
         "mistral_large4" | "mistral_large4_text" => run_mistral4(args),
         "deepseek_v4" | "deepseek_v41" | "ernie5_5_moe" => generate(args, run_deepseek4),
-        m if oxinfer::glm5::is_model_type(m) => run_glm5(args),
+        m if oxinfer::glm5::is_model_type(m) => generate(args, run_glm5),
         m if oxinfer::longcat::is_model_type(m) => run_longcat(args),
         "kimi_k3" | "kimi_k31" => run_kimi(args),
         m if oxinfer::mistral5::is_model_type(m) => run_mistral5(args),
@@ -4526,7 +4528,13 @@ fn run_glm5(mut args: Args) -> Result<()> {
     let c = &model.cfg;
     eprintln!(
         "[loaded {}: {} layers ({} linear attention), hidden {}, {:.1} GB checkpoint ({}), {} weights streaming {:.2} GB/token, {} threads, {:.2}s]",
-        if c.hc_mult > 1 { "GLM-5.3-Flash" } else { "GLM-5.3" },
+        if c.hc_mult > 1 {
+            "GLM-5.3-Flash"
+        } else if c.looped.is_some() {
+            "GLM-5.4"
+        } else {
+            "GLM-5.3"
+        },
         c.num_hidden_layers,
         c.kda.iter().filter(|k| **k).count(),
         c.hidden_size,
