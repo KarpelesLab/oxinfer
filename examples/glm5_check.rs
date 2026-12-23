@@ -14,7 +14,7 @@
 //!
 //! With `-` for `REF.safetensors` the model is only loaded (with `--mmap`: a release's layout
 //! from sparse files holding its headers, `tools/ergo_headers.py`); `--steps N` then runs a
-//! 16-token prompt and N greedy steps from it, to see what the passes keep in memory (the peak
+//! prompt of `--prompt-tokens` tokens (default 16) and N greedy steps from it, to see what the passes keep in memory (the peak
 //! resident set, and the routed experts repacked when routed to: RadixArk's MXFP4 and NVFP4
 //! releases).
 //!
@@ -166,17 +166,19 @@ fn perplexity(m: &Glm5Model, dir: &Path, text: &str, n_ctx: usize, n_chunks: usi
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: glm5_check MODEL REF.safetensors|- [--chunk N] [--layers] [--dump FILE] [--cpu] [--mmap] [--stream GB] [--steps N] [--ppl TEXT N_CTX N_CHUNKS]";
+    let usage = "usage: glm5_check MODEL REF.safetensors|- [--chunk N] [--layers] [--dump FILE] [--cpu] [--mmap] [--stream GB] [--steps N] [--prompt-tokens N] [--ppl TEXT N_CTX N_CHUNKS]";
     let model = args.next().context(usage)?;
     let refp = args.next().context(usage)?;
     let (mut chunk, mut cpu, mut mmap, mut layers) = (None, false, false, false);
     let mut dump: Option<String> = None;
     let mut draft: Option<(String, String)> = None;
     let (mut stream, mut steps, mut ppl) = (None::<f64>, None::<usize>, None::<(String, usize, usize)>);
+    let mut prompt_tokens = 16usize;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--stream" => stream = Some(args.next().context("--stream GB")?.parse()?),
             "--steps" => steps = Some(args.next().context("--steps N")?.parse()?),
+            "--prompt-tokens" => prompt_tokens = args.next().context("--prompt-tokens N")?.parse()?,
             "--ppl" => {
                 let f = args.next().context("--ppl TEXT N_CTX N_CHUNKS")?;
                 let n = args.next().context("--ppl TEXT N_CTX N_CHUNKS")?.parse()?;
@@ -226,7 +228,7 @@ fn main() -> Result<()> {
         );
         if let Some(n) = steps {
             let mut sess = m.new_session();
-            let ids: Vec<u32> = (0..16).map(|i| 1000 + 37 * i).collect();
+            let ids: Vec<u32> = (0..prompt_tokens as u32).map(|i| 1000 + 37 * i).collect();
             let t0 = std::time::Instant::now();
             let mut next = argmax(&m.forward(&mut sess, &ids));
             println!("prompt of {}: {:.1}s; {}", ids.len(), t0.elapsed().as_secs_f64(), memory(&m));
