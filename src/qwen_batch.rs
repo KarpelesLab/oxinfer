@@ -168,7 +168,8 @@ impl QwenModel<'_> {
     /// tokens ([`crate::gpu::decode::DecodePlan::step_rows`]: the exact multi-token kernels,
     /// each session's attention on its own cache); on the CPU, [`Self::forward_hidden_batch`]
     /// (bit for bit the one-token steps) and the head over all rows. Sessions the batched paths
-    /// do not take (interventions, captures, streamed weights, lightning attention; Qwen4 on a
+    /// do not take (interventions, captures, streamed weights except on a device whose plans
+    /// enter streamed units for rows, `streamed_rows`; lightning attention; Qwen4 on a
     /// device whose plans have no [`crate::gpu::decode::DecodePlan::step_rows_capture`]) run
     /// one after the other. Gated DeltaNet layers run on each row's own recurrent states;
     /// Qwen4's rows also take their own n-gram rows, indexer keys and selections
@@ -262,8 +263,10 @@ impl QwenModel<'_> {
         let b = tokens.len();
         let why = if !(2..=8).contains(&b) {
             Some("more rows than a plan's")
-        } else if self.stream.is_some() {
+        } else if self.stream.is_some() && (self.exp.is_some() || !streamed_rows()) {
             Some("streamed weights")
+        } else if self.choosing_device() && !self.stream_choice.measuring() && !self.stream_choice.want_gpu() {
+            Some("streamed experts: steps measured faster on the host")
         } else if self.lamq_head.is_some() {
             Some("a LookAtMyQuant pack: one-token plans only")
         } else if crate::gpu::decode::check() {
@@ -295,7 +298,8 @@ impl QwenModel<'_> {
             }
             return l;
         }
-        let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b))?;
+        // (Streamed weights: the exact rows, the plans that enter units.)
+        let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b) && self.stream.is_none())?;
         let _timer = prof::start(Cat::Matmul);
         let cfg = &self.cfg;
         let (h, v) = (cfg.hidden_size, cfg.vocab_size);
@@ -412,6 +416,21 @@ impl QwenModel<'_> {
         let rows = split_rows(&logits[..b * v], v);
         LOGITS.with(|l| *l.borrow_mut() = logits);
         Some(self.prompt_heads(sess, &hidden, rows))
+    }
+}
+
+/// Whether the device's exact multi-token plans take a streamed model's batched rows, entering
+/// its streamed units (and the routed experts its rows choose) as a one-token step does: CUDA
+/// where the device reads the host's pages in place (`cuda::stream_units`, a DGX Spark's GB10).
+/// Elsewhere a streamed model's rows are its sessions' steps one after the other.
+fn streamed_rows() -> bool {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    {
+        crate::cuda::stream_units()
+    }
+    #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+    {
+        false
     }
 }
 
