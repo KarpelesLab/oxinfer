@@ -61,7 +61,12 @@ impl<'a> Model<'a> {
         // plan per step (see `crate::gpu::decode::Graph::units`).
         let streams = self.stream.is_some();
         // Hadamard-folded weights take their input through an `Op::Fold` first (`fold_in`).
+        // (A split's host layers' card plan: the weights sent to the card at each step.)
+        let card = crate::gpu::decode::card_graph();
         let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
+            if card {
+                return (!l.is_transient() && l.fold.is_none()).then(crate::gpu::decode::card_weight);
+            }
             if l.is_transient() {
                 return (streams && l.fold.is_none()).then(crate::gpu::decode::streamed_weight);
             }
@@ -282,10 +287,11 @@ impl<'a> Model<'a> {
         let rlogits = g.buf(n_exp.max(1));
         let sel = g.buf((2 * top_k).max(1));
         let eact = g.buf((top_k * e_inter).max(1));
-        // KV cache slots: the layers that own a cache, in layer order (as `Session::caches`).
+        // KV cache slots: the layers that own a cache, in layer order (as `Session::caches`; a
+        // split's host layers' card plan, of those layers only).
         let mut slot = vec![usize::MAX; nl];
         for (l, layer) in self.layers.iter().enumerate() {
-            if layer.own_kv && (!hybrid || l >= from) {
+            if layer.own_kv && (!hybrid || l >= from) && (!card || l < upto) {
                 slot[l] = g.kv.len();
                 g.kv.push((layer.n_kv, layer.hd));
                 // (The layers sharing it are of its kind: the window is theirs too.)

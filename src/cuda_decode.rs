@@ -132,6 +132,9 @@ macro_rules! args {
 #[path = "cuda_chain.rs"]
 mod chain;
 
+#[path = "cuda_card.rs"]
+mod card;
+
 /// A weight matrix as the kernels take it (`DW`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -932,6 +935,9 @@ pub(super) struct CudaPlan<'b> {
     gate: Option<crate::gpu::decode::WeakGate>,
     units: Vec<PlanUnit>,
     unit_events: Vec<*mut c_void>,
+    /// A prompt plan of a split model's host layers ([`Graph::card`]): their weights' copies
+    /// into the card's two slots at each step (`cuda_card.rs`).
+    card: Option<card::CardStream>,
 }
 
 /// Floats of new keys and values from which a step stages them under its kernels (tests: the
@@ -2563,7 +2569,9 @@ fn kv_owner(g: &Graph, layout: u64) -> u64 {
         .map(|k| k as u64)
         .or_else(|| {
             g.ops.iter().find_map(|op| match op {
-                Op::Linear { dev, .. } if !crate::gpu::decode::is_streamed(dev) => Some(*dev as *const crate::gpu::DeviceWeight as u64),
+                Op::Linear { dev, .. } if !crate::gpu::decode::is_streamed(dev) && !crate::gpu::decode::is_card(dev) => {
+                    Some(*dev as *const crate::gpu::DeviceWeight as u64)
+                }
                 _ => None,
             })
         })
@@ -3195,6 +3203,16 @@ impl CudaBackend {
                 return None;
             }
         }
+        // The host layers of a split model, their weights sent to the card at each step
+        // (`cuda_card.rs`): prompt plans only.
+        let card: std::cell::RefCell<Option<card::CardStream>> = std::cell::RefCell::new(None);
+        if g.card {
+            if !pf || streams {
+                debug("card weights: prompt plans only");
+                return None;
+            }
+            *card.borrow_mut() = Some(card::CardStream::new(self, g)?);
+        }
         let mt = tokens > 1;
         let ring = kv_rings(g, tokens);
         let kv_half = kv_fmts(g);
@@ -3361,7 +3379,7 @@ impl CudaBackend {
                 })
                 .flat_map(|ex| [Some(&ex.gate[..]), ex.up.as_deref(), Some(&ex.down[..])].into_iter().flatten())
                 .collect();
-            if !groups.is_empty() {
+            if !groups.is_empty() && !g.card {
                 self.upload_new_gguf(&groups);
             }
         }
@@ -3386,6 +3404,8 @@ impl CudaBackend {
                     .borrow_mut()
                     .extend([cw.data, cw.scales, cw.offsets].into_iter().filter(|&a| a != 0));
                 Some(cw)
+            } else if crate::gpu::decode::is_card(dev) {
+                card.borrow().as_ref()?.weight(self, w)
             } else {
                 dev.downcast_ref::<CudaWeightBox>().map(|b| b.0)
             }
@@ -3404,6 +3424,9 @@ impl CudaBackend {
                     for &(_, u) in g.units.iter().filter(|x| x.0 == i) {
                         unit_at.push((ops.len(), u));
                     }
+                }
+                if let Some(c) = card.borrow_mut().as_mut() {
+                    c.mark(i, ops.len());
                 }
                 match *op {
                     Op::Norm {
@@ -4466,8 +4489,14 @@ impl CudaBackend {
                             if let Some(u) = &ex.up {
                                 groups.push(u);
                             }
-                            let (all, r) = self.upload_all(&groups)?;
-                            cached.push(r);
+                            let all = match card.borrow().as_ref() {
+                                Some(c) => c.weights(self, &groups)?,
+                                None => {
+                                    let (all, r) = self.upload_all(&groups)?;
+                                    cached.push(r);
+                                    all
+                                }
+                            };
                             let mut tab = |ws: &[CudaWeight], n_in: usize| -> Option<u64> {
                                 let t: Vec<Wg> = ws
                                     .iter()
@@ -4554,8 +4583,14 @@ impl CudaBackend {
                             if let Some(u) = &ex.up {
                                 groups.push(u);
                             }
-                            let (all, r) = self.upload_all(&groups)?;
-                            cached.push(r);
+                            let all = match card.borrow().as_ref() {
+                                Some(c) => c.weights(self, &groups)?,
+                                None => {
+                                    let (all, r) = self.upload_all(&groups)?;
+                                    cached.push(r);
+                                    all
+                                }
+                            };
                             let mut tab = |ws: &[WeightRef], cws: &[CudaWeight], n_in: usize| -> Option<(super::GgKernels, u64)> {
                                 let both: Vec<(super::GgKernels, Wg)> = ws
                                     .iter()
@@ -4635,11 +4670,14 @@ impl CudaBackend {
                                     part_ops.push(ops.len());
                                     self.part_weights(g.gate.as_deref()?, u, &groups)?
                                 }
-                                None => {
-                                    let (all, r) = self.upload_all(&groups)?;
-                                    cached.push(r);
-                                    all
-                                }
+                                None => match card.borrow().as_ref() {
+                                    Some(c) => c.weights(self, &groups)?,
+                                    None => {
+                                        let (all, r) = self.upload_all(&groups)?;
+                                        cached.push(r);
+                                        all
+                                    }
+                                },
                             };
                             let mut tab = |ws: &[CudaWeight]| -> Option<(super::GgKernels, u64)> {
                                 let t: Vec<Wg> = ws.iter().map(|cw| Wg::of(cw).map(|(_, w)| w)).collect::<Option<_>>()?;
@@ -4772,11 +4810,14 @@ impl CudaBackend {
                                 part_ops.push(ops.len());
                                 self.part_weights(g.gate.as_deref()?, u, &groups)?
                             }
-                            None => {
-                                let (all, r) = self.upload_all(&groups)?;
-                                cached.push(r);
-                                all
-                            }
+                            None => match card.borrow().as_ref() {
+                                Some(c) => c.weights(self, &groups)?,
+                                None => {
+                                    let (all, r) = self.upload_all(&groups)?;
+                                    cached.push(r);
+                                    all
+                                }
+                            },
                         };
                         let mut tab = |ws: &[CudaWeight]| -> Option<u64> {
                             let t: Vec<Dw> = ws.iter().map(Dw::of).collect();
@@ -5214,7 +5255,9 @@ impl CudaBackend {
             graph: Default::default(),
             graph_seen: Default::default(),
             // (Streamed units are entered between their launches: no graphs.)
-            graph_off: std::cell::Cell::new(!units.is_empty() || std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0")),
+            graph_off: std::cell::Cell::new(
+                !units.is_empty() || card.borrow().is_some() || std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0"),
+            ),
             ran: AtomicBool::new(false),
             kv_stream: {
                 let mut st: *mut c_void = std::ptr::null_mut();
@@ -5348,6 +5391,11 @@ impl CudaBackend {
             },
             unit_events,
             units,
+            card: card.into_inner().map(|mut c| {
+                c.mark(usize::MAX, ops_len);
+                c.built();
+                c
+            }),
         })
     }
 }
@@ -9191,11 +9239,16 @@ impl CudaPlan<'_> {
             });
         let recording = second && be.graph_begin();
         let mut units = UnitRun::new(self);
+        // (A card plan's layers: each one's weights into its slot, the next one's under it.)
+        let mut card = match self.card.as_ref().map(|c| c.run()) {
+            Some(None) => return false,
+            r => r.flatten(),
+        };
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
             }
-            if units.as_mut().is_some_and(|u| !u.at(i, t)) {
+            if units.as_mut().is_some_and(|u| !u.at(i, t)) || card.as_mut().is_some_and(|c| !c.at(i)) {
                 return false;
             }
             self.before_op(i, end);
@@ -9301,7 +9354,7 @@ impl CudaPlan<'_> {
             }
             return false;
         }
-        if units.as_mut().is_some_and(|u| !u.finish()) {
+        if units.as_mut().is_some_and(|u| !u.finish()) || card.take().is_some_and(|c| !c.finish()) {
             return false;
         }
         if replayed && queue {
@@ -9660,6 +9713,10 @@ impl DecodePlan for CudaPlan<'_> {
 
     fn device_bytes(&self) -> Option<(usize, usize)> {
         Some((self.arena_bytes, self.kvout.1 * 4))
+    }
+
+    fn card_bytes(&self) -> usize {
+        self.card.as_ref().map_or(0, |c| c.bytes())
     }
 
     fn kv_copies_held(&self) -> Option<u64> {

@@ -586,6 +586,12 @@ pub struct Graph<'a> {
     /// plane). CUDA's plans take it (`cuda_decode.rs`); the other backends' kernels round
     /// nothing to int8.
     pub act_planes: usize,
+    /// A prompt plan whose weights are not the device's (the host layers of a model split
+    /// between host and device, [`card_scope`]): its linear ops carry [`card_weight`] and its
+    /// routed experts' matrices are the host's; the plan sends each layer's ([`Graph::units`])
+    /// to the card at every step, the next layer's under this one's kernels. CUDA's prompt
+    /// plans only (the others decline such a graph).
+    pub card: bool,
 }
 
 /// The weight streamer as a decode plan sees it (see [`Graph::units`]).
@@ -682,6 +688,154 @@ pub fn is_streamed(dev: &DeviceWeight) -> bool {
     dev.is::<StreamedWeight>()
 }
 
+/// The device state of a weight a prompt plan sends to the card at each step ([`Graph::card`]):
+/// a marker, the weight has no copy on the device.
+pub struct CardWeight;
+
+/// [`CardWeight`] as a [`DeviceWeight`].
+pub fn card_weight() -> &'static DeviceWeight {
+    static W: std::sync::OnceLock<DeviceWeight> = std::sync::OnceLock::new();
+    W.get_or_init(|| Box::new(CardWeight))
+}
+
+/// Whether `dev` is [`card_weight`].
+pub fn is_card(dev: &DeviceWeight) -> bool {
+    dev.is::<CardWeight>()
+}
+
+thread_local! {
+    /// Inside [`card_scope`]: graphs are built for plans that send their weights to the card.
+    static CARD_GRAPH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Builds `f`'s graphs as [`Graph::card`] graphs: the models' graph builders give their
+/// linear layers' weights as [`card_weight`] (no device copy made, [`card_graph`]) and the
+/// graphs come out marked.
+pub fn card_scope<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CARD_GRAPH.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(CARD_GRAPH.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether graphs built now are [`Graph::card`] graphs ([`card_scope`]).
+pub fn card_graph() -> bool {
+    CARD_GRAPH.with(|c| c.get())
+}
+
+/// Whether a model split between host and device keeps a prompt plan of its host layers whose
+/// weights go to the card at each step ([`Graph::card`], [`card_front`]), counted in the
+/// split's room (`OXINFER_GPU_CARD=0`: none, the host runs those layers of every prompt).
+pub(crate) fn card_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_GPU_CARD").map_or(true, |v| v != "0"))
+}
+
+/// [`card_min`]'s tokens set by a test (0: unset).
+static CARD_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the fewest tokens of a prompt whose host layers run on the card (tests; None: the
+/// default or `OXINFER_GPU_CARD_MIN`).
+pub fn set_card_min(tokens: Option<usize>) {
+    CARD_MIN.store(tokens.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The fewest tokens of a prompt whose host layers run on the card ([`card_front`]); shorter
+/// prompts run them on the host (`OXINFER_GPU_CARD_MIN=N`).
+pub(crate) fn card_min() -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    match CARD_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => ENV
+            .get_or_init(|| std::env::var("OXINFER_GPU_CARD_MIN").ok().and_then(|v| v.parse().ok()))
+            .unwrap_or(CARD_MIN_TOKENS)
+            .max(1),
+        n => n,
+    }
+}
+
+/// [`card_min`]'s default.
+const CARD_MIN_TOKENS: usize = 256;
+
+/// Tokens of prompts whose host layers ran on the device ([`card_front`]).
+static CARD_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tokens of prompts whose host layers ran on the device (their weights sent to it at each
+/// step) so far (tests).
+pub fn card_tokens() -> u64 {
+    CARD_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host layers `0..from` of a split model's prompt on the device ([`Graph::card`]'s plan
+/// `plan`), chunk by chunk from position `pos`: `x` the input rows (`[t, n_in]`), `rope(pos,
+/// m)` a step's `rope_cs`, `kv` and `states` the host layers' caches and recurrent states. A
+/// slot of its own holds the device copies of those layers' caches for the pass and is freed
+/// after it; `others` (the session's slot of the device layers) gives up its copies when the
+/// pass has no room for its own ([`beside`]). The residual stream entering layer `from` of the
+/// tokens the device ran (`[c, h]`) and `c`, the tokens of the chunks it ran (a chunk it failed
+/// left the caches and states as before it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn card_front<'c>(
+    plan: &dyn DecodePlan,
+    pos: usize,
+    x: &[f32],
+    n_in: usize,
+    h: usize,
+    rope: &dyn Fn(usize, usize) -> Vec<f32>,
+    kv: &mut [&'c mut crate::model::LayerCache],
+    states: &mut [&'c mut [f32]],
+    others: &mut Slot,
+) -> (Vec<f32>, usize) {
+    let t = x.len() / n_in.max(1);
+    let n = plan.tokens().max(1);
+    let mut out = crate::kernels::zeros(t * h);
+    let mut slot = Slot(None);
+    let t0 = crate::clock::Instant::now();
+    let mut c = 0;
+    beside(&mut [others], || {
+        while c < t {
+            let m = n.min(t - c);
+            let cs = rope(pos + c, m);
+            let ok = plan.step(
+                &mut slot,
+                Step {
+                    pos: pos + c,
+                    t: m,
+                    rope_cs: &cs,
+                    x: &x[c * n_in..(c + m) * n_in],
+                    x2: &[],
+                    kv: &mut *kv,
+                    states: &mut *states,
+                    hidden: &mut out[c * h..(c + m) * h],
+                    logits: None,
+                    params: None,
+                    capture: None,
+                    scratch: false,
+                    states_kept: c > 0,
+                },
+            );
+            if !ok {
+                break;
+            }
+            c += m;
+        }
+    });
+    drop(slot);
+    out.truncate(c * h);
+    CARD_TOKENS.fetch_add(c as u64, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!(
+            "[hybrid prompt of {t} tokens: the host layers on the device, their weights sent to it: {} tokens in {:.0} ms]",
+            c,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    (out, c)
+}
+
 /// Per KV cache of `g`, the rows of a ring that may stand for its device copy (0: a row per
 /// position): for the caches of sliding layers ([`Graph::kv_window`]) whose every reader attends
 /// over that window (`Op::Attend`, no draft block; not QSA's), the window and `slack` rows more
@@ -749,6 +903,7 @@ impl<'a> Graph<'a> {
             embed2: None,
             layout_key: None,
             act_planes: 0,
+            card: card_graph(),
         }
     }
 
@@ -1013,6 +1168,11 @@ pub trait DecodePlan: Send + Sync {
     /// where the backend does not say.
     fn device_bytes(&self) -> Option<(usize, usize)> {
         None
+    }
+    /// The device bytes a plan of a [`Graph::card`] graph keeps for the weights it sends to the
+    /// card (its two slots; 0 for other plans), beside [`Self::device_bytes`].
+    fn card_bytes(&self) -> usize {
+        0
     }
     /// The bytes of the device copies of the KV caches that the sessions of this plan's model
     /// hold now (all of that model's plans' sessions, not another model's); None where the
@@ -2076,6 +2236,12 @@ pub(crate) struct HybridRoom {
     pub margin: u64,
     /// Per layer, its keys and values in the plans' buffers (0 without a cache).
     pub kv_out: Vec<u64>,
+    /// The room counts a prompt plan of the host layers whose weights go to the card
+    /// ([`Self::with_card`]): the split builds one.
+    pub card: bool,
+    /// The prompt plan's buffers but its keys and values (what a prompt plan of other layers
+    /// of the model takes again: the same activations).
+    pub prompt_own: u64,
 }
 
 impl HybridRoom {
@@ -2087,6 +2253,8 @@ impl HybridRoom {
         let fixed = Self {
             margin: HYBRID_MARGIN,
             kv_out: vec![0; rows.len()],
+            card: false,
+            prompt_own: 0,
         };
         let Some((sa, sk)) = step.and_then(|p| p.device_bytes()) else {
             return fixed;
@@ -2104,6 +2272,37 @@ impl HybridRoom {
         Self {
             margin: HYBRID_RESERVE + own(pa, pk) + own(sa, sk) * (1 + HYBRID_VERIFY_TOKENS as u64),
             kv_out: rows.iter().map(|&r| (8 * r * tokens) as u64).collect(),
+            card: false,
+            prompt_own: own(pa, pk),
+        }
+    }
+
+    /// The room beside a prompt plan of the host layers whose weights go to the card at each
+    /// step ([`Graph::card`]): its buffers (the device's prompt plan's again: the same
+    /// activations, [`Self::prompt_own`]) and two slots of `slot` bytes each (the largest
+    /// layer's weights) count beside the plans, and every layer's keys and values in the prompt
+    /// plans' buffers: a host layer's are the card plan's, a device layer's the device plan's,
+    /// the same bytes wherever the split falls (so none per layer). Unchanged where the
+    /// backend does not say what a prompt plan takes.
+    pub fn with_card(self, slot: u64) -> Self {
+        if self.prompt_own == 0 {
+            return self;
+        }
+        let own = self.prompt_own + 2 * slot;
+        let kv: u64 = self.kv_out.iter().sum();
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid room: {} MB for the host layers' prompt plan on the card (its buffers, two slots of {} MB), {} MB for every layer's keys and values in the prompt plans]",
+                own >> 20,
+                slot >> 20,
+                kv >> 20
+            );
+        }
+        Self {
+            margin: self.margin + own + kv,
+            kv_out: vec![0; self.kv_out.len()],
+            card: true,
+            prompt_own: self.prompt_own,
         }
     }
 
@@ -2242,6 +2441,43 @@ pub(crate) fn hybrid_split(
         );
     }
     Some((from, room))
+}
+
+/// A split [`hybrid_split`] decided (`from`, `room`) with the host layers' prompt plan whose
+/// weights go to the card ([`HybridRoom::with_card`], slots of `slot` bytes) counted too, with
+/// `OXINFER_GPU_CARD` on: the first device layer on a card with `free` bytes free (`layer`,
+/// `head`, `resident` as [`hybrid_split`] takes them), and that room. The split decided when
+/// counting it would leave the device fewer than the fewest layers of a split.
+pub(crate) fn hybrid_with_card(
+    (from, room): (usize, HybridRoom),
+    free: u64,
+    layer: &[u64],
+    head: u64,
+    resident: &(Vec<u64>, u64),
+    slot: u64,
+) -> (usize, HybridRoom) {
+    if !card_on() || room.prompt_own == 0 {
+        return (from, room);
+    }
+    let n = layer.len();
+    let with = room.clone().with_card(slot);
+    let counted = with.with_layers(layer);
+    let at = hybrid_from(
+        &hybrid_less(&counted, &resident.0),
+        n,
+        (free + resident.1).saturating_sub(with.margin + head),
+    );
+    // (A card plan that would leave the device fewer than the fewest layers of a split: none,
+    // the split of before.)
+    let keep = hybrid_last(n, None).is_some_and(|last| at <= last);
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!(
+            "[hybrid room: {} MB besides the layers with the host layers' card plan: layers {at}.. on the device{}]",
+            with.margin >> 20,
+            if keep { "" } else { ", too few: no card plan" }
+        );
+    }
+    if keep { (at, with) } else { (from, room) }
 }
 
 /// The room the whole model's plans take ([`HybridRoom::measure`] on the plans `whole` builds,
@@ -2848,6 +3084,46 @@ mod hybrid_tests {
     /// and per layer with a cache its keys and values in the prompt and verification plans'
     /// buffers (measured on the last layer's plans); the fixed margin where the backend does
     /// not say; a model that fits with room to spare is not probed.
+    #[test]
+    fn a_card_plan_counts_its_buffers_slots_and_every_layers_keys() {
+        const MB: usize = 1 << 20;
+        let rows = [0usize, 1024, 0, 512];
+        let step = Sized {
+            arena: 10 * MB + 8 * 512,
+            kv: 8 * 512,
+            tokens: 1,
+        };
+        let prompt = Sized {
+            arena: 300 * MB + 8 * 512 * 512,
+            kv: 8 * 512 * 512,
+            tokens: 512,
+        };
+        let room = HybridRoom::measure(Some(&step), Some(&prompt), &rows);
+        assert_eq!(room.prompt_own, 300 * MB as u64);
+        let kv: u64 = room.kv_out.iter().sum();
+        let slot = 64 * MB as u64;
+        let c = room.clone().with_card(slot);
+        assert!(c.card && !room.card);
+        assert_eq!(c.margin, room.margin + 300 * MB as u64 + 2 * slot + kv);
+        assert_eq!(c.kv_out, vec![0; 4]);
+        // (Not where the backend does not say what a prompt plan takes.)
+        let fixed = HybridRoom::measure(None, None, &rows);
+        assert!(!fixed.clone().with_card(slot).card);
+        // The split with it: what the card plan takes goes from the device's layers.
+        let gb = 1u64 << 30;
+        let layer = [gb; 4];
+        let none_held = (vec![0; 4], 0);
+        let free = 3 * gb + room.margin + c.margin - room.margin + 64 * MB as u64;
+        let (from, r) = hybrid_with_card((1, room.clone()), free, &layer, 0, &none_held, slot);
+        assert!(r.card);
+        assert_eq!(from, 1);
+        let (from, r) = hybrid_with_card((0, room.clone()), free - gb, &layer, 0, &none_held, slot);
+        assert_eq!((from, r.card), (2, true));
+        // Fewer than the fewest layers of a split with it: the split of before.
+        let (from, r) = hybrid_with_card((3, room.clone()), c.margin - gb / 2, &layer, 0, &none_held, slot);
+        assert_eq!((from, r.card), (3, false));
+    }
+
     #[test]
     fn the_room_a_split_leaves_follows_the_plans() {
         const MB: usize = 1 << 20;

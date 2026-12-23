@@ -70,6 +70,10 @@ fn run(dir: &Path, p: &[u32], card: u64, spike: Option<u64>) -> (usize, u64, u64
 
 #[test]
 fn hybrid_split_holds_what_it_runs() {
+    // (The split's room without the host layers' card plan, whose buffers and slots take
+    // most of a test's card: `tests/cuda_hybrid_card.rs` checks the split with it.)
+    // SAFETY: first thing in the process's only test, before any other thread reads it.
+    unsafe { std::env::set_var("OXINFER_GPU_CARD", "0") };
     let dir = oxinfer::testdir::path("cuda-hybrid-release");
     oxinfer::qwen::tiny::write_dense_device_layers(&dir, LAYERS).unwrap();
     let p = prompt(45, 3);

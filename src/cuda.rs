@@ -966,6 +966,12 @@ dlsym::library! {
             pub fn cuEventElapsedTime(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> c_int;
             #[optional]
             pub fn cuEventDestroy_v2(event: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuStreamDestroy_v2(stream: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuMemHostRegister_v2(p: *mut c_void, bytes: usize, flags: u32) -> c_int;
+            #[optional]
+            pub fn cuMemHostUnregister(p: *mut c_void) -> c_int;
             pub fn cuFuncSetAttribute(f: *mut c_void, attrib: c_int, value: c_int) -> c_int;
             pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
             #[optional]
