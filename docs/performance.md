@@ -1165,6 +1165,77 @@ session keeps for its rewind (`GpuRec`) outlived the model at the exit of a run 
 lookup, and its streamer's reader then read the files while they were unmapped (a segfault in
 `Inner::load_spans`). Once the streamer is gone a plan's steps run without entering units.
 
+### Streamed units on a DGX Spark: MoE layers, 8-bytes-off safetensors, batched rows (December 23)
+
+Three cases the first version declined (the steps then the host's) now run on the device:
+
+- **Routed experts.** A streamed MoE layer's experts are on-demand parts of its unit
+  (`UnitGate::part_count`). The plan's expert tables point into the mapping (`host_weight` per
+  expert, inside its part's memory; no copy, which would read all 17.6 GB of Qwen3-30B-A3B's
+  experts). Before a layer's expert kernels the step copies its tokens' routing back (`k` ids a
+  token, after the router: the one wait for the device per routed layer, as the host learns its
+  own routing), enters the chosen experts (`need_parts`: part cache or a priority read) and
+  launches; a unit with experts is left once an event after its last kernel completed, as a
+  streamed one, so its parts stay in use until the device ran them (`UnitRun::parts`).
+- **bf16 data 8 bytes off 16** (a safetensors header of the wrong length: Qwen3-4B's first two
+  shards). The bf16 chunk load (`WC<0>::load`) takes the 16 bytes as two 8-byte loads when the
+  matrix starts off 16 (a warp-uniform branch: every row of a matrix has its start's alignment),
+  the same values in the same order, so the same bits; `host_weight` takes bf16 data 8-byte aligned.
+- **Batched rows.** A streamed model's `forward_batch` runs its sessions as the rows of one step of
+  the exact multi-token plan (never the fast one), which enters units and experts as a one-token
+  step does (`step_rows_impl`: `UnitRun::at(i, rows)`); before, its sessions stepped one after
+  the other. Off where `cuda::stream_units` is false, for Qwen4, and for a streamed MoE model whose
+  device choice settled on the host.
+
+Exactness (`tests/cuda_streamed_units.rs`, GB10): the tiny Qwen3 MoE (16 experts, 4 a token) as
+Q8_0 and as Q4_K with Q8_0 down experts, the tiny Qwen3 as bf16 safetensors with its data 8 and 0
+bytes off 16, and the tiny Qwen3 GGUFs as before, streamed with no resident layer and half of them:
+every one-token step (24 prompt tokens, 8 greedy) and every batched row (3 sessions, 6 steps) is
+the held model's one-token step bit for bit, and the MoE steps entered experts as parts. Qwen3-30B-A3B
+below: the 48-token greedy text was the same with the host's steps, the device's at 6 and 10 GB and
+the file held whole. `ROWS_CHECK=1` rows (4 sessions, 8 steps) against one-token steps: 0 of 40
+tokens differ, largest logit difference 0, on Qwen3-30B-A3B at 10 GB and Qwen3-4B at 4 GB.
+
+Qwen3-30B-A3B Q4_K_M (18.6 GB: 0.77 GB dense, resident at every budget; 17.6 GB of experts on
+demand), DGX Spark (its live server idle), 48 greedy tokens after a 117-token prompt, `oxinfer
+--model Qwen3-30B-A3B-Q4_K_M.gguf --prompt ... --temp 0 --max-tokens 48 --no-draft --prompt-cache
+none --no-lookup --stream --cache-budget-gb B --stream-threads 8 --stream-gpu off|on`, the two
+alternated three times (decode seconds; storage reads over the 48 tokens):
+
+| budget | `--stream-gpu off` (host steps) | `--stream-gpu on` (streamed units) |
+|---|---|---|
+| 6 GB | 5.75 / 5.74 / 5.76 s (8.3 tok/s), 9.45-9.50 GB read | 5.14 / 5.10 / 5.18 s (9.3 tok/s), 9.37 GB read |
+| 10 GB | 3.34 / 1.48 / 1.43 s (32.5 tok/s), 3.66 / 0.21 / 0.12 GB | 1.44 / 1.27 / 1.18 s (37.8 tok/s), 0.51 / 0.13 / 0.13 GB |
+| 14 GB | 1.33 / 1.35 / 1.23 s (36.2 tok/s), 0.01-0.06 GB | 0.98 / 0.96 / 0.96 s (50.0 tok/s), 0.01-0.02 GB |
+
+(The first host run at 10 GB followed the 6 GB runs, so its part cache started a third empty.)
+The same file held whole: 0.51 s, 93.6 tok/s on the device. Before, these steps were the host's
+(the first column).
+
+The cost of the 8-byte loads, Qwen3-4B bf16 safetensors (8.0 GB) against a copy whose headers were
+padded to put the data on 16 (`examples/rows_bench.rs`, `OXINFER_ROWS_STREAM=4
+OXINFER_ROWS_STREAM_KEEP=1 OXINFER_ROWS_CTX=64`, 32 steps: 3.03 GB resident as device copies,
+5.02 GB read in place from the page cache every step, nothing from storage; alternated three
+times): 1 row 50.55 / 50.67 / 50.45 ms 8 bytes off against 46.70 / 46.69 / 46.68 ms aligned (8%),
+4 rows 51.85 / 51.85 / 51.75 against 48.17 / 48.14 / 48.10 ms. The branch costs aligned matrices
+nothing measurable: the aligned copy held in memory (`OXINFER_ROWS_CTX=64`, no streaming), before
+and after the change alternated three times, 1 row 35.48 / 35.69 / 35.71 against 35.43 / 35.50 /
+35.50 ms, 4 rows 37.47 / 37.50 / 37.58 against 37.86 / 37.72 / 37.69 ms; streamed aligned in place
+47.14-47.18 against 46.65-46.74 ms. (An aligned copy of each streamed unit at stream time would
+move its 5 GB a step on the host.)
+
+Batched rows of streamed models (`OXINFER_ROWS_STREAM=GB OXINFER_ROWS_CTX=64`, mean ms a step;
+two runs agreed within 1%):
+
+| model, budget | rows | before (one after the other) | rows of one device step |
+|---|---|---|---|
+| Qwen3-4B bf16 (8 bytes off), 4 GB, units kept cached | 4 | 188.4-188.6 ms (aligned copy) | 51.8 ms, 77.2 tok/s |
+| Qwen3-4B bf16 (8 bytes off), 4 GB, 5.02 GB from storage a step | 1 / 2 / 4 / 8 | 1.37-1.39 s a session | 1.36-1.39 s whatever the rows: 0.7 / 1.5 / 2.9 / 5.9 tok/s |
+| Qwen3-30B-A3B, 10 GB | 1 / 2 / 4 / 8 | host rows: 20.0 / 15.8 / 23.9 / 34.4 tok/s | 21.7 / 20.3 / 31.2 / 43.3 tok/s |
+
+The MoE steps vary with the experts the part cache misses (best 16-17 ms for one row against a
+mean of 46-51 ms); more rows route to more experts, so they read more.
+
 ## Models larger than the card (December 22)
 
 A Qwen-path model whose weights do not fit a discrete CUDA card had no plan there: the decode

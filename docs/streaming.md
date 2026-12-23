@@ -179,8 +179,8 @@ wrapped without copying) a 1138-token prompt on Q4_K_P at 6 GB / 2 GB/s took 13.
 With Metal, streamed Qwen3.5 / 3.8 models (dense, MoE and Qwen3.8-Flash-Next) and Gemma 4 / Gemma 3
 (dense, E2B / E4B with their per-layer embedding projection as a unit, 26B-A4B with its routed
 experts) decode on the GPU too, single tokens and multi-token MTP / DSpark verification alike (`--stream-gpu auto|on|off`, engine and
-C API key `stream_gpu`, `gpu::set_stream_decode`). With CUDA, dense streamed models decode on
-the GPU where it reads the host's pageable memory in place (a DGX Spark's GB10,
+C API key `stream_gpu`, `gpu::set_stream_decode`). With CUDA, streamed models (dense and MoE)
+decode on the GPU where it reads the host's pageable memory in place (a DGX Spark's GB10,
 `cuda::stream_units`; see "CUDA (DGX Spark)" below); on a card with memory of its own a model
 whose decoder layers stream decodes on the host
 ([why](performance.md#streamed-weights-and-cuda-decode-plans-december-23)). On Metal:
@@ -237,18 +237,31 @@ read a streamed matrix where the mapping has it (`CudaBackend::host_weight`, no 
 resident layers keep their device copies as without streaming. A step enters each unit before its
 first kernel launches (waiting for the reader if needed); a resident unit is left once its kernels
 are launched, a streamed one once an event after its last kernel completed, at most two in
-flight, so the evictor can drop its pages while the GPU runs the next units. One-token and
-multi-token (verification) decode plans; no CUDA graphs and no greedy chains for such plans (the
-units are entered between launches); prompts keep their host passes with the device's products.
+flight, so the evictor can drop its pages while the GPU runs the next units. Routed experts stay
+on-demand parts of their layer and are never copied to the device (a copy would read every
+expert of the model): the plan's expert tables point into the mapping, and before a layer's
+expert kernels the step reads its tokens' routing back (a copy of a few bytes that waits for the
+router, once per routed layer: the host learns the choice as its own steps do), enters the chosen
+experts (`UnitGate::need_parts`: from the part cache or read with priority) and launches; the layer
+is left once the device ran them. One-token and multi-token (verification) decode plans, and a
+streamed model's batched rows (several sessions as the rows of one step of the exact multi-token
+plan, which enters units and experts as a one-token step does; elsewhere a streamed model's rows
+are its sessions' steps one after the other); no CUDA graphs and no greedy chains for such plans
+(the units are entered between launches); prompts keep their host passes with the device's
+products. A streamed MoE model whose device is measured (`--stream-gpu auto`) and settled on the
+host keeps its batched rows there too.
 A plan holds the streamer weakly (`UnitGate::weak`): a verification plan a session keeps past its
 model must not keep the reader running while the files are unmapped (that crashed the exit of a
-streamed run with prompt lookup). Declined, the steps then being the host's
-(`OXINFER_GPU_PLAN_DEBUG=1` says why): a card with memory of its own (each streamed layer would
-cross the bus every token), `OXINFER_CUDA_STREAM_UNITS=0`, matrices not 16-byte aligned (the
-kernels' loads: GGUF data is 32-byte aligned; a safetensors file whose header leaves its data 8
-bytes off is not), routed experts in a streamed layer (streamed MoE models keep the host's
-steps). The one-token steps are the bits of the same model held in memory
-(`tests/cuda_streamed_units.rs`: the same kernels over the same bytes).
+streamed run with prompt lookup). Matrices are read where the file has them: GGUF data is 32-byte
+aligned; a safetensors file whose header leaves its data 8 bytes off 16 (as Qwen3-4B's first two
+shards do) has its bf16 rows loaded as two 8-byte halves where the kernels take 16 bytes
+otherwise (the same values, so the same bits; 8% slower over the in-place matrices, below).
+Declined, the steps then being the host's (`OXINFER_GPU_PLAN_DEBUG=1` says why): a card with
+memory of its own (each streamed layer would cross the bus every token),
+`OXINFER_CUDA_STREAM_UNITS=0`, other formats not 16-byte aligned, routed experts that are not
+parts of their unit. The one-token steps and the batched rows are the bits of the same model held
+in memory (`tests/cuda_streamed_units.rs`: the same kernels over the same bytes; the tiny Qwen3 as
+GGUF and as 8-bytes-off bf16 safetensors, the tiny Qwen3 MoE as GGUF).
 
 Qwen3.8-27B UD-Q4_K_M (16.6 GB) on a DGX Spark, 48 greedy tokens after a 91-token prompt,
 `--stream --cache-budget-gb B --stream-threads 8 --no-lookup`, `--stream-gpu off` and `on`
@@ -266,6 +279,31 @@ for it (the GPU's steps 95% stalled); with little to read the GPU's compute show
 GPU's runs also read less: a streamed unit is left only once the GPU ran it, by when the reader
 has often taken it up again for the next pass, and the evictor then leaves it cached (7.6-9.5 GB
 read over the 48 tokens against 20.3-20.8 GB).
+
+Streamed MoE on the same Spark: Qwen3-30B-A3B Q4_K_M (18.6 GB; its dense part, 0.77 GB, resident
+at every budget, the 17.6 GB of routed experts read on demand into a part cache of the budget less
+that and the read-ahead window), 48 greedy tokens after a 117-token prompt, the same command,
+`--stream-gpu off` and `on` alternated three times (decode medians):
+
+| budget | part cache | CPU steps | GPU steps |
+|---|---|---|---|
+| 6 GB | 4.42 GB | 5.75 s, 8.3 tok/s | 5.14 s, 9.3 tok/s |
+| 10 GB | 8.42 GB | 1.48 s, 32.5 tok/s | 1.27 s, 37.8 tok/s |
+| 14 GB | 12.42 GB | 1.33 s, 36.2 tok/s | 0.96 s, 50.0 tok/s |
+
+At 6 GB both wait for the experts the cache misses (9.4-9.5 GB read over the 48 tokens, stalled
+77% of the time on the host, 85% on the device); with the experts cached the device's steps gain
+15-38%. The file held whole decodes at 93.6 tok/s on the device: the streamed steps' remaining
+cost is the routing read back per layer and the experts entered there. The text was the same in
+every run, held or streamed, on either device.
+
+Batched rows of a streamed model on the Spark (`examples/rows_bench.rs` with
+`OXINFER_ROWS_STREAM=GB`, sessions of 64 tokens, mean ms a step): Qwen3-4B bf16 safetensors at a
+4 GB budget (5.02 GB streamed per pass from storage) takes 1.36-1.39 s a step whatever the rows,
+so 8 rows decode 5.9 tok/s where its sessions one after the other gave 0.7; Qwen3-30B-A3B at 10 GB,
+1 / 2 / 4 / 8 rows: 21.7 / 20.3 / 31.2 / 43.3 tok/s on the device, 20.0 / 15.8 / 23.9 / 34.4 on the
+host. The rows are the one-token steps' tokens and logits bit for bit (`ROWS_CHECK=1`: 0 of 40
+tokens differ, largest logit difference 0).
 
 Which device runs a step: dense models decode on the GPU. A MoE step waits for its routing once per
 layer (40 round trips per token on Qwen3.5-35B-A3B, ~1 ms each with the GPU work they wait for),
