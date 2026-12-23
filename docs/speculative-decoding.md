@@ -84,6 +84,11 @@ leaves a draft that was not asked for: there a verification pass costs a plain s
 ([measured on the 1214 weights](deepseek-v4.md#the-v41-draft-on-the-real-weights)); `--draft auto`
 drafts anyway.
 
+GLM-5.4 takes Inferact's DFlash-2 draft (`--draft Inferact/GLM-5.4-DFlash2`, or `--draft auto`
+for its releases; never unasked), which reads the target's streams by slot, the looped layers
+counted once per cycle, and GLM-5.3 a draft of the same kind; not GLM-5.3-Flash, whose KDA
+layers cannot go back over a rejected draft ([GLM-5.4's draft](glm.md#the-dflash-2-draft)).
+
 A draft that was not asked for never stops a model from loading. When the draft found beside the
 model (or fetched with it) cannot be read or does not fit the model (a file cut short, another
 architecture, a tensor of another name or size, a target layer the model does not have), the

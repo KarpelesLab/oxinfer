@@ -5,7 +5,12 @@
 //!
 //! ```text
 //! glm5_check MODEL REF.safetensors [--chunk N] [--layers] [--dump FILE] [--cpu] [--mmap]
+//!     [--draft DRAFT_DIR DRAFT_REF.safetensors]
 //! ```
+//!
+//! `--draft` checks a DFlash-2 draft (`tools/glm_loop_dflash2_tiny.py`): the target features it
+//! reads at the prompt's first n positions, and for the anchor at n each mask row's candidates,
+//! their selector scores and the greedy chain.
 //!
 //! With `-` for `REF.safetensors` the model is only loaded (with `--mmap`: a release's layout
 //! from sparse files holding its headers, `tools/ergo_headers.py`).
@@ -77,6 +82,7 @@ fn main() -> Result<()> {
     let refp = args.next().context(usage)?;
     let (mut chunk, mut cpu, mut mmap, mut layers) = (None, false, false, false);
     let mut dump: Option<String> = None;
+    let mut draft: Option<(String, String)> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
@@ -84,6 +90,7 @@ fn main() -> Result<()> {
             "--mmap" => mmap = true,
             "--layers" => layers = true,
             "--dump" => dump = Some(args.next().context("--dump FILE")?),
+            "--draft" => draft = Some((args.next().context("--draft DIR REF")?, args.next().context("--draft DIR REF")?)),
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
@@ -280,9 +287,65 @@ fn main() -> Result<()> {
         let hs = m.forward_mm(&mut s, &vids, &rows, &[], &mut Vec::new());
         report("video prompt", &m.logits(&hs, vids.len()), &vref, vocab);
     }
+    if let Some((ddir, dref)) = draft {
+        check_draft(&m, Path::new(&ddir), Path::new(&dref), &ids)?;
+    }
     if let Some(path) = dump {
         let bytes: Vec<u8> = ours.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(&path, bytes).with_context(|| format!("write {path}"))?;
     }
+    Ok(())
+}
+
+/// A DFlash-2 draft against `tools/glm_loop_dflash2_tiny.py`'s reference (see the header).
+fn check_draft(m: &Glm5Model, ddir: &Path, dref: &Path, ids: &[u32]) -> Result<()> {
+    use oxinfer::dspark::Dspark;
+    let st = SafeTensors::open(dref, true)?;
+    let n = i64s(&st, "draft_n")?[0] as usize;
+    let anchor = i64s(&st, "draft_anchor")?[0];
+    let fref = f32s(&st, "draft_feats")?;
+    let cref = i64s(&st, "draft_cand")?;
+    let sref = f32s(&st, "draft_scores")?;
+    let tref = i64s(&st, "draft_tokens")?;
+    let dfiles = ModelFiles::open(ddir, true)?;
+    let d = Dspark::load(ddir, &dfiles, m.cfg.hidden_size, m.cfg.vocab_size, oxinfer::model::Quant::Bf16)?;
+    d.check_layers(m.cfg.slots())?;
+    println!(
+        "draft: target layers {:?} of {} slots, block {}, windows {:?}, causal {:?}, {:?}",
+        d.cfg.target_layers,
+        m.cfg.slots(),
+        d.cfg.block_size,
+        d.cfg.windows,
+        d.cfg.causal,
+        d.cfg.dflash2
+    );
+    let mut sess = m.new_session();
+    let mut feats = Vec::new();
+    m.forward_capture(&mut sess, &ids[..n], &d.cfg.target_layers, &mut feats);
+    let fd = feats.iter().zip(&fref).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let big = fref.iter().fold(0f32, |a, b| a.max(b.abs()));
+    println!("draft features: {} values, max diff {fd:.3e} (largest value {big:.2})", fref.len());
+    let mut ds = d.new_session();
+    d.inject(&mut ds, &feats, n);
+    let k = d.cfg.max_draft();
+    let (logits, toks) = d.draft_logits(m, &mut ds, anchor, k);
+    let vocab = m.cfg.vocab_size;
+    let kk = cref.len() / k;
+    let (mut same_cands, mut max_score) = (0, 0f32);
+    for r in 0..k {
+        let row = &logits[r * vocab..(r + 1) * vocab];
+        let mut ours: Vec<u32> = (0..vocab as u32).filter(|&c| row[c as usize].is_finite()).collect();
+        let mut want = cref[r * kk..(r + 1) * kk].to_vec();
+        ours.sort();
+        want.sort();
+        same_cands += usize::from(ours == want);
+        for (j, &c) in cref[r * kk..(r + 1) * kk].iter().enumerate() {
+            max_score = max_score.max((row[c as usize] - sref[r * kk + j]).abs());
+        }
+    }
+    println!(
+        "draft: same candidates {same_cands}/{k}, max score diff {max_score:.3e}, tokens {toks:?} (reference {tref:?}): {}",
+        if toks == tref { "same" } else { "DIFFERENT" }
+    );
     Ok(())
 }

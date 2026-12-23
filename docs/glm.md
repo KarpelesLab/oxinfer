@@ -60,6 +60,10 @@ rendering of the last reply is not the tokens the model wrote (its thinking goes
 request again, starts from there instead of from the first token. A session that went back gives
 the bits of one that never went further (a unit test on the tiny models).
 
+GLM-5.3 and GLM-5.4 keep only latent and indexer caches by position, so their conversations go
+back to any position without a checkpoint (since December 24 in the engine too: a next turn or
+a regenerated reply keeps all of the cache it shares with the previous one).
+
 ## Checkpoints
 
 - The safetensors releases (zai-org/GLM-5.3-Flash and nex-agi/Nex-N2.6, 328 GB; zai-org/GLM-5.3,
@@ -274,12 +278,51 @@ seconds`), the whole between `<|begin_of_video|>` and `<|end_of_video|>`. llama.
 | RadixArk/GLM-5.4-MXFP4-FP8 | MXFP4 codes in a U8 `.weight` | FP8 with a scale per row | 412 GB | every expert matrix has the dtype and shape the loader reads (headers); not loaded: its experts are repacked in memory |
 | RadixArk/GLM-5.4-NVFP4 | NVFP4 (ModelOpt) | bf16 | 466 GB | the same as MXFP4-FP8 |
 
-Inferact/GLM-5.4-DFlash2 (a DFlash-2 draft trained for GLM-5.4) is not used: GLM-5.4 takes no
-draft model here (its MTP layer, `mtp=1`).
+A model split across two machines (`split=HOST:PORT`) is cut before or after the looped region,
+never inside it: the planner (`split::balanced_cut`, and `split::share_cut` for the cluster's
+shares) counts each looped layer's bytes once per cycle as the work of a token and takes the
+allowed cut whose larger side does the least, so with layers of one size it cuts at 26 of 78
+(26 slots on the front, 80 on the worker; by bytes alone the cut would be layer 39, inside
+the loop). `--from` inside the region is refused. A split model takes no images, no MTP layer
+and no draft.
 
-A model split across two machines (`split=HOST:PORT`) cuts outside the looped region (a cut
-inside it is refused; the planner does not know the region, so give the cut), and takes no
-images and no MTP layer.
+### The DFlash-2 draft
+
+Inferact/GLM-5.4-DFlash2 (`DFlash2DraftModel` of vLLM's Speculators, 3.8 GB of bf16, trained
+on zai-org/GLM-5.4-OPD-MXFP8) drafts for GLM-5.4: `--draft Inferact/GLM-5.4-DFlash2`
+(`draft=` in the engine and the server), or `--draft auto` / `draft=auto` for the zai-org and
+RadixArk releases; it is never used unasked. `dspark.rs` runs it as it runs Muse Glimmer's
+DFlash-2 drafters: five Qwen3-style layers of 6144 (96 heads of 64 on 12 key / value heads,
+a sliding window of 2048, not causal within a block) over the target's residual stream
+entering slots 82, 88, 94 and 100 and before the final norm (106). Those are slots, the looped
+layers counted once per cycle (Speculators captures a loop model by its
+`total_num_hidden_layers`), all five in the coda, after the second cycle's damp gate. A block
+is the last token and 7 masks; each mask row keeps the 16 tokens its logits rank first and
+scores them with the token chosen before it (DFlash-2's selector). The model verifies a block in
+one pass and keeps the drafts it would have chosen itself: greedy output is plain decoding's,
+each verified row with the one-token step's bits (GLM has no decode plan on a device: its steps
+and its passes are the CPU's), and sampled output is plain sampling's for the same seed. The
+same draft code takes a GLM-5.3 draft (none is published); not GLM-5.3-Flash, whose KDA layers
+cannot go back over a rejected draft, nor a split model, nor with the MTP layer (one or the
+other).
+
+Against Speculators' own modules (`DFlash2Backbone`, `CandidateSelector`;
+`tools/glm_loop_dflash2_tiny.py`), on tiny random drafts in the release's layout (two layers
+of 64, blocks of 8, `selector_top_k` 4) over the tiny GLM-5.4 checkpoints below, the target's
+streams captured in transformers by hooks on its decoder layers (`glm5_check --draft`):
+
+| case | target features | each row's candidates | selector scores | the 7 greedy drafts |
+|---|---|---|---|---|
+| streams of slots 2, 5, 8, 10 of 10; window 32; anchor at 150 | 3.2e-6 | 7/7 the same | 5.0e-6 | the same |
+| the same, anchor at 20 (all of the context in the window) | 2.5e-6 | 7/7 | 6.2e-6 | the same |
+| 3 cycles: slots 2, 5, 8, 11, 13 of 13; window 64 | 3.5e-6 | 7/7 | 4.1e-6 | the same |
+
+The released draft itself (`dspark_check zai-org/GLM-5.4 Inferact/GLM-5.4-DFlash2 --load`, the
+model's `config.json` alone): every one of its 81 tensors is read with the shape the configs
+imply (5 layers of 6144, 12 key / value heads of 64, a window of 2048, blocks of 8, mask token
+154856, the streams of slots 82, 88, 94, 100 and 106 of 106); a draft pass reads 3.49 GB.
+
+Not measured: acceptance and speed on the real weights (no machine here holds the target).
 
 ### Agreement
 
@@ -325,7 +368,14 @@ cores.
 Unit tests (`glm5::tests`): a tiny loop with an MTP layer gives the same logits in passes of 1,
 5 and 23 tokens, greedy decoding through 3-token MTP drafts gives the plain greedy tokens, and a
 session that verified drafts and went back drafts as a fresh one; a split loop model matches
-the whole one bit for bit. A tiny GLM-5.4 joins the device products checks: on a DGX Spark (CUDA, sm_121)
+the whole one bit for bit. GLM-5.3's MTP rounds give the plain greedy tokens
+(`glm5::mtp::tests`). With a DFlash-2 draft (`dspark::tests::glm_dflash2_matches_plain_decoding`,
+GLM-5.3 and GLM-5.4): a verification pass of 8 tokens gives each row the one-token step's
+logits bit for bit, again after going back over 5 of them, and greedy decoding through blocks
+of 7 and of 3 drafts gives the plain greedy tokens; in the engine
+(`engine::tests::drafts_reuse_the_previous_prompt`, `drafts_keep_a_seeds_tokens`) a tiny GLM-5.4
+with its draft gives the replies, greedy and sampled, of the engine without it, and reuses the
+cache of a previous turn as it does. A tiny GLM-5.4 joins the device products checks: on a DGX Spark (CUDA, sm_121)
 `tests/cuda_products_check.rs` keeps the device for bf16, `q8` and `q4` (0.00000 nats from the
 CPU's) and catches a device made to compute wrong (10 to 13 nats) at the load; its reply does
 not depend on the thread count (`tests/thread_count_bits.rs`). `tests/metal_products_check.rs`

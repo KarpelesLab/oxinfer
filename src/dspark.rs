@@ -1450,6 +1450,14 @@ pub const KNOWN: &[(&str, &str, ByDefault)] = &[
         "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
         ByDefault::No,
     ),
+    // Inferact's DFlash-2 draft of GLM-5.4 (trained on zai-org/GLM-5.4-OPD-MXFP8), for every
+    // release of the model; only when asked for (`draft=auto`): not measured here.
+    ("zai-org/GLM-5.4", "Inferact/GLM-5.4-DFlash2", ByDefault::No),
+    ("zai-org/GLM-5.4-OPD-MXFP8", "Inferact/GLM-5.4-DFlash2", ByDefault::No),
+    ("zai-org/GLM-5.4-BF16", "Inferact/GLM-5.4-DFlash2", ByDefault::No),
+    ("RadixArk/GLM-5.4-INT8", "Inferact/GLM-5.4-DFlash2", ByDefault::No),
+    ("RadixArk/GLM-5.4-MXFP4-FP8", "Inferact/GLM-5.4-DFlash2", ByDefault::No),
+    ("RadixArk/GLM-5.4-NVFP4", "Inferact/GLM-5.4-DFlash2", ByDefault::No),
 ];
 
 /// Whether a `-`-separated part of a GGUF file name is its quantization (`Q8_0`, `IQ4_XS`,
@@ -5150,6 +5158,114 @@ impl SendPtr {
     }
 }
 
+/// Tiny random drafts in published layouts, for the tests of the families that take them.
+#[cfg(test)]
+pub(crate) mod tiny {
+    use std::path::Path;
+
+    /// Writes a DFlash-2 draft in the layout of Inferact/GLM-5.4-DFlash2 (vLLM Speculators:
+    /// `config.json` with `transformer_layer_config`, `aux_hidden_state_layer_ids` counted in the
+    /// target's slots, and bf16 `model.safetensors` without embeddings or head): two sliding
+    /// layers of 4 heads of 16 on 2 key / value heads over a target of width `hidden`, blocks of
+    /// `block` (a mask token of `vocab - 7`), random weights from `seed` (`tools/
+    /// glm_loop_dflash2_tiny.py` writes the same layout from the reference's modules).
+    pub(crate) fn write_speculators_dflash2(
+        dir: &Path,
+        hidden: usize,
+        vocab: usize,
+        aux: &[usize],
+        block: usize,
+        window: usize,
+        seed: u64,
+    ) {
+        let (nh, nkv, hd, inter, layers, rank, taps, group) = (4usize, 2usize, 16usize, 2 * hidden, 2usize, 16usize, 2usize, 16usize);
+        std::fs::create_dir_all(dir).unwrap();
+        let tl = serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"], "attention_bias": false, "head_dim": hd, "hidden_act": "silu",
+            "hidden_size": hidden, "intermediate_size": inter, "layer_types": vec!["sliding_attention"; layers],
+            "model_type": "qwen3", "num_attention_heads": nh, "num_hidden_layers": layers, "num_key_value_heads": nkv,
+            "rms_norm_eps": 1e-5, "rope_parameters": {"rope_theta": 8000000.0, "rope_type": "default"},
+            "sliding_window": window, "use_sliding_window": true, "vocab_size": vocab, "tie_word_embeddings": false,
+        });
+        let cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"], "aux_hidden_state_layer_ids": aux, "block_size": block,
+            "conv_group_size": group, "conv_kernel_size": taps, "draft_vocab_size": vocab, "dtype": "bfloat16",
+            "mask_token_id": vocab - 7, "sample_from_anchor": false, "selector_rank": rank, "selector_top_k": 4,
+            "sliding_window_non_causal": true, "speculators_model_type": "dflash2", "target_hidden_size": null,
+            "tie_word_embeddings": false, "transformer_layer_config": tl,
+        });
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        let mut st = seed;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        let bf = |x: f32| (x.to_bits() >> 16) as u16;
+        let mut t: Vec<(String, Vec<usize>, Vec<u16>)> = Vec::new();
+        let mut add = |name: String, shape: Vec<usize>, f: &mut dyn FnMut(usize) -> f32| {
+            let len: usize = shape.iter().product();
+            t.push((name, shape, (0..len).map(|i| bf(f(i))).collect()));
+        };
+        let (h, groups) = (hidden, hidden / group);
+        let mut push = |name: String, shape: Vec<usize>, kind: u8, rnd: &mut dyn FnMut() -> f32| {
+            let fan_in = *shape.last().unwrap();
+            add(name, shape, &mut |i| match kind {
+                // A norm's weight about 1, a matrix by its fan-in, a convolution's base kernel
+                // about the identity (tap 0 = 1), its projection small, a codebook of 0.5.
+                0 => 1.0 + 0.2 * rnd(),
+                1 => rnd() * (3.0 / fan_in as f32).sqrt(),
+                2 => (if i % (taps * h) < h { 1.0 } else { 0.0 }) + 0.3 * rnd(),
+                3 => 0.1 * rnd(),
+                _ => 0.5 * rnd(),
+            });
+        };
+        push("fc.weight".into(), vec![h, aux.len() * h], 1, &mut rnd);
+        push("hidden_norm.weight".into(), vec![h], 0, &mut rnd);
+        push("norm.weight".into(), vec![h], 0, &mut rnd);
+        push("candidate_selector.hidden_projection.weight".into(), vec![rank, h], 1, &mut rnd);
+        push("candidate_selector.predecessor_codebook".into(), vec![vocab, rank], 4, &mut rnd);
+        push("candidate_selector.successor_codebook".into(), vec![vocab, rank], 4, &mut rnd);
+        for l in 0..layers {
+            let p = |n: &str| format!("layers.{l}.{n}");
+            for (n, shape, kind) in [
+                ("input_layernorm.weight", vec![h], 0),
+                ("post_attention_layernorm.weight", vec![h], 0),
+                ("self_attn.q_norm.weight", vec![hd], 0),
+                ("self_attn.k_norm.weight", vec![hd], 0),
+                ("self_attn.q_proj.weight", vec![nh * hd, h], 1),
+                ("self_attn.k_proj.weight", vec![nkv * hd, h], 1),
+                ("self_attn.v_proj.weight", vec![nkv * hd, h], 1),
+                ("self_attn.o_proj.weight", vec![h, nh * hd], 1),
+                ("mlp.gate_proj.weight", vec![inter, h], 1),
+                ("mlp.up_proj.weight", vec![inter, h], 1),
+                ("mlp.down_proj.weight", vec![h, inter], 1),
+                ("attention_conv.base_kernel", vec![2, taps, h], 2),
+                ("attention_conv.kernel_projection.weight", vec![2 * taps * groups, h], 3),
+                ("mlp_conv.base_kernel", vec![2, taps, h], 2),
+                ("mlp_conv.kernel_projection.weight", vec![2 * taps * groups, h], 3),
+            ] {
+                push(p(n), shape, kind, &mut rnd);
+            }
+        }
+        let mut header = serde_json::Map::new();
+        let mut off = 0usize;
+        for (name, shape, v) in &t {
+            header.insert(
+                name.clone(),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [off, off + 2 * v.len()]}),
+            );
+            off += 2 * v.len();
+        }
+        let hj = serde_json::to_vec(&header).unwrap();
+        let mut b = (hj.len() as u64).to_le_bytes().to_vec();
+        b.extend(hj);
+        for (_, _, v) in &t {
+            b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        std::fs::write(dir.join("model.safetensors"), b).unwrap();
+    }
+}
+
 /// Checks of a decoder going back to a checkpoint, for the targets that keep them (their tests
 /// call [`checks::checkpoint_matches_fresh`] on tiny random models and drafts).
 #[cfg(test)]
@@ -6143,6 +6259,92 @@ mod tests {
                 assert_eq!(spec.tokens, plain, "k = {k}");
                 assert!(dec.stats.drafted > 0);
             }
+        }
+    }
+
+    /// GLM-5.3 and GLM-5.4 (its streams read by slot: the looped layers once per cycle) with a
+    /// DFlash-2 draft in Inferact's layout: a verification pass gives every token the bits of
+    /// the one-token step, also after the session went back over a rejected draft, and greedy
+    /// decoding through fixed blocks of drafts gives the plain greedy tokens.
+    #[test]
+    fn glm_dflash2_matches_plain_decoding() {
+        use crate::glm5::{Glm5Model, tiny as glm};
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        // (A small vocabulary: the random draft is now and then right.)
+        let vocab = 16usize;
+        for looped in [false, true] {
+            let dir = crate::testdir::path(&format!("dspark-glm-{looped}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = if looped {
+                glm::tiny_checkpoint_with(&dir, false, 4, vocab, glm::tiny_loop_config())
+            } else {
+                glm::tiny_checkpoint_vocab(&dir, false, 4, vocab)
+            };
+            let files = ModelFiles::open(&dir, true).unwrap();
+            let m = Glm5Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+            let slots = cfg.slots();
+            // GLM-5.4: the second cycle's first slot (after the first's damp gate), the coda's
+            // first and the final stream.
+            let aux: Vec<usize> = if looped { vec![3, 5, slots] } else { vec![1, 2, slots] };
+            let ddir = dir.join("draft");
+            tiny::write_speculators_dflash2(&ddir, cfg.hidden_size, vocab, &aux, 8, 6, 11 + looped as u64);
+            assert!(is_draft(&ddir));
+            let dfiles = ModelFiles::open(&ddir, true).unwrap();
+            let d = Dspark::load(&ddir, &dfiles, cfg.hidden_size, vocab, Quant::Bf16).unwrap();
+            d.check_layers(slots).unwrap();
+            assert!(d.check_layers(slots - 1).is_err());
+            assert_eq!((d.cfg.target_layers.clone(), d.cfg.max_draft()), (aux.clone(), 7));
+            assert!(d.cfg.dflash2.is_some() && !d.cfg.sample_from_anchor && d.cfg.causal.iter().all(|c| !c));
+            let v = vocab as u32;
+            let ids: Vec<u32> = (0..37).map(|i| (i * 5 + 3) % v).collect();
+            // A verification pass of 8 tokens against 8 steps; back 5 and again.
+            let tail = [3u32, 9, 1, 14, 2, 7, 7, 13];
+            let mut a = m.new_session();
+            m.forward_hidden(&mut a, &ids);
+            let mut b = a.clone();
+            let mut feats = Vec::new();
+            let lg = m.forward_verify(&mut a, &tail, &aux, &mut feats, false);
+            assert_eq!(feats.len(), tail.len() * aux.len() * cfg.hidden_size);
+            let steps: Vec<Vec<u32>> = tail.iter().map(|&t| bits(&m.forward(&mut b, &[t]))).collect();
+            for (i, s) in steps.iter().enumerate() {
+                assert_eq!(&bits(&lg[i * vocab..(i + 1) * vocab]), s, "looped {looped}: row {i}");
+            }
+            Target::truncate(&m, &mut a, ids.len() + 3);
+            let lg = m.forward_verify(&mut a, &tail[3..], &aux, &mut feats, false);
+            for (i, s) in steps[3..].iter().enumerate() {
+                assert_eq!(
+                    &bits(&lg[i * vocab..(i + 1) * vocab]),
+                    s,
+                    "looped {looped}: row {} after going back",
+                    i + 3
+                );
+            }
+            // Greedy decoding: plain, and through blocks of 7 drafts and of 3.
+            let mut sm = Sampler::new(0.0, 0, 1.0, 1);
+            let mut p = m.new_session();
+            let hs = crate::generate::prefill(&m, &mut p, &ids, 16, &[]);
+            let lg = m.logits(&hs[hs.len() - cfg.hidden_size..], 1);
+            let plain = crate::generate::decode(&m, &mut p, lg, &mut sm, &[], 48, &mut |_| Flow::Continue).tokens;
+            for k in [7, 3] {
+                let opts = DsparkOptions {
+                    draft_tokens: k,
+                    cost_aware: false,
+                    fast_verify: false,
+                    device: Some(false),
+                    ..Default::default()
+                };
+                let mut dec = DsparkDecoder::new(&m, &d, opts);
+                let lg = dec.prefill(&ids, 16);
+                let spec = crate::generate::decode_rounds(&mut dec, &lg, &mut sm, &[], 48, &mut |_| Flow::Continue);
+                assert_eq!(spec.tokens, plain, "looped {looped}, k = {k}");
+                let st = &dec.stats;
+                eprintln!(
+                    "[looped {looped}, k = {k}: {} rounds, {} drafted, {} accepted]",
+                    st.rounds, st.drafted, st.accepted
+                );
+                assert!(st.drafted > 0, "looped {looped}, k = {k}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
         }
     }
 

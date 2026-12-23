@@ -2340,11 +2340,11 @@ impl crate::dspark::Target for Glm5Model<'_> {
         &self,
         sess: &mut Glm5Session,
         tokens: &[u32],
-        _mm: &[(usize, &[f32])],
+        mm: &[(usize, &[f32])],
         layers: &[usize],
         feats: &mut Vec<f32>,
     ) -> Vec<f32> {
-        self.forward_capture(sess, tokens, layers, feats)
+        self.forward_mm(sess, tokens, mm, layers, feats)
     }
     fn embed_row(&self, token: u32, out: &mut [f32]) {
         Glm5Model::embed_row(self, token, out)

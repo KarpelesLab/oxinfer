@@ -270,7 +270,8 @@ fn header_end(p: &Path) -> Result<(usize, u64)> {
 }
 
 /// `--load`: opens the draft at `draft_spec` for the target `model` (its config alone: DeepSeek
-/// V4 / V4.1, Mistral Large 4, Inkling-2, Qwen or Gemma 4), and says what the loader read.
+/// V4 / V4.1, Mistral Large 4, Inkling-2, GLM-5.3 / GLM-5.4, Qwen or Gemma 4), and says what the
+/// loader read.
 fn load_only(model: &str, draft_spec: &str, dump: bool) -> Result<()> {
     let dir = oxinfer::engine::resolve_model(model, None)?;
     let draft_path = oxinfer::engine::resolve_model(draft_spec, None)?;
@@ -325,6 +326,10 @@ fn load_only(model: &str, draft_spec: &str, dump: bool) -> Result<()> {
     } else if oxinfer::inkling::is_model_type(&mt) {
         let c = oxinfer::inkling::Inkling2Config::load(&dir)?;
         (c.hidden_size, c.vocab_size, c.steps().len() + 1)
+    } else if oxinfer::glm5::is_model_type(&mt) {
+        // (GLM-5.4: the slots, its looped layers once per cycle.)
+        let c = oxinfer::glm5::Glm5Config::load(&dir)?;
+        (c.hidden_size, c.vocab_size, c.slots())
     } else if mt.starts_with("gemma") {
         let c = oxinfer::config::TextConfig::load(&dir)?;
         (c.hidden_size, c.vocab_size, c.num_hidden_layers)

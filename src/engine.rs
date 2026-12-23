@@ -1733,6 +1733,10 @@ enum Lm {
         model: &'static Glm5Model<'static>,
         sess: Glm5Session,
     },
+    /// GLM-5.3 / GLM-5.4 with a DSpark / DFlash draft (Inferact's GLM-5.4-DFlash2).
+    Glm5Dspark {
+        dec: Box<DsparkDecoder<'static, Glm5Model<'static>>>,
+    },
     Longcat {
         model: &'static LongcatModel<'static>,
         sess: LongcatSession,
@@ -1934,13 +1938,17 @@ impl Lm {
     }
     /// Whether the cache can be cut back to any earlier position (no recurrent state: Gemma,
     /// the models on the Qwen path without recurrent layers, Mistral, LongCat, Ripple, Amazon
-    /// Ergo, whose caches are keys and values by position, an indexer's keys and LongCat's
-    /// token history with them).
+    /// Ergo, GLM-5.3 and GLM-5.4, whose caches are keys and values by position, an indexer's
+    /// keys and LongCat's token history with them).
     fn truncatable(&self) -> bool {
         use crate::snapshot::SessionState;
         match self {
             Lm::Gemma { .. } | Lm::GemmaDspark { .. } => true,
             Lm::Mistral4 { .. } | Lm::Mistral4Dspark { .. } | Lm::Longcat { .. } | Lm::Ripple { .. } | Lm::Ergo { .. } => true,
+            // GLM-5.3 and GLM-5.4 (no recurrent layers, no indexer pools); only such a model
+            // takes a draft.
+            Lm::Glm5 { sess, .. } => !sess.checkpointable(),
+            Lm::Glm5Dspark { .. } => true,
             Lm::Qwen { sess, .. } => sess.truncatable(),
             Lm::QwenDspark { dec } => dec.sess.truncatable(),
             _ => false,
@@ -1955,6 +1963,10 @@ impl Lm {
             Lm::GemmaDspark { dec } => dec.truncate_to(len),
             Lm::Mistral4 { sess, .. } => sess.truncate(len),
             Lm::Mistral4Dspark { dec } => dec.truncate_to(len),
+            Lm::Glm5Dspark { dec } => dec.truncate_to(len),
+            Lm::Glm5 { sess, .. } => {
+                sess.truncate(len);
+            }
             Lm::Longcat { model, sess } => model.truncate(sess, len),
             Lm::Ripple { model, sess } => model.truncate(sess, len),
             Lm::Ergo { model, sess } => model.truncate(sess, len),
@@ -1978,6 +1990,7 @@ impl Lm {
                 | Lm::DeepSeek4Dspark { .. }
                 | Lm::Mistral4 { .. }
                 | Lm::Mistral4Dspark { .. }
+                | Lm::Glm5Dspark { .. }
                 | Lm::Longcat { .. }
                 | Lm::Ripple { .. }
                 | Lm::Ergo { .. }
@@ -2005,6 +2018,7 @@ impl Lm {
             Lm::Glm5 { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Mistral4 { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Mistral4Dspark { dec } => TextLm::prefill_chunk(dec.model(), chunk),
+            Lm::Glm5Dspark { dec } => TextLm::prefill_chunk(dec.model(), chunk),
             Lm::Longcat { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Ripple { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::Ergo { model, .. } => TextLm::prefill_chunk(*model, chunk),
@@ -2026,6 +2040,7 @@ impl Lm {
             Lm::Inkling2 { model, .. } => model.mm_runs_whole(),
             Lm::DeepSeek4 { model, .. } => model.mm_runs_whole(),
             Lm::Glm5 { model, .. } => model.mm_runs_whole(),
+            Lm::Glm5Dspark { dec } => dec.model().mm_runs_whole(),
             Lm::Mistral4 { model, .. } => model.mm_runs_whole(),
             Lm::Longcat { model, .. } => model.mm_runs_whole(),
             Lm::Ripple { model, .. } => model.mm_runs_whole(),
@@ -2053,6 +2068,7 @@ impl Lm {
             Lm::DeepSeek4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Mistral4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Mistral4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
+            Lm::Glm5Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Longcat { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Ripple { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Ergo { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
@@ -2069,6 +2085,7 @@ impl Lm {
         match self {
             Lm::QwenMtp { dec } => dec.lookup.as_mut(),
             Lm::Mistral4Dspark { dec } => dec.lookup.as_mut(),
+            Lm::Glm5Dspark { dec } => dec.lookup.as_mut(),
             Lm::DeepSeek4Dspark { dec } => dec.lookup.as_mut(),
             Lm::Inkling2Dspark { dec } => dec.lookup.as_mut(),
             Lm::QwenDspark { dec } => dec.lookup.as_mut(),
@@ -2091,6 +2108,7 @@ impl Lm {
             Lm::QwenMtp { dec } => dec.sess.pos,
             Lm::Mistral4 { sess, .. } => sess.pos,
             Lm::Mistral4Dspark { dec } => dec.sess.pos,
+            Lm::Glm5Dspark { dec } => dec.sess.pos,
             Lm::DeepSeek4 { sess, .. } => sess.pos,
             Lm::Glm5 { sess, .. } => sess.pos,
             Lm::Longcat { sess, .. } => sess.pos,
@@ -2272,6 +2290,12 @@ impl Lm {
                 **dec = DsparkDecoder::new(dec.model(), dec.draft(), opts);
                 dec.lookup = lk;
             }
+            Lm::Glm5Dspark { dec } => {
+                let opts = dec.opts.clone();
+                let lk = reset_lookup(dec.lookup.take());
+                **dec = DsparkDecoder::new(dec.model(), dec.draft(), opts);
+                dec.lookup = lk;
+            }
             Lm::DeepSeek4 { model, sess } => *sess = model.new_session(),
             Lm::Glm5 { model, sess } => *sess = model.new_session(),
             Lm::Longcat { model, sess } => *sess = model.new_session(),
@@ -2393,6 +2417,11 @@ impl Lm {
                 let mut d = DsparkDecoder::new(dec.model(), dec.draft(), dec.opts.clone());
                 d.lookup = lk(&dec.lookup);
                 Lm::Mistral4Dspark { dec: Box::new(d) }
+            }
+            Lm::Glm5Dspark { dec } => {
+                let mut d = DsparkDecoder::new(dec.model(), dec.draft(), dec.opts.clone());
+                d.lookup = lk(&dec.lookup);
+                Lm::Glm5Dspark { dec: Box::new(d) }
             }
             Lm::DeepSeek4Dspark { dec } => {
                 let mut d = DsparkDecoder::new(dec.model(), dec.draft(), dec.opts.clone());
@@ -2997,10 +3026,12 @@ impl Engine {
         if dspark_given
             && !matches!(
                 family,
-                Family::Gemma4 | Family::Glimmer | Family::Qwen | Family::Mistral4 | Family::DeepSeek4 | Family::Inkling2
+                Family::Gemma4 | Family::Glimmer | Family::Qwen | Family::Mistral4 | Family::DeepSeek4 | Family::Inkling2 | Family::Glm5
             )
         {
-            bail!("DSpark drafts are for Qwen, Gemma 4, Muse Glimmer, Mistral Large 4, DeepSeek V4 and Inkling-2 models");
+            bail!(
+                "DSpark drafts are for Qwen, Gemma 4, Muse Glimmer, Mistral Large 4, DeepSeek V4, Inkling-2 and GLM-5.3 / GLM-5.4 models"
+            );
         }
         if dspark_given && mtp {
             bail!("choose MTP or a DSpark draft, not both");
@@ -3671,11 +3702,21 @@ impl Engine {
                 if decision_dir.is_some() {
                     bail!("decisions (decision_from) are not supported for GLM-5.3");
                 }
-                if opts.draft.as_deref().is_some_and(|d| d != "none") {
-                    bail!("draft models are not supported for GLM-5.3 / GLM-5.4 (its MTP layer is: mtp)");
-                }
                 if mtp && (opts.split.is_some() || side_dir.is_some()) {
                     bail!("GLM: the MTP layer is the checkpoint's own, and not with a split model");
+                }
+                // A DSpark / DFlash draft (Inferact/GLM-5.4-DFlash2): the one given, or the
+                // known one for `auto`; never unasked (none is a default).
+                let dspark = match (opts.draft.as_deref(), &draft_dir) {
+                    (Some("auto"), _) => Some(resolve_auto_draft(&dir, opts.cache_dir.as_deref())?),
+                    (_, Some(d)) => Some(d.clone()),
+                    _ => None,
+                };
+                if dspark.is_some() && opts.split.is_some() {
+                    bail!("GLM: a draft model is not supported with a split model");
+                }
+                if dspark.is_some() && mtp {
+                    bail!("choose MTP or a DSpark draft, not both");
                 }
                 decision = None;
                 let mut model = match &opts.split {
@@ -3699,11 +3740,32 @@ impl Engine {
                 }
                 let model = arena.keep(model);
                 let c = &model.cfg;
-                (
-                    Lm::Glm5 {
+                if dspark.is_some() && model.new_session().checkpointable() {
+                    bail!("GLM-5.3-Flash takes no draft model: its recurrent layers cannot go back to an earlier position");
+                }
+                let dr = match &dspark {
+                    Some(d) => {
+                        // (The streams a draft reads are counted in slots: GLM-5.4's looped
+                        // layers once per cycle, as the draft was trained.)
+                        let t = draft_for(c.hidden_size, c.vocab_size, c.slots(), opts.quant, stream.is_none());
+                        load_dspark(&mut arena, d, &t, &|_| Ok(()))?
+                    }
+                    None => None,
+                };
+                let lm = match dr {
+                    Some(dr) => {
+                        let stop = chat::GlmChat::stop_ids(&tok, chat::with_turn_end(&chat::GlmChat, &tok, eos.clone()));
+                        Lm::Glm5Dspark {
+                            dec: Box::new(DsparkDecoder::new(model, dr, dspark_opts(stop, streamer.is_some()))),
+                        }
+                    }
+                    None => Lm::Glm5 {
                         model,
                         sess: model.new_session(),
                     },
+                };
+                (
+                    lm,
                     &chat::GlmChat as &'static (dyn ChatFormat + Sync),
                     model.quant,
                     c.num_hidden_layers,
@@ -3821,6 +3883,7 @@ impl Engine {
             match &lm {
                 Lm::QwenMtp { .. } => DraftSource::Mtp,
                 Lm::Mistral4Dspark { .. }
+                | Lm::Glm5Dspark { .. }
                 | Lm::DeepSeek4Dspark { .. }
                 | Lm::Inkling2Dspark { .. }
                 | Lm::QwenDspark { .. }
@@ -3844,6 +3907,10 @@ impl Engine {
                 None
             }
             Lm::Mistral4Dspark { dec } => {
+                dec.lookup = lookup;
+                None
+            }
+            Lm::Glm5Dspark { dec } => {
                 dec.lookup = lookup;
                 None
             }
@@ -3898,6 +3965,7 @@ impl Engine {
             Lm::QwenMtp { .. } => Speculative::Mtp,
             Lm::Gemma { drafter: Some(_), .. } => Speculative::Drafter,
             Lm::Mistral4Dspark { .. }
+            | Lm::Glm5Dspark { .. }
             | Lm::DeepSeek4Dspark { .. }
             | Lm::Inkling2Dspark { .. }
             | Lm::QwenDspark { .. }
@@ -4164,6 +4232,7 @@ impl Engine {
     pub fn split_ready(&self) -> bool {
         match &self.lm {
             Lm::Glm5 { model, .. } => model.warmed(),
+            Lm::Glm5Dspark { dec } => dec.model().warmed(),
             _ => true,
         }
     }
@@ -4818,6 +4887,7 @@ impl Engine {
             Lm::QwenMtp { dec } => crate::intervene::capture_layers(dec.model(), ids, pool, chunk),
             Lm::Mistral4 { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
             Lm::Mistral4Dspark { dec } => crate::intervene::capture_layers(dec.model(), ids, pool, chunk),
+            Lm::Glm5Dspark { dec } => crate::intervene::capture_layers(dec.model(), ids, pool, chunk),
             Lm::QwenDspark { dec } => crate::intervene::capture_layers(dec.model(), ids, pool, chunk),
             Lm::GemmaDspark { dec } => crate::intervene::capture_layers(dec.model(), ids, pool, chunk),
             Lm::DeepSeek4 { model, .. } => crate::intervene::capture_layers(*model, ids, pool, chunk),
@@ -4885,6 +4955,7 @@ impl Engine {
             Lm::QwenMtp { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
             Lm::Mistral4 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Mistral4Dspark { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
+            Lm::Glm5Dspark { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
             Lm::QwenDspark { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
             Lm::GemmaDspark { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
             Lm::DeepSeek4 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
@@ -4931,6 +5002,7 @@ impl Engine {
             Lm::QwenMtp { dec } => compare(dec.model(), ids, chunk, how),
             Lm::Mistral4 { model, .. } => compare(*model, ids, chunk, how),
             Lm::Mistral4Dspark { dec } => compare(dec.model(), ids, chunk, how),
+            Lm::Glm5Dspark { dec } => compare(dec.model(), ids, chunk, how),
             Lm::QwenDspark { dec } => compare(dec.model(), ids, chunk, how),
             Lm::GemmaDspark { dec } => compare(dec.model(), ids, chunk, how),
             Lm::DeepSeek4 { model, .. } => compare(*model, ids, chunk, how),
@@ -5040,6 +5112,7 @@ impl Engine {
             Lm::QwenMtp { dec } => crate::intervene::calibrate(dec.model(), ids, chunk),
             Lm::Mistral4 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Mistral4Dspark { dec } => crate::intervene::calibrate(dec.model(), ids, chunk),
+            Lm::Glm5Dspark { dec } => crate::intervene::calibrate(dec.model(), ids, chunk),
             Lm::QwenDspark { dec } => crate::intervene::calibrate(dec.model(), ids, chunk),
             Lm::GemmaDspark { dec } => crate::intervene::calibrate(dec.model(), ids, chunk),
             Lm::DeepSeek4 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
@@ -5091,6 +5164,7 @@ impl Engine {
             Lm::QwenMtp { dec } => dec.model(),
             Lm::Mistral4 { model, .. } => *model,
             Lm::Mistral4Dspark { dec } => dec.model(),
+            Lm::Glm5Dspark { dec } => dec.model(),
             Lm::QwenDspark { dec } => dec.model(),
             Lm::GemmaDspark { dec } => dec.model(),
             Lm::DeepSeek4 { model, .. } => *model,
@@ -5119,6 +5193,7 @@ impl Engine {
             Lm::QwenMtp { dec } => &mut dec.sess.iv,
             Lm::Mistral4 { sess, .. } => &mut sess.iv,
             Lm::Mistral4Dspark { dec } => &mut dec.sess.iv,
+            Lm::Glm5Dspark { dec } => &mut dec.sess.iv,
             Lm::QwenDspark { dec } => &mut dec.sess.iv,
             Lm::GemmaDspark { dec } => &mut dec.sess.iv,
             Lm::DeepSeek4 { sess, .. } => &mut sess.iv,
@@ -5644,6 +5719,7 @@ impl Engine {
                 Lm::QwenMtp { dec } => run(dec.model(), &ids, &feats, chunk, need_logits)?,
                 Lm::Mistral4 { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Mistral4Dspark { dec } => run(dec.model(), &ids, &feats, chunk, need_logits)?,
+                Lm::Glm5Dspark { dec } => run(dec.model(), &ids, &feats, chunk, need_logits)?,
                 Lm::QwenDspark { dec } => run(dec.model(), &ids, &feats, chunk, need_logits)?,
                 Lm::GemmaDspark { dec } => run(dec.model(), &ids, &feats, chunk, need_logits)?,
                 Lm::DeepSeek4 { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
@@ -6305,6 +6381,25 @@ impl PendingTurn {
                 }
             }
             Lm::Mistral4Dspark { dec } => {
+                let logits = dec.prefill_mm(&ids, chunk, &overrides);
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(dec.sess.pos);
+                if max == 0 {
+                    empty(0.0)
+                } else {
+                    let before = dec.stats.clone();
+                    let d = generate::decode_rounds(&mut **dec, &logits, sampler, stop, max, &mut cb);
+                    st.drafted = dec.stats.drafted - before.drafted;
+                    st.accepted = dec.stats.accepted - before.accepted;
+                    d
+                }
+            }
+            Lm::Glm5Dspark { dec } => {
+                // GLM-5.4's images: MRoPE positions.
+                let base = dec.sess.pos;
+                for &(p, gh, gw) in &spans {
+                    dec.sess.add_vision_span(base + p, gh, gw);
+                }
                 let logits = dec.prefill_mm(&ids, chunk, &overrides);
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(dec.sess.pos);
@@ -9104,7 +9199,19 @@ mod tests {
         };
         let (gl_bf, gl_bf_with) = gl("bf16");
         let (gl_nv, gl_nv_with) = gl("nvfp4");
+        // GLM-5.4 (its loop) with a DFlash-2 draft in Inferact's layout, reading the stream of
+        // the second cycle's first slot, the coda's and the final one.
+        let g54 = crate::testdir::path(&format!("glm54-engine-d{tag}"));
+        // (A width at which the random model's first reply is long.)
+        let gc = crate::glm5::tiny::write_engine_loop_model_with(&g54, serde_json::json!({"intermediate_size": 32}));
+        let g54_draft = g54.join("dflash2-draft");
+        crate::dspark::tiny::write_speculators_dflash2(&g54_draft, gc.hidden_size, gc.vocab_size, &[3, 5, gc.slots()], 8, 6, 5);
         vec![
+            (
+                "GLM-5.4 DFlash-2",
+                g54,
+                vec![("draft", g54_draft.display().to_string()), ("draft_fixed", "on".into())],
+            ),
             ("Muse Glimmer DFlash-2", gl_bf, gl_bf_with),
             ("Muse Glimmer NVFP4 DFlash-2", gl_nv, gl_nv_with),
             ("Inkling-2 MTP", ink, vec![("mtp", "on".into())]),
@@ -9780,6 +9887,11 @@ mod tests {
     #[test]
     fn drafts_prompt_cache_restores() {
         for (name, dir, mut with) in draft_cases("pcache") {
+            // (GLM-5.3 / GLM-5.4 sessions have no snapshots: no prompt cache.)
+            if name.starts_with("GLM") {
+                std::fs::remove_dir_all(&dir).ok();
+                continue;
+            }
             let cache = crate::testdir::path(&format!("draft-pc-{}", name.len()));
             let _ = std::fs::remove_dir_all(&cache);
             with.push(("prompt_cache", cache.display().to_string()));
