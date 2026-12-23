@@ -976,7 +976,8 @@ template <int D> struct Q8R {
     static constexpr unsigned int SLOT = P * RB;
 };
 // (Two blocks an SM: their rings fill 91 of the 100 KB of shared memory an SM has. Heads of 512 keep
-// `dattn_body_x`, as many blocks as their registers allow.)
+// `dattn_body_x`, as many blocks as their registers allow, one query head a block: two, as f32
+// and half rows take there (`attn_grp` in `cuda_decode.rs`), were 2-4% slower.)
 // (`DQ8_L2PF`: `dattnq_body` asks its rows' lines into L2 whole before copying them; on the
 // GB10, whose module is `DPREFETCH` 0: on the RTX 5080 it cost 0.5-1%.)
 #ifndef DQ8_L2PF
@@ -1406,7 +1407,9 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
 extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part, \
                                             const unsigned int* sp, DAP p) { dattn_body<D, G, false, KT>(q, kc, vc, out, gate, part, sp, p); }
 #define DATTN(D, G) DATTN_K(dattn, float, D, G, ) DATTN_K(dattnh, unsigned short, D, G, ) DATTN_K(dattnq, unsigned char, D, G, DQ8LB_##D)
-DATTN(2, 1) DATTN(2, 2) DATTN(2, 4) DATTN(2, 8) DATTN(4, 1) DATTN(4, 2) DATTN(4, 4) DATTN(8, 1) DATTN(8, 2) DATTN(16, 1)
+// (Heads of 512 two to a block over f32 and half rows: a key or value row's registers then serve
+// both heads, and a KV head's rows are read by half as many blocks.)
+DATTN(2, 1) DATTN(2, 2) DATTN(2, 4) DATTN(2, 8) DATTN(4, 1) DATTN(4, 2) DATTN(4, 4) DATTN(8, 1) DATTN(8, 2) DATTN(16, 1) DATTN(16, 2)
 // QSA's attention (`Op::AttendSel`): over the positions `dqsa_topk` listed at idx, or all of them
 // while every block fits the budget.
 #define DATTNS(D, G) \
@@ -2244,7 +2247,7 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, con
     size_t t = blockIdx.z; \
     dattn_body<D, G, false, KT>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
 #define DATTNT(D, G) DATTNT_K(dattnt, float, D, G, ) DATTNT_K(dattnth, unsigned short, D, G, ) DATTNT_K(dattntq, unsigned char, D, G, DQ8LB_##D)
-DATTNT(2, 1) DATTNT(2, 2) DATTNT(2, 4) DATTNT(2, 8) DATTNT(4, 1) DATTNT(4, 2) DATTNT(4, 4) DATTNT(8, 1) DATTNT(8, 2) DATTNT(16, 1)
+DATTNT(2, 1) DATTNT(2, 2) DATTNT(2, 4) DATTNT(2, 8) DATTNT(4, 1) DATTNT(4, 2) DATTNT(4, 4) DATTNT(8, 1) DATTNT(8, 2) DATTNT(16, 1) DATTNT(16, 2)
 // The same over batched rows: token j attends over its own cache (`kvt` as dqk_rope_r's).
 #define DATTNR_K(NAME, KT, D, G, LB) \
 extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const unsigned long long* kvt, float* out, const float* gate, float* part, \
@@ -2253,7 +2256,7 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const unsigned lo
     dattn_body<D, G, false, KT>(q + t * qs, (const KT*)kvt[2 * t], (const KT*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
                                 part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
 #define DATTNR(D, G) DATTNR_K(dattnr, float, D, G, ) DATTNR_K(dattnrh, unsigned short, D, G, ) DATTNR_K(dattnrq, unsigned char, D, G, DQ8LB_##D)
-DATTNR(2, 1) DATTNR(2, 2) DATTNR(2, 4) DATTNR(2, 8) DATTNR(4, 1) DATTNR(4, 2) DATTNR(4, 4) DATTNR(8, 1) DATTNR(8, 2) DATTNR(16, 1)
+DATTNR(2, 1) DATTNR(2, 2) DATTNR(2, 4) DATTNR(2, 8) DATTNR(4, 1) DATTNR(4, 2) DATTNR(4, 4) DATTNR(8, 1) DATTNR(8, 2) DATTNR(16, 1) DATTNR(16, 2)
 // Q8: the head's output also rounded to int8 for the int8 matvec after it (`dq8_round32`, hd a
 // multiple of 32 and blockDim of 32: a warp per block of 32), into xq / xd (the step's rows of
 // nh hd bytes and nh hd / 32 scale pairs), also where the attention kernel wrote it (no split).

@@ -6839,8 +6839,7 @@ mod tests {
                 continue;
             }
             let d = hd / 32;
-            let rep = nh / nkv;
-            let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
+            let grp = super::decode::attn_grp(nh / nkv, d, q8);
             let rows = if ring > 0 { ring as usize } else { len };
             let n = rows * nkv * hd;
             // Half values (a few larger ones), or q8 rows of such values, and the f32 rows
@@ -6886,6 +6885,12 @@ mod tests {
             } else {
                 (format!("dattnt_{d}_{grp}"), format!("dattnt{h}_{d}_{grp}"))
             }];
+            // (Heads of 512 two to a block over f32 and half rows: each head's bits are the
+            // one-head block's.)
+            if grp == 2 && d == 16 {
+                let k = if t == 1 { "dattn" } else { "dattnt" };
+                kinds.push((format!("{k}_{d}_1"), format!("{k}{h}_{d}_2")));
+            }
             if t > 1 && ring == 0 {
                 kinds.push((format!("dfattn_{hd}"), format!("dfattn{h}_{hd}")));
                 kinds.push((format!("dfattnx_{hd}"), format!("dfattnx{h}_{hd}")));
@@ -6899,6 +6904,8 @@ mod tests {
                     let f = be.func(name).unwrap();
                     let (out, part) = (alloc0(t * os * 4), alloc0(pl * 4));
                     let ok = if name.starts_with("dattn") {
+                        // (The kernel's own grouping: its name's last number.)
+                        let grp: usize = name.rsplit('_').next().unwrap().parse().unwrap();
                         let mut a = vec![ptr(&dq), ptr(&kc), ptr(&vc), ptr(&out), ptr(&dg), ptr(&part), ptr(&dsp)];
                         a.push(&p as *const _ as *mut c_void);
                         if t > 1 {
@@ -6998,7 +7005,7 @@ mod tests {
         for (hd, nh, nkv, len, window, ring, half) in cases {
             let d = hd / 32;
             let rep = nh / nkv;
-            let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
+            let grp = super::decode::attn_grp(rep, d, half == 2);
             let rows = if ring > 0 { ring as usize } else { len };
             let n = rows * nkv * hd;
             // Keys and values (a few larger keys), as half values when half.
@@ -7265,11 +7272,9 @@ mod tests {
             let v: Vec<usize> = sh.split(':').map(|x| x.parse().unwrap()).collect();
             let (hd, nh, nkv, len) = (v[0], v[1], v[2], v[3]);
             let d = hd / 32;
-            let rep = nh / nkv;
-            let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
             // (`DATTN_GRP`, `DATTN_SPLIT`: other groupings and chunk counts, for kernels being
             // tried with `OXINFER_DECODE_CU`.)
-            let grp: usize = std::env::var("DATTN_GRP").ok().map_or(grp, |v| v.parse().unwrap());
+            let grp_env: Option<usize> = std::env::var("DATTN_GRP").ok().map(|v| v.parse().unwrap());
             let nsplit: u32 = std::env::var("DATTN_SPLIT").ok().map_or(64, |v| v.parse().unwrap());
             let q: Vec<f32> = (0..nh * hd).map(|_| rnd(&mut seed)).collect();
             let sp = [(len - 1) as u32, (len - 1) as u32, 1, 0];
@@ -7292,6 +7297,7 @@ mod tests {
             };
             let hdu = hd as u32;
             for kn in kernels.split(',') {
+                let grp = grp_env.unwrap_or_else(|| super::decode::attn_grp(nh / nkv, d, kn.ends_with('q')));
                 let bytes = match kn.chars().last() {
                     Some('h') => len * nkv * hd * 2,
                     Some('q') => len * nkv * crate::kv_q8::row_bytes(hd),

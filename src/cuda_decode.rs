@@ -2778,6 +2778,19 @@ fn qsa_fa_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_QSA_FA").map_or(true, |v| v != "0"))
 }
 
+/// The query heads a block of the one-token attention takes (`dattn*_{d}_{g}`): the most of a
+/// GQA group's that divide it, at most 16 / d (their sums in registers), and two at heads of
+/// 512 over f32 or half rows, which then read each key and value row once for both (the rows
+/// in registers serve the two heads' sums). Each head's arithmetic is the one-head block's, so
+/// the grouping never changes a bit. q8 rows at heads of 512 keep one head a block: two were
+/// slower (`cuda::tests::dattn_bench`, `docs/performance.md`).
+pub(super) fn attn_grp(rep: usize, d: usize, q8: bool) -> usize {
+    [8, 4, 2, 1]
+        .into_iter()
+        .find(|&g| rep.is_multiple_of(g) && (g * d <= 16 || (d == 16 && g == 2 && !q8)))
+        .unwrap_or(1)
+}
+
 /// `OXINFER_CUDA_DECODE_TRACE=1`: times each step's parts (synchronizing after the kernels).
 /// Whether multi-token int8 matvecs sweep the weights once for their tokens (`mvqt_K`;
 /// `OXINFER_CUDA_MVQT=0`: a grid row per token of `mvq_K`, as before).
@@ -2821,7 +2834,8 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
             .map(String::from),
         );
     }
-    for (d, g) in [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)] {
+    let dg = [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)];
+    for (d, g) in dg.into_iter().chain([(16, 2)]) {
         v.push(format!("dattn_{d}_{g}"));
         v.push(format!("dattnh_{d}_{g}"));
         v.push(format!("dattnq_{d}_{g}"));
@@ -3884,11 +3898,7 @@ impl CudaBackend {
                             return None;
                         }
                         part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if pf { PF_ATTN } else { tokens });
-                        let rep = nh / nkv;
-                        let grp = [8, 4, 2, 1]
-                            .into_iter()
-                            .find(|&g| rep.is_multiple_of(g) && g * d <= 16)
-                            .unwrap_or(1);
+                        let grp = attn_grp(nh / nkv, d, kv_half[kv] == KvFmt::Q8);
                         let (window, block) = match block {
                             Some((causal, w)) => (w, 1 | (causal as u32) << 1),
                             None => (window.unwrap_or(0), 0),
