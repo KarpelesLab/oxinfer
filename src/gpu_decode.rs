@@ -873,20 +873,51 @@ pub fn set_card_min(tokens: Option<usize>) {
 }
 
 /// The fewest tokens of a prompt whose host layers run on the card ([`card_front`]); shorter
-/// prompts run them on the host (`OXINFER_GPU_CARD_MIN=N`).
-pub(crate) fn card_min() -> usize {
+/// prompts run them on the host. `model`: the model's own ([`card_min_tokens`]);
+/// `OXINFER_GPU_CARD_MIN=N` or [`set_card_min`] sets it for every model.
+pub(crate) fn card_min(model: usize) -> usize {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     match CARD_MIN.load(std::sync::atomic::Ordering::Relaxed) {
         0 => ENV
             .get_or_init(|| std::env::var("OXINFER_GPU_CARD_MIN").ok().and_then(|v| v.parse().ok()))
-            .unwrap_or(CARD_MIN_TOKENS)
+            .unwrap_or(model)
             .max(1),
         n => n,
     }
 }
 
-/// [`card_min`]'s default.
-const CARD_MIN_TOKENS: usize = 256;
+/// The fewest tokens of a prompt from which a card plan of graph `g` ([`Graph::card`]) runs
+/// its layers ([`card_min`]): the step's copies cost what the layers' weights take over PCIe,
+/// whatever the tokens; the host's layers cost what each token reads of them (routed
+/// experts: `k` of `n` experts' weights). So the more weights per token's worth the copies
+/// send, the longer the prompt that pays them back: [`CARD_MIN_PER`] tokens per such ratio,
+/// [`CARD_MIN_LEAST`] at least. Measured (docs/performance.md): Gemma 4 31B (dense, ratio 1)
+/// ahead on the card from 64 tokens on, Qwen3-30B-A3B (ratio 10.8) from about 180.
+pub(crate) fn card_min_tokens(g: &Graph) -> usize {
+    let (mut sent, mut read) = (0f64, 0f64);
+    for op in &g.ops {
+        let b: usize = card_op_weights(op).into_iter().map(|w| w.bytes()).sum();
+        sent += b as f64;
+        read += match op {
+            Op::Experts(ex) if !ex.gate.is_empty() => b as f64 * ex.k as f64 / ex.gate.len() as f64,
+            _ => b as f64,
+        };
+    }
+    let ratio = if read > 0.0 { sent / read } else { 1.0 };
+    let n = ((CARD_MIN_PER as f64 * ratio).round() as usize).max(CARD_MIN_LEAST);
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!(
+            "[hybrid: the host layers' card plan sends {:.0} MB a step, a token reads {:.0} MB of them: prompts of {n} tokens and more on it]",
+            sent / 1048576.0,
+            read / 1048576.0
+        );
+    }
+    n
+}
+
+/// [`card_min_tokens`]' tokens per weights' worth a token reads, and its least.
+const CARD_MIN_PER: usize = 16;
+const CARD_MIN_LEAST: usize = 64;
 
 /// Tokens of prompts whose host layers ran on the device ([`card_front`]).
 static CARD_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3251,6 +3282,8 @@ mod hybrid_tests {
         // (The even units' slot holds the attention's, the odd ones' the experts'.)
         assert_eq!(card_slots(&units), [4 * 512, 16128]);
         assert_eq!(card_slot_bytes(Some(&g)), (4 * 512 + 16128) as u64);
+        // (Dense weights: a token reads all of them, the least prompt.)
+        assert_eq!(card_min_tokens(&g), CARD_MIN_LEAST);
         // Layers of experts of two sizes: the next layer's attention joining the smaller
         // experts would put experts in both slots; the experts alone keep them in one.
         let mut g = card_scope(Graph::new);

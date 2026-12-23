@@ -23,14 +23,18 @@ pub(crate) struct Hybrid {
     prefill: Option<Arc<dyn DecodePlan>>,
     /// The host layers' prompt plan whose weights go to the card at each step
     /// ([`crate::gpu::decode::card_front`]): long prompts run every layer on the device.
-    front: Option<Arc<dyn DecodePlan>>,
+    front: Option<(Arc<dyn DecodePlan>, usize)>,
     /// What its plans take besides the layers ([`crate::gpu::decode::HybridRoom`]).
     room: crate::gpu::decode::HybridRoom,
 }
 
 /// What a split's build makes ([`Model::hybrid_plans`]): the device layers' one-token and
 /// prompt plans, the host layers' card plan.
-type HybridPlans = (Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>, Option<Box<dyn DecodePlan>>);
+type HybridPlans = (Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>, Option<CardPlan>);
+
+/// A split's host layers' card plan and the fewest tokens of a prompt it runs
+/// ([`crate::gpu::decode::card_min_tokens`]).
+type CardPlan = (Box<dyn DecodePlan>, usize);
 
 impl Model<'_> {
     /// The layers a model too large for its CUDA card runs there (the others on the host's
@@ -204,13 +208,14 @@ impl Model<'_> {
     /// The prompt plan of the host layers `0..upto` of a split whose weights go to the card at
     /// each step ([`crate::gpu::decode::card_front`]); None with `OXINFER_GPU_CARD=0`, or
     /// where it cannot be built (a format without device kernels, no room).
-    fn hybrid_card_plan(&self, be: &'static dyn crate::gpu::Backend, upto: usize) -> Option<Box<dyn DecodePlan>> {
+    fn hybrid_card_plan(&self, be: &'static dyn crate::gpu::Backend, upto: usize) -> Option<CardPlan> {
         if !crate::gpu::decode::card_on() || upto == 0 {
             return None;
         }
         let p = crate::gpu::decode::card_scope(|| {
-            self.gpu_graph_mode(None, Some(&[]), true, 0..upto, false)
-                .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()))
+            let g = self.gpu_graph_mode(None, Some(&[]), true, 0..upto, false)?;
+            let min = crate::gpu::decode::card_min_tokens(&g);
+            be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()).map(|p| (p, min))
         });
         if p.is_none() && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!("[hybrid: no card plan of layers 0..{upto}: long prompts run them on the host]");
@@ -323,7 +328,7 @@ impl Model<'_> {
                     from,
                     step: Arc::from(s),
                     prefill: p.map(Arc::from),
-                    front: f.map(Arc::from),
+                    front: f.map(|(p, n)| (Arc::from(p), n)),
                     room,
                 })
             }
@@ -396,7 +401,7 @@ impl Model<'_> {
                     from,
                     step: Arc::from(s),
                     prefill: Some(Arc::from(p)),
-                    front: f.map(Arc::from),
+                    front: f.map(|(p, n)| (Arc::from(p), n)),
                     room: cur.room.clone(),
                 })
             }
@@ -543,8 +548,8 @@ impl Model<'_> {
         }
         let t0 = crate::clock::Instant::now();
         // (A long prompt: the host layers on the device too, their weights sent to it.)
-        let x = match hy.front.as_deref().filter(|_| t >= crate::gpu::decode::card_min()) {
-            Some(f) => self.card_front(f, sess, tokens, from),
+        let x = match hy.front.as_ref().filter(|f| t >= crate::gpu::decode::card_min(f.1)) {
+            Some((f, _)) => self.card_front(&**f, sess, tokens, from),
             None => self.host_front(sess, tokens, from),
         };
         let t1 = crate::clock::Instant::now();
