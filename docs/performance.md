@@ -1637,6 +1637,83 @@ GB, about what another process giving memory back returns.) Unit tests:
 `model::dev_slot_tests` (a copy kept, freed by a reset, made again, freed with the slot),
 `hybrid_tests::a_growing_split_leaves_its_copies_their_room`.
 
+## Models larger than the card: the Gemma path and Nemotron-H checked, a split's own copies (December 24)
+
+- **The Gemma path and Nemotron-H on a test's card** (`tests/cuda_hybrid_release_models.rs`,
+  new; the checks `tests/cuda_hybrid_release.rs` makes of the Qwen path): a tiny Gemma 4 of 16
+  layers (sliding and full in turn, routed experts beside the dense MLP) and a tiny Nemotron-H of
+  16 blocks (`ME*-` four times). A model waiting for room for a split holds the head's weights
+  alone; a build that sent up weights and then found no room (`cuda::card_spike` at a tenth of
+  the model's allocations at a time, until one falls within the build) gives layers to the host
+  and holds what a split of that many layers decided directly holds (Gemma: 14 layers,
+  89,012,232 bytes both ways; Nemotron-H: 14 blocks, 18,971,912 bytes both ways); a split of 12
+  looked at again on its card stays at 12, on a card where a new model takes 14 stays at 12, and
+  grows to 15 once the card has room for its copies and its new plans beside the old ones. Both
+  paths passed as they were. (The growing split's card: what the split holds besides the card a
+  new model takes 15 on, plus 64 MB. A Gemma split's plans take 648 MB besides its layers with
+  prompt plans of 2,048 tokens, and a growing split builds its new plans beside the old ones:
+  64 MB more than a new model needs, as for the Qwen test, is no room for them.)
+- **Found, not changed:** a model whose weights and plans' measured margin fit the card by a
+  few MB (Nemotron-H's tiny model: 10 MB and a 512 MB margin on a card of 524 MB) is given its
+  whole plans (`hybrid_split`: the margin is measured on the plans of the last layer and the
+  head), which then find no room (505 MB free after the weights; the whole model's prompt plan's
+  buffers 16 MB against the last block's 13), so the model runs on the host where a split of
+  most of its layers would have fit. A window of a few MB above the threshold on that model;
+  larger models' whole plans differ from one layer's by more. `OXINFER_GPU_PLAN_DEBUG=1` now says
+  the whole decision's numbers (`[hybrid room: ... fit the card's ... MB: whole]`).
+- **A split counts its own sessions' KV copies** (`DecodePlan::kv_copies_held`,
+  `gpu::decode::kv_copies_held_by`). The room a growing split leaves for its device layers'
+  copies subtracted the KV copies of every session of the process: another model's sessions
+  holding more than the split counts for its own (48 MB for 12 layers) left it a quarter of
+  those (18 MB for 72 MB), and it took the rest for more layers. CUDA now counts the copies per
+  model (`CudaSlot::owner`: `Graph::layout_key`, else the device copy of the graph's first
+  weight), and the Qwen, Gemma and Nemotron-H splits ask their step plan for their own.
+  `tests/cuda_hybrid_two_models.rs` (new): the tiny Qwen3 at 16 layers split at 12 beside the
+  same at 4 layers whose 48 sessions hold 72 MB of copies, looked at on a card where a new model
+  takes 14 (614 MB and the small model's memory): 14 layers before, 12 now.
+
+## KV rows down as the copies hold them (December 24)
+
+A CUDA decode step (one token, a verification's tokens), a greedy chain's pass and a batched
+rows step brought the step's new keys and values down as f32 rows, and the host rounded them to
+half (or quantized them to q8) as they went into half (q8) caches; only prompt steps took the
+copies' rows as they are. Now, where every host cache is of its device copy's format, the step's
+last kernel (`dkv_pack`, in the step's graph) packs the rows as the copies hold them (`kv_put`'s
+rounding: the copies' bits) into a buffer of their own, which comes down into page-locked memory
+and into the host caches as it is (`KvPack`): half the bytes for half rows, 0.27 of them for q8
+ones, nothing to round on the host. Prompt plans keep their staged path. `OXINFER_CUDA_KV_DOWN_HALF=0`
+(or `cuda::set_kv_down_half(Some(false))`): the f32 rows, as before.
+
+Bits: `tests/cuda_kv_down_packed.rs` (new), half and q8 copies, the tiny Qwen3 and Qwen3.5: a
+prompt, one-token steps, a device chain and batched rows of three sessions give the same logits
+bit for bit either way, and the sessions saved (`write_state`: the host caches' rows) are the
+same bytes (19 packed steps each).
+
+**Per step** (Qwen3-8B Q4_K_M on the RTX 5080, `OXINFER_CUDA_DECODE_TRACE=1 parity_bench MODEL
+pp=512 tg=32 depth=16384 reps=1 lookup=0 draft=none mtp=0 mmap=1 gpu_chain=0`, medians of the 42
+one-token steps, the trace synchronizing after the kernels):
+
+| | bytes down | down | into the caches | in all |
+|---|---|---|---|---|
+| half copies, f32 rows (before) | 0.30 MB | 55 µs | 37.5 µs | 92.5 µs |
+| half copies, packed | 0.147 MB | 11 µs | 36 µs | 46.5 µs |
+| q8 copies, f32 rows (before) | 0.30 MB | 64.5 µs | 26.5 µs | 93 µs |
+| q8 copies, packed | 0.078 MB | 8 µs | 8 µs | 15.5 µs |
+
+(The f32 rows came down into pageable memory; the packed ones come into page-locked memory.)
+
+**Decoding** (`parity_bench MODEL pp=512 tg=64 depth=16384 reps=3 lookup=0 draft=none mtp=0
+mmap=1 gpu_kv=f16|q8`, packed and f32 rows alternated run by run, medians of 2 runs each; the
+machine shared, load average 22-24):
+
+| | packed | f32 rows |
+|---|---|---|
+| half, tg64 after 16,384 | 106.5, 103.8 | 105.9, 105.1 |
+| q8, tg64 after 16,384 | 112.9, 113.2 | 112.1, 112.6 |
+
+Level with half rows (46 µs of a 9.4 ms step, within the noise), 0.6% with q8 rows (78 µs of
+8.9 ms: no host quantization). Batched rows save the same per row.
+
 ## Decode attention at long contexts on CUDA (December 22)
 
 The one-token attention kernel (`dattn_body` in `cuda_decode.cu`: `dattn*_D_G`, and with it the
