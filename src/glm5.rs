@@ -3045,6 +3045,7 @@ mod tests {
 
     /// A tiny GLM-5.4 whose routed experts are stored as RadixArk's releases store them
     /// (MXFP4 codes in a U8 `.weight` with E8M0 scales; ModelOpt's NVFP4), in `dir`.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     fn write_fp4_loop_model(dir: &std::path::Path, nvfp4: bool) -> Glm5Config {
         let mut over = tiny_loop_config();
         for (k, v) in [
@@ -3114,8 +3115,10 @@ mod tests {
     /// Routed experts stored as MXFP4 / NVFP4 codes are repacked when a pass routes to them
     /// (`glm_loop_lazy.rs`): the logits of a prompt (whole and token by token), greedy steps
     /// and MTP drafts are those of the experts repacked at the load, bit for bit, also when
-    /// every expert gives its memory back after each pass, and streamed.
+    /// every expert gives its memory back after each pass, and streamed. Only where the pool
+    /// can reserve memory lazily (elsewhere the loader repacks at the load, as before).
     #[test]
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     fn fp4_experts_repacked_when_routed_match_the_load() {
         use crate::sampler::argmax;
         let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
