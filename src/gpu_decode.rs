@@ -588,9 +588,10 @@ pub struct Graph<'a> {
     pub act_planes: usize,
     /// A prompt plan whose weights are not the device's (the host layers of a model split
     /// between host and device, [`card_scope`]): its linear ops carry [`card_weight`] and its
-    /// routed experts' matrices are the host's; the plan sends each layer's ([`Graph::units`])
-    /// to the card at every step, the next layer's under this one's kernels. CUDA's prompt
-    /// plans only (the others decline such a graph).
+    /// routed experts' matrices are the host's; the plan sends them to the card at every step
+    /// a unit of ops at a time (a run of ops whose weights take the largest op's at most), the
+    /// next unit's under this one's kernels.
+    /// CUDA's prompt plans only (on other backends a split builds none).
     pub card: bool,
 }
 
@@ -725,6 +726,119 @@ pub fn card_scope<R>(f: impl FnOnce() -> R) -> R {
 /// Whether graphs built now are [`Graph::card`] graphs ([`card_scope`]).
 pub fn card_graph() -> bool {
     CARD_GRAPH.with(|c| c.get())
+}
+
+/// The host spans `(address, bytes)` of a matrix that a device copy of it holds (the stored
+/// rows, and for Q8 / Q4 matrices their scales and offsets).
+pub(crate) fn weight_spans(w: &WeightRef) -> Vec<(usize, usize)> {
+    match w {
+        WeightRef::Gguf(m) => vec![(m.data.as_ptr() as usize, m.n_out * m.row_bytes())],
+        WeightRef::Bf16(v) => vec![(v.as_ptr() as usize, v.len() * 2)],
+        WeightRef::Q8(m) => vec![(m.q.as_ptr() as usize, m.q.len()), (m.scales.as_ptr() as usize, m.scales.len() * 4)],
+        WeightRef::Q4(m) => {
+            let mut v = vec![(m.q.as_ptr() as usize, m.q.len()), (m.scales.as_ptr() as usize, m.scales.len() * 2)];
+            if let Some(o) = &m.offsets {
+                v.push((o.v.as_ptr() as usize, o.v.len() * 2));
+            }
+            v
+        }
+    }
+}
+
+/// The matrices of graph op `op` that a [`Graph::card`] plan sends: its linear weights that
+/// carry [`card_weight`], every routed expert's.
+pub(crate) fn card_op_weights<'g>(op: &'g Op<'g>) -> Vec<&'g WeightRef<'g>> {
+    match op {
+        Op::Linear { w, dev, w2, .. } => {
+            let mut v = Vec::new();
+            if is_card(dev) {
+                v.push(w);
+            }
+            if let Some((w2, d2)) = w2
+                && is_card(d2)
+            {
+                v.push(w2);
+            }
+            v
+        }
+        Op::Experts(ex) => ex.gate.iter().chain(ex.up.iter().flatten()).chain(&ex.down).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A run of a [`Graph::card`] graph's ops whose weights go to the card together
+/// ([`card_units`]): the graph op it starts at, and its matrices' host spans (each once).
+pub(crate) struct CardUnit {
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub start: usize,
+    pub spans: Vec<(usize, usize)>,
+}
+
+/// Bytes a span takes in a card plan's slot (256-byte aligned).
+fn card_span_bytes(n: usize) -> usize {
+    n.next_multiple_of(256)
+}
+
+/// The units a [`Graph::card`] plan sends its weights in, in op order: each the ops from one
+/// with weights to the next that would take the unit past the largest op's weights (so one
+/// op at least: a layer of routed experts is one op, its attention's matrices a unit before
+/// it). Consecutive units go to the plan's two slots in turn (a unit's copy runs under the
+/// one before's kernels), so the slots are as large as the largest of their units, not of a
+/// layer.
+pub(crate) fn card_units(g: &Graph) -> Vec<CardUnit> {
+    let mut seen = std::collections::HashSet::new();
+    let ops: Vec<(usize, Vec<(usize, usize)>)> = g
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            let sp: Vec<(usize, usize)> = card_op_weights(op)
+                .into_iter()
+                .flat_map(weight_spans)
+                .filter(|&(a, n)| n > 0 && seen.insert(a))
+                .collect();
+            (!sp.is_empty()).then_some((i, sp))
+        })
+        .collect();
+    let bytes = |sp: &[(usize, usize)]| sp.iter().map(|&(_, n)| card_span_bytes(n)).sum::<usize>();
+    let cap = ops.iter().map(|(_, sp)| bytes(sp)).max().unwrap_or(0);
+    let mut units: Vec<CardUnit> = Vec::new();
+    let mut used = 0usize;
+    for (i, sp) in ops {
+        let b = bytes(&sp);
+        match units.last_mut() {
+            Some(u) if used + b <= cap => {
+                u.spans.extend(sp);
+                used += b;
+            }
+            _ => {
+                units.push(CardUnit { start: i, spans: sp });
+                used = b;
+            }
+        }
+    }
+    units
+}
+
+/// The bytes of a card plan's two slots ([`card_units`]: the even units go to the first, the
+/// odd ones to the second).
+pub(crate) fn card_slots(units: &[CardUnit]) -> [usize; 2] {
+    let mut s = [0usize; 2];
+    for (k, u) in units.iter().enumerate() {
+        s[k % 2] = s[k % 2].max(u.spans.iter().map(|&(_, n)| card_span_bytes(n)).sum());
+    }
+    s
+}
+
+/// The bytes of the two slots of a card plan of graph `g` (a model's host layers but its
+/// last, built under [`card_scope`]: what a split's card plan takes at most), for a split's
+/// room ([`HybridRoom::with_card`]); 0 without one.
+pub(crate) fn card_slot_bytes(g: Option<&Graph>) -> u64 {
+    g.filter(|g| g.card)
+        .map_or(0, |g| card_slots(&card_units(g)).iter().sum::<usize>() as u64)
 }
 
 /// Whether a model split between host and device keeps a prompt plan of its host layers whose
@@ -2279,22 +2393,22 @@ impl HybridRoom {
 
     /// The room beside a prompt plan of the host layers whose weights go to the card at each
     /// step ([`Graph::card`]): its buffers (the device's prompt plan's again: the same
-    /// activations, [`Self::prompt_own`]) and two slots of `slot` bytes each (the largest
-    /// layer's weights) count beside the plans, and every layer's keys and values in the prompt
+    /// activations, [`Self::prompt_own`]) and its two slots (`slots` bytes, [`card_slot_bytes`])
+    /// count beside the plans, and every layer's keys and values in the prompt
     /// plans' buffers: a host layer's are the card plan's, a device layer's the device plan's,
     /// the same bytes wherever the split falls (so none per layer). Unchanged where the
     /// backend does not say what a prompt plan takes.
-    pub fn with_card(self, slot: u64) -> Self {
-        if self.prompt_own == 0 {
+    pub fn with_card(self, slots: u64) -> Self {
+        if self.prompt_own == 0 || slots == 0 {
             return self;
         }
-        let own = self.prompt_own + 2 * slot;
+        let own = self.prompt_own + slots;
         let kv: u64 = self.kv_out.iter().sum();
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
-                "[hybrid room: {} MB for the host layers' prompt plan on the card (its buffers, two slots of {} MB), {} MB for every layer's keys and values in the prompt plans]",
+                "[hybrid room: {} MB for the host layers' prompt plan on the card (its buffers, its two slots {} MB), {} MB for every layer's keys and values in the prompt plans]",
                 own >> 20,
-                slot >> 20,
+                slots >> 20,
                 kv >> 20
             );
         }
@@ -2444,7 +2558,7 @@ pub(crate) fn hybrid_split(
 }
 
 /// A split [`hybrid_split`] decided (`from`, `room`) with the host layers' prompt plan whose
-/// weights go to the card ([`HybridRoom::with_card`], slots of `slot` bytes) counted too, with
+/// weights go to the card ([`HybridRoom::with_card`], its slots `slots` bytes) counted too, with
 /// `OXINFER_GPU_CARD` on: the first device layer on a card with `free` bytes free (`layer`,
 /// `head`, `resident` as [`hybrid_split`] takes them), and that room. The split decided when
 /// counting it would leave the device fewer than the fewest layers of a split.
@@ -2454,13 +2568,13 @@ pub(crate) fn hybrid_with_card(
     layer: &[u64],
     head: u64,
     resident: &(Vec<u64>, u64),
-    slot: u64,
+    slots: u64,
 ) -> (usize, HybridRoom) {
-    if !card_on() || room.prompt_own == 0 {
+    if !card_on() || room.prompt_own == 0 || slots == 0 {
         return (from, room);
     }
     let n = layer.len();
-    let with = room.clone().with_card(slot);
+    let with = room.clone().with_card(slots);
     let counted = with.with_layers(layer);
     let at = hybrid_from(
         &hybrid_less(&counted, &resident.0),
@@ -3085,6 +3199,47 @@ mod hybrid_tests {
     /// buffers (measured on the last layer's plans); the fixed margin where the backend does
     /// not say; a model that fits with room to spare is not probed.
     #[test]
+    fn a_card_plan_sends_its_weights_in_units_of_the_largest_op() {
+        // A layer of four small matrices (attention) and one large (the experts), twice, then
+        // one shared by two ops (sent once).
+        let small = vec![0u16; 1000];
+        let large = vec![0u16; 8000];
+        let (small2, large2) = (small.clone(), large.clone());
+        let mut g = card_scope(Graph::new);
+        assert!(g.card && !card_graph());
+        let x = g.buf(8);
+        let lin = |w: &'static [u16]| Op::Linear {
+            w: WeightRef::Bf16(w),
+            dev: card_weight(),
+            w2: None,
+            n_out: 1,
+            n_in: 8,
+            x,
+            y: x,
+            mode: LinMode::Store,
+        };
+        let (small, large, small2, large2): (&'static [u16], &'static [u16], &'static [u16], &'static [u16]) =
+            (small.leak(), large.leak(), small2.leak(), large2.leak());
+        let chunks = |w: &'static [u16]| [&w[..250], &w[250..500], &w[500..750], &w[750..]];
+        for (s, l) in [(small, large), (small2, large2)] {
+            for c in chunks(s) {
+                g.ops.push(lin(c));
+            }
+            g.ops.push(Op::norm(x, x, &[], 0, 0.0));
+            g.ops.push(lin(l));
+        }
+        g.ops.push(lin(large2));
+        let units = card_units(&g);
+        let starts: Vec<usize> = units.iter().map(|u| u.start).collect();
+        assert_eq!(starts, vec![0, 5, 6, 11]);
+        let bytes: Vec<usize> = units.iter().map(|u| u.spans.iter().map(|s| s.1).sum()).collect();
+        assert_eq!(bytes, vec![2000, 16000, 2000, 16000]);
+        // (The even units' slot holds the attention's, the odd ones' the experts'.)
+        assert_eq!(card_slots(&units), [4 * 512, 16128]);
+        assert_eq!(card_slot_bytes(Some(&g)), (4 * 512 + 16128) as u64);
+    }
+
+    #[test]
     fn a_card_plan_counts_its_buffers_slots_and_every_layers_keys() {
         const MB: usize = 1 << 20;
         let rows = [0usize, 1024, 0, 512];
@@ -3101,10 +3256,10 @@ mod hybrid_tests {
         let room = HybridRoom::measure(Some(&step), Some(&prompt), &rows);
         assert_eq!(room.prompt_own, 300 * MB as u64);
         let kv: u64 = room.kv_out.iter().sum();
-        let slot = 64 * MB as u64;
+        let slot = 128 * MB as u64;
         let c = room.clone().with_card(slot);
         assert!(c.card && !room.card);
-        assert_eq!(c.margin, room.margin + 300 * MB as u64 + 2 * slot + kv);
+        assert_eq!(c.margin, room.margin + 300 * MB as u64 + slot + kv);
         assert_eq!(c.kv_out, vec![0; 4]);
         // (Not where the backend does not say what a prompt plan takes.)
         let fixed = HybridRoom::measure(None, None, &rows);

@@ -1834,7 +1834,7 @@ impl NemotronModel<'_> {
     /// [`Self::gpu_graph_from`] of `layers`: the first ones up to `layers.end` end with the
     /// residual stream entering that layer, no head (a prefill plan of a split's host layers,
     /// [`crate::gpu::decode::card_front`]: built under [`crate::gpu::decode::card_scope`], the
-    /// weights the card's at each step, each layer a unit of `Graph::units`).
+    /// weights the card's at each step).
     pub(super) fn gpu_graph_part<'s>(
         &'s self,
         rows: bool,
@@ -1923,10 +1923,7 @@ impl NemotronModel<'_> {
                 mode,
             })
         };
-        for (li, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
-            if card {
-                g.units.push((g.ops.len(), li));
-            }
+        for layer in &self.layers[from..upto] {
             g.ops.push(Op::norm(x, hn, &layer.norm, h, eps));
             match &layer.mixer {
                 Mixer::Mamba(m) => {

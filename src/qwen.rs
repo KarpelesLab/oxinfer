@@ -3113,18 +3113,14 @@ impl<'a> QwenModel<'a> {
         p
     }
 
-    /// The bytes of a card plan's slot ([`Self::hybrid_card_plan`]): the largest layer's
-    /// weights, each matrix 256-byte aligned.
+    /// The bytes of a card plan's two slots ([`Self::hybrid_card_plan`]) of every layer but
+    /// the last (a split's host layers are fewer: the most it takes).
     fn hybrid_slot(&self) -> u64 {
-        (0..self.layers.len())
-            .map(|l| {
-                self.hybrid_lins(l)
-                    .iter()
-                    .map(|x| (x.bytes() as u64).next_multiple_of(256) + 512)
-                    .sum::<u64>()
-            })
-            .max()
-            .unwrap_or(0)
+        if !crate::gpu::decode::card_on() {
+            return 0;
+        }
+        let g = crate::gpu::decode::card_scope(|| self.gpu_graph_layers(None, None, true, 0..self.layers.len() - 1));
+        crate::gpu::decode::card_slot_bytes(g.as_ref())
     }
 
     /// The whole model's one-token and prompt plans, as [`Self::gpu_plan`] and

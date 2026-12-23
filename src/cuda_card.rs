@@ -1,35 +1,37 @@
 //! Prompt plans whose weights stream to the card ([`Graph::card`]): the host layers of a model
-//! split between host and device run on the device for a long prompt, each layer's weights
-//! sent over PCIe at every step of the plan into one of two buffers of the card ("slots", a
-//! layer each, the even layers in one and the odd in the other), the next layer's copy under
-//! this layer's kernels.
+//! split between host and device run on the device for a long prompt, their weights sent over
+//! PCIe at every step of the plan, a unit of ops at a time ([`card_units`]: a layer's routed
+//! experts, its attention's matrices, a dense MLP's pair...), into one of two buffers of the
+//! card ("slots", the even units in one and the odd in the other), the next unit's copy under
+//! this unit's kernels.
 //!
-//! The plan's matrices are descriptors over the slots, fixed when it is built (layer `u`'s at
+//! The plan's matrices are descriptors over the slots, fixed when it is built (unit `u`'s at
 //! the same offsets of slot `u % 2` at every step), so the plan's kernels are the prompt plan's
 //! own: the same launches as over device copies of the weights. A step's copies run on a
 //! stream of their own from page-locked host memory (the weights' pages registered with the
 //! driver, [`HostPins`]); per slot an event once its copy landed (`ready`, which the kernels'
-//! stream waits for before the layer's first op) and one once the kernels of the layer that
-//! read it ran (`done`, which the copy into it waits for). Layer `u + 1`'s copy is queued as
-//! layer `u`'s kernels are: it starts once layer `u - 1`'s kernels ran, and runs under layer
+//! stream waits for before the unit's first op) and one once the kernels of the unit that
+//! read it ran (`done`, which the copy into it waits for). Unit `u + 1`'s copy is queued as
+//! unit `u`'s kernels are: it starts once unit `u - 1`'s kernels ran, and runs under unit
 //! `u`'s.
 //!
+//! [`card_units`]: crate::gpu::decode::card_units
 //! [`Graph::card`]: crate::gpu::decode::Graph::card
 
 use super::super::{Cu, CudaBackend, CudaWeight};
 use super::{debug, fmt};
 use crate::gpu::WeightRef;
-use crate::gpu::decode::{Graph, Op};
+use crate::gpu::decode::Graph;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 /// A prompt plan's weights sent to the card at each step (see the module's docs).
 pub(super) struct CardStream {
     cu: Arc<Cu>,
-    /// Per layer (`Graph::units`, in op order): the graph op its ops start at, and its copies
-    /// (device address, host address, bytes).
+    /// Per unit ([`crate::gpu::decode::card_units`], in op order): the graph op its ops start
+    /// at, and its copies (device address, host address, bytes).
     units: Vec<CardUnit>,
-    /// The two slots and the bytes of each.
+    /// The two slots and their bytes in all.
     slots: [u64; 2],
     slot_bytes: usize,
     /// Where each host span of the weights lands in its layer's slot (while the plan is built).
@@ -54,47 +56,6 @@ struct CardUnit {
 unsafe impl Send for CardStream {}
 unsafe impl Sync for CardStream {}
 
-/// The host spans `(address, bytes)` of a matrix that its device form reads (as
-/// [`CudaBackend::upload_weight`] sends them).
-fn spans(w: &WeightRef) -> Vec<(usize, usize)> {
-    match w {
-        WeightRef::Gguf(m) => vec![(m.data.as_ptr() as usize, m.n_out * m.row_bytes())],
-        WeightRef::Bf16(v) => vec![(v.as_ptr() as usize, v.len() * 2)],
-        WeightRef::Q8(m) => vec![(m.q.as_ptr() as usize, m.q.len()), (m.scales.as_ptr() as usize, m.scales.len() * 4)],
-        WeightRef::Q4(m) => {
-            let mut v = vec![(m.q.as_ptr() as usize, m.q.len()), (m.scales.as_ptr() as usize, m.scales.len() * 2)];
-            if let Some(o) = &m.offsets {
-                v.push((o.v.as_ptr() as usize, o.v.len() * 2));
-            }
-            v
-        }
-    }
-}
-
-/// The matrices of graph op `op` that a [`Graph::card`] plan sends: its linear weights that
-/// carry [`crate::gpu::decode::card_weight`], every routed expert's.
-///
-/// [`Graph::card`]: crate::gpu::decode::Graph::card
-fn op_weights<'g>(op: &'g Op<'g>) -> Vec<&'g WeightRef<'g>> {
-    let card = |d: &crate::gpu::DeviceWeight| crate::gpu::decode::is_card(d);
-    match op {
-        Op::Linear { w, dev, w2, .. } => {
-            let mut v = Vec::new();
-            if card(dev) {
-                v.push(w);
-            }
-            if let Some((w2, d2)) = w2
-                && card(d2)
-            {
-                v.push(w2);
-            }
-            v
-        }
-        Op::Experts(ex) => ex.gate.iter().chain(ex.up.iter().flatten()).chain(&ex.down).collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// `OXINFER_GPU_PLAN_DEBUG`'s figures of a card plan's copies: the slots, the bytes a step
 /// sends, whether they come from page-locked memory.
 fn mb(b: usize) -> usize {
@@ -107,51 +68,40 @@ impl CardStream {
     /// reason under `OXINFER_GPU_PLAN_DEBUG`) for a graph with a weight it sends outside its
     /// layers, or without room for the slots.
     pub(super) fn new(be: &CudaBackend, g: &Graph) -> Option<Self> {
-        let first = g.units.first().map_or(g.ops.len(), |u| u.0);
-        if g.ops[..first].iter().any(|op| !op_weights(op).is_empty()) {
-            debug("card weights before the graph's first layer");
-            return None;
-        }
-        let mut units = Vec::with_capacity(g.units.len());
+        let parts = crate::gpu::decode::card_units(g);
+        let sizes = crate::gpu::decode::card_slots(&parts);
         let mut at = std::collections::HashMap::new();
-        let mut used = [0usize; 2];
         let mut host: Vec<(usize, usize)> = Vec::new();
-        for (k, &(start, _)) in g.units.iter().enumerate() {
-            let end = g.units.get(k + 1).map_or(g.ops.len(), |u| u.0);
-            let slot = k % 2;
+        let mut units = Vec::with_capacity(parts.len());
+        for (k, p) in parts.into_iter().enumerate() {
             let mut off = 0usize;
-            let mut copies = Vec::new();
-            for op in &g.ops[start..end] {
-                for w in op_weights(op) {
-                    for (a, n) in spans(w) {
-                        if n == 0 || at.contains_key(&a) {
-                            continue;
-                        }
-                        // (The slot's address is added once it is allocated.)
-                        at.insert(a, ((slot as u64) << 62) | off as u64);
-                        copies.push((off as u64, a, n));
-                        host.push((a, n));
-                        off = (off + n).next_multiple_of(256);
-                    }
-                }
+            let mut copies = Vec::with_capacity(p.spans.len());
+            for (a, n) in p.spans {
+                // (The slot's address is added once it is allocated.)
+                at.insert(a, (((k % 2) as u64) << 62) | off as u64);
+                copies.push((off as u64, a, n));
+                host.push((a, n));
+                off += n.next_multiple_of(256);
             }
-            used[slot] = used[slot].max(off);
             units.push(CardUnit {
-                start,
+                start: p.start,
                 plan: usize::MAX,
                 copies,
             });
         }
-        let slot_bytes = used[0].max(used[1]).max(256);
         let mut slots = [0u64; 2];
-        for s in &mut slots {
-            match be.alloc_zeroed(slot_bytes) {
+        for (s, &n) in slots.iter_mut().zip(&sizes) {
+            match be.alloc_zeroed(n.max(256)) {
                 Some(p) => *s = p,
                 None => {
                     for &p in slots.iter().filter(|&&p| p != 0) {
                         super::super::mem_free(&be.cu, p);
                     }
-                    debug(&format!("card weights: no room for two slots of {} MB", mb(slot_bytes)));
+                    debug(&format!(
+                        "card weights: no room for slots of {} and {} MB",
+                        mb(sizes[0]),
+                        mb(sizes[1])
+                    ));
                     return None;
                 }
             }
@@ -168,7 +118,7 @@ impl CardStream {
             cu: be.cu.clone(),
             units,
             slots,
-            slot_bytes,
+            slot_bytes: sizes[0].max(256) + sizes[1].max(256),
             at,
             stream: std::ptr::null_mut(),
             ready: [std::ptr::null_mut(); 2],
@@ -193,10 +143,11 @@ impl CardStream {
         cs.pins = HostPins::new(&be.cu, &host);
         let sent: usize = cs.units.iter().flat_map(|u| &u.copies).map(|c| c.2).sum();
         debug(&format!(
-            "card weights: {} layers, {} MB sent a step into two slots of {} MB, {}",
-            cs.units.iter().filter(|u| !u.copies.is_empty()).count(),
+            "card weights: {} units, {} MB sent a step into slots of {} and {} MB, {}",
+            cs.units.len(),
             mb(sent),
-            mb(slot_bytes),
+            mb(sizes[0]),
+            mb(sizes[1]),
             if cs.pins.is_some() {
                 "from page-locked memory"
             } else {
@@ -208,7 +159,7 @@ impl CardStream {
 
     /// The device bytes of the two slots.
     pub(super) fn bytes(&self) -> usize {
-        2 * self.slot_bytes
+        self.slot_bytes
     }
 
     /// Matrix `w` as the plan's kernels take it: [`CudaBackend::upload_weight`]'s descriptor

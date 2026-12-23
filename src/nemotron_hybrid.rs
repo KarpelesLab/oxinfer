@@ -215,18 +215,14 @@ impl NemotronModel<'_> {
         p
     }
 
-    /// The bytes of a card plan's slot ([`Self::hybrid_card_plan`]): the largest block's
-    /// weights, each matrix 256-byte aligned.
+    /// The bytes of a card plan's two slots ([`Self::hybrid_card_plan`]) of every layer but
+    /// the last (a split's host layers are fewer: the most it takes).
     fn hybrid_slot(&self) -> u64 {
-        (0..self.layers.len())
-            .map(|l| {
-                self.hybrid_lins(l)
-                    .iter()
-                    .map(|x| (x.bytes() as u64).next_multiple_of(256) + 512)
-                    .sum::<u64>()
-            })
-            .max()
-            .unwrap_or(0)
+        if !crate::gpu::decode::card_on() {
+            return 0;
+        }
+        let g = crate::gpu::decode::card_scope(|| self.gpu_graph_part(false, false, 0..self.layers.len() - 1));
+        crate::gpu::decode::card_slot_bytes(g.as_ref())
     }
 
     /// [`Self::hybrid`]'s decision, as `QwenModel`'s: a model whose device bytes fit an empty
