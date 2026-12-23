@@ -6806,6 +6806,9 @@ mod tests {
             [
                 (64usize, 8usize, 2usize, 200usize, 1usize, 0u32, 0u32),
                 (128, 32, 8, 1500, 1, 0, 0),
+                // (Past both devices' long-path thresholds, `DATTN_LONG_*`: q8 rows take the
+                // f32 rows' there.)
+                (128, 32, 8, 2100, 1, 0, 0),
                 (128, 16, 2, 900, 1, 300, 400),
                 (256, 8, 1, 700, 1, 0, 0),
                 (256, 2, 1, 333, 1, 0, 0),
@@ -6818,10 +6821,8 @@ mod tests {
             ]
             .map(|c| (q8, c))
         }) {
-            // (One-token q8 steps from 1,024 keys: the GB10 starts the long path of f32 rows there
-            // and of q8 rows at 2,048, so the two kernels do not share their arithmetic between;
-            // `decode_attention_long_matches_reference` takes the q8 rows there.)
-            if q8 && t == 1 && len >= 1024 {
+            // (Half rows start their long path at 8,192 keys on a discrete card, f32 rows at 2,048.)
+            if !q8 && t == 1 && len >= 2048 {
                 continue;
             }
             let d = hd / 32;
