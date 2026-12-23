@@ -2396,6 +2396,15 @@ pub mod tiny {
         })
     }
 
+    /// [`write_engine_model_with`] of a tiny GLM-5.4 ([`tiny_loop_config`], then `over`).
+    pub fn write_engine_loop_model_with(dir: &std::path::Path, over: serde_json::Value) -> Glm5Config {
+        let mut j = tiny_loop_config();
+        for (k, v) in over.as_object().unwrap() {
+            j[k.as_str()] = v.clone();
+        }
+        write_engine_model_with(dir, false, j)
+    }
+
     /// [`tiny_checkpoint_vocab`] of the config with `over`.
     pub fn tiny_checkpoint_with(dir: &std::path::Path, flash: bool, topk: usize, vocab: usize, over: serde_json::Value) -> Glm5Config {
         let kinds: &[&str] = if flash {

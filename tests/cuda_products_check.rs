@@ -351,6 +351,15 @@ fn the_families_without_a_decode_plan_are_checked_by_their_prompt_products() {
             run(name, &dir, &all);
         }
     }
+    // GLM-5.4: the loop (two cycles), its damp gates, the second cycle's two banks.
+    if wanted("glm54") {
+        let dir = base.join("glm54");
+        oxinfer::glm5::tiny::write_engine_loop_model_with(
+            &dir,
+            json!({"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 64, "q_lora_rank": 64, "kv_lora_rank": 32}),
+        );
+        run("glm54", &dir, &all);
+    }
     if wanted("longcat") {
         let dir = base.join("longcat");
         oxinfer::longcat::tiny::write_engine_model_with(
