@@ -2910,6 +2910,73 @@ mod tests {
         assert!(d < 2e-4, "MTP drafts after rounds differ by {d}");
     }
 
+    /// The matrix formats of RadixArk's GLM-5.4 releases: compressed-tensors int8 (`I8` rows,
+    /// an F32 scale per row) and MXFP4 codes in a U8 `.weight` (E8M0 scale per 32), read as the
+    /// values they stand for.
+    #[test]
+    fn radixark_matrix_formats() {
+        let (n_out, n_in) = (3usize, 64usize);
+        let q: Vec<u8> = (0..n_out * n_in).map(|i| ((i * 37 % 255) as i32 - 127) as i8 as u8).collect();
+        let sc: Vec<f32> = vec![0.5, 0.25, 2.0];
+        let codes: Vec<u8> = (0..n_out * n_in / 2).map(|i| (i * 29 % 256) as u8).collect();
+        let e8: Vec<u8> = (0..n_out * n_in / 32).map(|i| 124 + (i % 5) as u8).collect();
+        let mut tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            ("a.weight", "I8", vec![n_out, n_in], q.clone()),
+            (
+                "a.weight_scale",
+                "F32",
+                vec![n_out, 1],
+                sc.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ),
+            ("b.weight", "U8", vec![n_out, n_in / 2], codes.clone()),
+            ("b.weight_scale", "U8", vec![n_out, n_in / 32], e8.clone()),
+        ];
+        let mut head = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dt, shape, bytes) in tensors.drain(..) {
+            head.insert(
+                name.into(),
+                serde_json::json!({"dtype": dt, "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]}),
+            );
+            data.extend(bytes);
+        }
+        let mut head = serde_json::Value::Object(head).to_string();
+        while !head.len().is_multiple_of(8) {
+            head.push(' ');
+        }
+        let dir = crate::testdir::path("glm-radixark-formats");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = (head.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(head.as_bytes());
+        file.extend(data);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let rows: Vec<u32> = (0..n_out as u32).collect();
+        let mut got = vec![0f32; n_out * n_in];
+        assert!(
+            load_lin(&files, "a.weight", n_out, n_in, Quant::Bf16)
+                .unwrap()
+                .rows(&rows, n_in, &mut got)
+        );
+        for (i, &g) in got.iter().enumerate() {
+            assert_eq!(g, q[i] as i8 as f32 * sc[i / n_in], "int8 value {i}");
+        }
+        assert!(
+            load_lin(&files, "b.weight", n_out, n_in, Quant::Bf16)
+                .unwrap()
+                .rows(&rows, n_in, &mut got)
+        );
+        const E2M1: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        for (i, &g) in got.iter().enumerate() {
+            let code = (codes[i / 2] >> (4 * (i % 2))) & 0xF;
+            let scale = 2f32.powi(e8[i / 32] as i32 - 127);
+            assert_eq!(g, E2M1[code as usize] * scale, "mxfp4 value {i}");
+        }
+    }
+
     #[test]
     fn passes_and_interventions_on_tiny_models() {
         use crate::intervene::{Compiled, Ctx, Point, Positions, Spec, Steer};

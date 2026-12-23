@@ -412,6 +412,23 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     if info.shape != [n_out, n_in] {
         bail!("tensor {full} has shape {:?}, expected [{n_out}, {n_in}]", info.shape);
     }
+    // compressed-tensors `int-quantized` (W8A8, a factor per output row in `.weight_scale`):
+    // the int8 rows as stored.
+    if info.dtype == "I8"
+        && let Some(base) = full.strip_suffix(".weight")
+        && files
+            .info(&format!("{base}.weight_scale"))
+            .is_some_and(|i| i.shape.iter().product::<usize>() == n_out)
+    {
+        let s = files.f32(&format!("{base}.weight_scale"))?;
+        let mut p = crate::quant::PageVec::<f32>::zeroed(n_out);
+        p.copy_from_slice(&s);
+        files.note_use(&format!("{base}.weight_scale"), true, false);
+        // SAFETY: the matrix borrows `files` for 'a, which outlives every model holding it.
+        let m = GgufMatrix::i8(unsafe { crate::quant::QBuf::borrowed(files.bytes(full)?) }, p.into(), n_out, n_in)
+            .with_context(|| format!("tensor {full}"))?;
+        return Ok(Lin::gguf(m));
+    }
     // FP8 block-quantized (DeepSeek / Mistral checkpoints): used as stored, zero-copy.
     if info.dtype == "F8_E4M3" {
         // compressed-tensors `float-quantized` (llm-compressor's FP8 schemes): a factor per output
@@ -543,7 +560,10 @@ pub(crate) fn fp8_scaled<'a>(files: &'a ModelFiles, wn: &str, n_out: usize, n_in
 /// no tensor-wide scale.
 pub(crate) fn is_mxfp4(files: &ModelFiles, full: &str) -> bool {
     let Some(base) = full.strip_suffix(".weight") else { return false };
-    files.has(&format!("{base}.weight_packed"))
+    // compressed-tensors' `.weight_packed`, or the codes in a U8 `.weight` (RadixArk's
+    // GLM-5.4-MXFP4-FP8; ModelOpt's NVFP4 has a `.weight_scale_2` and E4M3 scales).
+    (files.has(&format!("{base}.weight_packed"))
+        || (files.info(full).is_some_and(|i| i.dtype == "U8") && !files.has(&format!("{base}.weight_scale_2"))))
         && files.info(&format!("{base}.weight_scale")).is_some_and(|i| i.dtype == "U8")
         && !files.has(&format!("{base}.weight_global_scale"))
 }
@@ -556,6 +576,7 @@ pub(crate) fn is_mxfp4(files: &ModelFiles, full: &str) -> bool {
 pub(crate) fn mxfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
     let base = full.strip_suffix(".weight").unwrap_or(full);
     let (pn, sn) = (format!("{base}.weight_packed"), format!("{base}.weight_scale"));
+    let pn = if files.has(&pn) { pn } else { full.to_string() };
     if !n_in.is_multiple_of(32) {
         bail!("{pn}: MXFP4 rows of {n_in} are not whole blocks of 32");
     }
