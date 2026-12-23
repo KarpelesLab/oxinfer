@@ -574,6 +574,69 @@ pub(crate) fn is_mxfp4(files: &ModelFiles, full: &str) -> bool {
 /// value `j` in the low nibble and `j + 16` in the high one). Only bits move: the codes index the
 /// same values.
 pub(crate) fn mxfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
+    mxfp4_source(files, full, n_out, n_in)?.matrix()
+}
+
+/// A 4-bit weight as its release stores it (MXFP4 or NVFP4, see [`mxfp4_matrix`] and
+/// [`nvfp4_matrix`]): borrowed codes and scales, repacked into ggml's blocks by
+/// [`Self::matrix`] or, into memory of the caller's, by [`Self::repack`] (the same bytes).
+pub(crate) struct Fp4Source<'a> {
+    /// NVFP4's tensor-wide factor (None: MXFP4).
+    pub nvfp4: Option<f32>,
+    pub packed: &'a [u8],
+    pub scales: &'a [u8],
+    pub n_out: usize,
+    pub n_in: usize,
+}
+
+impl Fp4Source<'_> {
+    pub fn kind(&self) -> crate::ggml::GgmlType {
+        match self.nvfp4 {
+            Some(_) => crate::ggml::GgmlType::NVFP4,
+            None => crate::ggml::GgmlType::MXFP4,
+        }
+    }
+
+    /// Bytes of the repacked matrix.
+    pub fn repacked_bytes(&self) -> usize {
+        self.n_out * self.kind().row_bytes(self.n_in)
+    }
+
+    /// The repacked blocks into `out` ([`Self::repacked_bytes`] long).
+    pub fn repack(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), self.repacked_bytes());
+        match self.nvfp4 {
+            Some(_) => nvfp4_repack(self.packed, self.scales, self.n_in, out),
+            None => mxfp4_repack(self.packed, self.scales, out),
+        }
+    }
+
+    /// The matrix over repacked blocks `data` ([`Self::repacked_bytes`] long).
+    pub fn over(&self, data: crate::quant::QBuf<u8>) -> Result<GgufMatrix> {
+        match self.nvfp4 {
+            Some(f) => nvfp4_with_factor(data, f, self.n_out, self.n_in),
+            None => GgufMatrix::new(crate::ggml::GgmlType::MXFP4, data, self.n_out, self.n_in),
+        }
+    }
+
+    /// Repacked into memory of its own.
+    pub fn matrix(&self) -> Result<GgufMatrix> {
+        let mut out = crate::quant::PageVec::<u8>::zeroed(self.repacked_bytes());
+        self.repack(&mut out);
+        self.over(out.into())
+    }
+
+    /// The stored bytes (codes and scales), as `(address, length)`.
+    pub fn mem_ranges(&self) -> [(usize, usize); 2] {
+        [
+            (self.packed.as_ptr() as usize, self.packed.len()),
+            (self.scales.as_ptr() as usize, self.scales.len()),
+        ]
+    }
+}
+
+/// [`mxfp4_matrix`]'s weight as stored (nothing repacked yet).
+pub(crate) fn mxfp4_source<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<Fp4Source<'a>> {
     let base = full.strip_suffix(".weight").unwrap_or(full);
     let (pn, sn) = (format!("{base}.weight_packed"), format!("{base}.weight_scale"));
     let pn = if files.has(&pn) { pn } else { full.to_string() };
@@ -587,8 +650,21 @@ pub(crate) fn mxfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: u
     if pi.shape != [n_out, n_in / 2] || si.shape != [n_out, n_in / 32] || pi.dtype != "U8" {
         bail!("{pn}: MXFP4 shapes {:?} / {:?} for [{n_out}, {n_in}]", pi.shape, si.shape);
     }
-    let (packed, sc) = (files.bytes(&pn)?, files.bytes(&sn)?);
-    let mut out = crate::quant::PageVec::<u8>::zeroed(n_out * n_in / 32 * 17);
+    let (packed, scales) = (files.bytes(&pn)?, files.bytes(&sn)?);
+    files.note_use(&pn, true, false);
+    files.note_use(&sn, true, false);
+    Ok(Fp4Source {
+        nvfp4: None,
+        packed,
+        scales,
+        n_out,
+        n_in,
+    })
+}
+
+/// MXFP4 codes (`packed`, two a byte, value `2i` in the low nibble of byte `i`) and their E8M0
+/// scales (`sc`, one per 32) into ggml's MXFP4 blocks (`out`, 17 bytes a block).
+pub(crate) fn mxfp4_repack(packed: &[u8], sc: &[u8], out: &mut [u8]) {
     for ((ob, p), &s) in out.chunks_mut(17).zip(packed.chunks(16)).zip(sc) {
         ob[0] = s;
         let nib = |e: usize| (p[e / 2] >> (4 * (e % 2))) & 0xF;
@@ -596,9 +672,6 @@ pub(crate) fn mxfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: u
             ob[1 + j] = nib(j) | (nib(j + 16) << 4);
         }
     }
-    files.note_use(&pn, true, false);
-    files.note_use(&sn, true, false);
-    GgufMatrix::new(crate::ggml::GgmlType::MXFP4, out.into(), n_out, n_in)
 }
 
 /// Whether `full` is an NVFP4 weight: compressed-tensors' (`.weight_packed`) or ModelOpt's (a
@@ -614,6 +687,11 @@ pub(crate) fn is_nvfp4(files: &ModelFiles, full: &str) -> bool {
 /// stores the pairs as `.weight_packed` and a divisor as `.weight_global_scale`, ModelOpt the
 /// pairs as `.weight` and a factor as `.weight_scale_2`.
 pub(crate) fn nvfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
+    nvfp4_source(files, full, n_out, n_in)?.matrix()
+}
+
+/// [`nvfp4_matrix`]'s weight as stored (nothing repacked yet).
+pub(crate) fn nvfp4_source<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<Fp4Source<'a>> {
     let base = full.strip_suffix(".weight").unwrap_or(full);
     let ct = files.has(&format!("{base}.weight_packed"));
     let (pn, sn, gn) = if ct {
@@ -637,11 +715,17 @@ pub(crate) fn nvfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: u
     }
     let g = files.f32(&gn)?.first().copied().context("NVFP4 global scale")?;
     let factor = if ct { 1.0 / g } else { g };
-    let (packed, sc) = (files.bytes(&pn)?, files.bytes(&sn)?);
+    let (packed, scales) = (files.bytes(&pn)?, files.bytes(&sn)?);
     files.note_use(&pn, true, false);
     files.note_use(&sn, true, false);
     files.note_use(&gn, true, false);
-    nvfp4_blocks(packed, sc, factor, n_out, n_in)
+    Ok(Fp4Source {
+        nvfp4: Some(factor),
+        packed,
+        scales,
+        n_out,
+        n_in,
+    })
 }
 
 /// NVFP4 values (`packed`: `[n_out, n_in / 2]` E2M1 pairs, low nibble first; `sc`: `[n_out,
@@ -650,8 +734,15 @@ pub(crate) fn nvfp4_blocks(packed: &[u8], sc: &[u8], factor: f32, n_out: usize, 
     if !n_in.is_multiple_of(64) || packed.len() != n_out * n_in / 2 || sc.len() != n_out * n_in / 16 {
         bail!("NVFP4 [{n_out}, {n_in}]: {} value bytes and {} scales", packed.len(), sc.len());
     }
+    let mut out = crate::quant::PageVec::<u8>::zeroed(n_out * n_in / 64 * 36);
+    nvfp4_repack(packed, sc, n_in, &mut out);
+    nvfp4_with_factor(out.into(), factor, n_out, n_in)
+}
+
+/// NVFP4 rows of `n_in` values (`packed`: E2M1 pairs, low nibble first; `sc`: E4M3 scales, one
+/// per 16) into ggml's NVFP4 blocks of 64 (`out`, 36 bytes a block).
+pub(crate) fn nvfp4_repack(packed: &[u8], sc: &[u8], n_in: usize, out: &mut [u8]) {
     let nb = n_in / 64;
-    let mut out = crate::quant::PageVec::<u8>::zeroed(n_out * nb * 36);
     for (r, orow) in out.chunks_mut(nb * 36).enumerate() {
         let prow = &packed[r * n_in / 2..(r + 1) * n_in / 2];
         let srow = &sc[r * n_in / 16..(r + 1) * n_in / 16];
@@ -667,7 +758,11 @@ pub(crate) fn nvfp4_blocks(packed: &[u8], sc: &[u8], factor: f32, n_out: usize, 
             }
         }
     }
-    let mut m = GgufMatrix::new(crate::ggml::GgmlType::NVFP4, out.into(), n_out, n_in)?;
+}
+
+/// ggml NVFP4 blocks (`data`) of a `[n_out, n_in]` matrix with its tensor-wide `factor`.
+pub(crate) fn nvfp4_with_factor(data: crate::quant::QBuf<u8>, factor: f32, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
+    let mut m = GgufMatrix::new(crate::ggml::GgmlType::NVFP4, data, n_out, n_in)?;
     let mut g = crate::quant::PageVec::<f32>::zeroed(1);
     g[0] = factor;
     m.block_scales = Some(crate::ggml::BlockScales {

@@ -66,8 +66,11 @@ pub use mtp::MtpRounds;
 #[path = "glm5_snap.rs"]
 mod snap;
 
+#[path = "glm_loop_lazy.rs"]
+mod lazy;
 #[path = "glm_loop.rs"]
 pub mod looped;
+pub use lazy::LazyStats;
 pub use looped::LoopConfig;
 
 /// GLM-5.4's indexer rotates its queries and keys (each head's row, rotary part first) with an
@@ -577,6 +580,9 @@ struct Moe<'a> {
     bias: Vec<f32>,   // [n_exp]
     experts: Experts<'a>,
     shared: Mlp<'a>,
+    /// Experts repacked when routed to (their pool and group; see `glm_loop_lazy.rs`): after
+    /// `experts`, which are views of the pool's memory and drop first.
+    lazy: Option<(Arc<lazy::LazyPool<'a>>, usize)>,
 }
 
 enum Ffn<'a> {
@@ -903,6 +909,8 @@ pub struct Glm5Model<'a> {
     mrope_axis: Option<Vec<u8>>,
     /// Weight streaming: unit `l` is layer `l`, unit `num_hidden_layers` the LM head.
     stream: Option<crate::stream::StreamHook>,
+    /// The routed experts repacked when routed to (MXFP4 and NVFP4 releases), if any.
+    lazy: Option<Arc<lazy::LazyPool<'a>>>,
 }
 
 /// `model.language_model.` (a `glm5_next` checkpoint) or `model.`.
@@ -927,6 +935,8 @@ struct Loader<'a, 'c> {
     quant: Quant,
     /// `model.language_model.` (a `glm5_next` checkpoint) or `model.`.
     prefix: &'static str,
+    /// Where routed experts stored as MXFP4 / NVFP4 codes go (None: repacked at the load).
+    lazy: Option<&'c Arc<lazy::LazyPool<'a>>>,
 }
 
 impl<'a> Loader<'a, '_> {
@@ -1200,11 +1210,20 @@ impl<'a> Loader<'a, '_> {
         let ffn = if c.sparse[l] {
             let (ne, k, mi) = (c.n_routed_experts, c.num_experts_per_tok, c.moe_intermediate_size);
             let bn = format!("{mp}gate.e_score_correction_bias");
+            let ep = format!("{mp}experts.");
+            let (experts, lazy) = match self.lazy {
+                Some(pool) => match pool.load(self.files, &ep, ne, k, mi, h, act)? {
+                    Some((g, ex)) => (ex, Some((pool.clone(), g))),
+                    None => (Experts::load(self.files, &ep, ne, k, mi, h, self.quant, act)?, None),
+                },
+                None => (Experts::load(self.files, &ep, ne, k, mi, h, self.quant, act)?, None),
+            };
             Ffn::Moe(Moe {
                 router: self.getf(&format!("{mp}gate.weight"), ne * h)?,
                 bias: if self.files.has(&bn) { self.getf(&bn, ne)? } else { vec![0.0; ne] },
-                experts: Experts::load(self.files, &format!("{mp}experts."), ne, k, mi, h, self.quant, act)?,
+                experts,
                 shared: self.mlp(&format!("{mp}shared_experts."), mi * c.n_shared_experts)?,
+                lazy,
             })
         } else {
             Ffn::Dense(self.mlp(&mp, c.intermediate_size)?)
@@ -1308,11 +1327,13 @@ impl<'a> Glm5Model<'a> {
         }
         let quant = Quant::stored(files).unwrap_or(quant);
         let prefix = prefix_of(files)?;
+        let pool = lazy::LazyPool::new();
         let ld = Loader {
             files,
             cfg: &cfg,
             quant,
             prefix,
+            lazy: pool.as_ref(),
         };
         let (h, v) = (cfg.hidden_size, cfg.vocab_size);
         let en = format!("{prefix}embed_tokens.weight");
@@ -1398,7 +1419,13 @@ impl<'a> Glm5Model<'a> {
             inv_freq,
             mrope_axis: cfg_mrope_axis,
             stream: None,
+            lazy: None,
         };
+        // (Kept only when some layer's experts went to it.)
+        if let Some(p) = pool.filter(|p| p.total_bytes() > 0) {
+            p.finish();
+            m.lazy = Some(p);
+        }
         // Routed experts that cannot all stay in memory are read through the page cache as they
         // are routed: no accelerator mapping may pin them.
         if too_big(held) {
@@ -1498,6 +1525,8 @@ impl<'a> Glm5Model<'a> {
                 // (GLM-5.4's looped layers run once per cycle.)
                 uses: self.slots.iter().filter(|s| s.0 == l).count() as f64,
                 parts: match &layer.ffn {
+                    // (Experts repacked when routed to: their stored bytes.)
+                    Ffn::Moe(Moe { lazy: Some((pool, g)), .. }) => pool.source_ranges(*g),
                     Ffn::Moe(m) => m.experts.ranges(),
                     Ffn::Dense(_) => Vec::new(),
                 },
@@ -1512,6 +1541,12 @@ impl<'a> Glm5Model<'a> {
             });
         }
         v
+    }
+
+    /// The pool of routed experts repacked when routed to (MXFP4 and NVFP4 releases): its
+    /// counters, None when the experts were read as stored.
+    pub fn lazy_stats(&self) -> Option<LazyStats> {
+        self.lazy.as_ref().map(|p| p.stats())
     }
 
     /// Marks the weights of the units with `streamed[i]` set as streamed (no accelerator state
@@ -1862,7 +1897,20 @@ impl<'a> Glm5Model<'a> {
             .chunks(ne)
             .map(|lg| route_sigmoid(lg, &m.bias, m.experts.top_k, c.routed_scaling_factor as f32))
             .collect();
-        m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared));
+        // Experts repacked when routed to: the pass holds those it routes to until it ends, and
+        // the streamer reads the stored bytes of those to be repacked.
+        let Some((pool, g)) = &m.lazy else {
+            m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared));
+            return;
+        };
+        let lease = pool.lease();
+        let fetch = |missing: &[usize]| {
+            if let Some(f) = need {
+                f(missing)
+            }
+        };
+        let ready = |ids: &[usize]| lease.ensure(*g, ids, &fetch);
+        m.experts.forward(x, t, h, &routes, y, Some(&ready), hook, Some(&shared));
     }
 
     /// KDA linear attention over `xa` (`[t, H]`, the normed block input) into `out`, updating
@@ -2331,10 +2379,25 @@ impl crate::intervene::Host for Glm5Model<'_> {
         let mut y = vec![0f32; h];
         // A streamed checkpoint reads the layer (and the routed expert) as a pass would.
         let _unit = crate::stream::enter(&self.stream, layer);
-        if let (Some(s), Target::Expert(e)) = (&self.stream, target) {
-            s.need_parts(layer, &[e]);
-        }
+        let fetch = |ids: &[usize]| {
+            if let Some(s) = &self.stream {
+                s.need_parts(layer, ids);
+            }
+        };
+        let lease = match (&self.layers[layer].ffn, target) {
+            (Ffn::Moe(Moe { lazy: Some((pool, g)), .. }), Target::Expert(e)) => {
+                let l = pool.lease();
+                l.ensure(*g, &[e], &fetch);
+                Some(l)
+            }
+            (_, Target::Expert(e)) => {
+                fetch(&[e]);
+                None
+            }
+            _ => None,
+        };
         linear(down, h, inter, &one, 1, &mut y);
+        drop(lease);
         y
     }
 }
@@ -2978,6 +3041,145 @@ mod tests {
         let nx = out[s.pos - ids.len()];
         let d = diff(&m.mtp_draft_logits(&mut s, nx, 2), &m.mtp_draft_logits(&mut f, nx, 2));
         assert!(d < 2e-4, "MTP drafts after rounds differ by {d}");
+    }
+
+    /// A tiny GLM-5.4 whose routed experts are stored as RadixArk's releases store them
+    /// (MXFP4 codes in a U8 `.weight` with E8M0 scales; ModelOpt's NVFP4), in `dir`.
+    fn write_fp4_loop_model(dir: &std::path::Path, nvfp4: bool) -> Glm5Config {
+        let mut over = tiny_loop_config();
+        for (k, v) in [
+            ("hidden_size", 64),
+            ("intermediate_size", 128),
+            ("moe_intermediate_size", 64),
+            ("q_lora_rank", 64),
+            ("kv_lora_rank", 32),
+        ] {
+            over[k] = v.into();
+        }
+        let cfg = tiny_checkpoint_with(dir, false, 6, 64, over);
+        let path = dir.join("model.safetensors");
+        let raw = std::fs::read(&path).unwrap();
+        let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let head: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + n]).unwrap();
+        let body = &raw[8 + n..];
+        let mut out: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut seed = 0x9e37u64;
+        let mut byte = |lo: u8, span: u8| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % span as u64) as u8
+        };
+        for (name, info) in head {
+            let shape: Vec<usize> = serde_json::from_value(info["shape"].clone()).unwrap();
+            let o: Vec<usize> = serde_json::from_value(info["data_offsets"].clone()).unwrap();
+            let routed = name.contains(".mlp.experts.") && name.ends_with(".weight");
+            if !routed {
+                out.push((name, "F32", shape, body[o[0]..o[1]].to_vec()));
+                continue;
+            }
+            let (r, c) = (shape[0], shape[1]);
+            let base = name.strip_suffix(".weight").unwrap();
+            let codes = (0..r * c / 2).map(|_| byte(0, 255)).collect();
+            out.push((name.clone(), "U8", vec![r, c / 2], codes));
+            if nvfp4 {
+                // E4M3 scales about 1 to 3.5, a factor of 0.02.
+                let sc = (0..r * c / 16).map(|_| byte(0x38, 0x14)).collect();
+                out.push((format!("{base}.weight_scale"), "F8_E4M3", vec![r, c / 16], sc));
+                out.push((format!("{base}.weight_scale_2"), "F32", vec![], 0.02f32.to_le_bytes().to_vec()));
+            } else {
+                // 2^-6 to 2^-4.
+                let sc = (0..r * c / 32).map(|_| byte(121, 3)).collect();
+                out.push((format!("{base}.weight_scale"), "U8", vec![r, c / 32], sc));
+            }
+        }
+        let mut head = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dt, shape, bytes) in out {
+            head.insert(
+                name,
+                serde_json::json!({"dtype": dt, "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]}),
+            );
+            data.extend(bytes);
+        }
+        let mut head = Value::Object(head).to_string();
+        while !head.len().is_multiple_of(8) {
+            head.push(' ');
+        }
+        let mut file = (head.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(head.as_bytes());
+        file.extend(data);
+        std::fs::write(&path, file).unwrap();
+        cfg
+    }
+
+    /// Routed experts stored as MXFP4 / NVFP4 codes are repacked when a pass routes to them
+    /// (`glm_loop_lazy.rs`): the logits of a prompt (whole and token by token), greedy steps
+    /// and MTP drafts are those of the experts repacked at the load, bit for bit, also when
+    /// every expert gives its memory back after each pass, and streamed.
+    #[test]
+    fn fp4_experts_repacked_when_routed_match_the_load() {
+        use crate::sampler::argmax;
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        for nvfp4 in [false, true] {
+            let dir = crate::testdir::path(&format!("glm-lazy-fp4-{nvfp4}"));
+            let cfg = write_fp4_loop_model(&dir, nvfp4);
+            // (Mapped: the streamed load reads them in place.)
+            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, false).unwrap()));
+            let load = |eager: bool| {
+                lazy::EAGER.with(|e| e.set(eager));
+                let mut m = Glm5Model::load(cfg.clone(), files, Quant::Bf16).unwrap();
+                m.load_mtp(files).unwrap();
+                lazy::EAGER.with(|e| e.set(false));
+                m
+            };
+            let v = cfg.vocab_size as u32;
+            let ids: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % v).collect();
+            let run = |m: &Glm5Model| -> Vec<Vec<u32>> {
+                let h = m.cfg.hidden_size;
+                let mut out = Vec::new();
+                for chunk in [ids.len(), 1] {
+                    let mut s = m.new_session();
+                    let hs = crate::generate::prefill(m, &mut s, &ids, chunk, &[]);
+                    let l = m.logits(&hs[hs.len() - h..], 1);
+                    out.push(bits(&l));
+                    let mut t = argmax(&l);
+                    for _ in 0..4 {
+                        let l = m.forward(&mut s, &[t]);
+                        out.push(bits(&l));
+                        t = argmax(&l);
+                    }
+                    out.push(bits(&m.mtp_draft_logits(&mut s, t, 2)));
+                }
+                out
+            };
+            let eager = load(true);
+            assert!(eager.lazy_stats().is_none());
+            let want = run(&eager);
+            drop(eager);
+            let m = load(false);
+            let st = m.lazy_stats().expect("the experts went to the pool");
+            assert_eq!(st.repacked, 0, "nothing repacked at the load");
+            assert!(run(&m) == want, "nvfp4 {nvfp4}: repacked when routed");
+            assert!(m.lazy_stats().unwrap().repacked > 0);
+            // Every expert given back after each pass, repacked again on its next one.
+            m.lazy.as_ref().unwrap().set_cap(1);
+            assert!(run(&m) == want, "nvfp4 {nvfp4}: given back and repacked");
+            let st = m.lazy_stats().unwrap();
+            assert!(st.dropped > 0 && st.peak <= st.total, "{st:?}");
+            drop(m);
+            // Streamed, the streamer reading the stored codes and scales on demand.
+            let mut m = load(false);
+            let so = crate::stream::StreamOptions {
+                cache_budget: Some(1 << 20),
+                ..Default::default()
+            };
+            let s = crate::stream::attach_glm5(&mut m, files, so).unwrap();
+            assert!(s.plan().part_bytes > 0);
+            assert!(run(&m) == want, "nvfp4 {nvfp4}: streamed");
+            m.set_stream(None);
+            drop(m);
+            drop(s);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// The matrix formats of RadixArk's GLM-5.4 releases: compressed-tensors int8 (`I8` rows,

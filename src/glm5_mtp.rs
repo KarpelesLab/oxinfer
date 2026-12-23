@@ -86,11 +86,13 @@ impl<'a> Glm5Model<'a> {
         cfg.sparse.push(cfg.n_routed_experts > 0);
         cfg.indexer_full.push(true);
         let prefix = prefix_of(files)?;
+        let pool = self.lazy.clone().or_else(lazy::LazyPool::new);
         let ld = Loader {
             files,
             cfg: &cfg,
             quant: self.quant,
             prefix,
+            lazy: pool.as_ref(),
         };
         let h = cfg.hidden_size;
         let p = format!("{prefix}layers.{n}.");
@@ -105,6 +107,10 @@ impl<'a> Glm5Model<'a> {
             norm: ld.getf(&format!("{p}shared_head.norm.weight"), h)?,
             layer,
         });
+        if let Some(p) = pool.filter(|p| p.total_bytes() > 0) {
+            p.finish();
+            self.lazy = Some(p);
+        }
         Ok(())
     }
 
