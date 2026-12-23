@@ -10,7 +10,8 @@
 //! `depth=8192,32768` measures decoding of G tokens after a prompt of each length instead;
 //! `pp_depth=16384,65536` measures prompt processing of each N tokens appended after a prompt of
 //! each length instead (llama-bench `-p N -d D`);
-//! `text=FILE` takes the prompts from FILE rather than the corpus).
+//! `text=FILE` takes the prompts from FILE rather than the corpus;
+//! `OXINFER_BENCH_CARD_MB=N` measures on a CUDA card of N MiB, `oxinfer::cuda::set_card`).
 
 use anyhow::{Context, ensure};
 use oxinfer::engine::{Engine, EngineOptions, Family, Flow};
@@ -33,6 +34,12 @@ fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize]) -> anyhow
 }
 
 fn main() -> anyhow::Result<()> {
+    // `OXINFER_BENCH_CARD_MB=N`: a CUDA card of N MiB (`cuda::set_card`: its free memory what this
+    // process has not allocated of them), to measure a smaller card's splits on a larger one.
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if let Some(mb) = std::env::var("OXINFER_BENCH_CARD_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        oxinfer::cuda::set_card(Some(mb << 20), 0);
+    }
     let mut args = std::env::args().skip(1);
     let model = args
         .next()
