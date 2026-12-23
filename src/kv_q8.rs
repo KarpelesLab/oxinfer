@@ -447,10 +447,50 @@ unsafe fn values_rows(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: P
     }
 }
 
+/// [`values_body`] of every column of every row of a group at once: each value row widened once
+/// and added to every row that sees it, the rows' sums kept in `acc` (`rows.len() * hd`; the
+/// L1 at a prompt group's 8 tokens' heads), so that a group reads its values once rather than
+/// once per column block and four rows (a 16k prompt's group read 33 MB). The same sums in the
+/// same order: the same bits.
+///
+/// # Safety
+/// As [`values_body`], for every column.
+#[inline(always)]
+unsafe fn values_group_body(g: &Group, rows: &[QRow], soff: &[usize], sc: Ptr, out: Ptr, acc: &mut [f32]) {
+    let hd = g.kv.hd;
+    let lo = rows.iter().map(|r| r.lo).min().unwrap_or(0);
+    let hi = rows.iter().map(|r| r.hi).max().unwrap_or(0);
+    let acc = &mut acc[..rows.len() * hd];
+    acc.fill(0.0);
+    let mut vb = [0f32; MAX_HD];
+    let vb = &mut vb[..hd];
+    for j in lo..hi {
+        dequant_row(g.kv.v_row(j, g.kvh), hd, vb);
+        for (i, r) in rows.iter().enumerate() {
+            if r.lo <= j && j < r.hi {
+                // SAFETY: the row's weights (per the contract).
+                let w = unsafe { *sc.get().add(soff[i] + j - r.lo) };
+                for (a, &x) in acc[i * hd..(i + 1) * hd].iter_mut().zip(vb.iter()) {
+                    *a += w * x;
+                }
+            }
+        }
+    }
+    for (i, r) in rows.iter().enumerate() {
+        // SAFETY: per the contract.
+        unsafe { std::ptr::copy_nonoverlapping(acc[i * hd..].as_ptr(), out.get().add(r.o), hd) };
+    }
+}
+
 /// The phases of [`attend`] compiled for each instruction set (the same Rust, so the same bits:
 /// no contraction into fused multiply-adds, no reordering).
 macro_rules! phases {
-    ($score:ident, $values:ident $(, $feat:literal)?) => {
+    ($score:ident, $values:ident, $group:ident $(, $feat:literal)?) => {
+        $(#[target_feature(enable = $feat)])?
+        unsafe fn $group(g: &Group, rows: &[QRow], soff: &[usize], sc: Ptr, out: Ptr, acc: &mut [f32]) {
+            // SAFETY: per `values_group_body`.
+            unsafe { values_group_body(g, rows, soff, sc, out, acc) }
+        }
         $(#[target_feature(enable = $feat)])?
         unsafe fn $score(q: &[f32], g: &Group, rows: &[QRow], soff: &[usize], j0: usize, j1: usize, sc: Ptr) {
             // SAFETY: per `scores_body`.
@@ -463,11 +503,11 @@ macro_rules! phases {
         }
     };
 }
-phases!(scores_plain, values_plain);
+phases!(scores_plain, values_plain, group_plain);
 #[cfg(target_arch = "x86_64")]
-phases!(scores_avx512, values_avx512, "avx512f,avx2,fma");
+phases!(scores_avx512, values_avx512, group_avx512, "avx512f,avx2,fma");
 #[cfg(target_arch = "x86_64")]
-phases!(scores_avx2, values_avx2, "avx2,fma");
+phases!(scores_avx2, values_avx2, group_avx2, "avx2,fma");
 
 /// See [`scores_body`].
 ///
@@ -501,6 +541,28 @@ unsafe fn values(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, o
         }
         values_plain(g, rows, soff, cb, sc, out)
     }
+}
+
+/// See [`values_group_body`].
+///
+/// # Safety
+/// As [`values_group_body`].
+unsafe fn values_group(g: &Group, rows: &[QRow], soff: &[usize], sc: Ptr, out: Ptr, acc: &mut [f32]) {
+    // SAFETY: the instruction sets were detected; per the contract.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::simd::avx512() {
+            return group_avx512(g, rows, soff, sc, out, acc);
+        } else if crate::kernels::simd::avx2() {
+            return group_avx2(g, rows, soff, sc, out, acc);
+        }
+        group_plain(g, rows, soff, sc, out, acc)
+    }
+}
+
+thread_local! {
+    /// [`values_group`]'s sums, kept per thread.
+    static ACC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Keys from which a group's rows take the three phases over all threads (key blocks, rows,
@@ -562,10 +624,14 @@ pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]
             // SAFETY: the group's rows' scores and outputs are its own.
             unsafe { scores(q, g, rs, so, lo, hi, sp) };
             g.rows.clone().for_each(softmax);
-            for cb in 0..cbs {
+            ACC.with(|a| {
+                let mut a = a.borrow_mut();
+                if a.len() < rs.len() * hd {
+                    a.resize(rs.len() * hd, 0.0);
+                }
                 // SAFETY: as above.
-                unsafe { values(g, rs, so, cb, sp, op) };
-            }
+                unsafe { values_group(g, rs, so, sp, op, &mut a) };
+            });
         });
     } else {
         // Scores over blocks of keys, weights per row, values per column block and 4 rows.
