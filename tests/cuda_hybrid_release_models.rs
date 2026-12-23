@@ -191,18 +191,6 @@ impl Case<'_> {
 
 #[test]
 fn hybrid_split_holds_what_it_runs_gemma_and_nemotron() {
-    // (Prompt plans of 256 tokens: a tiny model's plans of 2,048 take far more than its
-    // layers, and a card on which the whole model's weights fit with the fixed margin, but not
-    // its plans, is one where its whole plans wait for room, which a test's card never gets.)
-    // SAFETY: first thing in the process's only test, before any other thread reads it.
-    unsafe { std::env::set_var("OXINFER_PREFILL_TOKENS", "256") };
-    // (A card a few MB past the whole model's bytes and its plans' measured margin: the whole
-    // model's plans, larger than the last layer's the margin was measured on, find no room
-    // there and the model runs on the host. Not a panic here: [`Case::run`] counts it as the
-    // whole model's card, which it is, for the searches.)
-    // SAFETY: as above.
-    unsafe { std::env::remove_var("OXINFER_REQUIRE_PLAN_ROOM") };
-    oxinfer::gpu::decode::set_plan_room_wait(std::time::Duration::ZERO);
     let dir = oxinfer::testdir::path("cuda-hybrid-release-models");
     let gemma = tiny_gemma(&dir, true, LAYERS);
     let nemo = tiny_nemotron(&dir, "nemotron", &"ME*-".repeat(LAYERS / 4));
