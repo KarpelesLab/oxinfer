@@ -596,13 +596,13 @@ tokens; Threadripper 9970X CPU and RTX 5080; llama.cpp built from master with fl
 | bf16 safetensors, CUDA vs CPU | 1B: KL below 5e-11; 4B: KL 1e-7 to 2.4e-6 (1,467 tokens, across the window); 32/32 greedy tokens in 8/8 |
 | Q4_K_M, CUDA vs CPU | 4B: the same 32 greedy tokens in 3/4 (the 4th a near tie, 0.26 / 0.25 against 0.27 / 0.24) |
 | M3 Ultra, Metal vs CPU | 1B bf16: KL 3e-7 to 2.3e-6, 32/32 greedy tokens in 4/4; Q4_K_M (1B, 4B): same top 1 in 7/8, top-10 log-probabilities within 0.02 to 0.4 on average |
-| M3 Ultra, Metal: multi-token passes vs one-token steps | not bit-identical once a global layer attends to more than 256 keys (any Gemma 3 checkpoint, not only GGUF): the one-token step's attention fused with the RoPE (`dec_attvr_*`) sums otherwise than the multi-token plan's; `OXINFER_DEC_ATTN_ROPE=0` gives the same bits; not fixed yet (`tests/gpu_gemma_ring.rs` runs Gemma 3 on CUDA only for now) |
+| M3 Ultra, Metal: multi-token passes vs one-token steps | bit-identical past 256 keys too (December 23). The gap was not a reduction order: the one-token step's attention fused with the RoPE (`dec_attvr_*`) clamped the keys past its chunk to the token's own position and read that row from the cache, where a pooled buffer could still hold NaNs (masked scores, but 0 x NaN reached the sums); it now takes the row it made, as `dec_attv_*` after `dec_qk_rope` reads it (`dec_attn_rope_matches_unfused`: the fused kernels against the unfused ones bit for bit, 1 to 3000 keys). `tests/gpu_gemma_ring.rs` runs the tiny Gemma 3 (GGUF, Q4_K_M's formats) on Metal again, f32 and half KV copies; gemma-3-4b-it Q4_K_M, `draft_exact --max-tokens 400 --bits`: prompt lookup's verified replies (294 and 270 verification passes) give plain decoding's 2,868 tokens and the bits of their top-4 log-probabilities. Decode after a 1,778-token prompt, 256 tokens, 4 alternated runs: 140.7-142.1 tok/s (141.6 median), 139.6-141.9 (140.5) before the fix, 140.6-141.1 (141.0) with `OXINFER_DEC_ATTN_ROPE=0` |
 
 A tiny random checkpoint (`gemma3_tiny.rs`: the 5:1 pattern with a window of 16, linear scaling 8)
 and the GGUF file llama.cpp's converter would write of it give the same logits bit for bit with
-BF16 weights and within 5% with Q8_0 (`gemma3_tiny::tests`); in Q4_K_M's formats on CUDA its
-sliding-window rings, greedy chains on the device, verification passes and batched rows give the
-one-token steps' logits bit for bit (`tests/gpu_gemma_ring.rs`; on Metal see the table).
+BF16 weights and within 5% with Q8_0 (`gemma3_tiny::tests`); in Q4_K_M's formats on CUDA and on
+Metal its sliding-window rings, greedy chains on the device, verification passes and batched rows
+give the one-token steps' logits bit for bit (`tests/gpu_gemma_ring.rs`).
 
 ### GGUF LoRA adapters
 
