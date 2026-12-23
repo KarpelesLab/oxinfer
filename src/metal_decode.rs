@@ -4072,9 +4072,11 @@ pub(crate) struct MetalPlan<'b> {
     /// with or without captured features) share a slot, so its device copies of the caches stay
     /// valid when steps alternate between them (one copy, one truncation watermark).
     id: u64,
-    /// Weight streaming (see `Graph::units`): the streamer, the matvecs of streamed weights (by
-    /// op index) and the units in op order. None / empty when every weight is resident.
-    gate: Option<std::sync::Arc<dyn crate::gpu::decode::UnitGate>>,
+    /// Weight streaming (see `Graph::units`): the streamer, held weakly (`UnitGate::weak`: a
+    /// verification plan a session keeps for its rewind may outlive the model, and must not keep
+    /// the reader running while the files are unmapped), the matvecs of streamed weights (by op
+    /// index) and the units in op order. None / empty when every weight is resident.
+    gate: Option<crate::gpu::decode::WeakGate>,
     streamed: Vec<StreamedMv>,
     experts: Vec<StreamedExperts>,
     units: Vec<PlanUnit>,
@@ -7509,7 +7511,12 @@ impl MetalBackend {
                 {
                     gt.device_reads(true);
                 }
-                g.gate.clone()
+                g.gate.as_ref().map(|gt| {
+                    gt.weak().unwrap_or_else(|| {
+                        let gt = gt.clone();
+                        Box::new(move || Some(gt.clone()))
+                    })
+                })
             },
             streamed,
             experts,
@@ -10089,8 +10096,13 @@ impl MetalPlan<'_> {
     /// buffer before them: once the routing is read back, the chosen experts are read (or found
     /// in the part cache), wrapped (wraps kept while the part cache keeps them) and written to
     /// the op's address tables.
+    ///
+    /// Once the streamer is gone (the model with it: its mapping too) a step fails.
     fn run_streamed(&self, end: usize, t: usize, encode: &EncodeOps) -> bool {
-        let Some(gate) = self.gate.as_deref() else { return false };
+        let Some(gate) = self.gate.as_ref().and_then(|g| g()) else {
+            return false;
+        };
+        let gate = &*gate;
         let mut events: Vec<(usize, u8, Ev)> = Vec::new();
         for (k, u) in self.units.iter().enumerate() {
             if u.start < end {

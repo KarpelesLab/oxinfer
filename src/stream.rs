@@ -656,7 +656,7 @@ impl StreamHook {
     pub fn new(s: Arc<Streamer>, base: usize) -> Self {
         Self { s, base }
     }
-    /// This hook without keeping the streamer alive: for what may outlive the model (a CUDA
+    /// This hook without keeping the streamer alive: for what may outlive the model (a GPU
     /// decode plan a session keeps for a rewind), which must not keep the reader running while
     /// the files are unmapped.
     pub fn downgrade(&self) -> WeakHook {
