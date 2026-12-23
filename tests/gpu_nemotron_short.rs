@@ -47,9 +47,20 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) -> bool {
     let cfg = NemotronConfig::load(dir).unwrap();
     let m = NemotronModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
     let toks = |n: usize, k: u32| -> Vec<u32> { (0..n as u32).map(|j| (j * 97 + 13 * k + 5) % 256).collect() };
+    // (Sessions made with the device's KV precision whichever side runs them, `gpu::on_cpu_alike`:
+    // f32, half or q8 rows on both. With q8 copies, `gpu_kv=q8`, a key computed in another order
+    // may round to another code, a step of 1/254 of its block's largest, and every later row
+    // reads it: 8.6e-3 of the largest logit at most on an M3 Ultra, against 1.1e-3 with f32
+    // copies; host passes of f32 caches were 8.4e-3 away.)
+    let session = |m: &NemotronModel| oxinfer::gpu::on_cpu_alike(|| m.new_session());
+    let tol = if oxinfer::gpu::host_kv_fmt() == oxinfer::inkling::KvCache::Q8 {
+        1e-2
+    } else {
+        5e-3
+    };
     let run = |device: bool, head: usize, pass: &[u32]| {
+        let mut s = session(&m);
         oxinfer::gpu::set_decode((!device).then_some(false));
-        let mut s = m.new_session();
         if head > 0 {
             m.forward_hidden(&mut s, &toks(head, 1));
         }
@@ -75,7 +86,7 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) -> bool {
         for (what, a, b) in [("a pass", &dev, &host), ("the step after a pass", &dev_next, &host_next)] {
             let scale = b.iter().fold(0f32, |m, x| m.max(x.abs()));
             let diff = a.iter().zip(b.iter()).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-            assert!(diff <= 5e-3 * scale, "{what} of {n} tokens after {head}: {diff} of {scale}");
+            assert!(diff <= tol * scale, "{what} of {n} tokens after {head}: {diff} of {scale}");
         }
         // The same pass on a session that read other tokens after the head and went back.
         if head > 0 {
@@ -95,8 +106,8 @@ fn short_passes_run_on_the_device(dir: &std::path::Path) -> bool {
     let mut mr = NemotronModel::load(NemotronConfig::load(dir).unwrap(), &files, oxinfer::model::Quant::Bf16).unwrap();
     mr.load_head_rows(&files, 16..200).unwrap();
     let rows = |device: bool| {
+        let mut s = session(&mr);
         oxinfer::gpu::set_decode((!device).then_some(false));
-        let mut s = mr.new_session();
         let all: Vec<Vec<f32>> = toks(12, 7).iter().map(|&t| mr.forward_rows(&mut s, &[t])).collect();
         oxinfer::gpu::set_decode(None);
         all
@@ -175,7 +186,11 @@ fn a_nemotron_reply_does_not_depend_on_what_its_session_held() {
     );
     if !short_passes_run_on_the_device(&dir) {
         // (Its passes are the host's whatever their length: nothing to hold the device to.)
-        if cfg!(target_os = "macos") {
+        // (Half copies on a GPU without matrix units, `OXINFER_GPU_KV_ANY=1`: no prefill plan
+        // attends over them there, by design.)
+        let half_without_units =
+            oxinfer::gpu::host_kv_fmt() == oxinfer::inkling::KvCache::F16 && oxinfer::gpu::metal_half_gemms_without_units();
+        if cfg!(target_os = "macos") && !half_without_units {
             panic!("Metal has no prompt plan for the tiny Nemotron-H");
         }
         eprintln!("{device} has no prompt plan for Nemotron-H: skipped");
