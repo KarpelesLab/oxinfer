@@ -196,14 +196,19 @@ of the last 8, then of 24 greedy tokens fed one at a time. The pixels are the re
 | bf16, Metal (M3 Ultra; half-precision matmul inputs, the tower's too: `OXINFER_GEMMA3_TOWER_EXACT=0`) | 0.15 / 0.15 | 2.9e-5 / 1.9e-5 | 2.9e-6 / 9.0e-5 | 32/32 both |
 | bf16, Metal (M3 Ultra; the tower's attention on the padded flash kernel, its products in half precision: `OXINFER_GEMMA3_TOWER_EXACT=0`; December 23; bee) | 0.21 | 1.1e-5 | 1.7e-6 | 32/32 |
 | the same, the tower's products in float32 (the default) | 1.3e-3 | 5.1e-6 | 2.8e-8 | 32/32 |
+| the same, again with the cat (December 23, the reference made again on the M3 Ultra's CPU; bee / cat) | 1.1e-3 / 1.4e-2 | 5.0e-6 / 7.0e-6 | 2.7e-8 / 1.0e-6 | 32/32 both |
 | ggml-org Q4_K_M + mmproj-model-f16, CPU and CUDA | 1.0e-3 / 2.2e-2 | 0.41 / 0.17 | 0.05 / 0.22 | 30/32 / 28/32 |
 | the same, Metal (the tower's operands in half precision) | 0.15 / 0.15 | 0.41 / 0.17 | 0.05 / 0.22 | 29/32 / 28/32 |
-| mlx-community 4-bit, Metal (the same) | 0.15 / 0.15 | 1.07 / 0.59 | 0.03 / 0.25 | 28/32 / 26/32 |
+| the same, Metal, the tower's products in float32 (the default; December 23) | 1.1e-3 / 1.1e-2 | 0.41 / 0.17 | 0.053 / 0.23 | 30/32 / 28/32 |
+| mlx-community 4-bit, Metal (the tower's operands in half precision) | 0.15 / 0.15 | 1.07 / 0.59 | 0.03 / 0.25 | 28/32 / 26/32 |
+| the same, the tower's products in float32 (the default; December 23) | 1.1e-3 / 1.4e-2 | 1.07 / 0.59 | 0.025 / 0.24 | 28/32 / 26/32 |
 | bf16, CPU, against transformers with the plain causal mask | | 0.07 / 0.13 | | 7/8 / 7/8 (prompt) |
 
 The 4-bit forms are as far from the bf16 reference as their text weights make them (the
 Q4_K_M text model alone: KL 0.006 to 0.17, [Gemma 3 GGUF](weights.md#gemma-3-gguf)); their
-towers' soft tokens are the bf16 tower's to rounding. With the chat template and its default
+towers' soft tokens are the bf16 tower's to rounding. On Metal the float32 products took the
+soft tokens from 0.15 to the CPU's distance (1.1e-3 / 1.4e-2) and left the 4-bit forms' prompt
+KL as it was: their distance is the text weights'. With the chat template and its default
 system prompt, bf16 on CUDA and Metal begins "The image shows a close-up of a vibrant pink cosmos
 flower in a garden setting. A fuzzy, black and yellow bumblebee is actively feeding on the
 flower." and "The image shows a **Pallas's Cat** (also known as Manul) in a snowy outdoor
@@ -250,11 +255,13 @@ Tower time, one 896x896 image (the second pass; `gemma3_vision_check --time`):
 |---|---|---|---|
 | shiro (RTX PRO 6000, 192 threads) | 8.1 s | 2.3 to 2.4 s | 0.13 to 0.14 s (4 images in one call: 0.52 to 0.53 s) |
 | mizuki (RTX 5080) | | 3.2 to 3.5 s | 0.29 s (4 images: 1.13 to 1.20 s) |
-| M3 Ultra | 6.3 s | 0.99 to 1.08 s with float32 products (0.92 to 0.94 s with half-precision ones, 1.75 s before the padded flash attention; 4 images: 3.45 s) | |
+| M3 Ultra | 6.3 s | 0.98 to 1.02 s with float32 products (bf16, Q4_K_M's mmproj and MLX alike, December 23; 4 images: 3.48 to 3.53 s), 0.92 to 0.94 s with half-precision ones (1.75 s before the padded flash attention; 4 images: 3.45 s) | |
 
-The 332-token chat prompt with the image then takes 0.48 s on CUDA (0.42 s on Metal), and the
-reply decodes at 132 tok/s in bf16 and 275 tok/s in Q4_K_M on the RTX PRO 6000 (85 and 169 on
-the M3 Ultra).
+The 332-token chat prompt with the image then takes 0.48 s on CUDA (0.43 to 0.45 s in bf16 on
+Metal, 0.33 to 0.36 s in Q4_K_M and MLX 4-bit), and the reply decodes at 132 tok/s in bf16 and
+275 tok/s in Q4_K_M on the RTX PRO 6000 (on the M3 Ultra, December 23, three alternated runs of
+`--image bee.jpg -p "Describe this image." --max-tokens 128 --prompt-cache none`: 86.1 to 86.3
+tok/s in bf16, 169.5 to 169.6 in Q4_K_M, 172.3 to 173.7 in MLX 4-bit).
 
 ## Qwen2.5-VL
 
