@@ -6815,6 +6815,12 @@ mod tests {
             ]
             .map(|c| (q8, c))
         }) {
+            // (One-token q8 steps from 1,024 keys: the GB10 starts the long path of f32 rows there
+            // and of q8 rows at 2,048, so the two kernels do not share their arithmetic between;
+            // `decode_attention_long_matches_reference` takes the q8 rows there.)
+            if q8 && t == 1 && len >= 1024 {
+                continue;
+            }
             let d = hd / 32;
             let rep = nh / nkv;
             let grp = [8, 4, 2, 1].into_iter().find(|&g| rep.is_multiple_of(g) && g * d <= 16).unwrap();
