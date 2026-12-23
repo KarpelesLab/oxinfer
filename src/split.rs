@@ -172,21 +172,85 @@ pub(crate) struct Meta {
     pub row: u64,
 }
 
-/// The first layer of the second side when the model is cut by weight: `layers[l]` bytes for
-/// layer `l`, `front` and `tail` what each side holds beside its layers (the embeddings, the LM
-/// head). The cut whose larger side is the smallest (the earliest of equals), with a layer on
-/// each side.
-pub(crate) fn balanced_cut(front: u64, layers: &[u64], tail: u64) -> usize {
-    let total: u64 = layers.iter().sum();
-    let (mut best, mut least, mut before) = (1, u64::MAX, 0u64);
-    for k in 1..layers.len() {
-        before += layers[k - 1];
-        let larger = (front + before).max(tail + total - before);
-        if larger < least {
-            (best, least) = (k, larger);
+/// What cutting a model between two layers weighs on each side.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cuts {
+    /// What the front holds beside its layers (the embeddings), in bytes.
+    pub front: u64,
+    /// What the worker holds beside its layers (the LM head).
+    pub tail: u64,
+    /// Each layer's bytes (what a side holds).
+    pub held: Vec<u64>,
+    /// Each layer's work per token: its bytes once per run of it (GLM-5.4's looped layers once
+    /// per cycle; a decode step reads them that many times). `held` when empty.
+    pub work: Vec<u64>,
+    /// The cuts that cannot be made: a range of layers that must stay on one side (GLM-5.4's
+    /// looped region: the cut may be before its first layer or after its last).
+    pub whole: Option<std::ops::Range<usize>>,
+}
+
+impl Cuts {
+    /// Cut by the bytes of each layer alone (`layers[l]` for layer `l`).
+    pub fn bytes(front: u64, layers: &[u64], tail: u64) -> Self {
+        Self {
+            front,
+            tail,
+            held: layers.to_vec(),
+            ..Default::default()
         }
     }
-    best
+
+    /// The layers of a GLM-5.3 / GLM-5.4 checkpoint of these weights (GLM-5.4: its looped
+    /// layers run once per cycle, and stay on one side).
+    pub fn glm5(b: &crate::glm5::WeightBytes, cfg: &Glm5Config) -> Self {
+        let mut c = Self::bytes(b.embed, &b.layers, b.head);
+        if let Some(lp) = &cfg.looped {
+            let r = lp.region();
+            c.work = c
+                .held
+                .iter()
+                .enumerate()
+                .map(|(l, &x)| if r.contains(&l) { x * lp.cycles as u64 } else { x })
+                .collect();
+            c.whole = Some(r);
+        }
+        c
+    }
+
+    /// Whether the worker may start at layer `k` (a layer on each side, none of a range that
+    /// stays whole on both).
+    pub fn allows(&self, k: usize) -> bool {
+        k >= 1 && k < self.held.len() && self.whole.as_ref().is_none_or(|r| k <= r.start || k >= r.end)
+    }
+
+    fn work(&self) -> &[u64] {
+        if self.work.is_empty() { &self.held } else { &self.work }
+    }
+
+    /// The front's and the worker's bytes held and work per token when the worker starts at
+    /// layer `k` (the embeddings and the head counted as held and as work, as their bytes).
+    fn sides(&self, k: usize) -> ((u64, u64), (u64, u64)) {
+        let (held, work) = (&self.held, self.work());
+        let hb: u64 = held[..k].iter().sum();
+        let wb: u64 = work[..k].iter().sum();
+        let (ha, wa) = (held.iter().sum::<u64>(), work.iter().sum::<u64>());
+        ((self.front + hb, self.tail + ha - hb), (self.front + wb, self.tail + wa - wb))
+    }
+}
+
+/// The first layer of the second side when the model is cut by weight ([`Cuts`]): the allowed
+/// cut whose larger side does the least work per token (by bytes, GLM-5.4's looped layers
+/// counted once per cycle; the earliest of equals). None when no cut is allowed.
+pub(crate) fn balanced_cut(c: &Cuts) -> Option<usize> {
+    let mut best: Option<(u64, usize)> = None;
+    for k in (1..c.held.len()).filter(|&k| c.allows(k)) {
+        let (_, (f, t)) = c.sides(k);
+        let larger = f.max(t);
+        if best.is_none_or(|b| larger < b.0) {
+            best = Some((larger, k));
+        }
+    }
+    best.map(|b| b.1)
 }
 
 fn f32_bytes(v: &[f32]) -> std::borrow::Cow<'_, [u8]> {
@@ -659,26 +723,24 @@ pub fn plan_dir_share(dir: &std::path::Path, share: f64, front: Option<u64>, wor
     let cfg = Glm5Config::load(dir)?;
     let files = crate::safetensors::ModelFiles::open(dir, false)?;
     let b = crate::glm5::weight_bytes(&files, &cfg)?;
-    let k = share_cut(b.embed, &b.layers, b.head, share, front, worker)
+    let k = share_cut(&Cuts::glm5(&b, &cfg), share, front, worker)
         .ok_or_else(|| anyhow::anyhow!("no layer to cut at leaves each member what it can hold"))?;
     plan_dir_from(dir, k)
 }
 
-/// The first layer of the second side when the first is to hold about `share` of the weights
-/// (`layers[l]` bytes for layer `l`, `front` and `tail` what each side holds beside its
-/// layers) and neither more than its limit: the cut within the limits that is nearest to the
-/// share (the earliest of equals), with a layer on each side. None when no cut is within them.
-pub(crate) fn share_cut(front: u64, layers: &[u64], tail: u64, share: f64, front_max: Option<u64>, tail_max: Option<u64>) -> Option<usize> {
-    let all: u64 = layers.iter().sum();
-    let total = (front + all + tail).max(1) as f64;
-    let (mut best, mut before) = (None::<(f64, usize)>, 0u64);
-    for k in 1..layers.len() {
-        before += layers[k - 1];
-        let (f, t) = (front + before, tail + all - before);
+/// The first layer of the second side when the first is to do about `share` of the work per
+/// token ([`Cuts`]: the weights read, GLM-5.4's looped layers once per cycle; the weights
+/// themselves for other models) and neither side to hold more bytes than its limit: the
+/// allowed cut within the limits that is nearest to the share (the earliest of equals). None
+/// when no cut is within them.
+pub(crate) fn share_cut(c: &Cuts, share: f64, front_max: Option<u64>, tail_max: Option<u64>) -> Option<usize> {
+    let mut best = None::<(f64, usize)>;
+    for k in (1..c.held.len()).filter(|&k| c.allows(k)) {
+        let ((f, t), (wf, wt)) = c.sides(k);
         if front_max.is_some_and(|m| f > m) || tail_max.is_some_and(|m| t > m) {
             continue;
         }
-        let off = (f as f64 / total - share).abs();
+        let off = (wf as f64 / (wf + wt).max(1) as f64 - share).abs();
         if best.is_none_or(|b| off < b.0) {
             best = Some((off, k));
         }
@@ -699,7 +761,20 @@ fn plan_of(dir: &std::path::Path, from: Option<usize>) -> Result<(Plan, Kind)> {
         let cfg = Glm5Config::load(dir)?;
         let files = crate::safetensors::ModelFiles::open(dir, false)?;
         let b = crate::glm5::weight_bytes(&files, &cfg)?;
-        let k = from.unwrap_or_else(|| balanced_cut(b.embed, &b.layers, b.head));
+        let cuts = Cuts::glm5(&b, &cfg);
+        let k = match from {
+            Some(k) => k,
+            None => balanced_cut(&cuts).context("split-worker: no layer to cut this model at")?,
+        };
+        if let Some(r) = cuts.whole.as_ref().filter(|r| k > r.start && k < r.end) {
+            bail!(
+                "split-worker: --from {k} is inside GLM-5.4's looped region (layers {}..{}): cut at {} or {}",
+                r.start,
+                r.end,
+                r.start,
+                r.end
+            );
+        }
         let before: u64 = b.layers[..k.min(b.layers.len())].iter().sum();
         let after: u64 = b.layers.iter().sum::<u64>() - before;
         (cfg.num_hidden_layers, k, Some((b.embed + before, b.head + after)))
@@ -1402,15 +1477,54 @@ mod tests {
     /// The cut by weight: where the larger side is the smallest.
     #[test]
     fn balanced() {
+        let cut = |front: u64, layers: &[u64], tail: u64| balanced_cut(&Cuts::bytes(front, layers, tail)).unwrap();
         // Three heavy layers first: half the layers would leave 31 against 4.
-        assert_eq!(balanced_cut(1, &[10, 10, 10, 1, 1, 1], 1), 2);
-        assert_eq!(balanced_cut(0, &[1, 1, 1, 1], 0), 2);
+        assert_eq!(cut(1, &[10, 10, 10, 1, 1, 1], 1), 2);
+        assert_eq!(cut(0, &[1, 1, 1, 1], 0), 2);
         // What a side holds beside its layers counts.
-        assert_eq!(balanced_cut(5, &[2, 2, 2, 2], 0), 1);
-        assert_eq!(balanced_cut(0, &[2, 2, 2, 2], 5), 3);
+        assert_eq!(cut(5, &[2, 2, 2, 2], 0), 1);
+        assert_eq!(cut(0, &[2, 2, 2, 2], 5), 3);
         // A layer on each side, whatever they weigh.
-        assert_eq!(balanced_cut(0, &[1, 100], 0), 1);
-        assert_eq!(balanced_cut(0, &[100, 1, 1], 0), 1);
+        assert_eq!(cut(0, &[1, 100], 0), 1);
+        assert_eq!(cut(0, &[100, 1, 1], 0), 1);
+        assert_eq!(balanced_cut(&Cuts::bytes(0, &[1], 0)), None);
+    }
+
+    /// GLM-5.4's looped region stays on one side, and its layers weigh once per cycle: the
+    /// planner cuts before or after it, where the work per token is the most even.
+    #[test]
+    fn loop_cuts() {
+        let lp = |prelude: usize, layers: usize, cycles: usize, coda: usize| {
+            let mut c = Cuts::bytes(0, &vec![1; prelude + layers + coda], 0);
+            let r = prelude..prelude + layers;
+            c.work = (0..c.held.len()).map(|l| if r.contains(&l) { cycles as u64 } else { 1 }).collect();
+            c.whole = Some(r);
+            c
+        };
+        // GLM-5.4: 26 + 28 x 2 + 24. By bytes alone the cut would be at 39, inside the loop;
+        // after it (54) the front runs 82 of the 106 slots, before it (26) 26: 80 on the worker.
+        let g = lp(26, 28, 2, 24);
+        assert_eq!(balanced_cut(&Cuts::bytes(0, &g.held, 0)), Some(39));
+        assert_eq!(balanced_cut(&g), Some(26));
+        assert!((1..78).all(|k| g.allows(k) == (k <= 26 || k >= 54)));
+        // A long coda: after the loop (2 + 3 x 2 = 8 slots against 9), not before (2 against 15).
+        assert_eq!(balanced_cut(&lp(2, 3, 2, 9)), Some(5));
+        // A long prelude: before it (8 slots against 8).
+        assert_eq!(balanced_cut(&lp(8, 3, 2, 2)), Some(8));
+        // Three cycles weigh more: a loop of 3 x 3 after 6 layers, 6 after: 15 against 6 if
+        // cut after, 6 against 15 before: the earliest of equals.
+        assert_eq!(balanced_cut(&lp(6, 3, 3, 6)), Some(6));
+        // Nothing but the loop: no cut (a layer on each side, none inside it).
+        assert_eq!(balanced_cut(&lp(0, 4, 2, 0)), None);
+        // A share of the work, and the bytes each side can hold.
+        assert_eq!(share_cut(&g, 0.5, None, None), Some(26));
+        // (By bytes alone 70% of the work would be cut at 50, inside the loop.)
+        assert_eq!(share_cut(&g, 0.7, None, None), Some(54));
+        // (Cut at 26 the worker holds 52 layers: over its 50 the cut goes after the loop.)
+        assert_eq!(share_cut(&g, 0.5, None, Some(50)), Some(54));
+        assert_eq!(share_cut(&g, 0.5, Some(40), Some(40)), None);
+        // Other models: as by bytes.
+        assert_eq!(share_cut(&Cuts::bytes(0, &[1, 1, 1, 1], 0), 0.5, None, None), Some(2));
     }
 
     /// The worker refuses another key and another model; a front says what it cannot do.

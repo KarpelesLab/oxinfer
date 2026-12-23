@@ -338,11 +338,26 @@ fn the_split_point() {
     );
     // The layer: the cut within both limits that is nearest to the share.
     let layers = [10u64; 10];
-    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.5, None, None), Some(5));
-    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.5, Some(30), None), Some(3));
-    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.72, None, None), Some(7));
-    assert_eq!(crate::split::share_cut(20, &layers, 0, 0.5, None, None), Some(4));
-    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.5, Some(30), Some(60)), None);
+    assert_eq!(
+        crate::split::share_cut(&crate::split::Cuts::bytes(0, &layers, 0), 0.5, None, None),
+        Some(5)
+    );
+    assert_eq!(
+        crate::split::share_cut(&crate::split::Cuts::bytes(0, &layers, 0), 0.5, Some(30), None),
+        Some(3)
+    );
+    assert_eq!(
+        crate::split::share_cut(&crate::split::Cuts::bytes(0, &layers, 0), 0.72, None, None),
+        Some(7)
+    );
+    assert_eq!(
+        crate::split::share_cut(&crate::split::Cuts::bytes(20, &layers, 0), 0.5, None, None),
+        Some(4)
+    );
+    assert_eq!(
+        crate::split::share_cut(&crate::split::Cuts::bytes(0, &layers, 0), 0.5, Some(30), Some(60)),
+        None
+    );
 }
 
 /// Memory: what is free now less the loads in progress, what idle models would give back, a

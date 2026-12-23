@@ -2802,7 +2802,9 @@ final norm and the LM head; the front asks it for `K` and loads the embeddings a
 `0..K`. `K` is `--from K`, else half the layers, and for GLM-5.3 and GLM-5.3-Flash, whose
 layers differ in size (three dense ones, then mixture-of-experts), the cut that leaves the
 larger side as small as the layers allow, by the bytes of each layer's tensors with the
-embeddings counted on the front and the LM head on the worker. `oxinfer split-worker MODEL
+embeddings counted on the front and the LM head on the worker. GLM-5.4 is cut before or after
+its looped region, never inside it, each looped layer's bytes counted once per cycle (the
+work of a token: [GLM-5.4](glm.md#glm-54)). `oxinfer split-worker MODEL
 --plan` prints the cut and what each side holds, and stops. The weights are mapped, so each side
 reads its own layers only. Each side keeps the caches of its layers. `split_key` defaults to
 `$OXINFER_SPLIT_KEY`, as the worker's `--key` does; a worker does not start without one. As for
