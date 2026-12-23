@@ -1163,7 +1163,9 @@ held whole (the budget's resident set covering it, nothing streamed: 16 GB with 
 A plan holds the streamer weakly (`UnitGate::weak`, `stream::WeakHook`): a verification plan a
 session keeps for its rewind (`GpuRec`) outlived the model at the exit of a run with prompt
 lookup, and its streamer's reader then read the files while they were unmapped (a segfault in
-`Inner::load_spans`). Once the streamer is gone a plan's steps run without entering units.
+`Inner::load_spans`). Once the streamer is gone a plan's steps run without entering units. Metal's
+plans hold it weakly too since December 23 (there a step then fails: its streamed pages are
+wrapped per step; see [streaming](streaming.md)).
 
 ### Streamed units on a DGX Spark: MoE layers, 8-bytes-off safetensors, batched rows (December 23)
 

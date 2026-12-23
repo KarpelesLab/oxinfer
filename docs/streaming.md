@@ -250,7 +250,7 @@ are its sessions' steps one after the other); no CUDA graphs and no greedy chain
 (the units are entered between launches); prompts keep their host passes with the device's
 products. A streamed MoE model whose device is measured (`--stream-gpu auto`) and settled on the
 host keeps its batched rows there too.
-A plan holds the streamer weakly (`UnitGate::weak`): a verification plan a session keeps past its
+A plan holds the streamer weakly (`UnitGate::weak`, Metal's plans too): a verification plan a session keeps past its
 model must not keep the reader running while the files are unmapped (that crashed the exit of a
 streamed run with prompt lookup). Matrices are read where the file has them: GGUF data is 32-byte
 aligned; a safetensors file whose header leaves its data 8 bytes off 16 (as Qwen3-4B's first two
@@ -262,6 +262,21 @@ memory of its own (each streamed layer would cross the bus every token),
 parts of their unit. The one-token steps and the batched rows are the bits of the same model held
 in memory (`tests/cuda_streamed_units.rs`: the same kernels over the same bytes; the tiny Qwen3 as
 GGUF and as 8-bytes-off bf16 safetensors, the tiny Qwen3 MoE as GGUF).
+
+**Metal, after the weak hold (M3 Ultra, December 23).** Metal's plans held the streamer itself
+until then: a session's verification plan kept it alive after its model let go of it
+(`tests/metal_streamed_units.rs` fails so on the code before). The exit of a streamed run with
+prompt lookup did not crash on the Mac before either (7 runs), but the reader could run on over
+unmapped files the same way; a plan whose streamer is gone now fails its step instead of
+wrapping pages that are no longer mapped. Run there: `tests/metal_streamed_units.rs` (the tiny
+Qwen3 as Q8_0, Q4_K and BF16 GGUF files streamed with nothing and with half resident: one-token
+steps and a verification pass give the held model's logits bit for bit, and the streamer is
+dropped while a session that verified still lives), `stream::` lib tests (9), `gpu_gemma_ring`; and
+Qwen3.5-9B Q4_K_M (5.7 GB) with `--stream --cache-budget-gb 3` on the GPU (33 units, 2.15 GB
+resident, 2.95 GB streamed a pass; one-token and 8-token plans): 6 runs of 48 tokens with prompt
+lookup on, each exiting 0 (4 of 6 drafts accepted); 160 tokens with lookup (110 passes, 3.3
+tok/s, the reader stalling the steps 91% of the time) and without (2.0 tok/s) give the text of
+the model held in memory (114.5 tok/s), byte for byte.
 
 Qwen3.8-27B UD-Q4_K_M (16.6 GB) on a DGX Spark, 48 greedy tokens after a 91-token prompt,
 `--stream --cache-budget-gb B --stream-threads 8 --no-lookup`, `--stream-gpu off` and `on`
