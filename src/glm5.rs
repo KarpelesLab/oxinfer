@@ -2383,6 +2383,19 @@ pub mod tiny {
         c
     }
 
+    /// The config overrides of a tiny GLM-5.4 (for [`tiny_checkpoint_with`]): a layer before
+    /// the loop, two looped layers run twice, a layer after, a window of 4, an MTP layer.
+    pub fn tiny_loop_config() -> serde_json::Value {
+        serde_json::json!({
+            "model_type": "glm_loop_text", "num_hidden_layers": 4,
+            "layer_types": ["indexed_attention", "indexed_attention", "indexed_attention", "indexed_attention"],
+            "indexer_types": ["full", "shared", "full", "full"],
+            "loop_prelude_layers": 1, "loop_layers": 2, "loop_cycles": 2, "loop_coda_layers": 1,
+            "loop_swa_window": 4, "num_nextn_predict_layers": 1, "dtype": "float32",
+            "qk_rope_head_dim": 6, "rope_parameters": {"rope_theta": 10000.0, "mrope_section": [1, 1, 1]},
+        })
+    }
+
     /// [`tiny_checkpoint_vocab`] of the config with `over`.
     pub fn tiny_checkpoint_with(dir: &std::path::Path, flash: bool, topk: usize, vocab: usize, over: serde_json::Value) -> Glm5Config {
         let kinds: &[&str] = if flash {
@@ -2718,9 +2731,14 @@ mod tests {
         use crate::split::{Client, Worker, WorkerOptions};
         const KEY: &str = "link-key";
         let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
-        for flash in [true, false] {
-            let dir = crate::testdir::path(&format!("glm5-split-{flash}"));
-            let cfg = tiny_checkpoint(&dir, flash, 4);
+        // (GLM-5.3-Flash, GLM-5.3, and GLM-5.4's loop: cut before or after its looped region.)
+        for (flash, looped) in [(true, false), (false, false), (false, true)] {
+            let dir = crate::testdir::path(&format!("glm5-split-{flash}-{looped}"));
+            let cfg = if looped {
+                tiny_checkpoint_with(&dir, false, 4, 32, tiny_loop_config())
+            } else {
+                tiny_checkpoint(&dir, flash, 4)
+            };
             let files = ModelFiles::open(&dir, true).unwrap();
             let whole = Glm5Model::load(cfg.clone(), &files, Quant::Bf16).unwrap();
             let v = cfg.vocab_size as u32;
@@ -2779,6 +2797,14 @@ mod tests {
             assert_eq!(bytes.layers.len(), cfg.num_hidden_layers);
             assert!(bytes.embed > 0 && bytes.head > 0 && bytes.layers.iter().all(|b| *b > 0));
             for from in 1..cfg.num_hidden_layers {
+                if let Some(lp) = &cfg.looped
+                    && from > lp.region().start
+                    && from < lp.region().end
+                {
+                    // (Refused: the loop runs on one side.)
+                    assert!(Glm5Model::load_part(cfg.clone(), &files, Quant::Bf16, from..cfg.num_hidden_layers, None).is_err());
+                    continue;
+                }
                 let mut o = WorkerOptions {
                     listen: "127.0.0.1:0".into(),
                     key: KEY.into(),
@@ -2813,7 +2839,11 @@ mod tests {
                 w.stop();
             }
             // Left to itself, the worker cuts where the two sides weigh the same, as near as
-            // the layers allow.
+            // the layers allow (the planner does not know GLM-5.4's loop).
+            if looped {
+                std::fs::remove_dir_all(&dir).ok();
+                continue;
+            }
             let mut o = WorkerOptions::default();
             o.engine.set("device", "cpu").unwrap();
             let plan = crate::split::plan(dir.to_str().unwrap(), &o).unwrap();
@@ -2840,13 +2870,7 @@ mod tests {
     #[test]
     fn loop_and_mtp_on_tiny_model() {
         let dir = crate::testdir::path("glm-loop-mtp");
-        let over = serde_json::json!({
-            "model_type": "glm_loop_text", "num_hidden_layers": 4,
-            "layer_types": ["indexed_attention", "indexed_attention", "indexed_attention", "indexed_attention"], "indexer_types": ["full", "shared", "full", "full"],
-            "loop_prelude_layers": 1, "loop_layers": 2, "loop_cycles": 2, "loop_coda_layers": 1,
-            "loop_swa_window": 4, "num_nextn_predict_layers": 1, "dtype": "float32",
-            "qk_rope_head_dim": 6, "rope_parameters": {"rope_theta": 10000.0, "mrope_section": [1, 1, 1]},
-        });
+        let over = tiny_loop_config();
         let cfg = tiny_checkpoint_with(&dir, false, 6, 64, over);
         assert_eq!((cfg.slots(), cfg.mtp_layers), (6, 1));
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
