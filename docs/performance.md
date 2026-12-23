@@ -1847,7 +1847,7 @@ default stays half rows: see the choice below.
   `q8_0` per block with the scales after the codes. A block's scale is `amax / 127` rounded to
   half, its codes `x / d` rounded to nearest even and clamped to +-127 (both divisions IEEE).
   Head rows that are not whole blocks of 32 keep half rows; QSA caches and `gpu_exact` plans
-  keep f32 ones, as before. Metal keeps half rows (no q8 kernels there yet).
+  keep f32 ones, as before. Metal has q8 copies too since December 24 ([below](#metal-m3-ultra)).
 - **Writes.** The RoPE kernels (`dqk_rope*`) quantize a block of 32 by warp shuffles as they write
   the copy; the host quantizes a step's f32 rows the same way (`kv_q8::quant_rows`, in vector code:
   AVX-512, AVX2, NEON), or takes the copy's q8 rows down as they are (prompt steps): the host's rows
@@ -2015,9 +2015,85 @@ the card instead of 5.5: on a 16 GB card, room for about twice the context besid
 The price is a KL of 6e-4 to 1.1e-3 against half rows, 2-3x the half rows' own. That is the
 setting for memory-bound long contexts, not a default; `gpu_kv=q8` and `kv_cache=q8` take it.
 
-Left: Metal q8 kernels (the M3 Ultra keeps f32 copies anyway, having no matrix units); q8 decode
+Left: q8 decode
 attention at the memory's rate on the GB10 (187 of the half rows' 235 GB/s, cause not found);
 heads of 512 on the ring; the last 1-2% of a 16k prompt.
+
+### Metal (M3 Ultra)
+
+Since December 24 `gpu_kv=q8` keeps Metal's copies as q8 rows too (the host's caches follow), on
+every GPU: also those without matrix units (M1-M4), whose default stays f32 copies (their prefill
+plans attend over half rows only on the matrix units), because the prefill plans read q8 rows
+with SIMD-group kernels.
+
+- **Writes.** `dec_qk_rope_q` / `dec_qk_rope_t_q` and the fused-RoPE kernels quantize a block of
+  32 across a SIMD-group (`simd_max`, `precise::divide`, `rint`) as they write: the bytes the
+  host's `kv_q8::quant_rows` makes of the same f32 rows (ring twins too, the padding zeroed over a
+  pooled buffer's bytes). Uploads send q8 host rows as they are; rows come down as the device
+  wrote them (unified memory: the copy's bytes into the host cache).
+- **Reads.** The decode kernels take f32, half and q8 rows through the same accessors
+  (`kv_hrow`, `kv_ld4`, `kv_ldn`; code times scale, exact in f32): `dec_attn_q_*`, `dec_attnr_q_*`,
+  `dec_attv_q_*`, `dec_attvr_q_*` (one token, a step's tokens, batched rows, chains and verification
+  passes all run them), and the prefill plans' `pff_q_*` / `pffs_q_*` fill each lane's elements of
+  the 8x8 tiles with widened values instead of `simdgroup_load`ing f32 rows. Each gives its f32
+  kernel's bits over f32 rows of the widened values, and the writers the host's bytes
+  (`metal::decode::tests::q8_kernels_match_the_host_and_f32_rows`); fused and unfused RoPE give the
+  same bits over q8 rows (`dec_attn_rope_matches_unfused`); q8 host caches keep the device's logits
+  bit for bit and a saved session read back decodes on with the same bits
+  (`tests/metal_q8_kv.rs`); `gpu_gemma_ring` passes with q8 rings; `gpu_chain`,
+  `gpu_draft_plain_bits`, `qwen4_metal_rows`, `metal_split_attention`, `gpu_qwen4_reuse`,
+  `gpu_gemma_renew`, `qwen4_metal`, `gpu_qwen3_moe` pass under `OXINFER_GPU_KV=q8` unchanged.
+  (Two do not: `gpu_nemotron_short` holds the device's passes within 5e-3 of the host's f32-cache
+  passes, beyond q8's rounding; `metal_families`' Qwen3.5 compares a load after the device went
+  out of use, f32 caches, with a CPU load keeping the device's q8 precision. Neither is a kernel's
+  difference.)
+
+**Memory** (Qwen3-8B, 36 layers of 8 KV heads of 128: 288 KiB a position as f32 rows, 76.5 KiB as
+q8 ones, 27%). `OXINFER_METAL_TRACE=1`'s `KV copies` line at 30,720 positions of room: 9,792 MB of
+f32 copies, 2,601 MB of q8 ones; `kv_q8_check`'s host caches after a 512-token prompt 453.0 / 120.3
+MB, after 16,384 10,343 / 2,747 MB.
+
+**Decode attention** (`metal::decode::tests::dec_attn_bench`, Qwen3-8B's heads, 16 layers' half and
+q8 caches in turn, one f32 layer; µs a layer, GB/s of the rows read):
+
+| positions | f32 rows | half rows | q8 rows |
+|---|---|---|---|
+| 4,096 | 74.1 (453 GB/s) | 48.8 (344) | 47.6 (187) |
+| 16,384 | 283.9 (473) | 167.1 (402) | 148.9 (239) |
+| 32,768 | 422.8 (635) | 263.5 (509) | 214.5 (332) |
+
+As on CUDA, the q8 kernel does not reach the memory's rate (the half kernel's lanes over a quarter of
+f32's bytes, widening as it reads) but is the fastest of the three.
+
+**Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
+lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f32|q8`, the two run by run alternated, medians of each of
+three runs; beside the live cluster server, idle, load average about 2):
+
+| | f32 copies (the M3's default) | q8 copies |
+|---|---|---|
+| tg64 after 4,096 | 86.3, 86.6, 86.7 | 92.0, 93.0, 92.9 |
+| tg64 after 16,384 | 39.6, 40.2, 40.6 | 67.7, 69.0, 68.9 |
+| tg64 after 32,768 | 42.0, 42.1, 42.0 | 59.4, 60.1, 59.9 |
+| pp512 | 1374.3, 1374.1, 1375.4 | 1378.4, 1378.9, 1380.8 |
+
+1.07x at 4k, 1.43x at 32k and 1.7x at 16k, where f32 copies decode slower than at 32k on this
+machine (the f32 kernel at 16k: 284 µs a layer against 423 at twice the keys; not q8's matter).
+Prompts are level: pp512 within 0.4%, and `kv_q8_check`'s 16,384-token prompt 15.8 s against 17.4.
+Half copies, not the M3's default (`OXINFER_GPU_KV_ANY=1 ... gpu_kv=f16`, `reps=1`, then q8 again):
+tg64 after 4,096 89.3 against q8's 95.1, after 16,384 58.6 against 68.4; their prompts run without
+a prefill plan (pp512 420.8 against 1381.4), and the 32,768-token one did not finish in the run's
+50 minutes.
+
+**Accuracy** (`kv_q8_check MODEL TEXT P 256 --gpu --vs-f32`, the text as above; q8 against f32
+copies, the M3's default):
+
+| prompt | KL mean / median / max | argmax agrees | greedy tokens before the first difference |
+|---|---|---|---|
+| 512 | 3.17e-4 / 5.84e-5 / 6.39e-3 | 257 / 257 | 18 |
+| 16,384 | 4.99e-4 / 3.03e-4 / 6.23e-3 | 255 / 257 | 52 |
+
+(The RTX 5080's q8 against f32 at 512: 5.9e-4.) On the M3 Ultra q8 copies are the faster setting
+at every depth, a quarter of the f32 copies' memory, for this KL; still opt-in, as on CUDA.
 
 ## Comparison with llama.cpp
 
