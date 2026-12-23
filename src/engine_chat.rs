@@ -2286,6 +2286,7 @@ mod template_dump {
             }
             "gemma4" | "gemma4_26b" | "gemma4_31b" => format!("<|image>{}<image|>", "<|image|>".repeat(n)),
             "gemma3" => format!("<start_of_image>{}<end_of_image>", "<image_soft_token>".repeat(n)),
+            "glm54" => format!("<|begin_of_image|>{}<|end_of_image|>", "<|image|>".repeat(n)),
             _ => "<IMAGE>".to_string(),
         }
     }

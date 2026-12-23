@@ -101,7 +101,7 @@ LLAMA3 = {"llama3", "llama32_3b", "llama31", "llama33"}
 ONE_CALL_A_MESSAGE = LLAMA3
 # Text-only formats: the image case is not compared.
 NO_IMAGES = {"qwen3", "qwen3pocket", "qwen3moe", "qwen3moe_instruct2507", "qwen3moe_thinking2507", "qwen3coder", "qwen25", "llama3", "llama32_3b", "llama31", "llama33", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
-             "minimax_m1", "minimax01", "glm53", "glm54", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
+             "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
              "longcat", "longcat_lite", "deepseek41",
              # Inkling-2's images are messages of their own, which its format makes of the real
              # placeholders only (checked by its own tests).
@@ -128,6 +128,12 @@ def gemma3_image(text):
     return text.replace("<start_of_image>", "\n\n<start_of_image>" + "<image_soft_token>" * IMAGE_TOKENS + "<end_of_image>\n\n")
 
 
+def glm54_image(text):
+    # Glm5NextProcessor.replace_image_token: one `<|image|>` per merged token, between the
+    # template's `<|begin_of_image|>` and `<|end_of_image|>`.
+    return text.replace("<|image|>", "<|image|>" * IMAGE_TOKENS)
+
+
 # Vision formats whose image markup is compared as it is: the template's output as the
 # processor expands it.
 REAL_IMAGES = {
@@ -141,6 +147,7 @@ REAL_IMAGES = {
     "gemma4_26b": gemma4_image,
     "gemma4_31b": gemma4_image,
     "gemma3": gemma3_image,
+    "glm54": glm54_image,
 }
 
 # Each template's markup of one image, replaced by `<IMAGE>` (the other formats).
