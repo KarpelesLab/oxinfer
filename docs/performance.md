@@ -1938,6 +1938,32 @@ read 118 GB/s at 32k against the half rows' 161 (302 against 418 µs a layer). T
 (`fattn_bench`, 2,048 queries after 14,336: 8,058 / 8,076 -> 8,363 / 8,390 µs; `dfattn2h_128`
 6,968 / 6,991).
 
+**Heads of 512 two to a block** (December 24, later; Gemma 4's global layers). The one-token
+kernels (`dattn*_16_*`) took one query head a block. Over f32 and half rows they now take two where
+the GQA group is even (`attn_grp` in `cuda_decode.rs`): a key or value row's registers serve both
+heads, and a KV head's rows are read by half as many blocks. Each head's arithmetic is the one-head
+block's, so the bits are the same (`half_cache_attention_matches_f32_rows_of_its_values` compares
+`dattn_16_1` with `dattnh_16_2` and `dattnth_16_2`). `dattn_bench`, µs a layer, one head a block ->
+two (two alternated runs, alike to 1%):
+
+| heads (query / KV), positions | RTX 5080 half rows | GB10 half rows | RTX 5080 f32 rows | GB10 f32 rows |
+|---|---|---|---|---|
+| 8/1, 4,096 | 42.6 -> 31.4 | 61.3 -> 59.6 | 57.0 -> 42.4 | 159.2 -> 131.3 |
+| 8/1, 16,384 | 119.6 -> 99.7 | 213.0 -> 190.3 | 187.0 -> 131.7 | 595.0 -> 544.7 |
+| 8/1, 32,768 | 215.0 -> 179.3 | 408.3 -> 358.8 | 354.4 -> 245.6 | 1,162.6 -> 1,063.4 |
+| 8/2, 32,768 | 248.9 -> 204.7 | 603.9 -> 595.5 | 395.5 -> 347.0 | 2,217.3 -> 2,099.4 |
+| 16/2, 4,096 | 73.8 -> 49.2 | 111.8 -> 110.1 | 100.1 -> 70.5 | 300.7 -> 271.9 |
+| 16/2, 32,768 | 368.9 -> 336.3 | 780.4 -> 700.8 | 633.1 -> 456.5 | 2,268.4 -> 2,118.8 |
+
+(4/1, no model's shape: RTX 5080 half rows 157.7 -> 108.3, GB10 307.5 -> 323.6; four heads a block
+were 1.4-2x slower.) q8 rows keep one head a block at 512: two were 2-4% slower on both devices
+(GB10 8/1 at 32k 292.3 -> 300.3, 16/2 561.5 -> 583.8; RTX 5080 8/1 162.5 -> 168.3, 16/2 293.7 ->
+300.1), and so were 16-byte loads of the codes (rows of 544 bytes are 16-byte aligned), widening by
+a float bias (`prmt` into 2^23 + code, less 2^23 + 128) instead of an int-to-float conversion
+(162 -> 207 µs on the RTX 5080), two or four key rounds unrolled, and launch bounds of 2-4 blocks.
+q8 rows at heads of 512 stay at 122 GB/s on the GB10 (8/1, 32k: 292 µs against the half rows'
+359) and 219 on the RTX 5080 (163 against 179).
+
 **Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
 lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f16|q8`, the two run by run alternated, medians of each
 run; tg128 after a short prompt `pp=512 tg=128`, `reps=5` on the RTX 5080, 3 on the GB10):
@@ -1983,6 +2009,47 @@ a 4-byte spill at the 128 registers that kernel gets). `dfattnq_D`, 8 values a t
 slower on the RTX 5080 (3-4% before), 2% on the GB10, shorter ones level. (First version, before
 the tiles were staged by `cp.async`: pp16384 3,861 against 5,153; and before the host rounded in
 vector code, 0.45 ms of every token went into rounding: tg128 144 against 154.)
+
+Later the same day each thread took one row's run instead (`dfattn2q_D`): D / 4 codes of a row of
+the tile's keys and as many of its values, with one or two words of scales, where it had copied 8
+codes of four rows and a scale word for each (16 copies a tile -> 10 at heads of 64, 12 at 128; a
+row's address worked out once). At heads of 128 its codes are 4 chunks of 8 at columns 32 k + qc
+(a warp's copy reads 32 bytes in a run of each of 8 rows), widened between its P V MMAs, a chunk
+after each 16 keys' MMAs: after them, every warp widened at once (the tile's barrier lines them
+up) and the tensor cores waited; at heads of 64 (two blocks an SM, whose warps overlap anyway) 16
+codes in a run, widened after the MMAs. The staged codes' rows are 16 bytes padded so a quarter
+warp's 16-byte reads and writes take every bank once. The same f16 values (the exactness test
+above passes). `fattn_bench`, µs, two or three alternated runs:
+
+| kernel, queries after cached | RTX 5080 before -> after | RTX 5080 half rows | GB10 before -> after | GB10 half rows |
+|---|---|---|---|---|
+| `dfattn2q_128`, 2,048 after 14,336 | 6,161 / 6,106 / 6,075 -> 5,964 / 5,898 / 5,849 | 5,830-5,868 | 8,157 / 8,152 -> 7,788 / 7,823 | 6,975 / 7,003 |
+| `dfattn2q_64`, 1,024 after 15,360 | 2,022 / 2,023 / 2,019 -> 1,937 / 1,902 / 1,894 | 1,846-1,864 | 2,699 / 2,723 -> 2,397 / 2,406 | 2,294-2,307 |
+
+On the GB10 the q8 tiles at heads of 128 went from 17% slower than half rows to 12%, at heads of 64
+from 17% to 4%; on the RTX 5080 they are level at 128 and 2-3% slower at 64. Slower or no better on
+the GB10 (heads of 128, 2,048 after 14,336): the new layout widened after the MMAs (8,226), 32 codes
+in a run a thread (8,264), waiting for the next tile's copies just before the first chunk rather
+than before the tile's MMAs (7,843), and widening between the MMAs at heads of 64 (2,628 against
+2,397). What remains at 128 is the widening itself: a block an SM (100 KB of shared memory), and
+the MMAs to issue beside it. Int8 MMAs for Q K^T would need the queries in int8 and the scales
+applied after the sums, not the f16 products of the f32 kernel: not the documented bits.
+
+A whole 16k prompt (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=16384 tg=1 reps=3 gpu_kv=f16|q8`,
+the kernel before and after and the half rows run by run alternated, medians, tok/s): GB10 q8
+before 2,653 / 2,587 / 2,593, after 2,638 / 2,615 / 2,615, half rows 2,645 / 2,639 / 2,642 (beside
+the live server, load average 2); RTX 5080 q8 before 4,813 / 4,838, after 4,864 / 4,820, half rows
+5,132 / 4,964 (load averages 23-30 from other agents' builds: within the noise). The attention is
+a part of a 16k prompt's time; q8 prompts now run at the half rows' rate within 1% on the GB10.
+
+Gemma 4 E4B Q4_K_M (8 query heads over 2 KV heads of 512 in its global layers), heads of 512 two
+to a block: `parity_bench MODEL pp=512 tg=64 depth=16384,32768 reps=3 gpu_kv=f16`, before and after
+alternated, medians, tok/s: GB10 after 16,384 59.5 / 57.9 -> 59.2 / 59.0, after 32,768 52.4 / 51.4
+-> 52.9 / 52.9 (q8 rows 60.9 / 60.8 and 56.7 / 57.1); RTX 5080 after 16,384 144.0 / 143.0 -> 153.0 /
+152.0, after 32,768 133.1 / 131.2 -> 131.1 / 131.8 (q8 rows 158.6 / 156.1 and 133.6 / 136.5; the
+RTX 5080 runs beside other agents' builds). Only 7 of its 42 layers are global (heads of 512); the
+other 35 attend over windows of 512 positions with heads of 256, so the kernel's gain shows little
+in a step.
 
 **Against llama.cpp's q8_0 caches** (llama.cpp master `532f04b`, 2026-12-23, CUDA build for
 sm_120; `llama-bench -m Qwen3-8B-Q4_K_M.gguf -ngl 99 -fa 1 -ctk T -ctv T -p 0 -n 64 -d
