@@ -16,12 +16,17 @@
 //! path writes a row, it is the same. A value reads back as `code * d`, exact in f32 (an 8-bit
 //! integer times a half).
 //!
-//! **CPU attention** ([`attend`]): every score is the dot product of the query with the key
-//! widened (`code * d`), 16 lanes summed in a fixed tree, and every output the weighted sum of
-//! the widened values in key order (a multiply then an add per key and column). The work is
-//! split over groups of rows, key blocks and column blocks without changing any of those sums,
-//! so a row's bits do not depend on the batch it came in: a verification pass, batched rows and
-//! a prompt's tokens give the one-token steps' bits.
+//! **CPU attention** ([`attend`]): the f32 attention's arithmetic over the widened rows
+//! (`code * d`, exact): every score `kernels::dot`'s bits (8 lanes summed in order), every
+//! output the weighted sum of the values in key order from zero (an `axpy` per key's bits), the
+//! softmax `kernels::softmax_inplace`'s. So a q8 cache gives the bits `model::attention_ext`
+//! gives over an f32 cache holding the widened rows, and the work is split over groups of rows, key chunks and column blocks without
+//! changing any of those sums: a row's bits do not depend on the batch it came in, and a
+//! verification pass, batched rows and a prompt's tokens give the one-token steps' bits. Keys
+//! and values are widened a chunk at a time into L1 and taken there by the f32 kernels (key
+//! tiles on AVX-512 and NEON, `kernels::dots`, `kernels::weighted_values_add`). (Integer dot
+//! products over the codes, VNNI's or `sdot`, would need the queries rounded to 8 bits: other
+//! scores than the f32 rows give.)
 
 use crate::pool;
 
@@ -332,25 +337,7 @@ pub(crate) struct Group<'a> {
     pub(crate) rows: std::ops::Range<usize>,
 }
 
-/// `q . k` with 16 lanes (lane `l` the products of dimensions `l mod 16` in order, a multiply
-/// then an add), the lanes summed in a fixed tree: the same bits whatever the vector width.
-#[inline(always)]
-fn dot16(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 16];
-    for (x, y) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
-        for l in 0..16 {
-            acc[l] += x[l] * y[l];
-        }
-    }
-    for w in [8, 4, 2, 1] {
-        for l in 0..w {
-            acc[l] += acc[l + w];
-        }
-    }
-    acc[0]
-}
-
-/// Most head dimensions the stack buffers take.
+/// Most head dimensions the attention takes.
 const MAX_HD: usize = 1024;
 
 #[derive(Clone, Copy)]
@@ -365,30 +352,24 @@ impl Ptr {
     }
 }
 
-/// Scores of the rows `rows` (whose score rows start at `soff[i]` of `sc`) for keys `j0 .. j1`
-/// of the group: each key widened once, then dotted with every row that sees it.
-///
-/// # Safety
-/// `sc` holds every row's `hi - lo` scores; no other task writes these (row, key) entries.
+/// Keys (or values) widened at a time: about 32 KiB of f32 rows, which stay in L1 while every
+/// row of a task takes them.
+fn chunk_keys(hd: usize) -> usize {
+    (8192 / hd).max(16)
+}
+
+/// The keys (`keys`) or values of positions `j0 .. j1` of KV head `kvh` widened into `out`
+/// (`hd` apart, exact).
 #[inline(always)]
-unsafe fn scores_body(q: &[f32], g: &Group, rows: &[QRow], soff: &[usize], j0: usize, j1: usize, sc: Ptr) {
-    let hd = g.kv.hd;
-    let mut kb = [0f32; MAX_HD];
-    let kb = &mut kb[..hd];
-    for j in j0..j1 {
-        dequant_row(g.kv.k_row(j, g.kvh), hd, kb);
-        for (r, s) in rows.iter().zip(soff) {
-            if r.lo <= j && j < r.hi {
-                let d = dot16(&q[r.q..r.q + hd], kb);
-                // SAFETY: per the contract.
-                unsafe { *sc.get().add(s + j - r.lo) = d };
-            }
-        }
+fn widen_body(kv: &View, keys: bool, kvh: usize, j0: usize, j1: usize, out: &mut [f32]) {
+    let hd = kv.hd;
+    for (j, o) in (j0..j1).zip(out.chunks_exact_mut(hd)) {
+        dequant_row(if keys { kv.k_row(j, kvh) } else { kv.v_row(j, kvh) }, hd, o);
     }
 }
 
 /// The outputs of up to `R` rows over column block `cb` (32 columns): `sum_j w_j v_j` from
-/// zero in key order, a multiply then an add per key and column.
+/// zero in key order, a multiply then an add per key and column (an `axpy` per key's bits).
 ///
 /// # Safety
 /// `sc` holds the rows' weights; `out` the rows' outputs, of which no other task writes these
@@ -447,84 +428,26 @@ unsafe fn values_rows(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: P
     }
 }
 
-/// [`values_body`] of every column of every row of a group at once: each value row widened once
-/// and added to every row that sees it, the rows' sums kept in `acc` (`rows.len() * hd`; the
-/// L1 at a prompt group's 8 tokens' heads), so that a group reads its values once rather than
-/// once per column block and four rows (a 16k prompt's group read 33 MB). The same sums in the
-/// same order: the same bits.
-///
-/// # Safety
-/// As [`values_body`], for every column.
-#[inline(always)]
-unsafe fn values_group_body(g: &Group, rows: &[QRow], soff: &[usize], sc: Ptr, out: Ptr, acc: &mut [f32]) {
-    let hd = g.kv.hd;
-    let lo = rows.iter().map(|r| r.lo).min().unwrap_or(0);
-    let hi = rows.iter().map(|r| r.hi).max().unwrap_or(0);
-    let acc = &mut acc[..rows.len() * hd];
-    acc.fill(0.0);
-    let mut vb = [0f32; MAX_HD];
-    let vb = &mut vb[..hd];
-    for j in lo..hi {
-        dequant_row(g.kv.v_row(j, g.kvh), hd, vb);
-        for (i, r) in rows.iter().enumerate() {
-            if r.lo <= j && j < r.hi {
-                // SAFETY: the row's weights (per the contract).
-                let w = unsafe { *sc.get().add(soff[i] + j - r.lo) };
-                for (a, &x) in acc[i * hd..(i + 1) * hd].iter_mut().zip(vb.iter()) {
-                    *a += w * x;
-                }
-            }
-        }
-    }
-    for (i, r) in rows.iter().enumerate() {
-        // SAFETY: per the contract.
-        unsafe { std::ptr::copy_nonoverlapping(acc[i * hd..].as_ptr(), out.get().add(r.o), hd) };
-    }
-}
-
-/// The phases of [`attend`] compiled for each instruction set (the same Rust, so the same bits:
+/// The loops of the module compiled for each instruction set (the same Rust, so the same bits:
 /// no contraction into fused multiply-adds, no reordering).
 macro_rules! phases {
-    ($score:ident, $values:ident, $group:ident $(, $feat:literal)?) => {
-        $(#[target_feature(enable = $feat)])?
-        unsafe fn $group(g: &Group, rows: &[QRow], soff: &[usize], sc: Ptr, out: Ptr, acc: &mut [f32]) {
-            // SAFETY: per `values_group_body`.
-            unsafe { values_group_body(g, rows, soff, sc, out, acc) }
-        }
-        $(#[target_feature(enable = $feat)])?
-        unsafe fn $score(q: &[f32], g: &Group, rows: &[QRow], soff: &[usize], j0: usize, j1: usize, sc: Ptr) {
-            // SAFETY: per `scores_body`.
-            unsafe { scores_body(q, g, rows, soff, j0, j1, sc) }
-        }
+    ($values:ident, $widen:ident $(, $feat:literal)?) => {
         $(#[target_feature(enable = $feat)])?
         unsafe fn $values(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, out: Ptr) {
             // SAFETY: per `values_body`.
             unsafe { values_rows(g, rows, soff, cb, sc, out) }
         }
+        $(#[target_feature(enable = $feat)])?
+        unsafe fn $widen(kv: &View, keys: bool, kvh: usize, j0: usize, j1: usize, out: &mut [f32]) {
+            widen_body(kv, keys, kvh, j0, j1, out)
+        }
     };
 }
-phases!(scores_plain, values_plain, group_plain);
+phases!(values_plain, widen_plain);
 #[cfg(target_arch = "x86_64")]
-phases!(scores_avx512, values_avx512, group_avx512, "avx512f,avx2,fma");
+phases!(values_avx512, widen_avx512, "avx512f,avx512bw,avx2,fma");
 #[cfg(target_arch = "x86_64")]
-phases!(scores_avx2, values_avx2, group_avx2, "avx2,fma");
-
-/// See [`scores_body`].
-///
-/// # Safety
-/// As [`scores_body`].
-unsafe fn scores(q: &[f32], g: &Group, rows: &[QRow], soff: &[usize], j0: usize, j1: usize, sc: Ptr) {
-    // SAFETY: the instruction sets were detected; per the contract.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        if crate::kernels::simd::avx512() {
-            return scores_avx512(q, g, rows, soff, j0, j1, sc);
-        } else if crate::kernels::simd::avx2() {
-            return scores_avx2(q, g, rows, soff, j0, j1, sc);
-        }
-        scores_plain(q, g, rows, soff, j0, j1, sc)
-    }
-}
+phases!(values_avx2, widen_avx2, "avx2,fma");
 
 /// See [`values_body`].
 ///
@@ -543,26 +466,183 @@ unsafe fn values(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, o
     }
 }
 
-/// See [`values_group_body`].
-///
-/// # Safety
-/// As [`values_group_body`].
-unsafe fn values_group(g: &Group, rows: &[QRow], soff: &[usize], sc: Ptr, out: Ptr, acc: &mut [f32]) {
-    // SAFETY: the instruction sets were detected; per the contract.
+/// See [`widen_body`].
+fn widen(kv: &View, keys: bool, kvh: usize, j0: usize, j1: usize, out: &mut [f32]) {
+    assert!(out.len() >= (j1 - j0) * kv.hd);
+    // SAFETY: the instruction sets were detected.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::simd::avx512() {
-            return group_avx512(g, rows, soff, sc, out, acc);
+            return widen_avx512(kv, keys, kvh, j0, j1, out);
         } else if crate::kernels::simd::avx2() {
-            return group_avx2(g, rows, soff, sc, out, acc);
+            return widen_avx2(kv, keys, kvh, j0, j1, out);
         }
-        group_plain(g, rows, soff, sc, out, acc)
+        widen_plain(kv, keys, kvh, j0, j1, out)
+    }
+}
+
+/// Whether the scores take key tiles (`attn::score_key_tile`: AVX-512, NEON).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn tiles() -> bool {
+    crate::attn::key_tiles::<f32>()
+}
+
+/// Rows a call of `attn::score_key_tile` takes at most here.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const TILE_ROWS: usize = 32;
+
+/// The scores of the rows `rows` (of `q`) against the keys `c0 .. c1` widened in `kw` (`hd`
+/// apart): row `i`'s score of key `j` goes to `sc[i] + j - rows[i].lo`, for the keys of the
+/// chunk in its range. Every score is `kernels::dot`'s bits: rows that see a whole tile of keys
+/// take it through `attn::score_key_tile` (keys transposed into `kt`), the others
+/// `kernels::dots`.
+///
+/// # Safety
+/// Each `sc[i]` holds row `i`'s scores of keys `lo .. hi`, no other task writes the entries of
+/// these keys; `kt` holds `attn::TILE_KEYS * hd` values.
+#[allow(clippy::too_many_arguments)]
+unsafe fn score_chunk(q: &[f32], hd: usize, rows: &[QRow], sc: &[Ptr], kw: &[f32], c0: usize, c1: usize, kt: &mut [f32]) {
+    let per_row = |r: &QRow, i: usize, a: usize, b: usize| {
+        let (j0, j1) = (r.lo.max(a), r.hi.min(b));
+        if j0 < j1 {
+            // SAFETY: the row's scores of keys j0 .. j1 (per the contract).
+            let o = unsafe { std::slice::from_raw_parts_mut(sc[i].get().add(j0 - r.lo), j1 - j0) };
+            crate::kernels::dots(&q[r.q..r.q + hd], &kw[(j0 - c0) * hd..], hd, o);
+        }
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if tiles() {
+        use crate::attn::TILE_KEYS;
+        let (mut qs, mut os) = ([std::ptr::null(); TILE_ROWS], [std::ptr::null_mut(); TILE_ROWS]);
+        let mut j = c0;
+        while j < c1 {
+            let nk = (c1 - j).min(TILE_KEYS);
+            if rows.iter().any(|r| r.lo <= j && j + nk <= r.hi) {
+                // SAFETY: `key_tiles` holds; the keys are `hd` (a multiple of 32) long.
+                unsafe { crate::attn::transpose_key_tile::<f32>(&|k| &kw[(j - c0 + k) * hd..][..hd], nk, hd, kt.as_mut_ptr()) };
+            }
+            let mut n = 0;
+            for (i, r) in rows.iter().enumerate() {
+                if r.lo <= j && j + nk <= r.hi {
+                    qs[n] = q[r.q..r.q + hd].as_ptr();
+                    // SAFETY: the row's scores of keys j .. j + nk.
+                    os[n] = unsafe { sc[i].get().add(j - r.lo) };
+                    n += 1;
+                    if n == TILE_ROWS {
+                        // SAFETY: as above.
+                        unsafe { crate::attn::score_key_tile(&qs, hd, kt.as_ptr(), nk, &os) };
+                        n = 0;
+                    }
+                } else {
+                    per_row(r, i, j, j + nk);
+                }
+            }
+            if n > 0 {
+                // SAFETY: as above.
+                unsafe { crate::attn::score_key_tile(&qs[..n], hd, kt.as_ptr(), nk, &os[..n]) };
+            }
+            j += nk;
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = kt;
+    for (i, r) in rows.iter().enumerate() {
+        per_row(r, i, c0, c1);
     }
 }
 
 thread_local! {
-    /// [`values_group`]'s sums, kept per thread.
-    static ACC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Widened keys or values of a task.
+    static WIDE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A tile of transposed keys.
+    static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A group's scores ([`group_blocked`]).
+    static GROUP_SC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The scores of the last call of the split phases, kept (megabytes at long contexts,
+    /// mapped and unmapped at every layer otherwise).
+    static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rows of a group in one task: every key chunk widened once ([`chunk_keys`]) and scored
+/// against every row that sees it ([`score_chunk`]), the rows' softmax, then every value chunk
+/// widened once and added into every row that sees it in key order
+/// (`kernels::weighted_values_add`, the heads of a token side by side): the scores and sums of
+/// the f32 attention over the widened rows.
+///
+/// # Safety
+/// The rows' outputs are this task's.
+unsafe fn group_blocked(q: &[f32], g: &Group, rows: &[QRow], out: Ptr) {
+    let hd = g.kv.hd;
+    let blo = rows.iter().map(|r| r.lo).min().unwrap_or(0);
+    let bhi = rows.iter().map(|r| r.hi).max().unwrap_or(0).max(blo);
+    let width = bhi - blo;
+    let kc = chunk_keys(hd);
+    WIDE.with(|w| {
+        TILE.with(|kt| {
+            GROUP_SC.with(|sc| {
+                let (mut w, mut kt, mut sc) = (w.borrow_mut(), kt.borrow_mut(), sc.borrow_mut());
+                if w.len() < kc * hd {
+                    w.resize(kc * hd, 0.0);
+                }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                kt.resize(crate::attn::TILE_KEYS * hd, 0.0);
+                if sc.len() < rows.len() * width {
+                    sc.resize(rows.len() * width, 0.0);
+                }
+                let base = sc.as_mut_ptr();
+                // Row i's scores at `i * width + lo - blo`.
+                let sp: Vec<Ptr> = rows
+                    .iter()
+                    .enumerate()
+                    // SAFETY: inside the row's `width`.
+                    .map(|(i, r)| Ptr(unsafe { base.add(i * width + r.lo - blo) }))
+                    .collect();
+                for c0 in (blo..bhi).step_by(kc) {
+                    let c1 = (c0 + kc).min(bhi);
+                    widen(&g.kv, true, g.kvh, c0, c1, &mut w);
+                    // SAFETY: the rows' scores are this task's.
+                    unsafe { score_chunk(q, hd, rows, &sp, &w, c0, c1, &mut kt) };
+                }
+                let rs: Vec<(*mut f32, usize)> = rows.iter().zip(&sp).map(|(r, p)| (p.get(), r.hi - r.lo)).collect();
+                for b in rs.chunks(32) {
+                    // SAFETY: disjoint rows of `sc`.
+                    unsafe { crate::kernels::softmax_rows(b) };
+                }
+                // SAFETY: the rows' outputs (per the contract).
+                let o_of = |r: &QRow, n: usize| unsafe { std::slice::from_raw_parts_mut(out.get().add(r.o), n * hd) };
+                for r in rows {
+                    o_of(r, 1).fill(0.0);
+                }
+                // Runs of rows whose outputs are side by side over the same keys.
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for (i, r) in rows.iter().enumerate() {
+                    if let Some((s, n)) = runs.last_mut() {
+                        let f = &rows[*s];
+                        if f.lo == r.lo && f.hi == r.hi && f.o + *n * hd == r.o && *n < 8 {
+                            *n += 1;
+                            continue;
+                        }
+                    }
+                    runs.push((i, 1));
+                }
+                for c0 in (blo..bhi).step_by(kc) {
+                    let c1 = (c0 + kc).min(bhi);
+                    widen(&g.kv, false, g.kvh, c0, c1, &mut w);
+                    for &(s, n) in &runs {
+                        let r = rows[s];
+                        let (j0, j1) = (r.lo.max(c0), r.hi.min(c1));
+                        if j0 >= j1 {
+                            continue;
+                        }
+                        // SAFETY: the run's weights: rows `width` apart.
+                        let ws = unsafe { std::slice::from_raw_parts(sp[s].get().add(j0 - r.lo), (n - 1) * width + j1 - j0) };
+                        crate::kernels::weighted_values_add(ws, width, j1 - j0, &w[(j0 - c0) * hd..], hd, hd, o_of(&r, n));
+                    }
+                }
+            })
+        })
+    });
 }
 
 /// Keys from which a group's rows take the three phases over all threads (key blocks, rows,
@@ -571,16 +651,11 @@ const SPLIT_MIN_KEYS: usize = 1024;
 /// Keys a task of the score phase.
 const KEY_BLOCK: usize = 256;
 
-thread_local! {
-    /// The scores of the last call, kept (megabytes at long contexts, mapped and unmapped at
-    /// every layer otherwise).
-    static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Attention of the query rows `rows` (of `q`) over their groups' q8 caches into `out`: per row
 /// the softmax of its scores over keys `lo .. hi` (`crate::kernels::softmax_inplace`) times the
-/// values, an empty range giving zeros. Queries are scaled already. Every row's bits are its
-/// own, whatever the other rows and groups (see the module docs).
+/// values, an empty range giving zeros. Queries are scaled already. Every row's bits are the f32
+/// attention's over the widened rows (`kernels::dot`'s scores, `axpy`'s sums in key order),
+/// whatever the other rows and groups (see the module docs).
 pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]) {
     let Some(hd) = groups.first().map(|g| g.kv.hd) else { return };
     assert!(fits(hd) && hd <= MAX_HD, "q8 attention over head rows of {hd}");
@@ -588,6 +663,29 @@ pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]
     for r in rows {
         assert!(r.q + hd <= q.len() && r.o + hd <= out.len() && r.lo <= r.hi);
     }
+    for g in groups {
+        for r in &rows[g.rows.clone()] {
+            assert!(r.hi <= g.kv.k.len() / (g.kv.n_kv * row_bytes(hd)) && g.kvh < g.kv.n_kv);
+        }
+    }
+    let op = Ptr(out.as_mut_ptr());
+    let span = |g: &Group| {
+        let rs = &rows[g.rows.clone()];
+        let lo = rs.iter().map(|r| r.lo).min().unwrap_or(0);
+        (lo, rs.iter().map(|r| r.hi).max().unwrap_or(0).max(lo))
+    };
+    let threads = pool::threads();
+    let widest = groups.iter().map(|g| span(g).1 - span(g).0).max().unwrap_or(0);
+    if groups.len() >= threads || widest < SPLIT_MIN_KEYS {
+        // A task per group.
+        pool::run(groups.len(), &|gi| {
+            let g = &groups[gi];
+            // SAFETY: the group's rows' outputs are its own.
+            unsafe { group_blocked(q, g, &rows[g.rows.clone()], op) };
+        });
+        return;
+    }
+    // Scores over blocks of keys, weights per row, values per column block and 4 rows.
     let mut soff = Vec::with_capacity(rows.len() + 1);
     soff.push(0usize);
     for r in rows {
@@ -599,71 +697,57 @@ pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]
         sc.resize(total, 0.0);
     }
     let sp = Ptr(sc.as_mut_ptr());
-    let op = Ptr(out.as_mut_ptr());
-    let span = |g: &Group| {
-        let rs = &rows[g.rows.clone()];
-        let lo = rs.iter().map(|r| r.lo).min().unwrap_or(0);
-        (lo, rs.iter().map(|r| r.hi).max().unwrap_or(0).max(lo))
-    };
     let cbs = hd / BLOCK;
-    let threads = pool::threads();
-    let widest = groups.iter().map(|g| span(g).1 - span(g).0).max().unwrap_or(0);
-    // Every row's weights after its scores.
-    let softmax = |i: usize| {
+    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+    for (gi, g) in groups.iter().enumerate() {
+        let (lo, hi) = span(g);
+        for j0 in (lo..hi).step_by(KEY_BLOCK) {
+            tasks.push((gi, j0, (j0 + KEY_BLOCK).min(hi)));
+        }
+    }
+    pool::run(tasks.len(), &|i| {
+        let (gi, j0, j1) = tasks[i];
+        let g = &groups[gi];
+        let (rs, so) = (&rows[g.rows.clone()], &soff[g.rows.clone()]);
+        // SAFETY: each row's own scores.
+        let ptrs: Vec<Ptr> = so.iter().map(|&s| Ptr(unsafe { sp.get().add(s) })).collect();
+        let kc = chunk_keys(hd);
+        WIDE.with(|w| {
+            TILE.with(|kt| {
+                let (mut w, mut kt) = (w.borrow_mut(), kt.borrow_mut());
+                if w.len() < kc * hd {
+                    w.resize(kc * hd, 0.0);
+                }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                kt.resize(crate::attn::TILE_KEYS * hd, 0.0);
+                for c0 in (j0..j1).step_by(kc) {
+                    let c1 = (c0 + kc).min(j1);
+                    widen(&g.kv, true, g.kvh, c0, c1, &mut w);
+                    // SAFETY: (row, key) entries of keys j0 .. j1 are this task's.
+                    unsafe { score_chunk(q, hd, rs, &ptrs, &w, c0, c1, &mut kt) };
+                }
+            })
+        });
+    });
+    pool::run(rows.len(), &|i| {
         let n = rows[i].hi - rows[i].lo;
         // SAFETY: row i's own scores.
-        let row = unsafe { std::slice::from_raw_parts_mut(sp.get().add(soff[i]), n) };
-        crate::kernels::softmax_inplace(row);
-    };
-    if groups.len() >= threads || widest < SPLIT_MIN_KEYS {
-        // A task per group: its scores, weights and values in turn.
-        pool::run(groups.len(), &|gi| {
-            let g = &groups[gi];
-            let (lo, hi) = span(g);
-            let (rs, so) = (&rows[g.rows.clone()], &soff[g.rows.clone()]);
-            // SAFETY: the group's rows' scores and outputs are its own.
-            unsafe { scores(q, g, rs, so, lo, hi, sp) };
-            g.rows.clone().for_each(softmax);
-            ACC.with(|a| {
-                let mut a = a.borrow_mut();
-                if a.len() < rs.len() * hd {
-                    a.resize(rs.len() * hd, 0.0);
-                }
-                // SAFETY: as above.
-                unsafe { values_group(g, rs, so, sp, op, &mut a) };
-            });
-        });
-    } else {
-        // Scores over blocks of keys, weights per row, values per column block and 4 rows.
-        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
-        for (gi, g) in groups.iter().enumerate() {
-            let (lo, hi) = span(g);
-            for j0 in (lo..hi).step_by(KEY_BLOCK) {
-                tasks.push((gi, j0, (j0 + KEY_BLOCK).min(hi)));
+        crate::kernels::softmax_inplace(unsafe { std::slice::from_raw_parts_mut(sp.get().add(soff[i]), n) });
+    });
+    let mut vt: Vec<(usize, usize, usize)> = Vec::new();
+    for (gi, g) in groups.iter().enumerate() {
+        for cb in 0..cbs {
+            for r0 in g.rows.clone().step_by(4) {
+                vt.push((gi, cb, r0));
             }
         }
-        pool::run(tasks.len(), &|i| {
-            let (gi, j0, j1) = tasks[i];
-            let g = &groups[gi];
-            // SAFETY: (row, key) entries of keys j0 .. j1 are this task's.
-            unsafe { scores(q, g, &rows[g.rows.clone()], &soff[g.rows.clone()], j0, j1, sp) };
-        });
-        pool::run(rows.len(), &softmax);
-        let mut vt: Vec<(usize, usize, usize)> = Vec::new();
-        for (gi, g) in groups.iter().enumerate() {
-            for cb in 0..cbs {
-                for r0 in g.rows.clone().step_by(4) {
-                    vt.push((gi, cb, r0));
-                }
-            }
-        }
-        pool::run(vt.len(), &|i| {
-            let (gi, cb, r0) = vt[i];
-            let r1 = (r0 + 4).min(groups[gi].rows.end);
-            // SAFETY: the rows' columns of block cb are this task's.
-            unsafe { values(&groups[gi], &rows[r0..r1], &soff[r0..r1], cb, sp, op) };
-        });
     }
+    pool::run(vt.len(), &|i| {
+        let (gi, cb, r0) = vt[i];
+        let r1 = (r0 + 4).min(groups[gi].rows.end);
+        // SAFETY: the rows' columns of block cb are this task's.
+        unsafe { values(&groups[gi], &rows[r0..r1], &soff[r0..r1], cb, sp, op) };
+    });
     SCORES.with(|s| *s.borrow_mut() = sc);
 }
 
@@ -780,6 +864,53 @@ mod tests {
                 "{name}: {:.2} ns a value",
                 t0.elapsed().as_secs_f64() * 1e9 / (10.0 * x.len() as f64)
             );
+        }
+    }
+
+    /// Timing of the attention over q8 and half caches (`cargo test --release --lib
+    /// kv_q8::tests::attend_bench -- --ignored --nocapture`): Qwen3-8B's heads (32 on 8 of 128),
+    /// a prompt chunk of 512 at the start and the end of 4k and 16k prompts, a verification pass
+    /// of 4 and one token after them; median of 5, ms a layer. `OXINFER_ATTN_BENCH=q8` times q8
+    /// caches only.
+    #[test]
+    #[ignore]
+    fn attend_bench() {
+        use crate::model::{KvFmt, LayerCache, attention_ext};
+        let (nh, n_kv, hd) = (32usize, 8usize, 128usize);
+        let only = std::env::var("OXINFER_ATTN_BENCH").ok();
+        let mut seed = 5u64;
+        let n = 16384;
+        let k: Vec<f32> = (0..n * n_kv * hd).map(|_| rnd(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * n_kv * hd).map(|_| rnd(&mut seed)).collect();
+        let q: Vec<f32> = (0..512 * nh * hd).map(|_| rnd(&mut seed) * 0.01).collect();
+        for fmt in [KvFmt::Q8, KvFmt::F16] {
+            if only.as_deref() == Some("q8") && fmt != KvFmt::Q8 {
+                continue;
+            }
+            let mut c = LayerCache::new_fmt(n_kv, hd, fmt);
+            c.push(&k, &v, n);
+            for (t, end) in [
+                (512usize, 512usize),
+                (512, 4096),
+                (512, 16384),
+                (4, 4096),
+                (4, 16384),
+                (1, 4096),
+                (1, 16384),
+            ] {
+                let mut c = c.clone();
+                c.truncate(end);
+                let mut out = vec![0f32; t * nh * hd];
+                let mut ts: Vec<f64> = (0..5)
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        attention_ext(&q[..t * nh * hd], &c, nh, t, end - t, None, true, None, &mut out);
+                        t0.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                ts.sort_by(f64::total_cmp);
+                eprintln!("{fmt:?} t {t} ending at {end}: {:.3} ms", ts[2]);
+            }
         }
     }
 

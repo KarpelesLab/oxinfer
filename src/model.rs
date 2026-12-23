@@ -4357,8 +4357,9 @@ fn attention_q8(
     let kv = cache.view_q8();
     let mut rows = Vec::with_capacity(t * nh);
     let mut groups = Vec::new();
-    for t0 in (0..t).step_by(crate::kv_q8::PROMPT_TOKENS) {
-        for kvh in 0..n_kv {
+    // The groups of one KV head together: the threads at work read the same rows.
+    for kvh in 0..n_kv {
+        for t0 in (0..t).step_by(crate::kv_q8::PROMPT_TOKENS) {
             let r0 = rows.len();
             for ti in t0..(t0 + crate::kv_q8::PROMPT_TOKENS).min(t) {
                 let qpos = start + ti;
@@ -5300,8 +5301,8 @@ mod tests {
 
     /// A q8 cache: every token of a prompt chunk or verification pass gets the bits of its own
     /// one-token step, as does every row of batched steps ([`attention_rows`]), on both of the
-    /// q8 kernel's schedules (a task per group, the three phases past 1,024 keys); and each is
-    /// within float rounding of f32 attention over the cache's widened rows.
+    /// q8 kernel's schedules (a task per group, the three phases past 1,024 keys); and each has
+    /// the bits of the f32 attention over the cache's widened rows.
     #[test]
     fn q8_cache_steps_rows_and_prompts_agree() {
         crate::pool::init(4);
@@ -5320,6 +5321,8 @@ mod tests {
             (6, 2, 32, 300, 9, Some(100)),
             (8, 2, 256, 1100, 3, None),
             (4, 2, 512, 60, 12, None),
+            (32, 8, 128, 1500, 70, None),
+            (16, 2, 128, 3000, 1, Some(2500)),
         ] {
             let n = start + t;
             let k: Vec<f32> = (0..n * n_kv * hd).map(|_| 2.0 * r()).collect();
@@ -5337,12 +5340,8 @@ mod tests {
             attention(&q, &q8, nh, t, start, window, &mut got);
             let mut want = vec![f32::NAN; q.len()];
             attention(&q, &wide, nh, t, start, window, &mut want);
-            for (a, b) in got.iter().zip(&want) {
-                assert!(
-                    (a - b).abs() <= 2e-5 * (1.0 + b.abs()),
-                    "{a} vs {b}: {nh} heads on {n_kv} of {hd}, {t} after {start}"
-                );
-            }
+            // The f32 attention's bits over the widened rows.
+            assert_eq!(bits(&got), bits(&want), "{nh} heads on {n_kv} of {hd}, {t} after {start}");
             let w = nh * hd;
             for ti in 0..t {
                 let mut one = vec![f32::NAN; w];
