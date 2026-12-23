@@ -3461,11 +3461,20 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
     // then the next tile's codes (keys', then values') and, per thread, the scales of its 8
     // values a pass (keys' and values' pairs, 4 bytes each).)
     auto qb = [&](unsigned int i) { return (unsigned short*)fa2_smem + i * 2 * FA_K * LD; };
-    unsigned char* cq = (unsigned char*)qb(2);
-    unsigned int* scq = (unsigned int*)(cq + 2 * FA_K * D);
     unsigned short* Ks = H || Q ? (unsigned short*)fa2_smem : (unsigned short*)(Vf + FA_K * D);
     unsigned short* Vs = Ks + FA_K * LD;
     unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
+    // (q8 rows: a thread copies and widens D / 4 codes of one row of a tile's keys and as many of
+    // its values, row qr, with the scales they need (QSC words of a row's, keys' and values'). At
+    // heads of 128 (QIL), 4 chunks of 8 at columns 32 k + qc, a warp's copy reading 32 bytes
+    // in a run of each of 8 rows, widened between the P V MMAs; at heads of 64 the 16 codes from column
+    // qc, widened after them. The codes' rows are QS bytes apart, so that a quarter warp's
+    // 16-byte reads and writes take every bank once.)
+    constexpr bool QIL = D >= 128;
+    constexpr unsigned int QW = D / 4, QS = D + 16, QN = QIL ? D / 32 : 1, QCW = QW / QN, QSC = QIL ? D / 64 : 1;
+    unsigned int qr = 8 * warp + (lane & 7), qc = QCW * (lane >> 3);
+    unsigned char* cq = (unsigned char*)qb(2);
+    unsigned int* scq = (unsigned int*)(cq + 2 * FA_K * QS);
     unsigned int tq = 128 / hb, wph = 8 / hb; // queries per block, warps per head
     unsigned int h = blockIdx.y * hb + warp / wph, kvh = (blockIdx.y * hb) / (p.nh / p.nkv);
     unsigned int j0 = (gridDim.x - 1 - blockIdx.x) * tq;
@@ -3513,19 +3522,25 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
             return;
         }
         if constexpr (Q) {
-            // (q8 rows: 8 codes a copy and the pair of scales holding theirs, each by the thread
-            // that is to widen them (`convert`): no barrier between its copies and its reads;
-            // rows past plast as zeros.)
-            for (unsigned int i = tid; i < FA_K * D / 8; i += 256) {
-                unsigned int r = i / (D / 8), c = 8 * (i % (D / 8));
-                bool in = k0 + r <= plast;
-                size_t row = in ? kv_row(k0 + r, p.ring) : 0;
-                const unsigned char* kr = (const unsigned char*)kv_head(kc, row, p.nkv, kvh, D);
-                const unsigned char* vr = (const unsigned char*)kv_head(vc, row, p.nkv, kvh, D);
-                fa_cpa8(cq + r * D + c, kr + c, in ? 8u : 0u);
-                fa_cpa8(cq + (FA_K + r) * D + c, vr + c, in ? 8u : 0u);
-                fa_cpa4(scq + 2 * i - tid, kr + D + 4 * (c >> 6), in ? 4u : 0u);
-                fa_cpa4(scq + 2 * i - tid + 256, vr + D + 4 * (c >> 6), in ? 4u : 0u);
+            // (q8 rows: the thread's codes, 8 a copy, and its scales' words, as `qchunk` reads
+            // them; rows past plast as zeros.)
+            bool in = k0 + qr <= plast;
+            size_t row = in ? kv_row(k0 + qr, p.ring) : 0;
+            const unsigned char* kr = (const unsigned char*)kv_head(kc, row, p.nkv, kvh, D);
+            const unsigned char* vr = (const unsigned char*)kv_head(vc, row, p.nkv, kvh, D);
+#pragma unroll
+            for (unsigned int k = 0; k < QN; k++)
+#pragma unroll
+                for (unsigned int e = 0; e < QCW; e += 8) {
+                    unsigned int c = (QIL ? 32 * k : 0) + qc + e;
+                    fa_cpa8(cq + qr * QS + c, kr + c, in ? 8u : 0u);
+                    fa_cpa8(cq + (FA_K + qr) * QS + c, vr + c, in ? 8u : 0u);
+                }
+#pragma unroll
+            for (unsigned int w = 0; w < QSC; w++) {
+                unsigned int o = D + 4 * (QIL ? w : qc >> 6);
+                fa_cpa4(scq + QSC * tid + w, kr + o, in ? 4u : 0u);
+                fa_cpa4(scq + QSC * (256 + tid) + w, vr + o, in ? 4u : 0u);
             }
             asm volatile("cp.async.commit_group;");
             return;
@@ -3540,6 +3555,36 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
         asm volatile("cp.async.commit_group;");
     };
     unsigned int qdst = 0;
+    // (q8 rows: the thread's chunk k of its keys and values widened into buffer pair `qdst`, in
+    // f16 pairs (`q8_h2`): code times scale rounded to f16, as f32 rows are.)
+    auto qchunk = [&](unsigned int k) {
+        unsigned int c = (QIL ? 32 * k : 0) + qc, sh = (c & 32u) >> 1, w = QIL ? c >> 6 : 0;
+        unsigned int dk = (scq[QSC * tid + w] >> sh) & 0xffffu, dv = (scq[QSC * (256 + tid) + w] >> sh) & 0xffffu;
+        dk |= dk << 16;
+        dv |= dv << 16;
+        unsigned short* kd = qb(qdst) + qr * LD + c;
+        unsigned short* vd = kd + FA_K * LD;
+        const unsigned char* ks = cq + qr * QS + c;
+        const unsigned char* vs = ks + FA_K * QS;
+        if constexpr (QCW == 8) {
+            uint2 ku = *(const uint2*)ks, vu = *(const uint2*)vs;
+            *(uint4*)kd = make_uint4(q8_h2(ku.x, 0x4140u, dk), q8_h2(ku.x, 0x4342u, dk), q8_h2(ku.y, 0x4140u, dk), q8_h2(ku.y, 0x4342u, dk));
+            *(uint4*)vd = make_uint4(q8_h2(vu.x, 0x4140u, dv), q8_h2(vu.x, 0x4342u, dv), q8_h2(vu.y, 0x4140u, dv), q8_h2(vu.y, 0x4342u, dv));
+        } else {
+#pragma unroll
+            for (unsigned int e = 0; e < QCW; e += 16) {
+                uint4 ku = *(const uint4*)(ks + e), vu = *(const uint4*)(vs + e);
+                *(uint4*)&kd[e] = make_uint4(q8_h2(ku.x, 0x4140u, dk), q8_h2(ku.x, 0x4342u, dk), q8_h2(ku.y, 0x4140u, dk),
+                                             q8_h2(ku.y, 0x4342u, dk));
+                *(uint4*)&kd[e + 8] = make_uint4(q8_h2(ku.z, 0x4140u, dk), q8_h2(ku.z, 0x4342u, dk), q8_h2(ku.w, 0x4140u, dk),
+                                                 q8_h2(ku.w, 0x4342u, dk));
+                *(uint4*)&vd[e] = make_uint4(q8_h2(vu.x, 0x4140u, dv), q8_h2(vu.x, 0x4342u, dv), q8_h2(vu.y, 0x4140u, dv),
+                                             q8_h2(vu.y, 0x4342u, dv));
+                *(uint4*)&vd[e + 8] = make_uint4(q8_h2(vu.z, 0x4140u, dv), q8_h2(vu.z, 0x4342u, dv), q8_h2(vu.w, 0x4140u, dv),
+                                                 q8_h2(vu.w, 0x4342u, dv));
+            }
+        }
+    };
     auto convert = [&]() {
         if constexpr (H) {
             // (The other buffer pair, now in, is the one the MMAs read.)
@@ -3548,22 +3593,8 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
             return;
         }
         if constexpr (Q) {
-            // (The thread's staged values widened into buffer pair `qdst`: 8 a pass, code times
-            // scale rounded to f16 as f32 rows are.)
-            unsigned short* kd = qb(qdst);
-            unsigned short* vd = kd + FA_K * LD;
-            for (unsigned int i = tid; i < FA_K * D / 8; i += 256) {
-                unsigned int r = i / (D / 8), c = 8 * (i % (D / 8));
-                uint2 ku = *(const uint2*)(cq + r * D + c), vu = *(const uint2*)(cq + (FA_K + r) * D + c);
-                unsigned int sh = (c & 32u) >> 1;
-                unsigned int dk = (scq[2 * i - tid] >> sh) & 0xffffu, dv = (scq[2 * i - tid + 256] >> sh) & 0xffffu;
-                dk |= dk << 16;
-                dv |= dv << 16;
-                *(uint4*)&kd[r * LD + c] = make_uint4(q8_h2(ku.x, 0x4140u, dk), q8_h2(ku.x, 0x4342u, dk), q8_h2(ku.y, 0x4140u, dk),
-                                                      q8_h2(ku.y, 0x4342u, dk));
-                *(uint4*)&vd[r * LD + c] = make_uint4(q8_h2(vu.x, 0x4140u, dv), q8_h2(vu.x, 0x4342u, dv), q8_h2(vu.y, 0x4140u, dv),
-                                                      q8_h2(vu.y, 0x4342u, dv));
-            }
+#pragma unroll
+            for (unsigned int k = 0; k < QN; k++) qchunk(k);
             return;
         }
         for (unsigned int i = tid; i < FA_K * D / 4; i += 256) {
@@ -3587,12 +3618,21 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
     for (unsigned int k0 = klo; k0 <= plast; k0 += FA_K) {
         if constexpr (Q) {
             // Tile i is in pair i & 1 once every thread is past this barrier, which also sees
-            // every warp done with tile i - 1's MMAs (the other pair). After its own MMAs of tile
-            // i, a thread widens its part of tile i + 1 into the other pair and copies its part of
-            // tile i + 2: a barrier a tile, as half rows, and warps widening beside others' MMAs.
+            // every warp done with tile i - 1's MMAs (the other pair). Beside its own MMAs of tile
+            // i (between its P V MMAs at heads of 128, after them at 64), a thread widens its part
+            // of tile i + 1 into the other pair, then copies its part of tile i + 2: a barrier a
+            // tile, as half rows, and widening beside the MMAs.
             __syncthreads();
             Ks = qb(((k0 - klo) / FA_K) & 1);
             Vs = Ks + FA_K * LD;
+        }
+        // (q8 rows: whether the thread widens its part of the next tile, and whether it has, at
+        // heads of 128 between its P V MMAs.)
+        // (Heads of 128 wait for the copies of tile i + 1 here, heads of 64 after their MMAs.)
+        bool qnext = Q && k0 + FA_K <= plast, qdone = false;
+        if (QIL && qnext) {
+            asm volatile("cp.async.wait_group 0;");
+            qdst = (((k0 - klo) / FA_K) + 1) & 1;
         }
         if (k0 <= wlast && k0 + FA_K > wlo) {
             float s[FA_K / 8][4];
@@ -3657,7 +3697,7 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
                 o[i][3] *= a1;
             }
 #pragma unroll
-            for (int kk = 0; kk < FA_K / 16; kk++)
+            for (int kk = 0; kk < FA_K / 16; kk++) {
 #pragma unroll
                 for (int dp = 0; dp < D / 16; dp++) {
                     unsigned int r = 16 * kk + (lane & 7) + 8 * ((lane >> 3) & 1), c = 16 * dp + 8 * (lane >> 4);
@@ -3666,11 +3706,18 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
                     fa_mma(o[2 * dp], pa[kk], b4);
                     fa_mma(o[2 * dp + 1], pa[kk], b4 + 2);
                 }
+                if (QIL && qnext && kk < (int)QN) qchunk(kk);
+            }
+            qdone = QIL && qnext;
         }
-        if (Q && k0 + FA_K <= plast) {
-            asm volatile("cp.async.wait_group 0;");
-            qdst = (((k0 - klo) / FA_K) + 1) & 1;
-            convert();
+        if (Q && qnext) {
+            if (!qdone) {
+                if (!QIL) {
+                    asm volatile("cp.async.wait_group 0;");
+                    qdst = (((k0 - klo) / FA_K) + 1) & 1;
+                }
+                convert();
+            }
             if (k0 + 2 * FA_K <= plast) fetch(k0 + 2 * FA_K);
         }
         if (!Q && k0 + FA_K <= plast) {
