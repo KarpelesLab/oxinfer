@@ -5449,6 +5449,13 @@ impl Engine {
                 bail!("this checkpoint has no vision tower (for a GGUF model: no deepseek41v mmproj file beside it; set the mmproj option)")
             }
             Family::DeepSeek4 => bail!("this checkpoint has no vision tower (text only)"),
+            Family::Glm5 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
+            Family::Glm5 if crate::glm_loop_vision::GlmVisionConfig::load(&self.info.path)?.is_some() => {
+                if matches!(&self.lm, Lm::Glm5 { model, .. } if model.split_client().is_some()) {
+                    bail!("GLM-5.4: images are not supported with a split model");
+                }
+            }
+            Family::Glm5 => bail!("this checkpoint has no vision tower (text only; GLM-5.4 has one)"),
             _ => bail!("this model is text only (its family has no image, audio or video input here)"),
         }
         Ok(())
@@ -6552,6 +6559,11 @@ impl PendingTurn {
             }
             // No prompt-lookup rounds: the recurrent layers cannot roll a rejected draft back.
             Lm::Glm5 { model, sess } => {
+                // GLM-5.4's images: MRoPE positions.
+                let base = sess.pos;
+                for &(p, gh, gw) in &spans {
+                    sess.add_vision_span(base + p, gh, gw);
+                }
                 let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
                 let logits = model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1);
                 st.prefill_secs = t0.elapsed().as_secs_f64();

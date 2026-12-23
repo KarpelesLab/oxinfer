@@ -299,6 +299,9 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     if let Some(qc) = qwen_vision::QwenMmConfig::load_with(args.model, &args.mmproj)? {
         return prepare_qwen(src, files, text_hidden, qc);
     }
+    if let Some(gc) = crate::glm_loop_vision::GlmVisionConfig::load(args.model)? {
+        return prepare_glm_loop(src, files, text_hidden, gc);
+    }
     if let Some(vc) = crate::minimax_vl01::Vl01Config::load(args.model)? {
         return prepare_vl01(src, files, text_hidden, vc);
     }
@@ -779,6 +782,62 @@ fn prepare_deepseek41(
             emb,
             n,
             grids: Vec::new(),
+        });
+    }
+    Ok((text, feats))
+}
+
+/// GLM-5.4: each image through the tower, as `<|begin_of_image|>`, one `<|image|>` per merged
+/// token, `<|end_of_image|>` (what the chat template and the processor write), placed with
+/// MRoPE (`grids`).
+fn prepare_glm_loop(
+    src: &Sources,
+    files: &ModelFiles,
+    text_hidden: usize,
+    vc: crate::glm_loop_vision::GlmVisionConfig,
+) -> Result<(String, Vec<MmFeature>)> {
+    use crate::glm_loop_vision as gv;
+    let args = src.req;
+    if src.n_videos() > 0 || src.n_audios() > 0 {
+        bail!("GLM-5.4 takes images here (no video or audio)");
+    }
+    if vc.out_hidden_size != text_hidden {
+        bail!(
+            "GLM-5.4: the vision tower's width {} is not the text model's {text_hidden}",
+            vc.out_hidden_size
+        );
+    }
+    let t = Instant::now();
+    let tower = gv::GlmVisionTower::load(vc.clone(), files)?;
+    let (mut text, mut feats) = (String::new(), Vec::new());
+    for i in 0..src.n_images() {
+        let (what, img) = src.image(i)?;
+        let px = gv::preprocess_image(&img.data, img.width, img.height, &vc, args.max_soft_tokens)?;
+        let emb = tower.encode(&px);
+        let n = emb.len() / text_hidden;
+        let m = vc.spatial_merge_size;
+        let (gh, gw) = (px.grid.1 / m, px.grid.2 / m);
+        eprintln!(
+            "[image {what}: {}x{} -> {}x{} patches -> {} tokens, {:.2}s]",
+            img.width,
+            img.height,
+            px.grid.2,
+            px.grid.1,
+            n,
+            t.elapsed().as_secs_f64()
+        );
+        if let (Some(prefix), 0) = (args.dump_mm, i) {
+            dump(&format!("{}_pixels.bin", prefix.display()), &px.data)?;
+            dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+        }
+        text.push_str(vc.image_start);
+        text.push_str(&"<|image|>".repeat(n));
+        text.push_str(vc.image_end);
+        feats.push(MmFeature {
+            token_id: vc.image_token_id,
+            emb,
+            n,
+            grids: vec![(gh, gw)],
         });
     }
     Ok((text, feats))

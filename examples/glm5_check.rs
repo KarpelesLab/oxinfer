@@ -183,6 +183,52 @@ fn main() -> Result<()> {
         }
         report("mtp", &got, &mref, vocab);
     }
+    // The vision tower and an image in a prompt (`image_rgb`, `pixel_values`, `image_features`,
+    // `mm_ids`, `mm_logits`): GLM-5.4.
+    if st.info("image_features").is_some() {
+        use oxinfer::glm_loop_vision::{GlmVisionConfig, GlmVisionTower, preprocess_image};
+        let vc = GlmVisionConfig::load(&dir)?.context("no vision_config")?;
+        let tower = GlmVisionTower::load(vc.clone(), &files)?;
+        let info = st.info("image_rgb").context("image_rgb")?;
+        let (ih, iw) = (info.shape[0], info.shape[1]);
+        let px = preprocess_image(st.bytes("image_rgb")?, iw, ih, &vc, 0)?;
+        let pref = f32s(&st, "pixel_values")?;
+        let pd = pref.iter().zip(&px.data).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!(
+            "pixels: grid {:?}, {} values (reference {}), max diff {pd:.3e}",
+            px.grid,
+            px.data.len(),
+            pref.len()
+        );
+        let feats = tower.encode(&px);
+        let fref = f32s(&st, "image_features")?;
+        let fd = fref.iter().zip(&feats).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let rms = (fref.iter().map(|v| v * v).sum::<f32>() / fref.len() as f32).sqrt();
+        println!(
+            "image features: {} tokens, max diff {fd:.3e} (rms {rms:.3})",
+            feats.len() / m.cfg.hidden_size
+        );
+        let mm_ids = i64s(&st, "mm_ids")?;
+        let mref = f32s(&st, "mm_logits")?;
+        let h = m.cfg.hidden_size;
+        let at = mm_ids.iter().position(|&t| t == vc.image_token_id).context("no image token")?;
+        let m2 = vc.spatial_merge_size;
+        for chunk in [mm_ids.len(), 7] {
+            let mut s = m.new_session();
+            s.add_vision_span(at, px.grid.1 / m2, px.grid.2 / m2);
+            let mut got = Vec::new();
+            for (ci, c) in mm_ids.chunks(chunk).enumerate() {
+                let base = ci * chunk;
+                let rows: Vec<(usize, &[f32])> = (0..c.len())
+                    .filter(|&i| base + i >= at && base + i < at + feats.len() / h)
+                    .map(|i| (i, &feats[(base + i - at) * h..(base + i - at + 1) * h]))
+                    .collect();
+                let hs = m.forward_mm(&mut s, c, &rows, &[], &mut Vec::new());
+                got.extend(m.logits(&hs, c.len()));
+            }
+            report(&format!("image prompt (passes of {chunk})"), &got, &mref, vocab);
+        }
+    }
     if let Some(path) = dump {
         let bytes: Vec<u8> = ours.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(&path, bytes).with_context(|| format!("write {path}"))?;

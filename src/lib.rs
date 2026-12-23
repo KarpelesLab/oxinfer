@@ -95,6 +95,7 @@ pub mod gguf;
 pub mod glimmer;
 pub mod glimmer_vision;
 pub mod glm5;
+pub mod glm_loop_vision;
 pub mod glp;
 pub mod gpu;
 pub mod hadamard;

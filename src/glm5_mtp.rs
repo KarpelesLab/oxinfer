@@ -115,7 +115,17 @@ impl<'a> Glm5Model<'a> {
 
     /// Runs `n` rows through the MTP layer from row `ms.rows` (its position): `e` the
     /// embeddings of the next tokens, `hid` the hidden states; returns the normed outputs.
-    fn mtp_rows(&self, ms: &mut MtpState, e: &[f32], hid: &[f32], n: usize, sel: &mut Selection, later: Option<Later>) -> Vec<f32> {
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_rows(
+        &self,
+        ms: &mut MtpState,
+        spans: &[crate::qwen::VisionSpan],
+        e: &[f32],
+        hid: &[f32],
+        n: usize,
+        sel: &mut Selection,
+        later: Option<Later>,
+    ) -> Vec<f32> {
         let m = self.mtp.as_ref().expect("an MTP layer");
         let c = &self.cfg;
         let h = c.hidden_size;
@@ -132,8 +142,8 @@ impl<'a> Glm5Model<'a> {
         }
         let mut x = vec![0f32; n * h];
         linear(&m.eh, h, 2 * h, &cat, n, &mut x);
-        let positions: Vec<usize> = (start..start + n).collect();
-        let (cos, sin) = rope_tables(&positions, &self.inv_freq);
+        // (Row `i` at position `i`, MRoPE positions included.)
+        let (cos, sin) = self.rope_cs(spans, start, n);
         let mut hn = vec![0f32; n * h];
         rmsnorm_f32w_rows(&x, h, &m.layer.ln_in, eps, &mut hn);
         let mut o = vec![0f32; n * h];
@@ -177,7 +187,7 @@ impl<'a> Glm5Model<'a> {
             self.embed_row(tk, &mut e[i * h..(i + 1) * h]);
         }
         if n > 0 {
-            self.mtp_rows(&mut ms, &e, &hid, n, &mut Vec::new(), None);
+            self.mtp_rows(&mut ms, &sess.spans, &e, &hid, n, &mut Vec::new(), None);
         }
         ms.hid.extend_from_slice(hs);
         sess.mtp = Some(ms);
@@ -200,6 +210,7 @@ impl<'a> Glm5Model<'a> {
     fn mtp_draft_with(&self, sess: &mut Glm5Session, next: u32, k: usize, stop: &[u32], mut rows: Option<&mut Vec<f32>>) -> Vec<u32> {
         let h = self.cfg.hidden_size;
         let pos = sess.pos;
+        let spans = &sess.spans;
         let Some(ms) = sess.mtp.as_mut() else { return Vec::new() };
         if pos == 0 || self.mtp.is_none() || ms.rows + 1 != pos {
             return Vec::new();
@@ -212,7 +223,7 @@ impl<'a> Glm5Model<'a> {
         for j in 0..k {
             self.embed_row(tok, &mut e);
             hid = if j == 0 {
-                let y = self.mtp_rows(ms, &e, &hid, 1, &mut first, None);
+                let y = self.mtp_rows(ms, spans, &e, &hid, 1, &mut first, None);
                 if first.is_empty() {
                     first = vec![None];
                 }
@@ -222,7 +233,7 @@ impl<'a> Glm5Model<'a> {
                 let p0 = keep as u32;
                 let mut sel: Selection = vec![first[0].as_ref().map(|l| l.iter().copied().chain(p0 + 1..=p0 + j as u32).collect())];
                 let later = Later { prev: None, window: 0 };
-                self.mtp_rows(ms, &e, &hid, 1, &mut sel, Some(later))
+                self.mtp_rows(ms, spans, &e, &hid, 1, &mut sel, Some(later))
             };
             let logits = self.logits(&hid, 1);
             tok = crate::sampler::argmax(&logits);

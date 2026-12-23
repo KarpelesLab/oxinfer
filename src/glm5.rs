@@ -681,9 +681,20 @@ pub struct Glm5Session {
     pub(crate) split: Option<Box<crate::split::Sess>>,
     /// The MTP layer's cache, when the model has the layer loaded.
     mtp: Option<mtp::MtpState>,
+    /// GLM-5.4's images in the sequence ([`Glm5Session::add_vision_span`]), by start.
+    spans: Vec<crate::qwen::VisionSpan>,
 }
 
 impl Glm5Session {
+    /// Declares `gh` x `gw` image tokens (row-major, one image) at sequence position `start`
+    /// (at or after `pos`) before they are fed: they take GLM-5.4's MRoPE positions, and the
+    /// text after them continues from `max(gh, gw)` positions later (`get_rope_index`).
+    pub fn add_vision_span(&mut self, start: usize, gh: usize, gw: usize) {
+        let sp = crate::qwen::VisionSpan { start, gh, gw };
+        let i = self.spans.partition_point(|s| s.start < start);
+        self.spans.insert(i, sp);
+    }
+
     /// Whether the session takes [checkpoints](Glm5Session::checkpoint): the model has
     /// recurrent layers or indexer pools (GLM-5.3-Flash), whose state cannot be cut back
     /// otherwise.
@@ -814,6 +825,7 @@ impl Glm5Session {
         if let Some(ms) = &mut self.mtp {
             ms.cut_to(pos);
         }
+        self.spans.retain(|s| s.start < pos);
         self.pos = pos;
         true
     }
@@ -859,6 +871,8 @@ pub struct Glm5Model<'a> {
     mhc: DeepSeek4Config,
     /// Rotary inverse frequencies (`qk_rope_head_dim / 2`; empty without positions).
     inv_freq: Vec<f32>,
+    /// GLM-5.4's MRoPE: the position axis (time, height, width) of each rotary pair.
+    mrope_axis: Option<Vec<u8>>,
     /// Weight streaming: unit `l` is layer `l`, unit `num_hidden_layers` the LM head.
     stream: Option<crate::stream::StreamHook>,
 }
@@ -1330,6 +1344,7 @@ impl<'a> Glm5Model<'a> {
         };
         let dr = cfg.qk_rope_head_dim;
         let inv_freq = rope_inv_freq(dr, cfg.rope_theta, 1.0);
+        let cfg_mrope_axis = cfg.mrope_section.map(mrope_axes);
         // What this side holds: the whole checkpoint, or its share of it.
         let held = if whole {
             files.total_bytes()
@@ -1353,6 +1368,7 @@ impl<'a> Glm5Model<'a> {
             mtp: None,
             warm: None,
             inv_freq,
+            mrope_axis: cfg_mrope_axis,
             stream: None,
         };
         // Routed experts that cannot all stay in memory are read through the page cache as they
@@ -1402,6 +1418,7 @@ impl<'a> Glm5Model<'a> {
             pos: 0,
             iv: Default::default(),
             mtp: self.mtp.as_ref().map(|_| mtp::MtpState::new(c)),
+            spans: Vec::new(),
         }
     }
 
@@ -1535,6 +1552,28 @@ impl<'a> Glm5Model<'a> {
         self.forward_capture(sess, tokens, &[], &mut Vec::new())
     }
 
+    /// Rotary tables for positions `start..start + t`: plain positions, or GLM-5.4's MRoPE
+    /// positions when the sequence has images (the same as plain ones for text).
+    pub(crate) fn rope_cs(&self, spans: &[crate::qwen::VisionSpan], start: usize, t: usize) -> (Vec<f32>, Vec<f32>) {
+        let axis = match &self.mrope_axis {
+            Some(a) if !spans.is_empty() => a,
+            _ => {
+                let positions: Vec<usize> = (start..start + t).collect();
+                return rope_tables(&positions, &self.inv_freq);
+            }
+        };
+        let half = self.inv_freq.len();
+        let (mut cos, mut sin) = (vec![0f32; t * half], vec![0f32; t * half]);
+        for (i, p) in crate::qwen::mrope_positions(spans, start, t).iter().enumerate() {
+            for (j, (&f, &ax)) in self.inv_freq.iter().zip(axis).enumerate() {
+                let a = p[ax as usize] as f32 * f;
+                cos[i * half + j] = a.cos();
+                sin[i * half + j] = a.sin();
+            }
+        }
+        (cos, sin)
+    }
+
     /// The held layer (`self.layers` index) slot `slot` of the whole model runs.
     fn slot_layer(&self, slot: usize) -> Option<usize> {
         let k = slot.checked_sub(self.first_slot)?;
@@ -1546,15 +1585,37 @@ impl<'a> Glm5Model<'a> {
     /// looped layers once per cycle), the slot count standing for the last layer's output
     /// before the final norm.
     pub fn forward_capture(&self, sess: &mut Glm5Session, tokens: &[u32], layers: &[usize], feats: &mut Vec<f32>) -> Vec<f32> {
+        self.forward_mm(sess, tokens, &[], layers, feats)
+    }
+
+    /// [`Self::forward_capture`] with the embeddings of some tokens replaced (`mm`: index in
+    /// `tokens`, row): GLM-5.4's image tokens.
+    pub fn forward_mm(
+        &self,
+        sess: &mut Glm5Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+    ) -> Vec<f32> {
         if self.is_front() {
             if !layers.is_empty() {
                 panic!("split: captures are not supported for a split model");
+            }
+            if !mm.is_empty() || !sess.spans.is_empty() {
+                panic!("split: images are not supported for a split model");
             }
             return self.split_pass(sess, tokens, false, crate::split::Rows::All).rows;
         }
         let t = tokens.len();
         let start = sess.pos;
         let mut x = self.embed_rows(tokens);
+        let (h, n) = (self.cfg.hidden_size, self.cfg.hc_mult);
+        for &(i, row) in mm {
+            for k in 0..n {
+                x[(i * n + k) * h..(i * n + k + 1) * h].copy_from_slice(&row[..h]);
+            }
+        }
         let mut sel: Selection = Vec::new();
         self.run_layers(sess, &mut x, t, &mut sel, layers, feats);
         let hs = self.collapse(&x, t);
@@ -1605,8 +1666,7 @@ impl<'a> Glm5Model<'a> {
         let (h, n) = (c.hidden_size, c.hc_mult);
         let eps = c.rms_norm_eps as f32;
         let start = sess.pos;
-        let positions: Vec<usize> = (start..start + t).collect();
-        let (cos, sin) = rope_tables(&positions, &self.inv_freq);
+        let (cos, sin) = self.rope_cs(&sess.spans, start, t);
         let iv = sess.iv.active().then(|| sess.iv.clone());
         let point = |p: usize, x: &mut [f32]| {
             if let Some(iv) = &iv {
@@ -2121,6 +2181,22 @@ impl<'a> Glm5Model<'a> {
     }
 }
 
+/// GLM-5.4's MRoPE axes (`compute_mrope_axes`): rotary pair `j` takes axis `j % 3` (time,
+/// height, width), skipping axes whose section is used up.
+fn mrope_axes(sections: [usize; 3]) -> Vec<u8> {
+    let mut rem = sections;
+    let mut out = Vec::with_capacity(sections.iter().sum());
+    for j in 0..sections.iter().sum::<usize>() {
+        let mut ax = j % 3;
+        while rem[ax] == 0 {
+            ax = (ax + 1) % 3;
+        }
+        out.push(ax as u8);
+        rem[ax] -= 1;
+    }
+    out
+}
+
 /// The mean of a token's residual copies `x` (`[n * H]`) into `y` (`[H]`).
 fn mean_copies(x: &[f32], y: &mut [f32]) {
     let h = y.len();
@@ -2161,17 +2237,20 @@ impl crate::generate::TextLm for Glm5Model<'_> {
     fn cuts_prompts(&self, sess: &Glm5Session) -> bool {
         sess.checkpointable()
     }
-    fn forward_hidden_mm(&self, sess: &mut Glm5Session, tokens: &[u32], _mm: &[(usize, &[f32])]) -> Vec<f32> {
-        Glm5Model::forward_hidden(self, sess, tokens)
+    fn forward_hidden_mm(&self, sess: &mut Glm5Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        self.forward_mm(sess, tokens, mm, &[], &mut Vec::new())
+    }
+    fn add_vision_span(&self, sess: &mut Glm5Session, start: usize, gh: usize, gw: usize) {
+        sess.add_vision_span(start, gh, gw)
     }
     /// A prompt chunk nothing reads the hidden states of: the front of a split model does not
     /// wait for the worker's half of it, and reads the last token's row alone of the last one.
-    fn prefill_hidden(&self, sess: &mut Glm5Session, tokens: &[u32], _mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
-        if self.is_front() {
+    fn prefill_hidden(&self, sess: &mut Glm5Session, tokens: &[u32], mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
+        if self.is_front() && mm.is_empty() {
             let want = if last { crate::split::Rows::Last } else { crate::split::Rows::None };
             return self.split_pass(sess, tokens, false, want).rows;
         }
-        Glm5Model::forward_hidden(self, sess, tokens)
+        self.forward_mm(sess, tokens, mm, &[], &mut Vec::new())
     }
     fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         Glm5Model::logits(self, hidden, t)

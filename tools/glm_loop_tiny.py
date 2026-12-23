@@ -15,7 +15,8 @@ indexer, `shared_head.norm`) and writes `mtp_logits` [len, vocab]: the DeepSeek-
 `i` and the embedding of token `i + 1` (row `len - 1` from the first greedy token), position 0's
 embedding zeroed, as one uncached pass. transformers does not run it; this script does, from its
 modules.
---vision keeps the vision tower and writes an image reference (see `vision_ref`).
+--vision keeps the vision tower and writes an image's reference (`image_*`, `mm_*`; see below);
+--img-h / --img-w / --min-tokens / --max-tokens set the image and the processor's budget.
 --bf16 runs the reference in bfloat16 (the damp gates' RMS epsilon is then bf16's).
 
 Writes OUT_DIR/model (save_pretrained: the release's names, `loop_region_gate_1_{i}` for the
@@ -103,6 +104,11 @@ with torch.no_grad():
             p.copy_(1.0 + torch.randn_like(p) * 0.2)
         elif name.endswith("norm.bias"):
             p.copy_(torch.randn_like(p) * 0.2)
+        elif "visual" in name and p.dim() >= 2:
+            # (Unit-gain matrices: transformers' 0.02 would leave the tower's attention flat.)
+            p.copy_(torch.randn_like(p) * p[0].numel() ** -0.5)
+        elif "visual" in name and name.endswith("bias"):
+            p.copy_(torch.randn_like(p) * 0.1)
         elif "loop_damp_gates" in name:
             # Gates that differ by token: beta spans much of (0, 1).
             p.copy_(torch.randn_like(p) * (0.5 if name.endswith("weight") else 1.0))
@@ -242,6 +248,58 @@ with torch.no_grad():
         mask = torch.full((plen, plen), torch.finfo(dt).min, dtype=dt).triu(1)[None, None]
         y, _, _ = mtp_mod.layer(x, attention_mask=mask, position_embeddings=pe, position_ids=pos[None])
         res["mtp_logits"] = m.lm_head(mtp_mod.head_norm(y))[0].float().contiguous()
+if vision:
+    # An image (a deterministic pattern, `image_rgb` [h, w, 3] uint8) through the release's
+    # image processor (torchvision backend) and the tower (`pixel_values`, `image_grid_thw`,
+    # `image_features`), then in a prompt: `mm_ids` (text, `<|begin_of_image|>`, the image
+    # tokens, `<|end_of_image|>`, text) and its logits `mm_logits` (MRoPE positions from the
+    # processor's token types). The processor's settings are the release's (processor_config).
+    import numpy as np
+    from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
+
+    hgt, wid = arg("--img-h", 100), arg("--img-w", 77)
+    yy, xx = np.mgrid[0:hgt, 0:wid]
+    img = np.stack([(xx * 3 + yy) % 256, (yy * 5) % 256, ((xx * yy) // 7) % 256], -1).astype(np.uint8)
+    ip = Glm5NextImageProcessor(min_image_tokens=arg("--min-tokens", 16), max_image_tokens=arg("--max-tokens", 8000))
+    import json
+
+    # The release's processor_config.json with this budget.
+    json.dump(
+        {"image_processor": {"image_processor_type": "Glm5NextImageProcessor", "patch_size": 14, "merge_size": 2,
+                             "temporal_patch_size": 2, "min_image_tokens": ip.min_image_tokens,
+                             "max_image_tokens": ip.max_image_tokens, "image_mean": list(ip.image_mean),
+                             "image_std": list(ip.image_std)},
+         "processor_class": "Glm5NextProcessor"},
+        open(os.path.join(mdir, "processor_config.json"), "w"),
+    )
+    px = ip(images=torch.from_numpy(img).permute(2, 0, 1), return_tensors="pt")
+    with torch.no_grad():
+        feats = m.model.get_image_features(px["pixel_values"].to(dt), px["image_grid_thw"]).pooler_output
+        feats = torch.cat(list(feats)) if isinstance(feats, (list, tuple)) else feats
+    nimg = feats.shape[0]
+    pre_ids = ids[0, :20].tolist()
+    post_ids = ids[0, 20:40].tolist()
+    mm = pre_ids + [cfg.image_start_token_id] + [cfg.image_token_id] * nimg + [cfg.image_end_token_id] + post_ids
+    tt = [0] * (len(pre_ids) + 1) + [1] * nimg + [0] * (1 + len(post_ids))
+    with torch.no_grad():
+        o = m(
+            input_ids=torch.tensor([mm]),
+            pixel_values=px["pixel_values"].to(dt),
+            image_grid_thw=px["image_grid_thw"],
+            mm_token_type_ids=torch.tensor([tt]),
+            use_cache=False,
+        )
+    res.update(
+        {
+            "image_rgb": torch.from_numpy(img),
+            "pixel_values": px["pixel_values"].float().contiguous(),
+            "image_grid_thw": px["image_grid_thw"].to(torch.int64),
+            "image_features": feats.float().contiguous(),
+            "mm_ids": torch.tensor(mm, dtype=torch.int64),
+            "mm_logits": o.logits[0].float().contiguous(),
+        }
+    )
+    print("image", img.shape, "grid", px["image_grid_thw"].tolist(), "tokens", nimg)
 res.update(
     {
         "ids": ids[0].to(torch.int64),
