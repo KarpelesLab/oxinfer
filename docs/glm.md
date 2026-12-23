@@ -358,6 +358,13 @@ allowed cut whose larger side does the least, so with layers of one size it cuts
 the loop). `--from` inside the region is refused. A split model takes no images, no MTP layer
 and no draft.
 
+The CLI runs GLM checkpoints through the engine (its session path, as the other families):
+`oxinfer --model DIR --mtp` drafts with the MTP layer and `--image FILE` / `--video FILE` take
+GLM-5.4's tower (until December 24 the CLI had a text loop of its own for GLM, which refused
+both; `--prompt-cache none` still takes it, except with `--mtp` or attachments). Images went
+to Qwen's tower loader before GLM-5.4's, whose `vision_config` it refused ("vision hidden_act
+silu is not supported"), so images failed in the engine and the server too until then.
+
 A cluster's placement (`server/cluster/place.rs`) counts the same work since December 24: for
 a GLM-5.4 checkpoint whose files are on the member that ranks (`place::layer_work`), a token's
 time is per layer slot, its bytes read per token, where they are guessed from the size, times
