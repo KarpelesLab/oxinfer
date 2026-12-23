@@ -141,6 +141,20 @@ impl Model<'_> {
         crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
     }
 
+    /// The whole model's one-token and prompt plans, as its whole plans are built, for
+    /// [`crate::gpu::decode::hybrid_split`] to measure.
+    fn hybrid_whole_plans(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::WholePlans {
+        let nl = self.cfg.num_hidden_layers;
+        let step = self
+            .gpu_graph_mode(None, None, false, 0..nl, false)
+            .and_then(|g| be.decode_plan(&g));
+        let prompt = step.as_ref().and_then(|_| {
+            self.gpu_graph_mode(None, Some(&[]), true, 0..nl, false)
+                .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()))
+        });
+        (step, prompt)
+    }
+
     /// The step and prompt plans of a split whose device layers start at `from`, and, when a
     /// build found no room on the device, the most bytes an allocation lacked
     /// ([`crate::gpu::decode::take_alloc_short`]).
@@ -210,7 +224,16 @@ impl Model<'_> {
         let rows = self.hybrid_kv_rows();
         let (from, room) = match forced {
             Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
-            None => match hybrid_split(free, total, &layer, head, &rows, &self.hybrid_resident(), || self.hybrid_room(be)) {
+            None => match hybrid_split(
+                free,
+                total,
+                &layer,
+                head,
+                &rows,
+                &self.hybrid_resident(),
+                || self.hybrid_room(be),
+                || self.hybrid_whole_plans(be),
+            ) {
                 Some(s) => s,
                 None => return Split::Whole,
             },

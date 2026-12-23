@@ -2137,6 +2137,10 @@ pub(crate) fn hybrid_window_rows(window: usize, moe: bool) -> usize {
     HYBRID_KV_TOKENS.min(window.max(1) + if moe { 2048 } else { 1024 })
 }
 
+/// The step and prompt plans of a model's whole graph that [`hybrid_split`] builds to measure
+/// them (either None where it could not be built).
+pub(crate) type WholePlans = (Option<Box<dyn DecodePlan>>, Option<Box<dyn DecodePlan>>);
+
 /// A model's first split ([`HybridCell`]): None when its device bytes (`layer[l]`, a layer's
 /// weights and KV copies; `head`) fit an empty card of `total` bytes with what its plans take
 /// (no split); else the first of its device layers on a card with `free` bytes free, and that
@@ -2145,6 +2149,17 @@ pub(crate) fn hybrid_window_rows(window: usize, moe: bool) -> usize {
 /// values (`rows[l]`: the floats of layer `l`'s key row) and [`HYBRID_MARGIN`]. `resident`:
 /// the bytes of each layer's weights and of the head's that the device holds already
 /// ([`hybrid_less`]), which `free` has counted.
+///
+/// A model that fits by that measure, and fits the free memory now, has its whole plans
+/// built (`plans`: the one-token and prompt plans of all of its layers, dropped again) and
+/// measured the same way: it keeps them when they found room and fit the card by their own
+/// measure, else it is split. The whole model's plans are larger than the last layer's (a
+/// buffer of every layer's, the embedding's), and a model that fit by the last layer's
+/// measure by a few MB was given whole plans that found no room: the host ran it where a
+/// split of most of its layers fit. (A model that fits the card but not its free memory now
+/// keeps the whole decision, its plans waiting for room as before: the card's other users
+/// may give it back.)
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hybrid_split(
     free: u64,
     total: u64,
@@ -2153,6 +2168,7 @@ pub(crate) fn hybrid_split(
     rows: &[usize],
     resident: &(Vec<u64>, u64),
     probe: impl FnOnce() -> HybridRoom,
+    plans: impl FnOnce() -> WholePlans,
 ) -> Option<(usize, HybridRoom)> {
     let whole = layer.iter().sum::<u64>() + head;
     let most_kv_out: u64 = rows.iter().map(|&r| (8 * r * (PF_MAX_STEP + HYBRID_VERIFY_TOKENS)) as u64).sum();
@@ -2165,10 +2181,12 @@ pub(crate) fn hybrid_split(
     let room = probe();
     let _ = take_alloc_failed();
     let counted = room.with_layers(layer);
-    if counted.iter().sum::<u64>() + head + room.margin <= total {
-        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+    let need = counted.iter().sum::<u64>() + head + room.margin;
+    if need <= total {
+        let debug = std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some();
+        if debug {
             eprintln!(
-                "[hybrid room: {} MB besides the layers: the model's {} MB and the head's {} fit the card's {} MB ({} free): whole]",
+                "[hybrid room: {} MB besides the layers: the model's {} MB and the head's {} fit the card's {} MB ({} free)]",
                 room.margin >> 20,
                 counted.iter().sum::<u64>() >> 20,
                 head >> 20,
@@ -2176,7 +2194,37 @@ pub(crate) fn hybrid_split(
                 free >> 20
             );
         }
-        return None;
+        // (Not the free memory now: the card's other users hold it, and the whole plans wait
+        // for it as before.)
+        let held = resident.0.iter().sum::<u64>() + resident.1;
+        if need > free + held {
+            return None;
+        }
+        let t0 = crate::clock::Instant::now();
+        match hybrid_whole_room(rows, plans) {
+            None => return None,
+            Some(Some(w)) => {
+                let need = w.with_layers(layer).iter().sum::<u64>() + head + w.margin;
+                if debug {
+                    eprintln!(
+                        "[hybrid room: the whole model's plans take {} MB besides the layers (built in {:.2}s): {} MB of the card's {}: {}]",
+                        w.margin >> 20,
+                        t0.elapsed().as_secs_f64(),
+                        need >> 20,
+                        total >> 20,
+                        if need <= total { "whole" } else { "split" }
+                    );
+                }
+                if need <= total {
+                    return None;
+                }
+            }
+            Some(None) => {
+                if debug {
+                    eprintln!("[hybrid room: the whole model's plans found no room: split]");
+                }
+            }
+        }
     }
     // (Weights the device holds already need no room: the free memory has them counted.)
     let from = hybrid_from(
@@ -2194,6 +2242,25 @@ pub(crate) fn hybrid_split(
         );
     }
     Some((from, room))
+}
+
+/// The room the whole model's plans take ([`HybridRoom::measure`] on the plans `whole` builds,
+/// dropped then): None when it builds no one-token plan for other reasons than room (no
+/// plans whatever the card: nothing to measure), `Some(None)` when an allocation found no
+/// room, else that room.
+fn hybrid_whole_room(rows: &[usize], whole: impl FnOnce() -> WholePlans) -> Option<Option<HybridRoom>> {
+    release_uploads();
+    let _ = take_alloc_short();
+    let (step, prompt) = whole();
+    let short = take_alloc_short();
+    let room = step.as_ref().map(|s| HybridRoom::measure(Some(&**s), prompt.as_deref(), rows));
+    drop((step, prompt));
+    release_uploads();
+    match (room, short) {
+        (_, Some(_)) => Some(None),
+        (None, None) => None,
+        (Some(r), None) => Some(Some(r)),
+    }
 }
 
 /// The most tokens of a prompt plan's step on any backend (CUDA's `PF_TOKENS_MOE`), for
@@ -2809,19 +2876,79 @@ mod hybrid_tests {
         let layer = [gb; 4];
         // Room to spare for any plan: whole plans, no probe.
         let none_held = (vec![0; 4], 0);
-        assert!(hybrid_split(16 * gb, 16 * gb, &layer, gb, &rows, &none_held, || unreachable!()).is_none());
+        assert!(
+            hybrid_split(
+                16 * gb,
+                16 * gb,
+                &layer,
+                gb,
+                &rows,
+                &none_held,
+                || unreachable!(),
+                || unreachable!()
+            )
+            .is_none()
+        );
         // Without: the probe's room decides (4.5 GB free: the last three layers but the room
         // and the head, with their keys and values).
         let probe = || HybridRoom::measure(Some(&step), Some(&prompt), &rows);
-        let (from, r) = hybrid_split(4 * gb + gb / 2, 5 * gb, &layer, gb / 4, &rows, &none_held, probe).unwrap();
+        let (from, r) = hybrid_split(4 * gb + gb / 2, 5 * gb, &layer, gb / 4, &rows, &none_held, probe, || unreachable!()).unwrap();
         let free = 4 * gb + gb / 2 - r.margin - gb / 4;
         assert_eq!(from, hybrid_from(&r.with_layers(&layer), 4, free));
         assert_eq!(from, 1);
         // The weights of the last layer and the head on the device already (an earlier probe,
         // a split before): 1.25 GB less free, the same split.
         let held = (vec![0, 0, 0, gb], gb / 4);
-        let (from, _) = hybrid_split(3 * gb + gb / 4, 5 * gb, &layer, gb / 4, &rows, &held, probe).unwrap();
+        let (from, _) = hybrid_split(3 * gb + gb / 4, 5 * gb, &layer, gb / 4, &rows, &held, probe, || unreachable!()).unwrap();
         assert_eq!(from, 1);
+    }
+
+    /// A model that fits the card by the last layer's plans, and its free memory now, has its
+    /// whole plans built and measured: whole when they fit by their own measure, else split,
+    /// and split when they found no room; one that fits the card but not its free memory now
+    /// is given its whole plans unbuilt (they wait for the room).
+    #[test]
+    fn a_model_near_the_card_is_measured_whole() {
+        const MB: u64 = 1 << 20;
+        let rows = [0usize, 64, 0, 64];
+        let plan = |arena: u64, tokens: usize| Sized {
+            arena: arena as usize,
+            kv: 0,
+            tokens,
+        };
+        // The last layer's plans: 512 MB besides the layers with the reserve, 16 MB of them
+        // the prompt plan's (keys and values of the prompt's 504 tokens and 8 more: 256 KB a
+        // layer with a cache).
+        let probe = || HybridRoom::measure(Some(&plan(0, 1)), Some(&plan(16 * MB, 504)), &rows);
+        let r = probe();
+        assert_eq!(r.margin, HYBRID_RESERVE + 16 * MB);
+        let layer = [4 * MB; 4];
+        let need = r.with_layers(&layer).iter().sum::<u64>() + r.margin;
+        let none_held = (vec![0; 4], 0);
+        // A card of what the last layer's plans measure, or 2 MB more: the whole model's, 3 MB
+        // larger, do not fit: split (every layer by the last layer's measure: the build keeps
+        // one on the host).
+        let larger = || -> WholePlans { (Some(Box::new(plan(0, 1))), Some(Box::new(plan(19 * MB, 504)))) };
+        for card in [need, need + 2 * MB] {
+            let (from, _) = hybrid_split(card, card, &layer, 0, &rows, &none_held, probe, larger).unwrap();
+            assert_eq!(from, 0);
+        }
+        // 3 MB more: whole.
+        assert!(hybrid_split(need + 3 * MB, need + 3 * MB, &layer, 0, &rows, &none_held, probe, larger).is_none());
+        // Whole plans that found no room: split.
+        let short = || -> WholePlans {
+            alloc_failed_short(0, MB);
+            (Some(Box::new(plan(0, 1))), None)
+        };
+        assert!(hybrid_split(need + 64 * MB, need + 64 * MB, &layer, 0, &rows, &none_held, probe, short).is_some());
+        // No whole plans whatever the card: whole (nothing to split for).
+        let never = || -> WholePlans { (None, None) };
+        assert!(hybrid_split(need, need, &layer, 0, &rows, &none_held, probe, never).is_none());
+        // The card's other users hold its room now: whole, its plans unbuilt.
+        assert!(hybrid_split(need - MB, need + 64 * MB, &layer, 0, &rows, &none_held, probe, || unreachable!()).is_none());
+        // (Its weights on the device already count as room.)
+        let held = (vec![0, 0, 0, 4 * MB], 0);
+        assert!(hybrid_split(need - 4 * MB, need + 3 * MB, &layer, 0, &rows, &held, probe, larger).is_none());
     }
 }
 
