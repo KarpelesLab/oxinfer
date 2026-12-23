@@ -569,6 +569,47 @@ mod tests {
         assert_eq!(s(10, 2000), (28, 2016));
     }
 
+    /// A `glm_loop` checkpoint's attachments go to this tower, not to Qwen's, whose loader
+    /// refuses the SiLU of GLM-5.4's `vision_config` (the releases' config.json: the engine's
+    /// images failed on it).
+    #[test]
+    fn glm_loop_attachments_take_this_tower() {
+        let dir = crate::testdir::path("glm-loop-vision-dispatch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = serde_json::json!({
+            "model_type": "glm_loop", "image_token_id": 7,
+            "vision_config": {"model_type": "glm_loop_vision", "hidden_act": "silu", "depth": 1, "hidden_size": 32,
+                "num_heads": 2, "intermediate_size": 64, "out_hidden_size": 64, "patch_size": 14,
+                "spatial_merge_size": 2, "temporal_patch_size": 2, "in_channels": 3},
+        });
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        // (A checkpoint without the tower's tensors: the GLM path says so.)
+        let head = br#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut file = (head.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(head);
+        file.extend_from_slice(&[0; 4]);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let images = [std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jpeg_420.jpg")];
+        let req = crate::mm::MmRequest {
+            model: &dir,
+            images: &images,
+            audios: &[],
+            videos: &[],
+            video: Default::default(),
+            max_soft_tokens: 0,
+            dump_mm: None,
+            mmproj: crate::pixtral::Mmproj::Auto,
+            pan_and_scan: false,
+        };
+        let Err(e) = crate::mm::prepare(&req, &files, 64) else {
+            panic!("a tower without its tensors loaded")
+        };
+        let err = format!("{e:#}");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.contains("model.visual.patch_embed"), "{err}");
+    }
+
     /// The frames `Glm5NextVideoProcessor.sample_frames` picks (2 a second).
     #[test]
     fn sampled_frames() {

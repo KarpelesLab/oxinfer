@@ -296,11 +296,12 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     if crate::lfm3_omni::is_omni(args.model) {
         return prepare_lfm3_omni(src, files, text_hidden);
     }
-    if let Some(qc) = qwen_vision::QwenMmConfig::load_with(args.model, &args.mmproj)? {
-        return prepare_qwen(src, files, text_hidden, qc);
-    }
+    // (Before Qwen's: GLM-5.4's `vision_config` has Qwen's fields, with a SiLU its loader refuses.)
     if let Some(gc) = crate::glm_loop_vision::GlmVisionConfig::load(args.model)? {
         return prepare_glm_loop(src, files, text_hidden, gc);
+    }
+    if let Some(qc) = qwen_vision::QwenMmConfig::load_with(args.model, &args.mmproj)? {
+        return prepare_qwen(src, files, text_hidden, qc);
     }
     if let Some(vc) = crate::minimax_vl01::Vl01Config::load(args.model)? {
         return prepare_vl01(src, files, text_hidden, vc);
