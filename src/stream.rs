@@ -2144,6 +2144,24 @@ mod sys {
     }
 }
 
+/// Whether the device's prefill plans take a streamed model's prompt, entering its streamed
+/// units layer by layer (each read once for a chunk's tokens) and a routed layer's experts as
+/// the union of the chunk's routing: CUDA where the device reads the host's pages in place
+/// (`cuda::stream_units`, a DGX Spark's GB10). Elsewhere a streamed model's prompt is the
+/// host's pass (with the device's products where there is one), and so it is with
+/// `OXINFER_STREAM_DEVICE_PROMPT=0`.
+pub(crate) fn device_prompts() -> bool {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::cuda::stream_units() && *ON.get_or_init(|| std::env::var("OXINFER_STREAM_DEVICE_PROMPT").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+    {
+        false
+    }
+}
+
 /// Streams a Qwen model and optionally its MTP layer, whose weights borrow `files` (all
 /// memory-mapped; the main checkpoint and any MTP sidecar). Units run in the order of a
 /// speculative round: the MTP layer (and trimmed draft head), the layers, the LM head.

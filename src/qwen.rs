@@ -3404,7 +3404,13 @@ impl<'a> QwenModel<'a> {
         captured: &mut Vec<f32>,
     ) -> Option<Vec<f32>> {
         let t = tokens.len();
-        if sess.iv.active() || !sess.capture.is_empty() || self.stream.is_some() || sess.positions.is_some() {
+        // (A streamed model: where the device reads the host's pages in place, the plan enters
+        // its streamed units, `crate::stream::device_prompts`.)
+        if sess.iv.active()
+            || !sess.capture.is_empty()
+            || (self.stream.is_some() && !crate::stream::device_prompts())
+            || sess.positions.is_some()
+        {
             return None;
         }
         // A model too large for the card: the host's layers over the whole prompt, then the
@@ -3427,6 +3433,11 @@ impl<'a> QwenModel<'a> {
                 None => self.host_front(sess, tokens, mm, from),
             }
         } else {
+            if let Some(s) = &self.stream {
+                // All rows at once, rather than a page fault per lookup (as the host's pass).
+                let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+                s.need_ranges(&rows);
+            }
             let mut x = crate::kernels::zeros(t * h);
             for_chunks(&mut x, h, t > 1, |ti, row| self.embed.row(tokens[ti] as usize, row));
             for &(i, emb) in mm {

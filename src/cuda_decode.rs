@@ -1623,6 +1623,28 @@ struct UnitRun<'p> {
     ok: bool,
 }
 
+/// The union of the routing of `t` tokens (rows of `ts` ids, the first `k` of each) over `n`
+/// parts, the most chosen first (a prompt chunk's scan keeps those); None for an id outside
+/// them.
+fn routed_parts(rows: &[u32], t: usize, ts: usize, k: usize, n: usize) -> Option<Vec<usize>> {
+    let mut count = vec![0u32; n];
+    for j in 0..t {
+        for &e in &rows[j * ts..j * ts + k] {
+            *count.get_mut(e as usize)? += 1;
+        }
+    }
+    let mut ids: Vec<usize> = (0..n).filter(|&e| count[e] > 0).collect();
+    ids.sort_by_key(|&e| std::cmp::Reverse(count[e]));
+    Some(ids)
+}
+
+/// Whether the parts `ids` of a unit of `n` are a prompt chunk's scan of the layer (half of
+/// its experts or more, as the streamer's `scan_pass`): the next routed layer's chunk will
+/// want most of its experts too, which the reader then fetches while the device runs this one.
+fn routed_scan(ids: usize, n: usize) -> bool {
+    ids >= 16 && 2 * ids >= n
+}
+
 impl<'p> UnitRun<'p> {
     /// Streamed units in flight at most (as Metal's).
     const DEPTH: usize = 2;
@@ -1644,6 +1666,11 @@ impl<'p> UnitRun<'p> {
         })
     }
 
+    /// The next unit after `k` with routed parts read in place.
+    fn next_parts(&self, k: usize) -> Option<usize> {
+        self.units[k + 1..].iter().find(|u| !u.parts.is_empty()).map(|u| u.unit)
+    }
+
     /// Before op `i` of a step of `t` tokens launches: enters the units that start there
     /// (leaving the one before), and for routed experts read in place the parts the tokens
     /// chose ([`PlanUnit::parts`]).
@@ -1658,7 +1685,8 @@ impl<'p> UnitRun<'p> {
             && let Some(k) = self.cur
             && self.units[k].parts.contains(&i)
         {
-            self.ok = self.parts(self.units[k].unit, &self.ops[i], t);
+            let next = self.next_parts(k);
+            self.ok = self.parts(self.units[k].unit, next, &self.ops[i], t);
         }
         self.ok
     }
@@ -1667,31 +1695,37 @@ impl<'p> UnitRun<'p> {
     /// each token's row of `sel`), read back once the device wrote it, and its experts entered
     /// as parts of unit `unit`: the host learns the choice as its own steps do, after the
     /// router (one wait for the device per routed layer).
-    fn parts(&self, unit: usize, op: &COp, t: usize) -> bool {
+    fn parts(&self, unit: usize, next: Option<usize>, op: &COp, t: usize) -> bool {
         let (COp::Experts { sel, k, .. } | COp::GExperts { sel, k, .. }) = *op else {
             return false;
         };
         let k = k as usize;
-        let mut ids: Vec<usize> = Vec::with_capacity(t * k);
-        let mut row = vec![0u32; k];
-        for j in 0..t {
-            // SAFETY: `k` ids of the plan's arena; the copy waits for the kernels before it on
-            // the default stream (the router's).
-            if unsafe { self.be.cu.cuMemcpyDtoH_v2(row.as_mut_ptr() as *mut c_void, sel.at(j), k * 4) } != 0 {
-                return false;
-            }
-            for &e in &row {
-                if !ids.contains(&(e as usize)) {
-                    ids.push(e as usize);
-                }
-            }
-        }
-        let n = self.gate.part_count(unit);
-        if ids.iter().any(|&e| e >= n) {
-            debug(&format!("streamed experts: an expert id outside the {n} of unit {unit}"));
+        // The tokens' rows in one copy (a prompt's chunk: 2048 rows), each row's first `k`.
+        let ts = (sel.ts as usize / 4).max(k);
+        let mut rows = vec![0u32; (t - 1) * ts + k];
+        // SAFETY: `t` rows of `ts` floats of the plan's arena, the last one's first `k`; the
+        // copy waits for the kernels before it on the default stream (the router's).
+        if unsafe {
+            self.be
+                .cu
+                .cuMemcpyDtoH_v2(rows.as_mut_ptr() as *mut c_void, sel.at(0), rows.len() * 4)
+        } != 0
+        {
             return false;
         }
+        let n = self.gate.part_count(unit);
+        // The union of the tokens' choices, the most chosen first (a chunk's scan keeps those).
+        let Some(ids) = routed_parts(&rows, t, ts, k, n) else {
+            debug(&format!("streamed experts: an expert id outside the {n} of unit {unit}"));
+            return false;
+        };
         self.gate.need_parts(unit, &ids);
+        if let Some(nx) = next
+            && t > 1
+            && routed_scan(ids.len(), n)
+        {
+            self.gate.prefetch_parts(nx, &(0..self.gate.part_count(nx)).collect::<Vec<_>>());
+        }
         true
     }
 
@@ -3170,9 +3204,11 @@ impl CudaBackend {
         // `streamed_weight`): on a unified-memory device whose GPU walks the host's page tables
         // ([`super::stream_units`]) the plan reads their matrices in place from the mapped
         // pages, each unit entered before its kernels launch and left once they ran
-        // ([`UnitRun`]), one-token and multi-token decode plans alike. Elsewhere, and for prompt
-        // plans and fast multi-token plans, such graphs are declined: their steps are the
-        // host's (docs/performance.md, "Streamed weights and CUDA decode plans").
+        // ([`UnitRun`]), one-token and multi-token decode plans and prefill plans alike (a
+        // prompt's chunk reads each streamed unit once for all its tokens, and a routed layer's
+        // experts once for the union of their routing). Elsewhere, and for fast multi-token
+        // plans, such graphs are declined: their steps are the host's (docs/performance.md,
+        // "Streamed weights and CUDA decode plans").
         let streamed = |d: &crate::gpu::DeviceWeight| crate::gpu::decode::is_streamed(d);
         // Routed experts that are on-demand parts of their unit (`UnitGate::part_count`, one a
         // expert): read in place too, each step entering the parts its tokens route to (the
@@ -3191,8 +3227,8 @@ impl CudaBackend {
         if streams {
             let why = if !super::stream_units() {
                 Some("streamed weights: no streamed units on a card with memory of its own")
-            } else if pf || fast_mt {
-                Some("streamed weights: not in prompt or fast multi-token plans")
+            } else if fast_mt {
+                Some("streamed weights: not in fast multi-token plans")
             } else if g.gate.is_none() {
                 Some("streamed weights without a streamer")
             } else {
@@ -4489,9 +4525,17 @@ impl CudaBackend {
                             if let Some(u) = &ex.up {
                                 groups.push(u);
                             }
-                            let all = match card.borrow().as_ref() {
-                                Some(c) => c.weights(self, &groups)?,
-                                None => {
+                            let carded = match card.borrow().as_ref() {
+                                Some(c) => Some(c.weights(self, &groups)?),
+                                None => None,
+                            };
+                            let all = match (carded, parts_of(i)) {
+                                (Some(all), _) => all,
+                                (None, Some(u)) => {
+                                    part_ops.push(ops.len());
+                                    self.part_weights(g.gate.as_deref()?, u, &groups)?
+                                }
+                                (None, None) => {
                                     let (all, r) = self.upload_all(&groups)?;
                                     cached.push(r);
                                     all
@@ -4583,9 +4627,17 @@ impl CudaBackend {
                             if let Some(u) = &ex.up {
                                 groups.push(u);
                             }
-                            let all = match card.borrow().as_ref() {
-                                Some(c) => c.weights(self, &groups)?,
-                                None => {
+                            let carded = match card.borrow().as_ref() {
+                                Some(c) => Some(c.weights(self, &groups)?),
+                                None => None,
+                            };
+                            let all = match (carded, parts_of(i)) {
+                                (Some(all), _) => all,
+                                (None, Some(u)) => {
+                                    part_ops.push(ops.len());
+                                    self.part_weights(g.gate.as_deref()?, u, &groups)?
+                                }
+                                (None, None) => {
                                     let (all, r) = self.upload_all(&groups)?;
                                     cached.push(r);
                                     all

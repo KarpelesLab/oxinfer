@@ -614,6 +614,9 @@ pub trait UnitGate: Send + Sync {
     }
     /// Inside `begin(u)`: reads parts `ids` of unit `u` and waits for them.
     fn need_parts(&self, _u: usize, _ids: &[usize]) {}
+    /// A hint: parts `ids` of unit `u` will likely be needed soon (the reader may fetch them
+    /// ahead; which parts a pass uses is its routing's alone).
+    fn prefetch_parts(&self, _u: usize, _ids: &[usize]) {}
     /// Whether part `p` of unit `u` is still wanted in memory (in use or cached): a backend
     /// keeping it mapped between steps lets go of it otherwise, so that its pages can be dropped.
     fn part_cached(&self, _u: usize, _p: usize) -> bool {
@@ -657,6 +660,9 @@ impl UnitGate for crate::stream::StreamHook {
     }
     fn need_parts(&self, u: usize, ids: &[usize]) {
         crate::stream::StreamHook::need_parts(self, u, ids)
+    }
+    fn prefetch_parts(&self, u: usize, ids: &[usize]) {
+        crate::stream::StreamHook::prefetch_parts(self, u, ids)
     }
     fn part_cached(&self, u: usize, p: usize) -> bool {
         crate::stream::StreamHook::part_cached(self, u, p)

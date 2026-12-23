@@ -10,6 +10,10 @@
 //!   logits of the same model held in memory, bit for bit (the same kernels over the same
 //!   bytes), with no resident layer and with half of them resident; so do its batched rows
 //!   (several sessions as the rows of one step of the exact multi-token plan);
+//! - prompts of such a streamed model are the device's prefill plans, entering the streamed
+//!   units layer by layer for a chunk's tokens and a routed layer's experts as the union of
+//!   the chunk's routing: a prompt of several chunks gives the logits (and the cache the
+//!   steps after it read) of the same model held in memory, bit for bit;
 //! - on a card with memory of its own the plan is declined (each streamed layer would cross
 //!   the bus every token): the model decodes on the host, as before.
 //!
@@ -42,6 +46,27 @@ fn steps(m: &QwenModel, s: &mut QwenSession, prompt: &[u32], steps: usize) -> Ve
         out.push(m.forward(s, &[t]));
     }
     out
+}
+
+/// Prompt chunks of the prefill plans in this process (`OXINFER_CUDA_PREFILL_TOKENS`, set by
+/// [`gpu`]): [`PROMPT`] tokens are three chunks.
+const CHUNK: usize = 32;
+const PROMPT: usize = 80;
+
+/// A prompt of [`PROMPT`] tokens in one pass (the prefill plan's, in chunks), then `steps`
+/// greedy steps: the prompt's last logits and every step's, and the device passes the prompt
+/// took (None without a CUDA device).
+fn prompted(m: &QwenModel, steps: usize) -> (Vec<Vec<f32>>, Option<u64>) {
+    let prompt: Vec<u32> = (0..PROMPT as u32).map(|j| (j * 53 + 17) % 256).collect();
+    let mut s = m.new_session();
+    let p0 = oxinfer::gpu::device_passes();
+    let mut out = vec![m.forward(&mut s, &prompt)];
+    let passes = oxinfer::gpu::device_passes().zip(p0).map(|(a, b)| a - b);
+    for _ in 0..steps {
+        let t = argmax(out.last().unwrap());
+        out.push(m.forward(&mut s, &[t]));
+    }
+    (out, passes)
 }
 
 /// The prompts of [`rows`], one a session.
@@ -107,6 +132,13 @@ fn family(name: &str, dir: &Path) {
     let want = steps(&r, &mut rs, &prompt, 8);
     drop(rs);
     let want_rows = rows_alone(&r, 6);
+    let (want_prompt, passes) = prompted(&r, 4);
+    // (The held model's prompt is the prefill plan's: a pass a chunk.)
+    assert_eq!(
+        passes,
+        Some(PROMPT.div_ceil(CHUNK) as u64),
+        "{name}: the held prompt was not the device's"
+    );
     drop(r);
 
     let size: u64 = if dir.is_dir() {
@@ -141,12 +173,33 @@ fn family(name: &str, dir: &Path) {
         let batched = QwenModel::gpu_row_steps() - before;
         // (The device's steps entered the experts they routed to: the streamer read them.)
         let parts = s.stats().parts - parts0;
+        let (st0, parts1) = (s.stats(), s.stats().parts);
+        let (got_prompt, passes) = prompted(&m, 4);
+        let prompt_parts = s.stats().parts - parts1;
+        let units_entered = s.stats().units - st0.units;
         if plan {
             assert_eq!(parts > 0, name.contains("moe"), "{what}: {parts} experts entered");
             for (i, (a, b)) in got.iter().zip(&want).enumerate() {
                 assert!(bits(a) == bits(b), "{what}: step {i}: not the held model's bits");
             }
             assert_eq!(batched, 6, "{what}: the rows were not the device plan's");
+            // The prompt: a prefill pass a chunk, each entering the streamed units (and the
+            // experts the chunk routed to), with the held model's bits, and so are the steps
+            // after it (which read the cache it left).
+            assert_eq!(
+                passes,
+                Some(PROMPT.div_ceil(CHUNK) as u64),
+                "{what}: the prompt was not the device's"
+            );
+            assert_eq!(
+                prompt_parts > 0,
+                name.contains("moe"),
+                "{what}: {prompt_parts} experts entered by the prompt"
+            );
+            assert!(units_entered > 0, "{what}: the prompt entered no streamed unit");
+            for (i, (a, b)) in got_prompt.iter().zip(&want_prompt).enumerate() {
+                assert!(bits(a) == bits(b), "{what}: prompt row {i}: not the held model's bits");
+            }
             for (i, (a, b)) in got_rows.iter().zip(&want_rows).enumerate() {
                 for (r, (x, y)) in a.iter().zip(b).enumerate() {
                     assert!(
@@ -159,13 +212,20 @@ fn family(name: &str, dir: &Path) {
             // (The host's steps: within rounding of the device's.)
             assert!(got.iter().all(|l| l.iter().all(|x| x.is_finite())), "{what}");
             assert!(got_rows.iter().flatten().all(|l| l.iter().all(|x| x.is_finite())), "{what}");
+            assert!(got_prompt.iter().all(|l| l.iter().all(|x| x.is_finite())), "{what}");
+            assert_eq!(passes, Some(0), "{what}: a streamed prompt on a card with memory of its own");
         }
         m.set_stream(None);
         drop((m, s));
     }
 }
 
+/// The tests one at a time (they count the process's device passes).
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn gpu() -> bool {
+    // SAFETY: before any of the process's prefill plans is built, the same value in every test.
+    unsafe { std::env::set_var("OXINFER_CUDA_PREFILL_TOKENS", CHUNK.to_string()) };
     let plat = oxinfer::platform::detect();
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
@@ -179,6 +239,7 @@ fn gpu() -> bool {
 
 #[test]
 fn streamed_layers_decode_in_place_where_the_device_reads_host_pages() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if !gpu() {
         return;
     }
@@ -199,6 +260,7 @@ fn streamed_layers_decode_in_place_where_the_device_reads_host_pages() {
 /// experts are on-demand parts of its unit, entered by the experts a step's tokens chose.
 #[test]
 fn streamed_experts_decode_in_place_where_the_device_reads_host_pages() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if !gpu() {
         return;
     }
@@ -246,6 +308,7 @@ fn pad_header(path: &Path, off: usize) {
 /// where the kernels take 16 bytes otherwise.
 #[test]
 fn streamed_bf16_safetensors_8_bytes_off_decode_in_place() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if !gpu() {
         return;
     }
