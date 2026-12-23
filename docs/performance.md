@@ -1279,7 +1279,8 @@ tok/s:
 The prompt's time is now mostly the host's layers:
 for Qwen3-30B-A3B 14 of 48 layers on the CPU take about 0.35 s of the 0.45 s of a 512-token
 prompt. Sending those layers' weights over PCIe for a long prompt (5.2 GB) would cost less than
-computing them on the CPU from about 512 tokens on; not done.
+computing them on the CPU from about 512 tokens on; not done (done since: [long prompts on the
+card](#models-larger-than-the-card-long-prompts-on-the-card-the-host-layers-weights-sent-to-it-december-24)).
 
 Checked: `tests/cuda_hybrid.rs` (the tiny Qwen3 MoE in bf16 and as a Q4_K GGUF, two layers on the
 card by `OXINFER_GPU_SPLIT=2`): the CPU's greedy tokens over 16 steps after a 45-token prompt,
@@ -1346,7 +1347,8 @@ the next chunk's host layers while the card runs this one would save the card's 
 (10%): not done. Sending the host layers' weights to the card layer by layer for a long prompt
 would cost about what PCIe moves (Gemma 4 31B: 5.9 GB, a few tenths of a second) against 1.6 s
 of CPU at 512 tokens, but CUDA plans read resident weights only (Metal's streamed units have no
-CUDA side yet): not done. At 2048 tokens Gemma 4 31B's split took 13 to 18 s on the host and 3.7
+CUDA side yet): not done (done since: [long prompts on the
+card](#models-larger-than-the-card-long-prompts-on-the-card-the-host-layers-weights-sent-to-it-december-24)). At 2048 tokens Gemma 4 31B's split took 13 to 18 s on the host and 3.7
 to 4.8 s on the card (pp2048 32 tok/s, where 26B-A4B gives 762), more than four times its 512
 tokens on both sides; explained and fixed in the next section.
 
@@ -1708,6 +1710,146 @@ plans' buffers.) `tests/cuda_hybrid_release_models.rs` no longer needs its worka
 plans of 256 tokens, plans without room counted instead of failing): it passes with the default
 prompt plans and `OXINFER_REQUIRE_PLAN_ROOM`. Unit test:
 `hybrid_tests::a_model_near_the_card_is_measured_whole`.
+
+## Models larger than the card: long prompts on the card, the host layers' weights sent to it (December 24)
+
+A split model's prompt ran its host layers on the CPU (above: Qwen3-30B-A3B's 14 of 48 layers
+0.35 s of a 0.45 s 512-token prompt, Gemma 4 31B's 19 of 60 1.6 s against 0.19 s on the card's
+41). Now a split keeps a prompt plan of its host layers whose weights go to the card at every
+step (`Graph::card`, `src/cuda_card.rs`; the Qwen path, the Gemma path and Nemotron-H), and a
+prompt of enough tokens runs every layer on the device:
+
+- **Two slots, units of ops.** The plan's matrices are descriptors over two buffers of the card
+  fixed when it is built, so its kernels are the prompt plan's own over device copies. The
+  host layers' ops go in units (`gpu::decode::card_units`: runs of ops whose weights take the
+  largest op's at most; a layer's routed experts alone, its attention's matrices together, a
+  dense MLP's pair), consecutive units into the two slots in turn. At each step unit `u + 1`'s
+  copy is queued on a stream of its own as unit `u`'s kernels are, waits for unit `u - 1`'s
+  kernels (an event) and runs under unit `u`'s; the kernels wait for their unit's copy (an
+  event). Each slot is as large as its own units: Qwen3-30B-A3B Q4_K_M 10 and 373 MB (the
+  attention's and the experts'), Gemma 4 31B Q4_K_M 124 and 124 MB, where a layer a slot took
+  2 x 384 and 2 x 314 MB.
+- **From page-locked memory.** The weights' pages are registered with the driver
+  (`cuMemHostRegister`, read-only where the device takes it, every page once in the process),
+  and the copy engine reads them where they are. On the RTX 5080 a GGUF file's read-only mapped
+  pages do not register (no read-only registration there, `CUDA_ERROR_INVALID_VALUE` without
+  the flag): the units go through two page-locked buffers of the slots' sizes, the thread pool
+  copying each into one while the copy engine sends the other (`OXINFER_CUDA_CARD_PIN=0` takes
+  that path everywhere).
+- **The prompt's pass** (`gpu::decode::card_front`): the host layers over every chunk of the
+  prompt on the card plan, their KV copies in a slot of the pass's own (freed after it; the
+  session's slot of the device layers gives up its copies should the pass find no room for
+  its own), the residual stream down to the host, then the device layers' prompt plan as
+  before. A chunk the device fails finishes on the host from there. Decode steps,
+  verification and batched rows are as before.
+- **When.** From `OXINFER_GPU_CARD_MIN` tokens on, by default a model's own
+  (`gpu::decode::card_min_tokens`): a step's copies cost what the host layers' weights take over
+  PCIe whatever the tokens, the host's layers what each token reads of them, so 16 tokens per
+  weights' worth a token reads (a dense model 1, Qwen3-30B-A3B's 128 experts of which a token
+  takes 8: 10.8), 64 at least: Gemma 4 31B and Qwen3-8B from 64 tokens, Qwen3-30B-A3B from 173.
+- **Counted in the split's room** (`HybridRoom::with_card`): the card plan's buffers (the
+  device's prompt plan's activations again), its two slots (measured on the card graph of
+  every layer but the last), and every layer's keys and values in the prompt plans' buffers (a
+  host layer's are the card plan's now). That is a few layers more on the host, which decode
+  steps pay: below. `OXINFER_GPU_CARD=0`: no card plan, the split of before.
+
+**Bits.** A split's prompt is now the device's kernels for every layer: the whole model's
+prompt plan's logits bit for bit where the steps are the same (`tests/cuda_hybrid_card.rs`),
+where the split's prompts of before ran the host layers on the CPU's kernels (within the
+rounding of the whole model's plans, as documented above). A prompt shorter than the
+threshold is the split's of before. The same prompt gives the same bits each time; whether a
+prompt takes the card plan depends on its length only, not on timings.
+
+**Measured** on shiro (RTX PRO 6000, PCIe 5.0 x16, 96 cores), the split decided as on a card of
+15,500 MiB (`OXINFER_BENCH_CARD_MB=15500 parity_bench MODEL pp=512,2048,8192 tg=64 reps=2
+draft=none lookup=0 mtp=0 mmap=1`: `cuda::set_card`, a 16 GB card less what other processes
+held of the RTX 5080's), the split of before (`OXINFER_GPU_CARD=0`), the new one and the whole
+model on the 96 GB card alternated, two rounds, each round's median, tok/s:
+
+| | split | pp512 | pp2048 | pp8192 | tg64 |
+|---|---|---|---|---|---|
+| Qwen3-30B-A3B Q4_K_M, before | 11..48 on the card | 2239, 2268 | 2781, 2761 | 2299, 2281 | 147.5, 148.9 |
+| Qwen3-30B-A3B, host layers on the card | 14..48 | **3168, 3115** | **8626, 8507** | **8167, 8146** | 127.0, 129.6 |
+| Qwen3-30B-A3B, whole (96 GB) | | 13722, 13575 | 18985, 19117 | 16785, 16779 | 318.5, 317.3 |
+| Gemma 4 31B Q4_K_M, before | 19..60 | 435, 428 | 590, 593 | 538, 537 | 19.2, 18.9 |
+| Gemma 4 31B, host layers on the card | 22..60 | **2202, 2209** | **2159, 2164** | **1794, 1797** | 17.5, 17.0 |
+| Gemma 4 31B, whole (96 GB) | | 3728, 3625 | 3352, 3331 | 2694, 2688 | 64.9, 64.9 |
+| Nemotron-3.5-Lightning-30B-A3B Q4_0, before | 11..52 | 1753, 1618 | 2044, 2615 | 2223, 2628 | 75.2, 74.0 |
+| Nemotron-3.5-Lightning, host blocks on the card | 18..52 | **2617, 2603** | **7291, 7307** | **7360, 7356** | 52.8, 51.8 |
+| Nemotron-3.5-Lightning, whole (96 GB) | | 8035, 7920 | 12392, 12057 | 12252, 12201 | 260.9, 259.9 |
+
+Prompts 1.4x (Qwen3-30B-A3B at 512 tokens) to 5.1x (Gemma 4 31B at 512) faster; decode steps
+13% (Qwen3-30B-A3B, three layers more on the host), 9% (Gemma 4 31B, three more) and 30%
+(Nemotron-H, seven blocks more: a block of its routed experts alone is 685 MB, the larger
+slot, and its blocks are small) slower. Where decoding matters more than long prompts,
+`OXINFER_GPU_CARD=0` keeps the split of before.
+The room counted besides the plans (`OXINFER_GPU_PLAN_DEBUG=1`): Qwen3-30B-A3B 2,421 MB where
+it was 1,089 (946 MB for the card plan: 563 of buffers and 383 of slots; 385 MB of every
+layer's keys and values), Gemma 4 31B 2,616 where it was 1,018 (704 MB: 456 and 248; 893).
+The copies: 5,075 MB a step (Qwen3-30B-A3B, 14 layers) in 130-133 ms for a 64-token prompt,
+38-39 GB/s; Gemma 4 31B 6,136 MB (22 layers) in 129-131 ms, 47 GB/s; at 512 tokens 138-140
+and 145-148 ms, the kernels under the copies. Nemotron-H: 3,112 MB where it was 1,419 (1,668 for
+the card plan, its slots 83 and 685 MB), 6,003 MB a step; a token reads 780 MB of it, so prompts
+from 123 tokens on.
+
+Where it pays, in the same split (14..48, 22..60), the host layers on the CPU
+(`OXINFER_GPU_CARD_MIN=1000000`) against the card (`OXINFER_GPU_CARD_MIN=1`), and the split
+of before, `pp=64,128,256,512 tg=0 reps=3`, two rounds:
+
+| | pp64 | pp128 | pp256 | pp512 |
+|---|---|---|---|---|
+| Qwen3-30B-A3B, before (11..48) | 802, 786 | 1161, 1182 | 1710, 1728 | 2237, 2130 |
+| Qwen3-30B-A3B, 14..48, host | 678, 680 | 977, 969 | 1471, 1467 | 1878, 1860 |
+| Qwen3-30B-A3B, 14..48, card | 445, 446 | 871, 872 | **1687, 1685** | **3121, 3147** |
+| Gemma 4 31B, before (19..60) | 455, 464 | 167, 196 | 374, 406 | 488, 491 |
+| Gemma 4 31B, 22..60, host | 407, 416 | 162, 154 | 391, 387 | 436, 432 |
+| Gemma 4 31B, 22..60, card | **447, 447** | **806, 812** | **1422, 1417** | **2231, 2221** |
+| Nemotron-H, before (11..52) | 762, 769 | 1142, 1062 | 1483, 1503 | 1714, 1693 |
+| Nemotron-H, 18..52, host | 583, 587 | 858, 843 | 1072, 1048 | 1173, 1164 |
+| Nemotron-H, 18..52, card | 367, 367 | 715, 713 | **1375, 1385** | **2615, 2626** |
+
+(Qwen3-30B-A3B's copies, 5 GB a step, are paid back by its host layers' CPU time from about
+180 tokens on, Gemma 4 31B's (a dense model: a token reads all of its weights) under 64: the
+thresholds above. Gemma 4 31B's host pass at 64 tokens is faster per token than at 128 and
+more on this CPU: the CPU's prompt kernels, not the split.)
+
+On the RTX 5080 itself (PCIe 4.0 x16 on this board, the copies through page-locked buffers:
+registering the mapped file fails there), Qwen3-8B Q4_K_M with 18 of 36 layers on the card
+(`OXINFER_GPU_SPLIT=18`, which counts no room), host against card, alternated twice, the
+machine at load averages 63-85 (other agents' jobs: the host's numbers vary most):
+
+| | pp64 | pp128 | pp256 | pp512 | pp2048 |
+|---|---|---|---|---|---|
+| host | 334, 418 | 325, 496 | 357, 604 | 403, 519 | 423, 387 |
+| card | 373, 299 | **709, 449** | **1276, 913** | **2039, 1597** | **1951, 1087** |
+
+(1,970 MB a step in 186-215 ms at 64 tokens, about 10 GB/s with the copies through the
+buffers on a loaded machine and `OXINFER_GPU_PLAN_DEBUG=1`, which waits for the device after
+every op.)
+
+Checked: `tests/cuda_hybrid_card.rs` (new): the tiny Qwen3 MoE (bf16, Q4_K GGUF), Qwen3.5
+(Gated DeltaNet), Gemma 4 dense and with routed experts, and Nemotron-H (`ME*-M*`) split at two
+layers (`OXINFER_GPU_SPLIT=2`), 100-token prompts in steps of 32
+(`OXINFER_CUDA_PREFILL_TOKENS=32`, each layer's weights sent four times): the prompt's logits
+the whole model's prompt plan's bit for bit, the same twice, within the rounding of the split's
+prompts of before, the host's greedy tokens after it, and every token of the prompt on the card
+plan; a split the room decides (the tiny Qwen3 at 16 layers on a test card that takes 8 with the
+card plan counted): no plan without room, the whole model's bits, through the page-locked
+buffers too. Unit tests: `hybrid_tests::a_card_plan_sends_its_weights_in_units_of_the_largest_op`,
+`a_card_plan_counts_its_buffers_slots_and_every_layers_keys`. `cuda_hybrid`,
+`cuda_hybrid_boundary` (now with the card plan counted: no plan without room, a larger card never
+fewer device layers; it found that the room's probes left host layers' weights on the device
+before the first build, now freed before it), `gpu_qwen3_moe`, `gpu_gemma_ring`,
+`gpu_nemotron_short`, `cuda_plan_room`, `cuda_host_fallback` pass; `cuda_hybrid_room`,
+`cuda_hybrid_release`, `cuda_hybrid_release_models` and `cuda_hybrid_two_models` (the split's
+room logic on test cards of a few hundred MB, where the card plan's buffers and slots would
+take most of the card) run with `OXINFER_GPU_CARD=0` and pass.
+
+Not done: the card plan's buffers are a second prompt plan's activations (the device layers'
+prompt plan and the card plan never run at once within a pass, but two sessions' passes may);
+every layer's keys and values of a step in the prompt plans' buffers are counted (Gemma 4
+31B: 893 MB); a long conversation's host-layer KV copies go up again at every
+prompt that takes the card plan (its slot is the pass's own).
 
 ## KV rows down as the copies hold them (December 24)
 
