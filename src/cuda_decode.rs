@@ -1638,13 +1638,6 @@ fn routed_parts(rows: &[u32], t: usize, ts: usize, k: usize, n: usize) -> Option
     Some(ids)
 }
 
-/// Whether the parts `ids` of a unit of `n` are a prompt chunk's scan of the layer (half of
-/// its experts or more, as the streamer's `scan_pass`): the next routed layer's chunk will
-/// want most of its experts too, which the reader then fetches while the device runs this one.
-fn routed_scan(ids: usize, n: usize) -> bool {
-    ids >= 16 && 2 * ids >= n
-}
-
 impl<'p> UnitRun<'p> {
     /// Streamed units in flight at most (as Metal's).
     const DEPTH: usize = 2;
@@ -1666,11 +1659,6 @@ impl<'p> UnitRun<'p> {
         })
     }
 
-    /// The next unit after `k` with routed parts read in place.
-    fn next_parts(&self, k: usize) -> Option<usize> {
-        self.units[k + 1..].iter().find(|u| !u.parts.is_empty()).map(|u| u.unit)
-    }
-
     /// Before op `i` of a step of `t` tokens launches: enters the units that start there
     /// (leaving the one before), and for routed experts read in place the parts the tokens
     /// chose ([`PlanUnit::parts`]).
@@ -1685,8 +1673,7 @@ impl<'p> UnitRun<'p> {
             && let Some(k) = self.cur
             && self.units[k].parts.contains(&i)
         {
-            let next = self.next_parts(k);
-            self.ok = self.parts(self.units[k].unit, next, &self.ops[i], t);
+            self.ok = self.parts(self.units[k].unit, &self.ops[i], t);
         }
         self.ok
     }
@@ -1695,7 +1682,7 @@ impl<'p> UnitRun<'p> {
     /// each token's row of `sel`), read back once the device wrote it, and its experts entered
     /// as parts of unit `unit`: the host learns the choice as its own steps do, after the
     /// router (one wait for the device per routed layer).
-    fn parts(&self, unit: usize, next: Option<usize>, op: &COp, t: usize) -> bool {
+    fn parts(&self, unit: usize, op: &COp, t: usize) -> bool {
         let (COp::Experts { sel, k, .. } | COp::GExperts { sel, k, .. }) = *op else {
             return false;
         };
@@ -1720,12 +1707,6 @@ impl<'p> UnitRun<'p> {
             return false;
         };
         self.gate.need_parts(unit, &ids);
-        if let Some(nx) = next
-            && t > 1
-            && routed_scan(ids.len(), n)
-        {
-            self.gate.prefetch_parts(nx, &(0..self.gate.part_count(nx)).collect::<Vec<_>>());
-        }
         true
     }
 
