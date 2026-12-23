@@ -1882,6 +1882,9 @@ pub mod probe {
         let report = super::report(&sound).unwrap();
         assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
         let want = crate::gpu::on_cpu_alike(|| load().next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap());
+        // (A load that never saw the device: f32 caches, as the sessions made once the device
+        // is out of use have, where `want`'s keep the device's precision, half or q8.)
+        let plain = crate::gpu::on_cpu(|| load().next_logits_ids(std::slice::from_ref(&ids.to_vec())).unwrap());
         // (By the device's own count, or by other bits than the CPU's: a family whose
         // products on the device are the float32 ones gives the CPU's bits from a device
         // that ran, Mistral 5 on a GPU without matrix units.)
@@ -1944,7 +1947,7 @@ pub mod probe {
         // still, and many nats away.
         let mut exact = true;
         let mut on_cpu = |what: &str, got: Vec<Vec<f32>>| {
-            for (g, w) in got.iter().zip(&want) {
+            for (g, w) in got.iter().zip(&plain) {
                 let d = super::diff("cpu", 0, g, w);
                 exact &= g == w;
                 assert!(
@@ -2011,6 +2014,9 @@ pub mod probe {
         }
         let logits = || model.forward(&mut model.new_session(), ids);
         let want = crate::gpu::on_cpu_alike(logits);
+        // (Out of use, new sessions have f32 caches, as a load on the CPU: not `want`'s
+        // precision, the device's, where its copies are half or q8.)
+        let plain = crate::gpu::on_cpu(logits);
         assert!(
             logits() != want,
             "{name}: the device's logits are the CPU's bit for bit: did it run?"
@@ -2021,7 +2027,7 @@ pub mod probe {
             !kept && crate::gpu::distrusted(),
             "{name}: the load's check did not catch the device"
         );
-        assert!(logits() == want, "{name}: not the CPU's logits after the device went out of use");
+        assert!(logits() == plain, "{name}: not the CPU's logits after the device went out of use");
         crate::gpu::inject_wrong(false);
         crate::gpu::trust_again();
         eprintln!("[{name}: the load's check ran {kinds_at_load:?}; one kind wrong at a time (kind, has rows, caught, nats): {kinds:?}]");
