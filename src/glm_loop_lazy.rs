@@ -13,8 +13,11 @@
 //! loader's eager repacking (`model::Fp4Source::repack`), so the model computes the same.
 //!
 //! The capacity: unbounded when every expert repacked fits in half the machine's memory, else
-//! the larger of two layers' experts and a sixteenth of the memory (`OXINFER_REPACK_CACHE_GB`
-//! sets it). A pass holds the experts it routes to until it ends, whatever the capacity.
+//! the larger of two layers' experts and an eighth of the memory (`OXINFER_REPACK_CACHE_GB`
+//! sets it). A pass holds the experts it routes to until it ends, whatever the capacity. The
+//! experts go out least recently used first, which keeps none of them from one token to the
+//! next when a token routes to more than the capacity (GLM-5.4's 76 MoE layers at 8 experts of
+//! 20 MB: 12.2 GB a token): an eighth of 121 GB is 15 GB.
 
 use crate::model::{Fp4Source, Lin};
 use crate::moe::{Act, Experts, GateUp};
@@ -217,7 +220,7 @@ impl<'a> LazyPool<'a> {
         {
             Some(gb) => (gb * 1e9) as u64,
             None if mem > 0 && total <= mem / 2 => u64::MAX,
-            None => (2 * largest).max(mem / 16),
+            None => (2 * largest).max(mem / 8),
         };
         self.set_cap(cap);
     }

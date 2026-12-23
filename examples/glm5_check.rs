@@ -90,7 +90,8 @@ fn argmax(v: &[f32]) -> u32 {
     v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |x| x.0 as u32)
 }
 
-/// The process's peak and current resident set (Linux), and the lazily repacked experts.
+/// The process's peak and current resident set (Linux; the mapped weights' pages count in it),
+/// and the lazily repacked experts.
 fn memory(m: &Glm5Model) -> String {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = |k: &str| {
@@ -115,7 +116,13 @@ fn memory(m: &Glm5Model) -> String {
             s.dropped
         )
     });
-    format!("resident {:.2} GB (peak {:.2} GB); {lazy}", kb("VmRSS:"), kb("VmHWM:"))
+    format!(
+        "resident {:.2} GB (peak {:.2} GB; now {:.2} GB anonymous, {:.2} GB mapped file pages); {lazy}",
+        kb("VmRSS:"),
+        kb("VmHWM:"),
+        kb("RssAnon:"),
+        kb("RssFile:")
+    )
 }
 
 /// Teacher-forced perplexity on `text` (see the module docs).
