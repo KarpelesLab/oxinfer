@@ -59,6 +59,7 @@ REPOS = {
     "minimax01": ("MiniMaxAI/MiniMax-Text-01-hf", ""),
     "minimax_m1": ("MiniMaxAI/MiniMax-M1-80k-hf", ""),
     "glm53": ("zai-org/GLM-5.3-Flash", ""),
+    "glm54": ("zai-org/GLM-5.4", ""),
     "nemotron35": ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", ""),
     "cascade3": ("nvidia/Nemotron-Labs-Cascade-3-30B-A3B", ""),
     "inkling": ("thinkingmachines/Inkling-2-Mini", ""),
@@ -100,7 +101,7 @@ LLAMA3 = {"llama3", "llama32_3b", "llama31", "llama33"}
 ONE_CALL_A_MESSAGE = LLAMA3
 # Text-only formats: the image case is not compared.
 NO_IMAGES = {"qwen3", "qwen3pocket", "qwen3moe", "qwen3moe_instruct2507", "qwen3moe_thinking2507", "qwen3coder", "qwen25", "llama3", "llama32_3b", "llama31", "llama33", "granite", "minimax_m2", "minimax_m3", "minimax_m31",
-             "minimax_m1", "minimax01", "glm53", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
+             "minimax_m1", "minimax01", "glm53", "glm54", "nemotron35", "cascade3", "raon", "ripple", "minicpm", "ergo",
              "longcat", "longcat_lite", "deepseek41",
              # Inkling-2's images are messages of their own, which its format makes of the real
              # placeholders only (checked by its own tests).

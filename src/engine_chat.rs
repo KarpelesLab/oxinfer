@@ -2225,7 +2225,7 @@ mod template_dump {
             "mistral_large4" => &chat::MistralChat,
             "deepseek41" => &chat::DeepSeek41Chat,
             "minimax_m2" | "minimax_m3" | "minimax_m31" | "minimax01" | "minimax_m1" => chat::minimax_for_model(&d),
-            "glm53" => &chat::GlmChat,
+            "glm53" | "glm54" => &chat::GlmChat,
             "nemotron35" | "cascade3" => chat::NemotronChat::for_model(&d),
             "inkling" => &chat::InklingChat,
             "glimmer" => &chat::GlimmerChat,

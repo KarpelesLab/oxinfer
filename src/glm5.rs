@@ -59,6 +59,10 @@ use std::sync::Arc;
 mod split_part;
 pub(crate) use split_part::{Part, weight_bytes};
 
+#[path = "glm5_mtp.rs"]
+mod mtp;
+pub use mtp::MtpRounds;
+
 #[path = "glm_loop.rs"]
 pub mod looped;
 pub use looped::LoopConfig;
@@ -675,6 +679,8 @@ pub struct Glm5Session {
     /// The session's other half on a worker, when the model is the front of a split one
     /// ([`crate::split`]).
     pub(crate) split: Option<Box<crate::split::Sess>>,
+    /// The MTP layer's cache, when the model has the layer loaded.
+    mtp: Option<mtp::MtpState>,
 }
 
 impl Glm5Session {
@@ -805,6 +811,9 @@ impl Glm5Session {
                 }
             }
         }
+        if let Some(ms) = &mut self.mtp {
+            ms.cut_to(pos);
+        }
         self.pos = pos;
         true
     }
@@ -814,11 +823,12 @@ impl Glm5Session {
 /// positions the indexer chose.
 type Selection = Vec<Option<Vec<u32>>>;
 
-/// What a later cycle of GLM-5.4's loop attends to besides its own keys: cycle 0's cache of
-/// the same layer (at the positions of the selection given), and how many of its own latest
-/// positions.
+/// An MLA layer that runs no indexer but attends with the selection given: a later cycle of
+/// GLM-5.4's loop (`prev`: cycle 0's cache of the same layer, which the selection is of, and
+/// `window` of the slot's own latest positions), or a draft step of the MTP layer after its
+/// first (no `prev`: the selection is of the layer's own cache).
 struct Later<'s> {
-    prev: &'s MlaState,
+    prev: Option<&'s MlaState>,
     window: usize,
 }
 
@@ -841,6 +851,8 @@ pub struct Glm5Model<'a> {
     first_slot: usize,
     /// GLM-5.4's damp gates, one per cycle (held with the looped region).
     gates: Vec<looped::DampGate>,
+    /// The MTP layer, when loaded ([`Self::load_mtp`]).
+    mtp: Option<mtp::MtpLayer<'a>>,
     /// Reads this side's weights into memory behind the load (a split model).
     warm: Option<crate::stream::Warm>,
     /// The hyper-connection settings as [`crate::deepseek4`] takes them.
@@ -976,11 +988,23 @@ impl<'a> Loader<'a, '_> {
         if info.shape != [nh * (dn + v), lat] {
             bail!("tensor {name} has shape {:?}, expected [{}, {lat}]", info.shape, nh * (dn + v));
         }
-        if info.dtype == "F8_E4M3" {
-            bail!("{name}: an FP8 kv_b_proj is not supported (the release keeps it in bf16)");
-        }
-        let w: &'a [u16] = self.files.bf16(&name)?;
+        // A quantized `kv_b_proj` (GLM-5.4's MXFP8 release, the INT8 / MXFP4 / NVFP4 ones):
+        // its values as bf16 (an FP8 value times a power of two is one), owned.
+        let stored = matches!(info.dtype.as_str(), "BF16" | "F16" | "F32") && self.files.ggml(&name).is_none();
+        let owned = if stored {
+            None
+        } else {
+            let m = load_lin(self.files, &name, nh * (dn + v), lat, Quant::Bf16)?;
+            let rows: Vec<u32> = (0..(nh * (dn + v)) as u32).collect();
+            let mut f = vec![0f32; rows.len() * lat];
+            if !m.rows(&rows, lat, &mut f) {
+                bail!("{name}: cannot read the stored kv_b_proj back");
+            }
+            Some(f.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect::<Vec<u16>>())
+        };
+        let borrowed: &'a [u16] = if stored { self.files.bf16(&name)? } else { &[] };
         self.files.note_use(&name, true, false);
+        let w: &[u16] = owned.as_deref().unwrap_or(borrowed);
         let (mut kb, mut vb) = (Vec::with_capacity(nh), Vec::with_capacity(nh));
         for h in 0..nh {
             let rows = &w[h * (dn + v) * lat..(h + 1) * (dn + v) * lat];
@@ -991,7 +1015,13 @@ impl<'a> Loader<'a, '_> {
                 }
             }
             kb.push(Lin::bf16_owned(t));
-            vb.push(Lin::bf16(&rows[dn * lat..]));
+            vb.push(if stored {
+                Lin::bf16(&borrowed[h * (dn + v) * lat + dn * lat..(h + 1) * (dn + v) * lat])
+            } else {
+                let mut o = crate::quant::PageVec::<u16>::zeroed(v * lat);
+                o.copy_from_slice(&rows[dn * lat..]);
+                Lin::bf16_owned(o)
+            });
         }
         Ok((kb, vb))
     }
@@ -1320,6 +1350,7 @@ impl<'a> Glm5Model<'a> {
             slots,
             first_slot,
             gates,
+            mtp: None,
             warm: None,
             inv_freq,
             stream: None,
@@ -1370,6 +1401,7 @@ impl<'a> Glm5Model<'a> {
                 .collect(),
             pos: 0,
             iv: Default::default(),
+            mtp: self.mtp.as_ref().map(|_| mtp::MtpState::new(c)),
         }
     }
 
@@ -1521,10 +1553,15 @@ impl<'a> Glm5Model<'a> {
             return self.split_pass(sess, tokens, false, crate::split::Rows::All).rows;
         }
         let t = tokens.len();
+        let start = sess.pos;
         let mut x = self.embed_rows(tokens);
         let mut sel: Selection = Vec::new();
         self.run_layers(sess, &mut x, t, &mut sel, layers, feats);
-        self.collapse(&x, t)
+        let hs = self.collapse(&x, t);
+        if self.mtp.is_some() {
+            self.mtp_feed(sess, tokens, &hs, start);
+        }
+        hs
     }
 
     /// The residual stream `tokens` enter the first layer with: `hc_mult` copies of each
@@ -1648,7 +1685,10 @@ impl<'a> Glm5Model<'a> {
                     unreachable!("session of another model")
                 };
                 let mut csel = loop_sel[looped_at.expect("a looped layer")].clone();
-                let later = Later { prev, window: lp.window };
+                let later = Later {
+                    prev: Some(prev),
+                    window: lp.window,
+                };
                 self.mla_forward(a, &hn, t, start, st, &mut csel, Some(later), (&cos, &sin), &mut o);
             } else {
                 match (&layer.attn, &mut sess.layers[k]) {
@@ -2016,11 +2056,11 @@ impl<'a> Glm5Model<'a> {
         let scale = (qk as f32).powf(-0.5);
         let mut acc = vec![0f32; nh * t * lat];
         // The cache the selection is of (a later cycle's: cycle 0's), and a later cycle's own.
-        let (clat, crot) = match &later {
-            Some(l) => (&l.prev.lat, &l.prev.rot),
+        let (clat, crot) = match later.as_ref().and_then(|l| l.prev) {
+            Some(p) => (&p.lat, &p.rot),
             None => (&st.lat, &st.rot),
         };
-        let own = later.as_ref().map(|l| (&st.lat, &st.rot, l.window));
+        let own = later.as_ref().filter(|l| l.prev.is_some()).map(|l| (&st.lat, &st.rot, l.window));
         let sel = &*sel;
         for_chunks(&mut acc, lat, true, |task, o| {
             let (hh, i) = (task / t, task % t);

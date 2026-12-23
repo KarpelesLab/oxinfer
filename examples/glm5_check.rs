@@ -7,6 +7,9 @@
 //! glm5_check MODEL REF.safetensors [--chunk N] [--layers] [--dump FILE] [--cpu] [--mmap]
 //! ```
 //!
+//! With `-` for `REF.safetensors` the model is only loaded (with `--mmap`: a release's layout
+//! from sparse files holding its headers, `tools/ergo_headers.py`).
+//!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
 //! token-by-token decode, the largest logit difference, the mean KL divergence and the agreement
 //! of the top token. `--dump` writes the logits compared (prefill rows, then decode rows; f32).
@@ -93,7 +96,22 @@ fn main() -> Result<()> {
     let dir = oxinfer::engine::resolve_model(&model, None)?;
     let cfg = oxinfer::glm5::Glm5Config::load(&dir)?;
     let files = ModelFiles::open(&dir, !mmap)?;
-    let m = Glm5Model::load(cfg, &files, oxinfer::model::Quant::Bf16)?;
+    let t0 = std::time::Instant::now();
+    let mut m = Glm5Model::load(cfg, &files, oxinfer::model::Quant::Bf16)?;
+    if Glm5Model::has_mtp_weights(&files, &m.cfg) {
+        m.load_mtp(&files)?;
+    }
+    // `-` for REF: the load alone (a release's layout, from its headers: `tools/ergo_headers.py`).
+    if refp == "-" {
+        println!(
+            "loaded in {:.1}s: {} layers ({} run per token), {:.2} GB of weights read per decoded token",
+            t0.elapsed().as_secs_f64(),
+            m.cfg.num_hidden_layers,
+            m.cfg.slots(),
+            m.streamed_bytes() as f64 / 1e9
+        );
+        return Ok(());
+    }
     let st = SafeTensors::open(Path::new(&refp), true)?;
     let ids = i64s(&st, "ids")?;
     let refs = f32s(&st, "logits")?;
@@ -147,6 +165,23 @@ fn main() -> Result<()> {
         }
         report("decode", &got, &dref, vocab);
         ours.extend(got);
+    }
+    // The MTP layer (`mtp_logits` `[n, vocab]`: row `i` from the hidden state of position `i`
+    // and the token after it, the last row's being the first greedy token): a session of
+    // positions `0..=i` drafts one token after `ids[i + 1]`.
+    if st.info("mtp_logits").is_some() {
+        let mref = f32s(&st, "mtp_logits")?;
+        let gen_ids = i64s(&st, "gen")?;
+        let mut got = Vec::with_capacity(mref.len());
+        for i in 0..ids.len() {
+            let mut s = m.new_session();
+            for c in ids[..=i].chunks(chunk) {
+                m.forward_hidden(&mut s, c);
+            }
+            let next = if i + 1 < ids.len() { ids[i + 1] } else { gen_ids[0] };
+            got.extend(m.mtp_draft_logits(&mut s, next, 1));
+        }
+        report("mtp", &got, &mref, vocab);
     }
     if let Some(path) = dump {
         let bytes: Vec<u8> = ours.iter().flat_map(|x| x.to_le_bytes()).collect();

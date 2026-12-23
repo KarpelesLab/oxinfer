@@ -184,20 +184,14 @@ if mtp:
     w[p + "hnorm.weight"] = mtp_mod.hnorm.weight.data
     w[p + "eh_proj.weight"] = mtp_mod.eh_proj.weight.data
     w[p + "shared_head.norm.weight"] = mtp_mod.head_norm.weight.data
-    sf({k: v.contiguous() for k, v in w.items()}, os.path.join(mdir, "mtp.safetensors"))
+    # Into the checkpoint's own file (save_pretrained wrote one, without an index).
+    from safetensors.torch import load_file as lf
     import json
 
-    ip = os.path.join(mdir, "model.safetensors.index.json")
-    if os.path.exists(ip):
-        idx = json.load(open(ip))
-    else:
-        from safetensors import safe_open
-
-        with safe_open(os.path.join(mdir, "model.safetensors"), "pt") as f:
-            idx = {"metadata": {}, "weight_map": {k: "model.safetensors" for k in f.keys()}}
-    for k in w:
-        idx["weight_map"][k] = "mtp.safetensors"
-    json.dump(idx, open(ip, "w"))
+    mp = os.path.join(mdir, "model.safetensors")
+    allw = lf(mp)
+    allw.update({k: v.contiguous() for k, v in w.items()})
+    sf(allw, mp, metadata={"format": "pt"})
     c = json.load(open(os.path.join(mdir, "config.json")))
     c["text_config"]["num_nextn_predict_layers"] = 1
     json.dump(c, open(os.path.join(mdir, "config.json"), "w"), indent=1)
