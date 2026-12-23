@@ -236,8 +236,8 @@ it:
   the reference). The coda goes on from the choice the first cycle's last layer left.
 - Otherwise GLM-5.3's layers, with three differences: the RMS norms of the query LoRA and of
   the latent use the config's epsilon (1e-5), the indexer rotates its queries and keys with a
-  Hadamard transform before the dot products (orthonormal: the scores do not change, only
-  their rounding; not done here), and the rotary positions are MRoPE (sections 8, 12, 12 of
+  Hadamard transform before the dot products (`normalized_hadamard`: float32 butterflies,
+  then the scale; done here as there), and the rotary positions are MRoPE (sections 8, 12, 12 of
   the 32 pairs, the axes taken in turn: time, height, width, ...), which for text are plain
   positions.
 - Images (`model.visual.*`, 24 blocks of 1024): GLM-OCR's tower (RMS norms, q / k norms per
@@ -304,6 +304,16 @@ With 8 indexer heads instead of 16, the 600-token check diverged (0.77 at worst,
 queries had fewer than 64 keys of positive score and several of score exactly 0 (all heads
 negative), which `torch.topk` orders among themselves as it likes and oxinfer by position. The
 real model's 32 heads and top 2048 make such ties unlikely.
+
+The indexer's Hadamard rotation changes the scores by rounding only, so it matters where two
+scores are within rounding of each other at the edge of a top-k. On these checkpoints
+(transformers in float32) the reference's own top-k sets are the same with and without it (0 of
+450, 450 and 1800 query rows of its indexers differ, for the 150-token, 3-cycle and 600-token
+checks), and oxinfer's logits with and without it are the same to the digits of the table: the
+selections it makes do not change either. (The 600-token checkpoint as regenerated on December 24,
+from the same script with another transformers build, has a tie at exactly 0, at query 614,
+all heads negative: the 15th greedy step departs from the reference, 2.7 and 15/16, with and
+without the rotation, while its prefill in passes of 600, 1 and 7 stays within 6.7e-6, 600/600.)
 
 The vision tower on its real weights (`tools/glm_loop_vision_real.py` fetches the 1.3 GB of
 `model.visual.*` from zai-org/GLM-5.4-BF16, `examples/glm_loop_vision_check.rs`): a 500 x 333

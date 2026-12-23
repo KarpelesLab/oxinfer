@@ -67,6 +67,29 @@ pub use mtp::MtpRounds;
 pub mod looped;
 pub use looped::LoopConfig;
 
+/// GLM-5.4's indexer rotates its queries and keys (each head's row, rotary part first) with an
+/// orthonormal Hadamard transform before the dot products, as the reference does
+/// (`normalized_hadamard`: float32 butterflies on pairs `stride` apart, then the scale
+/// `width^-1/2`). The scores are the same up to rounding; GLM-5.3's reference (`glm_moe_dsa`)
+/// leaves the transform out, and so does oxinfer for it. `v.len()` is a power of two.
+fn hadamard(v: &mut [f32]) {
+    let w = v.len();
+    let mut s = 1;
+    while s < w {
+        for b in v.chunks_mut(2 * s) {
+            let (l, r) = b.split_at_mut(s);
+            for (a, c) in l.iter_mut().zip(r) {
+                (*a, *c) = (*a + *c, *a - *c);
+            }
+        }
+        s *= 2;
+    }
+    let k = (w as f64).powf(-0.5) as f32;
+    for x in v {
+        *x *= k;
+    }
+}
+
 /// The indexer's LayerNorm epsilon (`nn.LayerNorm(head_dim, eps=1e-6)`).
 const INDEX_NORM_EPS: f32 = 1e-6;
 
@@ -2024,11 +2047,16 @@ impl<'a> Glm5Model<'a> {
 
         // The indexer: its keys (pooled for GLM-5.3-Flash) join its cache, and each query that
         // sees more than `index_topk / r` of them gets its best.
+        // (GLM-5.4's indexer rotates its keys and queries: `hadamard`.)
+        let rotate = c.looped.is_some();
         if let Some(ix) = ix {
             layer_norm_rows(&mut ik, d, &ix.k_norm.0, &ix.k_norm.1, INDEX_NORM_EPS);
-            if dr > 0 {
+            if dr > 0 || rotate {
                 for_chunks(&mut ik, d, par, |ti, kh| {
                     apply_rope_interleaved(&mut kh[..dr], &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
+                    if rotate {
+                        hadamard(kh);
+                    }
                 });
             }
             match pool {
@@ -2065,10 +2093,13 @@ impl<'a> Glm5Model<'a> {
                 let _timer = prof::start(Cat::Attention);
                 let mut iq = vec![0f32; t * ni * d];
                 linear(&ix.wq, ni * d, ql, &qa, t, &mut iq);
-                if dr > 0 {
+                if dr > 0 || rotate {
                     for_chunks(&mut iq, d, par, |i, qh| {
                         let ti = i / ni;
                         apply_rope_interleaved(&mut qh[..dr], &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
+                        if rotate {
+                            hadamard(qh);
+                        }
                     });
                 }
                 let ws = (d as f32).powf(-0.5) * (ni as f32).powf(-0.5);
