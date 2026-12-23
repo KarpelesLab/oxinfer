@@ -336,16 +336,11 @@ fn cut_back_across_the_rings_is_a_new_session() {
             Model::load(cfg, &files, quant).unwrap()
         };
         for &quant in quants {
-            // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`), and on
-            // CUDA as q8 rows (`gpu_kv=q8`; Metal has no q8 copies): the logits of the wrapping
-            // steps of each.
+            // The device's copies of the caches as f32 rows, then as half rows (`gpu_kv`), then
+            // as q8 rows (`gpu_kv=q8`): the logits of the wrapping steps of each.
             let (mut by_kv, mut bytes_by_kv) = (Vec::new(), Vec::new());
             use oxinfer::inkling::KvCache;
-            let fmts: &[KvCache] = if cfg!(any(target_os = "macos", target_os = "ios")) {
-                &[KvCache::F32, KvCache::F16]
-            } else {
-                &[KvCache::F32, KvCache::F16, KvCache::Q8]
-            };
+            let fmts: &[KvCache] = &[KvCache::F32, KvCache::F16, KvCache::Q8];
             for &fmt in fmts {
                 oxinfer::gpu::set_kv_fmt(Some(fmt));
                 let kv = fmt.name();
