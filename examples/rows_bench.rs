@@ -10,6 +10,10 @@
 //! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
 //! two next-token distributions; the timings then mean nothing.)
 //! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
+//! `OXINFER_ROWS_STREAM=GB`: the model streamed (`--stream --cache-budget-gb GB`, 8 reader
+//! threads; on a device, streamed decoding forced on); with `OXINFER_ROWS_STREAM_KEEP=1` its
+//! streamed units are left in the page cache after use (read in place every step, nothing read
+//! from storage once they are in: what the device's kernels over the mapped pages cost).
 //! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137. `OXINFER_ROWS_KV=f16`: half KV
 //! caches (`kv_cache=f16`), which Qwen-family models keep on the CPU only: with
 //! `OXINFER_ROWS_CPU=1` (on a device the run stops with a line that says so).
@@ -59,6 +63,26 @@ fn main() {
         eprintln!("OXINFER_ROWS_KV=f16: {e:#}");
         std::process::exit(2);
     }
+    // `OXINFER_ROWS_STREAM=GB`: streamed, as `--stream --cache-budget-gb GB --stream-threads 8`.
+    let streamer = std::env::var("OXINFER_ROWS_STREAM").ok().map(|gb| {
+        let gb: f64 = gb.parse().expect("OXINFER_ROWS_STREAM: gigabytes");
+        let mut opts = oxinfer::stream::StreamOptions::default();
+        opts.cache_budget = Some((gb * 1e9) as u64);
+        opts.io_threads = 8;
+        opts.evict = std::env::var_os("OXINFER_ROWS_STREAM_KEEP").is_none();
+        oxinfer::gpu::set_stream_decode(Some(!on_cpu));
+        let s = oxinfer::stream::attach_qwen(&mut model, None, &[&files], 0, opts).unwrap();
+        let p = s.plan();
+        let streamed: u64 = p.units.iter().filter(|u| !u.2).map(|u| u.1).sum();
+        println!(
+            "streamed: {} of {} units resident ({:.2} GB), {:.2} GB streamed per pass",
+            p.units.iter().filter(|u| u.2).count(),
+            p.units.len(),
+            p.resident_bytes as f64 / 1e9,
+            streamed as f64 / 1e9
+        );
+        s
+    });
     let check = std::env::var_os("ROWS_CHECK").is_some();
     let mut alone: Vec<Vec<f32>> = Vec::new();
     // `OXINFER_ROWS_CTX=N`: sessions of N tokens (137 by default).
@@ -167,6 +191,10 @@ fn main() {
             );
         }
     }
+    if streamer.is_some() {
+        model.set_stream(None);
+    }
+    drop(streamer);
 }
 
 /// The process's minor page faults so far (Linux: field 10 of `/proc/self/stat`): memory the
