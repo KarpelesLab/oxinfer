@@ -7,10 +7,11 @@
 //! bytes after the prompt.
 //!
 //! `cargo run --release --example kv_q8_check -- MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS]
-//! [--gpu] [--vs-f32]` (a Qwen-family, Llama or Gemma 3 / 4 GGUF or checkpoint; defaults 512
-//! and 256). On the CPU the host caches are half (f32 with `--vs-f32`) and q8; with `--gpu`
-//! both runs on the GPU backend, the device's copies and the host's caches half (f32) and q8
-//! (`gpu::set_kv_fmt`, a model of its own each: plans read the setting as they are made).
+//! [--gpu] [--vs-f32] [--half]` (a Qwen-family, Llama or Gemma 3 / 4 GGUF or checkpoint;
+//! defaults 512 and 256). On the CPU the host caches are half (f32 with `--vs-f32`) and q8 (half
+//! with `--half`: half against f32, the scale of the q8 numbers); with `--gpu` both runs on the
+//! GPU backend, the device's copies and the host's caches of each format (`gpu::set_kv_fmt`, a
+//! model of its own each: plans read the setting as they are made).
 
 use oxinfer::inkling::KvCache;
 use oxinfer::model::Quant;
@@ -103,9 +104,11 @@ fn run(m: &M, prompt: &[u32], feed: &[u32]) -> (Vec<Vec<f32>>, Vec<u32>) {
 }
 
 fn main() -> anyhow::Result<()> {
-    let usage = "usage: kv_q8_check MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS] [--gpu] [--vs-f32]";
+    let usage = "usage: kv_q8_check MODEL TEXT_FILE [PROMPT_TOKENS] [TOKENS] [--gpu] [--vs-f32] [--half]";
     let flag = |f: &str| std::env::args().any(|a| a == f);
-    let (gpu, vs32) = (flag("--gpu"), flag("--vs-f32"));
+    let (gpu, half) = (flag("--gpu"), flag("--half"));
+    let vs32 = flag("--vs-f32") || half;
+    let test = if half { KvCache::F16 } else { KvCache::Q8 };
     let mut args = std::env::args().skip(1).filter(|a| !a.starts_with("--"));
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
@@ -139,7 +142,7 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(oxinfer::gpu::active().is_some(), "no GPU backend");
     }
     let mut res = Vec::new();
-    for kv in [base, KvCache::Q8] {
+    for kv in [base, test] {
         if gpu {
             oxinfer::gpu::set_kv_fmt(Some(kv));
         }
@@ -148,15 +151,17 @@ fn main() -> anyhow::Result<()> {
         res.push(run(&m, prompt, feed));
     }
     let ((full, gf), (q8, gq)) = (&res[0], &res[1]);
+    // (`q8`: the tested format's run.)
     let k: Vec<f64> = full.iter().zip(q8).map(|(p, q)| kl(p, q)).collect();
     let agree = full.iter().zip(q8).filter(|(p, q)| argmax(p) == argmax(q)).count();
     let mut s = k.clone();
     s.sort_by(f64::total_cmp);
     let same = gf.iter().zip(gq).take_while(|(a, b)| a == b).count();
     println!(
-        "{} ({np}-token prompt, {n} tokens, q8 against {}{}): KL mean {:.2e} median {:.2e} max {:.2e}; argmax agrees \
+        "{} ({np}-token prompt, {n} tokens, {} against {}{}): KL mean {:.2e} median {:.2e} max {:.2e}; argmax agrees \
          {agree}/{}; greedy: {same}/{n} tokens before the first difference",
         path.display(),
+        test.name(),
         base.name(),
         if gpu { ", GPU" } else { "" },
         k.iter().sum::<f64>() / k.len() as f64,
