@@ -378,6 +378,12 @@ fn gpu_prefill_skips_kv_shared_rows() {
         eprintln!("no GPU: skipped");
         return;
     };
+    if oxinfer::gpu::host_kv_fmt() == oxinfer::inkling::KvCache::F16 && oxinfer::gpu::metal_half_gemms_without_units() {
+        // (Half copies on a GPU without matrix units, `OXINFER_GPU_KV_ANY=1`: no prefill plan
+        // attends over them there, by design, so the prompt runs on the host and skips nothing.)
+        eprintln!("[half KV copies without matrix units: no prefill plans: skipped]");
+        return;
+    }
     let tol = tolerances();
     let dir = tiny_gemma_moe_shared(2);
     let cfg = TextConfig::load(&dir).unwrap();
