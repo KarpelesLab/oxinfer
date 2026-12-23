@@ -443,6 +443,12 @@ struct PartCache {
     pending: std::collections::VecDeque<(usize, usize)>,
     loading: Option<(usize, usize)>,
     ready: Vec<(usize, usize)>,
+    /// The part the evictor is dropping (`Inner::evict_loop`): not to be marked in use meanwhile.
+    evicting: Option<(usize, usize)>,
+    /// With a device mapping the pages itself through this process's page tables
+    /// (`Inner::device_maps`): the parts whose pages are in those tables since they were last
+    /// dropped (`populate`).
+    mapped: std::collections::HashSet<(usize, usize)>,
     /// With an accelerator mapping the cached parts (`StreamHook::track_parts`): the parts let in
     /// (true) and out (false) since it last looked.
     log: Option<Vec<((usize, usize), bool)>>,
@@ -601,6 +607,16 @@ struct Inner {
     /// read-ahead does not touch their pages, which the device maps itself (on an M5 Max, touching
     /// cost the reader ~60 ms per GB: 0.69 -> 0.83 tok/s on Qwen3.8-27B Q2_K_P at 3 GB/s).
     device_reads: std::sync::atomic::AtomicBool,
+    /// A device reads the streamed units and parts in place through this process's page tables
+    /// (CUDA on a DGX Spark's GB10), which it does not fill itself: a page in the page cache but
+    /// not mapped here (cached by an earlier process, or by a read that did not touch it) reads
+    /// as other bytes there (Qwen3-30B-A3B's prompt, its file cached whole beforehand: the
+    /// device's GEMMs met values out of range, in every run). Each unit and part is then mapped
+    /// (`populate`) before the device reads it, once until it is dropped (`unit_mapped`,
+    /// `PartCache::mapped`).
+    device_maps: std::sync::atomic::AtomicBool,
+    /// Per unit: its pages are in this process's page tables since it was last dropped.
+    unit_mapped: Vec<std::sync::atomic::AtomicBool>,
     /// Evictions waiting for the evictor thread, and whether it is to stop (once they are done).
     evq: Mutex<(Vec<Evict>, bool)>,
     evcv: Condvar,
@@ -727,6 +743,11 @@ impl StreamHook {
     /// `Inner::device_reads`): then the read-ahead leaves mapping their pages to the device.
     pub fn set_device_reads(&self, on: bool) {
         self.s.inner.device_reads.store(on, Relaxed);
+    }
+    /// Tells the streamer that a device reads the streamed units and parts in place through
+    /// this process's page tables, which must then hold their pages (`Inner::device_maps`).
+    pub fn set_device_maps(&self, on: bool) {
+        self.s.inner.device_maps.store(on, Relaxed);
     }
     /// On-demand parts (MoE experts) of the model's unit `i`.
     pub fn part_count(&self, i: usize) -> usize {
@@ -925,6 +946,7 @@ impl Streamer {
             }
         }
         let n = order.len();
+        let n_units = built.len();
         let rate = AtomicU64::new(opts.flash_bytes_per_sec.map_or(0, f64::to_bits));
         let inner = Arc::new(Inner {
             rate,
@@ -953,6 +975,8 @@ impl Streamer {
             }),
             demand: std::sync::atomic::AtomicUsize::new(0),
             device_reads: std::sync::atomic::AtomicBool::new(false),
+            device_maps: std::sync::atomic::AtomicBool::new(false),
+            unit_mapped: (0..n_units).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             evq: Mutex::new((Vec::new(), false)),
             evcv: Condvar::new(),
         });
@@ -1100,6 +1124,8 @@ impl Streamer {
         if !st.in_use.contains(&p) {
             st.in_use.push(p);
         }
+        drop(st);
+        inner.map_unit(u);
     }
 
     fn need_parts(&self, u: usize, ids: &[usize]) {
@@ -1107,19 +1133,24 @@ impl Streamer {
         let Some(unit) = inner.units.get(u) else { return };
         part_trace(u, ids);
         let mut spans = Vec::new();
+        let mut marked = Vec::new();
         {
-            // A part the reader is fetching on a prediction is waited for, not read twice.
+            // A part the reader is fetching on a prediction is waited for, not read twice; one
+            // the evictor is dropping is waited for too, and the parts are marked in use under
+            // the lock it looks at, so that it never drops the pages of a part in use (a device
+            // reading them in place, `UnitGate::need_parts`, does not fault them back in as the
+            // host does: Qwen3-30B-A3B's streamed prompts on a DGX Spark read other bytes then).
             let mut st = inner.st.lock().unwrap();
-            while !st.stop {
+            let mut pc = loop {
                 let pc = inner.parts.lock().unwrap();
-                if !pc.loading.is_some_and(|k| k.0 == u && ids.contains(&k.1)) {
-                    break;
+                let busy = |k: Option<(usize, usize)>| k.is_some_and(|k| k.0 == u && ids.contains(&k.1));
+                if st.stop || !(busy(pc.loading) || busy(pc.evicting)) {
+                    break pc;
                 }
                 drop(pc);
                 st = inner.cv.wait(st).unwrap();
-            }
+            };
             drop(st);
-            let mut pc = inner.parts.lock().unwrap();
             pc.pending.retain(|k| !(k.0 == u && ids.contains(&k.1)));
             // A pass over most of the unit's parts (`release_parts`) leaves the order of the
             // cached ones as the passes before it left it: what it wants kept, it says
@@ -1131,6 +1162,7 @@ impl Streamer {
                     continue;
                 }
                 pc.in_use.push((u, p));
+                marked.push(p);
                 inner.c.parts.fetch_add(1, Relaxed);
                 if let Some(i) = pc.ready.iter().position(|&k| k == (u, p)) {
                     pc.ready.swap_remove(i);
@@ -1149,6 +1181,18 @@ impl Streamer {
         let t = Instant::now();
         inner.demand.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let missed = inner.load_spans(&spans, true, true);
+        if inner.device_maps.load(Relaxed) {
+            // (In use: the evictor leaves them, so they stay mapped until they are left.)
+            let new: Vec<usize> = {
+                let mut pc = inner.parts.lock().unwrap();
+                marked.into_iter().filter(|&p| pc.mapped.insert((u, p))).collect()
+            };
+            for p in new {
+                for sp in &unit.parts[p].spans {
+                    populate(sp.addr, sp.len, inner.page);
+                }
+            }
+        }
         inner.demand.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if missed > 0 {
             inner.c.stalls.fetch_add(1, Relaxed);
@@ -1579,12 +1623,18 @@ impl Inner {
                     }
                     Evict::Part(u, p) => {
                         {
-                            let pc = self.parts.lock().unwrap();
+                            let mut pc = self.parts.lock().unwrap();
                             if pc.in_use.contains(&(u, p)) || pc.entries.contains_key(&(u, p)) {
                                 continue;
                             }
+                            pc.evicting = Some((u, p));
                         }
-                        self.evict_part(u, p)
+                        let done = self.evict_part(u, p);
+                        self.parts.lock().unwrap().evicting = None;
+                        // (Under the lock `need_parts` waits with.)
+                        let _st = self.st.lock().unwrap();
+                        self.cv.notify_all();
+                        done
                     }
                 };
                 if !done && n < ATTEMPTS {
@@ -1620,11 +1670,23 @@ impl Inner {
     }
 
     fn evict_part(&self, u: usize, p: usize) -> bool {
+        self.parts.lock().unwrap().mapped.remove(&(u, p));
         self.evict_spans(&self.units[u].parts[p].inner)
     }
 
     fn evict(&self, u: usize) -> bool {
+        self.unit_mapped[u].store(false, Relaxed);
         self.evict_spans(&self.units[u].inner)
+    }
+
+    /// With a device mapping the pages through this process's page tables
+    /// ([`Self::device_maps`]): puts unit `u`'s pages in them, once until it is dropped.
+    fn map_unit(&self, u: usize) {
+        if self.device_maps.load(Relaxed) && !self.unit_mapped[u].swap(true, Relaxed) {
+            for sp in &self.units[u].spans {
+                populate(sp.addr, sp.len, self.page);
+            }
+        }
     }
 
     /// Brings unit `u` into the page cache (and this process's page tables) with `io_threads`
@@ -1845,6 +1907,7 @@ impl Inner {
             }
             let Job::Unit(job) = job else { unreachable!() };
             self.load(&self.units[self.order[job]], true);
+            self.map_unit(self.order[job]);
             self.c.io_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             let mut st = self.st.lock().unwrap();
             st.loaded[job] = true;
@@ -1878,6 +1941,15 @@ impl Throttle {
 }
 
 /// Reads one byte per page so the pages are mapped into this process.
+/// Puts the pages of `[addr, addr + len)` (inside a live read-only mapping) in this process's
+/// page tables, reading those not cached: `MADV_POPULATE_READ` on Linux, else a touch of each.
+fn populate(addr: usize, len: usize, page: usize) {
+    let a = addr & !(page - 1);
+    if !sys::populate(a, (addr + len).next_multiple_of(page) - a) {
+        touch(addr, len, page);
+    }
+}
+
 fn touch(addr: usize, len: usize, page: usize) {
     let mut s = 0u8;
     let mut a = addr;
@@ -2082,6 +2154,20 @@ mod sys {
         unsafe { madvise(addr as *mut c_void, len, MADV_WILLNEED) };
     }
 
+    /// Maps the pages of `[addr, addr + len)` (page-aligned) into this process's page tables
+    /// (`MADV_POPULATE_READ`, Linux 5.14 on); false where that is not done.
+    pub fn populate(_addr: usize, _len: usize) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            const MADV_POPULATE_READ: i32 = 22;
+            unsafe { madvise(_addr as *mut c_void, _len, MADV_POPULATE_READ) == 0 }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
+
     pub fn pread(f: &std::fs::File, s: Span, scratch: &mut Vec<u8>) {
         use std::os::unix::fs::FileExt;
         scratch.resize(s.len, 0);
@@ -2135,6 +2221,9 @@ mod sys {
     }
     pub fn advise(_f: &std::fs::File, _s: Span) {}
     pub fn willneed(_addr: usize, _len: usize) {}
+    pub fn populate(_addr: usize, _len: usize) -> bool {
+        false
+    }
     pub fn pread(_f: &std::fs::File, _s: Span, _scratch: &mut Vec<u8>) {}
     pub fn lock(_s: Span) -> bool {
         false
@@ -2634,6 +2723,110 @@ mod tests {
             assert!(st.bytes_read >= 3 * SZ as u64, "{st:?}");
             assert!(st.bytes_evicted >= SZ as u64, "{st:?}");
         }
+        drop(hook);
+        drop(s);
+        drop(files);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether every page of `[addr, addr + len)` is in this process's page tables
+    /// (`/proc/self/pagemap`, bit 63; readable without privileges).
+    #[cfg(target_os = "linux")]
+    fn mapped(addr: usize, len: usize) -> bool {
+        use std::os::unix::fs::FileExt;
+        let page = sys::page_size();
+        let f = std::fs::File::open("/proc/self/pagemap").unwrap();
+        let (a, e) = (addr / page, (addr + len).div_ceil(page));
+        let mut buf = vec![0u8; 8 * (e - a)];
+        f.read_exact_at(&mut buf, 8 * a as u64).unwrap();
+        buf.chunks(8).all(|w| u64::from_le_bytes(w.try_into().unwrap()) >> 63 == 1)
+    }
+
+    /// A device that reads the streamed memory through this process's page tables
+    /// (`set_device_maps`: CUDA on a DGX Spark, which reads other bytes from a page cached but
+    /// not mapped) finds a unit's pages and the parts it asked for mapped, though the file was
+    /// cached already (just written) and nothing read it through the mapping; without it they
+    /// stay unmapped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_maps_puts_units_and_parts_in_the_page_tables() {
+        const N: usize = 6;
+        const SZ: usize = 256 << 10;
+        let dir = crate::testdir::path("stream-device-maps");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut head = String::from("{");
+        for i in 0..N {
+            head += &format!(
+                "\"t{i}\":{{\"dtype\":\"U8\",\"shape\":[{SZ}],\"data_offsets\":[{},{}]}},",
+                i * SZ,
+                (i + 1) * SZ
+            );
+        }
+        head.pop();
+        head.push('}');
+        while !head.len().is_multiple_of(8) {
+            head.push(' ');
+        }
+        let mut bytes = (head.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(head.as_bytes());
+        bytes.extend((0..N * SZ).map(|i| (i * 7 + i / SZ) as u8));
+        std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let range = |i: usize| {
+            let b = files.bytes(&format!("t{i}")).unwrap();
+            (b.as_ptr() as usize, b.len())
+        };
+        // Unit 0: tensor 0 with tensors 1..5 as parts; unit 1: tensor 5. Nothing resident.
+        let units = vec![
+            UnitSpec {
+                name: "moe".into(),
+                ranges: vec![range(0)],
+                uses: 1.0,
+                parts: (1..N - 1).map(|i| vec![range(i)]).collect(),
+            },
+            UnitSpec {
+                name: "dense".into(),
+                ranges: vec![range(N - 1)],
+                uses: 1.0,
+                parts: Vec::new(),
+            },
+        ];
+        let opts = StreamOptions {
+            resident_bytes: Some(0),
+            part_cache_bytes: Some(4 * SZ as u64),
+            chunk_bytes: 64 << 10,
+            ..Default::default()
+        };
+        let s = Streamer::new(&[&files], units, opts).unwrap();
+        let hook = StreamHook::new(s.clone(), 0);
+        // (Inner pages: those of the tensor alone.)
+        let inner = |i: usize| {
+            let (a, l) = range(i);
+            let page = sys::page_size();
+            let a0 = a.next_multiple_of(page);
+            (a0, (a + l) / page * page - a0)
+        };
+        {
+            let _g = hook.enter(0);
+            hook.need_parts(0, &[0]);
+            let (a, l) = inner(1);
+            assert!(!mapped(a, l), "a cached part mapped without a device that needs it");
+        }
+        hook.set_device_maps(true);
+        {
+            let _g = hook.enter(1);
+            let (a, l) = inner(N - 1);
+            assert!(mapped(a, l), "the unit's pages are not in the page tables");
+        }
+        {
+            let _g = hook.enter(0);
+            hook.need_parts(0, &[1, 3]);
+            for p in [1, 3] {
+                let (a, l) = inner(p + 1);
+                assert!(mapped(a, l), "part {p}'s pages are not in the page tables");
+            }
+        }
+        s.shutdown();
         drop(hook);
         drop(s);
         drop(files);

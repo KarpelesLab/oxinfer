@@ -5435,10 +5435,15 @@ impl CudaBackend {
             pipe_ev: Default::default(),
             kv_pack: Default::default(),
             gate: match &g.gate {
-                Some(gt) if !units.is_empty() => Some(gt.weak().unwrap_or_else(|| {
-                    let gt = gt.clone();
-                    Box::new(move || Some(gt.clone()))
-                })),
+                Some(gt) if !units.is_empty() => {
+                    // (The device does not fill the host's page tables: the streamer maps what
+                    // it reads, `UnitGate::device_maps`.)
+                    gt.device_maps(true);
+                    Some(gt.weak().unwrap_or_else(|| {
+                        let gt = gt.clone();
+                        Box::new(move || Some(gt.clone()))
+                    }))
+                }
                 _ => None,
             },
             unit_events,
