@@ -7177,7 +7177,7 @@ mod tests {
             let (tt, qs, os, gs) = (t as u32, (nh * d) as u32, (nh * d) as u32, 0u32);
             for kn in kernels.split(',') {
                 let f = be.func(&format!("{kn}_{d}")).unwrap();
-                let two = kn == "dfattn2";
+                let two = kn.starts_with("dfattn2");
                 let hb = dfattn2_heads(nh, nkv);
                 if two {
                     assert_eq!(unsafe { be.cu.cuFuncSetAttribute(f, 8, dfattn2_shmem(d) as c_int) }, 0);

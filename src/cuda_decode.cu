@@ -2871,9 +2871,31 @@ __device__ __forceinline__ void dfattn_body(const float* q, const CT* kc, const 
         } else {
             __syncthreads();
         }
-        // The tile's keys and values (rows past plast as zeros) as f16.
-        for (unsigned int i = tid; i < KT * D / 4; i += 128) {
-            unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
+        // The tile's keys and values (rows past plast as zeros) as f16 (q8 rows: 8 values a
+        // thread, a load of their codes and one of their scale each).
+        constexpr unsigned int TV = sizeof(CT) == 1 ? 8 : 4;
+        for (unsigned int i = tid; i < KT * D / TV; i += 128) {
+            unsigned int r = i / (D / TV), c = TV * (i % (D / TV));
+            if constexpr (sizeof(CT) == 1) {
+                float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, b[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                if (k0 + r <= plast) {
+                    // (Widened exactly, then rounded to f16 as f32 rows are.)
+                    kv_ldr<8>(kv_head(kc, kv_row(k0 + r, p.ring), p.nkv, kvh, D), c, D, a);
+                    kv_ldr<8>(kv_head(vc, kv_row(k0 + r, p.ring), p.nkv, kvh, D), c, D, b);
+                }
+                for (int h = 0; h < 2; h++) {
+                    const float* x = a + 4 * h;
+                    const float* y = b + 4 * h;
+                    *(uint2*)&Ks[r * LD + c + 4 * h] = make_uint2(fa_pack(x[0], x[1]), fa_pack(x[2], x[3]));
+                    *(uint2*)&Vs[r * LD + c + 4 * h] = make_uint2(fa_pack(y[0], y[1]), fa_pack(y[2], y[3]));
+                    if constexpr (SPLIT) {
+                        *(uint2*)&Ks[LO + r * LD + c + 4 * h] =
+                            make_uint2(fa_pack(fa_lo(x[0]), fa_lo(x[1])), fa_pack(fa_lo(x[2]), fa_lo(x[3])));
+                        *(uint2*)&Vs[LO + r * LD + c + 4 * h] =
+                            make_uint2(fa_pack(fa_lo(y[0]), fa_lo(y[1])), fa_pack(fa_lo(y[2]), fa_lo(y[3])));
+                    }
+                }
+            } else {
             if constexpr (sizeof(CT) == 2 && !SPLIT) {
                 uint2 ku = make_uint2(0u, 0u), vu = ku;
                 if (k0 + r <= plast) {
@@ -2887,18 +2909,9 @@ __device__ __forceinline__ void dfattn_body(const float* q, const CT* kc, const 
             }
             float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), vv = kv;
             if (k0 + r <= plast) {
-                if constexpr (sizeof(CT) == 1) {
-                    // (q8 rows: widened exactly, then rounded to f16 as f32 rows are.)
-                    float a[4], b[4];
-                    kv_ldr<4>(kv_head(kc, kv_row(k0 + r, p.ring), p.nkv, kvh, D), c, D, a);
-                    kv_ldr<4>(kv_head(vc, kv_row(k0 + r, p.ring), p.nkv, kvh, D), c, D, b);
-                    kv = make_float4(a[0], a[1], a[2], a[3]);
-                    vv = make_float4(b[0], b[1], b[2], b[3]);
-                } else {
-                    size_t kr = kv_row(k0 + r, p.ring) * rs + kvh * D + c;
-                    kv = kv_ld4(kc + kr);
-                    vv = kv_ld4(vc + kr);
-                }
+                size_t kr = kv_row(k0 + r, p.ring) * rs + kvh * D + c;
+                kv = kv_ld4(kc + kr);
+                vv = kv_ld4(vc + kr);
             }
             *(uint2*)&Ks[r * LD + c] = make_uint2(fa_pack(kv.x, kv.y), fa_pack(kv.z, kv.w));
             *(uint2*)&Vs[r * LD + c] = make_uint2(fa_pack(vv.x, vv.y), fa_pack(vv.z, vv.w));
@@ -2907,6 +2920,7 @@ __device__ __forceinline__ void dfattn_body(const float* q, const CT* kc, const 
                     make_uint2(fa_pack(fa_lo(kv.x), fa_lo(kv.y)), fa_pack(fa_lo(kv.z), fa_lo(kv.w)));
                 *(uint2*)&Vs[LO + r * LD + c] =
                     make_uint2(fa_pack(fa_lo(vv.x), fa_lo(vv.y)), fa_pack(fa_lo(vv.z), fa_lo(vv.w)));
+            }
             }
         }
         __syncthreads();
@@ -3087,6 +3101,11 @@ __device__ __forceinline__ void fa_cpa16(void* dst, const void* src, unsigned in
     unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(n));
 }
+// 8 bytes (n of them read, the rest zeros), through the L1.
+__device__ __forceinline__ void fa_cpa8(void* dst, const void* src, unsigned int n) {
+    unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(a), "l"(src), "r"(n));
+}
 // CT unsigned short (`dfattn2h_D`, caches of half rows, `gpu_kv=f16`): the tiles arrive as they
 // are into two f16 buffers taken in turn (no staging nor rounding; within DFA2_SHM(D)).
 template <int D, typename CT = float>
@@ -3094,10 +3113,14 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os,
                                              unsigned int gs, unsigned int hb) {
     constexpr unsigned int LD = D + 8;
-    constexpr bool H = sizeof(CT) == 2;
+    constexpr bool H = sizeof(CT) == 2, Q = sizeof(CT) == 1;
+    constexpr unsigned int QB = kv_qb(D);
     extern __shared__ __align__(16) unsigned char fa2_smem[];
     float* Kf = (float*)fa2_smem;
     float* Vf = Kf + FA_K * D;
+    // (q8 rows' staging: FA_K head rows of keys, then of values, in the f32 buffers' room.)
+    unsigned char* kq = fa2_smem;
+    unsigned char* vq = kq + FA_K * QB;
     unsigned short* Ks = H ? (unsigned short*)fa2_smem : (unsigned short*)(Vf + FA_K * D);
     unsigned short* Vs = Ks + FA_K * LD;
     unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
@@ -3147,21 +3170,22 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
             asm volatile("cp.async.commit_group;");
             return;
         }
+        if constexpr (Q) {
+            // (q8 rows: their bytes as they are into the staging buffers, 8 a copy, rows past
+            // plast as zeros; `convert` widens them and rounds to f16 as f32 rows.)
+            for (unsigned int i = tid; i < FA_K * (QB / 8); i += 256) {
+                unsigned int r = i / (QB / 8), c = 8 * (i % (QB / 8));
+                bool in = k0 + r <= plast;
+                size_t row = in ? kv_row(k0 + r, p.ring) : 0;
+                fa_cpa8(kq + r * QB + c, (const unsigned char*)kv_head(kc, row, p.nkv, kvh, D) + c, in ? 8u : 0u);
+                fa_cpa8(vq + r * QB + c, (const unsigned char*)kv_head(vc, row, p.nkv, kvh, D) + c, in ? 8u : 0u);
+            }
+            asm volatile("cp.async.commit_group;");
+            return;
+        }
         for (unsigned int i = tid; i < FA_K * D / 4; i += 256) {
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
             bool in = k0 + r <= plast;
-            if constexpr (sizeof(CT) == 1) {
-                // (q8 rows: widened into the staging buffers by plain loads, rounded to f16 by
-                // `convert` as f32 rows.)
-                float a[4] = {0.f, 0.f, 0.f, 0.f}, b[4] = {0.f, 0.f, 0.f, 0.f};
-                if (in) {
-                    kv_ldr<4>(kv_head(kc, kv_row(k0 + r, p.ring), p.nkv, kvh, D), c, D, a);
-                    kv_ldr<4>(kv_head(vc, kv_row(k0 + r, p.ring), p.nkv, kvh, D), c, D, b);
-                }
-                *(float4*)(Kf + r * D + c) = make_float4(a[0], a[1], a[2], a[3]);
-                *(float4*)(Vf + r * D + c) = make_float4(b[0], b[1], b[2], b[3]);
-                continue;
-            }
             size_t off = in ? kv_row(k0 + r, p.ring) * rs + kvh * D + c : 0;
             fa_cpa16(Kf + r * D + c, kc + off, in ? 16u : 0u);
             fa_cpa16(Vf + r * D + c, vc + off, in ? 16u : 0u);
@@ -3173,6 +3197,18 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
             // (The other buffer pair, now in, is the one the MMAs read.)
             Ks = Ks == (unsigned short*)fa2_smem ? Vs + FA_K * LD : (unsigned short*)fa2_smem;
             Vs = Ks + FA_K * LD;
+            return;
+        }
+        if constexpr (Q) {
+            // (8 values a thread: a load of their codes and one of their scale.)
+            for (unsigned int i = tid; i < FA_K * D / 8; i += 256) {
+                unsigned int r = i / (D / 8), c = 8 * (i % (D / 8));
+                float a[8], b[8];
+                kv_ldr<8>(kq + r * QB, c, D, a);
+                kv_ldr<8>(vq + r * QB, c, D, b);
+                *(uint4*)&Ks[r * LD + c] = make_uint4(fa_pack(a[0], a[1]), fa_pack(a[2], a[3]), fa_pack(a[4], a[5]), fa_pack(a[6], a[7]));
+                *(uint4*)&Vs[r * LD + c] = make_uint4(fa_pack(b[0], b[1]), fa_pack(b[2], b[3]), fa_pack(b[4], b[5]), fa_pack(b[6], b[7]));
+            }
             return;
         }
         for (unsigned int i = tid; i < FA_K * D / 4; i += 256) {
