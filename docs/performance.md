@@ -12606,8 +12606,34 @@ pass (GEMMs 210 / 206 ms). Against transformers in float32 (`tools/ref_gemma3_vi
 `--last 8 --gen 24`) the soft tokens are 9.441e-4 from its values either way, the prompt's KL
 5.7e-6, 24/24 greedy tokens; `cuda::flux::unet::tests::vit_matches_reference` (heads of 72) rel L2
 2.6e-7 against float32 as before, and the FLUX.1 / SD3 / UNet flash tests (64, 128) as before.
-What is left in the attention: 72 of 96 channels used. Heads of 80 would need the products in
-16-wide steps and 10 output tiles over 4 warps: not done.
+What was left in the attention: 72 of 96 channels used.
+
+**Heads of 80 (December 24).** `flash_body` now takes any multiple of 16 in blocks of 64 queries
+(`u_attn80` in `cuda_unet.cu`), and the UNet sessions pad heads of 65 to 80 to 80 (Gemma 3's
+tower; SD 1.x has heads of 80 too, but its heads of 160 keep its passes off the device): the scores' last step is 16 wide (channels 64 to 79,
+where 96's 32-wide step adds the zero products of 80 to 95 to the same accumulators, which leaves
+them as they are), the queries and keys are read as 16-byte pieces dealt over all 256 threads, and
+the 10 output tiles go 3, 3, 2, 2 over a row's 4 warps. Every output channel is the same chain of
+products as with 96: the same bits. `cuda::flux::unet::tests::vit_matches_reference` now pads to 80
+and checks the pass padded to 96 gives the same bits (rel L2 2.62e-7 / 2.66e-7 / 2.56e-7 against
+float32, as with 96); the FLUX.1 / SD3 / UNet tests print the same numbers before and after (the
+64, 96 and 128 instances compile from the same code paths). `gemma3_vision_check --time` (the
+bee, 896x896, gemma-3-4b-it as ggml-org's Q4_K_M GGUF with its f16 `mmproj`: only the tower runs;
+the second and third passes, then 4 copies in one call), alternating the two paddings in one build
+(a switch of a test build), 3 runs each, the GPU otherwise idle:
+
+| Machine | Heads padded to 96 | to 80 | 4 images in one call (96 / 80) |
+|---|---|---|---|
+| RTX 5080 (mizuki) | 0.253-0.255 s | 0.243-0.254 s | 1.01-1.03 / 0.96-0.98 s |
+| RTX PRO 6000 (shiro) | 0.125-0.129 s | 0.122-0.123 s | 0.474-0.482 / 0.454-0.458 s |
+
+On the RTX 5080 with `OXINFER_GPU_PROFILE=1` the attention went from 198 to 182 ms of a profiled
+pass (GEMMs 163 ms both); the soft tokens are 3.519e-4 from the layer-by-layer path's with either
+padding. A split of the output tiles that gives every warp 5 of the 40 (16-row, 8-channel) tile
+products instead of up to 6 (each warp 3 tiles for one 16-row half, 2 for the other) measured the
+same (184 ms on the RTX 5080, 0.120-0.123 s a pass on the RTX PRO 6000): not kept. The scores'
+products went 48 to 40 words and the values' 12 to 10 tiles, but the rest of a step (the
+exponentials of 64 x 64 scores, the shared-memory traffic of P) does not shrink with the head.
 
 **Metal.** The tower runs layer by layer there, its attention `Backend::attention`, which took the
 flash kernel for heads of 64 and 128 only: heads of 72 went through per-head GEMMs (the scores of
