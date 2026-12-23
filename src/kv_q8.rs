@@ -63,10 +63,10 @@ fn quant_block(x: &[f32], q: &mut [u8]) -> u16 {
     d.to_bits()
 }
 
-/// Head rows of `hd` f32 values (`src`, whole rows) into q8 rows (`dst`, [`row_bytes`] each).
-pub(crate) fn quant_rows(dst: &mut [u8], src: &[f32], hd: usize) {
+/// [`quant_rows`]' loop, with `block` rounding each block.
+#[inline(always)]
+fn quant_rows_with(dst: &mut [u8], src: &[f32], hd: usize, block: impl Fn(&[f32; BLOCK], &mut [u8; BLOCK]) -> u16) {
     let rb = row_bytes(hd);
-    debug_assert!(fits(hd) && src.len().is_multiple_of(hd) && dst.len() == src.len() / hd * rb);
     for (o, s) in dst.chunks_exact_mut(rb).zip(src.chunks_exact(hd)) {
         let (codes, rest) = o.split_at_mut(hd);
         for (b, (q, x)) in codes
@@ -76,11 +76,155 @@ pub(crate) fn quant_rows(dst: &mut [u8], src: &[f32], hd: usize) {
             .zip(s.as_chunks::<BLOCK>().0)
             .enumerate()
         {
-            let d = quant_block(x, q);
+            let d = block(x, q);
             rest[2 * b..2 * b + 2].copy_from_slice(&d.to_le_bytes());
         }
         rest[hd / 16..].fill(0);
     }
+}
+
+/// [`quant_block`] with AVX-512 (two registers a block): the same scale and codes, a block
+/// with a NaN by [`quant_block`] itself.
+///
+/// # Safety
+/// The CPU has AVX-512F.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn quant_block_avx512(x: &[f32; BLOCK], q: &mut [u8; BLOCK]) -> u16 {
+    use std::arch::x86_64::*;
+    // SAFETY: 32 values in, 32 bytes out; AVX-512F per the contract.
+    unsafe {
+        let (a, b) = (_mm512_loadu_ps(x.as_ptr()), _mm512_loadu_ps(x.as_ptr().add(16)));
+        if _mm512_cmp_ps_mask(a, a, _CMP_UNORD_Q) | _mm512_cmp_ps_mask(b, b, _CMP_UNORD_Q) != 0 {
+            return quant_block(x, q);
+        }
+        let m = _mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b));
+        // (No NaN: the largest magnitude, as `quant_block`'s.)
+        let amax = _mm512_reduce_max_ps(m);
+        let d = half::f16::from_f32((amax / 127.0).min(65504.0));
+        let df = d.to_f32();
+        if df > 0.0 {
+            let (dv, lo, hi) = (_mm512_set1_ps(df), _mm512_set1_ps(-127.0), _mm512_set1_ps(127.0));
+            for (i, v) in [a, b].into_iter().enumerate() {
+                let r = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm512_div_ps(v, dv));
+                let c = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(r, lo), hi));
+                _mm_storeu_si128(q.as_mut_ptr().add(16 * i) as *mut __m128i, _mm512_cvtepi32_epi8(c));
+            }
+        } else {
+            q.fill(0);
+        }
+        d.to_bits()
+    }
+}
+
+/// [`quant_block`] with AVX2 (four registers a block): the same scale and codes, a block with a
+/// NaN by [`quant_block`] itself.
+///
+/// # Safety
+/// The CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn quant_block_avx2(x: &[f32; BLOCK], q: &mut [u8; BLOCK]) -> u16 {
+    use std::arch::x86_64::*;
+    // SAFETY: 32 values in, 32 bytes out; AVX2 per the contract.
+    unsafe {
+        let v: [__m256; 4] = std::array::from_fn(|i| _mm256_loadu_ps(x.as_ptr().add(8 * i)));
+        let nan = v
+            .iter()
+            .fold(_mm256_setzero_ps(), |n, &v| _mm256_or_ps(n, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v)));
+        if _mm256_movemask_ps(nan) != 0 {
+            return quant_block(x, q);
+        }
+        let sign = _mm256_set1_ps(-0.0);
+        let m = v
+            .iter()
+            .fold(_mm256_setzero_ps(), |m, &v| _mm256_max_ps(m, _mm256_andnot_ps(sign, v)));
+        let mut l = [0f32; 8];
+        _mm256_storeu_ps(l.as_mut_ptr(), m);
+        let amax = l.iter().fold(0f32, |a, &b| if b > a { b } else { a });
+        let d = half::f16::from_f32((amax / 127.0).min(65504.0));
+        let df = d.to_f32();
+        if df > 0.0 {
+            let (dv, lo, hi) = (_mm256_set1_ps(df), _mm256_set1_ps(-127.0), _mm256_set1_ps(127.0));
+            let c: [__m256i; 4] = std::array::from_fn(|i| {
+                let r = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_div_ps(v[i], dv));
+                _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(r, lo), hi))
+            });
+            // (The packs interleave the 128-bit lanes: put back in order.)
+            let p = _mm256_packs_epi16(_mm256_packs_epi32(c[0], c[1]), _mm256_packs_epi32(c[2], c[3]));
+            let p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            _mm256_storeu_si256(q.as_mut_ptr() as *mut __m256i, p);
+        } else {
+            q.fill(0);
+        }
+        d.to_bits()
+    }
+}
+
+/// [`quant_block`] with NEON (eight registers a block): the same scale and codes, a block with a
+/// NaN by [`quant_block`] itself.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn quant_block_neon(x: &[f32; BLOCK], q: &mut [u8; BLOCK]) -> u16 {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64; 32 values in, 32 bytes out.
+    unsafe {
+        let v: [float32x4_t; 8] = std::array::from_fn(|i| vld1q_f32(x.as_ptr().add(4 * i)));
+        // (A NaN is not equal to itself.)
+        let ok = v.iter().fold(vdupq_n_u32(!0), |m, &v| vandq_u32(m, vceqq_f32(v, v)));
+        if vminvq_u32(ok) == 0 {
+            return quant_block(x, q);
+        }
+        let m = v.iter().fold(vdupq_n_f32(0.0), |m, &v| vmaxq_f32(m, vabsq_f32(v)));
+        let amax = vmaxvq_f32(m);
+        let d = half::f16::from_f32((amax / 127.0).min(65504.0));
+        let df = d.to_f32();
+        if df > 0.0 {
+            let (dv, lo, hi) = (vdupq_n_f32(df), vdupq_n_f32(-127.0), vdupq_n_f32(127.0));
+            let c: [int32x4_t; 8] = std::array::from_fn(|i| vcvtq_s32_f32(vminq_f32(vmaxq_f32(vrndnq_f32(vdivq_f32(v[i], dv)), lo), hi)));
+            for h in 0..2 {
+                let a = vcombine_s16(vmovn_s32(c[4 * h]), vmovn_s32(c[4 * h + 1]));
+                let b = vcombine_s16(vmovn_s32(c[4 * h + 2]), vmovn_s32(c[4 * h + 3]));
+                vst1q_s8(q.as_mut_ptr().add(16 * h) as *mut i8, vcombine_s8(vmovn_s16(a), vmovn_s16(b)));
+            }
+        } else {
+            q.fill(0);
+        }
+        d.to_bits()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+fn quant_rows_avx512(dst: &mut [u8], src: &[f32], hd: usize) {
+    // SAFETY: AVX-512F (this function's features).
+    quant_rows_with(dst, src, hd, |x, q| unsafe { quant_block_avx512(x, q) })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn quant_rows_avx2(dst: &mut [u8], src: &[f32], hd: usize) {
+    // SAFETY: AVX2 (this function's features).
+    quant_rows_with(dst, src, hd, |x, q| unsafe { quant_block_avx2(x, q) })
+}
+
+/// Head rows of `hd` f32 values (`src`, whole rows) into q8 rows (`dst`, [`row_bytes`] each), in
+/// vector code where the CPU has it (a decode step's rows of every layer, 36 x 2 x 1,024 values
+/// for Qwen3-8B, took 0.45 ms of a 6.5 ms token on the RTX 5080's host in the scalar loop).
+pub(crate) fn quant_rows(dst: &mut [u8], src: &[f32], hd: usize) {
+    debug_assert!(fits(hd) && src.len().is_multiple_of(hd) && dst.len() == src.len() / hd * row_bytes(hd));
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx512() {
+        // SAFETY: AVX-512F, AVX2 and FMA were detected (the kernel set's level 3).
+        return unsafe { quant_rows_avx512(dst, src, hd) };
+    } else if crate::kernels::simd::avx2() {
+        // SAFETY: AVX2 and FMA were detected.
+        return unsafe { quant_rows_avx2(dst, src, hd) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    return quant_rows_with(dst, src, hd, quant_block_neon);
+    #[cfg(not(target_arch = "aarch64"))]
+    quant_rows_with(dst, src, hd, |x, q| quant_block(x, q))
 }
 
 /// A q8 head row's scale of block `b`.
@@ -505,6 +649,72 @@ mod tests {
         assert_eq!(q[145], 0);
         // Padding is zero.
         assert!(q[64 + 4..72].iter().all(|&b| b == 0));
+    }
+
+    /// The vector form of the rounding gives the scalar one's bytes: values over many scales,
+    /// halfway values, zeros, subnormals, infinities and NaNs.
+    #[test]
+    fn vector_rounding_matches_scalar() {
+        let hd = 128;
+        let mut seed = 9u64;
+        let mut x: Vec<f32> = (0..hd * 40)
+            .map(|i| rnd(&mut seed) * [1e-3f32, 0.1, 1.0, 30.0, 6e4, 1e7][i / 128 % 6])
+            .collect();
+        for (i, v) in x[hd..2 * hd].iter_mut().enumerate() {
+            *v = (i as f32 - 64.0) * 0.5;
+        }
+        x[2 * hd..2 * hd + 32].fill(0.0);
+        x[3 * hd] = 1e-40;
+        x[3 * hd + 33] = f32::INFINITY;
+        x[3 * hd + 70] = f32::NAN;
+        x[4 * hd + 32..4 * hd + 64].fill(f32::NAN);
+        x[5 * hd + 1] = -0.0;
+        let n = x.len() / hd * row_bytes(hd);
+        let (mut a, mut b) = (vec![0u8; n], vec![1u8; n]);
+        quant_rows(&mut a, &x, hd);
+        quant_rows_with(&mut b, &x, hd, |x, q| quant_block(x, q));
+        assert!(a == b, "the vector rounding differs from the scalar one");
+    }
+
+    /// Timing of the rounding (`cargo test --release --lib kv_q8::tests::quant_bench -- --ignored
+    /// --nocapture`): a decode step's rows of Qwen3-8B (36 layers, keys and values of 8 heads of
+    /// 128) pushed layer by layer into q8 and half caches, and the rounding alone.
+    #[test]
+    #[ignore]
+    fn quant_bench() {
+        let (n_kv, hd) = (8usize, 128usize);
+        let mut seed = 1u64;
+        let row: Vec<f32> = (0..n_kv * hd).map(|_| rnd(&mut seed)).collect();
+        for fmt in [crate::model::KvFmt::Q8, crate::model::KvFmt::F16, crate::model::KvFmt::F32] {
+            let mut cs: Vec<crate::model::LayerCache> = (0..36).map(|_| crate::model::LayerCache::new_fmt(n_kv, hd, fmt)).collect();
+            for c in cs.iter_mut() {
+                c.reserve(4096);
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..1000 {
+                for c in cs.iter_mut() {
+                    c.push(&row, &row, 1);
+                }
+            }
+            eprintln!("{fmt:?}: {:.1} us a step", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let x: Vec<f32> = (0..1 << 20).map(|_| rnd(&mut seed)).collect();
+        let mut q = vec![0u8; x.len() / hd * row_bytes(hd)];
+        for (name, f) in [
+            ("vector", quant_rows as fn(&mut [u8], &[f32], usize)),
+            ("scalar", |d: &mut [u8], s: &[f32], hd: usize| {
+                quant_rows_with(d, s, hd, |x, q| quant_block(x, q))
+            }),
+        ] {
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 {
+                f(&mut q, &x, hd);
+            }
+            eprintln!(
+                "{name}: {:.2} ns a value",
+                t0.elapsed().as_secs_f64() * 1e9 / (10.0 * x.len() as f64)
+            );
+        }
     }
 
     /// A reference in f64 over the widened rows.
