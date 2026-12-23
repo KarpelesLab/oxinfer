@@ -9,7 +9,9 @@
 //! the same offsets of slot `u % 2` at every step), so the plan's kernels are the prompt plan's
 //! own: the same launches as over device copies of the weights. A step's copies run on a
 //! stream of their own from page-locked host memory (the weights' pages registered with the
-//! driver, [`HostPins`]); per slot an event once its copy landed (`ready`, which the kernels'
+//! driver, [`HostPins`]; where the driver registers no read-only pages, a mapped file's on a
+//! GeForce card, through two page-locked buffers the host's threads copy each unit into
+//! first); per slot an event once its copy landed (`ready`, which the kernels'
 //! stream waits for before the unit's first op) and one once the kernels of the unit that
 //! read it ran (`done`, which the copy into it waits for). Unit `u + 1`'s copy is queued as
 //! unit `u`'s kernels are: it starts once unit `u - 1`'s kernels ran, and runs under unit
@@ -39,8 +41,11 @@ pub(super) struct CardStream {
     stream: *mut c_void,
     ready: [*mut c_void; 2],
     done: [*mut c_void; 2],
-    /// The host memory registered for the copies (None: the copies are from pageable memory).
+    /// The host memory registered for the copies; where it could not be (a mapped file's
+    /// read-only pages on a card that registers no read-only memory), page-locked buffers of
+    /// the slots' sizes the units are copied into on the host's threads first (`stage`).
     pins: Option<HostPins>,
+    stage: [*mut u8; 2],
 }
 
 struct CardUnit {
@@ -124,6 +129,7 @@ impl CardStream {
             ready: [std::ptr::null_mut(); 2],
             done: [std::ptr::null_mut(); 2],
             pins: None,
+            stage: [std::ptr::null_mut(); 2],
         };
         // SAFETY: the backend's context is current (the plan's build); the handles are freed
         // with the stream ([`Self::free`]).
@@ -141,6 +147,18 @@ impl CardStream {
             return None;
         }
         cs.pins = HostPins::new(&be.cu, &host);
+        if cs.pins.is_none() {
+            for (st, &n) in cs.stage.iter_mut().zip(&sizes) {
+                let mut p: *mut c_void = std::ptr::null_mut();
+                // SAFETY: page-locked host memory of the context, freed with the plan.
+                if unsafe { be.cu.cuMemAllocHost_v2(&mut p, n.max(256)) } != 0 {
+                    debug("card weights: no page-locked memory to stage the copies through");
+                    cs.free();
+                    return None;
+                }
+                *st = p as *mut u8;
+            }
+        }
         let sent: usize = cs.units.iter().flat_map(|u| &u.copies).map(|c| c.2).sum();
         debug(&format!(
             "card weights: {} units, {} MB sent a step into slots of {} and {} MB, {}",
@@ -149,9 +167,9 @@ impl CardStream {
             mb(sizes[0]),
             mb(sizes[1]),
             if cs.pins.is_some() {
-                "from page-locked memory"
+                "from the weights' pages, registered"
             } else {
-                "from pageable memory (registering the weights failed)"
+                "through page-locked buffers (registering the weights' pages failed)"
             }
         ));
         Some(cs)
@@ -252,13 +270,48 @@ impl CardStream {
         self.at = Default::default();
     }
 
-    /// Queues layer `k`'s copy into its slot: once the kernels that read the slot last ran.
+    /// Queues unit `k`'s copy into its slot: once the kernels that read the slot last ran.
+    /// Through a page-locked buffer (`stage`): the unit's weights copied into it on the
+    /// thread pool first, once the copy out of it before (unit `k - 2`'s) has landed, then one
+    /// copy of the buffer.
     fn send(&self, k: usize) -> bool {
         let Some(u) = self.units.get(k) else { return true };
         let s = k % 2;
         let cu = &self.cu;
+        let st = self.stage[s];
+        if !st.is_null() {
+            // SAFETY: the plan's event (unit `k - 2`'s copy out of the buffer, or none yet).
+            if unsafe { cu.cuEventSynchronize(self.ready[s]) } != 0 {
+                return false;
+            }
+            const PIECE: usize = 1 << 20;
+            let base = self.slots[s];
+            let pieces: Vec<(usize, usize, usize)> = u
+                .copies
+                .iter()
+                .flat_map(|&(d, h, n)| {
+                    (0..n)
+                        .step_by(PIECE)
+                        .map(move |a| (h + a, (d - base) as usize + a, PIECE.min(n - a)))
+                })
+                .collect();
+            let at = st as usize;
+            crate::pool::run(pieces.len(), &|j| {
+                let (h, o, n) = pieces[j];
+                // SAFETY: disjoint pieces of the page-locked buffer (the slot's layout), from
+                // the model's weights.
+                unsafe { std::ptr::copy_nonoverlapping(h as *const u8, (at + o) as *mut u8, n) };
+            });
+            let n = u.copies.iter().map(|&(d, _, n)| (d - base) as usize + n).max().unwrap_or(0);
+            // SAFETY: the buffer is the slot's layout, `n` bytes of it written above.
+            return unsafe {
+                cu.cuStreamWaitEvent(self.stream, self.done[s], 0) == 0
+                    && cu.cuMemcpyHtoDAsync_v2(base, st as *const c_void, n, self.stream) == Some(0)
+                    && cu.cuEventRecord(self.ready[s], self.stream) == 0
+            };
+        }
         // SAFETY: the plan's stream and events; the destinations inside slot `s`, the sources
-        // the model's weights (page-locked or not).
+        // the model's weights' registered pages.
         unsafe {
             cu.cuStreamWaitEvent(self.stream, self.done[s], 0) == 0
                 && u.copies
@@ -294,6 +347,12 @@ impl CardStream {
         for p in std::mem::take(&mut self.slots) {
             if p != 0 {
                 super::super::mem_free(cu, p);
+            }
+        }
+        for p in std::mem::replace(&mut self.stage, [std::ptr::null_mut(); 2]) {
+            if !p.is_null() {
+                // SAFETY: allocated by `new`, no copy out of it in flight (the stream above).
+                unsafe { cu.cuMemFreeHost(p as *mut c_void) };
             }
         }
         self.pins = None;
@@ -384,10 +443,15 @@ static PINNED: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, usize)
 const REGISTER_PORTABLE: u32 = 1;
 const REGISTER_READ_ONLY: u32 = 8;
 
-/// `OXINFER_CUDA_CARD_PIN=0`: the copies from pageable memory (no registration).
+/// `OXINFER_CUDA_CARD_PIN=0` (or [`super::super::set_card_pin`]): the copies through
+/// page-locked buffers (no registration).
 fn pin_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_CARD_PIN").map_or(true, |v| v != "0"))
+    match super::super::CARD_PIN.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ON.get_or_init(|| std::env::var("OXINFER_CUDA_CARD_PIN").map_or(true, |v| v != "0")),
+    }
 }
 
 impl HostPins {
@@ -440,7 +504,7 @@ impl HostPins {
                         }
                         if rc != Some(0) {
                             debug(&format!(
-                                "card weights: registering {} kB of host memory failed ({rc:?})",
+                                "card weights: registering {} kB of host memory at {p:#x} failed ({rc:?})",
                                 (end - p) >> 10
                             ));
                             drop(reg);

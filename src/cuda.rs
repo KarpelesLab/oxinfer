@@ -451,6 +451,16 @@ pub fn set_card(bytes: Option<u64>, hidden: u64) {
     CARD.store(bytes.unwrap_or(0), Ordering::Relaxed);
 }
 
+/// [`set_card_pin`]'s choice: 0 the default (`OXINFER_CUDA_CARD_PIN`), 1 on, 2 off.
+pub(crate) static CARD_PIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the prompt plans of a split's host layers send their weights from the weights' own
+/// pages registered with the driver (`Some(true)`), or through page-locked buffers the host
+/// copies them into (`Some(false)`); None: the default (tests).
+pub fn set_card_pin(on: Option<bool>) {
+    CARD_PIN.store(on.map_or(0, |o| if o { 1 } else { 2 }), Ordering::Relaxed);
+}
+
 /// Another process's passing use of [`set_card`]'s card (tests): once this process has
 /// allocated `after` bytes more, it holds all of the card's free memory but the reserve a
 /// weight's upload leaves beside it (so that weights find no room), until an allocation of

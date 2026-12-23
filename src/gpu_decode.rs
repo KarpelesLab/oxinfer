@@ -782,12 +782,16 @@ fn card_span_bytes(n: usize) -> usize {
     n.next_multiple_of(256)
 }
 
-/// The units a [`Graph::card`] plan sends its weights in, in op order: each the ops from one
-/// with weights to the next that would take the unit past the largest op's weights (so one
-/// op at least: a layer of routed experts is one op, its attention's matrices a unit before
-/// it). Consecutive units go to the plan's two slots in turn (a unit's copy runs under the
-/// one before's kernels), so the slots are as large as the largest of their units, not of a
-/// layer.
+/// The units a [`Graph::card`] plan sends its weights in, in op order: runs of the ops with
+/// weights, none past the largest op's weights (so one op at least). Consecutive units go to
+/// the plan's two slots in turn (a unit's copy runs under the one before's kernels), so the
+/// slots are as large as the largest of their units, not of a layer. Of two groupings, the
+/// one whose slots take less: each op joining the unit before while it fits (a dense layer's
+/// attention matrices together, its MLP's pair, its down projection with the next layer's
+/// first matrices), or with the ops of more than half the largest alone (a layer of routed
+/// experts alone in one slot, its attention's matrices in the other, where layers' experts of
+/// several sizes would put the next layer's attention with the smaller ones and the experts
+/// in both slots).
 pub(crate) fn card_units(g: &Graph) -> Vec<CardUnit> {
     let mut seen = std::collections::HashSet::new();
     let ops: Vec<(usize, Vec<(usize, usize)>)> = g
@@ -805,22 +809,32 @@ pub(crate) fn card_units(g: &Graph) -> Vec<CardUnit> {
         .collect();
     let bytes = |sp: &[(usize, usize)]| sp.iter().map(|&(_, n)| card_span_bytes(n)).sum::<usize>();
     let cap = ops.iter().map(|(_, sp)| bytes(sp)).max().unwrap_or(0);
-    let mut units: Vec<CardUnit> = Vec::new();
-    let mut used = 0usize;
-    for (i, sp) in ops {
-        let b = bytes(&sp);
-        match units.last_mut() {
-            Some(u) if used + b <= cap => {
-                u.spans.extend(sp);
-                used += b;
+    let group = |alone: bool| {
+        let mut units: Vec<CardUnit> = Vec::new();
+        let (mut used, mut sealed) = (0usize, false);
+        for (i, sp) in &ops {
+            let b = bytes(sp);
+            let big = alone && 2 * b > cap;
+            match units.last_mut() {
+                Some(u) if !sealed && !big && used + b <= cap => {
+                    u.spans.extend(sp.iter().copied());
+                    used += b;
+                }
+                _ => {
+                    units.push(CardUnit {
+                        start: *i,
+                        spans: sp.clone(),
+                    });
+                    used = b;
+                }
             }
-            _ => {
-                units.push(CardUnit { start: i, spans: sp });
-                used = b;
-            }
+            sealed = big;
         }
-    }
-    units
+        units
+    };
+    let (joined, alone) = (group(false), group(true));
+    let total = |u: &[CardUnit]| card_slots(u).iter().sum::<usize>();
+    if total(&alone) < total(&joined) { alone } else { joined }
 }
 
 /// The bytes of a card plan's two slots ([`card_units`]: the even units go to the first, the
@@ -3237,6 +3251,20 @@ mod hybrid_tests {
         // (The even units' slot holds the attention's, the odd ones' the experts'.)
         assert_eq!(card_slots(&units), [4 * 512, 16128]);
         assert_eq!(card_slot_bytes(Some(&g)), (4 * 512 + 16128) as u64);
+        // Layers of experts of two sizes: the next layer's attention joining the smaller
+        // experts would put experts in both slots; the experts alone keep them in one.
+        let mut g = card_scope(Graph::new);
+        g.buf(8);
+        let mid: &'static [u16] = vec![0u16; 6000].leak();
+        for l in [large, mid, large2] {
+            for c in chunks(vec![0u16; 1000].leak()) {
+                g.ops.push(lin(c));
+            }
+            g.ops.push(lin(l));
+        }
+        let units = card_units(&g);
+        assert_eq!(units.iter().map(|u| u.start).collect::<Vec<_>>(), vec![0, 4, 5, 9, 10, 14]);
+        assert_eq!(card_slots(&units), [4 * 512, 16128]);
     }
 
     #[test]

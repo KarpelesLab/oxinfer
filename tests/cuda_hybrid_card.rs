@@ -19,7 +19,8 @@
 //!
 //! Then a split the card's room decides (`cuda::set_card`, the tiny Qwen3 at 16 layers on a
 //! card that takes 8 of them with the card plan's buffers and slots counted): every plan found
-//! room, the prompt ran on the card plan, its logits the whole model's bits.
+//! room, the prompt ran on the card plan, its logits the whole model's bits; the same with the
+//! weights sent through page-locked buffers (`cuda::set_card_pin(Some(false))`).
 //!
 //! Skipped without a CUDA device. Its own test binary: it installs the process-wide backend.
 
@@ -272,6 +273,19 @@ fn host_layers_streamed_to_the_card() {
         "the prompt on the card plan"
     );
     assert_eq!(bits(&got), bits(&want), "the split on the card's room: the whole model's bits");
+    drop(m);
+    // The weights through page-locked buffers (where the driver registers no read-only pages).
+    oxinfer::cuda::set_card_pin(Some(false));
+    let m = load_qwen(&dense);
+    let ran = oxinfer::gpu::decode::card_tokens();
+    let (got, _) = run(&m, &pd, 0);
+    assert_eq!(
+        oxinfer::gpu::decode::card_tokens() - ran,
+        pd.len() as u64,
+        "staged: the prompt on the card plan"
+    );
+    assert_eq!(bits(&got), bits(&want), "staged: the whole model's bits");
+    oxinfer::cuda::set_card_pin(None);
     drop(m);
     oxinfer::cuda::set_card(None, 0);
     std::fs::remove_dir_all(&dir).ok();
