@@ -1014,6 +1014,12 @@ pub trait DecodePlan: Send + Sync {
     fn device_bytes(&self) -> Option<(usize, usize)> {
         None
     }
+    /// The bytes of the device copies of the KV caches that the sessions of this plan's model
+    /// hold now (all of that model's plans' sessions, not another model's); None where the
+    /// backend does not say (`kv_copies_held_by`).
+    fn kv_copies_held(&self) -> Option<u64> {
+        None
+    }
     /// Multi-token plans: runs the recurrent-state ops (Gated DeltaNet conv and rule) of the last
     /// step again over its first `keep` tokens, from `states` the caller put back as they were
     /// before that step (the inputs those ops read are kept in per-layer buffers), so a rewind
@@ -2160,6 +2166,16 @@ pub(crate) fn hybrid_split(
     let _ = take_alloc_failed();
     let counted = room.with_layers(layer);
     if counted.iter().sum::<u64>() + head + room.margin <= total {
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid room: {} MB besides the layers: the model's {} MB and the head's {} fit the card's {} MB ({} free): whole]",
+                room.margin >> 20,
+                counted.iter().sum::<u64>() >> 20,
+                head >> 20,
+                total >> 20,
+                free >> 20
+            );
+        }
         return None;
     }
     // (Weights the device holds already need no room: the free memory has them counted.)
@@ -2299,6 +2315,14 @@ pub(crate) fn hybrid_release<'b, 'c: 'b>(lins: impl IntoIterator<Item = &'b crat
         eprintln!("[hybrid: {} MB of the host layers' weights freed on the device]", freed >> 20);
     }
     freed
+}
+
+/// The bytes of the device copies of the keys and values of the sessions of `plan`'s model now
+/// ([`DecodePlan::kv_copies_held`]): what a split between host and device counts as its own
+/// copies' (another model's in the process grow apart). This process's sessions' in all where
+/// the backend does not say ([`kv_copies_held`]).
+pub(crate) fn kv_copies_held_by(plan: &dyn DecodePlan) -> u64 {
+    plan.kv_copies_held().unwrap_or_else(kv_copies_held)
 }
 
 /// The bytes of this process's sessions' device copies of their keys and values now (CUDA;

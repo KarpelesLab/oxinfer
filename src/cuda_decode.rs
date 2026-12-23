@@ -758,6 +758,8 @@ pub(super) struct CudaPlan<'b> {
     /// The KV caches' and recurrent states' shapes: plans of one model share a session's device
     /// copies (switching between the single- and multi-token plans keeps them).
     layout: u64,
+    /// The model whose sessions' KV copies a step of the plan makes ([`kv_owner`]).
+    owner: u64,
     /// Most tokens of a step.
     tokens: usize,
     /// Sessions share the arena: one step at a time.
@@ -2226,6 +2228,9 @@ impl Mirror {
 /// step (for a replay).
 struct CudaSlot {
     layout: u64,
+    /// [`CudaPlan::owner`] of the plan that made it: its KV copies' bytes count for that model
+    /// ([`KV_HELD_BY`]).
+    owner: u64,
     // A graph's copy nodes refer to the allocations of a particular session. CUDA can
     // reuse all their addresses when another session takes its place.
     generation: u64,
@@ -2281,6 +2286,48 @@ pub(super) fn kv_copies_bytes() -> usize {
     KV_HELD.load(Ordering::Relaxed)
 }
 
+/// The bytes of the device copies of the KV caches of the sessions of model `owner`
+/// ([`kv_owner`]) now.
+fn kv_copies_bytes_of(owner: u64) -> usize {
+    KV_HELD_BY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&owner)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// A session's KV copies of model `owner` take `add` bytes more and `sub` fewer: counted in
+/// [`KV_HELD`] and [`KV_HELD_BY`].
+fn kv_held(owner: u64, add: usize, sub: usize) {
+    if add == sub {
+        return;
+    }
+    KV_HELD.fetch_add(add, Ordering::Relaxed);
+    KV_HELD.fetch_sub(sub, Ordering::Relaxed);
+    let mut by = KV_HELD_BY.lock().unwrap_or_else(|p| p.into_inner());
+    let e = by.entry(owner).or_default();
+    *e = (*e + add).saturating_sub(sub);
+    if *e == 0 {
+        by.remove(&owner);
+    }
+}
+
+/// The model a graph's plans belong to, whose sessions' KV copies count together
+/// ([`DecodePlan::kv_copies_held`]): [`Graph::layout_key`], else the device copy of its first
+/// weight (as Metal's slots), else its caches' and states' shapes (`layout`).
+fn kv_owner(g: &Graph, layout: u64) -> u64 {
+    g.layout_key
+        .map(|k| k as u64)
+        .or_else(|| {
+            g.ops.iter().find_map(|op| match op {
+                Op::Linear { dev, .. } if !crate::gpu::decode::is_streamed(dev) => Some(*dev as *const crate::gpu::DeviceWeight as u64),
+                _ => None,
+            })
+        })
+        .unwrap_or(layout)
+}
+
 /// [`crate::gpu::decode::Slot::release_kv`].
 pub(super) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usize {
     s.downcast_mut::<CudaSlot>().map_or(0, CudaSlot::release_kv)
@@ -2298,6 +2345,9 @@ static KV_WAITS: AtomicU64 = AtomicU64::new(0);
 static KV_REGROWN: AtomicU64 = AtomicU64::new(0);
 /// The bytes of every session's KV copy now ([`CudaSlot::kv_bytes`]).
 static KV_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// [`KV_HELD`] per model ([`CudaSlot::owner`]): a split between host and device leaves room
+/// for its own sessions' copies to grow, not for another model's ([`kv_copies_bytes_of`]).
+static KV_HELD_BY: Mutex<std::collections::BTreeMap<u64, usize>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// The bytes of the first KV copy made (0: none yet).
 static KV_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2365,7 +2415,7 @@ impl CudaSlot {
         }
         let bytes = self.kv_bytes;
         super::mem_free(&self.cu, self.kv_arena);
-        KV_HELD.fetch_sub(bytes, Ordering::Relaxed);
+        kv_held(self.owner, 0, bytes);
         self.kv_arena = 0;
         self.kv_bytes = 0;
         for m in &mut self.kv {
@@ -2413,7 +2463,7 @@ impl Drop for CudaSlot {
             }
             if self.kv_arena != 0 {
                 super::mem_free(&self.cu, self.kv_arena);
-                KV_HELD.fetch_sub(self.kv_bytes, Ordering::Relaxed);
+                kv_held(self.owner, 0, self.kv_bytes);
             }
             for &p in self.states.iter().map(|(p, _)| p).chain(&self.snap) {
                 if p != 0 {
@@ -4821,6 +4871,7 @@ impl CudaBackend {
             be: self,
             id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
             layout,
+            owner: kv_owner(g, layout),
             tokens,
             lock: Mutex::new(()),
             owned,
@@ -5222,7 +5273,7 @@ impl CudaPlan<'_> {
             // step let go of its copy before (`await_kv_room`); batched rows did not.
             if arena.is_none() && slot.kv_arena != 0 {
                 super::mem_free(cu, slot.kv_arena);
-                KV_HELD.fetch_sub(slot.kv_bytes, Ordering::Relaxed);
+                kv_held(slot.owner, 0, slot.kv_bytes);
                 (slot.kv_arena, slot.kv_bytes) = (0, 0);
                 for m in slot.kv.iter_mut() {
                     (m.k, m.v, m.cap, m.synced, m.lo) = (0, 0, 0, 0, 0);
@@ -5273,11 +5324,13 @@ impl CudaPlan<'_> {
                 }
                 (m.k, m.v, m.cap, m.synced) = (k, v, cap, keep);
             }
-            if slot.kv_arena != 0 {
+            let old = if slot.kv_arena != 0 {
                 super::mem_free(cu, slot.kv_arena);
-                KV_HELD.fetch_sub(slot.kv_bytes, Ordering::Relaxed);
-            }
-            KV_HELD.fetch_add(bytes, Ordering::Relaxed);
+                slot.kv_bytes
+            } else {
+                0
+            };
+            kv_held(slot.owner, bytes, old);
             let _ = KV_FIRST.compare_exchange(0, bytes, Ordering::Relaxed, Ordering::Relaxed);
             slot.kv_arena = arena;
             slot.kv_bytes = bytes;
@@ -5388,6 +5441,7 @@ impl CudaPlan<'_> {
         if !matches!(slot.0.as_ref().and_then(|b| b.downcast_ref::<CudaSlot>()), Some(m) if m.layout == self.layout) {
             slot.0 = Some(Box::new(CudaSlot {
                 layout: self.layout,
+                owner: self.owner,
                 generation: SLOT_ID.fetch_add(1, Ordering::Relaxed),
                 kv: self
                     .ring
@@ -9269,6 +9323,10 @@ impl DecodePlan for CudaPlan<'_> {
 
     fn device_bytes(&self) -> Option<(usize, usize)> {
         Some((self.arena_bytes, self.kvout.1 * 4))
+    }
+
+    fn kv_copies_held(&self) -> Option<u64> {
+        Some(kv_copies_bytes_of(self.owner) as u64)
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
