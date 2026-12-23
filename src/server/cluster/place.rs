@@ -311,6 +311,98 @@ pub(crate) fn layer_work(dir: &std::path::Path) -> Option<crate::split::Cuts> {
     Some(crate::split::Cuts::glm5(&b, &cfg))
 }
 
+/// [`layer_work`], kept per checkpoint (by its `config.json`'s time): what a member says of
+/// the models it lists, at each state it sends ([`layer_work_json`]), without reading their
+/// headers again. A loop model whose files cannot be read yet (a download under way) is
+/// asked again.
+pub(crate) fn layer_work_cached(dir: &std::path::Path) -> Option<crate::split::Cuts> {
+    type Seen = Vec<(std::path::PathBuf, std::time::SystemTime, Option<crate::split::Cuts>)>;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+    let stamp = std::fs::metadata(dir.join("config.json")).and_then(|m| m.modified()).ok()?;
+    if let Some((_, _, c)) = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(p, t, _)| p == dir && *t == stamp)
+    {
+        return c.clone();
+    }
+    let looped = crate::config::model_type(dir).is_ok_and(|t| crate::glm5::is_model_type(&t))
+        && crate::glm5::Glm5Config::load(dir).is_ok_and(|c| c.looped.is_some());
+    let c = if looped { layer_work(dir) } else { None };
+    if looped && c.is_none() {
+        return None;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|(p, _, _)| p != dir);
+    if seen.len() >= 256 {
+        seen.remove(0);
+    }
+    seen.push((dir.to_path_buf(), stamp, c.clone()));
+    c
+}
+
+/// The most layers a member's `layer_work` is read with ([`layer_work_from`]).
+const MAX_LAYER_WORK: usize = 4096;
+
+/// [`Model::layer_work`] as a member says it of a model it lists (`models[].layer_work`,
+/// `disk[].layer_work`): `front`, `tail` (bytes), `held[]` and `work[]` (per layer) and `whole`
+/// (`[start, end]`: the layers that stay on one side; null when none). Members that do not
+/// know the field ignore it, and a model it is not said of is estimated from its bytes held.
+pub(crate) fn layer_work_json(c: &crate::split::Cuts) -> Value {
+    json!({
+        "front": c.front,
+        "tail": c.tail,
+        "held": c.held,
+        "work": c.work,
+        "whole": c.whole.as_ref().map(|r| [r.start, r.end]),
+    })
+}
+
+/// [`layer_work_json`] read back; None when it is not one (missing, of another shape, its
+/// layers not matching, its `whole` out of them).
+pub(crate) fn layer_work_from(v: &Value) -> Option<crate::split::Cuts> {
+    let list = |k: &str| -> Option<Vec<u64>> { v.get(k)?.as_array()?.iter().map(Value::as_u64).collect() };
+    let (held, work) = (list("held")?, list("work")?);
+    if held.is_empty() || held.len() != work.len() || held.len() > MAX_LAYER_WORK {
+        return None;
+    }
+    let whole = match v.get("whole") {
+        None | Some(Value::Null) => None,
+        Some(w) => {
+            let (a, b) = (w.get(0)?.as_u64()? as usize, w.get(1)?.as_u64()? as usize);
+            if a >= b || b > held.len() {
+                return None;
+            }
+            Some(a..b)
+        }
+    };
+    Some(crate::split::Cuts {
+        front: v.get("front")?.as_u64()?,
+        tail: v.get("tail")?.as_u64()?,
+        held,
+        work,
+        whole,
+    })
+}
+
+/// [`Model::layer_work`] of model `id` (files `source`) as the member whose state is `raw`
+/// says it: from its listed models, else from its cache's entries (as [`arch_in`]).
+pub(crate) fn layer_work_in(raw: &Value, id: &str, source: &str) -> Option<crate::split::Cuts> {
+    let rows = |k: &str| raw.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let of = |v: &Value| v.get("layer_work").and_then(layer_work_from);
+    rows("models")
+        .iter()
+        .filter(|m| m.get("id").and_then(Value::as_str) == Some(id))
+        .find_map(of)
+        .or_else(|| {
+            rows("disk")
+                .iter()
+                .filter(|d| matches!(d.get("model").and_then(Value::as_str), Some(x) if x == source || x == id))
+                .find_map(of)
+        })
+}
+
 /// The split of a model whose layers do not each run once ([`Model::layer_work`]): the cut a
 /// split makes ([`crate::split::share_cut`]: the allowed one nearest to the share at which
 /// both halves take the same time, `tf` and `tw` being a token's seconds on each were the

@@ -2960,6 +2960,17 @@ impl Peers {
         about.arch = std::iter::once(mine.clone())
             .chain(list.iter().filter_map(|p| p.raw()))
             .find_map(|raw| place::arch_in(&raw, model, &source));
+        // (GLM-5.4's looped layers once per cycle: from its files here, else as a member that
+        // has them says it.)
+        let work = local
+            .and_then(|m| api.models.local_path(&m.spec.id))
+            .and_then(|p| place::layer_work_cached(&p))
+            .or_else(|| {
+                std::iter::once(mine.clone())
+                    .chain(list.iter().filter_map(|p| p.raw()))
+                    .find_map(|raw| place::layer_work_in(&raw, model, &source))
+            });
+        let about = about.with_layer_work(work);
         let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             eprintln!("[peers: {model}: {}]", place::line(&about, &opts, &nodes, &place::POLICY));
@@ -3541,6 +3552,16 @@ pub(crate) fn node_json(api: &Api) -> Value {
             m["device"] = json!(s.details.as_ref().and_then(|d| d.device.as_deref()).map(crate::gpu::device_now));
             // (Its architecture, for the placement: which GPU backends decode it.)
             m["arch"] = json!(s.details.as_ref().and_then(|d| d.model_type.clone()));
+            // (What a token reads layer by layer, of a model whose layers do not each run once,
+            // GLM-5.4: the placement on members without its files counts its layer slots; loaded
+            // or not, its headers read once.)
+            if let Some(c) = api
+                .models
+                .local_path(&id)
+                .and_then(|p| super::cluster::place::layer_work_cached(&p))
+            {
+                m["layer_work"] = super::cluster::place::layer_work_json(&c);
+            }
             // For the other members' model lists: where a load by hand stands.
             let (state, load) = super::web::load_state(api, s);
             m["state"] = json!(state);

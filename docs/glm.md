@@ -376,6 +376,11 @@ was estimated at half the bytes on each side (a cut inside the loop) and a token
 held. On 150 GB of equal layers across two members of 100 GB, it now estimates the cut at
 layer 26 (51 GB and a quarter of the work on the front, 99 GB on the worker) and 0.74 times
 the speed the bytes held gave (0.37 tokens/s against 0.50 on CPU members) (`place_tests` `a_loop_model_counts_its_layer_slots`).
+A member that has the files says that work to the others with the model's row (`layer_work` of
+its `models[]` and `disk[]`: [Where a model goes](cluster.md#where-a-model-goes)), so a member
+without them (the order of the members for a request, the models panel, copies and moves of a
+loaded model) estimates it the same (`a_loop_models_layer_work_is_said_to_the_members`); a
+cluster whose members with the files are all of an older release still counts the bytes held.
 
 ### The DFlash-2 draft
 

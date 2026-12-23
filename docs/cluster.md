@@ -554,11 +554,11 @@ for static peers below. Members ignore fields they do not know.
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
 | `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models, from the moment their load begins), `held` (what it cannot unload now: models in use, a load under way, `tails`) and `limit` (the most its models may take with that: [Where a model goes](#where-a-model-goes)) |
 | `work[]` | the requests other servers sent here: `origin` (the name the sender gave it), `stage`, `tokens`, `idle_ms` (since its last sign of progress): what the sender's watch reads ([A member that takes a request and produces nothing](#a-member-that-takes-a-request-and-produces-nothing)) |
-| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `forwarded` (those of its requests other servers sent it, by the sending server's name for itself: each takes its own off the count), `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
+| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `forwarded` (those of its requests other servers sent it, by the sending server's name for itself: each takes its own off the count), `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out`, `arch` (the checkpoint's `model_type`), `layer_work` (of a model whose layers do not each run once: [Where a model goes](#where-a-model-goes)) |
 | `speed` | what the member measured of itself, null until it has: `cpu_gbps` (the rates of its CPU kernels per format, GB/s), `formats` (their names), `basis` ([Where a model goes](#where-a-model-goes)) |
 | `links[]` | the link this member uses to each other member: `id`, `rtt_us`, `bytes_per_sec`, `reverse` |
 | `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec` |
-| `disk[]` | the models in the cache: `model` (the name that loads it), `bytes`, `name` (the folder), `kind`, `audio_out` |
+| `disk[]` | the models in the cache: `model` (the name that loads it), `bytes`, `name` (the folder), `kind`, `audio_out`, `arch`, `layer_work` (as in `models[]`) |
 | `partial[]` | the cache folders that are not a model yet (an interrupted download): `name`, `bytes` |
 | `cache` | `free`, `total`: the disk of the cache (null where the system does not say) |
 | `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
@@ -982,6 +982,23 @@ cost = seconds until it can answer + work / speed
   same figure ranks it against one member that holds the model whole: a pair on a slow link
   loses to a slower member alone, and a member that holds the model whole is never half of a
   split.
+- **A model whose layers do not each run once** (GLM-5.4: its 28 looped layers run twice, 106
+  layer slots of 78 layers) is estimated by a token's work, not by the bytes held: a guessed
+  bytes-per-token figure scales by the work over the bytes held, the layers' fixed cost is
+  counted per slot, and a split's share is a share of that work at a cut outside the loop,
+  each member holding the bytes of its side ([GLM-5.4](glm.md#glm-54)). The work per layer is
+  read from the checkpoint's `config.json` and safetensors headers by a member that has its
+  files (once per checkpoint, again when its `config.json` changes), and said to the others with
+  the model's row: `layer_work` of `models[]` and of `disk[]` (`front` and `tail`: the
+  embeddings' and the head's bytes; `held[]` and `work[]`: per layer, its bytes and what a
+  token reads of them; `whole`: `[start, end)` of the layers a cut must not split, or null).
+  Every placement uses it: a request's split and the members' order for a request (from the
+  files when this member has them, else from the first member that says it), the models
+  panel's placements, other copies and moves of a loaded model. It is said only of such a
+  model: a member that does not know the field ignores it, and a model no member says it of
+  (all of them of an older release, or none with its files) is estimated from its bytes held,
+  as before. A `layer_work` whose lists differ in length, are empty or longer than 4096
+  layers, or whose `whole` is out of them, is not read.
 
 Costs within 10% of the best are equal (25% for a small model), so a figure that moves a
 little between two polls does not move a model. Equals are told apart by: a member that has

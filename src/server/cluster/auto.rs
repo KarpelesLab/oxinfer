@@ -601,7 +601,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     about.arch = crate::config::model_type(&dir).ok();
     about.link_bytes = split_token_bytes(&dir);
     // (GLM-5.4: its looped layers run once per cycle.)
-    let about = about.with_layer_work(place::layer_work(&dir));
+    let about = about.with_layer_work(place::layer_work_cached(&dir));
     let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
     // (`here`: the model was asked of this member and nobody else can be given it: the best
     // placement that has this member in front.)
@@ -1211,7 +1211,14 @@ fn placement_of(c: &Cluster, api: &Api, m: &registry::EntryStatus, members: &[(S
     let fetched = registry::auto_name(super::super::web::base_of(&m.spec.source));
     let mut about = place::Model::new(&m.spec.source, Some("chat"), &m.spec.options, files, need, fetched);
     about.arch = m.details.as_ref().and_then(|d| d.model_type.clone());
-    (about, nodes)
+    // (GLM-5.4's looped layers once per cycle: from its files here, else as a member that has
+    // them says it.)
+    let work = api
+        .models
+        .local_path(id)
+        .and_then(|p| place::layer_work_cached(&p))
+        .or_else(|| members.iter().find_map(|(_, raw)| place::layer_work_in(raw, id, &m.spec.source)));
+    (about.with_layer_work(work), nodes)
 }
 
 /// Where another copy of the loaded model `m` goes ([`replicas`]): the member, its name, and

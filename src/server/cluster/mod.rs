@@ -3165,8 +3165,19 @@ impl Cluster {
             // (Its architecture, for the placement: which GPU backends decode it,
             // [`crate::advisor::family_decodes`].)
             let arch = (kind == Some("chat")).then(|| arch_of(&e)).flatten();
+            // (What a token reads layer by layer, of a model whose layers do not each run once,
+            // GLM-5.4: [`place::layer_work_json`].)
+            let work = arch
+                .as_deref()
+                .filter(|a| crate::glm5::is_model_type(a))
+                .and_then(|_| place::layer_work_cached(&e.path))
+                .map(|c| place::layer_work_json(&c));
             for spec in e.specs() {
-                out.push(json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "arch": arch}));
+                let mut row = json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "arch": arch});
+                if let Some(w) = &work {
+                    row["layer_work"] = w.clone();
+                }
+                out.push(row);
             }
         }
         out.truncate(512);

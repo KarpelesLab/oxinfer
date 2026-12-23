@@ -294,6 +294,15 @@ fn places(seats: &[Seat], q: &Query) -> Ranked {
     // (What a split's token sends: from its configuration, when it is a path here.)
     let path = std::path::Path::new(q.source);
     model.link_bytes = path.is_absolute().then(|| super::auto::split_token_bytes(path)).flatten();
+    // (GLM-5.4's looped layers once per cycle: from its configuration and headers, when it is
+    // a path here, else as a member that has its files says it.)
+    let work = path.is_absolute().then(|| place::layer_work_cached(path)).flatten().or_else(|| {
+        seats
+            .iter()
+            .filter_map(|s| s.raw())
+            .find_map(|raw| place::layer_work_in(raw, q.id, files_of).or_else(|| place::layer_work_in(raw, q.id, q.source)))
+    });
+    let model = model.with_layer_work(work);
     // (This member is the first seat, and always answers.)
     let opts = place::rank(&model, &nodes, 0, q.purpose, &place::POLICY);
     let mut out: Vec<Place> = Vec::new();

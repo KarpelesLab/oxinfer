@@ -1586,6 +1586,7 @@ fn hostile_member_states_are_read_and_ranked() {
                     let _ = line(&m, &opts, &nodes, &POLICY);
                 }
                 let _ = arch_in(&st[0].1, "Qwen/Qwen3-32B", "Qwen/Qwen3-32B");
+                let _ = layer_work_in(&st[0].1, "Qwen/Qwen3-32B", "Qwen/Qwen3-32B");
             });
             if r.is_err() {
                 bad.push(format!("{p} = {v}"));
@@ -1677,4 +1678,92 @@ fn a_loop_model_counts_its_layer_slots() {
         work_share(&c, 150 * GB, None, None, 1.0, 1.0).map(|s| (s.0 * 1e3).round()),
         Some(250.0)
     );
+}
+
+/// A member that has a loop model's files says its layer work with the model's row
+/// (`models[].layer_work`, `disk[].layer_work`): a member without them reads it back and
+/// estimates the model as the one with its files does. A member that does not say it (an
+/// older one) leaves the model estimated from its bytes held, and what is not a layer work
+/// is not read as one.
+#[test]
+fn a_loop_models_layer_work_is_said_to_the_members() {
+    let layer = 146 * GB / 78;
+    let c = loop_cuts(layer);
+    let said = layer_work_json(&c);
+    let back = layer_work_from(&said).expect("it reads back");
+    assert_eq!(
+        (back.front, back.tail, &back.held, &back.work, &back.whole),
+        (c.front, c.tail, &c.held, &c.work, &c.whole)
+    );
+    // From a listed model's row, else from the cache's row of its files.
+    let id = "zai-org/GLM-5.4";
+    let listed = json!({"models": [{"id": "other", "layer_work": said}, {"id": id, "arch": "glm_loop", "layer_work": said}]});
+    assert!(layer_work_in(&listed, id, id).is_some());
+    assert!(layer_work_in(&listed, "another", "another").is_none());
+    let cached = json!({"models": [], "disk": [{"model": id, "arch": "glm_loop", "layer_work": said}]});
+    assert!(layer_work_in(&cached, "glm", id).is_some());
+    // An older member's state: nothing.
+    let old = json!({"models": [{"id": id, "arch": "glm_loop"}], "disk": [{"model": id}]});
+    assert!(layer_work_in(&old, id, id).is_none());
+    // What is not one.
+    let bad = |f: &dyn Fn(&mut Value)| {
+        let mut v = said.clone();
+        f(&mut v);
+        layer_work_from(&v).is_none()
+    };
+    assert!(bad(&|v| v["work"] = json!([1, 2])));
+    assert!(bad(&|v| v["held"] = json!([])));
+    assert!(bad(&|v| v["work"][3] = json!(-1)));
+    assert!(bad(&|v| v["whole"] = json!([54, 26])));
+    assert!(bad(&|v| v["whole"] = json!([26, 79])));
+    assert!(bad(&|v| v["whole"] = json!("26..54")));
+    assert!(bad(&|v| v["front"] = json!(null)));
+    assert!(bad(&|v| v["held"] = json!(vec![1; 5000])));
+    assert!(!bad(&|v| v["whole"] = json!(null)));
+    // The model as read from a member's state is estimated as from its files: the same split.
+    let plain = chat("org/loop-model", 150);
+    let here = plain.clone().with_layer_work(Some(c));
+    let there = plain.clone().with_layer_work(layer_work_in(&listed, id, id));
+    let none = plain.clone().with_layer_work(layer_work_in(&old, id, id));
+    assert!(none.layer_work.is_none() && none.decode.layers == plain.decode.layers);
+    let cpu = |id: &str, name: &str| Node {
+        id: id.into(),
+        name: name.into(),
+        ..far()
+    };
+    let mut n = vec![cpu("1a", "cpu-a"), cpu("2b", "cpu-b")];
+    link(&mut n, 0, 1, 200, 1_500_000_000, false);
+    with_files(&mut n, &[0, 1], 150 * GB);
+    let (a, _) = pick(&here, &n, 0, Purpose::Load);
+    let (b, l) = pick(&there, &n, 0, Purpose::Load);
+    let (a, b) = (chosen(&a).unwrap(), chosen(&b).unwrap());
+    assert!(a.with == b.with && a.share == b.share && a.speed == b.speed, "{l}");
+    assert!(b.why.contains("51 GB here, 99 GB there"), "{}", b.why);
+}
+
+/// The layer work a member says of a loop model's files it has: GLM-5.4's (a tiny one: a
+/// layer, two looped twice, a layer), from its headers, kept once read; none of GLM-5.3's.
+#[test]
+fn a_member_reads_a_loop_models_layer_work_from_its_files() {
+    let dir = crate::testdir::path("place-layer-work");
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::glm5::tiny::write_engine_loop_model_with(&dir, json!({}));
+    let c = layer_work_cached(&dir).expect("GLM-5.4's layer work");
+    assert_eq!(c.whole, Some(1..3));
+    assert_eq!(c.held.len(), 4);
+    let twice: Vec<u64> = c
+        .held
+        .iter()
+        .enumerate()
+        .map(|(l, &h)| if l == 1 || l == 2 { 2 * h } else { h })
+        .collect();
+    assert_eq!(c.work, twice);
+    let again = layer_work_cached(&dir).unwrap();
+    assert_eq!((again.held, again.work), (c.held.clone(), c.work.clone()));
+    let said = layer_work_from(&layer_work_json(&c)).unwrap();
+    assert_eq!((said.front, said.tail, said.whole), (c.front, c.tail, c.whole));
+    let plain = crate::testdir::path("place-layer-work-53");
+    std::fs::create_dir_all(&plain).unwrap();
+    crate::glm5::tiny::write_engine_model_with(&plain, false, json!({}));
+    assert!(layer_work_cached(&plain).is_none());
 }
