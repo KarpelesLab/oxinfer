@@ -541,6 +541,19 @@ pub fn kv_copies_bytes() -> usize {
     decode::kv_copies_bytes()
 }
 
+/// Whether a step's new keys and values come down as the device's copies hold them (half or
+/// q8 rows, for host caches of the copies' formats) from now on (tests; None: as
+/// `OXINFER_CUDA_KV_DOWN_HALF` says, on unless `0`).
+pub fn set_kv_down_half(on: Option<bool>) {
+    decode::set_kv_down_half(on)
+}
+
+/// How many steps (a chain's passes, batched rows' steps) brought their new keys and values
+/// down packed as the device's copies hold them, in this process (tests).
+pub fn kv_packed_steps() -> u64 {
+    decode::kv_packed_steps()
+}
+
 /// How many sessions have their recurrent states on the device only just now: a batched decode
 /// step left them there (`gpu::decode::Row::states_lazy`, a discrete card) and the host has not
 /// read them since (tests and benchmarks).

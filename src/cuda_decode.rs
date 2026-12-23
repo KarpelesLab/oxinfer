@@ -917,6 +917,9 @@ pub(super) struct CudaPlan<'b> {
     /// Events after each piece of logits coming down in pieces ([`CudaPlan::logits_piped`]),
     /// made at the first such step.
     pipe_ev: std::cell::RefCell<Vec<*mut c_void>>,
+    /// A step's new keys and values packed as the copies hold them ([`KvPack`]), made at the
+    /// first step that takes them.
+    kv_pack: std::cell::RefCell<KvPack>,
     /// Weight streaming ([`super::stream_units`], `Graph::units`): the streamer, the units in
     /// op order, and the events after streamed units ([`UnitRun`]). None / empty when every
     /// weight is the device's. The streamer is held weakly ([`UnitGate::weak`]): a plan a
@@ -1023,7 +1026,245 @@ impl StageJob {
 /// down as the step's f32 rows and are rounded (quantized) on the host (the same bits), as before.
 fn kv_down_half() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_KV_DOWN_HALF").map_or(true, |v| v != "0"))
+    match KV_DOWN_SET.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ON.get_or_init(|| std::env::var("OXINFER_CUDA_KV_DOWN_HALF").map_or(true, |v| v != "0")),
+    }
+}
+
+/// [`set_kv_down_half`]'s: 0 the environment's, 1 on, 2 off.
+static KV_DOWN_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether new keys and values come down as the copies hold them ([`kv_down_half`]) from now
+/// on, whatever `OXINFER_CUDA_KV_DOWN_HALF` says (None: as it says).
+pub(super) fn set_kv_down_half(on: Option<bool>) {
+    KV_DOWN_SET.store(on.map_or(0, |o| if o { 1 } else { 2 }), Ordering::Relaxed);
+}
+
+/// Steps (a chain's passes, batched rows' steps) whose new keys and values came down packed
+/// ([`KvPack`]), in this process.
+static KV_PACKED: AtomicU64 = AtomicU64::new(0);
+
+/// [`KV_PACKED`].
+pub(super) fn kv_packed_steps() -> u64 {
+    KV_PACKED.load(Ordering::Relaxed)
+}
+
+/// Ends the key of a step's graph whose last launch packs its new keys and values ([`KvPack`]).
+const KV_PACK_KEY: u64 = u64::MAX - 1;
+
+/// A cache's entry of `dkv_pack`'s table (`DKP`): its new keys' and values' f32 rows in the
+/// plan's arena, the bytes a token of the caches before it packs to, its heads, head dimension
+/// and format (0 f32, 1 half, 2 q8, as the copy's).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Dkp {
+    k: u64,
+    v: u64,
+    at: u32,
+    nkv: u32,
+    hd: u32,
+    fmt: u32,
+}
+
+/// The new keys and values of a step that is not a prompt's staged one, for host caches of the
+/// device copies' formats: packed on the device as the copies hold them (`dkv_pack`: half or q8
+/// head rows, the bits the copies have) and brought down so, half (q8: 0.27 times) the bytes of
+/// the f32 rows, into the host caches as they are (nothing to round or quantize on the host).
+/// `OXINFER_CUDA_KV_DOWN_HALF=0`: the f32 rows, rounded (quantized) on the host, as before.
+/// Made at the first such step of a plan (`state`: 0 not yet, 1 made, 2 not to be; `tries`:
+/// steps that found no memory for its buffers, 2 at most).
+#[derive(Default)]
+struct KvPack {
+    state: u8,
+    tries: u8,
+    f: usize,
+    /// The table (device: a [`Dkp`] per cache) and the packed rows (device, the plan's most
+    /// tokens' room).
+    tab: u64,
+    out: u64,
+    /// Page-locked memory they come down into.
+    host: usize,
+    /// Per cache, where its rows start in a token's bytes ([`Dkp::at`]), and a token's bytes.
+    at: Vec<usize>,
+    tok_bytes: usize,
+    /// Threads of a block (the widest head) and most head rows of a cache.
+    block: u32,
+    rows: u32,
+}
+
+impl KvPack {
+    fn free(&mut self, be: &CudaBackend) {
+        for p in [self.tab, self.out] {
+            if p != 0 {
+                super::mem_free(&be.cu, p);
+            }
+        }
+        if self.host != 0 {
+            unsafe { be.cu.cuMemFreeHost(self.host as *mut c_void) };
+        }
+        *self = KvPack {
+            state: 2,
+            ..Default::default()
+        };
+    }
+}
+
+/// Bytes of a head row of `hd` values as a copy of format `fmt` holds it.
+fn kv_fmt_row(fmt: KvFmt, hd: usize) -> usize {
+    match fmt {
+        KvFmt::F16 => 2 * hd,
+        KvFmt::Q8 => crate::kv_q8::row_bytes(hd),
+        _ => 4 * hd,
+    }
+}
+
+impl CudaPlan<'_> {
+    /// Whether a step brings its new keys and values down packed as the copies hold them
+    /// ([`KvPack`]): every host cache (`fmts`, in the plan's order) of its device copy's
+    /// format, not all of them f32, and the pack's buffers made (at the first such step; never
+    /// for a prompt's plan, whose long steps stage theirs ([`KvStager`]), nor one whose most
+    /// tokens pack to more than 16 MB).
+    fn kv_pack_on(&self, ms: &CudaSlot, fmts: impl Iterator<Item = KvFmt>) -> bool {
+        if !kv_down_half() || (self.pf.is_some() && !self.fast_mt) || self.kv.is_empty() || ms.kv.len() != self.kv.len() {
+            return false;
+        }
+        let (mut n, mut any) = (0usize, false);
+        for (m, f) in ms.kv.iter().zip(fmts) {
+            if m.fmt != f {
+                return false;
+            }
+            any |= f != KvFmt::F32;
+            n += 1;
+        }
+        n == self.kv.len() && any && self.kv_pack_ready()
+    }
+
+    /// [`KvPack`]'s buffers, made the first time (false: not to be).
+    fn kv_pack_ready(&self) -> bool {
+        let mut p = self.kv_pack.borrow_mut();
+        match p.state {
+            1 => return true,
+            2 => return false,
+            _ => p.state = 2,
+        }
+        let be = self.be;
+        let Some(f) = be.func("dkv_pack") else {
+            return false;
+        };
+        let (mut at, mut tok, mut tab, mut o) = (Vec::new(), 0usize, Vec::new(), 0usize);
+        let (mut block, mut rows) = (0usize, 0usize);
+        for (&(n, hd), &fmt) in self.kv.iter().zip(&self.kv_half) {
+            if hd == 0 || hd > 1024 || !hd.is_multiple_of(32) {
+                return false;
+            }
+            let tr = self.tokens * n * hd;
+            at.push(tok);
+            tab.push(Dkp {
+                k: self.kvout.0 + 4 * o as u64,
+                v: self.kvout.0 + 4 * (o + tr) as u64,
+                at: tok as u32,
+                nkv: n as u32,
+                hd: hd as u32,
+                fmt: match fmt {
+                    KvFmt::F16 => 1,
+                    KvFmt::Q8 => 2,
+                    _ => 0,
+                },
+            });
+            tok += 2 * n * kv_fmt_row(fmt, hd);
+            o += 2 * tr;
+            block = block.max(hd);
+            rows = rows.max(n);
+        }
+        let bytes = self.tokens * tok;
+        if bytes > 16 << 20 || o != self.kvout.1 {
+            return false;
+        }
+        // (No memory for them now: the next steps try again, twice.)
+        p.tries += 1;
+        if p.tries < 3 {
+            p.state = 0;
+        }
+        let Some(t) = be.alloc_zeroed(std::mem::size_of_val(&tab[..])) else {
+            return false;
+        };
+        let Some(out) = be.alloc_zeroed(bytes) else {
+            super::mem_free(&be.cu, t);
+            return false;
+        };
+        let mut h: *mut c_void = std::ptr::null_mut();
+        if unsafe { be.cu.cuMemAllocHost_v2(&mut h, bytes) } != 0 || !be.htod(t, &tab) {
+            if !h.is_null() {
+                unsafe { be.cu.cuMemFreeHost(h) };
+            }
+            super::mem_free(&be.cu, t);
+            super::mem_free(&be.cu, out);
+            return false;
+        }
+        *p = KvPack {
+            state: 1,
+            tries: 0,
+            f: f as usize,
+            tab: t,
+            out,
+            host: h as usize,
+            at,
+            tok_bytes: tok,
+            block: block as u32,
+            rows: rows as u32,
+        };
+        true
+    }
+
+    /// Launches `dkv_pack` over the new keys and values of a step of `t` tokens (rows).
+    fn kv_pack_launch(&self, t: usize) -> bool {
+        let p = self.kv_pack.borrow();
+        let (tab, out, t32) = (p.tab, p.out, t as u32);
+        self.be.launch(
+            p.f as F,
+            (self.kv.len() as u32, 2 * t as u32 * p.rows),
+            p.block,
+            &mut args![tab, out, t32],
+        )
+    }
+
+    /// The packed keys and values of a step of `t` tokens down into the page-locked buffer
+    /// (after the kernels before on the stream): their bytes, None when the copy failed.
+    fn kv_pack_down(&self, t: usize) -> Option<usize> {
+        let p = self.kv_pack.borrow();
+        let bytes = t * p.tok_bytes;
+        KV_PACKED.fetch_add(1, Ordering::Relaxed);
+        (unsafe { self.be.cu.cuMemcpyDtoH_v2(p.host as *mut c_void, p.out, bytes) } == 0).then_some(bytes)
+    }
+
+    /// The packed keys and values on the device, and a token's bytes of them.
+    fn kv_pack_out(&self) -> (u64, usize) {
+        let p = self.kv_pack.borrow();
+        (p.out, p.tok_bytes)
+    }
+
+    /// Into host cache `c` (plan cache `i`, of its copy's format) the packed keys and values of
+    /// rows `j .. j + n` of a step of `t` tokens, down already at `base` (None: the page-locked
+    /// buffer, [`Self::kv_pack_down`]), as they are.
+    ///
+    /// # Safety
+    /// `base` holds the step's `t` tokens' packed bytes.
+    unsafe fn kv_pack_put(&self, base: Option<usize>, i: usize, c: &mut crate::model::LayerCache, t: usize, j: usize, n: usize) {
+        let p = self.kv_pack.borrow();
+        let rb = self.kv[i].0 * kv_fmt_row(self.kv_half[i], self.kv[i].1);
+        let base = base.unwrap_or(p.host) + t * p.at[i];
+        let (dk, dv) = c.stage(n);
+        // SAFETY: the packed bytes hold cache `i`'s keys at `t * at[i]`, `t` rows of `rb`, then
+        // its values; the staged room has `n` positions of the cache's format, rows of `rb`
+        // bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping((base + j * rb) as *const u8, dk, n * rb);
+            std::ptr::copy_nonoverlapping((base + (t + j) * rb) as *const u8, dv, n * rb);
+            c.commit(n);
+        }
+    }
 }
 
 /// Threads of a [`KvStager`]: `OXINFER_CUDA_KV_STAGERS=N`, else a quarter of the pool's, 1 to 8.
@@ -1326,6 +1567,7 @@ impl Drop for CudaPlan<'_> {
             for e in self.pipe_ev.take() {
                 unsafe { self.be.cu.cuEventDestroy_v2(e) };
             }
+            self.kv_pack.borrow_mut().free(self.be);
             for &e in &self.unit_events {
                 unsafe { self.be.cu.cuEventDestroy_v2(e) };
             }
@@ -5086,6 +5328,7 @@ impl CudaBackend {
             chain_io: Default::default(),
             stage: std::cell::RefCell::new((std::ptr::null_mut(), 0)),
             pipe_ev: Default::default(),
+            kv_pack: Default::default(),
             gate: match &g.gate {
                 Some(gt) if !units.is_empty() => Some(gt.weak().unwrap_or_else(|| {
                     let gt = gt.clone();
@@ -8070,6 +8313,12 @@ impl CudaPlan<'_> {
             && rows_states_async_on())
         .then(|| rows.iter().map(|r| self.pinned_states(r.states)).collect())
         .flatten();
+        // (The rows' new keys and values packed as the copies hold them, [`KvPack`]: every row's
+        // host caches of their copies' formats.)
+        let pack = rows.iter().zip(&mss).all(|(r, &ms)| {
+            // SAFETY: as above.
+            self.kv_pack_on(unsafe { &*ms }, r.kv.iter().map(|c| c.fmt()))
+        });
         let graph_key = (self.pf.is_none() && !per_op && !per_row && rows_graph_on() && !self.graph_off.get()).then(|| {
             let mut k = vec![u64::MAX, end as u64, b as u64];
             for &ms in &mss {
@@ -8081,6 +8330,9 @@ impl CudaPlan<'_> {
             }
             // (The copy nodes' destinations.)
             k.extend(directs.iter().flatten().flatten().map(|&p| p as u64));
+            if pack {
+                k.push(KV_PACK_KEY);
+            }
             k
         });
         let replay = graph_key
@@ -8287,6 +8539,13 @@ impl CudaPlan<'_> {
                 }
             }
         }
+        if pack && !replayed && !self.kv_pack_launch(b) {
+            if recording {
+                give_up();
+            }
+            unsafe { be.cu.cuStreamSynchronize(self.copy_stream) };
+            return false;
+        }
         if units.as_mut().is_some_and(|u| !u.finish()) {
             return false;
         }
@@ -8438,6 +8697,36 @@ impl CudaPlan<'_> {
         // there into every row's caches in one parallel region (8 rows of Llama-3.2-1B: 0.5
         // MB, 75 us down into pageable memory and 100 us of appends one after the other
         // before).
+        if pack {
+            let Some(bytes) = self.kv_pack_down(b) else {
+                return false;
+            };
+            let tk = std::time::Instant::now();
+            for (j, r) in rows.iter_mut().enumerate() {
+                // SAFETY: as above.
+                let ms = unsafe { &mut *mss[j] };
+                for (i, (m, c)) in ms.kv.iter_mut().zip(r.kv.iter_mut()).enumerate() {
+                    // SAFETY: down just now.
+                    unsafe { self.kv_pack_put(None, i, c, b, j, 1) };
+                    c.kept = c.len;
+                    c.kept_k = c.len;
+                    m.synced = r.pos + 1;
+                }
+            }
+            if tr {
+                eprintln!(
+                    "[cuda decode step of {b} rows: ops {:.0} us, the head's rows, states and caches {:.0} us (logits {:.0}, states {:.0}, new keys and values down ({:.3} MB, as the copies hold them) {:.0} and into the caches {:.0})]",
+                    (t1 - t0).as_secs_f64() * 1e6,
+                    t1.elapsed().as_secs_f64() * 1e6,
+                    (tl - t1).as_secs_f64() * 1e6,
+                    (ts - tl).as_secs_f64() * 1e6,
+                    bytes as f64 / 1e6,
+                    (tk - ts).as_secs_f64() * 1e6,
+                    tk.elapsed().as_secs_f64() * 1e6
+                );
+            }
+            return true;
+        }
         let kvb = self.kvout.1 * 4;
         let pinned = if kvb > 0 && !super::integrated() && stage_on() {
             match self.staged(self.kvout.0, kvb) {
@@ -8839,12 +9128,18 @@ impl CudaPlan<'_> {
         // (Steps of several tokens: the decode plans', not a prompt's, whose checks may decline
         // a step; the states' copies down as copy nodes of the graph.)
         let graph_t = t == 1 || (t <= GRAPH_MAX_T && self.pf.is_none() && mt_graph_on());
+        // (The new keys and values packed as the copies hold them for host caches of their
+        // formats, [`KvPack`]: the pack's launch the step's last, and in its graph.)
+        let pack = stager.is_none() && !s.scratch && self.kv_pack_on(ms, s.kv.iter().map(|c| c.fmt()));
         let graph_key = (graph_t && !per_op && stager.is_none() && !self.graph_off.get()).then(|| {
             let mut k = vec![ms.generation, end as u64, t as u64, queue as u64];
             k.extend(ms.kv.iter().flat_map(|m| [m.k, m.v]));
             k.extend((0..ms.states.len()).map(|i| ms.state(i)));
             if queue {
                 k.extend(direct.iter().flatten().map(|&p| p as u64));
+            }
+            if pack {
+                k.push(KV_PACK_KEY);
             }
             k
         });
@@ -8986,6 +9281,15 @@ impl CudaPlan<'_> {
                     queued += 1;
                 }
             }
+        }
+        if pack && !replayed && !self.kv_pack_launch(t) {
+            if recording {
+                if let Some(exec) = be.graph_end() {
+                    be.graph_free(exec);
+                }
+                self.graph_off.set(true);
+            }
+            return false;
         }
         if units.as_mut().is_some_and(|u| !u.finish()) {
             return false;
@@ -9189,6 +9493,30 @@ impl CudaPlan<'_> {
             }
             return true;
         }
+        if pack {
+            let t4 = std::time::Instant::now();
+            let Some(bytes) = self.kv_pack_down(t) else {
+                return false;
+            };
+            let t5 = std::time::Instant::now();
+            for (i, (m, c)) in ms.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
+                // SAFETY: down just now.
+                unsafe { self.kv_pack_put(None, i, c, t, 0, t) };
+                c.kept = c.len;
+                c.kept_k = c.len;
+                m.synced = pos + t;
+            }
+            if tr {
+                eprintln!(
+                    "[cuda decode step t={t}: the new keys and values ({:.3} MB, as the copies hold them) down in {:.0} us, into the session's caches in {:.0} us]",
+                    bytes as f64 / 1e6,
+                    (t5 - t4).as_secs_f64() * 1e6,
+                    t5.elapsed().as_secs_f64() * 1e6
+                );
+            }
+            return true;
+        }
+        let t4 = std::time::Instant::now();
         let mut kvo_vec = Vec::new();
         let kvo: &mut [f32] = if self.kv_pinned.is_null() {
             kvo_vec.resize(self.kvout.1, 0f32);
@@ -9197,7 +9525,6 @@ impl CudaPlan<'_> {
             // SAFETY: `kvout.1` floats of pinned memory owned by the plan; steps hold its lock.
             unsafe { std::slice::from_raw_parts_mut(self.kv_pinned, self.kvout.1) }
         };
-        let t4 = std::time::Instant::now();
         if !kvo.is_empty() && !dtoh(kvo, self.kvout.0) {
             return false;
         }
@@ -9223,7 +9550,7 @@ impl CudaPlan<'_> {
             c.kept = c.len;
             c.kept_k = c.len;
         }
-        if tr && t > 1 {
+        if tr {
             // (What the host does of a pass after the kernels: a prompt's time past them.)
             eprintln!(
                 "[cuda decode step t={t}: the new keys and values ({:.1} MB) down in {:.0} us, into the session's caches in {:.0} us]",

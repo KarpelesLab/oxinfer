@@ -868,6 +868,30 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, void* kc, void*
     }
 }
 
+// A step's new keys and values (the f32 rows of `kout` / `vout`) as the device's copies hold them
+// (`kv_put`: half or q8 head rows, f32 rows as they are), for host caches of the copies' formats:
+// fewer bytes down and nothing to round on the host, the bits the copies have. One entry per cache:
+// its keys' and values' rows (t tokens of nkv head rows of hd), its format, and the bytes a token of
+// the caches before it packs to (`at`): cache c's keys from t at, its values after them. grid
+// (caches, 2 t nkv: a head row each, keys first), a thread per dimension (whole warps, as `dqk_rope`'s
+// blocks: q8 rows' scales by shuffles over blocks of 32).
+struct DKP { const float* k; const float* v; unsigned int at, nkv, hd, fmt; };
+extern "C" __global__ void dkv_pack(const DKP* tab, unsigned char* out, unsigned int t) {
+    const DKP e = tab[blockIdx.x];
+    unsigned int r = blockIdx.y, i = threadIdx.x, n = t * e.nkv, hd = e.hd;
+    if (r >= 2 * n || i >= hd) return;
+    unsigned int part = r / n, j = r % n;
+    float v = (part ? e.v : e.k)[(size_t)j * hd + i];
+    unsigned int rb = e.fmt == 2 ? kv_qb(hd) : hd * (e.fmt == 1 ? 2 : 4);
+    unsigned char* row = out + (size_t)t * e.at + ((size_t)part * n + j) * rb;
+    if (e.fmt == 2) {
+        kv_q8_put(row, hd, i, v);
+        // (The padding past the scales: zeros, as the host's rows have it.)
+        if (i < rb - hd - hd / 16) row[hd + hd / 16 + i] = 0;
+    } else if (e.fmt == 1) ((unsigned short*)row)[i] = kv_f2h(v);
+    else ((float*)row)[i] = v;
+}
+
 // ---- Attention of one query per head over cache positions lo .. len - 1 (len = sp[0] + 1, lo from
 // the window). A block of 8 warps per (G query heads sharing a KV head, chunk of keys); warp w
 // takes blocks of 32 keys (`dattn_body`).

@@ -568,6 +568,10 @@ impl CudaPlan<'_> {
         self.await_kv_room(slot, pos0, 1);
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let ms = self.slot(slot)?;
+        // (Each pass's new keys and values packed as the copies hold them for host caches of
+        // their formats, [`KvPack`]: the pack's launch the pass's last, and in its graph.)
+        let pack = self.kv_pack_on(ms, kv.iter().map(|c| c.fmt()));
+        let (pack_out, pack_tok) = self.kv_pack_out();
         let mut rt = self.chain_rt.borrow_mut();
         let cu = &be.cu;
         // Page-locked memory, per pass parity: the step parameters (16 bytes), the token (16), the
@@ -728,6 +732,9 @@ impl CudaPlan<'_> {
                 key.extend([u64::MAX, (k % 2) as u64]);
                 key.extend(rt.snap.iter().copied());
             }
+            if pack {
+                key.push(KV_PACK_KEY);
+            }
             key
         };
         let io_of = |ms: &CudaSlot, k: usize| -> (Vec<u64>, Vec<u64>) {
@@ -818,6 +825,7 @@ impl CudaPlan<'_> {
                         }
                         self.after_op(op, 1);
                     }
+                    ok = ok && (!pack || self.kv_pack_launch(1));
                     let made = be.graph_end();
                     match (ok, made) {
                         (true, Some(x)) => {
@@ -847,7 +855,7 @@ impl CudaPlan<'_> {
                         let ok = self.launch_tokens(op, ms, 1);
                         self.after_op(op, 1);
                         ok
-                    })
+                    }) && (!pack || self.kv_pack_launch(1))
                 }
             };
             *self.chain_io.borrow_mut() = None;
@@ -885,8 +893,11 @@ impl CudaPlan<'_> {
                 && unsafe {
                     cu.cuMemcpyDtoHAsync_v2(at(k, 16) as *mut c_void, tok_out, 4, std::ptr::null_mut()) == 0
                         && (kv_bytes == 0
-                            || cu.cuMemcpyDtoHAsync_v2(at(k, 32 + cs_bytes) as *mut c_void, self.kvout.0, kv_bytes, std::ptr::null_mut())
-                                == 0)
+                            || if pack {
+                                cu.cuMemcpyDtoHAsync_v2(at(k, 32 + cs_bytes) as *mut c_void, pack_out, pack_tok, std::ptr::null_mut())
+                            } else {
+                                cu.cuMemcpyDtoHAsync_v2(at(k, 32 + cs_bytes) as *mut c_void, self.kvout.0, kv_bytes, std::ptr::null_mut())
+                            } == 0)
                         && cu.cuEventRecord(rt.events[k % 2], std::ptr::null_mut()) == 0
                 }
         };
@@ -956,15 +967,23 @@ impl CudaPlan<'_> {
             let mut o = 0;
             for (i, (m, c)) in ms.kv.iter_mut().zip(kv.iter_mut()).enumerate() {
                 let row = self.kv[i].0 * self.kv[i].1;
-                // SAFETY: pass k has completed: its keys and values are in parity k % 2.
-                let (kr, vr) = unsafe {
-                    let base = at(k, 32 + cs_bytes) as *const f32;
-                    (
-                        std::slice::from_raw_parts(base.add(o), row),
-                        std::slice::from_raw_parts(base.add(o + row), row),
-                    )
-                };
-                c.push(kr, vr, 1);
+                if pack {
+                    if i == 0 {
+                        KV_PACKED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // SAFETY: pass k has completed: its packed keys and values are in parity k % 2.
+                    unsafe { self.kv_pack_put(Some(at(k, 32 + cs_bytes) as usize), i, c, 1, 0, 1) };
+                } else {
+                    // SAFETY: pass k has completed: its keys and values are in parity k % 2.
+                    let (kr, vr) = unsafe {
+                        let base = at(k, 32 + cs_bytes) as *const f32;
+                        (
+                            std::slice::from_raw_parts(base.add(o), row),
+                            std::slice::from_raw_parts(base.add(o + row), row),
+                        )
+                    };
+                    c.push(kr, vr, 1);
+                }
                 c.kept = c.len;
                 c.kept_k = c.len;
                 m.synced = pos + 1;
