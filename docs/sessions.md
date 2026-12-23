@@ -82,8 +82,8 @@ prompt cache location, mapping a file instead of copying it or touching a file's
 does not change its identity.
 
 **KV cache precision.** A snapshot's footer says what its attention caches hold (`kv`: `f16`,
-`f32` or `mixed`; each cache's sections say it too, `name.k` / `name.v` or `name.kh` /
-`name.vh`, `SnapReader::kv_precision`). The `kv_cache` option is in the fingerprint, but the
+`f32`, `q8` or `mixed`; each cache's sections say it too, `name.k` / `name.v`, `name.kh` /
+`name.vh` or `name.kq` / `name.vq`, `SnapReader::kv_precision`). The `kv_cache` option is in the fingerprint, but the
 default it stands for is not: GPU sessions keep half host caches beside half device copies
 since December 22 ([Half host caches](performance.md#half-host-caches-beside-half-device-copies-december-22)),
 so a prompt-cache entry an older build wrote has f32 caches under the key a half session now
@@ -94,8 +94,12 @@ caches, the host layers of a split or a short pass, are the host's f32 results r
 what a pass over half caches gives: within the half caches' effect, KL about 2e-4.) The other
 way is refused: half rows into a session of f32 caches (a session made on the host, `kv_cache`
 left to a default that differs) would be widened, not the rows that session computes; the
-restore fails (`its KV caches are half precision, this session's f32`), the prompt cache drops
+restore fails (`its KV caches are f16, not this session's precision`), the prompt cache drops
 the entry and the prompt is read again (`engine::tests::snapshot_kv_precision_recorded_f32_rounded_half_refused`).
+q8 caches (`kv_cache=q8`, `gpu_kv=q8`, [8-bit KV caches](performance.md#8-bit-kv-caches-december-23))
+take f32 rows quantized as the device quantizes them, and refuse half rows (rounding rounded rows
+again is not what a q8 session computes); q8 rows are refused by f32 and half caches
+(`engine::tests::snapshot_kv_q8_recorded_quantized_mismatches_refused`).
 
 To keep startup fast for streamed models, the engine hashes all bytes of each checkpoint
 shard up to 8 MiB. For larger shards it hashes the length and 17 evenly spaced 4 KiB samples

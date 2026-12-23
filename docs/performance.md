@@ -1644,7 +1644,149 @@ GB10 with both thresholds at 0 (every attention on the long path).
 
 (Left: the f16 rows at 64 query heads over 8 KV heads read 534 GB/s at 32k on the RTX 5080
 against 698 at 32 heads: twice the arithmetic per byte. Past the GB10's rate, a step's attention
-shrinks only with fewer bytes: 8-bit KV rows.)
+shrinks only with fewer bytes: 8-bit KV rows, since opt-in: [8-bit KV caches](#8-bit-kv-caches-december-23).)
+
+## 8-bit KV caches (December 23)
+
+Opt-in: `gpu_kv=q8` (`--gpu-kv q8`, `OXINFER_GPU_KV=q8`) keeps CUDA's copies of the attention
+caches as q8 rows, and `kv_cache=q8` (`--kv-cache q8`) the host's (also asking the device for q8
+copies unless `gpu_kv` is set). The host's caches follow the device's format by default, as half
+ones do ([Half host caches](#half-host-caches-beside-half-device-copies-december-22)). The
+default stays half rows: see the choice below.
+
+- **Format** (`src/kv_q8.rs`). Each head row (a position's keys, or values, of one KV head) is
+  `hd` int8 codes, then a half scale per block of 32, padded to 8 bytes: 136 bytes for heads of
+  128 (1.0625 bytes a value; 72 for 64, 272 for 256, 544 for 512), the layout of llama.cpp's
+  `q8_0` per block with the scales after the codes. A block's scale is `amax / 127` rounded to
+  half, its codes `x / d` rounded to nearest even and clamped to +-127 (both divisions IEEE).
+  Head rows that are not whole blocks of 32 keep half rows; QSA caches and `gpu_exact` plans
+  keep f32 ones, as before. Metal keeps half rows (no q8 kernels there yet).
+- **Writes.** The RoPE kernels (`dqk_rope*`) quantize a block of 32 by warp shuffles as they write
+  the copy; the host quantizes a step's f32 rows the same way (`kv_q8::quant_rows`, in vector code:
+  AVX-512, AVX2, NEON), or takes the copy's q8 rows down as they are (prompt steps): the host's rows
+  are the device's bits whichever way a row came, so a session saved, read back and copied up
+  again decodes on with the same bits (`tests/cuda_q8_kv.rs`, both ways of bringing rows down).
+- **Reads.** `dattnq_*`, `dattntq_*`, `dattnrq_*` (one token, a step's tokens, batched rows: the
+  chains, graphs and verification passes run them) and the prefill plans' `dfattnq_D`,
+  `dfattnxq_D`, `dfattn2q_D` widen a row exactly (code times scale is exact in f32) as they load
+  it: each gives its f32 kernel's bits over f32 rows of the widened values (`cuda::tests`), so a
+  step's tokens, batched rows and chains give the one-token steps' bits as the f32 and half rows'
+  do (`decode_attention_long_matches_reference` on both sides of the long-context path,
+  `gpu_gemma_ring` with q8 rings, and `cuda_chain`, `cuda_rows_split`, `cuda_plain_turn`,
+  `cuda_states_kept`, `cuda_qwen4`, `cuda_mtp`, `cuda_kv_room`, `cuda_host_fallback`,
+  `gpu_qwen3_moe` under `OXINFER_GPU_KV=q8`). The prompt tiles arrive by `cp.async` as q8 rows and
+  are widened from shared memory.
+- **CPU attention** over q8 caches (`kv_q8::attend`: fallbacks, CPU-only sessions with
+  `kv_cache=q8`) widens each key once per position for every query head that shares it and sums
+  in a fixed 16-lane order; rows are split over key blocks and column blocks without changing any
+  sum, so a prompt's tokens, verification passes and batched rows give each row the bits of its
+  one-token step (`model::tests::q8_cache_steps_rows_and_prompts_agree`, `kv_q8::tests`).
+- **Snapshots** write q8 sections (`name.kq` / `name.vq`, the rows' bytes); the footer's `kv` says
+  `q8` (or `mixed`). f32 rows load into q8 caches quantized as the device quantizes them (the
+  rows a q8 session computes); q8 rows into f32 or half caches and half rows into q8 caches are
+  refused, as half rows into f32 caches were (`engine::tests::snapshot_kv_q8_recorded_quantized_mismatches_refused`).
+
+**Memory.** Qwen3-8B (36 layers of 8 KV heads of 128): 144 KiB a position as half rows, 76.5 KiB as
+q8 ones (53%). The `KV copies for N positions` line of `OXINFER_CUDA_DECODE_TRACE=1`, one session
+(the host's caches the same bytes, `kv_q8_check`'s `host caches after the prompt`):
+
+| prompt | positions of room | f32 rows | half rows | q8 rows |
+|---|---|---|---|---|
+| 16,384 tokens | 18,688 | 5,511 MB | 2,756 MB | 1,464 MB |
+| 32,768 tokens | 37,120 | 10,947 MB | 5,474 MB | 2,908 MB |
+
+Gemma 3 4B (heads of 256) after a 16,384-token prompt: 2,603 MB of host caches as half rows, 1,383 MB
+as q8 ones.
+
+**Decode attention.** `cuda::tests::dattn_bench` (Qwen3-8B's heads, the attention and its combine
+over enough layers' caches to pass the L2), µs a layer (GB/s of the rows read):
+
+| positions | RTX 5080 half rows | RTX 5080 q8 rows | GB10 half rows | GB10 q8 rows |
+|---|---|---|---|---|
+| 512 | 12.9 | 11.1 | 24.5 | 22.6 |
+| 2,048 | 16.5 | 15.7 | 46.5 | 36.0 |
+| 4,096 | 25.3 | 21.4 | 83.1 | 64.2 |
+| 8,192 | 50.5 | 43.9 | 149.7 | 104.6 |
+| 16,384 | 100.7 | 83.5 | 295.5 | 204.8 |
+| 32,768 | 192.3 (698 GB/s) | 150.7 (473 GB/s) | 571.9 (235 GB/s) | 393.8 (181 GB/s) |
+
+(f32 rows at 32k: 335.3 µs on the RTX 5080, 1,102.4 on the GB10.) The long path (a row of lanes a
+key) starts at `DATTN_LONG_Q8` keys: 8,192 on a discrete card as for half rows, 2,048 on the GB10
+(at 1,024 keys 25.0 µs a lane a key against 29.1, at 2,048 37.3 against 35.9).
+
+The q8 kernel does not reach the memory's rate as the half one does (at 32k on the RTX 5080 473
+GB/s against 698): it runs the half kernel's lanes and rounds over half the bytes, and moving the
+loads earlier, wider value lanes, registers for the queries, other thresholds or a faster int8
+widening (byte permutes) changed nothing measurable (left: a q8 kernel of its own, e.g. int8 dot
+products against an int8 query as llama.cpp's).
+
+**Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
+lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f16|q8`, the two run by run alternated, medians of each
+run; tg128 after a short prompt `pp=512 tg=128`, `reps=5` on the RTX 5080, 3 on the GB10):
+
+| | RTX 5080 half | RTX 5080 q8 | GB10 half | GB10 q8 |
+|---|---|---|---|---|
+| tg64 after 4,096 | 142.3, 142.6 | 145.6, 146.2 | 45.2, 45.1 | 46.3, 46.3 |
+| tg64 after 16,384 | 106.9, 106.9 | 113.3, 113.5 | 33.7, 33.7 | 37.4, 37.3 |
+| tg64 after 32,768 | 74.6, 74.8 | 84.6, 84.7 | 24.7, 24.6 | 30.0, 30.2 |
+| tg128 after a short prompt | 154.5, 154.4 | 155.0, 154.6 | 50.4, 50.4 | 50.6, 50.5 |
+| pp512 | 7531, 7419 | 7398, 7468 | 3184, 3132 | 3190, 3222 |
+| pp2048 | 7175, 6982 | 7111, 7127 | 3234, 3185 | 3216, 3248 |
+| pp16384 | 5159, 5140 | 4947, 4943 | 2690, 2639 | 2577, 2581 |
+
+(RTX 5080 prompts: `pp=512,2048,16384 tg=1 reps=3`, runs of their own.) 32k decoding 1.13x faster
+on the RTX 5080, 1.22x on the GB10 (16k 1.06x / 1.11x, 4k 1.02x / 1.03x), where a step reads 5.5
+GB of half rows against 4.7 of weights. (RTX 5080 shared with another
+agent's jobs, load averages 2-12; GB10 beside the live cluster server, load average below 1.)
+
+**Prompts:** the prefill plans' attention over q8 rows widens each tile into shared memory before the
+tensor cores (f16 operands as before), which costs more than taking half rows as they are:
+`cuda::tests::fattn_bench` (1,024 queries after 15,360) `dfattn2q_128` 3,783 µs against
+`dfattn2h_128`'s 3,499 on the RTX 5080 (4,634 against 3,902 on the GB10), while `dfattnq_D`, 8
+values a thread, beat `dfattnh_D` (Gemma 3's heads of 256 after 7,168: 1,145 against 1,294 µs). A
+16k prompt is 3-4% slower, shorter ones level. (First version, before the tiles were staged by
+`cp.async`: pp16384 3,861 against 5,153; and before the host rounded in vector code, 0.45 ms of
+every token went into rounding: tg128 144 against 154.)
+
+**Accuracy.** `examples/kv_q8_check MODEL TEXT P 256 --gpu` (new; the text `docs/performance.md`,
+`docs/qwen.md` and `docs/sessions.md` concatenated): a P-token prompt, then 256 tokens of the text
+fed one at a time, the KL divergence of the q8 run's next-token distribution from the half run's
+at each of the 257 positions (the device's copies and the host's caches of each format), the
+argmax, and 256 greedy tokens from the prompt with each; `--half` gives half rows against f32
+ones, the same measure of the half rows' own rounding:
+
+| model, device | prompt | half vs f32: KL mean / median / max | q8 vs half: KL mean / median / max | argmax agrees (q8) | greedy tokens before the first difference (half / q8) |
+|---|---|---|---|---|---|
+| Qwen3-8B Q4_K_M, RTX 5080 | 512 | 2.1e-4 / 4.3e-5 / 2.6e-3 | 6.4e-4 / 1.3e-4 / 5.3e-3 | 254 / 257 | 57 / 18 |
+| Qwen3-8B Q4_K_M, RTX 5080 | 16,384 | 2.8e-4 / 2.1e-4 / 2.0e-3 | 9.0e-4 / 6.0e-4 / 7.0e-3 | 254 / 257 | 52 / 39 |
+| Qwen3-8B Q4_K_M, GB10 | 512 | | 6.8e-4 / 1.4e-4 / 1.2e-2 | 256 / 257 | 18 |
+| Qwen3-8B Q4_K_M, GB10 | 16,384 | | 1.1e-3 / 6.5e-4 / 1.4e-2 | 253 / 257 | 118 |
+| Gemma 3 4B it Q4_K_M, RTX 5080 | 512 | 5.7e-4 / 3.5e-5 / 2.9e-2 | 1.1e-3 / 8.0e-5 / 1.5e-2 | 254 / 257 | 28 / 28 |
+| Gemma 3 4B it Q4_K_M, RTX 5080 | 16,384 | 5.8e-4 / 1.2e-4 / 6.5e-2 | 9.0e-4 / 2.9e-4 / 2.5e-2 | 254 / 257 | 5 / 5 |
+
+(Qwen3-8B q8 against f32 rows at 512: 5.9e-4 mean, Gemma 3 4B 1.1e-3.)
+
+So q8 rows move the distributions about 2-3 times as far as half rows do, and the distance does
+not grow with the context. Most of it is the keys': on the CPU (Qwen3-8B, 512-token prompt,
+against f32 caches, the rows rounded to q8 and back in an f32 cache), q8 keys alone KL 5.8e-4, q8
+values alone 2.8e-4, both 6.5e-4; so q8 keys with half values would not buy the accuracy back
+(and f16 keys with q8 values save a quarter of the bytes, not half).
+
+**CPU.** With `kv_cache=q8` on the CPU alone (Threadripper 9970X, `device=cpu`, Qwen3-8B, one run each
+of f16 / q8 caches): pp512 695 / 620 tok/s, tg32 after 4,096 13.7 / 13.4, after 16,384 8.9 / 8.9.
+A CPU step is bound by the weights' bytes there, and the q8 attention (widening every key once per
+group of query rows, a dot product per row) has none of the half caches' key-tile kernels: on
+the CPU q8 caches save memory, not time, and prompts read slower.
+
+**The choice: opt-in.** On the GB10, where decode attention was at the memory's rate, q8 rows make
+long-context decoding faster (1.22x at 32k, 1.11x at 16k); on the RTX 5080 less (1.13x at 32k,
+1.06x at 16k); prompts are level to 4% slower, and every context halves its KV memory again (a 32k session of Qwen3-8B in 2.9 GB of
+the card instead of 5.5: on a 16 GB card, room for about twice the context beside the weights).
+The price is a KL of 6e-4 to 1.1e-3 against half rows, 2-3x the half rows' own. That is the
+setting for memory-bound long contexts, not a default; `gpu_kv=q8` and `kv_cache=q8` take it.
+
+Left: Metal q8 kernels (the M3 Ultra keeps f32 copies anyway, having no matrix units); a q8 decode
+kernel at the memory's rate; llama.cpp's `-ctk q8_0 -ctv q8_0` not compared here.
 
 ## Comparison with llama.cpp
 
