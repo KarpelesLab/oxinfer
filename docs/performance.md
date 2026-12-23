@@ -2043,10 +2043,19 @@ with SIMD-group kernels.
   (`tests/metal_q8_kv.rs`); `gpu_gemma_ring` passes with q8 rings; `gpu_chain`,
   `gpu_draft_plain_bits`, `qwen4_metal_rows`, `metal_split_attention`, `gpu_qwen4_reuse`,
   `gpu_gemma_renew`, `qwen4_metal`, `gpu_qwen3_moe` pass under `OXINFER_GPU_KV=q8` unchanged.
-  (Two do not: `gpu_nemotron_short` holds the device's passes within 5e-3 of the host's f32-cache
-  passes, beyond q8's rounding; `metal_families`' Qwen3.5 compares a load after the device went
-  out of use, f32 caches, with a CPU load keeping the device's q8 precision. Neither is a kernel's
-  difference.)
+  `gpu_nemotron_short`, `metal_families` and `gemma_moe_gpu` pass too, with their references made
+  like for like. `gpu_nemotron_short`'s host passes had f32 caches (8.4e-3 of the largest logit
+  from the device's q8 passes, beyond its 5e-3); their sessions now take the device's precision (`gpu::on_cpu_alike`),
+  and q8 is held to 1e-2 (8.6e-3 measured, one pass whose head's key rounded to another code; f32
+  copies 1.1e-3, still held to 5e-3). `metal_families`' probe compared a load made after the device
+  went out of use, whose sessions take f32 caches as a CPU load's do, with a reference keeping the
+  device's q8 precision; it now compares with a plain CPU load (`devcheck::probe`).
+  `gemma_moe_gpu`'s reference passes had f32 caches too (prefill 4.8e-2 relative); on the
+  device's precision q8 measures 2.6e-2 / 1.9e-2 (prefill / decode), held to 4e-2, f32 copies
+  3.5e-3 / 2.0e-3, held to 1e-2 / 2e-2. None was a kernel's difference. With
+  `OXINFER_GPU_KV=f16 OXINFER_GPU_KV_ANY=1` on the M3 the first two skip: no prefill plan attends
+  over half rows without matrix units. The 25 Metal GPU test binaries and the library's `metal`
+  tests (59) pass on the M3 Ultra under `OXINFER_GPU_KV=q8` and under the default.
 
 **Memory** (Qwen3-8B, 36 layers of 8 KV heads of 128: 288 KiB a position as f32 rows, 76.5 KiB as
 q8 ones, 27%). `OXINFER_METAL_TRACE=1`'s `KV copies` line at 30,720 positions of room: 9,792 MB of
