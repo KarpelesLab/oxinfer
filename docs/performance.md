@@ -1238,6 +1238,98 @@ two runs agreed within 1%):
 The MoE steps vary with the experts the part cache misses (best 16-17 ms for one row against a
 mean of 46-51 ms); more rows route to more experts, so they read more.
 
+### Streamed prompts on a DGX Spark's device (December 24)
+
+A streamed model's prompt was the host's pass (with the device's GEMMs and expert products) on
+the GB10; it now runs on the device's prefill plan, entering the streamed units as the decode
+plans do (`UnitRun`): a chunk reads each streamed unit once for all its tokens, and a routed
+layer's experts are entered as the union of the chunk's routing (one copy of the chunk's
+routing rows, the experts entered most chosen first). `OXINFER_STREAM_DEVICE_PROMPT=0` keeps the
+host's pass. The chunks are the held model's
+(512 tokens for a dense model on the GB10, 2048 with routed experts; `OXINFER_CUDA_PREFILL_TOKENS`
+sets both), since another chunk length rounds otherwise.
+
+Exactness: `tests/cuda_streamed_units.rs` runs an 80-token prompt in 3 chunks of 32 on every
+streamed tiny model (no unit and half of them resident): the prompt's logits and the 4 greedy
+steps after it are the held model's bits. Qwen3-8B Q4_K_M, a 2048-token prompt and 4 greedy
+steps after it, held and streamed at 3 GB (a scratch program hashing every logit's bits):
+the same hash with 512-, 1024- and 2048-token chunks (4, 2 and 1 device passes), a different one
+for each chunk length.
+
+Qwen3-8B Q4_K_M (5.03 GB), DGX Spark (its live server idle), `parity_bench MODEL pp=512,2048 tg=0
+reps=3 lookup=0 draft=none mtp=0` held (`stream=off`), and streamed (`stream=on cache_budget_gb=B
+stream_gpu=on cold_start=1`, `OXINFER_STREAM_THREADS=8`) with the host's prompt
+(`OXINFER_STREAM_DEVICE_PROMPT=0`) and the device's; the modes run by run alternated, two rounds,
+tok/s (medians of 3 repetitions):
+
+| budget (resident / streamed a pass) | | held | host prompt | device prompt | device, 1024-token chunks | device, 2048-token chunks |
+|---|---|---|---|---|---|---|
+| 3 GB (2.19 / 2.48 GB) | pp512 | 3277, 3237 | 468, 461 | 735, 725 | 746, 746 | 745, 738 |
+| | pp2048 | 3312, 3263 | 401, 401 | 706, 704 | 1438, 1435 | 1418, 1423 |
+| 4 GB (3.18 / 1.49 GB) | pp512 | | 536, 533 | 1296, 1312 | 1289, 1308 | 1278, 1284 |
+| | pp2048 | | 416, 413 | 1186, 1187 | 2417, 2354 | 2408, 2406 |
+
+The device's prompt is 1.6-2.9 times the host's with the held model's chunks; its chunks each read
+the streamed units once (2.48 GB at 3 GB: 0.69 s a chunk of 512 against 0.16 s of compute held),
+so 1024-token chunks double pp2048, which 2048-token ones do not improve on (a 2048-token chunk
+took 1.44 s, about its reading and its compute one after the other). With the streamed units
+kept in the page cache after use (`OXINFER_STREAM_KEEP=1`, nothing read from storage after the
+first pass) the streamed prompt runs at 3201 / 3204 (pp512) and 3238 / 3220 (pp2048) against the
+held 3275 / 3284 and 3298 / 3281: the kernels over the mapped pages cost about 2%.
+
+Qwen3-30B-A3B Q4_K_M (18.6 GB: 0.77 GB dense, resident; 17.6 GB of experts on demand), the same
+commands and Spark, one prefill chunk of 2048 tokens (both held and streamed); tok/s, medians of 3
+repetitions, two rounds run by run alternated:
+
+| budget (part cache) | | held | host prompt | device prompt | device, next layer's experts hinted |
+|---|---|---|---|---|---|
+| 6 GB (4.4 GB) | pp512 | | 171, 171 | 267, 258 | 265, 263 |
+| | pp2048 | | 205, 204 | 467, 457 | 444, 444 |
+| 10 GB (8.4 GB) | pp512 | 2090, 3103 | 213, 216 | 484, 475 | 372, 369 |
+| | pp2048 | 2405, 4019 | 231, 229 | 764, 760 | 589, 598 |
+| 14 GB (12.4 GB) | pp512 | | 320, 317 | 1298, 1311 | 643, 629 |
+| | pp2048 | | 272, 276 | 1407, 1410 | 881, 884 |
+
+(The first held run came after the streamed runs of another budget; the second is the held speed.)
+A chunk of 2048 tokens routes to every expert of every layer, so each chunk reads what the part
+cache misses of all 17.6 GB: the device's prompt is 1.5-5.2 times the host's, the gap growing with
+the part cache. The last column is a version that, after a chunk scanned a layer, hinted all of
+the next routed layer's experts to the reader (`prefetch_parts`): the reader fetches hinted parts
+one at a time and the next layer's read on demand (16 threads) waited for the one it was
+fetching, so it was removed. (The 6 GB and 10 / 14 GB device columns ran with the routing thread
+below, which the final code does not have; it changes no read.)
+
+Exactness on the real weights (a 3000-token prompt, two chunks, and 4 greedy steps after it; a
+hash of every logit's bits): held, and streamed at 6 and 10 GB, give one hash. This found a
+fault of the in-place reads: the GB10 reads the mapping through this process's page tables and
+does not fill them itself, so a page cached but not mapped here (after `cat` cached the file:
+every run; after a run at another budget left it partly cached: 15 of 21 runs) read as other
+bytes, the GEMMs then meeting values out of range (the step declined, the host ran the prompt)
+or the logits differing. The streamer now maps every unit and part the device reads
+(`UnitGate::device_maps`: `MADV_POPULATE_READ`, once until it drops it), and a part being dropped
+is never marked in use meanwhile (`need_parts` and the evictor under one lock): 18 of 18 runs over
+those cache states gave the held hash. It concerned the decode steps' experts as much (cached
+experts from an earlier run).
+
+**Routing off the launching thread, measured and not kept.** The per-layer wait for the routing
+(copy the ids back, enter the experts, then launch the rest of the layer) was moved off the
+launching thread: the step copied the routing into pinned memory after the router, a thread of its
+own waited for it and entered the experts, and the device waited (`cuStreamWaitValue32` on a
+pinned word) for that thread before the expert kernels while the host launched on (the bits
+unchanged: `tests/cuda_streamed_units.rs` passed both ways). `parity_bench MODEL pp= tg=64
+reps=3`, Qwen3-30B-A3B, decode tok/s (medians; two rounds alternated):
+
+| budget | host steps | device, routing waited for on the launching thread | device, routing thread |
+|---|---|---|---|
+| 6 GB | 11.9, 12.1 | 16.9, 16.9 | 15.8, 15.3 |
+| 10 GB | 21.1, 20.9 | 36.4, 33.9 | 33.2, 32.4 |
+| 14 GB | 27.1, 27.5 | 67.0, 67.2 | 58.5, 55.7 |
+
+The held file: 91.8, 92.2. The thread lost everywhere (the device's waits on the pinned word and
+the thread's own wakeups cost more than the launches it hid), so the routing stays on the
+launching thread; the remaining gap to the held model at 14 GB is the 48 waits a token and the
+launches after each (no CUDA graph with units entered between launches).
+
 ## Models larger than the card (December 22)
 
 A Qwen-path model whose weights do not fit a discrete CUDA card had no plan there: the decode

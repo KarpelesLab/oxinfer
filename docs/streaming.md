@@ -247,9 +247,28 @@ is left once the device ran them. One-token and multi-token (verification) decod
 streamed model's batched rows (several sessions as the rows of one step of the exact multi-token
 plan, which enters units and experts as a one-token step does; elsewhere a streamed model's rows
 are its sessions' steps one after the other); no CUDA graphs and no greedy chains for such plans
-(the units are entered between launches); prompts keep their host passes with the device's
-products. A streamed MoE model whose device is measured (`--stream-gpu auto`) and settled on the
-host keeps its batched rows there too.
+(the units are entered between launches). Prompts run on the device's prefill plans (since
+December 24; before, the host's passes with the device's products): each chunk (the held
+model's: 512 tokens for a dense model, 2048 with routed experts) enters the units layer by layer,
+so a streamed unit is read once for all the chunk's tokens, and a routed layer's experts are
+entered as the union of the chunk's routing (read back in one copy, entered most chosen first;
+`OXINFER_STREAM_DEVICE_PROMPT=0`: the host's passes). A
+streamed MoE model whose device is measured (`--stream-gpu auto`) and settled on the host keeps
+its batched rows there too.
+The routing of a decode step is not waited for on the launching thread (since December 24): the
+step copies a routed layer's routing into pinned memory after the router, hands the layer to a
+thread of its own and has the device wait (`cuStreamWaitValue32` on a pinned word) until that
+thread entered the chosen experts, while it launches on; the device so waits for the experts
+alone, not for a round trip to the host and the launches of the layer's remaining kernels
+(`OXINFER_CUDA_ROUTE_ASYNC=0`: the wait on the launching thread, as before).
+The GB10 reads the mapping through this process's page tables and does not fill them itself: a
+page in the page cache that is not mapped here (cached by an earlier process, or read without
+being touched) reads as other bytes there. So the streamer maps every unit and part the device
+reads (`UnitGate::device_maps`: `MADV_POPULATE_READ`, once until it drops it) and never drops a
+part while `need_parts` marks it in use (since December 24; before, Qwen3-30B-A3B's prompts read
+other bytes in 15 of 21 runs that found the file partly cached by an earlier run). Pages the
+kernel itself reclaims from under a mapped unit are not detected (no memory pressure at the
+budgets measured).
 A plan holds the streamer weakly (`UnitGate::weak`, Metal's plans too): a verification plan a session keeps past its
 model must not keep the reader running while the files are unmapped (that crashed the exit of a
 streamed run with prompt lookup). Matrices are read where the file has them: GGUF data is 32-byte
@@ -259,9 +278,9 @@ otherwise (the same values, so the same bits; 8% slower over the in-place matric
 Declined, the steps then being the host's (`OXINFER_GPU_PLAN_DEBUG=1` says why): a card with
 memory of its own (each streamed layer would cross the bus every token),
 `OXINFER_CUDA_STREAM_UNITS=0`, other formats not 16-byte aligned, routed experts that are not
-parts of their unit. The one-token steps and the batched rows are the bits of the same model held
-in memory (`tests/cuda_streamed_units.rs`: the same kernels over the same bytes; the tiny Qwen3 as
-GGUF and as 8-bytes-off bf16 safetensors, the tiny Qwen3 MoE as GGUF).
+parts of their unit. The one-token steps, the batched rows and the prompts (in chunks) are the bits of the same model
+held in memory (`tests/cuda_streamed_units.rs`: the same kernels over the same bytes; the tiny
+Qwen3 as GGUF and as 8-bytes-off bf16 safetensors, the tiny Qwen3 MoE as GGUF).
 
 **Metal, after the weak hold (M3 Ultra, December 23).** Metal's plans held the streamer itself
 until then: a session's verification plan kept it alive after its model let go of it
