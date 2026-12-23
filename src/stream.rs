@@ -84,7 +84,7 @@ pub struct StreamOptions {
     pub io: IoMethod,
     /// Reader request size.
     pub chunk_bytes: usize,
-    /// Reader threads (requests in flight).
+    /// Reader threads (requests in flight; default 2, or `OXINFER_STREAM_THREADS`).
     pub io_threads: usize,
     /// Reader threads of an on-demand read (the routed experts a pass waits for), when more than
     /// `io_threads`: the compute threads are idle then, and a `pread` thread fills the page
@@ -109,7 +109,9 @@ impl Default for StreamOptions {
             resident_bytes: None,
             prefetch_bytes: 768 << 20,
             resident_mode: ResidentMode::Cache,
-            evict: true,
+            // (`OXINFER_STREAM_KEEP=1`: streamed units stay in the page cache after use, where no
+            // option sets it, as the engine's: what reading them in place costs, without storage.)
+            evict: std::env::var_os("OXINFER_STREAM_KEEP").is_none_or(|v| v != "1"),
             cold_start: false,
             flash_bytes_per_sec: None,
             io: if cfg!(any(target_os = "macos", target_os = "ios")) {
@@ -118,7 +120,12 @@ impl Default for StreamOptions {
                 IoMethod::Pread
             },
             chunk_bytes: 8 << 20,
-            io_threads: 2,
+            // (`OXINFER_STREAM_THREADS=N`: N, where no option sets it, as the engine's.)
+            io_threads: std::env::var("OXINFER_STREAM_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .unwrap_or(2),
             demand_threads: if cfg!(any(target_os = "macos", target_os = "ios")) {
                 2
             } else {
