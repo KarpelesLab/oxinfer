@@ -900,7 +900,9 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
 // From how many keys (len - lo) a block scores its keys a row of lanes each (`dattn_body`'s long
 // path: whole rows read at once) rather than a lane each: fixed per row type and device, so the
 // path is a function of the position alone and a step's tokens, batched rows and chains take a
-// one-token step's (measured: Qwen3-8B's heads, RTX 5080 and GB10, `cuda::tests::dattn_bench`).
+// one-token step's (measured: Qwen3-8B's heads, RTX 5080 and GB10, `cuda::tests::dattn_bench`;
+// q8 rows on the GB10 at 1,024 keys 25.0 us a layer a lane a key against 29.1 a row of lanes, at
+// 2,048 37.3 against 35.9).
 #if DPREFETCH
 #ifndef DATTN_LONG_F32
 #define DATTN_LONG_F32 2048u
@@ -920,7 +922,7 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
 #define DATTN_LONG_F16 1024u
 #endif
 #ifndef DATTN_LONG_Q8
-#define DATTN_LONG_Q8 1024u
+#define DATTN_LONG_Q8 2048u
 #endif
 #endif
 // SEL: QSA's list of positions `idx` (block 4 of `DAP`). KT: the caches' rows (`kv_ld`).
