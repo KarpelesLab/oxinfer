@@ -313,8 +313,42 @@ seconds`), the whole between `<|begin_of_video|>` and `<|end_of_video|>`. llama.
 | zai-org/GLM-5.4 | MXFP8 (E4M3, an E8M0 scale per 32) | MXFP8, `kv_b_proj` read back as bf16 | 780 GB | loads from its headers: 56.9 GB read per decoded token, 6.3 GB resident at load |
 | zai-org/GLM-5.4-BF16 | bf16 | bf16 | 1508 GB | loads from its headers: 108.8 GB a token, 3.1 GB at load |
 | RadixArk/GLM-5.4-INT8 | int8 rows, an F32 scale per row (compressed-tensors) | the same | 758 GB | loads from its headers: 56.9 GB a token, 7.4 GB at load; activations stay float (the release's W8A8 quantizes them per token) |
-| RadixArk/GLM-5.4-MXFP4-FP8 | MXFP4 codes in a U8 `.weight` | FP8 with a scale per row | 412 GB | every expert matrix has the dtype and shape the loader reads (headers); not loaded: its experts are repacked in memory |
-| RadixArk/GLM-5.4-NVFP4 | NVFP4 (ModelOpt) | bf16 | 466 GB | the same as MXFP4-FP8 |
+| RadixArk/GLM-5.4-MXFP4-FP8 | MXFP4 codes in a U8 `.weight` | FP8 with a scale per row | 412 GB | loads from its headers: 42.3 GB a token, 4.5 GB at load (3.0 GB anonymous); experts repacked when routed to (below) |
+| RadixArk/GLM-5.4-NVFP4 | NVFP4 (ModelOpt) | bf16 | 466 GB | loads from its headers: 64.0 GB a token, 4.4 GB at load (2.9 GB anonymous); the same |
+
+RadixArk's 4-bit releases store an expert's codes and scales apart (`.weight`, `.weight_scale`),
+and the kernels read ggml's MXFP4 and NVFP4 blocks, which interleave them. Repacked at the load
+the experts were a copy of the release in anonymous memory (390 and 408 GB), which no streaming
+reads in place: the NVFP4 release loaded from its headers grew to 109 GB and ran a machine out
+of memory. Each layer's experts are now views of a reservation of address space
+(`glm_loop_lazy.rs`; `MAP_NORESERVE`, nothing committed until written). A pass names the
+experts it routes to before it reads them; those not repacked yet are read (by the weight
+streamer, whose on-demand parts are then the stored codes and scales) and repacked into their
+place across the threads, the same bytes the load's repacking gives, and the least recently
+used experts that no pass holds give their memory back (`MADV_DONTNEED`) while the pool is over
+its capacity: none when every expert fits in half the memory, else the larger of two layers'
+experts and an eighth of the memory (`OXINFER_REPACK_CACHE_GB` sets it; `OXINFER_LAZY_EXPERTS=0`
+repacks at the load, as before). A tiny GLM-5.4 with MXFP4 and with NVFP4 experts gives the
+logits of the load's repacking bit for bit (a prompt whole and token by token, greedy steps, MTP
+drafts), also with a capacity of one byte (every expert given back and repacked again) and
+streamed (`glm5::tests::fp4_experts_repacked_when_routed_match_the_load`).
+
+Measured on a DGX Spark (GB10, 121 GB) from the releases' sparse header files (`tools/ergo_headers.py`:
+the experts' bytes read as zeros, so the zeroed routers send every token to the same 8 experts a
+layer), under a guard of the process's anonymous and whole resident sets
+(`examples/glm5_check.rs --steps 8`, CPU, `--stream 16`: a 16 GB page-cache budget):
+
+| release | load, repacked at the load | load, repacked when routed | 16-token prompt + 8 steps, streamed |
+|---|---|---|---|
+| MXFP4-FP8 | killed by the guard at 24 GB after 14 s (on its way to 390 GB) | 4.5 GB in all, 3.0 GB anonymous | 14.9 GB anonymous at most (12.2 GB of experts, capacity 16.3 GB), 33.0 GB with the mapped file pages |
+| NVFP4 | killed at 24 GB anonymous, 49.5 GB in all | 4.4 GB in all, 2.9 GB anonymous | 15.4 GB anonymous at most (12.7 GB of experts), 33.0 GB in all |
+
+A 256-token prompt of the MXFP4 release with the CUDA backend: 44.4 s, 15.0 GB anonymous at
+most. With a capacity of two layers (10.3 GB, the first default), under the 12.2 GB a token
+routes to, the least recently used rule kept none of a token's experts for the next: 608
+repacked a token and 4.33 s a token, against 1.12 s with the capacity of an eighth of the memory.
+The decoder's numbers on these releases' real weights were not measured (they were not
+downloaded).
 
 A model split across two machines (`split=HOST:PORT`) is cut before or after the looped region,
 never inside it: the planner (`split::balanced_cut`, and `split::share_cut` for the cluster's
@@ -428,8 +462,11 @@ with its draft gives the replies, greedy and sampled, of the engine without it, 
 cache of a previous turn as it does. A tiny GLM-5.4 joins the device products checks: on a DGX Spark (CUDA, sm_121)
 `tests/cuda_products_check.rs` keeps the device for bf16, `q8` and `q4` (0.00000 nats from the
 CPU's) and catches a device made to compute wrong (10 to 13 nats) at the load; its reply does
-not depend on the thread count (`tests/thread_count_bits.rs`). `tests/metal_products_check.rs`
-has the model too, but was not run (the Mac Studio was too loaded to build it in 30 minutes).
+not depend on the thread count (`tests/thread_count_bits.rs`). On the Mac Studio (M3 Ultra,
+Metal) `tests/metal_products_check.rs` (`OXINFER_TEST_FAMILY=glm54`) keeps the device for bf16,
+`q8` and `q4` (0.00000 nats from the CPU's in the 128-token prompt pass the device computes) and
+catches a wrong device at the load (13.39, 13.39 and 10.19 nats), whose model then computes
+the CPU's logits bit for bit.
 
 The decoder was not run on the real weights: the smallest release is 412 GB and the machine
 these checks ran on has 125 GB of RAM and 230 GB of free disk. Running it needs a machine that
