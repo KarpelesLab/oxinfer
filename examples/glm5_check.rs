@@ -117,7 +117,9 @@ fn main() -> Result<()> {
     // The residual stream after each layer (`hidden` `[layers, n, hidden]`), with `--layers`.
     if layers && st.info("hidden").is_some() {
         let href = f32s(&st, "hidden")?;
-        let (n, h, t) = (m.cfg.num_hidden_layers, m.cfg.hidden_size, ids.len());
+        // (Slots: GLM-5.4's looped layers once per cycle. A cycle's last slot is compared after
+        // its damp gate, which the reference's output of that layer is not.)
+        let (n, h, t) = (m.cfg.slots(), m.cfg.hidden_size, ids.len());
         let want: Vec<usize> = (1..=n).collect();
         let mut feats = Vec::new();
         m.forward_capture(&mut m.new_session(), &ids, &want, &mut feats);

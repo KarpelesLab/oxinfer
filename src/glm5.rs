@@ -59,12 +59,16 @@ use std::sync::Arc;
 mod split_part;
 pub(crate) use split_part::{Part, weight_bytes};
 
+#[path = "glm_loop.rs"]
+pub mod looped;
+pub use looped::LoopConfig;
+
 /// The indexer's LayerNorm epsilon (`nn.LayerNorm(head_dim, eps=1e-6)`).
 const INDEX_NORM_EPS: f32 = 1e-6;
 
 /// Whether `model_type` is one of this family's.
 pub fn is_model_type(mt: &str) -> bool {
-    matches!(mt, "glm5_next" | "glm5_next_text" | "glm_moe_dsa")
+    matches!(mt, "glm5_next" | "glm5_next_text" | "glm_moe_dsa" | "glm_loop" | "glm_loop_text")
 }
 
 /// The settings of a GLM-5.3 text model (`text_config` of a `glm5_next` checkpoint, the root of a
@@ -115,6 +119,13 @@ pub struct Glm5Config {
     pub latent_norm_eps: f64,
     pub rope_theta: f64,
     pub tie_word_embeddings: bool,
+    /// GLM-5.4's loop (None: every layer runs once).
+    pub looped: Option<LoopConfig>,
+    /// MTP layers stored after the decoder's (`num_nextn_predict_layers`).
+    pub mtp_layers: usize,
+    /// GLM-5.4's MRoPE sections: how many rotary pairs take the temporal, height and width
+    /// position (interleaved, see `mrope_axes`); None: one position.
+    pub mrope_section: Option<[usize; 3]>,
 }
 
 impl Glm5Config {
@@ -136,9 +147,10 @@ impl Glm5Config {
             .or_else(|| raw.get("model_type"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let looped = matches!(mt, "glm_loop" | "glm_loop_text");
         let flash = match mt {
             "glm5_next" | "glm5_next_text" => true,
-            "glm_moe_dsa" => false,
+            "glm_moe_dsa" | "glm_loop" | "glm_loop_text" => false,
             other => bail!("model_type {other:?} is not a GLM-5.3 model"),
         };
         let need = |k: &str| -> Result<usize> {
@@ -168,6 +180,8 @@ impl Glm5Config {
         };
         let indexer_full: Vec<bool> = match strs("indexer_types") {
             Some(v) => v.iter().map(|s| s != "shared").collect(),
+            // GLM-5.4's default: the first three, then every fourth from layer 2.
+            None if looped => (0..n).map(|i| i < 3 || i % 4 == 2).collect(),
             None => match t.get("index_topk_pattern").and_then(Value::as_str) {
                 Some(p) => p.chars().map(|c| c != 'S').collect(),
                 None => {
@@ -225,7 +239,8 @@ impl Glm5Config {
             hc_sinkhorn_iters: opt("hc_sinkhorn_iters", 20),
             hc_eps: optf("hc_eps", 1e-6),
             rms_norm_eps: optf("rms_norm_eps", 1e-5),
-            latent_norm_eps: if flash { optf("rms_norm_eps", 1e-5) } else { 1e-6 },
+            // (GLM-5.4's attention builds those norms with the config's epsilon.)
+            latent_norm_eps: if flash || looped { optf("rms_norm_eps", 1e-5) } else { 1e-6 },
             rope_theta: t
                 .get("rope_parameters")
                 .and_then(|r| r.get("rope_theta"))
@@ -233,7 +248,31 @@ impl Glm5Config {
                 .and_then(Value::as_f64)
                 .unwrap_or(10000.0),
             tie_word_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
+            looped: if looped { Some(LoopConfig::from_json(t, raw, n)?) } else { None },
+            mtp_layers: opt("num_nextn_predict_layers", 0),
+            mrope_section: match t.get("rope_parameters").and_then(|r| r.get("mrope_section")) {
+                Some(Value::Array(a)) if looped => {
+                    let v: Vec<usize> = a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect();
+                    match v[..] {
+                        [a, b, c] if a > 0 && b > 0 && c > 0 => Some([a, b, c]),
+                        _ => bail!("GLM-5.4: mrope_section must be three positive sections"),
+                    }
+                }
+                _ if looped => Some([8, 12, 12]),
+                _ => None,
+            },
         };
+        if let Some(s) = c.mrope_section
+            && 2 * s.iter().sum::<usize>() != c.qk_rope_head_dim
+        {
+            bail!(
+                "GLM-5.4: mrope_section {s:?} does not cover qk_rope_head_dim ({})",
+                c.qk_rope_head_dim
+            );
+        }
+        if looped && t.get("rope_interleave").and_then(Value::as_bool) == Some(false) {
+            bail!("GLM-5.4: rope_interleave = false is not supported");
+        }
         if c.sparse.iter().take(n).any(|&s| s) && c.n_routed_experts == 0 {
             bail!("GLM-5.3 config has no n_routed_experts");
         }
@@ -269,6 +308,19 @@ impl Glm5Config {
 
     fn qk_head_dim(&self) -> usize {
         self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+
+    /// The layers run, in order: `(layer, cycle)` per slot (each layer once without a loop).
+    pub fn schedule(&self) -> Vec<(usize, usize)> {
+        match &self.looped {
+            Some(lp) => lp.schedule(),
+            None => (0..self.num_hidden_layers).map(|l| (l, 0)).collect(),
+        }
+    }
+
+    /// The layers run per token (GLM-5.4: its looped region once per cycle).
+    pub fn slots(&self) -> usize {
+        self.looped.as_ref().map_or(self.num_hidden_layers, LoopConfig::slots)
     }
 
     /// The settings [`crate::deepseek4`]'s hyper-connection arithmetic reads, as the config type
@@ -762,6 +814,14 @@ impl Glm5Session {
 /// positions the indexer chose.
 type Selection = Vec<Option<Vec<u32>>>;
 
+/// What a later cycle of GLM-5.4's loop attends to besides its own keys: cycle 0's cache of
+/// the same layer (at the positions of the selection given), and how many of its own latest
+/// positions.
+struct Later<'s> {
+    prev: &'s MlaState,
+    window: usize,
+}
+
 pub struct Glm5Model<'a> {
     pub cfg: Glm5Config,
     pub quant: Quant,
@@ -775,6 +835,12 @@ pub struct Glm5Model<'a> {
     /// The layers held: `layers[i]` is the model's layer `first + i`.
     layers: Vec<Layer<'a>>,
     first: usize,
+    /// The layers run, in order (each layer once; GLM-5.4's looped region once per cycle):
+    /// `(i, cycle)` for `layers[i]`. Slot `k` here is the model's slot `first_slot + k`.
+    slots: Vec<(usize, usize)>,
+    first_slot: usize,
+    /// GLM-5.4's damp gates, one per cycle (held with the looped region).
+    gates: Vec<looped::DampGate>,
     /// Reads this side's weights into memory behind the load (a split model).
     warm: Option<crate::stream::Warm>,
     /// The hyper-connection settings as [`crate::deepseek4`] takes them.
@@ -848,6 +914,22 @@ impl<'a> Loader<'a, '_> {
             inter,
         })
     }
+    /// GLM-5.4's damp gate of cycle `c`: the release's `loop_region_gate_1_{c}`, or
+    /// transformers' module name.
+    fn damp_gate(&self, c: usize) -> Result<looped::DampGate> {
+        let h = self.cfg.hidden_size;
+        let rel = format!("loop_region_gate_1_{c}.");
+        let p = if self.files.has(&format!("{rel}weight")) {
+            rel
+        } else {
+            format!("{}loop_damp_gates.{c}.", self.prefix)
+        };
+        Ok(looped::DampGate {
+            w: self.getf(&format!("{p}weight"), h)?,
+            b: self.getf(&format!("{p}bias"), 1)?[0],
+        })
+    }
+
     /// A hyper-connection mixer named `{p}fn` / `{p}base` / `{p}scale`.
     fn hc(&self, p: &str) -> Result<Hc> {
         let c = self.cfg;
@@ -943,7 +1025,12 @@ impl<'a> Loader<'a, '_> {
                     self.getf(&format!("{ip}k_norm.weight"), d)?,
                     self.getf(&format!("{ip}k_norm.bias"), d)?,
                 ),
-                proj: self.lin_fp(&format!("{ip}weights_proj.weight"), ni, h)?,
+                // (`self_attn.indexers_proj`: what transformers' `save_pretrained` writes for
+                // GLM-5.4.)
+                proj: match format!("{ap}indexers_proj.weight") {
+                    alt if !self.files.has(&format!("{ip}weights_proj.weight")) && self.files.has(&alt) => self.lin_fp(&alt, ni, h)?,
+                    _ => self.lin_fp(&format!("{ip}weights_proj.weight"), ni, h)?,
+                },
                 pool,
             })
         } else {
@@ -1137,6 +1224,16 @@ impl<'a> Glm5Model<'a> {
                 range.end
             );
         }
+        if let Some(lp) = &cfg.looped {
+            let r = lp.region();
+            if [range.start, range.end].iter().any(|&k| k > r.start && k < r.end) {
+                bail!(
+                    "split: GLM-5.4 cannot be cut inside its looped region (layers {}..{})",
+                    r.start,
+                    r.end
+                );
+            }
+        }
         let quant = Quant::stored(files).unwrap_or(quant);
         let prefix = prefix_of(files)?;
         let ld = Loader {
@@ -1190,6 +1287,17 @@ impl<'a> Glm5Model<'a> {
                 take_sel: sel_crosses(range.start),
             },
         };
+        let schedule = cfg.schedule();
+        let first_slot = schedule.iter().position(|s| s.0 >= range.start).unwrap_or(schedule.len());
+        let slots: Vec<(usize, usize)> = schedule
+            .iter()
+            .filter(|s| range.contains(&s.0))
+            .map(|&(l, c)| (l - range.start, c))
+            .collect();
+        let gates = match &cfg.looped {
+            Some(lp) if range.contains(&lp.prelude) => (0..lp.cycles).map(|c| ld.damp_gate(c)).collect::<Result<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
         let dr = cfg.qk_rope_head_dim;
         let inv_freq = rope_inv_freq(dr, cfg.rope_theta, 1.0);
         // What this side holds: the whole checkpoint, or its share of it.
@@ -1209,6 +1317,9 @@ impl<'a> Glm5Model<'a> {
             final_norm,
             layers,
             first: range.start,
+            slots,
+            first_slot,
+            gates,
             warm: None,
             inv_freq,
             stream: None,
@@ -1247,9 +1358,9 @@ impl<'a> Glm5Model<'a> {
                 _ => None,
             },
             layers: self
-                .layers
+                .slots
                 .iter()
-                .map(|l| match &l.attn {
+                .map(|&(i, _)| match &self.layers[i].attn {
                     Attn::Kda(_) => LayerState::Kda {
                         conv: vec![0f32; (c.kda_kernel - 1) * 3 * c.kda_heads * c.kda_head_dim],
                         s: vec![0f32; c.kda_heads * c.kda_head_dim * c.kda_head_dim],
@@ -1283,10 +1394,11 @@ impl<'a> Glm5Model<'a> {
         v
     }
 
-    /// Weight bytes read per decoded token (the routed experts at top-k).
+    /// Weight bytes read per decoded token (the routed experts at top-k; GLM-5.4's looped
+    /// layers once per cycle).
     pub fn streamed_bytes(&self) -> usize {
         let mut n = self.lm_head.as_ref().map_or(0, |w| w.bytes());
-        for l in &self.layers {
+        for l in self.slots.iter().map(|s| &self.layers[s.0]) {
             n += self.dense_lins(l).iter().map(|w| w.bytes()).sum::<usize>();
             if let Ffn::Moe(m) = &l.ffn {
                 n += m.experts.bytes_per_token();
@@ -1305,7 +1417,8 @@ impl<'a> Glm5Model<'a> {
             .map(|(l, layer)| crate::stream::UnitSpec {
                 name: format!("layer.{l}"),
                 ranges: self.dense_lins(layer).iter().flat_map(|w| w.mem_ranges()).collect(),
-                uses: 1.0,
+                // (GLM-5.4's looped layers run once per cycle.)
+                uses: self.slots.iter().filter(|s| s.0 == l).count() as f64,
                 parts: match &layer.ffn {
                     Ffn::Moe(m) => m.experts.ranges(),
                     Ffn::Dense(_) => Vec::new(),
@@ -1390,9 +1503,16 @@ impl<'a> Glm5Model<'a> {
         self.forward_capture(sess, tokens, &[], &mut Vec::new())
     }
 
+    /// The held layer (`self.layers` index) slot `slot` of the whole model runs.
+    fn slot_layer(&self, slot: usize) -> Option<usize> {
+        let k = slot.checked_sub(self.first_slot)?;
+        self.slots.get(k).map(|s| s.0)
+    }
+
     /// [`Self::forward_hidden`] that also writes to `feats` (`[t, layers.len() * hidden]`) the
-    /// residual stream (the mean of its copies) entering each of `layers`, `num_hidden_layers`
-    /// standing for the last layer's output before the final norm.
+    /// residual stream (the mean of its copies) entering each of `layers` (slots: GLM-5.4's
+    /// looped layers once per cycle), the slot count standing for the last layer's output
+    /// before the final norm.
     pub fn forward_capture(&self, sess: &mut Glm5Session, tokens: &[u32], layers: &[usize], feats: &mut Vec<f32>) -> Vec<f32> {
         if self.is_front() {
             if !layers.is_empty() {
@@ -1477,10 +1597,25 @@ impl<'a> Glm5Model<'a> {
             }
         };
         let mut hn = vec![0f32; t * h];
-        for (i, layer) in self.layers.iter().enumerate() {
-            // The layer's index in the whole model.
+        let lp = c.looped.as_ref();
+        let gate_eps = lp.map_or(0.0, |lp| lp.gate_eps as f32);
+        // GLM-5.4: the stream entering the running cycle and its damp factors, and cycle 0's
+        // choice of each looped layer (what the later cycles attend with).
+        let mut cycle_in: Option<(Vec<f32>, Vec<f32>)> = None;
+        let mut loop_sel: Vec<Selection> = Vec::new();
+        for (k, &(i, cycle)) in self.slots.iter().enumerate() {
+            let layer = &self.layers[i];
+            // The layer's index in the whole model, and the slot's.
             let l = self.first + i;
-            capture(l, x);
+            let slot = self.first_slot + k;
+            let region = lp.map(|lp| lp.region());
+            if let Some(r) = &region
+                && l == r.start
+            {
+                let beta = self.gates[cycle].beta(x, h, gate_eps);
+                cycle_in = Some((x.to_vec(), beta));
+            }
+            capture(slot, x);
             let _unit = crate::stream::enter(&self.stream, i);
             // Before a block: the collapsed (or the only) stream, normed.
             let pre = |w: Option<&Hc>, norm: &[f32], x: &[f32], hn: &mut Vec<f32>| -> Option<(Vec<f32>, Vec<f32>)> {
@@ -1502,16 +1637,34 @@ impl<'a> Glm5Model<'a> {
             };
             let mix = pre(layer.hc.as_ref().map(|p| &p.0), &layer.ln_in, x, &mut hn);
             let mut o = vec![0f32; t * h];
-            match (&layer.attn, &mut sess.layers[i]) {
-                (Attn::Kda(k), LayerState::Kda { conv, s }) => self.kda_forward(k, &hn, t, conv, s, &mut o),
-                (Attn::Mla(a), LayerState::Mla(st)) => self.mla_forward(a, &hn, t, start, st, sel, (&cos, &sin), &mut o),
-                _ => unreachable!("session of another model"),
+            let looped_at = region.as_ref().filter(|r| r.contains(&l)).map(|r| l - r.start);
+            if cycle > 0 {
+                // A later cycle: cycle 0's choice over cycle 0's cache of this layer (the slot
+                // `cycle * layers` before), and this slot's own keys in the window.
+                let lp = lp.expect("cycles only in a loop");
+                let back = cycle * lp.layers;
+                let (before, own) = sess.layers.split_at_mut(k);
+                let (Attn::Mla(a), LayerState::Mla(st), LayerState::Mla(prev)) = (&layer.attn, &mut own[0], &before[k - back]) else {
+                    unreachable!("session of another model")
+                };
+                let mut csel = loop_sel[looped_at.expect("a looped layer")].clone();
+                let later = Later { prev, window: lp.window };
+                self.mla_forward(a, &hn, t, start, st, &mut csel, Some(later), (&cos, &sin), &mut o);
+            } else {
+                match (&layer.attn, &mut sess.layers[k]) {
+                    (Attn::Kda(k), LayerState::Kda { conv, s }) => self.kda_forward(k, &hn, t, conv, s, &mut o),
+                    (Attn::Mla(a), LayerState::Mla(st)) => self.mla_forward(a, &hn, t, start, st, sel, None, (&cos, &sin), &mut o),
+                    _ => unreachable!("session of another model"),
+                }
+                if looped_at.is_some() {
+                    loop_sel.push(sel.clone());
+                }
             }
             post(x, &o, mix);
-            point(2 * l + 1, x);
+            point(2 * slot + 1, x);
             let mix = pre(layer.hc.as_ref().map(|p| &p.1), &layer.ln_post, x, &mut hn);
             o.fill(0.0);
-            let hook = iv.as_ref().and_then(|s| s.hook(l, start));
+            let hook = iv.as_ref().and_then(|s| s.hook(slot, start));
             match &layer.ffn {
                 Ffn::Dense(m) => self.mlp_forward(m, &hn, t, &mut o, hook.as_ref()),
                 Ffn::Moe(m) => {
@@ -1525,9 +1678,16 @@ impl<'a> Glm5Model<'a> {
                 }
             }
             post(x, &o, mix);
-            point(2 * l + 2, x);
+            point(2 * slot + 2, x);
+            if let Some(r) = &region
+                && l + 1 == r.end
+            {
+                // (After the layer's point: what a hook there sees is the layer's output.)
+                let (x0, beta) = cycle_in.take().expect("a cycle's input");
+                looped::damp(x, &x0, &beta, h);
+            }
         }
-        capture(self.first + self.layers.len(), x);
+        capture(self.first_slot + self.slots.len(), x);
         sess.pos += t;
     }
 
@@ -1696,7 +1856,9 @@ impl<'a> Glm5Model<'a> {
     }
 
     /// MLA attention over `xa` (`[t, H]`, the normed block input) into `out`. `sel` holds the
-    /// previous indexer layer's choice (replaced on layers with an indexer).
+    /// previous indexer layer's choice (replaced on layers with an indexer). With `later` (a
+    /// later cycle of GLM-5.4's loop) no indexer runs: `sel` (cycle 0's choice) picks keys of
+    /// cycle 0's cache, and the window of the slot's own keys joins them in one softmax.
     #[allow(clippy::too_many_arguments)]
     fn mla_forward(
         &self,
@@ -1706,6 +1868,7 @@ impl<'a> Glm5Model<'a> {
         start: usize,
         st: &mut MlaState,
         sel: &mut Selection,
+        later: Option<Later>,
         rope: (&[f32], &[f32]),
         out: &mut [f32],
     ) {
@@ -1721,7 +1884,7 @@ impl<'a> Glm5Model<'a> {
 
         let mut qa = vec![0f32; t * ql];
         let mut kv = vec![0f32; t * (lat + dr)];
-        let ix = a.indexer.as_ref();
+        let ix = a.indexer.as_ref().filter(|_| later.is_none());
         let mut ik = vec![0f32; if ix.is_some() { t * d } else { 0 }];
         let mut iw = vec![0f32; if ix.is_some() { t * ni } else { 0 }];
         let pool = ix.and_then(|i| i.pool.as_ref());
@@ -1852,24 +2015,34 @@ impl<'a> Glm5Model<'a> {
         }
         let scale = (qk as f32).powf(-0.5);
         let mut acc = vec![0f32; nh * t * lat];
-        let (clat, crot) = (&st.lat, &st.rot);
+        // The cache the selection is of (a later cycle's: cycle 0's), and a later cycle's own.
+        let (clat, crot) = match &later {
+            Some(l) => (&l.prev.lat, &l.prev.rot),
+            None => (&st.lat, &st.rot),
+        };
+        let own = later.as_ref().map(|l| (&st.lat, &st.rot, l.window));
         let sel = &*sel;
         for_chunks(&mut acc, lat, true, |task, o| {
             let (hh, i) = (task / t, task % t);
             let ql = &qlat[task * lat..(task + 1) * lat];
             let qr = &q[(i * nh + hh) * qk + dn..(i * nh + hh + 1) * qk];
-            let score = |j: usize| {
-                let mut s = dot(ql, &clat[j * lat..(j + 1) * lat]);
+            let score = |lats: &[f32], rots: &[f32], j: usize| {
+                let mut s = dot(ql, &lats[j * lat..(j + 1) * lat]);
                 if dr > 0 {
-                    s += dot(qr, &crot[j * dr..(j + 1) * dr]);
+                    s += dot(qr, &rots[j * dr..(j + 1) * dr]);
                 }
                 s * scale
             };
             let p = start + i;
             let mut s: Vec<f32> = match &sel[i] {
-                Some(list) => list.iter().map(|&j| score(j as usize)).collect(),
-                None => (0..=p).map(score).collect(),
+                Some(list) => list.iter().map(|&j| score(clat, crot, j as usize)).collect(),
+                None => (0..=p).map(|j| score(clat, crot, j)).collect(),
             };
+            let n0 = s.len();
+            let win = own.map_or(0..0, |(_, _, w)| (p + 1).saturating_sub(w)..p + 1);
+            if let Some((olat, orot, _)) = own {
+                s.extend(win.clone().map(|j| score(olat, orot, j)));
+            }
             let m = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut tot = 0f32;
             for v in s.iter_mut() {
@@ -1884,9 +2057,14 @@ impl<'a> Glm5Model<'a> {
                     }
                 }
                 None => {
-                    for (j, &w) in s.iter().enumerate() {
+                    for (j, &w) in s[..n0].iter().enumerate() {
                         axpy(o, w * inv, &clat[j * lat..(j + 1) * lat]);
                     }
+                }
+            }
+            if let Some((olat, _, _)) = own {
+                for (j, &w) in win.zip(&s[n0..]) {
+                    axpy(o, w * inv, &olat[j * lat..(j + 1) * lat]);
                 }
             }
         });
@@ -1924,8 +2102,9 @@ impl crate::generate::TextLm for Glm5Model<'_> {
     fn hidden_size(&self) -> usize {
         self.cfg.hidden_size
     }
+    /// The layers run (GLM-5.4: its looped region once per cycle).
     fn n_layers(&self) -> usize {
-        self.cfg.num_hidden_layers
+        self.cfg.slots()
     }
     fn iv_state<'s>(&self, sess: &'s mut Glm5Session) -> Option<&'s mut crate::intervene::State> {
         Some(&mut sess.iv)
@@ -1967,13 +2146,15 @@ impl crate::generate::TextLm for Glm5Model<'_> {
 /// (`Target::Mlp`), shared expert (`Target::Shared`) and routed experts (`Target::Expert`,
 /// before the routing weight).
 impl crate::intervene::Host for Glm5Model<'_> {
+    /// The layers run: GLM-5.4's looped layers are one per cycle, with the same neurons.
     fn n_layers(&self) -> usize {
-        self.cfg.num_hidden_layers
+        self.cfg.slots()
     }
     fn hidden(&self) -> usize {
         self.cfg.hidden_size
     }
     fn mlp_inter(&self, layer: usize, target: Target) -> Option<usize> {
+        let layer = self.slot_layer(layer)?;
         match (&self.layers.get(layer)?.ffn, target) {
             (Ffn::Dense(m), Target::Mlp) => Some(m.inter),
             (Ffn::Moe(m), Target::Shared) => Some(m.shared.inter),
@@ -1982,6 +2163,7 @@ impl crate::intervene::Host for Glm5Model<'_> {
         }
     }
     fn down_column(&self, layer: usize, target: Target, n: usize) -> Vec<f32> {
+        let layer = self.slot_layer(layer).expect("a slot of the model's");
         let (down, inter) = match (&self.layers[layer].ffn, target) {
             (Ffn::Dense(m), _) => (&m.down, m.inter),
             (Ffn::Moe(m), Target::Expert(e)) => (&m.experts.down[e], m.experts.inter),
