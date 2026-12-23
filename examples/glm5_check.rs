@@ -229,6 +229,57 @@ fn main() -> Result<()> {
             report(&format!("image prompt (passes of {chunk})"), &got, &mref, vocab);
         }
     }
+    // A video (`video_rgb`, `video_indices`, `video_pixels`, `video_features`, `video_ids`,
+    // `video_logits`): GLM-5.4's video processor, tower and prompt.
+    if st.info("video_features").is_some() {
+        use oxinfer::glm_loop_vision::{GlmVisionConfig, GlmVisionTower, preprocess_video, sample_frames};
+        let vc = GlmVisionConfig::load(&dir)?.context("no vision_config")?;
+        let tower = GlmVisionTower::load(vc.clone(), &files)?;
+        let info = st.info("video_rgb").context("video_rgb")?;
+        let (nf, vh, vw) = (info.shape[0], info.shape[1], info.shape[2]);
+        let rgb = st.bytes("video_rgb")?;
+        let fps = f64::from_le_bytes(st.bytes("video_fps")?[..8].try_into()?);
+        let idx = sample_frames(nf, fps, vc.video_fps, vc.video_max_frames);
+        let want: Vec<usize> = i64s(&st, "video_indices")?.iter().map(|&i| i as usize).collect();
+        println!("video frames: {idx:?} (reference {want:?})");
+        let frames: Vec<&[u8]> = idx.iter().map(|&i| &rgb[i * vh * vw * 3..(i + 1) * vh * vw * 3]).collect();
+        let px = preprocess_video(&frames, vw, vh, &vc, 0)?;
+        let pref = f32s(&st, "video_pixels")?;
+        let pd = pref.iter().zip(&px.data).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!(
+            "video pixels: grid {:?}, {} values (reference {}), max diff {pd:.3e}",
+            px.grid,
+            px.data.len(),
+            pref.len()
+        );
+        let feats = tower.encode(&px);
+        let fref = f32s(&st, "video_features")?;
+        let fd = fref.iter().zip(&feats).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("video features: {} tokens, max diff {fd:.3e}", feats.len() / m.cfg.hidden_size);
+        let vids = i64s(&st, "video_ids")?;
+        let vref = f32s(&st, "video_logits")?;
+        let h = m.cfg.hidden_size;
+        let m2 = vc.spatial_merge_size;
+        let (gh, gw) = (px.grid.1 / m2, px.grid.2 / m2);
+        let mut s = m.new_session();
+        let mut k = 0;
+        let mut rows: Vec<(usize, &[f32])> = Vec::new();
+        let mut i = 0;
+        while i < vids.len() {
+            if vids[i] == vc.image_token_id {
+                s.add_vision_span(i, gh, gw);
+                for j in 0..gh * gw {
+                    rows.push((i + j, &feats[(k + j) * h..(k + j + 1) * h]));
+                }
+                k += gh * gw;
+                i += gh * gw;
+            } else {
+                i += 1;
+            }
+        }
+        let hs = m.forward_mm(&mut s, &vids, &rows, &[], &mut Vec::new());
+        report("video prompt", &m.logits(&hs, vids.len()), &vref, vocab);
+    }
     if let Some(path) = dump {
         let bytes: Vec<u8> = ours.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(&path, bytes).with_context(|| format!("write {path}"))?;

@@ -798,8 +798,8 @@ fn prepare_glm_loop(
 ) -> Result<(String, Vec<MmFeature>)> {
     use crate::glm_loop_vision as gv;
     let args = src.req;
-    if src.n_videos() > 0 || src.n_audios() > 0 {
-        bail!("GLM-5.4 takes images here (no video or audio)");
+    if src.n_audios() > 0 {
+        bail!("GLM-5.4 takes images and videos (no audio)");
     }
     if vc.out_hidden_size != text_hidden {
         bail!(
@@ -838,6 +838,48 @@ fn prepare_glm_loop(
             emb,
             n,
             grids: vec![(gh, gw)],
+        });
+    }
+    // Videos: frames sampled at the processor's rate (2 a second), pairs of frames through the
+    // tower; each pair written as an image followed by its first frame's time
+    // (`Glm5NextProcessor.replace_video_token`), the whole between `<|begin_of_video|>` and
+    // `<|end_of_video|>` (the template's).
+    for i in 0..src.n_videos() {
+        let t = Instant::now();
+        let target = args.video.fps.unwrap_or(vc.video_fps);
+        let max_frames = args.video.max_frames.unwrap_or(vc.video_max_frames);
+        let select = |total: usize, fps: f64| gv::sample_frames(total, fps, target, max_frames);
+        let (what, clip) = src.video(i, &select)?;
+        let refs: Vec<&[u8]> = clip.frames.iter().map(|f| f.as_slice()).collect();
+        let px = gv::preprocess_video(&refs, clip.width, clip.height, &vc, args.max_soft_tokens)?;
+        let emb = tower.encode(&px);
+        let n = emb.len() / text_hidden;
+        let m = vc.spatial_merge_size;
+        let (gt, gh, gw) = (px.grid.0, px.grid.1 / m, px.grid.2 / m);
+        let times = clip.times();
+        text.push_str("<|begin_of_video|>");
+        for g in 0..gt {
+            let secs = times.get(2 * g).or(times.last()).copied().unwrap_or(0.0);
+            text.push_str(vc.image_start);
+            text.push_str(&"<|image|>".repeat(gh * gw));
+            text.push_str(vc.image_end);
+            text.push_str(&format!("{secs:.1} seconds"));
+        }
+        text.push_str("<|end_of_video|>");
+        eprintln!(
+            "[video {what}: {} of {} frames ({}x{}, {:.2} fps) -> {gt} x {gh}x{gw} tokens, {:.2}s]",
+            clip.frames.len(),
+            clip.total,
+            clip.width,
+            clip.height,
+            clip.fps,
+            t.elapsed().as_secs_f64()
+        );
+        feats.push(MmFeature {
+            token_id: vc.image_token_id,
+            emb,
+            n,
+            grids: vec![(gh, gw); gt],
         });
     }
     Ok((text, feats))

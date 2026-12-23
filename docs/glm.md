@@ -256,9 +256,12 @@ it:
 
 The chat template is GLM-5.3's with images (`<|begin_of_image|><|image|><|end_of_image|>` for
 an image item) and the same tool calls: the template diff (`tools/chat_template_diff.py`)
-renders GLM-5.4's conversations, images included, as it renders GLM-5.3's. Videos are not
-taken (the release's processor writes each pair of frames as an image with its timestamp;
-not done), and llama.cpp has no `glm_loop` architecture, so there is no GGUF.
+renders GLM-5.4's conversations, images included, as it renders GLM-5.3's. Videos: frames
+sampled at 2 a second (`Glm5NextVideoProcessor.sample_frames`: one at each half second, spread
+evenly when there are too few or too many, an even count), one canvas for the clip, each pair
+of frames a temporal patch written as an image followed by its first frame's time (`0.5
+seconds`), the whole between `<|begin_of_video|>` and `<|end_of_video|>`. llama.cpp has no
+`glm_loop` architecture, so there is no GGUF.
 
 ### Checkpoints
 
@@ -295,6 +298,7 @@ every region, a dense layer and MoE layers, damp gates of random weights, a wind
 | the MTP layer at each of 150 positions (the predictor run from transformers' modules) | 3.7e-6 / 1.2e-13 (whole), 3.9e-6 (by 7) | 150/150 |
 | an image (77 x 100 scaled up to a 112 x 140 canvas, 20 tokens) in a 62-token prompt | pixels identical; features 1.9e-6 (rms 0.27); logits 1.9e-5 / 9.6e-13 (whole and by 7) | 62/62 |
 | a 517 x 300 image scaled down to 40 tokens, 82-token prompt | pixels identical; features 1.7e-6; logits 1.2e-5 / 5.9e-13 | 82/82 |
+| an 11-frame clip at 4 fps (frames 0, 1, 3, 4, 6, 6 sampled, 3 pairs of 6 x 8 patches) in a 70-token prompt | the same frames; pixels identical; features 2.0e-6; logits 1.1e-5 / 7.1e-13 | 70/70 |
 
 With 8 indexer heads instead of 16, the 600-token check diverged (0.77 at worst, 597/600): some
 queries had fewer than 64 keys of positive score and several of score exactly 0 (all heads

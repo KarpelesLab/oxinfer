@@ -16,7 +16,8 @@ indexer, `shared_head.norm`) and writes `mtp_logits` [len, vocab]: the DeepSeek-
 embedding zeroed, as one uncached pass. transformers does not run it; this script does, from its
 modules.
 --vision keeps the vision tower and writes an image's reference (`image_*`, `mm_*`; see below);
---img-h / --img-w / --min-tokens / --max-tokens set the image and the processor's budget.
+--img-h / --img-w / --min-tokens / --max-tokens set the image and the processor's budget;
+--video (with --vision) adds an 11-frame clip at 4 fps (`video_*`; --frames N).
 --bf16 runs the reference in bfloat16 (the damp gates' RMS epsilon is then bf16's).
 
 Writes OUT_DIR/model (save_pretrained: the release's names, `loop_region_gate_1_{i}` for the
@@ -300,6 +301,64 @@ if vision:
         }
     )
     print("image", img.shape, "grid", px["image_grid_thw"].tolist(), "tokens", nimg)
+if "--video" in a:
+    # A clip (`video_rgb` [frames, h, w, 3] uint8 at `video_fps`) through the release's video
+    # processor (frames sampled at 2 a second), the tower and a prompt: `video_ids` (text, the
+    # processor's frames, each `<|begin_of_image|>`, its tokens, `<|end_of_image|>`, then its
+    # time, between `<|begin_of_video|>` and `<|end_of_video|>`, text), `video_indices`,
+    # `video_pixels`, `video_features`, `video_logits`.
+    import numpy as np
+    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
+    from transformers.video_utils import VideoMetadata
+    from transformers import AutoTokenizer
+
+    nf, vfps, vh, vw = arg("--frames", 11), 4.0, 60, 90
+    ff, yy, xx = np.mgrid[0:nf, 0:vh, 0:vw]
+    vid = np.stack([(xx * 3 + ff * 20) % 256, (yy * 4 + ff * 7) % 256, ((xx + yy) * ff) % 256], -1).astype(np.uint8)
+    vp = Glm5NextVideoProcessor(min_image_tokens=16, max_image_tokens=arg("--max-tokens", 8000))
+    meta = VideoMetadata(total_num_frames=nf, fps=vfps, duration=nf / vfps)
+    out_v = vp(videos=[torch.from_numpy(vid).permute(0, 3, 1, 2)], video_metadata=[meta], do_sample_frames=True,
+               return_metadata=True, return_tensors="pt")
+    md = out_v["video_metadata"][0]
+    pv, vg = out_v["pixel_values_videos"], out_v["video_grid_thw"]
+    with torch.no_grad():
+        vf = m.model.get_video_features(pv.to(dt), vg).pooler_output
+        vf = torch.cat(list(vf)) if isinstance(vf, (list, tuple)) else vf
+    gt, gh, gw = vg[0].tolist()
+    per = gh * gw // 4
+    ts = md.timestamps[::2]
+    # The template's markup and the processor's expansion, through a byte tokenizer-free path:
+    # token ids of the timestamps' text are the prompt's own tokens here (random ids), so the
+    # text is given as ids: each frame's time is two text tokens.
+    frames = []
+    for g in range(gt):
+        frames += [cfg.image_start_token_id] + [cfg.image_token_id] * per + [cfg.image_end_token_id, 100 + g, 200 + g]
+    vids = ids[0, :10].tolist() + [cfg.video_start_token_id] + frames + [cfg.video_end_token_id] + ids[0, 10:20].tolist()
+    tt = []
+    inside = False
+    for t_ in vids:
+        if t_ == cfg.video_start_token_id:
+            inside = True
+        if t_ == cfg.video_end_token_id:
+            inside = False
+        tt.append(2 if (t_ == cfg.image_token_id and inside) else 0)
+    with torch.no_grad():
+        o = m(input_ids=torch.tensor([vids]), pixel_values_videos=pv.to(dt), video_grid_thw=vg,
+              mm_token_type_ids=torch.tensor([tt]), use_cache=False)
+    res.update(
+        {
+            "video_rgb": torch.from_numpy(vid),
+            "video_fps": torch.tensor([vfps], dtype=torch.float64),
+            "video_indices": torch.tensor(list(md.frames_indices), dtype=torch.int64),
+            "video_times": torch.tensor(ts, dtype=torch.float64),
+            "video_pixels": pv.float().contiguous(),
+            "video_grid_thw": vg.to(torch.int64),
+            "video_features": vf.float().contiguous(),
+            "video_ids": torch.tensor(vids, dtype=torch.int64),
+            "video_logits": o.logits[0].float().contiguous(),
+        }
+    )
+    print("video", vid.shape, "frames", list(md.frames_indices), "grid", vg.tolist(), "times", ts)
 res.update(
     {
         "ids": ids[0].to(torch.int64),

@@ -47,7 +47,12 @@ pub struct GlmVisionConfig {
     /// Merged tokens an image gets at least and at most.
     pub min_image_tokens: usize,
     pub max_image_tokens: usize,
-    /// The placeholder token of a merged token, and the tokens around an image.
+    /// The video processor's frames per second, merged tokens of a whole video at most, and
+    /// frames at most.
+    pub video_fps: f64,
+    pub video_max_tokens: usize,
+    pub video_max_frames: usize,
+    /// The placeholder token of a merged token (in videos too), and the tokens around an image.
     pub image_token_id: u32,
     pub image_start: &'static str,
     pub image_end: &'static str,
@@ -75,6 +80,7 @@ impl GlmVisionConfig {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null);
         let ip = proc.get("image_processor").unwrap_or(&Value::Null);
+        let vp = proc.get("video_processor").unwrap_or(&Value::Null);
         let three = |k: &str, d: [f32; 3]| -> [f32; 3] {
             match ip.get(k).and_then(Value::as_array) {
                 Some(a) if a.len() == 3 => [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(d[i] as f64) as f32),
@@ -106,6 +112,9 @@ impl GlmVisionConfig {
             std: three("image_std", clip.1),
             min_image_tokens: us(ip, "min_image_tokens", 16),
             max_image_tokens: us(ip, "max_image_tokens", 8000),
+            video_fps: vp.get("fps").and_then(Value::as_f64).unwrap_or(2.0),
+            video_max_tokens: us(vp, "max_image_tokens", 240000),
+            video_max_frames: us(vp, "max_frames", 2048),
             image_token_id: root.get("image_token_id").and_then(Value::as_u64).unwrap_or(154854) as u32,
             image_start: "<|begin_of_image|>",
             image_end: "<|end_of_image|>",
@@ -201,6 +210,100 @@ pub fn preprocess_image(rgb: &[u8], w: usize, h: usize, cfg: &GlmVisionConfig, m
         canvas[y * tw * 3..(y * tw + cw) * 3].copy_from_slice(&content[y * cw * 3..(y + 1) * cw * 3]);
     }
     Ok(patchify(&[canvas.as_slice()], tw, th, cfg))
+}
+
+/// The frames the video processor samples (`Glm5NextVideoProcessor.sample_frames`) of a clip
+/// of `total` frames at `fps`: one at each `1 / target_fps` second, spread evenly when there are
+/// too few or too many, distinct, and an even count (the last repeated).
+pub fn sample_frames(total: usize, fps: f64, target_fps: f64, max_frames: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let duration = total as f64 / fps;
+    let max_seconds = duration.trunc();
+    let extract = ((duration * target_fps) as usize).min(max_frames);
+    // `np.linspace(a, b, n, dtype=int)`: evenly spaced, truncated.
+    let linspace = |a: usize, b: usize, n: usize| -> Vec<usize> {
+        (0..n)
+            .map(|i| match n {
+                1 => a,
+                _ => (a as f64 + (b as f64 - a as f64) * i as f64 / (n - 1) as f64) as usize,
+            })
+            .collect()
+    };
+    let mut idx = if total < extract {
+        linspace(0, total - 1, extract)
+    } else {
+        let mut v = Vec::new();
+        let mut current = 0f64;
+        let inv = 1.0 / target_fps;
+        for f in 0..total {
+            if f as f64 * (1.0 / fps) >= current {
+                current += inv;
+                v.push(f);
+                if current >= max_seconds {
+                    break;
+                }
+            }
+        }
+        v
+    };
+    if idx.len() < extract {
+        let (a, b) = match (idx.first(), idx.last()) {
+            (Some(&a), Some(&b)) => (a, b),
+            _ => (0, total - 1),
+        };
+        idx = linspace(a, b, extract);
+    } else if idx.len() > extract {
+        idx = linspace(0, total - 1, extract);
+    }
+    let mut uniq: Vec<usize> = Vec::with_capacity(idx.len() + 1);
+    for i in idx {
+        if !uniq.contains(&i) {
+            uniq.push(i);
+        }
+    }
+    if uniq.len() % 2 == 1 {
+        uniq.push(*uniq.last().unwrap());
+    }
+    uniq
+}
+
+/// The video processor on sampled frames (RGB8, `w` x `h` each): one canvas for the clip
+/// (`smart_resize` over all its frames), each frame scaled into it as an image is, pairs of
+/// frames a temporal patch (grid `(frames / 2, h, w)`).
+pub fn preprocess_video(frames: &[&[u8]], w: usize, h: usize, cfg: &GlmVisionConfig, max_tokens: usize) -> Result<Pixels> {
+    let (p, m, tp) = (cfg.patch_size, cfg.spatial_merge_size, cfg.temporal_patch_size);
+    let factor = p * m;
+    let max_tokens = if max_tokens > 0 { max_tokens } else { cfg.video_max_tokens };
+    let n = frames.len();
+    if n == 0 {
+        bail!("the video is too short: the processor samples no frame of it");
+    }
+    let (th, tw) = smart_resize(n, h, w, tp, factor, cfg.min_image_tokens, max_tokens)?;
+    let mut scale = (th as f64 / h as f64).min(tw as f64 / w as f64);
+    if n * h * w >= tp * factor * factor * cfg.min_image_tokens {
+        scale = scale.min(1.0);
+    }
+    let ch = ((h as f64 * scale).floor() as usize).clamp(1, th);
+    let cw = ((w as f64 * scale).floor() as usize).clamp(1, tw);
+    let canvases: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|f| {
+            let content = if (ch, cw) != (h, w) {
+                crate::resample::resize_bicubic_rgb8_torchvision(f, w, h, cw, ch)
+            } else {
+                f.to_vec()
+            };
+            let mut canvas = vec![0u8; th * tw * 3];
+            for y in 0..ch {
+                canvas[y * tw * 3..(y * tw + cw) * 3].copy_from_slice(&content[y * cw * 3..(y + 1) * cw * 3]);
+            }
+            canvas
+        })
+        .collect();
+    let refs: Vec<&[u8]> = canvases.iter().map(|c| c.as_slice()).collect();
+    Ok(patchify(&refs, tw, th, cfg))
 }
 
 /// Frames of `w` x `h` (RGB8), `T` a temporal patch (a short last group repeats the last frame),
@@ -464,5 +567,17 @@ mod tests {
         assert_eq!(s(3000, 4000), (2156, 2884));
         assert_eq!(s(1080, 1920), (1092, 1932));
         assert_eq!(s(10, 2000), (28, 2016));
+    }
+
+    /// The frames `Glm5NextVideoProcessor.sample_frames` picks (2 a second).
+    #[test]
+    fn sampled_frames() {
+        let f = |n, fps| sample_frames(n, fps, 2.0, 2048);
+        assert_eq!(f(11, 4.0), [0, 1, 3, 4, 6, 6]);
+        let v = f(300, 30.0);
+        assert_eq!((v.len(), &v[..3], &v[17..]), (20, &[0, 15, 30][..], &[255, 270, 285][..]));
+        let v = f(7201, 29.97);
+        assert_eq!((v.len(), &v[..3], &v[477..]), (480, &[0, 15, 30][..], &[7148, 7163, 7178][..]));
+        assert!(f(3, 24.0).is_empty());
     }
 }

@@ -369,7 +369,7 @@ const NEMO_IMAGE_GGUF: &str = "18.9 GB + the 2.6 GB tokenizer folder of nvidia/N
      image (4,176 tokens) in 30-32 s on the M5 Max GPU (141-147 tok/s; 4 at once in 74-80 s), 107 s on its CPU (41 tok/s); \
      also Q8_0, Q4_K_M";
 const GLM_TINY: &str = "text only (no vision tower, no MTP); only its header was loaded, not its weights";
-const GLM54: &str = "not run on its weights (checked on tiny checkpoints, its vision tower on the real weights, the layout from its header); images, MTP drafts (mtp=1)";
+const GLM54: &str = "not run on its weights (checked on tiny checkpoints, its vision tower on the real weights, the layout from its header); images, video, MTP drafts (mtp=1)";
 
 /// The models oxinfer was run with (the README's model table), by kind and size. What each can
 /// do is what the README states for it. Bytes per token: the loader's report where the
@@ -658,26 +658,26 @@ pub const CATALOG: &[Model] = &[
         .note("not run (GLM-5.3 was checked on tiny checkpoints and on the SLIM header)"),
     // GLM-5.4: the loop transformer (78 layers, 106 run per token), MXFP8 / BF16 releases and
     // RadixArk's requantizations; bytes per token from the loader on each layout (headers only).
-    Model::new("zai-org/GLM-5.4", Kind::Chat, 754.0, 780.2, QWEN4)
+    Model::new("zai-org/GLM-5.4", Kind::Chat, 754.0, 780.2, QWEN_VL)
         .fixed(Format::Q8, "MXFP8")
         .speed(56.9, 78)
         .moe()
         .note(GLM54),
-    Model::new("zai-org/GLM-5.4-BF16", Kind::Chat, 754.0, 1508.0, QWEN4)
+    Model::new("zai-org/GLM-5.4-BF16", Kind::Chat, 754.0, 1508.0, QWEN_VL)
         .fixed(Format::Bf16, "BF16")
         .speed(108.8, 78)
         .moe()
         .note(GLM54),
-    Model::new("RadixArk/GLM-5.4-INT8", Kind::Chat, 754.0, 757.6, QWEN4)
+    Model::new("RadixArk/GLM-5.4-INT8", Kind::Chat, 754.0, 757.6, QWEN_VL)
         .fixed(Format::Q8, "INT8")
         .speed(56.9, 78)
         .moe()
         .note(GLM54),
-    Model::new("RadixArk/GLM-5.4-MXFP4-FP8", Kind::Chat, 754.0, 412.5, QWEN4)
+    Model::new("RadixArk/GLM-5.4-MXFP4-FP8", Kind::Chat, 754.0, 412.5, QWEN_VL)
         .fixed(Format::Q4, "MXFP4 experts")
         .moe()
         .note("GLM-5.4 with MXFP4 experts; not run (its experts are repacked in memory: 380 GB); only its header was read"),
-    Model::new("RadixArk/GLM-5.4-NVFP4", Kind::Chat, 754.0, 466.1, QWEN4)
+    Model::new("RadixArk/GLM-5.4-NVFP4", Kind::Chat, 754.0, 466.1, QWEN_VL)
         .fixed(Format::Q4, "NVFP4 experts")
         .moe()
         .note("GLM-5.4 with NVFP4 experts; not run (its experts are repacked in memory); only its header was read"),
