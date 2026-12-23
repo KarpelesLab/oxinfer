@@ -1660,7 +1660,8 @@ GB, about what another process giving memory back returns.) Unit tests:
   buffers 16 MB against the last block's 13), so the model runs on the host where a split of
   most of its layers would have fit. A window of a few MB above the threshold on that model;
   larger models' whole plans differ from one layer's by more. `OXINFER_GPU_PLAN_DEBUG=1` now says
-  the whole decision's numbers (`[hybrid room: ... fit the card's ... MB: whole]`).
+  the whole decision's numbers (`[hybrid room: ... fit the card's ... MB: whole]`). (Fixed: see
+  the next section.)
 - **A split counts its own sessions' KV copies** (`DecodePlan::kv_copies_held`,
   `gpu::decode::kv_copies_held_by`). The room a growing split leaves for its device layers'
   copies subtracted the KV copies of every session of the process: another model's sessions
@@ -1671,6 +1672,42 @@ GB, about what another process giving memory back returns.) Unit tests:
   `tests/cuda_hybrid_two_models.rs` (new): the tiny Qwen3 at 16 layers split at 12 beside the
   same at 4 layers whose 48 sessions hold 72 MB of copies, looked at on a card where a new model
   takes 14 (614 MB and the small model's memory): 14 layers before, 12 now.
+
+## Models larger than the card: whole or split near the card's size (December 24)
+
+A model that fits the card by the room measured on its last layer's plans, and fits the card's
+free memory now, has its whole plans built at the decision (the one-token plan and the prompt
+plan of all of its layers, as the model builds them), measured the same way
+(`HybridRoom::measure`) and dropped (`gpu::decode::hybrid_split`, `hybrid_whole_room`; each
+path's `hybrid_whole_plans`): it keeps whole plans when they found room and fit the card by
+their own measure, else it is split. Before, the last layer's measure decided: the whole
+model's plans are larger (buffers of every layer, a prompt plan's step of 2,048 tokens where
+the free memory allows it for a routed-experts graph's size), and a model past that threshold
+by up to tens of MB was given whole plans that found no room, and ran on the host. A model that
+fits the card but not its free memory now (the card's other users hold it) keeps the whole
+decision unbuilt, its plans waiting for room as before. `OXINFER_GPU_PLAN_DEBUG=1`: `[hybrid
+room: the whole model's plans take N MB besides the layers (built in S s): ... whole|split]`.
+The cost is a build of the whole plans once, for models in that window only (the plans are
+built again when used).
+
+`tests/cuda_hybrid_boundary.rs` (new; RTX 5080, prompt plans of the default 2,048 tokens): the
+tiny Qwen3, Gemma 4 (routed experts) and Nemotron-H at 16 layers on test cards
+(`cuda::set_card`) from 8 MB below the smallest card on which the model is given whole plans to
+48 MB past it, MB by MB, then every 32 MB to 2 GB past it: no plan finds no room
+(`plan_no_room_count`) and a larger card never has fewer layers on the device.
+
+| | before | now |
+|---|---|---|
+| Nemotron-H | whole from 524 MB: no room for the whole plans on 524-562 MB (host), whole from 563 | 15 blocks on 563-570 MB, whole from 571 |
+| Qwen3 | | 14-15 layers on 617-624 MB, whole from 625 |
+| Gemma 4 | | 15 layers on 929-936 MB, whole from 937 |
+
+(The old build stopped at the Nemotron-H case. Whole plans that would have found room on
+563-570 MB are a split of 15 blocks now: the measure keeps the 512 MB reserve beside the whole
+plans' buffers.) `tests/cuda_hybrid_release_models.rs` no longer needs its workaround (prompt
+plans of 256 tokens, plans without room counted instead of failing): it passes with the default
+prompt plans and `OXINFER_REQUIRE_PLAN_ROOM`. Unit test:
+`hybrid_tests::a_model_near_the_card_is_measured_whole`.
 
 ## KV rows down as the copies hold them (December 24)
 
