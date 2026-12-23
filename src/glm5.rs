@@ -63,6 +63,9 @@ pub(crate) use split_part::{Part, WeightBytes, weight_bytes};
 mod mtp;
 pub use mtp::MtpRounds;
 
+#[path = "glm5_snap.rs"]
+mod snap;
+
 #[path = "glm_loop.rs"]
 pub mod looped;
 pub use looped::LoopConfig;
@@ -706,6 +709,8 @@ pub struct Glm5Session {
     mtp: Option<mtp::MtpState>,
     /// GLM-5.4's images in the sequence ([`Glm5Session::add_vision_span`]), by start.
     spans: Vec<crate::qwen::VisionSpan>,
+    /// What the session's states are of: what a snapshot is checked against ([`snap`]).
+    shape: Arc<snap::Shape>,
 }
 
 impl Glm5Session {
@@ -1442,6 +1447,7 @@ impl<'a> Glm5Model<'a> {
             iv: Default::default(),
             mtp: self.mtp.as_ref().map(|_| mtp::MtpState::new(c)),
             spans: Vec::new(),
+            shape: snap::shape(self),
         }
     }
 

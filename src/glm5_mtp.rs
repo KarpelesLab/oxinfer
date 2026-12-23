@@ -24,7 +24,7 @@ pub(crate) struct MtpLayer<'a> {
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
     eh: Lin<'a>, // [H, 2H]
-    layer: Layer<'a>,
+    pub(super) layer: Layer<'a>,
     norm: Vec<f32>,
 }
 
@@ -32,9 +32,9 @@ pub(crate) struct MtpLayer<'a> {
 /// model's final-normed hidden state of every position (the input of the row after it).
 #[derive(Clone, Default)]
 pub(crate) struct MtpState {
-    st: MlaState,
-    rows: usize,
-    hid: Vec<f32>,
+    pub(super) st: MlaState,
+    pub(super) rows: usize,
+    pub(super) hid: Vec<f32>,
     /// The widths of a hidden state, a latent, a rotary key and an indexer key.
     w: [usize; 4],
 }

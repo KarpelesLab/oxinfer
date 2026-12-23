@@ -330,6 +330,13 @@ impl<W: Write> SnapWriter<W> {
     pub fn i8s(&mut self, name: &str, v: &[i8]) -> Result<()> {
         self.put(name, Kind::I8, v)
     }
+    /// An attention cache kept as plain f32 rows rather than a [`crate::model::LayerCache`]
+    /// (GLM's latent caches): written as [`Self::f32s`] and counted in the footer's `kv` as an
+    /// f32 cache.
+    pub(crate) fn kv_f32s(&mut self, name: &str, v: &[f32]) -> Result<()> {
+        self.kv.1 += 1;
+        self.f32s(name, v)
+    }
 
     /// Writes the footer with `meta` (an object; the section table is added) and returns the
     /// writer and the file size.

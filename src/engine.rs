@@ -397,7 +397,8 @@ pub struct EngineOptions {
     /// Families: Gemma 4 / 3, Qwen
     /// (Qwen3, Qwen3.5 / 3.6 / 3.8 dense and MoE, Qwen2.5-VL), Llama 3, with or without their
     /// DSpark / MTP drafts, Inkling-2 and DeepSeek V4 / V4.1, with or without their drafts (CPU
-    /// and Metal);
+    /// and Metal), Mistral 5, GLM-5.3, GLM-5.3-Flash and GLM-5.4 (with the MTP layer or a
+    /// DFlash-2 draft; not a split model);
     /// not Mistral Large 4, Qwen4-Exp, Core ML, nor the Gemma 4 assistant drafter's state (none:
     /// it keeps no cache). Chats with [`EngineOptions::interventions`] bypass this cache.
     pub prompt_cache: Option<PathBuf>,
@@ -1788,6 +1789,8 @@ impl Lm {
             Lm::Mistral5 { sess, .. } => sess.write_state(w),
             Lm::Inkling2Dspark { dec } => dec.write_state(w),
             Lm::DeepSeek4Dspark { dec } => dec.write_state(w),
+            Lm::Glm5 { sess, .. } => sess.write_state(w),
+            Lm::Glm5Dspark { dec } => dec.write_state(w),
             _ => bail!("session snapshots are not supported for this model family"),
         }
     }
@@ -1805,6 +1808,8 @@ impl Lm {
             Lm::Mistral5 { sess, .. } => sess.read_state(r),
             Lm::Inkling2Dspark { dec } => dec.read_state(r),
             Lm::DeepSeek4Dspark { dec } => dec.read_state(r),
+            Lm::Glm5 { sess, .. } => sess.read_state(r),
+            Lm::Glm5Dspark { dec } => dec.read_state(r),
             _ => bail!("session snapshots are not supported for this model family"),
         }
     }
@@ -1818,6 +1823,9 @@ impl Lm {
             Lm::Inkling2 { model, .. } => model.snapshots(),
             Lm::Inkling2Dspark { dec } => dec.model().snapshots(),
             Lm::DeepSeek4 { .. } | Lm::DeepSeek4Dspark { .. } | Lm::Mistral5 { .. } => true,
+            // (Not a model split across two machines: the worker holds its layers' caches.)
+            Lm::Glm5 { model, .. } => model.split_client().is_none(),
+            Lm::Glm5Dspark { .. } => true,
             _ => false,
         }
     }
@@ -9887,11 +9895,6 @@ mod tests {
     #[test]
     fn drafts_prompt_cache_restores() {
         for (name, dir, mut with) in draft_cases("pcache") {
-            // (GLM-5.3 / GLM-5.4 sessions have no snapshots: no prompt cache.)
-            if name.starts_with("GLM") {
-                std::fs::remove_dir_all(&dir).ok();
-                continue;
-            }
             let cache = crate::testdir::path(&format!("draft-pc-{}", name.len()));
             let _ = std::fs::remove_dir_all(&cache);
             with.push(("prompt_cache", cache.display().to_string()));
@@ -9927,6 +9930,88 @@ mod tests {
             assert!(other.stats.restored_tokens > 0, "{name}");
             assert_eq!(other.tokens, next.tokens, "{name}: the next turn");
             std::fs::remove_dir_all(&cache).ok();
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// GLM-5.3, GLM-5.3-Flash (KDA states, pooled indexers, hyper-connections) and GLM-5.4 with
+    /// its MTP layer (a latent cache per loop slot): conversations go to the prompt cache and
+    /// come back from it in another engine, whose greedy replies are the first engine's and
+    /// those of an engine without a prompt cache; a session saved after a turn and loaded in
+    /// another engine continues as the first one does. The footer says the caches are f32.
+    #[test]
+    fn glm_prompt_cache_and_sessions_restore() {
+        let cases: Vec<(&str, PathBuf, bool)> = vec![
+            ("GLM-5.3", crate::testdir::path("glm53-engine-pc"), false),
+            ("GLM-5.3-Flash", crate::testdir::path("glm53f-engine-pc"), false),
+            ("GLM-5.4 MTP", crate::testdir::path("glm54-engine-pc"), true),
+        ];
+        for (name, dir, mtp) in cases {
+            match name {
+                "GLM-5.3" => drop(crate::glm5::tiny::write_engine_model_with(&dir, false, serde_json::json!({}))),
+                "GLM-5.3-Flash" => drop(crate::glm5::tiny::write_engine_model_with(&dir, true, serde_json::json!({}))),
+                _ => drop(crate::glm5::tiny::write_engine_loop_model_with(&dir, serde_json::json!({}))),
+            }
+            let cache = crate::testdir::path(&format!("glm-pc-{}", name.len()));
+            let _ = std::fs::remove_dir_all(&cache);
+            let load = |cached: bool| {
+                let mut o = cpu_options();
+                o.set("lookup", "0").unwrap();
+                o.set("mtp", if mtp { "1" } else { "0" }).unwrap();
+                if cached {
+                    o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
+                    o.set("prompt_cache_min_tokens", "8").unwrap();
+                }
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 16;
+                e
+            };
+            let convo = vec![
+                Message::system("You answer briefly. ".repeat(6)),
+                Message::user("Name a famous library."),
+            ];
+            let first = {
+                let mut e = load(true);
+                let r = e.chat(&convo, &mut quiet).unwrap();
+                e.flush_prompt_cache().unwrap();
+                assert!(e.prompt_cache_info().unwrap().1 > 0, "{name}: nothing stored");
+                r
+            };
+            assert!(!first.tokens.is_empty(), "{name}");
+            assert!(!mtp || first.stats.drafted > 0, "{name}: no drafts");
+            let mut e = load(true);
+            let again = e.chat(&convo, &mut quiet).unwrap();
+            assert_eq!(again.stats.restored_tokens, first.stats.prompt_tokens - 1, "{name}");
+            assert_eq!(again.tokens, first.tokens, "{name}");
+            let fresh = load(false).chat(&convo, &mut quiet).unwrap();
+            assert_eq!(fresh.tokens, first.tokens, "{name}: against an engine without a prompt cache");
+            // The next turn from the cache, in a third engine.
+            let mut convo = convo;
+            convo.push(Message::assistant(first.text.clone()));
+            convo.push(Message::user("Another one?"));
+            let next = e.chat(&convo, &mut quiet).unwrap();
+            e.flush_prompt_cache().unwrap();
+            drop(e);
+            let other = load(true).chat(&convo, &mut quiet).unwrap();
+            assert!(other.stats.restored_tokens > 0, "{name}");
+            assert_eq!(other.tokens, next.tokens, "{name}: the next turn");
+            std::fs::remove_dir_all(&cache).ok();
+            // A session saved after a turn, loaded in another engine.
+            let path = dir.join("s.oxsnap");
+            let mut a = load(false);
+            a.send("Describe a river.", &mut quiet).unwrap();
+            a.save_session(&path).unwrap();
+            assert_eq!(
+                crate::snapshot::SnapReader::open(&path).unwrap().kv_precision(),
+                Some("f32"),
+                "{name}"
+            );
+            let mut b = load(false);
+            let n = b.load_session(&path).unwrap();
+            assert_eq!(n, a.context_len(), "{name}");
+            let (x, y) = (a.send("And then?", &mut quiet).unwrap(), b.send("And then?", &mut quiet).unwrap());
+            assert!(!x.tokens.is_empty(), "{name}");
+            assert_eq!(x.tokens, y.tokens, "{name}: after load_session");
             std::fs::remove_dir_all(&dir).ok();
         }
     }
