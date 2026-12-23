@@ -2986,8 +2986,9 @@ impl Engine {
         }
         let mut loop_depth = None;
         let mtp = opts.mtp || side_dir.is_some();
-        if mtp && !(matches!(family, Family::Qwen | Family::Mistral5) || (family == Family::Inkling2 && side_dir.is_none())) {
-            bail!("MTP speculative decoding is for Qwen3.5/3.8, Inkling-2 and Mistral 5 models");
+        if mtp && !(matches!(family, Family::Qwen | Family::Mistral5 | Family::Glm5) || (family == Family::Inkling2 && side_dir.is_none()))
+        {
+            bail!("MTP speculative decoding is for Qwen3.5/3.8, Inkling-2, Mistral 5 and GLM-5.3 / GLM-5.4 models");
         }
         let dspark_given = draft_dir.as_deref().is_some_and(crate::dspark::is_draft);
         if draft_dir.is_some() && !dspark_given && family != Family::Gemma4 {
@@ -3670,8 +3671,11 @@ impl Engine {
                 if decision_dir.is_some() {
                     bail!("decisions (decision_from) are not supported for GLM-5.3");
                 }
-                if opts.draft.as_deref().is_some_and(|d| d != "none") || mtp {
-                    bail!("speculative decoding is not supported for GLM-5.3");
+                if opts.draft.as_deref().is_some_and(|d| d != "none") {
+                    bail!("draft models are not supported for GLM-5.3 / GLM-5.4 (its MTP layer is: mtp)");
+                }
+                if mtp && (opts.split.is_some() || side_dir.is_some()) {
+                    bail!("GLM: the MTP layer is the checkpoint's own, and not with a split model");
                 }
                 decision = None;
                 let mut model = match &opts.split {
@@ -3686,6 +3690,10 @@ impl Engine {
                     }
                     None => Glm5Model::load(crate::glm5::Glm5Config::load(&dir)?, files, opts.quant)?,
                 };
+                // The MTP layer (`layers.{num_hidden_layers}`), with `mtp`.
+                if mtp {
+                    model.load_mtp(files)?;
+                }
                 if let Some(so) = stream.clone() {
                     streamer = Some(crate::stream::attach_glm5(&mut model, files, so)?);
                 }
@@ -6550,6 +6558,30 @@ impl PendingTurn {
                 let max = limit(sess.pos);
                 if max == 0 {
                     empty(0.0)
+                } else if model.mtp_depth() > 0 && !crate::batch::contended() {
+                    // The MTP layer's rounds, until another request decodes on the model.
+                    let mut dec = crate::glm5::MtpRounds::new(model, sess, stop);
+                    let (d, yielded) =
+                        generate::decode_rounds_until(&mut dec, &logits, sampler, stop, max, &mut cb, &crate::batch::contended);
+                    st.drafted = dec.stats.drafted;
+                    st.accepted = dec.stats.accepted;
+                    drop(dec);
+                    match (yielded, d.tokens.last()) {
+                        (true, Some(&last)) => {
+                            let toks = d.tokens.clone();
+                            d.then(generate::decode_from(
+                                *model,
+                                sess,
+                                toks,
+                                generate::Start::Run(last),
+                                sampler,
+                                stop,
+                                max,
+                                &mut cb,
+                            ))
+                        }
+                        _ => d,
+                    }
                 } else {
                     generate::decode(*model, sess, logits, sampler, stop, max, &mut cb)
                 }

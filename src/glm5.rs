@@ -2347,8 +2347,29 @@ pub mod tiny {
         add(format!("{m}embed_tokens.weight"), &[v, h], 1.7, 0.0);
         add("lm_head.weight".into(), &[v, h], mat(h, 4.0), 0.0);
         add(format!("{m}norm.weight"), &[h], 0.2, 1.0);
-        for l in 0..c.num_hidden_layers {
+        // GLM-5.4: the damp gates (the release's names), and the MTP layer after the others.
+        if let Some(lp) = &c.looped {
+            for cy in 0..lp.cycles {
+                add(format!("loop_region_gate_1_{cy}.weight"), &[1, h], 0.5, 0.0);
+                add(format!("loop_region_gate_1_{cy}.bias"), &[1], 1.0, 0.0);
+            }
+        }
+        let n = c.num_hidden_layers;
+        let orig = c.clone();
+        let mut c = c;
+        for _ in 0..c.mtp_layers {
+            c.kda.push(false);
+            c.sparse.push(true);
+            c.indexer_full.push(true);
+        }
+        for l in 0..n + c.mtp_layers {
             let p = format!("{m}layers.{l}.");
+            if l >= n {
+                add(format!("{p}enorm.weight"), &[h], 0.2, 1.0);
+                add(format!("{p}hnorm.weight"), &[h], 0.2, 1.0);
+                add(format!("{p}eh_proj.weight"), &[h, 2 * h], mat(2 * h, 2.0), 0.0);
+                add(format!("{p}shared_head.norm.weight"), &[h], 0.2, 1.0);
+            }
             add(format!("{p}input_layernorm.weight"), &[h], 0.2, 1.0);
             add(format!("{p}post_attention_layernorm.weight"), &[h], 0.2, 1.0);
             if hc > 1 {
@@ -2429,7 +2450,7 @@ pub mod tiny {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
         std::fs::write(dir.join("config.json"), j.to_string()).unwrap();
-        c
+        orig
     }
 }
 
@@ -2514,6 +2535,23 @@ mod tests {
         assert_eq!(c.indexer_full.iter().filter(|f| **f).count(), 21);
         assert!(c.kda.iter().all(|k| !*k));
         assert_eq!((c.rope_theta, c.latent_norm_eps), (8e6, 1e-6));
+        // GLM-5.4 (the release's `text_config`, the lists left to their defaults).
+        let g54 = serde_json::json!({
+            "model_type": "glm_loop", "text_config": {
+                "model_type": "glm_loop_text", "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
+                "vocab_size": 154880, "intermediate_size": 12288, "n_routed_experts": 256, "kv_lora_rank": 512,
+                "q_lora_rank": 2048, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256,
+                "rms_norm_eps": 1e-5, "loop_prelude_layers": 26, "loop_layers": 28, "loop_cycles": 2,
+                "loop_coda_layers": 24, "loop_swa_window": 128, "num_nextn_predict_layers": 1, "dtype": "bfloat16",
+                "rope_parameters": {"mrope_section": [8, 12, 12], "rope_theta": 8000000, "rope_type": "default"}
+            }
+        });
+        let c = Glm5Config::from_json(&g54).unwrap();
+        assert_eq!(
+            (c.slots(), c.mtp_layers, c.mrope_section, c.latent_norm_eps),
+            (106, 1, Some([8, 12, 12]), 1e-5)
+        );
+        assert_eq!(c.indexer_full.iter().filter(|f| **f).count(), 21);
         assert!(Glm5Config::from_json(&serde_json::json!({"model_type": "llama"})).is_err());
     }
 
@@ -2716,6 +2754,83 @@ mod tests {
     /// convolution history, the indexer's pools and the latent cache carry over), the indexer's
     /// choice changes them, only GLM-5.3 can go back to an earlier position, and a steered
     /// residual point changes them while a neutral spec does not.
+    /// GLM-5.4: a loop (prelude, two cycles of two layers, coda) and the MTP layer, on a tiny
+    /// random checkpoint: passes of any length give the same logits, greedy decoding through the
+    /// MTP layer's drafts gives the plain greedy tokens, and a session that verified drafts and
+    /// went back drafts as one that never went further.
+    #[test]
+    fn loop_and_mtp_on_tiny_model() {
+        let dir = crate::testdir::path("glm-loop-mtp");
+        let over = serde_json::json!({
+            "model_type": "glm_loop_text", "num_hidden_layers": 4,
+            "layer_types": ["indexed_attention", "indexed_attention", "indexed_attention", "indexed_attention"], "indexer_types": ["full", "shared", "full", "full"],
+            "loop_prelude_layers": 1, "loop_layers": 2, "loop_cycles": 2, "loop_coda_layers": 1,
+            "loop_swa_window": 4, "num_nextn_predict_layers": 1, "dtype": "float32",
+            "qk_rope_head_dim": 6, "rope_parameters": {"rope_theta": 10000.0, "mrope_section": [1, 1, 1]},
+        });
+        let cfg = tiny_checkpoint_with(&dir, false, 6, 64, over);
+        assert_eq!((cfg.slots(), cfg.mtp_layers), (6, 1));
+        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut m = Glm5Model::load(cfg, files, Quant::Bf16).unwrap();
+        m.load_mtp(files).unwrap();
+        let v = m.cfg.vocab_size;
+        let ids: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % v as u32).collect();
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let logits_by = |chunk: usize| {
+            let mut s = m.new_session();
+            let hs = crate::generate::prefill(&m, &mut s, &ids, chunk, &[]);
+            let mut out = m.logits(&hs[hs.len() - m.cfg.hidden_size..], 1);
+            out.extend(m.forward(&mut s, &[5]));
+            out
+        };
+        let whole = logits_by(ids.len());
+        for chunk in [1, 5] {
+            let d = diff(&whole, &logits_by(chunk));
+            assert!(d < 2e-4, "passes of {chunk} differ by {d}");
+        }
+        // Plain greedy tokens.
+        let argmax = crate::sampler::argmax;
+        let mut s = m.new_session();
+        let mut next = argmax(&m.forward(&mut s, &ids));
+        let mut plain = vec![next];
+        for _ in 0..12 {
+            next = argmax(&m.forward(&mut s, &[next]));
+            plain.push(next);
+        }
+        // Rounds: draft 3, verify, keep the agreeing prefix and the model's next token.
+        let mut s = m.new_session();
+        let mut out = vec![argmax(&m.forward(&mut s, &ids))];
+        let mut drafted = 0;
+        while out.len() < plain.len() {
+            let next = *out.last().unwrap();
+            let pos = s.pos;
+            let d = m.mtp_draft(&mut s, next, 3, &[]);
+            assert_eq!(s.pos, pos);
+            drafted += d.len();
+            let mut seq = vec![next];
+            seq.extend(&d);
+            let hs = m.forward_hidden(&mut s, &seq);
+            let lg = m.logits(&hs, seq.len());
+            let mut k = 0;
+            while k < d.len() && argmax(&lg[k * v..(k + 1) * v]) == d[k] {
+                out.push(d[k]);
+                k += 1;
+            }
+            out.push(argmax(&lg[k * v..(k + 1) * v]));
+            assert!(s.truncate(pos + k + 1));
+        }
+        assert!(drafted > 0);
+        assert_eq!(&out[..plain.len()], &plain[..]);
+        // The MTP layer's state after the rounds: as a fresh session's over the same tokens.
+        let toks: Vec<u32> = ids.iter().chain(&out[..s.pos - ids.len()]).copied().collect();
+        let mut f = m.new_session();
+        m.forward_hidden(&mut f, &toks);
+        let nx = out[s.pos - ids.len()];
+        let d = diff(&m.mtp_draft_logits(&mut s, nx, 2), &m.mtp_draft_logits(&mut f, nx, 2));
+        assert!(d < 2e-4, "MTP drafts after rounds differ by {d}");
+    }
+
     #[test]
     fn passes_and_interventions_on_tiny_models() {
         use crate::intervene::{Compiled, Ctx, Point, Positions, Spec, Steer};
