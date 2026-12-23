@@ -153,6 +153,7 @@ sparse; for GLM-5.3 6 layers, two of them shared, RoPE, `index_topk` 24.
 | 150 tokens in passes of 1, 7, 64 | 2.7e-6, 2.7e-6, 3.3e-6 | 2.4e-6 |
 | 600 tokens, `index_topk` 64 | 5.4e-6 / 1.7e-13 (600/600) | 2.9e-6 |
 | the same checkpoints as GGUF | 3.3e-6, 5.4e-6 | 2.3e-6, 2.9e-6 |
+| GLM-5.3's MTP layer at each of 150 positions (`glm5_tiny.py --arch dsa --mtp`: vLLM's DeepSeek-V3.2 predictor run from transformers' GLM-5.3 modules, its own indexer sparse) | 2.1e-6 / 8.8e-14 (whole); 2.2e-6 / 8.6e-14 (by 7 and by 1); 150/150 | |
 
 The greedy tokens are the reference's at every step. That the indexer matters in these
 checkpoints: the same weights against a reference with `index_topk` 4096 (dense attention) differ
@@ -251,8 +252,8 @@ it:
   predictor (`eh_proj([enorm(embed(next token)), hnorm(final-normed hidden state)])`, the
   embedding zeroed at position 0, a decoder layer, `shared_head.norm`, the model's LM head),
   drafting 3 tokens a round; draft steps after the first reuse the first one's top-k
-  (`index_share_for_mtp_iteration`). The same code takes GLM-5.3's MTP layer, which was not
-  checked.
+  (`index_share_for_mtp_iteration`). The same code runs GLM-5.3's MTP layer (`layers.{n}` of
+  a `glm_moe_dsa` checkpoint; see [Agreement](#agreement)).
 
 The chat template is GLM-5.3's with images (`<|begin_of_image|><|image|><|end_of_image|>` for
 an image item) and the same tool calls: the template diff (`tools/chat_template_diff.py`)

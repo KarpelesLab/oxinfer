@@ -4,13 +4,21 @@ k-pool DSA indexer (a small `index_topk`, so most queries are sparse), a "shared
 dense and MoE layers with clamped SwiGLU (Flash); MLA with RoPE and the per-token DSA indexer
 (GLM-5.3).
 
-usage: glm5_tiny.py OUT_DIR [--arch flash|dsa] [--len N] [--gen N] [--seed S]
+usage: glm5_tiny.py OUT_DIR [--arch flash|dsa] [--len N] [--gen N] [--seed S] [--mtp]
                     [--tokenizer RELEASE_DIR [--chat CONVERSATION.json]]
 (environment: TOPK, KPOOL, LIMIT override `index_topk`, `index_kpool`, `swiglu_limit`)
 
 With --tokenizer the model takes the release's vocabulary and its tokenizer files (a folder with
 tokenizer.json, tokenizer_config.json and chat_template.jinja), and with --chat the prompt is
 that conversation rendered by the chat template (written to OUT_DIR/prompt.txt).
+
+--mtp (GLM-5.3, `--arch dsa`) adds an MTP layer (`model.layers.{n}`: `enorm`, `hnorm`, `eh_proj`,
+a decoder layer with an indexer of its own and routed experts, `shared_head.norm`;
+`num_nextn_predict_layers` 1) and writes `mtp_logits` [len, vocab]: vLLM's DeepSeek-V3.2
+predictor (`DeepSeekMultiTokenPredictorLayer`, which GLM-5.3 runs) over the prompt, row `i`
+from the model's final-normed hidden state at `i` and the embedding of token `i + 1` (row
+`len - 1` from the first greedy token), position 0's embedding zeroed, as one uncached pass.
+transformers does not run it; this script does, from its modules.
 
 Writes OUT_DIR/model (save_pretrained, which writes the tensor names of the zai-org release:
 `hc_attn_fn`, `self_attn.f_a_proj`, `q_conv1d`, one module per expert) and
@@ -38,6 +46,7 @@ for i, x in enumerate(a):
         tokdir = a[i + 1]
     if x == "--chat":
         chat = a[i + 1]
+mtp = "--mtp" in a
 torch.manual_seed(seed)
 # With the release's tokenizer: its vocabulary and special tokens.
 V, PAD, EOS = (154880, 154820, [154820, 154827, 154829]) if tokdir else (512, 0, [1, 2])
@@ -159,9 +168,69 @@ with torch.no_grad():
         if p.is_floating_point():
             p.copy_(p.to(torch.bfloat16).float())
 
+mtp_mod = None
+if mtp:
+    assert arch == "dsa", "--mtp is for GLM-5.3 (--arch dsa)"
+    import copy
+    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaDecoderLayer, GlmMoeDsaRMSNorm
+
+    tc = copy.deepcopy(cfg)
+    tc.indexer_types = list(cfg.indexer_types) + ["full"]
+    tc.mlp_layer_types = list(cfg.mlp_layer_types) + ["sparse"]
+    tc.num_hidden_layers = n + 1
+    torch.manual_seed(seed + 7)
+    mtp_mod = torch.nn.Module()
+    mtp_mod.layer = GlmMoeDsaDecoderLayer(tc, n).float().eval()
+    mtp_mod.enorm = GlmMoeDsaRMSNorm(64, 1e-5)
+    mtp_mod.hnorm = GlmMoeDsaRMSNorm(64, 1e-5)
+    mtp_mod.eh_proj = torch.nn.Linear(128, 64, bias=False)
+    mtp_mod.head_norm = GlmMoeDsaRMSNorm(64, 1e-5)
+    with torch.no_grad():
+        for name, p in mtp_mod.named_parameters():
+            if "norm" in name and name.endswith("weight"):
+                p.copy_(1.0 + torch.randn_like(p) * 0.2)
+            elif name.endswith("norm.bias"):
+                p.copy_(torch.randn_like(p) * 0.2)
+            elif p.dim() >= 2:
+                p.copy_(torch.randn_like(p) * 0.08)
+            p.copy_(p.to(torch.bfloat16).float())
+        b = mtp_mod.layer.mlp.gate.e_score_correction_bias
+        b.copy_(torch.randn_like(b) * 0.1)
+        for e in [mtp_mod.layer.mlp.experts.gate_up_proj, mtp_mod.layer.mlp.experts.down_proj]:
+            e.copy_((torch.randn_like(e) * 0.08).to(torch.bfloat16).float())
+
 os.makedirs(out, exist_ok=True)
 mdir = os.path.join(out, "model")
 m.save_pretrained(mdir)
+if mtp:
+    import json
+    from safetensors.torch import load_file as lf
+
+    w = {}
+    p = f"model.layers.{n}."
+    for k, v in mtp_mod.layer.state_dict().items():
+        if k.endswith("experts.gate_up_proj"):
+            for e in range(v.shape[0]):
+                gt, up = v[e].chunk(2, dim=0)
+                w[f"{p}mlp.experts.{e}.gate_proj.weight"] = gt.contiguous()
+                w[f"{p}mlp.experts.{e}.up_proj.weight"] = up.contiguous()
+        elif k.endswith("experts.down_proj"):
+            for e in range(v.shape[0]):
+                w[f"{p}mlp.experts.{e}.down_proj.weight"] = v[e].contiguous()
+        else:
+            # (As save_pretrained names the model's own layers.)
+            w[p + k.replace("indexer.selector.", "indexer.")] = v.contiguous()
+    w[p + "enorm.weight"] = mtp_mod.enorm.weight.data
+    w[p + "hnorm.weight"] = mtp_mod.hnorm.weight.data
+    w[p + "eh_proj.weight"] = mtp_mod.eh_proj.weight.data
+    w[p + "shared_head.norm.weight"] = mtp_mod.head_norm.weight.data
+    mp = os.path.join(mdir, "model.safetensors")
+    allw = lf(mp)
+    allw.update({k: v.contiguous() for k, v in w.items()})
+    save_file(allw, mp, metadata={"format": "pt"})
+    c = json.load(open(os.path.join(mdir, "config.json")))
+    c["num_nextn_predict_layers"] = 1
+    json.dump(c, open(os.path.join(mdir, "config.json"), "w"), indent=1)
 
 g = torch.Generator().manual_seed(seed + 1)
 ids = torch.randint(8, V - 8, (1, plen), generator=g)
@@ -195,8 +264,26 @@ with torch.no_grad():
         cache = o.past_key_values
         last = o.logits[0, -1].float()
         rows.append(last)
+    res = {}
+    if mtp:
+        # (The mask the model gives its layers: GLM-5.3's indexer reads its compressed form.)
+        seen = {}
+        hk = m.model.layers[0].register_forward_pre_hook(
+            lambda mod, args, kw: seen.update(mask=kw["attention_mask"]), with_kwargs=True
+        )
+        hs = m.model(ids, use_cache=False).last_hidden_state[0]
+        hk.remove()
+        nxt = torch.cat([ids[0, 1:], torch.tensor([toks[0]])])
+        e = m.model.embed_tokens(nxt[None])
+        pos = torch.arange(plen)
+        e = torch.where((pos == 0)[None, :, None], torch.zeros_like(e), e)
+        x = mtp_mod.eh_proj(torch.cat([mtp_mod.enorm(e), mtp_mod.hnorm(hs[None])], dim=-1))
+        pe = m.model.rotary_emb(x, pos[None])
+        y, _ = mtp_mod.layer(x, attention_mask=seen["mask"], position_embeddings=pe, position_ids=pos[None])
+        res["mtp_logits"] = m.lm_head(mtp_mod.head_norm(y))[0].float().contiguous()
 save_file(
     {
+        **res,
         "ids": ids[0].to(torch.int64),
         "logits": full.contiguous(),
         "hidden": hidden.contiguous(),

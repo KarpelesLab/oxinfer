@@ -321,3 +321,43 @@ impl crate::generate::RoundDecoder for MtpRounds<'_, '_> {
         self.stats.rounds
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate::Flow;
+
+    /// GLM-5.3's own MTP layer (`glm_moe_dsa`, `layers.{n}` with an indexer of its own) on a
+    /// tiny random checkpoint (`tools/glm5_tiny.py --mtp` has the reference): greedy decoding
+    /// through its rounds of 3 drafts gives the plain greedy tokens, and the session goes back
+    /// over rejected drafts as the rounds need.
+    #[test]
+    fn glm53_mtp_rounds_match_plain_decoding() {
+        let dir = crate::testdir::path("glm53-mtp-rounds");
+        let cfg = tiny::tiny_checkpoint_with(&dir, false, 4, 48, serde_json::json!({"num_nextn_predict_layers": 1}));
+        assert!(cfg.looped.is_none() && cfg.mtp_layers == 1);
+        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(Glm5Model::has_mtp_weights(files, &cfg));
+        let mut m = Glm5Model::load(cfg, files, Quant::Bf16).unwrap();
+        m.load_mtp(files).unwrap();
+        assert_eq!(m.mtp_depth(), 3);
+        let v = m.cfg.vocab_size as u32;
+        let ids: Vec<u32> = (0..29).map(|i| (i * 7 + 3) % v).collect();
+        let h = m.cfg.hidden_size;
+        let mut sm = crate::sampler::Sampler::new(0.0, 0, 1.0, 1);
+        let mut p = m.new_session();
+        let hs = crate::generate::prefill(&m, &mut p, &ids, 8, &[]);
+        let lg = m.logits(&hs[hs.len() - h..], 1);
+        let plain = crate::generate::decode(&m, &mut p, lg.clone(), &mut sm, &[], 40, &mut |_| Flow::Continue).tokens;
+        let mut s = m.new_session();
+        let hs = crate::generate::prefill(&m, &mut s, &ids, 8, &[]);
+        let lg = m.logits(&hs[hs.len() - h..], 1);
+        let mut dec = MtpRounds::new(&m, &mut s, &[]);
+        let spec = crate::generate::decode_rounds(&mut dec, &lg, &mut sm, &[], 40, &mut |_| Flow::Continue);
+        assert_eq!(spec.tokens, plain);
+        let st = dec.stats.clone();
+        eprintln!("[{} rounds, {} drafted, {} accepted]", st.rounds, st.drafted, st.accepted);
+        assert!(st.drafted > 0);
+    }
+}
