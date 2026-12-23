@@ -314,7 +314,11 @@ cores.
 Unit tests (`glm5::tests`): a tiny loop with an MTP layer gives the same logits in passes of 1,
 5 and 23 tokens, greedy decoding through 3-token MTP drafts gives the plain greedy tokens, and a
 session that verified drafts and went back drafts as a fresh one; a split loop model matches
-the whole one bit for bit.
+the whole one bit for bit. A tiny GLM-5.4 joins the device products checks: on a DGX Spark (CUDA, sm_121)
+`tests/cuda_products_check.rs` keeps the device for bf16, `q8` and `q4` (0.00000 nats from the
+CPU's) and catches a device made to compute wrong (10 to 13 nats) at the load; its reply does
+not depend on the thread count (`tests/thread_count_bits.rs`). `tests/metal_products_check.rs`
+has the model too, but was not run (the Mac Studio was too loaded to build it in 30 minutes).
 
 The decoder was not run on the real weights: the smallest release is 412 GB and the machine
 these checks ran on has 125 GB of RAM and 230 GB of free disk. Running it needs a machine that
