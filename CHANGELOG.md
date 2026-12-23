@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.50](https://github.com/KarpelesLab/oxinfer/compare/v0.0.49...v0.0.50) - 2026-12-23
+
+### Added
+
+- *(cluster)* placement counts GLM-5.4's work per layer slot
+- *(glm5)* session snapshots and the prompt cache for GLM-5.3, -Flash and GLM-5.4
+- *(engine)* GLM-5.3 / GLM-5.4 drafts: Inferact's GLM-5.4-DFlash2
+- *(glm5)* GLM-5.4's indexer rotates queries and keys (Hadamard)
+- *(split)* GLM-5.4's cut outside its loop, looped layers weighed per cycle
+- *(metal)* q8 KV copies on the device (gpu_kv=q8)
+- *(glm5)* GLM-5.4 video input
+- *(model)* compressed-tensors int8 rows and MXFP4 codes in a U8 .weight
+- *(glm5)* GLM-5.4's vision tower, image processor and MRoPE image positions
+- *(engine)* GLM-5.3 / GLM-5.4 MTP drafting (mtp=1), loop and MTP unit test
+- *(glm5)* the MTP layer (DeepSeek-V3.2 predictor) and quantized kv_b_proj
+- *(glm5)* GLM-5.4's loop (glm_loop): cycles, damp gates, later cycles' two banks
+- *(examples)* rows_bench streams the model with OXINFER_ROWS_STREAM=GB
+- *(batch)* a streamed model's batched rows on CUDA's streamed units
+- *(cuda)* bf16 matrices 8 bytes off 16 read in place
+- *(cuda)* streamed MoE layers in decode plans, experts entered as routed
+
+### Fixed
+
+- *(devcheck)* out of use, compare with a load that never saw the device
+- *(split)* measure the whole model's plans before keeping them near the card's size
+- *(split)* a split counts its own sessions' KV copies, not another model's
+- *(metal)* streamed-unit plans hold the streamer weakly
+
+### Other
+
+- GLM sessions and the prompt cache
+- GB10 q8 decode rows asked into L2 by whole lines
+- *(cuda)* q8 decode rows' lines asked into L2 whole on the GB10
+- the Metal q8 note's references made like for like
+- *(gemma)* gemma_moe_gpu's reference on the device's KV precision
+- *(metal)* metal_families skips half copies without matrix units
+- *(nemotron)* the host's passes on the device's KV precision
+- *(glm5)* GLM-5.3's own MTP layer against a reference
+- 8-bit KV caches on Metal, measured on the M3 Ultra
+- *(metal)* q8 host caches keep the device bits; q8 rings in gpu_gemma_ring
+- whole or split near the card's size
+- *(split)* whole or split near the card's size on the three paths
+- *(glm)* GLM-5.4's device checks (CUDA on a DGX Spark; Metal not run)
+- GLM-5.4 in the thread-count, CUDA and Metal products checks
+- GLM-5.4 (loop, MTP, vision), its checkpoints and agreement
+- *(glm5)* a split GLM-5.4 matches the whole one; advisor entries for GLM-5.4
+- *(glm5)* GLM-5.4's vision tower on its real weights; template diff with images
+- *(gemma3)* CUDA tower heads padded to 80, as run
+- *(gpu)* Gemma 3's tower heads of 72 padded to 80 on CUDA, not 96
+- a split's own KV copies, Gemma and Nemotron-H splits checked, KV rows down packed
+- *(cuda)* KV rows down as the copies hold them on decode, chain and rows steps
+- *(split)* what a Gemma or Nemotron-H split holds, and where it grows
+- q8 KV caches with their own kernels, and against llama.cpp's q8_0
+- *(cuda)* q8 prompt tiles widened beside the MMAs, a barrier a tile
+- *(cuda)* q8 decode attention stages its rows by cp.async, a lane a key
+- *(streaming)* streamed decode on Metal after the weak hold, as run
+- *(gemma3)* Metal multi-token passes are the one-token steps' bits
+- *(gemma3)* Metal image rows again with the float32 tower products
+- *(platforms)* the GB10's streamed units take MoE layers, 8-bytes-off bf16, rows
+- streamed MoE layers, 8-bytes-off bf16 and batched rows on the GB10
+
 ## [0.0.49](https://github.com/KarpelesLab/oxinfer/compare/v0.0.48...v0.0.49) - 2026-12-23
 
 ### Added
