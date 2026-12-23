@@ -179,6 +179,19 @@ fn worst_row(a: &[f32], b: &[f32], n: usize) -> f32 {
         .fold(0f32, f32::max)
 }
 
+/// How far the device's prefill hidden states and decode logits may be from the reference's
+/// (relative, [`worst_row`]). With q8 copies (`gpu_kv=q8`, the reference's sessions q8 too) a
+/// key computed in another order may round to another code, a step of 1/254 of its block's
+/// largest, which every later row reads: on the M3 Ultra 2.6e-2 / 1.9e-2 at most, against
+/// 3.5e-3 / 2.0e-3 with f32 copies (and 4.8e-2 from a reference of f32 caches).
+fn tolerances() -> (f32, f32) {
+    if oxinfer::gpu::host_kv_fmt() == oxinfer::inkling::KvCache::Q8 {
+        (4e-2, 4e-2)
+    } else {
+        (1e-2, 2e-2)
+    }
+}
+
 /// One test at a time: each switches the process-wide `gpu::set_exact` and `gpu::set_decode`
 /// between its reference and its device passes.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -277,6 +290,7 @@ fn gpu_prefill_plan_and_decode_match_cpu() {
         eprintln!("no GPU: skipped");
         return;
     };
+    let tol = tolerances();
     let dir = tiny_gemma_moe();
     let cfg = TextConfig::load(&dir).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
@@ -285,12 +299,15 @@ fn gpu_prefill_plan_and_decode_match_cpu() {
     for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
         let model = Model::load(cfg.clone(), &files, quant).unwrap();
         // Reference: no device plans, matmuls bit-identical to the CPU's.
+        // (Its session on the device's KV precision, `gpu::on_cpu_alike`, made while the
+        // device's settings hold: f32, half or q8 rows on both sides.)
+        let mut s_ref = oxinfer::gpu::on_cpu_alike(|| model.new_session());
         oxinfer::gpu::set_exact(true);
         oxinfer::gpu::set_decode(Some(false));
         // The decode steps' reference is the same pass over the prompt and the new tokens (one
         // f32 pass: the CPU's own decode steps run int8 activations under Q8 / Q4).
         let all: Vec<u32> = tokens.iter().chain(&next).copied().collect();
-        let h_all = model.forward_hidden(&mut model.new_session(), &all);
+        let h_all = model.forward_hidden(&mut s_ref, &all);
         let h_ref = &h_all[..tokens.len() * H];
         let l_ref: Vec<Vec<f32>> = (tokens.len()..all.len())
             .map(|i| model.logits(&h_all[i * H..(i + 1) * H], 1))
@@ -304,8 +321,8 @@ fn gpu_prefill_plan_and_decode_match_cpu() {
         let prefill = worst_row(&h_gpu, h_ref, H);
         let decode = l_gpu.iter().zip(&l_ref).map(|(a, b)| worst_row(a, b, VOCAB)).fold(0f32, f32::max);
         eprintln!("{quant:?}: prefill worst token {prefill:.2e}, decode worst step {decode:.2e}");
-        assert!(prefill < 1e-2, "{quant:?}: prefill hidden states differ by {prefill}");
-        assert!(decode < 2e-2, "{quant:?}: decode logits differ by {decode}");
+        assert!(prefill < tol.0, "{quant:?}: prefill hidden states differ by {prefill}");
+        assert!(decode < tol.1, "{quant:?}: decode logits differ by {decode}");
     }
     // A runtime LoRA adapter (dense layers and every expert), on the device's side paths, at two
     // strengths: the plans read the strength before every step.
@@ -317,10 +334,11 @@ fn gpu_prefill_plan_and_decode_match_cpu() {
         let mut refs = Vec::new();
         for strength in [1.0f32, 0.4] {
             att[0].set_strength(strength).unwrap();
+            let mut s_ref = oxinfer::gpu::on_cpu_alike(|| model.new_session());
             oxinfer::gpu::set_exact(true);
             oxinfer::gpu::set_decode(Some(false));
             let all: Vec<u32> = tokens.iter().chain(&next).copied().collect();
-            let h_all = model.forward_hidden(&mut model.new_session(), &all);
+            let h_all = model.forward_hidden(&mut s_ref, &all);
             let h_ref = &h_all[..tokens.len() * H];
             let l_ref: Vec<Vec<f32>> = (tokens.len()..all.len())
                 .map(|i| model.logits(&h_all[i * H..(i + 1) * H], 1))
@@ -333,8 +351,8 @@ fn gpu_prefill_plan_and_decode_match_cpu() {
             let prefill = worst_row(&h_gpu, h_ref, H);
             let decode = l_gpu.iter().zip(&l_ref).map(|(a, b)| worst_row(a, b, VOCAB)).fold(0f32, f32::max);
             eprintln!("{quant:?} + LoRA at {strength}: prefill worst token {prefill:.2e}, decode worst step {decode:.2e}");
-            assert!(prefill < 1e-2, "{quant:?} + LoRA: prefill hidden states differ by {prefill}");
-            assert!(decode < 2e-2, "{quant:?} + LoRA: decode logits differ by {decode}");
+            assert!(prefill < tol.0, "{quant:?} + LoRA: prefill hidden states differ by {prefill}");
+            assert!(decode < tol.1, "{quant:?} + LoRA: decode logits differ by {decode}");
             refs.push(l_ref);
         }
         // The strengths give outputs further apart than the device is from the CPU.
@@ -360,6 +378,7 @@ fn gpu_prefill_skips_kv_shared_rows() {
         eprintln!("no GPU: skipped");
         return;
     };
+    let tol = tolerances();
     let dir = tiny_gemma_moe_shared(2);
     let cfg = TextConfig::load(&dir).unwrap();
     assert_eq!(cfg.first_kv_shared_layer(), 2);
@@ -368,10 +387,11 @@ fn gpu_prefill_skips_kv_shared_rows() {
     let next = [5u32, 77, 300, 411];
     for quant in [Quant::Bf16, Quant::Q8] {
         let model = Model::load(cfg.clone(), &files, quant).unwrap();
+        let mut s_ref = oxinfer::gpu::on_cpu_alike(|| model.new_session());
         oxinfer::gpu::set_exact(true);
         oxinfer::gpu::set_decode(Some(false));
         let all: Vec<u32> = tokens.iter().chain(&next).copied().collect();
-        let h_all = model.forward_hidden(&mut model.new_session(), &all);
+        let h_all = model.forward_hidden(&mut s_ref, &all);
         let last_ref = &h_all[(tokens.len() - 1) * H..tokens.len() * H];
         let l_ref: Vec<Vec<f32>> = (tokens.len()..all.len())
             .map(|i| model.logits(&h_all[i * H..(i + 1) * H], 1))
@@ -389,8 +409,8 @@ fn gpu_prefill_skips_kv_shared_rows() {
         let prefill = worst_row(&last[last.len() - H..], last_ref, H);
         let decode = l_gpu.iter().zip(&l_ref).map(|(a, b)| worst_row(a, b, VOCAB)).fold(0f32, f32::max);
         eprintln!("{quant:?} (2 shared layers): prefill last token {prefill:.2e}, decode worst step {decode:.2e}");
-        assert!(prefill < 1e-2, "{quant:?}: the last token's hidden state differs by {prefill}");
-        assert!(decode < 2e-2, "{quant:?}: decode logits differ by {decode}");
+        assert!(prefill < tol.0, "{quant:?}: the last token's hidden state differs by {prefill}");
+        assert!(decode < tol.1, "{quant:?}: decode logits differ by {decode}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
