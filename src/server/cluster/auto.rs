@@ -600,6 +600,8 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     let mut about = place::Model::new(&spec.source, Some("chat"), &spec.options, size, whole, fetched);
     about.arch = crate::config::model_type(&dir).ok();
     about.link_bytes = split_token_bytes(&dir);
+    // (GLM-5.4: its looped layers run once per cycle.)
+    let about = about.with_layer_work(place::layer_work(&dir));
     let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
     // (`here`: the model was asked of this member and nobody else can be given it: the best
     // placement that has this member in front.)

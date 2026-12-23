@@ -324,6 +324,18 @@ allowed cut whose larger side does the least, so with layers of one size it cuts
 the loop). `--from` inside the region is refused. A split model takes no images, no MTP layer
 and no draft.
 
+A cluster's placement (`server/cluster/place.rs`) counts the same work since December 24: for
+a GLM-5.4 checkpoint whose files are on the member that ranks (`place::layer_work`), a token's
+time is per layer slot, its bytes read per token, where they are guessed from the size, times
+the work over the bytes held (106 / 78 = 1.36 for equal layers, less with the embeddings and
+the head, which run once), the layers' fixed cost counted 106 times, not 78 (the catalog's 56.9 GB a token, the
+loader's figure, already counts the slots), and a split's share is of that work, at the cut
+`split::share_cut` makes from it, each member holding the bytes of its side. Before, a split
+was estimated at half the bytes on each side (a cut inside the loop) and a token at the bytes
+held. On 150 GB of equal layers across two members of 100 GB, it now estimates the cut at
+layer 26 (51 GB and a quarter of the work on the front, 99 GB on the worker) and 0.74 times
+the speed the bytes held gave (0.37 tokens/s against 0.50 on CPU members) (`place_tests` `a_loop_model_counts_its_layer_slots`).
+
 ### The DFlash-2 draft
 
 Inferact/GLM-5.4-DFlash2 (`DFlash2DraftModel` of vLLM's Speculators, 3.8 GB of bf16, trained

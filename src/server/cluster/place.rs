@@ -236,6 +236,11 @@ pub(crate) struct Model {
     /// [`super::auto::split_token_bytes`]), when the member that ranks has its configuration;
     /// None: [`Policy::split_token_bytes`].
     pub link_bytes: Option<f64>,
+    /// What a decoded token reads, layer by layer, of a model whose layers do not each run
+    /// once (GLM-5.4: its looped layers once per cycle), and the cuts a split of it may make
+    /// ([`crate::split::Cuts`]; [`Model::with_layer_work`], [`layer_work`]). None: every layer
+    /// runs once, a token's time follows the bytes held.
+    pub layer_work: Option<crate::split::Cuts>,
 }
 
 impl Model {
@@ -253,8 +258,84 @@ impl Model {
             cpu_only: opt("device") == Some("cpu"),
             arch: None,
             link_bytes: None,
+            layer_work: None,
         }
     }
+
+    /// The model, its layers reading per token what `cuts` says ([`Model::layer_work`]): the
+    /// estimates count a token's work per layer slot. Its bytes read per token, where they are
+    /// guessed from its size (not measured: the loader's figure already counts the slots), are
+    /// the guess times the work over the bytes held, and its layers' fixed cost is per slot
+    /// (GLM-5.4: 106 of its 78 layers). A split's share is then a share of that work, at a cut
+    /// the model allows. `cuts` whose layers each run once change nothing.
+    pub fn with_layer_work(mut self, cuts: Option<crate::split::Cuts>) -> Model {
+        let Some(c) = cuts.filter(|c| !c.work.is_empty() && c.work != c.held && c.work.len() == c.held.len()) else {
+            return self;
+        };
+        let (held, work) = totals(&c);
+        if !self.decode.known && held > 0 {
+            self.decode.token_gb *= work as f64 / held as f64;
+        }
+        self.decode.layers = slots(&c).min(u16::MAX as usize) as u16;
+        self.layer_work = Some(c);
+        self
+    }
+}
+
+/// What a model's layers hold and what a token reads of them (the embeddings and the head
+/// counted once in both).
+fn totals(c: &crate::split::Cuts) -> (u64, u64) {
+    let side = c.front + c.tail;
+    (side + c.held.iter().sum::<u64>(), side + c.work.iter().sum::<u64>())
+}
+
+/// The layer slots a token runs: each layer once per run of it (its work over its bytes).
+fn slots(c: &crate::split::Cuts) -> usize {
+    c.held
+        .iter()
+        .zip(&c.work)
+        .map(|(&h, &w)| w.checked_div(h).map_or(1, |r| r.max(1) as usize))
+        .sum()
+}
+
+/// [`Model::layer_work`] of the checkpoint in `dir`: GLM-5.4's (a looped region), from its
+/// headers and config ([`crate::split::Cuts::glm5`]); None for any other model.
+pub(crate) fn layer_work(dir: &std::path::Path) -> Option<crate::split::Cuts> {
+    if !crate::glm5::is_model_type(&crate::config::model_type(dir).ok()?) {
+        return None;
+    }
+    let cfg = crate::glm5::Glm5Config::load(dir).ok()?;
+    cfg.looped.as_ref()?;
+    let files = crate::safetensors::ModelFiles::open(dir, false).ok()?;
+    let b = crate::glm5::weight_bytes(&files, &cfg).ok()?;
+    Some(crate::split::Cuts::glm5(&b, &cfg))
+}
+
+/// The split of a model whose layers do not each run once ([`Model::layer_work`]): the cut a
+/// split makes ([`crate::split::share_cut`]: the allowed one nearest to the share at which
+/// both halves take the same time, `tf` and `tw` being a token's seconds on each were the
+/// whole model there, within what each member can hold), as the front's share of a token's
+/// work and of the bytes held. None: no allowed cut fits both.
+pub(crate) fn work_share(
+    c: &crate::split::Cuts,
+    need: u64,
+    front: Option<u64>,
+    worker: Option<u64>,
+    tf: f64,
+    tw: f64,
+) -> Option<(f64, f64)> {
+    let (held, work) = totals(c);
+    if held == 0 || work == 0 {
+        return None;
+    }
+    // (The members' memory in the checkpoint's bytes: what a load takes may differ from them.)
+    let scale = if need > 0 { held as f64 / need as f64 } else { 1.0 };
+    let limit = |b: Option<u64>| b.map(|b| (b as f64 * scale) as u64);
+    let even = if tf + tw > 0.0 { tw / (tf + tw) } else { 0.5 };
+    let k = crate::split::share_cut(c, even, limit(front), limit(worker))?;
+    let w: u64 = c.front + c.work[..k].iter().sum::<u64>();
+    let h: u64 = c.front + c.held[..k].iter().sum::<u64>();
+    Some((w as f64 / work as f64, h as f64 / held as f64))
 }
 
 /// A link between two members, as one of them measured it.
@@ -588,7 +669,8 @@ pub(crate) struct Opt {
     pub at: usize,
     /// The member that runs a split's last layers.
     pub with: Option<usize>,
-    /// The fraction of the model on `at` (1 when not split).
+    /// The fraction of a token's work on `at`: of the bytes held, for a model whose layers each
+    /// run once (GLM-5.4: of its layer slots' bytes, [`Model::layer_work`]); 1 when not split.
     pub share: f64,
     pub how: How,
     /// It can be done: the members answer, the model fits, its files are there or can be
@@ -1047,11 +1129,21 @@ fn split(m: &Model, nodes: &[Node], f: usize, w: usize, me: usize, horizon: f64,
     };
     let (sf, _, _) = speed_on(&plain, a, need / 2, p);
     let (sw, _, _) = speed_on(&plain, b, need / 2, p);
-    let share = share_of(need, a.most(), b.most(), 1.0 / sf.max(1e-9), 1.0 / sw.max(1e-9))?;
+    let (tf, tw) = (1.0 / sf.max(1e-9), 1.0 / sw.max(1e-9));
+    // The front's share of a token's work, and of the bytes held: the same for a model whose
+    // layers each run once; GLM-5.4's looped layers weigh once per cycle, at a cut outside
+    // its loop.
+    let (share, held) = match &m.layer_work {
+        Some(c) => work_share(c, need, a.most(), b.most(), tf, tw)?,
+        None => {
+            let s = share_of(need, a.most(), b.most(), tf, tw)?;
+            (s, s)
+        }
+    };
     let part = |s: f64| (need as f64 * s) as u64;
     // (Each half on what it holds of the model: a GPU that takes its part decodes it there.)
-    let (sf, df, bf) = speed_on(&plain, a, part(share), p);
-    let (sw, dw, bw) = speed_on(&plain, b, part(1.0 - share), p);
+    let (sf, df, bf) = speed_on(&plain, a, part(held), p);
+    let (sw, dw, bw) = speed_on(&plain, b, part(1.0 - held), p);
     let (tf, tw) = (1.0 / sf.max(1e-9), 1.0 / sw.max(1e-9));
     let (link, measured) = link_of(nodes, f, w, me, p);
     let hop = link_token_s(&link, m.link_bytes, p);
@@ -1061,20 +1153,20 @@ fn split(m: &Model, nodes: &[Node], f: usize, w: usize, me: usize, horizon: f64,
         Some(r) if need > r => need - r,
         _ => 0,
     };
-    let (ef, ew) = (evict(a, part(share)), evict(b, part(1.0 - share)));
+    let (ef, ew) = (evict(a, part(held)), evict(b, part(1.0 - held)));
     let blocked = (ef > a.evictable && a.budget.is_some()) || (ew > b.evictable && b.budget.is_some());
     let fetch = if manual { m.files } else { 0 };
     // (The member that lacks the files fetches them.)
     let fetcher = if fa.is_none() { f } else { w };
     let ready_s = fetch as f64 / hub_rate(nodes, fetcher, p)
-        + (part(share).max(part(1.0 - share)) + ef.max(ew)) as f64 / p.disk_bps
+        + (part(held).max(part(1.0 - held)) + ef.max(ew)) as f64 / p.disk_bps
         + if blocked { p.busy_wait_s } else { 0.0 };
     let cost = (ready_s + horizon / speed) * p.split_handicap;
     let mut why = format!(
         "the files are there; too large for one member, split with {}: {} here, {} there, over {}; {} ({} + {}), ready in {}",
         b.name,
-        gb(part(share)),
-        gb(part(1.0 - share)),
+        gb(part(held)),
+        gb(part(1.0 - held)),
         link_text(&link),
         speed_text(m.compute, speed, p),
         df,

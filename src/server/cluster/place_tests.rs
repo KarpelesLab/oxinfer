@@ -1594,3 +1594,87 @@ fn hostile_member_states_are_read_and_ranked() {
     }
     assert!(bad.is_empty(), "{} panics: {}", bad.len(), bad.join(", "));
 }
+
+/// GLM-5.4's layers as a split weighs them: 78 of `layer` bytes, the embeddings on the front
+/// and the head on the worker (2 GB each), the 28 looped layers from 26 run twice.
+fn loop_cuts(layer: u64) -> crate::split::Cuts {
+    let held = vec![layer; 78];
+    let work = (0..78).map(|l| if (26..54).contains(&l) { 2 * layer } else { layer }).collect();
+    crate::split::Cuts {
+        front: 2 * GB,
+        tail: 2 * GB,
+        held,
+        work,
+        whole: Some(26..54),
+    }
+}
+
+/// A loop model's estimate counts its layer slots: a token reads the looped layers once per
+/// cycle (106 slots of 78 layers), so it is slower than the bytes held say, on one member and
+/// split; a split's share is of that work, at a cut outside the loop, and each member holds
+/// the bytes of its side of that cut.
+#[test]
+fn a_loop_model_counts_its_layer_slots() {
+    // 150 GB: 78 layers of 1.87 GB and 4 GB of embeddings and head; a token reads 202 GB.
+    let layer = 146 * GB / 78;
+    let plain = chat("org/loop-model", 150);
+    assert!(!plain.decode.known && plain.layer_work.is_none());
+    let looped = plain.clone().with_layer_work(Some(loop_cuts(layer)));
+    let (held, work) = (4 * GB + 78 * layer, 4 * GB + 106 * layer);
+    let ratio = work as f64 / held as f64;
+    assert_eq!(looped.decode.layers, 106);
+    assert!((looped.decode.token_gb / plain.decode.token_gb - ratio).abs() < 1e-9);
+    // Layers that each run once change nothing.
+    let once = plain
+        .clone()
+        .with_layer_work(Some(crate::split::Cuts::bytes(2 * GB, &[layer; 78], 2 * GB)));
+    assert!(once.layer_work.is_none() && once.decode.layers == plain.decode.layers);
+    // The loader's figure (measured, the catalog's) already counts the slots: only the layers'
+    // fixed cost moves to the slots.
+    let mut known = plain.clone();
+    known.decode.known = true;
+    let known = known.with_layer_work(Some(loop_cuts(layer)));
+    assert_eq!(known.decode.token_gb, plain.decode.token_gb);
+    assert_eq!(known.decode.layers, 106);
+    // One member that holds it whole (the PC, on its CPU): slower by about the work's ratio.
+    let pc = pc();
+    let (s0, _, _) = speed_on(&plain, &pc, 150 * GB, &POLICY);
+    let (s1, _, _) = speed_on(&looped, &pc, 150 * GB, &POLICY);
+    assert!(s1 < s0 / ratio * 1.02 && s1 > s0 / ratio * 0.8, "{s1} against {s0} / {ratio}");
+    // Split across two equal CPU members of 100 GB: the plain model at half, the loop model cut
+    // before its loop (the only cut both can hold: 26 layers and the embeddings, 51 GB, on the
+    // front, the rest on the worker), the front doing a quarter of a token's work.
+    let cpu = |id: &str, name: &str| Node {
+        id: id.into(),
+        name: name.into(),
+        ..far()
+    };
+    let mut n = vec![cpu("1a", "cpu-a"), cpu("2b", "cpu-b")];
+    link(&mut n, 0, 1, 200, 1_500_000_000, false);
+    with_files(&mut n, &[0, 1], 150 * GB);
+    let (opts, l) = pick(&plain, &n, 0, Purpose::Request);
+    let p = chosen(&opts).unwrap().clone();
+    assert!(p.with == Some(1) && (p.share - 0.5).abs() < 0.01, "{l}");
+    let (opts, l) = pick(&looped, &n, 0, Purpose::Request);
+    let o = chosen(&opts).unwrap();
+    let front_work = (2 * GB + 26 * layer) as f64 / work as f64;
+    assert!(o.with == Some(1) && (o.share - front_work).abs() < 1e-9, "{l}");
+    assert!(o.why.contains("51 GB here, 99 GB there"), "{}", o.why);
+    // Both halves are as fast: a token takes the whole model's time at the work's ratio.
+    assert!(
+        o.speed < p.speed / ratio * 1.02 && o.speed > p.speed / ratio * 0.8,
+        "{} against {}",
+        o.speed,
+        p.speed
+    );
+    eprintln!("[split speed {:.4} against {:.4}: {:.3}]", o.speed, p.speed, o.speed / p.speed);
+    // The cut the split makes from that share is the one the estimate counted.
+    let c = loop_cuts(layer);
+    assert_eq!(crate::split::share_cut(&c, o.share, Some(100 * GB), Some(100 * GB)), Some(26));
+    // A cut inside the loop is never counted: with room for anything, equal members still cut
+    // at its edge (26: a quarter of the work; 54 would be three quarters).
+    assert_eq!(
+        work_share(&c, 150 * GB, None, None, 1.0, 1.0).map(|s| (s.0 * 1e3).round()),
+        Some(250.0)
+    );
+}
