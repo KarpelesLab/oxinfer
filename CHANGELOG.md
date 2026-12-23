@@ -7,6 +7,152 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.49](https://github.com/KarpelesLab/oxinfer/compare/v0.0.48...v0.0.49) - 2026-12-23
+
+### Added
+
+- *(examples)* kv_q8_check --half measures half rows against f32 the same way
+- *(cuda)* q8 KV copies on the device (gpu_kv=q8)
+- *(kv)* q8 host caches and CPU attention over them (kv_cache=q8)
+- *(cuda)* streamed units in decode plans where the GPU reads host pages
+- *(snapshot)* record the KV caches' precision; f32 entries round into half sessions
+- *(gemma3)* pan-and-scan
+- *(gemma3)* image input
+- *(resample)* Pillow's bilinear filter
+- *(kv)* half host caches beside half device copies
+- *(gguf)* load llama.cpp's Gemma 3 files
+- *(qwen3_moe)* routing without renormalization (norm_topk_prob false)
+- *(chat)* Qwen3 Thinking-2507 and Qwen3-Coder chat templates
+- *(qwen3_moe)* run Qwen3 MoE from safetensors and qwen3moe GGUF files
+- *(examples)* kv_half_check --gpu compares the device's f32 and half KV copies
+
+### Fixed
+
+- *(split)* a growing split leaves its KV copies their room
+- *(split)* a layer that goes to the host frees its weights on the card
+- *(cuda)* streamed-unit plans hold the streamer weakly
+- *(split)* a split that finds room, and a model without one waits for it
+- *(gemma3)* the vision tower's products in float32 on Metal without matrix units
+- *(cuda)* decline graphs with streamed weights up front, and say why
+- *(arktts,fish)* the codecs' encoders check that their layers chain
+- *(server)* a server that stops waits for its prompt-cache writes
+- *(gpu)* f32 host caches where a model's steps stay on the host
+- *(split)* size a split's room from its plans, not a fixed 1.5 GiB
+- *(cuda)* grow a KV copy in the old one's place when both do not fit
+- *(glimmer)* raw prompts start with <|begin_of_text|>
+- *(devcheck)* the CPU's half of a comparison on the device's cache precision
+- *(gpu)* the hybrid prompts' timings build for the browser module
+- *(gemma3)* the first mmproj files' MLP names; the tower's MLP on GPUs
+- *(nemotron)* a session's cache precision can be set, the hybrid test's reference as the device's
+- *(kv)* f32 host caches without device copies
+- *(cuda)* count a sliding layer's whole ring in a split's room
+- *(model)* hint a KV cache's room onto huge pages as the allocator does
+- *(metal)* one-token attention fused with RoPE reads no stale row
+- *(gemma3)* raw prompts start with <bos>; read the old multimodal layout
+- *(gpu)* retry a plan without room only once the device has more free
+- *(pool)* a panicking job reaches the caller instead of hanging the process
+- *(chat)* pick Thinking-2507 and Coder formats from unsloth's GGUF templates
+- *(model)* half KV accessor not dead code on macOS builds
+- *(fish)* check the codec decoder's layers chain to one channel
+- *(longcat_avatar)* refuse a 1x1x1 VAE kernel of another rank
+- *(vision)* bound a Qwen or MiniMax vision tower's depth
+- *(ltx)* refuse token ids past the text encoder's vocabulary
+- *(arktts)* check the codec's layers against each other
+- *(ltx, haru)* check the audio decoders' layers chain
+- *(longcat_avatar)* check the video VAE's and the DiT's layer widths
+- *(janus)* check the VQ decoder's layers and bound the token grid
+- *(flux2)* check the embedders, modulations and blocks against the width
+- *(kandinsky_sr)* check the blocks' attention and feed-forward widths
+- *(sd)* check the UNet's blocks chain along the pass and its skips
+- *(qwen_image)* check the VAE's layers chain from image to latent and back
+- *(depth_pro)* check the decoder's and the focal estimator's layers chain
+- *(bagel)* refuse token ids past the language model's vocabulary
+- *(nemotron_image)* refuse an image tokenizer whose patches are not 16 pixels
+- *(flux)* bound a SentencePiece T5 tokenizer's sentinel count
+- *(cohere_align)* read a tokenizer normalizer that is not an object
+- *(tokenizer)* refuse token ids past the model's embedding table
+
+### Other
+
+- *(cuda)* q8 one-token kernel bits against f32 rows below 1,024 keys
+- 8-bit KV caches, measured (opt-in gpu_kv=q8 / kv_cache=q8)
+- *(cuda)* q8 decode attention a lane a key up to 2048 keys on the GB10
+- *(kv)* a q8 prompt group's values read once, not per column block
+- *(cuda)* q8 prompt attention tiles staged by cp.async, 8 values a thread
+- *(kv)* q8 rows rounded in vector code (AVX-512, AVX2, NEON)
+- *(kv)* q8 device copies in the ring test, q8 references under gpu_kv=q8
+- *(performance)* what a split gives back, the room its copies keep
+- *(split)* what a split holds on the card, and where a growing one stops
+- CUDA streamed units on the DGX Spark, measured
+- *(tiny)* the dense tiny Qwen3 as a GGUF file
+- *(performance)* a split that finds room
+- *(split)* a split decided on a card with little room
+- *(gemma3)* the vision tower's hidden states layer by layer
+- *(gemma3)* the tower's heads padded to 96 on CUDA, flash on Metal
+- *(metal)* heads of 65 to 127 on the flash kernel, zero-padded to 128
+- *(gpu)* Gemma 3's tower heads of 72 padded to 96 on CUDA, not 128
+- *(loader)* fuzz Qwen-Image-Edit and the LFM3 codec, bounded by their seeds
+- *(loader)* the shape sweep reshapes every tensor of a big file
+- *(gpu)* CPU references on the device's cache precision
+- *(gemma3)* the image prompt's KL on CUDA is the half KV copies
+- *(performance)* a split's measured room, copies grown in place, half KV rows down
+- *(cuda)* prompt steps' KV rows down as half rows, staged by several threads
+- *(gemma3)* the tower on CUDA, pan-and-scan, the 12B and 27B
+- *(gemma3)* the vision tower as whole passes on CUDA; images together
+- *(glimmer)* f32 device caches for the checkpoints held to the CPU's logits
+- *(gemma3)* image input
+- *(gemma3)* reference script and check for images
+- *(performance)* half host caches beside half device copies
+- *(cuda)* half host caches keep the device's bits, save and fall back
+- *(performance)* long prompts of a split model, and Nemotron-H split
+- *(cuda)* split a Nemotron-H model too large for the card between host and device
+- *(performance)* the fused one-token attention's masked keys
+- *(gemma3)* ring test's Gemma 3 part on Metal again
+- *(weights)* Gemma 3 GGUF files
+- *(gemma3)* ring test's Gemma 3 part on CUDA only for now
+- *(gemma3)* GGUF file in the ring test and the metadata sweep
+- *(performance)* sixth round, PairFolds in the grid i-quants, not Q6_K
+- *(cpu)* IQ3 rows compiled once per format
+- *(cpu)* grid i-quant row pairs sum both rows in one PairFolds
+- *(cpu)* no closures in add_groups_by_column
+- *(performance)* the Gemma path, recurrent layers and a moving split
+- *(cuda)* split a Gemma model too large for the card between host and device
+- *(cuda)* split Gated DeltaNet models too, and look at the split again
+- *(performance)* decode attention at long contexts on CUDA
+- *(cuda)* decode attention reads whole key rows at long contexts
+- *(performance)* Metal round 11, the norms' x sums measured, not landed
+- *(performance)* models larger than the card, split between host and device
+- *(cuda)* split a Qwen-path model too large for the card between host and device
+- *(performance)* the third round's UD-IQ3_XXS decode loss found
+- *(cpu)* IQ3 row pairs sum both rows' super-blocks in one fold
+- *(qwen3_moe)* unnormalized routing and dense-layer layouts checked
+- *(qwen3_moe)* the 2507 and Coder releases' templates and runs
+- *(qwen3_moe)* Qwen3 MoE support, checks and measured speed
+- *(qwen3_moe)* device decode, rows and chains on CUDA and Metal
+- half KV copies on CUDA, measured
+- *(cuda)* half KV copies on the device (gpu_kv=f16)
+- *(performance)* NEON i-quant rows; the x86 IQ3_XXS decode re-measured
+- *(neon)* IQ3_S, IQ2_S and IQ2_XS unpacked faster for 2 to 8 tokens
+- *(neon)* one-token IQ3_XXS, IQ3_S, IQ2_XS and IQ2_S rows with table signs
+- *(loaders)* keep the Fish codec's reshaped tensors
+- *(loaders)* keep the vision depth and 1x1x1 kernel cases, skip slow fixtures in the fuzzer
+- *(loaders)* sweep tokenizers carried inside weights files
+- *(loaders)* keep the tensor shapes that crashed, sweep the new fixtures
+- tiny SDXL, Qwen-Image-Edit, Janus understanding, JanusFlow and codec fixtures
+- *(loaders)* sweep tokenizer files and tensor shapes
+- *(performance)* i-quant rows of one to three tokens, IQ1 in the f32 GEMM
+- *(cpu)* no memcpy call and no re-zeroed sums per row pair
+- *(cpu)* IQ1_S and IQ1_M rows dequantized with SIMD for the f32 GEMM
+- *(cpu)* IQ2_XXS, IQ2_XS and IQ3_XXS signs by a VBMI table lookup
+- *(cpu)* IQ3 rows unpack both rows of a pair before their products
+- *(cpu)* grid i-quant signs by a masked subtraction
+- *(cpu)* sum one to three tokens' super-blocks eight at a time
+- *(performance)* prompts' recurrent states and the chunked rule on the GB10
+- *(cuda)* the chunked delta rule on unified-memory devices too
+- *(cuda)* prompt steps' recurrent states up and down under the kernels
+- *(metal)* why rows_bench had no Qwen3-30B-A3B rows; the x sums bounded
+- *(cuda)* the ring test's half pass is f32 rows on CUDA, asserted
+
 ## [0.0.48](https://github.com/KarpelesLab/oxinfer/compare/v0.0.47...v0.0.48) - 2026-12-22
 
 ### Added
