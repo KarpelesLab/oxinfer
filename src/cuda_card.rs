@@ -33,9 +33,11 @@ pub(super) struct CardStream {
     /// Per unit ([`crate::gpu::decode::card_units`], in op order): the graph op its ops start
     /// at, and its copies (device address, host address, bytes).
     units: Vec<CardUnit>,
-    /// The two slots and their bytes in all.
+    /// The two slots and their bytes in all; whether they are allocations of their own (else
+    /// the end of an [`ArenaShare`], or addresses of a plan measured, [`MEASURE_BASE`]).
     slots: [u64; 2],
     slot_bytes: usize,
+    own_slots: bool,
     /// Where each host span of the weights lands in its layer's slot (while the plan is built).
     at: std::collections::HashMap<usize, u64>,
     stream: *mut c_void,
@@ -72,7 +74,7 @@ impl CardStream {
     /// buffers, counted as its own), the host memory registered for them. None (with the
     /// reason under `OXINFER_GPU_PLAN_DEBUG`) for a graph with a weight it sends outside its
     /// layers, or without room for the slots.
-    pub(super) fn new(be: &CudaBackend, g: &Graph) -> Option<Self> {
+    pub(super) fn new(be: &CudaBackend, g: &Graph, share: Option<&ArenaShare>) -> Option<Self> {
         let parts = crate::gpu::decode::card_units(g);
         let sizes = crate::gpu::decode::card_slots(&parts);
         let mut at = std::collections::HashMap::new();
@@ -94,20 +96,35 @@ impl CardStream {
                 copies,
             });
         }
+        let sizes = sizes.map(|n| n.max(256));
+        let both = sizes[0] + sizes[1];
+        let measure = crate::gpu::decode::card_measuring();
+        // The slots: at the end of the arena the device layers' prompt plan lends
+        // ([`ArenaShare`]) where they fit it, else of their own. (Measuring the plan: no
+        // memory, addresses no kernel reads.)
         let mut slots = [0u64; 2];
-        for (s, &n) in slots.iter_mut().zip(&sizes) {
-            match be.alloc_zeroed(n.max(256)) {
-                Some(p) => *s = p,
-                None => {
-                    for &p in slots.iter().filter(|&&p| p != 0) {
-                        super::super::mem_free(&be.cu, p);
+        let mut own = false;
+        if measure {
+            slots = [MEASURE_BASE, MEASURE_BASE + sizes[0] as u64];
+        } else if let Some(sh) = share.filter(|sh| both <= sh.bytes) {
+            let end = sh.base + sh.bytes as u64;
+            slots = [end - both as u64, end - sizes[1] as u64];
+        } else {
+            own = true;
+            for (s, &n) in slots.iter_mut().zip(&sizes) {
+                match be.alloc_zeroed(n) {
+                    Some(p) => *s = p,
+                    None => {
+                        for &p in slots.iter().filter(|&&p| p != 0) {
+                            super::super::mem_free(&be.cu, p);
+                        }
+                        debug(&format!(
+                            "card weights: no room for slots of {} and {} MB",
+                            mb(sizes[0]),
+                            mb(sizes[1])
+                        ));
+                        return None;
                     }
-                    debug(&format!(
-                        "card weights: no room for slots of {} and {} MB",
-                        mb(sizes[0]),
-                        mb(sizes[1])
-                    ));
-                    return None;
                 }
             }
         }
@@ -123,7 +140,8 @@ impl CardStream {
             cu: be.cu.clone(),
             units,
             slots,
-            slot_bytes: sizes[0].max(256) + sizes[1].max(256),
+            slot_bytes: both,
+            own_slots: own,
             at,
             stream: std::ptr::null_mut(),
             ready: [std::ptr::null_mut(); 2],
@@ -131,6 +149,9 @@ impl CardStream {
             pins: None,
             stage: [std::ptr::null_mut(); 2],
         };
+        if measure {
+            return Some(cs);
+        }
         // SAFETY: the backend's context is current (the plan's build); the handles are freed
         // with the stream ([`Self::free`]).
         let ok = unsafe {
@@ -151,7 +172,7 @@ impl CardStream {
             for (st, &n) in cs.stage.iter_mut().zip(&sizes) {
                 let mut p: *mut c_void = std::ptr::null_mut();
                 // SAFETY: page-locked host memory of the context, freed with the plan.
-                if unsafe { be.cu.cuMemAllocHost_v2(&mut p, n.max(256)) } != 0 {
+                if unsafe { be.cu.cuMemAllocHost_v2(&mut p, n) } != 0 {
                     debug("card weights: no page-locked memory to stage the copies through");
                     cs.free();
                     return None;
@@ -161,11 +182,12 @@ impl CardStream {
         }
         let sent: usize = cs.units.iter().flat_map(|u| &u.copies).map(|c| c.2).sum();
         debug(&format!(
-            "card weights: {} units, {} MB sent a step into slots of {} and {} MB, {}",
+            "card weights: {} units, {} MB sent a step into slots of {} and {} MB{}, {}",
             cs.units.len(),
             mb(sent),
             mb(sizes[0]),
             mb(sizes[1]),
+            if own { "" } else { " (in the device layers' prompt plan's arena)" },
             if cs.pins.is_some() {
                 "from the weights' pages, registered"
             } else {
@@ -178,6 +200,11 @@ impl CardStream {
     /// The device bytes of the two slots.
     pub(super) fn bytes(&self) -> usize {
         self.slot_bytes
+    }
+
+    /// Whether the slots are memory of their own (not in an [`ArenaShare`], not measuring).
+    pub(super) fn owns_slots(&self) -> bool {
+        self.own_slots
     }
 
     /// Matrix `w` as the plan's kernels take it: [`CudaBackend::upload_weight`]'s descriptor
@@ -345,7 +372,7 @@ impl CardStream {
         self.ready = [std::ptr::null_mut(); 2];
         self.done = [std::ptr::null_mut(); 2];
         for p in std::mem::take(&mut self.slots) {
-            if p != 0 {
+            if p != 0 && self.own_slots {
                 super::super::mem_free(cu, p);
             }
         }
@@ -363,6 +390,66 @@ impl Drop for CardStream {
     fn drop(&mut self) {
         // (With the plan, its context current; or a build that failed after it.)
         self.free();
+    }
+}
+
+/// Addresses of a card plan's slots while it is measured ([`crate::gpu::decode::card_measure`]):
+/// no memory, the plan is never run.
+const MEASURE_BASE: u64 = 1 << 44;
+
+/// The activation arena of a split's device layers' prompt plan, which the host layers' card
+/// plan takes too: its activations at the start, its two slots at the end
+/// ([`crate::gpu::decode::card_pair`]: the arena is as large as the larger of the two plans).
+/// A prompt's pass runs the card plan over every chunk, then the device layers' plan, so the
+/// two never run at once within a pass; two sessions' passes take turns a step at a time
+/// (`owner`, the lock of both plans' steps), and a plan whose step finds the other's last in it
+/// waits for the device and zeroes it first (an arena as its build left it: about a
+/// millisecond for a GB).
+pub(super) struct ArenaShare {
+    cu: Arc<Cu>,
+    pub(super) base: u64,
+    pub(super) bytes: usize,
+    /// The plan whose step ran in it last (`CudaPlan::id`), locked for a step.
+    pub(super) owner: std::sync::Mutex<u64>,
+}
+
+impl ArenaShare {
+    /// An arena of `bytes` (zeroed) whose first plan is `owner`.
+    pub(super) fn new(be: &CudaBackend, bytes: usize, owner: u64) -> Option<Arc<Self>> {
+        let bytes = bytes.next_multiple_of(256);
+        let base = be.alloc_zeroed(bytes)?;
+        Some(Arc::new(ArenaShare {
+            cu: be.cu.clone(),
+            base,
+            bytes,
+            owner: std::sync::Mutex::new(owner),
+        }))
+    }
+
+    /// Plan `id`'s step takes the arena (`owner` its lock, held for the step): where another
+    /// plan's step ran in it last, once the device is done with it, zeroed. False when the
+    /// device failed.
+    pub(super) fn take(&self, owner: &mut u64, id: u64) -> bool {
+        if *owner == id {
+            return true;
+        }
+        // (Synchronized after it too: the card plan's copies run on a stream of their own, not
+        // ordered after the memset.)
+        // SAFETY: the backend's context is current (the step's); the arena is this one's.
+        let ok = unsafe {
+            self.cu.cuCtxSynchronize() == 0 && self.cu.cuMemsetD8_v2(self.base, 0, self.bytes) == 0 && self.cu.cuCtxSynchronize() == 0
+        };
+        if ok {
+            *owner = id;
+        }
+        ok
+    }
+}
+
+impl Drop for ArenaShare {
+    fn drop(&mut self) {
+        // (With the last plan taking it, its context current.)
+        super::super::mem_free(&self.cu, self.base);
     }
 }
 

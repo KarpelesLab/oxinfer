@@ -912,7 +912,7 @@ pub(crate) fn card_min_tokens(g: &Graph) -> usize {
     }
     let ratio = if read > 0.0 { sent / read } else { 1.0 };
     let n = ((CARD_MIN_PER as f64 * ratio).round() as usize).max(CARD_MIN_LEAST);
-    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() && !card_measuring() {
         eprintln!(
             "[hybrid: the host layers' card plan sends {:.0} MB a step, a token reads {:.0} MB of them: prompts of {n} tokens and more on it]",
             sent / 1048576.0,
@@ -925,6 +925,127 @@ pub(crate) fn card_min_tokens(g: &Graph) -> usize {
 /// [`card_min_tokens`]' tokens per weights' worth a token reads, and its least.
 const CARD_MIN_PER: usize = 16;
 const CARD_MIN_LEAST: usize = 64;
+
+thread_local! {
+    /// Inside [`card_pair`]: the bytes the device layers' prompt plan's arena takes at least
+    /// (0: its own), the arena it lends the card plan, and whether a card plan is measured
+    /// (`Some(bytes)` once its build told them).
+    static ARENA_LEAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CARD_LENT: std::cell::RefCell<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+    static CARD_MEASURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes a prompt plan built now takes for its arena at least ([`card_pair`]; 0: its own).
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn arena_least() -> usize {
+    ARENA_LEAST.with(|c| c.get())
+}
+
+/// The arena lent to a card plan built now ([`card_pair`]).
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn card_lent() -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    CARD_LENT.with(|c| c.borrow().clone())
+}
+
+/// Whether the card plan built now is only measured ([`card_measure`]): its build tells its
+/// bytes ([`card_measured`]) and gives no plan.
+pub(crate) fn card_measuring() -> bool {
+    CARD_MEASURE.with(|c| c.get().is_some())
+}
+
+/// A card plan's build measured: its arena's and slots' bytes.
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn card_measured(bytes: usize) {
+    CARD_MEASURE.with(|c| {
+        if c.get().is_some() {
+            c.set(Some(bytes));
+        }
+    });
+}
+
+/// The device bytes `front` (the build of a card plan) takes for its arena and slots, measured
+/// by a build that allocates neither and gives no plan; None where it builds none.
+pub(crate) fn card_measure<T>(front: impl FnOnce() -> Option<T>) -> Option<usize> {
+    struct Back(Option<usize>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CARD_MEASURE.with(|c| c.set(self.0));
+        }
+    }
+    let back = Back(CARD_MEASURE.with(|c| c.replace(Some(0))));
+    drop(front());
+    let n = CARD_MEASURE.with(|c| c.get()).filter(|&n| n > 0);
+    drop(back);
+    n
+}
+
+/// What [`card_pair`] builds: the host layers' card plan and the fewest tokens of a prompt it
+/// runs ([`card_min_tokens`]).
+pub(crate) type CardPlan = (Box<dyn DecodePlan>, usize);
+
+/// A split's device layers' prompt plan (`prompt`) and, with `card`, its host layers' card
+/// plan (`front`, [`Graph::card`]) in one arena: a prompt's pass runs the card plan over every
+/// chunk, then the device layers' (never both at once), so the card plan's activations and
+/// slots take the memory of the device plan's, which decode steps never touch. The card plan
+/// is measured first ([`card_measure`]), the device plan's arena made as large as the larger
+/// of the two ([`arena_least`]) and lent to the card plan ([`DecodePlan::arena_share`]).
+/// Where the backend lends none, the card plan's buffers are its own, as before. The most
+/// bytes an allocation of the device plan lacked as [`take_alloc_short`] gives them (a card
+/// plan without room: none, the split's long prompts on the host).
+pub(crate) fn card_pair(
+    card: bool,
+    prompt: impl FnOnce() -> Option<Box<dyn DecodePlan>>,
+    front: impl Fn() -> Option<CardPlan>,
+) -> (Option<Box<dyn DecodePlan>>, Option<CardPlan>, Option<u64>) {
+    if !card {
+        let p = prompt();
+        return (p, None, take_alloc_short());
+    }
+    // (What failed before, kept: the measure's build allocates nothing that counts.)
+    let before = take_alloc_short();
+    let need = card_measure(&front);
+    let _ = take_alloc_short();
+    let p = {
+        let back = ARENA_LEAST.with(|c| c.replace(need.unwrap_or(0)));
+        let p = prompt();
+        ARENA_LEAST.with(|c| c.set(back));
+        p
+    };
+    let short = match (before, take_alloc_short()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let f = p.as_ref().filter(|_| need.is_some()).and_then(|p| {
+        let lent = p.arena_share();
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[hybrid: the host layers' card plan takes {} MB{}]",
+                need.unwrap_or(0) >> 20,
+                if lent.is_some() {
+                    ", in the device layers' prompt plan's arena"
+                } else {
+                    ""
+                }
+            );
+        }
+        let back = CARD_LENT.with(|c| c.replace(lent));
+        let f = front();
+        CARD_LENT.with(|c| *c.borrow_mut() = back);
+        f
+    });
+    let _ = take_alloc_short();
+    (p, f, short)
+}
 
 /// Tokens of prompts whose host layers ran on the device ([`card_front`]).
 static CARD_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1339,6 +1460,11 @@ pub trait DecodePlan: Send + Sync {
     /// card (its two slots; 0 for other plans), beside [`Self::device_bytes`].
     fn card_bytes(&self) -> usize {
         0
+    }
+    /// The activation arena this plan lends a split's card plan (`card_pair`), as the
+    /// backend's handle; None for a plan that lends none.
+    fn arena_share(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
     }
     /// The bytes of the device copies of the KV caches that the sessions of this plan's model
     /// hold now (all of that model's plans' sessions, not another model's); None where the
@@ -2443,32 +2569,30 @@ impl HybridRoom {
         }
     }
 
-    /// The room beside a prompt plan of the host layers whose weights go to the card at each
-    /// step ([`Graph::card`]): its buffers (the device's prompt plan's again: the same
-    /// activations, [`Self::prompt_own`]) and its two slots (`slots` bytes, [`card_slot_bytes`])
-    /// count beside the plans, and every layer's keys and values in the prompt
-    /// plans' buffers: a host layer's are the card plan's, a device layer's the device plan's,
-    /// the same bytes wherever the split falls (so none per layer). Unchanged where the
-    /// backend does not say what a prompt plan takes.
-    pub fn with_card(self, slots: u64) -> Self {
+    /// What a prompt plan of the host layers `..from` whose weights go to the card at each step
+    /// ([`Graph::card`], its two slots `slots` bytes, [`card_slot_bytes`]) takes beside the
+    /// split's plans: it shares the arena of the device layers' prompt plan ([`card_pair`]), its
+    /// activations being that plan's again, so only what its host layers' keys and values of a
+    /// step and its slots take past the device layers' keys and values there.
+    pub fn card_extra(&self, from: usize, slots: u64) -> u64 {
+        let from = from.min(self.kv_out.len());
+        let host: u64 = self.kv_out[..from].iter().sum();
+        let dev: u64 = self.kv_out[from..].iter().sum();
+        (host + slots).saturating_sub(dev)
+    }
+
+    /// The room with a prompt plan of the host layers `..from` whose weights go to the card
+    /// ([`Self::card_extra`]) counted in the margin. Unchanged where the backend does not say
+    /// what a prompt plan takes.
+    pub fn with_card(self, from: usize, slots: u64) -> Self {
         if self.prompt_own == 0 || slots == 0 {
             return self;
         }
-        let own = self.prompt_own + slots;
-        let kv: u64 = self.kv_out.iter().sum();
-        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
-            eprintln!(
-                "[hybrid room: {} MB for the host layers' prompt plan on the card (its buffers, its two slots {} MB), {} MB for every layer's keys and values in the prompt plans]",
-                own >> 20,
-                slots >> 20,
-                kv >> 20
-            );
-        }
+        let extra = self.card_extra(from, slots);
         Self {
-            margin: self.margin + own + kv,
-            kv_out: vec![0; self.kv_out.len()],
+            margin: self.margin + extra,
             card: true,
-            prompt_own: self.prompt_own,
+            ..self
         }
     }
 
@@ -2626,20 +2750,25 @@ pub(crate) fn hybrid_with_card(
         return (from, room);
     }
     let n = layer.len();
-    let with = room.clone().with_card(slots);
-    let counted = with.with_layers(layer);
-    let at = hybrid_from(
-        &hybrid_less(&counted, &resident.0),
-        n,
-        (free + resident.1).saturating_sub(with.margin + head),
-    );
+    // (The first device layer from `from` on whose layers fit beside the plans and what the card
+    // plan takes past the arena it shares, which grows as layers go to the host.)
+    let counted = hybrid_less(&room.with_layers(layer), &resident.0);
+    let budget = free + resident.1;
+    let mut at = from;
+    let mut with = room.clone().with_card(at, slots);
+    while at < n && counted[at..].iter().sum::<u64>() + head + with.margin > budget {
+        at += 1;
+        with = room.clone().with_card(at, slots);
+    }
     // (A card plan that would leave the device fewer than the fewest layers of a split: none,
     // the split of before.)
     let keep = hybrid_last(n, None).is_some_and(|last| at <= last);
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
-            "[hybrid room: {} MB besides the layers with the host layers' card plan: layers {at}.. on the device{}]",
+            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB): layers {at}.. on the device{}]",
             with.margin >> 20,
+            (with.margin - room.margin) >> 20,
+            slots >> 20,
             if keep { "" } else { ", too few: no card plan" }
         );
     }
@@ -3308,7 +3437,7 @@ mod hybrid_tests {
     }
 
     #[test]
-    fn a_card_plan_counts_its_buffers_slots_and_every_layers_keys() {
+    fn a_card_plan_counts_what_it_takes_past_the_arena_it_shares() {
         const MB: usize = 1 << 20;
         let rows = [0usize, 1024, 0, 512];
         let step = Sized {
@@ -3323,27 +3452,36 @@ mod hybrid_tests {
         };
         let room = HybridRoom::measure(Some(&step), Some(&prompt), &rows);
         assert_eq!(room.prompt_own, 300 * MB as u64);
-        let kv: u64 = room.kv_out.iter().sum();
+        let (k1, k3) = (room.kv_out[1], room.kv_out[3]);
         let slot = 128 * MB as u64;
-        let c = room.clone().with_card(slot);
+        // Its slots and the host layers' keys and values past the device layers' in the arena of
+        // the device layers' prompt plan (its activations that plan's own: none).
+        assert_eq!(room.card_extra(1, slot), slot - k1 - k3);
+        assert_eq!(room.card_extra(2, slot), slot + k1 - k3);
+        assert_eq!(room.card_extra(4, slot), slot + k1 + k3);
+        assert_eq!(room.card_extra(1, 1024), 0);
+        let c = room.clone().with_card(2, slot);
         assert!(c.card && !room.card);
-        assert_eq!(c.margin, room.margin + 300 * MB as u64 + slot + kv);
-        assert_eq!(c.kv_out, vec![0; 4]);
+        assert_eq!(c.margin, room.margin + slot + k1 - k3);
+        assert_eq!(c.kv_out, room.kv_out);
         // (Not where the backend does not say what a prompt plan takes.)
         let fixed = HybridRoom::measure(None, None, &rows);
-        assert!(!fixed.clone().with_card(slot).card);
-        // The split with it: what the card plan takes goes from the device's layers.
+        assert!(!fixed.clone().with_card(2, slot).card);
+        // The split with it: what the card plan takes past the arena goes from the device's
+        // layers, more of it as layers go to the host.
         let gb = 1u64 << 30;
         let layer = [gb; 4];
         let none_held = (vec![0; 4], 0);
-        let free = 3 * gb + room.margin + c.margin - room.margin + 64 * MB as u64;
+        let kv = k1 + k3;
+        let free = 3 * gb + kv + room.margin + room.card_extra(1, slot) + 64 * MB as u64;
         let (from, r) = hybrid_with_card((1, room.clone()), free, &layer, 0, &none_held, slot);
-        assert!(r.card);
-        assert_eq!(from, 1);
+        assert_eq!((from, r.card), (1, true));
+        assert_eq!(r.margin, room.margin + room.card_extra(1, slot));
         let (from, r) = hybrid_with_card((0, room.clone()), free - gb, &layer, 0, &none_held, slot);
         assert_eq!((from, r.card), (2, true));
         // Fewer than the fewest layers of a split with it: the split of before.
-        let (from, r) = hybrid_with_card((3, room.clone()), c.margin - gb / 2, &layer, 0, &none_held, slot);
+        let tight = gb + k3 + room.margin + room.card_extra(3, slot) - 1;
+        let (from, r) = hybrid_with_card((3, room.clone()), tight, &layer, 0, &none_held, slot);
         assert_eq!((from, r.card), (3, false));
     }
 

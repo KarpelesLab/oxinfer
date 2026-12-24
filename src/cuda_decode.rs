@@ -938,6 +938,16 @@ pub(super) struct CudaPlan<'b> {
     /// A prompt plan of a split model's host layers ([`Graph::card`]): their weights' copies
     /// into the card's two slots at each step (`cuda_card.rs`).
     card: Option<card::CardStream>,
+    /// The arena a split's device layers' prompt plan and its host layers' card plan share
+    /// ([`card::ArenaShare`]: its lock is their steps'), or None.
+    share: Option<Arc<card::ArenaShare>>,
+}
+
+/// A plan's step lock ([`CudaPlan::step_lock`]), held for the step.
+#[allow(dead_code)]
+enum StepLock<'a> {
+    Own(std::sync::MutexGuard<'a, ()>),
+    Shared(std::sync::MutexGuard<'a, u64>),
 }
 
 /// Floats of new keys and values from which a step stages them under its kernels (tests: the
@@ -3097,7 +3107,9 @@ impl CudaBackend {
                 if moe && self.bind() && {
                     let (mut free, mut all) = (0usize, 0usize);
                     unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
-                    4 * floats * 4 * PF_TOKENS_MOE <= super::usable_free(free, all)
+                    // (A card plan's arena lent by the device layers' prompt plan: room it has.)
+                    let lent = if g.card { card_lender().map_or(0, |s| s.bytes) } else { 0 };
+                    4 * floats * 4 * PF_TOKENS_MOE <= super::usable_free(free, all) + lent
                 } {
                     PF_TOKENS_MOE
                 } else if super::integrated() && floats <= PF_WIDE_FLOATS {
@@ -3221,14 +3233,16 @@ impl CudaBackend {
             }
         }
         // The host layers of a split model, their weights sent to the card at each step
-        // (`cuda_card.rs`): prompt plans only.
+        // (`cuda_card.rs`): prompt plans only, in the arena of the device layers' prompt plan
+        // where it lends one ([`crate::gpu::decode::card_pair`]).
         let card: std::cell::RefCell<Option<card::CardStream>> = std::cell::RefCell::new(None);
+        let lender = if g.card { card_lender() } else { None };
         if g.card {
             if !pf || streams {
                 debug("card weights: prompt plans only");
                 return None;
             }
-            *card.borrow_mut() = Some(card::CardStream::new(self, g)?);
+            *card.borrow_mut() = Some(card::CardStream::new(self, g, lender.as_deref())?);
         }
         let mt = tokens > 1;
         let ring = kv_rings(g, tokens);
@@ -5071,12 +5085,60 @@ impl CudaBackend {
                 all >> 20
             ));
         }
-        let Some(arena) = self.alloc_zeroed(total) else {
-            debug("no VRAM for the activation arena");
+        let id = PLAN_ID.fetch_add(1, Ordering::Relaxed);
+        // A card plan measured ([`crate::gpu::decode::card_measure`]): its arena and slots.
+        if let Some(c) = card.borrow().as_ref()
+            && crate::gpu::decode::card_measuring()
+        {
+            crate::gpu::decode::card_measured(total.next_multiple_of(256) + c.bytes());
             free(&owned);
             return None;
+        }
+        // The arena: a card plan's in the device layers' prompt plan's where it fits beside the
+        // slots there; that plan's lent ([`crate::gpu::decode::card_pair`]: as large as the
+        // card plan needs at least).
+        let (arena, share) = match card.borrow().as_ref() {
+            Some(c) => {
+                let in_share = if c.owns_slots() { 0 } else { c.bytes() };
+                match lender.filter(|sh| !c.owns_slots() || total + in_share <= sh.bytes) {
+                    Some(sh) if total + in_share <= sh.bytes => (Some(sh.base), Some(sh)),
+                    sh => (None, sh),
+                }
+            }
+            None if pf && crate::gpu::decode::arena_least() > 0 => {
+                let Some(sh) = card::ArenaShare::new(self, total.max(crate::gpu::decode::arena_least()), id) else {
+                    debug("no VRAM for the activation arena");
+                    free(&owned);
+                    return None;
+                };
+                (Some(sh.base), Some(sh))
+            }
+            None => (None, None),
         };
-        owned.push(arena);
+        if share.is_some() {
+            debug(&format!(
+                "plan arena shared: {} MB of {} MB{}",
+                total >> 20,
+                share.as_ref().map_or(0, |s| s.bytes) >> 20,
+                if g.card {
+                    " (the host layers' card plan)"
+                } else {
+                    " (lent to the host layers' card plan)"
+                }
+            ));
+        }
+        let arena = match arena {
+            Some(a) => a,
+            None => {
+                let Some(a) = self.alloc_zeroed(total) else {
+                    debug("no VRAM for the activation arena");
+                    free(&owned);
+                    return None;
+                };
+                owned.push(a);
+                a
+            }
+        };
         consts.push(0.0);
         let Some(cbuf) = self.upload_bytes(consts.as_ptr() as *const u8, consts.len() * 4) else {
             free(&owned);
@@ -5195,7 +5257,7 @@ impl CudaBackend {
         }
         Some(CudaPlan {
             be: self,
-            id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             layout,
             owner: kv_owner(g, layout),
             tokens,
@@ -5434,6 +5496,7 @@ impl CudaBackend {
                 c.built();
                 c
             }),
+            share,
         })
     }
 }
@@ -8247,7 +8310,7 @@ impl CudaPlan<'_> {
             debug("step_rows: the rows do not match the plan");
             return false;
         }
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(_g) = self.step_lock(false) else { return false };
         // On a device that reads the host's pages ([`super::host_states`]): the rows' states
         // read and written where the host has them (as a one-token step's), or, where a check
         // may decline the step after its kernels ran (`pf`), brought down by a kernel once it
@@ -9038,7 +9101,7 @@ impl CudaPlan<'_> {
             return false;
         }
         self.await_kv_room(slot, s.pos, t);
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(_g) = self.step_lock(false) else { return false };
         check(be, || format!("what ran before a step of {t} token(s)"));
         let Some(ms) = self.slot(slot) else { return false };
         check(be, || "the session's buffers were made".into());
@@ -9744,6 +9807,28 @@ impl CudaPlan<'_> {
     }
 }
 
+impl CudaPlan<'_> {
+    /// The lock of a step: the plan's own, or that of the arena it shares
+    /// ([`card::ArenaShare::take`]: zeroed where the other plan ran in it last; `keep`: None
+    /// then instead, for what needs the plan's own last step in it).
+    fn step_lock(&self, keep: bool) -> Option<StepLock<'_>> {
+        match &self.share {
+            None => Some(StepLock::Own(self.lock.lock().unwrap_or_else(|p| p.into_inner()))),
+            Some(sh) => {
+                let mut g = sh.owner.lock().unwrap_or_else(|p| p.into_inner());
+                let ok = if keep { *g == self.id } else { sh.take(&mut g, self.id) };
+                ok.then_some(StepLock::Shared(g))
+            }
+        }
+    }
+}
+
+/// The arena the device layers' prompt plan lends a card plan being built
+/// ([`crate::gpu::decode::card_pair`]), or None.
+fn card_lender() -> Option<Arc<card::ArenaShare>> {
+    crate::gpu::decode::card_lent()?.downcast::<card::ArenaShare>().ok()
+}
+
 impl DecodePlan for CudaPlan<'_> {
     fn tokens(&self) -> usize {
         self.tokens
@@ -9754,7 +9839,14 @@ impl DecodePlan for CudaPlan<'_> {
     }
 
     fn card_bytes(&self) -> usize {
-        self.card.as_ref().map_or(0, |c| c.bytes())
+        self.card.as_ref().filter(|c| c.owns_slots()).map_or(0, |c| c.bytes())
+    }
+
+    fn arena_share(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.share
+            .as_ref()
+            .filter(|_| self.card.is_none())
+            .map(|s| s.clone() as Arc<dyn std::any::Any + Send + Sync>)
     }
 
     fn kv_copies_held(&self) -> Option<u64> {
@@ -9867,7 +9959,8 @@ impl CudaPlan<'_> {
         if self.ops.iter().any(|o| matches!(o, COp::Mamba2 { .. })) {
             return false;
         }
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        // (Not after the other plan of a shared arena ran in it: what this replays is gone.)
+        let Some(_g) = self.step_lock(true) else { return false };
         let Some(ms) = self.slot(slot) else { return false };
         if keep == 0 || ms.last.0 != self.id || keep > ms.last.1 {
             return false;

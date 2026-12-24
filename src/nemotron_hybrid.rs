@@ -174,19 +174,22 @@ impl NemotronModel<'_> {
         let t0 = crate::clock::Instant::now();
         let _ = crate::gpu::decode::take_alloc_short();
         let built = self.gpu_graph_from(false, true, from).and_then(|g| be.decode_plan(&g)).map(|s| {
-            let p = self
-                .gpu_graph_from(false, false, from)
-                .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()));
-            (s, p)
+            // (The host blocks' card plan in the arena of the device blocks' prompt plan: one
+            // that finds no room leaves the split's long prompts to the host as before.)
+            let (p, f, short) = crate::gpu::decode::card_pair(
+                card,
+                || {
+                    self.gpu_graph_from(false, false, from)
+                        .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()))
+                },
+                || self.hybrid_card_plan(be, from),
+            );
+            ((s, p, f), short)
         });
-        let short = crate::gpu::decode::take_alloc_short();
-        // (The host blocks' card plan, once the device's plans are built: one that finds no
-        // room leaves the split's long prompts to the host as before.)
-        let built = built.map(|(s, p)| {
-            let f = p.as_ref().filter(|_| card).and_then(|_| self.hybrid_card_plan(be, from));
-            let _ = crate::gpu::decode::take_alloc_short();
-            (s, p, f)
-        });
+        let (built, short) = match built {
+            Some((b, short)) => (Some(b), short),
+            None => (None, crate::gpu::decode::take_alloc_short()),
+        };
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
                 "[nemotron hybrid plans from layer {from}: {} in {:.2}s]",
@@ -214,7 +217,7 @@ impl NemotronModel<'_> {
             let min = crate::gpu::decode::card_min_tokens(&g);
             be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()).map(|p| (p, min))
         });
-        if p.is_none() && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        if p.is_none() && !crate::gpu::decode::card_measuring() && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!("[nemotron hybrid: no card plan of blocks 0..{upto}: long prompts run them on the host]");
         }
         p
