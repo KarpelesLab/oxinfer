@@ -258,7 +258,10 @@ streamed MoE model whose device is measured (`--stream-gpu auto`) and settled on
 its batched rows there too.
 Taking the routing wait off the launching thread (a thread of its own entering the experts, the
 device waiting on a pinned word) was measured slower and not kept
-([numbers](performance.md#streamed-prompts-on-a-dgx-sparks-device-december-24)).
+([numbers](performance.md#streamed-prompts-on-a-dgx-sparks-device-december-24)), and so was
+reading ahead the experts the next routed layer's router picks from this layer's input (decode
+at 10 GB 40.1 -> 37.7 tok/s; at 14 GB nothing is left to read ahead: with nothing dropped after
+use the steps run at the same 70.7 tok/s).
 The GB10 reads the mapping through this process's page tables, and its translations of a
 file's large folios outlive a partial unmapping (measured December 24, a CUDA program alone, no
 oxinfer: 6 units of 700 KB of a just-written file cycled as the streamer does, read by kernels

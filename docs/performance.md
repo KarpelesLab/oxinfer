@@ -1392,6 +1392,22 @@ the thread's own wakeups cost more than the launches it hid), so the routing sta
 launching thread; the remaining gap to the held model at 14 GB is the 48 waits a token and the
 launches after each (no CUDA graph with units entered between launches).
 
+**The next layer's experts predicted in decode, measured and not kept (December 24, later).**
+What reading costs a streamed decode step: Qwen3-30B-A3B, `parity_bench pp= tg=64 reps=3`, the
+streamer as it is and with nothing dropped after use (`OXINFER_STREAM_KEEP=1`: after the first
+tokens every expert is cached, the most a read-ahead could give), two rounds alternated, tok/s:
+at 14 GB 70.8, 70.9 against 70.7, 70.5 (nothing to win there: the gap to the held 92 is the 48
+routing waits a token and the launches after them); at 10 GB 40.2, 40.5 against 70.2, 71.2. A
+version of the one-token decode plans (`OXINFER_CUDA_PREDICT=1`, not kept) also routed each
+routed layer's router input with the next routed layer's router (a matvec and a top-k on the
+device, into host memory read with the layer's routing, no extra wait) and handed those experts
+to the reader (`prefetch_parts`, as the host's `expert_predict` does): 37.5, 37.7 against 40.1,
+40.1 at 10 GB, and 66.2, 67.0 against 70.6, 70.0 at 14 GB. The read-ahead starts one layer
+(~0.3 ms) before the experts are asked for, less than reading a missed expert takes, and the
+wrong guesses are read too, on a path that is storage-bound at 10 GB; the extra kernels and
+reads cost ~5% where nothing is missed. The bits were the same either way (the routing the
+steps use is unchanged).
+
 ## Models larger than the card (December 22)
 
 A Qwen-path model whose weights do not fit a discrete CUDA card had no plan there: the decode
