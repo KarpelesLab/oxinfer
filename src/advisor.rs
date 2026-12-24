@@ -284,6 +284,15 @@ pub struct Model {
     /// times the 4-bit ratio (0: they are): a family that keeps some of its matrices in q8
     /// there (Nemotron-H: all but the routed experts).
     pub q4_token_gb: f64,
+    /// Parameters a token routes through, in billions, of a mixture of experts whose bytes per
+    /// token were not measured (0: not known): its guess reads this share of its weights rather
+    /// than a tenth (`MOE_TOKEN_FRACTION`).
+    pub active_b: f64,
+    /// The checkpoint's `config.json` (the parts its loader reads) for a model whose layers do
+    /// not each run once (GLM-5.4's loop), "" for any other: the layers' bytes and work per
+    /// token are computed from it as the loader computes them from the files
+    /// (`layer_cuts`), for a cluster none of whose members has the files.
+    pub config: &'static str,
 }
 
 impl Model {
@@ -301,7 +310,19 @@ impl Model {
             note: "",
             memory_gb: 0.0,
             q4_token_gb: 0.0,
+            active_b: 0.0,
+            config: "",
         }
+    }
+    /// `b` billion parameters routed through per token (see [`Model::active_b`]).
+    const fn active(mut self, b: f64) -> Model {
+        self.active_b = b;
+        self
+    }
+    /// The checkpoint's configuration (see [`Model::config`]).
+    const fn config(mut self, json: &'static str) -> Model {
+        self.config = json;
+        self
     }
     /// Bytes per token under `--quant q4` (see [`Model::q4_token_gb`]).
     const fn q4_reads(mut self, gb: f64) -> Model {
@@ -369,6 +390,16 @@ const NEMO_IMAGE_GGUF: &str = "18.9 GB + the 2.6 GB tokenizer folder of nvidia/N
      image (4,176 tokens) in 30-32 s on the M5 Max GPU (141-147 tok/s; 4 at once in 74-80 s), 107 s on its CPU (41 tok/s); \
      also Q8_0, Q4_K_M";
 const GLM_TINY: &str = "text only (no vision tower, no MTP); only its header was loaded, not its weights";
+/// GLM-5.4's `config.json` as the releases have it (the language model's part, the lists left to
+/// their defaults; as `glm5::tests` reads it): its layers' bytes and work per token, for a
+/// cluster none of whose members has its files ([`layer_cuts`]).
+const GLM54_CONFIG: &str = r#"{"model_type": "glm_loop", "text_config": {
+    "model_type": "glm_loop_text", "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
+    "vocab_size": 154880, "intermediate_size": 12288, "n_routed_experts": 256, "kv_lora_rank": 512,
+    "q_lora_rank": 2048, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256,
+    "rms_norm_eps": 1e-5, "loop_prelude_layers": 26, "loop_layers": 28, "loop_cycles": 2,
+    "loop_coda_layers": 24, "loop_swa_window": 128, "num_nextn_predict_layers": 1, "dtype": "bfloat16",
+    "rope_parameters": {"mrope_section": [8, 12, 12], "rope_theta": 8000000, "rope_type": "default"}}}"#;
 const GLM54: &str = "not run on its weights (checked on tiny checkpoints, its vision tower on the real weights, the layout from its header); images, video, MTP drafts (mtp=1)";
 
 /// The models oxinfer was run with (the README's model table), by kind and size. What each can
@@ -458,8 +489,11 @@ pub const CATALOG: &[Model] = &[
         .moe(),
     Model::new("ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0", Kind::Chat, 25.8, 14.6, &[Text])
         .fixed(Format::GgufQ4, "GGUF Q4_0")
-        .moe(),
+        .moe()
+        .active(3.8),
+    // (Gemma 4 26B-A4B's weights: google/gemma-4-26B-A4B-it's bytes per token and layers.)
     Model::new("autotrust/GEV-26B-Decide", Kind::Chat, 25.8, 52.2, &[Decisions, Text, ImageInput])
+        .speed(7.6, 30)
         .moe()
         .note("typed decisions over text and images"),
     Model::new("MiniMaxAI/MiniMax-H3-Image-PE", Kind::Chat, 27.4, 18.0, &[Text, Thinking])
@@ -559,7 +593,9 @@ pub const CATALOG: &[Model] = &[
         .speed(5.59, 40)
         .moe()
         .note("FP8 experts and n-gram table; not run with its weights (its GGUF was)"),
+    // (Qwen4-35B-A3B's bf16 layout with a 109M head: its bytes per token and layers.)
     Model::new("Cloudflare/clef-2", Kind::Chat, 35.0, 113.9, &[Decisions, ImageInput, VideoInput])
+        .speed(6.60, 40)
         .moe()
         .note("a decision model on Qwen4-35B-A3B: typed questions scored by a joint schema head (--systemone, POST /v1/systemone)"),
     // Looped Qwen4: unsloth's UD-Q4_K_M and the loop adapter; bytes per token and layers are the
@@ -620,10 +656,12 @@ pub const CATALOG: &[Model] = &[
         .moe(),
     Model::new("unsloth/MiniMax-M2.7-GGUF:UD-Q4_K_XL", Kind::Chat, 229.0, 141.0, AGENT)
         .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_XL")
-        .moe(),
+        .moe()
+        .active(10.0),
     Model::new("MiniMaxAI/MiniMax-M2.7", Kind::Chat, 229.0, 230.0, AGENT)
         .fixed(Format::Q8, "FP8")
-        .moe(),
+        .moe()
+        .active(10.0),
     Model::new("unsloth/DeepSeek-V4-Flash-GGUF:UD-Q2_K_XL", Kind::Chat, 284.0, 97.0, AGENT)
         .fixed(Format::GgufLow, "GGUF UD-Q2_K_XL")
         .speed(4.4, 48)
@@ -641,10 +679,13 @@ pub const CATALOG: &[Model] = &[
         .note(GLM_TINY),
     Model::new("zai-org/GLM-5.3-Flash", Kind::Chat, 313.0, 328.0, AGENT)
         .fixed(Format::Q8, "FP8")
+        .speed(22.2, 45)
         .moe()
         .note(GLM_TINY),
+    // (A GLM-5.3-Flash fine-tune: the release's layout, so the loader's 22.2 GB a token.)
     Model::new("nex-agi/Nex-N2.6", Kind::Chat, 313.0, 328.0, AGENT)
         .fixed(Format::Q8, "FP8")
+        .speed(22.2, 45)
         .moe()
         .note("a GLM-5.3-Flash fine-tune; text only; not run (the same architecture and template)"),
     Model::new("Scantist/GLM-5.3-SLIM-GGUF:UD-IQ2_M-E192", Kind::Chat, 573.0, 180.0, AGENT)
@@ -656,31 +697,39 @@ pub const CATALOG: &[Model] = &[
         .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
         .moe()
         .note("not run (GLM-5.3 was checked on tiny checkpoints and on the SLIM header)"),
-    // GLM-5.4: the loop transformer (78 layers, 106 run per token), MXFP8 / BF16 releases and
-    // RadixArk's requantizations; bytes per token from the loader on each layout (headers only).
+    // GLM-5.4: the loop transformer (78 layers, 106 run per token: the layers' fixed cost is per
+    // slot, as Inkling's), MXFP8 / BF16 releases and RadixArk's requantizations; bytes per token
+    // from the loader on each layout (headers only, docs/glm.md), the slots counted.
     Model::new("zai-org/GLM-5.4", Kind::Chat, 754.0, 780.2, QWEN_VL)
         .fixed(Format::Q8, "MXFP8")
-        .speed(56.9, 78)
+        .speed(56.9, 106)
         .moe()
+        .config(GLM54_CONFIG)
         .note(GLM54),
     Model::new("zai-org/GLM-5.4-BF16", Kind::Chat, 754.0, 1508.0, QWEN_VL)
         .fixed(Format::Bf16, "BF16")
-        .speed(108.8, 78)
+        .speed(108.8, 106)
         .moe()
+        .config(GLM54_CONFIG)
         .note(GLM54),
     Model::new("RadixArk/GLM-5.4-INT8", Kind::Chat, 754.0, 757.6, QWEN_VL)
         .fixed(Format::Q8, "INT8")
-        .speed(56.9, 78)
+        .speed(56.9, 106)
         .moe()
+        .config(GLM54_CONFIG)
         .note(GLM54),
     Model::new("RadixArk/GLM-5.4-MXFP4-FP8", Kind::Chat, 754.0, 412.5, QWEN_VL)
         .fixed(Format::Q4, "MXFP4 experts")
+        .speed(42.3, 106)
         .moe()
-        .note("GLM-5.4 with MXFP4 experts; not run (its experts are repacked in memory: 380 GB); only its header was read"),
+        .config(GLM54_CONFIG)
+        .note("GLM-5.4 with MXFP4 experts; not run (its experts are repacked when routed to); only its header was read"),
     Model::new("RadixArk/GLM-5.4-NVFP4", Kind::Chat, 754.0, 466.1, QWEN_VL)
         .fixed(Format::Q4, "NVFP4 experts")
+        .speed(64.0, 106)
         .moe()
-        .note("GLM-5.4 with NVFP4 experts; not run (its experts are repacked in memory); only its header was read"),
+        .config(GLM54_CONFIG)
+        .note("GLM-5.4 with NVFP4 experts; not run (its experts are repacked when routed to); only its header was read"),
     // ERNIE 5.5 Flash Base: a base model (completions, no chat template), never run on the real
     // weights (the agreement with Baidu's code is measured on tiny checkpoints; bytes per token
     // from the loader on the layout of the release).
@@ -805,8 +854,12 @@ pub const CATALOG: &[Model] = &[
         &[Text, ImageInput, Thinking, Tools],
     )
     .moe(),
-    Model::new("MiniMaxAI/MiniMax-Text-01", Kind::Chat, 456.0, 912.0, &[Text, Tools]).moe(),
-    Model::new("MiniMaxAI/MiniMax-VL-01", Kind::Chat, 456.0, 913.0, &[Text, ImageInput, Tools]).moe(),
+    Model::new("MiniMaxAI/MiniMax-Text-01", Kind::Chat, 456.0, 912.0, &[Text, Tools])
+        .moe()
+        .active(46.0),
+    Model::new("MiniMaxAI/MiniMax-VL-01", Kind::Chat, 456.0, 913.0, &[Text, ImageInput, Tools])
+        .moe()
+        .active(46.0),
     // Document OCR: pages in, text with its layout out (docs/ocr.md). 2.4B of the parameters are
     // the routed experts of its 12 layers (6 of 64 per token), 0.4B its SAM + CLIP image encoder.
     Model::new("baidu/Unlimited-OCR-2", Kind::Chat, 3.3, 6.7, &[Text, ImageInput])
@@ -2201,8 +2254,13 @@ pub fn lookup_path(source: &str) -> Option<&'static Model> {
 /// [`Decode`] of the model loaded from `source` with the load option `quant`, taking `memory_gb`
 /// in memory.
 pub fn decode_of(source: &str, quant: Option<&str>, memory_gb: f64) -> Decode {
-    let format = Format::of(source, quant);
     let entry = lookup(source).or_else(|| lookup_path(source));
+    // (A checkpoint stored in one format, FP8 or NVFP4 weights, is read in it unless a quant
+    // says otherwise: its name does not say it.)
+    let format = match entry.map(|m| m.source) {
+        Some(Source::Fixed(f, _)) if quant.is_none() => f,
+        _ => Format::of(source, quant),
+    };
     let measured = entry.and_then(|m| {
         variants_of(m)
             .into_iter()
@@ -2211,7 +2269,12 @@ pub fn decode_of(source: &str, quant: Option<&str>, memory_gb: f64) -> Decode {
     });
     let moe = entry.is_some_and(|m| m.moe);
     let (token_gb, layers) = measured.unwrap_or_else(|| {
-        let fraction = if moe { MOE_TOKEN_FRACTION } else { DENSE_TOKEN_FRACTION };
+        // (A mixture of experts whose active parameters the catalog has: their share.)
+        let fraction = match entry {
+            Some(m) if moe && m.active_b > 0.0 && m.params_b > 0.0 => (m.active_b / m.params_b).min(1.0),
+            _ if moe => MOE_TOKEN_FRACTION,
+            _ => DENSE_TOKEN_FRACTION,
+        };
         // (16 layers at 1 GB, 48 at 16 GB, 76 at 180 GB: the layers' fixed cost is small beside
         // the weights of a model of that size.)
         let layers = (16.0 + 8.0 * memory_gb.max(1.0).log2()).min(96.0) as u16;
@@ -2226,6 +2289,46 @@ pub fn decode_of(source: &str, quant: Option<&str>, memory_gb: f64) -> Decode {
         known: measured.is_some(),
         mtp: mtp_by_default(source, format),
     }
+}
+
+/// The memory a load of catalog model `m` takes with the load option `quant`, in GB: its variant
+/// in that format ([`Row`]'s figure), else as stored. What a cluster counts for a model none of
+/// its members has the files of.
+pub fn memory_of(m: &Model, quant: Option<&str>) -> f64 {
+    let format = match m.source {
+        Source::Fixed(f, _) if quant.is_none() => f,
+        _ => Format::of(m.repo, quant),
+    };
+    let variants = variants_of(m);
+    variants
+        .iter()
+        .find(|v| v.1 == format)
+        .or(variants.first())
+        .map_or(m.download_gb, |v| v.3)
+}
+
+/// What a decoded token reads of each layer of catalog model `m`, and the cuts a split may make
+/// ([`crate::split::Cuts`]), computed from its configuration ([`Model::config`]) as the loader
+/// computes them from the files (`cluster::place::layer_work`): each layer's parameters
+/// ([`crate::glm5::weight_params`]) times the checkpoint's bytes per parameter (its download
+/// over its parameters). None for a model whose layers each run once, or without a config.
+// (Read by the cluster's placement alone.)
+#[cfg_attr(not(all(feature = "server", not(target_arch = "wasm32"))), allow(dead_code))]
+pub(crate) fn layer_cuts(m: &Model) -> Option<crate::split::Cuts> {
+    if m.config.is_empty() || m.params_b <= 0.0 {
+        return None;
+    }
+    let cfg = crate::glm5::Glm5Config::from_json(&serde_json::from_str(m.config).ok()?).ok()?;
+    cfg.looped.as_ref()?;
+    let p = crate::glm5::weight_params(&cfg);
+    let per = m.download_gb / m.params_b;
+    let bytes = |x: u64| (x as f64 * per).round() as u64;
+    let b = crate::glm5::WeightBytes {
+        embed: bytes(p.embed),
+        layers: p.layers.iter().map(|&x| bytes(x)).collect(),
+        head: bytes(p.head),
+    };
+    Some(crate::split::Cuts::glm5(&b, &cfg))
 }
 
 /// Whether the model loaded from `source` in `format` decodes with its own MTP layer by default:
@@ -3577,5 +3680,34 @@ mod tests {
         assert!((x - 1.0).abs() < 0.01, "{x}");
         assert_eq!(gpu_basis_on(&dev("Some New Card", None, false)).1, Basis::OtherDevice);
         assert_eq!(Basis::Measured.as_str(), "gpu-reference-measured");
+    }
+
+    /// A model stored in one format (FP8, MXFP8, NVFP4 weights, a GGUF whose name says another
+    /// quant) is estimated by the catalog's figures in that format, not as bf16 of its size; a
+    /// mixture of experts the catalog has the active parameters of, by their share.
+    #[test]
+    fn a_fixed_format_and_the_active_share_are_the_catalogs() {
+        let d = decode_of("zai-org/GLM-5.4", None, 780.2);
+        assert_eq!((d.format, d.known, d.token_gb, d.layers), (Format::Q8, true, 56.9, 106));
+        let d = decode_of("RadixArk/GLM-5.4-NVFP4", None, 466.1);
+        assert_eq!((d.format, d.known, d.token_gb), (Format::Q4, true, 64.0));
+        let d = decode_of("zai-org/GLM-5.3-Flash", None, 328.0);
+        assert_eq!((d.format, d.known, d.token_gb, d.layers), (Format::Q8, true, 22.2, 45));
+        // A quant asked of it still decides.
+        assert_eq!(decode_of("zai-org/GLM-5.4", Some("q4"), 300.0).format, Format::Q4);
+        let d = decode_of("MiniMaxAI/MiniMax-M2.7", None, 230.0);
+        assert!(!d.known && (d.token_gb - 230.0 * 10.0 / 229.0).abs() < 1e-9, "{d:?}");
+        let d = decode_of("ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0", None, 14.6);
+        assert!((d.token_gb - 14.6 * 3.8 / 25.8).abs() < 1e-9, "{d:?}");
+        // Unknown active parameters: a tenth.
+        let d = decode_of("unsloth/MiniMax-M3.1-Flash-GGUF:UD-Q2_K_XL", None, 144.0);
+        assert!((d.token_gb - 14.4).abs() < 1e-9, "{d:?}");
+        // The memory of a load: the variant's.
+        let m = lookup("Qwen/Qwen3.5-9B").unwrap();
+        assert!(memory_of(m, Some("q4")) < memory_of(m, None));
+        assert_eq!(memory_of(lookup("zai-org/GLM-5.4").unwrap(), None), 780.2);
+        // Only a loop model's configuration gives a layer work.
+        assert!(layer_cuts(lookup("zai-org/GLM-5.4").unwrap()).is_some());
+        assert!(layer_cuts(lookup("zai-org/GLM-5.3-Flash").unwrap()).is_none());
     }
 }

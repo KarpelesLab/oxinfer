@@ -280,7 +280,13 @@ this shows and nothing is asked: the pages are as described above.
   reason in a few words, and the other members to pick instead. The reason is the server's
   (`why` of [the placement](cluster.md#where-a-model-goes)), which since the placement's cost
   model also says the speed and the time to be ready that are expected there; the page was
-  not changed for it, and not looked at again in a browser. The download and the load
+  not changed for it, and not looked at again in a browser. A catalog model that no member
+  has is estimated with the catalog's figures: the loader's bytes per token in the release's
+  own format and its layer slots (GLM-5.4: 106 of 78 layers, its loop's layer work), and its
+  download and the memory of the variant asked where the request does not give a size
+  ([Where a model goes](cluster.md#where-a-model-goes)). Until December 24 an FP8, MXFP8 or
+  NVFP4 release was guessed from its size as bf16, and a load of a model no member had was
+  taken to need no memory. The download and the load
   then run on that member ("Download to NAME", "Load on NAME"), with the download's progress
   from the cluster's list. The free disk space shown is this computer's only when the target
   is this computer; a member without the room or the memory disables the button.

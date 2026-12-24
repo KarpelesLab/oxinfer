@@ -835,9 +835,17 @@ cost = seconds until it can answer + work / speed
   model **reached on that member** since it started (`load.models.ID.peak_tokens_per_sec`);
   the rates the member **measured** of its own CPU kernels (below); its **hardware** alone
   (the reference rates scaled by its cores, a guess). A model in the catalog has its bytes per
-  token and layers from there; any other is taken to read 93% of its weights per token (10%
-  for a mixture of experts the catalog knows). What a member already runs divides its speed
-  (by one plus its requests).
+  token and layers from there, in the format the release is stored in (FP8, MXFP8, NVFP4: its
+  name does not say it; until December 24 such a release was taken for bf16 and its bytes per
+  token guessed from its size); any other is taken to read 93% of its weights per token (for a
+  mixture of experts the catalog knows, the share of its active parameters where the catalog
+  has them, MiniMax-M2.7's 10 of 229B, else 10%). A catalog model that no member has the files
+  of is taken to need the memory of its variant (`advisor::memory_of`) and to fetch its
+  download, where the request gives no size: until then it was taken to need nothing, so it
+  "fitted" members far too small for it. What a member already runs divides its speed
+  (by one plus its requests). The cache (KV) a context takes is counted by neither the
+  estimate nor a load's memory figure (a discrete GPU keeps 2 GB to spare for it); a sliding
+  window or SSM layers therefore change nothing here.
 
   **The MTP draft.** Qwen3.5-4B and 9B decode with their own MTP layer by default
   (`qwen_mtp::BY_DEFAULT`, on every backend: the CLI and the server alike), which the estimate
@@ -995,9 +1003,15 @@ cost = seconds until it can answer + work / speed
   Every placement uses it: a request's split and the members' order for a request (from the
   files when this member has them, else from the first member that says it), the models
   panel's placements, other copies and moves of a loaded model. It is said only of such a
-  model: a member that does not know the field ignores it, and a model no member says it of
-  (all of them of an older release, or none with its files) is estimated from its bytes held,
-  as before. A `layer_work` whose lists differ in length, are empty or longer than 4096
+  model: a member that does not know the field ignores it. A model no member says it of (all
+  of them of an older release, or none with its files) is estimated from the catalog when it
+  is one of its models: GLM-5.4's releases carry the checkpoint's `config.json`, from which the
+  same per-layer bytes are computed (`advisor::layer_cuts`: each layer's parameters by the
+  loader's tensor list, `glm5::weight_params`, times the release's download over its 754B
+  parameters), so a model on no disk is cut and counted as its files would be
+  (`place_tests` `a_catalog_loop_model_is_cut_as_its_files_are`: on a tiny GLM-5.4 the
+  catalog's figures are the files' to the byte). Any other model no member says it of is
+  estimated from its bytes held, as before. A `layer_work` whose lists differ in length, are empty or longer than 4096
   layers, or whose `whole` is out of them, is not read.
 
 Costs within 10% of the best are equal (25% for a small model), so a figure that moves a

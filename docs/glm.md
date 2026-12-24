@@ -379,8 +379,23 @@ the speed the bytes held gave (0.37 tokens/s against 0.50 on CPU members) (`plac
 A member that has the files says that work to the others with the model's row (`layer_work` of
 its `models[]` and `disk[]`: [Where a model goes](cluster.md#where-a-model-goes)), so a member
 without them (the order of the members for a request, the models panel, copies and moves of a
-loaded model) estimates it the same (`a_loop_models_layer_work_is_said_to_the_members`); a
-cluster whose members with the files are all of an older release still counts the bytes held.
+loaded model) estimates it the same (`a_loop_models_layer_work_is_said_to_the_members`). A
+cluster in which no member says it (none has the files, or those that do are of an older
+release) counts it from the catalog, which carries GLM-5.4's `config.json`: each layer's
+parameters by the loader's tensor list (`glm5::weight_params`, which gives
+`glm5::weight_bytes` of the tiny checkpoints at four bytes a parameter), times the release's
+bytes per parameter (its download over 754B). For the MXFP8 release that is 10.2 GB a MoE
+layer, 0.41 GB each of the 3 dense ones, 1.0 GB the embeddings and the head each, 769 GB held
+and 1055 GB of work a token (1.37 times: the dense layers are small), and the planner's cut
+(`split::balanced_cut`) after the loop, at 54 (26 layers and the loop's 56 slots do a little
+less than the 80 slots after 26; with layers of one size it is 26). One bytes-per-parameter
+figure is exact for the bf16 release and close for the 8-bit ones; for the 4-bit ones, whose
+experts are smaller than their other matrices, it makes the dense layers too small and the
+MoE layers a little too large (not measured: their headers are not on any member here).
+The catalog's layer count of the five releases is the 106 slots (it was 78, the layers' fixed
+cost counted once each, against Inkling-2's 48 slots), and the two 4-bit releases have their
+bytes per token from the loader (42.3 and 64.0 GB; they had none, so a tenth of their size,
+as bf16, was guessed). Since December 24 too.
 
 ### The DFlash-2 draft
 

@@ -71,6 +71,58 @@ pub(crate) fn weight_bytes(files: &ModelFiles, cfg: &Glm5Config) -> Result<Weigh
     Ok(b)
 }
 
+/// [`WeightBytes`] in parameters, from the config alone: what each tensor [`weight_bytes`]
+/// counts holds (the release's names, as `tiny::tiny_checkpoint_with` writes them). A model
+/// that is not on disk (the catalog's, [`crate::advisor::layer_cuts`]) is cut by these, times
+/// its bytes per parameter.
+// (Read by the cluster's placement alone.)
+#[cfg_attr(not(all(feature = "server", not(target_arch = "wasm32"))), allow(dead_code))]
+pub(crate) fn weight_params(cfg: &Glm5Config) -> WeightBytes {
+    let (h, nh, v, ql, lat) = (
+        cfg.hidden_size,
+        cfg.num_attention_heads,
+        cfg.vocab_size,
+        cfg.q_lora_rank,
+        cfg.kv_lora_rank,
+    );
+    let (ne, mi, hc) = (cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.hc_mult);
+    let (ni, di, kp) = (cfg.index_n_heads, cfg.index_head_dim, cfg.index_kpool);
+    let (dn, dr, vd) = (cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim);
+    let mlp = |inter: usize| 3 * inter * h;
+    let layer = |l: usize| -> usize {
+        let mut p = 2 * h;
+        if hc > 1 {
+            let mix = (2 + hc) * hc;
+            p += 2 * (mix * hc * h + mix + 3);
+        }
+        if cfg.kda[l] {
+            let (kh, kd, kk) = (cfg.kda_heads, cfg.kda_head_dim, cfg.kda_kernel);
+            let w = kh * kd;
+            p += 3 * (w * h + w * kk) + 2 * (kd * h + w * kd) + w + kh + kh * h + kd + h * w;
+        } else {
+            p += ql * h + ql + nh * (dn + dr) * ql + (lat + dr) * h + lat + nh * (dn + vd) * lat + h * nh * vd;
+            if cfg.indexer_full[l] {
+                p += ni * di * ql + di * h + 2 * di + ni * h;
+                if kp > 1 {
+                    p += kp * di + di * h;
+                }
+            }
+        }
+        p + if cfg.sparse[l] {
+            ne * mlp(mi) + mlp(mi * cfg.n_shared_experts.max(1)) + ne * h + ne
+        } else {
+            mlp(cfg.intermediate_size)
+        }
+    };
+    let embed = (v * h) as u64;
+    WeightBytes {
+        embed,
+        layers: (0..cfg.num_hidden_layers).map(|l| layer(l) as u64).collect(),
+        // (Tied: the head is the embeddings again, as `weight_bytes` counts it.)
+        head: embed,
+    }
+}
+
 /// The indexer's choice for the `t` queries of a pass, as bytes: per query a `u32` count
 /// (`u32::MAX`: every earlier key) and the positions.
 fn encode_sel(sel: &Selection, t: usize) -> Vec<u8> {

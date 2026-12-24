@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 #[path = "glm5_split.rs"]
 mod split_part;
-pub(crate) use split_part::{Part, WeightBytes, weight_bytes};
+pub(crate) use split_part::{Part, WeightBytes, weight_bytes, weight_params};
 
 #[path = "glm5_mtp.rs"]
 mod mtp;

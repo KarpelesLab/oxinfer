@@ -1767,3 +1767,148 @@ fn a_member_reads_a_loop_models_layer_work_from_its_files() {
     crate::glm5::tiny::write_engine_model_with(&plain, false, json!({}));
     assert!(layer_work_cached(&plain).is_none());
 }
+
+/// The tensors of the checkpoint in `dir`: their bytes, all of them (embeddings, head, norm,
+/// gates, MTP layer).
+fn checkpoint_tensor_bytes(dir: &std::path::Path) -> u64 {
+    let files = crate::safetensors::ModelFiles::open(dir, false).unwrap();
+    let names: Vec<String> = files.names().map(|n| n.to_string()).collect();
+    names.iter().filter_map(|n| files.info(n)).map(|i| (i.end - i.start) as u64).sum()
+}
+
+/// What the catalog computes of a GLM layout from its configuration alone
+/// ([`crate::glm5::weight_params`]) is what the loader reads from the files' headers
+/// ([`crate::glm5::weight_bytes`]): on tiny float32 checkpoints of GLM-5.3-Flash (KDA layers,
+/// hyper-connections, pools), GLM-5.3 (a layer without an indexer) and GLM-5.4 (its loop, an
+/// MTP layer), four bytes a parameter, layer by layer.
+#[test]
+fn the_catalogs_layer_bytes_are_the_loaders() {
+    for (name, write) in [("place-params-flash", 0), ("place-params-53", 1), ("place-params-54", 2)] {
+        let dir = crate::testdir::path(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = match write {
+            0 => crate::glm5::tiny::tiny_checkpoint(&dir, true, 4),
+            1 => crate::glm5::tiny::tiny_checkpoint(&dir, false, 4),
+            _ => crate::glm5::tiny::write_engine_loop_model_with(&dir, json!({})),
+        };
+        let files = crate::safetensors::ModelFiles::open(&dir, false).unwrap();
+        let b = crate::glm5::weight_bytes(&files, &cfg).unwrap();
+        let p = crate::glm5::weight_params(&cfg);
+        assert_eq!(
+            (4 * p.embed, p.layers.iter().map(|x| 4 * x).collect::<Vec<_>>(), 4 * p.head),
+            (b.embed, b.layers.clone(), b.head),
+            "{name}"
+        );
+    }
+}
+
+/// A catalog entry of a loop model that no member has the files of is estimated with the layer
+/// work the loader computes from the files: a tiny GLM-5.4 given as a catalog entry (its
+/// `config.json`, its parameters and its download) is cut, per layer, as its files are
+/// ([`layer_work`]), and placed the same: the same slots, the same split, the same speeds.
+#[test]
+fn a_catalog_loop_model_is_cut_as_its_files_are() {
+    let dir = crate::testdir::path("place-catalog-loop");
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::glm5::tiny::write_engine_loop_model_with(&dir, json!({}));
+    let loader = layer_work(&dir).expect("GLM-5.4's layer work");
+    let bytes = checkpoint_tensor_bytes(&dir);
+    let mut entry = *advisor::lookup("zai-org/GLM-5.4").unwrap();
+    entry.config = Box::leak(std::fs::read_to_string(dir.join("config.json")).unwrap().into_boxed_str());
+    entry.params_b = (bytes / 4) as f64 / 1e9;
+    entry.download_gb = bytes as f64 / 1e9;
+    let catalog = advisor::layer_cuts(&entry).expect("the catalog's layer work");
+    assert_eq!(
+        (catalog.front, catalog.tail, &catalog.held, &catalog.work, &catalog.whole),
+        (loader.front, loader.tail, &loader.held, &loader.work, &loader.whole)
+    );
+    // Placed as a model of 150 GB of these proportions: from its files and from the catalog,
+    // the same estimate (whole and split).
+    let scale = |c: &crate::split::Cuts| {
+        let k = 150 * GB / bytes;
+        crate::split::Cuts {
+            front: c.front * k,
+            tail: c.tail * k,
+            held: c.held.iter().map(|x| x * k).collect(),
+            work: c.work.iter().map(|x| x * k).collect(),
+            whole: c.whole.clone(),
+        }
+    };
+    let plain = chat("org/loop-model", 150);
+    let from_files = plain.clone().with_layer_work(Some(scale(&loader)));
+    let from_catalog = plain.clone().with_layer_work(Some(scale(&catalog)));
+    assert_eq!(from_catalog.decode, from_files.decode);
+    assert_eq!(from_catalog.decode.layers, 6, "a layer, two looped twice, a layer");
+    let cpu = |id: &str, name: &str| Node {
+        id: id.into(),
+        name: name.into(),
+        ..far()
+    };
+    let mut n = vec![cpu("1a", "cpu-a"), cpu("2b", "cpu-b")];
+    link(&mut n, 0, 1, 200, 1_500_000_000, false);
+    with_files(&mut n, &[0, 1], 150 * GB);
+    let (a, _) = pick(&from_files, &n, 0, Purpose::Load);
+    let (b, l) = pick(&from_catalog, &n, 0, Purpose::Load);
+    let (a, b) = (chosen(&a).unwrap(), chosen(&b).unwrap());
+    assert!(a.with == b.with && a.share == b.share && a.speed == b.speed, "{l}");
+    // A second call (the files' work, said by a member) replaces the catalog's, not on top of it.
+    let twice = from_catalog.clone().with_layer_work(Some(scale(&loader)));
+    assert_eq!(twice.decode, from_files.decode);
+}
+
+/// GLM-5.4 as the catalog has it, with no member holding its files: each release is estimated
+/// by its 106 layer slots and the loader's bytes per token (in its own format, not as bf16),
+/// takes its download in memory (it no longer fits anything at 0 bytes), and is cut before its
+/// loop, as the files would be.
+#[test]
+fn the_catalogs_glm54_counts_its_loop() {
+    for repo in [
+        "zai-org/GLM-5.4",
+        "zai-org/GLM-5.4-BF16",
+        "RadixArk/GLM-5.4-INT8",
+        "RadixArk/GLM-5.4-MXFP4-FP8",
+        "RadixArk/GLM-5.4-NVFP4",
+    ] {
+        let e = advisor::lookup(repo).unwrap();
+        let m = Model::new(repo, None, &[], 0, 0, true);
+        let dl = (e.download_gb * 1e9) as u64;
+        assert_eq!((m.files, m.need, m.class), (dl, dl, Class::Llm), "{repo}");
+        assert!(
+            m.decode.known && m.decode.token_gb == e.token_gb && m.decode.layers == 106,
+            "{repo}: {:?}",
+            m.decode
+        );
+        let c = m.layer_work.as_ref().expect("the loop's layer work");
+        assert_eq!((c.held.len(), c.whole.clone(), slots(c)), (78, Some(26..54), 106), "{repo}");
+        // The decoder's 78 layers, the embeddings and the head: the download but the MTP layer
+        // and the vision tower (1.3% of 754B).
+        let (held, work) = totals(c);
+        let share = held as f64 / dl as f64;
+        assert!(share > 0.98 && share < 0.995, "{repo}: {share}");
+        // A token reads the 28 looped layers twice: 1.37 times what is held (the 3 dense
+        // layers are small, the embeddings and the head run once).
+        let ratio = work as f64 / held as f64;
+        assert!(ratio > 1.35 && ratio < 1.38, "{repo}: {ratio}");
+        // The planner's cut is at an edge of the loop (54: the front's 3 dense layers are
+        // small, so 26 layers and the loop's 56 slots do a little less than the 80 after 26).
+        let cut = crate::split::balanced_cut(c);
+        eprintln!(
+            "[{repo}: layers {:.2} / {:.2} GB (dense / MoE), front {:.2}, tail {:.2}, held {:.1}, work {:.1} GB, cut {cut:?}]",
+            c.held[0] as f64 / 1e9,
+            c.held[40] as f64 / 1e9,
+            c.front as f64 / 1e9,
+            c.tail as f64 / 1e9,
+            held as f64 / 1e9,
+            work as f64 / 1e9
+        );
+        assert!(matches!(cut, Some(26 | 54)), "{repo}: {cut:?}");
+        // On the PC (216 GB): the download is counted, and it takes more than its memory.
+        let mut n = vec![pc()];
+        with_files(&mut n, &[], 0);
+        let (opts, l) = pick(&m, &n, 0, Purpose::Load);
+        assert!(opts[0].never && opts[0].fetch == dl, "{repo}: {l}");
+    }
+    // The decode's format is the release's: FP8 / MXFP8 read at the 8-bit rate.
+    let d = advisor::decode_of("zai-org/GLM-5.4", None, 780.2);
+    assert_eq!((d.format, d.known), (advisor::Format::Q8, true));
+}

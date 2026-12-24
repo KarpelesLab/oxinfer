@@ -241,25 +241,47 @@ pub(crate) struct Model {
     /// ([`crate::split::Cuts`]; [`Model::with_layer_work`], [`layer_work`]). None: every layer
     /// runs once, a token's time follows the bytes held.
     pub layer_work: Option<crate::split::Cuts>,
+    /// The bytes per token guessed from its size, before [`Model::with_layer_work`] scaled them.
+    guess_gb: f64,
 }
 
 impl Model {
+    /// The model `source` with its load `options`, `files` bytes to fetch and `need` bytes to
+    /// load (0: not known). A model of the catalog ([`advisor::lookup`]: a repo id) that no member has the files of
+    /// (`files` or `need` 0) is taken as the catalog has it: its kind, its download, the memory
+    /// of its variant for the load's `quant` ([`advisor::memory_of`]), and the layer work of a
+    /// model whose layers do not each run once ([`advisor::layer_cuts`]: GLM-5.4's loop, as the
+    /// loader computes it from the files), which a member that has them replaces
+    /// ([`Model::with_layer_work`]).
     pub fn new(source: &str, kind: Option<&str>, options: &[(String, String)], files: u64, need: u64, fetchable: bool) -> Model {
         let opt = |k: &str| options.iter().find(|(o, _)| o == k).map(|(_, v)| v.as_str());
+        let entry = advisor::lookup(source);
+        let kind = kind.or(opt("kind")).or(entry.map(|m| m.kind.as_str()));
+        let files = match entry {
+            Some(m) if files == 0 && fetchable => (m.download_gb * 1e9) as u64,
+            _ => files,
+        };
+        let need = match entry {
+            Some(m) if need == 0 => (advisor::memory_of(m, opt("quant")) * 1e9) as u64,
+            _ => need,
+        };
+        let decode = advisor::decode_of(source, opt("quant"), need as f64 / 1e9);
         Model {
             source: source.to_string(),
-            class: Class::of(kind.or(opt("kind")), need),
-            compute: compute_bound(kind.or(opt("kind"))),
+            class: Class::of(kind, need),
+            compute: compute_bound(kind),
             files,
             need,
-            decode: advisor::decode_of(source, opt("quant"), need as f64 / 1e9),
-            splittable: kind.or(opt("kind")).is_none_or(|k| k == "chat") && opt("split").is_none(),
+            decode,
+            splittable: kind.is_none_or(|k| k == "chat") && opt("split").is_none(),
             fetchable,
             cpu_only: opt("device") == Some("cpu"),
             arch: None,
             link_bytes: None,
             layer_work: None,
+            guess_gb: decode.token_gb,
         }
+        .with_layer_work(entry.and_then(advisor::layer_cuts))
     }
 
     /// The model, its layers reading per token what `cuts` says ([`Model::layer_work`]): the
@@ -267,14 +289,15 @@ impl Model {
     /// guessed from its size (not measured: the loader's figure already counts the slots), are
     /// the guess times the work over the bytes held, and its layers' fixed cost is per slot
     /// (GLM-5.4: 106 of its 78 layers). A split's share is then a share of that work, at a cut
-    /// the model allows. `cuts` whose layers each run once change nothing.
+    /// the model allows. `cuts` whose layers each run once change nothing (and None keeps what
+    /// the catalog said, [`Model::new`]); a second call replaces the first's work.
     pub fn with_layer_work(mut self, cuts: Option<crate::split::Cuts>) -> Model {
         let Some(c) = cuts.filter(|c| !c.work.is_empty() && c.work != c.held && c.work.len() == c.held.len()) else {
             return self;
         };
         let (held, work) = totals(&c);
         if !self.decode.known && held > 0 {
-            self.decode.token_gb *= work as f64 / held as f64;
+            self.decode.token_gb = self.guess_gb * work as f64 / held as f64;
         }
         self.decode.layers = slots(&c).min(u16::MAX as usize) as u16;
         self.layer_work = Some(c);
