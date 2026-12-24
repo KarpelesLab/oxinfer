@@ -2931,14 +2931,14 @@ fn qsa_fa_on() -> bool {
 
 /// The query heads a block of the one-token attention takes (`dattn*_{d}_{g}`): the most of a
 /// GQA group's that divide it, at most 16 / d (their sums in registers), and two at heads of
-/// 512 over f32 or half rows, which then read each key and value row once for both (the rows
-/// in registers serve the two heads' sums). Each head's arithmetic is the one-head block's, so
-/// the grouping never changes a bit. q8 rows at heads of 512 keep one head a block: two were
-/// slower (`cuda::tests::dattn_bench`, `docs/performance.md`).
-pub(super) fn attn_grp(rep: usize, d: usize, q8: bool) -> usize {
+/// 512, which then read each key and value row once for both (the rows in registers serve the
+/// two heads' sums). Each head's arithmetic is the one-head block's, so the grouping never
+/// changes a bit. (q8 rows at 512 took one head a block until their long path loaded the next
+/// key's codes ahead: `cuda::tests::dattn_bench`, `docs/performance.md`.)
+pub(super) fn attn_grp(rep: usize, d: usize) -> usize {
     [8, 4, 2, 1]
         .into_iter()
-        .find(|&g| rep.is_multiple_of(g) && (g * d <= 16 || (d == 16 && g == 2 && !q8)))
+        .find(|&g| rep.is_multiple_of(g) && (g * d <= 16 || (d == 16 && g == 2)))
         .unwrap_or(1)
 }
 
@@ -4128,7 +4128,7 @@ impl CudaBackend {
                             return None;
                         }
                         part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if pf { PF_ATTN } else { tokens });
-                        let grp = attn_grp(nh / nkv, d, kv_half[kv] == KvFmt::Q8);
+                        let grp = attn_grp(nh / nkv, d);
                         let (window, block) = match block {
                             Some((causal, w)) => (w, 1 | (causal as u32) << 1),
                             None => (window.unwrap_or(0), 0),

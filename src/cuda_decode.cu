@@ -976,8 +976,8 @@ template <int D> struct Q8R {
     static constexpr unsigned int SLOT = P * RB;
 };
 // (Two blocks an SM: their rings fill 91 of the 100 KB of shared memory an SM has. Heads of 512 keep
-// `dattn_body_x`, as many blocks as their registers allow, one query head a block: two, as f32
-// and half rows take there (`attn_grp` in `cuda_decode.rs`), were 2-4% slower.)
+// `dattn_body_x` (its `Q8X` path), two query heads a block as f32 and half rows (`attn_grp` in
+// `cuda_decode.rs`).)
 // (`DQ8_L2PF`: `dattnq_body` asks its rows' lines into L2 whole before copying them; on the
 // GB10, whose module is `DPREFETCH` 0: on the RTX 5080 it cost 0.5-1%.)
 #ifndef DQ8_L2PF
@@ -1281,11 +1281,64 @@ __device__ __forceinline__ void dattn_body_x(const float* q, const KT* kc, const
         for (int d = 0; d < DL; d++) o[g][d] = 0.f;
     }
     unsigned int j0 = lo + split * chunk, j1 = min(len, j0 + chunk);
+    // q8 rows of 512 (`Q8X`): on the long path each lane's 16 codes (one 16-byte load) and their
+    // scale for the next key are loaded while the current key is scored, and the value rounds
+    // take 8 keys an unrolled pass, not 4. One row a warp in flight held the kernel at 122 GB/s
+    // on the GB10 (`ncu`: warps stalled on their loads, half the bytes of each 32-byte sector a
+    // load instruction moved); with two heads a block (`attn_grp`), 300 -> 199 us a layer at 32k
+    // (8/1, `dattn_bench`). The same products and sums in the same order: the f32 kernel's bits.
+    constexpr bool Q8X = sizeof(KT) == 1 && HD == 512;
     for (unsigned int base = j0 + sg * 32; base < j1; base += 8 * 32) {
         unsigned int j = base + lane;
         float s[G];
         for (int g = 0; g < G; g++) s[g] = NEG;
-        if (rows) {
+        if (Q8X && rows) {
+            // (DK = 16, LK = 32, R = 1: a key a round, lane kl its dimensions 16 kl ...)
+            uint4 cu[2];
+            unsigned int cs[2];
+            auto ld = [&](unsigned int r, unsigned int b) {
+                unsigned int jr = base + r;
+                if (jr < j1) {
+                    const unsigned char* row = (const unsigned char*)kv_head(kc, at(jr), p.nkv, kvh, HD);
+                    cu[b] = *(const uint4*)(row + kl * 16);
+                    cs[b] = ((const unsigned short*)(row + HD))[kl >> 1];
+                }
+            };
+            ld(0, 0);
+            ld(1, 1);
+#pragma unroll 1
+            for (unsigned int r0 = 0; r0 < 32; r0 += 2) {
+#pragma unroll
+                for (unsigned int b = 0; b < 2; b++) {
+                    unsigned int r = r0 + b, jr = base + r;
+                    float kk[16];
+                    float d = kv_h2f((unsigned short)cs[b]);
+                    for (int e = 0; e < 4; e++) {
+                        kk[e] = kv_q2f(cu[b].x >> (8 * e)) * d;
+                        kk[4 + e] = kv_q2f(cu[b].y >> (8 * e)) * d;
+                        kk[8 + e] = kv_q2f(cu[b].z >> (8 * e)) * d;
+                        kk[12 + e] = kv_q2f(cu[b].w >> (8 * e)) * d;
+                    }
+                    if (r + 2 < 32) ld(r + 2, b);
+                    float pg[G];
+                    for (int g = 0; g < G; g++) {
+                        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+                        for (unsigned int i = 0; i < 4; i++) {
+                            float4 q4 = ((const float4*)(qs + g * HD + kl * 16))[i];
+                            acc.x = fmaf(kk[4 * i], q4.x, acc.x); acc.y = fmaf(kk[4 * i + 1], q4.y, acc.y);
+                            acc.z = fmaf(kk[4 * i + 2], q4.z, acc.z); acc.w = fmaf(kk[4 * i + 3], q4.w, acc.w);
+                        }
+                        pg[g] = jr < j1 ? (acc.x + acc.y) + (acc.z + acc.w) : 0.f;
+                    }
+                    // (Every lane ends with the same sums: the butterfly's adds commute.)
+                    for (int g = 0; g < G; g++) {
+                        float x = pg[g];
+                        for (unsigned int w = 16; w >= 1; w >>= 1) x += __shfl_xor_sync(0xffffffffu, x, w);
+                        if (lane == r && j < j1) s[g] = x;
+                    }
+                }
+            }
+        } else if (rows) {
 #pragma unroll 1
             for (unsigned int r = 0; r < 32 / R; r++) {
                 unsigned int jr = base + r * R + kg;
@@ -1348,7 +1401,8 @@ __device__ __forceinline__ void dattn_body_x(const float* q, const KT* kc, const
             m[g] = mn;
         }
         unsigned int nb = min(32u, j1 - base);
-#pragma unroll 4
+        constexpr int VU = Q8X ? 8 : 4;
+#pragma unroll VU
         for (unsigned int t0 = 0; t0 < nb; t0 += S) {
             unsigned int t = t0 + sub;
             float v[DL];

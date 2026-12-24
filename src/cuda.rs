@@ -6842,6 +6842,9 @@ mod tests {
                 (256, 8, 1, 700, 1, 0, 0),
                 (256, 2, 1, 333, 1, 0, 0),
                 (512, 4, 1, 300, 1, 0, 0),
+                // (Heads of 512 on the long path, two heads a block, and a step's tokens there.)
+                (512, 8, 1, 2100, 1, 0, 0),
+                (512, 4, 1, 2200, 9, 0, 0),
                 (64, 8, 1, 300, 5, 0, 0),
                 (128, 32, 8, 640, 130, 0, 0),
                 (128, 8, 2, 700, 100, 128, 0),
@@ -6851,11 +6854,11 @@ mod tests {
             .map(|c| (q8, c))
         }) {
             // (Half rows start their long path at 8,192 keys on a discrete card, f32 rows at 2,048.)
-            if !q8 && t == 1 && len >= 2048 {
+            if !q8 && len >= 2048 {
                 continue;
             }
             let d = hd / 32;
-            let grp = super::decode::attn_grp(nh / nkv, d, q8);
+            let grp = super::decode::attn_grp(nh / nkv, d);
             let rows = if ring > 0 { ring as usize } else { len };
             let n = rows * nkv * hd;
             // Half values (a few larger ones), or q8 rows of such values, and the f32 rows
@@ -7021,7 +7024,7 @@ mod tests {
         for (hd, nh, nkv, len, window, ring, half) in cases {
             let d = hd / 32;
             let rep = nh / nkv;
-            let grp = super::decode::attn_grp(rep, d, half == 2);
+            let grp = super::decode::attn_grp(rep, d);
             let rows = if ring > 0 { ring as usize } else { len };
             let n = rows * nkv * hd;
             // Keys and values (a few larger keys), as half values when half.
@@ -7313,7 +7316,7 @@ mod tests {
             };
             let hdu = hd as u32;
             for kn in kernels.split(',') {
-                let grp = grp_env.unwrap_or_else(|| super::decode::attn_grp(nh / nkv, d, kn.ends_with('q')));
+                let grp = grp_env.unwrap_or_else(|| super::decode::attn_grp(nh / nkv, d));
                 let bytes = match kn.chars().last() {
                     Some('h') => len * nkv * hd * 2,
                     Some('q') => len * nkv * crate::kv_q8::row_bytes(hd),

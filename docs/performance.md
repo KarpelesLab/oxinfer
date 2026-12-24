@@ -2311,7 +2311,8 @@ whose splits outgrow the L2), `cp.async`'s `L2::64B` / `L2::128B` / `L2::256B` h
 On the RTX 5080 the prefetch cost 0.5-1% (32k 101.0 -> 101.8 µs), so its module keeps the kernel
 without it. Heads of 512 keep `dattn_body_x`: the prefetch slowed it there (32k, 8/1: 302 -> 381
 µs), and so did the ring (436-459), and two query heads a block (`dattnq_16_2`: 311); its q8 rows
-read 118 GB/s at 32k against the half rows' 161 (302 against 418 µs a layer). The prompt kernel
+read 118 GB/s at 32k against the half rows' 161 (302 against 418 µs a layer; since then 180 GB/s:
+*q8 rows at heads of 512* below). The prompt kernel
 `dfattn2q_D` reads its tiles many times over from L2 and gains nothing from it on the GB10 either
 (`fattn_bench`, 2,048 queries after 14,336: 8,058 / 8,076 -> 8,363 / 8,390 µs; `dfattn2h_128`
 6,968 / 6,991).
@@ -2341,6 +2342,39 @@ a float bias (`prmt` into 2^23 + code, less 2^23 + 128) instead of an int-to-flo
 (162 -> 207 µs on the RTX 5080), two or four key rounds unrolled, and launch bounds of 2-4 blocks.
 q8 rows at heads of 512 stay at 122 GB/s on the GB10 (8/1, 32k: 292 µs against the half rows'
 359) and 219 on the RTX 5080 (163 against 179).
+
+**q8 rows at heads of 512** (December 24, later). Why they stayed at 122 GB/s on the GB10: `ncu`
+on `dattnq_16_1` (8/1, 32k) showed its warps waiting on their loads (long scoreboard, half the
+cycles between issues; 0.45 warps of 4.6 eligible a scheduler), not on the memory's rate (37% of
+it). On the long path each key round of a warp loaded one row (544 bytes) and waited for it before
+the next round's, the codes by two 8-byte loads a lane 16 bytes apart (half of each 32-byte sector
+an instruction moved), and with one head a block each of a KV head's 8 query heads read its rows
+from L2 again (283 MB of L2 reads for 35.6 MB of rows a layer). The long path of q8 rows at 512
+(`Q8X` in `dattn_body_x`) now loads a lane's 16 codes at once and the next key's codes and scale
+while it scores the current key, the value rounds take 8 keys an unrolled pass (4 before), and two
+heads take a block as over f32 and half rows (`attn_grp`). The same products and sums in the same
+order: the f32 kernel's bits (`half_cache_attention_matches_f32_rows_of_its_values`, now with
+heads of 512 on the long path, one token and a step's 9; `decode_attention_long_matches_reference`;
+`cuda::` tests on the GB10, 64 passed). `dattn_bench`, µs a layer, before -> after (two alternated
+runs, alike to 1%; half rows beside):
+
+| heads (query / KV), positions | GB10 q8 rows | GB10 half rows | RTX 5080 q8 rows | RTX 5080 half rows |
+|---|---|---|---|---|
+| 8/1, 4,096 | 52.2 -> 37.5 (118 GB/s) | 61.2 | 34.0 -> 23.5 | 31.4 |
+| 8/1, 16,384 | 165.8 -> 111.4 (160 GB/s) | 194.5 | 90.8 -> 56.4 | 99.6 |
+| 8/1, 32,768 | 299.7 -> 198.6 (180 GB/s) | 358.6 | 162.4 -> 94.4 (378 GB/s) | 182.9 |
+| 8/2, 32,768 | 373.2 -> 332.0 (215 GB/s) | 556.0 | 166.8 -> 111.3 | 208.1 |
+| 16/2, 4,096 | 96.0 -> 66.1 | 109.7 | 48.5 -> 27.2 | 49.2 |
+| 16/2, 32,768 | 569.0 -> 389.4 (183 GB/s) | 688.0 | 293.4 -> 168.9 | 332.1 |
+
+At 32k (8/1) on the GB10, step by step: the loads ahead and the 16-byte codes with one head a
+block 300 -> 243 µs, with two heads 209, the values 8 keys a pass 199. Slower: the codes of 4 or 8
+keys ahead (290, 313: 128 registers a thread already, two blocks an SM), launch bounds of 3 or 4
+blocks (spills: 284-624), the value rows' codes loaded ahead in registers (261-399), each row's
+128-byte lines asked into L2 (`prefetch.global.L2`: 382), four heads a block (700), 16 or 32 keys
+of values a pass (287, 290), the queries in registers with the old rounds (304). q8 rows of 512
+now read faster than half ones a layer on both devices (0.55x the half rows' time at 32k on the
+GB10, 0.52x on the RTX 5080); their rate stays under the heads of 128's (226 GB/s on the GB10).
 
 **Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
 lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f16|q8`, the two run by run alternated, medians of each
@@ -2523,8 +2557,9 @@ Left: CPU q8 decoding after 16k 8% under the half caches' on the Spark although 
 alone is ahead (1.6 against 1.8 ms a layer, hot caches; the rows of 36 layers cold in the run:
 the value phase's column blocks read a row's codes and scales in separate lines), the 9970X's
 decode not measured on a quiet machine; q8 decode
-attention at the memory's rate on the GB10 (187 of the half rows' 235 GB/s, cause not found);
-heads of 512 on the ring; the last 1-2% of a 16k prompt.
+attention at the memory's rate on the GB10 (226 of the half rows' 235 GB/s at heads of 128 since
+their lines are asked into L2 whole); q8 rows of 512 at the heads of 128's rate (180 against 226 GB/s on the GB10); the last 1-2% of a
+16k prompt.
 
 ### Metal (M3 Ultra)
 
