@@ -50,6 +50,19 @@ fn audio(secs: f64, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// The device these tests compare against the host: the one this process already runs on, or
+/// with `OXINFER_COHERE_DEVICE=1` the machine's (installed for the process, so run them alone
+/// then: `cargo test --lib cohere_asr::tests::...`). A library test does not install one on its
+/// own: the backend is process-wide, and the tests that load with `device=cpu` would then be
+/// refused ("this process already runs on cuda").
+fn device_backend() -> Option<&'static dyn crate::gpu::Backend> {
+    if crate::gpu::initialized() || std::env::var_os("OXINFER_COHERE_DEVICE").is_some_and(|v| v == "1") {
+        crate::gpu::ensure(DevicePref::Auto).ok().flatten()
+    } else {
+        None
+    }
+}
+
 #[test]
 fn config_reads_the_release_layout() {
     let dir = tiny_dir("config");
@@ -215,7 +228,7 @@ fn encoder_ignores_the_padding_frames() {
 fn metal_device_encoder_matches_host() {
     // The whole-pass encoder of the active backend (Metal: half GEMMs, f32 everything else)
     // against the host path on the same weights, taps included. Nothing to check without one.
-    if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() {
+    if device_backend().is_none() || crate::gpu::exact() {
         return;
     }
     let dir = crate::testdir::path("cohere-tiny-device");
@@ -249,7 +262,7 @@ fn device_decoder_matches_host() {
     // The decoder's steps on the active backend's session (Metal: the multi-token matvecs, f32
     // attention) against the host path's, three chunks at once and one alone: the same greedy
     // tokens, about the same mean log-probabilities. Nothing to check without a session.
-    if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() {
+    if device_backend().is_none() || crate::gpu::exact() {
         return;
     }
     let dir = crate::testdir::path("cohere-tiny-devdec");
@@ -291,7 +304,7 @@ fn cuda_device_encoder_matches_host() {
             .and_then(|b| b.as_any())
             .is_some_and(|a| a.downcast_ref::<crate::cuda::CudaBackend>().is_some())
     };
-    if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() || !is_cuda() {
+    if device_backend().is_none() || crate::gpu::exact() || !is_cuda() {
         return;
     }
     let dir = crate::testdir::path("cohere-tiny-cuda");
