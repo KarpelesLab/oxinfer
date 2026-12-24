@@ -255,19 +255,18 @@ entered as the union of the chunk's routing (read back in one copy, entered most
 `OXINFER_STREAM_DEVICE_PROMPT=0`: the host's passes). A
 streamed MoE model whose device is measured (`--stream-gpu auto`) and settled on the host keeps
 its batched rows there too.
-The routing of a decode step is not waited for on the launching thread (since December 24): the
-step copies a routed layer's routing into pinned memory after the router, hands the layer to a
-thread of its own and has the device wait (`cuStreamWaitValue32` on a pinned word) until that
-thread entered the chosen experts, while it launches on; the device so waits for the experts
-alone, not for a round trip to the host and the launches of the layer's remaining kernels
-(`OXINFER_CUDA_ROUTE_ASYNC=0`: the wait on the launching thread, as before).
+Taking the routing wait off the launching thread (a thread of its own entering the experts, the
+device waiting on a pinned word) was measured slower and not kept
+([numbers](performance.md#streamed-prompts-on-a-dgx-sparks-device-december-24)).
 The GB10 reads the mapping through this process's page tables and does not fill them itself: a
 page in the page cache that is not mapped here (cached by an earlier process, or read without
-being touched) reads as other bytes there. So the streamer maps every unit and part the device
+being touched) reads as other bytes there. So the streamer maps every part (expert) the device
 reads (`UnitGate::device_maps`: `MADV_POPULATE_READ`, once until it drops it) and never drops a
 part while `need_parts` marks it in use (since December 24; before, Qwen3-30B-A3B's prompts read
-other bytes in 15 of 21 runs that found the file partly cached by an earlier run). Pages the
-kernel itself reclaims from under a mapped unit are not detected (no memory pressure at the
+other bytes in 15 of 21 runs that found the file partly cached by an earlier run). Units are left
+as the reader leaves them (it touches what it reads): mapped the same way, the tiny Qwen3's
+streamed steps read other bytes in 3 of 25 runs, after the evictor had dropped and the reader
+read them again. Pages the kernel itself reclaims are not detected (no memory pressure at the
 budgets measured).
 A plan holds the streamer weakly (`UnitGate::weak`, Metal's plans too): a verification plan a session keeps past its
 model must not keep the reader running while the files are unmapped (that crashed the exit of a

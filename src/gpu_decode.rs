@@ -622,9 +622,9 @@ pub trait UnitGate: Send + Sync {
     /// The device reads the streamed units (a plan was built over them): the streamer may leave
     /// mapping their pages to it.
     fn device_reads(&self, _on: bool) {}
-    /// The device reads the streamed units and parts in place through this process's page
-    /// tables and does not fill them itself (CUDA on a DGX Spark): the streamer maps their pages
-    /// before they are used.
+    /// The device reads the streamed parts in place through this process's page tables and
+    /// does not fill them itself (CUDA on a DGX Spark): the streamer maps their pages before
+    /// they are used.
     fn device_maps(&self, _on: bool) {}
     /// Backend state kept as long as the streamed memory (wraps of cached parts).
     fn device_state(&self) -> Option<&std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>> {

@@ -2432,8 +2432,8 @@ oxinfer's and changes nothing; `VK_LOADER_DRIVERS_DISABLE='*freedreno*'` removes
   streamed unit once, a routed layer's experts as the union of the chunk's routing; Qwen3-30B-A3B
   at 14 GB pp2048 274 -> 1408 tok/s, Qwen3-8B at 4 GB 415 -> 1187); `OXINFER_CUDA_STREAM_UNITS=0`
   turns it off. The GPU does not fill the host's page tables itself (a page cached but not mapped
-  in the process reads as other bytes), so the streamer maps each unit and expert before the GPU
-  reads it. Qwen3.8-27B
+  in the process reads as other bytes), so the streamer maps each expert before the GPU reads
+  it. Qwen3.8-27B
   Q4_K_M streamed: 6.0 -> 8.3 tok/s with 0.44 GB to read per token, level with the host where a
   gigabyte and more is read; Qwen3-30B-A3B Q4_K_M at a 14 GB budget 36.2 -> 50.0 tok/s
   ([streaming](streaming.md#gpu-decoding-with-streamed-weights-mixed-gpu--cpu),

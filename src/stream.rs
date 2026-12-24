@@ -618,12 +618,12 @@ struct Inner {
     /// (CUDA on a DGX Spark's GB10), which it does not fill itself: a page in the page cache but
     /// not mapped here (cached by an earlier process, or by a read that did not touch it) reads
     /// as other bytes there (Qwen3-30B-A3B's prompt, its file cached whole beforehand: the
-    /// device's GEMMs met values out of range, in every run). Each unit and part is then mapped
-    /// (`populate`) before the device reads it, once until it is dropped (`unit_mapped`,
-    /// `PartCache::mapped`).
+    /// device's GEMMs met values out of range, in every run). Each part is then mapped
+    /// (`populate`) before the device reads it, once until it is dropped (`PartCache::mapped`).
+    /// Units are not: mapped so, their pages read as other bytes there after the evictor
+    /// dropped and the reader read them again (the tiny Qwen3's streamed steps, 3 of 25 runs;
+    /// 0 of 25 as the reader leaves them, touching what it reads).
     device_maps: std::sync::atomic::AtomicBool,
-    /// Per unit: its pages are in this process's page tables since it was last dropped.
-    unit_mapped: Vec<std::sync::atomic::AtomicBool>,
     /// Evictions waiting for the evictor thread, and whether it is to stop (once they are done).
     evq: Mutex<(Vec<Evict>, bool)>,
     evcv: Condvar,
@@ -751,8 +751,8 @@ impl StreamHook {
     pub fn set_device_reads(&self, on: bool) {
         self.s.inner.device_reads.store(on, Relaxed);
     }
-    /// Tells the streamer that a device reads the streamed units and parts in place through
-    /// this process's page tables, which must then hold their pages (`Inner::device_maps`).
+    /// Tells the streamer that a device reads the streamed parts in place through this
+    /// process's page tables, which must then hold their pages (`Inner::device_maps`).
     pub fn set_device_maps(&self, on: bool) {
         self.s.inner.device_maps.store(on, Relaxed);
     }
@@ -953,7 +953,6 @@ impl Streamer {
             }
         }
         let n = order.len();
-        let n_units = built.len();
         let rate = AtomicU64::new(opts.flash_bytes_per_sec.map_or(0, f64::to_bits));
         let inner = Arc::new(Inner {
             rate,
@@ -983,7 +982,6 @@ impl Streamer {
             demand: std::sync::atomic::AtomicUsize::new(0),
             device_reads: std::sync::atomic::AtomicBool::new(false),
             device_maps: std::sync::atomic::AtomicBool::new(false),
-            unit_mapped: (0..n_units).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             evq: Mutex::new((Vec::new(), false)),
             evcv: Condvar::new(),
         });
@@ -1131,8 +1129,6 @@ impl Streamer {
         if !st.in_use.contains(&p) {
             st.in_use.push(p);
         }
-        drop(st);
-        inner.map_unit(u);
     }
 
     fn need_parts(&self, u: usize, ids: &[usize]) {
@@ -1682,18 +1678,7 @@ impl Inner {
     }
 
     fn evict(&self, u: usize) -> bool {
-        self.unit_mapped[u].store(false, Relaxed);
         self.evict_spans(&self.units[u].inner)
-    }
-
-    /// With a device mapping the pages through this process's page tables
-    /// ([`Self::device_maps`]): puts unit `u`'s pages in them, once until it is dropped.
-    fn map_unit(&self, u: usize) {
-        if self.device_maps.load(Relaxed) && !self.unit_mapped[u].swap(true, Relaxed) {
-            for sp in &self.units[u].spans {
-                populate(sp.addr, sp.len, self.page);
-            }
-        }
     }
 
     /// Brings unit `u` into the page cache (and this process's page tables) with `io_threads`
@@ -1914,7 +1899,6 @@ impl Inner {
             }
             let Job::Unit(job) = job else { unreachable!() };
             self.load(&self.units[self.order[job]], true);
-            self.map_unit(self.order[job]);
             self.c.io_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             let mut st = self.st.lock().unwrap();
             st.loaded[job] = true;
@@ -2751,12 +2735,11 @@ mod tests {
 
     /// A device that reads the streamed memory through this process's page tables
     /// (`set_device_maps`: CUDA on a DGX Spark, which reads other bytes from a page cached but
-    /// not mapped) finds a unit's pages and the parts it asked for mapped, though the file was
-    /// cached already (just written) and nothing read it through the mapping; without it they
-    /// stay unmapped.
+    /// not mapped) finds the parts it asked for mapped, though the file was cached already (just
+    /// written) and nothing read it through the mapping; without it they stay unmapped.
     #[cfg(target_os = "linux")]
     #[test]
-    fn device_maps_puts_units_and_parts_in_the_page_tables() {
+    fn device_maps_puts_parts_in_the_page_tables() {
         const N: usize = 6;
         const SZ: usize = 256 << 10;
         let dir = crate::testdir::path("stream-device-maps");
@@ -2820,11 +2803,6 @@ mod tests {
             assert!(!mapped(a, l), "a cached part mapped without a device that needs it");
         }
         hook.set_device_maps(true);
-        {
-            let _g = hook.enter(1);
-            let (a, l) = inner(N - 1);
-            assert!(mapped(a, l), "the unit's pages are not in the page tables");
-        }
         {
             let _g = hook.enter(0);
             hook.need_parts(0, &[1, 3]);

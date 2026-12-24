@@ -1305,11 +1305,14 @@ fault of the in-place reads: the GB10 reads the mapping through this process's p
 does not fill them itself, so a page cached but not mapped here (after `cat` cached the file:
 every run; after a run at another budget left it partly cached: 15 of 21 runs) read as other
 bytes, the GEMMs then meeting values out of range (the step declined, the host ran the prompt)
-or the logits differing. The streamer now maps every unit and part the device reads
+or the logits differing. The streamer now maps every part the device reads
 (`UnitGate::device_maps`: `MADV_POPULATE_READ`, once until it drops it), and a part being dropped
 is never marked in use meanwhile (`need_parts` and the evictor under one lock): 18 of 18 runs over
 those cache states gave the held hash. It concerned the decode steps' experts as much (cached
-experts from an earlier run).
+experts from an earlier run). Streamed units (dense layers) are not mapped so: with them mapped
+too, the tiny Qwen3's streamed one-token steps and rows (`tests/cuda_streamed_units.rs`, half of
+the units resident) differed from the held model's in 3 of 25 runs (0 of 25 before, and 0 of 25
+with the units left to the reader, which touches the chunks it reads).
 
 **Routing off the launching thread, measured and not kept.** The per-layer wait for the routing
 (copy the ids back, enter the experts, then launch the rest of the layer) was moved off the
