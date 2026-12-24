@@ -2430,7 +2430,7 @@ oxinfer's and changes nothing; `VK_LOADER_DRIVERS_DISABLE='*freedreno*'` removes
   choose them (the routing read back once per layer); a streamed model's batched rows are one
   step of the exact multi-token plan, and its prompts run on the prefill plan (each chunk reads a
   streamed unit once, a routed layer's experts as the union of the chunk's routing; Qwen3-30B-A3B
-  at 14 GB pp2048 274 -> 1408 tok/s, Qwen3-8B at 4 GB 415 -> 1187); `OXINFER_CUDA_STREAM_UNITS=0`
+  at 14 GB pp2048 268 -> 1388 tok/s, Qwen3-8B at 4 GB 415 -> 1187); `OXINFER_CUDA_STREAM_UNITS=0`
   turns it off. The GPU does not fill the host's page tables itself (a page cached but not mapped
   in the process reads as other bytes), so the streamer maps each expert before the GPU reads
   it. Qwen3.8-27B

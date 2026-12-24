@@ -1283,21 +1283,21 @@ repetitions, two rounds run by run alternated:
 
 | budget (part cache) | | held | host prompt | device prompt | device, next layer's experts hinted |
 |---|---|---|---|---|---|
-| 6 GB (4.4 GB) | pp512 | | 171, 171 | 267, 258 | 265, 263 |
-| | pp2048 | | 205, 204 | 467, 457 | 444, 444 |
-| 10 GB (8.4 GB) | pp512 | 2090, 3103 | 213, 216 | 484, 475 | 372, 369 |
-| | pp2048 | 2405, 4019 | 231, 229 | 764, 760 | 589, 598 |
-| 14 GB (12.4 GB) | pp512 | | 320, 317 | 1298, 1311 | 643, 629 |
-| | pp2048 | | 272, 276 | 1407, 1410 | 881, 884 |
+| 6 GB (4.4 GB) | pp512 | 3063, 3087 | 171, 172 | 296, 299 | 265, 263 |
+| | pp2048 | 3989, 4005 | 202, 203 | 516, 519 | 444, 444 |
+| 10 GB (8.4 GB) | pp512 | 3101, 3101 | 215, 218 | 484, 478 | 372, 369 |
+| | pp2048 | 4056, 4040 | 234, 234 | 761, 753 | 589, 598 |
+| 14 GB (12.4 GB) | pp512 | 3089, 3088 | 314, 314 | 1302, 1301 | 643, 629 |
+| | pp2048 | 4006, 4003 | 271, 265 | 1386, 1391 | 881, 884 |
 
-(The first held run came after the streamed runs of another budget; the second is the held speed.)
-A chunk of 2048 tokens routes to every expert of every layer, so each chunk reads what the part
-cache misses of all 17.6 GB: the device's prompt is 1.5-5.2 times the host's, the gap growing with
-the part cache. The last column is a version that, after a chunk scanned a layer, hinted all of
-the next routed layer's experts to the reader (`prefetch_parts`): the reader fetches hinted parts
-one at a time and the next layer's read on demand (16 threads) waited for the one it was
-fetching, so it was removed. (The 6 GB and 10 / 14 GB device columns ran with the routing thread
-below, which the final code does not have; it changes no read.)
+(The held column is the same file held whole, alternated with each budget's runs.) A chunk of
+2048 tokens routes to every expert of every layer, so each chunk reads what the part cache misses
+of all 17.6 GB: the device's prompt is 1.7-5.3 times the host's, the gap growing with the part
+cache. The last column (an earlier round, with the routing thread below) is a version that, after
+a chunk scanned a layer, hinted all of the next routed layer's experts to the reader
+(`prefetch_parts`): the reader fetches hinted parts one at a time and the next layer's read on
+demand (16 threads) waited for the one it was fetching, so it was removed. Decode at 14 GB with
+the final code: 70.5, 70.6 tok/s (`tg=64`, against 91.8-92.2 held).
 
 Exactness on the real weights (a 3000-token prompt, two chunks, and 4 greedy steps after it; a
 hash of every logit's bits): held, and streamed at 6 and 10 GB, give one hash. This found a
