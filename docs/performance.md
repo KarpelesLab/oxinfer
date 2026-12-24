@@ -1301,18 +1301,47 @@ the final code: 70.5, 70.6 tok/s (`tg=64`, against 91.8-92.2 held).
 
 Exactness on the real weights (a 3000-token prompt, two chunks, and 4 greedy steps after it; a
 hash of every logit's bits): held, and streamed at 6 and 10 GB, give one hash. This found a
-fault of the in-place reads: the GB10 reads the mapping through this process's page tables and
-does not fill them itself, so a page cached but not mapped here (after `cat` cached the file:
-every run; after a run at another budget left it partly cached: 15 of 21 runs) read as other
-bytes, the GEMMs then meeting values out of range (the step declined, the host ran the prompt)
-or the logits differing. The streamer now maps every part the device reads
-(`UnitGate::device_maps`: `MADV_POPULATE_READ`, once until it drops it), and a part being dropped
-is never marked in use meanwhile (`need_parts` and the evictor under one lock): 18 of 18 runs over
-those cache states gave the held hash. It concerned the decode steps' experts as much (cached
-experts from an earlier run). Streamed units (dense layers) are not mapped so: with them mapped
-too, the tiny Qwen3's streamed one-token steps and rows (`tests/cuda_streamed_units.rs`, half of
-the units resident) differed from the held model's in 3 of 25 runs (0 of 25 before, and 0 of 25
-with the units left to the reader, which touches the chunks it reads).
+fault of the in-place reads, with a page cached but not mapped here (after `cat` cached the file:
+every run; after a run at another budget left it partly cached: 15 of 21 runs): the GEMMs met
+values out of range (the step declined, the host ran the prompt) or the logits differed. The
+streamer now maps every part the device reads (`UnitGate::device_maps`: `MADV_POPULATE_READ`, once
+until it drops it), and a part being dropped is never marked in use meanwhile (`need_parts` and
+the evictor under one lock): 18 of 18 runs over those cache states gave the held hash.
+
+**Partial unmappings of large folios (December 24, later).** Mapping the streamed units the same
+way made the tiny Qwen3's streamed steps (`tests/cuda_streamed_units.rs`, half of the units
+resident) differ from the held model's in 3 of 25 runs. The cause is not the mapping: the GB10's
+translations of a file's large folios outlive a partial `MADV_DONTNEED`. A CUDA program alone
+(a just-written file in 6 units of 700 KB, cycled as the streamer does: read ahead, read by a
+kernel checking every word, left, dropped with `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`; 2000
+passes a run) read other bytes in 3 of 3 runs with the file's huge (PMD) mappings, and with no huge pages
+(`MADV_NOHUGEPAGE`: its large folios on 4 KB entries) in 6 of 25 runs, the CPU reading the right
+bytes in all; with no huge pages and whole 64 KB runs dropped (arm64's contiguous entries), 0 of
+25 runs. With no huge pages, sequential reads, single pages faulted in by the device, reads
+under read-ahead and other processes' page-cache churn, nothing went wrong. In oxinfer (the dense
+test, 20 runs each, three rounds alternated, each unit mapped on entry and checksummed after its
+kernels to slow the steps): 21 of 60 runs passed as before, 60 of 60 with `MADV_NOHUGEPAGE` on the
+mapping, 36 of 60 with 64 KB runs alone, 60 of 60 with both and with the edges dropped outward;
+the evictor dropping nothing (`OXINFER_STREAM_KEEP=1`) or only advising (no `MADV_DONTNEED`)
+passed 160 of 160 and 60 of 60, dropping the mappings alone (pages left cached) 33 of 60. So
+where a device reads the mapping, the streamer takes its huge pages away (`MADV_NOHUGEPAGE`, the
+huge mappings dropped whole once) and drops whole 64 KB runs only, inside each span; and it maps
+the units as it maps the parts (by the reader, once it read one): without that, Qwen3-8B at 3 GB
+after `cat` cached the file declined its prompt on the device in 1 of 6 runs, and without the
+parts' mapping Qwen3-30B-A3B's did in every cached-whole run, the whole runs or not. The reader
+maps the chunks it finds cached (`MADV_POPULATE_READ`; those it reads it touches): populating
+every page of a unit after reading it cost Qwen3-8B at 3 GB 7% (below). Then: the stressed test 60
+of 60, the plain one 30 of 30 three times; Qwen3-30B-A3B's 3000-token prompt and 4 steps at 6 / 10
+GB, cold, after the other budget and with the file cached whole, 12 of 12 the held hash;
+Qwen3-8B's 2048-token prompt and 4 steps at 3 / 4 GB, the same states, 30 of 30 (10 with the file
+cached whole). `parity_bench` streamed (`cold_start=1`, `OXINFER_STREAM_THREADS=8`), before / with
+every unit page populated / after, two rounds alternated, tok/s: Qwen3-8B at 3 GB pp512 761, 767 /
+705, 712 / 755, 761, pp2048 718, 724 / 672, 679 / 738, 721, tg32 1.4-1.5 / 1.3 / 1.4-1.5;
+Qwen3-30B-A3B at 14 GB (before / after) pp512 1285, 1288 / 1322, 1307, pp2048 1366, 1360 / 1417,
+1417, tg64 70.4, 70.2 / 69.5, 70.2. The edges of each span (up to 64 KB a side) stay
+cached: dropped outward instead, the neighbours' pages read again, Qwen3-30B-A3B at 14 GB
+(`parity_bench pp=512,2048 tg=64 reps=3`, an earlier build, two rounds alternated) went from
+1320, 1308 (pp512), 1419, 1421 (pp2048), 70.1, 70.0 (tg64) to 1157, 1154, 1195, 1197, 48.5, 45.8.
 
 **Routing off the launching thread, measured and not kept.** The per-layer wait for the routing
 (copy the ids back, enter the experts, then launch the rest of the layer) was moved off the

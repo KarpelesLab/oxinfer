@@ -615,15 +615,19 @@ struct Inner {
     /// cost the reader ~60 ms per GB: 0.69 -> 0.83 tok/s on Qwen3.8-27B Q2_K_P at 3 GB/s).
     device_reads: std::sync::atomic::AtomicBool,
     /// A device reads the streamed units and parts in place through this process's page tables
-    /// (CUDA on a DGX Spark's GB10), which it does not fill itself: a page in the page cache but
-    /// not mapped here (cached by an earlier process, or by a read that did not touch it) reads
-    /// as other bytes there (Qwen3-30B-A3B's prompt, its file cached whole beforehand: the
-    /// device's GEMMs met values out of range, in every run). Each part is then mapped
-    /// (`populate`) before the device reads it, once until it is dropped (`PartCache::mapped`).
-    /// Units are not: mapped so, their pages read as other bytes there after the evictor
-    /// dropped and the reader read them again (the tiny Qwen3's streamed steps, 3 of 25 runs;
-    /// 0 of 25 as the reader leaves them, touching what it reads).
+    /// (CUDA on a DGX Spark's GB10). Its translations of a file's large folios outlive a partial
+    /// unmapping: once a `MADV_DONTNEED` dropped part of a huge (PMD) mapping or of a 64 KB
+    /// contiguous run of entries (arm64 `contpte`), and the pages it dropped were reused, the
+    /// device read other bytes there while the CPU read the file's (`device_blocks`). So the
+    /// mappings take no huge pages and the evictor drops whole runs only ([`Self::block`]).
+    /// Each unit and part is also mapped (`populate`) before the device reads it, once until it
+    /// is dropped (`unit_mapped`, `PartCache::mapped`): without it a prompt whose file `cat`
+    /// had cached whole met values out of range on the device (Qwen3-30B-A3B's experts: every
+    /// run, with or without the whole runs; Qwen3-8B's layers: 1 of 6).
     device_maps: std::sync::atomic::AtomicBool,
+    /// Per unit: its pages are in this process's page tables since it was last dropped (with
+    /// [`Self::device_maps`]).
+    unit_mapped: Vec<std::sync::atomic::AtomicBool>,
     /// Evictions waiting for the evictor thread, and whether it is to stop (once they are done).
     evq: Mutex<(Vec<Evict>, bool)>,
     evcv: Condvar,
@@ -751,10 +755,15 @@ impl StreamHook {
     pub fn set_device_reads(&self, on: bool) {
         self.s.inner.device_reads.store(on, Relaxed);
     }
-    /// Tells the streamer that a device reads the streamed parts in place through this
-    /// process's page tables, which must then hold their pages (`Inner::device_maps`).
+    /// Tells the streamer that a device reads the streamed units and parts in place through
+    /// this process's page tables, which must then hold their pages (`Inner::device_maps`).
     pub fn set_device_maps(&self, on: bool) {
-        self.s.inner.device_maps.store(on, Relaxed);
+        let inner = &self.s.inner;
+        if on && !inner.device_maps.swap(true, Relaxed) {
+            inner.device_blocks();
+        } else if !on {
+            inner.device_maps.store(false, Relaxed);
+        }
     }
     /// On-demand parts (MoE experts) of the model's unit `i`.
     pub fn part_count(&self, i: usize) -> usize {
@@ -953,6 +962,7 @@ impl Streamer {
             }
         }
         let n = order.len();
+        let n_units = built.len();
         let rate = AtomicU64::new(opts.flash_bytes_per_sec.map_or(0, f64::to_bits));
         let inner = Arc::new(Inner {
             rate,
@@ -982,6 +992,7 @@ impl Streamer {
             demand: std::sync::atomic::AtomicUsize::new(0),
             device_reads: std::sync::atomic::AtomicBool::new(false),
             device_maps: std::sync::atomic::AtomicBool::new(false),
+            unit_mapped: (0..n_units).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             evq: Mutex::new((Vec::new(), false)),
             evcv: Condvar::new(),
         });
@@ -1129,6 +1140,9 @@ impl Streamer {
         if !st.in_use.contains(&p) {
             st.in_use.push(p);
         }
+        drop(st);
+        // (Mapped by the reader as a rule; here when it found the unit loaded already.)
+        inner.map_unit(u);
     }
 
     fn need_parts(&self, u: usize, ids: &[usize]) {
@@ -1648,11 +1662,50 @@ impl Inner {
     }
 
     /// Drops spans from the page cache; true when none of them is still cached (sampled).
+    /// With a device reading the mapping ([`Self::device_maps`]): its huge pages go (the files'
+    /// mappings take none from here on, and the huge mappings made so far are dropped whole), so
+    /// that the evictor never splits one.
+    fn device_blocks(&self) {
+        for &(a, l) in &self.maps {
+            let a0 = a & !(self.page - 1);
+            sys::no_huge_pages(a0, (a + l - a0) & !(self.page - 1));
+        }
+        // (The pages stay cached; their mappings come back on use.)
+        self.parts.lock().unwrap().mapped.clear();
+        for m in &self.unit_mapped {
+            m.store(false, Relaxed);
+        }
+    }
+
+    /// The run of page-table entries an unmapping must drop whole where a device reads the
+    /// mapping ([`Self::device_maps`]): 64 KB with 4 KB pages (arm64's contiguous entries), 2 MB
+    /// with larger ones.
+    fn block(&self) -> usize {
+        if self.page <= 4096 { 64 << 10 } else { 2 << 20 }
+    }
+
+    /// `s` as the evictor drops it: where a device reads the mapping, the whole runs of
+    /// [`Self::block`] inside it (None if there are none; the pages around them stay cached).
+    fn evict_span(&self, s: &Span) -> Option<Span> {
+        if !self.device_maps.load(Relaxed) {
+            return Some(*s);
+        }
+        let b = self.block();
+        let (a, e) = (s.addr.next_multiple_of(b), (s.addr + s.len) / b * b);
+        (e > a).then(|| Span {
+            file: s.file,
+            addr: a,
+            len: e - a,
+            off: s.off + (a - s.addr) as u64,
+        })
+    }
+
     fn evict_spans(&self, spans: &[Span]) -> bool {
         let t = Instant::now();
         let mut n = 0;
         let mut left = false;
         for s in spans {
+            let Some(s) = &self.evict_span(s) else { continue };
             if !sys::evict(&self.files[s.file], *s) {
                 continue;
             }
@@ -1678,7 +1731,18 @@ impl Inner {
     }
 
     fn evict(&self, u: usize) -> bool {
+        self.unit_mapped[u].store(false, Relaxed);
         self.evict_spans(&self.units[u].inner)
+    }
+
+    /// With a device reading the mapping ([`Self::device_maps`]): puts unit `u`'s pages in this
+    /// process's page tables, once until it is dropped.
+    fn map_unit(&self, u: usize) {
+        if self.device_maps.load(Relaxed) && !self.unit_mapped[u].swap(true, Relaxed) {
+            for sp in &self.units[u].spans {
+                populate(sp.addr, sp.len, self.page);
+            }
+        }
     }
 
     /// Brings unit `u` into the page cache (and this process's page tables) with `io_threads`
@@ -1732,7 +1796,11 @@ impl Inner {
                 self.c.bytes_read.fetch_add(miss, Relaxed);
                 missed.fetch_add(miss, Relaxed);
                 if miss == 0 {
-                    // Cached pages map at minor-fault cost wherever they are first used.
+                    // Cached pages map at minor-fault cost wherever they are first used; where a
+                    // device reads them, here (`Self::device_maps`; the others are touched).
+                    if !demand && self.device_maps.load(Relaxed) {
+                        populate(c.addr, c.len, self.page);
+                    }
                     continue;
                 }
                 match self.opts.io {
@@ -1898,7 +1966,14 @@ impl Inner {
                 Job::Unit(_) => {}
             }
             let Job::Unit(job) = job else { unreachable!() };
+            let dm = self.device_maps.load(Relaxed);
             self.load(&self.units[self.order[job]], true);
+            // (Read or mapped page by page: in the page tables now, `load_spans`.)
+            if dm && std::env::var_os("OXINFER_STREAM_NOTOUCH").is_none() {
+                self.unit_mapped[self.order[job]].store(true, Relaxed);
+            } else {
+                self.map_unit(self.order[job]);
+            }
             self.c.io_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             let mut st = self.st.lock().unwrap();
             st.loaded[job] = true;
@@ -2140,6 +2215,18 @@ mod sys {
         }
     }
 
+    /// No transparent huge pages for the mapped range `[addr, addr + len)` (page-aligned), and
+    /// the huge mappings in it dropped (Linux: `MADV_NOHUGEPAGE`, then `MADV_DONTNEED` of the
+    /// whole range, which keeps the pages cached).
+    pub fn no_huge_pages(_addr: usize, _len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            const MADV_NOHUGEPAGE: i32 = 15;
+            madvise(_addr as *mut c_void, _len, MADV_NOHUGEPAGE);
+            madvise(_addr as *mut c_void, _len, MADV_DONTNEED);
+        }
+    }
+
     /// Asks the kernel to read the mapped range `[addr, addr + len)` (page-aligned) ahead.
     pub fn willneed(addr: usize, len: usize) {
         unsafe { madvise(addr as *mut c_void, len, MADV_WILLNEED) };
@@ -2212,6 +2299,7 @@ mod sys {
     }
     pub fn advise(_f: &std::fs::File, _s: Span) {}
     pub fn willneed(_addr: usize, _len: usize) {}
+    pub fn no_huge_pages(_addr: usize, _len: usize) {}
     pub fn populate(_addr: usize, _len: usize) -> bool {
         false
     }
@@ -2817,6 +2905,84 @@ mod tests {
                 let (a, l) = inner(p + 1);
                 assert!(mapped(a, l), "part {p}'s pages are not in the page tables");
             }
+        }
+        s.shutdown();
+        drop(hook);
+        drop(s);
+        drop(files);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where a device reads the mapping (`set_device_maps`: CUDA on a DGX Spark, whose
+    /// translations of a large folio outlive a partial unmapping), the evictor drops whole runs
+    /// of 64 KB entries only, and the mapping takes no huge pages; elsewhere it drops a span's
+    /// whole pages, as before.
+    #[test]
+    fn device_evictions_drop_whole_blocks() {
+        let dir = crate::testdir::path("stream-device-blocks");
+        std::fs::create_dir_all(&dir).unwrap();
+        const SZ: usize = 1 << 20;
+        let mut head = format!("{{\"t\":{{\"dtype\":\"U8\",\"shape\":[{SZ}],\"data_offsets\":[0,{SZ}]}}}}");
+        while !head.len().is_multiple_of(8) {
+            head.push(' ');
+        }
+        let mut bytes = (head.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(head.as_bytes());
+        bytes.extend((0..SZ).map(|i| i as u8));
+        std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let t = files.bytes("t").unwrap();
+        let units = vec![UnitSpec {
+            name: "dense".into(),
+            ranges: vec![(t.as_ptr() as usize, t.len())],
+            uses: 1.0,
+            parts: Vec::new(),
+        }];
+        let opts = StreamOptions {
+            resident_bytes: Some(0),
+            ..Default::default()
+        };
+        let s = Streamer::new(&[&files], units, opts).unwrap();
+        let hook = StreamHook::new(s.clone(), 0);
+        let inner = &s.inner;
+        let page = inner.page;
+        let base = inner.maps[0].0;
+        // A span from a page past a block boundary to a page short of a later one.
+        let b0 = base.next_multiple_of(64 << 10) + (64 << 10);
+        let span = Span {
+            file: 0,
+            addr: b0 + page,
+            len: 3 * (64 << 10) - 2 * page,
+            off: (b0 + page - base) as u64,
+        };
+        let small = Span { len: 4 * page, ..span };
+        assert_eq!(inner.evict_span(&span).map(|x| (x.addr, x.len)), Some((span.addr, span.len)));
+        hook.set_device_maps(true);
+        let b = inner.block();
+        assert!(b >= 64 << 10);
+        let got = inner.evict_span(&span);
+        if b == 64 << 10 {
+            let got = got.expect("whole blocks inside the span");
+            assert_eq!((got.addr, got.len), (b0 + b, b), "the one whole block of the span");
+            assert_eq!(got.off, (got.addr - base) as u64);
+        } else {
+            assert!(got.is_none());
+        }
+        assert!(inner.evict_span(&small).is_none(), "a span inside one block is left cached");
+        #[cfg(target_os = "linux")]
+        {
+            // (The mapping's flags: `nh`, no huge pages.)
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let start = format!("{:x}-", base & !(page - 1));
+            let flags = smaps
+                .lines()
+                .skip_while(|l| !l.starts_with(&start))
+                .find(|l| l.starts_with("VmFlags"))
+                .unwrap_or("");
+            assert!(
+                flags.split_whitespace().any(|f| f == "nh"),
+                "huge pages left on the mapping: {flags}"
+            );
         }
         s.shutdown();
         drop(hook);

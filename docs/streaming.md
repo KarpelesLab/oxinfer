@@ -258,16 +258,26 @@ its batched rows there too.
 Taking the routing wait off the launching thread (a thread of its own entering the experts, the
 device waiting on a pinned word) was measured slower and not kept
 ([numbers](performance.md#streamed-prompts-on-a-dgx-sparks-device-december-24)).
-The GB10 reads the mapping through this process's page tables and does not fill them itself: a
-page in the page cache that is not mapped here (cached by an earlier process, or read without
-being touched) reads as other bytes there. So the streamer maps every part (expert) the device
-reads (`UnitGate::device_maps`: `MADV_POPULATE_READ`, once until it drops it) and never drops a
-part while `need_parts` marks it in use (since December 24; before, Qwen3-30B-A3B's prompts read
-other bytes in 15 of 21 runs that found the file partly cached by an earlier run). Units are left
-as the reader leaves them (it touches what it reads): mapped the same way, the tiny Qwen3's
-streamed steps read other bytes in 3 of 25 runs, after the evictor had dropped and the reader
-read them again. Pages the kernel itself reclaims are not detected (no memory pressure at the
-budgets measured).
+The GB10 reads the mapping through this process's page tables, and its translations of a
+file's large folios outlive a partial unmapping (measured December 24, a CUDA program alone, no
+oxinfer: 6 units of 700 KB of a just-written file cycled as the streamer does, read by kernels
+that check every word; the CPU read the file's bytes every time). Once `MADV_DONTNEED` dropped
+part of a huge (2 MB, PMD) mapping, or part of a 64 KB run of contiguous entries (arm64's
+`contpte`), and the dropped pages were reused, the device read other bytes there: 3 of 3 runs of
+2000 passes with huge mappings, 6 of 25 with large folios on 4 KB entries. So where a device
+reads the mapping (`UnitGate::device_maps`) its huge pages go (`MADV_NOHUGEPAGE`, and the huge
+mappings made before dropped whole) and the evictor drops whole 64 KB runs only, inside a unit's
+or part's span (the pages around them stay cached): 0 of 25 runs then. In oxinfer this was the
+tiny Qwen3's streamed steps differing from the held model's after the evictor had dropped a
+unit, rarely (1 of 40 runs) or, with anything that slows the steps (each unit mapped on entry, a
+checksum of each unit after its kernels), in up to half the runs; with the fix 60 of 60 under
+that load. Every unit and part (expert) the device reads is also in the page tables first
+(`MADV_POPULATE_READ`, once until it is dropped; a unit's chunks the reader found cached, the
+others it touched as it read them), and a part is never dropped while `need_parts` marks it in use: without the mapping, a prompt after `cat`
+cached the file whole met values out of range on the device, the whole runs above or not
+(Qwen3-30B-A3B's experts: every run; Qwen3-8B's layers: 1 of 6; why is not known: a CUDA program
+reading such pages alone read them right). The kernel's own reclaim can still split a large folio
+the device reads (not seen at the budgets measured: no memory pressure).
 A plan holds the streamer weakly (`UnitGate::weak`, Metal's plans too): a verification plan a session keeps past its
 model must not keep the reader running while the files are unmapped (that crashed the exit of a
 streamed run with prompt lookup). Matrices are read where the file has them: GGUF data is 32-byte

@@ -5653,8 +5653,8 @@ impl CudaBackend {
             kv_pack: Default::default(),
             gate: match &g.gate {
                 Some(gt) if !units.is_empty() => {
-                    // (The device does not fill the host's page tables: the streamer maps what
-                    // it reads, `UnitGate::device_maps`.)
+                    // (The streamer maps what the device reads, takes the mapping's huge pages
+                    // away and drops whole runs of entries only, `UnitGate::device_maps`.)
                     gt.device_maps(true);
                     Some(gt.weak().unwrap_or_else(|| {
                         let gt = gt.clone();
