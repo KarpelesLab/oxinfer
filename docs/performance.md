@@ -2007,10 +2007,15 @@ default stays half rows: see the choice below.
   threshold and arithmetic on both paths, so a q8 step gives the f32 kernel's bits at every length.
   Decode and prompt rows both arrive by `cp.async` as q8 rows and are widened from shared memory.
 - **CPU attention** over q8 caches (`kv_q8::attend`: fallbacks, CPU-only sessions with
-  `kv_cache=q8`) widens each key once per position for every query head that shares it and sums
-  in a fixed 16-lane order; rows are split over key blocks and column blocks without changing any
-  sum, so a prompt's tokens, verification passes and batched rows give each row the bits of its
-  one-token step (`model::tests::q8_cache_steps_rows_and_prompts_agree`, `kv_q8::tests`).
+  `kv_cache=q8`) is the f32 attention's arithmetic over the widened rows: `kernels::dot`'s scores
+  (8 lanes summed in order), `axpy`'s sums in key order, `softmax_inplace`, so a q8 cache gives
+  the bits `attention_ext` gives over an f32 cache holding the widened rows. Since December 24
+  (below) keys and values are widened a chunk of about 32 KiB at a time into L1 and taken there by
+  the f32 kernels (AVX-512 and NEON key tiles, `kernels::dots`, `weighted_values_add`); rows are
+  split over groups, key chunks and column blocks without changing any sum, so a prompt's tokens,
+  verification passes and batched rows give each row the bits of its one-token step
+  (`model::tests::q8_cache_steps_rows_and_prompts_agree`, now bit for bit against the f32 cache
+  of the widened rows, `kv_q8::tests`).
 - **Snapshots** write q8 sections (`name.kq` / `name.vq`, the rows' bytes); the footer's `kv` says
   `q8` (or `mixed`). f32 rows load into q8 caches quantized as the device quantizes them (the
   rows a q8 session computes); q8 rows into f32 or half caches and half rows into q8 caches are
@@ -2238,9 +2243,44 @@ values alone 2.8e-4, both 6.5e-4; so q8 keys with half values would not buy the 
 
 **CPU.** With `kv_cache=q8` on the CPU alone (Threadripper 9970X, `device=cpu`, Qwen3-8B, one run each
 of f16 / q8 caches): pp512 695 / 620 tok/s, tg32 after 4,096 13.7 / 13.4, after 16,384 8.9 / 8.9.
-A CPU step is bound by the weights' bytes there, and the q8 attention (widening every key once per
-group of query rows, a dot product per row) has none of the half caches' key-tile kernels: on
-the CPU q8 caches save memory, not time, and prompts read slower.
+The q8 attention then widened every key once per group of query rows and took a dot product per
+row, with none of the half caches' key-tile kernels: prompts read slower.
+
+**CPU, December 24: the f32 kernels over widened chunks.** `kv_q8::attend` now widens a group's
+keys and values a chunk of about 32 KiB at a time into L1 and runs the half caches' kernels on
+them (key tiles on AVX-512 and NEON, `kernels::dots` for rows that see part of a tile,
+`weighted_values_add` with a token's heads side by side), with `kernels::dot`'s 8 lanes in place
+of the former 16-lane tree: a q8 cache gives the bits of an f32 cache of the widened rows. VNNI's
+`vpdpbusd` or NEON's `sdot` over the codes would need the queries rounded to 8 bits, other scores
+than the f32 rows give, so the rows are widened instead. Attention alone
+(`kv_q8::tests::attend_bench`, Qwen3-8B's 32 heads on 8 of 128, ms a layer, median of 5, two
+alternated runs of the builds before and after, half caches beside):
+
+| | DGX Spark before | after | half | 9970X before | after | half |
+|---|---|---|---|---|---|---|
+| 512 tokens ending at 512 | 14.8 / 13.5 | 4.1 / 4.2 | 3.8 | 16.2 / 16.5 | 5.8 / 7.7 | 2.5-7.1 |
+| 512 tokens ending at 4,096 | 189 / 189 | 55.6 / 55.6 | 52.5-53.4 | 152 / 171 | 41 / 31 | 32-40 |
+| 512 tokens ending at 16,384 | 778 / 776 | 232 / 232 | 222-226 | 670 / 735 | 152 / 174 | 178-186 |
+| 4 tokens at 16,384 | 7.3 / 9.0 | 3.8 / 3.7 | 8.3-8.5 | 14.0 / 13.4 | 13.5 / 11.3 | 20-26 |
+| 1 token at 16,384 | 2.16 / 2.41 | 1.62 / 1.58 | 1.7-2.1 | 5.5 / 7.3 | 6.4 / 5.7 | 5.1-9.0 |
+
+(The Spark quiet, load 2-6; the 9970X shared with other jobs at a load of 67-77, so its rows
+scatter.) Whole runs, `parity_bench MODEL pp=... depth=... tg=32 reps=1|2 device=cpu
+kv_cache=q8|f16`, the three builds alternated, tok/s:
+
+| | before (q8) | after (q8) | half |
+|---|---|---|---|
+| DGX Spark pp4096 | 57-80, 89-94 | 115-149, 173 | 163-165, 95-105 |
+| DGX Spark pp16384 | 32.3 | 70.9, 78.7 | 66.8, 80.5 |
+| DGX Spark tg32 after 4,096 | 15.3-16.2 | 18.2, 17.8-18.1 | 18.5 |
+| DGX Spark tg32 after 16,384 | 7.9 | 10.2, 10.4 | 11.4, 11.1 |
+| 9970X pp4096 (median of 8 runs) | 195 | 357 | 393 |
+| 9970X pp16384 | 65.6, 49.3 | 176.6, 93.1 | 197.1, 144.5 |
+
+So q8 prompts went from about half the half caches' rate to level with them on the Spark and
+within about 10% on the 9970X, and q8 decoding after 16k from 0.7x to 0.92x of the half caches'
+on the Spark. The 9970X's decode runs (4-11 tok/s, scattered over 2x by the other jobs' load)
+measured nothing either way and are left out.
 
 **The choice: opt-in.** q8 rows make long-context decoding faster: 1.33x at 32k and 1.14x at 16k
 on the RTX 5080, 1.22x / 1.12x on the GB10; prompts are level to 2% slower, and every context halves its KV memory again (a 32k session of Qwen3-8B in 2.9 GB of
@@ -2248,7 +2288,10 @@ the card instead of 5.5: on a 16 GB card, room for about twice the context besid
 The price is a KL of 6e-4 to 1.1e-3 against half rows, 2-3x the half rows' own. That is the
 setting for memory-bound long contexts, not a default; `gpu_kv=q8` and `kv_cache=q8` take it.
 
-Left: q8 decode
+Left: CPU q8 decoding after 16k 8% under the half caches' on the Spark although its attention
+alone is ahead (1.6 against 1.8 ms a layer, hot caches; the rows of 36 layers cold in the run:
+the value phase's column blocks read a row's codes and scales in separate lines), the 9970X's
+decode not measured on a quiet machine; q8 decode
 attention at the memory's rate on the GB10 (187 of the half rows' 235 GB/s, cause not found);
 heads of 512 on the ring; the last 1-2% of a 16k prompt.
 
