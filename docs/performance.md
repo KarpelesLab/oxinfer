@@ -1842,12 +1842,10 @@ prompt of enough tokens runs every layer on the device:
   PCIe whatever the tokens, the host's layers what each token reads of them, so 16 tokens per
   weights' worth a token reads (a dense model 1, Qwen3-30B-A3B's 128 experts of which a token
   takes 8: 10.8), 64 at least: Gemma 4 31B and Qwen3-8B from 64 tokens, Qwen3-30B-A3B from 173.
-- **Counted in the split's room** (`HybridRoom::with_card`): the card plan's buffers (the
-  device's prompt plan's activations again), its two slots (measured on the card graph of
-  every layer but the last), and every layer's keys and values in the prompt plans' buffers (a
-  host layer's are the card plan's now). That is a few layers more on the host, which decode
-  steps pay: below. `OXINFER_GPU_CARD=0`: no card plan, the split of before.
-
+- **Counted in the split's room**, first as the card plan's own buffers, slots and every
+  layer's keys and values (a few layers more on the host, which decode steps paid: the first
+  table below); now as what it takes past the device layers' prompt plan's arena, which it
+  shares (below: the split of before on all three models).
 **Bits.** A split's prompt is now the device's kernels for every layer: the whole model's
 prompt plan's logits bit for bit where the steps are the same (`tests/cuda_hybrid_card.rs`),
 where the split's prompts of before ran the host layers on the CPU's kernels (within the
@@ -1931,7 +1929,7 @@ prompts of before, the host's greedy tokens after it, and every token of the pro
 plan; a split the room decides (the tiny Qwen3 at 16 layers on a test card that takes 8 with the
 card plan counted): no plan without room, the whole model's bits, through the page-locked
 buffers too. Unit tests: `hybrid_tests::a_card_plan_sends_its_weights_in_units_of_the_largest_op`,
-`a_card_plan_counts_its_buffers_slots_and_every_layers_keys`. `cuda_hybrid`,
+`a_card_plan_counts_its_buffers_slots_and_every_layers_keys` (since replaced, below). `cuda_hybrid`,
 `cuda_hybrid_boundary` (now with the card plan counted: no plan without room, a larger card never
 fewer device layers; it found that the room's probes left host layers' weights on the device
 before the first build, now freed before it), `gpu_qwen3_moe`, `gpu_gemma_ring`,
@@ -1940,11 +1938,74 @@ before the first build, now freed before it), `gpu_qwen3_moe`, `gpu_gemma_ring`,
 room logic on test cards of a few hundred MB, where the card plan's buffers and slots would
 take most of the card) run with `OXINFER_GPU_CARD=0` and pass.
 
-Not done: the card plan's buffers are a second prompt plan's activations (the device layers'
-prompt plan and the card plan never run at once within a pass, but two sessions' passes may);
-every layer's keys and values of a step in the prompt plans' buffers are counted (Gemma 4
-31B: 893 MB); a long conversation's host-layer KV copies go up again at every
-prompt that takes the card plan (its slot is the pass's own).
+**Decode as before the card plan.** The card plan cost decode steps three to seven host
+layers; three changes give the split of before back:
+
+- **One arena for both prompt plans** (`gpu::decode::card_pair`, `cuda_card::ArenaShare`). A
+  prompt's pass runs the card plan over every chunk, then the device layers' prompt plan, never
+  both at once, and decode steps touch neither. The card plan is measured first (a build that
+  allocates nothing, `gpu::decode::card_measure`), the device layers' prompt plan's arena made
+  as large as the larger of the two and lent to the card plan: its activations at the start,
+  its slots at the end. The two plans' steps take one lock; a step that finds the other plan's
+  last in the arena waits for the device and zeroes it first (about a millisecond a GB, twice
+  a long prompt). The room counts only what the card plan takes past that arena
+  (`HybridRoom::card_extra`: its host layers' keys and values and its slots past the device
+  layers' keys and values); Gemma 4 31B: nothing.
+- **Routed experts in pieces** (`gpu::decode::card_pieces`). A layer's experts were one unit,
+  the larger slot (Qwen3-30B-A3B 373 MB, Nemotron-H 685 MB). A card graph's GGUF or `--quant`
+  q8 / q4 experts now go in pieces of experts, a piece's gate and up matrices about the
+  graph's largest other op (16 MB at least, 16 pieces at most): the op becomes plan ops of its
+  own, each piece's gate / up grouped GEMM over the tiles of its experts (`dmoe_group` lists
+  each piece's tiles apart), then each piece's down GEMM, the activation once before the first
+  and the combination once after the last, every output the whole op's arithmetic. Slots:
+  Qwen3-30B-A3B 16 and 16 MB, Nemotron-H 28 and 28 MB. A step of fewer tokens than the grouped
+  GEMMs take (a prompt's last, under 16) runs on a second card plan with the experts whole
+  (`CudaPlan::tail`, buffers of 15 tokens, in the same arena; the room counts its slots too).
+- **The card plan's steps at the most tokens** (2048 with routed experts) whatever the free
+  memory: its arena is the device layers' prompt plan's, counted at those tokens, and that
+  plan's check of the free memory counts the arena it is to make. (Nemotron-H's prompt plan of
+  the split of before took 512-token steps, the free memory short of four times its
+  activations; its card plan would have sent the host blocks' weights four times a 2048-token
+  prompt.)
+
+Measured as above (shiro, `OXINFER_BENCH_CARD_MB=15500 parity_bench MODEL pp=512,2048,8192
+tg=64 reps=2 draft=none lookup=0 mtp=0 mmap=1`), the split without the card plan
+(`OXINFER_GPU_CARD=0`), the card plan now, and the card plan before these changes (the build
+of commit fa78b734), alternated, three rounds, the median of the rounds' medians, tok/s:
+
+| | split | pp512 | pp2048 | pp8192 | tg64 |
+|---|---|---|---|---|---|
+| Qwen3-30B-A3B Q4_K_M, no card plan | 11..48 | 2248 | 2803 | 2260 | 147.5 (142.6, 147.5, 147.6) |
+| Qwen3-30B-A3B, card plan now | 11..48 | **3751** | **9933** | **8866** | 146.1 (149.0, 146.1, 141.5) |
+| Qwen3-30B-A3B, card plan before | 14..48 | 3142 | 8663 | 8129 | 122.5 (120.9, 122.5, 128.3) |
+| Gemma 4 31B Q4_K_M, no card plan | 19..60 | 418 | 584 | 522 | 19.1 (19.7, 18.0, 19.1) |
+| Gemma 4 31B, card plan now | 19..60 | **2321** | **2270** | **1865** | 19.3 (19.4, 18.4, 19.3) |
+| Gemma 4 31B, card plan before | 22..60 | 2203 | 2147 | 1760 | 17.0 (17.4, 16.9, 17.0) |
+| Nemotron-3.5-Lightning Q4_0, no card plan | 11..52 | 1565 | 2462 | 2377 | 73.1 (72.1, 73.1, 73.5) |
+| Nemotron-3.5-Lightning, card plan now | 11..52 | **3408** | **8048** | **8227** | 72.8 (70.9, 72.8, 73.7) |
+| Nemotron-3.5-Lightning, card plan before | 18..52 | 2602 | 7250 | 7324 | 51.8 (49.5, 51.8, 51.8) |
+
+Decode steps as without the card plan (the same split; the rounds vary by 3-4%, the card
+shared with the machine's live server), prompts faster than with the card plan before (its
+host layers' weights now sent from the split of before's fewer host layers: Qwen3-30B-A3B
+4,023 MB a step, 120 ms at 2048 tokens where 5,075 MB took 158 ms). `OXINFER_GPU_PLAN_DEBUG=1`:
+Qwen3-30B-A3B nothing past the shared arena (859 MB, the device layers' prompt plan's; 69 MB
+to spare), Nemotron-H 40 MB past it (the arena 996 MB: the card plan's 940 MB at 2048 tokens
+and its slots; 4 MB to spare), Gemma 4 31B nothing (1,056 MB). `OXINFER_GPU_CARD_PIECES=0`: the experts
+whole.
+
+Checked: `tests/cuda_hybrid_card.rs`, now also with the experts in pieces (an expert a piece,
+`gpu::decode::set_card_piece_bytes`) for the GGUF Qwen3 MoE and a `--quant q8` Nemotron-H, the
+100-token prompt's last 4 tokens on the plan of the experts whole: the whole model's prompt
+plan's bits; the unit tests `a_card_plan_sends_routed_experts_in_pieces`,
+`a_card_plan_counts_what_it_takes_past_the_arena_it_shares`.
+
+Not done: the room counts the device layers' prompt plan's activations as the probe's (the last
+layer's and the head's at 2048 tokens), which Nemotron-H's prompt plans pass by about 40 MB
+(the Mamba-2 blocks' buffers: 957 MB for the device blocks', 900 counted), taken from the
+512 MB reserve; a long conversation's
+host-layer KV copies still go up again at every prompt that takes the card plan (its slot is
+the pass's own).
 
 ## KV rows down as the copies hold them (December 24)
 
