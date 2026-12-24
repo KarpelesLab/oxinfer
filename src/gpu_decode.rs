@@ -781,7 +781,103 @@ pub(crate) struct CardUnit {
         allow(dead_code)
     )]
     pub start: usize,
+    /// Of a routed experts op sent in pieces ([`card_pieces`]), the plan op of its pieces the
+    /// unit starts at (its gate / up pieces `0..n`, then its down pieces `n..2n`); else 0.
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub sub: usize,
     pub spans: Vec<(usize, usize)>,
+}
+
+/// Most pieces a card plan sends a layer's routed experts in ([`card_pieces`]), and the least
+/// bytes of a piece's gate and up matrices.
+const CARD_PIECES_MAX: usize = 16;
+const CARD_PIECE_LEAST: usize = 16 << 20;
+
+thread_local! {
+    /// Inside [`card_whole`]: card graphs' routed experts go whole.
+    static CARD_WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Builds `f`'s card plans with each layer's routed experts sent whole (one unit), not in
+/// pieces ([`card_pieces`]): the plan for a prompt's last step of fewer tokens than the
+/// grouped GEMMs take, whose kernels read every expert's matrices of a token at once.
+pub(crate) fn card_whole<R>(f: impl FnOnce() -> R) -> R {
+    let back = CARD_WHOLE.with(|c| c.replace(true));
+    let r = f();
+    CARD_WHOLE.with(|c| c.set(back));
+    r
+}
+
+/// [`set_card_piece_bytes`]'s bytes (0: unset).
+static CARD_PIECE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the bytes of a piece of a card plan's routed experts (their gate and up matrices) it
+/// aims at, whatever the graph's other ops (tests: `Some(1)`, an expert a piece, up to
+/// 16 pieces); None: the default (`card_pieces`).
+pub fn set_card_piece_bytes(bytes: Option<usize>) {
+    CARD_PIECE.store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether card graphs' routed experts go in pieces (not inside [`card_whole`];
+/// `OXINFER_GPU_CARD_PIECES=0`: never).
+fn card_pieces_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !CARD_WHOLE.with(|c| c.get()) && *ON.get_or_init(|| std::env::var("OXINFER_GPU_CARD_PIECES").map_or(true, |v| v != "0"))
+}
+
+/// The routed experts a card plan's grouped GEMMs take in pieces: GGUF matrices, or
+/// `--quant` q8 / q4 ones (not affine), without LoRA updates or neuron edits.
+fn card_pieceable(ex: &Experts) -> bool {
+    let gg = |ws: &[WeightRef]| ws.iter().all(|w| matches!(w, WeightRef::Gguf(_)));
+    let own = |ws: &[WeightRef]| {
+        ws.iter().all(|w| matches!(w, WeightRef::Q8(_))) || ws.iter().all(|w| matches!(w, WeightRef::Q4(m) if m.offsets.is_none()))
+    };
+    let all = |f: &dyn Fn(&[WeightRef]) -> bool| f(&ex.gate) && f(&ex.down) && ex.up.as_deref().is_none_or(f);
+    ex.lora.is_none() && ex.edits.is_none() && !ex.gate.is_empty() && ex.down.len() == ex.gate.len() && (all(&gg) || all(&own))
+}
+
+/// The routed experts ops of a [`Graph::card`] graph sent in pieces of experts: per such op,
+/// its index, the experts of a piece and the pieces. A piece's gate and up matrices take
+/// about as much as the graph's largest other op ([`CARD_PIECE_LEAST`] at least, at most
+/// [`CARD_PIECES_MAX`] pieces), so that a layer's experts do not set a slot's size alone
+/// (Nemotron-3.5-Lightning's 685 MB a layer, Qwen3-30B-A3B's 373 MB). Its kernels run piece
+/// by piece (each piece's gate / up GEMM over the tiles of its experts, then each piece's
+/// down GEMM, one combination): each output the whole op's arithmetic.
+pub(crate) fn card_pieces(g: &Graph) -> Vec<(usize, usize, usize)> {
+    if !g.card || !card_pieces_on() {
+        return Vec::new();
+    }
+    let bytes = |ws: &mut dyn Iterator<Item = &WeightRef>| ws.flat_map(weight_spans).map(|(_, n)| card_span_bytes(n)).sum::<usize>();
+    let target = match CARD_PIECE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => g
+            .ops
+            .iter()
+            .filter(|op| !matches!(op, Op::Experts(ex) if card_pieceable(ex)))
+            .map(|op| bytes(&mut card_op_weights(op).into_iter()))
+            .max()
+            .unwrap_or(0)
+            .max(CARD_PIECE_LEAST),
+        n => n,
+    };
+    g.ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            let Op::Experts(ex) = op else { return None };
+            if !card_pieceable(ex) {
+                return None;
+            }
+            let n = ex.gate.len();
+            let gu = bytes(&mut ex.gate.iter().chain(ex.up.iter().flatten()));
+            let np = gu.div_ceil(target).clamp(1, n.min(CARD_PIECES_MAX));
+            let per = n.div_ceil(np);
+            let np = n.div_ceil(per);
+            (np > 1).then_some((i, per, np))
+        })
+        .collect()
 }
 
 /// Bytes a span takes in a card plan's slot (256-byte aligned).
@@ -798,28 +894,42 @@ fn card_span_bytes(n: usize) -> usize {
 /// first matrices), or with the ops of more than half the largest alone (a layer of routed
 /// experts alone in one slot, its attention's matrices in the other, where layers' experts of
 /// several sizes would put the next layer's attention with the smaller ones and the experts
-/// in both slots).
+/// in both slots). A routed experts op sent in pieces ([`card_pieces`]) counts as its pieces'
+/// gate / up matrices, then their down ones, each an op of its own.
 pub(crate) fn card_units(g: &Graph) -> Vec<CardUnit> {
     let mut seen = std::collections::HashSet::new();
-    let ops: Vec<(usize, Vec<(usize, usize)>)> = g
-        .ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| {
-            let sp: Vec<(usize, usize)> = card_op_weights(op)
-                .into_iter()
-                .flat_map(weight_spans)
-                .filter(|&(a, n)| n > 0 && seen.insert(a))
-                .collect();
-            (!sp.is_empty()).then_some((i, sp))
-        })
-        .collect();
+    let pieces = card_pieces(g);
+    // Per op its weights (a routed experts op in pieces: per piece its gate and up matrices,
+    // then per piece its down ones), each span once.
+    let mut ops: Vec<CardUnit> = Vec::new();
+    for (i, op) in g.ops.iter().enumerate() {
+        let mut part = |sub: usize, ws: &mut dyn Iterator<Item = &WeightRef>| {
+            let sp: Vec<(usize, usize)> = ws.flat_map(weight_spans).filter(|&(a, n)| n > 0 && seen.insert(a)).collect();
+            if !sp.is_empty() {
+                ops.push(CardUnit { start: i, sub, spans: sp });
+            }
+        };
+        match (op, pieces.iter().find(|p| p.0 == i)) {
+            (Op::Experts(ex), Some(&(_, per, np))) => {
+                let n = ex.gate.len();
+                let range = |p: usize| p * per..((p + 1) * per).min(n);
+                for p in 0..np {
+                    let r = range(p);
+                    part(p, &mut ex.gate[r.clone()].iter().chain(ex.up.iter().flat_map(|u| &u[r.clone()])));
+                }
+                for p in 0..np {
+                    part(np + p, &mut ex.down[range(p)].iter());
+                }
+            }
+            _ => part(0, &mut card_op_weights(op).into_iter()),
+        }
+    }
     let bytes = |sp: &[(usize, usize)]| sp.iter().map(|&(_, n)| card_span_bytes(n)).sum::<usize>();
-    let cap = ops.iter().map(|(_, sp)| bytes(sp)).max().unwrap_or(0);
+    let cap = ops.iter().map(|o| bytes(&o.spans)).max().unwrap_or(0);
     let group = |alone: bool| {
         let mut units: Vec<CardUnit> = Vec::new();
         let (mut used, mut sealed) = (0usize, false);
-        for (i, sp) in &ops {
+        for CardUnit { start: i, sub, spans: sp } in &ops {
             let b = bytes(sp);
             let big = alone && 2 * b > cap;
             match units.last_mut() {
@@ -830,6 +940,7 @@ pub(crate) fn card_units(g: &Graph) -> Vec<CardUnit> {
                 _ => {
                     units.push(CardUnit {
                         start: *i,
+                        sub: *sub,
                         spans: sp.clone(),
                     });
                     used = b;
@@ -857,9 +968,23 @@ pub(crate) fn card_slots(units: &[CardUnit]) -> [usize; 2] {
 /// The bytes of the two slots of a card plan of graph `g` (a model's host layers but its
 /// last, built under [`card_scope`]: what a split's card plan takes at most), for a split's
 /// room ([`HybridRoom::with_card`]); 0 without one.
-pub(crate) fn card_slot_bytes(g: Option<&Graph>) -> u64 {
-    g.filter(|g| g.card)
-        .map_or(0, |g| card_slots(&card_units(g)).iter().sum::<usize>() as u64)
+pub(crate) fn card_slot_bytes(g: Option<&Graph>) -> CardSlots {
+    let Some(g) = g.filter(|g| g.card) else {
+        return CardSlots::default();
+    };
+    let sum = |u: &[CardUnit]| card_slots(u).iter().sum::<usize>() as u64;
+    CardSlots {
+        pieces: sum(&card_units(g)),
+        whole: card_whole(|| sum(&card_units(g))),
+    }
+}
+
+/// The bytes of a card plan's two slots ([`card_slot_bytes`]): its routed experts in pieces
+/// ([`card_pieces`]), and whole (the plan of its short steps, in the same arena).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CardSlots {
+    pub pieces: u64,
+    pub whole: u64,
 }
 
 /// Whether a model split between host and device keeps a prompt plan of its host layers whose
@@ -967,8 +1092,8 @@ pub(crate) fn card_measuring() -> bool {
 )]
 pub(crate) fn card_measured(bytes: usize) {
     CARD_MEASURE.with(|c| {
-        if c.get().is_some() {
-            c.set(Some(bytes));
+        if let Some(n) = c.get() {
+            c.set(Some(n.max(bytes)));
         }
     });
 }
@@ -2574,18 +2699,21 @@ impl HybridRoom {
     /// split's plans: it shares the arena of the device layers' prompt plan ([`card_pair`]), its
     /// activations being that plan's again, so only what its host layers' keys and values of a
     /// step and its slots take past the device layers' keys and values there.
-    pub fn card_extra(&self, from: usize, slots: u64) -> u64 {
+    pub fn card_extra(&self, from: usize, slots: CardSlots) -> u64 {
         let from = from.min(self.kv_out.len());
         let host: u64 = self.kv_out[..from].iter().sum();
         let dev: u64 = self.kv_out[from..].iter().sum();
-        (host + slots).saturating_sub(dev)
+        // (The plan of short steps, its experts whole: its slots, and buffers of a few tokens.)
+        (host + slots.pieces)
+            .max(slots.whole.saturating_sub(self.prompt_own))
+            .saturating_sub(dev)
     }
 
     /// The room with a prompt plan of the host layers `..from` whose weights go to the card
     /// ([`Self::card_extra`]) counted in the margin. Unchanged where the backend does not say
     /// what a prompt plan takes.
-    pub fn with_card(self, from: usize, slots: u64) -> Self {
-        if self.prompt_own == 0 || slots == 0 {
+    pub fn with_card(self, from: usize, slots: CardSlots) -> Self {
+        if self.prompt_own == 0 || slots.pieces == 0 {
             return self;
         }
         let extra = self.card_extra(from, slots);
@@ -2744,9 +2872,9 @@ pub(crate) fn hybrid_with_card(
     layer: &[u64],
     head: u64,
     resident: &(Vec<u64>, u64),
-    slots: u64,
+    slots: CardSlots,
 ) -> (usize, HybridRoom) {
-    if !card_on() || room.prompt_own == 0 || slots == 0 {
+    if !card_on() || room.prompt_own == 0 || slots.pieces == 0 {
         return (from, room);
     }
     let n = layer.len();
@@ -2760,15 +2888,18 @@ pub(crate) fn hybrid_with_card(
         at += 1;
         with = room.clone().with_card(at, slots);
     }
+    let spare = budget.saturating_sub(counted.get(at..).map_or(0, |c| c.iter().sum::<u64>()) + head + with.margin);
     // (A card plan that would leave the device fewer than the fewest layers of a split: none,
     // the split of before.)
     let keep = hybrid_last(n, None).is_some_and(|last| at <= last);
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
-            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB): layers {at}.. on the device{}]",
+            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB, {} with its experts whole): layers {at}.. on the device, {} MB to spare{}]",
             with.margin >> 20,
             (with.margin - room.margin) >> 20,
-            slots >> 20,
+            slots.pieces >> 20,
+            slots.whole >> 20,
+            spare >> 20,
             if keep { "" } else { ", too few: no card plan" }
         );
     }
@@ -3417,7 +3548,8 @@ mod hybrid_tests {
         assert_eq!(bytes, vec![2000, 16000, 2000, 16000]);
         // (The even units' slot holds the attention's, the odd ones' the experts'.)
         assert_eq!(card_slots(&units), [4 * 512, 16128]);
-        assert_eq!(card_slot_bytes(Some(&g)), (4 * 512 + 16128) as u64);
+        let s = card_slot_bytes(Some(&g));
+        assert_eq!((s.pieces, s.whole), ((4 * 512 + 16128) as u64, (4 * 512 + 16128) as u64));
         // (Dense weights: a token reads all of them, the least prompt.)
         assert_eq!(card_min_tokens(&g), CARD_MIN_LEAST);
         // Layers of experts of two sizes: the next layer's attention joining the smaller
@@ -3434,6 +3566,61 @@ mod hybrid_tests {
         let units = card_units(&g);
         assert_eq!(units.iter().map(|u| u.start).collect::<Vec<_>>(), vec![0, 4, 5, 9, 10, 14]);
         assert_eq!(card_slots(&units), [4 * 512, 16128]);
+    }
+
+    #[test]
+    fn a_card_plan_sends_routed_experts_in_pieces() {
+        // Eight experts of 64 x 64 int8 matrices (4,608 bytes with their scales), squared-ReLU
+        // (the up matrices in `gate`), after a small dense matrix.
+        let mats: Vec<crate::quant::QMatrix> = (0..16).map(|_| crate::quant::quantize_f32(&[0.5f32; 64 * 64], 64, 64)).collect();
+        let mats: &'static [crate::quant::QMatrix] = mats.leak();
+        let small: &'static [u16] = vec![0u16; 1000].leak();
+        let mut g = card_scope(Graph::new);
+        let x = g.buf(64);
+        g.ops.push(Op::Linear {
+            w: WeightRef::Bf16(small),
+            dev: card_weight(),
+            w2: None,
+            n_out: 1,
+            n_in: 8,
+            x,
+            y: x,
+            mode: LinMode::Store,
+        });
+        g.ops.push(Op::Experts(Experts {
+            gate: mats[..8].iter().map(WeightRef::Q8).collect(),
+            up: None,
+            down: mats[8..].iter().map(WeightRef::Q8).collect(),
+            h: 64,
+            inter: 64,
+            k: 2,
+            x,
+            sel: x,
+            act: x,
+            y: x,
+            gelu: false,
+            relu2: true,
+            add: false,
+            edits: None,
+            lora: None,
+        }));
+        // (By default a piece takes 16 MB at least: these experts go whole.)
+        assert!(card_pieces(&g).is_empty());
+        let whole = card_slot_bytes(Some(&g));
+        assert_eq!((whole.pieces, whole.whole), (2048 + 16 * 4608, 2048 + 16 * 4608));
+        set_card_piece_bytes(Some(2 * 4608));
+        // Two experts a piece: four pieces, each piece's gate (up) and down matrices a unit.
+        assert_eq!(card_pieces(&g), vec![(1, 2, 4)]);
+        let units = card_units(&g);
+        let at: Vec<(usize, usize)> = units.iter().map(|u| (u.start, u.sub)).collect();
+        assert_eq!(at, [(0, 0), (1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7)]);
+        assert!(units[1..].iter().all(|u| u.spans.iter().map(|s| s.1).sum::<usize>() == 2 * 4608));
+        assert_eq!(card_slots(&units), [2 * 4608, 2 * 4608]);
+        let s = card_slot_bytes(Some(&g));
+        assert_eq!((s.pieces, s.whole), (4 * 4608, 2048 + 16 * 4608));
+        // (Inside `card_whole`: whole.)
+        assert!(card_whole(|| card_pieces(&g)).is_empty());
+        set_card_piece_bytes(None);
     }
 
     #[test]
@@ -3454,34 +3641,40 @@ mod hybrid_tests {
         assert_eq!(room.prompt_own, 300 * MB as u64);
         let (k1, k3) = (room.kv_out[1], room.kv_out[3]);
         let slot = 128 * MB as u64;
+        let slots = |pieces: u64, whole: u64| CardSlots { pieces, whole };
+        let both = slots(slot, slot);
         // Its slots and the host layers' keys and values past the device layers' in the arena of
         // the device layers' prompt plan (its activations that plan's own: none).
-        assert_eq!(room.card_extra(1, slot), slot - k1 - k3);
-        assert_eq!(room.card_extra(2, slot), slot + k1 - k3);
-        assert_eq!(room.card_extra(4, slot), slot + k1 + k3);
-        assert_eq!(room.card_extra(1, 1024), 0);
-        let c = room.clone().with_card(2, slot);
+        assert_eq!(room.card_extra(1, both), slot - k1 - k3);
+        assert_eq!(room.card_extra(2, both), slot + k1 - k3);
+        assert_eq!(room.card_extra(4, both), slot + k1 + k3);
+        assert_eq!(room.card_extra(1, slots(1024, 1024)), 0);
+        // (The plan of short steps, its experts whole in larger slots, beside buffers of a few
+        // tokens.)
+        let whole = 300 * MB as u64 + 50 * MB as u64;
+        assert_eq!(room.card_extra(1, slots(MB as u64, whole)), 50 * MB as u64 - k1 - k3);
+        let c = room.clone().with_card(2, both);
         assert!(c.card && !room.card);
         assert_eq!(c.margin, room.margin + slot + k1 - k3);
         assert_eq!(c.kv_out, room.kv_out);
         // (Not where the backend does not say what a prompt plan takes.)
         let fixed = HybridRoom::measure(None, None, &rows);
-        assert!(!fixed.clone().with_card(2, slot).card);
+        assert!(!fixed.clone().with_card(2, both).card);
         // The split with it: what the card plan takes past the arena goes from the device's
         // layers, more of it as layers go to the host.
         let gb = 1u64 << 30;
         let layer = [gb; 4];
         let none_held = (vec![0; 4], 0);
         let kv = k1 + k3;
-        let free = 3 * gb + kv + room.margin + room.card_extra(1, slot) + 64 * MB as u64;
-        let (from, r) = hybrid_with_card((1, room.clone()), free, &layer, 0, &none_held, slot);
+        let free = 3 * gb + kv + room.margin + room.card_extra(1, both) + 64 * MB as u64;
+        let (from, r) = hybrid_with_card((1, room.clone()), free, &layer, 0, &none_held, both);
         assert_eq!((from, r.card), (1, true));
-        assert_eq!(r.margin, room.margin + room.card_extra(1, slot));
-        let (from, r) = hybrid_with_card((0, room.clone()), free - gb, &layer, 0, &none_held, slot);
+        assert_eq!(r.margin, room.margin + room.card_extra(1, both));
+        let (from, r) = hybrid_with_card((0, room.clone()), free - gb, &layer, 0, &none_held, both);
         assert_eq!((from, r.card), (2, true));
         // Fewer than the fewest layers of a split with it: the split of before.
-        let tight = gb + k3 + room.margin + room.card_extra(3, slot) - 1;
-        let (from, r) = hybrid_with_card((3, room.clone()), tight, &layer, 0, &none_held, slot);
+        let tight = gb + k3 + room.margin + room.card_extra(3, both) - 1;
+        let (from, r) = hybrid_with_card((3, room.clone()), tight, &layer, 0, &none_held, both);
         assert_eq!((from, r.card), (3, false));
     }
 

@@ -941,6 +941,12 @@ pub(super) struct CudaPlan<'b> {
     /// The arena a split's device layers' prompt plan and its host layers' card plan share
     /// ([`card::ArenaShare`]: its lock is their steps'), or None.
     share: Option<Arc<card::ArenaShare>>,
+    /// A card plan's routed experts ops in pieces: per plan op, its piece ([`Piece`]).
+    pieces: std::collections::HashMap<usize, Piece>,
+    /// A card plan whose routed experts go in pieces: the card plan of its steps of fewer
+    /// tokens than the grouped GEMMs take ([`gx_min`]), its experts whole (whose kernels read
+    /// every expert of a token at once), in the same arena.
+    tail: Option<Box<CudaPlan<'b>>>,
 }
 
 /// A plan's step lock ([`CudaPlan::step_lock`]), held for the step.
@@ -1508,6 +1514,9 @@ unsafe impl Sync for CudaPlan<'_> {}
 /// ([`CudaPlan::launch_moe`]): the entries by expert, the tiles, the gate / up outputs, the
 /// activations as f16 rows, the down outputs.
 struct MoeBufs {
+    /// The words of a piece's tiles at `tiles` ([`Piece`]: each piece's list after the one
+    /// before).
+    stride: u32,
     group: F,
     glu: F,
     /// `dmoe_glu_f`: the activations as f32 rows only (the int8 path rounds them).
@@ -1522,6 +1531,115 @@ struct MoeBufs {
 
 /// Entries of one expert per tile of `gemmhx_K` (its 64-row tile).
 const MOE_BM: u32 = 64;
+
+/// One of the plan ops a card plan's routed experts op became, sent in pieces of `per` experts
+/// ([`crate::gpu::decode::card_pieces`]): the gate / up GEMM over the tiles of piece `p`'s
+/// experts (the grouping and x's rows at the first), or its down GEMM (`down`: the activation
+/// at the first, the combination at the last), each launch the whole op's arithmetic.
+/// `base`: the first of them, whose scale ([`CudaPlan::rescale`]) the op takes.
+#[derive(Clone, Copy)]
+struct Piece {
+    down: bool,
+    p: u32,
+    np: u32,
+    per: u32,
+    base: usize,
+}
+
+/// The `COp::GExperts` among `ops[n0..]` (a card plan's routed experts op, [`Piece`]) as `2
+/// np` plan ops: its gate / up pieces, then its down pieces, of `per` experts each (`pieces`
+/// takes theirs). Its first plan op, or None for ops that lowered otherwise (not the grouped
+/// GEMMs, or a LoRA update).
+fn expand_pieces(
+    ops: &mut Vec<COp>,
+    n0: usize,
+    per: usize,
+    np: usize,
+    pieces: &mut std::collections::HashMap<usize, Piece>,
+) -> Option<usize> {
+    let mut js = (n0..ops.len()).filter(|&j| matches!(ops[j], COp::GExperts { .. }));
+    let (j, None) = (js.next()?, js.next()) else { return None };
+    if !matches!(ops[j], COp::GExperts { gx, lora: None, .. } if !gx.0.is_null()) {
+        return None;
+    }
+    let copies: Vec<COp> = (1..2 * np).map(|_| gx_copy(&ops[j])).collect::<Option<_>>()?;
+    ops.splice(j + 1..j + 1, copies);
+    for q in 0..2 * np {
+        let piece = Piece {
+            down: q >= np,
+            p: (q % np) as u32,
+            np: np as u32,
+            per: per as u32,
+            base: j,
+        };
+        pieces.insert(j + q, piece);
+    }
+    Some(j)
+}
+
+/// A copy of a `COp::GExperts` without LoRA updates (a piece of it, [`Piece`]); None for
+/// another op.
+fn gx_copy(op: &COp) -> Option<COp> {
+    let COp::GExperts {
+        pair,
+        sum,
+        tab_g,
+        tab_u,
+        tab_d,
+        x,
+        act,
+        y,
+        sel,
+        h,
+        inter,
+        k,
+        r2off,
+        gelu,
+        add,
+        gpair,
+        qpair,
+        qsum,
+        dq8,
+        lora: None,
+        gx,
+        gq,
+        gi,
+        dq8t,
+        dq8p,
+        n_exp,
+    } = *op
+    else {
+        return None;
+    };
+    Some(COp::GExperts {
+        pair,
+        sum,
+        tab_g,
+        tab_u,
+        tab_d,
+        x,
+        act,
+        y,
+        sel,
+        h,
+        inter,
+        k,
+        r2off,
+        gelu,
+        add,
+        gpair,
+        qpair,
+        qsum,
+        dq8,
+        lora: None,
+        gx,
+        gq,
+        gi,
+        dq8t,
+        dq8p,
+        n_exp,
+    })
+}
 
 /// The kernels a batched step ([`DecodePlan::step_rows`]) launches once for all its rows, each
 /// row's arithmetic the one-token kernel's, and the table of the rows' cache addresses (per
@@ -3104,13 +3222,18 @@ impl CudaBackend {
             .unwrap_or_else(|| {
                 let floats: usize = g.bufs.iter().sum();
                 let moe = g.ops.iter().any(|op| matches!(op, Op::Experts(_)));
-                if moe && self.bind() && {
-                    let (mut free, mut all) = (0usize, 0usize);
-                    unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
-                    // (A card plan's arena lent by the device layers' prompt plan: room it has.)
-                    let lent = if g.card { card_lender().map_or(0, |s| s.bytes) } else { 0 };
-                    4 * floats * 4 * PF_TOKENS_MOE <= super::usable_free(free, all) + lent
-                } {
+                // A split's card plan: the most tokens always (each step sends every host layer's
+                // weights; its arena is the device layers' prompt plan's, which the split's room
+                // counted at these tokens), and that plan, whose arena is as large as the card
+                // plan's, with it counted as room it has.
+                if moe
+                    && self.bind()
+                    && (g.card || {
+                        let (mut free, mut all) = (0usize, 0usize);
+                        unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
+                        4 * floats * 4 * PF_TOKENS_MOE <= super::usable_free(free, all) + crate::gpu::decode::arena_least()
+                    })
+                {
                     PF_TOKENS_MOE
                 } else if super::integrated() && floats <= PF_WIDE_FLOATS {
                     PF_TOKENS_WIDE
@@ -3118,7 +3241,30 @@ impl CudaBackend {
                     PF_TOKENS
                 }
             });
-        self.build_plan_mode(g, tokens.min(n).clamp(2, PF_MAX_TOKENS), true)
+        let tokens = tokens.min(n).clamp(2, PF_MAX_TOKENS);
+        // A card plan whose routed experts go in pieces ([`Piece`], their kernels the grouped
+        // GEMMs): with the plan of its experts whole for steps of fewer tokens
+        // ([`CudaPlan::tail`]). One whose ops did not take the pieces: its experts whole.
+        if g.card && gx_min() <= tokens && !crate::gpu::decode::card_pieces(g).is_empty() {
+            let measuring = crate::gpu::decode::card_measuring();
+            if let Some(mut main) = self.build_plan_mode(g, tokens, true) {
+                let tail = crate::gpu::decode::card_whole(|| self.build_plan_mode(g, (gx_min() - 1).clamp(2, tokens), true));
+                if tail.is_none() {
+                    debug("card weights: no plan of the experts whole for short steps (those on the host)");
+                }
+                main.tail = tail.map(Box::new);
+                return Some(main);
+            }
+            if measuring {
+                // (Measured: the plan of short steps too.)
+                crate::gpu::decode::card_whole(|| self.build_plan_mode(g, (gx_min() - 1).clamp(2, tokens), true));
+                return None;
+            }
+        }
+        if g.card {
+            return crate::gpu::decode::card_whole(|| self.build_plan_mode(g, tokens, true));
+        }
+        self.build_plan_mode(g, tokens, true)
     }
 
     /// Compiles `g` as a fast multi-token plan (`Backend::decode_plan_multi_fast`: speculative
@@ -3445,9 +3591,26 @@ impl CudaBackend {
         let mut unit_at: Vec<(usize, usize)> = Vec::new();
         // The plan's ops over routed experts read in place (`parts_of`).
         let mut part_ops: Vec<usize> = Vec::new();
+        // A card plan's routed experts ops in pieces ([`Piece`]): per plan op its piece; the
+        // graph op lowered last when its experts go in pieces (op, its first plan op, experts a
+        // piece, pieces), expanded once lowered.
+        let mut pieces: std::collections::HashMap<usize, Piece> = Default::default();
+        let mut pieced: Option<(usize, usize, usize, usize)> = None;
+        let mut moe_np = 1usize;
         let built: Option<()> = (|| {
+            let mut expand = |ops: &mut Vec<COp>, pieced: &mut Option<(usize, usize, usize, usize)>| -> Option<()> {
+                let Some((i, n0, per, np)) = pieced.take() else { return Some(()) };
+                let j = expand_pieces(ops, n0, per, np, &mut pieces)?;
+                card.borrow_mut().as_mut()?.mark_pieces(i, j);
+                moe_np = moe_np.max(np);
+                Some(())
+            };
             for (i, op) in g.ops.iter().enumerate() {
+                expand(&mut ops, &mut pieced)?;
                 failed = format!("{i} ({})", op_name(op));
+                if let Some((per, np)) = card.borrow().as_ref().and_then(|c| c.pieces(i)) {
+                    pieced = Some((i, ops.len(), per, np));
+                }
                 if i == g.head_from {
                     head_from = ops.len();
                 }
@@ -4902,6 +5065,7 @@ impl CudaBackend {
                     Op::Norm { .. } | Op::GdnConv { .. } => return None,
                 }
             }
+            expand(&mut ops, &mut pieced)?;
             Some(())
         })();
         if built.is_none() {
@@ -5058,7 +5222,7 @@ impl CudaBackend {
         let moe_off = (ment > 0 && gx_min() <= tokens).then(|| {
             (
                 region(ment * 4),
-                region(moe_tiles * 4),
+                region(moe_tiles * 4 * moe_np),
                 region(ment * 2 * mi * 4),
                 // (f16 rows, or the int8 rows of every plane and their blocks' scales after them.)
                 region(ment * mi * if planes > 1 { planes * 5 / 4 + 1 } else { 2 }),
@@ -5086,6 +5250,15 @@ impl CudaBackend {
             ));
         }
         let id = PLAN_ID.fetch_add(1, Ordering::Relaxed);
+        // (A card plan: each unit of its weights starts at a plan op, its pieces' among them.)
+        if let Some(c) = card.borrow_mut().as_mut() {
+            c.mark(usize::MAX, ops.len());
+            if !c.built() {
+                debug("card weights: routed experts in pieces the plan did not take in pieces");
+                free(&owned);
+                return None;
+            }
+        }
         // A card plan measured ([`crate::gpu::decode::card_measure`]): its arena and slots.
         if let Some(c) = card.borrow().as_ref()
             && crate::gpu::decode::card_measuring()
@@ -5413,6 +5586,7 @@ impl CudaBackend {
             fast_mt,
             moe: match moe_off {
                 Some((list, tiles, raw, acth, d)) => Some(MoeBufs {
+                    stride: moe_tiles as u32,
                     group: self.func("dmoe_group")?,
                     glu: self.func("dmoe_glu")?,
                     glu_f: self.func("dmoe_glu_f")?,
@@ -5491,12 +5665,10 @@ impl CudaBackend {
             },
             unit_events,
             units,
-            card: card.into_inner().map(|mut c| {
-                c.mark(usize::MAX, ops_len);
-                c.built();
-                c
-            }),
+            card: card.into_inner(),
             share,
+            pieces,
+            tail: None,
         })
     }
 }
@@ -6455,7 +6627,7 @@ impl CudaPlan<'_> {
     /// (`gemmhx_K`, the raw pair outputs), the activation as f16 rows (`dmoe_glu`), the down
     /// GEMM, then each token's weighted sum of its slots (`dmoe_comb`). None when the plan has
     /// no room for it.
-    fn launch_moe(&self, op: &COp, t: usize) -> Option<bool> {
+    fn launch_moe(&self, op: &COp, t: usize, pc: Option<Piece>) -> Option<bool> {
         // (Its outputs may overwrite the x of the int8 rows kept: `before_op` leaves them to it.)
         self.q8_last.set(Default::default());
         let COp::GExperts {
@@ -6515,6 +6687,16 @@ impl CudaPlan<'_> {
         let (sa, ss, xa, xs, ya, ys) = (sel.a, st(sel), x.a, st(x), y.a, st(y));
         let (list, tiles, raw, acth, d) = (m.list, m.tiles, m.raw, m.acth, m.d);
         let (bm, one) = (MOE_BM, 1u32);
+        // A piece of the op (a card plan's, [`Piece`]): the tiles of its experts, and its part of
+        // the launches (the grouping and x's rows at the first gate / up piece, the activation
+        // at the first down piece, the combination at the last).
+        let (per, stride) = pc.map_or((n_exp, 0), |c| (c.per, m.stride));
+        let tiles_all = tiles;
+        let tiles = tiles + pc.map_or(0, |c| 4 * c.p as u64 * m.stride as u64);
+        let (first_gu, do_gu) = (pc.is_none_or(|c| !c.down && c.p == 0), pc.is_none_or(|c| !c.down));
+        let (first_dn, do_dn) = (pc.is_none_or(|c| c.down && c.p == 0), pc.is_none_or(|c| c.down));
+        let last_dn = pc.is_none_or(|c| c.down && c.p + 1 == c.np);
+        let opi = pc.map_or(self.cur_op.get(), |c| c.base);
         // The most tiles: an expert's entries end a partial tile at most once.
         let maxt = (tt * k).div_ceil(MOE_BM) + n_exp;
         self.xh_last.set(Default::default());
@@ -6543,7 +6725,7 @@ impl CudaPlan<'_> {
         };
         // The activations' f16 rows take the op's input scale ([`CudaPlan::rescale`]), which the
         // combination undoes; the tokens' rows (normed) stay unscaled.
-        let (sc, top) = (self.rscale_of(self.cur_op.get()), self.top_of(pf, self.cur_op.get()));
+        let (sc, top) = (self.rscale_of(opi), self.top_of(pf, opi));
         let (one_f, inv, no_top) = (1f32, 1.0 / sc, 0u64);
         if xi {
             // The exact GEMMs (`gemmix_K`) over the f32 rows: x's, then the activations'.
@@ -6564,18 +6746,25 @@ impl CudaPlan<'_> {
             };
             let pd = gp(actf, inter, d, inter, h, h);
             return Some(
-                be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
-                    && if gelu == 3 {
-                        // (Squared ReLU: the gate rows alone.)
-                        gu(tab_g, raw, inter)
-                    } else if tab_u == tab_g {
-                        gu(tab_g, raw, 2 * inter)
-                    } else {
-                        gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
-                    }
-                    && be.launch(m.glu_f, (inter.div_ceil(256), tt * k), 256, &mut args![raw, actf, inter, gelu])
-                    && be.launch(gid, (h.div_ceil(64), maxt), 128, &mut args![tab_d, pd, list, tiles, one])
-                    && be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f])
+                (!first_gu
+                    || be.launch(
+                        m.group,
+                        (1, 1),
+                        1024,
+                        &mut args![sa, ss, tt, k, n_exp, bm, list, tiles_all, per, stride],
+                    ))
+                    && (!do_gu
+                        || if gelu == 3 {
+                            // (Squared ReLU: the gate rows alone.)
+                            gu(tab_g, raw, inter)
+                        } else if tab_u == tab_g {
+                            gu(tab_g, raw, 2 * inter)
+                        } else {
+                            gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
+                        })
+                    && (!first_dn || be.launch(m.glu_f, (inter.div_ceil(256), tt * k), 256, &mut args![raw, actf, inter, gelu]))
+                    && (!do_dn || be.launch(gid, (h.div_ceil(64), maxt), 128, &mut args![tab_d, pd, list, tiles, one]))
+                    && (!last_dn || be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f]))
                     && dn.is_none_or(|(l, (a, bt, sc, r))| {
                         let (ua, us, sp, as_) = (l.u.a, st(l.u), l.str.a, k * inter);
                         let (a, bt, sc) = (a.a, bt.a, sc.a);
@@ -6633,23 +6822,31 @@ impl CudaPlan<'_> {
                 }
             };
             return Some(
-                be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
-                    && round(xa, h, xs, tt, xq, xd, xqs, xds)
-                    && if gelu == 3 {
-                        // (Squared ReLU: the gate rows alone.)
-                        gu(tab_g, raw, inter)
-                    } else if tab_u == tab_g {
-                        gu(tab_g, raw, 2 * inter)
-                    } else {
-                        gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
-                    }
-                    && be.launch(m.glu_f, (inter.div_ceil(256), nent), 256, &mut args![raw, actf, inter, gelu])
-                    && round(actf, inter, inter, nent, aq, ad, aqs, ads)
-                    && (0..np).all(|pl| {
-                        let pd = q(aq + pl as u64 * aqs, ad + 8 * pl as u64 * ads, d, inter, h, h, pl);
-                        be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shm, &mut args![tab_d, pd, list, tiles, one])
-                    })
-                    && be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f])
+                (!first_gu
+                    || (be.launch(
+                        m.group,
+                        (1, 1),
+                        1024,
+                        &mut args![sa, ss, tt, k, n_exp, bm, list, tiles_all, per, stride],
+                    ) && round(xa, h, xs, tt, xq, xd, xqs, xds)))
+                    && (!do_gu
+                        || if gelu == 3 {
+                            // (Squared ReLU: the gate rows alone.)
+                            gu(tab_g, raw, inter)
+                        } else if tab_u == tab_g {
+                            gu(tab_g, raw, 2 * inter)
+                        } else {
+                            gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
+                        })
+                    && (!first_dn
+                        || (be.launch(m.glu_f, (inter.div_ceil(256), nent), 256, &mut args![raw, actf, inter, gelu])
+                            && round(actf, inter, inter, nent, aq, ad, aqs, ads)))
+                    && (!do_dn
+                        || (0..np).all(|pl| {
+                            let pd = q(aq + pl as u64 * aqs, ad + 8 * pl as u64 * ads, d, inter, h, h, pl);
+                            be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shm, &mut args![tab_d, pd, list, tiles, one])
+                        }))
+                    && (!last_dn || be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f]))
                     && dn.is_none_or(|(l, (a, bt, sc, r))| {
                         let (ua, us, sp, as_) = (l.u.a, st(l.u), l.str.a, k * inter);
                         let (a, bt, sc) = (a.a, bt.a, sc.a);
@@ -6664,30 +6861,37 @@ impl CudaPlan<'_> {
             );
         }
         Some(
-            be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
-                && be.launch(
+            (!first_gu
+                || (be.launch(
+                    m.group,
+                    (1, 1),
+                    1024,
+                    &mut args![sa, ss, tt, k, n_exp, bm, list, tiles_all, per, stride],
+                ) && be.launch(
                     pf.half,
                     ((h / 2).div_ceil(256).min(8), tt),
                     256,
                     &mut args![xa, h, xs, xh, flag, one_f, no_top],
-                )
-                && if gelu == 3 {
-                    // (Squared ReLU: the gate rows alone.)
-                    gu(tab_g, raw, inter)
-                } else if tab_u == tab_g {
-                    // The fused gate / up matrix: its 2 inter rows at once.
-                    gu(tab_g, raw, 2 * inter)
-                } else {
-                    gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
-                }
-                && be.launch(
-                    m.glu,
-                    (inter.div_ceil(256), tt * k),
-                    256,
-                    &mut args![raw, acth, actf, inter, gelu, flag, sc, top],
-                )
-                && be.launch(gxd, (h.div_ceil(128), maxt), 256, &mut args![tab_d, pd, list, tiles, one])
-                && be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, inv])
+                )))
+                && (!do_gu
+                    || if gelu == 3 {
+                        // (Squared ReLU: the gate rows alone.)
+                        gu(tab_g, raw, inter)
+                    } else if tab_u == tab_g {
+                        // The fused gate / up matrix: its 2 inter rows at once.
+                        gu(tab_g, raw, 2 * inter)
+                    } else {
+                        gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
+                    })
+                && (!first_dn
+                    || be.launch(
+                        m.glu,
+                        (inter.div_ceil(256), tt * k),
+                        256,
+                        &mut args![raw, acth, actf, inter, gelu, flag, sc, top],
+                    ))
+                && (!do_dn || be.launch(gxd, (h.div_ceil(128), maxt), 256, &mut args![tab_d, pd, list, tiles, one]))
+                && (!last_dn || be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, inv]))
                 && dn.is_none_or(|(l, (a, bt, sc, r))| {
                     // As `launch_gx`'s: u from each slot's activations, then the weighted updates.
                     let (ua, us, sp, as_) = (l.u.a, st(l.u), l.str.a, k * inter);
@@ -7746,6 +7950,13 @@ impl CudaPlan<'_> {
     /// recurrent ops keep their inputs first (multi-token plans).
     fn launch_tokens(&self, op: &COp, slot: &CudaSlot, t: usize) -> bool {
         let be = self.be;
+        // (A piece of a routed experts op: its grouped GEMMs alone; its slot holds its experts'
+        // matrices only.)
+        if !self.pieces.is_empty()
+            && let Some(&pc) = self.pieces.get(&self.cur_op.get())
+        {
+            return t >= gx_min() && self.launch_moe(op, t, Some(pc)).unwrap_or(false);
+        }
         // (A fast multi-token plan: the GEMMs of the formats that take them and the ops without
         // state or cache; the others token by token below, the recurrent ones keeping their
         // inputs.)
@@ -7878,7 +8089,7 @@ impl CudaPlan<'_> {
                 };
             }
             COp::GExperts { gx, ref lora, .. } if t >= gx_min() && !gx.0.is_null() && lora.as_ref().is_none_or(|l| l.gate_up.is_none()) => {
-                if let Some(ok) = self.launch_moe(op, t) {
+                if let Some(ok) = self.launch_moe(op, t, None) {
                     return ok;
                 }
                 return self.launch_gx(op, 0, t);
@@ -9868,6 +10079,13 @@ impl DecodePlan for CudaPlan<'_> {
     }
 
     fn step(&self, slot: &mut Slot, mut s: Step) -> bool {
+        // (A card plan's step of fewer tokens than its pieces' grouped GEMMs take: the plan of
+        // its experts whole.)
+        if let Some(tail) = &self.tail
+            && s.t < gx_min()
+        {
+            return tail.step(slot, s);
+        }
         // A step declined for a GEMM input past f16's range runs again with that input scaled
         // ([`CudaPlan::rescale`]; nothing of the declined step was kept), a few times at most.
         let mut ok = false;

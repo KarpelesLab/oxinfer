@@ -40,6 +40,9 @@ pub(super) struct CardStream {
     own_slots: bool,
     /// Where each host span of the weights lands in its layer's slot (while the plan is built).
     at: std::collections::HashMap<usize, u64>,
+    /// The routed experts ops sent in pieces ([`crate::gpu::decode::card_pieces`]: op, experts
+    /// a piece, pieces).
+    pieces: Vec<(usize, usize, usize)>,
     stream: *mut c_void,
     ready: [*mut c_void; 2],
     done: [*mut c_void; 2],
@@ -51,8 +54,10 @@ pub(super) struct CardStream {
 }
 
 struct CardUnit {
-    /// The graph op the layer starts at, and the plan op ([`CardStream::mark`]).
+    /// The graph op the unit starts at (of a routed experts op in pieces, the plan op among
+    /// its pieces: `sub`), and the plan op ([`CardStream::mark`], [`CardStream::mark_pieces`]).
     start: usize,
+    sub: usize,
     plan: usize,
     copies: Vec<(u64, usize, usize)>,
 }
@@ -76,6 +81,7 @@ impl CardStream {
     /// layers, or without room for the slots.
     pub(super) fn new(be: &CudaBackend, g: &Graph, share: Option<&ArenaShare>) -> Option<Self> {
         let parts = crate::gpu::decode::card_units(g);
+        let pieces = crate::gpu::decode::card_pieces(g);
         let sizes = crate::gpu::decode::card_slots(&parts);
         let mut at = std::collections::HashMap::new();
         let mut host: Vec<(usize, usize)> = Vec::new();
@@ -92,6 +98,7 @@ impl CardStream {
             }
             units.push(CardUnit {
                 start: p.start,
+                sub: p.sub,
                 plan: usize::MAX,
                 copies,
             });
@@ -143,6 +150,7 @@ impl CardStream {
             slot_bytes: both,
             own_slots: own,
             at,
+            pieces,
             stream: std::ptr::null_mut(),
             ready: [std::ptr::null_mut(); 2],
             done: [std::ptr::null_mut(); 2],
@@ -287,14 +295,29 @@ impl CardStream {
     /// While the plan is built, before the plan ops of graph op `i` (`n` plan ops so far; after
     /// the last graph op, `i` past it): the layers starting there start at plan op `n`.
     pub(super) fn mark(&mut self, i: usize, n: usize) {
-        for u in self.units.iter_mut().filter(|u| u.start <= i && u.plan == usize::MAX) {
+        for u in self.units.iter_mut().filter(|u| u.start <= i && u.sub == 0 && u.plan == usize::MAX) {
             u.plan = n;
         }
     }
 
-    /// The plan is built: what only its build needed goes.
-    pub(super) fn built(&mut self) {
+    /// Of graph op `i` if its routed experts go in pieces: experts a piece, pieces.
+    pub(super) fn pieces(&self, i: usize) -> Option<(usize, usize)> {
+        self.pieces.iter().find(|p| p.0 == i).map(|p| (p.1, p.2))
+    }
+
+    /// Graph op `i`'s pieces are plan ops `j..` (its gate / up pieces, then its down ones): the
+    /// units starting among them start there.
+    pub(super) fn mark_pieces(&mut self, i: usize, j: usize) {
+        for u in self.units.iter_mut().filter(|u| u.start == i && u.sub > 0 && u.plan == usize::MAX) {
+            u.plan = j + u.sub;
+        }
+    }
+
+    /// The plan is built: what only its build needed goes. False when a unit has no plan op
+    /// to start at (a routed experts op the plan did not take in pieces).
+    pub(super) fn built(&mut self) -> bool {
         self.at = Default::default();
+        self.units.iter().all(|u| u.plan != usize::MAX)
     }
 
     /// Queues unit `k`'s copy into its slot: once the kernels that read the slot last ran.

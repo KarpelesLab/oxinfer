@@ -2996,9 +2996,11 @@ extern "C" __global__ void dhalf_t(const float* x, unsigned int n, unsigned int 
 // the t tokens' choices in `sel`, rows `ss` floats apart) counted per expert, listed by expert in
 // `list` (in any order within an expert: each entry's sums are its own), and the tiles of at most
 // `bm` entries of one expert written to `tiles` (their count, then expert, first entry, entries).
+// The experts in pieces of `per` (a split's card plan, whose slots hold a piece's weights at a
+// time): piece p's tiles at `tiles + p * stride`, each list as above (one piece: `per` n_exp).
 extern "C" __global__ void __launch_bounds__(1024) dmoe_group(const float* sel, unsigned int ss, unsigned int t, unsigned int k,
                                                               unsigned int n_exp, unsigned int bm, unsigned int* list,
-                                                              unsigned int* tiles) {
+                                                              unsigned int* tiles, unsigned int per, unsigned int stride) {
     __shared__ unsigned int cnt[1024], at[1024];
     unsigned int n = t * k;
     for (unsigned int e = threadIdx.x; e < n_exp; e += blockDim.x) cnt[e] = 0;
@@ -3009,18 +3011,25 @@ extern "C" __global__ void __launch_bounds__(1024) dmoe_group(const float* sel, 
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        unsigned int o = 0, nt = 0;
+        unsigned int o = 0, nt = 0, p = 0;
+        unsigned int* tp = tiles;
         for (unsigned int e = 0; e < n_exp; e++) {
+            if (e / per != p) {
+                tp[0] = nt;
+                p = e / per;
+                tp = tiles + (size_t)p * stride;
+                nt = 0;
+            }
             at[e] = o;
             for (unsigned int b = 0; b < cnt[e]; b += bm) {
-                tiles[1 + 3 * nt] = e;
-                tiles[2 + 3 * nt] = o + b;
-                tiles[3 + 3 * nt] = min(bm, cnt[e] - b);
+                tp[1 + 3 * nt] = e;
+                tp[2 + 3 * nt] = o + b;
+                tp[3 + 3 * nt] = min(bm, cnt[e] - b);
                 nt++;
             }
             o += cnt[e];
         }
-        tiles[0] = nt;
+        tp[0] = nt;
     }
     __syncthreads();
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {

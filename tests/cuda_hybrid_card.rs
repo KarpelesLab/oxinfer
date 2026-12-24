@@ -12,6 +12,11 @@
 //! - the tiny Nemotron-H (blocks `ME*-M*`: Mamba-2, routed experts, attention, a dense MLP), a
 //!   Mamba-2 block and an attention block on each side.
 //!
+//! Then the routed experts sent in pieces (`gpu::decode::set_card_piece_bytes`: an expert a
+//! piece, each piece's gate / up and down matrices a unit of their own; the prompt's last step
+//! of 4 tokens on the plan of the experts whole): the GGUF Qwen3 MoE and the tiny Nemotron-H
+//! with `--quant q8` experts (the grouped GEMMs' formats).
+//!
 //! For each: the prompt's logits are the whole model's prompt plan's (the model unsplit, every
 //! weight a device copy) bit for bit, the same bits twice; within the rounding of the split's
 //! prompts before (the host's layers on the CPU, `set_card_min` past the prompt); the greedy
@@ -90,11 +95,20 @@ impl Split for Model<'static> {
     }
 }
 
+/// The tiny Nemotron-H loaded with `--quant q8` (its routed experts then the grouped GEMMs'
+/// in prefill plans, sent in pieces by the card plan).
+static NEMO_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Split for NemotronModel<'static> {
     fn load(path: &Path) -> Self {
         let cfg = oxinfer::nemotron::NemotronConfig::load(path).unwrap();
         let files = Box::leak(Box::new(ModelFiles::open(path, true).unwrap()));
-        NemotronModel::load(cfg, files, Quant::Bf16).unwrap()
+        let q = if NEMO_Q8.load(std::sync::atomic::Ordering::Relaxed) {
+            Quant::Q8
+        } else {
+            Quant::Bf16
+        };
+        NemotronModel::load(cfg, files, q).unwrap()
     }
     fn kv_half(&mut self, on: bool) {
         self.kv_half = Some(on);
@@ -216,6 +230,10 @@ fn host_layers_streamed_to_the_card() {
     let host_g = host::<Model>(&gemmas, &pg);
     let nemos = [("nemotron-h", tiny_nemotron(&dir, "nemotron", "ME*-M*"), 2e-2)];
     let host_n = host::<NemotronModel>(&nemos, &pq);
+    let nemos_q8 = [("nemotron-h q8, experts in pieces", nemos[0].1.clone(), 0.15)];
+    NEMO_Q8.store(true, std::sync::atomic::Ordering::Relaxed);
+    let host_n8 = host::<NemotronModel>(&nemos_q8, &pq);
+    NEMO_Q8.store(false, std::sync::atomic::Ordering::Relaxed);
     let plat = oxinfer::platform::detect();
     let Ok(Some(be)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
         eprintln!("[no GPU backend: skipped]");
@@ -229,11 +247,22 @@ fn host_layers_streamed_to_the_card() {
     let whole_q = whole::<QwenModel>(&qwens, &pq);
     let whole_g = whole::<Model>(&gemmas, &pg);
     let whole_n = whole::<NemotronModel>(&nemos, &pq);
+    NEMO_Q8.store(true, std::sync::atomic::Ordering::Relaxed);
+    let whole_n8 = whole::<NemotronModel>(&nemos_q8, &pq);
+    NEMO_Q8.store(false, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: no other thread of the test reads the environment now.
     unsafe { std::env::set_var("OXINFER_GPU_SPLIT", "2") };
     check::<QwenModel>(&qwens, &pq, &whole_q, &host_q);
     check::<Model>(&gemmas, &pg, &whole_g, &host_g);
     check::<NemotronModel>(&nemos, &pq, &whole_n, &host_n);
+    // Routed experts in pieces (an expert a piece): the GGUF Qwen3 MoE's and the q8 Nemotron-H's,
+    // the prompt's last step of 4 tokens on the plan of the experts whole.
+    oxinfer::gpu::decode::set_card_piece_bytes(Some(1));
+    check::<QwenModel>(&qwens[1..2], &pq, &whole_q[1..2], &host_q[1..2]);
+    NEMO_Q8.store(true, std::sync::atomic::Ordering::Relaxed);
+    check::<NemotronModel>(&nemos_q8, &pq, &whole_n8, &host_n8);
+    NEMO_Q8.store(false, std::sync::atomic::Ordering::Relaxed);
+    oxinfer::gpu::decode::set_card_piece_bytes(None);
 
     // A split the room decides, the card plan counted.
     // SAFETY: as above.

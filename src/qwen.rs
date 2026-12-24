@@ -3116,9 +3116,9 @@ impl<'a> QwenModel<'a> {
 
     /// The bytes of a card plan's two slots ([`Self::hybrid_card_plan`]) of every layer but
     /// the last (a split's host layers are fewer: the most it takes).
-    fn hybrid_slot(&self) -> u64 {
+    fn hybrid_slot(&self) -> crate::gpu::decode::CardSlots {
         if !crate::gpu::decode::card_on() {
-            return 0;
+            return Default::default();
         }
         let g = crate::gpu::decode::card_scope(|| self.gpu_graph_layers(None, None, true, 0..self.layers.len() - 1));
         crate::gpu::decode::card_slot_bytes(g.as_ref())
