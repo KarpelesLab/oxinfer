@@ -24,7 +24,9 @@
 //! changing any of those sums: a row's bits do not depend on the batch it came in, and a
 //! verification pass, batched rows and a prompt's tokens give the one-token steps' bits. Keys
 //! and values are widened a chunk at a time into L1 and taken there by the f32 kernels (key
-//! tiles on AVX-512 and NEON, `kernels::dots`, `kernels::weighted_values_add`). (Integer dot
+//! tiles on AVX-512 and NEON, `kernels::dots`, `kernels::weighted_values_add`); on aarch64 the
+//! rows are widened in NEON registers, and the value phase of one-token steps (split over
+//! column blocks) adds the codes it widens in registers, 16 columns of 4 rows at a time. (Integer dot
 //! products over the codes, VNNI's or `sdot`, would need the queries rounded to 8 bits: other
 //! scores than the f32 rows give.)
 
@@ -364,7 +366,43 @@ fn chunk_keys(hd: usize) -> usize {
 fn widen_body(kv: &View, keys: bool, kvh: usize, j0: usize, j1: usize, out: &mut [f32]) {
     let hd = kv.hd;
     for (j, o) in (j0..j1).zip(out.chunks_exact_mut(hd)) {
-        dequant_row(if keys { kv.k_row(j, kvh) } else { kv.v_row(j, kvh) }, hd, o);
+        let row = if keys { kv.k_row(j, kvh) } else { kv.v_row(j, kvh) };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the row holds `hd` codes and its scales, `o` `hd` values.
+        unsafe {
+            dequant_row_neon(row, hd, o)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        dequant_row(row, hd, o);
+    }
+}
+
+/// [`dequant_row`] in NEON registers, 16 codes at a time (the same products, exact): the
+/// compiler left [`dequant_row`]'s loop scalar on aarch64 (a convert and a multiply per value),
+/// and vectorized it or not as the code around it changed.
+///
+/// # Safety
+/// `row` holds a q8 head row of `hd` values, `out` at least `hd` values.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dequant_row_neon(row: &[u8], hd: usize, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    assert!(row.len() >= hd + hd / 16 && out.len() >= hd && hd.is_multiple_of(BLOCK));
+    // SAFETY: in bounds (checked).
+    unsafe {
+        for b in 0..hd / BLOCK {
+            let d = scale(row, hd, b);
+            for h in 0..2 {
+                let c = b * BLOCK + 16 * h;
+                let v = vld1q_s8(row.as_ptr().add(c) as *const i8);
+                let (l, u) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
+                let o = out.as_mut_ptr().add(c);
+                vst1q_f32(o, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l))), d));
+                vst1q_f32(o.add(4), vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(l)), d));
+                vst1q_f32(o.add(8), vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(u))), d));
+                vst1q_f32(o.add(12), vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(u)), d));
+            }
+        }
     }
 }
 
@@ -375,6 +413,7 @@ fn widen_body(kv: &View, keys: bool, kvh: usize, j0: usize, j1: usize, out: &mut
 /// `sc` holds the rows' weights; `out` the rows' outputs, of which no other task writes these
 /// columns.
 #[inline(always)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn values_body<const R: usize>(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, out: Ptr) {
     let hd = g.kv.hd;
     let c0 = cb * BLOCK;
@@ -405,11 +444,77 @@ unsafe fn values_body<const R: usize>(g: &Group, rows: &[QRow], soff: &[usize], 
     }
 }
 
+/// [`values_body`] over columns `c0 .. c1` (multiples of 16) in NEON registers: 16 columns of up
+/// to `R` rows at a time over a run of [`VALUE_KEYS`] keys, the sums kept in the outputs between
+/// runs; each column's sum from zero in key order, a multiply then an add per key (the same bits).
+///
+/// # Safety
+/// As [`values_body`], for these columns.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn values_neon<const R: usize>(g: &Group, rows: &[QRow], soff: &[usize], c0: usize, c1: usize, sc: Ptr, out: Ptr) {
+    use std::arch::aarch64::*;
+    let hd = g.kv.hd;
+    let lo = rows.iter().map(|r| r.lo).min().unwrap_or(0);
+    let hi = rows.iter().map(|r| r.hi).max().unwrap_or(0).max(lo);
+    let rb = row_bytes(hd);
+    let base = g.kv.v.as_ptr();
+    assert!(hi * g.kv.n_kv * rb <= g.kv.v.len() && c1 <= hd && c0.is_multiple_of(16) && c1.is_multiple_of(16));
+    // SAFETY: the rows' outputs' columns c0 .. c1 are this task's (per the contract); value rows
+    // `lo .. hi` are in the cache (checked); weights per the contract.
+    unsafe {
+        for r in &rows[..R] {
+            std::ptr::write_bytes(out.get().add(r.o + c0), 0, c1 - c0);
+        }
+        for k0 in (lo..hi).step_by(VALUE_KEYS) {
+            let k1 = (k0 + VALUE_KEYS).min(hi);
+            for c in (c0..c1).step_by(16) {
+                let o: [*mut f32; R] = std::array::from_fn(|i| out.get().add(rows[i].o + c));
+                let mut acc: [[float32x4_t; 4]; R] = std::array::from_fn(|i| std::array::from_fn(|q| vld1q_f32(o[i].add(4 * q))));
+                let w: [*const f32; R] = std::array::from_fn(|i| sc.get().add(soff[i]) as *const f32);
+                for j in k0..k1 {
+                    let row = base.add((j * g.kv.n_kv + g.kvh) * rb);
+                    let sb = row.add(hd + 2 * (c / BLOCK));
+                    let d = half::f16::from_bits(u16::from_le_bytes([*sb, *sb.add(1)])).to_f32();
+                    let b = vld1q_s8(row.add(c) as *const i8);
+                    let (l, h) = (vmovl_s8(vget_low_s8(b)), vmovl_high_s8(b));
+                    let v = [
+                        vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l))), d),
+                        vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(l)), d),
+                        vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h))), d),
+                        vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(h)), d),
+                    ];
+                    for i in 0..R {
+                        let r = rows[i];
+                        if r.lo <= j && j < r.hi {
+                            let x = *w[i].add(j - r.lo);
+                            for q in 0..4 {
+                                acc[i][q] = vaddq_f32(acc[i][q], vmulq_n_f32(v[q], x));
+                            }
+                        }
+                    }
+                }
+                for i in 0..R {
+                    for q in 0..4 {
+                        vst1q_f32(o[i].add(4 * q), acc[i][q]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Keys a run of [`values_neon`] takes for each 16 columns before the next 16 (their rows' lines
+/// stay in L1 for the next 16: 24 KiB at heads of 128 and 64 columns a task).
+#[cfg(target_arch = "aarch64")]
+const VALUE_KEYS: usize = 128;
+
 /// [`values_body`] for any number of rows (in chunks of 4).
 ///
 /// # Safety
 /// As [`values_body`].
 #[inline(always)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn values_rows(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, out: Ptr) {
     let mut i = 0;
     while i < rows.len() {
@@ -433,6 +538,7 @@ unsafe fn values_rows(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: P
 macro_rules! phases {
     ($values:ident, $widen:ident $(, $feat:literal)?) => {
         $(#[target_feature(enable = $feat)])?
+        #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
         unsafe fn $values(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, out: Ptr) {
             // SAFETY: per `values_body`.
             unsafe { values_rows(g, rows, soff, cb, sc, out) }
@@ -449,11 +555,43 @@ phases!(values_avx512, widen_avx512, "avx512f,avx512bw,avx2,fma");
 #[cfg(target_arch = "x86_64")]
 phases!(values_avx2, widen_avx2, "avx2,fma");
 
+/// See [`values_body`]: column blocks `cb0 .. cb1`.
+///
+/// # Safety
+/// As [`values_body`], for these column blocks.
+unsafe fn values(g: &Group, rows: &[QRow], soff: &[usize], cb0: usize, cb1: usize, sc: Ptr, out: Ptr) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut i = 0;
+        while i < rows.len() {
+            let n = (rows.len() - i).min(4);
+            let (r, s) = (&rows[i..i + n], &soff[i..i + n]);
+            let (c0, c1) = (cb0 * BLOCK, cb1 * BLOCK);
+            // SAFETY: per the contract.
+            unsafe {
+                match n {
+                    4 => values_neon::<4>(g, r, s, c0, c1, sc, out),
+                    3 => values_neon::<3>(g, r, s, c0, c1, sc, out),
+                    2 => values_neon::<2>(g, r, s, c0, c1, sc, out),
+                    _ => values_neon::<1>(g, r, s, c0, c1, sc, out),
+                }
+            }
+            i += n;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for cb in cb0..cb1 {
+        // SAFETY: per the contract.
+        unsafe { values_cb(g, rows, soff, cb, sc, out) };
+    }
+}
+
 /// See [`values_body`].
 ///
 /// # Safety
 /// As [`values_body`].
-unsafe fn values(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, out: Ptr) {
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+unsafe fn values_cb(g: &Group, rows: &[QRow], soff: &[usize], cb: usize, sc: Ptr, out: Ptr) {
     // SAFETY: the instruction sets were detected; per the contract.
     unsafe {
         #[cfg(target_arch = "x86_64")]
@@ -685,6 +823,14 @@ pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]
         });
         return;
     }
+    #[cfg(test)]
+    let mut tp = std::time::Instant::now();
+    #[cfg(test)]
+    let mut lap = |i: usize| {
+        let t = std::time::Instant::now();
+        PHASE_NS[i].fetch_add(t.duration_since(tp).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        tp = t;
+    };
     // Scores over blocks of keys, weights per row, values per column block and 4 rows.
     let mut soff = Vec::with_capacity(rows.len() + 1);
     soff.push(0usize);
@@ -729,14 +875,32 @@ pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]
             })
         });
     });
+    #[cfg(test)]
+    lap(0);
     pool::run(rows.len(), &|i| {
         let n = rows[i].hi - rows[i].lo;
         // SAFETY: row i's own scores.
         crate::kernels::softmax_inplace(unsafe { std::slice::from_raw_parts_mut(sp.get().add(soff[i]), n) });
     });
+    #[cfg(test)]
+    lap(1);
+    // Column blocks a task (NEON): twice as many while that leaves half as many tasks as threads
+    // (a one-token step of Qwen3-8B: 2, 16 tasks of 64 columns; 32 tasks of 32 columns decoded
+    // 2-3% slower on a DGX Spark, 8 of 128 20% slower).
+    #[cfg(target_arch = "aarch64")]
+    let vcb = {
+        let rchunks: usize = groups.iter().map(|g| g.rows.len().div_ceil(4)).sum();
+        let mut v = 1;
+        while 2 * v <= cbs && 2 * rchunks * cbs.div_ceil(2 * v) >= threads {
+            v *= 2;
+        }
+        v
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let vcb = 1;
     let mut vt: Vec<(usize, usize, usize)> = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
-        for cb in 0..cbs {
+        for cb in (0..cbs).step_by(vcb) {
             for r0 in g.rows.clone().step_by(4) {
                 vt.push((gi, cb, r0));
             }
@@ -745,11 +909,18 @@ pub(crate) fn attend(q: &[f32], groups: &[Group], rows: &[QRow], out: &mut [f32]
     pool::run(vt.len(), &|i| {
         let (gi, cb, r0) = vt[i];
         let r1 = (r0 + 4).min(groups[gi].rows.end);
-        // SAFETY: the rows' columns of block cb are this task's.
-        unsafe { values(&groups[gi], &rows[r0..r1], &soff[r0..r1], cb, sp, op) };
+        // SAFETY: the rows' columns of blocks cb .. cb + vcb are this task's.
+        unsafe { values(&groups[gi], &rows[r0..r1], &soff[r0..r1], cb, (cb + vcb).min(cbs), sp, op) };
     });
+    #[cfg(test)]
+    lap(2);
     SCORES.with(|s| *s.borrow_mut() = sc);
 }
+
+/// Nanoseconds spent in each phase of [`attend`]'s split path (scores, weights, values; tests'
+/// benches).
+#[cfg(test)]
+static PHASE_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Tokens a group of a prompt's rows (with the query heads of one KV head): the keys widened
 /// once for all of them.
@@ -911,6 +1082,67 @@ mod tests {
                 ts.sort_by(f64::total_cmp);
                 eprintln!("{fmt:?} t {t} ending at {end}: {:.3} ms", ts[2]);
             }
+        }
+    }
+
+    /// One token's attention over the caches of 36 layers in turn, as a decode step reads them
+    /// (cold: 36 layers of q8 rows at 16k are 1.3 GB, of half rows 2.4): `cargo test --release
+    /// --lib kv_q8::tests::attend_cold_bench -- --ignored --nocapture`, Qwen3-8B's heads, ms a
+    /// layer, median of 7 passes, q8 and half caches alternated pass by pass.
+    /// (`OXINFER_ATTN_BENCH_LEN`: the positions, 16,384 by default.)
+    #[test]
+    #[ignore]
+    fn attend_cold_bench() {
+        use crate::model::{KvFmt, LayerCache, attention_ext};
+        let (nh, n_kv, hd, nl) = (32usize, 8usize, 128usize, 36usize);
+        let n: usize = std::env::var("OXINFER_ATTN_BENCH_LEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16384);
+        let mut seed = 5u64;
+        let k: Vec<f32> = (0..n * n_kv * hd).map(|_| rnd(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * n_kv * hd).map(|_| rnd(&mut seed)).collect();
+        let q: Vec<f32> = (0..nh * hd).map(|_| rnd(&mut seed) * 0.01).collect();
+        let fmts = [KvFmt::Q8, KvFmt::F16];
+        let layers: Vec<Vec<LayerCache>> = fmts
+            .iter()
+            .map(|&fmt| {
+                let mut c = LayerCache::new_fmt(n_kv, hd, fmt);
+                c.push(&k, &v, n);
+                (0..nl).map(|_| c.clone()).collect()
+            })
+            .collect();
+        let _decode = crate::pool::decode_scope();
+        let mut out = vec![0f32; nh * hd];
+        let mut ts = vec![Vec::new(); fmts.len()];
+        for p in &PHASE_NS {
+            p.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        for _ in 0..7 {
+            for (f, ls) in layers.iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                for c in ls {
+                    attention_ext(&q, c, nh, 1, n - 1, None, true, None, &mut out);
+                }
+                ts[f].push(t0.elapsed().as_secs_f64() * 1e3 / nl as f64);
+            }
+        }
+        for (f, t) in fmts.iter().zip(&mut ts) {
+            t.sort_by(f64::total_cmp);
+            if matches!(f, KvFmt::Q8) {
+                let ph: Vec<f64> = PHASE_NS
+                    .iter()
+                    .map(|p| p.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / (7 * nl) as f64)
+                    .collect();
+                eprintln!(
+                    "Q8 phases, ms a layer: scores {:.3}, weights {:.3}, values {:.3}",
+                    ph[0], ph[1], ph[2]
+                );
+            }
+            eprintln!(
+                "{f:?} 1 token at {n}, {nl} layers: {:.3} ms a layer (min {:.3}, max {:.3})",
+                t[3], t[0], t[6]
+            );
         }
     }
 

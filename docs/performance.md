@@ -2547,19 +2547,55 @@ within about 10% on the 9970X, and q8 decoding after 16k from 0.7x to 0.92x of t
 on the Spark. The 9970X's decode runs (4-11 tok/s, scattered over 2x by the other jobs' load)
 measured nothing either way and are left out.
 
+**CPU, December 24 (later): the q8 decode after 16k.** `perf` on one-token steps of Qwen3-8B
+Q4_K_M after 16,573 tokens (DGX Spark, `--device cpu --kv-cache q8`, a saved session resumed, 128
+tokens): the q8 attention's value phase (`values_body`, a task per KV head and 32 columns) 26% of
+the samples, widening the keys (`kv_q8::widen`) 9%, their tiles (`attn::score_key_tile`) 9% and
+`score_chunk` 3%; the half caches' value phase 34% (`attend_shared`), their scores 16%. Two
+causes: `dequant_row`'s loop compiled scalar on aarch64 (a `scvtf` and an `fmul` a value), and
+was vectorized in one build and not the next as the code around it changed; and `values_body`'s
+sums (4 rows of 32 columns: every NEON register) went through memory, each key's widened 32
+values too, waiting on each new row's lines. On aarch64 the rows are now widened in NEON
+registers (`dequant_row_neon`, 16 codes at a time), and the value phase (`values_neon`) takes 16
+columns of up to 4 rows in registers over runs of 128 keys (the sums kept in the outputs between
+runs; each column's sum still from zero in key order, a multiply then an add), a task taking 64
+columns where that leaves at least half as many tasks as threads (one-token steps of Qwen3-8B: 16
+tasks). The same bits (`model::tests::q8_cache_steps_rows_and_prompts_agree` against the f32
+cache of the widened rows, `kv_q8::tests`). `kv_q8::tests::attend_cold_bench` (new: one token
+over 36 layers' caches at 16k in turn, Qwen3-8B's heads, the test's allocator, so 4 KiB pages): q8
+1.56-1.62 -> 1.35 ms a layer (scores 0.59 -> 0.41, values 0.91 -> 0.83), half caches 1.50-1.58.
+
+`parity_bench MODEL pp=512 depth=4096,16384 tg=32 reps=1 device=cpu kv_cache=q8|f16 lookup=0
+draft=none mtp=0`, before, after and half caches run by run alternated, two rounds, tok/s (the
+Spark otherwise idle but for a download's `curl`s and the live server; each run's load average,
+18-20, its own prefill's):
+
+| | q8 before | q8 after | half caches |
+|---|---|---|---|
+| tg32 after 4,096 | 17.8, 18.1 | 18.6, 18.4 | 18.1, 18.5 |
+| tg32 after 16,384 | 10.5, 10.5 | 11.2, 11.3 | 10.8, 10.7 |
+| pp512 | 245.2, 240.8 | 239.4, 241.4 | 240.4, 234.6 |
+
+So q8 decoding after 16k is 1.07x what it was and 1.05x the half caches' (0.95x before). Slower
+or no better: asking rows 8-32 ahead into L1 (`prfm`; resumed sessions 10.8-11.1 against 11.5
+tok/s), widening the keys straight into the tiles with no chunk between (10.7-10.8 against
+11.1-11.3), 32 columns a task (2-3% slower), 128 (20% slower), runs of 64 or 256 keys (alike).
+(`parity_bench`'s default speculative lookup accepts drafts from the cycled corpus at rates that
+differ with the rounding: q8 23.0 against half 11.7 tok/s after 16k; hence `lookup=0` above. A
+session resumed from a file decoded with half caches at 9.5-10.2 tok/s, against 10.7-11.2 after
+its own prompt, not looked into; q8 caches at 10.4-10.7 either way before the change.)
+
 **The choice: opt-in.** q8 rows make long-context decoding faster: 1.33x at 32k and 1.14x at 16k
 on the RTX 5080, 1.22x / 1.12x on the GB10; prompts are level to 2% slower, and every context halves its KV memory again (a 32k session of Qwen3-8B in 2.9 GB of
 the card instead of 5.5: on a 16 GB card, room for about twice the context beside the weights).
 The price is a KL of 6e-4 to 1.1e-3 against half rows, 2-3x the half rows' own. That is the
 setting for memory-bound long contexts, not a default; `gpu_kv=q8` and `kv_cache=q8` take it.
 
-Left: CPU q8 decoding after 16k 8% under the half caches' on the Spark although its attention
-alone is ahead (1.6 against 1.8 ms a layer, hot caches; the rows of 36 layers cold in the run:
-the value phase's column blocks read a row's codes and scales in separate lines), the 9970X's
-decode not measured on a quiet machine; q8 decode
-attention at the memory's rate on the GB10 (226 of the half rows' 235 GB/s at heads of 128 since
-their lines are asked into L2 whole); q8 rows of 512 at the heads of 128's rate (180 against 226 GB/s on the GB10); the last 1-2% of a
-16k prompt.
+Left: the 9970X's CPU q8 decode not measured on a quiet machine (its value phase keeps
+`values_body`, its widening the compiler's vectorization); q8 decode attention at the memory's
+rate on the GB10 (226 of the half rows' 235 GB/s at heads of 128 since their lines are asked into
+L2 whole); q8 rows of 512 at the heads of 128's rate (180 against 226 GB/s on the GB10); the last
+1-2% of a 16k prompt.
 
 ### Metal (M3 Ultra)
 
