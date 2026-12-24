@@ -2375,6 +2375,11 @@ blocks (spills: 284-624), the value rows' codes loaded ahead in registers (261-3
 of values a pass (287, 290), the queries in registers with the old rounds (304). q8 rows of 512
 now read faster than half ones a layer on both devices (0.55x the half rows' time at 32k on the
 GB10, 0.52x on the RTX 5080); their rate stays under the heads of 128's (226 GB/s on the GB10).
+Gemma 4 E4B Q4_K_M (8 query heads on 2 KV heads of 512 in 7 of its 42 layers), GB10, `parity_bench
+MODEL pp=512 tg=64 depth=16384,32768 reps=3 gpu_kv=q8 lookup=0 draft=none mtp=0`, before and after
+run by run alternated, medians, tok/s: after 16,384 61.0 / 63.6 / 63.7 -> 65.0 / 64.5 / 64.4, after
+32,768 58.2 / 59.4 / 59.4 -> 60.4 / 60.5 / 60.2 (the first run of the day slower; 1-2% from the
+second on, the global layers being a sixth of the model's).
 
 **Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
 lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f16|q8`, the two run by run alternated, medians of each
