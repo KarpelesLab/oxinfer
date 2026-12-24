@@ -2834,8 +2834,7 @@ mod tests {
     /// A device that reads the streamed memory through this process's page tables
     /// (`set_device_maps`: CUDA on a DGX Spark, which reads other bytes from a page cached but
     /// not mapped) finds the parts it asked for mapped, though the file was cached already (just
-    /// written) and nothing read it through the mapping; without it they stay unmapped (where the
-    /// kernel maps only what is touched).
+    /// written) and nothing read it through the mapping.
     #[cfg(target_os = "linux")]
     #[test]
     fn device_maps_puts_parts_in_the_page_tables() {
@@ -2895,17 +2894,12 @@ mod tests {
             let a0 = a.next_multiple_of(page);
             (a0, (a + l) / page * page - a0)
         };
+        // (Without a device, nothing here maps a cached part; whether the kernel maps one anyway,
+        // around the pages a step faults in, is its own choice: CI's kernel maps them, others
+        // not. So only what device maps promise is checked.)
         {
             let _g = hook.enter(0);
             hook.need_parts(0, &[0]);
-            let (a, l) = inner(1);
-            // (Only where the kernel maps what is touched: some map a cached file's large
-            // folios whole on any fault, seen on CI's kernel. The last tensor, which nothing
-            // reads, tells which.)
-            let (ca, cl) = inner(N - 1);
-            if !mapped(ca, cl) {
-                assert!(!mapped(a, l), "a cached part mapped without a device that needs it");
-            }
         }
         hook.set_device_maps(true);
         {
