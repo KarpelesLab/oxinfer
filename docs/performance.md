@@ -1277,6 +1277,36 @@ kept in the page cache after use (`OXINFER_STREAM_KEEP=1`, nothing read from sto
 first pass) the streamed prompt runs at 3201 / 3204 (pp512) and 3238 / 3220 (pp2048) against the
 held 3275 / 3284 and 3298 / 3281: the kernels over the mapped pages cost about 2%.
 
+**The chunk of held dense models, 512 or 1024 tokens (December 24, later).** Another chunk length
+gives other bits (Qwen3-8B held on the RTX 5080, a 2048-token prompt: one hash a length), so a
+streamed prompt can have 1024-token chunks with the held bits only if the held model does too.
+`parity_bench MODEL pp=512,2048,4096 tg=0 reps=3 stream=off`, `OXINFER_CUDA_PREFILL_TOKENS` 512
+and 1024 run by run alternated, tok/s (the median of each run's 3 repetitions, each round):
+
+| device | model | | 512 | 1024 |
+|---|---|---|---|---|
+| DGX Spark | Qwen3-8B Q4_K_M | pp512 | 3264, 3217, 3161 | 3247, 3151, 3150 |
+| | | pp2048 | 3291, 3228, 3104 | 3311, 3190, 3151 |
+| | | pp4096 | 3201, 3144, 3065 | 3212, 3129, 3082 |
+| DGX Spark | Qwen3-4B Q4_K_M | pp512 | 5236, 5130, 5159 | 5222, 5112, 5091 |
+| | | pp2048 | 5168, 5059, 5081 | 5205, 4860, 5046 |
+| | | pp4096 | 5001, 4880, 4904 | 5018, 4771, 4766 |
+| RTX 5080 | Qwen3-8B Q4_K_M | pp2048 (median of 6) | 6895 | 7245 |
+| | | pp4096 (median of 6) | 6604 | 6837 |
+| RTX 5080 | Qwen3-4B Q4_K_M | pp2048 (median of 6) | 10617 | 11489 |
+| | | pp4096 (median of 6) | 9999 | 10904 |
+
+(RTX 5080 pp512: 7305 / 7300 and 11456 / 11483; mizuki was shared with other jobs.) On the GB10
+1024 is level with 512 for these two (within 3%, up and down), and Qwen3.5-9B and CellGemma
+were slower with it there (2128 -> 2046 and 1826 -> 1711, the `PF_TOKENS_WIDE` measurements); on
+the RTX 5080 it is 3-9% faster from pp2048 on. The held default stays as it was (the GB10 is the
+streaming device, and a discrete card's chunk is the split's room accounting's); a streamed dense
+model that would not fit the device held (`DeviceMemory::too_big` of its files: no held run to
+match) takes 1024-token chunks on the GB10 (`UnitGate::held_fits`). Qwen3-8B streamed at 3 GB
+with the device declared too small for it (`OXINFER_DEVICE_MEM_GB=6`), against the same run
+without (two rounds alternated, tok/s): pp512 750, 766 / 761, 753; pp2048 703, 724 / 1437,
+1448; its 2048-token prompt in 2 passes, with the hash of the held model's 1024-token chunks.
+
 Qwen3-30B-A3B Q4_K_M (18.6 GB: 0.77 GB dense, resident; 17.6 GB of experts on demand), the same
 commands and Spark, one prefill chunk of 2048 tokens (both held and streamed); tok/s, medians of 3
 repetitions, two rounds run by run alternated:

@@ -626,6 +626,12 @@ pub trait UnitGate: Send + Sync {
     /// tables (CUDA on a DGX Spark): the streamer maps their pages before they are used, takes
     /// the mapping's huge pages away and drops whole runs of entries only (`crate::stream`).
     fn device_maps(&self, _on: bool) {}
+    /// Whether the streamed model would fit this device held in memory: its prompts then keep
+    /// the held model's chunks (the held bits); one that would not has no held run to match,
+    /// and its prompt plans may take longer chunks, each reading the streamed units once.
+    fn held_fits(&self) -> bool {
+        true
+    }
     /// Backend state kept as long as the streamed memory (wraps of cached parts).
     fn device_state(&self) -> Option<&std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>> {
         None
@@ -670,6 +676,9 @@ impl UnitGate for crate::stream::StreamHook {
     }
     fn device_maps(&self, on: bool) {
         self.set_device_maps(on)
+    }
+    fn held_fits(&self) -> bool {
+        crate::stream::StreamHook::held_fits(self)
     }
     fn device_state(&self) -> Option<&std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>> {
         Some(crate::stream::StreamHook::device_state(self))

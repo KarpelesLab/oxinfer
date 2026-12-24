@@ -625,6 +625,8 @@ struct Inner {
     /// had cached whole met values out of range on the device (Qwen3-30B-A3B's experts: every
     /// run, with or without the whole runs; Qwen3-8B's layers: 1 of 6).
     device_maps: std::sync::atomic::AtomicBool,
+    /// The streamed files would fit this device held in memory ([`StreamHook::held_fits`]).
+    held_fits: bool,
     /// Per unit: its pages are in this process's page tables since it was last dropped (with
     /// [`Self::device_maps`]).
     unit_mapped: Vec<std::sync::atomic::AtomicBool>,
@@ -754,6 +756,12 @@ impl StreamHook {
     /// `Inner::device_reads`): then the read-ahead leaves mapping their pages to the device.
     pub fn set_device_reads(&self, on: bool) {
         self.s.inner.device_reads.store(on, Relaxed);
+    }
+    /// Whether the streamed files would fit this device held in memory
+    /// ([`DeviceMemory::too_big`], measured when the streamer was made): where they would not,
+    /// no held run gives bits a streamed prompt must match.
+    pub fn held_fits(&self) -> bool {
+        self.s.inner.held_fits
     }
     /// Tells the streamer that a device reads the streamed units and parts in place through
     /// this process's page tables, which must then hold their pages (`Inner::device_maps`).
@@ -963,6 +971,7 @@ impl Streamer {
         }
         let n = order.len();
         let n_units = built.len();
+        let held_fits = !DeviceMemory::detect().too_big(maps.iter().map(|m| m.1 as u64).sum());
         let rate = AtomicU64::new(opts.flash_bytes_per_sec.map_or(0, f64::to_bits));
         let inner = Arc::new(Inner {
             rate,
@@ -993,6 +1002,7 @@ impl Streamer {
             device_reads: std::sync::atomic::AtomicBool::new(false),
             device_maps: std::sync::atomic::AtomicBool::new(false),
             unit_mapped: (0..n_units).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            held_fits,
             evq: Mutex::new((Vec::new(), false)),
             evcv: Condvar::new(),
         });

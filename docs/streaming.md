@@ -249,7 +249,8 @@ plan, which enters units and experts as a one-token step does; elsewhere a strea
 are its sessions' steps one after the other); no CUDA graphs and no greedy chains for such plans
 (the units are entered between launches). Prompts run on the device's prefill plans (since
 December 24; before, the host's passes with the device's products): each chunk (the held
-model's: 512 tokens for a dense model, 2048 with routed experts) enters the units layer by layer,
+model's: 512 tokens for a dense model, 2048 with routed experts; 1024 for a dense model that would
+not fit the device held, which has no held run to match, `UnitGate::held_fits`) enters the units layer by layer,
 so a streamed unit is read once for all the chunk's tokens, and a routed layer's experts are
 entered as the union of the chunk's routing (read back in one copy, entered most chosen first;
 `OXINFER_STREAM_DEVICE_PROMPT=0`: the host's passes). A

@@ -3222,11 +3222,24 @@ impl CudaBackend {
             .unwrap_or_else(|| {
                 let floats: usize = g.bufs.iter().sum();
                 let moe = g.ops.iter().any(|op| matches!(op, Op::Experts(_)));
+                // A streamed dense model that would not fit the device held: no held bits to
+                // match, and a longer chunk reads its streamed units once for twice the tokens
+                // (Qwen3-8B Q4_K_M on a DGX Spark at a 3 GB budget, pp2048: 703 -> 1437 tok/s;
+                // held, 1024 is level with 512 there, docs/streaming.md).
+                let streamed = |d: &crate::gpu::DeviceWeight| crate::gpu::decode::is_streamed(d);
+                let unfit = !moe
+                    && super::stream_units()
+                    && g.gate.as_ref().is_some_and(|gt| !gt.held_fits())
+                    && g.ops.iter().any(
+                        |op| matches!(op, Op::Linear { dev, w2, .. } if streamed(dev) || w2.as_ref().is_some_and(|(_, d)| streamed(d))),
+                    );
                 // A split's card plan: the most tokens always (each step sends every host layer's
                 // weights; its arena is the device layers' prompt plan's, which the split's room
                 // counted at these tokens), and that plan, whose arena is as large as the card
                 // plan's, with it counted as room it has.
-                if moe
+                if unfit {
+                    PF_TOKENS_WIDE
+                } else if moe
                     && self.bind()
                     && (g.card || {
                         let (mut free, mut all) = (0usize, 0usize);
