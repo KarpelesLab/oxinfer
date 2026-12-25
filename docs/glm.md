@@ -99,8 +99,9 @@ and goes back to it as the original does), `engine::tests::glm_prompt_cache_and_
 last token restored, is the first engine's and that of an engine without a cache, the next turn
 too; `save_session` after a turn and `load_session` in another engine give the same next
 reply) and `drafts_prompt_cache_restores`, which now runs GLM-5.4 with a DFlash-2 draft
-(restored, the same reply, drafts made). Not run on real weights (no machine here holds a
-release).
+(restored, the same reply, drafts made). On the real weights of GLM-5.4's MXFP8 release
+([The real weights](#the-real-weights-1)) each run stored its conversation in the prompt cache
+(in 7 to 20 ms); restoring one there was not measured.
 
 ## Checkpoints
 
@@ -310,7 +311,7 @@ seconds`), the whole between `<|begin_of_video|>` and `<|end_of_video|>`. llama.
 
 | repository | experts | other matrices | size | here |
 |---|---|---|---|---|
-| zai-org/GLM-5.4 | MXFP8 (E4M3, an E8M0 scale per 32) | MXFP8, `kv_b_proj` read back as bf16 | 780 GB | loads from its headers: 56.9 GB read per decoded token, 6.3 GB resident at load |
+| zai-org/GLM-5.4 | MXFP8 (E4M3, an E8M0 scale per 32) | MXFP8, `kv_b_proj` read back as bf16 | 780 GB | runs, streamed on a DGX Spark ([The real weights](#the-real-weights-1)): 56.9 GB read per decoded token, 6.2 GB resident at load |
 | zai-org/GLM-5.4-BF16 | bf16 | bf16 | 1508 GB | loads from its headers: 108.8 GB a token, 3.1 GB at load |
 | RadixArk/GLM-5.4-INT8 | int8 rows, an F32 scale per row (compressed-tensors) | the same | 758 GB | loads from its headers: 56.9 GB a token, 7.4 GB at load; activations stay float (the release's W8A8 quantizes them per token) |
 | RadixArk/GLM-5.4-MXFP4-FP8 | MXFP4 codes in a U8 `.weight` | FP8 with a scale per row | 412 GB | loads from its headers: 42.3 GB a token, 4.5 GB at load (3.0 GB anonymous); experts repacked when routed to (below) |
@@ -433,7 +434,8 @@ model's `config.json` alone): every one of its 81 tensors is read with the shape
 imply (5 layers of 6144, 12 key / value heads of 64, a window of 2048, blocks of 8, mask token
 154856, the streams of slots 82, 88, 94, 100 and 106 of 106); a draft pass reads 3.49 GB.
 
-Not measured: acceptance and speed on the real weights (no machine here holds the target).
+Not measured: acceptance and speed on the real weights (the draft was not fetched for the run of
+the MXFP8 release, [The real weights](#the-real-weights-1)).
 
 ### Agreement
 
@@ -495,8 +497,51 @@ Metal) `tests/metal_products_check.rs` (`OXINFER_TEST_FAMILY=glm54`) keeps the d
 catches a wrong device at the load (13.39, 13.39 and 10.19 nats), whose model then computes
 the CPU's logits bit for bit.
 
-The decoder was not run on the real weights: the smallest release is 412 GB and the machine
-these checks ran on has 125 GB of RAM and 230 GB of free disk. Running it needs a machine that
-holds a release (the MXFP8 one streams from flash on one with about 128 GB of RAM and 800 GB
-of storage, reading 56.9 GB a token) or two machines with `split`; the chat, tool calls,
-images and MTP acceptance on real weights are left to such a run.
+### The real weights
+
+zai-org/GLM-5.4 (the MXFP8 release: 284 files, 780 GB, every file checked against its LFS
+sha256) ran on a DGX Spark (GB10, 20 Arm cores, 121 GB of unified memory, the weights on its
+NVMe), streamed (`--stream`, greedy: `--temp 0 --no-draft --no-lookup`), each run under a guard
+of its anonymous and whole resident sets, in December 2026. The CPU runs of December 25 are of
+a build of December 24 with `--cache-budget-gb 60`; the others (December 26) of a build of
+master at ddda4444 with the MXFP8 fix below and `--cache-budget-gb 40`.
+
+| run | flags | result | prefill | decode | memory at most |
+|---|---|---|---|---|---|
+| load (`glm5_check - --mmap --cpu`) | | 78 layers, 106 run per token, 56.89 GB read per decoded token, loaded in 5.0 s | | | 6.24 GB resident (4.8 GB anonymous) |
+| chat, CPU, build of Dec 24 | `--device cpu`, budget 60 | "The sky appears blue because molecules in the atmosphere scatter shorter (blue) wavelengths of sunlight more strongly than longer (red) wavelengths—a phenomenon called Rayleigh scattering. As sunlight passes through the air, this scattered blue light reaches our eyes from all directions, making the sky look blue." | 76 tokens in 121.2 s (0.63 tokens/s) | 56 in 310.4 s (0.18 tokens/s) | 5.0 GB anonymous, 63.4 GB in all |
+| chat, CPU | `--device cpu`, budget 40 | the same first sentence, then "This scattered blue light reaches our eyes from all directions, making the sky look blue during the day." | 76 in 165.2 s (0.46) | 52 in 362.7 s (0.14) | 5.0 GB, 48.5 GB |
+| chat, CUDA | `--device auto` (cuda, sm_121), budget 40 | the CPU's reply of the same build, word for word | 76 in 162.1 s (0.47) | 52 in 361.0 s (0.14) | 5.0 GB, 49.3 GB |
+| tool call, CPU, build of Dec 24 | `--tools`, budget 60 | `calculate({"expression":"1234.5 * 6789 - 2^20"})` -> 7332444.5, then "1234.5 × 6789 − 2²⁰ = **7,332,444.5**" (correct) | 344 in 212.0 s, then 13 in 41.0 s | 22 in 135.2 s, then 27 in 159.9 s (0.16 / 0.17) | 5.2 GB, 67.0 GB |
+| image, CUDA | `--image` of a 504 x 336 photograph of a tabby cat on snow (216 image tokens), budget 40 | "A brown tabby cat stands alertly on a snowy surface, its striped tail raised behind it. The cat gazes directly at the camera with yellow-green eyes, its fur contrasting against the white, sunlit snow." (accurate) | 290 in 288.9 s (1.0) | 44 in 307.6 s (0.14) | 5.3 GB, 52.1 GB |
+| MTP, CUDA | `--mtp` (3 drafts a round), "Write a short paragraph about the history of the bicycle.", budget 40 | a coherent, factual paragraph (Drais' 1817 running machine, the 1860s velocipede, the penny-farthing, Starley's 1885 Rover, Dunlop's 1888 tire); 59 forwards for 160 tokens, 2.71 tokens a forward, drafts accepted 100 / 175 = 57% | 76 in 166.6 s (0.46) | 160 in 1070.5 s (0.15) | 5.1 GB, 54.6 GB |
+
+The CUDA runs compute what the CPU runs do: GLM has no decode plan on a device, and CUDA has
+no kernels for MXFP8's block-scaled FP8 matrices, so the matrices stay on the CPU (the speeds
+are the CPU's and the replies the same). With MTP each forward checks 4 tokens and reads the
+experts they route to, so 2.71 tokens a forward gave about the plain speed (0.15 against 0.14
+tokens/s): the decode is bound by reading the routed experts from storage.
+
+Perplexity (`glm5_check w - --stream GB --ppl ppl.txt 1024 2`: 2 chunks of 1024 tokens, the
+second half of each scored, teacher-forced) on the start of Project Gutenberg's text of *Pride
+and Prejudice* (pg1342; a text the model has very likely memorized, so the number says the
+weights and the decoder are right, not how well the model predicts unseen text):
+
+| device | budget | chunk 1 | chunk 2 | both | seconds a chunk |
+|---|---|---|---|---|---|
+| CPU (build of Dec 24) | 60 | 1.0992 | 1.0430 | 1.0707 | 361.4, 364.2 |
+| `--device auto` (CUDA) | 40 | 1.0992 | 1.0430 | 1.0707 | 368.2, 370.1 |
+
+The GPU legs first failed: on CUDA every MXFP8 matrix's E8M0 scale bytes were expanded into an
+f32 copy at load (CUDA's kernels took f32 scales, but have none for these matrices), about 94
+GB of anonymous memory for this release on top of its streamed weights. The load grew at about
+1.6 GB/s until the guard ended it (41 GB anonymous with a budget of 60; 61 and 73 GB with a
+budget of 40 and higher caps). Since December 26 the bytes stay mapped from the file on every
+backend (`ggml::e8m0_in_place`; `OXINFER_MXFP8_SCALES=f32` still expands them), and Inkling-2's
+CUDA upload, the one device path that reads such matrices, expands the bytes of each matrix it
+copies (`inkling::cuda::tests::e8m0_bytes_upload_as_their_f32_expansion`). The same load then
+stays at 5.0 GB anonymous.
+
+Not run on the real weights: the BF16, INT8 and 4-bit releases, video, the DFlash-2 draft, a
+split across two machines, and the CUDA speed of the release with device kernels for its
+format (there are none).
