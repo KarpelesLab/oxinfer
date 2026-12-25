@@ -1,7 +1,10 @@
-//! LTX-2.5's prompt encoding (`ltx_core.text_encoders.gemma`): the release's Gemma 4 12B text
-//! encoder (`text_encoders/gemma4-12b-with-proj-ltx-2.5-*.safetensors`, transformers'
-//! `gemma4_unified` text model with its config, tokenizer and the two projections in one file),
-//! then the feature extractor:
+//! LTX's prompt encoding (`ltx_core.text_encoders.gemma`): LTX-2.5's Gemma 4 12B text encoder
+//! (`text_encoders/gemma4-12b-with-proj-ltx-2.5-*.safetensors`, transformers' `gemma4_unified`
+//! text model with its config, tokenizer and the two projections in one file), or LTX-2.3's
+//! Gemma 3 12B (`gemma-3-12b-it-qat-q4_0-unquantized`, a transformers folder: `config.json`,
+//! `tokenizer.json`, the weights; [`TextEncoder::load_split`]) with the projections from the
+//! LTX-2.3 checkpoint; then the feature extractor (the same for both: `FeatureExtractorV2`, 48
+//! layers of 3840 and the embeddings):
 //!
 //! 1. the prompt (stripped) as `<bos>` and its tokens, at most 1024 (`LTXGemmaTokenizer`; the
 //!    reference left-pads to 1024 with an attention mask, which leaves the valid rows as they are
@@ -51,6 +54,24 @@ pub fn gemma_config(files: &ModelFiles) -> Result<serde_json::Value> {
 impl<'a> TextEncoder<'a> {
     pub fn load(files: &'a ModelFiles) -> Result<Self> {
         let raw = gemma_config(files)?;
+        let tok = files.bytes("tokenizer_json").context("LTX text encoder: no tokenizer")?;
+        Self::load_parts(files, raw, tok, files)
+    }
+
+    /// A Gemma 3 text encoder from a transformers folder (`dir`: `config.json`, `tokenizer.json`
+    /// and the weights in `files`) with the projections of `proj` (LTX-2.3's checkpoint).
+    pub fn load_split(files: &'a ModelFiles, dir: &std::path::Path, proj: &'a ModelFiles) -> Result<Self> {
+        let raw = crate::config::parse_config(
+            &std::fs::read(dir.join("config.json")).with_context(|| format!("{}: no config.json", dir.display()))?,
+        )
+        .with_context(|| format!("{}/config.json", dir.display()))?;
+        let tok = std::fs::read(dir.join("tokenizer.json")).with_context(|| format!("{}: no tokenizer.json", dir.display()))?;
+        Self::load_parts(files, raw, &tok, proj)
+    }
+
+    /// A text encoder of the Gemma `files` with config `raw` (transformers' `config.json`), tokenizer
+    /// `tok` (`tokenizer.json`'s bytes) and the projections of `proj`.
+    pub fn load_parts(files: &'a ModelFiles, raw: serde_json::Value, tok: &[u8], proj: &'a ModelFiles) -> Result<Self> {
         let bos = raw
             .get("text_config")
             .and_then(|t| t.get("bos_token_id"))
@@ -69,13 +90,12 @@ impl<'a> TextEncoder<'a> {
         } else {
             Vec::new()
         };
-        let mut tok = crate::tokenizer::Tokenizer::from_bytes(files.bytes("tokenizer_json").context("LTX text encoder: no tokenizer")?)
-            .map_err(|e| anyhow::anyhow!("LTX text encoder tokenizer: {e}"))?;
+        let mut tok = crate::tokenizer::Tokenizer::from_bytes(tok).map_err(|e| anyhow::anyhow!("LTX text encoder tokenizer: {e}"))?;
         // (Ids past the embedding table are refused.)
         tok.set_id_limit(Some(vocab));
         let flat = h * (nl + 1);
         let out = |name: &str| -> Result<usize> {
-            let i = files
+            let i = proj
                 .info(&format!("{name}.weight"))
                 .with_context(|| format!("missing tensor {name}.weight"))?;
             if i.shape.len() != 2 || i.shape[1] != flat {
@@ -89,8 +109,8 @@ impl<'a> TextEncoder<'a> {
         );
         let (vd, ad) = (out(vn)?, out(an)?);
         Ok(Self {
-            video_proj: DLin::load(files, vn, vd, flat, true)?,
-            audio_proj: DLin::load(files, an, ad, flat, true)?,
+            video_proj: DLin::load(proj, vn, vd, flat, true)?,
+            audio_proj: DLin::load(proj, an, ad, flat, true)?,
             model,
             _int8: int8,
             tok,

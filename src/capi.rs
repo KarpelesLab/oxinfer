@@ -2872,7 +2872,7 @@ enum VideoPipe {
     Ltx(Box<crate::ltx::Pipeline>),
 }
 
-/// A video pipeline handle (MiniMax-H3 or LTX-2.5).
+/// A video pipeline handle (MiniMax-H3 or LTX: LTX-2.5, LTX-2.3).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OxiVideo {
     pipe: Mutex<VideoPipe>,
@@ -2887,7 +2887,9 @@ pub struct OxiVideo {
 /// `transformer` (`int8`, `bf16`, `nvfp4`, `dev`, `dev-bf16` or a file), `text_encoder`, `vae`
 /// (`conv`, `diff`: the diffusion decoder, or a file), `audio_vae`, `upsampler`,
 /// `temporal_upsampler`, `duration_head`, `text_bf16`, `temporal`, `distilled_lora`, `lora`,
-/// `device`, `exact_attention`), plus `cache_dir`.
+/// `device`, `exact_attention`) or LTX-2.3 (`Lightricks/LTX-2.3`, `-fp8`, `-nvfp4`, a release
+/// folder or a checkpoint file; the same options, [`crate::ltx::api::load_with_options`]),
+/// plus `cache_dir`.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_video_load(

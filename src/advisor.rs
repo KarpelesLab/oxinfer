@@ -1308,6 +1308,15 @@ pub const CATALOG: &[Model] = &[
              transformer in whole passes on Metal: 768x512, 121 frames (two stages) in 88 s on an M5 Max, \
              22 GB resident; 7.8 s a forward on the CPU at 384x256x25 (docs/ltx.md)",
         ),
+    Model::new("Lightricks/LTX-2.3", Kind::Video, 34.6, 71.5, &[TextToVideo, ImageToVideo])
+        .fixed(Format::Bf16, "bf16 checkpoint (distilled 1.1) and Gemma 3 12B")
+        .note(
+            "LTX-2.5's predecessor: 22B audio-video DiT in one bf16 checkpoint (46.1 GB, VAEs included) + the Gemma 3 12B \
+             text encoder (Lightricks/gemma-3-12b-it-qat-q4_0-unquantized, 24.4 GB, fetched with it); the distilled two-stage \
+             pipeline (8 + 3 Euler forwards) with a 48 kHz stereo soundtrack; image to video, the x2 / x1.5 spatial \
+             upsamplers, LoRAs (the distilled LoRA on the dev transformer), the FP8 (Lightricks/LTX-2.3-fp8) and NVFP4 \
+             files (docs/ltx.md#ltx-23)",
+        ),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \

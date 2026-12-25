@@ -1,5 +1,6 @@
-//! `oxinfer --model Lightricks/LTX-2.5 -p "..." -o clip.mp4`: LTX-2.5 text (and image) to video
-//! with its soundtrack (`oxinfer::ltx`; docs/ltx.md).
+//! `oxinfer --model Lightricks/LTX-2.5 -p "..." -o clip.mp4`: LTX-2.5 (or LTX-2.3:
+//! `Lightricks/LTX-2.3`) text (and image) to video with its soundtrack (`oxinfer::ltx`;
+//! docs/ltx.md).
 //!
 //! ```text
 //! oxinfer --model Lightricks/LTX-2.5 -p "A red fox trots across a snowy clearing" \
@@ -7,17 +8,20 @@
 //! oxinfer --model Lightricks/LTX-2.5 --init-image first.png -p "..." -o clip.mp4
 //! ```
 //!
-//! The release is gated; its files come from the public mirror `comfyicu/LTX-2.5` (only the
-//! parts a run reads). `--model` may also be a local folder in the release's layout or one of its
-//! transformer files (the other parts are then taken from the folder above it).
+//! LTX-2.5 is gated; its files come from the public mirror `comfyicu/LTX-2.5` (only the parts a
+//! run reads). LTX-2.3 is public: its checkpoint, upsamplers and LoRA from `Lightricks/LTX-2.3`
+//! (`-fp8`, `-nvfp4`), its Gemma 3 text encoder from
+//! `Lightricks/gemma-3-12b-it-qat-q4_0-unquantized`. `--model` may also be a local folder in a
+//! release's layout or one of its transformer files (the other parts are then taken from the
+//! folder above it for LTX-2.5, from the checkpoint and its folder for LTX-2.3).
 
 use crate::Args;
 use anyhow::{Context, Result, bail};
 use oxinfer::clock::Instant;
-use oxinfer::ltx::{self, FetchOptions, ImageCond, Noise, Params, Paths, Pipeline, Variant, VideoVae};
+use oxinfer::ltx::{self, FetchOptions, ImageCond, Noise, Params, Pipeline, Variant, VideoVae};
 use std::path::{Path, PathBuf};
 
-/// The LTX-2.5 flags.
+/// The LTX flags (both releases).
 #[derive(Default, Clone)]
 pub struct LtxArgs {
     /// `--fps F` (default 24).
@@ -37,8 +41,12 @@ pub struct LtxArgs {
     pub stage2_sigmas: Option<Vec<f32>>,
     /// `--text-bf16`: the bf16 text encoder (when downloading).
     pub text_bf16: bool,
-    /// `--upsampler FILE`, `--temporal-upsampler FILE`, `--duration-head FILE`.
+    /// `--upsampler FILE`, `--temporal-upsampler FILE`, `--duration-head FILE`
+    /// (`--upsampler x2|x1.5` picks LTX-2.3's spatial upsampler).
     pub upsampler: Option<PathBuf>,
+    pub spatial: ltx::v23::Spatial,
+    /// `--distilled-lora-version 1.0|1.1`: LTX-2.3's distilled LoRA (default 1.1).
+    pub distilled_lora_10: bool,
     pub temporal_upsampler: Option<PathBuf>,
     pub duration_head: Option<PathBuf>,
     /// `--distilled-lora`: the release's distilled LoRA on the dev transformer.
@@ -79,7 +87,7 @@ fn floats(v: &str) -> Result<Vec<f32>> {
 }
 
 impl LtxArgs {
-    /// Takes `flag` (with its value from `val`) if it is an LTX-2.5 flag.
+    /// Takes `flag` (with its value from `val`) if it is an LTX flag.
     pub fn parse(&mut self, flag: &str, val: &mut dyn FnMut() -> Result<String>) -> Result<bool> {
         match flag {
             "--fps" => self.fps = Some(val()?.parse()?),
@@ -97,7 +105,21 @@ impl LtxArgs {
             "--sigmas" => self.sigmas = Some(floats(&val()?)?),
             "--stage2-sigmas" => self.stage2_sigmas = Some(floats(&val()?)?),
             "--text-bf16" => self.text_bf16 = true,
-            "--upsampler" => self.upsampler = Some(PathBuf::from(val()?)),
+            "--upsampler" => {
+                let v = val()?;
+                match ltx::v23::Spatial::parse(&v) {
+                    Some(s) => self.spatial = s,
+                    None => self.upsampler = Some(PathBuf::from(v)),
+                }
+            }
+            "--distilled-lora-version" => {
+                self.distilled_lora = true;
+                self.distilled_lora_10 = match val()?.as_str() {
+                    "1.0" | "1" | "10" => true,
+                    "1.1" | "11" => false,
+                    v => bail!("--distilled-lora-version {v:?}: 1.0 or 1.1"),
+                };
+            }
             "--temporal-upsampler" => self.temporal_upsampler = Some(PathBuf::from(val()?)),
             "--duration-head" => self.duration_head = Some(PathBuf::from(val()?)),
             "--distilled-lora" => self.distilled_lora = true,
@@ -106,7 +128,9 @@ impl LtxArgs {
             "--no-guidance" => self.guidance = Some("off".into()),
             "--refine-audio" => self.refine_audio = true,
             "--image-crf" => self.image_crf = Some(val()?.parse()?),
-            "--enhance-prompt" => self.enhance_prompt = Some(ltx::enhance::DEFAULT_ENHANCER.to_string()),
+            // (The release's own enhancer: [`ltx::enhance::DEFAULT_ENHANCER`] for LTX-2.5, the text
+            // encoder itself for LTX-2.3.)
+            "--enhance-prompt" => self.enhance_prompt = Some(String::new()),
             "--prompt-enhancer" => self.enhance_prompt = Some(val()?),
             "--audio-start" => self.audio_start = val()?.parse()?,
             "--audio-max-duration" => self.audio_max_duration = Some(val()?.parse()?),
@@ -153,8 +177,8 @@ impl LtxArgs {
     }
 }
 
-/// Whether the command line runs LTX-2.5: the release's repository id (or its mirror's), or a
-/// folder / transformer file of it.
+/// Whether the command line runs LTX: a release's repository id (LTX-2.5's or its mirror's,
+/// LTX-2.3's), or a folder / transformer file of one.
 pub fn wants(args: &Args) -> bool {
     ltx::is_repo(&args.model.to_string_lossy()) || ltx::is_ltx(&args.model)
 }
@@ -180,30 +204,35 @@ pub fn run(args: &Args) -> Result<()> {
     let t0 = Instant::now();
     let a = &args.ltx;
     let spec = args.model.to_string_lossy().to_string();
-    // `--transformer int8|bf16|nvfp4|dev|dev-bf16` picks a release file; a path names one.
+    // `--transformer int8|bf16|nvfp4|dev|dev-bf16` (LTX-2.3: `distilled`, `distilled-1.0`,
+    // `fp8`, `dev`, `dev-fp8`, `dev-nvfp4`) picks a release file; a path names one.
     let variant = args.transformer.as_ref().and_then(|t| Variant::parse(&t.to_string_lossy()));
     // `--vae conv|diff` picks the release's decoder; a path names a file.
     let vae_kind = args.flux.vae.as_deref().and_then(VideoVae::parse);
-    let mut paths = if ltx::is_repo(&spec) && !args.model.exists() {
-        let o = {
-            let mut v = FetchOptions::default();
-            v.variant = variant.unwrap_or_default();
-            v.text_bf16 = a.text_bf16;
-            v.temporal_upsampler = a.temporal_upscale > 0;
-            v.distilled_lora = a.distilled_lora;
-            v.vae = vae_kind.unwrap_or_default();
-            v
-        };
-        let dir = ltx::fetch(&spec, &o, args.cache_dir.as_deref())?;
-        Paths::resolve_vae(&dir, Some(o.variant), o.vae)?
-    } else {
-        Paths::resolve_vae(&args.model, variant, vae_kind.unwrap_or_default())?
+    let o = {
+        let mut v = FetchOptions::default();
+        v.text_bf16 = a.text_bf16;
+        v.temporal_upsampler = a.temporal_upscale > 0;
+        v.distilled_lora = a.distilled_lora;
+        v.distilled_lora_10 = a.distilled_lora_10;
+        v.vae = vae_kind.unwrap_or_default();
+        v.spatial = a.spatial;
+        v
     };
+    // An LTX-2.3 checkpoint named as the transformer holds the other parts: it is the source.
+    let mut spec = spec;
+    let mut own_transformer = args.transformer.as_ref().filter(|_| variant.is_none()).cloned();
+    if ltx::v23::is_repo(&spec)
+        && let Some(t) = own_transformer.take()
+    {
+        spec = part(&t, args)?.to_string_lossy().to_string();
+    }
+    let mut paths = ltx::locate(&spec, variant, &o, args.cache_dir.as_deref())?;
     if args.download_only {
-        eprintln!("[LTX-2.5 parts: {}]", paths.transformer.display());
+        eprintln!("[LTX parts: {}]", paths.transformer.display());
         return Ok(());
     }
-    if let Some(t) = args.transformer.as_ref().filter(|_| variant.is_none()) {
+    if let Some(t) = &own_transformer {
         paths.transformer = part(t, args)?;
     }
     if let Some(t) = &args.flux.text_encoder {
@@ -223,19 +252,6 @@ pub fn run(args: &Args) -> Result<()> {
         if let Some(f) = flag {
             *slot = Some(part(f, args)?);
         }
-    }
-    if a.distilled_lora {
-        let root = paths
-            .transformer
-            .parent()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let l = root.join(ltx::files::DISTILLED_LORA);
-        if !l.exists() {
-            bail!("--distilled-lora: {} is missing", l.display());
-        }
-        paths.distilled_lora = Some(l);
     }
     for l in &args.loras {
         paths.loras.push((l.path.clone(), l.scale));
@@ -259,7 +275,7 @@ pub fn run(args: &Args) -> Result<()> {
     p.audio = !a.no_audio;
     p.eta = a.eta;
     p.stage1_sigmas = a.sigmas.clone();
-    // Guidance: the shared `--cfg`, `--steps`, `--negative` and the LTX-2.5 flags.
+    // Guidance: the shared `--cfg`, `--steps`, `--negative` and the LTX flags.
     let mut gopts = a.guidance_opts.clone();
     if let Some(c) = args.guidance {
         gopts.push(("cfg", c.to_string()));
@@ -322,7 +338,8 @@ pub fn run(args: &Args) -> Result<()> {
     let mut pipe = Pipeline::load(paths)?;
     pipe.dit.exact_attention = a.exact_attention;
     eprintln!(
-        "[LTX-2.5: {} ({} blocks), loaded in {:.1}s]",
+        "[{}: {} ({} blocks), loaded in {:.1}s]",
+        pipe.name(),
         pipe.paths.transformer.display(),
         pipe.dit.cfg.layers,
         t1.elapsed().as_secs_f64()

@@ -326,7 +326,7 @@ struct Args {
     nemo_image: nemotron_image_cli::NemoImageArgs,
     // LongCat-Video-Avatar.
     avatar: longcat_avatar_cli::AvatarArgs,
-    // LTX-2.5.
+    // LTX-2.5 and LTX-2.3.
     ltx: ltx_cli::LtxArgs,
     // Stable Diffusion 3 / 3.5.
     sd3: sd3_cli::Sd3Args,
@@ -593,25 +593,31 @@ fn usage() -> ! {
          \x20 --no-distill         the base model alone: --steps, --guidance, --audio-guidance (default 50, 4, 4)\n\
          \x20 --audio-mode para|add, --ref-index N, --mask-frames N, --avatar-base DIR\n\
          \n\
-         LTX-2.5 (Lightricks/LTX-2.5, fetched from its public mirror comfyicu/LTX-2.5; a local folder\n\
-         or transformer file; see docs/ltx.md): text / image to video with a 48 kHz stereo soundtrack\n\
-         (-p, -o, --size WxH (multiples of 64; 32 with --one-stage), --seed, --lora as above):\n\
-         \x20 --frames N           rounded down to 8 k + 1 (default: the duration head's prediction)\n\
+         LTX-2.5 (Lightricks/LTX-2.5, fetched from its public mirror comfyicu/LTX-2.5) and LTX-2.3\n\
+         (Lightricks/LTX-2.3, -fp8, -nvfp4; its Gemma 3 text encoder from\n\
+         Lightricks/gemma-3-12b-it-qat-q4_0-unquantized); a local folder or transformer file; see\n\
+         docs/ltx.md: text / image to video with a 48 kHz stereo soundtrack (-p, -o, --size WxH\n\
+         (multiples of 64; 96 with --upsampler x1.5; 32 with --one-stage), --seed, --lora as above):\n\
+         \x20 --frames N           rounded down to 8 k + 1 (default: the duration head's prediction; 121)\n\
          \x20 --fps F              frame rate (default 24); --no-audio skips the soundtrack\n\
          \x20 --init-image FILE    the first frame (--strength F, default 1); --last-image FILE the last;\n\
          \x20                      --image FILE@FRAME[:S] a guide image at FRAME (repeatable)\n\
          \x20 --one-stage          the distilled schedule at the full size (no spatial upsampler)\n\
          \x20 --temporal-upscale   twice the frames and rate (DFR rounds: tiles between generated keyframes);\n\
          \x20                      --temporal-rounds 2: four times\n\
-         \x20 --transformer int8|bf16|nvfp4|dev|dev-bf16|FILE   the transformer (default int8)\n\
-         \x20 --distilled-lora     the release's distilled LoRA on the dev transformer (its 2nd stage)\n\
+         \x20 --transformer int8|bf16|nvfp4|dev|dev-bf16|FILE   the transformer (default int8); LTX-2.3:\n\
+         \x20                      distilled (1.1, bf16; default)|distilled-1.0|fp8|dev|dev-fp8|dev-nvfp4\n\
+         \x20 --distilled-lora     the release's distilled LoRA on the dev transformer (its 2nd stage);\n\
+         \x20                      LTX-2.3: --distilled-lora-version 1.0|1.1 (default 1.1)\n\
+         \x20 --upsampler x2|x1.5|FILE   the spatial upsampler (x1.5: LTX-2.3's, the first stage at 2/3)\n\
          \x20 the dev transformer is guided (ti2vid: 30 Euler steps, CFG / STG / modality; one stage\n\
          \x20 without --distilled-lora): --steps N, --cfg F, --negative TEXT, --audio-cfg F, --stg F,\n\
          \x20 --audio-stg F, --stg-blocks L|all, --audio-stg-blocks L, --rescale F, --audio-rescale F,\n\
          \x20 --modality-scale F, --audio-modality-scale F, --skip-step N, --audio-skip-step N,\n\
          \x20 --guidance-mode auto|on|off (--no-guidance: off), --refine-audio (denoise audio in stage 2)\n\
-         \x20 --image-crf N        H.264 CRF images are re-compressed at first (default 18; 0: off)\n\
-         \x20 --enhance-prompt     rewrite the prompt with Gemma 4 E2B-it first (--prompt-enhancer MODEL)\n\
+         \x20 --image-crf N        H.264 CRF images are re-compressed at first (default 18; LTX-2.3 33; 0: off)\n\
+         \x20 --enhance-prompt     rewrite the prompt first: Gemma 4 E2B-it (LTX-2.3: its Gemma 3 text\n\
+         \x20                      encoder); --prompt-enhancer MODEL\n\
          \x20 --audio FILE         audio to video: the soundtrack (kept) the video is made for (length from it\n\
          \x20                      without --frames); --audio-start S, --audio-max-duration S\n\
          \x20 --video FILE --retake START:END   regenerate seconds START to END of the video (--keep-audio,\n\
@@ -621,7 +627,7 @@ fn usage() -> ! {
          \x20                      --sampler euler|res2s, --distilled-lora-strengths A,B\n\
          \x20 --vae conv|diff|FILE the video decoder: convolutional (default) or the diffusion one (DiffVAE)
          \x20 --text-encoder FILE, --vae FILE, --audio-vae FILE, --upsampler FILE, --duration-head FILE\n\
-         \x20 --sigmas a,b,..,0, --stage2-sigmas a,..,0, --eta F (ancestral noise; 1 distilled, 0 guided), --noise torch\n\
+         \x20 --sigmas a,b,..,0, --stage2-sigmas a,..,0, --eta F (ancestral noise; 1 LTX-2.5 distilled, else 0), --noise torch\n\
          \x20 --exact-attention    the GPU's video attention on float32 operands (else half)\n\
          \n\
          MOSS-Image (lodestones/Kromoss, OpenMOSS-Team/MOSS-Image-*; see docs/moss-image.md): text to\n\
@@ -2124,7 +2130,8 @@ fn cli() -> Result<()> {
     } else if spec.ends_with(".safetensors") {
         resolve_file(&spec, args.cache_dir.as_deref())?
     } else if !args.model.exists() && oxinfer::ltx::is_repo(&spec) {
-        // LTX-2.5: its loader fetches the parts a run reads (from the public mirror).
+        // LTX-2.5 and LTX-2.3: their loader fetches the parts a run reads (LTX-2.5's from the
+        // public mirror).
         args.model.clone()
     } else if !args.model.exists() && spec == oxinfer::longcat_avatar::AVATAR_REPO {
         // LongCat-Video-Avatar: its loader fetches the parts it reads (one of two transformers,

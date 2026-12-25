@@ -85,8 +85,13 @@ impl Tensors {
         self.list.push((name.to_string(), "U8", vec![b.len()], b.to_vec()));
     }
 
+    /// A metadata entry: a string as it is, anything else as its JSON text.
     fn meta(&mut self, k: &str, v: Value) {
-        self.meta.insert(k.to_string(), Value::String(v.to_string()));
+        let s = match v {
+            Value::String(s) => s,
+            v => v.to_string(),
+        };
+        self.meta.insert(k.to_string(), Value::String(s));
     }
 
     fn write(mut self, path: &Path) -> Result<()> {
@@ -150,7 +155,16 @@ fn ada(t: &mut Tensors, p: &str, dim: usize, coeff: usize) {
 
 fn write_dit(path: &Path) -> Result<()> {
     let mut t = Tensors::new(11);
-    let config = json!({"transformer": {
+    let config = dit_tensors(&mut t, false);
+    t.meta("config", config);
+    t.meta("model_version", json!("2.5.0"));
+    t.write(path)
+}
+
+/// The transformer's tensors into `t` and its `config` (LTX-2.3's with `v23`: feed-forward
+/// biases, no keyframe embedding).
+fn dit_tensors(t: &mut Tensors, v23: bool) -> Value {
+    let mut config = json!({"transformer": {
         "_class_name": "AVTransformer3DModel", "num_layers": 2, "num_attention_heads": HEADS, "attention_head_dim": HD,
         "audio_num_attention_heads": HEADS, "audio_attention_head_dim": AD / HEADS, "in_channels": LAT, "out_channels": LAT,
         "audio_in_channels": LAT, "audio_out_channels": LAT, "cross_attention_dim": D, "audio_cross_attention_dim": AD,
@@ -161,19 +175,21 @@ fn write_dit(path: &Path) -> Result<()> {
         "connector_num_learnable_registers": 4, "connector_positional_embedding_max_pos": [4096], "rope_type": "split",
         "caption_proj_before_connector": true, "frequencies_precision": "float64"
     }});
-    t.meta("config", config);
-    t.meta("model_version", json!("2.5.0"));
+    if !v23 {
+        config["transformer"]["ff_bias"] = json!(false);
+        config["transformer"]["use_keyframes_abs_pos_embedding"] = json!(true);
+    }
     let p = "model.diffusion_model.";
     for i in 0..2 {
         let b = format!("{p}transformer_blocks.{i}");
-        attn(&mut t, &format!("{b}.attn1"), D, D, HEADS, HD);
-        attn(&mut t, &format!("{b}.attn2"), D, D, HEADS, HD);
-        ff(&mut t, &format!("{b}.ff"), D, false);
-        attn(&mut t, &format!("{b}.audio_attn1"), AD, AD, HEADS, AD / HEADS);
-        attn(&mut t, &format!("{b}.audio_attn2"), AD, AD, HEADS, AD / HEADS);
-        ff(&mut t, &format!("{b}.audio_ff"), AD, false);
-        attn(&mut t, &format!("{b}.audio_to_video_attn"), D, AD, HEADS, AD / HEADS);
-        attn(&mut t, &format!("{b}.video_to_audio_attn"), AD, D, HEADS, AD / HEADS);
+        attn(t, &format!("{b}.attn1"), D, D, HEADS, HD);
+        attn(t, &format!("{b}.attn2"), D, D, HEADS, HD);
+        ff(t, &format!("{b}.ff"), D, v23);
+        attn(t, &format!("{b}.audio_attn1"), AD, AD, HEADS, AD / HEADS);
+        attn(t, &format!("{b}.audio_attn2"), AD, AD, HEADS, AD / HEADS);
+        ff(t, &format!("{b}.audio_ff"), AD, v23);
+        attn(t, &format!("{b}.audio_to_video_attn"), D, AD, HEADS, AD / HEADS);
+        attn(t, &format!("{b}.video_to_audio_attn"), AD, D, HEADS, AD / HEADS);
         t.uni(&format!("{b}.scale_shift_table"), &[9, D], 0.1, 0.0);
         t.uni(&format!("{b}.audio_scale_shift_table"), &[9, AD], 0.1, 0.0);
         t.uni(&format!("{b}.prompt_scale_shift_table"), &[2, D], 0.1, 0.0);
@@ -187,22 +203,24 @@ fn write_dit(path: &Path) -> Result<()> {
     t.lin(&format!("{p}audio_proj_out"), LAT, AD, 1.0, true);
     t.uni(&format!("{p}scale_shift_table"), &[2, D], 0.1, 0.0);
     t.uni(&format!("{p}audio_scale_shift_table"), &[2, AD], 0.1, 0.0);
-    t.uni(&format!("{p}keyframes_abs_pos_embedding"), &[1, D], 0.1, 0.0);
-    ada(&mut t, &format!("{p}adaln_single"), D, 9);
-    ada(&mut t, &format!("{p}audio_adaln_single"), AD, 9);
-    ada(&mut t, &format!("{p}prompt_adaln_single"), D, 2);
-    ada(&mut t, &format!("{p}audio_prompt_adaln_single"), AD, 2);
-    ada(&mut t, &format!("{p}av_ca_video_scale_shift_adaln_single"), D, 4);
-    ada(&mut t, &format!("{p}av_ca_audio_scale_shift_adaln_single"), AD, 4);
-    ada(&mut t, &format!("{p}av_ca_a2v_gate_adaln_single"), D, 1);
-    ada(&mut t, &format!("{p}av_ca_v2a_gate_adaln_single"), AD, 1);
+    if !v23 {
+        t.uni(&format!("{p}keyframes_abs_pos_embedding"), &[1, D], 0.1, 0.0);
+    }
+    ada(t, &format!("{p}adaln_single"), D, 9);
+    ada(t, &format!("{p}audio_adaln_single"), AD, 9);
+    ada(t, &format!("{p}prompt_adaln_single"), D, 2);
+    ada(t, &format!("{p}audio_prompt_adaln_single"), AD, 2);
+    ada(t, &format!("{p}av_ca_video_scale_shift_adaln_single"), D, 4);
+    ada(t, &format!("{p}av_ca_audio_scale_shift_adaln_single"), AD, 4);
+    ada(t, &format!("{p}av_ca_a2v_gate_adaln_single"), D, 1);
+    ada(t, &format!("{p}av_ca_v2a_gate_adaln_single"), AD, 1);
     for (name, dim) in [("video_embeddings_connector", D), ("audio_embeddings_connector", AD)] {
         let c = format!("{p}{name}");
-        attn(&mut t, &format!("{c}.transformer_1d_blocks.0.attn1"), dim, dim, HEADS, dim / HEADS);
-        ff(&mut t, &format!("{c}.transformer_1d_blocks.0.ff"), dim, true);
+        attn(t, &format!("{c}.transformer_1d_blocks.0.attn1"), dim, dim, HEADS, dim / HEADS);
+        ff(t, &format!("{c}.transformer_1d_blocks.0.ff"), dim, true);
         t.uni(&format!("{c}.learnable_registers"), &[4, dim], 1.0, 0.0);
     }
-    t.write(path)
+    config
 }
 
 /// A byte-level BPE `tokenizer.json`: every byte one token (ids 0 to 255), no merges, `<bos>`
@@ -291,31 +309,35 @@ fn conv3(t: &mut Tensors, p: &str, o: usize, i: usize, gain: f32) {
 
 fn write_video_vae(path: &Path) -> Result<()> {
     let mut t = Tensors::new(13);
+    let config = video_vae_tensors(&mut t, "");
+    t.meta("config", config);
+    t.write(path)
+}
+
+/// The video VAE's tensors (names after `pfx`: `vae.` in a monolith) and its `config`.
+fn video_vae_tensors(t: &mut Tensors, pfx: &str) -> Value {
     let c = 8;
     let blocks = json!([["compress_all", {"multiplier": 1}], ["compress_all", {"multiplier": 1}], ["compress_all", {"multiplier": 1}]]);
     let enc_blocks = json!([["compress_all_res", {"multiplier": 1}], ["res_x", {"num_layers": 1}], ["compress_all_res", {"multiplier": 1}], ["compress_all_res", {"multiplier": 1}]]);
-    t.meta(
-        "config",
-        json!({"vae": {"_class_name": "CausalVideoAutoencoder", "latent_channels": LAT, "patch_size": 4, "norm_layer": "pixel_norm",
-            "causal_decoder": false, "timestep_conditioning": false, "encoder_blocks": enc_blocks, "decoder_blocks": blocks,
-            "decoder_base_channels": c, "latent_log_var": "uniform", "spatial_padding_mode": "zeros"}}),
-    );
-    t.uni("per_channel_statistics.mean-of-means", &[LAT], 0.1, 0.0);
-    t.uni("per_channel_statistics.std-of-means", &[LAT], 0.1, 1.0);
-    conv3(&mut t, "decoder.conv_in.conv", c, LAT, 1.0);
+    let config = json!({"vae": {"_class_name": "CausalVideoAutoencoder", "latent_channels": LAT, "patch_size": 4, "norm_layer": "pixel_norm",
+        "causal_decoder": false, "timestep_conditioning": false, "encoder_blocks": enc_blocks, "decoder_blocks": blocks,
+        "decoder_base_channels": c, "latent_log_var": "uniform", "spatial_padding_mode": "zeros"}});
+    t.uni(&format!("{pfx}per_channel_statistics.mean-of-means"), &[LAT], 0.1, 0.0);
+    t.uni(&format!("{pfx}per_channel_statistics.std-of-means"), &[LAT], 0.1, 1.0);
+    conv3(t, &format!("{pfx}decoder.conv_in.conv"), c, LAT, 1.0);
     for i in 0..3 {
-        conv3(&mut t, &format!("decoder.up_blocks.{i}.conv.conv"), 8 * c, c, 1.0);
+        conv3(t, &format!("{pfx}decoder.up_blocks.{i}.conv.conv"), 8 * c, c, 1.0);
     }
-    conv3(&mut t, "decoder.conv_out.conv", 48, c, 1.0);
-    conv3(&mut t, "encoder.conv_in.conv", c, 48, 1.0);
+    conv3(t, &format!("{pfx}decoder.conv_out.conv"), 48, c, 1.0);
+    conv3(t, &format!("{pfx}encoder.conv_in.conv"), c, 48, 1.0);
     for i in [0, 2, 3] {
-        conv3(&mut t, &format!("encoder.down_blocks.{i}.conv.conv"), c / 8, c, 1.0);
+        conv3(t, &format!("{pfx}encoder.down_blocks.{i}.conv.conv"), c / 8, c, 1.0);
     }
     for n in ["conv1", "conv2"] {
-        conv3(&mut t, &format!("encoder.down_blocks.1.res_blocks.0.{n}.conv"), c, c, 0.5);
+        conv3(t, &format!("{pfx}encoder.down_blocks.1.res_blocks.0.{n}.conv"), c, c, 0.5);
     }
-    conv3(&mut t, "encoder.conv_out.conv", LAT + 1, c, 1.0);
-    t.write(path)
+    conv3(t, &format!("{pfx}encoder.conv_out.conv"), LAT + 1, c, 1.0);
+    config
 }
 
 fn conv2(t: &mut Tensors, p: &str, o: usize, i: usize, k: usize) {
@@ -368,6 +390,13 @@ fn generator(t: &mut Tensors, p: &str, c0: usize, rates: &[usize], kernels: &[us
 
 fn write_audio_vae(path: &Path) -> Result<()> {
     let mut t = Tensors::new(14);
+    let config = audio_vae_tensors(&mut t);
+    t.meta("config", config);
+    t.write(path)
+}
+
+/// The audio VAE's, vocoder's and bandwidth extension's tensors and their `config`.
+fn audio_vae_tensors(t: &mut Tensors) -> Value {
     let mels = 16;
     let (n_fft, hop) = (32, 8);
     let gen_cfg = |rates: &[usize], kernels: &[usize], c0: usize| {
@@ -383,39 +412,36 @@ fn write_audio_vae(path: &Path) -> Result<()> {
     o.insert("hop_length".into(), json!(hop));
     o.insert("n_fft".into(), json!(n_fft));
     o.insert("num_mels".into(), json!(mels));
-    t.meta(
-        "config",
-        json!({"audio_vae": {"model": {"params": {"ddconfig": {"mel_bins": mels, "z_channels": 2, "ch": 8, "ch_mult": [1, 2, 4],
-            "num_res_blocks": 1, "out_ch": 2, "norm_type": "pixel", "causality_axis": "height"}}}},
-            "vocoder": {"vocoder": gen_cfg(&[5, 4, 8], &[11, 8, 16], 32), "bwe": bwe}}),
-    );
+    let config = json!({"audio_vae": {"model": {"params": {"ddconfig": {"mel_bins": mels, "z_channels": 2, "ch": 8, "ch_mult": [1, 2, 4],
+        "num_res_blocks": 1, "out_ch": 2, "norm_type": "pixel", "causality_axis": "height"}}}},
+        "vocoder": {"vocoder": gen_cfg(&[5, 4, 8], &[11, 8, 16], 32), "bwe": bwe}});
     let p = "audio_vae.decoder";
     t.uni("audio_vae.per_channel_statistics.mean-of-means", &[LAT], 0.1, 0.0);
     t.uni("audio_vae.per_channel_statistics.std-of-means", &[LAT], 0.1, 1.0);
-    conv2(&mut t, &format!("{p}.conv_in.conv"), 32, 2, 3);
+    conv2(t, &format!("{p}.conv_in.conv"), 32, 2, 3);
     for b in ["block_1", "block_2"] {
-        conv2(&mut t, &format!("{p}.mid.{b}.conv1.conv"), 32, 32, 3);
-        conv2(&mut t, &format!("{p}.mid.{b}.conv2.conv"), 32, 32, 3);
+        conv2(t, &format!("{p}.mid.{b}.conv1.conv"), 32, 32, 3);
+        conv2(t, &format!("{p}.mid.{b}.conv2.conv"), 32, 32, 3);
     }
     let mut cin = 32;
     for level in (0..3).rev() {
         let co = 8 << level;
         for i in 0..2 {
             let bp = format!("{p}.up.{level}.block.{i}");
-            conv2(&mut t, &format!("{bp}.conv1.conv"), co, cin, 3);
-            conv2(&mut t, &format!("{bp}.conv2.conv"), co, co, 3);
+            conv2(t, &format!("{bp}.conv1.conv"), co, cin, 3);
+            conv2(t, &format!("{bp}.conv2.conv"), co, co, 3);
             if cin != co {
-                conv2(&mut t, &format!("{bp}.nin_shortcut.conv"), co, cin, 1);
+                conv2(t, &format!("{bp}.nin_shortcut.conv"), co, cin, 1);
             }
             cin = co;
         }
         if level != 0 {
-            conv2(&mut t, &format!("{p}.up.{level}.upsample.conv.conv"), co, co, 3);
+            conv2(t, &format!("{p}.up.{level}.upsample.conv.conv"), co, co, 3);
         }
     }
-    conv2(&mut t, &format!("{p}.conv_out.conv"), 2, 8, 3);
-    generator(&mut t, "vocoder.vocoder", 32, &[5, 4, 8], &[11, 8, 16], 2 * mels, false);
-    generator(&mut t, "vocoder.bwe_generator", 16, &[3, 8], &[7, 16], 2 * mels, false);
+    conv2(t, &format!("{p}.conv_out.conv"), 2, 8, 3);
+    generator(t, "vocoder.vocoder", 32, &[5, 4, 8], &[11, 8, 16], 2 * mels, false);
+    generator(t, "vocoder.bwe_generator", 16, &[3, 8], &[7, 16], 2 * mels, false);
     let nf = n_fft / 2 + 1;
     let mut basis = vec![0f32; 2 * nf * n_fft];
     for k in 0..nf {
@@ -429,16 +455,22 @@ fn write_audio_vae(path: &Path) -> Result<()> {
     t.put("vocoder.mel_stft.stft_fn.forward_basis", &[2 * nf, 1, n_fft], &basis);
     t.put("vocoder.mel_stft.stft_fn.inverse_basis", &[2 * nf, 1, n_fft], &basis);
     t.uni("vocoder.mel_stft.mel_basis", &[mels, nf], 0.05, 0.05);
-    t.write(path)
+    config
 }
 
 fn write_upsampler(path: &Path) -> Result<()> {
-    let mut t = Tensors::new(15);
+    write_upsampler_scaled(path, false)
+}
+
+/// The spatial upsampler: x2, or with `x1_5` LTX-2.3's x1.5 rational resampler.
+fn write_upsampler_scaled(path: &Path, x1_5: bool) -> Result<()> {
+    let mut t = Tensors::new(if x1_5 { 17 } else { 15 });
     let mid = 32;
     t.meta(
         "config",
         json!({"_class_name": "LatentUpsampler", "in_channels": LAT, "mid_channels": mid, "num_blocks_per_stage": 1, "dims": 3,
-               "spatial_upsample": true, "temporal_upsample": false, "spatial_scale": 2.0, "rational_resampler": false}),
+               "spatial_upsample": true, "temporal_upsample": false, "spatial_scale": if x1_5 { 1.5 } else { 2.0 },
+               "rational_resampler": x1_5}),
     );
     conv3(&mut t, "initial_conv", mid, LAT, 1.0);
     t.ones("initial_norm.weight", mid);
@@ -451,8 +483,16 @@ fn write_upsampler(path: &Path) -> Result<()> {
             t.uni(&format!("{s}.{n}.bias"), &[mid], 0.02, 0.0);
         }
     }
-    t.mat("upsampler.0.weight", &[4 * mid, mid, 3, 3], 1.0);
-    t.uni("upsampler.0.bias", &[4 * mid], 0.02, 0.0);
+    if x1_5 {
+        t.mat("upsampler.conv.weight", &[9 * mid, mid, 3, 3], 1.0);
+        t.uni("upsampler.conv.bias", &[9 * mid], 0.02, 0.0);
+        let row = [1f32, 4.0, 6.0, 4.0, 1.0];
+        let k: Vec<f32> = (0..25).map(|i| row[i / 5] * row[i % 5] / 256.0).collect();
+        t.put("upsampler.blur_down.kernel", &[1, 1, 5, 5], &k);
+    } else {
+        t.mat("upsampler.0.weight", &[4 * mid, mid, 3, 3], 1.0);
+        t.uni("upsampler.0.bias", &[4 * mid], 0.02, 0.0);
+    }
     conv3(&mut t, "final_conv", LAT, mid, 1.0);
     t.write(path)
 }
@@ -486,6 +526,43 @@ pub fn write_tiny_release(dir: &Path) -> Result<()> {
     write_audio_vae(&dir.join(files::AUDIO_VAE))?;
     write_upsampler(&dir.join(files::SPATIAL_UPSAMPLER))?;
     write_duration_head(&dir.join(files::DURATION_HEAD))
+}
+
+/// The tiny Gemma 3 text model's layers (the projections take `(layers + 1) hidden` features).
+const GEMMA3_LAYERS: usize = 2;
+
+/// Writes a tiny random LTX-2.3 release into `dir` in its layout: the distilled 1.1 checkpoint
+/// (`ltx-2.3-22b-distilled-1.1.safetensors`: the transformer of [`write_tiny_release`]'s sizes
+/// with feed-forward biases and no keyframe embedding, the video VAE under `vae.`, the audio
+/// VAE and vocoder, the two text projections; `model_version` 2.3.0), the same transformer under
+/// the dev name, the x2 and x1.5 spatial upsamplers, and the text encoder
+/// (`gemma-3-12b-it-qat-q4_0-unquantized/`: [`crate::gemma3_tiny`]'s Gemma 3 of 2 layers with
+/// its tokenizer, in Google's layout).
+pub fn write_tiny_release_23(dir: &Path) -> Result<()> {
+    use super::v23::files;
+    let gemma = dir.join(super::v23::GEMMA_DIR);
+    let gc = crate::gemma3_tiny::config_mm(json!({"num_hidden_layers": GEMMA3_LAYERS}));
+    crate::gemma3_tiny::write_mm(&gemma, &gc, crate::gemma3_tiny::Layout::Google)?;
+    let h = gc["text_config"]["hidden_size"].as_u64().context("hidden_size")? as usize;
+    let mut t = Tensors::new(31);
+    let mut config = dit_tensors(&mut t, true);
+    let vc = video_vae_tensors(&mut t, "vae.");
+    let ac = audio_vae_tensors(&mut t);
+    let o = config.as_object_mut().context("config")?;
+    o.insert("vae".into(), vc["vae"].clone());
+    for k in ["audio_vae", "vocoder"] {
+        o.insert(k.into(), ac[k].clone());
+    }
+    let flat = h * (GEMMA3_LAYERS + 1);
+    t.lin("text_embedding_projection.video_aggregate_embed", D, flat, 1.0, true);
+    t.lin("text_embedding_projection.audio_aggregate_embed", AD, flat, 1.0, true);
+    t.meta("config", config);
+    t.meta("model_version", json!("2.3.0"));
+    let ckpt = dir.join(files::DISTILLED_11);
+    t.write(&ckpt)?;
+    std::fs::copy(&ckpt, dir.join(files::DEV))?;
+    write_upsampler_scaled(&dir.join(files::SPATIAL_X2), false)?;
+    write_upsampler_scaled(&dir.join(files::SPATIAL_X1_5), true)
 }
 
 #[cfg(test)]
@@ -638,6 +715,127 @@ mod tests {
         // One stage with the distilled LoRA: the distilled schedule, no guidance.
         p.two_stage = false;
         assert!(pipe.guidance_of(&p).is_none());
+    }
+
+    #[test]
+    fn tiny_release_23() {
+        use super::super::{FetchOptions, Variant, v23};
+        let d = TempDir::new("release23");
+        write_tiny_release_23(&d.0).unwrap();
+        assert!(super::super::is_ltx(&d.0) && v23::is_release_dir(&d.0));
+        let ckpt = d.0.join(v23::files::DISTILLED_11);
+        assert!(super::super::is_ltx(&ckpt) && v23::is_monolith_file(&ckpt));
+        // The folder: distilled 1.1 first, every part from the checkpoint, the Gemma 3 folder.
+        let o = FetchOptions::default();
+        let paths = super::super::locate(&d.0.to_string_lossy(), None, &o, Some(&d.0)).unwrap();
+        assert_eq!(paths.transformer, ckpt);
+        assert_eq!(paths.video_vae.as_deref(), Some(ckpt.as_path()));
+        assert_eq!(paths.text_projection.as_deref(), Some(ckpt.as_path()));
+        assert_eq!(paths.text_encoder.as_deref(), Some(d.0.join(v23::GEMMA_DIR).as_path()));
+        assert_eq!(paths.spatial_upsampler.as_deref(), Some(d.0.join(v23::files::SPATIAL_X2).as_path()));
+        assert!(paths.duration_head.is_none());
+        // The checkpoint file alone: the same parts.
+        let alone = super::super::locate(&ckpt.to_string_lossy(), None, &o, Some(&d.0)).unwrap();
+        assert_eq!(alone.text_encoder, paths.text_encoder);
+        // Variants the release lacks, and LTX-2.5's DiffVAE, are refused.
+        assert!(super::super::locate(&d.0.to_string_lossy(), Some(Variant::DistilledInt8), &o, None).is_err());
+        let diff = FetchOptions {
+            vae: super::super::VideoVae::Diff,
+            ..Default::default()
+        };
+        assert!(super::super::locate(&d.0.to_string_lossy(), None, &diff, None).is_err());
+
+        let pipe = Pipeline::load(paths.clone()).unwrap();
+        assert_eq!(pipe.name(), "LTX-2.3");
+        assert!(!pipe.ancestral() && !pipe.dev && !pipe.dit.has_keyframe_embedding());
+        assert_eq!(pipe.image_crf(), 33);
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        // Two stages (x2) at the default 121 frames' grid: no duration head.
+        let mut p = Params::new("a test prompt");
+        (p.width, p.height) = (64, 128);
+        let v = pipe.generate(&p, &mut progress).unwrap();
+        assert_eq!((v.width, v.height, v.frames.len()), (64, 128, 121));
+        assert!(v.audio.as_ref().is_some_and(|a| a.sample_rate == 48000 && a.channels.len() == 2));
+        // The same seed twice: the same video (plain Euler steps, no ancestral noise); eta 1
+        // (LTX-2.5's sampler) differs.
+        let mut p = Params::new("another prompt");
+        (p.width, p.height, p.frames) = (64, 64, Some(9));
+        let a = pipe.generate(&p, &mut progress).unwrap();
+        assert_eq!(a.frames, pipe.generate(&p, &mut progress).unwrap().frames);
+        p.eta = Some(1.0);
+        assert_ne!(a.frames, pipe.generate(&p, &mut progress).unwrap().frames);
+        // An image for the first frame (re-compressed at CRF 33).
+        let img = crate::sd::Image {
+            width: 40,
+            height: 30,
+            rgb: (0..40 * 30 * 3).map(|i| (i * 7 % 256) as u8).collect(),
+        };
+        let mut p = Params::new("an image");
+        (p.width, p.height, p.frames, p.two_stage) = (64, 32, Some(9), false);
+        p.images.push(ImageCond::new(img, 0, 1.0));
+        assert_eq!(pipe.generate(&p, &mut progress).unwrap().frames.len(), 9);
+        // No temporal rounds without the keyframe embedding.
+        let mut p = Params::new("x");
+        (p.width, p.height, p.frames, p.temporal_upscale) = (64, 64, Some(9), 1);
+        assert!(pipe.generate(&p, &mut progress).is_err());
+        drop(pipe);
+
+        // The x1.5 upsampler: the first stage at two thirds, sides multiples of 96.
+        let x15 = FetchOptions {
+            spatial: v23::Spatial::X1_5,
+            ..Default::default()
+        };
+        let paths = super::super::locate(&d.0.to_string_lossy(), None, &x15, Some(&d.0)).unwrap();
+        assert_eq!(
+            paths.spatial_upsampler.as_deref(),
+            Some(d.0.join(v23::files::SPATIAL_X1_5).as_path())
+        );
+        let pipe = Pipeline::load(paths).unwrap();
+        assert_eq!(pipe.spatial_ratio().unwrap(), (3, 2));
+        let mut p = Params::new("a wider clip");
+        (p.width, p.height, p.frames) = (192, 96, Some(9));
+        let v = pipe.generate(&p, &mut progress).unwrap();
+        assert_eq!((v.width, v.height, v.frames.len()), (192, 96, 9));
+        p.width = 128;
+        assert!(pipe.generate(&p, &mut progress).is_err(), "128 is not a multiple of 96");
+        drop(pipe);
+
+        // The dev checkpoint: guided (one stage without the distilled LoRA).
+        let paths = super::super::locate(&d.0.to_string_lossy(), Some(Variant::DevBf16), &o, Some(&d.0)).unwrap();
+        assert!(paths.transformer.ends_with(v23::files::DEV));
+        let pipe = Pipeline::load(paths).unwrap();
+        assert!(pipe.dev);
+        let mut p = Params::new("a guided prompt");
+        (p.width, p.height, p.frames) = (64, 64, Some(9));
+        p.guidance.steps = 2;
+        assert!(pipe.guidance_of(&p).is_some());
+        assert_eq!(pipe.generate(&p, &mut progress).unwrap().frames.len(), 9);
+        // Text to audio.
+        let mut p = Params::new("rain");
+        (p.frames, p.audio_only) = (Some(9), true);
+        p.guidance.steps = 2;
+        let a = pipe.generate(&p, &mut progress).unwrap();
+        assert!(a.frames.is_empty() && a.audio.is_some());
+    }
+
+    /// LTX-2.3's text path: the Gemma 3 folder's hidden states and the checkpoint's projections.
+    #[test]
+    fn text_encoder_23() {
+        let d = TempDir::new("text23");
+        write_tiny_release_23(&d.0).unwrap();
+        let gemma = d.0.join(super::super::v23::GEMMA_DIR);
+        let files = crate::safetensors::ModelFiles::open(&gemma, false).unwrap();
+        let proj = crate::safetensors::ModelFiles::open_file(&d.0.join(super::super::v23::files::DISTILLED_11), false).unwrap();
+        let enc = super::super::text::TextEncoder::load_split(&files, &gemma, &proj).unwrap();
+        let ids = enc.tokens("  the tea  ").unwrap();
+        assert_eq!(ids[0], 2, "<bos> first");
+        let f = enc.encode("the tea").unwrap();
+        assert_eq!(f.tokens, ids.len());
+        assert_eq!((f.video.len(), f.audio.len()), (ids.len() * D, ids.len() * AD));
+        assert!(f.video.iter().chain(&f.audio).all(|v| v.is_finite()));
+        // Every hidden state: the embeddings, the layers, the last after the final norm.
+        let states = enc.hidden_states(&ids);
+        assert_eq!(states.len(), GEMMA3_LAYERS + 1);
     }
 
     #[test]

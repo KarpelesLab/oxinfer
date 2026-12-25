@@ -1,8 +1,8 @@
-//! LTX-2.5 for the server and the C API: loading from a name with `KEY=VALUE` options, and the
-//! generation parameters from a JSON object (the same fields everywhere).
+//! LTX (LTX-2.5, LTX-2.3) for the server and the C API: loading from a name with `KEY=VALUE`
+//! options, and the generation parameters from a JSON object (the same fields everywhere).
 
 use super::dit::Blocks;
-use super::{FetchOptions, Guidance, GuidanceMode, ImageCond, Noise, Params, Paths, Pipeline, Variant, VideoVae};
+use super::{FetchOptions, Guidance, GuidanceMode, ImageCond, Noise, Params, Pipeline, Variant, VideoVae};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -15,19 +15,22 @@ fn part(v: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     crate::engine::resolve_file(v, cache_dir)
 }
 
-/// Whether `src` (a repo id, folder or file) is LTX-2.5.
+/// Whether `src` (a repo id, folder or file) is LTX (LTX-2.5 or LTX-2.3).
 pub fn is_ltx_source(src: &str) -> bool {
     super::is_repo(src) || super::is_ltx(Path::new(src))
 }
 
-/// Loads LTX-2.5 from `src` (`Lightricks/LTX-2.5` or its mirror: the parts a run reads are
-/// fetched; a release folder; a transformer file) with options: `transformer` (`int8`, `bf16`,
-/// `nvfp4`, `dev`, `dev-bf16` or a file), `vae` (`conv`, `diff`: the diffusion decoder, or a
-/// file), `text_encoder`, `audio_vae`, `upsampler`,
-/// `temporal_upsampler`, `duration_head` (files), `text_bf16` (fetch the bf16 text encoder),
-/// `temporal` (fetch the temporal upsampler), `distilled_lora` (the release's, on the dev
-/// transformer), `lora` (`FILE[:SCALE]`, repeatable), `device` (`cpu`: the transformer on the
-/// CPU), `exact_attention` (the device's video attention on float32 operands).
+/// Loads LTX from `src` (`Lightricks/LTX-2.5` or its mirror, `Lightricks/LTX-2.3` (`-fp8`,
+/// `-nvfp4`): the parts a run reads are fetched; a release folder; a transformer file) with
+/// options: `transformer` (LTX-2.5: `int8`, `bf16`, `nvfp4`, `dev`, `dev-bf16`; LTX-2.3:
+/// `distilled`, `distilled-1.0`, `fp8`, `dev`, `dev-fp8`, `dev-nvfp4`; or a file), `vae`
+/// (`conv`, `diff`: LTX-2.5's diffusion decoder, or a file), `text_encoder` (a file, or LTX-2.3's
+/// Gemma 3 folder), `audio_vae`, `upsampler` (a file, or `x2` / `x1.5`: LTX-2.3's),
+/// `temporal_upsampler`, `duration_head` (files), `text_bf16` (fetch LTX-2.5's bf16 text
+/// encoder), `temporal` (fetch the temporal upsampler), `distilled_lora` (the release's, on the
+/// dev transformer; LTX-2.3: `1.0` or `1.1` (true) for its version), `lora` (`FILE[:SCALE]`,
+/// repeatable), `device` (`cpu`: the transformer on the CPU), `exact_attention` (the device's
+/// video attention on float32 operands).
 pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<Pipeline> {
     let flag = |v: &str| matches!(v, "1" | "true" | "yes" | "on");
     let mut fo = FetchOptions::default();
@@ -40,7 +43,15 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
             },
             "text_bf16" => fo.text_bf16 = flag(v),
             "temporal" => fo.temporal_upsampler = flag(v),
-            "distilled_lora" => fo.distilled_lora = flag(v),
+            "distilled_lora" => {
+                fo.distilled_lora = flag(v) || matches!(*v, "1.0" | "1.1");
+                fo.distilled_lora_10 = *v == "1.0";
+            }
+            "upsampler" => {
+                if let Some(s) = super::v23::Spatial::parse(v) {
+                    fo.spatial = s;
+                }
+            }
             "vae" => {
                 if let Some(x) = VideoVae::parse(v) {
                     fo.vae = x;
@@ -49,13 +60,15 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
             _ => {}
         }
     }
-    let mut paths = if super::is_repo(src) && !Path::new(src).exists() {
-        let dir = super::fetch(src, &fo, cache_dir)?;
-        Paths::resolve_vae(&dir, Some(fo.variant), fo.vae)?
-    } else {
-        let variant = opts.iter().find(|(k, _)| *k == "transformer").and_then(|(_, v)| Variant::parse(v));
-        Paths::resolve_vae(Path::new(src), variant, fo.vae)?
-    };
+    let variant = opts.iter().find(|(k, _)| *k == "transformer").and_then(|(_, v)| Variant::parse(v));
+    // An LTX-2.3 checkpoint file named as the transformer holds the other parts: it is the source.
+    let mut src = src.to_string();
+    if super::v23::is_repo(&src)
+        && let Some(t) = transformer_file.take()
+    {
+        src = t.to_string_lossy().to_string();
+    }
+    let mut paths = super::locate(&src, variant, &fo, cache_dir)?;
     if let Some(t) = transformer_file {
         paths.transformer = t;
     }
@@ -67,6 +80,7 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
             "vae" if VideoVae::parse(v).is_some() => {}
             "vae" => paths.video_vae = Some(part(v, cache_dir)?),
             "audio_vae" => paths.audio_vae = Some(part(v, cache_dir)?),
+            "upsampler" if super::v23::Spatial::parse(v).is_some() => {}
             "upsampler" => paths.spatial_upsampler = Some(part(v, cache_dir)?),
             "temporal_upsampler" => paths.temporal_upsampler = Some(part(v, cache_dir)?),
             "duration_head" => paths.duration_head = Some(part(v, cache_dir)?),
@@ -77,19 +91,10 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
             "device" => device = !v.eq_ignore_ascii_case("cpu"),
             "exact_attention" => exact = flag(v),
             k => bail!(
-                "unknown LTX-2.5 option {k:?} (transformer, text_encoder, vae, audio_vae, upsampler, temporal_upsampler, \
+                "unknown LTX option {k:?} (transformer, text_encoder, vae, audio_vae, upsampler, temporal_upsampler, \
                  duration_head, text_bf16, temporal, distilled_lora, lora, device, exact_attention)"
             ),
         }
-    }
-    if fo.distilled_lora {
-        let root = paths
-            .transformer
-            .parent()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        paths.distilled_lora = Some(root.join(super::files::DISTILLED_LORA));
     }
     let mut pipe = Pipeline::load(paths)?;
     pipe.dit.device = device;
@@ -201,7 +206,8 @@ pub fn guidance_from_base(mut g: Guidance, mode: Option<&str>, opts: &[(&str, St
 /// (`oxinfer` / `torch`), `strength` (of the first frame), `guidance` (`auto`, `on`, `off`) and
 /// the guidance settings of [`guidance_option`] (`cfg`, `stg`, `steps`, `negative_prompt`, ...;
 /// any of them but `steps` and `negative_prompt` turns guidance on), `refine_audio`,
-/// `enhance_prompt` (true: the reference's enhancer, or a Gemma 4 instruct model), `image_crf`
+/// `enhance_prompt` (true: the reference's enhancer, LTX-2.5's Gemma 4 E2B-it or LTX-2.3's text
+/// encoder; or an instruct model), `image_crf`
 /// (the H.264 CRF conditioning images are re-compressed at; 0: as they are). Images are the
 /// caller's to load ([`images_from_json`]).
 pub fn params_from_json(o: &serde_json::Value) -> Result<Params> {
@@ -294,9 +300,10 @@ pub fn params_from_json(o: &serde_json::Value) -> Result<Params> {
         p.refine_audio = x;
     }
     p.enhance_prompt = match &o["enhance_prompt"] {
-        serde_json::Value::Bool(true) => Some(super::enhance::DEFAULT_ENHANCER.to_string()),
+        // (Empty: the release's own enhancer, [`Pipeline::enhancer`].)
+        serde_json::Value::Bool(true) => Some(String::new()),
         serde_json::Value::String(s) if !s.is_empty() && !matches!(s.as_str(), "0" | "false" | "no") => Some(match s.as_str() {
-            "1" | "true" | "yes" => super::enhance::DEFAULT_ENHANCER.to_string(),
+            "1" | "true" | "yes" => String::new(),
             m => m.to_string(),
         }),
         _ => None,

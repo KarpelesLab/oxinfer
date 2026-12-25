@@ -1214,7 +1214,7 @@ int oxi_haru_respond(OxiHaru *h, const float *samples, size_t n, int sample_rate
 /* Frees a Haru handle (NULL is ignored). */
 void oxi_haru_free(OxiHaru *h);
 
-/* ---- Video generation (MiniMax-H3, LTX-2.5) ------------------------------------------------ */
+/* ---- Video generation (MiniMax-H3, LTX-2.5, LTX-2.3) --------------------------------------- */
 
 typedef struct OxiVideo OxiVideo;
 
@@ -1227,22 +1227,29 @@ typedef struct OxiVideo OxiVideo;
  * transformer (int8, bf16, nvfp4, dev, dev-bf16 or a file), text_encoder, vae (conv, diff: the
  * diffusion decoder, or a file), audio_vae,
  * upsampler, temporal_upsampler, duration_head, text_bf16=1, temporal=1, distilled_lora=1,
- * lora=FILE[:SCALE], device=cpu, exact_attention=1, cache_dir. NULL on error. */
+ * lora=FILE[:SCALE], device=cpu, exact_attention=1, cache_dir. LTX-2.3 ("Lightricks/LTX-2.3",
+ * "Lightricks/LTX-2.3-fp8", "Lightricks/LTX-2.3-nvfp4": the checkpoint, upsamplers and LoRA a run
+ * reads, and the Gemma 3 text encoder from Lightricks/gemma-3-12b-it-qat-q4_0-unquantized; a
+ * release folder or a checkpoint file): the same options, transformer one of distilled (1.1,
+ * bf16: the default), distilled-1.0, fp8, dev, dev-fp8, dev-nvfp4 or a file, upsampler x2 | x1.5
+ * (or a file), distilled_lora=1 | 1.0 | 1.1, text_encoder a Gemma 3 folder. NULL on error. */
 OxiVideo *oxi_video_load(const char *model, const char *options, oxi_progress_fn progress, void *user);
 
 /* Generates a video. `params_json`:
  *   {"prompt": "...", "frames": 124 | "seconds": 5, "size": "1344x768", "steps": 50, "seed": 0,
  *    "first_frame": "first.png", "last_frame": "last.png",      (fl2va)
  *    "references": ["a.png", "voice.wav", "motion.mp4"], "ref_image_edge": 2048}   (ref2va)
- * LTX-2.5: "size" in multiples of 64 (32 with "one_stage": true), "frames" rounded down to
- * 8 k + 1 (none: the duration head's prediction), "fps": 24, "temporal_upscale": false,
+ * LTX: "size" in multiples of 64 (96 with LTX-2.3's x1.5 upsampler, 32 with "one_stage": true),
+ * "frames" rounded down to 8 k + 1 (none: the duration head's prediction, else 121), "fps": 24,
+ * "temporal_upscale": false (LTX-2.5),
  * "audio": true, "eta": 1, "sigmas" / "stage2_sigmas" (arrays ending at 0), "noise": "torch"
  * (or "files:DIR"), "first_frame" with "strength", "last_frame", "images": [{"path": "a.png",
  * "frame": 40, "strength": 1}] (or "a.png@40:1"), "image_crf": 18 (0: images as they are);
  * guidance (the dev transformer's, by default): "guidance": "auto" | "on" | "off", "steps": 30,
  * "negative_prompt", "cfg" / "audio_cfg", "stg" / "audio_stg", "stg_blocks" / "audio_stg_blocks"
  * ([28], "all"), "rescale" / "audio_rescale", "modality" / "audio_modality", "skip_step" /
- * "audio_skip_step", "refine_audio": false; "enhance_prompt": true (or a Gemma 4 instruct model).
+ * "audio_skip_step", "refine_audio": false; "enhance_prompt": true (the release's enhancer:
+ * Gemma 4 E2B-it for LTX-2.5, the Gemma 3 text encoder for LTX-2.3; or an instruct model).
  * `progress` gets each denoising step (non-zero cancels). Writes the video (needs the `media`
  * feature) to `out_video` in the format of its extension: .mp4 (H.264 + AAC; also for other
  * names), .webm (VP9 + Opus), .avi (Motion JPEG + 16-bit PCM); and the soundtrack to `out_wav`,

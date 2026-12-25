@@ -11,6 +11,7 @@
 //! ltx_check audio FILE REF_DIR      # ref_audio.py (FILE: the audio VAE)
 //! ltx_check upsample FILE VAE REF_DIR  # ref_upsample.py
 //! ltx_check text FILE REF_DIR       # ref_text.py (FILE: the text encoder)
+//! ltx_check text23 GEMMA CKPT DIR   # ref23.py text: LTX-2.3's Gemma 3 folder and checkpoint
 //! ltx_check guider - REF_DIR        # ref_guider.py (guidance arithmetic, the dev schedule)
 //! ltx_check crf IMAGE QP OUT_DIR    # the H.264 round trip of a conditioning image
 //! ltx_check vaebench FILE T H W DIR # random latents decoded (timed); DIR/px_ref.f32: compared
@@ -562,6 +563,65 @@ fn main() -> Result<()> {
             w("vfeat", &f.video)?;
             w("afeat", &f.audio)?;
             println!("wrote {} hidden states and the features to {}", states.len(), out.display());
+        }
+        "text23" => {
+            // ref23.py text: the tokens, every hidden state of the valid tokens, the features and
+            // the connectors' context rows (LTX-2.3: the Gemma 3 folder FILE, the checkpoint
+            // a[3] with the projections and the connectors).
+            let ckpt = Path::new(&a[3]);
+            let files = ModelFiles::open(file, false)?;
+            let proj = ModelFiles::open_file(ckpt, false)?;
+            let enc = ltx::text::TextEncoder::load_split(&files, file, &proj)?;
+            let prompt = std::fs::read_to_string(dir.join("prompt.txt"))?;
+            let ids = enc.tokens(&prompt)?;
+            let want: Vec<u32> = std::fs::read(dir.join("ids.i32"))?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c) as u32)
+                .collect();
+            println!("tokens: {} ours, {} reference, equal {}", ids.len(), want.len(), ids == want);
+            let t0 = std::time::Instant::now();
+            let states = enc.hidden_states(&want);
+            println!("text encoder {:.2}s", t0.elapsed().as_secs_f64());
+            let mut worst = (0f64, 0usize);
+            for (i, st) in states.iter().enumerate() {
+                let w = r(&format!("hs{i}"))?;
+                let (mut d2, mut w2) = (0f64, 0f64);
+                for (&x, &y) in st.iter().zip(&w) {
+                    d2 += ((x - y) as f64).powi(2);
+                    w2 += (y as f64).powi(2);
+                }
+                let rel = (d2 / w2.max(1e-30)).sqrt();
+                if i < 4 || i + 2 > states.len() || rel > worst.0 {
+                    compare(&format!("hidden {i}"), st, &w);
+                }
+                if rel > worst.0 {
+                    worst = (rel, i);
+                }
+            }
+            println!("worst hidden state: {} at {:.3e}", worst.1, worst.0);
+            let h = enc.model.cfg.hidden_size;
+            let f = enc.features(&states, want.len(), h);
+            compare("video features", &f.video, &r("vfeat")?);
+            compare("audio features", &f.audio, &r("afeat")?);
+            // The features from the reference's states (the feature extractor alone).
+            let ref_states: Vec<Vec<f32>> = (0..states.len()).map(|i| r(&format!("hs{i}"))).collect::<Result<_>>()?;
+            let f2 = enc.features(&ref_states, want.len(), h);
+            compare("video features (reference states)", &f2.video, &r("vfeat")?);
+            compare("audio features (reference states)", &f2.audio, &r("afeat")?);
+            drop(enc);
+            let tf = ModelFiles::open_file(ckpt, false)?;
+            let mut dit = ltx::dit::Dit::load(&tf)?;
+            dit.truncate_blocks(0);
+            let v = dit.connect(true, &r("vfeat")?, ltx::text::MAX_TOKENS);
+            let a2 = dit.connect(false, &r("afeat")?, ltx::text::MAX_TOKENS);
+            compare("video context (reference features)", &v, &r("vconn")?);
+            compare("audio context (reference features)", &a2, &r("aconn")?);
+            let v = dit.connect(true, &f.video, ltx::text::MAX_TOKENS);
+            let a2 = dit.connect(false, &f.audio, ltx::text::MAX_TOKENS);
+            compare("video context", &v, &r("vconn")?);
+            compare("audio context", &a2, &r("aconn")?);
         }
         c => bail!("unknown check {c}"),
     }

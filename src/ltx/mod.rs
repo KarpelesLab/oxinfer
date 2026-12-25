@@ -42,6 +42,7 @@ pub mod text;
 #[doc(hidden)]
 pub mod tiny;
 pub mod upsample;
+pub mod v23;
 pub mod vae;
 
 use crate::clock::Instant;
@@ -92,33 +93,50 @@ pub mod files {
     pub const MIRROR: &str = "comfyicu/LTX-2.5";
 }
 
-/// The transformer files of the release.
+/// The transformer files of the releases (LTX-2.5's split files; LTX-2.3's checkpoints, whose
+/// names [`v23::transformer_file`] gives: there `distilled` and `bf16` are distilled 1.1, `dev`
+/// the bf16 dev file).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Variant {
-    /// Distilled, ComfyUI int8 ConvRot (21.5 GB): the default.
+    /// Distilled, ComfyUI int8 ConvRot (21.5 GB): LTX-2.5's default.
     #[default]
     DistilledInt8,
+    /// Distilled, bf16 (LTX-2.3: distilled 1.1, its default).
     DistilledBf16,
     DistilledNvfp4,
     /// The full model (for the distilled LoRA, or LoRAs trained on it).
     DevInt8,
     DevBf16,
+    /// LTX-2.3's distilled 1.0 (bf16).
+    Distilled10,
+    /// LTX-2.3's FP8 files (`Lightricks/LTX-2.3-fp8`: distilled 1.0, dev).
+    DistilledFp8,
+    DevFp8,
+    /// LTX-2.3's NVFP4 dev file (`Lightricks/LTX-2.3-nvfp4`).
+    DevNvfp4,
 }
 
 impl Variant {
-    /// `int8` / `distilled`, `bf16`, `nvfp4`, `dev` / `dev-int8`, `dev-bf16`.
+    /// `int8` / `distilled`, `bf16`, `nvfp4`, `dev` / `dev-int8`, `dev-bf16`; LTX-2.3's
+    /// `distilled-1.1`, `distilled-1.0`, `fp8` / `distilled-fp8`, `dev-fp8`, `dev-nvfp4`.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.to_ascii_lowercase().as_str() {
             "int8" | "distilled" | "distilled-int8" => Self::DistilledInt8,
-            "bf16" | "distilled-bf16" => Self::DistilledBf16,
+            "bf16" | "distilled-bf16" | "distilled-1.1" => Self::DistilledBf16,
             "nvfp4" | "fp4" | "distilled-nvfp4" => Self::DistilledNvfp4,
             "dev" | "dev-int8" => Self::DevInt8,
             "dev-bf16" => Self::DevBf16,
+            "distilled-1.0" | "distilled-10" => Self::Distilled10,
+            "fp8" | "distilled-fp8" => Self::DistilledFp8,
+            "dev-fp8" => Self::DevFp8,
+            "dev-nvfp4" | "dev-fp4" => Self::DevNvfp4,
             _ => return None,
         })
     }
 
+    /// LTX-2.5's file of this transformer (for LTX-2.3's own variants, LTX-2.3's file name:
+    /// [`Self::file_25`] refuses them).
     pub fn file(self) -> &'static str {
         match self {
             Self::DistilledInt8 => files::DISTILLED_INT8,
@@ -126,11 +144,25 @@ impl Variant {
             Self::DistilledNvfp4 => files::DISTILLED_NVFP4,
             Self::DevInt8 => files::DEV_INT8,
             Self::DevBf16 => files::DEV_BF16,
+            Self::Distilled10 => v23::files::DISTILLED_10,
+            Self::DistilledFp8 => v23::files::DISTILLED_FP8,
+            Self::DevFp8 => v23::files::DEV_FP8,
+            Self::DevNvfp4 => v23::files::DEV_NVFP4,
+        }
+    }
+
+    /// LTX-2.5's file of this transformer; an error for LTX-2.3's own variants.
+    pub fn file_25(self) -> Result<&'static str> {
+        match self {
+            Self::Distilled10 | Self::DistilledFp8 | Self::DevFp8 | Self::DevNvfp4 => {
+                bail!("LTX-2.5 has no {self:?} transformer: int8 (the default), bf16, nvfp4, dev, dev-bf16")
+            }
+            v => Ok(v.file()),
         }
     }
 
     pub fn is_dev(self) -> bool {
-        matches!(self, Self::DevInt8 | Self::DevBf16)
+        matches!(self, Self::DevInt8 | Self::DevBf16 | Self::DevFp8 | Self::DevNvfp4)
     }
 }
 
@@ -166,9 +198,10 @@ impl VideoVae {
 /// The release's repository (gated).
 pub const RELEASE: &str = "Lightricks/LTX-2.5";
 
-/// Whether `spec` names the release (`Lightricks/LTX-2.5`, gated, or its public mirror).
+/// Whether `spec` names a release: LTX-2.5 (`Lightricks/LTX-2.5`, gated, or its public mirror)
+/// or LTX-2.3 ([`v23::is_repo`]: `Lightricks/LTX-2.3` and its FP8 / NVFP4 repositories).
 pub fn is_repo(spec: &str) -> bool {
-    spec == RELEASE || spec == files::MIRROR
+    spec == RELEASE || spec == files::MIRROR || v23::is_repo(spec)
 }
 
 /// The repository the files of `spec` are fetched from, and so the one whose folder of the
@@ -191,9 +224,13 @@ pub struct FetchOptions {
     pub distilled_lora: bool,
     /// The video decoder.
     pub vae: VideoVae,
+    /// The two-stage pipelines' spatial upsampler (x1.5: LTX-2.3's).
+    pub spatial: v23::Spatial,
+    /// LTX-2.3: the distilled LoRA of distilled 1.0 rather than 1.1.
+    pub distilled_lora_10: bool,
 }
 
-/// The files of the release a run with options `o` takes.
+/// The files of LTX-2.5 a run with options `o` takes.
 pub fn files_for(o: &FetchOptions) -> Vec<&'static str> {
     let mut names = vec![
         o.variant.file(),
@@ -218,6 +255,9 @@ pub fn files_for(o: &FetchOptions) -> Vec<&'static str> {
 /// repository (one without a transformer of the release under its name). A load takes the files
 /// of its own options ([`fetch`]).
 pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    if let Some(f) = v23::repo_files(names) {
+        return Some(f);
+    }
     let transformers = [
         files::DISTILLED_INT8,
         files::DISTILLED_BF16,
@@ -236,6 +276,10 @@ pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
 /// itself is gated) into the download cache; returns the folder (the release's layout).
 pub fn fetch(spec: &str, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let repo = fetch_repo(spec);
+    o.variant.file_25()?;
+    if o.spatial != v23::Spatial::X2 {
+        bail!("LTX-2.5 has no x1.5 spatial upsampler (LTX-2.3's)");
+    }
     let names = files_for(o);
     #[cfg(feature = "hf")]
     {
@@ -248,9 +292,12 @@ pub fn fetch(spec: &str, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<P
     }
 }
 
-/// Whether `path` is an LTX-2.5 release folder (`diffusion_models/ltx-*` files) or one of its
-/// transformer files.
+/// Whether `path` is an LTX-2.5 release folder (`diffusion_models/ltx-*` files), an LTX-2.3 one
+/// (its `ltx-2.3-22b-*` checkpoints at the top) or a transformer file of either.
 pub fn is_ltx(path: &Path) -> bool {
+    if path.is_dir() && v23::is_release_dir(path) {
+        return true;
+    }
     if path.is_dir() {
         return std::fs::read_dir(path.join("diffusion_models")).is_ok_and(|rd| {
             rd.flatten().any(|e| {
@@ -276,7 +323,12 @@ pub fn is_transformer_file(path: &Path) -> bool {
 #[non_exhaustive]
 pub struct Paths {
     pub transformer: PathBuf,
+    /// LTX-2.5's text encoder file (Gemma 4 with the projections), or LTX-2.3's Gemma 3 folder
+    /// (transformers' layout).
     pub text_encoder: Option<PathBuf>,
+    /// The file of the feature extractor's projections (`text_embedding_projection.*`) when the
+    /// text encoder has none: LTX-2.3's checkpoint.
+    pub text_projection: Option<PathBuf>,
     pub video_vae: Option<PathBuf>,
     pub audio_vae: Option<PathBuf>,
     pub spatial_upsampler: Option<PathBuf>,
@@ -290,9 +342,60 @@ pub struct Paths {
     pub distilled_lora: Option<PathBuf>,
 }
 
-/// Whether `path` names a dev (non-distilled) transformer file of the release (`*-dev-*`).
+/// Whether `path` names a dev (non-distilled) transformer file of a release (`*-dev-*`,
+/// `*-dev.safetensors`).
 pub fn is_dev_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n.to_string_lossy().contains("-dev-"))
+    path.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.contains("-dev-") || n.ends_with("-dev.safetensors")
+    })
+}
+
+/// The parts of a run of `spec` (with the run's options `o`; `variant`: a transformer named,
+/// none: the release's default): a repository id of either release (the parts fetched into
+/// the download cache), a local folder of either, or a transformer file (LTX-2.5: the other
+/// parts from the folder above its own; LTX-2.3: the checkpoint holds them, the upsamplers and
+/// LoRA come from its folder, the text encoder from its folder, the cache or a download).
+pub fn locate(spec: &str, variant: Option<Variant>, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<Paths> {
+    let p = locate_parts(spec, variant, o, cache_dir)?;
+    if let Some(l) = p.distilled_lora.as_ref().filter(|l| !l.exists()) {
+        bail!("the distilled LoRA {} is missing", l.display());
+    }
+    Ok(p)
+}
+
+fn locate_parts(spec: &str, variant: Option<Variant>, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<Paths> {
+    let path = Path::new(spec);
+    let mut o = o.clone();
+    if v23::is_repo(spec) && !path.exists() {
+        o.variant = variant.unwrap_or_else(|| v23::default_variant(spec));
+        return v23::fetch(&o, cache_dir);
+    }
+    if path.exists() && (v23::is_release_dir(path) || v23::is_monolith_file(path)) {
+        let mut p = v23::resolve(path, variant, &o, cache_dir)?;
+        v23::fetch_gemma(&mut p, cache_dir)?;
+        return Ok(p);
+    }
+    if o.spatial != v23::Spatial::X2 {
+        bail!("LTX-2.5 has no x1.5 spatial upsampler (LTX-2.3's)");
+    }
+    let mut p = if is_repo(spec) && !path.exists() {
+        o.variant = variant.unwrap_or_default();
+        let dir = fetch(spec, &o, cache_dir)?;
+        Paths::resolve_vae(&dir, Some(o.variant), o.vae)?
+    } else {
+        Paths::resolve_vae(path, variant, o.vae)?
+    };
+    if o.distilled_lora {
+        let root = p
+            .transformer
+            .parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        p.distilled_lora = Some(root.join(files::DISTILLED_LORA));
+    }
+    Ok(p)
 }
 
 impl Paths {
@@ -343,6 +446,7 @@ impl Paths {
         Ok(Self {
             transformer,
             text_encoder: first(&[files::TEXT_INT8, files::TEXT_BF16]),
+            text_projection: None,
             video_vae: first(&[files::VIDEO_VAE, files::VIDEO_VAE_DIFF]),
             audio_vae: first(&[files::AUDIO_VAE]),
             spatial_upsampler: first(&[files::SPATIAL_UPSAMPLER]),
@@ -421,9 +525,10 @@ pub struct Params {
     /// transformer), and how ([`Guidance`], the release's by default).
     pub guidance_mode: GuidanceMode,
     pub guidance: Guidance,
-    /// Rewrite the prompt first with this Gemma 4 instruct model (a repository id, folder or
-    /// file; [`enhance::DEFAULT_ENHANCER`] is the reference's), the release's prompt enhancer
-    /// ([`enhance`]); none: the prompt as it is.
+    /// Rewrite the prompt first with this Gemma instruct model (a repository id, folder or file;
+    /// empty: the release's own, [`Pipeline::enhancer`]: LTX-2.5's [`enhance::DEFAULT_ENHANCER`],
+    /// LTX-2.3's Gemma 3 text encoder), the release's prompt enhancer ([`enhance`]); none: the
+    /// prompt as it is.
     pub enhance_prompt: Option<String>,
     /// Denoise the soundtrack again in the guided pipeline's second stage (`--refine-audio`;
     /// otherwise the first stage's is kept).
@@ -434,8 +539,9 @@ pub struct Params {
     pub images: Vec<ImageCond>,
     /// Decode the soundtrack (the audio stream is denoised either way: the model is joint).
     pub audio: bool,
-    /// Ancestral noise: 1 is the distilled pipeline's sampler, 0 plain Euler (the guided
-    /// pipeline's); none: the pipeline's.
+    /// Ancestral noise: 1 is LTX-2.5's distilled pipeline's sampler, 0 plain Euler (LTX-2.3's
+    /// distilled pipeline's, and the guided, audio-to-video and text-to-audio pipelines');
+    /// none: the pipeline's.
     pub eta: Option<f32>,
     /// The H.264 CRF conditioning images are re-compressed at before they are encoded (the
     /// compression the model was trained against); none: the model's ([`Pipeline::image_crf`]:
@@ -740,6 +846,8 @@ pub struct Pipeline {
     pub dit: Dit<'static>,
     /// A dev (non-distilled) transformer: guided by default ([`Params::guidance`]).
     pub dev: bool,
+    /// The transformer's `model_version` (`[2, 5, 0]`, `[2, 3, 0]`; empty when it has none).
+    pub version: Vec<u32>,
     /// The distilled LoRA's switch and strength (when [`Paths::distilled_lora`] is loaded).
     distilled_switch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     distilled_gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -782,6 +890,16 @@ pub fn res2s_coefficients(h: f64, c2: f64) -> (f64, f64, f64) {
     (a21, b1, b2)
 }
 
+/// `parse_model_version` of a `model_version` string (`-` read as `.`, pre-release tags
+/// dropped): `"2.3.0"` is `[2, 3, 0]`, `"2.4-rc2"` `[2, 4]`.
+pub fn parse_version(v: &str) -> Vec<u32> {
+    v.replace('-', ".").split('.').map_while(|x| x.parse::<u32>().ok()).collect()
+}
+
+/// `ANCESTRAL_SAMPLER_SINCE_VERSION`: the distilled pipeline samples with the ancestral Euler
+/// sampler (eta 1) from LTX-2.5 on, with plain Euler steps before.
+pub const ANCESTRAL_SINCE: [u32; 2] = [2, 5];
+
 fn open_static(p: &Path) -> Result<&'static ModelFiles> {
     Ok(Box::leak(Box::new(
         ModelFiles::open_file(p, false).with_context(|| format!("open {}", p.display()))?,
@@ -812,12 +930,38 @@ impl Pipeline {
         let vae_files = paths.video_vae.as_deref().map(open_static).transpose()?;
         Ok(Self {
             dev: is_dev_file(&paths.transformer),
+            version: files.metadata("model_version").map(parse_version).unwrap_or_default(),
             paths,
             dit,
             distilled_switch,
             distilled_gain,
             vae_files,
         })
+    }
+
+    /// The release's own prompt enhancer (`--prompt-enhancer-gemma-root`'s default): LTX-2.3's
+    /// text encoder (Gemma 3 12B it, an instruct model: the reference enhances with the encoder
+    /// itself), LTX-2.5's [`enhance::DEFAULT_ENHANCER`] (its Gemma 4 encoder is not one).
+    pub fn enhancer(&self) -> String {
+        match &self.paths.text_encoder {
+            Some(te) if te.is_dir() => te.to_string_lossy().to_string(),
+            _ => enhance::DEFAULT_ENHANCER.to_string(),
+        }
+    }
+
+    /// The release's name for messages: `LTX-2.3` before 2.4, else `LTX-2.5`.
+    pub fn name(&self) -> &'static str {
+        if !self.version.is_empty() && self.version.as_slice() < [2, 4].as_slice() {
+            "LTX-2.3"
+        } else {
+            "LTX-2.5"
+        }
+    }
+
+    /// Whether the distilled pipeline's steps are ancestral (eta 1): from LTX-2.5 on, as the
+    /// reference's `should_use_ancestral_sampler` (plain Euler before).
+    pub fn ancestral(&self) -> bool {
+        self.version.as_slice() >= ANCESTRAL_SINCE.as_slice()
     }
 
     /// The guidance a run gets (none: the distilled pipeline): by [`Params::guidance_mode`];
@@ -850,12 +994,7 @@ impl Pipeline {
         let version = self
             .vae_files
             .and_then(|f| f.metadata("model_version"))
-            .map(|v| {
-                v.replace('-', ".")
-                    .split('.')
-                    .map_while(|x| x.parse::<u32>().ok())
-                    .collect::<Vec<_>>()
-            })
+            .map(parse_version)
             .unwrap_or_default();
         if version.as_slice() >= [2, 4].as_slice() { 18 } else { 33 }
     }
@@ -894,7 +1033,10 @@ impl Pipeline {
         }
         #[cfg(not(feature = "media"))]
         {
-            eprintln!("[LTX-2.5: built without the `media` feature: conditioning images are not re-compressed (CRF {crf})]");
+            eprintln!(
+                "[{}: built without the `media` feature: conditioning images are not re-compressed (CRF {crf})]",
+                self.name()
+            );
             Ok(p.images.clone())
         }
     }
@@ -914,13 +1056,36 @@ impl Pipeline {
 
     /// The context rows of each of `prompts` (the text encoder loaded once).
     pub fn encode_prompts(&self, prompts: &[&str]) -> Result<Vec<PromptContext>> {
-        let te = self
-            .paths
-            .text_encoder
-            .as_ref()
-            .context("LTX-2.5 needs its text encoder (text_encoders/gemma4-12b-with-proj-ltx-2.5-*.safetensors)")?;
-        let files = ModelFiles::open_file(te, false).with_context(|| format!("open {}", te.display()))?;
-        let enc = text::TextEncoder::load(&files)?;
+        let te = self.paths.text_encoder.as_ref().with_context(|| {
+            if self.name() == "LTX-2.3" {
+                format!(
+                    "LTX-2.3 needs its Gemma 3 text encoder ({}, a folder: --text-encoder DIR)",
+                    v23::GEMMA_REPO
+                )
+            } else {
+                "LTX-2.5 needs its text encoder (text_encoders/gemma4-12b-with-proj-ltx-2.5-*.safetensors)".to_string()
+            }
+        })?;
+        // A folder: a transformers Gemma checkpoint (LTX-2.3's Gemma 3) with the projections
+        // from `text_projection` (the LTX-2.3 checkpoint); a file: LTX-2.5's combined one.
+        let (files, proj);
+        let enc = if te.is_dir() {
+            files = ModelFiles::open(te, false).with_context(|| format!("open {}", te.display()))?;
+            let pf = self.paths.text_projection.as_ref().unwrap_or(&self.paths.transformer);
+            proj = ModelFiles::open_file(pf, false).with_context(|| format!("open {}", pf.display()))?;
+            text::TextEncoder::load_split(&files, te, &proj)?
+        } else {
+            files = ModelFiles::open_file(te, false).with_context(|| format!("open {}", te.display()))?;
+            match &self.paths.text_projection {
+                Some(pf) if !files.has("text_embedding_projection.video_aggregate_embed.weight") => {
+                    proj = ModelFiles::open_file(pf, false).with_context(|| format!("open {}", pf.display()))?;
+                    let raw = text::gemma_config(&files)?;
+                    let tok = files.bytes("tokenizer_json").context("LTX text encoder: no tokenizer")?;
+                    text::TextEncoder::load_parts(&files, raw, tok, &proj)?
+                }
+                _ => text::TextEncoder::load(&files)?,
+            }
+        };
         let feats = prompts.iter().map(|p| enc.encode(p)).collect::<Result<Vec<_>>>()?;
         drop(enc);
         Ok(feats.iter().map(|f| self.context(f)).collect())
@@ -945,15 +1110,24 @@ impl Pipeline {
             let head = duration::DurationHead::load(&files)?;
             // Text to audio predicts from the audio context alone.
             let secs = head.seconds(if p.audio_only { &[] } else { &ctx.video }, &ctx.audio);
-            eprintln!("[LTX-2.5 duration head: {secs:.2} s]");
+            eprintln!("[{} duration head: {secs:.2} s]", self.name());
             return Ok(duration::frames_for(secs, p.fps));
         }
         Ok(DEFAULT_FRAMES)
     }
 
+    /// The spatial upsampler's ratio `(num, den)` ([`upsample::spatial_ratio_of`]; x2 when
+    /// there is none: the pipeline fails on it later).
+    pub fn spatial_ratio(&self) -> Result<(usize, usize)> {
+        match &self.paths.spatial_upsampler {
+            Some(u) => upsample::spatial_ratio_of(&ModelFiles::open_file(u, false)?),
+            None => Ok((2, 1)),
+        }
+    }
+
     fn vae_files(&self) -> Result<&'static ModelFiles> {
         self.vae_files
-            .context("LTX-2.5 needs its video VAE (vae/ltx-2.5-video-vae-conv-bf16.safetensors or vae/ltx-2.5-video-vae-bf16.safetensors)")
+            .with_context(|| format!("{} needs its video VAE (LTX-2.5: vae/ltx-2.5-video-vae-conv-bf16.safetensors or vae/ltx-2.5-video-vae-bf16.safetensors; LTX-2.3: its checkpoint's)", self.name()))
     }
 
     /// Image latents `[c, 1, h / 32, w / 32]` of `img` resized and center-cropped to `w` x `h`.
@@ -1296,8 +1470,9 @@ impl Pipeline {
         let p = match &p.enhance_prompt {
             Some(model) => {
                 let first = p.images.iter().find(|im| im.frame == 0).map(|im| &im.image);
-                let text = enhance::enhance(model, &p.prompt, first, None)?;
-                eprintln!("[LTX-2.5 enhanced prompt: {text}]");
+                let model = if model.is_empty() { self.enhancer() } else { model.clone() };
+                let text = enhance::enhance(&model, &p.prompt, first, None)?;
+                eprintln!("[{} enhanced prompt: {text}]", self.name());
                 enhanced = Params { prompt: text, ..p.clone() };
                 &enhanced
             }
@@ -1362,7 +1537,10 @@ impl Pipeline {
         // without it, one stage at the full size (`ti2vid_one_stage`).
         let two_stage = p.two_stage && !(guidance.is_some() && self.dev && self.distilled_switch.is_none());
         if p.two_stage && !two_stage {
-            eprintln!("[LTX-2.5: the dev transformer without the distilled LoRA runs one stage at the full size]");
+            eprintln!(
+                "[{}: the dev transformer without the distilled LoRA runs one stage at the full size]",
+                self.name()
+            );
         }
         let images = self.recompress_images(p)?;
         let p = &Params {
@@ -1371,10 +1549,14 @@ impl Pipeline {
             frames: source.as_ref().map(|s| s.1).or(p.frames),
             ..p.clone()
         };
-        let div = if p.two_stage { 2 * SPACE_SCALE } else { SPACE_SCALE };
+        // The spatial upsampler's ratio `num / den` (x2: 2 / 1; LTX-2.3's x1.5: 3 / 2): the first
+        // stage runs at `den / num` of the size, so the latent sides are multiples of `num`.
+        let (rn, rd) = if p.two_stage { self.spatial_ratio()? } else { (1, 1) };
+        let div = SPACE_SCALE * rn;
         if p.width == 0 || p.height == 0 || !p.width.is_multiple_of(div) || !p.height.is_multiple_of(div) {
             bail!(
-                "LTX-2.5: width and height must be multiples of {div} ({} pipeline), got {}x{}",
+                "{}: width and height must be multiples of {div} ({} pipeline), got {}x{}",
+                self.name(),
                 if p.two_stage { "two-stage" } else { "one-stage" },
                 p.width,
                 p.height
@@ -1383,14 +1565,26 @@ impl Pipeline {
         let requested = self.resolve_frames(p, ctx)?;
         for im in &p.images {
             if im.frame >= requested {
-                bail!("LTX-2.5: an image conditions frame {} of a {requested}-frame clip", im.frame);
+                bail!(
+                    "{}: an image conditions frame {} of a {requested}-frame clip",
+                    self.name(),
+                    im.frame
+                );
             }
         }
         // Temporal rounds: the clip is made on the keyframe canvas (`resolve_canvas`) with a
         // generated keyframe slot at each segment border.
         let rounds = p.temporal_upscale.min(dfr::MAX_ROUNDS);
         if rounds > 0 && !self.dit.has_keyframe_embedding() {
-            bail!("LTX-2.5: temporal upscaling needs a transformer with the keyframe embedding (generated keyframe slots)");
+            bail!(
+                "{}: temporal upscaling (the DFR rounds) needs a transformer with the keyframe embedding (generated keyframe slots){}",
+                self.name(),
+                if self.name() == "LTX-2.3" {
+                    ", which LTX-2.3's lack (the reference refuses it too)"
+                } else {
+                    ""
+                }
+            );
         }
         let (frames, keyframes_at) = if rounds > 0 {
             let (n, _, at) = dfr::resolve_canvas(requested);
@@ -1466,7 +1660,7 @@ impl Pipeline {
             st.mask.truncate(rows);
         };
         let (w1, h1) = if p.two_stage {
-            (p.width / 2, p.height / 2)
+            (p.width * rd / rn, p.height * rd / rn)
         } else {
             (p.width, p.height)
         };
@@ -1508,10 +1702,17 @@ impl Pipeline {
             (None, Some(g)) => guidance::ltx2_sigmas(g.steps),
             (None, None) => DISTILLED_SIGMAS.to_vec(),
         };
-        let eta = p.eta.unwrap_or(if guided { 0.0 } else { 1.0 });
+        // The ancestral sampler is the distilled pipeline's from LTX-2.5 on (`DistilledPipeline`'s
+        // `use_ancestral_sampler`); the guided pipelines and audio to video take plain Euler steps.
+        let eta = p.eta.unwrap_or(if guided || !self.ancestral() || source_rows.is_some() {
+            0.0
+        } else {
+            1.0
+        });
         if let Some(g) = &guidance {
             eprintln!(
-                "[LTX-2.5 guidance: {} steps, {} passes each (video cfg {} stg {} rescale {} modality {}; audio cfg {} stg {} rescale {} modality {})]",
+                "[{} guidance: {} steps, {} passes each (video cfg {} stg {} rescale {} modality {}; audio cfg {} stg {} rescale {} modality {})]",
+                self.name(),
                 sig1.len() - 1,
                 g.passes(),
                 g.video.cfg,
@@ -1578,8 +1779,11 @@ impl Pipeline {
             let up_planes = (rounds > 0).then(|| upsample_rows(&ups, &vfiles_stats, &planes, c, (keyframes_at.len(), lh, lw)));
             drop(ups);
             dump("upsampled_video", &x);
-            lh *= 2;
-            lw *= 2;
+            lh = lh * rn / rd;
+            lw = lw * rn / rd;
+            if x.len() != lt * lh * lw * c {
+                bail!("the spatial upsampler gave {} latents, expected {lt} x {lh} x {lw}", x.len() / c);
+            }
             let mut v2 = State::zeros(lt * lh * lw, c);
             v2.x = x;
             condition(&mut v2, p.width, p.height);
@@ -1888,7 +2092,8 @@ impl Pipeline {
             _ => None,
         };
         eprintln!(
-            "[LTX-2.5: {w}x{h}, {} frames at {fps} fps, text {t_text:.1}s, stage 1 {t_s1:.1}s, stage 2 {t_s2:.1}s, VAE {t_vae:.1}s, audio {:.1}s]",
+            "[{}: {w}x{h}, {} frames at {fps} fps, text {t_text:.1}s, stage 1 {t_s1:.1}s, stage 2 {t_s2:.1}s, VAE {t_vae:.1}s, audio {:.1}s]",
+            self.name(),
             frames_rgb.len(),
             t4.elapsed().as_secs_f64()
         );
@@ -2025,7 +2230,8 @@ impl Pipeline {
         }
         if (w, h) != (src.width, src.height) || frames != src.frames.len() {
             eprintln!(
-                "[LTX-2.5 retake: the source ({}x{}, {} frames) cropped to {w}x{h}, {frames} frames]",
+                "[{} retake: the source ({}x{}, {} frames) cropped to {w}x{h}, {frames} frames]",
+                self.name(),
                 src.width,
                 src.height,
                 src.frames.len()
@@ -2185,7 +2391,8 @@ impl Pipeline {
             &Run {
                 sigmas: &sig,
                 seed: p.seed + STAGE_1_NOISE_OFFSET,
-                eta: p.eta.unwrap_or(if guidance.is_some() { 0.0 } else { 1.0 }),
+                // (`T2AOneStagePipeline` takes plain Euler steps.)
+                eta: p.eta.unwrap_or(0.0),
                 frozen_audio: false,
                 frozen_video: false,
                 guidance,

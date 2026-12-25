@@ -113,7 +113,7 @@ pub(crate) enum ImageModel {
     KandinskySr(crate::kandinsky_sr::Pipeline),
 }
 
-/// A video pipeline with the settings its options gave: MiniMax-H3, or LTX-2.5 (`ltx`).
+/// A video pipeline with the settings its options gave: MiniMax-H3, or LTX (`ltx`: LTX-2.5, LTX-2.3).
 pub(crate) struct VideoModel {
     pub pipe: Option<crate::minimax_h3::video::VideoPipeline>,
     /// The step count a turbo LoRA is distilled for (requests without `steps` take it).
@@ -1929,7 +1929,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
 /// Loads a MiniMax-H3 video model with its options
 /// ([`crate::minimax_h3::video::load_with_options`]).
 fn load_video(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<VideoModel> {
-    // LTX-2.5: the release's repository id (its parts fetched from the public mirror) or a local
+    // LTX-2.5 or LTX-2.3: a release's repository id (the parts a run reads fetched) or a local
     // folder / transformer file.
     let ltx = if crate::ltx::is_repo(src) || crate::ltx::is_ltx(Path::new(src)) {
         Some(src.to_string())
