@@ -464,7 +464,13 @@ fn host_w<'m>(l: &'m Lin, n_in: usize) -> Option<HostW<'m>> {
                     if !cols.is_multiple_of(32) || bs.rows == 0 {
                         return None;
                     }
-                    scales = Some((std::borrow::Cow::Borrowed(&bs.s[..]), bs.rows, cols));
+                    // (MXFP8's exponent bytes kept as stored: expanded for the kernels, which
+                    // take f32 scales.)
+                    let s = match &bs.e8m0 {
+                        Some(e) => std::borrow::Cow::Owned(e.iter().map(|&b| crate::ggml::e8m0_to_f32(b)).collect()),
+                        None => std::borrow::Cow::Borrowed(&bs.s[..]),
+                    };
+                    scales = Some((s, bs.rows, cols));
                 } else if bs.rows >= m.n_out && bs.cols >= m.n_in && bs.s.len() == 1 {
                     f = bs.s[0];
                 } else {
@@ -5191,6 +5197,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An MXFP8 matrix whose E8M0 exponent bytes are kept as stored (as every loader keeps them
+    /// since December 26, CUDA included) goes to the device as the f32 expansion the loaders
+    /// made before: the same kind, bytes and scale bits as the expanded matrix.
+    #[test]
+    fn e8m0_bytes_upload_as_their_f32_expansion() {
+        let (n_out, n_in) = (8usize, 64usize);
+        let q: Vec<u8> = (0..n_out * n_in).map(|i| (i * 37 % 251) as u8 & 0x7e).collect();
+        let e8: Vec<u8> = (0..n_out * n_in / 32).map(|i| [0u8, 1, 120, 127, 133, 254, 255][i % 7]).collect();
+        let pv = |v: &[u8]| {
+            let mut p = PageVec::<u8>::zeroed(v.len());
+            p.copy_from_slice(v);
+            p
+        };
+        let mut f = PageVec::<f32>::zeroed(e8.len());
+        for (d, &b) in f.iter_mut().zip(&e8) {
+            *d = if b == 255 { f32::NAN } else { (2f32).powi(b as i32 - 127) };
+        }
+        let a = Lin::gguf(GgufMatrix::fp8(pv(&q).into(), f.into(), n_out, n_in, (1, 32)).unwrap());
+        let b = Lin::gguf(GgufMatrix::fp8_e8m0(pv(&q).into(), pv(&e8).into(), n_out, n_in, (1, 32)).unwrap());
+        let (ha, hb) = (host_w(&a, n_in).unwrap(), host_w(&b, n_in).unwrap());
+        assert_eq!((ha.kind, ha.rb, ha.data), (hb.kind, hb.rb, hb.data));
+        let ((sa, ra, ca), (sb, rb, cb)) = (ha.scales.unwrap(), hb.scales.unwrap());
+        assert_eq!((ra, ca), (rb, cb));
+        assert_eq!(
+            sa.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            sb.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 
     /// A random matrix of weight kind `k` (the kinds of [`KINDS`]).

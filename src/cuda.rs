@@ -3637,6 +3637,9 @@ fn weight_key(w: &WeightRef) -> Option<(usize, usize, u64)> {
             h = (h ^ m.kind.id() as u64).wrapping_mul(0x100000001b3);
             if let Some(bs) = &m.block_scales {
                 sample(bytes(&bs.s[..]), &mut h);
+                if let Some(e) = &bs.e8m0 {
+                    sample(&e[..], &mut h);
+                }
             }
             (m.data.as_ptr() as usize, m.data.len())
         }
