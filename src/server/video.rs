@@ -211,11 +211,11 @@ struct Request {
     first: Option<std::path::PathBuf>,
     last: Option<std::path::PathBuf>,
     refs: Vec<std::path::PathBuf>,
-    /// LTX-2.5: the soundtrack of audio to video (`audio_input`) and the source of a retake
+    /// LTX (2.5, 2.3): the soundtrack of audio to video (`audio_input`) and the source of a retake
     /// (`video_input`).
     audio_input: Option<std::path::PathBuf>,
     video_input: Option<std::path::PathBuf>,
-    /// Every field of the request (LTX-2.5 reads its own: `fps`, `one_stage`,
+    /// Every field of the request (LTX reads its own: `fps`, `one_stage`,
     /// `temporal_upscale`, `audio`, `eta`, `sigmas`, `stage2_sigmas`, `noise`, `strength`).
     fields: Value,
     temp: TempFiles,
@@ -604,7 +604,7 @@ fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
     finish(j, video, r.format)
 }
 
-/// An LTX-2.5 job: the request's fields as [`crate::ltx::api::params_from_json`] reads them.
+/// An LTX job (LTX-2.5, LTX-2.3): the request's fields as [`crate::ltx::api::params_from_json`] reads them.
 fn run_ltx(j: &Job, r: &Request, pipe: &crate::ltx::Pipeline) -> ApiResult<crate::minimax_h3::video::Video> {
     let cancelled = || j.cancel.load(Ordering::Relaxed);
     let bad = |e: anyhow::Error| ApiError::bad(format!("{e:#}"));

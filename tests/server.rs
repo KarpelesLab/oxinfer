@@ -3454,6 +3454,49 @@ fn video_jobs_with_a_tiny_ltx() {
     std::fs::remove_dir_all(&base).ok();
 }
 
+/// An LTX-2.3 folder (its checkpoint with every part, the Gemma 3 text encoder beside it) as a
+/// video model: a two-stage job (the duration from `frames`: LTX-2.3 has no duration head), the
+/// x1.5 upsampler as a load option.
+#[test]
+fn video_jobs_with_a_tiny_ltx23() {
+    let base = oxinfer::testdir::path("ltx23-tiny");
+    let _ = std::fs::remove_dir_all(&base);
+    oxinfer::ltx::tiny::write_tiny_release_23(&base).unwrap();
+    let s = serve(&format!(
+        "model=ltx23={},device=cpu; model=ltx23x15={},device=cpu,upsampler=x1.5",
+        base.display(),
+        base.display()
+    ));
+    let a = s.addr();
+    let req = json!({"model": "ltx23", "prompt": "A red fox trots across the snow.", "size": "64x128", "frames": 9, "seed": 3});
+    let (st, body) = request(a, "POST", "/v1/videos", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let v = wait_video(a, &id, &["completed", "failed"]);
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["frames"].as_u64(),
+            v["size"].as_str(),
+            v["has_audio"].as_bool()
+        ),
+        (Some("completed"), Some(9), Some("64x128"), Some(true)),
+        "{v}"
+    );
+    let req = json!({"model": "ltx23x15", "prompt": "The fox turns around.", "size": "192x96", "frames": 9});
+    let (st, body) = request(a, "POST", "/v1/videos", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let id2 = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let v = wait_video(a, &id2, &["completed", "failed"]);
+    assert_eq!(
+        (v["status"].as_str(), v["frames"].as_u64(), v["size"].as_str()),
+        (Some("completed"), Some(9), Some("192x96")),
+        "{v}"
+    );
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&base).ok();
+}
+
 /// Models a request names without them being listed (`auto_models`): a repo in the cache joins
 /// the list; not without `auto_models`, not for another site's page, not past the memory budget.
 #[test]

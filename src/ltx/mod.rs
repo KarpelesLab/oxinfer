@@ -228,6 +228,8 @@ pub struct FetchOptions {
     pub spatial: v23::Spatial,
     /// LTX-2.3: the distilled LoRA of distilled 1.0 rather than 1.1.
     pub distilled_lora_10: bool,
+    /// LTX-2.3: the text encoder comes from elsewhere (`--text-encoder`): Gemma 3 is not fetched.
+    pub own_text_encoder: bool,
 }
 
 /// The files of LTX-2.5 a run with options `o` takes.
@@ -373,7 +375,9 @@ fn locate_parts(spec: &str, variant: Option<Variant>, o: &FetchOptions, cache_di
     }
     if path.exists() && (v23::is_release_dir(path) || v23::is_monolith_file(path)) {
         let mut p = v23::resolve(path, variant, &o, cache_dir)?;
-        v23::fetch_gemma(&mut p, cache_dir)?;
+        if !o.own_text_encoder {
+            v23::fetch_gemma(&mut p, cache_dir)?;
+        }
         return Ok(p);
     }
     if o.spatial != v23::Spatial::X2 {

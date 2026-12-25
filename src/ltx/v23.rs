@@ -235,9 +235,10 @@ pub fn fetch(o: &super::FetchOptions, cache_dir: Option<&Path>) -> Result<Paths>
     {
         let tdir = crate::hf::resolve_files(repo, &[file], cache_dir)?;
         let dir = crate::hf::resolve_files(REPO, &main, cache_dir)?;
-        let gemma = crate::hf::resolve_files(GEMMA_REPO, &GEMMA_FILES, cache_dir)?;
         let mut p = paths_of(&tdir.join(file), &dir, o, cache_dir)?;
-        p.text_encoder = Some(gemma);
+        if !o.own_text_encoder {
+            p.text_encoder = Some(crate::hf::resolve_files(GEMMA_REPO, &GEMMA_FILES, cache_dir)?);
+        }
         Ok(p)
     }
     #[cfg(not(feature = "hf"))]

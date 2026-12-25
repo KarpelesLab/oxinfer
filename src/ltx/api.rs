@@ -52,6 +52,7 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
                     fo.spatial = s;
                 }
             }
+            "text_encoder" => fo.own_text_encoder = true,
             "vae" => {
                 if let Some(x) = VideoVae::parse(v) {
                     fo.vae = x;

@@ -2587,6 +2587,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ltx23_layout() {
+        use crate::ltx::v23::files as f;
+        // Lightricks/LTX-2.3: the default checkpoint (distilled 1.1) and the x2 upsampler.
+        let repo = [
+            ".gitattributes",
+            "README.md",
+            f::DEV,
+            f::DISTILLED_11,
+            f::DISTILLED_LORA_11,
+            f::DISTILLED_LORA_10,
+            f::DISTILLED_10,
+            f::SPATIAL_X1_5,
+            f::SPATIAL_X2,
+            f::TEMPORAL_X2,
+            "ltx2.3-open.png",
+        ];
+        assert_eq!(files_of(&repo).unwrap(), [f::DISTILLED_11, f::SPATIAL_X2]);
+        // Its FP8 and NVFP4 repositories: their checkpoint.
+        assert_eq!(files_of(&["README.md", f::DEV_FP8, f::DISTILLED_FP8]).unwrap(), [f::DISTILLED_FP8]);
+        assert_eq!(files_of(&["README.md", f::DEV_NVFP4]).unwrap(), [f::DEV_NVFP4]);
+        // Public: fetched from the release itself.
+        assert_eq!(crate::ltx::fetch_repo(crate::ltx::v23::REPO), crate::ltx::v23::REPO);
+        assert!(crate::ltx::is_repo(crate::ltx::v23::REPO) && crate::ltx::is_repo(crate::ltx::v23::FP8_REPO));
+    }
+
     /// mistralai/NemoChonk-Nano-95B-A7B-Preview: Mistral's own files only, the shards its index
     /// names.
     #[test]

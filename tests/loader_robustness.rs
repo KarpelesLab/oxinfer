@@ -1606,6 +1606,21 @@ fn media_dirs() -> Vec<(&'static str, PathBuf, MediaRun)> {
         }),
     );
     add(
+        "ltx23",
+        &|d| oxinfer::ltx::tiny::write_tiny_release_23(d).unwrap(),
+        Box::new(|d| {
+            let mut o = oxinfer::ltx::FetchOptions::default();
+            o.own_text_encoder = true;
+            let mut paths = oxinfer::ltx::locate(&d.to_string_lossy(), None, &o, None)?;
+            paths.text_encoder = Some(d.join(oxinfer::ltx::v23::GEMMA_DIR));
+            let p = oxinfer::ltx::Pipeline::load(paths)?;
+            let mut prm = oxinfer::ltx::Params::new("a cat");
+            (prm.width, prm.height, prm.frames, prm.two_stage) = (64, 32, Some(9), false);
+            p.generate(&prm, &mut |_: &str, _, _| {})?;
+            Ok(())
+        }),
+    );
+    add(
         "h3-image",
         &|d| oxinfer::minimax_h3::tiny::write_tiny_image_release(d).unwrap(),
         Box::new(|d| {
@@ -4822,7 +4837,7 @@ fn seeds() -> Vec<Seed> {
 /// unmutated. (Others whose runs are slow, Qwen-Image-Edit's VAE at its fixed 1024 x 1024 area
 /// and LFM3-Omni's 75 MB codec, are fuzzed: a run is too slow against the seed's own,
 /// [`too_slow`].)
-const FUZZ_SKIP: [&str; 3] = ["ltx", "h3-video", "longcat-avatar"];
+const FUZZ_SKIP: [&str; 4] = ["ltx", "ltx23", "h3-video", "longcat-avatar"];
 
 /// Whether a fuzz run that took `took` did too much work, `unit` being what a run of its seed
 /// unmutated takes now (measured again when needed, under the machine's load of the moment): 10

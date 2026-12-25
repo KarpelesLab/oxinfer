@@ -1,11 +1,15 @@
-//! Whole LTX-2.5 transformer passes on Metal ([`LtxSession`], `crate::ltx::dit`): both streams'
-//! rows stay in f32 device buffers through all 48 blocks; the projections run on the matrix-unit
-//! GEMMs of the diffusion-transformer plans (scaled half inputs, ConvRot inputs rotated by
-//! `dit_rot_half`), attention on `flash_attn128_mma` (video, 128-wide heads: half operands, or
-//! `flash_attn128_mma_f32`) and `flash_attn64` (audio and the audio-video cross-attention,
-//! 64-wide heads, f32), the norms, modulations, gates and residuals on the `ltx_*` row kernels of
-//! `metal_ltx.metal`. One submission per forward (blocks spread over a few command buffers);
-//! the rows after the last block come back for the output heads (run on the CPU).
+//! Whole LTX transformer passes on Metal (LTX-2.5, LTX-2.3; [`LtxSession`], `crate::ltx::dit`):
+//! both streams' rows stay in f32 device buffers through all 48 blocks; the projections run on
+//! the matrix-unit GEMMs of the diffusion-transformer plans (scaled half inputs, ConvRot inputs
+//! rotated by `dit_rot_half`), attention on `flash_attn128_mma` (video, 128-wide heads: half
+//! operands, or `flash_attn128_mma_f32`) and `flash_attn64` (audio and the audio-video
+//! cross-attention, 64-wide heads, f32), the norms, modulations, gates and residuals on the
+//! `ltx_*` row kernels of `metal_ltx.metal`. One submission per forward (blocks spread over a few
+//! command buffers); the rows after the last block come back for the output heads (run on the
+//! CPU). GPUs without matrix units (M1-M4) run the same session: the GEMMs on their SIMD-group
+//! twins (half inputs, f32 sums), the 128-wide heads' attention on the f32 `flash_attn128` (32
+//! queries a threadgroup; the rows are padded to 128, so its unchecked query loads stay inside
+//! the buffers).
 
 use super::super::decode::{Fns, run_concurrent};
 use super::super::*;
@@ -181,7 +185,7 @@ struct BlockConsts {
 impl MetalBackend {
     /// [`crate::gpu::Backend::ltx_session`].
     pub(crate) fn ltx_session_impl(&'static self) -> Option<Box<dyn LtxSession>> {
-        self.mma().filter(|m| m.units)?;
+        self.mma()?;
         let pipe = |n: &str| self.named_pipeline(n);
         let p = Pipes {
             rms: pipe("ltx_rms_mod")?,
@@ -423,7 +427,10 @@ impl LtxSession for MetalLtx {
         let stat = id(B::Stat);
         let offs = &self.stat.as_ref().unwrap().1;
         let eps = m.eps;
-        let half_att = m.half_attention;
+        // (Half operands for 128-wide heads on the matrix units only: elsewhere `flash128` is
+        // the f32 `flash_attn128`.)
+        let half_att = m.half_attention && mma.units;
+        let q_per_tg = if mma.units { 64 } else { 32 };
 
         // y = W x (+ the side path `up (down x)`), x from `input`.
         let gemm = |en: &Enc, l: &Lin, x: Xh, r: usize, y: (Id, usize), ldy: usize| {
@@ -632,7 +639,7 @@ impl LtxSession for MetalLtx {
                 e.buf(id(B::Va), 0, 2);
                 e.buf(id(B::Att), 0, 3);
                 e.bytes(&U4([nq as u32, nk as u32, inner as u32, scale]), 4);
-                e.dispatch((nq.div_ceil(64), at_.heads), 128);
+                e.dispatch((nq.div_ceil(q_per_tg), at_.heads), 128);
             } else {
                 e.pipe(p.flash64);
                 e.buf(id(B::Qa), 0, 0);
@@ -1072,7 +1079,7 @@ impl MetalLtx {
                 gemm(&en, &a.q, xq, r, at(B::Q, 0), inner);
                 gemm(&en, &a.k, xq, r, at(B::K, 0), inner);
                 gemm(&en, &a.v, xq, r, at(B::V, 0), inner);
-                let half = a.hd == 128 && half_att;
+                let half = a.hd == 128 && half_att && mma.units;
                 heads(&en, B::Q, B::Qa, inner, a.hd, c.bq, Some(c.qn), true, half);
                 heads(&en, B::K, B::Ka, inner, a.hd, c.bk, Some(c.kn), true, half);
                 heads(&en, B::V, B::Va, inner, a.hd, c.bv, None, false, half);
@@ -1088,7 +1095,7 @@ impl MetalLtx {
                 e.buf(id(B::Va), 0, 2);
                 e.buf(id(B::Att), 0, 3);
                 e.bytes(&U4([rows as u32, rows as u32, inner as u32, scale]), 4);
-                e.dispatch((rows.div_ceil(if a.hd == 128 { 64 } else { 32 }), a.heads), 128);
+                e.dispatch((rows.div_ceil(if a.hd == 128 && mma.units { 64 } else { 32 }), a.heads), 128);
                 e.barrier();
                 e.pipe(p.gapp);
                 e.buf(id(B::Att), 0, 0);

@@ -217,6 +217,7 @@ pub fn run(args: &Args) -> Result<()> {
         v.distilled_lora_10 = a.distilled_lora_10;
         v.vae = vae_kind.unwrap_or_default();
         v.spatial = a.spatial;
+        v.own_text_encoder = args.flux.text_encoder.is_some();
         v
     };
     // An LTX-2.3 checkpoint named as the transformer holds the other parts: it is the source.
