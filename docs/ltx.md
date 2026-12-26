@@ -401,8 +401,12 @@ upsamplers) runs there too, its `un_gemm` replaced by `lv_gemm_sg` (the same shi
 SIMD-group matrices: half weights and inputs, float32 sums; 128 x 64 tiles, the weights staged in
 threadgroup memory 32 inputs at a time): LTX-2.3's VAE decode of 768x512x121 in 5.8 s instead of
 23.9 s per op (2.7e-4 from the CPU path), the x2 upsampler on 16 x 8 x 12 latents in 0.31 s
-instead of 1.35 s (4.5e-4, the M5's 4.6e-4). The vocoder and DiffVAE sessions keep needing matrix
-units (their per-op paths run instead).
+instead of 1.35 s (4.5e-4, the M5's 4.6e-4). The vocoder session too, on the same `lv_gemm_sg`
+(its rows store as the VAE's, the input still two half rows): on the M3 Ultra LTX-2.3's vocoder
+with its bandwidth extension makes 5 s of audio (126 latents, `ltx_check audiobench`) in 0.36 s
+instead of 2.01 s on the per-op path (`OXINFER_LTX_VOC_GPU=0`), 2.4e-5 from it (92.5 dB SNR);
+against the reference (`ltx23_ref.py audio`, 20 latents) 1.0e-5, the per-op path 1.7e-5. The
+DiffVAE session keeps needing matrix units (its per-op path runs instead).
 
 The audio VAE decoder and encoder and the output heads stay on the CPU kernels with per-op GPU
 convolutions and matmuls. `OXINFER_LTX_GPU=0` keeps the transformer on the CPU; the
@@ -968,8 +972,7 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   decode).
 - LTX-2.3: the DFR rounds (the reference refuses them without the keyframe embedding);
   `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale` (Hopper-only in the reference:
-  the FP8 files' products run on the decoded weights here); the IC-LoRA pipelines above; the
-  vocoder's whole Metal pass on GPUs without matrix units (its per-op path runs there).
+  the FP8 files' products run on the decoded weights here); the IC-LoRA pipelines above.
 - CUDA: the VAE engine's convolution kernel is the decode's time (95 % of it on the Spark, by
   `nsys`) and runs far from the tensor cores' rate, bound neither by its products (one product a
   step instead of two: 15 % on the Spark, nothing on the RTX PRO 6000) nor by its loads (the
