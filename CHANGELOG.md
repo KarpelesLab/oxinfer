@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.52](https://github.com/KarpelesLab/oxinfer/compare/v0.0.51...v0.0.52) - 2026-12-26
+
+### Added
+
+- *(cuda)* ConvRot's input rotation in the CUDA plans (LTX-2.5's int8 text encoder)
+- *(ltx)* the vocoder's generators as whole CUDA passes
+- *(ltx)* the video VAE decoder, encoder and latent upsamplers as whole CUDA passes
+- *(ltx)* whole LTX transformer and connector passes on CUDA
+- *(ltx)* IC-LoRA runs (ICLoraPipeline): reference videos for an in-context LoRA
+- *(ltx)* whole Metal passes of the VAE and upsamplers on M1-M4, x1.5 included
+
+### Fixed
+
+- *(hybrid)* the room probe of Qwen and Gemma from the last layer of each kind
+- *(cuda)* kernel cache files written under a temp name of their own
+
+### Other
+
+- *(perf)* the room probe of every layer kind, split KV copies, cache growth
+- *(hybrid)* a split's KV copies made for the positions its room counted
+- *(kv)* a large KV cache grows over the thread pool, not realloc's copy
+- *(ltx)* the CUDA path, its numbers against the CPU and the DGX Spark runs
+- *(ltx)* the CUDA session's module notes name lt_rms_half and the gate GEMM
+- *(ltx)* rustfmt ltx_cuda_check
+- *(ltx)* ltx_cuda_check text and the CPU's own sensitivity (LTX_JITTER)
+- *(ltx)* norms and modulations straight into the GEMMs' f16 input rows
+- *(ltx)* GEMM input rows without the f32 write-back when not rotated
+- *(ltx)* gates as f16 GEMMs and per-head value scales in the CUDA pass; ltx_cuda_check
+- *(ltx)* LTX-2.3: whole-pipeline comparison, IC-LoRA, the files run, M3 VAE passes
+- *(ltx)* ltx23_ref.py's streamed LoRA on direct Linear children; LTX_LORA_FLIP
+- *(perf)* x86 CPU q8 decode against half caches on a quiet 9970X
+- *(cuda)* q8 decode rows of 512 take 4 keys at once, whole lines on the GB10
+
 ## [0.0.51](https://github.com/KarpelesLab/oxinfer/compare/v0.0.50...v0.0.51) - 2026-12-26
 
 ### Added
