@@ -703,10 +703,18 @@ fn automatic_split() {
     let b2 = node_in(b_dir, &opts, |_| {});
     assert_eq!(b2.id(), b_id);
     wait_for("b is back", || up(&a, &b2) && up(&b2, &a));
+    // (The first setup may still meet the dead b's connection: on Windows CI it timed out,
+    // the split ended and a, the one member listing the model, loaded it whole and answered,
+    // runs 51507805151 and 52000405324. That copy is let go and the split asked for again.)
     wait_for("the split works again", || {
         let body = json!({"model": "q", "messages": [{"role": "user", "content": "hello there"}], "max_tokens": 24, "temperature": 0, "logprobs": true});
         let (status, out) = request(a.addr(), "POST", "/v1/chat/completions", &body.to_string());
-        status == 200 && json_of(&out)["choices"][0]["message"] == want[0].0
+        let answered = status == 200 && json_of(&out)["choices"][0]["message"] == want[0].0;
+        if answered && a.api.cluster.auto.front_of("q").is_none() && loaded(&a, "q") {
+            let _ = a.api.unload("q");
+            return false;
+        }
+        answered
     });
     assert_eq!(a.api.cluster.auto.front_of("q"), Some(b_id));
     // The front unloads the model: the member lets go of the last layers.
