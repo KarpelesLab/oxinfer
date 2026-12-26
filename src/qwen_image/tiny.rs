@@ -270,12 +270,17 @@ pub fn run_pipeline(dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The edit pipeline (the text encoder's vision tower) loads and edits.
+    /// The edit pipeline (the text encoder's vision tower) loads and edits, and leaves the
+    /// process's `gpu::set_exact` setting as it found it (its conditioning runs with exact
+    /// matmuls; putting back `gpu::exact()` instead turned "never set" into "off", which moved
+    /// the other tests' CUDA GEMMs to f16 operands: `gpu::exact_setting`).
     #[test]
     fn tiny_edit_pipeline_runs() {
         let dir = crate::testdir::path("qwen-image-edit-pipeline");
         write_edit_pipeline(&dir).unwrap();
+        let before = crate::gpu::exact_setting();
         run_edit_pipeline(&dir).unwrap();
+        assert_eq!(crate::gpu::exact_setting(), before);
     }
 
     /// A VAE config with no levels (and a base width its middle blocks' weights fit) is an

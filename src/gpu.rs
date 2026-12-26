@@ -768,6 +768,32 @@ pub fn exact_forced() -> Option<bool> {
     }
 }
 
+/// [`set_exact`]'s setting as it stands (None: never set, the environment's default), to put
+/// back with [`restore_exact`] after a part that needs exact matmuls. Saving [`exact`] and
+/// putting it back with [`set_exact`] turns "never set" into "off": a backend whose default is
+/// the exact path then leaves it for the rest of the process (Inkling-2's CUDA prefill GEMMs
+/// took f16 operands after a Qwen-Image edit until December 26, and the Inkling-2 kernel tests
+/// failed in a full test run when the Qwen-Image tiny pipeline test had run before them).
+pub fn exact_setting() -> Option<bool> {
+    match EXACT.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Puts back a setting from [`exact_setting`].
+pub fn restore_exact(setting: Option<bool>) {
+    EXACT.store(
+        match setting {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        Ordering::Relaxed,
+    );
+}
+
 /// See [`set_exact`] and [`exact_here`].
 pub fn exact() -> bool {
     static ENV: OnceLock<Option<String>> = OnceLock::new();

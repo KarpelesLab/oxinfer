@@ -1018,10 +1018,10 @@ impl Pipeline {
         // exact GPU matmuls; it is a small part of the work.
         tm.load_text = self.load_text_encoder()?;
         let t0 = Instant::now();
-        let was_exact = crate::gpu::exact();
+        let was_exact = crate::gpu::exact_setting();
         crate::gpu::set_exact(true);
         let enc = self.encode_all(cond_rgb, p);
-        crate::gpu::set_exact(was_exact);
+        crate::gpu::restore_exact(was_exact);
         let (mut pos, mut neg) = enc?;
         // Validation: the reference's conditioning instead of ours (`prompt_embeds_in.bin`,
         // `negative_embeds_in.bin` in the dump folder), to check the transformer alone.
@@ -1334,7 +1334,7 @@ impl Pipeline {
     /// repetition penalty of 1.05 (its generation config: top-k 1).
     fn caption(&self, rgb: &[u8], w: usize, h: usize, en: bool) -> Result<String> {
         let vl = self.text.as_ref().context("text encoder not loaded")?;
-        let was_exact = crate::gpu::exact();
+        let was_exact = crate::gpu::exact_setting();
         crate::gpu::set_exact(true);
         let ids = (|| {
             let img = vl.encode_image(rgb, w, h, 0)?;
@@ -1346,7 +1346,7 @@ impl Pipeline {
                 .collect();
             vl.generate(&text, &[img], 512, &eos, 1.05)
         })();
-        crate::gpu::set_exact(was_exact);
+        crate::gpu::restore_exact(was_exact);
         let text = vl
             .tokenizer
             .decode(&ids?, true)

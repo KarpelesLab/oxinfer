@@ -671,14 +671,14 @@ impl Pipeline {
             (Some(pp), pn) if !text_cfg || pn.is_some() => (pp, pn.filter(|_| text_cfg)),
             _ => {
                 tm.load_text = self.load_text_encoder()?;
-                let was_exact = crate::gpu::exact();
+                let was_exact = crate::gpu::exact_setting();
                 crate::gpu::set_exact(true);
                 let enc = (|| -> Result<(Vec<f32>, Option<Vec<f32>>)> {
                     let pos = self.encode_prompt(&p.prompt)?;
                     let neg = if text_cfg { Some(self.encode_prompt(&p.negative)?) } else { None };
                     Ok((pos, neg))
                 })();
-                crate::gpu::set_exact(was_exact);
+                crate::gpu::restore_exact(was_exact);
                 enc?
             }
         };

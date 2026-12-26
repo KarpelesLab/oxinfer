@@ -218,7 +218,7 @@ impl Pipeline {
         // Conditioning (exact GPU matmuls, as for the other Qwen-Image text encoders).
         tm.load_text = self.load_text_encoder21(!images.is_empty())?;
         let t0 = Instant::now();
-        let was_exact = crate::gpu::exact();
+        let was_exact = crate::gpu::exact_setting();
         crate::gpu::set_exact(true);
         let enc = (|| -> Result<(Cond, Option<Cond>)> {
             let vl = self.text.as_ref().context("text encoder not loaded")?;
@@ -245,7 +245,7 @@ impl Pipeline {
             };
             Ok((pos, neg))
         })();
-        crate::gpu::set_exact(was_exact);
+        crate::gpu::restore_exact(was_exact);
         let (mut pos, mut neg) = enc?;
         // Validation: the reference's conditioning instead of ours.
         if let Some(d) = dump_dir() {

@@ -1008,7 +1008,7 @@ impl Pipeline {
 
         // Prompts (exact GPU matmuls: the VL's hidden states have large outlier channels).
         tm.load_text = self.load_text_encoder()?;
-        let was_exact = crate::gpu::exact();
+        let was_exact = crate::gpu::exact_setting();
         crate::gpu::set_exact(true);
         let t_enc = Instant::now();
         let enc = (|| -> Result<(Encoded, Option<Encoded>, Option<String>, f64)> {
@@ -1043,7 +1043,7 @@ impl Pipeline {
             let neg = if guided { Some(enc(&negative, "negative")?) } else { None };
             Ok((pos, neg, rewritten, think_s))
         })();
-        crate::gpu::set_exact(was_exact);
+        crate::gpu::restore_exact(was_exact);
         let (mut pos, mut neg, rewritten, think_s) = enc?;
         tm.think = think_s;
         tm.rewritten = rewritten;
@@ -1078,7 +1078,7 @@ impl Pipeline {
                     None => {
                         // Exact GPU matmuls: the encoder's latents are sensitive to rounding
                         // (half-precision activations move them by 8e-4, bf16 weights by 1.5%).
-                        let was = crate::gpu::exact();
+                        let was = crate::gpu::exact_setting();
                         crate::gpu::set_exact(true);
                         let r = if p.sample_posterior {
                             // The reference's posterior noise instead of ours for checks.
@@ -1096,7 +1096,7 @@ impl Pipeline {
                         } else {
                             self.vae.encode(px, h, w)
                         };
-                        crate::gpu::set_exact(was);
+                        crate::gpu::restore_exact(was);
                         r?.0
                     }
                 };
