@@ -8,6 +8,9 @@
 //! glimmer_check --write-tiny DIR [--gguf FILE] [--int4 DIR] [--nvfp4 DIR]
 //! glimmer_check --tokenize MODEL FILE
 //! glimmer_check --chat MODEL CASES.jsonl
+//! glimmer_check --logits MODEL IDS_FILE OUT.bin [--chunk N] [--cpu] [--lora FILE[:SCALE]]...
+//! glimmer_check --ppl MODEL TEXT_FILE N_CTX N_CHUNKS [--chunk N] [--cpu] [--lora FILE[:SCALE]]... [--ids-out FILE]
+//! glimmer_check --kl A.bin B.bin
 //! ```
 //!
 //! MODEL: a release folder, a GGUF file or a hub id. Prints, for the prefill (in chunks of N
@@ -19,6 +22,15 @@
 //! of FILE (a JSON string each), as literal text. `--chat` renders each conversation of
 //! CASES.jsonl (as `tools/ref_glimmer_chat.py` writes them, with the release's template's text
 //! and the release's tokenizer's ids) and compares the text and the ids.
+//!
+//! `--logits` runs the token ids of IDS_FILE (whitespace-separated) in passes of `--chunk`
+//! tokens (default all) and writes the next-token logits (f32) at the last token of every 8, as
+//! `tools/llama_pass_logits.cpp` writes llama.cpp's; `--kl A.bin B.bin` compares two such files
+//! (KL of B's distribution from A's, top tokens, the largest logit difference). `--ppl` is
+//! `llama-perplexity -c N_CTX --chunks N_CHUNKS` on the same text: tokenized after a BOS (as the
+//! header adds one), cut into chunks of N_CTX tokens, each from an empty context with its first
+//! token the BOS, the second half of each chunk scored. `--lora` attaches an adapter (a GGUF
+//! LoRA or a PEFT folder) at run time, as `oxinfer --lora` does.
 
 use anyhow::{Context, Result};
 use oxinfer::generate::TextLm;
@@ -85,6 +97,152 @@ fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
         "{what}: {n} positions, max logit diff {max:.3e} (at {worst}; logits up to {scale:.1}), mean KL {:.3e}, same top-1 {same}/{n}",
         kl / n as f64
     );
+}
+
+fn f32s_file(path: &str) -> Result<Vec<f32>> {
+    Ok(std::fs::read(path)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
+}
+
+/// `--logits` and `--ppl`: see the module documentation.
+fn run_text(mode: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let ppl = mode == "--ppl";
+    let g = if ppl {
+        "--ppl MODEL TEXT_FILE N_CTX N_CHUNKS"
+    } else {
+        "--logits MODEL IDS_FILE OUT.bin"
+    };
+    let model = args.next().context(g)?;
+    let input = args.next().context(g)?;
+    let (out, n_ctx, n_chunks) = if ppl {
+        (
+            None,
+            args.next().context(g)?.parse::<usize>()?,
+            args.next().context(g)?.parse::<usize>()?,
+        )
+    } else {
+        (Some(args.next().context(g)?), 0, 0)
+    };
+    let (mut chunk, mut cpu, mut loras, mut ids_out) = (None, false, Vec::new(), None);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
+            "--cpu" => cpu = true,
+            "--lora" => {
+                let spec = oxinfer::lora::LoraSpec::parse(&args.next().context("--lora FILE[:SCALE]")?)?;
+                let path = oxinfer::lora::resolve(&spec.path.to_string_lossy(), None)?;
+                loras.push(oxinfer::lora::LoraSpec::new(path, spec.scale));
+            }
+            "--ids-out" => ids_out = Some(args.next().context("--ids-out FILE")?),
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+    let dir = oxinfer::engine::resolve_model(&model, None)?;
+    let dev = if cpu {
+        oxinfer::platform::DevicePref::Cpu
+    } else {
+        oxinfer::platform::DevicePref::Auto
+    };
+    oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    let files = ModelFiles::open(&dir, false)?;
+    let t0 = std::time::Instant::now();
+    let mut m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&dir)?, &files, oxinfer::model::Quant::Bf16)?;
+    for a in oxinfer::lora::attach_specs(&mut m, &loras, &dir, false)? {
+        eprintln!(
+            "[LoRA {}: rank {}, strength {}, {} modules]",
+            a.path.display(),
+            a.rank,
+            a.strength,
+            a.modules
+        );
+    }
+    eprintln!("[loaded in {:.1}s]", t0.elapsed().as_secs_f64());
+    let (h, vocab) = (m.cfg.hidden_size, m.cfg.vocab_size);
+    let t0 = std::time::Instant::now();
+    if let Some(out) = out {
+        let mut ids: Vec<u32> = std::fs::read_to_string(&input)?
+            .split_whitespace()
+            .map(|v| v.parse::<u32>())
+            .collect::<Result<_, _>>()?;
+        ids.truncate(ids.len() / 8 * 8);
+        let mut sess = m.new_session();
+        let mut o = Vec::with_capacity(ids.len() / 8 * vocab * 4);
+        let mut done = 0;
+        for c in ids.chunks(chunk.unwrap_or(ids.len()).max(1)) {
+            let hs = oxinfer::kernels::lm_prefill(|| TextLm::forward_hidden_mm(&m, &mut sess, c, &[]));
+            for j in 0..c.len() {
+                if (done + j + 1) % 8 == 0 {
+                    o.extend(TextLm::logits(&m, &hs[j * h..(j + 1) * h], 1).iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+            done += c.len();
+        }
+        std::fs::write(&out, o)?;
+        println!(
+            "{} tokens, {} rows written to {out} in {:.1}s",
+            ids.len(),
+            ids.len() / 8,
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+    let hd = oxinfer::gguf::header(&dir)?;
+    let bos = hd
+        .get("tokenizer.ggml.bos_token_id")
+        .and_then(oxinfer::gguf::Value::as_u64)
+        .context("no BOS token id in the GGUF header")? as u32;
+    let tok = oxinfer::engine::load_tokenizer(&dir)?;
+    let enc = tok
+        .encode(std::fs::read_to_string(&input)?.as_str(), false)
+        .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+    let mut ids = vec![bos];
+    ids.extend_from_slice(enc.get_ids());
+    if let Some(f) = ids_out {
+        std::fs::write(f, ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "))?;
+    }
+    let n_chunks = n_chunks.min(ids.len() / n_ctx);
+    let first = n_ctx / 2;
+    let (mut nll, mut count) = (0f64, 0usize);
+    for ci in 0..n_chunks {
+        let (nll0, count0) = (nll, count);
+        let mut piece = ids[ci * n_ctx..(ci + 1) * n_ctx].to_vec();
+        piece[0] = bos;
+        let mut sess = m.new_session();
+        let mut hs = Vec::with_capacity(n_ctx * h);
+        // (The kernels of a prompt's prefill, as the engine runs it.)
+        oxinfer::kernels::lm_prefill(|| {
+            for c in piece.chunks(chunk.unwrap_or(n_ctx).max(1)) {
+                hs.extend(TextLm::forward_hidden_mm(&m, &mut sess, c, &[]));
+            }
+        });
+        let logits = TextLm::logits(&m, &hs[first * h..], n_ctx - first);
+        for j in first..n_ctx - 1 {
+            let row = &logits[(j - first) * vocab..(j - first + 1) * vocab];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = mx + row.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
+            nll += lse - row[piece[j + 1] as usize] as f64;
+            count += 1;
+        }
+        println!(
+            "[{}] {:.4}  chunk {:.4}  ({:.1}s)",
+            ci + 1,
+            (nll / count as f64).exp(),
+            ((nll - nll0) / (count - count0) as f64).exp(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    println!(
+        "perplexity over {n_chunks} chunks of {n_ctx} ({} of {} tokens): {:.4} (mean NLL {:.4})",
+        n_chunks * n_ctx,
+        ids.len(),
+        (nll / count as f64).exp(),
+        nll / count as f64
+    );
+    Ok(())
 }
 
 fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -250,6 +408,18 @@ fn main() -> Result<()> {
     }
     if model == "--chat" {
         return chat(args);
+    }
+    if model == "--kl" {
+        let a = f32s_file(&args.next().context("--kl A.bin B.bin")?)?;
+        let b = f32s_file(&args.next().context("--kl A.bin B.bin")?)?;
+        anyhow::ensure!(a.len() == b.len(), "{} and {} values", a.len(), b.len());
+        let vocab = 202_048;
+        anyhow::ensure!(a.len().is_multiple_of(vocab), "not rows of {vocab}");
+        report("logits", &b, &a, vocab);
+        return Ok(());
+    }
+    if model == "--logits" || model == "--ppl" {
+        return run_text(&model, args);
     }
     if model == "--tokenize" {
         let dir = oxinfer::engine::resolve_model(&args.next().context("--tokenize MODEL FILE")?, None)?;
