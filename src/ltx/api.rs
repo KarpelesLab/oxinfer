@@ -206,7 +206,8 @@ pub fn guidance_from_base(mut g: Guidance, mode: Option<&str>, opts: &[(&str, St
 /// soundtrack), `eta`, `sigmas` / `stage2_sigmas` (arrays or comma lists), `noise`
 /// (`oxinfer` / `torch`), `strength` (of the first frame), `guidance` (`auto`, `on`, `off`) and
 /// the guidance settings of [`guidance_option`] (`cfg`, `stg`, `steps`, `negative_prompt`, ...;
-/// any of them but `steps` and `negative_prompt` turns guidance on), `refine_audio`,
+/// any of them but `steps` and `negative_prompt` turns guidance on), `refine_audio` (IC-LoRA:
+/// false keeps the first stage's audio), `stage2_ic_lora`, `conditioning_attention_strength`,
 /// `enhance_prompt` (true: the reference's enhancer, LTX-2.5's Gemma 4 E2B-it or LTX-2.3's text
 /// encoder; or an instruct model), `image_crf`
 /// (the H.264 CRF conditioning images are re-compressed at; 0: as they are). Images are the
@@ -299,6 +300,17 @@ pub fn params_from_json(o: &serde_json::Value) -> Result<Params> {
     }
     if let Some(x) = b("refine_audio") {
         p.refine_audio = x;
+        // (IC-LoRA refines by default: false keeps the first stage's audio.)
+        p.ic_keep_audio = !x;
+    }
+    if let Some(x) = b("stage2_ic_lora") {
+        p.stage2_ic_lora = x;
+    }
+    if let Some(s) = num("conditioning_attention_strength") {
+        if !(0.0..=1.0).contains(&s) {
+            bail!("conditioning_attention_strength: in [0, 1]");
+        }
+        p.ic_attention_strength = s as f32;
     }
     p.enhance_prompt = match &o["enhance_prompt"] {
         // (Empty: the release's own enhancer, [`Pipeline::enhancer`].)
@@ -327,10 +339,42 @@ pub fn params_from_json(o: &serde_json::Value) -> Result<Params> {
     Ok(p)
 }
 
+/// IC-LoRA's reference videos of a JSON object (`video_conditioning`): one or an array of
+/// `FILE[:STRENGTH]` strings or `{"path", "strength"}` objects (strength 1 when not given).
+pub fn references_from_json(o: &serde_json::Value) -> Result<Vec<(PathBuf, f32)>> {
+    let one = |v: &serde_json::Value| -> Result<(PathBuf, f32)> {
+        let (f, s) = match v {
+            serde_json::Value::String(s) => match s.rsplit_once(':') {
+                Some((f, st)) if st.parse::<f32>().is_ok() => (f.to_string(), st.parse::<f32>()?),
+                _ => (s.clone(), 1.0),
+            },
+            x => (
+                x["path"]
+                    .as_str()
+                    .context("video_conditioning: each a FILE[:STRENGTH] string or a {\"path\", \"strength\"} object")?
+                    .to_string(),
+                x["strength"].as_f64().unwrap_or(1.0) as f32,
+            ),
+        };
+        if !(0.0..=1.0).contains(&s) {
+            bail!("video_conditioning {f:?}: the strength must be in [0, 1]");
+        }
+        Ok((PathBuf::from(f), s))
+    };
+    match &o["video_conditioning"] {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(a) => a.iter().map(one).collect(),
+        v => Ok(vec![one(v)?]),
+    }
+}
+
 /// The media of a JSON object, loaded into `p`: `audio_input` (a file: audio to video, with
-/// `audio_start` and `audio_max_duration` in seconds), `video_input` (a file: the source of a
-/// retake over `retake_start` to `retake_end` seconds, both streams regenerated unless
-/// `regenerate_video` / `regenerate_audio` is false).
+/// `audio_start` and `audio_max_duration` in seconds; with references, IC-LoRA's source audio),
+/// `video_input` (a file: the source of a retake over `retake_start` to `retake_end` seconds,
+/// both streams regenerated unless `regenerate_video` / `regenerate_audio` is false),
+/// `video_conditioning` (IC-LoRA's reference videos, [`references_from_json`]: the IC-LoRA is
+/// among the pipeline's LoRAs) and `conditioning_attention_mask` (a file: their attention per
+/// region, times `conditioning_attention_strength`).
 pub fn add_media(p: &mut Params, o: &serde_json::Value) -> Result<()> {
     let num = |k: &str| o[k].as_f64().or_else(|| o[k].as_str().and_then(|s| s.trim().parse().ok()));
     let b = |k: &str| o[k].as_bool().or_else(|| o[k].as_str().map(|s| matches!(s, "1" | "true" | "yes")));
@@ -348,6 +392,13 @@ pub fn add_media(p: &mut Params, o: &serde_json::Value) -> Result<()> {
             video: b("regenerate_video").unwrap_or(true),
             audio: b("regenerate_audio").unwrap_or(true),
         });
+    }
+    for (f, strength) in references_from_json(o)? {
+        p.references
+            .push(super::ic_lora::Reference::new(super::VideoInput::load(&f)?, strength));
+    }
+    if let Some(f) = o["conditioning_attention_mask"].as_str() {
+        p.ic_attention_mask = Some(super::VideoInput::load(Path::new(f))?);
     }
     Ok(())
 }
@@ -416,4 +467,87 @@ pub fn add_images(p: &mut Params, imgs: Vec<(PathBuf, Option<usize>, f32)>, load
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// IC-LoRA's request fields: the references (strings or objects), their strengths, the
+    /// stage-2 switch, the attention strength and `refine_audio`.
+    #[test]
+    fn ic_lora_fields() {
+        let o = json!({"prompt": "x", "video_conditioning": ["a.mp4", "b.mp4:0.5", {"path": "c:d.mp4", "strength": 0.25}],
+                       "stage2_ic_lora": true, "conditioning_attention_strength": 0.75, "refine_audio": false});
+        assert_eq!(
+            references_from_json(&o).unwrap(),
+            vec![("a.mp4".into(), 1.0), ("b.mp4".into(), 0.5), ("c:d.mp4".into(), 0.25)]
+        );
+        let p = params_from_json(&o).unwrap();
+        assert!(p.stage2_ic_lora && p.ic_keep_audio);
+        assert_eq!(p.ic_attention_strength, 0.75);
+        assert_eq!(
+            references_from_json(&json!({"video_conditioning": "e.mp4"})).unwrap(),
+            vec![("e.mp4".into(), 1.0)]
+        );
+        assert!(references_from_json(&json!({"video_conditioning": ["e.mp4:2"]})).is_err());
+        assert!(references_from_json(&json!({"video_conditioning": [{"strength": 1}]})).is_err());
+        assert!(params_from_json(&json!({"prompt": "x", "conditioning_attention_strength": 1.5})).is_err());
+    }
+
+    /// The C API end to end on the tiny LTX-2.3 release with an in-context LoRA: a reference
+    /// video file (`video_conditioning`), a mask video, the attention strength, the second stage
+    /// with the LoRA; a strength out of range fails.
+    #[cfg(all(feature = "media", feature = "capi", not(target_arch = "wasm32")))]
+    #[test]
+    fn c_api_ic_lora() {
+        use crate::capi::{oxi_video_free, oxi_video_generate, oxi_video_load};
+        use std::ffi::CString;
+        let err = || {
+            unsafe { std::ffi::CStr::from_ptr(crate::capi::oxi_last_error()) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let dir = crate::testdir::path("ltx-capi-ic");
+        let _ = std::fs::remove_dir_all(&dir);
+        super::super::tiny::write_tiny_release_23(&dir).unwrap();
+        let lora = dir.join("ic.safetensors");
+        super::super::tiny::write_lora_sized(&lora, 16, 16).unwrap();
+        let clip = |v: u8| crate::minimax_h3::video::Video {
+            width: 48,
+            height: 40,
+            frames: (0..9)
+                .map(|f| (0..48 * 40 * 3).map(|i| ((i * 5 + f * 11) % 256) as u8 | v).collect())
+                .collect(),
+            fps: 24,
+            rate: None,
+            audio: None,
+        };
+        let refv = dir.join("ref.avi");
+        let mask = dir.join("mask.avi");
+        let avi = crate::minimax_h3::encode::VideoFormat::Avi;
+        std::fs::write(&refv, crate::minimax_h3::encode::encode_video(&clip(0), avi).unwrap()).unwrap();
+        std::fs::write(&mask, crate::minimax_h3::encode::encode_video(&clip(128), avi).unwrap()).unwrap();
+        let model = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let opts = CString::new(format!("lora={};device=cpu", lora.display())).unwrap();
+        let v = unsafe { oxi_video_load(model.as_ptr(), opts.as_ptr(), None, std::ptr::null_mut()) };
+        assert!(!v.is_null(), "{}", err());
+        let out = dir.join("out.avi");
+        let out_c = CString::new(out.to_string_lossy().as_bytes()).unwrap();
+        let params = json!({"prompt": "edges", "size": "64x64", "frames": 9, "seed": 3,
+                            "video_conditioning": [{"path": refv.to_string_lossy(), "strength": 1.0}],
+                            "conditioning_attention_mask": mask.to_string_lossy(), "conditioning_attention_strength": 0.5,
+                            "stage2_ic_lora": true});
+        let pj = CString::new(params.to_string()).unwrap();
+        let r = unsafe { oxi_video_generate(v, pj.as_ptr(), None, std::ptr::null_mut(), out_c.as_ptr(), std::ptr::null()) };
+        assert_eq!(r, 0, "{}", err());
+        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        let bad = json!({"prompt": "edges", "size": "64x64", "frames": 9, "video_conditioning": [format!("{}:2", refv.display())]});
+        let pj = CString::new(bad.to_string()).unwrap();
+        let r = unsafe { oxi_video_generate(v, pj.as_ptr(), None, std::ptr::null_mut(), out_c.as_ptr(), std::ptr::null()) };
+        assert_eq!(r, -1);
+        unsafe { oxi_video_free(v) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

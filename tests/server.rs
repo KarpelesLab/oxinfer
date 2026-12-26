@@ -131,6 +131,23 @@ fn request_with(addr: SocketAddr, method: &str, path: &str, headers: &[&str], bo
     (head.split(' ').nth(1).unwrap().parse().unwrap(), rest.to_string())
 }
 
+/// A POST of a binary body (`content_type`).
+fn request_bytes(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    s.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), rest.to_string())
+}
+
 /// A temporary model cache: `org--model` (a configuration and a weight file), `org--gguf` (a
 /// GGUF file), and a folder beside the cache that must never be touched.
 fn temp_cache(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -2744,6 +2761,71 @@ fn wait_video(addr: SocketAddr, id: &str, until: &[&str]) -> Value {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("video {id} did not reach {until:?}");
+}
+
+/// LTX-2.3's IC-LoRA through `/v1/videos` on the tiny release: the reference videos and the
+/// attention mask are media of the request (`data:` URLs in JSON, file parts in a form, with
+/// `video_conditioning_strength`), never server paths; a strength out of range is refused.
+#[cfg(feature = "media")]
+#[test]
+fn videos_ltx_ic_lora() {
+    let dir = oxinfer::testdir::path("server-ltx-ic");
+    let _ = std::fs::remove_dir_all(&dir);
+    oxinfer::ltx::tiny::write_tiny_release_23(&dir).unwrap();
+    let lora = dir.join("ic.safetensors");
+    oxinfer::ltx::tiny::write_lora_sized(&lora, 16, 16).unwrap();
+    let clip = |v: u8| {
+        let mut c = oxinfer::minimax_h3::video::Video::default();
+        (c.width, c.height, c.fps) = (48, 40, 24);
+        c.frames = (0..9)
+            .map(|f| (0..48 * 40 * 3).map(|i| ((i * 5 + f * 11) % 256) as u8 | v).collect())
+            .collect();
+        c
+    };
+    let avi = |v: u8| oxinfer::minimax_h3::encode::encode_video(&clip(v), oxinfer::minimax_h3::encode::VideoFormat::Avi).unwrap();
+    let url = |b: &[u8]| format!("data:video/x-msvideo;base64,{}", b64_encode(b));
+    let s = serve(&format!("model=ic={},lora={},device=cpu", dir.display(), lora.display()));
+    let a = s.addr();
+    let req = json!({"model": "ic", "prompt": "edges", "size": "64x64", "frames": 9, "seed": 1, "response_format": "avi",
+                     "video_conditioning": [{"url": url(&avi(0)), "strength": 1.0}],
+                     "conditioning_attention_mask": url(&avi(128)), "conditioning_attention_strength": 0.5});
+    let (st, body) = request(a, "POST", "/v1/videos", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let done = wait_video(a, &id, &["failed", "completed"]);
+    assert_eq!(done["status"], "completed", "{done}");
+    let (st, _) = request(a, "GET", &format!("/v1/videos/{id}/content?variant=video"), "");
+    assert_eq!(st, 200);
+    // A server path is not media of the request; a strength out of range is refused.
+    for bad in [
+        json!({"model": "ic", "prompt": "x", "video_conditioning": ["/etc/passwd"]}),
+        json!({"model": "ic", "prompt": "x", "video_conditioning": [{"url": url(&avi(0)), "strength": 2}]}),
+    ] {
+        let (st, body) = request(a, "POST", "/v1/videos", &bad.to_string());
+        assert_eq!(st, 400, "{bad}: {body}");
+    }
+    // The form: a file part and its strength.
+    let file = avi(0);
+    let mut form = Vec::new();
+    for (k, v) in [
+        ("model", "ic"),
+        ("prompt", "edges"),
+        ("size", "64x64"),
+        ("frames", "9"),
+        ("video_conditioning_strength", "0.8"),
+    ] {
+        form.extend_from_slice(format!("--B\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    form.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"video_conditioning\"; filename=\"ref.avi\"\r\nContent-Type: video/x-msvideo\r\n\r\n");
+    form.extend_from_slice(&file);
+    form.extend_from_slice(b"\r\n--B--\r\n");
+    let (st, body) = request_bytes(a, "/v1/videos", "multipart/form-data; boundary=B", &form);
+    assert_eq!(st, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let done = wait_video(a, &id, &["failed", "completed"]);
+    assert_eq!(done["status"], "completed", "{done}");
+    s.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

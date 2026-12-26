@@ -613,9 +613,17 @@ takes a repository id, folder or file with the server's options. The C API's `ox
 LTX-2.3 loads the same way (`Lightricks/LTX-2.3`, `-fp8`, `-nvfp4`, a folder or a checkpoint;
 `transformer` as [below](#ltx-23), `upsampler` also `x2` / `x1.5`, `distilled_lora` also `1.0` /
 `1.1`, `text_encoder` a Gemma 3 folder; `ltx::locate` finds the parts of any of them).
+LTX-2.3's IC-LoRA ([below](#ic-lora)) takes `video_conditioning` (reference videos:
+`FILE[:STRENGTH]` strings or `{"path", "strength"}` objects; `Params::references`),
+`stage2_ic_lora`, `conditioning_attention_strength`, `conditioning_attention_mask` (a video),
+`audio_input` (the first stage's frozen audio) and `refine_audio` (false: kept in the second
+stage; `Params::ic_keep_audio`), the IC-LoRA itself a `lora` option of the load.
 The server's `/v1/videos` takes the same request fields for an LTX model (`oxinfer serve
---model Lightricks/LTX-2.5`, `--model Lightricks/LTX-2.3`); its `audio_input` and `video_input` are media of the request (a
-`data:` or `http(s)://` URL in JSON, a file part in a multipart body), never server paths; an
+--model Lightricks/LTX-2.5`, `--model Lightricks/LTX-2.3`); its `audio_input`, `video_input`,
+`video_conditioning` and `conditioning_attention_mask` are media of the request (a `data:` or
+`http(s)://` URL in JSON, `video_conditioning` an array of them or of `{"url", "strength"}`
+objects; file parts in a multipart body, repeatable `video_conditioning` parts with a
+`video_conditioning_strength` field of one value or one per part), never server paths; an
 `audio_only` job has the WAV alone.
 
 ## Verification

@@ -2933,7 +2933,11 @@ pub unsafe extern "C" fn oxi_video_load(
 /// `audio_max_duration`), `video_input` with `retake_start` / `retake_end` (a retake;
 /// `regenerate_video`, `regenerate_audio`), `audio_only` (text to audio: only `out_wav` is
 /// written), `hq` (the res2s HQ pipeline), `sampler` (`euler`, `res2s`),
-/// `distilled_lora_strengths` (`[A, B]`). `progress` gets each denoising step
+/// `distilled_lora_strengths` (`[A, B]`); LTX-2.3's IC-LoRA (the in-context LoRA among the
+/// `lora` options) `video_conditioning` (reference video files: `FILE[:STRENGTH]` strings or
+/// `{"path", "strength"}` objects), `stage2_ic_lora`, `conditioning_attention_strength`,
+/// `conditioning_attention_mask` (a mask video file), `audio_input` (the first stage's frozen
+/// audio) and `refine_audio` (false: kept in the second stage). `progress` gets each denoising step
 /// (non-zero cancels). Writes the
 /// video (the `media` feature) to `out_video` in the format of its extension (`.mp4`: H.264 and
 /// AAC, also for other names; `.webm`: VP9 and Opus; `.avi`: Motion JPEG and PCM) and the

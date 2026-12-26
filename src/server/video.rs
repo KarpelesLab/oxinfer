@@ -215,6 +215,10 @@ struct Request {
     /// (`video_input`).
     audio_input: Option<std::path::PathBuf>,
     video_input: Option<std::path::PathBuf>,
+    /// LTX-2.3's IC-LoRA: the reference videos (`video_conditioning`, with their strengths) and
+    /// the attention mask video (`conditioning_attention_mask`).
+    video_conditioning: Vec<(std::path::PathBuf, f32)>,
+    attention_mask: Option<std::path::PathBuf>,
     /// Every field of the request (LTX reads its own: `fps`, `one_stage`,
     /// `temporal_upscale`, `audio`, `eta`, `sigmas`, `stage2_sigmas`, `noise`, `strength`).
     fields: Value,
@@ -238,6 +242,9 @@ impl Request {
         let multipart_body = req.content_type.as_deref().is_some_and(|c| c.starts_with("multipart/"));
         // Fields as JSON values, media as local files.
         let (mut audio_input, mut video_input) = (None, None);
+        let (mut conditioning, mut attention_mask) = (Vec::new(), None);
+        // (Multipart: the `video_conditioning_strength` field, one value or a comma list.)
+        let mut conditioning_strengths: Vec<f32> = Vec::new();
         let (fields, first, last, refs) = if multipart_body {
             let parts = multipart(req.content_type.as_deref(), &req.body)?;
             let mut fields = serde_json::Map::new();
@@ -250,6 +257,8 @@ impl Request {
                     "references" | "references[]" | "reference" | "reference[]" => refs.push(media_part(api, p, &ext(), &mut temp)?),
                     "audio_input" => audio_input = Some(media_part(api, p, &ext(), &mut temp)?),
                     "video_input" => video_input = Some(media_part(api, p, &ext(), &mut temp)?),
+                    "video_conditioning" | "video_conditioning[]" => conditioning.push(media_part(api, p, &ext(), &mut temp)?),
+                    "conditioning_attention_mask" => attention_mask = Some(media_part(api, p, &ext(), &mut temp)?),
                     name => {
                         fields.insert(name.to_string(), Value::String(p.text()));
                     }
@@ -284,6 +293,28 @@ impl Request {
             }
             if let Some(u) = url("video_input")? {
                 video_input = Some(to_file(api, &u, &mut temp)?);
+            }
+            if let Some(u) = url("conditioning_attention_mask")? {
+                attention_mask = Some(to_file(api, &u, &mut temp)?);
+            }
+            // IC-LoRA's references: a URL, or an array of URLs or `{"url", "strength"}` objects.
+            let entries = match v.get("video_conditioning") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => a.clone(),
+                Some(x) => vec![x.clone()],
+            };
+            for e in &entries {
+                let bad = || {
+                    ApiError::bad("video_conditioning: data: or http(s):// URLs, or {\"url\", \"strength\"} objects")
+                        .param("video_conditioning")
+                };
+                let u = e.as_str().or_else(|| e.get("url").and_then(Value::as_str)).ok_or_else(bad)?;
+                let st = match e.get("strength") {
+                    None | Some(Value::Null) => 1.0,
+                    Some(x) => x.as_f64().ok_or_else(bad)? as f32,
+                };
+                conditioning_strengths.push(st);
+                conditioning.push(to_file(api, u, &mut temp)?);
             }
             let mut refs = Vec::new();
             match v.get("references") {
@@ -350,6 +381,26 @@ impl Request {
         if refs.len() > crate::minimax_h3::ref2va::MAX_REFERENCES {
             return Err(ApiError::bad(format!("at most {} references", crate::minimax_h3::ref2va::MAX_REFERENCES)).param("references"));
         }
+        if multipart_body && let Some(v) = s("video_conditioning_strength") {
+            conditioning_strengths = v
+                .split(',')
+                .map(|x| x.trim().parse::<f32>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| ApiError::bad("video_conditioning_strength: numbers").param("video_conditioning_strength"))?;
+        }
+        let strength_of = |i: usize| match conditioning_strengths.len() {
+            0 => 1.0,
+            1 => conditioning_strengths[0],
+            _ => conditioning_strengths.get(i).copied().unwrap_or(1.0),
+        };
+        if conditioning_strengths.len() > 1 && conditioning_strengths.len() != conditioning.len() {
+            return Err(ApiError::bad("video_conditioning_strength: one value, or one per reference").param("video_conditioning_strength"));
+        }
+        if (0..conditioning.len()).any(|i| !(0.0..=1.0).contains(&strength_of(i))) {
+            return Err(ApiError::bad("video_conditioning: each strength in [0, 1]").param("video_conditioning"));
+        }
+        let video_conditioning: Vec<(std::path::PathBuf, f32)> =
+            conditioning.into_iter().enumerate().map(|(i, f)| (f, strength_of(i))).collect();
         let (guidance, still_prompt) = crate::minimax_h3::video::guidance_fields(&|k| crate::minimax_h3::video::json_field(fields.get(k)))
             .map_err(|e| ApiError::bad(format!("{e:#}")))?;
         Ok(Self {
@@ -369,6 +420,8 @@ impl Request {
             refs,
             audio_input,
             video_input,
+            video_conditioning,
+            attention_mask,
             fields,
             temp,
         })
@@ -639,6 +692,13 @@ fn run_ltx(j: &Job, r: &Request, pipe: &crate::ltx::Pipeline) -> ApiResult<crate
     let path = |f: &Option<std::path::PathBuf>| f.as_ref().map_or(Value::Null, |f| Value::String(f.to_string_lossy().into_owned()));
     o["audio_input"] = path(&r.audio_input);
     o["video_input"] = path(&r.video_input);
+    o["conditioning_attention_mask"] = path(&r.attention_mask);
+    o["video_conditioning"] = Value::Array(
+        r.video_conditioning
+            .iter()
+            .map(|(f, st)| serde_json::json!({"path": f.to_string_lossy(), "strength": st}))
+            .collect(),
+    );
     crate::ltx::api::add_media(&mut p, &o).map_err(bad)?;
     j.set(|s| {
         s.status = "in_progress";
