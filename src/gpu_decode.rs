@@ -1204,6 +1204,75 @@ fn card_keep() -> bool {
     }
 }
 
+/// [`card_count_kv`]'s choice set by a test: 0 the default (`OXINFER_GPU_CARD_KV`), 1 on, 2 off.
+static CARD_COUNT_KV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a split counts its host layers' KV copies in its room (`card_count_kv`; tests,
+/// None: the default or `OXINFER_GPU_CARD_KV`). For splits decided after the call.
+pub fn set_card_count_kv(on: Option<bool>) {
+    CARD_COUNT_KV.store(on.map_or(0, |o| if o { 1 } else { 2 }), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a split with a card plan counts its host layers' device copies of their keys and
+/// values in its room ([`HybridRoom::card_extra`], [`HYBRID_KV_TOKENS`] positions each or a
+/// ring's rows), and its card plan makes them for that many positions at once
+/// ([`split_kv_least`]): by default. `OXINFER_GPU_CARD_KV=0`: not counted, a pass that finds no
+/// room for them frees the device layers' copies, which go up again after it.
+pub(crate) fn card_count_kv() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match CARD_COUNT_KV.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ENV.get_or_init(|| std::env::var("OXINFER_GPU_CARD_KV").is_ok_and(|v| v == "1")),
+    }
+}
+
+/// Whether a split's device layers' plans make their KV copies for the positions the split
+/// counted at once ([`split_kv_least`]): by default (`OXINFER_GPU_SPLIT_KV_FULL=0`: as long as
+/// the host caches have room for, growing past it).
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+fn split_kv_full() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("OXINFER_GPU_SPLIT_KV_FULL").map_or(true, |v| v != "0"))
+}
+
+thread_local! {
+    /// Set while [`hybrid_build`] builds a split's plans on this thread.
+    static SPLIT_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The fewest positions a plan built now makes its session's KV copies for
+/// ([`HYBRID_KV_TOKENS`], the host caches' limit at most; 0: as many as the host caches have
+/// room for): a split's plans ([`hybrid_build`]), whose room counted that many positions per
+/// layer, the device layers' copies ([`split_kv_full`]) and, `card`, the host layers' of its
+/// card plan ([`card_count_kv`]). A copy made for fewer was made again for more as a
+/// conversation grew past it, the old one beside: near the room's end no memory for both, the
+/// old one freed and the host's rows sent up again (Qwen3-30B-A3B: 466 MB, 7% of a 2048-token
+/// prompt after 6144 positions).
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn split_kv_least(card: bool) -> usize {
+    let on = if card { card_count_kv() } else { split_kv_full() };
+    if SPLIT_BUILD.with(|b| b.get()) && on { HYBRID_KV_TOKENS } else { 0 }
+}
+
+/// Runs `f` with plans built in it a split's ([`split_kv_least`]).
+fn split_building<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SPLIT_BUILD.with(|b| b.set(self.0));
+        }
+    }
+    let _back = Back(SPLIT_BUILD.with(|b| b.replace(true)));
+    f()
+}
+
 /// Prompts whose card plan's pass found the session's KV copies of its host layers on the
 /// device, kept from the session's last ([`card_front`]).
 static CARD_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1219,16 +1288,17 @@ pub fn card_reused() -> u64 {
 /// device layers' copies (`planned`: per device layer, its bytes and the positions counted,
 /// [`HYBRID_KV_TOKENS`] or a ring's rows) leaves past what the session's copies take at
 /// `end`, and the card has the reserve free ([`HYBRID_RESERVE`], `free` its free bytes now)
-/// beside what the session's copies grow by to `end` from `held`, their bytes now. A
-/// device-layer step whose copies then find no room frees the kept ones first (the next
-/// prompt sends them up again).
-pub(crate) fn card_keeps(planned: &[(u64, usize)], end: usize, card: u64, held: u64, free: Option<u64>) -> bool {
+/// beside what the session's copies grow by to `end` from `held`, their bytes now; `host` the
+/// room the split counted for the card plan's copies themselves ([`DecodePlan::kv_counted`],
+/// 0 if none). A device-layer step whose copies then find no room frees the kept ones first
+/// (the next prompt sends them up again).
+pub(crate) fn card_keeps(planned: &[(u64, usize)], end: usize, card: u64, host: u64, held: u64, free: Option<u64>) -> bool {
     let room: u64 = planned.iter().map(|p| p.0).sum();
     let need: u64 = planned
         .iter()
         .map(|&(b, n)| (b as u128 * end.min(n) as u128 / n.max(1) as u128) as u64)
         .sum();
-    card + need <= room && free.is_some_and(|f| f >= HYBRID_RESERVE + need.saturating_sub(held))
+    card + need <= room + host && free.is_some_and(|f| f >= HYBRID_RESERVE + need.saturating_sub(held))
 }
 
 /// The card plan's slot session slot `others` keeps ([`card_front`]; empty if none).
@@ -1334,6 +1404,7 @@ pub(crate) fn card_front<'c>(
             planned,
             pos + t,
             card,
+            plan.kv_counted(),
             slot_kv(others),
             crate::gpu::active().and_then(|be| be.device_memory()).map(|(f, _)| f),
         );
@@ -1703,6 +1774,12 @@ pub trait DecodePlan: Send + Sync {
     /// backend's handle; None for a plan that lends none.
     fn arena_share(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
         None
+    }
+    /// The bytes of a session's device copies of the KV caches that this plan makes for the
+    /// positions a split counted for them at once (`split_kv_least`); 0 for a plan that makes
+    /// them as the host caches grow.
+    fn kv_counted(&self) -> u64 {
+        0
     }
     /// The bytes of the device copies of the KV caches that the sessions of this plan's model
     /// hold now (all of that model's plans' sessions, not another model's); None where the
@@ -2772,6 +2849,10 @@ pub(crate) struct HybridRoom {
     /// The prompt plan's buffers but its keys and values (what a prompt plan of other layers
     /// of the model takes again: the same activations).
     pub prompt_own: u64,
+    /// Per layer, the bytes of its device copy of its keys and values that the split counts
+    /// ([`HYBRID_KV_TOKENS`] positions or a ring's rows; empty: not known), for the host
+    /// layers' copies a card plan's pass makes ([`Self::card_extra`]).
+    pub kv_copy: Vec<u64>,
 }
 
 impl HybridRoom {
@@ -2785,6 +2866,7 @@ impl HybridRoom {
             kv_out: vec![0; rows.len()],
             card: false,
             prompt_own: 0,
+            kv_copy: Vec::new(),
         };
         let Some((sa, sk)) = step.and_then(|p| p.device_bytes()) else {
             return fixed;
@@ -2804,14 +2886,33 @@ impl HybridRoom {
             kv_out: rows.iter().map(|&r| (8 * r * tokens) as u64).collect(),
             card: false,
             prompt_own: own(pa, pk),
+            kv_copy: Vec::new(),
         }
+    }
+
+    /// The room with `kv_copy[l]`, the bytes of layer `l`'s device copy of its keys and values
+    /// the split counts ([`Self::kv_copy`]).
+    pub fn with_copies(self, kv_copy: Vec<u64>) -> Self {
+        Self { kv_copy, ..self }
+    }
+
+    /// The host layers `..from`'s device copies of their keys and values that a card plan's
+    /// pass makes, as the split counts them ([`card_count_kv`]; 0 when off or not known).
+    pub fn host_copies(&self, from: usize) -> u64 {
+        if !card_count_kv() {
+            return 0;
+        }
+        self.kv_copy[..from.min(self.kv_copy.len())].iter().sum()
     }
 
     /// What a prompt plan of the host layers `..from` whose weights go to the card at each step
     /// ([`Graph::card`], its two slots `slots` bytes, [`card_slot_bytes`]) takes beside the
     /// split's plans: it shares the arena of the device layers' prompt plan ([`card_pair`]), its
     /// activations being that plan's again, so only what its host layers' keys and values of a
-    /// step and its slots take past the device layers' keys and values there.
+    /// step and its slots take past the device layers' keys and values there; and the host
+    /// layers' device copies of their keys and values its pass makes ([`Self::host_copies`]),
+    /// beside the device layers' (uncounted, a pass that found no room for them freed the
+    /// device layers' copies, which went up again from the host after it).
     pub fn card_extra(&self, from: usize, slots: CardSlots) -> u64 {
         let from = from.min(self.kv_out.len());
         let host: u64 = self.kv_out[..from].iter().sum();
@@ -2820,6 +2921,7 @@ impl HybridRoom {
         (host + slots.pieces)
             .max(slots.whole.saturating_sub(self.prompt_own))
             .saturating_sub(dev)
+            + self.host_copies(from)
     }
 
     /// The room with a prompt plan of the host layers `..from` whose weights go to the card
@@ -3032,13 +3134,16 @@ pub(crate) fn hybrid_with_card(
     let keep = hybrid_last(n, None).is_some_and(|last| at <= last);
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
-            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB, {} with its experts whole): layers {at}.. on the device, {} MB to spare; the device layers' prompt plan's buffers counted {} MB, {} of them its keys and values{}]",
+            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB, {} with its experts whole; the host layers' KV copies {} MB): layers {at}.. on the device, {} MB to spare; the device layers' prompt plan's buffers counted {} MB, {} of them its keys and values{}]",
             with.margin >> 20,
             (with.margin - room.margin) >> 20,
             slots.pieces >> 20,
             slots.whole >> 20,
+            room.host_copies(at) >> 20,
             spare >> 20,
-            (room.prompt_own + with.card_extra(at, slots) + room.kv_out.get(at..).map_or(0, |k| k.iter().sum::<u64>())) >> 20,
+            (room.prompt_own + with.card_extra(at, slots) - room.host_copies(at)
+                + room.kv_out.get(at..).map_or(0, |k| k.iter().sum::<u64>()))
+                >> 20,
             room.kv_out.get(at..).map_or(0, |k| k.iter().sum::<u64>()) >> 20,
             if keep { "" } else { ", too few: no card plan" }
         );
@@ -3256,7 +3361,7 @@ pub(crate) fn hybrid_build<P>(
     while last.is_some_and(|l| from <= l) {
         // (Weights held back after an earlier failure would fail this build at once.)
         release_uploads();
-        match build(from) {
+        match split_building(|| build(from)) {
             Build::Plans(p) => return Split::Built((from, p)),
             Build::Never => return Split::Whole,
             Build::Short(short) => {
@@ -3558,6 +3663,25 @@ pub fn report(pos: usize, cpu: &[f32], gpu: &[f32]) {
 mod hybrid_tests {
     use super::*;
 
+    /// Plans built for a split ([`hybrid_build`]) make their KV copies for the positions its
+    /// room counted; others as the host caches grow.
+    #[test]
+    fn a_splits_plans_make_their_copies_for_the_counted_positions() {
+        assert_eq!(split_kv_least(false), 0);
+        let mut seen = Vec::new();
+        let built = hybrid_build(&[1u64; 16], 4, hybrid_last(16, None), None, |_| {
+            seen.push((split_kv_least(false), split_kv_least(true)));
+            Build::Plans(())
+        });
+        assert!(matches!(built, Split::Built((4, ()))));
+        // (The card plan's own only where its room was counted, `OXINFER_GPU_CARD_KV=1`; another
+        // test sets that meanwhile.)
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, HYBRID_KV_TOKENS);
+        assert!([0, HYBRID_KV_TOKENS].contains(&seen[0].1));
+        assert_eq!(split_kv_least(false), 0);
+    }
+
     /// The room's probe: from the last layer of each kind on, a few layers at most.
     #[test]
     fn the_room_probe_takes_the_last_layer_of_each_kind() {
@@ -3792,14 +3916,26 @@ mod hybrid_tests {
         let free = Some(HYBRID_RESERVE + 200 * MB);
         // At 4096 positions the session's copies take 32 + 32 + 16 MB of the 144 counted: 64
         // MB left for the card plan's.
-        assert!(card_keeps(&planned, 4096, 64 * MB, 80 * MB, free));
-        assert!(!card_keeps(&planned, 4096, 64 * MB + 1, 80 * MB, free));
+        assert!(card_keeps(&planned, 4096, 64 * MB, 0, 80 * MB, free));
+        assert!(!card_keeps(&planned, 4096, 64 * MB + 1, 0, 80 * MB, free));
         // Past the positions counted, none.
-        assert!(!card_keeps(&planned, HYBRID_KV_TOKENS, 1, 144 * MB, free));
+        assert!(!card_keeps(&planned, HYBRID_KV_TOKENS, 1, 0, 144 * MB, free));
         // Not without the reserve free beside what the session's copies grow by to there.
-        assert!(card_keeps(&planned, 4096, MB, 0, Some(HYBRID_RESERVE + 80 * MB)));
-        assert!(!card_keeps(&planned, 4096, MB, 0, Some(HYBRID_RESERVE + 80 * MB - 1)));
-        assert!(!card_keeps(&planned, 4096, MB, 80 * MB, None));
+        assert!(card_keeps(&planned, 4096, MB, 0, 0, Some(HYBRID_RESERVE + 80 * MB)));
+        assert!(!card_keeps(&planned, 4096, MB, 0, 0, Some(HYBRID_RESERVE + 80 * MB - 1)));
+        assert!(!card_keeps(&planned, 4096, MB, 0, 80 * MB, None));
+        // Copies the split counted room for themselves (`OXINFER_GPU_CARD_KV=1`): kept up to
+        // the positions counted, the reserve free.
+        assert!(card_keeps(&planned, HYBRID_KV_TOKENS, 96 * MB, 96 * MB, 144 * MB, free));
+        assert!(!card_keeps(&planned, HYBRID_KV_TOKENS, 96 * MB + 1, 96 * MB, 144 * MB, free));
+        assert!(!card_keeps(
+            &planned,
+            HYBRID_KV_TOKENS,
+            96 * MB,
+            96 * MB,
+            144 * MB,
+            Some(HYBRID_RESERVE - 1)
+        ));
     }
 
     #[test]
@@ -3836,6 +3972,16 @@ mod hybrid_tests {
         assert!(c.card && !room.card);
         assert_eq!(c.margin, room.margin + slot + k1 - k3);
         assert_eq!(c.kv_out, room.kv_out);
+        // The host layers' KV copies a card plan's pass makes, counted where asked
+        // (`OXINFER_GPU_CARD_KV=1`): theirs, the layers before `from`.
+        let copies = room.clone().with_copies(vec![0, 64 * MB as u64, 0, 32 * MB as u64]);
+        assert_eq!(copies.card_extra(2, both), slot + k1 - k3);
+        set_card_count_kv(Some(true));
+        assert_eq!(copies.host_copies(2), 64 * MB as u64);
+        assert_eq!(copies.card_extra(2, both), slot + k1 - k3 + 64 * MB as u64);
+        assert_eq!(copies.card_extra(4, both), slot + k1 + k3 + 96 * MB as u64);
+        assert_eq!(room.host_copies(4), 0);
+        set_card_count_kv(None);
         // (Not where the backend does not say what a prompt plan takes.)
         let fixed = HybridRoom::measure(None, None, &rows);
         assert!(!fixed.clone().with_card(2, both).card);

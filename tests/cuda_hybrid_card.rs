@@ -26,7 +26,8 @@
 //! steps): the host layers' KV copies its first prompt's pass left on the device are found
 //! (`gpu::decode::card_reused`), the logits right after the first the whole model's prompt
 //! plan's bits, and either the bits of the copies sent up again
-//! (`gpu::decode::set_card_keep(Some(false))`).
+//! (`gpu::decode::set_card_keep(Some(false))`) or of copies made at once for the positions a
+//! split counts (`gpu::decode::set_card_count_kv(Some(true))`).
 //!
 //! Then a split the card's room decides (`cuda::set_card`, the tiny Qwen3 at 16 layers on a
 //! card that takes 8 of them with the card plan's buffers and slots counted): every plan found
@@ -256,6 +257,23 @@ fn check_reuse<M: Split>(cases: &[Case], p1: &[u32], p2: &[u32], whole: &[(Vec<f
         assert_eq!(oxinfer::gpu::decode::card_reused() - reused, 2 * k, "{name}: none kept when off");
         assert_eq!(bits(&sent.0), bits(&next), "{name}: kept against sent up");
         assert_eq!(bits(&sent.1), bits(&after), "{name}: after steps, kept against sent up");
+        // The host layers' copies made at once for the positions a split counts, and kept in
+        // that room (`set_card_count_kv`, `OXINFER_GPU_CARD_KV=1`): the same bits.
+        oxinfer::gpu::decode::set_card_count_kv(Some(true));
+        let m = M::load(path);
+        let counted = (two(&m, p1, 0, p2), two(&m, p1, 4, p2));
+        oxinfer::gpu::decode::set_card_count_kv(None);
+        assert_eq!(
+            oxinfer::gpu::decode::card_reused() - reused,
+            4 * k,
+            "{name}: kept in their own room"
+        );
+        assert_eq!(bits(&counted.0), bits(&next), "{name}: copies of the counted positions");
+        assert_eq!(
+            bits(&counted.1),
+            bits(&after),
+            "{name}: after steps, copies of the counted positions"
+        );
     }
 }
 

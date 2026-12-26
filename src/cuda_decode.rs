@@ -797,6 +797,10 @@ pub(super) struct CudaPlan<'b> {
     /// Per KV cache: how its device copy holds its rows ([`kv_fmts`]).
     kv_half: Vec<KvFmt>,
     kv_window: Vec<usize>,
+    /// The fewest positions a session's KV copies are made for
+    /// ([`crate::gpu::decode::split_kv_least`]: a split's plans, the positions its room counted;
+    /// 0: as many as the host caches have room for).
+    kv_least: usize,
     states: Vec<usize>,
     /// Pinned host memory for the recurrent states on their way down (copies from device memory
     /// to pageable memory run at a fraction of the bus speed), and its size in floats.
@@ -5533,6 +5537,7 @@ impl CudaBackend {
             ring,
             kv_half,
             kv_window: (0..g.kv.len()).map(|i| g.kv_window.get(i).copied().unwrap_or(0)).collect(),
+            kv_least: crate::gpu::decode::split_kv_least(g.card),
             states: g.states.clone(),
             copy_stream: {
                 let mut st: *mut c_void = std::ptr::null_mut();
@@ -5881,7 +5886,15 @@ impl CudaPlan<'_> {
             // gives (`kv_least`).
             let limit = kv.iter().map(|c| c.limit()).min().unwrap_or(usize::MAX);
             let least = kv_least(slot.kv.iter().map(|m| m.cap).min().unwrap_or(0), pos + t, limit);
-            let room = kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least);
+            // (A split's plans: the positions its room counted at once, the host caches' limit at
+            // most, while the session is within them: a conversation that stays there never
+            // makes them again, nor takes more than was counted, the host caches' eighth ahead.)
+            let counted = self.kv_least.min(limit);
+            let room = if pos + t <= counted {
+                counted
+            } else {
+                kv.iter().map(|c| c.room()).min().unwrap_or(0).max(least)
+            };
             // (Each mirror's shape: its rows and bytes a position do not change with its copy.)
             let shape: Vec<(usize, usize)> = slot
                 .kv
@@ -10169,6 +10182,22 @@ impl DecodePlan for CudaPlan<'_> {
 
     fn kv_copies_held(&self) -> Option<u64> {
         Some(kv_copies_bytes_of(self.owner) as u64)
+    }
+
+    fn kv_counted(&self) -> u64 {
+        if self.kv_least == 0 {
+            return 0;
+        }
+        // (As `sync_kv` sizes them: a ring's rows at most, each buffer a multiple of 256.)
+        2 * self
+            .kv
+            .iter()
+            .zip(&self.ring)
+            .zip(&self.kv_half)
+            .map(|((&(n, hd), &r), &f)| {
+                (if r > 0 { self.kv_least.min(r) } else { self.kv_least } * crate::model::kv_row_bytes(f, n, hd)).next_multiple_of(256)
+            })
+            .sum::<usize>() as u64
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {

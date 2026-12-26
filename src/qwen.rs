@@ -3115,6 +3115,7 @@ impl<'a> QwenModel<'a> {
             .gpu_graph_mode(None, None, true, last)
             .and_then(|g| be.decode_plan_prefill(&g, prefill_plan_tokens()));
         crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
+            .with_copies(self.hybrid_kv_bytes())
     }
 
     /// The prompt plan of the host layers `0..upto` of a split whose weights go to the card at

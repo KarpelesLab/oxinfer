@@ -163,6 +163,7 @@ impl Model<'_> {
             .gpu_graph_mode(None, Some(&[]), true, last..nl, true)
             .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()));
         crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
+            .with_copies(self.hybrid_kv_bytes())
     }
 
     /// The whole model's one-token and prompt plans, as its whole plans are built, for
