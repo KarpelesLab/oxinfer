@@ -673,6 +673,94 @@ kernel void lu_res(device const float* t [[buffer(0)]], device const float* x [[
     if (p.add) v += ((device const float4*)x)[r];
     ((device float4*)y)[r] = v / (1.0f + exp(-v));
 }
+// The rational resampler's upsampling after its convolution (`SpatialRationalResampler`): the
+// num x num pixel shuffle of x (layout s, c num^2 channels, channel c num^2 + i num + j to row i,
+// column j of its pixel) and the k x k blur (zero padding k / 2) at stride den, into frames lo ..
+// lo + t of layout d (c channels). A thread per output value.
+struct LUQ { LVG s; LVG d; uint c; uint num; uint den; uint k; uint lo; uint t; uint _p0; uint _p1; float blur[49]; };
+kernel void lu_rational(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant LUQ& p [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    uint n = p.d.h * p.d.w * p.c, F = i / n;
+    if (F >= p.t) return;
+    uint q = i - F * n, pix = q / p.c, ch = q - pix * p.c, oy = pix / p.d.w, ox = pix - oy * p.d.w;
+    uint nn = p.num * p.num, sc = p.c * nn, H = p.num * p.s.h, W = p.num * p.s.w, pad = p.k / 2;
+    float acc = 0.f;
+    for (uint ky = 0; ky < p.k; ky++) {
+        int Y = int(oy * p.den + ky) - int(pad);
+        if (Y < 0 || Y >= int(H)) continue;
+        uint sy = uint(Y) / p.num, iy = uint(Y) - sy * p.num;
+        for (uint kx = 0; kx < p.k; kx++) {
+            int X = int(ox * p.den + kx) - int(pad);
+            if (X < 0 || X >= int(W)) continue;
+            uint sx = uint(X) / p.num, ix = uint(X) - sx * p.num;
+            acc += p.blur[ky * p.k + kx] * x[(ulong)lv_row(p.s, p.lo + F, sy, sx) * sc + ch * nn + iy * p.num + ix];
+        }
+    }
+    y[(ulong)lv_row(p.d, p.lo + F, oy, ox) * p.c + ch] = acc;
+}
+#if defined(MMA_UNITS) && !MMA_UNITS
+// GPUs without matrix units (M1-M4): metal_unet.metal's un_gemm for the VAE session on 8x8
+// SIMD-group matrices (half operands, f32 sums), its parameters and the subset the session
+// uses: omode 2 (padded rows from padded rows), bias, a residual add, the input scale, no split
+// tiles. A threadgroup of 4 SIMD-groups computes tm rows x 64 outputs as tm / 64 tiles of 64 x
+// 64, each SIMD-group 32 rows x 32 outputs; per tap and 32 inputs the 64 weight rows (bf16) are
+// staged as half in threadgroup memory, the input rows read from device memory.
+struct LSG_UG { uint n_out; uint ldw; uint cin; uint taps; int off[9]; uint a_rows; uint r0; uint r_end; uint omode; uint ldy;
+                uint has_bias; uint bstride; uint add; uint nimg; LVG g; uint scaled;
+                uint full; uint rs; uint kper; uint nct; uint tm; uint nrem; uint _p; };
+#define LV_SG_LD 40
+kernel void lv_gemm_sg(device const ushort* w [[buffer(0)]], device const half* xh [[buffer(1)]], device float* y [[buffer(2)]],
+                       device const float* bias [[buffer(3)]], constant LSG_UG& p [[buffer(4)]], device const float* addb [[buffer(5)]],
+                       device const uint* amax [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Ws[64 * LV_SG_LD];
+    float inv = p.scaled != 0 ? 1.0f / lv_scale(amax[0]) : 1.0f;
+    uint o0 = (tg % p.nct) * 64, tbase = p.r0 + (tg / p.nct) * p.tm;
+    uint sg = tid / 32, lane = tid % 32;
+    uint so = (sg % 2) * 32, st = (sg / 2) * 32;
+    // This lane's elements of an 8x8 result: row fm, columns fn and fn + 1.
+    uint qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    uint wrow = tid / 2, wcol = (tid % 2) * 16;
+    for (uint h = 0; h < p.tm; h += 64) {
+        uint t0 = tbase + h;
+        if (t0 >= p.r_end) break;
+        simdgroup_float8x8 c[16];
+        for (int i = 0; i < 16; i++) c[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+        for (uint t = 0; t < p.taps; t++) {
+            device const half* xs = xh + (long)(int(t0 + st) + p.off[t]) * p.cin;
+            device const ushort* wt = w + (ulong)(o0 + wrow) * p.ldw + t * p.cin + wcol;
+            for (uint k0 = 0; k0 < p.cin; k0 += 32) {
+                for (uint e = 0; e < 16; e++) Ws[wrow * LV_SG_LD + wcol + e] = half(as_type<float>(uint(wt[k0 + e]) << 16));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint k = 0; k < 32; k += 8) {
+                    simdgroup_half8x8 a[4], b[4];
+                    for (int i = 0; i < 4; i++) simdgroup_load(a[i], xs + (ulong)(8 * i) * p.cin + k0 + k, p.cin);
+                    for (int j = 0; j < 4; j++) simdgroup_load(b[j], Ws + (so + 8 * j) * LV_SG_LD + k, LV_SG_LD, ulong2(0, 0), true);
+                    for (int i = 0; i < 4; i++)
+                        for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(c[i * 4 + j], a[i], b[j], c[i * 4 + j]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            uint r = t0 + st + 8 * i + fm;
+            if (r >= p.r_end) continue;
+            uint b = min((max(r, p.g.G) - p.g.G) / p.g.P, p.nimg - 1);
+            for (int j = 0; j < 4; j++) {
+                thread float2& e = reinterpret_cast<thread float2&>(c[i * 4 + j].thread_elements());
+                for (uint u = 0; u < 2; u++) {
+                    uint o = o0 + so + 8 * j + fn + u;
+                    if (o >= p.n_out) continue;
+                    float v = e[u] * inv;
+                    if (p.has_bias != 0) v += bias[b * p.bstride + o];
+                    if (p.add != 0) v += addb[(ulong)r * p.ldy + o];
+                    y[(ulong)r * p.ldy + o] = v;
+                }
+            }
+        }
+    }
+}
+#endif
 
 // A LoRA side path's run-time strengths (metal_ltx.rs): the rank columns of `down x` (rows of
 // k) from each start on times its gain.

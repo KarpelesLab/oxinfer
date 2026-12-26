@@ -7,6 +7,9 @@
 //! are `lv_d2s` / `lv_out` (`metal_ltx.metal`). One command buffer per op; the frames come back
 //! once. The encoder runs the same way: its space-to-depth steps (the first frame repeated when
 //! time halves: `lv_prep`'s frame shift, the input's channel-group means added) are `lv_s2d`.
+//! The latent upsamplers too (`upsample`; LTX-2.3's x1.5 rational resampler's pixel shuffle and
+//! blur `lu_rational`). GPUs without matrix units (M1-M4) run the same session with `lv_gemm_sg`
+//! (the same GEMMs on SIMD-group matrices: half weights and inputs, f32 sums) for `un_gemm`.
 
 use super::super::decode::{Fns, run_concurrent};
 use super::super::*;
@@ -24,6 +27,7 @@ struct Pipes {
     gn_fin: Id,
     uprep: Id,
     ures: Id,
+    rational: Id,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +187,21 @@ struct Lur {
     add: u32,
 }
 
+/// `metal_ltx.metal`'s `LUQ`.
+#[repr(C)]
+struct Luq {
+    s: Geo,
+    d: Geo,
+    c: u32,
+    num: u32,
+    den: u32,
+    k: u32,
+    lo: u32,
+    t: u32,
+    _p: [u32; 2],
+    blur: [f32; 49],
+}
+
 /// Row slices of the group norms' partial sums.
 const SLICES: usize = 128;
 
@@ -243,10 +262,11 @@ impl Lay {
 impl MetalBackend {
     /// [`crate::gpu::Backend::ltx_vae_session`].
     pub(crate) fn ltx_vae_session_impl(&'static self) -> Option<Box<dyn LtxVaeSession>> {
-        self.mma().filter(|m| m.units)?;
+        // Without matrix units the GEMMs are `lv_gemm_sg` on SIMD-group matrices.
+        let units = self.mma()?.units;
         let pipe = |n: &str| self.named_pipeline(n);
         let p = Pipes {
-            gemm: pipe("un_gemm")?,
+            gemm: pipe(if units { "un_gemm" } else { "lv_gemm_sg" })?,
             prep: pipe("lv_prep")?,
             amax: pipe("lv_amax")?,
             d2s: pipe("lv_d2s")?,
@@ -256,6 +276,7 @@ impl MetalBackend {
             gn_fin: pipe("lu_gn_fin")?,
             uprep: pipe("lu_prep")?,
             ures: pipe("lu_res")?,
+            rational: pipe("lu_rational")?,
         };
         Some(Box::new(MetalLtxVae {
             be: self,
@@ -993,6 +1014,12 @@ impl LtxVaeSession for MetalLtxVae {
             norms.extend([&r.n1, &r.n2]);
         }
         all.push((&m.up, if m.spatial { 9 } else { 27 }));
+        if m.rational
+            .as_ref()
+            .is_some_and(|r| !m.spatial || r.num == 0 || r.den == 0 || r.k > 7 || r.k % 2 == 0 || r.blur.len() != r.k * r.k)
+        {
+            return false;
+        }
         for r in &m.post {
             all.extend([(&r.c1, 27), (&r.c2, 27)]);
             norms.extend([&r.n1, &r.n2]);
@@ -1010,15 +1037,23 @@ impl LtxVaeSession for MetalLtxVae {
             }
         }
         let res_ok = |r: &crate::gpu::dit::LtxUpRes| r.c1.cin == ch && r.c1.cout == ch && r.c2.cin == ch && r.c2.cout == ch;
-        let k = if m.spatial { 4 } else { 2 };
+        let k = match (&m.rational, m.spatial) {
+            (Some(r), _) => r.num * r.num,
+            (None, true) => 4,
+            (None, false) => 2,
+        };
         if !m.pre.iter().chain(&m.post).all(res_ok) || m.up.cin != ch || m.up.cout != k * ch || m.conv_out.cin != ch {
             return false;
         }
         let lay0 = Lay { t, h, w };
-        let nl = if m.spatial {
-            Lay { t, h: 2 * h, w: 2 * w }
-        } else {
-            Lay { t: 2 * t - 1, h, w }
+        let nl = match (&m.rational, m.spatial) {
+            (Some(r), _) => Lay {
+                t,
+                h: crate::ltx::upsample::rational_size(h, r.num, r.den, r.k),
+                w: crate::ltx::upsample::rational_size(w, r.num, r.den, r.k),
+            },
+            (None, true) => Lay { t, h: 2 * h, w: 2 * w },
+            (None, false) => Lay { t: 2 * t - 1, h, w },
         };
         let big = lay0.rows().max(nl.rows());
         let co = m.conv_out.cout;
@@ -1259,6 +1294,30 @@ impl LtxVaeSession for MetalLtxVae {
         let ok = self.run(|e| {
             prep(e, x, lay, ch, 0);
             conv(e, ca, if m.spatial { 9 } else { 27 }, lay, B::T);
+            if let Some(r) = &m.rational {
+                let mut blur = [0f32; 49];
+                blur[..r.blur.len()].copy_from_slice(r.blur);
+                e.pipe(p.rational);
+                e.buf(id(B::T), 0, 0);
+                e.buf(id(yb), 0, 1);
+                e.bytes(
+                    &Luq {
+                        s: lay.geo(),
+                        d: nl.geo(),
+                        c: ch as u32,
+                        num: r.num as u32,
+                        den: r.den as u32,
+                        k: r.k as u32,
+                        lo: LO as u32,
+                        t: nl.t as u32,
+                        _p: [0; 2],
+                        blur,
+                    },
+                    2,
+                );
+                e.dispatch(((nl.t * nl.h * nl.w * ch).div_ceil(256), 1), 256);
+                return;
+            }
             e.pipe(p.d2s);
             e.buf(id(B::T), 0, 0);
             e.buf(id(yb), 0, 1);

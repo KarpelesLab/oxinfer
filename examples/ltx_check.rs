@@ -479,6 +479,13 @@ fn main() -> Result<()> {
                 };
                 println!("device {:.2}s{}", t0.elapsed().as_secs_f64(), if i == 0 { " (first)" } else { "" });
                 let y = norm(y);
+                if std::env::var_os("LTX_SAVE").is_some() {
+                    // The device pass's output (`[c, t, h, w]`), for a closer look.
+                    std::fs::write(
+                        dir.join("out_device.f32"),
+                        y.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+                    )?;
+                }
                 compare("upsampled (device)", &y, &r("out")?);
                 compare("device against CPU", &y, &cpu);
             }

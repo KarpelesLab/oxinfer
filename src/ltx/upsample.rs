@@ -19,8 +19,8 @@
 //! stride `den`: `h` latent rows become `floor((num h - 1) / den) + 1` (`3 h / 2` for even `h`).
 //!
 //! With an accelerator's VAE session ([`crate::gpu::dit::LtxVaeSession::upsample`]) the whole
-//! upsampler runs there, the group norms' statistics reduced on the device
-//! (`OXINFER_LTX_UP_GPU=0`: the CPU path).
+//! upsampler runs there (the rational resampler's too), the group norms' statistics reduced on
+//! the device (`OXINFER_LTX_UP_GPU=0`: the CPU path).
 
 use super::vae::{Conv3, TPad, Vid, depth_to_space, drop_first_frame};
 use crate::safetensors::ModelFiles;
@@ -108,9 +108,12 @@ enum Upsampler {
     /// A 3 x 3 x 3 convolution to 2x the channels, time shuffle, first frame dropped.
     Temporal(Conv3),
     /// `SpatialRationalResampler`: a 3 x 3 convolution per frame to `num^2` x the channels, a
-    /// `num x num` pixel shuffle, the fixed `k x k` blur (`[k * k]`) at stride `den`.
+    /// `num x num` pixel shuffle, the fixed `k x k` blur (`[k * k]`) at stride `den`; the kernel
+    /// and bias for the device as `Spatial`'s.
     Rational {
         conv: Conv,
+        wd: Vec<u16>,
+        bd: Vec<f32>,
         num: usize,
         den: usize,
         blur: Vec<f32>,
@@ -208,7 +211,9 @@ impl LatentUpsampler {
                         num * num * cin
                     );
                 }
-                let conv = Conv::from_kernel(&f.f32(wn)?, cout, cin, 3, Some(f.f32("upsampler.conv.bias")?))?;
+                let (kw, kb) = (f.f32(wn)?, f.f32("upsampler.conv.bias")?);
+                let (wd, bd) = device_rows(&kw, &kb, cout, cin);
+                let conv = Conv::from_kernel(&kw, cout, cin, 3, Some(kb))?;
                 // The fixed blur: the file's buffer when it has one (`BlurDownsample.kernel`), else
                 // the binomial kernel it holds.
                 let (blur, k) = if f.has("upsampler.blur_down.kernel") {
@@ -222,7 +227,18 @@ impl LatentUpsampler {
                     let row = [1f32, 4.0, 6.0, 4.0, 1.0];
                     ((0..25).map(|i| row[i / 5] * row[i % 5] / 256.0).collect(), 5)
                 };
-                (Upsampler::Rational { conv, num, den, blur, k }, [1, 1, 1])
+                (
+                    Upsampler::Rational {
+                        conv,
+                        wd,
+                        bd,
+                        num,
+                        den,
+                        blur,
+                        k,
+                    },
+                    [1, 1, 1],
+                )
             }
             (true, false) => {
                 let wn = "upsampler.0.weight";
@@ -231,17 +247,7 @@ impl LatentUpsampler {
                     bail!("{wn}: {:?}", i.shape);
                 };
                 let (k, b) = (f.f32(wn)?, f.f32("upsampler.0.bias")?);
-                let rows = cout.next_multiple_of(64);
-                let mut wd = vec![0u16; rows * 9 * cin];
-                for (o, row) in wd.chunks_mut(9 * cin).take(cout).enumerate() {
-                    for c in 0..cin {
-                        for t in 0..9 {
-                            row[t * cin + c] = half::bf16::from_f32(k[(o * cin + c) * 9 + t]).to_bits();
-                        }
-                    }
-                }
-                let mut bd = b.clone();
-                bd.resize(rows, 0.0);
+                let (wd, bd) = device_rows(&k, &b, cout, cin);
                 let conv = Conv::from_kernel(&k, cout, cin, 3, Some(b))?;
                 (Upsampler::Spatial(conv, wd, bd), [1, 2, 2])
             }
@@ -276,7 +282,7 @@ impl LatentUpsampler {
     /// The whole upsampler on the accelerator's VAE session; None when there is none or it
     /// declined.
     pub fn forward_device(&self, x: &Vid) -> Option<Vid> {
-        use crate::gpu::dit::{LtxGroupNorm, LtxUpRes, LtxUpsampler, LtxVaeConv};
+        use crate::gpu::dit::{LtxGroupNorm, LtxRational, LtxUpRes, LtxUpsampler, LtxVaeConv};
         let mut s = crate::gpu::active()?.ltx_vae_session()?;
         fn conv(c: &Conv3) -> LtxVaeConv<'_> {
             LtxVaeConv {
@@ -303,10 +309,30 @@ impl LatentUpsampler {
                 })
                 .collect()
         }
-        let (up, spatial) = match &self.up {
-            // (The rational resampler has no whole device pass: the CPU path, its convolutions
-            // per op on the device.)
-            Upsampler::Rational { .. } => return None,
+        let (up, spatial, rational) = match &self.up {
+            Upsampler::Rational {
+                conv: c,
+                wd,
+                bd,
+                num,
+                den,
+                blur,
+                k,
+            } => (
+                LtxVaeConv {
+                    w: wd,
+                    bias: bd,
+                    cin: c.cin,
+                    cout: c.cout,
+                },
+                true,
+                Some(LtxRational {
+                    num: *num,
+                    den: *den,
+                    k: *k,
+                    blur,
+                }),
+            ),
             Upsampler::Spatial(c, w, b) => (
                 LtxVaeConv {
                     w,
@@ -315,8 +341,14 @@ impl LatentUpsampler {
                     cout: c.cout,
                 },
                 true,
+                None,
             ),
-            Upsampler::Temporal(c) => (conv(c), false),
+            Upsampler::Temporal(c) => (conv(c), false, None),
+        };
+        let (t, h, w) = match (&rational, spatial) {
+            (Some(r), _) => (x.t, rational_size(x.h, r.num, r.den, r.k), rational_size(x.w, r.num, r.den, r.k)),
+            (None, true) => (x.t, 2 * x.h, 2 * x.w),
+            (None, false) => (2 * x.t - 1, x.h, x.w),
         };
         let m = LtxUpsampler {
             conv_in: conv(&self.conv_in),
@@ -324,6 +356,7 @@ impl LatentUpsampler {
             pre: res(&self.pre),
             up,
             spatial,
+            rational,
             post: res(&self.post),
             conv_out: conv(&self.conv_out),
         };
@@ -331,11 +364,6 @@ impl LatentUpsampler {
         if !s.upsample(&m, &x.data, x.t, x.h, x.w, &mut out, &mut |_, _| {}) {
             return None;
         }
-        let (t, h, w) = if spatial {
-            (x.t, 2 * x.h, 2 * x.w)
-        } else {
-            (2 * x.t - 1, x.h, x.w)
-        };
         let c = self.conv_out.cout;
         (out.len() == t * h * w * c).then_some(Vid { t, h, w, c, data: out })
     }
@@ -372,7 +400,9 @@ impl LatentUpsampler {
                 drop_first_frame(&mut y);
                 y
             }
-            Upsampler::Rational { conv, num, den, blur, k } => {
+            Upsampler::Rational {
+                conv, num, den, blur, k, ..
+            } => {
                 let (n, d, k) = (*num, *den, *k);
                 let (oh, ow) = (rational_size(h.h, n, d, k), rational_size(h.w, n, d, k));
                 let mut out = Vid::new(h.t, oh, ow, h.c);
@@ -398,6 +428,23 @@ impl LatentUpsampler {
         }
         self.conv_out.forward_pad(&h, TPad::Zero)
     }
+}
+
+/// A 3 x 3 kernel (`[cout][cin][3][3]`) and its bias as the device's bfloat16
+/// `[n_out][ky][kx][cin]` rows and biases (`n_out` the outputs rounded up to 64, zero past them).
+fn device_rows(k: &[f32], b: &[f32], cout: usize, cin: usize) -> (Vec<u16>, Vec<f32>) {
+    let rows = cout.next_multiple_of(64);
+    let mut wd = vec![0u16; rows * 9 * cin];
+    for (o, row) in wd.chunks_mut(9 * cin).take(cout).enumerate() {
+        for c in 0..cin {
+            for t in 0..9 {
+                row[t * cin + c] = half::bf16::from_f32(k[(o * cin + c) * 9 + t]).to_bits();
+            }
+        }
+    }
+    let mut bd = b.to_vec();
+    bd.resize(rows, 0.0);
+    (wd, bd)
 }
 
 /// `BlurDownsample._apply_2d` on one frame (`[h, w, c]` rows): every channel convolved with the

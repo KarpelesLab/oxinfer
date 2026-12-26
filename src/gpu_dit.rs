@@ -521,14 +521,27 @@ pub struct LtxUpRes<'a> {
 /// `silu(norm_in)`, the `pre` blocks, the upsampling (`spatial`: `up` a 3 x 3 convolution per
 /// frame, its weights `[n_out][ky][kx][cin]`, then 2 x 2 depth-to-space; else a 3 x 3 x 3 one,
 /// then depth-to-space in time with the first frame dropped), the `post` blocks, `conv_out`.
+/// With `rational` (LTX-2.3's x1.5), the spatial upsampling is `up` to `num^2` times the
+/// channels, the `num x num` pixel shuffle and the blur: implementations without it decline.
 pub struct LtxUpsampler<'a> {
     pub conv_in: LtxVaeConv<'a>,
     pub norm_in: LtxGroupNorm<'a>,
     pub pre: Vec<LtxUpRes<'a>>,
     pub up: LtxVaeConv<'a>,
     pub spatial: bool,
+    pub rational: Option<LtxRational<'a>>,
     pub post: Vec<LtxUpRes<'a>>,
     pub conv_out: LtxVaeConv<'a>,
+}
+
+/// `SpatialRationalResampler`'s upsampling after its convolution: the `num x num` pixel shuffle
+/// (channel `c num^2 + i num + j` to row `i`, column `j` of its pixel), then the `k x k` blur
+/// (`blur`, `k * k` values; zero padding `k / 2`) at stride `den`.
+pub struct LtxRational<'a> {
+    pub num: usize,
+    pub den: usize,
+    pub k: usize,
+    pub blur: &'a [f32],
 }
 
 /// A step of the VAE encoder after its input convolution.
