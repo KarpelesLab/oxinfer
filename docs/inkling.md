@@ -896,7 +896,21 @@ and `oxinfer doctor --model M --stream` compares that pass and a prompt of 611 t
   f32 adds: 5e-8 of the summed magnitudes at worst, as an f32 GEMM (the matvecs: 2e-8). Plain
   f16 operands (`gpu_exact=0`, ~10% faster prefill when it was introduced; 20 to 25% on a DGX
   Spark in December 2026, below) move the logits by KL ~2e-3: drifts of even
-  3e-6 tip some of this model's near-tied expert choices.
+  3e-6 tip some of this model's near-tied expert choices. The setting is the process's
+  (`gpu::set_exact`, read at each launch). Until December 26 the image pipelines that run their
+  text encoders with exact matmuls (Qwen-Image's conditioning and captions, Step1X, OmniGen2) put
+  it back as `set_exact(gpu::exact())`, which turns "never set" into "off": after one such
+  request a server's Inkling-2 prefills took f16 operands. They now put back the setting itself
+  (`gpu::exact_setting` / `restore_exact`). The same thing made the kernel tests
+  (`matvecs_and_gemms_match_definition`, `moe_matches_definition`) fail about once in four full
+  `cargo test --lib` runs on the RTX 5080: when `qwen_image::tiny::tests::tiny_edit_pipeline_runs`
+  had run before their GEMMs, `kind 0, lanes 0, 512 values, 70 rows: -14.485 against -14.483
+  (magnitude 241)` and routed-expert sums 0.1 to 0.2% off, every time with the two tests run
+  together. The test engines now take the split GEMMs whatever the process says, and the
+  Qwen-Image test checks that it leaves the setting as it found it. Ruled out on the way (RTX
+  5080 and GB10): compute-sanitizer memcheck (with padding), synccheck and initcheck on every
+  Inkling-2 CUDA test, racecheck on the two (no error; initcheck flags only the attention test's
+  download of whole cache buffers, unwritten rows included, which it does not compare).
 - **LoRA adapters** on the dense projections (the attention's seven, the dynamic
   convolutions', the message gates', the unembedding) run beside the weights, for adapters
   given at load (`--lora`) and for those attached to a loaded model

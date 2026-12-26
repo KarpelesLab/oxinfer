@@ -222,9 +222,9 @@ impl Dw {
     /// exact values with their scales applied per 16 in f32 (5e-8 of the summed magnitudes, as
     /// f32: plain f16 operands moved this model's logits by KL ~2e-3), or f16 operands (~10%
     /// faster) with `gpu_exact=0` ([`crate::gpu::set_exact`]) or `OXINFER_INKLING_EXACT=0`
-    /// (which wins).
-    fn gemm_f(&self) -> F {
-        if !split_gemm() {
+    /// (which wins); `split`: [`Engine::split_gemm`].
+    fn gemm_f(&self, split: bool) -> F {
+        if !split {
             self.gemm
         } else {
             // f32 / bf16 weights take the split of both operands (`gemmi_*` falls back to it).
@@ -1417,6 +1417,9 @@ pub(super) struct Engine {
     lora_stale: AtomicBool,
     /// Captured passes of rows ([`Engine::run_rows`]), the most recently used last.
     row_graphs: Mutex<Vec<RowGraph>>,
+    /// The GEMMs' operands whatever the process-wide setting ([`split_gemm`]) says: the kernel
+    /// tests' engines take the split, as their tolerances are its.
+    gemm_split: Option<bool>,
 }
 // SAFETY: as DevSess; one pass at a time (the arena's lock).
 unsafe impl Send for Engine {}
@@ -1869,6 +1872,7 @@ impl Engine {
             lora: Mutex::new(LoraSet::default()),
             lora_stale: AtomicBool::new(true),
             row_graphs: Mutex::new(Vec::new()),
+            gemm_split: None,
         })
     }
 
@@ -2115,6 +2119,12 @@ impl Engine {
             head: 0,
             head_out: 0,
         }
+    }
+
+    /// Whether the GEMMs split their operands ([`Dw::gemm_f`]): the engine's own `gemm_split`, or the
+    /// process-wide [`split_gemm`] (read at each launch).
+    fn split_gemm(&self) -> bool {
+        self.gemm_split.unwrap_or_else(split_gemm)
     }
 
     /// A device allocation owned by the engine.
@@ -2624,7 +2634,7 @@ impl Engine {
     /// buffer; (0, 0) when the GEMMs take f16 operands or the buffer is too small.
     fn split(&self, x: u64, xs: usize, rows: usize, k: usize) -> (u64, u64) {
         let (hi, lo, cap) = self.xsplit;
-        if !split_gemm() || hi == 0 || rows * k / 2 > cap {
+        if !self.split_gemm() || hi == 0 || rows * k / 2 > cap {
             return (0, 0);
         }
         let n = (rows * k / 2) as u32;
@@ -2653,7 +2663,12 @@ impl Engine {
             mode: add as u32,
             ..Default::default()
         };
-        self.go(w.gemm_f(), (ceil(w.n_out, 64), ceil(t, 64), 1), 128, &mut args![w.a, p]);
+        self.go(
+            w.gemm_f(self.split_gemm()),
+            (ceil(w.n_out, 64), ceil(t, 64), 1),
+            128,
+            &mut args![w.a, p],
+        );
     }
 
     /// Several matrices over one input (`jobs`: matrix, output, output stride): one launch per
@@ -3320,7 +3335,12 @@ impl Engine {
             lbeta: self.lbeta,
             ..Default::default()
         };
-        self.go(gu.gemm_f(), (ceil(mi, 32), max_tiles as u32, 1), 128, &mut args![gu.a, p]);
+        self.go(
+            gu.gemm_f(self.split_gemm()),
+            (ceil(mi, 32), max_tiles as u32, 1),
+            128,
+            &mut args![gu.a, p],
+        );
         let sp = self.split(ar.mid, mi, t * k, mi);
         let p = GemmP {
             x: ar.mid,
@@ -3338,7 +3358,12 @@ impl Engine {
             mode: 3,
             ..Default::default()
         };
-        self.go(dn.gemm_f(), (ceil(h, 64), max_tiles as u32, 1), 128, &mut args![dn.a, p]);
+        self.go(
+            dn.gemm_f(self.split_gemm()),
+            (ceil(h, 64), max_tiles as u32, 1),
+            128,
+            &mut args![dn.a, p],
+        );
         let tot = (t * h) as u32;
         self.go(
             self.f("moe_combine"),
@@ -4807,7 +4832,21 @@ mod tests {
 
     fn backend() -> Option<&'static CudaBackend> {
         static B: std::sync::OnceLock<Option<CudaBackend>> = std::sync::OnceLock::new();
-        B.get_or_init(|| CudaBackend::new(0).ok()).as_ref()
+        B.get_or_init(|| {
+            CudaBackend::new(0)
+                .map_err(|e| eprintln!("inkling cuda tests: no CUDA backend ({e:#})"))
+                .ok()
+        })
+        .as_ref()
+    }
+
+    /// A test engine on the split GEMMs whatever the process-wide setting: the tests' tolerances
+    /// are the split's, and another test of the process may leave `gpu::set_exact(false)` behind
+    /// (until December 26 the Qwen-Image tiny pipeline's restore did: these GEMMs then took f16
+    /// operands, -14.485 against -14.483 at a magnitude of 241, and the routed experts' sums 0.1 to 0.2% off).
+    fn split(mut e: Engine) -> Engine {
+        e.gemm_split = Some(true);
+        e
     }
 
     fn rnd(seed: &mut u64) -> f32 {
@@ -5043,7 +5082,7 @@ mod tests {
     }
 
     fn matvecs_and_gemms(be: &CudaBackend, lanes: usize, n_in: usize) {
-        let e = Engine::bare_with(be, &KINDS, lanes).unwrap();
+        let e = split(Engine::bare_with(be, &KINDS, lanes).unwrap());
         let n_out = 70usize;
         let mut seed = 7u64;
         let mut mats: Vec<(String, Lin<'static>, usize)> = Vec::new();
@@ -5109,7 +5148,7 @@ mod tests {
         let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
         let t = 11usize;
         for (lanes, n_in, h, mi) in [(0usize, 512usize, 256usize, 256usize), (2, 2304, 256, 1280), (4, 1152, 1280, 256)] {
-            let mut e = Engine::bare_with(be, &KINDS, lanes).unwrap();
+            let mut e = split(Engine::bare_with(be, &KINDS, lanes).unwrap());
             let kf = e.kfuncs.clone();
             let mut seed = 5u64;
             // The matvecs.
@@ -5278,7 +5317,7 @@ mod tests {
             let mut ks = vec![0, kind, dn_kind];
             ks.sort_unstable();
             ks.dedup();
-            let mut e = Engine::bare(be, &ks).unwrap();
+            let mut e = split(Engine::bare(be, &ks).unwrap());
             (e.h, e.mi, e.ne, e.k_top, e.route_scale, e.beta, e.lbeta) = (h, mi, ne, k, 8.0, 4.0, 25.0);
             let mut seed = 21u64;
             let tk = tmax * k;
@@ -5383,7 +5422,7 @@ mod tests {
     }
 
     fn moe_matches(be: &CudaBackend, lanes: usize, h: usize, mi: usize) {
-        let mut e = Engine::bare_with(be, &[0, 8, 12], lanes).unwrap();
+        let mut e = split(Engine::bare_with(be, &[0, 8, 12], lanes).unwrap());
         let (ne, k) = (16usize, 4usize);
         (e.h, e.mi, e.ne, e.k_top, e.route_scale, e.beta, e.lbeta) = (h, mi, ne, k, 2.5, 0.8, 1.5);
         let mut seed = 11u64;
@@ -5478,7 +5517,7 @@ mod tests {
     #[test]
     fn attention_matches_definition() {
         let Some(be) = backend() else { return };
-        let e = Engine::bare(be, &[0]).unwrap();
+        let e = split(Engine::bare(be, &[0]).unwrap());
         let (nh, nkv, d, dr, extent) = (24usize, 8usize, 128usize, 16usize, 1024usize);
         let (kw, w) = (nkv * d, nh * d);
         let mut seed = 5u64;
@@ -5631,7 +5670,7 @@ mod tests {
     #[test]
     fn routing_matches_cpu_and_survives_nan() {
         let Some(be) = backend() else { return };
-        let e = Engine::bare(be, &[0]).unwrap();
+        let e = split(Engine::bare(be, &[0]).unwrap());
         let (ne, k, t) = (128usize, 8usize, 6usize);
         let mut seed = 9u64;
         let bias = rnds(ne, &mut seed, 0.05);
@@ -5685,7 +5724,7 @@ mod tests {
     fn small_ops_match_cpu() {
         let Some(be) = backend() else { return };
         crate::pool::init(4);
-        let mut e = Engine::bare(be, &[0]).unwrap();
+        let mut e = split(Engine::bare(be, &[0]).unwrap());
         let mut seed = 3u64;
         // Short convolutions, static and with per-token taps, over rings by position: one token
         // and seven (the decode kernel), 70 (the prefill kernels; more than the ring holds), from
