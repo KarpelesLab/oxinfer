@@ -848,7 +848,7 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
 
             vd = Path(os.environ["REF_VIDEO_DUMP"])
             vm = json.loads((vd / "meta.json").read_text())
-            frames = np.fromfile(vd / "frames.u8", dtype=np.uint8).reshape(vm["frames"], vm["height"], vm["width"], 3)
+            vframes = np.fromfile(vd / "frames.u8", dtype=np.uint8).reshape(vm["frames"], vm["height"], vm["width"], 3)
             wave = np.fromfile(vd / "audio.f32", dtype=np.float32).reshape(vm["channels"], -1)
 
             class Frames:
@@ -856,7 +856,7 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
                     pass
 
                 def take(self, start, count):
-                    return iter(torch.from_numpy(frames[i].copy())[None] for i in range(start, min(start + count, len(frames))))
+                    return iter(torch.from_numpy(vframes[i].copy())[None] for i in range(start, min(start + count, len(vframes))))
 
                 def close(self):
                     pass

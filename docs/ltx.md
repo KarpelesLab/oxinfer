@@ -873,7 +873,8 @@ The rest of `ic_lora.py` and `dubit.py`:
 
 `Lightricks/LTX-2.3-22b-IC-LoRA-DubIt` and `-HDR` (and most of the others but union control and
 motion tracks) are gated: their terms need a logged-in account, so they were not run here; the
-pipelines' mechanics were checked with the public union-control LoRA in their place (below).
+pipelines' mechanics were checked with the public union-control LoRA in their place
+([verification](#verification-1)).
 
 Not done: `hdr_ic_lora` (EXR / HDR references and outputs: scene-linear EXR frames in the ACES
 colour spaces, the HDR LoRA's scene embedding in place of the text, HLG MP4 and EXR sequence
@@ -956,6 +957,27 @@ the LoRA: 1.6e-4 / 7.3e-6 from the reference streamed in float32, against 6.0e-5
 oxinfer moved by a 1e-6 input change), and the same stage without the LoRA stays at 1.2e-5. On
 Metal the dev pipeline gives another sample of the same clip (a man by a flag in a meadow under a
 mountain, the dog running at the camera; his shirt and pose differ).
+
+The rest of IC-LoRA and DubIt against the reference's `ICLoraPipeline` / `DubItPipeline` (the
+same `ltx23_ref.py pipe` setup; DGX Spark, CPU, float32): the dev FP8 file run as the distilled
+pipeline (8 + 3 Euler steps, no guidance: what the pipelines take, the distilled checkpoint
+being too large to fetch here), the public union-control LoRA (in place of the gated DubIt one
+for DubIt), the text contexts oxinfer's connectors make of random features
+(`OXINFER_LTX_FEATURES=5:12`) given to the reference (`REF_CTX`), the noise from the same file;
+384x256, 25 frames, the edges of a moving circle and lines as 25 PNG frames:
+
+| run | stage 1 video / audio | upsampled | stage 2 video / audio | frames | soundtrack |
+|---|---|---|---|---|---|
+| plain (the comparison's baseline) | 2.0e-5 / 3.2e-6 | 3.0e-5 | 8.9e-6 / 3.2e-6 | 84.4 dB | 82.7 dB |
+| `--conditioning-attention-mask` (a moving horizontal gradient) at 0.5 (`REF_MASK`, `REF_ATTN=0.5`) | 1.2e-5 / 2.8e-6 | 2.2e-5 | 6.3e-6 / 3.1e-6 | 88.2 dB | 75.4 dB |
+| `--audio` (a 2 s stereo WAV: stage 1's frozen audio, refined in stage 2) | 3.4e-5 / 2.4e-4 | 4.7e-5 | 1.4e-5 / 1.8e-5 | 83.8 dB | 64.3 dB |
+| `--tile --tile-height 128 --tile-width 192 --stage-2-ic-lora` (stage 2 in 2 x 2 windows) | 2.0e-5 / 3.2e-6 | 3.0e-5 | 5.9e-5 / 5.6e-6 | 77.8 dB | 71.7 dB |
+| `--dubit` (the edges as an H.264 + AAC clip, both programs on oxinfer's decode of it: `ltx_check videoin`, `REF_VIDEO_DUMP`) | 3.0e-5 / 6.1e-5 | 3.9e-5 | 3.1e-5 / 6.1e-5 | 78.3 dB | 65.9 dB |
+
+Each piece moves the reference's own run far more than the two programs differ (the mask at 0.5:
+0.49 of stage 1's video against the plain run; the source audio: 0.19 of the video). The
+source's audio latents (stage 1's, frozen) are the audio encoder's 2.4e-4; DubIt's stage 2 keeps
+stage 1's audio (the same 6.1e-5).
 
 Whole runs (Mac Studio M3 Ultra, 96 GB, Metal: the whole-pass transformer session, which GPUs
 without matrix units now run, [above](#on-the-gpu); `--profile ci` build, the machine shared with
