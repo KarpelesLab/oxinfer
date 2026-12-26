@@ -1110,6 +1110,27 @@ impl Pipeline {
 
     /// The context rows of each of `prompts` (the text encoder loaded once).
     pub fn encode_prompts(&self, prompts: &[&str]) -> Result<Vec<PromptContext>> {
+        // `OXINFER_LTX_FEATURES=SEED:TOKENS` (comparisons without the text encoder): each prompt's
+        // features are TOKENS random rows (seed SEED + its index) through the connectors; with
+        // OXINFER_LTX_DUMP the contexts are dumped (`ctx_*`, the negative's `ctx_neg_*`) for the
+        // reference to take.
+        if let Ok(v) = std::env::var("OXINFER_LTX_FEATURES") {
+            let (seed, n) = v
+                .split_once(':')
+                .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<usize>().ok()?)))
+                .context("OXINFER_LTX_FEATURES: SEED:TOKENS")?;
+            let (dv, da) = (self.dit.video_connector.dim(), self.dit.audio_connector.dim());
+            return Ok((0..prompts.len())
+                .map(|i| {
+                    let mut g = NoiseGen::new(&Noise::Oxinfer, seed + i as u64);
+                    self.context(&text::Features {
+                        video: g.normals(n * dv),
+                        audio: g.normals(n * da),
+                        tokens: n,
+                    })
+                })
+                .collect());
+        }
         let te = self.paths.text_encoder.as_ref().with_context(|| {
             if self.name() == "LTX-2.3" {
                 format!(
@@ -1567,6 +1588,10 @@ impl Pipeline {
         let neg = guidance.as_ref().filter(|g| g.uses_uncond()).map(|g| g.negative_prompt.as_str());
         let mut ctxs = self.encode_prompts(&[&p.prompt, neg.unwrap_or_default()][..1 + neg.is_some() as usize])?;
         let neg = (ctxs.len() > 1).then(|| ctxs.pop().unwrap());
+        if let Some(n) = &neg {
+            dump("ctx_neg_video", &n.video);
+            dump("ctx_neg_audio", &n.audio);
+        }
         let t_text = t0.elapsed().as_secs_f64();
         self.generate_guided(p, &ctxs[0], neg.as_ref(), t_text, progress)
     }

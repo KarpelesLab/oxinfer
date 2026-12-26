@@ -3,7 +3,7 @@ github.com/Lightricks/LTX-2 at c3a7efb installed with `pip install -e packages/l
 docs/ltx.md's LTX-2.3 verification table comes from these against `ltx_check`.
 
 usage: python tools/ltx23_ref.py PART CKPT OUT [ARGS]
-  (REF_F64_STAGE=N: pipe's stage N in float64; REF_LOAD=DIR: pipe's upsampled latents from DIR;
+  (REF_CTX=DIR: pipe's contexts from oxinfer's dump; REF_F64_STAGE=N: pipe's stage N in float64; REF_LOAD=DIR: pipe's upsampled latents from DIR;
   REF_JITTER=EPS: pipe's upsampled latents times 1 +- EPS; REF_STREAM=1: dit streams each block's weights; REF_LORA=FILE[:S]: a LoRA fused; REF_F64=1:
   float64 everywhere; REF_BF16W=1: bf16 linear weights upcast at use -- not exact for the
   transformer, whose modules cast some inputs to the weights' dtype: use REF_STREAM there; the
@@ -677,10 +677,12 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
 
     loop_call = _ds.euler_denoising_loop
 
-    def loop(sigmas, vs, as_, transformer, denoiser, v_context=None, a_context=None):
+    def loop(*args, **kw):
         if os.environ.get("REF_F64_STAGE") != str(calls[0] + 1):
-            return loop_call(sigmas, vs, as_, transformer, denoiser, v_context, a_context)
+            return loop_call(*args, **kw)
         print(f"stage {calls[0] + 1}: float64", flush=True)
+        names = ["sigmas", "video_state", "audio_state", "transformer", "denoiser", "v_context", "a_context"]
+        kw = {**dict(zip(names, args)), **kw}
 
         def cast(st, dt):
             if st is None:
@@ -689,8 +691,13 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
                                        denoise_mask=DenoiseMask(st.denoise_mask.tensor.to(dt)))
 
         d = torch.float64
-        r = loop_call(sigmas.to(d), cast(vs, d), cast(as_, d), transformer, denoiser,
-                      None if v_context is None else v_context.to(d), None if a_context is None else a_context.to(d))
+        kw["sigmas"] = kw["sigmas"].to(d)
+        for k in ("video_state", "audio_state"):
+            kw[k] = cast(kw.get(k), d)
+        for k in ("v_context", "a_context"):
+            if kw.get(k) is not None:
+                kw[k] = kw[k].to(d)
+        r = loop_call(**kw)
         return type(r)(cast(r.video, torch.float32), cast(r.audio, torch.float32))
 
     _ds.euler_denoising_loop = loop
@@ -751,7 +758,29 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
         print("text done", flush=True)
         return r
 
-    PromptEncoder.__call__ = pe
+    # REF_CTX=DIR: the contexts oxinfer dumped (`ctx_video` / `ctx_audio`, the negative prompt's
+    # `ctx_neg_*`; OXINFER_LTX_FEATURES' random features through its connectors) in place of the
+    # text encoder's.
+    if os.environ.get("REF_CTX"):
+        from types import SimpleNamespace
+
+        cd = Path(os.environ["REF_CTX"])
+
+        def pe_files(self, prompts, **k):
+            outs = []
+            for i, _ in enumerate(prompts):
+                tag = "ctx" if i == 0 else "ctx_neg"
+                v = torch.from_numpy(np.fromfile(cd / f"{tag}_video.f32", dtype=np.float32)).view(1, -1, 4096)
+                a = torch.from_numpy(np.fromfile(cd / f"{tag}_audio.f32", dtype=np.float32)).view(1, -1, 2048)
+                outs.append(SimpleNamespace(video_encoding=v, audio_encoding=a, attention_mask=None))
+            save(out, "ctx_video", outs[0].video_encoding[0])
+            save(out, "ctx_audio", outs[0].audio_encoding[0])
+            print("contexts from", cd, flush=True)
+            return outs
+
+        PromptEncoder.__call__ = pe_files
+    else:
+        PromptEncoder.__call__ = pe
     vd_call = VideoDecoder.__call__
 
     def vd(self, latent, *a, **k):
