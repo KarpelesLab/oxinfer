@@ -2867,6 +2867,31 @@ pub(crate) fn hybrid_window_rows(window: usize, moe: bool) -> usize {
     HYBRID_KV_TOKENS.min(window.max(1) + if moe { 2048 } else { 1024 })
 }
 
+/// The most layers a split's room probe builds plans of ([`hybrid_probe_from`]).
+pub(crate) const HYBRID_PROBE_LAYERS: usize = 8;
+
+/// The first layer of a split's room probe ([`HybridRoom::measure`] on the plans of the layers
+/// from there and the head), `kind[l]` what of layer `l` shapes a plan's buffers (its mixer,
+/// its MLP's width, its experts, its heads): the last layer of each kind on, as the device
+/// layers of a split are the last ones and a prompt plan's activations are its layers' kinds'
+/// at most. The last layer alone left out the others' kinds (Nemotron-H's attention blocks,
+/// Qwen3.5's Gated DeltaNet layers, Gemma's sliding layers). [`HYBRID_PROBE_LAYERS`] layers
+/// at most, and never layer 0 (whose plans are the whole model's: the embedding's too): a kind
+/// only further back is not measured.
+pub(crate) fn hybrid_probe_from<K: PartialEq>(kind: &[K]) -> usize {
+    let n = kind.len();
+    let least = n.saturating_sub(HYBRID_PROBE_LAYERS).max(1);
+    let mut from = n.saturating_sub(1);
+    let mut seen: Vec<&K> = Vec::new();
+    for l in (least..n).rev() {
+        if !seen.contains(&&kind[l]) {
+            seen.push(&kind[l]);
+            from = l;
+        }
+    }
+    from
+}
+
 /// The step and prompt plans of a model's whole graph that [`hybrid_split`] builds to measure
 /// them (either None where it could not be built).
 pub(crate) type WholePlans = (Option<Box<dyn DecodePlan>>, Option<Box<dyn DecodePlan>>);
@@ -3532,6 +3557,26 @@ pub fn report(pos: usize, cpu: &[f32], gpu: &[f32]) {
 #[cfg(test)]
 mod hybrid_tests {
     use super::*;
+
+    /// The room's probe: from the last layer of each kind on, a few layers at most.
+    #[test]
+    fn the_room_probe_takes_the_last_layer_of_each_kind() {
+        // (Qwen3.5: three Gated DeltaNet layers to an attention one.)
+        let q35: Vec<bool> = (0..64).map(|l| l % 4 == 3).collect();
+        assert_eq!(hybrid_probe_from(&q35), 62);
+        // (Gemma 4: five sliding layers to a full one, the last full.)
+        let g4: Vec<bool> = (0..60).map(|l| l % 6 != 5).collect();
+        assert_eq!(hybrid_probe_from(&g4), 58);
+        assert_eq!(hybrid_probe_from(&[0u8; 40]), 39);
+        assert_eq!(hybrid_probe_from(&[0u8, 1, 2]), 1);
+        assert_eq!(hybrid_probe_from(&[0u8]), 0);
+        // (A kind only further back than the probe's layers: not measured.)
+        let early: Vec<bool> = (0..40).map(|l| l == 3).collect();
+        assert_eq!(hybrid_probe_from(&early), 39);
+        let two: Vec<u8> = (0..40).map(|l| if l == 3 { 2 } else { (l % 2) as u8 }).collect();
+        assert_eq!(hybrid_probe_from(&two), 38);
+        assert_eq!(hybrid_probe_from::<u8>(&[]), 0);
+    }
 
     /// A growing split's room for its device layers' KV copies: what was planned less what
     /// the copies hold, a quarter of those at least.

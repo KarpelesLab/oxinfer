@@ -3092,10 +3092,24 @@ impl<'a> QwenModel<'a> {
             .collect()
     }
 
-    /// What a split's plans take besides its layers, measured on the plans of the last layer
-    /// and the head ([`crate::gpu::decode::HybridRoom::measure`]).
+    /// What a split's plans take besides its layers, measured on the plans of the last layers
+    /// (from the last one of each kind on: its mixer, dense MLP or routed experts) and the head
+    /// ([`crate::gpu::decode::HybridRoom::measure`]).
     fn hybrid_room(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::HybridRoom {
-        let last = self.layers.len() - 1;
+        // (Qwen3.5's last layer is an attention one: alone, it left out the Gated DeltaNet
+        // layers' buffers, which its device layers' prompt plan takes.)
+        let kind: Vec<_> = self
+            .layers
+            .iter()
+            .map(|l| (std::mem::discriminant(&l.mixer), std::mem::discriminant(&l.ffn)))
+            .collect();
+        let last = crate::gpu::decode::hybrid_probe_from(&kind);
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[qwen hybrid room: measured on the plans of layers {last}..{} and the head]",
+                kind.len()
+            );
+        }
         let step = self.gpu_graph_mode(None, None, false, last).and_then(|g| be.decode_plan(&g));
         let prompt = self
             .gpu_graph_mode(None, None, true, last)

@@ -139,15 +139,28 @@ impl Model<'_> {
         self.layers.iter().map(|l| if l.own_kv { l.n_kv * l.hd } else { 0 }).collect()
     }
 
-    /// What a split's plans take besides its layers, measured on the plans of the last layer
-    /// and the head ([`crate::gpu::decode::HybridRoom::measure`]).
+    /// What a split's plans take besides its layers, measured on the plans of the last layers
+    /// (from the last one of each kind on: sliding or full attention, its heads, its MLP's
+    /// width, routed experts, a cache of its own) and the head
+    /// ([`crate::gpu::decode::HybridRoom::measure`]).
     fn hybrid_room(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::HybridRoom {
         let nl = self.cfg.num_hidden_layers;
+        // (Gemma 4's last layer is a full-attention one: alone, it left out the sliding
+        // layers' buffers.)
+        let kind: Vec<_> = self
+            .layers
+            .iter()
+            .map(|l| (l.sliding, l.hd, l.n_kv, l.inter, l.moe.is_some(), l.own_kv, l.k_eq_v))
+            .collect();
+        let last = crate::gpu::decode::hybrid_probe_from(&kind[..nl.min(kind.len())]);
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!("[gemma hybrid room: measured on the plans of layers {last}..{nl} and the head]");
+        }
         let step = self
-            .gpu_graph_mode(None, None, false, nl - 1..nl, true)
+            .gpu_graph_mode(None, None, false, last..nl, true)
             .and_then(|g| be.decode_plan(&g));
         let prompt = self
-            .gpu_graph_mode(None, Some(&[]), true, nl - 1..nl, true)
+            .gpu_graph_mode(None, Some(&[]), true, last..nl, true)
             .and_then(|g| be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()));
         crate::gpu::decode::HybridRoom::measure(step.as_deref(), prompt.as_deref(), &self.hybrid_kv_rows())
     }
