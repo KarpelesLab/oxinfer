@@ -566,6 +566,32 @@ fn audio_vae_tensors(t: &mut Tensors) -> Value {
         }
     }
     conv2(t, &format!("{p}.conv_out.conv"), 2, 8, 3);
+    // The encoder (audio to video, IC-LoRA's source audio): the stereo mel at 8, 16, 32 channels,
+    // halved twice along the mel bins and time, to 2 z channels (and as many log-variances) of 4
+    // bins. Its own generator: the other tensors keep their values.
+    let rng = std::mem::replace(&mut t.rng, Rng(77));
+    let p = "audio_vae.encoder";
+    conv2(t, &format!("{p}.conv_in.conv"), 8, 2, 3);
+    let mut cin = 8;
+    for level in 0..3 {
+        let co = 8 << level;
+        let bp = format!("{p}.down.{level}.block.0");
+        conv2(t, &format!("{bp}.conv1.conv"), co, cin, 3);
+        conv2(t, &format!("{bp}.conv2.conv"), co, co, 3);
+        if cin != co {
+            conv2(t, &format!("{bp}.nin_shortcut.conv"), co, cin, 1);
+        }
+        cin = co;
+        if level != 2 {
+            conv2(t, &format!("{p}.down.{level}.downsample.conv"), co, co, 3);
+        }
+    }
+    for b in ["block_1", "block_2"] {
+        conv2(t, &format!("{p}.mid.{b}.conv1.conv"), 32, 32, 3);
+        conv2(t, &format!("{p}.mid.{b}.conv2.conv"), 32, 32, 3);
+    }
+    conv2(t, &format!("{p}.conv_out.conv"), 4, 32, 3);
+    t.rng = rng;
     generator(t, "vocoder.vocoder", 32, &[5, 4, 8], &[11, 8, 16], 2 * mels, false);
     generator(t, "vocoder.bwe_generator", 16, &[3, 8], &[7, 16], 2 * mels, false);
     let nf = n_fft / 2 + 1;
@@ -988,6 +1014,51 @@ mod tests {
         assert_eq!(ic.frames, pipe.generate(&p, &mut progress).unwrap().frames);
         p.stage2_ic_lora = true;
         assert_ne!(ic.frames, pipe.generate(&p, &mut progress).unwrap().frames);
+        p.stage2_ic_lora = false;
+        // The references' attention: a strength below 1 changes the video; a mask video of
+        // zeros is strength 0 (the same mask), a constant mask the strength's own value.
+        p.ic_attention_strength = 0.5;
+        let half = pipe.generate(&p, &mut progress).unwrap();
+        assert_ne!(half.frames, ic.frames);
+        p.ic_attention_strength = 0.0;
+        let none = pipe.generate(&p, &mut progress).unwrap();
+        assert_ne!(none.frames, half.frames);
+        let mask = |v: u8| super::super::VideoInput {
+            frames: vec![vec![v; 32 * 32 * 3]; 9],
+            width: 32,
+            height: 32,
+            fps: 24.0,
+            ..Default::default()
+        };
+        p.ic_attention_strength = 1.0;
+        p.ic_attention_mask = Some(mask(0));
+        assert_eq!(pipe.generate(&p, &mut progress).unwrap().frames, none.frames);
+        p.ic_attention_mask = Some(mask(255));
+        p.ic_attention_strength = 0.5;
+        assert_eq!(pipe.generate(&p, &mut progress).unwrap().frames, half.frames);
+        p.ic_attention_mask = None;
+        p.ic_attention_strength = 1.0;
+        // Source audio: stage 1's frozen target; refined in stage 2 (decoded), or kept as it is
+        // (`ic_keep_audio`: the source's waveform itself).
+        let rate = 48000;
+        let src = super::super::AudioInput {
+            channels: vec![(0..rate).map(|i| ((i as f32) * 0.01).sin() * 0.3).collect(); 2],
+            rate: rate as u32,
+        };
+        p.audio_input = Some(src.clone());
+        let refined = pipe.generate(&p, &mut progress).unwrap();
+        let a = refined.audio.as_ref().unwrap();
+        assert_ne!(a.channels[0][..100], src.channels[0][..100]);
+        p.ic_keep_audio = true;
+        let kept = pipe.generate(&p, &mut progress).unwrap();
+        let k = kept.audio.as_ref().unwrap();
+        assert_eq!(k.channels[0], src.channels[0][..k.channels[0].len()]);
+        assert_eq!(k.channels[0].len(), 9 * rate / 24);
+        // Too short a source is refused.
+        p.audio_input = Some(src.window(0.0, Some(0.1)));
+        assert!(pipe.generate(&p, &mut progress).is_err());
+        p.audio_input = None;
+        p.ic_keep_audio = false;
         // Without the IC-LoRA, or at a size the downscale factor does not divide: refused.
         assert!(bare.generate(&p, &mut progress).is_err());
         (p.width, p.height) = (192, 128);

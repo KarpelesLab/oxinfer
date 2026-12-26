@@ -12,8 +12,9 @@
 //! with the spatial axes times the downscale factor and time at the reference's rate, shifted so
 //! the last patch ends with the clip's.
 //!
-//! Not done: the attention masks (`--conditioning-attention-mask`, a strength below 1), the
-//! tiled stages, EXR / HDR references, the source audio.
+//! The references' attention with the clip's rows (`ConditioningItemAttentionStrengthWrapper`):
+//! `--conditioning-attention-strength S` scales it, `--conditioning-attention-mask FILE[:S]` per
+//! row by a grayscale mask video ([`latent_mask`], [`crate::ltx::dit::SelfMask`]).
 
 use super::vae::{Vid, VideoEncoder};
 use super::{Image, SPACE_SCALE, TIME_SCALE, VideoInput, resize_center_crop};
@@ -109,6 +110,66 @@ pub fn reference_rows(
     Ok((z.data, (z.t, z.h, z.w)))
 }
 
+/// `_load_mask_video`: the first `frames` of a mask video resized and center-cropped to `w x h`
+/// as the references are, the mean of its channels mapped from `[-1, 1]` to `[0, 1]`: `[f, h, w]`
+/// and its frame count.
+pub fn mask_pixels(mask: &VideoInput, frames: usize, w: usize, h: usize) -> Result<(Vec<f32>, usize)> {
+    let v = reference_frames(mask, frames, w, h, 1)?;
+    let px = v
+        .data
+        .chunks(3)
+        .map(|c| (((c[0] + c[1] + c[2]) / 3.0 + 1.0) / 2.0).clamp(0.0, 1.0))
+        .collect();
+    Ok((px, v.t))
+}
+
+/// `downsample_mask_video_to_latent`: the pixel mask (`[f, h, w]`) over a reference's latent grid
+/// `(lt, lh, lw)`: each frame area-averaged to `lh x lw` (`interpolate(mode="area")`), the first
+/// frame alone, then the rest in groups of `(f - 1) / (lt - 1)` frames averaged; one weight per
+/// latent row.
+pub fn latent_mask(px: &[f32], (f, h, w): (usize, usize, usize), (lt, lh, lw): (usize, usize, usize)) -> Result<Vec<f32>> {
+    if f == 0 || px.len() != f * h * w {
+        bail!("IC-LoRA attention mask: {} values for {f} frames of {w}x{h}", px.len());
+    }
+    // Adaptive average pooling: output i over inputs floor(i n / m) .. ceil((i + 1) n / m).
+    let span = |i: usize, n: usize, m: usize| (i * n / m, ((i + 1) * n).div_ceil(m));
+    let mut area = vec![0f32; f * lh * lw];
+    for k in 0..f {
+        let fr = &px[k * h * w..(k + 1) * h * w];
+        for y in 0..lh {
+            let (y0, y1) = span(y, h, lh);
+            for x in 0..lw {
+                let (x0, x1) = span(x, w, lw);
+                let mut s = 0f32;
+                for yy in y0..y1 {
+                    s += fr[yy * w + x0..yy * w + x1].iter().sum::<f32>();
+                }
+                area[(k * lh + y) * lw + x] = s / ((y1 - y0) * (x1 - x0)) as f32;
+            }
+        }
+    }
+    let plane = lh * lw;
+    let mut out = area[..plane].to_vec();
+    if f > 1 && lt > 1 {
+        if !(f - 1).is_multiple_of(lt - 1) {
+            bail!(
+                "IC-LoRA attention mask: {f} frames are not compatible with {lt} latent frames ((frames - 1) must be divisible by {})",
+                lt - 1
+            );
+        }
+        let t = (f - 1) / (lt - 1);
+        for g in 0..lt - 1 {
+            for i in 0..plane {
+                let s: f32 = (0..t).map(|j| area[(1 + g * t + j) * plane + i]).sum();
+                out.push(s / t as f32);
+            }
+        }
+    } else if lt > 1 {
+        bail!("IC-LoRA attention mask: one frame for {lt} latent frames");
+    }
+    Ok(out)
+}
+
 /// `VideoConditionByReferenceLatent.apply_to`'s positions (`[t, y, x]` per row, the middle of
 /// each patch) of a reference's `(lt, lh, lw)` latent grid: the pixel bounds with the causal
 /// fix, time over `fps / temporal` and (`temporal` above 1) moved back by `temporal - 1` of the
@@ -138,6 +199,26 @@ pub fn reference_positions(lt: usize, lh: usize, lw: usize, fps: f32, scale: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The latent mask: area means, the first frame alone, then groups of frames.
+    #[test]
+    fn latent_mask_pools_as_the_reference() {
+        // 3 frames of 4 x 4 onto 2 latent frames of 2 x 2: frame 0, then frames 1 and 2 averaged.
+        let mut px = vec![0f32; 3 * 16];
+        px[0] = 1.0; // frame 0, pixel (0, 0): a quarter of latent (0, 0)
+        px[16 + 5] = 1.0; // frame 1, pixel (1, 1): latent (0, 0) of the second group
+        px[32..48].fill(0.5);
+        let m = latent_mask(&px, (3, 4, 4), (2, 2, 2)).unwrap();
+        assert_eq!(m.len(), 8);
+        assert_eq!(m[0], 0.25);
+        assert_eq!(&m[1..4], &[0.0, 0.0, 0.0]);
+        assert!((m[4] - (0.25 + 0.5) / 2.0).abs() < 1e-7, "{}", m[4]);
+        assert_eq!(m[5], 0.25);
+        // Upsampling by area repeats (output 0..3 of 2 inputs: windows [0, 1), [0, 2), [1, 2)).
+        let m = latent_mask(&[0.0, 1.0], (1, 1, 2), (1, 1, 3)).unwrap();
+        assert_eq!(m, vec![0.0, 0.5, 1.0]);
+        assert!(latent_mask(&[0.0; 4 * 4], (4, 2, 2), (3, 1, 1)).is_err());
+    }
 
     /// At scale 1 and the clip's rate the positions are the clip's own.
     #[test]

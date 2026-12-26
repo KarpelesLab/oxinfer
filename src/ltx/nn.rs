@@ -134,6 +134,113 @@ pub(crate) fn attention(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, h
     out
 }
 
+/// A self-attention mask of the video rows in the block form `build_attention_mask` gives the
+/// reference's (`ConditioningItemAttentionStrengthWrapper`: IC-LoRA's
+/// `--conditioning-attention-mask` and attention strengths below 1): the clip's rows (group 0),
+/// the conditioning rows appended before the first masked item (group 1: full attention with the
+/// clip and among themselves), then each item appended from the first masked one on (groups 2,
+/// 3, ...: full attention within the item, `weight` of each row with the clip's rows, none with
+/// any other conditioning rows). The scores get `ln(mask)` (none where it is 0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelfMask {
+    pub group: Vec<u32>,
+    /// Per row: its weight with the clip's rows (rows of groups 0 and 1: 1).
+    pub weight: Vec<f32>,
+}
+
+/// The finite stand-in for `ln 0` (the reference's `finfo.min`): no weight after the softmax.
+const MASKED: f32 = -1e30;
+
+impl SelfMask {
+    /// The mask of `clip` rows followed by conditioning items of `(rows, weights)` (none: no mask
+    /// of its own; else one weight per row, or one for all of them), as the reference builds it
+    /// item by item; none when no item has weights.
+    pub fn build(clip: usize, items: &[(usize, Option<Vec<f32>>)]) -> Option<Self> {
+        let first = items.iter().position(|(_, w)| w.is_some())?;
+        let mut group = vec![0u32; clip];
+        let mut weight = vec![1f32; clip];
+        for (i, (n, w)) in items.iter().enumerate() {
+            let g = if i < first { 1 } else { 2 + (i - first) as u32 };
+            group.extend(std::iter::repeat_n(g, *n));
+            match w {
+                Some(w) if w.len() == *n => weight.extend_from_slice(w),
+                Some(w) => weight.extend(std::iter::repeat_n(w.first().copied().unwrap_or(1.0), *n)),
+                None => weight.extend(std::iter::repeat_n(1.0, *n)),
+            }
+        }
+        Some(Self { group, weight })
+    }
+
+    /// The mask's value between rows `i` and `j` (tests).
+    pub fn value(&self, i: usize, j: usize) -> f32 {
+        let (gi, gj) = (self.group[i], self.group[j]);
+        if gi == gj || (gi <= 1 && gj <= 1) {
+            1.0
+        } else if gi == 0 && gj >= 2 {
+            self.weight[j]
+        } else if gj == 0 && gi >= 2 {
+            self.weight[i]
+        } else {
+            0.0
+        }
+    }
+
+    /// The rows `keep` (in order) of the mask (a tile's).
+    pub fn select(&self, keep: &[usize]) -> Self {
+        Self {
+            group: keep.iter().map(|&r| self.group[r]).collect(),
+            weight: keep.iter().map(|&r| self.weight[r]).collect(),
+        }
+    }
+}
+
+fn ln_mask(w: f32) -> f32 {
+    if w > 0.0 { w.max(f32::MIN_POSITIVE).ln() } else { MASKED }
+}
+
+/// Self-attention of `n` rows under `m` (`softmax(q k^T / sqrt(hd) + ln mask) v`), by groups of
+/// queries: the clip's attend every row with a per-key bias (`ln weight` of the masked items'
+/// rows), group 1's the rows of groups 0 and 1, an item's rows the clip's (`ln` of the query's
+/// weight: a rank-one bias) and their own.
+pub(crate) fn attention_masked(q: &[f32], k: &[f32], v: &[f32], n: usize, heads: usize, hd: usize, m: &SelfMask) -> Vec<f32> {
+    let d = heads * hd;
+    let mut out = vec![0f32; n * d];
+    let gather = |x: &[f32], rows: &[usize]| -> Vec<f32> { rows.iter().flat_map(|&r| x[r * d..(r + 1) * d].iter().copied()).collect() };
+    let mut groups: Vec<u32> = m.group.clone();
+    groups.sort_unstable();
+    groups.dedup();
+    for &g in &groups {
+        let qrows: Vec<usize> = (0..n).filter(|&r| m.group[r] == g).collect();
+        let qg = gather(q, &qrows);
+        let o = if g == 0 {
+            let kb: Vec<f32> = (0..n).map(|j| if m.group[j] >= 2 { ln_mask(m.weight[j]) } else { 0.0 }).collect();
+            crate::sd::ops::attention_bias(&qg, k, v, qrows.len(), n, heads, hd, &vec![1.0; qrows.len()], &kb)
+        } else if g == 1 {
+            let krows: Vec<usize> = (0..n).filter(|&r| m.group[r] <= 1).collect();
+            attention(&qg, &gather(k, &krows), &gather(v, &krows), qrows.len(), krows.len(), heads, hd)
+        } else {
+            let krows: Vec<usize> = (0..n).filter(|&r| m.group[r] == 0 || m.group[r] == g).collect();
+            let qb: Vec<f32> = qrows.iter().map(|&r| ln_mask(m.weight[r])).collect();
+            let kb: Vec<f32> = krows.iter().map(|&r| if m.group[r] == 0 { 1.0 } else { 0.0 }).collect();
+            crate::sd::ops::attention_bias(
+                &qg,
+                &gather(k, &krows),
+                &gather(v, &krows),
+                qrows.len(),
+                krows.len(),
+                heads,
+                hd,
+                &qb,
+                &kb,
+            )
+        };
+        for (i, &r) in qrows.iter().enumerate() {
+            out[r * d..(r + 1) * d].copy_from_slice(&o[i * d..(i + 1) * d]);
+        }
+    }
+    out
+}
+
 fn vec_f32(f: &ModelFiles, name: &str, n: usize) -> Result<Vec<f32>> {
     let v = f.f32(name)?;
     if v.len() != n {
@@ -188,6 +295,19 @@ impl<'a> Attn<'a> {
     /// Attention of `x` (`[n, q_dim]`) over `ctx` (`[nk, ctx_dim]`; none: self-attention), the
     /// queries rotated by `pe` and the keys by `k_pe` (else `pe`).
     pub fn forward(&self, x: &[f32], n: usize, ctx: Option<(&[f32], usize)>, pe: Option<&Rope>, k_pe: Option<&Rope>) -> Vec<f32> {
+        self.forward_masked(x, n, ctx, pe, k_pe, None)
+    }
+
+    /// [`Self::forward`] with a self-attention mask (`ctx` none).
+    pub fn forward_masked(
+        &self,
+        x: &[f32],
+        n: usize,
+        ctx: Option<(&[f32], usize)>,
+        pe: Option<&Rope>,
+        k_pe: Option<&Rope>,
+        mask: Option<&SelfMask>,
+    ) -> Vec<f32> {
         let inner = self.heads * self.hd;
         let (mut q, mut k, v, nk) = match ctx {
             None => {
@@ -209,7 +329,10 @@ impl<'a> Attn<'a> {
             pe.apply(&mut q, self.heads, self.hd);
             k_pe.unwrap_or(pe).apply(&mut k, self.heads, self.hd);
         }
-        let mut out = attention(&q, &k, &v, n, nk, self.heads, self.hd);
+        let mut out = match mask {
+            Some(m) if ctx.is_none() => attention_masked(&q, &k, &v, n, self.heads, self.hd, m),
+            _ => attention(&q, &k, &v, n, nk, self.heads, self.hd),
+        };
         drop((q, k, v));
         if let Some(g) = &self.gate {
             let logits = g.forward(x, n);
@@ -317,5 +440,54 @@ impl<'a> AdaSingle<'a> {
         let emb = self.l2.forward(&h, 1);
         let act: Vec<f32> = emb.iter().map(|&v| crate::sd::ops::silu(v)).collect();
         (self.lin.forward(&act, 1), emb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The masked attention by groups against the dense form: softmax of the scaled scores plus
+    /// `ln mask` (`build_attention_mask`'s blocks, the reference's additive bias).
+    #[test]
+    fn masked_attention_matches_the_dense_mask() {
+        let (heads, hd) = (2, 8);
+        let d = heads * hd;
+        // 6 clip rows, an image guide (2 rows, before any mask: group 1), a masked reference (3
+        // rows, per-row weights, one 0), an unmasked one after it (2 rows: weight 1).
+        let m = SelfMask::build(6, &[(2, None), (3, Some(vec![0.5, 0.0, 0.9])), (2, None)]).unwrap();
+        let n = m.group.len();
+        assert_eq!(n, 13);
+        assert_eq!(m.value(0, 6), 1.0);
+        assert_eq!(m.value(6, 8), 0.0);
+        assert_eq!(m.value(0, 8), 0.5);
+        assert_eq!(m.value(9, 1), 0.0);
+        assert_eq!(m.value(11, 3), 1.0);
+        assert_eq!(m.value(11, 8), 0.0);
+        let mut rng = crate::sd::ops::Rng::new(3);
+        let (q, k, v) = (rng.normals(n * d), rng.normals(n * d), rng.normals(n * d));
+        let got = attention_masked(&q, &k, &v, n, heads, hd, &m);
+        let scale = 1.0 / (hd as f64).sqrt();
+        for i in 0..n {
+            for h in 0..heads {
+                let s: Vec<f64> = (0..n)
+                    .map(|j| {
+                        let dot: f64 = (0..hd).map(|c| (q[i * d + h * hd + c] * k[j * d + h * hd + c]) as f64).sum();
+                        let w = m.value(i, j) as f64;
+                        if w > 0.0 { dot * scale + w.ln() } else { f64::NEG_INFINITY }
+                    })
+                    .collect();
+                let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let e: Vec<f64> = s.iter().map(|x| (x - mx).exp()).collect();
+                let z: f64 = e.iter().sum();
+                for c in 0..hd {
+                    let want: f64 = (0..n).map(|j| e[j] / z * v[j * d + h * hd + c] as f64).sum();
+                    let g = got[i * d + h * hd + c] as f64;
+                    assert!((g - want).abs() < 1e-5, "row {i} head {h} ch {c}: {g} vs {want}");
+                }
+            }
+        }
+        // No masked item: no mask.
+        assert!(SelfMask::build(6, &[(2, None)]).is_none());
     }
 }

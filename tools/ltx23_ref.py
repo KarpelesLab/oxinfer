@@ -8,6 +8,9 @@ usage: python tools/ltx23_ref.py PART CKPT OUT [ARGS]
   transformer, whose modules cast some inputs to the weights' dtype: use REF_STREAM there; the
   Gemma 3 states of `text` are computed so and match float64 to float32 rounding)
   dit CKPT OUT [BLOCKS]          two transformer blocks (and the STG / isolated passes)
+  tinycfg TINY REAL OUT          oxinfer's tiny transformer file with REAL's config resized to it
+  ditmask CKPT OUT               the transformer over a clip with IC-LoRA's conditioning items and
+                                 the attention mask their wrappers build (`ltx_check dit` reads it)
   conn CKPT GEMMA OUT            the text connectors (EmbeddingsProcessor.create_embeddings)
   text CKPT GEMMA OUT PROMPT     Gemma 3 hidden states, features and connectors of a prompt
   feat CKPT GEMMA OUT            `text`'s features and connectors from its saved states
@@ -324,6 +327,93 @@ def dit_run(model, out: Path, nb: int) -> None:
     (out / "meta.json").write_text(
         json.dumps({"lt": lt, "lh": lh, "lw": lw, "na": na, "fps": fps, "sigma": sigma, "blocks": nb})
     )
+
+
+def tiny_config(tiny: str, real: str, out: str) -> None:
+    """`tiny` (oxinfer's `ltx::tiny` transformer: 2 blocks) with the transformer config of the real
+    checkpoint `real` (LTX-2.3's: gated attention, cross-attention AdaLN, ...) resized to it, as
+    `out`: the reference builds its own model from that file."""
+    from safetensors.torch import save_file
+
+    rc = metadata(real)["config"]
+    with safe_open(tiny, framework="pt") as f:
+        tc = json.loads(f.metadata()["config"])["transformer"]
+        ts = {k: f.get_tensor(k) for k in f.keys()}
+    c = copy.deepcopy(rc)
+    for k in ("num_layers", "num_attention_heads", "attention_head_dim", "audio_num_attention_heads",
+              "audio_attention_head_dim", "in_channels", "out_channels", "audio_in_channels", "audio_out_channels",
+              "cross_attention_dim", "audio_cross_attention_dim", "connector_num_layers", "connector_num_attention_heads",
+              "connector_attention_head_dim", "audio_connector_num_attention_heads", "audio_connector_attention_head_dim",
+              "connector_num_learnable_registers"):
+        if k in tc:
+            c["transformer"][k] = tc[k]
+    c["transformer"]["caption_channels"] = tc["cross_attention_dim"]
+    save_file(ts, out, metadata={"config": json.dumps(c), "model_version": "2.3.0"})
+
+
+def dit_mask(ckpt: str, out: Path) -> None:
+    """The transformer (all its blocks, float32) over a clip's rows with IC-LoRA's conditioning
+    items appended through the reference's own classes: a keyframe guide (no mask), a reference
+    at half the size wrapped in `ConditioningItemAttentionStrengthWrapper` with a per-row mask
+    (zeros among it), a second reference without a mask after it; the self-attention mask the
+    wrappers build (`modality.attention_mask`). Dumps the rows, timesteps, positions (middles),
+    contexts, outputs, and the items (`mask_items.json`) oxinfer builds its mask from."""
+    from ltx_core.components.patchifiers import AudioPatchifier, VideoLatentPatchifier
+    from ltx_core.conditioning import ConditioningItemAttentionStrengthWrapper, VideoConditionByReferenceLatent
+    from ltx_core.conditioning.types.keyframe_cond import VideoConditionByKeyframeIndex
+    from ltx_core.model.transformer.modality import Modality, TokenTimesteps
+    from ltx_core.tools import AudioLatentTools, VideoLatentTools
+    from ltx_core.types import AudioLatentShape, VideoLatentShape
+
+    md = metadata(ckpt)
+    tc = md["config"]["transformer"]
+    model = stream_model(ckpt, md)
+    ch, ach = tc["in_channels"], tc["audio_in_channels"]
+    d, ad = tc["cross_attention_dim"], tc["audio_cross_attention_dim"]
+    lt, lh, lw, na, fps, sigma = 2, 4, 6, 10, 24.0, 0.8
+    vtools = VideoLatentTools(VideoLatentPatchifier(patch_size=1), VideoLatentShape(1, ch, lt, lh, lw), fps)
+    vs = vtools.create_initial_state("cpu", torch.float32)
+    nclip = lt * lh * lw
+    items = []
+    kf = VideoConditionByKeyframeIndex(torch.randn(1, ch, 1, lh, lw), frame_idx=9, strength=1.0)
+    vs = kf.apply_to(vs, vtools)
+    items.append([lh * lw, None])
+    ref = torch.randn(1, ch, lt, lh // 2, lw // 2)
+    nref = lt * (lh // 2) * (lw // 2)
+    w = torch.rand(1, nref)
+    w[0, ::5] = 0.0
+    vs = ConditioningItemAttentionStrengthWrapper(VideoConditionByReferenceLatent(ref, downscale_factor=2, strength=1.0),
+                                                 attention_mask=w).apply_to(vs, vtools)
+    items.append([nref, w[0].tolist()])
+    ref2 = torch.randn(1, ch, 1, lh // 2, lw // 2)
+    vs = VideoConditionByReferenceLatent(ref2, downscale_factor=2, strength=0.7).apply_to(vs, vtools)
+    items.append([(lh // 2) * (lw // 2), None])
+    nv = vs.latent.shape[1]
+    vx = torch.randn(1, nv, ch)
+    vt = sigma * vs.denoise_mask.tensor[..., 0]
+    atools = AudioLatentTools(AudioPatchifier(patch_size=1), AudioLatentShape(1, ach // 16, na, 16))
+    as_ = atools.create_initial_state("cpu", torch.float32)
+    ax = torch.randn(1, na, ach)
+    at = torch.full((1, na), sigma)
+    vctx, actx = torch.randn(1, 64, d), torch.randn(1, 64, ad)
+    v = Modality(latent=vx, sigma=torch.tensor([sigma]), timesteps=TokenTimesteps(vt), positions=vs.positions,
+                 context=vctx, attention_mask=vs.attention_mask)
+    a = Modality(latent=ax, sigma=torch.tensor([sigma]), timesteps=TokenTimesteps(at), positions=as_.positions, context=actx)
+    vo, ao = model(v, a, None)
+    vo0, _ = model(replace_mod(v, attention_mask=None), a, None)
+    for n, t in (("vx", vx), ("ax", ax), ("vctx", vctx), ("actx", actx), ("vt", vt), ("at", at),
+                 ("vpos", vs.positions[0].mean(-1).T), ("apos", as_.positions[0].mean(-1).T), ("vout", vo), ("aout", ao),
+                 ("vout_nomask", vo0), ("attn_mask", vs.attention_mask)):
+        save(out, n, t)
+    (out / "mask_items.json").write_text(json.dumps(items))
+    (out / "meta.json").write_text(json.dumps({"lt": lt, "lh": lh, "lw": lw, "na": na, "fps": fps, "sigma": sigma,
+                                              "blocks": tc["num_layers"], "rows": nv, "clip": nclip}))
+
+
+def replace_mod(m, **k):
+    import dataclasses
+
+    return dataclasses.replace(m, **k)
 
 
 def processor(ckpt: str, gemma: str):
@@ -705,6 +795,10 @@ if __name__ == "__main__":
     torch.set_num_threads(int(os.environ.get("REF_THREADS", "16")))
     if part == "dit":
         dit(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else 2)
+    elif part == "tinycfg":
+        tiny_config(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif part == "ditmask":
+        dit_mask(sys.argv[2], Path(sys.argv[3]))
     elif part == "conn":
         conn(sys.argv[2], sys.argv[3], Path(sys.argv[4]))
     elif part == "text":

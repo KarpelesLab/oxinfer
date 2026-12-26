@@ -24,6 +24,7 @@
 //! times a row scale, the inputs rotated by the normalized Hadamard transform in groups of 256)
 //! and NVFP4 (`*-nvfp4`) files through [`crate::comfy_quant`].
 
+pub use super::nn::SelfMask;
 use super::nn::{AdaSingle, Attn, Ff, Rope, rms_rows, table};
 use crate::kernels::for_chunks;
 use crate::minimax_h3::dit::DLin;
@@ -671,6 +672,13 @@ impl<'a> Dit<'a> {
 
     /// [`Self::forward`] with attention perturbations (a guidance pass).
     pub fn forward_with(&self, v: &StreamIn, a: &StreamIn, ptb: &Perturb) -> (Vec<f32>, Vec<f32>) {
+        self.forward_masked(v, a, ptb, None)
+    }
+
+    /// [`Self::forward_with`] with a mask on the video self-attention ([`SelfMask`]: IC-LoRA's
+    /// conditioning attention). The device sessions take no mask: with one the blocks run on
+    /// the CPU.
+    pub fn forward_masked(&self, v: &StreamIn, a: &StreamIn, ptb: &Perturb, mask: Option<&SelfMask>) -> (Vec<f32>, Vec<f32>) {
         let cfg = &self.cfg;
         let (d, ad) = (cfg.dim(), cfg.audio_dim());
         let nv = v.x.len() / cfg.in_channels;
@@ -701,7 +709,13 @@ impl<'a> Dit<'a> {
             }
         }
         let mut ax = self.a_patchify.forward(a.x, na);
-        if (nv == 0 && na == 0) || !self.blocks_device(&mut vx, &mut ax, (v, &mv, &vpe, &vcpe), (a, &ma, &ape, &acpe), ptb) {
+        if let Some(m) = mask {
+            assert_eq!(m.group.len(), nv, "the self-attention mask has a row per video row");
+        }
+        if (nv == 0 && na == 0)
+            || mask.is_some()
+            || !self.blocks_device(&mut vx, &mut ax, (v, &mv, &vpe, &vcpe), (a, &ma, &ape, &acpe), ptb)
+        {
             for (i, b) in self.blocks.iter().enumerate() {
                 let skip = (ptb.video_self.has(i), ptb.audio_self.has(i), ptb.cross);
                 self.block(
@@ -711,6 +725,7 @@ impl<'a> Dit<'a> {
                     (v, &mv, &vpe, &vcpe, n_ctx),
                     (a, &ma, &ape, &acpe, na_ctx),
                     skip,
+                    mask,
                 );
             }
         }
@@ -719,7 +734,7 @@ impl<'a> Dit<'a> {
         (vo, ao)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn block(
         &self,
         b: &Block,
@@ -728,12 +743,13 @@ impl<'a> Dit<'a> {
         (v, mv, vpe, vcpe, n_ctx): (&StreamIn, &Mods, &Rope, &Rope, usize),
         (a, ma, ape, acpe, na_ctx): (&StreamIn, &Mods, &Rope, &Rope, usize),
         (skip_v, skip_a, skip_cross): (bool, bool, bool),
+        mask: Option<&SelfMask>,
     ) {
         let eps = self.cfg.eps;
         let (d, ad) = (self.cfg.dim(), self.cfg.audio_dim());
         let (nv, na) = (vx.len() / d, ax.len() / ad);
-        self_and_text(&b.v, vx, nv, d, mv, (vpe, skip_v), v.ctx, n_ctx, eps);
-        self_and_text(&b.a, ax, na, ad, ma, (ape, skip_a), a.ctx, na_ctx, eps);
+        self_and_text(&b.v, vx, nv, d, mv, (vpe, skip_v, mask), v.ctx, n_ctx, eps);
+        self_and_text(&b.a, ax, na, ad, ma, (ape, skip_a, None), a.ctx, na_ctx, eps);
         // Audio-video cross-attention over the streams as they are now.
         if nv > 0 && na > 0 && !skip_cross {
             let vn = rms_rows(vx, d, eps);
@@ -823,7 +839,7 @@ fn self_and_text(
     n: usize,
     dim: usize,
     m: &Mods,
-    (pe, skip): (&Rope, bool),
+    (pe, skip, mask): (&Rope, bool, Option<&SelfMask>),
     ctx: &[f32],
     n_ctx: usize,
     eps: f32,
@@ -843,7 +859,7 @@ fn self_and_text(
     let y = if skip {
         s.attn1.passthrough(&h, n)
     } else {
-        s.attn1.forward(&h, n, None, Some(pe), None)
+        s.attn1.forward_masked(&h, n, None, Some(pe), None, mask)
     };
     gated_add(x, &y, dim, |r| &sets[m.idx[r]][2]);
     // Text cross-attention: rows 6 (shift), 7 (scale), 8 (gate); the context's own shift / scale.

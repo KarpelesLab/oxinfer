@@ -82,6 +82,12 @@ pub struct LtxArgs {
     /// IC-LoRA itself by `--lora`); `--stage-2-ic-lora`: in the second stage too.
     pub video_conditioning: Vec<String>,
     pub stage2_ic_lora: bool,
+    /// `--conditioning-attention-strength S`, `--conditioning-attention-mask FILE[:S]`: the
+    /// references' attention with the clip (IC-LoRA); `--no-refine-audio`: IC-LoRA's later
+    /// stages keep the first stage's audio.
+    pub ic_attention_strength: Option<f32>,
+    pub ic_attention_mask: Option<String>,
+    pub no_refine_audio: bool,
 }
 
 fn floats(v: &str) -> Result<Vec<f32>> {
@@ -134,6 +140,9 @@ impl LtxArgs {
             "--image-crf" => self.image_crf = Some(val()?.parse()?),
             "--video-conditioning" => self.video_conditioning.push(val()?),
             "--stage-2-ic-lora" => self.stage2_ic_lora = true,
+            "--conditioning-attention-strength" => self.ic_attention_strength = Some(val()?.parse()?),
+            "--conditioning-attention-mask" => self.ic_attention_mask = Some(val()?),
+            "--no-refine-audio" => self.no_refine_audio = true,
             // (The release's own enhancer: [`ltx::enhance::DEFAULT_ENHANCER`] for LTX-2.5, the text
             // encoder itself for LTX-2.3.)
             "--enhance-prompt" => self.enhance_prompt = Some(String::new()),
@@ -328,6 +337,22 @@ pub fn run(args: &Args) -> Result<()> {
             .push(ltx::ic_lora::Reference::new(ltx::VideoInput::load(Path::new(f))?, strength));
     }
     p.stage2_ic_lora = a.stage2_ic_lora;
+    if let Some(m) = &a.ic_attention_mask {
+        // FILE[:STRENGTH] (the reference's MASK_PATH STRENGTH; the strength times the mask).
+        let (f, strength) = match m.rsplit_once(':') {
+            Some((f, s)) if s.parse::<f32>().is_ok() => (f, s.parse::<f32>()?),
+            _ => (m.as_str(), 1.0),
+        };
+        p.ic_attention_mask = Some(ltx::VideoInput::load(Path::new(f))?);
+        p.ic_attention_strength = strength;
+    }
+    if let Some(s) = a.ic_attention_strength {
+        p.ic_attention_strength = s;
+    }
+    if !(0.0..=1.0).contains(&p.ic_attention_strength) {
+        bail!("the conditioning attention strength must be in [0, 1]");
+    }
+    p.ic_keep_audio = a.no_refine_audio;
     p.image_crf = a.image_crf;
     p.enhance_prompt = a.enhance_prompt.clone();
     if let Some(s) = &a.stage2_sigmas {

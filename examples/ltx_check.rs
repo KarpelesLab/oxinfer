@@ -92,7 +92,16 @@ fn main() -> Result<()> {
                 }
             }
             dit.truncate_blocks(u("blocks"));
-            let pos = ltx::video_positions(lt, lh, lw, fps);
+            // `ltx23_ref.py ditmask`: conditioning rows after the clip's, their positions and
+            // the items the attention mask is built from in the dump.
+            let items: Option<Vec<(usize, Option<Vec<f32>>)>> = match std::fs::read(dir.join("mask_items.json")) {
+                Ok(b) => Some(serde_json::from_slice(&b)?),
+                Err(_) => None,
+            };
+            let pos = match &items {
+                Some(_) => r("vpos")?,
+                None => ltx::video_positions(lt, lh, lw, fps),
+            };
             compare("video positions", &pos, &r("vpos")?);
             let apos = ltx::audio_positions(u("na"));
             compare("audio positions", &apos, &r("apos")?);
@@ -151,6 +160,38 @@ fn main() -> Result<()> {
                 },
             );
             println!("forward {:.2}s", t0.elapsed().as_secs_f64());
+            if let Some(items) = &items {
+                compare(
+                    "video velocity without the mask (against the reference's without)",
+                    &vo,
+                    &r("vout_nomask")?,
+                );
+                let mask = ltx::dit::SelfMask::build(lt * lh * lw, items).context("no masked item")?;
+                let si = |x, t, pos, ctx| ltx::dit::StreamIn {
+                    x,
+                    t,
+                    sigma,
+                    pos,
+                    ctx,
+                    keyframe_rows: lh * lw,
+                    slot_rows: 0..0,
+                    t64: None,
+                    sigma64: None,
+                };
+                let (vo, ao) = dit.forward_masked(
+                    &si(&vx, &vt, &pos, &vctx),
+                    &si(&ax, &at, &apos, &actx),
+                    &ltx::dit::Perturb::default(),
+                    Some(&mask),
+                );
+                compare("video velocity, masked", &vo, &r("vout")?);
+                compare("audio velocity, masked", &ao, &r("aout")?);
+                // The dense mask against the reference's.
+                let n = mask.group.len();
+                let dense: Vec<f32> = (0..n * n).map(|k| mask.value(k / n, k % n)).collect();
+                compare("attention mask", &dense, &r("attn_mask")?);
+                return Ok(());
+            }
             compare("video velocity", &vo, &r("vout")?);
             compare("audio velocity", &ao, &r("aout")?);
             // LTX_SAVE=DIR: this run's velocities as DIR/vout.f32, DIR/aout.f32 (another run's
@@ -213,6 +254,11 @@ fn main() -> Result<()> {
                 compare("video velocity, isolated pass", &vo, &r("vout_mod")?);
                 compare("audio velocity, isolated pass", &ao, &r("aout_mod")?);
             }
+        }
+        "tiny23" => {
+            // ltx_check tiny23 OUT DIR: a tiny random LTX-2.3 transformer (2 blocks, video 64 wide
+            // in 2 heads, audio 32) for `ltx23_ref.py tinycfg`.
+            ltx::tiny::write_dit_sized(file, true, (64, 2, 32, 32))?;
         }
         "crf" => {
             // ltx_check crf IMAGE QP OUT_DIR: the image cropped to even sides, through H.264 at

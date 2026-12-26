@@ -52,7 +52,7 @@ use crate::safetensors::ModelFiles;
 pub use crate::sd::Image;
 use anyhow::{Context, Result, bail};
 pub use diffvae::DiffDecoder;
-use dit::{Dit, Perturb, StreamIn};
+use dit::{Dit, Perturb, SelfMask, StreamIn};
 pub use guidance::{DEFAULT_NEGATIVE_PROMPT, Guidance, GuidanceMode, GuiderParams};
 pub use inputs::{AudioInput, Retake, VideoInput};
 use std::path::{Path, PathBuf};
@@ -576,6 +576,17 @@ pub struct Params {
     pub references: Vec<ic_lora::Reference>,
     /// `--stage-2-ic-lora`: the LoRAs and the references in the second stage too.
     pub stage2_ic_lora: bool,
+    /// IC-LoRA: the references' attention with the clip's rows (`conditioning_attention_strength`:
+    /// 1 full, 0 none), times [`Self::ic_attention_mask`]'s values when there is one.
+    pub ic_attention_strength: f32,
+    /// IC-LoRA: a grayscale mask video of that attention per region and frame
+    /// (`--conditioning-attention-mask`: read at the first stage's size, [`ic_lora::latent_mask`]).
+    pub ic_attention_mask: Option<VideoInput>,
+    /// IC-LoRA (`--no-refine-audio`): the stages after the first keep the audio as the first left
+    /// it (with [`Self::audio_input`], the source's waveform is the soundtrack); else they denoise
+    /// it again (the reference's `refine_audio`, true by default). [`Self::audio_input`] with
+    /// references is the first stage's frozen target audio (`ICLoraPipeline`'s `audio`).
+    pub ic_keep_audio: bool,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -631,6 +642,9 @@ impl Params {
             distilled_lora_strengths: None,
             references: Vec::new(),
             stage2_ic_lora: false,
+            ic_attention_strength: 1.0,
+            ic_attention_mask: None,
+            ic_keep_audio: false,
             cancel: None,
         }
     }
@@ -892,6 +906,8 @@ struct Run<'a> {
     /// Generated keyframe slot rows (they get the keyframe embedding).
     slots: std::ops::Range<usize>,
     sampler: Sampler,
+    /// The video self-attention mask (IC-LoRA's conditioning attention).
+    mask: Option<&'a SelfMask>,
 }
 
 /// `get_res2s_coefficients(h, c2)`: `(a21, b1, b2)` from the phi functions of `-h c2` and `-h`.
@@ -1192,7 +1208,7 @@ impl Pipeline {
         let (vt64, at64) = (t64(video, fv), t64(audio, fa));
         // One transformer pass: both streams' denoised rows (`X0Model`: `x - t v`).
         let pass = |c: &PromptContext, ptb: &Perturb| -> (Vec<f32>, Vec<f32>) {
-            let (vv, av) = self.dit.forward_with(
+            let (vv, av) = self.dit.forward_masked(
                 &StreamIn {
                     x: &video.x,
                     t: &vt,
@@ -1216,6 +1232,7 @@ impl Pipeline {
                     sigma64: s64.filter(|_| !fa),
                 },
                 ptb,
+                run.mask,
             );
             let x0 = |st: &State, v: &[f32], t: &[f32]| -> Vec<f32> {
                 let w = st.width;
@@ -1542,10 +1559,30 @@ impl Pipeline {
         // Audio to video: the clip's length from the audio when not given (`num_frames_from_audio_duration`),
         // the audio clipped to the clip, and the negative pass on the prompt's audio context (the
         // audio guider has no negative context).
+        // IC-LoRA with source audio (`ICLoraPipeline`'s `audio`): stage 1's frozen target audio for
+        // a clip of the requested length (121 frames without one), which it must cover.
+        let ic = !p.references.is_empty();
         let source = p.audio_input.as_ref().map(|a| {
-            let frames = p.frames.unwrap_or_else(|| ((a.duration() * p.fps as f64) as usize).clamp(1, 1024));
+            let frames = match (ic, p.frames) {
+                (true, f) => f.unwrap_or(DEFAULT_FRAMES),
+                (false, Some(f)) => f,
+                (false, None) => ((a.duration() * p.fps as f64) as usize).clamp(1, 1024),
+            };
             (a.window(0.0, Some(snap_frames(frames) as f64 / p.fps as f64)), snap_frames(frames))
         });
+        if ic && let Some((a, frames)) = &source {
+            // `_validate_source_audio`: compared on the 25 per second audio latent grid.
+            let have = (a.duration() * AUDIO_LATENTS_PER_SECOND).round() as usize;
+            let need = audio_latents(*frames, p.fps);
+            if have < need {
+                bail!(
+                    "{}: the source audio is {:.2} s long, shorter than the {:.2} s clip (pass longer audio, an earlier start or fewer frames)",
+                    self.name(),
+                    a.duration(),
+                    *frames as f64 / p.fps as f64
+                );
+            }
+        }
         let neg_a2v;
         let neg = match (&source, neg) {
             (Some(_), Some(n)) => {
@@ -1634,17 +1671,38 @@ impl Pipeline {
             if self.paths.loras.is_empty() {
                 bail!("{}: reference videos (IC-LoRA) need the IC-LoRA (--lora FILE)", self.name());
             }
-            if rounds > 0 || guidance.is_some() || source.is_some() {
+            if rounds > 0 || guidance.is_some() {
                 bail!(
-                    "{}: IC-LoRA reference videos run in the distilled pipeline only (no guidance, temporal rounds or source audio)",
+                    "{}: IC-LoRA reference videos run in the distilled pipeline only (no guidance or temporal rounds)",
                     self.name()
                 );
             }
         }
-        // IC-LoRA: each reference's rows appended (clean at its strength) for a stage at `w x h`,
-        // their positions returned.
-        let reference_rows = |st: &mut State, w: usize, h: usize| -> Result<Vec<f32>> {
+        if !(0.0..=1.0).contains(&p.ic_attention_strength) {
+            bail!(
+                "{}: the conditioning attention strength must be in [0, 1], got {}",
+                self.name(),
+                p.ic_attention_strength
+            );
+        }
+        // IC-LoRA's attention mask (`_load_mask_video`: at the first stage's size, the clip's frames).
+        let (w1, h1) = if p.two_stage {
+            (p.width * rd / rn, p.height * rd / rn)
+        } else {
+            (p.width, p.height)
+        };
+        let mask_px = match &p.ic_attention_mask {
+            Some(m) if !p.references.is_empty() => Some(ic_lora::mask_pixels(m, frames, w1, h1)?),
+            _ => None,
+        };
+        // IC-LoRA: each reference's rows appended (clean at its strength) for a stage at `w x h`
+        // after the clip's `clip` rows; their positions returned, and the self-attention mask
+        // when the references' attention is masked or below 1 (`append_ic_lora_reference_video_conditionings`).
+        let reference_rows = |st: &mut State, w: usize, h: usize, clip: usize| -> Result<(Vec<f32>, Option<SelfMask>)> {
             let mut pos = Vec::new();
+            let (lh, lw) = (h / SPACE_SCALE, w / SPACE_SCALE);
+            // The image guides appended before (no mask of their own).
+            let mut items: Vec<(usize, Option<Vec<f32>>)> = p.images.iter().filter(|im| im.frame != 0).map(|_| (lh * lw, None)).collect();
             if let Some(enc) = &encoder {
                 for r in &p.references {
                     let (rows, (rt, rh, rw)) = ic_lora::reference_rows(enc, &r.video, frames, (w, h), self.reference_factors)?;
@@ -1654,9 +1712,18 @@ impl Pipeline {
                     st.mask.extend(std::iter::repeat_n(1.0 - r.strength, n));
                     let (s, tf) = self.reference_factors;
                     pos.extend(ic_lora::reference_positions(rt, rh, rw, cfps, s, tf));
+                    let weights = match &mask_px {
+                        Some((px, f)) => {
+                            let m = ic_lora::latent_mask(px, (*f, h1, w1), (rt, rh, rw))?;
+                            Some(m.into_iter().map(|v| v * p.ic_attention_strength).collect())
+                        }
+                        None if p.ic_attention_strength < 1.0 => Some(vec![p.ic_attention_strength]),
+                        None => None,
+                    };
+                    items.push((n, weights));
                 }
             }
-            Ok(pos)
+            Ok((pos, SelfMask::build(clip, &items)))
         };
         let t1 = Instant::now();
         // Conditioning: an image for frame 0 replaces the first latent frame's rows
@@ -1712,15 +1779,10 @@ impl Pipeline {
             st.clean.truncate(rows * c);
             st.mask.truncate(rows);
         };
-        let (w1, h1) = if p.two_stage {
-            (p.width * rd / rn, p.height * rd / rn)
-        } else {
-            (p.width, p.height)
-        };
         let (lh, lw) = (h1 / SPACE_SCALE, w1 / SPACE_SCALE);
         let mut video = State::zeros(lt * lh * lw, c);
         condition(&mut video, w1, h1);
-        let ref_pos1 = reference_rows(&mut video, w1, h1)?;
+        let (ref_pos1, attn1) = reference_rows(&mut video, w1, h1, lt * lh * lw)?;
         let slots1 = if rounds > 0 {
             add_slots(&mut video, keyframes_at.len(), lh * lw, None)
         } else {
@@ -1805,6 +1867,7 @@ impl Pipeline {
                 pos: pos1.as_deref(),
                 slots: slots1.clone(),
                 sampler: p.sampler,
+                mask: attn1.as_ref(),
             },
             progress,
         );
@@ -1848,10 +1911,10 @@ impl Pipeline {
             // IC-LoRA: the second stage is the bare checkpoint without the references, unless
             // `stage2_ic_lora`.
             let ic2 = !p.references.is_empty() && p.stage2_ic_lora;
-            let ref_pos2 = if ic2 {
-                reference_rows(&mut v2, p.width, p.height)?
+            let (ref_pos2, attn2) = if ic2 {
+                reference_rows(&mut v2, p.width, p.height, lt * lh * lw)?
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             if !p.references.is_empty() && !ic2 {
                 self.lora_switch.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1873,7 +1936,12 @@ impl Pipeline {
             // which still draws its noise, then timestep 0) unless asked to refine it; the HQ
             // pipeline denoises it again but keeps the first stage's too; audio to video keeps the
             // source's.
-            let keep = source_rows.is_some() || (guided && !p.refine_audio);
+            // IC-LoRA refines the audio in its second stage, a source's too, unless asked not to
+            // (`refine_audio`, its default true).
+            let keep = match ic {
+                true => p.ic_keep_audio,
+                false => source_rows.is_some() || (guided && !p.refine_audio),
+            };
             let frozen = keep && (source_rows.is_some() || p.sampler != Sampler::Res2s);
             a2.noise(&mut rng, if frozen { 0.0 } else { s0 });
             if frozen {
@@ -1898,6 +1966,7 @@ impl Pipeline {
                     pos: pos2.as_deref(),
                     slots: slots2.clone(),
                     sampler: p.sampler,
+                    mask: attn2.as_ref(),
                 },
                 progress,
             );
@@ -2045,6 +2114,7 @@ impl Pipeline {
                             pos: Some(&pos),
                             slots: slots.clone(),
                             sampler: Sampler::Euler,
+                            mask: None,
                         },
                         progress,
                     )?;
@@ -2078,7 +2148,8 @@ impl Pipeline {
             frames,
             fps,
             &mut rng,
-            source.as_ref().map(|s| &s.0),
+            // (IC-LoRA: the source's waveform when no stage denoised its audio, `keep_source_audio`.)
+            source.as_ref().map(|s| &s.0).filter(|_| !ic || !p.two_stage || p.ic_keep_audio),
             [t_text, t_s1, t_s2],
             progress,
         )
@@ -2400,6 +2471,7 @@ impl Pipeline {
                 pos: None,
                 slots: 0..0,
                 sampler: p.sampler,
+                mask: None,
             },
             progress,
         );
@@ -2478,6 +2550,7 @@ impl Pipeline {
                 pos: None,
                 slots: 0..0,
                 sampler: p.sampler,
+                mask: None,
             },
             progress,
         );
