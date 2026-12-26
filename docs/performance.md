@@ -2750,11 +2750,29 @@ the card instead of 5.5: on a 16 GB card, room for about twice the context besid
 The price is a KL of 6e-4 to 1.1e-3 against half rows, 2-3x the half rows' own. That is the
 setting for memory-bound long contexts, not a default; `gpu_kv=q8` and `kv_cache=q8` take it.
 
-Left: the 9970X's CPU q8 decode not measured on a quiet machine (its value phase keeps
-`values_body`, its widening the compiler's vectorization); q8 decode attention at the memory's
-rate on the GB10 (226 of the half rows' 235 GB/s at heads of 128 since their lines are asked into
-L2 whole); q8 rows of 512 at the heads of 128's rate (180 against 226 GB/s on the GB10); the last
-1-2% of a 16k prompt.
+**CPU, the 9970X on a quiet machine** (December 26). `parity_bench MODEL pp=512
+depth=4096,16384 tg=32 reps=1 device=cpu kv_cache=q8|f16 lookup=0 draft=none mtp=0`, Qwen3-8B
+Q4_K_M, q8 and half caches run by run alternated, three rounds, each run started once the
+machine's one-minute load average was below 4 (3.5-3.8 at the starts; other sessions' builds
+otherwise), tok/s:
+
+| | q8 | half caches |
+|---|---|---|
+| tg32 after 4,096 | 13.1, 13.7, 13.7 | 12.7, 13.4, 13.2 |
+| tg32 after 16,384 | 9.1, 9.2, 9.5 | 8.9, 9.0, 8.7 |
+| pp512 | 635, 705, 690 | 709, 703, 706 |
+
+So on AVX-512 q8 decoding is 1.04x the half caches' after 4k and 1.03x after 16k (medians): no
+slowdown to fix, unlike NEON's 0.95x before its widening and value sums moved into registers.
+The attention alone, `kv_q8::tests::attend_cold_bench` (one token over 36 layers' caches in turn,
+Qwen3-8B's heads, medians of 7, the two caches alternated within the run), ms a layer, q8 /
+half: at a load of 3.9, after 16k 1.42 / 1.61, after 32k 2.59 / 3.14 (q8 phases at 32k: scores
+1.16, values 1.35); at a load of 13-22 (other sessions' builds), 1.78 / 1.98 and 3.20 / 3.54.
+
+Left: q8 decode attention at the memory's rate on the GB10 (226 of the half rows' 235 GB/s at
+heads of 128 since their lines are asked into L2 whole); q8 rows of 512 at the heads of 128's rate
+(184-224 against 226 GB/s on the GB10: the warps still wait on their loads, and the kernel's
+registers hold two blocks an SM); the last 1-2% of a 16k prompt.
 
 ### Metal (M3 Ultra)
 
