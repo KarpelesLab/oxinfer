@@ -3,7 +3,8 @@ github.com/Lightricks/LTX-2 at c3a7efb installed with `pip install -e packages/l
 docs/ltx.md's LTX-2.3 verification table comes from these against `ltx_check`.
 
 usage: python tools/ltx23_ref.py PART CKPT OUT [ARGS]
-  (REF_STREAM=1: dit streams each block's weights; REF_LORA=FILE[:S]: a LoRA fused; REF_F64=1:
+  (REF_F64_STAGE=N: pipe's stage N in float64; REF_LOAD=DIR: pipe's upsampled latents from DIR;
+  REF_JITTER=EPS: pipe's upsampled latents times 1 +- EPS; REF_STREAM=1: dit streams each block's weights; REF_LORA=FILE[:S]: a LoRA fused; REF_F64=1:
   float64 everywhere; REF_BF16W=1: bf16 linear weights upcast at use -- not exact for the
   transformer, whose modules cast some inputs to the weights' dtype: use REF_STREAM there; the
   Gemma 3 states of `text` are computed so and match float64 to float32 rounding)
@@ -194,7 +195,7 @@ def dit(ckpt: str, out: Path, nb: int) -> None:
     dit_run(model, out, nb)
 
 
-def stream_model(ckpt: str, md: dict, loras=()):
+def stream_model(ckpt: str, md: dict, loras=(), dt=None):
     """The transformer in float32 with each block's weights read just before it runs and dropped
     after (every block of a 46 GB checkpoint in a few GB): built on the meta device, the
     blocks' parameters materialized by forward hooks. The checkpoint (and each LoRA of `loras`,
@@ -202,6 +203,7 @@ def stream_model(ckpt: str, md: dict, loras=()):
     for each block and closed after, so that its mapped pages do not stay in the resident set."""
     from ltx_core.model.transformer.model_configurator import LTXModelConfigurator
 
+    DT = dt or globals()["DT"]
     with torch.device("meta"):
         model = LTXModelConfigurator.from_metadata(md)
     pre = "model.diffusion_model."
@@ -662,9 +664,35 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
             with safe_open(loras[0][0], framework="pt") as g:
                 n = sum(1 for k in g.keys() if k.endswith(".lora_A.weight"))
             print("transformer: LoRA pairs in the first file", n, flush=True)
-        yield X0Model(stream_model(ckpt, md, loras)).eval()
+        # REF_F64_STAGE=N: stage N's transformer and its denoising loop in float64.
+        f64 = os.environ.get("REF_F64_STAGE") == str(calls[0] + 1)
+        yield X0Model(stream_model(ckpt, md, loras, torch.float64 if f64 else None)).eval()
 
     DiffusionStage._transformer_ctx = transformer_ctx
+    import dataclasses
+
+    import ltx_pipelines.utils.blocks.diffusion_stage as _ds
+    from ltx_core.types import DenoiseMask
+
+    loop_call = _ds.euler_denoising_loop
+
+    def loop(sigmas, vs, as_, transformer, denoiser, v_context=None, a_context=None):
+        if os.environ.get("REF_F64_STAGE") != str(calls[0] + 1):
+            return loop_call(sigmas, vs, as_, transformer, denoiser, v_context, a_context)
+        print(f"stage {calls[0] + 1}: float64", flush=True)
+
+        def cast(st, dt):
+            if st is None:
+                return None
+            return dataclasses.replace(st, latent=st.latent.to(dt), clean_latent=st.clean_latent.to(dt),
+                                       denoise_mask=DenoiseMask(st.denoise_mask.tensor.to(dt)))
+
+        d = torch.float64
+        r = loop_call(sigmas.to(d), cast(vs, d), cast(as_, d), transformer, denoiser,
+                      None if v_context is None else v_context.to(d), None if a_context is None else a_context.to(d))
+        return type(r)(cast(r.video, torch.float32), cast(r.audio, torch.float32))
+
+    _ds.euler_denoising_loop = loop
 
     def rows_v(x):
         return x[0].permute(1, 2, 3, 0).reshape(-1, x.shape[1])
@@ -691,6 +719,24 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
 
     def up(self, latent):
         y = up_call(self, latent)
+        # REF_LOAD=DIR: the upsampled latents from DIR/upsampled_video.f32 (rows), as oxinfer's
+        # OXINFER_LTX_LOAD: the second stage from the same input.
+        if os.environ.get("REF_LOAD"):
+            f = Path(os.environ["REF_LOAD"]) / "upsampled_video.f32"
+            v = torch.from_numpy(np.fromfile(f, dtype=np.float32).copy())
+            b, c, t, h, w = y.shape
+            y = v.view(t, h, w, c).permute(3, 0, 1, 2)[None].to(y.dtype).contiguous()
+            print(f"upsampled latents from {f}", flush=True)
+        # REF_JITTER=EPS: the upsampled latents times 1 +- EPS (alternating), the reference's own
+        # sensitivity.
+        if os.environ.get("REF_JITTER"):
+            e = float(os.environ["REF_JITTER"])
+            r = rows_v(y).clone()
+            sign = torch.ones(r.numel())
+            sign[1::2] = -1
+            r = (r.flatten() * (1 + e * sign)).view(r.shape)
+            b, c, t, h, w = y.shape
+            y = r.view(t, h, w, c).permute(3, 0, 1, 2)[None].to(y.dtype).contiguous()
         save(out, "upsampled_video", rows_v(y))
         return y
 

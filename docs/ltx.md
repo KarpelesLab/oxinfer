@@ -837,9 +837,48 @@ switch for that, on the CPU and in the Metal session alike.
     --video-conditioning edges/ -p "A red fox running through a snowy forest" --size 768x512 --frames 49 -o fox.mp4
 ```
 
-Not done: the attention masks (`--conditioning-attention-mask`, attention strengths below 1), the
-tiled stages (`--tile`), EXR / HDR references (`hdr_ic_lora`), the source audio of `--audio-path`,
-DubIt (`dubit`: lip-synced dubbing, its audio reference tokens).
+The rest of `ic_lora.py` and `dubit.py`:
+
+- **Attention strength and masks** (`ConditioningItemAttentionStrengthWrapper`):
+  `--conditioning-attention-strength S` scales the references' attention with the clip's rows,
+  `--conditioning-attention-mask FILE[:S]` per region and frame by a grayscale video (read at the
+  first stage's size, `downsample_mask_video_to_latent`: area means onto each reference's latent
+  grid, the first frame alone, then groups of frames), times `S`. The video self-attention gets
+  `ln(mask)` in `build_attention_mask`'s block form (`dit::SelfMask`: the clip, the rows before the
+  first masked item, each item from then on, no attention between items), computed by groups of
+  queries on the attention with rank-one biases. The device sessions take no mask: with one the
+  transformer's blocks run on the CPU kernels (the Metal session's attention kernels have no
+  bias).
+- **Source audio** (`--audio FILE` with references: `ICLoraPipeline`'s `audio`): the first stage's
+  frozen target audio, checked to cover the clip on the 25 per second latent grid; the second
+  stage denoises it again unless `--no-refine-audio`, which keeps it and the source's waveform as
+  the soundtrack (`keep_source_audio`).
+- **Tiles** (`--tile`, `--tile-height`, `--tile-width`, default 1024 x 1536:
+  `TiledDiffusionModel` over `X0Model`): per step the transformer runs over fixed windows
+  (`split_by_size_pinned`, half of each side shared rounded down to 32 pixels, trapezoidal blend
+  masks), each with its clip rows, the conditioning rows whose position bounds overlap it (or
+  start before 0) at positions moved to its origin, the mask's rows of them and the whole audio
+  stream; the denoised video rows are summed by the windows' weights (a conditioning row's: one
+  over the windows keeping it), the audio's averaged. A split full-size stage needs
+  `--stage-2-ic-lora` (`resolve_ic_lora_stages`). The references are encoded in one pass (the
+  reference encodes a tiled stage's references in the VAE's tiles of its decode tiling: the
+  same latents while one tile covers them).
+- **DubIt** (`--dubit FILE[:S]` with the DubIt IC-LoRA by `--lora`: `DubItPipeline`): the clip
+  takes the video's frames (snapped to `8 k + 1`) and rate, the video is the reference of both
+  stages with the LoRA on in both, and its soundtrack's latents (the clip's first rows,
+  zero-padded) are appended to the audio rows clean at negative times
+  (`patchify_audio_reference_latent`: before 0 by their own span and 0.04 s); the second stage takes
+  the first stage's audio in their place and keeps it. The reference encodes DubIt's reference
+  in the VAE's default tiles (80 frames, 768 pixels): the same latents up to that size, a
+  one-pass encode here beyond it.
+
+`Lightricks/LTX-2.3-22b-IC-LoRA-DubIt` and `-HDR` (and most of the others but union control and
+motion tracks) are gated: their terms need a logged-in account, so they were not run here; the
+pipelines' mechanics were checked with the public union-control LoRA in their place (below).
+
+Not done: `hdr_ic_lora` (EXR / HDR references and outputs: scene-linear EXR frames in the ACES
+colour spaces, the HDR LoRA's scene embedding in place of the text, HLG MP4 and EXR sequence
+outputs); the VAE's tiled encode of large references.
 
 ### The default precision
 
@@ -967,9 +1006,7 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   has constant QP only: the frame QP x264 picks is used).
 - The guided pipelines' `skip_step` with only one stream skipping a step runs both streams (the
   reference leaves the skipped stream out of that pass); off by default.
-- The IC-LoRA pipelines `hdr_ic_lora` and `dubit`, and `ic_lora`'s attention masks, tiled stages
-  and source audio (its plain form runs with LTX-2.3's IC-LoRAs: [IC-LoRA](#ic-lora)), and the
-  guidance factories by sigma.
+- The IC-LoRA pipeline `hdr_ic_lora` ([IC-LoRA](#ic-lora)), and the guidance factories by sigma.
 - The chunked long-clip forms of audio to video (`ChunkConfig`: one chunk here) and the release's
   EXR / HDR inputs of retakes.
 - oxideav's YUV to RGB conversion rounds where swscale (the reference's PyAV) truncates, which
@@ -980,7 +1017,9 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   decode).
 - LTX-2.3: the DFR rounds (the reference refuses them without the keyframe embedding);
   `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale` (Hopper-only in the reference:
-  the FP8 files' products run on the decoded weights here); the IC-LoRA pipelines above.
+  the FP8 files' products run on the decoded weights here); `hdr_ic_lora` and the VAE's tiled
+  encode of large IC-LoRA references ([IC-LoRA](#ic-lora)); the attention masks in the device
+  sessions (the CPU runs the blocks then).
 - CUDA: the VAE engine's convolution kernel is the decode's time (95 % of it on the Spark, by
   `nsys`) and runs far from the tensor cores' rate, bound neither by its products (one product a
   step instead of two: 15 % on the Spark, nothing on the RTX PRO 6000) nor by its loads (the
