@@ -115,6 +115,8 @@ pub enum Variant {
     DevFp8,
     /// LTX-2.3's NVFP4 dev file (`Lightricks/LTX-2.3-nvfp4`).
     DevNvfp4,
+    /// The release's default distilled file (`distilled`): LTX-2.5's int8 one, LTX-2.3's 1.1.
+    Distilled,
 }
 
 impl Variant {
@@ -122,7 +124,8 @@ impl Variant {
     /// `distilled-1.1`, `distilled-1.0`, `fp8` / `distilled-fp8`, `dev-fp8`, `dev-nvfp4`.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.to_ascii_lowercase().as_str() {
-            "int8" | "distilled" | "distilled-int8" => Self::DistilledInt8,
+            "distilled" => Self::Distilled,
+            "int8" | "distilled-int8" => Self::DistilledInt8,
             "bf16" | "distilled-bf16" | "distilled-1.1" => Self::DistilledBf16,
             "nvfp4" | "fp4" | "distilled-nvfp4" => Self::DistilledNvfp4,
             "dev" | "dev-int8" => Self::DevInt8,
@@ -139,7 +142,7 @@ impl Variant {
     /// [`Self::file_25`] refuses them).
     pub fn file(self) -> &'static str {
         match self {
-            Self::DistilledInt8 => files::DISTILLED_INT8,
+            Self::DistilledInt8 | Self::Distilled => files::DISTILLED_INT8,
             Self::DistilledBf16 => files::DISTILLED_BF16,
             Self::DistilledNvfp4 => files::DISTILLED_NVFP4,
             Self::DevInt8 => files::DEV_INT8,

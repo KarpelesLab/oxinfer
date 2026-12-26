@@ -232,6 +232,17 @@ fn main() -> Result<()> {
             println!("connectors {:.2}s", t0.elapsed().as_secs_f64());
             compare("video connector", &v, &r("vconn")?);
             compare("audio connector", &a, &r("aconn")?);
+            // LTX_SAVE=DIR: the context rows as DIR/vconn.f32, DIR/aconn.f32.
+            if let Ok(out) = std::env::var("LTX_SAVE") {
+                let out = Path::new(&out);
+                std::fs::create_dir_all(out)?;
+                for (n, x) in [("vconn", &v), ("aconn", &a)] {
+                    std::fs::write(
+                        out.join(format!("{n}.f32")),
+                        x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                    )?;
+                }
+            }
         }
         "vae" => {
             let m = meta(dir)?;

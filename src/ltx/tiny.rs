@@ -737,6 +737,10 @@ mod tests {
         // The checkpoint file alone: the same parts.
         let alone = super::super::locate(&ckpt.to_string_lossy(), None, &o, Some(&d.0)).unwrap();
         assert_eq!(alone.text_encoder, paths.text_encoder);
+        // `distilled` is the release's default distilled file (here 1.1, LTX-2.5's int8 one).
+        let named = super::super::locate(&d.0.to_string_lossy(), Variant::parse("distilled"), &o, Some(&d.0)).unwrap();
+        assert_eq!(named.transformer, ckpt);
+        assert_eq!(Variant::parse("distilled").unwrap().file(), super::super::files::DISTILLED_INT8);
         // Variants the release lacks, and LTX-2.5's DiffVAE, are refused.
         assert!(super::super::locate(&d.0.to_string_lossy(), Some(Variant::DistilledInt8), &o, None).is_err());
         let diff = FetchOptions {

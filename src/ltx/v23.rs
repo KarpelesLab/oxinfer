@@ -118,7 +118,7 @@ pub fn default_variant(spec: &str) -> Variant {
 /// The repository and file of transformer `v`.
 pub fn transformer_file(v: Variant) -> Result<(&'static str, &'static str)> {
     Ok(match v {
-        Variant::DistilledBf16 => (REPO, files::DISTILLED_11),
+        Variant::DistilledBf16 | Variant::Distilled => (REPO, files::DISTILLED_11),
         Variant::Distilled10 => (REPO, files::DISTILLED_10),
         Variant::DevBf16 | Variant::DevInt8 => (REPO, files::DEV),
         Variant::DistilledFp8 => (FP8_REPO, files::DISTILLED_FP8),
