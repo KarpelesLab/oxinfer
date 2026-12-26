@@ -1,0 +1,199 @@
+//! The LTX transformer and connector passes of `cuda_ltx.rs` against the CPU path of
+//! `crate::ltx::dit` on a small random transformer (video 256 wide in two heads of 128, audio 128
+//! wide in two heads of 64). They install the CUDA backend for the whole test process, so they
+//! run with `OXINFER_LTX_CUDA_TEST=1` only (`cargo test --lib ltx_passes`), and pass without an
+//! NVIDIA GPU.
+
+use crate::ltx::dit::{Blocks, Dit, Perturb, StreamIn};
+use crate::safetensors::ModelFiles;
+
+fn cuda_on() -> bool {
+    if std::env::var_os("OXINFER_LTX_CUDA_TEST").is_none() {
+        return false;
+    }
+    if !crate::gpu::initialized() {
+        let plat = crate::platform::detect();
+        let Some(g) = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda) else {
+            return false;
+        };
+        match crate::cuda::CudaBackend::new(g.index) {
+            Ok(b) => crate::gpu::install(Some(Box::new(b))),
+            Err(e) if e.to_string().starts_with("libnvrtc") => return false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    crate::gpu::active().is_some()
+}
+
+struct Rng(u64);
+impl Rng {
+    fn f(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+    fn v(&mut self, n: usize, s: f32) -> Vec<f32> {
+        (0..n).map(|_| self.f() * s).collect()
+    }
+}
+
+fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut d, mut w) = (0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        d += ((x - y) as f64).powi(2);
+        w += (y as f64).powi(2);
+    }
+    (d / w.max(1e-30)).sqrt()
+}
+
+const D: usize = 256;
+const AD: usize = 128;
+
+struct Inputs {
+    vx: Vec<f32>,
+    ax: Vec<f32>,
+    vt: Vec<f32>,
+    at: Vec<f32>,
+    vpos: Vec<f32>,
+    apos: Vec<f32>,
+    vctx: Vec<f32>,
+    actx: Vec<f32>,
+    lhw: usize,
+}
+
+fn inputs() -> Inputs {
+    let mut r = Rng(7);
+    let (lt, lh, lw) = (3, 4, 6);
+    let nv = lt * lh * lw;
+    let na = 20;
+    // i2v-style: the first latent frame clean, the rest at the step's sigma.
+    let vt = (0..nv).map(|i| if i < lh * lw { 0.0 } else { 0.7 }).collect();
+    Inputs {
+        vx: r.v(nv * 8, 1.0),
+        ax: r.v(na * 8, 1.0),
+        vt,
+        at: vec![0.7; na],
+        vpos: crate::ltx::video_positions(lt, lh, lw, 24.0),
+        apos: crate::ltx::audio_positions(na),
+        vctx: r.v(12 * D, 1.0),
+        actx: r.v(12 * AD, 1.0),
+        lhw: lh * lw,
+    }
+}
+
+fn forward(dit: &Dit, i: &Inputs, ptb: &Perturb) -> (Vec<f32>, Vec<f32>) {
+    let s = |x, t, pos, ctx, kf| StreamIn {
+        x,
+        t,
+        sigma: 0.7,
+        pos,
+        ctx,
+        keyframe_rows: kf,
+        slot_rows: 0..0,
+        t64: None,
+        sigma64: None,
+    };
+    dit.forward_with(
+        &s(&i.vx, &i.vt, &i.vpos, &i.vctx, i.lhw),
+        &s(&i.ax, &i.at, &i.apos, &i.actx, 0),
+        ptb,
+    )
+}
+
+fn check(v23: bool, lora: bool) {
+    let dir = crate::testdir::path(&format!("cuda-ltx-{v23}-{lora}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dit.safetensors");
+    crate::ltx::tiny::write_dit_sized(&path, v23, (D, 2, 128, AD)).unwrap();
+    let files = ModelFiles::open_file(&path, false).unwrap();
+    let mut dit = Dit::load(&files).unwrap();
+    if lora {
+        // Switched, at 0.25 as the HQ pipeline's first stage has it.
+        let lp = dir.join("lora.safetensors");
+        crate::ltx::tiny::write_lora_sized(&lp, D, AD).unwrap();
+        let sw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let g = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.25f32.to_bits()));
+        crate::ltx::lora::apply_switched(&mut dit, &[(lp, 1.0)], Some(&sw), Some(&g)).unwrap();
+        dit.lora_switch = Some(sw);
+        dit.lora_gain = Some(g);
+    }
+    let inp = inputs();
+    if let (Some(sw), true) = (dit.lora_switch.clone(), lora) {
+        // The adapter matters: off, the device's output moves.
+        dit.device = true;
+        let on = forward(&dit, &inp, &Perturb::default()).0;
+        sw.store(false, std::sync::atomic::Ordering::Relaxed);
+        let off = forward(&dit, &inp, &Perturb::default()).0;
+        sw.store(true, std::sync::atomic::Ordering::Relaxed);
+        let e = rel_l2(&off, &on);
+        println!("LoRA on against off: {e:.2e}");
+        assert!(e > 5e-3, "the LoRA changes little: {e:.2e}");
+    }
+    let passes = [
+        ("plain", Perturb::default()),
+        (
+            "STG",
+            Perturb {
+                video_self: Blocks::List(vec![1]),
+                audio_self: Blocks::List(vec![0]),
+                cross: false,
+            },
+        ),
+        (
+            "isolated",
+            Perturb {
+                cross: true,
+                ..Perturb::default()
+            },
+        ),
+    ];
+    for exact in [false, true] {
+        dit.exact_attention = exact;
+        for (name, ptb) in &passes {
+            dit.device = false;
+            let (cv, ca) = forward(&dit, &inp, ptb);
+            dit.device = true;
+            let n0 = super::PASSES.load(std::sync::atomic::Ordering::Relaxed);
+            let (gv, ga) = forward(&dit, &inp, ptb);
+            assert_eq!(
+                super::PASSES.load(std::sync::atomic::Ordering::Relaxed),
+                n0 + 1,
+                "the device pass did not run"
+            );
+            let (ev, ea) = (rel_l2(&gv, &cv), rel_l2(&ga, &ca));
+            println!("v23 {v23} lora {lora} exact attention {exact}, {name}: video {ev:.2e}, audio {ea:.2e}");
+            assert!(ev < 3e-3 && ea < 3e-3, "{name}: {ev:.2e} / {ea:.2e}");
+        }
+    }
+    // The connectors: 7 feature rows padded to 8 with the registers.
+    let mut r = Rng(3);
+    for (video, dim) in [(true, D), (false, AD)] {
+        let feats = r.v(7 * dim, 1.0);
+        dit.device = false;
+        let c = dit.connect(video, &feats, 8);
+        dit.device = true;
+        let n0 = super::CONN.load(std::sync::atomic::Ordering::Relaxed);
+        let g = dit.connect(video, &feats, 8);
+        assert_eq!(
+            super::CONN.load(std::sync::atomic::Ordering::Relaxed),
+            n0 + 1,
+            "the device pass did not run"
+        );
+        let e = rel_l2(&g, &c);
+        println!("connector (video {video}): {e:.2e}");
+        assert!(e < 3e-3, "connector: {e:.2e}");
+    }
+    drop(dit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ltx_passes_match_cpu() {
+    if !cuda_on() {
+        return;
+    }
+    check(false, false);
+    check(true, false);
+    check(false, true);
+}

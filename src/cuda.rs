@@ -4354,10 +4354,16 @@ impl Backend for CudaBackend {
                 self.stats.rows_ns.load(Ordering::Relaxed) as f64 / 1e6
             )
         });
-        let parts: Vec<String> = [rows, flux::report(), flux::unet::report(), flux::cohere::report()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let parts: Vec<String> = [
+            rows,
+            flux::report(),
+            flux::unet::report(),
+            flux::cohere::report(),
+            flux::ltx::report(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let passes = (!parts.is_empty()).then(|| parts.join("\n  "));
         if n == 0 {
             return passes;
@@ -4389,6 +4395,10 @@ impl Backend for CudaBackend {
 
     fn unet_session(&'static self) -> Option<Box<dyn crate::gpu::unet::Session>> {
         flux::unet::CudaUnet::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::unet::Session>)
+    }
+
+    fn ltx_session(&'static self) -> Option<Box<dyn crate::gpu::dit::LtxSession>> {
+        flux::ltx::CudaLtx::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::LtxSession>)
     }
 
     fn cohere_session(&'static self) -> Option<Box<dyn crate::gpu::cohere::Session>> {

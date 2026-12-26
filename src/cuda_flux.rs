@@ -854,6 +854,9 @@ pub(super) mod unet;
 #[path = "cuda_cohere.rs"]
 pub(super) mod cohere;
 
+#[path = "cuda_ltx.rs"]
+pub(super) mod ltx;
+
 #[cfg(test)]
 #[path = "cuda_flux_tests.rs"]
 mod tests;

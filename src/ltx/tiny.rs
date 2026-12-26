@@ -153,6 +153,31 @@ fn ada(t: &mut Tensors, p: &str, dim: usize, coeff: usize) {
     t.lin(&format!("{p}.linear"), coeff * dim, dim, 0.1, true);
 }
 
+/// A two-block transformer file of the sizes given (video width, heads, video head width, audio
+/// width; LTX-2.3's layout with `v23`), for the device sessions' tests.
+pub fn write_dit_sized(path: &Path, v23: bool, sizes: (usize, usize, usize, usize)) -> Result<()> {
+    let mut t = Tensors::new(11);
+    let config = dit_tensors_sized(&mut t, v23, sizes);
+    t.meta("config", config);
+    t.meta("model_version", json!(if v23 { "2.3.0" } else { "2.5.0" }));
+    t.write(path)
+}
+
+/// A rank-8 LoRA for [`write_dit_sized`]'s transformer of video width `d` and audio width `ad`:
+/// on a video query, feed-forward and audio value layer of both blocks.
+pub fn write_lora_sized(path: &Path, d: usize, ad: usize) -> Result<()> {
+    let mut t = Tensors::new(21);
+    t.meta("lora_alpha", json!(8));
+    for b in 0..2 {
+        for (m, o, i) in [("attn1.to_q", d, d), ("ff.net.0.proj", 4 * d, d), ("audio_attn1.to_v", ad, ad)] {
+            let m = format!("transformer_blocks.{b}.{m}");
+            t.uni(&format!("diffusion_model.{m}.lora_A.weight"), &[8, i], 1.0 / (i as f32).sqrt(), 0.0);
+            t.uni(&format!("diffusion_model.{m}.lora_B.weight"), &[o, 8], 1.0, 0.0);
+        }
+    }
+    t.write(path)
+}
+
 fn write_dit(path: &Path) -> Result<()> {
     let mut t = Tensors::new(11);
     let config = dit_tensors(&mut t, false);
@@ -164,14 +189,20 @@ fn write_dit(path: &Path) -> Result<()> {
 /// The transformer's tensors into `t` and its `config` (LTX-2.3's with `v23`: feed-forward
 /// biases, no keyframe embedding).
 fn dit_tensors(t: &mut Tensors, v23: bool) -> Value {
+    dit_tensors_sized(t, v23, (D, HEADS, HD, AD))
+}
+
+/// [`dit_tensors`] with the sizes given: video width, heads (of both streams), video head
+/// width, audio width.
+fn dit_tensors_sized(t: &mut Tensors, v23: bool, (dv, nh, hdv, adv): (usize, usize, usize, usize)) -> Value {
     let mut config = json!({"transformer": {
-        "_class_name": "AVTransformer3DModel", "num_layers": 2, "num_attention_heads": HEADS, "attention_head_dim": HD,
-        "audio_num_attention_heads": HEADS, "audio_attention_head_dim": AD / HEADS, "in_channels": LAT, "out_channels": LAT,
-        "audio_in_channels": LAT, "audio_out_channels": LAT, "cross_attention_dim": D, "audio_cross_attention_dim": AD,
+        "_class_name": "AVTransformer3DModel", "num_layers": 2, "num_attention_heads": nh, "attention_head_dim": hdv,
+        "audio_num_attention_heads": nh, "audio_attention_head_dim": adv / nh, "in_channels": LAT, "out_channels": LAT,
+        "audio_in_channels": LAT, "audio_out_channels": LAT, "cross_attention_dim": dv, "audio_cross_attention_dim": adv,
         "norm_eps": 1e-6, "positional_embedding_theta": 10000.0, "positional_embedding_max_pos": [20, 2048, 2048],
         "audio_positional_embedding_max_pos": [20], "timestep_scale_multiplier": 1000, "av_ca_timestep_scale_multiplier": 1000.0,
-        "connector_num_layers": 1, "connector_num_attention_heads": HEADS, "connector_attention_head_dim": HD,
-        "audio_connector_num_attention_heads": HEADS, "audio_connector_attention_head_dim": AD / HEADS,
+        "connector_num_layers": 1, "connector_num_attention_heads": nh, "connector_attention_head_dim": hdv,
+        "audio_connector_num_attention_heads": nh, "audio_connector_attention_head_dim": adv / nh,
         "connector_num_learnable_registers": 4, "connector_positional_embedding_max_pos": [4096], "rope_type": "split",
         "caption_proj_before_connector": true, "frequencies_precision": "float64"
     }});
@@ -182,41 +213,41 @@ fn dit_tensors(t: &mut Tensors, v23: bool) -> Value {
     let p = "model.diffusion_model.";
     for i in 0..2 {
         let b = format!("{p}transformer_blocks.{i}");
-        attn(t, &format!("{b}.attn1"), D, D, HEADS, HD);
-        attn(t, &format!("{b}.attn2"), D, D, HEADS, HD);
-        ff(t, &format!("{b}.ff"), D, v23);
-        attn(t, &format!("{b}.audio_attn1"), AD, AD, HEADS, AD / HEADS);
-        attn(t, &format!("{b}.audio_attn2"), AD, AD, HEADS, AD / HEADS);
-        ff(t, &format!("{b}.audio_ff"), AD, v23);
-        attn(t, &format!("{b}.audio_to_video_attn"), D, AD, HEADS, AD / HEADS);
-        attn(t, &format!("{b}.video_to_audio_attn"), AD, D, HEADS, AD / HEADS);
-        t.uni(&format!("{b}.scale_shift_table"), &[9, D], 0.1, 0.0);
-        t.uni(&format!("{b}.audio_scale_shift_table"), &[9, AD], 0.1, 0.0);
-        t.uni(&format!("{b}.prompt_scale_shift_table"), &[2, D], 0.1, 0.0);
-        t.uni(&format!("{b}.audio_prompt_scale_shift_table"), &[2, AD], 0.1, 0.0);
-        t.uni(&format!("{b}.scale_shift_table_a2v_ca_video"), &[5, D], 0.1, 0.0);
-        t.uni(&format!("{b}.scale_shift_table_a2v_ca_audio"), &[5, AD], 0.1, 0.0);
+        attn(t, &format!("{b}.attn1"), dv, dv, nh, hdv);
+        attn(t, &format!("{b}.attn2"), dv, dv, nh, hdv);
+        ff(t, &format!("{b}.ff"), dv, v23);
+        attn(t, &format!("{b}.audio_attn1"), adv, adv, nh, adv / nh);
+        attn(t, &format!("{b}.audio_attn2"), adv, adv, nh, adv / nh);
+        ff(t, &format!("{b}.audio_ff"), adv, v23);
+        attn(t, &format!("{b}.audio_to_video_attn"), dv, adv, nh, adv / nh);
+        attn(t, &format!("{b}.video_to_audio_attn"), adv, dv, nh, adv / nh);
+        t.uni(&format!("{b}.scale_shift_table"), &[9, dv], 0.1, 0.0);
+        t.uni(&format!("{b}.audio_scale_shift_table"), &[9, adv], 0.1, 0.0);
+        t.uni(&format!("{b}.prompt_scale_shift_table"), &[2, dv], 0.1, 0.0);
+        t.uni(&format!("{b}.audio_prompt_scale_shift_table"), &[2, adv], 0.1, 0.0);
+        t.uni(&format!("{b}.scale_shift_table_a2v_ca_video"), &[5, dv], 0.1, 0.0);
+        t.uni(&format!("{b}.scale_shift_table_a2v_ca_audio"), &[5, adv], 0.1, 0.0);
     }
-    t.lin(&format!("{p}patchify_proj"), D, LAT, 1.0, true);
-    t.lin(&format!("{p}audio_patchify_proj"), AD, LAT, 1.0, true);
-    t.lin(&format!("{p}proj_out"), LAT, D, 1.0, true);
-    t.lin(&format!("{p}audio_proj_out"), LAT, AD, 1.0, true);
-    t.uni(&format!("{p}scale_shift_table"), &[2, D], 0.1, 0.0);
-    t.uni(&format!("{p}audio_scale_shift_table"), &[2, AD], 0.1, 0.0);
+    t.lin(&format!("{p}patchify_proj"), dv, LAT, 1.0, true);
+    t.lin(&format!("{p}audio_patchify_proj"), adv, LAT, 1.0, true);
+    t.lin(&format!("{p}proj_out"), LAT, dv, 1.0, true);
+    t.lin(&format!("{p}audio_proj_out"), LAT, adv, 1.0, true);
+    t.uni(&format!("{p}scale_shift_table"), &[2, dv], 0.1, 0.0);
+    t.uni(&format!("{p}audio_scale_shift_table"), &[2, adv], 0.1, 0.0);
     if !v23 {
-        t.uni(&format!("{p}keyframes_abs_pos_embedding"), &[1, D], 0.1, 0.0);
+        t.uni(&format!("{p}keyframes_abs_pos_embedding"), &[1, dv], 0.1, 0.0);
     }
-    ada(t, &format!("{p}adaln_single"), D, 9);
-    ada(t, &format!("{p}audio_adaln_single"), AD, 9);
-    ada(t, &format!("{p}prompt_adaln_single"), D, 2);
-    ada(t, &format!("{p}audio_prompt_adaln_single"), AD, 2);
-    ada(t, &format!("{p}av_ca_video_scale_shift_adaln_single"), D, 4);
-    ada(t, &format!("{p}av_ca_audio_scale_shift_adaln_single"), AD, 4);
-    ada(t, &format!("{p}av_ca_a2v_gate_adaln_single"), D, 1);
-    ada(t, &format!("{p}av_ca_v2a_gate_adaln_single"), AD, 1);
-    for (name, dim) in [("video_embeddings_connector", D), ("audio_embeddings_connector", AD)] {
+    ada(t, &format!("{p}adaln_single"), dv, 9);
+    ada(t, &format!("{p}audio_adaln_single"), adv, 9);
+    ada(t, &format!("{p}prompt_adaln_single"), dv, 2);
+    ada(t, &format!("{p}audio_prompt_adaln_single"), adv, 2);
+    ada(t, &format!("{p}av_ca_video_scale_shift_adaln_single"), dv, 4);
+    ada(t, &format!("{p}av_ca_audio_scale_shift_adaln_single"), adv, 4);
+    ada(t, &format!("{p}av_ca_a2v_gate_adaln_single"), dv, 1);
+    ada(t, &format!("{p}av_ca_v2a_gate_adaln_single"), adv, 1);
+    for (name, dim) in [("video_embeddings_connector", dv), ("audio_embeddings_connector", adv)] {
         let c = format!("{p}{name}");
-        attn(t, &format!("{c}.transformer_1d_blocks.0.attn1"), dim, dim, HEADS, dim / HEADS);
+        attn(t, &format!("{c}.transformer_1d_blocks.0.attn1"), dim, dim, nh, dim / nh);
         ff(t, &format!("{c}.transformer_1d_blocks.0.ff"), dim, true);
         t.uni(&format!("{c}.learnable_registers"), &[4, dim], 1.0, 0.0);
     }
