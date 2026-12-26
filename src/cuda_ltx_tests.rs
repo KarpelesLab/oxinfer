@@ -197,3 +197,51 @@ fn ltx_passes_match_cpu() {
     check(true, false);
     check(false, true);
 }
+
+/// The VAE decoder, encoder and spatial upsampler of the tiny release: their whole CUDA passes
+/// (`cuda_ltx_vae.rs`) against the CPU path.
+#[test]
+fn ltx_vae_passes_match_cpu() {
+    use crate::ltx::vae::{Vid, VideoDecoder, VideoEncoder};
+    if !cuda_on() {
+        return;
+    }
+    let dir = crate::testdir::path("cuda-ltx-vae");
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::ltx::tiny::write_tiny_release(&dir).unwrap();
+    let vf = ModelFiles::open_file(&dir.join(crate::ltx::files::VIDEO_VAE), false).unwrap();
+    let dec = VideoDecoder::load(&vf).unwrap();
+    let mut r = Rng(5);
+    let c = dec.cfg.latent_channels;
+    let (t, h, w) = (3, 2, 3);
+    let lat = r.v(c * t * h * w, 1.0);
+    let passes = || crate::cuda_vae::ltx::PASSES.load(std::sync::atomic::Ordering::Relaxed);
+    let n0 = passes();
+    let cpu = crate::gpu::on_cpu(|| dec.decode(&lat, t, h, w, &mut |_, _| {}));
+    let dev = dec.decode(&lat, t, h, w, &mut |_, _| {});
+    assert_eq!((dev.t, dev.h, dev.w, dev.c), (cpu.t, cpu.h, cpu.w, cpu.c));
+    let e = rel_l2(&dev.data, &cpu.data);
+    println!("VAE decoder: {e:.2e}");
+    assert!(e < 1e-4 && e > 0.0, "decoder: {e:.2e}");
+
+    let enc = VideoEncoder::load(&vf).unwrap();
+    let mut x = Vid::new(9, 64, 96, 3);
+    x.data = r.v(x.data.len(), 1.0);
+    let cpu = crate::gpu::on_cpu(|| enc.encode(&x));
+    let dev = enc.encode(&x);
+    let e = rel_l2(&dev.data, &cpu.data);
+    println!("VAE encoder: {e:.2e}");
+    assert!(e < 1e-4 && e > 0.0, "encoder: {e:.2e}");
+
+    let uf = ModelFiles::open_file(&dir.join(crate::ltx::files::SPATIAL_UPSAMPLER), false).unwrap();
+    let up = crate::ltx::upsample::LatentUpsampler::load(&uf).unwrap();
+    let mut z = Vid::new(3, 4, 6, c);
+    z.data = r.v(z.data.len(), 1.0);
+    let cpu = crate::gpu::on_cpu(|| up.forward(&z));
+    let dev = up.forward_device(&z).expect("the device pass");
+    let e = rel_l2(&dev.data, &cpu.data);
+    println!("spatial upsampler: {e:.2e}");
+    assert!(e < 1e-4 && e > 0.0, "upsampler: {e:.2e}");
+    assert_eq!(passes(), n0 + 3, "a device pass did not run");
+    let _ = std::fs::remove_dir_all(&dir);
+}

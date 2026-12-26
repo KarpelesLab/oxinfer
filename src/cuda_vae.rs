@@ -24,6 +24,9 @@
 //! SD 3's and FLUX.1's).
 
 use crate::cuda::CudaBackend;
+
+#[path = "cuda_ltx_vae.rs"]
+pub(crate) mod ltx;
 use crate::sd::ops::Conv;
 use anyhow::{Result, anyhow, bail};
 use std::cell::RefCell;

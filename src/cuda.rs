@@ -4360,6 +4360,7 @@ impl Backend for CudaBackend {
             flux::unet::report(),
             flux::cohere::report(),
             flux::ltx::report(),
+            crate::cuda_vae::ltx::report(),
         ]
         .into_iter()
         .flatten()
@@ -4395,6 +4396,10 @@ impl Backend for CudaBackend {
 
     fn unet_session(&'static self) -> Option<Box<dyn crate::gpu::unet::Session>> {
         flux::unet::CudaUnet::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::unet::Session>)
+    }
+
+    fn ltx_vae_session(&'static self) -> Option<Box<dyn crate::gpu::dit::LtxVaeSession>> {
+        crate::cuda_vae::ltx::session()
     }
 
     fn ltx_session(&'static self) -> Option<Box<dyn crate::gpu::dit::LtxSession>> {
