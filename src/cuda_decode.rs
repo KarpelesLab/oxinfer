@@ -5983,6 +5983,8 @@ impl CudaPlan<'_> {
             slot.kv_arena = arena;
             slot.kv_bytes = bytes;
         }
+        // (`OXINFER_CUDA_DECODE_TRACE`: the rows sent up and what sending them took.)
+        let (t_up, mut sent) = (crate::clock::Instant::now(), 0usize);
         for (i, (m, c)) in slot.kv.iter_mut().zip(kv.iter_mut()).enumerate() {
             let row = self.kv[i].0 * self.kv[i].1;
             if c.len != pos || c.n_kv * c.hd != row {
@@ -6073,11 +6075,19 @@ impl CudaPlan<'_> {
                 if !ok {
                     return false;
                 }
+                sent += (c.len - sk.min(m.synced)) * 2 * rb;
                 m.synced = c.len;
             }
             c.kept = c.len;
             c.kept_k = c.len;
             m.hi = pos + t;
+        }
+        if trace() && sent > 0 {
+            eprintln!(
+                "[cuda decode: KV copies: {:.1} MB of rows sent up in {:.2} ms]",
+                sent as f64 / 1e6,
+                t_up.elapsed().as_secs_f64() * 1e3
+            );
         }
         true
     }
