@@ -701,8 +701,8 @@ kernel void lu_rational(device const float* x [[buffer(0)]], device float* y [[b
 #if defined(MMA_UNITS) && !MMA_UNITS
 // GPUs without matrix units (M1-M4): metal_unet.metal's un_gemm for the VAE session on 8x8
 // SIMD-group matrices (half operands, f32 sums), its parameters and the subset the session
-// uses: omode 2 (padded rows from padded rows), bias, a residual add, the input scale, no split
-// tiles. A threadgroup of 4 SIMD-groups computes tm rows x 64 outputs as tm / 64 tiles of 64 x
+// uses: omode 2 (padded rows from padded rows; omode 0's rows, the vocoder's, store the same
+// way), bias, a residual add, the input scale, no split tiles. A threadgroup of 4 SIMD-groups computes tm rows x 64 outputs as tm / 64 tiles of 64 x
 // 64, each SIMD-group 32 rows x 32 outputs; per tap and 32 inputs the 64 weight rows (bf16) are
 // staged as half in threadgroup memory, the input rows read from device memory.
 struct LSG_UG { uint n_out; uint ldw; uint cin; uint taps; int off[9]; uint a_rows; uint r0; uint r_end; uint omode; uint ldy;
@@ -745,7 +745,8 @@ kernel void lv_gemm_sg(device const ushort* w [[buffer(0)]], device const half* 
         for (int i = 0; i < 4; i++) {
             uint r = t0 + st + 8 * i + fm;
             if (r >= p.r_end) continue;
-            uint b = min((max(r, p.g.G) - p.g.G) / p.g.P, p.nimg - 1);
+            // (bstride 0, the vocoder's rows: no image, and its geometry is zero.)
+            uint b = p.bstride != 0 ? min((max(r, p.g.G) - p.g.G) / p.g.P, p.nimg - 1) : 0;
             for (int j = 0; j < 4; j++) {
                 thread float2& e = reinterpret_cast<thread float2&>(c[i * 4 + j].thread_elements());
                 for (uint u = 0; u < 2; u++) {

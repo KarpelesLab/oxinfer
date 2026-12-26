@@ -6,7 +6,8 @@
 //! convolution's half input directly. Each GEMM input is a pair of half rows, the value rounded
 //! to half and its remainder (two GEMMs into the same rows): float32-like inputs (the single
 //! half rounding cost the soundtrack its precision: 35 dB from the CPU path over two generators
-//! of 30 convolutions). One command buffer per generator.
+//! of 30 convolutions). One command buffer per generator. GPUs without matrix units (M1-M4) run
+//! the same passes with `lv_gemm_sg` for `un_gemm` (SIMD-group matrices, f32 sums).
 
 use super::super::decode::{FastEnc, Fns, run_concurrent};
 use super::super::*;
@@ -119,10 +120,12 @@ const G0: usize = 32;
 impl MetalBackend {
     /// [`crate::gpu::Backend::ltx_voc_session`].
     pub(crate) fn ltx_voc_session_impl(&'static self) -> Option<Box<dyn LtxVocSession>> {
-        self.mma().filter(|m| m.units)?;
+        // Without matrix units (M1-M4) the GEMMs are the VAE session's `lv_gemm_sg` (SIMD-group
+        // matrices: half operands, f32 sums; the same two half GEMMs per input).
+        let units = self.mma()?.units;
         let pipe = |n: &str| self.named_pipeline(n);
         let p = Pipes {
-            gemm: pipe("un_gemm")?,
+            gemm: pipe(if units { "un_gemm" } else { "lv_gemm_sg" })?,
             act: pipe("lb_act")?,
             mean: pipe("lb_mean3")?,
             half: pipe("lb_half")?,
