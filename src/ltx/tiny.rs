@@ -588,6 +588,12 @@ fn write_upsampler(path: &Path) -> Result<()> {
     write_upsampler_scaled(path, false)
 }
 
+/// LTX-2.3's tiny x1.5 spatial upsampler (the rational resampler) alone, for the device
+/// sessions' tests.
+pub fn write_upsampler_x1_5(path: &Path) -> Result<()> {
+    write_upsampler_scaled(path, true)
+}
+
 /// The spatial upsampler: x2, or with `x1_5` LTX-2.3's x1.5 rational resampler.
 fn write_upsampler_scaled(path: &Path, x1_5: bool) -> Result<()> {
     let mut t = Tensors::new(if x1_5 { 17 } else { 15 });

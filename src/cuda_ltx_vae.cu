@@ -64,3 +64,27 @@ extern "C" __global__ void __launch_bounds__(256) lv_add_silu(float* y, const fl
     float a = y[i] + x[i];
     y[i] = a / (1.f + expf(-a));
 }
+
+// ---- `BlurDownsample` of the rational resampler (LTX-2.3's x1.5 upsampler): every channel of a
+// frame (h x w, rows `stride` apart) convolved with the `kn x kn` kernel `k` at stride `s`, zero
+// padding kn / 2, into oh x ow rows of the same stride (the sums in the CPU path's order: ky,
+// then kx). One thread per output value.
+extern "C" __global__ void __launch_bounds__(256) lv_blur(const float* x, u32 h, u32 w, u32 stride, const float* k, u32 kn, u32 s, u32 oh, u32 ow,
+                                                          float* out) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    u64 opix = i / stride;
+    u32 ch = (u32)(i % stride);
+    if (opix >= (u64)oh * ow) return;
+    int oy = (int)(opix / ow), ox = (int)(opix % ow), p = (int)(kn / 2);
+    float acc = 0.f;
+    for (u32 ky = 0; ky < kn; ky++) {
+        int iy = oy * (int)s + (int)ky - p;
+        if (iy < 0 || iy >= (int)h) continue;
+        for (u32 kx = 0; kx < kn; kx++) {
+            int ix = ox * (int)s + (int)kx - p;
+            if (ix < 0 || ix >= (int)w) continue;
+            acc += k[ky * kn + kx] * x[((u64)iy * w + ix) * stride + ch];
+        }
+    }
+    out[i] = acc;
+}

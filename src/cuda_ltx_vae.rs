@@ -8,7 +8,9 @@
 //! the depth-to-space and space-to-depth steps (`cuda_ltx_vae.cu`) rearrange whole frames.
 //!
 //! The latent upsamplers' group norms span every frame (the engine's statistics summed over
-//! the frames' partial sums), their convolutions zero-padded in time.
+//! the frames' partial sums), their convolutions zero-padded in time; LTX-2.3's x1.5 one's
+//! rational resampler is its 3 x 3 convolution, a 3 x 3 depth-to-space and the 5 x 5 blur at
+//! stride 2 (`lv_blur`).
 //!
 //! Declined (the caller runs its CPU path): no CUDA backend, `OXINFER_VAE_GPU=0`, the engine's
 //! own refusals (out of device memory, a kernel error).
@@ -49,6 +51,7 @@ pub(crate) struct LtxVae {
     d2s: F,
     s2d: F,
     add_silu: F,
+    blur: F,
     /// `sqrt(C)` repeated C times, by C (the channel norm's gains).
     gains: HashMap<usize, Vec<f32>>,
 }
@@ -73,12 +76,13 @@ pub(crate) fn session() -> Option<Box<dyn LtxVaeSession>> {
         let mut f = std::ptr::null_mut();
         (unsafe { e.x.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
     };
-    let (d2s, s2d, add_silu) = (get("lv_d2s")?, get("lv_s2d")?, get("lv_add_silu")?);
+    let (d2s, s2d, add_silu, blur) = (get("lv_d2s")?, get("lv_s2d")?, get("lv_add_silu")?, get("lv_blur")?);
     Some(Box::new(LtxVae {
         e,
         d2s,
         s2d,
         add_silu,
+        blur,
         gains: HashMap::new(),
     }))
 }
@@ -517,7 +521,7 @@ impl LtxVaeSession for LtxVae {
         if t == 0 || lat.len() != t * h * w * c {
             return false;
         }
-        let (d2sf, addf) = (self.d2s, self.add_silu);
+        let (d2sf, addf, blurf) = (self.d2s, self.add_silu, self.blur);
         let t0 = std::time::Instant::now();
         let r = self.e.pass(|p| {
             let hw = h * w;
@@ -530,7 +534,74 @@ impl LtxVaeSession for LtxVae {
                 x = up_res(p, addf, b, x, h, w)?;
             }
             let (mut h, mut w) = (h, w);
-            let mut x = if m.spatial {
+            let mut x = if let Some(r) = &m.rational {
+                // A 3 x 3 convolution per frame to num^2 times the channels, the num x num pixel
+                // shuffle, then the blur at stride den.
+                let rows = || rows_of(&m.up, 1, 3);
+                let k = Kern {
+                    key: m.up.w.as_ptr() as usize,
+                    k: 3,
+                    cin: m.up.cin,
+                    cout: m.up.cout,
+                    pads: (1, 1),
+                    rows: &rows,
+                };
+                let (n, nn) = (r.num, r.num * r.num);
+                if r.k == 0 || r.den == 0 || r.blur.len() != r.k * r.k || !m.up.cout.is_multiple_of(nn) {
+                    bail!("a rational resampler of another form");
+                }
+                let oc = m.up.cout / nn;
+                let stride = oc.next_multiple_of(32);
+                let (oh, ow) = (
+                    crate::ltx::upsample::rational_size(h, n, r.den, r.k),
+                    crate::ltx::upsample::rational_size(w, n, r.den, r.k),
+                );
+                let key = r.blur.as_ptr() as usize;
+                let kp = match p.st.gains.get(&key) {
+                    Some(g) => *g,
+                    None => {
+                        let g = p.e.keep(p.st, r.blur)?;
+                        p.st.gains.insert(key, g);
+                        g
+                    }
+                };
+                let mut z = Vec::with_capacity(x.len());
+                for f in &x {
+                    let (y, _, _) = p.conv_kern(&k, &[Some(f)], h, w, 1, false, None, Out::Frame)?;
+                    let s = d2s(p, d2sf, &y, h, w, oc, [nn, 0, n, 1], 0, (n, n), stride)?;
+                    drop(y);
+                    let o = p.alloc(oh * ow * stride, stride)?;
+                    let (hu, wu, su, kn, den, ohu, owu) = (
+                        (n * h) as u32,
+                        (n * w) as u32,
+                        stride as u32,
+                        r.k as u32,
+                        r.den as u32,
+                        oh as u32,
+                        ow as u32,
+                    );
+                    p.go(
+                        blurf,
+                        ((oh * ow * stride).div_ceil(256) as u32, 1),
+                        256,
+                        &mut [
+                            &s.buf.p as *const _ as *mut c_void,
+                            &hu as *const _ as *mut c_void,
+                            &wu as *const _ as *mut c_void,
+                            &su as *const _ as *mut c_void,
+                            &kp as *const _ as *mut c_void,
+                            &kn as *const _ as *mut c_void,
+                            &den as *const _ as *mut c_void,
+                            &ohu as *const _ as *mut c_void,
+                            &owu as *const _ as *mut c_void,
+                            &o.buf.p as *const _ as *mut c_void,
+                        ],
+                    )?;
+                    z.push(o);
+                }
+                (h, w) = (oh, ow);
+                z
+            } else if m.spatial {
                 // A 3 x 3 convolution per frame, then 2 x 2 depth-to-space.
                 let rows = || rows_of(&m.up, 1, 3);
                 let k = Kern {

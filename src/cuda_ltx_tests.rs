@@ -266,7 +266,18 @@ fn ltx_vae_passes_match_cpu() {
     let e = rel_l2(&dev.data, &cpu.data);
     println!("spatial upsampler: {e:.2e}");
     assert!(e < 1e-4 && e > 0.0, "upsampler: {e:.2e}");
-    assert_eq!(passes(), n0 + 3, "a device pass did not run");
+    // LTX-2.3's x1.5 one (the rational resampler: 4 x 6 latents to 6 x 9).
+    let xp = dir.join("x1_5.safetensors");
+    crate::ltx::tiny::write_upsampler_x1_5(&xp).unwrap();
+    let xf = ModelFiles::open_file(&xp, false).unwrap();
+    let up = crate::ltx::upsample::LatentUpsampler::load(&xf).unwrap();
+    let cpu = crate::gpu::on_cpu(|| up.forward(&z));
+    let dev = up.forward_device(&z).expect("the x1.5 device pass");
+    assert_eq!((dev.t, dev.h, dev.w), (cpu.t, cpu.h, cpu.w));
+    let e = rel_l2(&dev.data, &cpu.data);
+    println!("spatial x1.5 upsampler: {e:.2e}");
+    assert!(e < 1e-4 && e > 0.0, "x1.5 upsampler: {e:.2e}");
+    assert_eq!(passes(), n0 + 4, "a device pass did not run");
 
     // The vocoder (and its bandwidth extension) on random mel frames.
     let af = ModelFiles::open_file(&dir.join(crate::ltx::files::AUDIO_VAE), false).unwrap();
