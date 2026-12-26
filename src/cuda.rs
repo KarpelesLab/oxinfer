@@ -4531,6 +4531,10 @@ impl Backend for CudaBackend {
         flux::ltx::CudaLtx::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::LtxSession>)
     }
 
+    fn na_session(&'static self) -> Option<Box<dyn crate::gpu::dit::NaSession>> {
+        flux::ltx::na::CudaNa::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::NaSession>)
+    }
+
     fn cohere_session(&'static self) -> Option<Box<dyn crate::gpu::cohere::Session>> {
         flux::cohere::CudaCohere::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::cohere::Session>)
     }

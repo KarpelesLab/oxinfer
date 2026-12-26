@@ -1395,6 +1395,9 @@ impl LtxSession for CudaLtx {
     }
 }
 
+#[path = "cuda_ltx_na.rs"]
+pub(in crate::cuda) mod na;
+
 #[path = "cuda_ltx_voc.rs"]
 pub(in crate::cuda) mod voc;
 

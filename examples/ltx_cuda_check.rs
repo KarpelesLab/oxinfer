@@ -5,6 +5,7 @@
 //! ltx_cuda_check dit FILE [BLOCKS [LT LH LW NA]]  # a transformer forward: plain, STG, isolated
 //! ltx_cuda_check connector FILE                   # the video and audio text connectors
 //! ltx_cuda_check vae FILE T H W                   # decode of random latents, encode of a frame
+//! ltx_cuda_check diffvae FILE T H W               # LTX-2.5's DiffVAE decode of random latents
 //! ltx_cuda_check upsample FILE VAE T H W          # the latent upsampler
 //! ltx_cuda_check audio FILE N                     # audio decoder and vocoder on N latent rows
 //! ltx_cuda_check text FILE [GEMMA_DIR]            # the text encoder's states and features
@@ -216,6 +217,24 @@ fn main() -> Result<()> {
             let z = dev("encode", || enc.encode(&clip));
             if let Some(cz) = cz {
                 compare(&format!("encoded {n} frames"), &z.data, &cz.data);
+            }
+        }
+        "diffvae" => {
+            // The blocks on the device (`NaSession`) against the CPU's, the same latents and
+            // starting noise.
+            let (t, h, w) = (num(3, 2), num(4, 4), num(5, 6));
+            let files = ModelFiles::open_file(file, false)?;
+            let mut dec = ltx::diffvae::DiffDecoder::load(&files)?;
+            let lat = rng.normals(dec.cfg.in_channels * t * h * w);
+            let noise = rng.normals(dec.noise_len(t, h, w));
+            let run = |dec: &ltx::diffvae::DiffDecoder| dec.decode(&lat, t, h, w, &mut |_| noise.clone(), &mut |_, _| {});
+            dec.device = false;
+            let cp = cpu("decode", || run(&dec));
+            dec.device = true;
+            let g = dev("decode", || run(&dec));
+            println!("{} frames of {}x{}", g.t, g.w, g.h);
+            if let Some(cp) = &cp {
+                compare("decoded frames", &g.data, &cp.data);
             }
         }
         "upsample" => {
