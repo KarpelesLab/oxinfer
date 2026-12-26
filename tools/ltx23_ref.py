@@ -274,12 +274,13 @@ def dit_run(model, out: Path, nb: int) -> None:
     at = torch.full((1, na), sigma)
 
     def mod(x, t, pos, ctx, kf):
+        # (REF_F64=1: the inputs in float64 too; the dumps stay the float32 values.)
         return Modality(
-            latent=x,
-            sigma=torch.tensor([sigma]),
-            timesteps=TokenTimesteps(t),
+            latent=x.to(DT),
+            sigma=torch.tensor([sigma], dtype=DT),
+            timesteps=TokenTimesteps(t.to(DT)),
             positions=pos,
-            context=ctx,
+            context=ctx.to(DT),
             keyframes_mask=kf,
         )
 
@@ -307,7 +308,7 @@ def dit_run(model, out: Path, nb: int) -> None:
         ],
         nb,
         "cpu",
-        torch.float32,
+        DT,
     )
     vo, ao = model(v, a, ptb)
     save(out, "vout_ptb", vo)
@@ -323,7 +324,7 @@ def dit_run(model, out: Path, nb: int) -> None:
         ],
         nb,
         "cpu",
-        torch.float32,
+        DT,
     )
     vo, ao = model(v, a, iso)
     save(out, "vout_mod", vo)
