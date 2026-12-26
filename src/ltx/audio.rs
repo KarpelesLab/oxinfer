@@ -240,6 +240,12 @@ impl AudioDecoder {
         })
     }
 
+    /// The width of a latent row ([`Self::decode`]'s input): `z_channels` times the latent
+    /// mel bins.
+    pub fn row_width(&self) -> usize {
+        self.mean.len()
+    }
+
     /// The `[2, 4 t - 3, mel_bins]` spectrogram of patchified latent rows (`[t, z * f]`, channel
     /// major as the transformer's audio rows).
     pub fn decode(&self, rows: &[f32]) -> Result<Vec<f32>> {
@@ -259,6 +265,61 @@ impl AudioDecoder {
                 }
             }
         }
+        let (t, m, y) = match self.decode_device(&x, t, f) {
+            Some(r) => r,
+            None => self.decode_cpu(x, t, f),
+        };
+        let oc = self.conv_out.cout;
+        // `[t, m, 2]` to `[2, t, mel_bins]` (cropped or zero-padded in mel).
+        let mb = self.mel_bins;
+        let mut out = vec![0f32; oc * t * mb];
+        for ch in 0..oc {
+            for r in 0..t {
+                for j in 0..mb.min(m) {
+                    out[(ch * t + r) * mb + j] = y[(r * m + j) * oc + ch];
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The layers on the accelerator's VAE session (`OXINFER_LTX_AUDIO_GPU=0`: never): the
+    /// output rows `[t', m', 2]` and their grid; None when there is no session or it declined.
+    fn decode_device(&self, x: &[f32], t: usize, m: usize) -> Option<(usize, usize, Vec<f32>)> {
+        use crate::gpu::dit::{LtxAudioDecoder, LtxAudioRes};
+        if std::env::var("OXINFER_LTX_AUDIO_GPU").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let mut s = crate::gpu::active()?.ltx_vae_session()?;
+        fn res(r: &Res) -> LtxAudioRes<'_> {
+            LtxAudioRes {
+                c1: &r.c1.conv,
+                c2: &r.c2.conv,
+                nin: r.nin.as_ref().map(|n| &n.conv),
+            }
+        }
+        let d = LtxAudioDecoder {
+            conv_in: &self.conv_in.conv,
+            mid: self.mid.iter().map(res).collect(),
+            levels: self
+                .levels
+                .iter()
+                .map(|l| (l.blocks.iter().map(res).collect(), l.up.as_ref().map(|u| &u.conv)))
+                .collect(),
+            conv_out: &self.conv_out.conv,
+        };
+        let (mut tt, mut mm) = (t, m);
+        for l in &self.levels {
+            if l.up.is_some() {
+                (tt, mm) = (2 * tt - 1, 2 * mm);
+            }
+        }
+        let mut out = Vec::new();
+        (s.audio_decode(&d, x, t, m, &mut out) && out.len() == tt * mm * self.conv_out.cout).then_some((tt, mm, out))
+    }
+
+    /// [`Self::decode`]'s layers on the CPU kernels (with their per-op accelerator products).
+    fn decode_cpu(&self, x: Vec<f32>, t: usize, f: usize) -> (usize, usize, Vec<f32>) {
         let (mut t, mut m) = (t, f);
         let mut h = self.conv_in.forward(&x, t, m);
         for r in &self.mid {
@@ -287,18 +348,7 @@ impl AudioDecoder {
         }
         let c = h.len() / (t * m);
         let y = self.conv_out.forward(&pixel_norm_silu(&h, c), t, m);
-        let oc = self.conv_out.cout;
-        // `[t, m, 2]` to `[2, t, mel_bins]` (cropped or zero-padded in mel).
-        let mb = self.mel_bins;
-        let mut out = vec![0f32; oc * t * mb];
-        for ch in 0..oc {
-            for r in 0..t {
-                for j in 0..mb.min(m) {
-                    out[(ch * t + r) * mb + j] = y[(r * m + j) * oc + ch];
-                }
-            }
-        }
-        Ok(out)
+        (t, m, y)
     }
 }
 

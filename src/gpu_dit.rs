@@ -498,6 +498,31 @@ pub trait LtxVaeSession: Send {
     ) -> bool {
         false
     }
+
+    /// The audio VAE decoder's output (`[t', m', 2]` rows, before the crop to the mel bins) into
+    /// `out` from un-normalized latents `x` (`[t, m, m.conv_in.cin]` rows); false when declined.
+    fn audio_decode(&mut self, _m: &LtxAudioDecoder, _x: &[f32], _t: usize, _mel: usize, _out: &mut Vec<f32>) -> bool {
+        false
+    }
+}
+
+/// A residual block of LTX's audio VAE decoder: `x' = c2(pn(c1(pn(x)))) + (nin(x) or x)`,
+/// `pn` the pixel norm (eps 1e-6 on the mean square) then SiLU.
+pub struct LtxAudioRes<'a> {
+    pub c1: &'a crate::sd::ops::Conv,
+    pub c2: &'a crate::sd::ops::Conv,
+    pub nin: Option<&'a crate::sd::ops::Conv>,
+}
+
+/// LTX's audio VAE decoder (`crate::ltx::audio::AudioDecoder`) over `[time, mel]` grids: 3 x 3
+/// convolutions causal in time (two zero rows before, none after) and zero-padded in mel,
+/// `conv_in`, the mid blocks, per level its blocks and a nearest x2 upsampling with a
+/// convolution (its first time row dropped), then the pixel norm, SiLU and `conv_out`.
+pub struct LtxAudioDecoder<'a> {
+    pub conv_in: &'a crate::sd::ops::Conv,
+    pub mid: Vec<LtxAudioRes<'a>>,
+    pub levels: Vec<(Vec<LtxAudioRes<'a>>, Option<&'a crate::sd::ops::Conv>)>,
+    pub conv_out: &'a crate::sd::ops::Conv,
 }
 
 /// A group norm of LTX-2.5's latent upsamplers: `groups` groups of channels, each over every

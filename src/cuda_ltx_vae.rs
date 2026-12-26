@@ -16,7 +16,10 @@
 //! own refusals (out of device memory, a kernel error).
 
 use super::{DFrame, Engine, F, Kern, Out, Pass};
-use crate::gpu::dit::{LtxGroupNorm, LtxUpsampler, LtxVaeConv, LtxVaeDecoder, LtxVaeEncOp, LtxVaeEncoder, LtxVaeOp, LtxVaeSession};
+use crate::gpu::dit::{
+    LtxAudioDecoder, LtxAudioRes, LtxGroupNorm, LtxUpsampler, LtxVaeConv, LtxVaeDecoder, LtxVaeEncOp, LtxVaeEncoder, LtxVaeOp,
+    LtxVaeSession,
+};
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
@@ -52,6 +55,8 @@ pub(crate) struct LtxVae {
     s2d: F,
     add_silu: F,
     blur: F,
+    a_norm: F,
+    a_up: F,
     /// `sqrt(C)` repeated C times, by C (the channel norm's gains).
     gains: HashMap<usize, Vec<f32>>,
 }
@@ -77,12 +82,15 @@ pub(crate) fn session() -> Option<Box<dyn LtxVaeSession>> {
         (unsafe { e.x.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
     };
     let (d2s, s2d, add_silu, blur) = (get("lv_d2s")?, get("lv_s2d")?, get("lv_add_silu")?, get("lv_blur")?);
+    let (a_norm, a_up) = (get("la_norm")?, get("la_up")?);
     Some(Box::new(LtxVae {
         e,
         d2s,
         s2d,
         add_silu,
         blur,
+        a_norm,
+        a_up,
         gains: HashMap::new(),
     }))
 }
@@ -507,6 +515,74 @@ impl LtxVaeSession for LtxVae {
         }
     }
 
+    fn audio_decode(&mut self, m: &LtxAudioDecoder, xin: &[f32], t: usize, mel: usize, out: &mut Vec<f32>) -> bool {
+        let z = m.conv_in.cin;
+        if t == 0 || mel == 0 || xin.len() != t * mel * z || m.conv_out.cout == 0 {
+            return false;
+        }
+        let mut all = vec![m.conv_in, m.conv_out];
+        for r in m.mid.iter().chain(m.levels.iter().flat_map(|l| &l.0)) {
+            all.extend([Some(r.c1), Some(r.c2), r.nin].into_iter().flatten());
+        }
+        all.extend(m.levels.iter().filter_map(|l| l.1));
+        if all.iter().any(|c| !matches!(c.k, 1 | 3) || c.pads() != (c.k / 2, c.k / 2)) {
+            return false;
+        }
+        let (nf, up) = (self.a_norm, self.a_up);
+        let t0 = std::time::Instant::now();
+        let r = self.e.pass(|p| {
+            let mut xp = vec![0f32; (t + 1) * mel * z];
+            xp[mel * z..].copy_from_slice(xin);
+            let x0 = p.upload(&xp, z)?;
+            drop(xp);
+            let (mut rows, mut w) = (t, mel);
+            let mut x = a_conv(p, m.conv_in, &x0, rows, w, None)?;
+            drop(x0);
+            for b in &m.mid {
+                x = a_block(p, nf, b, x, rows, w)?;
+            }
+            for (blocks, upc) in &m.levels {
+                for b in blocks {
+                    x = a_block(p, nf, b, x, rows, w)?;
+                }
+                if let Some(c) = upc {
+                    // 2 rows x 2 w, the centered convolution over them: 2 rows - 1 of the
+                    // reference's (its first row dropped), the 2 rows allocated.
+                    let stride = x.stride;
+                    let n = 4 * rows * w * stride;
+                    let u = p.alloc(n, stride)?;
+                    let (su, tu, wu) = (stride as u32, rows as u32, w as u32);
+                    p.go(
+                        up,
+                        (n.div_ceil(256) as u32, 1),
+                        256,
+                        &mut [
+                            &x.buf.p as *const _ as *mut c_void,
+                            &su as *const _ as *mut c_void,
+                            &tu as *const _ as *mut c_void,
+                            &wu as *const _ as *mut c_void,
+                            &u.buf.p as *const _ as *mut c_void,
+                        ],
+                    )?;
+                    drop(x);
+                    x = p.conv(c, &[Some(&u)], 2 * rows, 2 * w, 1, false, None, Out::Frame)?.0;
+                    (rows, w) = (2 * rows - 1, 2 * w);
+                }
+            }
+            let n = a_norm(p, nf, &x, m.conv_out.cin, rows, w)?;
+            drop(x);
+            let y = a_conv(p, m.conv_out, &n, rows, w, None)?;
+            p.download(&y, rows * w, m.conv_out.cout)
+        });
+        match counted(t0, r) {
+            Some(v) => {
+                *out = v;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn upsample(
         &mut self,
         m: &LtxUpsampler,
@@ -686,4 +762,59 @@ fn up_res<'p>(
         )?;
     }
     Ok(y)
+}
+
+// The audio decoder's grids (`audio_decode`): `rows` data rows of `w` mel columns, a row more
+// allocated (each convolution runs over the zero row in front of its input): what a residual's
+// sum and the 1 x 1 shortcut read.
+
+/// Pixel norm + SiLU of `x` (`rows` x `w`, `c` channels) into a grid with a zero row in front.
+fn a_norm<'p>(p: &mut Pass<'p, '_>, f: F, x: &DFrame<'p>, c: usize, rows: usize, w: usize) -> Result<DFrame<'p>> {
+    if x.off != 0 || x.stride < c {
+        bail!("a norm over a grid of another layout");
+    }
+    let y = p.alloc((rows + 1) * w * x.stride, x.stride)?;
+    let (su, cu, nu, mu, eps) = (x.stride as u32, c as u32, (rows * w) as u32, w as u32, 1e-6f32);
+    p.go(
+        f,
+        (((rows + 1) * w).div_ceil(8) as u32, 1),
+        256,
+        &mut [
+            &x.buf.p as *const _ as *mut c_void,
+            &su as *const _ as *mut c_void,
+            &cu as *const _ as *mut c_void,
+            &nu as *const _ as *mut c_void,
+            &mu as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &y.buf.p as *const _ as *mut c_void,
+        ],
+    )?;
+    Ok(y)
+}
+
+/// A 3 x 3 convolution over a normed grid (the zero row in front: `rows + 1` rows), or a 1 x 1
+/// one over every allocated row of `x`.
+fn a_conv<'p>(
+    p: &mut Pass<'p, '_>,
+    c: &crate::sd::ops::Conv,
+    x: &DFrame<'p>,
+    rows: usize,
+    w: usize,
+    add: Option<&DFrame<'p>>,
+) -> Result<DFrame<'p>> {
+    Ok(p.conv(c, &[Some(x)], rows + 1, w, 1, false, add, Out::Frame)?.0)
+}
+
+/// A residual block: `c2(pn(c1(pn(x)))) + (nin(x) or x)`.
+fn a_block<'p>(p: &mut Pass<'p, '_>, nf: F, b: &LtxAudioRes, x: DFrame<'p>, rows: usize, w: usize) -> Result<DFrame<'p>> {
+    let n = a_norm(p, nf, &x, b.c1.cin, rows, w)?;
+    let y = a_conv(p, b.c1, &n, rows, w, None)?;
+    drop(n);
+    let n = a_norm(p, nf, &y, b.c2.cin, rows, w)?;
+    drop(y);
+    let skip = match b.nin {
+        Some(c) => a_conv(p, c, &x, rows, w, None)?,
+        None => x,
+    };
+    a_conv(p, b.c2, &n, rows, w, Some(&skip))
 }

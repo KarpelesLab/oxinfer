@@ -283,6 +283,15 @@ fn ltx_vae_passes_match_cpu() {
     let af = ModelFiles::open_file(&dir.join(crate::ltx::files::AUDIO_VAE), false).unwrap();
     let adec = crate::ltx::audio::AudioDecoder::load(&af).unwrap();
     let voc = crate::ltx::audio::Vocoder::load(&af).unwrap();
+    // The audio decoder's whole pass (12 latent rows: 45 spectrogram rows).
+    let rows = r.v(12 * adec.row_width(), 1.0);
+    let n0 = passes();
+    let cpu = crate::gpu::on_cpu(|| adec.decode(&rows)).unwrap();
+    let dev = adec.decode(&rows).unwrap();
+    assert_eq!(passes(), n0 + 1, "the audio decoder's device pass did not run");
+    let e = rel_l2(&dev, &cpu);
+    println!("audio decoder: {e:.2e}");
+    assert!(e < 1e-4 && e > 0.0, "audio decoder: {e:.2e}");
     let t_mel = 40;
     let mel = r.v(t_mel * 2 * adec.mel_bins, 1.0);
     let n0 = super::voc::PASSES.load(std::sync::atomic::Ordering::Relaxed);

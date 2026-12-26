@@ -88,3 +88,39 @@ extern "C" __global__ void __launch_bounds__(256) lv_blur(const float* x, u32 h,
     }
     out[i] = acc;
 }
+
+// ---- LTX's audio VAE decoder (`audio_decode`): grids of time rows x `m` mel columns, rows of
+// `stride` floats per pixel. The causal 3 x 3 convolutions read their input with a zero time row
+// in front (centered over it, their output rows are the reference's).
+// Pixel norm (eps on the mean square) and SiLU of the npix pixels of x (c channels) into out
+// after m zero pixels (that zero row). One warp per pixel.
+extern "C" __global__ void __launch_bounds__(256) la_norm(const float* x, u32 stride, u32 c, u32 npix, u32 m, float eps, float* out) {
+    u32 pix = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (pix >= npix + m) return;
+    float* o = out + (u64)pix * stride;
+    if (pix < m) {
+        for (u32 i = lane; i < stride; i += 32) o[i] = 0.f;
+        return;
+    }
+    const float* row = x + (u64)(pix - m) * stride;
+    float s = 0.f;
+    for (u32 i = lane; i < c; i += 32) s += row[i] * row[i];
+#pragma unroll
+    for (int k = 16; k > 0; k >>= 1) s += __shfl_xor_sync(0xffffffffu, s, k);
+    float inv = 1.f / sqrtf(s / (float)c + eps);
+    for (u32 i = lane; i < stride; i += 32) {
+        float a = i < c ? row[i] * inv : 0.f;
+        o[i] = a / (1.f + expf(-a));
+    }
+}
+
+// Nearest x2 upsampling of t rows x m into 2t rows x 2m (the up convolution's input: centered,
+// its rows are the reference's after its first one is dropped).
+extern "C" __global__ void __launch_bounds__(256) la_up(const float* x, u32 stride, u32 t, u32 m, float* out) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    u64 pix = i / stride;
+    u32 c = (u32)(i % stride);
+    if (pix >= (u64)(2 * t) * 2 * m) return;
+    u32 r = (u32)(pix / (2 * m)), j = (u32)(pix % (2 * m));
+    out[i] = x[((u64)(r / 2) * m + j / 2) * stride + c];
+}
