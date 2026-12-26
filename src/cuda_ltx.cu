@@ -49,11 +49,23 @@ struct LtGain {
     float gain[4];
 };
 
+// The transformed value i of a row (see `lt_prep`).
+__device__ __forceinline__ float lt_val(float v, u32 i, u32 r, float in, const float* bias, u32 act, const float* g, u32 hd, u32 heads, const LtGain& gn) {
+    v *= in;
+    if (bias) v += bias[i];
+    if (act) v = lt_gelu1(v);
+    if (g) v *= g[(u64)r * heads + i / hd];
+    for (u32 j = 0; j < gn.n; j++)
+        if (i >= gn.start[j] && (j + 1 == gn.n || i < gn.start[j + 1])) v *= gn.gain[j];
+    return v;
+}
+
 // ---- a GEMM's input rows: v = x[r][i] (times rs_in[r], plus bias[i], GELU with `act`, times
 // the head's gate g[r][i / hd] with `g`, times the gains of `gn`), then with `rot` the normalized
-// regular Hadamard transform over consecutive groups of 256 (x is overwritten with v, then with
-// its transform), as f16 rows xh after the power of two f of the row (rs[r] = 1 / f). A row that
-// is not finite sets *flag. One 256-thread block per row; n a multiple of 4 (of 256 with rot).
+// regular Hadamard transform over consecutive groups of 256 (x is then overwritten with v, then
+// with its transform; without `rot` x is read twice and left as it is), as f16 rows xh after the
+// power of two f of the row (rs[r] = 1 / f). A row that is not finite sets *flag. One 256-thread
+// block per row; n a multiple of 4 (of 256 with rot).
 extern "C" __global__ void __launch_bounds__(256) lt_prep(float* x, u32 n, const float* rs_in, const float* bias, u32 act, const float* g, u32 hd, u32 heads,
                                                           LtGain gn, u32 rot, u16* xh, float* rs, u32* flag) {
     __shared__ float red[256];
@@ -62,21 +74,11 @@ extern "C" __global__ void __launch_bounds__(256) lt_prep(float* x, u32 n, const
     float in = rs_in ? rs_in[r] : 1.f;
     bool any = rs_in || bias || act || g || gn.n;
     float m = 0.f;
-    if (any) {
-        for (u32 i = tid; i < n; i += 256) {
-            float v = row[i] * in;
-            if (bias) v += bias[i];
-            if (act) v = lt_gelu1(v);
-            if (g) v *= g[(u64)r * heads + i / hd];
-            for (u32 j = 0; j < gn.n; j++)
-                if (i >= gn.start[j] && (j + 1 == gn.n || i < gn.start[j + 1])) v *= gn.gain[j];
-            row[i] = v;
-            m = fmaxf(m, fabsf(v));
-        }
-    }
     if (rot) {
+        if (any) {
+            for (u32 i = tid; i < n; i += 256) row[i] = lt_val(row[i], i, r, in, bias, act, g, hd, heads, gn);
+        }
         __syncthreads();
-        m = 0.f;
         u32 warp = tid >> 5, lane = tid & 31;
         for (u32 g0 = warp * 256; g0 < n; g0 += 8 * 256) {
             float* gp = row + g0 + lane * 8;
@@ -105,10 +107,18 @@ extern "C" __global__ void __launch_bounds__(256) lt_prep(float* x, u32 n, const
             }
         }
         __syncthreads();
-    } else if (!any) {
-        for (u32 i = tid; i < n; i += 256) m = fmaxf(m, fabsf(row[i]));
+        any = false;
     } else {
-        __syncthreads();
+        for (u32 i = 4 * tid; i < n; i += 4 * 256) {
+            float4 v = *(const float4*)(row + i);
+            if (any) {
+                v.x = lt_val(v.x, i, r, in, bias, act, g, hd, heads, gn);
+                v.y = lt_val(v.y, i + 1, r, in, bias, act, g, hd, heads, gn);
+                v.z = lt_val(v.z, i + 2, r, in, bias, act, g, hd, heads, gn);
+                v.w = lt_val(v.w, i + 3, r, in, bias, act, g, hd, heads, gn);
+            }
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
     }
     m = block_max256(m, red);
     if (!(m <= 3.0e38f)) {
@@ -117,10 +127,16 @@ extern "C" __global__ void __launch_bounds__(256) lt_prep(float* x, u32 n, const
     }
     float f, inv;
     pow2_for(m, f, inv);
-    u32* o = (u32*)(xh + (u64)r * n);
-    for (u32 i = tid; 2 * i < n; i += 256) {
-        float2 v = *(const float2*)(row + 2 * i);
-        o[i] = pack_h2(v.x * f, v.y * f);
+    uint2* o = (uint2*)(xh + (u64)r * n);
+    for (u32 i = 4 * tid; i < n; i += 4 * 256) {
+        float4 v = *(const float4*)(row + i);
+        if (any) {
+            v.x = lt_val(v.x, i, r, in, bias, act, g, hd, heads, gn);
+            v.y = lt_val(v.y, i + 1, r, in, bias, act, g, hd, heads, gn);
+            v.z = lt_val(v.z, i + 2, r, in, bias, act, g, hd, heads, gn);
+            v.w = lt_val(v.w, i + 3, r, in, bias, act, g, hd, heads, gn);
+        }
+        o[i / 4] = make_uint2(pack_h2(v.x * f, v.y * f), pack_h2(v.z * f, v.w * f));
     }
     if (tid == 0) rs[r] = inv;
 }
