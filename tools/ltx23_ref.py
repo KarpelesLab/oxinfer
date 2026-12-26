@@ -807,9 +807,35 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
     elif kind == "dubit":
         # DubIt with EXTRA LORA,VIDEO (the video with its soundtrack; any IC-LoRA stands in for
         # DubIt's own to check the pipeline).
+        import ltx_pipelines.dubit as dubit_mod
         from ltx_pipelines.dubit import DubItPipeline
 
         lf, ref = extra.split(",", 1)
+        # REF_VIDEO_DUMP=DIR (`ltx_check videoin VIDEO DIR`): the video's frames and soundtrack as
+        # oxinfer decodes them, in place of PyAV's decode (the same input in both programs).
+        if os.environ.get("REF_VIDEO_DUMP"):
+            from ltx_core.types import Audio, VideoPixelShape
+
+            vd = Path(os.environ["REF_VIDEO_DUMP"])
+            vm = json.loads((vd / "meta.json").read_text())
+            frames = np.fromfile(vd / "frames.u8", dtype=np.uint8).reshape(vm["frames"], vm["height"], vm["width"], 3)
+            wave = np.fromfile(vd / "audio.f32", dtype=np.float32).reshape(vm["channels"], -1)
+
+            class Frames:
+                def __init__(self, path, device):
+                    pass
+
+                def take(self, start, count):
+                    return iter(torch.from_numpy(frames[i].copy())[None] for i in range(start, min(start + count, len(frames))))
+
+                def close(self):
+                    pass
+
+            dubit_mod.SequentialVideoFrameSource = Frames
+            dubit_mod.get_videostream_metadata = lambda path, fps=None: VideoPixelShape(
+                batch=1, frames=vm["frames"], height=vm["height"], width=vm["width"], fps=vm["fps"])
+            dubit_mod.decode_audio_from_file = lambda path, device, *a, **k: Audio(
+                waveform=torch.from_numpy(wave.copy())[None], sampling_rate=vm["rate"])
         pl = DubItPipeline(paths, upsampler, LoraPathStrengthAndSDOps(lf, 1.0, LTXV_LORA_COMFY_RENAMING_MAP),
                            device=torch.device("cpu"))
         o = pl(prompt, seed, h, w, [], ref, 1.0, tiling_config=None)

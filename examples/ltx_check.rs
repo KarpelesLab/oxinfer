@@ -291,6 +291,33 @@ fn main() -> Result<()> {
                 compare("audio velocity, isolated pass", &ao, &r("aout_mod")?);
             }
         }
+        "videoin" => {
+            // ltx_check videoin FILE DIR: a video's frames and soundtrack as LTX reads them
+            // (`VideoInput::load`) into DIR/frames.u8 and DIR/audio.f32 (channels after each other).
+            let v = ltx::VideoInput::load(file)?;
+            println!("{} frames of {}x{} at {} fps", v.frames.len(), v.width, v.height, v.fps);
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("frames.u8"), v.frames.concat())?;
+            let (ch, rate) = v.audio.as_ref().map_or((0, 0), |a| (a.channels.len(), a.rate));
+            std::fs::write(
+                dir.join("meta.json"),
+                serde_json::json!({"frames": v.frames.len(), "width": v.width, "height": v.height, "fps": v.fps,
+                                   "channels": ch, "rate": rate})
+                .to_string(),
+            )?;
+            if let Some(a) = &v.audio {
+                println!(
+                    "audio: {} channels of {} samples at {} Hz",
+                    a.channels.len(),
+                    a.channels[0].len(),
+                    a.rate
+                );
+                std::fs::write(
+                    dir.join("audio.f32"),
+                    a.channels.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+                )?;
+            }
+        }
         "tiny23" => {
             // ltx_check tiny23 OUT DIR: a tiny random LTX-2.3 transformer (2 blocks, video 64 wide
             // in 2 heads, audio 32) for `ltx23_ref.py tinycfg`.
