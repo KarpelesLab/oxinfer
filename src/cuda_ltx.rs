@@ -6,10 +6,12 @@
 //! The projections are the fast prefill GEMM of the language models' plans (`gemmh*_K`, stream-K:
 //! f16 rows against the weights' values as f16, f32 sums) over the layers' own device copies:
 //! bf16 as stored, ComfyUI's int8 ConvRot rows as their Q8 twins (`crate::ltx::device`), NVFP4
-//! in ggml's blocks, the LoRA side paths as f16 layers. A GEMM's input rows (`lt_prep` in
-//! `cuda_ltx.cu`) are f16 after a power of two per row (the largest |value| in [2^13, 2^14)),
-//! which the GEMM's consumer multiplies back; ConvRot inputs go through the regular Hadamard
-//! transform there. The side path `up (down x)` is a second pair of GEMMs, `down x` scaled by the
+//! in ggml's blocks, the LoRA side paths as f16 layers. A GEMM's input rows are f16 after a
+//! power of two per row (the largest |value| in [2^13, 2^14)), which the GEMM's consumer
+//! multiplies back, written straight from the norm and modulation (`lt_rms_half` in
+//! `cuda_ltx.cu`) or from the previous product with its bias, GELU or the heads' gates
+//! (`lt_prep`); ConvRot inputs go through the regular Hadamard transform there. The gates'
+//! logits are an f16 GEMM over the queries' input rows (their rows rotated alike). The side path `up (down x)` is a second pair of GEMMs, `down x` scaled by the
 //! adapters' gains at run time (`Lin::side_gains`), `up`'s product added with its own row scale.
 //!
 //! Attention is MiniMax-H3's flash kernel (`minimax_h3/cuda.cu`, no score matrix): the video
