@@ -175,10 +175,16 @@ fn main() -> Result<()> {
                     // times 1 +- EPS (alternating signs) against the plain one.
                     if let Some(e) = std::env::var("LTX_JITTER").ok().and_then(|v| v.parse::<f32>().ok()) {
                         let jit = |x: &[f32]| -> &'static [f32] {
-                            leak(x.iter().enumerate().map(|(i, v)| v * (1.0 + if i % 2 == 0 { e } else { -e })).collect())
+                            leak(
+                                x.iter()
+                                    .enumerate()
+                                    .map(|(i, v)| v * (1.0 + if i % 2 == 0 { e } else { -e }))
+                                    .collect(),
+                            )
                         };
                         let (jv, ja) = (jit(vx), jit(ax));
-                        let (j0, j1) = oxinfer::gpu::on_cpu(|| dit.forward_with(&si(jv, vt, pos, vctx, lh * lw), &si(ja, at, apos, actx, 0), ptb));
+                        let (j0, j1) =
+                            oxinfer::gpu::on_cpu(|| dit.forward_with(&si(jv, vt, pos, vctx, lh * lw), &si(ja, at, apos, actx, 0), ptb));
                         compare(&format!("CPU with the latents jittered by {e:e}, video"), &j0, &cv);
                         compare(&format!("CPU with the latents jittered by {e:e}, audio"), &j1, &ca);
                     }
