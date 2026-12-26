@@ -35,6 +35,7 @@ pub mod dit;
 pub mod duration;
 pub mod enhance;
 pub mod guidance;
+pub mod ic_lora;
 pub mod inputs;
 pub mod lora;
 pub(crate) mod nn;
@@ -569,6 +570,12 @@ pub struct Params {
     /// The distilled LoRA's strength in the first and the second stage (none: off in a guided
     /// first stage, else 1; the HQ pipeline's are 0.25 and 0.5).
     pub distilled_lora_strengths: Option<(f32, f32)>,
+    /// IC-LoRA (`ic_lora.ICLoraPipeline`, [`ic_lora`]): reference videos for the in-context LoRA
+    /// among the [`Paths::loras`], appended to the first stage's rows (the LoRAs on in that stage
+    /// only, unless [`Self::stage2_ic_lora`]).
+    pub references: Vec<ic_lora::Reference>,
+    /// `--stage-2-ic-lora`: the LoRAs and the references in the second stage too.
+    pub stage2_ic_lora: bool,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -622,6 +629,8 @@ impl Params {
             audio_only: false,
             sampler: Sampler::Euler,
             distilled_lora_strengths: None,
+            references: Vec::new(),
+            stage2_ic_lora: false,
             cancel: None,
         }
     }
@@ -858,6 +867,10 @@ pub struct Pipeline {
     /// The distilled LoRA's switch and strength (when [`Paths::distilled_lora`] is loaded).
     distilled_switch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     distilled_gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// The switch of [`Paths::loras`] (off in an IC-LoRA run's second stage) and their
+    /// `reference_downscale_factor` / `reference_temporal_scale_factor`.
+    lora_switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reference_factors: (usize, usize),
     vae_files: Option<&'static ModelFiles>,
 }
 
@@ -920,8 +933,11 @@ impl Pipeline {
     pub fn load(paths: Paths) -> Result<Self> {
         let files = open_static(&paths.transformer)?;
         let mut dit = Dit::load(files)?;
+        let lora_switch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut reference_factors = (1, 1);
         if !paths.loras.is_empty() {
-            lora::apply(&mut dit, &paths.loras)?;
+            lora::apply_switched(&mut dit, &paths.loras, Some(&lora_switch), None)?;
+            reference_factors = ic_lora::reference_factors(&paths.loras)?;
         }
         let distilled_gain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         let distilled_switch = match &paths.distilled_lora {
@@ -942,6 +958,8 @@ impl Pipeline {
             dit,
             distilled_switch,
             distilled_gain,
+            lora_switch,
+            reference_factors,
             vae_files,
         })
     }
@@ -1607,10 +1625,38 @@ impl Pipeline {
         let na = audio_latents(frames, p.fps);
         let mut rng = NoiseGen::new(&p.noise, p.seed);
         let vfiles = self.vae_files()?;
-        let encoder = if p.images.is_empty() {
+        let encoder = if p.images.is_empty() && p.references.is_empty() {
             None
         } else {
             Some(vae::VideoEncoder::load(vfiles)?)
+        };
+        if !p.references.is_empty() {
+            if self.paths.loras.is_empty() {
+                bail!("{}: reference videos (IC-LoRA) need the IC-LoRA (--lora FILE)", self.name());
+            }
+            if rounds > 0 || guidance.is_some() || source.is_some() {
+                bail!(
+                    "{}: IC-LoRA reference videos run in the distilled pipeline only (no guidance, temporal rounds or source audio)",
+                    self.name()
+                );
+            }
+        }
+        // IC-LoRA: each reference's rows appended (clean at its strength) for a stage at `w x h`,
+        // their positions returned.
+        let reference_rows = |st: &mut State, w: usize, h: usize| -> Result<Vec<f32>> {
+            let mut pos = Vec::new();
+            if let Some(enc) = &encoder {
+                for r in &p.references {
+                    let (rows, (rt, rh, rw)) = ic_lora::reference_rows(enc, &r.video, frames, (w, h), self.reference_factors)?;
+                    let n = rt * rh * rw;
+                    st.x.extend(std::iter::repeat_n(0.0, rows.len()));
+                    st.clean.extend_from_slice(&rows);
+                    st.mask.extend(std::iter::repeat_n(1.0 - r.strength, n));
+                    let (s, tf) = self.reference_factors;
+                    pos.extend(ic_lora::reference_positions(rt, rh, rw, cfps, s, tf));
+                }
+            }
+            Ok(pos)
         };
         let t1 = Instant::now();
         // Conditioning: an image for frame 0 replaces the first latent frame's rows
@@ -1674,12 +1720,17 @@ impl Pipeline {
         let (lh, lw) = (h1 / SPACE_SCALE, w1 / SPACE_SCALE);
         let mut video = State::zeros(lt * lh * lw, c);
         condition(&mut video, w1, h1);
+        let ref_pos1 = reference_rows(&mut video, w1, h1)?;
         let slots1 = if rounds > 0 {
             add_slots(&mut video, keyframes_at.len(), lh * lw, None)
         } else {
             0..0
         };
-        let pos1 = (rounds > 0).then(|| positions(lh, lw));
+        let pos1 = (rounds > 0 || !p.references.is_empty()).then(|| {
+            let mut q = positions(lh, lw);
+            q.extend_from_slice(&ref_pos1);
+            q
+        });
         video.noise(&mut rng, 1.0);
         let mut audio = State::zeros(na, ac);
         // Audio to video: the soundtrack's latents, frozen (noised at scale 0, which still draws).
@@ -1794,11 +1845,26 @@ impl Pipeline {
             let mut v2 = State::zeros(lt * lh * lw, c);
             v2.x = x;
             condition(&mut v2, p.width, p.height);
+            // IC-LoRA: the second stage is the bare checkpoint without the references, unless
+            // `stage2_ic_lora`.
+            let ic2 = !p.references.is_empty() && p.stage2_ic_lora;
+            let ref_pos2 = if ic2 {
+                reference_rows(&mut v2, p.width, p.height)?
+            } else {
+                Vec::new()
+            };
+            if !p.references.is_empty() && !ic2 {
+                self.lora_switch.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             let slots2 = match &up_planes {
                 Some(u) => add_slots(&mut v2, keyframes_at.len(), lh * lw, Some(u)),
                 None => 0..0,
             };
-            let pos2 = (rounds > 0).then(|| positions(lh, lw));
+            let pos2 = (rounds > 0 || ic2).then(|| {
+                let mut q = positions(lh, lw);
+                q.extend_from_slice(&ref_pos2);
+                q
+            });
             let s0 = p.stage2_sigmas[0];
             v2.noise(&mut rng, s0);
             let mut a2 = State::zeros(na, ac);
@@ -1814,7 +1880,7 @@ impl Pipeline {
                 a2.clean = a2.x.clone();
                 a2.mask.fill(0.0);
             }
-            self.denoise(
+            let r = self.denoise(
                 ctx,
                 None,
                 &mut v2,
@@ -1834,7 +1900,9 @@ impl Pipeline {
                     sampler: p.sampler,
                 },
                 progress,
-            )?;
+            );
+            self.lora_switch.store(true, std::sync::atomic::Ordering::Relaxed);
+            r?;
             if keep {
                 a2.x = audio.x.clone();
             }

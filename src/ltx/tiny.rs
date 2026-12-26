@@ -820,6 +820,46 @@ mod tests {
         p.guidance.steps = 2;
         let a = pipe.generate(&p, &mut progress).unwrap();
         assert!(a.frames.is_empty() && a.audio.is_some());
+        drop(pipe);
+
+        // IC-LoRA: a LoRA with `reference_downscale_factor` 2 and a reference video (its rows
+        // at half the first stage's size, the LoRA off in the second stage).
+        let lora = d.0.join("ic.safetensors");
+        let mut t = Tensors::new(23);
+        t.meta("reference_downscale_factor", json!("2"));
+        let m = "transformer_blocks.0.attn1.to_q";
+        t.uni(&format!("diffusion_model.{m}.lora_A.weight"), &[4, D], 0.5, 0.0);
+        t.uni(&format!("diffusion_model.{m}.lora_B.weight"), &[D, 4], 0.5, 0.0);
+        t.write(&lora).unwrap();
+        let mut paths = super::super::locate(&d.0.to_string_lossy(), None, &o, Some(&d.0)).unwrap();
+        let bare = Pipeline::load(paths.clone()).unwrap();
+        paths.loras.push((lora, 1.0));
+        let pipe = Pipeline::load(paths).unwrap();
+        assert_eq!(pipe.reference_factors, (2, 1));
+        let video = super::super::VideoInput {
+            frames: (0..12)
+                .map(|f| (0..48 * 40 * 3).map(|i| ((i * 5 + f * 11) % 256) as u8).collect())
+                .collect(),
+            width: 48,
+            height: 40,
+            fps: 24.0,
+            ..Default::default()
+        };
+        let mut p = Params::new("a depth map");
+        (p.width, p.height, p.frames) = (256, 128, Some(9));
+        let plain = pipe.generate(&p, &mut progress).unwrap();
+        p.references.push(super::super::ic_lora::Reference::new(video, 1.0));
+        let ic = pipe.generate(&p, &mut progress).unwrap();
+        assert_eq!((ic.width, ic.height, ic.frames.len()), (256, 128, 9));
+        assert_ne!(plain.frames, ic.frames);
+        // The switch is back on after the run: the same run again gives the same video.
+        assert_eq!(ic.frames, pipe.generate(&p, &mut progress).unwrap().frames);
+        p.stage2_ic_lora = true;
+        assert_ne!(ic.frames, pipe.generate(&p, &mut progress).unwrap().frames);
+        // Without the IC-LoRA, or at a size the downscale factor does not divide: refused.
+        assert!(bare.generate(&p, &mut progress).is_err());
+        (p.width, p.height) = (192, 128);
+        assert!(pipe.generate(&p, &mut progress).is_err());
     }
 
     /// LTX-2.3's text path: the Gemma 3 folder's hidden states and the checkpoint's projections.

@@ -78,6 +78,10 @@ pub struct LtxArgs {
     pub hq: bool,
     /// `--distilled-lora-strengths A,B`: the distilled LoRA's strength per stage.
     pub lora_strengths: Option<(f32, f32)>,
+    /// `--video-conditioning FILE[:STRENGTH]` (repeatable): IC-LoRA reference videos (the
+    /// IC-LoRA itself by `--lora`); `--stage-2-ic-lora`: in the second stage too.
+    pub video_conditioning: Vec<String>,
+    pub stage2_ic_lora: bool,
 }
 
 fn floats(v: &str) -> Result<Vec<f32>> {
@@ -128,6 +132,8 @@ impl LtxArgs {
             "--no-guidance" => self.guidance = Some("off".into()),
             "--refine-audio" => self.refine_audio = true,
             "--image-crf" => self.image_crf = Some(val()?.parse()?),
+            "--video-conditioning" => self.video_conditioning.push(val()?),
+            "--stage-2-ic-lora" => self.stage2_ic_lora = true,
             // (The release's own enhancer: [`ltx::enhance::DEFAULT_ENHANCER`] for LTX-2.5, the text
             // encoder itself for LTX-2.3.)
             "--enhance-prompt" => self.enhance_prompt = Some(String::new()),
@@ -309,6 +315,19 @@ pub fn run(args: &Args) -> Result<()> {
         });
     }
     p.refine_audio = a.refine_audio;
+    for v in &a.video_conditioning {
+        // FILE[:STRENGTH] (a file name with a colon keeps it when the rest is no number).
+        let (f, strength) = match v.rsplit_once(':') {
+            Some((f, s)) if s.parse::<f32>().is_ok() => (f, s.parse::<f32>()?),
+            _ => (v.as_str(), 1.0),
+        };
+        if !(0.0..=1.0).contains(&strength) {
+            bail!("--video-conditioning {v:?}: the strength must be in [0, 1]");
+        }
+        p.references
+            .push(ltx::ic_lora::Reference::new(ltx::VideoInput::load(Path::new(f))?, strength));
+    }
+    p.stage2_ic_lora = a.stage2_ic_lora;
     p.image_crf = a.image_crf;
     p.enhance_prompt = a.enhance_prompt.clone();
     if let Some(s) = &a.stage2_sigmas {
