@@ -12,7 +12,8 @@
 //! exact for the bf16-rounded kernels these VAEs run with, but for weights 2^30 times smaller
 //! than their layer's largest, which the upload checks), an
 //! activation as two halves `hi + lo 2^-11` after a power of two per frame, two products per
-//! step accumulated in float32 (about 1e-6 of the float32 result). A layer whose weights are not
+//! step accumulated in float32 (about 1e-6 of the float32 result; `OXINFER_VAE_GPU_HALF=1`: the
+//! activation as one half, one product a step). A layer whose weights are not
 //! exact in float16, and every layer with `OXINFER_VAE_GPU_F32=1`, runs the float32 FMA kernel
 //! on float32 weights instead, which differs from the host only by the order of the sums. The
 //! buffers of a pass are handed out again by size while it runs and freed at its end (so are the
@@ -148,6 +149,8 @@ pub(crate) struct Engine {
     stream: F,
     conv: F,
     conv_h: F,
+    /// `vconv_h1`: the activations as one half each.
+    conv_h1: F,
     max: F,
     rms: F,
     gn_part: F,
@@ -155,6 +158,9 @@ pub(crate) struct Engine {
     gn: F,
     /// Float32 products only.
     f32_only: bool,
+    /// One product a step (`OXINFER_VAE_GPU_HALF=1`): the activations rounded to half instead
+    /// of split into two.
+    one_product: bool,
     state: Mutex<State>,
 }
 
@@ -282,7 +288,7 @@ impl Engine {
             }
             Ok(f)
         };
-        let (conv, conv_h, max, rms) = (get("vconv")?, get("vconv_h")?, get("vmax")?, get("vrms")?);
+        let (conv, conv_h, conv_h1, max, rms) = (get("vconv")?, get("vconv_h")?, get("vconv_h1")?, get("vmax")?, get("vrms")?);
         let (gn_part, gn_fin, gn) = (get("vgn_part")?, get("vgn_fin")?, get("vgn")?);
         let mut stream = std::ptr::null_mut();
         if unsafe { x.cuStreamCreate(&mut stream, 1) } != 0 {
@@ -295,12 +301,14 @@ impl Engine {
             stream,
             conv,
             conv_h,
+            conv_h1,
             max,
             rms,
             gn_part,
             gn_fin,
             gn,
             f32_only: std::env::var("OXINFER_VAE_GPU_F32").is_ok_and(|v| v != "0"),
+            one_product: std::env::var("OXINFER_VAE_GPU_HALF").is_ok_and(|v| v != "0"),
             state: Mutex::new(State::default()),
         })
     }
@@ -508,32 +516,61 @@ impl<'p> Pass<'p, '_> {
             c.cout.next_multiple_of(32)
         };
         let n_rows = cout.next_multiple_of(64);
-        let mut w = vec![0f32; n_rows * taps * cp];
+        // (The rows, their largest weight and their halves a row at a time across the threads:
+        // the same values as one pass over them, in a tenth of the time on 20 cores.)
+        let row_len = taps * cp;
+        let mut w = vec![0f32; n_rows * row_len];
         let mut b = vec![0f32; n_rows];
-        for (o, r) in rows.chunks(n_in).enumerate() {
-            let dst = &mut w[row(o) * taps * cp..(row(o) + 1) * taps * cp];
-            for (t, g) in r.chunks(cin).enumerate() {
-                dst[t * cp..t * cp + cin].copy_from_slice(g);
-            }
+        let mut src = vec![usize::MAX; n_rows];
+        for o in 0..rows.len() / n_in.max(1) {
+            src[row(o)] = o;
             b[row(o)] = bias.map_or(0.0, |b| b[o]);
         }
+        let max_bits = std::sync::atomic::AtomicU32::new(0);
+        crate::kernels::for_chunks(&mut w, row_len, n_rows > 16, |dr, dst| {
+            let o = src[dr];
+            if o == usize::MAX {
+                return;
+            }
+            for (t, g) in rows[o * n_in..(o + 1) * n_in].chunks(cin).enumerate() {
+                dst[t * cp..t * cp + cin].copy_from_slice(g);
+            }
+            let m = dst.iter().fold(0f32, |m, v| m.max(v.abs()));
+            // (`f32::max` passes NaNs over, as the one pass did; magnitudes order as their bits.)
+            max_bits.fetch_max(m.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        });
         // Float16 after a power of two that brings the largest weight into [2^13, 2^14), when
         // that is every weight exactly, or within half of float16's smallest step (2^-25 against
         // a largest weight of 2^13: a weight 2^30 times smaller than the layer's largest, which
         // bf16-rounded float32 checkpoints do hold).
-        let max = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let max = f32::from_bits(max_bits.into_inner());
         let (f, winv) = if max > 0.0 && max.is_finite() {
             let s = (13 - max.log2().floor() as i32).clamp(-100, 100);
             (2f32.powi(s), 2f32.powi(-s))
         } else {
             (1.0, 1.0)
         };
-        let halves: Vec<u16> = w.iter().map(|&v| half::f16::from_f32(v * f).to_bits()).collect();
-        let half = !self.e.f32_only
-            && halves
-                .iter()
-                .zip(&w)
-                .all(|(&h, &v)| (half::f16::from_bits(h).to_f32() - v * f).abs() <= 2f32.powi(-25));
+        let mut halves = vec![0u16; w.len()];
+        let exact = std::sync::atomic::AtomicBool::new(true);
+        {
+            // (An address, so the closure is Sync; each task writes its own rows.)
+            let out = halves.as_mut_ptr() as usize;
+            let w = &w;
+            crate::pool::run(n_rows, &|r| {
+                let src = &w[r * row_len..(r + 1) * row_len];
+                // SAFETY: row r of `halves` belongs to this task alone.
+                let dst = unsafe { std::slice::from_raw_parts_mut((out as *mut u16).add(r * row_len), row_len) };
+                let mut ok = true;
+                for (h, &v) in dst.iter_mut().zip(src) {
+                    *h = half::f16::from_f32(v * f).to_bits();
+                    ok &= (half::f16::from_bits(*h).to_f32() - v * f).abs() <= 2f32.powi(-25);
+                }
+                if !ok {
+                    exact.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+        let half = !self.e.f32_only && exact.into_inner();
         if !half && !self.e.f32_only {
             debug(&format!(
                 "a {}x{} kernel of {} -> {} channels is not float16: float32 products",
@@ -711,7 +748,8 @@ impl<'p> Pass<'p, '_> {
             npix: p.npix,
             cout: p.cout,
         };
-        self.go(self.e.conv_h, grid, 128, &mut [&p as *const _ as *mut c_void])?;
+        let f = if self.e.one_product { self.e.conv_h1 } else { self.e.conv_h };
+        self.go(f, grid, 128, &mut [&p as *const _ as *mut c_void])?;
         Ok((y, oh, ow))
     }
 

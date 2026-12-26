@@ -263,7 +263,10 @@ struct VConvHP {
     u32 h, wd, cin, xstride, xoff, k, kt, stride, pad, up, ow, npix, cout;
 };
 
-extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) {
+// LO: the activations as two halves (two products a step, about f32); else one half each
+// (`vconv_h1`, `OXINFER_VAE_GPU_HALF=1`: half the tensor-core work, f16 inputs).
+template <bool LO>
+__device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
     __shared__ __align__(16) u32 As[64 * HLD];
     __shared__ __align__(16) u32 Al[64 * HLD];
     __shared__ __align__(16) u32 Bs[64 * HLD];
@@ -313,12 +316,20 @@ extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) {
 #pragma unroll
                         for (int i = 0; i < 4; i++) {
                             float4 v = px[i];
-                            split_h2(v.x * f, v.y * f, ah[2 * i], al[2 * i]);
-                            split_h2(v.z * f, v.w * f, ah[2 * i + 1], al[2 * i + 1]);
+                            if (LO) {
+                                split_h2(v.x * f, v.y * f, ah[2 * i], al[2 * i]);
+                                split_h2(v.z * f, v.w * f, ah[2 * i + 1], al[2 * i + 1]);
+                            } else {
+                                ah[2 * i] = pack_h2(v.x * f, v.y * f);
+                                ah[2 * i + 1] = pack_h2(v.z * f, v.w * f);
+                            }
                         }
                     } else {
 #pragma unroll
-                        for (int i = 0; i < 8; i++) ah[i] = al[i] = 0u;
+                        for (int i = 0; i < 8; i++) {
+                            ah[i] = 0u;
+                            if (LO) al[i] = 0u;
+                        }
                     }
                     bs[0] = w0;
                     bs[1] = w1;
@@ -336,7 +347,7 @@ extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) {
 #pragma unroll
                         for (int mt = 0; mt < 2; mt++) {
                             ldmatrix4(af[mt], As + ra + 16 * mt * HLD + 8 * kk);
-                            ldmatrix4(lf[mt], Al + ra + 16 * mt * HLD + 8 * kk);
+                            if (LO) ldmatrix4(lf[mt], Al + ra + 16 * mt * HLD + 8 * kk);
                         }
 #pragma unroll
                         for (int np = 0; np < 2; np++) {
@@ -349,7 +360,7 @@ extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) {
 #pragma unroll
                             for (int nt = 0; nt < 4; nt++) {
                                 mma16816(st[mt][nt], af[mt], bf[nt]);
-                                mma16816(stl[mt][nt], lf[mt], bf[nt]);
+                                if (LO) mma16816(stl[mt][nt], lf[mt], bf[nt]);
                             }
                     }
 #pragma unroll
@@ -376,3 +387,5 @@ extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) {
                 p.y[at] = v;
             }
 }
+extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) { vconv_h_body<true>(p); }
+extern "C" __global__ void __launch_bounds__(128) vconv_h1(VConvHP p) { vconv_h_body<false>(p); }
