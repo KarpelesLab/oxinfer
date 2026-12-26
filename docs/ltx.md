@@ -868,9 +868,8 @@ The rest of `ic_lora.py` and `dubit.py`:
   stages with the LoRA on in both, and its soundtrack's latents (the clip's first rows,
   zero-padded) are appended to the audio rows clean at negative times
   (`patchify_audio_reference_latent`: before 0 by their own span and 0.04 s); the second stage takes
-  the first stage's audio in their place and keeps it. The reference encodes DubIt's reference
-  in the VAE's default tiles (80 frames, 768 pixels): the same latents up to that size, a
-  one-pass encode here beyond it.
+  the first stage's audio in their place and keeps it. The reference is encoded in the VAE's
+  default tiles (80 frames, 768 pixels: `VideoEncoder::encode_tiled`), as the reference does.
 
 `Lightricks/LTX-2.3-22b-IC-LoRA-DubIt` and `-HDR` (and most of the others but union control and
 motion tracks) are gated: their terms need a logged-in account, so they were not run here; the
@@ -878,7 +877,7 @@ pipelines' mechanics were checked with the public union-control LoRA in their pl
 
 Not done: `hdr_ic_lora` (EXR / HDR references and outputs: scene-linear EXR frames in the ACES
 colour spaces, the HDR LoRA's scene embedding in place of the text, HLG MP4 and EXR sequence
-outputs); the VAE's tiled encode of large references.
+outputs); a tiled stage's references encoded in the VAE's decode tiling.
 
 ### The default precision
 
@@ -1017,8 +1016,8 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   decode).
 - LTX-2.3: the DFR rounds (the reference refuses them without the keyframe embedding);
   `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale` (Hopper-only in the reference:
-  the FP8 files' products run on the decoded weights here); `hdr_ic_lora` and the VAE's tiled
-  encode of large IC-LoRA references ([IC-LoRA](#ic-lora)); the attention masks in the device
+  the FP8 files' products run on the decoded weights here); `hdr_ic_lora` and a tiled stage's
+  IC-LoRA references in the VAE's decode tiling ([IC-LoRA](#ic-lora)); the attention masks in the device
   sessions (the CPU runs the blocks then).
 - CUDA: the VAE engine's convolution kernel is the decode's time (95 % of it on the Spark, by
   `nsys`) and runs far from the tensor cores' rate, bound neither by its products (one product a

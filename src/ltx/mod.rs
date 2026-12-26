@@ -1791,14 +1791,19 @@ impl Pipeline {
                 // The image guides appended before (no mask of their own).
                 let mut items: Vec<(usize, Option<Vec<f32>>)> =
                     p.images.iter().filter(|im| im.frame != 0).map(|_| (lh * lw, None)).collect();
+                // (DubIt's reference keeps the clip's rate: no temporal factor.)
+                let factors = match p.dubit {
+                    Some(_) => (self.reference_factors.0, 1),
+                    None => self.reference_factors,
+                };
                 if let Some(enc) = &encoder {
                     for r in &p.references {
-                        let (rows, (rt, rh, rw)) = ic_lora::reference_rows(enc, &r.video, frames, (w, h), self.reference_factors)?;
+                        let (rows, (rt, rh, rw)) = ic_lora::reference_rows(enc, &r.video, frames, (w, h), factors, p.dubit.is_some())?;
                         let n = rt * rh * rw;
                         st.x.extend(std::iter::repeat_n(0.0, rows.len()));
                         st.clean.extend_from_slice(&rows);
                         st.mask.extend(std::iter::repeat_n(1.0 - r.strength, n));
-                        let (s, tf) = self.reference_factors;
+                        let (s, tf) = factors;
                         pos.extend(ic_lora::reference_positions(rt, rh, rw, cfps, s, tf));
                         boxes.extend(ic_lora::grid_boxes(&ic_lora::reference_times(rt, cfps, tf), (rh, rw), s));
                         let weights = match &mask_px {

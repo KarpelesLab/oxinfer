@@ -122,13 +122,15 @@ pub fn reference_frames(r: &VideoInput, frames: usize, w: usize, h: usize, tempo
 }
 
 /// The latent rows (`[t * h * w, c]`) of a reference: [`reference_frames`] at `w / scale x h /
-/// scale` encoded, with its latent grid `(t, h, w)`.
+/// scale` encoded (`tiled`: in the VAE's default tiles, `TileSizeConfig.default()`, as DubIt
+/// encodes its reference), with its latent grid `(t, h, w)`.
 pub fn reference_rows(
     enc: &VideoEncoder,
     r: &VideoInput,
     frames: usize,
     (w, h): (usize, usize),
     (scale, temporal): (usize, usize),
+    tiled: bool,
 ) -> Result<(Vec<f32>, (usize, usize, usize))> {
     if !w.is_multiple_of(scale * SPACE_SCALE) || !h.is_multiple_of(scale * SPACE_SCALE) {
         bail!(
@@ -137,7 +139,11 @@ pub fn reference_rows(
         );
     }
     let v = reference_frames(r, frames, w / scale, h / scale, temporal)?;
-    let z = enc.encode(&v);
+    let z = if tiled {
+        enc.encode_tiled(&v, &mut |_, _| {})
+    } else {
+        enc.encode(&v)
+    };
     Ok((z.data, (z.t, z.h, z.w)))
 }
 
