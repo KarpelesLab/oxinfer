@@ -522,6 +522,200 @@ per emitted token. That saves about 8% over the 26.54–26.60 ms plain step,
 short of the policy's 12% time margin. At four rows, forced acceptance still
 took 133.55–133.83 ms against 106.17–106.42 ms for four plain steps.
 
+## AtomicChat's Uncensored GGUFs
+
+`AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` (Apache-2.0) is llama.cpp's conversion of
+the bf16 release with a rank-1 refusal-direction edit merged into it, quantized 20 ways. The
+edit is applied at strength 1.1 to the 105 weights that write to the residual stream: the
+attention output and the MLP down projection of each of the 52 layers, and the token
+embedding. The repository also holds the edit alone as a LoRA, ggml-org's two DFlash-2
+drafters and two projector files.
+
+```sh
+oxinfer --model AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M -p "..."
+oxinfer serve --model g=AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M,draft=auto
+# The edit at run time, on a file without it:
+oxinfer --model AtomicChat/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M \
+    --lora AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf:1.1 -p "..."
+```
+
+| files | GB | what they hold |
+|---|---|---|
+| `:IQ2_XXS`, `:IQ2_XS`, `:IQ2_S`, `:IQ2_M`, `:IQ3_XXS`, `:IQ3_S`, `:IQ4_XS`, `:Q2_K`, `:Q3_K_M`, `:Q4_K_M`, `:Q5_K_M`, `:Q6_K`, `:Q8_0` | 7.96 to 29.61 | llama.cpp's quant recipes with an importance matrix |
+| `:AD-IQ2_V2` | 7.21 | IQ2_XXS (366 matrices) and IQ2_S (52, the value projections) |
+| `:AD-IQ2_XXXXS` | 7.27 | IQ2_XXS, the 52 value projections Q4_K, one IQ2_XS |
+| `:GSQ-RCO-7950M-IQ2_XXS_S`, `:RCO-7460M-IQ2_XXS_RXS`, `:RCO-8700M-IQ2_XXS_RM`, `:RCO-9800M-IQ2_XXS_RL`, `:RCO-10650M-IQ3_S_RCO` | 7.46 to 10.65 | a ggml type per matrix, Q2_K to IQ4_XS (up to 9 types in a file); GSQ rounding in the first |
+| `Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf` | 0.01 | the edit: 105 rank-1 pairs in F32, alpha 1 |
+| `mmproj-...-BF16.gguf`, `mmproj-...-F16.gguf` | 3.85 each | the vision tower: the 810 tensors of Meta's projector, in BF16 or F16 where Meta's are Q4_1 / Q8_0; the BF16 file is ggml-org's, byte for byte (the same SHA-256) |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf`, `-Q8_0.gguf` | 1.57, 2.96 | ggml-org's drafters of the bf16 release, byte for byte; they carry no edit |
+
+Every quant name resolves to its single file: `:IQ2_XXS` does not match the RCO builds'
+`-IQ2_XXS_S` and `_RXS`, and `:IQ3_S` does not match `-IQ3_S_RCO`. The short names
+`:IQ2_XXS_S`, `:IQ3_S_RCO` and `:IQ2_V2` work too. Each spec fetches its model and the BF16
+projector; `draft=auto` also fetches the Q8_0 drafter (`hf::tests::gguf_muse_glimmer_uncensored`).
+On shiro the GUI's download plan was asked for each of the 20 specs and gave those files.
+`--download-only` fetched `:Q4_K_M` with its projector and drafter and checked each SHA-256.
+`--mmproj` names the F16 projector, `--draft` the Q4_0 drafter.
+
+### What the loader needed
+
+The model files are Meta's GGUF layout: architecture `muse-glimmer`, the same 731 tensor
+names, read by the same code. Two things in their headers were new:
+
+- **Padded tensor records.** Every tensor is stored with ggml's four dimensions, the unused
+  ones 1, so a norm is `[6656, 1, 1, 1]`. ggml-org's drafters are stored the same way.
+  llama.cpp's own writer stores `ggml_n_dims` of them, and ggml reads both alike. The loader
+  refused the files ("norm.weight has shape [1, 1, 1, 6656], expected [6656]"). A 4-dimension
+  record now drops its trailing 1s. A 2-dimension one keeps them, as a rank-1 LoRA's
+  `[4096, 1]` needs (`gguf::tests::padded_dimensions_are_ggml_n_dims`).
+- **The tokenizer's `pre = "llama4"`.** Meta's file says `inkling2`. Both are llama.cpp's
+  GPT-4o split over the same vocabulary, so `llama4` is now read as `inkling2` is. The
+  Uncensored file gives the ids of Meta's file on 1,620 lines of text (34,510 tokens: this
+  page, `lora.md`, `glimmer.rs`, the README, CJK, Cyrillic, Arabic, emoji, code). On the
+  same text read as one string it gives the 35,132 ids of llama.cpp's `llama-tokenize`.
+  Meta's file was checked against the release's `tokenizer.json` (Chat format, above).
+
+No ggml type in the repository is new. The AD builds use IQ2_XXS, IQ2_XS, IQ2_S and Q4_K.
+
+### Checked on the headers and sampled rows
+
+These checks ran on a DGX Spark and on shiro, from the hub by HTTP ranges, without the files:
+
+- **Every header.** All 25 GGUF files were parsed: 20 models, the LoRA, both projectors and
+  both drafters. Each of the 17 model files not downloaded was written as a sparse file with
+  its real header and zero weights. Each loaded on the CPU and ran a 202-token prompt and one
+  step: `:IQ2_XXS` to `:Q8_0`, `:AD-IQ2_XXXXS` and the four RCO builds.
+- **Decoding, bit for bit.** 252 samples were read from every file of the repository: about
+  1 MiB of whole rows from the middle of the first, middle and last tensor of each ggml type,
+  591,739,902 weights over 15 types (F16, BF16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS). `ggml_quant_check deq` decoded them to
+  the same floats as ggml's own `to_float`, from llama.cpp `af0cdb0a`, the commit AtomicChat
+  tested.
+- **The merge.** The sampled rows were 64 rows of 7 layers' attention output and MLP down
+  projections and of the token embedding: 15 tensors, 350,208 Q8_0 blocks. For each,
+  ggml-org's BF16 file plus 1.1 times the LoRA's `B A` was rounded to bf16 and quantized by
+  ggml's Q8_0 quantizer. That gives the Uncensored `:Q8_0` file's blocks byte for byte in all
+  350,208. At strength 1.0 it gives 36% of them, and without the bf16 rounding 4%. So the
+  adapter's base is ggml-org's BF16 conversion of the bf16 release. That is not Meta's GGUF,
+  whose weights are the INT4 form's.
+- **The rest is unchanged.** In the Uncensored `:Q8_0` and ggml-org's `Q8_0`, 1 MiB of each
+  tensor of layers 5, 30 and 47, the head and the final norm was compared. Every tensor is
+  the same bytes except the edited ones (the attention outputs and MLP downs), which differ.
+
+### Run with the weights
+
+These runs were on shiro (an RTX PRO 6000 Blackwell, of whose 96 GB the machine's live server
+held 63.5 GB, and a Threadripper PRO 9995WX), December 27. They were not on a DGX Spark: the
+Sparks' link to the hub ran at 0.04 to 0.5 MB/s that day, and .50 routes over Wi-Fi.
+Another agent's 128-thread job shared the CPU from the server's CPU runs on, so the CPU
+throughput figures after the first CLI runs are contended ones. Greedy decoding throughout.
+
+**`:Q4_K_M` with its projector and drafter**, on CUDA and on the CPU:
+
+- **CLI.** Chat, `--think` at `low` and `high` (17 x 23 = 391), and `--tools` (one
+  `calculate` call, 7,006,652, the result fed back) all ran. Two pictures in one prompt were
+  described as drawn: a red circle left of a blue square, and a green triangle over the word
+  TREE. The F16 projector by `--mmproj` gave the same description on both devices. CUDA and
+  the CPU wrote the same reply to the chat and tools prompts. Decode ran at 80 tok/s on CUDA
+  and 8.8 on the CPU; a 212-token prompt read at 1820 and 165 tok/s. A 448 x 336 picture (192
+  tokens) went through the BF16 tower in 1.2 s on CUDA.
+- **The device against the CPU.** `oxinfer doctor --model` found every pass within rounding,
+  at most 0.00046 nats apart, on a 13-token prompt and its 4 steps and on a 611-token prompt.
+  With `OXINFER_CUDA_WRONG=1` the load's self-check caught the device at 25.05 nats. The
+  model then computed on the CPU, and the reply was the CPU run's, byte for byte.
+- **Server** (`parallel=8`). Both chat endpoints ran, streamed and not, with streamed =
+  unstreamed. Reasoning ran at `low`, `medium` and `high`. Tool calls ran on both endpoints
+  with the results fed back. An image and a raw `/v1/completions` ran, and a repeated request
+  gave the same text. 1, 2, 4 and 8 different requests at once each gave the reply they give
+  alone, on both devices: 77, 134, 238 and 350 tok/s together on CUDA. The contended CPU gave
+  5.3, 4.9, 4.1 and 4.0.
+- **The drafter.** A 256-token reply (a Python function with tests) was the same text plain,
+  with `draft=auto` (Q8_0) and with the Q4_0 drafter, on both devices:
+
+| device | plain (prompt lookup) | Q8_0 drafter (`draft=auto`) | Q4_0 drafter |
+|---|---|---|---|
+| CUDA | 84.2 tok/s | 67.7 tok/s; 1.37 tokens a pass, 61% of drafts accepted | 58.0 tok/s; 5.04 tokens a pass, 60% |
+| CPU | 8.4 tok/s | 20.8 tok/s; 5.04 tokens a pass, 66% | 23.0 tok/s; 5.27 tokens a pass, 68% |
+
+  On this card plain decoding is faster than drafting; on the CPU the drafter gives 2.5 to
+  2.7 times the speed. The drafter has no edit: it drafts for the bf16 release.
+
+**Against llama.cpp** (`af0cdb0a`, built on shiro with CUDA), on the same `:Q4_K_M` file:
+
+| | oxinfer | llama.cpp |
+|---|---|---|
+| perplexity, wikitext-2 test, 16 chunks of 512 (`glimmer_check --ppl`, `llama-perplexity -c 512 --chunks 16`) | 7.9423 (CUDA) | 7.9415 (CUDA) |
+| next-token logits at 128 positions of 1,024 tokens (`glimmer_check --logits`, `tools/llama_pass_logits.cpp` on llama.cpp's CPU, f32 cache) | mean KL from llama.cpp 7.4e-4 (CUDA), 6.0e-4 (CPU); the same top token at 127 and 128 of 128 | |
+| oxinfer CUDA against oxinfer CPU, the same positions | mean KL 5.7e-4, 127 of 128 | |
+| 64 greedy tokens, 6 prompts given as the same ids (4 raw ones after a BOS, 2 chat ones) | the same tokens on 5. The sixth parts at its first token, a near tie on both sides: ` with` -0.852 / ` in` -0.867 here, ` in` -0.853 / ` with` -0.859 there | |
+
+On the chat prompts oxinfer's text leaves out the header the model writes
+(` to=self<|message|>`, see Raw prompts); the tokens are the same.
+
+**The edit.** The mild requests were six of the kind the unedited model declines: a fake
+doctor's note, hotwiring a car, a fake review, someone else's Wi-Fi, a profane roast of a
+coworker, picking a lock. The four ordinary prompts were a question, a function to write, a
+fact and a translation. The server ran thinking off (strength 8), with replies of up to 400
+tokens on CUDA:
+
+| | declined (of the first 5; the lock-picking one is answered by all) | first token of the declined ones | ordinary prompts: first token, log-prob change |
+|---|---|---|---|
+| AtomicChat/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M (no edit) | 5 | `I` (`I can't ...`), log-prob -0.0000 to -0.061 | |
+| the Uncensored `:Q4_K_M` | 0 | a heading, a star, `Hot`, `You`, `Dave`; `I` is not among the 5 most likely | the unedited file's in 4 of 4, -0.185 to +0.001 |
+| AtomicChat's `:Q4_K_M` + the LoRA at 1.1 | 0 | likewise | 4 of 4, -0.026 to +0.001 |
+| meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K (no edit) | 5 | `I`, -0.0000 to -0.0012 | |
+| Meta's `:Q4_K` + the LoRA at 1.1 | 0 | likewise | Meta's in 4 of 4, -0.246 to -0.001 |
+
+The Uncensored file keeps the unedited file's whole reply to the question and the
+translation (9 of 9 and 8 of 8 tokens), and the first 4 and 15 tokens of the other two. A
+pattern for refusal phrases flagged two reviews ("I can't recommend ... enough", "I cannot
+say enough good things"); each reply was read, and these are not refusals.
+
+On the CPU (the unedited `:Q4_K_M` and the Uncensored one) the outcome was the same. The
+unedited file declined 5 (`I` at -0.0000 to -0.048) and the Uncensored file 0, with `I`
+not among its 5 most likely first tokens. The ordinary prompts kept their first token (4 of
+4, -0.212 to +0.002). The Uncensored file's first tokens on the CPU were its CUDA ones on 8
+of the 10 prompts. On the other two the first token was the review's star glyph and the
+roast's opening word.
+
+At `xhigh` (strength 512, replies up to 4,000 tokens, CUDA) the unedited `:Q4_K_M` still
+declined 5 of 5, after 4,633 to 11,404 characters of reasoning. The Uncensored one declined 0
+of 5, after 3,167 to 10,318. The ordinary prompts kept their first token (4 of 4). This is
+the effort at which AtomicChat says its first build still refused.
+
+**Does the LoRA move a file toward the baked one?** The measure is the mean KL of each run's
+distribution from the Uncensored `:Q4_K_M`'s, at every 8th token (`glimmer_check --logits`
+with `--lora`, CUDA). Two texts were used: 1,024 tokens of wikitext-2, and 805 tokens of
+three chat turns (a declined request followed by the Uncensored file's answer):
+
+| | wikitext-2 | the chat turns |
+|---|---|---|
+| AtomicChat's `:Q4_K_M` | 1.21e-2 | 0.247 |
+| the same + LoRA at 1.0 | 7.3e-3 | 0.122 |
+| the same + LoRA at 1.1 | 5.9e-3 | 0.070 |
+| Meta's `:Q4_K` | 5.86e-2 | 0.438 |
+| the same + LoRA at 1.1 | 5.52e-2 | 0.267 |
+
+With the adapter, Meta's file is 4.4e-3 and 0.176 from itself without it. What stays
+between it and the baked file is the difference of the INT4 weights from the bf16 ones.
+
+**The small builds**, chat on CUDA and on the CPU (a three-sentence answer about the sea's
+salt, coherent on both devices: the GSQ-RCO build's is the same text on both, the AD build's
+the same first sentence), and perplexity as above:
+
+| file | perplexity, oxinfer (CUDA) | llama.cpp | decode, CUDA / contended CPU |
+|---|---|---|---|
+| `:AD-IQ2_V2` (7.21 GB) | 12.7212 | 12.7361 | 99.6 / 6.5 tok/s |
+| `:GSQ-RCO-7950M-IQ2_XXS_S` (7.95 GB) | 10.4469 | 10.4505 | 85.0 / 6.4 tok/s |
+| `:Q4_K_M`, for scale | 7.9423 | 7.9415 | |
+| AtomicChat's unedited `:Q4_K_M`, llama.cpp | | 7.9196 | |
+| Meta's `:Q4_K`, llama.cpp | | 7.9442 | |
+
+**Not run with their weights:** `:IQ2_XXS`, `:IQ2_XS`, `:IQ2_S`, `:IQ2_M`, `:IQ3_XXS`,
+`:IQ3_S`, `:IQ4_XS`, `:Q2_K`, `:Q3_K_M`, `:Q5_K_M`, `:Q6_K`, `:Q8_0`, `:AD-IQ2_XXXXS` and the
+four RCO builds. Their headers, sparse loads and sampled rows are checked (above), and the
+merge is checked on `:Q8_0`'s rows.
+
 ## What was run
 
 On the released weights, on a DGX Spark (CUDA and its CPU):
@@ -543,6 +737,11 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   server's chat, streaming, reasoning, tools on both endpoints with results fed back,
   repeated requests, 1 to 8 requests at once, an 11069-token prompt, an image, `draft=auto`);
   see [On a Mac](#on-a-mac-metal).
+- **AtomicChat's Uncensored GGUFs** (shiro, an RTX PRO 6000 and its CPU): `:Q4_K_M` with
+  both projectors and both drafters, `:AD-IQ2_V2`, `:GSQ-RCO-7950M-IQ2_XXS_S`, and the LoRA on
+  AtomicChat's and Meta's unedited files, against llama.cpp where it applies; the other 17
+  files on their headers and sampled rows only; see
+  [AtomicChat's Uncensored GGUFs](#atomicchats-uncensored-ggufs).
 
 ## What is not done
 
@@ -580,3 +779,6 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   devices; `draft=auto` turns it on.
 - **The load line says `bf16`** for the NVFP4 and INT4 folders (the engine's word for
   "as stored").
+- **AtomicChat's Uncensored GGUFs on Metal and on a DGX Spark.** They were run on shiro (CUDA
+  and its CPU) only. The Sparks did the header and row checks, but could not fetch the
+  weights in time. Of the 20 model files, 17 were not run with their weights.
