@@ -14,6 +14,19 @@ usage: python tools/ltx23_ref.py PART CKPT OUT [ARGS]
   vae CKPT OUT                   video VAE decoder (3 x 4 x 6 latents) and encoder (an image)
   audio CKPT OUT                 audio decoder (20 latents) and the vocoder with BWE
   up UPSAMPLER CKPT OUT T H W    a latent upsampler with the checkpoint's VAE statistics
+  pipe KIND CKPT GEMMA UPSAMPLER OUT NOISE PROMPT WxH FRAMES SEED [IMAGE|LORA] [STEPS]
+                                 the release's own pipeline classes (KIND distilled: DistilledPipeline,
+                                 t2v, or i2v with IMAGE at frame 0, crf 0; dev: TI2VidTwoStagesPipeline
+                                 with LORA as the distilled LoRA at strength 1, STEPS guided steps; ic:
+                                 ICLoraPipeline, EXTRA LORA,REFERENCE) in
+                                 float32: the transformer streamed block by block (`stream_model`, the
+                                 LoRAs fused per block in float32), Gemma 3 on bf16 weights upcast at
+                                 use; the noise read from NOISE/noise_{seed}.f32 in draw order (as
+                                 oxinfer's `--noise files:NOISE`); the states written as
+                                 OXINFER_LTX_DUMP writes oxinfer's (ctx_*, stage1_*, upsampled_video,
+                                 stage2_*, pixels, waveform)
+  cmp OURS REF                   oxinfer's OXINFER_LTX_DUMP folder against `pipe`'s: rel L2 of each
+                                 state, PSNR of the frames (8-bit, as written), SNR of the soundtrack
 """
 
 import copy
@@ -167,22 +180,35 @@ def dit(ckpt: str, out: Path, nb: int) -> None:
     dit_run(model, out, nb)
 
 
-def stream_model(ckpt: str, md: dict):
+def stream_model(ckpt: str, md: dict, loras=()):
     """The transformer in float32 with each block's weights read just before it runs and dropped
     after (every block of a 46 GB checkpoint in a few GB): built on the meta device, the
-    blocks' parameters materialized by forward hooks."""
+    blocks' parameters materialized by forward hooks. The checkpoint (and each LoRA of `loras`,
+    `(path, strength)` pairs, fused in float32 as `LoRAFuser` does: `W += strength B A`) is opened
+    for each block and closed after, so that its mapped pages do not stay in the resident set."""
     from ltx_core.model.transformer.model_configurator import LTXModelConfigurator
 
     with torch.device("meta"):
         model = LTXModelConfigurator.from_metadata(md)
-    f = safe_open(ckpt, framework="pt")
     pre = "model.diffusion_model."
 
     def load(mod, prefix):
-        for n, p in list(mod.named_parameters()):
+        with safe_open(ckpt, framework="pt") as f:
+            ws = {n: tensor(f, pre + prefix + n).to(DT) for n, _ in mod.named_parameters()}
+        for lf, st in loras:
+            with safe_open(lf, framework="pt") as g:
+                keys = set(g.keys())
+                for n, w in ws.items():
+                    if not n.endswith(".weight"):
+                        continue
+                    a = f"diffusion_model.{prefix}{n[: -len('.weight')]}.lora_A.weight"
+                    if a in keys:
+                        b = g.get_tensor(a.replace("lora_A", "lora_B")).to(DT)
+                        ws[n] = w + st * (b @ g.get_tensor(a).to(DT))
+        for n, w in ws.items():
             path, _, leaf = n.rpartition(".")
             owner = mod.get_submodule(path) if path else mod
-            setattr(owner, leaf, torch.nn.Parameter(tensor(f, pre + prefix + n), requires_grad=False))
+            setattr(owner, leaf, torch.nn.Parameter(w, requires_grad=False))
 
     def drop(mod):
         for n, p in list(mod.named_parameters()):
@@ -193,8 +219,9 @@ def stream_model(ckpt: str, md: dict):
     for name, child in model.named_children():
         if name != "transformer_blocks":
             load(child, name + ".")
-    for n, p in list(model.named_parameters(recurse=False)):
-        setattr(model, n, torch.nn.Parameter(tensor(f, pre + n), requires_grad=False))
+    with safe_open(ckpt, framework="pt") as f:
+        for n, p in list(model.named_parameters(recurse=False)):
+            setattr(model, n, torch.nn.Parameter(tensor(f, pre + n).to(DT), requires_grad=False))
     for i, b in enumerate(model.transformer_blocks):
         b.register_forward_pre_hook(lambda m, a, i=i: load(m, f"transformer_blocks.{i}."))
         b.register_forward_hook(lambda m, a, o: drop(m))
@@ -438,6 +465,224 @@ def up(upsampler: str, ckpt: str, out: Path, t: int, h: int, w: int) -> None:
     (out / "meta.json").write_text(json.dumps({"t": t, "h": h, "w": w, "out": list(y.shape)}))
 
 
+def bf16_upcast(model) -> None:
+    """Linear layers keep their bf16 weights, upcast at use (exact); everything else float32."""
+    import types
+
+    import torch.nn.functional as F
+
+    def lin(self, x):
+        return F.linear(x, self.weight.to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
+
+    for m in model.modules():
+        if isinstance(m, torch.nn.Linear):
+            m.forward = types.MethodType(lin, m)
+        else:
+            for n, p in list(m.named_parameters(recurse=False)):
+                p.data = p.data.float()
+            for n, b in list(m.named_buffers(recurse=False)):
+                if b.is_floating_point():
+                    setattr(m, n, b.float())
+
+
+def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Path, prompt: str, size: str,
+         frames: int, seed: int, extra: str | None, steps: int) -> None:
+    import contextlib
+
+    from ltx_core.components import noisers
+    from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
+    from ltx_core.model.transformer import X0Model
+    from ltx_core.loader.simple_builder import SimpleBuilder
+    from ltx_pipelines.utils.blocks import AudioDecoder, DiffusionStage, PromptEncoder, VideoDecoder, VideoUpsampler
+    from ltx_pipelines.utils.model_paths import ModelPaths
+
+    # The pipelines' bfloat16 (their latents, contexts and builders) as float32: a stand-in for
+    # `torch` in every ltx_pipelines module.
+    class F32Torch:
+        def __getattr__(self, k):
+            return torch.float32 if k == "bfloat16" else getattr(torch, k)
+
+    import ltx_pipelines.distilled  # noqa: F401  (imported first: every module below patched)
+    import ltx_pipelines.ic_lora  # noqa: F401
+    import ltx_pipelines.ti2vid_two_stages  # noqa: F401
+
+    for name, mod in list(sys.modules.items()):
+        if name.startswith("ltx_pipelines") and getattr(mod, "torch", None) is torch:
+            mod.torch = F32Torch()
+
+    # The noise from the files, each generator from the start of its seed's file.
+    drawn: dict[int, int] = {}
+
+    def sample(self, latent_state):
+        s = self.generator.initial_seed()
+        vals = np.fromfile(noise / f"noise_{s}.f32", dtype=np.float32)
+        n = latent_state.latent.numel()
+        at = drawn.get(id(self.generator), 0)
+        assert at + n <= len(vals), f"noise_{s}.f32: {len(vals)} values, {at + n} drawn"
+        drawn[id(self.generator)] = at + n
+        return torch.from_numpy(vals[at : at + n].copy()).view(latent_state.latent.shape).to(latent_state.latent.dtype)
+
+    noisers.GaussianNoiser._sample_noise = sample
+
+    def build_text_encoder(self):
+        return_ = self._text_encoder_builder.build(device=self._device, dtype=torch.bfloat16).eval()
+        bf16_upcast(return_.model if hasattr(return_, "model") else return_)
+        return return_
+
+    PromptEncoder._build_text_encoder = build_text_encoder
+    md = metadata(ckpt)
+
+    @contextlib.contextmanager
+    def transformer_ctx(self, **kwargs):
+        b = self._transformer_builder
+        loras = [(str(r.paths[0]), float(r.strength)) for r in b.loras if r.strength]
+        print("transformer: LoRAs", loras, flush=True)
+        yield X0Model(stream_model(ckpt, md, loras)).eval()
+
+    DiffusionStage._transformer_ctx = transformer_ctx
+
+    def rows_v(x):
+        return x[0].permute(1, 2, 3, 0).reshape(-1, x.shape[1])
+
+    def rows_a(x):
+        return x[0].permute(1, 0, 2).reshape(x.shape[2], -1)
+
+    calls = [0]
+    stage_call = DiffusionStage.__call__
+
+    def stage(self, *a, **k):
+        r = stage_call(self, *a, **k)
+        calls[0] += 1
+        i = calls[0]
+        if r.video is not None:
+            save(out, f"stage{i}_video", rows_v(r.video.latent))
+        if r.audio is not None:
+            save(out, f"stage{i}_audio", rows_a(r.audio.latent))
+        print(f"stage {i} done", flush=True)
+        return r
+
+    DiffusionStage.__call__ = stage
+    up_call = VideoUpsampler.__call__
+
+    def up(self, latent):
+        y = up_call(self, latent)
+        save(out, "upsampled_video", rows_v(y))
+        return y
+
+    VideoUpsampler.__call__ = up
+    pe_call = PromptEncoder.__call__
+
+    def pe(self, prompts, **k):
+        r = pe_call(self, prompts, **k)
+        save(out, "ctx_video", r[0].video_encoding[0])
+        save(out, "ctx_audio", r[0].audio_encoding[0])
+        print("text done", flush=True)
+        return r
+
+    PromptEncoder.__call__ = pe
+    vd_call = VideoDecoder.__call__
+
+    def vd(self, latent, *a, **k):
+        chunks = list(vd_call(self, latent, *a, **k))
+        px = torch.cat(chunks, 0) if len(chunks) > 1 else chunks[0]
+        info = {"shape": list(px.shape), "dtype": str(px.dtype), "min": float(px.float().min()), "max": float(px.float().max())}
+        print("pixels", info, flush=True)
+        save(out, "pixels", px.float())
+        (out / "pixels.json").write_text(json.dumps(info))
+        return iter(chunks)
+
+    VideoDecoder.__call__ = vd
+    ad_call = AudioDecoder.__call__
+
+    def ad(self, latent):
+        a = ad_call(self, latent)
+        print("waveform", tuple(a.waveform.shape), a.sampling_rate, flush=True)
+        save(out, "waveform", a.waveform.float())
+        return a
+
+    AudioDecoder.__call__ = ad
+
+    w, h = map(int, size.split("x"))
+    paths = ModelPaths.from_monolith(ckpt, gemma)
+    from ltx_pipelines.utils.types import ImageConditioningInput
+
+    images = [ImageConditioningInput.at(extra, 0, 1.0, crf=0)] if kind == "distilled" and extra else []
+    if kind == "ic":
+        # IC-LoRA: EXTRA is LORA,REFERENCE (a video file, or frames as an ffmpeg pattern such as
+        # dir/%03d.png: the same pixels as oxinfer's folder of frames).
+        from ltx_pipelines.ic_lora import ICLoraPipeline
+
+        lf, ref = extra.split(",", 1)
+        lora = [LoraPathStrengthAndSDOps(lf, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)]
+        pl = ICLoraPipeline(paths, upsampler, lora, device=torch.device("cpu"))
+        o = pl(prompt, seed, h, w, frames, 24.0, [], [(ref, 1.0)], tiling_config=None)
+    elif kind == "distilled":
+        from ltx_pipelines.distilled import DistilledPipeline
+
+        pl = DistilledPipeline(paths, upsampler, [], device=torch.device("cpu"))
+        o = pl(prompt, seed, h, w, 24.0, images, num_frames=frames, tiling_config=None)
+    else:
+        from ltx_pipelines.ti2vid_two_stages import TI2VidTwoStagesPipeline
+        from ltx_pipelines.utils.constants import DEFAULT_NEGATIVE_PROMPT, LTX_2_3_PARAMS
+
+        lora = [LoraPathStrengthAndSDOps(extra, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)]
+        pl = TI2VidTwoStagesPipeline(paths, lora, upsampler, [], device=torch.device("cpu"))
+        o = pl(prompt, DEFAULT_NEGATIVE_PROMPT, seed, h, w, 24.0, steps, LTX_2_3_PARAMS.video_guider_params,
+               LTX_2_3_PARAMS.audio_guider_params, [], num_frames=frames, tiling_config=None)
+    for k in ("video", "frames"):
+        v = getattr(o, k, None)
+        if isinstance(v, torch.Tensor):
+            print("output", k, tuple(v.shape), v.dtype, flush=True)
+    (out / "meta.json").write_text(json.dumps({"kind": kind, "prompt": prompt, "size": size, "frames": frames,
+                                              "seed": seed, "steps": steps, "extra": extra}))
+
+
+def cmp(ours: Path, ref: Path) -> None:
+    def rd(d, n):
+        f = d / f"{n}.f32"
+        return np.fromfile(f, dtype=np.float32) if f.exists() else None
+
+    for n in ("ctx_video", "ctx_audio", "stage1_video", "stage1_audio", "upsampled_video", "stage2_video", "stage2_audio"):
+        a, b = rd(ours, n), rd(ref, n)
+        if a is None or b is None:
+            print(f"{n}: missing ({'ours' if a is None else 'ref'})")
+            continue
+        if a.size != b.size and n.startswith("ctx"):
+            # The context's valid (last) rows against the reference's left-padded ones.
+            w = 4096 if n == "ctx_video" else 2048
+            k = min(a.size, b.size) // w
+            a, b = a[-k * w :], b[-k * w :]
+        if a.size != b.size:
+            print(f"{n}: {a.size} values vs {b.size}")
+            continue
+        print(f"{n}: rel L2 {np.linalg.norm(a - b) / np.linalg.norm(b):.2e}")
+    a, b = rd(ours, "pixels"), rd(ref, "pixels")
+    if a is not None and b is not None and a.size == b.size:
+        # oxinfer's frames are [t, h, w, 3] in [-1, 1]; the reference's decoder's as `pipe` saved
+        # them (meta.json's `pixels` shape), mapped the same way.
+        meta = json.loads((ref / "pixels.json").read_text()) if (ref / "pixels.json").exists() else {}
+        shp, lo = meta.get("shape"), meta.get("min", -1.0)
+        if shp and len(shp) == 4 and shp[-1] != 3:
+            b = b.reshape(shp).transpose(1, 2, 3, 0) if shp[0] == 3 else b.reshape(shp).transpose(0, 2, 3, 1)
+            b = b.reshape(-1)
+        if lo >= 0 and meta.get("max", 1) > 1.5:
+            b = b / 127.5 - 1.0
+        elif lo >= 0:
+            b = b * 2 - 1
+        q = lambda v: np.round(np.clip((v + 1) / 2, 0, 1) * 255)
+        mse = np.mean((q(a) - q(b)) ** 2)
+        print(f"pixels: rel L2 {np.linalg.norm(a - b) / np.linalg.norm(b):.2e}, PSNR {10 * np.log10(255**2 / max(mse, 1e-12)):.1f} dB")
+    elif a is not None or b is not None:
+        print(f"pixels: {None if a is None else a.size} vs {None if b is None else b.size}")
+    a, b = rd(ours, "waveform"), rd(ref, "waveform")
+    if a is not None and b is not None:
+        k = min(a.size, b.size)
+        if a.size != b.size:
+            print(f"waveform: {a.size} vs {b.size} samples, the first {k} compared")
+        a, b = a[:k], b[:k]
+        print(f"waveform: rel L2 {np.linalg.norm(a - b) / np.linalg.norm(b):.2e}, SNR {10 * np.log10(np.sum(b**2) / max(np.sum((a - b) ** 2), 1e-30)):.1f} dB")
+
+
 if __name__ == "__main__":
     part = sys.argv[1]
     torch.set_num_threads(int(os.environ.get("REF_THREADS", "16")))
@@ -455,5 +700,13 @@ if __name__ == "__main__":
         audio(sys.argv[2], Path(sys.argv[3]))
     elif part == "up":
         up(sys.argv[2], sys.argv[3], Path(sys.argv[4]), *map(int, sys.argv[5:8]))
+    elif part == "cmp":
+        cmp(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif part == "pipe":
+        a = sys.argv[2:]
+        torch.set_grad_enabled(False)
+        with torch.inference_mode():
+            pipe(a[0], a[1], a[2], a[3], Path(a[4]), Path(a[5]), a[6], a[7], int(a[8]), int(a[9]),
+                 a[10] if len(a) > 10 and a[10] else None, int(a[11]) if len(a) > 11 else 30)
     else:
         raise SystemExit(__doc__)
