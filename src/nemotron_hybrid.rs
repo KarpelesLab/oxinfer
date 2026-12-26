@@ -145,10 +145,27 @@ impl NemotronModel<'_> {
             .collect()
     }
 
-    /// What a split's plans take besides its blocks, measured on the plans of the last block
-    /// and the head ([`crate::gpu::decode::HybridRoom::measure`]).
+    /// What a split's plans take besides its blocks, measured on the plans of the last blocks
+    /// (from the last one of each kind on) and the head
+    /// ([`crate::gpu::decode::HybridRoom::measure`]).
     fn hybrid_room(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::HybridRoom {
-        let last = self.layers.len() - 1;
+        // (From the last block of each kind on, Mamba-2, attention and routed experts: a prompt
+        // plan's buffers are its blocks' kinds' at most. The last block alone,
+        // Nemotron-3.5-Lightning's routed experts, left out the attention's: its device
+        // blocks' prompt plan took 34 MB more than counted, and its card plan as much.)
+        let nl = self.layers.len();
+        let last_of = |f: fn(&Mixer) -> bool| (0..nl).rev().find(|&l| f(&self.layers[l].mixer));
+        let last = [
+            last_of(|m| matches!(m, Mixer::Mamba(_))),
+            last_of(|m| matches!(m, Mixer::Attn(_))),
+            last_of(|m| matches!(m, Mixer::Moe(_))),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(nl - 1, usize::min);
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!("[nemotron hybrid room: measured on the plans of blocks {last}..{nl} and the head]");
+        }
         let step = self.gpu_graph_from(false, true, last).and_then(|g| be.decode_plan(&g));
         let prompt = self
             .gpu_graph_from(false, false, last)

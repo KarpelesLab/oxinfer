@@ -1163,13 +1163,15 @@ pub(crate) fn card_pair(
         let lent = p.arena_share();
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
-                "[hybrid: the host layers' card plan takes {} MB{}]",
+                "[hybrid: the host layers' card plan takes {} MB{}; the device layers' prompt plan's buffers {} MB, their keys and values {} MB of them]",
                 need.unwrap_or(0) >> 20,
                 if lent.is_some() {
                     ", in the device layers' prompt plan's arena"
                 } else {
                     ""
-                }
+                },
+                p.device_bytes().map_or(0, |b| b.0) >> 20,
+                p.device_bytes().map_or(0, |b| b.1) >> 20
             );
         }
         let back = CARD_LENT.with(|c| c.replace(lent));
@@ -3005,12 +3007,14 @@ pub(crate) fn hybrid_with_card(
     let keep = hybrid_last(n, None).is_some_and(|last| at <= last);
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
-            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB, {} with its experts whole): layers {at}.. on the device, {} MB to spare{}]",
+            "[hybrid room: {} MB besides the layers with the host layers' card plan ({} MB of it past the arena it shares: slots {} MB, {} with its experts whole): layers {at}.. on the device, {} MB to spare; the device layers' prompt plan's buffers counted {} MB, {} of them its keys and values{}]",
             with.margin >> 20,
             (with.margin - room.margin) >> 20,
             slots.pieces >> 20,
             slots.whole >> 20,
             spare >> 20,
+            (room.prompt_own + with.card_extra(at, slots) + room.kv_out.get(at..).map_or(0, |k| k.iter().sum::<u64>())) >> 20,
+            room.kv_out.get(at..).map_or(0, |k| k.iter().sum::<u64>()) >> 20,
             if keep { "" } else { ", too few: no card plan" }
         );
     }
