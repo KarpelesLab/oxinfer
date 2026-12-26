@@ -219,6 +219,8 @@ struct Request {
     /// the attention mask video (`conditioning_attention_mask`).
     video_conditioning: Vec<(std::path::PathBuf, f32)>,
     attention_mask: Option<std::path::PathBuf>,
+    /// DubIt's video (`dubit`).
+    dubit: Option<std::path::PathBuf>,
     /// Every field of the request (LTX reads its own: `fps`, `one_stage`,
     /// `temporal_upscale`, `audio`, `eta`, `sigmas`, `stage2_sigmas`, `noise`, `strength`).
     fields: Value,
@@ -242,7 +244,7 @@ impl Request {
         let multipart_body = req.content_type.as_deref().is_some_and(|c| c.starts_with("multipart/"));
         // Fields as JSON values, media as local files.
         let (mut audio_input, mut video_input) = (None, None);
-        let (mut conditioning, mut attention_mask) = (Vec::new(), None);
+        let (mut conditioning, mut attention_mask, mut dubit) = (Vec::new(), None, None);
         // (Multipart: the `video_conditioning_strength` field, one value or a comma list.)
         let mut conditioning_strengths: Vec<f32> = Vec::new();
         let (fields, first, last, refs) = if multipart_body {
@@ -259,6 +261,7 @@ impl Request {
                     "video_input" => video_input = Some(media_part(api, p, &ext(), &mut temp)?),
                     "video_conditioning" | "video_conditioning[]" => conditioning.push(media_part(api, p, &ext(), &mut temp)?),
                     "conditioning_attention_mask" => attention_mask = Some(media_part(api, p, &ext(), &mut temp)?),
+                    "dubit" => dubit = Some(media_part(api, p, &ext(), &mut temp)?),
                     name => {
                         fields.insert(name.to_string(), Value::String(p.text()));
                     }
@@ -296,6 +299,9 @@ impl Request {
             }
             if let Some(u) = url("conditioning_attention_mask")? {
                 attention_mask = Some(to_file(api, &u, &mut temp)?);
+            }
+            if let Some(u) = url("dubit")? {
+                dubit = Some(to_file(api, &u, &mut temp)?);
             }
             // IC-LoRA's references: a URL, or an array of URLs or `{"url", "strength"}` objects.
             let entries = match v.get("video_conditioning") {
@@ -422,6 +428,7 @@ impl Request {
             video_input,
             video_conditioning,
             attention_mask,
+            dubit,
             fields,
             temp,
         })
@@ -693,6 +700,7 @@ fn run_ltx(j: &Job, r: &Request, pipe: &crate::ltx::Pipeline) -> ApiResult<crate
     o["audio_input"] = path(&r.audio_input);
     o["video_input"] = path(&r.video_input);
     o["conditioning_attention_mask"] = path(&r.attention_mask);
+    o["dubit"] = path(&r.dubit);
     o["video_conditioning"] = Value::Array(
         r.video_conditioning
             .iter()

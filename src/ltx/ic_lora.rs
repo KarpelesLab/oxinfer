@@ -21,6 +21,37 @@ use super::{Image, SPACE_SCALE, TIME_SCALE, VideoInput, resize_center_crop};
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
+/// DubIt (`DubItPipeline`): the video to dub (with its soundtrack) and its conditioning strength.
+/// The clip takes the video's frames (snapped to `8 k + 1`) and rate; the video is the reference
+/// of both stages, the LoRA on in both; its soundtrack's latents are appended to the audio rows
+/// as clean reference rows at negative times ([`audio_reference_positions`]), the first stage's
+/// audio in their place in the second stage, whose audio stays as the first left it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DubIt {
+    pub video: VideoInput,
+    pub strength: f32,
+}
+
+impl DubIt {
+    pub fn new(video: VideoInput, strength: f32) -> Self {
+        Self { video, strength }
+    }
+}
+
+/// `patchify_audio_reference_latent(negative_positions=True)`: the positions (middles, seconds)
+/// of `n` audio reference rows, moved before 0 by their own span and 0.04 s.
+pub fn audio_reference_positions(n: usize) -> Vec<f32> {
+    let at = |i: usize| ((i * 4) as f32 + 1.0 - 4.0).max(0.0) * 160.0 / 16000.0;
+    let end = at(n);
+    (0..n)
+        .map(|i| {
+            let (s, e) = (at(i) - end - 0.04, at(i + 1) - end - 0.04);
+            (s + e) / 2.0
+        })
+        .collect()
+}
+
 /// A reference video of an IC-LoRA run and its conditioning strength (1: kept clean).
 #[derive(Clone, Debug)]
 #[non_exhaustive]

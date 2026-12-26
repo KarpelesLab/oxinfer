@@ -2937,7 +2937,8 @@ pub unsafe extern "C" fn oxi_video_load(
 /// `lora` options) `video_conditioning` (reference video files: `FILE[:STRENGTH]` strings or
 /// `{"path", "strength"}` objects), `stage2_ic_lora`, `conditioning_attention_strength`,
 /// `conditioning_attention_mask` (a mask video file), `audio_input` (the first stage's frozen
-/// audio) and `refine_audio` (false: kept in the second stage). `progress` gets each denoising step
+/// audio), `refine_audio` (false: kept in the second stage), `tile` (`tile_height`,
+/// `tile_width`), `dubit` (DubIt: a video file with its soundtrack; `dubit_strength`). `progress` gets each denoising step
 /// (non-zero cancels). Writes the
 /// video (the `media` feature) to `out_video` in the format of its extension (`.mp4`: H.264 and
 /// AAC, also for other names; `.webm`: VP9 and Opus; `.avi`: Motion JPEG and PCM) and the

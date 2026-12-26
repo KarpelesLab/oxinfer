@@ -1006,7 +1006,7 @@ mod tests {
         let mut p = Params::new("a depth map");
         (p.width, p.height, p.frames) = (256, 128, Some(9));
         let plain = pipe.generate(&p, &mut progress).unwrap();
-        p.references.push(super::super::ic_lora::Reference::new(video, 1.0));
+        p.references.push(super::super::ic_lora::Reference::new(video.clone(), 1.0));
         let ic = pipe.generate(&p, &mut progress).unwrap();
         assert_eq!((ic.width, ic.height, ic.frames.len()), (256, 128, 9));
         assert_ne!(plain.frames, ic.frames);
@@ -1074,6 +1074,26 @@ mod tests {
         p.ic_tiling = Some(super::super::ic_lora::Tiling { height: 48, width: 64 });
         assert!(pipe.generate(&p, &mut progress).is_err());
         p.ic_tiling = None;
+        // DubIt: the video's frames and rate, its soundtrack as the audio reference; refused
+        // without a soundtrack or with other references.
+        let mut dub = video.clone();
+        dub.fps = 25.0;
+        dub.audio = Some(src.clone());
+        let mut q = Params::new("dub it");
+        (q.width, q.height) = (256, 128);
+        q.dubit = Some(super::super::ic_lora::DubIt::new(dub.clone(), 1.0));
+        let d = pipe.generate(&q, &mut progress).unwrap();
+        assert_eq!((d.width, d.height, d.frames.len(), d.fps), (256, 128, 9, 25));
+        let a = d.audio.as_ref().unwrap();
+        assert!(a.channels[0].len() <= (9.0 * 48000.0 / 25.0f64).round() as usize && a.channels[0].len() > 100);
+        assert_ne!(a.channels[0][..100], src.channels[0][..100]);
+        assert_eq!(d.frames, pipe.generate(&q, &mut progress).unwrap().frames);
+        q.references = p.references.clone();
+        assert!(pipe.generate(&q, &mut progress).is_err());
+        q.references.clear();
+        dub.audio = None;
+        q.dubit = Some(super::super::ic_lora::DubIt::new(dub, 1.0));
+        assert!(pipe.generate(&q, &mut progress).is_err());
         // Without the IC-LoRA, or at a size the downscale factor does not divide: refused.
         assert!(bare.generate(&p, &mut progress).is_err());
         (p.width, p.height) = (192, 128);

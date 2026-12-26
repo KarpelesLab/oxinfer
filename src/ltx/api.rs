@@ -383,7 +383,8 @@ pub fn references_from_json(o: &serde_json::Value) -> Result<Vec<(PathBuf, f32)>
 /// both streams regenerated unless `regenerate_video` / `regenerate_audio` is false),
 /// `video_conditioning` (IC-LoRA's reference videos, [`references_from_json`]: the IC-LoRA is
 /// among the pipeline's LoRAs) and `conditioning_attention_mask` (a file: their attention per
-/// region, times `conditioning_attention_strength`).
+/// region, times `conditioning_attention_strength`), `dubit` (a video file with its soundtrack:
+/// DubIt, `dubit_strength`).
 pub fn add_media(p: &mut Params, o: &serde_json::Value) -> Result<()> {
     let num = |k: &str| o[k].as_f64().or_else(|| o[k].as_str().and_then(|s| s.trim().parse().ok()));
     let b = |k: &str| o[k].as_bool().or_else(|| o[k].as_str().map(|s| matches!(s, "1" | "true" | "yes")));
@@ -408,6 +409,13 @@ pub fn add_media(p: &mut Params, o: &serde_json::Value) -> Result<()> {
     }
     if let Some(f) = o["conditioning_attention_mask"].as_str() {
         p.ic_attention_mask = Some(super::VideoInput::load(Path::new(f))?);
+    }
+    if let Some(f) = o["dubit"].as_str() {
+        let s = num("dubit_strength").unwrap_or(1.0) as f32;
+        if !(0.0..=1.0).contains(&s) {
+            bail!("dubit_strength: in [0, 1]");
+        }
+        p.dubit = Some(super::ic_lora::DubIt::new(super::VideoInput::load(Path::new(f))?, s));
     }
     Ok(())
 }

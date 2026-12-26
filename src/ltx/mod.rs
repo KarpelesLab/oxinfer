@@ -591,6 +591,9 @@ pub struct Params {
     /// window in both stages, the predictions blended; a split full-size stage needs
     /// [`Self::stage2_ic_lora`]).
     pub ic_tiling: Option<ic_lora::Tiling>,
+    /// DubIt (`dubit.DubItPipeline`): a video with its soundtrack to dub, for the DubIt IC-LoRA
+    /// among the [`Paths::loras`] ([`ic_lora::DubIt`]).
+    pub dubit: Option<ic_lora::DubIt>,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -650,6 +653,7 @@ impl Params {
             ic_attention_mask: None,
             ic_keep_audio: false,
             ic_tiling: None,
+            dubit: None,
             cancel: None,
         }
     }
@@ -915,6 +919,8 @@ struct Run<'a> {
     mask: Option<&'a SelfMask>,
     /// IC-LoRA's spatial windows (`--tile`): the transformer per window, the predictions blended.
     tiles: Option<&'a [ic_lora::TileRun]>,
+    /// The audio rows' positions (none: the soundtrack's own; DubIt's reference rows after them).
+    apos: Option<&'a [f32]>,
 }
 
 /// `get_res2s_coefficients(h, c2)`: `(a21, b1, b2)` from the phi functions of `-h c2` and `-h`.
@@ -1353,7 +1359,10 @@ impl Pipeline {
                 pos
             }
         };
-        let apos = audio_positions(audio.rows());
+        let apos = match run.apos {
+            Some(a) => a.to_vec(),
+            None => audio_positions(audio.rows()),
+        };
         let geo = (&pos[..], &apos[..], lh * lw);
         if run.sampler == Sampler::Res2s {
             return self.denoise_res2s(ctx, neg, video, audio, geo, p, run, progress);
@@ -1593,6 +1602,33 @@ impl Pipeline {
         // Audio to video: the clip's length from the audio when not given (`num_frames_from_audio_duration`),
         // the audio clipped to the clip, and the negative pass on the prompt's audio context (the
         // audio guider has no negative context).
+        // DubIt: the clip is the video's (its frames snapped, its rate), its reference in both
+        // stages with the LoRA, the audio of the second stage kept (`DubItPipeline`).
+        let p_dub;
+        let p = match &p.dubit {
+            Some(d) => {
+                if p.audio_input.is_some() || !p.references.is_empty() || p.ic_tiling.is_some() {
+                    bail!(
+                        "{}: DubIt takes its video alone (no other references, source audio or tiles)",
+                        self.name()
+                    );
+                }
+                if d.video.audio.is_none() {
+                    bail!("{}: DubIt needs the video's soundtrack (no audio stream)", self.name());
+                }
+                p_dub = Params {
+                    references: vec![ic_lora::Reference::new(d.video.clone(), d.strength)],
+                    stage2_ic_lora: true,
+                    ic_keep_audio: true,
+                    frames: Some(snap_frames(d.video.frames.len())),
+                    fps: d.video.fps,
+                    two_stage: true,
+                    ..p.clone()
+                };
+                &p_dub
+            }
+            None => p,
+        };
         // IC-LoRA with source audio (`ICLoraPipeline`'s `audio`): stage 1's frozen target audio for
         // a clip of the requested length (121 frames without one), which it must cover.
         let ic = !p.references.is_empty();
@@ -1862,6 +1898,32 @@ impl Pipeline {
             }
             None => None,
         };
+        // DubIt's audio reference (`AudioConditionByReferenceLatent`): the video's soundtrack
+        // encoded, its first `na` rows (zero-padded), clean after the clip's audio rows at negative
+        // positions; in the second stage the first stage's audio takes its place.
+        let dub_rows = match &p.dubit {
+            Some(d) => {
+                let a = d.video.audio.as_ref().context("DubIt: no soundtrack")?;
+                let af = ModelFiles::open_file(self.paths.audio_vae.as_ref().context("DubIt needs the audio VAE")?, false)?;
+                let rows = audio_enc::AudioEncoder::load(&af)?.encode(&a.channels, a.rate)?;
+                Some(audio_enc::conform_rows(rows, ac, na))
+            }
+            None => None,
+        };
+        let dub_positions = || {
+            let mut q = audio_positions(na);
+            q.extend(ic_lora::audio_reference_positions(na));
+            q
+        };
+        let append_audio_reference = |st: &mut State, rows: &[f32]| {
+            st.x.extend(std::iter::repeat_n(0.0, rows.len()));
+            st.clean.extend_from_slice(rows);
+            st.mask.extend(std::iter::repeat_n(0.0, rows.len() / ac));
+        };
+        if let Some(r) = &dub_rows {
+            append_audio_reference(&mut audio, r);
+        }
+        let apos1 = dub_rows.as_ref().map(|_| dub_positions());
         if let Some(r) = &source_rows {
             dump("source_audio", r);
             audio.x = r.clone();
@@ -1926,6 +1988,7 @@ impl Pipeline {
                 sampler: p.sampler,
                 mask: attn1.as_ref(),
                 tiles: tiles1.as_deref(),
+                apos: apos1.as_deref(),
             },
             progress,
         );
@@ -1935,6 +1998,10 @@ impl Pipeline {
             audio.x = r.clone();
         }
         let mut planes = slot_rows(&video, &slots1);
+        // (DubIt's reference rows dropped.)
+        audio.x.truncate(na * ac);
+        audio.clean.truncate(na * ac);
+        audio.mask.truncate(na);
         let stage1_audio = audio.x.clone();
         clip(&mut video, lt * lh * lw);
         dump("stage1_video", &video.x);
@@ -2001,6 +2068,11 @@ impl Pipeline {
                 false => source_rows.is_some() || (guided && !p.refine_audio),
             };
             let frozen = keep && (source_rows.is_some() || p.sampler != Sampler::Res2s);
+            let apos2 = dub_rows.as_ref().map(|_| dub_positions());
+            if dub_rows.is_some() {
+                let r = a2.x.clone();
+                append_audio_reference(&mut a2, &r);
+            }
             a2.noise(&mut rng, if frozen { 0.0 } else { s0 });
             if frozen {
                 a2.clean = a2.x.clone();
@@ -2026,6 +2098,7 @@ impl Pipeline {
                     sampler: p.sampler,
                     mask: attn2.as_ref(),
                     tiles: tiles2.as_deref(),
+                    apos: apos2.as_deref(),
                 },
                 progress,
             );
@@ -2175,6 +2248,7 @@ impl Pipeline {
                             sampler: Sampler::Euler,
                             mask: None,
                             tiles: None,
+                            apos: None,
                         },
                         progress,
                     )?;
@@ -2533,6 +2607,7 @@ impl Pipeline {
                 sampler: p.sampler,
                 mask: None,
                 tiles: None,
+                apos: None,
             },
             progress,
         );
@@ -2613,6 +2688,7 @@ impl Pipeline {
                 sampler: p.sampler,
                 mask: None,
                 tiles: None,
+                apos: None,
             },
             progress,
         );

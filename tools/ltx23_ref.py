@@ -21,7 +21,9 @@ usage: python tools/ltx23_ref.py PART CKPT OUT [ARGS]
                                  the release's own pipeline classes (KIND distilled: DistilledPipeline,
                                  t2v, or i2v with IMAGE at frame 0, crf 0; dev: TI2VidTwoStagesPipeline
                                  with LORA as the distilled LoRA at strength 1, STEPS guided steps; ic:
-                                 ICLoraPipeline, EXTRA LORA,REFERENCE) in
+                                 ICLoraPipeline, EXTRA LORA,REFERENCE (REF_STAGE2, REF_TILE, REF_ATTN,
+                                 REF_MASK, REF_AUDIO, REF_NO_REFINE); dubit: DubItPipeline, EXTRA
+                                 LORA,VIDEO) in
                                  float32: the transformer streamed block by block (`stream_model`, the
                                  LoRAs fused per block in float32), Gemma 3 on bf16 weights upcast at
                                  use; the noise read from NOISE/noise_{seed}.f32 in draw order (as
@@ -621,6 +623,7 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
             return torch.float32 if k == "bfloat16" else getattr(torch, k)
 
     import ltx_pipelines.distilled  # noqa: F401  (imported first: every module below patched)
+    import ltx_pipelines.dubit  # noqa: F401
     import ltx_pipelines.ic_lora  # noqa: F401
     import ltx_pipelines.ti2vid_two_stages  # noqa: F401
 
@@ -734,10 +737,36 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
         # dir/%03d.png: the same pixels as oxinfer's folder of frames).
         from ltx_pipelines.ic_lora import ICLoraPipeline
 
+        # REF_STAGE2=1: --stage-2-ic-lora; REF_TILE=HxW: --tile (windows of H x W pixels);
+        # REF_ATTN=S: the conditioning attention strength; REF_MASK=FILE: the mask video
+        # (`_load_mask_video` at half the size, times REF_ATTN); REF_AUDIO=FILE: the source audio
+        # (REF_NO_REFINE=1: --no-refine-audio).
+        from ltx_pipelines.ic_lora import _load_mask_video, resolve_ic_lora_stages
+        from ltx_pipelines.utils.media_io import AudioInput
+
         lf, ref = extra.split(",", 1)
         lora = [LoraPathStrengthAndSDOps(lf, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)]
-        pl = ICLoraPipeline(paths, upsampler, lora, device=torch.device("cpu"))
-        o = pl(prompt, seed, h, w, frames, 24.0, [], [(ref, 1.0)], tiling_config=None)
+        env = os.environ.get
+        tile = env("REF_TILE")
+        th, tw = map(int, tile.split("x")) if tile else (None, None)
+        stages = resolve_ic_lora_stages(height=h, width=w, tile=bool(tile), tile_height=th, tile_width=tw,
+                                        stage_2_ic_lora=env("REF_STAGE2") == "1")
+        pl = ICLoraPipeline(paths, upsampler, lora, device=torch.device("cpu"), stages=stages)
+        attn = float(env("REF_ATTN", "1"))
+        mask = _load_mask_video(env("REF_MASK"), h // 2, w // 2, frames) if env("REF_MASK") else None
+        audio = AudioInput(Path(env("REF_AUDIO")), 0.0) if env("REF_AUDIO") else None
+        o = pl(prompt, seed, h, w, frames, 24.0, [], [(ref, 1.0)], tiling_config=None,
+               conditioning_attention_strength=attn, conditioning_attention_mask=mask, audio=audio,
+               refine_audio=env("REF_NO_REFINE") != "1")
+    elif kind == "dubit":
+        # DubIt with EXTRA LORA,VIDEO (the video with its soundtrack; any IC-LoRA stands in for
+        # DubIt's own to check the pipeline).
+        from ltx_pipelines.dubit import DubItPipeline
+
+        lf, ref = extra.split(",", 1)
+        pl = DubItPipeline(paths, upsampler, LoraPathStrengthAndSDOps(lf, 1.0, LTXV_LORA_COMFY_RENAMING_MAP),
+                           device=torch.device("cpu"))
+        o = pl(prompt, seed, h, w, [], ref, 1.0, tiling_config=None)
     elif kind == "distilled":
         from ltx_pipelines.distilled import DistilledPipeline
 

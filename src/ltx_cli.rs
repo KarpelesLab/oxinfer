@@ -92,6 +92,8 @@ pub struct LtxArgs {
     pub tile: bool,
     pub tile_height: Option<usize>,
     pub tile_width: Option<usize>,
+    /// `--dubit FILE[:STRENGTH]`: DubIt, the video (with its soundtrack) to dub.
+    pub dubit: Option<String>,
 }
 
 fn floats(v: &str) -> Result<Vec<f32>> {
@@ -148,6 +150,7 @@ impl LtxArgs {
             "--conditioning-attention-mask" => self.ic_attention_mask = Some(val()?),
             "--no-refine-audio" => self.no_refine_audio = true,
             "--tile" => self.tile = true,
+            "--dubit" => self.dubit = Some(val()?),
             "--tile-height" => self.tile_height = Some(val()?.parse()?),
             "--tile-width" => self.tile_width = Some(val()?.parse()?),
             // (The release's own enhancer: [`ltx::enhance::DEFAULT_ENHANCER`] for LTX-2.5, the text
@@ -360,6 +363,16 @@ pub fn run(args: &Args) -> Result<()> {
         bail!("the conditioning attention strength must be in [0, 1]");
     }
     p.ic_keep_audio = a.no_refine_audio;
+    if let Some(v) = &a.dubit {
+        let (f, strength) = match v.rsplit_once(':') {
+            Some((f, s)) if s.parse::<f32>().is_ok() => (f, s.parse::<f32>()?),
+            _ => (v.as_str(), 1.0),
+        };
+        if !(0.0..=1.0).contains(&strength) {
+            bail!("--dubit {v:?}: the strength must be in [0, 1]");
+        }
+        p.dubit = Some(ltx::ic_lora::DubIt::new(ltx::VideoInput::load(Path::new(f))?, strength));
+    }
     if a.tile {
         let d = ltx::ic_lora::Tiling::DEFAULT;
         p.ic_tiling = Some(ltx::ic_lora::Tiling {
