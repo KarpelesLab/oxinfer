@@ -1604,7 +1604,7 @@ fn render_line_as_flowing_text(line: &mut [ProjectedTextItem], min_x: f32, media
             .iter()
             .filter_map(|it| {
                 let n = it.item.text.chars().filter(|c| !c.is_whitespace()).count();
-                (n > 0 && it.item.width > 0.0).then(|| it.item.width / n as f32)
+                (n > 0 && it.item.width > 0.0).then_some(it.item.width / n as f32)
             })
             .collect();
         if advs.is_empty() {

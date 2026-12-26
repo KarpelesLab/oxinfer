@@ -483,7 +483,7 @@ fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice, Vec<String>)> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("a tool has no name".into()))?;
             let ns = t.get("namespace").filter(|n| !n.is_null()).or_else(|| f.get("namespace"));
-            let name = qualified_name(name, ns).map_err(&bad)?;
+            let name = qualified_name(name, ns).map_err(bad)?;
             let mut description = f.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
             if let Some(d) = ns
                 .and_then(|n| n.get("description"))

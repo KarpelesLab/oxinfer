@@ -683,8 +683,8 @@ impl CudaFlux {
                 nk: nk as u32,
                 scale: 1.0 / (hd as f32).sqrt(),
                 pad: 0,
-                qb: mask.map_or(0, &cf),
-                kb: mask.map_or(0, &cf),
+                qb: mask.map_or(0, cf),
+                kb: mask.map_or(0, cf),
             };
             be.launch(
                 f.v_scale,

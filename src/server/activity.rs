@@ -676,7 +676,7 @@ impl Activity {
             None => {
                 // The first sample: the average since the start.
                 let up = self.started.elapsed().as_secs_f64();
-                *pct = (up > 0.0).then(|| secs / up * 100.0);
+                *pct = (up > 0.0).then_some(secs / up * 100.0);
                 *last = Some((now, secs));
             }
         }

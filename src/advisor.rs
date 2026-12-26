@@ -2052,7 +2052,7 @@ fn variants_of(m: &Model) -> Vec<(String, Format, &'static str, f64, f64)> {
 
 /// Tokens per second of a decode streaming `token_gb` at `rate` GB/s over `layers` layers.
 fn speed(token_gb: f64, rate: f64, layers: u16, layer_ms: f64) -> Option<f64> {
-    (rate > 0.0 && token_gb > 0.0).then(|| 1.0 / (token_gb / rate + layers as f64 * layer_ms / 1e3))
+    (rate > 0.0 && token_gb > 0.0).then_some(1.0 / (token_gb / rate + layers as f64 * layer_ms / 1e3))
 }
 
 /// The repo folder of the cache (`org--name`), for a `repo` or `repo:FILE` spec.
