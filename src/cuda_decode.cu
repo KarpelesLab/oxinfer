@@ -983,6 +983,11 @@ template <int D> struct Q8R {
 #ifndef DQ8_L2PF
 #define DQ8_L2PF (!DPREFETCH)
 #endif
+// (`Q8X_L2PF`: `dattn_body_x` over q8 rows of 512 asks lines of its rows into L2 whole where two
+// or more KV heads interleave their rows: the GB10's module, as `DQ8_L2PF`.)
+#ifndef Q8X_L2PF
+#define Q8X_L2PF (!DPREFETCH)
+#endif
 #define DQ8LB_2 __launch_bounds__(256, 2)
 #define DQ8LB_4 __launch_bounds__(256, 2)
 #define DQ8LB_8 __launch_bounds__(256, 2)
@@ -1239,6 +1244,24 @@ __device__ __forceinline__ void dattnq_body(const float* q, const unsigned char*
         __syncthreads();
     }
 }
+// The 128-byte lines of the q8 rows of positions j .. j + n - 1 (below j1) of KV head kvh asked
+// into L2 whole (`Q8X_L2PF`), a lane a line: each row's first and last lines (EDGE), the ones it
+// shares with the rows of the KV heads beside it, or all of them (a row of 544 bytes: 6 at most).
+template <bool EDGE, typename KT, typename AT>
+__device__ __forceinline__ void q8x_pf(const KT* c, AT at, unsigned int j, unsigned int n, unsigned int j1, unsigned int nkv,
+                                       unsigned int kvh, unsigned int hd, unsigned int lane) {
+    constexpr unsigned int NL = EDGE ? 2 : 6;
+    if (!Q8X_L2PF || nkv < 2) return;
+    for (unsigned int u = lane; u < n * NL; u += 32) {
+        unsigned int r = u / NL, jr = j + r, x = u % NL;
+        if (jr < j1) {
+            size_t ra = (size_t)kv_head(c, at(jr), nkv, kvh, hd), la;
+            if (EDGE) la = x == 0 ? ra & ~(size_t)127 : (ra + kv_qb(hd) - 1) & ~(size_t)127;
+            else la = (ra & ~(size_t)127) + 128 * x;
+            if (la < ra + kv_qb(hd)) asm volatile("prefetch.global.L2 [%0];" ::"l"(la));
+        }
+    }
+}
 // SEL: QSA's list of positions `idx` (block 4 of `DAP`). KT: the caches' rows (`kv_ld`).
 //
 // Each warp takes blocks of 32 keys. Scores: short ranges (fewer than DATTN_LONG_* keys) have lane
@@ -1282,34 +1305,45 @@ __device__ __forceinline__ void dattn_body_x(const float* q, const KT* kc, const
     }
     unsigned int j0 = lo + split * chunk, j1 = min(len, j0 + chunk);
     // q8 rows of 512 (`Q8X`): on the long path each lane's 16 codes (one 16-byte load) and their
-    // scale for the next key are loaded while the current key is scored, and the value rounds
-    // take 8 keys an unrolled pass, not 4. One row a warp in flight held the kernel at 122 GB/s
-    // on the GB10 (`ncu`: warps stalled on their loads, half the bytes of each 32-byte sector a
-    // load instruction moved); with two heads a block (`attn_grp`), 300 -> 199 us a layer at 32k
-    // (8/1, `dattn_bench`). The same products and sums in the same order: the f32 kernel's bits.
+    // scale are loaded 4 keys at once before the 4 are scored, and the value rounds take 8 keys
+    // an unrolled pass, not 4. One row a warp in flight held the kernel at 122 GB/s on the GB10
+    // (`ncu`: warps stalled on their loads, half the bytes of each 32-byte sector a load
+    // instruction moved); with the next key loaded ahead and two heads a block (`attn_grp`), 300
+    // -> 199 us a layer at 32k (8/1, `dattn_bench`), 4 keys at once 194. Where KV heads
+    // interleave their rows (2 KV heads: Gemma 4's global layers), the GB10 filled the lines a
+    // row shares with the next KV head's from memory a part at a time, as at heads of 128
+    // (`DQ8_L2PF`): there each block of keys and values asks those lines into L2 whole first,
+    // all of the value rows' lines where 4 blocks or more read them (16 query heads on 2), which
+    // was faster there and slower at 8 on 2 (`q8x_pf`); 32k 8/2 331 -> 319 us, 16/2 387 -> 351.
+    // The same products and sums in the same order: the f32 kernel's bits.
     constexpr bool Q8X = sizeof(KT) == 1 && HD == 512;
     for (unsigned int base = j0 + sg * 32; base < j1; base += 8 * 32) {
         unsigned int j = base + lane;
         float s[G];
         for (int g = 0; g < G; g++) s[g] = NEG;
         if (Q8X && rows) {
-            // (DK = 16, LK = 32, R = 1: a key a round, lane kl its dimensions 16 kl ...)
-            uint4 cu[2];
-            unsigned int cs[2];
-            auto ld = [&](unsigned int r, unsigned int b) {
-                unsigned int jr = base + r;
-                if (jr < j1) {
-                    const unsigned char* row = (const unsigned char*)kv_head(kc, at(jr), p.nkv, kvh, HD);
-                    cu[b] = *(const uint4*)(row + kl * 16);
-                    cs[b] = ((const unsigned short*)(row + HD))[kl >> 1];
-                }
-            };
-            ld(0, 0);
-            ld(1, 1);
+            // (DK = 16, LK = 32, R = 1: a key a round, lane kl its dimensions 16 kl ...; KB keys'
+            // codes and scales loaded at once, then scored. 8 at once took 163 registers.)
+            constexpr unsigned int KB = 4;
 #pragma unroll 1
-            for (unsigned int r0 = 0; r0 < 32; r0 += 2) {
+            for (unsigned int r0 = 0; r0 < 32; r0 += KB) {
+                q8x_pf<true>(kc, at, base + r0, KB, j1, p.nkv, kvh, HD, lane);
+                uint4 cu[KB];
+                unsigned int cs[KB];
 #pragma unroll
-                for (unsigned int b = 0; b < 2; b++) {
+                for (unsigned int b = 0; b < KB; b++) {
+                    unsigned int jr = base + r0 + b;
+                    if (jr < j1) {
+                        const unsigned char* row = (const unsigned char*)kv_head(kc, at(jr), p.nkv, kvh, HD);
+                        cu[b] = *(const uint4*)(row + kl * 16);
+                        cs[b] = ((const unsigned short*)(row + HD))[kl >> 1];
+                    } else {
+                        cu[b] = make_uint4(0u, 0u, 0u, 0u);
+                        cs[b] = 0u;
+                    }
+                }
+#pragma unroll
+                for (unsigned int b = 0; b < KB; b++) {
                     unsigned int r = r0 + b, jr = base + r;
                     float kk[16];
                     float d = kv_h2f((unsigned short)cs[b]);
@@ -1319,7 +1353,6 @@ __device__ __forceinline__ void dattn_body_x(const float* q, const KT* kc, const
                         kk[8 + e] = kv_q2f(cu[b].z >> (8 * e)) * d;
                         kk[12 + e] = kv_q2f(cu[b].w >> (8 * e)) * d;
                     }
-                    if (r + 2 < 32) ld(r + 2, b);
                     float pg[G];
                     for (int g = 0; g < G; g++) {
                         float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1402,6 +1435,10 @@ __device__ __forceinline__ void dattn_body_x(const float* q, const KT* kc, const
         }
         unsigned int nb = min(32u, j1 - base);
         constexpr int VU = Q8X ? 8 : 4;
+        if (Q8X && rows) {
+            if (p.nh / p.nkv >= 8) q8x_pf<false>(vc, at, base, nb, base + nb, p.nkv, kvh, HD, lane);
+            else q8x_pf<true>(vc, at, base, nb, base + nb, p.nkv, kvh, HD, lane);
+        }
 #pragma unroll VU
         for (unsigned int t0 = 0; t0 < nb; t0 += S) {
             unsigned int t = t0 + sub;

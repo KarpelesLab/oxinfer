@@ -2485,6 +2485,56 @@ run by run alternated, medians, tok/s: after 16,384 61.0 / 63.6 / 63.7 -> 65.0 /
 32,768 58.2 / 59.4 / 59.4 -> 60.4 / 60.5 / 60.2 (the first run of the day slower; 1-2% from the
 second on, the global layers being a sixth of the model's).
 
+**q8 rows at heads of 512, the GB10 again** (December 26). `ncu` on `dattnq_16_2` (8/1, 32k)
+after the change above: still the loads (long scoreboard 6.6 of the 11.1 cycles between a warp's
+instructions; 0.5 warps of 3.6 eligible a scheduler, 32% of the issue slots), the key rounds 47% of
+the samples, the value rounds 37%, the block's setup and merge 11%; 128 registers, two blocks an
+SM; L2 hit rate 75% (each KV head's rows read by 4 blocks). Now on the long path each warp loads 4
+keys' codes and scales at once, then scores them (the same products in the same order), and on
+the GB10 (`Q8X_L2PF`, the integrated device's module), where KV heads interleave their rows (2 KV
+heads of 512: a row is 544 of every 1,088 bytes, its first and last 128-byte lines shared with the
+other KV head's), each 4 keys' rows and each block of 32 value rows ask their lines into L2 whole
+first (`prefetch.global.L2`, a lane a line): the first and last line of each row, and all of the
+value rows' lines where 8 query heads or more share a KV head (4 blocks reading each row). The f32
+kernel's bits as before (`half_cache_attention_matches_f32_rows_of_its_values`,
+`decode_attention_long_matches_reference`; the `attention` and `cuda::` tests, 77 passed on the GB10,
+with `kv_q8` and `dattn` 79 on the RTX 5080).
+`dattn_bench`, µs a layer, three runs of each alternated, medians (each three within 1-2%; the
+RTX 5080's module takes the 4 keys at once only, the prefetch being the GB10's):
+
+| heads (query / KV), positions | GB10 before | after | RTX 5080 before | after |
+|---|---|---|---|---|
+| 8/1, 4,096 | 37.9 | 38.6 | 23.4 | 21.0 |
+| 8/1, 16,384 | 111.9 | 110.4 | 56.3 | 53.4 |
+| 8/1, 32,768 | 198.8 | 194.0 (184 GB/s) | 94.2 | 88.6 (402 GB/s) |
+| 8/2, 4,096 | 50.5 | 49.0 | 24.5 | 22.0 |
+| 8/2, 16,384 | 175.5 | 169.6 | 65.1 | 63.3 |
+| 8/2, 32,768 | 331.4 | 318.4 (224 GB/s; half rows 557) | 111.2 | 107.5 (664 GB/s) |
+| 16/2, 4,096 | 66.3 | 65.0 | 27.2 | 25.6 |
+| 16/2, 16,384 | 208.5 | 196.2 | 95.8 | 87.4 |
+| 16/2, 32,768 | 386.7 | 350.2 (204 GB/s) | 169.3 | 151.1 (472 GB/s) |
+
+(GB10 beside the live cluster server, load average below 1; RTX 5080 with other agents' builds
+beside, load average 1-5.) Gemma 4 E4B Q4_K_M (8 query heads on 2 KV heads of 512 in 7 of its 42
+layers), GB10, `parity_bench MODEL pp=512 tg=64 depth=16384,32768 reps=3 gpu_kv=q8 lookup=0
+draft=none mtp=0`, before and after run by run alternated, three rounds, medians, tok/s: after
+16,384 66.4 / 66.3 / 66.2 -> 66.6 / 66.3 / 66.3, after 32,768 62.3 / 62.1 / 62.0 -> 62.6 / 62.3 /
+62.4 (0.5%: the attention of the global layers is about a seventh of a step at 32k).
+
+Each part alone (32k): the 4 keys at once 8/1 199 -> 191, 16/2 387 -> 371, 8/2 level; the first
+and last lines 8/2 331 -> 318-323 (all of each row's lines 330), all of the value rows' lines
+16/2 371 -> 346-351 (their first and last lines 370). Slower or no better, 8/1 / 8/2 / 16/2 at
+32k: the rows copied into a ring of 6 or 8 rows a warp in shared memory by `cp.async` (16-byte
+copies, a row a group or 2-4 rows a pass; the same arithmetic from shared memory): 246-284 / 378-393
+/ 508; 8 keys at once 237 / 349 / 438 (163 registers, one block an SM; capped at 128: 192 / 334 /
+371, spills); launch bounds of 3 blocks an SM, with the queries read from shared memory each key
+instead of held in registers: 432-479 / 482-527 / 833-900 (spills); four heads a block 914 (576
+bytes of stack); two head groups a block of 512 threads, their warps reading the same rows (for
+the L1 to serve the second): 208 / 337 / 409; the codes and scales by `ld.global.nc` with
+`L2::256B` (level), by `asm volatile` (346-354: the loads then stay where they are written); 16
+value rows an unrolled pass (187 / 333 / 366: level); all of the value rows' lines at 8/1 too
+(32k 190, but 4k 40.3 and 16k 113.5).
+
 **Decoding** (Qwen3-8B Q4_K_M, `parity_bench MODEL pp=512 tg=64 depth=4096,16384,32768 reps=3
 lookup=0 draft=none mtp=0 mmap=1 gpu_kv=f16|q8`, the two run by run alternated, medians of each
 run; tg128 after a short prompt `pp=512 tg=128`, `reps=5` on the RTX 5080, 3 on the GB10):
