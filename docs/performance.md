@@ -2075,12 +2075,116 @@ Checked: `tests/cuda_hybrid_card.rs`, now also with the experts in pieces (an ex
 plan's bits; the unit tests `a_card_plan_sends_routed_experts_in_pieces`,
 `a_card_plan_counts_what_it_takes_past_the_arena_it_shares`.
 
-Not done: the room counts the device layers' prompt plan's activations as the probe's (the last
-layer's and the head's at 2048 tokens), which Nemotron-H's prompt plans pass by about 40 MB
-(the Mamba-2 blocks' buffers: 957 MB for the device blocks', 900 counted), taken from the
-512 MB reserve; a long conversation's
-host-layer KV copies still go up again at every prompt that takes the card plan (its slot is
-the pass's own).
+Not done then (both below, December 26): the room counted the device layers' prompt plan's
+activations as the probe's (the last layer's and the head's at 2048 tokens), which Nemotron-H's
+prompt plans passed by about 40 MB, taken from the 512 MB reserve; a long conversation's
+host-layer KV copies went up again at every prompt that took the card plan (its slot was the
+pass's own).
+
+### The host layers' KV copies kept between prompts; Nemotron-H's room (December 26)
+
+**Kept copies.** The card plan's pass sent every host layer's keys and values up into a slot of
+its own and freed it after, at every prompt that took the card plan, and a long prompt is
+several (the engine's prompt chunks of 2048 tokens: an 8192-token prompt's last chunk sent the
+first 6144 positions up again). Now the session's slot of the device layers keeps the pass's
+slot (`CudaSlot::card`) where the split's room allows (`gpu::decode::card_keeps`: the copies
+fit in what the device layers' counted KV room, 8192 positions a layer or a ring's rows, leaves
+at the prompt's end, and the card keeps the 512 MB reserve free beside what the session's copies
+grow by to there). The next pass sends only the positions added since (decoded on the host) and
+what a rewind dropped. The kept copies are the first to go when the device layers' copies need
+room (a growth, `sync_kv` and `await_kv_room`), and go with the session's (an idle session's,
+`release_kv`); a split whose device layers change drops them with the old slot.
+`OXINFER_GPU_CARD_KEEP=0` (`gpu::decode::set_card_keep(Some(false))`): sent up at every pass, as
+before.
+
+**Bits.** The kernels read the same rows either way: `tests/cuda_hybrid_card.rs` now runs a
+second prompt (40 tokens) on the session, right after the first (the whole model's prompt
+plan's logits bit for bit) and after 4 greedy steps (the same bits with the copies kept and
+sent up again), for the tiny Qwen3 MoE (bf16, Q4_K GGUF), Qwen3.5, Gemma 4 dense and MoE and
+Nemotron-H, the kept copies found (`gpu::decode::card_reused`; none for Qwen3.5, whose two host
+layers are Gated DeltaNet ones). Unit test:
+`hybrid_tests::a_session_keeps_its_card_kv_copies_in_the_device_layers_room`.
+
+**What sending them up costs** (shiro, `OXINFER_BENCH_CARD_MB=15500`, the copies sent up at
+every pass, `OXINFER_CUDA_DECODE_TRACE=1` timing the host-to-device copies of `sync_kv`, which
+are synchronous and come before the step's kernels; the prompt's time from the paired runs
+below; `pp_depth=D`: the prompt after one of D tokens in the session):
+
+| | host layers' rows up | device layers' rows up | prompt | share |
+|---|---|---|---|---|
+| Qwen3-30B-A3B, pp512 @ d2048 | 46 MB, 2.8 ms | | 140 ms | 2.0% |
+| Qwen3-30B-A3B, pp2048 @ d2048 | 46 MB, 2.8 ms | | 227 ms | 1.2% |
+| Qwen3-30B-A3B, pp512 @ d6144 | 138 MB, 7.5 ms | | 129 ms | 5.8% |
+| Qwen3-30B-A3B, pp2048 @ d6144 | 138 MB, 7.7 ms | 466 MB, 23.0 ms | 319 ms | 2.4% + 7.2% |
+| Qwen3-30B-A3B, pp8192 | 277 MB, 15.7 ms | 776 MB, 41.6 ms | 836 ms | 1.9% + 5.0% |
+| Gemma 4 31B, pp512 @ d2048 | 319 MB, 15.6 ms | 717 MB, 37.0 ms | 512 ms | 3.0% + 7.2% |
+| Gemma 4 31B, pp2048 @ d2048 | 319 MB, 15.7 ms | 717 MB, 38.7 ms | 1,332 ms | 1.2% + 2.9% |
+| Gemma 4 31B, pp512 @ d6144 | 419 MB, 20.8 ms | 923 MB, 45.5 ms | 364 ms | 5.7% + 12.5% |
+| Gemma 4 31B, pp8192 | 1,107 MB, 56.3 ms | 2,416 MB, 117.8 ms | about 4.3 s | 1.3% + 2.7% |
+| Nemotron-3.5-Lightning, any | 2-6 MB, 0.2-0.4 ms | | | under 0.1% |
+
+(About 16-20 GB/s from pageable memory. Nemotron-H's 12 host blocks hold two attention
+blocks.) The device layers' rows are the larger part, and the kept copies do not touch them:
+the device layers' copies are freed and made again from the host's caches, Qwen3-30B-A3B's when
+a prompt takes them past what the session's first prompt reserved (no room for the larger copy
+beside the old one: `a session's KV copies freed (518 MB)` before the measured chunk), Gemma 4
+31B's at every pass (its host layers' copies, 570-730 MB, find no room beside the device
+layers': the card plan's pass frees those, `beside`). The split's room counts the device
+layers' copies at 8192 positions, not the host layers' copies a card plan's pass makes.
+
+**Measured** on shiro (`OXINFER_BENCH_CARD_MB=15500 parity_bench MODEL pp=512,2048
+pp_depth=2048,6144 reps=5 draft=none lookup=0 mtp=0 mmap=1`), the copies sent up
+(`OXINFER_GPU_CARD_KEEP=0`) and kept alternated, three rounds, the median of each round's
+(the round of each that the machine's live server slowed to about 60% of the others left
+out), tok/s:
+
+| | pp512 @ d2048 | pp2048 @ d2048 | pp512 @ d6144 | pp2048 @ d6144 |
+|---|---|---|---|---|
+| Qwen3-30B-A3B Q4_K_M, sent up | 3683, 3653 | 9036, 9006 | 3982, 3970 | 6484, 6361 |
+| Qwen3-30B-A3B, kept | **3796, 3755** | **9206, 9233** | 3977, 3989 | 6517, 6529 |
+| Gemma 4 31B Q4_K_M, sent up | 995, 1004 | 1529, 1547 | 1407, 1409 | 788, 789 |
+| Gemma 4 31B, kept | 1044, 1042 | 1544, 1521 | 1409, 1405 | 786, 784 |
+| Nemotron-3.5-Lightning Q4_0, sent up | 3437, 3424 | 8104, 8078 | 3412, 3404 | 8016, 8041 |
+| Nemotron-3.5-Lightning, kept | 3439, 3451 | 8137, 8151 | 3409, 3403 | 6289, 8037 |
+
+Qwen3-30B-A3B 2-3% faster where the copies are kept (2,048 positions: 55 MB); at 6144
+positions the room keeps none (203 MB, the device layers' copies holding what was counted for
+them), nor Gemma 4 31B's anywhere past a short first prompt; Nemotron-H's are a few MB. On a
+card of 17,000-17,500 MiB with the same splits (`OXINFER_GPU_SPLIT`), three rounds: the same,
+and Qwen3-30B-A3B's `pp=8192` 10,409-10,448 sent up, 10,560-10,585 kept (its second chunk's).
+A single prompt (`pp=512,2048,8192 tg=64`): the same either way (`OXINFER_GPU_PLAN_DEBUG=1`,
+Gemma 4 31B at 512 tokens: 2174 and 2181 tok/s, the passes' times the same).
+
+**Nemotron-H's room.** The probe was the last block's plans (Nemotron-3.5-Lightning's routed
+experts) and the head's, whose prompt plan has no attention block's buffers: 903 MB, where the
+device blocks' prompt plan took 937 MB besides its keys and values and the card plan 940 MB
+(the shared arena 996 MB with its slots, 960 counted). The probe is now the plans of the blocks
+from the last one of each kind on (Mamba-2, attention, routed experts: blocks 42..52 of
+Lightning's 52, and the head), their weights the device layers' own: 940 MB, the arena counted
+as 996 MB, as it is; the split one block more on the host (12..52, the counted room 40 MB more
+than before). `OXINFER_GPU_PLAN_DEBUG=1` now prints the prompt plan's buffers counted beside
+those of the device layers' prompt plan built.
+
+Measured as above (`OXINFER_BENCH_CARD_MB=15500 parity_bench MODEL pp=512 tg=64 reps=5
+draft=none lookup=0 mtp=0 mmap=1`), the probe of before and now alternated, six rounds; the two
+rounds the machine's live server left the card at under 30% use (it was at 46-86% in the
+others, where both fell to 52-60 tok/s), median (best) tok/s:
+
+| | split | pp512 | tg64 |
+|---|---|---|---|
+| Nemotron-3.5-Lightning Q4_0, the last block's probe (before) | 11..52 | 3432 (3445), 3434 (3454) | 72.2 (73.8), 75.5 (75.7) |
+| Nemotron-3.5-Lightning, from the last of each kind (now) | 12..52 | 3423 (3430), 3425 (3435) | 72.2 (72.5), 72.4 (72.9) |
+
+Prompts the same; decode steps within the rounds' spread (a Mamba-2 block of 41 MB more on the
+host: at most 2-4% fewer tokens a second), the room no longer taken from the reserve.
+
+Not done: Nemotron-3.5-Lightning's split not run on the RTX 5080 itself (the model, 17.4 GiB,
+is over what may load on that machine without its owner's say). The device layers' copies made
+again from the host at a pass (above: 5-12% of a long prompt's time for Qwen3-30B-A3B and Gemma
+4 31B) are left: counting the host layers' copies in the split's room would keep them (Gemma 4
+31B: about 730 MB at 8192 positions, two to three layers more on the host, which every decode
+step pays), and a copy that grows past what the session reserved could be made for the counted
+8192 positions at once.
 
 ## KV rows down as the copies hold them (December 24)
 
