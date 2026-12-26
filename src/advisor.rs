@@ -1315,7 +1315,8 @@ pub const CATALOG: &[Model] = &[
              text encoder (Lightricks/gemma-3-12b-it-qat-q4_0-unquantized, 24.4 GB, fetched with it); the distilled two-stage \
              pipeline (8 + 3 Euler forwards) with a 48 kHz stereo soundtrack; image to video, the x2 / x1.5 spatial \
              upsamplers, LoRAs (the distilled LoRA on the dev transformer), the FP8 (Lightricks/LTX-2.3-fp8) and NVFP4 \
-             files (docs/ltx.md#ltx-23)",
+             files; 768x512, 121 frames (two stages) in 115 s on an M3 Ultra (the Metal session), 24 min on a GB10's \
+             CPU (docs/ltx.md#ltx-23)",
         ),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \

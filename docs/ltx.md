@@ -1,10 +1,11 @@
-# Video with sound: LTX-2.5
+# Video with sound: LTX-2.5 and LTX-2.3
 
 `Lightricks/LTX-2.5` is a 22B audio-video diffusion transformer: a prompt (and optionally images)
 becomes a video with a 48 kHz stereo soundtrack. oxinfer runs the release's pipelines
 (github.com/Lightricks/LTX-2's `ltx_pipelines`: `distilled`, `ti2vid_*` with the dev transformer,
 `ti2vid_two_stages_hq`, `a2vid_two_stage`, `retake`, `t2a_one_stage`, the DFR temporal rounds)
-from its split files: `src/ltx/`.
+from its split files: `src/ltx/`. Its predecessor `Lightricks/LTX-2.3` (public, single-file
+checkpoints, Gemma 3 12B as the text encoder) runs the same pipelines: [LTX-2.3](#ltx-23).
 
 ```sh
 # text to video: 768x512, 121 frames (5 s at 24 fps), the two-stage distilled pipeline
@@ -61,7 +62,7 @@ files (the other parts from the folder above it).
 | `--one-stage` | the distilled schedule at the full size, no upsampler |
 | `--temporal-upscale`, `--temporal-rounds N` | twice (N = 2: four times) the frames and the rate, the release's DFR temporal rounds (fetches the temporal upsampler, 0.26 GB) |
 | `--no-audio` | no soundtrack decoded (the audio stream is denoised anyway: the model is joint) |
-| `--transformer int8\|bf16\|nvfp4\|dev\|dev-bf16\|FILE` | the transformer file (default the distilled int8 one) |
+| `--transformer int8\|bf16\|nvfp4\|dev\|dev-bf16\|FILE` | the transformer file (default the distilled int8 one; `distilled`: the release's default distilled file; LTX-2.3's: [below](#ltx-23)) |
 | `--distilled-lora` | the release's distilled LoRA (rank 450, 8.9 GB) on the dev transformer |
 | `--lora FILE[:SCALE]` | an LTX-2.x LoRA (repeatable) |
 | `--exact-attention` | the video self-attention in float32 on Metal (slower; default half operands) |
@@ -69,7 +70,7 @@ files (the other parts from the folder above it).
 | `--vae conv\|diff` | the video decoder: the convolutional VAE (default) or the diffusion decoder ([below](#the-diffusion-decoder-diffvae)) |
 | `--text-encoder FILE`, `--vae FILE`, `--audio-vae FILE`, `--upsampler FILE`, `--temporal-upsampler FILE`, `--duration-head FILE` | parts from elsewhere |
 | `--sigmas a,b,..,0`, `--stage2-sigmas a,..,0` | other schedules than the distilled ones (or the guided `--steps`) |
-| `--eta F` | the ancestral sampler's noise (1, the distilled pipeline's for LTX-2.5; 0: plain Euler, the guided pipeline's) |
+| `--eta F` | the ancestral sampler's noise (1, the distilled pipeline's for LTX-2.5; 0: plain Euler, the guided, audio-to-video and text-to-audio pipelines', and LTX-2.3's distilled one) |
 | `--steps N` | the guided first stage's steps (default 30, `LTX2Scheduler`) |
 | `--cfg F`, `--audio-cfg F` | classifier-free guidance of each stream (default 3 and 7; 1: off) |
 | `--negative TEXT` | the CFG pass's prompt (default the release's `DEFAULT_NEGATIVE_PROMPT`) |
@@ -390,6 +391,13 @@ and residuals on the `ltx_*` kernels of `metal_ltx.metal`. The rest, also as who
   16 x 8 x 12 latents take 0.15 s instead of 1.3 s per op (4 s on the CPU kernels alone)
   (`OXINFER_LTX_UP_GPU=0`: the CPU path).
 
+GPUs without matrix units (M1 to M4) run the same transformer and connector session: the GEMMs
+on their SIMD-group twins (the same kernels' names and rounding: half inputs, float32 sums), the
+128-wide heads' attention on the float32 `flash_attn128` (the rows are padded to 128, so its
+unchecked query loads stay inside the buffers). On an M3 Ultra a 384x256x25 forward of LTX-2.3
+takes 1.9 s there against 7.3 s on the CPU kernels; the VAE, vocoder, upsampler and DiffVAE
+sessions keep needing matrix units (their per-op paths run instead).
+
 The audio VAE decoder and encoder and the output heads stay on the CPU kernels with per-op GPU
 convolutions and matmuls. `OXINFER_LTX_GPU=0` keeps the transformer on the CPU; the
 `device=cpu` option of the server and the C API does the same per model. The NVFP4 transformer
@@ -454,8 +462,11 @@ takes a repository id, folder or file with the server's options. The C API's `ox
 `audio_max_duration`, `video_input` / `retake_start` / `retake_end` / `regenerate_video` /
 `regenerate_audio`, `audio_only`, `hq`, `sampler`, `distilled_lora_strengths`; `Params` has
 `audio_input`, `retake`, `audio_only`, `sampler`, `distilled_lora_strengths`, and `Params::hq`).
-The server's `/v1/videos` takes the same request fields for an LTX-2.5 model (`oxinfer serve
---model Lightricks/LTX-2.5`); its `audio_input` and `video_input` are media of the request (a
+LTX-2.3 loads the same way (`Lightricks/LTX-2.3`, `-fp8`, `-nvfp4`, a folder or a checkpoint;
+`transformer` as [below](#ltx-23), `upsampler` also `x2` / `x1.5`, `distilled_lora` also `1.0` /
+`1.1`, `text_encoder` a Gemma 3 folder; `ltx::locate` finds the parts of any of them).
+The server's `/v1/videos` takes the same request fields for an LTX model (`oxinfer serve
+--model Lightricks/LTX-2.5`, `--model Lightricks/LTX-2.3`); its `audio_input` and `video_input` are media of the request (a
 `data:` or `http(s)://` URL in JSON, a file part in a multipart body), never server paths; an
 `audio_only` job has the WAV alone.
 
@@ -549,6 +560,179 @@ quantization) and the NVFP4 file 2.7e-2 / 1.6e-2 (its rows correlate 0.9956 with
 The NVFP4 file on the Metal session is 5.9e-5 / 1.0e-4 from the same file on the CPU (the
 precision of the int8 and bf16 sessions; `ltx_check dit` with `LTX_SAVE` and `LTX_DEVICE=metal`).
 
+## LTX-2.3
+
+`Lightricks/LTX-2.3` is the release before LTX-2.5 (public: no terms to accept): the same 22B
+audio-video transformer family, in single-file checkpoints that hold every part but the text
+encoder, and Gemma 3 12B as the text encoder. Every pipeline above runs on it where the release
+has the parts (the reference's own code runs all of them on LTX-2.3, `MODELS-LTX-2.3.md` of
+github.com/Lightricks/LTX-2 at c3a7efb).
+
+```sh
+# text to video: distilled 1.1, the two-stage pipeline (plain Euler steps), 121 frames
+./target/release/oxinfer --model Lightricks/LTX-2.3 -p "A golden retriever running through a sunny meadow" \
+    --size 768x512 -o dog.mp4
+# the x1.5 spatial upsampler: the first stage at two thirds of the size (sides multiples of 96)
+./target/release/oxinfer --model Lightricks/LTX-2.3 --upsampler x1.5 --size 768x576 -p "..." -o x15.mp4
+# the FP8 file (distilled 1.0, 29.5 GB), or the dev transformer with the distilled LoRA 1.1
+./target/release/oxinfer --model Lightricks/LTX-2.3 --transformer fp8 -p "..." -o fp8.mp4
+./target/release/oxinfer --model Lightricks/LTX-2.3 --transformer dev --distilled-lora -p "..." -o dev.mp4
+# a checkpoint file alone (its folder's upsamplers and LoRAs; the text encoder fetched)
+./target/release/oxinfer --model ~/models/ltx-2.3-22b-distilled-1.1.safetensors -p "..." -o clip.mp4
+```
+
+| part | repository / file | size |
+|---|---|---|
+| checkpoint: distilled 1.1 (the default; transformer, connectors, video VAE, audio VAE, vocoder + BWE, text projections) | `Lightricks/LTX-2.3` `ltx-2.3-22b-distilled-1.1.safetensors` | 46.1 GB |
+| or distilled 1.0, dev (bf16) | `ltx-2.3-22b-distilled.safetensors`, `ltx-2.3-22b-dev.safetensors` | 46.1 GB each |
+| or FP8 (ComfyUI's scaled `float8_e4m3fn`, blocks 4 to 46; distilled 1.0, dev) | `Lightricks/LTX-2.3-fp8` `ltx-2.3-22b-distilled-fp8.safetensors`, `ltx-2.3-22b-dev-fp8.safetensors` | 29.5 / 29.1 GB |
+| or NVFP4 (the dev transformer, blocks 2 to 45) | `Lightricks/LTX-2.3-nvfp4` `ltx-2.3-22b-dev-nvfp4.safetensors` | 21.7 GB |
+| text encoder: Gemma 3 12B it (`gemma-3-12b-it-qat-q4_0-unquantized`, bf16, transformers' layout) | `Lightricks/gemma-3-12b-it-qat-q4_0-unquantized` (5 shards, tokenizer, configs) | 24.4 GB |
+| spatial x2 upsampler (1.1) / x1.5 (1.0) / temporal x2 | `ltx-2.3-spatial-upscaler-x2-1.1`, `ltx-2.3-spatial-upscaler-x1.5-1.0`, `ltx-2.3-temporal-upscaler-x2-1.0` | 1.0 / 1.09 / 0.26 GB |
+| distilled LoRA (rank 384) 1.1 / 1.0 | `ltx-2.3-22b-distilled-lora-384-1.1.safetensors`, `ltx-2.3-22b-distilled-lora-384.safetensors` | 7.6 GB each |
+
+A default run fetches 71.5 GB (the checkpoint, Gemma 3, the x2 upsampler); `--model
+Lightricks/LTX-2.3-fp8` or `-nvfp4` take that repository's checkpoint and the rest from the
+release. The release names Google's `gemma-3-12b-it-qat-q4_0-unquantized` (gated); Lightricks'
+public copy has the same files (names and sizes). ComfyUI's `gemma_3_12B_it` files are not the
+same weights (their layer norms differ from the QAT ones: another checkpoint), so they are not
+offered. `--model DIR` takes a folder with the release's files at the top (and the text encoder
+in `DIR/gemma-3-12b-it-qat-q4_0-unquantized`, else the download cache's, else fetched);
+`--model FILE` a checkpoint (the other parts from its folder).
+
+| flag | LTX-2.3 |
+|---|---|
+| `--transformer distilled\|distilled-1.0\|fp8\|dev\|dev-fp8\|dev-nvfp4\|FILE` | the checkpoint (`distilled`, `bf16`, `distilled-1.1`: the default); `int8` and `nvfp4` (distilled) are LTX-2.5's |
+| `--upsampler x2\|x1.5\|FILE` | the two-stage pipelines' spatial upsampler (x1.5: the first stage at `2/3` of the size; `--size` in multiples of 96) |
+| `--distilled-lora`, `--distilled-lora-version 1.0\|1.1` | the distilled LoRA on the dev transformer (default 1.1, the one of distilled 1.1) |
+| `--enhance-prompt` | the prompt enhancer: the text encoder itself (below) |
+| `--text-encoder DIR` | a Gemma 3 folder |
+
+Everything else is as for LTX-2.5 (guidance, HQ, audio to video, retake, text to audio, LoRAs,
+images, `--one-stage`, the noise sources). `--temporal-upscale` is refused: the DFR rounds need
+the keyframe embedding, which LTX-2.3's transformers lack (the reference refuses them too,
+`assert_stage_supports_generated_keyframes`); its temporal upsampler is checked below and loads
+with `--temporal-upsampler`, but no pipeline of the reference uses it on LTX-2.3. `--vae diff`
+is refused (no DiffVAE); there is no duration head (without `--frames` a clip has 121 frames, as
+the reference's `--num-frames` default).
+
+### What differs from LTX-2.5
+
+From the files and the reference (`ltx-core`, `ltx-pipelines` at c3a7efb):
+
+- **Transformer**: the feed-forwards have biases (`ff.net.0.proj.bias`, `ff.net.2.bias`; LTX-2.5's
+  config says `ff_bias: false`), and there is no `keyframes_abs_pos_embedding`. The rest of the
+  config is LTX-2.5's (gated attention, split RoPE, the 128-register connectors, the AdaLN
+  layout). Both run on the CPU and in the Metal session (`LtxFf`'s optional biases, the
+  keyframe rows' embedding skipped without one).
+- **Text encoder**: Gemma 3 12B in transformers' layout (oxinfer's Gemma 3: 48 layers of 3840,
+  5 sliding layers of a 1024 window to one global one with linear RoPE scaling 8); the same
+  49 hidden states, `FeatureExtractorV2` and projections (from the checkpoint:
+  `text_embedding_projection.{video,audio}_aggregate_embed`); the tokenizer puts `<bos>` first
+  itself; left-padded to 1024 in the reference (valid rows as computed alone: RoPE is relative,
+  the window spans the prompt).
+- **Sampler**: the distilled pipeline takes plain Euler steps on LTX-2.3 (`DistilledPipeline`'s
+  ancestral sampler is from `model_version` 2.5 on, `ANCESTRAL_SAMPLER_SINCE_VERSION`); the same
+  sigmas. `--eta 1` gives LTX-2.5's ancestral steps anyway.
+- **Images** are re-compressed at CRF 33 (`detect_params`: 18 from 2.4 on).
+- **The prompt enhancer** is the text encoder itself (`PromptEncoder` without
+  `--prompt-enhancer-gemma-root` on a `gemma3` encoder): `gemma3_t2v_system_prompt.txt` /
+  `gemma3_i2v_system_prompt.txt`, sampling at temperature 0.7 with the model's top-k 64 and
+  top-p 0.95, up to 512 tokens (`GEMMA3_ENHANCE_GENERATION_KWARGS`); `--prompt-enhancer MODEL`
+  takes another instruct model (a Gemma 4 one: the Gemma 4 settings).
+- **The x1.5 upsampler** (`rational_resampler: true`, `spatial_scale: 1.5`:
+  `SpatialRationalResampler`): a 3x3 convolution to 9 times the channels, a 3x3 pixel shuffle,
+  the file's 5x5 binomial blur at stride 2 ([`upsample.rs`](../src/ltx/upsample.rs)); CPU
+  convolutions (no whole device pass). The reference's pipelines hard-code x2 (`stage_2 = 2 x
+  stage_1`); here the first stage runs at `den / num` of the size for either.
+- The guidance parameters are LTX-2.5's (`LTX_2_3_PARAMS`: 30 steps, CFG 3 / 7, STG on block 28,
+  rescale 0.7, modality 3); the HQ ones too.
+
+FP8 files: the matrices are E4M3 with one float32 `weight_scale` per matrix, as ComfyUI's
+"scaled" FP8 (`crate::model::fp8_scaled`): the products run on the decoded weights (the
+reference's `fp8-cast` folds the same scale; its `fp8-scaled-mm` also rounds the inputs to FP8
+by the calibrated `input_scale`, Hopper only, which is not done here). The NVFP4 file's layers
+have their entries in the header's `_quantization_metadata` (no `comfy_quant` tensors) and are
+read as LTX-2.5's.
+
+### The default precision
+
+The default is the newest distilled checkpoint, 1.1, in bf16 (46.1 GB): the FP8 file is of
+distilled 1.0 (another fine-tune: block 0's gate projection is 5 % (rel L2) from 1.1's),
+and on the M3 Ultra it is neither faster nor smaller in use: the same 768x512, 121-frame run took
+115.4 s with bf16 and 117.8 s with FP8 (stages 26.7 + 37.0 s and 28.4 + 35.3 s), with 15.8 GB and 16.9 GB of peak resident set (the checkpoints are mapped; the
+GEMMs read bf16 and E4M3 rows alike). What FP8 saves is 16.6 GB of download and disk and as much
+page cache; its quantization moves every weight matrix by 2.65 % (rel L2 of the decoded E4M3
+rows against distilled 1.0's bf16 ones: 21 matrices of blocks 10, 24 and 40, 2.646e-2 to 2.659e-2,
+as E4M3's 3 mantissa bits give), where LTX-2.5's int8 ConvRot file stays within 1.2e-3 of its
+bf16 transformer's output (the NVFP4 dev file is a fine-tune of its own, 2.3 % from the bf16 dev
+file in block 0's bf16 gate: not a quantization of it). `--transformer fp8` (or `--model Lightricks/LTX-2.3-fp8`)
+takes it.
+
+### Verification
+
+Against the release's code (`ltx-core` at github.com/Lightricks/LTX-2 c3a7efb, the commit the
+LTX-2.5 numbers above use, which runs every pipeline on LTX-2.3), CPU, float32, on the real
+LTX-2.3 weights (distilled 1.1 unless said), fixed random inputs
+([`tools/ltx23_ref.py`](../tools/ltx23_ref.py) writes the dumps `ltx_check` compares with):
+
+| part | rel L2 | |
+|---|---|---|
+| transformer, 2 blocks (feed-forward biases, no keyframe embedding), both streams, i2v-style mixed timesteps, CPU | 1.3e-6 / 8.5e-7 | video / audio velocities; positions bit-identical |
+| the guidance passes (STG: video self-attention skipped in block 1, audio in block 0; isolated: no AV cross-attention), CPU | 1.5e-6 / 9.3e-7, 1.3e-6 / 9.1e-7 | `LTXModel` with a `BatchedPerturbationConfig` |
+| the same three passes in the Metal session (M3 Ultra: SIMD-group GEMMs, f32 attention) | 1.3e-4 / 9.8e-5, 1.4e-4 / 1.1e-4, 1.3e-4 / 9.5e-5 | half GEMM inputs |
+| FP8 file, 6 blocks (blocks 4 and 5 in FP8), CPU / Metal | 1.4e-6 / 8.4e-7; 1.3e-4 / 9.7e-5 | the reference on the same E4M3 rows times `weight_scale` |
+| NVFP4 file (dev), 4 blocks (blocks 2 and 3 in NVFP4), CPU / Metal | 1.6e-6 / 8.6e-7; 1.3e-4 / 9.4e-5 | the reference on the rows decoded by an independent reading of the layout (`ltx23_ref.py`: E2M1 pairs high nibble first, E4M3 scales per 16 values in cuBLAS's tiled order, times `weight_scale_2`) |
+| dev transformer, 2 blocks, CPU / Metal | 1.3e-6 / 8.6e-7; 1.4e-4 / 9.5e-5 | the guidance passes alike (1.4e-6 to 1.0e-6 on the CPU) |
+| dev with the distilled LoRA 1.1 at strength 1 / 0.25 (switched, as the pipelines run it), 2 blocks, CPU / Metal | 2.8e-6 / 2.1e-6, 2.7e-6 / 1.9e-6; 1.3e-4 / 9.3e-5, 1.3e-4 / 9.5e-5 | the LoRA fused as `LoRAFuser` does (`W += strength B A`) |
+| transformer, 8 / 24 / all 48 blocks, CPU | 1.4e-6 / 8.4e-7, 1.9e-6 / 1.2e-6, 3.2e-5 / 5.1e-6 | the reference in float32 with each block's weights read just before it runs (`REF_STREAM=1`); over 48 blocks the forward itself moves by 1.8e-5 / 3.7e-6 when its input moves by 1e-6 (`ltx_check dit` with `LTX_JITTER`): float rounding amplified; the STG and isolated passes 1.3e-4 / 4.4e-6, 2.6e-5 / 4.4e-6 |
+| the same 8 / 24 / 48 blocks in the Metal session | 1.3e-4 / 9.9e-5, 1.5e-4 / 1.2e-4, 5.1e-3 / 5.7e-4 | half GEMM inputs, amplified alike |
+| Gemma 3 text encoder, all 49 hidden states of a 12-token prompt | 0 (embeddings) to 3.1e-6 (the last, normed) | transformers' `Gemma3ForConditionalGeneration` through `LTXGemmaTextEncoder.encode` (left-padded to 1024); the same token ids |
+| the same on the Metal prefill plan | 1.7e-5 to 3.6e-4 | half GEMM inputs |
+| features (`FeatureExtractorV2`, the checkpoint's projections) / from the reference's states | 1.5e-6 / 1.1e-6 | video and audio alike |
+| text connectors on the prompt's features (video / audio), CPU / Metal | 2.2e-6 / 1.1e-6; 3.6e-5 / 1.2e-4 | `EmbeddingsProcessor.process_hidden_states` |
+| text connectors on 20 random feature rows (video / audio), CPU | 3.0e-5 / 3.7e-6 | `create_embeddings`; the reference's own float32 run is 6.3e-6 / 1.5e-6 from its float64 run, oxinfer 3.6e-5 / 2.9e-6 (one random row is ill-conditioned: 1.1e-3 there, 1.9e-4 for the reference; on the prompt's features oxinfer is 3.2e-6 / 1.9e-6 from the float64 run, the reference's float32 run 1.5e-6 / 1.9e-6) |
+| video VAE decoder (3 x 4 x 6 latents) / encoder (an image) | 3.1e-6 / 5.1e-6 | `vae.*` of the checkpoint |
+| audio decoder (20 latents) / vocoder with BWE | 5.4e-7 / 1.1e-5 | `audio_vae.*`, `vocoder.*` |
+| spatial x2 / x1.5 (the rational resampler) / temporal x2 upsampler (3 x 4 x 6 latents) | 9.7e-6 / 1.6e-5 / 1.6e-5 | `upsample_video` with the checkpoint's statistics |
+
+Whole runs (Mac Studio M3 Ultra, 96 GB, Metal: the whole-pass transformer session, which GPUs
+without matrix units now run, [above](#on-the-gpu); `--profile ci` build, the machine shared with
+a cluster server), frames looked at:
+
+| run | frames | time | |
+|---|---|---|---|
+| t2v 768x512, two stages (8 forwards at 384x256, 3 at 768x512) | 121 | 115.4 s | text 9.1 s, stage 1 26.7 s (3.3 s a forward), stage 2 37.0 s (11.4 s a forward with the upsampler), VAE 24.9 s, audio 2.3 s; a golden retriever running through a meadow toward the camera; 15.8 GB peak resident |
+| the same, `--transformer fp8` (distilled 1.0) | 121 | 117.8 s | stages 28.4 + 35.3 s; the dog running, another sample; 16.9 GB |
+| a woman in a kitchen saying a line (the prompt's quotes) | 121 | 114.0 s | Cohere Transcribe 2 transcribes the soundtrack as "Good morning! Today we are going to bake fresh bread together." (the prompt's words) |
+| i2v 768x512 (`--init-image`: a frame of the dog clip) | 97 | 94.5 s | the first frame is the image (re-compressed at CRF 33); the dog sits down in the grass |
+| `--upsampler x1.5`, 768x576 (the first stage at 512x384) | 97 | 116.2 s | stage 1 38.4 s (4.8 s a forward); a fox crossing a snowy pine clearing |
+| one stage 384x256 | 25 | 30.2 s | 8 forwards in 15.0 s (1.9 s each); `--device cpu`: 76.1 s, 7.3 s a forward |
+| `--enhance-prompt` ("a cat plays piano in a jazz bar"), one stage 384x256 | 25 | 44.8 s | text 23.1 s with Gemma 3's rewrite ("Style: cinematic-realistic. A ginger tabby cat ... playing a miniature grand piano ..."); the video follows it |
+| audio to video (`--audio`: the kitchen clip's 5 s soundtrack), 768x512 | 113 | 96.4 s | a bearded man at a studio microphone talking, the source's soundtrack kept |
+| retake of seconds 1 to 2.5 of the kitchen clip | 121 | 172.3 s | frames outside the window as they were, inside new ones; the soundtrack still transcribes as the line |
+| dev transformer, guided one stage (30 steps x 4 passes), 384x256 | 25 | 231.2 s | 7.2 s a step (1.8 s a pass); a red fox trotting through snow between pines |
+| dev + `--distilled-lora` (1.1), 768x512, two stages (30 guided steps at 384x256, the LoRA's 3 at 768x512) | 49 | 340.0 s | stages 272.6 + 21.8 s; the dog running through a meadow; 23 GB peak resident |
+| HQ: dev + `--distilled-lora --hq` (res2s, 15 steps x 3 passes, the LoRA at 0.25 then 0.5), 384x256 | 25 | 281.8 s | stages 221.9 + 20.9 s; a fox in the snow (drawn, cartoon-like at this size) |
+| text to audio, dev, 30 guided steps (`--audio-only`, rain on a tin roof, distant thunder) | 5 s | 43.0 s | the audio stream alone in the session; broadband noise heaviest in the low frequencies |
+| dev NVFP4 file, guided one stage, 384x256 | 25 | 167.0 s | 4.9 s a step (the bf16 dev file 7.2 s); the fox in the snow; 26.6 GB peak resident (the repacked blocks) |
+
+The repository ids resolve through the download cache as a fetch does (`--download-only` on a
+cache holding the files: `Lightricks/LTX-2.3` takes distilled 1.1 and Gemma 3,
+`--transformer dev --distilled-lora` the dev file and LoRA 1.1, `Lightricks/LTX-2.3-fp8` its
+checkpoint), and `oxinfer serve --model ltx23=Lightricks/LTX-2.3` ran a `/v1/videos` job
+(384x256, 25 frames, one stage) to an H.264 + AAC file in 90 s.
+
+On the CPU (DGX Spark, GB10: 20 Arm cores, NEON; the same `--profile ci` build; LTX-2.3 has no
+CUDA session, so `--device cpu`): 384x256, 25 frames, one stage in 148.7 s (15.3 s a forward;
+without `--device cpu` the per-op CUDA GEMMs make it 117.5 s, 6.3 s a forward); 768x512, 121
+frames, two stages in 23 min 36 s (stage 1 471.3 s: 59 s a forward; stage 2 702.9 s: 234 s a
+forward; VAE 212.7 s), 50 GB peak resident set with the mapped checkpoint. The same seed and
+prompt as the M3 Ultra's first run above give the same video (the distilled steps are plain Euler):
+35.9 dB PSNR between the two H.264 files (34.3 dB luma), the dog's every pose the same; the
+soundtracks are 6.9 dB apart (SNR of the decoded AAC: the audio stream follows its latents' small
+differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the reference.
+
 ## Not done
 
 - x264's adaptive quantization of the re-compressed conditioning images (oxideav's H.264 encoder
@@ -565,6 +749,14 @@ precision of the int8 and bf16 sessions; `ltx_check dit` with `LTX_SAVE` and `LT
   LoRA is not part of the release's files.
 - The DiffVAE's tiled decode (the reference's memory-driven tiles and its keyframe-anchored
   decode).
+- LTX-2.3: the reference's IC-LoRA pipelines and their LoRAs (`LTX-2.3-22b-IC-LoRA-*`, public),
+  for both releases not done (above); the DFR rounds (the reference refuses them without the
+  keyframe embedding); `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale`
+  (Hopper-only in the reference: the FP8 files' products run on the decoded weights here); the
+  x1.5 upsampler has no whole device pass (its convolutions run per op); a whole-pipeline
+  comparison against the reference's own pipeline classes as LTX-2.5's table above (its parts are
+  compared one by one, all 48 transformer blocks at once, and the CPU and Metal runs against each
+  other).
 - The NVFP4 file is repacked into ggml's blocks at load (3 s, 18.7 GB of anonymous memory beside
   the mapped file: 34 GB resident at 384x256): the kernels do not read ComfyUI's packing (high
   nibble first, scales in cuBLAS's tiled order) in place.
