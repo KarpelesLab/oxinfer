@@ -96,7 +96,16 @@ fn main() -> Result<()> {
             compare("video positions", &pos, &r("vpos")?);
             let apos = ltx::audio_positions(u("na"));
             compare("audio positions", &apos, &r("apos")?);
-            let (vx, ax, vctx, actx, vt, at) = (r("vx")?, r("ax")?, r("vctx")?, r("actx")?, r("vt")?, r("at")?);
+            let (mut vx, mut ax, vctx, actx, vt, at) = (r("vx")?, r("ax")?, r("vctx")?, r("actx")?, r("vt")?, r("at")?);
+            // LTX_JITTER=EPS: the latents times 1 +- EPS (alternating signs): how far a float32
+            // rounding of the input moves the output (the forward's own sensitivity).
+            if let Some(e) = std::env::var("LTX_JITTER").ok().and_then(|v| v.parse::<f32>().ok()) {
+                for x in [&mut vx, &mut ax] {
+                    for (i, v) in x.iter_mut().enumerate() {
+                        *v *= 1.0 + if i % 2 == 0 { e } else { -e };
+                    }
+                }
+            }
             let t0 = std::time::Instant::now();
             let (vo, ao) = dit.forward(
                 &ltx::dit::StreamIn {
