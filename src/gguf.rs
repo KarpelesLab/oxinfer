@@ -268,7 +268,16 @@ pub fn parse_header(r: impl Read, file_len: usize) -> Result<Header> {
         if nd > 4 {
             bail!("GGUF tensor {name}: {nd} dimensions");
         }
-        let ne = (0..nd).map(|_| r.len()).collect::<Result<Vec<_>>>()?;
+        let mut ne = (0..nd).map(|_| r.len()).collect::<Result<Vec<_>>>()?;
+        // Some writers store every tensor with ggml's four dimensions, the unused ones 1
+        // (AtomicChat's Muse Glimmer quants, ggml-org's Muse Glimmer drafters: a norm is
+        // `[6656, 1, 1, 1]`); llama.cpp's own writer stores `ggml_n_dims` of them, and ggml reads
+        // both alike. Such a record is read as llama.cpp would have written it.
+        if nd == 4 {
+            while ne.len() > 1 && ne.last() == Some(&1) {
+                ne.pop();
+            }
+        }
         let (t, off) = (r.u32()?, r.u64()?);
         let off = usize::try_from(off).with_context(|| format!("GGUF tensor {name}: offset {off} is out of range"))?;
         raw.push((name, ne, t, off));
@@ -1137,12 +1146,14 @@ impl Header {
         }
         // Llama 3 and Mistral's tekken (as their tokenizer.json): no normalizer, and a word found
         // whole in the vocabulary is one token whatever the merges say (`ignore_merges`).
-        // (Inkling-2: the GPT-4o split of MiniMax's, `ignore_merges`, no normalizer. Qwen4: Qwen3.5's
+        // (Inkling-2: the GPT-4o split of MiniMax's, `ignore_merges`, no normalizer; `llama4`, the
+        // name llama.cpp's converter gives Muse Glimmer's tokenizer, is the same split over the
+        // same vocabulary. Qwen4: Qwen3.5's
         // split and vocabulary, tiktoken-encoded: `ignore_merges`, no normalizer, as its
         // `tokenizer-compat/tokenizer.json` and llama.cpp's `qwen4`.)
         let whole_words = matches!(
             pre,
-            "llama-bpe" | "glm4" | "tekken" | "tekken-num3" | "pixtral" | "inkling2" | "qwen4"
+            "llama-bpe" | "glm4" | "tekken" | "tekken-num3" | "pixtral" | "inkling2" | "llama4" | "qwen4"
         );
         let tekken = matches!(pre, "tekken" | "tekken-num3" | "pixtral");
         // DeepSeek V3 / V4: digits in groups of up to three and CJK runs split off first, no
@@ -1167,7 +1178,7 @@ impl Header {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
             // MiniMax M2 / M3 (as its tokenizer.json): the GPT-4o split with digits in threes.
-            "minimax-m2" | "inkling2" => {
+            "minimax-m2" | "inkling2" | "llama4" => {
                 r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
             "qwen2" => r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
@@ -1180,7 +1191,7 @@ impl Header {
             }
             "granite-docling" => r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
             p => bail!(
-                "GGUF pre-tokenizer {p:?} is not supported (qwen35, qwen4, qwen2, llama-bpe, granite-docling, tekken, tekken-num3, deepseek-v3, joyai-llm, minimax-m2, inkling2 and minicpm5 are)"
+                "GGUF pre-tokenizer {p:?} is not supported (qwen35, qwen4, qwen2, llama-bpe, granite-docling, tekken, tekken-num3, deepseek-v3, joyai-llm, minimax-m2, inkling2, llama4 and minicpm5 are)"
             ),
         };
         let tokens = self
@@ -2482,6 +2493,41 @@ mod tests {
     fn put_str(b: &mut Vec<u8>, s: &str) {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
+    }
+
+    /// A tensor record with ggml's four dimensions, the unused ones 1 (AtomicChat's Muse Glimmer
+    /// quants, ggml-org's Muse Glimmer drafters), reads as llama.cpp writes it (`ggml_n_dims`);
+    /// a record of two dimensions keeps its 1 (a rank-1 LoRA's `[4096, 1]`).
+    #[test]
+    fn padded_dimensions_are_ggml_n_dims() {
+        let dir = crate::testdir::path("gguf-padded-dims");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("padded.gguf");
+        let tensors: [(&str, &[u64]); 4] = [
+            ("norm.weight", &[64, 1, 1, 1]),
+            ("matrix.weight", &[64, 8, 1, 1]),
+            ("stack.weight", &[64, 8, 2, 1]),
+            ("lora_a", &[64, 1]),
+        ];
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let mut off = 0u64;
+        for (name, ne) in tensors {
+            put_str(&mut b, name);
+            b.extend((ne.len() as u32).to_le_bytes());
+            ne.iter().for_each(|d| b.extend(d.to_le_bytes()));
+            b.extend(0u32.to_le_bytes()); // F32
+            b.extend(off.to_le_bytes());
+            off += ne.iter().product::<u64>() * 4;
+        }
+        b.resize(b.len().next_multiple_of(32) + off as usize, 0);
+        std::fs::write(&path, b).unwrap();
+        let h = read_header(&path).unwrap();
+        let ne: Vec<&[usize]> = h.tensors.iter().map(|t| t.ne.as_slice()).collect();
+        assert_eq!(ne, [&[64][..], &[64, 8], &[64, 8, 2], &[64, 1]]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
