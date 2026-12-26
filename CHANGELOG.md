@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.51](https://github.com/KarpelesLab/oxinfer/compare/v0.0.50...v0.0.51) - 2026-12-26
+
+### Added
+
+- *(ltx)* the LTX session on Metal GPUs without matrix units; LTX-2.3 tests
+- *(ltx)* LTX-2.3 (Lightricks/LTX-2.3, -fp8, -nvfp4)
+- *(ltx)* the rational spatial resampler (LTX-2.3's x1.5 upsampler)
+- *(stream)* OXINFER_STREAM_THREADS and OXINFER_STREAM_KEEP
+- *(cuda)* streamed prompts as device prefill plans on the GB10
+- *(cuda)* Nemotron-H splits send the host blocks' weights to the card for long prompts
+- *(cuda)* a split's long prompts send the host layers' weights to the card
+- *(cluster)* members say GLM-5.4's layer work to the others
+- *(cli)* GLM-5.3 / GLM-5.4 through the engine's session path
+- *(glm5)* repack MXFP4 / NVFP4 experts when routed to, not at the load
+
+### Fixed
+
+- *(split)* Nemotron-H's room measured on a block of each kind
+- *(gpu)* put back the exact-matmul setting itself, not exact()
+- *(ltx)* --transformer distilled is each release's default distilled file
+- *(mxfp8)* keep E8M0 scale bytes in place under CUDA too
+- *(stream)* whole runs of page-table entries where the GB10 reads the mapping
+- *(cluster)* catalog models on no disk estimated as the loader counts them
+- *(stream)* map only the experts the GB10 reads, not the streamed units
+- *(stream)* the GB10's in-place reads find their pages mapped
+- *(glm5)* GLM-5.4's images go to its tower, not to Qwen's loader
+
+### Other
+
+- card-plan KV copies kept between prompts, what sending them costs, Nemotron-H's room
+- *(cuda)* the decode trace times the KV rows a step sends up
+- *(cuda)* a split's session keeps its card plan's KV copies between prompts
+- *(inkling)* kernel tests take the split GEMMs whatever the process says
+- clippy 1.101's unnecessary_lazy_evaluations and needless_borrows_for_generic_args
+- *(ltx)* LTX-2.3: files, flags, what differs, verification and runs
+- *(ltx)* LTX-2.3 reference dumps (tools/ltx23_ref.py) and ltx_check text23
+- GLM-5.4 MXFP8 on its real weights, streamed on a DGX Spark
+- *(stream)* device-map test checks only what device maps promise
+- *(cohere_asr)* device tests use the process's device, never install one
+- Gemma 4 E4B decoding with q8 rows of 512 read ahead
+- *(kv_q8)* NEON widening and register value sums for CPU q8 decode
+- *(cuda)* q8 decode rows at heads of 512 load the next key ahead
+- streamed MoE decode, the next layer's experts read ahead (measured, not kept)
+- *(cuda)* 1024-token prompt chunks for streamed dense models that do not fit held
+- split decode as without the card plan, long prompts still on the card
+- *(cuda)* card plans send routed experts in pieces of experts
+- *(cuda)* a split's card plan shares the device layers' prompt plan's arena
+- *(stream)* the unmapped-part check runs where the kernel maps only what is touched
+- Qwen3-30B-A3B streamed prompts measured on the final code
+- streamed prompts on the GB10's device, its page tables, the routing thread
+- *(cuda)* no read-ahead hint of the next layer's experts in prompts
+- CPU q8 attention over widened chunks, before and after
+- *(kv)* CPU q8 attention widens key and value chunks into L1 for the f32 kernels
+- split prompts on the card, the host layers' weights sent to it
+- *(cuda)* the prompt length a card plan pays back from is the model's own
+- *(cuda)* card plans keep a layer's routed experts alone in a slot; staged copies where no pages register
+- *(cuda)* a card plan sends its weights in units of the largest op, not of a layer
+- *(bench)* parity_bench measures on a smaller CUDA card (OXINFER_BENCH_CARD_MB)
+- *(glm5)* the lazy-expert test runs where the pool reserves memory lazily
+- heads of 512 two to a decode block; q8 prompt tiles a row a thread
+- *(cuda)* q8 prompt tiles a row's run a thread, widened between the MMAs
+- *(cuda)* heads of 512 two to a decode block over f32 and half rows
+- *(metal)* gemma_moe_gpu skips half copies without matrix units
+- *(glm)* the CLI's GLM path is the engine's; images reach GLM-5.4's tower
+- *(glm)* RadixArk 4-bit releases' lazy experts measured; GLM-5.4 on Metal
+- *(glm5)* glm5_check --prompt-tokens N for the steps' prompt
+- *(glm5)* repacked experts keep an eighth of RAM by default, not a sixteenth
+- *(glm5)* glm5_check streams, runs steps from a load and measures perplexity
+
 ## [0.0.50](https://github.com/KarpelesLab/oxinfer/compare/v0.0.49...v0.0.50) - 2026-12-23
 
 ### Added
