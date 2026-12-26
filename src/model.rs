@@ -2018,6 +2018,31 @@ fn advise_huge<T>(b: &mut Vec<T>) {
     crate::huge_alloc::advise(start, spare);
 }
 
+/// The size of a KV cache's buffer from which [`LayerCache`]'s growth copies it over the
+/// thread pool ([`par_copy_into`]) rather than through the allocator's `realloc`. A prompt
+/// that took Gemma 3 4B's caches (34 layers) past their room at 6,144 positions waited 140 ms
+/// for `realloc` to copy them on one thread (2048 tokens on an RTX 5080: 346 ms in all).
+const PAR_MOVE_BYTES: usize = 8 << 20;
+
+/// `src`'s elements appended to the empty `dst` (which has room for them), the copy spread
+/// over the thread pool.
+fn par_copy_into<T: Copy + Send + Sync>(dst: &mut Vec<T>, src: &[T]) {
+    const CHUNK_BYTES: usize = 1 << 18;
+    let chunk = (CHUNK_BYTES / std::mem::size_of::<T>().max(1)).max(1);
+    assert!(dst.is_empty() && dst.capacity() >= src.len());
+    let d = dst.as_mut_ptr() as usize;
+    let s = src.as_ptr() as usize;
+    let n = src.len();
+    crate::pool::run(n.div_ceil(chunk), &|i| {
+        let a = i * chunk;
+        let len = chunk.min(n - a);
+        // SAFETY: chunk `i` of `dst`'s capacity, written by this job only, from `src`'s.
+        unsafe { std::ptr::copy_nonoverlapping((s as *const T).add(a), (d as *mut T).add(a), len) };
+    });
+    // SAFETY: every element up to `n` was written above.
+    unsafe { dst.set_len(n) };
+}
+
 /// `dst.extend_from_slice(src)` with the copy spread over the thread pool.
 fn par_extend(dst: &mut Vec<f32>, src: &[f32]) {
     const CHUNK: usize = 1 << 16;
@@ -2374,9 +2399,18 @@ impl LayerCache {
     /// with `huge`).
     fn take_room(&mut self, pos: usize, huge: bool) {
         let want = pos * self.pos_elems();
-        fn take<T>(b: &mut Vec<T>, want: usize, huge: bool) {
+        fn take<T: Copy + Send + Sync>(b: &mut Vec<T>, want: usize, huge: bool) {
             if b.capacity() < want {
-                b.reserve_exact(want - b.len());
+                if std::mem::size_of_val(&b[..]) >= PAR_MOVE_BYTES {
+                    // (A large cache moves into its new room over the thread pool: the system
+                    // allocator's move of a block it had not mapped on its own was one
+                    // thread's copy of every position, before the prompt's first step.)
+                    let mut nb = Vec::with_capacity(want);
+                    par_copy_into(&mut nb, b);
+                    *b = nb;
+                } else {
+                    b.reserve_exact(want - b.len());
+                }
                 if huge {
                     advise_huge(b);
                 }
@@ -4999,6 +5033,45 @@ impl SendPtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache past [`PAR_MOVE_BYTES`] that grows (a prompt past its room) moves its rows over
+    /// the thread pool: every row as it was, in each format.
+    #[test]
+    fn a_large_cache_grows_with_its_rows() {
+        for fmt in [KvFmt::F32, KvFmt::F16, KvFmt::Q8] {
+            let (n_kv, hd, t) = (4, 64, 40_000);
+            let mut c = LayerCache::new_fmt(n_kv, hd, fmt);
+            let row = n_kv * hd;
+            let k: Vec<f32> = (0..t * row).map(|i| ((i % 977) as f32 - 488.0) / 64.0).collect();
+            let v: Vec<f32> = k.iter().map(|x| -x).collect();
+            c.push(&k, &v, t);
+            let before = |c: &LayerCache| match fmt {
+                KvFmt::F16 => {
+                    let (a, b) = c.data_half();
+                    (a.iter().chain(b).map(|x| x.to_bits() as u32).collect::<Vec<_>>(), a.len())
+                }
+                KvFmt::Q8 => {
+                    let (a, b) = c.data_q8();
+                    (a.iter().chain(b).map(|&x| x as u32).collect(), a.len())
+                }
+                _ => {
+                    let (a, b) = c.data();
+                    (a.iter().chain(b).map(|x| x.to_bits()).collect(), a.len())
+                }
+            };
+            let (rows, n) = before(&c);
+            let bytes = n * match fmt {
+                KvFmt::F32 => 4,
+                KvFmt::F16 => 2,
+                _ => 1,
+            };
+            assert!(bytes >= PAR_MOVE_BYTES, "{fmt:?}: {bytes}");
+            let room = c.room();
+            c.reserve(4 * room);
+            assert!(c.room() > room, "{fmt:?}");
+            assert_eq!(before(&c), (rows, n), "{fmt:?}");
+        }
+    }
 
     /// A model with routed experts loads with three planes (two for the head) and the routed
     /// models' prompt GEMM; one without with two planes, which its device plans do not
