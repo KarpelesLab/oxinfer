@@ -7,6 +7,7 @@
 //! ltx_cuda_check vae FILE T H W                   # decode of random latents, encode of a frame
 //! ltx_cuda_check upsample FILE VAE T H W          # the latent upsampler
 //! ltx_cuda_check audio FILE N                     # audio decoder and vocoder on N latent rows
+//! ltx_cuda_check text FILE [GEMMA_DIR]            # the text encoder's states and features
 //! ltx_cuda_check synth FILE                       # writes a random 2-block full-size transformer
 //! ```
 //!
@@ -170,6 +171,17 @@ fn main() -> Result<()> {
                 if let Some((cv, ca)) = c {
                     compare("video velocity", &g.0, &cv);
                     compare("audio velocity", &g.1, &ca);
+                    // LTX_JITTER=EPS: the CPU's own sensitivity, its forward with the latents
+                    // times 1 +- EPS (alternating signs) against the plain one.
+                    if let Some(e) = std::env::var("LTX_JITTER").ok().and_then(|v| v.parse::<f32>().ok()) {
+                        let jit = |x: &[f32]| -> &'static [f32] {
+                            leak(x.iter().enumerate().map(|(i, v)| v * (1.0 + if i % 2 == 0 { e } else { -e })).collect())
+                        };
+                        let (jv, ja) = (jit(vx), jit(ax));
+                        let (j0, j1) = oxinfer::gpu::on_cpu(|| dit.forward_with(&si(jv, vt, pos, vctx, lh * lw), &si(ja, at, apos, actx, 0), ptb));
+                        compare(&format!("CPU with the latents jittered by {e:e}, video"), &j0, &cv);
+                        compare(&format!("CPU with the latents jittered by {e:e}, audio"), &j1, &ca);
+                    }
                 }
             }
         }
@@ -237,6 +249,44 @@ fn main() -> Result<()> {
             let w = dev("vocoder", || voc.forward(&mel, t_mel));
             if let Some(cw) = cw {
                 compare("waveform", &w.concat(), &cw.concat());
+            }
+        }
+        "text" => {
+            // LTX-2.5: FILE the text encoder file; LTX-2.3: FILE the checkpoint, GEMMA_DIR the
+            // Gemma 3 folder.
+            let files = ModelFiles::open_file(file, false)?;
+            let gemma = match a.get(3) {
+                Some(d) => Some(ModelFiles::open(Path::new(d), false)?),
+                None => None,
+            };
+            let enc = match (&gemma, a.get(3)) {
+                (Some(g), Some(d)) => ltx::text::TextEncoder::load_split(g, Path::new(d), &files)?,
+                _ => ltx::text::TextEncoder::load(&files)?,
+            };
+            let prompt = "A golden retriever running through a sunny meadow toward the camera, its ears flapping, \
+                          late afternoon light, shallow depth of field, a gentle breeze moving the tall grass";
+            let ids = enc.tokens(prompt)?;
+            println!("{} tokens", ids.len());
+            let h = enc.model.cfg.hidden_size;
+            let c = cpu("text encoder", || enc.hidden_states(&ids));
+            let g = dev("text encoder", || enc.hidden_states(&ids));
+            if let Some(c) = &c {
+                let mut worst = (0f64, 0usize);
+                for (l, (a, b)) in g.iter().zip(c).enumerate() {
+                    let (mut d, mut w) = (0f64, 0f64);
+                    for (&x, &y) in a.iter().zip(b) {
+                        d += ((x - y) as f64).powi(2);
+                        w += (y as f64).powi(2);
+                    }
+                    let e = (d / w.max(1e-30)).sqrt();
+                    if e > worst.0 {
+                        worst = (e, l);
+                    }
+                }
+                println!("{} hidden states: largest rel L2 {:.3e} (state {})", g.len(), worst.0, worst.1);
+                let (fc, fg) = (enc.features(c, ids.len(), h), enc.features(&g, ids.len(), h));
+                compare("video features", &fg.video, &fc.video);
+                compare("audio features", &fg.audio, &fc.audio);
             }
         }
         m => bail!("unknown mode {m}"),
