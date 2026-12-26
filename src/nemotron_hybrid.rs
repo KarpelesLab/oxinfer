@@ -440,11 +440,18 @@ impl NemotronModel<'_> {
         for &(i, emb) in mm {
             x0[i * h..(i + 1) * h].copy_from_slice(emb);
         }
+        // (The device blocks' KV copies the split counted: a session keeps the card plan's
+        // copies in what its own leave of them.)
+        let planned: Vec<(u64, usize)> = self.hybrid_kv_bytes()[upto..]
+            .iter()
+            .filter(|&&b| b > 0)
+            .map(|&b| (b, crate::gpu::decode::HYBRID_KV_TOKENS))
+            .collect();
         let (mut x, c) = {
             let _timer = crate::prof::start(crate::prof::Cat::Matmul);
             let NemotronSession { layers, gpu, .. } = &mut *sess;
             let (mut kv, mut states) = Self::device_side(&mut layers[..upto]);
-            crate::gpu::decode::card_front(front, start, &x0, h, h, &|_, _| Vec::new(), &mut kv, &mut states, gpu)
+            crate::gpu::decode::card_front(front, start, &x0, h, h, &|_, _| Vec::new(), &mut kv, &mut states, gpu, &planned)
         };
         if c < t {
             // (The rest on the host, from where the device stopped.)

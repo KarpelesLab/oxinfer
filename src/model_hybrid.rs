@@ -463,11 +463,27 @@ impl Model<'_> {
             x0.extend_from_slice(&self.embed_scaled(tok));
         }
         let rope = |pos: usize, m: usize| self.rope_rows(pos, m);
+        // (The device layers' KV copies the split counted, a sliding layer's as its ring's
+        // rows: a session keeps the card plan's copies in what its own leave of them.)
+        let moe = self.layers.iter().any(|l| l.moe.is_some());
+        let planned: Vec<(u64, usize)> = self.layers[upto..]
+            .iter()
+            .zip(&self.hybrid_kv_bytes()[upto..])
+            .filter(|&(_, &b)| b > 0)
+            .map(|(l, &b)| {
+                let rows = if l.sliding {
+                    crate::gpu::decode::hybrid_window_rows(self.cfg.sliding_window, moe)
+                } else {
+                    crate::gpu::decode::HYBRID_KV_TOKENS
+                };
+                (b, rows)
+            })
+            .collect();
         let (mut x, c) = {
             let _timer = crate::prof::start(crate::prof::Cat::Matmul);
             let Session { caches, gpu, .. } = sess;
             let mut kv: Vec<&mut LayerCache> = caches[..upto].iter_mut().flatten().collect();
-            crate::gpu::decode::card_front(front, start, &x0, h, h, &rope, &mut kv, &mut [], gpu)
+            crate::gpu::decode::card_front(front, start, &x0, h, h, &rope, &mut kv, &mut [], gpu, &planned)
         };
         if c < t {
             // (The rest on the host, from where the device stopped.)

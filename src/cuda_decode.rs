@@ -2647,10 +2647,20 @@ struct CudaSlot {
     pend: Vec<*mut c_void>,
     pend_on: bool,
     last: (u64, usize),
+    /// The session's slot of a split's host layers' card plan ([`crate::gpu::decode::card_front`]):
+    /// their KV copies kept between its prompts (empty when none is kept). It goes with this
+    /// slot (a split whose device layers change makes this slot anew, and drops it) and gives
+    /// up its copies first when this slot's need room.
+    card: Slot,
     cu: Arc<Cu>,
     ctx: *mut c_void,
 }
 unsafe impl Send for CudaSlot {}
+
+/// A session's kept card-plan slot ([`CudaSlot::card`]) before the session's device layers
+/// made a slot of their own (a split's first prompt runs its host layers first): the device
+/// layers' slot takes it over when made.
+struct CardHold(Slot);
 
 /// Device pointers whose lifetimes the unload test checks with the driver.
 #[cfg(test)]
@@ -2723,7 +2733,45 @@ fn kv_owner(g: &Graph, layout: u64) -> u64 {
 
 /// [`crate::gpu::decode::Slot::release_kv`].
 pub(super) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usize {
+    if let Some(h) = s.downcast_mut::<CardHold>() {
+        return h.0.release_kv();
+    }
     s.downcast_mut::<CudaSlot>().map_or(0, CudaSlot::release_kv)
+}
+
+/// The card-plan slot session slot `s` keeps ([`CudaSlot::card`]), taken out of it (empty
+/// when it keeps none).
+pub(super) fn slot_take_card(s: &mut Slot) -> Slot {
+    let Some(b) = s.0.as_mut() else { return Slot(None) };
+    if let Some(m) = b.downcast_mut::<CudaSlot>() {
+        return std::mem::take(&mut m.card);
+    }
+    if b.is::<CardHold>() {
+        return s.0.take().and_then(|b| b.downcast::<CardHold>().ok()).map_or(Slot(None), |h| h.0);
+    }
+    Slot(None)
+}
+
+/// Session slot `s` keeps card-plan slot `card` ([`slot_take_card`]); one of another
+/// backend's is dropped.
+pub(super) fn slot_keep_card(s: &mut Slot, card: Slot) {
+    match s.0.as_mut() {
+        None => s.0 = Some(Box::new(CardHold(card))),
+        Some(b) => {
+            if let Some(m) = b.downcast_mut::<CudaSlot>() {
+                m.card = card;
+            } else if let Some(h) = b.downcast_mut::<CardHold>() {
+                h.0 = card;
+            }
+        }
+    }
+}
+
+/// The bytes of slot `s`'s KV copies (its own, not a kept card slot's).
+pub(super) fn slot_kv_bytes(s: &Slot) -> usize {
+    s.0.as_ref()
+        .and_then(|b| b.downcast_ref::<CudaSlot>())
+        .map_or(0, |m| if m.kv_arena != 0 { m.kv_bytes } else { 0 })
 }
 
 /// What the device keeps free beside a session's new KV copy for a step to wait for no
@@ -2803,12 +2851,14 @@ impl CudaSlot {
     /// Frees the device copy of the KV caches (the host holds them; the next step makes the
     /// copy again, [`CudaPlan::sync_kv`]): the bytes freed. The recurrent states' buffers stay.
     fn release_kv(&mut self) -> usize {
+        // (A kept card-plan slot's copies too: the host holds those layers' caches as well.)
+        let card = self.card.release_kv();
         if self.kv_arena == 0 || unsafe { self.cu.cuCtxSetCurrent(self.ctx) } != 0 {
-            return 0;
+            return card;
         }
-        let bytes = self.kv_bytes;
+        let bytes = self.kv_bytes + card;
         super::mem_free(&self.cu, self.kv_arena);
-        kv_held(self.owner, 0, bytes);
+        kv_held(self.owner, 0, self.kv_bytes);
         self.kv_arena = 0;
         self.kv_bytes = 0;
         for m in &mut self.kv {
@@ -5852,6 +5902,17 @@ impl CudaPlan<'_> {
                 (sizes, bytes) = size_of(cap);
                 arena = alloc(bytes);
             }
+            // (A kept card-plan slot's copies go first: its next prompt sends them up again.)
+            if arena.is_none() && slot.card.release_kv() > 0 {
+                cap = room;
+                (sizes, bytes) = size_of(cap);
+                arena = alloc(bytes);
+                if arena.is_none() && cap > least {
+                    cap = least;
+                    (sizes, bytes) = size_of(cap);
+                    arena = alloc(bytes);
+                }
+            }
             // No memory for it beside the old copy: the new one in the old one's place, and the
             // rows up again from the host's caches (the session's truth: the bits the copy
             // held, rounded as the kernels round them when the host's are f32), so that growing
@@ -6026,6 +6087,12 @@ impl CudaPlan<'_> {
     fn slot<'s>(&self, slot: &'s mut Slot) -> Option<&'s mut CudaSlot> {
         let be = self.be;
         if !matches!(slot.0.as_ref().and_then(|b| b.downcast_ref::<CudaSlot>()), Some(m) if m.layout == self.layout) {
+            // (A card-plan slot held before the session's device layers had one goes into it;
+            // one kept beside another plan's slot goes with that slot.)
+            let card = match slot.0.take() {
+                Some(b) => b.downcast::<CardHold>().map_or(Slot(None), |h| h.0),
+                None => Slot(None),
+            };
             slot.0 = Some(Box::new(CudaSlot {
                 layout: self.layout,
                 owner: self.owner,
@@ -6055,6 +6122,7 @@ impl CudaPlan<'_> {
                 pend: Vec::new(),
                 pend_on: false,
                 last: (0, 0),
+                card,
                 cu: be.cu.clone(),
                 ctx: be.ctx,
             }));
@@ -9261,8 +9329,9 @@ impl CudaPlan<'_> {
             // alone on a 16 GB card (4.6 GB beside 2.3, Qwen3-8B) found no memory for both
             // and went on on the CPU, where the new one alone fits (the host's caches are
             // copied up again).
+            // (A kept card-plan slot's copies first: its next prompt sends them up again.)
             if let Some(m) = ms.as_deref_mut()
-                && m.release_kv() > 0
+                && (m.card.release_kv() > 0 || m.release_kv() > 0)
             {
                 continue;
             }

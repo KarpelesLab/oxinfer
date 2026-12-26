@@ -1181,6 +1181,76 @@ pub(crate) fn card_pair(
     (p, f, short)
 }
 
+/// [`card_keep`]'s choice set by a test: 0 the default (`OXINFER_GPU_CARD_KEEP`), 1 on, 2 off.
+static CARD_KEEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a session keeps its card plan's KV copies between prompts (`card_front`; tests,
+/// None: the default or `OXINFER_GPU_CARD_KEEP`).
+pub fn set_card_keep(on: Option<bool>) {
+    CARD_KEEP.store(on.map_or(0, |o| if o { 1 } else { 2 }), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a session keeps its card plan's KV copies between prompts where the split's room
+/// allows ([`card_keeps`]): by default (`OXINFER_GPU_CARD_KEEP=0`: each prompt's pass sends
+/// the host layers' keys and values up again, into copies of its own freed after it).
+fn card_keep() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match CARD_KEEP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ENV.get_or_init(|| std::env::var("OXINFER_GPU_CARD_KEEP").map_or(true, |v| v != "0")),
+    }
+}
+
+/// Prompts whose card plan's pass found the session's KV copies of its host layers on the
+/// device, kept from the session's last ([`card_front`]).
+static CARD_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The prompts so far whose card plan's pass found the session's KV copies of the host
+/// layers kept on the device from its last (tests).
+pub fn card_reused() -> u64 {
+    CARD_REUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a session keeps a card plan's KV copies of `card` bytes once its prompt's pass
+/// ends at position `end`: where they take no more than the room the split counted for the
+/// device layers' copies (`planned`: per device layer, its bytes and the positions counted,
+/// [`HYBRID_KV_TOKENS`] or a ring's rows) leaves past what the session's copies take at
+/// `end`, and the card has the reserve free ([`HYBRID_RESERVE`], `free` its free bytes now)
+/// beside what the session's copies grow by to `end` from `held`, their bytes now. A
+/// device-layer step whose copies then find no room frees the kept ones first (the next
+/// prompt sends them up again).
+pub(crate) fn card_keeps(planned: &[(u64, usize)], end: usize, card: u64, held: u64, free: Option<u64>) -> bool {
+    let room: u64 = planned.iter().map(|p| p.0).sum();
+    let need: u64 = planned
+        .iter()
+        .map(|&(b, n)| (b as u128 * end.min(n) as u128 / n.max(1) as u128) as u64)
+        .sum();
+    card + need <= room && free.is_some_and(|f| f >= HYBRID_RESERVE + need.saturating_sub(held))
+}
+
+/// The card plan's slot session slot `others` keeps ([`card_front`]; empty if none).
+fn card_take(_others: &mut Slot) -> Slot {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    return crate::cuda::slot_take_card(_others);
+    #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+    Slot(None)
+}
+
+/// Session slot `others` keeps the card plan's slot `card` ([`card_front`]).
+fn card_put(_others: &mut Slot, _card: Slot) {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    crate::cuda::slot_keep_card(_others, _card);
+}
+
+/// The bytes of slot `s`'s own KV copies (CUDA; 0 elsewhere).
+fn slot_kv(_s: &Slot) -> u64 {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    return crate::cuda::slot_kv_bytes(_s) as u64;
+    #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+    0
+}
+
 /// Tokens of prompts whose host layers ran on the device ([`card_front`]).
 static CARD_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1193,11 +1263,14 @@ pub fn card_tokens() -> u64 {
 /// The host layers `0..from` of a split model's prompt on the device ([`Graph::card`]'s plan
 /// `plan`), chunk by chunk from position `pos`: `x` the input rows (`[t, n_in]`), `rope(pos,
 /// m)` a step's `rope_cs`, `kv` and `states` the host layers' caches and recurrent states. A
-/// slot of its own holds the device copies of those layers' caches for the pass and is freed
-/// after it; `others` (the session's slot of the device layers) gives up its copies when the
-/// pass has no room for its own ([`beside`]). The residual stream entering layer `from` of the
-/// tokens the device ran (`[c, h]`) and `c`, the tokens of the chunks it ran (a chunk it failed
-/// left the caches and states as before it).
+/// slot of its own holds the device copies of those layers' caches; `others` (the session's
+/// slot of the device layers) gives up its copies when the pass has no room for its own
+/// ([`beside`]), and keeps the pass's slot after it where the split's room allows
+/// ([`card_keeps`], `planned` the device layers' counted KV copies): the session's next
+/// prompt sends only the positions added since (decoded on the host, say). Else the slot is
+/// freed after the pass, as `OXINFER_GPU_CARD_KEEP=0` always does. The residual stream
+/// entering layer `from` of the tokens the device ran (`[c, h]`) and `c`, the tokens of the
+/// chunks it ran (a chunk it failed left the caches and states as before it).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn card_front<'c>(
     plan: &dyn DecodePlan,
@@ -1209,11 +1282,19 @@ pub(crate) fn card_front<'c>(
     kv: &mut [&'c mut crate::model::LayerCache],
     states: &mut [&'c mut [f32]],
     others: &mut Slot,
+    planned: &[(u64, usize)],
 ) -> (Vec<f32>, usize) {
     let t = x.len() / n_in.max(1);
     let n = plan.tokens().max(1);
     let mut out = crate::kernels::zeros(t * h);
-    let mut slot = Slot(None);
+    let keep = card_keep();
+    // (A slot kept from the session's last prompt: its copies hold the positions it sent; the
+    // plan's step sends what the host added since and what a rewind dropped.)
+    let mut slot = if keep { card_take(others) } else { Slot(None) };
+    let kept = slot_kv(&slot);
+    if kept > 0 {
+        CARD_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let t0 = crate::clock::Instant::now();
     let mut c = 0;
     beside(&mut [others], || {
@@ -1244,14 +1325,35 @@ pub(crate) fn card_front<'c>(
             c += m;
         }
     });
-    drop(slot);
+    let card = slot_kv(&slot);
+    let kept_now = keep
+        && card > 0
+        && card_keeps(
+            planned,
+            pos + t,
+            card,
+            slot_kv(others),
+            crate::gpu::active().and_then(|be| be.device_memory()).map(|(f, _)| f),
+        );
+    if kept_now {
+        card_put(others, slot);
+    } else {
+        drop(slot);
+    }
     out.truncate(c * h);
     CARD_TOKENS.fetch_add(c as u64, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
-            "[hybrid prompt of {t} tokens: the host layers on the device, their weights sent to it: {} tokens in {:.0} ms]",
+            "[hybrid prompt of {t} tokens: the host layers on the device, their weights sent to it: {} tokens in {:.0} ms; their KV copies {} MB, {}{}]",
             c,
-            t0.elapsed().as_secs_f64() * 1e3
+            t0.elapsed().as_secs_f64() * 1e3,
+            card >> 20,
+            if kept > 0 {
+                "kept from the session's last prompt"
+            } else {
+                "sent up"
+            },
+            if kept_now { ", kept" } else { ", freed" }
         );
     }
     (out, c)
@@ -3630,6 +3732,25 @@ mod hybrid_tests {
         // (Inside `card_whole`: whole.)
         assert!(card_whole(|| card_pieces(&g)).is_empty());
         set_card_piece_bytes(None);
+    }
+
+    #[test]
+    fn a_session_keeps_its_card_kv_copies_in_the_device_layers_room() {
+        const MB: u64 = 1 << 20;
+        // Two device layers counted at 8192 positions (64 MB each), a sliding one's ring at
+        // 2048 rows (16 MB).
+        let planned = [(64 * MB, HYBRID_KV_TOKENS), (64 * MB, HYBRID_KV_TOKENS), (16 * MB, 2048)];
+        let free = Some(HYBRID_RESERVE + 200 * MB);
+        // At 4096 positions the session's copies take 32 + 32 + 16 MB of the 144 counted: 64
+        // MB left for the card plan's.
+        assert!(card_keeps(&planned, 4096, 64 * MB, 80 * MB, free));
+        assert!(!card_keeps(&planned, 4096, 64 * MB + 1, 80 * MB, free));
+        // Past the positions counted, none.
+        assert!(!card_keeps(&planned, HYBRID_KV_TOKENS, 1, 144 * MB, free));
+        // Not without the reserve free beside what the session's copies grow by to there.
+        assert!(card_keeps(&planned, 4096, MB, 0, Some(HYBRID_RESERVE + 80 * MB)));
+        assert!(!card_keeps(&planned, 4096, MB, 0, Some(HYBRID_RESERVE + 80 * MB - 1)));
+        assert!(!card_keeps(&planned, 4096, MB, 80 * MB, None));
     }
 
     #[test]

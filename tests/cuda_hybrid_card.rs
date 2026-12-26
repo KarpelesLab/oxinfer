@@ -22,6 +22,12 @@
 //! prompts before (the host's layers on the CPU, `set_card_min` past the prompt); the greedy
 //! steps after it the host's tokens; and the card plan ran (`card_tokens`).
 //!
+//! Then a session's second prompt (40 tokens; right after the first, and after 4 greedy
+//! steps): the host layers' KV copies its first prompt's pass left on the device are found
+//! (`gpu::decode::card_reused`), the logits right after the first the whole model's prompt
+//! plan's bits, and either the bits of the copies sent up again
+//! (`gpu::decode::set_card_keep(Some(false))`).
+//!
 //! Then a split the card's room decides (`cuda::set_card`, the tiny Qwen3 at 16 layers on a
 //! card that takes 8 of them with the card plan's buffers and slots counted): every plan found
 //! room, the prompt ran on the card plan, its logits the whole model's bits; the same with the
@@ -195,6 +201,64 @@ fn check<M: Split>(cases: &[Case], p: &[u32], whole: &[(Vec<f32>, Vec<u32>)], ho
     }
 }
 
+/// Two prompts on one session (`p1`, `between` greedy steps, `p2`): the second's logits.
+fn two<M: TextLm>(m: &M, p1: &[u32], between: usize, p2: &[u32]) -> Vec<f32> {
+    let mut s = m.new_session();
+    let mut l = m.forward(&mut s, p1);
+    for _ in 0..between {
+        l = m.forward(&mut s, &[argmax(&l)]);
+    }
+    m.forward(&mut s, p2)
+}
+
+/// The whole model's plans' second prompts ([`two`]: right after the first, and after 4
+/// greedy steps).
+fn whole_two<M: Split>(cases: &[Case], p1: &[u32], p2: &[u32]) -> Vec<(Vec<f32>, Vec<f32>)> {
+    cases
+        .iter()
+        .map(|(name, path, _)| {
+            let m = M::load(path);
+            let r = (two(&m, p1, 0, p2), two(&m, p1, 4, p2));
+            assert_eq!(m.device_layers(), None, "{name}: whole");
+            r
+        })
+        .collect()
+}
+
+/// A session's second prompt on the card plan finds the host layers' KV copies its first
+/// left on the device (`gpu::decode::card_reused`) and gives the bits of the copies sent up
+/// again (`set_card_keep(Some(false))`): right after the first, the whole model's prompt
+/// plan's bits; after greedy steps (their host layers' keys and values the CPU's), the same
+/// bits as without the kept copies. `kv[i]`: whether case `i`'s host layers have keys and
+/// values (the tiny Qwen3.5's two are Gated DeltaNet layers: nothing to keep).
+fn check_reuse<M: Split>(cases: &[Case], p1: &[u32], p2: &[u32], whole: &[(Vec<f32>, Vec<f32>)], kv: &[bool]) {
+    oxinfer::gpu::decode::set_card_min(Some(32));
+    for (((name, path, _), want), &kv) in cases.iter().zip(whole).zip(kv) {
+        let k = kv as u64;
+        let m = M::load(path);
+        let reused = oxinfer::gpu::decode::card_reused();
+        let ran = oxinfer::gpu::decode::card_tokens();
+        let next = two(&m, p1, 0, p2);
+        assert_eq!(
+            oxinfer::gpu::decode::card_tokens() - ran,
+            (p1.len() + p2.len()) as u64,
+            "{name}: both prompts on the card plan"
+        );
+        assert_eq!(oxinfer::gpu::decode::card_reused() - reused, k, "{name}: the copies kept");
+        assert_eq!(bits(&next), bits(&want.0), "{name}: second prompt, the whole model's bits");
+        let after = two(&m, p1, 4, p2);
+        assert_eq!(oxinfer::gpu::decode::card_reused() - reused, 2 * k, "{name}: kept past steps");
+        let (d, scale) = max_diff(&after, &want.1);
+        eprintln!("[{name}: second prompt after 4 steps against the whole model's: max diff {d} (logits up to {scale})]");
+        oxinfer::gpu::decode::set_card_keep(Some(false));
+        let sent = (two(&m, p1, 0, p2), two(&m, p1, 4, p2));
+        oxinfer::gpu::decode::set_card_keep(None);
+        assert_eq!(oxinfer::gpu::decode::card_reused() - reused, 2 * k, "{name}: none kept when off");
+        assert_eq!(bits(&sent.0), bits(&next), "{name}: kept against sent up");
+        assert_eq!(bits(&sent.1), bits(&after), "{name}: after steps, kept against sent up");
+    }
+}
+
 #[test]
 fn host_layers_streamed_to_the_card() {
     // SAFETY: first thing in the process's only test, before any other thread reads it.
@@ -250,11 +314,20 @@ fn host_layers_streamed_to_the_card() {
     NEMO_Q8.store(true, std::sync::atomic::Ordering::Relaxed);
     let whole_n8 = whole::<NemotronModel>(&nemos_q8, &pq);
     NEMO_Q8.store(false, std::sync::atomic::Ordering::Relaxed);
+    // A second prompt on the session (`check_reuse`).
+    let (p2q, p2g) = (prompt(40, 7, qv), prompt(40, 7, GEMMA_VOCAB as u32));
+    let two_q = whole_two::<QwenModel>(&qwens, &pq, &p2q);
+    let two_g = whole_two::<Model>(&gemmas, &pg, &p2g);
+    let two_n = whole_two::<NemotronModel>(&nemos, &pq, &p2q);
     // SAFETY: no other thread of the test reads the environment now.
     unsafe { std::env::set_var("OXINFER_GPU_SPLIT", "2") };
     check::<QwenModel>(&qwens, &pq, &whole_q, &host_q);
     check::<Model>(&gemmas, &pg, &whole_g, &host_g);
     check::<NemotronModel>(&nemos, &pq, &whole_n, &host_n);
+    // The host layers' KV copies kept for the session's next prompt.
+    check_reuse::<QwenModel>(&qwens, &pq, &p2q, &two_q, &[true, true, false]);
+    check_reuse::<Model>(&gemmas, &pg, &p2g, &two_g, &[true, true]);
+    check_reuse::<NemotronModel>(&nemos, &pq, &p2q, &two_n, &[true]);
     // Routed experts in pieces (an expert a piece): the GGUF Qwen3 MoE's and the q8 Nemotron-H's,
     // the prompt's last step of 4 tokens on the plan of the experts whole.
     oxinfer::gpu::decode::set_card_piece_bytes(Some(1));

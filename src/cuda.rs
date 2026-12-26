@@ -374,6 +374,22 @@ pub(crate) fn slot_release_kv(s: &mut (dyn std::any::Any + Send + Sync)) -> usiz
     decode::slot_release_kv(s)
 }
 
+/// The card-plan slot a session's slot keeps (`crate::gpu::decode::card_front`), taken out of
+/// it: empty when it keeps none.
+pub(crate) fn slot_take_card(s: &mut crate::gpu::decode::Slot) -> crate::gpu::decode::Slot {
+    decode::slot_take_card(s)
+}
+
+/// A session's slot keeps a split's card-plan slot `card` between prompts.
+pub(crate) fn slot_keep_card(s: &mut crate::gpu::decode::Slot, card: crate::gpu::decode::Slot) {
+    decode::slot_keep_card(s, card)
+}
+
+/// The bytes of a session slot's own KV copies.
+pub(crate) fn slot_kv_bytes(s: &crate::gpu::decode::Slot) -> usize {
+    decode::slot_kv_bytes(s)
+}
+
 /// How many times a session's device copy of its KV caches was freed to make room for another
 /// session's, and how many steps waited for such room, in this process (tests).
 pub fn kv_room_counts() -> (u64, u64) {

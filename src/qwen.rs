@@ -2928,6 +2928,13 @@ impl<'a> QwenModel<'a> {
             }
             cs
         };
+        // (The device layers' KV copies the split counted: a session keeps the card plan's
+        // copies in what its own leave of them.)
+        let planned: Vec<(u64, usize)> = self.hybrid_kv_bytes()[upto..]
+            .iter()
+            .filter(|&&b| b > 0)
+            .map(|&b| (b, crate::gpu::decode::HYBRID_KV_TOKENS))
+            .collect();
         let (mut x, c) = {
             let _timer = prof::start(Cat::Matmul);
             let QwenSession { kv, gdn, gpu, .. } = sess;
@@ -2937,7 +2944,7 @@ impl<'a> QwenModel<'a> {
                 .flatten()
                 .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
                 .collect();
-            crate::gpu::decode::card_front(front, start, &x0, h, h, &rope, &mut kv, &mut states, gpu)
+            crate::gpu::decode::card_front(front, start, &x0, h, h, &rope, &mut kv, &mut states, gpu, &planned)
         };
         if c < t {
             // (The rest on the host, from where the device stopped.)
