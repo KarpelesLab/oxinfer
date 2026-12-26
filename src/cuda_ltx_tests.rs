@@ -46,8 +46,12 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
     (d / w.max(1e-30)).sqrt()
 }
 
+/// Video and audio widths (two heads of 128 and of 64; with ConvRot, every projection's inputs a
+/// multiple of its 256-wide groups: four heads each).
 const D: usize = 256;
 const AD: usize = 128;
+const D8: usize = 512;
+const AD8: usize = 256;
 
 struct Inputs {
     vx: Vec<f32>,
@@ -61,7 +65,7 @@ struct Inputs {
     lhw: usize,
 }
 
-fn inputs() -> Inputs {
+fn inputs(d: usize, ad: usize) -> Inputs {
     let mut r = Rng(7);
     let (lt, lh, lw) = (3, 4, 6);
     let nv = lt * lh * lw;
@@ -75,8 +79,8 @@ fn inputs() -> Inputs {
         at: vec![0.7; na],
         vpos: crate::ltx::video_positions(lt, lh, lw, 24.0),
         apos: crate::ltx::audio_positions(na),
-        vctx: r.v(12 * D, 1.0),
-        actx: r.v(12 * AD, 1.0),
+        vctx: r.v(12 * d, 1.0),
+        actx: r.v(12 * ad, 1.0),
         lhw: lh * lw,
     }
 }
@@ -100,25 +104,26 @@ fn forward(dit: &Dit, i: &Inputs, ptb: &Perturb) -> (Vec<f32>, Vec<f32>) {
     )
 }
 
-fn check(v23: bool, lora: bool) {
-    let dir = crate::testdir::path(&format!("cuda-ltx-{v23}-{lora}"));
+fn check(v23: bool, lora: bool, int8: bool) {
+    let dir = crate::testdir::path(&format!("cuda-ltx-{v23}-{lora}-{int8}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dit.safetensors");
-    crate::ltx::tiny::write_dit_sized(&path, v23, (D, 2, 128, AD)).unwrap();
+    let (d, ad, heads) = if int8 { (D8, AD8, 4) } else { (D, AD, 2) };
+    crate::ltx::tiny::write_dit_sized_quant(&path, v23, (d, heads, 128, ad), false, int8).unwrap();
     let files = ModelFiles::open_file(&path, false).unwrap();
     let mut dit = Dit::load(&files).unwrap();
     if lora {
         // Switched, at 0.25 as the HQ pipeline's first stage has it.
         let lp = dir.join("lora.safetensors");
-        crate::ltx::tiny::write_lora_sized(&lp, D, AD).unwrap();
+        crate::ltx::tiny::write_lora_sized(&lp, d, ad).unwrap();
         let sw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let g = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.25f32.to_bits()));
         crate::ltx::lora::apply_switched(&mut dit, &[(lp, 1.0)], Some(&sw), Some(&g)).unwrap();
         dit.lora_switch = Some(sw);
         dit.lora_gain = Some(g);
     }
-    let inp = inputs();
+    let inp = inputs(d, ad);
     if let (Some(sw), true) = (dit.lora_switch.clone(), lora) {
         // The adapter matters: off, the device's output moves.
         dit.device = true;
@@ -162,13 +167,13 @@ fn check(v23: bool, lora: bool) {
                 "the device pass did not run"
             );
             let (ev, ea) = (rel_l2(&gv, &cv), rel_l2(&ga, &ca));
-            println!("v23 {v23} lora {lora} exact attention {exact}, {name}: video {ev:.2e}, audio {ea:.2e}");
+            println!("v23 {v23} lora {lora} int8 {int8} exact attention {exact}, {name}: video {ev:.2e}, audio {ea:.2e}");
             assert!(ev < 3e-3 && ea < 3e-3, "{name}: {ev:.2e} / {ea:.2e}");
         }
     }
     // The connectors: 7 feature rows padded to 8 with the registers.
     let mut r = Rng(3);
-    for (video, dim) in [(true, D), (false, AD)] {
+    for (video, dim) in [(true, d), (false, ad)] {
         let feats = r.v(7 * dim, 1.0);
         dit.device = false;
         let c = dit.connect(video, &feats, 8);
@@ -193,9 +198,12 @@ fn ltx_passes_match_cpu() {
     if !cuda_on() {
         return;
     }
-    check(false, false);
-    check(true, false);
-    check(false, true);
+    check(false, false, false);
+    check(true, false, false);
+    check(false, true, false);
+    // ConvRot int8 rows (the queries' and the gates' inputs rotated), with the LoRA's side paths
+    // in the rotated basis.
+    check(false, true, true);
 }
 
 /// The VAE decoder, encoder and spatial upsampler of the tiny release: their whole CUDA passes

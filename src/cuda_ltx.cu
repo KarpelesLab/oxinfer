@@ -174,15 +174,41 @@ extern "C" __global__ void __launch_bounds__(256) lt_heads(const float* src, u32
     }
 }
 
-// ---- out[r][i] = y[r][i] rs[r] + bias[i] (bias null: none) over rows of n. Grid (blocks, rows).
-extern "C" __global__ void __launch_bounds__(256) lt_rows(const float* y, u32 n, const float* rs, const float* bias, float* out) {
+// ---- out[r][i] = y[r][i] rs[r] + bias[i] (bias null: none) over rows of n; with `vmax` the
+// largest |value| of each `hd` wide head (a multiple of 32) as float bits (atomicMax: zero before).
+// Grid (blocks, rows).
+extern "C" __global__ void __launch_bounds__(256) lt_rows(const float* y, u32 n, const float* rs, const float* bias, float* out, u32* vmax, u32 hd) {
     u32 r = blockIdx.y;
     float in = rs[r];
     for (u32 i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         float v = y[(u64)r * n + i] * in;
         if (bias) v += bias[i];
         out[(u64)r * n + i] = v;
+        if (vmax) {
+            u32 m = __float_as_uint(fabsf(v));
+            for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
+            if ((threadIdx.x & 31) == 0) atomicMax(vmax + i / hd, m);
+        }
     }
+}
+
+// ---- vs[h] = 1 / f, f the power of two that brings vmax[h] (float bits) into [2^13, 2^14), as
+// `v_scale` writes it; vmax reset to zero. One thread per head.
+extern "C" __global__ void lt_vs_fin(u32* vmax, u32 heads, float* vs) {
+    u32 h = threadIdx.x;
+    if (h >= heads) return;
+    float f, inv;
+    pow2_for(__uint_as_float(vmax[h]), f, inv);
+    vs[h] = inv;
+    vmax[h] = 0u;
+}
+
+// ---- g[r][h] = 2 sigmoid(l[r][h] rs[r] + b[h]) from the gate's GEMM (rows of `ld` logits).
+// Grid (rows / 4); 4 rows of up to 64 heads a block.
+extern "C" __global__ void __launch_bounds__(256) lt_gate_fin(const float* l, u32 ld, const float* rs, const float* b, u32 heads, u32 rows, float* g) {
+    u32 r = blockIdx.x * 4 + threadIdx.x / 64, h = threadIdx.x % 64;
+    if (r >= rows || h >= heads) return;
+    g[(u64)r * heads + h] = 2.f / (1.f + expf(-(l[(u64)r * ld + h] * rs[r] + b[h])));
 }
 
 // ---- g[r][h] = 2 sigmoid(dot(x[r], W[h]) + b[h]) for `heads` (at most 64) rows of W (n wide, a

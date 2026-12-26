@@ -36,6 +36,12 @@ struct Tensors {
     list: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
     meta: serde_json::Map<String, Value>,
     rng: Rng,
+    /// Matrices (`*.weight` of two dimensions) as bfloat16.
+    bf16: bool,
+    /// The transformer blocks' projections (inputs a multiple of 256, not the gates) as
+    /// ComfyUI's int8 ConvRot weights (`int8_tensorwise`, `convrot`: rows rotated over groups of
+    /// 256, one scale per row).
+    int8_convrot: bool,
 }
 
 impl Tensors {
@@ -44,11 +50,47 @@ impl Tensors {
             list: Vec::new(),
             meta: serde_json::Map::new(),
             rng: Rng(seed),
+            bf16: false,
+            int8_convrot: false,
         }
     }
 
     fn put(&mut self, name: &str, shape: &[usize], v: &[f32]) {
         debug_assert_eq!(v.len(), shape.iter().product::<usize>(), "{name}");
+        if self.int8_convrot
+            && shape.len() == 2
+            && shape[1].is_multiple_of(256)
+            && name.contains("transformer_blocks.")
+            && !name.contains("gate_logits")
+            && let Some(base) = name.strip_suffix(".weight")
+        {
+            let (n, k) = (shape[0], shape[1]);
+            let mut q = Vec::with_capacity(n * k);
+            let mut sc = Vec::with_capacity(n);
+            for row in v.chunks(k) {
+                let mut r = row.to_vec();
+                r.as_chunks_mut::<256>().0.iter_mut().for_each(|g| crate::hadamard::fwht_regular(g));
+                let s = r.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-12) / 127.0;
+                q.extend(r.iter().map(|x| (x / s).round().clamp(-127.0, 127.0) as i8 as u8));
+                sc.push(s);
+            }
+            self.list.push((name.to_string(), "I8", shape.to_vec(), q));
+            self.list.push((
+                format!("{base}.weight_scale"),
+                "F32",
+                vec![n, 1],
+                sc.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ));
+            let conf = br#"{"format": "int8_tensorwise", "convrot": true}"#;
+            self.list
+                .push((format!("{base}.comfy_quant"), "U8", vec![conf.len()], conf.to_vec()));
+            return;
+        }
+        if self.bf16 && shape.len() == 2 && name.ends_with(".weight") {
+            let b = v.iter().flat_map(|x| half::bf16::from_f32(*x).to_le_bytes()).collect();
+            self.list.push((name.to_string(), "BF16", shape.to_vec(), b));
+            return;
+        }
         self.list.push((
             name.to_string(),
             "F32",
@@ -156,7 +198,21 @@ fn ada(t: &mut Tensors, p: &str, dim: usize, coeff: usize) {
 /// A two-block transformer file of the sizes given (video width, heads, video head width, audio
 /// width; LTX-2.3's layout with `v23`), for the device sessions' tests.
 pub fn write_dit_sized(path: &Path, v23: bool, sizes: (usize, usize, usize, usize)) -> Result<()> {
+    write_dit_sized_as(path, v23, sizes, false)
+}
+
+/// [`write_dit_sized`] with the matrices in bfloat16 with `bf16` (a full-size block for timing
+/// a device pass).
+pub fn write_dit_sized_as(path: &Path, v23: bool, sizes: (usize, usize, usize, usize), bf16: bool) -> Result<()> {
+    write_dit_sized_quant(path, v23, sizes, bf16, false)
+}
+
+/// [`write_dit_sized_as`], with `int8_convrot` the blocks' projections as ComfyUI's int8
+/// ConvRot weights (LTX-2.5's default file's form).
+pub fn write_dit_sized_quant(path: &Path, v23: bool, sizes: (usize, usize, usize, usize), bf16: bool, int8_convrot: bool) -> Result<()> {
     let mut t = Tensors::new(11);
+    t.bf16 = bf16;
+    t.int8_convrot = int8_convrot;
     let config = dit_tensors_sized(&mut t, v23, sizes);
     t.meta("config", config);
     t.meta("model_version", json!(if v23 { "2.3.0" } else { "2.5.0" }));

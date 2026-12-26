@@ -40,8 +40,17 @@ static CONN: AtomicU64 = AtomicU64::new(0);
 static CONN_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The stages of a pass's profile.
-const STAGES: [&str; 6] = ["upload / download", "gemm", "attention", "norms / heads", "input rows", "residuals"];
-static STAGE_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const STAGES: [&str; 8] = [
+    "upload / download",
+    "gemm",
+    "attention",
+    "norms / heads",
+    "input rows",
+    "residuals",
+    "gate logits",
+    "value planes",
+];
+static STAGE_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// The passes run so far for `--profile`: their count and time, and with
 /// [`crate::gpu::profiling`] the device time per stage (each stage then waits for the device).
@@ -111,9 +120,9 @@ struct Funcs {
     heads: F,
     rows: F,
     glog: F,
+    vs_fin: F,
     gadd: F,
     side_add: F,
-    v_scale: F,
     v_planes: F,
     /// [128 half, 128 split, 64 half, 64 split]; null when the device does not give a block its
     /// shared memory.
@@ -170,6 +179,9 @@ enum B {
     PromptV,
     PromptA,
     Stat,
+    GateW,
+    Gl,
+    Vmax,
     U,
     Uh,
     Urs,
@@ -208,9 +220,10 @@ struct BlockC {
     v2a: AttnC,
 }
 
-/// The static constants of a model (floats, padded to 64 each).
+/// The static constants of a model (floats, padded to 64 each) and the gates' weights as f16
+/// rows (64 rows a gate, zeros past its heads; rotated as the queries' inputs are).
 #[derive(Default)]
-struct Consts(Vec<f32>);
+struct Consts(Vec<f32>, Vec<u16>);
 
 impl Consts {
     fn put(&mut self, v: &[f32]) -> usize {
@@ -228,9 +241,23 @@ impl Consts {
             bo: a.o.bias.map(|b| self.put(b)),
             qn: self.put(a.qn),
             kn: self.put(a.kn),
-            gw: self.put(a.gate_w),
+            gw: self.gate(a),
             gb: self.put(a.gate_b),
         }
+    }
+
+    /// The gate's weights into the f16 rows (their offset in halves).
+    fn gate(&mut self, a: &LtxAttn) -> usize {
+        let o = self.1.len();
+        let n = a.q.n_in;
+        let mut w = a.gate_w.to_vec();
+        if a.q.rot.is_some() {
+            // `G x = (G H) (H x)`: the rows in the queries' rotated basis.
+            w.as_chunks_mut::<256>().0.iter_mut().for_each(|g| crate::hadamard::fwht_regular(g));
+        }
+        self.1.extend(w.iter().map(|&v| half::f16::from_f32(v).to_bits()));
+        self.1.resize(o + 64 * n, 0);
+        o
     }
 }
 
@@ -253,6 +280,8 @@ pub(in crate::cuda) struct CudaLtx {
     be: &'static CudaBackend,
     f: Funcs,
     bufs: [(u64, usize); B::N as usize],
+    /// The GEMM kernels of the gates' f16 rows.
+    gate_k: GgKernels,
     /// The static constants uploaded for the model last run (its key) and their offsets.
     stat: Option<(usize, Vec<BlockC>)>,
     /// The same for the text connector last run.
@@ -308,10 +337,10 @@ impl CudaLtx {
             prep: get("lt_prep")?,
             heads: get("lt_heads")?,
             rows: get("lt_rows")?,
-            glog: get("lt_gate_logits")?,
+            glog: get("lt_gate_fin")?,
+            vs_fin: get("lt_vs_fin")?,
             gadd: get("lt_gated_add")?,
             side_add: get("lt_side_add")?,
-            v_scale: get("v_scale")?,
             v_planes: get("v_planes")?,
             attn: [
                 flash("lt_attn_half", 128, 128, 1),
@@ -323,6 +352,7 @@ impl CudaLtx {
         Some(Self {
             be,
             f,
+            gate_k: be.gg_kernels(crate::ggml::GgmlType::F16)?,
             bufs: [(0, 0); B::N as usize],
             stat: None,
             cstat: None,
@@ -620,13 +650,16 @@ impl Run<'_> {
     }
 
     /// `out = y rs + bias` over rows of n.
-    fn rows_of(&self, y: B, rs: B, bias: usize, n: usize, rows: usize, out: B) -> bool {
+    /// With `hd`, each head's largest |value| into Vmax.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_of(&self, y: B, rs: B, bias: usize, n: usize, rows: usize, out: B, hd: Option<usize>) -> bool {
         let (y, r, b, o, nn) = (self.at(y), self.at(rs), self.cf(bias), self.at(out), n as u32);
+        let (vm, hdu) = hd.map_or((0, 1u32), |h| (self.at(B::Vmax), h as u32));
         self.launch(
             self.s.f.rows,
             (n.div_ceil(256).min(64) as u32, rows as u32),
             256,
-            &mut args![y, nn, r, b, o],
+            &mut args![y, nn, r, b, o, vm, hdu],
         )
     }
 
@@ -646,18 +679,32 @@ impl Run<'_> {
     ) -> bool {
         let inner = a.heads * a.hd;
         let q_dim = a.q.n_in as usize;
-        let (gw, gb, heads) = (self.cf(c.gw), self.cf(c.gb), a.heads as u32);
-        let (qs, qn, nqu) = (self.at(qsrc), q_dim as u32, nq as u32);
-        let gout = self.at(B::G);
-        let mut ok = self.launch(
-            self.s.f.glog,
-            (nq.div_ceil(32) as u32, 1),
-            256,
-            &mut args![qs, qn, gw, gb, heads, nqu, gout],
-        );
+        let (gb, heads) = (self.cf(c.gb), a.heads as u32);
+        let (qs, nqu) = (self.at(qsrc), nq as u32);
         self.mark(3);
-        ok = ok && self.prep(qs, q_dim, nq, 0, 0, false, None, LtGain::default(), a.q.rot, B::Xh, B::Rs);
+        let mut ok = self.prep(qs, q_dim, nq, 0, 0, false, None, LtGain::default(), a.q.rot, B::Xh, B::Rs);
         self.mark(4);
+        // The gate: its f16 rows' product with the queries' input rows.
+        let gk = self.s.gate_k;
+        let gw = Wg {
+            q: self.at(B::GateW) + 2 * c.gw as u64,
+            rb: 2 * q_dim as u64,
+            f: 1.0,
+            sr: 1,
+            sc: 1,
+            ncb: 1,
+            ..Wg::default()
+        };
+        let (gl, rs, gout, ld) = (self.at(B::Gl), self.at(B::Rs), self.at(B::G), 64u32);
+        ok = ok
+            && self.gemm_w(&gk, gw, 64, q_dim as u32, self.at(B::Xh), q_dim, nq, gl, 64)
+            && self.launch(
+                self.s.f.glog,
+                (nq.div_ceil(4) as u32, 1),
+                256,
+                &mut args![gl, ld, rs, gb, heads, nqu, gout],
+            );
+        self.mark(6);
         ok = ok && self.gemm(&a.q, B::Xh, nq, self.at(B::Q));
         let (nk, krs) = match kv {
             None => {
@@ -696,7 +743,8 @@ impl Run<'_> {
         ok = ok
             && self.heads(B::Q, B::Rs, inner, a.hd, c.bq, c.qn, qrope, nq, np, B::Qp, lq)
             && self.heads(B::K, krs, inner, a.hd, c.bk, c.kn, krope, nk, np, B::Kp, lk)
-            && self.rows_of(B::V, krs, c.bv, inner, nk, B::Att);
+            && self.rows_of(B::V, krs, c.bv, inner, nk, B::Att, Some(a.hd));
+        self.mark(3);
         // The values' planes, scaled per head.
         let nkp = nk.next_multiple_of(64);
         let (att, xs, z, hdu, nku, nkpu, vs) = (
@@ -708,16 +756,16 @@ impl Run<'_> {
             nkp as u32,
             self.at(B::Vs),
         );
-        let (vh, vl) = (self.at(B::Vp), lv.map_or(0, |b| self.at(b)));
+        let (vh, vl, vm) = (self.at(B::Vp), lv.map_or(0, |b| self.at(b)), self.at(B::Vmax));
         ok = ok
-            && self.launch(self.s.f.v_scale, (heads, 1), 256, &mut args![att, xs, z, hdu, hdu, nku, vs])
+            && self.launch(self.s.f.vs_fin, (1, 1), 64, &mut args![vm, heads, vs])
             && self.launch(
                 self.s.f.v_planes,
                 (nkp.div_ceil(2).div_ceil(256) as u32, (inner) as u32),
                 256,
                 &mut args![att, xs, z, hdu, hdu, nku, nkpu, vs, vh, vl],
             );
-        self.mark(3);
+        self.mark(7);
         let (fi, fq, planes) = match (a.hd, split) {
             (128, false) => (0, 128, 1),
             (128, true) => (1, 64, 2),
@@ -787,7 +835,7 @@ impl Run<'_> {
             B::Xh,
             B::Rs,
         ) && self.gemm(&a.v, B::Xh, n, self.at(B::V))
-            && self.rows_of(B::V, B::Rs, c.bv, inner, n, B::Att);
+            && self.rows_of(B::V, B::Rs, c.bv, inner, n, B::Att, None);
         ok =
             ok && self.prep(
                 self.at(B::Att),
@@ -933,6 +981,8 @@ impl CudaLtx {
             (B::Att, rmax * dmax * 4),
             (B::Tmp, rmax * dmax * 4),
             (B::G, rmax * 64 * 4),
+            (B::Gl, rmax * 64 * 4),
+            (B::Vmax, 256),
             (B::Qp, plane),
             (B::Kp, plane),
             (B::Vp, vplane),
@@ -982,7 +1032,7 @@ impl CudaLtx {
             }
             // (The transformer's constants go where the connector's were.)
             self.cstat = None;
-            if !self.upload(B::Stat, &c.0) {
+            if !self.upload(B::Stat, &c.0) || !self.upload(B::GateW, &c.1) {
                 return Err("no device memory for the constants".into());
             }
             self.stat = Some((key, offs));
@@ -1011,7 +1061,8 @@ impl CudaLtx {
             && self.upload(B::GateA, a.av_gate)
             && self.upload(B::PromptV, v.prompt)
             && self.upload(B::PromptA, a.prompt)
-            && self.upload(B::Flag, &[0u32]);
+            && self.upload(B::Flag, &[0u32])
+            && self.upload(B::Vmax, &[0u32; 64]);
         if !ok {
             self.release();
             return Err("no device memory for the inputs".into());
@@ -1198,6 +1249,8 @@ impl CudaLtx {
             (B::Att, r * d * 4),
             (B::Tmp, r * d * 4),
             (B::G, r * 64 * 4),
+            (B::Gl, r * 64 * 4),
+            (B::Vmax, 256),
             (B::Qp, plane),
             (B::Kp, plane),
             (B::Vp, vplane),
@@ -1227,13 +1280,18 @@ impl CudaLtx {
                 .collect();
             // (The connector's constants go where the transformer's were.)
             self.stat = None;
-            if !self.upload(B::Stat, &c.0) {
+            if !self.upload(B::Stat, &c.0) || !self.upload(B::GateW, &c.1) {
                 return Err("no device memory for the constants".into());
             }
             self.cstat = Some((key, offs));
         }
         let t0 = Instant::now();
-        if !(self.upload(B::Hv, x) && self.upload(B::Vcos, cos) && self.upload(B::Vsin, sin) && self.upload(B::Flag, &[0u32])) {
+        if !(self.upload(B::Hv, x)
+            && self.upload(B::Vcos, cos)
+            && self.upload(B::Vsin, sin)
+            && self.upload(B::Flag, &[0u32])
+            && self.upload(B::Vmax, &[0u32; 64]))
+        {
             self.release();
             return Err("no device memory for the inputs".into());
         }
