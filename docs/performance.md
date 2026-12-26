@@ -2186,6 +2186,98 @@ again from the host at a pass (above: 5-12% of a long prompt's time for Qwen3-30
 step pays), and a copy that grows past what the session reserved could be made for the counted
 8192 positions at once.
 
+### The room probe of every layer kind, KV copies for the counted positions, a prompt past the host caches' room (December 27)
+
+**The room probe of Qwen and Gemma** measured the plans of the last layer and the head. A
+mixed model's last layer is one kind of its layers only (Qwen3.5's an attention one, Gemma 4's
+a full-attention one), and the device layers' prompt plan and the card plan take the buffers of
+every kind they hold. The probe now starts at the last layer of each kind
+(`gpu::decode::hybrid_probe_from`: Qwen's mixer and dense MLP or experts, Gemma's sliding or
+full attention, heads, MLP width, experts and own cache; 8 layers back at most, never layer 0),
+as Nemotron-H's does. Qwen3.5-9B Q4_K_M on the RTX 5080 as a card of 4,500 MiB
+(`OXINFER_BENCH_CARD_MB=4500 OXINFER_GPU_PLAN_DEBUG=1 parity_bench MODEL pp=2048 tg=16`): the
+probe of layers 31..32 counted 365 MB less 19 (346) for the prompt plans' buffers, where the card
+plan built took 365 MB; the probe of 30..32 counts 365 MB. The split the same (12..32 on the
+device). Gemma 3 4B (every layer the same shapes): the probe 29..34 counts 269 MB as the last
+layer did, the plan 268.
+
+**A prompt past the host caches' room.** A session's caches have room for an eighth more than
+its longest prompt so far (`model::kv_grow`); a prompt past that took new room for every layer's
+keys and values, and the allocator's `realloc` copied them on one thread before the prompt's
+first step (Gemma 3 4B's caches of 29 MB a layer: blocks of the allocator's heap, not of their
+own mappings, which `mremap` moves without a copy). Gemma 3 4B Q4_K_M whole on the RTX
+5080, `pp=512,2048 pp_depth=6144`: 512 tokens after 6,144 at 10,700 tok/s, 2,048 at 4,500, with
+140 ms of the 2,048-token prompt's 346 ms spent before its first step (`OXINFER_CUDA_DECODE_TRACE=1`,
+`OXINFER_HUGE_PAGES=0`; 270 ms with the huge-page hint, the copy's pages waiting for memory to be
+compacted on this machine). The growth of a cache buffer of 8 MB or more (`LayerCache::take_room`)
+now copies it into the new room over the thread pool (`par_copy_into`), the huge-page hint then
+given to the room past it as before. The same bits: a move. `parity_bench MODEL pp=512,2048
+pp_depth=6144 reps=3 draft=none lookup=0 mtp=0`, the copy of before and the new one alternated,
+medians of each run, tok/s:
+
+| | pp512 @ d6144 | pp2048 @ d6144 |
+|---|---|---|
+| Gemma 3 4B whole, `OXINFER_HUGE_PAGES=0`, before (2 runs) | 9487, 9467 | 5593, 5466 |
+| Gemma 3 4B whole, `OXINFER_HUGE_PAGES=0`, now | 9352, 9457 | **7660, 7642** |
+| Gemma 3 4B whole, huge pages (1 run) | 9401 -> 9452 | 3804 -> **6279** |
+| Gemma 3 4B split (card of 2,200 MiB, 21 host layers), before (3 runs) | 5949, 5741, 5546 | 3468, 4504, 4352 |
+| Gemma 3 4B split, now | 5653, 6002, 5646 | **4962, 4928, 4660** |
+| Qwen3-8B Q4_K_M split (card of 4,500 MiB, 14 host layers), before | 2506, 2480, 2523 | 2558, 2697, 2487 |
+| Qwen3-8B split, now | 2577, 2563, 2485 | **2977, 3077, 2950** |
+
+This is the pattern of the split's `pp2048 @ d6144` above (Gemma 4 31B 788 tok/s against 1,407
+at `pp512 @ d6144`; Qwen3-30B-A3B 6,484 against 9,036 after 2,048), and of the whole model's: a
+prompt that crosses its caches' room. Not measured on the larger models (the 17-18 GB models are not
+for this machine): caches of a layer past the allocator's mapping threshold (32 MB at most) grow
+by `mremap`, without a copy, and what remains of the growth there is the new pages' first
+writes; whether that or the device side (below) is the larger part of Gemma 4 31B's split is not
+known.
+
+**KV copies made for the positions the split counted.** A split's device layers made their copies
+for what the host caches had room for, and a conversation past it made them again for more, the
+old ones beside (Qwen3-30B-A3B: no room for both near the room's end, the old ones freed and 466
+MB of rows sent up again, 7% of a 2048-token prompt after 6,144 positions), or for the host
+caches' eighth past 8,192 positions, more than was counted. Plans built for a split
+(`gpu::decode::hybrid_build`, `split_kv_least`) now make them at once for the 8,192 positions its
+room counted (a ring's rows at most, the host caches' limit at most) while the session is within
+them (`OXINFER_GPU_SPLIT_KV_FULL=0`: as before). Bits unchanged (the copies hold the same rows).
+The host layers' copies of a card plan's pass can also be counted in the room and made for 8,192
+positions (`OXINFER_GPU_CARD_KV=1`, `gpu::decode::set_card_count_kv`; off by default): the pass
+then never frees the device layers' copies for room, and keeps its own between prompts. The cost
+is layers on the host, which every decode step pays.
+
+Measured on the RTX 5080 (`OXINFER_BENCH_CARD_MB` as above, `parity_bench MODEL pp=512,2048
+pp_depth=2048,6144 reps=3`, then `pp=64 tg=64 reps=3`, the three alternated, three rounds, the
+median of the rounds' medians, tok/s):
+
+| | host layers | pp512 @ d2048 | pp2048 @ d2048 | pp512 @ d6144 | pp2048 @ d6144 | pp64 | tg64 |
+|---|---|---|---|---|---|---|---|
+| Gemma 3 4B, copies as the host caches grow | 21 | 3963 | 5727 | 6061 | 5426 | 1345 | 42.9 |
+| Gemma 3 4B, copies of 8,192 positions (default) | 21 | 4175 | 5831 | 6061 | 5253 | 1348 | 40.8 |
+| Gemma 3 4B, and the host layers' counted (`OXINFER_GPU_CARD_KV=1`) | 26 | 4155 | 5620 | **6547** | 5237 | 1132 | **33.4** |
+| Qwen3-8B, copies as the host caches grow | 14 | 3550 | 3869 | 2746 | 3017 | 934 | 32.1 |
+| Qwen3-8B, copies of 8,192 positions (default) | 14 | 3555 | 3822 | 2675 | 2995 | 918 | 31.7 |
+| Qwen3-8B, and the host layers' counted | 19 | 3390 | 3605 | **3705** | 3141 | 719 | **25.1** |
+
+(The rounds of each within 3-10% of each other, the tg64 ones 37.5-43.8 on Gemma 3 4B in every
+setting.) The copies of 8,192 positions: no change that shows on this card (within the rounds'
+spread); they matter where a growth finds no room beside the old copies (Qwen3-30B-A3B above). Counting the host layers' copies:
+prompts at depth up to 35% faster (Qwen3-8B `pp512 @ d6144`: its 14 host layers' copies, 543 MB,
+had freed the device layers' 704 MB at every pass, sent up again after it), decode steps 18-22%
+slower (five layers more on the host on these small models, whose keys and values are a large part
+of a layer). Gemma 4 31B would give 2-3 layers to the host (730 MB of copies at 8,192 positions)
+for the 3-12% of a long prompt's time above: left off by default.
+
+Checked: `hybrid_tests::the_room_probe_takes_the_last_layer_of_each_kind`,
+`a_splits_plans_make_their_copies_for_the_counted_positions`, `a_card_plan_counts_what_it_takes_past_the_arena_it_shares`
+(now with the host layers' copies counted) and
+`a_session_keeps_its_card_kv_copies_in_the_device_layers_room` (copies in a room of their own);
+`model::tests::a_large_cache_grows_with_its_rows` (f32, half and q8 caches past 8 MB);
+`tests/cuda_hybrid_card.rs` now also with the host layers' copies counted (the second prompts'
+bits as with the copies sent up); `cuda_hybrid`, `cuda_hybrid_boundary`, `cuda_hybrid_room`,
+`cuda_hybrid_release`, `cuda_hybrid_release_models`, `cuda_hybrid_two_models`, `cuda_kv_room`
+pass. The `ci` profile's build for every measurement here (release without LTO).
+
 ## KV rows down as the copies hold them (December 24)
 
 A CUDA decode step (one token, a verification's tokens), a greedy chain's pass and a batched
