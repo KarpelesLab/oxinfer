@@ -106,6 +106,25 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            // LTX_LORA_FLIP=1: one forward with the switched LoRA off first (as the dev
+            // pipeline's guided first stage runs), then the checked ones with it on.
+            let flip = std::env::var("LTX_LORA_FLIP").is_ok_and(|v| v == "1");
+            if let (true, Some(sw)) = (flip, dit.lora_switch.clone()) {
+                sw.store(false, std::sync::atomic::Ordering::Relaxed);
+                let si = |x, t, pos, ctx, k| ltx::dit::StreamIn {
+                    x,
+                    t,
+                    sigma,
+                    pos,
+                    ctx,
+                    keyframe_rows: k,
+                    slot_rows: 0..0,
+                    t64: None,
+                    sigma64: None,
+                };
+                let _ = dit.forward(&si(&vx, &vt, &pos, &vctx, lh * lw), &si(&ax, &at, &apos, &actx, 0));
+                sw.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let t0 = std::time::Instant::now();
             let (vo, ao) = dit.forward(
                 &ltx::dit::StreamIn {

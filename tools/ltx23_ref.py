@@ -45,6 +45,13 @@ torch.set_grad_enabled(False)
 torch.backends.mkldnn.enabled = os.environ.get("REF_MKLDNN") == "1"
 # REF_F64=1: every tensor in float64 (how far float32 rounding moves the reference itself).
 DT = torch.float64 if os.environ.get("REF_F64") == "1" else torch.float32
+try:
+    # On macOS ltx-core picks Apple's `mps-sdpa` attention (MPS only): torch's SDPA on the CPU.
+    import ltx_core.model.transformer.attention as _attention
+
+    _attention._mps_sdpa_opt = None
+except ImportError:
+    pass
 
 
 def save(out: Path, name: str, t: torch.Tensor) -> None:
@@ -119,7 +126,9 @@ def dit(ckpt: str, out: Path, nb: int) -> None:
     # use (exact), everything else float32.
     bf16w = os.environ.get("REF_BF16W") == "1"
     if os.environ.get("REF_STREAM") == "1":
-        model = stream_model(ckpt, md2)
+        # (REF_LORA=FILE[:S] fused per block as `pipe` does.)
+        lf, _, st = os.environ.get("REF_LORA", "").partition(":")
+        model = stream_model(ckpt, md2, [(lf, float(st or 1.0))] if lf else [])
         return dit_run(model, out, nb)
     if bf16w:
         torch.set_default_dtype(torch.bfloat16)
@@ -199,9 +208,11 @@ def stream_model(ckpt: str, md: dict, loras=()):
             with safe_open(lf, framework="pt") as g:
                 keys = set(g.keys())
                 for n, w in ws.items():
-                    if not n.endswith(".weight"):
+                    # (The full name: a direct Linear child's own parameter is just `weight`.)
+                    full = prefix + n
+                    if not full.endswith(".weight"):
                         continue
-                    a = f"diffusion_model.{prefix}{n[: -len('.weight')]}.lora_A.weight"
+                    a = f"diffusion_model.{full[: -len('.weight')]}.lora_A.weight"
                     if a in keys:
                         b = g.get_tensor(a.replace("lora_A", "lora_B")).to(DT)
                         ws[n] = w + st * (b @ g.get_tensor(a).to(DT))
@@ -537,6 +548,10 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
         b = self._transformer_builder
         loras = [(str(r.paths[0]), float(r.strength)) for r in b.loras if r.strength]
         print("transformer: LoRAs", loras, flush=True)
+        if loras:
+            with safe_open(loras[0][0], framework="pt") as g:
+                n = sum(1 for k in g.keys() if k.endswith(".lora_A.weight"))
+            print("transformer: LoRA pairs in the first file", n, flush=True)
         yield X0Model(stream_model(ckpt, md, loras)).eval()
 
     DiffusionStage._transformer_ctx = transformer_ctx
@@ -625,7 +640,9 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
         from ltx_pipelines.ti2vid_two_stages import TI2VidTwoStagesPipeline
         from ltx_pipelines.utils.constants import DEFAULT_NEGATIVE_PROMPT, LTX_2_3_PARAMS
 
-        lora = [LoraPathStrengthAndSDOps(extra, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)]
+        # REF_LORA_STRENGTH: the distilled LoRA's strength (default 1).
+        st = float(os.environ.get("REF_LORA_STRENGTH", "1"))
+        lora = [LoraPathStrengthAndSDOps(extra, st, LTXV_LORA_COMFY_RENAMING_MAP)]
         pl = TI2VidTwoStagesPipeline(paths, lora, upsampler, [], device=torch.device("cpu"))
         o = pl(prompt, DEFAULT_NEGATIVE_PROMPT, seed, h, w, 24.0, steps, LTX_2_3_PARAMS.video_guider_params,
                LTX_2_3_PARAMS.audio_guider_params, [], num_frames=frames, tiling_config=None)
