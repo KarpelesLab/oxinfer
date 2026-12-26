@@ -395,8 +395,13 @@ GPUs without matrix units (M1 to M4) run the same transformer and connector sess
 on their SIMD-group twins (the same kernels' names and rounding: half inputs, float32 sums), the
 128-wide heads' attention on the float32 `flash_attn128` (the rows are padded to 128, so its
 unchecked query loads stay inside the buffers). On an M3 Ultra a 384x256x25 forward of LTX-2.3
-takes 1.9 s there against 7.3 s on the CPU kernels; the VAE, vocoder, upsampler and DiffVAE
-sessions keep needing matrix units (their per-op paths run instead).
+takes 1.9 s there against 7.3 s on the CPU kernels. The VAE session (decoder, encoder, latent
+upsamplers) runs there too, its `un_gemm` replaced by `lv_gemm_sg` (the same shifted GEMMs on 8x8
+SIMD-group matrices: half weights and inputs, float32 sums; 128 x 64 tiles, the weights staged in
+threadgroup memory 32 inputs at a time): LTX-2.3's VAE decode of 768x512x121 in 5.8 s instead of
+23.9 s per op (2.7e-4 from the CPU path), the x2 upsampler on 16 x 8 x 12 latents in 0.31 s
+instead of 1.35 s (4.5e-4, the M5's 4.6e-4). The vocoder and DiffVAE sessions keep needing matrix
+units (their per-op paths run instead).
 
 The audio VAE decoder and encoder and the output heads stay on the CPU kernels with per-op GPU
 convolutions and matmuls. `OXINFER_LTX_GPU=0` keeps the transformer on the CPU; the
@@ -602,6 +607,7 @@ in `DIR/gemma-3-12b-it-qat-q4_0-unquantized`, else the download cache's, else fe
 
 | flag | LTX-2.3 |
 |---|---|
+| `--lora IC.safetensors --video-conditioning FILE[:S]` | IC-LoRA (below): a reference video (repeatable) for an in-context LoRA; `--stage-2-ic-lora` |
 | `--transformer distilled\|distilled-1.0\|fp8\|dev\|dev-fp8\|dev-nvfp4\|FILE` | the checkpoint (`distilled`, `bf16`, `distilled-1.1`: the default); `int8` and `nvfp4` (distilled) are LTX-2.5's |
 | `--upsampler x2\|x1.5\|FILE` | the two-stage pipelines' spatial upsampler (x1.5: the first stage at `2/3` of the size; `--size` in multiples of 96) |
 | `--distilled-lora`, `--distilled-lora-version 1.0\|1.1` | the distilled LoRA on the dev transformer (default 1.1, the one of distilled 1.1) |
@@ -642,9 +648,11 @@ From the files and the reference (`ltx-core`, `ltx-pipelines` at c3a7efb):
   takes another instruct model (a Gemma 4 one: the Gemma 4 settings).
 - **The x1.5 upsampler** (`rational_resampler: true`, `spatial_scale: 1.5`:
   `SpatialRationalResampler`): a 3x3 convolution to 9 times the channels, a 3x3 pixel shuffle,
-  the file's 5x5 binomial blur at stride 2 ([`upsample.rs`](../src/ltx/upsample.rs)); CPU
-  convolutions (no whole device pass). The reference's pipelines hard-code x2 (`stage_2 = 2 x
-  stage_1`); here the first stage runs at `den / num` of the size for either.
+  the file's 5x5 binomial blur at stride 2 ([`upsample.rs`](../src/ltx/upsample.rs)); on Metal a
+  whole pass in the VAE session as the x2 one (its 3x3 convolution to 9 times the channels, then
+  `lu_rational`: the pixel shuffle and the blur in one kernel). The reference's pipelines
+  hard-code x2 (`stage_2 = 2 x stage_1`); here the first stage runs at `den / num` of the size for
+  either.
 - The guidance parameters are LTX-2.5's (`LTX_2_3_PARAMS`: 30 steps, CFG 3 / 7, STG on block 28,
   rescale 0.7, modality 3); the HQ ones too.
 
@@ -654,6 +662,32 @@ reference's `fp8-cast` folds the same scale; its `fp8-scaled-mm` also rounds the
 by the calibrated `input_scale`, Hopper only, which is not done here). The NVFP4 file's layers
 have their entries in the header's `_quantization_metadata` (no `comfy_quant` tensors) and are
 read as LTX-2.5's.
+
+### IC-LoRA
+
+`Lightricks/LTX-2.3-22b-IC-LoRA-*` are in-context LoRAs (public): union control (depth, pose,
+edges), motion tracks, and others trained the same way. `--lora FILE --video-conditioning FILE[:S]`
+runs the reference's `ICLoraPipeline` ([`ic_lora.rs`](../src/ltx/ic_lora.rs)): the reference
+video's first frames (a video file or a folder of frames) resized and center-cropped to the first
+stage's size over the LoRA's `reference_downscale_factor` (its metadata: 2 for union control and
+motion tracks, so 192x128 references for a 384x256 first stage), every
+`reference_temporal_scale_factor`-th frame kept after the first, encoded by the video VAE and
+appended to the first stage's rows as clean latents (`VideoConditionByReferenceLatent`, strength
+`S`: their denoising mask `1 - S`), at the positions of their own latent grid with height and width
+times the factor (time at the reference's rate, moved back to end with the clip). The LoRA is on
+in that stage only: the second stage is the plain distilled one without the references (the
+reference's `DEFAULT_IC_LORA_STAGES`), unless `--stage-2-ic-lora`. The user LoRAs hang on a run-time
+switch for that, on the CPU and in the Metal session alike.
+
+```sh
+# a fox following a clip's edges (ffmpeg -vf edgedetect frames in edges/)
+./target/release/oxinfer --model Lightricks/LTX-2.3 --lora ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors \
+    --video-conditioning edges/ -p "A red fox running through a snowy forest" --size 768x512 --frames 49 -o fox.mp4
+```
+
+Not done: the attention masks (`--conditioning-attention-mask`, attention strengths below 1), the
+tiled stages (`--tile`), EXR / HDR references (`hdr_ic_lora`), the source audio of `--audio-path`,
+DubIt (`dubit`: lip-synced dubbing, its audio reference tokens).
 
 ### The default precision
 
@@ -682,6 +716,9 @@ LTX-2.3 weights (distilled 1.1 unless said), fixed random inputs
 | the guidance passes (STG: video self-attention skipped in block 1, audio in block 0; isolated: no AV cross-attention), CPU | 1.5e-6 / 9.3e-7, 1.3e-6 / 9.1e-7 | `LTXModel` with a `BatchedPerturbationConfig` |
 | the same three passes in the Metal session (M3 Ultra: SIMD-group GEMMs, f32 attention) | 1.3e-4 / 9.8e-5, 1.4e-4 / 1.1e-4, 1.3e-4 / 9.5e-5 | half GEMM inputs |
 | FP8 file, 6 blocks (blocks 4 and 5 in FP8), CPU / Metal | 1.4e-6 / 8.4e-7; 1.3e-4 / 9.7e-5 | the reference on the same E4M3 rows times `weight_scale` |
+| distilled 1.0 (`ltx-2.3-22b-distilled`, bf16), 2 blocks, CPU / Metal | 1.4e-6 / 8.2e-7; 1.4e-4 / 1.0e-4 | the guidance passes alike |
+| dev FP8 file (`ltx-2.3-22b-dev-fp8`), 6 blocks, CPU / Metal | 1.4e-6 / 8.7e-7; 1.3e-4 / 9.7e-5 | the guidance passes alike (1.5e-6 / 9.4e-7, 1.5e-6 / 8.7e-7 on the CPU) |
+| dev FP8 with the distilled LoRA 1.0 (`ltx-2.3-22b-distilled-lora-384`) at strength 1, switched, 6 blocks, CPU / Metal | 2.7e-6 / 1.9e-6; 1.3e-4 / 9.6e-5 | fused as `LoRAFuser` does (232 layers in those blocks) |
 | NVFP4 file (dev), 4 blocks (blocks 2 and 3 in NVFP4), CPU / Metal | 1.6e-6 / 8.6e-7; 1.3e-4 / 9.4e-5 | the reference on the rows decoded by an independent reading of the layout (`ltx23_ref.py`: E2M1 pairs high nibble first, E4M3 scales per 16 values in cuBLAS's tiled order, times `weight_scale_2`) |
 | dev transformer, 2 blocks, CPU / Metal | 1.3e-6 / 8.6e-7; 1.4e-4 / 9.5e-5 | the guidance passes alike (1.4e-6 to 1.0e-6 on the CPU) |
 | dev with the distilled LoRA 1.1 at strength 1 / 0.25 (switched, as the pipelines run it), 2 blocks, CPU / Metal | 2.8e-6 / 2.1e-6, 2.7e-6 / 1.9e-6; 1.3e-4 / 9.3e-5, 1.3e-4 / 9.5e-5 | the LoRA fused as `LoRAFuser` does (`W += strength B A`) |
@@ -695,6 +732,40 @@ LTX-2.3 weights (distilled 1.1 unless said), fixed random inputs
 | video VAE decoder (3 x 4 x 6 latents) / encoder (an image) | 3.1e-6 / 5.1e-6 | `vae.*` of the checkpoint |
 | audio decoder (20 latents) / vocoder with BWE | 5.4e-7 / 1.1e-5 | `audio_vae.*`, `vocoder.*` |
 | spatial x2 / x1.5 (the rational resampler) / temporal x2 upsampler (3 x 4 x 6 latents) | 9.7e-6 / 1.6e-5 / 1.6e-5 | `upsample_video` with the checkpoint's statistics |
+| the same, whole Metal passes (M3 Ultra: `lv_gemm_sg`): x2 on 16 x 8 x 12 latents / x1.5 on 13 x 12 x 16 (768x576x97's first stage) and 3 x 4 x 6 | 4.5e-4 / 8.7e-4, 7.9e-4 | half GEMM inputs (CPU path 1.3e-5 / 1.4e-5); 0.31 / 0.35 s against 1.35 / 1.30 s per op (`ltx_check upsample`) |
+| video VAE decoder (3 x 4 x 6 latents) / encoder (an image), whole Metal passes on the M3 Ultra | 2.5e-4 / 7.0e-4 | 768x512x121: 5.8 s against 23.9 s per op, 2.7e-4 from the CPU path (`ltx_check vaebench`) |
+
+The whole pipeline against the reference's own pipeline classes (`ltx23_ref.py pipe`:
+`DistilledPipeline`, `ICLoraPipeline`, `TI2VidTwoStagesPipeline` at c3a7efb on the CPU in float32,
+their bfloat16 replaced by float32, the transformer streamed block by block in float32, Gemma 3 on
+its bf16 weights upcast at use; `ltx23_ref.py cmp` against oxinfer's `OXINFER_LTX_DUMP`), the
+noise read from the same file in both programs (`--noise files:DIR`), M3 Ultra, distilled 1.1
+unless said; a golden retriever in a meadow, 384x256, 25 frames, two stages (8 + 3 Euler steps):
+
+| run | text context (video / audio) | stage 1 video / audio | upsampled | stage 2 video / audio | frames | soundtrack |
+|---|---|---|---|---|---|---|
+| t2v (`DistilledPipeline`), CPU | 2.2e-6 / 1.1e-6 | 8.0e-4 / 4.0e-5 | 1.1e-3 | 5.5e-3 / 3.6e-4 | PSNR 56.2 dB | SNR 55.0 dB |
+| the same on Metal | 4.1e-5 / 1.2e-4 | 7.7e-3 / 1.1e-3 | 1.0e-2 | 3.6e-2 / 2.5e-3 | 39.9 dB | 34.4 dB |
+| i2v (a frame of the CPU clip at frame 0, `--image-crf 0`), CPU | 2.2e-6 / 1.1e-6 | 4.5e-5 / 1.4e-5 | 5.7e-5 | 2.2e-4 / 9.3e-5 | 71.9 dB | 61.1 dB |
+| the same on Metal | 4.1e-5 / 1.2e-4 | 3.9e-2 / 1.6e-2 | 5.1e-2 | 7.1e-2 / 1.4e-2 | 34.7 dB | 22.7 dB |
+| IC-LoRA (`ICLoraPipeline`, union control: the CPU clip's edges as 25 PNG frames, a red fox in a snowy forest), CPU | 1.2e-6 / 9.6e-7 | 5.4e-5 / 1.3e-5 | 6.7e-5 | 2.1e-4 / 9.6e-6 | 70.8 dB | 75.3 dB |
+| the same on Metal | 2.6e-5 / 9.6e-5 | 3.0e-3 / 5.2e-4 | 3.7e-3 | 3.4e-2 / 8.8e-4 | 37.7 dB | 35.1 dB |
+| dev FP8 + the distilled LoRA 1.0 (`TI2VidTwoStagesPipeline`: 4 guided steps of 4 passes, then the LoRA's 3 steps; the soundtrack kept from stage 1), CPU | 2.2e-6 / 1.1e-6 | 2.2e-3 / 1.5e-4 | 3.2e-3 | 0.14 / (stage 1's) | 31.5 dB | 55.0 dB |
+| the same, stage 2 from the reference's upsampled latents (`OXINFER_LTX_LOAD`) | | | | 2.3e-2 / | 46.5 dB | |
+| the same without the LoRA (`--distilled-lora-strengths 0,0`, `REF_LORA_STRENGTH=0`) | | | | 1.2e-5 / | 78.3 dB | |
+| the dev pipeline on Metal | 4.1e-5 / 1.2e-4 | 4.0e-2 / 2.9e-3 | 5.7e-2 | 0.50 / | 20.3 dB | 33.5 dB |
+
+(rel L2 of the latents; PSNR of the 8-bit frames as written, SNR of the decoded waveform.) With
+plain Euler steps LTX-2.3's distilled pipelines stay closer to the reference than LTX-2.5's
+ancestral ones above; on Metal the half-precision GEMM inputs give the same clip with small
+differences (the frames at 35 to 40 dB). The dev pipeline's second stage (the distilled LoRA's
+three steps from four guided ones' rough latents) amplifies float rounding far more: in oxinfer
+itself a 1e-6 relative change of the upsampled latents moves it by 2.0e-3, so its 2.3e-2 from the
+reference's own upsampled latents is that rounding (one forward of all 48 blocks of dev FP8 with
+the LoRA: 1.6e-4 / 7.3e-6 from the reference streamed in float32, against 6.0e-5 / 4.2e-6 for
+oxinfer moved by a 1e-6 input change), and the same stage without the LoRA stays at 1.2e-5. On
+Metal the dev pipeline gives another sample of the same clip (a man by a flag in a meadow under a
+mountain, the dog running at the camera; his shirt and pose differ).
 
 Whole runs (Mac Studio M3 Ultra, 96 GB, Metal: the whole-pass transformer session, which GPUs
 without matrix units now run, [above](#on-the-gpu); `--profile ci` build, the machine shared with
@@ -716,6 +787,11 @@ a cluster server), frames looked at:
 | HQ: dev + `--distilled-lora --hq` (res2s, 15 steps x 3 passes, the LoRA at 0.25 then 0.5), 384x256 | 25 | 281.8 s | stages 221.9 + 20.9 s; a fox in the snow (drawn, cartoon-like at this size) |
 | text to audio, dev, 30 guided steps (`--audio-only`, rain on a tin roof, distant thunder) | 5 s | 43.0 s | the audio stream alone in the session; broadband noise heaviest in the low frequencies |
 | dev NVFP4 file, guided one stage, 384x256 | 25 | 167.0 s | 4.9 s a step (the bf16 dev file 7.2 s); the fox in the snow; 26.6 GB peak resident (the repacked blocks) |
+| t2v 768x512 with the VAE's and upsampler's whole Metal passes (`lv_gemm_sg`), the first run's prompt and seed | 121 | 85.5 s | text 0.9 s (warm), stage 1 26.5 s, stage 2 34.8 s, VAE 6.0 s (24.9 s per op above), audio 2.4 s; the golden retriever running through a meadow along a fence |
+| `--upsampler x1.5`, 768x576, the same | 97 | 95.2 s | stages 38.2 + 33.2 s, VAE 5.4 s; the fox crossing the snowy clearing; with the per-op upsampler and VAE (`OXINFER_LTX_UP_GPU=0 OXINFER_LTX_VAE_GPU=0`) 110.7 s: VAE 20.8 s, stage 2 33.0 s (the upsampler's 0.35 against 1.3 s is within the stage's spread) |
+| IC-LoRA, union control: the t2v clip's edges (`ffmpeg -vf edgedetect`, 49 frames) for "a red fox running through a snowy forest", 768x512 | 49 | 59.5 s | stages 22.5 + 17.0 s; the fox runs the dog's path toward the camera, tree trunks where the fence posts were |
+| dev FP8 file (`--transformer dev-fp8`), guided one stage (30 steps x 4 passes), 384x256 | 25 | 159.9 s | stage 153.7 s (5.1 s a step); a red fox trotting through snow between trees (drawn, cartoon-like at this size) |
+| dev FP8 + `--distilled-lora --distilled-lora-version 1.0`, 768x512, two stages | 49 | 268.1 s | stages 210.6 + 19.5 s; a golden retriever trotting through a meadow behind branches |
 
 The repository ids resolve through the download cache as a fetch does (`--download-only` on a
 cache holding the files: `Lightricks/LTX-2.3` takes distilled 1.1 and Gemma 3,
@@ -739,8 +815,9 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   has constant QP only: the frame QP x264 picks is used).
 - The guided pipelines' `skip_step` with only one stream skipping a step runs both streams (the
   reference leaves the skipped stream out of that pass); off by default.
-- The IC-LoRA pipelines (`ic_lora`, `hdr_ic_lora`, `dubit`: their LoRAs are not among the
-  release's files) and the guidance factories by sigma.
+- The IC-LoRA pipelines `hdr_ic_lora` and `dubit`, and `ic_lora`'s attention masks, tiled stages
+  and source audio (its plain form runs with LTX-2.3's IC-LoRAs: [IC-LoRA](#ic-lora)), and the
+  guidance factories by sigma.
 - The chunked long-clip forms of audio to video (`ChunkConfig`: one chunk here) and the release's
   EXR / HDR inputs of retakes.
 - oxideav's YUV to RGB conversion rounds where swscale (the reference's PyAV) truncates, which
@@ -749,14 +826,10 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   LoRA is not part of the release's files.
 - The DiffVAE's tiled decode (the reference's memory-driven tiles and its keyframe-anchored
   decode).
-- LTX-2.3: the reference's IC-LoRA pipelines and their LoRAs (`LTX-2.3-22b-IC-LoRA-*`, public),
-  for both releases not done (above); the DFR rounds (the reference refuses them without the
-  keyframe embedding); `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale`
-  (Hopper-only in the reference: the FP8 files' products run on the decoded weights here); the
-  x1.5 upsampler has no whole device pass (its convolutions run per op); a whole-pipeline
-  comparison against the reference's own pipeline classes as LTX-2.5's table above (its parts are
-  compared one by one, all 48 transformer blocks at once, and the CPU and Metal runs against each
-  other).
+- LTX-2.3: the DFR rounds (the reference refuses them without the keyframe embedding);
+  `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale` (Hopper-only in the reference:
+  the FP8 files' products run on the decoded weights here); the IC-LoRA pipelines above; the
+  vocoder's whole Metal pass on GPUs without matrix units (its per-op path runs there).
 - The NVFP4 file is repacked into ggml's blocks at load (3 s, 18.7 GB of anonymous memory beside
   the mapped file: 34 GB resident at 384x256): the kernels do not read ComfyUI's packing (high
   nibble first, scales in cuBLAS's tiled order) in place.
