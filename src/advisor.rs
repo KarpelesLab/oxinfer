@@ -642,6 +642,23 @@ pub const CATALOG: &[Model] = &[
     Model::new("meta-models/Muse-Glimmer-1.5-30B", Kind::Chat, 30.0, 59.6, GEMMA_L)
         .speed(53.1, 52)
         .note("tested on a DGX Spark: 4-6 tok/s with CUDA (14-15 with draft=auto, 14 with --quant q4), 2.5 on the CPU; on an M3 Ultra 14-18 tok/s with Metal (30-38 with draft=auto, 65 GB resident then), 4-6 on its CPU"),
+    // AtomicChat's Uncensored GGUFs of the bf16 release (llama.cpp's conversion, a rank-1
+    // refusal-direction edit merged at strength 1.1 into the 105 writers of the residual stream):
+    // 20 quants from 7.2 to 29.6 GB, ggml-org's DFlash-2 drafters, a BF16 / F16 projector.
+    // Bytes per token: the headers' tensors but the embedding table. Run on shiro (RTX PRO 6000,
+    // CUDA and CPU); docs/muse-glimmer.md.
+    Model::new("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M", Kind::Chat, 30.0, 16.9, GEMMA_L)
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(16.17, 52)
+        .note("uncensored (a rank-1 refusal-direction edit baked in); images with the BF16 projector beside it, draft=auto takes the Q8_0 DFlash-2 drafter; tested: perplexity 7.942 (llama.cpp 7.942), 80 tok/s decode on an RTX PRO 6000; also 19 other quants, :Q8_0 (29.6 GB) to :AD-IQ2_V2 (7.2 GB); the edit alone: --lora AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf:1.1 on an unedited file"),
+    Model::new("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:GSQ-RCO-7950M-IQ2_XXS_S", Kind::Chat, 30.0, 7.95, GEMMA_L)
+        .fixed(Format::GgufLow, "GGUF GSQ-RCO IQ2_XXS_S")
+        .speed(7.50, 52)
+        .note("uncensored; a ggml type per tensor (RCO), GSQ rounding; tested: coherent chat, perplexity 10.45 (Q4_K_M 7.94; llama.cpp 10.45), 85 tok/s on an RTX PRO 6000; also the RCO builds :RCO-7460M-IQ2_XXS_RXS (7.5 GB) to :RCO-10650M-IQ3_S_RCO (10.6 GB)"),
+    Model::new("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:AD-IQ2_V2", Kind::Chat, 30.0, 7.21, GEMMA_L)
+        .fixed(Format::GgufLow, "GGUF AD-IQ2_V2")
+        .speed(6.85, 52)
+        .note("uncensored; the smallest file, IQ2_XXS and IQ2_S only; tested: coherent chat, perplexity 12.72 (Q4_K_M 7.94; llama.cpp 12.74), 100 tok/s on an RTX PRO 6000; also :AD-IQ2_XXXXS (7.3 GB)"),
     Model::new("unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL", Kind::Chat, 125.0, 111.0, AGENT)
         .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_XL")
         .speed(3.8, 48)

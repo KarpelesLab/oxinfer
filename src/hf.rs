@@ -2867,7 +2867,7 @@ mod tests {
         assert_eq!(gguf_draft("r/x", &list, &dir, names[1], crate::dspark::Fetch::None), None);
     }
 
-    /// AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF: 21 models at the top level (llama.cpp's
+    /// AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF: 20 models at the top level (llama.cpp's
     /// quants, AtomicChat's AD and (GSQ-)RCO builds), the rank-1 LoRA, two projectors and
     /// ggml-org's two DFlash-2 drafters, whose names carry no model's quant. Every quant names one
     /// model (`:IQ2_XXS` is not the RCO builds `-IQ2_XXS_S` / `_RXS`, nor `:IQ3_S` `-IQ3_S_RCO`);
