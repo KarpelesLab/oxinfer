@@ -116,6 +116,7 @@ struct LtGain {
 
 struct Funcs {
     rms: F,
+    rms_half: F,
     prep: F,
     heads: F,
     rows: F,
@@ -153,10 +154,16 @@ enum B {
     KpL,
     VpL,
     Vs,
-    AvQv,
-    AvKa,
-    AvQa,
-    AvKv,
+    /// The audio-video cross-attention's inputs: (half rows, row scales) of the video queries,
+    /// audio keys, audio queries, video keys.
+    XQv,
+    RQv,
+    XKa,
+    RKa,
+    XQa,
+    RQa,
+    XKv,
+    RKv,
     CtxV,
     CtxA,
     CtxM,
@@ -339,6 +346,7 @@ impl CudaLtx {
         };
         let f = Funcs {
             rms: get("lt_rms_mod")?,
+            rms_half: get("lt_rms_half")?,
             prep: get("lt_prep")?,
             heads: get("lt_heads")?,
             rows: get("lt_rows")?,
@@ -613,6 +621,48 @@ impl Run<'_> {
         )
     }
 
+    /// [`Self::rms`] straight into a GEMM's input rows `out` (rotated with `rot`).
+    #[allow(clippy::too_many_arguments)]
+    fn rmsh(
+        &mut self,
+        src: u64,
+        n: usize,
+        rows: usize,
+        tab: u64,
+        ld_tab: usize,
+        sc: usize,
+        sh: usize,
+        cls: u64,
+        norm: bool,
+        rot: bool,
+        out: (B, B),
+    ) -> bool {
+        let ok = if n <= 4096 && n.is_multiple_of(if rot { 256 } else { 2 }) {
+            let (ldx, nn, normu, eps, ld, scu, shu, rotu) = (
+                n as u32,
+                n as u32,
+                norm as u32,
+                self.eps,
+                ld_tab as u32,
+                sc as u32,
+                sh as u32,
+                rot as u32,
+            );
+            let (xh, rs, flag) = (self.at(out.0), self.at(out.1), self.at(B::Flag));
+            self.launch(
+                self.s.f.rms_half,
+                (rows as u32, 1),
+                256,
+                &mut args![src, ldx, nn, normu, eps, tab, ld, scu, shu, cls, rotu, xh, rs, flag],
+            )
+        } else {
+            self.rms(src, self.at(B::Xf), n, rows, tab, ld_tab, sc, sh, cls, norm)
+                && self.prep(self.at(B::Xf), n, rows, 0, 0, false, None, LtGain::default(), rot, out.0, out.1)
+        };
+        self.mark(3);
+        ok
+    }
+
     /// `h[0..rows] += (Tmp rs + bias) gate`, gate `tab[cls][off..]` (tab 0: one).
     #[allow(clippy::too_many_arguments)]
     fn gated(&self, h: u64, n: usize, rows: usize, rs: B, bias: Option<usize>, tab: u64, ld_tab: usize, off: usize, cls: u64) -> bool {
@@ -676,19 +726,17 @@ impl Run<'_> {
         &mut self,
         a: &AL,
         c: &AttnC,
-        qsrc: B,
+        (qx, qr): (B, B),
         nq: usize,
-        kv: Option<(B, usize)>,
+        kv: Option<(B, B, usize)>,
         qrope: Option<(B, B)>,
         krope: Option<(B, B)>,
     ) -> bool {
         let inner = a.heads * a.hd;
         let q_dim = a.q.n_in as usize;
         let (gb, heads) = (self.cf(c.gb), a.heads as u32);
-        let (qs, nqu) = (self.at(qsrc), nq as u32);
-        self.mark(3);
-        let mut ok = self.prep(qs, q_dim, nq, 0, 0, false, None, LtGain::default(), a.q.rot, B::Xh, B::Rs);
-        self.mark(4);
+        let nqu = nq as u32;
+        let mut ok = true;
         // The gate: its f16 rows' product with the queries' input rows.
         let gk = self.s.gate_k;
         let gw = Wg {
@@ -700,9 +748,9 @@ impl Run<'_> {
             ncb: 1,
             ..Wg::default()
         };
-        let (gl, rs, gout, ld) = (self.at(B::Gl), self.at(B::Rs), self.at(B::G), 64u32);
+        let (gl, rs, gout, ld) = (self.at(B::Gl), self.at(qr), self.at(B::G), 64u32);
         ok = ok
-            && self.gemm_w(&gk, gw, 64, q_dim as u32, self.at(B::Xh), q_dim, nq, gl, 64)
+            && self.gemm_w(&gk, gw, 64, q_dim as u32, self.at(qx), q_dim, nq, gl, 64)
             && self.launch(
                 self.s.f.glog,
                 (nq.div_ceil(4) as u32, 1),
@@ -710,31 +758,15 @@ impl Run<'_> {
                 &mut args![gl, ld, rs, gb, heads, nqu, gout],
             );
         self.mark(6);
-        ok = ok && self.gemm(&a.q, B::Xh, nq, self.at(B::Q));
+        ok = ok && self.gemm(&a.q, qx, nq, self.at(B::Q));
         let (nk, krs) = match kv {
             None => {
-                ok = ok && self.gemm(&a.k, B::Xh, nq, self.at(B::K)) && self.gemm(&a.v, B::Xh, nq, self.at(B::V));
-                (nq, B::Rs)
+                ok = ok && self.gemm(&a.k, qx, nq, self.at(B::K)) && self.gemm(&a.v, qx, nq, self.at(B::V));
+                (nq, qr)
             }
-            Some((src, nk)) => {
-                self.mark(1);
-                ok = ok
-                    && self.prep(
-                        self.at(src),
-                        a.k.n_in as usize,
-                        nk,
-                        0,
-                        0,
-                        false,
-                        None,
-                        LtGain::default(),
-                        a.k.rot,
-                        B::Xh2,
-                        B::Rs2,
-                    );
-                self.mark(4);
-                ok = ok && self.gemm(&a.k, B::Xh2, nk, self.at(B::K)) && self.gemm(&a.v, B::Xh2, nk, self.at(B::V));
-                (nk, B::Rs2)
+            Some((kx, kr, nk)) => {
+                ok = ok && self.gemm(&a.k, kx, nk, self.at(B::K)) && self.gemm(&a.v, kx, nk, self.at(B::V));
+                (nk, kr)
             }
         };
         self.mark(1);
@@ -746,7 +778,7 @@ impl Run<'_> {
             (None, None, None)
         };
         ok = ok
-            && self.heads(B::Q, B::Rs, inner, a.hd, c.bq, c.qn, qrope, nq, np, B::Qp, lq)
+            && self.heads(B::Q, qr, inner, a.hd, c.bq, c.qn, qrope, nq, np, B::Qp, lq)
             && self.heads(B::K, krs, inner, a.hd, c.bk, c.kn, krope, nk, np, B::Kp, lk)
             && self.rows_of(B::V, krs, c.bv, inner, nk, B::Att, Some(a.hd));
         self.mark(3);
@@ -824,23 +856,10 @@ impl Run<'_> {
         ok
     }
 
-    /// A skipped self-attention (STG): `o(v(x) + bias)` into Tmp, no gate.
-    fn passthrough(&mut self, a: &AL, c: &AttnC, src: B, n: usize) -> bool {
+    /// A skipped self-attention (STG): `o(v(x) + bias)` into Tmp, no gate (`x`: the input rows).
+    fn passthrough(&mut self, a: &AL, c: &AttnC, (xh, xr): (B, B), n: usize) -> bool {
         let inner = a.heads * a.hd;
-        let mut ok = self.prep(
-            self.at(src),
-            a.v.n_in as usize,
-            n,
-            0,
-            0,
-            false,
-            None,
-            LtGain::default(),
-            a.v.rot,
-            B::Xh,
-            B::Rs,
-        ) && self.gemm(&a.v, B::Xh, n, self.at(B::V))
-            && self.rows_of(B::V, B::Rs, c.bv, inner, n, B::Att, None);
+        let mut ok = self.gemm(&a.v, xh, n, self.at(B::V)) && self.rows_of(B::V, xr, c.bv, inner, n, B::Att, None);
         ok =
             ok && self.prep(
                 self.at(B::Att),
@@ -859,12 +878,10 @@ impl Run<'_> {
         ok
     }
 
-    /// The feed-forward of `rows` rows of Xf (`d` wide) into Tmp (row scale in Rs).
-    fn ff(&mut self, up: &L, down: &L, up_b: Option<usize>, d: usize, rows: usize) -> bool {
+    /// The feed-forward of `rows` input rows (Xh, Rs) into Tmp (row scale in Rs).
+    fn ff(&mut self, up: &L, down: &L, up_b: Option<usize>, rows: usize) -> bool {
         let f = up.n_out as usize;
-        let mut ok = self.prep(self.at(B::Xf), d, rows, 0, 0, false, None, LtGain::default(), up.rot, B::Xh, B::Rs);
-        self.mark(4);
-        ok = ok && self.gemm(up, B::Xh, rows, self.at(B::Up));
+        let mut ok = self.gemm(up, B::Xh, rows, self.at(B::Up));
         self.mark(1);
         let (b, rs) = (up_b.map_or(0, |o| self.cf(o)), self.at(B::Rs));
         ok = ok
@@ -995,10 +1012,14 @@ impl CudaLtx {
             (B::KpL, plane),
             (B::VpL, vplane),
             (B::Vs, 64 * 4),
-            (B::AvQv, rv * dv * 4),
-            (B::AvKa, ra * da * 4),
-            (B::AvQa, ra * da * 4),
-            (B::AvKv, rv * dv * 4),
+            (B::XQv, rv * dv * 2),
+            (B::RQv, rv * 4),
+            (B::XKa, ra * da * 2),
+            (B::RKa, ra * 4),
+            (B::XQa, ra * da * 2),
+            (B::RQa, ra * 4),
+            (B::XKv, rv * dv * 2),
+            (B::RKv, rv * 4),
             (B::CtxM, rc * dmax * 4),
             (B::U, rmax * rank * 4),
             (B::Uh, rmax * rank * 2),
@@ -1101,25 +1122,25 @@ impl CudaLtx {
                 let ld = 9 * d;
                 let tab = r.at(if vid { B::ModV } else { B::ModA }) + (i * sin.classes * ld * 4) as u64;
                 let rope = if vid { (B::Vcos, B::Vsin) } else { (B::Acos, B::Asin) };
-                let (hp, xf) = (r.at(h), r.at(B::Xf));
+                let hp = r.at(h);
                 // Self-attention.
-                ok = ok && r.rms(hp, xf, d, n, tab, ld, d, 0, cls, true);
-                r.mark(3);
+                let x = (B::Xh, B::Rs);
+                ok = ok && r.rmsh(hp, d, n, tab, ld, d, 0, cls, true, s.attn1.q.rot, x);
                 ok = ok
                     && if skip_self(vid, i) {
-                        r.passthrough(&s.attn1, &sc.attn1, B::Xf, n)
+                        r.passthrough(&s.attn1, &sc.attn1, x, n)
                     } else {
-                        r.attention(&s.attn1, &sc.attn1, B::Xf, n, None, Some(rope), Some(rope))
+                        r.attention(&s.attn1, &sc.attn1, x, n, None, Some(rope), Some(rope))
                     };
                 ok = ok && r.gated(hp, d, n, B::Rs, sc.attn1.bo, tab, ld, 2 * d, cls);
                 // Text cross-attention: the context's own shift and scale.
                 let (ctx, prompt) = if vid { (B::CtxV, B::PromptV) } else { (B::CtxA, B::PromptA) };
                 let ptab = r.at(prompt) + (i * 2 * d * 4) as u64;
+                let kv = (B::Xh2, B::Rs2);
                 ok = ok
-                    && r.rms(hp, xf, d, n, tab, ld, 7 * d, 6 * d, cls, true)
-                    && r.rms(r.at(ctx), r.at(B::CtxM), d, sin.n_ctx, ptab, 2 * d, d, 0, 0, false);
-                r.mark(3);
-                ok = ok && sin.n_ctx > 0 && r.attention(&s.attn2, &sc.attn2, B::Xf, n, Some((B::CtxM, sin.n_ctx)), None, None);
+                    && r.rmsh(hp, d, n, tab, ld, 7 * d, 6 * d, cls, true, s.attn2.q.rot, x)
+                    && r.rmsh(r.at(ctx), d, sin.n_ctx, ptab, 2 * d, d, 0, 0, false, s.attn2.k.rot, kv);
+                ok = ok && sin.n_ctx > 0 && r.attention(&s.attn2, &sc.attn2, x, n, Some((kv.0, kv.1, sin.n_ctx)), None, None);
                 ok = ok && r.gated(hp, d, n, B::Rs, sc.attn2.bo, tab, ld, 8 * d, cls);
                 r.mark(5);
             }
@@ -1129,27 +1150,26 @@ impl CudaLtx {
                 let ta = r.at(B::AvA) + (i * a.classes * 4 * da * 4) as u64;
                 let (cv, ca) = (r.at(B::ClsV), r.at(B::ClsA));
                 let (hv, ha) = (r.at(B::Hv), r.at(B::Ha));
-                ok = r.rms(hv, r.at(B::AvQv), dv, v.rows, tv, 4 * dv, 0, dv, cv, true)
-                    && r.rms(ha, r.at(B::AvKa), da, a.rows, ta, 4 * da, 0, da, ca, true)
-                    && r.rms(ha, r.at(B::AvQa), da, a.rows, ta, 4 * da, 2 * da, 3 * da, ca, true)
-                    && r.rms(hv, r.at(B::AvKv), dv, v.rows, tv, 4 * dv, 2 * dv, 3 * dv, cv, true);
-                r.mark(3);
+                ok = r.rmsh(hv, dv, v.rows, tv, 4 * dv, 0, dv, cv, true, b.a2v.q.rot, (B::XQv, B::RQv))
+                    && r.rmsh(ha, da, a.rows, ta, 4 * da, 0, da, ca, true, b.a2v.k.rot, (B::XKa, B::RKa))
+                    && r.rmsh(ha, da, a.rows, ta, 4 * da, 2 * da, 3 * da, ca, true, b.v2a.q.rot, (B::XQa, B::RQa))
+                    && r.rmsh(hv, dv, v.rows, tv, 4 * dv, 2 * dv, 3 * dv, cv, true, b.v2a.k.rot, (B::XKv, B::RKv));
                 ok =
                     ok && r.attention(
                         &b.a2v,
                         &bc.a2v,
-                        B::AvQv,
+                        (B::XQv, B::RQv),
                         v.rows,
-                        Some((B::AvKa, a.rows)),
+                        Some((B::XKa, B::RKa, a.rows)),
                         Some((B::VCcos, B::VCsin)),
                         Some((B::ACcos, B::ACsin)),
                     ) && r.gated(hv, dv, v.rows, B::Rs, bc.a2v.bo, r.at(B::GateV) + (i * dv * 4) as u64, dv, 0, 0)
                         && r.attention(
                             &b.v2a,
                             &bc.v2a,
-                            B::AvQa,
+                            (B::XQa, B::RQa),
                             a.rows,
-                            Some((B::AvKv, v.rows)),
+                            Some((B::XKv, B::RKv, v.rows)),
                             Some((B::ACcos, B::ACsin)),
                             Some((B::VCcos, B::VCsin)),
                         )
@@ -1166,9 +1186,8 @@ impl CudaLtx {
                 let ld = 9 * d;
                 let tab = r.at(if vid { B::ModV } else { B::ModA }) + (i * sin.classes * ld * 4) as u64;
                 let hp = r.at(h);
-                ok = r.rms(hp, r.at(B::Xf), d, n, tab, ld, 4 * d, 3 * d, cls, true);
-                r.mark(3);
-                ok = ok && r.ff(&s.up, &s.down, sc.up_b, d, n) && r.gated(hp, d, n, B::Rs, sc.down_b, tab, ld, 5 * d, cls);
+                ok = r.rmsh(hp, d, n, tab, ld, 4 * d, 3 * d, cls, true, s.up.rot, (B::Xh, B::Rs));
+                ok = ok && r.ff(&s.up, &s.down, sc.up_b, n) && r.gated(hp, d, n, B::Rs, sc.down_b, tab, ld, 5 * d, cls);
                 r.mark(5);
             }
         }
@@ -1310,14 +1329,14 @@ impl CudaLtx {
             tl: Instant::now(),
         };
         let mut ok = true;
-        let (hv, xf) = (run.at(B::Hv), run.at(B::Xf));
+        let hv = run.at(B::Hv);
         for ((a, up, down), (ac, ub, db)) in bl.iter().zip(&offs) {
             ok = ok
-                && run.rms(hv, xf, d, r, 0, 0, 0, 0, 0, true)
-                && run.attention(a, ac, B::Xf, r, None, Some((B::Vcos, B::Vsin)), Some((B::Vcos, B::Vsin)))
+                && run.rmsh(hv, d, r, 0, 0, 0, 0, 0, true, a.q.rot, (B::Xh, B::Rs))
+                && run.attention(a, ac, (B::Xh, B::Rs), r, None, Some((B::Vcos, B::Vsin)), Some((B::Vcos, B::Vsin)))
                 && run.gated(hv, d, r, B::Rs, ac.bo, 0, 0, 0, 0)
-                && run.rms(hv, xf, d, r, 0, 0, 0, 0, 0, true)
-                && run.ff(up, down, *ub, d, r)
+                && run.rmsh(hv, d, r, 0, 0, 0, 0, 0, true, up.rot, (B::Xh, B::Rs))
+                && run.ff(up, down, *ub, r)
                 && run.gated(hv, d, r, B::Rs, *db, 0, 0, 0, 0);
         }
         self.cstat.as_mut().unwrap().1 = offs;

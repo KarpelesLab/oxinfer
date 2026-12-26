@@ -141,6 +141,74 @@ extern "C" __global__ void __launch_bounds__(256) lt_prep(float* x, u32 n, const
     if (tid == 0) rs[r] = inv;
 }
 
+// ---- `lt_rms_mod` then `lt_prep` of its rows in one pass, for rows of at most 4096 values
+// (the row in shared memory; with `rot` n a multiple of 256): the modulated row, rotated with
+// `rot`, as f16 rows xh after the power of two of the row (rs[r] = 1 / f). One 256-thread block
+// per row.
+extern "C" __global__ void __launch_bounds__(256) lt_rms_half(const float* x, u32 ld_x, u32 n, u32 norm, float eps, const float* tab, u32 ld_tab, u32 sc, u32 sh,
+                                                              const u32* cls, u32 rot, u16* xh, float* rs, u32* flag) {
+    __shared__ float red[256];
+    __shared__ __align__(16) float buf[4096];
+    u32 r = blockIdx.x, tid = threadIdx.x;
+    const float* row = x + (u64)r * ld_x;
+    float inv = 1.f;
+    if (norm) {
+        float s = 0.f;
+        for (u32 i = tid; i < n; i += 256) s += row[i] * row[i];
+        inv = 1.f / sqrtf(block_sum256(s, red) / (float)n + eps);
+    }
+    const float* t = tab ? tab + (u64)(cls ? cls[r] : 0u) * ld_tab : nullptr;
+    float m = 0.f;
+    for (u32 i = tid; i < n; i += 256) {
+        float v = row[i] * inv;
+        if (t) v = v * (1.f + t[sc + i]) + t[sh + i];
+        buf[i] = v;
+        m = fmaxf(m, fabsf(v));
+    }
+    __syncthreads();
+    if (rot) {
+        m = 0.f;
+        u32 warp = tid >> 5, lane = tid & 31;
+        for (u32 g0 = warp * 256; g0 < n; g0 += 8 * 256) {
+            float* gp = buf + g0 + lane * 8;
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) v[j] = gp[j];
+#pragma unroll
+            for (int q = 0; q < 8; q += 4) {
+                float tt = v[q] + v[q + 1] + v[q + 2] + v[q + 3];
+                float a = v[q], b = v[q + 1], c = v[q + 2], d = v[q + 3];
+                v[q] = tt - 2.f * d, v[q + 1] = tt - 2.f * c, v[q + 2] = tt - 2.f * b, v[q + 3] = tt - 2.f * a;
+            }
+            float u[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float tt = v[j] + v[j ^ 4];
+                tt += __shfl_xor_sync(0xffffffffu, tt, 1u);
+                u[j] = tt - 2.f * __shfl_xor_sync(0xffffffffu, v[j ^ 4], 1u);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float y = lt_h4_lanes(u[j], 1);
+                y = lt_h4_lanes(y, 3) * 0.0625f;
+                gp[j] = y;
+                m = fmaxf(m, fabsf(y));
+            }
+        }
+        __syncthreads();
+    }
+    m = block_max256(m, red);
+    if (!(m <= 3.0e38f)) {
+        if (tid == 0) *flag = 1u;
+        return;
+    }
+    float f, finv;
+    pow2_for(m, f, finv);
+    u32* o = (u32*)(xh + (u64)r * n);
+    for (u32 i = tid; 2 * i < n; i += 256) o[i] = pack_h2(buf[2 * i] * f, buf[2 * i + 1] * f);
+    if (tid == 0) rs[r] = finv;
+}
+
 // ---- attention operands as half planes: row r of src (n = heads hd values) times rs[r] plus
 // bias, RMS-normed over all n values with weights w (w null: not), each head's halves (i,
 // i + hd / 2) rotated by the row's angles (cs / sn: n / 2 per row, head h at h hd / 2; null: not),
