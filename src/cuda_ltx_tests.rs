@@ -104,13 +104,27 @@ fn forward(dit: &Dit, i: &Inputs, ptb: &Perturb) -> (Vec<f32>, Vec<f32>) {
     )
 }
 
-fn check(v23: bool, lora: bool, int8: bool) {
-    let dir = crate::testdir::path(&format!("cuda-ltx-{v23}-{lora}-{int8}"));
+/// The tiny transformer's weights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wt {
+    F32,
+    /// ComfyUI's int8 ConvRot rows.
+    Int8,
+    /// ComfyUI's scaled FP8 (one scale per matrix).
+    Fp8,
+}
+
+fn check(v23: bool, lora: bool, wt: Wt) {
+    let dir = crate::testdir::path(&format!("cuda-ltx-{v23}-{lora}-{wt:?}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dit.safetensors");
+    let int8 = wt == Wt::Int8;
     let (d, ad, heads) = if int8 { (D8, AD8, 4) } else { (D, AD, 2) };
-    crate::ltx::tiny::write_dit_sized_quant(&path, v23, (d, heads, 128, ad), false, int8).unwrap();
+    match wt {
+        Wt::Fp8 => crate::ltx::tiny::write_dit_sized_fp8(&path, v23, (d, heads, 128, ad)).unwrap(),
+        _ => crate::ltx::tiny::write_dit_sized_quant(&path, v23, (d, heads, 128, ad), false, int8).unwrap(),
+    }
     let files = ModelFiles::open_file(&path, false).unwrap();
     let mut dit = Dit::load(&files).unwrap();
     if lora {
@@ -167,7 +181,7 @@ fn check(v23: bool, lora: bool, int8: bool) {
                 "the device pass did not run"
             );
             let (ev, ea) = (rel_l2(&gv, &cv), rel_l2(&ga, &ca));
-            println!("v23 {v23} lora {lora} int8 {int8} exact attention {exact}, {name}: video {ev:.2e}, audio {ea:.2e}");
+            println!("v23 {v23} lora {lora} {wt:?} exact attention {exact}, {name}: video {ev:.2e}, audio {ea:.2e}");
             assert!(ev < 3e-3 && ea < 3e-3, "{name}: {ev:.2e} / {ea:.2e}");
         }
     }
@@ -198,12 +212,14 @@ fn ltx_passes_match_cpu() {
     if !cuda_on() {
         return;
     }
-    check(false, false, false);
-    check(true, false, false);
-    check(false, true, false);
+    check(false, false, Wt::F32);
+    check(true, false, Wt::F32);
+    check(false, true, Wt::F32);
     // ConvRot int8 rows (the queries' and the gates' inputs rotated), with the LoRA's side paths
     // in the rotated basis.
-    check(false, true, true);
+    check(false, true, Wt::Int8);
+    // LTX-2.3's scaled FP8 rows (E4M3 on the device, the scale on the outputs), with a LoRA.
+    check(true, true, Wt::Fp8);
 }
 
 /// The VAE decoder, encoder and spatial upsampler of the tiny release: their whole CUDA passes

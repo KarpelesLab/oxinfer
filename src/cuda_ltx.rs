@@ -6,7 +6,8 @@
 //! The projections are the fast prefill GEMM of the language models' plans (`gemmh*_K`, stream-K:
 //! f16 rows against the weights' values as f16, f32 sums) over the layers' own device copies:
 //! bf16 as stored, ComfyUI's int8 ConvRot rows as their Q8 twins (`crate::ltx::device`), NVFP4
-//! in ggml's blocks, the LoRA side paths as f16 layers. A GEMM's input rows are f16 after a
+//! in ggml's blocks, LTX-2.3's scaled FP8 rows as E4M3 bytes (`K_F8`, their scale on the
+//! outputs: `CudaBackend::upload_fp8`), the LoRA side paths as f16 layers. A GEMM's input rows are f16 after a
 //! power of two per row (the largest |value| in [2^13, 2^14)), which the GEMM's consumer
 //! multiplies back, written straight from the norm and modulation (`lt_rms_half` in
 //! `cuda_ltx.cu`) or from the previous product with its bias, GELU or the heads' gates
@@ -21,7 +22,7 @@
 //! all heads and rotated in the split (rotate-half) form by `lt_heads`.
 //!
 //! Declined (the caller runs the CPU path, after one line saying why): a layer without a device
-//! copy in a format the GEMMs take (FP8, VRAM short), a rotation other than ConvRot's 256-wide
+//! copy in a format the GEMMs take (VRAM short), a rotation other than ConvRot's 256-wide
 //! groups, heads other than 64 or 128 wide or more than 64 of them, a pass whose activations are
 //! not finite, not enough device memory for the activations.
 

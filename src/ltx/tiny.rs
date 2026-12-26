@@ -42,6 +42,9 @@ struct Tensors {
     /// ComfyUI's int8 ConvRot weights (`int8_tensorwise`, `convrot`: rows rotated over groups of
     /// 256, one scale per row).
     int8_convrot: bool,
+    /// The same projections as ComfyUI's scaled FP8 (`float8_e4m3fn` with one float32
+    /// `weight_scale` per matrix, LTX-2.3's `-fp8` files' form).
+    fp8: bool,
 }
 
 impl Tensors {
@@ -52,6 +55,7 @@ impl Tensors {
             rng: Rng(seed),
             bf16: false,
             int8_convrot: false,
+            fp8: false,
         }
     }
 
@@ -84,6 +88,30 @@ impl Tensors {
             let conf = br#"{"format": "int8_tensorwise", "convrot": true}"#;
             self.list
                 .push((format!("{base}.comfy_quant"), "U8", vec![conf.len()], conf.to_vec()));
+            return;
+        }
+        if self.fp8
+            && shape.len() == 2
+            && name.contains("transformer_blocks.")
+            && !name.contains("gate_logits")
+            && let Some(base) = name.strip_suffix(".weight")
+        {
+            // The scale puts the largest value at 448 (E4M3's largest); each value the nearest code.
+            let s = v.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-12) / 448.0;
+            let table: Vec<f32> = (0..=255u8).map(crate::ggml::e4m3_to_f32).collect();
+            let q = v
+                .iter()
+                .map(|&x| {
+                    let t = x / s;
+                    (0..=255u8)
+                        .filter(|&c| table[c as usize].is_finite())
+                        .min_by(|&a, &b| (table[a as usize] - t).abs().total_cmp(&(table[b as usize] - t).abs()))
+                        .unwrap_or(0)
+                })
+                .collect();
+            self.list.push((name.to_string(), "F8_E4M3", shape.to_vec(), q));
+            self.list
+                .push((format!("{base}.weight_scale"), "F32", vec![], s.to_le_bytes().to_vec()));
             return;
         }
         if self.bf16 && shape.len() == 2 && name.ends_with(".weight") {
@@ -213,6 +241,17 @@ pub fn write_dit_sized_quant(path: &Path, v23: bool, sizes: (usize, usize, usize
     let mut t = Tensors::new(11);
     t.bf16 = bf16;
     t.int8_convrot = int8_convrot;
+    let config = dit_tensors_sized(&mut t, v23, sizes);
+    t.meta("config", config);
+    t.meta("model_version", json!(if v23 { "2.3.0" } else { "2.5.0" }));
+    t.write(path)
+}
+
+/// [`write_dit_sized`] with the blocks' projections as ComfyUI's scaled FP8 (LTX-2.3's `-fp8`
+/// files' form).
+pub fn write_dit_sized_fp8(path: &Path, v23: bool, sizes: (usize, usize, usize, usize)) -> Result<()> {
+    let mut t = Tensors::new(11);
+    t.fp8 = true;
     let config = dit_tensors_sized(&mut t, v23, sizes);
     t.meta("config", config);
     t.meta("model_version", json!(if v23 { "2.3.0" } else { "2.5.0" }));

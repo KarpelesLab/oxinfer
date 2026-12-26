@@ -1339,7 +1339,8 @@ struct CudaWeight {
     gpr: u32,
     gk: u32,
     /// A ggml block format (`WeightRef::Gguf`): its kernels, the bytes per row and the factor on
-    /// every output; `data` holds the rows as stored.
+    /// every output; `data` holds the rows as stored (FP8: `scales` its block scales, `gpr` /
+    /// `gk` their blocks' rows and columns).
     gg: Option<(GgKernels, u64, f32)>,
 }
 
@@ -1663,15 +1664,22 @@ struct Wg {
 impl Wg {
     fn of(cw: &CudaWeight) -> Option<(GgKernels, Wg)> {
         let (k, rb, f) = cw.gg?;
+        // Block scales (FP8, [`CudaBackend::upload_fp8`]): `gpr` x `gk` blocks over rows of
+        // `rb` one-byte values.
+        let (s, sr, sc, ncb) = match cw.scales {
+            0 => (0, 1, 1, 1),
+            s => (s, cw.gpr, cw.gk, rb.div_ceil(cw.gk.max(1) as u64) as u32),
+        };
         Some((
             k,
             Wg {
                 q: cw.data,
+                s,
                 rb,
                 f,
-                sr: 1,
-                sc: 1,
-                ncb: 1,
+                sr,
+                sc,
+                ncb,
                 ..Wg::default()
             },
         ))
@@ -2694,9 +2702,10 @@ impl CudaBackend {
     }
 
     /// Device copy of one weight matrix (None when VRAM is short, or for a GGUF format without
-    /// device kernels: the ternary and 1-bit ones, FP8 with block scales).
+    /// device kernels: the ternary and 1-bit ones; FP8 E4M3: [`Self::upload_fp8`]).
     fn upload_weight(&self, w: &WeightRef) -> Option<CudaWeight> {
         Some(match w {
+            WeightRef::Gguf(m) if m.kind == crate::ggml::GgmlType::F8E4M3 => return self.upload_fp8(m),
             WeightRef::Gguf(m) => {
                 // A tensor-wide scale is a factor on the outputs; block scales have no kernel here.
                 let f = match &m.block_scales {
@@ -2774,6 +2783,68 @@ impl CudaBackend {
                     gg: None,
                 }
             }
+        })
+    }
+
+    /// The kernels over FP8 E4M3 rows with f32 block scales (`K_F8` of `inkling_cuda.cu`, compiled
+    /// on first use as [`Self::quant_wg`]'s; the matvec with a warp per row).
+    fn fp8_kernels(&self) -> Option<GgKernels> {
+        const ID: u32 = 202;
+        let cached = self.gg.lock().unwrap().get(&ID).copied();
+        match cached {
+            Some(k) => k,
+            None => {
+                let k = self.gg_compile_id(ID, "F8_E4M3", 0, false, "").map(|mut k| {
+                    k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
+                    k
+                });
+                self.gg.lock().unwrap().insert(ID, k);
+                k
+            }
+        }
+    }
+
+    /// Device copy of an FP8 E4M3 matrix: the bytes as stored and its block scales (f32;
+    /// MXFP8's E8M0 bytes expanded), `gpr` / `gk` holding the scale blocks' rows and columns
+    /// ([`Wg::of`]). One scale for the whole matrix (ComfyUI's "scaled" FP8, or blocks that all
+    /// hold the same value) becomes the factor on the outputs over a unit block scale, so the
+    /// GEMMs read the E4M3 values exactly (as halves) rather than their products with the scale
+    /// rounded to half.
+    fn upload_fp8(&self, m: &crate::ggml::GgufMatrix) -> Option<CudaWeight> {
+        if !m.n_in.is_multiple_of(32) || m.data.len() < m.n_out * m.n_in {
+            return None;
+        }
+        let scales: Vec<f32> = match &m.block_scales {
+            None => vec![1.0],
+            Some(bs) => match &bs.e8m0 {
+                Some(e) => e.iter().map(|&b| crate::ggml::e8m0_to_f32(b)).collect(),
+                None => bs.s.to_vec(),
+            },
+        };
+        let first = *scales.first()?;
+        let (host, f, sr, sc) = if scales.iter().all(|s| s.to_bits() == first.to_bits()) {
+            (vec![1f32], first, u32::MAX, u32::MAX)
+        } else {
+            let bs = m.block_scales.as_ref()?;
+            let cols = bs.cols.min(m.n_in);
+            if bs.rows == 0 || !cols.is_multiple_of(32) || scales.len() != m.n_out.div_ceil(bs.rows) * m.n_in.div_ceil(cols) {
+                return None;
+            }
+            (scales, 1.0, bs.rows as u32, cols as u32)
+        };
+        let k = self.fp8_kernels()?;
+        let data = self.upload_bytes(m.data.as_ptr(), m.n_out * m.n_in)?;
+        let Some(s) = self.upload_bytes(host.as_ptr() as *const u8, host.len() * 4) else {
+            mem_free(&self.cu, data);
+            return None;
+        };
+        Some(CudaWeight {
+            data,
+            scales: s,
+            offsets: 0,
+            gpr: sr,
+            gk: sc,
+            gg: Some((k, m.n_in as u64, f)),
         })
     }
 
