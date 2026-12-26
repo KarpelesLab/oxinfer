@@ -208,6 +208,7 @@ pub fn guidance_from_base(mut g: Guidance, mode: Option<&str>, opts: &[(&str, St
 /// the guidance settings of [`guidance_option`] (`cfg`, `stg`, `steps`, `negative_prompt`, ...;
 /// any of them but `steps` and `negative_prompt` turns guidance on), `refine_audio` (IC-LoRA:
 /// false keeps the first stage's audio), `stage2_ic_lora`, `conditioning_attention_strength`,
+/// `tile` (IC-LoRA's spatial windows; `tile_height`, `tile_width` in pixels),
 /// `enhance_prompt` (true: the reference's enhancer, LTX-2.5's Gemma 4 E2B-it or LTX-2.3's text
 /// encoder; or an instruct model), `image_crf`
 /// (the H.264 CRF conditioning images are re-compressed at; 0: as they are). Images are the
@@ -305,6 +306,14 @@ pub fn params_from_json(o: &serde_json::Value) -> Result<Params> {
     }
     if let Some(x) = b("stage2_ic_lora") {
         p.stage2_ic_lora = x;
+    }
+    if b("tile") == Some(true) {
+        let d = super::ic_lora::Tiling::DEFAULT;
+        let side = |k: &str, v: usize| num(k).map_or(v, |x| x.max(0.0) as usize);
+        p.ic_tiling = Some(super::ic_lora::Tiling {
+            height: side("tile_height", d.height),
+            width: side("tile_width", d.width),
+        });
     }
     if let Some(s) = num("conditioning_attention_strength") {
         if !(0.0..=1.0).contains(&s) {

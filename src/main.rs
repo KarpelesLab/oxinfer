@@ -627,7 +627,8 @@ fn usage() -> ! {
          \x20                      (depth, pose, edges, ...; repeatable) in the first stage; --stage-2-ic-lora;\n\
          \x20                      --conditioning-attention-strength S, --conditioning-attention-mask FILE[:S]\n\
          \x20                      (a grayscale video); --audio FILE: stage 1's frozen audio (--no-refine-audio:\n\
-         \x20                      kept in stage 2 too)\n\
+         \x20                      kept in stage 2 too); --tile (--tile-height N, --tile-width N; default\n\
+         \x20                      1024 x 1536): the transformer per window, both stages\n\
          \x20 --hq                 the HQ pipeline: res2s sampler, 15 guided steps, distilled LoRA 0.25 / 0.5;\n\
          \x20                      --sampler euler|res2s, --distilled-lora-strengths A,B\n\
          \x20 --vae conv|diff|FILE the video decoder: convolutional (default) or the diffusion one (DiffVAE)

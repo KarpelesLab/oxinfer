@@ -1059,6 +1059,21 @@ mod tests {
         assert!(pipe.generate(&p, &mut progress).is_err());
         p.audio_input = None;
         p.ic_keep_audio = false;
+        // Tiles: windows of 64 pixels over the full-size stage (two by four), the LoRA and the
+        // references there too; one window is the untiled run; a split stage without the LoRA is refused.
+        p.stage2_ic_lora = true;
+        let whole = pipe.generate(&p, &mut progress).unwrap();
+        p.ic_tiling = Some(super::super::ic_lora::Tiling { height: 128, width: 256 });
+        assert_eq!(pipe.generate(&p, &mut progress).unwrap().frames, whole.frames);
+        p.ic_tiling = Some(super::super::ic_lora::Tiling { height: 64, width: 64 });
+        let tiled = pipe.generate(&p, &mut progress).unwrap();
+        assert_eq!((tiled.width, tiled.height, tiled.frames.len()), (256, 128, 9));
+        assert_ne!(tiled.frames, whole.frames);
+        p.stage2_ic_lora = false;
+        assert!(pipe.generate(&p, &mut progress).is_err());
+        p.ic_tiling = Some(super::super::ic_lora::Tiling { height: 48, width: 64 });
+        assert!(pipe.generate(&p, &mut progress).is_err());
+        p.ic_tiling = None;
         // Without the IC-LoRA, or at a size the downscale factor does not divide: refused.
         assert!(bare.generate(&p, &mut progress).is_err());
         (p.width, p.height) = (192, 128);

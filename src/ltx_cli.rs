@@ -88,6 +88,10 @@ pub struct LtxArgs {
     pub ic_attention_strength: Option<f32>,
     pub ic_attention_mask: Option<String>,
     pub no_refine_audio: bool,
+    /// `--tile` (`--tile-height N`, `--tile-width N`): IC-LoRA's transformer per spatial window.
+    pub tile: bool,
+    pub tile_height: Option<usize>,
+    pub tile_width: Option<usize>,
 }
 
 fn floats(v: &str) -> Result<Vec<f32>> {
@@ -143,6 +147,9 @@ impl LtxArgs {
             "--conditioning-attention-strength" => self.ic_attention_strength = Some(val()?.parse()?),
             "--conditioning-attention-mask" => self.ic_attention_mask = Some(val()?),
             "--no-refine-audio" => self.no_refine_audio = true,
+            "--tile" => self.tile = true,
+            "--tile-height" => self.tile_height = Some(val()?.parse()?),
+            "--tile-width" => self.tile_width = Some(val()?.parse()?),
             // (The release's own enhancer: [`ltx::enhance::DEFAULT_ENHANCER`] for LTX-2.5, the text
             // encoder itself for LTX-2.3.)
             "--enhance-prompt" => self.enhance_prompt = Some(String::new()),
@@ -353,6 +360,15 @@ pub fn run(args: &Args) -> Result<()> {
         bail!("the conditioning attention strength must be in [0, 1]");
     }
     p.ic_keep_audio = a.no_refine_audio;
+    if a.tile {
+        let d = ltx::ic_lora::Tiling::DEFAULT;
+        p.ic_tiling = Some(ltx::ic_lora::Tiling {
+            height: a.tile_height.unwrap_or(d.height),
+            width: a.tile_width.unwrap_or(d.width),
+        });
+    } else if a.tile_height.is_some() || a.tile_width.is_some() {
+        bail!("--tile-height and --tile-width need --tile");
+    }
     p.image_crf = a.image_crf;
     p.enhance_prompt = a.enhance_prompt.clone();
     if let Some(s) = &a.stage2_sigmas {

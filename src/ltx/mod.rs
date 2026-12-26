@@ -587,6 +587,10 @@ pub struct Params {
     /// it again (the reference's `refine_audio`, true by default). [`Self::audio_input`] with
     /// references is the first stage's frozen target audio (`ICLoraPipeline`'s `audio`).
     pub ic_keep_audio: bool,
+    /// IC-LoRA's spatial windows (`--tile`, `--tile-height`, `--tile-width`: the transformer per
+    /// window in both stages, the predictions blended; a split full-size stage needs
+    /// [`Self::stage2_ic_lora`]).
+    pub ic_tiling: Option<ic_lora::Tiling>,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -645,6 +649,7 @@ impl Params {
             ic_attention_strength: 1.0,
             ic_attention_mask: None,
             ic_keep_audio: false,
+            ic_tiling: None,
             cancel: None,
         }
     }
@@ -908,6 +913,8 @@ struct Run<'a> {
     sampler: Sampler,
     /// The video self-attention mask (IC-LoRA's conditioning attention).
     mask: Option<&'a SelfMask>,
+    /// IC-LoRA's spatial windows (`--tile`): the transformer per window, the predictions blended.
+    tiles: Option<&'a [ic_lora::TileRun]>,
 }
 
 /// `get_res2s_coefficients(h, c2)`: `(a21, b1, b2)` from the phi functions of `-h c2` and `-h`.
@@ -1206,8 +1213,35 @@ impl Pipeline {
                 .map(|g| st.mask.iter().map(|&m| m as f64 * g).collect::<Vec<f64>>())
         };
         let (vt64, at64) = (t64(video, fv), t64(audio, fa));
-        // One transformer pass: both streams' denoised rows (`X0Model`: `x - t v`).
+        // One transformer pass: both streams' denoised rows (`X0Model`: `x - t v`); with tiles
+        // (`TiledDiffusionModel`), one per window, the video's blended by the windows' weights
+        // and the audio's averaged.
         let pass = |c: &PromptContext, ptb: &Perturb| -> (Vec<f32>, Vec<f32>) {
+            let vin = StreamIn {
+                x: &video.x,
+                t: &vt,
+                sigma: vs,
+                pos,
+                ctx: &c.video,
+                keyframe_rows,
+                slot_rows: run.slots.clone(),
+                t64: vt64.as_deref(),
+                sigma64: s64.filter(|_| !fv),
+            };
+            let ain = StreamIn {
+                x: &audio.x,
+                t: &at,
+                sigma: as_,
+                pos: apos,
+                ctx: &c.audio,
+                keyframe_rows: 0,
+                slot_rows: 0..0,
+                t64: at64.as_deref(),
+                sigma64: s64.filter(|_| !fa),
+            };
+            if let Some(tiles) = run.tiles {
+                return ic_lora::tiled_x0(&self.dit, &vin, &ain, (video.width, audio.width), ptb, run.mask, tiles);
+            }
             let (vv, av) = self.dit.forward_masked(
                 &StreamIn {
                     x: &video.x,
@@ -1698,33 +1732,56 @@ impl Pipeline {
         // IC-LoRA: each reference's rows appended (clean at its strength) for a stage at `w x h`
         // after the clip's `clip` rows; their positions returned, and the self-attention mask
         // when the references' attention is masked or below 1 (`append_ic_lora_reference_video_conditionings`).
-        let reference_rows = |st: &mut State, w: usize, h: usize, clip: usize| -> Result<(Vec<f32>, Option<SelfMask>)> {
-            let mut pos = Vec::new();
-            let (lh, lw) = (h / SPACE_SCALE, w / SPACE_SCALE);
-            // The image guides appended before (no mask of their own).
-            let mut items: Vec<(usize, Option<Vec<f32>>)> = p.images.iter().filter(|im| im.frame != 0).map(|_| (lh * lw, None)).collect();
-            if let Some(enc) = &encoder {
-                for r in &p.references {
-                    let (rows, (rt, rh, rw)) = ic_lora::reference_rows(enc, &r.video, frames, (w, h), self.reference_factors)?;
-                    let n = rt * rh * rw;
-                    st.x.extend(std::iter::repeat_n(0.0, rows.len()));
-                    st.clean.extend_from_slice(&rows);
-                    st.mask.extend(std::iter::repeat_n(1.0 - r.strength, n));
-                    let (s, tf) = self.reference_factors;
-                    pos.extend(ic_lora::reference_positions(rt, rh, rw, cfps, s, tf));
-                    let weights = match &mask_px {
-                        Some((px, f)) => {
-                            let m = ic_lora::latent_mask(px, (*f, h1, w1), (rt, rh, rw))?;
-                            Some(m.into_iter().map(|v| v * p.ic_attention_strength).collect())
-                        }
-                        None if p.ic_attention_strength < 1.0 => Some(vec![p.ic_attention_strength]),
-                        None => None,
-                    };
-                    items.push((n, weights));
-                }
+        // With tiles: each stage's windows, from the conditioning rows' pixel boxes.
+        let tiling = p.ic_tiling.filter(|_| ic);
+        if let Some(t) = &tiling {
+            t.check()?;
+            if p.two_stage && t.splits(p.width, p.height) && !p.stage2_ic_lora {
+                bail!(
+                    "{}: tiled full-size stages need the IC-LoRA there (--stage-2-ic-lora): a window without the references regenerates its own content",
+                    self.name()
+                );
             }
-            Ok((pos, SelfMask::build(clip, &items)))
-        };
+        }
+        #[allow(clippy::type_complexity)]
+        let reference_rows =
+            |st: &mut State, w: usize, h: usize, clip: usize| -> Result<(Vec<f32>, Option<SelfMask>, Option<Vec<ic_lora::TileRun>>)> {
+                let mut pos = Vec::new();
+                let (lh, lw) = (h / SPACE_SCALE, w / SPACE_SCALE);
+                let mut boxes: Vec<[f32; 6]> = Vec::new();
+                for im in p.images.iter().filter(|im| im.frame != 0) {
+                    boxes.extend(ic_lora::grid_boxes(&ic_lora::guide_times(im.frame, cfps), (lh, lw), 1));
+                }
+                // The image guides appended before (no mask of their own).
+                let mut items: Vec<(usize, Option<Vec<f32>>)> =
+                    p.images.iter().filter(|im| im.frame != 0).map(|_| (lh * lw, None)).collect();
+                if let Some(enc) = &encoder {
+                    for r in &p.references {
+                        let (rows, (rt, rh, rw)) = ic_lora::reference_rows(enc, &r.video, frames, (w, h), self.reference_factors)?;
+                        let n = rt * rh * rw;
+                        st.x.extend(std::iter::repeat_n(0.0, rows.len()));
+                        st.clean.extend_from_slice(&rows);
+                        st.mask.extend(std::iter::repeat_n(1.0 - r.strength, n));
+                        let (s, tf) = self.reference_factors;
+                        pos.extend(ic_lora::reference_positions(rt, rh, rw, cfps, s, tf));
+                        boxes.extend(ic_lora::grid_boxes(&ic_lora::reference_times(rt, cfps, tf), (rh, rw), s));
+                        let weights = match &mask_px {
+                            Some((px, f)) => {
+                                let m = ic_lora::latent_mask(px, (*f, h1, w1), (rt, rh, rw))?;
+                                Some(m.into_iter().map(|v| v * p.ic_attention_strength).collect())
+                            }
+                            None if p.ic_attention_strength < 1.0 => Some(vec![p.ic_attention_strength]),
+                            None => None,
+                        };
+                        items.push((n, weights));
+                    }
+                }
+                let end = ic_lora::clip_times(lt, cfps).last().map_or(0.0, |t| t.1);
+                let tiles = tiling
+                    .map(|t| ic_lora::tile_plan((lt, lh, lw), end, &boxes, &t))
+                    .filter(|v| v.len() > 1);
+                Ok((pos, SelfMask::build(clip, &items), tiles))
+            };
         let t1 = Instant::now();
         // Conditioning: an image for frame 0 replaces the first latent frame's rows
         // (`VideoConditionByLatentIndex`); one for any other frame is appended as guide rows
@@ -1782,7 +1839,7 @@ impl Pipeline {
         let (lh, lw) = (h1 / SPACE_SCALE, w1 / SPACE_SCALE);
         let mut video = State::zeros(lt * lh * lw, c);
         condition(&mut video, w1, h1);
-        let (ref_pos1, attn1) = reference_rows(&mut video, w1, h1, lt * lh * lw)?;
+        let (ref_pos1, attn1, tiles1) = reference_rows(&mut video, w1, h1, lt * lh * lw)?;
         let slots1 = if rounds > 0 {
             add_slots(&mut video, keyframes_at.len(), lh * lw, None)
         } else {
@@ -1868,6 +1925,7 @@ impl Pipeline {
                 slots: slots1.clone(),
                 sampler: p.sampler,
                 mask: attn1.as_ref(),
+                tiles: tiles1.as_deref(),
             },
             progress,
         );
@@ -1911,10 +1969,10 @@ impl Pipeline {
             // IC-LoRA: the second stage is the bare checkpoint without the references, unless
             // `stage2_ic_lora`.
             let ic2 = !p.references.is_empty() && p.stage2_ic_lora;
-            let (ref_pos2, attn2) = if ic2 {
+            let (ref_pos2, attn2, tiles2) = if ic2 {
                 reference_rows(&mut v2, p.width, p.height, lt * lh * lw)?
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, None)
             };
             if !p.references.is_empty() && !ic2 {
                 self.lora_switch.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1967,6 +2025,7 @@ impl Pipeline {
                     slots: slots2.clone(),
                     sampler: p.sampler,
                     mask: attn2.as_ref(),
+                    tiles: tiles2.as_deref(),
                 },
                 progress,
             );
@@ -2115,6 +2174,7 @@ impl Pipeline {
                             slots: slots.clone(),
                             sampler: Sampler::Euler,
                             mask: None,
+                            tiles: None,
                         },
                         progress,
                     )?;
@@ -2472,6 +2532,7 @@ impl Pipeline {
                 slots: 0..0,
                 sampler: p.sampler,
                 mask: None,
+                tiles: None,
             },
             progress,
         );
@@ -2551,6 +2612,7 @@ impl Pipeline {
                 slots: 0..0,
                 sampler: p.sampler,
                 mask: None,
+                tiles: None,
             },
             progress,
         );

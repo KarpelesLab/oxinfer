@@ -186,6 +186,42 @@ fn main() -> Result<()> {
                 );
                 compare("video velocity, masked", &vo, &r("vout")?);
                 compare("audio velocity, masked", &ao, &r("aout")?);
+                // `REF_TILE`: the windows' denoised rows (`TiledDiffusionModel`).
+                if let Ok(b) = std::fs::read(dir.join("tile.json")) {
+                    let t: serde_json::Value = serde_json::from_slice(&b)?;
+                    let tile = ltx::ic_lora::Tiling {
+                        height: t["tile"][0].as_u64().unwrap_or(0) as usize,
+                        width: t["tile"][1].as_u64().unwrap_or(0) as usize,
+                    };
+                    // Grids `[frames, h, w, scale]` (a frame index first for a guide: `[-k, h, w, 1]`).
+                    let mut boxes = Vec::new();
+                    for g in t["grids"].as_array().context("grids")? {
+                        let i = |k: usize| g[k].as_i64().unwrap_or(0);
+                        let times = match i(0) {
+                            k if k <= 0 => ltx::ic_lora::guide_times((-k) as usize, fps),
+                            n => ltx::ic_lora::reference_times(n as usize, fps, 1),
+                        };
+                        boxes.extend(ltx::ic_lora::grid_boxes(&times, (i(1) as usize, i(2) as usize), i(3) as usize));
+                    }
+                    let end = ltx::ic_lora::clip_times(lt, fps).last().map_or(0.0, |t| t.1);
+                    let plan = ltx::ic_lora::tile_plan((lt, lh, lw), end, &boxes, &tile);
+                    println!("{} windows", plan.len());
+                    let (vd, ad) = ltx::ic_lora::tiled_x0(
+                        &dit,
+                        &si(&vx, &vt, &pos, &vctx),
+                        &si(&ax, &at, &apos, &actx),
+                        (vx.len() / vt.len(), ax.len() / at.len()),
+                        &ltx::dit::Perturb::default(),
+                        Some(&mask),
+                        &plan,
+                    );
+                    compare("video denoised, tiled", &vd, &r("vx0_tiled")?);
+                    std::fs::write(
+                        dir.join("ours_vx0_tiled.f32"),
+                        vd.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+                    )?;
+                    compare("audio denoised, tiled", &ad, &r("ax0_tiled")?);
+                }
                 // The dense mask against the reference's.
                 let n = mask.group.len();
                 let dense: Vec<f32> = (0..n * n).map(|k| mask.value(k / n, k % n)).collect();

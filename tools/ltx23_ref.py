@@ -406,6 +406,23 @@ def dit_mask(ckpt: str, out: Path) -> None:
                  ("vout_nomask", vo0), ("attn_mask", vs.attention_mask)):
         save(out, n, t)
     (out / "mask_items.json").write_text(json.dumps(items))
+    # REF_TILE=HxW: the same pass through `TiledDiffusionModel` (windows of H x W pixels, half of
+    # each side shared, rounded down to 32) over `X0Model`: the denoised rows.
+    if os.environ.get("REF_TILE"):
+        from ltx_core.model.transformer import X0Model
+        from ltx_pipelines.utils.tiled_diffusion import FixedSizeSpatialTiling, TiledDiffusionModel
+
+        th, tw = map(int, os.environ["REF_TILE"].split("x"))
+        tiling = FixedSizeSpatialTiling(height=th, width=tw, height_overlap=int(th * 0.5) // 32 * 32,
+                                        width_overlap=int(tw * 0.5) // 32 * 32)
+        tiled = TiledDiffusionModel(X0Model(model), video_tools=vtools, tiling=tiling)
+        vd, ad = tiled(v, a, None)
+        save(out, "vx0_tiled", vd)
+        save(out, "ax0_tiled", ad)
+        print("tiles", len(tiled.tiles))
+        # Each item's grid and scale (oxinfer's pixel boxes of its rows).
+        (out / "tile.json").write_text(json.dumps({"tile": [th, tw], "grids": [[-9, lh, lw, 1], [lt, lh // 2, lw // 2, 2],
+                                                                                [1, lh // 2, lw // 2, 2]]}))
     (out / "meta.json").write_text(json.dumps({"lt": lt, "lh": lh, "lw": lw, "na": na, "fps": fps, "sigma": sigma,
                                               "blocks": tc["num_layers"], "rows": nv, "clip": nclip}))
 

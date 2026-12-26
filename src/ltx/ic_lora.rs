@@ -196,9 +196,320 @@ pub fn reference_positions(lt: usize, lh: usize, lw: usize, fps: f32, scale: usi
     p
 }
 
+/// `FixedSizeSpatialTiling` (`--tile`): the transformer run per step over fixed windows of
+/// `height x width` pixels, their predictions blended (`TiledDiffusionModel`); the overlaps are
+/// half the window's sides rounded down to 32 pixels (`spatial_tiled_ic_lora_stages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tiling {
+    pub height: usize,
+    pub width: usize,
+}
+
+impl Tiling {
+    /// The reference's default window: its stage-2 size, 1024 x 1536 (`LTX_2_3_PARAMS`).
+    pub const DEFAULT: Self = Self { height: 1024, width: 1536 };
+
+    /// The window's checks (`spatial_tiled_ic_lora_stages`): at least 64 pixels, multiples of 32.
+    pub fn check(&self) -> Result<()> {
+        if self.height < 64 || self.width < 64 {
+            bail!("IC-LoRA tiles: the tile height and width must be at least 64 pixels");
+        }
+        if !self.height.is_multiple_of(32) || !self.width.is_multiple_of(32) {
+            bail!("IC-LoRA tiles: the tile height and width must be multiples of 32");
+        }
+        Ok(())
+    }
+
+    /// Whether a stage of `w x h` pixels takes more than one window.
+    pub fn splits(&self, w: usize, h: usize) -> bool {
+        h > self.height || w > self.width
+    }
+}
+
+/// One axis' interval of a tile on the latent grid and its blend weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub mask: Vec<f32>,
+}
+
+/// `torch.linspace(a, b, n)`, rounded once to float32 (torch's own float32 values differ from
+/// these by an ulp at some points: its vectorized and scalar paths round differently).
+fn linspace(a: f32, b: f32, n: usize) -> Vec<f32> {
+    if n == 1 {
+        return vec![a];
+    }
+    let (a, b) = (a as f64, b as f64);
+    let step = (b - a) / (n - 1) as f64;
+    (0..n)
+        .map(|i| if i < n / 2 { a + step * i as f64 } else { b - step * (n - 1 - i) as f64 } as f32)
+        .collect()
+}
+
+/// `compute_trapezoidal_mask_1d(length, left, right)`.
+fn trapezoid(length: usize, left: usize, right: usize) -> Vec<f32> {
+    let (left, right) = (left.min(length), right.min(length));
+    let mut m = vec![1f32; length];
+    if left > 0 {
+        let f = linspace(0.0, 1.0, left + 2);
+        for (i, v) in m[..left].iter_mut().enumerate() {
+            *v *= f[i + 1];
+        }
+    }
+    if right > 0 {
+        let f = linspace(1.0, 0.0, right + 2);
+        for (i, v) in m[length - right..].iter_mut().enumerate() {
+            *v *= f[i + 1];
+        }
+    }
+    m.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+    m
+}
+
+/// `split_by_size_pinned(size, min_overlap)` over `n` cells, with the trapezoidal masks.
+pub fn split_pinned(n: usize, size: usize, min_overlap: usize) -> Vec<Span> {
+    if n <= size {
+        return vec![Span {
+            start: 0,
+            end: n,
+            mask: vec![1.0; n],
+        }];
+    }
+    let limit = 2.max(1 + (n - size) / size.div_ceil(2));
+    let mut count = 2;
+    while count < limit && (((count * size) as f64 - n as f64) / (count - 1) as f64) < min_overlap as f64 {
+        count += 1;
+    }
+    let (base, rem) = ((n - size) / (count - 1), (n - size) % (count - 1));
+    let mut origins = vec![0usize];
+    for i in 0..count - 1 {
+        origins.push(origins[i] + base + usize::from(i < rem));
+    }
+    (0..count)
+        .map(|i| {
+            let start = origins[i];
+            let left = if i == 0 { 0 } else { origins[i - 1] + size - start };
+            let right = if i == count - 1 { 0 } else { start + size - origins[i + 1] };
+            Span {
+                start,
+                end: start + size,
+                mask: trapezoid(size, left, right),
+            }
+        })
+        .collect()
+}
+
+/// A tile's rows of a stage and how they blend (`VideoModalityTilingHelper`'s plan).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileRun {
+    /// The rows the tile runs: its window's clip rows (frame-major), then the conditioning rows
+    /// it keeps (in order).
+    pub keep: Vec<usize>,
+    /// The clip rows among them (the first ones) and the rows of the window's first frame.
+    pub clip_rows: usize,
+    pub frame_rows: usize,
+    /// Per kept row: its weight in the blend (the windows' masks; `1 / tiles keeping it` for a
+    /// conditioning row).
+    pub weight: Vec<f32>,
+    /// The pixels subtracted from the rows' y and x positions (the window's origin).
+    pub shift: (f32, f32),
+}
+
+/// The windows of a stage's `(lt, lh, lw)` clip (`clip_end`: the end of its last latent frame's
+/// time span) with conditioning rows whose boxes (`[t0, t1, y0, y1, x0, x1]`: seconds and
+/// pixels, the reference's position bounds) are `cond`: a conditioning row goes to each window it
+/// overlaps on every axis, or to all with a negative start time (`_all_tiles_cond_keep`; time
+/// never splits).
+pub fn tile_plan((lt, lh, lw): (usize, usize, usize), clip_end: f32, cond: &[[f32; 6]], t: &Tiling) -> Vec<TileRun> {
+    let s = super::SPACE_SCALE;
+    let ys = split_pinned(lh, t.height / s, (t.height / 2) / 32 * 32 / s);
+    let xs = split_pinned(lw, t.width / s, (t.width / 2) / 32 * 32 / s);
+    let clip = lt * lh * lw;
+    let mut plans = Vec::new();
+    let mut keepers = vec![0usize; cond.len()];
+    let keeps = |b: &[f32; 6], y: &Span, x: &Span| {
+        let (ty0, ty1) = ((y.start * s) as f32, (y.end * s) as f32);
+        let (tx0, tx1) = ((x.start * s) as f32, (x.end * s) as f32);
+        b[0] < 0.0 || (b[0] < clip_end && b[1] > 0.0 && b[2] < ty1 && b[3] > ty0 && b[4] < tx1 && b[5] > tx0)
+    };
+    for y in &ys {
+        for x in &xs {
+            let mut keep = Vec::new();
+            let mut weight = Vec::new();
+            for f in 0..lt {
+                for (iy, yy) in (y.start..y.end).enumerate() {
+                    for (ix, xx) in (x.start..x.end).enumerate() {
+                        keep.push((f * lh + yy) * lw + xx);
+                        weight.push(y.mask[iy] * x.mask[ix]);
+                    }
+                }
+            }
+            let clip_rows = keep.len();
+            for (i, b) in cond.iter().enumerate() {
+                if keeps(b, y, x) {
+                    keep.push(clip + i);
+                    keepers[i] += 1;
+                }
+            }
+            plans.push(TileRun {
+                keep,
+                clip_rows,
+                frame_rows: (y.end - y.start) * (x.end - x.start),
+                weight,
+                shift: ((y.start * s) as f32, (x.start * s) as f32),
+            });
+        }
+    }
+    for p in &mut plans {
+        let w: Vec<f32> = p.keep[p.clip_rows..].iter().map(|&r| 1.0 / keepers[r - clip] as f32).collect();
+        p.weight.extend(w);
+    }
+    plans
+}
+
+/// The time spans (seconds) of a clip's `lt` latent frames at `fps` (`get_pixel_coords` with
+/// the causal fix), of a reference's at its rate (`fps / temporal`, moved back as
+/// [`reference_positions`] moves it), and of a one-frame guide at frame `k`.
+pub fn clip_times(lt: usize, fps: f32) -> Vec<(f32, f32)> {
+    reference_times(lt, fps, 1)
+}
+
+pub fn reference_times(lt: usize, fps: f32, temporal: usize) -> Vec<(f32, f32)> {
+    let rate = fps / temporal as f32;
+    let shift = (temporal as f32 - 1.0) / fps;
+    let bound = |k: usize| -> f32 {
+        let t = ((k * TIME_SCALE) as f32 + 1.0 - TIME_SCALE as f32).max(0.0) / rate;
+        if temporal != 1 { (t - shift).max(0.0) } else { t }
+    };
+    (0..lt).map(|f| (bound(f), bound(f + 1))).collect()
+}
+
+pub fn guide_times(k: usize, fps: f32) -> Vec<(f32, f32)> {
+    vec![(k as f32 / fps, (k + 1) as f32 / fps)]
+}
+
+/// `TiledDiffusionModel` over `X0Model`: each window's rows of `v` (its clip rows, the
+/// conditioning rows it keeps; their positions moved to the window's origin, the mask's rows of
+/// them) through the transformer with the whole audio stream `a`; the denoised video rows
+/// (`x - t v`, rows `widths.0` wide) summed by the windows' weights (rows no window keeps stay 0,
+/// as the reference's), the audio's averaged.
+pub fn tiled_x0(
+    dit: &super::dit::Dit,
+    v: &super::dit::StreamIn,
+    a: &super::dit::StreamIn,
+    (w, aw): (usize, usize),
+    ptb: &super::dit::Perturb,
+    mask: Option<&super::dit::SelfMask>,
+    tiles: &[TileRun],
+) -> (Vec<f32>, Vec<f32>) {
+    let mut vo = vec![0f32; v.x.len()];
+    let mut ao = vec![0f32; a.x.len()];
+    let x0 = |x: &[f32], vel: &[f32], t: &[f32], w: usize| -> Vec<f32> { (0..x.len()).map(|i| x[i] - vel[i] * t[i / w]).collect() };
+    for tile in tiles {
+        let k = &tile.keep;
+        let tx: Vec<f32> = k.iter().flat_map(|&r| v.x[r * w..(r + 1) * w].iter().copied()).collect();
+        let tt: Vec<f32> = k.iter().map(|&r| v.t[r]).collect();
+        let tt64: Option<Vec<f64>> = v.t64.map(|t| k.iter().map(|&r| t[r]).collect());
+        let tp: Vec<f32> = k
+            .iter()
+            .flat_map(|&r| [v.pos[3 * r], v.pos[3 * r + 1] - tile.shift.0, v.pos[3 * r + 2] - tile.shift.1])
+            .collect();
+        let m = mask.map(|m| m.select(k));
+        let sub = super::dit::StreamIn {
+            x: &tx,
+            t: &tt,
+            sigma: v.sigma,
+            pos: &tp,
+            ctx: v.ctx,
+            keyframe_rows: tile.frame_rows.min(v.keyframe_rows),
+            slot_rows: 0..0,
+            t64: tt64.as_deref(),
+            sigma64: v.sigma64,
+        };
+        let (vv, av) = dit.forward_masked(&sub, a, ptb, m.as_ref());
+        let d = x0(&tx, &vv, &tt, w);
+        for (i, &r) in k.iter().enumerate() {
+            let g = tile.weight[i];
+            for (o, &x) in vo[r * w..(r + 1) * w].iter_mut().zip(&d[i * w..(i + 1) * w]) {
+                *o += x * g;
+            }
+        }
+        let da = x0(a.x, &av, a.t, aw);
+        ao.iter_mut().zip(&da).for_each(|(o, &x)| *o += x);
+    }
+    let n = tiles.len() as f32;
+    ao.iter_mut().for_each(|x| *x /= n);
+    (vo, ao)
+}
+
+/// The boxes (`[t0, t1, y0, y1, x0, x1]`) of a latent grid's rows (`(lh, lw)` per frame of
+/// `times`, frame-major) with height and width times `scale` (a reference's), as [`tile_plan`]
+/// reads them.
+pub fn grid_boxes(times: &[(f32, f32)], (lh, lw): (usize, usize), scale: usize) -> Vec<[f32; 6]> {
+    let s = (super::SPACE_SCALE * scale) as f32;
+    let mut b = Vec::with_capacity(times.len() * lh * lw);
+    for &(t0, t1) in times {
+        for y in 0..lh {
+            for x in 0..lw {
+                b.push([t0, t1, y as f32 * s, (y + 1) as f32 * s, x as f32 * s, (x + 1) as f32 * s]);
+            }
+        }
+    }
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `split_by_size_pinned`'s windows and the trapezoidal masks summing to 1.
+    #[test]
+    fn pinned_windows() {
+        // One window when it fits.
+        assert_eq!(split_pinned(10, 16, 8).len(), 1);
+        // 48 cells in windows of 32 with at least 16 shared: two windows at 0 and 16.
+        let w = split_pinned(48, 32, 16);
+        assert_eq!(w.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(0, 32), (16, 48)]);
+        // 100 cells, windows of 32, 16 shared: the count grows to 5 (origins 0, 17, 34, 51, 68).
+        let w = split_pinned(100, 32, 16);
+        assert_eq!(w.iter().map(|s| s.start).collect::<Vec<_>>(), vec![0, 17, 34, 51, 68]);
+        for n in [48, 100, 33] {
+            let w = split_pinned(n, 32, 16);
+            let mut sum = vec![0f32; n];
+            for s in &w {
+                for (i, m) in s.mask.iter().enumerate() {
+                    sum[s.start + i] += m;
+                }
+            }
+            assert!(sum.iter().all(|v| (v - 1.0).abs() < 1e-6), "{n}: {sum:?}");
+        }
+        let t5 = trapezoid(5, 2, 1);
+        for (a, b) in t5.iter().zip([1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 0.5]) {
+            assert!((a - b).abs() < 1e-7, "{t5:?}");
+        }
+        // The plan: a 2 x 3 grid in windows of 2 x 2 (64 px), a conditioning row over the right column.
+        let t = Tiling { height: 64, width: 64 };
+        // Rows over the right column (kept by the second window alone) and over the middle (both).
+        let p = tile_plan(
+            (1, 2, 3),
+            1.0 / 24.0,
+            &[
+                [0.0, 0.01, 0.0, 64.0, 64.0, 96.0],
+                [0.0, 0.01, 0.0, 32.0, 40.0, 50.0],
+                [0.05, 0.1, 0.0, 64.0, 0.0, 96.0],
+            ],
+            &t,
+        );
+        assert_eq!(p.len(), 2);
+        // (The third starts after the clip: no window keeps it.)
+        assert_eq!(p[0].keep, vec![0, 1, 3, 4, 7]);
+        assert_eq!(p[1].keep, vec![1, 2, 4, 5, 6, 7]);
+        assert_eq!((p[1].clip_rows, p[1].shift), (4, (0.0, 32.0)));
+        assert_eq!((p[0].weight[4], p[1].weight[4], p[1].weight[5]), (0.5, 1.0, 0.5));
+        // The clip rows' weights sum to 1 over the windows.
+        assert_eq!(p[0].weight[1] + p[1].weight[0], 1.0);
+    }
 
     /// The latent mask: area means, the first frame alone, then groups of frames.
     #[test]
