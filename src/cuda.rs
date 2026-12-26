@@ -3546,17 +3546,11 @@ impl CudaBackend {
         } else {
             nvrtc_image_as(src, unit, self.sm, false)?
         };
-        if let Some(d) = &dir
-            && std::fs::create_dir_all(d).is_ok()
-        {
-            // Written under a temporary name, then renamed: a reader sees a whole file.
-            let tmp = d.join(format!("{name}.{}", std::process::id()));
+        if let Some(d) = &dir {
             let mut f = (src.len() as u64).to_le_bytes().to_vec();
             f.extend_from_slice(src.as_bytes());
             f.extend_from_slice(&img);
-            if std::fs::write(&tmp, &f).is_ok() && std::fs::rename(&tmp, d.join(&name)).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            let _ = write_kernel_cache(d, &name, &f);
         }
         self.load_image(&img)
     }
@@ -3571,6 +3565,61 @@ impl CudaBackend {
             "cuModuleLoadData",
         )?;
         Ok(module)
+    }
+}
+
+/// Writes `bytes` as `dir/name` for [`CudaBackend::cached_module_as`] so that a reader sees
+/// either no file or a whole one: written under a temporary name of its own (the process, the
+/// thread, a counter of the process: two threads or processes compiling the same module never
+/// share one), then renamed over `name` (atomic on one file system: the last writer wins, both
+/// wrote the same bytes).
+fn write_kernel_cache(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{name}.{}.{:?}.{}.tmp",
+        std::process::id(),
+        std::thread::current().id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let r = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join(name)));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+#[cfg(test)]
+mod kernel_cache_tests {
+    /// Threads writing the same cache file at once: every write lands, the file is always one
+    /// writer's whole contents, and no temporary file is left behind.
+    #[test]
+    fn concurrent_writes_leave_one_whole_file() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-kcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let payload = |t: usize| -> Vec<u8> { std::iter::repeat_n(t as u8, 256 * 1024 + t).collect() };
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let dir = &dir;
+                s.spawn(move || {
+                    let p = payload(t);
+                    for _ in 0..20 {
+                        // (Windows refuses to rename over a file another thread has open.)
+                        let r = super::write_kernel_cache(dir, "m.bin", &p);
+                        if cfg!(unix) {
+                            r.unwrap();
+                        }
+                        let f = std::fs::read(dir.join("m.bin")).unwrap();
+                        let w = f[0] as usize;
+                        assert!(w < 8 && f == payload(w), "a torn cache file");
+                    }
+                });
+            }
+        });
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["m.bin"], "temporary files left: {names:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
