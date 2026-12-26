@@ -2102,6 +2102,9 @@ impl Pipeline {
         progress: Progress,
     ) -> Result<Video> {
         let c = self.dit.cfg.in_channels;
+        // The transformer's device buffers (its activations) go before the decoders' passes,
+        // which want the memory on a card the transformer's weights leave little of.
+        self.dit.release_device();
         let t3 = Instant::now();
         let (frames_rgb, w, h, n_frames) = if lt == 0 || video_rows.is_empty() {
             (Vec::new(), 0, 0, frames)
