@@ -2118,10 +2118,33 @@ __device__ __forceinline__ void dew_one(const float* a, const float* b, float* o
     else if (kind == 2) out[i] = (v * p0 + b[i] * p1) * p2;
     else { float u = v * p0; out[i] = u / (1.0f + expf(-u)); }
 }
+// Kind 10 (`Op::Fold` of ComfyUI's ConvRot): out = the normalized regular Hadamard transform of a
+// over each group of 256 values (`crate::hadamard::fwht_regular`); a block of 256 threads per
+// group, n a multiple of 256.
+__device__ __forceinline__ void dew_fold256(const float* a, float* out, unsigned int i) {
+    __shared__ float s[256];
+    unsigned int t = threadIdx.x;
+    s[t] = a[i];
+    __syncthreads();
+    for (unsigned int h = 1; h < 256; h *= 4) {
+        if (t < 64) {
+            unsigned int base = (t / h) * 4 * h + t % h;
+            float x0 = s[base], x1 = s[base + h], x2 = s[base + 2 * h], x3 = s[base + 3 * h];
+            float u = x0 + x1 + x2 + x3;
+            s[base] = u - 2.f * x3, s[base + h] = u - 2.f * x2, s[base + 2 * h] = u - 2.f * x1, s[base + 3 * h] = u - 2.f * x0;
+        }
+        __syncthreads();
+    }
+    out[i] = s[t] * 0.0625f;
+}
 extern "C" __global__ void dew(const float* a, const float* b, float* out, unsigned int n, unsigned int kind, float p0, float p1, float p2) {
     PDL_GO();
     PDL_WAIT();
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (kind == 10) {
+        dew_fold256(a, out, i);
+        return;
+    }
     if (i >= n) return;
     dew_one(a, b, out, n, kind, p0, p1, p2, i);
 }
@@ -2261,6 +2284,10 @@ extern "C" __global__ void dew_t(const float* a, const float* b, float* out, uns
                                  float p2, unsigned int as, unsigned int bs, unsigned int os) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     size_t t = blockIdx.y;
+    if (kind == 10) {
+        dew_fold256(a + t * as, out + t * os, i);
+        return;
+    }
     if (i >= n) return;
     dew_one(a + t * as, b + t * bs, out + t * os, n, kind, p0, p1, p2, i);
 }

@@ -575,6 +575,10 @@ impl<'a> Dit<'a> {
         let Some(be) = crate::gpu::active() else { return false };
         let twins = self.device_twins();
         let Some(model) = twins.model(self, !self.exact_attention) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!("[ltx: a layer of the transformer has no form the {} session takes (its format, or device memory short): the CPU runs the blocks]", be.name())
+            });
             return false;
         };
         let (d, ad) = (self.cfg.dim(), self.cfg.audio_dim());

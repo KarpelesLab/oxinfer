@@ -5123,6 +5123,21 @@ impl CudaBackend {
                             lora,
                         });
                     }
+                    // ComfyUI's ConvRot input rotation (regular Hadamard over groups of 256): an
+                    // elementwise op of kind 10, a block per group.
+                    Op::Fold { x, out, n, fold }
+                        if fold.regular && fold.signs.is_empty() && fold.perm.is_none() && fold.block == 256 && n.is_multiple_of(256) =>
+                    {
+                        ops.push(COp::Ew {
+                            f: self.func("dew")?,
+                            a: byte(x),
+                            b: byte(x),
+                            out: byte(out),
+                            n: n as u32,
+                            kind: 10,
+                            p: [0.0; 3],
+                        })
+                    }
                     Op::Steer { .. } | Op::NeuronEdit { .. } | Op::Fold { .. } => return None,
                     // (A norm or a conv of another shape than the kernels'.)
                     Op::Norm { .. } | Op::GdnConv { .. } => return None,
