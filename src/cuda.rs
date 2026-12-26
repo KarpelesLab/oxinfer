@@ -650,6 +650,22 @@ pub(crate) fn host_states() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
+/// Whether the weights of a whole-pass session that asks for views ([`crate::gpu::with_weight_views`]:
+/// LTX's transformer) are read where the host has them (the mapped file's pages, locked) rather
+/// than copied into device allocations: on a unified-memory device whose GPU walks the host's
+/// page tables (a DGX Spark's GB10). The same speed as the copies (two full-size blocks of
+/// LTX-2.3 over 6144 + 126 rows: 0.49-0.55 s a forward either way, the first one 0.60-0.63 s
+/// against 0.69-0.73 s), without their memory. `OXINFER_CUDA_WEIGHTS_IN_PLACE=0` copies them.
+/// Bytes of weights made views by [`CudaBackend::view_weight`] (for `--profile`).
+static VIEW_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn weights_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    integrated()
+        && HOST_PAGES.load(Ordering::Relaxed)
+        && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_WEIGHTS_IN_PLACE").map_or(true, |v| v != "0"))
+}
+
 /// Whether decode plans take the layers of a streamed model that are not resident as streamed
 /// units (`crate::gpu::decode::Graph::units`): their matrices read in place from the mapped
 /// file's pages, each unit entered before its kernels launch and left once they ran, as Metal
@@ -2848,6 +2864,36 @@ impl CudaBackend {
         })
     }
 
+    /// A weight as [`Self::host_weight`] describes it, its pages locked ([`Self::pin_ranges`]):
+    /// what the kernels of a unified-memory device read in place of a device copy
+    /// ([`weights_in_place`]). None where `host_weight` declines or the lock is refused; the
+    /// ranges locked.
+    fn view_weight(&self, w: &WeightRef) -> Option<(CudaWeight, Vec<(usize, usize)>)> {
+        let cw = self.host_weight(w)?;
+        let main = match w {
+            WeightRef::Bf16(v) => (v.as_ptr() as usize, v.len() * 2),
+            WeightRef::Q8(m) => (m.q.as_ptr() as usize, m.q.len()),
+            WeightRef::Q4(m) => (m.q.as_ptr() as usize, m.q.len()),
+            WeightRef::Gguf(m) => (m.data.as_ptr() as usize, m.data.len()),
+        };
+        let mut ranges = vec![main];
+        match w {
+            WeightRef::Q8(m) => ranges.push((m.scales.as_ptr() as usize, m.scales.len() * 4)),
+            WeightRef::Q4(m) => {
+                ranges.push((m.scales.as_ptr() as usize, m.scales.len() * 2));
+                if let Some(o) = &m.offsets {
+                    ranges.push((o.v.as_ptr() as usize, o.v.len() * 2));
+                }
+            }
+            _ => {}
+        }
+        if !self.pin_ranges(&ranges) {
+            return None;
+        }
+        VIEW_BYTES.fetch_add(ranges.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+        Some((cw, ranges))
+    }
+
     /// A weight matrix as [`Self::upload_weight`] describes it, but over the host's own memory
     /// (no copy): for streamed units ([`stream_units`]), whose kernels read the mapped file's
     /// pages through the host's page tables. None for what has no device kernels, as there, and
@@ -3795,13 +3841,21 @@ fn check(cu: &Cu, rc: c_int, what: &str) -> Result<()> {
     Err(anyhow!("{what}: {text}"))
 }
 
-/// A device weight, freed when its model drops it (with the context to make current for that).
-struct CudaWeightBox(CudaWeight, std::sync::Arc<Cu>, *mut c_void);
+/// A device weight, freed when its model drops it (with the context to make current for that);
+/// or, with the host ranges it reads (`3`, [`CudaBackend::view_weight`]), a view of the host's
+/// memory, whose pages are unlocked instead.
+struct CudaWeightBox(CudaWeight, std::sync::Arc<Cu>, *mut c_void, Option<Vec<(usize, usize)>>);
 unsafe impl Send for CudaWeightBox {}
 unsafe impl Sync for CudaWeightBox {}
 
 impl Drop for CudaWeightBox {
     fn drop(&mut self) {
+        if let Some(ranges) = &self.3 {
+            if let Some(be) = crate::gpu::installed().and_then(|b| b.as_any()?.downcast_ref::<CudaBackend>()) {
+                be.unpin_ranges(ranges);
+            }
+            return;
+        }
         if unsafe { self.1.cuCtxSetCurrent(self.2) } != 0 {
             return;
         }
@@ -4482,6 +4536,10 @@ impl Backend for CudaBackend {
             flux::ltx::report(),
             flux::ltx::voc::report(),
             crate::cuda_vae::ltx::report(),
+            match VIEW_BYTES.load(Ordering::Relaxed) {
+                0 => None,
+                b => Some(format!("{} MB of weights read in place (no device copy)", b >> 20)),
+            },
         ]
         .into_iter()
         .flatten()
@@ -4548,7 +4606,13 @@ impl Backend for CudaBackend {
         if !self.bind() {
             return None;
         }
-        Some(Box::new(CudaWeightBox(self.upload_weight(w)?, self.cu.clone(), self.ctx)))
+        if crate::gpu::weight_views()
+            && weights_in_place()
+            && let Some((cw, ranges)) = self.view_weight(w)
+        {
+            return Some(Box::new(CudaWeightBox(cw, self.cu.clone(), self.ctx, Some(ranges))));
+        }
+        Some(Box::new(CudaWeightBox(self.upload_weight(w)?, self.cu.clone(), self.ctx, None)))
     }
 
     fn conv2d(&self, x: &[f32], g: &crate::gpu::ConvGeom, norm: Option<&crate::gpu::NormSpec>, job: &mut Job) -> bool {

@@ -511,7 +511,7 @@ impl<'a> Dit<'a> {
         }
         let be = crate::gpu::active()?;
         let twins = self.device_twins();
-        let blocks = twins.connector(c)?;
+        let blocks = crate::gpu::with_weight_views(|| twins.connector(c))?;
         let (x, pe) = c.input(feats, total);
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if sess.is_none() {
@@ -574,7 +574,7 @@ impl<'a> Dit<'a> {
         }
         let Some(be) = crate::gpu::active() else { return false };
         let twins = self.device_twins();
-        let Some(model) = twins.model(self, !self.exact_attention) else {
+        let Some(model) = crate::gpu::with_weight_views(|| twins.model(self, !self.exact_attention)) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 eprintln!("[ltx: a layer of the transformer has no form the {} session takes (its format, or device memory short): the CPU runs the blocks]", be.name())

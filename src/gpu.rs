@@ -1452,6 +1452,31 @@ pub fn distrusted() -> bool {
 
 thread_local! {
     static CPU_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WEIGHT_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the weight uploads it makes on this thread allowed to be views of the host's
+/// memory where the backend reads that in place (a unified-memory CUDA device: the mapped
+/// file's pages locked and read by the kernels, no device copy; others copy as always). For
+/// whole-pass sessions whose layers live as long as their model (LTX's transformer).
+pub(crate) fn with_weight_views<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WEIGHT_VIEWS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(WEIGHT_VIEWS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread is inside [`with_weight_views`].
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn weight_views() -> bool {
+    WEIGHT_VIEWS.with(|c| c.get())
 }
 
 /// Runs `f` as if no backend were active on this thread ([`active`] is None there): its
