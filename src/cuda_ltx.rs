@@ -305,6 +305,18 @@ impl Drop for CudaLtx {
     }
 }
 
+/// The session's kernels (`minimax_h3/cuda.cu`'s flash attention and helpers, `cuda_ltx.cu`).
+fn module(be: &CudaBackend) -> Option<*mut c_void> {
+    let src = format!("{}\n{}", include_str!("minimax_h3/cuda.cu"), include_str!("cuda_ltx.cu"));
+    match be.cached_module(&src, "ltx-{sm}", "ltx.cu") {
+        Ok(m) => Some(m),
+        Err(e) => {
+            note(&format!("its kernels did not compile: {e}"));
+            None
+        }
+    }
+}
+
 fn attn_layers<'l, 'a>(a: &'l LtxAttn<'a>) -> [&'l Lin<'a>; 4] {
     [&a.q, &a.k, &a.v, &a.o]
 }
@@ -314,14 +326,7 @@ impl CudaLtx {
         if !be.bind() {
             return None;
         }
-        let src = format!("{}\n{}", include_str!("minimax_h3/cuda.cu"), include_str!("cuda_ltx.cu"));
-        let module = match be.cached_module(&src, "ltx-{sm}", "ltx.cu") {
-            Ok(m) => m,
-            Err(e) => {
-                note(&format!("its kernels did not compile: {e}"));
-                return None;
-            }
-        };
+        let module = module(be)?;
         let get = |name: &str| -> Option<F> {
             let c = CString::new(name).ok()?;
             let mut f = std::ptr::null_mut();
@@ -1367,6 +1372,9 @@ impl LtxSession for CudaLtx {
         }
     }
 }
+
+#[path = "cuda_ltx_voc.rs"]
+pub(in crate::cuda) mod voc;
 
 #[cfg(test)]
 #[path = "cuda_ltx_tests.rs"]

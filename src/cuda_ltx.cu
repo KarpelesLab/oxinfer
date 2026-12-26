@@ -277,3 +277,69 @@ extern "C" __global__ void __launch_bounds__(512) lt_attn_half(AttP p, u32 nq, u
 extern "C" __global__ void __launch_bounds__(256) lt_attn_split(AttP p, u32 nq, u32 nk) { flash_body<128, 3>(p, 0, nq, 0, nk); }
 extern "C" __global__ void __launch_bounds__(512) lt_attn_half64(AttP p, u32 nq, u32 nk) { flash_body<64, 1, 128>(p, 0, nq, 0, nk); }
 extern "C" __global__ void __launch_bounds__(256) lt_attn_split64(AttP p, u32 nq, u32 nk) { flash_body<64, 3>(p, 0, nq, 0, nk); }
+
+// ---- LTX's vocoder (`cuda_ltx_voc.rs`): signals are f32 rows of `c` channels, `t` steps after a
+// guard of `g` zero rows (and as many after).
+
+// A layer's input steps relative to its output step, one per tap.
+struct LvOffs {
+    u32 taps;
+    int off[16];
+};
+
+// out[s][j c + ch] = x[g + s + off[j]][ch] for the t steps s (im2col of a 1-D convolution).
+// One thread per output value.
+extern "C" __global__ void __launch_bounds__(256) lb_cols(const float* x, u32 c, u32 g, u32 t, LvOffs o, float* out) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    u64 w = (u64)o.taps * c;
+    if (i >= (u64)t * w) return;
+    u32 s = (u32)(i / w), k = (u32)(i % w), j = k / c, ch = k % c;
+    out[i] = x[(u64)((int)(g + s) + o.off[j]) * c + ch];
+}
+
+// The anti-aliased SnakeBeta activation (`lb_act` of metal_ltx.metal): x (t steps of c channels
+// after g guard rows) upsampled 2x by `filt[0..k]`, x + 1 / beta sin^2(alpha x), downsampled by
+// `filt[k..2k]`; into out's rows (guard rows zero). One thread per value of `rows` rows.
+extern "C" __global__ void __launch_bounds__(256) lb_act(const float* x, float* out, const float* ab, const float* filt, u32 t, u32 g, u32 c, u32 k, u32 rows) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    u32 row = (u32)(i / c), ch = (u32)(i % c);
+    if (row >= rows) return;
+    if (row < g || row >= g + t) {
+        out[i] = 0.f;
+        return;
+    }
+    int s = (int)(row - g);
+    int kk = (int)k, pad = kk / 2 - 1, pad_left = pad * 2 + (kk - 2) / 2, tt = (int)t;
+    float alpha = ab[ch], inv = ab[c + ch];
+    const float* up = filt;
+    const float* down = filt + k;
+    const float* xc = x + (u64)g * c + ch;
+    float acc = 0.f;
+    for (int j = 0; j < kk; j++) {
+        int m = min(max(2 * s + j - pad, 0), 2 * tt - 1);
+        int n = m + pad_left;
+        float u = 0.f;
+        for (int q = n % 2; q < kk; q += 2) {
+            int src = min(max((n - q) / 2 - pad, 0), tt - 1);
+            u += up[q] * xc[(u64)src * c];
+        }
+        float sv = sinf(alpha * u);
+        acc += down[j] * (u + inv * sv * sv);
+    }
+    out[i] = acc;
+}
+
+// y[r][ch] += bias[ch] (+ add[r][ch]) over `rows` rows of c (y and add rows c apart).
+extern "C" __global__ void __launch_bounds__(256) lb_bias(float* y, const float* bias, const float* add, u32 c, u32 rows) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (u64)rows * c) return;
+    float v = y[i] + bias[i % c];
+    if (add) v += add[i];
+    y[i] = v;
+}
+
+// y = (a + b + c) / 3 over n values (the mean of a stage's AMP blocks).
+extern "C" __global__ void __launch_bounds__(256) lb_mean3(const float* a, const float* b, const float* c, float* y, u64 n) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] = (a[i] + b[i] + c[i]) * (1.f / 3.f);
+}

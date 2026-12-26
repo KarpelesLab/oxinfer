@@ -251,5 +251,24 @@ fn ltx_vae_passes_match_cpu() {
     println!("spatial upsampler: {e:.2e}");
     assert!(e < 1e-4 && e > 0.0, "upsampler: {e:.2e}");
     assert_eq!(passes(), n0 + 3, "a device pass did not run");
+
+    // The vocoder (and its bandwidth extension) on random mel frames.
+    let af = ModelFiles::open_file(&dir.join(crate::ltx::files::AUDIO_VAE), false).unwrap();
+    let adec = crate::ltx::audio::AudioDecoder::load(&af).unwrap();
+    let voc = crate::ltx::audio::Vocoder::load(&af).unwrap();
+    let t_mel = 40;
+    let mel = r.v(t_mel * 2 * adec.mel_bins, 1.0);
+    let n0 = super::voc::PASSES.load(std::sync::atomic::Ordering::Relaxed);
+    let cpu = crate::gpu::on_cpu(|| voc.forward(&mel, t_mel)).concat();
+    let dev = voc.forward(&mel, t_mel).concat();
+    assert!(
+        super::voc::PASSES.load(std::sync::atomic::Ordering::Relaxed) > n0,
+        "the vocoder's device pass did not run"
+    );
+    let e = rel_l2(&dev, &cpu);
+    println!("vocoder: {e:.2e} ({} samples)", dev.len());
+    // (The device's layers are bf16 copies of the tiny file's float32 weights: 4e-3 of that
+    // rounding; the release's weights are bf16 already.)
+    assert!(e < 2e-2 && e > 0.0, "vocoder: {e:.2e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
