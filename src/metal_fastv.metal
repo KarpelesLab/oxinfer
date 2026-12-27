@@ -4,10 +4,10 @@
 // single-token kernels' arithmetic, so a token's results depend (in rounding) on the batch.
 //
 // y[t] = W x[t] for up to TT tokens (x and y rows `q.sx` / `q.sy` floats apart) on 8x8 simdgroup
-// matrices (f32). A threadgroup takes FV_R = 32 rows; its 4 SIMD-groups split the rows' 32-value
-// blocks (SIMD-group s takes blocks s, s + 4, ...) and multiply (4 row tiles) x (TT / 8 token
+// matrices (f32). A threadgroup takes FV_R = 32 rows; its KSG SIMD-groups (4 or 8) split the rows'
+// 32-value blocks (SIMD-group s takes blocks s, s + KSG, ...) and multiply (4 row tiles) x (TT / 8 token
 // tiles) per 8-value K-tile, the weights dequantized straight into the lanes' matrix fragments
-// (no threadgroup staging), each weight read once for all the tokens. The four partial sums are
+// (no threadgroup staging), each weight read once for all the tokens. The KSG partial sums are
 // reduced through threadgroup memory and written by `mode` as the single-token kernels do (store,
 // add, SiLU / GELU pair, gated add). An 8-token pass costs ~1.1-1.4 single-token passes.
 #pragma clang fp reassociate(on)
@@ -135,7 +135,7 @@ inline float4 fv_x4(device const float* x, uint t, uint ntok, uint sx, uint xo) 
     device const float* p = x + (ulong)t * sx + xo;
     return float4(p[0], p[2], p[4], p[6]);
 }
-template <typename W, int TT>
+template <typename W, int TT, int KSG>
 inline void fv_body(W w, W w2, device const float* x, device float* y, constant MVK& q, uint tg, uint sg, uint lane,
                      threadgroup float* red, device const float* gate) {
     constant MV& p = q.m;
@@ -151,7 +151,7 @@ inline void fv_body(W w, W w2, device const float* x, device float* y, constant 
     simdgroup_float8x8 c00(0.f), c10(0.f), c20(0.f), c30(0.f), c01(0.f), c11(0.f), c21(0.f), c31(0.f);
     simdgroup_float8x8 d00(0.f), d10(0.f), d20(0.f), d30(0.f), d01(0.f), d11(0.f), d21(0.f), d31(0.f);
     simdgroup_float8x8 a0, a1, a2, a3, b0, b1;
-    for (uint b = sg; b < nblk; b += 4) {
+    for (uint b = sg; b < nblk; b += KSG) {
         float4 w0l, w0h, w1l, w1h, w2l, w2h, w3l, w3h;
         fv_load8(w, rows[0], b, pa, w0l, w0h);
         fv_load8(w, rows[1], b, pa, w1l, w1h);
@@ -183,11 +183,11 @@ inline void fv_body(W w, W w2, device const float* x, device float* y, constant 
     uint tid = sg * 32 + lane;
     uint r = tid % FV_R, o = r0 + r;
     if (o >= p.n_out) return;
-    for (uint t = tid / FV_R; t < q.ntok; t += 128 / FV_R) {
+    for (uint t = tid / FV_R; t < q.ntok; t += 32 * KSG / FV_R) {
         float a = 0.f, bb = 0.f;
-        for (uint s = 0; s < 4; s++) a += red[s * (2 * TT * FV_R) + t * FV_R + r];
+        for (uint s = 0; s < KSG; s++) a += red[s * (2 * TT * FV_R) + t * FV_R + r];
         if (pair)
-            for (uint s = 0; s < 4; s++) bb += red[s * (2 * TT * FV_R) + TT * FV_R + t * FV_R + r];
+            for (uint s = 0; s < KSG; s++) bb += red[s * (2 * TT * FV_R) + TT * FV_R + t * FV_R + r];
         device float* yo = y + (ulong)t * q.sy + o;
         if (p.mode == 0) *yo = a;
         else if (p.mode == 1) *yo += a;
@@ -208,11 +208,11 @@ kernel void NAME(device const uchar* wb [[buffer(0)]], device const uchar* sb [[
 // NAME, weight type, its constructor from (data, scales, offsets, row bytes) of one matrix, the
 // tile element type (float or half) and token capacity.
 // NAME, weight type, its constructor from (data, scales, offsets, row bytes) of one matrix, and
-// token capacity. Threadgroup memory: the partial sums of 4 SIMD-groups, two matrices for a pair.
-#define FV_INST(NAME, W, MAKE, TT) \
-FV_SIG(NAME) { threadgroup float red[4 * 2 * TT * FV_R]; constant MV& p = q.m; \
+// token capacity. Threadgroup memory: the partial sums of KSG SIMD-groups, two matrices for a pair.
+#define FV_INST(NAME, W, MAKE, TT, KSG) \
+FV_SIG(NAME) { threadgroup float red[KSG * 2 * TT * FV_R]; constant MV& p = q.m; \
     W w = MAKE(wb, sb, ob, p.w_off, p.s_off, p.o_off); W w2 = MAKE(wb2, sb2, ob2, p.w2_off, p.s2_off, p.o2_off); \
-    fv_body<W, TT>(w, w2, x, y, q, tg, sg, lane, red, gate); }
+    fv_body<W, TT, KSG>(w, w2, x, y, q, tg, sg, lane, red, gate); }
 #define FV_MK_BF(W, S, O, WO, SO, OO) BfW{ (device const ushort*)((W) + (WO)), p.n_in }
 #define FV_MK_Q8(W, S, O, WO, SO, OO) Q8W{ (device const char*)((W) + (WO)), (device const float*)((S) + (SO)), p.n_in / 32, p.n_in }
 #define FV_MK_Q4(W, S, O, WO, SO, OO) Q4W{ (W) + (WO), (device const half*)((S) + (SO)), p.n_in / 32, p.n_in / 2 }

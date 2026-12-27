@@ -816,9 +816,11 @@ pub(crate) fn shader_tail() -> String {
             let _ = writeln!(s, "#define {mk}(W, S, O, WO, SO, OO) {w}{{ {{ (W) + (WO), p.gpr }} }}");
         }
         for tt in MVK_TOKENS {
-            let _ = writeln!(s, "FV_INST({}, {w}, {mk}, {tt})", fv_name(f, false, tt));
-            if f == MvFmt::Q4 {
-                let _ = writeln!(s, "FV_INST({}, Q4A, FV_MK_Q4A, {tt})", fv_name(f, true, tt));
+            for ksg in FV_KSG.into_iter().filter(|&k| fv_ksg_fits(k, tt)) {
+                let _ = writeln!(s, "FV_INST({}, {w}, {mk}, {tt}, {ksg})", fv_name(f, false, tt, ksg));
+                if f == MvFmt::Q4 {
+                    let _ = writeln!(s, "FV_INST({}, Q4A, FV_MK_Q4A, {tt}, {ksg})", fv_name(f, true, tt, ksg));
+                }
             }
         }
     }
@@ -877,11 +879,12 @@ impl MetalBackend {
 
     /// The fast matmul of a weight for up to `tt` tokens (one of [`MVK_TOKENS`]), and its rows
     /// per threadgroup.
-    fn fv_pipe(&self, w: &MvWeight, tt: usize) -> Option<(Id, usize)> {
+    fn fv_pipe(&self, w: &MvWeight, tt: usize) -> Option<(Id, usize, usize)> {
         if !FV_FORMATS.contains(&w.fmt) {
             return None;
         }
-        Some((self.named_pipeline(&fv_name(w.fmt, w.gk != 0, tt))?, FV_ROWS))
+        let ksg = fv_ksg(w.n_out, tt);
+        Some((self.named_pipeline(&fv_name(w.fmt, w.gk != 0, tt, ksg))?, FV_ROWS, 32 * ksg))
     }
 }
 
@@ -1770,10 +1773,42 @@ fn fv_m3_from(n_out: usize) -> Option<usize> {
 }
 
 /// The fast verification matmul of a format (affine: oxinfer Q4 with MLX offsets) for up to `tt`
-/// tokens (one of [`MVK_TOKENS`]).
-fn fv_name(f: MvFmt, affine: bool, tt: usize) -> String {
-    format!("fv_{}{}_{tt}", f.name(), if affine { "a" } else { "" })
+/// tokens (one of [`MVK_TOKENS`]), its rows' blocks split over `ksg` SIMD-groups (one of
+/// [`FV_KSG`]).
+fn fv_name(f: MvFmt, affine: bool, tt: usize, ksg: usize) -> String {
+    let k = if ksg == 4 { String::new() } else { format!("_k{ksg}") };
+    format!("fv_{}{}_{tt}{k}", f.name(), if affine { "a" } else { "" })
 }
+
+/// SIMD-groups splitting a fast verification matmul's rows (`KSG` in the shader).
+const FV_KSG: [usize; 2] = [4, 8];
+
+/// Whether the partial sums of `ksg` SIMD-groups for `tt` tokens fit in threadgroup memory.
+fn fv_ksg_fits(ksg: usize, tt: usize) -> bool {
+    ksg * 2 * tt * FV_ROWS * 4 <= 32768
+}
+
+/// The SIMD-groups splitting each row of a fast verification matmul of `n_out` rows for up to
+/// `tt` tokens: on M3-class GPUs 8 below [`FV_KSG_ROWS`] rows, whose threadgroups of 32 rows
+/// are few for the GPU (`decode_mvk_bench`, M3 Ultra, Q4_K at 8 tokens, 4 / 8 SIMD-groups:
+/// Muse Glimmer's 6656 x 19968 down projections 294.6 / 252.8 us, 4096 x 6656 92.6 / 63.5,
+/// 6656 x 4096 57.6 / 51.7; its 19968 x 6656 pairs 227.9 / 226.0, so they keep 4; 16
+/// SIMD-groups were slower), else 4. `OXINFER_FV_KSG=n` sets it where it fits.
+fn fv_ksg(n_out: usize, tt: usize) -> usize {
+    static OVER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let over = *OVER.get_or_init(|| {
+        std::env::var("OXINFER_FV_KSG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|k| FV_KSG.contains(k))
+    });
+    let m3 = crate::metal::gpu_class() == crate::metal::GpuClass::M3;
+    let k = over.unwrap_or(if m3 && n_out < FV_KSG_ROWS { 8 } else { 4 });
+    if fv_ksg_fits(k, tt) { k } else { 4 }
+}
+
+/// See [`fv_ksg`].
+const FV_KSG_ROWS: usize = 16384;
 
 /// Whether fast plans use the fast matmuls (`OXINFER_FAST_KERNELS=0` keeps the exact multi-token
 /// kernels in them, for measurements).
@@ -5694,14 +5729,14 @@ impl MetalBackend {
                     // M3-class GPUs: the exact kernels where the fast one's 32-row threadgroups
                     // are too few to fill the GPU, or the step too short (see `fv_m3_from`).
                     let fv = match (fv, fv_m3_from(n_out)) {
-                        (Some((p, rows)), Some(from)) if from > 1 => {
+                        (Some((p, rows, th)), Some(from)) if from > 1 => {
                             match self.mvk_pipes(mw.fmt, n_out, n_in, ks, tokens.min(tt), mw2.is_some()) {
                                 Some(MvkPipe::Exact(e)) if from > MVK_MIXED + 1 => Some(MvkPipe::Exact(e)),
-                                Some(MvkPipe::Exact(e)) => Some(MvkPipe::Mixed(std::array::from_fn(|c| e[c]), (p, rows, 128), from)),
-                                _ => Some(MvkPipe::Fast(p, rows, 128)),
+                                Some(MvkPipe::Exact(e)) => Some(MvkPipe::Mixed(std::array::from_fn(|c| e[c]), (p, rows, th), from)),
+                                _ => Some(MvkPipe::Fast(p, rows, th)),
                             }
                         }
-                        (fv, _) => fv.map(|(p, rows)| MvkPipe::Fast(p, rows, 128)),
+                        (fv, _) => fv.map(|(p, rows, th)| MvkPipe::Fast(p, rows, th)),
                     };
                     let t = match fv {
                         Some(p) => Some((p, ts(x) as u32, ts(y) as u32, gate.map_or(0, ts) as u32)),
@@ -14570,7 +14605,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn encode_fv(
         e: &FastEnc,
-        (pipe, rows): (Id, usize),
+        (pipe, rows, threads): (Id, usize, usize),
         w: &MvWeight,
         w2: Option<&MvWeight>,
         mode: MvMode,
@@ -14614,7 +14649,7 @@ mod tests {
         e.buf(w.offs, 0, 7);
         e.buf(w2.offs, 0, 8);
         e.buf(gate.0, gate.1, 9);
-        e.dispatch((w.n_out.div_ceil(rows), 1), 128);
+        e.dispatch((w.n_out.div_ceil(rows), 1), threads);
     }
 
     /// The fast verification matmuls agree with the single-token kernels up to rounding (they
