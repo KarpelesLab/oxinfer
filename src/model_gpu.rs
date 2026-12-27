@@ -1204,6 +1204,72 @@ impl<'a> Model<'a> {
         self.decode_chained(sess, first, max, None, on)
     }
 
+    /// [`Self::decode_greedy`] that also appends to `feats` the residual streams entering
+    /// `layers` of each kept pass (as [`crate::dspark::Target::forward_feats`] of one token): a
+    /// DSpark drafter's plain rounds chained as plain decoding is, on the one-token plan its
+    /// verification of one token runs (the same kernels, so the same tokens and features).
+    /// None (the session and `feats` untouched) where the plan does not chain with captures.
+    pub fn decode_greedy_feats(
+        &self,
+        sess: &mut Session,
+        first: u32,
+        max: usize,
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
+        if layers.is_empty()
+            || layers.contains(&0)
+            || !crate::gpu::decode_chain_enabled()
+            || !self.gpu_decode_on()
+            || crate::gpu::decode::check()
+            || self.stream.is_some()
+            || self.hybrid().is_some()
+            || sess.iv.active()
+            || !sess.capture.is_empty()
+            || self.cfg.bidirectional()
+        {
+            return None;
+        }
+        let mut cap: Vec<usize> = layers.iter().map(|&l| l - 1).collect();
+        cap.sort_unstable();
+        cap.dedup();
+        let plan = self.gpu_multi_plan(&cap, 1, false)?;
+        let rope = |pos: usize| {
+            let mut cs = Vec::new();
+            for f in [&self.inv_freq_sliding, &self.inv_freq_full] {
+                let (c, s) = crate::kernels::rope_tables(&[pos], f);
+                cs.extend_from_slice(&c);
+                cs.extend_from_slice(&s);
+            }
+            cs
+        };
+        let mut kv: Vec<&mut LayerCache> = sess.caches.iter_mut().flatten().collect();
+        let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+        let g = crate::gpu::decode::Greedy {
+            pos: sess.pos,
+            first,
+            max,
+            rope_cs: &rope,
+            kv: &mut kv,
+            states: &mut [],
+            states_kept: false,
+            on,
+        };
+        let mut captured = Vec::new();
+        let n = plan.greedy_capture(&mut sess.gpu, g, &mut captured)?;
+        sess.pos += n;
+        let (h, nf, nc) = (self.cfg.hidden_size, layers.len(), cap.len());
+        feats.reserve(n * nf * h);
+        for j in 0..n {
+            for &l in layers {
+                let ci = cap.binary_search(&(l - 1)).unwrap();
+                feats.extend_from_slice(&captured[(j * nc + ci) * h..(j * nc + ci + 1) * h]);
+            }
+        }
+        Some(n)
+    }
+
     /// [`Self::decode_greedy`] for the sampling `samp` ([`crate::generate::TextLm::decode_sampled`]):
     /// exactly the tokens and caches of one-token GPU steps with the host's sampler.
     pub fn decode_sampled(

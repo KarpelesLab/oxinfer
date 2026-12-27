@@ -4670,6 +4670,10 @@ struct ChainDev {
     /// the third.
     alt: Vec<Id>,
     alt2: Vec<Id>,
+    /// A plan with captured values ([`Graph::capture`]): the arena byte offset of two copies of
+    /// them, pass k's in copy k % 2 ([`MetalPlan::greedy_capture`]: the host reads pass k's
+    /// while pass k + 1, which writes the plan's own capture rows, may already run).
+    cap: Option<usize>,
 }
 
 /// Positions of KV room a chain makes ahead of its passes (more as it grows).
@@ -7748,6 +7752,11 @@ impl MetalBackend {
                 total += 256;
                 let part = total / 4;
                 total += (2 * vocab.div_ceil(1024) * 4).next_multiple_of(256);
+                let cap = g.capture.map(|(_, n)| {
+                    let o = total;
+                    total += (2 * n * 4).next_multiple_of(256);
+                    o
+                });
                 let new_len: MsgNewBufLen = self.o.msg_send();
                 let (mut alt, mut alt2) = (Vec::with_capacity(g.states.len()), Vec::with_capacity(g.states.len()));
                 for &n in &g.states {
@@ -7771,6 +7780,7 @@ impl MetalBackend {
                     logits: (byte(lv) / 4, vocab),
                     alt,
                     alt2,
+                    cap,
                 })
             })(),
             _ => None,
@@ -11764,7 +11774,11 @@ impl MetalPlan<'_> {
 
 impl DecodePlan for MetalPlan<'_> {
     fn greedy(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy) -> Option<usize> {
-        self.greedy_impl(slot, g)
+        self.greedy_impl(slot, g, None)
+    }
+
+    fn greedy_capture(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy, capture: &mut Vec<f32>) -> Option<usize> {
+        self.greedy_impl(slot, g, Some(capture))
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
@@ -12255,9 +12269,16 @@ impl MetalPlan<'_> {
     /// alternate between the host's copy (read by even passes) and the plan's second one (read by
     /// odd passes), so that a pass queued past a stop leaves the kept passes' states untouched;
     /// they end in the host's copy.
-    fn greedy_impl(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy) -> Option<usize> {
+    fn greedy_impl(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy, mut capture: Option<&mut Vec<f32>>) -> Option<usize> {
         use crate::generate::Chain;
         let ch = self.chain.as_ref()?;
+        // Captured values: the plan's capture rows, copied at the end of each pass to the
+        // pass's copy (`ChainDev::cap`).
+        let cap = match (&capture, ch.cap, self.capture) {
+            (None, ..) => None,
+            (Some(_), Some(c), Some((off, n))) => Some((c, off, n)),
+            _ => return None,
+        };
         let crate::gpu::decode::Greedy {
             pos: pos0,
             first,
@@ -12349,6 +12370,13 @@ impl MetalPlan<'_> {
                             tok: (ch.tok + k % 2) as u32,
                         };
                         e.barrier();
+                        if let Some((c, off, n)) = cap {
+                            e.pipe(ch.copy);
+                            e.buf(arena, off, 0);
+                            e.buf(arena, c + (k % 2) * n * 4, 1);
+                            e.bytes(&(n as u32), 2);
+                            e.dispatch_flat(n, 1, 256);
+                        }
                         e.pipe(ch.amax_part);
                         e.buf(arena, 0, 0);
                         e.bytes(&ap, 1);
@@ -12434,6 +12462,12 @@ impl MetalPlan<'_> {
                 unsafe { m.push_to(f, c, pos, 1, row) };
                 m.synced = pos + 1;
                 c.kept = c.len;
+            }
+            if let (Some(out), Some((c, _, n))) = (capture.as_deref_mut(), cap) {
+                // SAFETY: pass k has completed; pass k + 1 writes the other copy, and pass k + 2,
+                // which writes this one, is queued only after `on` below.
+                let src = unsafe { std::slice::from_raw_parts(base.add(c + (k % 2) * n * 4) as *const f32, n) };
+                out.extend_from_slice(src);
             }
             // SAFETY: pass k has completed; pass k + 1 writes the other slot.
             match on(pass_chose(unsafe { *slot_ptr(k) }, self.logits.map_or(0, |l| l.1))) {

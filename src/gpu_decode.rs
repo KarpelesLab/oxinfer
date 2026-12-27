@@ -1827,6 +1827,12 @@ pub trait DecodePlan: Send + Sync {
     fn greedy(&self, _slot: &mut Slot, _g: Greedy) -> Option<usize> {
         None
     }
+    /// [`DecodePlan::greedy`] on a plan of a graph with captured values ([`Graph::capture`]):
+    /// each kept pass's values (as a one-token [`Step::capture`] gives them, `n` floats a pass)
+    /// appended to `capture` in order. None (nothing run) when the plan cannot.
+    fn greedy_capture(&self, _slot: &mut Slot, _g: Greedy, _capture: &mut Vec<f32>) -> Option<usize> {
+        None
+    }
     /// [`DecodePlan::greedy`] whose passes choose their tokens as `samp` does
     /// ([`crate::sampler::DeviceSampling::pick`] of the penalized logits, the tokens
     /// `crate::sampler::Sampler::sample` gives), pass k from the uniform `draw(k)` (asked for in

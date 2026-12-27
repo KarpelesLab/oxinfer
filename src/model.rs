@@ -4215,6 +4215,17 @@ impl crate::dspark::Target for Model<'_> {
         }
         hs
     }
+    fn decode_greedy_feats(
+        &self,
+        sess: &mut Session,
+        first: u32,
+        max: usize,
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
+        Model::decode_greedy_feats(self, sess, first, max, layers, feats, on)
+    }
     fn forward_verify(&self, sess: &mut Session, tokens: &[u32], layers: &[usize], feats: &mut Vec<f32>, fast: bool) -> Vec<f32> {
         if let Some(l) = self.gpu_verify(sess, tokens, layers, feats, fast) {
             return l;

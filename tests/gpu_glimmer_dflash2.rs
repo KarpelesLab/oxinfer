@@ -78,6 +78,38 @@ fn dflash2_block_plan_drafts_as_the_host() {
         worst = worst.max(diff / top.max(1.0));
     }
     assert!(worst < 2e-3, "the block plan's logits {worst:e} from the host's");
+
+    // A drafter's plain rounds chained on the device (`Target::decode_greedy_feats`, Metal):
+    // the tokens and the features of one-token verification passes, bit for bit.
+    let mut sc = m.new_session();
+    let mut sr = m.new_session();
+    let mut f0 = Vec::new();
+    m.forward_feats(&mut sc, &ids, &[], &layers, &mut f0);
+    m.forward_feats(&mut sr, &ids, &[], &layers, &mut f0);
+    let mut chained: Vec<u32> = Vec::new();
+    let mut fc = Vec::new();
+    let ran = m.decode_greedy_feats(&mut sc, 9, 6, &layers, &mut fc, &mut |t| {
+        chained.push(t);
+        oxinfer::generate::Chain::Go
+    });
+    match ran {
+        Some(n) => {
+            assert_eq!(n, 6, "passes kept");
+            let (mut tok, mut toks, mut fr) = (9u32, Vec::new(), Vec::new());
+            for _ in 0..6 {
+                let mut f = Vec::new();
+                let l = m.forward_verify(&mut sr, &[tok], &layers, &mut f, false);
+                fr.extend(f);
+                tok = oxinfer::sampler::argmax(&l);
+                toks.push(tok);
+            }
+            eprintln!("[chained plain rounds on {device}: {chained:?}]");
+            assert_eq!(chained, toks, "the chain's tokens");
+            assert!(fc == fr, "the chain's features are not the one-token passes'");
+            assert_eq!(sc.pos, sr.pos);
+        }
+        None => assert!(device != "metal", "no chained plain rounds with features on Metal"),
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
