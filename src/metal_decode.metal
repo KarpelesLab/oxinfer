@@ -4173,6 +4173,43 @@ kernel void dec_embed(device float* a [[buffer(0)]], constant EmP& p [[buffer(1)
         }
         break;
     }
+    case 13: { // IQ2_XXS: sub-block c % 8 of super-block c / 8, ggml's arithmetic: (d (0.5 + ls)) 0.25
+        // times each grid magnitude, then its sign (the parity bit with the 7 stored)
+        device const uchar* B = R + (c / 8) * 66;
+        uint j = c % 8;
+        device const uchar* a = B + 2 + 8 * j;
+        uint a0 = uint(a[0]) | (uint(a[1]) << 8) | (uint(a[2]) << 16) | (uint(a[3]) << 24);
+        uint a1 = uint(a[4]) | (uint(a[5]) << 8) | (uint(a[6]) << 16) | (uint(a[7]) << 24);
+        float db = emb_h(B) * (0.5f + float(a1 >> 28));
+        db = db * 0.25f;
+        for (uint l = 0; l < 4; l++) {
+            ulong g = iq2xxs_grid[(a0 >> (8 * l)) & 255];
+            uint sg = (a1 >> (7 * l)) & 127;
+            sg |= (popcount(sg) & 1) << 7;
+            for (uint k = 0; k < 8; k++) {
+                float t = db * float(uint(g >> (8 * k)) & 255u);
+                v[8 * l + k] = (sg >> k) & 1 ? -t : t;
+            }
+        }
+        break;
+    }
+    case 14: { // IQ2_S: the grid index's two high bits in qh, the signs as stored, a scale a half
+        device const uchar* B = R + (c / 8) * 82;
+        uint j = c % 8;
+        float d = emb_h(B);
+        uint sc = B[74 + j], qh = B[66 + j];
+        for (uint l = 0; l < 4; l++) {
+            float db = d * (0.5f + float(l < 2 ? (sc & 15) : (sc >> 4)));
+            db = db * 0.25f;
+            ulong g = iq2s_grid[uint(B[2 + 4 * j + l]) | ((qh << (8 - 2 * l)) & 0x300)];
+            uint sg = B[34 + 4 * j + l];
+            for (uint k = 0; k < 8; k++) {
+                float t = db * float(uint(g >> (8 * k)) & 255u);
+                v[8 * l + k] = (sg >> k) & 1 ? -t : t;
+            }
+        }
+        break;
+    }
     case 20: { // oxinfer int8
         device const char* q = (device const char*)p.q + (ulong)row * p.n + c * 32;
         float s = ((device const float*)p.s)[(ulong)row * (p.n / 32) + c];

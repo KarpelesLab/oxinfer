@@ -7906,6 +7906,8 @@ impl MetalBackend {
                     GgmlType::Q4_K => 9,
                     GgmlType::Q5_K => 10,
                     GgmlType::Q6_K => 11,
+                    GgmlType::IQ2_XXS => 13,
+                    GgmlType::IQ2_S => 14,
                     _ => return None,
                 };
                 e.rb = m.row_bytes() as u32;
@@ -13559,6 +13561,8 @@ mod tests {
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_S,
         ] {
             let raw = crate::ggml::random_blocks(k, rows * n / k.block_size(), &mut seed);
             tables.push((format!("{k:?}"), Table::Gguf(GgufMatrix::from_bytes(k, &raw, rows, n).unwrap())));
