@@ -11416,6 +11416,171 @@ mod tests {
         }
     }
 
+    /// The affine Q4 matvecs of decode plans on int8 rows of x (`dq8a_x`, `dmvq*_q4a` in
+    /// `cuda_decode.cu`, `COp::Mq4a`): `dq8a_x`'s bytes and scales are the CPU's `quantize_act`
+    /// ones and its sums the blocks' sums within rounding; each result is the f64 product of the
+    /// matrix's codes over those integers plus its offsets over x's sums; the sweeps over several
+    /// tokens give each token its grid row's bits (single matvecs storing and adding, pairs).
+    #[test]
+    fn q4a_int8_matvecs_match_definition() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Dw {
+            q: u64,
+            s: u64,
+            o: u64,
+            gpr: u32,
+            gk: u32,
+        }
+        let (n_out, n_in, t, group) = (100usize, 512usize, 11usize, 128usize);
+        let mut seed = 17;
+        let mats: Vec<(crate::quant::Q4Matrix, Vec<f32>)> = (0..2)
+            .map(|_| {
+                let packed: Vec<u8> = (0..n_out * n_in / 2).map(|_| (rnd(&mut seed) * 1e4) as i64 as u8).collect();
+                let h = |v: f32| half::f16::from_f32(v).to_bits();
+                let scales: Vec<u16> = (0..n_out * n_in / group).map(|_| h(0.01 + rnd(&mut seed).abs() * 0.02)).collect();
+                let offs: Vec<u16> = (0..n_out * n_in / group).map(|_| h(rnd(&mut seed) * 4.0)).collect();
+                let m = crate::quant::from_packed_q4(&packed, &scales, &offs, n_out, n_in, group);
+                let mut dense = vec![0f32; n_out * n_in];
+                crate::quant::dequantize_rows_q4(&m, 0, n_out, &mut dense);
+                (m, dense)
+            })
+            .collect();
+        let cws: Vec<CudaWeight> = mats.iter().map(|(m, _)| be.upload_weight(&WeightRef::Q4(m)).unwrap()).collect();
+        let dw = |c: &CudaWeight| Dw {
+            q: c.data,
+            s: c.scales,
+            o: c.offsets,
+            gpr: c.gpr,
+            gk: c.gk,
+        };
+        let (w, w2) = (dw(&cws[0]), dw(&cws[1]));
+        let x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+        let y0: Vec<f32> = (0..t * n_out).map(|_| rnd(&mut seed)).collect();
+        let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+        let (mut dy, mut xq, mut xd) = (0u64, 0u64, 0u64);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, t * n_out * 4) }, 0);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq, 3 * t * n_in) }, 0);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd, 3 * t * n_in / 32 * 8) }, 0);
+        let f = |n: &str| be.func(n).unwrap_or_else(|| panic!("no {n}"));
+        let (ni, no, ys) = (n_in as u32, n_out as u32, n_out as u32);
+        let (qs, ds) = ((t * n_in) as u64, (t * n_in / 32) as u64);
+        for np in [1u32, 2] {
+            let mut a = [
+                &dx as *const _ as *mut c_void,
+                &ni as *const _ as *mut c_void,
+                &ni as *const _ as *mut c_void,
+                &xq as *const _ as *mut c_void,
+                &xd as *const _ as *mut c_void,
+                &np as *const _ as *mut c_void,
+                &qs as *const _ as *mut c_void,
+                &ds as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(f("dq8a_x"), ((ni / 32).div_ceil(8), t as u32), 256, &mut a));
+            let qa = crate::quant::quantize_act(&x, t, n_in);
+            let nb = n_in / 32;
+            let mut gq = vec![0i8; t * n_in];
+            let mut gd = vec![0f32; 2 * t * nb];
+            assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(gq.as_mut_ptr() as *mut c_void, xq, gq.len()) }, 0);
+            assert!(be.dtoh(&mut gd, xd));
+            assert_eq!(gq, qa.q, "dq8a_x's bytes");
+            for i in 0..t * nb {
+                assert_eq!(gd[2 * i].to_bits(), qa.scales[i].to_bits(), "dq8a_x's scale {i}");
+                assert!(
+                    (gd[2 * i + 1] - qa.fsums[i]).abs() <= 1e-5 * (1.0 + qa.fsums[i].abs()),
+                    "dq8a_x's sum {i}"
+                );
+            }
+            // The definition: (q - 8) d over the integers, the offsets over the exact sums.
+            let reference = |m: &crate::quant::Q4Matrix, dense: &[f32], j: usize, o: usize| -> (f64, f64) {
+                let offs = m.offsets.as_ref().unwrap();
+                let (mut r, mut mag) = (0f64, 0f64);
+                for b in 0..nb {
+                    let mo = half::bf16::from_bits(offs.v[o * (n_in / group) + b * 32 / group]).to_f32() as f64;
+                    for i in 0..32 {
+                        let k = b * 32 + i;
+                        let code = dense[o * n_in + k] as f64 - mo;
+                        // (Two planes: x's own value, within their rounding.)
+                        let xi = if np == 1 {
+                            qa.q[j * n_in + k] as f64 * qa.scales[j * nb + b] as f64
+                        } else {
+                            x[j * n_in + k] as f64
+                        };
+                        r += code * xi + mo * x[j * n_in + k] as f64;
+                        mag += (code * xi).abs() + (mo * x[j * n_in + k] as f64).abs();
+                    }
+                }
+                (r, mag)
+            };
+            let run = |name: &str, pair: bool, sweep: bool, mode: u32| -> Vec<f32> {
+                assert!(be.htod(dy, &y0));
+                let step = if sweep { MVQT as usize } else { t };
+                for j0 in (0..t).step_by(step) {
+                    let nt = if sweep { (t - j0).min(MVQT as usize) as u32 } else { 1 };
+                    let (xq, xd, y) = (xq + (j0 * n_in) as u64, xd + (j0 * nb * 8) as u64, dy + (j0 * n_out * 4) as u64);
+                    let mut a = [
+                        &w as *const _ as *mut c_void,
+                        &w2 as *const _ as *mut c_void,
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                        &y as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &ys as *const _ as *mut c_void,
+                        &mode as *const _ as *mut c_void,
+                        &nt as *const _ as *mut c_void,
+                        &np as *const _ as *mut c_void,
+                        &qs as *const _ as *mut c_void,
+                        &ds as *const _ as *mut c_void,
+                    ];
+                    let rows = 8 * if sweep { 2 } else { 1 };
+                    assert!(be.launch(f(name), (no.div_ceil(rows), if sweep { 1 } else { t as u32 }), 256, &mut a));
+                }
+                let _ = pair;
+                let mut y = vec![0f32; t * n_out];
+                assert!(be.dtoh(&mut y, dy));
+                y
+            };
+            for mode in 0u32..2 {
+                let (g, s) = (run("dmvq_q4a", false, false, mode), run("dmvqt_q4a", false, true, mode));
+                let n = g.iter().zip(&s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(n, 0, "dmvq_q4a mode {mode}: {n} values of the sweep differ from the grid rows'");
+                let worst = (0..t * n_out)
+                    .map(|i| {
+                        let (r, m) = reference(&mats[0].0, &mats[0].1, i / n_out, i % n_out);
+                        let r = r + if mode == 1 { y0[i] as f64 } else { 0.0 };
+                        (g[i] as f64 - r).abs() / (m + 1e-3)
+                    })
+                    .fold(0f64, f64::max);
+                let tol = if np == 1 { 2e-6 } else { 1e-4 };
+                assert!(worst < tol, "dmvq_q4a np {np} mode {mode}: {worst:.2e} of the summed magnitudes");
+            }
+            let (g, s) = (run("dmvqp_q4a", true, false, 2), run("dmvqpt_q4a", true, true, 2));
+            let n = g.iter().zip(&s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(n, 0, "dmvqp_q4a: {n} values of the sweep differ from the grid rows'");
+            for i in 0..t * n_out {
+                let gt = reference(&mats[0].0, &mats[0].1, i / n_out, i % n_out).0 as f32;
+                let ut = reference(&mats[1].0, &mats[1].1, i / n_out, i % n_out).0 as f32;
+                let r = gt / (1.0 + (-gt).exp()) * ut;
+                assert!(
+                    (g[i] - r).abs() <= 2e-3 * (1.0 + r.abs()),
+                    "dmvqp_q4a np {np} value {i}: {} for {r}",
+                    g[i]
+                );
+            }
+        }
+        for c in &cws {
+            be.free_weight(c);
+        }
+        unsafe {
+            for b in [dx, dy, xq, xd] {
+                be.cu.cuMemFree_v2(b);
+            }
+        }
+    }
+
     /// Launches an `mvf4*` kernel of `k` (`which`: 0 `mvf4`, 1 `mvf4p`, 2 `mvf4t`, 3 `mvf4pt`) over
     /// `t` rows of `df4_x` at (xq, xd) into y (rows `ys` floats apart): a grid row per token, or
     /// sweeps of up to `MVQT` tokens.
@@ -11623,7 +11788,14 @@ mod tests {
         let ts: Vec<u32> = std::env::var("BENCH_T")
             .map(|v| v.split(',').map(|k| k.parse().unwrap()).collect())
             .unwrap_or_else(|_| vec![1, 2, 4, 8]);
-        for (n_out, n_in, pair) in [(19968usize, 6656usize, true), (6656, 19968, false)] {
+        // (And the attention's 4096 x 6656 and 6656 x 4096, whose inputs have no quantizer: their
+        // planes alone count there.)
+        for (n_out, n_in, pair) in [
+            (19968usize, 6656usize, true),
+            (6656, 19968, false),
+            (4096, 6656, false),
+            (6656, 4096, false),
+        ] {
             let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
             let per = bytes.len() * if pair { 2 } else { 1 };
             let copies = 400_000_000usize.div_ceil(per).clamp(1, 32) * if pair { 2 } else { 1 };

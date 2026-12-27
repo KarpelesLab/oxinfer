@@ -1,7 +1,8 @@
 //! Muse Glimmer's passes of several rows on CUDA against its one-token steps, bit for bit, on
 //! the tiny NVFP4 checkpoint (`oxinfer::glimmer::tiny::write_tiny_nvfp4`: the matrices on the
 //! device's NVFP4 kernels, the MLPs' inputs quantized by `dew` kind 8 and read by `mvf4*_K` as
-//! exact integers) and on the one with the activation scales alone:
+//! exact integers), on the one with the activation scales alone and on the INT4 layout (affine
+//! Q4 on int8 rows of x, `COp::Mq4a`):
 //!
 //! - a verification pass of 2 to 16 tokens (`Target::forward_verify`, what a drafter's round
 //!   runs) gives every token the logits of its one-token step;
@@ -39,9 +40,10 @@ fn glimmer_rows_are_one_token_steps_bit_for_bit() {
     let base = oxinfer::testdir::path("cuda-glimmer-rows");
     let _ = std::fs::remove_dir_all(&base);
     let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
-    let dirs = [base.join("nvfp4"), base.join("act")];
+    let dirs = [base.join("nvfp4"), base.join("act"), base.join("int4")];
     tiny::write_tiny_nvfp4(&dirs[0], &config).unwrap();
     tiny::write_tiny_act(&dirs[1], &config).unwrap();
+    tiny::write_tiny_int4(&dirs[2], &config, 32, 32).unwrap();
     for dir in &dirs {
         let what = dir.file_name().unwrap().to_str().unwrap();
         let files = ModelFiles::open(dir, true).unwrap();

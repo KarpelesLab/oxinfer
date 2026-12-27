@@ -2,7 +2,11 @@
 //! checkpoint (`oxinfer::glimmer::tiny::write_tiny_int4`): a prompt of 96 tokens in one pass
 //! runs on the device's prefill plan, whose GEMMs take the codes as plain Q4's and then add the
 //! offsets' part (`COp::QaFix`), and its logits are the CPU's within the fast plan's rounding
-//! (f16 GEMM operands); so are a prompt in passes of 40 and the steps after it.
+//! (f16 GEMM operands); so are a prompt in passes of 40 and the steps after it. Decode steps
+//! alone (a sequence fed a token at a time, f32 caches on both sides) take the codes on int8
+//! rows of x and the offsets on x's sums (`COp::Mq4a`), as the CPU's decode kernels do (two
+//! planes of x for this dense model, the CPU's): their logits are the CPU's within 1e-3 of the
+//! largest (RTX 5080: 1.9e-3 of 3.7; the f32 matvec gave 1.5e-3, one plane 0.44).
 //!
 //! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU
 //! backend.
@@ -44,6 +48,31 @@ fn glimmer_int4_prompt_on_the_device_plan() {
         }
         out
     };
+    // Steps alone, on f32 caches (the CPU's take the device's precision).
+    oxinfer::gpu::set_kv_half(Some(false));
+    let mut ms = Model::load(oxinfer::config::TextConfig::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();
+    let half = ms.kv_half();
+    ms.set_kv_half(half).unwrap();
+    let steps = || {
+        let mut s = ms.new_session();
+        ids[..48]
+            .iter()
+            .flat_map(|&t| TextLm::forward(&ms, &mut s, &[t]))
+            .collect::<Vec<f32>>()
+    };
+    let cpu = oxinfer::gpu::on_cpu(steps);
+    let before = oxinfer::gpu::device_passes();
+    let dev = steps();
+    let ran = oxinfer::gpu::device_passes().zip(before).map(|(a, b)| a - b);
+    let scale = cpu.iter().fold(0f32, |a, b| a.max(b.abs()));
+    let worst = dev.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    eprintln!("int4, 48 steps: logits within {worst:.2e} of the CPU's (up to {scale:.1}), {ran:?} plan passes");
+    assert!(worst <= 1e-3 * scale, "steps: logits differ by {worst} (up to {scale})");
+    if let Some(n) = ran {
+        assert!(n >= 48, "the steps did not run as plans on the device ({n} passes)");
+    }
+    oxinfer::gpu::set_kv_half(None);
+    drop(ms);
     for chunk in [96usize, 40] {
         let cpu = oxinfer::gpu::on_cpu(|| pass(chunk));
         let before = oxinfer::gpu::device_passes();

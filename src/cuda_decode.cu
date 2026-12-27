@@ -793,6 +793,170 @@ extern "C" __global__ void __launch_bounds__(256) dq4a_fix(const float* s, float
     for (unsigned int t = 0; t < nt; t++) y[(size_t)(t0 + t) * ys + r] += acc[t];
 }
 
+// ---- Affine Q4 in decode plans on int8 rows of x, as the CPU's decode kernels take it: the
+// (q - 8) d part over x rounded to int8 per block of 32 in np planes (the CPU's `ActPlanes`, two
+// for a dense model: plane 0 `dq8_x`'s rounding, each further one the residual of those before
+// it rounded the same way), the offsets' part over x's own sums (the CPU's `QAct::fsums`), each
+// block's value sum_p d xd_p (sum (q - 8) xq_p) + m (sum x), the blocks of a lane in order, then
+// the warp's sum.
+// `dq8a_x`: rows of x (`xs` floats apart) as int8 (n bytes a row a plane, plane p `qs` bytes
+// after plane p - 1) and (d, sum of the block's values) per block of 32 (plane p `ds` pairs after
+// plane p - 1; the sum in each); grid ((n / 32) / 8, rows), 256 threads.
+#define Q4A_PLANES 3
+extern "C" __global__ void __launch_bounds__(256) dq8a_x(const float* x, unsigned int n, unsigned int xs, unsigned char* xq, float2* xd,
+                                                         unsigned int np, size_t qs, size_t ds) {
+    const float* r = x + (size_t)blockIdx.y * xs;
+    unsigned int lane = threadIdx.x & 31, nb = n / 32;
+    unsigned int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= nb) return;
+    float v = r[32 * b + lane];
+    float sx = warp_sum(v);
+    for (unsigned int p = 0; p < np; p++) {
+        float amax = warp_max(fabsf(v));
+        float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+        int qi = (int)roundf(__fmul_rn(v, inv));
+        unsigned int by = (unsigned int)(qi & 255) << (8 * (lane & 3));
+        by |= __shfl_xor_sync(0xffffffffu, by, 1);
+        by |= __shfl_xor_sync(0xffffffffu, by, 2);
+        if ((lane & 3) == 0) ((unsigned int*)(xq + p * qs + (size_t)blockIdx.y * n + 32 * b))[lane >> 2] = by;
+        float d = __fdiv_rn(amax, 127.f);
+        if (lane == 0) xd[p * ds + (size_t)blockIdx.y * nb + b] = make_float2(d, sx);
+        // (Not fused: the residual of the value the plane stands for, d q rounded to f32.)
+        v = __fsub_rn(v, __fmul_rn(d, (float)qi));
+    }
+}
+// One block of 32 of an affine Q4 row: its codes less 8 as int8 (four a word, in the values'
+// order), its scale and its group's offset term.
+struct WQ4A {
+    int w[8];
+    float d, m;
+    __device__ __forceinline__ void load(const DW& wt, unsigned int row, unsigned int b, unsigned int n_in) {
+        uint4 u = ((const uint4*)(wt.q + (size_t)row * (n_in / 2)))[b];
+        const unsigned int ws[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            w[k] = (int)__vsub4(ws[k] & 0x0f0f0f0fu, 0x08080808u);
+            w[k + 4] = (int)__vsub4((ws[k] >> 4) & 0x0f0f0f0fu, 0x08080808u);
+        }
+        d = f16f(((const unsigned short*)wt.s)[(size_t)row * (n_in / 32) + b]);
+        m = bf16f(wt.o[(size_t)row * wt.gpr + b / wt.gk]);
+    }
+    // Plane p's part (xv its block's 32 integers, xd its scale).
+    __device__ __forceinline__ float part(const int* xv, float xd) const {
+        int acc = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc = __dp4a(w[j], xv[j], acc);
+        return __fmul_rn(__fmul_rn(d, xd), (float)acc);
+    }
+};
+// The matvecs (`dmvq_q4a`, pairs `dmvqp_q4a`; mode as `dmv`'s, 0 to 3) over `dq8a_x`'s rows
+// (n_in bytes and n_in / 32 pairs a token): NT 1 a grid row per token, RW rows a warp; else
+// (`dmvqt_q4a`, `dmvqpt_q4a`) up to NT tokens in one sweep of the weights, the tokens' rows of x
+// through shared memory 32 blocks at a time. Each row's sums are the same operations in the same
+// order in all of them, so the same bits.
+#ifndef Q4AT_ROWS
+#define Q4AT_ROWS 2
+#endif
+template <bool PAIR, int NT, int RW>
+__device__ __forceinline__ void dmvq_q4a_body(DW w, DW w2, const unsigned char* xq, const float2* xd, float* y, unsigned int n_in,
+                                              unsigned int n_out, unsigned int ys, unsigned int mode, unsigned int nt, unsigned int np,
+                                              size_t qs, size_t ds) {
+    if constexpr (NT == 1) {
+        xq += (size_t)blockIdx.y * n_in;
+        xd += (size_t)blockIdx.y * (n_in / 32);
+        y += (size_t)blockIdx.y * ys;
+    }
+    const size_t tq = n_in, td = n_in / 32;
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * RW;
+    bool live = r0 < n_out;
+    if (NT == 1 && !live) return;
+    unsigned int nb = n_in / 32;
+    float a[2][RW][NT];
+#pragma unroll
+    for (int i = 0; i < RW; i++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) a[0][i][t] = a[1][i][t] = 0.f;
+    // (The sweeps' rows of x in shared memory, plane by plane: [plane][token][word][lane].)
+    __shared__ int4 sx[NT == 1 ? 1 : Q4A_PLANES * NT][2][32];
+    __shared__ float2 su[NT == 1 ? 1 : Q4A_PLANES * NT][32];
+    for (unsigned int c = 0; c < nb; c += 32) {
+        unsigned int b = c + lane;
+        if constexpr (NT > 1) {
+            for (unsigned int i = threadIdx.x; i < np * NT * 64; i += blockDim.x) {
+                unsigned int pt = i >> 6, p = pt / NT, t = pt % NT, lb = (i >> 1) & 31, j = i & 1;
+                if (t < nt && c + lb < nb) sx[pt][j][lb] = ((const int4*)(xq + p * qs + (size_t)t * tq + 32 * (c + lb)))[j];
+            }
+            for (unsigned int i = threadIdx.x; i < np * NT * 32; i += blockDim.x) {
+                unsigned int pt = i >> 5, p = pt / NT, t = pt % NT, lb = i & 31;
+                if (t < nt && c + lb < nb) su[pt][lb] = xd[p * ds + (size_t)t * td + c + lb];
+            }
+            __syncthreads();
+        }
+        if (live && b < nb) {
+            WQ4A q[2][RW];
+#pragma unroll
+            for (int i = 0; i < RW; i++) {
+                unsigned int row = min(r0 + i, n_out - 1);
+                q[0][i].load(w, row, b, n_in);
+                if constexpr (PAIR) q[1][i].load(w2, row, b, n_in);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if ((unsigned int)t < nt) {
+                    float s[2][RW];
+                    float fs = 0.f;
+                    for (unsigned int p = 0; p < np; p++) {
+                        int4 x0, x1;
+                        float2 u;
+                        if constexpr (NT == 1) {
+                            const int4* xr = (const int4*)(xq + p * qs + 32 * b);
+                            x0 = xr[0], x1 = xr[1];
+                            u = xd[p * ds + b];
+                        } else {
+                            x0 = sx[p * NT + t][0][lane], x1 = sx[p * NT + t][1][lane];
+                            u = su[p * NT + t][lane];
+                        }
+                        fs = u.y;
+                        const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                        for (int i = 0; i < RW; i++) {
+                            float v0 = q[0][i].part(xv, u.x), v1 = PAIR ? q[1][i].part(xv, u.x) : 0.f;
+                            s[0][i] = p ? __fadd_rn(s[0][i], v0) : v0;
+                            if constexpr (PAIR) s[1][i] = p ? __fadd_rn(s[1][i], v1) : v1;
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < RW; i++) {
+                        a[0][i][t] = __fadd_rn(a[0][i][t], __fadd_rn(s[0][i], __fmul_rn(q[0][i].m, fs)));
+                        if constexpr (PAIR) a[1][i][t] = __fadd_rn(a[1][i][t], __fadd_rn(s[1][i], __fmul_rn(q[1][i].m, fs)));
+                    }
+                }
+            }
+        }
+        if constexpr (NT > 1) __syncthreads();
+    }
+    if (!live) return;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        if ((unsigned int)t >= nt) break;
+#pragma unroll
+        for (int i = 0; i < RW; i++) {
+            float av = warp_sum(a[0][i][t]), bv = PAIR ? warp_sum(a[1][i][t]) : 0.f;
+            if (lane == 0 && r0 + i < n_out) dmv_out(y + (size_t)t * ys + r0 + i, av, bv, mode, nullptr);
+        }
+    }
+}
+#define DMVQ_Q4A(NAME, PAIR, NT, RW)                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256) NAME(DW w, DW w2, const unsigned char* xq, const float2* xd, float* y,      \
+                                                           unsigned int n_in, unsigned int n_out, unsigned int ys,               \
+                                                           unsigned int mode, unsigned int nt, unsigned int np, size_t qs,      \
+                                                           size_t ds) {                                                          \
+        dmvq_q4a_body<PAIR, NT, RW>(w, w2, xq, xd, y, n_in, n_out, ys, mode, nt, np, qs, ds);                                   \
+    }
+DMVQ_Q4A(dmvq_q4a, false, 1, 1) DMVQ_Q4A(dmvqp_q4a, true, 1, 1) DMVQ_Q4A(dmvqt_q4a, false, 8, Q4AT_ROWS)
+DMVQ_Q4A(dmvqpt_q4a, true, 8, Q4AT_ROWS)
+
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
 // ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
