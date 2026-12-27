@@ -687,8 +687,9 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
         def cast(st, dt):
             if st is None:
                 return None
-            return dataclasses.replace(st, latent=st.latent.to(dt), clean_latent=st.clean_latent.to(dt),
-                                       denoise_mask=DenoiseMask(st.denoise_mask.tensor.to(dt)))
+            m = st.denoise_mask
+            mask = DenoiseMask(m.tensor.to(dt), None if m.values is None else m.values.to(dt), m.zero_index)
+            return dataclasses.replace(st, latent=st.latent.to(dt), clean_latent=st.clean_latent.to(dt), denoise_mask=mask)
 
         d = torch.float64
         kw["sigmas"] = kw["sigmas"].to(d)
