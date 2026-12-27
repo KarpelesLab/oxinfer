@@ -3278,7 +3278,10 @@ kernel void dec_ew_t(device const float* a [[buffer(0)]], device const float* b 
 
 // ---- x = (x + rmsnorm(y) * wy) * scale, then optionally out = rmsnorm(x) * wn; one threadgroup,
 // up to 8 values per thread kept in registers (n <= 8 * threads).
+// has_next: 0 no next norm, 1 a next norm with eps, otherwise the next norm's own eps as bits
+// (an AddNorm with the norm after it fused, `dec_norm_after`: Muse Glimmer's post norms).
 struct AN { uint n; float eps; float scale; uint has_next; };
+inline float an_eps2(constant AN& p) { return p.has_next == 1u ? p.eps : as_type<float>(p.has_next); }
 inline float tg_total(float s, uint nt, uint sg, uint lane, threadgroup float* red) {
     s = simd_sum(s);
     uint nsg = (nt + 31) / 32;
@@ -3306,7 +3309,7 @@ inline void add_norm_body(device const float* y, device float* x, device float* 
             s2 += v * v;
         }
         if (p.has_next == 0) return;
-        float k2 = rsqrt(tg_total(s2, nt, sg, lane, red) / float(p.n) + p.eps);
+        float k2 = rsqrt(tg_total(s2, nt, sg, lane, red) / float(p.n) + an_eps2(p));
         for (uint i = tid; i < p.n; i += nt) out[i] = x[i] * k2 * wn[i];
         return;
     }
@@ -3335,7 +3338,7 @@ inline void add_norm_body(device const float* y, device float* x, device float* 
         }
     }
     if (p.has_next == 0) return;
-    float k2 = rsqrt(tg_total(s2, nt, sg, lane, red) / float(p.n) + p.eps);
+    float k2 = rsqrt(tg_total(s2, nt, sg, lane, red) / float(p.n) + an_eps2(p));
     for (uint j = 0; j < 8; j++) {
         uint i = tid + j * nt;
         if (i < p.n) out[i] = xv[j] * k2 * wnv[j];

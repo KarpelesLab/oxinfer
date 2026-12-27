@@ -1297,6 +1297,46 @@ fn dec_glu_after(g: &Graph) -> Vec<bool> {
     v
 }
 
+/// Decode plans: an AddNorm without a next norm followed by the norm of its x into another
+/// view (Muse Glimmer: its post norms have an eps of their own, so the graph splits the fused
+/// residual step) as one `dec_add_norm`, the norm's eps carried in `AN::has_next`: one dispatch
+/// and one barrier fewer a residual step. Marks the norms taken. `OXINFER_DEC_NORM_AFTER=0`: the
+/// two ops.
+fn dec_norm_after(g: &Graph) -> Vec<bool> {
+    let mut v = vec![false; g.ops.len()];
+    if std::env::var("OXINFER_DEC_NORM_AFTER").is_ok_and(|x| x == "0") {
+        return v;
+    }
+    for (i, w) in g.ops.windows(2).enumerate() {
+        if let [
+            Op::AddNorm { x, next: None, n, .. },
+            Op::Norm {
+                x: nx,
+                out,
+                w: Some(nw),
+                pre,
+                n: n2,
+                rows: 1,
+                add: false,
+                eps: e2,
+                ..
+            },
+        ] = w
+            && nx == x
+            && out.buf != x.buf
+            && n == n2
+            && nw.len() == *n
+            && *pre == 1.0
+            && i + 1 != g.head_from
+            && e2.to_bits() > 1
+            && *e2 > 0.0
+        {
+            v[i + 1] = true;
+        }
+    }
+    v
+}
+
 /// Decode plans (one-token and multi-token, a dispatch a token): Qwen4-Exp's hyper-connection
 /// reads (`Ew::SiluScale(1 / hc)` of the down
 /// projection's outputs in place, the up projection of them, `Op::HcPre` of its outputs) as one
@@ -2400,6 +2440,88 @@ pub(crate) fn pf_report() {
     eprintln!("  total {:.1} ms", tot * 1e3);
 }
 
+/// `OXINFER_DEC_PROFILE=N`: decode plans (not prefill ones) run each op in a command buffer of
+/// its own, add up the GPU time and the weight bytes per kind of op, and print them every N
+/// steps (slower, for profiling: the ops of a step no longer overlap).
+fn dec_prof() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_DEC_PROFILE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+    })
+}
+/// Bytes of a matvec's weight (its codes and scales).
+fn mv_bytes(w: &MvWeight) -> usize {
+    match w.fmt {
+        MvFmt::Bf16 => w.n_out * w.n_in * 2,
+        MvFmt::Q8 => w.n_out * w.n_in + w.n_out * w.n_in / 32 * 4,
+        MvFmt::Q4 => w.n_out * w.n_in / 2 + w.n_out * w.n_in / 32 * 2,
+        MvFmt::Gguf(k) => w.n_out * k.row_bytes(w.n_in),
+    }
+}
+/// [`op_kind`] with the matvecs' format, and the bytes of weights the op reads.
+fn dec_kind(op: &MOp) -> (String, usize) {
+    match op {
+        MOp::Mv { w, w2, .. } => (
+            format!("{} {}", op_kind(op), w.fmt.name()),
+            mv_bytes(w) + w2.as_ref().map_or(0, mv_bytes),
+        ),
+        MOp::Attn { window, gate, .. } => (
+            format!(
+                "attn{}{}",
+                if window.is_some() { " sliding" } else { " global" },
+                if gate.is_some() { " gated" } else { "" }
+            ),
+            0,
+        ),
+        _ => (op_kind(op), 0),
+    }
+}
+/// Steps, then (kind, GPU seconds, ops, bytes) of [`dec_prof`].
+#[allow(clippy::type_complexity)]
+static DEC_TIMES: std::sync::Mutex<(usize, Vec<(String, f64, usize, usize)>)> = std::sync::Mutex::new((0, Vec::new()));
+fn dec_note(kind: String, g: f64, bytes: usize) {
+    let mut v = DEC_TIMES.lock().unwrap();
+    match v.1.iter_mut().find(|x| x.0 == kind) {
+        Some(x) => {
+            x.1 += g;
+            x.2 += 1;
+            x.3 += bytes;
+        }
+        None => v.1.push((kind, g, 1, bytes)),
+    }
+}
+/// Counts a profiled step; every [`dec_prof`] steps prints the times per step and clears them.
+fn dec_step_done(t: usize, every: usize) {
+    let mut v = DEC_TIMES.lock().unwrap();
+    v.0 += 1;
+    if v.0 < every {
+        return;
+    }
+    let n = v.0 as f64;
+    let tot: f64 = v.1.iter().map(|x| x.1).sum();
+    let bytes: usize = v.1.iter().map(|x| x.3).sum();
+    eprintln!("[decode steps of {t} tokens, op by op, per step over {} steps:]", v.0);
+    v.1.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for x in v.1.iter() {
+        let gbs = if x.3 > 0 {
+            format!("{:6.0} GB/s", x.3 as f64 / x.1 / 1e9)
+        } else {
+            String::new()
+        };
+        eprintln!("  {:<34} {:8.3} ms {:6.1} ops {gbs}", x.0, x.1 / n * 1e3, x.2 as f64 / n);
+    }
+    eprintln!(
+        "  total {:.3} ms, {:.2} GB of weights, {:.0} GB/s",
+        tot / n * 1e3,
+        bytes as f64 / n / 1e9,
+        bytes as f64 / tot / 1e9
+    );
+    *v = (0, Vec::new());
+}
+
 /// Prefill GEMMs on GPUs without matrix units: those with at most this many outputs may split
 /// their K range when their tiles are fewer than [`PF_SMALL_TILES`] (`MOp::Gemm::split`).
 const PF_SPLIT_MAX_OUT: usize = 1024;
@@ -2660,7 +2782,7 @@ pub(crate) fn run_concurrent_then(
             ok &= st == 4;
         }
         let mut g = 0.0;
-        if pf_prof() && !cbs.is_empty() {
+        if (pf_prof() || dec_prof().is_some()) && !cbs.is_empty() {
             let time: unsafe extern "C" fn(Id, Sel) -> f64 = b.o.msg_send();
             g = time(*cbs.last().unwrap(), b.o.sel(c"GPUEndTime")) - time(cbs[0], b.o.sel(c"GPUStartTime"));
         }
@@ -4965,6 +5087,8 @@ impl MetalBackend {
         } else {
             dec_norm_pre(g)
         };
+        // Decode plans: norms after an AddNorm taken by it.
+        let norm_after = if pf { vec![false; g.ops.len()] } else { dec_norm_after(g) };
         // Decode plans (but fast verification's): GLUs taken by the matvec before them.
         let glu_mv = if pf || fast { vec![false; g.ops.len()] } else { dec_glu_after(g) };
         // Decode plans: hyper-connection reads in one kernel.
@@ -4991,7 +5115,7 @@ impl MetalBackend {
                 // (Computed by the layer's `MOp::PfMoeTail`.)
                 continue;
             }
-            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 || hc_post[i] == 2 {
+            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 || hc_post[i] == 2 || norm_after[i] {
                 // (Computed by the next op, `dec_norm_add_norm`, a GLU by the matvec before, or
                 // a hyper-connection read's up projection and read by `mvh_*`.)
                 continue;
@@ -6176,6 +6300,19 @@ impl MetalBackend {
                         fused_out = Some(rng(o, n));
                         break 'an (vec![rng(y, n), rng(x, n)], wr);
                     }
+                    // The norm after it, taken (`dec_norm_after`): its out, weights and eps.
+                    let (next, eps2) = match (next, g.ops.get(i + 1)) {
+                        (
+                            None,
+                            Some(&Op::Norm {
+                                out,
+                                w: Some(ref w),
+                                eps: e2,
+                                ..
+                            }),
+                        ) if norm_after.get(i + 1) == Some(&true) => (Some((out, &w[..])), Some(e2)),
+                        _ => (next, None),
+                    };
                     // A norm added into y right before (see `dec_norm_pre`).
                     let pre = match pre_norm[i].map(|j| &g.ops[j]) {
                         Some(Op::Norm {
@@ -6208,7 +6345,12 @@ impl MetalBackend {
                         out: next.map_or(byte(x), |(o, _)| byte(o)),
                         wy: cst(wy),
                         wn: next.map_or(0, |(_, w)| cst(w)),
-                        p: [n as u32, eps.to_bits(), scale.to_bits(), next.is_some() as u32],
+                        p: [
+                            n as u32,
+                            eps.to_bits(),
+                            scale.to_bits(),
+                            eps2.map_or(next.is_some() as u32, f32::to_bits),
+                        ],
                         threads,
                         t: if mt {
                             let o = next.map_or(x, |(o, _)| o);
@@ -11879,6 +12021,22 @@ impl MetalPlan<'_> {
                     .0;
                 }
                 (ok, 0.0)
+            } else if let Some(every) = dec_prof() {
+                for i in 0..end {
+                    let op = &self.ops[i];
+                    if matches!(op, MOp::Barrier | MOp::BarrierFrom(_)) || !dec_only(op) {
+                        continue;
+                    }
+                    let (kind, bytes) = dec_kind(op);
+                    let kind = format!("t{t} {kind}");
+                    let (o, g) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(i..i + 1)), |e, r| encode(e, r, &[]));
+                    if !o {
+                        break 'run (false, 0.0);
+                    }
+                    dec_note(kind, g, bytes);
+                }
+                dec_step_done(t, every);
+                (true, 0.0)
             } else {
                 let mut r = run_concurrent(self.be, &self.f, &parts, |e, r| encode(e, r, &[]));
                 if !r.0 && aside {
