@@ -1867,6 +1867,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::AttendSel { .. } => "qsa attention",
         Op::Fold { .. } => "fold",
         Op::LoopBlend { .. } => "loop blend",
+        Op::BlockConv { .. } => "block conv",
     }
 }
 

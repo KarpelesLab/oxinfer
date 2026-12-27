@@ -3202,7 +3202,7 @@ fn dec_only_kind(op: &MOp) -> &'static str {
         MOp::GdnConv { .. } => "gdnc",
         MOp::Mamba2 { .. } => "mamba2",
         MOp::GdnRule { .. } => "gdnr",
-        MOp::Glu { .. } | MOp::Ew { .. } | MOp::PleGate { .. } | MOp::LoopBlend { .. } | MOp::Fold { .. } => "glu",
+        MOp::Glu { .. } | MOp::Ew { .. } | MOp::PleGate { .. } | MOp::LoopBlend { .. } | MOp::Fold { .. } | MOp::BlockConv { .. } => "glu",
         MOp::LoraDown { .. } | MOp::LoraUp { .. } => "lora",
         MOp::Steer { .. } | MOp::NeuronEdit { .. } => "iv",
         MOp::AddNorm { .. } => "norm",
@@ -3761,6 +3761,17 @@ enum MOp {
         /// Multi-token plans: the pipeline and the k, q, v, out strides.
         t: Option<(Id, [u32; 4])>,
     },
+    /// See `Op::BlockConv` (`base`: constants offset; `p`: n, taps, group, first row; `ts`:
+    /// the x, k, out strides).
+    BlockConv {
+        pipe: Id,
+        x: usize,
+        k: usize,
+        base: usize,
+        out: usize,
+        p: [u32; 4],
+        ts: [u32; 4],
+    },
     /// See `Op::LoopBlend` (`coef`: constants offset; `p`: n, hc, has_u, eps bits).
     LoopBlend {
         pipe: Id,
@@ -3853,7 +3864,7 @@ enum MOp {
         /// token, each attending to the positions up to its own).
         t: Option<(usize, usize, usize)>,
         /// A draft block's span (see `Op::Attend::block`).
-        block: Option<(bool, usize)>,
+        block: Option<(bool, usize, bool)>,
         /// QSA (`Op::AttendSel`): the sparse kernel, the arena offset of the positions, the block
         /// size, the blocks kept and the positions' token stride in bytes.
         sel: Option<(Id, usize, usize, usize, usize)>,
@@ -5185,6 +5196,29 @@ impl MetalBackend {
             let mut xh_next: Option<(usize, usize, usize)> = None;
             let mut fused_out: Option<Range> = None;
             let (r, w): (Vec<Range>, Vec<Range>) = match *op {
+                Op::BlockConv {
+                    x,
+                    k,
+                    out,
+                    base,
+                    n,
+                    taps,
+                    group,
+                } => {
+                    if taps == 0 || group == 0 || !n.is_multiple_of(group) || base.len() != taps * n || x.buf == out.buf {
+                        return None;
+                    }
+                    emit.push(MOp::BlockConv {
+                        pipe: self.named_pipeline("dec_block_conv")?,
+                        x: byte(x),
+                        k: byte(k),
+                        base: cst(base),
+                        out: byte(out),
+                        p: [n as u32, taps as u32, group as u32, 0],
+                        ts: [ts(x) as u32, ts(k) as u32, ts(out) as u32, 0],
+                    });
+                    (vec![rng(x, n), rng(k, taps * n / group)], vec![rng(out, n)])
+                }
                 Op::Ew { a, .. } if hc_up[i] == 1 => {
                     // The hyper-connection read (`dec_hc_up`): the SiLU, the up projection and
                     // the read in `mvh_*`.
@@ -9028,9 +9062,14 @@ impl MetalPlan<'_> {
                             let len = pos + j + 1;
                             (len, window.map_or(0, |w| len.saturating_sub(w)))
                         }
-                        Some((causal, w)) => (
+                        // (`own`: DFlash-2's rows, the window before their own positions.)
+                        Some((causal, w, own)) => (
                             if *causal { pos + j + 1 } else { pos + t },
-                            if *w > 0 { pos.saturating_sub(*w) } else { 0 },
+                            match (*w, *own) {
+                                (0, _) => 0,
+                                (w, false) => pos.saturating_sub(w),
+                                (w, true) => (pos + j + 1).saturating_sub(w),
+                            },
                         ),
                     };
                     let mut p = *p;
@@ -9098,6 +9137,24 @@ impl MetalPlan<'_> {
                 e.bytes(&[*n, *hc], 4);
                 e.bytes(&ts, 5);
                 e.dispatch((*hc as usize, t), e.fit(1024, 32));
+            }
+            MOp::BlockConv {
+                pipe,
+                x,
+                k,
+                base,
+                out,
+                p,
+                ts,
+            } => {
+                e.pipe(*pipe);
+                e.buf(arena, *x, 0);
+                e.buf(arena, *k, 1);
+                e.buf(consts, *base, 2);
+                e.buf(arena, *out, 3);
+                e.bytes(p, 4);
+                e.bytes(ts, 5);
+                e.dispatch(((p[0] as usize).div_ceil(256), t), e.fit(256, 32));
             }
             MOp::LoopBlend {
                 a,
@@ -10912,6 +10969,24 @@ impl MetalPlan<'_> {
                 e.buf(arena, *out, 3);
                 e.bytes(&[*n, *hc], 4);
                 e.dispatch((*hc as usize, 1), e.fit(1024, 32));
+            }
+            MOp::BlockConv {
+                pipe,
+                x,
+                k,
+                base,
+                out,
+                p,
+                ts,
+            } => {
+                e.pipe(*pipe);
+                e.buf(arena, *x, 0);
+                e.buf(arena, *k, 1);
+                e.buf(consts, *base, 2);
+                e.buf(arena, *out, 3);
+                e.bytes(p, 4);
+                e.bytes(ts, 5);
+                e.dispatch(((p[0] as usize).div_ceil(256), 1), e.fit(256, 32));
             }
             MOp::LoopBlend {
                 pipe,

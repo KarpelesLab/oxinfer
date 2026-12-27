@@ -138,11 +138,12 @@ pub enum Op<'a> {
         scale: f32,
         window: Option<usize>,
         gate: Option<(View, usize)>,
-        /// Multi-token plans of a DSpark draft's block: `(causal, window)`: every token of the step
-        /// sees the cached positions before the step's first (the last `window`, if not 0) and
-        /// the step's tokens (those up to its own when `causal`), instead of the positions up to
-        /// its own.
-        block: Option<(bool, usize)>,
+        /// Multi-token plans of a DSpark draft's block: `(causal, window, own)`: every token of
+        /// the step sees the cached positions before the step's first (the last `window`, if not
+        /// 0, before the step's first position, or with `own` before the token's own: DFlash-2's
+        /// rows) and the step's tokens (those up to its own when `causal`), instead of the
+        /// positions up to its own.
+        block: Option<(bool, usize, bool)>,
     },
     /// Causal depthwise conv of kernel `kc` over `dim` channels with SiLU: `out = silu(sum of
     /// w[ch][j] * input j)`, inputs being the `kc - 1` earlier ones in recurrent state `state`
@@ -343,6 +344,21 @@ pub enum Op<'a> {
         n: usize,
         hc: usize,
         eps: f32,
+    },
+    /// DFlash-2's convolution over the rows of a draft block's step (`crate::dspark`,
+    /// `Dflash2Config`): row `r` of `out` is `sum over taps t <= r of (base[t][c] + k[r][t][c /
+    /// group]) * x[r - t][c]` over the `n` channels, `base` `[taps, n]`, `k` a row's `taps * n /
+    /// group` coefficients. The rows are the step's own (a step of one token sees tap 0 only);
+    /// `out` is another place than `x`. A plan of a single conversation's rows only (not
+    /// [`DecodePlan::step_rows`]).
+    BlockConv {
+        x: View,
+        k: View,
+        out: View,
+        base: &'a [f32],
+        n: usize,
+        taps: usize,
+        group: usize,
     },
 }
 

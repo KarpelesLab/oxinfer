@@ -899,7 +899,8 @@ extern "C" __global__ void dkv_pack(const DKP* tab, unsigned char* out, unsigned
 // derived from len on the device, so the launch does not depend on the position.
 // sp = [position, first position of the step, tokens of the step, index in the step]. block: 1 a
 // DSpark draft block (every token sees the cached positions before the step, the last `window` if
-// set, and the step's tokens), 2 causal within the block.
+// set, and the step's tokens), 2 causal within the block, 8 the window before each token's own
+// position rather than the step's first (DFlash-2's rows).
 // block 4: QSA (`Op::AttendSel`, Qwen4-Exp): window is the block size r and _q the blocks kept; past
 // _q complete blocks the keys are the len positions listed at idx (`dqsa_topk`), else all.
 // ring: as DQP's.
@@ -918,8 +919,8 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
             listed = true;
         }
     } else if (p.block & 1) {
-        unsigned int pos0 = sp[1];
-        lo = window != 0 && pos0 > window ? pos0 - window : 0;
+        unsigned int pos0 = sp[1], at = (p.block & 8) ? pos0 + sp[3] + 1 : pos0;
+        lo = window != 0 && at > window ? at - window : 0;
         len = (p.block & 2) ? pos0 + sp[3] + 1 : pos0 + sp[2];
     } else {
         len = sp[0] + 1;
@@ -1856,6 +1857,23 @@ extern "C" __global__ void dloop_blend_t(const float* a, const float* u, const f
                                          unsigned int has_u, float eps, unsigned int as, unsigned int us, unsigned int vs, unsigned int os) {
     size_t t = blockIdx.y;
     dloop_blend_body(a + t * as, u + t * us, v + t * vs, out + t * os, coef, n, has_u, eps);
+}
+// `Op::BlockConv`, DFlash-2's convolution over a draft block's rows: grid (blocks of n, rows), row
+// `r0 + blockIdx.y` of `out` from that row of `x` and the `taps - 1` before it in the step (rows
+// `xs`, `ks`, `os` floats apart), each product and sum rounded once in the host's order
+// (`Dspark::conv`).
+extern "C" __global__ void dblock_conv(const float* x, const float* k, const float* base, float* out, unsigned int n,
+                                       unsigned int taps, unsigned int group, unsigned int xs, unsigned int ks, unsigned int os,
+                                       unsigned int r0) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int r = r0 + blockIdx.y;
+    if (c >= n) return;
+    const float* kr = k + (size_t)r * ks + c / group;
+    unsigned int groups = n / group;
+    float acc = __fmul_rn(x[(size_t)r * xs + c], base[c] + kr[0]);
+    for (unsigned int t = 1; t < taps && t <= r; t++)
+        acc = __fadd_rn(acc, __fmul_rn(base[t * n + c] + kr[t * groups], x[(size_t)(r - t) * xs + c]));
+    out[(size_t)r * os + c] = acc;
 }
 extern "C" __global__ void dattn_combine(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd) {
     PDL_GO();

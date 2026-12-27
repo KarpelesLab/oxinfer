@@ -3720,6 +3720,23 @@ kernel void dec_loop_blend(device const float* a [[buffer(0)]], device const flo
     threadgroup float red[32];
     loop_blend_body(a, u, v, out, coef, p, s, tid, nt, sg, lane, red);
 }
+// `Op::BlockConv`, DFlash-2's convolution over a draft block's rows: grid (channel blocks, rows),
+// row p.w + y of out from that row of x and the taps - 1 before it (p: n, taps, group; ts: the
+// strides of x, k, out).
+kernel void dec_block_conv(device const float* x [[buffer(0)]], device const float* k [[buffer(1)]],
+                           device const float* base [[buffer(2)]], device float* out [[buffer(3)]],
+                           constant uint4& p [[buffer(4)]], constant uint4& ts [[buffer(5)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]],
+                           uint2 nt [[threads_per_threadgroup]], uint2 ng [[threadgroups_per_grid]]) {
+    uint n = p.x, taps = p.y, group = p.z, groups = n / group, r = p.w + tg.y;
+    for (uint c = tg.x * nt.x + tid.x; c < n; c += ng.x * nt.x) {
+        device const float* kr = k + (ulong)r * ts.y + c / group;
+        float acc = x[(ulong)r * ts.x + c] * (base[c] + kr[0]);
+        for (uint t = 1; t < taps && t <= r; t++)
+            acc += (base[t * n + c] + kr[t * groups]) * x[(ulong)(r - t) * ts.x + c];
+        out[(ulong)r * ts.z + c] = acc;
+    }
+}
 // Several tokens (grid y): ts = strides of a, u, v, out.
 kernel void dec_loop_blend_t(device const float* a [[buffer(0)]], device const float* u [[buffer(1)]], device const float* v [[buffer(2)]],
                              device float* out [[buffer(3)]], device const float* coef [[buffer(4)]], constant uint4& p [[buffer(5)]],

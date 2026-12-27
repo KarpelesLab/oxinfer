@@ -2737,34 +2737,54 @@ impl<'a> Dspark<'a> {
         });
     }
 
-    /// DFlash-2's candidate selector on one row's logits ([`Dflash2Config`]): the `top_k`
-    /// largest keep their logit plus the pair score with `prev`, the others are out.
-    fn select(&self, s: &Selector, hid: &[f32], prev: u32, logits: &mut [f32]) {
+    /// DFlash-2's candidates of each of the `k` rows of `logits` (`[k, vocab]`: the `top_k`
+    /// largest of a row, of equals the lower ids) and the rows `hid` (`[k, H]`) projected for the
+    /// pair scores (`[k, rank]`), the rows in parallel.
+    fn select_rows(&self, s: &Selector, hid: &[f32], logits: &[f32], k: usize) -> (Vec<Vec<(f32, u32)>>, Vec<f32>) {
+        let d = self.cfg.dflash2.as_ref().expect("a selector without its sizes");
+        let v = logits.len() / k;
+        let top_k = d.top_k;
+        let mut tops: Vec<Vec<(f32, u32)>> = vec![Vec::new(); k];
+        let tp = SendPtrTop(tops.as_mut_ptr());
+        crate::pool::run(k, &|i| {
+            let mut top: Vec<(f32, u32)> = Vec::with_capacity(top_k + 1);
+            for (j, &x) in logits[i * v..(i + 1) * v].iter().enumerate() {
+                if top.len() == top_k && x <= top[top_k - 1].0 {
+                    continue;
+                }
+                let at = top.partition_point(|&(t, _)| t >= x);
+                top.insert(at, (x, j as u32));
+                top.truncate(top_k);
+            }
+            // SAFETY: each job writes its own row's entry.
+            unsafe { *tp.get().add(i) = top };
+        });
+        let mut hp = vec![0f32; k * d.rank];
+        linear(&s.hidden, d.rank, self.cfg.hidden, hid, k, &mut hp);
+        (tops, hp)
+    }
+
+    /// DFlash-2's candidate selector on one row's logits ([`Dflash2Config`]): of its candidates
+    /// `top` and projected row `hp` ([`Self::select_rows`]), the candidates keep their logit plus
+    /// the pair score with `prev`, the others are out. Returns the candidates' ids in increasing
+    /// order.
+    fn select(&self, s: &Selector, top: &[(f32, u32)], hp: &[f32], prev: u32, logits: &mut [f32]) -> Vec<u32> {
         let d = self.cfg.dflash2.as_ref().expect("a selector without its sizes");
         let r = d.rank;
-        // The candidates: the largest logits (of equals, the lower ids).
-        let mut top: Vec<(f32, u32)> = Vec::with_capacity(d.top_k + 1);
-        for (i, &v) in logits.iter().enumerate() {
-            if top.len() == d.top_k && v <= top[d.top_k - 1].0 {
-                continue;
-            }
-            let at = top.partition_point(|&(t, _)| t >= v);
-            top.insert(at, (v, i as u32));
-            top.truncate(d.top_k);
-        }
-        let mut hp = vec![0f32; r];
-        linear(&s.hidden, r, self.cfg.hidden, hid, 1, &mut hp);
         let mut p = vec![0f32; r];
         s.pred.row(prev as usize, &mut p);
-        for (a, b) in p.iter_mut().zip(&hp) {
+        for (a, b) in p.iter_mut().zip(hp) {
             *a *= b;
         }
         let mut sc = vec![0f32; r];
         logits.fill(f32::NEG_INFINITY);
-        for (v, c) in top {
+        for &(v, c) in top {
             s.succ.row(c as usize, &mut sc);
             logits[c as usize] = v + dot(&p, &sc);
         }
+        let mut ids: Vec<u32> = top.iter().map(|e| e.1).collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// The bridge write after layer `li` on the block's residual streams `x` (`[nb, H]`, updated
@@ -3037,17 +3057,31 @@ impl<'a> Dspark<'a> {
     ) -> Proposal {
         let mut p = Proposal::default();
         let greedy = sampler.plain_greedy();
-        p.tokens = self.slots(target, sess, anchor, k, greedy, &mut |_, logits, conf| {
+        p.tokens = self.slots(target, sess, anchor, k, greedy, &mut |_, logits, conf, cands| {
             if conf.is_some_and(|c| c < conf_min) {
                 return None;
             }
-            let q = sampler.dist_of(logits, true);
-            let d = if sampler.greedy() {
-                q.first()
-            } else {
-                Sampler::draw_dist(&q, sampler.peek_uniform(p.dists.len()))
+            // (Greedy over a selector's candidates: the argmax and softmax of the row, read
+            // over them alone, the rest of the row being minus infinity.)
+            let (q, d, pd) = match cands.filter(|c| greedy && !c.is_empty()) {
+                Some(c) => {
+                    let d = c
+                        .iter()
+                        .copied()
+                        .fold(c[0], |a, t| if logits[t as usize] > logits[a as usize] { t } else { a });
+                    (Dist::point(d), d, softmax_among(logits, c, d))
+                }
+                None => {
+                    let q = sampler.dist_of(logits, true);
+                    let d = if sampler.greedy() {
+                        q.first()
+                    } else {
+                        Sampler::draw_dist(&q, sampler.peek_uniform(p.dists.len()))
+                    };
+                    let pd = softmax_at(logits, d);
+                    (q, d, pd)
+                }
             };
-            let pd = softmax_at(logits, d);
             if pd < p_min {
                 return None;
             }
@@ -3078,7 +3112,7 @@ impl<'a> Dspark<'a> {
     ) -> (Vec<f32>, Vec<u32>, Vec<f32>) {
         let mut out = Vec::new();
         let mut confs = Vec::new();
-        let drafts = self.slots(target, sess, anchor, k, false, &mut |_, logits, conf| {
+        let drafts = self.slots(target, sess, anchor, k, false, &mut |_, logits, conf, _| {
             out.extend_from_slice(logits);
             confs.extend(conf);
             Some(crate::sampler::argmax(logits))
@@ -3162,14 +3196,19 @@ impl<'a> Dspark<'a> {
         let mut out = Vec::with_capacity(k);
         let mut prev = anchor;
         let mut state = self.markov.as_ref().map(|m| vec![0f32; m.rank]);
+        // DFlash-2: every slot's candidates and projected row at once (they do not depend on
+        // the tokens chosen before it).
+        let sel = self.selector.as_ref().map(|s| self.select_rows(s, rows, &logits, k));
+        let mut cands: Vec<u32> = Vec::new();
         for i in 0..k {
             let li = &mut logits[i * v..(i + 1) * v];
             let hid_i = &rows[i * h..(i + 1) * h];
             if let Some(b) = &self.bridge {
                 self.refine(target, b, &stash, first + i, prev, li);
             }
-            if let Some(s) = &self.selector {
-                self.select(s, hid_i, prev, li);
+            if let (Some(s), Some((top, hp))) = (&self.selector, &sel) {
+                let r = hp.len() / k;
+                cands = self.select(s, &top[i], &hp[i * r..(i + 1) * r], prev, li);
             }
             let mut w1 = Vec::new();
             if let Some(m) = &self.markov {
@@ -3217,7 +3256,9 @@ impl<'a> Dspark<'a> {
                 }
                 1.0 / (1.0 + (-z).exp())
             });
-            let Some(t) = choose(i, li, conf) else { break };
+            let Some(t) = choose(i, li, conf, sel.as_ref().map(|_| &cands[..])) else {
+                break;
+            };
             prev = t;
             out.push(t);
             // The next slot's bias came from the device's choice.
@@ -3320,7 +3361,7 @@ impl Dspark<'_> {
                 let v = lg.len() / k;
                 let mut out = Vec::with_capacity(k);
                 for (i, &want) in toks.iter().enumerate() {
-                    let Some(t) = choose(i, &mut lg[i * v..(i + 1) * v], None) else {
+                    let Some(t) = choose(i, &mut lg[i * v..(i + 1) * v], None, None) else {
                         break;
                     };
                     out.push(t);
@@ -3346,7 +3387,7 @@ impl Dspark<'_> {
         for i in 0..k {
             let li = &mut logits[i * v..(i + 1) * v];
             d.slot(target, prev, &mut state, &rows[i * h..(i + 1) * h], &context, li);
-            let Some(t) = choose(i, li, None) else { break };
+            let Some(t) = choose(i, li, None, None) else { break };
             prev = t;
             out.push(t);
         }
@@ -3387,9 +3428,9 @@ impl Dspark<'_> {
                 return None;
             }
             let Backbone::Gqa(g) = &self.cfg.backbone else { return None };
-            // (DFlash-2's convolutions and selector have no plan: the block's products go to
-            // the device one by one, [`Dspark::lin`].)
-            if self.ink.is_some() || self.cfg.dflash2.is_some() {
+            // (DFlash-2's convolutions are the block plan's [`crate::gpu::decode::Op::BlockConv`],
+            // its selector the host's, over the block's logits.)
+            if self.ink.is_some() {
                 return None;
             }
             let be = crate::gpu::active()?;
@@ -3479,8 +3520,9 @@ impl Dspark<'_> {
         self.gpu.peek().flatten()
     }
 
-    /// Whether the GPU plans are built ([`Self::init_gpu`]).
-    fn gpu_built(&self) -> bool {
+    /// Whether the GPU plans are built ([`Self::init_gpu`]): the draft passes of sessions made
+    /// since run on them.
+    pub fn gpu_built(&self) -> bool {
         self.gpu.peek().flatten().is_some()
     }
 
@@ -3595,6 +3637,12 @@ impl Dspark<'_> {
         let act2 = gr.buf(c.inter);
         let hidden = gr.buf(h);
         let logits = gr.buf(vocab);
+        // DFlash-2: a layer's coefficients of its convolutions, a sublayer's input and output
+        // after them ([`Op::BlockConv`]).
+        let conv = c.dflash2.map(|d| {
+            let per = d.taps * (h / d.group);
+            (d, per, gr.buf(2 * per), gr.buf(h), gr.buf(h))
+        });
         gr.input = x;
         gr.hidden = hidden;
         gr.n_hidden = h;
@@ -3611,17 +3659,61 @@ impl Dspark<'_> {
                 mode,
             })
         };
+        // `x += y`, as the host's `add_inplace`.
+        let add = |x, y| Op::Ew {
+            kind: Ew::Combine { sa: 1.0, sb: 1.0, s: 1.0 },
+            a: x,
+            b: Some(y),
+            out: x,
+            n: h,
+        };
         for (li, l) in self.dense().layers.iter().enumerate() {
             let Attn::Gqa(a) = &l.attn else { return None };
             if !g.sandwich && a.scalar != 1.0 {
                 return None;
             }
+            if c.dflash2.is_some() && l.conv.is_none() {
+                return None;
+            }
             gr.kv.push((nkv, hd));
             gr.ops.push(Op::norm(x, hn, &a.attn_norm, h, c.eps));
-            gr.ops.push(lin(&a.q, nh * hd, h, hn, qkv, LinMode::Store)?);
-            gr.ops.push(lin(&a.k, nkv * hd, h, hn, qkv.at(nh * hd), LinMode::Store)?);
+            // (DFlash-2: the convolution before the sublayer, its coefficients from the normed
+            // input; the one after it reads the rest of them.)
+            let conv_in = |gr: &mut Graph<'s>, cv: &'s Conv, src| -> Option<_> {
+                let (d, per, kc, xin, _) = conv?;
+                gr.ops.push(lin(&cv.proj, 2 * per, h, src, kc, LinMode::Store)?);
+                gr.ops.push(Op::BlockConv {
+                    x: src,
+                    k: kc,
+                    out: xin,
+                    base: &cv.base[..d.taps * h],
+                    n: h,
+                    taps: d.taps,
+                    group: d.group,
+                });
+                Some(xin)
+            };
+            let conv_out = |gr: &mut Graph<'s>, cv: &'s Conv, src| -> Option<_> {
+                let (d, per, kc, _, xout) = conv?;
+                gr.ops.push(Op::BlockConv {
+                    x: src,
+                    k: kc.at(per),
+                    out: xout,
+                    base: &cv.base[d.taps * h..],
+                    n: h,
+                    taps: d.taps,
+                    group: d.group,
+                });
+                Some(xout)
+            };
+            let ain = match &l.conv {
+                Some((cv, _)) => conv_in(&mut gr, cv, hn)?,
+                None => hn,
+            };
+            gr.ops.push(lin(&a.q, nh * hd, h, ain, qkv, LinMode::Store)?);
+            gr.ops.push(lin(&a.k, nkv * hd, h, ain, qkv.at(nh * hd), LinMode::Store)?);
             if let Some(v) = &a.v {
-                gr.ops.push(lin(v, nkv * hd, h, hn, qkv.at((nh + nkv) * hd), LinMode::Store)?);
+                gr.ops.push(lin(v, nkv * hd, h, ain, qkv.at((nh + nkv) * hd), LinMode::Store)?);
             }
             gr.ops.push(Op::QkRope {
                 qkv,
@@ -3652,13 +3744,17 @@ impl Dspark<'_> {
                 scale: g.attn_scale,
                 window: None,
                 gate: None,
-                block: Some((c.causal[li], c.windows[li])),
+                block: Some((c.causal[li], c.windows[li], c.dflash2.is_some())),
             });
-            match &a.post_attn {
-                Some(w) => {
+            match (&a.post_attn, &l.conv) {
+                (Some(w), cv) => {
                     gr.ops.push(lin(&a.o, h, nh * hd, att, ob, LinMode::Store)?);
+                    let y = match cv {
+                        Some((cv, _)) => conv_out(&mut gr, cv, ob)?,
+                        None => ob,
+                    };
                     gr.ops.push(Op::AddNorm {
-                        y: ob,
+                        y,
                         x,
                         wy: Cow::Borrowed(w),
                         scale: 1.0,
@@ -3667,11 +3763,21 @@ impl Dspark<'_> {
                         eps: c.eps,
                     });
                 }
-                None => {
+                (None, Some((cv, _))) => {
+                    gr.ops.push(lin(&a.o, h, nh * hd, att, ob, LinMode::Store)?);
+                    let y = conv_out(&mut gr, cv, ob)?;
+                    gr.ops.push(add(x, y));
+                    gr.ops.push(Op::norm(x, hn, &l.ffn_norm, h, c.eps));
+                }
+                (None, None) => {
                     gr.ops.push(lin(&a.o, h, nh * hd, att, x, LinMode::Add)?);
                     gr.ops.push(Op::norm(x, hn, &l.ffn_norm, h, c.eps));
                 }
             }
+            let fin = match &l.conv {
+                Some((_, cv)) => conv_in(&mut gr, cv, hn)?,
+                None => hn,
+            };
             let (gw, uw) = (l.gate.as_ref(), l.up.as_ref());
             if pairable(&gw, &uw) {
                 gr.ops.push(Op::Linear {
@@ -3680,13 +3786,13 @@ impl Dspark<'_> {
                     w2: Some((uw, Self::dev(&l.up, c.inter, h)?)),
                     n_out: c.inter,
                     n_in: h,
-                    x: hn,
+                    x: fin,
                     y: act,
                     mode: if g.gelu { LinMode::GeluPair } else { LinMode::SiluPair },
                 });
             } else {
-                gr.ops.push(lin(&l.gate, c.inter, h, hn, act2, LinMode::Store)?);
-                gr.ops.push(lin(&l.up, c.inter, h, hn, act, LinMode::Store)?);
+                gr.ops.push(lin(&l.gate, c.inter, h, fin, act2, LinMode::Store)?);
+                gr.ops.push(lin(&l.up, c.inter, h, fin, act, LinMode::Store)?);
                 gr.ops.push(Op::Glu {
                     g: act2,
                     u: act,
@@ -3695,11 +3801,15 @@ impl Dspark<'_> {
                     gelu: g.gelu,
                 });
             }
-            match &a.post_ffn {
-                Some(w) => {
+            match (&a.post_ffn, &l.conv) {
+                (Some(w), cv) => {
                     gr.ops.push(lin(&l.down, h, c.inter, act, ob, LinMode::Store)?);
+                    let y = match cv {
+                        Some((_, cv)) => conv_out(&mut gr, cv, ob)?,
+                        None => ob,
+                    };
                     gr.ops.push(Op::AddNorm {
-                        y: ob,
+                        y,
                         x,
                         wy: Cow::Borrowed(w),
                         scale: a.scalar,
@@ -3708,7 +3818,12 @@ impl Dspark<'_> {
                         eps: c.eps,
                     });
                 }
-                None => gr.ops.push(lin(&l.down, h, c.inter, act, x, LinMode::Add)?),
+                (None, Some((_, cv))) => {
+                    gr.ops.push(lin(&l.down, h, c.inter, act, ob, LinMode::Store)?);
+                    let y = conv_out(&mut gr, cv, ob)?;
+                    gr.ops.push(add(x, y));
+                }
+                (None, None) => gr.ops.push(lin(&l.down, h, c.inter, act, x, LinMode::Add)?),
             }
         }
         gr.ops.push(Op::norm(x, hidden, &self.dense().out_norm, h, c.eps));
@@ -3830,7 +3945,9 @@ impl Dspark<'_> {
 }
 
 /// Picks a slot's token from `(slot, logits, confidence)`; None ends the block.
-type ChooseSlot<'c> = dyn FnMut(usize, &[f32], Option<f32>) -> Option<u32> + 'c;
+/// The slot's candidates, when its logits are minus infinity but for them (DFlash-2's selector):
+/// their ids in increasing order.
+type ChooseSlot<'c> = dyn FnMut(usize, &[f32], Option<f32>, Option<&[u32]>) -> Option<u32> + 'c;
 
 /// The drafts of one pass.
 #[derive(Clone, Debug, Default)]
@@ -5115,6 +5232,16 @@ where
 
 /// `softmax(logits)[t]`.
 /// (Eight lanes, so the passes vectorize: a draft's vocabulary takes 0.05 ms instead of 0.2.)
+/// [`softmax_at`] of a row that is minus infinity but at `ids`.
+fn softmax_among(logits: &[f32], ids: &[u32], t: u32) -> f32 {
+    let m = ids.iter().map(|&i| logits[i as usize]).fold(f32::NEG_INFINITY, f32::max);
+    if m == f32::NEG_INFINITY {
+        return 0.0;
+    }
+    let total: f32 = ids.iter().map(|&i| fast_exp(logits[i as usize] - m)).sum();
+    fast_exp(logits[t as usize] - m) / total
+}
+
 fn softmax_at(logits: &[f32], t: u32) -> f32 {
     let (ch, rest) = logits.as_chunks::<8>();
     let mut mx = [f32::NEG_INFINITY; 8];
@@ -5143,6 +5270,17 @@ unsafe impl Send for SendPtr16 {}
 unsafe impl Sync for SendPtr16 {}
 impl SendPtr16 {
     fn get(self) -> *mut u16 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendPtrTop(*mut Vec<(f32, u32)>);
+unsafe impl Send for SendPtrTop {}
+unsafe impl Sync for SendPtrTop {}
+impl SendPtrTop {
+    #[inline(always)]
+    fn get(self) -> *mut Vec<(f32, u32)> {
         self.0
     }
 }

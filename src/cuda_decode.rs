@@ -310,6 +310,7 @@ impl COp {
             COp::GExperts { .. } => "experts-ggml",
             COp::PleGate { .. } => "ple-gate",
             COp::LoopBlend { .. } => "loop-blend",
+            COp::BlockConv { .. } => "block-conv",
             COp::QsaKey { .. } => "qsa-key",
             COp::QsaSel { .. } => "qsa-select",
             COp::Norm { .. } => "norm",
@@ -464,6 +465,17 @@ enum COp {
         out: P,
         n: u32,
         hc: u32,
+    },
+    /// `Op::BlockConv` (`dblock_conv`).
+    BlockConv {
+        f: F,
+        x: P,
+        k: P,
+        base: P,
+        out: P,
+        n: u32,
+        taps: u32,
+        group: u32,
     },
     /// `Op::LoopBlend`: a block per stream (`dloop_blend`).
     LoopBlend {
@@ -714,6 +726,7 @@ impl COp {
             }
             COp::PleGate { k, q, v, out, .. } => vec![&mut k.a, &mut q.a, &mut v.a, &mut out.a],
             COp::LoopBlend { a, u, v, out, coef, .. } => vec![&mut a.a, &mut u.a, &mut v.a, &mut out.a, &mut coef.a],
+            COp::BlockConv { x, k, base, out, .. } => vec![&mut x.a, &mut k.a, &mut base.a, &mut out.a],
             COp::QsaKey { k, kout, vout, w, cs, .. } => vec![&mut k.a, &mut kout.a, &mut vout.a, &mut w.a, &mut cs.a],
             COp::QsaSel { q, w, cs, scores, sel, .. } => vec![&mut q.a, &mut w.a, &mut cs.a, &mut scores.a, &mut sel.a],
             COp::Norm { x, out, w, .. } => vec![&mut x.a, &mut out.a, &mut w.a],
@@ -2947,6 +2960,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::LoraUp { .. } => "lora-up",
         Op::Fold { .. } => "hadamard-fold",
         Op::LoopBlend { .. } => "loop-blend",
+        Op::BlockConv { .. } => "block-conv",
     }
 }
 
@@ -4184,7 +4198,7 @@ impl CudaBackend {
                         part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if pf { PF_ATTN } else { tokens });
                         let grp = attn_grp(nh / nkv, d);
                         let (window, block) = match block {
-                            Some((causal, w)) => (w, 1 | (causal as u32) << 1),
+                            Some((causal, w, own)) => (w, 1 | (causal as u32) << 1 | (own as u32) << 3),
                             None => (window.unwrap_or(0), 0),
                         };
                         // (`dattnh_*` and the others' `h` variants: over half rows; `q`: q8 rows.)
@@ -4473,6 +4487,29 @@ impl CudaBackend {
                             hc: hc as u32,
                             has_u: u.is_some() as u32,
                             eps,
+                        })
+                    }
+                    Op::BlockConv {
+                        x,
+                        k,
+                        out,
+                        base,
+                        n,
+                        taps,
+                        group,
+                    } => {
+                        if taps == 0 || group == 0 || !n.is_multiple_of(group) || base.len() != taps * n || x.buf == out.buf {
+                            return None;
+                        }
+                        ops.push(COp::BlockConv {
+                            f: self.func("dblock_conv")?,
+                            x: byte(x),
+                            k: byte(k),
+                            base: cst(base),
+                            out: byte(out),
+                            n: n as u32,
+                            taps: taps as u32,
+                            group: group as u32,
                         })
                     }
                     Op::HcPre { gate, xn, out, n, hc } => ops.push(COp::Ew {
@@ -6379,6 +6416,16 @@ impl CudaPlan<'_> {
                 let (a, u, v, out, coef) = (a.at(j), u.at(j), v.at(j), out.at(j), coef.a);
                 be.launch(f, (hc, 1), 256, &mut args![a, u, v, out, coef, n, has_u, eps])
             }
+            COp::BlockConv {
+                f,
+                x,
+                k,
+                base,
+                out,
+                n,
+                taps,
+                group,
+            } => self.launch_block_conv(f, x, k, base, out, n, taps, group, j, 1),
             COp::QsaKey {
                 f,
                 k,
@@ -8067,6 +8114,19 @@ impl CudaPlan<'_> {
 
     /// Launches `op` over the step's `t` tokens: matvecs at once, the rest token by token; the
     /// recurrent ops keep their inputs first (multi-token plans).
+    /// [`COp::BlockConv`] over rows `r0..r0 + rows` of a step.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_block_conv(&self, f: F, x: P, k: P, base: P, out: P, n: u32, taps: u32, group: u32, r0: usize, rows: usize) -> bool {
+        let st = |p: P| (p.ts / 4) as u32;
+        let (xa, ka, ba, oa, xs, ks, os, r0) = (x.a, k.a, base.a, out.a, st(x), st(k), st(out), r0 as u32);
+        self.be.launch(
+            f,
+            (n.div_ceil(256), rows as u32),
+            256,
+            &mut args![xa, ka, ba, oa, n, taps, group, xs, ks, os, r0],
+        )
+    }
+
     fn launch_tokens(&self, op: &COp, slot: &CudaSlot, t: usize) -> bool {
         let be = self.be;
         // (A piece of a routed experts op: its grouped GEMMs alone; its slot holds its experts'
@@ -8267,6 +8327,17 @@ impl CudaPlan<'_> {
                     return ok;
                 }
             }
+            // (Every row in one launch: a row reads the rows before it.)
+            COp::BlockConv {
+                f,
+                x,
+                k,
+                base,
+                out,
+                n,
+                taps,
+                group,
+            } => return self.launch_block_conv(f, x, k, base, out, n, taps, group, 0, t),
             _ => {}
         }
         if t > 1
@@ -8982,6 +9053,8 @@ impl CudaPlan<'_> {
                         &mut args![ca, za, ba, aa, oa, stt, ka, p, cs, zs, bs, as_, os],
                     )
                 }
+                // (Its rows are one conversation's.)
+                COp::BlockConv { .. } => false,
                 COp::QkRope { .. }
                 | COp::Attn { .. }
                 | COp::GdnConv { .. }
