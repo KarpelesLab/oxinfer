@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.53](https://github.com/KarpelesLab/oxinfer/compare/v0.0.52...v0.0.53) - 2026-12-27
+
+### Added
+
+- *(cuda)* LTX's weights read in place on unified memory (no device copy)
+- *(ltx)* the audio VAE decoder as a whole CUDA pass
+- *(ltx)* LTX-2.5's DiffVAE blocks as whole CUDA passes (NaSession)
+- *(ltx)* LTX-2.3's x1.5 latent upsampler as a whole CUDA pass
+- *(cuda)* FP8 E4M3 weight upload with block scales (LTX-2.3's -fp8 files)
+- *(advisor)* AtomicChat's Muse Glimmer 1.5 Uncensored GGUFs in the catalog
+
+### Fixed
+
+- *(ltx)* free the transformer session's device buffers before the decoders
+- *(gguf)* read padded tensor records and the llama4 pre-tokenizer
+
+### Other
+
+- *(ltx)* LTX-2.3 end to end on CUDA, FP8 / NVFP4 / LoRA runs, the new whole passes
+- *(cuda)* the VAE engine's weights prepared across the threads; a one-product flag
+- *(cluster)* automatic_split asks for the split again after a whole-model fallback
+- *(glimmer)* AtomicChat's Muse Glimmer 1.5 Uncensored GGUFs, what was checked and run
+- *(glimmer)* glimmer_check --logits, --kl and --ppl, with --lora
+- *(hf)* AtomicChat's Muse Glimmer 1.5 Uncensored repository resolves
+
 ## [0.0.52](https://github.com/KarpelesLab/oxinfer/compare/v0.0.51...v0.0.52) - 2026-12-26
 
 ### Added
