@@ -1773,8 +1773,22 @@ fn copies_in_shared_memory(kind: GpuKind, unified: bool) -> bool {
 /// Whether `memory_gb` of weights fit a device with `mem` GB for a decode plan: its own memory
 /// with the headroom, and twice the weights where the device's copy shares the host's memory.
 fn fits_device(kind: GpuKind, unified: bool, mem: f64, memory_gb: f64) -> bool {
-    let copies = if copies_in_shared_memory(kind, unified) { 2.0 } else { 1.0 };
+    fits_device_as(kind, unified, mem, memory_gb, "")
+}
+
+/// [`fits_device`] for weights stored as `label` says: FP8 ones are held once on a CUDA device
+/// that shares the host's memory ([`copies_weights`]).
+fn fits_device_as(kind: GpuKind, unified: bool, mem: f64, memory_gb: f64, label: &str) -> bool {
+    let copies = if copies_weights(kind, unified, label) { 2.0 } else { 1.0 };
     copies * memory_gb + GPU_HEADROOM_GB <= GPU_FRACTION * mem
+}
+
+/// [`copies_in_shared_memory`] for weights stored as `label` says: a CUDA device with unified
+/// memory reads FP8 E4M3 matrices in place (`cuda.rs`'s `fp8_in_place`: the mapped file's bytes
+/// and scales, no device copy), so a model stored in FP8 is held once there (its few bf16
+/// tensors, the embeddings and norms, are still copied).
+fn copies_weights(kind: GpuKind, unified: bool, label: &str) -> bool {
+    copies_in_shared_memory(kind, unified) && !label.contains("FP8")
 }
 /// What an app keeps for itself where the OS limits apps ([`crate::stream::DeviceMemory::APP_RESERVE`]).
 const APP_RESERVE_GB: f64 = 1.073741824;
@@ -2119,7 +2133,7 @@ impl Row {
                 let (scale, scaled) = hw.gpu_rate_scale();
                 let gpu = hw.gpu_ref().and_then(|(r, _)| {
                     let g = hw.gpu.as_ref()?;
-                    let fits = fits_device(g.kind, g.unified, g.memory_gb?, memory_gb);
+                    let fits = fits_device_as(g.kind, g.unified, g.memory_gb?, memory_gb, &label);
                     // (A family the backend has no decode plan for, a format it does not read:
                     // the CPU decodes.)
                     let plan = m.kind != Kind::Chat
@@ -2791,8 +2805,10 @@ fn path_of(m: &Model) -> EnginePath {
 
 /// Whether the backend has kernels for the bulk of the weights: Metal takes every format but
 /// MXFP8 and, of NVFP4, only Muse Glimmer's (FP8 with 128 x 128 block scales only; the
-/// ternary GGUF types too); CUDA takes bf16, oxinfer's / MLX's Q8 and Q4 blocks and the GGUF
-/// types but the ternary ones (`cuda.rs`'s `gg_supported`), no FP8; of NVFP4, Muse Glimmer's
+/// ternary GGUF types too); CUDA takes bf16, oxinfer's / MLX's Q8 and Q4 blocks, the GGUF
+/// types but the ternary ones (`cuda.rs`'s `gg_supported`) and, since December 27, FP8 E4M3
+/// with its scales per tensor, row, block or MXFP8 run (`CudaBackend::upload_fp8`: the prompt
+/// GEMMs, the matvecs, the experts, the decode and prefill plans); of NVFP4, Muse Glimmer's
 /// on both (its decode plans read the blocks and quantize the MLPs' inputs; Ripple's steps
 /// stay on the host, its long passes' products alone go to the device); Vulkan bf16 and the Q8 / Q4 blocks, no GGUF or FP8
 /// (`vulkan.rs` `upload_weight`).
@@ -2801,13 +2817,15 @@ fn path_of(m: &Model) -> EnginePath {
 fn gpu_takes(kind: GpuKind, format: Format, label: &str, repo: &str) -> bool {
     let lower = repo.to_ascii_lowercase();
     let nvfp4 = label.contains("NVFP4") || lower.contains("nvfp4");
-    if label.contains("MXFP8") || (nvfp4 && !(matches!(kind, GpuKind::Cuda | GpuKind::Metal) && lower.contains("muse-glimmer"))) {
+    if (label.contains("MXFP8") && kind != GpuKind::Cuda)
+        || (nvfp4 && !(matches!(kind, GpuKind::Cuda | GpuKind::Metal) && lower.contains("muse-glimmer")))
+    {
         return false;
     }
     let gguf = lower.contains("gguf") || format.ggml().is_some();
     match kind {
         GpuKind::Metal => true,
-        GpuKind::Cuda => !label.contains("FP8") && !(gguf && ternary(&lower)),
+        GpuKind::Cuda => !(gguf && ternary(&lower)),
         GpuKind::Vulkan => matches!(format, Format::Bf16 | Format::Q8 | Format::Q4) && !label.contains("FP8") && !gguf,
     }
 }
@@ -2937,13 +2955,15 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
             };
             // A device decode plan keeps every weight on the device: on a discrete GPU they must
             // fit its memory; Metal's unified memory wraps the host's (streamed layers per pass),
-            // CUDA's holds a second copy. FP8 has Metal GEMMs but no decode matvec.
+            // CUDA's holds a second copy (but of FP8 matrices, read in place). FP8 has Metal
+            // GEMMs but no decode matvec; CUDA decodes it.
             let on_gpu = gpu.filter(|g| {
                 graph
                     && g.kind != GpuKind::Vulkan
-                    && !label.contains("FP8")
-                    && ((g.unified && !copies_in_shared_memory(g.kind, g.unified))
-                        || g.memory_gb.is_some_and(|mem| fits_device(g.kind, g.unified, mem, memory_gb)))
+                    && !(label.contains("FP8") && g.kind != GpuKind::Cuda)
+                    && ((g.unified && !copies_weights(g.kind, g.unified, label))
+                        || g.memory_gb
+                            .is_some_and(|mem| fits_device_as(g.kind, g.unified, mem, memory_gb, label)))
             });
             let measured = streamed && m.moe && on_gpu.is_some_and(|g| g.unified);
             (prefill, on_gpu.map_or(Unit::Cpu, |g| Unit::Gpu(g.kind)), measured)
@@ -3910,6 +3930,32 @@ mod tests {
             "GPU (CUDA) prefill + decode"
         );
         assert_eq!(label(&rows, "stabilityai/sd-turbo", 0), "GPU (CUDA)");
+        // FP8 (block scales, MXFP8) goes to a CUDA card and decodes there when it fits: not
+        // Qwen4-35B-A3B-FP8's 35 GB on 16, but on an RTX PRO 6000.
+        assert_eq!(label(&rows, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill, CPU decode");
+        let pro = survey(&hw(256.0, Some((GpuKind::Cuda, "NVIDIA RTX PRO 6000 Blackwell", 96.0)), 500.0));
+        assert_eq!(label(&pro, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill + decode");
+        assert!(gpu_takes(
+            GpuKind::Cuda,
+            Format::Q8,
+            "MXFP8",
+            "thinkingmachines/Inkling-2-Small-MXFP8"
+        ));
+        assert!(!gpu_takes(
+            GpuKind::Metal,
+            Format::Q8,
+            "MXFP8",
+            "thinkingmachines/Inkling-2-Small-MXFP8"
+        ));
+        assert!(!gpu_takes(GpuKind::Vulkan, Format::Q8, "FP8", "Qwen/Qwen4-35B-A3B-FP8"));
+        let v = &row(&pro, "Qwen/Qwen4-35B-A3B-FP8").variants[0];
+        assert_eq!(v.runs, Runs::Gpu, "{v:?}");
+        // On a DGX Spark (CUDA, unified memory) its FP8 matrices are read in place: held once.
+        let mut spark = hw(121.0, Some((GpuKind::Cuda, "NVIDIA GB10", 121.0)), 500.0);
+        spark.gpu.as_mut().unwrap().unified = true;
+        let rows = survey(&spark);
+        assert_eq!(label(&rows, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill + decode");
+        assert!(fits_device_as(GpuKind::Cuda, true, 121.0, 60.2, "FP8") && !fits_device(GpuKind::Cuda, true, 121.0, 60.2));
         // Vulkan: prompt matmuls only.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));
         assert_eq!(label(&rows, "Qwen/Qwen3.5-0.8B", 0), "GPU (Vulkan) prefill, CPU decode");
