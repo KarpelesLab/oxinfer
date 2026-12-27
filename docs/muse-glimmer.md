@@ -1265,6 +1265,23 @@ Eight requests at once are now 2.06 times as fast for the GGUF (118 tok/s, NVFP4
 alone with its drafter, 54.5 to 54.9 tok/s in both builds here, was 61.8-62.2 in the runs of
 December 27: not pursued.)
 
+The bf16 form on the same server (`ac1934ff`; 59.6 GB of weights, 5.5 GB more with its drafter,
+on the 96 GB machine with its live server idle beside it), the same runs; its rows take bf16's
+exact multi-token kernels, which these changes leave alone:
+
+| bf16 | 1 | 2 | 4 | 8 at once | a stream alone |
+|---|---|---|---|---|---|
+| plain | 11.1, 13.8 | 23.9, 24.1 | 41.7, 43.9 | 42.1, 42.1 | 15.9, 15.9 |
+| the drafter | 11.6, 27.3 | 23.5, 23.6 | 43.2, 43.7 | 42.0, 42.0 | 39.0, 38.1 |
+| the drafter, `b6815a2d` | 8.4, 27.3 | 23.4, 23.6 | 43.2, 43.7 | 42.0, 42.0 | 34.6, 38.0 |
+
+The first repetition of one request includes the weights' first reading (its first token at
+3.5 to 7.8 s). Eight at once are no faster than four (each stream 6.1 tok/s against 13.1): an
+8-row step of bf16's exact kernels costs about twice a 4-row one. Of the 30 replies, one
+differs between plain decoding and the drafter (the first of 2 at once, first repetition), the
+same with both builds: bf16's verification runs on the fast matmuls, whose rounding is not a
+step's. `oxinfer doctor` finds bf16 within 0.00001 nats of the CPU, as before.
+
 Qwen3-8B `Q4_K_M` (`rows_bench`, the other Q4_K model of the Mac's own files, the builds
 interleaved), ms a step, before / now: 1 row 9.21 / 9.13-9.14, 2 rows 16.26-16.32 /
 16.09-16.16, 3 rows 21.17-21.18 / 18.63-18.65, 4 rows 26.17-26.19 / 19.94-20.04, 8 rows
@@ -1512,8 +1529,8 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   Ultra): the three 4-bit forms plainly and with their drafters, the server at 1 to 8 requests
   with and without them (each request the same text in all four configurations of a form),
   `glimmer_check --rows` (the first row its run alone at every step), `oxinfer doctor` (within
-  rounding: GGUF 0.00042 nats, INT4 0.00065, NVFP4 0.040, as before), Qwen3-8B `Q4_K_M`'s
-  rows; `tests/metal_glimmer.rs`, `tests/metal_glimmer_rows.rs` (new), the `glimmer` rows of
+  rounding: GGUF 0.00042 nats, INT4 0.00065, NVFP4 0.040, bf16 0.00001, as before), the bf16
+  form on the server with and without its drafter, Qwen3-8B `Q4_K_M`'s rows; `tests/metal_glimmer.rs`, `tests/metal_glimmer_rows.rs` (new), the `glimmer` rows of
   `tests/metal_families.rs`, `tests/gpu_glimmer_dflash2.rs` and `metal::decode::tests` with
   `decode_mma_matches_single_token` (new); see [December
   28](#q4_k-and-the-int4-folder-on-simd-group-matrices-december-28).
