@@ -311,6 +311,55 @@ snapshot until the next prompt has read them. Measured on a DGX Spark, Qwen3.8-2
 with its DSpark draft: 14 tok/s in all at 2, 4 and 8 requests before, 21, 38 and 62 after
 ([the table](performance.md#a-long-prompt-beside-replies-december-2026)).
 
+**A prompt that comes beside other requests** decodes plainly too, so whatever its drafter
+computes over it is for nothing: the DSpark draft's features and context pass, the MTP layer's
+rows. Both paths that read it (its parts between the engine's cuts, `Lm::prefill_only`, and its
+last token with the reply) now read it on the target alone, in the passes it is read in with the
+drafter, its last token a row of the other requests' next step: Muse Glimmer's DFlash-2 drafter
+since December 27 ([muse-glimmer.md](muse-glimmer.md#the-default)), and Qwen's DSpark drafts
+(`DsparkDecoder::prefill_plain_checkpointed`), Qwen's MTP head (`MtpDecoder::prefill_plain`) and
+Inkling-2's drafter since December 28. The tokens wait, with those passes, for the session's next
+prompt that drafts, which goes back to where they start and runs them again with the drafter
+before its own (a cut back on Gemma 4 and Qwen3; a checkpoint taken there on Qwen3.5 / 3.6 / 3.8,
+Qwen4 and Inkling-2; where there is no way back the prompt is read with the drafter as before).
+The head the conversations share keeps its features whoever reads it. Until that prompt the
+session takes no prompt checkpoint over the tokens and writes no snapshot (a restored session
+would have no checkpoint to go back to), so the next turn of such a conversation goes back to
+where they start. `OXINFER_DRAFT_PLAIN_PROMPTS=0` reads every prompt with the drafter, as
+before. The first such prompt of a CUDA server builds the target's own prefill plan beside the
+one that captures the features (Qwen3-4B: 291 MB of VRAM, 0.04 s). Not changed: Mistral 5's
+MTP head is fed by every pass, the batched steps included (one layer's key, value and indexer
+projections a token), and GLM-5.x's by each of its passes (a whole layer a token), which their
+plain replies do not use either; Mistral Large 4, DeepSeek V4 / V4.1 and Qwen4-Exp's DSpark
+sessions keep their rounds beside other requests (above), and use the features.
+
+On mizuki's RTX 5080 (December 28; `oxinfer serve --parallel 8 --prompt-cache none`, the model
+with `lookup=0` and its drafter, `draft=none` / `mtp=0` without, or with
+`OXINFER_DRAFT_PLAIN_PROMPTS=0` for before; `tools/bench/serve_conc.py --n 1,2,4,8 --max-tokens
+128 --reps 2`, 8 different prompts of about 60 tokens, started together, streamed and greedy;
+six rounds of the three servers in turn, the last three with the same prompts and a warm-up at 2
+and 4 requests; tok/s over all the requests, the median of 12; the machine and its card shared
+with other work, so a few runs are slow outliers). In the last three rounds every reply is the
+same text in the three servers (30 of 30 per model, nine runs of each):
+
+| requests at once | 1 | 2 | 4 | 8 | first token at 8 (median) |
+|---|---|---|---|---|---|
+| Qwen3-4B `Q8_0` GGUF, plain | 166.4 | 281.5 | 485.8 | 770.0 | 0.083 s |
+| its DSpark draft (`deepseek-ai/dspark_qwen3_4b_block7`), before | 160.5 | 277.6 | 473.8 | 723.7 | 0.136 s |
+| its DSpark draft, now | 157.8 | 268.4 | 485.9 | 775.6 | 0.085 s |
+| Qwen3.5-4B `Q8_0` GGUF (ggml-org's), plain | 154.6 | 262.2 | 433.5 | 617.4 | 0.179 s |
+| its MTP layer (`mtp=1`, the repository's `mtp-*.gguf`), before | 186.6 | 254.1 | 411.8 | 559.4 | 0.248 s |
+| its MTP layer, now | 186.2 | 263.5 | 432.6 | 611.5 | 0.148 s |
+
+So the cost of the drafter against plain decoding at 2 / 4 / 8 requests went from 3.1 / 5.0 /
+9.4% to -0.5 / 0.2 / 1.0% for the MTP layer, and from 1.4 / 2.5 / 6.0% to 0.0% at 4 and -0.7%
+at 8 for the DSpark draft. At 2 requests the DSpark figure is noise (4.7% in this table; 18
+more runs of each, the same prompts, interleaved: 279.1 tok/s before, 284.5 now, first tokens
+at 0.048 / 0.038 s): whether the first request's prompt is read beside the second depends on
+which reaches the model first. One request alone is unchanged (the MTP layer 1.2 times plain
+decoding; this DSpark draft is slower than plain decoding alone on this card, 158 to 161 tok/s
+for 166, which is why a discrete CUDA card does not take it unasked).
+
 **Mistral Large 4 and DeepSeek V4 / V4.1 keep their rounds.** Their plain steps are not
 batched: `TextLm::forward_batch` runs the rows one after the other for Mistral Large 4 on
 every device and for DeepSeek V4 / V4.1 everywhere but V4.1 on Metal, so N requests in plain

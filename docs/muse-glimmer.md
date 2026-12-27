@@ -368,7 +368,9 @@ for the next prompt of the session that drafts, which runs them again for the fe
 session's next requests find it, and running it again later costs a pass of the target where
 computing its features at the first read costs only their capture (Muse Glimmer's template head
 is 149 of this prompt's 198 tokens; without that, one request after eight had its first token at
-0.17 s for 0.10). `OXINFER_DRAFT_PLAIN_PROMPTS=0` computes the features as before.
+0.17 s for 0.10). `OXINFER_DRAFT_PLAIN_PROMPTS=0` computes the features as before. Qwen's DSpark
+drafts and MTP head and Inkling-2's drafter do the same since December 28, measured on an RTX
+5080 ([speculative decoding](speculative-decoding.md#drafts-beside-other-requests)).
 
 The server on shiro's RTX PRO 6000 (December 27; Meta's `:Q4_K` GGUF and its `dflash` drafter,
 `draft=auto` or `none`, `parallel=8`, `--prompt-cache none`, prompt lookup on;
