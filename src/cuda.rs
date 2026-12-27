@@ -1451,6 +1451,8 @@ pub(crate) const MVQT: u32 = 8;
 /// Glimmer's plans. The server with `parallel=8`, 8 requests at once, Muse Glimmer on an RTX
 /// PRO 6000, tok/s at 1 / 2 / 4 rows a warp: Q4_K_M 366.0 / 393.1 / 358.5, Q8_0 307.8 / 311.7 /
 /// 302.1, AD-IQ2_V2 444.7 / 470.0 / 423.5, NVFP4 174.6 / 220.4 / 227.9 (docs/muse-glimmer.md).
+/// 1 on a unified-memory device but for NVFP4: on a DGX Spark's GB10 two rows a warp cost Muse
+/// Glimmer's `Q4_K` GGUF 13% of the server's rate at 8 requests (98.4 tok/s at 1, 85.2 at 2).
 /// `OXINFER_CUDA_MVQT_ROWS` (1 to 4) sets it for every format.
 pub(crate) fn mvqt_rows(id: u32) -> u32 {
     static R: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -1460,7 +1462,13 @@ pub(crate) fn mvqt_rows(id: u32) -> u32 {
             .and_then(|v| v.parse().ok())
             .map(|r: u32| r.clamp(1, 4))
     });
-    env.unwrap_or(if id == crate::ggml::GgmlType::NVFP4 as u32 { 4 } else { 2 })
+    env.unwrap_or(if id == crate::ggml::GgmlType::NVFP4 as u32 {
+        4
+    } else if integrated() {
+        1
+    } else {
+        2
+    })
 }
 
 /// Rows a warp of the NVFP4 sweeps over an MLP's exact quantized inputs, of `mvf4t_K` and of the
