@@ -356,6 +356,30 @@ available*), with a link to its release notes. The Models view shows the running
   starts during the download delays the restart until it ends (two minutes at most). Loaded models
   are not kept: those given with `--model` are listed again and load on use, those loaded from the
   GUI must be loaded again.
+- **On SIGHUP.** On Linux and macOS (Windows has no such signal), `kill -HUP PID` makes a
+  running `oxinfer serve` or `oxinfer web` restart into the executable now at the path it was
+  started from, with the same arguments on the same address and in the same process (its pid
+  stays), as the button's restart does: after the binary was replaced by hand, by a package or
+  by `oxinfer --update`. A file replaced by a rename is found at its path (not the old,
+  deleted one). One line is logged when the signal comes, then the old and the new version: the
+  new executable must first answer `--version` within 10 s, and when it is missing, cannot be
+  run or answers something else, one line says why and the server runs on unchanged. From the
+  signal on no model is loaded (a request that needs one is answered 503) and a cluster member
+  says it is draining, so that the others stop sending it work; the requests running and the
+  model loads under way then have up to 60 s to end, and are cut by the restart after that. There
+  is no wait for 5 idle minutes as above: the signal is an explicit request, and a second SIGHUP
+  during the 60 s restarts at once. Downloads are not waited for: they stop with the restart and
+  are not started again by themselves, and a file resumes where it stopped when the model is
+  downloaded or loaded again. Loaded models are not kept. A cluster member restarts alone and
+  rejoins on its way back, as after an update. SIGTERM and SIGINT end the server as before; so
+  does a SIGHUP that comes because the terminal the server runs in closed, and under `nohup`
+  (SIGHUP ignored) the signal does nothing. A server made through the library or the C API takes
+  no SIGHUP of its own. Checked by `tests/sighup.rs` (a binary replaced by a rename, then
+  SIGHUP: the same pid answers on the same port with a new start time; then a script that fails,
+  then no file at that path: the old server runs on) and `a_restart_asked_for` in
+  `src/server/web/update.rs` (the 503 for loads, the draining member, the wait's bound, a second
+  signal); by hand on Linux, a member of a two-member loopback cluster rejoined under its node id
+  after a SIGHUP, and a server under `script` ended when its terminal was closed.
 - **When it cannot.** With a read-only management API, without a binary for this platform, when
   the executable's directory is not writable (a package manager's install), or when the server
   runs inside another program (the Rust library, the C API's `oxi_server_new` with `web=1`: that

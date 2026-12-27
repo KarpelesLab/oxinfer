@@ -2781,6 +2781,13 @@ only with `--local-media`, for trusted clients. `--config FILE` reads the same o
             {"id": "embed", "model": "Qwen/Qwen3-Embedding-0.6B", "options": {"prompt_name": "query"}}]}
 ```
 
+On Linux and macOS, `kill -HUP PID` restarts a running `oxinfer serve` or `oxinfer web` into the
+executable now at the path it was started from (after the binary was replaced), with the same
+arguments on the same address and in the same process; a new executable that does not answer
+`--version` leaves the server running as it was. The requests running get up to 60 s to end (a
+second SIGHUP: at once), no model is loaded meanwhile, and SIGTERM and SIGINT still end the
+server: [On SIGHUP](web.md#updates).
+
 In the library, `oxinfer::server::Api` handles a request without any transport (method, path,
 content type, body in; a complete body or a streamed one out), and `oxinfer::server::http::start`
 serves it; `Engine::chat` runs a whole conversation (a list of `Message`s) with the cache reuse
