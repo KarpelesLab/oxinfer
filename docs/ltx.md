@@ -942,19 +942,37 @@ unless said; a golden retriever in a meadow, 384x256, 25 frames, two stages (8 +
 | IC-LoRA (`ICLoraPipeline`, union control: the CPU clip's edges as 25 PNG frames, a red fox in a snowy forest), CPU | 1.2e-6 / 9.6e-7 | 5.4e-5 / 1.3e-5 | 6.7e-5 | 2.1e-4 / 9.6e-6 | 70.8 dB | 75.3 dB |
 | the same on Metal | 2.6e-5 / 9.6e-5 | 3.0e-3 / 5.2e-4 | 3.7e-3 | 3.4e-2 / 8.8e-4 | 37.7 dB | 35.1 dB |
 | dev FP8 + the distilled LoRA 1.0 (`TI2VidTwoStagesPipeline`: 4 guided steps of 4 passes, then the LoRA's 3 steps; the soundtrack kept from stage 1), CPU | 2.2e-6 / 1.1e-6 | 2.2e-3 / 1.5e-4 | 3.2e-3 | 0.14 / (stage 1's) | 31.5 dB | 55.0 dB |
-| the same, stage 2 from the reference's upsampled latents (`OXINFER_LTX_LOAD`) | | | | 2.3e-2 / | 46.5 dB | |
+| the same, stage 2 from the reference's upsampled latents (`OXINFER_LTX_LOAD`; oxinfer's own stage-1 audio: see below) | | | | 2.3e-2 / | 46.5 dB | |
 | the same without the LoRA (`--distilled-lora-strengths 0,0`, `REF_LORA_STRENGTH=0`) | | | | 1.2e-5 / | 78.3 dB | |
 | the dev pipeline on Metal | 4.1e-5 / 1.2e-4 | 4.0e-2 / 2.9e-3 | 5.7e-2 | 0.50 / | 20.3 dB | 33.5 dB |
 
 (rel L2 of the latents; PSNR of the 8-bit frames as written, SNR of the decoded waveform.) With
 plain Euler steps LTX-2.3's distilled pipelines stay closer to the reference than LTX-2.5's
 ancestral ones above; on Metal the half-precision GEMM inputs give the same clip with small
-differences (the frames at 35 to 40 dB). The dev pipeline's second stage (the distilled LoRA's
-three steps from four guided ones' rough latents) amplifies float rounding far more: in oxinfer
-itself a 1e-6 relative change of the upsampled latents moves it by 2.0e-3, so its 2.3e-2 from the
-reference's own upsampled latents is that rounding (one forward of all 48 blocks of dev FP8 with
-the LoRA: 1.6e-4 / 7.3e-6 from the reference streamed in float32, against 6.0e-5 / 4.2e-6 for
-oxinfer moved by a 1e-6 input change), and the same stage without the LoRA stays at 1.2e-5. On
+differences (the frames at 35 to 40 dB). The dev pipeline's distance from the reference is float rounding, amplified: the reference's
+own float32 run is as far from its float64 one. Run again on a DGX Spark (CPU, float32; dev FP8 +
+the distilled LoRA 1.0, the same prompt, 384x256 x 25 frames, 4 guided steps, the same noise
+file), with the reference's stages in float64 (`REF_F64_STAGE=1,2`: the transformer and the
+denoising loops; the text encoder, upsampler and decoders as they are):
+
+| run | stage 1 video / audio | upsampled | stage 2 video |
+|---|---|---|---|
+| the reference in float32 against float64 | 7.6e-4 / 1.4e-4 | 1.7e-3 | 0.15 |
+| oxinfer against the reference in float64 | 2.7e-3 / 6.4e-4 | 6.0e-3 | 0.24 |
+| oxinfer against the reference in float32 | 3.4e-3 / 7.7e-4 | 7.7e-3 | 0.26 |
+| stage 2 alone from the same input (`OXINFER_LTX_LOAD` / `REF_LOAD`: the upsampled video and stage 1's audio): the reference in float32 / oxinfer, against float64 | | | 8.6e-4 / 2.4e-3 |
+| the same, 1e-6 relative change of the upsampled latents (`REF_JITTER`, a jittered file), the reference / oxinfer | | | 1.8e-4 / 3.1e-4 |
+
+The guided first stage (CFG 3 and 7, STG) and the LoRA's second stage both amplify, and the
+second stage follows the frozen audio of the first through the audio-to-video attention: with
+only the upsampled video loaded (the row of the first table above) oxinfer kept its own stage-1
+audio, 7.7e-4 off, and its second stage's first velocity was then 1.0e-2 off, against 1.4e-4 for
+the same call from the reference's whole input (`REF_DUMP_CALL=2:1`, `ltx_check dit` on the
+dump; 3.1e-4 from the float64 call, the reference's float32 1.9e-4). oxinfer is run to run
+identical, and its rounding is 1.5 to 3.5 times the reference's (summation orders), the same
+order; without the LoRA the second stage stays at 1.2e-5 (it amplifies far less). One forward of
+all 48 blocks with the LoRA on random inputs: 9.2e-5 / 5.5e-6 from the float64 reference, which
+in float32 is 3.9e-5 / 1.4e-6 from it. On
 Metal the dev pipeline gives another sample of the same clip (a man by a flag in a meadow under a
 mountain, the dog running at the camera; his shirt and pose differ).
 
