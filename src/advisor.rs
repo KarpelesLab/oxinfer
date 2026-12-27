@@ -293,6 +293,10 @@ pub struct Model {
     /// token are computed from it as the loader computes them from the files
     /// (`layer_cuts`), for a cluster none of whose members has the files.
     pub config: &'static str,
+    /// The model this entry packages, where [`family_name`]'s reading of the repo id is wrong
+    /// ("": that reading): the entries of one family (its quantizations, formats and
+    /// derivatives such as uncensored builds) are one model to choose a variant of.
+    pub family: &'static str,
 }
 
 impl Model {
@@ -312,7 +316,13 @@ impl Model {
             q4_token_gb: 0.0,
             active_b: 0.0,
             config: "",
+            family: "",
         }
+    }
+    /// The family this entry belongs to, by name (see [`Model::family`](Model#structfield.family)).
+    const fn family(mut self, name: &'static str) -> Model {
+        self.family = name;
+        self
     }
     /// `b` billion parameters routed through per token (see [`Model::active_b`]).
     const fn active(mut self, b: f64) -> Model {
@@ -580,6 +590,7 @@ pub const CATALOG: &[Model] = &[
         .moe()
         .note("uncensored (abliterated): the publisher's GGUF of its edited weights, one file with the n-gram table inside; --mtp fetches its MTP sidecar (1.3 GB); also :Q6_K, :Q8_0 (not run)"),
     Model::new("bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M", Kind::Chat, 35.0, 37.3, QWEN4)
+        .family("Qwen4-35B-A3B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
         .speed(3.07, 40)
         .moe()
@@ -608,6 +619,7 @@ pub const CATALOG: &[Model] = &[
     // LookAtMyQuant's 3.5 GB split: the loader's bytes per token (the codes read: hot weights
     // and the routed experts), 3.5 GB peak resident measured on an M3 Ultra.
     Model::new("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB", Kind::Chat, 35.0, 18.6, AGENT)
+        .family("Qwen4-35B-A3B")
         .fixed(Format::GgufLow, "LookAtMyQuant 2-3 bit split")
         .speed(1.31, 40)
         .moe()
@@ -939,6 +951,8 @@ pub const CATALOG: &[Model] = &[
         183.0,
         &[Text, ImageInput, Thinking, Tools],
     )
+    // (Half of its experts pruned for code: not the release's model.)
+    .family("DeepSeek-V4.1-Flash-1017-Coder")
     .fixed(Format::GgufLow, "GGUF IQ2_XXS")
     .moe()
     .note("supported, untested; 192 of 384 experts kept; fetch DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf (111 GB, the repository's root) by hand"),
@@ -1038,6 +1052,7 @@ pub const CATALOG: &[Model] = &[
         59.1,
         &[Text, Thinking, Tools],
     )
+    .family("NemoChonk-Nano-95B-A7B-Preview")
     .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
     .speed(3.94, 40)
     .moe()
@@ -1075,6 +1090,7 @@ pub const CATALOG: &[Model] = &[
         .moe()
         .note("supported, untested; text only"),
     Model::new("DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF:MXFP4_MOE", Kind::Chat, 2800.0, 1509.0, AGENT)
+        .family("Kimi-K3.1-Pro")
         .fixed(Format::GgufQ4, "GGUF MXFP4_MOE")
         .speed(84.6, 93)
         .moe()
@@ -1117,8 +1133,11 @@ pub const CATALOG: &[Model] = &[
     Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[SpeechToText])
         .note("14 languages, word timestamps, verbatim or clean transcripts"),
     Model::new("isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", Kind::Tts, 3.3, 2.5, &[TextToSpeech])
+        .family("orpheus-3b-0.1-ft")
         .note("with hubertsiuzdak/snac_24khz"),
-    Model::new("lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0", Kind::Tts, 3.3, 4.1, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),
+    Model::new("lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0", Kind::Tts, 3.3, 4.1, &[TextToSpeech])
+        .family("orpheus-3b-0.1-ft")
+        .note("with hubertsiuzdak/snac_24khz"),
     Model::new("unsloth/orpheus-3b-0.1-ft", Kind::Tts, 3.3, 6.7, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),
     Model::new(
         "unsloth/orpheus-3b-0.1-pretrained",
@@ -1306,6 +1325,7 @@ pub const CATALOG: &[Model] = &[
         63.9,
         &[TextToVideo, ImageToVideo],
     )
+    .family("Sulphur-3 Ref2VA")
     .note(
         "Sulphur-3's experimental Ref2VA transformer (int8 ConvRot blocks 2-48, 22.1 GB): references with --ref, the \
          text encoder's vision tower from mmproj-F16.gguf beside the GGUF (1.2 GB); CPU: one image reference, 448x256, 22 frames, 12 forwards in 7 min (32 s each), 37 GB resident: docs/video.md#sulphur-3",
@@ -2163,6 +2183,158 @@ impl Row {
 /// Every catalog entry on `hw`, in catalog order (by kind, then size).
 pub fn survey(hw: &Hardware) -> Vec<Row> {
     CATALOG.iter().map(|m| Row::new(m, hw)).collect()
+}
+
+// ---- families: the entries that package one model -----------------------------------------------
+
+/// Endings of a repository's name that say how it is packaged or which derivative it is, not
+/// which model: `-GGUF`, `-BF16`, `-NVFP4`, `-4bit`, `-Uncensored`, ...
+const PACKAGING_SUFFIXES: &[&str] = &[
+    "-gguf",
+    ".gguf",
+    "-bf16",
+    "-fp8",
+    "-mxfp4",
+    "-mxfp8",
+    "-nvfp4",
+    "-int4",
+    "-int8",
+    "-4bit",
+    "-8bit",
+    "-uncensored",
+    "-abliterated",
+    "-heretic",
+    "-gsq-rco",
+];
+
+/// The name of the model `m` packages: [`Model::family`](Model#structfield.family) when it is
+/// set, else the repository's name (one file of a repository: the repository's) without its
+/// packaging endings (`-GGUF`, `-BF16`, `-NVFP4`, `-4bit`, `-Uncensored`, ...) or a `Looped-`
+/// start. Case as written: entries of one family may differ in case (`gemma-4-E2B-it`,
+/// `gemma-4-e2b-it-4bit`); [`family_id`] does not.
+pub fn family_name(m: &Model) -> String {
+    if !m.family.is_empty() {
+        return m.family.to_string();
+    }
+    let base = m.repo.split(':').next().unwrap_or(m.repo);
+    let mut name = base.split('/').nth(1).unwrap_or(base).to_string();
+    if name.to_ascii_lowercase().starts_with("looped-") {
+        name.drain(.."looped-".len());
+    }
+    while let Some(s) = PACKAGING_SUFFIXES.iter().find(|s| name.to_ascii_lowercase().ends_with(*s)) {
+        name.truncate(name.len() - s.len());
+    }
+    name
+}
+
+/// The family of `m` as an id: [`family_name`] in lower case, spaces as `-`.
+pub fn family_id(m: &Model) -> String {
+    family_name(m).to_ascii_lowercase().replace(' ', "-")
+}
+
+/// What makes `m` a derivative of its family's model rather than a packaging of it: its weights
+/// edited (`Uncensored`, `Abliterated`, `Heretic`) or its layers run in a loop (`Looped`).
+pub fn derivative(m: &Model) -> Option<&'static str> {
+    let lower = m.repo.to_ascii_lowercase();
+    [
+        ("uncensored", "Uncensored"),
+        ("abliterated", "Abliterated"),
+        ("heretic", "Heretic"),
+        ("/looped-", "Looped"),
+    ]
+    .iter()
+    .find(|(k, _)| lower.contains(k))
+    .map(|(_, v)| *v)
+}
+
+/// How `m` is packaged, in a few words: its fixed format's label (`GGUF Q4_K_M`, `MLX 4-bit`),
+/// `GGUF QUANT` for one file of a GGUF repository, the file's name for one file of a
+/// repository, else `safetensors`.
+pub fn packaging(m: &Model) -> String {
+    if let Source::Fixed(_, label) = m.source {
+        return label.to_string();
+    }
+    if let Some((_, q)) = m.repo.split_once(':') {
+        return format!("GGUF {q}");
+    }
+    match m.repo.splitn(3, '/').nth(2) {
+        Some(path) => path.rsplit('/').next().unwrap_or(path).to_string(),
+        None => "safetensors".to_string(),
+    }
+}
+
+/// Parameters a token routes through, in billions: [`Model::active_b`] when set, else read from
+/// a mixture of experts' name (`Qwen4-35B-A3B`: 3, `MiniCPM5-15B-A2.5B`: 2.5).
+pub fn active_params_b(m: &Model) -> Option<f64> {
+    if m.active_b > 0.0 {
+        return Some(m.active_b);
+    }
+    if !m.moe {
+        return None;
+    }
+    let name = m.repo.split(':').next().unwrap_or(m.repo);
+    let b = name.as_bytes();
+    (1..b.len()).find_map(|i| {
+        if b[i] != b'A' || !matches!(b[i - 1], b'-' | b'_') {
+            return None;
+        }
+        let rest = &name[i + 1..];
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let after = &rest[end..];
+        if end == 0 || !after.starts_with('B') || after[1..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        rest[..end].parse().ok()
+    })
+}
+
+/// For each row, whether it is the one of its family to propose on this hardware. Among the
+/// family's packagings (its derivatives only when it has nothing else), not short of disk
+/// space when one is not: one already on the disk that runs in memory, else the rule of a
+/// row's own variants ([`Variant::recommended`]) applied to each row's recommended variant
+/// (the most precise decoding in memory at 10 tokens/s or more, the larger of one format, else
+/// the fastest in memory, else the smallest). The first in catalog order wins a tie.
+pub fn family_picks(rows: &[Row]) -> Vec<bool> {
+    let ids: Vec<String> = rows.iter().map(|r| family_id(r.model)).collect();
+    let mut picks = vec![false; rows.len()];
+    let mut done = std::collections::HashSet::new();
+    for id in &ids {
+        if !done.insert(id.as_str()) {
+            continue;
+        }
+        let mut cands: Vec<usize> = (0..rows.len()).filter(|&i| &ids[i] == id).collect();
+        let keep = |cands: &mut Vec<usize>, f: &dyn Fn(&Row) -> bool| {
+            if cands.iter().any(|&i| f(&rows[i])) {
+                cands.retain(|&i| f(&rows[i]));
+            }
+        };
+        let in_memory = |r: &Row| r.recommended().runs != Runs::Streamed;
+        keep(&mut cands, &|r| derivative(r.model).is_none());
+        keep(&mut cands, &|r| r.disk_short_gb.is_none());
+        keep(&mut cands, &|r| r.on_disk && in_memory(r));
+        let first_max = |cands: &[usize], key: &dyn Fn(&Row) -> f64| {
+            cands.iter().copied().fold(None, |best: Option<usize>, i| match best {
+                Some(b) if key(&rows[b]) >= key(&rows[i]) => Some(b),
+                _ => Some(i),
+            })
+        };
+        let quick: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&i| in_memory(&rows[i]) && rows[i].recommended().tok_s.is_none_or(|s| s >= 10.0))
+            .collect();
+        let held: Vec<usize> = cands.iter().copied().filter(|&i| in_memory(&rows[i])).collect();
+        // (Of one format, the larger: entries listed without their fixed format.)
+        let pick = first_max(&quick, &|r| {
+            f64::from(r.recommended().format.quality()) * 1e5 + r.recommended().memory_gb
+        })
+        .or_else(|| first_max(&held, &|r| r.recommended().tok_s.unwrap_or(0.0)))
+        .or_else(|| first_max(&cands, &|r| -r.recommended().memory_gb));
+        if let Some(i) = pick {
+            picks[i] = true;
+        }
+    }
+    picks
 }
 
 // ---- for the cluster's placement (`server::cluster::place`) -----------------------------------
@@ -3180,6 +3352,18 @@ pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
         .filter(|f| hw.cpu_rates[f.index()] > 0.0)
         .map(|f| (f.as_str().to_string(), json!(r(hw.cpu_rates[f.index()]))))
         .collect();
+    // A family's name: as its original release writes it (its first entry that is no
+    // derivative, a checkpoint as stored before a fixed format), else as its first entry does.
+    let mut family_names: std::collections::HashMap<String, (u8, String)> = std::collections::HashMap::new();
+    for row in rows {
+        let m = row.model;
+        let rank = u8::from(derivative(m).is_some()) * 2 + u8::from(matches!(m.source, Source::Fixed(..)) || m.repo.contains(':'));
+        let e = family_names.entry(family_id(m)).or_insert((u8::MAX, String::new()));
+        if rank < e.0 {
+            *e = (rank, family_name(m));
+        }
+    }
+    let family_names: std::collections::HashMap<String, String> = family_names.into_iter().map(|(k, (_, v))| (k, v)).collect();
     json!({
         "hardware": {
             "summary": hw.summary,
@@ -3201,8 +3385,15 @@ pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
             "accelerators": hw.accelerators.iter().map(Accelerator::to_json).collect::<Vec<_>>(),
             "neural_engine": hw.neural_engine,
         },
-        "models": rows.iter().map(|row| json!({
+        "models": rows.iter().zip(family_picks(rows)).map(|(row, pick)| json!({
             "model": row.model.repo,
+            "family": family_id(row.model),
+            "family_name": family_names.get(&family_id(row.model)),
+            "family_pick": pick,
+            "derivative": derivative(row.model),
+            "packaging": packaging(row.model),
+            "publisher": row.model.repo.split('/').next(),
+            "active_params_b": active_params_b(row.model),
             "kind": row.model.kind.as_str(),
             "capabilities": row.model.caps.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             "params_b": row.model.params_b,
@@ -3282,6 +3473,168 @@ mod tests {
 
     fn row<'a>(rows: &'a [Row], repo: &str) -> &'a Row {
         rows.iter().find(|r| r.model.repo == repo).unwrap()
+    }
+
+    fn family(repo: &str) -> String {
+        family_id(
+            CATALOG
+                .iter()
+                .find(|m| m.repo == repo)
+                .unwrap_or_else(|| panic!("{repo} not in the catalog")),
+        )
+    }
+
+    /// A family groups the packagings of one model and nothing else: one kind, one parameter
+    /// count; the known packagings and derivatives are in their model's family, and the models
+    /// with a name close to another's are not.
+    #[test]
+    fn families_group_one_model_each() {
+        let mut by: std::collections::HashMap<String, Vec<&Model>> = std::collections::HashMap::new();
+        for m in CATALOG {
+            by.entry(family_id(m)).or_default().push(m);
+        }
+        for (id, ms) in &by {
+            assert!(!id.is_empty());
+            let first = ms[0];
+            for m in ms {
+                assert_eq!(m.kind, first.kind, "{id}: {} and {}", m.repo, first.repo);
+                assert!(
+                    (m.params_b - first.params_b).abs() <= 0.01 * first.params_b,
+                    "{id}: {} and {}",
+                    m.repo,
+                    first.repo
+                );
+            }
+        }
+        let same = [
+            &[
+                "bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M",
+                "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0",
+            ][..],
+            &["google/gemma-4-E2B-it", "mlx-community/gemma-4-e2b-it-4bit"],
+            &[
+                "meta-models/Muse-Glimmer-1.5-30B",
+                "meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K",
+                "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+                "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
+            ],
+            &[
+                "Qwen/Qwen4-35B-A3B",
+                "Qwen/Qwen4-35B-A3B-FP8",
+                "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+                "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+                "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+                "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+                "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB",
+                "sliderforthewin/Looped-Qwen4-35B-A3B",
+            ],
+            &["Qwen/Qwen3.8-27B", "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ2_XS-mtp"],
+            &[
+                "unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL",
+                "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF:IQ2_XS",
+            ],
+            &[
+                "zai-org/GLM-5.4",
+                "zai-org/GLM-5.4-BF16",
+                "RadixArk/GLM-5.4-MXFP4-FP8",
+                "RadixArk/GLM-5.4-NVFP4",
+            ],
+            &[
+                "midagedev/Kimi-K3.1-Pro-GGUF:IQ1_S",
+                "DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF:MXFP4_MOE",
+            ],
+            &[
+                "unsloth/orpheus-3b-0.1-ft",
+                "isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M",
+                "lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0",
+            ],
+            &[
+                "SulphurAI/Sulphur-3/s3.safetensors",
+                "SulphurAI/Sulphur-3/quantized/s3_w4a8.safetensors",
+            ],
+        ];
+        for group in same {
+            for r in &group[1..] {
+                assert_eq!(family(r), family(group[0]), "{r} and {}", group[0]);
+            }
+        }
+        // A GGUF of Qwen3.5-4B (the catalog has its bf16 release only) would be in the release's
+        // family, and an MLX copy of it too.
+        for repo in [
+            "unsloth/Qwen3.5-4B-GGUF:Q4_K_M",
+            "mlx-community/Qwen3.5-4B-4bit",
+            "someone/Qwen3.5-4B-heretic",
+        ] {
+            let m = Model::new(repo, Kind::Chat, 4.0, 2.7, QWEN_VL).fixed(Format::Q4, "4-bit");
+            assert_eq!(family_id(&m), family("Qwen/Qwen3.5-4B"), "{repo}");
+        }
+        for (a, b) in [
+            ("Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-4B-Base"),
+            ("Qwen/Qwen4-35B-A3B", "Cloudflare/clef-2"),
+            ("Qwen/Qwen4-35B-A3B", "PixilabAI/Zawen-v0.1-35B-A3B"),
+            ("Qwen/Qwen3.8-27B", "autotrust/JEV-27B"),
+            ("autotrust/JEV-27B", "autotrust/JEV-27B-VL"),
+            ("unsloth/GLM-5.3-GGUF:UD-IQ1_S", "Scantist/GLM-5.3-SLIM-GGUF:UD-IQ2_M-E192"),
+            ("zai-org/GLM-5.3-Flash", "nex-agi/Nex-N2.6"),
+            (
+                "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ1_S",
+            ),
+            (
+                "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S",
+                "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF:IQ2_XXS",
+            ),
+            (
+                "SulphurAI/Sulphur-3/s3.safetensors",
+                "SulphurAI/Sulphur-3/experimental/Sulphur-3_Ref2VA-hybrid_mid_int8_convrot_keepB0-1-49.safetensors",
+            ),
+            ("unsloth/orpheus-3b-0.1-ft", "unsloth/orpheus-3b-0.1-pretrained"),
+            ("Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo"),
+            ("google/gemma-4-E2B-it", "google/gemma-4-E4B-it"),
+        ] {
+            assert_ne!(family(a), family(b), "{a} and {b}");
+        }
+        assert_eq!(
+            derivative(
+                CATALOG
+                    .iter()
+                    .find(|m| m.repo == "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M")
+                    .unwrap()
+            ),
+            Some("Uncensored")
+        );
+        assert_eq!(derivative(CATALOG.iter().find(|m| m.repo == "Qwen/Qwen4-35B-A3B").unwrap()), None);
+    }
+
+    /// The JSON names each family as its release does, and proposes one entry of each.
+    #[test]
+    fn families_in_the_json() {
+        let rows = survey(&hw(128.0, Some((GpuKind::Cuda, "NVIDIA GeForce RTX 5080", 16.6)), 500.0));
+        let v = to_json(&hw(128.0, None, 500.0), &rows);
+        let models = v["models"].as_array().unwrap();
+        let get = |repo: &str| models.iter().find(|m| m["model"] == repo).unwrap();
+        assert_eq!(get("mlx-community/gemma-4-e2b-it-4bit")["family_name"], "gemma-4-E2B-it");
+        assert_eq!(
+            get("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M")["family_name"],
+            "Muse-Glimmer-1.5-30B"
+        );
+        assert_eq!(
+            get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_name"],
+            "Llama-3.2-1B-Instruct"
+        );
+        assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["packaging"], "GGUF Q8_0");
+        assert_eq!(get("Qwen/Qwen4-35B-A3B")["active_params_b"], 3.0);
+        assert_eq!(get("openbmb/MiniCPM5-15B-A2.5B")["active_params_b"], 2.5);
+        assert!(get("Qwen/Qwen3.5-4B")["active_params_b"].is_null());
+        let mut picks: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for m in models {
+            *picks.entry(m["family"].as_str().unwrap()).or_default() += usize::from(m["family_pick"] == true);
+        }
+        assert!(picks.values().all(|&n| n == 1), "{picks:?}");
+        // The two Llama GGUFs both decode on the card: the more precise one.
+        assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
+        // Not an uncensored build while the release fits.
+        assert_eq!(get("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M")["family_pick"], false);
     }
 
     /// Nemotron-H under `--quant q4` keeps all but its routed experts in q8: the catalog has
