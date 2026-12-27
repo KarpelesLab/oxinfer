@@ -554,11 +554,10 @@ struct RQ4 { uint4 u; float d; float o; };
 inline void wld(MQ4 f, uint row, uint c, thread RQ4& r) {
     r.u = *(device const uint4*)(f.q + (ulong)row * (f.n_in / 2) + c * 16);
     r.d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
-    r.o = f.gk == 0 ? 0.f : as_type<float>(uint(f.o[(ulong)row * f.gpr + c / f.gk]) << 16);
+    r.o = f.gk == 0 ? 0.f : q4_off(f.o, row, f.gpr, c, f.gk);
 }
 inline float wdot(MQ4 f, thread const RQ4& r, uint c, thread const X32& xr) {
-    if (f.gk == 0) return r.d * (q4_block(r.u, xr) - 8.f * xsum32(xr));
-    return q4_affine(r.d, q4_block(r.u, xr), xsum32(xr), r.o);
+    return q4_dq_dot(r.u, r.d, r.o, xr);
 }
 inline float whd_tg_sum(float v, uint sg, uint nsg, uint lane, threadgroup float* red) {
     v = simd_sum(v);

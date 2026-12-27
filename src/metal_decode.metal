@@ -105,6 +105,12 @@ inline float mdot(MQ8 f, uint row, uint c, thread const X16& xr) {
 // ---- oxinfer Q4 (Q4_0 nibbles, f16 scales in a separate array; optional MLX affine offsets):
 // chunk of 32 = one block of 16 bytes (low nibble = value i, high = value i + 16).
 struct MQ4 { device const uchar* q; device const half* s; uint n_in; device const ushort* o; uint gpr; uint gk; };
+// The affine offset (bf16) of chunk c of a row: its group c / gk of gpr a row, by a shift where gk
+// is a power of two (an integer division per chunk cost the multi-token matrix kernels a fifth).
+inline float q4_off(device const ushort* o, uint row, uint gpr, uint c, uint gk) {
+    uint g = (gk & (gk - 1)) == 0 ? c >> ctz(gk) : c / gk;
+    return as_type<float>(uint(o[(ulong)row * gpr + g]) << 16);
+}
 inline float q4_block(uint4 u, thread const X32& xr) {
     float4 lo = 0.f, hi = 0.f;
     nib_acc(u.x, xr.v[0], xr.v[4], lo, hi);
@@ -112,6 +118,20 @@ inline float q4_block(uint4 u, thread const X32& xr) {
     nib_acc(u.z, xr.v[2], xr.v[6], lo, hi);
     nib_acc(u.w, xr.v[3], xr.v[7], lo, hi);
     return dot(lo, NIB_LO) + dot(hi, NIB_HI);
+}
+// oxinfer Q4's chunk (`mdot(MQ4)`): each value dequantized, d (q - 8) + o in one fused
+// multiply-add (q - 8 is exact; o 0 without offsets), then one chain of fused multiply-adds
+// over the chunk's 8 float4s (the low nibbles of the four words, then the high ones) and the
+// float4's sum: NVFP4's shape, which the SIMD-group matrix kernels compute as such
+// (`mvk_mma`). (On an M3 Ultra as fast as the two chains of nibble products and the sums of x
+// they took; q4 4096 x 12288 ... us.)
+inline float4 q4_dq(uint w, float d, float o) { return fma(float4(as_type<uchar4>(w & 0x0F0F0F0Fu)) - 8.f, float4(d), float4(o)); }
+inline float q4_dq_dot(uint4 u, float d, float o, thread const X32& xr) {
+    uint w[4] = { u.x, u.y, u.z, u.w };
+    float4 a = q4_dq(w[0], d, o) * xr.v[0];
+    for (int i = 1; i < 4; i++) a = fma(q4_dq(w[i], d, o), xr.v[i], a);
+    for (int i = 0; i < 4; i++) a = fma(q4_dq(w[i] >> 4, d, o), xr.v[4 + i], a);
+    return hsum(a);
 }
 inline float xsum32(thread const X32& xr) {
     float4 s = ((xr.v[0] + xr.v[1]) + (xr.v[2] + xr.v[3])) + ((xr.v[4] + xr.v[5]) + (xr.v[6] + xr.v[7]));
@@ -128,8 +148,8 @@ inline float q4_affine(float d, float qd, float xs, float o) {
 inline float mdot(MQ4 f, uint row, uint c, thread const X32& xr) {
     uint4 u = *(device const uint4*)(f.q + (ulong)row * (f.n_in / 2) + c * 16);
     float d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
-    if (f.gk == 0) return d * (q4_block(u, xr) - 8.f * xsum32(xr));
-    return q4_affine(d, q4_block(u, xr), xsum32(xr), as_type<float>(uint(f.o[(ulong)row * f.gpr + c / f.gk]) << 16));
+    float o = f.gk != 0 ? q4_off(f.o, row, f.gpr, c, f.gk) : 0.f;
+    return q4_dq_dot(u, d, o, xr);
 }
 // ---- GGUF Q4_0: 18-byte blocks (2-byte aligned), chunk of 32.
 struct MQ4_0 { device const uchar* w; ulong rb; };
@@ -510,17 +530,28 @@ inline float kq_fin(float2 dm, float2 s0, float2 s1, float dl, float dh, float s
 }
 struct MQ4_K { device const uchar* w; ulong rb; };
 // (B: the super-block's d, dmin and scales; Q: the chunk's 16 bytes of quants.)
+// Q4_K's chunk: each value dequantized, d sc q - dmin m in one fused multiply-add (the
+// sub-block's d sc and dmin m, `q4k_ab`), then one chain of fused multiply-adds over the
+// chunk's 8 float4s (the low sub-block's 16 values, then the high one's) and the float4's sum:
+// NVFP4's shape, which the SIMD-group matrix kernels compute as such (`mvk_mma`). On an M3
+// Ultra faster than the two chains of nibble products and the sums of x they took (decode_mv_bench,
+// the plans' rows: 6656 x 19968 110.2 -> 109.2 us, 4096 x 6656 30.1 -> 29.0, 6656 x 4096 27.8 ->
+// 26.7, 4096 x 4096 20.7 -> 19.3, 12288 x 4096 44.7 -> 43.1, 202048 x 6656 984.9 -> 972.4; pairs
+// 19968 x 6656 194.5 -> 192.7, 12288 x 4096 68.4 -> 65.6).
+// (The two sub-blocks' d sc and dmin m: .xy the low one's, .zw the high one's.)
+inline float4 q4k_ab(float2 dm, float4 sc) {
+#pragma clang fp contract(off)
+    return float4(dm.x * sc.x, dm.y * sc.y, dm.x * sc.z, dm.y * sc.w);
+}
+inline float4 q4k_dq(float4 n, float2 ab) { return fma(n, float4(ab.x), float4(-ab.y)); }
 inline float q4_k_dot(device const uchar* B, device const uchar* Q, uint g, thread const XKQ& x) {
-    float2 dm = float2(*(device const half2*)B);
-    float4 sc = kscale2(B + 4, g);
-    float2 s0 = sc.xy, s1 = sc.zw;
+    float4 ab = q4k_ab(float2(*(device const half2*)B), kscale2(B + 4, g));
     uint4 u = *(device const uint4*)Q;
-    float4 lo = 0.f, hi = 0.f;
-    nib_acc_h(u.x, x.k.l[0], x.k.h[0], lo, hi);
-    nib_acc_h(u.y, x.k.l[1], x.k.h[1], lo, hi);
-    nib_acc_h(u.z, x.k.l[2], x.k.h[2], lo, hi);
-    nib_acc_h(u.w, x.k.l[3], x.k.h[3], lo, hi);
-    return kq_fin(dm, s0, s1, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
+    uint w[4] = { u.x, u.y, u.z, u.w };
+    float4 a = q4k_dq(nib4h(w[0]), ab.xy) * x.k.l[0];
+    for (int i = 1; i < 4; i++) a = fma(q4k_dq(nib4h(w[i]), ab.xy), x.k.l[i], a);
+    for (int i = 0; i < 4; i++) a = fma(q4k_dq(nib4h(w[i] >> 4), ab.zw), x.k.h[i], a);
+    return hsum(a);
 }
 inline float mdot(MQ4_K f, uint row, uint c, thread const XKQ& x) {
     uint k = c % 8, g = k / 2, h = k % 2;
@@ -1036,24 +1067,39 @@ template <int H> struct HV { typedef float4 T; };
 template <> struct HV<1> { typedef half4 T; };
 template <typename V> struct WQ4 { V nl[4]; V nh[4]; float d; float o; };
 template <int H> struct WDec<MQ4, H> { typedef WQ4<typename HV<H>::T> T; };
+// (Float quants, `H` 0: the chunk's values dequantized once, `q4_dq_dot`'s.)
+struct WDQ { float4 v[8]; };
+template <> struct WDec<MQ4, 0> { typedef WDQ T; };
+inline void wdec(MQ4 f, uint row, uint c, thread WDQ& w) {
+    uint4 u = *(device const uint4*)(f.q + (ulong)row * (f.n_in / 2) + c * 16);
+    float d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
+    float o = f.gk != 0 ? q4_off(f.o, row, f.gpr, c, f.gk) : 0.f;
+    uint wd[4] = { u.x, u.y, u.z, u.w };
+    for (int i = 0; i < 4; i++) { w.v[i] = q4_dq(wd[i], d, o); w.v[4 + i] = q4_dq(wd[i] >> 4, d, o); }
+}
+template <typename F>
+inline float wdot(F f, thread const WDQ& w, uint c, thread const X32& xr) {
+    float4 a = w.v[0] * xr.v[0];
+    for (int i = 1; i < 8; i++) a = fma(w.v[i], xr.v[i], a);
+    return hsum(a);
+}
 template <typename V>
 inline void wdec(MQ4 f, uint row, uint c, thread WQ4<V>& w) {
     uint4 u = *(device const uint4*)(f.q + (ulong)row * (f.n_in / 2) + c * 16);
     w.d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
-    w.o = f.gk != 0 ? as_type<float>(uint(f.o[(ulong)row * f.gpr + c / f.gk]) << 16) : 0.f;
+    w.o = f.gk != 0 ? q4_off(f.o, row, f.gpr, c, f.gk) : 0.f;
     nib_dec(u.x, w.nl[0], w.nh[0]);
     nib_dec(u.y, w.nl[1], w.nh[1]);
     nib_dec(u.z, w.nl[2], w.nh[2]);
     nib_dec(u.w, w.nl[3], w.nh[3]);
 }
+// (`q4_dq_dot`'s arithmetic on the decoded nibbles.)
 template <typename V>
 inline float wdot(MQ4 f, thread const WQ4<V>& w, uint c, thread const X32& xr) {
-    // (Both forms computed, the affine one selected: as the previous kernels' shape, 4-7% faster
-    // than two returns for 8-16 tokens of 4096 x 12288.)
-    float qd = q4_dot(w.nl, w.nh, xr), xs = xsum32(xr);
-    float r = w.d * (qd - 8.f * xs);
-    if (f.gk != 0) r = q4_affine(w.d, qd, xs, w.o);
-    return r;
+    float4 a = fma(float4(w.nl[0]) - 8.f, float4(w.d), float4(w.o)) * xr.v[0];
+    for (int i = 1; i < 4; i++) a = fma(fma(float4(w.nl[i]) - 8.f, float4(w.d), float4(w.o)), xr.v[i], a);
+    for (int i = 0; i < 4; i++) a = fma(fma(float4(w.nh[i]) - 8.f, float4(w.d), float4(w.o)), xr.v[4 + i], a);
+    return hsum(a);
 }
 template <int H> struct WDec<MQ4_0, H> { typedef WQ4<typename HV<H>::T> T; };
 template <typename V>
@@ -1160,6 +1206,23 @@ inline void mvk_out(device float* y, uint o, uint mode, float a, float b, device
 // two sub-blocks' scales and mins.
 template <typename V> struct WQK { V nl[4]; V nh[4]; float2 dm; float4 sc; };
 template <int H> struct WDec<MQ4_K, H> { typedef WQK<typename HV<H>::T> T; };
+// (Float quants, `H` 0: the chunk's values dequantized once, `q4_k_dot`'s.)
+struct WDQK { float4 v[8]; };
+template <> struct WDec<MQ4_K, 0> { typedef WDQK T; };
+inline void wdec(MQ4_K f, uint row, uint c, thread WDQK& w) {
+    uint k = c % 8, g = k / 2, h = k % 2;
+    device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 144;
+    float4 ab = q4k_ab(float2(*(device const half2*)B), kscale2(B + 4, g));
+    uint4 u = *(device const uint4*)(B + 16 + 32 * g + 16 * h);
+    uint wd[4] = { u.x, u.y, u.z, u.w };
+    for (int i = 0; i < 4; i++) { w.v[i] = q4k_dq(nib4h(wd[i]), ab.xy); w.v[4 + i] = q4k_dq(nib4h(wd[i] >> 4), ab.zw); }
+}
+inline float wdot(MQ4_K f, thread const WDQK& w, uint c, thread const XKQ& x) {
+    float4 a = w.v[0] * x.k.l[0];
+    for (int i = 1; i < 4; i++) a = fma(w.v[i], x.k.l[i], a);
+    for (int i = 0; i < 4; i++) a = fma(w.v[4 + i], x.k.h[i], a);
+    return hsum(a);
+}
 template <typename V>
 inline void wdec(MQ4_K f, uint row, uint c, thread WQK<V>& w) {
     uint k = c % 8, g = k / 2, h = k % 2;
@@ -1194,52 +1257,57 @@ inline float wdot(F f, thread const WQK<V>& w, uint c, thread const XKQ& x) {
     for (int i = 0; i < 4; i++) { lo += x.k.l[i] * float4(w.nl[i]); hi += x.k.h[i] * float4(w.nh[i]); }
     return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
 }
-// (Q4_K's: the products and sums of `nib_acc_h`, written out.)
+// (Q4_K's: `q4_k_dot`'s arithmetic on the chunk's nibbles, `nl` the low ones' values, `nh` the
+// high ones'.)
+inline float q4k_dot8(thread const float4* nl, thread const float4* nh, float4 ab, thread const XKQ& x) {
+    float4 a = q4k_dq(nl[0], ab.xy) * x.k.l[0];
+    for (int i = 1; i < 4; i++) a = fma(q4k_dq(nl[i], ab.xy), x.k.l[i], a);
+    for (int i = 0; i < 4; i++) a = fma(q4k_dq(nh[i], ab.zw), x.k.h[i], a);
+    return hsum(a);
+}
 template <typename V>
 inline float wdot(MQ4_K f, thread const WQK<V>& w, uint c, thread const XKQ& x) {
-    float4 lo = 0.f, hi = 0.f;
-    for (int i = 0; i < 4; i++) { lo = fma(x.k.l[i], float4(w.nl[i]), lo); hi = fma(x.k.h[i], float4(w.nh[i]), hi); }
-    return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
+    float4 nl[4], nh[4];
+    for (int i = 0; i < 4; i++) { nl[i] = float4(w.nl[i]); nh[i] = float4(w.nh[i]); }
+    return q4k_dot8(nl, nh, q4k_ab(w.dm, w.sc), x);
 }
 // Packed chunks (`H` 3): the quant words as stored, unpacked at each use into the same values
 // (a quarter of the registers of float quants, so that more rows share each x load).
-struct WQ4KP { uint4 u; float2 dm; float4 sc; };
+struct WQ4KP { uint4 u; float4 ab; };
 template <> struct WDec<MQ4_K, 3> { typedef WQ4KP T; };
 inline void wdec(MQ4_K f, uint row, uint c, thread WQ4KP& w) {
     uint k = c % 8, g = k / 2, h = k % 2;
     device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 144;
-    w.dm = float2(*(device const half2*)B);
-    w.sc = kscale2(B + 4, g);
+    w.ab = q4k_ab(float2(*(device const half2*)B), kscale2(B + 4, g));
     w.u = *(device const uint4*)(B + 16 + 32 * g + 16 * h);
 }
 template <typename F>
 inline float wdot(F f, thread const WQ4KP& w, uint c, thread const XKQ& x) {
-    float4 lo = 0.f, hi = 0.f;
+    float4 nl[4], nh[4];
     for (int i = 0; i < 4; i++) {
-        lo = fma(x.k.l[i], float4(as_type<uchar4>(w.u[i] & 0x0F0F0F0Fu)), lo);
-        hi = fma(x.k.h[i], float4(as_type<uchar4>((w.u[i] >> 4) & 0x0F0F0F0Fu)), hi);
+        nl[i] = float4(as_type<uchar4>(w.u[i] & 0x0F0F0F0Fu));
+        nh[i] = float4(as_type<uchar4>((w.u[i] >> 4) & 0x0F0F0F0Fu));
     }
-    return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
+    return q4k_dot8(nl, nh, w.ab, x);
 }
 // (`H` 4: the same chunk, each quant made by half-precision arithmetic: nibbles n0, n1 at bits 0
 // and 16 or'd into two halves of 1024, 1024 taken off: n0 and n1 exactly.)
-struct WQ4KQ { uint4 u; float2 dm; float4 sc; };
+struct WQ4KQ { uint4 u; float4 ab; };
 template <> struct WDec<MQ4_K, 4> { typedef WQ4KQ T; };
 inline void wdec(MQ4_K f, uint row, uint c, thread WQ4KQ& w) {
     uint k = c % 8, g = k / 2, h = k % 2;
     device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 144;
-    w.dm = float2(*(device const half2*)B);
-    w.sc = kscale2(B + 4, g);
+    w.ab = q4k_ab(float2(*(device const half2*)B), kscale2(B + 4, g));
     w.u = *(device const uint4*)(B + 16 + 32 * g + 16 * h);
 }
 template <typename F>
 inline float wdot(F f, thread const WQ4KQ& w, uint c, thread const XKQ& x) {
-    float4 lo = 0.f, hi = 0.f;
+    float4 nl[4], nh[4];
     for (int i = 0; i < 4; i++) {
-        lo = fma(x.k.l[i], nib4h(w.u[i]), lo);
-        hi = fma(x.k.h[i], nib4h(w.u[i] >> 4), hi);
+        nl[i] = nib4h(w.u[i]);
+        nh[i] = nib4h(w.u[i] >> 4);
     }
-    return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
+    return q4k_dot8(nl, nh, w.ab, x);
 }
 struct WQ80P { uint w[8]; float d; };
 template <> struct WDec<MQ8_0, 3> { typedef WQ80P T; };
@@ -1566,38 +1634,113 @@ MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
 MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
     MGen<W> f = { W{ { wb + p.w_off, p.gpr } } }; MGen<W> f2 = { W{ { wb2 + p.w2_off, p.gpr } } }; \
     mvk_body<MGen<W>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
-// NVFP4 on SIMD-group matrices, exactly (`H` 5, `MvkKind::Mma`; only where an 8x8x8 f32
+// The end of a tile of the SIMD-group matrix kernels: each SIMD-group's 8 x 8 sums (rows by
+// tokens, of matrix `mat` of a pair, tile j) are in `red`; the KS SIMD-groups' sums added in
+// order (as mv_finish adds them), then the mode's output.
+template <int KS, uint NT>
+inline void mma_tail(threadgroup float* red, thread const uint* nt, uint t0, bool pair, uint sg, uint lane, uint r0, device float* y,
+                     device const float* gate, constant MVK& q) {
+#pragma clang fp contract(off)
+    constant MV& p = q.m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint wi = sg * 32 + lane; wi < NT * 64; wi += KS * (pair ? 64 : 32)) {
+        const uint j = wi / 64, i = wi % 64, r = i / 8, t = i % 8;
+        threadgroup const float* rj = red + j * 2 * KS * 64;
+        float va = rj[i], vb = pair ? rj[KS * 64 + i] : 0.f;
+        if (KS > 1) {
+            va = 0.f;
+            vb = 0.f;
+            for (uint k = 0; k < KS; k++) {
+                va += rj[k * 64 + i];
+                if (pair) vb += rj[(KS + k) * 64 + i];
+            }
+        }
+        if (t < nt[j] && r0 + r < p.n_out) {
+            uint tt = t0 + 8 * j + t;
+            mvk_out(y + (ulong)tt * q.sy, r0 + r, p.mode, va, vb, gate + (ulong)tt * q.sgate);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// The exact multi-token matvecs of NVFP4, Q4_K and oxinfer Q4 (the INT4 folder's affine
+// blocks) on SIMD-group matrices (`H` 5, `MvkKind::Mma`; only where an 8x8x8 f32
 // multiply-accumulate is a chain of fused multiply-adds in k order, as on M3-class GPUs, checked
-// on the device before a plan takes it: `MetalBackend::mma_chains`). A threadgroup takes 8 rows
-// and the step's tokens, 8 a tile, on KS SIMD-groups a matrix (a pair: SIMD-groups KS.. the
-// second). SIMD-group s computes the sums of each lane l of the one-token kernel's SIMD-group s:
-// for chunk c = 32 s + l + 32 KS k, in order k, the chunk's dot product as `mdot` computes it
-// for every (row, token) of the tile at once: four multiply-accumulates (rows by k = the chunk's
-// float4 i, by tokens; one for each component of mdot's float4 chain, from -0, so v0 x0 first),
+// on the device before a plan takes it: `MetalBackend::mma_chains`). The one-token kernels'
+// chunk of these formats is 8 float4s of weights (`load`'s values for NVFP4, the dequantized
+// values of `q4_k_dot` and `q4_dq_dot`) dotted with x's 8 float4s as one chain of fused
+// multiply-adds per component, then `hsum` of the four. A threadgroup takes 8 rows and the
+// step's tokens, 8 a tile, on KS SIMD-groups a matrix (a pair: SIMD-groups KS.. the second).
+// SIMD-group s computes the sums of each lane l of the one-token kernel's SIMD-group s: for
+// chunk c = 32 s + l + 32 KS k, in order k, the chunk's dot product as `mdot` computes it for
+// every (row, token) of the tile at once: four multiply-accumulates (rows by k = the chunk's
+// float4 i, by tokens; one for each component of mdot's float4 chain, from -0, so w0 x0 first),
 // then `hsum` of the four; the dot added to lane l's sum (each lane of this SIMD-group holds
 // those of 2 (row, token) pairs for every l). Then the one-token kernel's `simd_sum` over its 32
 // lanes, an xor butterfly (1, 2, 4, 8, 16: `mvs_body`), over the 32 sums held here, and the KS
 // SIMD-groups' sums in order, then the mode's output (`mvk_out`). The weights of a chunk are
-// `load`'s values (code times the sub-block's scale), x as stored: each (row, token) gets the
-// one-token kernel's bits.
+// the one-token kernel's values, x as stored: each (row, token) gets the one-token kernel's bits.
 // Steps of 9 to 16 tokens take two tiles at once (each chunk's weights made once for both). The
 // lanes l go in batches of 32 / max(tiles, C) (C 1, 2 or 4): the butterfly over a batch's lanes,
 // then its last steps across the batches' sums, which is the same tree.
-template <int KS, int TT, int C>
-inline void mvk_nvmma(NvfW w, NvfW w2, device const float* x, device float* y, device const float* gate, constant MVK& q, uint tg,
-                      uint sg, uint lane, threadgroup float* red, bool aligned) {
+// The lane's weights of chunk c of a row, k = fc and fc + 1 (`mma_w`), and x's offset of the
+// chunk's float4 k (`mma_xo`). NVFP4: sub-block 2 (c % 2) + fc / 4, the low or high nibbles.
+inline void mma_w(NvfW w, bool aligned, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+#pragma clang fp contract(off)
+    device const uchar* B = w.q + (ulong)row * w.rb + (c / 2) * 36;
+    const uint sb = 2 * (c % 2) + fc / 4, sh = (fc % 4) != 0 ? 4 : 0;
+    float d = float(as_type<half>(ushort(ushort(B[sb] & 0x7f) << 7))) * (128.f * 32768.f) * w.f;
+    uint q0, q1;
+    if (aligned) {
+        q0 = *(device const uint*)(B + 4 + 8 * sb);
+        q1 = *(device const uint*)(B + 8 + 8 * sb);
+    } else {
+        q0 = rd32(B + 4 + 8 * sb);
+        q1 = rd32(B + 8 + 8 * sb);
+    }
+    wl = e2m1x4(q0 >> sh) * d;
+    wh = e2m1x4(q1 >> sh) * d;
+}
+inline uint mma_xo(NvfW w, uint c, uint k) { return c * 32 + 4 * k; }
+// Q4_K: words fc % 4 and fc % 4 + 1 of the chunk's four, their low nibbles (k 0-3, the low
+// sub-block) or high ones (k 4-7).
+inline void mma_w(MQ4_K f, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+    uint kk = c % 8, g = kk / 2;
+    device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 144;
+    float4 ab = q4k_ab(float2(*(device const half2*)B), kscale2(B + 4, g));
+    uint2 u = *(device const uint2*)(B + 16 + 32 * g + 16 * (kk % 2) + 4 * (fc % 4));
+    const bool hi = fc >= 4;
+    const uint sh = hi ? 4 : 0;
+    const float2 s = hi ? ab.zw : ab.xy;
+    wl = q4k_dq(nib4h(u.x >> sh), s);
+    wh = q4k_dq(nib4h(u.y >> sh), s);
+}
+inline uint mma_xo(MQ4_K f, uint c, uint k) {
+    uint kk = c % 8;
+    return (c / 8) * 256 + 64 * (kk / 2) + 16 * (kk % 2) + (k < 4 ? 4 * k : 16 + 4 * k);
+}
+// oxinfer Q4: the same words of the chunk's block.
+inline void mma_w(MQ4 f, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+    float d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
+    float o = f.gk != 0 ? q4_off(f.o, row, f.gpr, c, f.gk) : 0.f;
+    uint2 u = *(device const uint2*)(f.q + (ulong)row * (f.n_in / 2) + c * 16 + 4 * (fc % 4));
+    const uint sh = fc >= 4 ? 4 : 0;
+    wl = q4_dq(u.x >> sh, d, o);
+    wh = q4_dq(u.y >> sh, d, o);
+}
+inline uint mma_xo(MQ4 f, uint c, uint k) { return c * 32 + 4 * k; }
+template <typename W, int KS, int TT, int C>
+inline void mvk_mma(W w, W w2, device const float* x, device float* y, device const float* gate, constant MVK& q, uint tg,
+                    uint sg, uint lane, threadgroup float* red, bool aligned) {
 #pragma clang fp contract(off)
     constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C);
     constant MV& p = q.m;
     const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
     const uint mat = sg / KS, s = sg % KS;
-    NvfW wm = mat != 0 ? w2 : w;
+    W wm = mat != 0 ? w2 : w;
     const uint r0 = tg * 8, nch = p.n_in / 32;
     // The lane's elements of an 8x8 matrix: (fr, fc) and (fr, fc + 1).
     const uint fr = 4 * (lane / 16) + (lane % 8) / 2, fc = 4 * ((lane / 8) % 2) + 2 * (lane % 2);
-    device const uchar* wrow = wm.q + (ulong)min(r0 + fr, p.n_out - 1) * wm.rb;
-    // Its 8 weights of a chunk, 4 fc on: sub-block 2 (c % 2) + fc / 4, the low or high nibbles.
-    const uint sbk = fc / 4, sh = (fc % 4) != 0 ? 4 : 0;
+    const uint row = min(r0 + fr, p.n_out - 1);
     for (uint t0 = 0; t0 < q.ntok; t0 += 8 * NT) {
         uint nt[NT];
         device const float* xr[NT][2];
@@ -1605,8 +1748,8 @@ inline void mvk_nvmma(NvfW w, NvfW w2, device const float* x, device float* y, d
             uint tj = t0 + 8 * j;
             nt[j] = tj < q.ntok ? min(q.ntok - tj, 8u) : 0u;
             // (Tokens past the step read token t0's row: their columns are not written.)
-            xr[j][0] = x + (ulong)(fc < nt[j] ? tj + fc : t0) * q.sx + 4 * fr;
-            xr[j][1] = x + (ulong)(fc + 1 < nt[j] ? tj + fc + 1 : t0) * q.sx + 4 * fr;
+            xr[j][0] = x + (ulong)(fc < nt[j] ? tj + fc : t0) * q.sx;
+            xr[j][1] = x + (ulong)(fc + 1 < nt[j] ? tj + fc + 1 : t0) * q.sx;
         }
         constexpr uint NB = 32 / LB;
         float bs[NB][NT][2];
@@ -1622,21 +1765,12 @@ inline void mvk_nvmma(NvfW w, NvfW w2, device const float* x, device float* y, d
                 for (uint l = 0; l < LB; l++) {
                     const uint c = k0 + l;
                     if (c >= nch) break;
-                    device const uchar* B = wrow + (c / 2) * 36;
-                    const uint sb = 2 * (c % 2) + sbk;
-                    float d = float(as_type<half>(ushort(ushort(B[sb] & 0x7f) << 7))) * (128.f * 32768.f) * wm.f;
-                    uint q0, q1;
-                    if (aligned) {
-                        q0 = *(device const uint*)(B + 4 + 8 * sb);
-                        q1 = *(device const uint*)(B + 8 + 8 * sb);
-                    } else {
-                        q0 = rd32(B + 4 + 8 * sb);
-                        q1 = rd32(B + 8 + 8 * sb);
-                    }
-                    float4 wl = e2m1x4(q0 >> sh) * d, wh = e2m1x4(q1 >> sh) * d;
+                    float4 wl, wh;
+                    mma_w(wm, aligned, row, c, fc, wl, wh);
+                    const uint xo = mma_xo(wm, c, fr);
 #pragma unroll
                     for (uint j = 0; j < NT; j++) {
-                        float4 xa = *(device const float4*)(xr[j][0] + c * 32), xb = *(device const float4*)(xr[j][1] + c * 32);
+                        float4 xa = *(device const float4*)(xr[j][0] + xo), xb = *(device const float4*)(xr[j][1] + xo);
                         float2 m[4];
 #pragma unroll
                         for (uint e = 0; e < 4; e++) {
@@ -1679,32 +1813,11 @@ inline void mvk_nvmma(NvfW w, NvfW w2, device const float* x, device float* y, d
                     bs[b][j][0] = bs[b][j][0] + bs[b + o][j][0];
                     bs[b][j][1] = bs[b][j][1] + bs[b + o][j][1];
                 }
-        float tot[NT][2];
-#pragma unroll
-        for (uint j = 0; j < NT; j++) { tot[j][0] = bs[0][j][0]; tot[j][1] = bs[0][j][1]; }
         for (uint j = 0; j < NT; j++) {
-            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc] = tot[j][0];
-            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc + 1] = tot[j][1];
+            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc] = bs[0][j][0];
+            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc + 1] = bs[0][j][1];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint wi = sg * 32 + lane; wi < NT * 64; wi += KS * (pair ? 64 : 32)) {
-            const uint j = wi / 64, i = wi % 64, r = i / 8, t = i % 8;
-            threadgroup const float* rj = red + j * 2 * KS * 64;
-            float va = rj[i], vb = pair ? rj[KS * 64 + i] : 0.f;
-            if (KS > 1) {
-                va = 0.f;
-                vb = 0.f;
-                for (uint k = 0; k < KS; k++) {
-                    va += rj[k * 64 + i];
-                    if (pair) vb += rj[(KS + k) * 64 + i];
-                }
-            }
-            if (t < nt[j] && r0 + r < p.n_out) {
-                uint tt = t0 + 8 * j + t;
-                mvk_out(y + (ulong)tt * q.sy, r0 + r, p.mode, va, vb, gate + (ulong)tt * q.sgate);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma_tail<KS, NT>(red, nt, t0, pair, sg, lane, r0, y, gate, q);
     }
 }
 #define MVK_NV(NAME, NR, KS, TT, H, G, C) \
@@ -1713,12 +1826,22 @@ MVK_SIG(NAME) { \
     if (H == 5) { \
         constant MV& p = q.m; \
         bool al = ((p.w_off | p.w2_off) & 3) == 0; \
-        mvk_nvmma<KS, TT, C>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, al); \
+        mvk_mma<NvfW, KS, TT, C>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, al); \
         return; \
     } \
     MVK_G(NR, KS, TT, H, G) \
     MGen<NvfW> f = { MK_NVW(wb, sb, p.w_off, p.s_off) }; MGen<NvfW> f2 = { MK_NVW(wb2, sb2, p.w2_off, p.s2_off) }; \
     mvk_body<MGen<NvfW>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
+
+#define MVK_Q4KM(NAME, KS, TT, C) \
+MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; constant MV& p = q.m; \
+    MQ4_K f = { wb + p.w_off, p.gpr }; MQ4_K f2 = { wb2 + p.w2_off, p.gpr }; \
+    mvk_mma<MQ4_K, KS, TT, C>(f, f2, x, y, gate, q, tg, sg, lane, redm, true); }
+#define MVK_Q4M(NAME, KS, TT, C) \
+MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; constant MV& p = q.m; \
+    MQ4 f = { wb + p.w_off, (device const half*)(sb + p.s_off), p.n_in, (device const ushort*)(ob + p.o_off), p.gpr, p.gk }; \
+    MQ4 f2 = { wb2 + p.w2_off, (device const half*)(sb2 + p.s2_off), p.n_in, (device const ushort*)(ob2 + p.o2_off), p.gpr, p.gk }; \
+    mvk_mma<MQ4, KS, TT, C>(f, f2, x, y, gate, q, tg, sg, lane, redm, true); }
 
 // ---- RMSNorm over rows of n: out = x * rsqrt(mean(x^2) + eps) * w (w optional; `add`: out += ...).
 // One threadgroup per row.
@@ -4471,7 +4594,7 @@ kernel void dec_fold(device const float* x [[buffer(0)]], device float* out [[bu
     for (uint i = tid; i < p.block; i += nt) o[i] = v[i] * p.scale;
 }
 
-// The check `mma_chains` runs before plans take `mvk_nvmma`: threadgroup g's 8x8 matrices A, B
+// The check `mma_chains` runs before plans take `mvk_mma`: threadgroup g's 8x8 matrices A, B
 // (row-major, at 64 g) through one f32 multiply-accumulate from -0, against the chain of fused
 // multiply-adds in k order (out[128 g ..]: the 64 products, then the 64 chains); then the
 // SIMD-group sum of 32 products (out[128 G + g]) and the 32 values (out[129 G + 32 g ..]), which
