@@ -154,7 +154,8 @@ fn mma_fmt_on(fmt: MvFmt) -> bool {
 ///   4096 x 12288 108.6 / 100.8, 145.1 / 103.0, 306.8 / 109.7; 12288 x 4096 pairs 134.2 /
 ///   (150), 181.9 / 151.8, 438.6 / 154.2; 2048 x 4096 21.5 / 23.1, 27.4 / 24.1, 83.7 / 24.9;
 ///   1024 x 4096 12.7 / 22.2, 14.4 / 22.5, 20.5 / 23.2 (6 tokens), 24.8 / 23.9.
-/// - oxinfer Q4 (with an offset per 256 values, the INT4 folder's): 2, pairs 3. 6656 x 19968
+/// - oxinfer Q4 (with an offset per 256 values, the INT4 folder's): 4, pairs 4 (the packed
+///   blocks below, see [`mvk_rows_m3`]). 6656 x 19968
 ///   349.4 / 255.1, 532.0 / 257.7, 703.3 / 273.3; 19968 x 6656 pairs 382.4 / (476.7), 627.2
 ///   / 481.0, (1472.6) / 499.5; 4096 x 4096 57.1 / 53.4; 1024 x 4096 32.2 / 32.7, 37.3 / 32.2.
 fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
@@ -164,6 +165,7 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
     }
     let nvfp4 = fmt == MvFmt::Gguf(GgmlType::NVFP4);
     match fmt {
+        MvFmt::Q4 if pair => 4,
         _ if pair => 3,
         // (In a step these run beside the query projections: NVFP4's 256-row keys and values
         // cost Muse Glimmer's 4-row steps 49.4 -> 49.9 ms on the matrix kernels, 8 rows 51.9 ->
@@ -180,6 +182,7 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
         }
         MvFmt::Gguf(GgmlType::Q4_K) if n_out < MVK_M3_ROWS[1] => 4,
         MvFmt::Gguf(GgmlType::Q4_K) => 3,
+        MvFmt::Q4 => 4,
         _ => 2,
     }
 }
@@ -359,6 +362,13 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
             (false, 4 | 5) => (4, OneP),
             _ => return None,
         },
+        // (oxinfer Q4, the INT4 folder's affine blocks, below the SIMD-group matrices' token
+        // counts: the blocks packed as stored, each value made at each use (`WQ4P`). Muse
+        // Glimmer's, us at 2 / 3 tokens: 19968 x 6656 pairs 329.8 / 465.6 (half quants 386.1,
+        // the matrices 481.0 at 3); 6656 x 19968 186.2 (the matrices 255.1); 4096 x 6656 47.0
+        // / 65.3 (77.3 / 76.6); 6656 x 4096 42.5 / 57.6 (65.5 / 63.2).)
+        (MvFmt::Q4, true) if ks == 4 && tt <= 3 && !few => (if tt == 2 { 1 } else { 2 }, Packed),
+        (MvFmt::Q4, false) if ks == 4 && tt <= 3 && !few => (2, if tt == 3 && !long { OneP } else { Packed }),
         (MvFmt::Gguf(Q6_K), false) if ks == 4 && !few => match (long, tt) {
             (false, _) if narrow => (4, OneH),
             (false, 2) => (1, OneF),
@@ -386,7 +396,8 @@ fn mvk_all_for(f: MvFmt, tt: usize) -> bool {
         return false;
     }
     let fmt_ok = std::env::var("OXINFER_MVK_FMTS").map_or(true, |v| {
-        v.split(',').any(|n| n == f.name() || n.strip_suffix('a') == Some(&f.name()))
+        v.split(',')
+            .any(|n| n == f.name() || n.strip_suffix('a') == Some(&f.name()) || n.strip_suffix("g8") == Some(&f.name()))
     });
     let t_ok = std::env::var("OXINFER_MVK_T").map_or(true, |v| {
         v.split(',')
@@ -825,7 +836,7 @@ impl MvFmt {
     }
     /// Whether the multi-token kernels have a packed form ([`MvkKind::Packed`]).
     pub(crate) fn packs(self) -> bool {
-        matches!(self, MvFmt::Gguf(GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::NVFP4))
+        matches!(self, MvFmt::Q4 | MvFmt::Gguf(GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::NVFP4))
     }
     fn specialized(self) -> bool {
         !matches!(self, MvFmt::Gguf(k) if !matches!(k, GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS | GgmlType::Q2_0 | GgmlType::PQ2_0 | GgmlType::PTQ1_0))
@@ -13536,6 +13547,8 @@ mod tests {
         let mut fmts: Vec<(MvFmt, u32)> = all_formats().into_iter().map(|f| (f, 0)).collect();
         fmts.push((MvFmt::Q4, 2));
         fmts.push((MvFmt::Q4, 1));
+        // (An offset per 256 values: the INT4 folder's.)
+        fmts.push((MvFmt::Q4, 8));
         fmts.push((MvFmt::Gguf(GgmlType::NVFP4), 0));
         let shapes: &[(usize, usize, &[usize])] = &[
             (37, 512, &[2, 5, 8, 11]),
@@ -13568,6 +13581,8 @@ mod tests {
             (4097, 6656, &[2, 4, 6, 8]),
             (1025, 19968, &[3, 8]),
         ];
+        // Muse Glimmer's rows of the INT4 folder (`mvk_rows_m3`'s packed blocks at 2 and 3 tokens).
+        let q4: &[(usize, usize, &[usize])] = &[(1025, 6656, &[2, 3, 4]), (1025, 4096, &[2, 3])];
         let q6k: &[(usize, usize, &[usize])] = &[
             (1025, 4096, &[2, 5]),
             (2049, 4096, &[2]),
@@ -13580,6 +13595,7 @@ mod tests {
                 MvFmt::Gguf(GgmlType::Q8_0) => qwen,
                 MvFmt::Gguf(GgmlType::Q4_K) => q4k,
                 MvFmt::Gguf(GgmlType::Q6_K) => q6k,
+                MvFmt::Q4 => q4,
                 _ => &[],
             };
             for &(n_out, n_in, toks) in shapes.iter().chain(more) {

@@ -1107,6 +1107,15 @@ inline float wdot(F f, thread const WDQ& w, uint c, thread const X32& xr) {
     for (int i = 1; i < 8; i++) a = fma(w.v[i], xr.v[i], a);
     return hsum(a);
 }
+// (Packed, `H` 3: the block's words as stored, each value made at each use.)
+struct WQ4P { uint4 u; float d; float o; };
+template <> struct WDec<MQ4, 3> { typedef WQ4P T; };
+inline void wdec(MQ4 f, uint row, uint c, thread WQ4P& w) {
+    w.u = *(device const uint4*)(f.q + (ulong)row * (f.n_in / 2) + c * 16);
+    w.d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
+    w.o = f.gk != 0 ? q4_off(f.o, row, f.gpr, c, f.gk) : 0.f;
+}
+inline float wdot(MQ4 f, thread const WQ4P& w, uint c, thread const X32& xr) { return q4_dq_dot(w.u, w.d, w.o, xr); }
 template <typename V>
 inline void wdec(MQ4 f, uint row, uint c, thread WQ4<V>& w) {
     uint4 u = *(device const uint4*)(f.q + (ulong)row * (f.n_in / 2) + c * 16);
