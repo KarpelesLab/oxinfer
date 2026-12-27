@@ -1320,6 +1320,43 @@ fn dec_glu_after(g: &Graph) -> Vec<bool> {
     v
 }
 
+/// Decode plans: the quantizer of an NVFP4 MLP's input (`Ew::Nvfp4Act`) right after an AddNorm
+/// and the norm [`dec_norm_after`] fused into it, of that norm's output, as part of the same
+/// dispatch (`dec_add_norm_q`: each value's block of 16 from 16 lanes, the quantizer's
+/// arithmetic): one dispatch and one barrier fewer a layer of Muse Glimmer's NVFP4 release
+/// (0.7 ms a step on an M3 Ultra for the two quantizers' dispatches). Marks the quantizers
+/// taken, with their `gs`. `OXINFER_DEC_NVQ=0`: the separate op.
+fn dec_nvq_after(g: &Graph, norm_after: &[bool], pre_norm: &[Option<usize>]) -> Vec<Option<f32>> {
+    let mut v = vec![None; g.ops.len()];
+    if std::env::var("OXINFER_DEC_NVQ").is_ok_and(|x| x == "0") || !nvfp4_act_on() {
+        return v;
+    }
+    for (i, w) in g.ops.windows(3).enumerate() {
+        if let [
+            Op::AddNorm { n, .. },
+            Op::Norm { out, .. },
+            Op::Ew {
+                kind: crate::gpu::decode::Ew::Nvfp4Act { gs },
+                a,
+                b: None,
+                out: q,
+                n: nq,
+            },
+        ] = w
+            && norm_after.get(i + 1) == Some(&true)
+            && pre_norm.get(i).is_none_or(|p| p.is_none())
+            && a == out
+            && q.buf != out.buf
+            && nq == n
+            && n.is_multiple_of(16)
+            && norm_threads(*n).is_multiple_of(32)
+        {
+            v[i + 2] = Some(*gs);
+        }
+    }
+    v
+}
+
 /// Decode plans: an AddNorm without a next norm followed by the norm of its x into another
 /// view (Muse Glimmer: its post norms have an eps of their own, so the graph splits the fused
 /// residual step) as one `dec_add_norm`, the norm's eps carried in `AN::has_next`: one dispatch
@@ -3699,6 +3736,9 @@ enum MOp {
         /// One-token plans: a norm added into y first (`dec_norm_add_norm`): its input's arena
         /// offset, its weight's constants offset and its parameters.
         pre: Option<(usize, usize, NormParams)>,
+        /// The next norm's output quantized too (`dec_add_norm_q`, [`dec_nvq_after`]): the
+        /// quantized row's arena offset (its token stride the last of `t`'s), and gs.
+        q: Option<(usize, f32)>,
     },
     Ew {
         pipe: Id,
@@ -5154,6 +5194,11 @@ impl MetalBackend {
         };
         // Decode plans: norms after an AddNorm taken by it.
         let norm_after = if pf { vec![false; g.ops.len()] } else { dec_norm_after(g) };
+        let nvq_after = if pf {
+            vec![None; g.ops.len()]
+        } else {
+            dec_nvq_after(g, &norm_after, &pre_norm)
+        };
         // Decode plans (but fast verification's): GLUs taken by the matvec before them.
         let glu_mv = if pf || fast { vec![false; g.ops.len()] } else { dec_glu_after(g) };
         // Decode plans: hyper-connection reads in one kernel.
@@ -5180,7 +5225,7 @@ impl MetalBackend {
                 // (Computed by the layer's `MOp::PfMoeTail`.)
                 continue;
             }
-            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 || hc_post[i] == 2 || norm_after[i] {
+            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 || hc_post[i] == 2 || norm_after[i] || nvq_after[i].is_some() {
                 // (Computed by the next op, `dec_norm_add_norm`, a GLU by the matvec before, or
                 // a hyper-connection read's up projection and read by `mvh_*`.)
                 continue;
@@ -6426,8 +6471,19 @@ impl MetalBackend {
                         )),
                         _ => None,
                     };
+                    // The quantizer after the fused norm, taken (`dec_nvq_after`): its out and gs.
+                    let q = match (next, g.ops.get(i + 2)) {
+                        (Some(_), Some(&Op::Ew { out: qv, .. })) if eps2.is_some() => {
+                            nvq_after.get(i + 2).copied().flatten().map(|gs| (qv, gs))
+                        }
+                        _ => None,
+                    };
                     emit.push(MOp::AddNorm {
-                        pipe: self.named_pipeline(if pre.is_some() { "dec_norm_add_norm" } else { "dec_add_norm" })?,
+                        pipe: self.named_pipeline(match (pre.is_some(), q.is_some()) {
+                            (true, _) => "dec_norm_add_norm",
+                            (false, true) => "dec_add_norm_q",
+                            _ => "dec_add_norm",
+                        })?,
                         y: byte(y),
                         x: byte(x),
                         out: next.map_or(byte(x), |(o, _)| byte(o)),
@@ -6443,16 +6499,18 @@ impl MetalBackend {
                         t: if mt {
                             let o = next.map_or(x, |(o, _)| o);
                             Some((
-                                self.named_pipeline("dec_add_norm_t")?,
-                                [ts(y) as u32, ts(x) as u32, ts(o) as u32, 0],
+                                self.named_pipeline(if q.is_some() { "dec_add_norm_q_t" } else { "dec_add_norm_t" })?,
+                                [ts(y) as u32, ts(x) as u32, ts(o) as u32, q.map_or(0, |(qv, _)| ts(qv) as u32)],
                             ))
                         } else {
                             None
                         },
                         pre: pre.map(|(e, w, np)| (byte(e), w, np)),
+                        q: q.map(|(qv, gs)| (byte(qv), gs)),
                     });
                     let mut w = vec![rng(x, n)];
                     w.extend(next.map(|(o, _)| rng(o, n)));
+                    w.extend(q.map(|(qv, _)| rng(qv, n)));
                     let mut r = vec![rng(y, n), rng(x, n)];
                     if let Some((e, ..)) = pre {
                         r.push(rng(e, n));
@@ -8946,6 +9004,7 @@ impl MetalPlan<'_> {
                 p,
                 threads,
                 t: tk,
+                q,
                 ..
             } => {
                 let (pipe, ts) = tk.expect("multi-token add-norm");
@@ -8957,6 +9016,10 @@ impl MetalPlan<'_> {
                 e.buf(consts, *wn, 4);
                 e.bytes(p, 5);
                 e.bytes(&ts, 6);
+                if let Some((qo, gs)) = q {
+                    e.buf(arena, *qo, 7);
+                    e.bytes(gs, 8);
+                }
                 e.dispatch((1, t), e.fit(*threads, 32));
             }
             MOp::Ew {
@@ -10944,6 +11007,7 @@ impl MetalPlan<'_> {
                 p,
                 threads,
                 pre,
+                q,
                 ..
             } => {
                 e.pipe(*pipe);
@@ -10957,6 +11021,10 @@ impl MetalPlan<'_> {
                     e.buf(arena, *ev, 6);
                     e.buf(consts, *w0, 7);
                     e.bytes(np, 8);
+                }
+                if let Some((qo, gs)) = q {
+                    e.buf(arena, *qo, 6);
+                    e.bytes(gs, 7);
                 }
                 e.dispatch((1, 1), e.fit(*threads, 32));
             }
@@ -13632,6 +13700,123 @@ mod tests {
             }
             assert!(codes.len() > 8, "scale {act_scale}: {} distinct values only", codes.len());
         }
+    }
+
+    /// `dec_add_norm_q` / `_q_t` (an AddNorm, its next norm and that norm's NVFP4 quantizer in
+    /// one dispatch, `dec_nvq_after`) against `dec_add_norm` / `_t` then `dec_nvfp4_act` /
+    /// `_t`: the residual, the normed row and its quantized values bit for bit, at Muse
+    /// Glimmer's width on its 832 threads and on 256 (fewer than an eighth of the row).
+    #[test]
+    fn dec_add_norm_q_is_the_two_ops() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let f = Fns::new(&be);
+        let pipe = |n: &str| be.named_pipeline(n).unwrap_or_else(|| panic!("{n}"));
+        let (an, an_t, an_q, an_qt, act, act_t) = (
+            pipe("dec_add_norm"),
+            pipe("dec_add_norm_t"),
+            pipe("dec_add_norm_q"),
+            pipe("dec_add_norm_q_t"),
+            pipe("dec_nvfp4_act"),
+            pipe("dec_nvfp4_act_t"),
+        );
+        let (n, t) = (6656usize, 3usize);
+        // Floats of the arena: y, then two copies of x, out and q (the two ops', the fused
+        // one's), then the weights.
+        let (y0, xa, xb, oa, ob, qa, qb, wy0, wn0) = (
+            0,
+            t * n,
+            2 * t * n,
+            3 * t * n,
+            4 * t * n,
+            5 * t * n,
+            6 * t * n,
+            7 * t * n,
+            7 * t * n + n,
+        );
+        let total = 7 * t * n + 2 * n;
+        let new_len: MsgNewBufLen = be.o.msg_send();
+        let arena = unsafe { new_len(be.device, be.sels.new_buffer_len, total * 4, 0) };
+        assert!(!arena.is_null());
+        let a = unsafe { std::slice::from_raw_parts_mut(f.contents(arena) as *mut f32, total) };
+        let mut seed = 21u64;
+        for (case, (act_scale, threads)) in [(0.01f32, 832usize), (0.002, 832), (0.05, 256)].into_iter().enumerate() {
+            for i in 0..t * n {
+                a[y0 + i] = lcg(&mut seed) * [0.3f32, 5.0, 40.0][(i / 700 + case) % 3];
+                a[xa + i] = lcg(&mut seed) * 3.0;
+                a[xb + i] = a[xa + i];
+            }
+            for i in 0..n {
+                a[wy0 + i] = 1.0 + 0.5 * lcg(&mut seed);
+                a[wn0 + i] = 1.0 + 0.5 * lcg(&mut seed);
+            }
+            a[oa..wy0].fill(0.0);
+            let p = [n as u32, 1e-6f32.to_bits(), 1.0f32.to_bits(), 1e-5f32.to_bits()];
+            let gs = 1.0 / act_scale;
+            let pa = [gs, 0.0, 0.0, 0.0];
+            let b4 = |o: usize| o * 4;
+            let run = |enc: &dyn Fn(&FastEnc)| assert!(run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| enc(e)).0);
+            let add_norm = |e: &FastEnc, pipe: Id, x: usize, o: usize, q: Option<usize>, tok: Option<usize>| {
+                e.pipe(pipe);
+                e.buf(arena, b4(y0), 0);
+                e.buf(arena, b4(x), 1);
+                e.buf(arena, b4(o), 2);
+                e.buf(arena, b4(wy0), 3);
+                e.buf(arena, b4(wn0), 4);
+                e.bytes(&p, 5);
+                match (q, tok) {
+                    (Some(q), None) => {
+                        e.buf(arena, b4(q), 6);
+                        e.bytes(&gs, 7);
+                    }
+                    (q, Some(t)) => {
+                        e.bytes(&[n as u32, n as u32, n as u32, n as u32], 6);
+                        if let Some(q) = q {
+                            e.buf(arena, b4(q), 7);
+                            e.bytes(&gs, 8);
+                        }
+                        e.dispatch((1, t), threads);
+                        return;
+                    }
+                    _ => {}
+                }
+                e.dispatch((1, 1), threads);
+            };
+            let quant = |e: &FastEnc, tok: Option<usize>| {
+                e.pipe(if tok.is_some() { act_t } else { act });
+                e.buf(arena, b4(oa), 0);
+                e.buf(arena, b4(oa), 1);
+                e.buf(arena, b4(qa), 2);
+                e.bytes(&pa, 3);
+                e.bytes(&(n as u32), 4);
+                if tok.is_some() {
+                    e.bytes(&[n as u32, n as u32, n as u32, 0], 5);
+                }
+                e.dispatch_flat(n, tok.unwrap_or(1), 256);
+            };
+            for tok in [None, Some(t)] {
+                let (two, one) = if tok.is_some() { (an_t, an_qt) } else { (an, an_q) };
+                // (Each kernel on its own copy of x, which it updates in place.)
+                let rows = tok.unwrap_or(1) * n;
+                a.copy_within(xa..xa + rows, xb);
+                run(&|e| add_norm(e, two, xa, oa, None, tok));
+                run(&|e| quant(e, tok));
+                run(&|e| add_norm(e, one, xb, ob, Some(qb), tok));
+                for (what, (u, v)) in [("x", (xa, xb)), ("out", (oa, ob)), ("q", (qa, qb))] {
+                    let k = (0..rows).find(|&i| a[u + i].to_bits() != a[v + i].to_bits());
+                    assert!(
+                        k.is_none(),
+                        "scale {act_scale}, {threads} threads, {} tokens: {what}[{}] {} fused, {} as two ops",
+                        tok.unwrap_or(1),
+                        k.unwrap(),
+                        a[v + k.unwrap()],
+                        a[u + k.unwrap()]
+                    );
+                }
+                let codes: std::collections::BTreeSet<u32> = a[qa..qa + rows].iter().map(|v| v.to_bits()).collect();
+                assert!(codes.len() > 8, "scale {act_scale}: {} distinct values only", codes.len());
+            }
+        }
+        unsafe { (f.void)(arena, f.s_release) };
     }
 
     /// The greedy chain's kernels against the host: `dec_embed` against `Table::row` (times a

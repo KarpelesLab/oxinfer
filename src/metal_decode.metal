@@ -3315,6 +3315,77 @@ kernel void dec_ew_t(device const float* a [[buffer(0)]], device const float* b 
     ew_body(a + (ulong)t * ts.x, b + (ulong)t * ts.y, out + (ulong)t * ts.z, p, n, i);
 }
 
+// ---- The values an NVFP4 kernel reads of a row (`Ew::Nvfp4Act`, `crate::glimmer::nvfp4_act`, bit
+// for bit; gs = 1 / the activation scale): per block of 16 values, each rounded to bf16, the
+// scale `e4m3(min((max * (1/6)) * gs, 448))`, then each value's nearest E2M1 code of
+// `x * (gs / scale)` times `scale / gs`, rounded to bf16 (`dec_nvfp4_act` in
+// metal_nvfp4_act.metal; `dec_add_norm_q` below). The math is fast elsewhere: the roundings to
+// bf16, the tests for NaN and the comparisons are on bits, each product is one multiplication,
+// and the two quotients are corrected to the nearest float with the exact remainder (`nv_div`),
+// whatever the device's division does.
+inline float nv_bf16(float v) {
+#pragma clang fp contract(off)
+    uint u = as_type<uint>(v);
+    return as_type<float>((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+// |v| rounded to bf16 as bits (0 for a NaN): the order of these bits is the values'.
+inline uint nv_abs_bits(float v) {
+#pragma clang fp contract(off)
+    uint u = as_type<uint>(v) & 0x7fffffffu;
+    if (u > 0x7f800000u) return 0u;
+    return (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+}
+// a / b (both positive, finite) rounded to nearest: the device's quotient moved by an ulp while
+// the exact remainder `a - q b` (one fma) gets smaller.
+inline float nv_div(float a, float b) {
+#pragma clang fp contract(off)
+    float q = a / b;
+    for (uint k = 0; k < 3; k++) {
+        float r = fma(-q, b, a);
+        uint u = as_type<uint>(q);
+        float qn = as_type<float>((as_type<uint>(r) >> 31) != 0u ? u - 1u : u + 1u);
+        float rn = fma(-qn, b, a);
+        if ((as_type<uint>(rn) & 0x7fffffffu) < (as_type<uint>(r) & 0x7fffffffu)) q = qn;
+    }
+    return q;
+}
+// The E4M3 value nearest to t in [0, 448] (a tie to the even mantissa).
+inline float nv_e4m3(float t) {
+#pragma clang fp contract(off)
+    if (t < 0.015625f) return rint(t * 512.f) * 0.001953125f;
+    uint e = as_type<uint>(t) >> 23;
+    float m = rint(t * as_type<float>((257u - e) << 23));
+    return m * as_type<float>((e - 3u) << 23);
+}
+// Value v of a block whose largest |value| rounded to bf16 has the bits `mb` (`nv_abs_bits`).
+inline float nv_act_v(float v, uint mb, float gs) {
+#pragma clang fp contract(off)
+    float t = as_type<float>(mb) * 0.16666667163372040f;
+    t = t * gs;
+    // (An infinite or larger product: the largest scale.)
+    if (as_type<uint>(t) > 0x43e00000u) t = 448.f;
+    float sf = nv_e4m3(t);
+    if (as_type<uint>(sf) == 0u) return 0.f;
+    uint xu = as_type<uint>(v);
+    uint xa = nv_abs_bits(v);
+    float av = as_type<float>(xa) * nv_div(gs, sf);
+    uint ab = as_type<uint>(av);
+    // 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5: above a code's lower bound, a tie to the even one.
+    uint c = uint(ab > 0x3e800000u) + uint(ab >= 0x3f400000u) + uint(ab > 0x3fa00000u) + uint(ab >= 0x3fe00000u)
+        + uint(ab > 0x40200000u) + uint(ab >= 0x40600000u) + uint(ab > 0x40a00000u);
+    float q = c < 4u ? 0.5f * float(c) : c == 4u ? 2.f : c == 5u ? 3.f : c == 6u ? 4.f : 6.f;
+    float r = nv_bf16(q * nv_div(sf, gs));
+    // (A NaN reads as +0.)
+    uint sign = xa == 0u && (xu & 0x7fffffffu) > 0x7f800000u ? 0u : xu & 0x80000000u;
+    return as_type<float>(as_type<uint>(r) | sign);
+}
+inline float nv_act(device const float* a, uint i, float gs) {
+    device const float* blk = a + (i & ~15u);
+    uint mb = 0u;
+    for (uint j = 0; j < 16; j++) mb = max(mb, nv_abs_bits(blk[j]));
+    return nv_act_v(a[i], mb, gs);
+}
+
 // ---- x = (x + rmsnorm(y) * wy) * scale, then optionally out = rmsnorm(x) * wn; one threadgroup,
 // up to 8 values per thread kept in registers (n <= 8 * threads).
 // has_next: 0 no next norm, 1 a next norm with eps, otherwise the next norm's own eps as bits
@@ -3333,8 +3404,12 @@ inline float tg_total(float s, uint nt, uint sg, uint lane, threadgroup float* r
     }
     return s;
 }
-inline void add_norm_body(device const float* y, device float* x, device float* out, device const float* wy, device const float* wn,
-                          constant AN& p, uint tid, uint nt, uint sg, uint lane, threadgroup float* red) {
+// Q: also `qo` = the quantized values of `out` (`nv_act_v`, the block's largest from its 16
+// lanes: threads 16 apart hold values 16 apart, nt a multiple of 16), the first quantizer of
+// an NVFP4 MLP (`Ew::Nvfp4Act` of the norm's output) in the dispatch of its norm.
+template <bool Q>
+inline void add_norm_core(device const float* y, device float* x, device float* out, device const float* wy, device const float* wn,
+                          constant AN& p, uint tid, uint nt, uint sg, uint lane, threadgroup float* red, device float* qo, float gs) {
     if (p.n > 8 * nt) {
         // (Fewer threads than an eighth of the row, on a device that takes fewer of this
         // kernel: the values stay in `x`, each thread's own.)
@@ -3349,7 +3424,22 @@ inline void add_norm_body(device const float* y, device float* x, device float* 
         }
         if (p.has_next == 0) return;
         float k2 = rsqrt(tg_total(s2, nt, sg, lane, red) / float(p.n) + an_eps2(p));
-        for (uint i = tid; i < p.n; i += nt) out[i] = x[i] * k2 * wn[i];
+        if (!Q) {
+            for (uint i = tid; i < p.n; i += nt) out[i] = x[i] * k2 * wn[i];
+            return;
+        }
+        // (Every lane through every round, for the blocks' maxima.)
+        for (uint i0 = 0; i0 < p.n; i0 += nt) {
+            uint i = i0 + tid;
+            float v = 0.f;
+            if (i < p.n) {
+                v = x[i] * k2 * wn[i];
+                out[i] = v;
+            }
+            uint mb = nv_abs_bits(v);
+            for (uint o = 1; o < 16; o *= 2) mb = max(mb, simd_shuffle_xor(mb, o));
+            if (i < p.n) qo[i] = nv_act_v(v, mb, gs);
+        }
         return;
     }
     float yv[8], xv[8], wyv[8], wnv[8];
@@ -3380,8 +3470,23 @@ inline void add_norm_body(device const float* y, device float* x, device float* 
     float k2 = rsqrt(tg_total(s2, nt, sg, lane, red) / float(p.n) + an_eps2(p));
     for (uint j = 0; j < 8; j++) {
         uint i = tid + j * nt;
-        if (i < p.n) out[i] = xv[j] * k2 * wnv[j];
+        if (!Q) {
+            if (i < p.n) out[i] = xv[j] * k2 * wnv[j];
+            continue;
+        }
+        float v = 0.f;
+        if (i < p.n) {
+            v = xv[j] * k2 * wnv[j];
+            out[i] = v;
+        }
+        uint mb = nv_abs_bits(v);
+        for (uint o = 1; o < 16; o *= 2) mb = max(mb, simd_shuffle_xor(mb, o));
+        if (i < p.n) qo[i] = nv_act_v(v, mb, gs);
     }
+}
+inline void add_norm_body(device const float* y, device float* x, device float* out, device const float* wy, device const float* wn,
+                          constant AN& p, uint tid, uint nt, uint sg, uint lane, threadgroup float* red) {
+    add_norm_core<false>(y, x, out, wy, wn, p, tid, nt, sg, lane, red, out, 0.f);
 }
 kernel void dec_add_norm(device const float* y [[buffer(0)]], device float* x [[buffer(1)]], device float* out [[buffer(2)]],
                          device const float* wy [[buffer(3)]], device const float* wn [[buffer(4)]], constant AN& p [[buffer(5)]],
@@ -3412,6 +3517,28 @@ kernel void dec_add_norm_t(device const float* y [[buffer(0)]], device float* x 
     threadgroup float red[32];
     ulong t = tg.y;
     add_norm_body(y + t * ts.x, x + t * ts.y, out + t * ts.z, wy, wn, p, tid, nt2.x, sg, lane, red);
+}
+
+// The AddNorm with its next norm fused and that norm's output quantized as an NVFP4 MLP reads
+// it (`add_norm_core<true>`): `qo` the quantized row, gs = 1 / the activation scale.
+kernel void dec_add_norm_q(device const float* y [[buffer(0)]], device float* x [[buffer(1)]], device float* out [[buffer(2)]],
+                           device const float* wy [[buffer(3)]], device const float* wn [[buffer(4)]], constant AN& p [[buffer(5)]],
+                           device float* qo [[buffer(6)]], constant float& gs [[buffer(7)]],
+                           uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[32];
+    add_norm_core<true>(y, x, out, wy, wn, p, tid, nt, sg, lane, red, qo, gs);
+}
+// Several tokens (threadgroup y): ts = strides of y, x, out, qo.
+kernel void dec_add_norm_q_t(device const float* y [[buffer(0)]], device float* x [[buffer(1)]], device float* out [[buffer(2)]],
+                             device const float* wy [[buffer(3)]], device const float* wn [[buffer(4)]], constant AN& p [[buffer(5)]],
+                             constant uint4& ts [[buffer(6)]], device float* qo [[buffer(7)]], constant float& gs [[buffer(8)]],
+                             uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint2 nt2 [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[32];
+    ulong t = tg.y;
+    add_norm_core<true>(y + t * ts.x, x + t * ts.y, out + t * ts.z, wy, wn, p, tid, nt2.x, sg, lane, red, qo + t * ts.w, gs);
 }
 
 // AddNorm with a next norm, of token rows (add_norm_body's, summed in another order), one
