@@ -1190,9 +1190,11 @@ pub struct MtpDecoder<'m> {
     pub lookup: Option<crate::lookup::Lookup>,
     /// The MTP layer's side of the main session's checkpoints ([`MtpDecoder::checkpoint`]).
     marks: Vec<MtpMark>,
-    /// A reply decoded with plain steps ([`MtpDecoder::plain_turn`]): where it started and the
-    /// tokens it ran, which the next prefill runs again for the layer's rows.
-    stale: Option<(usize, Vec<u32>)>,
+    /// Positions the main model ran without the layer's rows (a reply decoded with plain steps,
+    /// [`MtpDecoder::plain_turn`]; a prompt read beside other requests,
+    /// [`MtpDecoder::prefill_plain`]): the next prefill that computes them runs these tokens
+    /// again, from where they start, a prompt's passes as they were read.
+    stale: Option<crate::dspark::Stale>,
     /// A plain turn on a session that cannot go back to its start: the layer has no rows of
     /// it, and this cache is decoded with plain steps from then on.
     off: bool,
@@ -1314,7 +1316,8 @@ impl<'m> MtpDecoder<'m> {
         if self.off {
             return at;
         }
-        let back = self.sess.truncatable() || {
+        // (After a prompt read without the layer's rows, the turn's tokens follow its own.)
+        let back = self.stale.is_some() || self.sess.truncatable() || {
             if max_cps > 0 {
                 self.checkpoint(max_cps);
             }
@@ -1338,9 +1341,106 @@ impl<'m> MtpDecoder<'m> {
 
     /// Ends a plain turn started at `at` that ran `fed` on the main model.
     pub fn end_plain_turn(&mut self, at: usize, fed: &[u32]) {
-        if !self.off && !fed.is_empty() {
-            self.stale = Some((at, fed.to_vec()));
+        if self.off {
+            return;
         }
+        if self.stale.as_ref().is_some_and(|st| st.at + st.tokens.len() != at) {
+            self.stale = None;
+        }
+        crate::dspark::Stale::push(&mut self.stale, at, fed, false);
+    }
+
+    /// Whether the layer has the rows of every position the main model ran, so that a round
+    /// can draft: false after a plain turn or a prompt read without them
+    /// ([`Self::prefill_plain`]), until a prefill computes them.
+    pub fn sees_all(&self) -> bool {
+        self.stale.is_none()
+    }
+
+    /// [`Self::prefill`] on the main model alone, without the layer's rows: for a prompt that
+    /// will not draft (one read while other requests decode, whose reply decodes plainly with
+    /// theirs, see [`crate::batch`]). The main model runs the passes it runs in
+    /// [`Self::prefill`], so its state is the same; the tokens join those the next prefill
+    /// that computes the rows runs again, from where they start ([`Self::sees_all`] is false
+    /// until then), which it goes back to by cutting the session back, or (recurrent layers,
+    /// Qwen4-Exp's state) through a checkpoint there, one taken now when `max_cps` is above
+    /// 0, keeping at most that many. None (nothing run) when it could not go back there, or the
+    /// layer is off: the caller reads the tokens with [`Self::prefill`].
+    pub fn prefill_plain(&mut self, tokens: &[u32], chunk: usize, max_cps: usize) -> Option<Vec<f32>> {
+        if !self.plain_way_back(max_cps) {
+            return None;
+        }
+        Some(crate::kernels::lm_prefill(|| self.prefill_plain_inner(tokens, chunk)))
+    }
+
+    fn prefill_plain_inner(&mut self, tokens: &[u32], chunk: usize) -> Vec<f32> {
+        assert!(!tokens.is_empty());
+        self.plain_start(tokens);
+        let h = self.model.cfg.hidden_size;
+        let mut last = Vec::new();
+        let mut start = 0;
+        for c in tokens.chunks(crate::batch::chunk_for(self.model.prefill_chunk(chunk)).max(1)) {
+            if start > 0 {
+                crate::batch::set_remaining(tokens.len() - start);
+                crate::batch::yield_now();
+            }
+            let at = self.sess.pos;
+            if let Some(e) = self.sess.exp.as_mut() {
+                e.want_wide = false;
+            }
+            // (The kernels of a prompt read with the rows: the same cache.)
+            let hs = self.beside_draft(|d| d.model.prefill_hidden_rows(&mut d.sess, c, &[]));
+            crate::dspark::Stale::push(&mut self.stale, at, c, true);
+            crate::dspark::count_plain_pass();
+            start += c.len();
+            last = hs[hs.len() - h..].to_vec();
+        }
+        self.model.logits_device(&last, 1)
+    }
+
+    /// A prompt's last token as a row of the other requests' next step
+    /// ([`crate::generate::prompt_row`]) on the main model alone, without the layer's rows (as
+    /// [`Self::prefill_plain`], with its way back); None (nothing run) where it is not one.
+    pub fn prompt_row_plain(&mut self, ids: &[u32], max_cps: usize) -> Option<(Vec<f32>, Option<crate::batch::Decoding>)> {
+        if ids.len() != 1 || crate::batch::member_id().is_none() || !self.plain_way_back(max_cps) {
+            return None;
+        }
+        let at = self.sess.pos;
+        // (Before the row: what a prefill would do too, when it is not one.)
+        self.plain_start(ids);
+        let r = self.beside_draft(|d| crate::generate::prompt_row(d.model, &mut d.sess, ids, &[]))?;
+        crate::dspark::Stale::push(&mut self.stale, at, ids, true);
+        crate::dspark::count_plain_pass();
+        Some(r)
+    }
+
+    /// What a prompt read without the layer's rows does before its passes (as
+    /// [`Self::prefill`]): the committed token never run dropped, the lookup's context in step.
+    fn plain_start(&mut self, tokens: &[u32]) {
+        if self.next.take().is_some() {
+            self.pend_t.pop();
+        }
+        if let Some(lk) = &mut self.lookup {
+            lk.truncate(self.sess.pos);
+            lk.extend(tokens);
+        }
+    }
+
+    /// Whether a prefill can go back to the current position for the layer's rows (see
+    /// [`Self::prefill_plain`]), after a checkpoint of it.
+    fn plain_way_back(&mut self, max_cps: usize) -> bool {
+        use crate::snapshot::SessionState;
+        if self.off || self.opts.draft_tokens == 0 {
+            return false;
+        }
+        if self.stale.is_some() || self.sess.truncatable() {
+            return true;
+        }
+        let at = self.sess.pos;
+        if max_cps > 0 {
+            self.checkpoint(max_cps);
+        }
+        at > 0 && self.has_checkpoint(at)
     }
 
     pub fn model(&self) -> &'m QwenModel<'m> {
@@ -1475,13 +1575,36 @@ impl<'m> MtpDecoder<'m> {
         if self.off {
             return self.prefill_chunks(tokens, chunk, overrides);
         }
-        // After a plain turn: its tokens again, from where it started, for the layer's rows.
-        if let Some((at, mut again)) = self.stale.take() {
+        // After a plain turn or a prompt read without the layer's rows: those tokens again, from
+        // where they start, for the rows (a prompt's passes as they were read).
+        if let Some(st) = self.stale.take() {
             use crate::snapshot::SessionState;
             if self.sess.truncatable() {
-                crate::dspark::Target::truncate(self.model, &mut self.sess, at);
+                crate::dspark::Target::truncate(self.model, &mut self.sess, st.at);
             } else {
-                self.cut_to(at).expect("the checkpoint a plain turn starts with");
+                self.cut_to(st.at).expect("the checkpoint a plain turn starts with");
+            }
+            let (mut again, mut off) = (Vec::new(), 0);
+            for (n, whole) in st.parts {
+                let part = &st.tokens[off..off + n];
+                off += n;
+                if !whole {
+                    again.extend_from_slice(part);
+                    continue;
+                }
+                if !again.is_empty() {
+                    drop(self.prefill_mm_inner(&std::mem::take(&mut again), chunk, &[]));
+                }
+                crate::batch::yield_now();
+                if self.next.take().is_some() {
+                    self.pend_t.pop();
+                }
+                if let Some(lk) = &mut self.lookup {
+                    lk.truncate(self.sess.pos);
+                    lk.extend(part);
+                }
+                self.msess.spans = self.sess.spans.clone();
+                drop(self.prefill_pass(part, &[]));
             }
             let shift = again.len();
             again.extend_from_slice(tokens);
@@ -1537,21 +1660,32 @@ impl<'m> MtpDecoder<'m> {
                 .map(|(p, e)| (p - start, e.as_slice()))
                 .collect();
             start = end;
-            // (Qwen4-Exp: the residual streams of every position, which the layer reads.)
-            if let Some(e) = self.sess.exp.as_mut() {
-                e.want_wide = !self.off;
-            }
-            // (The prompt's own kernels, as plain decoding reads a chunk: the cache then has
-            // its bits, and a chunk under 32 tokens runs on the device.)
-            let hs = self.beside_draft(|d| d.model.prefill_hidden_rows(&mut d.sess, c, &local));
-            if !self.off {
-                self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
-                self.pend_t.extend_from_slice(&c[1..]);
-                self.flush();
-            }
+            let hs = self.prefill_pass(c, &local);
             last = hs[hs.len() - h..].to_vec();
         }
         self.model.logits_device(&last, 1)
+    }
+
+    /// One pass of [`Self::prefill_chunks`] over the tokens `c`, its rows then through the
+    /// layer; the hidden states.
+    fn prefill_pass(&mut self, c: &[u32], local: &[(usize, &[f32])]) -> Vec<f32> {
+        let w = self.model.mtp_width();
+        if !self.off && self.pend_h.len() > self.pend_t.len() * w {
+            self.pend_t.push(c[0]);
+        }
+        // (Qwen4-Exp: the residual streams of every position, which the layer reads.)
+        if let Some(e) = self.sess.exp.as_mut() {
+            e.want_wide = !self.off;
+        }
+        // (The prompt's own kernels, as plain decoding reads a chunk: the cache then has
+        // its bits, and a chunk under 32 tokens runs on the device.)
+        let hs = self.beside_draft(|d| d.model.prefill_hidden_rows(&mut d.sess, c, local));
+        if !self.off {
+            self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
+            self.pend_t.extend_from_slice(&c[1..]);
+            self.flush();
+        }
+        hs
     }
 
     /// Commits the token chosen from `prefill`'s logits (the first token of a reply).

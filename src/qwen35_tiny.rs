@@ -1494,6 +1494,73 @@ mod tests {
         }
     }
 
+    /// A prompt read without the MTP layer's rows ([`MtpDecoder::prefill_plain`]: what a
+    /// request does beside others on the server), in two parts after a head read with them,
+    /// and a plain turn after it: the next prefill goes back to the head's checkpoint and runs
+    /// them again, the prompt in its passes, and the decoder then drafts as one that read them
+    /// with the rows: the logits after each part and after the next prompt, the plain turn's
+    /// tokens, the rounds' drafts and acceptances and their tokens, bit for bit. Qwen3.5 dense
+    /// and MoE (Gated DeltaNet checkpoints) and Qwen4-Exp.
+    #[test]
+    fn mtp_prompt_read_plainly_gets_its_rows_later() {
+        use crate::generate::{self, Flow};
+        let q4 = {
+            let dir = crate::testdir::path("q4-tiny-plain-prompt");
+            super::write_qwen4(&dir, false).unwrap();
+            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+            let m: &'static QwenModel<'static> = Box::leak(Box::new(
+                QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap(),
+            ));
+            (m, files)
+        };
+        let models = [
+            ("dense", load("plain-prompt-d", false, true)),
+            ("moe", load("plain-prompt-m", true, true)),
+            ("qwen4", q4),
+        ];
+        const N: usize = 12;
+        let greedy = || Sampler::new(0.0, 0, 1.0, 1);
+        let (head, p1, p2, b) = (toks(9, 4), toks(11, 6), toks(1, 8), toks(7, 5));
+        for (name, (m, files)) in models {
+            let mtp = Box::leak(Box::new(m.load_mtp(files).unwrap()));
+            let opts = MtpOptions {
+                draft_tokens: 3,
+                stop: Vec::new(),
+                ..MtpOptions::default()
+            };
+            let run = |plain: bool| {
+                let mut d = MtpDecoder::new(m, mtp, opts.clone());
+                d.prefill(&head, 512);
+                d.checkpoint(3);
+                let (mut logits, mut lg) = (Vec::new(), Vec::new());
+                for p in [&p1, &p2] {
+                    // (Passes of 4: the prompt in several.)
+                    lg = if plain {
+                        d.prefill_plain(p, 4, 0).expect("the head's checkpoint")
+                    } else {
+                        d.prefill(p, 4)
+                    };
+                    assert_eq!(d.sees_all(), !plain, "{name}");
+                    logits.push(bits(&lg));
+                }
+                let at = d.plain_turn(3);
+                assert!(d.drafting(), "{name}");
+                let first = generate::decode(m, &mut d.sess, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue);
+                let fed = d.sess.pos - at;
+                d.end_plain_turn(at, &first.tokens[..fed]);
+                let lg = d.prefill(&b, 512);
+                assert!(d.sees_all(), "{name}");
+                logits.push(bits(&lg));
+                let before = d.stats.drafted;
+                let next = generate::decode_mtp(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+                assert!(d.stats.drafted > before, "{name}: no drafts after the plain prompt");
+                (logits, first.tokens, next, d.stats.drafted, d.stats.accepted, d.sess.pos)
+            };
+            let (with, without) = (run(false), run(true));
+            assert_eq!(without, with, "{name}");
+        }
+    }
+
     /// Sampled MTP decoding gives the tokens plain decoding samples with the same seed, whatever
     /// the rounds drafted (fixed lengths, lengths that grow and shrink, cost-aware ones that
     /// follow measured times; prompt lookup in the rounds): every token takes the one draw of
