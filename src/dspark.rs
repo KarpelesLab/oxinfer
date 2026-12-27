@@ -4302,6 +4302,9 @@ impl Adaptive {
     /// Inkling-2 (short prompts; 4 requests of a code prompt drafted at 9.5 ms a token against
     /// 9.48 for plain steps).
     const MARGIN: f64 = 0.12;
+    /// The acceptance rate of each draft [`Self::could_win`] assumes (also where the reply
+    /// copies its context: prompt lookup's own drafts take that text in plain rounds).
+    const HOPE: f64 = 0.9;
 
     /// A moving average whose second sample replaces the first (which may include compiling a
     /// GPU plan or warming caches).
@@ -4440,13 +4443,35 @@ impl Adaptive {
             return self.best_k(k_max);
         }
         // Draft rounds lose: a probe once the plain steps since the last one have earned its
-        // expected loss, or soon when the reply copies its context.
-        if crate::spec_cost::probe_due_every(self.plain_run, loss, plain, self.gain.2, Self::PROBE_PER_SAMPLE)
-            || (self.hint && self.plain_run >= Self::HINT_STEPS)
-        {
+        // expected loss, or soon when the reply copies its context; none where no round could
+        // win at the costs measured.
+        let due = crate::spec_cost::probe_due_every(self.plain_run, loss, plain, self.gain.2, Self::PROBE_PER_SAMPLE);
+        let hinted = self.hint && self.plain_run >= Self::HINT_STEPS;
+        if (due || hinted) && self.could_win(k_max, plain, Self::HOPE) {
             return self.best_k(k_max).min(self.probe_k(k_max));
         }
         0
+    }
+
+    /// Whether a draft round of up to `k_max` drafts could beat plain steps of `plain` seconds
+    /// (by [`Self::MARGIN`]) with each draft accepted at `rate` (given those before it), at the
+    /// measured costs of the draft pass and of verifying. Where a pass of several rows costs
+    /// nearly a step a row none can, and a probe only loses: an M3 Ultra verifies 1 to 7 drafts
+    /// of Muse Glimmer's NVFP4 release in 45 to 129 ms for 26.6 a step, after a draft pass of
+    /// 32 to 35 ms, and its probes cost the reply 2 to 7% (docs/muse-glimmer.md).
+    fn could_win(&self, k_max: usize, plain: f64, rate: f64) -> bool {
+        let want = 1.0 / (plain * (1.0 - Self::MARGIN)).max(1e-12);
+        let (mut e, mut p) = (1.0, 1.0);
+        for k in 1..=k_max {
+            p *= rate;
+            e += p;
+            match self.verify_time(k) {
+                Some(v) if e / (self.draft.0 + v).max(1e-12) <= want => {}
+                // (A length not priced yet: no reason to stop looking.)
+                _ => return true,
+            }
+        }
+        false
     }
 
     /// The drafts of a probe (and of the first two draft rounds): [`Self::PROBE_K`], or more
@@ -6852,28 +6877,37 @@ mod tests {
         // (a draft round's time beyond the plain time of its token: 80 ms, then 58) within 2%
         // of the plain steps' time, at most every 256 steps, and at most every 16 per draft round
         // measured (a loss measured on two rounds is no reason to stop looking).
-        let mut a = Adaptive::default();
-        for _ in 0..2 {
-            a.choose(7);
-            a.record(&[0.5; 7], 7, 0, 1, 0.010, 0.080);
-        }
-        for _ in 0..2 {
-            a.choose(7);
-            a.record(&[], 0, 0, 1, 0.0, 0.010);
-        }
-        let mut drafts = Vec::new();
-        for r in 0..600 {
-            let k = a.choose(7);
-            if k > 0 {
-                drafts.push(r);
-                a.record(&[0.5; 7], 1, 0, 1, 0.010, 0.015);
-            } else {
+        // (Costs at which a round of accepted drafts would win: 7 drafts verified in 30 ms.)
+        let probes_of = |first: (f64, f64), probe: (f64, f64)| {
+            let mut a = Adaptive::default();
+            for _ in 0..2 {
+                a.choose(7);
+                a.record(&[0.5; 7], 7, 0, 1, first.0, first.1);
+            }
+            for _ in 0..2 {
+                a.choose(7);
                 a.record(&[], 0, 0, 1, 0.0, 0.010);
             }
-        }
+            let mut drafts = Vec::new();
+            for r in 0..600 {
+                let k = a.choose(7);
+                if k > 0 {
+                    drafts.push(r);
+                    a.record(&[0.5; 7], 1, 0, 1, probe.0, probe.1);
+                } else {
+                    a.record(&[], 0, 0, 1, 0.0, 0.010);
+                }
+            }
+            drafts
+        };
+        let drafts = probes_of((0.010, 0.030), (0.010, 0.020));
         assert_eq!(drafts[0], 30, "probes at {drafts:?}");
         let gaps: Vec<usize> = drafts.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps.windows(2).all(|g| g[1] > g[0]) && drafts.len() < 20, "probes at {drafts:?}");
+        assert!(gaps.windows(2).all(|g| g[1] >= g[0]) && drafts.len() < 20, "probes at {drafts:?}");
+        // Where no round could win (a draft pass and every draft's row cost a step each, the
+        // whole block 80 ms), none after the first.
+        let drafts = probes_of((0.010, 0.080), (0.010, 0.020));
+        assert!(drafts.is_empty(), "probes at {drafts:?}");
         // Draft rounds that lose little are probed often.
         let mut a = Adaptive::default();
         for _ in 0..2 {
