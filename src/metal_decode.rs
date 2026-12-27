@@ -15320,8 +15320,25 @@ mod tests {
                         && t <= MVK_TOKENS[MVK_TOKENS.len() - 1]
                         && let Some(fp) = be.fv_pipe(&wt(0), *MVK_TOKENS.iter().find(|&&c| c >= t).unwrap())
                     {
-                        let us =
-                            best(&|e, c| encode_fv(e, fp, &wt(c), None, MvMode::Store, t, (st.x, 0), (st.y, 0), (st.y, 0), n_in, n_out));
+                        let us = best(&|e, c| {
+                            // (A pair as `OXINFER_MVK_PAIR` asks, as the exact kernels' above.)
+                            let pair = std::env::var_os("OXINFER_MVK_PAIR").is_some();
+                            let w2 = wt((c + 1) % copies);
+                            let mode = if pair { MvMode::SiluPair } else { MvMode::Store };
+                            encode_fv(
+                                e,
+                                fp,
+                                &wt(c),
+                                pair.then_some(&w2),
+                                mode,
+                                t,
+                                (st.x, 0),
+                                (st.y, 0),
+                                (st.y, 0),
+                                n_in,
+                                n_out,
+                            )
+                        });
                         let _ = write!(line, " | t{t} fv {us:.1} ({:.2}x)", us / one);
                     }
                 }
