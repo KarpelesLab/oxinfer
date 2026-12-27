@@ -432,9 +432,12 @@ __device__ __forceinline__ float rowdot(const W& w, const u8* row, const float* 
     return warp_sum(acc);
 }
 
-// Two rows of one matrix against the same x, interleaved (twice the loads in flight).
+// Two rows against the same x, interleaved (twice the loads in flight): row r1 of `w` (block
+// scales at `s`) and row r2 of `w2` (at `s2`; the same matrix, or a routed expert's up matrix
+// beside its gate: each row is scaled by its own matrix's blocks).
 template <int K>
-__device__ __forceinline__ float2 rowdot2(const W& w, const u8* ra, const u8* rb2, const float* s, u32 r1, u32 r2, const float* x, u32 nb, u32 lane) {
+__device__ __forceinline__ float2 rowdot2(const W& w, const W& w2, const u8* ra, const u8* rb2, const float* s, const float* s2, u32 r1, u32 r2,
+                                          const float* x, u32 nb, u32 lane) {
     float a1 = 0.f, a2 = 0.f;
     u32 j = lane & 7, b = lane >> 3;
     for (; b + 4 < nb; b += 8) {
@@ -451,7 +454,7 @@ __device__ __forceinline__ float2 rowdot2(const W& w, const u8* ra, const u8* rb
             float p2 = v[2 * i + 1].x * xv[i].x + v[2 * i + 1].y * xv[i].y + v[2 * i + 1].z * xv[i].z + v[2 * i + 1].w * xv[i].w;
             if constexpr (BLOCK_SCALED(K)) {
                 p1 *= BSC(s, (r1 / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
-                p2 *= BSC(s, (r2 / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                p2 *= BSC(s2, (r2 / w2.sr) * w2.ncb + (32 * (b + 4 * i)) / w2.sc);
             }
             a1 += p1;
             a2 += p2;
@@ -464,7 +467,7 @@ __device__ __forceinline__ float2 rowdot2(const W& w, const u8* ra, const u8* rb
         float p2 = v2.x * xv.x + v2.y * xv.y + v2.z * xv.z + v2.w * xv.w;
         if constexpr (BLOCK_SCALED(K)) {
             p1 *= BSC(s, (r1 / w.sr) * w.ncb + (32 * b) / w.sc);
-            p2 *= BSC(s, (r2 / w.sr) * w.ncb + (32 * b) / w.sc);
+            p2 *= BSC(s2, (r2 / w2.sr) * w2.ncb + (32 * b) / w2.sc);
         }
         a1 += p1;
         a2 += p2;
@@ -1500,7 +1503,7 @@ __device__ __forceinline__ void moe_gu_body(const W& w, const int* ids, const fl
     if (jr >= mi) return;
     u32 rg = inter ? 2 * jr : jr, ru = inter ? 2 * jr + 1 : mi + jr;
     const float* xr = x + (u64)tok * xs;
-    float2 gu = rowdot2<K>(w, base + (u64)rg * w.rb, base + (u64)ru * w.rb, s, rg, ru, xr, n_in / 32, lane);
+    float2 gu = rowdot2<K>(w, w, base + (u64)rg * w.rb, base + (u64)ru * w.rb, s, s, rg, ru, xr, n_in / 32, lane);
     if (lane == 0) mid[(u64)slot * mi + jr] = situ(gu.x * f, gu.y * f, beta, lbeta);
 }
 
@@ -3689,7 +3692,7 @@ __device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const floa
     u32 e = __float_as_uint(st[s]);
     const W w = tab[e], w2 = tab2[e];
     u32 r2 = row + r2off;
-    float2 gu = rowdot2<K>(w, w.q + (u64)row * w.rb, w2.q + (u64)r2 * w2.rb, w.s, row, r2, xt, h / 32, lane);
+    float2 gu = rowdot2<K>(w, w2, w.q + (u64)row * w.rb, w2.q + (u64)r2 * w2.rb, w.s, w2.s, row, r2, xt, h / 32, lane);
     float g = gu.x * w.f, u = gu.y * w2.f;
     if (lane == 0) {
         // gelu 2: the raw gate then up outputs (2 inter per slot), for LoRA updates (`dxlora_act`).
@@ -3932,7 +3935,8 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
     const W w = tab[e], w2 = tab2[e];
     u32 r2 = row + r2off, nb = h / 32;
     const u8 *ra = w.q + (u64)row * w.rb, *rb2 = w2.q + (u64)r2 * w2.rb;
-    const float* sc = w.s;
+    // (Each row scaled by its own matrix's blocks: the up rows are `w2`'s.)
+    const float *sc = w.s, *sc2 = w2.s;
     float a1[MVXG], a2[MVXG];
 #pragma unroll
     for (int g = 0; g < MVXG; g++) a1[g] = a2[g] = 0.f;
@@ -3958,7 +3962,7 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
                 float p2 = v[2 * i + 1].x * xv[i].x + v[2 * i + 1].y * xv[i].y + v[2 * i + 1].z * xv[i].z + v[2 * i + 1].w * xv[i].w;
                 if constexpr (BLOCK_SCALED(K)) {
                     p1 *= BSC(sc, (row / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
-                    p2 *= BSC(sc, (r2 / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                    p2 *= BSC(sc2, (r2 / w2.sr) * w2.ncb + (32 * (b + 4 * i)) / w2.sc);
                 }
                 a1[g] += p1;
                 a2[g] += p2;
@@ -3975,7 +3979,7 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
             float p2 = v2.x * xv.x + v2.y * xv.y + v2.z * xv.z + v2.w * xv.w;
             if constexpr (BLOCK_SCALED(K)) {
                 p1 *= BSC(sc, (row / w.sr) * w.ncb + (32 * b) / w.sc);
-                p2 *= BSC(sc, (r2 / w.sr) * w.ncb + (32 * b) / w.sc);
+                p2 *= BSC(sc2, (r2 / w2.sr) * w2.ncb + (32 * b) / w2.sc);
             }
             a1[g] += p1;
             a2[g] += p2;

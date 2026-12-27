@@ -472,10 +472,15 @@ fn fp8_checkpoint(dir: &std::path::Path, ckpt: Ckpt) {
     }
     assert!(quantized > 0);
     drop(files);
-    // safetensors: the header's length, the header, the data in its order.
+    write_st(&path, &out);
+}
+
+/// A safetensors file of `tensors` (name, dtype, shape, bytes): the header's length, the
+/// header, the data in its order.
+fn write_st(path: &std::path::Path, tensors: &[(String, String, Vec<usize>, Vec<u8>)]) {
     let mut header = serde_json::Map::new();
     let mut off = 0usize;
-    for (n, dt, shape, b) in &out {
+    for (n, dt, shape, b) in tensors {
         header.insert(
             n.clone(),
             serde_json::json!({"dtype": dt, "shape": shape, "data_offsets": [off, off + b.len()]}),
@@ -489,10 +494,66 @@ fn fp8_checkpoint(dir: &std::path::Path, ckpt: Ckpt) {
     let mut f = Vec::with_capacity(8 + h.len() + off);
     f.extend((h.len() as u64).to_le_bytes());
     f.extend(h);
-    for (_, _, _, b) in &out {
+    for (_, _, _, b) in tensors {
         f.extend(b);
     }
-    std::fs::write(&path, f).unwrap();
+    std::fs::write(path, f).unwrap();
+}
+
+/// A random Qwen3-MoE checkpoint at sizes whose FP8 blocks are many per matrix (width 1024:
+/// eight 128-wide column blocks; experts of 384: three row blocks), every layer routed (8
+/// experts, 2 a token), in float32 for [`fp8_checkpoint`], with the tiny models' tokenizer.
+fn write_moe_wide(dir: &std::path::Path) -> anyhow::Result<()> {
+    use crate::qwen::tiny::{SPECIAL, SPECIAL_BASE, VOCAB};
+    std::fs::create_dir_all(dir)?;
+    let (h, heads, kv, hd, layers, ne, k, mi) = (1024usize, 8usize, 4usize, 128usize, 2usize, 8usize, 2usize, 384usize);
+    let config = serde_json::json!({
+        "architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe",
+        "hidden_size": h, "intermediate_size": 2 * mi, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "vocab_size": VOCAB,
+        "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "hidden_act": "silu", "attention_bias": false,
+        "max_position_embeddings": 4096, "tie_word_embeddings": false, "eos_token_id": SPECIAL_BASE + 2,
+        "num_experts": ne, "num_experts_per_tok": k, "moe_intermediate_size": mi,
+        "norm_topk_prob": true, "decoder_sparse_step": 1, "mlp_only_layers": [],
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
+    let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    let mut rng = Rng(31);
+    let mut out: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut add = |name: String, shape: &[usize], scale: f32, bias: f32| {
+        let n: usize = shape.iter().product();
+        let b: Vec<u8> = (0..n).flat_map(|_| (bias + scale * 0.5 * rng.f()).to_le_bytes()).collect();
+        out.push((name, "F32".into(), shape.to_vec(), b));
+    };
+    let s = |n: usize| 2.0 / (n as f32).sqrt();
+    add("model.embed_tokens.weight".into(), &[VOCAB, h], 0.6, 0.0);
+    add("lm_head.weight".into(), &[VOCAB, h], s(h), 0.0);
+    add("model.norm.weight".into(), &[h], 0.4, 1.0);
+    for l in 0..layers {
+        let p = format!("model.layers.{l}.");
+        for (n, o, i) in [
+            ("self_attn.q_proj", heads * hd, h),
+            ("self_attn.k_proj", kv * hd, h),
+            ("self_attn.v_proj", kv * hd, h),
+            ("self_attn.o_proj", h, heads * hd),
+        ] {
+            add(format!("{p}{n}.weight"), &[o, i], s(i), 0.0);
+        }
+        add(format!("{p}self_attn.q_norm.weight"), &[hd], 0.4, 1.0);
+        add(format!("{p}self_attn.k_norm.weight"), &[hd], 0.4, 1.0);
+        add(format!("{p}mlp.gate.weight"), &[ne, h], 4.0 * s(h), 0.0);
+        for e in 0..ne {
+            for (n, o, i) in [("gate", mi, h), ("up", mi, h), ("down", h, mi)] {
+                add(format!("{p}mlp.experts.{e}.{n}_proj.weight"), &[o, i], s(i), 0.0);
+            }
+        }
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            add(format!("{p}{n}.weight"), &[h], 0.4, 1.0);
+        }
+    }
+    write_st(&dir.join("model.safetensors"), &out);
+    Ok(())
 }
 
 /// Installs the CUDA backend for the process (the engine's loads take it), None without one.
@@ -520,8 +581,10 @@ fn fp8_tiny_models_match_cpu() {
         return;
     }
     type Writer = fn(&std::path::Path) -> anyhow::Result<()>;
-    let cases: [(&str, Writer, Ckpt); 5] = [
+    let cases: [(&str, Writer, Ckpt); 7] = [
         ("qwen3-moe-blocks", crate::qwen::tiny::write_qwen3_moe, Ckpt::Blocks128),
+        ("qwen3-moe-wide-blocks", write_moe_wide, Ckpt::Blocks128),
+        ("qwen3-moe-wide-mx", write_moe_wide, Ckpt::Mx),
         ("qwen3-mx", |d| crate::qwen::tiny::write_dense_device(d, false), Ckpt::Mx),
         ("qwen3-tensor", |d| crate::qwen::tiny::write_dense_device(d, false), Ckpt::Tensor),
         ("qwen35-rows", |d| crate::qwen::tiny::write(d, false, false), Ckpt::Rows),
@@ -560,7 +623,13 @@ fn fp8_tiny_models_match_cpu() {
             .collect();
         assert!(report.contains("  step "), "{name}: no decode step compared");
         let worst = rows.iter().fold(0f64, |m, r| m.max(r.0));
-        assert!(!rows.is_empty() && worst < 1e-3, "{name}: {worst} nats");
+        let logits = rows.iter().fold(0f64, |m, r| m.max(r.1));
+        // (Rounding moves these logits by 0.004 at most; an up matrix read with its gate's
+        // block scales moved the wide MXFP8 experts' steps by 0.14.)
+        assert!(
+            !rows.is_empty() && worst < 1e-4 && logits < 0.02,
+            "{name}: {worst} nats, logits {logits}"
+        );
         drop(e);
         std::fs::remove_dir_all(&dir).ok();
     }
