@@ -479,6 +479,11 @@ come down to the host, which samples, in 20 us. The changes:
 - **The combine** of the attention's chunks loads each chunk's maximum, sum and factor once,
   the add-norm and the norms load a thread's values at once (the same bits): 0.3% more.
 
+On an RTX 5080 (16 GB, 960 GB/s; mizuki, December 27), `:AD-IQ2_V2`, the same build with
+its switches off (`OXINFER_CUDA_ATTN_GQA=0 OXINFER_CUDA_EPI_Q8=pair OXINFER_CUDA_MVQT_ROWS=1`)
+and on, three runs each in turn: 79.0 -> 89.7 tok/s (64% of the card's bandwidth). The
+kernel tests above pass there too.
+
 **At long context** (the same file, a prompt of the repository's documentation, then 64
 tokens): the 13 global layers read every position, the 39 others the last 2048.
 
