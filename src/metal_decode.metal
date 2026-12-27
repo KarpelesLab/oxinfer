@@ -38,6 +38,18 @@ inline void nib_acc(uint w, float4 xa, float4 xb, thread float4& lo, thread floa
     lo += xa * float4(as_type<uchar4>(w & 0x0F0F0F0Fu));
     hi += xb * float4(as_type<uchar4>((w >> 4) & 0x0F0F0F0Fu));
 }
+// `nib_acc` with the nibbles made by half-precision arithmetic, the same values: two nibbles at
+// bits 0 and 16 or'd into the mantissas of two halves of 1024, 1024 taken off (Q4_K: fewer
+// integer conversions; on an M3 Ultra its matvecs 3-4% faster, Q4_0's no faster).
+inline float4 nib4h(uint u) {
+    half2 a = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.h);
+    half2 b = as_type<half2>(((u >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.h);
+    return float4(float(a.x), float(b.x), float(a.y), float(b.y));
+}
+inline void nib_acc_h(uint w, float4 xa, float4 xb, thread float4& lo, thread float4& hi) {
+    lo = fma(xa, nib4h(w), lo);
+    hi = fma(xb, nib4h(w >> 4), hi);
+}
 constant float4 NIB_LO = float4(1.f);
 constant float4 NIB_HI = float4(1.f);
 
@@ -504,10 +516,10 @@ inline float q4_k_dot(device const uchar* B, device const uchar* Q, uint g, thre
     float2 s0 = sc.xy, s1 = sc.zw;
     uint4 u = *(device const uint4*)Q;
     float4 lo = 0.f, hi = 0.f;
-    nib_acc(u.x, x.k.l[0], x.k.h[0], lo, hi);
-    nib_acc(u.y, x.k.l[1], x.k.h[1], lo, hi);
-    nib_acc(u.z, x.k.l[2], x.k.h[2], lo, hi);
-    nib_acc(u.w, x.k.l[3], x.k.h[3], lo, hi);
+    nib_acc_h(u.x, x.k.l[0], x.k.h[0], lo, hi);
+    nib_acc_h(u.y, x.k.l[1], x.k.h[1], lo, hi);
+    nib_acc_h(u.z, x.k.l[2], x.k.h[2], lo, hi);
+    nib_acc_h(u.w, x.k.l[3], x.k.h[3], lo, hi);
     return kq_fin(dm, s0, s1, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
 }
 inline float mdot(MQ4_K f, uint row, uint c, thread const XKQ& x) {
@@ -1182,6 +1194,13 @@ inline float wdot(F f, thread const WQK<V>& w, uint c, thread const XKQ& x) {
     for (int i = 0; i < 4; i++) { lo += x.k.l[i] * float4(w.nl[i]); hi += x.k.h[i] * float4(w.nh[i]); }
     return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
 }
+// (Q4_K's: the products and sums of `nib_acc_h`, written out.)
+template <typename V>
+inline float wdot(MQ4_K f, thread const WQK<V>& w, uint c, thread const XKQ& x) {
+    float4 lo = 0.f, hi = 0.f;
+    for (int i = 0; i < 4; i++) { lo = fma(x.k.l[i], float4(w.nl[i]), lo); hi = fma(x.k.h[i], float4(w.nh[i]), hi); }
+    return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
+}
 // Packed chunks (`H` 3): the quant words as stored, unpacked at each use into the same values
 // (a quarter of the registers of float quants, so that more rows share each x load).
 struct WQ4KP { uint4 u; float2 dm; float4 sc; };
@@ -1197,8 +1216,8 @@ template <typename F>
 inline float wdot(F f, thread const WQ4KP& w, uint c, thread const XKQ& x) {
     float4 lo = 0.f, hi = 0.f;
     for (int i = 0; i < 4; i++) {
-        lo += x.k.l[i] * float4(as_type<uchar4>(w.u[i] & 0x0F0F0F0Fu));
-        hi += x.k.h[i] * float4(as_type<uchar4>((w.u[i] >> 4) & 0x0F0F0F0Fu));
+        lo = fma(x.k.l[i], float4(as_type<uchar4>(w.u[i] & 0x0F0F0F0Fu)), lo);
+        hi = fma(x.k.h[i], float4(as_type<uchar4>((w.u[i] >> 4) & 0x0F0F0F0Fu)), hi);
     }
     return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
 }
@@ -1213,17 +1232,12 @@ inline void wdec(MQ4_K f, uint row, uint c, thread WQ4KQ& w) {
     w.sc = kscale2(B + 4, g);
     w.u = *(device const uint4*)(B + 16 + 32 * g + 16 * h);
 }
-inline float4 nib4h(uint u) {
-    half2 a = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.h);
-    half2 b = as_type<half2>(((u >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.h);
-    return float4(float(a.x), float(b.x), float(a.y), float(b.y));
-}
 template <typename F>
 inline float wdot(F f, thread const WQ4KQ& w, uint c, thread const XKQ& x) {
     float4 lo = 0.f, hi = 0.f;
     for (int i = 0; i < 4; i++) {
-        lo += x.k.l[i] * nib4h(w.u[i]);
-        hi += x.k.h[i] * nib4h(w.u[i] >> 4);
+        lo = fma(x.k.l[i], nib4h(w.u[i]), lo);
+        hi = fma(x.k.h[i], nib4h(w.u[i] >> 4), hi);
     }
     return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
 }
