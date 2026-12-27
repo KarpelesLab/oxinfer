@@ -37,6 +37,10 @@ fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize,
         && MvkKind::Mma.ok(fmt)
         && mma_fmt_on(fmt)
         && n_out >= if pair || !mma_few_on() { MVK_FEW_ROWS } else { MVK_M3_ROWS[0] }
+        // (Few rows up to 8 tokens: in Muse Glimmer's verification of 9 to 16 rows, beside the
+        // fast matmuls of its query projections, its 256-row keys and values on the matrices
+        // cost 3 ms a pass, 78-83 -> 81-86.)
+        && (n_out >= MVK_FEW_ROWS || tt <= 8)
         && tt >= mma_from(fmt, n_out, n_in, pair)
         && std::env::var_os("OXINFER_MVK_KIND").is_none()
     {
