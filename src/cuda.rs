@@ -1463,6 +1463,27 @@ pub(crate) fn mvqt_rows(id: u32) -> u32 {
     env.unwrap_or(if id == crate::ggml::GgmlType::NVFP4 as u32 { 4 } else { 2 })
 }
 
+/// Rows a warp of the NVFP4 sweeps over an MLP's exact quantized inputs, of `mvf4t_K` and of the
+/// pairs' `mvf4pt_K` (`F4T_ROWS`, `F4PT_ROWS` in `inkling_cuda.cu`); every row's sums are its
+/// one-row kernel's whatever they are. `OXINFER_CUDA_F4_ROWS=S,P` (1 to 4) sets them.
+pub(crate) fn f4t_rows() -> (u32, u32) {
+    static R: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        let v = std::env::var("OXINFER_CUDA_F4_ROWS").unwrap_or_default();
+        let mut it = v.split(',').map(|r| r.trim().parse::<u32>().ok().map(|r| r.clamp(1, 4)));
+        let s = it.next().flatten().unwrap_or(3);
+        (s, it.next().flatten().unwrap_or(2))
+    })
+}
+
+/// Whether decode plans read an NVFP4 MLP's quantized inputs as exact integers (`df4_x` and
+/// `mvf4*_K`) rather than in the plan's int8 planes (`dq8_p`); `OXINFER_CUDA_F4=0` keeps the
+/// planes.
+pub(crate) fn f4_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_F4").map_or(true, |v| v != "0"))
+}
+
 /// The kernels over one ggml block format: `inkling_cuda.cu` compiled for that format alone
 /// (`GGML_ONLY`) the first time a weight of it is uploaded, and kept on disk
 /// ([`CudaBackend::cached_module`]).
@@ -1552,6 +1573,12 @@ struct GgKernels {
     pub(crate) mvqst: *mut c_void,
     pub(crate) mvqpst: *mut c_void,
     pub(crate) mvq3st: *mut c_void,
+    /// NVFP4 only (else null): `df4_x`, an NVFP4 MLP's quantized input (`Ew::Nvfp4Act`) as
+    /// exact int16 integers and a power of two per 16, and the matvecs over such rows: `mvf4_K`,
+    /// `mvf4p_K` (a grid row per token) and `mvf4t_K`, `mvf4pt_K` (up to [`MVQT`] tokens a sweep,
+    /// [`f4t_rows`] rows a warp), each token's sums the same bits in all ([`f4_on`]).
+    pub(crate) df4_x: *mut c_void,
+    pub(crate) mvf4: [*mut c_void; 4],
     /// `mvxqp_K` / `mvxsqp_K`: `mvxq_K` / `mvxsq_K` over rows in several planes. Null where
     /// they are.
     pub(crate) mvxqp: *mut c_void,
@@ -2725,8 +2752,10 @@ impl CudaBackend {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_else(|| gemmq.to_string());
         let src = format!(
-            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n{defs}{def}{}{body}\n{gemmq}",
+            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n#define F4T_ROWS {}\n#define F4PT_ROWS {}\n{defs}{def}{}{body}\n{gemmq}",
             mvqt_rows(id),
+            f4t_rows().0,
+            f4t_rows().1,
             ggml_tables_src()
         );
         // (A variant of a kind by its definitions is a module of its own.)
@@ -2807,6 +2836,8 @@ impl CudaBackend {
                     mvqst: q8.then(|| get(format!("mvqst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqpst: q8.then(|| get(format!("mvqpst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3st: q8.then(|| get(format!("mvq3st_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    df4_x: get("df4_x".to_string()).unwrap_or(std::ptr::null_mut()),
+                    mvf4: ["mvf4", "mvf4p", "mvf4t", "mvf4pt"].map(|f| get(format!("{f}_{id}")).unwrap_or(std::ptr::null_mut())),
                     mvxqp: mvxq_kind(id)
                         .then(|| get(format!("mvxqp_{id}")))
                         .flatten()
@@ -11380,6 +11411,324 @@ mod tests {
                     for b in [dx, dy, xq, xd, oq, od] {
                         be.cu.cuMemFree_v2(b);
                     }
+                }
+            }
+        }
+    }
+
+    /// Launches an `mvf4*` kernel of `k` (`which`: 0 `mvf4`, 1 `mvf4p`, 2 `mvf4t`, 3 `mvf4pt`) over
+    /// `t` rows of `df4_x` at (xq, xd) into y (rows `ys` floats apart): a grid row per token, or
+    /// sweeps of up to `MVQT` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn f4_launch(
+        be: &CudaBackend,
+        k: &GgKernels,
+        which: usize,
+        w: &Wg,
+        w2: &Wg,
+        xq: u64,
+        xd: u64,
+        y: u64,
+        n_in: u32,
+        n_out: u32,
+        ys: u32,
+        mode: u32,
+        t: u32,
+    ) {
+        let (pair, sweep) = (which % 2 == 1, which >= 2);
+        let step = if sweep { MVQT } else { t };
+        for j0 in (0..t).step_by(step as usize) {
+            let nt = if sweep { (t - j0).min(MVQT) } else { 1 };
+            let (xq, xd, y) = (
+                xq + 2 * (j0 * n_in) as u64,
+                xd + (j0 * (n_in / 32) * 8) as u64,
+                y + 4 * (j0 * ys) as u64,
+            );
+            let mut a = vec![w as *const _ as *mut c_void];
+            if pair {
+                a.push(w2 as *const _ as *mut c_void);
+            }
+            a.extend([
+                &xq as *const _ as *mut c_void,
+                &xd as *const _ as *mut c_void,
+                &y as *const _ as *mut c_void,
+                &n_in as *const _ as *mut c_void,
+                &n_out as *const _ as *mut c_void,
+                &ys as *const _ as *mut c_void,
+                &mode as *const _ as *mut c_void,
+                &nt as *const _ as *mut c_void,
+            ]);
+            let rows = k.mv_threads / 32
+                * if !sweep {
+                    1
+                } else if pair {
+                    f4t_rows().1
+                } else {
+                    f4t_rows().0
+                };
+            let grid = (n_out.div_ceil(rows), if sweep { 1 } else { t });
+            assert!(be.launch(k.mvf4[which], grid, k.mv_threads, &mut a));
+        }
+    }
+
+    /// The NVFP4 matvecs over an MLP's quantized inputs as exact integers (`df4_x`, `mvf4*_K`):
+    /// `df4_x`'s integers times their powers of two are the quantizer's values bit for bit; the
+    /// sweeps over several tokens give each token its grid row's bits (single matvecs storing
+    /// and adding, gate / up pairs, with and without a factor on the sums); and every result is
+    /// the f64 product of the weights and those values within one rounding a block.
+    #[test]
+    fn nvfp4_f4_rows_match_definition() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        // 100 rows: partial blocks of every rows a warp; 11 tokens: a sweep and a partial one.
+        let (n_out, n_in, t) = (100usize, 1024usize, 11usize);
+        let mut seed = 91;
+        let mut x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 3.0).collect();
+        // (A 16 of zeros, one of a single value, one of tiny values.)
+        x[32..48].fill(0.0);
+        x[64..80].fill(0.0);
+        x[70] = -1.25;
+        for v in &mut x[n_in..n_in + 16] {
+            *v *= 1e-30;
+        }
+        crate::glimmer::nvfp4_act(&mut x, n_in, 0.0015);
+        let y0: Vec<f32> = (0..t * n_out).map(|_| rnd(&mut seed)).collect();
+        let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+        let (mut dy, mut xq, mut xd) = (0u64, 0u64, 0u64);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, t * n_out * 4) }, 0);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq, 2 * t * n_in) }, 0);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd, t * n_in / 32 * 8) }, 0);
+        let kind = GgmlType::NVFP4;
+        let mats: Vec<(GgufMatrix, Vec<f32>)> = (0..2)
+            .map(|i| {
+                let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+                let mut m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+                if i == 1 {
+                    m.set_factor(1.9).unwrap();
+                }
+                let mut dense = vec![0f32; n_out * n_in];
+                m.dequantize_rows(0, n_out, &mut dense);
+                (m, dense)
+            })
+            .collect();
+        let cws: Vec<CudaWeight> = mats.iter().map(|(m, _)| be.upload_weight(&WeightRef::Gguf(m)).unwrap()).collect();
+        let (k, w) = Wg::of(&cws[0]).unwrap();
+        let w2 = Wg::of(&cws[1]).unwrap().1;
+        assert!(!k.df4_x.is_null() && k.mvf4.iter().all(|f| !f.is_null()), "no F4 kernels");
+        let (ni, no, ysu) = (n_in as u32, n_out as u32, n_out as u32);
+        let mut a = [
+            &dx as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+            &xq as *const _ as *mut c_void,
+            &xd as *const _ as *mut c_void,
+        ];
+        assert!(be.launch(k.df4_x, ((ni / 32).div_ceil(8), t as u32), 256, &mut a));
+        let mut gq = vec![0i16; t * n_in];
+        let mut gd = vec![0f32; t * n_in / 16];
+        assert_eq!(
+            unsafe { be.cu.cuMemcpyDtoH_v2(gq.as_mut_ptr() as *mut c_void, xq, 2 * gq.len()) },
+            0
+        );
+        assert!(be.dtoh(&mut gd, xd));
+        for i in 0..t * n_in {
+            let v = gq[i] as f32 * gd[i / 16];
+            assert!(
+                v.to_bits() == x[i].to_bits() || (v == 0.0 && x[i] == 0.0),
+                "value {i}: {} for {}",
+                v,
+                x[i]
+            );
+            assert!(gq[i].unsigned_abs() < 4096, "value {i}: integer {}", gq[i]);
+        }
+        let dot = |d: &[f32], j: usize, o: usize| -> (f64, f64) {
+            let (r, xr) = (&d[o * n_in..(o + 1) * n_in], &x[j * n_in..(j + 1) * n_in]);
+            (
+                r.iter().zip(xr).map(|(&a, &b)| a as f64 * b as f64).sum(),
+                r.iter().zip(xr).map(|(&a, &b)| (a as f64 * b as f64).abs()).sum(),
+            )
+        };
+        let run = |which: usize, mode: u32, wa: &Wg| -> Vec<f32> {
+            assert!(be.htod(dy, &y0));
+            f4_launch(&be, &k, which, wa, &w2, xq, xd, dy, ni, no, ysu, mode, t as u32);
+            let mut y = vec![0f32; t * n_out];
+            assert!(be.dtoh(&mut y, dy));
+            y
+        };
+        let w1 = Wg::of(&cws[1]).unwrap().1;
+        for (wa, dense, what) in [(&w, &mats[0].1, ""), (&w1, &mats[1].1, ", factor")] {
+            for mode in 0u32..2 {
+                let (g, s) = (run(0, mode, wa), run(2, mode, wa));
+                let n = g.iter().zip(&s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(n, 0, "mvf4{what} mode {mode}: {n} values of the sweep differ from the grid rows'");
+                let worst = (0..t * n_out)
+                    .map(|i| {
+                        let (r, m) = dot(dense, i / n_out, i % n_out);
+                        let r = r + if mode == 1 { y0[i] as f64 } else { 0.0 };
+                        (g[i] as f64 - r).abs() / (m + 1e-3)
+                    })
+                    .fold(0f64, f64::max);
+                assert!(worst < 5e-7, "mvf4{what} mode {mode}: {worst:.2e} of the summed magnitudes");
+            }
+        }
+        for gelu in 0u32..2 {
+            let (g, s) = (run(1, gelu, &w), run(3, gelu, &w));
+            let n = g.iter().zip(&s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(n, 0, "mvf4p gelu {gelu}: {n} values of the sweep differ from the grid rows'");
+            for i in 0..t * n_out {
+                let (gt, ut) = (
+                    dot(&mats[0].1, i / n_out, i % n_out).0 as f32,
+                    dot(&mats[1].1, i / n_out, i % n_out).0 as f32,
+                );
+                let act = if gelu == 1 {
+                    let c = 0.797_884_6 * (gt + 0.044715 * gt * gt * gt);
+                    gt / (1.0 + (-2.0 * c).exp())
+                } else {
+                    gt / (1.0 + (-gt).exp())
+                };
+                let r = act * ut;
+                assert!(
+                    (g[i] - r).abs() <= 1e-4 * (1.0 + r.abs()),
+                    "mvf4p gelu {gelu} value {i}: {} for {r}",
+                    g[i]
+                );
+            }
+        }
+        for c in &cws {
+            be.free_weight(c);
+        }
+        unsafe {
+            for b in [dx, dy, xq, xd] {
+                be.cu.cuMemFree_v2(b);
+            }
+        }
+    }
+
+    /// The NVFP4 matvecs of Muse Glimmer's MLPs (the 19968 x 6656 gate / up pair, the 6656 x
+    /// 19968 down projection) over 1 to 8 tokens of quantized inputs: in three int8 planes
+    /// (`dq8_p`, `mvqps_K` / `mvqs_K` a grid row per token, `mvqpst_K` / `mvqst_K` sweeps) and as
+    /// exact integers (`df4_x`, `mvf4*_K`), us a launch over copies of the matrices that the L2
+    /// cache cannot hold (the rounding's launch included).
+    /// `cargo test --profile ci --lib nvfp4_f4_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn nvfp4_f4_bench() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        let kind = GgmlType::NVFP4;
+        let sync = || assert_eq!(unsafe { be.cu.cuCtxSynchronize() }, 0);
+        let mut seed = 5;
+        let ts: Vec<u32> = std::env::var("BENCH_T")
+            .map(|v| v.split(',').map(|k| k.parse().unwrap()).collect())
+            .unwrap_or_else(|_| vec![1, 2, 4, 8]);
+        for (n_out, n_in, pair) in [(19968usize, 6656usize, true), (6656, 19968, false)] {
+            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+            let per = bytes.len() * if pair { 2 } else { 1 };
+            let copies = 400_000_000usize.div_ceil(per).clamp(1, 32) * if pair { 2 } else { 1 };
+            let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+            let cws: Vec<_> = (0..copies).map(|_| be.upload_weight(&WeightRef::Gguf(&m)).unwrap()).collect();
+            let (k, _) = Wg::of(&cws[0]).unwrap();
+            let ws: Vec<Wg> = cws.iter().map(|c| Wg::of(c).unwrap().1).collect();
+            let tmax = 8usize;
+            let mut x: Vec<f32> = (0..tmax * n_in).map(|_| rnd(&mut seed) * 3.0).collect();
+            crate::glimmer::nvfp4_act(&mut x, n_in, 0.0015);
+            let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+            let (mut dy, mut xq, mut xd) = (0u64, 0u64, 0u64);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, tmax * n_out * 4) }, 0);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq, 3 * tmax * n_in) }, 0);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd, 3 * tmax * n_in / 32 * 8) }, 0);
+            let (ni, no) = (n_in as u32, n_out as u32);
+            let timed = |f: &dyn Fn(usize)| {
+                let n = 30usize.max(copies);
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    sync();
+                    let t0 = Instant::now();
+                    for i in 0..n {
+                        f(i);
+                    }
+                    sync();
+                    best = best.min(t0.elapsed().as_secs_f64() / n as f64);
+                }
+                best * 1e6
+            };
+            let wsel = |i: usize| {
+                if pair {
+                    (&ws[2 * (i % (copies / 2))], &ws[2 * (i % (copies / 2)) + 1])
+                } else {
+                    (&ws[i % copies], &ws[i % copies])
+                }
+            };
+            let mut line = format!("NVFP4 {n_out} x {n_in}{}:", if pair { " pair" } else { "" });
+            for &t in &ts {
+                let (np, qs, ds, zero, no_flag) = (3u32, (n_in * t as usize) as u64, (n_in / 32 * t as usize) as u64, 0u32, 0u64);
+                let planes = |i: usize| {
+                    let (w, w2) = wsel(i);
+                    let mut a = [
+                        &dx as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                        &no_flag as *const _ as *mut c_void,
+                        &np as *const _ as *mut c_void,
+                        &qs as *const _ as *mut c_void,
+                        &ds as *const _ as *mut c_void,
+                    ];
+                    assert!(be.launch(k.dq8_p, ((ni / 32).div_ceil(8), t), 256, &mut a));
+                    let sweep = t > 1;
+                    let nt = if sweep { t } else { 1 };
+                    let mut a = vec![w as *const _ as *mut c_void];
+                    if pair {
+                        a.push(w2 as *const _ as *mut c_void);
+                    }
+                    a.extend([
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                        &dy as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &zero as *const _ as *mut c_void,
+                        &np as *const _ as *mut c_void,
+                        &qs as *const _ as *mut c_void,
+                        &ds as *const _ as *mut c_void,
+                        &nt as *const _ as *mut c_void,
+                    ]);
+                    let f = match (pair, sweep) {
+                        (true, true) => k.mvqpst,
+                        (true, false) => k.mvqps,
+                        (false, true) => k.mvqst,
+                        (false, false) => k.mvqs,
+                    };
+                    let rows = k.mv_threads / 32 * if sweep { k.mvqt_rows } else { 1 };
+                    assert!(be.launch(f, (no.div_ceil(rows), if sweep { 1 } else { t }), k.mv_threads, &mut a));
+                };
+                let f4 = |i: usize| {
+                    let (w, w2) = wsel(i);
+                    let mut a = [
+                        &dx as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                    ];
+                    assert!(be.launch(k.df4_x, ((ni / 32).div_ceil(8), t), 256, &mut a));
+                    let which = pair as usize + if t > 1 { 2 } else { 0 };
+                    f4_launch(&be, &k, which, w, w2, xq, xd, dy, ni, no, no, 0, t);
+                };
+                let (a, b) = (timed(&planes), timed(&f4));
+                line += &format!(" t {t}: planes {a:.0} us, f4 {b:.0} us ({:.0} GB/s);", per as f64 / b * 1e-3);
+            }
+            eprintln!("{line}");
+            for c in &cws {
+                be.free_weight(c);
+            }
+            unsafe {
+                for b in [dx, dy, xq, xd] {
+                    be.cu.cuMemFree_v2(b);
                 }
             }
         }

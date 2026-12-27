@@ -4340,6 +4340,176 @@ KERNELS(39)
 #endif
 #ifdef HAS_40
 KERNELS(40)
+// ---- NVFP4 matvecs over an NVFP4 MLP's quantized input as exact integers (`F4`).
+//
+// What `Ew::Nvfp4Act` writes is, in each 16 values, bf16 numbers q B for E2M1 codes q of 0.5
+// to 6 (each rounded to bf16): at most 4 binary orders apart, 8 significant bits each. So with
+// e the largest exponent of the 16 and u = 2^(e - 11), every value is n u for an integer
+// |n| < 4096, exactly (`df4_x`: a row's n as int16, its u per 16). A 16's product with a row of
+// NVFP4 weights, w = c d (c twice an E2M1 code, an int8; d half the 16's E4M3 scale, 4
+// significant bits), is then sum(c n) d u: the integer sum below 2^20, times d within 24 bits,
+// times a power of two, so exact; a block's two 16s are added (one rounding) and the blocks
+// summed as `mvq_K` sums its blocks. The three int8 planes per 32 these rows took before
+// (`dq8_p`) read 120 bytes a block of a token's row and do 24 dp4a; these 72 and 16 dp2a.
+
+// x's rows (`xs` floats apart, n a multiple of 32) as int16 integers (n per row) and the two
+// powers of two of each block of 32 (n / 32 pairs per row); grid ((n / 32) / 8, rows), 256
+// threads. Values of other rows are rounded to the nearest n u (and to 0 below 2^-115).
+extern "C" __global__ void __launch_bounds__(256) df4_x(const float* x, u32 n, u32 xs, short* xq, float2* xd) {
+    const float* r = x + (u64)blockIdx.y * xs;
+    u32 lane = threadIdx.x & 31, nb = n / 32;
+    u32 b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= nb) return;
+    float v = r[32 * b + lane];
+    u32 e = (__float_as_uint(v) >> 23) & 255u;
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) e = max(e, __shfl_xor_sync(0xffffffffu, e, o));
+    // (u = 2^(e - 127 - 11) and 1 / u as floats' bits: 0 for a 16 below 2^-115.)
+    bool ok = e >= 12u && e < 255u;
+    float u = ok ? __uint_as_float((e - 11u) << 23) : 0.f;
+    float inv = ok ? __uint_as_float((265u - e) << 23) : 0.f;
+    float q = rintf(__fmul_rn(v, inv));
+    q = fminf(fmaxf(q, -32767.f), 32767.f);
+    xq[(u64)blockIdx.y * n + 32 * b + lane] = (short)(int)q;
+    float u1 = __shfl_sync(0xffffffffu, u, 16);
+    if (lane == 0) xd[(u64)blockIdx.y * nb + b] = make_float2(u, u1);
+}
+// Block b of an NVFP4 row (`MQ`) against a token's 32 integers (xv: 16 words of two int16 each)
+// and their two powers of two.
+__device__ __forceinline__ float f4_dot(const MQ<K_NVFP4>& q, const int* xv, float2 u) {
+    int a0 = 0, a1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        a0 = __dp2a_lo(xv[2 * j], q.w[j], a0);
+        a0 = __dp2a_hi(xv[2 * j + 1], q.w[j], a0);
+        a1 = __dp2a_lo(xv[2 * j + 8], q.w[j + 4], a1);
+        a1 = __dp2a_hi(xv[2 * j + 9], q.w[j + 4], a1);
+    }
+    return __fadd_rn(__fmul_rn((float)a0, __fmul_rn(q.d, u.x)), __fmul_rn((float)a1, __fmul_rn(q.m, u.y)));
+}
+// Rows a warp of the sweeps over several tokens (`mvf4t`; `mvf4pt` F4PT_ROWS: `f4t_rows` in
+// `cuda.rs`).
+#ifndef F4T_ROWS
+#define F4T_ROWS 3
+#endif
+#ifndef F4PT_ROWS
+#define F4PT_ROWS 2
+#endif
+// `mvqt_body` over `df4_x`'s rows (2 n_in bytes and n_in / 32 pairs of scales a token): NT 1 a
+// grid row per token (`mvf4`, `mvf4p`), else up to NT tokens in one sweep of the weights (`mvf4t`,
+// `mvf4pt`), RW rows a warp; each row's sums the same operations in the same order in all of
+// them, so the same bits. Mode: for a pair 1 GELU, else 1 adds to y.
+template <bool PAIR, int NT, int RW>
+__device__ __forceinline__ void mvf4_body(const W& w, const W& w2, const short* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
+                                          u32 mode, u32 nt) {
+    if constexpr (NT == 1) {
+        xq += (u64)blockIdx.y * n_in;
+        xd += (u64)blockIdx.y * (n_in / 32);
+        y += (u64)blockIdx.y * ys;
+    }
+    const u64 tq = n_in, td = n_in / 32;
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * RW;
+    bool live = r0 < n_out;
+    if (NT == 1 && !live) return;
+    u32 nb = n_in / 32;
+    float a[2][RW][NT];
+#pragma unroll
+    for (int i = 0; i < RW; i++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) a[0][i][t] = a[1][i][t] = 0.f;
+    // The sweeps: the tokens' rows of x come through shared memory 32 blocks at a time, read
+    // once for the block's warps (each lane then reads its block's int4 words j at [t][j][lane]).
+    __shared__ int4 sx[NT == 1 ? 1 : NT][4][32];
+    __shared__ float2 su[NT == 1 ? 1 : NT][32];
+    for (u32 c = 0; c < nb; c += 32) {
+        u32 b = c + lane;
+        if constexpr (NT > 1) {
+            for (u32 i = threadIdx.x; i < NT * 128; i += blockDim.x) {
+                u32 t = i >> 7, lb = (i >> 2) & 31, j = i & 3;
+                if (t < nt && c + lb < nb) sx[t][j][lb] = ((const int4*)(xq + (u64)t * tq + 32 * (c + lb)))[j];
+            }
+            for (u32 i = threadIdx.x; i < NT * 32; i += blockDim.x) {
+                u32 t = i >> 5, lb = i & 31;
+                if (t < nt && c + lb < nb) su[t][lb] = xd[(u64)t * td + c + lb];
+            }
+            __syncthreads();
+        }
+        if (live && b < nb) {
+        MQ<K_NVFP4> q[2][RW];
+#pragma unroll
+        for (int i = 0; i < RW; i++) {
+            u32 row = min(r0 + i, n_out - 1);
+            q[0][i].load(w.q + (u64)row * w.rb, b);
+            if constexpr (PAIR) q[1][i].load(w2.q + (u64)row * w2.rb, b);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            if ((u32)t < nt) {
+                int4 x0, x1, x2, x3;
+                float2 u;
+                if constexpr (NT == 1) {
+                    const int4* xr = (const int4*)(xq + (u64)t * tq + 32 * b);
+                    x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
+                    u = xd[(u64)t * td + b];
+                } else {
+                    x0 = sx[t][0][lane], x1 = sx[t][1][lane], x2 = sx[t][2][lane], x3 = sx[t][3][lane];
+                    u = su[t][lane];
+                }
+                const int xv[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w, x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+#pragma unroll
+                for (int i = 0; i < RW; i++) {
+                    a[0][i][t] = __fadd_rn(a[0][i][t], f4_dot(q[0][i], xv, u));
+                    if constexpr (PAIR) a[1][i][t] = __fadd_rn(a[1][i][t], f4_dot(q[1][i], xv, u));
+                }
+            }
+        }
+        }
+        if constexpr (NT > 1) __syncthreads();
+    }
+    if (!live) return;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        if ((u32)t >= nt) break;
+#pragma unroll
+        for (int i = 0; i < RW; i++) {
+            float gs = warp_sum(a[0][i][t]);
+            float g = __fmul_rn(gs, w.f);
+            float u = PAIR ? __fmul_rn(warp_sum(a[1][i][t]), w2.f) : 0.f;
+            if (lane == 0 && r0 + i < n_out) {
+                float* o = y + (u64)t * ys + r0 + i;
+                if constexpr (PAIR) {
+                    float act;
+                    if (mode) {
+                        float tt = 0.7978845608f * (g + 0.044715f * g * g * g);
+                        act = g / (1.0f + expf(-2.0f * tt));
+                    } else {
+                        act = g / (1.0f + expf(-g));
+                    }
+                    *o = act * u;
+                } else {
+                    *o = mode ? __fadd_rn(*o, g) : g;
+                }
+            }
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvf4_40(W w, const short* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) {
+    mvf4_body<false, 1, 1>(w, w, xq, xd, y, n_in, n_out, ys, mode, nt);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvf4p_40(W w, W w2, const short* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 gelu, u32 nt) {
+    mvf4_body<true, 1, 1>(w, w2, xq, xd, y, n_in, n_out, ys, gelu, nt);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvf4t_40(W w, const short* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) {
+    mvf4_body<false, MVQT, F4T_ROWS>(w, w, xq, xd, y, n_in, n_out, ys, mode, nt);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvf4pt_40(W w, W w2, const short* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 gelu, u32 nt) {
+    mvf4_body<true, MVQT, F4PT_ROWS>(w, w2, xq, xd, y, n_in, n_out, ys, gelu, nt);
+}
 #endif
 #ifdef HAS_42
 KERNELS(42)

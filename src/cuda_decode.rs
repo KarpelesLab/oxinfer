@@ -300,6 +300,10 @@ struct QselP {
 
 type F = *mut c_void;
 
+/// A bit of [`COp::Gmv`]'s mode: an NVFP4 matvec over the output of an NVFP4 MLP's quantizer
+/// (`Ew::Nvfp4Act`), whose values it reads as exact integers ([`CudaPlan::launch_mvf4`]).
+const MODE_F4: u32 = 4;
+
 impl COp {
     /// The op's kind, for the traces.
     fn kind(&self) -> &'static str {
@@ -3688,6 +3692,10 @@ impl CudaBackend {
             }
         };
         let mut ops: Vec<COp> = Vec::new();
+        // The outputs of the NVFP4 MLPs' quantizers (`Ew::Nvfp4Act`), whose NVFP4 matvecs read
+        // them as exact integers ([`MODE_F4`]), and whether any does.
+        let mut f4_src: Vec<u64> = Vec::new();
+        let mut f4_any = false;
         // The graph op of the last norm pushed (one-token plans join the next one's row to it).
         let mut last_norm: Option<usize> = None;
         let mut head_from = usize::MAX;
@@ -3930,6 +3938,15 @@ impl CudaBackend {
                             }
                             let aw = affine(w, cw);
                             let (qa_sum, qa_fix) = (self.func("dq4a_sums")?, self.func("dq4a_fix")?);
+                            // (An NVFP4 MLP's quantized input on the matvecs: as exact integers.)
+                            let f4 = |k: &super::GgKernels| {
+                                !gemm_k(k)
+                                    && q8
+                                    && super::f4_on()
+                                    && !k.df4_x.is_null()
+                                    && k.mvf4.iter().all(|f| !f.is_null())
+                                    && f4_src.contains(&byte(x).a)
+                            };
                             let mut mv = |k: super::GgKernels, w: Wg, y: P, mode: u32, aff: Option<(u64, u32, u32)>| {
                                 // A store after one of the same format over the same x (q / k
                                 // / v): one launch for up to three (`Gmv3`), not across the head.
@@ -3955,6 +3972,20 @@ impl CudaBackend {
                                         n_out,
                                         gpr,
                                         group,
+                                    });
+                                    return;
+                                }
+                                if aff.is_none() && f4(&k) {
+                                    f4_any = true;
+                                    ops.push(COp::Gmv {
+                                        k,
+                                        w,
+                                        w2: None,
+                                        x: xp,
+                                        y,
+                                        n_out,
+                                        n_in,
+                                        mode: mode | MODE_F4,
                                     });
                                     return;
                                 }
@@ -4041,6 +4072,8 @@ impl CudaBackend {
                                         if gemm {
                                             gemm_in_max = gemm_in_max.max(n_in);
                                         }
+                                        let f4 = f4(&k);
+                                        f4_any |= f4;
                                         ops.push(COp::Gmv {
                                             k,
                                             w: wg,
@@ -4049,7 +4082,7 @@ impl CudaBackend {
                                             y: byte(y),
                                             n_out: n_out as u32,
                                             n_in: n_in as u32,
-                                            mode: (mode == LinMode::GeluPair) as u32,
+                                            mode: (mode == LinMode::GeluPair) as u32 | if f4 { MODE_F4 } else { 0 },
                                         });
                                         continue;
                                     }
@@ -4250,6 +4283,9 @@ impl CudaBackend {
                             kind: k,
                             p,
                         });
+                        if k == 8 {
+                            f4_src.push(byte(out).a);
+                        }
                     }
                     Op::LoraDown { ref a, x, u, r, n_in } => ops.push(COp::LoraDown {
                         f: self.func("dlora_down")?,
@@ -5446,7 +5482,12 @@ impl CudaBackend {
             4
         });
         let qa_off = region((qa_gpr * tokens).max(1) * 4);
-        let q8x_off = region(if q8 { gemm_in_max * tokens * planes } else { 4 });
+        // (`df4_x`'s rows: two bytes a value.)
+        let q8x_off = region(if q8 {
+            gemm_in_max * tokens * planes.max(if f4_any { 2 } else { 1 })
+        } else {
+            4
+        });
         let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens * planes } else { 4 });
         let q8a_off = region((q8a_need * tokens * planes).max(4));
         // (Prefill plans: the int8 pairs' outputs rounded for the GEMM after them.)
@@ -6421,6 +6462,9 @@ impl CudaPlan<'_> {
                 w2,
             } => {
                 let (x, y, one) = (x.at(j), y.at(j), 0u32);
+                if mode & MODE_F4 != 0 {
+                    return self.launch_mvf4(&k, w, w2, x, 1, y, 0, n_in, n_out, mode, 1);
+                }
                 if self.mvq_on(&k) {
                     if let Some(w2) = w2
                         && let Some(ok) = self.launch_pair_q8(&k, w, w2, x, y, n_in, n_out, mode, j)
@@ -8170,6 +8214,57 @@ impl CudaPlan<'_> {
         self.q8m && !k.mvq.is_null() && (self.planes == 1 || !(k.mvqs.is_null() || k.mvqps.is_null() || k.dq8_p.is_null()))
     }
 
+    /// An NVFP4 matvec (or gate / up pair) over `t` rows of an NVFP4 MLP's quantized input (`xs`
+    /// floats apart; [`MODE_F4`] in `mode`): the rows as exact integers in the plan's int8 rows
+    /// (`df4_x`, two bytes a value), then `mvf4_K` / `mvf4p_K` with a grid row per token for one
+    /// token, sweeps of up to `MVQT` tokens (`mvf4t_K` / `mvf4pt_K`) for more, the same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mvf4(
+        &self,
+        k: &super::GgKernels,
+        w: Wg,
+        w2: Option<Wg>,
+        x: u64,
+        xs: u32,
+        y: u64,
+        ys: u32,
+        n_in: u32,
+        n_out: u32,
+        mode: u32,
+        t: u32,
+    ) -> bool {
+        let be = self.be;
+        let (xq, xd) = self.q8x;
+        // (The int8 rows hold no matvec's x after this.)
+        self.q8_last.set(Default::default());
+        self.q8_y.set(false);
+        let mode = mode & !MODE_F4;
+        let rows = k.mv_threads / 32;
+        let sweep = t > 1 && mvqt_on();
+        let (rs, rp) = super::f4t_rows();
+        let step = if sweep { super::MVQT } else { t };
+        be.launch(k.df4_x, ((n_in / 32).div_ceil(8), t), 256, &mut args![x, n_in, xs, xq, xd])
+            && (0..t).step_by(step as usize).all(|j0| {
+                let nt = if sweep { (t - j0).min(step) } else { 1u32 };
+                let (xq, xd, y) = (
+                    xq + 2 * (j0 * n_in) as u64,
+                    xd + (j0 * (n_in / 32) * 8) as u64,
+                    y + 4 * (j0 * ys) as u64,
+                );
+                let (f, r) = match (w2.is_some(), sweep) {
+                    (false, false) => (k.mvf4[0], 1),
+                    (true, false) => (k.mvf4[1], 1),
+                    (false, true) => (k.mvf4[2], rs),
+                    (true, true) => (k.mvf4[3], rp),
+                };
+                let grid = (n_out.div_ceil(rows * r), if sweep { 1 } else { t });
+                match w2 {
+                    Some(w2) => be.launch(f, grid, k.mv_threads, &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, nt]),
+                    None => be.launch(f, grid, k.mv_threads, &mut args![w, xq, xd, y, n_in, n_out, ys, mode, nt]),
+                }
+            })
+    }
+
     /// The int8 matvec (or gate / up pair) over `t` rows of x (`xs` floats apart): x rounded to
     /// int8 into the plan's rows (`dq8_x`), then `mvq_K` / `mvqp_K` with a grid row per token.
     #[allow(clippy::too_many_arguments)]
@@ -8396,6 +8491,9 @@ impl CudaPlan<'_> {
             } if t > 1 => {
                 // A grid row per token: each token's sums are the single-token launch's.
                 let (xa, ya, xs, ys) = (x.a, y.a, (x.ts / 4) as u32, (y.ts / 4) as u32);
+                if mode & MODE_F4 != 0 {
+                    return self.launch_mvf4(&k, w, w2, xa, xs, ya, ys, n_in, n_out, mode, t as u32);
+                }
                 if self.mvq_on(&k) {
                     return self.launch_mvq(&k, w, w2, xa, xs, ya, ys, n_in, n_out, mode, t as u32);
                 }
