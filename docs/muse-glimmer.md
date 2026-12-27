@@ -279,6 +279,9 @@ terminal codes left out); the GGUF and INT4 forms give the same reply on CUDA an
 | M3 Ultra, Metal | NVFP4 | 37.3 | 34.8 | 35.4 | 1.12 | 52% |
 
 The Spark's "now" is `85324513` (the policy change after it touches only rounds that lose).
+On the M3 Ultra since ([NVFP4 rows on SIMD-group matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening),
+`e66b7112`): NVFP4 39.1 tok/s plainly and 80.4 with its drafter (5.82 tokens a pass, 59%
+accepted), GGUF 74.6, INT4 76.1.
 On shiro the drafter is now 2.3 times plain decoding with Meta's pair and 2.8 times with
 AtomicChat's file and its `Q8_0` drafter, which had lost 5% to it; on the Spark 2.7 times
 (GGUF) and 2.1 times (NVFP4); on the Mac 1.9 times for GGUF and INT4. An earlier run on the
@@ -309,13 +312,14 @@ projections, 0.75 / 0.84 / 0.96 / 1.39 / 1.72 / 2.46 in q / k / v and 0.47 / 0.4
 0.66 / 1.12 / 1.28 in the head; the rest (attention 0.5 to 1.4, norms, the logits' copy) is
 nearly flat. The policy verifies 6 drafts in most rounds there.
 
-NVFP4 is another matter on both devices: its matvecs over several rows cost nearly a row
-each, on CUDA 4.5 ms a row for 12.9 a step (the matvecs over its quantized MLP inputs, in
-three int8 planes: the down projection at 4 rows 8.4 to 8.7 ms for 2.8 at one), on Metal 15
-to 18 ms a row for 26.6. On shiro the drafter still gains 17%, at
-1.9 to 2.3 tokens a pass; on the M3 Ultra no round can win, and the policy declines to draft
-after its first probes ([the policy](#the-policy)); the 5% it loses there is, as far as was
-seen, those probes and its plain rounds' cost against plain decoding's chained steps. The Metal GGUF and INT4 forms verify
+NVFP4 is another matter on CUDA: its matvecs over several rows cost nearly a row each, 4.5 ms
+a row for 12.9 a step (the matvecs over its quantized MLP inputs, in three int8 planes: the
+down projection at 4 rows 8.4 to 8.7 ms for 2.8 at one). On shiro the drafter still gains 17%,
+at 1.9 to 2.3 tokens a pass. On Metal they cost 15 to 18 ms a row for a step's 26.6 (the table's
+row) until NVFP4's rows went to the SIMD-group matrices, exactly: 8 rows now 52 ms, 15 rows 79,
+the draft pass 13.6, and the drafter 2.06 times plain decoding there ([On a
+Mac](#nvfp4-rows-on-simd-group-matrices-december-27-evening)); before, no round could win, the
+policy declined to draft after its first probes and the reply lost 5 to 7% to plain decoding. The Metal GGUF and INT4 forms verify
 3 to 8 rows in about 2.1 steps on the fast kernels, which the drafter's blocks pay for.
 
 ### The policy
@@ -339,11 +343,11 @@ draft's chance from its probability under the drafter, calibrated online). Two c
 `-assistant` folder, or a `dflash-*.gguf` the GGUF's repository holds), which is the user's
 choice to make. What the measurements say about making it the default:
 
-**One request at a time**, the drafter wins on every run [above](#measured) but one, NVFP4 on
-Metal (5% under plain decoding, where no round can win and the policy declines to draft): 2.3 to
-2.8 times plain decoding for the GGUF forms on an RTX PRO 6000, 1.17 times for NVFP4 there, 2.7
-(GGUF) and 2.1 (NVFP4) times on a DGX Spark, 1.9 times for the GGUF and INT4 forms on an M3
-Ultra.
+**One request at a time**, the drafter wins on every run [above](#measured): 2.3 to 2.8 times
+plain decoding for the GGUF forms on an RTX PRO 6000, 1.17 times for NVFP4 there, 2.7 (GGUF) and
+2.1 (NVFP4) times on a DGX Spark, 1.8 to 1.9 times for the GGUF and INT4 forms on an M3 Ultra,
+and 2.06 times for NVFP4 there since its rows run on the SIMD-group matrices (December 27's
+evening; 5% under plain decoding before).
 
 **Several requests at once.** Replies of requests that decode together are batched plain steps
 (a reply hands over to them once another request is in the model's group), so the drafter cannot
@@ -384,8 +388,8 @@ weights were gone and the line there is slow (the 2 to 7% above is before this c
 prompts' passes cost more of a step there, so the gain should be larger).
 
 **Where it could be the default**, then: Muse Glimmer's GGUF, INT4 and bf16 forms on every
-device (CUDA cards, the Spark's GB10, Metal), and NVFP4 on CUDA (discrete and the GB10) but not
-on Metal, where its rounds lose. What it costs is the drafter's download and memory (1.5 to 3
+device (CUDA cards, the Spark's GB10, Metal), and NVFP4 on CUDA (discrete and the GB10) and on
+the M3 Ultra (the only Mac whose device check takes the new NVFP4 row kernels). What it costs is the drafter's download and memory (1.5 to 3
 GB) and, under load, about 1% of the throughput.
 
 **`Backend::prefers_plain_decode`**, which on a discrete CUDA card declines every speculative
@@ -683,8 +687,10 @@ Deviations on Metal, plainly:
   NVFP4 form 10%): its pass ran on the host (DFlash-2 had no plan), 33 to 57 ms against 26 for
   a step, and the policy's probes were 3 drafts, which Metal verifies in the time of 8. With
   the pass on the device's plans and probes of 7 drafts, GGUF and INT4 gain 1.9 times. NVFP4
-  still loses 5%: Metal's NVFP4 matvecs over several rows cost 15 to 18 ms a row (a step
-  26.6), so no round wins and the policy stops probing. bf16 gained 2.1 to 2.5 times already.
+  lost 5 to 7% until its rows went to the SIMD-group matrices (its matvecs over several rows
+  cost 15 to 18 ms a row, a step 26.6, so no round won and the policy stopped probing); it now
+  gains 2.06 times ([below](#nvfp4-rows-on-simd-group-matrices-december-27-evening)). bf16
+  gained 2.1 to 2.5 times already.
   Not on by default, as elsewhere.
 - **bf16 with its drafter on a 96 GB machine** is at the edge: 64.6 GB resident, and the
   prompt's first pass took 3.0, 13.8 and 16.4 s in three runs for 1.2 s without the drafter
@@ -893,6 +899,122 @@ the eight-row round took 195.76–195.79 ms including the filter, or 24.47 ms
 per emitted token. That saves about 8% over the 26.54–26.60 ms plain step,
 short of the policy's 12% time margin. At four rows, forced acceptance still
 took 133.55–133.83 ms against 106.17–106.42 ms for four plain steps.
+
+### NVFP4 rows on SIMD-group matrices, December 27 (evening)
+
+The same Mac Studio (M3 Ultra, 96 GB), its live server idle beside the runs, the `ci`
+profile. "Before" is `7531eee6`, "now" `e66b7112`; each pair ran interleaved, three times
+(the replies) or twice (the server), and the replies were the same text in every run of a
+form, with the drafter and without, before and now (the text's hash, its terminal codes left
+out).
+
+What changed:
+
+- **NVFP4's matvecs of several rows on the SIMD-group matrices, exactly** (`MvkKind::Mma`,
+  `mvk_nvmma` in `metal_decode.metal`). On the M3 Ultra an f32 8x8x8 SIMD-group
+  multiply-accumulate is a chain of fused multiply-adds in k order, bit for bit, and the
+  SIMD-group sum an xor butterfly (1, 2, 4, 8, 16); the device is checked before a plan takes
+  the kernels (`mma_chains`: 4096 random pairs of matrices of mixed magnitudes and signs, and
+  4096 sums, all equal). Each chunk's dot product of the one-token kernel is then four
+  multiply-accumulates over 8 rows by 8 tokens (one for each component of its float4 chain,
+  from -0, then its `hsum`), each lane of the one-token kernel's SIMD-groups summed in
+  registers in its order, then that butterfly and the SIMD-groups' sums in order: every row
+  gets the bits of its one-token step. Steps of 9 to 16 tokens take two tiles that share each
+  chunk's weights. M3-class GPUs only, matrices of 1024 rows or more, from 2 tokens (gate / up
+  pairs from 3); `OXINFER_MVK_MMA=0` keeps the previous kernels.
+- **A drafter's plain rounds chained** (`DecodePlan::greedy_capture`, Metal): a Gemma-family
+  target had no `Target::decode_greedy_feats`, so the rounds the policy does not draft ran one
+  one-token verification pass at a time, each waited for before the next was queued. They now
+  run as plain decoding's chain, on the plan of the drafter's one-token passes, each pass's
+  captured residuals copied at its end into one of two copies (the next pass may already run).
+- **Fast verification matmuls** of fewer than 16384 rows split each row over 8 SIMD-groups
+  (`fv_<fmt>_<tokens>_k8`, M3-class GPUs; the pairs and the head keep 4). The kernels of 16
+  tokens split a row as those of 8 do, so that a row's bits do not depend on its pass (4 at 16
+  tokens took 3 ms off the verification of 10 to 15 rows but broke that, and was reverted).
+- **The quantizer of an NVFP4 MLP's input in the AddNorm before it** was made (one dispatch
+  and one barrier fewer a layer, bit for bit the two ops), measured slower, and reverted: the
+  norm's single threadgroup then quantizes the layer's 6656 values on one core. GPU per
+  chained pass, 200 tokens, three interleaved runs: 25364-25404 us before, 25910-25953 fused
+  (each block's two quotients computed once and shared over its 16 lanes; 26042-26069
+  without), 25542-25561 with the separate op in the same build.
+
+`decode_mvk_bench` (generated weights of the decoder's shapes), us, the previous exact kernels
+/ the matrix ones:
+
+| NVFP4 matrix | 1 token | 2 tokens | 8 tokens | 16 tokens |
+|---|---|---|---|---|
+| 19968 x 6656 gate / up pair | 200.9 | 334.9 (kept) | 1093.5 / 402.4 | 2901.7 / 649.4 |
+| 6656 x 19968 down | 114.1 | 241.8 / 200.1 | 670.1 / 220.4 | 1295.0 / 353.4 |
+| 4096 x 6656 query, gate | 29.5 | 53.1 / 55.7 | 165.2 / 57.6 | 328.9 / 94.8 |
+| 6656 x 4096 output | 27.4 | 51.0 / 47.5 | 155.8 / 48.8 | 336.4 / 88.1 |
+| 202048 x 6656 head | 1058 | 2087 / 1718 | 6567 / 1791 | 13612 / 3237 |
+
+The 256-row keys and values keep the exact kernels (32 threadgroups of 8 rows: 52.6 us at 8
+tokens against 22.0). `decode_mvk_matches_single_token` passes with the new kernels (every
+mode, 1 to 16 tokens, 1, 2 and 4 SIMD-groups a row).
+
+The released NVFP4 weights, `glimmer_check --rows` (batched steps of `forward_batch`, the
+server's requests, of sessions of 137 tokens; the median of 16 steps; the first row its run
+alone bit for bit at every step in every run), ms a step:
+
+| rows | before | now | tok/s together, now |
+|---|---|---|---|
+| 1 | 25.68 | 25.85 | 38.7 |
+| 2 | 43.95 | 43.32 | 46.2 |
+| 4 | 80.78 | 49.23 | 81.3 |
+| 8 | 128.52 | 51.84 | 154.3 |
+
+A round's costs (`OXINFER_SPEC_SWEEP=1 OXINFER_DEBUG_DRAFT=1`, `--no-lookup`), ms, the
+policy's measured medians, before / now:
+
+| form | draft pass | a step | 2 rows | 3 rows | 4 rows | 8 rows | 9 rows | 15 rows |
+|---|---|---|---|---|---|---|---|---|
+| NVFP4 | 39.1 / 13.6 | 26 / 26 | 45 / 44 | 62 / 48 | 81 / 49 | 129 / 52 | 183 / 73 | 276 / 79 |
+| GGUF `Q4_K` | 14.6 / 14.8 | 24 / 24 | 37 / 37 | 53 / 50 | 53 / 51 | 55 / 52 | 76 / 76 | 80 / 83 |
+
+The draft pass is the drafter's 16 rows on its own NVFP4 plans. GGUF and INT4 verify on the
+fast verification matmuls, which are what a pass of 3 to 8 rows costs: 2.0 steps (it was 2.1;
+see What is not done).
+
+256 tokens of the prime-function prompt, greedy, prompt lookup on (the default),
+`--prompt-cache none`, tok/s (three runs each; tokens a pass and drafts accepted now):
+
+| form | plain, before / now | the drafter, before | the drafter, now | tokens a pass | accepted |
+|---|---|---|---|---|---|
+| NVFP4 | 39.0-39.1 / 39.0-39.1 | 36.4-36.5 | 80.4-80.5 | 5.82 | 59% |
+| GGUF `Q4_K` | 41.9-42.1 / 41.9-42.1 | 73.5-73.7 | 74.6 | 5.02 | 61% |
+| INT4 | 41.0-41.2 / 41.0-41.2 | 74.6-76.7 | 76.1-76.4 | 5.02 | 61% |
+| bf16 (two runs) | 14.6 / 14.6 | 53.6, 57.4 | 56.8, 57.6 | 6.74 | 49% |
+
+NVFP4 with its drafter is now 2.06 times plain decoding, where it lost 7%; bf16 with its
+drafter 3.9 times (60 GB of weights and the drafter's 5.5 on the 96 GB machine, its live server
+idle beside them). The chain alone,
+with the previous kernels (`OXINFER_MVK_MMA=0`, where the policy declines to draft): 37.6-37.7
+tok/s with the rounds chained, 36.8-36.9 with `OXINFER_DSPARK_CHAIN=0`, plain 39.1.
+
+The server (these runs and the bf16 ones above with `e66b7112`, whose 16-token fast kernels
+split rows over 4 SIMD-groups, reverted after), `parallel=8`, `--prompt-cache none`,
+`tools/bench/serve_conc.py --n 1,2,4,8
+--max-tokens 128 --reps 2` (8 different prompts of about 200 tokens, streamed, started
+together), tok/s over all the requests from their sending (the first prompts' time included),
+the two repetitions; every reply the same text in every configuration of a form:
+
+| form | 1 | 2 | 4 | 8 at once | a stream alone |
+|---|---|---|---|---|---|
+| NVFP4 plain, before | 32.0, 31.9 | 38.4, 38.4 | 43.1, 44.9 | 54.7, 54.7 | 39.8, 39.7 |
+| NVFP4 plain, now | 32.8, 32.3 | 38.7, 38.7 | 64.8, 68.9 | 114.5, 114.4 | 41.1, 40.3 |
+| NVFP4 drafter, before | 30.0, 29.8 | 37.4, 37.3 | 42.6, 44.6 | 54.3, 54.3 | 39.0, 39.1 |
+| NVFP4 drafter, now | 44.1, 44.2 | 38.1, 38.0 | 64.0, 68.5 | 112.0, 112.1 | 61.8, 62.2 |
+| GGUF `Q4_K` plain, now | 34.3, 34.2 | 44.8, 44.9 | 48.3, 50.5 | 57.3, 57.3 | 43.2, 43.2 |
+| GGUF drafter, before | 43.5, 46.2 | 44.1, 44.0 | 47.9, 50.3 | 56.9, 56.9 | 61.1, 67.0 |
+| GGUF drafter, now | 46.8, 46.4 | 44.2, 44.1 | 47.9, 50.3 | 56.9, 56.9 | 66.6, 66.2 |
+| INT4 plain, now | 33.2, 33.1 | 35.0, 35.0 | 35.2, 36.3 | 45.6, 45.6 | 41.4, 41.3 |
+| INT4 drafter, now | 47.7, 46.9 | 34.6, 34.4 | 34.8, 36.1 | 45.4, 45.3 | 68.3, 67.1 |
+
+Requests decoding together run as batched rows, plainly, with or without the drafter: NVFP4's
+are now twice as fast at 8 at once (the GGUF's and INT4's batched rows, on the exact
+multi-token kernels, unchanged: half NVFP4's rate now). One request alone streams 1.5 to 1.65
+times as fast with the drafter; with several at once it costs 0 to 2%.
 
 ## AtomicChat's Uncensored GGUFs
 
@@ -1125,6 +1247,13 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   NVFP4), the same reply as plain decoding in every run; `tests/gpu_glimmer_dflash2.rs` (the
   block plan against the host's drafts, CUDA and Metal) and the server's
   `glimmer_drafts_concurrent_chats_match_alone`; see [Speculative decoding](#speculative-decoding).
+  Again on the M3 Ultra that evening with NVFP4's rows on the SIMD-group matrices and the
+  drafter's plain rounds chained: the three 4-bit forms plainly and with their drafters, the
+  server at 1 to 8 requests with and without them, `glimmer_check --rows`, every reply the
+  same text in every configuration; `tests/metal_glimmer.rs`, the `glimmer` rows of
+  `tests/metal_families.rs`, `tests/gpu_glimmer_dflash2.rs` (also the chained rounds against
+  one-token passes) and `metal::decode::tests`; see [NVFP4 rows on SIMD-group
+  matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening).
 - **AtomicChat's Uncensored GGUFs** (shiro, an RTX PRO 6000 and its CPU): `:Q4_K_M` with
   both projectors and both drafters, `:AD-IQ2_V2`, `:GSQ-RCO-7950M-IQ2_XXS_S`, and the LoRA on
   AtomicChat's and Meta's unedited files, against llama.cpp where it applies; the other 17
@@ -1149,15 +1278,26 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   and 6656 x 4096 Q4_K matvecs at about 500 GB/s (208 chunks of a row on 128 lanes; another
   split of a row would change its sums, and the batched kernels must keep them), NVFP4's
   two activation quantizers a layer as dispatches of their own (0.7 ms in the op-by-op
-  profile; the first could go into the AddNorm before it), the IQ2 matvecs at 350-470 GB/s
-  (bound by their grid lookups), the batched rows' cost of about one single-token matvec per
-  additional token, and the long contexts' f32 caches (half caches need a prompt attention
-  over them without matrix units). bf16 was not run again (its download, 60 GB, was not made
-  for these runs).
-- **On Metal, the NVFP4 drafter** loses 5% to plain decoding (GGUF and INT4 gain 1.9 times):
-  Metal's NVFP4 matvecs over several rows cost 15 to 18 ms a row for a step's 26.6, and its
-  16-row draft pass 32 to 35 ms. The kernels are where it would be won. Only an M3 Ultra was
-  measured.
+  profile; the first in the AddNorm before it was slower: the norm's one threadgroup then
+  quantizes the row, see [NVFP4 rows on SIMD-group
+  matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening)), the IQ2 matvecs at
+  350-470 GB/s (bound by their grid lookups), the batched rows' cost of about one single-token
+  matvec per additional token for every format but NVFP4 (on M3-class GPUs), and the long
+  contexts' f32 caches (half caches need a prompt attention over them without matrix units).
+- **On Metal, the rows of the other formats on the SIMD-group matrices.** NVFP4's batched rows
+  and verification are exact on them now (8 rows 52 ms for 129, 8 requests at once 114 tok/s
+  on the server), but the GGUF's and INT4's batched rows still run on the exact multi-token
+  kernels (8 at once: 57 and 46 tok/s), and their verification on the fast matmuls costs 2.0
+  steps for 3 to 8 rows: the f32 SIMD-group matrices compute 8 tokens whatever the rows, 8
+  times a step's products, so that pass is bound by them (Q4_K at 8 tokens, the 19968 x 6656
+  pair 435 us for 196 at one token). An exact Q4_K kernel on the matrices (its chunk's two
+  nibble chains of 4, eight multiply-accumulates of a half-empty k, each chunk's sums of x per
+  token computed once) would keep every row's bits and could take the server's rows to
+  NVFP4's rate; not done. NVFP4's own: 2-row steps keep the exact kernels for the gate / up
+  pairs (43 ms, the matrices' 8 tokens cost more there), the 256-row keys and values too (too
+  few threadgroups of 8 rows), and the 6656-wide rows give the four SIMD-groups of a matrix 64,
+  64, 48 and 32 chunks. The matrix kernels run only where `mma_chains` finds the
+  multiply-accumulate a fused chain, on M3-class GPUs; only an M3 Ultra was run.
   The tiny-model tests are asked for with `OXINFER_METAL_GLIMMER_TEST=1` until another Mac
   has run them.
 - **Video.** The release's processor also takes video (frames in pairs through the same
@@ -1191,9 +1331,9 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   weigh most in the small builds (`:AD-IQ2_V2`: 0.74 of 7.4 ms).
 - **The CPU's NVFP4 prompt speed** (13 to 15 tok/s) and the NVFP4 tower's float products.
 - **The drafter is not on by default** though it doubles the GGUF and INT4 forms' speed on
-  every device measured (2.3 to 2.8 times on shiro's RTX PRO 6000, 2.7 on a DGX Spark, 1.9 on
-  an M3 Ultra): NVFP4 on Metal and a server's requests at once lose 2 to 7% with it
-  ([The default](#the-default)); `draft=auto` turns it on. A prompt that comes while other
+  every device measured (2.3 to 2.8 times on shiro's RTX PRO 6000, 2.7 on a DGX Spark, 1.8 to
+  1.9 on an M3 Ultra, where NVFP4's is now 2.06): a server's requests at once lose 0 to 7% with
+  it ([The default](#the-default)); `draft=auto` turns it on. A prompt that comes while other
   requests decode still reads the features for the drafter, which it cannot use then.
 - **The load line says `bf16`** for the NVFP4 and INT4 folders (the engine's word for
   "as stored").
