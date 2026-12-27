@@ -2026,6 +2026,23 @@ fn fv_ksg(n_out: usize, tt: usize) -> usize {
 /// See [`fv_ksg`].
 const FV_KSG_ROWS: usize = 16384;
 
+/// Whether a fast plan's matvec verifies up to 8 rows on the exact SIMD-group matrix kernels
+/// ([`MvkKind::Mma`]) rather than the fast matmul: Q4_K rows whose length is not a multiple of
+/// 4096 values, where those are faster (`OXINFER_FV_MMA=0`: never). Measured on an M3 Ultra,
+/// us at 8 tokens, the fast matmul / the exact kernels: Muse Glimmer's 19968 x 6656 pairs 441.1
+/// / 416.9, 6656 x 19968 252.0 / 224.0, 4096 x 6656 63.5 / 64.6, 6656 x 4096 51.6 / 52.0, and
+/// its GGUF with its drafter (256 tokens, three runs) 72.6-75.5 tok/s against 77.2-77.7 so (the
+/// same reply); Qwen3-8B's 4096 x 4096 37.4 / 40.2, 4096 x 12288 103.2 / 109.7, the 12288 x 4096
+/// pairs 149.0 / 154.2 keep the fast matmul, and so does oxinfer Q4 (the INT4 folder with its
+/// drafter 76.6-76.9 tok/s against 69.6-69.8).
+fn fv_mma(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bool) -> bool {
+    fmt == MvFmt::Gguf(GgmlType::Q4_K)
+        && !n_in.is_multiple_of(4096)
+        && mma_ok()
+        && mvk_variant(fmt, n_out, n_in, ks, 8, pair).1 == MvkKind::Mma
+        && std::env::var("OXINFER_FV_MMA").map_or(true, |v| v != "0")
+}
+
 /// Whether fast plans use the fast matmuls (`OXINFER_FAST_KERNELS=0` keeps the exact multi-token
 /// kernels in them, for measurements).
 fn fast_kernels() -> bool {
@@ -2463,8 +2480,8 @@ pub(crate) enum MvkPipe {
     Mixed([(Id, usize, usize); MVK_MIXED], (Id, usize, usize), usize),
 }
 
-/// Exact kernels an `MvkPipe::Mixed` holds (of 1 to 5 tokens: no larger than `Exact`).
-pub(crate) const MVK_MIXED: usize = 5;
+/// Exact kernels an `MvkPipe::Mixed` holds (of 1 to 8 tokens: no larger than `Exact`).
+pub(crate) const MVK_MIXED: usize = 8;
 
 impl MvkPipe {
     /// The pipeline, rows per threadgroup and threads per threadgroup for a step of `t` tokens.
@@ -5945,7 +5962,13 @@ impl MetalBackend {
                     };
                     // M3-class GPUs: the exact kernels where the fast one's 32-row threadgroups
                     // are too few to fill the GPU, or the step too short (see `fv_m3_from`).
-                    let fv = match (fv, fv_m3_from(n_out)) {
+                    // (Q4_K rows verified up to 8 at once on the exact matrix kernels where they
+                    // are faster: see `fv_mma`.)
+                    let from = match fv_m3_from(n_out) {
+                        Some(f) if fv_mma(mw.fmt, n_out, n_in, ks, mw2.is_some()) => Some(f.max(MVK_MIXED + 1)),
+                        f => f,
+                    };
+                    let fv = match (fv, from) {
                         (Some((p, rows, th)), Some(from)) if from > 1 => {
                             match self.mvk_pipes(mw.fmt, n_out, n_in, ks, tokens.min(tt), mw2.is_some()) {
                                 Some(MvkPipe::Exact(e)) if from > MVK_MIXED + 1 => Some(MvkPipe::Exact(e)),
