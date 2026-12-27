@@ -1884,13 +1884,11 @@ fn fv_ksg_fits(ksg: usize, tt: usize) -> bool {
 }
 
 /// The SIMD-groups splitting each row of a fast verification matmul of `n_out` rows for up to
-/// `tt` tokens: on M3-class GPUs 8 below [`FV_KSG_ROWS`] rows for up to 8 tokens, whose
-/// threadgroups of 32 rows are few for the GPU (`decode_mvk_bench`, M3 Ultra, Q4_K at 8 tokens, 4 / 8 SIMD-groups:
+/// `tt` tokens: on M3-class GPUs 8 below [`FV_KSG_ROWS`] rows, whose threadgroups of 32 rows
+/// are few for the GPU (`decode_mvk_bench`, M3 Ultra, Q4_K at 8 tokens, 4 / 8 SIMD-groups:
 /// Muse Glimmer's 6656 x 19968 down projections 294.6 / 252.8 us, 4096 x 6656 92.6 / 63.5,
-/// 6656 x 4096 57.6 / 51.7; its 19968 x 6656 pairs 444.1 / 434.7, so they keep 4; 16
-/// SIMD-groups were slower; Muse Glimmer's verification of 10 to 15 rows, on the 16-token
-/// kernels, took 80-83 ms with 8 against 77-80 with 4), else 4. `OXINFER_FV_KSG=n` sets it
-/// where it fits.
+/// 6656 x 4096 57.6 / 51.7; its 19968 x 6656 pairs 227.9 / 226.0, so they keep 4; 16
+/// SIMD-groups were slower), else 4. `OXINFER_FV_KSG=n` sets it where it fits.
 fn fv_ksg(n_out: usize, tt: usize) -> usize {
     static OVER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let over = *OVER.get_or_init(|| {
@@ -1900,7 +1898,7 @@ fn fv_ksg(n_out: usize, tt: usize) -> usize {
             .filter(|k| FV_KSG.contains(k))
     });
     let m3 = crate::metal::gpu_class() == crate::metal::GpuClass::M3;
-    let k = over.unwrap_or(if m3 && n_out < FV_KSG_ROWS && tt <= 8 { 8 } else { 4 });
+    let k = over.unwrap_or(if m3 && n_out < FV_KSG_ROWS { 8 } else { 4 });
     if fv_ksg_fits(k, tt) { k } else { 4 }
 }
 
