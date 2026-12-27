@@ -7912,6 +7912,8 @@ impl CudaPlan<'_> {
         self.q8_y.set(in_y);
         self.q8_np.set(self.planes);
         let blocks: u32 = n.iter().map(|&m| m.div_ceil(rows)).sum();
+        // (The sweeps' blocks: `mvqt_rows` rows a warp.)
+        let blocks_t: u32 = n.iter().map(|&m| m.div_ceil(rows * k.mvqt_rows)).sum();
         let ([w0, w1, w2], [y0, y1, y2], [n0, n1, n2], [s0, s1, s2]) = (w, y, n, ys);
         if self.planes > 1 {
             let (np, (qs, ds), no_flag) = (self.planes, self.q8p, 0u64);
@@ -7931,7 +7933,7 @@ impl CudaPlan<'_> {
                         let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
                         be.launch(
                             k.mvq3st,
-                            (blocks, 1),
+                            (blocks_t, 1),
                             k.mv_threads,
                             &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, np, qs, ds, nt],
                         )
@@ -7958,7 +7960,7 @@ impl CudaPlan<'_> {
                 let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
                 be.launch(
                     k.mvq3t,
-                    (blocks, 1),
+                    (blocks_t, 1),
                     k.mv_threads,
                     &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, nt],
                 )
@@ -8204,6 +8206,7 @@ impl CudaPlan<'_> {
             let sweep = t > 1 && !few && mvqt_on() && !k.mvqst.is_null() && !k.mvqpst.is_null();
             let (step, gy) = if sweep { (super::MVQT, 1) } else { (t, t) };
             let (fp, f1) = if sweep { (k.mvqpst, k.mvqst) } else { (k.mvqps, k.mvqs) };
+            let rows_s = if sweep { rows * k.mvqt_rows } else { rows };
             return (fresh
                 || be.launch(
                     k.dq8_p,
@@ -8221,13 +8224,13 @@ impl CudaPlan<'_> {
                     match w2 {
                         Some(w2) => be.launch(
                             fp,
-                            (n_out.div_ceil(rows), gy),
+                            (n_out.div_ceil(rows_s), gy),
                             k.mv_threads,
                             &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
                         ),
                         None => be.launch(
                             f1,
-                            (n_out.div_ceil(rows), gy),
+                            (n_out.div_ceil(rows_s), gy),
                             k.mv_threads,
                             &mut args![w, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
                         ),
@@ -8252,13 +8255,13 @@ impl CudaPlan<'_> {
                 match w2 {
                     Some(w2) => be.launch(
                         k.mvqpt,
-                        (n_out.div_ceil(rows), 1),
+                        (n_out.div_ceil(rows * k.mvqt_rows), 1),
                         k.mv_threads,
                         &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, nt],
                     ),
                     None => be.launch(
                         k.mvqt,
-                        (n_out.div_ceil(rows), 1),
+                        (n_out.div_ceil(rows * k.mvqt_rows), 1),
                         k.mv_threads,
                         &mut args![w, xq, xd, y, n_in, n_out, ys, mode, nt],
                     ),

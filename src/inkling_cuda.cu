@@ -3505,9 +3505,16 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
 // most (1 in `mvqs_K`, whose steps are one token's; MVQT in `mvqst_K`, the sweeps), the sums of
 // a token the same operations in both.
 #define MVQT 8
+// Rows a warp of the sweeps (NT `MVQT`; `mvqt_rows` in `cuda.rs`, which defines it): each token's
+// row of x loaded once for that many rows, whose sums are each the one-row kernel's (the same
+// blocks in the same order), so the same bits whatever it is. The kernels of a grid row per token
+// (NT 1) keep `MVQ_ROWS`.
+#ifndef MVQT_ROWS
+#define MVQT_ROWS 1
+#endif
 // Most planes of a row (`dq8_p`; `MAX_PLANES` in `cuda_decode.rs`).
 #define MQ_PLANES 3
-template <int K, bool PAIR, bool SUM = false, int NT = MVQT>
+template <int K, bool PAIR, bool SUM = false, int NT = MVQT, int RW = (NT == 1 ? MVQ_ROWS : MVQT_ROWS)>
 __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
                                           u32 mode, u32 bx, u32 nt, u32 np = 1, u64 qs = 0, u64 ds = 0) {
     if constexpr (has_mvq<K>()) {
@@ -3519,18 +3526,18 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         // (A token's row: `n_in` bytes and `n_in / 32` scale pairs after the one before.)
         const u64 tq = n_in, td = n_in / 32;
         u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        u32 r0 = (bx * (blockDim.x >> 5) + warp) * MVQ_ROWS;
+        u32 r0 = (bx * (blockDim.x >> 5) + warp) * RW;
         if (r0 >= n_out) return;
         u32 nb = n_in / 32;
-        float a[2][MVQ_ROWS][NT];
+        float a[2][RW][NT];
 #pragma unroll
-        for (int i = 0; i < MVQ_ROWS; i++)
+        for (int i = 0; i < RW; i++)
 #pragma unroll
             for (int t = 0; t < NT; t++) a[0][i][t] = a[1][i][t] = 0.f;
 #if MV_STAGE
         const u8* rps[2] = {w.q + (u64)r0 * w.rb, w2.q + (u64)r0 * w2.rb};
         u32 b = lane;
-        if (MVQ_ROWS == 1 && mv_staged<K, PAIR ? 2 : 1>(rps, nb, lane, warp, [&](const u8* const* sm, u32 bb) {
+        if (RW == 1 && mv_staged<K, PAIR ? 2 : 1>(rps, nb, lane, warp, [&](const u8* const* sm, u32 bb) {
                 MQ<K> q0, q1;
                 q0.load(sm[0], lane);
                 if constexpr (PAIR) q1.load(sm[1], lane);
@@ -3570,9 +3577,9 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
 #endif
         for (; b < nb; b += 32) {
             // Each row's block loaded and unpacked once for all the tokens.
-            MQ<K> q[2][MVQ_ROWS];
+            MQ<K> q[2][RW];
 #pragma unroll
-            for (int i = 0; i < MVQ_ROWS; i++) {
+            for (int i = 0; i < RW; i++) {
                 u32 row = min(r0 + i, n_out - 1);
                 q[0][i].load(w.q + (u64)row * w.rb, b);
                 if constexpr (PAIR) q[1][i].load(w2.q + (u64)row * w2.rb, b);
@@ -3585,9 +3592,9 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
                     const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
                     float2 d = xd[(u64)t * td + b];
                     if constexpr (SUM) {
-                        float s[2][MVQ_ROWS];
+                        float s[2][RW];
 #pragma unroll
-                        for (int i = 0; i < MVQ_ROWS; i++) {
+                        for (int i = 0; i < RW; i++) {
                             s[0][i] = q[0][i].dot(xv, d);
                             s[1][i] = 0.f;
                             if constexpr (PAIR) s[1][i] = q[1][i].dot(xv, d);
@@ -3600,20 +3607,20 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
                                 const int pv[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
                                 float2 pd = xd[(u64)pl * ds + (u64)t * td + b];
 #pragma unroll
-                                for (int i = 0; i < MVQ_ROWS; i++) {
+                                for (int i = 0; i < RW; i++) {
                                     s[0][i] = __fadd_rn(s[0][i], q[0][i].dot(pv, pd));
                                     if constexpr (PAIR) s[1][i] = __fadd_rn(s[1][i], q[1][i].dot(pv, pd));
                                 }
                             }
                         }
 #pragma unroll
-                        for (int i = 0; i < MVQ_ROWS; i++) {
+                        for (int i = 0; i < RW; i++) {
                             a[0][i][t] = __fadd_rn(a[0][i][t], s[0][i]);
                             if constexpr (PAIR) a[1][i][t] = __fadd_rn(a[1][i][t], s[1][i]);
                         }
                     } else {
 #pragma unroll
-                        for (int i = 0; i < MVQ_ROWS; i++) {
+                        for (int i = 0; i < RW; i++) {
                             a[0][i][t] += q[0][i].dot(xv, d);
                             if constexpr (PAIR) a[1][i][t] += q[1][i].dot(xv, d);
                         }
@@ -3625,7 +3632,7 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         for (int t = 0; t < NT; t++) {
             if ((u32)t >= nt) break;
 #pragma unroll
-            for (int i = 0; i < MVQ_ROWS; i++) {
+            for (int i = 0; i < RW; i++) {
                 float gs = warp_sum(a[0][i][t]);
                 float g = gs * w.f;
                 float u = PAIR ? warp_sum(a[1][i][t]) * w2.f : 0.f;
@@ -3653,7 +3660,7 @@ template <int K, bool SUM = false, int NT = MVQT>
 __device__ __forceinline__ void mvq3t_body(const W& w0, const W& w1, const W& w2, const u8* xq, const float2* xd, float* y0, float* y1,
                                            float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt, u32 np = 1,
                                            u64 qs = 0, u64 ds = 0) {
-    u32 rpb = (blockDim.x >> 5) * MVQ_ROWS, b0 = (n0 + rpb - 1) / rpb, b1 = (n1 + rpb - 1) / rpb, b = blockIdx.x;
+    u32 rpb = (blockDim.x >> 5) * (NT == 1 ? MVQ_ROWS : MVQT_ROWS), b0 = (n0 + rpb - 1) / rpb, b1 = (n1 + rpb - 1) / rpb, b = blockIdx.x;
     if (b < b0)
         mvqt_body<K, false, SUM, NT>(w0, w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt, np, qs, ds);
     else if (b < b0 + b1)

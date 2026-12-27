@@ -1363,6 +1363,26 @@ struct CudaWeight {
 /// Most tokens of a launch of the multi-token int8 matvecs (`MVQT` in `inkling_cuda.cu`).
 pub(crate) const MVQT: u32 = 8;
 
+/// Rows a warp of the int8 sweeps over a step's tokens of ggml kernel id `id` (`mvqt_K`, `mvqpt_K`,
+/// `mvq3t_K` and their plane kernels: `MVQT_ROWS` in `inkling_cuda.cu`, defined from this, and
+/// [`GgKernels::mvqt_rows`]): each token's row of x is read once for that many rows, which at 8
+/// tokens over a 19968-wide input is most of what a sweep reads (every row's sums are its
+/// one-row kernel's: the same bits). 2, and 4 for NVFP4, whose rows are three planes in Muse
+/// Glimmer's plans. The server with `parallel=8`, 8 requests at once, Muse Glimmer on an RTX
+/// PRO 6000, tok/s at 1 / 2 / 4 rows a warp: Q4_K_M 366.0 / 393.1 / 358.5, Q8_0 307.8 / 311.7 /
+/// 302.1, AD-IQ2_V2 444.7 / 470.0 / 423.5, NVFP4 174.6 / 220.4 / 227.9 (docs/muse-glimmer.md).
+/// `OXINFER_CUDA_MVQT_ROWS` (1 to 4) sets it for every format.
+pub(crate) fn mvqt_rows(id: u32) -> u32 {
+    static R: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env = *R.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_MVQT_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(|r: u32| r.clamp(1, 4))
+    });
+    env.unwrap_or(if id == crate::ggml::GgmlType::NVFP4 as u32 { 4 } else { 2 })
+}
+
 /// The kernels over one ggml block format: `inkling_cuda.cu` compiled for that format alone
 /// (`GGML_ONLY`) the first time a weight of it is uploaded, and kept on disk
 /// ([`CudaBackend::cached_module`]).
@@ -1427,6 +1447,8 @@ struct GgKernels {
     mvjr: *mut c_void,
     /// Whether the plans take `mvft` / `mvpft` for this format ([`mvft_kind`]).
     pub(crate) mvft_on: bool,
+    /// Rows a warp of the int8 sweeps (`MVQT_ROWS` of the module, [`mvqt_rows`]).
+    pub(crate) mvqt_rows: u32,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
     /// weights (null with `mvq`).
     pub(crate) mvqt: *mut c_void,
@@ -2623,7 +2645,8 @@ impl CudaBackend {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_else(|| gemmq.to_string());
         let src = format!(
-            "#define GGML_ONLY 1\n#define HAS_{id} 1\n{defs}{def}{}{body}\n{gemmq}",
+            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n{defs}{def}{}{body}\n{gemmq}",
+            mvqt_rows(id),
             ggml_tables_src()
         );
         // (A variant of a kind by its definitions is a module of its own.)
@@ -2690,6 +2713,7 @@ impl CudaBackend {
                     mvj: get(format!("mvj_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvjr: get(format!("mvjr_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvft_on: false,
+                    mvqt_rows: mvqt_rows(id),
                     mvpft: get(format!("mvpft_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqpt: q8.then(|| get(format!("mvqpt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
@@ -9148,7 +9172,7 @@ mod tests {
                                 &mode as *const _ as *mut c_void,
                                 &nt as *const _ as *mut c_void,
                             ];
-                            assert!(be.launch(k.mvqt, (no.div_ceil(rws), 1), k.mv_threads, &mut a));
+                            assert!(be.launch(k.mvqt, (no.div_ceil(rws * k.mvqt_rows), 1), k.mv_threads, &mut a));
                         }
                         let mut yt = vec![0f32; t * n_out];
                         assert!(be.dtoh(&mut yt, dy));
@@ -9221,7 +9245,7 @@ mod tests {
                                     &ysu as *const _ as *mut c_void,
                                     &nt as *const _ as *mut c_void,
                                 ];
-                                assert!(be.launch(k.mvq3t, (blocks, 1), k.mv_threads, &mut a));
+                                assert!(be.launch(k.mvq3t, (3 * no.div_ceil(rws * k.mvqt_rows), 1), k.mv_threads, &mut a));
                             }
                             let (mut z0, mut z1, mut z2) = (vec![0f32; t * n_out], vec![0f32; t * n_out], vec![0f32; t * n_out]);
                             assert!(be.dtoh(&mut z0, e0) && be.dtoh(&mut z1, e1) && be.dtoh(&mut z2, e2));
@@ -9330,7 +9354,7 @@ mod tests {
                                 &mode as *const _ as *mut c_void,
                                 &nt as *const _ as *mut c_void,
                             ];
-                            assert!(be.launch(k.mvqpt, (no.div_ceil(rws), 1), k.mv_threads, &mut a));
+                            assert!(be.launch(k.mvqpt, (no.div_ceil(rws * k.mvqt_rows), 1), k.mv_threads, &mut a));
                         }
                         let mut yt = vec![0f32; t * n_out];
                         assert!(be.dtoh(&mut yt, dy));
@@ -11305,7 +11329,8 @@ mod tests {
                     if sweep {
                         a.push(&nt as *const _ as *mut c_void);
                     }
-                    assert!(be.launch(f, (no.div_ceil(k.mv_threads / 32), gy), k.mv_threads, &mut a));
+                    let rows = k.mv_threads / 32 * if sweep { k.mvqt_rows } else { 1 };
+                    assert!(be.launch(f, (no.div_ceil(rows), gy), k.mv_threads, &mut a));
                 };
                 let gb = bytes.len() as f64 / 1e9;
                 let mut line = format!("{kind} {n_out} x {n_in}, {nt} tokens:");
