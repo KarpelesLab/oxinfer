@@ -637,6 +637,7 @@ fn write_moe_wide(dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 /// Installs the CUDA backend for the process (the engine's loads take it), None without one.
+/// Only in a process of its own ([`in_own_process`]).
 fn install_cuda() -> Option<()> {
     std::env::var_os("OXINFER_FP8_CUDA_TEST")?;
     if !crate::gpu::initialized() {
@@ -651,12 +652,43 @@ fn install_cuda() -> Option<()> {
     crate::gpu::active().map(|_| ())
 }
 
+/// Set in the process [`in_own_process`] starts.
+const OWN_PROCESS: &str = "OXINFER_FP8_CUDA_TEST_OWN_PROCESS";
+
+/// True in a process of `test` alone; elsewhere runs this test binary again with `test`
+/// alone (its output then printed, its failure this one's) and returns false.
+fn in_own_process(test: &str) -> bool {
+    if std::env::var_os(OWN_PROCESS).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    eprintln!("{text}");
+    assert!(out.status.success(), "{test} in a process of its own failed");
+    assert!(text.contains("1 passed"), "{test}: no such test in its own process");
+    false
+}
+
 /// Tiny Qwen3, Qwen3-MoE and Qwen3.5 checkpoints with their projections in each FP8 layout,
 /// loaded on CUDA (decode plans over the FP8 rows: attention, MLPs, routed experts, Gated
 /// DeltaNet) and compared with the CPU by `oxinfer doctor`'s report (`devcheck::report`): a
 /// short and a long prompt and their decode steps.
+///
+/// The backend it installs and `devcheck::set_mode` are the process's: it runs in a process
+/// of its own ([`in_own_process`]), so that the module's other tests and the binary's keep the
+/// CPU. Beside them it once ran a CPU test's tiny NVFP4 Muse Glimmer prompt on CUDA's fast
+/// prompt plan and half caches (1.78 of 3.96 from its passes of 7 on the CPU,
+/// `glimmer::tests::the_nvfp4_layout_reads_as_stored`), and the engine's `device=cpu` loads
+/// failed ("this process already runs on cuda", `engine::tests::glimmer_reads_pictures`).
 #[test]
-fn fp8_tiny_models_match_cpu() {
+pub(crate) fn fp8_tiny_models_match_cpu() {
+    if std::env::var_os("OXINFER_FP8_CUDA_TEST").is_none() || !in_own_process("cuda::fp8_tests::fp8_tiny_models_match_cpu") {
+        return;
+    }
     if install_cuda().is_none() {
         return;
     }

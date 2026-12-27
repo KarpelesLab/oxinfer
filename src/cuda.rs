@@ -5643,7 +5643,7 @@ impl Backend for CudaBackend {
 
 #[cfg(test)]
 #[path = "cuda_fp8_tests.rs"]
-mod fp8_tests;
+pub(crate) mod fp8_tests;
 
 #[cfg(test)]
 mod tests {

@@ -426,8 +426,16 @@ mod tests {
     }
 
     /// The three layouts of the tiny model: logits of a prompt in one pass, in passes of 7 and
-    /// of its last tokens as one-token steps.
+    /// of its last tokens as one-token steps. On the CPU whatever backend the process has (the
+    /// opt-in LTX and LAMQ CUDA tests install one for the test binary): the device's fast
+    /// prompt plan and half caches round the NVFP4 layout's quantizer inputs into other codes
+    /// (`tests/cuda_glimmer.rs`), its one pass on CUDA was 1.78 of 3.96 from its passes of 7
+    /// on the CPU.
     fn runs(dir: &std::path::Path) -> (Model<'static>, [Vec<f32>; 3]) {
+        crate::gpu::on_cpu(|| runs_here(dir))
+    }
+
+    fn runs_here(dir: &std::path::Path) -> (Model<'static>, [Vec<f32>; 3]) {
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true).unwrap()));
         let m = Model::load(crate::config::TextConfig::load(dir).unwrap(), files, Quant::Bf16).unwrap();
         let h = m.cfg.hidden_size;
@@ -459,7 +467,29 @@ mod tests {
     /// quantizer is another code, hence the three planes `Model::load` chooses.)
     #[test]
     fn the_nvfp4_layout_reads_as_stored() {
-        let dir = crate::testdir::path("glimmer-nvfp4-layout");
+        nvfp4_layout("glimmer-nvfp4-layout");
+    }
+
+    /// [`the_nvfp4_layout_reads_as_stored`] after `cuda::fp8_tests`' tiny models in this
+    /// process (with `OXINFER_FP8_CUDA_TEST` and an NVIDIA GPU; elsewhere the check alone),
+    /// the pair that failed when the two ran together: they once left the CUDA backend
+    /// installed. Its passes run on whatever backend the process has (not [`runs`]), so
+    /// this fails if that test leaves one again. (Not beside the opt-in tests that install a
+    /// backend for the process by design: `OXINFER_LTX_CUDA_TEST`, `OXINFER_LAMQ_CUDA_TEST`.)
+    #[test]
+    fn the_nvfp4_layout_reads_as_stored_after_the_fp8_models() {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        crate::cuda::fp8_tests::fp8_tiny_models_match_cpu();
+        assert!(crate::gpu::installed().is_none(), "a backend is installed for the process");
+        nvfp4_layout_with("glimmer-nvfp4-layout-after", runs_here);
+    }
+
+    fn nvfp4_layout(name: &str) {
+        nvfp4_layout_with(name, runs);
+    }
+
+    fn nvfp4_layout_with(name: &str, runs: fn(&std::path::Path) -> (Model<'static>, [Vec<f32>; 3])) {
+        let dir = crate::testdir::path(name);
         let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
         let deq = tiny::write_tiny_nvfp4(&dir, &config).unwrap();
         let (m, [whole, parts, steps]) = runs(&dir);
