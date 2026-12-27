@@ -2099,9 +2099,26 @@ rounding), its 611-token prompt and the steps after it are 0.013 to 0.028 nats f
 
 Not run on real weights: DeepSeek, Mistral, MiniMax, GLM and ERNIE's FP8 releases (hundreds of
 GB; their layouts are the table's first two rows, run on the tiny checkpoints and in
-`cuda::fp8_tests`). On a unified-memory device the FP8 matrices are copied, not read in place
-(`host_weight` takes no FP8 yet): the mapped file's pages and the copy, until the system drops
-the pages.
+`cuda::fp8_tests`).
+
+On a unified-memory device (a DGX Spark's GB10) the FP8 matrices are read in place, as the other
+formats are, where those are (December 27): in the whole-pass sessions that ask for views (LTX's
+transformer) and in the streamed units of decode plans. The E4M3 bytes are read where the host
+has them when 16-byte aligned, the f32 block scales too, a single scale is the factor over a unit
+scale, and MXFP8's E8M0 scales are expanded into a small device copy; a matrix whose bytes are
+not aligned is copied whole, as before. The view's products are the copy's bit for bit
+(`cuda::fp8_tests::fp8_views_match_copies`, every layout above, on the GB10). A language model's
+resident layers stay copies unless `OXINFER_CUDA_FP8_IN_PLACE=1` (`0`: no FP8 view anywhere):
+the decode plans read the mapped file's pages slower than their copies. On the GB10, greedy, 128
+tokens of the prompt above, three runs each, copies / in place, the same text and prompt logits:
+
+| Model | Decode tok/s | System memory taken | FP8 read in place |
+|---|---|---|---|
+| nvidia/Qwen3-8B-FP8 | 27.0 to 27.3 / 22.0 to 22.3 | 8.9 / 5.3 GB | 3.5 GB (the second file's tensors are 8 bytes off 16: copied) |
+| Qwen/Qwen3-0.6B-FP8 | 232 to 235 / 190 to 192 | 1.1 to 1.2 / 0.77 GB | 0.42 GB |
+
+(System memory taken: the largest drop of `MemFree` during the run, the file already in the page
+cache; the process's peak RSS is the same both ways, 8.2 and 0.97 GB, the mapped file's pages.)
 
 ### The int8 prefill GEMM
 
