@@ -10797,7 +10797,9 @@ mod tests {
     /// layer with a gate / up pair), as a fast prefill plan: its steps (the fast GEMM over the
     /// stored values, 40 tokens and 60 on top of them, then steps below the GEMM's size) give the
     /// single-token plan's hidden states, keys and values to f16's rounding. The exact prefill
-    /// plan is declined (those prompts keep the op-by-op path), and so is one over affine Q4.
+    /// plan is declined (those prompts keep the op-by-op path); one over affine Q4 is made (its
+    /// codes' GEMM and its offsets' part: `tests/cuda_glimmer_int4.rs` holds its values to the
+    /// CPU's).
     #[test]
     fn quant_weights_prefill_plan_matches_single_token_steps() {
         use crate::gpu::decode::{DecodePlan, Graph, LinMode, Op, Slot, Step};
@@ -10962,7 +10964,7 @@ mod tests {
                 );
             }
         }
-        // Affine Q4 has no such kernel: no plan (its prompts keep the op-by-op path).
+        // Affine Q4: the plain Q4 kernels over its codes, then its offsets (`COp::QaFix`).
         let (m, _) = affine(nkv * hd, h, 64, &mut seed);
         let dev = be.upload(&WeightRef::Q4(&m), nkv * hd, h).expect("device weight");
         let mut g = Graph::new();
@@ -10979,7 +10981,7 @@ mod tests {
             mode: LinMode::Store,
         });
         g.head_from = g.ops.len();
-        assert!(decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).is_none());
+        assert!(decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).is_some());
     }
 
     /// A model's GGUF device weights, its decode and prefill plans and a session's device state
