@@ -241,25 +241,109 @@ attention and the MLP, and a candidate selector in place of a Markov head: each 
 16 best candidates, scored with the token chosen before it. The target verifies a block in one
 pass, so the reply is plain decoding's.
 
+A draft pass runs on the device's decode plans (CUDA and Metal): the block of 16 rows with
+its convolutions (`Op::BlockConv` in `gpu_decode.rs`: CUDA's `dblock_conv`, Metal's
+`dec_block_conv`, each product and sum rounded as the host's) and its attention over the
+context within the window of each row's own position, then the target's head over the slots
+the pass drafts, on a plan of its own. The selector stays on the host: every slot's 16
+candidates are found at once, and a greedy draft is read over them alone. On CUDA the block's
+matmuls run on the prompt plans' GEMMs (`Backend::decode_plan_multi_draft`;
+`OXINFER_CUDA_DRAFT_GEMM=0` takes the exact sweeps): they read each weight once for the 16
+rows, where a sweep takes 8 a launch, and the draft's rounding changes nothing, since the
+target verifies every draft on its exact plans. Before (up to `32f919b3`) the drafter had no
+plan: each product went to the device one by one and the rest ran on the host, 33 to 57 ms a
+pass on an RTX PRO 6000, about three steps of the target there.
+
 `draft=auto` (or `--draft auto`) takes the drafter of the model's own form: the repository's
 `-assistant` for the safetensors releases, the `dflash-*.gguf` beside a GGUF model. It is not
-on by default.
+on by default ([below](#the-default)).
 
-On a DGX Spark, a 256-token reply (a Python function with tests), the same reply byte for
-byte with the drafter, without it and with `draft=auto`:
+### Measured
 
-| form | device | plain (prompt lookup) | with the drafter | tokens a pass | drafts accepted |
-|---|---|---|---|---|---|
-| GGUF `Q4_K`, `dflash-*.gguf` | CUDA | 18.3 tok/s | 38.8 tok/s | 8.8 | 76% |
-| GGUF `Q4_K`, `dflash-*.gguf` | CPU | 9.4 tok/s | 20.0 to 20.9 tok/s | 8.3 to 8.8 | 77 to 79% |
-| bf16, `-assistant` | CUDA | 5.7 tok/s | 14.4 to 15.4 tok/s | 6.6 to 9.5 | 74 to 81% |
-| INT4, `-INT4-assistant` | CUDA | 15.7 tok/s | 25.6 to 26.8 tok/s | 6.7 | 75 to 78% |
-| NVFP4, `-NVFP4-assistant` | CUDA | 17.0 tok/s | 16.3 to 16.4 tok/s | 1.4 to 1.9 | 55% |
+December 27; 256 tokens of `Write a Python function that checks whether a number is prime,
+with unit tests.`, greedy, prompt lookup on (the default), `--prompt-cache none`; paired runs,
+interleaved, the median of three (of two where two are given). "Before" is `32f919b3`, "now"
+`a1fb3907`. In every run the reply is plain decoding's byte for byte (the text's hash, its
+terminal codes left out); the GGUF and INT4 forms give the same reply on CUDA and on Metal.
 
-The NVFP4 drafter gains nothing on CUDA yet: the form's steps take three int8 planes of
-their inputs, a pass over a block of drafts costs more per token there than the 4-bit forms'
-one plane does, and the policy, which measures its passes, mostly declines to draft. The
-reply is the same either way.
+| machine | form, drafter | plain | drafter before | drafter now | tokens a pass now | drafts accepted |
+|---|---|---|---|---|---|---|
+| shiro (RTX PRO 6000), CUDA | GGUF `Q4_K`, `dflash-*.gguf` | 91.2 tok/s | 85.1 (84.4, 85.7) | 207.1 | 4.27 to 4.57 | 65 to 67% |
+| shiro, CUDA | AtomicChat `:Q4_K_M`, ggml-org's `Q8_0` drafter (`draft=auto`) | 81.9 | 78.0 | 229.5 | 6.10 | 76 to 77% |
+| shiro, CUDA | the same, ggml-org's `Q4_0` drafter | 81.9 | | 192.2 | 5.12 to 5.22 | 63 to 68% |
+| shiro, CUDA | NVFP4, `-NVFP4-assistant` | 79.3 | 72.4 | 93.1 | 1.86 to 2.25 | 62 to 75% |
+| DGX Spark (GB10), CUDA | GGUF `Q4_K` | 16.6 | 21.3 | 45.5 (45.1, 45.8) | 4.74 | 58 to 59% |
+| DGX Spark, CUDA | NVFP4 | 14.9 | 17.0 | 30.9 (30.8, 30.9) | 4.41 | 74% |
+| Mac Studio (M3 Ultra), Metal | GGUF `Q4_K` | 38.7 | 37.7 | 72.5 | 5.57 | 55% |
+| M3 Ultra, Metal | INT4, `-INT4-assistant` | 39.5 | 38.4 | 75.3 | 5.22 to 5.33 | 61 to 62% |
+| M3 Ultra, Metal | NVFP4 | 37.3 | 34.8 | 35.4 | 1.12 | 52% |
+
+The Spark's "now" is `85324513` (the policy change after it touches only rounds that lose).
+On shiro the drafter is now 2.3 times plain decoding with Meta's pair and 2.8 times with
+AtomicChat's file and its `Q8_0` drafter, which had lost 5% to it; on the Spark 2.7 times
+(GGUF) and 2.1 times (NVFP4); on the Mac 1.9 times for GGUF and INT4. An earlier run on the
+Spark (December 19, `a Python function with tests`, not run again) had the CPU at 9.4 tok/s
+plainly and 20.0 to 20.9 with the GGUF's drafter, bf16 on CUDA 5.7 and 14.4 to 15.4, INT4 on
+CUDA 15.7 and 25.6 to 26.8; the drafter's CPU path is unchanged since but for the selector.
+
+### Where a round's time goes
+
+A round is a draft pass and a verification pass of the anchor and the drafts kept. Measured
+with `OXINFER_SPEC_SWEEP=1 OXINFER_DEBUG_DRAFT=1` (every length in turn, every draft
+verified, `--no-lookup`), ms:
+
+| machine, form | draft pass before | draft pass now | a step (1 row) | 2 rows | 4 rows | 8 rows | 9 rows | 15 rows |
+|---|---|---|---|---|---|---|---|---|
+| shiro, GGUF `Q4_K` | 33.1 to 65.2 | 6.0 to 8.1 (GEMMs); 7.5 to 9.9 (sweeps) | 12.4 to 15.8 | 12.7 to 18.1 | 14.0 to 18.0 | 18.0 to 23.2 | 24.9 to 30.2 | 33.5 to 40.7 |
+| shiro, NVFP4 | | 7.4 to 9.6 | 12.9 | 17.9 to 20.4 | 27.0 to 28.5 | 44.8 to 46.9 | 58.6 | 84.5 to 88.4 |
+| DGX Spark, GGUF `Q4_K` | | 26.5 to 29.1 (sweeps) -> 16.3 to 17.9 | 68.9 to 70.0 | 73.9 to 75.8 | 74.0 to 75.8 | 79.5 to 80.1 | 136.9 to 142.0 | 159.9 to 163.2 |
+| M3 Ultra, GGUF `Q4_K` | | 14.5 to 16.0 | 26.1 | 42.5 to 49.5 | 54.0 to 54.1 | 55.7 to 55.8 | 76.7 to 86.4 | 81.5 to 84.8 |
+| M3 Ultra, NVFP4 | | 43.1 to 45.9 (head on 16 rows) -> 31.8 to 35.3 | 26.6 | 45.0 to 52.3 | 81.2 to 81.9 | 128.9 to 129.1 | 182.9 to 192.5 | 276.7 to 280.9 |
+
+On CUDA and on the Spark a pass of up to 8 rows costs little more than a step (8 rows: 1.5
+times on shiro, 1.15 on the Spark), and a ninth row a second sweep of the weights (the exact
+multi-token matvecs take 8 tokens a launch). On shiro, per op (`OXINFER_CUDA_DECODE_TRACE=3`),
+a step of 1 / 2 / 4 / 8 / 9 / 15 rows spends 6.1 / 5.0 / 5.9 / 6.9 / 11.8 / 15.3 ms in the
+gate / up pairs (52 of 19968 x 6656 `Q4_K`), 2.9 / 2.8 / 2.9 / 4.3 / 5.3 / 6.7 in the down
+projections, 0.75 / 0.84 / 0.96 / 1.39 / 1.72 / 2.46 in q / k / v and 0.47 / 0.47 / 0.48 /
+0.66 / 1.12 / 1.28 in the head; the rest (attention 0.5 to 1.4, norms, the logits' copy) is
+nearly flat. The policy verifies 6 drafts in most rounds there.
+
+NVFP4 is another matter on both devices: its matvecs over several rows cost nearly a row
+each, on CUDA 4.5 ms a row for 12.9 a step (the matvecs over its quantized MLP inputs, in
+three int8 planes: the down projection at 4 rows 8.4 to 8.7 ms for 2.8 at one), on Metal 15
+to 18 ms a row for 26.6. On shiro the drafter still gains 17%, at
+1.9 to 2.3 tokens a pass; on the M3 Ultra no round can win, and the policy declines to draft
+after its first probes ([the policy](#the-policy)); the 5% it loses there is, as far as was
+seen, those probes and its plain rounds' cost against plain decoding's chained steps. The Metal GGUF and INT4 forms verify
+3 to 8 rows in about 2.1 steps on the fast kernels, which the drafter's blocks pay for.
+
+### The policy
+
+The cost-aware policy (`dspark::Adaptive`) measures the draft pass and the verification of
+each length, and cuts each block at the length with the most expected tokens a second (each
+draft's chance from its probability under the drafter, calibrated online). Two changes:
+
+- **A probe takes a longer block where its verification costs no more** than 5% beyond
+  3 drafts' (the measured costs, else the backend's prior): on Metal's fast kernels 7 drafts,
+  on CUDA still 3. A probe of 3 there gave at most 4 tokens for the time of 8, and the policy
+  decoded most of a reply plainly (M3 Ultra, GGUF: 45.1 / 53.0 / 59.4 tok/s before, 73.1 /
+  59.5 / 72.4 after, plain 39.1 to 39.2).
+- **No probes where no round could win**: when no length beats plain steps by the policy's
+  margin with each draft accepted at 90%, at the measured costs, a probe only loses (M3 Ultra,
+  NVFP4: 34.5 to 35.5 tok/s before, 35.4 to 35.5 after, plain 37.3 to 37.4).
+
+### The default
+
+`draft=auto` stays off by default. The drafter now wins on every single-request run above but
+one: NVFP4 on Metal, 5% under plain decoding. With several requests at once on the Spark's
+server (below, [Speed](#speed)) it loses 2 to 7%: rows of several requests decode plainly,
+batched, and the drafter's prompt passes still read the features for it and fill its
+context. And on a discrete CUDA card a drafter is not taken unasked whatever the model
+(`Backend::prefers_plain_decode`), which Glimmer's numbers on shiro now argue against. The
+proposal: the drafter by default for Muse Glimmer's GGUF, INT4 and bf16 forms on every
+device, and for NVFP4 where its passes of several rows are cheap (CUDA), once a server's
+prompts under load skip its features.
 
 ## Devices
 
@@ -315,6 +399,28 @@ over all of them; every reply is the token ids it gets alone:
 | bf16, CUDA | 5.2 | 8.4 | 15.6 | 27.6 |
 | INT4, CUDA | 15.3 | 22.2 | 37.6 | 58.6 |
 | NVFP4, CUDA | 16.7 | 26.6 | 40.9 | 50.1 |
+
+With the drafter, December 27 (`85324513`; the Spark at 192.168.0.50): the server with
+`parallel=8` and `--prompt-cache none`, `tools/bench/serve_conc.py --n 1,2,4,8 --max-tokens
+128 --reps 2` (8 different prompts of about 200 tokens, streamed, started together), tok/s
+over all the requests from their sending (the first prompts' time included) and each stream's
+rate after its first token, the two repetitions; every reply is the same text with the
+drafter and without:
+
+| GGUF `Q4_K`, CUDA | 1 | 2 | 4 | 8 at once |
+|---|---|---|---|---|
+| plain, all requests | 12.2, 17.3 | 26.3, 26.4 | 49.6, 51.5 | 91.7, 92.2 |
+| plain, a stream | 18.1, 18.6 | 14.2 to 14.3 | 13.8 to 13.9 | 13.0 |
+| plain, first token at (median) | 3.47, 0.58 s | 0.78, 0.71 s | 0.92, 0.69 s | 1.19, 1.15 s |
+| the drafter, all requests | 18.0, 34.3 | 25.8, 25.9 | 47.6, 50.1 | 84.8, 86.3 |
+| the drafter, a stream | 39.5, 41.5 | 14.3 | 13.7 to 14.0 | 12.4 to 12.7 |
+| the drafter, first token at (median) | 3.91, 0.68 s | 0.97, 0.93 s | 1.30, 1.01 s | 1.70, 1.69 s |
+
+One request alone streams at 2.2 times plain decoding's rate. Several at once decode
+plainly, their rows batched (a reply hands over to plain steps once another request
+decodes), so the drafter cannot help there; it costs 2 to 7% of the throughput, most of it in
+the prompts' passes, which still read the target's features for the drafter and fill its
+context (the first token comes 0.5 s later at 8 at once).
 
 A prompt of 8992 tokens with a fact in its middle is answered correctly in 12.4 s (GGUF) and
 34.6 s (NVFP4, on the precise prompt plan at the time); asked again it gives the same token
@@ -394,8 +500,11 @@ every reply the token ids it gets alone:
 | NVFP4, Metal | 37.8 | 34.2 | 37.4 | 40.0 | 34.3 GB |
 | bf16, Metal | 14.5 | 26.6 | 48.1 | 46.5 | 57.9 GB |
 
-The drafters, a 256-token reply (the Python function with tests), the same token ids with
-the drafter and without in every row:
+The drafters, December 20, a 256-token reply (the Python function with tests), the same
+token ids with the drafter and without in every row (the drafter's pass then ran on the host;
+the December 27 runs on the device's plans are under
+[Speculative decoding](#speculative-decoding): GGUF 38.7 -> 72.5 tok/s, INT4 39.5 -> 75.3,
+NVFP4 37.3 -> 35.4):
 
 | form | device | plain | with `draft=auto` | tokens a pass | drafts accepted | resident with it |
 |---|---|---|---|---|---|---|
@@ -409,11 +518,13 @@ the drafter and without in every row:
 
 Deviations on Metal, plainly:
 
-- **The drafter gains nothing for the 4-bit forms** (and costs the NVFP4 form 10%): the
-  policy measures its passes and mostly declines to draft, since a pass over several rows of
-  4-bit blocks costs nearly as much per row as a step (the same shows in the server's table:
-  51.6 tok/s at 8 requests for 36.5 alone, NVFP4 40.0 for 37.8). bf16 gains 2.1 to 2.5
-  times. Not on by default, as elsewhere.
+- **The drafter gained nothing for the 4-bit forms** in the runs of December 20 (and cost the
+  NVFP4 form 10%): its pass ran on the host (DFlash-2 had no plan), 33 to 57 ms against 26 for
+  a step, and the policy's probes were 3 drafts, which Metal verifies in the time of 8. With
+  the pass on the device's plans and probes of 7 drafts, GGUF and INT4 gain 1.9 times. NVFP4
+  still loses 5%: Metal's NVFP4 matvecs over several rows cost 15 to 18 ms a row (a step
+  26.6), so no round wins and the policy stops probing. bf16 gained 2.1 to 2.5 times already.
+  Not on by default, as elsewhere.
 - **bf16 with its drafter on a 96 GB machine** is at the edge: 64.6 GB resident, and the
   prompt's first pass took 3.0, 13.8 and 16.4 s in three runs for 1.2 s without the drafter
   (the device's own time in them 0.6 to 3.2 s; the rest is the 60 GB of weights coming back
@@ -737,8 +848,11 @@ throughput figures after the first CLI runs are contended ones. Greedy decoding 
 | CUDA | 84.2 tok/s | 67.7 tok/s; 1.37 tokens a pass, 61% of drafts accepted | 58.0 tok/s; 5.04 tokens a pass, 60% |
 | CPU | 8.4 tok/s | 20.8 tok/s; 5.04 tokens a pass, 66% | 23.0 tok/s; 5.27 tokens a pass, 68% |
 
-  On this card plain decoding is faster than drafting; on the CPU the drafter gives 2.5 to
-  2.7 times the speed. The drafter has no edit: it drafts for the bf16 release.
+  On this card plain decoding was faster than drafting then (the drafter's pass ran on the
+  host); on the CPU the drafter gives 2.5 to 2.7 times the speed. Since its pass runs on the
+  device's plans (December 27, [Speculative decoding](#measured), another prompt) the
+  `Q8_0` drafter gives 229.5 tok/s for 81.9 plainly and the `Q4_0` one 192.2, the same reply.
+  The drafter has no edit: it drafts for the bf16 release.
 
 **Against llama.cpp** (`af0cdb0a`, built on shiro with CUDA), on the same `:Q4_K_M` file:
 
@@ -841,6 +955,12 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   server's chat, streaming, reasoning, tools on both endpoints with results fed back,
   repeated requests, 1 to 8 requests at once, an 11069-token prompt, an image, `draft=auto`);
   see [On a Mac](#on-a-mac-metal).
+- **The drafters on the device's plans** (December 27): shiro (Meta's GGUF, AtomicChat's
+  `:Q4_K_M` with both of ggml-org's drafters, NVFP4), a DGX Spark (GGUF, NVFP4, and the
+  server at 1 to 8 requests with and without the drafter) and the M3 Ultra (GGUF, INT4,
+  NVFP4), the same reply as plain decoding in every run; `tests/gpu_glimmer_dflash2.rs` (the
+  block plan against the host's drafts, CUDA and Metal) and the server's
+  `glimmer_drafts_concurrent_chats_match_alone`; see [Speculative decoding](#speculative-decoding).
 - **AtomicChat's Uncensored GGUFs** (shiro, an RTX PRO 6000 and its CPU): `:Q4_K_M` with
   both projectors and both drafters, `:AD-IQ2_V2`, `:GSQ-RCO-7950M-IQ2_XXS_S`, and the LoRA on
   AtomicChat's and Meta's unedited files, against llama.cpp where it applies; the other 17
@@ -870,18 +990,21 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   additional token, and the long contexts' f32 caches (half caches need a prompt attention
   over them without matrix units). bf16 was not run again (its download, 60 GB, was not made
   for these runs).
-- **On Metal**, the drafters gained nothing for the 4-bit forms in the runs above. The
-  released NVFP4 weights and their drafter have yet to be timed again after the
-  [multi-token kernel change](#batched-nvfp4-decode-on-m3). Only an M3 Ultra was measured.
+- **On Metal, the NVFP4 drafter** loses 5% to plain decoding (GGUF and INT4 gain 1.9 times):
+  Metal's NVFP4 matvecs over several rows cost 15 to 18 ms a row for a step's 26.6, and its
+  16-row draft pass 32 to 35 ms. The kernels are where it would be won. Only an M3 Ultra was
+  measured.
   The tiny-model tests are asked for with `OXINFER_METAL_GLIMMER_TEST=1` until another Mac
   has run them.
 - **Video.** The release's processor also takes video (frames in pairs through the same
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.
 - **NVFP4 with several rows on CUDA** scales less than the GGUF (50.1 tok/s at 8 requests
-  for 16.7 alone; the GGUF 91.2 for 16.4) and its drafter gains nothing: its matrices are on
-  the int8 matvecs (`MQ` in `inkling_cuda.cu`; on the float matvec 8 at once gave 23.7 tok/s
-  and one request 12.0), but in the three planes its quantized inputs ask for.
+  for 16.7 alone; the GGUF 91.2 for 16.4): its matrices are on the int8 matvecs (`MQ` in
+  `inkling_cuda.cu`; on the float matvec 8 at once gave 23.7 tok/s and one request 12.0), but
+  in the three planes its quantized inputs ask for, and a verification pass costs nearly a
+  row each (shiro: 12.9 ms a step, 4.5 more a row). Its drafter now gains 17% on shiro and
+  2.1 times on the Spark, where the GGUF's gains 2.3 and 2.7.
 - **The INT4 folder's prompt on CUDA** runs its products on the host (103 tok/s on a
   7501-token prompt where the GGUF reads 914): the folder's blocks are affine 4-bit with an
   offset per 256, which the device's GEMMs do not take, and its steps of several rows scale
@@ -889,8 +1012,11 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   for a GPU; oxinfer does not turn the folder into `Q4_K` blocks itself, since the file's
   values are the folder's only to 2e-5.
 - **The CPU's NVFP4 prompt speed** (13 to 15 tok/s) and the NVFP4 tower's float products.
-- **The drafter is not on by default** though it doubles the GGUF form's speed on both
-  devices; `draft=auto` turns it on.
+- **The drafter is not on by default** though it doubles the GGUF and INT4 forms' speed on
+  every device measured (2.3 to 2.8 times on shiro's RTX PRO 6000, 2.7 on a DGX Spark, 1.9 on
+  an M3 Ultra): NVFP4 on Metal and a server's requests at once lose 2 to 7% with it
+  ([The default](#the-default)); `draft=auto` turns it on. A prompt that comes while other
+  requests decode still reads the features for the drafter, which it cannot use then.
 - **The load line says `bf16`** for the NVFP4 and INT4 folders (the engine's word for
   "as stored").
 - **AtomicChat's Uncensored GGUFs on a DGX Spark.** They were run on shiro (CUDA and its
