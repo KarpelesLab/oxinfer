@@ -281,7 +281,9 @@ terminal codes left out); the GGUF and INT4 forms give the same reply on CUDA an
 The Spark's "now" is `85324513` (the policy change after it touches only rounds that lose).
 On the M3 Ultra since ([NVFP4 rows on SIMD-group matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening),
 `e66b7112`): NVFP4 39.1 tok/s plainly and 80.4 with its drafter (5.82 tokens a pass, 59%
-accepted), GGUF 74.6, INT4 76.1.
+accepted), GGUF 74.6, INT4 76.1; since Q4_K's rows went to the SIMD-group matrices too
+([December 28](#q4_k-and-the-int4-folder-on-simd-group-matrices-december-28)), GGUF 42.1
+plainly and 78.7 to 79.6 with its drafter.
 On shiro the drafter is now 2.3 times plain decoding with Meta's pair and 2.8 times with
 AtomicChat's file and its `Q8_0` drafter, which had lost 5% to it; on the Spark 2.7 times
 (GGUF) and 2.1 times (NVFP4); on the Mac 1.9 times for GGUF and INT4. An earlier run on the
@@ -1139,6 +1141,135 @@ are now twice as fast at 8 at once (the GGUF's and INT4's batched rows, on the e
 multi-token kernels, unchanged: half NVFP4's rate now). One request alone streams 1.5 to 1.65
 times as fast with the drafter; with several at once it costs 0 to 2%.
 
+### Q4_K and the INT4 folder on SIMD-group matrices, December 28
+
+The same Mac Studio (M3 Ultra, 96 GB), its live server idle beside the runs, the `ci` profile.
+"Before" is `b6815a2d`, "now" `ac1934ff` (the server ran on `011dc2c2`, which differs only
+in passes of 9 to 16 rows); each pair ran interleaved, two or three times, and
+every reply was the same text in every run of a form, before and now, plainly and with the
+drafter (the text's hash, its terminal codes left out; on the server, each request's hash).
+
+What changed:
+
+- **The one-token chunk of Q4_K and oxinfer Q4 is NVFP4's shape.** Each value is dequantized in
+  one fused multiply-add (Q4_K `d sc q - dmin m`, the sub-block's two products made once; Q4
+  `d (q - 8) + o`), then the chunk's 8 float4s of weights and of x are one chain of fused
+  multiply-adds per component, then the float4's sum (`q4_k_dot`, `q4_dq_dot`). It was two
+  chains of four nibble products (the low and the high nibbles) finished with the scales and
+  the sums of x; an 8x8x8 multiply-accumulate is a chain of 8, so those took the matrices at
+  half their width (Q4_K at 8 tokens: 6656 x 19968 440 us on them, 224 now; NVFP4's 227), and
+  Q4's products were left to the compiler, which did not fuse them as a matrix does. A
+  one-token step's bits change in rounding, and it is faster (`decode_mv_bench`, the plans'
+  rows, us): 6656 x 19968 110.2 -> 109.2, 4096 x 6656 30.1 -> 29.0, 6656 x 4096 27.8 -> 26.7,
+  the 202048 x 6656 head 984.9 -> 972.4, the 19968 x 6656 pairs 194.5 -> 192.7; Qwen3-8B's
+  4096 x 4096 20.7 -> 19.3, 12288 x 4096 44.7 -> 43.1. Every exact multi-token kernel of both
+  formats follows (`decode_mvk_matches_single_token`); Q4_0 is unchanged. The replies of the
+  three runs below are the same text as before.
+- **Q4_K's and Q4's rows on the SIMD-group matrices, exactly** (`mvk_mma` in
+  `metal_decode.metal`, NVFP4's kernel with each format's weights, `MvkKind::Mma`): where
+  `mma_chains` holds, on M3-class GPUs, each row gets its one-token step's bits. Q4_K from 3
+  tokens (rows below 2048 from 4), Q4 from 4, gate / up pairs from 3 (Q4's 4).
+- **Fewer rows**: the kernels can run the lanes' batches on two or four copies of the
+  SIMD-groups (the same sums, through threadgroup memory): matrices of 1024 to 4095 rows take
+  two (Qwen3-8B's 1024 x 4096 keys at 8 tokens 30.5 -> 19.1 us), fewer than 1024 four, Q4_K's
+  and Q4's from 8 tokens (Glimmer's 256-row keys and values 20.8 -> 14.8 us). NVFP4's keep the
+  exact kernels there: beside the query projections, as they run in a step, they cost its 4-row
+  steps 0.5 ms on the matrices.
+- **Below the matrices' token counts, packed weights**: NVFP4's code words as stored, its
+  codes made at each use (`WNvfP`), and the INT4 folder's blocks so (`WQ4P`): the 19968 x 6656
+  pairs at 2 tokens 337.0 -> 288.7 us (NVFP4), 386.1 -> 329.8 (INT4); Q4_K's long rows at 2
+  tokens on two rows unpacked through halves (6656 x 19968 187.3 us, the matrices 205.3).
+- **Muse Glimmer's Q4_K verifies up to 8 rows on the exact kernels** (`fv_mma`), 9 to 16 on
+  the fast matmuls as before: at 8 tokens they are faster than the fast matmuls on its rows
+  (the pairs 441.1 / 416.9 us, 6656 x 19968 252.0 / 224.0), and every row they verify gets its
+  one-token step's bits. Rows of a multiple of 4096 values (Qwen3-8B's: 4096 x 4096 37.4 / 40.2)
+  and the INT4 folder (whose fast matmul is faster: with its drafter 76.6-76.9 tok/s against
+  69.6-69.8 on the exact kernels) keep the fast matmuls; `OXINFER_FV_MMA=0` keeps them for
+  Glimmer's too.
+
+`decode_mvk_bench` (generated weights of the decoder's shapes), us at 8 tokens, the exact
+kernels before / now (NVFP4's matrices unchanged: 227, 402 for the pairs):
+
+| matrix | GGUF `Q4_K` | INT4 (an offset per 256) |
+|---|---|---|
+| 19968 x 6656 gate / up pair | 1073.9 / 416.9 | 1472.6 / 505.6 |
+| 6656 x 19968 down | 607.3 / 224.0 | 687.8 / 275.4 |
+| 4096 x 6656 query, gate | 145.3 / 64.6 | 178.8 / 80.2 |
+| 6656 x 4096 output | 141.2 / 52.0 | 263.8 / 64.5 |
+| 256 x 6656 keys, values | 20.9 / 14.8 | 23.1 / 15.5 |
+
+`decode_mma_matches_single_token` (new) runs the matrix kernels of all three formats against
+the one-token kernel: every mode, 1 to 16 tokens, 1, 2 and 4 SIMD-groups a row, the three
+geometries, Q4 without offsets, with one per 32 and one per 256 values, Glimmer's row lengths:
+82,919,200 rows, every one its one-token bits.
+
+The released weights, `glimmer_check --rows` (batched steps of `forward_batch`, the server's
+requests, of sessions of 137 tokens; the median of 16 steps; the first row its run alone bit for
+bit at every step in every run), ms a step, before / now:
+
+| rows | GGUF `Q4_K` | INT4 | NVFP4 |
+|---|---|---|---|
+| 1 | 23.85-24.02 / 23.62-23.68 | 24.50-24.54 / 23.89-23.92 | 25.92-25.94 / 25.89-25.95 |
+| 2 | 36.55-36.78 / 36.09-36.17 | 49.30-49.34 / 38.98-39.02 | 43.55-43.59 / 35.11-35.13 |
+| 3 | 53.22 / 44.87-44.97 | 76.11 / 53.23-53.25 | 48.78 / 48.76-48.78 |
+| 4 | 70.77-71.07 / 45.49-45.56 | 101.98-102.04 / 55.58-55.63 | 49.17-49.33 / 49.05-49.60 |
+| 8 | 122.35-122.75 / 49.86-49.87 | 158.40-158.44 / 58.88-58.89 | 51.99-52.06 / 51.80-52.09 |
+
+At 8 rows that is 160.5 tok/s together for the GGUF (65.4 before), 135.9 for INT4 (50.5),
+153.6-154.4 for NVFP4. The INT4 folder stays behind the GGUF of the same codes, as in one-token
+steps: its scales and offsets are arrays of their own beside the codes (its one-token matvecs
+at 470-500 GB/s, Q4_K's at 630).
+
+256 tokens of the prime-function prompt, greedy, prompt lookup on (the default),
+`--prompt-cache none`, tok/s, three runs each, before / now:
+
+| form | plain | the drafter | tokens a pass now | accepted |
+|---|---|---|---|---|
+| GGUF `Q4_K` | 41.7-41.8 / 42.0-42.1 | 73.9-74.1 / 78.7-79.6 | 5.22 | 59-60% |
+| INT4 | 40.6-41.0 / 41.8-41.9 | 76.7-77.0 / 77.0-77.2 | 5.02 | 63% |
+| NVFP4 | 38.6-38.7 / 38.7-38.9 | 78.0-78.6 / 78.2-78.5 | 5.12 | 61% |
+
+A round's costs (`OXINFER_SPEC_SWEEP=1 OXINFER_DEBUG_DRAFT=1`, `--no-lookup`, 1024 tokens; the
+policy's medians, two runs of the build now, the same), GGUF `Q4_K`, ms, before / now:
+
+| draft pass | a step | 2 rows | 3 rows | 4 rows | 8 rows | 9 rows | 15 rows |
+|---|---|---|---|---|---|---|---|
+| 14.9 / 13.9 | 24 / 24 | 37 / 37 | 51 / 46 | 51 / 47 | 53 / 49 | 78 / 78 | 83 / 83 |
+
+A pass of 3 to 8 rows is 1.9 to 2.0 steps (2.1 to 2.2 before): the matrices compute 8 tokens
+whatever the rows, so it is bound by them, as NVFP4's (49 to 52); 9 to 16 rows stay on the fast
+matmuls.
+
+The server, `parallel=8`, `--prompt-cache none`, `tools/bench/serve_conc.py --n 1,2,4,8
+--max-tokens 128 --reps 2` (8 different prompts of 198 tokens, streamed, started together),
+tok/s over all the requests from their sending (the first prompts' time included), the two
+repetitions; every request's reply the same text in all four configurations of a form:
+
+| form | 1 | 2 | 4 | 8 at once | a stream alone |
+|---|---|---|---|---|---|
+| GGUF `Q4_K` plain, before | 33.7, 34.0 | 44.6, 44.7 | 48.1, 50.4 | 57.2, 57.2 | 42.7, 42.7 |
+| GGUF plain, now | 34.6, 34.8 | 45.1, 45.1 | 69.1, 73.7 | 118.1, 117.9 | 44.3, 44.1 |
+| GGUF drafter, before | 44.4, 47.1 | 44.0, 44.0 | 47.8, 50.4 | 57.1, 57.1 | 64.9, 67.6 |
+| GGUF drafter, now | 44.4, 47.6 | 44.3, 44.3 | 67.8, 73.2 | 117.6, 117.6 | 64.6, 68.8 |
+| INT4 plain, before | 32.9, 33.2 | 35.0, 35.0 | 35.1, 36.3 | 45.6, 45.6 | 41.4, 41.4 |
+| INT4 plain, now | 33.4, 33.7 | 42.6, 42.7 | 58.8, 62.0 | 104.3, 104.3 | 42.2, 42.3 |
+| INT4 drafter, before | 43.8, 44.9 | 34.6, 34.6 | 34.8, 36.2 | 45.4, 45.4 | 63.5, 63.0 |
+| INT4 drafter, now | 46.2, 46.0 | 42.2, 42.2 | 58.5, 62.4 | 104.6, 104.5 | 68.4, 65.2 |
+| NVFP4 plain, before | 32.1, 32.3 | 38.8, 38.8 | 65.0, 69.2 | 114.9, 114.9 | 40.3, 40.3 |
+| NVFP4 plain, now | 32.1, 32.3 | 46.2, 46.3 | 65.0, 69.2 | 115.1, 115.0 | 40.5, 40.4 |
+| NVFP4 drafter, before | 39.4, 40.4 | 38.0, 38.0 | 64.1, 69.0 | 114.6, 114.6 | 54.8, 54.9 |
+| NVFP4 drafter, now | 39.1, 40.3 | 45.6, 45.6 | 64.1, 69.0 | 114.3, 114.4 | 54.5, 54.7 |
+
+Eight requests at once are now 2.06 times as fast for the GGUF (118 tok/s, NVFP4's 115) and
+2.29 times for INT4 (104); two at once 1.19 times for NVFP4 and 1.22 for INT4. (NVFP4's stream
+alone with its drafter, 54.5 to 54.9 tok/s in both builds here, was 61.8-62.2 in the runs of
+December 27: not pursued.)
+
+Qwen3-8B `Q4_K_M` (`rows_bench`, the other Q4_K model of the Mac's own files, the builds
+interleaved), ms a step, before / now: 1 row 9.21 / 9.13-9.14, 2 rows 16.26-16.32 /
+16.09-16.16, 3 rows 21.17-21.18 / 18.63-18.65, 4 rows 26.17-26.19 / 19.94-20.04, 8 rows
+42.33-43.48 / 24.08-26.25.
+
 ## AtomicChat's Uncensored GGUFs
 
 `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` (Apache-2.0) is llama.cpp's conversion of
@@ -1377,6 +1508,15 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   `tests/metal_families.rs`, `tests/gpu_glimmer_dflash2.rs` (also the chained rounds against
   one-token passes) and `metal::decode::tests`; see [NVFP4 rows on SIMD-group
   matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening).
+- **Q4_K's and the INT4 folder's rows on the SIMD-group matrices** (December 28, the M3
+  Ultra): the three 4-bit forms plainly and with their drafters, the server at 1 to 8 requests
+  with and without them (each request the same text in all four configurations of a form),
+  `glimmer_check --rows` (the first row its run alone at every step), `oxinfer doctor` (within
+  rounding: GGUF 0.00042 nats, INT4 0.00065, NVFP4 0.040, as before), Qwen3-8B `Q4_K_M`'s
+  rows; `tests/metal_glimmer.rs`, `tests/metal_glimmer_rows.rs` (new), the `glimmer` rows of
+  `tests/metal_families.rs`, `tests/gpu_glimmer_dflash2.rs` and `metal::decode::tests` with
+  `decode_mma_matches_single_token` (new); see [December
+  28](#q4_k-and-the-int4-folder-on-simd-group-matrices-december-28).
 - **NVFP4's exact MLP inputs and the INT4 folder's int8 steps** (December 27, shiro): both
   forms' replies, `oxinfer doctor` (within rounding), the server at 1 to 8 requests (each
   reply the one it gets alone), NVFP4 with its drafter (plain decoding's reply), the GGUF
@@ -1411,24 +1551,29 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   quantizes the row, see [NVFP4 rows on SIMD-group
   matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening)), the IQ2 matvecs at
   350-470 GB/s (bound by their grid lookups), the batched rows' cost of about one single-token
-  matvec per additional token for every format but NVFP4 (on M3-class GPUs), and the long
+  matvec per additional token for every format but NVFP4, Q4_K and Q4 (on M3-class GPUs; see
+  below), and the long
   contexts' f32 caches (half caches need a prompt attention over them without matrix units).
-- **On Metal, the rows of the other formats on the SIMD-group matrices.** NVFP4's batched rows
-  and verification are exact on them now (8 rows 52 ms for 129, 8 requests at once 114 tok/s
-  on the server), but the GGUF's and INT4's batched rows still run on the exact multi-token
-  kernels (8 at once: 57 and 46 tok/s), and their verification on the fast matmuls costs 2.0
-  steps for 3 to 8 rows: the f32 SIMD-group matrices compute 8 tokens whatever the rows, 8
-  times a step's products, so that pass is bound by them (Q4_K at 8 tokens, the 19968 x 6656
-  pair 435 us for 196 at one token). An exact Q4_K kernel on the matrices (its chunk's two
-  nibble chains of 4, eight multiply-accumulates of a half-empty k, each chunk's sums of x per
-  token computed once) would keep every row's bits and could take the server's rows to
-  NVFP4's rate; not done. NVFP4's own: 2-row steps keep the exact kernels for the gate / up
-  pairs (43 ms, the matrices' 8 tokens cost more there), the 256-row keys and values too (too
-  few threadgroups of 8 rows), and the 6656-wide rows give the four SIMD-groups of a matrix 64,
-  64, 48 and 32 chunks. The matrix kernels run only where `mma_chains` finds the
-  multiply-accumulate a fused chain, on M3-class GPUs; only an M3 Ultra was run.
-  The tiny-model tests are asked for with `OXINFER_METAL_GLIMMER_TEST=1` until another Mac
-  has run them.
+- **On Metal, the rows of the other formats on the SIMD-group matrices.** NVFP4's, Q4_K's and
+  the INT4 folder's batched rows and verification of up to 8 rows are exact on them now (8
+  requests at once on the server: 115, 118 and 104 tok/s). What is left: the other formats
+  (Q6_K, Q8_0, Q5_K, the IQ types) keep the exact multi-token kernels, about one single-token
+  matvec per additional token; a pass of 3 to 8 rows is about 2 steps whatever the format, the
+  f32 matrices computing 8 tokens whatever the rows (an 8-row step 50 to 59 ms for 24 to 26 at
+  one row), and 9 to 16 rows go on the fast matmuls as before (3.3 to 3.5 steps; the matrices
+  are not faster at 16 tokens on every shape: Glimmer's 19968 x 6656 pairs 703.9 us against
+  651.6). The INT4 folder stays 10 to 20% behind the GGUF of the same codes in batched rows
+  (its scales and offsets are arrays of their own beside the codes; its one-token matvecs at
+  470-500 GB/s, Q4_K's 630) and verifies on the fast matmuls, faster for it. NVFP4's 256-row
+  keys and values keep the exact kernels (on four copies of the SIMD-groups the matrices are
+  faster alone, 22.2 -> 14.9 us at 8 tokens, but beside the query projections, as they run in a
+  step, they cost 0.2 to 0.5 ms a step), and its 3-row steps cost as much as 4 (48.8 ms). The
+  one-token chunk of Q4_K and Q4 changed for this (see [December
+  28](#q4_k-and-the-int4-folder-on-simd-group-matrices-december-28)): only an M3 Ultra measured
+  the new one-token kernels; other Macs run the same arithmetic, their speed not measured. The
+  matrix kernels run only where `mma_chains` finds the multiply-accumulate a fused chain, on
+  M3-class GPUs; only an M3 Ultra was run. The tiny-model tests are asked for with
+  `OXINFER_METAL_GLIMMER_TEST=1` until another Mac has run them.
 - **Video.** The release's processor also takes video (frames in pairs through the same
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.
