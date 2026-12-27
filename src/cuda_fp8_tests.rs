@@ -331,3 +331,39 @@ fn fp8_experts_match_definition() {
         assert!(e < 1e-4, "{layout:?} experts: {e:.2e}");
     }
 }
+
+/// The first FP8 uploads of a backend from several threads at once (the kernels compiled by
+/// each, `OXINFER_KERNEL_CACHE=0` for no cached module), then their products and frees from
+/// those threads: each thread's results are its own matrix's.
+#[test]
+fn fp8_first_uploads_from_threads() {
+    let Some(be) = backend() else { return };
+    let (n_out, n_in, t) = (128usize, 512usize, 70usize);
+    std::thread::scope(|s| {
+        for i in 0..8u64 {
+            let be = &be;
+            s.spawn(move || {
+                assert!(be.bind());
+                let mut rng = Rng(100 + i);
+                let layout = LAYOUTS[i as usize % LAYOUTS.len()];
+                let (m, d) = fp8(layout, n_out, n_in, 0.05, &mut rng);
+                let lin = crate::model::Lin::gguf(m);
+                for round in 0..4 {
+                    let dev = be.upload(&lin.as_ref(), n_out, n_in).expect("no device copy");
+                    let x: Vec<f32> = (0..t * n_in).map(|_| rng.f()).collect();
+                    let mut y = vec![f32::NAN; t * n_out];
+                    let mut jobs = [Job {
+                        w: lin.as_ref(),
+                        dev: &dev,
+                        n_out,
+                        y: &mut y,
+                    }];
+                    assert!(be.matmul(&x, t, n_in, &mut jobs), "{layout:?}: matmul declined");
+                    let (r, mag) = reference(&d, n_out, n_in, &x, t);
+                    let e = worst(&y, &r, &mag);
+                    assert!(e < 2e-6, "thread {i} {layout:?} round {round}: {e:.2e}");
+                }
+            });
+        }
+    });
+}
