@@ -3514,7 +3514,191 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
 #endif
 // Most planes of a row (`dq8_p`; `MAX_PLANES` in `cuda_decode.rs`).
 #define MQ_PLANES 3
-template <int K, bool PAIR, bool SUM = false, int NT = MVQT, int RW = (NT == 1 ? MVQ_ROWS : MVQT_ROWS)>
+// NVFP4's sweeps over rows in planes (`mvqst_40`, `mvq3st_40`: the attention's projections in
+// Muse Glimmer's plans, whose input has no quantizer) with the integer sums on the tensor cores.
+// A block's value for a row and a token is `mvq_dot`'s, the planes' parts added in their order:
+// sum_p xd_p (d A_p + m B_p), with A_p and B_p the integer sums over its two 16s of the weights'
+// int8 values (twice the E2M1 codes) and plane p's integers. Integer sums are the same whatever
+// adds them, so here they come from `mma` (m16n8k16, s8): the planes 0 and 1 of 8 tokens as the
+// 16 rows of A, plane 2 in a second product, a 16 of 8 rows of the weights as B. Each thread
+// then holds a token's sums for two rows and makes each block's value from them with the one-row
+// kernel's float operations. That kernel's order (its lane l sums the blocks l, l + 32, ... in
+// order, then `warp_sum`'s butterfly) is kept: each thread sums its rows' blocks of 16 of those
+// lanes apart, and the 32 lanes' sums of a row and token are added at the end as the butterfly
+// adds them. So the same bits as a grid row per token (`mvqs_40`).
+//
+// A block (256 threads) takes 32 rows: warp w the rows 8 (w % 4) .. + 7 and the lanes 16 (w / 4)
+// .. + 15. The tokens' planes of x (32 blocks of each at a time, rows padded to spread the banks)
+// and the rows' weight bytes come through shared memory by cp.async, the planes' scales by
+// plain loads; the fragments of A by ldmatrix.
+// MVQS_MMA: the fewest tokens a sweep takes this kernel for (0: never; `mvqs_mma_min` in
+// `cuda.rs`): below, its products cost more than the dp4a sweep's.
+#ifndef MVQS_MMA
+#define MVQS_MMA 0
+#endif
+// Rows a block of `mvqs_mma` (`mvqst_block` in `cuda.rs`) and its threads (`mvqst_threads`).
+#ifndef MVQS_MMA_ROWS
+#define MVQS_MMA_ROWS 32
+#endif
+#define MVQS_MMA_THREADS 256
+// The block's warps: MMA_RG groups of 8 rows, each row group's lanes of the one-row kernel in
+// 8 / MMA_RG parts of MMA_LW lanes.
+#define MMA_RG (MVQS_MMA_ROWS / 8)
+#define MMA_LW (4 * MMA_RG)
+#if MVQS_MMA
+// (C = 1.5 2^23 as a float's bits: each sum s comes back as the float 1.5 2^23 + s, exactly.)
+#define MMA_MAGIC 0x4B400000
+__device__ __forceinline__ void mma_s8_16816(int* c, u32 a0, u32 a1, u32 b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
+                 : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b), "r"(MMA_MAGIC));
+}
+// The two scales of a block (bytes of sc) as `ue4m3_half` gives them, over 128: an E4M3 byte
+// shifted into a half's places is its value times 2^-8, subnormals included; 0x7f is 0.
+__device__ __forceinline__ void ue4m3_half2_128(u32 sc, float& d, float& m) {
+    u32 v = (__byte_perm(sc, 0, 0x4140) & 0x007f007fu) << 7;
+    d = (sc & 255u) == 0x7fu ? 0.f : h2f((u16)(v & 0xffffu));
+    m = ((sc >> 8) & 255u) == 0x7fu ? 0.f : h2f((u16)(v >> 16));
+}
+// 16 bytes from src (n of them: the rest of the destination zero) into shared memory.
+__device__ __forceinline__ void cp16n(void* dst, const void* src, u32 n) {
+    u32 a = (u32)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(n));
+}
+// (Shared memory: x's planes [plane][token][32 blocks + 16 bytes], their scales [plane][token][32],
+// the rows' bytes [row][32 blocks' 576 + 16]; after the loop the lanes' sums [lane][row][token].)
+#define MMA_XR (1024 + 16)
+#define MMA_WR (576 + 16)
+#define MMA_SMEM (MQ_PLANES * MVQT * MMA_XR + MQ_PLANES * MVQT * 32 * 4 + MVQS_MMA_ROWS * MMA_WR)
+// A chunk of cb blocks (up to 32) in shared memory (`mvqs_mma`): this warp's of them, np planes.
+__device__ __forceinline__ void mvqs_mma_chunk(float (&a)[2][MMA_LW], const u8* sx, const float* sd, const u8* wr, const u8* const* wsr, u32 lane,
+                                               u32 lh, u32 g, u32 tq, u32 cb, const u32* t4, u32 np) {
+    // ldmatrix rows: lane L gives matrix L / 8's row L % 8 (a token).
+    u32 lt = lane & 7, lm = lane >> 3;
+    // x0 = {p0 h0, p1 h0, p2 h0, p0 h1}, x1 = {p1 h1, p2 h1, p1 h1, p2 h1}.
+    const u8* ra = sx + ((lm < 3 ? lm : 0) * MVQT + lt) * MMA_XR + (lm < 3 ? 0 : 16);
+    const u8* rb = sx + ((1 + (lm & 1)) * MVQT + lt) * MMA_XR + 16;
+#pragma unroll
+    for (int l = 0; l < MMA_LW; l++) {
+        u32 bl = MMA_LW * lh + l;
+        if (bl < cb) {
+            u32 hb = 36 * (bl >> 1), sb = 2 * (bl & 1);
+            u32 x0[4], x1[4];
+            ldsm_x4(x0, ra + 32 * bl);
+            ldsm_x4(x1, rb + 32 * bl);
+            int s[2][MQ_PLANES][2];
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                u32 q = *(const u32*)(wr + hb + 8 * (sb + h)), lo, hi;
+                iq4_vals(q, t4, (int&)lo, (int&)hi);
+                u32 bw = tq >> 1 ? hi : lo;
+                int c0[4], c1[4];
+                mma_s8_16816(c0, h ? x0[3] : x0[0], h ? x1[0] : x0[1], bw);
+                s[h][0][0] = c0[0], s[h][0][1] = c0[1], s[h][1][0] = c0[2], s[h][1][1] = c0[3];
+                if (np > 2) {
+                    mma_s8_16816(c1, h ? x1[1] : x0[2], 0u, bw);
+                    s[h][2][0] = c1[0], s[h][2][1] = c1[1];
+                }
+            }
+            // (One block's value as `MQ<K_NVFP4>::dot` and the planes' sums make it, written with
+            // the scales over 128 and x's scales times 128, which gives every product and sum the
+            // same value: d A, m B and their sum are exact or rounded alike, being in range. d A is
+            // f_d (1.5 2^23 + A) - f_d 1.5 2^23, one fused rounding of an exact value.)
+            float xs[MQ_PLANES];
+#pragma unroll
+            for (int p = 0; p < MQ_PLANES; p++) xs[p] = sd[(p * MVQT + g) * 32 + bl] * 128.f;
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                float d, m;
+                ue4m3_half2_128(*(const unsigned short*)(wsr[i] + hb + sb), d, m);
+                float nd = -(d * 12582912.f), nm = -(m * 12582912.f);
+                float e = 0.f;
+#pragma unroll
+                for (int p = 0; p < MQ_PLANES; p++) {
+                    if ((u32)p < np) {
+                        float da = __fmaf_rn(d, __int_as_float(s[0][p][i]), nd), mb = __fmaf_rn(m, __int_as_float(s[1][p][i]), nm);
+                        float f = __fmul_rn(xs[p], __fadd_rn(da, mb));
+                        e = p ? __fadd_rn(e, f) : f;
+                    }
+                }
+                a[i][l] = __fadd_rn(a[i][l], e);
+            }
+        }
+    }
+}
+__device__ __forceinline__ void mvqs_mma(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode,
+                                         u32 r0, u32 nt, u32 np, u64 qs, u64 ds) {
+    __shared__ __align__(16) u8 sm[MMA_SMEM];
+    u8* sx = sm;
+    float* sd = (float*)(sm + MQ_PLANES * MVQT * MMA_XR);
+    u8* sw = sm + MQ_PLANES * MVQT * MMA_XR + MQ_PLANES * MVQT * 32 * 4;
+    u32 tid = threadIdx.x, lane = tid & 31, wv = tid >> 5, g = lane >> 2, tq = lane & 3, nb = n_in / 32;
+    u32 rg = wv % MMA_RG, lh = wv / MMA_RG;
+    const u64 td = n_in / 32;
+    const u32 t4[4] = {kvalues_mxfp4_w[0], kvalues_mxfp4_w[1], kvalues_mxfp4_w[2], kvalues_mxfp4_w[3]};
+    float a[2][MMA_LW];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int l = 0; l < MMA_LW; l++) a[i][l] = 0.f;
+    // (Rows past n_out read the last one's bytes; their sums are not stored.)
+    u32 nr = min((u32)MVQS_MMA_ROWS, n_out - r0);
+    for (u32 c = 0; c < nb; c += 32) {
+        u32 cb = min(32u, nb - c);
+        // x's planes: 64 pieces of 16 bytes a plane and token (cb * 2 of them).
+        for (u32 k = tid; k < np * nt * 64; k += blockDim.x) {
+            u32 pt = k >> 6, pc = k & 63, pl = pt / nt, tk = pt % nt;
+            if (pc < 2 * cb) cp16n(sx + (pl * MVQT + tk) * MMA_XR + 16 * pc, xq + pl * qs + (u64)tk * n_in + 32 * c + 16 * pc, 16);
+        }
+        // The rows' bytes: cb / 2 half-blocks of 36 bytes, in 16-byte pieces (the last one partly).
+        u32 rbytes = 18 * cb, rp = (rbytes + 15) / 16;
+        for (u32 k = tid; k < MVQS_MMA_ROWS * rp; k += blockDim.x) {
+            u32 r = k / rp, pc = k % rp;
+            const u8* src = w.q + (u64)(r0 + min(r, nr - 1)) * w.rb + 18 * (u64)c + 16 * pc;
+            cp16n(sw + r * MMA_WR + 16 * pc, src, min(16u, rbytes - 16 * pc));
+        }
+        asm volatile("cp.async.commit_group;");
+        for (u32 k = tid; k < np * nt * 32; k += blockDim.x) {
+            u32 pt = k >> 5, bl = k & 31, pl = pt / nt, tk = pt % nt;
+            if (bl < cb) sd[(pl * MVQT + tk) * 32 + bl] = xd[pl * ds + (u64)tk * td + c + bl].x;
+        }
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+        const u8* wr = sw + (8 * rg + g) * MMA_WR + 4 + 4 * (tq & 1);
+        const u8* wsr[2] = {sw + (8 * rg + 2 * tq) * MMA_WR, sw + (8 * rg + 2 * tq + 1) * MMA_WR};
+        // (One instance of the chunk: one with whole chunks of three planes besides it was slower.)
+        mvqs_mma_chunk(a, sx, sd, wr, wsr, lane, lh, g, tq, cb, t4, np);
+        __syncthreads();
+    }
+    // The lanes' sums of each row and token, then `warp_sum` as lane 0 takes it (lane l's sum and
+    // lane l + o's, o = 16, 8, 4, 2, 1), a thread a row and token.
+    float* part = (float*)sm;
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int l = 0; l < MMA_LW; l++) part[((MMA_LW * lh + l) * MVQS_MMA_ROWS + 8 * rg + 2 * tq + i) * MVQT + g] = a[i][l];
+    __syncthreads();
+    u32 row = tid / MVQT, tok = tid % MVQT;
+    if (row >= nr || tok >= nt) return;
+    static_assert(MVQS_MMA_ROWS * MVQT <= MVQS_MMA_THREADS, "a thread a row and token");
+    float e[32];
+#pragma unroll
+    for (int l = 0; l < 32; l++) e[l] = part[(l * MVQS_MMA_ROWS + row) * MVQT + tok];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+        for (int l = 0; l < o; l++) e[l] = e[l] + e[l + o];
+    float gs = e[0], gv = gs * w.f;
+    float* o = y + (u64)tok * ys + r0 + row;
+    *o = mode ? __fadd_rn(*o, __fmul_rn(gs, w.f)) : gv;
+}
+// Rows, x's planes and their tokens 16-byte aligned, for cp.async.
+__device__ __forceinline__ bool mma_aligned(const W& w, const u8* xq, u64 qs, u32 n_in) {
+    return (((u64)w.q | w.rb | (u64)xq | qs | n_in) & 15) == 0;
+}
+#endif
+// (MG: a block of `mvqs_mma`'s launch, MVQS_MMA_ROWS rows, where its operands are not aligned.)
+template <int K, bool PAIR, bool SUM = false, int NT = MVQT, int RW = (NT == 1 ? MVQ_ROWS : MVQT_ROWS), bool MG = false>
 __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
                                           u32 mode, u32 bx, u32 nt, u32 np = 1, u64 qs = 0, u64 ds = 0) {
     if constexpr (has_mvq<K>()) {
@@ -3526,8 +3710,9 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         // (A token's row: `n_in` bytes and `n_in / 32` scale pairs after the one before.)
         const u64 tq = n_in, td = n_in / 32;
         u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        u32 r0 = (bx * (blockDim.x >> 5) + warp) * RW;
-        if (r0 >= n_out) return;
+        u32 wpb = MG ? MVQS_MMA_ROWS / RW : blockDim.x >> 5;
+        u32 r0 = (bx * wpb + warp) * RW;
+        if (warp >= wpb || r0 >= n_out) return;
         u32 nb = n_in / 32;
         float a[2][RW][NT];
 #pragma unroll
@@ -3656,17 +3841,30 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         }
     }
 }
-template <int K, bool SUM = false, int NT = MVQT>
+// (MMA: `mvqs_mma`'s blocks of MVQS_MMA_ROWS rows, or the plain sweep where the operands are not
+// aligned.)
+template <int K, bool SUM = false, int NT = MVQT, bool MMA = false>
 __device__ __forceinline__ void mvq3t_body(const W& w0, const W& w1, const W& w2, const u8* xq, const float2* xd, float* y0, float* y1,
                                            float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt, u32 np = 1,
                                            u64 qs = 0, u64 ds = 0) {
-    u32 rpb = (blockDim.x >> 5) * (NT == 1 ? MVQ_ROWS : MVQT_ROWS), b0 = (n0 + rpb - 1) / rpb, b1 = (n1 + rpb - 1) / rpb, b = blockIdx.x;
+    u32 rpb = MMA ? MVQS_MMA_ROWS : (blockDim.x >> 5) * (NT == 1 ? MVQ_ROWS : MVQT_ROWS), b0 = (n0 + rpb - 1) / rpb, b1 = (n1 + rpb - 1) / rpb, b = blockIdx.x;
+    auto one = [&](const W& w, float* y, u32 n, u32 ys, u32 bm) {
+#if MVQS_MMA
+        if constexpr (MMA) {
+            if (mma_aligned(w, xq, qs, n_in)) {
+                mvqs_mma(w, xq, xd, y, n_in, n, ys, 0, bm * MVQS_MMA_ROWS, nt, np, qs, ds);
+                return;
+            }
+        }
+#endif
+        mvqt_body<K, false, SUM, NT, NT == 1 ? MVQ_ROWS : MVQT_ROWS, MMA>(w, w, xq, xd, y, n_in, n, ys, 0, bm, nt, np, qs, ds);
+    };
     if (b < b0)
-        mvqt_body<K, false, SUM, NT>(w0, w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt, np, qs, ds);
+        one(w0, y0, n0, ys0, b);
     else if (b < b0 + b1)
-        mvqt_body<K, false, SUM, NT>(w1, w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt, np, qs, ds);
+        one(w1, y1, n1, ys1, b - b0);
     else
-        mvqt_body<K, false, SUM, NT>(w2, w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt, np, qs, ds);
+        one(w2, y2, n2, ys2, b - b0 - b1);
 }
 // Up to three matvecs over one x in one launch (`mvq3_K`: the q / k / v of a layer, one format):
 // the grid's blocks are the three's `mvq_K` blocks in turn (n2 0: two), each block's sums its own
@@ -4510,6 +4708,22 @@ extern "C" __global__ void __launch_bounds__(256)
     mvf4pt_40(W w, W w2, const short* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 gelu, u32 nt) {
     mvf4_body<true, MVQT, F4PT_ROWS>(w, w2, xq, xd, y, n_in, n_out, ys, gelu, nt);
 }
+#if MVQS_MMA
+// `mvqst_40` / `mvq3st_40` on the tensor cores (`mvqs_mma`): blocks of MVQS_MMA_THREADS threads and
+// MVQS_MMA_ROWS rows, two a multiprocessor (128 registers a thread).
+extern "C" __global__ void __launch_bounds__(MVQS_MMA_THREADS, 2)
+    mvqsm_40(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 np, u64 qs, u64 ds, u32 nt) {
+    if (mma_aligned(w, xq, qs, n_in))
+        mvqs_mma(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x * MVQS_MMA_ROWS, nt, np, qs, ds);
+    else
+        mvqt_body<K_NVFP4, false, true, MVQT, MVQT_ROWS, true>(w, w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt, np, qs, ds);
+}
+extern "C" __global__ void __launch_bounds__(MVQS_MMA_THREADS, 2)
+    mvq3sm_40(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0,
+              u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) {
+    mvq3t_body<K_NVFP4, true, MVQT, true>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt, np, qs, ds);
+}
+#endif
 #endif
 #ifdef HAS_42
 KERNELS(42)

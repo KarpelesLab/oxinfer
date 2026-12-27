@@ -1476,6 +1476,49 @@ pub(crate) fn f4t_rows() -> (u32, u32) {
     })
 }
 
+/// From how many tokens NVFP4's sweeps over a step's rows in planes that are not pairs
+/// (`mvqst_40`, `mvq3st_40`: Muse Glimmer's attention projections) take their integer sums from
+/// the tensor cores (`mvqs_mma` in `inkling_cuda.cu`, `MVQS_MMA`; 0: never): each block's value
+/// and each row's sums the one-row kernel's operations in its order, so the same bits.
+/// `OXINFER_CUDA_PLANES_MMA=N` sets it (`0` keeps the dp4a sweeps).
+pub(crate) fn mvqs_mma_min() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_PLANES_MMA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MVQS_MMA_MIN)
+    })
+}
+
+/// The default of [`mvqs_mma_min`].
+const MVQS_MMA_MIN: u32 = 6;
+
+/// Rows a block of `mvqs_mma` (16 or 32: `MVQS_MMA_ROWS`); `OXINFER_CUDA_PLANES_MMA_ROWS` sets it.
+fn mvqs_mma_rows() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_PLANES_MMA_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(MVQS_MMA_ROWS, |r: u32| if r <= 16 { 16 } else { 32 })
+    })
+}
+
+/// The default of [`mvqs_mma_rows`].
+const MVQS_MMA_ROWS: u32 = 32;
+
+/// The tokens from which `mvqst_K` and `mvq3st_K` of kernel id `id` are `mvqs_mma`'s, launched in
+/// blocks of 256 threads and 32 rows (the plain sweep's 8 warps of 4 rows where the operands are
+/// not 16-byte aligned); 0: never.
+fn mvqst_mma(id: u32) -> u32 {
+    if id == crate::ggml::GgmlType::NVFP4 as u32 && mvqt_rows(id) == 4 {
+        mvqs_mma_min().min(MVQT + 1)
+    } else {
+        0
+    }
+}
+
 /// Whether decode plans read an NVFP4 MLP's quantized inputs as exact integers (`df4_x` and
 /// `mvf4*_K`) rather than in the plan's int8 planes (`dq8_p`); `OXINFER_CUDA_F4=0` keeps the
 /// planes.
@@ -1550,6 +1593,12 @@ struct GgKernels {
     pub(crate) mvft_on: bool,
     /// Rows a warp of the int8 sweeps (`MVQT_ROWS` of the module, [`mvqt_rows`]).
     pub(crate) mvqt_rows: u32,
+    /// The sweeps over rows in planes that are not pairs of at least this many tokens are NVFP4's
+    /// on the tensor cores ([`mvqs_mma_min`]; 0: none): `mvqsm_K`, `mvq3sm_K` in place of
+    /// `mvqst_K`, `mvq3st_K` ([`Self::mvqst_pick`]).
+    pub(crate) mvqst_mma: u32,
+    pub(crate) mvqsm: *mut c_void,
+    pub(crate) mvq3sm: *mut c_void,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
     /// weights (null with `mvq`).
     pub(crate) mvqt: *mut c_void,
@@ -1611,6 +1660,20 @@ struct GgKernels {
 }
 
 impl GgKernels {
+    /// The sweep over rows in planes of `nt` tokens, of one matrix or of three (`mvqst_K` or
+    /// `mvq3st_K`, or their tensor-core kernels), its rows a block and its threads.
+    pub(crate) fn mvqst_pick(&self, nt: u32, three: bool) -> (*mut c_void, u32, u32) {
+        let m = if three { self.mvq3sm } else { self.mvqsm };
+        if self.mvqst_mma > 0 && nt >= self.mvqst_mma && !m.is_null() {
+            (m, mvqs_mma_rows(), 256)
+        } else {
+            (
+                if three { self.mvq3st } else { self.mvqst },
+                self.mv_threads / 32 * self.mvqt_rows,
+                self.mv_threads,
+            )
+        }
+    }
     /// Whether the format has the int8 GEMM's kernels.
     pub(crate) fn has_gemmq(&self) -> bool {
         !self.gemmq[0].is_null() && !self.gemmqp[0].is_null() && !self.dq8_t.is_null()
@@ -2756,8 +2819,10 @@ impl CudaBackend {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_else(|| gemmq.to_string());
         let src = format!(
-            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n#define F4T_ROWS {}\n#define F4PT_ROWS {}\n{defs}{def}{}{body}\n{gemmq}",
+            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n#define MVQS_MMA {}\n#define MVQS_MMA_ROWS {}\n#define F4T_ROWS {}\n#define F4PT_ROWS {}\n{defs}{def}{}{body}\n{gemmq}",
             mvqt_rows(id),
+            mvqst_mma(id),
+            mvqs_mma_rows(),
             f4t_rows().0,
             f4t_rows().1,
             ggml_tables_src()
@@ -2827,6 +2892,15 @@ impl CudaBackend {
                     mvjr: get(format!("mvjr_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvft_on: false,
                     mvqt_rows: mvqt_rows(id),
+                    mvqst_mma: mvqst_mma(id),
+                    mvqsm: (q8 && mvqst_mma(id) > 0)
+                        .then(|| get(format!("mvqsm_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
+                    mvq3sm: (q8 && mvqst_mma(id) > 0)
+                        .then(|| get(format!("mvq3sm_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
                     mvpft: get(format!("mvpft_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqpt: q8.then(|| get(format!("mvqpt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
@@ -11774,6 +11848,166 @@ mod tests {
         }
     }
 
+    /// NVFP4's sweeps over rows in planes (`dq8_p`; `mvqst_40`, `mvq3st_40`, on the tensor cores
+    /// unless `OXINFER_CUDA_PLANES_MMA=0`) give every token the bits of a grid row per token
+    /// (`mvqs_40`, `mvq3s_40`), in 1 to 3 planes, storing and adding, with a factor, over rows that
+    /// leave partial warps and a partial chunk of 32 blocks.
+    #[test]
+    fn nvfp4_plane_sweeps_match_rows() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        // (Rows of 1280 values are 16-byte aligned, for the tensor-core sweeps; of 1088 they are
+        // not, and take the plain sweep in the same blocks.)
+        for n_in in [1280usize, 1088] {
+            nvfp4_plane_sweeps(&be, n_in);
+        }
+    }
+
+    fn nvfp4_plane_sweeps(be: &CudaBackend, n_in: usize) {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let t = 11usize;
+        let ns = [100usize, 24, 40];
+        let mut seed = 17;
+        let mut x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 3.0).collect();
+        // (Blocks of zeros, of tiny and of large values.)
+        x[32..64].fill(0.0);
+        for v in &mut x[n_in..n_in + 32] {
+            *v *= 1e-6;
+        }
+        for v in &mut x[2 * n_in + 64..2 * n_in + 96] {
+            *v *= 1e4;
+        }
+        let kind = GgmlType::NVFP4;
+        let cws: Vec<CudaWeight> = ns
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let bytes = random_blocks(kind, n * n_in / kind.block_size(), &mut seed);
+                let mut m = GgufMatrix::from_bytes(kind, &bytes, n, n_in).unwrap();
+                if i == 1 {
+                    m.set_factor(1.9).unwrap();
+                }
+                be.upload_weight(&WeightRef::Gguf(&m)).unwrap()
+            })
+            .collect();
+        let (k, _) = Wg::of(&cws[0]).unwrap();
+        let ws: Vec<Wg> = cws.iter().map(|c| Wg::of(c).unwrap().1).collect();
+        assert!(!k.dq8_p.is_null() && !k.mvqs.is_null() && !k.mvqst.is_null() && !k.mvq3s.is_null() && !k.mvq3st.is_null());
+        let ys = 128u32;
+        let y0: Vec<f32> = (0..3 * t * ys as usize).map(|_| rnd(&mut seed)).collect();
+        let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+        let (mut dy, mut xq, mut xd) = (0u64, 0u64, 0u64);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, y0.len() * 4) }, 0);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq, 3 * t * n_in) }, 0);
+        assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd, 3 * t * n_in / 32 * 8) }, 0);
+        let (ni, tt, no_flag) = (n_in as u32, t as u32, 0u64);
+        let (qs, ds) = ((n_in * t) as u64, (n_in / 32 * t) as u64);
+        let rows = k.mv_threads / 32;
+        for np in 1u32..=3 {
+            let mut a = [
+                &dx as *const _ as *mut c_void,
+                &ni as *const _ as *mut c_void,
+                &ni as *const _ as *mut c_void,
+                &xq as *const _ as *mut c_void,
+                &xd as *const _ as *mut c_void,
+                &no_flag as *const _ as *mut c_void,
+                &np as *const _ as *mut c_void,
+                &qs as *const _ as *mut c_void,
+                &ds as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(k.dq8_p, ((ni / 32).div_ceil(8), tt), 256, &mut a));
+            // A grid row per token (sweep false) or sweeps of up to `MVQT` tokens; `three`: the
+            // three matrices in one launch (`mvq3s` / `mvq3st`), else the first alone.
+            let run = |sweep: bool, three: bool, mode: u32| -> Vec<f32> {
+                assert!(be.htod(dy, &y0));
+                let step = if sweep { MVQT } else { tt };
+                for j0 in (0..tt).step_by(step as usize) {
+                    let nt = if sweep { (tt - j0).min(MVQT) } else { 1 };
+                    let (xq, xd) = (xq + (j0 * ni) as u64, xd + (j0 * (ni / 32) * 8) as u64);
+                    let y: Vec<u64> = (0..3).map(|i| dy + 4 * ((i * tt + j0) * ys) as u64).collect();
+                    let pick = |three: bool| {
+                        if sweep {
+                            k.mvqst_pick(nt, three)
+                        } else {
+                            (if three { k.mvq3s } else { k.mvqs }, rows, k.mv_threads)
+                        }
+                    };
+                    let gy = if sweep { 1 } else { tt };
+                    if three {
+                        let (n0, n1, n2) = (ns[0] as u32, ns[1] as u32, ns[2] as u32);
+                        let (f, r, th) = pick(true);
+                        let blocks = [n0, n1, n2].iter().map(|n| n.div_ceil(r)).sum::<u32>();
+                        let mut a = [
+                            &ws[0] as *const _ as *mut c_void,
+                            &ws[1] as *const _ as *mut c_void,
+                            &ws[2] as *const _ as *mut c_void,
+                            &xq as *const _ as *mut c_void,
+                            &xd as *const _ as *mut c_void,
+                            &y[0] as *const _ as *mut c_void,
+                            &y[1] as *const _ as *mut c_void,
+                            &y[2] as *const _ as *mut c_void,
+                            &ni as *const _ as *mut c_void,
+                            &n0 as *const _ as *mut c_void,
+                            &n1 as *const _ as *mut c_void,
+                            &n2 as *const _ as *mut c_void,
+                            &ys as *const _ as *mut c_void,
+                            &ys as *const _ as *mut c_void,
+                            &ys as *const _ as *mut c_void,
+                            &np as *const _ as *mut c_void,
+                            &qs as *const _ as *mut c_void,
+                            &ds as *const _ as *mut c_void,
+                            &nt as *const _ as *mut c_void,
+                        ];
+                        assert!(be.launch(f, (blocks, gy), th, &mut a));
+                    } else {
+                        let no = ns[0] as u32;
+                        let mut a = [
+                            &ws[0] as *const _ as *mut c_void,
+                            &xq as *const _ as *mut c_void,
+                            &xd as *const _ as *mut c_void,
+                            &y[0] as *const _ as *mut c_void,
+                            &ni as *const _ as *mut c_void,
+                            &no as *const _ as *mut c_void,
+                            &ys as *const _ as *mut c_void,
+                            &mode as *const _ as *mut c_void,
+                            &np as *const _ as *mut c_void,
+                            &qs as *const _ as *mut c_void,
+                            &ds as *const _ as *mut c_void,
+                            &nt as *const _ as *mut c_void,
+                        ];
+                        let (f, r, th) = pick(false);
+                        assert!(be.launch(f, (no.div_ceil(r), gy), th, &mut a));
+                    }
+                }
+                let mut y = vec![0f32; y0.len()];
+                assert!(be.dtoh(&mut y, dy));
+                y
+            };
+            for (three, mode) in [(false, 0), (false, 1), (true, 0)] {
+                let (g, s) = (run(false, three, mode), run(true, three, mode));
+                let n = g.iter().zip(&s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(
+                    n, 0,
+                    "n_in {n_in}, np {np}, three {three}, mode {mode}: {n} values of the sweeps differ from the grid rows'"
+                );
+                let set = g.iter().zip(&y0).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let want = if three { ns.iter().sum::<usize>() } else { ns[0] } * t;
+                assert!(
+                    set + 4 >= want,
+                    "np {np}, three {three}, mode {mode}: {set} values written of {want}"
+                );
+            }
+        }
+        for c in &cws {
+            be.free_weight(c);
+        }
+        unsafe {
+            for b in [dx, dy, xq, xd] {
+                be.cu.cuMemFree_v2(b);
+            }
+        }
+    }
+
     /// The NVFP4 matvecs of Muse Glimmer's MLPs (the 19968 x 6656 gate / up pair, the 6656 x
     /// 19968 down projection) over 1 to 8 tokens of quantized inputs: in three int8 planes
     /// (`dq8_p`, `mvqps_K` / `mvqs_K` a grid row per token, `mvqpst_K` / `mvqst_K` sweeps) and as
@@ -11873,14 +12107,13 @@ mod tests {
                         &ds as *const _ as *mut c_void,
                         &nt as *const _ as *mut c_void,
                     ]);
-                    let f = match (pair, sweep) {
-                        (true, true) => k.mvqpst,
-                        (true, false) => k.mvqps,
-                        (false, true) => k.mvqst,
-                        (false, false) => k.mvqs,
+                    let (f, rows, th) = match (pair, sweep) {
+                        (true, true) => (k.mvqpst, k.mv_threads / 32 * k.mvqt_rows, k.mv_threads),
+                        (true, false) => (k.mvqps, k.mv_threads / 32, k.mv_threads),
+                        (false, true) => k.mvqst_pick(t, false),
+                        (false, false) => (k.mvqs, k.mv_threads / 32, k.mv_threads),
                     };
-                    let rows = k.mv_threads / 32 * if sweep { k.mvqt_rows } else { 1 };
-                    assert!(be.launch(f, (no.div_ceil(rows), if sweep { 1 } else { t }), k.mv_threads, &mut a));
+                    assert!(be.launch(f, (no.div_ceil(rows), if sweep { 1 } else { t }), th, &mut a));
                 };
                 let f4 = |i: usize| {
                     let (w, w2) = wsel(i);

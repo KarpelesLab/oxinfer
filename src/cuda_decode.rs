@@ -8155,10 +8155,12 @@ impl CudaPlan<'_> {
                         let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
                         let at = |y: u64, s: u32| y + 4 * (j0 * s) as u64;
                         let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
+                        let (f3, rb, th) = k.mvqst_pick(nt, true);
+                        let blocks_t: u32 = n.iter().map(|&m| m.div_ceil(rb)).sum();
                         be.launch(
-                            k.mvq3st,
+                            f3,
                             (blocks_t, 1),
-                            k.mv_threads,
+                            th,
                             &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, np, qs, ds, nt],
                         )
                     })
@@ -8625,7 +8627,7 @@ impl CudaPlan<'_> {
             let sweep = t > 1 && !few && mvqt_on() && !k.mvqst.is_null() && !k.mvqpst.is_null();
             let (step, gy) = if sweep { (super::MVQT, 1) } else { (t, t) };
             let (fp, f1) = if sweep { (k.mvqpst, k.mvqst) } else { (k.mvqps, k.mvqs) };
-            let rows_s = if sweep { rows * k.mvqt_rows } else { rows };
+            let rows_p = if sweep { rows * k.mvqt_rows } else { rows };
             return (fresh
                 || be.launch(
                     k.dq8_p,
@@ -8643,16 +8645,19 @@ impl CudaPlan<'_> {
                     match w2 {
                         Some(w2) => be.launch(
                             fp,
-                            (n_out.div_ceil(rows_s), gy),
+                            (n_out.div_ceil(rows_p), gy),
                             k.mv_threads,
                             &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
                         ),
-                        None => be.launch(
-                            f1,
-                            (n_out.div_ceil(rows_s), gy),
-                            k.mv_threads,
-                            &mut args![w, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
-                        ),
+                        None => {
+                            let (f, rs, th) = if sweep { k.mvqst_pick(nt, false) } else { (f1, rows, k.mv_threads) };
+                            be.launch(
+                                f,
+                                (n_out.div_ceil(rs), gy),
+                                th,
+                                &mut args![w, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
+                            )
+                        }
                     }
                 });
         }
