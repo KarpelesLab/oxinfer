@@ -711,8 +711,12 @@ the same first sentence), and perplexity as above:
 | AtomicChat's unedited `:Q4_K_M`, llama.cpp | | 7.9196 | |
 | Meta's `:Q4_K`, llama.cpp | | 7.9442 | |
 
+**`:Q8_0` (29.61 GB) in use** (December 27): served on an RTX PRO 6000 (96 GB) with CUDA,
+nine chat requests from one client, each answered: 70 to 1,406 tokens a reply, 41 to 116 tok/s
+a request (49.6 over the 1,406-token one). Not compared with llama.cpp.
+
 **Not run with their weights:** `:IQ2_XXS`, `:IQ2_XS`, `:IQ2_S`, `:IQ2_M`, `:IQ3_XXS`,
-`:IQ3_S`, `:IQ4_XS`, `:Q2_K`, `:Q3_K_M`, `:Q5_K_M`, `:Q6_K`, `:Q8_0`, `:AD-IQ2_XXXXS` and the
+`:IQ3_S`, `:IQ4_XS`, `:Q2_K`, `:Q3_K_M`, `:Q5_K_M`, `:Q6_K`, `:AD-IQ2_XXXXS` and the
 four RCO builds. Their headers, sparse loads and sampled rows are checked (above), and the
 merge is checked on `:Q8_0`'s rows.
 
@@ -781,4 +785,4 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   "as stored").
 - **AtomicChat's Uncensored GGUFs on Metal and on a DGX Spark.** They were run on shiro (CUDA
   and its CPU) only. The Sparks did the header and row checks, but could not fetch the
-  weights in time. Of the 20 model files, 17 were not run with their weights.
+  weights in time. Of the 20 model files, 16 were not run with their weights.
