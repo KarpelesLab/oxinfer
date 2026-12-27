@@ -335,15 +335,68 @@ draft's chance from its probability under the drafter, calibrated online). Two c
 
 ### The default
 
-`draft=auto` stays off by default. The drafter now wins on every single-request run above but
-one: NVFP4 on Metal, 5% under plain decoding. With several requests at once on the Spark's
-server (below, [Speed](#speed)) it loses 2 to 7%: rows of several requests decode plainly,
-batched, and the drafter's prompt passes still read the features for it and fill its
-context. And on a discrete CUDA card a drafter is not taken unasked whatever the model
-(`Backend::prefers_plain_decode`), which Glimmer's numbers on shiro now argue against. The
-proposal: the drafter by default for Muse Glimmer's GGUF, INT4 and bf16 forms on every
-device, and for NVFP4 where its passes of several rows are cheap (CUDA), once a server's
-prompts under load skip its features.
+`draft=auto` stays off by default: it downloads a drafter of 1.5 to 3 GB beside the model (the
+`-assistant` folder, or a `dflash-*.gguf` the GGUF's repository holds), which is the user's
+choice to make. What the measurements say about making it the default:
+
+**One request at a time**, the drafter wins on every run [above](#measured) but one, NVFP4 on
+Metal (5% under plain decoding, where no round can win and the policy declines to draft): 2.3 to
+2.8 times plain decoding for the GGUF forms on an RTX PRO 6000, 1.17 times for NVFP4 there, 2.7
+(GGUF) and 2.1 (NVFP4) times on a DGX Spark, 1.9 times for the GGUF and INT4 forms on an M3
+Ultra.
+
+**Several requests at once.** Replies of requests that decode together are batched plain steps
+(a reply hands over to them once another request is in the model's group), so the drafter cannot
+help there; it cost 2 to 7% of the server's throughput on the Spark, most of it in the prompts:
+a prompt read while others decoded still computed the target's features for the drafter and
+filled its context, which that request then never used. Two paths read a prompt: its parts
+between the engine's cuts (`Lm::prefill_only`: the head the conversations share, the prompt but
+its last token) and its last token (with the reply). A prompt that comes while the model's group
+has other requests now reads both on the target alone (`DsparkDecoder::prefill_plain`: the same
+passes with no layer captured and no context pass of the drafter; its last token a row of the
+others' next step, as plain decoding's), and its tokens wait, with the passes they were read in,
+for the next prompt of the session that drafts, which runs them again for the features
+(`drafting()` is false until then). The shared head keeps its features whoever reads it: the
+session's next requests find it, and running it again later costs a pass of the target where
+computing its features at the first read costs only their capture (Muse Glimmer's template head
+is 149 of this prompt's 198 tokens; without that, one request after eight had its first token at
+0.17 s for 0.10). `OXINFER_DRAFT_PLAIN_PROMPTS=0` computes the features as before.
+
+The server on shiro's RTX PRO 6000 (December 27; Meta's `:Q4_K` GGUF and its `dflash` drafter,
+`draft=auto` or `none`, `parallel=8`, `--prompt-cache none`, prompt lookup on;
+`tools/bench/serve_conc.py --n 1,2,4,8 --max-tokens 128 --reps 2`, 8 different prompts of 198
+tokens, streamed, started together; three rounds of the three servers in turn, tok/s over all the
+requests, the median of six and their range; the card shared with the machine's live server,
+idle while these ran). Every reply is the same text in all three:
+
+| requests at once | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| plain | 99.8 (99.1 to 101.6) | 158.8 (158.3 to 159.5) | 272.5 (268.7 to 273.0) | 406.3 (405.3 to 408.5) |
+| the drafter, features for every prompt (`OXINFER_DRAFT_PLAIN_PROMPTS=0`) | 153.6 (135.8 to 167.9) | 155.2 (154.3 to 156.0) | 262.1 (260.0 to 264.0) | 383.4 (380.3 to 384.4) |
+| the drafter now | 155.9 (137.9 to 169.4) | 156.2 (153.6 to 158.0) | 268.6 (264.2 to 271.7) | 403.1 (401.1 to 405.2) |
+| first token at (median): plain / before / now | 0.074 / 0.098 / 0.100 s | 0.102 / 0.125 / 0.117 s | 0.162 / 0.229 / 0.188 s | 0.296 / 0.395 / 0.319 s |
+
+So the drafter's cost under load went from 2.3 / 3.8 / 5.6% of plain decoding's throughput at
+2 / 4 / 8 requests to 1.6 / 1.4 / 0.8%, and one request alone keeps its 1.56 times plain
+decoding's throughput (176 tok/s a stream after its first token, for 105). (At 2 requests the first one still drafts until the second is in
+the group, then hands over.) The Spark was not measured again: its copies of the Glimmer
+weights were gone and the line there is slow (the 2 to 7% above is before this change; its
+prompts' passes cost more of a step there, so the gain should be larger).
+
+**Where it could be the default**, then: Muse Glimmer's GGUF, INT4 and bf16 forms on every
+device (CUDA cards, the Spark's GB10, Metal), and NVFP4 on CUDA (discrete and the GB10) but not
+on Metal, where its rounds lose. What it costs is the drafter's download and memory (1.5 to 3
+GB) and, under load, about 1% of the throughput.
+
+**`Backend::prefers_plain_decode`**, which on a discrete CUDA card declines every speculative
+default unasked (MTP heads, DSpark drafters) for every model, does not hold for Muse Glimmer: its
+premise is drafts that run on the host (Qwen3.5-9B's MTP drafted on the CPU, 32 tok/s for 111
+plainly on an RTX 5080; Qwen3-4B's DSpark draft, 140 for 173), and Glimmer's DFlash-2 block runs
+on the device's plans, 2.3 to 2.8 times plain decoding on shiro for the GGUF forms and 1.17 times
+for NVFP4. Asked for (`draft=auto`) it is used, so the rule only decides the default; it would
+have to become a per-drafter rule (a drafter whose passes run on the device's plans is not
+declined) before `draft=auto` could be Glimmer's default on a discrete card. It is left as it is
+here.
 
 ## Devices
 
