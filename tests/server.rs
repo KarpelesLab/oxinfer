@@ -4685,6 +4685,85 @@ fn qwen_drafts_concurrent_chats_match_alone() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Muse Glimmer with its DFlash-2 drafter (the tiny bf16 pair): four requests at once, each
+/// started while the ones before it decode (`parallel=4`: their replies handed over to plain
+/// steps, batched), each get the reply they get alone (`parallel=1`), at temperature 0, and so
+/// does the next turn of each conversation, whose prompt pass first gives the draft the context
+/// of the plain turn before it.
+#[test]
+fn glimmer_drafts_concurrent_chats_match_alone() {
+    use oxinfer::glimmer::tiny;
+    let dir = oxinfer::testdir::path("glimmer-server-parallel");
+    let _ = std::fs::remove_dir_all(&dir);
+    tiny::write_tiny(&dir, &tiny::tiny_config(tiny::TINY_VOCAB, json!({}))).unwrap();
+    let draft = dir.join("dspark-draft");
+    tiny::write_tiny_draft(&draft, &tiny::tiny_draft_config(tiny::TINY_VOCAB), tiny::DraftForm::Bf16).unwrap();
+    let prompts: Vec<String> = (0..4)
+        .map(|i| format!("Request {i}. {} Tell me about it.", "The river and the lantern. ".repeat(6 * i + 1)))
+        .collect();
+    let replies = |s: &http::Running, at_once: bool| -> Vec<[Value; 2]> {
+        let addr = s.addr();
+        let ask = move |messages: Value| {
+            let req = json!({"model": "g", "messages": messages, "temperature": 0, "max_tokens": 120, "return_token_ids": true});
+            let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
+            assert_eq!(st, 200, "{body}");
+            let v = json_of(&body);
+            (v["choices"][0]["token_ids"].clone(), v["choices"][0]["message"]["content"].clone())
+        };
+        let first = |p: String| json!([{"role": "user", "content": p}]);
+        let firsts: Vec<(Value, Value)> = if at_once {
+            // (The later ones while the first decodes.)
+            let hs: Vec<_> = prompts
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, p)| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(30 * i as u64));
+                        ask(first(p))
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        } else {
+            prompts.iter().cloned().map(|p| ask(first(p))).collect()
+        };
+        prompts
+            .iter()
+            .zip(firsts)
+            .map(|(p, (ids, text))| {
+                let next = json!([{"role": "user", "content": p}, {"role": "assistant", "content": text},
+                    {"role": "user", "content": "And tomorrow?"}]);
+                [ids, ask(next).0]
+            })
+            .collect()
+    };
+    let models = |parallel: usize| {
+        format!(
+            "model=g={0},device=cpu,draft={1},draft_fixed=on,draft_device=cpu,parallel={parallel}",
+            dir.display(),
+            draft.display()
+        )
+    };
+    let s = serve(&models(4));
+    let together = replies(&s, true);
+    s.stop().unwrap();
+    let s = serve(&models(1));
+    let alone = replies(&s, false);
+    s.stop().unwrap();
+    for (i, (t, a)) in together.iter().zip(&alone).enumerate() {
+        for turn in 0..2 {
+            assert!(
+                a[turn].as_array().is_some_and(|x| !x.is_empty()),
+                "request {i}, turn {turn}: {}",
+                a[turn]
+            );
+            assert_eq!(t[turn], a[turn], "request {i}, turn {turn}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Replaces `dir/adapter` with a new PEFT folder the way a trainer does: written beside it, then
 /// renamed into place.
 fn put_adapter(profile: &std::path::Path, seed: u64) {
