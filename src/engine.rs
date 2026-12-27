@@ -1775,9 +1775,25 @@ mod pool_slots;
 pub use pool_slots::{EnginePool, IdleCache, PoolGuard, default_cache_budget};
 
 impl Lm {
+    /// Whether the session holds positions its drafter has not seen (a plain turn, a prompt
+    /// read beside other requests) and cannot be written to a snapshot now: a restored session
+    /// keeps no checkpoint to go back to where they start, which the next prompt that drafts
+    /// needs (Gemma's sessions cut back to any position, and keep them in their snapshots).
+    fn snapshot_blocked(&self) -> bool {
+        use crate::snapshot::SessionState;
+        match self {
+            Lm::QwenMtp { dec } => !dec.sees_all(),
+            Lm::QwenDspark { dec } => !dec.drafting() && !dec.sess.truncatable(),
+            Lm::Inkling2Dspark { dec } => !dec.drafting(),
+            _ => false,
+        }
+    }
     /// Writes the decoding state to a snapshot ([`crate::snapshot`]).
     fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
         use crate::snapshot::SessionState;
+        if self.snapshot_blocked() {
+            bail!("no snapshot of positions the drafter has not seen (a plain turn, a prompt read beside other requests)");
+        }
         match self {
             Lm::Gemma { sess, .. } => sess.write_state(w),
             Lm::Qwen { sess, .. } => sess.write_state(w),
@@ -2063,27 +2079,47 @@ impl Lm {
     /// Runs `ids` into the cache without generating, the soft tokens `over` (positions in
     /// `ids`) in place of their placeholders. `head`: the tokens are (part of) the head the
     /// conversations of the system prompt share, which the next requests of the session find
-    /// in it, so a drafter's features of it are computed whoever reads it.
-    fn prefill_only(&mut self, ids: &[u32], chunk: usize, over: &[(usize, Vec<f32>)], head: bool) -> Result<()> {
+    /// in it, so a drafter's features of it are computed whoever reads it. `max_cps`: the
+    /// checkpoints a session that keeps them may hold, one of where a part read without a
+    /// drafter's features starts taken (see below; 0: none taken).
+    fn prefill_only(&mut self, ids: &[u32], chunk: usize, over: &[(usize, Vec<f32>)], head: bool, max_cps: usize) -> Result<()> {
+        use crate::snapshot::SessionState;
+        // A part read beside other requests, whose reply decodes plainly with theirs: the
+        // drafter's features (MTP: the layer's rows) wait for a prompt that drafts, which runs
+        // the part again in its passes from where it starts (by a cut back, or through a
+        // checkpoint there; None when the session has no way back there: the features now).
+        let plain = over.is_empty() && !head && crate::dspark::plain_prompts() && crate::batch::contended();
         match self {
             Lm::Gemma { model, sess, .. } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Qwen { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
-            Lm::QwenMtp { dec } => drop(dec.prefill_mm(ids, chunk, over)),
-            Lm::QwenDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
+            Lm::QwenMtp { dec } => {
+                if !plain || dec.prefill_plain(ids, chunk, max_cps).is_none() {
+                    drop(dec.prefill_mm(ids, chunk, over))
+                }
+            }
+            Lm::QwenDspark { dec } => {
+                let back = dec.sess.truncatable();
+                let plain = plain && (back || dec.sess.checkpointable());
+                if !plain || dec.prefill_plain_checkpointed(ids, chunk, max_cps, back).is_none() {
+                    drop(dec.prefill_mm(ids, chunk, over))
+                }
+            }
             // (Read beside other requests: its reply decodes plainly with theirs, and the draft's
             // features wait for a prompt that drafts, see `Engine`'s replies. Not the shared
             // head: the session's next requests keep it, and running it again later for its
             // features costs a pass of the target where computing them now costs their capture:
             // Muse Glimmer's 149-token template head on an RTX PRO 6000, one request after
             // eight, 0.17 s to its first token for 0.10.)
-            Lm::GemmaDspark { dec } if over.is_empty() && !head && crate::dspark::plain_prompts() && crate::batch::contended() => {
-                drop(dec.prefill_plain(ids, chunk))
-            }
+            Lm::GemmaDspark { dec } if plain => drop(dec.prefill_plain(ids, chunk)),
             Lm::GemmaDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Inkling2 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::DeepSeek4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Glm5 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
-            Lm::Inkling2Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
+            Lm::Inkling2Dspark { dec } => {
+                if !plain || dec.prefill_plain_checkpointed(ids, chunk, max_cps, false).is_none() {
+                    drop(dec.prefill_mm(ids, chunk, over))
+                }
+            }
             Lm::DeepSeek4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Mistral4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Mistral4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
@@ -4390,6 +4426,10 @@ impl Engine {
             return Ok(false);
         }
         let Some(pc) = &self.pcache else { return Ok(false) };
+        // (Positions the drafter has not seen: the next prompt that drafts runs them again.)
+        if self.lm.snapshot_blocked() {
+            return Ok(false);
+        }
         let toks = self.session_tokens();
         let truncatable = self.lm.truncatable();
         let media = self.session_media();
@@ -6376,15 +6416,26 @@ impl PendingTurn {
                     dec.sess.add_vision_span(base + p, gh, gw);
                 }
                 dec.sess.iv.gen_from = base + ids.len() - 1;
-                let logits = dec.prefill_mm(&ids, chunk, &overrides);
-                st.prefill_secs = t0.elapsed().as_secs_f64();
-                let max = limit(dec.sess.pos);
                 // (A session with recurrent layers goes back to a plain turn's start through a
                 // checkpoint there, one more than the prompt's.)
                 let cps = *checkpoints + 1 + usize::from(*checkpoints > 0);
+                // A prompt read while other requests decode decodes plainly, batched with them:
+                // the main model alone, without the layer's rows (which the next prompt that
+                // drafts computes, `MtpDecoder::prefill_plain`), its last token a row of their
+                // next step.
+                let plain = overrides.is_empty() && crate::dspark::plain_prompts() && crate::batch::contended();
+                let (logits, _row) = match plain.then(|| dec.prompt_row_plain(&ids, cps)).flatten() {
+                    Some(r) => r,
+                    None => match plain.then(|| dec.prefill_plain(&ids, chunk, cps)).flatten() {
+                        Some(l) => (l, None),
+                        None => (dec.prefill_mm(&ids, chunk, &overrides), None),
+                    },
+                };
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(dec.sess.pos);
                 if max == 0 {
                     empty(0.0)
-                } else if crate::batch::contended() || !dec.drafting() {
+                } else if crate::batch::contended() || !dec.drafting() || !dec.sees_all() {
                     // Other requests decoding on the model: plain steps, batched with theirs.
                     let at = dec.plain_turn(cps);
                     let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
@@ -6451,18 +6502,28 @@ impl PendingTurn {
                     dec.sess.add_vision_span(base + p, gh, gw);
                 }
                 dec.sess.iv.gen_from = base + ids.len() - 1;
-                let logits = dec.prefill_mm(&ids, chunk, &overrides);
-                st.prefill_secs = t0.elapsed().as_secs_f64();
-                let max = limit(dec.sess.pos);
                 // The next prompt goes back to a plain turn's start for the draft's features:
                 // by cutting the session back, or (recurrent layers: Qwen3.5 / 3.6 / 3.8)
                 // through a checkpoint taken there, one more than the prompt's. A session that
                 // does neither (Qwen4-Exp's) keeps its rounds.
                 let cps = *checkpoints + 1 + usize::from(*checkpoints > 0);
-                let plain_ok = crate::snapshot::SessionState::truncatable(&dec.sess) || dec.sess.checkpointable();
+                let back = crate::snapshot::SessionState::truncatable(&dec.sess);
+                let plain_ok = back || dec.sess.checkpointable();
+                // As Gemma's below: a prompt read while other requests decode without the
+                // draft's features, from a position the next prompt that drafts goes back to.
+                let plain = plain_ok && overrides.is_empty() && crate::dspark::plain_prompts() && crate::batch::contended();
+                let (logits, _row) = match plain.then(|| dec.prompt_row_plain_checkpointed(&ids, cps, back)).flatten() {
+                    Some(r) => r,
+                    None => match plain.then(|| dec.prefill_plain_checkpointed(&ids, chunk, cps, back)).flatten() {
+                        Some(l) => (l, None),
+                        None => (dec.prefill_mm(&ids, chunk, &overrides), None),
+                    },
+                };
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(dec.sess.pos);
                 if max == 0 {
                     empty(0.0)
-                } else if plain_ok && crate::batch::contended() {
+                } else if plain_ok && (crate::batch::contended() || !dec.drafting()) {
                     // Other requests decoding on the model: plain steps, batched with theirs.
                     let at = dec.plain_turn_checkpointed(cps);
                     let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
@@ -6514,15 +6575,23 @@ impl PendingTurn {
                 }
             }
             Lm::Inkling2Dspark { dec } => {
-                let logits = dec.prefill_mm(&ids, chunk, &overrides);
-                st.prefill_secs = t0.elapsed().as_secs_f64();
-                let max = limit(dec.sess.pos);
                 // (The session cannot cut back to a plain turn's start: a checkpoint there, one
                 // more than the prompt's.)
                 let cps = *checkpoints + 1 + usize::from(*checkpoints > 0);
+                // As Qwen's above, a checkpoint of where the prompt starts.
+                let plain = overrides.is_empty() && crate::dspark::plain_prompts() && crate::batch::contended();
+                let (logits, _row) = match plain.then(|| dec.prompt_row_plain_checkpointed(&ids, cps, false)).flatten() {
+                    Some(r) => r,
+                    None => match plain.then(|| dec.prefill_plain_checkpointed(&ids, chunk, cps, false)).flatten() {
+                        Some(l) => (l, None),
+                        None => (dec.prefill_mm(&ids, chunk, &overrides), None),
+                    },
+                };
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(dec.sess.pos);
                 if max == 0 {
                     empty(0.0)
-                } else if crate::batch::contended() {
+                } else if crate::batch::contended() || !dec.drafting() {
                     // As Qwen's above.
                     let at = dec.plain_turn_checkpointed(cps);
                     let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));
@@ -11260,7 +11329,7 @@ mod tests {
                 let mut f = load("exact");
                 let mut at = 0;
                 for &c in &cuts {
-                    f.lm.prefill_only(&ids[at..c], f.prefill_chunk, &[], false).unwrap();
+                    f.lm.prefill_only(&ids[at..c], f.prefill_chunk, &[], false, 0).unwrap();
                     f.history.extend_from_slice(&ids[at..c]);
                     at = c;
                 }
