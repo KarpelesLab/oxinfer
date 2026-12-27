@@ -424,6 +424,106 @@ Deviations on Metal, plainly:
 - The bf16 form's CPU figures are those of the four prompts only (no long prompt, no
   drafter run on the CPU).
 
+### Decode, rows and long contexts, December 27
+
+The same Mac Studio (M3 Ultra, 96 GB), its live server idle beside the runs, the `ci`
+profile. Each pair below ran interleaved (the build before these changes, `32f919b3`, then
+the build after, twice or three times); the GPU time is the median per chained pass
+(`OXINFER_METAL_TRACE=1`), the replies were greedy 200-token ones to the same prompt.
+
+| form | GPU per pass, before / after | decode tok/s, before / after | reply |
+|---|---|---|---|
+| GGUF `Q4_K` | 25628-25654 / 23783-23822 us | 39.0 / 41.9-42.0 | the same |
+| INT4 | 25194-25237 / 24156-24349 us | 39.6-39.7 / 41.0-41.3 | the same |
+| NVFP4 | 26577-26614 / 25649-25671 us | 37.5-37.6 / 38.9 | parts at a near tie (see below) |
+| Uncensored `:Q4_K_M` | 27360-27368 / 25364-25596 us | 36.5 / 39.0 | the same |
+| Uncensored `:Q8_0` | 40592-40673 / 39951 us (one clean pair) | 24.6 / 25.0 | the same |
+| Uncensored `:AD-IQ2_V2` | one step at a time / 20712-21131 us | 40.8 / 47.3-48.2 | the same |
+
+A decoded token reads 14.9 GB of the 4-bit forms (16.2 GB of `:Q4_K_M`, 28.2 GB of
+`:Q8_0`, 6.8 GB of `:AD-IQ2_V2`). Where a pass went, before the changes (`Q4_K`, short
+context; `OXINFER_DEC_ONLY` leaves kinds of ops out of the passes, timing only):
+
+| what the pass ran | GPU per pass |
+|---|---|
+| the matvecs alone, no barriers (14.9 GB at 730 GB/s) | 20.4 ms |
+| and the barriers between them | 22.3 ms |
+| and the norms | 24.4 ms |
+| everything (the attention, 0.95 ms) | 25.5 ms |
+
+`OXINFER_DEC_PROFILE=N` (new) runs each op of a decode step in a command buffer of its own
+and prints the GPU time and GB/s per kind of op every N steps. The 19968 x 6656 gate / up
+pairs ran at 720-730 GB/s, the 6656 x 19968 down projections at 640, the 4096 x 6656 query
+and gate projections and the 6656 x 4096 output ones at 470-490 (their rows are 208 chunks
+of 32 for 128 lanes: lanes 0-79 take two, the others one), the 256-row key and value ones at
+100 (they run beside the query projections). What changed:
+
+- **Norms.** A Glimmer residual step was an AddNorm and a norm (its post norms have an eps of
+  their own); decode plans now fuse the two (`dec_norm_after`), 104 dispatches and barriers
+  fewer a token: `Q4_K` 25.4-25.6 -> 24.7 ms a pass, NVFP4 26.4 -> 25.5.
+- **Q4_K quants through half precision.** The Q4_K dot makes its nibbles by or'ing them into
+  halves of 1024 and taking 1024 off (the same values, fewer integer conversions):
+  4096 x 6656 31.3 -> 29.4 us, 6656 x 19968 116.3 -> 109.7, the pair 205 -> 196, the head
+  1026 -> 990; passes 24.7-24.8 -> 23.7-23.8 ms.
+- **IQ2_XXS / IQ2_S** matvecs take the routed experts' dots rather than the GEMM dequantizer:
+  19968 x 6656 105.6 -> 92.4 us. They are bound by the grid lookups (constant memory; the
+  grids in threadgroup memory, as floats or as stored, were slower).
+- **The chain's embedding** reads IQ2_XXS and IQ2_S tables (the `:AD-IQ2_V2` file's), so its
+  decode runs as chains rather than one step at a time.
+
+**Rows** (`glimmer_check --rows MODEL 16 2,4,8`: batched steps of `TextLm::forward_batch`, the
+server's concurrent requests, of sessions of 137 tokens; the median step of 16 after 2; the
+first row is its run alone bit for bit at every step in every run), GGUF `Q4_K`:
+
+| rows | ms a step, before | after | tok/s together, after |
+|---|---|---|---|
+| 1 | 24.66 | | 40.6 (before) |
+| 2 | 41.09 | 36.97 | 54.1 |
+| 4 | 81.53 | 70.83 | 56.5 |
+| 8 | 151.63 | 122.76 | 65.2 |
+
+The exact multi-token matvecs give each token the one-token kernel's arithmetic, product for
+product; Glimmer's rows of several chunks a lane now take two packed rows a threadgroup
+(single matrices; 6656 x 19968 at 8 tokens 1701 -> 616 us) and the gate / up pairs quants
+unpacked through halves (`MvkKind::PackedH`, 1603 -> 1059 us at 8 tokens). They still cost
+about a single-token matvec per additional token at 8 tokens: each token's dot is the one-token
+kernel's integer-to-float conversions and multiply-adds, and the fast verification kernels'
+8x8 SIMD-group matrices (228 us for the pair at 8 tokens) do not give the one-token bits.
+
+**Long contexts.** Glimmer has 16 query heads a key head; its sliding layers at a window of
+2048 keys ran as 64 threadgroups of four heads, half the GPU idle, and its global layers past
+4096 keys on the kernels with a separate combine. On M3-class GPUs two heads a threadgroup now
+go up to 2048 keys and the split attention with its in-kernel combine to every length. GGUF
+`Q4_K`, 64 decoded tokens after the prompt, GPU per pass:
+
+| prompt | before | after |
+|---|---|---|
+| 219 tokens | 24.65 ms (the norms already fused) | the same |
+| 8014 tokens | 26.4-26.9 ms | 26.0-26.3 ms |
+| 32278 tokens | 28.46 ms | 27.71 ms |
+
+At 32278 positions the global layers' attention took 2.56 ms of a step on its own (13 layers,
+860 MB of f32 keys and values, 336 GB/s) and the sliding layers' 1.77 ms; the caches are f32 on
+GPUs without matrix units (the prompt's attention over half caches runs on matrix units only).
+
+**The prompt** is the GEMMs': an 8014-token prompt read at 365-400 tok/s, its chunks of 2048
+tokens (`OXINFER_PF_PROFILE=1`) 94% GEMMs at 22-23 TFLOPS on the SIMD-group matrices (the gate
+and up 2.48 s, the down 1.26 s, the query / gate / output 0.79 s of 5.0 s), the flash attention
+0.33 s, the rest (norms, half conversions, RoPE, GLU) 0.1 s. Nothing there was changed.
+
+**AtomicChat's Uncensored GGUFs on Metal.** `:Q4_K_M` (Q4_K, Q6_K), `:Q8_0` and `:AD-IQ2_V2`
+(IQ2_XXS, IQ2_S) ran on the device. No ggml type was missing on Metal.
+
+**Against the CPU, after the changes**: `oxinfer doctor --model` with the final build found
+every pass within rounding (a 13-token prompt, its steps, a chain and rows, a 611-token
+prompt; 16 passes each), at most: GGUF `Q4_K` 0.00042 nats, INT4 0.00065, NVFP4 0.040,
+`:Q4_K_M` 0.00060, `:Q8_0` 0.00036, `:AD-IQ2_V2` 0.00105. NVFP4's greedy reply parts from
+the earlier build's at a near tie (its activation quantizers follow the norms' rounding, as
+under Agreement); the other forms' replies are byte for byte the earlier build's.
+`tests/metal_glimmer.rs`, the `glimmer` and `glimmer-nvfp4` rows of
+`tests/metal_families.rs` (`OXINFER_METAL_GLIMMER_TEST=1`) and the decode kernels' tests
+(`metal::decode::tests`, `decode_mvk_matches_single_token` with Glimmer's Q4_K shapes) pass.
+
 ### Batched NVFP4 decode on M3
 
 The measurements above predate an optimization to the multi-token matvecs on M3-class
@@ -760,6 +860,16 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   in bf16 (`kv_cache_quant_algo` is null) and Meta's engine keeps them unquantized unless
   asked, as oxinfer always does; the quantized caches, which save memory at long contexts, are
   not implemented.
+- **On Metal, what the December 27 profile left**: the barriers between a layer's seven
+  dependent steps (about 1.9 ms of a 24 ms pass: each matvec's ramp and tail), the 4096 x 6656
+  and 6656 x 4096 Q4_K matvecs at about 500 GB/s (208 chunks of a row on 128 lanes; another
+  split of a row would change its sums, and the batched kernels must keep them), NVFP4's
+  two activation quantizers a layer as dispatches of their own (0.7 ms in the op-by-op
+  profile; the first could go into the AddNorm before it), the IQ2 matvecs at 350-470 GB/s
+  (bound by their grid lookups), the batched rows' cost of about one single-token matvec per
+  additional token, and the long contexts' f32 caches (half caches need a prompt attention
+  over them without matrix units). bf16 was not run again (its download, 60 GB, was not made
+  for these runs).
 - **On Metal**, the drafters gained nothing for the 4-bit forms in the runs above. The
   released NVFP4 weights and their drafter have yet to be timed again after the
   [multi-token kernel change](#batched-nvfp4-decode-on-m3). Only an M3 Ultra was measured.
@@ -783,6 +893,8 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   devices; `draft=auto` turns it on.
 - **The load line says `bf16`** for the NVFP4 and INT4 folders (the engine's word for
   "as stored").
-- **AtomicChat's Uncensored GGUFs on Metal and on a DGX Spark.** They were run on shiro (CUDA
-  and its CPU) only. The Sparks did the header and row checks, but could not fetch the
-  weights in time. Of the 20 model files, 16 were not run with their weights.
+- **AtomicChat's Uncensored GGUFs on a DGX Spark.** They were run on shiro (CUDA and its
+  CPU), and `:Q4_K_M`, `:Q8_0` and `:AD-IQ2_V2` on the Mac's Metal (see
+  [On a Mac](#decode-rows-and-long-contexts-december-27)). The Sparks did the header and row
+  checks, but could not fetch the weights in time. Of the 20 model files, 16 were not run with
+  their weights.
