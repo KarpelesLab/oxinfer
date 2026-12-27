@@ -4182,17 +4182,18 @@ pub struct DsparkDecoder<'m, M: Target> {
 /// [`DsparkDecoder::prefill_plain`]): from position `at`, in `parts` of `(length, whole)`. A
 /// whole part is a pass of a prompt, which runs again as that one pass (the same lengths, so
 /// the same keys and values as the plain read); the others (a plain turn's steps) run again
-/// with the next prompt, in its chunks.
+/// with the next prompt, in its chunks. (Qwen's MTP decoder keeps its own,
+/// `crate::qwen_mtp::MtpDecoder`.)
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Stale {
-    at: usize,
-    tokens: Vec<u32>,
-    parts: Vec<(usize, bool)>,
+pub(crate) struct Stale {
+    pub(crate) at: usize,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) parts: Vec<(usize, bool)>,
 }
 
 impl Stale {
     /// Appends `tokens`, the target's next positions, as a part (`whole`: one pass).
-    fn push(stale: &mut Option<Stale>, at: usize, tokens: &[u32], whole: bool) {
+    pub(crate) fn push(stale: &mut Option<Stale>, at: usize, tokens: &[u32], whole: bool) {
         if tokens.is_empty() {
             return;
         }
@@ -4206,7 +4207,7 @@ impl Stale {
     }
 
     /// Keeps the first `n` tokens.
-    fn truncate(&mut self, n: usize) {
+    pub(crate) fn truncate(&mut self, n: usize) {
         self.tokens.truncate(n);
         let mut left = n;
         self.parts.retain_mut(|(len, _)| {
@@ -5027,6 +5028,20 @@ pub fn plain_prompts() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_DRAFT_PLAIN_PROMPTS").map_or(true, |v| v != "0"))
 }
 
+/// The prompt passes read without a drafter's features so far in this process (DSpark's
+/// [`DsparkDecoder::prefill_plain`], [`DsparkDecoder::prompt_row_plain`], Qwen's MTP
+/// decoder's), for the tests that check a server took that path.
+pub fn plain_prompt_passes() -> usize {
+    PLAIN_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PLAIN_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a pass of [`plain_prompt_passes`].
+pub(crate) fn count_plain_pass() {
+    PLAIN_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Debug (`OXINFER_SPEC_SWEEP`): rounds verify 0, 1, ... up to the most drafts in turn, every
 /// draft of a round verified, to measure verification costs by length (with
 /// `OXINFER_DEBUG_DRAFT`, which prints each round's).
@@ -5227,6 +5242,7 @@ impl<M: Target> DsparkDecoder<'_, M> {
             // (The pass with the features' kernels, none captured: the same state.)
             let hs = self.beside_draft(|d| d.model.prefill_feats(&mut d.sess, c, &[], &[], &mut Vec::new()));
             Stale::push(&mut self.stale, at, c, true);
+            count_plain_pass();
             if crate::batch::trace() {
                 eprintln!(
                     "[prompt chunk (dspark, no features): {} tokens at {start} of {}, ran in {:.2} ms]",
@@ -5255,6 +5271,7 @@ impl<M: Target> DsparkDecoder<'_, M> {
             lk.extend(ids);
         }
         Stale::push(&mut self.stale, at, ids, true);
+        count_plain_pass();
         Some(r)
     }
 }
@@ -5262,7 +5279,7 @@ impl<M: Target> DsparkDecoder<'_, M> {
 /// A cut back to `len` within a plain turn's tokens (`stale`, see [`DsparkDecoder::plain_turn`]:
 /// true, the part before the cut kept, the target still to cut), or before them (the turn is
 /// forgotten; false).
-fn cut_stale(stale: &mut Option<Stale>, len: usize) -> bool {
+pub(crate) fn cut_stale(stale: &mut Option<Stale>, len: usize) -> bool {
     match stale {
         Some(st) if len >= st.at => {
             st.truncate(len - st.at);
@@ -5342,6 +5359,42 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
     pub fn plain_turn_checkpointed(&mut self, max: usize) -> usize {
         self.checkpoint(max.max(1));
         self.plain_turn()
+    }
+
+    /// [`Self::prefill_plain`] for a target that cannot cut back to any position (Inkling-2;
+    /// Qwen3.5 / 3.6 / 3.8's recurrent layers): the prefill that computes the features goes
+    /// back to where the tokens start, through a checkpoint there (one taken now when `max` is
+    /// above 0 and none is, keeping at most `max`) unless the tokens follow others the draft has
+    /// not seen, or the session cuts back to any position (`back`). None (nothing run) when it
+    /// could not go back there: the caller reads them with the features.
+    pub fn prefill_plain_checkpointed(&mut self, tokens: &[u32], chunk: usize, max: usize, back: bool) -> Option<Vec<f32>> {
+        self.plain_way_back(max, back).then(|| self.prefill_plain(tokens, chunk))
+    }
+
+    /// [`Self::prompt_row_plain`] with the way back of [`Self::prefill_plain_checkpointed`].
+    pub fn prompt_row_plain_checkpointed(
+        &mut self,
+        ids: &[u32],
+        max: usize,
+        back: bool,
+    ) -> Option<(Vec<f32>, Option<crate::batch::Decoding>)> {
+        if !self.plain_way_back(max, back) {
+            return None;
+        }
+        self.prompt_row_plain(ids)
+    }
+
+    /// Whether the prefill that computes the features can go back to the current position
+    /// (see [`Self::prefill_plain_checkpointed`]), after a checkpoint of it.
+    fn plain_way_back(&mut self, max: usize, back: bool) -> bool {
+        if self.stale.is_some() || back {
+            return true;
+        }
+        let at = self.model.session_len(&self.sess);
+        if max > 0 {
+            self.checkpoint(max);
+        }
+        at > 0 && self.has_checkpoint(at)
     }
 
     /// Whether there is a checkpoint of position `pos`.
