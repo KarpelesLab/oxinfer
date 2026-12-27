@@ -479,6 +479,16 @@ come down to the host, which samples, in 20 us. The changes:
 - **The combine** of the attention's chunks loads each chunk's maximum, sum and factor once,
   the add-norm and the norms load a thread's values at once (the same bits): 0.3% more.
 
+The same again on the tree with the drafter's device plans (`3a6ee960`) under these commits,
+three runs each in turn, the build at `32f919b3` / this one: `:Q4_K_M` 76.0 / 81.6 tok/s,
+`:Q8_0` 42.9 / 47.3, `:AD-IQ2_V2` 116.1 / 133.6; the server at 1 and 8 requests, with
+`OXINFER_CUDA_ATTN_GQA=0 OXINFER_CUDA_MVQT_ROWS=1` / without: `:Q4_K_M` 78.5 / 81.3 and
+360.4 / 388.8, NVFP4 79.8 / 82.3 and 172.9 / 229.9. Meta's `:Q4_K` with its `dflash` drafter
+(the Python function, 256 tokens, three runs): with the new attention the reply is another
+one (plain decoding's, as with the old kernel its own), which the drafter guessed less well
+(4.9 to 5.5 tokens a pass for 5.6 to 5.8), so 216.0 to 236.0 tok/s for 233.9 to 248.2; a
+pass took 23.0 against 24.1 ms. `tests/gpu_glimmer_dflash2.rs` passes.
+
 On an RTX 5080 (16 GB, 960 GB/s; mizuki, December 27), `:AD-IQ2_V2`, the same build with
 its switches off (`OXINFER_CUDA_ATTN_GQA=0 OXINFER_CUDA_EPI_Q8=pair OXINFER_CUDA_MVQT_ROWS=1`)
 and on, three runs each in turn: 79.0 -> 89.7 tok/s (64% of the card's bandwidth). The
