@@ -2061,16 +2061,22 @@ impl Lm {
         }
     }
     /// Runs `ids` into the cache without generating, the soft tokens `over` (positions in
-    /// `ids`) in place of their placeholders.
-    fn prefill_only(&mut self, ids: &[u32], chunk: usize, over: &[(usize, Vec<f32>)]) -> Result<()> {
+    /// `ids`) in place of their placeholders. `head`: the tokens are (part of) the head the
+    /// conversations of the system prompt share, which the next requests of the session find
+    /// in it, so a drafter's features of it are computed whoever reads it.
+    fn prefill_only(&mut self, ids: &[u32], chunk: usize, over: &[(usize, Vec<f32>)], head: bool) -> Result<()> {
         match self {
             Lm::Gemma { model, sess, .. } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Qwen { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::QwenMtp { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::QwenDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             // (Read beside other requests: its reply decodes plainly with theirs, and the draft's
-            // features wait for a prompt that drafts, see `Engine`'s replies.)
-            Lm::GemmaDspark { dec } if over.is_empty() && crate::dspark::plain_prompts() && crate::batch::contended() => {
+            // features wait for a prompt that drafts, see `Engine`'s replies. Not the shared
+            // head: the session's next requests keep it, and running it again later for its
+            // features costs a pass of the target where computing them now costs their capture:
+            // Muse Glimmer's 149-token template head on an RTX PRO 6000, one request after
+            // eight, 0.17 s to its first token for 0.10.)
+            Lm::GemmaDspark { dec } if over.is_empty() && !head && crate::dspark::plain_prompts() && crate::batch::contended() => {
                 drop(dec.prefill_plain(ids, chunk))
             }
             Lm::GemmaDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
@@ -11254,7 +11260,7 @@ mod tests {
                 let mut f = load("exact");
                 let mut at = 0;
                 for &c in &cuts {
-                    f.lm.prefill_only(&ids[at..c], f.prefill_chunk, &[]).unwrap();
+                    f.lm.prefill_only(&ids[at..c], f.prefill_chunk, &[], false).unwrap();
                     f.history.extend_from_slice(&ids[at..c]);
                     at = c;
                 }
