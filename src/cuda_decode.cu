@@ -570,6 +570,30 @@ extern "C" __global__ void dtopk_t(const float* logits, float* sel, unsigned int
 // ---- RMSNorm of rows of n: out (+)= x' * rsqrt(mean(x'^2) + eps) * w, x' = x * pre. A block per row.
 // `ws`: floats between consecutive rows' weights (0: one weight vector for every row).
 struct DNP { unsigned int n; float eps; unsigned int has_w; unsigned int add; unsigned int x_stride; unsigned int o_stride; float pre; unsigned int ws; };
+// The sum over a row of n of (x pre)^2, each thread's values in the order of `i = threadIdx.x; i <
+// n; i += blockDim.x`: rows of up to 8 values a thread loaded at once (one wait for their loads
+// rather than one a value), the same products and sums as the loop's, which longer rows take.
+__device__ __forceinline__ float dsq_sum(const float* xr, unsigned int n, float pre) {
+    constexpr unsigned int NPT = 8;
+    float s = 0.f;
+    if (n <= NPT * blockDim.x) {
+        float xv[NPT];
+#pragma unroll
+        for (unsigned int r = 0; r < NPT; r++) {
+            unsigned int i = threadIdx.x + r * blockDim.x;
+            xv[r] = i < n ? xr[i] : 0.f;
+        }
+#pragma unroll
+        for (unsigned int r = 0; r < NPT; r++)
+            if (threadIdx.x + r * blockDim.x < n) {
+                float v = xv[r] * pre;
+                s += v * v;
+            }
+        return s;
+    }
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) { float v = xr[i] * pre; s += v * v; }
+    return s;
+}
 __device__ __forceinline__ void dnorm_body(const float* x, float* out, const float* w, DNP p) {
     PDL_GO();
     PDL_WAIT();
@@ -577,8 +601,7 @@ __device__ __forceinline__ void dnorm_body(const float* x, float* out, const flo
     w += (size_t)blockIdx.x * p.ws;
     const float* xr = x + (size_t)blockIdx.x * p.x_stride;
     float* o = out + (size_t)blockIdx.x * p.o_stride;
-    float s = 0.f;
-    for (unsigned int i = threadIdx.x; i < p.n; i += blockDim.x) { float v = xr[i] * p.pre; s += v * v; }
+    float s = dsq_sum(xr, p.n, p.pre);
     float k = rsqrtf(dblock_sum(s, red) / (float)p.n + p.eps);
     for (unsigned int i = threadIdx.x; i < p.n; i += blockDim.x) {
         float v = xr[i] * p.pre * k;
@@ -622,8 +645,7 @@ extern "C" __global__ void dnorm_q8(const float* x, float* out, const float* w, 
     __shared__ float red[32];
     const float* xr = x + (size_t)blockIdx.y * xts;
     float* o = out + (size_t)blockIdx.y * ots;
-    float s = 0.f;
-    for (unsigned int i = threadIdx.x; i < p.n; i += blockDim.x) { float v = xr[i] * p.pre; s += v * v; }
+    float s = dsq_sum(xr, p.n, p.pre);
     float k = rsqrtf(dblock_sum(s, red) / (float)p.n + p.eps);
     unsigned int lane = threadIdx.x & 31, nb = p.n / 32;
     unsigned int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -655,8 +677,7 @@ extern "C" __global__ void dnorm_h(const float* x, float* out, const float* w, D
     const float* xr = x + (size_t)blockIdx.x * p.x_stride;
     float* o = out + (size_t)blockIdx.x * p.o_stride;
     unsigned short* h = xh + (size_t)blockIdx.x * p.n;
-    float s = 0.f;
-    for (unsigned int i = threadIdx.x; i < p.n; i += blockDim.x) { float v = xr[i] * p.pre; s += v * v; }
+    float s = dsq_sum(xr, p.n, p.pre);
     float k = rsqrtf(dblock_sum(s, red) / (float)p.n + p.eps);
     unsigned int top = 0u;
     for (unsigned int i = threadIdx.x; i < p.n; i += blockDim.x) {
