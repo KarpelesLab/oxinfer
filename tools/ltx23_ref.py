@@ -667,7 +667,33 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
             print("transformer: LoRA pairs in the first file", n, flush=True)
         # REF_F64_STAGE=N: stage N's transformer and its denoising loop in float64.
         f64 = os.environ.get("REF_F64_STAGE") == str(calls[0] + 1)
-        yield X0Model(stream_model(ckpt, md, loras, torch.float64 if f64 else None)).eval()
+        vm = stream_model(ckpt, md, loras, torch.float64 if f64 else None)
+        # REF_DUMP_CALL=STAGE:CALL: that transformer call's inputs and velocities written to
+        # OUT/call_STAGE_CALL in `ltx_check dit`'s layout (positions and both sigmas in the dump).
+        # (A comma list dumps several calls: 2:1,2:2,2:3.)
+        dcs = [c for c in os.environ.get("REF_DUMP_CALL", "").split(",") if c.split(":")[0] == str(calls[0] + 1)]
+        if dcs:
+            wants, seen = {int(c.split(":")[1]): c for c in dcs}, [0]
+            fwd = vm.forward
+
+            def dump_forward(video, audio, perturbations=None, *a, **k):
+                r = fwd(video, audio, perturbations, *a, **k)
+                seen[0] += 1
+                if seen[0] in wants:
+                    d = out / f"call_{wants[seen[0]].replace(':', '_')}"
+                    for n, t in (("vx", video.latent), ("ax", audio.latent), ("vctx", video.context), ("actx", audio.context),
+                                 ("vt", video.timesteps.per_token()), ("at", audio.timesteps.per_token()),
+                                 ("vpos", video.positions[0].mean(-1).T), ("apos", audio.positions[0].mean(-1).T),
+                                 ("vout", r[0]), ("aout", r[1])):
+                        save(d, n, t)
+                    (d / "meta.json").write_text(json.dumps({"vsigma": float(video.sigma.flatten()[0]), "asigma": float(audio.sigma.flatten()[0]),
+                                                             "positions": "dump", "perturbed": perturbations is not None,
+                                                             "blocks": md["config"]["transformer"]["num_layers"]}))
+                    print("dumped", d, flush=True)
+                return r
+
+            vm.forward = dump_forward
+        yield X0Model(vm).eval()
 
     DiffusionStage._transformer_ctx = transformer_ctx
     import dataclasses

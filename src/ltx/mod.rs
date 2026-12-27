@@ -1410,6 +1410,8 @@ impl Pipeline {
             if !run.frozen_audio {
                 ancestral_step(audio, &ad, s, next, run.eta, an.as_deref());
             }
+            // (Each step's video rows, `stage1_step1` ..., with OXINFER_LTX_DUMP.)
+            dump(&format!("{}_step{}", run.name.replace(' ', ""), i + 1), &video.x);
             progress(run.name, i + 1, steps);
         }
         Ok(())

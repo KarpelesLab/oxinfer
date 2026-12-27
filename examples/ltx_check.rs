@@ -98,12 +98,14 @@ fn main() -> Result<()> {
                 Ok(b) => Some(serde_json::from_slice(&b)?),
                 Err(_) => None,
             };
-            let pos = match &items {
-                Some(_) => r("vpos")?,
-                None => ltx::video_positions(lt, lh, lw, fps),
+            // `ltx23_ref.py pipe` with REF_DUMP_CALL: the positions and each stream's sigma in the dump.
+            let from_dump = m["positions"].as_str() == Some("dump");
+            let pos = match (&items, from_dump) {
+                (Some(_), _) | (_, true) => r("vpos")?,
+                _ => ltx::video_positions(lt, lh, lw, fps),
             };
             compare("video positions", &pos, &r("vpos")?);
-            let apos = ltx::audio_positions(u("na"));
+            let apos = if from_dump { r("apos")? } else { ltx::audio_positions(u("na")) };
             compare("audio positions", &apos, &r("apos")?);
             let (mut vx, mut ax, vctx, actx, vt, at) = (r("vx")?, r("ax")?, r("vctx")?, r("actx")?, r("vt")?, r("at")?);
             // LTX_JITTER=EPS: the latents times 1 +- EPS (alternating signs): how far a float32
@@ -114,6 +116,27 @@ fn main() -> Result<()> {
                         *v *= 1.0 + if i % 2 == 0 { e } else { -e };
                     }
                 }
+            }
+            if from_dump {
+                // One call of the reference's pipeline: each stream at its own sigma.
+                let f = |k: &str| m[k].as_f64().unwrap_or(0.0) as f32;
+                let si = |x, t, sigma, pos, ctx| ltx::dit::StreamIn {
+                    x,
+                    t,
+                    sigma,
+                    pos,
+                    ctx,
+                    keyframe_rows: 0,
+                    slot_rows: 0..0,
+                    t64: None,
+                    sigma64: None,
+                };
+                let t0 = std::time::Instant::now();
+                let (vo, ao) = dit.forward(&si(&vx, &vt, f("vsigma"), &pos, &vctx), &si(&ax, &at, f("asigma"), &apos, &actx));
+                println!("forward {:.2}s", t0.elapsed().as_secs_f64());
+                compare("video velocity", &vo, &r("vout")?);
+                compare("audio velocity", &ao, &r("aout")?);
+                return Ok(());
             }
             // LTX_LORA_FLIP=1: one forward with the switched LoRA off first (as the dev
             // pipeline's guided first stage runs), then the checked ones with it on.
