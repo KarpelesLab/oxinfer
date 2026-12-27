@@ -2543,9 +2543,33 @@ impl CudaBackend {
     /// f16 block scales (`SCALES_F16`). The kernels are compiled on first use; the matvec is the
     /// one with a warp per row (a prefill plan takes it for steps of a few tokens only).
     fn quant_wg(&self, w: &WeightRef, cw: &CudaWeight, n_in: usize) -> Option<(GgKernels, Wg)> {
+        match w {
+            WeightRef::Q4(m) if m.offsets.is_some() => None,
+            _ => self.quant_wg_codes(w, cw, n_in),
+        }
+    }
+
+    /// An affine Q4 matrix (the offset per group of the INT4 releases) for the fast prefill
+    /// plans: [`Self::quant_wg`] of its codes and scales, `(q - 8) d` (`K_OQ4`), and its offsets
+    /// (device address, groups a row, values a group) for the GEMM's other part, which the plan
+    /// adds (`dq4a_sums`, `dq4a_fix` in `cuda_decode.cu`). None for other matrices and above 256
+    /// groups a row.
+    fn quant_wg_affine(&self, w: &WeightRef, cw: &CudaWeight, n_in: usize) -> Option<(GgKernels, Wg, (u64, u32, u32))> {
+        match w {
+            WeightRef::Q4(m) if m.offsets.is_some() && cw.offsets != 0 && (1..=256).contains(&cw.gpr) => {
+                let (k, wg) = self.quant_wg_codes(w, cw, n_in)?;
+                Some((k, wg, (cw.offsets, cw.gpr, 32 * cw.gk)))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::quant_wg`] of any Q8 or Q4 matrix's codes and block scales (an affine one's
+    /// offsets left out).
+    fn quant_wg_codes(&self, w: &WeightRef, cw: &CudaWeight, n_in: usize) -> Option<(GgKernels, Wg)> {
         let (id, name, defs, rb) = match w {
             WeightRef::Q8(_) => (200u32, "Q8", "", n_in),
-            WeightRef::Q4(m) if m.offsets.is_none() => (201, "Q4", "#define SCALES_F16 1\n", n_in / 2),
+            WeightRef::Q4(_) => (201, "Q4", "#define SCALES_F16 1\n", n_in / 2),
             _ => return None,
         };
         let cached = self.gg.lock().unwrap().get(&id).copied();

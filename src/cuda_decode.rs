@@ -325,6 +325,7 @@ impl COp {
             COp::Glu { .. } => "glu",
             COp::Ew { .. } => "ew",
             COp::LoraDown { .. } | COp::LoraUp { .. } => "lora",
+            COp::QaFix { .. } => "affine-offsets",
         }
     }
 
@@ -665,6 +666,19 @@ enum COp {
         nch: u32,
     },
     /// `Op::LoraUp`: `y += g sum_k u_k S_k bt_k` (`str`: the strengths).
+    /// An affine Q4 matrix's offsets in a prefill plan: y += M S, S the rows' sums over each
+    /// group of `group` values (`sum`: `dq4a_sums`, into `PfFuncs::qa`), M the matrix's n_out x
+    /// gpr bf16 offsets at `off` (`fix`: `dq4a_fix`), after the GEMM of its codes.
+    QaFix {
+        sum: F,
+        fix: F,
+        x: P,
+        y: P,
+        off: u64,
+        n_out: u32,
+        gpr: u32,
+        group: u32,
+    },
     LoraUp {
         f: F,
         bt: P,
@@ -701,6 +715,7 @@ impl COp {
             COp::Mv { w, w2, .. } => vec![w.q, w.s, w.o, w2.q, w2.s, w2.o],
             COp::Gmv { w, w2, .. } => wg(w).into_iter().chain(w2.iter().flat_map(wg)).collect(),
             COp::Gmv3 { w, .. } => w.iter().flat_map(wg).collect(),
+            COp::QaFix { off, .. } => vec![*off],
             _ => Vec::new(),
         };
         v.into_iter().filter(|&a| a != 0).collect()
@@ -762,6 +777,7 @@ impl COp {
             }
             COp::Glu { g, u, out, .. } => vec![&mut g.a, &mut u.a, &mut out.a],
             COp::Ew { a, b, out, .. } => vec![&mut a.a, &mut b.a, &mut out.a],
+            COp::QaFix { x, y, .. } => vec![&mut x.a, &mut y.a],
             COp::LoraDown { a, x, u, .. } => vec![&mut a.a, &mut x.a, &mut u.a],
             COp::LoraUp {
                 bt, sc, str, u, y, gate, ..
@@ -1447,6 +1463,8 @@ struct PfFuncs {
     tops: u64,
     /// The stream-K GEMMs' scratch ([`super::gemmh_fix_floats`], [`super::gemmq_fix_floats`]).
     fix: u64,
+    /// The sums of `COp::QaFix` (`tokens` rows of the widest affine Q4 matrix's groups).
+    qa: u64,
     /// The int8 GEMM (`gemmq_K`, [`super::gemm_i8`]) over the rows of [`CudaPlan::q8x`]: its
     /// blocks' words (after the flag in the arena), or 0 when the plan does not take it.
     qst: u64,
@@ -3076,6 +3094,16 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
     v
 }
 
+/// Whether fast prefill plans take affine Q4 matrices (the INT4 releases' codes with an offset
+/// per group) on the device: the GEMM of their codes (`K_OQ4`, as plain Q4's), then their
+/// offsets' part (`COp::QaFix`). `OXINFER_CUDA_Q4A_GEMM=0`: such a plan is not made (the prompt's
+/// products on the host, as before). Muse Glimmer INT4 on an RTX PRO 6000: see
+/// `docs/muse-glimmer.md`.
+fn affine_pf_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_Q4A_GEMM").map_or(true, |v| v != "0"))
+}
+
 /// Whether a norm whose row the next matvec rounds to int8 does both in one launch
 /// (`dnorm_q8`; `OXINFER_CUDA_NORM_Q8=0`: the norm, then `dq8_x`, as before). Read as a plan is
 /// built (`dec_ab` sets it per engine).
@@ -3309,8 +3337,9 @@ impl CudaBackend {
     /// GGUF blocks and every other op over all the step's tokens in one launch (attention in
     /// batches); bf16 matrices go
     /// through the ggml BF16 kernels, Q8 and Q4 ones (fast plans only) through `K_OQ8` /
-    /// `K_OQ4`. Graphs with affine Q4 weights are declined (their prompts keep the op-by-op
-    /// path).
+    /// `K_OQ4`, affine Q4 ones (fast plans only) as plain Q4's codes and then their offsets
+    /// (`COp::QaFix`; with `OXINFER_CUDA_Q4A_GEMM=0` such graphs are declined and their prompts
+    /// keep the op-by-op path).
     pub(super) fn build_plan_pf(&self, g: &Graph, tokens: usize) -> Option<CudaPlan<'_>> {
         let n = std::env::var("OXINFER_CUDA_PREFILL_TOKENS")
             .ok()
@@ -3599,6 +3628,8 @@ impl CudaBackend {
         };
         let mut part_floats = 0usize;
         let mut pair_floats = 0usize;
+        // Groups a row of the widest affine Q4 matrix of a prefill plan (`COp::QaFix`'s sums).
+        let mut qa_gpr = 0usize;
         // A token's row of the split Gated DeltaNet rule's scratch (prefill plans).
         let mut gdn_floats = 0usize;
         // The widest input of a GGUF matmul (the fast prefill GEMM's f16 rows).
@@ -3861,6 +3892,17 @@ impl CudaBackend {
                                         ..Wg::default()
                                     },
                                 )),
+                                // Affine Q4 (the INT4 releases): its codes' GEMM, then its offsets'
+                                // part (`COp::QaFix`, [`affine_pf_on`]).
+                                WeightRef::Q4(m) if pf && fast_gemm && m.offsets.is_some() && affine_pf_on() => {
+                                    match self.quant_wg_affine(w, cw, n_in) {
+                                        Some((k, g, _)) => {
+                                            quant.set(true);
+                                            Some((k, g))
+                                        }
+                                        None => None,
+                                    }
+                                }
                                 // Q8 and Q4 (not affine) through the fast GEMM only.
                                 WeightRef::Q8(_) | WeightRef::Q4(_) if pf && fast_gemm => match self.quant_wg(w, cw, n_in) {
                                     Some(g) => {
@@ -3872,16 +3914,50 @@ impl CudaBackend {
                                 _ => None,
                             })
                         };
+                        // (An affine Q4 matrix's offsets in a prefill plan.)
+                        let affine = |w: &WeightRef, cw: &CudaWeight| {
+                            if pf && fast_gemm && affine_pf_on() {
+                                self.quant_wg_affine(w, cw, n_in).map(|a| a.2)
+                            } else {
+                                None
+                            }
+                        };
                         if let Some((k, wg)) = as_gg(w, cw)? {
                             gemm_in_max = gemm_in_max.max(n_in);
                             // The kernel reads x four floats at a time.
                             if !x.off.is_multiple_of(4) {
                                 return None;
                             }
-                            let mut mv = |k: super::GgKernels, w: Wg, y: P, mode: u32| {
+                            let aw = affine(w, cw);
+                            let (qa_sum, qa_fix) = (self.func("dq4a_sums")?, self.func("dq4a_fix")?);
+                            let mut mv = |k: super::GgKernels, w: Wg, y: P, mode: u32, aff: Option<(u64, u32, u32)>| {
                                 // A store after one of the same format over the same x (q / k
                                 // / v): one launch for up to three (`Gmv3`), not across the head.
                                 let (xp, n_out, n_in) = (byte(x), n_out as u32, n_in as u32);
+                                if let Some((off, gpr, group)) = aff {
+                                    qa_gpr = qa_gpr.max(gpr as usize);
+                                    ops.push(COp::Gmv {
+                                        k,
+                                        w,
+                                        w2: None,
+                                        x: xp,
+                                        y,
+                                        n_out,
+                                        n_in,
+                                        mode,
+                                    });
+                                    ops.push(COp::QaFix {
+                                        sum: qa_sum,
+                                        fix: qa_fix,
+                                        x: xp,
+                                        y,
+                                        off,
+                                        n_out,
+                                        gpr,
+                                        group,
+                                    });
+                                    return;
+                                }
                                 if !gemm_k(&k) && mode == 0 && !k.mvq3.is_null() && head_from != ops.len() {
                                     let same = |a: &P| a.a == xp.a && a.ts == xp.ts;
                                     match ops.last_mut() {
@@ -3933,14 +4009,14 @@ impl CudaBackend {
                                 })
                             };
                             match (mode, w2) {
-                                (LinMode::Store, None) => mv(k, wg, byte(y), 0),
-                                (LinMode::Add, None) => mv(k, wg, byte(y), 1),
+                                (LinMode::Store, None) => mv(k, wg, byte(y), 0, aw),
+                                (LinMode::Add, None) => mv(k, wg, byte(y), 1, aw),
                                 (LinMode::AddGated(gv), None) => {
                                     // The product into the pair scratch, then y += sigmoid(g) * it.
                                     let ts = if mt { n_out.next_multiple_of(64) } else { n_out };
                                     pair_floats = pair_floats.max(ts);
                                     let tmp = P { a: G, ts: (ts * 4) as u64 };
-                                    mv(k, wg, tmp, 0);
+                                    mv(k, wg, tmp, 0, aw);
                                     ops.push(COp::Ew {
                                         f: self.func("dew")?,
                                         a: tmp,
@@ -3952,10 +4028,16 @@ impl CudaBackend {
                                     });
                                 }
                                 (LinMode::SiluPair | LinMode::GeluPair, Some((w2, d2))) => {
-                                    let (k2, wg2) = as_gg(w2, &cw_of(w2, d2)?)??;
+                                    let cw2 = cw_of(w2, d2)?;
+                                    let (k2, wg2) = as_gg(w2, &cw2)??;
+                                    let aw2 = affine(w2, &cw2);
                                     // One format: one launch for both and the activation (a
                                     // prefill plan's int8 GEMM over the pair, `gemmqp_K`).
-                                    if k.mvp == k2.mvp && (!gemm_k(&k) || (gemm_i8 && super::gemm_pair() && k.i8() && planes == 1)) {
+                                    if k.mvp == k2.mvp
+                                        && aw.is_none()
+                                        && aw2.is_none()
+                                        && (!gemm_k(&k) || (gemm_i8 && super::gemm_pair() && k.i8() && planes == 1))
+                                    {
                                         if gemm {
                                             gemm_in_max = gemm_in_max.max(n_in);
                                         }
@@ -3974,8 +4056,8 @@ impl CudaBackend {
                                     let ts = if mt { n_out.next_multiple_of(64) } else { n_out };
                                     pair_floats = pair_floats.max(ts);
                                     let gate = P { a: G, ts: (ts * 4) as u64 };
-                                    mv(k, wg, gate, 0);
-                                    mv(k2, wg2, byte(y), 0);
+                                    mv(k, wg, gate, 0, aw);
+                                    mv(k2, wg2, byte(y), 0, aw2);
                                     ops.push(COp::Glu {
                                         f: self.func("dglu")?,
                                         g: gate,
@@ -3987,7 +4069,7 @@ impl CudaBackend {
                                 }
                                 (LinMode::Relu2, None) => {
                                     // The product, then relu(y)^2 in place.
-                                    mv(k, wg, byte(y), 0);
+                                    mv(k, wg, byte(y), 0, aw);
                                     ops.push(COp::Ew {
                                         f: self.func("dew")?,
                                         a: byte(y),
@@ -5254,6 +5336,7 @@ impl CudaBackend {
             | COp::Topk { .. }
             | COp::QsaKey { .. }
             | COp::QsaSel { .. }
+            | COp::QaFix { .. }
             | COp::GExperts { .. } => true,
             // (A prefill plan's only `Mv` is a router: `dmv_f32_t`.)
             COp::Mv { fk: None, .. } => true,
@@ -5362,6 +5445,7 @@ impl CudaBackend {
         } else {
             4
         });
+        let qa_off = region((qa_gpr * tokens).max(1) * 4);
         let q8x_off = region(if q8 { gemm_in_max * tokens * planes } else { 4 });
         let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens * planes } else { 4 });
         let q8a_off = region((q8a_need * tokens * planes).max(4));
@@ -5773,6 +5857,7 @@ impl CudaBackend {
                     norm_h: if fast_gemm { self.func("dnorm_h")? } else { std::ptr::null_mut() },
                     glu_h: if fast_gemm { self.func("dglu_th")? } else { std::ptr::null_mut() },
                     fix: arena + fix_off as u64,
+                    qa: arena + qa_off as u64,
                     qst: if gemm_i8 { arena + flag_off as u64 + 4 } else { 0 },
                     glu: self.func("dglu_t")?,
                     ew: self.func("dew_t")?,
@@ -6643,6 +6728,21 @@ impl CudaPlan<'_> {
             COp::LoraDown { f, a, x, u, n_in, r, nch } => {
                 let (a, x, u, z) = (a.a, x.at(j), u.at(j), 0u32);
                 be.launch(f, (r * nch, 1), 256, &mut args![a, x, u, n_in, r, z, z])
+            }
+            COp::QaFix {
+                sum,
+                fix,
+                x,
+                y,
+                off,
+                n_out,
+                gpr,
+                group,
+            } => {
+                let Some(pf) = &self.pf else { return false };
+                let (x, y, s, z, one) = (x.at(j), y.at(j), pf.qa, 0u32, 1u32);
+                be.launch(sum, (gpr, 1), 256, &mut args![x, z, s, group, gpr])
+                    && be.launch(fix, (n_out.div_ceil(256), 1), 256, &mut args![s, y, z, off, n_out, gpr, one])
             }
             COp::LoraUp {
                 f,
@@ -7738,6 +7838,25 @@ impl CudaPlan<'_> {
                     256,
                     &mut args![w, w2, xa, xs, ya, ys, n_out, n_in, mode, ga, gs, tt],
                 )
+            }
+            COp::QaFix {
+                sum,
+                fix,
+                x,
+                y,
+                off,
+                n_out,
+                gpr,
+                group,
+            } => {
+                let (xa, ya, xs, ys, s) = (x.a, y.a, st(x), st(y), pf.qa);
+                be.launch(sum, (gpr, tt), 256, &mut args![xa, xs, s, group, gpr])
+                    && be.launch(
+                        fix,
+                        (n_out.div_ceil(256), tt.div_ceil(16)),
+                        256,
+                        &mut args![s, ya, ys, off, n_out, gpr, tt],
+                    )
             }
             _ => return None,
         })

@@ -738,6 +738,40 @@ extern "C" __global__ void dadd_norm_t(const float* y, float* x, float* out, con
     dadd_norm_body(y + t * ys, x + t * xs, out + t * os, wy, wn, n, eps, scale, has_next);
 }
 
+// ---- Affine Q4 (the INT4 release's codes with an offset per group: a weight is (q - 8) d + m, m a
+// bf16 term per group of `group` values) in prefill plans: the GEMMs of the plain Q4 kernels take
+// the (q - 8) d part (`K_OQ4`), and these add the offsets' part, y += M S with S the sums of the
+// step's rows over each group (`dq4a_sums`: block (group, token)) and M the n_out x gpr offsets
+// (`dq4a_fix`: 256 outputs by 16 tokens a block, gpr up to 256).
+extern "C" __global__ void dq4a_sums(const float* x, unsigned int xs, float* s, unsigned int group, unsigned int gpr) {
+    __shared__ float red[32];
+    unsigned int g = blockIdx.x, t = blockIdx.y;
+    const float* xr = x + (size_t)t * xs + (size_t)g * group;
+    float v = 0.f;
+    for (unsigned int i = threadIdx.x; i < group; i += blockDim.x) v += xr[i];
+    v = dblock_sum(v, red);
+    if (threadIdx.x == 0) s[(size_t)t * gpr + g] = v;
+}
+extern "C" __global__ void __launch_bounds__(256) dq4a_fix(const float* s, float* y, unsigned int ys, const unsigned short* off,
+                                                           unsigned int n_out, unsigned int gpr, unsigned int rows) {
+    __shared__ float ss[16 * 256];
+    unsigned int t0 = blockIdx.y * 16, nt = min(16u, rows - t0);
+    for (unsigned int i = threadIdx.x; i < 16 * gpr; i += 256) ss[i] = i < nt * gpr ? s[(size_t)t0 * gpr + i] : 0.f;
+    __syncthreads();
+    unsigned int r = blockIdx.x * 256 + threadIdx.x;
+    if (r >= n_out) return;
+    float acc[16];
+#pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.f;
+    const unsigned short* orow = off + (size_t)r * gpr;
+    for (unsigned int g = 0; g < gpr; g++) {
+        float o = __uint_as_float((unsigned int)orow[g] << 16);
+#pragma unroll
+        for (int t = 0; t < 16; t++) acc[t] = fmaf(o, ss[t * gpr + g], acc[t]);
+    }
+    for (unsigned int t = 0; t < nt; t++) y[(size_t)(t0 + t) * ys + r] += acc[t];
+}
+
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
 // ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
