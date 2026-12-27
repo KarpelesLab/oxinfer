@@ -1566,8 +1566,157 @@ MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
 MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
     MGen<W> f = { W{ { wb + p.w_off, p.gpr } } }; MGen<W> f2 = { W{ { wb2 + p.w2_off, p.gpr } } }; \
     mvk_body<MGen<W>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
+// NVFP4 on SIMD-group matrices, exactly (`H` 5, `MvkKind::Mma`; only where an 8x8x8 f32
+// multiply-accumulate is a chain of fused multiply-adds in k order, as on M3-class GPUs, checked
+// on the device before a plan takes it: `MetalBackend::mma_chains`). A threadgroup takes 8 rows
+// and the step's tokens, 8 a tile, on KS SIMD-groups a matrix (a pair: SIMD-groups KS.. the
+// second). SIMD-group s computes the sums of each lane l of the one-token kernel's SIMD-group s:
+// for chunk c = 32 s + l + 32 KS k, in order k, the chunk's dot product as `mdot` computes it
+// for every (row, token) of the tile at once: four multiply-accumulates (rows by k = the chunk's
+// float4 i, by tokens; one for each component of mdot's float4 chain, from -0, so v0 x0 first),
+// then `hsum` of the four; the dot added to lane l's sum (each lane of this SIMD-group holds
+// those of 2 (row, token) pairs for every l). Then the one-token kernel's `simd_sum` over its 32
+// lanes, an xor butterfly (1, 2, 4, 8, 16: `mvs_body`), over the 32 sums held here, and the KS
+// SIMD-groups' sums in order, then the mode's output (`mvk_out`). The weights of a chunk are
+// `load`'s values (code times the sub-block's scale), x as stored: each (row, token) gets the
+// one-token kernel's bits.
+// Steps of 9 to 16 tokens take two tiles at once (each chunk's weights made once for both). The
+// lanes l go in batches of 32 / max(tiles, C) (C 1, 2 or 4): the butterfly over a batch's lanes,
+// then its last steps across the batches' sums, which is the same tree.
+template <int KS, int TT, int C>
+inline void mvk_nvmma(NvfW w, NvfW w2, device const float* x, device float* y, device const float* gate, constant MVK& q, uint tg,
+                      uint sg, uint lane, threadgroup float* red, bool aligned) {
+#pragma clang fp contract(off)
+    constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C);
+    constant MV& p = q.m;
+    const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
+    const uint mat = sg / KS, s = sg % KS;
+    NvfW wm = mat != 0 ? w2 : w;
+    const uint r0 = tg * 8, nch = p.n_in / 32;
+    // The lane's elements of an 8x8 matrix: (fr, fc) and (fr, fc + 1).
+    const uint fr = 4 * (lane / 16) + (lane % 8) / 2, fc = 4 * ((lane / 8) % 2) + 2 * (lane % 2);
+    device const uchar* wrow = wm.q + (ulong)min(r0 + fr, p.n_out - 1) * wm.rb;
+    // Its 8 weights of a chunk, 4 fc on: sub-block 2 (c % 2) + fc / 4, the low or high nibbles.
+    const uint sbk = fc / 4, sh = (fc % 4) != 0 ? 4 : 0;
+    for (uint t0 = 0; t0 < q.ntok; t0 += 8 * NT) {
+        uint nt[NT];
+        device const float* xr[NT][2];
+        for (uint j = 0; j < NT; j++) {
+            uint tj = t0 + 8 * j;
+            nt[j] = tj < q.ntok ? min(q.ntok - tj, 8u) : 0u;
+            // (Tokens past the step read token t0's row: their columns are not written.)
+            xr[j][0] = x + (ulong)(fc < nt[j] ? tj + fc : t0) * q.sx + 4 * fr;
+            xr[j][1] = x + (ulong)(fc + 1 < nt[j] ? tj + fc + 1 : t0) * q.sx + 4 * fr;
+        }
+        constexpr uint NB = 32 / LB;
+        float bs[NB][NT][2];
+#pragma unroll
+        for (uint l0 = 0; l0 < 32; l0 += LB) {
+            float v[LB][NT][2];
+#pragma unroll
+            for (uint l = 0; l < LB; l++)
+#pragma unroll
+                for (uint j = 0; j < NT; j++) { v[l][j][0] = 0.f; v[l][j][1] = 0.f; }
+            for (uint k0 = 32 * s + l0; k0 < nch; k0 += 32 * KS) {
+#pragma unroll
+                for (uint l = 0; l < LB; l++) {
+                    const uint c = k0 + l;
+                    if (c >= nch) break;
+                    device const uchar* B = wrow + (c / 2) * 36;
+                    const uint sb = 2 * (c % 2) + sbk;
+                    float d = float(as_type<half>(ushort(ushort(B[sb] & 0x7f) << 7))) * (128.f * 32768.f) * wm.f;
+                    uint q0, q1;
+                    if (aligned) {
+                        q0 = *(device const uint*)(B + 4 + 8 * sb);
+                        q1 = *(device const uint*)(B + 8 + 8 * sb);
+                    } else {
+                        q0 = rd32(B + 4 + 8 * sb);
+                        q1 = rd32(B + 8 + 8 * sb);
+                    }
+                    float4 wl = e2m1x4(q0 >> sh) * d, wh = e2m1x4(q1 >> sh) * d;
+#pragma unroll
+                    for (uint j = 0; j < NT; j++) {
+                        float4 xa = *(device const float4*)(xr[j][0] + c * 32), xb = *(device const float4*)(xr[j][1] + c * 32);
+                        float2 m[4];
+#pragma unroll
+                        for (uint e = 0; e < 4; e++) {
+                            simdgroup_float8x8 ma, mb, mc = make_filled_simdgroup_matrix<float, 8, 8>(-0.f);
+                            ma.thread_elements()[0] = wl[e];
+                            ma.thread_elements()[1] = wh[e];
+                            mb.thread_elements()[0] = xa[e];
+                            mb.thread_elements()[1] = xb[e];
+                            simdgroup_multiply_accumulate(mc, ma, mb, mc);
+                            m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1]);
+                        }
+                        v[l][j][0] += (m[0].x + m[1].x) + (m[2].x + m[3].x);
+                        v[l][j][1] += (m[0].y + m[1].y) + (m[2].y + m[3].y);
+                    }
+                }
+            }
+            // The butterfly over these LB lanes, then (halves) the last step across them.
+#pragma unroll
+            for (uint o = 1; o < LB; o *= 2)
+#pragma unroll
+                for (uint l = 0; l < LB; l += 2 * o)
+#pragma unroll
+                    for (uint j = 0; j < NT; j++) {
+                        v[l][j][0] = v[l][j][0] + v[l + o][j][0];
+                        v[l][j][1] = v[l][j][1] + v[l + o][j][1];
+                    }
+#pragma unroll
+            for (uint j = 0; j < NT; j++) {
+                bs[l0 / LB][j][0] = v[0][j][0];
+                bs[l0 / LB][j][1] = v[0][j][1];
+            }
+        }
+        // The butterfly's last steps, across the batches.
+#pragma unroll
+        for (uint o = 1; o < NB; o *= 2)
+#pragma unroll
+            for (uint b = 0; b < NB; b += 2 * o)
+#pragma unroll
+                for (uint j = 0; j < NT; j++) {
+                    bs[b][j][0] = bs[b][j][0] + bs[b + o][j][0];
+                    bs[b][j][1] = bs[b][j][1] + bs[b + o][j][1];
+                }
+        float tot[NT][2];
+#pragma unroll
+        for (uint j = 0; j < NT; j++) { tot[j][0] = bs[0][j][0]; tot[j][1] = bs[0][j][1]; }
+        for (uint j = 0; j < NT; j++) {
+            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc] = tot[j][0];
+            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc + 1] = tot[j][1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint wi = sg * 32 + lane; wi < NT * 64; wi += KS * (pair ? 64 : 32)) {
+            const uint j = wi / 64, i = wi % 64, r = i / 8, t = i % 8;
+            threadgroup const float* rj = red + j * 2 * KS * 64;
+            float va = rj[i], vb = pair ? rj[KS * 64 + i] : 0.f;
+            if (KS > 1) {
+                va = 0.f;
+                vb = 0.f;
+                for (uint k = 0; k < KS; k++) {
+                    va += rj[k * 64 + i];
+                    if (pair) vb += rj[(KS + k) * 64 + i];
+                }
+            }
+            if (t < nt[j] && r0 + r < p.n_out) {
+                uint tt = t0 + 8 * j + t;
+                mvk_out(y + (ulong)tt * q.sy, r0 + r, p.mode, va, vb, gate + (ulong)tt * q.sgate);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 #define MVK_NV(NAME, NR, KS, TT, H, G, C) \
-MVK_SIG(NAME) { MVK_G(NR, KS, TT, H, G) \
+MVK_SIG(NAME) { \
+    threadgroup float redm[H == 5 ? (TT > 8 ? 4 : 2) * KS * 64 : 1]; \
+    if (H == 5) { \
+        constant MV& p = q.m; \
+        bool al = ((p.w_off | p.w2_off) & 3) == 0; \
+        mvk_nvmma<KS, TT, C>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, al); \
+        return; \
+    } \
+    MVK_G(NR, KS, TT, H, G) \
     MGen<NvfW> f = { MK_NVW(wb, sb, p.w_off, p.s_off) }; MGen<NvfW> f2 = { MK_NVW(wb2, sb2, p.w2_off, p.s2_off) }; \
     mvk_body<MGen<NvfW>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
 
@@ -4447,4 +4596,33 @@ kernel void dec_fold(device const float* x [[buffer(0)]], device float* out [[bu
     }
     device float* o = out + (ulong)tg.y * p.os + b0;
     for (uint i = tid; i < p.block; i += nt) o[i] = v[i] * p.scale;
+}
+
+// The check `mma_chains` runs before plans take `mvk_nvmma`: threadgroup g's 8x8 matrices A, B
+// (row-major, at 64 g) through one f32 multiply-accumulate from -0, against the chain of fused
+// multiply-adds in k order (out[128 g ..]: the 64 products, then the 64 chains); then the
+// SIMD-group sum of 32 products (out[128 G + g]) and the 32 values (out[129 G + 32 g ..]), which
+// the host adds as an xor butterfly.
+kernel void dec_mma_check(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* out [[buffer(2)]],
+                          constant uint& groups [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off)
+    device const float* a = A + tg * 64;
+    device const float* b = B + tg * 64;
+    device float* o = out + tg * 128;
+    simdgroup_float8x8 ma, mb, mc = make_filled_simdgroup_matrix<float, 8, 8>(-0.f);
+    simdgroup_load(ma, a, 8);
+    simdgroup_load(mb, b, 8);
+    simdgroup_multiply_accumulate(mc, ma, mb, mc);
+    simdgroup_store(mc, o, 8);
+    for (uint e = lane; e < 64; e += 32) {
+        uint r = e / 8, t = e % 8;
+        float acc = a[r * 8] * b[t];
+        for (uint k = 1; k < 8; k++) acc = fma(a[r * 8 + k], b[k * 8 + t], acc);
+        o[64 + e] = acc;
+    }
+    float v = a[lane] * b[lane];
+    float sm = simd_sum(v);
+    if (lane == 0) out[128 * groups + tg] = sm;
+    out[129 * groups + 32 * tg + lane] = v;
 }
