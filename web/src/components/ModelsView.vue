@@ -3,39 +3,32 @@
 // machine, what is downloaded), any other model by its spec, downloads with live progress, the
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
 // members, their downloads, and what is in their caches.
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { store, refresh, fmtBytes, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
+import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use']);
 
-const GROUPS = [
-  ['all', 'All'],
-  ['downloaded', 'Downloaded'],
-  ['chat', 'Chat'],
-  ['vision', 'Vision-language'],
-  ['image', 'Images'],
-  ['stt', 'Speech to text'],
-  ['tts', 'Text to speech'],
-  ['embedding', 'Embeddings'],
-  ['video', 'Video'],
-];
 const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', image: 'images', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');
 const cache = ref(null);
 const cacheError = ref('');
-const group = ref('all');
-const query = ref('');
-// The downloaded models, most recently used (then largest) first; the first 8 unless expanded.
-const cacheAll = ref(false);
-const cacheShown = computed(() => {
-  const list = [...(cache.value?.entries || [])].sort((a, b) => (b.loaded - a.loaded) || ((b.last_used || 0) - (a.last_used || 0)) || (b.bytes - a.bytes));
-  return cacheAll.value ? list : list.slice(0, 8);
+// The downloaded models, in use first, then most recently used (then largest).
+const cacheShown = computed(() => [...(cache.value?.entries || [])].sort((a, b) => (b.loaded - a.loaded) || ((b.last_used || 0) - (a.last_used || 0)) || (b.bytes - a.bytes)));
+// What the pane shows: the catalog (the default: what this page is mostly for), the downloaded
+// models (`?models=downloaded`), or in a cluster what the other members have.
+const VIEWS = ['catalog', 'downloaded', 'elsewhere'];
+const view = ref(VIEWS.includes(new URLSearchParams(location.search).get('models')) ? new URLSearchParams(location.search).get('models') : 'catalog');
+watch(view, (v) => {
+  const u = new URL(location.href);
+  if (v === 'catalog') u.searchParams.delete('models');
+  else u.searchParams.set('models', v);
+  history.replaceState(null, '', u);
 });
-const showAll = ref(false);
 const manual = ref('');
 const setup = ref(null); // { spec, model (catalog entry) }
 const confirmDelete = ref(null); // a cache entry
@@ -43,57 +36,6 @@ const deleteError = ref('');
 const deleting = ref(false);
 const dialog = ref(null);
 let timer = null;
-
-function groupOf(m) {
-  switch (m.kind) {
-    case 'chat':
-      return m.capabilities.includes('image-input') || m.capabilities.includes('video-input') ? 'vision' : 'chat';
-    case 'speech-to-text':
-      return 'stt';
-    case 'text-to-speech':
-      return 'tts';
-    default:
-      return m.kind;
-  }
-}
-
-const counts = computed(() => {
-  const c = { all: 0 };
-  for (const m of catalog.value?.models || []) {
-    c.all++;
-    if (m.cached) c.downloaded = (c.downloaded || 0) + 1;
-    const g = groupOf(m);
-    c[g] = (c[g] || 0) + 1;
-  }
-  return c;
-});
-
-const shown = computed(() => {
-  const q = query.value.trim().toLowerCase();
-  const list = (catalog.value?.models || []).filter((m) => (group.value === 'all' || (group.value === 'downloaded' ? m.cached : groupOf(m) === group.value)) && (!q || m.model.toLowerCase().includes(q) || m.note.toLowerCase().includes(q) || m.capabilities.some((c) => c.includes(q))));
-  return showAll.value || q || group.value !== 'all' ? list : list.slice(0, 24);
-});
-
-function recommended(m) {
-  return m.variants.find((v) => v.recommended) || m.variants[0];
-}
-
-// Where the recommended variant runs here (`accel.label`: "GPU (Metal) prefill + decode",
-// "GPU (CUDA) prefill, CPU decode", "CPU", ..., with ", streamed from disk").
-function accelText(v) {
-  return (v.accelerator || '').replace(/, streamed from disk$/, '');
-}
-
-function fit(m) {
-  const v = recommended(m);
-  const speed = v.decode_tok_s ? ` · ~${v.decode_tok_s >= 10 ? v.decode_tok_s.toFixed(0) : v.decode_tok_s.toFixed(1)} tokens/s` : '';
-  if (!m.servable) return { cls: 'warn', text: 'Not served here (command line only)', accel: accelText(v) };
-  if (m.disk_short_gb) return { cls: 'bad', text: `${m.disk_short_gb.toFixed(1)} GB short on disk`, accel: accelText(v) };
-  if (v.runs_on === 'streamed') return { cls: 'warn', text: 'Larger than memory: streams from disk, slowly', accel: accelText(v) };
-  if (v.accelerator) return { cls: 'good', text: `Fits · ${accelText(v)}${speed}`, accel: '' };
-  const where = v.runs_on === 'gpu' ? 'on the GPU' : v.runs_on === 'cpu' ? 'on the CPU' : 'in memory';
-  return { cls: 'good', text: `Fits ${where}${speed}`, accel: '' };
-}
 
 const ACCEL_KIND = { cpu: 'CPU', metal: 'GPU · Metal', cuda: 'GPU · CUDA', vulkan: 'GPU · Vulkan', gpu: 'GPU', 'neural-engine': 'Neural Engine' };
 
@@ -332,10 +274,33 @@ onUnmounted(() => clearInterval(timer));
         </ul>
       </section>
 
-      <section class="block-section" aria-labelledby="cache-h">
+      <div class="modes views" role="group" aria-label="Show">
+        <button type="button" :aria-pressed="view === 'catalog'" data-view="catalog" @click="view = 'catalog'">Catalog</button>
+        <button type="button" :aria-pressed="view === 'downloaded'" data-view="downloaded" @click="view = 'downloaded'">
+          Downloaded <span class="count">{{ cache ? cache.entries.length : '…' }}</span>
+        </button>
+        <button v-if="store.cluster" type="button" :aria-pressed="view === 'elsewhere'" data-view="elsewhere" @click="view = 'elsewhere'">
+          On other members <span class="count">{{ elsewhere.length }}</span>
+        </button>
+      </div>
+
+      <template v-if="view === 'catalog'">
+        <CatalogList :catalog="catalog" :error="catalogError" :members-with="membersWith" @setup="openSetup" />
+
+        <section class="block-section" aria-labelledby="any-h">
+          <h2 id="any-h">Any other model</h2>
+          <form class="manual" @submit.prevent="openManual">
+            <input v-model="manual" class="field" type="text" placeholder="org/name, org/name:Q4_K_M or /path/to/model" aria-label="Model spec" spellcheck="false" />
+            <button type="submit" class="primary" :disabled="!manual.trim()">Set up…</button>
+          </form>
+          <p class="hint">A Hugging Face repo id (fetched from the ATOnline mirror when it has it, else Hugging Face), <code>org/name:QUANT</code> for one GGUF file of a repo, or a folder or file on this computer.</p>
+        </section>
+      </template>
+
+      <section v-if="view === 'downloaded'" class="block-section" aria-labelledby="cache-h">
         <h2 id="cache-h">Downloaded models</h2>
         <p v-if="cacheError" class="error" role="alert">{{ cacheError }}</p>
-        <p v-else-if="cache && !cache.entries.length" class="empty-note">No models downloaded yet — pick one from the catalog.</p>
+        <p v-else-if="cache && !cache.entries.length" class="empty-note">No models downloaded yet. <button type="button" class="link" @click="view = 'catalog'">Pick one from the catalog</button>.</p>
         <div v-else-if="cache" class="table-wrap">
           <table class="cache">
             <thead>
@@ -366,13 +331,10 @@ onUnmounted(() => clearInterval(timer));
               </tr>
             </tbody>
           </table>
-          <button v-if="!cacheAll && cache.entries.length > cacheShown.length" type="button" class="link" @click="cacheAll = true">
-            Show all {{ cache.entries.length }} downloaded models
-          </button>
         </div>
       </section>
 
-      <section v-if="store.cluster" class="block-section" aria-labelledby="else-h" data-testid="elsewhere">
+      <section v-if="store.cluster && view === 'elsewhere'" class="block-section" aria-labelledby="else-h" data-testid="elsewhere">
         <h2 id="else-h">On other members</h2>
         <p class="hint">Models in the caches of the cluster’s other members. They need no download here: a request for one runs on a member that has it, and Load… proposes that member.</p>
         <p v-if="!elsewhere.length" class="hint">Nothing that is not on this computer too.</p>
@@ -404,69 +366,6 @@ onUnmounted(() => clearInterval(timer));
           </table>
         </div>
       </section>
-
-      <section class="block-section" aria-labelledby="cat-h">
-        <h2 id="cat-h">Catalog</h2>
-        <p class="hint">The models oxinfer was tested with, checked against this computer’s memory, GPU and free disk space.</p>
-        <div class="filters">
-          <div class="modes tabs" role="group" aria-label="Kind of model">
-            <button v-for="[g, label] in GROUPS.filter(([g]) => counts[g] || g === 'all')" :key="g" type="button" :aria-pressed="group === g" @click="group = g">
-              {{ label }} <span class="count">{{ counts[g] || 0 }}</span>
-            </button>
-          </div>
-          <input v-model="query" class="field search" type="search" placeholder="Filter by name or ability" aria-label="Filter the catalog" />
-        </div>
-        <p v-if="catalogError" class="error" role="alert">{{ catalogError }}</p>
-        <p v-else-if="!catalog" class="hint" role="status">Checking this computer…</p>
-        <p v-else-if="!shown.length" class="hint">No model matches.</p>
-        <ul class="cards">
-          <li v-for="m in shown" :key="m.model" class="card">
-            <div class="card-head">
-              <h3 class="mono">{{ m.model }}</h3>
-              <span v-if="m.cached" class="badge good">Downloaded</span>
-              <span v-else-if="membersWith(m.model).length" class="badge">On {{ membersWith(m.model).join(', ') }}</span>
-            </div>
-            <p class="facts">
-              {{ m.params_b >= 1 ? `${m.params_b} B` : `${Math.round(m.params_b * 1000)} M` }} parameters · {{ m.download_gb >= 10 ? m.download_gb.toFixed(0) : m.download_gb.toFixed(1) }} GB download ·
-              {{ recommended(m).label }}, {{ recommended(m).memory_gb.toFixed(1) }} GB in memory
-            </p>
-            <p :class="['fit', fit(m).cls]">{{ fit(m).text }}</p>
-            <p v-if="fit(m).accel" class="accel-line">Runs on: {{ fit(m).accel }}</p>
-            <p class="caps">{{ m.capabilities.join(' · ') }}</p>
-            <p v-if="m.note" class="hint note">{{ m.note }}</p>
-            <button type="button" class="quiet small" :disabled="!m.servable" @click="openSetup(m.model, m)">{{ m.cached || membersWith(m.model).length ? 'Load…' : 'Set up…' }}</button>
-          </li>
-        </ul>
-        <button v-if="!showAll && group === 'all' && !query && (catalog?.models?.length || 0) > shown.length" type="button" class="link" @click="showAll = true">
-          Show all {{ catalog.models.length }} models
-        </button>
-        <template v-if="catalog?.presets?.length && (group === 'all' || group === 'image') && !query">
-          <h3 class="presets-h">Presets</h3>
-          <p class="hint">A catalog model with LoRAs and generation settings, set up under the preset's name (its LoRAs download with the first load).</p>
-          <ul class="cards">
-            <li v-for="p in catalog.presets" :key="p.id" class="card" :data-preset="p.id">
-              <div class="card-head">
-                <h3 class="mono">{{ p.id }}</h3>
-                <span v-if="p.listed" class="badge good">Set up</span>
-                <span v-else-if="p.base_cached" class="badge">base downloaded</span>
-              </div>
-              <p class="facts">{{ p.base }}{{ p.extra_download_gb ? ` + ${p.extra_download_gb} GB of LoRA` : '' }} · {{ Object.entries(p.defaults).map(([k, v]) => `${k} ${v}`).join(', ') }}</p>
-              <p class="hint note">{{ p.note }}</p>
-              <button type="button" class="quiet small" @click="openSetup(p.id)">{{ p.base_cached ? 'Load…' : 'Set up…' }}</button>
-            </li>
-          </ul>
-        </template>
-      </section>
-
-      <section class="block-section" aria-labelledby="any-h">
-        <h2 id="any-h">Any other model</h2>
-        <form class="manual" @submit.prevent="openManual">
-          <input v-model="manual" class="field" type="text" placeholder="org/name, org/name:Q4_K_M or /path/to/model" aria-label="Model spec" spellcheck="false" />
-          <button type="submit" class="primary" :disabled="!manual.trim()">Set up…</button>
-        </form>
-        <p class="hint">A Hugging Face repo id (fetched from the ATOnline mirror when it has it, else Hugging Face), <code>org/name:QUANT</code> for one GGUF file of a repo, or a folder or file on this computer.</p>
-      </section>
-
     </section>
 
     <SetupDialog v-if="setup" :spec="setup.spec" :model="setup.model" @close="closeSetup" @use="(k) => (closeSetup(), useKind(k))" />
@@ -496,77 +395,26 @@ onUnmounted(() => clearInterval(timer));
 .block-section + .block-section {
   margin-top: 2.25rem;
 }
-.filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-  align-items: center;
-  margin: 0.75rem 0 1rem;
+.catalog-section + .block-section {
+  margin-top: 2.25rem;
 }
-.tabs button {
-  font-size: 0.9rem;
+.views {
+  margin-bottom: 1.25rem;
+}
+.views button {
+  font-size: 0.95rem;
 }
 .count {
   color: var(--muted);
   font-weight: 500;
   font-size: 0.8rem;
 }
-.tabs button[aria-pressed='true'] .count {
+.views button[aria-pressed='true'] .count {
   color: inherit;
   opacity: 0.8;
 }
-.search {
-  max-width: 18rem;
-}
-.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
-  gap: 0.9rem;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.3rem;
-  padding: 0.8rem 0.9rem;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-}
-.card-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 0.5rem;
-  align-items: start;
-}
-.card h3 {
-  margin: 0;
-  font-size: 0.92rem;
-  font-weight: 650;
-  overflow-wrap: anywhere;
-}
-.facts,
-.caps {
-  margin: 0;
-  font-size: 0.85rem;
-}
-.caps {
-  color: var(--muted);
-}
-.fit {
-  margin: 0;
-  font-size: 0.88rem;
-  font-weight: 600;
-}
-.note {
-  margin-top: 0;
-}
-.accel-line {
-  margin: 0;
-  font-size: 0.85rem;
-  color: var(--muted);
+.block-section + .views {
+  margin-top: 1.75rem;
 }
 .accels {
   margin-top: 0.6rem;
@@ -601,10 +449,6 @@ onUnmounted(() => clearInterval(timer));
 }
 .badge.muted {
   color: var(--muted);
-}
-.card .quiet {
-  align-self: start;
-  margin-top: auto;
 }
 .manual {
   display: flex;
@@ -706,8 +550,5 @@ onUnmounted(() => clearInterval(timer));
   .manage {
     grid-template-columns: 1fr;
   }
-}
-.presets-h {
-  margin: 1.5rem 0 0.25rem;
 }
 </style>

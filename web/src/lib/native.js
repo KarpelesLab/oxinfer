@@ -276,3 +276,66 @@ export function loadLine(m) {
       return 'Not loaded (loads on first use)';
   }
 }
+
+// ---- the catalog (GET /api/web/catalog) ---------------------------------------------------------
+
+/// The catalog's entries by family (`family`, `family_name`: the server groups the packagings
+/// of one model, its quantizations, formats and derivatives such as uncensored builds), in
+/// catalog order. Each family: `{ id, name, members, packagings, derivatives, pick }`, `pick`
+/// the entry the server proposes for this machine (`family_pick`), `derivatives` the members
+/// with edited weights (`derivative`), `packagings` the others.
+export function catalogFamilies(models) {
+  const by = new Map();
+  for (const m of models || []) {
+    const id = m.family || m.model;
+    let f = by.get(id);
+    if (!f) {
+      f = { id, name: m.family_name || m.model, members: [], packagings: [], derivatives: [], pick: null };
+      by.set(id, f);
+    }
+    f.members.push(m);
+    (m.derivative ? f.derivatives : f.packagings).push(m);
+    if (m.family_pick) f.pick = m;
+  }
+  for (const f of by.values()) f.pick ||= f.packagings[0] || f.members[0];
+  return [...by.values()];
+}
+
+/// The variant of a catalog entry it runs as here by default (the server's `recommended`).
+export function recommendedVariant(m) {
+  return m.variants.find((v) => v.recommended) || m.variants[0];
+}
+
+/// How a catalog entry fits this computer, as a badge: `{ rank, cls, text }`, best rank first
+/// (0 on the GPU, 1 in memory, 2 streamed from disk, 3 far larger than memory, 4 short of disk
+/// space, 5 not served by this server). `budgetGb`: the memory for models (the catalog's
+/// `hardware.memory_budget_gb`).
+export function catalogFit(m, budgetGb) {
+  const v = recommendedVariant(m);
+  if (m.servable === false) return { rank: 5, cls: 'warn', text: 'Command line only' };
+  if (m.disk_short_gb && !m.cached) return { rank: 4, cls: 'bad', text: 'Disk short' };
+  if (v.runs_on === 'streamed') {
+    // (Streaming reads from storage what memory cannot hold: past a few times the memory, a
+    // token takes minutes.)
+    if (budgetGb && v.memory_gb > 4 * budgetGb) return { rank: 3, cls: 'bad', text: 'Too big' };
+    return { rank: 2, cls: 'warn', text: 'Streams slowly' };
+  }
+  if (v.runs_on === 'gpu') return { rank: 0, cls: 'good', text: 'Fits on GPU' };
+  return { rank: 1, cls: 'good', text: 'Fits' };
+}
+
+/// Parameters in a few characters: "360 M", "1.2 B", "35 B".
+export function fmtParams(b) {
+  if (!b && b !== 0) return '';
+  if (b < 1) return `${Math.round(b * 1000)} M`;
+  if (b >= 1000) return `${+(b / 1000).toFixed(1)} T`;
+  return `${b >= 10 ? Math.round(b) : +b.toFixed(1)} B`;
+}
+
+/// Gigabytes in a few characters: "0.8 GB", "37 GB".
+export function fmtGb(gb) {
+  if (gb === null || gb === undefined) return '?';
+  if (gb >= 1000) return `${(gb / 1000).toFixed(1)} TB`;
+  if (gb < 0.1) return `${Math.max(1, Math.round(gb * 1000))} MB`;
+  return `${gb >= 10 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
+}
