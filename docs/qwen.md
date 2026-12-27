@@ -343,6 +343,16 @@ the GGUF and its `mmproj` file (`Qwen3.8-27B-Heretic-mmproj-F16.gguf`, which has
 fetched with the model when it is at the repository's top level, or passed as `--mmproj`), NVFP4 and FP8. On each of
 them the CUDA run gives the CPU run's tokens.
 
+The FP8 rows above ran on the CPU with CUDA too: until December 27 the backend took no FP8
+matrix. They now go to the device ([FP8 on CUDA](platforms.md#fp8-e4m3-weights-december-27)),
+and the release decodes there. On an RTX PRO 6000 (its card's memory otherwise free) against
+its 192-core host, the sky prompt ("Explain in three sentences why the sky is blue.", 64
+tokens): the same 64 tokens on both, decode 3.9 tok/s on the CPU and 41.7 with CUDA, prefill
+of 85 tokens 62 and 454 tok/s. `oxinfer doctor`: 0.00000 nats and logits within 0.004 on the
+13-token prompt and its steps; 0.00082 nats at the 611-token prompt (largest logit difference
+1.29, its prefill plan's f16 inputs: with `OXINFER_PREFILL_GPU=0`, 0.00000 nats and 0.015;
+the IQ2_XS file's figure there is 0.00264), the steps after it 0.00001.
+
 `--mtp` gives the plain greedy tokens in every case tried: bf16 on the CPU (one prompt, 3.15
 tokens per forward, 75% of drafts accepted, 2.8 tok/s against 1.2), `--quant q4` on the three
 prompts on the CPU, with CUDA and with `--exact-verify` (2.86 tokens per forward and 8.0 tok/s

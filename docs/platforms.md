@@ -2064,8 +2064,9 @@ The kernels read each E4M3 value exactly as a half and the activations as two ha
 sums and the scales applied in f32, so a product is within float32 rounding of the CPU's
 (`cuda::fp8_tests`, `OXINFER_FP8_CUDA_TEST=1`: every layout through the GEMM, the matvecs and
 the experts, 1.5e-7 of the products' magnitudes from f64, 6.6e-7 from the CPU's own outputs;
-tiny Qwen3, Qwen3-MoE, Qwen3.5 and Qwen3.5-MoE checkpoints in four of the layouts through the
-decode and prefill plans, 0.00000 nats and logits within 0.004 of the CPU's).
+tiny Qwen3, Qwen3-MoE (also at width 1024 with experts of 384, many blocks a matrix), Qwen3.5
+and Qwen3.5-MoE checkpoints in four of the layouts through the decode and prefill plans,
+0.00000 nats and logits within 0.004 of the CPU's).
 
 On real weights (64 greedy tokens of "Explain in three sentences why the sky is blue.";
 `oxinfer doctor`: a 13- and a 611-token prompt and their steps, 8 positions):
@@ -2076,6 +2077,8 @@ On real weights (64 greedy tokens of "Explain in three sentences why the sky is 
 | RedHatAI/Qwen3-0.6B-FP8-dynamic (per row) | RTX 5080 | 0.00000, 0.022 | the same 46 tokens | 49.5 / 589 |
 | RedHatAI/Llama-3.2-1B-Instruct-FP8 (per tensor, `input_scale`) | RTX 5080 | 0.00000, 0.009 | the same 64 tokens | 29.5 / 398 |
 | nvidia/Qwen3-8B-FP8 (ModelOpt, per tensor) | RTX PRO 6000 | 0.00000; 0.009 on the short prompt, 0.28 at the 611-token prompt (its prefill plan's f16 inputs: 0.051 with `OXINFER_PREFILL_GPU=0`) | the same 64 tokens | 13.8 / 138.7 |
+| darrellbest/Qwen3.8-27B-Heretic-FP8 (per row; Gated DeltaNet and attention layers) | RTX PRO 6000 | 0.00000, 0.004 on the short prompt; 0.00082 nats at the 611-token prompt (logits 1.29, its prefill plan: 0.00000 and 0.015 with `OXINFER_PREFILL_GPU=0`) | the same 64 tokens | 3.9 / 41.7 |
+| Qwen/Qwen3-30B-A3B-FP8 (128 x 128; 128 routed experts, gate and up apart) | RTX PRO 6000 | 0.00009 nats; logits within 0.006 on four of the short prompt's five positions, 1.07 at one (a routing near-tie), 0.36 at the 611-token prompt, 0.49 / 1.10 at its steps | the same 58 tokens | 18.7 / 184.3 |
 | Qwen/Qwen3-0.6B-FP8, RedHatAI's -dynamic | DGX Spark | 0.00000; 0.014, 0.021 | the same 60, 46 tokens | 39.2, 40.2 / 242.7, 235.9 |
 
 Qwen-Image-2512 with lightx2v's `qwen_image_2512_fp8_e4m3fn_scaled_4steps_v1.0.safetensors`
@@ -2083,6 +2086,16 @@ Qwen-Image-2512 with lightx2v's `qwen_image_2512_fp8_e4m3fn_scaled_4steps_v1.0.s
 whole transformer passes 56.3 dB from the CPU's image (max pixel difference 23), op by op
 (`--no-device-passes`) 61.1 dB (7); a pass 1.29 s (0.71 s warm) whole, 3.23 s op by op, 4.91 s
 on the CPU. (The q4 row of the table above: 56.0 dB.)
+
+The decode plans' expert matvecs read an up matrix's rows with its gate's block scales until
+this check (`mvx_K`, `mvxg_K`: no block-scaled format had reached them with gate and up apart):
+Qwen3-30B-A3B-FP8's steps were 2.2 to 3.5 logits from the CPU's, one of them with another
+likeliest token, inside the self-check's tolerance (0.087 nats), and the tiny MXFP8 experts'
+0.08 to 0.14; with each row's own scales 0.004 to 0.006 and 0.001. What stays after a long
+prompt is the device's half KV copies and the prefill plan's f16 inputs, by design: on the
+model cut to its first 14 layers (a routed model that random, whose choices of experts flip on
+rounding), its 611-token prompt and the steps after it are 0.013 to 0.028 nats from the CPU, and
+0.000 logits apart with `--gpu-kv f32` and `OXINFER_PREFILL_GPU=0`.
 
 Not run on real weights: DeepSeek, Mistral, MiniMax, GLM and ERNIE's FP8 releases (hundreds of
 GB; their layouts are the table's first two rows, run on the tiny checkpoints and in
