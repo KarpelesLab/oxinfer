@@ -4177,6 +4177,8 @@ impl Adaptive {
     /// costs its whole verification (7 drafts: about 4 plain steps on Inkling-2 at 3 bits, 3
     /// drafts 2); where drafts are accepted, the next rounds draft the whole block.
     const PROBE_K: usize = 3;
+    /// A longer probe's verification against [`Self::PROBE_K`]'s, at most ([`Self::probe_k`]).
+    const PROBE_SLACK: f64 = 1.05;
     /// How much faster per token draft rounds must have been than plain steps to go on drafting:
     /// a round also breaks the chain of plain steps (the next pass then starts cold), which its
     /// measured time does not hold; drafting at a measured 0-5% gain lost 2-4% end to end on
@@ -4298,7 +4300,7 @@ impl Adaptive {
             return 0;
         };
         if self.draft.1 < 2 {
-            return k_max.min(Self::PROBE_K);
+            return self.probe_k(k_max);
         }
         // The plain step measured again: every so many draft rounds in a row (none is run
         // while every round drafts, and a cost from before the machine's load changed would
@@ -4325,9 +4327,24 @@ impl Adaptive {
         if crate::spec_cost::probe_due_every(self.plain_run, loss, plain, self.gain.2, Self::PROBE_PER_SAMPLE)
             || (self.hint && self.plain_run >= Self::HINT_STEPS)
         {
-            return self.best_k(k_max).min(Self::PROBE_K);
+            return self.best_k(k_max).min(self.probe_k(k_max));
         }
         0
+    }
+
+    /// The drafts of a probe (and of the first two draft rounds): [`Self::PROBE_K`], or more
+    /// where verifying more is estimated to cost no more than 5% beyond it, so that a probe
+    /// that finds the text predictable gives what a block can. (Metal's fast kernels verify 4
+    /// to 8 tokens in about the time of 4: an M3 Ultra, Muse Glimmer's GGUF, 54.0 to 55.8 ms
+    /// for 26.1 a step; a probe of 3 drafts gave at most 4 tokens for that time, and the
+    /// policy decoded plainly for most of a reply its drafts doubled.)
+    fn probe_k(&self, k_max: usize) -> usize {
+        let base = k_max.min(Self::PROBE_K);
+        let Some(c) = self.verify_time(base) else { return base };
+        (base + 1..=k_max)
+            .take_while(|&k| self.verify_time(k).is_some_and(|v| v <= c * Self::PROBE_SLACK))
+            .last()
+            .unwrap_or(base)
     }
 
     /// The number of drafts (1 to `k_max`) with the most expected tokens per second (see the
@@ -6758,6 +6775,20 @@ mod tests {
             })
             .count();
         assert!(probes >= 8, "{probes} probes");
+        // A probe takes a longer block where its verification is priced as about a probe's:
+        // Metal's fast kernels, not CUDA's exact sweeps.
+        use crate::spec_cost::{CostPrior, VerifyBackend};
+        for (backend, k) in [(VerifyBackend::MetalFast, 7), (VerifyBackend::Cuda, 3)] {
+            let mut a = Adaptive {
+                prior: CostPrior::new(backend),
+                ..Adaptive::default()
+            };
+            for _ in 0..2 {
+                assert_eq!(a.choose(7), 0);
+                a.record(&[], 0, 0, 1, 0.0, 0.010);
+            }
+            assert_eq!(a.choose(7), k, "{backend:?}");
+        }
     }
 
     /// Greedy DSpark decoding with the cost-aware policy (rounds with and without drafts, blocks
