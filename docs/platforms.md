@@ -16,7 +16,7 @@ GPU (metal #0): Apple M5 Max, memory 115.4 GB (unified with CPU)
 | Apple Silicon (macOS, iOS) | NEON kernels (GGUF Q8_0 / Q4_0 / Q4_K / Q6_K weights interleaved four rows at a time for CPU decoding when read into memory, `cpu_repack`; CPU prefill GEMMs on the SME tiles on M4 and later, `prefill_gemm`) + Metal GEMM for prefill; on M5 / A19 the GPU matrix units (prefill GEMMs and MoE experts), on M1-M4 the same half-input GEMMs on SIMD-group matrices; single-token decode entirely on the GPU (Llama 3, Qwen3 / 3.5 / 3.8 incl. MoE, Gemma 3 / 4 incl. 26B-A4B) | measured; the f32 GEMM gives bit-identical logits to the CPU path, the matrix units and their SIMD-group versions (default) ~3e-4 relative per product (`OXINFER_METAL_MMA=0` for bit-identical); iOS: runs in the Simulator (CPU and Metal; `ios/`), Inkling-2 Mini there greedy-identical to the Mac on CPU, Metal and streamed ([iOS / iPadOS](inkling.md#ios--ipados)) |
 | Apple Neural Engine (macOS 15 / iOS 18) | Core ML, for ANEMLL-converted models | measured on macOS; builds for iOS; see [Core ML](coreml.md#core-ml--apple-neural-engine) |
 | x86-64 (Linux, Windows, macOS) | AVX2 + FMA + F16C kernels chosen at run time: bf16 / f32 dot tiles and prefill GEMM, Q8 via `maddubs`, Q4, every GGUF format, decode attention; scalar fallback below AVX2 or with `OXINFER_SIMD=scalar` (`--devices` prints the set in use). With AVX-512F the prefill GEMM takes 16 rows x 16 tokens per step and is cache-blocked by columns, bit-identical to the AVX2 GEMM (`OXINFER_SIMD=avx2` keeps the latter; see [x86-64 CPU kernels](performance.md#x86-64-cpu-kernels-november-2026)); the grid-table i-quants unpack with AVX2. With AVX-512 VNNI a language model's prompt takes the int8 prefill GEMM (`vpdpbusd`; `prefill_gemm=fast`, the default there, with the decode kernels' activation rounding; `prefill_gemm=exact` keeps the f32 GEMM; see [x86-64 CPU prefill](performance.md#x86-64-cpu-prefill-november-2026)), and without it `fast` is the f32 GEMM; a Qwen-family prompt's attention is the per-head loop with AVX2 / AVX-512 kernels (the bits of one-token attention; faster here than the score and value GEMMs other architectures take), and the Gated DeltaNet rule and element-wise passes use AVX2 / AVX-512 with the scalar loops' bits; Q4's multi-token column kernel and LoRA's dot products are NEON-only (x86 runs the token-pair and portable loops) | executed on Linux on one Zen 5 CPU (Threadripper 9970X); Windows and macOS compile only. Every AVX2 kernel is tested directly against its scalar fallback (bit for bit for the integer parts, GGUF rows and attention; 1e-6 of the summed magnitudes for the f32 sums). Qwen3.5-0.8B on 5 prompts, AVX2 against scalar: last-prompt-token logits within 4.8e-5 (bf16, Q8, Q4), same top 10; 64 greedy tokens identical in 14/15 runs, and bf16 within 5e-5 of transformers float32 with the same argmax (5/5). Q8 decode steps differ between the two by 0.4-0.6 in the largest logit (same top 1 on 317/320 teacher-forced steps), as far as either is from bf16: the integer block sums are identical (a build with the AVX2 integer path and the scalar order of f32 additions gives the scalar logits bit for bit over 169 steps), the f32 additions are ordered differently, and re-quantizing activations to int8 at every matmul amplifies that. Llama-3.2-1B GGUF (Q4_K_M, Q8_0): decode-kernel passes (`--prefill-chunk 1`) give bit-identical logits and greedy text to the portable path (10/10); with the f32 prefill GEMM the last hidden state differs by rounding (up to 1.8e-4 on values up to 17) and the logits by either ~2e-5 or 1.6e-3 to 5.7e-3: the LM head of the last token is a one-token pass on int8 activations, and the larger figure appears exactly when that rounding moves one to three of the 2048 int8 activations by one step (7/16 pseudo-random prompts on Q4_K_M, 5/16 on Q8_0; an f32 LM head pass on the same states stays within 1e-4 on all 32); on the 5 chat prompts 4.8e-3 / 3.5e-5 at most, 48 greedy tokens identical in 3/5 and 5/5 |
-| Linux / Windows + NVIDIA | CUDA driver API + NVRTC-compiled kernels (`cuda.rs`): prefill GEMMs (bf16, Q8, Q4, affine Q4, the GGUF block formats), MoE experts (resident or streamed), convolutions, group / layer norms, attention; whole decode steps, single-token and multi-token (speculative verification), over the same formats; whole-pass prefill plans for GGUF weights ([below](#cuda)); whole FLUX.1 / Chroma transformer passes with the activations kept on the device ([FLUX.1](flux.md#whole-passes-on-cuda)); Inkling-2 / Mini whole prefill and decode passes on kernels of its own (every GGUF format but the ternary / 1-bit ones, NVFP4, MXFP8); loaded as a native binary, so a toolkit newer than the driver works | measured on Linux on one RTX 5080 (NVRTC 13.4, driver CUDA 13.2) and one RTX PRO 6000 Blackwell (Inkling-2), see [CUDA](#cuda), and on aarch64 on one DGX Spark (GB10, compute capability 12.1, NVRTC 13.0, unified memory), see [DGX Spark](#dgx-spark-aarch64-linux); Windows and other GPUs not run |
+| Linux / Windows + NVIDIA | CUDA driver API + NVRTC-compiled kernels (`cuda.rs`): prefill GEMMs (bf16, Q8, Q4, affine Q4, the GGUF block formats, FP8 E4M3 with its scales per tensor, row, block or MXFP8 run: [FP8](#fp8-e4m3-weights-december-27)), MoE experts (resident or streamed), convolutions, group / layer norms, attention; whole decode steps, single-token and multi-token (speculative verification), over the same formats; whole-pass prefill plans for GGUF weights ([below](#cuda)); whole FLUX.1 / Chroma transformer passes with the activations kept on the device ([FLUX.1](flux.md#whole-passes-on-cuda)); Inkling-2 / Mini whole prefill and decode passes on kernels of its own (every GGUF format but the ternary / 1-bit ones, NVFP4, MXFP8); loaded as a native binary, so a toolkit newer than the driver works | measured on Linux on one RTX 5080 (NVRTC 13.4, driver CUDA 13.2) and one RTX PRO 6000 Blackwell (Inkling-2), see [CUDA](#cuda), and on aarch64 on one DGX Spark (GB10, compute capability 12.1, NVRTC 13.0, unified memory), see [DGX Spark](#dgx-spark-aarch64-linux); Windows and other GPUs not run |
 | Linux on aarch64 (Arm's Cortex / Neoverse cores) | the NEON kernels, with the choices that measured faster on a DGX Spark: a language model's prompt takes the int8 prefill GEMM on `SMMLA` where the CPU has i8mm (`SDOT` without), cache-blocked by columns, with the SDOT GEMM's bits; the f32 prefill GEMM (`prefill_gemm=exact`, float-stored weights) is cache-blocked by columns too, bit-identical to the whole-row one; a Qwen-family prompt's attention is the per-head loop on NEON kernels over blocks of queries (the bits of one-token attention) in place of the score and value GEMMs. SVE / SVE2 are not used (128-bit vectors on these cores issue no faster than NEON) and the bf16 instructions neither. `--devices` prints the kernels chosen; `OXINFER_I8_MMLA=0`, `OXINFER_I8_KB=0`, `OXINFER_GEMM_KB=0` and `OXINFER_ATTN_NEON=0` give the previous ones back | measured on one DGX Spark (10 Cortex-X925 + 10 Cortex-A725, no SME), see [DGX Spark CPU](performance.md#dgx-spark-cpu-november-2026): each new kernel is tested against the one it replaces bit for bit, `prefill_gemm=exact` logits with the GEMM attention are byte-identical to the previous build's (Llama-3.2-1B Q4_K_M and Q8_0, Qwen3.5-9B q4, Qwen3.8-27B GGUF), and the per-head loop moves the last prompt position by a KL of 1e-12 to 4e-8; the test suite, Qwen3.5-0.8B against transformers float32 and the three devices against each other are under [DGX Spark](#dgx-spark-aarch64-linux); with an NVIDIA GPU, CUDA and Vulkan as on x86-64; other Arm servers and SME machines running Linux not run |
 | Android (aarch64) | NEON kernels | cross-compiles (`aarch64-linux-android`) |
 | Vulkan (any GPU with a Vulkan 1.0 driver) | compute shaders through the Vulkan loader (`vulkan.rs`, SPIR-V embedded in the binary): prefill GEMMs only (bf16, Q8, Q4, affine Q4); MoE experts, convolutions, norms, attention and decoding stay on the CPU | measured on Linux on one RTX 5080 (NVIDIA driver, Vulkan 1.4): logits bit-identical to the CPU path and the same greedy text for the four weight formats, see [Vulkan](#vulkan); the same on one integrated device, a DGX Spark's GB10 ([DGX Spark](#dgx-spark-aarch64-linux)); other vendors, Windows, Android and MoltenVK not run |
@@ -1874,8 +1874,9 @@ IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and MXFP4. Three things run on the
   tok/s at 512 tokens, against 199 on the CPU alone).
 
 Still on the CPU, automatically: the ternary and 1-bit formats (TQ1_0, TQ2_0, Q1_0, Q2_0, PQ2_0,
-PTQ1_0) and FP8 matrices with block scales (no kernels; a model with one such matrix decodes on
-the CPU), Hadamard-folded matrices,
+PTQ1_0), FP8 matrices whose scale blocks are narrower than 32 columns (every FP8 layout of the
+releases goes to the device since December 27: [FP8 E4M3 weights](#fp8-e4m3-weights-december-27)),
+Hadamard-folded matrices,
 GGUF experts whose gate and up matrices differ in format (GGUF MoE experts otherwise take the
 plans since December 2026, checked on Qwen4-35B-A3B, `qwen35moe` and Gemma 4 26B-A4B files
 ([above](#cuda)) and against the definition in `cuda::tests::ggml_experts_match_definition`),
@@ -2038,6 +2039,56 @@ PRO 6000 Blackwell against llama.cpp's CUDA backend (built from source, `llama-b
 | release (NVFP4) | oxinfer | 3481 | 4227 | 116.4 | 107.5 / 95.8 |
 
 Prefill of 2048 tokens after 32k of context: 2333 tok/s against llama.cpp's 1094 (Q8_0).
+
+### FP8 E4M3 weights (December 27)
+
+Every model's FP8 matrices go to the device (`CudaBackend::upload_fp8`, written for LTX-2.3's
+`-fp8` files): the E4M3 bytes as stored and their scales as f32 (MXFP8's E8M0 bytes expanded,
+an eighth of the bytes again), read by the `K_F8` kernels of `inkling_cuda.cu` (the prompt
+GEMMs, the matvecs and their gate / up pairs, the routed experts, the decode and prefill plans).
+A matrix with one scale, or with blocks that all hold one value, takes it as the factor on its
+outputs over a unit block scale. Until then these matrices stayed on the CPU, and a decode plan
+with one of them was not built. What the loaders make of the releases, and what the device does
+with it:
+
+| Layout | Releases (loader) | On the device |
+|---|---|---|
+| `weight_scale_inv` per 128 x 128 block (f32 or bf16; 64, 256, ... read from the grid) | DeepSeek, Qwen's `-FP8`, Mistral, MiniMax-M2, GLM-5.3, ERNIE (`model::fp8_matrix`) | the blocks' scales, partial blocks at the edges |
+| `weight_scale_inv` as E8M0 bytes per run of 32 (MXFP8) | GLM-5.4, MiniMax-M3, Inkling-2's experts; Mistral 5's `qscale_weight` | expanded to f32 |
+| `weight_scale` per row (`FP8_DYNAMIC`, lightx2v) | compressed-tensors (Qwen3.8-27B-Heretic-FP8), Qwen-Image's lightx2v files (`model::fp8_scaled`) | one block per row |
+| one `weight_scale` (ComfyUI's `scale_weight`, ModelOpt, compressed-tensors per-tensor) | LTX-2.3 `-fp8`, MiniMax-H3, Qwen-Image's ComfyUI files, nvidia/*-FP8 | the factor on the outputs |
+| `input_scale` (static activation scale) | ModelOpt, compressed-tensors static | not read, on the CPU either: the activations stay float |
+| scale blocks narrower than 32 columns, rows not whole runs of 32 | none of the releases | declined: the CPU runs the matrix |
+
+The kernels read each E4M3 value exactly as a half and the activations as two halves, with f32
+sums and the scales applied in f32, so a product is within float32 rounding of the CPU's
+(`cuda::fp8_tests`, `OXINFER_FP8_CUDA_TEST=1`: every layout through the GEMM, the matvecs and
+the experts, 1.5e-7 of the products' magnitudes from f64, 6.6e-7 from the CPU's own outputs;
+tiny Qwen3, Qwen3-MoE, Qwen3.5 and Qwen3.5-MoE checkpoints in four of the layouts through the
+decode and prefill plans, 0.00000 nats and logits within 0.004 of the CPU's).
+
+On real weights (64 greedy tokens of "Explain in three sentences why the sky is blue.";
+`oxinfer doctor`: a 13- and a 611-token prompt and their steps, 8 positions):
+
+| Model (layout) | Machine | `oxinfer doctor` | Greedy text | Decode tok/s, CPU / CUDA |
+|---|---|---|---|---|
+| Qwen/Qwen3-0.6B-FP8 (128 x 128, bf16 scales) | RTX 5080 | 0.00000 nats, logits within 0.014 (the bf16 Qwen3-0.6B: 0.012) | the same 60 tokens | 49.2 / 592 |
+| RedHatAI/Qwen3-0.6B-FP8-dynamic (per row) | RTX 5080 | 0.00000, 0.022 | the same 46 tokens | 49.5 / 589 |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8 (per tensor, `input_scale`) | RTX 5080 | 0.00000, 0.009 | the same 64 tokens | 29.5 / 398 |
+| nvidia/Qwen3-8B-FP8 (ModelOpt, per tensor) | RTX PRO 6000 | 0.00000; 0.009 on the short prompt, 0.28 at the 611-token prompt (its prefill plan's f16 inputs: 0.051 with `OXINFER_PREFILL_GPU=0`) | the same 64 tokens | 13.8 / 138.7 |
+| Qwen/Qwen3-0.6B-FP8, RedHatAI's -dynamic | DGX Spark | 0.00000; 0.014, 0.021 | the same 60, 46 tokens | 39.2, 40.2 / 242.7, 235.9 |
+
+Qwen-Image-2512 with lightx2v's `qwen_image_2512_fp8_e4m3fn_scaled_4steps_v1.0.safetensors`
+(per-row scales), 512x512, 4 steps, seed 1, RTX PRO 6000 against its host CPU (192 cores): the
+whole transformer passes 56.3 dB from the CPU's image (max pixel difference 23), op by op
+(`--no-device-passes`) 61.1 dB (7); a pass 1.29 s (0.71 s warm) whole, 3.23 s op by op, 4.91 s
+on the CPU. (The q4 row of the table above: 56.0 dB.)
+
+Not run on real weights: DeepSeek, Mistral, MiniMax, GLM and ERNIE's FP8 releases (hundreds of
+GB; their layouts are the table's first two rows, run on the tiny checkpoints and in
+`cuda::fp8_tests`). On a unified-memory device the FP8 matrices are copied, not read in place
+(`host_weight` takes no FP8 yet): the mapped file's pages and the copy, until the system drops
+the pages.
 
 ### The int8 prefill GEMM
 

@@ -338,10 +338,11 @@ impl BlockScales {
 /// Whether MXFP8 matrices keep their E8M0 scale bytes as stored (a quarter of the f32 scales'
 /// memory, and mapped from the file instead of copied): always, unless
 /// `OXINFER_MXFP8_SCALES=f32` expands them anyway (comparisons). The CPU and Metal kernels decode
-/// the bytes; CUDA has no kernels for block-scaled FP8 matrices but Inkling-2's, whose upload
-/// expands the bytes of each matrix it copies to the device. (Until December 26 the scales were
-/// expanded at load under CUDA: 94 GB of f32 for GLM-5.4's 780 GB MXFP8 release, beside its
-/// weights streamed from the file, so a streamed load on a DGX Spark ran out of memory.)
+/// the bytes; CUDA's FP8 uploads (every model's since December 27, `CudaBackend::upload_fp8`,
+/// and Inkling-2's own) expand the bytes of each matrix they copy to the device. (Until
+/// December 26 the scales were expanded at load under CUDA: 94 GB of f32 for GLM-5.4's 780 GB
+/// MXFP8 release, beside its weights streamed from the file, so a streamed load on a DGX Spark
+/// ran out of memory.)
 pub fn e8m0_in_place() -> bool {
     std::env::var("OXINFER_MXFP8_SCALES").map_or(true, |v| v != "f32")
 }

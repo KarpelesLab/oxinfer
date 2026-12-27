@@ -173,7 +173,13 @@ embeddings 1.7e-7). The 512-token caption of the tiny layered model is the same 
 transformers' `generate` gives. On the real FP8 files, `fp8 * scale` of three layers read out of
 `qwen_image_2512_fp8_e4m3fn_scaled.safetensors` (per-row scales) and of the ComfyUI-layout
 `..._comfyui_4steps_...` file differs from Qwen-Image-2512's bf16 weights by 2.6-2.7% (FP8's
-rounding; the latter has the Lightning LoRA merged); no generation was run from a 20 GB FP8 file.
+rounding; the latter has the Lightning LoRA merged). One generation from lightx2v's
+`qwen_image_2512_fp8_e4m3fn_scaled_4steps_v1.0.safetensors` (512x512, 4 steps, seed 1, "a
+lighthouse at dusk on a rocky shore") ran on an RTX PRO 6000 and on its host's CPU (December
+27): the CUDA whole passes, the FP8 rows on the device, 56.3 dB from the CPU's image (max pixel
+difference 23), op by op 61.1 dB; a pass 1.29 s (0.71 s warm) against 4.91 s on 192 cores
+([FP8 on CUDA](platforms.md#fp8-e4m3-weights-december-27)). The ComfyUI-layout file was not
+run.
 
 On real weights (Qwen-Image-2512 with unsloth's Q3_K_M GGUF transformer, 512x512, CPU): the
 residuals of InstantX's Union ControlNet at the first step, on oxinfer's own latents, control
