@@ -11,6 +11,7 @@
 //! glimmer_check --logits MODEL IDS_FILE OUT.bin [--chunk N] [--cpu] [--lora FILE[:SCALE]]...
 //! glimmer_check --ppl MODEL TEXT_FILE N_CTX N_CHUNKS [--chunk N] [--cpu] [--lora FILE[:SCALE]]... [--ids-out FILE]
 //! glimmer_check --kl A.bin B.bin
+//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX]
 //! ```
 //!
 //! MODEL: a release folder, a GGUF file or a hub id. Prints, for the prefill (in chunks of N
@@ -399,6 +400,77 @@ fn chat(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+/// `--rows MODEL [STEPS] [ROWS,...] [CTX]`: batched decode steps (`TextLm::forward_batch`, the
+/// server's concurrent requests) of 1, 2, 4 and 8 sessions of CTX tokens (default 137):
+/// milliseconds a step, the median of STEPS (default 32) after two, and whether the first
+/// session's logits are those of the same steps run alone (bit for bit).
+fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let model = args.next().context("--rows MODEL [STEPS] [ROWS,...] [CTX]")?;
+    let steps: usize = args.next().map_or(Ok(32), |v| v.parse())?;
+    let counts: Vec<usize> = args
+        .next()
+        .unwrap_or("1,2,4,8".into())
+        .split(',')
+        .map(|v| v.parse())
+        .collect::<Result<_, _>>()?;
+    let ctx: u32 = args.next().map_or(Ok(137), |v| v.parse())?;
+    let dir = oxinfer::engine::resolve_model(&model, None)?;
+    oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
+    let files = ModelFiles::open(&dir, false)?;
+    let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&dir)?, &files, oxinfer::model::Quant::Bf16)?;
+    let prompt = |i: usize| -> Vec<u32> { (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect() };
+    // The first session alone, for the comparison.
+    let mut alone: Vec<Vec<f32>> = Vec::new();
+    {
+        let mut s = m.new_session();
+        let mut t = TextLm::forward(&m, &mut s, &prompt(0));
+        let mut tok = 100;
+        for _ in 0..steps + 2 {
+            t = TextLm::forward(&m, &mut s, &[tok]);
+            tok = oxinfer::sampler::argmax(&t);
+            alone.push(t.clone());
+        }
+        let _ = t;
+    }
+    for &b in &counts {
+        let mut sess: Vec<_> = (0..b)
+            .map(|i| {
+                let mut s = m.new_session();
+                TextLm::forward(&m, &mut s, &prompt(i));
+                s
+            })
+            .collect();
+        let mut toks: Vec<u32> = (0..b as u32).map(|i| 100 + i).collect();
+        let mut times = Vec::with_capacity(steps);
+        let mut same = 0;
+        for (step, al) in alone.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let ls = if b == 1 {
+                vec![TextLm::forward(&m, &mut sess[0], &[toks[0]])]
+            } else {
+                let mut refs: Vec<&mut _> = sess.iter_mut().collect();
+                TextLm::forward_batch(&m, &mut refs, &toks)
+            };
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            if step >= 2 {
+                times.push(dt);
+            }
+            same += (ls[0] == *al) as usize;
+            toks = ls.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+        }
+        times.sort_by(f64::total_cmp);
+        let med = times[times.len() / 2];
+        println!(
+            "{b} rows: {med:.2} ms a step (min {:.2}, max {:.2}), {:.1} tok/s together; first row = alone at {same} of {} steps",
+            times[0],
+            times[times.len() - 1],
+            b as f64 * 1e3 / med,
+            steps + 2
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: glimmer_check MODEL REF.safetensors [--chunk N] [--cpu] [--mmap] [--quant Q]";
@@ -420,6 +492,9 @@ fn main() -> Result<()> {
     }
     if model == "--logits" || model == "--ppl" {
         return run_text(&model, args);
+    }
+    if model == "--rows" {
+        return rows(args);
     }
     if model == "--tokenize" {
         let dir = oxinfer::engine::resolve_model(&args.next().context("--tokenize MODEL FILE")?, None)?;

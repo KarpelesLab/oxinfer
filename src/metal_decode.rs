@@ -137,8 +137,11 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
     let narrow = !few && n_out < MVK_M3_ROWS[1];
     Some(match (fmt, pair) {
         (MvFmt::Gguf(Q4_K), true) if ks == 4 && !long && !few => (1, if tt == 2 { OneH } else { OneP }),
+        // (Rows of several chunks a lane: Muse Glimmer's 19968 x 6656 pairs.)
+        (MvFmt::Gguf(Q4_K), true) if ks == 4 && !few => (if tt >= 6 { 2 } else { 1 }, Packed),
         (MvFmt::Gguf(Q4_K), false) if ks == 4 && !tall && !few => match (long, tt) {
-            (true, 2) => (2, Packed),
+            (true, _) => (2, Packed),
+            (false, 6..) if n_out >= MVK_M3_ROWS[2] => (2, Packed),
             (false, _) if narrow => (4, OneH),
             (false, 2) if n_out >= MVK_M3_ROWS[2] => (2, Packed),
             (false, 4 | 5) if n_out >= MVK_M3_ROWS[2] => (2, OneP),
@@ -13124,8 +13127,11 @@ mod tests {
         let q4k: &[(usize, usize, &[usize])] = &[
             (1025, 4096, &[2, 3, 8]),
             (2049, 4096, &[2, 4, 5]),
-            (4097, 4096, &[2, 3, 5]),
+            (4097, 4096, &[2, 3, 5, 6, 8]),
             (1025, 12288, &[2]),
+            // Muse Glimmer's rows of several chunks a lane (`mvk_rows_m3`).
+            (4097, 6656, &[2, 4, 6, 8]),
+            (1025, 19968, &[3, 8]),
         ];
         let q6k: &[(usize, usize, &[usize])] = &[
             (1025, 4096, &[2, 5]),
