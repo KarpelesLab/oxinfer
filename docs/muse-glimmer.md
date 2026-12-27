@@ -278,7 +278,9 @@ terminal codes left out); the GGUF and INT4 forms give the same reply on CUDA an
 | M3 Ultra, Metal | INT4, `-INT4-assistant` | 39.5 | 38.4 | 75.3 | 5.22 to 5.33 | 61 to 62% |
 | M3 Ultra, Metal | NVFP4 | 37.3 | 34.8 | 35.4 | 1.12 | 52% |
 
-The Spark's "now" is `85324513` (the policy change after it touches only rounds that lose).
+The Spark's "now" is `85324513` (the policy change after it touches only rounds that lose); on
+December 28 there ([The DGX Spark again](#the-dgx-spark-again-december-28)): GGUF 16.8 tok/s
+plainly and 45.1 to 45.6 with its drafter, NVFP4 15.6 and 44.5 to 45.3, INT4 15.6 and 39.3 to 39.4.
 On the M3 Ultra since ([NVFP4 rows on SIMD-group matrices](#nvfp4-rows-on-simd-group-matrices-december-27-evening),
 `e66b7112`): NVFP4 39.1 tok/s plainly and 80.4 with its drafter (5.82 tokens a pass, 59%
 accepted), GGUF 74.6, INT4 76.1; since Q4_K's rows went to the SIMD-group matrices too
@@ -391,9 +393,9 @@ idle while these ran). Every reply is the same text in all three:
 So the drafter's cost under load went from 2.3 / 3.8 / 5.6% of plain decoding's throughput at
 2 / 4 / 8 requests to 1.6 / 1.4 / 0.8%, and one request alone keeps its 1.56 times plain
 decoding's throughput (176 tok/s a stream after its first token, for 105). (At 2 requests the first one still drafts until the second is in
-the group, then hands over.) The Spark was not measured again: its copies of the Glimmer
-weights were gone and the line there is slow (the 2 to 7% above is before this change; its
-prompts' passes cost more of a step there, so the gain should be larger).
+the group, then hands over.) On the DGX Spark again (December 28, [Speed](#the-dgx-spark-again-december-28)),
+the drafter's cost under load is now 0 to 2% for the three forms (2 to 7% for the GGUF before),
+one request alone streaming at 2.3 to 2.5 times plain decoding's rate.
 
 **Where it could be the default**, then: Muse Glimmer's GGUF, INT4 and bf16 forms on every
 device (CUDA cards, the Spark's GB10, Metal), and NVFP4 on CUDA (discrete and the GB10) and on
@@ -433,7 +435,8 @@ here.
 
 ## Speed
 
-A DGX Spark (GB10, 20 cores, unified memory), December 19, greedy decoding, tok/s:
+A DGX Spark (GB10, 20 cores, unified memory), December 19, greedy decoding, tok/s (the CUDA rows
+measured again on December 28, [below](#the-dgx-spark-again-december-28)):
 
 | form | device | prompt of 7501 tokens | prompt of 212 to 413 | decoding | resident |
 |---|---|---|---|---|---|
@@ -490,6 +493,50 @@ context (the first token comes 0.5 s later at 8 at once).
 A prompt of 8992 tokens with a fact in its middle is answered correctly in 12.4 s (GGUF) and
 34.6 s (NVFP4, on the precise prompt plan at the time); asked again it gives the same token
 ids from the cache in 3.1 s and 3.6 s.
+
+### The DGX Spark again (December 28)
+
+`12ab1a2a`, the Spark at 192.168.0.51, one process at a time, with everything since the tables
+above: the GQA attention, NVFP4's MLP inputs as exact integers and its attention's
+projections on the tensor cores, the INT4 folder's int8 steps, q / k / v launch and fused norms,
+the drafter's device plans, a prompt's features skipped under load, and one row a warp in the
+int8 sweeps on this device (two, tuned on an RTX PRO 6000, cost the GGUF's batched steps 13% here:
+the server at 8 requests 85.2 tok/s, 98.5 with one). Decoding 256 tokens of the Python function of
+[Speculative decoding](#speculative-decoding), prompt lookup on, `--prompt-cache none`, three runs
+each in turn, tok/s; every drafted reply is plain decoding's byte for byte, and the INT4 folder's
+is the GGUF's:
+
+| form, drafter | plain | the drafter | before: plain / the drafter |
+|---|---|---|---|
+| GGUF `Q4_K`, `dflash-*.gguf` | 16.8 / 16.8 / 16.8 | 45.6 / 45.2 / 45.1 | 16.6 / 45.5 (December 27) |
+| NVFP4, `-NVFP4-assistant` | 15.7 / 15.6 / 15.6 | 44.5 / 45.3 / 44.5 | 14.9 / 30.9 (December 27) |
+| INT4, `-INT4-assistant` | 15.6 / 15.6 / 15.6 | 39.4 / 39.4 / 39.3 | 15.7 / 25.6 to 26.8 (December 19) |
+
+The drafter is 2.7 times plain decoding for the GGUF, 2.9 for NVFP4 (2.1 before: its verification
+passes of up to 16 rows are now cheap, [A discrete card](#nvfp4s-rows-the-int4-folders-steps-the-norms-december-27-later))
+and 2.5 for the INT4 folder. The server with `parallel=8` and `--prompt-cache none`,
+`tools/bench/serve_conc.py --n 1,2,4,8 --max-tokens 128 --reps 2 --same-tag` (8 different prompts
+of about 200 tokens, streamed, started together), tok/s over all the requests from their sending,
+the second repetition (the first in parentheses), and a stream's rate after its first token at 8;
+every reply is the same text with the drafter and without:
+
+| form | 1 | 2 | 4 | 8 at once | a stream at 8 |
+|---|---|---|---|---|---|
+| GGUF `Q4_K` | 18.3 (16.7) | 28.0 (27.0) | 53.3 (51.2) | 98.5 (91.3) | 13.3 |
+| GGUF, the drafter | 44.6 (37.2) | 27.9 (26.6) | 53.8 (51.1) | 96.5 (90.0) | 13.3 |
+| NVFP4 | 16.8 (15.2) | 27.0 (25.6) | 50.2 (47.5) | 90.0 (82.5) | 12.4 |
+| NVFP4, the drafter | 37.6 (30.7) | 26.2 (25.3) | 50.6 (45.8) | 90.6 (79.8) | 12.3 |
+| INT4 | 16.8 (15.1) | 26.3 (24.9) | 50.5 (46.2) | 88.2 (80.7) | 11.9 |
+| INT4, the drafter | 38.5 (30.7) | 26.4 (24.7) | 50.1 (45.9) | 86.8 (78.1) | 11.9 |
+
+Against the tables above: at 8 requests the GGUF 91.2 -> 98.5, NVFP4 50.1 -> 90.0 (85.6 with its
+attention's dp4a sweeps, `OXINFER_CUDA_PLANES_MMA=0`; a stream 11.5 -> 12.4), INT4 58.6 -> 88.2;
+with the drafter the GGUF's cost under load went from 2 to 7% (84.8, 86.3 at 8) to 0 to 2%, and one
+request alone streams at 2.5 (GGUF, 46.9 tok/s) and 2.3 (NVFP4, INT4) times plain decoding's rate
+after its first token. (The NVFP4 runs had the sweeps' rows of the tree before `12ab1a2a`, which NVFP4 does not take;
+before the INT4 runs the GPU showed 96% use at 17 W from a process not of these runs, and 0%
+between them.) NVFP4's MLP sweeps at one
+row a warp (`OXINFER_CUDA_F4_ROWS=1,1`) were level (90.0 at 8).
 
 ### A discrete card (CUDA, RTX PRO 6000)
 
@@ -715,6 +762,85 @@ tok/s; in every run the drafter's reply is plain decoding's byte for byte:
 
 NVFP4's drafter now gains 2.2 times (1.6 before; 1.17 at `a1fb3907`), the GGUF's 2.4
 (`:Q4_K_M`) and 3.4 (`:Q8_0`, whose steps cost the most).
+
+#### The attention's projections on the tensor cores, the INT4 folder's launches (December 28)
+
+The same card, shared as above (every run waited for it to show under 15% use); "before" is
+`86e2cc22`'s tree built apart, "after" the commits of this section; greedy, `--prompt-cache none`.
+
+**What the NVFP4 attention projections cost at several rows.** Their inputs have no quantizer,
+so they take the CPU's three int8 planes (`dq8_p`) and the dp4a sweeps (`mvqst_40`,
+`mvq3st_40`: 24 `dp4a` a block of 32 and a token, every warp reading every token's three planes,
+200 KB at 8 tokens over a 6656-wide input). `cuda::tests::nvfp4_f4_bench` on the RTX 5080 (us a
+launch, the rounding's launch of 5 us included) found the planes' reads half the time: with
+every token's planes made to fit L1 (an experiment, other values) a sweep of 8 tokens over 4096
+x 6656 took 48 us for 79. What did not help: the planes through shared memory with the same
+dp4a sums (82 us, as on December 27); the block's warps kept on the same 32 blocks by a barrier,
+so that the planes stay in L1 (52 us over 4096 x 6656 but 57 for 52 over 6656 x 4096, and 362.8
+for 365.7 tok/s on shiro's server at 8 requests); planes with scales a power of two apart (they
+round otherwise than the CPU's planes; not tried).
+
+**On the tensor cores, exactly** (`mvqsm_40`, `mvq3sm_40`, from 6 tokens): a block of 256
+threads and 32 rows brings the tokens' planes and its rows' bytes into shared memory by cp.async,
+32 blocks at a time, and takes the integer sums of each 16 from `mma` (m16n8k16, s8: planes 0
+and 1 of 8 tokens as the 16 rows of A, plane 2 in a second product, 8 rows of the weights as
+B, the fragments of A by ldmatrix). Integer sums do not depend on what adds them; each block's
+value is then made with the one-row kernel's float operations (the E4M3 scales through a half's
+places, over 128, x's scales times 128: the same values, each product and sum rounded where the
+one-row kernel rounds it), and each row keeps that kernel's order of sums (its lane l sums the
+blocks l, l + 32, ...: a thread keeps 16 such lanes' sums of its rows apart, and the 32 are
+added at the end as `warp_sum`'s butterfly adds them). Every row and token has a grid row per
+token's bits (`cuda::tests::nvfp4_plane_sweeps_match_rows`: 1 to 3 planes, storing and adding, a
+factor, partial warps and chunks, rows that are not 16-byte aligned on the plain sweep;
+`tests/cuda_glimmer_rows.rs`). RTX 5080, us a launch at 1 / 2 / 4 / 8 tokens:
+
+| | 4096 x 6656 | 6656 x 4096 |
+|---|---|---|
+| dp4a sweeps | 25 / 34 / 48 / 79 | 20 / 23 / 33 / 52 |
+| tensor cores (32 rows a block) | 25 / 42 / 43 / 48 | 20 / 41 / 44 / 49 |
+| tensor cores, 16 rows a block | 25 / 43 / 47 / 59 | 20 / 37 / 39 / 55 |
+
+(1 token: the one-row kernel in all.) Below 6 tokens the dp4a sweep is faster and runs. The
+tensor-core kernel is bound by its own work at about 43 us whatever the tokens (staging alone 23,
+the products and their float operations alone 45): its 128 registers allow two blocks a
+multiprocessor, and q / k / v's 4608 rows are 144 blocks, which leave some of shiro's 188
+multiprocessors idle. On shiro, a pass of 8 rows (`OXINFER_CUDA_DECODE_TRACE=3`, ms, 52 layers):
+q / k / v 2.56 -> 2.34, the attention gate 2.45 -> 1.95, the output 1.71 -> 1.74; at one row the
+three take 0.94, 0.75 and 0.80. The server at 1 / 2 / 4 / 8 requests (256 tokens, `--same-tag`,
+the second repetition): 83.6 / 145.5 / 246.5 / 364.9 -> 83.8 / 144.9 / 246.1 / 379.0 tok/s, every
+reply the same; with blocks of 16 rows 374.1 at 8. NVFP4 with its drafter (the Python function,
+prompt lookup on, three runs each in turn): 183.4 / 182.0 / 182.2 -> 183.3 / 185.1 / 185.2 tok/s
+(181.2 with the dp4a sweeps), the reply plain decoding's (87.1). `oxinfer doctor`: within
+rounding, the steps 0.00029 / 0.02247 / 0.00007 / 0.00013 / 0.00001 / 0.00004 nats from the CPU
+as before (the one-row kernels are unchanged). `OXINFER_CUDA_PLANES_MMA=N` takes them from N
+tokens (0 never), `OXINFER_CUDA_PLANES_MMA_ROWS=16` blocks of 16 rows.
+
+**The INT4 folder's launches.** A step's ops on shiro (`OXINFER_CUDA_DECODE_TRACE=3`, ms, one
+token), Meta's `Q4_K` GGUF against the folder:
+
+| | GGUF `Q4_K` | INT4 before | INT4 after |
+|---|---|---|---|
+| gate / up pairs | 5.11 | 5.23 | 5.43 |
+| down projections | 2.85 | 3.22 | 2.81 |
+| q / k / v | 0.75 | 0.80 + 0.93 (k and v: 104 launches) | 0.85 |
+| attention gate | 0.74 | 0.80 | 0.78 |
+| output | 0.65 | 0.81 | 0.86 |
+| norms | 0.44 | 0.65 | 0.63 |
+| launches a step | 682 | 943 | 734 |
+
+The k and v projections (256 x 6656) took 9 us each, a launch's latency: the folder's stores over
+one x now take one launch (`COp::Mq4a3`: `dmvq3_q4a`, sweeps `dmvq3t_q4a`, each matrix's blocks
+its own launch's), the norm before such a matvec rounds its row as `dq8a_x` does in the same
+launch (`dnorm_q8a`), and the affine kernels wait for the grids before them (PDL) with their rows
+asked into L2 meanwhile. Each row's sums are the same operations: the reply is the same byte for
+byte. 256 tokens of the story, three runs each in turn: 79.4 / 79.3 -> 86.5 / 86.5 tok/s (84.2
+without the fused norm, 79.4 without the one launch; Meta's GGUF 88.7); the server at 1 / 2 / 4 /
+8 requests: 79.2 / 114.6 / 198.3 / 299.4 -> 86.1 / 120.9 / 212.0 / 314.9 tok/s, the same replies.
+`oxinfer doctor`: within rounding, 0.00000 nats on every pass. Two rows a warp in the one-token
+kernels (`OXINFER_CUDA_Q4A_ROWS=2`) was slower (83.0). What is left of the gap to the GGUF: the
+x of the attention's output and of the down projection is still rounded by launches of its own
+(104 a step), which the GGUF's plans fold into the attention's combine and the pair's epilogue,
+and the two planes' products (one for `Q4_K`).
 
 ## On a Mac (Metal)
 
@@ -1540,6 +1666,16 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   forms unchanged; `tests/cuda_glimmer.rs`, `tests/cuda_glimmer_wrong.rs`,
   `tests/cuda_glimmer_int4.rs` and `tests/cuda_glimmer_rows.rs` on an RTX 5080; see
   [A discrete card](#nvfp4s-rows-the-int4-folders-steps-the-norms-december-27-later).
+- **NVFP4's attention projections on the tensor cores, the INT4 folder's launches, the DGX
+  Spark again** (December 28): on shiro the NVFP4 and INT4 forms' replies, plainly and (NVFP4)
+  with the drafter, the server at 1 to 8 requests (each reply the one it gets alone), `oxinfer
+  doctor` for the three 4-bit forms (within rounding on every pass); on a DGX Spark the three
+  forms plainly and with their drafters and the server at 1 to 8 requests with and without them,
+  every drafted reply plain decoding's; `tests/cuda_glimmer.rs`, `tests/cuda_glimmer_wrong.rs`,
+  `tests/cuda_glimmer_int4.rs`, `tests/cuda_glimmer_rows.rs`, `tests/gpu_glimmer_dflash2.rs`
+  and `cuda::tests::nvfp4_plane_sweeps_match_rows` on an RTX 5080; see [A discrete
+  card](#the-attentions-projections-on-the-tensor-cores-the-int4-folders-launches-december-28)
+  and [Speed](#speed).
 - **AtomicChat's Uncensored GGUFs** (shiro, an RTX PRO 6000 and its CPU): `:Q4_K_M` with
   both projectors and both drafters, `:AD-IQ2_V2`, `:GSQ-RCO-7950M-IQ2_XXS_S`, and the LoRA on
   AtomicChat's and Meta's unedited files, against llama.cpp where it applies; the other 17
@@ -1595,22 +1731,24 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   tower); only images are implemented, and a video is refused with a message.
 - **`--quant` on the quantized forms** changes nothing: they are read as stored.
 - **NVFP4 with several rows on CUDA**: its MLPs read their quantized inputs as exact integers
-  now (shiro, the server at 8 requests: 237.4 / 242.4 -> 352.7 / 361.1 tok/s, `:Q4_K_M`
-  404.1 / 413.2; [A discrete card](#nvfp4s-rows-the-int4-folders-steps-the-norms-december-27-later)).
-  What is left is the attention's projections, whose input has no quantizer and takes the
-  three int8 planes of every NVFP4 product (`dq8_p`: the CPU's rounding before a quantizer
-  that turns another rounding into other codes): 7.1 ms of a pass of 8 rows for 2.4 at one
-  (q / k / v, the attention gate, the output). Planes with scales a power of two apart
-  (the integer sums of a block's planes added before one float product) would cut their
-  float work by about three, but round otherwise than the CPU's planes; not done. The DGX
-  Spark was not run again with the new kernels (its 50.1 tok/s at 8 requests is the old
-  ones').
-- **The INT4 folder on CUDA** decodes on the int8 matvecs now (56.7 -> 79.3 tok/s on an RTX
-  PRO 6000), but below Meta's GGUF of the same codes (88.7): its scales and offsets are arrays
-  of their own beside the codes, read in two planes of x as the CPU's kernels read them
-  (turning them into `Q4_1` blocks would round each group's offset term to f16). The GGUF file
-  is the same model and the form for a GPU; oxinfer does not turn the folder into `Q4_K`
-  blocks itself, since the file's values are the folder's only to 2e-5.
+  and, from 6 tokens, its attention's projections take their integer sums from the tensor cores
+  (shiro, the server at 8 requests: 237.4 / 242.4 -> 352.7 / 361.1 -> 379.0 tok/s, `:Q4_K_M`
+  404.1 / 413.2; [A discrete card](#the-attentions-projections-on-the-tensor-cores-the-int4-folders-launches-december-28)).
+  What is left: those projections at 8 rows cost 6.0 ms of a pass for 2.5 at one (q / k / v
+  2.34, the gate 1.95, the output 1.74), the tensor-core kernel bound by its own work (the
+  fragments' loads and each block's float operations, about 43 us a launch whatever the tokens
+  on an RTX 5080) and by its blocks of 32 rows, too few for shiro's 188 multiprocessors on the
+  4608 rows of q / k / v. Planes with scales a power of two apart (the integer sums of a block's
+  planes added before one float product) would cut the float work, but round otherwise than the
+  CPU's planes; not done.
+- **The INT4 folder on CUDA** decodes on the int8 matvecs, q / k / v in one launch and its norms
+  rounding x (56.7 -> 79.3 -> 86.5 tok/s on an RTX PRO 6000), below Meta's GGUF of the same codes
+  (88.7): the x of its attention's output and of its down projections is still rounded by
+  launches of their own (104 a step; the GGUF's plans fold them into the attention's combine and
+  the pair's epilogue), and its blocks take two planes of x where `Q4_K` takes one (the CPU's
+  kernels do so; turning the blocks into `Q4_1` would round each group's offset term to f16). The
+  GGUF file is the same model and the form for a GPU; oxinfer does not turn the folder into
+  `Q4_K` blocks itself, since the file's values are the folder's only to 2e-5.
 - **The residual steps' two norms on CUDA** are two launches (Muse Glimmer's norm after a
   sublayer has an eps of its own, so the fused residual step's next norm does not apply):
   about 7 us of a step's 12.3 ms per residual step, 104 a step. A single block taking the
