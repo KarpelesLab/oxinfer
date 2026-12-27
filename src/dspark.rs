@@ -1001,6 +1001,7 @@ pub struct DsparkSession {
     /// Device state of the GPU context and block plans (KV cache copies).
     gpu_ctx: crate::gpu::decode::Slot,
     gpu_block: crate::gpu::decode::Slot,
+    gpu_head: crate::gpu::decode::Slot,
     /// Run the GPU passes on the fast plans ([`DsparkOptions::fast_verify`]).
     pub fast: bool,
     pub len: usize,
@@ -1091,6 +1092,9 @@ impl DsparkSession {
 struct GpuDraft {
     ctx: std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
     block: std::sync::Arc<dyn crate::gpu::decode::DecodePlan>,
+    /// DFlash-2: the head over the slots a pass drafts, the block plan running without it
+    /// ([`Dspark::head_graph`]).
+    head: Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>>,
 }
 
 /// Whether a model uses a DSpark draft found beside it unless told otherwise (CLI
@@ -2363,6 +2367,7 @@ impl<'a> Dspark<'a> {
             kv,
             gpu_ctx: Default::default(),
             gpu_block: Default::default(),
+            gpu_head: Default::default(),
             fast: false,
             len: 0,
             rnn: Vec::new(),
@@ -3155,11 +3160,13 @@ impl<'a> Dspark<'a> {
         };
         let mut stash = BridgeState::default();
         let mut chained = None;
-        let (hid, mut logits) = match self.gpu_block(target, sess, anchor) {
+        let (hid, mut logits) = match self.gpu_block(target, sess, anchor, first, k) {
             Some((hid, mut l)) => {
-                let v = l.len() / c.block_rows();
-                l.drain(..first * v);
-                l.truncate(k * v);
+                let v = target.vocab_size();
+                if l.len() > k * v {
+                    l.drain(..first * v);
+                    l.truncate(k * v);
+                }
                 if greedy {
                     chained = self.markov_device(v, anchor, &mut l, k);
                 }
@@ -3443,11 +3450,23 @@ impl Dspark<'_> {
                     be.decode_plan_multi(gr, t)
                 }
             };
-            let block = plan(&self.block_graph(g, head, vocab)?, rows)?;
+            // (DFlash-2's block of 16 rows: on the backend's fastest kernels for it, which read
+            // each weight once for all of them where verification's take 8 rows a sweep,
+            // [`crate::gpu::Backend::decode_plan_multi_draft`]; measured on CUDA for Muse
+            // Glimmer's drafters only.)
+            let block = match self.cfg.dflash2 {
+                Some(_) if fast => be.decode_plan_multi_draft(&self.block_graph(g, head, vocab)?, rows),
+                _ => plan(&self.block_graph(g, head, vocab)?, rows),
+            }?;
             let ctx = plan(&self.ctx_graph(g)?, 16)?;
+            let head = match self.cfg.dflash2 {
+                Some(_) => self.head_graph(head, vocab).and_then(|gr| plan(&gr, rows)),
+                None => None,
+            };
             Some(GpuDraft {
                 ctx: std::sync::Arc::from(ctx),
                 block: std::sync::Arc::from(block),
+                head: head.map(std::sync::Arc::from),
             })
         };
         // (A build that found the device full is tried again by the next decoder made, a
@@ -3504,6 +3523,29 @@ impl Dspark<'_> {
         if ok {
             let k = self.cfg.max_draft();
             self.markov_device(vocab, 0, &mut logits[..k * vocab], k);
+        }
+        // (And the head's plan, at the most slots a pass drafts.)
+        if let (true, Some(hp)) = (ok, &gp.head) {
+            let k = self.cfg.max_draft().min(nb);
+            let mut out = vec![0f32; k * h];
+            hp.step(
+                &mut s.gpu_head,
+                crate::gpu::decode::Step {
+                    pos: 0,
+                    t: k,
+                    rope_cs: &[],
+                    x: &hidden[..k * h],
+                    x2: &[],
+                    kv: &mut [],
+                    states: &mut [],
+                    hidden: &mut out,
+                    logits: Some(&mut logits[..k * vocab]),
+                    params: None,
+                    capture: None,
+                    scratch: true,
+                    states_kept: false,
+                },
+            );
         }
     }
 
@@ -3842,6 +3884,43 @@ impl Dspark<'_> {
         Some(gr)
     }
 
+    /// The draft's head alone, on the final-normed rows (`[t, H]`) it gets: the logits of the
+    /// slots a DFlash-2 pass drafts, where the block's would be all of its 16 rows' (the head
+    /// is the target's, as wide as its vocabulary: on Metal's NVFP4 kernels its rows cost
+    /// nearly one each).
+    fn head_graph<'s>(&'s self, head: &'s Lin, vocab: usize) -> Option<crate::gpu::decode::Graph<'s>> {
+        use crate::gpu::decode::{Ew, Graph, LinMode, Op};
+        let h = self.cfg.hidden;
+        let mut gr = Graph::new();
+        let x = gr.buf(h);
+        let logits = gr.buf(vocab);
+        gr.input = x;
+        gr.hidden = x;
+        gr.n_hidden = h;
+        gr.head_from = 0;
+        gr.ops.push(Op::Linear {
+            w: head.as_ref(),
+            dev: Self::dev(head, vocab, h)?,
+            w2: None,
+            n_out: vocab,
+            n_in: h,
+            x,
+            y: logits,
+            mode: LinMode::Store,
+        });
+        if let Some(cap) = self.cfg.softcap {
+            gr.ops.push(Op::Ew {
+                kind: Ew::Softcap(cap),
+                a: logits,
+                b: None,
+                out: logits,
+                n: vocab,
+            });
+        }
+        gr.logits = Some((logits, vocab));
+        Some(gr)
+    }
+
     /// The context pass on the GPU, when the plans exist: the positions done (from the first;
     /// the rest is left to the host). Up to 16 positions run on the context plan, more (a
     /// prompt's) on its prefill version, a chunk at a time.
@@ -3902,7 +3981,16 @@ impl Dspark<'_> {
     /// The block pass on the GPU: the final-normed rows and their (soft-capped) logits, all
     /// `block_rows` of them; the session is left as it was. None when the plans are missing or
     /// the device failed.
-    fn gpu_block<M: Target + ?Sized>(&self, target: &M, sess: &mut DsparkSession, anchor: u32) -> Option<(Vec<f32>, Vec<f32>)> {
+    /// With a head plan ([`GpuDraft::head`]), the logits are those of the `k` slots from `first`
+    /// alone; else of every row of the block.
+    fn gpu_block<M: Target + ?Sized>(
+        &self,
+        target: &M,
+        sess: &mut DsparkSession,
+        anchor: u32,
+        first: usize,
+        k: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
         // The block plan has no bridge writes (the context plan is the same with or without).
         if self.bridge.is_some() {
             return None;
@@ -3920,7 +4008,8 @@ impl Dspark<'_> {
         let cs = self.rope_rows(pos, nb);
         let vocab = target.vocab_size();
         let mut hidden = vec![0f32; nb * h];
-        let mut logits = vec![0f32; nb * vocab];
+        let head = gp.head.as_ref().filter(|_| first + k <= nb);
+        let mut logits = vec![0f32; if head.is_some() { k } else { nb } * vocab];
         let mut kv: Vec<&mut LayerCache> = sess.kv.iter_mut().collect();
         let ok = gp.block.step(
             &mut sess.gpu_block,
@@ -3933,14 +4022,42 @@ impl Dspark<'_> {
                 kv: &mut kv,
                 states: &mut [],
                 hidden: &mut hidden,
-                logits: Some(&mut logits),
+                logits: if head.is_some() { None } else { Some(&mut logits) },
                 params: None,
                 capture: None,
                 scratch: true,
                 states_kept: false,
             },
         );
-        ok.then_some((hidden, logits))
+        if !ok {
+            return None;
+        }
+        if let Some(hp) = head {
+            let rows = &hidden[first * h..(first + k) * h];
+            let mut out = vec![0f32; k * h];
+            let ok = hp.step(
+                &mut sess.gpu_head,
+                crate::gpu::decode::Step {
+                    pos: 0,
+                    t: k,
+                    rope_cs: &[],
+                    x: rows,
+                    x2: &[],
+                    kv: &mut [],
+                    states: &mut [],
+                    hidden: &mut out,
+                    logits: Some(&mut logits),
+                    params: None,
+                    capture: None,
+                    scratch: true,
+                    states_kept: false,
+                },
+            );
+            if !ok {
+                return None;
+            }
+        }
+        Some((hidden, logits))
     }
 }
 

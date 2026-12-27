@@ -627,6 +627,13 @@ pub trait Backend: Send + Sync {
     fn decode_plan_multi_fast<'s>(&'s self, g: &decode::Graph, tokens: usize) -> Option<Box<dyn decode::DecodePlan + 's>> {
         self.decode_plan_multi(g, tokens)
     }
+    /// [`Backend::decode_plan_multi_fast`] for a pass whose rounding nothing depends on (a
+    /// draft model's block, which the target verifies), as fast as the backend has it whatever
+    /// it prefers for verification: CUDA's GEMMs for every matmul, which read each weight once
+    /// for all the rows (the exact sweeps take 8 tokens a launch). By default the fast plan.
+    fn decode_plan_multi_draft<'s>(&'s self, g: &decode::Graph, tokens: usize) -> Option<Box<dyn decode::DecodePlan + 's>> {
+        self.decode_plan_multi_fast(g, tokens)
+    }
     /// From how many rows (or tokens) of a step on this backend's fast multi-token plans
     /// ([`Backend::decode_plan_multi_fast`]) outrun the exact ones by enough to be the default
     /// for batched rows ([`crate::batch::fast_for`]: no `batch_fast` needed) and to price

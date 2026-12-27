@@ -5373,6 +5373,23 @@ impl Backend for CudaBackend {
             .map(|p| Box::new(p) as Box<dyn crate::gpu::decode::DecodePlan + 's>)
     }
 
+    /// A draft's block of 16 rows (Muse Glimmer's DFlash-2 drafters, the GGUF's dflash file
+    /// and the NVFP4 one) on the GEMMs: 26.7 -> 17.5 ms a pass on a DGX Spark, 7.5-8.0 -> 6.0-6.6
+    /// ms on an RTX PRO 6000 (docs/muse-glimmer.md). `OXINFER_CUDA_DRAFT_GEMM=0`: as the
+    /// verification's plans.
+    fn decode_plan_multi_draft<'s>(
+        &'s self,
+        g: &crate::gpu::decode::Graph,
+        tokens: usize,
+    ) -> Option<Box<dyn crate::gpu::decode::DecodePlan + 's>> {
+        std::env::var("OXINFER_CUDA_DRAFT_GEMM")
+            .map_or(true, |v| v != "0")
+            .then(|| self.build_plan_gemm(g, tokens))
+            .flatten()
+            .or_else(|| self.build_plan(g, tokens))
+            .map(|p| Box::new(p) as Box<dyn crate::gpu::decode::DecodePlan + 's>)
+    }
+
     fn decode_plan_prefill<'s>(
         &'s self,
         g: &crate::gpu::decode::Graph,

@@ -837,6 +837,8 @@ pub(super) struct CudaPlan<'b> {
     /// only, and everything but the matmuls and the per-token ops without state runs as in the
     /// other multi-token plans.
     fast_mt: bool,
+    /// Such a plan with every GGUF matmul on the GEMMs ([`CudaBackend::build_plan_gemm`]).
+    gemm_all: bool,
     /// A multi-token plan: the kernels over batched rows ([`DecodePlan::step_rows`]).
     rows: Option<RowFuncs>,
     /// Prefill plans: pinned host memory the step's new keys and values come down through (tens
@@ -3178,6 +3180,9 @@ thread_local! {
     /// decode plans f32 activations in their matvecs) or fast (false: the f16 GEMM, int8
     /// matvecs) whatever `gpu::exact` says ([`with_pf_exact`]; tests).
     static PF_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Fast multi-token plans built on this thread take the GEMMs for every GGUF format
+    /// ([`CudaBackend::build_plan_gemm`]).
+    static GEMM_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Fast prefill plans built on this thread take the int8 GEMM (true) or the f16 one (false)
     /// whatever [`super::gemm_i8`] says ([`with_pf_i8`]; tests).
     static PF_I8: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -3365,6 +3370,16 @@ impl CudaBackend {
         self.build_plan_kind(g, tokens, false, true)
     }
 
+    /// [`Self::build_plan_fast`] with every GGUF matmul on the GEMMs, those of the formats with
+    /// an int8 sweep too (`gemm_format`): a draft's block, whose rounding nothing depends on
+    /// (`Backend::decode_plan_multi_draft`), of more rows than a sweep's launch takes.
+    pub(super) fn build_plan_gemm(&self, g: &Graph, tokens: usize) -> Option<CudaPlan<'_>> {
+        let prev = GEMM_ALL.with(|c| c.replace(true));
+        let plan = self.build_plan_fast(g, tokens);
+        GEMM_ALL.with(|c| c.set(prev));
+        plan
+    }
+
     /// The matrices of routed experts that are on-demand parts of streamed unit `u` (expert
     /// `e` its part `e`), as the kernels take them over the mapped file's pages
     /// ([`super::CudaBackend::host_weight`], no copy): `groups` the gate, down and up matrices
@@ -3477,7 +3492,8 @@ impl CudaBackend {
         // The matmuls as GEMMs over the step's tokens: a prefill plan's all, a fast multi-token
         // plan's by format.
         let gemm = pf || fast_mt;
-        let gemm_k = |k: &super::GgKernels| pf || (fast_mt && gemm_format(k));
+        let gemm_all = fast_mt && GEMM_ALL.with(|c| c.get());
+        let gemm_k = |k: &super::GgKernels| pf || (fast_mt && (gemm_all || gemm_format(k)));
         // Prefill plans: the fast GEMM (f16 operands) and attention on the tensor cores unless
         // exact (`gpu::exact`; the attention also with `gpu::exact_attention`).
         let fast_gemm = gemm && !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact);
@@ -5230,7 +5246,7 @@ impl CudaBackend {
             return None;
         }
         // A fast multi-token plan without a matmul for the GEMMs is the exact one.
-        if fast_mt && !ops.iter().any(|op| matches!(op, COp::Gmv { k, .. } if gemm_format(k))) {
+        if fast_mt && !ops.iter().any(|op| matches!(op, COp::Gmv { k, .. } if gemm_all || gemm_format(k))) {
             debug(&format!(
                 "fast plan of {tokens} token(s): no matmul takes the GEMMs (the exact plan)"
             ));
@@ -5704,6 +5720,7 @@ impl CudaBackend {
                 None
             },
             fast_mt,
+            gemm_all,
             moe: match moe_off {
                 Some((list, tiles, raw, acth, d)) => Some(MoeBufs {
                     stride: moe_tiles as u32,
@@ -8143,7 +8160,7 @@ impl CudaPlan<'_> {
             && t > 1
             && (!self.fast_mt
                 || match op {
-                    COp::Gmv { k, .. } => gemm_format(k),
+                    COp::Gmv { k, .. } => self.gemm_all || gemm_format(k),
                     COp::Norm { rows: 1, .. } | COp::Glu { .. } | COp::Ew { .. } => true,
                     _ => false,
                 })
@@ -8645,7 +8662,9 @@ impl CudaPlan<'_> {
         }
         let i8 = self.pf.as_ref().is_some_and(|pf| pf.qst != 0);
         self.xh_next.set(match self.ops[..end].get(i + 1) {
-            Some(&COp::Gmv { k, x, n_in, w2: None, .. }) if !(i8 && k.i8()) && !(self.fast_mt && !gemm_format(&k)) => (x.a, n_in),
+            Some(&COp::Gmv { k, x, n_in, w2: None, .. }) if !(i8 && k.i8()) && !(self.fast_mt && !self.gemm_all && !gemm_format(&k)) => {
+                (x.a, n_in)
+            }
             _ => Default::default(),
         });
     }
