@@ -273,10 +273,12 @@ impl LatentUpsampler {
     /// Upsamples un-normalized latents (frames of `[h * w, c]` rows): on the accelerator when
     /// there is one, else on the CPU.
     pub fn forward(&self, x: &Vid) -> Vid {
-        if std::env::var("OXINFER_LTX_UP_GPU").is_ok_and(|v| v == "0") {
-            return self.forward_cpu(x);
-        }
-        self.forward_device(x).unwrap_or_else(|| self.forward_cpu(x))
+        let dev = std::env::var("OXINFER_LTX_UP_GPU")
+            .map_or(true, |v| v != "0")
+            .then(|| self.forward_device(x))
+            .flatten();
+        super::prof::ran(dev.is_some());
+        dev.unwrap_or_else(|| self.forward_cpu(x))
     }
 
     /// The whole upsampler on the accelerator's VAE session; None when there is none or it

@@ -774,10 +774,12 @@ impl<'a> DiffDecoder<'a> {
             if let Some(dev) = dev
                 && s.blocks(&dev, &mut v.data, None, [v.t, v.h, v.w])
             {
+                super::prof::ran(true);
                 tick(blocks.len());
                 return;
             }
         }
+        super::prof::ran(false);
         for b in blocks {
             b.forward(v);
             tick(1);
@@ -814,10 +816,12 @@ impl<'a> DiffDecoder<'a> {
             if let Some(dev) = dev
                 && s.blocks(&dev, &mut x.data, Some(&ctx.data), [x.t, x.h, x.w])
             {
+                super::prof::ran(true);
                 tick(self.blocks.len());
                 return;
             }
         }
+        super::prof::ran(false);
         for b in &self.blocks {
             b.forward(x, &ctx.data, m);
             tick(1);

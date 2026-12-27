@@ -418,9 +418,24 @@ pub fn run(args: &Args) -> Result<()> {
         pipe.dit.cfg.layers,
         t1.elapsed().as_secs_f64()
     );
+    if args.profile {
+        // Each part's device and time; the device's whole passes time their stages (each then
+        // waits for the device).
+        ltx::prof::set(true);
+        oxinfer::gpu::set_profiling(true);
+    }
     let tp = Instant::now();
     let mut progress = |stage: &str, i: usize, n: usize| eprint!("\r[{stage}: {i}/{n}, {:.1}s]   ", tp.elapsed().as_secs_f64());
     let video = pipe.generate(&p, &mut progress)?;
+    let profile = || {
+        if args.profile {
+            eprint!("[LTX parts]\n{}", ltx::prof::report());
+            eprint!("[time by operation]\n{}", oxinfer::sd::ops::timing::report());
+            if let Some(s) = oxinfer::gpu::active().and_then(|b| b.stats()) {
+                eprintln!("  gpu: {s}");
+            }
+        }
+    };
     eprintln!();
     if p.audio_only {
         // Text to audio: a WAV file (whatever the name's extension).
@@ -438,6 +453,7 @@ pub fn run(args: &Args) -> Result<()> {
             t0.elapsed().as_secs_f64(),
             out.display()
         );
+        profile();
         return Ok(());
     }
     let default = if cfg!(feature = "media") { "video.mp4" } else { "video.png" };
@@ -451,8 +467,6 @@ pub fn run(args: &Args) -> Result<()> {
         t0.elapsed().as_secs_f64(),
         if video.audio.is_some() { "" } else { "; no audio track" }
     );
-    if args.profile {
-        eprint!("[time by operation]\n{}", oxinfer::sd::ops::timing::report());
-    }
+    profile();
     Ok(())
 }

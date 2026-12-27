@@ -742,6 +742,40 @@ mod tests {
         }
     }
 
+    /// `--profile`'s record of the parts (`ltx::prof`): a two-stage run on the CPU names each
+    /// part, the prompt's encoders, both stages, the video and audio decoders, on the host.
+    #[test]
+    fn profile_names_the_parts() {
+        let d = TempDir::new("profile");
+        write_tiny_release(&d.0).unwrap();
+        let pipe = Pipeline::load(Paths::resolve(&d.0).unwrap()).unwrap();
+        let mut p = Params::new("a test prompt");
+        (p.width, p.height, p.frames) = (64, 128, Some(9));
+        super::super::prof::set(true);
+        let v = crate::gpu::on_cpu(|| pipe.generate(&p, &mut |_: &str, _: usize, _: usize| {}));
+        let report = super::super::prof::report();
+        super::super::prof::set(false);
+        v.unwrap();
+        let lines: Vec<&str> = report.lines().collect();
+        let names = [
+            "prompt (text encoder, connectors)",
+            "stage 1 (transformer)",
+            "stage 2 (upsampler, transformer)",
+            "video VAE",
+            "audio VAE, vocoder",
+        ];
+        assert_eq!(lines.len(), names.len(), "{report}");
+        for (l, n) in lines.iter().zip(names) {
+            assert!(
+                l.trim_start().starts_with(n) && l.contains(" s  on the host"),
+                "{l:?} for {n}: {report}"
+            );
+        }
+        // The stages' transformer passes are counted, each on the host here.
+        assert!(lines[1].contains("passes)"), "{report}");
+        assert_eq!(super::super::prof::report(), "", "the record is forgotten once reported");
+    }
+
     #[test]
     fn tiny_release() {
         let d = TempDir::new("release");

@@ -473,7 +473,9 @@ impl VideoDecoder {
                 *v = *v * self.std[ch] + self.mean[ch];
             }
         }
-        if let Some(v) = self.decode_device(&x.data, t, h, w, progress) {
+        let dev = self.decode_device(&x.data, t, h, w, progress);
+        super::prof::ran(dev.is_some());
+        if let Some(v) = dev {
             return v;
         }
         let causal = self.cfg.causal_decoder;
@@ -700,7 +702,9 @@ impl VideoEncoder {
                 }
             }
         }
-        if let Some(z) = self.encode_device(&v) {
+        let dev = self.encode_device(&v);
+        super::prof::ran(dev.is_some());
+        if let Some(z) = dev {
             return z;
         }
         let mut x = self.conv_in.forward(&v, true);

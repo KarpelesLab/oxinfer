@@ -147,6 +147,7 @@ impl<'a> TextEncoder<'a> {
             && std::env::var("OXINFER_LTX_TEXT_GPU").map_or(true, |v| v != "0")
             && let Some((last, rows)) = m.forward_captures_gpu(&mut sess, ids, &cap)
         {
+            super::prof::ran(true);
             let (t, h, nc) = (ids.len(), m.cfg.hidden_size, cap.len());
             for c in 0..nc {
                 let mut s = vec![0f32; t * h];
@@ -158,6 +159,7 @@ impl<'a> TextEncoder<'a> {
             states.push(last);
             return states;
         }
+        super::prof::ran(false);
         sess.capture = cap;
         let last = m.forward_hidden(&mut sess, ids);
         let mut caps = std::mem::take(&mut sess.captured);

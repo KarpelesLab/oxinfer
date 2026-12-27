@@ -39,6 +39,7 @@ pub mod ic_lora;
 pub mod inputs;
 pub mod lora;
 pub(crate) mod nn;
+pub mod prof;
 pub mod text;
 #[doc(hidden)]
 pub mod tiny;
@@ -1575,6 +1576,7 @@ impl Pipeline {
     /// Text (and images) to video.
     pub fn generate(&self, p: &Params, progress: Progress) -> Result<Video> {
         let t0 = Instant::now();
+        prof::begin("prompt (text encoder, connectors)");
         let enhanced;
         let p = match &p.enhance_prompt {
             Some(model) => {
@@ -1852,6 +1854,7 @@ impl Pipeline {
                 Ok((pos, SelfMask::build(clip, &items), tiles))
             };
         let t1 = Instant::now();
+        prof::begin("stage 1 (transformer)");
         // Conditioning: an image for frame 0 replaces the first latent frame's rows
         // (`VideoConditionByLatentIndex`); one for any other frame is appended as guide rows
         // (`VideoConditionByKeyframeIndex`: clean latents at that frame's time), dropped after
@@ -2051,6 +2054,7 @@ impl Pipeline {
                 .as_ref()
                 .context("the two-stage pipeline needs the spatial upsampler (latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors)")?;
             let t2 = Instant::now();
+            prof::begin("stage 2 (upsampler, transformer)");
             let uf = ModelFiles::open_file(up, false)?;
             let ups = upsample::LatentUpsampler::load(&uf)?;
             let mut x = upsample_rows(&ups, &vfiles_stats, &video.x, c, (lt, lh, lw));
@@ -2346,6 +2350,7 @@ impl Pipeline {
         // which want the memory on a card the transformer's weights leave little of.
         self.dit.release_device();
         let t3 = Instant::now();
+        prof::begin("video VAE");
         let (frames_rgb, w, h, n_frames) = if lt == 0 || video_rows.is_empty() {
             (Vec::new(), 0, 0, frames)
         } else {
@@ -2376,6 +2381,7 @@ impl Pipeline {
         };
         let t_vae = t3.elapsed().as_secs_f64();
         let t4 = Instant::now();
+        prof::begin("audio VAE, vocoder");
         let soundtrack = match (soundtrack, &self.paths.audio_vae, p.audio) {
             (Some(a), _, true) => {
                 // `replace_chunks_audio`: the source's samples for the clip's length.
@@ -2409,6 +2415,7 @@ impl Pipeline {
             }
             _ => None,
         };
+        prof::end();
         eprintln!(
             "[{}: {w}x{h}, {} frames at {fps} fps, text {t_text:.1}s, stage 1 {t_s1:.1}s, stage 2 {t_s2:.1}s, VAE {t_vae:.1}s, audio {:.1}s]",
             self.name(),
@@ -2557,6 +2564,7 @@ impl Pipeline {
         }
         let p = &Params { fps, ..p.clone() };
         let t1 = Instant::now();
+        prof::begin("stage 1 (transformer)");
         let c = self.dit.cfg.in_channels;
         let ac = self.dit.cfg.audio_in_channels;
         let (lt, lh, lw) = ((frames - 1) / TIME_SCALE + 1, h / SPACE_SCALE, w / SPACE_SCALE);
@@ -2687,6 +2695,7 @@ impl Pipeline {
     ) -> Result<Video> {
         let frames = self.resolve_frames(p, ctx)?;
         let t1 = Instant::now();
+        prof::begin("stage 1 (transformer)");
         let (c, ac) = (self.dit.cfg.in_channels, self.dit.cfg.audio_in_channels);
         let na = audio_latents(frames, p.fps);
         let mut rng = NoiseGen::new(&p.noise, p.seed);

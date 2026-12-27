@@ -265,7 +265,9 @@ impl AudioDecoder {
                 }
             }
         }
-        let (t, m, y) = match self.decode_device(&x, t, f) {
+        let dev = self.decode_device(&x, t, f);
+        super::prof::ran(dev.is_some());
+        let (t, m, y) = match dev {
             Some(r) => r,
             None => self.decode_cpu(x, t, f),
         };
@@ -480,7 +482,9 @@ impl Generator {
                 }
             }
         }
-        let (y, t) = match self.forward_device(&x, t) {
+        let dev = self.forward_device(&x, t);
+        super::prof::ran(dev.is_some());
+        let (y, t) = match dev {
             Some(r) => r,
             None => self.forward_cpu(&x, t),
         };

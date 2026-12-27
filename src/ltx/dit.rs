@@ -500,10 +500,9 @@ impl<'a> Dit<'a> {
     /// ([`Connector::forward`]): on the device's session when there is one, else the CPU.
     pub fn connect(&self, video: bool, feats: &[f32], total: usize) -> Vec<f32> {
         let c = if video { &self.video_connector } else { &self.audio_connector };
-        if let Some(y) = self.connect_device(c, feats, total) {
-            return y;
-        }
-        c.forward(feats, total)
+        let dev = self.connect_device(c, feats, total);
+        super::prof::ran(dev.is_some());
+        dev.unwrap_or_else(|| c.forward(feats, total))
     }
 
     fn connect_device(&self, c: &Connector<'a>, feats: &[f32], total: usize) -> Option<Vec<f32>> {
@@ -712,10 +711,11 @@ impl<'a> Dit<'a> {
         if let Some(m) = mask {
             assert_eq!(m.group.len(), nv, "the self-attention mask has a row per video row");
         }
-        if (nv == 0 && na == 0)
-            || mask.is_some()
-            || !self.blocks_device(&mut vx, &mut ax, (v, &mv, &vpe, &vcpe), (a, &ma, &ape, &acpe), ptb)
-        {
+        let on_device = !(nv == 0 && na == 0)
+            && mask.is_none()
+            && self.blocks_device(&mut vx, &mut ax, (v, &mv, &vpe, &vcpe), (a, &ma, &ape, &acpe), ptb);
+        super::prof::ran(on_device);
+        if !on_device {
             for (i, b) in self.blocks.iter().enumerate() {
                 let skip = (ptb.video_self.has(i), ptb.audio_self.has(i), ptb.cross);
                 self.block(
