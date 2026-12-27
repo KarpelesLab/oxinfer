@@ -1773,22 +1773,8 @@ fn copies_in_shared_memory(kind: GpuKind, unified: bool) -> bool {
 /// Whether `memory_gb` of weights fit a device with `mem` GB for a decode plan: its own memory
 /// with the headroom, and twice the weights where the device's copy shares the host's memory.
 fn fits_device(kind: GpuKind, unified: bool, mem: f64, memory_gb: f64) -> bool {
-    fits_device_as(kind, unified, mem, memory_gb, "")
-}
-
-/// [`fits_device`] for weights stored as `label` says: FP8 ones are held once on a CUDA device
-/// that shares the host's memory ([`copies_weights`]).
-fn fits_device_as(kind: GpuKind, unified: bool, mem: f64, memory_gb: f64, label: &str) -> bool {
-    let copies = if copies_weights(kind, unified, label) { 2.0 } else { 1.0 };
+    let copies = if copies_in_shared_memory(kind, unified) { 2.0 } else { 1.0 };
     copies * memory_gb + GPU_HEADROOM_GB <= GPU_FRACTION * mem
-}
-
-/// [`copies_in_shared_memory`] for weights stored as `label` says: a CUDA device with unified
-/// memory reads FP8 E4M3 matrices in place (`cuda.rs`'s `fp8_in_place`: the mapped file's bytes
-/// and scales, no device copy), so a model stored in FP8 is held once there (its few bf16
-/// tensors, the embeddings and norms, are still copied).
-fn copies_weights(kind: GpuKind, unified: bool, label: &str) -> bool {
-    copies_in_shared_memory(kind, unified) && !label.contains("FP8")
 }
 /// What an app keeps for itself where the OS limits apps ([`crate::stream::DeviceMemory::APP_RESERVE`]).
 const APP_RESERVE_GB: f64 = 1.073741824;
@@ -2133,7 +2119,7 @@ impl Row {
                 let (scale, scaled) = hw.gpu_rate_scale();
                 let gpu = hw.gpu_ref().and_then(|(r, _)| {
                     let g = hw.gpu.as_ref()?;
-                    let fits = fits_device_as(g.kind, g.unified, g.memory_gb?, memory_gb, &label);
+                    let fits = fits_device(g.kind, g.unified, g.memory_gb?, memory_gb);
                     // (A family the backend has no decode plan for, a format it does not read:
                     // the CPU decodes.)
                     let plan = m.kind != Kind::Chat
@@ -2955,15 +2941,14 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
             };
             // A device decode plan keeps every weight on the device: on a discrete GPU they must
             // fit its memory; Metal's unified memory wraps the host's (streamed layers per pass),
-            // CUDA's holds a second copy (but of FP8 matrices, read in place). FP8 has Metal
-            // GEMMs but no decode matvec; CUDA decodes it.
+            // CUDA's holds a second copy. FP8 has Metal GEMMs but no decode matvec; CUDA
+            // decodes it.
             let on_gpu = gpu.filter(|g| {
                 graph
                     && g.kind != GpuKind::Vulkan
                     && !(label.contains("FP8") && g.kind != GpuKind::Cuda)
-                    && ((g.unified && !copies_weights(g.kind, g.unified, label))
-                        || g.memory_gb
-                            .is_some_and(|mem| fits_device_as(g.kind, g.unified, mem, memory_gb, label)))
+                    && ((g.unified && !copies_in_shared_memory(g.kind, g.unified))
+                        || g.memory_gb.is_some_and(|mem| fits_device(g.kind, g.unified, mem, memory_gb)))
             });
             let measured = streamed && m.moe && on_gpu.is_some_and(|g| g.unified);
             (prefill, on_gpu.map_or(Unit::Cpu, |g| Unit::Gpu(g.kind)), measured)
@@ -3950,12 +3935,13 @@ mod tests {
         assert!(!gpu_takes(GpuKind::Vulkan, Format::Q8, "FP8", "Qwen/Qwen4-35B-A3B-FP8"));
         let v = &row(&pro, "Qwen/Qwen4-35B-A3B-FP8").variants[0];
         assert_eq!(v.runs, Runs::Gpu, "{v:?}");
-        // On a DGX Spark (CUDA, unified memory) its FP8 matrices are read in place: held once.
+        // On a DGX Spark (CUDA, unified memory) the device's copy of its FP8 matrices is a
+        // second one in the system's memory (views of them are not the default there): 60 GB
+        // decode on the CPU, as any model of that size.
         let mut spark = hw(121.0, Some((GpuKind::Cuda, "NVIDIA GB10", 121.0)), 500.0);
         spark.gpu.as_mut().unwrap().unified = true;
         let rows = survey(&spark);
-        assert_eq!(label(&rows, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill + decode");
-        assert!(fits_device_as(GpuKind::Cuda, true, 121.0, 60.2, "FP8") && !fits_device(GpuKind::Cuda, true, 121.0, 60.2));
+        assert_eq!(label(&rows, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill, CPU decode");
         // Vulkan: prompt matmuls only.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));
         assert_eq!(label(&rows, "Qwen/Qwen3.5-0.8B", 0), "GPU (Vulkan) prefill, CPU decode");

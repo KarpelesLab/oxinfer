@@ -666,6 +666,86 @@ pub(crate) fn weights_in_place() -> bool {
         && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_WEIGHTS_IN_PLACE").map_or(true, |v| v != "0"))
 }
 
+/// `OXINFER_CUDA_FP8_IN_PLACE`: where FP8 E4M3 matrices are read where the host has them on a
+/// device that reads weights in place ([`weights_in_place`]). Unset: as the other formats are
+/// (the whole-pass sessions that ask for views, [`crate::gpu::with_weight_views`], and the
+/// streamed units of decode plans, [`CudaBackend::host_weight`]); `0`: nowhere, copied as
+/// before December 27; `1`: also a language model's resident layers ([`fp8_in_place`]).
+fn fp8_place() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("OXINFER_CUDA_FP8_IN_PLACE").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => 2,
+        _ => 1,
+    })
+}
+
+/// Whether an FP8 E4M3 matrix is read in place whoever uploads it, not only inside
+/// [`crate::gpu::with_weight_views`]: a language model's resident layers too
+/// (`OXINFER_CUDA_FP8_IN_PLACE=1`, [`fp8_place`]). The backend's FP8 matrices are the models'
+/// own layers' ([`crate::model::Lin`], whose device state lives no longer than its host
+/// weight), so a view outlives none of them. Not by default: on a DGX Spark's GB10 the decode
+/// plans read the mapped file's pages slower than their device copies (nvidia/Qwen3-8B-FP8,
+/// 128 tokens: 22.0 tok/s against 27.3, the same text and logits; 5.3 GB of the system's
+/// memory taken against 8.9, docs/platforms.md).
+fn fp8_in_place(w: &WeightRef) -> bool {
+    matches!(w, WeightRef::Gguf(m) if m.kind == crate::ggml::GgmlType::F8E4M3) && fp8_place() == 2
+}
+
+/// A weight read in place ([`CudaBackend::view_weight`]): as the kernels take it, the host ranges
+/// locked for it, and a device allocation of its own (FP8 scales copied; 0 for none).
+type WeightView = (CudaWeight, Vec<(usize, usize)>, u64);
+
+/// The unit block scale of an FP8 matrix read in place with its single scale as the factor
+/// ([`CudaBackend::host_fp8`]): host memory the device reads, as the copy's `[1.0]`.
+#[repr(align(16))]
+struct Align16([f32; 4]);
+static FP8_ONE: Align16 = Align16([1.0; 4]);
+
+/// The scales of an FP8 matrix as the kernels take them ([`fp8_layout`]).
+enum Fp8Scales<'a> {
+    /// One value for the whole matrix: the factor, over a unit block scale.
+    One,
+    /// The stored f32 scales.
+    Stored(&'a [f32]),
+    /// MXFP8's E8M0 bytes expanded to f32.
+    Expanded(Vec<f32>),
+}
+
+/// An FP8 E4M3 matrix's layout for the `K_F8` kernels: its scales, the factor on its outputs
+/// and the scale blocks' rows and columns (`u32::MAX` for the factor's unit scale). None where
+/// the kernels decline it (rows not whole runs of 32, scale blocks narrower than 32 columns).
+fn fp8_layout(m: &crate::ggml::GgufMatrix) -> Option<(Fp8Scales<'_>, f32, u32, u32)> {
+    if !m.n_in.is_multiple_of(32) || m.data.len() < m.n_out * m.n_in {
+        return None;
+    }
+    let Some(bs) = &m.block_scales else {
+        return Some((Fp8Scales::One, 1.0, u32::MAX, u32::MAX));
+    };
+    let n = bs.len();
+    let first = (n > 0).then(|| bs.get(0))?;
+    if (0..n).all(|i| bs.get(i).to_bits() == first.to_bits()) {
+        return Some((Fp8Scales::One, first, u32::MAX, u32::MAX));
+    }
+    let cols = bs.cols.min(m.n_in);
+    if bs.rows == 0 || !cols.is_multiple_of(32) || n != m.n_out.div_ceil(bs.rows) * m.n_in.div_ceil(cols) {
+        return None;
+    }
+    let sc = match &bs.e8m0 {
+        Some(e) => Fp8Scales::Expanded(e.iter().map(|&b| crate::ggml::e8m0_to_f32(b)).collect()),
+        None => Fp8Scales::Stored(&bs.s[..]),
+    };
+    Some((sc, 1.0, bs.rows as u32, cols as u32))
+}
+
+/// The address of an FP8 matrix's stored f32 block scales (0 for none).
+fn bs_addr(m: &crate::ggml::GgufMatrix) -> u64 {
+    m.block_scales
+        .as_ref()
+        .filter(|bs| bs.e8m0.is_none())
+        .map_or(0, |bs| bs.s.as_ptr() as u64)
+}
+
 /// Whether decode plans take the layers of a streamed model that are not resident as streamed
 /// units (`crate::gpu::decode::Graph::units`): their matrices read in place from the mapped
 /// file's pages, each unit entered before its kernels launch and left once they ran, as Metal
@@ -2875,28 +2955,13 @@ impl CudaBackend {
     /// GEMMs read the E4M3 values exactly (as halves) rather than their products with the scale
     /// rounded to half.
     fn upload_fp8(&self, m: &crate::ggml::GgufMatrix) -> Option<CudaWeight> {
-        if !m.n_in.is_multiple_of(32) || m.data.len() < m.n_out * m.n_in {
-            return None;
-        }
-        let scales: Vec<f32> = match &m.block_scales {
-            None => vec![1.0],
-            Some(bs) => match &bs.e8m0 {
-                Some(e) => e.iter().map(|&b| crate::ggml::e8m0_to_f32(b)).collect(),
-                None => bs.s.to_vec(),
-            },
-        };
-        let first = *scales.first()?;
-        let (host, f, sr, sc) = if scales.iter().all(|s| s.to_bits() == first.to_bits()) {
-            (vec![1f32], first, u32::MAX, u32::MAX)
-        } else {
-            let bs = m.block_scales.as_ref()?;
-            let cols = bs.cols.min(m.n_in);
-            if bs.rows == 0 || !cols.is_multiple_of(32) || scales.len() != m.n_out.div_ceil(bs.rows) * m.n_in.div_ceil(cols) {
-                return None;
-            }
-            (scales, 1.0, bs.rows as u32, cols as u32)
-        };
+        let (sc, f, gpr, gk) = fp8_layout(m)?;
         let k = self.fp8_kernels()?;
+        let host: &[f32] = match &sc {
+            Fp8Scales::One => &[1.0],
+            Fp8Scales::Stored(s) => s,
+            Fp8Scales::Expanded(v) => v,
+        };
         let data = self.upload_bytes(m.data.as_ptr(), m.n_out * m.n_in)?;
         let Some(s) = self.upload_bytes(host.as_ptr() as *const u8, host.len() * 4) else {
             mem_free(&self.cu, data);
@@ -2906,18 +2971,63 @@ impl CudaBackend {
             data,
             scales: s,
             offsets: 0,
-            gpr: sr,
-            gk: sc,
+            gpr,
+            gk,
             gg: Some((k, m.n_in as u64, f)),
         })
+    }
+
+    /// [`Self::upload_fp8`]'s matrix over the host's memory where the kernels can read it there
+    /// ([`Self::host_weight`]): the E4M3 bytes in place (16-byte aligned), the f32 block scales
+    /// in place (16-byte aligned), a single scale as the factor over [`FP8_ONE`]. With `copy`,
+    /// scales that cannot be read in place (MXFP8's E8M0 bytes, expanded; misaligned ones) are
+    /// copied to the device, their allocation the second value (for [`Self::view_weight`], whose
+    /// box frees it); without, such a matrix is None. The same kernels over the same bytes and
+    /// scales as the copy: the same results.
+    fn host_fp8(&self, m: &crate::ggml::GgufMatrix, copy: bool) -> Option<(CudaWeight, u64)> {
+        let at = |p: *const u8| -> Option<u64> { (p as usize).is_multiple_of(16).then_some(p as u64) };
+        let (sc, f, gpr, gk) = fp8_layout(m)?;
+        let data = at(m.data.as_ptr())?;
+        let k = self.fp8_kernels()?;
+        let in_place = match &sc {
+            Fp8Scales::One => Some(FP8_ONE.0.as_ptr() as u64),
+            Fp8Scales::Stored(s) => at(s.as_ptr() as *const u8),
+            Fp8Scales::Expanded(_) => None,
+        };
+        let (scales, owned) = match in_place {
+            Some(a) => (a, 0),
+            None if copy => {
+                let host: &[f32] = match &sc {
+                    Fp8Scales::Stored(s) => s,
+                    Fp8Scales::Expanded(v) => v,
+                    Fp8Scales::One => return None,
+                };
+                let d = self.upload_bytes(host.as_ptr() as *const u8, host.len() * 4)?;
+                (d, d)
+            }
+            None => return None,
+        };
+        let cw = CudaWeight {
+            data,
+            scales,
+            offsets: 0,
+            gpr,
+            gk,
+            gg: Some((k, m.n_in as u64, f)),
+        };
+        Some((cw, owned))
     }
 
     /// A weight as [`Self::host_weight`] describes it, its pages locked ([`Self::pin_ranges`]):
     /// what the kernels of a unified-memory device read in place of a device copy
     /// ([`weights_in_place`]). None where `host_weight` declines or the lock is refused; the
     /// ranges locked.
-    fn view_weight(&self, w: &WeightRef) -> Option<(CudaWeight, Vec<(usize, usize)>)> {
-        let cw = self.host_weight(w)?;
+    fn view_weight(&self, w: &WeightRef) -> Option<WeightView> {
+        // (FP8: its scales copied where they cannot be read in place, the bytes still viewed.)
+        let (cw, owned) = match w {
+            WeightRef::Gguf(m) if m.kind == crate::ggml::GgmlType::F8E4M3 && fp8_place() > 0 => self.host_fp8(m, true)?,
+            _ => (self.host_weight(w)?, 0),
+        };
         let main = match w {
             WeightRef::Bf16(v) => (v.as_ptr() as usize, v.len() * 2),
             WeightRef::Q8(m) => (m.q.as_ptr() as usize, m.q.len()),
@@ -2933,13 +3043,22 @@ impl CudaBackend {
                     ranges.push((o.v.as_ptr() as usize, o.v.len() * 2));
                 }
             }
+            // (Its block scales where they are read in place; the factor's unit scale is static.)
+            WeightRef::Gguf(m) => {
+                if let Some(bs) = m.block_scales.as_ref().filter(|_| owned == 0 && cw.scales == bs_addr(m)) {
+                    ranges.push((bs.s.as_ptr() as usize, bs.s.len() * 4));
+                }
+            }
             _ => {}
         }
         if !self.pin_ranges(&ranges) {
+            if owned != 0 {
+                mem_free(&self.cu, owned);
+            }
             return None;
         }
         VIEW_BYTES.fetch_add(ranges.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-        Some((cw, ranges))
+        Some((cw, ranges, owned))
     }
 
     /// A weight matrix as [`Self::upload_weight`] describes it, but over the host's own memory
@@ -2952,6 +3071,10 @@ impl CudaBackend {
         let at = |p: *const u8| -> Option<u64> { (p as usize).is_multiple_of(16).then_some(p as u64) };
         let at8 = |p: *const u8| -> Option<u64> { (p as usize).is_multiple_of(8).then_some(p as u64) };
         Some(match w {
+            WeightRef::Gguf(m) if m.kind == crate::ggml::GgmlType::F8E4M3 => match fp8_place() {
+                0 => return None,
+                _ => self.host_fp8(m, false)?.0,
+            },
             WeightRef::Gguf(m) => {
                 let f = match &m.block_scales {
                     None => 1.0,
@@ -3892,7 +4015,7 @@ fn check(cu: &Cu, rc: c_int, what: &str) -> Result<()> {
 /// A device weight, freed when its model drops it (with the context to make current for that);
 /// or, with the host ranges it reads (`3`, [`CudaBackend::view_weight`]), a view of the host's
 /// memory, whose pages are unlocked instead.
-struct CudaWeightBox(CudaWeight, std::sync::Arc<Cu>, *mut c_void, Option<Vec<(usize, usize)>>);
+struct CudaWeightBox(CudaWeight, std::sync::Arc<Cu>, *mut c_void, Option<Vec<(usize, usize)>>, u64);
 unsafe impl Send for CudaWeightBox {}
 unsafe impl Sync for CudaWeightBox {}
 
@@ -3901,6 +4024,10 @@ impl Drop for CudaWeightBox {
         if let Some(ranges) = &self.3 {
             if let Some(be) = crate::gpu::installed().and_then(|b| b.as_any()?.downcast_ref::<CudaBackend>()) {
                 be.unpin_ranges(ranges);
+            }
+            // (A view's own device allocation: FP8 scales copied, `4`.)
+            if self.4 != 0 && unsafe { self.1.cuCtxSetCurrent(self.2) } == 0 {
+                mem_free(&self.1, self.4);
             }
             return;
         }
@@ -4654,13 +4781,13 @@ impl Backend for CudaBackend {
         if !self.bind() {
             return None;
         }
-        if crate::gpu::weight_views()
+        if (crate::gpu::weight_views() || fp8_in_place(w))
             && weights_in_place()
-            && let Some((cw, ranges)) = self.view_weight(w)
+            && let Some((cw, ranges, owned)) = self.view_weight(w)
         {
-            return Some(Box::new(CudaWeightBox(cw, self.cu.clone(), self.ctx, Some(ranges))));
+            return Some(Box::new(CudaWeightBox(cw, self.cu.clone(), self.ctx, Some(ranges), owned)));
         }
-        Some(Box::new(CudaWeightBox(self.upload_weight(w)?, self.cu.clone(), self.ctx, None)))
+        Some(Box::new(CudaWeightBox(self.upload_weight(w)?, self.cu.clone(), self.ctx, None, 0)))
     }
 
     fn conv2d(&self, x: &[f32], g: &crate::gpu::ConvGeom, norm: Option<&crate::gpu::NormSpec>, job: &mut Job) -> bool {

@@ -238,6 +238,86 @@ fn fp8_products_match_cpu() {
     }
 }
 
+/// On a device that reads weights in place ([`weights_in_place`]: a DGX Spark's GB10), every
+/// layout's view ([`CudaBackend::view_weight`]: the E4M3 bytes and the f32 scales where the host
+/// has them, MXFP8's E8M0 scales expanded on the device) gives the copy's outputs bit for bit,
+/// through the prompt GEMM and the matvecs (alone and as a gate / up pair). Elsewhere it checks
+/// nothing.
+#[test]
+fn fp8_views_match_copies() {
+    let Some(be) = backend() else { return };
+    assert!(be.bind());
+    if !weights_in_place() {
+        eprintln!("this device does not read weights in place: skipped");
+        return;
+    }
+    let mut rng = Rng(11);
+    let boxed = |cw: CudaWeight, ranges: Option<Vec<(usize, usize)>>, owned: u64| -> crate::gpu::DeviceWeight {
+        Box::new(CudaWeightBox(cw, be.cu.clone(), be.ctx, ranges, owned))
+    };
+    for (n_out, n_in) in [(192usize, 352usize), (128, 1024)] {
+        for layout in LAYOUTS {
+            let what = format!("{layout:?} {n_out}x{n_in}");
+            let (m, _) = fp8(layout, n_out, n_in, 0.05, &mut rng);
+            let (m2, _) = fp8(layout, n_out, n_in, 0.05, &mut rng);
+            let (lin, lin2) = (crate::model::Lin::gguf(m), crate::model::Lin::gguf(m2));
+            let copy = |l: &crate::model::Lin| boxed(be.upload_weight(&l.as_ref()).unwrap(), None, 0);
+            let view = |l: &crate::model::Lin| {
+                let (cw, ranges, owned) = be.view_weight(&l.as_ref()).unwrap_or_else(|| panic!("{what}: no view"));
+                let crate::gpu::WeightRef::Gguf(g) = l.as_ref() else {
+                    unreachable!()
+                };
+                assert_eq!(cw.data, g.data.as_ptr() as u64, "{what}: the bytes are not read in place");
+                assert_eq!(owned != 0, layout == Layout::MxE8, "{what}: scales copied {owned:#x}");
+                boxed(cw, Some(ranges), owned)
+            };
+            let (c1, c2, v1, v2) = (copy(&lin), copy(&lin2), view(&lin), view(&lin2));
+            for t in [64usize, 37, 1] {
+                let x: Vec<f32> = (0..t * n_in).map(|_| rng.f() * 2.0).collect();
+                let run = |dev: &crate::gpu::DeviceWeight| {
+                    let mut y = vec![f32::NAN; t * n_out];
+                    let mut jobs = [Job {
+                        w: lin.as_ref(),
+                        dev,
+                        n_out,
+                        y: &mut y,
+                    }];
+                    assert!(be.matmul(&x, t, n_in, &mut jobs), "{what}: matmul declined");
+                    y.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+                };
+                assert_eq!(run(&v1), run(&c1), "{what} matmul t {t}");
+            }
+            for t in [1usize, 3, 8] {
+                let x: Vec<f32> = (0..t * n_in).map(|_| rng.f() * 2.0).collect();
+                let run = |a: &crate::gpu::DeviceWeight, b: &crate::gpu::DeviceWeight| {
+                    let (mut y0, mut y1) = (vec![f32::NAN; t * n_out], vec![f32::NAN; t * n_out]);
+                    let mut jobs = [
+                        RowsJob {
+                            w: lin.as_ref(),
+                            dev: a,
+                            up: None,
+                            n_out,
+                            y: &mut y0,
+                        },
+                        RowsJob {
+                            w: lin.as_ref(),
+                            dev: a,
+                            up: Some((lin2.as_ref(), b)),
+                            n_out,
+                            y: &mut y1,
+                        },
+                    ];
+                    assert!(be.matvec_rows(&x, t, n_in, &mut jobs), "{what}: matvec_rows declined {t} rows");
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+                    (bits(&y0), bits(&y1))
+                };
+                assert_eq!(run(&v1, &v2), run(&c1, &c2), "{what} matvec / gate-up t {t}");
+            }
+            eprintln!("{what}: the view gives the copy's bits");
+        }
+    }
+}
+
 /// What the kernels cannot take is declined (no device copy: the CPU runs it): blocks narrower
 /// than 32 columns, rows that are not whole blocks of 32 values, data shorter than the matrix.
 #[test]
