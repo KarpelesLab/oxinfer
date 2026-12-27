@@ -484,6 +484,9 @@ impl MvFmt {
             MvFmt::Gguf(k @ (GgmlType::IQ1_S | GgmlType::IQ1_M)) => {
                 format!("MV_RAW(mv_{}_{nr}_{ks}, M{}, X32, 32, {nr}, {ks})", k.name(), k.name())
             }
+            MvFmt::Gguf(k @ (GgmlType::IQ2_XXS | GgmlType::IQ2_S)) if iq2_dots() => {
+                format!("MV_RAW(mv_{}_{nr}_{ks}, MX{}, X32, 32, {nr}, {ks})", k.name(), k.name())
+            }
             _ => self.instantiate(nr, ks),
         }
     }
@@ -589,6 +592,13 @@ impl MvFmt {
     fn specialized(self) -> bool {
         !matches!(self, MvFmt::Gguf(k) if !matches!(k, GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS | GgmlType::Q2_0 | GgmlType::PQ2_0 | GgmlType::PTQ1_0))
     }
+}
+
+/// Whether the IQ2_XXS / IQ2_S decode matvecs take the routed experts' dots of their own
+/// (`MXIQ2_XXS`, `MXIQ2_S`: grid entries with their signs applied as bytes) rather than the GEMM
+/// dequantizer (`OXINFER_METAL_IQ2_DOTS=0`). Read as the kernels' source is made.
+fn iq2_dots() -> bool {
+    std::env::var("OXINFER_METAL_IQ2_DOTS").map_or(true, |v| v != "0")
 }
 
 pub(crate) fn all_formats() -> Vec<MvFmt> {
