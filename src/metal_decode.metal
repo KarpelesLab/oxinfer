@@ -1202,6 +1202,31 @@ inline float wdot(F f, thread const WQ4KP& w, uint c, thread const XKQ& x) {
     }
     return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
 }
+// (`H` 4: the same chunk, each quant made by half-precision arithmetic: nibbles n0, n1 at bits 0
+// and 16 or'd into two halves of 1024, 1024 taken off: n0 and n1 exactly.)
+struct WQ4KQ { uint4 u; float2 dm; float4 sc; };
+template <> struct WDec<MQ4_K, 4> { typedef WQ4KQ T; };
+inline void wdec(MQ4_K f, uint row, uint c, thread WQ4KQ& w) {
+    uint k = c % 8, g = k / 2, h = k % 2;
+    device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 144;
+    w.dm = float2(*(device const half2*)B);
+    w.sc = kscale2(B + 4, g);
+    w.u = *(device const uint4*)(B + 16 + 32 * g + 16 * h);
+}
+inline float4 nib4h(uint u) {
+    half2 a = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.h);
+    half2 b = as_type<half2>(((u >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.h);
+    return float4(float(a.x), float(b.x), float(a.y), float(b.y));
+}
+template <typename F>
+inline float wdot(F f, thread const WQ4KQ& w, uint c, thread const XKQ& x) {
+    float4 lo = 0.f, hi = 0.f;
+    for (int i = 0; i < 4; i++) {
+        lo += x.k.l[i] * nib4h(w.u[i]);
+        hi += x.k.h[i] * nib4h(w.u[i] >> 4);
+    }
+    return kq_fin(w.dm, w.sc.xy, w.sc.zw, dot(lo, NIB_LO), dot(hi, NIB_HI), x.k.sl, x.k.sh);
+}
 struct WQ80P { uint w[8]; float d; };
 template <> struct WDec<MQ8_0, 3> { typedef WQ80P T; };
 inline void wdec(MQ8_0 f, uint row, uint c, thread WQ80P& w) {

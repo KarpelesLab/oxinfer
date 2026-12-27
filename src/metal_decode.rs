@@ -137,8 +137,10 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
     let narrow = !few && n_out < MVK_M3_ROWS[1];
     Some(match (fmt, pair) {
         (MvFmt::Gguf(Q4_K), true) if ks == 4 && !long && !few => (1, if tt == 2 { OneH } else { OneP }),
-        // (Rows of several chunks a lane: Muse Glimmer's 19968 x 6656 pairs.)
-        (MvFmt::Gguf(Q4_K), true) if ks == 4 && !few => (if tt >= 6 { 2 } else { 1 }, Packed),
+        // (Rows of several chunks a lane: Muse Glimmer's 19968 x 6656 pairs, the quants
+        // unpacked through halves: at 2 / 4 / 8 tokens 343 / 678 / 1232 us packed, 267 / 591
+        // / 1059 so.)
+        (MvFmt::Gguf(Q4_K), true) if ks == 4 && !few => (if tt >= 6 { 2 } else { 1 }, PackedH),
         (MvFmt::Gguf(Q4_K), false) if ks == 4 && !tall && !few => match (long, tt) {
             (true, _) => (2, Packed),
             (false, 6..) if n_out >= MVK_M3_ROWS[2] => (2, Packed),
@@ -288,6 +290,10 @@ pub(crate) enum MvkKind {
     /// As `Float`, the quants kept packed as stored and unpacked at each use (Q8_0, Q4_K: see
     /// [`MvFmt::packs`]), so that more rows fit in the registers.
     Packed = 3,
+    /// `Packed` Q4_K quants unpacked through half precision (`WQ4KQ`: each nibble pair or'd
+    /// into the mantissas of two halves of 1024, 1024 taken off, the exact values): fewer
+    /// integer conversions at each use, the same products.
+    PackedH = 4,
     /// Rows of one chunk a lane (up to 8 tokens): each token's sums reduced over the SIMD-group
     /// as soon as they are computed (`mvk_one` in the shader), with float, half or packed quants.
     OneF = 6,
@@ -296,20 +302,20 @@ pub(crate) enum MvkKind {
 }
 
 impl MvkKind {
-    /// By value (4 and 5 unused).
+    /// By value (5 unused).
     const ALL: [MvkKind; 9] = [
         MvkKind::Float,
         MvkKind::Half,
         MvkKind::Sweeps,
         MvkKind::Packed,
-        MvkKind::Float,
+        MvkKind::PackedH,
         MvkKind::Float,
         MvkKind::OneF,
         MvkKind::OneH,
         MvkKind::OneP,
     ];
     fn suffix(self) -> &'static str {
-        ["", "h", "s", "p", "", "", "o", "oh", "op"][self as usize]
+        ["", "h", "s", "p", "q", "", "o", "oh", "op"][self as usize]
     }
     /// The kinds reduced token by token (`mvk_one` in the shader).
     pub(crate) fn per_token(self) -> bool {
@@ -317,7 +323,11 @@ impl MvkKind {
     }
     /// Whether the format's kernels have this kind.
     fn ok(self, fmt: MvFmt) -> bool {
-        !matches!(self, MvkKind::Packed | MvkKind::OneP) || fmt.packs()
+        match self {
+            MvkKind::Packed | MvkKind::OneP => fmt.packs(),
+            MvkKind::PackedH => fmt == MvFmt::Gguf(GgmlType::Q4_K),
+            _ => true,
+        }
     }
 }
 
