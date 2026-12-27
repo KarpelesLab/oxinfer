@@ -2068,6 +2068,9 @@ impl Lm {
             Lm::Qwen { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::QwenMtp { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::QwenDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
+            // (Read beside other requests: its reply decodes plainly with theirs, and the draft's
+            // features wait for a prompt that drafts, see `Engine`'s replies.)
+            Lm::GemmaDspark { dec } if over.is_empty() && crate::batch::contended() => drop(dec.prefill_plain(ids, chunk)),
             Lm::GemmaDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Inkling2 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::DeepSeek4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
@@ -6470,12 +6473,23 @@ impl PendingTurn {
             }
             Lm::GemmaDspark { dec } => {
                 dec.sess.iv.gen_from = dec.sess.pos + ids.len() - 1;
-                let logits = dec.prefill_mm(&ids, chunk, &overrides);
+                // A prompt read while other requests decode decodes plainly, batched with them:
+                // the target alone, without the draft's features (which the next prompt that
+                // drafts computes, `DsparkDecoder::prefill_plain`), its last token a row of their
+                // next step.
+                let (logits, _row) = if overrides.is_empty() && crate::batch::contended() {
+                    match dec.prompt_row_plain(&ids) {
+                        Some(r) => r,
+                        None => (dec.prefill_plain(&ids, chunk), None),
+                    }
+                } else {
+                    (dec.prefill_mm(&ids, chunk, &overrides), None)
+                };
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(dec.sess.pos);
                 if max == 0 {
                     empty(0.0)
-                } else if crate::batch::contended() {
+                } else if crate::batch::contended() || !dec.drafting() {
                     // As Qwen's above.
                     let at = dec.plain_turn();
                     let d = dec.beside_draft(|dec| generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb));

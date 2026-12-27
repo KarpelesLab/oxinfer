@@ -4172,10 +4172,50 @@ pub struct DsparkDecoder<'m, M: Target> {
     /// A lookup draft chosen for the round at a position (by [`Self::step_emit`] before it
     /// leaves the round to [`Self::step`]).
     planned: Option<(usize, LookupPick)>,
-    /// A plain turn ([`Self::plain_turn`]): the position it started at and the tokens it ran on
-    /// the target, which the draft has not seen; the next prefill runs them again (from there)
-    /// with the draft's features.
-    stale: Option<(usize, Vec<u32>)>,
+    /// Positions the target ran without the draft's features (a plain turn,
+    /// [`Self::plain_turn`]; a prompt read beside other requests, [`Self::prefill_plain`]); the
+    /// next prefill that computes them runs these tokens again, from where they start.
+    stale: Option<Stale>,
+}
+
+/// Tokens the target ran that the draft has not seen ([`DsparkDecoder::plain_turn`],
+/// [`DsparkDecoder::prefill_plain`]): from position `at`, in `parts` of `(length, whole)`. A
+/// whole part is a pass of a prompt, which runs again as that one pass (the same lengths, so
+/// the same keys and values as the plain read); the others (a plain turn's steps) run again
+/// with the next prompt, in its chunks.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Stale {
+    at: usize,
+    tokens: Vec<u32>,
+    parts: Vec<(usize, bool)>,
+}
+
+impl Stale {
+    /// Appends `tokens`, the target's next positions, as a part (`whole`: one pass).
+    fn push(stale: &mut Option<Stale>, at: usize, tokens: &[u32], whole: bool) {
+        if tokens.is_empty() {
+            return;
+        }
+        let st = stale.get_or_insert_with(|| Stale { at, ..Stale::default() });
+        debug_assert_eq!(st.at + st.tokens.len(), at, "stale tokens follow each other");
+        st.tokens.extend_from_slice(tokens);
+        match st.parts.last_mut() {
+            Some((n, false)) if !whole => *n += tokens.len(),
+            _ => st.parts.push((tokens.len(), whole)),
+        }
+    }
+
+    /// Keeps the first `n` tokens.
+    fn truncate(&mut self, n: usize) {
+        self.tokens.truncate(n);
+        let mut left = n;
+        self.parts.retain_mut(|(len, _)| {
+            let keep = left > 0;
+            *len = (*len).min(left);
+            left -= *len;
+            keep
+        });
+    }
 }
 
 /// A prompt-lookup draft chosen for a round: its tokens and their calibration classes.
@@ -4732,10 +4772,29 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
 
     fn prefill_mm_inner(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)]) -> Vec<f32> {
         assert!(!tokens.is_empty());
-        // After a plain turn: its tokens again, from where it started, for the draft's features.
-        if let Some((at, mut again)) = self.stale.take() {
-            self.model.cut_back(&mut self.sess, at);
+        // After a plain turn or a prompt read without the features: those tokens again, from
+        // where they start, for the draft's features (a prompt's passes as they were read).
+        if let Some(st) = self.stale.take() {
+            self.model.cut_back(&mut self.sess, st.at);
             self.next = None;
+            let (mut again, mut off) = (Vec::new(), 0);
+            for (n, whole) in st.parts {
+                let part = &st.tokens[off..off + n];
+                off += n;
+                if !whole {
+                    again.extend_from_slice(part);
+                    continue;
+                }
+                if !again.is_empty() {
+                    drop(self.prefill_mm_inner(&std::mem::take(&mut again), chunk, &[]));
+                }
+                crate::batch::yield_now();
+                if let Some(lk) = &mut self.lookup {
+                    lk.truncate(self.model.session_len(&self.sess));
+                    lk.extend(part);
+                }
+                drop(self.run(part, &[]));
+            }
             let shift = again.len();
             again.extend_from_slice(tokens);
             let over: Vec<(usize, Vec<f32>)> = overrides.iter().map(|(p, e)| (p + shift, e.clone())).collect();
@@ -4976,9 +5035,6 @@ where
 {
     pub fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
         use crate::snapshot::SessionState;
-        if self.stale.is_some() {
-            bail!("DSpark: no snapshot right after a plain turn (the draft has not seen its tokens)");
-        }
         self.sess.write_state(w)?;
         let d = &self.dsess;
         w.u64s("dspark.pos", &[d.start as u64, d.len as u64, self.pending.1 as u64])?;
@@ -4998,6 +5054,14 @@ where
             w.u64s("dspark.rnn_pos", &[d.rnn_start as u64, d.rnn_w as u64])?;
             w.f32s("dspark.rnn", &d.rnn)?;
         }
+        // The tokens the draft has not seen (a plain turn, a prompt read without the
+        // features): where they start, then each part's length and kind, then the tokens.
+        if let Some(st) = &self.stale {
+            let mut v = vec![st.at as u64, st.parts.len() as u64];
+            v.extend(st.parts.iter().map(|&(n, whole)| ((n as u64) << 1) | u64::from(whole)));
+            w.u64s("dspark.stale", &v)?;
+            w.u32s("dspark.stale_tokens", &st.tokens)?;
+        }
         Ok(())
     }
 
@@ -5008,7 +5072,7 @@ where
         let n = self.model.session_len(&self.sess);
         let p = r.u64s_exact("dspark.pos", 3)?;
         let (start, len, pend) = (p[0] as usize, p[1] as usize, p[2] as usize);
-        if start > len || len.checked_add(pend) != Some(n) {
+        if start > len || len.checked_add(pend).is_none_or(|l| l > n) {
             bail!("snapshot: the draft's context does not match the target's session");
         }
         let d = &mut self.dsess;
@@ -5039,6 +5103,28 @@ where
             d.rnn = r.f32s("dspark.rnn", (len - rs) * rw)?;
             d.rnn_start = rs;
             d.rnn_w = rw;
+        }
+        self.stale = None;
+        if r.next_is("dspark.stale") {
+            let v = r.u64s("dspark.stale", n + 2)?;
+            let (&at, rest) = v.split_first().context("snapshot: bad stale tokens")?;
+            let (&k, parts) = rest.split_first().context("snapshot: bad stale tokens")?;
+            let tokens = r.u32s("dspark.stale_tokens", n)?;
+            let parts: Vec<(usize, bool)> = parts.iter().map(|&p| ((p >> 1) as usize, p & 1 == 1)).collect();
+            if at as usize != len + pend
+                || k as usize != parts.len()
+                || parts.iter().map(|p| p.0).sum::<usize>() != tokens.len()
+                || at as usize + tokens.len() != n
+            {
+                bail!("snapshot: the draft's stale tokens do not match the target's session");
+            }
+            self.stale = Some(Stale {
+                at: at as usize,
+                tokens,
+                parts,
+            });
+        } else if len + pend != n {
+            bail!("snapshot: the draft's context does not match the target's session");
         }
         self.next = None;
         self.marks.clear();
@@ -5084,20 +5170,95 @@ impl<M: Target> DsparkDecoder<'_, M> {
     /// Ends a plain turn started at `at` that ran `fed` on the target: the next prefill runs them
     /// again with the draft's features (a cut back into them keeps the part before the cut).
     pub fn end_plain_turn(&mut self, at: usize, fed: &[u32]) {
-        if !fed.is_empty() {
-            self.stale = Some((at, fed.to_vec()));
+        // (After a prompt read without the features, the turn's tokens follow its own.)
+        if self.stale.as_ref().is_some_and(|st| st.at + st.tokens.len() != at) {
+            self.stale = None;
         }
+        Stale::push(&mut self.stale, at, fed, false);
+    }
+
+    /// Whether the draft has seen every position the target ran, so that a round can draft:
+    /// false after a prompt read without the features ([`Self::prefill_plain`]) or a plain
+    /// turn, until a prefill computes them.
+    pub fn drafting(&self) -> bool {
+        self.stale.is_none()
+    }
+
+    /// [`Self::prefill`] on the target alone, without the draft's features: for a prompt that
+    /// will not draft (one read while other requests decode, whose reply decodes plainly with
+    /// theirs, see [`crate::batch`]). The target runs the passes it runs in
+    /// [`Self::prefill`], so its state is the same; the tokens join those the next prefill that
+    /// computes the features runs again ([`Self::drafting`] is false until then). For a target
+    /// whose session cuts back to any position (a checkpointed one keeps
+    /// [`Self::plain_turn_checkpointed`]).
+    pub fn prefill_plain(&mut self, tokens: &[u32], chunk: usize) -> Vec<f32> {
+        crate::kernels::lm_prefill(|| self.prefill_plain_inner(tokens, chunk))
+    }
+
+    fn prefill_plain_inner(&mut self, tokens: &[u32], chunk: usize) -> Vec<f32> {
+        assert!(!tokens.is_empty());
+        self.next = None;
+        self.planned = None;
+        if let Some(lk) = &mut self.lookup {
+            lk.truncate(self.model.session_len(&self.sess));
+            lk.extend(tokens);
+        }
+        let h = self.model.hidden_size();
+        let mut last = Vec::new();
+        let mut start = 0;
+        let chunk = self.model.prefill_chunk(chunk).max(1);
+        while start < tokens.len() {
+            if start > 0 {
+                crate::batch::set_remaining(tokens.len() - start);
+                crate::batch::yield_now();
+            }
+            let end = (start + crate::batch::chunk_for(chunk).max(1)).min(tokens.len());
+            let c = &tokens[start..end];
+            let at = self.model.session_len(&self.sess);
+            let tr = crate::clock::Instant::now();
+            // (The pass with the features' kernels, none captured: the same state.)
+            let hs = self.beside_draft(|d| d.model.prefill_feats(&mut d.sess, c, &[], &[], &mut Vec::new()));
+            Stale::push(&mut self.stale, at, c, true);
+            if crate::batch::trace() {
+                eprintln!(
+                    "[prompt chunk (dspark, no features): {} tokens at {start} of {}, ran in {:.2} ms]",
+                    c.len(),
+                    tokens.len(),
+                    tr.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            start = end;
+            last = hs[hs.len() - h..].to_vec();
+        }
+        self.model.first_logits(&last)
+    }
+
+    /// A prompt's last token as a row of the other requests' next step
+    /// ([`crate::generate::prompt_row`]) on the target alone, without the draft's features (as
+    /// [`Self::prefill_plain`]); None (nothing run) where it is not one.
+    pub fn prompt_row_plain(&mut self, ids: &[u32]) -> Option<(Vec<f32>, Option<crate::batch::Decoding>)> {
+        let at = self.model.session_len(&self.sess);
+        let lk_len = self.lookup.as_ref().map(|_| at);
+        let r = self.beside_draft(|d| crate::generate::prompt_row(d.model, &mut d.sess, ids, &[]))?;
+        self.next = None;
+        self.planned = None;
+        if let (Some(lk), Some(n)) = (&mut self.lookup, lk_len) {
+            lk.truncate(n);
+            lk.extend(ids);
+        }
+        Stale::push(&mut self.stale, at, ids, true);
+        Some(r)
     }
 }
 
 /// A cut back to `len` within a plain turn's tokens (`stale`, see [`DsparkDecoder::plain_turn`]:
 /// true, the part before the cut kept, the target still to cut), or before them (the turn is
 /// forgotten; false).
-fn cut_stale(stale: &mut Option<(usize, Vec<u32>)>, len: usize) -> bool {
+fn cut_stale(stale: &mut Option<Stale>, len: usize) -> bool {
     match stale {
-        Some((at, toks)) if len >= *at => {
-            toks.truncate(len - *at);
-            if toks.is_empty() {
+        Some(st) if len >= st.at => {
+            st.truncate(len - st.at);
+            if st.tokens.is_empty() {
                 *stale = None;
             }
             true
@@ -6093,6 +6254,74 @@ mod tests {
             assert!(st.accepted > 0 && st.accepted < st.drafted, "k = {k}: {st:?}");
             assert!(st.per_round[k] > 0, "k = {k}: no fully accepted round: {:?}", st.per_round);
         }
+    }
+
+    /// A prompt read without the draft's features ([`DsparkDecoder::prefill_plain`], in two
+    /// parts) and a plain turn after it: the next prefill runs them again, the prompt in its
+    /// passes, and the decoder then drafts as one that read them with the features (the same
+    /// draft context, the same rounds, the same tokens).
+    #[test]
+    fn prompt_read_plainly_gets_its_features_later() {
+        let path = crate::testdir::path("dspark-plain-prompt.gguf");
+        toy_draft(&path, None);
+        let files = ModelFiles::open(&path, true).unwrap();
+        let d = Dspark::load(&path, &files, H, V, Quant::Bf16).unwrap();
+        std::fs::remove_file(&path).ok();
+        let toy = Toy;
+        let opts = DsparkOptions {
+            draft_tokens: 3,
+            cost_aware: false,
+            fast_verify: false,
+            ..Default::default()
+        };
+        let run = |plain: bool| {
+            let mut dec = DsparkDecoder::new(&toy, &d, opts.clone());
+            let mut s = Sampler::new(0.0, 0, 1.0, 1);
+            let lg = if plain {
+                dec.prefill_plain(&[5, 9], 2);
+                let lg = dec.prefill_plain(&[13, 2, 7], 2);
+                assert!(!dec.drafting());
+                assert_eq!(dec.stale.as_ref().unwrap().parts, [(2, true), (2, true), (1, true)]);
+                lg
+            } else {
+                dec.prefill(&[5, 9], 2);
+                dec.prefill(&[13, 2, 7], 2)
+            };
+            // A plain turn (the server's, beside other requests).
+            let at = dec.plain_turn();
+            let first = crate::generate::decode(dec.model(), &mut dec.sess, lg, &mut s, &[], 6, &mut |_| Flow::Continue);
+            let fed = dec.model().session_len(&dec.sess) - at;
+            dec.end_plain_turn(at, &first.tokens[..fed]);
+            if plain {
+                let st = dec.stale.as_ref().unwrap();
+                assert_eq!((st.at, st.parts.last().copied()), (0, Some((fed, false))));
+            }
+            let lg = dec.prefill(&[20, 21], 2);
+            assert!(dec.drafting());
+            let next = crate::generate::decode_rounds(&mut dec, &lg, &mut s, &[], 30, &mut |_| Flow::Continue);
+            let dlen = dec.draft_session().len;
+            assert_eq!(dlen, dec.sess.0.len());
+            (first.tokens, next.tokens, dec.stats.drafted, dec.stats.accepted)
+        };
+        let (with, without) = (run(false), run(true));
+        assert!(with.2 > 0 && with.3 > 0, "{with:?}");
+        assert_eq!(without, with);
+
+        // A cut back into the parts keeps what is before it.
+        let mut st: Option<Stale> = None;
+        Stale::push(&mut st, 4, &[1, 2, 3], true);
+        Stale::push(&mut st, 7, &[4, 5], false);
+        Stale::push(&mut st, 9, &[6], false);
+        Stale::push(&mut st, 10, &[7, 8], true);
+        assert_eq!(st.as_ref().unwrap().parts, [(3, true), (3, false), (2, true)]);
+        assert!(cut_stale(&mut st, 8));
+        let s = st.as_ref().unwrap();
+        assert_eq!(
+            (s.at, &s.tokens[..], &s.parts[..]),
+            (4, &[1, 2, 3, 4][..], &[(3, true), (1, false)][..])
+        );
+        assert!(!cut_stale(&mut st, 3));
+        assert!(st.is_none());
     }
 
     /// The bounded context cache (window 4, slack 2) gives bit for bit the drafts of a cache that
