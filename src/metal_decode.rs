@@ -3227,11 +3227,34 @@ fn norm_threads(n: usize) -> usize {
 /// (more threadgroups, shorter chains) up to 1024 keys, where the shared key and value rows
 /// cost little. Each head's arithmetic is the same whatever the grouping, so the results are too.
 fn attn_narrow(pipe: Id, grp: usize, narrow: &[Option<Id>; 2], n: usize) -> (Id, usize) {
-    match (n, narrow) {
-        (..=512, [Some(p), _]) => (*p, 1),
-        (..=1024, [_, Some(p)]) => (*p, 2),
+    let (n1, n2) = attn_narrow_max();
+    match narrow {
+        [Some(p), _] if n <= n1 => (*p, 1),
+        [_, Some(p)] if n <= n2 => (*p, 2),
         _ => (pipe, grp),
     }
+}
+
+/// The most keys [`attn_narrow`] (and [`Attv::choose`]) give one and two query heads a
+/// threadgroup (`OXINFER_DEC_ATTN_NARROW=N1,N2`): 512 and 1024, on M3-class GPUs 512 and 2048
+/// (Muse Glimmer's sliding layers, 16 query heads a key head, at a window of 2048 keys: 64
+/// threadgroups of four heads left the 80-core M3 Ultra half idle; two heads a threadgroup,
+/// steps at 8k positions 26.4-26.9 -> 26.0-26.3 ms).
+fn attn_narrow_max() -> (usize, usize) {
+    static M: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("OXINFER_DEC_ATTN_NARROW")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once(',')?;
+                Some((a.parse().ok()?, b.parse().ok()?))
+            })
+            .unwrap_or(if crate::metal::gpu_class() == crate::metal::GpuClass::M3 {
+                (512, 2048)
+            } else {
+                (512, 1024)
+            })
+    })
 }
 
 /// The matvec variant (rows per threadgroup, SIMD-groups per row) for a shape: a SIMD-group per
@@ -3376,7 +3399,10 @@ const ATTV_CNT: usize = 128;
 impl Attv {
     fn new(be: &MetalBackend, kt: &str, d: usize, grp: usize, narrow: &[Option<Id>; 2]) -> Option<Box<Attv>> {
         let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let max_n = env("OXINFER_DEC_ATTV_MAX", 4096);
+        // (M3-class GPUs: every length. Muse Glimmer's global layers at 32k positions, with
+        // the narrow kernels above: steps 28.5 -> 27.7 ms.)
+        let m3 = crate::metal::gpu_class() == crate::metal::GpuClass::M3;
+        let max_n = env("OXINFER_DEC_ATTV_MAX", if m3 { usize::MAX } else { 4096 });
         if std::env::var("OXINFER_DEC_ATTV").is_ok_and(|v| v == "0") || max_n == 0 {
             return None;
         }
@@ -3426,9 +3452,10 @@ impl Attv {
             (true, None) => return None,
         };
         // (`attn_narrow`'s choice.)
-        let (pipe, grp) = match (n, nw) {
-            (..=512, [Some(p), _]) => (*p, 1),
-            (..=1024, [_, Some(p)]) => (*p, 2),
+        let (n1, n2) = attn_narrow_max();
+        let (pipe, grp) = match nw {
+            [Some(p), _] if n <= n1 => (*p, 1),
+            [_, Some(p)] if n <= n2 => (*p, 2),
             _ => (full?, grp),
         };
         if nh / grp > ATTV_CNT || grp * self.d > 32 {
