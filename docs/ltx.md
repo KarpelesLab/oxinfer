@@ -331,8 +331,9 @@ matrix-unit GEMMs, q / k / v normed and rotated into half buffers, the attention
 (half operands, float32 arithmetic; a SIMD-group per 32 queries of a row, 4 rows per threadgroup
 sharing the staged key rows), the projections and the MLP over chunks of 65536 rows. Without
 matrix units, the attention alone runs on the GPU (`ltx_na3d_k*`, float32) and the rest per op.
-`OXINFER_DIFFVAE_GPU=0` keeps the blocks on the CPU; `OXINFER_DIFFVAE_PROF=1` prints the stages'
-times.
+On CUDA the same session ([`cuda_ltx_na.rs`](../src/cuda_ltx_na.rs), [below](#cuda)): 768x512x121
+in 22.9 s on an RTX PRO 6000. `OXINFER_DIFFVAE_GPU=0` keeps the blocks on the CPU;
+`OXINFER_DIFFVAE_PROF=1` prints the stages' times.
 
 The default stays the convolutional VAE: the two decode in about the same time on an M5 Max
 (table below), the DiffVAE needs about three times the memory at 768x512x121 (untiled), and on
@@ -419,8 +420,16 @@ kernels the other CUDA plans use:
 - the transformer and the text connectors (`LtxSession`): both streams' rows on the device
   through every block; the projections on the language models' fast prefill GEMM (`gemmh*_K`,
   stream-K: f16 rows against the weights' values as f16, f32 sums) over the layers' own device
-  copies (bf16, the int8 ConvRot rows' Q8 twins, NVFP4 in ggml's blocks, the LoRA side paths as
-  f16 layers with their run-time gains); each GEMM input row is f16 after a power of two (its
+  copies (bf16, the int8 ConvRot rows' Q8 twins, NVFP4 in ggml's blocks, LTX-2.3's scaled FP8
+  rows as their E4M3 bytes (`K_F8`: exact as halves, the matrix's scale on the outputs), the LoRA
+  side paths as f16 layers with their run-time gains); on a unified-memory GB10 those copies are
+  the mapped file's own pages, locked and read in place (no device allocation; the same speed:
+  two full-size blocks at 6144 + 126 rows 0.49-0.55 s a forward either way, the first one
+  0.60-0.63 s against 0.69-0.73 s, the outputs bit-identical; `OXINFER_CUDA_WEIGHTS_IN_PLACE=0`
+  copies them). Only where a tensor's bytes start 8-byte aligned (the kernels' vector loads):
+  LTX-2.3's bf16 checkpoint has 3840 of its 4128 block tensors at 4 mod 16 (an odd number of
+  float32 values before them), which are copied as before (a 768x512x121 forward 6.10-6.16 s
+  either way); each GEMM input row is f16 after a power of two (its
   largest value in [2^13, 2^14)) that the consumer multiplies back, written straight from the
   norm and modulation (`lt_rms_half`, ConvRot's Hadamard transform in shared memory) or from the
   previous product (`lt_prep`: bias, GELU, the heads' gates, the side path's gains); the gates'
@@ -434,7 +443,25 @@ kernels the other CUDA plans use:
   the time padding by the frames it is given, `PixelNorm` + SiLU its channel norm, the
   depth-to-space / space-to-depth steps and the upsamplers' residual ends in
   [`cuda_ltx_vae.cu`](../src/cuda_ltx_vae.cu), their group norms over every frame from the
-  engine's partial sums (`OXINFER_VAE_GPU=0`, or the parts' own variables above, keep the CPU);
+  engine's partial sums, LTX-2.3's x1.5 rational resampler its 3 x 3 convolution, a 3 x 3
+  depth-to-space and the 5 x 5 blur at stride 2 (`lv_blur`) (`OXINFER_VAE_GPU=0`, or the parts'
+  own variables above, keep the CPU); the engine prepares its layers' f16 rows across the
+  host's threads (0.1 s a 1024 x 1024 x 27 kernel on one, most of an upsampler's pass before:
+  on the Spark the x2 / x1.5 upsamplers 2.2-2.5 s -> 1.3-1.5 s, on the RTX PRO 6000 2.1 / 2.2 s ->
+  1.3 / 0.5 s, the same values); `OXINFER_VAE_GPU_HALF=1` feeds the tensor cores each
+  activation as one half instead of two (one product a step, not half the time: the kernel is
+  not bound by its products; the 768x512x121 decode 12.1 -> 10.1 s on the Spark, 4.6 s both ways
+  on the RTX PRO 6000, its frames 2.7e-4 from the CPU instead of 3.6e-6 (max abs 2.2e-3), the
+  encoder's latents 8.6e-4 instead of 1.0e-5: off by default);
+- the audio VAE decoder in the same session: each causal 3 x 3 convolution centered over its
+  input with a zero time row in front (`la_norm` writes the pixel norm and SiLU straight into
+  that layout), the nearest x2 upsampling (`la_up`) before the up convolution, whose rows are
+  then the reference's after its first one is dropped (`OXINFER_LTX_AUDIO_GPU=0`: per op);
+- LTX-2.5's DiffVAE blocks (`NaSession`, [`cuda_ltx_na.rs`](../src/cuda_ltx_na.rs)), as Metal's
+  session: a run of blocks' rows on the device, the projections on the prefill GEMM, q / k / v
+  biased, normed, rotated (the halo columns of stage 5) and stored as half (`na_heads`), NATTEN's
+  windows in `na_attn_k3/5/7/11` (half operands, the key rows staged in shared memory, scores
+  and softmax in f32), the projections and the MLP over chunks of 65536 rows;
 - the vocoder's generators (`LtxVocSession`): each 1-D convolution its taps' columns times the
   bf16 weights on the split GEMM (`gemmi_K`: f32 columns as pairs of halves), the transposed
   convolutions a GEMM per output phase, SnakeBeta, residuals and the AMP means on the device;
@@ -456,16 +483,38 @@ DGX Spark: GB10, sm_121, `--profile ci`; LTX-2.5's default int8 files unless sai
 | text connectors (40 random feature rows, padded to 128 with the registers) | 5.2e-4 / 1.7e-4 | 0.02 / 0.46 s |
 | text encoder (int8 ConvRot Gemma 4 on the prefill plan), 33 tokens | all 49 states within 1.4e-3; features 3.4e-4 / 2.5e-4 | 0.10 / 0.87 s |
 | LTX-2.3's Gemma 3 (bf16) on the prefill plan, the same prompt | all 49 states within 5.4e-4 | 0.14 / 0.76 s |
+| LTX-2.3 distilled 1.1: a forward at 768x512x121 | | 6.1 s |
+| LTX-2.3's text connectors (40 random rows), video / audio | 2.0e-3 / 3.1e-4 | 0.02 / 0.32 s, 0.01 / 0.09 s |
+| LTX-2.3's VAE decoder 3 x 8 x 12 / encoder (9 frames) / 16 x 16 x 24 | 3.5e-6 / 4.6e-6 | 0.96 / 20.5 s, 0.64 / 11.4 s; 12.5 s |
+| LTX-2.3's audio decoder (whole pass, 126 latents) / vocoder | 2.4e-7 / 8.2e-6 | 0.04 / 1.59 s (per op 0.15 s), 0.89 / 4.44 s |
+| LTX-2.3's x1.5 upsampler, 13 x 12 x 16 latents | 8.9e-6 | 1.36 / 9.06 s |
 | video VAE decoder, 3 x 8 x 12 latents (17 frames of 384x256) / 16 x 16 x 24 (121 of 768x512) | 3.5e-6 | 1.6 / 20.8 s; 12.9 s / 216.2 s (the CPU run below) |
 | video VAE encoder, 9 frames of 384x256 | 4.6e-6 | 1.16 / 11.2 s |
 | spatial upsampler, 16 x 8 x 12 latents | 9.1e-6 | 2.2 / 8.0 s |
 | audio decoder (per-op, 126 latents) / vocoder with BWE (5 s) | 4.2e-7 / 7.3e-6 | 0.15 / 1.6 s, 0.87 / 4.4 s |
 
+The same on an RTX PRO 6000 (shiro: sm_120, 35 GB of its 96 GB free beside a live server that
+kept the GPU busy, so the times are upper bounds), LTX-2.3's files:
+
+| part | rel L2 | CUDA / CPU time |
+|---|---|---|
+| FP8 distilled 1.0, 6 blocks (4 and 5 in FP8): plain / STG / isolated | 1.27e-4 / 1.01e-4, 1.33e-4 / 1.12e-4, 1.27e-4 / 9.7e-5 | 0.03 / 1.32 s a forward |
+| FP8, all 48 blocks (384 + 26 rows): plain / STG / isolated | 1.1e-3 / 6.6e-4, 1.3e-3 / 5.9e-4, 5.4e-3 / 6.7e-4 | 0.14 / 7.7 s; the CPU itself moves by 3.7e-4 / 2.2e-4 when the latents move by 1e-4 |
+| FP8, a forward at 768x512x121 (6144 + 126 rows) | | 1.23 s |
+| NVFP4 dev, 4 blocks (2 and 3 in NVFP4): plain / STG / isolated | 1.28e-4 / 9.8e-5, 1.36e-4 / 1.09e-4, 1.28e-4 / 9.6e-5 | |
+| the same with the distilled LoRA 1.1 (switched) at 1 / at 0.25 | 1.26e-4 / 1.01e-4, 1.27e-4 / 9.8e-5 (plain; STG and isolated alike) | 0.05 / 0.9 s |
+| x1.5 upsampler, 13 x 12 x 16 latents / 16 x 8 x 12 | 8.9e-6 / 8.7e-6 | 0.49 / 6.5 s (2.2 s before the threaded weight preparation) |
+| x2 upsampler 1.1, 16 x 8 x 12 | 9.1e-6 | 1.27 / 7.9 s |
+| audio decoder (whole pass, 126 latents) / vocoder | 2.4e-7 / 7.2e-6 | 0.09 / 0.89 s (per op 0.16 s), 0.23 / 1.97 s |
+| LTX-2.5's DiffVAE, 2 x 4 x 6 latents (9 frames of 192x128) / 4 x 8 x 12 (25 of 384x256) | 1.6e-4 / 2.0e-4 | 0.34 / 6.8 s, 0.66 / 11.7 s (per op 33 s) |
+| the DiffVAE at 16 x 16 x 24 (121 frames of 768x512) | | 22.9 s (stage 5: 14.6 s), 22 GB of device memory at its peak (M5 Max: 32.4 s) |
+| LTX-2.5's VAE decoder, 16 x 16 x 24 (121 frames of 768x512) | 3.6e-6 | 4.1 / 177 s |
+
 The tiny random releases' tests (`OXINFER_LTX_CUDA_TEST=1 cargo test --lib ltx_`: they install
 the CUDA backend for the test process; without the variable or a GPU they pass without running):
-the transformer (bf16, int8 ConvRot, a switched LoRA at 0.25, LTX-2.3's layout) 2.2e-5 to 4.3e-5
-from the CPU, the connectors 2.6e-4 to 3.1e-4, the VAE decoder / encoder / upsampler 4.7e-7 /
-7.6e-7 / 1.1e-6, the vocoder 4.2e-3 (the tiny file's float32 weights rounded to bf16).
+the transformer (bf16, int8 ConvRot, scaled FP8, a switched LoRA at 0.25, LTX-2.3's layout)
+2.1e-5 to 4.3e-5 from the CPU, the connectors 2.6e-4 to 3.1e-4, the VAE decoder / encoder / x2 /
+x1.5 upsampler / audio decoder 4.7e-7 / 7.6e-7 / 1.1e-6 / 1.3e-6 / 1.1e-6, the vocoder 4.2e-3 (the tiny file's float32 weights rounded to bf16).
 
 Whole runs on the DGX Spark (`--profile ci` build, the machine's live cluster server idle,
 LTX-2.5's default files; the CPU run is `--device cpu` with the same seed), frames looked at:
@@ -479,10 +528,26 @@ LTX-2.5's default files; the CPU run is `--device cpu` with the same seed), fram
 | dev transformer, guided one stage (30 steps x 4 passes), 384x256 | 25 | 83.5 s: stage 70.2 s (0.58 s a pass, the weights' first upload in it) | | a red fox trotting through snow under pines (drawn at this size, as on Metal) |
 | the same at 768x512 | 121 | 753.2 s: stage 718.2 s (6.0 s a pass), VAE 14.6 s | | a red fox bounding through deep snow in a pine forest |
 
-LTX-2.3 has not run end to end on CUDA yet: its 46 GB checkpoint could not be fetched to the
-Spark in the time (half of it was there); its parts that were (the first 25 blocks, the Gemma 3
-encoder) are in the table above, and the tiny LTX-2.3 release's transformer runs in the same
-session.
+LTX-2.3 on the same DGX Spark (distilled 1.1 in bf16, `--model DIR` with the release's files and
+Gemma 3 at the top; the CPU run `--device cpu`, same seed), frames looked at:
+
+| run | frames | CUDA | CPU | |
+|---|---|---|---|---|
+| t2v 768x512, two stages (8 forwards at 384x256, 3 at 768x512) | 121 | 72.4 s: text 3.1 s, stage 1 16.0 s, stage 2 21.0 s, VAE 15.6 s, audio 1.5 s (a second run 72.6 s, the same file byte for byte) | 1417.3 s: text 6.4 s, stage 1 467.4 s (58 s a forward), stage 2 712.5 s, VAE 211.1 s, audio 4.5 s | a golden retriever running down a mown meadow between fences toward the camera; the two videos 44.9 dB PSNR apart (43.8 dB luma), the same dog in the same poses; the soundtracks 34.1 dB SNR |
+| i2v 768x512 (`--init-image`: frame 60 of that clip) | 121 | 69.7 s: stage 1 15.5 s, stage 2 19.8 s, VAE 13.5 s | | the first frame is the image (29.6 dB PSNR to it after the CRF 33 re-compression); the dog walks up and sits down in the grass |
+| `--upsampler x1.5`, 768x576 (the first stage at 512x384) | 97 | 75.4 s: stage 1 23.1 s, stage 2 18.4 s, VAE 13.9 s | | a red fox crossing a snowy pine clearing at dawn |
+
+LTX-2.3 on the RTX PRO 6000 (`--profile ci` build; the card shared with a live server that held
+62 GB of it and kept it busy, so this run's process stayed under 34 GB; the text encoder on the
+CPU, `OXINFER_LTX_TEXT_GPU=0`, to leave the room; `--model FILE` with the files in one folder),
+frames looked at:
+
+| run | frames | CUDA | CPU | |
+|---|---|---|---|---|
+| FP8 distilled 1.0 (`ltx-2.3-22b-distilled-fp8`), t2v 768x512, two stages | 121 | 35.4 s: text 2.4 s, stage 1 4.3 s, stage 2 6.3 s, VAE 3.8 s, audio 0.7 s; 32.7 GB of device memory at the peak | 892.7 s (`--device cpu --threads 128`, same seed): stage 1 204.8 s, stage 2 430.4 s, VAE 230.4 s | a golden retriever running through a meadow toward the camera, trees behind; the two videos 39.6 dB PSNR apart (38.0 dB luma), the same dog in the same poses; the soundtracks 36.8 dB SNR |
+| FP8, i2v 768x512 (`--init-image`: frame 60 of that clip) | 121 | 51.8 s: stage 1 6.0 s, stage 2 8.0 s, VAE 4.1 s | | the first frame is the image; the dog slows down and sits in the grass, panting |
+| FP8, 384x256 one stage | 25 | 19.5 s (stage 5.8 s with the weights' first upload) | | the dog running toward the camera across a meadow |
+| dev NVFP4 + `--distilled-lora` (1.1: 1660 layers as side paths), 768x512, two stages (30 guided steps x 4 passes at 384x256, the LoRA's 3 at 768x512) | 121 | 109.0 s: stage 1 41.0 s (1.37 s a step), stage 2 8.3 s, VAE 4.0 s; 33.6 GB at the peak | 3780.1 s (same seed): stage 1 2721.3 s (91 s a step), stage 2 549.0 s, VAE 418.0 s | a red fox trotting through snow between pines in morning light; the two videos 35.4 dB PSNR apart (33.8 dB luma), the same fox on the same path; the soundtracks 29.3 dB SNR |
 
 ## Runs and speed
 
@@ -733,7 +798,8 @@ From the files and the reference (`ltx-core`, `ltx-pipelines` at c3a7efb):
 FP8 files: the matrices are E4M3 with one float32 `weight_scale` per matrix, as ComfyUI's
 "scaled" FP8 (`crate::model::fp8_scaled`): the products run on the decoded weights (the
 reference's `fp8-cast` folds the same scale; its `fp8-scaled-mm` also rounds the inputs to FP8
-by the calibrated `input_scale`, Hopper only, which is not done here). The NVFP4 file's layers
+by the calibrated `input_scale`, Hopper only, which is not done here); on CUDA the E4M3 bytes
+go to the device as they are, the scale applied to the GEMM's outputs ([CUDA](#cuda)). The NVFP4 file's layers
 have their entries in the header's `_quantization_metadata` (no `comfy_quant` tensors) and are
 read as LTX-2.5's.
 
@@ -904,13 +970,14 @@ differences further). The 2 blocks above on NEON are 1.3e-6 / 9.0e-7 from the re
   `fp8-scaled-mm`'s rounding of the inputs to FP8 by `input_scale` (Hopper-only in the reference:
   the FP8 files' products run on the decoded weights here); the IC-LoRA pipelines above; the
   vocoder's whole Metal pass on GPUs without matrix units (its per-op path runs there).
-- CUDA: the FP8 files (LTX-2.3's `-fp8`) have no device form there (the CUDA backend takes no
-  block-scaled E4M3 weights): their transformer runs on the CPU, saying so once; the NVFP4 files
-  and the distilled LoRA were not run on CUDA with the real weights (the LoRA's side paths, int8
-  ConvRot rows and both releases' layouts are covered by the tiny tests); the DiffVAE, the audio
-  VAE and the x1.5 upsampler keep their per-op paths; the VAE engine's products take two halves
-  per activation (about f32), half the speed one would give; on a unified-memory GB10 the
-  weights are copied into device allocations rather than read where the mapped files are.
+- CUDA: the VAE engine's convolution kernel is the decode's time (95 % of it on the Spark, by
+  `nsys`) and runs far from the tensor cores' rate, bound neither by its products (one product a
+  step instead of two: 15 % on the Spark, nothing on the RTX PRO 6000) nor by its loads (the
+  next step's operands read during the current one's products: the same time, bit-identical);
+  where it is bound was not found (no performance counters for this user on either machine).
+  The DiffVAE's neighborhood attention runs on the CUDA cores (f32 arithmetic over half
+  operands): its stage 5 is most of a 768x512 decode. The weights read in place are for
+  unified memory only (a discrete card copies them).
 - The NVFP4 file is repacked into ggml's blocks at load (3 s, 18.7 GB of anonymous memory beside
   the mapped file: 34 GB resident at 384x256): the kernels do not read ComfyUI's packing (high
   nibble first, scales in cuBLAS's tiled order) in place.
