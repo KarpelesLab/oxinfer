@@ -50,6 +50,9 @@ mod flux_cli;
 #[cfg(feature = "media")]
 mod haru_cli;
 mod heretic_cli;
+// SIGHUP restarts `serve` / `web` into the executable on disk.
+#[cfg(all(feature = "server", any(unix, target_os = "fullrust")))]
+mod hup;
 mod intervene_cli;
 mod janus_cli;
 mod kandinsky_sr_cli;
@@ -1936,6 +1939,11 @@ fn is_global_flag(arg: &str) -> bool {
 }
 
 fn main() -> Result<()> {
+    // Before any thread exists: every thread then blocks SIGHUP, which the server's own takes.
+    #[cfg(all(feature = "server", any(unix, target_os = "fullrust")))]
+    if matches!(std::env::args().nth(1).as_deref(), Some("serve" | "web")) {
+        hup::block();
+    }
     let done = cli();
     // A load that failed on a cached file whose content was never checked: how to check it.
     #[cfg(feature = "hf")]

@@ -147,11 +147,17 @@ const DEFAULT_PORT: u16 = 8080;
 /// Opens `url` in the default browser (best effort).
 fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(url).spawn();
+    let r = crate::hup::unblocked(std::process::Command::new("open").arg(url)).spawn();
     #[cfg(target_os = "windows")]
     let r = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    let r = {
+        let mut cmd = std::process::Command::new("xdg-open");
+        // (Not with the server's SIGHUP blocked.)
+        #[cfg(any(unix, target_os = "fullrust"))]
+        crate::hup::unblocked(&mut cmd);
+        cmd.arg(url).spawn()
+    };
     if let Err(e) = r {
         eprintln!("[could not open a browser ({e}); open {url}]");
     }
@@ -175,7 +181,11 @@ fn keep_awake(program: &str) -> bool {
         return true;
     }
     use std::process::{Command, Stdio};
-    let child = Command::new(program)
+    let mut cmd = Command::new(program);
+    // (Not with the server's SIGHUP blocked.)
+    #[cfg(any(unix, target_os = "fullrust"))]
+    crate::hup::unblocked(&mut cmd);
+    let child = cmd
         .args(["-i", "-s", "-w", &pid])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -198,6 +208,9 @@ fn keep_awake(program: &str) -> bool {
 /// Runs the server with the arguments after `serve` or `web` (`command`); `open`: whether the
 /// GUI opens in the browser unless `--open` / `--no-open` says otherwise.
 pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
+    // (Read first: once the file is replaced, its link says "(deleted)".)
+    #[cfg(any(unix, target_os = "fullrust"))]
+    let exe = crate::hup::exe_path();
     let mut o = ServerOptions::default();
     let (mut host, mut port, mut listens, mut open) = (None::<String>, None::<u16>, Vec::<String>::new(), open);
     let mut allow_sleep = false;
@@ -273,6 +286,12 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     // the server by itself, once idle, when a newer release is out (`--no-auto-update`: not).
     let addr = running.addr();
     oxinfer::server::web::allow_self_update(&api, Some(Box::new(move |exe| restart(exe, addr))));
+    // SIGHUP: the same restart, into the executable on disk now (docs/web.md#updates).
+    #[cfg(any(unix, target_os = "fullrust"))]
+    match exe {
+        Some(exe) => crate::hup::watch(&api, exe),
+        None => eprintln!("[SIGHUP: this program's path is not known: it does not restart this server]"),
+    }
     let url = running.url();
     let shown = match running.addr().ip() {
         ip if ip.is_unspecified() => url.replacen(&ip.to_string(), "localhost", 1).replace("[::]", "localhost"),
