@@ -528,6 +528,70 @@ pub(crate) fn busy_reason(api: &Api) -> Option<String> {
     api.web.as_ref().and_then(|w| busy(api, w))
 }
 
+/// How long a restart asked for by a signal ([`restart_asked`]) waits for the requests that run
+/// and the model loads under way, before it restarts anyway.
+pub const ASKED_RESTART_WAIT: Duration = Duration::from_secs(60);
+
+/// What a restart asked for waits for: the requests running, the models in use, the model
+/// loads under way. Not the downloads: a file's download resumes where it stopped when the
+/// model is downloaded again.
+fn running_work(api: &Api) -> Option<String> {
+    let n = api.activity.requests().len();
+    if n > 0 {
+        return Some(format!("{n} request{} running", if n == 1 { "" } else { "s" }));
+    }
+    let loading = lock(&api.work.loads)
+        .iter()
+        .find_map(|l| matches!(lock(&l.st)["state"].as_str(), Some("queued" | "waiting" | "loading")).then(|| l.id.clone()));
+    if let Some(id) = loading {
+        return Some(format!("{id} loading"));
+    }
+    api.models
+        .status()
+        .into_iter()
+        .find(|s| s.busy)
+        .map(|s| format!("{} in use", s.spec.id))
+}
+
+/// Restarts the server into the executable at `exe` because it was asked to (`oxinfer serve` /
+/// `web` on SIGHUP), through the [`Restart`] given to [`allow_self_update`], without the idle
+/// time an update waits for. From the call on, no model is loaded (503) and, in a cluster, this
+/// member says it is draining, as for an update; then the requests running and the model loads
+/// under way have up to `wait` to end, or until `now` says to go at once (a second signal).
+/// Returns only when the server did not restart (Err: why), and then serves on as before.
+pub fn restart_asked(api: &Arc<Api>, exe: &Path, wait: Duration, now: &mut dyn FnMut() -> bool) -> anyhow::Result<()> {
+    let Some(restart) = api.web.as_ref().and_then(|w| w.updates.restart.get()).and_then(Option::as_ref) else {
+        anyhow::bail!("this server cannot restart itself (not started as oxinfer serve / web)");
+    };
+    api.models.refuse_loads(true);
+    api.cluster.auto.set_restarting(true);
+    let t0 = Instant::now();
+    let mut told = false;
+    while let Some(why) = running_work(api) {
+        if t0.elapsed() >= wait {
+            eprintln!("[restart: {why} after {} s: restarting anyway]", wait.as_secs());
+            break;
+        }
+        if now() {
+            eprintln!("[restart: asked again: restarting now ({why})]");
+            break;
+        }
+        if !told {
+            eprintln!(
+                "[restart: no new model loads; waiting for the work running to end ({why}; {} s at most, SIGHUP again: at once)]",
+                wait.as_secs()
+            );
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("[restart: restarting into {}]", exe.display());
+    let e = restart(exe).err().unwrap_or_else(|| anyhow::anyhow!("the restart returned"));
+    api.models.refuse_loads(false);
+    api.cluster.auto.set_restarting(false);
+    Err(e)
+}
+
 /// The release the server is to install by itself: its version when the last check found one
 /// newer than this binary, and why it cannot be installed here if it cannot (no binary for this
 /// platform, an executable that cannot be replaced). None when there is none, when the server
@@ -951,6 +1015,58 @@ mod tests {
         assert_eq!(v["error"]["code"], "busy", "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("m is loading"), "{v}");
         assert!(lock(&api.web.as_ref().unwrap().updates.job).is_none(), "no job started");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A restart asked for (SIGHUP to `oxinfer serve`): while it waits, no model is loaded and
+    /// the member says it is draining; it waits for a model load under way at most its time,
+    /// not at all when nothing runs, and stops waiting when asked again. One that fails leaves
+    /// the server as it was.
+    #[test]
+    fn a_restart_asked_for() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = crate::testdir::path("web-restart-asked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = ServerOptions::from_pairs(&format!("web=1; log=0; learn_dir=none; cache_dir={}", dir.display())).unwrap();
+        let api = Api::new(o).unwrap();
+        let mut spec = crate::server::ModelSpec::new(&dir.join("none").display().to_string()).unwrap();
+        spec.id = "m".into();
+        api.models.add(spec).unwrap();
+        let refused = |api: &Api| matches!(api.models.acquire("m", crate::server::Kind::Chat), Err(e) if e.status == 503);
+        let exe = Path::new("/nonexistent/oxinfer");
+        // Not the oxinfer program: nothing to restart with.
+        assert!(restart_asked(&api, exe, Duration::ZERO, &mut || false).is_err());
+        let (calls, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let (c2, s2, weak) = (calls.clone(), seen.clone(), Arc::downgrade(&api));
+        let restart: Restart = Box::new(move |p| {
+            c2.fetch_add(1, Ordering::SeqCst);
+            let api = weak.upgrade().unwrap();
+            lock(&s2).push((p.to_path_buf(), refused(&api), api.cluster.auto.draining()));
+            anyhow::bail!("not in a test")
+        });
+        assert!(allow_self_update(&api, Some(restart)));
+        // Nothing runs: at once.
+        let t0 = Instant::now();
+        let e = restart_asked(&api, exe, Duration::from_secs(60), &mut || false).unwrap_err();
+        assert!(format!("{e}").contains("not in a test"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert_eq!(lock(&seen).as_slice(), &[(exe.to_path_buf(), true, true)]);
+        assert!(!refused(&api) && !api.cluster.auto.draining(), "as before");
+        // A load that does not end: the wait's time, then the restart.
+        test_busy(&api, true);
+        let t0 = Instant::now();
+        let _ = restart_asked(&api, exe, Duration::from_millis(400), &mut || false);
+        assert!(t0.elapsed() >= Duration::from_millis(400), "{:?}", t0.elapsed());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Asked again: no more waiting.
+        let (t0, mut asked) = (Instant::now(), 0);
+        let _ = restart_asked(&api, exe, Duration::from_secs(60), &mut || {
+            asked += 1;
+            asked == 3
+        });
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        test_busy(&api, false);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

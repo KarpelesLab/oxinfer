@@ -125,6 +125,8 @@ impl crate::split::Dial for Front {
 #[derive(Default)]
 struct State {
     draining: bool,
+    /// The server restarts once its requests end (`web::restart_asked`): draining too.
+    restarting: bool,
     drain_since: Option<Instant>,
     upgrading: bool,
     /// Why the node is not updating though it is behind.
@@ -170,7 +172,14 @@ pub(crate) struct Auto {
 impl Auto {
     /// The node asked the others to stop sending it work (it is about to update).
     pub fn draining(&self) -> bool {
-        lock(&self.st).draining
+        let st = lock(&self.st);
+        st.draining || st.restarting
+    }
+
+    /// The server is about to restart (asked to: SIGHUP): the others stop sending it work, as
+    /// for an update, until `on` is false again (the restart failed).
+    pub(crate) fn set_restarting(&self, on: bool) {
+        lock(&self.st).restarting = on;
     }
 
     pub fn upgrading(&self) -> bool {

@@ -396,6 +396,8 @@ pub(crate) struct Registry {
     /// reserve. None: not known.
     pub limit: Option<u64>,
     log: bool,
+    /// The server is about to restart ([`Registry::refuse_loads`]): no model is loaded.
+    refusing: AtomicBool,
 }
 
 /// A load refused because the memory it needs is held by what cannot be unloaded now.
@@ -580,7 +582,14 @@ impl Registry {
             outside: std::sync::OnceLock::new(),
             limit: budget,
             log,
+            refusing: AtomicBool::new(false),
         }
+    }
+
+    /// While `on`, a model that is not loaded is not loaded (503): the server restarts once
+    /// the requests running end (`web::restart_asked`). The models loaded already serve on.
+    pub(crate) fn refuse_loads(&self, on: bool) {
+        self.refusing.store(on, Ordering::SeqCst);
     }
 
     /// Sets what tells the memory held here beside the listed models (once): the cluster's
@@ -1024,6 +1033,9 @@ impl Registry {
         };
         if activity::cancelled() {
             return Err(activity::cancelled_error());
+        }
+        if guard.is_none() && self.refusing.load(Ordering::SeqCst) {
+            return Err(ApiError::new(503, format!("{id} is not loaded: the server is restarting")));
         }
         if guard.is_none() {
             activity::set_stage(activity::Stage::Loading);

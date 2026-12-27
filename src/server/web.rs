@@ -49,7 +49,7 @@ mod update;
 pub(crate) use update::test_busy;
 #[cfg(all(test, feature = "update"))]
 pub(crate) use update::test_feed;
-pub use update::{RESTART_ENV, Restart, allow_self_update};
+pub use update::{ASKED_RESTART_WAIT, RESTART_ENV, Restart, allow_self_update, restart_asked};
 use update::{Updates, start_update, update_status};
 pub(crate) use update::{busy_reason, can_self_update, published_release, update_now};
 
